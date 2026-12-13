@@ -4080,4 +4080,45 @@ fn saving_second_tab_over_open_path_detaches_other_tab_and_preserves_its_autosav
     assert!(disk_text.contains("Second Untitled"));
 }
 
+#[test]
+fn autosave_io_error_from_unwritable_dir_retries_and_recovers() {
+    use folio_core::{
+        AUTOSAVE_FLUSH_DELAY_MS, AUTOSAVE_IO_BUDGET_MS, TabSaveState, autosave_filename_for_path,
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+    let doc_path = tmp.path().join("blocked.md");
+    fs::write(&doc_path, "# Draft\n\nInitial line.").expect("write doc");
+    // Place a regular file at `<settings_dir>/autosave` so real OS `create_dir_all` fails with
+    // `ENOTDIR` even under root or inside a Nix sandbox.
+    let blocker = tmp.path().join("autosave");
+    fs::write(&blocker, "not-a-directory").expect("write dir blocker");
+
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![doc_path.clone()]);
+    app.set_autosave_clock_ms(Some(1_000));
+    app.type_in_block_at(1, 0, "Important ");
+
+    // First flush at 1,800 ms fails with real OS I/O error -> stays Dirty with +200 ms backoff.
+    app.advance_autosave_clock_ms(AUTOSAVE_FLUSH_DELAY_MS);
+    app.flush_autosave_worker_sync();
+    assert_eq!(app.active_doc_save_state(), TabSaveState::Dirty);
+    assert_eq!(
+        app.earliest_autosave_deadline_ms(),
+        Some(1_000 + AUTOSAVE_FLUSH_DELAY_MS + AUTOSAVE_IO_BUDGET_MS)
+    );
+
+    // Removing the blocker allows the retry flush at 2,000 ms to write disk and become Autosaved.
+    fs::remove_file(&blocker).expect("remove dir blocker");
+    app.advance_autosave_clock_ms(AUTOSAVE_IO_BUDGET_MS);
+    app.flush_autosave_worker_sync();
+    assert_eq!(app.active_doc_save_state(), TabSaveState::Autosaved);
+    assert_eq!(app.earliest_autosave_deadline_ms(), None);
+    let saved = fs::read_to_string(
+        app.autosave_dir()
+            .join(autosave_filename_for_path(&doc_path)),
+    )
+    .expect("read recovered autosave");
+    assert!(saved.contains("Important "));
+}
+
 

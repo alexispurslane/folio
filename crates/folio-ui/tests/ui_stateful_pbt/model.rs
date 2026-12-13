@@ -12,8 +12,8 @@ use folio_cite::{
     normalize_domain,
 };
 use folio_core::{
-    AUTOSAVE_FLUSH_DELAY_MS, BlockAnnotations, BlockComment, BlockFlags, BlockText, BlockType,
-    DocPos, DocumentMetadata, KeymapMode, TabSaveState,
+    AUTOSAVE_FLUSH_DELAY_MS, AUTOSAVE_IO_BUDGET_MS, BlockAnnotations, BlockComment, BlockFlags,
+    BlockText, BlockType, DocPos, DocumentMetadata, KeymapMode, TabSaveState,
 };
 use folio_spell::normalize_word_entry;
 use folio_ui::app::{LeftDrawer, RightDrawer, SearchPanelMode};
@@ -1252,7 +1252,12 @@ impl ModelDoc {
             }
         }
         let flags = self.blocks[block_idx].annotations.flags();
-        self.blocks[block_idx].text = active.to_string();
+        let next_text = active.to_string();
+        self.blocks[block_idx].text = if self.blocks[block_idx].allows_internal_newlines() {
+            next_text
+        } else {
+            next_text.replace("\r\n", " ").replace(['\r', '\n'], " ")
+        };
         self.blocks[block_idx].annotations = BlockAnnotations::from_parts(flags, comments);
         self.record_mutation(before);
         true
@@ -1746,6 +1751,8 @@ pub struct ReferenceUiModel {
     pub next_disk_rev: u64,
     pub clock_ms: u64,
     pub autosave_files: BTreeMap<AutosaveModelKey, AutosaveModelEntry>,
+    pub autosave_io_failing: bool,
+    pub autosave_retry_after_ms: Option<u64>,
 
     pub search: ModelSearchState,
     pub library_filter: LibraryFilter,
@@ -1921,6 +1928,8 @@ impl ReferenceUiModel {
             next_disk_rev,
             clock_ms,
             autosave_files,
+            autosave_io_failing: false,
+            autosave_retry_after_ms: None,
             search: ModelSearchState::default(),
             library_filter: LibraryFilter::All,
             palette_clock_secs: INITIAL_PALETTE_CLOCK_SECS,
@@ -2462,6 +2471,7 @@ impl ReferenceUiModel {
             self.settings
                 .set_document_citation_settings(path.clone(), cfg);
         }
+        self.clear_retry_backoff_if_no_overdue_doc();
         self.settings.record_recent_file(path);
     }
 
@@ -2531,6 +2541,7 @@ impl ReferenceUiModel {
         }
         let open_doc_ids: BTreeSet<usize> = self.tab_docs.values().copied().collect();
         let now_ms = self.clock_ms;
+        self.autosave_retry_after_ms = None;
         let mut to_flush = Vec::new();
         for &doc_id in &open_doc_ids {
             if let Some(doc) = self.docs.get(&doc_id)
@@ -2542,6 +2553,7 @@ impl ReferenceUiModel {
                 to_flush.push(doc_id);
             }
         }
+        let mut any_failed = false;
         for doc_id in to_flush {
             let needs_slot = self
                 .docs
@@ -2551,6 +2563,11 @@ impl ReferenceUiModel {
             if let Some(doc) = self.docs.get_mut(&doc_id) {
                 if let Some(slot) = allocated {
                     doc.untitled_slot = Some(slot);
+                }
+                if self.autosave_io_failing {
+                    doc.autosave_always_on_since_dirty = false;
+                    any_failed = true;
+                    continue;
                 }
                 let key = if let Some(ref p) = doc.path {
                     AutosaveModelKey::Path(p.clone())
@@ -2571,11 +2588,40 @@ impl ReferenceUiModel {
                 doc.autosave_always_on_since_dirty = true;
             }
         }
+        if any_failed {
+            self.autosave_retry_after_ms = Some(now_ms.saturating_add(AUTOSAVE_IO_BUDGET_MS));
+        }
     }
 
     pub fn advance_clock_ms(&mut self, delta_ms: u64) {
-        self.clock_ms = self.clock_ms.saturating_add(delta_ms);
-        self.flush_due_autosaves();
+        let end = self.clock_ms.saturating_add(delta_ms);
+        while let Some(next_deadline) = self.earliest_autosave_deadline_ms() {
+            if next_deadline > end {
+                break;
+            }
+            self.clock_ms = next_deadline;
+            self.flush_due_autosaves();
+        }
+        self.clock_ms = end;
+    }
+
+    pub fn set_autosave_io_failing(&mut self, failing: bool) {
+        self.autosave_io_failing = failing;
+    }
+
+    fn clear_retry_backoff_if_no_overdue_doc(&mut self) {
+        let now_ms = self.clock_ms;
+        let open_doc_ids: BTreeSet<usize> = self.tab_docs.values().copied().collect();
+        let any_overdue = open_doc_ids.iter().any(|id| {
+            self.docs.get(id).is_some_and(|d| {
+                d.save_state == TabSaveState::Dirty
+                    && d.oldest_unautosaved_ms
+                        .is_some_and(|t| now_ms >= t.saturating_add(AUTOSAVE_FLUSH_DELAY_MS))
+            })
+        });
+        if !any_overdue {
+            self.autosave_retry_after_ms = None;
+        }
     }
 
     pub fn set_autosave_enabled(&mut self, enabled: bool) {
@@ -2660,6 +2706,7 @@ impl ReferenceUiModel {
             doc.oldest_unautosaved_ms = None;
             doc.committed_history.clear();
         }
+        self.clear_retry_backoff_if_no_overdue_doc();
     }
 
     pub fn earliest_autosave_deadline_ms(&self) -> Option<u64> {
@@ -2667,7 +2714,7 @@ impl ReferenceUiModel {
             return None;
         }
         let open_doc_ids: BTreeSet<usize> = self.tab_docs.values().copied().collect();
-        open_doc_ids
+        let min_deadline = open_doc_ids
             .iter()
             .filter_map(|id| {
                 let d = self.docs.get(id)?;
@@ -2675,7 +2722,11 @@ impl ReferenceUiModel {
                     .then_some(d.oldest_unautosaved_ms?)
                     .map(|t| t.saturating_add(AUTOSAVE_FLUSH_DELAY_MS))
             })
-            .min()
+            .min()?;
+        Some(match self.autosave_retry_after_ms {
+            Some(retry_ms) => min_deadline.max(retry_ms),
+            None => min_deadline,
+        })
     }
 
     pub fn has_pending_autosave(&self) -> bool {

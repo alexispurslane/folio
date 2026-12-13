@@ -418,3 +418,109 @@ fn iced_subscription_driver_exercises_typing_burst_zero_churn_and_staggered_dead
     assert_eq!(app.active_doc_save_state(), TabSaveState::Autosaved);
     assert!(sub_driver.canceled_count() > cancels_after_first);
 }
+
+#[test]
+fn iced_subscription_driver_retries_failing_autosave_with_backoff_and_recovers() {
+    use folio_core::{
+        AUTOSAVE_FLUSH_DELAY_MS, AUTOSAVE_IO_BUDGET_MS, TabSaveState, autosave_filename_for_path,
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+    let (paths, _, _) = setup_fixtures(tmp.path(), false);
+    let rt = IcedSubscriptionDriver::build_runtime();
+    let mut sub_driver = IcedSubscriptionDriver::new(&rt);
+
+    let mut app = boot_headless_app(
+        paths.settings_path.clone(),
+        paths.personal_dict_path.clone(),
+        paths.citations_db_path.clone(),
+        vec![paths.fixtures[0].clone(), paths.fixtures[1].clone()],
+    );
+    let root = app.workspace.focused_pane;
+    let _ = app.update(folio_ui::app::Message::SelectTab(root, 0));
+    sub_driver.sync(&app);
+
+    // Inject failing autosave I/O and edit tab 0 at t = 0.
+    app.set_autosave_io_failure_for_tests(true);
+    app.type_in_block_at(1, 0, "retry ");
+    sub_driver.sync(&app);
+    assert_eq!(
+        app.earliest_autosave_deadline_ms(),
+        Some(AUTOSAVE_FLUSH_DELAY_MS)
+    );
+
+    // At t = 800 ms, Iced fires AutosaveTick, worker fails, tab stays Dirty, and Iced re-arms
+    // the one-shot subscription at 800 + 200 = 1,000 ms (no spin loop, no autosave file created).
+    sub_driver.advance_time_and_pump(&mut app, AUTOSAVE_FLUSH_DELAY_MS);
+    assert_eq!(app.active_doc_save_state(), TabSaveState::Dirty);
+    assert_eq!(sub_driver.delivered_autosave_ticks(), 1);
+    assert_eq!(sub_driver.delivered_autosave_completions(), 1);
+    assert_eq!(
+        app.earliest_autosave_deadline_ms(),
+        Some(AUTOSAVE_FLUSH_DELAY_MS + AUTOSAVE_IO_BUDGET_MS)
+    );
+    assert_eq!(sub_driver.active_subscription_count(), 4);
+    let expected_file = app
+        .autosave_dir()
+        .join(autosave_filename_for_path(&paths.fixtures[0]));
+    assert!(!expected_file.exists());
+
+    // Saving a clean sibling tab while tab 0 is overdue must NOT wipe tab 0's retry backoff.
+    let _ = app.update(folio_ui::app::Message::SelectTab(root, 1));
+    let _ = app.update(folio_ui::app::Message::SaveActiveDocument);
+    let _ = app.update(folio_ui::app::Message::SelectTab(root, 0));
+    assert_eq!(
+        app.earliest_autosave_deadline_ms(),
+        Some(AUTOSAVE_FLUSH_DELAY_MS + AUTOSAVE_IO_BUDGET_MS)
+    );
+
+    // While I/O stays broken, advancing 200 ms retries once at 1,000 ms and backs off to 1,200 ms.
+    sub_driver.advance_time_and_pump(&mut app, AUTOSAVE_IO_BUDGET_MS);
+    assert_eq!(app.active_doc_save_state(), TabSaveState::Dirty);
+    assert_eq!(sub_driver.delivered_autosave_ticks(), 2);
+    assert_eq!(
+        app.earliest_autosave_deadline_ms(),
+        Some(AUTOSAVE_FLUSH_DELAY_MS + 2 * AUTOSAVE_IO_BUDGET_MS)
+    );
+
+    // Clear the I/O fault and advance 200 ms: Iced fires at 1,200 ms, writes disk, and disarms.
+    app.set_autosave_io_failure_for_tests(false);
+    sub_driver.advance_time_and_pump(&mut app, AUTOSAVE_IO_BUDGET_MS);
+    assert_eq!(app.active_doc_save_state(), TabSaveState::Autosaved);
+    assert_eq!(sub_driver.delivered_autosave_ticks(), 3);
+    assert_eq!(sub_driver.delivered_autosave_completions(), 3);
+    assert_eq!(app.earliest_autosave_deadline_ms(), None);
+    assert_eq!(sub_driver.active_subscription_count(), 3);
+    let saved = std::fs::read_to_string(&expected_file).expect("recovered autosave exists");
+    assert!(saved.contains("retry "));
+
+    // Closing the recovered autosaved tab with Don't Save must delete its autosave file.
+    let _ = app.update(folio_ui::app::Message::CloseTab(root, 0));
+    let _ = app.update(folio_ui::app::Message::UnsavedDialog(
+        folio_ui::app::UnsavedDialogAction::Discard,
+    ));
+    assert!(!expected_file.exists());
+
+    // Saving the sole overdue failed doc clears retry backoff so a non-overdue sibling keeps its
+    // own earlier future deadline (2,100 ms rather than 2,200 ms).
+    let _ = app.open_file_in_focused_pane(paths.fixtures[0].clone());
+    app.set_autosave_io_failure_for_tests(true);
+    let _ = app.update(folio_ui::app::Message::SelectTab(root, 0));
+    app.type_in_block_at(1, 0, "overdue ");
+    sub_driver.sync(&app);
+    sub_driver.advance_time_and_pump(&mut app, 100);
+    let _ = app.update(folio_ui::app::Message::SelectTab(root, 1));
+    app.type_in_block_at(1, 0, "future ");
+    sub_driver.sync(&app);
+    sub_driver.advance_time_and_pump(&mut app, AUTOSAVE_FLUSH_DELAY_MS - 100);
+    assert_eq!(
+        app.earliest_autosave_deadline_ms(),
+        Some(1_200 + AUTOSAVE_FLUSH_DELAY_MS + AUTOSAVE_IO_BUDGET_MS)
+    );
+    let _ = app.update(folio_ui::app::Message::SelectTab(root, 0));
+    let _ = app.update(folio_ui::app::Message::SaveActiveDocument);
+    assert_eq!(
+        app.earliest_autosave_deadline_ms(),
+        Some(1_200 + 100 + AUTOSAVE_FLUSH_DELAY_MS)
+    );
+}

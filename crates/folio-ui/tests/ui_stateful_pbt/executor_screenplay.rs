@@ -289,10 +289,17 @@ fn execute_toggle_dual_dialogue(
 }
 
 fn alt_text_multiset(block: &ModelBlock) -> Vec<String> {
-    let mut texts = vec![block.text.clone()];
+    let normalize = |s: String| {
+        if block.allows_internal_newlines() {
+            s
+        } else {
+            s.replace("\r\n", " ").replace(['\r', '\n'], " ")
+        }
+    };
+    let mut texts = vec![normalize(block.text.clone())];
     for c in block.annotations.comments() {
         if c.flags.contains(BlockFlags::ALT) {
-            texts.push(c.text.to_string());
+            texts.push(normalize(c.text.to_string()));
         }
     }
     texts.sort();

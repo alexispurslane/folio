@@ -547,6 +547,7 @@ pub enum UiAction {
     },
     AdvancePaletteClockHours(u16),
     AdvanceClockMs(u64),
+    SetAutosaveIoFailure(bool),
     ExternalDiskModify {
         slot: usize,
         marker: u16,
@@ -1364,6 +1365,7 @@ fn arb_durability_and_relaunch_action(open_choices: usize) -> impl Strategy<Valu
         3 => prop::option::of(0usize..open_choices)
             .prop_map(|cli_slot| UiAction::Relaunch { cli_slot }),
         2 => Just(UiAction::SaveActiveInPlace),
+        2 => any::<bool>().prop_map(UiAction::SetAutosaveIoFailure),
     ]
 }
 

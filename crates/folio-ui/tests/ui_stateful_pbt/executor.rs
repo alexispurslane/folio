@@ -84,6 +84,7 @@ pub fn action_requires_settle(action: &UiAction, async_interleave: bool) -> bool
             | UiAction::SaveActiveToSlot(_)
         | UiAction::SaveActiveInPlace
             | UiAction::AdvanceClockMs(_)
+            | UiAction::SetAutosaveIoFailure(_)
             | UiAction::ExternalDiskModify { .. }
             | UiAction::CloseTabWithChoice { .. }
             | UiAction::RequestQuitWithChoice { .. }
@@ -132,6 +133,7 @@ pub fn execute_step(
         UiAction::Relaunch { .. }
             | UiAction::RequestQuitWithChoice { .. }
             | UiAction::AdvanceClockMs(_)
+            | UiAction::SetAutosaveIoFailure(_)
     ) {
         model.sync_edited_docs_after_step(&prev_seqs);
     }
@@ -1868,6 +1870,10 @@ fn execute_chrome_and_relaunch_action(
                 .borrow_mut()
                 .advance_time_and_pump(app, *delta_ms);
             model.advance_clock_ms(*delta_ms);
+        }
+        UiAction::SetAutosaveIoFailure(fail) => {
+            app.set_autosave_io_failure_for_tests(*fail);
+            model.set_autosave_io_failing(*fail);
         }
         UiAction::ExternalDiskModify { slot, marker } => {
             let path = paths.fixtures[slot % paths.fixtures.len()].clone();

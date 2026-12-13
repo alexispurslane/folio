@@ -26,6 +26,7 @@ use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::UnboundedSender;
@@ -105,11 +106,14 @@ enum AutosaveCommand {
 /// can never race with and resurrect an explicitly deleted autosave after `Save` or `Don't Save`.
 pub(crate) struct AutosaveWorker {
     tx: Sender<AutosaveCommand>,
+    fail_writes: Arc<AtomicBool>,
 }
 
 impl AutosaveWorker {
     pub(super) fn spawn(events_tx: UnboundedSender<WorkerEvent>) -> Self {
         let (tx, rx) = unbounded::<AutosaveCommand>();
+        let fail_writes = Arc::new(AtomicBool::new(false));
+        let fail_writes_bg = Arc::clone(&fail_writes);
         let _ = thread::Builder::new()
             .name("folio-autosave".into())
             .spawn(move || {
@@ -126,13 +130,14 @@ impl AutosaveWorker {
                             completed_at_ms,
                         } => {
                             let md = snapshot.to_markdown();
-                            let ok = atomic_write_autosave(
-                                &target_path,
-                                md.as_bytes(),
-                                base_sha256.as_deref(),
-                                mtime,
-                            )
-                            .is_ok();
+                            let ok = !fail_writes_bg.load(Ordering::Relaxed)
+                                && atomic_write_autosave(
+                                    &target_path,
+                                    md.as_bytes(),
+                                    base_sha256.as_deref(),
+                                    mtime,
+                                )
+                                .is_ok();
                             let _ = events_tx.send(WorkerEvent::AutosaveCompleted {
                                 job_id,
                                 doc_id,
@@ -150,7 +155,11 @@ impl AutosaveWorker {
                     }
                 }
             });
-        Self { tx }
+        Self { tx, fail_writes }
+    }
+
+    pub(super) fn set_fail_writes(&self, fail: bool) {
+        self.fail_writes.store(fail, Ordering::Relaxed);
     }
 
     pub(super) fn delete(&self, target_path: PathBuf) {
@@ -580,6 +589,11 @@ impl FolioApp {
         self.autosave_worker.flush_sync();
     }
 
+    /// Forces subsequent `AutosaveWorker` snapshot writes to fail (`ok: false`) for fault tests.
+    pub fn set_autosave_io_failure_for_tests(&self, fail: bool) {
+        self.autosave_worker.set_fail_writes(fail);
+    }
+
     pub(super) fn mtime_override(&self) -> Option<SystemTime> {
         self.test_hooks
             .autosave_clock_ms
@@ -832,6 +846,18 @@ impl FolioApp {
         Task::none()
     }
 
+    fn clear_retry_backoff_if_no_overdue_doc(&mut self) {
+        let now_ms = self.now_ms();
+        let any_overdue = self.live_open_doc_ids().into_iter().any(|id| {
+            self.documents
+                .get(&id)
+                .is_some_and(|d| d.autosave_state.is_flush_due(now_ms, true))
+        });
+        if !any_overdue {
+            self.chrome.autosave_retry_after_ms = None;
+        }
+    }
+
     pub(super) fn handle_autosave_completed(&mut self, done: AutosaveCompletion) -> Task<Message> {
         let id = DocId(done.doc_id);
         let save_state = {
@@ -852,7 +878,7 @@ impl FolioApp {
             open.autosave_state.tab_save_state()
         };
         if done.ok {
-            self.chrome.autosave_retry_after_ms = None;
+            self.clear_retry_backoff_if_no_overdue_doc();
         } else {
             self.chrome.autosave_retry_after_ms = Some(
                 self.now_ms()
@@ -880,7 +906,6 @@ impl FolioApp {
         saved_bytes: &[u8],
     ) {
         let new_hash = sha256_hex(saved_bytes);
-        self.chrome.autosave_retry_after_ms = None;
         if let Some(open) = self.documents.get_mut(&doc_id) {
             open.base_sha256 = Some(new_hash);
             open.untitled_slot = None;
@@ -888,6 +913,7 @@ impl FolioApp {
             open.autosave_job_id = open.autosave_job_id.wrapping_add(1);
             open.dirty = false;
         }
+        self.clear_retry_backoff_if_no_overdue_doc();
         let new_autosave_path = self.autosave_dir.join(autosave_filename_for_path(new_path));
         if let Some(old_path) = old_autosave_path
             && old_path != new_autosave_path
@@ -901,7 +927,6 @@ impl FolioApp {
     /// Unconditionally deletes `doc_id`'s autosave file (`.md` + `.meta`, whether newer or older
     /// than the target file, path-backed or untitled) and resets its autosave state.
     pub(super) fn discard_document_autosave_sync(&mut self, doc_id: DocId) {
-        self.chrome.autosave_retry_after_ms = None;
         if let Some(autosave_path) = self.autosave_path_for_doc(doc_id) {
             self.autosave_worker.delete(autosave_path);
             self.autosave_worker.flush_sync();
@@ -911,6 +936,7 @@ impl FolioApp {
             open.autosave_job_id = open.autosave_job_id.wrapping_add(1);
             open.dirty = false;
         }
+        self.clear_retry_backoff_if_no_overdue_doc();
         self.workspace
             .update_doc_save_state(doc_id, None, TabSaveState::Clean);
     }
