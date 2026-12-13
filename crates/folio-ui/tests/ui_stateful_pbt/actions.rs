@@ -264,6 +264,10 @@ pub enum UiAction {
     },
     SaveActiveToSlot(usize),
     SaveActiveInPlace,
+    RecordPublishedPost {
+        pub_slot: usize,
+        rkey_seed: u32,
+    },
     DragTab {
         from_pane_slot: usize,
         from_tab_slot: usize,
@@ -987,6 +991,12 @@ fn arb_workspace_and_tiling_action() -> impl Strategy<Value = UiAction> {
         2 => (0usize..4, 0usize..6)
             .prop_map(|(pane_slot, tab_slot)| UiAction::CloseTab { pane_slot, tab_slot }),
         2 => (0usize..SAVE_SLOT_COUNT).prop_map(UiAction::SaveActiveToSlot),
+        2 => (0usize..3, 0u32..10_000).prop_map(|(pub_slot, rkey_seed)| {
+            UiAction::RecordPublishedPost {
+                pub_slot,
+                rkey_seed,
+            }
+        }),
         4 => (0usize..4, 0usize..6, 0usize..4, arb_drop_zone()).prop_map(
             |(from_pane_slot, from_tab_slot, to_pane_slot, zone)| UiAction::DragTab {
                 from_pane_slot,
@@ -1364,7 +1374,15 @@ fn arb_durability_and_relaunch_action(open_choices: usize) -> impl Strategy<Valu
         }),
         3 => prop::option::of(0usize..open_choices)
             .prop_map(|cli_slot| UiAction::Relaunch { cli_slot }),
+        3 => Just(UiAction::NewTab),
         2 => Just(UiAction::SaveActiveInPlace),
+        3 => (0usize..2).prop_map(UiAction::SaveActiveToSlot),
+        4 => (0usize..3, 0u32..10_000).prop_map(|(pub_slot, rkey_seed)| {
+            UiAction::RecordPublishedPost {
+                pub_slot,
+                rkey_seed,
+            }
+        }),
         2 => any::<bool>().prop_map(UiAction::SetAutosaveIoFailure),
     ]
 }

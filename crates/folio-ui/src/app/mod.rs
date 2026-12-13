@@ -984,6 +984,7 @@ impl FolioApp {
                 &settings,
                 &index_hub,
                 &autosave_dir,
+                &sidecar_dir,
             );
             (init, bg.join().expect("boot background services"))
         });

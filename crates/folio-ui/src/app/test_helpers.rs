@@ -994,6 +994,13 @@ impl FolioApp {
                         "duplicate live OpenDocument for untitled slot {slot}"
                     );
                 }
+                assert!(
+                    open.sidecar.is_empty()
+                        || open.path.is_some()
+                        || open.untitled_slot.is_some(),
+                    "live OpenDocument {:?} has non-empty sidecar without path or untitled_slot",
+                    open.id
+                );
             }
         }
         for pid in self.workspace.pane_ids() {

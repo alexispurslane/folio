@@ -13,10 +13,13 @@ use crate::settings::AppSettings;
 use crate::workspace::{DocId, PaneId, TabId, WorkspaceLayout};
 use crossbeam_channel::{Sender, unbounded};
 use folio_core::{
-    AutosaveOpenDecision, AutosaveState, DocumentBuffer, DocumentIndexHub, DocumentSnapshot,
-    SharedDocument, TabSaveState, atomic_write_autosave, autosave_filename_for_path,
-    decide_autosave_on_open, delete_autosave_if_exists, extract_headings, list_untitled_autosaves,
-    next_free_untitled_slot, sha256_hex, untitled_autosave_filename,
+    AutosaveOpenDecision, AutosaveState, DocumentBuffer, DocumentIndexHub, DocumentKey,
+    DocumentSidecar, DocumentSnapshot, PublishedPostLink, SharedDocument, TabSaveState,
+    atomic_write_autosave, autosave_filename_for_path, decide_autosave_on_open,
+    delete_autosave_if_exists, delete_document_sidecar_if_exists, extract_headings,
+    list_untitled_autosaves, load_document_sidecar, next_free_untitled_slot_across,
+    normalize_path_for_document_key, save_document_sidecar, sha256_hex,
+    untitled_autosave_filename,
 };
 use iced::futures::stream::{self, Stream};
 use iced::widget::{Id, column, container, row, space, text};
@@ -428,6 +431,16 @@ fn load_boot_primary_entry(
     }
 }
 
+fn load_initial_entry_sidecar(sidecar_dir: &Path, entry: &InitialDocEntry) -> DocumentSidecar {
+    if let Some(ref p) = entry.path {
+        load_document_sidecar(sidecar_dir, &DocumentKey::for_path(p))
+    } else if let Some(ref slot) = entry.untitled_slot {
+        load_document_sidecar(sidecar_dir, &DocumentKey::untitled(slot.as_str()))
+    } else {
+        DocumentSidecar::default()
+    }
+}
+
 /// Builds the initial workspace, open documents, and tab models on boot, recovering both
 /// path-backed autosaves (for `cli_paths[0]`) and surviving `untitled-*.md` drafts.
 pub(super) fn build_initial_documents_with_recovery(
@@ -435,6 +448,7 @@ pub(super) fn build_initial_documents_with_recovery(
     settings: &AppSettings,
     index_hub: &Arc<DocumentIndexHub>,
     autosave_dir: &Path,
+    sidecar_dir: &Path,
 ) -> super::InitialDocumentBundle {
     let now_ms = 0u64;
     let (primary, first_recent_path, mut initial_toast) =
@@ -496,6 +510,7 @@ pub(super) fn build_initial_documents_with_recovery(
             Vec::new()
         };
         let version = entry.buf.version();
+        let sidecar = load_initial_entry_sidecar(sidecar_dir, &entry);
         let shared_doc = SharedDocument::new(doc_id.0, entry.buf, Arc::clone(index_hub));
         let has_custom = entry
             .path
@@ -526,7 +541,7 @@ pub(super) fn build_initial_documents_with_recovery(
                 placement: cite_cfg.placement,
                 has_custom_citation_settings: has_custom,
                 screenplay_page_breaks: None,
-                sidecar: folio_core::DocumentSidecar::default(),
+                sidecar,
             },
         );
 
@@ -590,19 +605,37 @@ impl FolioApp {
     }
 
     /// Records a published ATProto record link in the document's durable sidecar.
-    pub fn record_published_post(
-        &mut self,
-        _doc_id: DocId,
-        _link: folio_core::PublishedPostLink,
-    ) {
-        // RED stub: implemented after RED specs fail.
+    pub fn record_published_post(&mut self, doc_id: DocId, link: PublishedPostLink) {
+        if !self.documents.contains_key(&doc_id) {
+            return;
+        }
+        let needs_slot = self
+            .documents
+            .get(&doc_id)
+            .is_some_and(|d| d.path.is_none() && d.untitled_slot.is_none());
+        let allocated = needs_slot.then(|| self.alloc_untitled_slot());
+        if let Some(open) = self.documents.get_mut(&doc_id) {
+            if let Some(slot) = allocated {
+                open.untitled_slot = Some(slot);
+            }
+            open.sidecar
+                .published_posts
+                .insert(link.publication_uri.clone(), link);
+        }
+        if let Some(key) = self.document_key_for_doc(doc_id)
+            && let Some(open) = self.documents.get(&doc_id)
+        {
+            let _ = save_document_sidecar(&self.sidecar_dir, &key, &open.sidecar);
+        }
     }
 
     /// Returns the active document's persisted published-post links keyed by publication AT-URI.
     pub fn active_doc_published_posts(
         &self,
-    ) -> std::collections::BTreeMap<String, folio_core::PublishedPostLink> {
-        std::collections::BTreeMap::new()
+    ) -> std::collections::BTreeMap<String, PublishedPostLink> {
+        self.active_document()
+            .map(|d| d.sidecar.published_posts.clone())
+            .unwrap_or_default()
     }
 
     pub(super) fn now_ms(&self) -> u64 {
@@ -735,14 +768,13 @@ impl FolioApp {
 
     /// Preserves the one-open-document-per-path invariant when `saving_doc_id` saves over a
     /// target path that another live open document already claims, detaching the other document
-    /// and migrating any existing autosave backup to its own `untitled-{slot}.md` file.
+    /// and migrating any existing autosave backup and durable sidecar to its own `untitled-{slot}`.
     pub(super) fn detach_other_open_docs_at_path(
         &mut self,
         saving_doc_id: DocId,
         target_path: &Path,
     ) {
-        let target_canon =
-            fs::canonicalize(target_path).unwrap_or_else(|_| target_path.to_path_buf());
+        let target_norm = normalize_path_for_document_key(target_path);
         let conflicting: Vec<DocId> = self
             .live_open_doc_ids()
             .into_iter()
@@ -752,9 +784,7 @@ impl FolioApp {
                         .documents
                         .get(&id)
                         .and_then(|d| d.path.as_deref())
-                        .is_some_and(|p| {
-                            fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()) == target_canon
-                        })
+                        .is_some_and(|p| normalize_path_for_document_key(p) == target_norm)
             })
             .collect();
         if conflicting.is_empty() {
@@ -766,19 +796,32 @@ impl FolioApp {
         let mtime = self.mtime_override();
 
         for other_id in conflicting {
-            let is_dirty = self
-                .documents
-                .get(&other_id)
-                .is_some_and(|d| d.autosave_state.is_dirty());
-            let new_slot = is_dirty.then(|| self.alloc_untitled_slot());
+            let (is_dirty, has_sidecar) =
+                self.documents.get(&other_id).map_or((false, false), |d| {
+                    (d.autosave_state.is_dirty(), !d.sidecar.is_empty())
+                });
+            let new_slot = (is_dirty || has_sidecar).then(|| self.alloc_untitled_slot());
+            let mut migrated_sidecar = DocumentSidecar::default();
             if let Some(open) = self.documents.get_mut(&other_id) {
                 open.path = None;
                 open.base_sha256 = None;
                 open.untitled_slot = new_slot.clone();
+                migrated_sidecar = open.sidecar.clone();
             }
-            if let (Some(slot), Some(bytes)) = (new_slot, existing_bytes.as_deref()) {
-                let dest = self.autosave_dir.join(untitled_autosave_filename(&slot));
+            if is_dirty
+                && let (Some(slot), Some(bytes)) = (new_slot.as_deref(), existing_bytes.as_deref())
+            {
+                let dest = self.autosave_dir.join(untitled_autosave_filename(slot));
                 let _ = atomic_write_autosave(&dest, bytes, None, mtime);
+            }
+            if !migrated_sidecar.is_empty()
+                && let Some(slot) = new_slot.as_deref()
+            {
+                let _ = save_document_sidecar(
+                    &self.sidecar_dir,
+                    &DocumentKey::untitled(slot),
+                    &migrated_sidecar,
+                );
             }
         }
     }
@@ -789,18 +832,21 @@ impl FolioApp {
             .values()
             .filter_map(|d| d.untitled_slot.clone())
             .collect();
-        next_free_untitled_slot(&self.autosave_dir, &in_use)
+        next_free_untitled_slot_across(&self.autosave_dir, &self.sidecar_dir, &in_use)
+    }
+
+    pub(super) fn document_key_for_doc(&self, doc_id: DocId) -> Option<DocumentKey> {
+        let open = self.documents.get(&doc_id)?;
+        if let Some(ref p) = open.path {
+            Some(DocumentKey::for_path(p))
+        } else {
+            open.untitled_slot.as_deref().map(DocumentKey::untitled)
+        }
     }
 
     pub(super) fn autosave_path_for_doc(&self, doc_id: DocId) -> Option<PathBuf> {
-        let open = self.documents.get(&doc_id)?;
-        if let Some(ref p) = open.path {
-            Some(self.autosave_dir.join(autosave_filename_for_path(p)))
-        } else {
-            open.untitled_slot
-                .as_deref()
-                .map(|slot| self.autosave_dir.join(untitled_autosave_filename(slot)))
-        }
+        self.document_key_for_doc(doc_id)
+            .map(|key| self.autosave_dir.join(key.autosave_filename()))
     }
 
     /// Single-owner transition called by EVERY document edit path (`handle_document_mutated`,
@@ -939,26 +985,40 @@ impl FolioApp {
         Task::none()
     }
 
-    /// Updates `base_sha256`, clears autosave state to `Clean`, and synchronously deletes both
-    /// old and new autosave files on `AutosaveWorker` so no late write can resurrect them.
+    /// Updates `base_sha256`, clears autosave state to `Clean`, persists `open.sidecar` under
+    /// `DocumentKey::for_path(new_path)` (cleaning up a superseded untitled sidecar without ever
+    /// deleting path-backed sidecars), and synchronously deletes old and new autosave files.
     pub(super) fn on_document_saved_for_autosave(
         &mut self,
         doc_id: DocId,
-        old_autosave_path: Option<PathBuf>,
+        old_key: Option<DocumentKey>,
         new_path: &Path,
         saved_bytes: &[u8],
     ) {
         let new_hash = sha256_hex(saved_bytes);
-        if let Some(open) = self.documents.get_mut(&doc_id) {
+        let sidecar_to_save = self.documents.get_mut(&doc_id).map(|open| {
             open.base_sha256 = Some(new_hash);
             open.untitled_slot = None;
             open.autosave_state = AutosaveState::Clean;
             open.autosave_job_id = open.autosave_job_id.wrapping_add(1);
             open.dirty = false;
-        }
+            open.sidecar.clone()
+        });
         self.clear_retry_backoff_if_no_overdue_doc();
-        let new_autosave_path = self.autosave_dir.join(autosave_filename_for_path(new_path));
-        if let Some(old_path) = old_autosave_path
+        let new_key = DocumentKey::for_path(new_path);
+        if let Some(ref sidecar) = sidecar_to_save {
+            let _ = save_document_sidecar(&self.sidecar_dir, &new_key, sidecar);
+        }
+        if let Some(ref prev_key) = old_key
+            && matches!(prev_key, DocumentKey::Untitled(_))
+            && prev_key != &new_key
+        {
+            delete_document_sidecar_if_exists(&self.sidecar_dir, prev_key);
+        }
+        let new_autosave_path = self.autosave_dir.join(new_key.autosave_filename());
+        if let Some(old_path) = old_key
+            .as_ref()
+            .map(|k| self.autosave_dir.join(k.autosave_filename()))
             && old_path != new_autosave_path
         {
             self.autosave_worker.delete(old_path);
@@ -968,16 +1028,26 @@ impl FolioApp {
     }
 
     /// Unconditionally deletes `doc_id`'s autosave file (`.md` + `.meta`, whether newer or older
-    /// than the target file, path-backed or untitled) and resets its autosave state.
+    /// than the target file, path-backed or untitled), clears and deletes any untitled sidecar
+    /// while preserving path-backed sidecars, and resets its autosave state.
     pub(super) fn discard_document_autosave_sync(&mut self, doc_id: DocId) {
         if let Some(autosave_path) = self.autosave_path_for_doc(doc_id) {
             self.autosave_worker.delete(autosave_path);
             self.autosave_worker.flush_sync();
         }
-        if let Some(open) = self.documents.get_mut(&doc_id) {
+        let untitled_sidecar_to_delete = self.documents.get_mut(&doc_id).and_then(|open| {
             open.autosave_state = AutosaveState::Clean;
             open.autosave_job_id = open.autosave_job_id.wrapping_add(1);
             open.dirty = false;
+            if open.path.is_none() {
+                open.sidecar = DocumentSidecar::default();
+                open.untitled_slot.as_deref().map(DocumentKey::untitled)
+            } else {
+                None
+            }
+        });
+        if let Some(key) = untitled_sidecar_to_delete {
+            delete_document_sidecar_if_exists(&self.sidecar_dir, &key);
         }
         self.clear_retry_backoff_if_no_overdue_doc();
         self.workspace

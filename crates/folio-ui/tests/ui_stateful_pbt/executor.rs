@@ -82,7 +82,8 @@ pub fn action_requires_settle(action: &UiAction, async_interleave: bool) -> bool
         action,
         UiAction::DrainWorkerEvents
             | UiAction::SaveActiveToSlot(_)
-        | UiAction::SaveActiveInPlace
+            | UiAction::SaveActiveInPlace
+            | UiAction::RecordPublishedPost { .. }
             | UiAction::AdvanceClockMs(_)
             | UiAction::SetAutosaveIoFailure(_)
             | UiAction::ExternalDiskModify { .. }
@@ -153,6 +154,7 @@ fn execute_step_inner(
         | UiAction::CloseTab { .. }
         | UiAction::SaveActiveToSlot(_)
         | UiAction::SaveActiveInPlace
+        | UiAction::RecordPublishedPost { .. }
         | UiAction::DragTab { .. }
         | UiAction::SplitPaneKeyboard { .. }
         | UiAction::FocusNextPane
@@ -409,9 +411,11 @@ fn execute_workspace_action(
                 .expect("save active doc to .md slot");
             model.save_active_to(path);
         }
-        UiAction::SaveActiveInPlace => {
-            execute_save_active_in_place(app, model, paths);
-        }
+        UiAction::SaveActiveInPlace => execute_save_active_in_place(app, model, paths),
+        UiAction::RecordPublishedPost {
+            pub_slot,
+            rkey_seed,
+        } => execute_record_published_post(app, model, *pub_slot, *rkey_seed),
         UiAction::DragTab {
             from_pane_slot,
             from_tab_slot,
@@ -425,6 +429,27 @@ fn execute_workspace_action(
                 (*from_pane_slot, *from_tab_slot, *to_pane_slot, *zone),
             );
         }
+        UiAction::SplitPaneKeyboard { .. }
+        | UiAction::FocusNextPane
+        | UiAction::FocusPaneClick(_)
+        | UiAction::NextTabKeyboard
+        | UiAction::CloseTabKeyboard
+        | UiAction::CloseCurrentPane
+        | UiAction::KeepOnlyCurrentPane => {
+            execute_pane_nav_action(app, model, paths, &pane_ids, action);
+        }
+        _ => {}
+    }
+}
+
+fn execute_pane_nav_action(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    paths: &FixturePaths,
+    pane_ids: &[PaneId],
+    action: &UiAction,
+) {
+    match action {
         UiAction::SplitPaneKeyboard { vertical } => {
             let focused = app.workspace.focused_pane;
             let command = if *vertical {
@@ -498,6 +523,46 @@ fn execute_workspace_action(
             model.keep_only_current_pane();
         }
         _ => {}
+    }
+}
+
+fn execute_record_published_post(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    pub_slot: usize,
+    rkey_seed: u32,
+) {
+    let link = build_test_published_post_link(pub_slot, rkey_seed);
+    if let Some(app_doc_id) = app.inspect_ui_state().active_doc_id {
+        app.record_published_post(app_doc_id, link.clone());
+    }
+    let model_doc_id = model.active_doc_id();
+    model.record_published_post(model_doc_id, link);
+}
+
+fn build_test_published_post_link(
+    pub_slot: usize,
+    rkey_seed: u32,
+) -> folio_core::PublishedPostLink {
+    let (pub_rkey, format, has_greengale) = match pub_slot % 3 {
+        0 => ("pub-leaflet", "leaflet", false),
+        1 => ("pub-offprint", "offprint", false),
+        _ => ("pub-greengale", "greengale", true),
+    };
+    let rkey = format!("3l{:011x}", u64::from(rkey_seed) + 1);
+    let publication_uri = format!("at://did:plc:folio-pbt/site.standard.publication/{pub_rkey}");
+    let document_uri = format!("at://did:plc:folio-pbt/site.standard.document/{rkey}");
+    let greengale_uri =
+        has_greengale.then(|| format!("at://did:plc:folio-pbt/app.greengale.document/{rkey}"));
+    folio_core::PublishedPostLink {
+        publication_uri,
+        document_uri,
+        rkey: rkey.clone(),
+        path: format!("/{rkey}"),
+        format: format.to_owned(),
+        published_at: "2026-12-13T12:00:00Z".to_owned(),
+        updated_at: format!("2026-12-13T12:00:{:02}Z", rkey_seed % 60),
+        greengale_uri,
     }
 }
 
@@ -2030,20 +2095,50 @@ fn execute_request_quit_with_choice(
             reboot_app_and_model_after_quit(app, model, harness, None);
         }
         UnsavedChoice::Save => {
+            let mut live_paths: std::collections::HashMap<usize, Option<std::path::PathBuf>> =
+                dirty_docs
+                    .iter()
+                    .map(|&id| (id, model.docs.get(&id).and_then(|d| d.path.clone())))
+                    .collect();
+            let mut claimed: std::collections::HashSet<std::path::PathBuf> = live_paths
+                .values()
+                .filter_map(|p| p.as_ref().map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.clone())))
+                .collect();
             let mut assigned: Vec<(usize, std::path::PathBuf)> = Vec::new();
             let mut untitled_picks: Vec<std::path::PathBuf> = Vec::new();
             let mut slot_cursor = 0usize;
             for &doc_id in &dirty_docs {
-                let target = model
-                    .docs
-                    .get(&doc_id)
-                    .and_then(|d| d.path.clone())
-                    .unwrap_or_else(|| {
-                        let p = paths.save_paths[slot_cursor % paths.save_paths.len()].clone();
-                        slot_cursor += 1;
-                        untitled_picks.push(p.clone());
-                        p
-                    });
+                let target = if let Some(existing) = live_paths.get(&doc_id).cloned().flatten() {
+                    existing
+                } else {
+                    let picked = paths
+                        .save_paths
+                        .iter()
+                        .find(|p| {
+                            let c = std::fs::canonicalize(p).unwrap_or_else(|_| (*p).clone());
+                            !claimed.contains(&c)
+                        })
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            let p = paths.save_paths[slot_cursor % paths.save_paths.len()].clone();
+                            slot_cursor += 1;
+                            p
+                        });
+                    untitled_picks.push(picked.clone());
+                    picked
+                };
+                let target_canon =
+                    std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+                claimed.insert(target_canon.clone());
+                for (&other_id, other_path) in &mut live_paths {
+                    if other_id != doc_id
+                        && other_path.as_ref().is_some_and(|p| {
+                            std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()) == target_canon
+                        })
+                    {
+                        *other_path = None;
+                    }
+                }
                 assigned.push((doc_id, target));
             }
             let pick_queue = Arc::new(Mutex::new(std::collections::VecDeque::from(untitled_picks)));
@@ -2097,6 +2192,7 @@ fn reboot_app_and_model_after_quit(
     };
     let disk = model.disk_files.clone();
     let autosaves = model.autosave_files.clone();
+    let sidecars = model.sidecar_files.clone();
     let personal = model.personal_words.clone();
     let library = model.citation_library.clone();
     let boot_clock_ms = app.monotonic_clock_ms();
@@ -2104,6 +2200,7 @@ fn reboot_app_and_model_after_quit(
         settings: persisted,
         disk_files: disk,
         autosave_files: autosaves,
+        sidecar_files: sidecars,
         clock_ms: boot_clock_ms,
         next_disk_rev: prev_next_disk_rev,
         personal_words: personal,

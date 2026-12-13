@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
@@ -294,56 +294,17 @@ pub fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push(comp.as_os_str());
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
 /// Normalizes `path` (canonicalizing when present, otherwise canonicalizing the deepest existing
 /// ancestor plus remaining lexical components) so equivalent paths hash identically.
 #[must_use]
 pub fn normalize_path_for_autosave_key(path: &Path) -> PathBuf {
-    if let Ok(canon) = fs::canonicalize(path) {
-        return canon;
-    }
-    let lexical = normalize_lexical(path);
-    let mut tail = Vec::new();
-    let mut cur = lexical.as_path();
-    while let Some(parent) = cur.parent() {
-        if let Some(name) = cur.file_name() {
-            tail.push(name.to_os_string());
-        }
-        if let Ok(canon_parent) = fs::canonicalize(parent) {
-            let mut full = canon_parent;
-            for seg in tail.into_iter().rev() {
-                full.push(seg);
-            }
-            return full;
-        }
-        if parent.as_os_str().is_empty() {
-            break;
-        }
-        cur = parent;
-    }
-    lexical
+    crate::doc_sidecar::normalize_path_for_document_key(path)
 }
 
 /// Returns `<sha256_hex(normalized_path)>.md` for a path-backed document.
 #[must_use]
 pub fn autosave_filename_for_path(path: &Path) -> String {
-    let normalized = normalize_path_for_autosave_key(path);
-    format!("{}.md", sha256_hex(normalized.as_os_str().as_encoded_bytes()))
+    crate::doc_sidecar::DocumentKey::for_path(path).autosave_filename()
 }
 
 /// Returns the companion metadata sidecar path (`<stem>.meta`) for an autosave `.md` file.
@@ -355,17 +316,21 @@ pub fn autosave_meta_path(autosave_md_path: &Path) -> PathBuf {
 /// Returns `untitled-<slot_id>.md` for a pathless draft.
 #[must_use]
 pub fn untitled_autosave_filename(slot_id: &str) -> String {
-    format!("untitled-{slot_id}.md")
+    crate::doc_sidecar::DocumentKey::untitled(slot_id).autosave_filename()
+}
+
+pub(crate) fn parse_untitled_slot_with_suffix<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
+    let slot = name.strip_prefix("untitled-")?.strip_suffix(suffix)?;
+    if slot.is_empty() || slot.contains(['.', '/', '\\']) {
+        return None;
+    }
+    Some(slot)
 }
 
 /// Extracts `<slot_id>` from `untitled-<slot_id>.md`, returning `None` for non-matching names.
 #[must_use]
 pub fn parse_untitled_slot_from_filename(name: &str) -> Option<&str> {
-    let slot = name.strip_prefix("untitled-")?.strip_suffix(".md")?;
-    if slot.is_empty() || slot.contains(['.', '/', '\\']) {
-        return None;
-    }
-    Some(slot)
+    parse_untitled_slot_with_suffix(name, ".md")
 }
 
 /// Picks the next unused numeric untitled slot ID across `in_use` and `autosave_dir`.
@@ -385,10 +350,8 @@ pub fn next_free_untitled_slot(autosave_dir: &Path, in_use: &HashSet<String>) ->
     (max_n + 1).to_string()
 }
 
-/// Lists surviving `untitled-<slot>.md` autosaves inside `autosave_dir` in deterministic order.
-#[must_use]
-pub fn list_untitled_autosaves(autosave_dir: &Path) -> Vec<(String, PathBuf)> {
-    let Ok(entries) = fs::read_dir(autosave_dir) else {
+pub(crate) fn list_untitled_entries_with_suffix(dir: &Path, suffix: &str) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -398,7 +361,7 @@ pub fn list_untitled_autosaves(autosave_dir: &Path) -> Vec<(String, PathBuf)> {
             continue;
         }
         if let Some(name) = entry.file_name().to_str()
-            && let Some(slot) = parse_untitled_slot_from_filename(name)
+            && let Some(slot) = parse_untitled_slot_with_suffix(name, suffix)
         {
             out.push((slot.to_owned(), path));
         }
@@ -411,7 +374,13 @@ pub fn list_untitled_autosaves(autosave_dir: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
-fn sync_parent_dir(dir: &Path) -> io::Result<()> {
+/// Lists surviving `untitled-<slot>.md` autosaves inside `autosave_dir` in deterministic order.
+#[must_use]
+pub fn list_untitled_autosaves(autosave_dir: &Path) -> Vec<(String, PathBuf)> {
+    list_untitled_entries_with_suffix(autosave_dir, ".md")
+}
+
+pub(crate) fn sync_parent_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         let f = fs::File::open(dir)?;

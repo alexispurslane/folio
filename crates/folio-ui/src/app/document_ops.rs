@@ -59,6 +59,7 @@ struct OpenDocumentSpec {
     buf: DocumentBuffer,
     cite_cfg: DocumentCitationSettings,
     has_custom_citation_settings: bool,
+    sidecar: folio_core::DocumentSidecar,
 }
 
 impl FolioApp {
@@ -630,7 +631,7 @@ impl FolioApp {
                 placement: spec.cite_cfg.placement,
                 has_custom_citation_settings: spec.has_custom_citation_settings,
                 screenplay_page_breaks: None,
-                sidecar: folio_core::DocumentSidecar::default(),
+                sidecar: spec.sidecar,
             },
         );
         self.register_doc_citation_meta(spec.id);
@@ -656,6 +657,7 @@ impl FolioApp {
             buf,
             cite_cfg,
             has_custom_citation_settings: false,
+            sidecar: folio_core::DocumentSidecar::default(),
         });
         id
     }
@@ -699,6 +701,15 @@ impl FolioApp {
                 citation_style: self.settings.citation_style,
                 placement: self.settings.placement,
             });
+        let sidecar = open_path
+            .as_deref()
+            .map(|p| {
+                folio_core::load_document_sidecar(
+                    &self.sidecar_dir,
+                    &folio_core::DocumentKey::for_path(p),
+                )
+            })
+            .unwrap_or_default();
         let shared_doc = self.insert_open_document(OpenDocumentSpec {
             id,
             path: open_path,
@@ -708,6 +719,7 @@ impl FolioApp {
             buf: loaded.buf,
             cite_cfg,
             has_custom_citation_settings,
+            sidecar,
         });
 
         if let Some(tab_id) = self.workspace.open_tab_in_pane(pane_id, id, &title) {
@@ -1051,7 +1063,7 @@ impl FolioApp {
             .get(&doc_id)
             .map(|open| open.doc.read(DocumentBuffer::to_markdown))
             .unwrap_or_default();
-        let old_autosave = self.autosave_path_for_doc(doc_id);
+        let old_key = self.document_key_for_doc(doc_id);
         let mtime = self.mtime_override();
         let write_result = fs::write(&path, content.as_bytes()).inspect(|()| {
             if let Some(stamp) = mtime
@@ -1079,7 +1091,7 @@ impl FolioApp {
                 });
                 self.on_document_saved_for_autosave(
                     doc_id,
-                    old_autosave,
+                    old_key,
                     &path,
                     content.as_bytes(),
                 );
