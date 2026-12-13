@@ -602,25 +602,31 @@ fn assert_iced_hud_and_sidebars(
     let words = snap.active_doc_word_count;
     let paragraphs = snap.active_doc_paragraph_count;
     let pages = if app.active_doc_script_block_count() > 0 {
-        let pane_w = app
-            .workspace
-            .active_tab_of(app.workspace.focused_pane)
-            .and_then(|t| app.tab_models.get(&t.tab_id))
-            .map_or(1280.0, |m| m.last_viewport_width.max(240.0));
-        let frame_typo = folio_typo::clamped_frame_typography(&app.typo, pane_w);
-        let page_h = f64::from(folio_typo::screenplay_page_body_height_px(&frame_typo)).max(64.0);
-        let non_omitted_h = app
-            .workspace
-            .active_tab_of(app.workspace.focused_pane)
-            .and_then(|t| app.tab_models.get(&t.tab_id))
-            .map_or(0.0, |m| {
-                m.doc
-                    .read(|d| d.non_omitted_height_between(0, d.block_count()))
-            });
-        if non_omitted_h <= 0.0 {
-            0
+        let active_tab = app.workspace.active_tab_of(app.workspace.focused_pane);
+        if let Some((_, map)) = active_tab
+            .and_then(|t| app.documents.get(&t.doc_id))
+            .and_then(|d| d.screenplay_page_breaks.as_ref())
+            && !map.runs.is_empty()
+        {
+            map.total_body_pages
         } else {
-            (non_omitted_h / page_h).ceil() as usize
+            let pane_w = active_tab
+                .and_then(|t| app.tab_models.get(&t.tab_id))
+                .map_or(1280.0, |m| m.last_viewport_width.max(240.0));
+            let frame_typo = folio_typo::clamped_frame_typography(&app.typo, pane_w);
+            let page_h =
+                f64::from(folio_typo::screenplay_page_body_height_px(&frame_typo)).max(64.0);
+            let non_omitted_h = active_tab
+                .and_then(|t| app.tab_models.get(&t.tab_id))
+                .map_or(0.0, |m| {
+                    m.doc
+                        .read(|d| d.non_omitted_height_between(0, d.block_count()))
+                });
+            if non_omitted_h <= 0.0 {
+                0
+            } else {
+                (non_omitted_h / page_h).ceil() as usize
+            }
         }
     } else if words == 0 {
         0
@@ -2950,6 +2956,27 @@ fn layer2_top_of_doc_hover_bar_inserts_at_zero_and_bottom_bar_inserts_at_one() {
         ViewInteraction::InsertBlockViaEdgeBar { top_edge: true },
         ViewInteraction::InsertBlockViaEdgeBar { top_edge: true },
         ViewInteraction::InsertBlockViaEdgeBar { top_edge: false },
+    ];
+    replay_layer2_interactions(&interactions);
+}
+
+#[test]
+fn status_hud_shows_screenplay_break_map_pages_across_split_runs() {
+    let interactions = vec![
+        ViewInteraction::DragSecondTabOntoDropZone {
+            target_pane_slot: 0,
+            zone: SimDropZone::Right,
+        },
+        ViewInteraction::DragSecondTabOntoDropZone {
+            target_pane_slot: 0,
+            zone: SimDropZone::Top,
+        },
+        ViewInteraction::TriggerScriptAutocomplete { mode_slot: 0 },
+        ViewInteraction::EditSelectionLinkWithShiftAndColon,
+        ViewInteraction::DriveSpeakerFocusPass,
+        ViewInteraction::OpenFileMenuAndSwitchSubmenus {
+            test_padding_click: false,
+        },
     ];
     replay_layer2_interactions(&interactions);
 }
