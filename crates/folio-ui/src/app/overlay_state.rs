@@ -29,6 +29,7 @@ pub(crate) enum ActiveOverlay {
     BlockMenu(BlockMenuState),
     BlockExportMenu(block_export::BlockExportMenuState),
     Autocomplete(Box<AutocompleteState>),
+    UnicodePicker(super::unicode_picker_ops::UnicodePickerState),
     CommentEditor(Box<margin_comments::CommentEditorState>),
     ConfirmConvertToMetadata(ConvertToMetadataConfirmState),
     SelectionLinkEditor {
@@ -92,6 +93,10 @@ impl ActiveOverlay {
         matches!(self, Self::Autocomplete(_))
     }
 
+    pub(super) fn is_unicode_picker(&self) -> bool {
+        matches!(self, Self::UnicodePicker(_))
+    }
+
     pub(super) fn is_selection_link_editor(&self) -> bool {
         matches!(self, Self::SelectionLinkEditor { .. })
     }
@@ -118,6 +123,7 @@ impl ActiveOverlay {
                 | Self::BlockMenu(_)
                 | Self::BlockExportMenu(_)
                 | Self::Autocomplete(_)
+                | Self::UnicodePicker(_)
                 | Self::CommentEditor(_)
                 | Self::SelectionLinkEditor { .. }
         )
@@ -165,7 +171,10 @@ impl ActiveOverlay {
     pub(super) fn is_palette_like_open(&self) -> bool {
         matches!(
             self,
-            Self::CommandPalette(_) | Self::InsertPicker(_) | Self::BlockMenu(_)
+            Self::CommandPalette(_)
+                | Self::InsertPicker(_)
+                | Self::BlockMenu(_)
+                | Self::UnicodePicker(_)
         )
     }
 
@@ -359,6 +368,30 @@ impl ActiveOverlay {
         match self {
             Self::Autocomplete(s) => Some(s),
             _ => None,
+        }
+    }
+
+    pub(super) fn as_unicode_picker(
+        &self,
+    ) -> Option<&super::unicode_picker_ops::UnicodePickerState> {
+        match self {
+            Self::UnicodePicker(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(super) fn as_unicode_picker_mut(
+        &mut self,
+    ) -> Option<&mut super::unicode_picker_ops::UnicodePickerState> {
+        match self {
+            Self::UnicodePicker(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(super) fn close_unicode_picker(&mut self) {
+        if self.is_unicode_picker() {
+            *self = Self::None;
         }
     }
 
@@ -623,6 +656,7 @@ impl FolioApp {
             | ActiveOverlay::ContextMenu(_)
             | ActiveOverlay::InsertPicker(_)
             | ActiveOverlay::BlockExportMenu(_)
+            | ActiveOverlay::UnicodePicker(_)
             | ActiveOverlay::CommentEditor(_)
             | ActiveOverlay::ConfirmConvertToMetadata(_)
             | ActiveOverlay::SelectionLinkEditor { .. } => self.focus_editor(),

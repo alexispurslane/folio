@@ -107,20 +107,34 @@ fn blit_atlas_glyph(
                 continue;
             }
             let src_idx = (src_row + ag.atlas_x as usize + col as usize) * 4;
-            let cov = f32::from(atlas_px[src_idx]) / 255.0;
+            let dst_idx = (dst_row + dx as usize) * 4;
+            let (cov, fg_r, fg_g, fg_b) = if ag.is_color {
+                (
+                    f32::from(atlas_px[src_idx + 3]) / 255.0,
+                    srgb_to_linear(f32::from(atlas_px[src_idx]) / 255.0),
+                    srgb_to_linear(f32::from(atlas_px[src_idx + 1]) / 255.0),
+                    srgb_to_linear(f32::from(atlas_px[src_idx + 2]) / 255.0),
+                )
+            } else {
+                (
+                    f32::from(atlas_px[src_idx]) / 255.0,
+                    target.fg_lin[0],
+                    target.fg_lin[1],
+                    target.fg_lin[2],
+                )
+            };
             if cov <= 0.0 {
                 continue;
             }
-            let dst_idx = (dst_row + dx as usize) * 4;
             // Linear-light blend over the existing pixel so overlapping glyph boxes
             // composite cleanly without haloing.
             let cur_r = srgb_to_linear(f32::from(target.rgba[dst_idx]) / 255.0);
             let cur_g = srgb_to_linear(f32::from(target.rgba[dst_idx + 1]) / 255.0);
             let cur_b = srgb_to_linear(f32::from(target.rgba[dst_idx + 2]) / 255.0);
             let inv = 1.0 - cov;
-            let out_r = linear_to_srgb(cur_r * inv + target.fg_lin[0] * cov);
-            let out_g = linear_to_srgb(cur_g * inv + target.fg_lin[1] * cov);
-            let out_b = linear_to_srgb(cur_b * inv + target.fg_lin[2] * cov);
+            let out_r = linear_to_srgb(cur_r * inv + fg_r * cov);
+            let out_g = linear_to_srgb(cur_g * inv + fg_g * cov);
+            let out_b = linear_to_srgb(cur_b * inv + fg_b * cov);
             target.rgba[dst_idx] = (out_r.clamp(0.0, 1.0) * 255.0).round() as u8;
             target.rgba[dst_idx + 1] = (out_g.clamp(0.0, 1.0) * 255.0).round() as u8;
             target.rgba[dst_idx + 2] = (out_b.clamp(0.0, 1.0) * 255.0).round() as u8;

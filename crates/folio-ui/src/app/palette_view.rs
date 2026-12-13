@@ -167,10 +167,21 @@ impl FolioApp {
         if nav == PaletteNavKey::Cancel {
             self.overlay.close_insert_picker();
             self.overlay.close_block_menu();
+            self.overlay.close_unicode_picker();
             return self.focus_editor();
         }
         let now = self.palette_now_secs();
         match &mut self.overlay {
+            ActiveOverlay::UnicodePicker(_) => {
+                let dy = match nav {
+                    PaletteNavKey::Up => -1,
+                    PaletteNavKey::Down => 1,
+                    PaletteNavKey::Cancel => 0,
+                };
+                return self.update_unicode_picker(
+                    crate::unicode_picker::UnicodePickerAction::Step { dx: 0, dy },
+                );
+            }
             ActiveOverlay::InsertPicker(picker) => {
                 if picker.query.trim().is_empty() {
                     return Task::none();

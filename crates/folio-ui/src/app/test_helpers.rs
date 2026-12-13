@@ -775,6 +775,18 @@ impl FolioApp {
         self.overlay.is_kill_ring_picker()
     }
 
+    /// Returns `(query, selected_index, result_count)` while the Unicode/Emoji picker is open.
+    pub fn active_unicode_picker_snapshot(&self) -> Option<(String, usize, usize)> {
+        let picker = self.overlay.as_unicode_picker()?;
+        let count = crate::unicode_picker::rank_unicode_entries(
+            &picker.query,
+            picker.category,
+            crate::unicode_picker::UNICODE_PICKER_MAX_RESULTS,
+        )
+        .len();
+        Some((picker.query.clone(), picker.selected, count))
+    }
+
     /// Returns `true` when the Spotlight Command Palette overlay is open.
     pub fn is_command_palette_open(&self) -> bool {
         self.overlay.is_command_palette()

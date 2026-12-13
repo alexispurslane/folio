@@ -26,6 +26,7 @@ pub mod session_timer;
 mod settings_view;
 mod test_helpers;
 mod titlebar;
+mod unicode_picker_ops;
 mod update;
 mod update_actions;
 mod video_ops;
@@ -634,6 +635,7 @@ pub enum Message {
     SelectionFormat(SelectionFormatAction),
     BlockExport(BlockExportAction),
     VideoPlayer(VideoPlayerAction),
+    UnicodePicker(crate::unicode_picker::UnicodePickerAction),
 
     // Floating right-click context menu
     ContextCut,

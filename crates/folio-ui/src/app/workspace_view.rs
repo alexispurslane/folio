@@ -574,6 +574,32 @@ impl FolioApp {
             empty_stack_slot()
         };
 
+        let unicode_picker_slot = if let Some(picker) = self.overlay.as_unicode_picker()
+            && picker.pane_id == pane_id
+        {
+            let popup_w = 344.0f32.min((vp_w - 32.0).max(220.0));
+            let popup_h = 336.0f32;
+            let px = picker
+                .caret_rect
+                .x
+                .clamp(16.0, (vp_w - popup_w - 16.0).max(16.0));
+            let below_y = picker.caret_rect.y + picker.caret_rect.height + 6.0;
+            let py = if below_y + popup_h <= vp_h - 12.0 {
+                below_y
+            } else {
+                (picker.caret_rect.y - popup_h - 6.0).max(12.0)
+            };
+            stack![
+                dismiss_backdrop(),
+                pin(opaque(self.view_unicode_picker(picker, popup_w)))
+                    .x(px)
+                    .y(py),
+            ]
+            .into()
+        } else {
+            empty_stack_slot()
+        };
+
         let insert_picker_slot = if let Some(picker) = self.overlay.as_insert_picker()
             && picker.pane_id == pane_id
         {
@@ -660,6 +686,7 @@ impl FolioApp {
             focus_filter_slot,
             citation_slot,
             autocomplete_slot,
+            unicode_picker_slot,
             insert_picker_slot,
             block_menu_slot,
             block_export_slot,

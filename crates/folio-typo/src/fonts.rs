@@ -109,10 +109,9 @@ impl FontLibrary {
         }
         font_files.sort();
 
-        let use_system = font_files.is_empty();
         let mut collection = Collection::new(CollectionOptions {
             shared: false,
-            system_fonts: use_system,
+            system_fonts: true,
         });
 
         let mut faces = Vec::new();

@@ -421,6 +421,9 @@ fn classify_key_press(press: &KeyPressView<'_>, ctx: ShortcutContext) -> Shortcu
     if let Some(dispatch) = map_global_save_shortcut(press, ctx.keymap_mode) {
         return dispatch;
     }
+    if let Some(dispatch) = map_global_unicode_shortcut(press) {
+        return dispatch;
+    }
     map_global_search_shortcut(press).unwrap_or(ShortcutDispatch::PassThrough)
 }
 
@@ -704,6 +707,30 @@ fn map_global_save_shortcut(
         return Some(ShortcutDispatch::Suppress);
     }
     Some(ShortcutDispatch::Intercept(msg))
+}
+
+fn map_global_unicode_shortcut(press: &KeyPressView<'_>) -> Option<ShortcutDispatch> {
+    if !(press.modifiers.control() || press.modifiers.logo())
+        || press.modifiers.alt()
+        || press.modifiers.shift()
+    {
+        return None;
+    }
+    let is_period = matches!(press.key, keyboard::Key::Character(c) if c.as_str() == ".")
+        || matches!(press.modified_key, keyboard::Key::Character(c) if c.as_str() == ".")
+        || matches!(
+            press.physical_key,
+            keyboard::key::Physical::Code(keyboard::key::Code::Period)
+        );
+    if !is_period {
+        return None;
+    }
+    if press.repeat {
+        return Some(ShortcutDispatch::Suppress);
+    }
+    Some(ShortcutDispatch::Intercept(Message::UnicodePicker(
+        crate::unicode_picker::UnicodePickerAction::Toggle,
+    )))
 }
 
 fn map_global_search_shortcut(press: &KeyPressView<'_>) -> Option<ShortcutDispatch> {

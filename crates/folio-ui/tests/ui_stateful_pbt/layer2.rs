@@ -91,6 +91,9 @@ enum ViewInteraction {
         confirm: bool,
         use_keyboard: bool,
     },
+    OpenUnicodePickerAndPick {
+        query_slot: usize,
+    },
     PressEscapeKey,
 }
 
@@ -180,6 +183,9 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
         }),
         2 => (0usize..2).prop_map(|mode_slot| ViewInteraction::TriggerScriptAutocomplete {
             mode_slot,
+        }),
+        2 => (0usize..3).prop_map(|query_slot| ViewInteraction::OpenUnicodePickerAndPick {
+            query_slot,
         }),
         1 => Just(ViewInteraction::PressEscapeKey),
     ]
@@ -1844,7 +1850,8 @@ proptest! {
                 | ViewInteraction::DriveSpeakerFocusPass
                 | ViewInteraction::ToggleSessionTimerPopover
                 | ViewInteraction::OpenScriptBlockPicker { .. }
-                | ViewInteraction::TriggerScriptAutocomplete { .. } => {
+                | ViewInteraction::TriggerScriptAutocomplete { .. }
+                | ViewInteraction::OpenUnicodePickerAndPick { .. } => {
                     run_screenwriting_view_interaction(&mut app, step, interaction);
                 }
                 _ => run_sidebar_and_editor_interaction(&mut app, step, interaction),
@@ -1908,6 +1915,9 @@ fn run_screenwriting_view_interaction(
             use_keyboard,
         } => {
             run_convert_block_to_metadata_popup(app, step, *confirm, *use_keyboard);
+        }
+        ViewInteraction::OpenUnicodePickerAndPick { query_slot } => {
+            run_unicode_picker_view_interaction(app, step, *query_slot);
         }
         _ => {}
     }
@@ -2803,7 +2813,8 @@ fn replay_layer2_interactions(interactions: &[ViewInteraction]) {
             | ViewInteraction::TriggerScriptAutocomplete { .. }
             | ViewInteraction::VerifyAdaptiveMetadataCard
             | ViewInteraction::InsertBlockViaEdgeBar { .. }
-            | ViewInteraction::ConvertBlockToMetadataPopup { .. } => {
+            | ViewInteraction::ConvertBlockToMetadataPopup { .. }
+            | ViewInteraction::OpenUnicodePickerAndPick { .. } => {
                 run_screenwriting_view_interaction(&mut app, step, interaction);
             }
             _ => run_sidebar_and_editor_interaction(&mut app, step, interaction),
@@ -2993,6 +3004,98 @@ fn status_hud_shows_screenplay_break_map_pages_across_split_runs() {
         ViewInteraction::OpenFileMenuAndSwitchSubmenus {
             test_padding_click: false,
         },
+    ];
+    replay_layer2_interactions(&interactions);
+}
+
+fn run_unicode_picker_view_interaction(app: &mut FolioApp, step: usize, query_slot: usize) {
+    use folio_ui::{UNICODE_PICKER_POPUP_ID, UNICODE_PICKER_SEARCH_ID};
+
+    const QUERIES: &[(&str, &str)] = &[
+        ("fire", "\u{1f525}"),
+        ("em dash", "\u{2014}"),
+        ("U+2192", "\u{2192}"),
+    ];
+    dismiss_overlays_via_ui(app);
+    let (_pid, cb) = ensure_wide_focused_canvas_for_popup(app);
+    if cb.width < 320.0 {
+        return;
+    }
+    let blocks = app.inspect_ui_state().active_doc_blocks;
+    let Some(target_idx) = blocks.iter().position(|(bt, _)| {
+        matches!(
+            bt,
+            BlockType::Text
+                | BlockType::Heading1
+                | BlockType::Heading2
+                | BlockType::Quote
+                | BlockType::BulletItem
+        )
+    }) else {
+        return;
+    };
+    let end_off = blocks[target_idx].1.len();
+    app.set_active_cursor_and_mark(DocPos::new(target_idx, end_off), None);
+
+    // Open via real Ctrl+. keypress through FolioApp::view().
+    let ctrl_dot = Event::Keyboard(keyboard::Event::KeyPressed {
+        key: keyboard::Key::Character(".".into()),
+        modified_key: keyboard::Key::Character(".".into()),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Period),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::CTRL,
+        text: None,
+        repeat: false,
+    });
+    send_key_through_view(app, ctrl_dot);
+    assert!(
+        app.active_unicode_picker_snapshot().is_some(),
+        "step {step}: Ctrl+. must open the Unicode picker"
+    );
+
+    let (query, expected_glyph) = QUERIES[query_slot % QUERIES.len()];
+    {
+        let mut sim = build_sim(app);
+        let popup_bounds = sim
+            .find(iced_test::selector::id(UNICODE_PICKER_POPUP_ID))
+            .expect("unicode-picker-popup must render")
+            .bounds();
+        assert!(
+            popup_bounds.x >= 0.0
+                && popup_bounds.y >= 0.0
+                && popup_bounds.x + popup_bounds.width <= SIM_VIEWPORT.width + 1.0
+                && popup_bounds.y + popup_bounds.height <= SIM_VIEWPORT.height + 1.0,
+            "step {step}: unicode picker clipped outside viewport: {popup_bounds:?}"
+        );
+        assert!(
+            sim.find(iced_test::selector::id(UNICODE_PICKER_SEARCH_ID))
+                .is_ok(),
+            "step {step}: unicode-picker-search must render"
+        );
+    }
+
+    replace_text_in_input_via_ui(app, UNICODE_PICKER_SEARCH_ID, query);
+    click_text_through_view(app, expected_glyph).unwrap_or_else(|e| {
+        panic!("step {step}: expected {expected_glyph:?} for query {query:?}: {e:?}")
+    });
+    assert!(
+        app.active_unicode_picker_snapshot().is_none(),
+        "step {step}: clicking a Unicode tile must close the picker"
+    );
+    assert!(
+        app.inspect_ui_state().active_doc_blocks[target_idx]
+            .1
+            .contains(expected_glyph),
+        "step {step}: picked glyph {expected_glyph:?} must be inserted into active block"
+    );
+}
+
+#[test]
+fn layer2_unicode_picker_opens_via_ctrl_dot_filters_and_inserts_at_caret() {
+    let interactions = vec![
+        ViewInteraction::OpenUnicodePickerAndPick { query_slot: 0 },
+        ViewInteraction::OpenUnicodePickerAndPick { query_slot: 1 },
+        ViewInteraction::OpenUnicodePickerAndPick { query_slot: 2 },
     ];
     replay_layer2_interactions(&interactions);
 }

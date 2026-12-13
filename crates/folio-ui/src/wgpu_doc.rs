@@ -113,6 +113,16 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         return vec4<f32>(rgb, alpha);
     }
 
+    if (in.kind == 4u) {
+        let tex = textureSample(atlas_tex, atlas_samp, in.uv);
+        let alpha = tex.a * in.fg_color.a;
+        if (alpha <= 0.004) {
+            discard;
+        }
+        let rgb = select(tex.rgb, srgb_to_linear(tex.rgb), u.target_is_srgb != 0u);
+        return vec4<f32>(rgb, alpha);
+    }
+
     let sample_cov = textureSample(atlas_tex, atlas_samp, in.uv);
     let cov = select(vec3<f32>(sample_cov.r), sample_cov.rgb, in.kind == 2u) * in.fg_color.a;
     if (max(cov.x, max(cov.y, cov.z)) <= 0.002) {

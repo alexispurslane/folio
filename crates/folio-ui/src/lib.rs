@@ -15,6 +15,7 @@ pub mod search_worker;
 pub mod settings;
 pub mod spell_minimap;
 pub mod theme;
+pub mod unicode_picker;
 pub mod video_player;
 pub mod wgpu_doc;
 pub mod workspace;
@@ -80,6 +81,11 @@ pub use search_worker::{
     SearchRequest, SearchSnapshotMeta, SearchWorker, SharedSearchCache,
 };
 pub use theme::{PaperTheme, ThemePalette};
+pub use unicode_picker::{
+    UNICODE_PICKER_GRID_COLS, UNICODE_PICKER_POPUP_ID, UNICODE_PICKER_SEARCH_ID, UnicodeCategory,
+    UnicodeEntry, UnicodeMatch, UnicodePickerAction, parse_hex_codepoint, rank_unicode_entries,
+    step_unicode_grid,
+};
 pub use wgpu_doc::{DOCUMENT_SHADER_WGSL, DocumentPipeline, DocumentPrimitive, SharedGlyphAtlas};
 pub use workspace::{
     DocId, DropZone, PaneEdgeSeams, PaneId, PaneNode, PaneRect, SplitAxis, TabEntry, TabId,

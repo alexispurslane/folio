@@ -626,6 +626,15 @@ pub const PALETTE_COMMANDS: &[PaletteCommandSpec] = &[
         (None, None),
         59,
     ),
+    cmd!(
+        PaletteCommandId::OpenUnicodePicker,
+        "edit.insert_unicode",
+        "Insert Unicode / Emoji…",
+        "unicode emoji symbol glyph character emoticon math greek arrow hex",
+        Some("Editor"),
+        (Some("Ctrl+."), Some("C-x 8")),
+        60,
+    ),
     // --- File & export ---
     cmd!(
         PaletteCommandId::NewTab,

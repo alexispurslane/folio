@@ -230,7 +230,13 @@ impl QuadSink {
             ],
             fg_color: style.fg,
             bg_color: style.bg,
-            kind: if ag.is_lcd { 2 } else { 1 },
+            kind: if ag.is_color {
+                4
+            } else if ag.is_lcd {
+                2
+            } else {
+                1
+            },
             _pad: [0; 3],
         });
         self.glyph_count += 1;

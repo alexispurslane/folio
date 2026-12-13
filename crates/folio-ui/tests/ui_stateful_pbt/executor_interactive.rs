@@ -38,6 +38,11 @@ pub fn execute_keymap_and_kill_action(
             pick_slot,
             accept,
         } => execute_kill_ring_picker(app, model, *query_slot, *pick_slot, *accept),
+        UiAction::OpenUnicodePickerAndInsert {
+            query_slot,
+            step_right,
+            accept,
+        } => execute_unicode_picker(app, model, *query_slot, *step_right, *accept),
         UiAction::ContextMenuOp(op) => execute_context_menu_op(app, model, *op),
         UiAction::DeleteSelectedBlocks { start_slot, count } => {
             execute_delete_selected_blocks(app, model, *start_slot, *count);
@@ -525,6 +530,76 @@ fn execute_kill_ring_picker(
     }
     let _ = app.update(Message::CloseKillRingPicker);
     assert!(!app.is_kill_ring_picker_open());
+}
+
+fn execute_unicode_picker(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    query_slot: usize,
+    step_right: usize,
+    accept: bool,
+) {
+    use folio_ui::{UnicodePickerAction, rank_unicode_entries};
+
+    const QUERIES: &[&str] = &["fire", "em dash", "U+2192", "lambda"];
+    let user_len = model.active_doc().blocks.len();
+    let Some((cur, _)) = app.active_tab_cursor_and_mark() else {
+        return;
+    };
+    if cur.block >= user_len || !model.active_doc().blocks[cur.block].is_text_editable() {
+        return;
+    }
+    app.set_active_cursor_and_mark(cur, None);
+
+    let _ = app.update(Message::UnicodePicker(UnicodePickerAction::Open));
+    assert!(
+        app.active_unicode_picker_snapshot().is_some(),
+        "UnicodePickerAction::Open must open the Unicode picker overlay"
+    );
+    let query = QUERIES[query_slot % QUERIES.len()];
+    let _ = app.update(Message::UnicodePicker(UnicodePickerAction::QueryChanged(
+        query.to_owned(),
+    )));
+    for _ in 0..step_right {
+        let _ = app.update(Message::UnicodePicker(UnicodePickerAction::Step {
+            dx: 1,
+            dy: 0,
+        }));
+    }
+
+    if accept {
+        let matches = rank_unicode_entries(query, None, 160);
+        let (_, sel, _) = app
+            .active_unicode_picker_snapshot()
+            .expect("picker must stay open before submit");
+        let picked = matches
+            .get(sel)
+            .map(|m| m.glyph.clone())
+            .expect("expected at least one match for curated query");
+        let _ = app.update(Message::UnicodePicker(UnicodePickerAction::Submit));
+        assert!(
+            app.active_unicode_picker_snapshot().is_none(),
+            "UnicodePickerAction::Submit must close the picker"
+        );
+        let doc_id = model.active_doc_id();
+        let uid = model.active_doc().blocks[cur.block].uid;
+        model
+            .active_doc_mut()
+            .type_in_block(cur.block, cur.offset, &picked);
+        model.search.adjust_ignores_for_block_edit(
+            doc_id,
+            uid,
+            cur.offset..cur.offset,
+            picked.len(),
+        );
+        model.sync_search_after_context_change(model.search.focused_idx);
+    } else {
+        let _ = app.update(Message::UnicodePicker(UnicodePickerAction::Close));
+        assert!(
+            app.active_unicode_picker_snapshot().is_none(),
+            "UnicodePickerAction::Close must dismiss the picker"
+        );
+    }
 }
 
 fn execute_context_menu_op(app: &mut FolioApp, model: &mut ReferenceUiModel, op: ContextOpKind) {

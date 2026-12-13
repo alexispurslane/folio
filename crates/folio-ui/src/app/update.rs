@@ -231,6 +231,7 @@ impl FolioApp {
             Message::SelectionFormat(action) => self.update_selection_format(action),
             Message::BlockExport(action) => self.update_block_export(action),
             Message::VideoPlayer(action) => self.update_video_player(action),
+            Message::UnicodePicker(action) => self.update_unicode_picker(action),
             Message::BlockFlag(action) => self.handle_block_flag_action(action),
             Message::Metadata(action) => self.update_metadata_action(action),
             Message::EntitiesInspector(action) => self.update_entities_inspector(action),

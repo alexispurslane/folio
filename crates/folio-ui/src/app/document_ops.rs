@@ -590,6 +590,11 @@ impl FolioApp {
                 // Handled globally by `GlobalShortcutLayer` (`map_global_shortcut`) as the single
                 // root hotkey owner so Command Palette toggles cleanly from any focus state.
             }
+            EditorCommand::OpenUnicodePicker => {
+                return self.update(Message::UnicodePicker(
+                    crate::unicode_picker::UnicodePickerAction::Open,
+                ));
+            }
             _ => {}
         }
         Task::none()

@@ -1,0 +1,304 @@
+//! Cursor-anchored fuzzy Unicode and Emoji picker state, actions, and Iced view.
+
+use super::{ActiveOverlay, FolioApp, Message};
+use crate::doc_widget::insert_typed_text_at_cursor;
+use crate::kit;
+use crate::unicode_picker::{
+    UNICODE_PICKER_GRID_COLS, UNICODE_PICKER_MAX_RESULTS, UNICODE_PICKER_POPUP_ID,
+    UNICODE_PICKER_SEARCH_ID, UnicodeCategory, UnicodePickerAction, rank_unicode_entries,
+    step_unicode_grid,
+};
+use crate::workspace::PaneId;
+use folio_core::EditOrigin;
+use folio_typo::Rect;
+use iced::widget::{Id, button, column, container, row, scrollable, text, text_input};
+use iced::{Alignment, Element, Length, Task};
+
+/// Ephemeral UI state for the cursor-anchored Unicode and Emoji picker popup.
+#[derive(Debug, Clone)]
+pub(crate) struct UnicodePickerState {
+    pub(crate) pane_id: PaneId,
+    pub(crate) caret_rect: Rect,
+    pub(crate) query: String,
+    pub(crate) selected: usize,
+    pub(crate) category: Option<UnicodeCategory>,
+}
+
+impl FolioApp {
+    pub(super) fn update_unicode_picker(&mut self, action: UnicodePickerAction) -> Task<Message> {
+        match action {
+            UnicodePickerAction::Toggle => {
+                if self.overlay.is_unicode_picker() {
+                    self.close_unicode_picker()
+                } else {
+                    self.open_unicode_picker()
+                }
+            }
+            UnicodePickerAction::Open => self.open_unicode_picker(),
+            UnicodePickerAction::Close => self.close_unicode_picker(),
+            UnicodePickerAction::QueryChanged(query) => {
+                if let Some(picker) = self.overlay.as_unicode_picker_mut() {
+                    picker.query = query;
+                    picker.selected = 0;
+                }
+                Task::none()
+            }
+            UnicodePickerAction::SelectCategory(cat) => {
+                if let Some(picker) = self.overlay.as_unicode_picker_mut() {
+                    picker.category = cat;
+                    picker.selected = 0;
+                }
+                Task::none()
+            }
+            UnicodePickerAction::Step { dx, dy } => {
+                if let Some(picker) = self.overlay.as_unicode_picker_mut() {
+                    let count = rank_unicode_entries(
+                        &picker.query,
+                        picker.category,
+                        UNICODE_PICKER_MAX_RESULTS,
+                    )
+                    .len();
+                    picker.selected = step_unicode_grid(
+                        picker.selected,
+                        count,
+                        UNICODE_PICKER_GRID_COLS,
+                        dx,
+                        dy,
+                    );
+                }
+                Task::none()
+            }
+            UnicodePickerAction::Submit => {
+                let picked = self.overlay.as_unicode_picker().and_then(|picker| {
+                    let matches = rank_unicode_entries(
+                        &picker.query,
+                        picker.category,
+                        UNICODE_PICKER_MAX_RESULTS,
+                    );
+                    matches
+                        .get(picker.selected.min(matches.len().saturating_sub(1)))
+                        .map(|m| m.glyph.clone())
+                });
+                if let Some(glyph) = picked {
+                    self.insert_unicode_picker_glyph(&glyph)
+                } else {
+                    self.close_unicode_picker()
+                }
+            }
+            UnicodePickerAction::Pick(glyph) => self.insert_unicode_picker_glyph(&glyph),
+        }
+    }
+
+    fn open_unicode_picker(&mut self) -> Task<Message> {
+        let pane_id = self.workspace.focused_pane;
+        let caret_rect = self
+            .active_tab_model()
+            .map_or(
+                Rect {
+                    x: 140.0,
+                    y: 96.0,
+                    width: 2.0,
+                    height: 22.0,
+                },
+                |t| {
+                    let r = t.last_caret_rect;
+                    if r.height > 0.0 {
+                        r
+                    } else {
+                        Rect {
+                            x: 140.0,
+                            y: 96.0,
+                            width: 2.0,
+                            height: 22.0,
+                        }
+                    }
+                },
+            );
+        self.open_overlay(ActiveOverlay::UnicodePicker(UnicodePickerState {
+            pane_id,
+            caret_rect,
+            query: String::new(),
+            selected: 0,
+            category: None,
+        }));
+        self.focus_popup_input(UNICODE_PICKER_SEARCH_ID)
+    }
+
+    fn close_unicode_picker(&mut self) -> Task<Message> {
+        self.overlay.close_unicode_picker();
+        self.focus_editor()
+    }
+
+    fn insert_unicode_picker_glyph(&mut self, glyph: &str) -> Task<Message> {
+        let pane_id = self
+            .overlay
+            .as_unicode_picker()
+            .map_or(self.workspace.focused_pane, |p| p.pane_id);
+        self.overlay.close_unicode_picker();
+
+        let Some(entry) = self.workspace.active_tab_of(pane_id).cloned() else {
+            return self.focus_editor();
+        };
+        let doc_id = entry.doc_id;
+        let mutated = if let Some(tab) = self.tab_models.get_mut(&entry.tab_id) {
+            let doc_handle = tab.doc.clone();
+            doc_handle.edit(EditOrigin::User, |doc| {
+                let prev_ver = doc.version();
+                insert_typed_text_at_cursor(doc, tab, glyph, false);
+                tab.scroll_caret_into_view(doc);
+                doc.version() != prev_ver
+            })
+        } else {
+            false
+        };
+        if mutated {
+            self.mark_document_dirty(doc_id);
+        }
+        self.focus_editor()
+    }
+
+    pub(super) fn view_unicode_picker<'a>(
+        &'a self,
+        picker: &'a UnicodePickerState,
+        popup_w: f32,
+    ) -> Element<'a, Message> {
+        let p = self.settings.theme.palette();
+        let matches = rank_unicode_entries(
+            &picker.query,
+            picker.category,
+            UNICODE_PICKER_MAX_RESULTS,
+        );
+        let sel = if matches.is_empty() {
+            0
+        } else {
+            picker.selected.min(matches.len() - 1)
+        };
+
+        let search = text_input("Search Unicode, emoji, or U+XXXX…", &picker.query)
+            .id(Id::new(UNICODE_PICKER_SEARCH_ID))
+            .size(12.5)
+            .padding([6, 8])
+            .style(move |_, st| kit::text_input_style(st, p))
+            .on_input(|q| Message::UnicodePicker(UnicodePickerAction::QueryChanged(q)))
+            .on_submit(Message::UnicodePicker(UnicodePickerAction::Submit));
+
+        let mut cat_row = row![self.view_unicode_category_chip(None, "All", picker.category.is_none())]
+            .spacing(3)
+            .align_y(Alignment::Center);
+        for cat in UnicodeCategory::ALL {
+            cat_row = cat_row.push(self.view_unicode_category_chip(
+                Some(cat),
+                cat.label(),
+                picker.category == Some(cat),
+            ));
+        }
+
+        let grid_body: Element<'_, Message> = if matches.is_empty() {
+            container(
+                text("No matching characters. Try a name or U+XXXX codepoint.")
+                    .size(11.5)
+                    .color(kit::rgba(p.muted_ink)),
+            )
+            .padding([18, 8])
+            .into()
+        } else {
+            let mut grid_col = column![].spacing(4);
+            for (row_idx, chunk) in matches.chunks(UNICODE_PICKER_GRID_COLS).enumerate() {
+                let mut r = row![].spacing(4).align_y(Alignment::Center);
+                for (col_idx, item) in chunk.iter().enumerate() {
+                    let idx = row_idx * UNICODE_PICKER_GRID_COLS + col_idx;
+                    r = r.push(self.view_unicode_tile(&item.glyph, idx == sel));
+                }
+                for _ in chunk.len()..UNICODE_PICKER_GRID_COLS {
+                    r = r.push(container(text("")).width(Length::Fill));
+                }
+                grid_col = grid_col.push(r);
+            }
+            scrollable(grid_col)
+                .height(Length::Fixed(204.0))
+                .width(Length::Fill)
+                .into()
+        };
+
+        let footer: Element<'_, Message> = if let Some(active) = matches.get(sel) {
+            row![
+                text(active.glyph.clone()).size(16.0).color(kit::rgba(p.ink)),
+                text(active.name.clone()).size(11.5).color(kit::rgba(p.ink)),
+                iced::widget::space::horizontal(),
+                text(active.codepoint_label.clone())
+                    .size(10.5)
+                    .color(kit::rgba(p.muted_ink)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into()
+        } else {
+            text("Enter to insert · Esc to close")
+                .size(10.5)
+                .color(kit::rgba(p.muted_ink))
+                .into()
+        };
+
+        container(
+            column![
+                search,
+                scrollable(cat_row).direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::new().width(0).scroller_width(0),
+                )),
+                kit::hairline_h(p.border),
+                grid_body,
+                kit::hairline_h(p.border),
+                footer,
+            ]
+            .spacing(6),
+        )
+        .id(Id::new(UNICODE_PICKER_POPUP_ID))
+        .width(Length::Fixed(popup_w))
+        .padding(8)
+        .style(move |_| kit::elevated_popover_surface(p))
+        .into()
+    }
+
+    fn view_unicode_tile<'a>(&'a self, glyph: &str, selected: bool) -> Element<'a, Message> {
+        let p = self.settings.theme.palette();
+        let owned = glyph.to_owned();
+        button(
+            container(text(owned.clone()).size(17.0).color(kit::rgba(p.ink)))
+                .width(Length::Fill)
+                .height(Length::Fixed(32.0))
+                .center_x(Length::Fill)
+                .center_y(Length::Fixed(32.0)),
+        )
+        .width(Length::Fill)
+        .padding(0)
+        .style(move |_, status| {
+            if selected {
+                kit::tab_toggle_style(true, status, p)
+            } else {
+                kit::menu_row_style(status, p)
+            }
+        })
+        .on_press(Message::UnicodePicker(UnicodePickerAction::Pick(owned)))
+        .into()
+    }
+
+    fn view_unicode_category_chip<'a>(
+        &'a self,
+        cat: Option<UnicodeCategory>,
+        label: &'static str,
+        active: bool,
+    ) -> Element<'a, Message> {
+        let p = self.settings.theme.palette();
+        button(
+            text(label)
+                .size(10.5)
+                .color(kit::rgba(if active { p.accent } else { p.muted_ink })),
+        )
+        .padding([3, 6])
+        .style(move |_, status| kit::tab_toggle_style(active, status, p))
+        .on_press(Message::UnicodePicker(UnicodePickerAction::SelectCategory(
+            cat,
+        )))
+        .into()
+    }
+}

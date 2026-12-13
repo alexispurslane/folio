@@ -180,6 +180,7 @@ pub fn execute_step(
         | UiAction::PositionCursorAndSelect { .. }
         | UiAction::EditorKillOp(_)
         | UiAction::UseKillRingPicker { .. }
+        | UiAction::OpenUnicodePickerAndInsert { .. }
         | UiAction::ContextMenuOp(_)
         | UiAction::DeleteSelectedBlocks { .. } => {
             harness.coverage.keymap_kill.fetch_add(1, Ordering::Relaxed);

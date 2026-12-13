@@ -376,6 +376,11 @@ pub enum UiAction {
         pick_slot: usize,
         accept: bool,
     },
+    OpenUnicodePickerAndInsert {
+        query_slot: usize,
+        step_right: usize,
+        accept: bool,
+    },
     ContextMenuOp(ContextOpKind),
     DeleteSelectedBlocks {
         start_slot: usize,
@@ -741,6 +746,13 @@ fn arb_keymap_and_kill_action() -> impl Strategy<Value = UiAction> {
             UiAction::UseKillRingPicker {
                 query_slot,
                 pick_slot,
+                accept,
+            }
+        }),
+        2 => (0usize..4, 0usize..3, any::<bool>()).prop_map(|(query_slot, step_right, accept)| {
+            UiAction::OpenUnicodePickerAndInsert {
+                query_slot,
+                step_right,
                 accept,
             }
         }),

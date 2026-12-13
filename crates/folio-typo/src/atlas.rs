@@ -7,6 +7,8 @@
 //! - Every cached `AtlasGlyph`'s UV rect lies within `0..width` and `0..height`.
 
 use etagere::{AtlasAllocator, size2};
+use image::imageops::FilterType;
+use skrifa::bitmap::{BitmapData, BitmapStrikes, Origin as BitmapOrigin};
 use skrifa::instance::{LocationRef, NormalizedCoord, Size as SkrifaSize};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
@@ -96,6 +98,8 @@ pub struct AtlasGlyph {
     /// Vertical offset from glyph baseline to bitmap top edge (positive upward, pixels).
     pub placement_top: i32,
     pub is_lcd: bool,
+    /// True when atlas pixels hold full RGBA color emoji data rather than monochrome coverage.
+    pub is_color: bool,
 }
 
 /// Buffer and placement metrics handed to `GlyphAtlas::pack_rendered_mask`.
@@ -106,6 +110,14 @@ struct RenderedMaskSpec<'a> {
     placement_left: i32,
     placement_top: i32,
     darken_stems: bool,
+}
+
+struct ColorBitmapSpec<'a> {
+    rgba: &'a [u8],
+    width: u32,
+    height: u32,
+    placement_left: i32,
+    placement_top: i32,
 }
 
 /// Rectangular region of the CPU atlas pixel buffer that needs uploading to the GPU texture.
@@ -194,8 +206,13 @@ impl GlyphAtlas {
         }
 
         let font = FontRef::from_index(font_data, key.font_index).ok()?;
+        let gid = GlyphId::new(key.glyph_id);
+        if let Some(color_entry) = self.try_rasterize_bitmap_glyph(&font, key, gid) {
+            return Some(color_entry);
+        }
+
         let outlines = font.outline_glyphs();
-        let glyph = outlines.get(GlyphId::new(key.glyph_id))?;
+        let glyph = outlines.get(gid)?;
 
         let skrifa_coords: Vec<NormalizedCoord> = normalized_coords
             .iter()
@@ -222,6 +239,7 @@ impl GlyphAtlas {
                 placement_left: 0,
                 placement_top: 0,
                 is_lcd: key.mode == RasterMode::LcdSubpixel,
+                is_color: false,
             };
             self.cache.insert(key, empty);
             return Some(empty);
@@ -247,6 +265,7 @@ impl GlyphAtlas {
                 placement_left: placement.left,
                 placement_top: placement.top,
                 is_lcd: key.mode == RasterMode::LcdSubpixel,
+                is_color: false,
             };
             self.cache.insert(key, empty);
             return Some(empty);
@@ -330,6 +349,108 @@ impl GlyphAtlas {
         )
     }
 
+    fn try_rasterize_bitmap_glyph(
+        &mut self,
+        font: &FontRef<'_>,
+        key: GlyphKey,
+        gid: GlyphId,
+    ) -> Option<AtlasGlyph> {
+        let strikes = BitmapStrikes::new(font);
+        if strikes.is_empty() {
+            return None;
+        }
+        let target_px = key.font_size_px().max(4.0);
+        let bitmap = strikes.glyph_for_size(SkrifaSize::new(target_px), gid)?;
+        let BitmapData::Png(png_bytes) = bitmap.data else {
+            return None;
+        };
+        let decoded =
+            image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png).ok()?;
+        let rgba = decoded.to_rgba8();
+        let ppem_y = bitmap.ppem_y.max(1.0);
+        let scale = target_px / ppem_y;
+        let dst_w = ((rgba.width() as f32) * scale).round().max(1.0) as u32;
+        let dst_h = ((rgba.height() as f32) * scale).round().max(1.0) as u32;
+        let resized = if rgba.width() == dst_w && rgba.height() == dst_h {
+            rgba
+        } else {
+            image::imageops::resize(&rgba, dst_w, dst_h, FilterType::Lanczos3)
+        };
+
+        let units_per_em = font
+            .metrics(SkrifaSize::unscaled(), LocationRef::default())
+            .units_per_em as f32;
+        let font_scale = target_px / units_per_em.max(1.0);
+        let placement_left =
+            (bitmap.bearing_x * font_scale + bitmap.inner_bearing_x * scale).round() as i32;
+        let base_y =
+            (bitmap.bearing_y * font_scale + bitmap.inner_bearing_y * scale).round() as i32;
+        let placement_top = match bitmap.placement_origin {
+            BitmapOrigin::TopLeft => base_y,
+            BitmapOrigin::BottomLeft => base_y + dst_h as i32,
+        };
+        self.pack_color_rgba(
+            key,
+            ColorBitmapSpec {
+                rgba: resized.as_raw(),
+                width: dst_w,
+                height: dst_h,
+                placement_left,
+                placement_top,
+            },
+        )
+    }
+
+    fn pack_color_rgba(
+        &mut self,
+        key: GlyphKey,
+        spec: ColorBitmapSpec<'_>,
+    ) -> Option<AtlasGlyph> {
+        let gw = spec.width;
+        let gh = spec.height;
+        let alloc_w = gw as i32 + ATLAS_PAD * 2;
+        let alloc_h = gh as i32 + ATLAS_PAD * 2;
+        if alloc_w > self.width as i32 || alloc_h > self.height as i32 {
+            return None;
+        }
+        let alloc = match self.allocator.allocate(size2(alloc_w, alloc_h)) {
+            Some(a) => a,
+            None => {
+                self.clear();
+                self.allocator.allocate(size2(alloc_w, alloc_h))?
+            }
+        };
+        let dst_x = (alloc.rectangle.min.x + ATLAS_PAD) as u32;
+        let dst_y = (alloc.rectangle.min.y + ATLAS_PAD) as u32;
+
+        for row in 0..gh {
+            let src_start = (row * gw * 4) as usize;
+            let dst_start = (((dst_y + row) * self.width + dst_x) * 4) as usize;
+            let row_bytes = (gw * 4) as usize;
+            self.pixels[dst_start..dst_start + row_bytes]
+                .copy_from_slice(&spec.rgba[src_start..src_start + row_bytes]);
+        }
+
+        let entry = AtlasGlyph {
+            atlas_x: dst_x,
+            atlas_y: dst_y,
+            width: gw,
+            height: gh,
+            placement_left: spec.placement_left,
+            placement_top: spec.placement_top,
+            is_lcd: false,
+            is_color: true,
+        };
+        self.cache.insert(key, entry);
+        self.dirty.push(AtlasDirtyRegion {
+            x: dst_x.saturating_sub(ATLAS_PAD as u32),
+            y: dst_y.saturating_sub(ATLAS_PAD as u32),
+            width: gw + (ATLAS_PAD as u32) * 2,
+            height: gh + (ATLAS_PAD as u32) * 2,
+        });
+        Some(entry)
+    }
+
     fn pack_rendered_mask(&mut self, key: GlyphKey, mask: RenderedMaskSpec<'_>) -> Option<AtlasGlyph> {
         let gw = mask.width;
         let gh = mask.height;
@@ -385,6 +506,7 @@ impl GlyphAtlas {
             placement_left: mask.placement_left,
             placement_top: mask.placement_top,
             is_lcd: key.mode == RasterMode::LcdSubpixel,
+            is_color: false,
         };
         self.cache.insert(key, entry);
         self.dirty.push(AtlasDirtyRegion {

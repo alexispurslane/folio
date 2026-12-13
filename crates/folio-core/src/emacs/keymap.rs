@@ -206,6 +206,7 @@ pub enum EditorCommand {
     OpenFindPanel,
     OpenReplacePanel,
     OpenCommandPalette,
+    OpenUnicodePicker,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -344,6 +345,7 @@ fn dispatch_after_prefix(prefix: KeyPrefix, stroke: KeyStroke) -> KeyOutcome {
                     Key::Char('3') => KeyOutcome::Command(EditorCommand::SplitPaneRight),
                     Key::Char('0') => KeyOutcome::Command(EditorCommand::ClosePane),
                     Key::Char('1') => KeyOutcome::Command(EditorCommand::KeepOnlyPane),
+                    Key::Char('8') => KeyOutcome::Command(EditorCommand::OpenUnicodePicker),
                     Key::Char('o' | 'O') => KeyOutcome::Command(EditorCommand::FocusNextPane),
                     Key::Char('b' | 'B') => KeyOutcome::Command(EditorCommand::NextTab),
                     Key::Char('k' | 'K') => KeyOutcome::Command(EditorCommand::CloseTab),

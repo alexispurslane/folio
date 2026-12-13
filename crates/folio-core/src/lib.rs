@@ -12,6 +12,8 @@ pub mod script_io;
 pub mod search;
 pub mod sum_tree;
 pub mod table_export;
+mod unicode_catalog;
+pub mod unicode_picker;
 
 pub use block_eval::{BlockEvalCache, BlockEvalJob, BlockEvalPool, EvalCancelToken};
 pub use doc_hub::{
@@ -69,3 +71,8 @@ pub use search::{
 };
 pub use sum_tree::{BlockRangeIter, BlockSumTree, BlockSummary, MeasuredHeightEntry, TreeRootPin};
 pub use table_export::{excel_col_name, table_to_csv, table_to_xlsx};
+pub use unicode_picker::{
+    UNICODE_PICKER_GRID_COLS, UNICODE_PICKER_MAX_RESULTS, UnicodeCategory, UnicodeEntry,
+    UnicodeMatch, format_codepoint_label, parse_hex_codepoint, rank_unicode_entries,
+    step_unicode_grid,
+};
