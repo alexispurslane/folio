@@ -1,7 +1,7 @@
 //! Executes `UiAction`s identically on `FolioApp` and `ReferenceUiModel` for workspace,
 //! editing, Search & Replace, Document Map, `WorkerEvent` drains, chrome, settings, and relaunch.
 
-use crate::actions::{LinkActionChoice, SimDropZone, TypoMutation, UiAction};
+use crate::actions::{LinkActionChoice, SimDropZone, TypoMutation, UiAction, UnsavedChoice};
 use crate::executor_interactive::{
     execute_citation_action, execute_keymap_and_kill_action, execute_markdown_and_raw_action,
     execute_spell_action,
@@ -9,14 +9,15 @@ use crate::executor_interactive::{
 use crate::executor_palette::execute_palette_action;
 use crate::executor_screenplay::execute_screenwriting_action;
 use crate::fixtures::{FixturePaths, PBT_TODAY_YMD, TEXT_SNIPPETS, boot_headless_app};
-use crate::model::ReferenceUiModel;
-use crate::oracles::expected_reconciled_blocks_and_authors;
+use crate::model::{ModelBlock, ModelBootState, PreCrashDocDurability, ReferenceUiModel};
+use crate::oracles::{expected_reconciled_blocks_and_authors, verify_crash_durability_oracle};
 use crate::search_model::{PREVIEW_OVERRIDES, SEARCH_PRESETS};
 use folio_core::{BlockFlags, BlockType, DocPos, DocumentMetadataField, EditorCommand};
 use folio_ui::app::{
     BlockFlagAction, FileMenuSubmenu, FocusDimmingChoice, FolioApp, FontChoice,
     HeadingAlignmentChoice, LeftDrawer, Message, MetadataAction, PlacementChoice, RasterChoice,
-    SearchPanelMode, ShortcutDispatch, StyleChoice, ThemeChoice, map_global_shortcut,
+    SearchPanelMode, ShortcutDispatch, StyleChoice, ThemeChoice, UnsavedDialogAction,
+    map_global_shortcut,
 };
 use folio_ui::settings::{AppSettings, AuthorField, DocumentCitationSettings};
 use folio_ui::{DocumentSignal, PaneId};
@@ -78,6 +79,10 @@ pub fn action_requires_settle(action: &UiAction, async_interleave: bool) -> bool
         action,
         UiAction::DrainWorkerEvents
             | UiAction::SaveActiveToSlot(_)
+            | UiAction::AdvanceClockMs(_)
+            | UiAction::ExternalDiskModify { .. }
+            | UiAction::CloseTabWithChoice { .. }
+            | UiAction::RequestQuitWithChoice { .. }
             | UiAction::Relaunch { .. }
             | UiAction::OpenSearchPanel { .. }
             | UiAction::SetSearchMode(_)
@@ -111,6 +116,24 @@ pub fn action_requires_settle(action: &UiAction, async_interleave: bool) -> bool
 }
 
 pub fn execute_step(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    harness: &StepHarness<'_>,
+    action: &UiAction,
+) {
+    let prev_seqs = model.doc_mutation_seqs();
+    execute_step_inner(app, model, harness, action);
+    if !matches!(
+        action,
+        UiAction::Relaunch { .. }
+            | UiAction::RequestQuitWithChoice { .. }
+            | UiAction::AdvanceClockMs(_)
+    ) {
+        model.sync_edited_docs_after_step(&prev_seqs);
+    }
+}
+
+fn execute_step_inner(
     app: &mut FolioApp,
     model: &mut ReferenceUiModel,
     harness: &StepHarness<'_>,
@@ -365,7 +388,13 @@ fn execute_workspace_action(
             let tabs_len = app.workspace.tabs_of(pid).map_or(1, |t| t.len()).max(1);
             let t_idx = tab_slot % tabs_len;
             let _ = app.update(Message::CloseTab(pid, t_idx));
-            model.close_tab(p_idx, t_idx);
+            finish_possible_unsaved_close_dialog(
+                app,
+                model,
+                paths,
+                (p_idx, t_idx),
+                UnsavedChoice::DontSave,
+            );
         }
         UiAction::SaveActiveToSlot(slot) => {
             let path = paths.save_paths[slot % paths.save_paths.len()].clone();
@@ -425,11 +454,22 @@ fn execute_workspace_action(
         }
         UiAction::CloseTabKeyboard => {
             let focused = app.workspace.focused_pane;
+            let p_idx = model.focused_pane_dfs_idx();
+            let t_idx = app
+                .workspace
+                .active_tab_index_of(focused)
+                .unwrap_or(0);
             let _ = app.update(Message::Document(DocumentSignal::AppCommand {
                 pane_id: focused.0,
                 command: EditorCommand::CloseTab,
             }));
-            model.close_active_tab_in_focused_pane();
+            finish_possible_unsaved_close_dialog(
+                app,
+                model,
+                paths,
+                (p_idx, t_idx),
+                UnsavedChoice::DontSave,
+            );
         }
         UiAction::CloseCurrentPane => {
             let focused = app.workspace.focused_pane;
@@ -1678,6 +1718,11 @@ fn execute_typo_mutation(app: &mut FolioApp, model: &mut ReferenceUiModel, m: Ty
             let _ = app.update(Message::SetSmartQuotes(v));
             model.settings.writing.smart_quotes = v;
         }
+        TypoMutation::Autosave(v) => {
+            let _ = app.update(Message::SetAutosave(v));
+            app.flush_autosave_worker_sync();
+            model.set_autosave_enabled(v);
+        }
         TypoMutation::AuthorProfileSlot(slot) => {
             let (name, email, affiliation, orcid, website) = match slot % 3 {
                 0 => ("", "", "", "", ""),
@@ -1779,36 +1824,262 @@ fn execute_chrome_and_relaunch_action(
                 assert_eq!(app.inspect_ui_state().settings_tab, *tab);
             }
         }
+        UiAction::AdvanceClockMs(delta_ms) => {
+            app.advance_autosave_clock_ms(*delta_ms);
+            app.flush_autosave_worker_sync();
+            model.advance_clock_ms(*delta_ms);
+        }
+        UiAction::ExternalDiskModify { slot, marker } => {
+            let path = paths.fixtures[slot % paths.fixtures.len()].clone();
+            let heading = format!("External Update {marker}");
+            let body = format!("Modified externally at revision {marker}.");
+            let md = format!("# {heading}\n\n{body}");
+            let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_millis(model.clock_ms);
+            folio_core::atomic_write_bytes(&path, md.as_bytes(), Some(stamp))
+                .or_else(|_| {
+                    std::fs::write(&path, &md)?;
+                    let f = std::fs::OpenOptions::new().write(true).open(&path)?;
+                    f.set_modified(stamp)
+                })
+                .expect("external disk modify write");
+            let blocks = vec![
+                ModelBlock::with_uid(1, BlockType::Heading1, heading),
+                ModelBlock::with_uid(2, BlockType::Text, body),
+            ];
+            model.external_disk_modify(path, blocks);
+        }
+        UiAction::CloseTabWithChoice {
+            pane_slot,
+            tab_slot,
+            choice,
+        } => {
+            let pane_ids = app.workspace.pane_ids();
+            let p_idx = pane_slot % pane_ids.len();
+            let pid = pane_ids[p_idx];
+            let tabs_len = app.workspace.tabs_of(pid).map_or(1, |t| t.len()).max(1);
+            let t_idx = tab_slot % tabs_len;
+            let _ = app.update(Message::CloseTab(pid, t_idx));
+            finish_possible_unsaved_close_dialog(app, model, paths, (p_idx, t_idx), *choice);
+        }
+        UiAction::RequestQuitWithChoice {
+            choice,
+            via_window_close,
+        } => {
+            execute_request_quit_with_choice(app, model, harness, *choice, *via_window_close);
+        }
         UiAction::PressEscape => execute_press_escape(app),
         UiAction::Relaunch { cli_slot } => {
-            app.flush_store_writer_sync();
-            let prev_clock = model.palette_clock_secs;
-            let cli_path = cli_slot.map(|i| resolve_open_path(paths, i));
-            let cli_vec = cli_path.clone().into_iter().collect();
-            *app = boot_headless_app(
-                paths.settings_path.clone(),
-                paths.personal_dict_path.clone(),
-                paths.citations_db_path.clone(),
-                cli_vec,
-            );
-            app.set_palette_clock_secs(Some(prev_clock));
-            let sink = Arc::clone(harness.opened_external);
-            app.set_external_opener(Arc::new(move |target: &str| {
-                sink.lock().expect("opener lock").push(target.to_owned());
-            }));
-            let persisted = if paths.settings_path.exists() {
-                AppSettings::load_from_path(&paths.settings_path)
-            } else {
-                AppSettings::default()
-            };
-            let disk = model.disk_files.clone();
-            let personal = model.personal_words.clone();
-            let library = model.citation_library.clone();
-            *model = ReferenceUiModel::boot(persisted, disk, personal, library, cli_path);
-            model.palette_clock_secs = prev_clock;
+            execute_crash_and_relaunch(app, model, harness, *cli_slot);
         }
         _ => {}
     }
+}
+
+pub fn finish_possible_unsaved_close_dialog(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    paths: &FixturePaths,
+    (pane_dfs_idx, tab_idx): (usize, usize),
+    choice: UnsavedChoice,
+) {
+    let expected_prompt = model.would_close_tab_prompt(pane_dfs_idx, tab_idx);
+    assert_eq!(
+        app.is_unsaved_changes_dialog_open(),
+        expected_prompt,
+        "CloseTab prompt state mismatch (pane_dfs={pane_dfs_idx}, tab={tab_idx})"
+    );
+    if !expected_prompt {
+        model.close_tab(pane_dfs_idx, tab_idx);
+        return;
+    }
+    let Some(doc_id) = model.tab_doc_id_at(pane_dfs_idx, tab_idx) else {
+        return;
+    };
+    match choice {
+        UnsavedChoice::Cancel => {
+            let _ = app.update(Message::UnsavedDialog(UnsavedDialogAction::Cancel));
+            assert!(!app.is_unsaved_changes_dialog_open());
+        }
+        UnsavedChoice::DontSave => {
+            let _ = app.update(Message::UnsavedDialog(UnsavedDialogAction::Discard));
+            assert!(!app.is_unsaved_changes_dialog_open());
+            model.discard_autosave_for_doc(doc_id);
+            model.close_tab(pane_dfs_idx, tab_idx);
+        }
+        UnsavedChoice::Save => {
+            let target_path = model
+                .docs
+                .get(&doc_id)
+                .and_then(|d| d.path.clone())
+                .unwrap_or_else(|| paths.save_paths[doc_id % paths.save_paths.len()].clone());
+            let picked = target_path.clone();
+            app.set_save_as_picker_override(Some(Arc::new(move |_| Some(picked.clone()))));
+            let _ = app.update(Message::UnsavedDialog(UnsavedDialogAction::Save));
+            app.set_save_as_picker_override(None);
+            assert!(!app.is_unsaved_changes_dialog_open());
+            model.save_doc_to(doc_id, target_path);
+            model.close_tab(pane_dfs_idx, tab_idx);
+        }
+    }
+}
+
+pub fn finish_active_tab_close_discard(app: &mut FolioApp, model: &mut ReferenceUiModel) {
+    let p_idx = model.focused_pane_dfs_idx();
+    let t_idx = model.layout.panes()[p_idx].active_tab;
+    let expected_prompt = model.would_close_tab_prompt(p_idx, t_idx);
+    assert_eq!(
+        app.is_unsaved_changes_dialog_open(),
+        expected_prompt,
+        "CloseTab shortcut/palette prompt mismatch"
+    );
+    if expected_prompt {
+        let doc_id = model.tab_doc_id_at(p_idx, t_idx);
+        let _ = app.update(Message::UnsavedDialog(UnsavedDialogAction::Discard));
+        assert!(!app.is_unsaved_changes_dialog_open());
+        if let Some(id) = doc_id {
+            model.discard_autosave_for_doc(id);
+        }
+    }
+    model.close_tab(p_idx, t_idx);
+}
+
+fn execute_request_quit_with_choice(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    harness: &StepHarness<'_>,
+    choice: UnsavedChoice,
+    via_window_close: bool,
+) {
+    let paths = harness.paths;
+    let dirty_docs = model.open_dirty_doc_ids();
+    let msg = if via_window_close {
+        Message::WindowClose
+    } else {
+        Message::RequestQuit
+    };
+    let _ = app.update(msg);
+
+    if dirty_docs.is_empty() {
+        assert!(!app.is_unsaved_changes_dialog_open());
+        assert!(app.has_committed_quit());
+        reboot_app_and_model_after_quit(app, model, harness, None);
+        return;
+    }
+
+    assert!(
+        app.is_unsaved_changes_dialog_open(),
+        "RequestQuit/WindowClose with {} dirty docs must open Save? dialog",
+        dirty_docs.len()
+    );
+    assert_eq!(app.unsaved_changes_dialog_docs().len(), dirty_docs.len());
+
+    match choice {
+        UnsavedChoice::Cancel => {
+            let _ = app.update(Message::UnsavedDialog(UnsavedDialogAction::Cancel));
+            assert!(!app.is_unsaved_changes_dialog_open());
+            assert!(!app.has_committed_quit());
+        }
+        UnsavedChoice::DontSave => {
+            let _ = app.update(Message::UnsavedDialog(UnsavedDialogAction::Discard));
+            assert!(!app.is_unsaved_changes_dialog_open());
+            assert!(app.has_committed_quit());
+            for doc_id in dirty_docs {
+                model.discard_autosave_for_doc(doc_id);
+            }
+            reboot_app_and_model_after_quit(app, model, harness, None);
+        }
+        UnsavedChoice::Save => {
+            let mut assigned: Vec<(usize, std::path::PathBuf)> = Vec::new();
+            let mut untitled_picks: Vec<std::path::PathBuf> = Vec::new();
+            let mut slot_cursor = 0usize;
+            for &doc_id in &dirty_docs {
+                let target = model
+                    .docs
+                    .get(&doc_id)
+                    .and_then(|d| d.path.clone())
+                    .unwrap_or_else(|| {
+                        let p = paths.save_paths[slot_cursor % paths.save_paths.len()].clone();
+                        slot_cursor += 1;
+                        untitled_picks.push(p.clone());
+                        p
+                    });
+                assigned.push((doc_id, target));
+            }
+            let pick_queue = Arc::new(Mutex::new(std::collections::VecDeque::from(untitled_picks)));
+            app.set_save_as_picker_override(Some(Arc::new(move |_| {
+                pick_queue.lock().expect("pick queue").pop_front()
+            })));
+            let _ = app.update(Message::UnsavedDialog(UnsavedDialogAction::Save));
+            app.set_save_as_picker_override(None);
+            assert!(!app.is_unsaved_changes_dialog_open());
+            assert!(app.has_committed_quit());
+            for (doc_id, path) in assigned {
+                model.save_doc_to(doc_id, path);
+            }
+            reboot_app_and_model_after_quit(app, model, harness, None);
+        }
+    }
+}
+
+fn reboot_app_and_model_after_quit(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    harness: &StepHarness<'_>,
+    cli_path: Option<std::path::PathBuf>,
+) {
+    let paths = harness.paths;
+    app.flush_store_writer_sync();
+    app.flush_autosave_worker_sync();
+    let prev_palette_clock = model.palette_clock_secs;
+    let prev_clock_ms = model.clock_ms;
+    let prev_next_disk_rev = model.next_disk_rev;
+    let cli_vec = cli_path.clone().into_iter().collect();
+    *app = boot_headless_app(
+        paths.settings_path.clone(),
+        paths.personal_dict_path.clone(),
+        paths.citations_db_path.clone(),
+        cli_vec,
+    );
+    app.set_palette_clock_secs(Some(prev_palette_clock));
+    app.set_autosave_clock_ms(Some(prev_clock_ms));
+    let sink = Arc::clone(harness.opened_external);
+    app.set_external_opener(Arc::new(move |target: &str| {
+        sink.lock().expect("opener lock").push(target.to_owned());
+    }));
+    let persisted = if paths.settings_path.exists() {
+        AppSettings::load_from_path(&paths.settings_path)
+    } else {
+        AppSettings::default()
+    };
+    let disk = model.disk_files.clone();
+    let autosaves = model.autosave_files.clone();
+    let personal = model.personal_words.clone();
+    let library = model.citation_library.clone();
+    *model = ReferenceUiModel::boot_with_autosaves(ModelBootState {
+        settings: persisted,
+        disk_files: disk,
+        autosave_files: autosaves,
+        clock_ms: prev_clock_ms,
+        next_disk_rev: prev_next_disk_rev,
+        personal_words: personal,
+        citation_library: library,
+        cli_path,
+    });
+    model.palette_clock_secs = prev_palette_clock;
+}
+
+fn execute_crash_and_relaunch(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    harness: &StepHarness<'_>,
+    cli_slot: Option<usize>,
+) {
+    let pre_crash: Vec<PreCrashDocDurability> = model.pre_crash_durability_snapshot();
+    let crash_ms = model.clock_ms;
+    let autosave_enabled = model.settings.writing.autosave_enabled;
+    let cli_path = cli_slot.map(|i| resolve_open_path(harness.paths, i));
+    reboot_app_and_model_after_quit(app, model, harness, cli_path);
+    verify_crash_durability_oracle(app, model, &pre_crash, crash_ms, autosave_enabled);
 }
 
 fn execute_press_escape(app: &mut FolioApp) {

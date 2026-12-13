@@ -7,6 +7,7 @@
 //! - `focused_pane` exists in `root`.
 //! - Every `PaneId` and `TabId` in `root` is unique.
 
+use folio_core::TabSaveState;
 use std::collections::{BTreeMap, HashSet};
 
 /// Unique identifier for a split leaf pane.
@@ -53,7 +54,13 @@ pub struct TabEntry {
     pub tab_id: TabId,
     pub doc_id: DocId,
     pub title: String,
-    pub dirty: bool,
+    pub save_state: TabSaveState,
+}
+
+impl TabEntry {
+    pub fn is_dirty(&self) -> bool {
+        self.save_state != TabSaveState::Clean
+    }
 }
 
 /// Normalized spatial rectangle of one visible leaf pane inside the workspace (`[0.0, 1.0]^2`).
@@ -192,7 +199,7 @@ impl WorkspaceLayout {
                     tab_id,
                     doc_id,
                     title: title.into(),
-                    dirty: false,
+                    save_state: TabSaveState::Clean,
                 }],
                 active_tab: 0,
             },
@@ -270,7 +277,7 @@ impl WorkspaceLayout {
             tab_id,
             doc_id,
             title: title.into(),
-            dirty: false,
+            save_state: TabSaveState::Clean,
         };
         if let Some((tabs, active)) = find_leaf_mut(&mut self.root, pane_id) {
             tabs.push(entry);
@@ -342,7 +349,7 @@ impl WorkspaceLayout {
             tab_id: new_tab,
             doc_id,
             title: title.into(),
-            dirty: false,
+            save_state: TabSaveState::Clean,
         };
         let new_leaf = PaneNode::Leaf {
             pane_id: new_pane,
@@ -488,9 +495,24 @@ impl WorkspaceLayout {
         true
     }
 
+    /// Marks every tab referencing `doc_id` with updated title and save state.
+    pub fn update_doc_save_state(
+        &mut self,
+        doc_id: DocId,
+        title: Option<&str>,
+        save_state: TabSaveState,
+    ) {
+        update_doc_meta_node(&mut self.root, doc_id, title, save_state);
+    }
+
     /// Marks every tab referencing `doc_id` with updated title and dirty status.
     pub fn update_doc_meta(&mut self, doc_id: DocId, title: Option<&str>, dirty: bool) {
-        update_doc_meta_node(&mut self.root, doc_id, title, dirty);
+        let save_state = if dirty {
+            TabSaveState::Dirty
+        } else {
+            TabSaveState::Clean
+        };
+        update_doc_meta_node(&mut self.root, doc_id, title, save_state);
     }
 
     pub fn pane_ids(&self) -> Vec<PaneId> {
@@ -792,7 +814,12 @@ fn collect_recessed_seams(
     }
 }
 
-fn update_doc_meta_node(node: &mut PaneNode, doc_id: DocId, title: Option<&str>, dirty: bool) {
+fn update_doc_meta_node(
+    node: &mut PaneNode,
+    doc_id: DocId,
+    title: Option<&str>,
+    save_state: TabSaveState,
+) {
     match node {
         PaneNode::Leaf { tabs, .. } => {
             for t in tabs {
@@ -800,13 +827,13 @@ fn update_doc_meta_node(node: &mut PaneNode, doc_id: DocId, title: Option<&str>,
                     if let Some(new_title) = title {
                         t.title = new_title.to_owned();
                     }
-                    t.dirty = dirty;
+                    t.save_state = save_state;
                 }
             }
         }
         PaneNode::Split { first, second, .. } => {
-            update_doc_meta_node(first, doc_id, title, dirty);
-            update_doc_meta_node(second, doc_id, title, dirty);
+            update_doc_meta_node(first, doc_id, title, save_state);
+            update_doc_meta_node(second, doc_id, title, save_state);
         }
     }
 }

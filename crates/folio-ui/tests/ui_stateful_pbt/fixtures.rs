@@ -11,7 +11,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 
-use crate::model::{DiskFileContent, DiskFileMap, ModelBlock};
+use crate::model::{DiskFileContent, DiskFileMap, INITIAL_MODEL_CLOCK_MS, ModelBlock};
+use std::time::{Duration, UNIX_EPOCH};
 
 pub fn env_cases(var: &str, default: u32) -> u32 {
     std::env::var(var)
@@ -433,15 +434,19 @@ pub fn setup_fixtures(
     DiskFileMap,
     BTreeMap<String, BookmarkCitation>,
 ) {
+    let stamp = UNIX_EPOCH + Duration::from_millis(INITIAL_MODEL_CLOCK_MS);
     let mut fixture_paths = Vec::new();
     let mut disk = BTreeMap::new();
     for fx in FIXTURES {
         let p = dir.join(fx.filename);
         fs::write(&p, fx.markdown).expect("write fixture");
+        let f = fs::OpenOptions::new().write(true).open(&p).expect("open fixture");
+        let _ = f.set_modified(stamp);
         disk.insert(
             p.clone(),
             DiskFileContent {
                 blocks: ModelBlock::from_pairs(fx.initial_blocks),
+                content_rev: 1,
             },
         );
         fixture_paths.push(p);
@@ -450,7 +455,15 @@ pub fn setup_fixtures(
         let (md, blocks) = build_large_fixture_content();
         let p = dir.join("large_1600.md");
         fs::write(&p, md).expect("write large fixture");
-        disk.insert(p.clone(), DiskFileContent { blocks });
+        let f = fs::OpenOptions::new().write(true).open(&p).expect("open large fixture");
+        let _ = f.set_modified(stamp);
+        disk.insert(
+            p.clone(),
+            DiskFileContent {
+                blocks,
+                content_rev: 1,
+            },
+        );
         Some(p)
     } else {
         None

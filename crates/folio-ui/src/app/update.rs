@@ -143,6 +143,7 @@ impl FolioApp {
             | Message::SetKeymap(_)
             | Message::SetSpellcheck(_)
             | Message::SetSmartQuotes(_)
+            | Message::SetAutosave(_)
             | Message::StepGhostMinChars(_)
             | Message::SetAuthorField(_, _)
             | Message::StepFontSize(_)
@@ -237,6 +238,9 @@ impl FolioApp {
             Message::EntitiesInspector(action) => self.update_entities_inspector(action),
             Message::SessionTimer(action) => self.update_session_timer(action),
             Message::SessionTimerTick => self.handle_session_timer_tick(),
+            Message::AutosaveTick => self.handle_autosave_tick(),
+            Message::RequestQuit => self.handle_request_quit(),
+            Message::UnsavedDialog(action) => self.handle_unsaved_dialog_action(action),
 
             Message::AcceptAutocompleteIndex(_)
             | Message::CloseAutocomplete
@@ -472,6 +476,19 @@ impl FolioApp {
                 }
                 Task::none()
             }
+            WorkerEvent::AutosaveCompleted {
+                job_id,
+                doc_id,
+                doc_version,
+                ok,
+                completed_at_ms,
+            } => self.handle_autosave_completed(super::autosave_ops::AutosaveCompletion {
+                job_id,
+                doc_id,
+                doc_version,
+                ok,
+                completed_at_ms,
+            }),
         }
     }
 
@@ -498,24 +515,7 @@ impl FolioApp {
                 self.on_active_document_changed();
                 self.focus_editor()
             }
-            Message::CloseTab(pane_id, idx) => {
-                if let Some(removed) = self.workspace.close_tab(pane_id, idx) {
-                    self.tab_models.remove(&removed.tab_id);
-                    let still_open = self
-                        .tab_models
-                        .values()
-                        .any(|tab| tab.doc_id == removed.doc_id.0);
-                    if !still_open {
-                        self.services.citation_worker.close_doc(removed.doc_id.0);
-                        self.services
-                            .search_worker
-                            .remove_doc_ignores(removed.doc_id.0);
-                    }
-                }
-                self.status_toast.clear();
-                self.on_active_document_changed();
-                self.focus_editor()
-            }
+            Message::CloseTab(pane_id, idx) => self.request_close_tab(pane_id, idx),
             Message::TabDragStart(pane_id, tab_idx, title) => {
                 let from_was_focused = self.workspace.focused_pane == pane_id;
                 self.workspace.select_tab(pane_id, tab_idx);
@@ -609,9 +609,7 @@ impl FolioApp {
                 window::oldest()
                     .then(|id| id.map(window::show_system_menu).unwrap_or_else(Task::none))
             }
-            Message::WindowClose => {
-                window::oldest().then(|id| id.map(window::close).unwrap_or_else(Task::none))
-            }
+            Message::WindowClose => self.handle_request_quit(),
             _ => Task::none(),
         }
     }
@@ -945,6 +943,7 @@ impl FolioApp {
                 self.persist_settings();
                 Task::none()
             }
+            Message::SetAutosave(enabled) => self.set_autosave_enabled(enabled),
             Message::SetAuthorField(field, value) => {
                 self.settings.author.set_field(field, value);
                 self.persist_settings();

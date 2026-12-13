@@ -193,11 +193,17 @@ pub struct WritingBehaviorSettings {
     /// Whether live typing converts straight quotes and `--`/`---` into curly quotes and dashes.
     #[serde(default = "default_true")]
     pub smart_quotes: bool,
+    /// Whether modified documents automatically flush atomic backups every bounded 1-second window.
+    #[serde(default = "default_true")]
+    pub autosave_enabled: bool,
 }
 
 impl Default for WritingBehaviorSettings {
     fn default() -> Self {
-        Self { smart_quotes: true }
+        Self {
+            smart_quotes: true,
+            autosave_enabled: true,
+        }
     }
 }
 

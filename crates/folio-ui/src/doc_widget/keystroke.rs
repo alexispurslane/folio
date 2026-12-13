@@ -132,7 +132,15 @@ fn uppercase_script_input<'a>(existing_before: &str, typed: &'a str) -> std::bor
 }
 
 pub(crate) fn insert_text_at_cursor(doc: &mut DocumentBuffer, tab: &mut LiveTabModel, s: &str) {
-    insert_text_at_cursor_inner(doc, tab, s, false);
+    insert_text_at_cursor_inner(doc, tab, s, false, true);
+}
+
+pub(crate) fn insert_literal_text_at_cursor(
+    doc: &mut DocumentBuffer,
+    tab: &mut LiveTabModel,
+    s: &str,
+) {
+    insert_text_at_cursor_inner(doc, tab, s, false, false);
 }
 
 pub(crate) fn insert_typed_text_at_cursor(
@@ -141,7 +149,7 @@ pub(crate) fn insert_typed_text_at_cursor(
     s: &str,
     smart_quotes: bool,
 ) {
-    insert_text_at_cursor_inner(doc, tab, s, smart_quotes);
+    insert_text_at_cursor_inner(doc, tab, s, smart_quotes, true);
 }
 
 fn insert_text_at_cursor_inner(
@@ -149,6 +157,7 @@ fn insert_text_at_cursor_inner(
     tab: &mut LiveTabModel,
     s: &str,
     smart_quotes: bool,
+    auto_uppercase_script: bool,
 ) {
     let cur = doc.clamp_pos(tab.session.cursor);
     if matches!(
@@ -170,10 +179,11 @@ fn insert_text_at_cursor_inner(
             .session
             .selection()
             .map_or(cur, |sel| doc.clamp_pos(sel.start));
-        let is_upper_script = matches!(
-            doc.block(insert_pos.block).data,
-            BlockData::Script { kind, .. } if kind.is_uppercase()
-        );
+        let is_upper_script = auto_uppercase_script
+            && matches!(
+                doc.block(insert_pos.block).data,
+                BlockData::Script { kind, .. } if kind.is_uppercase()
+            );
         if is_upper_script {
             let block_text = doc.block_text(insert_pos.block);
             let before = &block_text[..insert_pos.offset.min(block_text.len())];

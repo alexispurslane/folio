@@ -10,12 +10,13 @@
 use crate::actions::UiAction;
 use crate::executor_palette::expected_unavailable;
 use crate::fixtures::shared_spell_dict;
-use crate::model::{ModelBlock, ReferenceUiModel};
+use crate::model::{AutosaveModelKey, ModelBlock, PreCrashDocDurability, ReferenceUiModel};
 use crate::search_model::NaiveMatch;
 use folio_cite::BookmarkCitation;
 use folio_core::{
-    BlockData, BlockType, DocumentBuffer, ScriptElementKind, compute_entity_index_uncached,
-    extract_document_citations,
+    BlockData, BlockType, CRASH_LOSS_BOUND_MS, DocumentBuffer, ScriptElementKind, TabSaveState,
+    autosave_filename_for_path, autosave_meta_path, compute_entity_index_uncached,
+    extract_document_citations, untitled_autosave_filename,
 };
 use folio_spell::{DocSpellIssue, SpellIssueKind, compute_script_lints_uncached};
 use folio_typo::{
@@ -198,6 +199,7 @@ pub fn assert_app_matches_model(
     let (expected_full_blocks, expected_authors) = expected_reconciled_blocks_and_authors(model);
 
     assert_panes_and_doc_match(&snap, model, &expected_full_blocks, ctx);
+    assert_autosave_state_and_timer_oracle(app, &snap, model, ctx);
     assert_chrome_and_overlays_match(app, &snap, model, ctx);
     assert_screenplay_invariants_and_zero_prose_chrome(app, &snap, model, ctx);
     assert_command_palette_oracle_matches(app, model, ctx);
@@ -215,11 +217,10 @@ pub fn assert_app_matches_model(
     }
 }
 
-fn assert_panes_and_doc_match(
+fn assert_pane_layouts_match(
     snap: &FolioUiSnapshot,
     model: &ReferenceUiModel,
-    expected_full_blocks: &[ModelBlock],
-    ctx: &mut StepCheckCtx<'_>,
+    ctx: &StepCheckCtx<'_>,
 ) {
     let step_idx = ctx.step_idx;
     let action = ctx.action;
@@ -239,6 +240,12 @@ fn assert_panes_and_doc_match(
         assert_eq!(
             actual.tabs, expected.tabs,
             "step {step_idx} ({action:?}): pane {idx} tabs diverged"
+        );
+        let actual_save_states: Vec<TabSaveState> =
+            actual.tab_save_states.iter().map(|(_, s)| *s).collect();
+        assert_eq!(
+            actual_save_states, expected.tab_save_states,
+            "step {step_idx} ({action:?}): pane {idx} tab_save_states diverged"
         );
         assert_eq!(
             actual.active_tab, expected.active_tab,
@@ -260,6 +267,17 @@ fn assert_panes_and_doc_match(
         model.focused_pane_dfs_idx(),
         "step {step_idx} ({action:?}): focused pane index diverged"
     );
+}
+
+fn assert_panes_and_doc_match(
+    snap: &FolioUiSnapshot,
+    model: &ReferenceUiModel,
+    expected_full_blocks: &[ModelBlock],
+    ctx: &mut StepCheckCtx<'_>,
+) {
+    let step_idx = ctx.step_idx;
+    let action = ctx.action;
+    assert_pane_layouts_match(snap, model, ctx);
 
     let active_model = model.active_doc();
     if ctx.settled {
@@ -357,6 +375,134 @@ fn assert_panes_and_doc_match(
     );
 }
 
+fn assert_autosave_state_and_timer_oracle(
+    app: &FolioApp,
+    snap: &FolioUiSnapshot,
+    model: &ReferenceUiModel,
+    ctx: &StepCheckCtx<'_>,
+) {
+    let step_idx = ctx.step_idx;
+    let action = ctx.action;
+    assert_eq!(
+        snap.active_doc_save_state,
+        model.active_doc().save_state,
+        "step {step_idx} ({action:?}): active_doc_save_state diverged"
+    );
+    assert_eq!(
+        app.has_autosave_timer_armed(),
+        model.settings.writing.autosave_enabled && model.has_pending_autosave(),
+        "step {step_idx} ({action:?}): autosave timer armed state diverged (must be 0% idle CPU when clean/autosaved/disabled)"
+    );
+    let autosave_dir = app.autosave_dir();
+    for key in model.autosave_files.keys() {
+        let path = match key {
+            AutosaveModelKey::Path(p) => autosave_dir.join(autosave_filename_for_path(p)),
+            AutosaveModelKey::Untitled(slot) => autosave_dir.join(untitled_autosave_filename(slot)),
+        };
+        assert!(
+            path.is_file(),
+            "step {step_idx} ({action:?}): expected autosave file {} missing for {key:?}",
+            path.display()
+        );
+        if matches!(key, AutosaveModelKey::Path(_)) {
+            let meta = autosave_meta_path(&path);
+            assert!(
+                meta.is_file(),
+                "step {step_idx} ({action:?}): expected companion meta file {} missing for {key:?}",
+                meta.display()
+            );
+        }
+    }
+}
+
+/// Formal crash-durability oracle: proves that at any sudden crash time `crash_ms`,
+/// for every open document (path-backed or untitled) where autosave stayed enabled,
+/// zero committed edits from `t <= crash_ms - CRASH_LOSS_BOUND_MS` (1,000 ms) are lost.
+pub fn verify_crash_durability_oracle(
+    app: &FolioApp,
+    model: &ReferenceUiModel,
+    pre_crash: &[PreCrashDocDurability],
+    crash_ms: u64,
+    autosave_enabled: bool,
+) {
+    if !autosave_enabled {
+        return;
+    }
+    let cutoff_ms = crash_ms.saturating_sub(CRASH_LOSS_BOUND_MS);
+    let autosave_dir = app.autosave_dir();
+
+    for doc in pre_crash {
+        if !doc.autosave_always_on_since_dirty {
+            continue;
+        }
+        let Some(latest_due_idx) = doc
+            .committed_history
+            .iter()
+            .rposition(|(ts, _)| *ts <= cutoff_ms)
+        else {
+            continue;
+        };
+        assert!(
+            doc.oldest_unautosaved_ms.is_none_or(|t| t > cutoff_ms),
+            "crash at {crash_ms}ms found un-autosaved edit older than 1s (oldest={:?}) for {:?}",
+            doc.oldest_unautosaved_ms,
+            doc.key
+        );
+
+        // If a path-backed file was externally modified after the autosave branched, reopening
+        // intentionally discards the stale autosave; check only surviving autosaves.
+        if !model.autosave_files.contains_key(&doc.key) {
+            continue;
+        }
+
+        let cache_path = match &doc.key {
+            AutosaveModelKey::Path(p) => autosave_dir.join(autosave_filename_for_path(p)),
+            AutosaveModelKey::Untitled(slot) => autosave_dir.join(untitled_autosave_filename(slot)),
+        };
+        let bytes = std::fs::read(&cache_path).unwrap_or_else(|e| {
+            panic!(
+                "crash durability failure at {crash_ms}ms: missing autosave {} for {:?}: {e}",
+                cache_path.display(),
+                doc.key
+            )
+        });
+        let recovered = DocumentBuffer::from_markdown(&String::from_utf8_lossy(&bytes));
+        let recovered_blocks: Vec<(BlockType, String)> = (0..recovered.block_count())
+            .map(|i| {
+                let b = recovered.block(i);
+                (b.data.block_type(), b.data.editable_text().into_owned())
+            })
+            .collect();
+        let recovered_user = strip_managed_bibliography_tail(&recovered_blocks);
+
+        // Must match an atomic committed snapshot at or after `latest_due_idx` (`t >= latest_due_ms`).
+        let valid_match = doc.committed_history[latest_due_idx..].iter().any(|(_, hist)| {
+            let expected: Vec<(BlockType, String)> =
+                hist.iter().map(|b| (b.kind, b.text.clone())).collect();
+            recovered_user == expected.as_slice()
+        });
+        assert!(
+            valid_match,
+            "crash durability failure at {crash_ms}ms for {:?}: recovered autosave blocks {:?} do not match any committed snapshot from t >= {}ms",
+            doc.key,
+            recovered_user,
+            doc.committed_history[latest_due_idx].0
+        );
+
+        // For untitled drafts, verify Folio ALSO auto-restored the live tab on boot!
+        if let Some(ref slot) = doc.untitled_slot {
+            let live_untitled = app
+                .documents
+                .values()
+                .any(|open| open.untitled_slot.as_deref() == Some(slot.as_str()));
+            assert!(
+                live_untitled,
+                "crash recovery at {crash_ms}ms must auto-restore untitled tab for slot {slot}"
+            );
+        }
+    }
+}
+
 fn assert_chrome_and_overlays_match(
     app: &FolioApp,
     snap: &FolioUiSnapshot,
@@ -391,7 +537,8 @@ fn assert_chrome_and_overlays_match(
         + usize::from(app.is_session_timer_popover_open())
         + usize::from(app.is_kill_ring_picker_open())
         + usize::from(app.is_command_palette_open())
-        + usize::from(app.is_confirm_convert_to_metadata_open());
+        + usize::from(app.is_confirm_convert_to_metadata_open())
+        + usize::from(app.is_unsaved_changes_dialog_open());
     assert!(
         open_modals <= 1,
         "step {step_idx} ({action:?}): multiple chrome modals/popovers open simultaneously (settings={}, file_menu={}, citation_editor={}, edit_entity={}, session_timer={}, kill_ring={}, command_palette={}, confirm_convert_metadata={})",

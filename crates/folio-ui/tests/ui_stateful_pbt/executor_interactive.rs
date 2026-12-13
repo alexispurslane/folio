@@ -156,7 +156,7 @@ fn execute_emacs_chord(app: &mut FolioApp, model: &mut ReferenceUiModel, chord: 
     apply_emacs_chord_to_model(app, model, chord);
 }
 
-fn apply_emacs_chord_to_model(app: &FolioApp, model: &mut ReferenceUiModel, chord: EmacsChord) {
+fn apply_emacs_chord_to_model(app: &mut FolioApp, model: &mut ReferenceUiModel, chord: EmacsChord) {
     if !matches!(chord, EmacsChord::Undo) {
         model.active_doc_mut().break_undo_chain();
     }
@@ -167,7 +167,7 @@ fn apply_emacs_chord_to_model(app: &FolioApp, model: &mut ReferenceUiModel, chor
         EmacsChord::KeepOnlyPane => model.keep_only_current_pane(),
         EmacsChord::FocusNextPane => model.focus_next_pane(),
         EmacsChord::NextTab => model.next_tab_in_focused_pane(),
-        EmacsChord::CloseTab => model.close_active_tab_in_focused_pane(),
+        EmacsChord::CloseTab => crate::executor::finish_active_tab_close_discard(app, model),
         EmacsChord::MarkWholeBuffer => {}
         EmacsChord::Undo => {
             let doc_id = model.active_doc_id();

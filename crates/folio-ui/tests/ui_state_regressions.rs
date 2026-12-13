@@ -4000,4 +4000,21 @@ fn insert_at_zero_shifts_annotated_block_zero_and_ctrl_z_restores_cursor_and_ids
     );
 }
 
+#[test]
+fn dragging_pinned_metadata_block_does_not_mark_clean_doc_dirty() {
+    let tmp = TempDir::new().expect("tempdir");
+    let doc_path = tmp.path().join("with_meta.md");
+    fs::write(&doc_path, "---\ntitle: Study\n---\n\n# Heading\n\nBody paragraph.").expect("write");
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![doc_path]);
+    assert_eq!(app.active_doc_save_state(), folio_core::TabSaveState::Clean);
+    assert!(!app.inspect_ui_state().active_doc_dirty);
+
+    // Dragging pinned DocumentMetadata block (index 0) onto gap 2 is a no-op and must not mark
+    // the clean document dirty or arm the autosave timer.
+    app.drag_blocks_to_gap_in_active_pane(&[0], 2);
+    assert_eq!(app.active_doc_save_state(), folio_core::TabSaveState::Clean);
+    assert!(!app.inspect_ui_state().active_doc_dirty);
+    assert!(!app.has_autosave_timer_armed());
+}
+
 

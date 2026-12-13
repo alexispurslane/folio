@@ -10,8 +10,8 @@ use std::ops::Range;
 /// Minimum block count before `to_markdown` fans out serialization across worker threads.
 const PARALLEL_EXPORT_MIN_BLOCKS: usize = 4_096;
 
-impl DocumentBuffer {
-    /// Exports the entire document to canonical portable Markdown (`.md`), fanning out across
+impl DocumentSnapshot {
+    /// Exports this immutable snapshot to canonical portable Markdown (`.md`), fanning out across
     /// `BlockEvalPool::global()` threads on large documents.
     pub fn to_markdown(&self) -> String {
         let total = self.block_count();
@@ -36,7 +36,7 @@ impl DocumentBuffer {
             start = end;
         }
 
-        let snapshot = self.snapshot();
+        let snapshot = self.clone();
         let frontmatter = format_leading_metadata_markdown(&snapshot);
         let parts = pool.map_parallel(ranges, move |(range, prior_ord)| {
             format_markdown_snapshot_range(&snapshot, range, prior_ord, true)
@@ -63,11 +63,10 @@ impl DocumentBuffer {
         out
     }
 
-    /// Sequential Markdown exporter (used for small files and differential tests).
+    /// Sequential Markdown exporter on an immutable snapshot.
     pub fn to_markdown_sequential(&self) -> String {
-        let snapshot = self.snapshot();
-        let body = format_markdown_snapshot_range(&snapshot, 0..self.block_count(), 0, true);
-        if let Some(fm) = format_leading_metadata_markdown(&snapshot) {
+        let body = format_markdown_snapshot_range(self, 0..self.block_count(), 0, true);
+        if let Some(fm) = format_leading_metadata_markdown(self) {
             if body.is_empty() {
                 fm
             } else {
@@ -76,6 +75,19 @@ impl DocumentBuffer {
         } else {
             body
         }
+    }
+}
+
+impl DocumentBuffer {
+    /// Exports the entire document to canonical portable Markdown (`.md`), fanning out across
+    /// `BlockEvalPool::global()` threads on large documents.
+    pub fn to_markdown(&self) -> String {
+        self.snapshot().to_markdown()
+    }
+
+    /// Sequential Markdown exporter (used for small files and differential tests).
+    pub fn to_markdown_sequential(&self) -> String {
+        self.snapshot().to_markdown_sequential()
     }
 
     pub fn text(&self) -> String {

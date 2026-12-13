@@ -7,7 +7,8 @@
 use super::{
     AutocompleteState, BlockDragState, BlockMenuState, CitationEditorState, ContextMenuState,
     ConvertToMetadataConfirmState, DraggedTab, EditEntityModalState, FileMenuSubmenu, FolioApp,
-    InsertPickerState, KillRingPickerState, Message, block_export, margin_comments, palette_view,
+    InsertPickerState, KillRingPickerState, Message, UnsavedChangesDialogState, block_export,
+    margin_comments, palette_view,
 };
 use iced::Task;
 
@@ -32,6 +33,7 @@ pub(crate) enum ActiveOverlay {
     UnicodePicker(super::unicode_picker_ops::UnicodePickerState),
     CommentEditor(Box<margin_comments::CommentEditorState>),
     ConfirmConvertToMetadata(ConvertToMetadataConfirmState),
+    UnsavedChangesConfirm(UnsavedChangesDialogState),
     SelectionLinkEditor {
         url: String,
     },
@@ -71,6 +73,28 @@ impl ActiveOverlay {
 
     pub(super) fn is_confirm_convert_to_metadata(&self) -> bool {
         matches!(self, Self::ConfirmConvertToMetadata(_))
+    }
+
+    pub(super) fn is_unsaved_changes_confirm(&self) -> bool {
+        matches!(self, Self::UnsavedChangesConfirm(_))
+    }
+
+    pub(super) fn as_unsaved_changes_confirm(&self) -> Option<&UnsavedChangesDialogState> {
+        match self {
+            Self::UnsavedChangesConfirm(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(super) fn take_unsaved_changes_confirm(&mut self) -> Option<UnsavedChangesDialogState> {
+        if self.is_unsaved_changes_confirm() {
+            match std::mem::take(self) {
+                Self::UnsavedChangesConfirm(s) => Some(s),
+                _ => None,
+            }
+        } else {
+            None
+        }
     }
 
     pub(super) fn is_session_timer_popover(&self) -> bool {
@@ -140,6 +164,7 @@ impl ActiveOverlay {
                 | Self::SessionTimerPopover
                 | Self::KillRingPicker(_)
                 | Self::ConfirmConvertToMetadata(_)
+                | Self::UnsavedChangesConfirm(_)
         )
     }
 
@@ -659,6 +684,7 @@ impl FolioApp {
             | ActiveOverlay::UnicodePicker(_)
             | ActiveOverlay::CommentEditor(_)
             | ActiveOverlay::ConfirmConvertToMetadata(_)
+            | ActiveOverlay::UnsavedChangesConfirm(_)
             | ActiveOverlay::SelectionLinkEditor { .. } => self.focus_editor(),
         }
     }

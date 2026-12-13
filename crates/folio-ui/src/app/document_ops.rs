@@ -2,9 +2,6 @@
 
 use super::citations_ops::StoreWriteOp;
 use super::doc_export::strip_document_extension;
-use super::widgets::{
-    imported_screenplay_title, is_imported_screenplay_path, load_document_from_bytes_checked,
-};
 use super::{
     ActiveOverlay, CachedImage, ExportFormat, FolioApp, KillRingPickerState, LeftDrawer, Message,
     OpenDocument, RightDrawer,
@@ -56,6 +53,8 @@ pub(super) fn pick_import_script_path(label: &str, extensions: &[&str]) -> Optio
 struct OpenDocumentSpec {
     id: DocId,
     path: Option<PathBuf>,
+    base_sha256: Option<String>,
+    autosave_state: folio_core::AutosaveState,
     title: String,
     buf: DocumentBuffer,
     cite_cfg: DocumentCitationSettings,
@@ -495,13 +494,12 @@ impl FolioApp {
         if let Some(open) = self.documents.get_mut(&id) {
             open.word_count = word_count;
             open.paragraph_count = block_count;
-            open.dirty = true;
             total_blocks = open.doc.read(DocumentBuffer::block_count);
         }
         self.clamp_tab_models_for_doc(id, total_blocks);
         self.record_session_word_delta(old_words, word_count);
         self.record_typed_words(delta_words as u64);
-        self.workspace.update_doc_meta(id, None, true);
+        self.on_document_edited_for_autosave(id);
         if self.active_doc_id() == Some(id) {
             self.cancel_spell_fix_all_internal(None);
             if self.reset_script_only_search_scope_if_prose() {
@@ -616,9 +614,13 @@ impl FolioApp {
             OpenDocument {
                 id: spec.id,
                 path: spec.path,
+                base_sha256: spec.base_sha256,
+                untitled_slot: None,
                 title: spec.title,
                 doc: shared_doc.clone(),
-                dirty: false,
+                dirty: spec.autosave_state.is_dirty(),
+                autosave_state: spec.autosave_state,
+                autosave_job_id: 0,
                 word_count,
                 paragraph_count,
                 headings,
@@ -647,6 +649,8 @@ impl FolioApp {
         let _ = self.insert_open_document(OpenDocumentSpec {
             id,
             path: None,
+            base_sha256: None,
+            autosave_state: folio_core::AutosaveState::Clean,
             title,
             buf,
             cite_cfg,
@@ -656,27 +660,21 @@ impl FolioApp {
     }
 
     pub(super) fn open_path_in_pane(&mut self, pane_id: PaneId, path: PathBuf) -> Task<Message> {
-        let Ok(bytes) = fs::read(&path) else {
-            self.status_toast = format!("Could not read {}", path.display());
-            return Task::none();
-        };
-        let buf = match load_document_from_bytes_checked(Some(&path), &bytes) {
-            Ok(buf) => buf,
+        let now_ms = self.now_ms();
+        let loaded = match super::autosave_ops::load_path_with_autosave_recovery(
+            &path,
+            &self.autosave_dir,
+            now_ms,
+        ) {
+            Ok(loaded) => loaded,
             Err(err) => {
-                self.status_toast = format!("Could not import {}: {err}", path.display());
+                self.status_toast = err;
                 return Task::none();
             }
         };
-        let imported = is_imported_screenplay_path(&path);
-        let title = if imported {
-            imported_screenplay_title(&path, &buf)
-        } else {
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("Document.md")
-                .to_owned()
-        };
-        let open_path = (!imported).then(|| path.clone());
+        let title = loaded.title;
+        let open_path = loaded.path;
+        let save_state = loaded.autosave_state.tab_save_state();
         let id = DocId(self.next_doc_id);
         self.next_doc_id += 1;
         let has_custom_citation_settings = open_path
@@ -692,13 +690,18 @@ impl FolioApp {
         let shared_doc = self.insert_open_document(OpenDocumentSpec {
             id,
             path: open_path,
+            base_sha256: loaded.base_sha256,
+            autosave_state: loaded.autosave_state,
             title: title.clone(),
-            buf,
+            buf: loaded.buf,
             cite_cfg,
             has_custom_citation_settings,
         });
 
         if let Some(tab_id) = self.workspace.open_tab_in_pane(pane_id, id, &title) {
+            if save_state != folio_core::TabSaveState::Clean {
+                self.workspace.update_doc_save_state(id, None, save_state);
+            }
             self.tab_models.insert(
                 tab_id,
                 LiveTabModel::new(id.0, shared_doc, self.settings.keymap_mode),
@@ -709,8 +712,12 @@ impl FolioApp {
         self.on_active_document_changed();
         self.record_recent_file(path.clone());
         let words = self.documents.get(&id).map_or(0, |d| d.word_count);
-        let verb = if imported { "Imported" } else { "Opened" };
-        self.status_toast = format!("{verb} {} ({words} words)", path.display());
+        if loaded.recovered {
+            self.status_toast = format!("Recovered unsaved changes for {title} ({words} words)");
+        } else {
+            let verb = if loaded.imported { "Imported" } else { "Opened" };
+            self.status_toast = format!("{verb} {} ({words} words)", path.display());
+        }
         Task::none()
     }
 
@@ -977,13 +984,14 @@ impl FolioApp {
         };
         let doc_handle = open.doc.clone();
         let title = open.title.clone();
-        let dirty = open.dirty;
+        let save_state = open.autosave_state.tab_save_state();
         if let Some((_new_pane, new_tab)) =
             self.workspace
                 .split_pane(pane_id, axis, active.doc_id, title)
         {
-            if dirty {
-                self.workspace.update_doc_meta(active.doc_id, None, true);
+            if save_state != folio_core::TabSaveState::Clean {
+                self.workspace
+                    .update_doc_save_state(active.doc_id, None, save_state);
             }
             self.tab_models.insert(
                 new_tab,
@@ -1031,7 +1039,16 @@ impl FolioApp {
             .get(&doc_id)
             .map(|open| open.doc.read(DocumentBuffer::to_markdown))
             .unwrap_or_default();
-        match fs::write(&path, content) {
+        let old_autosave = self.autosave_path_for_doc(doc_id);
+        let mtime = self.mtime_override();
+        let write_result = fs::write(&path, content.as_bytes()).inspect(|()| {
+            if let Some(stamp) = mtime
+                && let Ok(f) = fs::OpenOptions::new().write(true).open(&path)
+            {
+                let _ = f.set_modified(stamp);
+            }
+        });
+        match write_result {
             Ok(()) => {
                 let new_title = path
                     .file_name()
@@ -1041,19 +1058,27 @@ impl FolioApp {
                 let custom_cite_cfg = self.documents.get_mut(&doc_id).and_then(|open| {
                     open.path = Some(path.clone());
                     open.title = new_title.clone();
-                    open.dirty = false;
                     open.has_custom_citation_settings
                         .then_some(DocumentCitationSettings {
                             citation_style: open.citation_style,
                             placement: open.placement,
                         })
                 });
+                self.on_document_saved_for_autosave(
+                    doc_id,
+                    old_autosave,
+                    &path,
+                    content.as_bytes(),
+                );
                 self.register_doc_citation_meta(doc_id);
                 if let Some(cfg) = custom_cite_cfg {
                     self.settings.document_citations.insert(path.clone(), cfg);
                 }
-                self.workspace
-                    .update_doc_meta(doc_id, Some(&new_title), false);
+                self.workspace.update_doc_save_state(
+                    doc_id,
+                    Some(&new_title),
+                    folio_core::TabSaveState::Clean,
+                );
                 self.record_recent_file(path.clone());
                 self.status_toast = format!("Saved {}", path.display());
                 Ok(())
@@ -1090,7 +1115,6 @@ impl FolioApp {
         let mut delta = 0usize;
         let mut total_blocks = 0usize;
         if let Some(open) = self.documents.get_mut(&doc_id) {
-            open.dirty = true;
             open.doc.read(|buf| {
                 old_words = open.word_count;
                 new_words = buf.total_words();
@@ -1103,7 +1127,7 @@ impl FolioApp {
         self.clamp_tab_models_for_doc(doc_id, total_blocks);
         self.record_session_word_delta(old_words, new_words);
         self.record_typed_words(delta as u64);
-        self.workspace.update_doc_meta(doc_id, None, true);
+        self.on_document_edited_for_autosave(doc_id);
         if self.active_doc_id() == Some(doc_id) {
             self.cancel_spell_fix_all_internal(None);
             if self.reset_script_only_search_scope_if_prose() {

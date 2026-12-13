@@ -329,12 +329,12 @@ fn dispatch_command_via_search_submit(app: &mut FolioApp, cmd: PaletteCommandId)
 }
 
 fn apply_palette_command_to_model(
-    app: &FolioApp,
+    app: &mut FolioApp,
     model: &mut ReferenceUiModel,
     cmd: PaletteCommandId,
     guard: &PreRunGuard,
 ) {
-    if apply_panel_or_workspace_to_model(model, cmd, guard)
+    if apply_panel_or_workspace_to_model(app, model, cmd, guard)
         || apply_settings_or_view_to_model(app, model, cmd)
     {
         return;
@@ -343,6 +343,7 @@ fn apply_palette_command_to_model(
 }
 
 fn apply_panel_or_workspace_to_model(
+    app: &mut FolioApp,
     model: &mut ReferenceUiModel,
     cmd: PaletteCommandId,
     guard: &PreRunGuard,
@@ -371,7 +372,7 @@ fn apply_panel_or_workspace_to_model(
         PaletteCommandId::KeepOnlyPane => model.keep_only_current_pane(),
         PaletteCommandId::FocusNextPane => model.focus_next_pane(),
         PaletteCommandId::NextTab => model.next_tab_in_focused_pane(),
-        PaletteCommandId::CloseTab => model.close_active_tab_in_focused_pane(),
+        PaletteCommandId::CloseTab => crate::executor::finish_active_tab_close_discard(app, model),
         _ => return false,
     }
     true

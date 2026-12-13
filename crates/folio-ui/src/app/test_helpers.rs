@@ -953,6 +953,26 @@ impl FolioApp {
         }
         for open in self.documents.values() {
             open.doc.read(DocumentBuffer::check_invariants);
+            assert_eq!(
+                open.dirty,
+                open.autosave_state.is_dirty(),
+                "OpenDocument {:?} dirty flag out of sync with autosave_state {:?}",
+                open.id,
+                open.autosave_state
+            );
+        }
+        for pid in self.workspace.pane_ids() {
+            for tab in self.workspace.tabs_of(pid).unwrap_or(&[]) {
+                if let Some(open) = self.documents.get(&tab.doc_id) {
+                    assert_eq!(
+                        tab.save_state,
+                        open.autosave_state.tab_save_state(),
+                        "TabEntry {:?} save_state out of sync with OpenDocument {:?}",
+                        tab.tab_id,
+                        open.id
+                    );
+                }
+            }
         }
         if let Some(palette) = self.overlay.as_command_palette() {
             let count = crate::command_palette::rank_palette_commands(
@@ -1183,18 +1203,21 @@ impl FolioApp {
             .pane_rects()
             .into_iter()
             .map(|(pid, rect)| {
-                let tabs = self
-                    .workspace
-                    .tabs_of(pid)
-                    .unwrap_or(&[])
+                let tab_slice = self.workspace.tabs_of(pid).unwrap_or(&[]);
+                let tabs = tab_slice
                     .iter()
-                    .map(|t| (t.title.clone(), t.dirty))
+                    .map(|t| (t.title.clone(), t.is_dirty()))
+                    .collect();
+                let tab_save_states = tab_slice
+                    .iter()
+                    .map(|t| (t.tab_id, t.save_state))
                     .collect();
                 let active_tab = self.workspace.active_tab_index_of(pid).unwrap_or(0);
                 PaneSnapshot {
                     pane_id: pid,
                     rect,
                     tabs,
+                    tab_save_states,
                     active_tab,
                 }
             })
@@ -1224,6 +1247,10 @@ impl FolioApp {
             active_doc_title: active_doc.map(|d| d.title.clone()),
             active_doc_path: active_doc.and_then(|d| d.path.clone()),
             active_doc_dirty: active_doc.is_some_and(|d| d.dirty),
+            active_doc_save_state: active_doc
+                .map_or(folio_core::TabSaveState::Clean, |d| {
+                    d.autosave_state.tab_save_state()
+                }),
             active_doc_blocks,
             active_doc_block_ids,
             active_doc_block_annotations,

@@ -1,29 +1,107 @@
 //! Cohesive state sub-structs owned by `FolioApp`.
 
+use super::autosave_ops::SaveAsPickerOverride;
 use super::citations_ops::StoreWriteOp;
-use super::{CachedImage, CloudSyncState, SettingsTab, link_ops, metadata_ops};
+use super::{
+    CachedImage, CloudSyncState, FileMenuSubmenu, LeftDrawer, RightDrawer, SettingsTab, link_ops,
+    metadata_ops,
+};
 use crate::doc_map::DocumentMapSource;
 use crate::font_preview::FontPreviewKey;
 use crate::render_list::{HoveredBlock, VisibleCitationRect};
+use crate::settings::{AppSettings, PanelSettings};
 use crate::video_player::{LoadedVideo, VideoPlaybackSession};
-use crate::workspace::{DocId, DropZone, PaneId};
+use crate::workspace::{DocId, DropZone, PaneId, PaneRect, TabId};
 use arc_swap::ArcSwap;
 use crossbeam_channel::Sender;
 use folio_cite::{
-    CitationSearchIndex, CitationStore, FirefoxSyncWatcher, LibraryFilter, SearchHit,
+    BibliographyPlacement, CitationSearchIndex, CitationStore, CitationStyle, FirefoxSyncWatcher,
+    LibraryFilter, SearchHit,
 };
-use folio_core::KeyPrefix;
-use folio_spell::PersonalDictionary;
+use folio_core::{BlockType, KeyPrefix, TabSaveState};
+use folio_spell::{PersonalDictionary, SpellDictionary};
+use folio_typo::FontLibrary;
 use iced::widget::image;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
+
+/// Dependency-injected boot configuration allowing `FolioApp` to launch cleanly in both
+/// production desktop mode and isolated headless test / PBT harnesses.
+pub struct FolioBootConfig {
+    pub fonts: FontLibrary,
+    pub spell_dict: Arc<SpellDictionary>,
+    pub personal_dict: PersonalDictionary,
+    pub cli_paths: Vec<PathBuf>,
+    pub settings_path: Option<PathBuf>,
+    pub citations_db_path: Option<PathBuf>,
+    pub enable_firefox_watcher: bool,
+    pub load_sync_creds: bool,
+}
+
+/// Snapshot of one visible leaf pane: its ID, normalized `[0.0, 1.0]^2` layout rect,
+/// ordered tabs `(title, dirty)`, per-tab save states, and active tab index.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PaneSnapshot {
+    pub pane_id: PaneId,
+    pub rect: PaneRect,
+    pub tabs: Vec<(String, bool)>,
+    pub tab_save_states: Vec<(TabId, TabSaveState)>,
+    pub active_tab: usize,
+}
+
+/// Snapshot of transient chrome overlays and tab-drag state for headless model-checking oracles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OverlaySnapshot {
+    pub settings_open: bool,
+    pub file_menu_open: bool,
+    pub is_dragging_tab: bool,
+}
+
+/// Read-only snapshot of observable `FolioApp` UI state for headless model-checking oracles.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FolioUiSnapshot {
+    pub panes: Vec<PaneSnapshot>,
+    pub focused_pane: PaneId,
+    pub is_single_pane: bool,
+    pub active_doc_id: Option<DocId>,
+    pub active_doc_title: Option<String>,
+    pub active_doc_path: Option<PathBuf>,
+    pub active_doc_dirty: bool,
+    pub active_doc_save_state: TabSaveState,
+    pub active_doc_blocks: Vec<(BlockType, String)>,
+    pub active_doc_block_ids: Vec<u64>,
+    pub active_doc_block_annotations: Vec<folio_core::BlockAnnotations>,
+    pub active_doc_word_count: usize,
+    pub active_doc_paragraph_count: usize,
+    pub active_scroll_percent: u8,
+    pub words_typed_today: u64,
+    pub active_doc_citation_style: Option<CitationStyle>,
+    pub active_doc_placement: Option<BibliographyPlacement>,
+    pub active_doc_has_custom_citations: bool,
+    pub active_doc_headings: Vec<(u8, String)>,
+    pub default_citation_style: CitationStyle,
+    pub default_placement: BibliographyPlacement,
+    pub panels: PanelSettings,
+    pub left_drawer_tab: LeftDrawer,
+    pub right_drawer_tab: RightDrawer,
+    pub overlays: OverlaySnapshot,
+    pub settings_tab: SettingsTab,
+    pub file_menu_sub: FileMenuSubmenu,
+    pub recent_files: Vec<PathBuf>,
+    pub spell_issue_count: usize,
+    pub spell_issues: Vec<(usize, std::ops::Range<usize>, String)>,
+    pub status_toast: String,
+    pub persisted_settings: AppSettings,
+}
 
 /// Non-persisted window chrome state and remembered Settings navigation tab.
 #[derive(Default)]
 pub(crate) struct ChromeState {
     pub(super) window_maximized: bool,
     pub(super) settings_tab: SettingsTab,
+    pub(super) quit_committed: bool,
 }
 
 /// Transient pointer hover targets across panes, blocks, citations, links, and margin comments.
@@ -125,6 +203,8 @@ pub(crate) struct InputState {
 #[derive(Default)]
 pub(crate) struct TestHooks {
     pub(super) palette_clock_override: Option<u64>,
+    pub(super) autosave_clock_ms: Option<u64>,
+    pub(super) save_as_picker: Option<SaveAsPickerOverride>,
     pub(super) today_ymd_override: Option<String>,
     pub(super) external_opener: Option<link_ops::ExternalOpener>,
 }

@@ -83,4 +83,20 @@ fn unicode_picker_inserts_at_caret_and_escape_cancels_cleanly() {
         app.inspect_ui_state().active_doc_blocks[0].1,
         "Hello \u{1f525}"
     );
+
+    // Explicitly chosen lowercase Unicode scalars (like λ) must not be uppercased even inside
+    // auto-uppercase screenplay elements such as Character cues.
+    let pane = app.workspace.focused_pane;
+    let _ = app.update(Message::InsertBlockType(
+        pane,
+        0,
+        folio_core::BlockType::Character,
+    ));
+    app.set_active_cursor_and_mark(DocPos::new(0, 0), None);
+    let _ = app.update(Message::UnicodePicker(UnicodePickerAction::Open));
+    let _ = app.update(Message::UnicodePicker(UnicodePickerAction::QueryChanged(
+        "U+03BB".to_owned(),
+    )));
+    let _ = app.update(Message::UnicodePicker(UnicodePickerAction::Submit));
+    assert_eq!(app.inspect_ui_state().active_doc_blocks[0].1, "λ");
 }

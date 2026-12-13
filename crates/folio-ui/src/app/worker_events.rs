@@ -64,6 +64,13 @@ pub enum WorkerEvent {
     FaviconReady { domain: String, bytes: Vec<u8> },
     FrameGeometryReady(Box<FrameGeometryUpdate>),
     PaneViewportSized { tab_id: u64, width: f32, height: f32 },
+    AutosaveCompleted {
+        job_id: u64,
+        doc_id: u64,
+        doc_version: u64,
+        ok: bool,
+        completed_at_ms: u64,
+    },
 }
 
 /// Cloneable, `Hash`-stable handle to one `FolioApp`'s `WorkerEvent` receiver.
@@ -341,6 +348,9 @@ impl CoalesceSlots {
                         height,
                     },
                 );
+            }
+            ev @ WorkerEvent::AutosaveCompleted { .. } => {
+                self.out.push(Some(ev));
             }
         }
     }

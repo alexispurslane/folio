@@ -1,7 +1,7 @@
 //! Cursor-anchored fuzzy Unicode and Emoji picker state, actions, and Iced view.
 
 use super::{ActiveOverlay, FolioApp, Message};
-use crate::doc_widget::insert_typed_text_at_cursor;
+use crate::doc_widget::{UnclampedPin, insert_literal_text_at_cursor};
 use crate::kit;
 use crate::unicode_picker::{
     UNICODE_PICKER_GRID_COLS, UNICODE_PICKER_MAX_RESULTS, UNICODE_PICKER_POPUP_ID,
@@ -11,7 +11,10 @@ use crate::unicode_picker::{
 use crate::workspace::PaneId;
 use folio_core::EditOrigin;
 use folio_typo::Rect;
-use iced::widget::{Id, button, column, container, row, scrollable, text, text_input};
+use iced::widget::{
+    Id, button, column, container, mouse_area, opaque, row, scrollable, space, stack, text,
+    text_input,
+};
 use iced::{Alignment, Element, Length, Task};
 
 /// Ephemeral UI state for the cursor-anchored Unicode and Emoji picker popup.
@@ -91,29 +94,48 @@ impl FolioApp {
 
     fn open_unicode_picker(&mut self) -> Task<Message> {
         let pane_id = self.workspace.focused_pane;
-        let caret_rect = self
-            .active_tab_model()
-            .map_or(
-                Rect {
-                    x: 140.0,
-                    y: 96.0,
-                    width: 2.0,
-                    height: 22.0,
-                },
-                |t| {
-                    let r = t.last_caret_rect;
-                    if r.height > 0.0 {
-                        r
-                    } else {
-                        Rect {
-                            x: 140.0,
-                            y: 96.0,
-                            width: 2.0,
-                            height: 22.0,
-                        }
+        let default_origin_x = if self.settings.panels.outline_open {
+            super::inspector_view::LEFT_SIDEBAR_WIDTH
+        } else {
+            0.0
+        };
+        let default_origin_y = 40.0_f32;
+        let caret_rect = self.active_tab_model().map_or(
+            Rect {
+                x: default_origin_x + 140.0,
+                y: default_origin_y + 96.0,
+                width: 2.0,
+                height: 22.0,
+            },
+            |t| {
+                let local = if t.last_caret_rect.height > 0.0 {
+                    t.last_caret_rect
+                } else {
+                    Rect {
+                        x: 140.0,
+                        y: 96.0,
+                        width: 2.0,
+                        height: 22.0,
                     }
-                },
-            );
+                };
+                let ox = if t.canvas_origin_x > 0.0 || t.canvas_origin_y > 0.0 {
+                    t.canvas_origin_x
+                } else {
+                    default_origin_x
+                };
+                let oy = if t.canvas_origin_x > 0.0 || t.canvas_origin_y > 0.0 {
+                    t.canvas_origin_y
+                } else {
+                    default_origin_y
+                };
+                Rect {
+                    x: ox + local.x,
+                    y: oy + local.y,
+                    width: local.width,
+                    height: local.height,
+                }
+            },
+        );
         self.open_overlay(ActiveOverlay::UnicodePicker(UnicodePickerState {
             pane_id,
             caret_rect,
@@ -144,7 +166,7 @@ impl FolioApp {
             let doc_handle = tab.doc.clone();
             doc_handle.edit(EditOrigin::User, |doc| {
                 let prev_ver = doc.version();
-                insert_typed_text_at_cursor(doc, tab, glyph, false);
+                insert_literal_text_at_cursor(doc, tab, glyph);
                 tab.scroll_caret_into_view(doc);
                 doc.version() != prev_ver
             })
@@ -155,6 +177,25 @@ impl FolioApp {
             self.mark_document_dirty(doc_id);
         }
         self.focus_editor()
+    }
+
+    /// Renders the cursor-anchored Unicode and Emoji picker inside the root window stack via
+    /// `UnclampedPin::clamped` so short or narrow split panes never clip the popup.
+    pub(super) fn view_unicode_picker_overlay<'a>(
+        &'a self,
+        picker: &'a UnicodePickerState,
+    ) -> Element<'a, Message> {
+        let popup_w = 344.0_f32;
+        let card = self.view_unicode_picker(picker, popup_w);
+        let px = picker.caret_rect.x.max(8.0);
+        let py = (picker.caret_rect.y + picker.caret_rect.height + 6.0).max(8.0);
+        let dismiss = mouse_area(
+            container(space::horizontal())
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .on_press(Message::DismissOverlay);
+        stack![dismiss, UnclampedPin::clamped(opaque(card), px, py, 8.0)].into()
     }
 
     pub(super) fn view_unicode_picker<'a>(

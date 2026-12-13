@@ -132,6 +132,16 @@ impl FolioApp {
             } else {
                 empty_slot()
             },
+            if let Some(unsaved) = self.overlay.as_unsaved_changes_confirm() {
+                self.view_unsaved_changes_dialog(unsaved)
+            } else {
+                empty_slot()
+            },
+            if let Some(picker) = self.overlay.as_unicode_picker() {
+                self.view_unicode_picker_overlay(picker)
+            } else {
+                empty_slot()
+            },
         ];
 
         GlobalShortcutLayer::new(self.shortcut_context(), layers)
@@ -338,20 +348,21 @@ impl FolioApp {
         if let Some((pane_id, tabs, active_tab)) = self.workspace.focused_leaf() {
             if single_pane && tabs.len() == 1 && !is_dragging {
                 let entry = &tabs[0];
-                let label = if entry.dirty {
-                    format!("{} ·", entry.title)
-                } else {
-                    entry.title.clone()
-                };
+                let mut title_row = row![
+                    text(entry.title.clone())
+                        .size(12.5)
+                        .wrapping(text::Wrapping::None)
+                        .color(kit::rgba(p.ink)),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center);
+                if let Some(dot) = self.view_tab_save_dot(entry.tab_id, entry.save_state) {
+                    title_row = title_row.push(dot);
+                }
                 let title_el = mouse_area(
-                    container(
-                        text(label)
-                            .size(12.5)
-                            .wrapping(text::Wrapping::None)
-                            .color(kit::rgba(p.ink)),
-                    )
-                    .id(Id::new("single-tab-window-title"))
-                    .padding([4, 4]),
+                    container(title_row)
+                        .id(Id::new("single-tab-window-title"))
+                        .padding([4, 4]),
                 )
                 .on_press(Message::TitlebarDrag)
                 .on_double_click(Message::WindowToggleMaximize)
@@ -485,12 +496,6 @@ impl FolioApp {
         for (idx, entry) in tabs.iter().enumerate() {
             let is_active = idx == active_tab;
             let is_drop_hovered = self.hover.drop == Some((pane_id, DropZone::TabSlot(idx)));
-            let label = if entry.dirty {
-                format!("{} ·", entry.title)
-            } else {
-                entry.title.clone()
-            };
-
             let text_col = if is_focused {
                 if is_active {
                     kit::rgba(p.ink)
@@ -507,18 +512,23 @@ impl FolioApp {
                 10.5,
                 kit::rgba_alpha(p.muted_ink, if is_focused { 0.85 } else { 0.55 }),
             );
-            let pill_content = row![
-                text(label)
+            let mut pill_content = row![
+                text(entry.title.clone())
                     .size(if is_focused { 12.0 } else { 11.5 })
                     .wrapping(text::Wrapping::None)
                     .color(text_col),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center);
+            if let Some(dot) = self.view_tab_save_dot(entry.tab_id, entry.save_state) {
+                pill_content = pill_content.push(dot);
+            }
+            pill_content = pill_content.push(
                 button(close_icon)
                     .padding([2, 3])
                     .style(move |_, status| kit::menu_row_style(status, p))
                     .on_press(Message::CloseTab(pane_id, idx)),
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center);
+            );
 
             let pad = if is_focused { [4, 9] } else { [2, 6] };
             let pill = container(pill_content).padding(pad).style(move |_| {
@@ -961,6 +971,21 @@ impl FolioApp {
                     .size(11.5)
                     .wrapping(text::Wrapping::None)
                     .color(kit::rgba(if is_accent { p.accent } else { p.muted_ink })),
+            );
+        }
+
+        if let Some(autosave_label) = self
+            .active_document()
+            .and_then(|d| d.autosave_state.status_bar_label())
+        {
+            hud = hud.push(
+                container(
+                    text(autosave_label)
+                        .size(11.5)
+                        .wrapping(text::Wrapping::None)
+                        .color(kit::rgba(p.muted_ink)),
+                )
+                .id(Id::new(super::STATUS_AUTOSAVE_INDICATOR_ID)),
             );
         }
 

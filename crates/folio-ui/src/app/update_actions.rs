@@ -1409,7 +1409,11 @@ fn commit_block_drag_move(
             return false;
         }
         let target = gap.saturating_sub(usize::from(gap > from + 1));
+        let prev_ver = doc.version();
         let out = doc.move_block(from, target, cur);
+        if doc.version() == prev_ver {
+            return false;
+        }
         tab.session.cursor = out.new_cursor;
         tab.session.clear_selection();
         true

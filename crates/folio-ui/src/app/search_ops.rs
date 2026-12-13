@@ -638,7 +638,6 @@ impl FolioApp {
             old_words = open.word_count;
             open.word_count = words;
             open.paragraph_count = paragraphs;
-            open.dirty = true;
         }
         self.record_session_word_delta(old_words, words);
         true
@@ -770,7 +769,6 @@ impl FolioApp {
                 old_words = open.word_count;
                 open.word_count = words;
                 open.paragraph_count = paragraphs;
-                open.dirty = true;
             }
             self.record_session_word_delta(old_words, words);
         }
@@ -788,7 +786,7 @@ impl FolioApp {
             }
         }
         self.clamp_tab_models_for_doc(doc_id, total_blocks);
-        self.workspace.update_doc_meta(doc_id, None, true);
+        self.on_document_edited_for_autosave(doc_id);
         if self.settings.panels.outline_open {
             self.refresh_active_outline();
         }

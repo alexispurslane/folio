@@ -559,6 +559,15 @@ impl FolioApp {
                         p,
                     ),
                 ),
+                kit::with_id(
+                    "settings-autosave",
+                    kit::checkbox_option(
+                        self.settings.writing.autosave_enabled,
+                        "Autosave backups every second (crash recovery)",
+                        Message::SetAutosave,
+                        p,
+                    ),
+                ),
             ],
             p,
         );

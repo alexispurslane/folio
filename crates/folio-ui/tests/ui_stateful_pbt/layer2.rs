@@ -9,7 +9,7 @@ use crate::fixtures::{
     install_opener_recorder, setup_fixtures,
 };
 use folio_cite::{BibliographyPlacement, CitationStyle};
-use folio_core::{BlockType, DocPos, KeyStroke, KeymapMode};
+use folio_core::{BlockType, DocPos, KeyStroke, KeymapMode, TabSaveState};
 use folio_typo::AlignmentMode;
 use folio_ui::app::{
     AUTOCOMPLETE_POPUP_ID, BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID, BLOCK_MENU_EDIT_TODO_NOTE_ID,
@@ -22,9 +22,11 @@ use folio_ui::app::{
     EDIT_ENTITY_MODAL_ID, ENTITIES_ADD_BTN_ID, ENTITIES_FILTER_ALL_ID,
     ENTITIES_FILTER_CHARACTERS_ID, ENTITIES_FILTER_CONCEPTS_ID, ENTITIES_FILTER_LOCATIONS_ID,
     ENTITIES_FILTER_TERMS_ID, ENTITIES_SCRIPT_TIMING_ID, RIGHT_TAB_ENTITIES_ID, RightDrawer,
-    SEARCH_BLOCK_SCOPE_TRIGGER_ID,
-    SELECTION_LINK_BUTTON_ID, SELECTION_LINK_INPUT_ID, SELECTION_TOOLBAR_ID,
-    SESSION_TIMER_POPOVER_ID, STATUS_SESSION_TIMER_TRIGGER_ID, SettingsTab,
+    SEARCH_BLOCK_SCOPE_TRIGGER_ID, SELECTION_LINK_BUTTON_ID, SELECTION_LINK_INPUT_ID,
+    SELECTION_TOOLBAR_ID, SESSION_TIMER_POPOVER_ID, STATUS_AUTOSAVE_INDICATOR_ID,
+    STATUS_SESSION_TIMER_TRIGGER_ID, SettingsTab, UNSAVED_CHANGES_DIALOG_ID,
+    UNSAVED_DIALOG_CANCEL_ID, UNSAVED_DIALOG_DISCARD_ID, UNSAVED_DIALOG_SAVE_ID,
+    tab_autosaved_dot_id, tab_dirty_dot_id,
 };
 use folio_ui::block_picker::BLOCK_PICKER_GROUP_SCRIPT_ID;
 use folio_ui::{DocumentSignal, PaneId, PaneRect, PaperTheme, VisibleBlockRect, VisibleLinkRect};
@@ -94,6 +96,9 @@ enum ViewInteraction {
     OpenUnicodePickerAndPick {
         query_slot: usize,
     },
+    AutosaveAndUnsavedDialog {
+        cancel_via_escape: bool,
+    },
     PressEscapeKey,
 }
 
@@ -113,7 +118,7 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
         ]
         .prop_map(ViewInteraction::OpenSettingsAndClickNav),
         1 => (0usize..7).prop_map(ViewInteraction::ClickTypographyControl),
-        2 => (0usize..5).prop_map(ViewInteraction::ClickWritingControl),
+        2 => (0usize..6).prop_map(ViewInteraction::ClickWritingControl),
         1 => arb_placement().prop_map(ViewInteraction::ClickCitationsDefaultPlacement),
         3 => (
             0usize..4,
@@ -186,6 +191,9 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
         }),
         2 => (0usize..3).prop_map(|query_slot| ViewInteraction::OpenUnicodePickerAndPick {
             query_slot,
+        }),
+        2 => any::<bool>().prop_map(|cancel_via_escape| {
+            ViewInteraction::AutosaveAndUnsavedDialog { cancel_via_escape }
         }),
         1 => Just(ViewInteraction::PressEscapeKey),
     ]
@@ -572,16 +580,45 @@ fn assert_iced_view_reflects_app_state(app: &FolioApp, step: usize) {
             folio_ui::PANE_HEADER_SLOT_HEIGHT_PX
         );
 
-        for (title, dirty) in &pane.tabs {
-            let expected_label = if *dirty {
-                format!("{title} ·")
-            } else {
-                title.clone()
-            };
+        for ((title, _), &(tab_id, save_state)) in pane.tabs.iter().zip(&pane.tab_save_states) {
             assert!(
-                sim.find(expected_label.as_str()).is_ok(),
-                "step {step}: rendered view missing tab label {expected_label:?}"
+                sim.find(title.as_str()).is_ok(),
+                "step {step}: rendered view missing tab label {title:?}"
             );
+            let dirty_dot = tab_dirty_dot_id(tab_id);
+            let autosaved_dot = tab_autosaved_dot_id(tab_id);
+            match save_state {
+                TabSaveState::Clean => {
+                    assert!(
+                        sim.find(iced_test::selector::id(dirty_dot)).is_err(),
+                        "step {step}: clean tab must not render dirty dot"
+                    );
+                    assert!(
+                        sim.find(iced_test::selector::id(autosaved_dot)).is_err(),
+                        "step {step}: clean tab must not render autosaved dot"
+                    );
+                }
+                TabSaveState::Dirty => {
+                    assert!(
+                        sim.find(iced_test::selector::id(dirty_dot)).is_ok(),
+                        "step {step}: dirty tab must render bold primary-color dot"
+                    );
+                    assert!(
+                        sim.find(iced_test::selector::id(autosaved_dot)).is_err(),
+                        "step {step}: dirty tab must not render gray autosaved dot"
+                    );
+                }
+                TabSaveState::Autosaved => {
+                    assert!(
+                        sim.find(iced_test::selector::id(dirty_dot)).is_err(),
+                        "step {step}: autosaved tab must not render primary dirty dot"
+                    );
+                    assert!(
+                        sim.find(iced_test::selector::id(autosaved_dot)).is_ok(),
+                        "step {step}: autosaved tab must render muted gray autosaved dot"
+                    );
+                }
+            }
         }
     }
 
@@ -597,6 +634,34 @@ fn assert_iced_view_reflects_app_state(app: &FolioApp, step: usize) {
     }
 
     assert_iced_hud_and_sidebars(&mut sim, app, &snap, step);
+}
+
+fn assert_iced_autosave_hud(
+    sim: &mut iced_test::Simulator<'_, Message>,
+    snap: &folio_ui::app::FolioUiSnapshot,
+    step: usize,
+) {
+    match snap.active_doc_save_state {
+        TabSaveState::Autosaved => {
+            assert!(
+                sim.find(iced_test::selector::id(STATUS_AUTOSAVE_INDICATOR_ID))
+                    .is_ok(),
+                "step {step}: status HUD missing autosave indicator for Autosaved doc"
+            );
+            assert!(
+                sim.find("Autosaved").is_ok(),
+                "step {step}: status HUD missing 'Autosaved' text"
+            );
+        }
+        TabSaveState::Clean => {
+            assert!(
+                sim.find(iced_test::selector::id(STATUS_AUTOSAVE_INDICATOR_ID))
+                    .is_err(),
+                "step {step}: clean doc must not show autosave status indicator"
+            );
+        }
+        TabSaveState::Dirty => {}
+    }
 }
 
 fn assert_iced_hud_and_sidebars(
@@ -662,6 +727,7 @@ fn assert_iced_hud_and_sidebars(
                 "step {step}: status HUD missing hovered link preview {url:?}"
             );
         }
+        assert_iced_autosave_hud(sim, snap, step);
     } else {
         assert!(
             sim.find(iced_test::selector::id("status-hud")).is_err(),
@@ -901,7 +967,7 @@ fn run_settings_control_interaction(
         ViewInteraction::ClickWritingControl(choice) => {
             open_settings_tab_via_ui(app, SettingsTab::Writing);
             let before = app.inspect_ui_state().persisted_settings;
-            match choice % 5 {
+            match choice % 6 {
                 0 => {
                     select_dropdown_option_through_view(
                         app,
@@ -929,11 +995,18 @@ fn run_settings_control_interaction(
                     click_id_through_view(app, "settings-show-status-bar").unwrap();
                     assert_eq!(app.settings.show_status_bar, !before.show_status_bar);
                 }
-                _ => {
+                4 => {
                     click_id_through_view(app, "settings-smart-quotes").unwrap();
                     assert_eq!(
                         app.settings.writing.smart_quotes,
                         !before.writing.smart_quotes
+                    );
+                }
+                _ => {
+                    click_id_through_view(app, "settings-autosave").unwrap();
+                    assert_eq!(
+                        app.settings.writing.autosave_enabled,
+                        !before.writing.autosave_enabled
                     );
                 }
             }
@@ -986,11 +1059,7 @@ fn run_tab_drag_interaction(
     let target_tab_title = source_pane
         .tabs
         .last()
-        .map(
-            |(t, dirty)| {
-                if *dirty { format!("{t} ·") } else { t.clone() }
-            },
-        )
+        .map(|(t, _)| t.clone())
         .expect("at least one tab");
 
     let press_msgs: Vec<Message> = {
@@ -1459,7 +1528,7 @@ fn run_link_view_interaction(
             );
             let mut sim = build_sim(app);
             assert!(
-                sim.find("gamma.md").is_ok() || sim.find("gamma.md ·").is_ok(),
+                sim.find("gamma.md").is_ok(),
                 "step {step}: titlebar must display gamma.md tab"
             );
         }
@@ -1814,6 +1883,7 @@ proptest! {
         let opened_external = install_opener_recorder(&mut app);
         click_id_through_view(&mut app, "titlebar-toggle-right-panel")
             .expect("click right panel toggle");
+        app.set_autosave_clock_ms(Some(crate::model::INITIAL_MODEL_CLOCK_MS));
         assert_iced_view_reflects_app_state(&app, 0);
 
         for (step, interaction) in interactions.iter().enumerate() {
@@ -1851,7 +1921,8 @@ proptest! {
                 | ViewInteraction::ToggleSessionTimerPopover
                 | ViewInteraction::OpenScriptBlockPicker { .. }
                 | ViewInteraction::TriggerScriptAutocomplete { .. }
-                | ViewInteraction::OpenUnicodePickerAndPick { .. } => {
+                | ViewInteraction::OpenUnicodePickerAndPick { .. }
+                | ViewInteraction::AutosaveAndUnsavedDialog { .. } => {
                     run_screenwriting_view_interaction(&mut app, step, interaction);
                 }
                 _ => run_sidebar_and_editor_interaction(&mut app, step, interaction),
@@ -1918,6 +1989,9 @@ fn run_screenwriting_view_interaction(
         }
         ViewInteraction::OpenUnicodePickerAndPick { query_slot } => {
             run_unicode_picker_view_interaction(app, step, *query_slot);
+        }
+        ViewInteraction::AutosaveAndUnsavedDialog { cancel_via_escape } => {
+            run_autosave_and_unsaved_dialog_view_interaction(app, step, *cancel_via_escape);
         }
         _ => {}
     }
@@ -2774,6 +2848,7 @@ fn replay_layer2_interactions(interactions: &[ViewInteraction]) {
         vec![paths.fixtures[0].clone(), paths.fixtures[1].clone()],
     );
     let opened_external = install_opener_recorder(&mut app);
+    app.set_autosave_clock_ms(Some(crate::model::INITIAL_MODEL_CLOCK_MS));
     click_id_through_view(&mut app, "titlebar-toggle-right-panel")
         .expect("click right panel toggle");
     for (step, interaction) in interactions.iter().enumerate() {
@@ -2814,7 +2889,8 @@ fn replay_layer2_interactions(interactions: &[ViewInteraction]) {
             | ViewInteraction::VerifyAdaptiveMetadataCard
             | ViewInteraction::InsertBlockViaEdgeBar { .. }
             | ViewInteraction::ConvertBlockToMetadataPopup { .. }
-            | ViewInteraction::OpenUnicodePickerAndPick { .. } => {
+            | ViewInteraction::OpenUnicodePickerAndPick { .. }
+            | ViewInteraction::AutosaveAndUnsavedDialog { .. } => {
                 run_screenwriting_view_interaction(&mut app, step, interaction);
             }
             _ => run_sidebar_and_editor_interaction(&mut app, step, interaction),
@@ -3096,6 +3172,119 @@ fn layer2_unicode_picker_opens_via_ctrl_dot_filters_and_inserts_at_caret() {
         ViewInteraction::OpenUnicodePickerAndPick { query_slot: 0 },
         ViewInteraction::OpenUnicodePickerAndPick { query_slot: 1 },
         ViewInteraction::OpenUnicodePickerAndPick { query_slot: 2 },
+    ];
+    replay_layer2_interactions(&interactions);
+}
+
+#[test]
+fn layer2_unicode_picker_stays_clickable_in_three_way_vertical_split() {
+    let interactions = vec![
+        ViewInteraction::DragSecondTabOntoDropZone {
+            target_pane_slot: 0,
+            zone: SimDropZone::Top,
+        },
+        ViewInteraction::DragSecondTabOntoDropZone {
+            target_pane_slot: 0,
+            zone: SimDropZone::Bottom,
+        },
+        ViewInteraction::OpenUnicodePickerAndPick { query_slot: 0 },
+    ];
+    replay_layer2_interactions(&interactions);
+}
+
+fn run_autosave_and_unsaved_dialog_view_interaction(
+    app: &mut FolioApp,
+    step: usize,
+    cancel_via_escape: bool,
+) {
+    dismiss_overlays_via_ui(app);
+    if !app.settings.writing.autosave_enabled {
+        open_settings_tab_via_ui(app, SettingsTab::Writing);
+        click_id_through_view(app, "settings-autosave").expect("re-enable autosave");
+        dismiss_overlays_via_ui(app);
+    }
+    if !app.settings.show_status_bar {
+        open_settings_tab_via_ui(app, SettingsTab::Writing);
+        click_id_through_view(app, "settings-show-status-bar").expect("show status bar");
+        dismiss_overlays_via_ui(app);
+    }
+    app.insert_text_in_active_pane(" autosave-l2");
+    assert_eq!(app.active_doc_save_state(), TabSaveState::Dirty);
+    assert_iced_view_reflects_app_state(app, step);
+
+    app.advance_autosave_clock_ms(folio_core::AUTOSAVE_FLUSH_DELAY_MS);
+    app.flush_autosave_worker_sync();
+    assert_eq!(app.active_doc_save_state(), TabSaveState::Autosaved);
+    assert_iced_view_reflects_app_state(app, step);
+
+    // Press Ctrl+Q through the live view to open the unified Save? dialog.
+    let ctrl_q = Event::Keyboard(keyboard::Event::KeyPressed {
+        key: keyboard::Key::Character("q".into()),
+        modified_key: keyboard::Key::Character("q".into()),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyQ),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::CTRL,
+        text: None,
+        repeat: false,
+    });
+    send_key_through_view(app, ctrl_q);
+    assert!(
+        app.is_unsaved_changes_dialog_open(),
+        "step {step}: Ctrl+Q with autosaved edits must open Save? dialog"
+    );
+    {
+        let mut sim = build_sim(app);
+        let bounds = sim
+            .find(iced_test::selector::id(UNSAVED_CHANGES_DIALOG_ID))
+            .expect("unsaved-changes-dialog must render")
+            .bounds();
+        assert!(
+            bounds.width > 120.0 && bounds.height > 80.0,
+            "step {step}: unsaved dialog collapsed: {bounds:?}"
+        );
+        assert!(
+            sim.find(iced_test::selector::id(UNSAVED_DIALOG_SAVE_ID)).is_ok(),
+            "step {step}: Save button missing"
+        );
+        assert!(
+            sim.find(iced_test::selector::id(UNSAVED_DIALOG_DISCARD_ID)).is_ok(),
+            "step {step}: Don't Save button missing"
+        );
+        assert!(
+            sim.find(iced_test::selector::id(UNSAVED_DIALOG_CANCEL_ID)).is_ok(),
+            "step {step}: Cancel button missing"
+        );
+    }
+
+    if cancel_via_escape {
+        send_key_through_view(
+            app,
+            key_press_named(keyboard::key::Named::Escape, keyboard::Modifiers::empty()),
+        );
+    } else {
+        click_id_through_view(app, UNSAVED_DIALOG_CANCEL_ID).expect("click Cancel");
+    }
+    assert!(
+        !app.is_unsaved_changes_dialog_open(),
+        "step {step}: Cancel / Escape must close Save? dialog"
+    );
+    assert!(
+        !app.has_committed_quit(),
+        "step {step}: Cancel / Escape must not quit"
+    );
+}
+
+#[test]
+fn layer2_autosave_dots_status_bar_and_save_dialog_work_through_live_view() {
+    let interactions = vec![
+        ViewInteraction::AutosaveAndUnsavedDialog {
+            cancel_via_escape: false,
+        },
+        ViewInteraction::AutosaveAndUnsavedDialog {
+            cancel_via_escape: true,
+        },
+        ViewInteraction::ClickWritingControl(5),
+        ViewInteraction::ClickWritingControl(5),
     ];
     replay_layer2_interactions(&interactions);
 }

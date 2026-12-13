@@ -90,6 +90,8 @@ fn should_verify_render_cache(action: &UiAction, is_large_doc: bool) -> bool {
             | UiAction::InsertEntityTag { .. }
             | UiAction::CreateEntityViaAutocomplete { .. }
             | UiAction::EditOrAddEntity { .. }
+            | UiAction::CloseTabWithChoice { .. }
+            | UiAction::RequestQuitWithChoice { .. }
             | UiAction::Relaunch { .. }
     )
 }
@@ -128,6 +130,7 @@ fn run_swarm_trace(
         Some(start_file),
     );
     app.set_palette_clock_secs(Some(model.palette_clock_secs));
+    app.set_autosave_clock_ms(Some(model.clock_ms));
     let opened_external = install_opener_recorder(&mut app);
     let harness = StepHarness {
         paths: &paths,
@@ -156,7 +159,10 @@ fn run_swarm_trace(
     let async_mode = profile.async_interleave_mode();
     for (i, action) in actions.iter().enumerate() {
         execute_step(&mut app, &mut model, &harness, action);
-        if matches!(action, UiAction::Relaunch { .. }) {
+        if matches!(
+            action,
+            UiAction::Relaunch { .. } | UiAction::RequestQuitWithChoice { .. }
+        ) {
             block_id_oracle.clear();
         }
         total_actions.fetch_add(1, Ordering::Relaxed);
@@ -244,6 +250,11 @@ swarm_profile_test!(
 swarm_profile_test!(
     pbt_l1_screenplay_heavy,
     SwarmProfile::ScreenplayHeavy,
+    24
+);
+swarm_profile_test!(
+    pbt_l1_autosave_and_durability,
+    SwarmProfile::AutosaveAndDurability,
     24
 );
 

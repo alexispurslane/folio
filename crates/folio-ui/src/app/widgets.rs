@@ -421,6 +421,9 @@ fn classify_key_press(press: &KeyPressView<'_>, ctx: ShortcutContext) -> Shortcu
     if let Some(dispatch) = map_global_save_shortcut(press, ctx.keymap_mode) {
         return dispatch;
     }
+    if let Some(dispatch) = map_global_quit_shortcut(press) {
+        return dispatch;
+    }
     if let Some(dispatch) = map_global_unicode_shortcut(press) {
         return dispatch;
     }
@@ -707,6 +710,22 @@ fn map_global_save_shortcut(
         return Some(ShortcutDispatch::Suppress);
     }
     Some(ShortcutDispatch::Intercept(msg))
+}
+
+fn map_global_quit_shortcut(press: &KeyPressView<'_>) -> Option<ShortcutDispatch> {
+    if !(press.modifiers.control() || press.modifiers.logo())
+        || press.modifiers.alt()
+        || press.modifiers.shift()
+    {
+        return None;
+    }
+    if !matches_ascii_letter(press, 'q', keyboard::key::Code::KeyQ) {
+        return None;
+    }
+    if press.repeat {
+        return Some(ShortcutDispatch::Suppress);
+    }
+    Some(ShortcutDispatch::Intercept(Message::RequestQuit))
 }
 
 fn map_global_unicode_shortcut(press: &KeyPressView<'_>) -> Option<ShortcutDispatch> {

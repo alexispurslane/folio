@@ -78,6 +78,7 @@ fn settings_round_trip_every_field_through_json_file_atomically() {
         },
         writing: folio_ui::WritingBehaviorSettings {
             smart_quotes: false,
+            autosave_enabled: false,
         },
         left_drawer_tab: LeftDrawer::Spelling,
         right_drawer_tab: RightDrawer::AllBookmarks,

@@ -12,8 +12,8 @@ use folio_cite::{
     normalize_domain,
 };
 use folio_core::{
-    BlockAnnotations, BlockComment, BlockFlags, BlockText, BlockType, DocPos, DocumentMetadata,
-    KeymapMode,
+    AUTOSAVE_FLUSH_DELAY_MS, BlockAnnotations, BlockComment, BlockFlags, BlockText, BlockType,
+    DocPos, DocumentMetadata, KeymapMode, TabSaveState,
 };
 use folio_spell::normalize_word_entry;
 use folio_ui::app::{LeftDrawer, RightDrawer, SearchPanelMode};
@@ -25,12 +25,37 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
 
+pub const INITIAL_MODEL_CLOCK_MS: u64 = 1_700_000_000_000;
+
 #[derive(Debug, Clone)]
 pub struct DiskFileContent {
     pub blocks: Vec<ModelBlock>,
+    pub content_rev: u64,
 }
 
 pub type DiskFileMap = BTreeMap<PathBuf, DiskFileContent>;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AutosaveModelKey {
+    Path(PathBuf),
+    Untitled(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct AutosaveModelEntry {
+    pub blocks: Vec<ModelBlock>,
+    pub base_content_rev: Option<u64>,
+}
+
+/// Pre-crash durability snapshot of one open document used to prove the `<= 1_000 ms` bound.
+#[derive(Debug, Clone)]
+pub struct PreCrashDocDurability {
+    pub key: AutosaveModelKey,
+    pub untitled_slot: Option<String>,
+    pub oldest_unautosaved_ms: Option<u64>,
+    pub autosave_always_on_since_dirty: bool,
+    pub committed_history: Vec<(u64, Vec<ModelBlock>)>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelBlock {
@@ -200,6 +225,13 @@ pub struct ModelDoc {
     pub title: String,
     pub path: Option<PathBuf>,
     pub dirty: bool,
+    pub save_state: TabSaveState,
+    pub base_content_rev: Option<u64>,
+    pub untitled_slot: Option<String>,
+    pub oldest_unautosaved_ms: Option<u64>,
+    pub autosave_always_on_since_dirty: bool,
+    pub mutation_seq: u64,
+    pub committed_history: Vec<(u64, Vec<ModelBlock>)>,
     pub blocks: Vec<ModelBlock>,
     pub next_uid: u64,
     pub undo_log: Vec<ModelUndoEntry>,
@@ -229,6 +261,13 @@ impl ModelDoc {
             title,
             path,
             dirty: false,
+            save_state: TabSaveState::Clean,
+            base_content_rev: None,
+            untitled_slot: None,
+            oldest_unautosaved_ms: None,
+            autosave_always_on_since_dirty: true,
+            mutation_seq: 0,
+            committed_history: Vec::new(),
             blocks,
             next_uid: uid,
             undo_log: Vec::new(),
@@ -384,6 +423,8 @@ impl ModelDoc {
         self.redo_indices.clear();
         self.undo_log.push(ModelUndoEntry { before });
         self.dirty = true;
+        self.save_state = TabSaveState::Dirty;
+        self.mutation_seq = self.mutation_seq.saturating_add(1);
     }
 
     pub fn break_undo_chain(&mut self) {
@@ -1452,6 +1493,8 @@ impl ModelDoc {
         let inv_idx = self.undo_log.len() - 1;
         self.redo_indices.push(inv_idx);
         self.dirty = true;
+        self.save_state = TabSaveState::Dirty;
+        self.mutation_seq = self.mutation_seq.saturating_add(1);
         true
     }
 
@@ -1468,6 +1511,8 @@ impl ModelDoc {
             *c = (*c + 1).min(self.undo_log.len());
         }
         self.dirty = true;
+        self.save_state = TabSaveState::Dirty;
+        self.mutation_seq = self.mutation_seq.saturating_add(1);
         true
     }
 }
@@ -1679,6 +1724,7 @@ impl ModelLayout {
 pub struct ExpectedPaneView {
     pub rect: PaneRect,
     pub tabs: Vec<(String, bool)>,
+    pub tab_save_states: Vec<TabSaveState>,
     pub active_tab: usize,
 }
 
@@ -1697,6 +1743,9 @@ pub struct ReferenceUiModel {
 
     pub settings: AppSettings,
     pub disk_files: DiskFileMap,
+    pub next_disk_rev: u64,
+    pub clock_ms: u64,
+    pub autosave_files: BTreeMap<AutosaveModelKey, AutosaveModelEntry>,
 
     pub search: ModelSearchState,
     pub library_filter: LibraryFilter,
@@ -1704,6 +1753,18 @@ pub struct ReferenceUiModel {
     pub personal_words: HashSet<String>,
     pub session_ignored: HashSet<String>,
     pub citation_library: BTreeMap<String, BookmarkCitation>,
+}
+
+/// Bundled persistent state passed into `ReferenceUiModel::boot_with_autosaves`.
+pub struct ModelBootState {
+    pub settings: AppSettings,
+    pub disk_files: DiskFileMap,
+    pub autosave_files: BTreeMap<AutosaveModelKey, AutosaveModelEntry>,
+    pub clock_ms: u64,
+    pub next_disk_rev: u64,
+    pub personal_words: HashSet<String>,
+    pub citation_library: BTreeMap<String, BookmarkCitation>,
+    pub cli_path: Option<PathBuf>,
 }
 
 impl ReferenceUiModel {
@@ -1714,56 +1775,152 @@ impl ReferenceUiModel {
         citation_library: BTreeMap<String, BookmarkCitation>,
         cli_path: Option<PathBuf>,
     ) -> Self {
+        Self::boot_with_autosaves(ModelBootState {
+            settings: initial_settings,
+            disk_files,
+            autosave_files: BTreeMap::new(),
+            clock_ms: INITIAL_MODEL_CLOCK_MS,
+            next_disk_rev: 2,
+            personal_words,
+            citation_library,
+            cli_path,
+        })
+    }
+
+    pub fn boot_with_autosaves(boot: ModelBootState) -> Self {
+        let ModelBootState {
+            settings: initial_settings,
+            disk_files,
+            mut autosave_files,
+            clock_ms,
+            next_disk_rev,
+            personal_words,
+            citation_library,
+            cli_path,
+        } = boot;
         let mut settings = initial_settings.sanitized();
         let mut docs = BTreeMap::new();
-        let (title, path, blocks) = if let Some(p) = cli_path.clone() {
+        let mut tab_docs = BTreeMap::new();
+        let mut root_tabs = Vec::new();
+        let mut next_doc_id = 1usize;
+        let mut next_tab_id = 1usize;
+
+        let mut recovered_untitled: Vec<(String, AutosaveModelEntry)> = autosave_files
+            .iter()
+            .filter_map(|(k, v)| match k {
+                AutosaveModelKey::Untitled(slot) => Some((slot.clone(), v.clone())),
+                AutosaveModelKey::Path(_) => None,
+            })
+            .collect();
+        recovered_untitled.sort_by(|a, b| {
+            let na = a.0.parse::<u64>().ok();
+            let nb = b.0.parse::<u64>().ok();
+            na.cmp(&nb).then_with(|| a.0.cmp(&b.0))
+        });
+
+        if let Some(p) = cli_path.clone() {
             let name = p
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("Untitled.md")
                 .to_owned();
-            let blocks = disk_files.get(&p).cloned().map_or_else(
-                || vec![ModelBlock::with_uid(1, BlockType::Text, "")],
-                |c| c.blocks,
-            );
-            (name, Some(p), blocks)
-        } else {
-            (
+            let disk_entry = disk_files.get(&p);
+            let disk_rev = disk_entry.map(|d| d.content_rev);
+            let auto_key = AutosaveModelKey::Path(p.clone());
+            let (blocks, restored) = if let Some(auto) = autosave_files.get(&auto_key).cloned() {
+                if disk_rev.is_none() || auto.base_content_rev == disk_rev {
+                    (auto.blocks, true)
+                } else {
+                    autosave_files.remove(&auto_key);
+                    (
+                        disk_entry.map_or_else(
+                            || vec![ModelBlock::with_uid(1, BlockType::Text, "")],
+                            |c| c.blocks.clone(),
+                        ),
+                        false,
+                    )
+                }
+            } else {
+                (
+                    disk_entry.map_or_else(
+                        || vec![ModelBlock::with_uid(1, BlockType::Text, "")],
+                        |c| c.blocks.clone(),
+                    ),
+                    false,
+                )
+            };
+            let has_custom = settings.document_citations.contains_key(&p);
+            let cite_cfg = settings.citation_settings_for_path(Some(&p));
+            settings.record_recent_file(p.clone());
+            let mut doc = ModelDoc::new(name, Some(p), blocks, cite_cfg, has_custom);
+            doc.base_content_rev = disk_rev;
+            if restored {
+                doc.dirty = true;
+                doc.save_state = TabSaveState::Autosaved;
+            }
+            let did = next_doc_id;
+            next_doc_id += 1;
+            let tid = next_tab_id;
+            next_tab_id += 1;
+            docs.insert(did, doc);
+            tab_docs.insert(tid, did);
+            root_tabs.push(tid);
+        } else if recovered_untitled.is_empty() {
+            let cite_cfg = settings.citation_settings_for_path(None);
+            let doc = ModelDoc::new(
                 "Welcome.md".to_owned(),
                 None,
                 ModelBlock::from_pairs(WELCOME_BLOCKS),
-            )
-        };
-
-        let has_custom = path
-            .as_ref()
-            .is_some_and(|p| settings.document_citations.contains_key(p));
-        let cite_cfg = settings.citation_settings_for_path(path.as_deref());
-        if let Some(p) = cli_path {
-            settings.record_recent_file(p);
+                cite_cfg,
+                false,
+            );
+            let did = next_doc_id;
+            next_doc_id += 1;
+            let tid = next_tab_id;
+            next_tab_id += 1;
+            docs.insert(did, doc);
+            tab_docs.insert(tid, did);
+            root_tabs.push(tid);
         }
 
-        docs.insert(
-            1,
-            ModelDoc::new(title, path, blocks, cite_cfg, has_custom),
-        );
-        let mut tab_docs = BTreeMap::new();
-        tab_docs.insert(1, 1);
+        for (slot, entry) in recovered_untitled {
+            let cite_cfg = settings.citation_settings_for_path(None);
+            let mut doc = ModelDoc::new(
+                format!("Untitled-{slot}.md"),
+                None,
+                entry.blocks,
+                cite_cfg,
+                false,
+            );
+            doc.untitled_slot = Some(slot);
+            doc.dirty = true;
+            doc.save_state = TabSaveState::Autosaved;
+            let did = next_doc_id;
+            next_doc_id += 1;
+            let tid = next_tab_id;
+            next_tab_id += 1;
+            docs.insert(did, doc);
+            tab_docs.insert(tid, did);
+            root_tabs.push(tid);
+        }
 
         Self {
             docs,
-            next_doc_id: 2,
+            next_doc_id,
             tab_docs,
-            next_tab_id: 2,
+            next_tab_id,
             layout: ModelLayout::Leaf {
                 id: 1,
-                tabs: vec![1],
+                tabs: root_tabs,
                 active_tab: 0,
             },
             next_pane_id: 2,
             focused_pane_id: 1,
             settings,
             disk_files,
+            next_disk_rev,
+            clock_ms,
+            autosave_files,
             search: ModelSearchState::default(),
             library_filter: LibraryFilter::All,
             palette_clock_secs: INITIAL_PALETTE_CLOCK_SECS,
@@ -1885,16 +2042,40 @@ impl ReferenceUiModel {
             .and_then(|n| n.to_str())
             .unwrap_or("Document.md")
             .to_owned();
-        let blocks = self.disk_files.get(&path).cloned().map_or_else(
-            || vec![ModelBlock::with_uid(1, BlockType::Text, "")],
-            |c| c.blocks,
-        );
+        let disk_entry = self.disk_files.get(&path).cloned();
+        let disk_rev = disk_entry.as_ref().map(|d| d.content_rev);
+        let auto_key = AutosaveModelKey::Path(path.clone());
+        let (blocks, restored) = if let Some(auto) = self.autosave_files.get(&auto_key).cloned() {
+            if disk_rev.is_none() || auto.base_content_rev == disk_rev {
+                (auto.blocks, true)
+            } else {
+                self.autosave_files.remove(&auto_key);
+                (
+                    disk_entry.map_or_else(
+                        || vec![ModelBlock::with_uid(1, BlockType::Text, "")],
+                        |c| c.blocks,
+                    ),
+                    false,
+                )
+            }
+        } else {
+            (
+                disk_entry.map_or_else(
+                    || vec![ModelBlock::with_uid(1, BlockType::Text, "")],
+                    |c| c.blocks,
+                ),
+                false,
+            )
+        };
         let has_custom = self.settings.document_citations.contains_key(&path);
         let cite_cfg = self.settings.citation_settings_for_path(Some(&path));
-        self.docs.insert(
-            id,
-            ModelDoc::new(title, Some(path.clone()), blocks, cite_cfg, has_custom),
-        );
+        let mut doc = ModelDoc::new(title, Some(path.clone()), blocks, cite_cfg, has_custom);
+        doc.base_content_rev = disk_rev;
+        if restored {
+            doc.dirty = true;
+            doc.save_state = TabSaveState::Autosaved;
+        }
+        self.docs.insert(id, doc);
         let tid = self.alloc_tab_id(id);
         if let Some((tabs, active)) = self.layout.find_leaf_mut(self.focused_pane_id) {
             tabs.push(tid);
@@ -2161,14 +2342,6 @@ impl ReferenceUiModel {
         }
     }
 
-    pub fn close_active_tab_in_focused_pane(&mut self) {
-        let panes = self.layout.panes();
-        if let Some(p_idx) = panes.iter().position(|p| p.id == self.focused_pane_id) {
-            let t_idx = panes[p_idx].active_tab;
-            self.close_tab(p_idx, t_idx);
-        }
-    }
-
     pub fn close_current_pane(&mut self) {
         if self.layout.leaf_count() <= 1 {
             return;
@@ -2187,16 +2360,42 @@ impl ReferenceUiModel {
     }
 
     pub fn save_active_to(&mut self, path: PathBuf) {
+        let doc_id = self.active_doc_id();
+        self.save_doc_to(doc_id, path);
+    }
+
+    pub fn save_doc_to(&mut self, doc_id: usize, path: PathBuf) {
         let new_title = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("Document.md")
             .to_owned();
-        let (blocks, custom_cfg) = {
-            let doc = self.active_doc_mut();
+        let new_rev = self.next_disk_rev;
+        self.next_disk_rev += 1;
+        let old_key = self.docs.get(&doc_id).and_then(|d| {
+            if let Some(ref p) = d.path {
+                Some(AutosaveModelKey::Path(p.clone()))
+            } else {
+                d.untitled_slot
+                    .as_ref()
+                    .map(|s| AutosaveModelKey::Untitled(s.clone()))
+            }
+        });
+        if let Some(k) = old_key {
+            self.autosave_files.remove(&k);
+        }
+        self.autosave_files
+            .remove(&AutosaveModelKey::Path(path.clone()));
+        let Some((blocks, custom_cfg)) = self.docs.get_mut(&doc_id).map(|doc| {
             doc.path = Some(path.clone());
+            doc.untitled_slot = None;
             doc.title = new_title;
             doc.dirty = false;
+            doc.save_state = TabSaveState::Clean;
+            doc.base_content_rev = Some(new_rev);
+            doc.oldest_unautosaved_ms = None;
+            doc.autosave_always_on_since_dirty = true;
+            doc.committed_history.clear();
             let cfg = doc
                 .has_custom_citations
                 .then_some(DocumentCitationSettings {
@@ -2204,14 +2403,262 @@ impl ReferenceUiModel {
                     placement: doc.placement,
                 });
             (doc.blocks.clone(), cfg)
+        }) else {
+            return;
         };
-        self.disk_files
-            .insert(path.clone(), DiskFileContent { blocks });
+        self.disk_files.insert(
+            path.clone(),
+            DiskFileContent {
+                blocks,
+                content_rev: new_rev,
+            },
+        );
         if let Some(cfg) = custom_cfg {
             self.settings
                 .set_document_citation_settings(path.clone(), cfg);
         }
         self.settings.record_recent_file(path);
+    }
+
+    pub fn doc_mutation_seqs(&self) -> BTreeMap<usize, u64> {
+        self.docs
+            .iter()
+            .map(|(&id, d)| (id, d.mutation_seq))
+            .collect()
+    }
+
+    fn alloc_free_untitled_slot(&self) -> String {
+        let mut max_n = 0u64;
+        for doc in self.docs.values() {
+            if let Some(ref slot) = doc.untitled_slot
+                && let Ok(n) = slot.parse::<u64>()
+            {
+                max_n = max_n.max(n);
+            }
+        }
+        for key in self.autosave_files.keys() {
+            if let AutosaveModelKey::Untitled(slot) = key
+                && let Ok(n) = slot.parse::<u64>()
+            {
+                max_n = max_n.max(n);
+            }
+        }
+        (max_n + 1).to_string()
+    }
+
+    pub fn sync_edited_docs_after_step(&mut self, prev_seqs: &BTreeMap<usize, u64>) {
+        let edited_ids: Vec<usize> = self
+            .docs
+            .iter()
+            .filter_map(|(&id, doc)| {
+                let prev = prev_seqs.get(&id).copied().unwrap_or(0);
+                (doc.mutation_seq > prev).then_some(id)
+            })
+            .collect();
+        let now_ms = self.clock_ms;
+        let autosave_on = self.settings.writing.autosave_enabled;
+        for id in edited_ids {
+            let needs_slot = self
+                .docs
+                .get(&id)
+                .is_some_and(|d| d.path.is_none() && d.untitled_slot.is_none());
+            let allocated = needs_slot.then(|| self.alloc_free_untitled_slot());
+            if let Some(doc) = self.docs.get_mut(&id) {
+                if let Some(slot) = allocated {
+                    doc.untitled_slot = Some(slot);
+                }
+                doc.dirty = true;
+                doc.save_state = TabSaveState::Dirty;
+                if doc.oldest_unautosaved_ms.is_none() {
+                    doc.oldest_unautosaved_ms = Some(now_ms);
+                    doc.autosave_always_on_since_dirty = autosave_on;
+                } else if !autosave_on {
+                    doc.autosave_always_on_since_dirty = false;
+                }
+                doc.committed_history.push((now_ms, doc.blocks.clone()));
+            }
+        }
+    }
+
+    pub fn flush_due_autosaves(&mut self) {
+        if !self.settings.writing.autosave_enabled {
+            return;
+        }
+        let open_doc_ids: HashSet<usize> = self.tab_docs.values().copied().collect();
+        let now_ms = self.clock_ms;
+        let mut to_flush = Vec::new();
+        for &doc_id in &open_doc_ids {
+            if let Some(doc) = self.docs.get(&doc_id)
+                && doc.save_state == TabSaveState::Dirty
+                && doc
+                    .oldest_unautosaved_ms
+                    .is_some_and(|t| now_ms >= t.saturating_add(AUTOSAVE_FLUSH_DELAY_MS))
+            {
+                to_flush.push(doc_id);
+            }
+        }
+        for doc_id in to_flush {
+            let needs_slot = self
+                .docs
+                .get(&doc_id)
+                .is_some_and(|d| d.path.is_none() && d.untitled_slot.is_none());
+            let allocated = needs_slot.then(|| self.alloc_free_untitled_slot());
+            if let Some(doc) = self.docs.get_mut(&doc_id) {
+                if let Some(slot) = allocated {
+                    doc.untitled_slot = Some(slot);
+                }
+                let key = if let Some(ref p) = doc.path {
+                    AutosaveModelKey::Path(p.clone())
+                } else if let Some(ref slot) = doc.untitled_slot {
+                    AutosaveModelKey::Untitled(slot.clone())
+                } else {
+                    continue;
+                };
+                self.autosave_files.insert(
+                    key,
+                    AutosaveModelEntry {
+                        blocks: doc.blocks.clone(),
+                        base_content_rev: doc.base_content_rev,
+                    },
+                );
+                doc.save_state = TabSaveState::Autosaved;
+                doc.oldest_unautosaved_ms = None;
+                doc.autosave_always_on_since_dirty = true;
+            }
+        }
+    }
+
+    pub fn advance_clock_ms(&mut self, delta_ms: u64) {
+        self.clock_ms = self.clock_ms.saturating_add(delta_ms);
+        self.flush_due_autosaves();
+    }
+
+    pub fn set_autosave_enabled(&mut self, enabled: bool) {
+        self.settings.writing.autosave_enabled = enabled;
+        if !enabled {
+            for doc in self.docs.values_mut() {
+                if doc.save_state == TabSaveState::Dirty {
+                    doc.autosave_always_on_since_dirty = false;
+                }
+            }
+        } else {
+            self.flush_due_autosaves();
+        }
+    }
+
+    pub fn external_disk_modify(&mut self, path: PathBuf, blocks: Vec<ModelBlock>) {
+        let rev = self.next_disk_rev;
+        self.next_disk_rev += 1;
+        self.disk_files.insert(
+            path,
+            DiskFileContent {
+                blocks,
+                content_rev: rev,
+            },
+        );
+    }
+
+    pub fn tab_doc_id_at(&self, pane_dfs_idx: usize, tab_idx: usize) -> Option<usize> {
+        let pid = self.pane_id_at_dfs(pane_dfs_idx)?;
+        let (tabs, _) = self.layout.find_leaf(pid)?;
+        let tid = *tabs.get(tab_idx)?;
+        self.tab_docs.get(&tid).copied()
+    }
+
+    pub fn would_close_tab_prompt(&self, pane_dfs_idx: usize, tab_idx: usize) -> bool {
+        let Some(pid) = self.pane_id_at_dfs(pane_dfs_idx) else {
+            return false;
+        };
+        let pane_count = self.layout.leaf_count();
+        let Some((tabs, _)) = self.layout.find_leaf(pid) else {
+            return false;
+        };
+        if tab_idx >= tabs.len() || (pane_count == 1 && tabs.len() == 1) {
+            return false;
+        }
+        let tid = tabs[tab_idx];
+        let Some(&doc_id) = self.tab_docs.get(&tid) else {
+            return false;
+        };
+        let ref_count = self.tab_docs.values().filter(|&&d| d == doc_id).count();
+        ref_count == 1 && self.docs.get(&doc_id).is_some_and(|d| d.dirty)
+    }
+
+    pub fn open_dirty_doc_ids(&self) -> Vec<usize> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for pane in self.layout.panes() {
+            for tid in pane.tabs {
+                if let Some(&doc_id) = self.tab_docs.get(&tid)
+                    && seen.insert(doc_id)
+                    && self.docs.get(&doc_id).is_some_and(|d| d.dirty)
+                {
+                    out.push(doc_id);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn discard_autosave_for_doc(&mut self, doc_id: usize) {
+        if let Some(doc) = self.docs.get_mut(&doc_id) {
+            if let Some(ref p) = doc.path {
+                self.autosave_files
+                    .remove(&AutosaveModelKey::Path(p.clone()));
+            }
+            if let Some(ref slot) = doc.untitled_slot {
+                self.autosave_files
+                    .remove(&AutosaveModelKey::Untitled(slot.clone()));
+            }
+            doc.dirty = false;
+            doc.save_state = TabSaveState::Clean;
+            doc.oldest_unautosaved_ms = None;
+            doc.committed_history.clear();
+        }
+    }
+
+    pub fn has_pending_autosave(&self) -> bool {
+        let open_doc_ids: HashSet<usize> = self.tab_docs.values().copied().collect();
+        open_doc_ids.iter().any(|id| {
+            self.docs
+                .get(id)
+                .is_some_and(|d| d.save_state == TabSaveState::Dirty)
+        })
+    }
+
+    pub fn pre_crash_durability_snapshot(&self) -> Vec<PreCrashDocDurability> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for pane in self.layout.panes() {
+            for tid in pane.tabs {
+                let Some(&doc_id) = self.tab_docs.get(&tid) else {
+                    continue;
+                };
+                if !seen.insert(doc_id) {
+                    continue;
+                }
+                let Some(doc) = self.docs.get(&doc_id) else {
+                    continue;
+                };
+                let Some(key) = (if let Some(ref p) = doc.path {
+                    Some(AutosaveModelKey::Path(p.clone()))
+                } else {
+                    doc.untitled_slot
+                        .as_ref()
+                        .map(|s| AutosaveModelKey::Untitled(s.clone()))
+                }) else {
+                    continue;
+                };
+                out.push(PreCrashDocDurability {
+                    key,
+                    untitled_slot: doc.untitled_slot.clone(),
+                    oldest_unautosaved_ms: doc.oldest_unautosaved_ms,
+                    autosave_always_on_since_dirty: doc.autosave_always_on_since_dirty,
+                    committed_history: doc.committed_history.clone(),
+                });
+            }
+        }
+        out
     }
 
     pub fn set_keymap_mode(&mut self, mode: KeymapMode) {
@@ -2262,18 +2709,18 @@ impl ReferenceUiModel {
             .panes()
             .into_iter()
             .map(|p| {
-                let tabs = p
-                    .tabs
-                    .iter()
-                    .map(|tid| {
-                        let doc_id = self.tab_docs[tid];
-                        let d = &self.docs[&doc_id];
-                        (d.title.clone(), d.dirty)
-                    })
-                    .collect();
+                let mut tabs = Vec::with_capacity(p.tabs.len());
+                let mut tab_save_states = Vec::with_capacity(p.tabs.len());
+                for tid in &p.tabs {
+                    let doc_id = self.tab_docs[tid];
+                    let d = &self.docs[&doc_id];
+                    tabs.push((d.title.clone(), d.dirty));
+                    tab_save_states.push(d.save_state);
+                }
                 ExpectedPaneView {
                     rect: p.rect,
                     tabs,
+                    tab_save_states,
                     active_tab: p.active_tab,
                 }
             })

@@ -80,7 +80,15 @@ pub enum TypoMutation {
     Keymap(KeymapMode),
     Spellcheck(bool),
     SmartQuotes(bool),
+    Autosave(bool),
     AuthorProfileSlot(u8),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsavedChoice {
+    Save,
+    DontSave,
+    Cancel,
 }
 
 pub const PALETTE_QUERIES: &[&str] = &[
@@ -537,13 +545,27 @@ pub enum UiAction {
         via_search_submit: bool,
     },
     AdvancePaletteClockHours(u16),
+    AdvanceClockMs(u64),
+    ExternalDiskModify {
+        slot: usize,
+        marker: u16,
+    },
+    CloseTabWithChoice {
+        pane_slot: usize,
+        tab_slot: usize,
+        choice: UnsavedChoice,
+    },
+    RequestQuitWithChoice {
+        choice: UnsavedChoice,
+        via_window_close: bool,
+    },
     PressEscape,
     Relaunch {
         cli_slot: Option<usize>,
     },
 }
 
-/// Seven targeted swarm distributions exercising both deep single-subsystem chains
+/// Nine targeted swarm distributions exercising both deep single-subsystem chains
 /// and every cross-cluster bridge without generator dilution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SwarmProfile {
@@ -555,6 +577,7 @@ pub enum SwarmProfile {
     TilingHeavy,
     ChromeAndRelaunch,
     ScreenplayHeavy,
+    AutosaveAndDurability,
 }
 
 impl SwarmProfile {
@@ -568,6 +591,7 @@ impl SwarmProfile {
             Self::TilingHeavy => "TilingHeavy",
             Self::ChromeAndRelaunch => "ChromeAndRelaunch",
             Self::ScreenplayHeavy => "ScreenplayHeavy",
+            Self::AutosaveAndDurability => "AutosaveAndDurability",
         }
     }
 
@@ -668,6 +692,7 @@ fn arb_typo_mutation() -> impl Strategy<Value = TypoMutation> {
         prop_oneof![Just(KeymapMode::Cua), Just(KeymapMode::Emacs)].prop_map(TypoMutation::Keymap),
         any::<bool>().prop_map(TypoMutation::Spellcheck),
         any::<bool>().prop_map(TypoMutation::SmartQuotes),
+        any::<bool>().prop_map(TypoMutation::Autosave),
         (0u8..3).prop_map(TypoMutation::AuthorProfileSlot),
     ]
 }
@@ -1290,7 +1315,54 @@ fn profile_weights(profile: SwarmProfile) -> ProfileWeights {
             relaunch: 3,
             screenplay: 36,
         },
+        SwarmProfile::AutosaveAndDurability => ProfileWeights {
+            workspace: 16,
+            edit: 24,
+            search: 3,
+            keymap_kill: 4,
+            md_raw: 2,
+            spell: 2,
+            cite: 2,
+            doc_map: 2,
+            tick: 2,
+            chrome: 6,
+            palette: 3,
+            relaunch: 30,
+            screenplay: 4,
+        },
     }
+}
+
+fn arb_unsaved_choice() -> impl Strategy<Value = UnsavedChoice> {
+    prop_oneof![
+        Just(UnsavedChoice::Save),
+        Just(UnsavedChoice::DontSave),
+        Just(UnsavedChoice::Cancel),
+    ]
+}
+
+fn arb_durability_and_relaunch_action(open_choices: usize) -> impl Strategy<Value = UiAction> {
+    prop_oneof![
+        5 => prop_oneof![Just(100u64), Just(250), Just(400), Just(500), Just(800), Just(1_200)]
+            .prop_map(UiAction::AdvanceClockMs),
+        2 => (0usize..FIXTURES.len(), 1u16..999)
+            .prop_map(|(slot, marker)| UiAction::ExternalDiskModify { slot, marker }),
+        2 => (0usize..4, 0usize..6, arb_unsaved_choice()).prop_map(
+            |(pane_slot, tab_slot, choice)| UiAction::CloseTabWithChoice {
+                pane_slot,
+                tab_slot,
+                choice,
+            }
+        ),
+        2 => (arb_unsaved_choice(), any::<bool>()).prop_map(|(choice, via_window_close)| {
+            UiAction::RequestQuitWithChoice {
+                choice,
+                via_window_close,
+            }
+        }),
+        3 => prop::option::of(0usize..open_choices)
+            .prop_map(|cli_slot| UiAction::Relaunch { cli_slot }),
+    ]
 }
 
 pub fn arb_ui_action(profile: SwarmProfile) -> impl Strategy<Value = UiAction> {
@@ -1308,8 +1380,7 @@ pub fn arb_ui_action(profile: SwarmProfile) -> impl Strategy<Value = UiAction> {
         w.tick => Just(UiAction::DrainWorkerEvents),
         w.chrome => arb_chrome_action(),
         w.palette => arb_palette_action(),
-        w.relaunch => prop::option::of(0usize..open_choices)
-            .prop_map(|cli_slot| UiAction::Relaunch { cli_slot }),
+        w.relaunch => arb_durability_and_relaunch_action(open_choices),
         w.screenplay => arb_screenwriting_action(),
     ]
 }

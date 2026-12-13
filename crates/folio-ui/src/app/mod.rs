@@ -4,6 +4,7 @@
 //! Document Citations & windowed All Bookmarks drawers, and Emacs kill-ring search.
 
 mod app_state;
+mod autosave_ops;
 mod block_export;
 mod citations_ops;
 mod doc_export;
@@ -34,7 +35,16 @@ mod widgets;
 pub mod worker_events;
 mod workspace_view;
 
-pub use app_state::{CitationsUiState, FixAllProgressState, HoverState};
+pub use app_state::{
+    CitationsUiState, FixAllProgressState, FolioBootConfig, FolioUiSnapshot, HoverState,
+    OverlaySnapshot, PaneSnapshot,
+};
+pub use autosave_ops::{
+    PendingCloseAction, STATUS_AUTOSAVE_INDICATOR_ID, SaveAsPickerOverride,
+    UNSAVED_CHANGES_DIALOG_ID, UNSAVED_DIALOG_CANCEL_ID, UNSAVED_DIALOG_DISCARD_ID,
+    UNSAVED_DIALOG_SAVE_ID, UnsavedChangesDialogState, UnsavedDialogAction, UnsavedDocSummary,
+    tab_autosaved_dot_id, tab_dirty_dot_id,
+};
 pub use block_export::{
     BLOCK_EXPORT_DROPDOWN_ID, BLOCK_EXPORT_TRIGGER_ID, BibExportFormat, BlockExportAction,
     BlockExportKind, TableExportFormat,
@@ -114,11 +124,9 @@ use crate::doc_widget::{DocumentSignal, LiveTabModel, SharedRenderServices};
 use crate::font_preview::{FontPreviewKey, FontPreviewViewport, render_font_preview_rgba};
 use crate::render_list::{FocusFilter, SearchHighlightOverlay, UiBlockCache};
 use crate::search_worker::{SearchWorker, SharedSearchCache};
-use crate::settings::{
-    AppSettings, AuthorField, PanelSettings, default_settings_path,
-};
+use crate::settings::{AppSettings, AuthorField, default_settings_path};
 use crate::wgpu_doc::SharedGlyphAtlas;
-use crate::workspace::{DocId, DropZone, PaneId, PaneRect, TabId, WorkspaceLayout};
+use crate::workspace::{DocId, DropZone, PaneId, TabId, WorkspaceLayout};
 use app_state::{ChromeState, DocMapState, InputState, MediaState, SpellingUiState, TestHooks};
 use arc_swap::ArcSwap;
 use citations_ops::StoreWriteOp;
@@ -129,8 +137,8 @@ use folio_cite::{
     ManualCitationLink, MetadataUpdate, PendingFxAuth, SharedCitationCache,
 };
 use folio_core::{
-    BlockType, DocIndexSubscriber, DocumentBuffer, DocumentIndexHub, HeadingEntry, KeymapMode,
-    SharedDocument, extract_headings,
+    BlockType, DocIndexSubscriber, DocumentIndexHub, HeadingEntry, KeymapMode, SharedDocument,
+    extract_headings,
 };
 use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::{
@@ -143,85 +151,13 @@ use overlay_state::{ActiveDrag, ActiveOverlay};
 use script_autocomplete::AutocompleteState;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
-use widgets::{
-    default_welcome_markdown, imported_screenplay_title, is_imported_screenplay_path,
-    load_document_from_bytes_checked,
-};
 
 pub(super) const BOOKMARKS_PAGE_SIZE: usize = 25;
-
-/// Dependency-injected boot configuration allowing `FolioApp` to launch cleanly in both
-/// production desktop mode and isolated headless test / PBT harnesses.
-pub struct FolioBootConfig {
-    pub fonts: FontLibrary,
-    pub spell_dict: Arc<SpellDictionary>,
-    pub personal_dict: PersonalDictionary,
-    pub cli_paths: Vec<PathBuf>,
-    pub settings_path: Option<PathBuf>,
-    pub citations_db_path: Option<PathBuf>,
-    pub enable_firefox_watcher: bool,
-    pub load_sync_creds: bool,
-}
-
-/// Snapshot of one visible leaf pane: its ID, normalized `[0.0, 1.0]^2` layout rect,
-/// ordered tabs `(title, dirty)`, and active tab index.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PaneSnapshot {
-    pub pane_id: PaneId,
-    pub rect: PaneRect,
-    pub tabs: Vec<(String, bool)>,
-    pub active_tab: usize,
-}
-
-/// Snapshot of transient chrome overlays and tab-drag state for headless model-checking oracles.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct OverlaySnapshot {
-    pub settings_open: bool,
-    pub file_menu_open: bool,
-    pub is_dragging_tab: bool,
-}
-
-/// Read-only snapshot of observable `FolioApp` UI state for headless model-checking oracles.
-#[derive(Debug, Clone, PartialEq)]
-pub struct FolioUiSnapshot {
-    pub panes: Vec<PaneSnapshot>,
-    pub focused_pane: PaneId,
-    pub is_single_pane: bool,
-    pub active_doc_id: Option<DocId>,
-    pub active_doc_title: Option<String>,
-    pub active_doc_path: Option<PathBuf>,
-    pub active_doc_dirty: bool,
-    pub active_doc_blocks: Vec<(BlockType, String)>,
-    pub active_doc_block_ids: Vec<u64>,
-    pub active_doc_block_annotations: Vec<folio_core::BlockAnnotations>,
-    pub active_doc_word_count: usize,
-    pub active_doc_paragraph_count: usize,
-    pub active_scroll_percent: u8,
-    pub words_typed_today: u64,
-    pub active_doc_citation_style: Option<CitationStyle>,
-    pub active_doc_placement: Option<BibliographyPlacement>,
-    pub active_doc_has_custom_citations: bool,
-    pub active_doc_headings: Vec<(u8, String)>,
-    pub default_citation_style: CitationStyle,
-    pub default_placement: BibliographyPlacement,
-    pub panels: PanelSettings,
-    pub left_drawer_tab: LeftDrawer,
-    pub right_drawer_tab: RightDrawer,
-    pub overlays: OverlaySnapshot,
-    pub settings_tab: SettingsTab,
-    pub file_menu_sub: FileMenuSubmenu,
-    pub recent_files: Vec<PathBuf>,
-    pub spell_issue_count: usize,
-    pub spell_issues: Vec<(usize, std::ops::Range<usize>, String)>,
-    pub status_toast: String,
-    pub persisted_settings: AppSettings,
-}
 
 /// Launches the Folio native desktop application.
 pub fn run() -> iced::Result {
@@ -242,6 +178,7 @@ pub fn run() -> iced::Result {
     .window_size((1380.0, 900.0))
     .decorations(false)
     .transparent(true)
+    .exit_on_close_request(false)
     .centered();
 
     if let Some(bytes) = ui_font_bytes {
@@ -438,9 +375,13 @@ pub(super) struct CitationEditorState {
 pub struct OpenDocument {
     pub id: DocId,
     pub path: Option<PathBuf>,
+    pub base_sha256: Option<String>,
+    pub untitled_slot: Option<String>,
     pub title: String,
     pub doc: SharedDocument,
     pub dirty: bool,
+    pub autosave_state: folio_core::AutosaveState,
+    pub autosave_job_id: u64,
     pub word_count: usize,
     pub paragraph_count: usize,
     pub headings: Vec<HeadingEntry>,
@@ -560,6 +501,10 @@ pub enum Message {
     SetKeymap(KeymapMode),
     SetSpellcheck(bool),
     SetSmartQuotes(bool),
+    SetAutosave(bool),
+    AutosaveTick,
+    RequestQuit,
+    UnsavedDialog(UnsavedDialogAction),
     StepGhostMinChars(i8),
     SetAuthorField(AuthorField, String),
     ToggleChrome,
@@ -752,6 +697,8 @@ pub struct FolioApp {
     pub settings: AppSettings,
     pub typo: TypographyConfig,
     pub(super) settings_path: Option<PathBuf>,
+    pub(super) autosave_dir: PathBuf,
+    pub(super) autosave_worker: autosave_ops::AutosaveWorker,
 
     pub(super) chrome: ChromeState,
     pub(super) overlay: ActiveOverlay,
@@ -952,126 +899,14 @@ fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServic
     })
 }
 
-struct InitialDocumentBundle {
-    workspace: WorkspaceLayout,
-    documents: HashMap<DocId, OpenDocument>,
-    tab_models: HashMap<TabId, LiveTabModel>,
-    first_doc_id: DocId,
-    first_recent_path: Option<PathBuf>,
-    initial_toast: String,
-    next_doc_id: u64,
-}
-
-fn build_initial_document(
-    cli_paths: &[PathBuf],
-    settings: &AppSettings,
-    index_hub: &Arc<DocumentIndexHub>,
-) -> InitialDocumentBundle {
-    let mut documents = HashMap::new();
-    let mut tab_models = HashMap::new();
-    let first_doc_id = DocId(1);
-    let next_doc_id = 2u64;
-    let mut initial_toast = String::new();
-
-    let (first_title, first_buf, first_path, first_recent_path) =
-        if let Some(path) = cli_paths.first() {
-            let fallback_title = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("Untitled.md")
-                .to_owned();
-            match fs::read(path) {
-                Ok(bytes) => match load_document_from_bytes_checked(Some(path), &bytes) {
-                    Ok(buf) => {
-                        if is_imported_screenplay_path(path) {
-                            (
-                                imported_screenplay_title(path, &buf),
-                                buf,
-                                None,
-                                Some(path.clone()),
-                            )
-                        } else {
-                            (fallback_title, buf, Some(path.clone()), Some(path.clone()))
-                        }
-                    }
-                    Err(err) => {
-                        initial_toast = format!("Could not import {}: {err}", path.display());
-                        (
-                            "Welcome.md".to_owned(),
-                            DocumentBuffer::from_markdown(&default_welcome_markdown()),
-                            None,
-                            None,
-                        )
-                    }
-                },
-                Err(_) => (
-                    fallback_title,
-                    DocumentBuffer::from_markdown(&default_welcome_markdown()),
-                    Some(path.clone()),
-                    Some(path.clone()),
-                ),
-            }
-        } else {
-            (
-                "Welcome.md".to_owned(),
-                DocumentBuffer::from_markdown(&default_welcome_markdown()),
-                None,
-                None,
-            )
-        };
-
-    let workspace = WorkspaceLayout::new_with_tab(first_doc_id, &first_title);
-    let first_tab_id = workspace
-        .active_tab_of(workspace.focused_pane)
-        .expect("initial tab")
-        .tab_id;
-    let first_words = first_buf.total_words();
-    let first_paragraphs = first_buf.non_empty_block_count();
-    let first_headings = if first_buf.block_count() <= VIRTUAL_WINDOW_BLOCK_THRESHOLD {
-        extract_headings(&first_buf)
-    } else {
-        Vec::new()
-    };
-    let first_version = first_buf.version();
-    let shared_doc = SharedDocument::new(first_doc_id.0, first_buf, Arc::clone(index_hub));
-
-    let first_has_custom_cite = first_path
-        .as_ref()
-        .is_some_and(|p| settings.document_citations.contains_key(p));
-    let first_cite_cfg = settings.citation_settings_for_path(first_path.as_deref());
-    documents.insert(
-        first_doc_id,
-        OpenDocument {
-            id: first_doc_id,
-            path: first_path,
-            title: first_title,
-            doc: shared_doc.clone(),
-            dirty: false,
-            word_count: first_words,
-            paragraph_count: first_paragraphs,
-            headings: first_headings,
-            outline_version: first_version,
-            collapsed_headings: Arc::new(std::collections::BTreeSet::new()),
-            citation_style: first_cite_cfg.citation_style,
-            placement: first_cite_cfg.placement,
-            has_custom_citation_settings: first_has_custom_cite,
-            screenplay_page_breaks: None,
-        },
-    );
-    tab_models.insert(
-        first_tab_id,
-        LiveTabModel::new(first_doc_id.0, shared_doc, settings.keymap_mode),
-    );
-
-    InitialDocumentBundle {
-        workspace,
-        documents,
-        tab_models,
-        first_doc_id,
-        first_recent_path,
-        initial_toast,
-        next_doc_id,
-    }
+pub(super) struct InitialDocumentBundle {
+    pub(super) workspace: WorkspaceLayout,
+    pub(super) documents: HashMap<DocId, OpenDocument>,
+    pub(super) tab_models: HashMap<TabId, LiveTabModel>,
+    pub(super) first_doc_id: DocId,
+    pub(super) first_recent_path: Option<PathBuf>,
+    pub(super) initial_toast: String,
+    pub(super) next_doc_id: u64,
 }
 
 impl FolioApp {
@@ -1127,6 +962,7 @@ impl FolioApp {
         index_hub.set_on_writeback(Arc::new(move || {
             let _ = wb_tx.send(WorkerEvent::WritebackReady);
         }));
+        let autosave_dir = autosave_ops::resolve_autosave_dir(settings_path.as_deref());
         let bg_events_tx = worker_events_tx.clone();
         let (init, bg) = std::thread::scope(|s| {
             let bg = s.spawn(|| {
@@ -1137,7 +973,12 @@ impl FolioApp {
                     bg_events_tx,
                 )
             });
-            let init = build_initial_document(&cli_paths, &settings, &index_hub);
+            let init = autosave_ops::build_initial_documents_with_recovery(
+                &cli_paths,
+                &settings,
+                &index_hub,
+                &autosave_dir,
+            );
             (init, bg.join().expect("boot background services"))
         });
         let citations_ops::BackgroundBootServices {
@@ -1161,6 +1002,7 @@ impl FolioApp {
 
         let initial_focused_pane = init.workspace.focused_pane.0;
         let search_ignores = services.search_worker.ignore_store();
+        let autosave_worker = autosave_ops::AutosaveWorker::spawn(worker_events_tx.clone());
         let mut app = Self {
             workspace: init.workspace,
             documents: init.documents,
@@ -1170,6 +1012,8 @@ impl FolioApp {
             settings,
             typo: initial_typo,
             settings_path,
+            autosave_dir,
+            autosave_worker,
             chrome: ChromeState::default(),
             overlay: ActiveOverlay::None,
             drag: ActiveDrag::None,
@@ -1239,9 +1083,13 @@ impl FolioApp {
         for extra in cli_paths.into_iter().skip(1) {
             boot_tasks.push(self.open_path_in_pane(root_pane, extra));
         }
-        self.register_doc_citation_meta(first_doc_id);
-        self.record_doc_script_baseline(first_doc_id);
-        self.ensure_document_images_loaded(first_doc_id);
+        let initial_doc_ids: Vec<DocId> = self.documents.keys().copied().collect();
+        for doc_id in initial_doc_ids {
+            self.register_doc_citation_meta(doc_id);
+            self.record_doc_script_baseline(doc_id);
+            self.ensure_document_images_loaded(doc_id);
+        }
+        let _ = first_doc_id;
         self.activate_active_document_on_hub();
         if self.is_right_drawer_open(RightDrawer::AllBookmarks) {
             boot_tasks.push(self.refresh_bookmarks_drawer_cache());
@@ -1431,6 +1279,18 @@ impl FolioApp {
             self.worker_events_stream.clone(),
             worker_events::worker_event_stream,
         )];
+
+        // Intercept OS window close requests so modified documents open the unified `Save?` dialog.
+        subs.push(window::close_requests().map(|_| Message::RequestQuit));
+
+        // Arm the bounded 1-second autosave timer strictly while at least one open document
+        // has un-autosaved edits and autosave is enabled (0% idle CPU otherwise).
+        if self.has_autosave_timer_armed() {
+            subs.push(
+                time::every(Duration::from_millis(folio_core::AUTOSAVE_TICK_POLL_MS))
+                    .map(|_| Message::AutosaveTick),
+            );
+        }
 
         // Tick the quiet Session Timer once per second strictly while running (0% idle CPU).
         if self.session_timer.is_ticking() {
