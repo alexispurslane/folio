@@ -142,6 +142,7 @@ impl FolioApp {
             | Message::SetShowStatusBar(_)
             | Message::SetKeymap(_)
             | Message::SetSpellcheck(_)
+            | Message::SetSmartQuotes(_)
             | Message::StepGhostMinChars(_)
             | Message::SetAuthorField(_, _)
             | Message::StepFontSize(_)
@@ -206,6 +207,12 @@ impl FolioApp {
                 self.handle_cycle_alt_line(block_idx, forward)
             }
 
+            other => self.update_editing_and_tools(other),
+        }
+    }
+
+    fn update_editing_and_tools(&mut self, message: Message) -> Task<Message> {
+        match message {
             Message::ContextCut
             | Message::ContextCopy
             | Message::ContextPaste
@@ -230,12 +237,6 @@ impl FolioApp {
             Message::SessionTimer(action) => self.update_session_timer(action),
             Message::SessionTimerTick => self.handle_session_timer_tick(),
 
-            other => self.update_editing_and_tools(other),
-        }
-    }
-
-    fn update_editing_and_tools(&mut self, message: Message) -> Task<Message> {
-        match message {
             Message::AcceptAutocompleteIndex(_)
             | Message::CloseAutocomplete
             | Message::TriggerEnrich(_)
@@ -909,6 +910,12 @@ impl FolioApp {
                 }
                 Task::none()
             }
+            other => self.update_writing_preferences(other),
+        }
+    }
+
+    fn update_writing_preferences(&mut self, message: Message) -> Task<Message> {
+        match message {
             Message::SetFocusDimming(FocusDimmingChoice(mode)) => self.set_focus_dimming(mode),
             Message::CycleFocusDimming => {
                 let next = match self.settings.focus_dimming {
@@ -932,6 +939,11 @@ impl FolioApp {
             Message::SetShowStatusBar(enabled) => self.set_show_status_bar(enabled),
             Message::SetKeymap(mode) => self.apply_keymap_mode(mode),
             Message::SetSpellcheck(enabled) => self.apply_spellcheck_enabled(enabled),
+            Message::SetSmartQuotes(enabled) => {
+                self.settings.writing.smart_quotes = enabled;
+                self.persist_settings();
+                Task::none()
+            }
             Message::SetAuthorField(field, value) => {
                 self.settings.author.set_field(field, value);
                 self.persist_settings();

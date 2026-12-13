@@ -186,6 +186,21 @@ pub struct PanelSettings {
     pub right_panel_open: bool,
 }
 
+/// Writing behavior toggles persisted as flat keys in `settings.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WritingBehaviorSettings {
+    /// Whether live typing converts straight quotes and `--`/`---` into curly quotes and dashes.
+    #[serde(default = "default_true")]
+    pub smart_quotes: bool,
+}
+
+impl Default for WritingBehaviorSettings {
+    fn default() -> Self {
+        Self { smart_quotes: true }
+    }
+}
+
 /// Complete set of user-configurable Folio settings persisted across launches.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -225,6 +240,8 @@ pub struct AppSettings {
     pub panels: PanelSettings,
     #[serde(flatten)]
     pub canvas_guides: CanvasGuideSettings,
+    #[serde(flatten)]
+    pub writing: WritingBehaviorSettings,
     /// Last active tab inside the left Document sidebar (`Outline`, `Search`, `Spelling`).
     #[serde(default = "default_left_drawer")]
     pub left_drawer_tab: LeftDrawer,
@@ -287,6 +304,7 @@ impl Default for AppSettings {
                 right_panel_open: false,
             },
             canvas_guides: CanvasGuideSettings::default(),
+            writing: WritingBehaviorSettings::default(),
             left_drawer_tab: LeftDrawer::Outline,
             right_drawer_tab: RightDrawer::DocumentCitations,
             recent_files: Vec::new(),

@@ -550,6 +550,15 @@ impl FolioApp {
                         p,
                     ),
                 ),
+                kit::with_id(
+                    "settings-smart-quotes",
+                    kit::checkbox_option(
+                        self.settings.writing.smart_quotes,
+                        "Smart quotes and dashes (curly quotes, en/em dashes)",
+                        Message::SetSmartQuotes,
+                        p,
+                    ),
+                ),
             ],
             p,
         );

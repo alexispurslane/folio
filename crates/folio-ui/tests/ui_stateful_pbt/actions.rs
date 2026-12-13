@@ -79,6 +79,7 @@ pub enum TypoMutation {
     ShowScriptPageBreaks(bool),
     Keymap(KeymapMode),
     Spellcheck(bool),
+    SmartQuotes(bool),
     AuthorProfileSlot(u8),
 }
 
@@ -661,6 +662,7 @@ fn arb_typo_mutation() -> impl Strategy<Value = TypoMutation> {
         any::<bool>().prop_map(TypoMutation::ShowScriptPageBreaks),
         prop_oneof![Just(KeymapMode::Cua), Just(KeymapMode::Emacs)].prop_map(TypoMutation::Keymap),
         any::<bool>().prop_map(TypoMutation::Spellcheck),
+        any::<bool>().prop_map(TypoMutation::SmartQuotes),
         (0u8..3).prop_map(TypoMutation::AuthorProfileSlot),
     ]
 }

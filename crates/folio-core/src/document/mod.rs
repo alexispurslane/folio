@@ -24,6 +24,7 @@ mod script;
 mod script_edits;
 pub(crate) mod script_md;
 mod serialization;
+mod smart_typography;
 mod text_utils;
 mod undo;
 mod video_md;
@@ -52,6 +53,7 @@ pub use metadata::{
 pub use script::{
     DualDialogueSpan, ScriptElementKind, detect_dual_dialogue_pair, is_auto_transition,
 };
+pub use smart_typography::{SmartReplacement, compute_smart_typography, in_citation_or_link_url};
 pub use video_md::{format_video_markdown, is_video_path, parse_video_markdown};
 pub use text_utils::{
     count_words_rope, count_words_str, estimate_block_height_px, floor_char_boundary,

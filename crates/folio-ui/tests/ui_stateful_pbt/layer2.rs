@@ -110,7 +110,7 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
         ]
         .prop_map(ViewInteraction::OpenSettingsAndClickNav),
         1 => (0usize..7).prop_map(ViewInteraction::ClickTypographyControl),
-        2 => (0usize..4).prop_map(ViewInteraction::ClickWritingControl),
+        2 => (0usize..5).prop_map(ViewInteraction::ClickWritingControl),
         1 => arb_placement().prop_map(ViewInteraction::ClickCitationsDefaultPlacement),
         3 => (
             0usize..4,
@@ -895,7 +895,7 @@ fn run_settings_control_interaction(
         ViewInteraction::ClickWritingControl(choice) => {
             open_settings_tab_via_ui(app, SettingsTab::Writing);
             let before = app.inspect_ui_state().persisted_settings;
-            match choice % 4 {
+            match choice % 5 {
                 0 => {
                     select_dropdown_option_through_view(
                         app,
@@ -919,9 +919,16 @@ fn run_settings_control_interaction(
                         .unwrap();
                     assert_eq!(app.settings.typewriter_scroll, !before.typewriter_scroll);
                 }
-                _ => {
+                3 => {
                     click_id_through_view(app, "settings-show-status-bar").unwrap();
                     assert_eq!(app.settings.show_status_bar, !before.show_status_bar);
+                }
+                _ => {
+                    click_id_through_view(app, "settings-smart-quotes").unwrap();
+                    assert_eq!(
+                        app.settings.writing.smart_quotes,
+                        !before.writing.smart_quotes
+                    );
                 }
             }
         }

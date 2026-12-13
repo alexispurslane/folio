@@ -1,6 +1,6 @@
 ---
 id: fol-4hmc
-status: open
+status: closed
 deps: [fol-kmqx]
 links: []
 created: 2026-12-13T03:12:39Z

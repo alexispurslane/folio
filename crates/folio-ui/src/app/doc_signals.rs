@@ -536,6 +536,7 @@ impl FolioApp {
             autocomplete_open: ac_open,
             spellcheck_enabled: self.settings.spellcheck_enabled,
             typewriter_scroll: self.settings.typewriter_scroll,
+            writing: self.settings.writing,
             external_clipboard,
             clipboard_write: None,
         };

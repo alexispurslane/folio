@@ -532,14 +532,13 @@ fn independent_frecency_bonus(
     (f64::from(entry.count) * decay * 120.0).min(2400.0) as i64
 }
 
-fn assert_command_palette_oracle_matches(
+fn assert_palette_and_settings_context(
     app: &FolioApp,
     model: &ReferenceUiModel,
     ctx: &StepCheckCtx<'_>,
-) {
+) -> folio_ui::PaletteContext {
     let step_idx = ctx.step_idx;
     let action = ctx.action;
-
     assert_eq!(
         app.active_library_filter(),
         model.library_filter,
@@ -550,11 +549,14 @@ fn assert_command_palette_oracle_matches(
         "step {step_idx} ({action:?}): show_status_bar diverged from model"
     );
     assert_eq!(
+        app.settings.writing, model.settings.writing,
+        "step {step_idx} ({action:?}): writing settings diverged from model"
+    );
+    assert_eq!(
         app.command_palette_usage_snapshot(),
         model.settings.command_palette_usage,
         "step {step_idx} ({action:?}): persisted command_palette_usage diverged from model"
     );
-
     let pctx = app.command_palette_context_snapshot();
     assert_eq!(
         pctx.keymap_mode, model.settings.keymap_mode,
@@ -570,6 +572,17 @@ fn assert_command_palette_oracle_matches(
         model.focused_pane_tab_count(),
         "step {step_idx} ({action:?}): PaletteContext focused_pane_tab_count diverged"
     );
+    pctx
+}
+
+fn assert_command_palette_oracle_matches(
+    app: &FolioApp,
+    model: &ReferenceUiModel,
+    ctx: &StepCheckCtx<'_>,
+) {
+    let step_idx = ctx.step_idx;
+    let action = ctx.action;
+    let pctx = assert_palette_and_settings_context(app, model, ctx);
     assert_eq!(
         pctx.recent_files_len,
         model.settings.recent_files.len(),

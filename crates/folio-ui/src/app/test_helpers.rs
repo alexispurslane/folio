@@ -7,7 +7,7 @@ use super::{
 };
 use crate::doc_map::{DocumentMapCamera, DocumentMapSource};
 use crate::doc_widget::{
-    DocumentSignal, accept_active_word_ghost_in_tab, check_trigger, insert_text_at_cursor,
+    DocumentSignal, accept_active_word_ghost_in_tab, check_trigger, insert_typed_text_at_cursor,
     is_buffer_mutating_command,
 };
 use crate::render_list::{
@@ -556,6 +556,7 @@ impl FolioApp {
             return;
         }
         let spell_on = self.settings.spellcheck_enabled;
+        let smart_quotes = self.settings.writing.smart_quotes;
         let services = Arc::clone(&self.services);
         let summary = {
             let Some(tab) = self.active_tab_model_mut() else {
@@ -568,7 +569,7 @@ impl FolioApp {
                 let had_prefix = tab.keymap.pending_prefix();
                 let outcome = tab.keymap.dispatch(stroke);
                 let now_prefix = tab.keymap.pending_prefix();
-                let app_cmd = apply_headless_key_outcome(doc, tab, &outcome);
+                let app_cmd = apply_headless_key_outcome(doc, tab, &outcome, smart_quotes);
                 let mutated = doc.version() != prev_ver;
                 let cursor_moved = tab.session.cursor != prev_cursor;
                 let trigger_evaluated = app_cmd.is_none() && (mutated || cursor_moved);
@@ -1387,10 +1388,11 @@ fn apply_headless_key_outcome(
     doc: &mut DocumentBuffer,
     tab: &mut crate::doc_widget::LiveTabModel,
     outcome: &KeyOutcome,
+    smart_quotes: bool,
 ) -> Option<EditorCommand> {
     match outcome {
         KeyOutcome::InsertText(s) => {
-            insert_text_at_cursor(doc, tab, s);
+            insert_typed_text_at_cursor(doc, tab, s, smart_quotes);
             None
         }
         KeyOutcome::Command(cmd) => {

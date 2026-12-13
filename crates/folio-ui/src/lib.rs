@@ -52,7 +52,7 @@ pub use popover_dropdown::{
 };
 pub use settings::{
     AppSettings, CanvasGuideSettings, MAX_RECENT_FILES, OpenTypeSettings, PanelSettings,
-    SETTINGS_SCHEMA_VERSION, default_settings_path,
+    SETTINGS_SCHEMA_VERSION, WritingBehaviorSettings, default_settings_path,
 };
 pub use spell_minimap::{
     MinimapBlockSpan, MinimapHit, MinimapLayout, MinimapPill, MinimapSnapshot, SpellingMinimap,

@@ -18,7 +18,7 @@ pub use snapshot::{
 pub(crate) use geometry::{check_trigger, is_buffer_mutating_command};
 pub(crate) use keystroke::{
     KeyStrokeEnv, KeyStrokeResult, accept_active_word_ghost_in_tab, execute_key_stroke,
-    insert_text_at_cursor,
+    insert_typed_text_at_cursor,
 };
 pub(crate) use pointer::{
     LeftReleaseOutcome, PointerDragEvent, PointerEnv, apply_drag_move, apply_ime_event,

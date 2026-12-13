@@ -180,6 +180,16 @@ pub enum CommandEffect {
     AppAction(EditorCommand),
 }
 
+/// Ephemeral record of the immediately preceding automatic smart quote or dash replacement,
+/// allowing a single `Backspace` right after typing to revert to straight ASCII.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LastSmartReplacement {
+    block: usize,
+    range: Range<usize>,
+    inserted: &'static str,
+    revert_to: &'static str,
+}
+
 /// Per-view editing state decoupled from `DocumentBuffer` so split panes can view the
 /// same document independently.
 #[derive(Debug, Clone)]
@@ -195,6 +205,7 @@ pub struct EditorSession {
     /// Most recent yanked range together with its exact yanked text so `YankPop` never overwrites
     /// text modified by an intervening non-session edit or sibling split pane.
     last_yank_range: Option<(Range<DocPos>, String)>,
+    last_smart_replacement: Option<LastSmartReplacement>,
     preferred_column: Option<usize>,
 }
 
@@ -214,6 +225,7 @@ impl EditorSession {
             isearch: None,
             last_was_kill: false,
             last_yank_range: None,
+            last_smart_replacement: None,
             preferred_column: None,
         }
     }
@@ -239,6 +251,7 @@ impl EditorSession {
     pub fn reset_kill_yank_chain(&mut self) {
         self.last_was_kill = false;
         self.last_yank_range = None;
+        self.last_smart_replacement = None;
         self.preferred_column = None;
     }
 
@@ -256,6 +269,7 @@ impl EditorSession {
         self.isearch = None;
         self.last_was_kill = false;
         self.last_yank_range = None;
+        self.last_smart_replacement = None;
         self.preferred_column = None;
 
         let range = self.selection().unwrap_or(self.cursor..self.cursor);
@@ -272,6 +286,49 @@ impl EditorSession {
         {
             self.cursor = conv.new_cursor;
         }
+    }
+
+    /// Inserts live-typed text, optionally applying smart quotes and en/em dash conversions.
+    pub fn insert_typed_text(
+        &mut self,
+        doc: &mut DocumentBuffer,
+        text: &str,
+        smart_quotes: bool,
+    ) {
+        if smart_quotes && matches!(text, "'" | "\"" | "-") {
+            let cur = doc.clamp_pos(self.cursor);
+            let range = self.selection().map_or(cur..cur, |sel| {
+                doc.clamp_pos(sel.start)..doc.clamp_pos(sel.end)
+            });
+            let block_idx = range.start.block;
+            let block_text = doc.block_text(block_idx);
+            let prefix = &block_text[..range.start.offset.min(block_text.len())];
+            if let Some(sr) =
+                crate::compute_smart_typography(&doc.block(block_idx).data, prefix, text)
+            {
+                self.isearch = None;
+                self.last_was_kill = false;
+                self.last_yank_range = None;
+                self.preferred_column = None;
+                let rep_start = range.start.offset.saturating_sub(sr.replace_back_bytes);
+                let out = doc.replace_range(
+                    DocPos::new(block_idx, rep_start)..range.end,
+                    sr.replacement,
+                    cur,
+                );
+                let rep_end = out.new_cursor.offset;
+                self.cursor = out.new_cursor;
+                self.clear_selection();
+                self.last_smart_replacement = Some(LastSmartReplacement {
+                    block: block_idx,
+                    range: rep_start..rep_end,
+                    inserted: sr.replacement,
+                    revert_to: sr.revert_to,
+                });
+                return;
+            }
+        }
+        self.insert_text(doc, text);
     }
 
     /// Executes an `EditorCommand` against `doc`, returning clipboard or workspace effects.
@@ -330,6 +387,9 @@ impl EditorSession {
         }
         if !is_yank_cmd {
             self.last_yank_range = None;
+        }
+        if cmd != EditorCommand::DeleteBackwardChar {
+            self.last_smart_replacement = None;
         }
         if !is_isearch_cmd {
             self.isearch = None;
@@ -507,6 +567,21 @@ impl EditorSession {
                 CommandEffect::Handled
             }
             EditorCommand::DeleteBackwardChar => {
+                if self.selection().is_none()
+                    && let Some(sr) = self.last_smart_replacement.take()
+                    && self.cursor == DocPos::new(sr.block, sr.range.end)
+                    && sr.block < doc.block_count()
+                    && doc.block_text(sr.block).get(sr.range.clone()) == Some(sr.inserted)
+                {
+                    let out = doc.replace_range(
+                        DocPos::new(sr.block, sr.range.start)..DocPos::new(sr.block, sr.range.end),
+                        sr.revert_to,
+                        self.cursor,
+                    );
+                    self.cursor = out.new_cursor;
+                    return CommandEffect::Handled;
+                }
+                self.last_smart_replacement = None;
                 let out = doc.smart_backspace(self.cursor, self.selection());
                 self.cursor = out.new_cursor;
                 self.clear_selection();

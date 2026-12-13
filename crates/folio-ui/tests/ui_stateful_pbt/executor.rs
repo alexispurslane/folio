@@ -1673,6 +1673,10 @@ fn execute_typo_mutation(app: &mut FolioApp, model: &mut ReferenceUiModel, m: Ty
             let _ = app.update(Message::SetSpellcheck(v));
             model.settings.spellcheck_enabled = v;
         }
+        TypoMutation::SmartQuotes(v) => {
+            let _ = app.update(Message::SetSmartQuotes(v));
+            model.settings.writing.smart_quotes = v;
+        }
         TypoMutation::AuthorProfileSlot(slot) => {
             let (name, email, affiliation, orcid, website) = match slot % 3 {
                 0 => ("", "", "", "", ""),

@@ -37,6 +37,7 @@ pub(crate) struct KeyStrokeEnv<'a> {
     pub(crate) autocomplete_open: bool,
     pub(crate) spellcheck_enabled: bool,
     pub(crate) typewriter_scroll: bool,
+    pub(crate) writing: crate::settings::WritingBehaviorSettings,
     pub(crate) external_clipboard: Option<String>,
     pub(crate) clipboard_write: Option<String>,
 }
@@ -103,32 +104,12 @@ pub(crate) fn accept_active_word_ghost_in_tab(
     })
 }
 
-fn in_citation_or_link_url(prefix: &str) -> bool {
-    let line = prefix.rsplit('\n').next().unwrap_or(prefix);
-    if let Some(open_bracket) = line.rfind('[')
-        && !line[open_bracket + 1..].contains(']')
-        && line[open_bracket..].starts_with("[@")
-    {
-        return true;
-    }
-    if let Some(open_paren) = line.rfind('(')
-        && !line[open_paren + 1..].contains(')')
-        && open_paren > 0
-        && line.as_bytes()[open_paren - 1] == b']'
-        && let Some(label_open) = line[..open_paren - 1].rfind('[')
-        && !line[label_open + 1..open_paren - 1].contains(']')
-    {
-        return true;
-    }
-    false
-}
-
 fn uppercase_script_input<'a>(existing_before: &str, typed: &'a str) -> std::borrow::Cow<'a, str> {
     if !typed.chars().any(char::is_lowercase) {
         return std::borrow::Cow::Borrowed(typed);
     }
     if typed.chars().count() == 1 {
-        return if in_citation_or_link_url(existing_before) {
+        return if folio_core::in_citation_or_link_url(existing_before) {
             std::borrow::Cow::Borrowed(typed)
         } else {
             std::borrow::Cow::Owned(typed.to_uppercase())
@@ -137,7 +118,7 @@ fn uppercase_script_input<'a>(existing_before: &str, typed: &'a str) -> std::bor
     let mut running = existing_before.to_owned();
     let mut out = String::with_capacity(typed.len());
     for ch in typed.chars() {
-        if ch.is_lowercase() && !in_citation_or_link_url(&running) {
+        if ch.is_lowercase() && !folio_core::in_citation_or_link_url(&running) {
             for up in ch.to_uppercase() {
                 out.push(up);
                 running.push(up);
@@ -151,6 +132,24 @@ fn uppercase_script_input<'a>(existing_before: &str, typed: &'a str) -> std::bor
 }
 
 pub(crate) fn insert_text_at_cursor(doc: &mut DocumentBuffer, tab: &mut LiveTabModel, s: &str) {
+    insert_text_at_cursor_inner(doc, tab, s, false);
+}
+
+pub(crate) fn insert_typed_text_at_cursor(
+    doc: &mut DocumentBuffer,
+    tab: &mut LiveTabModel,
+    s: &str,
+    smart_quotes: bool,
+) {
+    insert_text_at_cursor_inner(doc, tab, s, smart_quotes);
+}
+
+fn insert_text_at_cursor_inner(
+    doc: &mut DocumentBuffer,
+    tab: &mut LiveTabModel,
+    s: &str,
+    smart_quotes: bool,
+) {
     let cur = doc.clamp_pos(tab.session.cursor);
     if matches!(
         doc.block(cur.block).data,
@@ -179,9 +178,9 @@ pub(crate) fn insert_text_at_cursor(doc: &mut DocumentBuffer, tab: &mut LiveTabM
             let block_text = doc.block_text(insert_pos.block);
             let before = &block_text[..insert_pos.offset.min(block_text.len())];
             let transformed = uppercase_script_input(before, s);
-            tab.session.insert_text(doc, &transformed);
+            tab.session.insert_typed_text(doc, &transformed, smart_quotes);
         } else {
-            tab.session.insert_text(doc, s);
+            tab.session.insert_typed_text(doc, s, smart_quotes);
         }
     }
 }
@@ -376,7 +375,7 @@ fn handle_editor_outcome(
     let viewport_width = env.viewport_width;
     match outcome {
         KeyOutcome::InsertText(s) => {
-            insert_text_at_cursor(doc, tab, s);
+            insert_typed_text_at_cursor(doc, tab, s, env.writing.smart_quotes);
             None
         }
         KeyOutcome::PendingPrefix(_) | KeyOutcome::Unhandled => None,

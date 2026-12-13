@@ -76,6 +76,9 @@ fn settings_round_trip_every_field_through_json_file_atomically() {
             show_page_breaks: true,
             show_script_page_breaks: false,
         },
+        writing: folio_ui::WritingBehaviorSettings {
+            smart_quotes: false,
+        },
         left_drawer_tab: LeftDrawer::Spelling,
         right_drawer_tab: RightDrawer::AllBookmarks,
         recent_files: vec![PathBuf::from("/tmp/a.md"), PathBuf::from("/tmp/b.md")],
@@ -1061,4 +1064,89 @@ fn global_save_and_save_as_shortcuts_follow_cua_and_emacs_rules() {
     assert!(!app.inspect_ui_state().panes[0].tabs[0].1);
     let saved = fs::read_to_string(&doc_path).expect("read saved draft.md");
     assert!(saved.contains("After edit."));
+}
+
+#[test]
+fn smart_quotes_setting_toggles_in_writing_tab_persists_and_controls_live_typing() {
+    use folio_core::{Key, KeyStroke, Modifiers};
+    use iced_test::Simulator;
+
+    let dir = tempdir().expect("tempdir");
+    let settings_path = dir.path().join("settings.json");
+    let doc_path = dir.path().join("prose.md");
+    fs::write(&doc_path, "").expect("write prose.md");
+    let fonts = FontLibrary::load_default();
+
+    let (mut app, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: fonts.clone(),
+        spell_dict: Arc::new(SpellDictionary::empty()),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![doc_path.clone()],
+        settings_path: Some(settings_path.clone()),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+
+    // Given smart quotes and dashes are enabled by default
+    assert!(app.settings.writing.smart_quotes);
+
+    // When the user types straight quotes and dashes in the editor
+    for ch in "\"Hi\" -- ---".chars() {
+        let stroke = if ch == ' ' {
+            KeyStroke::new(Key::Space, Modifiers::NONE)
+        } else {
+            KeyStroke::plain(ch)
+        };
+        app.dispatch_editor_key_stroke(stroke);
+    }
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].1,
+        "\u{201c}Hi\u{201d} \u{2013} \u{2014}"
+    );
+
+    // When the user toggles Smart quotes and dashes OFF in Settings -> Writing
+    let _ = app.update(Message::OpenSettingsTab(folio_ui::app::SettingsTab::Writing));
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            iced::Size::new(1380.0, 900.0),
+            app.view(),
+        );
+        sim.click(iced_test::selector::id("settings-smart-quotes"))
+            .expect("settings-smart-quotes checkbox must render in Writing tab");
+        let msgs: Vec<Message> = sim.into_messages().collect();
+        for m in msgs {
+            let _ = app.update(m);
+        }
+    }
+    let _ = app.update(Message::CloseSettings);
+    assert!(!app.settings.writing.smart_quotes);
+
+    // Then newly typed quotes and dashes stay straight ASCII, and the setting persists on relaunch.
+    for ch in " \"raw\" -- ---".chars() {
+        let stroke = if ch == ' ' {
+            KeyStroke::new(Key::Space, Modifiers::NONE)
+        } else {
+            KeyStroke::plain(ch)
+        };
+        app.dispatch_editor_key_stroke(stroke);
+    }
+    assert!(
+        app.inspect_ui_state().active_doc_blocks[0]
+            .1
+            .ends_with(" \"raw\" -- ---")
+    );
+
+    let (relaunched, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts,
+        spell_dict: Arc::new(SpellDictionary::empty()),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![doc_path],
+        settings_path: Some(settings_path),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    assert!(!relaunched.settings.writing.smart_quotes);
 }

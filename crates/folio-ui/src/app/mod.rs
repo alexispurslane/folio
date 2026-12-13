@@ -558,6 +558,7 @@ pub enum Message {
     SetShowStatusBar(bool),
     SetKeymap(KeymapMode),
     SetSpellcheck(bool),
+    SetSmartQuotes(bool),
     StepGhostMinChars(i8),
     SetAuthorField(AuthorField, String),
     ToggleChrome,
