@@ -8,6 +8,7 @@ use crate::fixtures::{
     FixturePaths, boot_headless_app, ensure_cpu_simulator_backend, env_cases,
     install_opener_recorder, setup_fixtures,
 };
+use crate::sub_driver::IcedSubscriptionDriver;
 use folio_cite::{BibliographyPlacement, CitationStyle};
 use folio_core::{BlockType, DocPos, KeyStroke, KeymapMode, TabSaveState};
 use folio_typo::AlignmentMode;
@@ -33,6 +34,7 @@ use folio_ui::{DocumentSignal, PaneId, PaneRect, PaperTheme, VisibleBlockRect, V
 use iced::{Event, Point, Rectangle, Settings as IcedSettings, Size, keyboard, mouse};
 use iced_test::Simulator;
 use proptest::prelude::*;
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1873,6 +1875,8 @@ proptest! {
 
         let tmp = TempDir::new().expect("tempdir");
         let (paths, _, _) = setup_fixtures(tmp.path(), false);
+        let rt = IcedSubscriptionDriver::build_runtime();
+        let sub_driver = RefCell::new(IcedSubscriptionDriver::new(&rt));
 
         let mut app = boot_headless_app(
             paths.settings_path.clone(),
@@ -1883,7 +1887,7 @@ proptest! {
         let opened_external = install_opener_recorder(&mut app);
         click_id_through_view(&mut app, "titlebar-toggle-right-panel")
             .expect("click right panel toggle");
-        app.set_autosave_clock_ms(Some(crate::model::INITIAL_MODEL_CLOCK_MS));
+        sub_driver.borrow_mut().sync(&app);
         assert_iced_view_reflects_app_state(&app, 0);
 
         for (step, interaction) in interactions.iter().enumerate() {
@@ -1923,11 +1927,12 @@ proptest! {
                 | ViewInteraction::TriggerScriptAutocomplete { .. }
                 | ViewInteraction::OpenUnicodePickerAndPick { .. }
                 | ViewInteraction::AutosaveAndUnsavedDialog { .. } => {
-                    run_screenwriting_view_interaction(&mut app, step, interaction);
+                    run_screenwriting_view_interaction(&mut app, &sub_driver, step, interaction);
                 }
                 _ => run_sidebar_and_editor_interaction(&mut app, step, interaction),
             }
 
+            sub_driver.borrow_mut().sync(&app);
             assert_iced_view_reflects_app_state(&app, step + 1);
             let _ = HashSet::<PaneId>::from_iter(app.workspace.pane_ids());
             L2_INTERACTIONS.fetch_add(1, Ordering::Relaxed);
@@ -1947,21 +1952,22 @@ proptest! {
 
 fn run_screenwriting_view_interaction(
     app: &mut FolioApp,
+    sub_driver: &RefCell<IcedSubscriptionDriver<'_>>,
     step: usize,
     interaction: &ViewInteraction,
 ) {
     match interaction {
         ViewInteraction::VerifyEntitiesInspectorTab => {
-            run_verify_entities_inspector_tab(app, step);
+            run_verify_entities_inspector_tab(app, sub_driver, step);
         }
         ViewInteraction::ClickUnfocusedEntityTag => {
-            run_click_unfocused_entity_tag(app, step);
+            run_click_unfocused_entity_tag(app, sub_driver, step);
         }
         ViewInteraction::VerifySearchBlockScopeDropdown => {
             run_verify_search_block_scope_dropdown(app, step);
         }
         ViewInteraction::DriveSpeakerFocusPass => {
-            run_drive_speaker_focus_pass(app, step);
+            run_drive_speaker_focus_pass(app, sub_driver, step);
         }
         ViewInteraction::ToggleSessionTimerPopover => {
             run_toggle_session_timer_popover(app, step);
@@ -1973,7 +1979,7 @@ fn run_screenwriting_view_interaction(
             run_script_block_picker_interaction(app, step, *use_modify_menu, *pick_slot);
         }
         ViewInteraction::TriggerScriptAutocomplete { mode_slot } => {
-            run_trigger_script_autocomplete(app, step, *mode_slot);
+            run_trigger_script_autocomplete(app, sub_driver, step, *mode_slot);
         }
         ViewInteraction::VerifyAdaptiveMetadataCard => {
             run_verify_adaptive_metadata_card(app, step);
@@ -1991,7 +1997,12 @@ fn run_screenwriting_view_interaction(
             run_unicode_picker_view_interaction(app, step, *query_slot);
         }
         ViewInteraction::AutosaveAndUnsavedDialog { cancel_via_escape } => {
-            run_autosave_and_unsaved_dialog_view_interaction(app, step, *cancel_via_escape);
+            run_autosave_and_unsaved_dialog_view_interaction(
+                app,
+                sub_driver,
+                step,
+                *cancel_via_escape,
+            );
         }
         _ => {}
     }
@@ -2021,12 +2032,16 @@ fn ensure_wide_focused_canvas_for_popup(app: &mut FolioApp) -> (PaneId, Rectangl
     (pid, cb)
 }
 
-fn run_verify_entities_inspector_tab(app: &mut FolioApp, step: usize) {
+fn run_verify_entities_inspector_tab(
+    app: &mut FolioApp,
+    sub_driver: &RefCell<IcedSubscriptionDriver<'_>>,
+    step: usize,
+) {
     dismiss_overlays_via_ui(app);
     if !app.inspect_ui_state().panels.right_panel_open {
         click_id_through_view(app, "titlebar-toggle-right-panel").expect("open right sidebar");
     }
-    app.flush_background_workers_sync();
+    sub_driver.borrow_mut().settle_workers(app);
     click_id_through_view(app, RIGHT_TAB_ENTITIES_ID).expect("click right-tab-entities");
     assert_eq!(app.inspect_ui_state().right_drawer_tab, RightDrawer::Entities);
     {
@@ -2085,7 +2100,11 @@ fn run_verify_entities_inspector_tab(app: &mut FolioApp, step: usize) {
     );
 }
 
-fn run_click_unfocused_entity_tag(app: &mut FolioApp, step: usize) {
+fn run_click_unfocused_entity_tag(
+    app: &mut FolioApp,
+    sub_driver: &RefCell<IcedSubscriptionDriver<'_>>,
+    step: usize,
+) {
     dismiss_overlays_via_ui(app);
     let pane_id = app.workspace.focused_pane;
     let Some(doc_id) = app.inspect_ui_state().active_doc_id else {
@@ -2119,7 +2138,7 @@ fn run_click_unfocused_entity_tag(app: &mut FolioApp, step: usize) {
         }
     });
     app.set_active_cursor_and_mark(folio_core::DocPos::new(other_block, 0), None);
-    app.flush_background_workers_sync();
+    sub_driver.borrow_mut().settle_workers(app);
     let Some(frame) = app.render_pane_frame(pane_id, 1000.0, 800.0) else {
         return;
     };
@@ -2213,7 +2232,11 @@ fn run_verify_search_block_scope_dropdown(app: &mut FolioApp, step: usize) {
     }
 }
 
-fn run_drive_speaker_focus_pass(app: &mut FolioApp, step: usize) {
+fn run_drive_speaker_focus_pass(
+    app: &mut FolioApp,
+    sub_driver: &RefCell<IcedSubscriptionDriver<'_>>,
+    step: usize,
+) {
     dismiss_overlays_via_ui(app);
     let (pid, cb) = ensure_wide_focused_canvas_for_popup(app);
     if cb.width < 320.0 {
@@ -2247,7 +2270,7 @@ fn run_drive_speaker_focus_pass(app: &mut FolioApp, step: usize) {
         app.type_in_block_at(end + 3, 0, "Do not forget the ledger.");
         "MARA".to_owned()
     };
-    app.flush_background_workers_sync();
+    sub_driver.borrow_mut().settle_workers(app);
     let char_idx = app
         .inspect_ui_state()
         .active_doc_blocks
@@ -2413,7 +2436,12 @@ fn run_script_block_picker_interaction(
     }
 }
 
-fn run_trigger_script_autocomplete(app: &mut FolioApp, step: usize, mode_slot: usize) {
+fn run_trigger_script_autocomplete(
+    app: &mut FolioApp,
+    sub_driver: &RefCell<IcedSubscriptionDriver<'_>>,
+    step: usize,
+    mode_slot: usize,
+) {
     dismiss_overlays_via_ui(app);
     let pid = app.workspace.focused_pane;
     let end_idx = app.inspect_ui_state().active_doc_blocks.len();
@@ -2438,7 +2466,7 @@ fn run_trigger_script_autocomplete(app: &mut FolioApp, step: usize, mode_slot: u
             BlockType::Dialogue,
         ));
         app.type_in_block_at(end_idx + 1, 0, "Ready.");
-        app.flush_background_workers_sync();
+        sub_driver.borrow_mut().settle_workers(app);
         let _ = app.update(Message::InsertBlockType(
             pid,
             end_idx + 2,
@@ -2841,6 +2869,8 @@ fn run_convert_block_to_metadata_popup(
 fn replay_layer2_interactions(interactions: &[ViewInteraction]) {
     let tmp = TempDir::new().expect("tempdir");
     let (paths, _, _) = setup_fixtures(tmp.path(), false);
+    let rt = IcedSubscriptionDriver::build_runtime();
+    let sub_driver = RefCell::new(IcedSubscriptionDriver::new(&rt));
     let mut app = boot_headless_app(
         paths.settings_path.clone(),
         paths.personal_dict_path.clone(),
@@ -2848,9 +2878,9 @@ fn replay_layer2_interactions(interactions: &[ViewInteraction]) {
         vec![paths.fixtures[0].clone(), paths.fixtures[1].clone()],
     );
     let opened_external = install_opener_recorder(&mut app);
-    app.set_autosave_clock_ms(Some(crate::model::INITIAL_MODEL_CLOCK_MS));
     click_id_through_view(&mut app, "titlebar-toggle-right-panel")
         .expect("click right panel toggle");
+    sub_driver.borrow_mut().sync(&app);
     for (step, interaction) in interactions.iter().enumerate() {
         match interaction {
             ViewInteraction::OpenFileMenuAndSwitchSubmenus { test_padding_click } => {
@@ -2891,10 +2921,11 @@ fn replay_layer2_interactions(interactions: &[ViewInteraction]) {
             | ViewInteraction::ConvertBlockToMetadataPopup { .. }
             | ViewInteraction::OpenUnicodePickerAndPick { .. }
             | ViewInteraction::AutosaveAndUnsavedDialog { .. } => {
-                run_screenwriting_view_interaction(&mut app, step, interaction);
+                run_screenwriting_view_interaction(&mut app, &sub_driver, step, interaction);
             }
             _ => run_sidebar_and_editor_interaction(&mut app, step, interaction),
         }
+        sub_driver.borrow_mut().sync(&app);
         assert_iced_view_reflects_app_state(&app, step + 1);
     }
 }
@@ -3194,6 +3225,7 @@ fn layer2_unicode_picker_stays_clickable_in_three_way_vertical_split() {
 
 fn run_autosave_and_unsaved_dialog_view_interaction(
     app: &mut FolioApp,
+    sub_driver: &RefCell<IcedSubscriptionDriver<'_>>,
     step: usize,
     cancel_via_escape: bool,
 ) {
@@ -3212,8 +3244,9 @@ fn run_autosave_and_unsaved_dialog_view_interaction(
     assert_eq!(app.active_doc_save_state(), TabSaveState::Dirty);
     assert_iced_view_reflects_app_state(app, step);
 
-    app.advance_autosave_clock_ms(folio_core::AUTOSAVE_FLUSH_DELAY_MS);
-    app.flush_autosave_worker_sync();
+    sub_driver
+        .borrow_mut()
+        .advance_time_and_pump(app, folio_core::AUTOSAVE_FLUSH_DELAY_MS);
     assert_eq!(app.active_doc_save_state(), TabSaveState::Autosaved);
     assert_iced_view_reflects_app_state(app, step);
 

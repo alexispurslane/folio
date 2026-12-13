@@ -21,13 +21,13 @@ use folio_core::{
 use iced::futures::stream::{self, Stream};
 use iced::widget::{Id, column, container, row, space, text};
 use iced::{Alignment, Background, Border, Element, Font, Length, Task};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::UnboundedSender;
 
 /// Stable semantic widget IDs for the `Save?` dialog and bottom status bar autosave indicator.
@@ -189,13 +189,20 @@ pub(super) fn resolve_autosave_dir(settings_path: Option<&Path>) -> PathBuf {
         .join("autosave")
 }
 
-/// Monotonic process-local clock in milliseconds used by live autosave deadlines and one-shot
-/// timer sleeps so NTP wall-clock adjustments can never stall or distort an active window.
-pub(super) fn monotonic_now_ms() -> u64 {
-    static EPOCH: OnceLock<Instant> = OnceLock::new();
-    EPOCH
-        .get_or_init(Instant::now)
-        .elapsed()
+/// Subscription key binding a one-shot autosave deadline to its `FolioApp` monotonic clock epoch.
+///
+/// Using `tokio::time::Instant` lets production runs share `CLOCK_MONOTONIC` directly while
+/// paused Tokio runtimes in headless tests drive `FolioApp::subscription()` deterministically
+/// without real wall-clock sleeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct AutosaveDeadlineKey {
+    pub(super) epoch: tokio::time::Instant,
+    pub(super) deadline_ms: u64,
+}
+
+fn elapsed_ms_since(epoch: tokio::time::Instant) -> u64 {
+    tokio::time::Instant::now()
+        .duration_since(epoch)
         .as_millis()
         .min(u128::from(u64::MAX)) as u64
 }
@@ -226,14 +233,17 @@ where
     })
 }
 
-/// One-shot Iced subscription stream that sleeps once until monotonic `deadline_ms`, emits a
-/// single `Message::AutosaveTick`, and terminates cleanly without polling.
+/// One-shot Iced subscription stream that sleeps once until `key.deadline_ms` relative to
+/// `key.epoch`, emits a single `Message::AutosaveTick`, and terminates cleanly without polling.
 pub(super) fn autosave_deadline_stream(
-    deadline_ms: &u64,
+    key: &AutosaveDeadlineKey,
 ) -> impl Stream<Item = Message> + use<> {
-    autosave_deadline_stream_with(*deadline_ms, monotonic_now_ms, |wait_ms| {
-        tokio::time::sleep(Duration::from_millis(wait_ms))
-    })
+    let epoch = key.epoch;
+    autosave_deadline_stream_with(
+        key.deadline_ms,
+        move || elapsed_ms_since(epoch),
+        |wait_ms| tokio::time::sleep(Duration::from_millis(wait_ms)),
+    )
 }
 
 /// Loaded document plus autosave recovery metadata returned by `load_path_with_autosave_recovery`.
@@ -396,7 +406,7 @@ pub(super) fn build_initial_documents_with_recovery(
     index_hub: &Arc<DocumentIndexHub>,
     autosave_dir: &Path,
 ) -> super::InitialDocumentBundle {
-    let now_ms = monotonic_now_ms();
+    let now_ms = 0u64;
     let (primary, first_recent_path, mut initial_toast) =
         load_boot_primary_entry(cli_paths, autosave_dir, now_ms);
 
@@ -546,7 +556,28 @@ impl FolioApp {
     pub(super) fn now_ms(&self) -> u64 {
         self.test_hooks
             .autosave_clock_ms
-            .unwrap_or_else(monotonic_now_ms)
+            .unwrap_or_else(|| elapsed_ms_since(self.autosave_epoch))
+    }
+
+    /// Returns the live monotonic clock value (in milliseconds since this `FolioApp`'s boot epoch).
+    pub fn monotonic_clock_ms(&self) -> u64 {
+        self.now_ms()
+    }
+
+    /// Returns `true` when any live open document has a background autosave write in flight.
+    pub fn has_autosave_in_flight(&self) -> bool {
+        let open_docs = self.live_open_doc_ids();
+        open_docs.iter().any(|id| {
+            self.documents
+                .get(id)
+                .is_some_and(|d| matches!(d.autosave_state, AutosaveState::Autosaving { .. }))
+        })
+    }
+
+    /// Blocks until `AutosaveWorker`'s OS thread finishes queued file writes and pushes their
+    /// `WorkerEvent::AutosaveCompleted` notifications (without draining the Iced event stream).
+    pub fn wait_for_autosave_worker_io(&self) {
+        self.autosave_worker.flush_sync();
     }
 
     pub(super) fn mtime_override(&self) -> Option<SystemTime> {
@@ -578,7 +609,7 @@ impl FolioApp {
         if !self.settings.writing.autosave_enabled {
             return None;
         }
-        let open_docs: HashSet<DocId> = self.live_open_doc_ids();
+        let open_docs = self.live_open_doc_ids();
         let min_deadline = open_docs
             .iter()
             .filter_map(|id| self.documents.get(id)?.autosave_state.deadline_ms())
@@ -638,11 +669,61 @@ impl FolioApp {
         let _ = self.drain_worker_events_sync();
     }
 
-    fn live_open_doc_ids(&self) -> HashSet<DocId> {
+    pub(super) fn live_open_doc_ids(&self) -> BTreeSet<DocId> {
         self.tab_models
             .values()
             .map(|tab| DocId(tab.doc_id))
             .collect()
+    }
+
+    /// Preserves the one-open-document-per-path invariant when `saving_doc_id` saves over a
+    /// target path that another live open document already claims, detaching the other document
+    /// and migrating any existing autosave backup to its own `untitled-{slot}.md` file.
+    pub(super) fn detach_other_open_docs_at_path(
+        &mut self,
+        saving_doc_id: DocId,
+        target_path: &Path,
+    ) {
+        let target_canon =
+            fs::canonicalize(target_path).unwrap_or_else(|_| target_path.to_path_buf());
+        let conflicting: Vec<DocId> = self
+            .live_open_doc_ids()
+            .into_iter()
+            .filter(|&id| {
+                id != saving_doc_id
+                    && self
+                        .documents
+                        .get(&id)
+                        .and_then(|d| d.path.as_deref())
+                        .is_some_and(|p| {
+                            fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()) == target_canon
+                        })
+            })
+            .collect();
+        if conflicting.is_empty() {
+            return;
+        }
+        self.autosave_worker.flush_sync();
+        let old_autosave = self.autosave_dir.join(autosave_filename_for_path(target_path));
+        let existing_bytes = fs::read(&old_autosave).ok();
+        let mtime = self.mtime_override();
+
+        for other_id in conflicting {
+            let is_dirty = self
+                .documents
+                .get(&other_id)
+                .is_some_and(|d| d.autosave_state.is_dirty());
+            let new_slot = is_dirty.then(|| self.alloc_untitled_slot());
+            if let Some(open) = self.documents.get_mut(&other_id) {
+                open.path = None;
+                open.base_sha256 = None;
+                open.untitled_slot = new_slot.clone();
+            }
+            if let (Some(slot), Some(bytes)) = (new_slot, existing_bytes.as_deref()) {
+                let dest = self.autosave_dir.join(untitled_autosave_filename(&slot));
+                let _ = atomic_write_autosave(&dest, bytes, None, mtime);
+            }
+        }
     }
 
     fn alloc_untitled_slot(&self) -> String {

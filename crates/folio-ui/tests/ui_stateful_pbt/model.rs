@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
 
-pub const INITIAL_MODEL_CLOCK_MS: u64 = 1_700_000_000_000;
+pub const INITIAL_MODEL_CLOCK_MS: u64 = 0;
 
 #[derive(Debug, Clone)]
 pub struct DiskFileContent {
@@ -2035,6 +2035,17 @@ impl ReferenceUiModel {
     }
 
     pub fn open_file(&mut self, path: PathBuf) {
+        if let Some((pid, idx)) = self.find_open_tab_for_path(&path) {
+            if let Some((tabs, active)) = self.layout.find_leaf_mut(pid)
+                && idx < tabs.len()
+            {
+                *active = idx;
+                self.focused_pane_id = pid;
+                self.settings.record_recent_file(path);
+                self.sync_search_after_context_change(self.search.focused_idx);
+            }
+            return;
+        }
         let id = self.next_doc_id;
         self.next_doc_id += 1;
         let title = path
@@ -2384,6 +2395,40 @@ impl ReferenceUiModel {
         if let Some(k) = old_key {
             self.autosave_files.remove(&k);
         }
+        let target_canon =
+            std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let live_open_ids: BTreeSet<usize> = self.tab_docs.values().copied().collect();
+        let conflicting: Vec<usize> = live_open_ids
+            .into_iter()
+            .filter(|&other_id| {
+                other_id != doc_id
+                    && self
+                        .docs
+                        .get(&other_id)
+                        .and_then(|d| d.path.as_deref())
+                        .is_some_and(|p| {
+                            std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+                                == target_canon
+                        })
+            })
+            .collect();
+        let existing_path_auto = self
+            .autosave_files
+            .get(&AutosaveModelKey::Path(path.clone()))
+            .cloned();
+        for other_id in conflicting {
+            let is_dirty = self.docs.get(&other_id).is_some_and(|d| d.dirty);
+            let new_slot = is_dirty.then(|| self.alloc_free_untitled_slot());
+            if let Some(other) = self.docs.get_mut(&other_id) {
+                other.path = None;
+                other.base_content_rev = None;
+                other.untitled_slot = new_slot.clone();
+            }
+            if let (Some(slot), Some(entry)) = (new_slot, existing_path_auto.clone()) {
+                self.autosave_files
+                    .insert(AutosaveModelKey::Untitled(slot), entry);
+            }
+        }
         self.autosave_files
             .remove(&AutosaveModelKey::Path(path.clone()));
         let Some((blocks, custom_cfg)) = self.docs.get_mut(&doc_id).map(|doc| {
@@ -2484,7 +2529,7 @@ impl ReferenceUiModel {
         if !self.settings.writing.autosave_enabled {
             return;
         }
-        let open_doc_ids: HashSet<usize> = self.tab_docs.values().copied().collect();
+        let open_doc_ids: BTreeSet<usize> = self.tab_docs.values().copied().collect();
         let now_ms = self.clock_ms;
         let mut to_flush = Vec::new();
         for &doc_id in &open_doc_ids {
@@ -2621,7 +2666,7 @@ impl ReferenceUiModel {
         if !self.settings.writing.autosave_enabled {
             return None;
         }
-        let open_doc_ids: HashSet<usize> = self.tab_docs.values().copied().collect();
+        let open_doc_ids: BTreeSet<usize> = self.tab_docs.values().copied().collect();
         open_doc_ids
             .iter()
             .filter_map(|id| {
@@ -2634,7 +2679,7 @@ impl ReferenceUiModel {
     }
 
     pub fn has_pending_autosave(&self) -> bool {
-        let open_doc_ids: HashSet<usize> = self.tab_docs.values().copied().collect();
+        let open_doc_ids: BTreeSet<usize> = self.tab_docs.values().copied().collect();
         open_doc_ids.iter().any(|id| {
             self.docs
                 .get(id)

@@ -11,8 +11,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 
-use crate::model::{DiskFileContent, DiskFileMap, INITIAL_MODEL_CLOCK_MS, ModelBlock};
+use crate::model::{DiskFileContent, DiskFileMap, ModelBlock};
 use std::time::{Duration, UNIX_EPOCH};
+
+const FIXTURE_MTIME_MS: u64 = 1_700_000_000_000;
 
 pub fn env_cases(var: &str, default: u32) -> u32 {
     std::env::var(var)
@@ -434,7 +436,7 @@ pub fn setup_fixtures(
     DiskFileMap,
     BTreeMap<String, BookmarkCitation>,
 ) {
-    let stamp = UNIX_EPOCH + Duration::from_millis(INITIAL_MODEL_CLOCK_MS);
+    let stamp = UNIX_EPOCH + Duration::from_millis(FIXTURE_MTIME_MS);
     let mut fixture_paths = Vec::new();
     let mut disk = BTreeMap::new();
     for fx in FIXTURES {

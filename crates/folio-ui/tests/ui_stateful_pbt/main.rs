@@ -12,6 +12,7 @@ mod layer2;
 mod model;
 mod oracles;
 mod search_model;
+mod sub_driver;
 
 use actions::{SwarmProfile, UiAction, arb_trace_for};
 use executor::{ActionCoverage, StepHarness, action_requires_settle, execute_step};
@@ -22,10 +23,12 @@ use folio_ui::settings::AppSettings;
 use model::ReferenceUiModel;
 use oracles::{StepCheckCtx, assert_app_matches_model};
 use proptest::prelude::*;
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
+use sub_driver::IcedSubscriptionDriver;
 use tempfile::TempDir;
 
 fn should_verify_render_cache(action: &UiAction, is_large_doc: bool) -> bool {
@@ -116,6 +119,9 @@ fn run_swarm_trace(
         paths.fixtures[initial_fixture % paths.fixtures.len()].clone()
     };
 
+    let rt = IcedSubscriptionDriver::build_runtime();
+    let sub_driver = RefCell::new(IcedSubscriptionDriver::new(&rt));
+
     let mut app = boot_headless_app(
         paths.settings_path.clone(),
         paths.personal_dict_path.clone(),
@@ -130,12 +136,13 @@ fn run_swarm_trace(
         Some(start_file),
     );
     app.set_palette_clock_secs(Some(model.palette_clock_secs));
-    app.set_autosave_clock_ms(Some(model.clock_ms));
+    sub_driver.borrow_mut().sync(&app);
     let opened_external = install_opener_recorder(&mut app);
     let harness = StepHarness {
         paths: &paths,
         coverage,
         opened_external: &opened_external,
+        sub_driver: &sub_driver,
     };
 
     let mut block_id_oracle: std::collections::HashMap<
@@ -153,12 +160,14 @@ fn run_swarm_trace(
             settled: true,
             verify_render_cache: true,
             block_id_oracle: &mut block_id_oracle,
+            sub_driver: &sub_driver,
         },
     );
 
     let async_mode = profile.async_interleave_mode();
     for (i, action) in actions.iter().enumerate() {
         execute_step(&mut app, &mut model, &harness, action);
+        sub_driver.borrow_mut().sync(&app);
         if matches!(
             action,
             UiAction::Relaunch { .. } | UiAction::RequestQuitWithChoice { .. }
@@ -179,6 +188,7 @@ fn run_swarm_trace(
                 settled,
                 verify_render_cache: check_cache,
                 block_id_oracle: &mut block_id_oracle,
+                sub_driver: &sub_driver,
             },
         );
     }
@@ -344,4 +354,67 @@ fn regression_press_enter_at_start_and_palette_turn_into_keep_search_ignore_orac
         &palette_turn_into_trace,
         (&done, &acts, &cov, start, 2),
     );
+}
+
+#[test]
+fn iced_subscription_driver_exercises_typing_burst_zero_churn_and_staggered_deadlines() {
+    use folio_core::{AUTOSAVE_FLUSH_DELAY_MS, TabSaveState};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let (paths, _, _) = setup_fixtures(tmp.path(), false);
+    let rt = IcedSubscriptionDriver::build_runtime();
+    let mut sub_driver = IcedSubscriptionDriver::new(&rt);
+
+    let mut app = boot_headless_app(
+        paths.settings_path.clone(),
+        paths.personal_dict_path.clone(),
+        paths.citations_db_path.clone(),
+        vec![paths.fixtures[0].clone(), paths.fixtures[1].clone()],
+    );
+    sub_driver.sync(&app);
+    assert_eq!(sub_driver.active_subscription_count(), 3);
+    assert_eq!(sub_driver.delivered_autosave_ticks(), 0);
+    assert_eq!(sub_driver.delivered_autosave_completions(), 0);
+
+    // Edit doc 1 (tab 0) at t = 0 -> arms one-shot deadline at 800 ms.
+    let root = app.workspace.focused_pane;
+    let _ = app.update(folio_ui::app::Message::SelectTab(root, 0));
+    let doc1 = app.inspect_ui_state().active_doc_id;
+    app.type_in_block_at(1, 0, "first ");
+    sub_driver.sync(&app);
+    assert_eq!(sub_driver.active_subscription_count(), 4);
+    let spawns_after_first = sub_driver.spawned_count();
+    let cancels_after_first = sub_driver.canceled_count();
+
+    // Typing burst at t = 200 ms must keep the exact same subscription alive (zero churn).
+    sub_driver.advance_time_and_pump(&mut app, 200);
+    app.type_in_block_at(1, 6, "burst ");
+    sub_driver.sync(&app);
+    assert_eq!(sub_driver.spawned_count(), spawns_after_first);
+    assert_eq!(sub_driver.canceled_count(), cancels_after_first);
+    assert_eq!(app.active_doc_save_state(), TabSaveState::Dirty);
+
+    // Switch to tab 1 at t = 300 ms and edit doc 2 -> second staggered deadline at 1,100 ms,
+    // while earliest deadline stays 800 ms (still zero subscription churn).
+    sub_driver.advance_time_and_pump(&mut app, 100);
+    let _ = app.update(folio_ui::app::Message::SelectTab(root, 1));
+    assert_ne!(app.inspect_ui_state().active_doc_id, doc1);
+    app.type_in_block_at(1, 0, "second ");
+    sub_driver.sync(&app);
+    assert_eq!(sub_driver.spawned_count(), spawns_after_first);
+    assert_eq!(sub_driver.canceled_count(), cancels_after_first);
+    assert_eq!(
+        app.earliest_autosave_deadline_ms(),
+        Some(AUTOSAVE_FLUSH_DELAY_MS)
+    );
+
+    // One advance of 900 ms (to t = 1,200 ms) must fire doc 1 at 800 ms, re-hash the Iced
+    // subscription to 1,100 ms, fire doc 2 at 1,100 ms, deliver both WorkerEvents, and disarm.
+    sub_driver.advance_time_and_pump(&mut app, 900);
+    assert_eq!(app.monotonic_clock_ms(), 1_200);
+    assert_eq!(sub_driver.delivered_autosave_ticks(), 2);
+    assert_eq!(sub_driver.delivered_autosave_completions(), 2);
+    assert_eq!(sub_driver.active_subscription_count(), 3);
+    assert_eq!(app.active_doc_save_state(), TabSaveState::Autosaved);
+    assert!(sub_driver.canceled_count() > cancels_after_first);
 }

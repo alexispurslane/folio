@@ -4017,4 +4017,67 @@ fn dragging_pinned_metadata_block_does_not_mark_clean_doc_dirty() {
     assert!(!app.has_autosave_timer_armed());
 }
 
+#[test]
+fn reopening_already_open_path_switches_tab_without_clobbering_autosave() {
+    let tmp = TempDir::new().expect("tempdir");
+    let doc_a = tmp.path().join("alpha.md");
+    let doc_b = tmp.path().join("beta.md");
+    fs::write(&doc_a, "# Alpha\n\nOriginal alpha prose.").expect("write alpha");
+    fs::write(&doc_b, "# Beta\n\nOriginal beta prose.").expect("write beta");
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![doc_a.clone()]);
+    let doc_a_id = app.inspect_ui_state().active_doc_id.expect("doc a id");
+
+    app.type_in_block_at(0, 0, "Edited ");
+    let _ = app.open_file_in_focused_pane(doc_b);
+    assert_ne!(app.inspect_ui_state().active_doc_id, Some(doc_a_id));
+
+    // Reopening `alpha.md` must switch back to the existing tab rather than spawning a second
+    // unsynced `OpenDocument` that would overwrite `alpha.md`'s autosave file.
+    let _ = app.open_file_in_focused_pane(doc_a);
+    let snap = app.inspect_ui_state();
+    assert_eq!(snap.active_doc_id, Some(doc_a_id));
+    assert_eq!(snap.panes[0].tabs.len(), 2);
+    assert_eq!(snap.active_doc_blocks[0].1, "Edited Alpha");
+    app.check_internal_invariants();
+}
+
+#[test]
+fn saving_second_tab_over_open_path_detaches_other_tab_and_preserves_its_autosave() {
+    use folio_core::{AUTOSAVE_FLUSH_DELAY_MS, TabSaveState, untitled_autosave_filename};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let doc_a = tmp.path().join("shared.md");
+    fs::write(&doc_a, "# First\n\nOriginal body.").expect("write shared");
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![doc_a.clone()]);
+    app.set_autosave_clock_ms(Some(1_000));
+    let doc_a_id = app.inspect_ui_state().active_doc_id.expect("doc a id");
+
+    app.type_in_block_at(0, 0, "Preserved ");
+    app.advance_autosave_clock_ms(AUTOSAVE_FLUSH_DELAY_MS);
+    app.flush_autosave_worker_sync();
+    assert_eq!(app.active_doc_save_state(), TabSaveState::Autosaved);
+
+    // Open a second tab, edit it, and Save As onto `shared.md`.
+    let pane = app.workspace.focused_pane;
+    let _ = app.update(Message::NewTabInPane(pane));
+    app.type_in_block_at(0, 0, "Second ");
+    app.save_active_document_to_path(doc_a.clone())
+        .expect("save second tab over shared.md");
+    app.check_internal_invariants();
+
+    // Switch back to the first tab: it must be detached into its own `untitled-*.md` autosave
+    // preserving `"Preserved First"`, while `shared.md` on disk holds `"Second Untitled"`.
+    let _ = app.update(Message::SelectTab(pane, 0));
+    assert_eq!(app.inspect_ui_state().active_doc_id, Some(doc_a_id));
+    assert_eq!(app.active_doc_save_state(), TabSaveState::Autosaved);
+    let slot = app
+        .active_doc_untitled_slot()
+        .expect("detached dirty tab must receive an untitled autosave slot");
+    let migrated_path = app.autosave_dir().join(untitled_autosave_filename(slot));
+    let migrated_text = fs::read_to_string(&migrated_path).expect("read migrated untitled autosave");
+    assert!(migrated_text.contains("Preserved First"));
+    let disk_text = fs::read_to_string(&doc_a).expect("read saved shared.md");
+    assert!(disk_text.contains("Second Untitled"));
+}
+
 

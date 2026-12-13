@@ -11,10 +11,12 @@ use crate::fixtures::{
     GHOST_PREFIXES, MD_PREFIX_SHORTCUTS, TEXT_SNIPPETS, shared_spell_dict,
 };
 use crate::model::{ModelBlock, ReferenceUiModel};
+use crate::sub_driver::IcedSubscriptionDriver;
 use folio_cite::MetadataUpdate;
 use folio_core::{BlockType, DocPos, Key, KeyPrefix, KeyStroke, KeymapMode, Modifiers};
 use folio_ui::FocusDimmingMode;
 use folio_ui::app::{FolioApp, LeftDrawer, Message, RightDrawer, StyleChoice};
+use std::cell::RefCell;
 
 // =========================================================================
 // Action Group 2: Keymap, Chords, Selection, Kill-Ring & Context Menu
@@ -897,7 +899,12 @@ fn execute_raw_edit_lifecycle(
 // Action Group 4: Interactive Spellcheck & Word-Ghost
 // =========================================================================
 
-pub fn execute_spell_action(app: &mut FolioApp, model: &mut ReferenceUiModel, action: &UiAction) {
+pub fn execute_spell_action(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    sub_driver: &RefCell<IcedSubscriptionDriver<'_>>,
+    action: &UiAction,
+) {
     if shared_spell_dict().is_empty() {
         return;
     }
@@ -907,7 +914,7 @@ pub fn execute_spell_action(app: &mut FolioApp, model: &mut ReferenceUiModel, ac
             issue_slot,
             suggestion_slot,
         } => {
-            app.flush_background_workers_sync();
+            sub_driver.borrow_mut().settle_workers(app);
             let issues: Vec<_> = app
                 .services
                 .spell_cache
@@ -949,7 +956,7 @@ pub fn execute_spell_action(app: &mut FolioApp, model: &mut ReferenceUiModel, ac
             }
         }
         UiAction::AddWordToDictionary { issue_slot } => {
-            app.flush_background_workers_sync();
+            sub_driver.borrow_mut().settle_workers(app);
             let issues: Vec<_> = app
                 .services
                 .spell_cache
@@ -966,7 +973,7 @@ pub fn execute_spell_action(app: &mut FolioApp, model: &mut ReferenceUiModel, ac
             model.add_personal_word(word);
         }
         UiAction::IgnoreWordInSession { issue_slot } => {
-            app.flush_background_workers_sync();
+            sub_driver.borrow_mut().settle_workers(app);
             let issues: Vec<_> = app
                 .services
                 .spell_cache
@@ -989,7 +996,7 @@ pub fn execute_spell_action(app: &mut FolioApp, model: &mut ReferenceUiModel, ac
             let _ = app.update(Message::FocusSpellingIssueAt(*idx));
         }
         UiAction::AutoCorrectFocusedIssue => {
-            app.flush_background_workers_sync();
+            sub_driver.borrow_mut().settle_workers(app);
             let issues = app.recompute_active_spell_issues();
             if issues.is_empty() {
                 return;
@@ -1000,14 +1007,14 @@ pub fn execute_spell_action(app: &mut FolioApp, model: &mut ReferenceUiModel, ac
             sync_model_after_autocorrect(app, model);
         }
         UiAction::AutoCorrectAllIssues => {
-            app.flush_background_workers_sync();
+            sub_driver.borrow_mut().settle_workers(app);
             let issues = app.recompute_active_spell_issues();
             if issues.is_empty() {
                 return;
             }
             let _ = app.update(Message::AutoCorrectAllIssues);
             if app.spell_fix_all_in_flight().is_some() {
-                app.flush_background_workers_sync();
+                sub_driver.borrow_mut().settle_workers(app);
             }
             sync_model_after_autocorrect(app, model);
         }

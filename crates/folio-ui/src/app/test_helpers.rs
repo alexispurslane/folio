@@ -344,6 +344,21 @@ impl FolioApp {
         self.media.last_images_epoch
     }
 
+    /// Returns `true` when any OS background worker thread still has queued or running work.
+    pub fn has_pending_background_workers(&self) -> bool {
+        self.services.spell_worker.has_pending_work()
+            || self.services.search_worker.has_pending_work()
+            || self.services.citation_worker.has_pending_work()
+            || self.services.entity_worker.has_pending_work()
+            || self.services.screenplay_pagination_worker.has_pending_work()
+            || self.services.height_worker.has_pending_work()
+    }
+
+    /// Returns `true` when any persistent `TreeWriteback` is queued waiting for `WritebackReady`.
+    pub fn has_pending_writebacks(&self) -> bool {
+        self.services.index_hub.has_pending_writebacks()
+    }
+
     /// Deterministically waits for active spellcheck, search, citation, and queued writeback
     /// passes to finish and routes every queued `WorkerEvent` through `Message::Worker`.
     pub fn flush_background_workers_sync(&mut self) {
@@ -960,6 +975,26 @@ impl FolioApp {
                 open.id,
                 open.autosave_state
             );
+        }
+        let mut live_paths = std::collections::HashSet::new();
+        let mut live_untitled_slots = std::collections::HashSet::new();
+        for doc_id in self.live_open_doc_ids() {
+            if let Some(open) = self.documents.get(&doc_id) {
+                if let Some(ref p) = open.path {
+                    let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+                    assert!(
+                        live_paths.insert(canon.clone()),
+                        "duplicate live OpenDocument for canonical path {}",
+                        canon.display()
+                    );
+                }
+                if let Some(ref slot) = open.untitled_slot {
+                    assert!(
+                        live_untitled_slots.insert(slot.clone()),
+                        "duplicate live OpenDocument for untitled slot {slot}"
+                    );
+                }
+            }
         }
         for pid in self.workspace.pane_ids() {
             for tab in self.workspace.tabs_of(pid).unwrap_or(&[]) {

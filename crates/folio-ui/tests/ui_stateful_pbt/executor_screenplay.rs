@@ -7,6 +7,7 @@ use crate::actions::UiAction;
 use crate::executor::sync_model_ignores_after_structural_change;
 use crate::model::{ModelBlock, ReferenceUiModel};
 use crate::oracles::expected_reconciled_blocks_and_authors;
+use crate::sub_driver::IcedSubscriptionDriver;
 use folio_core::{
     BlockFlags, BlockType, DocPos, DocumentMetadata, DocumentMetadataField, EntityCategory,
     EntityEntry, Key, KeyStroke, Modifiers, ScriptElementKind, canonical_character_name,
@@ -18,6 +19,7 @@ use folio_ui::app::{
     SearchScopeChoice,
 };
 use folio_ui::doc_widget::{DocumentImeEvent, DocumentSignal};
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashSet};
 
 const RENAME_CANDIDATES: &[&str] = &["JONAH", "CLARA", "VICTOR", "SOPHIE", "ELIAS", "MARA"];
@@ -105,6 +107,7 @@ fn script_text_for(kind: ScriptElementKind, seed: usize) -> &'static str {
 pub fn execute_screenwriting_action(
     app: &mut FolioApp,
     model: &mut ReferenceUiModel,
+    sub_driver: &RefCell<IcedSubscriptionDriver<'_>>,
     action: &UiAction,
 ) {
     match *action {
@@ -124,13 +127,18 @@ pub fn execute_screenwriting_action(
             old_seed,
             new_seed,
             include_actions,
-        } => execute_rename_character(app, model, old_seed, new_seed, include_actions),
+        } => execute_rename_character(
+            app,
+            model,
+            sub_driver,
+            (old_seed, new_seed, include_actions),
+        ),
         UiAction::DragOutlineSection {
             section_seed,
             target_seed,
         } => execute_drag_outline_section(app, model, section_seed, target_seed),
         UiAction::SetSearchBlockScope { scope_seed } => {
-            execute_set_search_block_scope(app, model, scope_seed);
+            execute_set_search_block_scope(app, model, sub_driver, scope_seed);
         }
         UiAction::TogglePageBreaks => {
             let _ = app.update(Message::TogglePageBreaks);
@@ -142,7 +150,7 @@ pub fn execute_screenwriting_action(
             );
         }
         UiAction::ToggleSpeakerFocus { block_seed } => {
-            execute_toggle_speaker_focus(app, model, block_seed);
+            execute_toggle_speaker_focus(app, model, sub_driver, block_seed);
         }
         UiAction::EditTitlePage { title_seed } => {
             execute_edit_title_page(app, model, title_seed);
@@ -154,7 +162,7 @@ pub fn execute_screenwriting_action(
         UiAction::CreateEntityViaAutocomplete {
             name_seed,
             category_idx,
-        } => execute_create_entity_via_autocomplete(app, model, name_seed, category_idx),
+        } => execute_create_entity_via_autocomplete(app, model, sub_driver, name_seed, category_idx),
         UiAction::EditOrAddEntity {
             target_seed,
             new_name_seed,
@@ -165,6 +173,7 @@ pub fn execute_screenwriting_action(
         } => execute_edit_or_add_entity(
             app,
             model,
+            sub_driver,
             EditEntitySpec {
                 target_seed,
                 new_name_seed,
@@ -359,11 +368,10 @@ fn execute_alt_line_cycle(
 fn execute_rename_character(
     app: &mut FolioApp,
     model: &mut ReferenceUiModel,
-    old_seed: usize,
-    new_seed: usize,
-    include_actions: bool,
+    sub_driver: &RefCell<IcedSubscriptionDriver<'_>>,
+    (old_seed, new_seed, include_actions): (usize, usize, bool),
 ) {
-    app.flush_background_workers_sync();
+    sub_driver.borrow_mut().settle_workers(app);
     let script_snap = app.services.entity_cache.snapshot();
     if script_snap.characters.is_empty() {
         return;
@@ -515,9 +523,10 @@ fn execute_drag_outline_section(
 fn execute_set_search_block_scope(
     app: &mut FolioApp,
     model: &mut ReferenceUiModel,
+    sub_driver: &RefCell<IcedSubscriptionDriver<'_>>,
     scope_seed: usize,
 ) {
-    app.flush_background_workers_sync();
+    sub_driver.borrow_mut().settle_workers(app);
     let choices: &[SearchScopeChoice] = if model.active_doc().has_script_blocks() {
         &SearchScopeChoice::ALL_OPTIONS
     } else {
@@ -599,6 +608,7 @@ fn expected_speaker_at_model_block(blocks: &[ModelBlock], block_idx: usize) -> O
 fn execute_toggle_speaker_focus(
     app: &mut FolioApp,
     model: &ReferenceUiModel,
+    sub_driver: &RefCell<IcedSubscriptionDriver<'_>>,
     block_seed: usize,
 ) {
     let active_filter = app.active_focus_filter();
@@ -644,7 +654,7 @@ fn execute_toggle_speaker_focus(
 
     app.set_active_cursor_and_mark(DocPos::new(b_idx, 0), None);
     let expected = expected_speaker_at_model_block(blocks, b_idx);
-    app.flush_background_workers_sync();
+    sub_driver.borrow_mut().settle_workers(app);
     let _ = app.update(Message::FocusEntityAtCaret);
     if let Some(canon) = expected {
         let active_doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
@@ -867,6 +877,7 @@ fn execute_insert_entity_tag(
 fn execute_create_entity_via_autocomplete(
     app: &mut FolioApp,
     model: &mut ReferenceUiModel,
+    sub_driver: &RefCell<IcedSubscriptionDriver<'_>>,
     name_seed: usize,
     category_idx: u8,
 ) {
@@ -876,7 +887,7 @@ fn execute_create_entity_via_autocomplete(
     let Some(b_idx) = pick_inline_markdown_block(&model.active_doc().blocks, name_seed) else {
         return;
     };
-    app.flush_background_workers_sync();
+    sub_driver.borrow_mut().settle_workers(app);
     let snap = app.services.entity_cache.snapshot();
     let name = ENTITY_NAMES
         .iter()
@@ -983,9 +994,10 @@ fn execute_create_entity_via_autocomplete(
 fn execute_edit_or_add_entity(
     app: &mut FolioApp,
     model: &mut ReferenceUiModel,
+    sub_driver: &RefCell<IcedSubscriptionDriver<'_>>,
     spec: EditEntitySpec,
 ) {
-    app.flush_background_workers_sync();
+    sub_driver.borrow_mut().settle_workers(app);
     let entity_snap = app.services.entity_cache.snapshot();
     let Some(active_doc_id) = app.inspect_ui_state().active_doc_id else {
         return;

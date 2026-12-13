@@ -7,11 +7,12 @@
 //! 6. Multi-pane `UiBlockCache` cached vs fresh uncached render oracle
 //! 7. Independent Command Palette durability, availability, and frecency ranking oracle
 
-use crate::actions::UiAction;
+use crate::actions::{TypoMutation, UiAction};
 use crate::executor_palette::expected_unavailable;
 use crate::fixtures::shared_spell_dict;
 use crate::model::{AutosaveModelKey, ModelBlock, PreCrashDocDurability, ReferenceUiModel};
 use crate::search_model::NaiveMatch;
+use crate::sub_driver::IcedSubscriptionDriver;
 use folio_cite::BookmarkCitation;
 use folio_core::{
     BlockData, BlockType, CRASH_LOSS_BOUND_MS, DocumentBuffer, ScriptElementKind, TabSaveState,
@@ -34,17 +35,19 @@ use folio_ui::{
     WordPillLru, build_document_map, command_unavailable_reason, compute_viewport_camera_frame,
     rank_palette_commands,
 };
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-pub struct StepCheckCtx<'a> {
+pub struct StepCheckCtx<'a, 'rt> {
     pub settings_path: &'a Path,
     pub step_idx: usize,
     pub action: &'a UiAction,
     pub settled: bool,
     pub verify_render_cache: bool,
     pub block_id_oracle: &'a mut HashMap<folio_ui::workspace::DocId, HashMap<u64, u64>>,
+    pub sub_driver: &'a RefCell<IcedSubscriptionDriver<'rt>>,
 }
 
 const MANAGED_BIB_HEADINGS: &[&str] = &["Works Cited", "Bibliography", "Notes", "References"];
@@ -188,11 +191,11 @@ fn model_block_to_block_data(b: &ModelBlock) -> folio_core::BlockData {
 pub fn assert_app_matches_model(
     app: &mut FolioApp,
     model: &ReferenceUiModel,
-    ctx: &mut StepCheckCtx<'_>,
+    ctx: &mut StepCheckCtx<'_, '_>,
 ) {
     app.check_internal_invariants();
     if ctx.settled {
-        app.flush_background_workers_sync();
+        ctx.sub_driver.borrow_mut().settle_workers(app);
     }
     app.check_all_tab_session_invariants();
     let snap = app.inspect_ui_state();
@@ -220,7 +223,7 @@ pub fn assert_app_matches_model(
 fn assert_pane_layouts_match(
     snap: &FolioUiSnapshot,
     model: &ReferenceUiModel,
-    ctx: &StepCheckCtx<'_>,
+    ctx: &StepCheckCtx<'_, '_>,
 ) {
     let step_idx = ctx.step_idx;
     let action = ctx.action;
@@ -273,7 +276,7 @@ fn assert_panes_and_doc_match(
     snap: &FolioUiSnapshot,
     model: &ReferenceUiModel,
     expected_full_blocks: &[ModelBlock],
-    ctx: &mut StepCheckCtx<'_>,
+    ctx: &mut StepCheckCtx<'_, '_>,
 ) {
     let step_idx = ctx.step_idx;
     let action = ctx.action;
@@ -379,10 +382,15 @@ fn assert_autosave_state_and_timer_oracle(
     app: &FolioApp,
     snap: &FolioUiSnapshot,
     model: &ReferenceUiModel,
-    ctx: &StepCheckCtx<'_>,
+    ctx: &StepCheckCtx<'_, '_>,
 ) {
     let step_idx = ctx.step_idx;
     let action = ctx.action;
+    assert_eq!(
+        app.monotonic_clock_ms(),
+        model.clock_ms,
+        "step {step_idx} ({action:?}): FolioApp monotonic Tokio virtual clock diverged from model"
+    );
     assert_eq!(
         snap.active_doc_save_state,
         model.active_doc().save_state,
@@ -393,30 +401,93 @@ fn assert_autosave_state_and_timer_oracle(
         model.earliest_autosave_deadline_ms(),
         "step {step_idx} ({action:?}): earliest one-shot autosave deadline diverged from model"
     );
+    let expected_armed = model.settings.writing.autosave_enabled && model.has_pending_autosave();
     assert_eq!(
         app.has_autosave_timer_armed(),
-        model.settings.writing.autosave_enabled && model.has_pending_autosave(),
+        expected_armed,
         "step {step_idx} ({action:?}): autosave timer armed state diverged (must be 0% idle CPU when clean/autosaved/disabled)"
     );
+    let expected_live_subs = 3 + usize::from(expected_armed);
+    assert_eq!(
+        ctx.sub_driver.borrow().active_subscription_count(),
+        expected_live_subs,
+        "step {step_idx} ({action:?}): live Iced subscription count diverged (expected 3 base + {} autosave timer)",
+        usize::from(expected_armed)
+    );
+
     let autosave_dir = app.autosave_dir();
+    let mut expected_files = BTreeSet::new();
     for key in model.autosave_files.keys() {
+        let md_name = match key {
+            AutosaveModelKey::Path(p) => autosave_filename_for_path(p),
+            AutosaveModelKey::Untitled(slot) => untitled_autosave_filename(slot),
+        };
+        if matches!(key, AutosaveModelKey::Path(_)) {
+            let meta_name = autosave_meta_path(&autosave_dir.join(&md_name))
+                .file_name()
+                .expect("meta file name")
+                .to_string_lossy()
+                .into_owned();
+            expected_files.insert(meta_name);
+        }
+        expected_files.insert(md_name);
+    }
+    let actual_files: BTreeSet<String> = if autosave_dir.is_dir() {
+        std::fs::read_dir(autosave_dir)
+            .expect("read autosave dir")
+            .map(|e| e.expect("dir entry").file_name().to_string_lossy().into_owned())
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    assert_eq!(
+        actual_files, expected_files,
+        "step {step_idx} ({action:?}): autosave cache directory contents diverged from model (missing, stale, or .tmp orphan file)"
+    );
+
+    if matches!(
+        action,
+        UiAction::AdvanceClockMs(_) | UiAction::MutateSetting(TypoMutation::Autosave(_))
+    ) {
+        assert_autosave_file_contents_match_model(autosave_dir, model, step_idx, action);
+    }
+}
+
+fn assert_autosave_file_contents_match_model(
+    autosave_dir: &Path,
+    model: &ReferenceUiModel,
+    step_idx: usize,
+    action: &UiAction,
+) {
+    for (key, entry) in &model.autosave_files {
         let path = match key {
             AutosaveModelKey::Path(p) => autosave_dir.join(autosave_filename_for_path(p)),
             AutosaveModelKey::Untitled(slot) => autosave_dir.join(untitled_autosave_filename(slot)),
         };
-        assert!(
-            path.is_file(),
-            "step {step_idx} ({action:?}): expected autosave file {} missing for {key:?}",
-            path.display()
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| {
+            panic!(
+                "step {step_idx} ({action:?}): failed to read autosave {}: {e}",
+                path.display()
+            )
+        });
+        let parsed = DocumentBuffer::from_markdown(&String::from_utf8_lossy(&bytes));
+        let actual_blocks: Vec<(BlockType, String)> = (0..parsed.block_count())
+            .map(|i| {
+                let b = parsed.block(i);
+                (b.data.block_type(), b.data.editable_text().into_owned())
+            })
+            .collect();
+        let actual_user = strip_managed_bibliography_tail(&actual_blocks);
+        let expected_user: Vec<(BlockType, String)> = entry
+            .blocks
+            .iter()
+            .map(|b| (b.kind, b.text.clone()))
+            .collect();
+        assert_eq!(
+            actual_user,
+            expected_user.as_slice(),
+            "step {step_idx} ({action:?}): flushed autosave file content diverged for {key:?}"
         );
-        if matches!(key, AutosaveModelKey::Path(_)) {
-            let meta = autosave_meta_path(&path);
-            assert!(
-                meta.is_file(),
-                "step {step_idx} ({action:?}): expected companion meta file {} missing for {key:?}",
-                meta.display()
-            );
-        }
     }
 }
 
@@ -433,7 +504,9 @@ pub fn verify_crash_durability_oracle(
     if !autosave_enabled {
         return;
     }
-    let cutoff_ms = crash_ms.saturating_sub(CRASH_LOSS_BOUND_MS);
+    let Some(cutoff_ms) = crash_ms.checked_sub(CRASH_LOSS_BOUND_MS) else {
+        return;
+    };
     let autosave_dir = app.autosave_dir();
 
     for doc in pre_crash {
@@ -512,7 +585,7 @@ fn assert_chrome_and_overlays_match(
     app: &FolioApp,
     snap: &FolioUiSnapshot,
     model: &ReferenceUiModel,
-    ctx: &StepCheckCtx<'_>,
+    ctx: &StepCheckCtx<'_, '_>,
 ) {
     let step_idx = ctx.step_idx;
     let action = ctx.action;
@@ -631,7 +704,7 @@ fn assert_chrome_and_overlays_match(
 fn assert_heading_and_metadata_match(
     app: &FolioApp,
     model: &ReferenceUiModel,
-    ctx: &StepCheckCtx<'_>,
+    ctx: &StepCheckCtx<'_, '_>,
 ) {
     let step_idx = ctx.step_idx;
     let action = ctx.action;
@@ -687,7 +760,7 @@ fn independent_frecency_bonus(
 fn assert_palette_and_settings_context(
     app: &FolioApp,
     model: &ReferenceUiModel,
-    ctx: &StepCheckCtx<'_>,
+    ctx: &StepCheckCtx<'_, '_>,
 ) -> folio_ui::PaletteContext {
     let step_idx = ctx.step_idx;
     let action = ctx.action;
@@ -730,7 +803,7 @@ fn assert_palette_and_settings_context(
 fn assert_command_palette_oracle_matches(
     app: &FolioApp,
     model: &ReferenceUiModel,
-    ctx: &StepCheckCtx<'_>,
+    ctx: &StepCheckCtx<'_, '_>,
 ) {
     let step_idx = ctx.step_idx;
     let action = ctx.action;
@@ -870,7 +943,7 @@ fn assert_search_oracle_matches(
     snap: &FolioUiSnapshot,
     model: &ReferenceUiModel,
     expected_full_blocks: &[ModelBlock],
-    ctx: &StepCheckCtx<'_>,
+    ctx: &StepCheckCtx<'_, '_>,
 ) {
     let step_idx = ctx.step_idx;
     let action = ctx.action;
@@ -976,7 +1049,7 @@ fn assert_spell_oracle_matches(
     snap: &FolioUiSnapshot,
     model: &ReferenceUiModel,
     expected_authors: &HashSet<String>,
-    ctx: &StepCheckCtx<'_>,
+    ctx: &StepCheckCtx<'_, '_>,
 ) {
     let step_idx = ctx.step_idx;
     let action = ctx.action;
@@ -1041,7 +1114,7 @@ fn assert_screenplay_invariants_and_zero_prose_chrome(
     app: &FolioApp,
     snap: &FolioUiSnapshot,
     model: &ReferenceUiModel,
-    ctx: &StepCheckCtx<'_>,
+    ctx: &StepCheckCtx<'_, '_>,
 ) {
     let step_idx = ctx.step_idx;
     let action = ctx.action;
@@ -1148,7 +1221,7 @@ fn assert_script_index_and_timing_oracles(
     app: &FolioApp,
     snap: &FolioUiSnapshot,
     model: &ReferenceUiModel,
-    ctx: &StepCheckCtx<'_>,
+    ctx: &StepCheckCtx<'_, '_>,
 ) {
     let step_idx = ctx.step_idx;
     let action = ctx.action;
@@ -1321,7 +1394,7 @@ fn assert_citation_cache_oracle_matches(
     snap: &FolioUiSnapshot,
     model: &ReferenceUiModel,
     expected_authors: &HashSet<String>,
-    ctx: &StepCheckCtx<'_>,
+    ctx: &StepCheckCtx<'_, '_>,
 ) {
     let step_idx = ctx.step_idx;
     let action = ctx.action;
@@ -1434,7 +1507,7 @@ fn dual_column_info(
 
 fn assert_doc_map_item_geometry(
     items: &[folio_ui::doc_map::DocumentMapItem],
-    ctx: &StepCheckCtx<'_>,
+    ctx: &StepCheckCtx<'_, '_>,
 ) {
     use folio_ui::doc_map::DualDialogueSide;
 
@@ -1536,7 +1609,7 @@ fn assert_doc_map_oracle_matches(
     snap: &FolioUiSnapshot,
     model: &ReferenceUiModel,
     expected_full_blocks: &[ModelBlock],
-    ctx: &StepCheckCtx<'_>,
+    ctx: &StepCheckCtx<'_, '_>,
 ) {
     if !snap.panels.outline_open {
         return;
@@ -1686,7 +1759,7 @@ fn naive_hidden_block_indices(
     hidden
 }
 
-fn assert_render_cache_matches(app: &FolioApp, snap: &FolioUiSnapshot, ctx: &StepCheckCtx<'_>) {
+fn assert_render_cache_matches(app: &FolioApp, snap: &FolioUiSnapshot, ctx: &StepCheckCtx<'_, '_>) {
     let step_idx = ctx.step_idx;
     let action = ctx.action;
     for pane in &snap.panes {

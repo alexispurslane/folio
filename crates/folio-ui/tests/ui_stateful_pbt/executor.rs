@@ -12,6 +12,7 @@ use crate::fixtures::{FixturePaths, PBT_TODAY_YMD, TEXT_SNIPPETS, boot_headless_
 use crate::model::{ModelBlock, ModelBootState, PreCrashDocDurability, ReferenceUiModel};
 use crate::oracles::{expected_reconciled_blocks_and_authors, verify_crash_durability_oracle};
 use crate::search_model::{PREVIEW_OVERRIDES, SEARCH_PRESETS};
+use crate::sub_driver::IcedSubscriptionDriver;
 use folio_core::{BlockFlags, BlockType, DocPos, DocumentMetadataField, EditorCommand};
 use folio_ui::app::{
     BlockFlagAction, FileMenuSubmenu, FocusDimmingChoice, FolioApp, FontChoice,
@@ -22,6 +23,7 @@ use folio_ui::app::{
 use folio_ui::settings::{AppSettings, AuthorField, DocumentCitationSettings};
 use folio_ui::{DocumentSignal, PaneId};
 use iced::{Event, keyboard};
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -64,10 +66,11 @@ impl ActionCoverage {
     }
 }
 
-pub struct StepHarness<'a> {
+pub struct StepHarness<'a, 'rt> {
     pub paths: &'a FixturePaths,
     pub coverage: &'a ActionCoverage,
     pub opened_external: &'a Arc<Mutex<Vec<String>>>,
+    pub sub_driver: &'a RefCell<IcedSubscriptionDriver<'rt>>,
 }
 
 /// Returns `true` when this step requires settled worker state before running full oracles.
@@ -79,6 +82,7 @@ pub fn action_requires_settle(action: &UiAction, async_interleave: bool) -> bool
         action,
         UiAction::DrainWorkerEvents
             | UiAction::SaveActiveToSlot(_)
+        | UiAction::SaveActiveInPlace
             | UiAction::AdvanceClockMs(_)
             | UiAction::ExternalDiskModify { .. }
             | UiAction::CloseTabWithChoice { .. }
@@ -118,7 +122,7 @@ pub fn action_requires_settle(action: &UiAction, async_interleave: bool) -> bool
 pub fn execute_step(
     app: &mut FolioApp,
     model: &mut ReferenceUiModel,
-    harness: &StepHarness<'_>,
+    harness: &StepHarness<'_, '_>,
     action: &UiAction,
 ) {
     let prev_seqs = model.doc_mutation_seqs();
@@ -136,7 +140,7 @@ pub fn execute_step(
 fn execute_step_inner(
     app: &mut FolioApp,
     model: &mut ReferenceUiModel,
-    harness: &StepHarness<'_>,
+    harness: &StepHarness<'_, '_>,
     action: &UiAction,
 ) {
     match action {
@@ -146,6 +150,7 @@ fn execute_step_inner(
         | UiAction::SelectTab { .. }
         | UiAction::CloseTab { .. }
         | UiAction::SaveActiveToSlot(_)
+        | UiAction::SaveActiveInPlace
         | UiAction::DragTab { .. }
         | UiAction::SplitPaneKeyboard { .. }
         | UiAction::FocusNextPane
@@ -196,7 +201,7 @@ fn execute_step_inner(
         | UiAction::IgnoreFocusedSearchMatch
         | UiAction::ClearIgnoredSearchMatches => {
             harness.coverage.search.fetch_add(1, Ordering::Relaxed);
-            execute_search_action(app, model, action);
+            execute_search_action(app, model, harness.sub_driver, action);
         }
 
         UiAction::EmacsPrefixChord(_)
@@ -228,7 +233,7 @@ fn execute_step_inner(
         | UiAction::TypePartialWordAndAcceptGhost { .. }
         | UiAction::StepGhostMinChars(_) => {
             harness.coverage.spell.fetch_add(1, Ordering::Relaxed);
-            execute_spell_action(app, model, action);
+            execute_spell_action(app, model, harness.sub_driver, action);
         }
 
         UiAction::TriggerCitationAutocomplete { .. }
@@ -289,13 +294,13 @@ fn execute_step_inner(
 fn execute_aux_step(
     app: &mut FolioApp,
     model: &mut ReferenceUiModel,
-    harness: &StepHarness<'_>,
+    harness: &StepHarness<'_, '_>,
     action: &UiAction,
 ) {
     match action {
         UiAction::DrainWorkerEvents => {
             harness.coverage.tick.fetch_add(1, Ordering::Relaxed);
-            let _ = app.drain_worker_events_sync();
+            let _ = harness.sub_driver.borrow_mut().drain_ready(app);
         }
         UiAction::PaletteHotkey(_)
         | UiAction::PaletteQueryAndNav { .. }
@@ -326,14 +331,14 @@ fn execute_aux_step(
         | UiAction::CreateEntityViaAutocomplete { .. }
         | UiAction::EditOrAddEntity { .. } => {
             harness.coverage.screenplay.fetch_add(1, Ordering::Relaxed);
-            execute_screenwriting_action(app, model, action);
+            execute_screenwriting_action(app, model, harness.sub_driver, action);
         }
         UiAction::MutateSetting(m) => {
             harness
                 .coverage
                 .chrome_relaunch
                 .fetch_add(1, Ordering::Relaxed);
-            execute_typo_mutation(app, model, *m);
+            execute_typo_mutation(app, model, harness.sub_driver, *m);
         }
         _ => {}
     }
@@ -401,6 +406,9 @@ fn execute_workspace_action(
             app.save_active_document_to_path(path.clone())
                 .expect("save active doc to .md slot");
             model.save_active_to(path);
+        }
+        UiAction::SaveActiveInPlace => {
+            execute_save_active_in_place(app, model, paths);
         }
         UiAction::DragTab {
             from_pane_slot,
@@ -488,6 +496,22 @@ fn execute_workspace_action(
             model.keep_only_current_pane();
         }
         _ => {}
+    }
+}
+
+fn execute_save_active_in_place(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    paths: &FixturePaths,
+) {
+    if let Some(existing_path) = model.active_doc().path.clone() {
+        let _ = app.update(Message::SaveActiveDocument);
+        model.save_active_to(existing_path);
+    } else {
+        let path = paths.save_paths[0].clone();
+        app.save_active_document_to_path(path.clone())
+            .expect("save untitled doc to fallback slot");
+        model.save_active_to(path);
     }
 }
 
@@ -1241,9 +1265,14 @@ pub fn live_selection_search_seed(app: &FolioApp, model: &ReferenceUiModel) -> O
     (chars > 0 && chars <= 80 && !slice.contains('\n')).then(|| slice.to_owned())
 }
 
-fn execute_search_action(app: &mut FolioApp, model: &mut ReferenceUiModel, action: &UiAction) {
+fn execute_search_action(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    sub_driver: &RefCell<IcedSubscriptionDriver<'_>>,
+    action: &UiAction,
+) {
     // Ensure background workers have settled before reading/acting on live search matches.
-    app.flush_background_workers_sync();
+    sub_driver.borrow_mut().settle_workers(app);
     match action {
         UiAction::OpenSearchPanel { replace } => {
             execute_open_search_panel(app, model, *replace);
@@ -1350,7 +1379,7 @@ fn execute_search_action(app: &mut FolioApp, model: &mut ReferenceUiModel, actio
             }
         }
         UiAction::ReplaceFocusedSearchMatch => execute_replace_focused(app, model),
-        UiAction::ReplaceAllSearchMatches => execute_replace_all(app, model),
+        UiAction::ReplaceAllSearchMatches => execute_replace_all(app, model, sub_driver),
         UiAction::IgnoreFocusedSearchMatch => execute_ignore_focused(app, model),
         UiAction::ClearIgnoredSearchMatches => {
             let _ = app.update(Message::ClearIgnoredSearchMatches);
@@ -1510,11 +1539,15 @@ fn execute_replace_focused(app: &mut FolioApp, model: &mut ReferenceUiModel) {
         .sync_focus_on_blocks(doc_id, &full_after, Some(idx));
 }
 
-fn execute_replace_all(app: &mut FolioApp, model: &mut ReferenceUiModel) {
+fn execute_replace_all(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    sub_driver: &RefCell<IcedSubscriptionDriver<'_>>,
+) {
     let _ = app.update(Message::ReplaceAllSearchMatches);
     // On > 512-block manuscripts, ReplaceAll executes asynchronously on SearchWorker and commits on tick.
     if app.search.replace_all_in_flight.is_some() {
-        app.flush_background_workers_sync();
+        sub_driver.borrow_mut().settle_workers(app);
     }
     if model.search.mode != SearchPanelMode::Replace {
         return;
@@ -1652,7 +1685,12 @@ fn execute_doc_map_action(app: &mut FolioApp, model: &mut ReferenceUiModel, acti
     }
 }
 
-fn execute_typo_mutation(app: &mut FolioApp, model: &mut ReferenceUiModel, m: TypoMutation) {
+fn execute_typo_mutation(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    sub_driver: &RefCell<IcedSubscriptionDriver<'_>>,
+    m: TypoMutation,
+) {
     match m {
         TypoMutation::Theme(t) => {
             let _ = app.update(Message::SelectTheme(ThemeChoice(t)));
@@ -1720,7 +1758,7 @@ fn execute_typo_mutation(app: &mut FolioApp, model: &mut ReferenceUiModel, m: Ty
         }
         TypoMutation::Autosave(v) => {
             let _ = app.update(Message::SetAutosave(v));
-            app.flush_autosave_worker_sync();
+            sub_driver.borrow_mut().sync_and_settle_autosave(app);
             model.set_autosave_enabled(v);
         }
         TypoMutation::AuthorProfileSlot(slot) => {
@@ -1752,7 +1790,7 @@ fn execute_typo_mutation(app: &mut FolioApp, model: &mut ReferenceUiModel, m: Ty
 fn execute_chrome_and_relaunch_action(
     app: &mut FolioApp,
     model: &mut ReferenceUiModel,
-    harness: &StepHarness<'_>,
+    harness: &StepHarness<'_, '_>,
     action: &UiAction,
 ) {
     let paths = harness.paths;
@@ -1825,8 +1863,10 @@ fn execute_chrome_and_relaunch_action(
             }
         }
         UiAction::AdvanceClockMs(delta_ms) => {
-            app.advance_autosave_clock_ms(*delta_ms);
-            app.flush_autosave_worker_sync();
+            harness
+                .sub_driver
+                .borrow_mut()
+                .advance_time_and_pump(app, *delta_ms);
             model.advance_clock_ms(*delta_ms);
         }
         UiAction::ExternalDiskModify { slot, marker } => {
@@ -1834,13 +1874,8 @@ fn execute_chrome_and_relaunch_action(
             let heading = format!("External Update {marker}");
             let body = format!("Modified externally at revision {marker}.");
             let md = format!("# {heading}\n\n{body}");
-            let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_millis(model.clock_ms);
-            folio_core::atomic_write_bytes(&path, md.as_bytes(), Some(stamp))
-                .or_else(|_| {
-                    std::fs::write(&path, &md)?;
-                    let f = std::fs::OpenOptions::new().write(true).open(&path)?;
-                    f.set_modified(stamp)
-                })
+            folio_core::atomic_write_bytes(&path, md.as_bytes(), None)
+                .or_else(|_| std::fs::write(&path, &md))
                 .expect("external disk modify write");
             let blocks = vec![
                 ModelBlock::with_uid(1, BlockType::Heading1, heading),
@@ -1946,7 +1981,7 @@ pub fn finish_active_tab_close_discard(app: &mut FolioApp, model: &mut Reference
 fn execute_request_quit_with_choice(
     app: &mut FolioApp,
     model: &mut ReferenceUiModel,
-    harness: &StepHarness<'_>,
+    harness: &StepHarness<'_, '_>,
     choice: UnsavedChoice,
     via_window_close: bool,
 ) {
@@ -2024,14 +2059,17 @@ fn execute_request_quit_with_choice(
 fn reboot_app_and_model_after_quit(
     app: &mut FolioApp,
     model: &mut ReferenceUiModel,
-    harness: &StepHarness<'_>,
+    harness: &StepHarness<'_, '_>,
     cli_path: Option<std::path::PathBuf>,
 ) {
     let paths = harness.paths;
     app.flush_store_writer_sync();
-    app.flush_autosave_worker_sync();
+    harness
+        .sub_driver
+        .borrow_mut()
+        .sync_and_settle_autosave(app);
+    harness.sub_driver.borrow_mut().reset();
     let prev_palette_clock = model.palette_clock_secs;
-    let prev_clock_ms = model.clock_ms;
     let prev_next_disk_rev = model.next_disk_rev;
     let cli_vec = cli_path.clone().into_iter().collect();
     *app = boot_headless_app(
@@ -2041,7 +2079,7 @@ fn reboot_app_and_model_after_quit(
         cli_vec,
     );
     app.set_palette_clock_secs(Some(prev_palette_clock));
-    app.set_autosave_clock_ms(Some(prev_clock_ms));
+    harness.sub_driver.borrow_mut().sync(app);
     let sink = Arc::clone(harness.opened_external);
     app.set_external_opener(Arc::new(move |target: &str| {
         sink.lock().expect("opener lock").push(target.to_owned());
@@ -2055,11 +2093,12 @@ fn reboot_app_and_model_after_quit(
     let autosaves = model.autosave_files.clone();
     let personal = model.personal_words.clone();
     let library = model.citation_library.clone();
+    let boot_clock_ms = app.monotonic_clock_ms();
     *model = ReferenceUiModel::boot_with_autosaves(ModelBootState {
         settings: persisted,
         disk_files: disk,
         autosave_files: autosaves,
-        clock_ms: prev_clock_ms,
+        clock_ms: boot_clock_ms,
         next_disk_rev: prev_next_disk_rev,
         personal_words: personal,
         citation_library: library,
@@ -2071,7 +2110,7 @@ fn reboot_app_and_model_after_quit(
 fn execute_crash_and_relaunch(
     app: &mut FolioApp,
     model: &mut ReferenceUiModel,
-    harness: &StepHarness<'_>,
+    harness: &StepHarness<'_, '_>,
     cli_slot: Option<usize>,
 ) {
     let pre_crash: Vec<PreCrashDocDurability> = model.pre_crash_durability_snapshot();
@@ -2217,7 +2256,7 @@ fn execute_hover_link_action(app: &mut FolioApp, choice: Option<usize>) {
 fn execute_activate_link_action(
     app: &mut FolioApp,
     model: &mut ReferenceUiModel,
-    harness: &StepHarness<'_>,
+    harness: &StepHarness<'_, '_>,
     choice: LinkActionChoice,
 ) {
     let focused = app.workspace.focused_pane;

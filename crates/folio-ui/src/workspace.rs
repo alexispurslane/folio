@@ -19,7 +19,7 @@ pub struct PaneId(pub u64);
 pub struct TabId(pub u64);
 
 /// Unique identifier for an open `DocumentBuffer`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DocId(pub u64);
 
 /// Split direction of an interior node.

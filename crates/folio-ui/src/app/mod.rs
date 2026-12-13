@@ -699,6 +699,7 @@ pub struct FolioApp {
     pub typo: TypographyConfig,
     pub(super) settings_path: Option<PathBuf>,
     pub(super) autosave_dir: PathBuf,
+    pub(super) autosave_epoch: tokio::time::Instant,
     pub(super) autosave_worker: autosave_ops::AutosaveWorker,
 
     pub(super) chrome: ChromeState,
@@ -1014,6 +1015,7 @@ impl FolioApp {
             typo: initial_typo,
             settings_path,
             autosave_dir,
+            autosave_epoch: tokio::time::Instant::now(),
             autosave_worker,
             chrome: ChromeState::default(),
             overlay: ActiveOverlay::None,
@@ -1275,7 +1277,7 @@ impl FolioApp {
         self.worker_events_tx.clone()
     }
 
-    fn subscription(&self) -> Subscription<Message> {
+    pub fn subscription(&self) -> Subscription<Message> {
         let mut subs = vec![Subscription::run_with(
             self.worker_events_stream.clone(),
             worker_events::worker_event_stream,
@@ -1288,7 +1290,10 @@ impl FolioApp {
         // across all live open documents (0 wakeups during typing bursts, 0% idle CPU).
         if let Some(deadline_ms) = self.earliest_autosave_deadline_ms() {
             subs.push(Subscription::run_with(
-                deadline_ms,
+                autosave_ops::AutosaveDeadlineKey {
+                    epoch: self.autosave_epoch,
+                    deadline_ms,
+                },
                 autosave_ops::autosave_deadline_stream,
             ));
         }

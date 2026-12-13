@@ -263,6 +263,7 @@ pub enum UiAction {
         tab_slot: usize,
     },
     SaveActiveToSlot(usize),
+    SaveActiveInPlace,
     DragTab {
         from_pane_slot: usize,
         from_tab_slot: usize,
@@ -1362,6 +1363,7 @@ fn arb_durability_and_relaunch_action(open_choices: usize) -> impl Strategy<Valu
         }),
         3 => prop::option::of(0usize..open_choices)
             .prop_map(|cli_slot| UiAction::Relaunch { cli_slot }),
+        2 => Just(UiAction::SaveActiveInPlace),
     ]
 }
 

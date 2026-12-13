@@ -660,6 +660,17 @@ impl FolioApp {
     }
 
     pub(super) fn open_path_in_pane(&mut self, pane_id: PaneId, path: PathBuf) -> Task<Message> {
+        if !super::widgets::is_imported_screenplay_path(&path)
+            && let Some((existing_pane, tab_idx, title)) =
+                self.find_open_tab_for_path(pane_id, &path)
+        {
+            self.workspace.select_tab(existing_pane, tab_idx);
+            self.dismiss_all_modals_and_popups();
+            self.on_active_document_changed();
+            self.record_recent_file(path);
+            self.status_toast = format!("Switched to {title}");
+            return self.focus_editor();
+        }
         let now_ms = self.now_ms();
         let loaded = match super::autosave_ops::load_path_with_autosave_recovery(
             &path,
@@ -1050,6 +1061,7 @@ impl FolioApp {
         });
         match write_result {
             Ok(()) => {
+                self.detach_other_open_docs_at_path(doc_id, &path);
                 let new_title = path
                     .file_name()
                     .and_then(|n| n.to_str())

@@ -139,7 +139,7 @@ impl FolioApp {
         Task::batch([open_task, focus_task])
     }
 
-    fn find_open_tab_for_path(
+    pub(super) fn find_open_tab_for_path(
         &self,
         preferred_pane: PaneId,
         target_path: &Path,
