@@ -11,10 +11,10 @@ use crate::block_picker::{
     BLOCK_MENU_SEARCH_ID, INSERT_PICKER_SEARCH_ID, rank_block_types, record_block_type_usage,
 };
 use crate::workspace::{DocId, PaneId};
-use folio_cite::{
-    CitationSearchIndex, CitationStore, CloudSyncBatch, FirefoxSyncCredentials, MetadataUpdate,
-    PendingFxAuth, SyncEndpoints, exchange_code_for_credentials, normalize_domain,
-    revoke_refresh_token,
+use folio_cite::{CitationSearchIndex, CitationStore, MetadataUpdate, normalize_domain};
+use folio_integrations::firefox_sync::{
+    CloudSyncBatch, FirefoxSyncCredentials, PendingFxAuth, SyncEndpoints,
+    exchange_code_for_credentials, revoke_refresh_token,
 };
 use folio_core::{BlockData, BlockType, DocPos, DocumentBuffer, EditOrigin, EditorCommand};
 use folio_typo::Rect;

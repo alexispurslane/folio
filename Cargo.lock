@@ -1367,15 +1367,12 @@ name = "folio-cite"
 version = "0.3.0"
 dependencies = [
  "arc-swap",
- "aws-lc-rs",
- "base64 0.22.1",
  "chrono",
  "citationberg",
  "crossbeam-channel",
  "dirs",
  "folio-core",
  "hayagriva",
- "hex",
  "image",
  "notify",
  "nucleo-matcher",
@@ -1383,7 +1380,6 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "subtle",
  "tempfile",
  "tokio",
  "url",

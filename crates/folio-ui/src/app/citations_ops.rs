@@ -16,8 +16,9 @@ use crossbeam_channel::{Sender, unbounded};
 use folio_cite::{
     BookmarkCitation, CitationDocConfig, CitationSearchIndex, CitationStore, FirefoxSyncWatcher,
     MetadataUpdate, SearchHit, discover_firefox_profiles, fetch_citation_metadata,
-    fetch_domain_favicon, normalize_domain, parse_manual_citation_url, sync_cloud_collections,
+    fetch_domain_favicon, normalize_domain, parse_manual_citation_url,
 };
+use folio_integrations::firefox_sync::{FirefoxSyncCredentials, sync_cloud_collections};
 use folio_core::{DocPos, EditOrigin};
 use folio_spell::{CheckContext, SpellIssueKind};
 use folio_typo::Rect;
@@ -109,7 +110,7 @@ fn spawn_firefox_watcher(
 
 pub(super) struct BackgroundBootServices {
     pub(super) cite: CitationBackendBundle,
-    pub(super) sync_creds: Option<folio_cite::FirefoxSyncCredentials>,
+    pub(super) sync_creds: Option<FirefoxSyncCredentials>,
     pub(super) http_client: reqwest::Client,
     pub(super) favicon_client: reqwest::Client,
 }
@@ -122,9 +123,9 @@ pub(super) fn boot_background_services(
 ) -> BackgroundBootServices {
     let cite = open_citation_backend(citations_db_path, enable_firefox_watcher, worker_events_tx);
     let sync_creds = load_sync_creds
-        .then(folio_cite::FirefoxSyncCredentials::default_path)
+        .then(FirefoxSyncCredentials::default_path)
         .flatten()
-        .and_then(|p| folio_cite::FirefoxSyncCredentials::load(&p).ok().flatten());
+        .and_then(|p| FirefoxSyncCredentials::load(&p).ok().flatten());
     let mk_client = |secs| {
         reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(secs))

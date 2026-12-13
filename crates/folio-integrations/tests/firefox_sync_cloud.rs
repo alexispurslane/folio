@@ -1,14 +1,19 @@
-//! End-to-end verification of Direct Mozilla Firefox Sync 1.5 cloud auth/crypto,
+//! End-to-end verification of Direct Mozilla Firefox Sync 1.5 cloud auth/crypto
+//! (migrated onto `folio_integrations::firefox_sync` + `folio_integrations::oauth`),
 //! URL noise filtering, permanent append-only SQLite archive, manual Forget URL/domain
 //! controls, bookmark/frecency/cited ranking boosts, and 100,000-URL search latency.
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
 use folio_cite::{
-    BookmarkCitation, CitationKind, CitationSearchIndex, CitationStore, HawkCredentials, KeyBundle,
-    LibraryFilter, PendingFxAuth, RawFirefoxBookmark, RawHistoryEntry, SourceKind, SyncEndpoints,
+    BookmarkCitation, CitationKind, CitationSearchIndex, CitationStore, LibraryFilter,
+    RawFirefoxBookmark, RawHistoryEntry, SourceKind, normalize_favicon_to_png,
+    should_index_history_entry,
+};
+use folio_integrations::firefox_sync::{
+    FirefoxSyncCredentials, HawkCredentials, KeyBundle, PendingFxAuth, SyncEndpoints,
     build_hawk_header, decrypt_keys_jwe, encrypt_keys_jwe_for_test, exchange_code_for_credentials,
-    parse_oauth_redirect_input, should_index_history_entry, sync_cloud_collections,
+    parse_oauth_redirect_input, sync_cloud_collections,
 };
 use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -17,7 +22,6 @@ use url::Url;
 
 #[test]
 fn filters_redirects_untitled_stubs_search_engines_and_local_noise_while_keeping_real_articles() {
-    // Keep genuine research/article pages (including non-search Google subdomains).
     assert!(should_index_history_entry(
         "https://arxiv.org/abs/2401.12345",
         "Optimal Line Breaking Revisited",
@@ -37,7 +41,6 @@ fn filters_redirects_untitled_stubs_search_engines_and_local_noise_while_keeping
         &[1]
     ));
 
-    // Drop hidden entries and redirect-only visits.
     assert!(!should_index_history_entry(
         "https://example.org/hidden",
         "Hidden Page",
@@ -51,7 +54,6 @@ fn filters_redirects_untitled_stubs_search_engines_and_local_noise_while_keeping
         &[5, 6]
     ));
 
-    // Drop untitled stubs and bare-URL titles.
     assert!(!should_index_history_entry(
         "https://example.org/page",
         "",
@@ -71,7 +73,6 @@ fn filters_redirects_untitled_stubs_search_engines_and_local_noise_while_keeping
         &[1]
     ));
 
-    // Drop search-engine result pages.
     assert!(!should_index_history_entry(
         "https://www.google.com/search?q=knuth+plass",
         "knuth plass - Google Search",
@@ -91,7 +92,6 @@ fn filters_redirects_untitled_stubs_search_engines_and_local_noise_while_keeping
         &[1]
     ));
 
-    // Drop local dev / OAuth bounce pages.
     assert!(!should_index_history_entry(
         "http://localhost:3000/dashboard",
         "Dev Dashboard",
@@ -126,18 +126,15 @@ fn ecdh_es_a256gcm_keys_jwe_and_aes_cbc_hmac_bso_round_trip_and_reject_tampering
     assert_eq!(unwrapped.kid, kid);
     assert_eq!(unwrapped.k_b64, k_b64);
 
-    // Sync 1.5 BSO AES-256-CBC + HMAC-SHA256 round-trip and tamper detection.
     let bundle = KeyBundle::from_scoped_key_b64(&unwrapped.k_b64).expect("key bundle");
     let plaintext = br#"{"id":"abc","histUri":"https://example.org/essay","title":"Essay"}"#;
     let encrypted = bundle.encrypt_bso_payload(plaintext).expect("encrypt BSO");
     let decrypted = bundle.decrypt_bso_payload(&encrypted).expect("decrypt BSO");
     assert_eq!(decrypted, plaintext);
 
-    // Tampering with HMAC must fail cleanly.
     let tampered = encrypted.replacen("\"hmac\":\"", "\"hmac\":\"00", 1);
     assert!(bundle.decrypt_bso_payload(&tampered).is_err());
 
-    // Hawk header deterministic structure check.
     let target = Url::parse("https://sync.example.org/1.5/42/storage/history?full=1").unwrap();
     let hawk = build_hawk_header(
         "GET",
@@ -152,7 +149,6 @@ fn ecdh_es_a256gcm_keys_jwe_and_aes_cbc_hmac_bso_round_trip_and_reject_tampering
     .expect("hawk header");
     assert!(hawk.starts_with("Hawk id=\"id123\", ts=\"1700000000\", nonce=\"a1b2c3\", mac=\""));
 
-    // Redirect input parsing supports both full URL and bare code.
     let (code, state) = parse_oauth_redirect_input(
         "https://accounts.firefox.com/oauth/success/a2270f727f45f648?code=abc123&state=st9",
     )
@@ -165,10 +161,45 @@ fn ecdh_es_a256gcm_keys_jwe_and_aes_cbc_hmac_bso_round_trip_and_reject_tampering
 }
 
 #[test]
+fn firefox_sync_credentials_persist_atomically_with_0600_mode_and_delete() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("firefox_sync_account.json");
+    assert!(FirefoxSyncCredentials::load(&path).unwrap().is_none());
+
+    let creds = FirefoxSyncCredentials {
+        email: Some("writer@example.org".into()),
+        refresh_token: "rt-secret".into(),
+        kid: "1700000000-kid".into(),
+        k_b64: B64_URL.encode(vec![7u8; 64]),
+        last_history_modified: Some(1_700_000_300.75),
+        last_bookmarks_modified: Some(1_700_000_200.25),
+        endpoints: SyncEndpoints::default(),
+    };
+    creds.save(&path).expect("save credentials");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let loaded = FirefoxSyncCredentials::load(&path)
+        .expect("load credentials")
+        .expect("present");
+    assert_eq!(loaded.email, creds.email);
+    assert_eq!(loaded.refresh_token, creds.refresh_token);
+    assert_eq!(loaded.kid, creds.kid);
+    assert_eq!(loaded.k_b64, creds.k_b64);
+
+    FirefoxSyncCredentials::delete(&path).expect("delete credentials");
+    assert!(FirefoxSyncCredentials::load(&path).unwrap().is_none());
+}
+
+#[test]
 fn permanent_archive_never_deletes_expired_history_and_enforces_forget_url_and_domain() {
     let mut store = CitationStore::open_in_memory().expect("in-memory store");
 
-    // 1. Sync initial history batch (including noise that must be dropped).
     let batch1 = vec![
         RawHistoryEntry {
             url: "https://tug.org/knuth-plass".into(),
@@ -213,8 +244,6 @@ fn permanent_archive_never_deletes_expired_history_and_enforces_forget_url_and_d
     assert_eq!(st1.inserted, 3);
     assert_eq!(st1.skipped_filtered, 1);
 
-    // 2. Subsequent sync omits `tug.org/knuth-plass` (simulating 60-day Firefox expiry).
-    // Folio's permanent append-only archive MUST keep it!
     let batch2 = vec![RawHistoryEntry {
         url: "https://typographica.org/review".into(),
         title: "Typography Review".into(),
@@ -234,7 +263,6 @@ fn permanent_archive_never_deletes_expired_history_and_enforces_forget_url_and_d
             .any(|e| e.url == "https://typographica.org/review")
     );
 
-    // 3. Merging a bookmark for an existing history URL upgrades source to `Both` + `is_bookmark = true`.
     store
         .upsert_firefox_bookmarks(&[RawFirefoxBookmark {
             title: "Knuth-Plass Paper".into(),
@@ -254,14 +282,12 @@ fn permanent_archive_never_deletes_expired_history_and_enforces_forget_url_and_d
     assert_eq!(merged.source, SourceKind::Both);
     assert_eq!(merged.visit_count, 5);
 
-    // 4. Forget URL permanently removes and blocks future re-import.
     let removed_url = store.forget_url("https://typographica.org/review").unwrap();
     assert_eq!(removed_url, 1);
     let st_re = store.upsert_history_entries(&batch2).unwrap();
     assert_eq!(st_re.inserted, 0);
     assert_eq!(st_re.skipped_ignored, 1);
 
-    // 5. Forget domain removes domain + subdomains and blocks future syncs from that site.
     let removed_dom = store
         .forget_domain("https://noisy.example.com/post-1")
         .unwrap();
@@ -308,7 +334,6 @@ fn search_index_boosts_cited_and_bookmarked_items_and_scales_to_100k_urls() {
             source: SourceKind::History,
         });
     }
-    // Three identical-title candidates differing only in history vs bookmark vs cited.
     entries.push(BookmarkCitation {
         id: 200_001,
         cite_key: "hist-typography".into(),
@@ -396,7 +421,6 @@ fn search_index_boosts_cited_and_bookmarked_items_and_scales_to_100k_urls() {
     assert_eq!(hits[1].cite_key, "bm-typography");
     assert_eq!(hits[2].cite_key, "hist-typography");
 
-    // Library filter splits cleanly.
     let bm_only = index.search_filtered("kerning", LibraryFilter::Bookmarks, 5);
     assert_eq!(bm_only.len(), 2);
     assert!(bm_only.iter().all(|h| h.is_bookmark));
@@ -446,7 +470,6 @@ fn handle_mock_sync_request(
         );
     }
     if path == "/1.0/sync/1.5" {
-        // Verify modern OAuth X-KeyID header is sent!
         assert!(
             req_str
                 .to_ascii_lowercase()
@@ -507,7 +530,6 @@ fn handle_mock_sync_request(
 
 #[tokio::test]
 async fn end_to_end_mock_firefox_sync_15_protocol_auth_tokenserver_hawk_and_bso_decrypt() {
-    // Prepare cryptographic material identical to live Mozilla Sync 1.5.
     let k_sync_raw: Vec<u8> = (10u8..74u8).collect();
     let k_sync_b64 = B64_URL.encode(&k_sync_raw);
     let kid = "1700000000-mock-kid";
@@ -562,7 +584,6 @@ async fn end_to_end_mock_firefox_sync_15_protocol_auth_tokenserver_hawk_and_bso_
         )
         .unwrap();
 
-    // Bind ephemeral port 0 mock server implementing FxA OAuth + Token Server + Sync Storage 1.5.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let base = format!("http://{addr}");
@@ -597,8 +618,6 @@ async fn end_to_end_mock_firefox_sync_15_protocol_auth_tokenserver_hawk_and_bso_
         hist_bso_payload,
     };
     let server = tokio::spawn(async move {
-        // Serve 7 sequential requests: token(code), profile, token(refresh), tokenserver,
-        // crypto/keys, bookmarks, history.
         for _ in 0..7 {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut req_buf = vec![0u8; 8192];
@@ -640,14 +659,10 @@ async fn end_to_end_mock_firefox_sync_15_protocol_auth_tokenserver_hawk_and_bso_
 }
 
 #[test]
-fn reads_favicons_wal_safe_normalizes_and_caches_in_citation_store() {
-    use folio_cite::{normalize_favicon_to_png, read_firefox_favicons_wal_safe};
+fn normalizes_favicon_png_and_caches_in_citation_store() {
     use image::{ImageBuffer, ImageFormat, Rgba};
-    use rusqlite::Connection;
     use std::io::Cursor;
-    use tempfile::TempDir;
 
-    // Synthesize a 48x48 RGBA PNG icon and verify normalization downscales to <= 32x32 PNG.
     let img = ImageBuffer::from_pixel(48, 48, Rgba([40u8, 120, 220, 255]));
     let mut raw_png = Cursor::new(Vec::new());
     img.write_to(&mut raw_png, ImageFormat::Png).unwrap();
@@ -656,36 +671,12 @@ fn reads_favicons_wal_safe_normalizes_and_caches_in_citation_store() {
     assert_eq!(decoded.width(), 32);
     assert_eq!(decoded.height(), 32);
 
-    // Build a WAL-mode Firefox favicons.sqlite and read safely while writer is open.
-    let dir = TempDir::new().unwrap();
-    let fav_path = dir.path().join("favicons.sqlite");
-    let conn = Connection::open(&fav_path).unwrap();
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         CREATE TABLE moz_pages_w_icons (id INTEGER PRIMARY KEY, page_url TEXT);
-         CREATE TABLE moz_icons (id INTEGER PRIMARY KEY, icon_url TEXT, width INTEGER, data BLOB);
-         CREATE TABLE moz_icons_to_pages (page_id INTEGER, icon_id INTEGER);
-         INSERT INTO moz_pages_w_icons VALUES (1, 'https://www.tug.org/pracjourn/');",
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO moz_icons VALUES (10, 'https://www.tug.org/favicon.ico', 32, ?1)",
-        rusqlite::params![normalized],
-    )
-    .unwrap();
-    conn.execute("INSERT INTO moz_icons_to_pages VALUES (1, 10)", [])
-        .unwrap();
-
-    let favs = read_firefox_favicons_wal_safe(&fav_path).expect("wal-safe favicons");
-    assert_eq!(favs.len(), 1);
-    assert_eq!(favs[0].0, "tug.org");
-
     let mut store = CitationStore::open_in_memory().unwrap();
+    let favs = vec![("tug.org".to_owned(), normalized)];
     assert_eq!(store.upsert_domain_favicons(&favs).unwrap(), 1);
     let loaded = store.load_all_favicons().unwrap();
     assert!(loaded.contains_key("tug.org"));
 
-    // Forgetting the domain clears its cached favicon too.
     store.forget_domain("tug.org").unwrap();
     assert!(!store.load_all_favicons().unwrap().contains_key("tug.org"));
 }

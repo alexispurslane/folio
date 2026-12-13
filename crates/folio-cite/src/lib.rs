@@ -1,6 +1,6 @@
-//! Direct Mozilla Firefox Sync 1.5 cloud history/bookmarks archive, WAL-safe local
-//! `places.sqlite` reader, permanent SQLite store with Forget controls, lock-free nucleo
-//! fuzzy search with bookmark/frecency boost, enrichment, Hayagriva CSL, and export.
+//! WAL-safe local Firefox/Zen `places.sqlite` reader, permanent SQLite citation store with
+//! Forget controls, lock-free nucleo fuzzy search with bookmark/frecency boost, enrichment,
+//! Hayagriva CSL, and export.
 
 pub mod csl;
 pub mod enrich;
@@ -11,7 +11,6 @@ pub mod firefox;
 pub mod model;
 pub mod search;
 pub mod store;
-pub mod sync_cloud;
 pub mod worker;
 
 pub use csl::{FormattedBibEntry, FormattedDocumentCitations, format_document_citations};
@@ -42,13 +41,6 @@ pub use model::{
 };
 pub use search::{CitationSearchIndex, SearchHit};
 pub use store::{CitationStore, build_manual_citation_record};
-pub use sync_cloud::{
-    CloudSyncBatch, DEFAULT_FXA_CLIENT_ID, DEFAULT_FXA_REDIRECT_URI, FULL_OAUTH_SCOPE,
-    FirefoxSyncCredentials, HawkCredentials, KeyBundle, OLDSYNC_SCOPE, PendingFxAuth,
-    ScopedSyncKey, SyncEndpoints, build_hawk_header, decrypt_keys_jwe, encrypt_keys_jwe_for_test,
-    exchange_code_for_credentials, parse_oauth_redirect_input, revoke_refresh_token,
-    sync_cloud_collections,
-};
 pub use worker::{
     CitationDocConfig, CitationDocOutput, CitationWorker, CitationWorkerHooks, SharedCitationCache,
     build_inline_labels_map, citation_items_equal, collect_author_tokens,

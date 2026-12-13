@@ -134,9 +134,10 @@ use citations_ops::StoreWriteOp;
 use crossbeam_channel::Sender;
 use folio_cite::{
     BibliographyPlacement, CitationDocConfig, CitationKind, CitationSearchIndex, CitationStyle,
-    CitationWorker, CitationWorkerHooks, CloudSyncBatch, FirefoxSyncCredentials, LibraryFilter,
-    ManualCitationLink, MetadataUpdate, PendingFxAuth, SharedCitationCache,
+    CitationWorker, CitationWorkerHooks, LibraryFilter, ManualCitationLink, MetadataUpdate,
+    SharedCitationCache,
 };
+use folio_integrations::firefox_sync::{CloudSyncBatch, FirefoxSyncCredentials, PendingFxAuth};
 use folio_core::{
     BlockType, DocIndexSubscriber, DocumentIndexHub, HeadingEntry, KeymapMode, SharedDocument,
     extract_headings,
