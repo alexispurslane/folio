@@ -122,7 +122,7 @@ pub const LARGE_FIXTURE_BLOCKS: usize = 1_600;
 pub const SAVE_SLOT_COUNT: usize = 4;
 pub const PBT_TODAY_YMD: &str = "2026-12-11";
 
-/// Exact block sequence of Folio's built-in `Welcome.folio` draft for cold-boot without CLI files.
+/// Exact block sequence of Folio's built-in `Welcome.md` draft for cold-boot without CLI files.
 pub const WELCOME_BLOCKS: &[(BlockType, &str)] = &[
     (BlockType::Heading1, "Welcome to Folio"),
     (
@@ -458,7 +458,7 @@ pub fn setup_fixtures(
     let pdf_fixture = dir.join("spec.pdf");
     fs::write(&pdf_fixture, b"%PDF-1.7\n\x00binary-fixture").expect("write binary pdf fixture");
     let save_paths = (0..SAVE_SLOT_COUNT)
-        .map(|slot| dir.join(format!("saved-{slot}.folio")))
+        .map(|slot| dir.join(format!("saved-{slot}.md")))
         .collect();
     let settings_path = dir.join("settings.json");
     let personal_dict_path = dir.join("dictionary.txt");

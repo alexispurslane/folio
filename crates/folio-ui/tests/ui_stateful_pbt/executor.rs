@@ -369,7 +369,7 @@ fn execute_workspace_action(
         UiAction::SaveActiveToSlot(slot) => {
             let path = paths.save_paths[slot % paths.save_paths.len()].clone();
             app.save_active_document_to_path(path.clone())
-                .expect("save active doc to .folio slot");
+                .expect("save active doc to .md slot");
             model.save_active_to(path);
         }
         UiAction::DragTab {

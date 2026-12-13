@@ -47,7 +47,7 @@ fn entity_category_and_entry_serde_round_trip_and_defaults() {
 }
 
 #[test]
-fn document_metadata_entities_yaml_and_folio_json_round_trip() {
+fn document_metadata_entities_yaml_round_trip() {
     let mut meta = DocumentMetadata::default();
     assert!(meta.is_empty());
 
@@ -102,11 +102,6 @@ fn document_metadata_entities_yaml_and_folio_json_round_trip() {
     let reloaded_md = DocumentBuffer::from_markdown(&md);
     reloaded_md.check_invariants();
     assert_eq!(reloaded_md.document_metadata(), Some(&meta));
-
-    let json = doc.to_folio_json().expect("to_folio_json");
-    let reloaded_json = DocumentBuffer::from_folio_json(&json).expect("from_folio_json");
-    reloaded_json.check_invariants();
-    assert_eq!(reloaded_json.document_metadata(), Some(&meta));
 }
 
 #[test]

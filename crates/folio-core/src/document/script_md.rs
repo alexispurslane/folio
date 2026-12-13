@@ -9,12 +9,29 @@ use super::script::ScriptElementKind;
 use crate::markdown::{DisplayProjection, InlineKind, InlineSpan};
 use std::ops::Range;
 
-/// Parsed `<!-- folio:block ... -->` directive identifying either a screenplay element or an
-/// empty/whitespace-only text spacer block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Parsed `<!-- folio:block ... -->` directive identifying a screenplay element, a derived
+/// bibliography entry, or an empty/whitespace-only text spacer block.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum BlockDirective {
     Script { kind: ScriptElementKind, dual: bool },
+    Bib(String),
     Text,
+}
+
+/// Emits a `<!-- folio:block bib[ <cite_key>] -->` directive followed by the formatted entry text
+/// when non-empty.
+pub(super) fn write_bib_block_markdown(cite_key: &str, text: &BlockText, out: &mut String) {
+    out.push_str("<!-- folio:block bib");
+    if !cite_key.is_empty() {
+        out.push(' ');
+        out.push_str(cite_key);
+    }
+    out.push_str(" -->");
+    if text.len_bytes() > 0 {
+        out.push('\n');
+        let cow = text.as_cow();
+        write_escaped_directive_body(&cow, out);
+    }
 }
 
 /// Emits a `<!-- folio:block <kind>[ dual] -->` directive followed by the block's text when
@@ -55,18 +72,28 @@ pub(super) fn is_folio_block_line(trimmed: &str) -> bool {
     trimmed.starts_with("<!-- folio:block ") && trimmed.ends_with("-->")
 }
 
-/// Parses `<!-- folio:block <kind>[ dual] -->` or `<!-- folio:block text -->`, sanitizing
-/// `dual = false` for non-`Character`.
+/// Parses `<!-- folio:block <kind>[ dual] -->`, `<!-- folio:block bib[ <cite_key>] -->`, or
+/// `<!-- folio:block text -->`, sanitizing `dual = false` for non-`Character`.
 pub(super) fn parse_folio_block_line(trimmed: &str) -> Option<BlockDirective> {
     let inner = trimmed
         .strip_prefix("<!-- folio:block ")?
         .strip_suffix("-->")?
         .trim();
+    if inner.eq_ignore_ascii_case("text") {
+        return Some(BlockDirective::Text);
+    }
+    if inner.eq_ignore_ascii_case("bib") {
+        return Some(BlockDirective::Bib(String::new()));
+    }
+    if let Some(rest) = inner
+        .get(..4)
+        .filter(|p| p.eq_ignore_ascii_case("bib "))
+        .map(|_| inner[4..].trim())
+    {
+        return Some(BlockDirective::Bib(rest.to_owned()));
+    }
     let mut parts = inner.split_whitespace();
     let first = parts.next()?;
-    if first.eq_ignore_ascii_case("text") {
-        return parts.next().is_none().then_some(BlockDirective::Text);
-    }
     let kind = ScriptElementKind::from_str_name(first)?;
     let dual = match parts.next() {
         None => false,
@@ -126,6 +153,19 @@ pub(super) fn parse_script_block_body(
         kind,
         text,
         dual: sanitized_dual,
+    }
+}
+
+/// Parses the body lines immediately following a `<!-- folio:block bib[ <cite_key>] -->`
+/// directive into a `BlockData::BibliographyEntry`.
+pub(super) fn parse_bib_block_body(
+    lines: &[&str],
+    i: &mut usize,
+    cite_key: String,
+) -> BlockData {
+    BlockData::BibliographyEntry {
+        cite_key,
+        text: parse_directive_body_text(lines, i),
     }
 }
 

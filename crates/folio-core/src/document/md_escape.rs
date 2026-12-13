@@ -7,13 +7,11 @@
 
 use super::block::BlockData;
 use super::block_text::BlockText;
-use super::flags::is_folio_annotation_line;
 use super::markdown_blocks::{
     is_thematic_break, parse_fence_open, parse_gfm_callout_marker, strip_bullet_prefix,
     strip_heading_prefix,
 };
 use super::script::ScriptElementKind;
-use super::script_md::is_folio_block_line;
 use super::video_md::{is_video_path, parse_video_markdown};
 use std::borrow::Cow;
 
@@ -129,9 +127,7 @@ fn starts_with_text_char_sigil(lead_trimmed: &str) -> bool {
         || strip_bullet_prefix(lead_trimmed).is_some()
         || parse_video_markdown(trimmed).is_some()
         || parse_escaped_image_markdown(trimmed).is_some()
-        || is_folio_annotation_line(trimmed)
-        || is_folio_block_line(trimmed)
-        || trimmed.starts_with(crate::markdown::BIBLIOGRAPHY_START)
+        || trimmed.starts_with("<!--")
 }
 
 /// Writes `raw` (`BlockData::Text` body) into `out`, applying bijective CommonMark backslash
@@ -231,9 +227,11 @@ pub(super) fn unescape_quote_markdown(raw: &str) -> Cow<'_, str> {
 
 fn starts_with_folio_directive(lead_trimmed: &str) -> bool {
     let trimmed = lead_trimmed.trim_end();
-    is_folio_annotation_line(trimmed)
-        || is_folio_block_line(trimmed)
-        || trimmed.starts_with(crate::markdown::BIBLIOGRAPHY_START)
+    trimmed.starts_with("<!--")
+        || parse_fence_open(trimmed).is_some()
+        || trimmed == "$$"
+        || parse_video_markdown(trimmed).is_some()
+        || parse_escaped_image_markdown(trimmed).is_some()
 }
 
 /// Writes a directive-guarded body line (`Script` or `<!-- folio:block text -->` body), escaping
@@ -390,6 +388,19 @@ fn canonicalize_table_cell(cell: &mut String) {
     }
 }
 
+fn canonicalize_cite_key(cite_key: &mut String) {
+    let single = collapse_line_breaks_to_space(cite_key);
+    let cleaned = if single.contains("-->") {
+        Cow::Owned(single.replace("-->", ""))
+    } else {
+        single
+    };
+    let trimmed = cleaned.trim();
+    if trimmed != cite_key.as_str() {
+        *cite_key = trimmed.to_owned();
+    }
+}
+
 /// Normalizes `data` into canonical, Markdown-representable form so every valid `DocumentBuffer`
 /// satisfies [`check_block_data_invariants`] and round-trips losslessly in visible Markdown.
 pub(super) fn canonicalize_block_data(data: &mut BlockData) {
@@ -398,8 +409,11 @@ pub(super) fn canonicalize_block_data(data: &mut BlockData) {
         | BlockData::BulletItem { text }
         | BlockData::NumberedItem { text }
         | BlockData::Quote { text }
-        | BlockData::Callout { text, .. }
-        | BlockData::BibliographyEntry { text, .. } => canonicalize_single_line_block_text(text),
+        | BlockData::Callout { text, .. } => canonicalize_single_line_block_text(text),
+        BlockData::BibliographyEntry { cite_key, text } => {
+            canonicalize_cite_key(cite_key);
+            canonicalize_single_line_block_text(text);
+        }
         BlockData::Heading { level, text } => {
             *level = (*level).clamp(1, 6);
             canonicalize_single_line_block_text(text);
@@ -492,9 +506,21 @@ pub(super) fn check_block_data_invariants(data: &BlockData) {
         | BlockData::BulletItem { text }
         | BlockData::NumberedItem { text }
         | BlockData::Quote { text }
-        | BlockData::Callout { text, .. }
-        | BlockData::BibliographyEntry { text, .. } => {
+        | BlockData::Callout { text, .. } => {
             assert_no_line_breaks("block text", &text.as_cow());
+        }
+        BlockData::BibliographyEntry { cite_key, text } => {
+            assert_no_line_breaks("BibliographyEntry cite_key", cite_key);
+            assert_eq!(
+                cite_key.trim(),
+                cite_key.as_str(),
+                "untrimmed BibliographyEntry cite_key: {cite_key:?}"
+            );
+            assert!(
+                !cite_key.contains("-->"),
+                "BibliographyEntry cite_key must not contain HTML comment close: {cite_key:?}"
+            );
+            assert_no_line_breaks("BibliographyEntry text", &text.as_cow());
         }
         BlockData::Heading { level, text } => {
             assert!(

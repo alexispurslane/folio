@@ -75,7 +75,7 @@ fn parse_video_markdown_handles_html_video_tags_and_markdown_video_links() {
 }
 
 #[test]
-fn video_blocks_round_trip_through_markdown_and_folio_json() {
+fn video_blocks_round_trip_through_markdown() {
     let md = "# Demo\n\n<video src=\"clips/intro.mp4\" title=\"Intro &amp; Overview\" controls></video>\n\n![Silent Clip](clips/loop.webm)\n\n![Still](diagram.png)\n";
     let doc = DocumentBuffer::from_markdown(md);
     assert_eq!(doc.block_count(), 4);
@@ -89,11 +89,6 @@ fn video_blocks_round_trip_through_markdown_and_folio_json() {
     assert_eq!(reparsed.block(1).data, doc.block(1).data);
     assert_eq!(reparsed.block(2).data, doc.block(2).data);
     assert_eq!(reparsed.block(3).data, doc.block(3).data);
-
-    // .folio JSON round-trip preserves Video blocks verbatim.
-    let json = doc.to_folio_json().expect("serialize folio");
-    let restored = DocumentBuffer::from_folio_json(&json).expect("deserialize folio");
-    assert_eq!(restored.block(1).data, doc.block(1).data);
 
     // BlockType::Video is in insertable_all() and produces default data.
     assert!(BlockType::insertable_all().contains(&BlockType::Video));

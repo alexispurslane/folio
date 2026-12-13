@@ -177,7 +177,7 @@ fn empty_document_has_one_empty_text_block_and_satisfies_invariants() {
 }
 
 #[test]
-fn parses_markdown_into_typed_blocks_and_round_trips_folio_json_losslessly() {
+fn parses_markdown_into_typed_blocks_and_round_trips_markdown_losslessly() {
     let md = "\
 # Main Title
 
@@ -230,14 +230,13 @@ $$\\int_0^1 x^2 dx$$
 
     let mut with_empty = doc.clone();
     with_empty.insert_block(2, BlockType::Latex.default_data(), DocPos::ZERO);
-    let json = with_empty.to_folio_json().expect("serialize .folio JSON");
-    let reloaded = DocumentBuffer::from_folio_json(&json).expect("parse .folio JSON");
+    let md_out = with_empty.to_markdown();
+    let reloaded = DocumentBuffer::from_markdown(&md_out);
     reloaded.check_invariants();
     assert_eq!(reloaded.block_count(), with_empty.block_count());
     assert_eq!(reloaded.block(2).data, BlockData::latex(""));
     for i in 0..with_empty.block_count() {
         assert_eq!(reloaded.block(i).data, with_empty.block(i).data);
-        assert_eq!(reloaded.block(i).id, with_empty.block(i).id);
     }
 }
 
@@ -721,7 +720,7 @@ fn block_text_uses_compact_storage_below_threshold_and_promotes_seamlessly_to_ro
     let rejoined = BlockText::concat(&left, &right);
     assert_eq!(rejoined, multi);
 
-    // JSON serde round-trip emits a plain string matching .folio schema.
+    // Serde round-trip emits a plain string.
     let json = serde_json::to_string(&short).expect("serialize BlockText");
     assert_eq!(json, "\"Hello café world\\nSecond line\"");
     let roundtrip: BlockText = serde_json::from_str(&json).expect("deserialize BlockText");
@@ -780,9 +779,9 @@ fn parallel_to_markdown_matches_sequential_across_split_numbered_lists_and_all_b
         "parallel to_markdown must match sequential output byte-for-byte across numbered lists"
     );
 
-    // Borrowed streaming JSON serializer must round-trip small doc identically.
+    // Canonical Markdown export/import round-trips identically.
     let small = DocumentBuffer::from_markdown("# Title\n\nHello.\n\n1. One\n2. Two\n");
-    let json = small.to_folio_json().expect("serialize folio json");
-    let reloaded = DocumentBuffer::from_folio_json(&json).expect("reload folio json");
-    assert_eq!(reloaded.to_markdown(), small.to_markdown());
+    let exported = small.to_markdown();
+    let reloaded = DocumentBuffer::from_markdown(&exported);
+    assert_eq!(reloaded.to_markdown(), exported);
 }

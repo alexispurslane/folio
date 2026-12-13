@@ -748,10 +748,10 @@ pub(super) fn imported_screenplay_title(path: &Path, buf: &DocumentBuffer) -> St
                 .map(str::to_owned)
         })
         .unwrap_or_else(|| "Untitled".to_owned());
-    if base.len() > 6 && base[base.len() - 6..].eq_ignore_ascii_case(".folio") {
+    if base.len() > 3 && base[base.len() - 3..].eq_ignore_ascii_case(".md") {
         base
     } else {
-        format!("{base}.folio")
+        format!("{base}.md")
     }
 }
 
@@ -783,17 +783,7 @@ pub(super) fn load_document_from_text_checked(
         Some("fountain") => return Ok(folio_core::import_fountain(contents)),
         Some("fdx") => return folio_core::import_fdx(contents),
         Some("osf") => return folio_core::import_osf_xml(contents),
-        Some("folio") => {
-            if let Ok(doc) = DocumentBuffer::from_folio_json(contents) {
-                return Ok(doc);
-            }
-        }
         _ => {}
-    }
-    if contents.trim_start().starts_with('{')
-        && let Ok(doc) = DocumentBuffer::from_folio_json(contents)
-    {
-        return Ok(doc);
     }
     Ok(DocumentBuffer::from_markdown(contents))
 }
@@ -840,4 +830,61 @@ pub(super) fn default_welcome_markdown() -> String {
          | `C-c o` | Toggle Heading Outline drawer |\n\
          | `C-c y` | Open Fuzzy Kill Ring picker |\n",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{imported_screenplay_title, load_document_from_text_checked};
+    use folio_core::{BlockData, DocumentBuffer, DocumentMetadata, ScriptElementKind};
+    use std::path::Path;
+
+    #[test]
+    fn imported_screenplay_title_uses_md_extension_without_doubling() {
+        let with_md_meta = DocumentBuffer::from_blocks(vec![BlockData::document_metadata(
+            DocumentMetadata {
+                title: "draft.md".into(),
+                ..DocumentMetadata::default()
+            },
+        )]);
+        assert_eq!(
+            imported_screenplay_title(Path::new("ignored.fountain"), &with_md_meta),
+            "draft.md"
+        );
+
+        let dot_md_meta = DocumentBuffer::from_blocks(vec![BlockData::document_metadata(
+            DocumentMetadata {
+                title: ".md".into(),
+                ..DocumentMetadata::default()
+            },
+        )]);
+        assert_eq!(
+            imported_screenplay_title(Path::new("ignored.fountain"), &dot_md_meta),
+            ".md.md"
+        );
+
+        let plain = DocumentBuffer::from_blocks(vec![BlockData::text("body")]);
+        assert_eq!(
+            imported_screenplay_title(Path::new("harbor.fadein"), &plain),
+            "harbor.md"
+        );
+    }
+
+    #[test]
+    fn load_document_from_text_checked_dispatches_osf_and_treats_json_as_markdown() {
+        let osf = r#"<document><paragraphs>
+          <para><style basestylename="Scene Heading"/><text>INT. PIER - DAWN</text></para>
+        </paragraphs></document>"#;
+        let doc = load_document_from_text_checked(Some(Path::new("scene.osf")), osf)
+            .expect("import osf");
+        assert_eq!(
+            doc.block(0).data,
+            BlockData::script(ScriptElementKind::SceneHeading, "INT. PIER - DAWN")
+        );
+
+        // Former `.folio` JSON payloads are no longer special-cased; Markdown loads plain text.
+        let json_like = r#"{"format":"folio","version":1,"blocks":[]}"#;
+        let md_doc = load_document_from_text_checked(Some(Path::new("legacy.md")), json_like)
+            .expect("load markdown");
+        assert_eq!(md_doc.block(0).data, BlockData::text(json_like));
+    }
 }

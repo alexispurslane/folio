@@ -1707,7 +1707,7 @@ impl ReferenceUiModel {
             let name = p
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or("Untitled.folio")
+                .unwrap_or("Untitled.md")
                 .to_owned();
             let blocks = disk_files.get(&p).cloned().map_or_else(
                 || vec![ModelBlock::with_uid(1, BlockType::Text, "")],
@@ -1716,7 +1716,7 @@ impl ReferenceUiModel {
             (name, Some(p), blocks)
         } else {
             (
-                "Welcome.folio".to_owned(),
+                "Welcome.md".to_owned(),
                 None,
                 ModelBlock::from_pairs(WELCOME_BLOCKS),
             )
@@ -1842,7 +1842,7 @@ impl ReferenceUiModel {
     pub fn new_tab(&mut self) {
         let id = self.next_doc_id;
         self.next_doc_id += 1;
-        let title = format!("Untitled-{id}.folio");
+        let title = format!("Untitled-{id}.md");
         self.docs.insert(
             id,
             ModelDoc::new(
@@ -1870,7 +1870,7 @@ impl ReferenceUiModel {
         let title = path
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("Document.folio")
+            .unwrap_or("Document.md")
             .to_owned();
         let blocks = self.disk_files.get(&path).cloned().map_or_else(
             || vec![ModelBlock::with_uid(1, BlockType::Text, "")],
@@ -2177,9 +2177,9 @@ impl ReferenceUiModel {
         let new_title = path
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("Document.folio")
+            .unwrap_or("Document.md")
             .to_owned();
-        let (blocks, custom_cfg) = {
+        let (mut blocks, custom_cfg) = {
             let doc = self.active_doc_mut();
             doc.path = Some(path.clone());
             doc.title = new_title;
@@ -2192,6 +2192,14 @@ impl ReferenceUiModel {
                 });
             (doc.blocks.clone(), cfg)
         };
+        if let Some(meta_idx) = blocks
+            .iter()
+            .position(|b| b.kind == BlockType::DocumentMetadata)
+            && meta_idx > 0
+        {
+            let meta = blocks.remove(meta_idx);
+            blocks.insert(0, meta);
+        }
         self.disk_files
             .insert(path.clone(), DiskFileContent { blocks });
         if let Some(cfg) = custom_cfg {

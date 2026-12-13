@@ -1,6 +1,6 @@
 //! Quiet status-bar Session Timer, stopwatch/countdown clock, and session word/page target popover.
 //!
-//! Ephemeral per-session state only (never persisted to `.folio` documents or `settings.json`).
+//! Ephemeral per-session state only (never persisted to `.md` documents or `settings.json`).
 //! Emits zero timer subscriptions while stopped so idle CPU remains strictly 0%.
 
 use super::{ActiveOverlay, FolioApp, Message};

@@ -1,6 +1,6 @@
 //! Tier 1 TDD tests for extensible per-block `BlockFlags`, `BlockComment` (`BlockText`),
-//! `BlockAnnotations` invariants, structured Markdown comment round-trip, `.folio` JSON
-//! migration, and lossless undo/redo in `DocumentBuffer`.
+//! `BlockAnnotations` invariants, structured Markdown comment round-trip,
+//! and lossless undo/redo in `DocumentBuffer`.
 
 use folio_core::{
     AnnotatedBlock, BLOCK_TEXT_ROPE_THRESHOLD, BlockAnnotations, BlockComment, BlockData,
@@ -303,58 +303,6 @@ fn parallel_markdown_parser_preserves_multiline_folio_comments_with_internal_bla
 }
 
 #[test]
-fn folio_json_round_trips_annotations_omits_empty_and_migrates_legacy_todo_blocks() {
-    let mut ann = BlockAnnotations::default();
-    ann.push_comment(BlockComment::new(BlockFlags::TODO, "Add figure caption"));
-    let doc = DocumentBuffer::from_annotated_blocks(vec![
-        AnnotatedBlock::plain(BlockData::text("Unannotated prose")),
-        AnnotatedBlock::annotated(
-            BlockData::Image {
-                alt: "Diagram".into(),
-                path: "fig1.png".into(),
-                raw_edit: None,
-            },
-            ann.clone(),
-        ),
-    ]);
-    let json = doc.to_folio_json().expect("serialize folio json");
-    // Unannotated block 0 should not bloat JSON with empty flags/comments.
-    let val: serde_json::Value = serde_json::from_str(&json).expect("parse json value");
-    assert!(val["blocks"][0].get("flags").is_none());
-    assert!(val["blocks"][0].get("comments").is_none());
-    assert!(val["blocks"][1].get("flags").is_some());
-    assert!(val["blocks"][1].get("comments").is_some());
-
-    let loaded = DocumentBuffer::from_folio_json(&json).expect("reload folio json");
-    loaded.check_invariants();
-    assert!(loaded.block_annotations_at(0).is_empty());
-    assert_eq!(loaded.block_annotations_at(1), &ann);
-
-    // Legacy v1 `.folio` JSON containing `"type": "Todo"` migrates cleanly to a Todo-flagged Text block!
-    let legacy_json = r#"{
-        "format": "folio",
-        "version": 1,
-        "blocks": [
-            { "id": 1, "type": "Todo", "text": "Write conclusion" },
-            { "id": 2, "type": "Todo", "text": "" }
-        ]
-    }"#;
-    let migrated = DocumentBuffer::from_folio_json(legacy_json).expect("migrate legacy todo json");
-    migrated.check_invariants();
-    assert_eq!(migrated.block_count(), 2);
-    assert_eq!(migrated.block(0).data.block_type(), BlockType::Text);
-    assert!(migrated.block_annotations_at(0).has_flag(BlockFlags::TODO));
-    assert_eq!(migrated.block_annotations_at(0).comments().len(), 1);
-    assert_eq!(
-        migrated.block_annotations_at(0).comments()[0].text,
-        "Write conclusion"
-    );
-    assert_eq!(migrated.block(1).data.block_type(), BlockType::Text);
-    assert!(migrated.block_annotations_at(1).has_flag(BlockFlags::TODO));
-    assert!(migrated.block_annotations_at(1).comments().is_empty());
-}
-
-#[test]
 fn document_buffer_flag_and_comment_edits_support_undo_and_redo() {
     let mut doc = DocumentBuffer::from_blocks(vec![
         BlockData::text("Alpha paragraph"),
@@ -482,7 +430,7 @@ fn comment_chains_group_chronologically_by_distinct_flag_bitset() {
 }
 
 #[test]
-fn comment_author_normalizes_whitespace_and_omits_blank_in_json_and_markdown() {
+fn comment_author_normalizes_whitespace_and_omits_blank_in_markdown() {
     assert_eq!(
         normalize_comment_author("  @Editor  "),
         Some("Editor".to_owned())
@@ -514,41 +462,13 @@ fn comment_author_normalizes_whitespace_and_omits_blank_in_json_and_markdown() {
         BlockData::text("Annotated paragraph."),
         ann.clone(),
     )]);
-    let json = doc.to_folio_json().expect("serialize folio json");
-    let val: serde_json::Value = serde_json::from_str(&json).expect("parse json");
-    assert!(
-        val["blocks"][0]["comments"][0].get("author").is_none(),
-        "blank author must be omitted from JSON"
-    );
-    assert_eq!(
-        val["blocks"][0]["comments"][1]["author"].as_str(),
-        Some("Reviewer One")
-    );
+    let md = doc.to_markdown();
+    assert!(md.contains("<!-- folio:comment todo: Solo note without author -->"));
+    assert!(md.contains("<!-- folio:comment critique @Reviewer One: Tighten verb choice -->"));
 
-    let reloaded = DocumentBuffer::from_folio_json(&json).expect("reload json");
+    let reloaded = DocumentBuffer::from_markdown(&md);
     reloaded.check_invariants();
     assert_eq!(reloaded.block_annotations_at(0), &ann);
-
-    // Legacy v0.3.0 JSON without an `author` property loads cleanly with `author: None`.
-    let legacy_v03 = r#"{
-        "format": "folio",
-        "version": 1,
-        "blocks": [
-            {
-                "id": 1,
-                "type": "text",
-                "text": "Existing paragraph.",
-                "flags": ["todo"],
-                "comments": [{ "flags": ["todo"], "text": "Legacy comment" }]
-            }
-        ]
-    }"#;
-    let legacy_doc = DocumentBuffer::from_folio_json(legacy_v03).expect("load v0.3.0 json");
-    assert_eq!(legacy_doc.block_annotations_at(0).comments()[0].author, None);
-    assert_eq!(
-        legacy_doc.block_annotations_at(0).comments()[0].text,
-        "Legacy comment"
-    );
 }
 
 #[test]

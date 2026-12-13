@@ -303,10 +303,10 @@ fn cache_scales_capacity_above_min_without_self_clearing_mid_sweep() {
 }
 
 #[test]
-fn from_folio_json_parallel_preserves_citations_words_and_ids_on_large_doc() {
+fn from_markdown_parallel_preserves_citations_words_and_blocks_on_large_doc() {
     let original = make_doc(5_000);
-    let json = original.to_folio_json().expect("serialize");
-    let reloaded = DocumentBuffer::from_folio_json(&json).expect("deserialize");
+    let md = original.to_markdown();
+    let reloaded = DocumentBuffer::from_markdown(&md);
 
     reloaded.check_invariants();
     assert_eq!(reloaded.block_count(), original.block_count());
@@ -316,7 +316,6 @@ fn from_folio_json_parallel_preserves_citations_words_and_ids_on_large_doc() {
         extract_document_citations(&original)
     );
     for idx in [0, 9, 100, 2_500, original.block_count() - 1] {
-        assert_eq!(reloaded.block(idx).id, original.block(idx).id);
         assert_eq!(reloaded.block(idx).data, original.block(idx).data);
     }
 }

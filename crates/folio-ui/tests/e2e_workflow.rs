@@ -324,13 +324,13 @@ fn seeded_invariant_soak_over_document_emacs_undo_kill_ring_and_workspace_tabs()
         doc.check_invariants();
     }
 
-    // Verify native `.folio` JSON persistence round-trips empty placeholder blocks 1:1.
-    let mut folio_doc = DocumentBuffer::from_markdown("# Title\n\nBody");
-    folio_doc.insert_block(1, BlockType::Heading2.default_data(), DocPos::ZERO);
-    folio_doc.insert_block(2, BlockType::Latex.default_data(), DocPos::ZERO);
-    let json = folio_doc.to_folio_json().expect("serialize .folio");
-    let restored = DocumentBuffer::from_folio_json(&json).expect("deserialize .folio");
-    assert_eq!(restored.block_count(), folio_doc.block_count());
+    // Verify native Markdown persistence round-trips empty placeholder blocks 1:1.
+    let mut md_doc = DocumentBuffer::from_markdown("# Title\n\nBody");
+    md_doc.insert_block(1, BlockType::Heading2.default_data(), DocPos::ZERO);
+    md_doc.insert_block(2, BlockType::Latex.default_data(), DocPos::ZERO);
+    let md = md_doc.to_markdown();
+    let restored = DocumentBuffer::from_markdown(&md);
+    assert_eq!(restored.block_count(), md_doc.block_count());
     assert_eq!(restored.block(1).data.block_type(), BlockType::Heading2);
     assert_eq!(restored.block(2).data.block_type(), BlockType::Latex);
     restored.check_invariants();

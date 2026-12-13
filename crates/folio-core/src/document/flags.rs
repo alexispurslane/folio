@@ -45,7 +45,7 @@ impl BlockFlagKind {
         }
     }
 
-    /// Lowercase wire token used in `.folio` JSON and `<!-- folio:flags ... -->` comments.
+    /// Lowercase wire token used in `<!-- folio:flags ... -->` comments.
     pub const fn token(self) -> &'static str {
         match self {
             Self::Todo => "todo",

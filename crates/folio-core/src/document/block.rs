@@ -987,7 +987,9 @@ impl BlockData {
                 let cow = text.as_cow();
                 write_escaped_text_markdown(&cow, out);
             }
-            Self::BibliographyEntry { text, .. } => text.write_to(out),
+            Self::BibliographyEntry { cite_key, text } => {
+                super::script_md::write_bib_block_markdown(cite_key, text, out);
+            }
             Self::Heading { level, text } => {
                 for _ in 0..(*level).clamp(1, 6) {
                     out.push('#');

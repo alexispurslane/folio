@@ -1,6 +1,6 @@
 //! Core two-level persistent rope document buffer (`BlockSumTree` of typed Notion-style
 //! blocks with inner `ropey::Rope` text), inline Markdown parser, live preview projection,
-//! managed bibliography rewriter, native `.folio` JSON persistence, and Emacs engine.
+//! managed bibliography rewriter, native Markdown persistence, and Emacs engine.
 
 pub mod block_eval;
 pub mod doc_hub;
@@ -24,9 +24,8 @@ pub use document::{
     BlockComment, BlockContentChange, BlockData, BlockDelta, BlockFlagKind, BlockFlags, BlockText,
     BlockType, CalloutKind, CommentChainRef, ComposedBlockDelta, DOCUMENT_METADATA_HEIGHT_PX,
     DocPos, DocumentBuffer, DocumentMetadata, DocumentMetadataField, DocumentSnapshot,
-    DualDialogueSpan, EditOutcome, EntityCategory, EntityEntry, FOLIO_FILE_VERSION,
-    FolioBlockRecord, FolioDocumentFile, HeightState, InlineFormatKind, ScriptElementKind,
-    compose_block_deltas, detect_dual_dialogue_pair, escape_folio_comment_body,
+    DualDialogueSpan, EditOutcome, EntityCategory, EntityEntry, HeightState, InlineFormatKind,
+    ScriptElementKind, compose_block_deltas, detect_dual_dialogue_pair, escape_folio_comment_body,
     format_video_markdown, group_comment_chains, is_auto_transition, is_video_path,
     normalize_comment_author, parse_markdown_to_annotated_blocks,
     parse_markdown_to_annotated_blocks_sequential, parse_markdown_to_blocks, parse_video_markdown,

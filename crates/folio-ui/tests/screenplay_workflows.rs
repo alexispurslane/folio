@@ -943,7 +943,7 @@ fn fadein_import_opens_unsaved_tab_via_open_drop_and_cli_and_handles_corrupt_arc
     app.flush_background_workers_sync();
     let ui = app.inspect_ui_state();
     assert_eq!(ui.active_doc_path, None, "imported .fadein must open as unsaved tab");
-    assert_eq!(ui.active_doc_title.as_deref(), Some("NIGHT HARBOR.folio"));
+    assert_eq!(ui.active_doc_title.as_deref(), Some("NIGHT HARBOR.md"));
     assert_eq!(
         app.active_doc_metadata_snapshot().map(|(_, _, m)| m.author),
         Some("Jade Mercer".into())
@@ -961,7 +961,7 @@ fn fadein_import_opens_unsaved_tab_via_open_drop_and_cli_and_handles_corrupt_arc
     let _ = app.update(Message::FileDropped(stem_path.clone()));
     let ui_drop = app.inspect_ui_state();
     assert_eq!(ui_drop.active_doc_path, None);
-    assert_eq!(ui_drop.active_doc_title.as_deref(), Some("storm_draft.folio"));
+    assert_eq!(ui_drop.active_doc_title.as_deref(), Some("storm_draft.md"));
 
     // 3. Corrupt .fadein archive surfaces a clean error toast without replacing the active tab.
     let corrupt_path = dir.path().join("corrupt.fadein");
@@ -989,5 +989,16 @@ fn fadein_import_opens_unsaved_tab_via_open_drop_and_cli_and_handles_corrupt_arc
     });
     let cli_ui = cli_app.inspect_ui_state();
     assert_eq!(cli_ui.active_doc_path, None);
-    assert_eq!(cli_ui.active_doc_title.as_deref(), Some("NIGHT HARBOR.folio"));
+    assert_eq!(cli_ui.active_doc_title.as_deref(), Some("NIGHT HARBOR.md"));
+
+    // 5. Message::SaveActiveDocument persists edits directly to an already-backed .md file.
+    let (mut save_app, save_dir, _) = boot_app_with_files(&[("script.md", "# Draft\n\nOpening.\n")]);
+    let save_path = save_dir.path().join("script.md");
+    save_app.type_in_block_at(1, 0, "Updated prose. ");
+    let _ = save_app.update(Message::SaveActiveDocument);
+    let saved_on_disk = fs::read_to_string(&save_path).expect("read saved script.md");
+    assert!(
+        saved_on_disk.contains("Updated prose."),
+        "Message::SaveActiveDocument must write canonical Markdown to disk, got: {saved_on_disk}"
+    );
 }

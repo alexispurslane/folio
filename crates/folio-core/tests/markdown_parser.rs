@@ -487,13 +487,6 @@ fn gfm_callouts_parse_serialize_roundtrip_and_convert_via_typing_shortcuts() {
     for i in 0..doc.block_count() {
         assert_eq!(reparsed.block(i).data, doc.block(i).data);
     }
-
-    // Native .folio JSON round-trip preserves every CalloutKind.
-    let json = doc.to_folio_json().expect("serialize .folio");
-    let from_json = DocumentBuffer::from_folio_json(&json).expect("deserialize .folio");
-    for i in 0..doc.block_count() {
-        assert_eq!(from_json.block(i).data, doc.block(i).data);
-    }
 }
 
 #[test]

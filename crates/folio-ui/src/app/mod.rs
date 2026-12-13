@@ -975,7 +975,7 @@ fn build_initial_document(
             let fallback_title = path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or("Untitled.folio")
+                .unwrap_or("Untitled.md")
                 .to_owned();
             match fs::read(path) {
                 Ok(bytes) => match load_document_from_bytes_checked(Some(path), &bytes) {
@@ -994,7 +994,7 @@ fn build_initial_document(
                     Err(err) => {
                         initial_toast = format!("Could not import {}: {err}", path.display());
                         (
-                            "Welcome.folio".to_owned(),
+                            "Welcome.md".to_owned(),
                             DocumentBuffer::from_markdown(&default_welcome_markdown()),
                             None,
                             None,
@@ -1010,7 +1010,7 @@ fn build_initial_document(
             }
         } else {
             (
-                "Welcome.folio".to_owned(),
+                "Welcome.md".to_owned(),
                 DocumentBuffer::from_markdown(&default_welcome_markdown()),
                 None,
                 None,

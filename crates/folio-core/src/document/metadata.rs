@@ -87,8 +87,7 @@ pub struct EntityEntry {
 /// Fixed-schema document metadata stored in a singleton `BlockData::DocumentMetadata` block.
 ///
 /// Covers both scholarly frontmatter and screenplay title-page fields in one authoritative store.
-/// Serializes as standard YAML frontmatter at the top of `.md` files and natively inside
-/// `.folio` JSON files.
+/// Serializes as standard YAML frontmatter at the top of `.md` files.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DocumentMetadata {

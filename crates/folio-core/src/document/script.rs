@@ -30,7 +30,7 @@ impl ScriptElementKind {
         Self::Shot,
     ];
 
-    /// Canonical snake_case wire name used in `.folio` JSON and `<!-- folio:block ... -->`.
+    /// Canonical snake_case wire name used in `<!-- folio:block ... -->` directives.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::SceneHeading => "scene_heading",

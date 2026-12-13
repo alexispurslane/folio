@@ -9,8 +9,8 @@ use super::md_escape::{
 };
 use super::metadata::split_leading_frontmatter;
 use super::script_md::{
-    BlockDirective, is_folio_block_line, parse_folio_block_line, parse_script_block_body,
-    parse_text_block_body,
+    BlockDirective, is_folio_block_line, parse_bib_block_body, parse_folio_block_line,
+    parse_script_block_body, parse_text_block_body,
 };
 use super::video_md::parse_video_markdown;
 use std::thread;
@@ -320,6 +320,7 @@ pub(super) fn parse_markdown_slice_annotated(md: &str) -> Vec<AnnotatedBlock> {
                 BlockDirective::Script { kind, dual } => {
                     parse_script_block_body(&lines, &mut i, kind, dual)
                 }
+                BlockDirective::Bib(cite_key) => parse_bib_block_body(&lines, &mut i, cite_key),
                 BlockDirective::Text => parse_text_block_body(&lines, &mut i),
             };
             out.push(AnnotatedBlock::annotated(block, annotations));

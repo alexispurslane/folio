@@ -52,7 +52,6 @@ pub use metadata::{
 pub use script::{
     DualDialogueSpan, ScriptElementKind, detect_dual_dialogue_pair, is_auto_transition,
 };
-pub use serialization::{FOLIO_FILE_VERSION, FolioBlockRecord, FolioDocumentFile};
 pub use video_md::{format_video_markdown, is_video_path, parse_video_markdown};
 pub use text_utils::{
     count_words_rope, count_words_str, estimate_block_height_px, floor_char_boundary,

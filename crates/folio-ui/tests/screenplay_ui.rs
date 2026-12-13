@@ -43,10 +43,10 @@ fn ensure_cpu_simulator_backend() {
 
 fn boot_test_app_with_blocks(blocks: Vec<BlockData>) -> (FolioApp, TempDir) {
     let dir = TempDir::new().expect("tempdir");
-    let doc_path = dir.path().join("draft.folio");
+    let doc_path = dir.path().join("draft.md");
     let buf = DocumentBuffer::from_blocks(blocks);
-    let json = buf.to_folio_json().expect("serialize folio");
-    std::fs::write(&doc_path, json).expect("write draft.folio");
+    let md = buf.to_markdown();
+    std::fs::write(&doc_path, md).expect("write draft.md");
 
     let db_path = dir.path().join("citations.db");
     let mut store = CitationStore::open(&db_path).expect("open sqlite");

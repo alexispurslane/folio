@@ -1,15 +1,23 @@
-//! Property-based round-trip tests for every bidirectional document export/import pair in Folio:
+//! Property-based round-trip tests for Folio's native Markdown codec and screenplay exporters:
 //!
-//! 1. Native Folio JSON (`.folio`): 1-step lossless (`import_1 == doc` and `export_2 == export_1`)
-//! 2. Markdown (`.md`): 1-step lossless (`import_1 == doc` and `export_2 == export_1`)
-//! 3. Fountain (`.fountain`): 1-step fixed point (`export_2 == export_1` and `import_2 == import_1`)
-//! 4. Final Draft (`.fdx`): 1-step fixed point (`export_2 == export_1` and `import_2 == import_1`)
+//! 1. Canonical Markdown bijection (`D_canon <-> M_canon`):
+//!    - Left inverse: `from_markdown(to_markdown(doc)) == doc` across all 15 block types,
+//!      YAML frontmatter, entities, screenplay elements, bibliography entries, flags, and comments.
+//!    - Independent right inverse: `to_markdown(from_markdown(md)) == md` on independently
+//!      generated canonical Markdown strings.
+//! 2. External Markdown semantic preservation:
+//!    - Reading arbitrary non-canonical Markdown (`*`/`+` bullets, `***`/`___` dividers, `~~~`
+//!      fences, arbitrary list numbers, lowercase callouts, wrapped paragraphs, extra blank lines,
+//!      aligned tables, `![clip](a.mp4)` video links) preserves every semantic block and reaches
+//!      a 1-step canonical fixed point.
+//! 3. Markdown visibility partition:
+//!    - Every visible block's text appears in exported Markdown as non-comment, non-alt-text
+//!      rendered text (never inside HTML comments or alt-text), and every non-visible annotation
+//!      (TODO, Critique, Synopsis, Omitted, Alt comments and authors) appears only inside HTML
+//!      comments (never in visible text or alt-text).
+//! 4. Fountain (`.fountain`): strict 1-step fixed point (`export_2 == export_1` and `import_2 == import_1`).
+//! 5. Final Draft (`.fdx`): strict 1-step fixed point (`export_2 == export_1` and `import_2 == import_1`)
 //!    both with and without `<ScriptNote>` comments.
-//!
-//! No two-step convergence relaxation is allowed: lossless formats (`.folio`, `.md`) must preserve
-//! every block, annotation, and metadata field on the very first round-trip, and lossy screenplay
-//! formats (`.fountain`, `.fdx`) must reach an exact fixed point on the very first export/import
-//! cycle even on adversarial inputs.
 
 use folio_core::{
     AnnotatedBlock, BlockAnnotations, BlockComment, BlockData, BlockFlags, BlockText, CalloutKind,
@@ -332,7 +340,11 @@ fn arb_any_block_data(include_bib: bool) -> impl Strategy<Value = BlockData> {
     if include_bib {
         prop_oneof![
             12 => core,
-            1 => ("[a-z0-9_]{2,12}", "[A-Za-z0-9 ,.()]{4,32}").prop_map(|(k, t)| BlockData::bibliography_entry(k, t)),
+            1 => (
+                prop_oneof![Just(String::new()), "[a-z0-9_\\-]{2,12}"],
+                arb_inline_text(),
+            )
+                .prop_map(|(k, t)| BlockData::bibliography_entry(k, t)),
         ]
         .boxed()
     } else {
@@ -359,22 +371,11 @@ fn build_doc_from_parts(
     doc
 }
 
-fn arb_full_folio_doc() -> impl Strategy<Value = DocumentBuffer> {
-    (
-        prop::option::of(arb_metadata(true)),
-        prop::collection::vec(
-            (arb_any_block_data(true), arb_block_annotations()),
-            1..12,
-        ),
-    )
-        .prop_map(|(meta, body)| build_doc_from_parts(meta, body))
-}
-
 fn arb_markdown_doc() -> impl Strategy<Value = DocumentBuffer> {
     (
         prop::option::of(arb_metadata(true)),
         prop::collection::vec(
-            (arb_any_block_data(false), arb_block_annotations()),
+            (arb_any_block_data(true), arb_block_annotations()),
             1..12,
         ),
     )
@@ -493,14 +494,14 @@ fn assert_markdown_fully_visible(doc: &DocumentBuffer, export_md: &str) {
                     );
                 }
             }
-            BlockData::Script { text, .. } => {
+            BlockData::Script { text, .. } | BlockData::BibliographyEntry { text, .. } => {
                 let cow = text.as_cow();
                 let trimmed = cow.trim();
                 if !trimmed.is_empty() {
                     let escaped = format!("\\{trimmed}");
                     assert!(
                         visible.contains(trimmed) || visible.contains(&escaped),
-                        "Script block {i} ({trimmed:?}) was hidden in Markdown:\n{export_md}"
+                        "block {i} ({trimmed:?}) was hidden in Markdown:\n{export_md}"
                     );
                 }
             }
@@ -546,11 +547,713 @@ fn assert_markdown_fully_visible(doc: &DocumentBuffer, export_md: &str) {
                     "Video block {i} was hidden in Markdown:\n{export_md}"
                 );
             }
-            BlockData::Divider
-            | BlockData::DocumentMetadata(_)
-            | BlockData::BibliographyEntry { .. } => {}
+            BlockData::Divider | BlockData::DocumentMetadata(_) => {}
         }
     }
+}
+
+/// Independent syntactic partition of exported Markdown into four disjoint channels following
+/// CommonMark rendering rules (without invoking Folio's Markdown parser).
+struct MarkdownChannels {
+    frontmatter: String,
+    html_comments: String,
+    media_alt_and_attrs: String,
+    visible_body: String,
+}
+
+fn is_unescaped_image_line(trimmed: &str) -> bool {
+    trimmed.starts_with("![") && trimmed.ends_with(')') && trimmed.contains("](")
+}
+
+fn is_unescaped_video_line(trimmed: &str) -> bool {
+    trimmed.len() >= 7
+        && trimmed[..6].eq_ignore_ascii_case("<video")
+        && trimmed.ends_with('>')
+}
+
+fn partition_markdown_channels(md: &str) -> MarkdownChannels {
+    let mut ch = MarkdownChannels {
+        frontmatter: String::new(),
+        html_comments: String::new(),
+        media_alt_and_attrs: String::new(),
+        visible_body: String::new(),
+    };
+    let lines: Vec<&str> = md.lines().collect();
+    let mut i = 0usize;
+
+    // Leading YAML frontmatter (`---\n...\n---`) when line 1 is not blank.
+    if lines.first().is_some_and(|l| l.trim() == "---")
+        && lines.get(1).is_some_and(|l| !l.trim().is_empty())
+        && let Some(rel_close) = lines[1..]
+            .iter()
+            .position(|l| matches!(l.trim(), "---" | "..."))
+    {
+        let close_idx = 1 + rel_close;
+        for line in &lines[..=close_idx] {
+            ch.frontmatter.push_str(line);
+            ch.frontmatter.push('\n');
+        }
+        i = close_idx + 1;
+    }
+
+    let mut in_fence: Option<(u8, usize)> = None;
+    let mut in_comment = false;
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        i += 1;
+
+        if let Some((fc, flen)) = in_fence {
+            ch.visible_body.push_str(line);
+            ch.visible_body.push('\n');
+            let run = trimmed.bytes().take_while(|&b| b == fc).count();
+            if run >= flen && trimmed[run..].trim().is_empty() {
+                in_fence = None;
+            }
+            continue;
+        }
+        if in_comment {
+            ch.html_comments.push_str(line);
+            ch.html_comments.push('\n');
+            if trimmed == "-->" || trimmed.ends_with("-->") {
+                in_comment = false;
+            }
+            continue;
+        }
+        if let Some(&first @ (b'`' | b'~')) = trimmed.as_bytes().first() {
+            let run = trimmed.bytes().take_while(|&b| b == first).count();
+            if run >= 3 && (first == b'~' || !trimmed[run..].contains('`')) {
+                in_fence = Some((first, run));
+                ch.visible_body.push_str(line);
+                ch.visible_body.push('\n');
+                continue;
+            }
+        }
+        if trimmed.starts_with("<!--") {
+            ch.html_comments.push_str(line);
+            ch.html_comments.push('\n');
+            if !trimmed.ends_with("-->") {
+                in_comment = true;
+            }
+            continue;
+        }
+        if is_unescaped_image_line(trimmed) || is_unescaped_video_line(trimmed) {
+            ch.media_alt_and_attrs.push_str(line);
+            ch.media_alt_and_attrs.push('\n');
+            continue;
+        }
+        ch.visible_body.push_str(line);
+        ch.visible_body.push('\n');
+    }
+
+    ch
+}
+
+#[derive(Debug, Clone)]
+enum CanonMdItem {
+    PlainText(String),
+    EscapedSigilText(String),
+    Heading(u8, String),
+    Bullet(String),
+    DashBullet(String),
+    Numbered(String),
+    Quote(String),
+    Callout(CalloutKind, String),
+    Code(String, String),
+    Latex(String),
+    Table(Vec<String>, Vec<Vec<String>>),
+    Image(String, String),
+    Video(String, String),
+    Divider,
+    Script(ScriptElementKind, bool, String),
+    Bib(String, String),
+    EmptySpacer,
+}
+
+fn arb_canon_md_item() -> impl Strategy<Value = CanonMdItem> {
+    let safe_word = "[A-Za-z][A-Za-z0-9 ,.:]{0,18}";
+    prop_oneof![
+        2 => safe_word.prop_map(CanonMdItem::PlainText),
+        2 => prop_oneof![
+            Just(r"\>Quoted text".to_owned()),
+            Just(r"\\>Escaped quote".to_owned()),
+            Just(r"\# Not a heading".to_owned()),
+            Just(r"\- Not a bullet".to_owned()),
+            Just(r"1\. Not numbered".to_owned()),
+            Just(r"1\\. Already escaped".to_owned()),
+            Just(r"\---".to_owned()),
+            Just(r"\$$x+1$$".to_owned()),
+            Just(r"\```rust".to_owned()),
+            Just(r"\![alt](a.png)".to_owned()),
+            Just(r"\<!-- folio:block action -->".to_owned()),
+        ]
+        .prop_map(CanonMdItem::EscapedSigilText),
+        1 => (1u8..=6u8, safe_word).prop_map(|(l, t)| CanonMdItem::Heading(l, t)),
+        1 => safe_word.prop_map(CanonMdItem::Bullet),
+        1 => prop_oneof![Just("--".to_owned()), Just("---".to_owned()), Just("- -".to_owned())]
+            .prop_map(CanonMdItem::DashBullet),
+        2 => safe_word.prop_map(CanonMdItem::Numbered),
+        1 => prop_oneof![safe_word, Just(r"\[!NOTE] literal".to_owned())]
+            .prop_map(CanonMdItem::Quote),
+        1 => (arb_callout_kind(), prop_oneof![Just(String::new()), safe_word])
+            .prop_map(|(k, t)| CanonMdItem::Callout(k, t)),
+        1 => (
+            prop_oneof![Just(String::new()), Just("rust".to_owned())],
+            prop_oneof![
+                Just(String::new()),
+                Just("let x = 1;".to_owned()),
+                Just("let x = 1;\n".to_owned()),
+                Just("```md\nhello\n```".to_owned()),
+            ],
+        )
+            .prop_map(|(l, c)| CanonMdItem::Code(l, c)),
+        1 => prop_oneof![
+            Just(String::new()),
+            Just("E = mc^2".to_owned()),
+            Just("a\nb".to_owned()),
+            Just(" x + y ".to_owned()),
+        ]
+        .prop_map(CanonMdItem::Latex),
+        1 => Just(CanonMdItem::Table(
+            vec!["Col A".into(), r"Col\|B".into()],
+            vec![vec!["1".into(), r"path\\dir".into()]],
+        )),
+        1 => prop_oneof![
+            Just(("Photo".to_owned(), "fig.png".to_owned())),
+            Just((r"bad\]alt".to_owned(), "fig.png".to_owned())),
+        ]
+        .prop_map(|(a, p)| CanonMdItem::Image(a, p)),
+        1 => Just(CanonMdItem::Video("Demo".into(), "clip.mp4".into())),
+        1 => Just(CanonMdItem::Divider),
+        2 => (
+            arb_script_kind(),
+            any::<bool>(),
+            prop_oneof![
+                Just(String::new()),
+                safe_word,
+                Just(r"\<!-- folio:flags todo -->".to_owned()),
+            ],
+        )
+            .prop_map(|(k, d, t)| CanonMdItem::Script(k, d && k == ScriptElementKind::Character, t)),
+        1 => (
+            prop_oneof![Just(String::new()), "[a-z0-9_]{3,10}"],
+            prop_oneof![
+                Just(String::new()),
+                safe_word,
+                Just(r"\<!-- folio:block action -->".to_owned()),
+            ],
+        )
+            .prop_map(|(k, t)| CanonMdItem::Bib(k, t)),
+        1 => Just(CanonMdItem::EmptySpacer),
+    ]
+}
+
+fn render_canonical_item(item: &CanonMdItem, ord: usize, out: &mut String) {
+    match item {
+        CanonMdItem::PlainText(s) | CanonMdItem::EscapedSigilText(s) => out.push_str(s),
+        CanonMdItem::Heading(lvl, s) => {
+            for _ in 0..*lvl {
+                out.push('#');
+            }
+            out.push(' ');
+            out.push_str(s);
+        }
+        CanonMdItem::Bullet(s) => {
+            out.push_str("- ");
+            out.push_str(s);
+        }
+        CanonMdItem::DashBullet(s) => {
+            out.push_str("+ ");
+            out.push_str(s);
+        }
+        CanonMdItem::Numbered(s) => {
+            out.push_str(&format!("{ord}. {s}"));
+        }
+        CanonMdItem::Quote(s) => {
+            out.push_str("> ");
+            out.push_str(s);
+        }
+        CanonMdItem::Callout(k, s) => {
+            out.push_str(&format!("> [!{}]", k.gfm_tag()));
+            if !s.is_empty() {
+                out.push_str("\n> ");
+                out.push_str(s);
+            }
+        }
+        CanonMdItem::Code(lang, code) => {
+            let fence = if code.contains("```") { "````" } else { "```" };
+            out.push_str(fence);
+            out.push_str(lang);
+            out.push('\n');
+            if !code.is_empty() {
+                out.push_str(code);
+                out.push('\n');
+            }
+            out.push_str(fence);
+        }
+        CanonMdItem::Latex(tex) => {
+            if tex.is_empty() {
+                out.push_str("$$\n$$");
+            } else if tex.contains('\n') || tex.trim() != tex {
+                out.push_str("$$\n");
+                out.push_str(tex);
+                out.push_str("\n$$");
+            } else {
+                out.push_str("$$");
+                out.push_str(tex);
+                out.push_str("$$");
+            }
+        }
+        CanonMdItem::Table(headers, rows) => {
+            out.push_str(&format!("| {} |\n| --- | --- |", headers.join(" | ")));
+            for r in rows {
+                out.push_str(&format!("\n| {} |", r.join(" | ")));
+            }
+        }
+        CanonMdItem::Image(alt, path) => out.push_str(&format!("![{alt}]({path})")),
+        CanonMdItem::Video(cap, path) => {
+            out.push_str(&format!("<video src=\"{path}\" title=\"{cap}\" controls></video>"));
+        }
+        CanonMdItem::Divider => out.push_str("---"),
+        CanonMdItem::Script(k, dual, text) => {
+            out.push_str("<!-- folio:block ");
+            out.push_str(k.as_str());
+            if *dual {
+                out.push_str(" dual");
+            }
+            out.push_str(" -->");
+            if !text.is_empty() {
+                out.push('\n');
+                out.push_str(text);
+            }
+        }
+        CanonMdItem::Bib(key, text) => {
+            if key.is_empty() {
+                out.push_str("<!-- folio:block bib -->");
+            } else {
+                out.push_str(&format!("<!-- folio:block bib {key} -->"));
+            }
+            if !text.is_empty() {
+                out.push('\n');
+                out.push_str(text);
+            }
+        }
+        CanonMdItem::EmptySpacer => out.push_str("<!-- folio:block text -->"),
+    }
+}
+
+fn format_canon_yaml_scalar(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let reserved = matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "true" | "false" | "null" | "yes" | "no" | "on" | "off" | "~"
+    );
+    if reserved || trimmed.contains(": ") || trimmed.ends_with(':') {
+        format!("\"{trimmed}\"")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Independently generates canonical Markdown strings (`M_canon`) without invoking `to_markdown()`
+/// so the right-inverse law `to_markdown(from_markdown(m)) == m` is verified non-tautologically.
+fn arb_canonical_markdown() -> impl Strategy<Value = String> {
+    let yaml_title = prop_oneof![
+        "[A-Za-z][A-Za-z0-9 ]{1,16}",
+        Just("ON".to_owned()),
+        Just("true".to_owned()),
+        Just("Note: Draft".to_owned()),
+    ];
+    (
+        prop::option::of((yaml_title, "[A-Za-z][A-Za-z0-9 ]{1,14}")),
+        prop::collection::vec(
+            (
+                arb_canon_md_item(),
+                prop::option::of(prop_oneof![
+                    Just("todo".to_owned()),
+                    Just("critique".to_owned()),
+                    Just("todo,critique".to_owned()),
+                ]),
+                prop::option::of("[A-Za-z][A-Za-z0-9 ]{2,18}"),
+            ),
+            1..10,
+        ),
+    )
+        .prop_map(|(fm, items)| {
+            let mut out = String::new();
+            let mut emitted = 0usize;
+            if let Some((title, author)) = fm {
+                out.push_str(&format!(
+                    "---\ntitle: {}\nauthor: {}\n---",
+                    format_canon_yaml_scalar(&title),
+                    format_canon_yaml_scalar(&author),
+                ));
+                emitted += 1;
+            }
+            let total_blocks = items.len() + usize::from(emitted > 0);
+            let mut ord = 0usize;
+            for (item, flag_tok, comment_text) in items {
+                if matches!(item, CanonMdItem::Numbered(_)) {
+                    ord += 1;
+                } else {
+                    ord = 0;
+                }
+                if emitted > 0 {
+                    out.push_str("\n\n");
+                }
+                emitted += 1;
+                let has_ann = flag_tok.is_some() || comment_text.is_some();
+                if let Some(ref f) = flag_tok {
+                    out.push_str(&format!("<!-- folio:flags {f} -->"));
+                    if comment_text.is_some() || !matches!(item, CanonMdItem::EmptySpacer) {
+                        out.push('\n');
+                    }
+                }
+                if let Some(ref c) = comment_text {
+                    let c_trim = c.trim();
+                    let tag = flag_tok
+                        .as_deref()
+                        .and_then(|s| s.split(',').next())
+                        .unwrap_or("todo");
+                    if flag_tok.is_none() {
+                        out.push_str(&format!("<!-- folio:flags {tag} -->\n"));
+                    }
+                    out.push_str(&format!("<!-- folio:comment {tag}: {c_trim} -->"));
+                    if !matches!(item, CanonMdItem::EmptySpacer) {
+                        out.push('\n');
+                    }
+                }
+                if matches!(item, CanonMdItem::EmptySpacer) {
+                    if total_blocks == 1 && !has_ann {
+                        // Sole unannotated empty document is "".
+                    } else if !has_ann {
+                        render_canonical_item(&item, ord, &mut out);
+                    }
+                } else {
+                    render_canonical_item(&item, ord, &mut out);
+                }
+            }
+            out
+        })
+}
+
+/// Generates realistic non-canonical external Markdown (`M_all`) alongside its exact expected
+/// semantic `Vec<BlockData>` so we verify that surface-syntax normalization loses zero content.
+fn arb_external_markdown_chunk() -> impl Strategy<Value = (String, BlockData)> {
+    let word = "[A-Za-z][A-Za-z0-9 ,.]{1,18}";
+    prop_oneof![
+        (word, word).prop_map(|(a, b)| {
+            (format!("{a}\n{b}"), BlockData::text(format!("{a} {b}")))
+        }),
+        (prop_oneof![Just("* "), Just("+ "), Just("- ")], word)
+            .prop_map(|(marker, body)| (format!("{marker}{body}"), BlockData::bullet_item(body))),
+        (2usize..99, word)
+            .prop_map(|(n, body)| (format!("{n}. {body}"), BlockData::numbered_item(body))),
+        prop_oneof![Just("***"), Just("___"), Just("- - -"), Just("---")]
+            .prop_map(|rule| (rule.to_owned(), BlockData::Divider)),
+        (1u8..=6u8, word).prop_map(|(lvl, body)| {
+            let hashes = "#".repeat(usize::from(lvl));
+            (format!("{hashes} {body}"), BlockData::heading(lvl, body))
+        }),
+        (word, word).prop_map(|(a, b)| (format!("> {a}\n> {b}"), BlockData::quote(format!("{a} {b}")))),
+        (arb_callout_kind(), word, word).prop_map(|(k, a, b)| {
+            let low = k.gfm_tag().to_ascii_lowercase();
+            (
+                format!("> [!{low}]\n> {a}\n> {b}"),
+                BlockData::callout(k, format!("{a} {b}")),
+            )
+        }),
+        (
+            prop_oneof![Just("~~~"), Just("````")],
+            prop_oneof![Just("python"), Just("rust"), Just("")],
+            word,
+        )
+            .prop_map(|(fence, lang, body)| {
+                (
+                    format!("{fence}{lang}\n{body}\n{fence}"),
+                    BlockData::code(lang, body),
+                )
+            }),
+        (word, word).prop_map(|(a, b)| {
+            let at = a.trim().to_owned();
+            let bt = b.trim().to_owned();
+            (
+                format!("|{at}|{bt}|\n|:---|---:|\n|1|2|"),
+                BlockData::Table {
+                    headers: vec![at, bt],
+                    rows: vec![vec!["1".into(), "2".into()]],
+                    raw_edit: None,
+                },
+            )
+        }),
+        word.prop_map(|cap| {
+            (
+                format!("![{cap}](clip.mp4)"),
+                BlockData::Video {
+                    caption: cap,
+                    path: "clip.mp4".into(),
+                    raw_edit: None,
+                },
+            )
+        }),
+        word.prop_map(|cap| {
+            (
+                format!("<video src='loop.webm' alt='{cap}' />"),
+                BlockData::Video {
+                    caption: cap,
+                    path: "loop.webm".into(),
+                    raw_edit: None,
+                },
+            )
+        }),
+        word.prop_map(|tex| {
+            let trimmed = tex.trim().to_owned();
+            (format!("$$ {trimmed} $$"), BlockData::latex(trimmed))
+        }),
+    ]
+}
+
+fn arb_external_markdown() -> impl Strategy<Value = (String, Vec<BlockData>)> {
+    (
+        prop::option::of(("[A-Za-z]{3,12}", "[A-Za-z]{3,10}", "[A-Za-z]{3,10}")),
+        prop::collection::vec(
+            (
+                arb_external_markdown_chunk(),
+                prop_oneof![Just("\n\n"), Just("\n\n\n"), Just("\r\n\r\n")],
+            ),
+            1..9,
+        ),
+    )
+        .prop_map(|(fm, chunks)| {
+            let mut md = String::new();
+            let mut expected = Vec::new();
+            if let Some((title, kw1, kw2)) = fm {
+                md.push_str(&format!(
+                    "---\ntitle: {title}\nkeywords:\n  - {kw1}\n  - {kw2}\n...\n\n"
+                ));
+                expected.push(BlockData::document_metadata(DocumentMetadata {
+                    title,
+                    keywords: format!("{kw1}, {kw2}"),
+                    ..DocumentMetadata::default()
+                }));
+            }
+            for (idx, ((snippet, block), sep)) in chunks.into_iter().enumerate() {
+                if idx > 0 {
+                    md.push_str(sep);
+                }
+                md.push_str(&snippet);
+                expected.push(block);
+            }
+            (md, expected)
+        })
+}
+
+#[derive(Debug, Clone)]
+struct VisibilityScenario {
+    doc: DocumentBuffer,
+    visible_tokens: Vec<String>,
+    comment_tokens: Vec<String>,
+    media_tokens: Vec<String>,
+}
+
+struct VisibilityBlockSpec<'a> {
+    index: usize,
+    tag: u8,
+    prefix: &'a str,
+    callout_kind: CalloutKind,
+    script_kind: ScriptElementKind,
+    dual: bool,
+}
+
+fn build_visibility_block_data(
+    spec: &VisibilityBlockSpec<'_>,
+    visible_tokens: &mut Vec<String>,
+    media_tokens: &mut Vec<String>,
+) -> BlockData {
+    let i = spec.index;
+    let vis = format!("VISB{i}X");
+    let body = format!("{}{vis}", spec.prefix);
+    match spec.tag {
+        0 => {
+            visible_tokens.push(vis);
+            BlockData::text(body)
+        }
+        1 => {
+            visible_tokens.push(vis);
+            BlockData::heading(((i % 6) + 1) as u8, body)
+        }
+        2 => {
+            visible_tokens.push(vis);
+            BlockData::bullet_item(body)
+        }
+        3 => {
+            visible_tokens.push(vis);
+            BlockData::numbered_item(body)
+        }
+        4 => {
+            visible_tokens.push(vis);
+            BlockData::quote(body)
+        }
+        5 => {
+            visible_tokens.push(vis);
+            BlockData::callout(spec.callout_kind, body)
+        }
+        6 => {
+            visible_tokens.push(vis);
+            BlockData::code("rust", format!("```\n{body}\n```"))
+        }
+        7 => {
+            let tex = format!("x + {vis}");
+            visible_tokens.push(vis);
+            BlockData::latex(tex)
+        }
+        8 => {
+            let cell2 = format!("VISB{i}C2X");
+            visible_tokens.push(vis.clone());
+            visible_tokens.push(cell2.clone());
+            BlockData::Table {
+                headers: vec![format!("A|{vis}"), "H2".into()],
+                rows: vec![vec![cell2, "v".into()]],
+                raw_edit: None,
+            }
+        }
+        9 => {
+            let alt = format!("IMGALT{i}X");
+            let path = format!("imgpath{i}x.png");
+            media_tokens.push(alt.clone());
+            media_tokens.push(path.clone());
+            BlockData::Image {
+                alt: format!("bad]{alt}"),
+                path,
+                raw_edit: None,
+            }
+        }
+        10 => {
+            let cap = format!("VIDCAP{i}X");
+            let path = format!("vidpath{i}x.mp4");
+            media_tokens.push(cap.clone());
+            media_tokens.push(path.clone());
+            BlockData::Video {
+                caption: format!("clip \"{cap}\""),
+                path,
+                raw_edit: None,
+            }
+        }
+        11 => {
+            visible_tokens.push(vis);
+            BlockData::Script {
+                kind: spec.script_kind,
+                text: BlockText::from(body),
+                dual: spec.dual && spec.script_kind == ScriptElementKind::Character,
+            }
+        }
+        _ => {
+            visible_tokens.push(vis);
+            BlockData::bibliography_entry(format!("key{i}"), body)
+        }
+    }
+}
+
+fn arb_visibility_scenario() -> impl Strategy<Value = VisibilityScenario> {
+    let prefix_strat = prop_oneof![
+        Just(""),
+        Just(">"),
+        Just("# "),
+        Just("- "),
+        Just("1. "),
+        Just("--- "),
+        Just("$$"),
+        Just("```rust "),
+        Just("[!NOTE] "),
+        Just("<!-- folio:flags todo --> "),
+        Just("<!-- arbitrary html comment --> "),
+        Just("<!-- unclosed "),
+        Just("![fake](x.png) "),
+        Just("<video src=\"x.mp4\"></video> "),
+    ];
+    let kind_tag = 0u8..13u8;
+    let comment_spec = (
+        arb_flag_bit(),
+        prop::bool::ANY,
+        prop_oneof![Just(""), Just("alpha "), Just("first line\nsecond line ")],
+    );
+    (
+        prop::option::of(arb_metadata(true)),
+        prop::collection::vec(
+            (
+                kind_tag,
+                prefix_strat,
+                arb_callout_kind(),
+                arb_script_kind(),
+                any::<bool>(),
+                prop::collection::vec(comment_spec, 0..3),
+            ),
+            1..10,
+        ),
+    )
+        .prop_map(|(meta, specs)| {
+            let mut blocks = Vec::new();
+            let mut visible_tokens = Vec::new();
+            let mut comment_tokens = Vec::new();
+            let mut media_tokens = Vec::new();
+
+            if let Some(m) = meta {
+                let mut ann = BlockAnnotations::default();
+                let tok = "CMTMETA0X".to_owned();
+                ann.push_comment(BlockComment::with_author(
+                    BlockFlags::CRITIQUE,
+                    Some("AUTHMETA0X"),
+                    format!("meta note {tok}"),
+                ));
+                comment_tokens.push(tok);
+                comment_tokens.push("AUTHMETA0X".to_owned());
+                blocks.push(AnnotatedBlock::annotated(
+                    BlockData::document_metadata(m),
+                    ann,
+                ));
+            }
+
+            for (index, (tag, prefix, callout_kind, script_kind, dual, comments)) in
+                specs.into_iter().enumerate()
+            {
+                let spec = VisibilityBlockSpec {
+                    index,
+                    tag,
+                    prefix,
+                    callout_kind,
+                    script_kind,
+                    dual,
+                };
+                let data =
+                    build_visibility_block_data(&spec, &mut visible_tokens, &mut media_tokens);
+
+                let mut ann = BlockAnnotations::default();
+                for (j, (flag, has_author, c_prefix)) in comments.into_iter().enumerate() {
+                    let c_tok = format!("CMTBODY{index}T{j}X");
+                    let author = has_author.then(|| format!("CMTAUTH{index}T{j}X"));
+                    comment_tokens.push(c_tok.clone());
+                    if let Some(ref a) = author {
+                        comment_tokens.push(a.clone());
+                    }
+                    ann.push_comment(BlockComment::with_author(
+                        flag,
+                        author.as_deref(),
+                        format!("{c_prefix}{c_tok}"),
+                    ));
+                }
+                blocks.push(AnnotatedBlock::annotated(data, ann));
+            }
+
+            let doc = DocumentBuffer::from_annotated_blocks(blocks);
+            doc.check_invariants();
+            VisibilityScenario {
+                doc,
+                visible_tokens,
+                comment_tokens,
+                media_tokens,
+            }
+        })
 }
 
 proptest! {
@@ -561,28 +1264,12 @@ proptest! {
         ..ProptestConfig::default()
     })]
 
-    /// Native `.folio` JSON must be a lossless 1-step fixed point across all 15 block types,
-    /// metadata fields, entities, flags, and comment chains.
+    /// Canonical Markdown bijection (`D_canon <-> M_canon`):
+    /// - Left inverse: `from_markdown(to_markdown(doc)) == doc` across all 15 block types,
+    ///   metadata fields, entities, screenplay elements, bibliography entries, flags, and comments.
+    /// - Right inverse on `image(to_markdown)`: `to_markdown(from_markdown(export_1)) == export_1`.
     #[test]
-    fn prop_folio_json_export_import_fixed_point(doc in arb_full_folio_doc()) {
-        let export_1 = doc.to_folio_json().expect("first .folio export");
-        let import_1 = DocumentBuffer::from_folio_json(&export_1).expect("first .folio import");
-        import_1.check_invariants();
-
-        let export_2 = import_1.to_folio_json().expect("second .folio export");
-        let import_2 = DocumentBuffer::from_folio_json(&export_2).expect("second .folio import");
-        import_2.check_invariants();
-
-        prop_assert_eq!(export_2, export_1, ".folio export must reach fixed point");
-        prop_assert_eq!(canonicalize(&import_1), canonicalize(&doc), ".folio round-trip must be lossless");
-        prop_assert_eq!(canonicalize(&import_2), canonicalize(&import_1));
-    }
-
-    /// Markdown (`.md`) must be 1-step lossless (`import_1 == doc` and `export_2 == export_1`)
-    /// across all Markdown-representable block types, YAML frontmatter, entities, script blocks,
-    /// annotations, and arbitrary text content (including syntax-like strings).
-    #[test]
-    fn prop_markdown_export_import_lossless(doc in arb_markdown_doc()) {
+    fn prop_markdown_canonical_bijection(doc in arb_markdown_doc()) {
         let export_1 = doc.to_markdown();
         assert_markdown_fully_visible(&doc, &export_1);
         let import_1 = DocumentBuffer::from_markdown(&export_1);
@@ -596,18 +1283,141 @@ proptest! {
         prop_assert_eq!(
             canonicalize(&import_1),
             canonicalize(&doc),
-            "Markdown first round-trip must be 1-step lossless"
+            "Markdown left inverse failed: from_markdown(to_markdown(doc)) != doc"
         );
         prop_assert_eq!(
             export_2,
             export_1,
-            "Markdown export -> import -> export failed fixed point"
+            "Markdown right inverse failed: to_markdown(from_markdown(md)) != md"
         );
         prop_assert_eq!(
             canonicalize(&import_2),
             canonicalize(&import_1),
             "Markdown second import drifted"
         );
+    }
+
+    /// Independent right-inverse law on canonical Markdown (`M_canon`):
+    /// for any independently constructed canonical Markdown string `canon_md`,
+    /// `to_markdown(from_markdown(canon_md)) == canon_md`.
+    #[test]
+    fn prop_canonical_markdown_right_inverse(canon_md in arb_canonical_markdown()) {
+        let doc = DocumentBuffer::from_markdown(&canon_md);
+        doc.check_invariants();
+        let re_exported = doc.to_markdown();
+        prop_assert_eq!(
+            re_exported.as_str(),
+            canon_md.as_str(),
+            "Canonical Markdown right inverse failed: to_markdown(from_markdown(canon_md)) != canon_md"
+        );
+        let re_imported = DocumentBuffer::from_markdown(&re_exported);
+        re_imported.check_invariants();
+        prop_assert_eq!(canonicalize(&re_imported), canonicalize(&doc));
+    }
+
+    /// External (non-canonical) Markdown preservation:
+    /// importing arbitrary Markdown with many-to-one surface syntax (`*`/`+` bullets, `***`/`___`
+    /// rules, `~~~` fences, arbitrary ordinals, lowercase callouts, wrapped paragraphs, extra
+    /// blank lines, aligned tables, `![cap](a.mp4)` videos) preserves every semantic block and
+    /// immediately settles to a 1-step canonical fixed point.
+    #[test]
+    fn prop_external_markdown_preserves_semantics_and_reaches_canonical_fixed_point(
+        (raw_md, expected_blocks) in arb_external_markdown()
+    ) {
+        let doc_1 = DocumentBuffer::from_markdown(&raw_md);
+        doc_1.check_invariants();
+        let expected_doc = DocumentBuffer::from_blocks(expected_blocks);
+        prop_assert_eq!(
+            canonicalize(&doc_1),
+            canonicalize(&expected_doc),
+            "External Markdown import lost or altered semantic blocks:\n{}",
+            raw_md
+        );
+
+        let export_1 = doc_1.to_markdown();
+        let doc_2 = DocumentBuffer::from_markdown(&export_1);
+        doc_2.check_invariants();
+        let export_2 = doc_2.to_markdown();
+        prop_assert_eq!(canonicalize(&doc_2), canonicalize(&doc_1));
+        prop_assert_eq!(export_2, export_1);
+    }
+
+    /// Strict visibility partition (`Visible iff Non-Comment Non-Alt, Non-Visible iff Comment`):
+    /// - Every visible block's text appears in exported Markdown as rendered non-comment,
+    ///   non-alt-text body text, and never inside HTML comments or alt-text attributes.
+    /// - Every non-visible annotation (`TODO`, `CRITIQUE`, `SYNOPSIS`, `OMITTED`, `ALT` comment
+    ///   body and author) appears inside HTML comments, and never in visible body text, media
+    ///   attributes, or frontmatter.
+    #[test]
+    fn prop_markdown_visibility_partition(scenario in arb_visibility_scenario()) {
+        let export_md = scenario.doc.to_markdown();
+        prop_assert!(!export_md.contains("<!-- folio:raw"));
+        prop_assert!(!export_md.contains("<!-- folio:meta"));
+
+        let channels = partition_markdown_channels(&export_md);
+
+        for tok in &scenario.visible_tokens {
+            prop_assert!(
+                channels.visible_body.contains(tok),
+                "visible document token {} missing from visible Markdown body:\n{}",
+                tok,
+                export_md
+            );
+            prop_assert!(
+                !channels.html_comments.contains(tok),
+                "visible document token {} leaked into HTML comments:\n{}",
+                tok,
+                export_md
+            );
+            prop_assert!(
+                !channels.media_alt_and_attrs.contains(tok),
+                "visible document token {} leaked into alt-text or media attributes:\n{}",
+                tok,
+                export_md
+            );
+        }
+
+        for tok in &scenario.comment_tokens {
+            prop_assert!(
+                channels.html_comments.contains(tok),
+                "non-visible comment token {} missing from HTML comments:\n{}",
+                tok,
+                export_md
+            );
+            prop_assert!(
+                !channels.visible_body.contains(tok),
+                "non-visible comment token {} leaked into visible Markdown body:\n{}",
+                tok,
+                export_md
+            );
+            prop_assert!(
+                !channels.media_alt_and_attrs.contains(tok),
+                "non-visible comment token {} leaked into media attributes:\n{}",
+                tok,
+                export_md
+            );
+            prop_assert!(
+                !channels.frontmatter.contains(tok),
+                "non-visible comment token {} leaked into YAML frontmatter:\n{}",
+                tok,
+                export_md
+            );
+        }
+
+        for tok in &scenario.media_tokens {
+            prop_assert!(
+                channels.media_alt_and_attrs.contains(tok),
+                "media alt/caption/path token {} missing from media syntax:\n{}",
+                tok,
+                export_md
+            );
+            prop_assert!(
+                !channels.html_comments.contains(tok),
+                "media token {} leaked into HTML comments:\n{}",
+                tok,
+                export_md
+            );
+        }
     }
 
     /// Fountain (`.fountain`) export -> import -> export must reach an exact 1-step fixed point
@@ -896,6 +1706,24 @@ fn markdown_canonicalizes_block_invariants_and_preserves_empty_spacers() {
     assert_eq!(crlf_dividers.block_count(), 2);
     assert_eq!(crlf_dividers.block(0).data, BlockData::Divider);
     assert_eq!(crlf_dividers.block(1).data, BlockData::Divider);
+
+    // 4. BibliographyEntry canonicalizes cite_key (trim, collapse newlines, strip `-->`) and
+    //    omits trailing newline when body text is empty.
+    let bib_doc = DocumentBuffer::from_blocks(vec![BlockData::bibliography_entry(
+        "  bad\n-->key  ",
+        "",
+    )]);
+    bib_doc.check_invariants();
+    assert_eq!(
+        bib_doc.block(0).data,
+        BlockData::bibliography_entry("bad key", "")
+    );
+    let bib_md = bib_doc.to_markdown();
+    assert_eq!(bib_md, "<!-- folio:block bib bad key -->");
+    assert_eq!(
+        canonicalize(&DocumentBuffer::from_markdown(&bib_md)),
+        canonicalize(&bib_doc)
+    );
 }
 
 #[test]
@@ -1164,4 +1992,39 @@ fn image_video_latex_live_edits_and_block_invariants_hold() {
         BlockData::text("line1\nline2").check_invariants();
     })
     .is_err());
+}
+
+#[test]
+fn script_block_starting_with_fence_escapes_so_following_comment_stays_hidden() {
+    let mut ann = BlockAnnotations::default();
+    ann.push_comment(BlockComment::new(BlockFlags::TODO, "CMTBODY1T0X"));
+    let doc = DocumentBuffer::from_annotated_blocks(vec![
+        AnnotatedBlock::plain(BlockData::script(
+            ScriptElementKind::SceneHeading,
+            "```rust VISB0X",
+        )),
+        AnnotatedBlock::annotated(BlockData::text("VISB1X"), ann),
+        AnnotatedBlock::plain(BlockData::script(
+            ScriptElementKind::Action,
+            "![VISIMG](pic.png)",
+        )),
+        AnnotatedBlock::plain(BlockData::bibliography_entry(
+            "k1",
+            "<video src=\"v.mp4\" title=\"VISVID\" controls></video>",
+        )),
+    ]);
+    let md = doc.to_markdown();
+    let channels = partition_markdown_channels(&md);
+    assert!(channels.visible_body.contains("VISB0X"));
+    assert!(channels.visible_body.contains("VISB1X"));
+    assert!(channels.visible_body.contains("VISIMG"));
+    assert!(channels.visible_body.contains("VISVID"));
+    assert!(!channels.media_alt_and_attrs.contains("VISIMG"));
+    assert!(!channels.media_alt_and_attrs.contains("VISVID"));
+    assert!(channels.html_comments.contains("CMTBODY1T0X"));
+    assert!(!channels.visible_body.contains("CMTBODY1T0X"));
+
+    let reloaded = DocumentBuffer::from_markdown(&md);
+    reloaded.check_invariants();
+    assert_eq!(canonicalize(&reloaded), canonicalize(&doc));
 }

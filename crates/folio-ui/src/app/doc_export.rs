@@ -10,10 +10,9 @@ use folio_typo::{ScreenplayPdfOptions, export_screenplay_pdf_with_fonts};
 use std::fs;
 use std::path::Path;
 
-/// Strips a recognized Folio, Markdown, or screenplay extension from `filename` cleanly.
+/// Strips a recognized Markdown or screenplay extension from `filename` cleanly.
 pub(super) fn strip_document_extension(filename: &str) -> &str {
     for suffix in [
-        ".folio",
         ".markdown",
         ".md",
         ".fountain",
@@ -108,5 +107,22 @@ impl FolioApp {
                 Err(err.to_string())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_document_extension;
+
+    #[test]
+    fn strip_document_extension_recognizes_markdown_and_scripts_only() {
+        assert_eq!(strip_document_extension("draft.md"), "draft");
+        assert_eq!(strip_document_extension("Essay.MARKDOWN"), "Essay");
+        assert_eq!(strip_document_extension("pilot.fadein"), "pilot");
+        assert_eq!(strip_document_extension("scene.osf"), "scene");
+        assert_eq!(strip_document_extension("scene.fdx"), "scene");
+        assert_eq!(strip_document_extension("scene.fountain"), "scene");
+        assert_eq!(strip_document_extension("legacy.folio"), "legacy.folio");
+        assert_eq!(strip_document_extension("notes"), "notes");
     }
 }

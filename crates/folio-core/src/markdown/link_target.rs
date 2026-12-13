@@ -17,7 +17,7 @@ pub enum ResolvedLinkTarget {
     UnresolvedRelative(String),
 }
 
-const FOLIO_TEXT_EXTENSIONS: &[&str] = &["md", "markdown", "mdown", "mkd", "folio", "txt"];
+const FOLIO_TEXT_EXTENSIONS: &[&str] = &["md", "markdown", "mdown", "mkd", "txt"];
 
 const BINARY_EXTENSIONS: &[&str] = &[
     "pdf", "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "tif", "avif", "heic", "mp4",

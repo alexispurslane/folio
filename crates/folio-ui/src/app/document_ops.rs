@@ -36,9 +36,9 @@ use std::sync::Arc;
 pub(super) fn pick_open_document_path() -> Option<PathBuf> {
     rfd::FileDialog::new()
         .add_filter(
-            "Folio, Markdown & Scripts",
+            "Markdown & Scripts",
             &[
-                "folio", "md", "markdown", "txt", "fountain", "fadein", "osf", "fdx",
+                "md", "markdown", "txt", "fountain", "fadein", "osf", "fdx",
             ],
         )
         .add_filter("Fountain Screenplay", &["fountain"])
@@ -633,7 +633,7 @@ impl FolioApp {
     pub(super) fn create_untitled_document(&mut self) -> DocId {
         let id = DocId(self.next_doc_id);
         self.next_doc_id += 1;
-        let title = format!("Untitled-{}.folio", id.0);
+        let title = format!("Untitled-{}.md", id.0);
         let buf = DocumentBuffer::from_markdown("# Untitled\n\n");
         let cite_cfg = DocumentCitationSettings {
             citation_style: self.settings.citation_style,
@@ -668,7 +668,7 @@ impl FolioApp {
         } else {
             path.file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or("Document.folio")
+                .unwrap_or("Document.md")
                 .to_owned()
         };
         let open_path = (!imported).then(|| path.clone());
@@ -1003,8 +1003,7 @@ impl FolioApp {
             } else {
                 let mut dialog = rfd::FileDialog::new()
                     .set_file_name(&open.title)
-                    .add_filter("Folio Document", &["folio"])
-                    .add_filter("Markdown", &["md"]);
+                    .add_filter("Markdown", &["md", "markdown"]);
                 if let Some(parent) = open.path.as_ref().and_then(|p| p.parent()) {
                     dialog = dialog.set_directory(parent);
                 }
@@ -1022,29 +1021,17 @@ impl FolioApp {
         doc_id: DocId,
         path: PathBuf,
     ) -> Result<(), String> {
-        let is_md = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "md" | "markdown" | "txt"));
         let content = self
             .documents
             .get(&doc_id)
-            .map(|open| {
-                open.doc.read(|b| {
-                    if is_md {
-                        b.to_markdown()
-                    } else {
-                        b.to_folio_json().unwrap_or_else(|_| b.to_markdown())
-                    }
-                })
-            })
+            .map(|open| open.doc.read(DocumentBuffer::to_markdown))
             .unwrap_or_default();
         match fs::write(&path, content) {
             Ok(()) => {
                 let new_title = path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .unwrap_or("Document.folio")
+                    .unwrap_or("Document.md")
                     .to_owned();
                 let custom_cite_cfg = self.documents.get_mut(&doc_id).and_then(|open| {
                     open.path = Some(path.clone());

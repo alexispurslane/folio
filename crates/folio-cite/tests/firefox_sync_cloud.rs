@@ -377,7 +377,7 @@ fn search_index_boosts_cited_and_bookmarked_items_and_scales_to_100k_urls() {
         pages: None,
         accessed_at: "2026-12-08".into(),
         enriched: false,
-        used_in_docs: vec!["thesis.folio".into()],
+        used_in_docs: vec!["thesis.md".into()],
         is_bookmark: true,
         visit_count: 8,
         last_visit_secs: 1_700_000_000,

@@ -149,14 +149,14 @@ fn resolve_link_target_classifies_external_file_absolute_home_and_relative_links
         })
     );
     assert_eq!(
-        resolve_link_target("~/Notes/draft.folio#top", Some(base), Some(home)),
+        resolve_link_target("~/Notes/draft.md#top", Some(base), Some(home)),
         Some(ResolvedLinkTarget::LocalPath {
-            path: PathBuf::from("/home/alexis/Notes/draft.folio"),
+            path: PathBuf::from("/home/alexis/Notes/draft.md"),
             fragment: Some("top".into()),
         })
     );
     assert_eq!(
-        resolve_link_target("~/Notes/draft.folio", Some(base), None),
+        resolve_link_target("~/Notes/draft.md", Some(base), None),
         None
     );
     assert_eq!(
@@ -191,7 +191,7 @@ fn resolve_link_target_classifies_external_file_absolute_home_and_relative_links
 #[test]
 fn should_open_local_path_in_folio_distinguishes_text_docs_from_binaries_and_dirs() {
     assert!(should_open_local_path_in_folio(Path::new("notes.md"), false, None));
-    assert!(should_open_local_path_in_folio(Path::new("BOOK.FOLIO"), false, None));
+    assert!(should_open_local_path_in_folio(Path::new("BOOK.MARKDOWN"), false, None));
     assert!(should_open_local_path_in_folio(Path::new("readme.txt"), false, None));
     assert!(!should_open_local_path_in_folio(Path::new("notes.md"), true, None));
     assert!(!should_open_local_path_in_folio(Path::new("paper.pdf"), false, Some(b"%PDF-1.7")));

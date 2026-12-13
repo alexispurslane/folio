@@ -227,18 +227,6 @@ fn document_metadata_preserves_durable_id_annotations_undo_and_exports_at_top_of
         "Confirm ORCID"
     );
 
-    // Native .folio JSON preserves the exact block index (1), durable ID, and annotations.
-    let json = doc.to_folio_json().expect("to_folio_json");
-    let json_reloaded = DocumentBuffer::from_folio_json(&json).expect("from_folio_json");
-    json_reloaded.check_invariants();
-    assert_eq!(json_reloaded.metadata_block_index(), Some(1));
-    assert_eq!(json_reloaded.block(1).id, meta_id);
-    assert_eq!(json_reloaded.block(1).data, BlockData::document_metadata(updated));
-    assert_eq!(
-        json_reloaded.block_annotations_or_empty(meta_id).comments().len(),
-        1
-    );
-
     // Undo restores previous metadata payload cleanly.
     let _ = doc.undo();
     assert_eq!(doc.block(1).data, BlockData::document_metadata(initial));
