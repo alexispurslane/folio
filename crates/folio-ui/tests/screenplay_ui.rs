@@ -1204,7 +1204,17 @@ fn script_autocomplete_modal_guard_selection_preservation_and_live_refresh() {
     type_str(&mut app, "S");
     let (sel_narrow, items_narrow) = app.active_autocomplete_snapshot().expect("narrowed to ELIAS");
     assert!(items_narrow.contains(&"ELIAS".to_owned()));
-    assert_eq!(sel_narrow, 0);
+    // Background EntityWorker may or may not have indexed the in-progress "AS" block yet,
+    // leaving either ["ELIAS"] (len 1 -> sel 0) or ["AS", "ELIAS"] (len 2 -> sel 1).
+    assert!(
+        items_narrow.len() <= 2,
+        "narrowing to \"AS\" must drop MARA and old A, got {items_narrow:?}"
+    );
+    assert_eq!(
+        sel_narrow,
+        items_narrow.len() - 1,
+        "narrowing must clamp previous selected index 2 to items.len() - 1"
+    );
 
     // Backspace to "A", move selection to 1, verify SAME-trigger update preserves non-zero selected,
     // trigger-discriminant switch (" (") resets selected to 0, and block switch resets selected to 0!
