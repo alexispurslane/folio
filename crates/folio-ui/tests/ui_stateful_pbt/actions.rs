@@ -269,6 +269,10 @@ pub enum UiAction {
         pub_slot: usize,
         rkey_seed: u32,
     },
+    RecordSubstackDraft {
+        pub_slot: usize,
+        draft_seed: u32,
+    },
     DragTab {
         from_pane_slot: usize,
         from_tab_slot: usize,
@@ -1014,6 +1018,12 @@ fn arb_workspace_and_tiling_action() -> impl Strategy<Value = UiAction> {
                 rkey_seed,
             }
         }),
+        2 => (0usize..2, 0u32..10_000).prop_map(|(pub_slot, draft_seed)| {
+            UiAction::RecordSubstackDraft {
+                pub_slot,
+                draft_seed,
+            }
+        }),
         4 => (0usize..4, 0usize..6, 0usize..4, arb_drop_zone()).prop_map(
             |(from_pane_slot, from_tab_slot, to_pane_slot, zone)| UiAction::DragTab {
                 from_pane_slot,
@@ -1412,6 +1422,12 @@ fn arb_durability_and_relaunch_action(open_choices: usize) -> impl Strategy<Valu
             UiAction::RecordPublishedPost {
                 pub_slot,
                 rkey_seed,
+            }
+        }),
+        4 => (0usize..2, 0u32..10_000).prop_map(|(pub_slot, draft_seed)| {
+            UiAction::RecordSubstackDraft {
+                pub_slot,
+                draft_seed,
             }
         }),
         1 => (any::<bool>(), 0u8..3u8)

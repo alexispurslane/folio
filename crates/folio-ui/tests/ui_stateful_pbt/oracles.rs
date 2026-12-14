@@ -16,7 +16,7 @@ use crate::sub_driver::IcedSubscriptionDriver;
 use folio_cite::BookmarkCitation;
 use folio_core::{
     BlockData, BlockType, CRASH_LOSS_BOUND_MS, DOCUMENT_SIDECAR_SCHEMA_VERSION, DocumentBuffer,
-    DocumentKey, DocumentSidecar, PublishedPostLink, ScriptElementKind, TabSaveState,
+    DocumentKey, DocumentSidecar, ScriptElementKind, TabSaveState,
     autosave_filename_for_path, autosave_meta_path, compute_entity_index_uncached,
     extract_document_citations, untitled_autosave_filename,
 };
@@ -469,19 +469,23 @@ fn assert_document_sidecar_oracle(
         model.active_doc().published_posts,
         "step {step_idx} ({action:?}): active_doc_published_posts diverged from model"
     );
+    assert_eq!(
+        app.active_doc_substack_drafts(),
+        model.active_doc().substack_drafts,
+        "step {step_idx} ({action:?}): active_doc_substack_drafts diverged from model"
+    );
 
     let sidecar_dir = app.sidecar_dir();
-    let mut expected_files: BTreeMap<String, &BTreeMap<String, PublishedPostLink>> =
-        BTreeMap::new();
-    for (model_key, posts) in &model.sidecar_files {
-        if posts.is_empty() {
+    let mut expected_files: BTreeMap<String, &crate::model::ModelSidecar> = BTreeMap::new();
+    for (model_key, sidecar) in &model.sidecar_files {
+        if sidecar.is_empty() {
             continue;
         }
         let doc_key = match model_key {
             AutosaveModelKey::Path(p) => DocumentKey::for_path(p),
             AutosaveModelKey::Untitled(slot) => DocumentKey::untitled(slot.as_str()),
         };
-        expected_files.insert(doc_key.sidecar_filename(), posts);
+        expected_files.insert(doc_key.sidecar_filename(), sidecar);
     }
     let actual_names: BTreeSet<String> = if sidecar_dir.is_dir() {
         std::fs::read_dir(sidecar_dir)
@@ -496,7 +500,7 @@ fn assert_document_sidecar_oracle(
         actual_names, expected_names,
         "step {step_idx} ({action:?}): sidecar directory contents diverged from model (missing, stale, or .tmp orphan file)"
     );
-    for (filename, expected_posts) in expected_files {
+    for (filename, expected_sidecar) in expected_files {
         let file_path = sidecar_dir.join(&filename);
         let bytes = std::fs::read(&file_path).unwrap_or_else(|e| {
             panic!(
@@ -515,8 +519,12 @@ fn assert_document_sidecar_oracle(
             "step {step_idx} ({action:?}): sidecar schema version mismatch in {filename}"
         );
         assert_eq!(
-            &parsed.published_posts, expected_posts,
+            &parsed.published_posts, &expected_sidecar.published_posts,
             "step {step_idx} ({action:?}): sidecar JSON published_posts diverged in {filename}"
+        );
+        assert_eq!(
+            &parsed.substack_drafts, &expected_sidecar.substack_drafts,
+            "step {step_idx} ({action:?}): sidecar JSON substack_drafts diverged in {filename}"
         );
     }
 }

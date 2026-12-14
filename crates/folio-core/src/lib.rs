@@ -32,9 +32,9 @@ pub use doc_hub::{
 };
 pub use doc_sidecar::{
     DOCUMENT_SIDECAR_SCHEMA_VERSION, DocumentKey, DocumentSidecar, PublishedPostLink,
-    delete_document_sidecar_if_exists, list_untitled_sidecar_slots, load_document_sidecar,
-    migrate_document_sidecar, next_free_untitled_slot_across, normalize_path_for_document_key,
-    save_document_sidecar, sidecar_path,
+    SubstackDraftLink, delete_document_sidecar_if_exists, list_untitled_sidecar_slots,
+    load_document_sidecar, migrate_document_sidecar, next_free_untitled_slot_across,
+    normalize_path_for_document_key, save_document_sidecar, sidecar_path,
 };
 
 pub use document::{

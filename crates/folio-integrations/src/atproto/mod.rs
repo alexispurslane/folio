@@ -3,12 +3,13 @@
 
 pub mod auth;
 pub mod client;
-pub mod common_doc;
 pub mod drivers;
 pub mod publisher;
 pub mod scanner;
 pub mod types;
 
+pub use crate::publish::common_doc;
+pub use crate::publish::{extract_common_publish_doc, slugify_ascii};
 pub use auth::{
     DEFAULT_ATPROTO_CLIENT_ID, DEFAULT_ATPROTO_OAUTH_SCOPE, AtprotoClientConfig,
     PendingAtprotoOAuth, complete_atproto_oauth, create_legacy_session,
@@ -16,7 +17,6 @@ pub use auth::{
     start_atproto_oauth,
 };
 pub use client::AtprotoClient;
-pub use common_doc::{extract_common_publish_doc, slugify_ascii};
 pub use drivers::{
     GreenGaleDocumentBuildArgs, StandardContentTarget, StandardDocumentBuildArgs,
     build_greengale_document_record, build_standard_document_record, encode_content_for_format,

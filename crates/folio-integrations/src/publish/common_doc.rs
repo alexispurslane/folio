@@ -2,7 +2,7 @@
 //! `textContent`, canonical Markdown, structured blocks with UTF-8 byte-indexed facets, and
 //! deduplicated local image paths.
 
-use crate::atproto::types::{
+use crate::publish::types::{
     CommonBlock, CommonFacet, CommonListItem, CommonPublishDoc, FacetKind, FacetedText,
     ImageSource,
 };
@@ -131,9 +131,10 @@ impl<'a> DocExtractor<'a> {
             BlockData::DocumentMetadata(_)
             | BlockData::BulletItem { .. }
             | BlockData::NumberedItem { .. } => {}
-            BlockData::Text { text }
-            | BlockData::BibliographyEntry { text, .. }
-            | BlockData::Script { text, .. } => self.push_paragraph(&text.as_cow()),
+            BlockData::Text { text } => self.push_text_or_footnote_def(&text.as_cow()),
+            BlockData::BibliographyEntry { text, .. } | BlockData::Script { text, .. } => {
+                self.push_paragraph(&text.as_cow());
+            }
             BlockData::Heading { level, text } => self.push_heading(*level, &text.as_cow()),
             BlockData::Quote { text } => self.push_blockquote(&text.as_cow()),
             BlockData::Callout { kind, text } => {
@@ -167,8 +168,23 @@ impl<'a> DocExtractor<'a> {
             BlockData::Divider => self.blocks.push(CommonBlock::HorizontalRule),
             BlockData::Image { alt, path, .. } => self.push_image(alt, path),
             BlockData::Video { caption, path, .. } => self.push_video_fallback(caption, path),
-            BlockData::Table { headers, rows, .. } => self.push_table_fallback(headers, rows),
+            BlockData::Table { headers, rows, .. } => self.push_table(headers, rows),
         }
+    }
+
+    fn push_text_or_footnote_def(&mut self, raw: &str) {
+        if let Some((label, body_raw)) = try_parse_footnote_def(raw) {
+            let body = parse_faceted_text(body_raw);
+            if !body.plaintext.trim().is_empty() {
+                self.plain_parts.push(format!("[{label}]: {}", body.plaintext));
+                self.blocks.push(CommonBlock::FootnoteDef {
+                    label: label.to_owned(),
+                    body,
+                });
+            }
+            return;
+        }
+        self.push_paragraph(raw);
     }
 
     fn push_paragraph(&mut self, raw: &str) {
@@ -322,36 +338,37 @@ impl<'a> DocExtractor<'a> {
         }
     }
 
-    fn push_table_fallback(&mut self, headers: &[String], rows: &[Vec<String>]) {
-        let mut lines = Vec::new();
+    fn push_table(&mut self, headers: &[String], rows: &[Vec<String>]) {
+        let mut parsed_headers = Vec::with_capacity(headers.len());
         let mut plain_lines = Vec::new();
         if !headers.is_empty() {
-            let header_plain: Vec<String> = headers
-                .iter()
-                .map(|c| parse_faceted_text(c).plaintext)
-                .collect();
-            lines.push(format!("| {} |", header_plain.join(" | ")));
-            lines.push(format!(
-                "| {} |",
-                vec!["---"; headers.len()].join(" | ")
-            ));
+            let mut header_plain = Vec::with_capacity(headers.len());
+            for cell in headers {
+                let ft = parse_faceted_text(cell);
+                header_plain.push(ft.plaintext.clone());
+                parsed_headers.push(ft);
+            }
             plain_lines.push(header_plain.join(" | "));
         }
+        let mut parsed_rows = Vec::with_capacity(rows.len());
         for row in rows {
-            let row_plain: Vec<String> = row
-                .iter()
-                .map(|c| parse_faceted_text(c).plaintext)
-                .collect();
-            lines.push(format!("| {} |", row_plain.join(" | ")));
+            let mut parsed_row = Vec::with_capacity(row.len());
+            let mut row_plain = Vec::with_capacity(row.len());
+            for cell in row {
+                let ft = parse_faceted_text(cell);
+                row_plain.push(ft.plaintext.clone());
+                parsed_row.push(ft);
+            }
             plain_lines.push(row_plain.join(" | "));
+            parsed_rows.push(parsed_row);
         }
-        if lines.is_empty() {
+        if parsed_headers.is_empty() && parsed_rows.is_empty() {
             return;
         }
         self.plain_parts.push(plain_lines.join("\n"));
-        self.blocks.push(CommonBlock::CodeBlock {
-            language: None,
-            code: lines.join("\n"),
+        self.blocks.push(CommonBlock::Table {
+            headers: parsed_headers,
+            rows: parsed_rows,
         });
     }
 }
@@ -692,7 +709,19 @@ impl FacetBuilder {
         if close_pos == content_start {
             return None;
         }
-        self.plaintext.push_str(&text[content_start..close_pos]);
+        let tex = &text[content_start..close_pos];
+        let start = self.plaintext.len();
+        self.plaintext.push_str(tex);
+        let end = self.plaintext.len();
+        if end > start {
+            self.facets.push(CommonFacet {
+                byte_start: start,
+                byte_end: end,
+                kind: FacetKind::InlineMath {
+                    tex: tex.to_owned(),
+                },
+            });
+        }
         Some(close_pos + 1)
     }
 
@@ -711,9 +740,16 @@ impl FacetBuilder {
             return Some(tag.raw_range.end);
         }
         if let Some((label, raw_end)) = try_parse_footnote_label(text, i) {
+            let start = self.plaintext.len();
             self.plaintext.push('[');
             self.plaintext.push_str(label);
             self.plaintext.push(']');
+            let end = self.plaintext.len();
+            self.facets.push(CommonFacet {
+                byte_start: start,
+                byte_end: end,
+                kind: FacetKind::FootnoteRef(label.to_owned()),
+            });
             return Some(raw_end);
         }
         if ctx.inside_link {
@@ -938,7 +974,22 @@ const fn facet_kind_rank(kind: &FacetKind) -> u8 {
         FacetKind::Code => 3,
         FacetKind::Strikethrough => 4,
         FacetKind::Link(_) => 5,
+        FacetKind::InlineMath { .. } => 6,
+        FacetKind::FootnoteRef(_) => 7,
     }
+}
+
+fn try_parse_footnote_def(raw: &str) -> Option<(&str, &str)> {
+    let trimmed = raw.trim_start();
+    let rest = trimmed.strip_prefix("[^")?;
+    let close = rest.find("]:")?;
+    let label = &rest[..close];
+    let valid = !label.is_empty() && !label.chars().any(char::is_whitespace);
+    if !valid {
+        return None;
+    }
+    let body = rest[close + 2..].trim_start();
+    Some((label, body))
 }
 
 fn try_parse_footnote_label(text: &str, i: usize) -> Option<(&str, usize)> {

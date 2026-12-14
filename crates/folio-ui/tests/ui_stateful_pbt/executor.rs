@@ -92,6 +92,7 @@ pub fn action_requires_settle(action: &UiAction, async_interleave: bool) -> bool
             | UiAction::SaveActiveToSlot(_)
             | UiAction::SaveActiveInPlace
             | UiAction::RecordPublishedPost { .. }
+            | UiAction::RecordSubstackDraft { .. }
             | UiAction::AdvanceClockMs(_)
             | UiAction::SetAutosaveIoFailure(_)
             | UiAction::ExternalDiskModify { .. }
@@ -163,6 +164,7 @@ fn execute_step_inner(
         | UiAction::SaveActiveToSlot(_)
         | UiAction::SaveActiveInPlace
         | UiAction::RecordPublishedPost { .. }
+        | UiAction::RecordSubstackDraft { .. }
         | UiAction::DragTab { .. }
         | UiAction::SplitPaneKeyboard { .. }
         | UiAction::FocusNextPane
@@ -424,6 +426,10 @@ fn execute_workspace_action(
             pub_slot,
             rkey_seed,
         } => execute_record_published_post(app, model, *pub_slot, *rkey_seed),
+        UiAction::RecordSubstackDraft {
+            pub_slot,
+            draft_seed,
+        } => execute_record_substack_draft(app, model, *pub_slot, *draft_seed),
         UiAction::DragTab {
             from_pane_slot,
             from_tab_slot,
@@ -571,6 +577,40 @@ fn build_test_published_post_link(
         published_at: "2026-12-13T12:00:00Z".to_owned(),
         updated_at: format!("2026-12-13T12:00:{:02}Z", rkey_seed % 60),
         greengale_uri,
+    }
+}
+
+fn execute_record_substack_draft(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    pub_slot: usize,
+    draft_seed: u32,
+) {
+    let link = build_test_substack_draft_link(pub_slot, draft_seed);
+    if let Some(app_doc_id) = app.inspect_ui_state().active_doc_id {
+        app.record_substack_draft(app_doc_id, link.clone());
+    }
+    let model_doc_id = model.active_doc_id();
+    model.record_substack_draft(model_doc_id, link);
+}
+
+fn build_test_substack_draft_link(
+    pub_slot: usize,
+    draft_seed: u32,
+) -> folio_core::SubstackDraftLink {
+    let publication_url = match pub_slot % 2 {
+        0 => "https://alexis.substack.com".to_owned(),
+        _ => "https://essays.example.org".to_owned(),
+    };
+    let draft_id = format!("{}", 100_000 + u64::from(draft_seed));
+    let draft_url = format!("{publication_url}/publish/post/{draft_id}");
+    folio_core::SubstackDraftLink {
+        publication_url,
+        draft_id,
+        draft_url,
+        post_url: None,
+        created_at: "2026-12-13T12:00:00Z".to_owned(),
+        updated_at: format!("2026-12-13T12:00:{:02}Z", draft_seed % 60),
     }
 }
 

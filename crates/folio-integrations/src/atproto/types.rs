@@ -316,78 +316,10 @@ pub enum AtprotoAuthOutcome {
     },
 }
 
-/// Inline rich-text feature carried by a UTF-8 byte-indexed [`CommonFacet`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FacetKind {
-    Bold,
-    Italic,
-    Underline,
-    Code,
-    Strikethrough,
-    Link(String),
-}
-
-/// UTF-8 byte-indexed inline formatting span over a block's `plaintext`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommonFacet {
-    pub byte_start: usize,
-    pub byte_end: usize,
-    pub kind: FacetKind,
-}
-
-/// Plain text paired with verified UTF-8 byte-indexed inline facets.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct FacetedText {
-    pub plaintext: String,
-    pub facets: Vec<CommonFacet>,
-}
-
-/// One list item in the shared document IR.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommonListItem {
-    pub text: FacetedText,
-    pub checked: Option<bool>,
-}
-
-/// Resolved source of an image block before PDS upload.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ImageSource {
-    LocalFile(PathBuf),
-    RemoteUrl(String),
-}
-
-/// Canonical block representation produced once by `common_doc` and consumed by all format drivers.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CommonBlock {
-    Paragraph(FacetedText),
-    Heading { level: u8, text: FacetedText },
-    Blockquote { paragraphs: Vec<FacetedText> },
-    BulletList { items: Vec<CommonListItem> },
-    OrderedList { start: u32, items: Vec<CommonListItem> },
-    TaskList { items: Vec<CommonListItem> },
-    CodeBlock { language: Option<String>, code: String },
-    MathBlock { tex: String },
-    HorizontalRule,
-    Image { source: ImageSource, alt: String },
-}
-
-/// Complete shared IR extracted once from `folio_core::DocumentSnapshot` for publishing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommonPublishDoc {
-    pub title: String,
-    pub description: Option<String>,
-    pub tags: Vec<String>,
-    pub slug: String,
-    /// Canonical Markdown representation (used directly by GreenGale and Markpub).
-    pub markdown: String,
-    /// Stripped plain text with zero Markdown formatting (used for `site.standard.document.textContent`).
-    pub text_content: String,
-    pub blocks: Vec<CommonBlock>,
-    /// Deduplicated local image file paths referenced by `CommonBlock::Image`.
-    pub local_images: Vec<PathBuf>,
-    /// Optional document directory used to resolve relative local image paths in Markdown.
-    pub doc_dir: Option<PathBuf>,
-}
+pub use crate::publish::{
+    CommonBlock, CommonFacet, CommonListItem, CommonPublishDoc, FacetKind, FacetedText,
+    ImageSource,
+};
 
 /// One record returned by `com.atproto.repo.listRecords`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

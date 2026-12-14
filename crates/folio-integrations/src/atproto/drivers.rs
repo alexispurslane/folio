@@ -1,7 +1,7 @@
 //! Thin secondary format drivers turning [`CommonPublishDoc`] + [`UploadedBlobMap`] into
 //! wire-format JSON for Leaflet, Offprint, Pckt, GreenGale, and Markpub.
 
-use crate::atproto::common_doc::{
+use crate::publish::common_doc::{
     is_fence_close, is_remote_url, parse_bracket_paren, parse_fence_open, resolve_local_image_path,
     split_markdown_dest_and_title,
 };
@@ -198,35 +198,38 @@ fn encode_facets(facets: &[CommonFacet], facet_ns: &str) -> Vec<Value> {
     let byte_slice_type = format!("{facet_ns}#byteSlice");
     grouped
         .into_iter()
-        .map(|((byte_start, byte_end), kinds)| {
+        .filter_map(|((byte_start, byte_end), kinds)| {
             let features: Vec<Value> = kinds
                 .into_iter()
-                .map(|kind| encode_facet_feature(kind, facet_ns))
+                .filter_map(|kind| encode_facet_feature(kind, facet_ns))
                 .collect();
-            json!({
-                "$type": facet_ns,
-                "index": {
-                    "$type": byte_slice_type,
-                    "byteStart": byte_start,
-                    "byteEnd": byte_end,
-                },
-                "features": features,
+            (!features.is_empty()).then(|| {
+                json!({
+                    "$type": facet_ns,
+                    "index": {
+                        "$type": byte_slice_type,
+                        "byteStart": byte_start,
+                        "byteEnd": byte_end,
+                    },
+                    "features": features,
+                })
             })
         })
         .collect()
 }
 
-fn encode_facet_feature(kind: &FacetKind, facet_ns: &str) -> Value {
+fn encode_facet_feature(kind: &FacetKind, facet_ns: &str) -> Option<Value> {
     match kind {
-        FacetKind::Bold => json!({ "$type": format!("{facet_ns}#bold") }),
-        FacetKind::Italic => json!({ "$type": format!("{facet_ns}#italic") }),
-        FacetKind::Underline => json!({ "$type": format!("{facet_ns}#underline") }),
-        FacetKind::Code => json!({ "$type": format!("{facet_ns}#code") }),
-        FacetKind::Strikethrough => json!({ "$type": format!("{facet_ns}#strikethrough") }),
-        FacetKind::Link(uri) => json!({
+        FacetKind::Bold => Some(json!({ "$type": format!("{facet_ns}#bold") })),
+        FacetKind::Italic => Some(json!({ "$type": format!("{facet_ns}#italic") })),
+        FacetKind::Underline => Some(json!({ "$type": format!("{facet_ns}#underline") })),
+        FacetKind::Code => Some(json!({ "$type": format!("{facet_ns}#code") })),
+        FacetKind::Strikethrough => Some(json!({ "$type": format!("{facet_ns}#strikethrough") })),
+        FacetKind::Link(uri) => Some(json!({
             "$type": format!("{facet_ns}#link"),
             "uri": uri,
-        }),
+        })),
+        FacetKind::InlineMath { .. } | FacetKind::FootnoteRef(_) => None,
     }
 }
 
@@ -417,6 +420,17 @@ fn encode_leaflet_block(block: &CommonBlock, blobs: &UploadedBlobMap) -> Option<
             "$type": "pub.leaflet.blocks.math",
             "tex": tex,
         })),
+        CommonBlock::Table { headers, rows } => Some(encode_code_block(
+            "pub.leaflet.blocks.code",
+            "plaintext",
+            None,
+            &CommonBlock::table_pipe_markdown(headers, rows),
+        )),
+        CommonBlock::FootnoteDef { label, body } => Some(encode_rich_text_block(
+            "pub.leaflet.blocks.text",
+            &CommonBlock::footnote_def_paragraph(label, body),
+            LEAFLET_FACET_NS,
+        )),
         CommonBlock::HorizontalRule => Some(json!({
             "$type": "pub.leaflet.blocks.horizontalRule",
         })),
@@ -515,6 +529,17 @@ fn encode_offprint_block(block: &CommonBlock, blobs: &UploadedBlobMap) -> Option
             "$type": "app.offprint.block.mathBlock",
             "tex": tex,
         })),
+        CommonBlock::Table { headers, rows } => Some(encode_code_block(
+            "app.offprint.block.codeBlock",
+            "code",
+            None,
+            &CommonBlock::table_pipe_markdown(headers, rows),
+        )),
+        CommonBlock::FootnoteDef { label, body } => Some(encode_rich_text_block(
+            "app.offprint.block.text",
+            &CommonBlock::footnote_def_paragraph(label, body),
+            OFFPRINT_FACET_NS,
+        )),
         CommonBlock::HorizontalRule => Some(json!({
             "$type": "app.offprint.block.horizontalRule",
         })),
@@ -614,6 +639,17 @@ fn encode_pckt_block(block: &CommonBlock, blobs: &UploadedBlobMap) -> Option<Val
             "plaintext",
             Some("latex"),
             tex,
+        )),
+        CommonBlock::Table { headers, rows } => Some(encode_code_block(
+            "blog.pckt.block.codeBlock",
+            "plaintext",
+            None,
+            &CommonBlock::table_pipe_markdown(headers, rows),
+        )),
+        CommonBlock::FootnoteDef { label, body } => Some(encode_rich_text_block(
+            "blog.pckt.block.text",
+            &CommonBlock::footnote_def_paragraph(label, body),
+            PCKT_FACET_NS,
         )),
         CommonBlock::HorizontalRule => Some(json!({
             "$type": "blog.pckt.block.horizontalRule",

@@ -4,10 +4,11 @@
 
 use folio_core::{
     DOCUMENT_SIDECAR_SCHEMA_VERSION, DocumentKey, DocumentSidecar, PublishedPostLink,
-    autosave_filename_for_path, delete_document_sidecar_if_exists, list_untitled_sidecar_slots,
-    load_document_sidecar, migrate_document_sidecar, next_free_untitled_slot_across,
-    normalize_path_for_autosave_key, normalize_path_for_document_key, save_document_sidecar,
-    sidecar_path, untitled_autosave_filename,
+    SubstackDraftLink, autosave_filename_for_path, delete_document_sidecar_if_exists,
+    list_untitled_sidecar_slots, load_document_sidecar, migrate_document_sidecar,
+    next_free_untitled_slot_across, normalize_path_for_autosave_key,
+    normalize_path_for_document_key, save_document_sidecar, sidecar_path,
+    untitled_autosave_filename,
 };
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -230,6 +231,72 @@ fn given_untitled_sidecar_when_migrated_to_path_then_payload_moves_and_source_is
     assert!(dir_entries_sorted(&sidecar_dir).is_empty());
 }
 
+fn sample_substack_draft(origin: &str, draft_id: &str, post_url: Option<&str>) -> SubstackDraftLink {
+    SubstackDraftLink {
+        publication_url: origin.to_owned(),
+        draft_id: draft_id.to_owned(),
+        draft_url: format!("{origin}/publish/post/{draft_id}"),
+        post_url: post_url.map(str::to_owned),
+        created_at: "2026-12-13T12:00:00Z".to_owned(),
+        updated_at: "2026-12-13T12:05:00Z".to_owned(),
+    }
+}
+
+#[test]
+fn given_substack_only_sidecar_when_saved_and_migrated_then_persists_and_survives_round_trip() {
+    let tmp = TestDir::new();
+    let sidecar_dir = tmp.path().join("documents");
+    let from = DocumentKey::untitled("7");
+    let to = DocumentKey::for_path(&tmp.path().join("essay.md"));
+
+    // Given a sidecar containing only a Substack draft link (zero ATProto posts)
+    let mut sidecar = DocumentSidecar::default();
+    let draft = sample_substack_draft("https://alexis.substack.com", "424242", None);
+    sidecar
+        .substack_drafts
+        .insert(draft.publication_url.clone(), draft);
+    assert!(!sidecar.is_empty());
+
+    // When saved under the untitled key and migrated on Save As
+    save_document_sidecar(&sidecar_dir, &from, &sidecar).expect("save substack sidecar");
+    assert!(sidecar_path(&sidecar_dir, &from).is_file());
+    migrate_document_sidecar(&sidecar_dir, &from, &to).expect("migrate substack sidecar");
+
+    // Then the migrated path sidecar preserves the Substack draft link cleanly
+    assert!(!sidecar_path(&sidecar_dir, &from).exists());
+    assert!(sidecar_path(&sidecar_dir, &to).is_file());
+    assert_eq!(load_document_sidecar(&sidecar_dir, &to), sidecar);
+}
+
+#[test]
+fn given_legacy_v1_sidecar_json_without_substack_drafts_when_loaded_then_defaults_empty() {
+    let tmp = TestDir::new();
+    let sidecar_dir = tmp.path().join("documents");
+    fs::create_dir_all(&sidecar_dir).expect("mkdir sidecar dir");
+    let key = DocumentKey::for_path(&tmp.path().join("legacy.md"));
+    let legacy_json = r#"{
+        "version": 1,
+        "published_posts": {
+            "at://did:plc:alice/site.standard.publication/offprint": {
+                "publication_uri": "at://did:plc:alice/site.standard.publication/offprint",
+                "document_uri": "at://did:plc:alice/site.standard.document/3l0000000001a",
+                "rkey": "3l0000000001a",
+                "path": "/3l0000000001a",
+                "format": "offprint",
+                "published_at": "2026-12-13T12:00:00Z",
+                "updated_at": "2026-12-13T12:00:00Z"
+            }
+        }
+    }"#;
+    fs::write(sidecar_path(&sidecar_dir, &key), legacy_json).expect("write legacy json");
+
+    let loaded = load_document_sidecar(&sidecar_dir, &key);
+    assert_eq!(loaded.version, DOCUMENT_SIDECAR_SCHEMA_VERSION);
+    assert_eq!(loaded.published_posts.len(), 1);
+    assert!(loaded.substack_drafts.is_empty());
+    assert!(!loaded.is_empty());
+}
+
 // =========================================================================
 // Level 2 stateless PBTs (combinatorial exploration & algebraic invariants)
 // =========================================================================
@@ -250,17 +317,42 @@ fn arb_published_post_link() -> impl Strategy<Value = PublishedPostLink> {
         })
 }
 
+fn arb_substack_draft_link() -> impl Strategy<Value = SubstackDraftLink> {
+    (
+        prop_oneof![
+            Just("https://alexis.substack.com"),
+            Just("https://notes.example.org"),
+        ],
+        1u32..100_000,
+        any::<bool>(),
+    )
+        .prop_map(|(origin, seed, has_post_url)| {
+            let draft_id = format!("{seed}");
+            let post_url = has_post_url.then(|| format!("{origin}/p/post-{seed}"));
+            sample_substack_draft(origin, &draft_id, post_url.as_deref())
+        })
+}
+
 fn arb_sidecar() -> impl Strategy<Value = DocumentSidecar> {
-    prop::collection::vec(arb_published_post_link(), 0..5).prop_map(|links| {
-        let mut published_posts = BTreeMap::new();
-        for link in links {
-            published_posts.insert(link.publication_uri.clone(), link);
-        }
-        DocumentSidecar {
-            version: DOCUMENT_SIDECAR_SCHEMA_VERSION,
-            published_posts,
-        }
-    })
+    (
+        prop::collection::vec(arb_published_post_link(), 0..4),
+        prop::collection::vec(arb_substack_draft_link(), 0..3),
+    )
+        .prop_map(|(links, drafts)| {
+            let mut published_posts = BTreeMap::new();
+            for link in links {
+                published_posts.insert(link.publication_uri.clone(), link);
+            }
+            let mut substack_drafts = BTreeMap::new();
+            for draft in drafts {
+                substack_drafts.insert(draft.publication_url.clone(), draft);
+            }
+            DocumentSidecar {
+                version: DOCUMENT_SIDECAR_SCHEMA_VERSION,
+                published_posts,
+                substack_drafts,
+            }
+        })
 }
 
 proptest! {

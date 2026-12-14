@@ -129,6 +129,19 @@ pub struct PublishedPostLink {
     pub greengale_uri: Option<String>,
 }
 
+/// Persisted link between one local Folio document and its Substack draft or published post
+/// inside a specific Substack publication.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubstackDraftLink {
+    pub publication_url: String,
+    pub draft_id: String,
+    pub draft_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_url: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 /// Durable per-document metadata stored separately from the user's `.md` file and separate
 /// from ephemeral autosave crash backups (survives `Ctrl+S` and cache clears).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,6 +152,9 @@ pub struct DocumentSidecar {
     /// Map from `publication_uri` -> published record metadata on the user's PDS.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub published_posts: BTreeMap<String, PublishedPostLink>,
+    /// Map from normalized Substack publication origin URL -> Substack draft/post link.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub substack_drafts: BTreeMap<String, SubstackDraftLink>,
 }
 
 impl Default for DocumentSidecar {
@@ -146,6 +162,7 @@ impl Default for DocumentSidecar {
         Self {
             version: DOCUMENT_SIDECAR_SCHEMA_VERSION,
             published_posts: BTreeMap::new(),
+            substack_drafts: BTreeMap::new(),
         }
     }
 }
@@ -154,7 +171,7 @@ impl DocumentSidecar {
     /// Returns `true` when no durable metadata entries are attached to this document.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.published_posts.is_empty()
+        self.published_posts.is_empty() && self.substack_drafts.is_empty()
     }
 }
 

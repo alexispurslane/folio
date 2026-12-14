@@ -13,7 +13,8 @@ use folio_cite::{
 };
 use folio_core::{
     AUTOSAVE_FLUSH_DELAY_MS, AUTOSAVE_IO_BUDGET_MS, BlockAnnotations, BlockComment, BlockFlags,
-    BlockText, BlockType, DocPos, DocumentMetadata, KeymapMode, PublishedPostLink, TabSaveState,
+    BlockText, BlockType, DocPos, DocumentMetadata, KeymapMode, PublishedPostLink,
+    SubstackDraftLink, TabSaveState,
 };
 use folio_integrations::atproto::PublicationFormat;
 use folio_spell::normalize_word_entry;
@@ -307,6 +308,20 @@ pub struct ModelDoc {
     pub placement: BibliographyPlacement,
     pub has_custom_citations: bool,
     pub published_posts: BTreeMap<String, PublishedPostLink>,
+    pub substack_drafts: BTreeMap<String, SubstackDraftLink>,
+}
+
+/// Naive model representation of a document's durable sidecar file on disk.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelSidecar {
+    pub published_posts: BTreeMap<String, PublishedPostLink>,
+    pub substack_drafts: BTreeMap<String, SubstackDraftLink>,
+}
+
+impl ModelSidecar {
+    pub fn is_empty(&self) -> bool {
+        self.published_posts.is_empty() && self.substack_drafts.is_empty()
+    }
 }
 
 impl ModelDoc {
@@ -344,6 +359,7 @@ impl ModelDoc {
             placement: cite_cfg.placement,
             has_custom_citations,
             published_posts: BTreeMap::new(),
+            substack_drafts: BTreeMap::new(),
         }
     }
 
@@ -1820,7 +1836,7 @@ pub struct ReferenceUiModel {
     pub next_disk_rev: u64,
     pub clock_ms: u64,
     pub autosave_files: BTreeMap<AutosaveModelKey, AutosaveModelEntry>,
-    pub sidecar_files: BTreeMap<AutosaveModelKey, BTreeMap<String, PublishedPostLink>>,
+    pub sidecar_files: BTreeMap<AutosaveModelKey, ModelSidecar>,
     pub autosave_io_failing: bool,
     pub autosave_retry_after_ms: Option<u64>,
 
@@ -1839,7 +1855,7 @@ pub struct ModelBootState {
     pub settings: AppSettings,
     pub disk_files: DiskFileMap,
     pub autosave_files: BTreeMap<AutosaveModelKey, AutosaveModelEntry>,
-    pub sidecar_files: BTreeMap<AutosaveModelKey, BTreeMap<String, PublishedPostLink>>,
+    pub sidecar_files: BTreeMap<AutosaveModelKey, ModelSidecar>,
     pub clock_ms: u64,
     pub next_disk_rev: u64,
     pub personal_words: HashSet<String>,
@@ -1931,10 +1947,12 @@ impl ReferenceUiModel {
             settings.record_recent_file(p.clone());
             let mut doc = ModelDoc::new(name, Some(p.clone()), blocks, cite_cfg, has_custom);
             doc.base_content_rev = disk_rev;
-            doc.published_posts = sidecar_files
+            let loaded_sidecar = sidecar_files
                 .get(&AutosaveModelKey::for_normalized_path(&p))
                 .cloned()
                 .unwrap_or_default();
+            doc.published_posts = loaded_sidecar.published_posts;
+            doc.substack_drafts = loaded_sidecar.substack_drafts;
             if restored {
                 doc.dirty = true;
                 doc.save_state = TabSaveState::Autosaved;
@@ -1974,10 +1992,12 @@ impl ReferenceUiModel {
                 false,
             );
             doc.untitled_slot = Some(slot.clone());
-            doc.published_posts = sidecar_files
+            let loaded_sidecar = sidecar_files
                 .get(&AutosaveModelKey::Untitled(slot))
                 .cloned()
                 .unwrap_or_default();
+            doc.published_posts = loaded_sidecar.published_posts;
+            doc.substack_drafts = loaded_sidecar.substack_drafts;
             doc.dirty = true;
             doc.save_state = TabSaveState::Autosaved;
             let did = next_doc_id;
@@ -2172,11 +2192,13 @@ impl ReferenceUiModel {
         let cite_cfg = self.settings.citation_settings_for_path(Some(&path));
         let mut doc = ModelDoc::new(title, Some(path.clone()), blocks, cite_cfg, has_custom);
         doc.base_content_rev = disk_rev;
-        doc.published_posts = self
+        let loaded_sidecar = self
             .sidecar_files
             .get(&AutosaveModelKey::for_normalized_path(&path))
             .cloned()
             .unwrap_or_default();
+        doc.published_posts = loaded_sidecar.published_posts;
+        doc.substack_drafts = loaded_sidecar.substack_drafts;
         if restored {
             doc.dirty = true;
             doc.save_state = TabSaveState::Autosaved;
@@ -2522,14 +2544,17 @@ impl ReferenceUiModel {
             let has_sidecar = self
                 .docs
                 .get(&other_id)
-                .is_some_and(|d| !d.published_posts.is_empty());
+                .is_some_and(|d| !d.published_posts.is_empty() || !d.substack_drafts.is_empty());
             let new_slot = (is_dirty || has_sidecar).then(|| self.alloc_free_untitled_slot());
-            let mut other_posts = BTreeMap::new();
+            let mut other_sidecar = ModelSidecar::default();
             if let Some(other) = self.docs.get_mut(&other_id) {
                 other.path = None;
                 other.base_content_rev = None;
                 other.untitled_slot = new_slot.clone();
-                other_posts = other.published_posts.clone();
+                other_sidecar = ModelSidecar {
+                    published_posts: other.published_posts.clone(),
+                    substack_drafts: other.substack_drafts.clone(),
+                };
             }
             if is_dirty
                 && let (Some(slot), Some(entry)) = (new_slot.as_ref(), existing_path_auto.clone())
@@ -2537,11 +2562,11 @@ impl ReferenceUiModel {
                 self.autosave_files
                     .insert(AutosaveModelKey::Untitled(slot.clone()), entry);
             }
-            if !other_posts.is_empty()
+            if !other_sidecar.is_empty()
                 && let Some(slot) = new_slot
             {
                 self.sidecar_files
-                    .insert(AutosaveModelKey::Untitled(slot), other_posts);
+                    .insert(AutosaveModelKey::Untitled(slot), other_sidecar);
             }
         }
         if let Some(k) = old_auto_key {
@@ -2549,7 +2574,7 @@ impl ReferenceUiModel {
         }
         self.autosave_files
             .remove(&AutosaveModelKey::Path(path.clone()));
-        let Some((blocks, custom_cfg, doc_posts)) = self.docs.get_mut(&doc_id).map(|doc| {
+        let Some((blocks, custom_cfg, doc_sidecar)) = self.docs.get_mut(&doc_id).map(|doc| {
             doc.path = Some(path.clone());
             doc.untitled_slot = None;
             doc.title = new_title;
@@ -2565,15 +2590,19 @@ impl ReferenceUiModel {
                     citation_style: doc.citation_style,
                     placement: doc.placement,
                 });
-            (doc.blocks.clone(), cfg, doc.published_posts.clone())
+            let sidecar = ModelSidecar {
+                published_posts: doc.published_posts.clone(),
+                substack_drafts: doc.substack_drafts.clone(),
+            };
+            (doc.blocks.clone(), cfg, sidecar)
         }) else {
             return;
         };
         let new_sidecar_key = AutosaveModelKey::for_normalized_path(&path);
-        if doc_posts.is_empty() {
+        if doc_sidecar.is_empty() {
             self.sidecar_files.remove(&new_sidecar_key);
         } else {
-            self.sidecar_files.insert(new_sidecar_key.clone(), doc_posts);
+            self.sidecar_files.insert(new_sidecar_key.clone(), doc_sidecar);
         }
         if let Some(prev) = old_sidecar_key
             && matches!(prev, AutosaveModelKey::Untitled(_))
@@ -2646,8 +2675,42 @@ impl ReferenceUiModel {
         } else {
             return;
         };
-        let posts = doc.published_posts.clone();
-        self.sidecar_files.insert(key, posts);
+        let sidecar = ModelSidecar {
+            published_posts: doc.published_posts.clone(),
+            substack_drafts: doc.substack_drafts.clone(),
+        };
+        self.sidecar_files.insert(key, sidecar);
+    }
+
+    pub fn record_substack_draft(&mut self, doc_id: usize, link: SubstackDraftLink) {
+        if !self.docs.contains_key(&doc_id) {
+            return;
+        }
+        let needs_slot = self
+            .docs
+            .get(&doc_id)
+            .is_some_and(|d| d.path.is_none() && d.untitled_slot.is_none());
+        let allocated = needs_slot.then(|| self.alloc_free_untitled_slot());
+        let Some(doc) = self.docs.get_mut(&doc_id) else {
+            return;
+        };
+        if let Some(slot) = allocated {
+            doc.untitled_slot = Some(slot);
+        }
+        doc.substack_drafts
+            .insert(link.publication_url.clone(), link);
+        let key = if let Some(ref p) = doc.path {
+            AutosaveModelKey::for_normalized_path(p)
+        } else if let Some(ref slot) = doc.untitled_slot {
+            AutosaveModelKey::Untitled(slot.clone())
+        } else {
+            return;
+        };
+        let sidecar = ModelSidecar {
+            published_posts: doc.published_posts.clone(),
+            substack_drafts: doc.substack_drafts.clone(),
+        };
+        self.sidecar_files.insert(key, sidecar);
     }
 
     pub fn sync_edited_docs_after_step(&mut self, prev_seqs: &BTreeMap<usize, u64>) {
@@ -2853,6 +2916,7 @@ impl ReferenceUiModel {
                         .remove(&AutosaveModelKey::Untitled(slot.clone()));
                 }
                 doc.published_posts.clear();
+                doc.substack_drafts.clear();
             }
             doc.dirty = false;
             doc.save_state = TabSaveState::Clean;

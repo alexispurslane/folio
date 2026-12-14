@@ -14,8 +14,8 @@ use crate::workspace::{DocId, PaneId, TabId, WorkspaceLayout};
 use crossbeam_channel::{Sender, unbounded};
 use folio_core::{
     AutosaveOpenDecision, AutosaveState, DocumentBuffer, DocumentIndexHub, DocumentKey,
-    DocumentSidecar, DocumentSnapshot, PublishedPostLink, SharedDocument, TabSaveState,
-    atomic_write_autosave, autosave_filename_for_path, decide_autosave_on_open,
+    DocumentSidecar, DocumentSnapshot, PublishedPostLink, SharedDocument, SubstackDraftLink,
+    TabSaveState, atomic_write_autosave, autosave_filename_for_path, decide_autosave_on_open,
     delete_autosave_if_exists, delete_document_sidecar_if_exists, extract_headings,
     list_untitled_autosaves, load_document_sidecar, next_free_untitled_slot_across,
     normalize_path_for_document_key, save_document_sidecar, sha256_hex,
@@ -604,8 +604,7 @@ impl FolioApp {
         &self.sidecar_dir
     }
 
-    /// Records a published ATProto record link in the document's durable sidecar.
-    pub fn record_published_post(&mut self, doc_id: DocId, link: PublishedPostLink) {
+    fn mutate_document_sidecar(&mut self, doc_id: DocId, mutate: impl FnOnce(&mut DocumentSidecar)) {
         if !self.documents.contains_key(&doc_id) {
             return;
         }
@@ -618,9 +617,7 @@ impl FolioApp {
             if let Some(slot) = allocated {
                 open.untitled_slot = Some(slot);
             }
-            open.sidecar
-                .published_posts
-                .insert(link.publication_uri.clone(), link);
+            mutate(&mut open.sidecar);
         }
         if let Some(key) = self.document_key_for_doc(doc_id)
             && let Some(open) = self.documents.get(&doc_id)
@@ -629,12 +626,39 @@ impl FolioApp {
         }
     }
 
+    /// Records a published ATProto record link in the document's durable sidecar.
+    pub fn record_published_post(&mut self, doc_id: DocId, link: PublishedPostLink) {
+        self.mutate_document_sidecar(doc_id, |sidecar| {
+            sidecar
+                .published_posts
+                .insert(link.publication_uri.clone(), link);
+        });
+    }
+
     /// Returns the active document's persisted published-post links keyed by publication AT-URI.
     pub fn active_doc_published_posts(
         &self,
     ) -> std::collections::BTreeMap<String, PublishedPostLink> {
         self.active_document()
             .map(|d| d.sidecar.published_posts.clone())
+            .unwrap_or_default()
+    }
+
+    /// Records a Substack draft/post link in the document's durable sidecar.
+    pub fn record_substack_draft(&mut self, doc_id: DocId, link: SubstackDraftLink) {
+        self.mutate_document_sidecar(doc_id, |sidecar| {
+            sidecar
+                .substack_drafts
+                .insert(link.publication_url.clone(), link);
+        });
+    }
+
+    /// Returns the active document's persisted Substack draft links keyed by normalized origin URL.
+    pub fn active_doc_substack_drafts(
+        &self,
+    ) -> std::collections::BTreeMap<String, SubstackDraftLink> {
+        self.active_document()
+            .map(|d| d.sidecar.substack_drafts.clone())
             .unwrap_or_default()
     }
 
