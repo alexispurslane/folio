@@ -5,6 +5,7 @@
 //! mutation testing (`mutate.rs`) and property-based testing (`pbt.rs`).
 
 mod exec;
+mod extension;
 mod mutate;
 mod pbt;
 
@@ -30,12 +31,13 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     match cmd.as_str() {
         "mutate" => mutate::run(rest),
         "pbt" => pbt::run(rest),
+        "build-extension" => extension::run(rest),
         "-h" | "--help" | "help" => {
             print_root_help();
             Ok(ExitCode::SUCCESS)
         }
         other => Err(format!(
-            "unknown xtask subcommand `{other}` (expected `mutate` or `pbt`; run with `--help`)"
+            "unknown xtask subcommand `{other}` (expected `mutate`, `pbt`, or `build-extension`; run with `--help`)"
         )),
     }
 }
@@ -46,8 +48,9 @@ fn print_root_help() {
 Folio workspace task runner
 
 Usage:
-  cargo mutate [OPTIONS]   Run bounded, hardware-scaled cargo-mutants checks
-  cargo pbt    [OPTIONS]   Discover and run workspace property-based test suites
+  cargo mutate [OPTIONS]            Run bounded, hardware-scaled cargo-mutants checks
+  cargo pbt    [OPTIONS]            Discover and run workspace property-based test suites
+  cargo xtask build-extension       Package Folio Substack Bridge (.xpi and .zip)
 
 Run `cargo mutate --help` or `cargo pbt --help` for subcommand options."
     );

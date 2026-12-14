@@ -1,0 +1,55 @@
+{
+  "manifest_version": 3,
+  "name": "Folio Substack Bridge",
+  "version": "0.1.0",
+  "description": "Sends formatted drafts and images from Folio to your logged-in Substack publication.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "folio-substack-bridge@alexispurslane.github.io",
+      "strict_min_version": "121.0"
+    }
+  },
+  "permissions": [
+    "scripting",
+    "storage"
+  ],
+  "host_permissions": [
+    "https://*.substack.com/*",
+    "https://substack.com/*",
+    "http://127.0.0.1/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "scripts": [
+      "background.js"
+    ]
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://*.substack.com/publish/*",
+        "https://substack.com/publish/*"
+      ],
+      "js": [
+        "bridge_core.js",
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_title": "Folio Substack Bridge",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "48": "icons/icon.svg",
+      "128": "icons/icon.svg"
+    }
+  },
+  "icons": {
+    "48": "icons/icon.svg",
+    "128": "icons/icon.svg"
+  }
+}

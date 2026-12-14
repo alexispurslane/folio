@@ -1,6 +1,6 @@
 ---
 id: fspd-31h0
-status: in_progress
+status: closed
 deps: [fspd-wrsq]
 links: []
 created: 2026-12-14T01:16:43Z

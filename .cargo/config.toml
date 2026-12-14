@@ -1,3 +1,4 @@
 [alias]
 mutate = "run --quiet --package xtask -- mutate"
 pbt = "run --quiet --package xtask -- pbt"
+xtask = "run --quiet --package xtask --"
