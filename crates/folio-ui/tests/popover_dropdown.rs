@@ -531,3 +531,83 @@ fn picker_tile_grouped_dropdown_renders_badges_and_emits_selected_variant() {
     let msgs: Vec<&'static str> = sim.into_messages().collect();
     assert_eq!(msgs, vec!["note"]);
 }
+
+#[test]
+fn regression_block_menu_heading_dropdown_handles_arrows_and_backspace_without_closing_or_deleting() {
+    let tmp = TempDir::new().expect("tempdir");
+    let mut app = boot_test_app(&tmp);
+    let pane_id = app.workspace.focused_pane;
+    let initial_blocks = app.inspect_ui_state().active_doc_blocks.len();
+    assert!(initial_blocks >= 1);
+
+    // Open BlockMenu with empty query (sets command_palette_open = true and block_menu_open = true).
+    let _ = app.update(Message::BlockGripperPress(pane_id, 0, 80.0, 140.0));
+    let _ = app.update(Message::BlockDragRelease);
+    assert!(app.shortcut_context().block_menu_open);
+
+    let msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        sim.click("Heading").expect("open grouped Heading dropdown");
+        assert!(sim.find("▴").is_ok(), "Heading dropdown must be open");
+
+        // ArrowDown must stay inside the open Heading dropdown (not close it via GlobalShortcutOverlay).
+        let _ = sim.simulate([arrow_down_event()]);
+        assert!(
+            sim.find("▴").is_ok(),
+            "ArrowDown must move highlight inside open Heading dropdown without closing it"
+        );
+
+        // Backspace while dropdown is open must NOT fire DeleteSelectedBlocks or close dropdown.
+        let backspace = key_press(
+            keyboard::Key::Named(keyboard::key::Named::Backspace),
+            keyboard::key::Code::Backspace,
+            keyboard::Modifiers::empty(),
+        );
+        let _ = sim.simulate([backspace]);
+        assert!(
+            sim.find("▴").is_ok(),
+            "Backspace while Heading dropdown is open must not dismiss it or delete blocks"
+        );
+
+        // Enter selects the highlighted heading option cleanly.
+        let _ = sim.simulate([enter_event()]);
+        assert!(
+            sim.find("▴").is_err(),
+            "Enter must select the heading option and close the dropdown"
+        );
+        sim.into_messages().collect()
+    };
+
+    assert!(
+        !msgs
+            .iter()
+            .any(|m| matches!(m, Message::DeleteSelectedBlocks)),
+        "Backspace inside an open BlockMenu dropdown must never emit DeleteSelectedBlocks: {msgs:?}"
+    );
+    assert!(
+        msgs.iter().any(|m| matches!(
+            m,
+            Message::BlockMenuConvert(
+                _,
+                _,
+                folio_core::BlockType::Heading1
+                    | folio_core::BlockType::Heading2
+                    | folio_core::BlockType::Heading3
+                    | folio_core::BlockType::Heading4
+            )
+        )),
+        "ArrowDown + Enter inside Heading dropdown must emit BlockMenuConvert(Heading*): {msgs:?}"
+    );
+    for msg in msgs {
+        let _ = app.update(msg);
+    }
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks.len(),
+        initial_blocks,
+        "document block count must remain intact"
+    );
+}

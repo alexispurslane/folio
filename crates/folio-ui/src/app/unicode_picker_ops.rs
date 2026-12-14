@@ -94,6 +94,27 @@ impl FolioApp {
                     scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
                 )
             }
+            UnicodePickerAction::CycleCategory(delta) => {
+                if let Some(picker) = self.overlay.as_unicode_picker_mut() {
+                    let count = (UnicodeCategory::ALL.len() + 1) as isize;
+                    let cur_slot = picker
+                        .category
+                        .and_then(|c| UnicodeCategory::ALL.iter().position(|&x| x == c))
+                        .map_or(0isize, |idx| idx as isize + 1);
+                    let next_slot = (cur_slot + delta).rem_euclid(count) as usize;
+                    picker.category = if next_slot == 0 {
+                        None
+                    } else {
+                        UnicodeCategory::ALL.get(next_slot - 1).copied()
+                    };
+                    picker.selected = 0;
+                    picker.scroll_y = 0.0;
+                }
+                iced::widget::operation::scroll_to(
+                    Id::new(UNICODE_PICKER_SCROLL_ID),
+                    scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
+                )
+            }
             UnicodePickerAction::ScrollY(y_px) => {
                 if let Some(picker) = self.overlay.as_unicode_picker_mut() {
                     let quantized = quantize_scroll_y(y_px as f32);

@@ -34,12 +34,23 @@ pub enum ShortcutDispatch {
     PassThrough,
 }
 
+/// Exclusive inline-overlay keyboard shortcut mode active in `GlobalShortcutLayer`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum InlineOverlayShortcutMode {
+    #[default]
+    None,
+    SelectionLink,
+    ConfirmConvertMetadata,
+    UnicodePicker {
+        query_empty: bool,
+    },
+}
+
 /// Root Iced widget that synchronously intercepts global keyboard shortcuts before any focused
 /// child widget (including `text_input`, `DocumentWidget`, and open dropdown overlays) sees them.
 pub(super) struct GlobalShortcutLayer<'a, Theme, Renderer> {
     ctx: ShortcutContext,
-    selection_link_open: bool,
-    confirm_convert_metadata_open: bool,
+    inline_mode: InlineOverlayShortcutMode,
     content: Element<'a, Message, Theme, Renderer>,
 }
 
@@ -50,19 +61,13 @@ impl<'a, Theme, Renderer> GlobalShortcutLayer<'a, Theme, Renderer> {
     ) -> Self {
         Self {
             ctx,
-            selection_link_open: false,
-            confirm_convert_metadata_open: false,
+            inline_mode: InlineOverlayShortcutMode::None,
             content: content.into(),
         }
     }
 
-    pub(super) fn with_selection_link_open(mut self, open: bool) -> Self {
-        self.selection_link_open = open;
-        self
-    }
-
-    pub(super) fn with_confirm_convert_metadata_open(mut self, open: bool) -> Self {
-        self.confirm_convert_metadata_open = open;
+    pub(super) fn with_inline_mode(mut self, mode: InlineOverlayShortcutMode) -> Self {
+        self.inline_mode = mode;
         self
     }
 }
@@ -143,12 +148,7 @@ where
             }
             ShortcutDispatch::PassThrough => {}
         }
-        if intercept_inline_overlay_key(
-            self.confirm_convert_metadata_open,
-            self.selection_link_open,
-            event,
-            shell,
-        ) {
+        if intercept_inline_overlay_key(self.inline_mode, event, shell) {
             return;
         }
         self.content.as_widget_mut().update(
@@ -198,8 +198,7 @@ where
             .map(|content| {
                 overlay::Element::new(Box::new(GlobalShortcutOverlay {
                     ctx: self.ctx,
-                    selection_link_open: self.selection_link_open,
-                    confirm_convert_metadata_open: self.confirm_convert_metadata_open,
+                    inline_mode: self.inline_mode,
                     content,
                 }))
             })
@@ -219,8 +218,7 @@ where
 
 struct GlobalShortcutOverlay<'a, Theme, Renderer> {
     ctx: ShortcutContext,
-    selection_link_open: bool,
-    confirm_convert_metadata_open: bool,
+    inline_mode: InlineOverlayShortcutMode,
     content: overlay::Element<'a, Message, Theme, Renderer>,
 }
 
@@ -255,9 +253,11 @@ where
         clipboard: &mut dyn Clipboard,
         shell: &mut Shell<'_, Message>,
     ) {
-        // Give an active dropdown/menu overlay first crack at Escape so pressing Escape
-        // closes only the open dropdown without dismissing a parent modal (Settings, etc.).
-        if is_escape_event(event) {
+        // Give an active widget overlay (such as PopoverDropdownOverlay) first crack at
+        // unmodified overlay-local keys (Escape, arrows, Enter, Space, Tab, Backspace, Delete)
+        // so navigation inside grouped BlockMenu/InsertPicker dropdowns never gets hijacked or
+        // dismissed by palette/BlockMenu shortcuts, while modified global chords still preempt.
+        if is_overlay_local_key(event) {
             self.content
                 .as_overlay_mut()
                 .update(event, layout, cursor, renderer, clipboard, shell);
@@ -290,12 +290,7 @@ where
             // Let `Observe` fall through so `GlobalShortcutLayer::update` emits it once.
             ShortcutDispatch::Observe(_) | ShortcutDispatch::PassThrough => {}
         }
-        if intercept_inline_overlay_key(
-            self.confirm_convert_metadata_open,
-            self.selection_link_open,
-            event,
-            shell,
-        ) {
+        if intercept_inline_overlay_key(self.inline_mode, event, shell) {
             return;
         }
         self.content
@@ -336,8 +331,7 @@ where
             .map(|content| {
                 overlay::Element::new(Box::new(GlobalShortcutOverlay {
                     ctx: self.ctx,
-                    selection_link_open: self.selection_link_open,
-                    confirm_convert_metadata_open: self.confirm_convert_metadata_open,
+                    inline_mode: self.inline_mode,
                     content,
                 }))
             })
@@ -434,24 +428,127 @@ fn classify_key_press(press: &KeyPressView<'_>, ctx: ShortcutContext) -> Shortcu
 }
 
 fn intercept_inline_overlay_key(
-    confirm_convert_metadata_open: bool,
-    selection_link_open: bool,
+    mode: InlineOverlayShortcutMode,
     event: &Event,
     shell: &mut Shell<'_, Message>,
 ) -> bool {
-    if confirm_convert_metadata_open
-        && let Some(msg) = map_confirm_convert_metadata_key(event)
-    {
+    let msg = match mode {
+        InlineOverlayShortcutMode::None => None,
+        InlineOverlayShortcutMode::ConfirmConvertMetadata => {
+            map_confirm_convert_metadata_key(event)
+        }
+        InlineOverlayShortcutMode::SelectionLink => is_plain_enter_event(event)
+            .then_some(Message::SelectionFormat(SelectionFormatAction::ApplyLink)),
+        InlineOverlayShortcutMode::UnicodePicker { query_empty } => {
+            map_unicode_picker_inline_key(query_empty, event)
+        }
+    };
+    if let Some(msg) = msg {
         shell.publish(msg);
         shell.capture_event();
         return true;
     }
-    if selection_link_open && is_plain_enter_event(event) {
-        shell.publish(Message::SelectionFormat(SelectionFormatAction::ApplyLink));
-        shell.capture_event();
+    false
+}
+
+fn map_unicode_picker_inline_key(query_empty: bool, ev: &Event) -> Option<Message> {
+    let Event::Keyboard(keyboard::Event::KeyPressed {
+        key,
+        modified_key,
+        physical_key,
+        modifiers,
+        text,
+        ..
+    }) = ev
+    else {
+        return None;
+    };
+    let press = KeyPressView {
+        key,
+        modified_key,
+        physical_key: *physical_key,
+        modifiers: *modifiers,
+        text: text.as_deref(),
+        repeat: false,
+    };
+    // Tab / Shift+Tab cycles category filters cleanly without leaving the search box.
+    if !modifiers.control()
+        && !modifiers.alt()
+        && !modifiers.logo()
+        && matches!(key, keyboard::Key::Named(keyboard::key::Named::Tab))
+    {
+        let delta = if modifiers.shift() { -1 } else { 1 };
+        return Some(Message::UnicodePicker(
+            crate::unicode_picker::UnicodePickerAction::CycleCategory(delta),
+        ));
+    }
+    // Horizontal grid stepping: plain Left/Right when search query is empty, or Alt+Left/Right
+    // / Ctrl+B/Ctrl+F at any time so all 8 grid columns are reachable by keyboard.
+    let plain_nav = query_empty
+        && !modifiers.control()
+        && !modifiers.alt()
+        && !modifiers.logo()
+        && !modifiers.shift();
+    let alt_nav = modifiers.alt()
+        && !modifiers.control()
+        && !modifiers.logo()
+        && !modifiers.shift();
+    if plain_nav || alt_nav {
+        match key {
+            keyboard::Key::Named(keyboard::key::Named::ArrowLeft) => {
+                return Some(Message::UnicodePicker(
+                    crate::unicode_picker::UnicodePickerAction::Step { dx: -1, dy: 0 },
+                ));
+            }
+            keyboard::Key::Named(keyboard::key::Named::ArrowRight) => {
+                return Some(Message::UnicodePicker(
+                    crate::unicode_picker::UnicodePickerAction::Step { dx: 1, dy: 0 },
+                ));
+            }
+            _ => {}
+        }
+    }
+    if modifiers.control() && !modifiers.alt() && !modifiers.logo() && !modifiers.shift() {
+        if matches_ascii_letter(&press, 'b', keyboard::key::Code::KeyB) {
+            return Some(Message::UnicodePicker(
+                crate::unicode_picker::UnicodePickerAction::Step { dx: -1, dy: 0 },
+            ));
+        }
+        if matches_ascii_letter(&press, 'f', keyboard::key::Code::KeyF) {
+            return Some(Message::UnicodePicker(
+                crate::unicode_picker::UnicodePickerAction::Step { dx: 1, dy: 0 },
+            ));
+        }
+    }
+    None
+}
+
+fn is_overlay_local_key(ev: &Event) -> bool {
+    if is_escape_event(ev) {
         return true;
     }
-    false
+    let Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) = ev else {
+        return false;
+    };
+    if modifiers.control() || modifiers.alt() || modifiers.logo() {
+        return false;
+    }
+    matches!(
+        key,
+        keyboard::Key::Named(
+            keyboard::key::Named::ArrowUp
+                | keyboard::key::Named::ArrowDown
+                | keyboard::key::Named::ArrowLeft
+                | keyboard::key::Named::ArrowRight
+                | keyboard::key::Named::Home
+                | keyboard::key::Named::End
+                | keyboard::key::Named::Enter
+                | keyboard::key::Named::Space
+                | keyboard::key::Named::Tab
+                | keyboard::key::Named::Backspace
+                | keyboard::key::Named::Delete
+        )
+    )
 }
 
 fn map_confirm_convert_metadata_key(ev: &Event) -> Option<Message> {

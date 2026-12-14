@@ -3,7 +3,7 @@
 use super::inspector_view::{LEFT_SIDEBAR_WIDTH, RIGHT_SIDEBAR_WIDTH};
 use super::integrations_ops::{IntegrationsAction, TITLEBAR_PUBLISH_ID};
 use super::motion_ops::TITLEBAR_WORKBENCH_ID;
-use super::widgets::{GlobalShortcutLayer, truncate};
+use super::widgets::{GlobalShortcutLayer, InlineOverlayShortcutMode, truncate};
 use super::{FileMenuSubmenu, FolioApp, Message};
 use crate::doc_widget::UnclampedPin;
 use crate::motion::lerp_rgba;
@@ -113,9 +113,20 @@ impl FolioApp {
             },
         ];
 
+        let inline_mode = if self.overlay.is_confirm_convert_to_metadata() {
+            InlineOverlayShortcutMode::ConfirmConvertMetadata
+        } else if self.overlay.is_selection_link_editor() {
+            InlineOverlayShortcutMode::SelectionLink
+        } else if let Some(picker) = self.overlay.as_unicode_picker() {
+            InlineOverlayShortcutMode::UnicodePicker {
+                query_empty: picker.query.is_empty(),
+            }
+        } else {
+            InlineOverlayShortcutMode::None
+        };
+
         GlobalShortcutLayer::new(self.shortcut_context(), layers)
-            .with_selection_link_open(self.overlay.is_selection_link_editor())
-            .with_confirm_convert_metadata_open(self.overlay.is_confirm_convert_to_metadata())
+            .with_inline_mode(inline_mode)
             .into()
     }
 

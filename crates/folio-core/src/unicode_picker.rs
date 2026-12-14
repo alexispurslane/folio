@@ -72,24 +72,32 @@ pub fn format_codepoint_label(glyph: &str) -> String {
     }
 }
 
-/// Parses an explicit Unicode hex scalar query (`U+2014`, `u+1f525`, `0x2014`, or 4..=6 hex digits).
-///
-/// Rejects control characters and invalid surrogate codepoints.
-pub fn parse_hex_codepoint(query: &str) -> Option<char> {
-    let trimmed = query.trim();
-    let hex = if let Some(rest) = trimmed
+fn strip_explicit_hex_prefix(trimmed: &str) -> Option<&str> {
+    trimmed
         .strip_prefix("U+")
         .or_else(|| trimmed.strip_prefix("u+"))
         .or_else(|| trimmed.strip_prefix("0x"))
         .or_else(|| trimmed.strip_prefix("0X"))
-    {
+}
+
+/// Parses an explicit Unicode hex scalar query (`U+2014`, `u+1f525`, `0x2014`, or 4..=6 bare hex
+/// characters containing at least one ASCII digit `0..=9` so all-letter words like `face` or `cafe`
+/// never hijack search results).
+///
+/// Rejects control characters and invalid surrogate codepoints.
+pub fn parse_hex_codepoint(query: &str) -> Option<char> {
+    let trimmed = query.trim();
+    let hex = if let Some(rest) = strip_explicit_hex_prefix(trimmed) {
         rest
-    } else if (4..=6).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+    } else if (4..=6).contains(&trimmed.len())
+        && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        && trimmed.bytes().any(|b| b.is_ascii_digit())
+    {
         trimmed
     } else {
         return None;
     };
-    if hex.len() > 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if hex.is_empty() || hex.len() > 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let cp = u32::from_str_radix(hex, 16).ok()?;
@@ -112,16 +120,20 @@ pub fn rank_unicode_entries(
     if let Some(ch) = parse_hex_codepoint(trimmed) {
         let glyph = ch.to_string();
         let known = UNICODE_CATALOG.iter().find(|e| e.glyph == glyph);
-        out.push(UnicodeMatch {
-            glyph,
-            name: known.map_or_else(
-                || format!("Unicode U+{:04X}", ch as u32),
-                |e| e.name.to_owned(),
-            ),
-            codepoint_label: format!("U+{:04X}", ch as u32),
-            category: known.map_or(UnicodeCategory::Symbols, |e| e.category),
-            score: u32::MAX,
-        });
+        let entry_cat = known.map_or(UnicodeCategory::Symbols, |e| e.category);
+        let explicit_prefix = strip_explicit_hex_prefix(trimmed).is_some();
+        if explicit_prefix || category.is_none_or(|c| entry_cat == c) {
+            out.push(UnicodeMatch {
+                glyph,
+                name: known.map_or_else(
+                    || format!("Unicode U+{:04X}", ch as u32),
+                    |e| e.name.to_owned(),
+                ),
+                codepoint_label: format!("U+{:04X}", ch as u32),
+                category: entry_cat,
+                score: u32::MAX,
+            });
+        }
     }
 
     if trimmed.is_empty() {

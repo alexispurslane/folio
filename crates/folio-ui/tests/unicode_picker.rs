@@ -159,3 +159,145 @@ fn unicode_picker_inserts_at_caret_and_escape_cancels_cleanly() {
     let _ = app.update(Message::UnicodePicker(UnicodePickerAction::Submit));
     assert_eq!(app.inspect_ui_state().active_doc_blocks[0].1, "λ");
 }
+
+#[test]
+fn regression_unicode_picker_keyboard_reaches_all_columns_and_cycles_categories() {
+    use folio_core::UnicodeCategory;
+    use iced::{Event, Size};
+    use iced_test::Simulator;
+
+    let key_press = |key: keyboard::Key, code: keyboard::key::Code, mods: keyboard::Modifiers| {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Code(code),
+            location: keyboard::Location::Standard,
+            modifiers: mods,
+            text: None,
+            repeat: false,
+        })
+    };
+
+    let dir = tempdir().expect("tempdir");
+    let doc_path = dir.path().join("unicode_nav.md");
+    fs::write(&doc_path, "Start ").expect("write md");
+    let (mut app, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: FontLibrary::load_default(),
+        spell_dict: Arc::new(SpellDictionary::empty()),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![doc_path],
+        settings_path: Some(dir.path().join("settings.json")),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+
+    let _ = app.update(Message::UnicodePicker(UnicodePickerAction::Open));
+    let send_key = |app: &mut FolioApp, ev: Event| {
+        let msgs: Vec<Message> = {
+            let mut sim = Simulator::with_size(
+                iced::Settings::default(),
+                Size::new(1280.0, 800.0),
+                app.view(),
+            );
+            let _ = sim.simulate([ev]);
+            sim.into_messages().collect()
+        };
+        for m in msgs {
+            let _ = app.update(m);
+        }
+    };
+
+    let initial_all_count = app.active_unicode_picker_snapshot().expect("open").2;
+
+    // Plain ArrowRight / ArrowLeft with empty query step across grid columns 0 -> 1 -> 2 -> 1.
+    send_key(
+        &mut app,
+        key_press(
+            keyboard::Key::Named(keyboard::key::Named::ArrowRight),
+            keyboard::key::Code::ArrowRight,
+            keyboard::Modifiers::empty(),
+        ),
+    );
+    assert_eq!(
+        app.active_unicode_picker_snapshot().expect("open").1,
+        1,
+        "ArrowRight with empty query must step into column 1"
+    );
+    send_key(
+        &mut app,
+        key_press(
+            keyboard::Key::Named(keyboard::key::Named::ArrowRight),
+            keyboard::key::Code::ArrowRight,
+            keyboard::Modifiers::empty(),
+        ),
+    );
+    assert_eq!(app.active_unicode_picker_snapshot().expect("open").1, 2);
+    send_key(
+        &mut app,
+        key_press(
+            keyboard::Key::Named(keyboard::key::Named::ArrowLeft),
+            keyboard::key::Code::ArrowLeft,
+            keyboard::Modifiers::empty(),
+        ),
+    );
+    assert_eq!(app.active_unicode_picker_snapshot().expect("open").1, 1);
+
+    // Tab twice cycles All -> Emoji -> Typography (distinct count < 160), and Shift+Tab twice
+    // returns cleanly to All.
+    let expected_typo_count = folio_core::rank_unicode_entries(
+        "",
+        Some(UnicodeCategory::Typography),
+        folio_core::UNICODE_PICKER_MAX_RESULTS,
+    )
+    .len();
+    assert_ne!(initial_all_count, expected_typo_count);
+    for _ in 0..2 {
+        send_key(
+            &mut app,
+            key_press(
+                keyboard::Key::Named(keyboard::key::Named::Tab),
+                keyboard::key::Code::Tab,
+                keyboard::Modifiers::empty(),
+            ),
+        );
+    }
+    assert_eq!(
+        app.active_unicode_picker_snapshot().expect("open").2,
+        expected_typo_count,
+        "two Tab presses must advance category filter from All -> Emoji -> Typography"
+    );
+    for _ in 0..2 {
+        send_key(
+            &mut app,
+            key_press(
+                keyboard::Key::Named(keyboard::key::Named::Tab),
+                keyboard::key::Code::Tab,
+                keyboard::Modifiers::SHIFT,
+            ),
+        );
+    }
+    assert_eq!(
+        app.active_unicode_picker_snapshot().expect("open").2,
+        initial_all_count,
+        "two Shift+Tab presses must cycle category filter back to All"
+    );
+
+    // With a non-empty filter query, Alt+Right / Alt+Left still step horizontally across columns.
+    let _ = app.update(Message::UnicodePicker(UnicodePickerAction::QueryChanged(
+        "arrow".to_owned(),
+    )));
+    send_key(
+        &mut app,
+        key_press(
+            keyboard::Key::Named(keyboard::key::Named::ArrowRight),
+            keyboard::key::Code::ArrowRight,
+            keyboard::Modifiers::ALT,
+        ),
+    );
+    assert_eq!(
+        app.active_unicode_picker_snapshot().expect("open").1,
+        1,
+        "Alt+ArrowRight must step horizontally even while search query is non-empty"
+    );
+}

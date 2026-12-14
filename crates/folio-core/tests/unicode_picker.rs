@@ -76,6 +76,46 @@ fn unicode_picker_parses_hex_codepoints_and_deduplicates_catalog_hits() {
     assert_eq!(direct_heart.first().map(|m| m.glyph.as_str()), Some("\u{2764}"));
 }
 
+#[test]
+fn regression_hex_parser_never_hijacks_english_words_and_bare_hex_respects_category() {
+    for word in ["face", "cafe", "fade", "feed", "bead", "deaf", "dead", "FACE"] {
+        assert_eq!(
+            parse_hex_codepoint(word),
+            None,
+            "all-letter English word '{word}' must not be parsed as a bare hex codepoint"
+        );
+    }
+    // Explicit prefixes still accept all-letter hex scalars.
+    assert_eq!(parse_hex_codepoint("U+FACE"), Some('\u{FACE}'));
+    assert_eq!(parse_hex_codepoint("0xCAFE"), Some('\u{CAFE}'));
+    // Bare hex with at least one ASCII digit still parses.
+    assert_eq!(parse_hex_codepoint("2014"), Some('\u{2014}'));
+    assert_eq!(parse_hex_codepoint("1f525"), Some('\u{1f525}'));
+
+    let face_emoji = rank_unicode_entries("face", Some(UnicodeCategory::Emoji), 40);
+    assert!(!face_emoji.is_empty());
+    assert!(
+        face_emoji
+            .iter()
+            .all(|m| m.glyph != "\u{FACE}" && m.category == UnicodeCategory::Emoji),
+        "typing 'face' in Emoji tab must never return U+FACE or non-Emoji items: {:?}",
+        face_emoji.first()
+    );
+
+    // Bare hex respects active category filter; explicit U+ prefix overrides it.
+    let bare_dash_in_emoji = rank_unicode_entries("2014", Some(UnicodeCategory::Emoji), 40);
+    assert!(
+        bare_dash_in_emoji.iter().all(|m| m.glyph != "\u{2014}"),
+        "bare hex '2014' (Typography) must not leak into Emoji category"
+    );
+    let explicit_dash_in_emoji = rank_unicode_entries("U+2014", Some(UnicodeCategory::Emoji), 40);
+    assert_eq!(
+        explicit_dash_in_emoji.first().map(|m| m.glyph.as_str()),
+        Some("\u{2014}"),
+        "explicit 'U+2014' prefix must still resolve across category tabs"
+    );
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 

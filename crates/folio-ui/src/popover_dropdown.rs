@@ -635,6 +635,14 @@ where
                 self.close(shell);
                 true
             }
+            keyboard::Key::Named(
+                keyboard::key::Named::Backspace | keyboard::key::Named::Delete,
+            ) => {
+                // Absorb destructive editing keys while a dropdown menu is open so parent
+                // popups (such as an empty BlockMenu) cannot delete manuscript blocks behind it.
+                shell.capture_event();
+                true
+            }
             _ => false,
         }
     }

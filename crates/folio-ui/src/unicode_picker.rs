@@ -21,6 +21,7 @@ pub enum UnicodePickerAction {
     Close,
     QueryChanged(String),
     SelectCategory(Option<UnicodeCategory>),
+    CycleCategory(isize),
     Step { dx: isize, dy: isize },
     ScrollY(u32),
     Submit,
