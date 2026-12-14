@@ -123,6 +123,7 @@ pub(crate) struct PublishDialogState {
     pub(crate) title: String,
     pub(crate) description: String,
     pub(crate) checked_uris: HashSet<String>,
+    pub(crate) pre_existing_uris: HashSet<String>,
     pub(crate) in_flight: bool,
     pub(crate) status_message: Option<String>,
     pub(crate) is_error: bool,
@@ -1046,6 +1047,7 @@ impl FolioApp {
             title: common.title,
             description: common.description.unwrap_or_default(),
             checked_uris,
+            pre_existing_uris: HashSet::new(),
             in_flight: false,
             status_message: None,
             is_error: false,
@@ -1107,6 +1109,7 @@ impl FolioApp {
         self.atproto_ui.publish_seq = self.atproto_ui.publish_seq.saturating_add(1);
         let seq = self.atproto_ui.publish_seq;
         if let Some(d) = self.overlay.as_publish_mut() {
+            d.pre_existing_uris = existing_links.keys().cloned().collect();
             d.in_flight = true;
             d.results.clear();
             d.status_message = Some("Publishing…".into());

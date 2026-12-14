@@ -4519,6 +4519,28 @@ mod mock_pds_e2e {
         )
     }
 
+    fn assert_publish_row_status_label(
+        app: &FolioApp,
+        expected: &str,
+        forbidden: Option<&str>,
+    ) {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(
+            sim.find(expected).is_ok(),
+            "publish modal must display `{expected}` status"
+        );
+        if let Some(bad) = forbidden {
+            assert!(
+                sim.find(bad).is_err(),
+                "publish modal must not display `{bad}` status"
+            );
+        }
+    }
+
     async fn run_publish_update_relaunch_and_disconnect(
         app: &mut FolioApp,
         state: &Arc<Mutex<MockPdsState>>,
@@ -4555,6 +4577,8 @@ mod mock_pds_e2e {
             app.settings.integrations.default_publish_publications,
             vec![pub_leaflet.to_owned(), pub_custom.to_owned()]
         );
+        // First publish must show "Published" (not "Updated") on the newly published row.
+        assert_publish_row_status_label(app, "Published", Some("Updated"));
 
         // Second publish unchecks pub 1 and updates existing record via putRecord with same rkey/path.
         state.lock().expect("lock").fail_custom_pub = false;
@@ -4565,6 +4589,7 @@ mod mock_pds_e2e {
             },
         ));
         app.drive_publish_submit_async().await;
+        assert_publish_row_status_label(app, "Updated", None);
         {
             let guard = state.lock().expect("lock");
             assert_eq!(guard.created_records.len(), 1);

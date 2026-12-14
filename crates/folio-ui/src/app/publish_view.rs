@@ -226,9 +226,10 @@ impl FolioApp {
         .width(Length::Fill);
 
         if let Some(res) = result {
+            let was_existing = state.pre_existing_uris.contains(&pub_rec.at_uri);
             let (msg_text, col) = match &res.outcome {
                 Ok(_) => (
-                    if is_update {
+                    if was_existing {
                         "Updated".to_owned()
                     } else {
                         "Published".to_owned()

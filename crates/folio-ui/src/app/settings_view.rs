@@ -805,7 +805,7 @@ impl FolioApp {
         let atproto_row = self.view_settings_atproto_row(p);
 
         kit::topic_section(
-            "Integrations",
+            "Connected services",
             kit::grouped_card(vec![local_row, fx_sync_row, atproto_row], p),
             p,
         )
@@ -880,11 +880,11 @@ impl FolioApp {
                     toggle,
                     text(acct).size(11.0).color(kit::rgba(p.muted_ink)),
                 ]
-                .spacing(3),
-                space::horizontal(),
+                .spacing(3)
+                .width(Length::Fill),
                 actions,
             ]
-            .spacing(10)
+            .spacing(12)
             .align_y(Alignment::Center)
             .into();
         }
@@ -910,7 +910,7 @@ impl FolioApp {
                 .align_y(Alignment::Center),
                 row![
                     kit::secondary_button("Copy Sign-In URL", Message::CopyFirefoxAuthUrl, p),
-                    kit::secondary_button("Cancel", Message::CancelFirefoxSyncSignIn, p),
+                    kit::subtle_button("Cancel", Message::CancelFirefoxSyncSignIn, p),
                 ]
                 .spacing(6),
             ]
@@ -925,8 +925,8 @@ impl FolioApp {
                     .size(11.0)
                     .color(kit::rgba(p.muted_ink)),
             ]
-            .spacing(3),
-            space::horizontal(),
+            .spacing(3)
+            .width(Length::Fill),
             kit::with_id(
                 SETTINGS_FIREFOX_SIGNIN_ID,
                 kit::icon_label_button(
@@ -937,7 +937,7 @@ impl FolioApp {
                 ),
             ),
         ]
-        .spacing(10)
+        .spacing(12)
         .align_y(Alignment::Center)
         .into()
     }
@@ -965,8 +965,8 @@ impl FolioApp {
                     toggle,
                     text(subtitle).size(11.0).color(kit::rgba(p.muted_ink)),
                 ]
-                .spacing(3),
-                space::horizontal(),
+                .spacing(3)
+                .width(Length::Fill),
                 kit::with_id(
                     SETTINGS_ATPROTO_DISCONNECT_ID,
                     kit::subtle_button(
@@ -976,7 +976,7 @@ impl FolioApp {
                     ),
                 ),
             ]
-            .spacing(10)
+            .spacing(12)
             .align_y(Alignment::Center)
             .into();
         }
@@ -991,8 +991,8 @@ impl FolioApp {
                         .size(11.0)
                         .color(kit::rgba(p.muted_ink)),
                 ]
-                .spacing(3),
-                space::horizontal(),
+                .spacing(3)
+                .width(Length::Fill),
                 kit::with_id(
                     SETTINGS_ATPROTO_SIGNIN_ID,
                     kit::icon_label_button(
@@ -1003,7 +1003,7 @@ impl FolioApp {
                     ),
                 ),
             ]
-            .spacing(10)
+            .spacing(12)
             .align_y(Alignment::Center)
             .into();
         }
