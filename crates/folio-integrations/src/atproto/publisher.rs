@@ -264,7 +264,6 @@ fn verify_raster_format(fmt: image::ImageFormat, bytes: &[u8]) -> Option<(&'stat
         image::ImageFormat::Gif => parse_gif_dims(bytes).map(|dims| ("image/gif", dims)),
         image::ImageFormat::Bmp => parse_bmp_dims(bytes).map(|dims| ("image/bmp", dims)),
         image::ImageFormat::Tiff => parse_tiff_valid(bytes).map(|dims| ("image/tiff", dims)),
-        image::ImageFormat::Avif => parse_avif_valid(bytes).map(|dims| ("image/avif", dims)),
         _ => None,
     }
 }

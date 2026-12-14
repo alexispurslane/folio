@@ -3,6 +3,10 @@
 //! URL noise filtering, permanent append-only SQLite archive, manual Forget URL/domain
 //! controls, bookmark/frecency/cited ranking boosts, and 100,000-URL search latency.
 
+use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use aws_lc_rs::agreement::{self, ECDH_P256, EphemeralPrivateKey, UnparsedPublicKey};
+use aws_lc_rs::digest::{self, SHA256};
+use aws_lc_rs::rand::SystemRandom;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
 use folio_cite::{
@@ -13,8 +17,10 @@ use folio_cite::{
 use folio_integrations::firefox_sync::{
     FirefoxSyncCredentials, HawkCredentials, KeyBundle, PendingFxAuth, SyncEndpoints,
     build_hawk_header, decrypt_keys_jwe, encrypt_keys_jwe_for_test, exchange_code_for_credentials,
-    parse_oauth_redirect_input, sync_cloud_collections,
+    parse_oauth_redirect_input, revoke_refresh_token, sync_cloud_collections,
 };
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -437,8 +443,9 @@ struct MockSyncContext {
     jwe: String,
     server_base: String,
     crypto_keys_payload: String,
-    bm_bso_payload: String,
-    hist_bso_payload: String,
+    bm_bsos_json: String,
+    hist_bsos_json: String,
+    destroy_calls: Arc<AtomicUsize>,
 }
 
 fn handle_mock_sync_request(
@@ -476,6 +483,12 @@ fn handle_mock_sync_request(
                 .contains(&format!("x-keyid: {}", ctx.kid)),
             "Token Server request missing X-KeyID header:\n{req_str}"
         );
+        assert!(
+            req_str
+                .to_ascii_lowercase()
+                .contains("authorization: bearer tok-refreshed"),
+            "Token Server request must present refreshed FxA Bearer token:\n{req_str}"
+        );
         return (
             "200 OK",
             "",
@@ -501,6 +514,10 @@ fn handle_mock_sync_request(
             serde_json::json!({ "id": "keys", "payload": ctx.crypto_keys_payload }).to_string(),
         );
     }
+    if path == "/v1/destroy" {
+        ctx.destroy_calls.fetch_add(1, Ordering::SeqCst);
+        return ("200 OK", "", "{}".into());
+    }
     if path.starts_with("/1.5/99/storage/bookmarks") {
         assert!(
             req_str
@@ -509,8 +526,8 @@ fn handle_mock_sync_request(
         );
         return (
             "200 OK",
-            "X-Weave-Timestamp: 1700000200.25\r\n",
-            serde_json::json!([{ "id": "b1", "payload": ctx.bm_bso_payload }]).to_string(),
+            "X-Weave-Timestamp: 1700000200.25\r\nX-Weave-Next-Offset:   \r\n",
+            ctx.bm_bsos_json.clone(),
         );
     }
     if path.starts_with("/1.5/99/storage/history") {
@@ -522,10 +539,114 @@ fn handle_mock_sync_request(
         return (
             "200 OK",
             "X-Weave-Timestamp: 1700000300.75\r\n",
-            serde_json::json!([{ "id": "h1", "payload": ctx.hist_bso_payload }]).to_string(),
+            ctx.hist_bsos_json.clone(),
         );
     }
     ("404 Not Found", "", "{}".into())
+}
+
+fn build_mock_sync_bso_fixtures(bulk: &KeyBundle) -> (String, String) {
+    let enc = |val: serde_json::Value| bulk.encrypt_bso_payload(val.to_string().as_bytes()).unwrap();
+    let hist_bsos_json = serde_json::json!([
+        {
+            "id": "h1",
+            "payload": enc(serde_json::json!({
+                "id": "h1",
+                "histUri": "https://press.stripe.com/the-making-of-prince-of-persia",
+                "title": "The Making of Prince of Persia",
+                "visits": [{ "date": 1_700_000_000_000_000i64, "type": 1 }]
+            }))
+        },
+        {
+            "id": "h2",
+            "payload": enc(serde_json::json!({
+                "id": "h2",
+                "deleted": true,
+                "histUri": "https://deleted.example.org/gone",
+                "title": "Deleted",
+                "visits": [{ "date": 1_700_000_000_000_000i64, "type": 1 }]
+            }))
+        },
+        {
+            "id": "h3",
+            "payload": enc(serde_json::json!({ "id": "h3", "histUri": "", "title": "Empty" }))
+        },
+    ])
+    .to_string();
+
+    let bm_bsos_json = serde_json::json!([
+        {
+            "id": "b1",
+            "payload": enc(serde_json::json!({
+                "id": "b1",
+                "type": "bookmark",
+                "bmkUri": "https://tug.org/pracjourn/",
+                "title": "The PracTeX Journal",
+                "parentName": "Typography",
+                "tags": ["tex"],
+                "dateAdded": 1_700_000_000_000i64
+            }))
+        },
+        {
+            "id": "b2",
+            "payload": enc(serde_json::json!({
+                "id": "b2",
+                "type": "bookmark",
+                "bmkUri": "http://example.org/sec-ts",
+                "title": "Seconds Timestamp",
+                "parentName": "Bookmarks Menu",
+                "tags": [],
+                "dateAdded": 1_700_000_000i64
+            }))
+        },
+        {
+            "id": "b3",
+            "payload": enc(serde_json::json!({
+                "id": "b3",
+                "type": "bookmark",
+                "bmkUri": "https://example.org/boundary-ts",
+                "title": "Boundary Timestamp",
+                "parentName": "",
+                "tags": [],
+                "dateAdded": 1_000_000_000_000i64
+            }))
+        },
+        {
+            "id": "b4",
+            "payload": enc(serde_json::json!({
+                "id": "b4",
+                "deleted": true,
+                "type": "bookmark",
+                "bmkUri": "https://example.org/deleted",
+                "title": "Deleted"
+            }))
+        },
+        {
+            "id": "b5",
+            "payload": enc(serde_json::json!({
+                "id": "b5",
+                "type": "folder",
+                "bmkUri": "https://example.org/folder",
+                "title": "Folder"
+            }))
+        },
+        {
+            "id": "b6",
+            "payload": enc(serde_json::json!({ "id": "b6", "type": "bookmark", "bmkUri": "", "title": "Empty" }))
+        },
+        {
+            "id": "b7",
+            "payload": enc(serde_json::json!({
+                "id": "b7",
+                "type": "bookmark",
+                "bmkUri": "javascript:alert(1)",
+                "title": "Bad Scheme"
+            }))
+        },
+    ])
+    .to_string();
+
+    (bm_bsos_json, hist_bsos_json)
 }
 
 #[tokio::test]
@@ -555,34 +676,7 @@ async fn end_to_end_mock_firefox_sync_15_protocol_auth_tokenserver_hawk_and_bso_
         )
         .unwrap();
 
-    let hist_bso_payload = bulk
-        .encrypt_bso_payload(
-            serde_json::json!({
-                "id": "h1",
-                "histUri": "https://press.stripe.com/the-making-of-prince-of-persia",
-                "title": "The Making of Prince of Persia",
-                "visits": [{ "date": 1700000000000000i64, "type": 1 }]
-            })
-            .to_string()
-            .as_bytes(),
-        )
-        .unwrap();
-
-    let bm_bso_payload = bulk
-        .encrypt_bso_payload(
-            serde_json::json!({
-                "id": "b1",
-                "type": "bookmark",
-                "bmkUri": "https://tug.org/pracjourn/",
-                "title": "The PracTeX Journal",
-                "parentName": "Typography",
-                "tags": ["tex"],
-                "dateAdded": 1700000000000i64
-            })
-            .to_string()
-            .as_bytes(),
-        )
-        .unwrap();
+    let (bm_bsos_json, hist_bsos_json) = build_mock_sync_bso_fixtures(&bulk);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -609,19 +703,25 @@ async fn end_to_end_mock_firefox_sync_15_protocol_auth_tokenserver_hawk_and_bso_
     let jwe = encrypt_keys_jwe_for_test(&keys_jwk, kid, &k_sync_b64).unwrap();
     let expected_state = pending.state.clone();
 
+    let destroy_calls = Arc::new(AtomicUsize::new(0));
     let mock_ctx = MockSyncContext {
         kid: kid.to_owned(),
         jwe,
         server_base: base.clone(),
         crypto_keys_payload,
-        bm_bso_payload,
-        hist_bso_payload,
+        bm_bsos_json,
+        hist_bsos_json,
+        destroy_calls: Arc::clone(&destroy_calls),
     };
     let server = tokio::spawn(async move {
-        for _ in 0..7 {
-            let (mut sock, _) = listener.accept().await.unwrap();
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
             let mut req_buf = vec![0u8; 8192];
-            let n = sock.read(&mut req_buf).await.unwrap();
+            let Ok(n) = sock.read(&mut req_buf).await else {
+                continue;
+            };
             let req_str = String::from_utf8_lossy(&req_buf[..n]);
             let first_line = req_str.lines().next().unwrap_or("");
             let path = first_line.split_whitespace().nth(1).unwrap_or("/");
@@ -632,7 +732,7 @@ async fn end_to_end_mock_firefox_sync_15_protocol_auth_tokenserver_hawk_and_bso_
                 "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
-            sock.write_all(resp.as_bytes()).await.unwrap();
+            let _ = sock.write_all(resp.as_bytes()).await;
         }
     });
 
@@ -647,15 +747,180 @@ async fn end_to_end_mock_firefox_sync_15_protocol_auth_tokenserver_hawk_and_bso_
     let batch = sync_cloud_collections(&client, &mut creds)
         .await
         .expect("sync cloud collections");
-    server.await.unwrap();
-
-    assert_eq!(batch.bookmarks.len(), 1);
+    assert_eq!(batch.bookmarks.len(), 3);
     assert_eq!(batch.bookmarks[0].title, "The PracTeX Journal");
     assert_eq!(batch.bookmarks[0].folder, "Typography");
+    assert_eq!(batch.bookmarks[0].date_added_secs, 1_700_000_000);
+    assert_eq!(batch.bookmarks[1].date_added_secs, 1_700_000_000);
+    assert_eq!(batch.bookmarks[2].date_added_secs, 1_000_000_000_000);
     assert_eq!(batch.history.len(), 1);
     assert_eq!(batch.history[0].title, "The Making of Prince of Persia");
+    assert_eq!(batch.history[0].last_visit_secs, 1_700_000_000);
     assert_eq!(creds.last_bookmarks_modified, Some(1_700_000_200.25));
     assert_eq!(creds.last_history_modified, Some(1_700_000_300.75));
+
+    revoke_refresh_token(&client, &creds)
+        .await
+        .expect("revoke refresh token");
+    assert_eq!(destroy_calls.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[test]
+fn firefox_sync_crypto_kdf_validation_default_path_and_debug_redaction() {
+    // 1. default_path points to .../folio/firefox_sync_account.json
+    let def_path = FirefoxSyncCredentials::default_path().expect("default path");
+    assert_eq!(
+        def_path.file_name().and_then(|s| s.to_str()),
+        Some("firefox_sync_account.json")
+    );
+    assert_eq!(
+        def_path.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()),
+        Some("folio")
+    );
+
+    // 2. Debug redaction outputs struct summaries without leaking raw secrets
+    let pending = PendingFxAuth::begin(SyncEndpoints::default()).expect("begin");
+    let pending_dbg = format!("{pending:?}");
+    assert!(pending_dbg.contains("PendingFxAuth"));
+    assert!(!pending_dbg.contains(&pending.code_verifier));
+
+    let creds = FirefoxSyncCredentials {
+        refresh_token: "super-secret-refresh".into(),
+        kid: "kid-1".into(),
+        k_b64: "super-secret-k-sync".into(),
+        email: Some("a@b.com".into()),
+        endpoints: SyncEndpoints::default(),
+        last_bookmarks_modified: None,
+        last_history_modified: None,
+    };
+    let creds_dbg = format!("{creds:?}");
+    assert!(creds_dbg.contains("[REDACTED]"));
+    assert!(!creds_dbg.contains("super-secret-refresh"));
+    assert!(!creds_dbg.contains("super-secret-k-sync"));
+
+    let key_bundle = KeyBundle {
+        enc_key: [0x11; 32],
+        hmac_key: [0x22; 32],
+    };
+    let kb_dbg = format!("{key_bundle:?}");
+    assert!(kb_dbg.contains("[REDACTED]"));
+
+    let hawk = HawkCredentials {
+        id: "hawk-id",
+        key: "super-secret-hawk-key",
+    };
+    let hawk_dbg = format!("{hawk:?}");
+    assert!(hawk_dbg.contains("[REDACTED]"));
+    assert!(!hawk_dbg.contains("super-secret-hawk-key"));
+
+    // 3. KeyBundle::from_bulk_pair and decrypt_bso_payload validation guards
+    let good_32 = B64_STD.encode([0xAAu8; 32]);
+    let bad_16 = B64_STD.encode([0xBBu8; 16]);
+    assert!(KeyBundle::from_bulk_pair(&bad_16, &good_32).is_err());
+    assert!(KeyBundle::from_bulk_pair(&good_32, &bad_16).is_err());
+    let empty_ct_env = serde_json::json!({
+        "ciphertext": B64_STD.encode([]),
+        "IV": B64_STD.encode([0u8; 16]),
+        "hmac": hex::encode([0u8; 32])
+    })
+    .to_string();
+    assert!(key_bundle.decrypt_bso_payload(&empty_ct_env).is_err());
+    let short_iv_env = serde_json::json!({
+        "ciphertext": B64_STD.encode([1u8; 16]),
+        "IV": B64_STD.encode([0u8; 8]),
+        "hmac": hex::encode([0u8; 32])
+    })
+    .to_string();
+    assert!(key_bundle.decrypt_bso_payload(&short_iv_env).is_err());
+
+    // 4. Independent RFC 7518 §4.6.2 Concat KDF JWE test + header alg/enc rejection
+    let rng = SystemRandom::new();
+    let recipient_priv = EphemeralPrivateKey::generate(&ECDH_P256, &rng).expect("recipient key");
+    let recipient_pub = recipient_priv.compute_public_key().expect("recipient pub");
+
+    let ephem_priv = EphemeralPrivateKey::generate(&ECDH_P256, &rng).expect("ephem key");
+    let ephem_pub = ephem_priv.compute_public_key().expect("ephem pub");
+    let ephem_bytes = ephem_pub.as_ref();
+    let header_json = serde_json::json!({
+        "alg": "ECDH-ES",
+        "enc": "A256GCM",
+        "epk": {
+            "kty": "EC",
+            "crv": "P-256",
+            "x": B64_URL.encode(&ephem_bytes[1..33]),
+            "y": B64_URL.encode(&ephem_bytes[33..65]),
+        }
+    });
+    let protected_b64 = B64_URL.encode(header_json.to_string().as_bytes());
+    let cek: [u8; 32] = agreement::agree_ephemeral(
+        ephem_priv,
+        UnparsedPublicKey::new(&ECDH_P256, recipient_pub.as_ref()),
+        (),
+        |z| {
+            let mut ctx = digest::Context::new(&SHA256);
+            ctx.update(&1u32.to_be_bytes());
+            ctx.update(z);
+            ctx.update(&7u32.to_be_bytes());
+            ctx.update(b"A256GCM");
+            ctx.update(&0u32.to_be_bytes());
+            ctx.update(&0u32.to_be_bytes());
+            ctx.update(&256u32.to_be_bytes());
+            let mut out = [0u8; 32];
+            out.copy_from_slice(ctx.finish().as_ref());
+            Ok(out)
+        },
+    )
+    .expect("independent concat kdf");
+    let iv = [0x5Au8; 12];
+    let mut pt = serde_json::json!({
+        "https://identity.mozilla.com/apps/oldsync": {
+            "kid": "rfc7518-kid",
+            "k": B64_URL.encode([0x33u8; 64]),
+        }
+    })
+    .to_string()
+    .into_bytes();
+    let sealing = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &cek).expect("cek"));
+    let tag = sealing
+        .seal_in_place_separate_tag(
+            Nonce::assume_unique_for_key(iv),
+            Aad::from(protected_b64.as_bytes()),
+            &mut pt,
+        )
+        .expect("seal");
+    let jwe = format!(
+        "{protected_b64}..{}.{}.{}",
+        B64_URL.encode(iv),
+        B64_URL.encode(&pt),
+        B64_URL.encode(tag.as_ref()),
+    );
+    let scoped = decrypt_keys_jwe(&jwe, recipient_priv).expect("decrypt independent JWE");
+    assert_eq!(scoped.kid, "rfc7518-kid");
+    let scoped_dbg = format!("{scoped:?}");
+    assert!(scoped_dbg.contains("[REDACTED]"));
+    assert!(!scoped_dbg.contains(&scoped.k_b64));
+
+    // Reject wrong alg or wrong enc individually
+    for (alg, enc) in [("RSA-OAEP", "A256GCM"), ("ECDH-ES", "A128GCM")] {
+        let bad_priv = EphemeralPrivateKey::generate(&ECDH_P256, &rng).expect("key");
+        let bad_hdr = B64_URL.encode(
+            serde_json::json!({
+                "alg": alg,
+                "enc": enc,
+                "epk": {
+                    "kty": "EC",
+                    "crv": "P-256",
+                    "x": B64_URL.encode(&ephem_bytes[1..33]),
+                    "y": B64_URL.encode(&ephem_bytes[33..65]),
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let bad_jwe = format!("{bad_hdr}..AAAA.BBBB.CCCC");
+        assert!(decrypt_keys_jwe(&bad_jwe, bad_priv).is_err());
+    }
 }
 
 #[test]

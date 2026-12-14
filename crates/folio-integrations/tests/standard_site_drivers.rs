@@ -2102,6 +2102,10 @@ async fn bdd_scanner_path_votes_pagination_guards_greengale_and_icon_sizing() {
     assert_eq!(looped.len(), 2);
 
     // 3. GreenGale preference false/null vs rkey match, name fallbacks, and icon sizing bounds
+    assert_scanner_greengale_name_fallbacks_and_icon_sizing().await;
+}
+
+async fn assert_scanner_greengale_name_fallbacks_and_icon_sizing() {
     let tmp = tempfile::tempdir().expect("tempdir");
     write_test_png(&tmp.path().join("wide.png"), 128, 32);
     write_test_png(&tmp.path().join("tall.png"), 32, 128);
@@ -2143,6 +2147,14 @@ async fn bdd_scanner_path_votes_pagination_guards_greengale_and_icon_sizing() {
             "icon": { "ref": { "$link": "bafyempty" }, "size": 10 }
         }),
     );
+    let pub_undeclared_huge_icon = make_record(
+        "at://did:plc:alice/site.standard.publication/3huge00000001",
+        json!({
+            "name": "Huge Undeclared Icon",
+            "url": "https://huge.example.org",
+            "icon": { "ref": { "$link": "bafyhugenoheader" } }
+        }),
+    );
     let gg_by_rkey = make_record(
         "at://did:plc:alice/app.greengale.publication/3sharedrkey01",
         json!({ "$type": "app.greengale.publication", "url": "https://different.example.org" }),
@@ -2154,7 +2166,13 @@ async fn bdd_scanner_path_votes_pagination_guards_greengale_and_icon_sizing() {
     rpc.add_page(
         "site.standard.publication",
         None,
-        vec![pub_gg_false, pub_gg_null, pub_gg_rkey, pub_untitled],
+        vec![
+            pub_gg_false,
+            pub_gg_null,
+            pub_gg_rkey,
+            pub_untitled,
+            pub_undeclared_huge_icon,
+        ],
         None,
     );
     rpc.add_page(
@@ -2163,10 +2181,15 @@ async fn bdd_scanner_path_votes_pagination_guards_greengale_and_icon_sizing() {
         vec![gg_by_rkey, gg_empty_rkey],
         None,
     );
+    let mut exact_max_png = small_png.clone();
+    exact_max_png.resize(MAX_ICON_BYTES, 0);
+    let mut over_max_png = small_png.clone();
+    over_max_png.resize(MAX_ICON_BYTES + 1, 0);
     rpc.blobs.insert("bafywide".to_owned(), Ok(wide_png));
     rpc.blobs.insert("bafytall".to_owned(), Ok(tall_png));
-    rpc.blobs.insert("bafysmall".to_owned(), Ok(small_png));
+    rpc.blobs.insert("bafysmall".to_owned(), Ok(exact_max_png));
     rpc.blobs.insert("bafyempty".to_owned(), Ok(Vec::new()));
+    rpc.blobs.insert("bafyhugenoheader".to_owned(), Ok(over_max_png));
 
     let pubs = scan_publications(&mut rpc).await.expect("scan succeeds");
     let by_name: BTreeMap<&str, &ScannedPublication> =
@@ -2200,6 +2223,12 @@ async fn bdd_scanner_path_votes_pagination_guards_greengale_and_icon_sizing() {
     let untitled_pub = by_name["Untitled Publication"];
     assert_eq!(untitled_pub.detected_format, PublicationFormat::Markpub);
     assert_eq!(untitled_pub.icon_bytes, None);
+
+    let huge_pub = by_name["Huge Undeclared Icon"];
+    assert_eq!(
+        huge_pub.icon_bytes, None,
+        "blob exceeding MAX_ICON_BYTES without declared size must be rejected"
+    );
 }
 
 #[test]
@@ -2225,7 +2254,7 @@ fn bdd_drivers_facets_headings_code_lists_blockquotes_alt_and_markdown_rewriting
         description: None,
         tags: Vec::new(),
         slug: "driver-edge-coverage".to_owned(),
-        markdown: "Escaped \\![e](with-alt.png) and `![c](with-alt.png)`\n![Has alt](with-alt.png)\n![ ](no-alt.png)".to_owned(),
+        markdown: "Escaped \\![e](with-alt.png) and `![c](with-alt.png)` and `` `![d](with-alt.png)` `` and `unclosed\n![Has alt](with-alt.png) ![Remote](https://cdn.example.com/r.png) ![Empty]()\n![ ](no-alt.png)".to_owned(),
         text_content: "Driver Edge Coverage".to_owned(),
         doc_dir: Some(tmp.path().to_path_buf()),
         blocks: vec![
@@ -2371,8 +2400,12 @@ fn assert_pckt_greengale_and_markpub_edge_cases(doc: &CommonPublishDoc, blobs: &
     assert_eq!(gg_blobs[0]["alt"], "Alt description");
     assert!(gg_blobs[1].get("alt").is_none());
     let gg_md = gg["content"].as_str().expect("gg markdown");
+    assert!(!gg_md.starts_with('\n'), "rewritten markdown must not gain a leading newline");
     assert!(gg_md.contains("Escaped \\![e](with-alt.png)"));
     assert!(gg_md.contains("`![c](with-alt.png)`"));
+    assert!(gg_md.contains("`` `![d](with-alt.png)` ``"));
+    assert!(gg_md.contains("![Remote](https://cdn.example.com/r.png)"));
+    assert!(gg_md.contains("![Empty]()"));
     assert!(gg_md.contains("\n![Has alt](https://pds.example.test/xrpc/com.atproto.sync.getBlob?did=did:plc:alice&cid=bafywithalt)"));
     assert!(gg_md.contains("\n![ ](https://pds.example.test/xrpc/com.atproto.sync.getBlob?did=did:plc:alice&cid=bafynoalt)"));
 
@@ -2461,7 +2494,25 @@ async fn bdd_publisher_image_limits_and_all_format_validators() {
     let svg_self = "<svg width=\"16\" height=\"16\"/>";
     std::fs::write(tmp.path().join("self.svg"), svg_self).expect("svg self");
 
-    let valid_md = "![L](exact_limit.bmp)\n\n![G](g87.gif)\n\n![B](os2.bmp)\n\n![T](be.tiff)\n\n![A](seq.avif)\n\n![S1](prolog.svg)\n\n![S2](vb.svg)\n\n![S3](self.svg)";
+    let svg_single_quote = "<svg width='60.5px' height='40px'></svg>";
+    std::fs::write(tmp.path().join("sq.svg"), svg_single_quote).expect("svg sq");
+
+    let svg_bare = "<svg></svg>";
+    std::fs::write(tmp.path().join("bare.svg"), svg_bare).expect("svg bare");
+
+    let svg_zero_attr_fallback = "<svg width=\"0\" height=\"80\" viewBox=\"0 0 0 100\"></svg>";
+    std::fs::write(tmp.path().join("zero_attr.svg"), svg_zero_attr_fallback).expect("svg zero");
+
+    let avif_exact_12: &[u8] = b"\x00\x00\x00\x0cftypavif";
+    std::fs::write(tmp.path().join("min12.avif"), avif_exact_12).expect("avif 12");
+
+    let mut gif_exact_14 = b"GIF89a".to_vec();
+    gif_exact_14.extend_from_slice(&14u16.to_le_bytes());
+    gif_exact_14.extend_from_slice(&15u16.to_le_bytes());
+    gif_exact_14.extend_from_slice(&[0u8; 4]);
+    std::fs::write(tmp.path().join("min14.gif"), &gif_exact_14).expect("gif 14");
+
+    let valid_md = "![L](exact_limit.bmp)\n\n![G](g87.gif)\n\n![B](os2.bmp)\n\n![T](be.tiff)\n\n![A](seq.avif)\n\n![S1](prolog.svg)\n\n![S2](vb.svg)\n\n![S3](self.svg)\n\n![S4](sq.svg)\n\n![S5](bare.svg)\n\n![S6](zero_attr.svg)\n\n![A2](min12.avif)\n\n![G2](min14.gif)";
     let buf_valid = DocumentBuffer::from_markdown(valid_md);
     let doc_valid = extract_common_publish_doc(&buf_valid.snapshot(), Some(tmp.path()), "Valid All");
     let leaflet_pub = make_pub(
@@ -2504,7 +2555,18 @@ async fn bdd_publisher_image_limits_and_all_format_validators() {
             (120, 80),
             (240, 160),
             (16, 16),
+            (61, 40),
+            (1, 1),
+            (1, 1),
+            (1, 1),
+            (14, 15),
         ]
+    );
+    // Generated TID must encode a real post-2020 Unix timestamp (first base32 char >= '3').
+    let tid = generate_tid();
+    assert!(
+        tid.as_bytes()[0] >= b'3',
+        "TID `{tid}` must encode current Unix timestamp"
     );
 
     // 4. Reject invalid/boundary image files across every validator
@@ -2547,6 +2609,21 @@ async fn assert_invalid_image_validators_reject(
             b[0..2].copy_from_slice(b"BM");
             b[14..18].copy_from_slice(&40u32.to_le_bytes());
             b[18..22].copy_from_slice(&10i32.to_le_bytes());
+            b
+        }),
+        ("bmp40_zero_w.bmp", {
+            let mut b = vec![0u8; 26];
+            b[0..2].copy_from_slice(b"BM");
+            b[14..18].copy_from_slice(&40u32.to_le_bytes());
+            b[22..26].copy_from_slice(&10i32.to_le_bytes());
+            b
+        }),
+        ("bmp52_valid_or_not.bmp", {
+            let mut b = vec![0u8; 26];
+            b[0..2].copy_from_slice(b"BM");
+            b[14..18].copy_from_slice(&40u32.to_le_bytes());
+            b[18..22].copy_from_slice(&(-5i32).to_le_bytes());
+            b[22..26].copy_from_slice(&10i32.to_le_bytes());
             b
         }),
         ("tiff_short.tiff", vec![b'I', b'I', 0x2a, 0x00, 8, 0, 0]),
