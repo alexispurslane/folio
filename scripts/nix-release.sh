@@ -9,9 +9,10 @@
 #                                       and post per-target GitHub commit statuses (nix / <sys>).
 #   check-linux [ref]                   Same as check for x86_64-linux and aarch64-linux only.
 #   check-macos [ref]                   Same as check for aarch64-darwin only.
-#   release <vX.Y.Z> [--notes-file F]   Tag HEAD with <tag>, push main + <tag>, build all 3 targets
-#                                       in parallel via Nix, post commit statuses, and create/update
-#                                       the GitHub Release with all 3 artifacts + SHA256SUMS.txt.
+#   release <vX.Y.Z> [--notes-file F]   Build and test all 3 targets in parallel via Nix first;
+#                                       only after all targets pass, tag HEAD with <tag>, push
+#                                       main + <tag>, create/update the GitHub Release with all
+#                                       3 artifacts + SHA256SUMS.txt, and post commit statuses.
 #   release-tag <vX.Y.Z> [--notes-file F]
 #                                       Build all 3 targets for an already-existing git tag <tag>,
 #                                       post commit statuses, and create/update the GitHub Release.
@@ -355,13 +356,24 @@ cmd_release() {
     die "Cargo.toml workspace version (${cargo_ver}) does not match tag ${TAG}; bump Cargo.toml first"
   fi
 
-  local head_sha
+  local head_sha tag_exists=0
   head_sha="$(git rev-parse HEAD)"
 
   if git rev-parse --verify "refs/tags/${TAG}" >/dev/null 2>&1; then
     local tag_sha
     tag_sha="$(git rev-parse "${TAG}^{commit}")"
     [ "$tag_sha" = "$head_sha" ] || die "tag ${TAG} already exists on ${tag_sha:0:7}, not HEAD (${head_sha:0:7})"
+    tag_exists=1
+  fi
+
+  local workdir
+  workdir="$(mktemp -d)"
+  # shellcheck disable=SC2064
+  trap "rm -rf -- '${workdir}'" EXIT
+
+  build_systems_parallel "git+file://${PWD}?rev=${head_sha}" "$head_sha" 0 "$workdir" "${TARGET_SYSTEMS[@]}"
+
+  if [ "$tag_exists" -eq 1 ]; then
     say "reusing existing tag ${TAG} on ${head_sha:0:7}"
   else
     say "creating annotated tag ${TAG} on ${head_sha:0:7}"
@@ -372,12 +384,6 @@ cmd_release() {
   git push origin HEAD
   git push origin "$TAG"
 
-  local workdir
-  workdir="$(mktemp -d)"
-  # shellcheck disable=SC2064
-  trap "rm -rf -- '${workdir}'" EXIT
-
-  build_systems_parallel "git+file://${PWD}?rev=${head_sha}" "$head_sha" 1 "$workdir" "${TARGET_SYSTEMS[@]}"
   publish_artifacts_to_release "$TAG" "$head_sha" "$NOTES_FILE" "$workdir" "${TARGET_SYSTEMS[@]}"
 }
 

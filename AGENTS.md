@@ -137,7 +137,7 @@ Run full Nix package tests and release artifact builds in parallel across all th
 nix run .#check                         # builds x86_64-linux, aarch64-linux, aarch64-darwin in parallel and posts commit statuses
 nix run .#check-linux                   # builds x86_64-linux and aarch64-linux only and posts commit statuses
 nix run .#check-macos                   # builds aarch64-darwin only and posts commit status
-nix run .#release -- v0.2.0             # tags HEAD, pushes, builds all 3 platforms in parallel, posts statuses, publishes GitHub Release + SHA256SUMS.txt
+nix run .#release -- v0.2.0             # builds and tests all 3 platforms in parallel first, then tags HEAD, pushes, publishes GitHub Release + SHA256SUMS.txt, and posts statuses
 nix run .#release-tag -- v0.2.0         # builds and publishes all 3 platforms for an existing tag (supports --notes-file)
 ```
 
