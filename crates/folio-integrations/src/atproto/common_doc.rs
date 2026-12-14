@@ -445,7 +445,9 @@ fn resolve_tags(meta: Option<&DocumentMetadata>) -> Vec<String> {
     tags
 }
 
-fn slugify_ascii(title: &str) -> String {
+/// Converts a document title into a URL-safe ASCII slug capped at `MAX_SLUG_LEN` bytes.
+#[must_use]
+pub fn slugify_ascii(title: &str) -> String {
     let mut slug = String::new();
     let mut pending_dash = false;
 

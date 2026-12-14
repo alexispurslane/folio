@@ -9,7 +9,7 @@ use folio_integrations::atproto::{
     AtprotoAccountSession, AtprotoAuthOutcome, AtprotoClient, AtprotoClientConfig,
     AtprotoCredentials, PublishRequest, PublicationFormat, PublicationPublishResult,
     ScannedPublication, complete_atproto_oauth, create_legacy_session, extract_common_publish_doc,
-    publish_to_publications, scan_publications, start_atproto_oauth,
+    publish_to_publications, scan_publications, slugify_ascii, start_atproto_oauth,
 };
 use folio_integrations::firefox_sync::FirefoxSyncCredentials;
 use iced::Task;
@@ -337,29 +337,6 @@ pub fn resolve_initial_checked_publications(
         live
     } else {
         intersection
-    }
-}
-
-fn slugify_publish_title(title: &str) -> String {
-    let mut out = String::new();
-    let mut prev_dash = false;
-    for ch in title.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            prev_dash = false;
-        } else if !prev_dash && !out.is_empty() {
-            out.push('-');
-            prev_dash = true;
-        }
-        if out.len() >= 80 {
-            break;
-        }
-    }
-    let trimmed = out.trim_matches('-').to_owned();
-    if trimmed.is_empty() {
-        "untitled".to_owned()
-    } else {
-        trimmed
     }
 }
 
@@ -1100,7 +1077,7 @@ impl FolioApp {
         let trimmed_title = title_edit.trim();
         if !trimmed_title.is_empty() && trimmed_title != common.title {
             common.title = trimmed_title.to_owned();
-            common.slug = slugify_publish_title(trimmed_title);
+            common.slug = slugify_ascii(trimmed_title);
         }
         let trimmed_desc = desc_edit.trim();
         common.description = (!trimmed_desc.is_empty()).then(|| trimmed_desc.to_owned());

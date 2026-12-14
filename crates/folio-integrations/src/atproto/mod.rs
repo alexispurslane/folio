@@ -16,7 +16,7 @@ pub use auth::{
     start_atproto_oauth,
 };
 pub use client::AtprotoClient;
-pub use common_doc::extract_common_publish_doc;
+pub use common_doc::{extract_common_publish_doc, slugify_ascii};
 pub use drivers::{
     GreenGaleDocumentBuildArgs, StandardContentTarget, StandardDocumentBuildArgs,
     build_greengale_document_record, build_standard_document_record, encode_content_for_format,

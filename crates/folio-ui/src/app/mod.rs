@@ -65,7 +65,7 @@ pub use integrations_ops::{
     SETTINGS_ATPROTO_DISCONNECT_ID, SETTINGS_ATPROTO_SIGNIN_ID, SETTINGS_FIREFOX_DISCONNECT_ID,
     SETTINGS_FIREFOX_SIGNIN_ID, SETTINGS_FIREFOX_SYNC_CHECKBOX_ID,
     SETTINGS_LOCAL_FIREFOX_CHECKBOX_ID, SETTINGS_NAV_INTEGRATIONS_ID, TITLEBAR_PUBLISH_ID,
-    resolve_atproto_account_path, resolve_atproto_client_config,
+    resolve_atproto_account_path, resolve_atproto_client_config, resolve_firefox_sync_path,
     resolve_initial_checked_publications,
 };
 pub use margin_comments::{

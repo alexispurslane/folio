@@ -4541,6 +4541,47 @@ mod mock_pds_e2e {
         }
     }
 
+    fn assert_format_override_targets_single_publication(
+        app: &mut FolioApp,
+        account_path: &Path,
+        pub_leaflet: &str,
+        pub_custom: &str,
+    ) {
+        let _ = app.update(Message::Integrations(
+            IntegrationsAction::SetPublicationFormatOverride {
+                uri: pub_custom.to_owned(),
+                format: folio_integrations::atproto::PublicationFormat::Offprint,
+            },
+        ));
+        let sess_after_fmt = app.atproto_session().expect("session after override");
+        let leaflet_pub = sess_after_fmt
+            .publications
+            .iter()
+            .find(|p| p.at_uri == pub_leaflet)
+            .expect("leaflet pub");
+        let custom_pub = sess_after_fmt
+            .publications
+            .iter()
+            .find(|p| p.at_uri == pub_custom)
+            .expect("custom pub");
+        assert_eq!(leaflet_pub.format_override, None);
+        assert_eq!(
+            custom_pub.format_override,
+            Some(folio_integrations::atproto::PublicationFormat::Offprint)
+        );
+        let persisted_override = AtprotoAccountSession::load(account_path)
+            .expect("load session")
+            .expect("present")
+            .publications
+            .into_iter()
+            .find(|p| p.at_uri == pub_custom)
+            .and_then(|p| p.format_override);
+        assert_eq!(
+            persisted_override,
+            Some(folio_integrations::atproto::PublicationFormat::Offprint)
+        );
+    }
+
     async fn run_publish_update_relaunch_and_disconnect(
         app: &mut FolioApp,
         state: &Arc<Mutex<MockPdsState>>,
@@ -4555,6 +4596,13 @@ mod mock_pds_e2e {
         let dlg = app.publish_dialog_snapshot().expect("publish dialog open");
         assert_eq!(dlg.title, "First Essay");
         assert_eq!(dlg.checked_uris.len(), 2);
+
+        // Overriding format on pub_custom must update only pub_custom and persist to atproto_account.json.
+        assert_format_override_targets_single_publication(app, account_path, pub_leaflet, pub_custom);
+        // Editing the title updates both the published title and its generated slug.
+        let _ = app.update(Message::Integrations(
+            IntegrationsAction::PublishTitleChanged("  Custom  Essay Title!  ".into()),
+        ));
 
         // First publish triggers ExpiredToken -> refreshSession -> pub 0 succeeds, pub 1 fails 500.
         app.drive_publish_submit_async().await;

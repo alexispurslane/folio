@@ -1234,6 +1234,50 @@ mod integration_settings_pbt {
         }
     }
 
+    #[test]
+    fn integration_paths_isolate_temp_settings_and_fall_back_to_defaults() {
+        use folio_integrations::atproto::{AtprotoAccountSession, AtprotoClientConfig};
+        use folio_integrations::firefox_sync::FirefoxSyncCredentials;
+        use folio_ui::app::{
+            resolve_atproto_account_path, resolve_atproto_client_config, resolve_firefox_sync_path,
+        };
+
+        let dir = tempdir().expect("tempdir");
+        let isolated = dir.path().join("settings.json");
+
+        assert_eq!(
+            resolve_firefox_sync_path(Some(&isolated)),
+            Some(dir.path().join("firefox_sync.json"))
+        );
+        assert_eq!(
+            resolve_firefox_sync_path(None),
+            FirefoxSyncCredentials::default_path()
+        );
+        assert_eq!(
+            resolve_firefox_sync_path(folio_ui::settings::default_settings_path().as_deref()),
+            FirefoxSyncCredentials::default_path()
+        );
+
+        assert_eq!(
+            resolve_atproto_account_path(Some(&isolated)),
+            Some(dir.path().join("atproto_account.json"))
+        );
+        assert_eq!(
+            resolve_atproto_account_path(None),
+            AtprotoAccountSession::default_path()
+        );
+
+        let override_cfg = AtprotoClientConfig {
+            plc_directory_url: "http://127.0.0.1:41234".into(),
+            public_api_url: "http://127.0.0.1:41235".into(),
+            ..AtprotoClientConfig::default()
+        };
+        assert_eq!(
+            resolve_atproto_client_config(Some(&override_cfg)),
+            override_cfg
+        );
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(48))]
 
