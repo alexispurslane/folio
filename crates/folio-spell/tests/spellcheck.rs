@@ -1662,3 +1662,327 @@ fn superseded_incremental_spell_patch_never_double_shifts_doc_issues() {
         );
     }
 }
+
+#[test]
+fn manually_hyphenated_words_check_each_component_independently_with_exact_spans_and_suggestions() {
+    let dict = SpellDictionary::from_entries([
+        ("well", 1),
+        ("known", 1),
+        ("self", 1),
+        ("aware", 1),
+        ("powered", 1),
+        ("based", 1),
+        ("shirt", 1),
+        ("axis", 1),
+        ("gram", 1),
+        ("native", 1),
+        ("century", 1),
+        ("ontology", 2),
+        ("transcendental", 2),
+        ("theology", 2),
+        ("reductive", 2),
+        ("that", 1),
+        ("sorry", 1),
+        ("specific", 1),
+    ]);
+    let mut authors = HashSet::new();
+    authors.insert("merleau-ponty".to_owned());
+    let empty_set = HashSet::new();
+    let ctx = CheckContext {
+        personal: &empty_set,
+        session_ignore: &empty_set,
+        cited_authors: &authors,
+    };
+
+    // Valid manually hyphenated compounds (plain words, acronyms, single letters, CamelCase,
+    // digits, productive prefixes, Unicode/non-breaking hyphens, cited authors, stutters)
+    // must all pass with zero spelling errors.
+    let clean = BlockData::text(
+        "well-known self-aware AI-powered HTTP-based non-ASCII T-shirt x-axis n-gram \
+         macOS-native TypeScript-based 20th-century quasi-transcendental onto-theology \
+         non-reductive well\u{2010}known Merleau-Ponty th-that s-s-sorry",
+    );
+    let (clean_spans, _) = check_block_spelling(&clean, &dict, &ctx);
+    assert!(
+        clean_spans.is_empty(),
+        "expected zero errors for valid manually hyphenated words, got {clean_spans:?}"
+    );
+
+    // When one component in a manually hyphenated word is misspelled or unknown, ONLY that
+    // component must be flagged with its exact byte range and individual suggestions.
+    let raw = "well-knwon meta-ontolgy T-shrit 20th-centry Folio-specific well\u{2011}knwon";
+    let block = BlockData::text(raw);
+    let (spans, minimap) = check_block_spelling(&block, &dict, &ctx);
+    let words: Vec<&str> = spans.iter().map(|s| s.word.as_str()).collect();
+    assert_eq!(
+        words,
+        vec!["knwon", "ontolgy", "shrit", "centry", "Folio", "knwon"],
+        "expected only offending hyphen components to be flagged, got {spans:?}"
+    );
+    for sp in &spans {
+        assert_eq!(&raw[sp.raw_range.clone()], sp.word);
+        assert!(
+            !sp.word.contains('-') && !sp.word.contains('\u{2011}'),
+            "flagged span must not include manual hyphen: {sp:?}"
+        );
+    }
+    let mini_errors: Vec<usize> = minimap
+        .iter()
+        .filter(|m| m.is_error)
+        .map(|m| usize::from(m.error_idx))
+        .collect();
+    assert_eq!(mini_errors, vec![0, 1, 2, 3, 4, 5]);
+
+    assert_eq!(
+        dict.suggest(&spans[0].word, 3, &ctx)
+            .first()
+            .map(String::as_str),
+        Some("known")
+    );
+    assert_eq!(
+        dict.suggest(&spans[1].word, 3, &ctx)
+            .first()
+            .map(String::as_str),
+        Some("ontology")
+    );
+    assert_eq!(
+        dict.suggest(&spans[2].word, 3, &ctx)
+            .first()
+            .map(String::as_str),
+        Some("shirt")
+    );
+    assert_eq!(
+        dict.suggest(&spans[3].word, 3, &ctx)
+            .first()
+            .map(String::as_str),
+        Some("century")
+    );
+
+    // Inline active-word lookup at the end of a manually hyphenated word must target the trailing
+    // component so ghost completion and autocorrect work without wiping the prefix.
+    let active_block = BlockData::text("well-knwon");
+    let (prev, cur) = word_ending_at(&active_block, "well-knwon".len()).expect("active word");
+    assert_eq!(prev.as_deref(), Some("well"));
+    assert_eq!(cur.text, "knwon");
+    assert_eq!(cur.raw_range, 5..10);
+
+    // SpellWorker (`check_block_spans_only`) must match `check_block_spelling` identically.
+    let dict_arc = Arc::new(dict);
+    let cache = Arc::new(SharedSpellCache::new());
+    let worker = SpellWorker::spawn(dict_arc, Arc::clone(&cache));
+    let doc = DocumentBuffer::from_blocks(vec![clean, block]);
+    worker.submit(SpellJob {
+        snapshot: doc.snapshot(),
+        viewport_blocks: 0..2,
+        dict_epoch: 1,
+        personal: Arc::new(HashSet::new()),
+        session_ignore: Arc::new(HashSet::new()),
+        cited_authors: Arc::new(authors),
+        enabled: true,
+    });
+    wait_for_worker_settle(&worker, "hyphenated worker check must settle");
+    let worker_words: Vec<(usize, String)> = cache
+        .doc_issues()
+        .iter()
+        .map(|i| (i.block, i.word.clone()))
+        .collect();
+    assert_eq!(
+        worker_words,
+        vec![
+            (1, "knwon".to_owned()),
+            (1, "ontolgy".to_owned()),
+            (1, "shrit".to_owned()),
+            (1, "centry".to_owned()),
+            (1, "Folio".to_owned()),
+            (1, "knwon".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn soft_hyphenated_words_spellcheck_as_one_word_not_split_fragments() {
+    let dict = SpellDictionary::from_entries([("phenomenology", 2), ("extraordinary", 1)]);
+    let empty = CheckContext::empty();
+
+    let clean = BlockData::text("phe\u{00AD}nom\u{00AD}e\u{00AD}nol\u{00AD}o\u{00AD}gy extra\u{00AD}or\u{00AD}di\u{00AD}nary");
+    let (clean_spans, _) = check_block_spelling(&clean, &dict, &empty);
+    assert!(
+        clean_spans.is_empty(),
+        "soft hyphens must not split valid words into fragments: {clean_spans:?}"
+    );
+    assert!(dict.check_word("phe\u{00AD}nom\u{00AD}e\u{00AD}nol\u{00AD}o\u{00AD}gy", &empty));
+
+    let raw = "phe\u{00AD}nom\u{00AD}e\u{00AD}nol\u{00AD}gy";
+    let typo_block = BlockData::text(raw);
+    let (typo_spans, _) = check_block_spelling(&typo_block, &dict, &empty);
+    assert_eq!(typo_spans.len(), 1, "expected one full-word span, got {typo_spans:?}");
+    assert_eq!(typo_spans[0].raw_range, 0..raw.len());
+    assert_eq!(
+        dict.suggest(&typo_spans[0].word, 3, &empty)
+            .first()
+            .map(String::as_str),
+        Some("phenomenology")
+    );
+}
+
+#[derive(Debug, Clone)]
+enum HyphenPart {
+    Valid(&'static str),
+    Typo(&'static str),
+    Acronym(&'static str),
+    SingleLetter(&'static str),
+    CamelCase(&'static str),
+    DigitToken(&'static str),
+    Prefix(&'static str),
+}
+
+impl HyphenPart {
+    fn text(&self) -> &'static str {
+        match *self {
+            Self::Valid(s)
+            | Self::Typo(s)
+            | Self::Acronym(s)
+            | Self::SingleLetter(s)
+            | Self::CamelCase(s)
+            | Self::DigitToken(s)
+            | Self::Prefix(s) => s,
+        }
+    }
+}
+
+fn hyphen_part_strategy() -> impl proptest::strategy::Strategy<Value = HyphenPart> {
+    use proptest::prelude::*;
+    prop_oneof![
+        prop::sample::select(
+            &["well", "known", "self", "aware", "powered", "native", "century"][..]
+        )
+        .prop_map(HyphenPart::Valid),
+        prop::sample::select(&["knwon", "ontolgy", "shrit", "centry", "blarg"][..])
+            .prop_map(HyphenPart::Typo),
+        prop::sample::select(&["AI", "HTTP", "OLED", "WGSL"][..]).prop_map(HyphenPart::Acronym),
+        prop::sample::select(&["T", "x", "n", "e"][..]).prop_map(HyphenPart::SingleLetter),
+        prop::sample::select(&["macOS", "TypeScript", "iPhone"][..])
+            .prop_map(HyphenPart::CamelCase),
+        prop::sample::select(&["20th", "3", "v2"][..]).prop_map(HyphenPart::DigitToken),
+        prop::sample::select(&["non", "meta", "quasi", "onto"][..]).prop_map(HyphenPart::Prefix),
+    ]
+}
+
+fn manual_hyphen_strategy() -> impl proptest::strategy::Strategy<Value = &'static str> {
+    proptest::sample::select(&["-", "\u{2010}", "\u{2011}"][..])
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config {
+        cases: 96,
+        failure_persistence: None,
+        ..proptest::test_runner::Config::default()
+    })]
+
+    #[test]
+    fn manually_hyphenated_compounds_flag_only_invalid_components(
+        parts in proptest::collection::vec(hyphen_part_strategy(), 2..=4),
+        joiners in proptest::collection::vec(manual_hyphen_strategy(), 3),
+    ) {
+        let dict = Arc::new(SpellDictionary::from_entries([
+            ("well", 1),
+            ("known", 1),
+            ("self", 1),
+            ("aware", 1),
+            ("powered", 1),
+            ("native", 1),
+            ("century", 1),
+        ]));
+        let empty = CheckContext::empty();
+
+        let mut raw = String::new();
+        let mut expected_errors: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+        let last_idx = parts.len() - 1;
+        for (i, part) in parts.iter().enumerate() {
+            if i > 0 {
+                raw.push_str(joiners[i - 1]);
+            }
+            let start = raw.len();
+            raw.push_str(part.text());
+            let end = raw.len();
+            let should_flag = match part {
+                HyphenPart::Typo(_) => true,
+                HyphenPart::Prefix(_) => i == last_idx,
+                HyphenPart::Valid(_)
+                | HyphenPart::Acronym(_)
+                | HyphenPart::SingleLetter(_)
+                | HyphenPart::CamelCase(_)
+                | HyphenPart::DigitToken(_) => false,
+            };
+            if should_flag {
+                expected_errors.push((start..end, part.text().to_owned()));
+            }
+        }
+
+        let block = BlockData::text(&raw);
+        let (spans, minimap) = check_block_spelling(&block, &dict, &empty);
+        let actual: Vec<(std::ops::Range<usize>, String)> = spans
+            .iter()
+            .map(|s| (s.raw_range.clone(), s.word.clone()))
+            .collect();
+        proptest::prop_assert_eq!(&actual, &expected_errors, "raw = {:?}", raw);
+
+        // Minimap error indices must correspond 1-to-1 with emitted spans.
+        let mini_err_indices: Vec<usize> = minimap
+            .iter()
+            .filter(|m| m.is_error)
+            .map(|m| usize::from(m.error_idx))
+            .collect();
+        let expected_indices: Vec<usize> = (0..spans.len()).collect();
+        proptest::prop_assert_eq!(mini_err_indices, expected_indices);
+
+        // SpellWorker (`check_block_spans_only`) must match `check_block_spelling` identically.
+        let cache = Arc::new(SharedSpellCache::new());
+        let worker = SpellWorker::spawn(Arc::clone(&dict), Arc::clone(&cache));
+        let doc = DocumentBuffer::from_blocks(vec![block]);
+        worker.submit(SpellJob {
+            snapshot: doc.snapshot(),
+            viewport_blocks: 0..1,
+            dict_epoch: 1,
+            personal: Arc::new(HashSet::new()),
+            session_ignore: Arc::new(HashSet::new()),
+            cited_authors: Arc::new(HashSet::new()),
+            enabled: true,
+        });
+        wait_for_worker_settle(&worker, "proptest hyphenated worker check must settle");
+        let worker_actual: Vec<(std::ops::Range<usize>, String)> = cache
+            .doc_issues()
+            .iter()
+            .map(|i| (i.raw_range.clone(), i.word.clone()))
+            .collect();
+        proptest::prop_assert_eq!(worker_actual, expected_errors);
+    }
+
+    #[test]
+    fn soft_hyphens_inside_valid_words_never_cause_false_positives(
+        word in proptest::sample::select(&["phenomenology", "extraordinary", "transcendental"][..]),
+        mask in 1u16..512u16,
+    ) {
+        let dict = SpellDictionary::from_entries([
+            ("phenomenology", 2),
+            ("extraordinary", 1),
+            ("transcendental", 2),
+        ]);
+        let empty = CheckContext::empty();
+        let chars: Vec<char> = word.chars().collect();
+        let mut with_shy = String::new();
+        for (i, &c) in chars.iter().enumerate() {
+            with_shy.push(c);
+            if i + 1 < chars.len() && ((mask >> (i % 15)) & 1) != 0 {
+                with_shy.push('\u{00AD}');
+            }
+        }
+        let (spans, _) = check_block_spelling(&BlockData::text(&with_shy), &dict, &empty);
+        proptest::prop_assert!(
+            spans.is_empty(),
+            "soft-hyphenated valid word {:?} must produce zero spans, got {:?}",
+            with_shy,
+            spans
+        );
+    }
+}

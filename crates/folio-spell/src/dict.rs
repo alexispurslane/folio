@@ -2,6 +2,7 @@
 
 use fst::{IntoStreamer, Map, MapBuilder, Streamer};
 use levenshtein_automata::LevenshteinAutomatonBuilder;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -151,27 +152,57 @@ impl SpellDictionary {
         if word.is_empty() {
             return true;
         }
-        if self.check_exact_or_possessive(word, ctx) {
+        let cleaned = strip_soft_hyphens(word);
+        if cleaned.is_empty() {
+            return true;
+        }
+        let normalized = normalize_manual_hyphens(&cleaned);
+        if self.check_exact_or_possessive(&normalized, ctx) {
             return true;
         }
         // Hyphenated compounds: valid when every non-empty component is valid (or a
         // recognized productive prefix like `quasi-`, `onto-`, `meta-`, `non-`),
         // or when leading parts represent a literary stutter of a valid final word
         // (e.g. `i-it's`, `w-what`, `th-that`, `s-s-sorry`, `I-I'm`).
-        if word.contains('-') {
-            let parts: Vec<&str> = word.split('-').collect();
+        if normalized.contains('-') {
+            let parts: Vec<&str> = normalized.split('-').collect();
             if parts.len() >= 2 && parts.iter().all(|p| !p.is_empty()) {
                 let last_idx = parts.len() - 1;
                 let all_ok = parts.iter().enumerate().all(|(i, part)| {
                     self.check_exact_or_possessive(part, ctx)
                         || (i < last_idx && is_hyphen_prefix(part))
                 });
-                if all_ok || self.check_stuttered_hyphenated(word, &parts, ctx) {
+                if all_ok || self.check_stuttered_hyphenated(&normalized, &parts, ctx) {
                     return true;
                 }
             }
         }
         false
+    }
+
+    /// Returns `true` when `word` is accepted as a single non-hyphenated dictionary word
+    /// (including possessives, personal/ignore lists, cited authors, and soft-hyphen stripping).
+    pub(crate) fn check_exact_or_possessive_word(&self, word: &str, ctx: &CheckContext<'_>) -> bool {
+        if word.is_empty() {
+            return true;
+        }
+        let cleaned = strip_soft_hyphens(word);
+        cleaned.is_empty() || self.check_exact_or_possessive(&cleaned, ctx)
+    }
+
+    /// Returns `true` when a manually hyphenated token is valid as an atomic compound
+    /// (exact dictionary/personal/session/cited-author match such as `Merleau-Ponty`,
+    /// or literary stuttering hyphenation such as `th-that` or `s-s-sorry`).
+    pub(crate) fn check_atomic_hyphenated(&self, word: &str, ctx: &CheckContext<'_>) -> bool {
+        let cleaned = strip_soft_hyphens(word);
+        let normalized = normalize_manual_hyphens(&cleaned);
+        if self.check_exact_or_possessive(&normalized, ctx) {
+            return true;
+        }
+        let parts: Vec<&str> = normalized.split('-').collect();
+        parts.len() >= 2
+            && parts.iter().all(|p| !p.is_empty())
+            && self.check_stuttered_hyphenated(&normalized, &parts, ctx)
     }
 
     fn check_stuttered_hyphenated(
@@ -293,7 +324,11 @@ impl SpellDictionary {
         if max_results == 0 || word.is_empty() {
             return Vec::new();
         }
-        let norm = normalize_apostrophes(word);
+        let cleaned = strip_soft_hyphens(word);
+        if cleaned.is_empty() {
+            return Vec::new();
+        }
+        let norm = normalize_apostrophes(&cleaned);
         let lower = norm.to_lowercase();
         let word_chars: Vec<char> = lower.chars().collect();
         let query = SuggestQuery {
@@ -708,7 +743,31 @@ fn strip_possessive(word: &str) -> Option<&str> {
     None
 }
 
-fn is_hyphen_prefix(part: &str) -> bool {
+/// Returns `true` for manual hyphen characters (`-`, Unicode hyphen `‐`, non-breaking hyphen `‑`).
+pub(crate) fn is_manual_hyphen(c: char) -> bool {
+    matches!(c, '-' | '\u{2010}' | '\u{2011}')
+}
+
+/// Removes invisible Unicode soft hyphens (`U+00AD`) without allocating when none are present.
+pub(crate) fn strip_soft_hyphens(s: &str) -> Cow<'_, str> {
+    if !s.contains('\u{00AD}') {
+        return Cow::Borrowed(s);
+    }
+    Cow::Owned(s.chars().filter(|&c| c != '\u{00AD}').collect())
+}
+
+fn normalize_manual_hyphens(s: &str) -> Cow<'_, str> {
+    if !s.contains(['\u{2010}', '\u{2011}']) {
+        return Cow::Borrowed(s);
+    }
+    Cow::Owned(
+        s.chars()
+            .map(|c| if is_manual_hyphen(c) { '-' } else { c })
+            .collect(),
+    )
+}
+
+pub(crate) fn is_hyphen_prefix(part: &str) -> bool {
     if part.is_ascii() && part.len() <= 16 {
         let mut buf = [0u8; 16];
         for (dst, &b) in buf.iter_mut().zip(part.as_bytes()) {

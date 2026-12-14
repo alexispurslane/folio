@@ -1,6 +1,8 @@
 //! Markdown-aware prose tokenizer producing exact raw-byte `SpellSpan`s and compact `MiniWord`s.
 
-use crate::dict::{CheckContext, SpellDictionary};
+use crate::dict::{
+    CheckContext, SpellDictionary, is_hyphen_prefix, is_manual_hyphen, strip_soft_hyphens,
+};
 use crate::script_lints::{ScriptLintKind, SpellIssueKind};
 use folio_core::{BlockData, InlineKind, parse_inlines};
 use std::ops::Range;
@@ -222,11 +224,9 @@ pub fn check_block_spelling(
     }
     let mut spans = Vec::new();
     let mut mini = Vec::new();
-    let empty_dict = dict.is_empty();
 
-    visit_prose_tokens(&raw, &mut |raw_range, word| {
+    visit_checked_words(&raw, dict, ctx, &mut |raw_range, word, ok| {
         let len = word.chars().count().clamp(1, 24) as u8;
-        let ok = empty_dict || dict.check_word(word, ctx);
         if ok {
             mini.push(MiniWord {
                 len,
@@ -261,8 +261,8 @@ pub(crate) fn check_block_spans_only(
         return Vec::new();
     }
     let mut spans = Vec::new();
-    visit_prose_tokens(&raw, &mut |raw_range, word| {
-        if !dict.check_word(word, ctx) {
+    visit_checked_words(&raw, dict, ctx, &mut |raw_range, word, ok| {
+        if !ok {
             spans.push(SpellSpan::spelling(raw_range, word.to_owned()));
         }
     });
@@ -285,11 +285,93 @@ pub(crate) fn visit_valid_words<F>(
     if raw.is_empty() {
         return;
     }
-    visit_prose_tokens(&raw, &mut |_range, word| {
-        if dict.check_word(word, ctx) {
+    visit_checked_words(&raw, dict, ctx, &mut |_range, word, ok| {
+        if ok {
             on_valid(word);
         }
     });
+}
+
+/// Single-owner spellcheck evaluator over prose tokens: checks unhyphenated words (including
+/// soft-hyphenated words) as one word, and checks manually hyphenated words (`-`, `‐`, `‑`)
+/// component by component unless the full compound is an exact/stutter match.
+fn visit_checked_words<F>(
+    raw: &str,
+    dict: &SpellDictionary,
+    ctx: &CheckContext<'_>,
+    on_word: &mut F,
+) where
+    F: FnMut(Range<usize>, &str, bool),
+{
+    let empty_dict = dict.is_empty();
+    visit_prose_tokens(raw, &mut |raw_range, word| {
+        if !word.chars().any(is_manual_hyphen) {
+            let ok = empty_dict || dict.check_word(word, ctx);
+            on_word(raw_range, word, ok);
+            return;
+        }
+
+        if empty_dict || dict.check_atomic_hyphenated(word, ctx) {
+            on_word(raw_range, word, true);
+            return;
+        }
+
+        visit_hyphen_components(raw, raw_range, &mut |is_last, part_range, part| {
+            let ok = dict.check_exact_or_possessive_word(part, ctx)
+                || (!is_last && is_hyphen_prefix(&strip_soft_hyphens(part)));
+            on_word(part_range, part, ok);
+        });
+    });
+}
+
+fn visit_hyphen_components<F>(raw: &str, token_range: Range<usize>, on_part: &mut F)
+where
+    F: FnMut(bool, Range<usize>, &str),
+{
+    let slice = &raw[token_range.clone()];
+    let mut splits: Vec<Range<usize>> = Vec::new();
+    let mut seg_start = 0usize;
+    for (idx, ch) in slice.char_indices() {
+        if is_manual_hyphen(ch) {
+            splits.push(seg_start..idx);
+            seg_start = idx + ch.len_utf8();
+        }
+    }
+    splits.push(seg_start..slice.len());
+
+    let last_idx = splits.len().saturating_sub(1);
+    for (i, rel) in splits.into_iter().enumerate() {
+        let Some((trimmed_rel, part)) = trim_component(slice, rel) else {
+            continue;
+        };
+        if part.chars().any(|c| c.is_ascii_digit() || c == '_') {
+            continue;
+        }
+        let clean = strip_soft_hyphens(part);
+        if clean.is_empty() || should_skip_word(&clean) {
+            continue;
+        }
+        let abs = (token_range.start + trimmed_rel.start)..(token_range.start + trimmed_rel.end);
+        on_part(i == last_idx, abs, part);
+    }
+}
+
+fn trim_component(slice: &str, rel: Range<usize>) -> Option<(Range<usize>, &str)> {
+    let sub = &slice[rel.clone()];
+    let trim_start = sub
+        .char_indices()
+        .find(|&(_, c)| !matches!(c, '\'' | '\u{2019}' | '\u{00AD}'))
+        .map(|(i, _)| i)?;
+    let trim_end = sub
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| !matches!(c, '\'' | '\u{2019}' | '\u{00AD}'))
+        .map(|(i, c)| i + c.len_utf8())?;
+    if trim_start >= trim_end {
+        return None;
+    }
+    let abs = (rel.start + trim_start)..(rel.start + trim_end);
+    Some((abs.clone(), &slice[abs]))
 }
 
 /// If `raw_offset` lies right at the end of a checkable prose word (with no trailing letters),
@@ -312,18 +394,63 @@ pub fn word_ending_at(
             return;
         }
         if raw_range.end == raw_offset {
-            found = Some((
-                prev.take(),
-                TokenizedWord {
-                    raw_range,
-                    text: word.to_owned(),
-                },
-            ));
+            found = resolve_active_word_ending(&raw, raw_range, word, prev.take());
         } else if raw_range.end < raw_offset {
-            prev = Some(word.to_owned());
+            prev = Some(last_hyphen_component_or_whole(word).to_owned());
         }
     });
     found
+}
+
+fn resolve_active_word_ending(
+    raw: &str,
+    raw_range: Range<usize>,
+    word: &str,
+    prior_word: Option<String>,
+) -> Option<(Option<String>, TokenizedWord)> {
+    let Some((h_idx, h_ch)) = word.char_indices().rev().find(|&(_, c)| is_manual_hyphen(c)) else {
+        return Some((
+            prior_word,
+            TokenizedWord {
+                raw_range,
+                text: word.to_owned(),
+            },
+        ));
+    };
+    let tail_rel_start = h_idx + h_ch.len_utf8();
+    let (trimmed_rel, tail) = trim_component(word, tail_rel_start..word.len())?;
+    if tail.chars().any(|c| c.is_ascii_digit() || c == '_') {
+        return None;
+    }
+    let clean_tail = strip_soft_hyphens(tail);
+    if clean_tail.is_empty() || should_skip_word(&clean_tail) {
+        return None;
+    }
+    let tail_abs = (raw_range.start + trimmed_rel.start)..(raw_range.start + trimmed_rel.end);
+    if tail_abs.end != raw_range.end {
+        return None;
+    }
+    let before = &word[..h_idx];
+    let prev_part = last_hyphen_component_or_whole(before);
+    let prev = if prev_part.is_empty() {
+        prior_word
+    } else {
+        Some(prev_part.to_owned())
+    };
+    Some((
+        prev,
+        TokenizedWord {
+            raw_range: tail_abs.clone(),
+            text: raw[tail_abs].to_owned(),
+        },
+    ))
+}
+
+fn last_hyphen_component_or_whole(word: &str) -> &str {
+    match word.char_indices().rev().find(|&(_, c)| is_manual_hyphen(c)) {
+        Some((idx, ch)) => &word[idx + ch.len_utf8()..],
+        None => word,
+    }
 }
 
 fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
@@ -395,6 +522,7 @@ where
         let start_idx = idx;
         let mut has_digit = false;
         let mut has_underscore = false;
+        let mut has_hyphen = false;
         while idx < bytes.len() {
             let b = bytes[idx];
             if b.is_ascii_alphabetic() {
@@ -409,6 +537,9 @@ where
                 && idx + 1 < bytes.len()
                 && bytes[idx + 1].is_ascii_alphanumeric()
             {
+                if b == b'-' {
+                    has_hyphen = true;
+                }
                 idx += 1;
             } else {
                 break;
@@ -417,17 +548,26 @@ where
 
         let mut lo = start_idx;
         let mut hi = idx;
-        while lo < hi && !bytes[lo].is_ascii_alphabetic() {
+        while lo < hi && matches!(bytes[lo], b'\'' | b'-') {
             lo += 1;
         }
-        while hi > lo && !bytes[hi - 1].is_ascii_alphabetic() {
+        while hi > lo && matches!(bytes[hi - 1], b'\'' | b'-') {
             hi -= 1;
         }
-        if lo >= hi || has_digit || has_underscore {
+        if lo >= hi {
             continue;
         }
-
         let word = &slice[lo..hi];
+        if has_hyphen {
+            if !word.bytes().any(|b| b.is_ascii_alphabetic()) {
+                continue;
+            }
+            on_token((seg_start + lo)..(seg_start + hi), word);
+            continue;
+        }
+        if has_digit || has_underscore {
+            continue;
+        }
         if !should_skip_word(word) {
             on_token((seg_start + lo)..(seg_start + hi), word);
         }
@@ -449,6 +589,7 @@ where
         let start_idx = idx;
         let mut has_digit = false;
         let mut has_underscore = false;
+        let mut has_hyphen = false;
         while idx < chars.len() {
             let c = chars[idx].1;
             if c.is_alphabetic() {
@@ -459,26 +600,29 @@ where
             } else if c == '_' {
                 has_underscore = true;
                 idx += 1;
-            } else if matches!(c, '\'' | '\u{2019}' | '-')
+            } else if (matches!(c, '\'' | '\u{2019}' | '\u{00AD}') || is_manual_hyphen(c))
                 && idx + 1 < chars.len()
                 && chars[idx + 1].1.is_alphanumeric()
             {
+                if is_manual_hyphen(c) {
+                    has_hyphen = true;
+                }
                 idx += 1;
             } else {
                 break;
             }
         }
 
-        // Trim any leading/trailing non-letter joiners.
+        // Trim any leading/trailing joiners while keeping digit-prefixed hyphen components intact.
         let mut lo = start_idx;
         let mut hi = idx;
-        while lo < hi && !chars[lo].1.is_alphabetic() {
+        while lo < hi && is_unicode_word_joiner(chars[lo].1) {
             lo += 1;
         }
-        while hi > lo && !chars[hi - 1].1.is_alphabetic() {
+        while hi > lo && is_unicode_word_joiner(chars[hi - 1].1) {
             hi -= 1;
         }
-        if lo >= hi || has_digit || has_underscore {
+        if lo >= hi {
             continue;
         }
 
@@ -489,7 +633,18 @@ where
             slice.len()
         };
         let word = &slice[rel_start..rel_end];
-        if !should_skip_word(word) {
+        if has_hyphen {
+            if !word.chars().any(char::is_alphabetic) {
+                continue;
+            }
+            on_token((seg_start + rel_start)..(seg_start + rel_end), word);
+            continue;
+        }
+        if has_digit || has_underscore {
+            continue;
+        }
+        let clean = strip_soft_hyphens(word);
+        if !clean.is_empty() && !should_skip_word(&clean) {
             on_token((seg_start + rel_start)..(seg_start + rel_end), word);
         }
     }
@@ -501,6 +656,10 @@ fn is_ascii_word_body(b: u8) -> bool {
 
 fn is_word_body_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
+}
+
+fn is_unicode_word_joiner(c: char) -> bool {
+    matches!(c, '\'' | '\u{2019}' | '\u{00AD}') || is_manual_hyphen(c)
 }
 
 fn should_skip_word(word: &str) -> bool {

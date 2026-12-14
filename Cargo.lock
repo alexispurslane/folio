@@ -1437,6 +1437,7 @@ dependencies = [
  "folio-core",
  "fst",
  "levenshtein_automata",
+ "proptest",
  "tempfile",
  "unicode-normalization",
 ]
