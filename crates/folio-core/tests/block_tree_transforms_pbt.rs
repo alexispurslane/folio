@@ -1285,9 +1285,9 @@ enum MultiBlockTransform {
 
 fn arb_multi_block_transform() -> impl Strategy<Value = MultiBlockTransform> {
     let arb_indices = prop_oneof![
-        4 => prop::collection::vec(0usize..=50, 0..=10),
-        1 => Just(vec![0]),
-        1 => (1usize..=45).prop_map(|k| vec![0, k]),
+        3 => prop::collection::vec(0usize..=50, 0..=10),
+        2 => Just(vec![0]),
+        2 => (1usize..=45).prop_map(|k| vec![0, k]),
     ];
     prop_oneof![
         3 => (arb_indices.clone(), 0usize..=55)
@@ -1363,10 +1363,10 @@ fn check_multi_convert_blocks(
     buf: &mut DocumentBuffer,
     indices: &[usize],
     target: BlockType,
-    before_state: &[DocBlockState],
+    before_meta: &[FullBlockMeta],
     has_meta: bool,
 ) -> bool {
-    let len = before_state.len();
+    let len = before_meta.len();
     let cursor = DocPos::new(len / 2, 0);
     let _ = buf.convert_blocks_type(indices, target, cursor);
     let mut sorted = normalize_indices(indices, len);
@@ -1374,19 +1374,34 @@ fn check_multi_convert_blocks(
         sorted.retain(|&i| i != 0);
     }
     if sorted.is_empty() || target == BlockType::DocumentMetadata {
-        assert_eq!(capture_doc_state(buf), before_state);
+        assert_eq!(capture_full_meta(buf), before_meta);
         return false;
     }
+    let first = sorted[0];
+    let last = sorted[sorted.len() - 1];
     let sel: HashSet<usize> = sorted.into_iter().collect();
-    let mut exp = before_state.to_vec();
-    for (i, item) in exp.iter_mut().enumerate() {
-        if sel.contains(&i) {
-            let mut c = item.data.converted_to(target);
+    let after_meta = capture_full_meta(buf);
+    assert_eq!(after_meta.len(), len);
+    for (i, before) in before_meta.iter().enumerate() {
+        if i < first || i > last {
+            assert_eq!(
+                &after_meta[i], before,
+                "block {i} outside converted span must keep exact generation and height_state"
+            );
+        } else if sel.contains(&i) {
+            let mut c = before.data.converted_to(target);
             c.canonicalize();
-            item.data = c;
+            assert_eq!(after_meta[i].id, before.id);
+            assert_eq!(after_meta[i].data, c);
+            assert_eq!(after_meta[i].annotations, before.annotations);
+            assert_eq!(after_meta[i].omitted, before.omitted);
+        } else {
+            assert_eq!(after_meta[i].id, before.id);
+            assert_eq!(after_meta[i].data, before.data);
+            assert_eq!(after_meta[i].annotations, before.annotations);
+            assert_eq!(after_meta[i].omitted, before.omitted);
         }
     }
-    assert_eq!(capture_doc_state(buf), exp);
     true
 }
 
@@ -1507,7 +1522,7 @@ fn run_multi_block_transform_check(buf: &mut DocumentBuffer, op: &MultiBlockTran
             target_gap,
         } => check_multi_move_blocks(buf, indices, *target_gap, &before_meta, has_meta),
         MultiBlockTransform::ConvertBlocks { indices, target } => {
-            check_multi_convert_blocks(buf, indices, *target, &before_state, has_meta)
+            check_multi_convert_blocks(buf, indices, *target, &before_meta, has_meta)
         }
         MultiBlockTransform::DuplicateBlocks { indices } => {
             check_multi_duplicate_blocks(buf, indices, &before_state)
