@@ -844,6 +844,7 @@ impl SpellWorkerLoop {
         req: IncrementalPatchReq<'_>,
         out: IncrementalSpellOutputs,
     ) {
+        let has_visible_change = out.patched_issues.is_some() || out.script.is_some();
         if let Some(issues) = out.patched_issues {
             self.cache.doc_issues.store(Arc::new(issues));
         }
@@ -864,7 +865,9 @@ impl SpellWorkerLoop {
             .incremental_patch_count
             .fetch_add(1, Ordering::Release);
         let rev = self.cache.revision.fetch_add(1, Ordering::Release) + 1;
-        self.notify_published(req.doc_id, rev);
+        if has_visible_change {
+            self.notify_published(req.doc_id, rev);
+        }
         self.completed_seq.store(req.seq, Ordering::Release);
     }
 
@@ -946,6 +949,19 @@ impl SpellWorkerLoop {
         dirty_range: Range<usize>,
     ) -> (Option<DocumentMinimap>, Option<DocNgramModel>) {
         let total = req.job.snapshot.block_count();
+        let next_ngrams = if !dirty_range.is_empty() {
+            let mut ngrams = (*self.cache.ngrams()).clone();
+            record_range_ngrams(
+                &mut ngrams,
+                &req.job.snapshot,
+                dirty_range,
+                &self.dict,
+                req.ctx,
+            );
+            Some(ngrams)
+        } else {
+            None
+        };
         if total <= MAX_LEGACY_MINIMAP_BLOCKS {
             let prev_map = self.cache.minimap();
             let patched_map = splice_small_doc_minimap(
@@ -955,20 +971,9 @@ impl SpellWorkerLoop {
                 &self.dict,
                 req.ctx,
             );
-            let ngrams = self.build_bounded_ngrams(req.seq, req.job, req.ctx, total);
-            (Some(patched_map), Some(ngrams))
-        } else if !dirty_range.is_empty() {
-            let mut next_ngrams = (*self.cache.ngrams()).clone();
-            record_range_ngrams(
-                &mut next_ngrams,
-                &req.job.snapshot,
-                dirty_range,
-                &self.dict,
-                req.ctx,
-            );
-            (None, Some(next_ngrams))
+            (Some(patched_map), next_ngrams)
         } else {
-            (None, None)
+            (None, next_ngrams)
         }
     }
 

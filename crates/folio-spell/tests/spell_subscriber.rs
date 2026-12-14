@@ -113,6 +113,57 @@ fn spell_worker_set_on_published_fires_with_doc_id_and_revision_and_stays_silent
 }
 
 #[test]
+fn spell_worker_incremental_clean_edit_updates_cache_without_spurious_on_published_wakeup() {
+    let dict = Arc::new(SpellDictionary::from_entries([
+        ("hello", 100),
+        ("world", 100),
+    ]));
+    let cache = Arc::new(SharedSpellCache::new());
+    let worker = Arc::new(SpellWorker::spawn(dict, Arc::clone(&cache)));
+
+    let hub = DocumentIndexHub::new();
+    hub.register(Arc::clone(&worker) as Arc<dyn DocIndexSubscriber>);
+
+    let shared = SharedDocument::new(
+        11,
+        DocumentBuffer::from_markdown("hello world"),
+        Arc::clone(&hub),
+    );
+    hub.activate_document(11, shared.snapshot(), 0..1);
+    wait_idle(&worker);
+
+    let (tx, rx) = std::sync::mpsc::channel::<(u64, u64)>();
+    worker.set_on_published(Arc::new(move |doc_id, rev| {
+        let _ = tx.send((doc_id, rev));
+    }));
+
+    // Editing with a valid word leaves doc_issues unchanged -> updates minimap/ngrams without waking UI.
+    shared.edit(EditOrigin::User, |doc| {
+        doc.insert_text(DocPos::new(0, 11), " hello");
+    });
+    wait_idle(&worker);
+    assert!(cache.incremental_patch_count() >= 1);
+    assert_eq!(cache.minimap().blocks[0].words.len(), 3);
+    assert_eq!(cache.ngrams().bigram_followers("world"), vec!["hello"]);
+    assert!(
+        rx.try_recv().is_err(),
+        "zero-issue-change incremental spell edit must not emit spurious on_published wakeup"
+    );
+
+    // Introducing a real misspelling must still wake UI promptly.
+    shared.edit(EditOrigin::User, |doc| {
+        let end = doc.block_text_len(0);
+        doc.insert_text(DocPos::new(0, end), " zzztypo");
+    });
+    let (doc_id, _rev) = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("real spelling issue must still fire on_published");
+    assert_eq!(doc_id, 11);
+    wait_idle(&worker);
+    assert_eq!(cache.doc_issues().len(), 1);
+}
+
+#[test]
 fn spell_worker_fix_all_emits_progress_and_ready_in_reverse_order_and_respects_cancel() {
     use folio_spell::{DocSpellIssue, FixAllRequest, SpellFixAllEvent};
 

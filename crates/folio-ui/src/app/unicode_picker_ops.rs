@@ -35,6 +35,12 @@ fn unicode_glyph_font(category: UnicodeCategory) -> Font {
     }
 }
 
+const UNICODE_PICKER_SCROLL_ID: &str = "unicode-picker-scroll";
+const TILE_ROW_H: f32 = 32.0;
+const TILE_ROW_GAP: f32 = 4.0;
+const TILE_ROW_STRIDE: f32 = TILE_ROW_H + TILE_ROW_GAP;
+const GRID_VIEWPORT_H: f32 = 204.0;
+
 /// Ephemeral UI state for the cursor-anchored Unicode and Emoji picker popup.
 #[derive(Debug, Clone)]
 pub(crate) struct UnicodePickerState {
@@ -43,6 +49,7 @@ pub(crate) struct UnicodePickerState {
     pub(crate) query: String,
     pub(crate) selected: usize,
     pub(crate) category: Option<UnicodeCategory>,
+    pub(crate) scroll_y: f32,
 }
 
 impl FolioApp {
@@ -61,17 +68,32 @@ impl FolioApp {
                 if let Some(picker) = self.overlay.as_unicode_picker_mut() {
                     picker.query = query;
                     picker.selected = 0;
+                    picker.scroll_y = 0.0;
                 }
-                Task::none()
+                iced::widget::operation::scroll_to(
+                    Id::new(UNICODE_PICKER_SCROLL_ID),
+                    scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
+                )
             }
             UnicodePickerAction::SelectCategory(cat) => {
                 if let Some(picker) = self.overlay.as_unicode_picker_mut() {
                     picker.category = cat;
                     picker.selected = 0;
+                    picker.scroll_y = 0.0;
+                }
+                iced::widget::operation::scroll_to(
+                    Id::new(UNICODE_PICKER_SCROLL_ID),
+                    scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
+                )
+            }
+            UnicodePickerAction::ScrollY(y_px) => {
+                if let Some(picker) = self.overlay.as_unicode_picker_mut() {
+                    picker.scroll_y = y_px as f32;
                 }
                 Task::none()
             }
             UnicodePickerAction::Step { dx, dy } => {
+                let mut scroll_target = None;
                 if let Some(picker) = self.overlay.as_unicode_picker_mut() {
                     let count = rank_unicode_entries(
                         &picker.query,
@@ -86,8 +108,25 @@ impl FolioApp {
                         dx,
                         dy,
                     );
+                    let sel_row = picker.selected / UNICODE_PICKER_GRID_COLS;
+                    let row_top = sel_row as f32 * TILE_ROW_STRIDE;
+                    let row_bot = row_top + TILE_ROW_H;
+                    if row_top < picker.scroll_y {
+                        picker.scroll_y = row_top;
+                        scroll_target = Some(picker.scroll_y);
+                    } else if row_bot > picker.scroll_y + GRID_VIEWPORT_H {
+                        picker.scroll_y = (row_bot - GRID_VIEWPORT_H).max(0.0);
+                        scroll_target = Some(picker.scroll_y);
+                    }
                 }
-                Task::none()
+                if let Some(y) = scroll_target {
+                    iced::widget::operation::scroll_to(
+                        Id::new(UNICODE_PICKER_SCROLL_ID),
+                        scrollable::AbsoluteOffset { x: 0.0, y },
+                    )
+                } else {
+                    Task::none()
+                }
             }
             UnicodePickerAction::Submit => {
                 let picked = self.overlay.as_unicode_picker().and_then(|picker| {
@@ -126,8 +165,9 @@ impl FolioApp {
                 height: 22.0,
             },
             |t| {
-                let local = if t.last_caret_rect.height > 0.0 {
-                    t.last_caret_rect
+                let live_caret = t.current_caret_rect();
+                let local = if live_caret.height > 0.0 {
+                    live_caret
                 } else {
                     Rect {
                         x: 140.0,
@@ -160,6 +200,7 @@ impl FolioApp {
             query: String::new(),
             selected: 0,
             category: None,
+            scroll_y: 0.0,
         }));
         self.focus_popup_input(UNICODE_PICKER_SEARCH_ID)
     }
@@ -261,11 +302,25 @@ impl FolioApp {
             .padding([18, 8])
             .into()
         } else {
-            let mut grid_col = column![].spacing(4);
-            for (row_idx, chunk) in matches.chunks(UNICODE_PICKER_GRID_COLS).enumerate() {
-                let mut r = row![].spacing(4).align_y(Alignment::Center);
+            let total_rows = matches.len().div_ceil(UNICODE_PICKER_GRID_COLS);
+            let first_row = ((picker.scroll_y / TILE_ROW_STRIDE).floor().max(0.0) as usize)
+                .saturating_sub(1)
+                .min(total_rows);
+            let visible_rows = ((GRID_VIEWPORT_H / TILE_ROW_STRIDE).ceil() as usize) + 2;
+            let last_row = (first_row + visible_rows).min(total_rows);
+
+            let mut grid_col = column![].spacing(TILE_ROW_GAP);
+            if first_row > 0 {
+                let top_h = (first_row as f32 * TILE_ROW_STRIDE - TILE_ROW_GAP).max(0.0);
+                grid_col = grid_col.push(space::vertical().height(Length::Fixed(top_h)));
+            }
+            for row_idx in first_row..last_row {
+                let start = row_idx * UNICODE_PICKER_GRID_COLS;
+                let end = (start + UNICODE_PICKER_GRID_COLS).min(matches.len());
+                let chunk = &matches[start..end];
+                let mut r = row![].spacing(TILE_ROW_GAP).align_y(Alignment::Center);
                 for (col_idx, item) in chunk.iter().enumerate() {
-                    let idx = row_idx * UNICODE_PICKER_GRID_COLS + col_idx;
+                    let idx = start + col_idx;
                     r = r.push(self.view_unicode_tile(&item.glyph, item.category, idx == sel));
                 }
                 for _ in chunk.len()..UNICODE_PICKER_GRID_COLS {
@@ -273,9 +328,19 @@ impl FolioApp {
                 }
                 grid_col = grid_col.push(r);
             }
+            if last_row < total_rows {
+                let bot_h =
+                    ((total_rows - last_row) as f32 * TILE_ROW_STRIDE - TILE_ROW_GAP).max(0.0);
+                grid_col = grid_col.push(space::vertical().height(Length::Fixed(bot_h)));
+            }
             scrollable(grid_col)
-                .height(Length::Fixed(204.0))
+                .id(Id::new(UNICODE_PICKER_SCROLL_ID))
+                .height(Length::Fixed(GRID_VIEWPORT_H))
                 .width(Length::Fill)
+                .on_scroll(|vp| {
+                    let y = vp.absolute_offset().y.max(0.0).round() as u32;
+                    Message::UnicodePicker(UnicodePickerAction::ScrollY(y))
+                })
                 .into()
         };
 

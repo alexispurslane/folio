@@ -368,10 +368,19 @@ impl ParagraphLayoutEngine {
         &self.fonts
     }
 
+    /// Shapes raw plain text with default paragraph styling, returning a shared cached `Arc`.
+    pub fn layout_plain_cached(
+        &mut self,
+        text: &str,
+        config: &TypographyConfig,
+    ) -> Arc<PositionedParagraph> {
+        let proj = folio_core::DisplayProjection::from_plain_text(text);
+        self.layout_projection_cached(&proj, config)
+    }
+
     /// Shapes raw plain text with default paragraph styling.
     pub fn layout_plain(&mut self, text: &str, config: &TypographyConfig) -> PositionedParagraph {
-        let proj = folio_core::DisplayProjection::from_plain_text(text);
-        self.layout_projection(&proj, config)
+        (*self.layout_plain_cached(text, config)).clone()
     }
 
     /// Shapes and line-breaks a projected Markdown paragraph, returning a shared cached `Arc`

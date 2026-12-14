@@ -19,6 +19,7 @@ folio-integrations.workspace = true
 folio-spell.workspace = true
 folio-typo.workspace = true
 iced.workspace = true
+iced_tiny_skia = "0.14.1"
 iced_wgpu = "0.14"
 image.workspace = true
 nucleo-matcher.workspace = true
@@ -36,6 +37,9 @@ regex.workspace = true
 rusqlite.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+
+[build-dependencies]
+naga = { version = "27.0.3", default-features = false, features = ["wgsl-in"] }
 
 [lints]
 workspace = true

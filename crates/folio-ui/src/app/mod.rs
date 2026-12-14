@@ -30,6 +30,7 @@ mod settings_integrations_view;
 mod settings_view;
 mod substack_ops;
 mod test_helpers;
+mod test_oracles;
 mod titlebar;
 mod unicode_picker_ops;
 mod update;
@@ -866,10 +867,12 @@ fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServic
 
     let citation_tx = init.worker_events_tx.clone();
     citation_worker.set_on_published(Arc::new(move |doc_id, labels_changed| {
-        let _ = citation_tx.send(WorkerEvent::CitationsUpdated {
-            doc_id,
-            labels_changed,
-        });
+        if labels_changed {
+            let _ = citation_tx.send(WorkerEvent::CitationsUpdated {
+                doc_id,
+                labels_changed,
+            });
+        }
     }));
 
     init.index_hub
@@ -912,6 +915,7 @@ fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServic
         atlas: SharedGlyphAtlas(Arc::new(Mutex::new(folio_typo::GlyphAtlas::new(
             2048, 2048,
         )))),
+        cpu_doc_cache: Mutex::new(crate::cpu_doc::CpuDocumentCache::default()),
         block_cache,
         citation_cache,
         citation_worker,

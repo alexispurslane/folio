@@ -66,7 +66,9 @@ impl FolioApp {
             }
             Some(doc.active_inline_formats(sel.clone()))
         })?;
-        let local_anchor = tab.last_selection_rect.unwrap_or(tab.last_caret_rect);
+        let local_anchor = tab
+            .last_selection_rect
+            .unwrap_or_else(|| tab.current_caret_rect());
         let left_w = if self.settings.panels.outline_open {
             super::inspector_view::LEFT_SIDEBAR_WIDTH
         } else {

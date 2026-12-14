@@ -871,3 +871,103 @@ fn store_writer_and_citation_index_patch_update_search_index_through_worker_even
         "lamport78 must resolve immediately after CitationIndexPatch::Replace"
     );
 }
+
+#[test]
+fn typing_single_character_without_wrap_updates_caret_rect_without_echo_events() {
+    ensure_cpu_simulator_backend();
+    let (mut app, _dir) = boot_test_app("# Draft\n\nOpening paragraph about typography.\n");
+    app.flush_background_workers_sync();
+    app.flush_store_writer_sync();
+    let _ = app.drain_worker_events_sync();
+
+    let tab_id = app
+        .workspace
+        .active_tab_of(app.workspace.focused_pane)
+        .expect("active tab")
+        .tab_id;
+
+    // Settle initial geometry & heights across two frames.
+    for _ in 0..2 {
+        {
+            let mut sim = Simulator::with_size(
+                IcedSettings::default(),
+                Size::new(1280.0, 800.0),
+                app.view(),
+            );
+            let _ = sim.snapshot(&iced::Theme::Light);
+        }
+        let _ = app.drain_worker_events_sync();
+        app.flush_background_workers_sync();
+    }
+    let _ = app.drain_worker_events_sync();
+
+    // Place cursor at end of block 1 ("Opening paragraph about typography.") and anchor caret rect.
+    let start_len = {
+        let doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
+        app.documents[&doc_id]
+            .doc
+            .read(|buf| buf.block(1).data.editable_len())
+    };
+    {
+        let tab = app.tab_models.get_mut(&tab_id).expect("tab");
+        tab.session.cursor = DocPos::new(1, start_len);
+    }
+    {
+        let mut sim = Simulator::with_size(
+            IcedSettings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        let _ = sim.snapshot(&iced::Theme::Light);
+    }
+    let _ = app.drain_worker_events_sync();
+    let caret_before = app.tab_models[&tab_id].current_caret_rect();
+
+    // Insert a single valid dictionary word (" see") without wrapping block 1.
+    let doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
+    let shared_doc = app.documents[&doc_id].doc.clone();
+    shared_doc.edit(EditOrigin::User, |buf| {
+        let _ = buf.insert_text(DocPos::new(1, start_len), " see");
+    });
+    {
+        let tab = app.tab_models.get_mut(&tab_id).expect("tab");
+        tab.session.cursor = DocPos::new(1, start_len + 4);
+    }
+
+    // Background workers must NOT emit redundant CitationsUpdated or SpellUpdated on a clean prose edit.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while app.has_pending_background_workers() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let worker_events_after_edit = app.take_queued_worker_events_sync();
+    assert!(
+        !worker_events_after_edit.iter().any(|ev| matches!(
+            ev,
+            WorkerEvent::CitationsUpdated { .. }
+                | WorkerEvent::SpellUpdated { .. }
+                | WorkerEvent::EntityIndexUpdated { .. }
+                | WorkerEvent::ScreenplayPageBreaksUpdated { .. }
+        )),
+        "clean prose edit without citation/spell/entity/screenplay changes must not push redundant worker events, got {worker_events_after_edit:?}"
+    );
+
+    // Drawing the updated frame updates current_caret_rect() in place and emits ZERO FrameGeometryReady / WritebackReady echo events.
+    {
+        let mut sim = Simulator::with_size(
+            IcedSettings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        let _ = sim.snapshot(&iced::Theme::Light);
+    }
+    let caret_after = app.tab_models[&tab_id].current_caret_rect();
+    assert!(
+        caret_after.x > caret_before.x + 4.0,
+        "draw() must update current_caret_rect() in place: before={caret_before:?}, after={caret_after:?}"
+    );
+    let draw_events = app.take_queued_worker_events_sync();
+    assert!(
+        draw_events.is_empty(),
+        "steady-state typing draw() must emit zero echo events, got {draw_events:?}"
+    );
+}

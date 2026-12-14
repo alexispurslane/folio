@@ -32,6 +32,7 @@ use crate::render_list::{
     VisibleBlockRect, VisibleCitationRect, VisibleImageRect, VisibleLinkRect, VisibleMetadataRect,
     VisibleVideoRect, build_document_frame_from_snapshot,
 };
+use crate::cpu_doc::{CpuDocumentCache, CpuDrawParams, draw_document_cpu};
 use crate::search_worker::{SearchWorker, SharedSearchCache};
 use crate::theme::PaperTheme;
 use crate::wgpu_doc::{DocumentPrimitive, SharedGlyphAtlas};
@@ -229,6 +230,7 @@ pub struct LiveTabModel {
     pub last_pointer_window_y: f32,
     pub ime_preedit: Option<String>,
     pub last_caret_rect: Rect,
+    pub shared_caret_rect: Arc<Mutex<Rect>>,
     pub last_selection_rect: Option<Rect>,
     pub visible_blocks: Arc<[VisibleBlockRect]>,
     pub visible_images: Arc<[VisibleImageRect]>,
@@ -257,6 +259,12 @@ pub struct LiveTabModel {
 
 impl LiveTabModel {
     pub fn new(doc_id: u64, doc: SharedDocument, mode: KeymapMode) -> Self {
+        let initial_caret = Rect {
+            x: 48.0,
+            y: DOCUMENT_TOP_PADDING_PX,
+            width: 2.0,
+            height: 28.0,
+        };
         Self {
             doc_id,
             doc,
@@ -269,12 +277,8 @@ impl LiveTabModel {
             canvas_origin_y: 0.0,
             last_pointer_window_y: 0.0,
             ime_preedit: None,
-            last_caret_rect: Rect {
-                x: 48.0,
-                y: DOCUMENT_TOP_PADDING_PX,
-                width: 2.0,
-                height: 28.0,
-            },
+            last_caret_rect: initial_caret,
+            shared_caret_rect: Arc::new(Mutex::new(initial_caret)),
             last_selection_rect: None,
             visible_blocks: Arc::from([]),
             visible_images: Arc::from([]),
@@ -304,6 +308,13 @@ impl LiveTabModel {
 
     pub fn is_drag_selecting(&self) -> bool {
         self.drag_selection.is_some()
+    }
+
+    pub fn current_caret_rect(&self) -> Rect {
+        *self
+            .shared_caret_rect
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     /// Returns the half-open block index range currently visible in the viewport, or a window
@@ -382,6 +393,7 @@ pub struct SharedRenderServices {
     pub layout: Mutex<ParagraphLayoutEngine>,
     pub math: Option<MathLayoutEngine>,
     pub atlas: SharedGlyphAtlas,
+    pub cpu_doc_cache: Mutex<CpuDocumentCache>,
     pub block_cache: Arc<UiBlockCache>,
     pub citation_cache: Arc<SharedCitationCache>,
     pub citation_worker: Arc<CitationWorker>,
@@ -659,10 +671,7 @@ impl Focusable for DocWidgetState {
     }
 }
 
-impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer> for DocumentWidget<Message>
-where
-    Renderer: iced::advanced::graphics::core::Renderer + PrimitiveRenderer,
-{
+impl<Message, Theme> Widget<Message, Theme, iced::Renderer> for DocumentWidget<Message> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<DocWidgetState>()
     }
@@ -704,7 +713,7 @@ where
         &mut self,
         tree: &mut Tree,
         layout: Layout<'_>,
-        _renderer: &Renderer,
+        _renderer: &iced::Renderer,
         operation: &mut dyn Operation,
     ) {
         let state = tree.state.downcast_mut::<DocWidgetState>();
@@ -722,7 +731,7 @@ where
     fn layout(
         &mut self,
         tree: &mut Tree,
-        _renderer: &Renderer,
+        _renderer: &iced::Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
         let node = layout::atomic(limits, Length::Fill, Length::Fill);
@@ -753,7 +762,7 @@ where
         event: &Event,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
-        _renderer: &Renderer,
+        _renderer: &iced::Renderer,
         clipboard: &mut dyn Clipboard,
         shell: &mut Shell<'_, Message>,
         _viewport: &Rectangle,
@@ -775,7 +784,7 @@ where
         layout: Layout<'_>,
         cursor: mouse::Cursor,
         _viewport: &Rectangle,
-        _renderer: &Renderer,
+        _renderer: &iced::Renderer,
     ) -> mouse::Interaction {
         if self.block_drag_active.is_some() {
             return mouse::Interaction::Grabbing;
@@ -795,7 +804,7 @@ where
     fn draw(
         &self,
         _tree: &Tree,
-        renderer: &mut Renderer,
+        renderer: &mut iced::Renderer,
         _theme: &Theme,
         _style: &renderer::Style,
         layout: Layout<'_>,
@@ -867,7 +876,7 @@ where
         };
 
         let snap = self.view.doc.snapshot();
-        let prepared = build_document_frame_from_snapshot(
+        let mut prepared = build_document_frame_from_snapshot(
             &snap,
             &self.view.cursor_state,
             FrameRenderResources {
@@ -894,17 +903,54 @@ where
                 .set_active_viewport(prepared.visible_blocks.clone());
         }
 
-        let comment_sig = compute_comment_anchors_sig(&snap, &prepared.block_rects);
+        let prepared_quads = std::mem::take(&mut prepared.quads);
+        let drawn_scroll_y = self.sync_frame_geometry_and_heights(&snap, bounds, prepared);
+
+        self.submit_frame_to_renderer(
+            renderer,
+            FrameSubmitGeometry {
+                bounds,
+                scale_factor,
+                scroll_y: drawn_scroll_y,
+            },
+            prepared_quads,
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FrameSubmitGeometry {
+    bounds: Rectangle,
+    scale_factor: f32,
+    scroll_y: f64,
+}
+
+impl<Message> DocumentWidget<Message> {
+    fn sync_frame_geometry_and_heights(
+        &self,
+        snap: &folio_core::DocumentSnapshot,
+        bounds: Rectangle,
+        prepared: crate::render_list::PreparedDocumentFrame,
+    ) -> f64 {
+        let doc_id = self.view.doc_id;
+        let viewport_width = bounds.width.max(320.0);
+        let viewport_height = bounds.height.max(120.0);
+        let comment_sig = compute_comment_anchors_sig(snap, &prepared.block_rects);
         let typewriter_target_scroll_y = (self.flags.is_typewriter_scroll()
             && (prepared.target_scroll_y - self.view.viewport.scroll_y).abs() > 0.01)
             .then_some(prepared.target_scroll_y);
         let drawn_scroll_y = typewriter_target_scroll_y.unwrap_or(self.view.viewport.scroll_y);
 
+        *self
+            .view
+            .shared_caret_rect
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = prepared.caret_viewport_rect;
+
         let geometry_changed = (self.view.viewport.width - viewport_width).abs() > 0.01
             || (self.view.viewport.height - viewport_height).abs() > 0.01
             || (self.view.viewport.origin_x - bounds.x).abs() > 0.01
             || (self.view.viewport.origin_y - bounds.y).abs() > 0.01
-            || self.view.last_caret_rect != prepared.caret_viewport_rect
             || self.view.last_selection_rect != prepared.selection_viewport_rect
             || self.view.visible_blocks.as_ref() != prepared.block_rects.as_slice()
             || self.view.media.images.as_ref() != prepared.image_rects.as_slice()
@@ -917,8 +963,16 @@ where
             || typewriter_target_scroll_y.is_some();
 
         if !prepared.measured_heights.is_empty() {
-            let wb = TreeWriteback::heights(doc_id, &snap, None, prepared.measured_heights);
-            let _ = self.services.index_hub.writeback_sender().send(wb);
+            let height_changed = prepared.measured_heights.iter().any(|entry| {
+                entry.block_idx < snap.block_count()
+                    && (snap.block(entry.block_idx).height() - entry.height_px).abs() >= 0.01
+            });
+            let wb = TreeWriteback::heights(doc_id, snap, None, prepared.measured_heights);
+            if height_changed {
+                let _ = self.services.index_hub.writeback_sender().send(wb);
+            } else {
+                let _ = self.view.doc.apply_writeback(wb);
+            }
         }
         if geometry_changed {
             self.services
@@ -943,18 +997,49 @@ where
                     },
                 )));
         }
+        drawn_scroll_y
+    }
 
-        renderer.draw_primitive(
-            bounds,
-            DocumentPrimitive {
-                pane_id: self.pane_id,
-                scale_factor,
-                observed_scale: Arc::clone(&self.services.observed_scale),
-                quads: Arc::from(prepared.quads),
-                atlas: self.services.atlas.clone(),
-                atlas_generation: 0,
-            },
-        );
+    fn submit_frame_to_renderer(
+        &self,
+        renderer: &mut iced::Renderer,
+        geom: FrameSubmitGeometry,
+        quads: Vec<crate::render_list::GpuQuad>,
+    ) {
+        match renderer {
+            iced::Renderer::Primary(wgpu_renderer) => {
+                wgpu_renderer.draw_primitive(
+                    geom.bounds,
+                    DocumentPrimitive {
+                        pane_id: self.pane_id,
+                        scale_factor: geom.scale_factor,
+                        observed_scale: Arc::clone(&self.services.observed_scale),
+                        quads: Arc::from(quads),
+                        atlas: self.services.atlas.clone(),
+                        atlas_generation: 0,
+                    },
+                );
+            }
+            iced::Renderer::Secondary(tiny_skia_renderer) => {
+                if let (Ok(atlas), Ok(mut cpu_cache)) = (
+                    self.services.atlas.0.lock(),
+                    self.services.cpu_doc_cache.lock(),
+                ) {
+                    draw_document_cpu(
+                        tiny_skia_renderer,
+                        &mut cpu_cache,
+                        CpuDrawParams {
+                            pane_id: self.pane_id,
+                            bounds: geom.bounds,
+                            scale_factor: geom.scale_factor,
+                            scroll_y: geom.scroll_y,
+                            quads: &quads,
+                            atlas: &atlas,
+                        },
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -984,10 +1069,8 @@ fn compute_comment_anchors_sig(
     h
 }
 
-impl<'a, Message: 'a, Theme: 'a, Renderer> From<DocumentWidget<Message>>
-    for Element<'a, Message, Theme, Renderer>
-where
-    Renderer: iced::advanced::graphics::core::Renderer + PrimitiveRenderer + 'a,
+impl<'a, Message: 'a, Theme: 'a> From<DocumentWidget<Message>>
+    for Element<'a, Message, Theme, iced::Renderer>
 {
     fn from(w: DocumentWidget<Message>) -> Self {
         Self::new(w)

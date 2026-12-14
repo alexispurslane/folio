@@ -748,7 +748,7 @@ fn emit_inline_boxes(
                 let Some(math_eng) = math_engine else {
                     continue;
                 };
-                let ml = math_eng.layout(tex, style.font_size_px, false);
+                let ml = math_eng.layout_cached(tex, style.font_size_px, false);
                 sink.emit_math_layout(
                     &ml,
                     (style.origin.0 + ib.rect.x, style.origin.1 + ib.baseline_y),

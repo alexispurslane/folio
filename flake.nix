@@ -93,6 +93,7 @@
               ./clippy.toml
               ./crates
               ./docs/oauth-client-metadata.json
+              ./patches
               ./xtask
             ];
           };
@@ -105,7 +106,7 @@
 
             # Single fixed-output vendor derivation (runs locally once instead of
             # dispatching 600+ per-crate unpack derivations over SSH to nix-rosetta).
-            cargoHash = "sha256-JpGKcqA7nwFHE2pmmzIpCoRDuMrT6O24Fmz8ngjlLcc=";
+            cargoHash = "sha256-7fq+cGj4MIPqiaEExeVTx4PD9Tl/orEfZCMZMeoGAWs=";
 
             # Heavy Rust workspace build: require big-parallel so low-power laptops
             # delegate compilation to remote builders instead of compiling locally.

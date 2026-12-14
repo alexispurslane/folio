@@ -158,7 +158,7 @@ fn emit_frame_badge<F>(
     let mut badge_typo = code_typo.clone();
     badge_typo.font_size_px = 11.0;
     badge_typo.measure_px = 120.0;
-    let bl = ctx.layout_engine.layout_plain(badge, &badge_typo);
+    let bl = ctx.layout_engine.layout_plain_cached(badge, &badge_typo);
     let Some(first_line) = bl.lines.first() else {
         return;
     };
@@ -227,7 +227,7 @@ where
     let Some(math_eng) = ctx.math_engine else {
         return 44.0;
     };
-    let ml = math_eng.layout(tex, ctx.frame_typo.font_size_px * 1.15, true);
+    let ml = math_eng.layout_cached(tex, ctx.frame_typo.font_size_px * 1.15, true);
     let h = (ml.total_height() + 28.0).max(40.0);
     let origin_x = ctx.margin_x + ((measure - ml.width) * 0.5).max(0.0);
     let baseline_y = block_y + 12.0 + ml.ascent;
@@ -337,7 +337,7 @@ where
     cap_typo.font_size_px = 12.5;
     cap_typo.alignment = AlignmentMode::RaggedRight;
     cap_typo.measure_px = measure;
-    let laid = ctx.layout_engine.layout_plain(caption, &cap_typo);
+    let laid = ctx.layout_engine.layout_plain_cached(caption, &cap_typo);
     let cap_bg = if spec.is_selected {
         ctx.palette.selection
     } else {
@@ -421,7 +421,7 @@ where
         scale: ctx.scale,
         raster_mode: ctx.params.raster_mode,
     };
-    let l1 = ctx.layout_engine.layout_plain(title, &t_typo);
+    let l1 = ctx.layout_engine.layout_plain_cached(title, &t_typo);
     if let Some(line) = l1.lines.first() {
         for g in &line.glyphs {
             ctx.sink.emit_positioned_glyph(
@@ -440,7 +440,7 @@ where
         scale: ctx.scale,
         raster_mode: ctx.params.raster_mode,
     };
-    let l2 = ctx.layout_engine.layout_plain(subtitle, &t_typo);
+    let l2 = ctx.layout_engine.layout_plain_cached(subtitle, &t_typo);
     if let Some(line) = l2.lines.first() {
         for g in &line.glyphs {
             ctx.sink.emit_positioned_glyph(

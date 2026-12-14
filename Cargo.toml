@@ -110,3 +110,7 @@ type_complexity = "deny"
 large_enum_variant = "deny"
 large_futures = "deny"
 large_stack_arrays = "deny"
+
+[patch.crates-io]
+tiny-skia = { path = "patches/tiny-skia" }
+iced_tiny_skia = { path = "patches/iced_tiny_skia" }

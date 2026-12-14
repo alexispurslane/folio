@@ -3,6 +3,7 @@
 pub mod app;
 pub mod block_picker;
 pub mod command_palette;
+pub mod cpu_doc;
 pub mod doc_map;
 pub mod doc_widget;
 pub mod font_preview;

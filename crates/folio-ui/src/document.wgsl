@@ -1,0 +1,141 @@
+struct Uniforms {
+    viewport_px: vec2<f32>,
+    target_is_srgb: u32,
+    _pad: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var atlas_tex: texture_2d<f32>;
+@group(0) @binding(2) var atlas_samp: sampler;
+
+struct VertexIn {
+    @builtin(vertex_index) vid: u32,
+    @location(0) pos_size: vec4<f32>,
+    @location(1) uv_rect: vec4<f32>,
+    @location(2) fg_color: vec4<f32>,
+    @location(3) bg_color: vec4<f32>,
+    @location(4) kind: u32,
+};
+
+struct VertexOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) @interpolate(flat) fg_color: vec4<f32>,
+    @location(2) @interpolate(flat) bg_color: vec4<f32>,
+    @location(3) @interpolate(flat) kind: u32,
+};
+
+fn srgb_to_linear_ch(c: f32) -> f32 {
+    if (c <= 0.04045) {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn linear_to_srgb_ch(c: f32) -> f32 {
+    if (c <= 0.0031308) {
+        return c * 12.92;
+    }
+    return 1.055 * pow(max(c, 0.0), 1.0 / 2.4) - 0.055;
+}
+
+fn srgb_to_linear(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(srgb_to_linear_ch(rgb.x), srgb_to_linear_ch(rgb.y), srgb_to_linear_ch(rgb.z));
+}
+
+fn linear_to_srgb(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(linear_to_srgb_ch(rgb.x), linear_to_srgb_ch(rgb.y), linear_to_srgb_ch(rgb.z));
+}
+
+@vertex
+fn vs_main(v: VertexIn) -> VertexOut {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 1.0),
+    );
+    let corner = corners[v.vid];
+    let px = v.pos_size.xy + corner * v.pos_size.zw;
+    let ndc_x = (px.x / max(u.viewport_px.x, 1.0)) * 2.0 - 1.0;
+    let ndc_y = 1.0 - (px.y / max(u.viewport_px.y, 1.0)) * 2.0;
+
+    var out: VertexOut;
+    out.clip_pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
+    out.uv = mix(v.uv_rect.xy, v.uv_rect.zw, corner);
+    out.kind = v.kind;
+
+    if (v.kind == 1u || v.kind == 2u) {
+        let fg_lin = srgb_to_linear(v.fg_color.rgb);
+        let bg_lin = srgb_to_linear(v.bg_color.rgb);
+        let fg_luma = dot(fg_lin, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let bg_luma = dot(bg_lin, vec3<f32>(0.2126, 0.7152, 0.0722));
+        out.fg_color = vec4<f32>(fg_lin, v.fg_color.a);
+        out.bg_color = vec4<f32>(bg_lin, select(0.0, 1.0, fg_luma < bg_luma));
+    } else {
+        let fg_rgb = select(v.fg_color.rgb, srgb_to_linear(v.fg_color.rgb), u.target_is_srgb != 0u);
+        out.fg_color = vec4<f32>(fg_rgb, v.fg_color.a);
+        out.bg_color = v.bg_color;
+    }
+
+    return out;
+}
+
+@fragment
+fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    if (in.kind == 0u) {
+        return in.fg_color;
+    }
+
+    if (in.kind == 3u) {
+        // Analytical gradient-corrected anti-aliased wavy spellcheck underline.
+        // `in.uv` carries local physical pixel coords `(x, y)` inside `[0..w, 0..h]`;
+        // `in.bg_color` packs `(period_px, half_stroke_px, quad_height_px, 0)`.
+        let period = max(in.bg_color.x, 4.0);
+        let half_stroke = max(in.bg_color.y, 0.55);
+        let h = max(in.bg_color.z, 3.0);
+        let amp = max((h - half_stroke * 2.0 - 0.8) * 0.5, 0.75);
+        let mid_y = h * 0.5;
+        let phase = (in.uv.x / period) * 6.2831853;
+        let wave_y = mid_y + amp * sin(phase);
+        let dy_dx = amp * (6.2831853 / period) * cos(phase);
+        let dist = abs(in.uv.y - wave_y) / sqrt(1.0 + dy_dx * dy_dx);
+        let alpha = (1.0 - smoothstep(half_stroke - 0.55, half_stroke + 0.55, dist)) * in.fg_color.a;
+        if (alpha <= 0.004) {
+            discard;
+        }
+        return vec4<f32>(in.fg_color.rgb, alpha);
+    }
+
+    if (in.kind == 4u) {
+        let tex = textureSample(atlas_tex, atlas_samp, in.uv);
+        let alpha = tex.a * in.fg_color.a;
+        if (alpha <= 0.004) {
+            discard;
+        }
+        if (u.target_is_srgb != 0u) {
+            return vec4<f32>(srgb_to_linear(tex.rgb), alpha);
+        }
+        return vec4<f32>(tex.rgb, alpha);
+    }
+
+    let sample_cov = textureSample(atlas_tex, atlas_samp, in.uv);
+    let cov = select(vec3<f32>(sample_cov.r), sample_cov.rgb, in.kind == 2u) * in.fg_color.a;
+    if (max(cov.x, max(cov.y, cov.z)) <= 0.002) {
+        discard;
+    }
+
+    // Exact linear-light (gamma-correct) compositing with subtle dark-on-light optical
+    // stem compensation (CoreText / FreeType style) so dark ink on paper keeps crisp print weight.
+    var adj_cov = cov;
+    if (in.bg_color.a > 0.5) {
+        adj_cov = pow(clamp(cov, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(0.76));
+    }
+    let blended_lin = mix(in.bg_color.rgb, in.fg_color.rgb, adj_cov);
+    if (u.target_is_srgb != 0u) {
+        return vec4<f32>(blended_lin, 1.0);
+    }
+    return vec4<f32>(linear_to_srgb(blended_lin), 1.0);
+}

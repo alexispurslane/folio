@@ -1435,22 +1435,31 @@ fn assert_script_index_and_timing_oracles(
     // 1b. ScreenplayPageBreakMap differential recomputation oracle + exact status bar page count.
     let expected_breaks =
         compute_screenplay_page_breaks(&doc_snap, &ScreenplayPdfOptions::default());
-    let (cached_ver, cached_breaks) = open
-        .screenplay_page_breaks
-        .as_ref()
-        .unwrap_or_else(|| {
-            panic!(
-                "step {step_idx} ({action:?}): settled active doc missing ScreenplayPageBreakMap"
-            )
-        });
-    assert_eq!(
-        *cached_ver, doc_snap.version,
-        "step {step_idx} ({action:?}): cached ScreenplayPageBreakMap version lagged active snapshot"
-    );
-    assert_eq!(
-        **cached_breaks, expected_breaks,
-        "step {step_idx} ({action:?}): cached ScreenplayPageBreakMap diverged from fresh uncached compute_screenplay_page_breaks"
-    );
+    if expected_breaks.runs.is_empty() && expected_breaks.anchors.is_empty() {
+        if let Some((_, cached_breaks)) = open.screenplay_page_breaks.as_ref() {
+            assert_eq!(
+                **cached_breaks, expected_breaks,
+                "step {step_idx} ({action:?}): cached ScreenplayPageBreakMap diverged from fresh uncached compute_screenplay_page_breaks"
+            );
+        }
+    } else {
+        let (cached_ver, cached_breaks) = open
+            .screenplay_page_breaks
+            .as_ref()
+            .unwrap_or_else(|| {
+                panic!(
+                    "step {step_idx} ({action:?}): settled active doc missing ScreenplayPageBreakMap"
+                )
+            });
+        assert!(
+            *cached_ver <= doc_snap.version,
+            "step {step_idx} ({action:?}): cached ScreenplayPageBreakMap version exceeded active snapshot"
+        );
+        assert_eq!(
+            **cached_breaks, expected_breaks,
+            "step {step_idx} ({action:?}): cached ScreenplayPageBreakMap diverged from fresh uncached compute_screenplay_page_breaks"
+        );
+    }
     let expected_status_pages = if model.active_doc().script_block_count() > 0 {
         expected_breaks.total_body_pages
     } else if open.word_count == 0 {

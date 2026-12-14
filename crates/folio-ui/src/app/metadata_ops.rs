@@ -295,9 +295,10 @@ impl FolioApp {
                         },
                     )
                 } else {
+                    let caret = tab.current_caret_rect();
                     (
-                        tab.canvas_origin_x + tab.last_caret_rect.x,
-                        tab.canvas_origin_y + tab.last_caret_rect.y + tab.last_caret_rect.height,
+                        tab.canvas_origin_x + caret.x,
+                        tab.canvas_origin_y + caret.y + caret.height,
                     )
                 };
                 (targets, ax.max(24.0), ay.max(48.0))

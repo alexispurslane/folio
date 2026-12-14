@@ -2076,3 +2076,90 @@ fn screenplay_pdf_encodes_winansi_underlines_title_meta_and_embedded_font_descri
         );
     }
 }
+
+#[test]
+fn screenplay_worker_suppresses_empty_prose_publishes_and_deduplicates_unchanged_maps() {
+    use folio_core::{DocIndexSubscriber, DocPos, DocumentIndexHub, EditOrigin, SharedDocument};
+    use folio_typo::ScreenplayPaginationWorker;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let worker = Arc::new(ScreenplayPaginationWorker::spawn());
+    let hub = DocumentIndexHub::new();
+    hub.register(Arc::clone(&worker) as Arc<dyn DocIndexSubscriber>);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    worker.set_on_published(Arc::new(move |doc_id, ver, _paper, map| {
+        let _ = tx.send((doc_id, ver, map));
+    }));
+
+    let wait_settled = |w: &ScreenplayPaginationWorker| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while w.has_pending_work() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!w.has_pending_work(), "screenplay worker did not settle");
+    };
+
+    // Prose-only document and prose edits must never publish empty page-break maps.
+    let shared = SharedDocument::new(
+        42,
+        DocumentBuffer::from_markdown("Pure prose paragraph."),
+        Arc::clone(&hub),
+    );
+    hub.activate_document(42, shared.snapshot(), 0..1);
+    wait_settled(&worker);
+    shared.edit(EditOrigin::User, |doc| {
+        doc.insert_text(DocPos::new(0, 4), " calm");
+    });
+    wait_settled(&worker);
+    assert!(
+        rx.try_recv().is_err(),
+        "prose-only edits must not emit empty screenplay page-break maps"
+    );
+
+    // A short single-page screenplay (non-empty runs, empty page-break anchors) must publish once.
+    shared.edit(EditOrigin::User, |doc| {
+        let _ = doc.insert_block(
+            1,
+            BlockData::script(ScriptElementKind::Action, "A lantern flickers."),
+            DocPos::new(1, 0),
+        );
+    });
+    let (doc_id, _ver, map) = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("single-page screenplay must publish its non-empty run map");
+    assert_eq!(doc_id, 42);
+    assert_eq!(map.runs.len(), 1);
+    assert!(map.anchors.is_empty());
+    wait_settled(&worker);
+
+    // Editing prose without changing screenplay runs/anchors must not re-publish an identical map.
+    shared.edit(EditOrigin::User, |doc| {
+        doc.insert_text(DocPos::new(0, 0), "More ");
+    });
+    wait_settled(&worker);
+    assert!(
+        rx.try_recv().is_err(),
+        "unchanged screenplay page-break map must not re-publish"
+    );
+
+    // Deleting the screenplay block must publish one clearing map; further prose edits stay silent.
+    shared.edit(EditOrigin::User, |doc| {
+        let _ = doc.delete_block(1, DocPos::new(0, 0));
+    });
+    let (_doc_id, _ver, cleared) = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("removing last screenplay block must publish one clearing map");
+    assert!(cleared.runs.is_empty() && cleared.anchors.is_empty());
+    wait_settled(&worker);
+
+    shared.edit(EditOrigin::User, |doc| {
+        doc.insert_text(DocPos::new(0, 0), "Again ");
+    });
+    wait_settled(&worker);
+    assert!(
+        rx.try_recv().is_err(),
+        "subsequent prose edit after clearing must stay silent"
+    );
+}
