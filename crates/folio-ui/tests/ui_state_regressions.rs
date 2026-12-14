@@ -5045,6 +5045,18 @@ mod mock_pds_e2e {
             "Scratch".into(),
         )));
         let _ = app.update(Message::Integrations(IntegrationsAction::AddSubstackPublication));
+        {
+            let mut sim = Simulator::with_size(
+                iced::Settings::default(),
+                Size::new(1280.0, 800.0),
+                app.view(),
+            );
+            assert!(
+                sim.find("Enter a Substack subdomain or https:// publication URL.")
+                    .is_ok(),
+                "invalid Substack URL must display exact clean validation message without protocol prefix"
+            );
+        }
         // Error stays visible until CancelSubstackConnectForm resets inputs and error state
         let _ = app.update(Message::Integrations(IntegrationsAction::CancelSubstackConnectForm));
         let _ = app.update(Message::Integrations(IntegrationsAction::OpenSubstackConnectForm));
@@ -5063,7 +5075,8 @@ mod mock_pds_e2e {
                 "CancelSubstackConnectForm must clear previously typed URL input"
             );
             assert!(
-                sim.find("Enter a Substack subdomain").is_err(),
+                sim.find("Enter a Substack subdomain or https:// publication URL.")
+                    .is_err(),
                 "CancelSubstackConnectForm must clear previous error banner"
             );
         }
