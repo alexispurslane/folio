@@ -2019,3 +2019,56 @@ fn fountain_and_markdown_edge_cases_cover_orphans_underlines_and_multiline_block
     assert_eq!(md_re.block(1).data, BlockData::latex("x = 1\ny = 2"));
     assert_eq!(md_re.block(2).data, BlockData::latex(""));
 }
+
+#[test]
+fn regression_fountain_and_fdx_stay_linear_on_repeated_unclosed_openers() {
+    use std::time::{Duration, Instant};
+
+    // 1. Repeated unclosed `<u>` (and single trailing `</u>`) in Fountain export and FDX export.
+    let n = 6_000;
+    let unclosed_u = "<u>".repeat(n);
+    let single_close_u = format!("{}ok</u>", "<u>".repeat(n));
+    for (label, payload) in [("unclosed_u", &unclosed_u), ("single_close_u", &single_close_u)] {
+        let doc = DocumentBuffer::from_blocks(vec![BlockData::script(
+            ScriptElementKind::Action,
+            payload.as_str(),
+        )]);
+        let t0 = Instant::now();
+        let fountain = export_fountain(&doc);
+        let f_elapsed = t0.elapsed();
+        assert!(
+            f_elapsed < Duration::from_millis(250),
+            "export_fountain({label}) took {f_elapsed:?} (quadratic regression)"
+        );
+        if label == "single_close_u" {
+            assert!(fountain.ends_with("_ok_\n"));
+        }
+
+        let t1 = Instant::now();
+        let fdx = export_fdx(&doc, true);
+        let x_elapsed = t1.elapsed();
+        assert!(
+            x_elapsed < Duration::from_millis(250),
+            "export_fdx({label}) took {x_elapsed:?} (quadratic regression)"
+        );
+        if label == "single_close_u" {
+            assert!(fdx.contains("Style=\"Underline\">ok</Text>"));
+        }
+    }
+
+    // 2. Thousands of unclosed standalone `[[` note lines in Fountain import.
+    let mut script = String::new();
+    for i in 0..4_000 {
+        script.push_str("[[unclosed note ");
+        script.push_str(&i.to_string());
+        script.push('\n');
+    }
+    let t2 = Instant::now();
+    let imported = import_fountain(&script);
+    let i_elapsed = t2.elapsed();
+    assert!(
+        i_elapsed < Duration::from_millis(250),
+        "import_fountain(unclosed notes) took {i_elapsed:?} (quadratic regression)"
+    );
+    assert_eq!(imported.block_count(), 4_000);
+}

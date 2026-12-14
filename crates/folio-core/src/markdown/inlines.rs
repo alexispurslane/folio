@@ -2,6 +2,78 @@ use super::entity_tags::try_parse_entity_tag_at;
 use super::{CitationToken, InlineKind, InlineSpan};
 use std::ops::Range;
 
+/// Zero-allocation monotonic forward-search cursor guaranteeing O(N) total scan cost across
+/// repeated unclosed or trailing-closer openers.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ForwardPos {
+    /// `0` = unsearched, `pos + 1` = cached byte/line offset `pos`, `usize::MAX` = none left.
+    encoded: usize,
+}
+
+impl ForwardPos {
+    #[inline]
+    pub(crate) fn next_from(
+        &mut self,
+        start: usize,
+        find: impl FnOnce(usize) -> Option<usize>,
+    ) -> Option<usize> {
+        if self.encoded == usize::MAX {
+            return None;
+        }
+        if self.encoded > 0 {
+            let cached = self.encoded - 1;
+            if cached >= start {
+                return Some(cached);
+            }
+        }
+        match find(start) {
+            Some(found) => {
+                self.encoded = found + 1;
+                Some(found)
+            }
+            None => {
+                self.encoded = usize::MAX;
+                None
+            }
+        }
+    }
+}
+
+/// Finds the first ASCII case-insensitive occurrence of `needle` inside `haystack[start..]`,
+/// returning its absolute byte offset in `haystack`.
+pub(crate) fn find_ascii_ci_from(haystack: &str, start: usize, needle: &[u8]) -> Option<usize> {
+    let bytes = haystack.as_bytes();
+    if needle.is_empty() || start + needle.len() > bytes.len() {
+        return None;
+    }
+    let first_lo = needle[0].to_ascii_lowercase();
+    let first_hi = needle[0].to_ascii_uppercase();
+    let end = bytes.len() - needle.len();
+    let mut idx = start;
+    while idx <= end {
+        let b = bytes[idx];
+        if (b == first_lo || b == first_hi)
+            && bytes[idx..idx + needle.len()].eq_ignore_ascii_case(needle)
+        {
+            return Some(idx);
+        }
+        idx += 1;
+    }
+    None
+}
+
+#[derive(Default)]
+struct InlineCursors {
+    close_u: ForwardPos,
+    close_bracket: ForwardPos,
+    close_paren: ForwardPos,
+    close_tilde: ForwardPos,
+    close_gt: ForwardPos,
+    close_emph: [ForwardPos; 6],
+    no_close_ticks_mask: u64,
+    no_close_dollar_before: usize,
+}
+
 /// Single-pass linear inline Markdown scanner supporting code spans, inline LaTeX math,
 /// images, Pandoc citations, footnote references, links, bold, italic, and strikethrough.
 pub fn parse_inlines(text: &str, start_offset: usize) -> Vec<InlineSpan> {
@@ -9,6 +81,7 @@ pub fn parse_inlines(text: &str, start_offset: usize) -> Vec<InlineSpan> {
     let len = bytes.len();
     let mut i = start_offset.min(len);
     let mut spans = Vec::new();
+    let mut cursors = InlineCursors::default();
 
     while i < len {
         match bytes[i] {
@@ -20,7 +93,7 @@ pub fn parse_inlines(text: &str, start_offset: usize) -> Vec<InlineSpan> {
             }
             b'`' => {
                 let tick_count = bytes[i..].iter().take_while(|&&b| b == b'`').count();
-                if let Some(span) = try_parse_code_span(bytes, i, tick_count) {
+                if let Some(span) = try_parse_code_span(bytes, i, tick_count, &mut cursors) {
                     i = span.raw_range.end;
                     spans.push(span);
                 } else {
@@ -28,7 +101,7 @@ pub fn parse_inlines(text: &str, start_offset: usize) -> Vec<InlineSpan> {
                 }
             }
             b'$' if bytes.get(i + 1) != Some(&b'$') => {
-                if let Some(span) = try_parse_math_span(text, bytes, i) {
+                if let Some(span) = try_parse_math_span(text, bytes, i, &mut cursors) {
                     i = span.raw_range.end;
                     spans.push(span);
                 } else {
@@ -36,7 +109,9 @@ pub fn parse_inlines(text: &str, start_offset: usize) -> Vec<InlineSpan> {
                 }
             }
             b'!' if bytes.get(i + 1) == Some(&b'[') => {
-                if let Some((alt_range, url_range, raw_end)) = parse_bracket_paren(text, i + 1) {
+                if let Some((alt_range, url_range, raw_end)) =
+                    parse_bracket_paren(text, i + 1, &mut cursors)
+                {
                     spans.push(InlineSpan {
                         raw_range: i..raw_end,
                         content_range: alt_range.clone(),
@@ -51,7 +126,7 @@ pub fn parse_inlines(text: &str, start_offset: usize) -> Vec<InlineSpan> {
                 }
             }
             b'[' => {
-                if let Some(span) = try_parse_bracket_span(text, bytes, i) {
+                if let Some(span) = try_parse_bracket_span(text, bytes, i, &mut cursors) {
                     i = span.raw_range.end;
                     spans.push(span);
                 } else {
@@ -59,11 +134,13 @@ pub fn parse_inlines(text: &str, start_offset: usize) -> Vec<InlineSpan> {
                 }
             }
             b'~' if bytes.get(i + 1) == Some(&b'~') => {
-                if let Some(rel) = text[i + 2..].find("~~")
-                    && rel > 0
+                let content_start = i + 2;
+                let close = cursors
+                    .close_tilde
+                    .next_from(content_start, |s| text[s..].find("~~").map(|r| s + r));
+                if let Some(content_end) = close
+                    && content_end > content_start
                 {
-                    let content_start = i + 2;
-                    let content_end = content_start + rel;
                     spans.push(InlineSpan {
                         raw_range: i..(content_end + 2),
                         content_range: content_start..content_end,
@@ -75,8 +152,8 @@ pub fn parse_inlines(text: &str, start_offset: usize) -> Vec<InlineSpan> {
                 }
             }
             b'<' => {
-                if let Some(span) =
-                    try_parse_underline_span(text, i).or_else(|| try_parse_angle_autolink(text, i))
+                if let Some(span) = try_parse_underline_span(text, i, &mut cursors)
+                    .or_else(|| try_parse_angle_autolink(text, i, &mut cursors))
                 {
                     i = span.raw_range.end;
                     spans.push(span);
@@ -93,7 +170,7 @@ pub fn parse_inlines(text: &str, start_offset: usize) -> Vec<InlineSpan> {
                 }
             }
             b'*' | b'_' => {
-                let (span, advance) = try_parse_emphasis_span(text, bytes, i);
+                let (span, advance) = try_parse_emphasis_span(text, bytes, i, &mut cursors);
                 if let Some(span) = span {
                     i = span.raw_range.end;
                     spans.push(span);
@@ -110,42 +187,52 @@ pub fn parse_inlines(text: &str, start_offset: usize) -> Vec<InlineSpan> {
     spans
 }
 
-fn try_parse_underline_span(text: &str, i: usize) -> Option<InlineSpan> {
+fn try_parse_underline_span(
+    text: &str,
+    i: usize,
+    cursors: &mut InlineCursors,
+) -> Option<InlineSpan> {
     let open = text.get(i..i + 3)?;
     if !open.eq_ignore_ascii_case("<u>") {
         return None;
     }
     let content_start = i + 3;
-    let rest = &text[content_start..];
-    for j in 0..=rest.len().saturating_sub(4) {
-        if rest
-            .get(j..j + 4)
-            .is_some_and(|s| s.eq_ignore_ascii_case("</u>"))
-        {
-            if j == 0 {
-                return None;
-            }
-            let content_end = content_start + j;
-            return Some(InlineSpan {
-                raw_range: i..(content_end + 4),
-                content_range: content_start..content_end,
-                kind: InlineKind::Underline,
-            });
-        }
-    }
-    None
-}
-
-fn try_parse_angle_autolink(text: &str, i: usize) -> Option<InlineSpan> {
-    let rest = text.get(i + 1..)?;
-    let close_rel = rest.find('>')?;
-    let inner = &rest[..close_rel];
-    if inner.is_empty()
-        || inner.contains('<')
-        || inner.bytes().any(|b| b.is_ascii_whitespace())
-    {
+    let content_end = cursors
+        .close_u
+        .next_from(content_start, |s| find_ascii_ci_from(text, s, b"</u>"))?;
+    if content_end == content_start {
         return None;
     }
+    Some(InlineSpan {
+        raw_range: i..(content_end + 4),
+        content_range: content_start..content_end,
+        kind: InlineKind::Underline,
+    })
+}
+
+fn try_parse_angle_autolink(
+    text: &str,
+    i: usize,
+    cursors: &mut InlineCursors,
+) -> Option<InlineSpan> {
+    let bytes = text.as_bytes();
+    let content_start = i + 1;
+    let close_pos = cursors
+        .close_gt
+        .next_from(content_start, |s| text[s..].find('>').map(|r| s + r))?;
+    if close_pos == content_start {
+        return None;
+    }
+    // Scan forward stopping at the first `<` or ASCII whitespace so `"<<<...>"` stays O(N).
+    let mut j = content_start;
+    while j < close_pos {
+        let b = bytes[j];
+        if b == b'<' || b.is_ascii_whitespace() {
+            return None;
+        }
+        j += 1;
+    }
+    let inner = &text[content_start..close_pos];
     let valid_scheme = ["https://", "http://", "file:", "mailto:"].iter().any(|p| {
         inner
             .get(..p.len())
@@ -155,11 +242,9 @@ fn try_parse_angle_autolink(text: &str, i: usize) -> Option<InlineSpan> {
     if !valid_scheme {
         return None;
     }
-    let content_start = i + 1;
-    let content_end = content_start + close_rel;
     Some(InlineSpan {
-        raw_range: i..(content_end + 1),
-        content_range: content_start..content_end,
+        raw_range: i..(close_pos + 1),
+        content_range: content_start..close_pos,
         kind: InlineKind::Link {
             url: inner.to_owned(),
         },
@@ -226,9 +311,22 @@ fn count_byte(slice: &[u8], target: u8) -> usize {
     slice.iter().filter(|&&b| b == target).count()
 }
 
-fn try_parse_code_span(bytes: &[u8], i: usize, tick_count: usize) -> Option<InlineSpan> {
+fn try_parse_code_span(
+    bytes: &[u8],
+    i: usize,
+    tick_count: usize,
+    cursors: &mut InlineCursors,
+) -> Option<InlineSpan> {
+    if tick_count < 64 && (cursors.no_close_ticks_mask & (1u64 << tick_count)) != 0 {
+        return None;
+    }
     let content_start = i + tick_count;
-    let close_rel = find_closing_ticks(bytes, content_start, tick_count)?;
+    let Some(close_rel) = find_closing_ticks(bytes, content_start, tick_count) else {
+        if tick_count < 64 {
+            cursors.no_close_ticks_mask |= 1u64 << tick_count;
+        }
+        return None;
+    };
     let content_end = content_start + close_rel;
     Some(InlineSpan {
         raw_range: i..(content_end + tick_count),
@@ -237,12 +335,26 @@ fn try_parse_code_span(bytes: &[u8], i: usize, tick_count: usize) -> Option<Inli
     })
 }
 
-fn try_parse_math_span(text: &str, bytes: &[u8], i: usize) -> Option<InlineSpan> {
+fn try_parse_math_span(
+    text: &str,
+    bytes: &[u8],
+    i: usize,
+    cursors: &mut InlineCursors,
+) -> Option<InlineSpan> {
     let content_start = i + 1;
-    if content_start >= bytes.len() || bytes[content_start].is_ascii_whitespace() {
+    if content_start >= bytes.len()
+        || bytes[content_start].is_ascii_whitespace()
+        || content_start < cursors.no_close_dollar_before
+    {
         return None;
     }
-    let rel = find_closing_dollar(bytes, content_start)?;
+    let rel = match find_closing_dollar_or_stop(bytes, content_start) {
+        Ok(rel) => rel,
+        Err(stop_pos) => {
+            cursors.no_close_dollar_before = cursors.no_close_dollar_before.max(stop_pos);
+            return None;
+        }
+    };
     if rel == 0 {
         return None;
     }
@@ -256,7 +368,12 @@ fn try_parse_math_span(text: &str, bytes: &[u8], i: usize) -> Option<InlineSpan>
     })
 }
 
-fn try_parse_bracket_span(text: &str, bytes: &[u8], i: usize) -> Option<InlineSpan> {
+fn try_parse_bracket_span(
+    text: &str,
+    bytes: &[u8],
+    i: usize,
+    cursors: &mut InlineCursors,
+) -> Option<InlineSpan> {
     // Entity tag: `[[Target]]` or `[[Target|Display]]`
     if bytes.get(i + 1) == Some(&b'[')
         && let Some(tag) = try_parse_entity_tag_at(text, i)
@@ -272,10 +389,11 @@ fn try_parse_bracket_span(text: &str, bytes: &[u8], i: usize) -> Option<InlineSp
 
     // Pandoc citation: `[@key]` / `[@key, p. 42; @b]`
     if bytes.get(i + 1) == Some(&b'@')
-        && let Some(close_rel) = text[i + 1..].find(']')
+        && let Some(content_end) = cursors
+            .close_bracket
+            .next_from(i + 1, |s| text[s..].find(']').map(|r| s + r))
     {
         let content_start = i + 1;
-        let content_end = content_start + close_rel;
         if let Some(items) = parse_citation_items(&text[content_start..content_end]) {
             return Some(InlineSpan {
                 raw_range: i..(content_end + 1),
@@ -287,10 +405,11 @@ fn try_parse_bracket_span(text: &str, bytes: &[u8], i: usize) -> Option<InlineSp
 
     // Footnote reference: `[^label]` (not followed by `:`)
     if bytes.get(i + 1) == Some(&b'^')
-        && let Some(close_rel) = text[i + 2..].find(']')
+        && let Some(content_end) = cursors
+            .close_bracket
+            .next_from(i + 2, |s| text[s..].find(']').map(|r| s + r))
     {
         let content_start = i + 2;
-        let content_end = content_start + close_rel;
         let raw_end = content_end + 1;
         if bytes.get(raw_end) != Some(&b':')
             && content_start < content_end
@@ -307,7 +426,7 @@ fn try_parse_bracket_span(text: &str, bytes: &[u8], i: usize) -> Option<InlineSp
     }
 
     // Standard Markdown link: `[label](url)`
-    let (label_range, url_range, raw_end) = parse_bracket_paren(text, i)?;
+    let (label_range, url_range, raw_end) = parse_bracket_paren(text, i, cursors)?;
     Some(InlineSpan {
         raw_range: i..raw_end,
         content_range: label_range,
@@ -317,7 +436,12 @@ fn try_parse_bracket_span(text: &str, bytes: &[u8], i: usize) -> Option<InlineSp
     })
 }
 
-fn try_parse_emphasis_span(text: &str, bytes: &[u8], i: usize) -> (Option<InlineSpan>, usize) {
+fn try_parse_emphasis_span(
+    text: &str,
+    bytes: &[u8],
+    i: usize,
+    cursors: &mut InlineCursors,
+) -> (Option<InlineSpan>, usize) {
     let delim = bytes[i];
     let run_len = bytes[i..]
         .iter()
@@ -326,13 +450,14 @@ fn try_parse_emphasis_span(text: &str, bytes: &[u8], i: usize) -> (Option<Inline
         .min(3);
     let marker = std::str::from_utf8(&bytes[i..i + run_len]).unwrap_or("");
     let content_start = i + run_len;
+    let slot = (usize::from(delim == b'_') * 3) + (run_len - 1);
     if content_start < bytes.len()
         && !bytes[content_start].is_ascii_whitespace()
-        && let Some(rel) = text[content_start..].find(marker)
-        && rel > 0
-        && !bytes[content_start + rel - 1].is_ascii_whitespace()
+        && let Some(content_end) = cursors.close_emph[slot]
+            .next_from(content_start, |s| text[s..].find(marker).map(|r| s + r))
+        && content_end > content_start
+        && !bytes[content_end - 1].is_ascii_whitespace()
     {
-        let content_end = content_start + rel;
         let kind = match run_len {
             3 => InlineKind::StrongEmphasis,
             2 => InlineKind::Strong,
@@ -364,7 +489,7 @@ pub(super) fn find_closing_ticks(bytes: &[u8], start: usize, count: usize) -> Op
     None
 }
 
-fn find_closing_dollar(bytes: &[u8], start: usize) -> Option<usize> {
+fn find_closing_dollar_or_stop(bytes: &[u8], start: usize) -> Result<usize, usize> {
     let mut j = start;
     while j < bytes.len() {
         if bytes[j] == b'\\' {
@@ -372,26 +497,31 @@ fn find_closing_dollar(bytes: &[u8], start: usize) -> Option<usize> {
             continue;
         }
         if bytes[j] == b'\n' {
-            return None;
+            return Err(j);
         }
         if bytes[j] == b'$' && !bytes[j - 1].is_ascii_whitespace() {
-            return Some(j - start);
+            return Ok(j - start);
         }
         j += 1;
     }
-    None
+    Err(bytes.len())
 }
 
 fn parse_bracket_paren(
     text: &str,
     open_bracket: usize,
+    cursors: &mut InlineCursors,
 ) -> Option<(Range<usize>, Range<usize>, usize)> {
-    let close_bracket = open_bracket + 1 + text[open_bracket + 1..].find(']')?;
+    let close_bracket = cursors
+        .close_bracket
+        .next_from(open_bracket + 1, |s| text[s..].find(']').map(|r| s + r))?;
     if text.as_bytes().get(close_bracket + 1) != Some(&b'(') {
         return None;
     }
     let url_start = close_bracket + 2;
-    let url_end = url_start + text[url_start..].find(')')?;
+    let url_end = cursors
+        .close_paren
+        .next_from(url_start, |s| text[s..].find(')').map(|r| s + r))?;
     Some((
         (open_bracket + 1)..close_bracket,
         url_start..url_end,
@@ -411,7 +541,7 @@ fn parse_citation_items(inner: &str) -> Option<Vec<CitationToken>> {
             }
             None => (after_at.trim(), None),
         };
-        if key_part.is_empty() || key_part.contains(char::is_whitespace) {
+        if key_part.is_empty() || key_part.contains(|c: char| c.is_whitespace() || c == '[') {
             return None;
         }
         items.push(CitationToken {

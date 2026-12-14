@@ -601,3 +601,33 @@ fn block_typing_shortcuts_respect_marker_and_length_boundaries() {
     let _ = d_long_q.smart_enter(DocPos::new(0, long_quote.len()), None);
     assert_eq!(d_long_q.block(0).data.block_type(), BlockType::Quote);
 }
+
+#[test]
+fn regression_parse_inlines_stays_linear_on_repeated_unclosed_openers() {
+    use std::time::{Duration, Instant};
+
+    let n = 8_000;
+    let cases = [
+        ("unclosed_u", "<u>".repeat(n)),
+        ("unclosed_bracket", "[".repeat(n)),
+        ("unclosed_image", "![".repeat(n)),
+        ("unclosed_citation", "[@".repeat(n)),
+        ("unclosed_footnote", "[^".repeat(n)),
+        ("unclosed_angle", "<".repeat(n)),
+        ("angle_single_close", format!("{}>", "<".repeat(n))),
+        ("bracket_single_close", format!("{}]", "[".repeat(n))),
+        ("citation_single_close", format!("{}]", "[@".repeat(n))),
+    ];
+    for (label, input) in cases {
+        let start = Instant::now();
+        let spans = folio_core::parse_inlines(&input, 0);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "parse_inlines({label}) took {elapsed:?} on n={n} (quadratic regression)"
+        );
+        if label != "citation_single_close" {
+            assert!(spans.is_empty(), "{label} should emit zero spans");
+        }
+    }
+}

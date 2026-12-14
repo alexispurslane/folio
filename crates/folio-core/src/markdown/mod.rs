@@ -7,7 +7,7 @@
 //! - `raw_to_display` and `display_to_raw` are monotonically non-decreasing and map within bounds.
 
 mod entity_tags;
-mod inlines;
+pub(crate) mod inlines;
 mod link_target;
 mod projection;
 

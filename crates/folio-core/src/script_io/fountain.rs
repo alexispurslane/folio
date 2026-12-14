@@ -556,29 +556,41 @@ fn sanitize_fountain_delimiters(input: &str) -> std::borrow::Cow<'_, str> {
 }
 
 fn convert_html_underline_to_fountain(input: &str) -> std::borrow::Cow<'_, str> {
+    use crate::markdown::inlines::{ForwardPos, find_ascii_ci_from};
+
     if !input.contains('<') {
         return std::borrow::Cow::Borrowed(input);
     }
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
     let mut changed = false;
+    let mut close_u = ForwardPos::default();
+    let mut next_under = ForwardPos::default();
+    let mut next_lt = ForwardPos::default();
+    let mut next_gt = ForwardPos::default();
+
     while i < input.len() {
         let rest = &input[i..];
         if rest.len() >= 7
-            && rest.is_char_boundary(3)
-            && rest[..3].eq_ignore_ascii_case("<u>")
-            && let Some(end) = find_closing_u_tag(&rest[3..])
+            && rest.as_bytes()[..3].eq_ignore_ascii_case(b"<u>")
+            && let Some(end) = close_u.next_from(i + 3, |s| find_ascii_ci_from(input, s, b"</u>"))
         {
-            let inner = &rest[3..3 + end];
-            if !inner.is_empty()
-                && !inner.contains('_')
-                && !inner.contains('<')
-                && !inner.contains('>')
-            {
+            let start = i + 3;
+            let blocked = end == start
+                || next_under
+                    .next_from(start, |s| input[s..].find('_').map(|r| s + r))
+                    .is_some_and(|p| p < end)
+                || next_lt
+                    .next_from(start, |s| input[s..].find('<').map(|r| s + r))
+                    .is_some_and(|p| p < end)
+                || next_gt
+                    .next_from(start, |s| input[s..].find('>').map(|r| s + r))
+                    .is_some_and(|p| p < end);
+            if !blocked {
                 out.push('_');
-                out.push_str(inner);
+                out.push_str(&input[start..end]);
                 out.push('_');
-                i += 3 + end + 4;
+                i = end + 4;
                 changed = true;
                 continue;
             }
@@ -592,19 +604,6 @@ fn convert_html_underline_to_fountain(input: &str) -> std::borrow::Cow<'_, str> 
     } else {
         std::borrow::Cow::Borrowed(input)
     }
-}
-
-fn find_closing_u_tag(haystack: &str) -> Option<usize> {
-    let last = haystack.len().checked_sub(4)?;
-    for idx in 0..=last {
-        if haystack.is_char_boundary(idx)
-            && haystack.is_char_boundary(idx + 4)
-            && haystack[idx..idx + 4].eq_ignore_ascii_case("</u>")
-        {
-            return Some(idx);
-        }
-    }
-    None
 }
 
 fn parse_title_page(input: &str) -> (Option<DocumentMetadata>, &str) {
@@ -765,6 +764,7 @@ fn parse_fountain_segment(
 ) {
     let lines: Vec<&str> = segment.split('\n').collect();
     let mut i = 0usize;
+    let mut next_note_close = crate::markdown::inlines::ForwardPos::default();
 
     while i < lines.len() {
         let trimmed = lines[i].trim();
@@ -772,7 +772,9 @@ fn parse_fountain_segment(
             i += 1;
             continue;
         }
-        if let Some(note_end) = try_consume_standalone_note(&lines, i, blocks, pending) {
+        if let Some(note_end) =
+            try_consume_standalone_note(&lines, i, &mut next_note_close, blocks, pending)
+        {
             i = note_end;
             continue;
         }
@@ -810,6 +812,7 @@ fn parse_fountain_segment(
 fn try_consume_standalone_note(
     lines: &[&str],
     start: usize,
+    next_note_close: &mut crate::markdown::inlines::ForwardPos,
     blocks: &mut [AnnotatedBlock],
     pending: &mut Vec<BlockComment>,
 ) -> Option<usize> {
@@ -826,26 +829,26 @@ fn try_consume_standalone_note(
         return Some(start + 1);
     }
 
-    let mut collected = String::from(rest);
-    let mut j = start + 1;
-    while j < lines.len() {
-        if let Some(close) = lines[j].find("]]") {
-            if !lines[j][close + 2..].trim().is_empty() {
-                return None;
-            }
-            collected.push('\n');
-            collected.push_str(&lines[j][..close]);
-            let note = collected.trim();
-            if !note.is_empty() {
-                attach_comment(blocks, pending, BlockComment::new(BlockFlags::CRITIQUE, note));
-            }
-            return Some(j + 1);
-        }
-        collected.push('\n');
-        collected.push_str(lines[j]);
-        j += 1;
+    // Locate the next line containing `]]` monotonically before allocating `collected`.
+    let close_line = next_note_close.next_from(start + 1, |from| {
+        (from..lines.len()).find(|&idx| lines[idx].contains("]]"))
+    })?;
+    let close = lines[close_line].find("]]")?;
+    if !lines[close_line][close + 2..].trim().is_empty() {
+        return None;
     }
-    None
+    let mut collected = String::from(rest);
+    for line in &lines[(start + 1)..close_line] {
+        collected.push('\n');
+        collected.push_str(line);
+    }
+    collected.push('\n');
+    collected.push_str(&lines[close_line][..close]);
+    let note = collected.trim();
+    if !note.is_empty() {
+        attach_comment(blocks, pending, BlockComment::new(BlockFlags::CRITIQUE, note));
+    }
+    Some(close_line + 1)
 }
 
 fn parse_single_line_element(trimmed: &str, next_line: Option<&str>) -> (BlockData, Vec<String>) {

@@ -577,14 +577,26 @@ impl StyledTextRun {
     }
 }
 
+#[derive(Default)]
+struct FdxStyleCursors {
+    star3: crate::markdown::inlines::ForwardPos,
+    star2: crate::markdown::inlines::ForwardPos,
+    star1: crate::markdown::inlines::ForwardPos,
+    under: crate::markdown::inlines::ForwardPos,
+    lt: crate::markdown::inlines::ForwardPos,
+    open_u: crate::markdown::inlines::ForwardPos,
+    close_u: crate::markdown::inlines::ForwardPos,
+}
+
 fn parse_inline_style_runs(input: &str) -> Vec<StyledTextRun> {
     let mut runs: Vec<StyledTextRun> = Vec::new();
     let mut plain_start = 0usize;
     let mut i = 0usize;
     let bytes = input.as_bytes();
+    let mut cursors = FdxStyleCursors::default();
 
     while i < bytes.len() {
-        if let Some((next_i, run)) = try_match_inline_style(input, i) {
+        if let Some((next_i, run)) = try_match_inline_style(input, i, &mut cursors) {
             if plain_start < i {
                 push_plain_run(&mut runs, &input[plain_start..i]);
             }
@@ -614,97 +626,124 @@ fn push_plain_run(runs: &mut Vec<StyledTextRun>, text: &str) {
     });
 }
 
-fn try_match_inline_style(input: &str, i: usize) -> Option<(usize, StyledTextRun)> {
+fn try_match_inline_style(
+    input: &str,
+    i: usize,
+    cursors: &mut FdxStyleCursors,
+) -> Option<(usize, StyledTextRun)> {
+    use crate::markdown::inlines::find_ascii_ci_from;
+
     let rest = &input[i..];
-    if let Some(after) = rest.strip_prefix("***")
-        && let Some(end) = after.find("***")
-        && end > 0
-    {
-        return Some((
-            i + 3 + end + 3,
-            StyledTextRun {
-                text: after[..end].to_owned(),
-                bold: true,
-                italic: true,
-                underline: false,
-            },
-        ));
+    if rest.starts_with("***") {
+        let start = i + 3;
+        if let Some(end) = cursors
+            .star3
+            .next_from(start, |s| input[s..].find("***").map(|r| s + r))
+            && end > start
+        {
+            return Some((
+                end + 3,
+                StyledTextRun {
+                    text: input[start..end].to_owned(),
+                    bold: true,
+                    italic: true,
+                    underline: false,
+                },
+            ));
+        }
     }
-    if let Some(after) = rest.strip_prefix("**")
-        && let Some(end) = after.find("**")
-        && end > 0
-    {
-        return Some((
-            i + 2 + end + 2,
-            StyledTextRun {
-                text: after[..end].to_owned(),
-                bold: true,
-                italic: false,
-                underline: false,
-            },
-        ));
+    if rest.starts_with("**") {
+        let start = i + 2;
+        if let Some(end) = cursors
+            .star2
+            .next_from(start, |s| input[s..].find("**").map(|r| s + r))
+            && end > start
+        {
+            return Some((
+                end + 2,
+                StyledTextRun {
+                    text: input[start..end].to_owned(),
+                    bold: true,
+                    italic: false,
+                    underline: false,
+                },
+            ));
+        }
     }
     if let Some(after) = rest.strip_prefix('*')
         && !after.starts_with('*')
-        && let Some(end) = after.find('*')
-        && end > 0
     {
-        return Some((
-            i + 1 + end + 1,
-            StyledTextRun {
-                text: after[..end].to_owned(),
-                bold: false,
-                italic: true,
-                underline: false,
-            },
-        ));
+        let start = i + 1;
+        if let Some(end) = cursors
+            .star1
+            .next_from(start, |s| input[s..].find('*').map(|r| s + r))
+            && end > start
+        {
+            return Some((
+                end + 1,
+                StyledTextRun {
+                    text: input[start..end].to_owned(),
+                    bold: false,
+                    italic: true,
+                    underline: false,
+                },
+            ));
+        }
     }
     if let Some(after) = rest.strip_prefix('_')
         && !input[..i].ends_with('_')
         && !after.starts_with('_')
-        && let Some(end) = after.find('_')
-        && end > 0
-        && !after[end + 1..].starts_with('_')
-        && !after[..end].contains('<')
     {
-        return Some((
-            i + 1 + end + 1,
-            StyledTextRun {
-                text: after[..end].to_owned(),
-                bold: false,
-                italic: false,
-                underline: true,
-            },
-        ));
-    }
-    if rest.as_bytes().get(..3).is_some_and(|b| b.eq_ignore_ascii_case(b"<u>"))
-        && let Some(end) = find_ascii_case_insensitive(&rest[3..], "</u>")
-        && end > 0
-        && find_ascii_case_insensitive(&rest[3..3 + end], "<u>").is_none()
-    {
-        return Some((
-            i + 3 + end + 4,
-            StyledTextRun {
-                text: rest[3..3 + end].to_owned(),
-                bold: false,
-                italic: false,
-                underline: true,
-            },
-        ));
-    }
-    None
-}
-
-fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
-    if needle.len() > haystack.len() {
-        return None;
-    }
-    for idx in 0..=haystack.len() - needle.len() {
-        if haystack.is_char_boundary(idx)
-            && haystack.is_char_boundary(idx + needle.len())
-            && haystack[idx..idx + needle.len()].eq_ignore_ascii_case(needle)
+        let start = i + 1;
+        if let Some(end) = cursors
+            .under
+            .next_from(start, |s| input[s..].find('_').map(|r| s + r))
+            && end > start
+            && !input[end + 1..].starts_with('_')
         {
-            return Some(idx);
+            let has_lt = cursors
+                .lt
+                .next_from(start, |s| input[s..].find('<').map(|r| s + r))
+                .is_some_and(|p| p < end);
+            if !has_lt {
+                return Some((
+                    end + 1,
+                    StyledTextRun {
+                        text: input[start..end].to_owned(),
+                        bold: false,
+                        italic: false,
+                        underline: true,
+                    },
+                ));
+            }
+        }
+    }
+    if rest
+        .as_bytes()
+        .get(..3)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"<u>"))
+    {
+        let start = i + 3;
+        if let Some(end) = cursors
+            .close_u
+            .next_from(start, |s| find_ascii_ci_from(input, s, b"</u>"))
+            && end > start
+        {
+            let nested_open = cursors
+                .open_u
+                .next_from(start, |s| find_ascii_ci_from(input, s, b"<u>"))
+                .is_some_and(|p| p < end);
+            if !nested_open {
+                return Some((
+                    end + 4,
+                    StyledTextRun {
+                        text: input[start..end].to_owned(),
+                        bold: false,
+                        italic: false,
+                        underline: true,
+                    },
+                ));
+            }
         }
     }
     None
