@@ -260,6 +260,9 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, u16> {
         }
         buf.extend_from_slice(&chunk[..n]);
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            if pos > MAX_HEADER_BYTES {
+                return Err(431);
+            }
             header_end = pos;
             break;
         }

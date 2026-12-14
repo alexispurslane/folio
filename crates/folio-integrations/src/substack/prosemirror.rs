@@ -440,7 +440,7 @@ impl<'a> ProseMirrorEncoder<'a> {
             return;
         }
 
-        let marks = build_marks(active, false);
+        let marks = build_marks(active);
         out.push(make_text_node(slice, marks));
     }
 
@@ -454,7 +454,7 @@ impl<'a> ProseMirrorEncoder<'a> {
             InlineMathFallback::Unicode(rendered) => {
                 self.notice.inline_math_unicode_count += 1;
                 if !rendered.is_empty() {
-                    out.push(make_text_node(&rendered, build_marks(active, false)));
+                    out.push(make_text_node(&rendered, build_marks(active)));
                 }
             }
             InlineMathFallback::Code(raw) => {
@@ -507,11 +507,8 @@ fn collect_facet_boundaries(ft: &FacetedText) -> Vec<usize> {
     pts.into_iter().collect()
 }
 
-fn build_marks(active: &[&CommonFacet], force_code: bool) -> Vec<Value> {
-    let has_code = force_code
-        || active
-            .iter()
-            .any(|f| matches!(f.kind, FacetKind::Code));
+fn build_marks(active: &[&CommonFacet]) -> Vec<Value> {
+    let has_code = active.iter().any(|f| matches!(f.kind, FacetKind::Code));
     // Substack's ProseMirror schema sets `excludes: "_"` on `code`, so `code` cannot share a text
     // node with any other mark.
     if has_code {

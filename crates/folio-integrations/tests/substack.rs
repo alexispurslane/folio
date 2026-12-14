@@ -3,12 +3,15 @@
 //! authenticated one-shot `127.0.0.1` browser-extension bridge).
 
 use folio_core::{BlockData, DocumentBuffer};
-use folio_integrations::publish::extract_common_publish_doc;
+use folio_integrations::publish::{
+    CommonBlock, CommonFacet, CommonPublishDoc, FacetKind, FacetedText, extract_common_publish_doc,
+};
 use folio_integrations::substack::{
     DiscoveredSubstackPublication, InlineMathFallback, RasterizedBlockImage,
     SUBSTACK_LATEX_MAX_CHARS, SubstackAccountConfig, SubstackBridgeServer, SubstackBuildArgs,
-    SubstackPublication, analyze_substack_conversions, build_substack_draft_payload,
-    convert_inline_math_for_substack, normalize_substack_publication_url,
+    SubstackConversionNotice, SubstackPublication, analyze_substack_conversions,
+    build_substack_draft_payload, convert_inline_math_for_substack, is_substack_subdomain_host,
+    normalize_substack_publication_url, parse_substack_target_id,
     substack_blocks_requiring_rasterization, substack_target_id,
 };
 use proptest::prelude::*;
@@ -73,6 +76,18 @@ fn given_substack_urls_and_slugs_when_normalized_then_accepts_valid_origins_and_
         "https://alexis.substack.com"
     );
     assert_eq!(
+        normalize_substack_publication_url("good-123").expect("hyphenated slug"),
+        "https://good-123.substack.com"
+    );
+    assert_eq!(
+        normalize_substack_publication_url("alexis.substack.com").expect("bare subdomain"),
+        "https://alexis.substack.com"
+    );
+    assert_eq!(
+        normalize_substack_publication_url("essays.example.org").expect("bare custom domain"),
+        "https://essays.example.org"
+    );
+    assert_eq!(
         normalize_substack_publication_url("Alexis.Substack.com/publish/posts?foo=1#bar")
             .expect("subdomain url"),
         "https://alexis.substack.com"
@@ -82,15 +97,40 @@ fn given_substack_urls_and_slugs_when_normalized_then_accepts_valid_origins_and_
             .expect("custom domain"),
         "https://essays.example.org"
     );
+    assert_eq!(
+        parse_substack_target_id("substack:https://alexis.substack.com"),
+        Some("https://alexis.substack.com")
+    );
+    assert_eq!(
+        parse_substack_target_id("at://did:plc:abc/site.standard.publication/r1"),
+        None
+    );
+    assert!(is_substack_subdomain_host("alexis.substack.com"));
+    assert!(!is_substack_subdomain_host(".substack.com"));
+    assert!(!is_substack_subdomain_host("a.b.substack.com"));
+    assert!(!is_substack_subdomain_host("substack.com"));
+    assert!(!is_substack_subdomain_host("essays.example.org"));
 
+    let too_long_slug = "a".repeat(64);
     for bad in [
         "",
         "   ",
+        "-leading",
+        "trailing-",
+        "bad_slug",
+        too_long_slug.as_str(),
+        "a/b",
+        "foo:bar",
         "javascript:alert(1)",
         "file:///etc/passwd",
         "http://insecure.example.com",
         "https://user:pass@alexis.substack.com",
+        "https://onlyuser@alexis.substack.com",
+        "https://:onlypass@alexis.substack.com",
+        "https://127.0.0.1",
+        "https://localhost",
         "https://substack.com",
+        "https://www.substack.com",
         "not a url with spaces",
     ] {
         assert!(
@@ -98,6 +138,64 @@ fn given_substack_urls_and_slugs_when_normalized_then_accepts_valid_origins_and_
             "expected {bad:?} to be rejected"
         );
     }
+
+    let default_sub = SubstackPublication::from_url("alexis", None).expect("default slug pub");
+    assert_eq!(default_sub.name, "Alexis");
+    let default_custom =
+        SubstackPublication::from_url("https://notes.example.org", None).expect("default custom");
+    assert_eq!(default_custom.name, "notes.example.org");
+}
+
+#[test]
+fn given_substack_conversion_notice_when_formatted_then_tracks_empty_singular_plural_and_combined_counts()
+{
+    let empty = SubstackConversionNotice::default();
+    assert!(empty.is_empty());
+    assert_eq!(empty.summary_label(), None);
+
+    let one_table = SubstackConversionNotice {
+        rasterized_table_count: 1,
+        ..SubstackConversionNotice::default()
+    };
+    assert!(!one_table.is_empty());
+    assert_eq!(
+        one_table.summary_label().as_deref(),
+        Some("Substack: 1 table rendered as PNG")
+    );
+
+    let two_tables_two_math = SubstackConversionNotice {
+        rasterized_table_count: 2,
+        rasterized_math_count: 2,
+        inline_math_unicode_count: 1,
+        inline_math_code_count: 2,
+    };
+    assert!(!two_tables_two_math.is_empty());
+    assert_eq!(
+        two_tables_two_math.summary_label().as_deref(),
+        Some(
+            "Substack: 2 tables rendered as PNG · 2 long equations rendered as PNG · 3 inline equations converted"
+        )
+    );
+
+    let one_math = SubstackConversionNotice {
+        rasterized_math_count: 1,
+        ..SubstackConversionNotice::default()
+    };
+    assert!(!one_math.is_empty());
+    assert_eq!(
+        one_math.summary_label().as_deref(),
+        Some("Substack: 1 long equation rendered as PNG")
+    );
+
+    let one_code = SubstackConversionNotice {
+        inline_math_code_count: 1,
+        ..SubstackConversionNotice::default()
+    };
+    assert!(!one_code.is_empty());
+    assert_eq!(
+        one_code.summary_label().as_deref(),
+        Some("Substack: 1 inline equation converted")
+    );
 }
 
 #[test]
@@ -146,14 +244,29 @@ fn given_inline_math_expressions_when_converted_then_simple_maps_to_unicode_and_
         InlineMathFallback::Unicode("α₁ + β₂ ≤ ∞".to_owned())
     );
     assert_eq!(
-        convert_inline_math_for_substack(r"x \to y \times z^{-1}"),
-        InlineMathFallback::Unicode("x → y × z⁻¹".to_owned())
+        convert_inline_math_for_substack(r"x \to y \times z^{-1} + {w}"),
+        InlineMathFallback::Unicode("x → y × z⁻¹ + w".to_owned())
+    );
+    // Cover all superscripts, subscripts, and escaped LaTeX punctuation/spacing commands
+    assert_eq!(
+        convert_inline_math_for_substack("a^{0123456789+-=()ni} + b"),
+        InlineMathFallback::Unicode("a⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿⁱ + b".to_owned())
+    );
+    assert_eq!(
+        convert_inline_math_for_substack("a_{0123456789+-=()aeijkmnoprstuvx} + b"),
+        InlineMathFallback::Unicode("a₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑᵢⱼₖₘₙₒₚᵣₛₜᵤᵥₓ + b".to_owned())
+    );
+    assert_eq!(
+        convert_inline_math_for_substack(r"a\,b\;c\:d\ e\!f\{g\}h\%i\|j"),
+        InlineMathFallback::Unicode("a b c d ef{g}h%i‖j".to_owned())
     );
 
-    // Structural macros cannot become clean plain Unicode and stay readable inline code
-    match convert_inline_math_for_substack(r"\frac{a+b}{c+d}") {
-        InlineMathFallback::Code(s) => assert!(s.contains(r"\frac{a+b}{c+d}")),
-        other => panic!("expected Code fallback for \\frac, got {other:?}"),
+    // Structural macros and unsupported scripts cannot become plain Unicode and stay readable code
+    for raw in [r"\frac{a+b}{c+d}", "x^{{2}} + y", "x^{}"] {
+        match convert_inline_math_for_substack(raw) {
+            InlineMathFallback::Code(s) => assert_eq!(s, raw),
+            other => panic!("expected Code fallback for {raw:?}, got {other:?}"),
+        }
     }
 }
 
@@ -167,7 +280,7 @@ fn given_rich_essay_when_converted_to_prosemirror_then_emits_valid_nodes_code_ex
     let doc = DocumentBuffer::from_blocks(vec![
         BlockData::heading(1, "Essay Title"),
         BlockData::text(
-            "Intro with **bold**, *italic*, **[`code_link`](https://example.com)**, $E = mc^2$, and note[^n1].",
+            "Intro with **bold**, *italic*, ~~strike~~, [site](https://site.test), **[`code_link`](https://example.com)**, $E = mc^2$, $\\frac{a}{b}$, and note[^n1].",
         ),
         BlockData::quote("Quoted insight."),
         BlockData::bullet_item("Bullet one"),
@@ -181,7 +294,13 @@ fn given_rich_essay_when_converted_to_prosemirror_then_emits_valid_nodes_code_ex
             path: "diagram.png".into(),
             raw_edit: None,
         },
+        BlockData::Image {
+            alt: "".into(),
+            path: "diagram.png".into(),
+            raw_edit: None,
+        },
         BlockData::text("[^n1]: Footnote with *emphasis*."),
+        BlockData::text("[^orphan]: Unreferenced note."),
     ]);
 
     let common = extract_common_publish_doc(&doc.snapshot(), Some(tmp.path()), "Essay.md");
@@ -197,49 +316,258 @@ fn given_rich_essay_when_converted_to_prosemirror_then_emits_valid_nodes_code_ex
 
     assert_eq!(notice_preview, notice_built);
     assert_eq!(notice_built.inline_math_unicode_count, 1);
-    assert_eq!(notice_built.inline_math_code_count, 0);
+    assert_eq!(notice_built.inline_math_code_count, 1);
     assert_eq!(notice_built.rasterized_table_count, 0);
     assert_eq!(notice_built.rasterized_math_count, 0);
     assert!(notice_built.summary_label().is_some());
     assert_eq!(payload.existing_draft_id.as_deref(), Some("998877"));
+    // Reused local image must deduplicate into one uploaded payload with real filename/dimensions.
     assert_eq!(payload.images.len(), 1);
+    assert_eq!(payload.images[0].filename, "diagram.png");
     assert_eq!(payload.images[0].mime_type, "image/png");
+    assert_eq!((payload.images[0].width, payload.images[0].height), (2, 2));
 
     let body: Value = serde_json::from_str(&payload.draft_body_json).expect("valid JSON");
     assert_eq!(body["type"], "doc");
 
     let mut nodes = Vec::new();
     collect_prosemirror_nodes(&body, &mut nodes);
+    assert_prosemirror_marks_and_code_exclusion(&nodes);
+    assert_prosemirror_blocks_images_and_footnotes(&nodes, &payload.draft_body_json);
 
-    // Every text node carrying `code` mark must have zero conflicting marks (`excludes: "_"`)
-    for node in &nodes {
+    // Empty local image and missing local image must fail cleanly
+    let empty_img = tmp.path().join("empty.png");
+    std::fs::write(&empty_img, b"").expect("write empty image");
+    let bad_doc = DocumentBuffer::from_blocks(vec![BlockData::Image {
+        alt: "Empty".into(),
+        path: "empty.png".into(),
+        raw_edit: None,
+    }]);
+    let bad_common = extract_common_publish_doc(&bad_doc.snapshot(), Some(tmp.path()), "Bad.md");
+    assert!(
+        build_substack_draft_payload(&SubstackBuildArgs {
+            doc: &bad_common,
+            publication_url: "https://alexis.substack.com",
+            existing_draft_id: None,
+            rasterized_blocks: &BTreeMap::new(),
+        })
+        .is_err()
+    );
+}
+
+fn assert_prosemirror_marks_and_code_exclusion(nodes: &[&Value]) {
+    for node in nodes {
         if node.get("type").and_then(Value::as_str) == Some("text")
             && let Some(marks) = node.get("marks").and_then(Value::as_array)
-        {
-            let has_code = marks
+            && marks
                 .iter()
-                .any(|m| m.get("type").and_then(Value::as_str) == Some("code"));
-            if has_code {
-                assert_eq!(
-                    marks.len(),
-                    1,
-                    "code mark must exclude all other marks: {node}"
-                );
-            }
+                .any(|m| m.get("type").and_then(Value::as_str) == Some("code"))
+        {
+            assert_eq!(
+                marks.len(),
+                1,
+                "code mark must exclude all other marks: {node}"
+            );
         }
     }
+    let has_mark = |ty: &str| {
+        nodes.iter().any(|n| {
+            n.get("marks")
+                .and_then(Value::as_array)
+                .is_some_and(|ms| ms.iter().any(|m| m["type"] == ty))
+        })
+    };
+    assert!(has_mark("strong"), "bold mark missing");
+    assert!(has_mark("em"), "italic mark missing");
+    assert!(has_mark("strikethrough"), "strikethrough mark missing");
+    let has_link = nodes.iter().any(|n| {
+        n.get("marks")
+            .and_then(Value::as_array)
+            .is_some_and(|ms| {
+                ms.iter()
+                    .any(|m| m["type"] == "link" && m["attrs"]["href"] == "https://site.test")
+            })
+    });
+    assert!(has_link, "link mark with href missing");
+    let has_code_math = nodes.iter().any(|n| {
+        n.get("text").and_then(Value::as_str) == Some(r"\frac{a}{b}")
+            && n.get("marks")
+                .and_then(Value::as_array)
+                .is_some_and(|ms| ms.len() == 1 && ms[0]["type"] == "code")
+    });
+    assert!(
+        has_code_math,
+        "structural inline math fallback must emit text node with exclusive code mark"
+    );
+}
 
-    // Native latex_block, horizontal_rule, captionedImage placeholder, footnoteAnchor, and footnote present
-    assert!(nodes.iter().any(|n| n["type"] == "latex_block"));
-    assert!(nodes.iter().any(|n| n["type"] == "horizontal_rule"));
-    assert!(nodes.iter().any(|n| n["type"] == "captionedImage"));
-    assert!(nodes.iter().any(|n| {
-        n["type"] == "image2"
-            && n["attrs"]["src"] == format!("folio-upload://{}", payload.images[0].placeholder_id)
-    }));
+fn assert_prosemirror_blocks_images_and_footnotes(nodes: &[&Value], draft_body_json: &str) {
+    for ty in [
+        "bullet_list",
+        "ordered_list",
+        "blockquote",
+        "code_block",
+        "latex_block",
+        "horizontal_rule",
+    ] {
+        assert!(
+            nodes.iter().any(|n| n["type"] == ty),
+            "expected ProseMirror node type {ty}"
+        );
+    }
+    let captioned_imgs: Vec<&Value> = nodes
+        .iter()
+        .copied()
+        .filter(|n| n["type"] == "captionedImage")
+        .collect();
+    assert_eq!(captioned_imgs.len(), 2);
+    assert_eq!(
+        captioned_imgs[0]["content"][0]["attrs"]["alt"],
+        "System diagram"
+    );
+    assert_eq!(captioned_imgs[0]["content"][0]["attrs"]["width"], 2);
+    assert_eq!(captioned_imgs[0]["content"][0]["attrs"]["height"], 2);
+    assert_eq!(captioned_imgs[0]["content"][1]["type"], "caption");
+    assert!(captioned_imgs[1]["content"][0]["attrs"].get("alt").is_none());
+    assert_eq!(captioned_imgs[1]["content"].as_array().map(Vec::len), Some(1));
+
     assert!(nodes.iter().any(|n| n["type"] == "footnoteAnchor" && n["attrs"]["number"] == 1));
     assert!(nodes.iter().any(|n| n["type"] == "footnote" && n["attrs"]["number"] == 1));
-    assert!(payload.draft_body_json.contains("E = mc²"));
+    assert!(
+        !draft_body_json.contains("[^n1]:"),
+        "referenced footnote definition must not also appear as fallback paragraph"
+    );
+    assert!(
+        draft_body_json.contains("Unreferenced note."),
+        "unreferenced footnote definition must stay as a readable paragraph"
+    );
+    assert!(draft_body_json.contains("E = mc²"));
+}
+
+#[test]
+fn given_exact_latex_limit_and_over_limit_and_table_alt_and_facet_edge_cases_when_built_then_boundaries_hold()
+{
+    // Exact limit (950 chars) stays native latex_block; 951 chars must rasterize.
+    let exact_limit_tex = "x".repeat(SUBSTACK_LATEX_MAX_CHARS);
+    let over_limit_tex = "x".repeat(SUBSTACK_LATEX_MAX_CHARS + 1);
+    let doc = DocumentBuffer::from_blocks(vec![
+        BlockData::latex(exact_limit_tex),
+        BlockData::latex(over_limit_tex),
+        BlockData::Table {
+            headers: vec!["Metric".into(), "Value".into()],
+            rows: vec![vec!["a".into(), "1".into()], vec!["b".into(), "2".into()]],
+            raw_edit: None,
+        },
+        BlockData::Table {
+            headers: vec!["".into()],
+            rows: vec![vec!["only".into()]],
+            raw_edit: None,
+        },
+    ]);
+    let common = extract_common_publish_doc(&doc.snapshot(), None, "Boundaries.md");
+    let needed = substack_blocks_requiring_rasterization(&common);
+    assert_eq!(needed, vec![1, 2, 3], "exact 950-char math must NOT rasterize");
+
+    let png = tiny_png_bytes();
+    let mut rasterized = BTreeMap::new();
+    rasterized.insert(
+        1,
+        RasterizedBlockImage {
+            png_bytes: png.clone(),
+            width: 0,
+            height: 200,
+        },
+    );
+    rasterized.insert(
+        2,
+        RasterizedBlockImage {
+            png_bytes: png.clone(),
+            width: 640,
+            height: 200,
+        },
+    );
+    rasterized.insert(
+        3,
+        RasterizedBlockImage {
+            png_bytes: png,
+            width: 320,
+            height: 0,
+        },
+    );
+    let (payload, notice) = build_substack_draft_payload(&SubstackBuildArgs {
+        doc: &common,
+        publication_url: "https://alexis.substack.com",
+        existing_draft_id: None,
+        rasterized_blocks: &rasterized,
+    })
+    .expect("build boundary payload");
+    assert_eq!(notice.rasterized_math_count, 1);
+    assert_eq!(notice.rasterized_table_count, 2);
+    let body: Value = serde_json::from_str(&payload.draft_body_json).expect("json");
+    let mut nodes = Vec::new();
+    collect_prosemirror_nodes(&body, &mut nodes);
+    assert_eq!(
+        nodes.iter().filter(|n| n["type"] == "latex_block").count(),
+        1
+    );
+    let imgs: Vec<&Value> = nodes
+        .iter()
+        .copied()
+        .filter(|n| n["type"] == "image2")
+        .collect();
+    assert_eq!(imgs.len(), 3);
+    assert!(imgs[0]["attrs"].get("width").is_none());
+    assert_eq!(imgs[1]["attrs"]["width"], 640);
+    assert_eq!(imgs[1]["attrs"]["height"], 200);
+    assert_eq!(imgs[1]["attrs"]["alt"], "Table: Metric, Value (2 rows)");
+    assert!(imgs[2]["attrs"].get("height").is_none());
+    assert_eq!(imgs[2]["attrs"]["alt"], "Table (1 rows)");
+
+    // Overlapping links keep first href; zero-width and out-of-range facets and empty inline math are ignored safely.
+    let synthetic = CommonPublishDoc {
+        title: "Synthetic".into(),
+        slug: "synthetic".into(),
+        description: None,
+        tags: Vec::new(),
+        markdown: "hello world".into(),
+        text_content: "hello world".into(),
+        local_images: Vec::new(),
+        doc_dir: None,
+        blocks: vec![CommonBlock::Paragraph(FacetedText {
+            plaintext: "hello world".into(),
+            facets: vec![
+                CommonFacet {
+                    byte_start: 0,
+                    byte_end: 5,
+                    kind: FacetKind::Link("https://first.example".into()),
+                },
+                CommonFacet {
+                    byte_start: 0,
+                    byte_end: 5,
+                    kind: FacetKind::Link("https://second.example".into()),
+                },
+                CommonFacet {
+                    byte_start: 5,
+                    byte_end: 5,
+                    kind: FacetKind::Bold,
+                },
+                CommonFacet {
+                    byte_start: 6,
+                    byte_end: 11,
+                    kind: FacetKind::InlineMath { tex: "".into() },
+                },
+            ],
+        })],
+    };
+    let (syn_payload, _) = build_substack_draft_payload(&SubstackBuildArgs {
+        doc: &synthetic,
+        publication_url: "https://alexis.substack.com",
+        existing_draft_id: None,
+        rasterized_blocks: &BTreeMap::new(),
+    })
+    .expect("build synthetic");
+    assert!(syn_payload.draft_body_json.contains("https://first.example"));
+    assert!(!syn_payload.draft_body_json.contains("https://second.example"));
 }
 
 #[test]
@@ -381,7 +709,7 @@ fn given_running_draft_bridge_when_mock_extension_fetches_job_images_and_posts_r
     });
 
     let res = bridge
-        .wait_for_draft_result(Duration::from_secs(5))
+        .wait_for_draft_result(Duration::from_millis(900))
         .expect("verified bridge result");
     client.join().expect("client thread");
 
@@ -390,7 +718,55 @@ fn given_running_draft_bridge_when_mock_extension_fetches_job_images_and_posts_r
 }
 
 #[test]
-fn given_running_bridge_when_attacker_sends_bad_token_web_origin_or_phishing_redirect_then_rejects_all()
+fn given_custom_domain_bridge_when_extension_posts_large_chunked_result_then_verifies_exact_host() {
+    let doc = DocumentBuffer::from_blocks(vec![BlockData::text("Custom domain post")]);
+    let common = extract_common_publish_doc(&doc.snapshot(), None, "Custom.md");
+    let (payload, _) = build_substack_draft_payload(&SubstackBuildArgs {
+        doc: &common,
+        publication_url: "https://notes.example.org",
+        existing_draft_id: None,
+        rasterized_blocks: &BTreeMap::new(),
+    })
+    .expect("payload");
+    let bridge = SubstackBridgeServer::start_draft_job(payload).expect("start bridge");
+    let port = bridge.port();
+    let token = bridge.token().to_owned();
+
+    let client = thread::spawn(move || {
+        // Send a > 4096-byte JSON body split across multiple TCP writes to exercise chunked body reads.
+        let padding = " ".repeat(6000);
+        let res_body = format!(
+            "{{\"ok\":true,\"draft_id\":\"77\",\"draft_url\":\"https://notes.example.org/publish/post/77\",\"pad\":\"{padding}\"}}"
+        );
+        let head = format!(
+            "POST /v1/result HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: chrome-extension://abcdef\r\nX-Folio-Bridge-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            res_body.len()
+        );
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        stream.write_all(head.as_bytes()).expect("write head");
+        for chunk in res_body.as_bytes().chunks(1024) {
+            stream.write_all(chunk).expect("write chunk");
+            thread::sleep(Duration::from_millis(2));
+        }
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).expect("read resp");
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(resp_str.starts_with("HTTP/1.1 200 OK\r\n"));
+    });
+
+    let res = bridge
+        .wait_for_draft_result(Duration::from_millis(900))
+        .expect("custom domain draft result");
+    client.join().expect("client thread");
+    assert_eq!(res.draft_id, "77");
+    assert_eq!(res.draft_url, "https://notes.example.org/publish/post/77");
+}
+
+#[test]
+fn given_running_bridge_when_attacker_sends_bad_token_web_origin_limits_or_phishing_redirect_then_rejects_all()
 {
     let doc = DocumentBuffer::from_blocks(vec![BlockData::text("Hello world")]);
     let common = extract_common_publish_doc(&doc.snapshot(), None, "Sec.md");
@@ -407,14 +783,29 @@ fn given_running_bridge_when_attacker_sends_bad_token_web_origin_or_phishing_red
     let token = bridge.token().to_owned();
 
     let client = thread::spawn(move || {
-        // 1. Missing/wrong token rejected with 403
-        let (s1, _, _) = send_raw_http(
+        // 1a. Short wrong token rejected with 403 Forbidden
+        let (s1, h1, _) = send_raw_http(
             port,
             &format!(
                 "GET /v1/job HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Folio-Bridge-Token: wrong\r\nConnection: close\r\n\r\n"
             ),
         );
         assert_eq!(s1, 403);
+        assert!(h1.starts_with("HTTP/1.1 403 Forbidden"));
+
+        // 1b. Exact same-length wrong token must also be rejected with 403 Forbidden (constant-time byte check)
+        let mut same_len_bad = token.as_bytes().to_vec();
+        if let Some(last) = same_len_bad.last_mut() {
+            *last = if *last == b'A' { b'B' } else { b'A' };
+        }
+        let same_len_bad = String::from_utf8(same_len_bad).expect("ascii token");
+        let (s1b, _, _) = send_raw_http(
+            port,
+            &format!(
+                "GET /v1/job HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Folio-Bridge-Token: {same_len_bad}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert_eq!(s1b, 403);
 
         // 2. Arbitrary web Origin rejected with 403 even with valid token
         let (s2, _, _) = send_raw_http(
@@ -425,14 +816,65 @@ fn given_running_bridge_when_attacker_sends_bad_token_web_origin_or_phishing_red
         );
         assert_eq!(s2, 403);
 
-        // 3. Phishing draft_url on unrelated host rejected with 400
+        // 3. Unknown short route rejected with 404 Not Found
+        let (s_nf, h_nf, b_nf) = send_raw_http(
+            port,
+            &format!(
+                "GET /v1/bad HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Folio-Bridge-Token: {token}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert_eq!(s_nf, 404);
+        assert!(h_nf.starts_with("HTTP/1.1 404 Not Found"));
+        assert!(String::from_utf8_lossy(&b_nf).contains("\"not found\""));
+
+        // 4. Oversized headers (> 16 KiB) rejected with 431; oversized Content-Length (> 256 KiB) rejected with 413
+        let big_hdr = "X".repeat(17 * 1024);
+        let (s_431, h_431, _) = send_raw_http(
+            port,
+            &format!(
+                "GET /v1/job HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Pad: {big_hdr}\r\nX-Folio-Bridge-Token: {token}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert_eq!(s_431, 431);
+        assert!(h_431.starts_with("HTTP/1.1 431 Request Header Fields Too Large"));
+
+        let (s_413, h_413, _) = send_raw_http(
+            port,
+            &format!(
+                "POST /v1/result HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Folio-Bridge-Token: {token}\r\nContent-Length: 262145\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert_eq!(s_413, 413);
+        assert!(h_413.starts_with("HTTP/1.1 413 Payload Too Large"));
+
+        // 5. Truncated body (EOF before Content-Length) rejected with 400 Bad Request
+        let mut trunc = TcpStream::connect(("127.0.0.1", port)).expect("connect trunc");
+        trunc
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        trunc
+            .write_all(
+                format!(
+                    "POST /v1/result HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Folio-Bridge-Token: {token}\r\nContent-Length: 500\r\nConnection: close\r\n\r\nshort"
+                )
+                .as_bytes(),
+            )
+            .expect("write trunc");
+        let _ = trunc.shutdown(std::net::Shutdown::Write);
+        let mut trunc_resp = Vec::new();
+        trunc.read_to_end(&mut trunc_resp).expect("read trunc");
+        assert!(
+            String::from_utf8_lossy(&trunc_resp).starts_with("HTTP/1.1 400 Bad Request")
+        );
+
+        // 6. Phishing draft_url on unrelated host rejected with 400 Bad Request
         let evil_body = json!({
             "ok": true,
             "draft_id": "123",
             "draft_url": "https://evil.example.com/phish"
         })
         .to_string();
-        let (s3, _, _) = send_raw_http(
+        let (s3, h3, _) = send_raw_http(
             port,
             &format!(
                 "POST /v1/result HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Folio-Bridge-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{evil_body}",
@@ -440,10 +882,11 @@ fn given_running_bridge_when_attacker_sends_bad_token_web_origin_or_phishing_red
             ),
         );
         assert_eq!(s3, 400);
+        assert!(h3.starts_with("HTTP/1.1 400 Bad Request"));
 
-        // 4. Clean error report terminates bridge cleanly
+        // 7. Clean error report terminates bridge cleanly with 200 OK
         let err_body = json!({ "ok": false, "error": "Please sign in to Substack first." }).to_string();
-        let (s4, _, _) = send_raw_http(
+        let (s4, h4, _) = send_raw_http(
             port,
             &format!(
                 "POST /v1/result HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Folio-Bridge-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
@@ -451,10 +894,11 @@ fn given_running_bridge_when_attacker_sends_bad_token_web_origin_or_phishing_red
             ),
         );
         assert_eq!(s4, 200);
+        assert!(h4.starts_with("HTTP/1.1 200 OK"));
     });
 
     let err = bridge
-        .wait_for_draft_result(Duration::from_secs(5))
+        .wait_for_draft_result(Duration::from_millis(900))
         .expect_err("error payload must surface as Err");
     client.join().expect("client thread");
     assert!(err.to_string().contains("sign in"));
@@ -493,7 +937,7 @@ fn given_running_discover_bridge_when_mock_extension_posts_publications_then_ret
     });
 
     let pubs = bridge
-        .wait_for_discover_result(Duration::from_secs(5))
+        .wait_for_discover_result(Duration::from_millis(900))
         .expect("discovered pubs");
     client.join().expect("client thread");
 
