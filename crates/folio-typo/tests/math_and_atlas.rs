@@ -267,3 +267,72 @@ fn sum_glyph_ink(atlas: &GlyphAtlas, ag: folio_typo::AtlasGlyph) -> u64 {
     }
     total
 }
+
+#[test]
+fn regression_math_binary_minus_spacing_cube_root_and_non_finite_font_size() {
+    let fonts = FontLibrary::load_default();
+    let math_data = fonts.math_font_data.expect("STIX Two Math must be bundled");
+    let math = MathLayoutEngine::new(math_data, 0);
+
+    // 1. Binary minus `a - b` must receive spaced-operator padding just like `a + b`.
+    let plus = math.layout("a + b", 20.0, false);
+    let minus = math.layout("a - b", 20.0, false);
+    assert_eq!(plus.glyphs.len(), 3);
+    assert_eq!(minus.glyphs.len(), 3);
+    let plus_gap_l = plus.glyphs[1].x - plus.glyphs[0].x;
+    let minus_gap_l = minus.glyphs[1].x - minus.glyphs[0].x;
+    assert!(
+        (minus_gap_l - plus_gap_l).abs() < 1.5,
+        "binary minus left gap ({minus_gap_l:.2}) should match plus left gap ({plus_gap_l:.2})"
+    );
+    assert!(
+        (minus.width - plus.width).abs() < 2.0,
+        "a - b width ({:.2}) should match a + b width ({:.2})",
+        minus.width,
+        plus.width
+    );
+
+    // 2. Cube root `\sqrt[3]{x}` must render the optional root degree glyph.
+    let cube_root = math.layout(r"\sqrt[3]{x}", 20.0, true);
+    let sq_root = math.layout(r"\sqrt{x}", 20.0, true);
+    assert!(
+        cube_root.glyphs.len() > sq_root.glyphs.len(),
+        "cube root ({}) must emit root degree glyph beyond square root ({})",
+        cube_root.glyphs.len(),
+        sq_root.glyphs.len()
+    );
+
+    // 3. Non-finite or non-positive font_size must clamp to finite positive layout geometry.
+    for bad_size in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -12.0] {
+        let laid = math.layout(r"\frac{a - b}{c}", bad_size, true);
+        assert!(laid.width.is_finite() && laid.width > 0.0);
+        assert!(laid.ascent.is_finite() && laid.descent.is_finite());
+        for g in &laid.glyphs {
+            assert!(g.x.is_finite() && g.y.is_finite() && g.font_size.is_finite() && g.font_size > 0.0);
+        }
+    }
+}
+
+#[test]
+fn regression_math_deeply_nested_tex_never_overflows_stack() {
+    let fonts = FontLibrary::load_default();
+    let math_data = fonts.math_font_data.expect("STIX Two Math must be bundled");
+    let math = MathLayoutEngine::new(math_data, 0);
+
+    let deep_braces = format!("{}x{}", "{".repeat(3_000), "}".repeat(3_000));
+    let deep_frac = format!("{}x{}", r"\frac{1}{".repeat(1_500), "}".repeat(1_500));
+    let deep_sqrt = format!("{}x{}", r"\sqrt{".repeat(1_500), "}".repeat(1_500));
+
+    // Run on a 1 MiB stack thread to guarantee bounded recursion regardless of host stack ulimit.
+    let handle = std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(move || {
+            for tex in [&deep_braces, &deep_frac, &deep_sqrt] {
+                let laid = math.layout(tex, 18.0, true);
+                assert!(laid.width.is_finite());
+                assert!(laid.ascent.is_finite() && laid.descent.is_finite());
+            }
+        })
+        .expect("spawn math depth check thread");
+    handle.join().expect("deeply nested math must not overflow stack");
+}

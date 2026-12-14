@@ -227,11 +227,53 @@ pub struct MathLayoutEngine {
     cache: Arc<RwLock<MathLayoutCache>>,
 }
 
+const MAX_TEX_DEPTH: usize = 64;
+
 struct MathLayoutCtx<'a> {
     font: &'a FontRef<'a>,
     font_size: f32,
     display_style: bool,
     c: ScaledMathConstants,
+    depth: usize,
+}
+
+impl<'a> MathLayoutCtx<'a> {
+    fn root(font: &'a FontRef<'a>, font_size: f32, display_style: bool) -> Self {
+        Self {
+            font,
+            font_size,
+            display_style,
+            c: ScaledMathConstants::read_from_font(font, font_size, display_style),
+            depth: 0,
+        }
+    }
+
+    fn deeper(&self) -> Self {
+        Self {
+            font: self.font,
+            font_size: self.font_size,
+            display_style: self.display_style,
+            c: self.c,
+            depth: self.depth + 1,
+        }
+    }
+
+    fn with_style(&self, font_size: f32, display_style: bool) -> Self {
+        let c = if self.font_size.to_bits() == font_size.to_bits()
+            && self.display_style == display_style
+        {
+            self.c
+        } else {
+            ScaledMathConstants::read_from_font(self.font, font_size, display_style)
+        };
+        Self {
+            font: self.font,
+            font_size,
+            display_style,
+            c,
+            depth: self.depth + 1,
+        }
+    }
 }
 
 impl MathLayoutEngine {
@@ -254,6 +296,11 @@ impl MathLayoutEngine {
     /// Parses and lays out `tex` at `font_size` in either `display_style` (`$$...$$`) or inline
     /// (`$...$`), returning a shared cached `Arc<MathLayout>` on repeat hits.
     pub fn layout_cached(&self, tex: &str, font_size: f32, display_style: bool) -> Arc<MathLayout> {
+        let font_size = if font_size.is_finite() {
+            font_size.clamp(1.0, 512.0)
+        } else {
+            16.0
+        };
         let font_size_bits = font_size.to_bits();
         let lookup = MathCacheKeyLookup {
             tex,
@@ -314,33 +361,31 @@ impl MathLayoutEngine {
             };
         };
         let nodes = parse_tex(tex);
-        self.layout_seq(&font, &nodes, font_size, display_style)
+        let ctx = MathLayoutCtx::root(&font, font_size, display_style);
+        self.layout_seq(&ctx, &nodes)
     }
 
-    fn layout_seq(
-        &self,
-        font: &FontRef<'_>,
-        nodes: &[MathNode],
-        font_size: f32,
-        display_style: bool,
-    ) -> MathLayout {
+    fn layout_seq(&self, ctx: &MathLayoutCtx<'_>, nodes: &[MathNode]) -> MathLayout {
         let mut out = MathLayout {
             width: 0.0,
-            ascent: font_size * 0.70,
-            descent: font_size * 0.20,
+            ascent: ctx.font_size * 0.70,
+            descent: ctx.font_size * 0.20,
             glyphs: Vec::new(),
             rules: Vec::new(),
         };
+        if ctx.depth >= MAX_TEX_DEPTH {
+            return out;
+        }
 
         for (i, node) in nodes.iter().enumerate() {
-            let mut part = self.layout_node(font, node, font_size, display_style);
+            let mut part = self.layout_node(ctx, node);
             let pad_left = if i > 0 && is_spaced_operator(node) {
-                font_size * 0.22
+                ctx.font_size * 0.22
             } else {
                 0.0
             };
             let pad_right = if is_spaced_operator(node) && i + 1 < nodes.len() {
-                font_size * 0.22
+                ctx.font_size * 0.22
             } else {
                 0.0
             };
@@ -355,49 +400,48 @@ impl MathLayoutEngine {
         out
     }
 
-    fn layout_node(
-        &self,
-        font: &FontRef<'_>,
-        node: &MathNode,
-        font_size: f32,
-        display_style: bool,
-    ) -> MathLayout {
-        let ctx = MathLayoutCtx {
-            font,
-            font_size,
-            display_style,
-            c: ScaledMathConstants::read_from_font(font, font_size, display_style),
-        };
+    fn layout_node(&self, ctx: &MathLayoutCtx<'_>, node: &MathNode) -> MathLayout {
+        if ctx.depth >= MAX_TEX_DEPTH {
+            return MathLayout {
+                width: 0.0,
+                ascent: ctx.font_size * 0.70,
+                descent: ctx.font_size * 0.20,
+                glyphs: Vec::new(),
+                rules: Vec::new(),
+            };
+        }
         match node {
             MathNode::Char { ch, italic } => {
                 let mapped = if *italic { to_math_italic(*ch) } else { *ch };
-                self.layout_single_char(font, mapped, *ch, font_size)
+                self.layout_single_char(ctx.font, mapped, *ch, ctx.font_size)
             }
             MathNode::Text(s) => {
                 let seq: Vec<MathNode> = s
                     .chars()
                     .map(|ch| MathNode::Char { ch, italic: false })
                     .collect();
-                self.layout_seq(font, &seq, font_size, display_style)
+                self.layout_seq(&ctx.deeper(), &seq)
             }
             MathNode::BigOp(ch) => {
-                let size = if display_style {
-                    font_size * 1.45
+                let size = if ctx.display_style {
+                    ctx.font_size * 1.45
                 } else {
-                    font_size * 1.15
+                    ctx.font_size * 1.15
                 };
-                self.layout_single_char(font, *ch, *ch, size)
+                self.layout_single_char(ctx.font, *ch, *ch, size)
             }
-            MathNode::Group(inner) => self.layout_seq(font, inner, font_size, display_style),
+            MathNode::Group(inner) => self.layout_seq(&ctx.deeper(), inner),
             MathNode::Scripts { base, sub, sup } => {
-                self.layout_scripts(&ctx, base, sub.as_deref(), sup.as_deref())
+                self.layout_scripts(ctx, base, sub.as_deref(), sup.as_deref())
             }
-            MathNode::Frac { num, den } => self.layout_frac(&ctx, num, den),
-            MathNode::Sqrt { radicand } => self.layout_sqrt(&ctx, radicand),
+            MathNode::Frac { num, den } => self.layout_frac(ctx, num, den),
+            MathNode::Sqrt { index, radicand } => {
+                self.layout_sqrt(ctx, index.as_deref(), radicand)
+            }
             MathNode::Delimited { left, right, inner } => {
-                self.layout_delimited(&ctx, *left, *right, inner)
+                self.layout_delimited(ctx, *left, *right, inner)
             }
-            MathNode::Matrix { left, right, rows } => self.layout_matrix(&ctx, *left, *right, rows),
+            MathNode::Matrix { left, right, rows } => self.layout_matrix(ctx, *left, *right, rows),
         }
     }
 
@@ -408,7 +452,7 @@ impl MathLayoutEngine {
         sub: Option<&MathNode>,
         sup: Option<&MathNode>,
     ) -> MathLayout {
-        let base_box = self.layout_node(ctx.font, base, ctx.font_size, ctx.display_style);
+        let base_box = self.layout_node(&ctx.deeper(), base);
         let is_limits_op = matches!(base, MathNode::BigOp('∑' | '∏'));
 
         if is_limits_op && ctx.display_style {
@@ -426,9 +470,10 @@ impl MathLayoutEngine {
         sup: Option<&MathNode>,
     ) -> MathLayout {
         let script_size = (ctx.font_size * ctx.c.script_scale).max(8.0);
+        let script_ctx = ctx.with_style(script_size, false);
         // Display limits above and below large operators (e.g. \sum_{i=1}^{n}).
-        let mut sub_box = sub.map(|n| self.layout_node(ctx.font, n, script_size, false));
-        let mut sup_box = sup.map(|n| self.layout_node(ctx.font, n, script_size, false));
+        let mut sub_box = sub.map(|n| self.layout_node(&script_ctx, n));
+        let mut sup_box = sup.map(|n| self.layout_node(&script_ctx, n));
 
         let total_w = base_box
             .width
@@ -473,6 +518,7 @@ impl MathLayoutEngine {
         sup: Option<&MathNode>,
     ) -> MathLayout {
         let script_size = (ctx.font_size * ctx.c.script_scale).max(8.0);
+        let script_ctx = ctx.with_style(script_size, false);
         // Standard right-side subscript and superscript positioning.
         let script_x = base_box.width + ctx.font_size * 0.04;
         let mut extra_w = 0.0_f32;
@@ -485,7 +531,7 @@ impl MathLayoutEngine {
         };
 
         if let Some(sub_node) = sub {
-            let mut sb = self.layout_node(ctx.font, sub_node, script_size, false);
+            let mut sb = self.layout_node(&script_ctx, sub_node);
             let dy = ctx.c.subscript_shift_down;
             sb.shift(script_x, dy);
             extra_w = extra_w.max(sb.width);
@@ -494,7 +540,7 @@ impl MathLayoutEngine {
             out.rules.extend(sb.rules);
         }
         if let Some(sup_node) = sup {
-            let mut sp = self.layout_node(ctx.font, sup_node, script_size, false);
+            let mut sp = self.layout_node(&script_ctx, sup_node);
             let dy = -ctx.c.superscript_shift_up;
             sp.shift(script_x, dy);
             extra_w = extra_w.max(sp.width);
@@ -513,8 +559,9 @@ impl MathLayoutEngine {
         } else {
             ctx.font_size * ctx.c.script_scale
         };
-        let mut num_box = self.layout_node(ctx.font, num, child_size, false);
-        let mut den_box = self.layout_node(ctx.font, den, child_size, false);
+        let child_ctx = ctx.with_style(child_size, false);
+        let mut num_box = self.layout_node(&child_ctx, num);
+        let mut den_box = self.layout_node(&child_ctx, den);
 
         let bar_w = num_box.width.max(den_box.width) + ctx.font_size * 0.20;
         let rule_y = -ctx.c.axis_height;
@@ -554,28 +601,58 @@ impl MathLayoutEngine {
         }
     }
 
-    fn layout_sqrt(&self, ctx: &MathLayoutCtx<'_>, radicand: &MathNode) -> MathLayout {
-        let mut inner = self.layout_node(ctx.font, radicand, ctx.font_size, ctx.display_style);
+    fn layout_sqrt(
+        &self,
+        ctx: &MathLayoutCtx<'_>,
+        index: Option<&MathNode>,
+        radicand: &MathNode,
+    ) -> MathLayout {
+        let mut inner = self.layout_node(&ctx.deeper(), radicand);
         let rad_size = (inner.total_height() * 1.05).max(ctx.font_size * 1.08);
-        let rad_box = self.layout_single_char(ctx.font, '√', '√', rad_size);
-        let bar_y = -(rad_box.ascent - ctx.c.radical_rule_thickness * 0.5)
-            .max(inner.ascent + ctx.c.radical_vertical_gap);
-        inner.shift(rad_box.width, 0.0);
+        let mut rad_box = self.layout_single_char(ctx.font, '√', '√', rad_size);
+        let body_mid = (inner.descent - inner.ascent) * 0.5;
+        let rad_mid = (rad_box.descent - rad_box.ascent) * 0.5;
+        let rad_dy = (body_mid - rad_mid).clamp(-rad_size * 0.25, rad_size * 0.35);
+        rad_box.shift(0.0, rad_dy);
 
-        let mut glyphs = rad_box.glyphs;
+        let mut left_pad = 0.0_f32;
+        let mut glyphs = Vec::new();
+        let mut rules = Vec::new();
+        let mut extra_ascent = 0.0_f32;
+        if let Some(idx_node) = index {
+            let deg_size = (ctx.font_size * ctx.c.script_scale * 0.85).max(7.0);
+            let deg_ctx = ctx.with_style(deg_size, false);
+            let mut deg_box = self.layout_node(&deg_ctx, idx_node);
+            let deg_dy = -(rad_box.ascent * 0.55).max(ctx.font_size * 0.45);
+            deg_box.shift(0.0, deg_dy);
+            left_pad = (deg_box.width - rad_box.width * 0.35).max(0.0);
+            extra_ascent = -deg_dy + deg_box.ascent;
+            glyphs.extend(deg_box.glyphs);
+            rules.extend(deg_box.rules);
+        }
+
+        rad_box.shift(left_pad, 0.0);
+        let rad_ascent = (rad_box.ascent - rad_dy).max(inner.ascent);
+        let rad_descent = (rad_box.descent + rad_dy).max(0.0);
+        let bar_y = -(rad_ascent - ctx.c.radical_rule_thickness * 0.5)
+            .max(inner.ascent + ctx.c.radical_vertical_gap);
+        let rad_right = left_pad + rad_box.width;
+        inner.shift(rad_right, 0.0);
+
+        glyphs.extend(rad_box.glyphs);
         glyphs.extend(inner.glyphs);
-        let mut rules = inner.rules;
+        rules.extend(inner.rules);
         rules.push(MathRule {
-            x: rad_box.width - ctx.font_size * 0.04,
+            x: rad_right - ctx.font_size * 0.04,
             y: bar_y,
             width: inner.width + ctx.font_size * 0.14,
             height: ctx.c.radical_rule_thickness,
         });
 
         MathLayout {
-            width: rad_box.width + inner.width + ctx.font_size * 0.14,
-            ascent: (-bar_y) + ctx.c.radical_extra_ascender,
-            descent: inner.descent.max(rad_box.descent),
+            width: rad_right + inner.width + ctx.font_size * 0.14,
+            ascent: ((-bar_y) + ctx.c.radical_extra_ascender).max(extra_ascent),
+            descent: inner.descent.max(rad_descent),
             glyphs,
             rules,
         }
@@ -588,13 +665,22 @@ impl MathLayoutEngine {
         right: char,
         inner: &[MathNode],
     ) -> MathLayout {
-        let mut body = self.layout_seq(ctx.font, inner, ctx.font_size, ctx.display_style);
+        let mut body = self.layout_seq(&ctx.deeper(), inner);
         let delim_size = (body.total_height() * 0.95).max(ctx.font_size);
-        let l_box = self.layout_single_char(ctx.font, left, left, delim_size);
+        let mut l_box = self.layout_single_char(ctx.font, left, left, delim_size);
         let mut r_box = self.layout_single_char(ctx.font, right, right, delim_size);
+        let body_mid = (body.descent - body.ascent) * 0.5;
+        let l_dy = body_mid - (l_box.descent - l_box.ascent) * 0.5;
+        let r_dy = body_mid - (r_box.descent - r_box.ascent) * 0.5;
 
+        l_box.shift(0.0, l_dy);
         body.shift(l_box.width, 0.0);
-        r_box.shift(l_box.width + body.width, 0.0);
+        r_box.shift(l_box.width + body.width, r_dy);
+
+        let l_asc = (l_box.ascent - l_dy).max(0.0);
+        let l_desc = (l_box.descent + l_dy).max(0.0);
+        let r_asc = (r_box.ascent - r_dy).max(0.0);
+        let r_desc = (r_box.descent + r_dy).max(0.0);
 
         let mut glyphs = l_box.glyphs;
         glyphs.extend(body.glyphs);
@@ -602,8 +688,8 @@ impl MathLayoutEngine {
 
         MathLayout {
             width: l_box.width + body.width + r_box.width,
-            ascent: body.ascent.max(l_box.ascent).max(r_box.ascent),
-            descent: body.descent.max(l_box.descent).max(r_box.descent),
+            ascent: body.ascent.max(l_asc).max(r_asc),
+            descent: body.descent.max(l_desc).max(r_desc),
             glyphs,
             rules: body.rules,
         }
@@ -617,6 +703,7 @@ impl MathLayoutEngine {
         rows: &[Vec<Vec<MathNode>>],
     ) -> MathLayout {
         let cell_size = ctx.font_size * 0.92;
+        let cell_ctx = ctx.with_style(cell_size, false);
         let row_gap = ctx.font_size * 0.35;
         let col_gap = ctx.font_size * 0.70;
 
@@ -625,7 +712,7 @@ impl MathLayoutEngine {
         for row in rows {
             let laid_row: Vec<MathLayout> = row
                 .iter()
-                .map(|cell| self.layout_seq(ctx.font, cell, cell_size, false))
+                .map(|cell| self.layout_seq(&cell_ctx, cell))
                 .collect();
             num_cols = num_cols.max(laid_row.len());
             cell_grid.push(laid_row);
@@ -671,15 +758,27 @@ impl MathLayoutEngine {
         }
 
         let delim_size = (inner_h * 0.95).max(ctx.font_size * 1.2);
-        let l_box = left.map(|ch| self.layout_single_char(ctx.font, ch, ch, delim_size));
+        let body_mid = (body.descent - body.ascent) * 0.5;
+        let mut l_box = left.map(|ch| self.layout_single_char(ctx.font, ch, ch, delim_size));
         let mut r_box = right.map(|ch| self.layout_single_char(ctx.font, ch, ch, delim_size));
 
+        let mut ascent = body.ascent;
+        let mut descent = body.descent;
         let lx = l_box
             .as_ref()
             .map_or(0.0, |b| b.width + ctx.font_size * 0.12);
+        if let Some(ref mut lb) = l_box {
+            let dy = body_mid - (lb.descent - lb.ascent) * 0.5;
+            lb.shift(0.0, dy);
+            ascent = ascent.max(lb.ascent - dy);
+            descent = descent.max(lb.descent + dy);
+        }
         body.shift(lx, 0.0);
         if let Some(ref mut rb) = r_box {
-            rb.shift(lx + body.width + ctx.font_size * 0.12, 0.0);
+            let dy = body_mid - (rb.descent - rb.ascent) * 0.5;
+            rb.shift(lx + body.width + ctx.font_size * 0.12, dy);
+            ascent = ascent.max(rb.ascent - dy);
+            descent = descent.max(rb.descent + dy);
         }
 
         let mut glyphs = Vec::new();
@@ -696,8 +795,8 @@ impl MathLayoutEngine {
 
         MathLayout {
             width: lx + body.width + rx,
-            ascent: body.ascent,
-            descent: body.descent,
+            ascent,
+            descent,
             glyphs,
             rules: body.rules,
         }
@@ -761,6 +860,7 @@ enum MathNode {
         den: Box<MathNode>,
     },
     Sqrt {
+        index: Option<Box<MathNode>>,
         radicand: Box<MathNode>,
     },
     Delimited {
@@ -781,6 +881,7 @@ fn is_spaced_operator(node: &MathNode) -> bool {
         MathNode::Char {
             ch: '+'
                 | '-'
+                | '−'
                 | '='
                 | '<'
                 | '>'
@@ -812,18 +913,30 @@ fn to_math_italic(ch: char) -> char {
 /// Recursive-descent LaTeX math parser supporting fractions, roots, scripts, Greek/math
 /// commands, stretchy delimiters, and matrix environments.
 fn parse_tex(src: &str) -> Vec<MathNode> {
-    let mut p = TexParser { src, pos: 0 };
+    let mut p = TexParser {
+        src,
+        pos: 0,
+        depth: 0,
+    };
     p.parse_until(&[])
 }
 
 struct TexParser<'a> {
     src: &'a str,
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> TexParser<'a> {
     fn rest(&self) -> &'a str {
         &self.src[self.pos..]
+    }
+
+    fn with_deeper<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.depth += 1;
+        let out = f(self);
+        self.depth -= 1;
+        out
     }
 
     fn skip_ws(&mut self) {
@@ -858,16 +971,19 @@ impl<'a> TexParser<'a> {
 
     /// Attaches any trailing `_` and `^` scripts to `base` in either order.
     fn parse_scripts(&mut self, base: MathNode) -> MathNode {
+        if self.depth >= MAX_TEX_DEPTH {
+            return base;
+        }
         let mut sub: Option<Box<MathNode>> = None;
         let mut sup: Option<Box<MathNode>> = None;
         loop {
             self.skip_ws();
             if self.rest().starts_with('_') && sub.is_none() {
                 self.pos += 1;
-                sub = self.parse_atom().map(Box::new);
+                sub = self.with_deeper(Self::parse_atom).map(Box::new);
             } else if self.rest().starts_with('^') && sup.is_none() {
                 self.pos += 1;
-                sup = self.parse_atom().map(Box::new);
+                sup = self.with_deeper(Self::parse_atom).map(Box::new);
             } else {
                 break;
             }
@@ -889,7 +1005,10 @@ impl<'a> TexParser<'a> {
         match ch {
             '{' => {
                 self.pos += 1;
-                let inner = self.parse_until(&["}"]);
+                if self.depth >= MAX_TEX_DEPTH {
+                    return Some(MathNode::Char { ch: '{', italic: false });
+                }
+                let inner = self.with_deeper(|p| p.parse_until(&["}"]));
                 if self.rest().starts_with('}') {
                     self.pos += 1;
                 }
@@ -967,30 +1086,52 @@ impl<'a> TexParser<'a> {
         let cmd = self.read_cmd_name();
         match cmd {
             "frac" | "dfrac" | "tfrac" => {
-                let num = self.parse_atom().unwrap_or(MathNode::Group(Vec::new()));
-                let den = self.parse_atom().unwrap_or(MathNode::Group(Vec::new()));
+                if self.depth >= MAX_TEX_DEPTH {
+                    return Some(MathNode::Text(cmd.to_owned()));
+                }
+                let (num, den) = self.with_deeper(|p| {
+                    let n = p.parse_atom().unwrap_or(MathNode::Group(Vec::new()));
+                    let d = p.parse_atom().unwrap_or(MathNode::Group(Vec::new()));
+                    (n, d)
+                });
                 Some(MathNode::Frac {
                     num: Box::new(num),
                     den: Box::new(den),
                 })
             }
             "sqrt" => {
-                self.skip_ws();
-                // Skip optional [n] root index cleanly if present.
-                if self.rest().starts_with('[')
-                    && let Some(end) = self.rest().find(']')
-                {
-                    self.pos += end + 1;
+                if self.depth >= MAX_TEX_DEPTH {
+                    return Some(MathNode::Text(cmd.to_owned()));
                 }
-                let radicand = self.parse_atom().unwrap_or(MathNode::Group(Vec::new()));
+                self.skip_ws();
+                let index = if self.rest().starts_with('[') {
+                    self.pos += 1;
+                    let nodes = self.with_deeper(|p| p.parse_until(&["]"]));
+                    if self.rest().starts_with(']') {
+                        self.pos += 1;
+                    }
+                    (!nodes.is_empty()).then(|| Box::new(MathNode::Group(nodes)))
+                } else {
+                    None
+                };
+                let radicand = self
+                    .with_deeper(Self::parse_atom)
+                    .unwrap_or(MathNode::Group(Vec::new()));
                 Some(MathNode::Sqrt {
+                    index,
                     radicand: Box::new(radicand),
                 })
             }
             "left" => {
                 self.skip_ws();
                 let left = self.parse_delim_char();
-                let inner = self.parse_until(&[r"\right"]);
+                if self.depth >= MAX_TEX_DEPTH {
+                    return Some(MathNode::Char {
+                        ch: left,
+                        italic: false,
+                    });
+                }
+                let inner = self.with_deeper(|p| p.parse_until(&[r"\right"]));
                 if self.rest().starts_with(r"\right") {
                     self.pos += r"\right".len();
                 }
@@ -1000,7 +1141,10 @@ impl<'a> TexParser<'a> {
             }
             "begin" => {
                 let env = self.parse_braced_text();
-                self.parse_matrix_env(&env)
+                if self.depth >= MAX_TEX_DEPTH {
+                    return Some(MathNode::Text(env));
+                }
+                self.with_deeper(|p| p.parse_matrix_env(&env))
             }
             "text" | "mathrm" | "mathbf" | "operatorname" => {
                 let t = self.parse_braced_text();
