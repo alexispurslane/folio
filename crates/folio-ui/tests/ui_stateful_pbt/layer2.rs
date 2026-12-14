@@ -37,20 +37,23 @@ use folio_ui::app::{
     PUBLISH_SUBMIT_ID, PUBLISH_SUBSTACK_NOTICE_ID, PUBLISH_TITLE_INPUT_ID, RIGHT_TAB_ENTITIES_ID,
     RightDrawer, SEARCH_BLOCK_SCOPE_TRIGGER_ID, SELECTION_LINK_BUTTON_ID, SELECTION_LINK_INPUT_ID,
     SELECTION_TOOLBAR_ID, SESSION_TIMER_POPOVER_ID, SETTINGS_ATPROTO_CHECKBOX_ID,
-    SETTINGS_ATPROTO_DISCONNECT_ID, SETTINGS_ATPROTO_SIGNIN_ID, SETTINGS_FIREFOX_DISCONNECT_ID,
-    SETTINGS_FIREFOX_SIGNIN_ID, SETTINGS_FIREFOX_SYNC_CHECKBOX_ID,
-    SETTINGS_LOCAL_FIREFOX_CHECKBOX_ID, SETTINGS_NAV_INTEGRATIONS_ID, SETTINGS_SUBSTACK_ADD_ID,
-    SETTINGS_SUBSTACK_CHECKBOX_ID, SETTINGS_SUBSTACK_CONNECT_ID, SETTINGS_SUBSTACK_DISCONNECT_ID,
-    SETTINGS_SUBSTACK_EXTENSION_ID, STATUS_AUTOSAVE_INDICATOR_ID, STATUS_SESSION_TIMER_TRIGGER_ID,
-    SUBSTACK_ADD_SUBMIT_ID, SUBSTACK_CONNECT_CANCEL_ID, SUBSTACK_DETECT_BROWSER_ID,
-    SUBSTACK_NAME_INPUT_ID, SUBSTACK_URL_INPUT_ID, SUBSTACK_WIZARD_BACK_ID,
-    SUBSTACK_WIZARD_BROWSER_CHROME_ID, SUBSTACK_WIZARD_BROWSER_GECKO_ID, SUBSTACK_WIZARD_CLOSE_ID,
-    SUBSTACK_WIZARD_COPY_PATH_ID, SUBSTACK_WIZARD_DIALOG_ID, SUBSTACK_WIZARD_NEXT_ID,
-    SUBSTACK_WIZARD_OPEN_FOLDER_ID, SUBSTACK_WIZARD_SKIP_ID, SUBSTACK_WIZARD_STEP_CONNECT_ID,
-    SUBSTACK_WIZARD_STEP_INSTALL_ID, SUBSTACK_WIZARD_STEP_OVERVIEW_ID, SettingsTab,
-    SubstackWizardStep, TITLEBAR_PUBLISH_ID, UNSAVED_CHANGES_DIALOG_ID,
-    UNSAVED_DIALOG_CANCEL_ID, UNSAVED_DIALOG_DISCARD_ID, UNSAVED_DIALOG_SAVE_ID,
-    tab_autosaved_dot_id, tab_dirty_dot_id,
+    SETTINGS_ATPROTO_DISCONNECT_ID, SETTINGS_ATPROTO_SIGNIN_ID, SETTINGS_AUTO_UPDATE_CHECKBOX_ID,
+    SETTINGS_FIREFOX_DISCONNECT_ID, SETTINGS_FIREFOX_SIGNIN_ID, SETTINGS_FIREFOX_SYNC_CHECKBOX_ID,
+    SETTINGS_LOCAL_CHROME_CHECKBOX_ID, SETTINGS_LOCAL_FIREFOX_CHECKBOX_ID,
+    SETTINGS_NAV_INTEGRATIONS_ID, SETTINGS_SUBSTACK_ADD_ID, SETTINGS_SUBSTACK_CHECKBOX_ID,
+    SETTINGS_SUBSTACK_CONNECT_ID, SETTINGS_SUBSTACK_DISCONNECT_ID, SETTINGS_SUBSTACK_EXTENSION_ID,
+    SETTINGS_UPDATE_CHECK_NOW_ID, STATUS_AUTOSAVE_INDICATOR_ID, STATUS_SESSION_TIMER_TRIGGER_ID,
+    STATUS_UPDATE_TRIGGER_ID, SUBSTACK_ADD_SUBMIT_ID, SUBSTACK_CONNECT_CANCEL_ID,
+    SUBSTACK_DETECT_BROWSER_ID, SUBSTACK_NAME_INPUT_ID, SUBSTACK_URL_INPUT_ID,
+    SUBSTACK_WIZARD_BACK_ID, SUBSTACK_WIZARD_BROWSER_CHROME_ID, SUBSTACK_WIZARD_BROWSER_GECKO_ID,
+    SUBSTACK_WIZARD_CLOSE_ID, SUBSTACK_WIZARD_COPY_PATH_ID, SUBSTACK_WIZARD_DIALOG_ID,
+    SUBSTACK_WIZARD_NEXT_ID, SUBSTACK_WIZARD_OPEN_FOLDER_ID, SUBSTACK_WIZARD_SKIP_ID,
+    SUBSTACK_WIZARD_STEP_CONNECT_ID, SUBSTACK_WIZARD_STEP_INSTALL_ID,
+    SUBSTACK_WIZARD_STEP_OVERVIEW_ID, SettingsTab, SubstackWizardStep, TITLEBAR_PUBLISH_ID,
+    UNSAVED_CHANGES_DIALOG_ID, UNSAVED_DIALOG_CANCEL_ID, UNSAVED_DIALOG_DISCARD_ID,
+    UNSAVED_DIALOG_SAVE_ID, UPDATE_POPOVER_ID, UPDATE_POPOVER_INSTALL_ID,
+    UPDATE_POPOVER_RESTART_ID, UPDATE_POPOVER_SKIP_ID, UpdateAction, tab_autosaved_dot_id,
+    tab_dirty_dot_id,
 };
 use folio_ui::block_picker::BLOCK_PICKER_GROUP_SCRIPT_ID;
 use folio_ui::{DocumentSignal, PaneId, PaneRect, PaperTheme, VisibleBlockRect, VisibleLinkRect};
@@ -1563,7 +1566,8 @@ fn run_link_view_interaction(
     };
     let lx = (cb.width * 0.15).clamp(6.0, 32.0);
     let lw = (cb.width - lx - 6.0).clamp(20.0, 120.0);
-    let ly = (cb.height * 0.45).clamp(120.0, 260.0);
+    let max_ly = (cb.height - 26.0).max(8.0);
+    let ly = (cb.height * 0.45).clamp(8.0, max_ly.min(260.0));
     let link_local_rect = (lx, ly, lw, 22.0);
     let click_pt = Point::new(cb.x + lx + lw * 0.5, cb.y + ly + 10.0);
     let before_ext = opened_external.lock().expect("opener lock").len();
@@ -3456,6 +3460,14 @@ fn run_integrations_settings_view_interaction(app: &mut FolioApp, step: usize, m
                 !local_before,
                 "step {step}: clicking settings-local-firefox-checkbox must toggle setting"
             );
+            let chrome_before = app.settings.integrations.local_chrome_archive_enabled;
+            click_id_through_view(app, SETTINGS_LOCAL_CHROME_CHECKBOX_ID)
+                .expect("click local Chrome archive checkbox");
+            assert_eq!(
+                app.settings.integrations.local_chrome_archive_enabled,
+                !chrome_before,
+                "step {step}: clicking settings-local-chrome-checkbox must toggle setting"
+            );
         }
         1 => {
             if app.atproto_session().is_some() {
@@ -3969,4 +3981,157 @@ fn layer2_substack_settings_and_unified_publish_modal_work_through_live_view() {
         key_press_named(keyboard::key::Named::Escape, keyboard::Modifiers::empty()),
     );
     assert!(!app.is_publish_dialog_open());
+}
+
+#[test]
+fn layer2_chrome_archive_and_appimage_update_flow_work_through_live_view() {
+    use folio_integrations::updater::{ReleaseUpdateInfo, SemVer, UpdaterConfig};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let (paths, _, _) = setup_fixtures(tmp.path(), false);
+    let mut app = boot_headless_app(
+        paths.settings_path.clone(),
+        paths.personal_dict_path.clone(),
+        paths.citations_db_path.clone(),
+        vec![paths.fixtures[0].clone()],
+    );
+
+    // 1. Default state: Chrome archive is disabled, status-bar update icon is hidden.
+    assert!(!app.settings.integrations.local_chrome_archive_enabled);
+    assert!(app.settings.integrations.updates.auto_check_updates);
+    assert!(
+        build_sim(&app)
+            .find(iced_test::selector::id(STATUS_UPDATE_TRIGGER_ID))
+            .is_err(),
+        "status bar must hide the update icon when no update is available"
+    );
+
+    // 2. Configure a writable fake AppImage target and open Settings > Integrations.
+    let fake_appimage = tmp.path().join("Folio-v0.4.0-x86_64.AppImage");
+    std::fs::write(&fake_appimage, b"\x7fELF-old-appimage").expect("write fake appimage");
+    app.set_appimage_updater_for_tests(Some(UpdaterConfig {
+        releases_api_url: "http://127.0.0.1:9/releases/latest".into(),
+        current_version: SemVer {
+            major: 0,
+            minor: 4,
+            patch: 0,
+            prerelease: None,
+        },
+        target_arch: "x86_64".into(),
+        appimage_path: fake_appimage.clone(),
+    }));
+
+    open_settings_tab_via_ui(&mut app, SettingsTab::Integrations);
+    click_id_through_view(&mut app, SETTINGS_LOCAL_CHROME_CHECKBOX_ID)
+        .expect("toggle local Chrome archive checkbox in Settings > Integrations");
+    assert!(app.settings.integrations.local_chrome_archive_enabled);
+
+    {
+        let mut sim = build_sim(&app);
+        assert!(
+            sim.find(iced_test::selector::id(SETTINGS_AUTO_UPDATE_CHECKBOX_ID))
+                .is_ok(),
+            "AppImage builds must show the automatic update check toggle in Settings"
+        );
+        assert!(
+            sim.find(iced_test::selector::id(SETTINGS_UPDATE_CHECK_NOW_ID))
+                .is_ok(),
+            "AppImage builds must show Check now in Settings"
+        );
+    }
+    click_id_through_view(&mut app, SETTINGS_AUTO_UPDATE_CHECKBOX_ID)
+        .expect("toggle auto_check_updates off");
+    assert!(!app.settings.integrations.updates.auto_check_updates);
+    click_id_through_view(&mut app, SETTINGS_AUTO_UPDATE_CHECKBOX_ID)
+        .expect("toggle auto_check_updates back on");
+    assert!(app.settings.integrations.updates.auto_check_updates);
+    dismiss_overlays_via_ui(&mut app);
+
+    // 3. Inject an available v0.5.0 release -> quiet status-bar icon appears; clicking opens popover.
+    let release = ReleaseUpdateInfo {
+        tag_name: "v0.5.0".into(),
+        version: SemVer {
+            major: 0,
+            minor: 5,
+            patch: 0,
+            prerelease: None,
+        },
+        html_url: "https://github.com/alexispurslane/folio/releases/tag/v0.5.0".into(),
+        body: "- Added Chromium history sync\n- Added AppImage updater".into(),
+        asset_name: "Folio-v0.5.0-x86_64.AppImage".into(),
+        asset_url: "http://127.0.0.1:9/Folio-v0.5.0-x86_64.AppImage".into(),
+        asset_size: Some(64_000_000),
+        checksums_url: Some("http://127.0.0.1:9/SHA256SUMS.txt".into()),
+    };
+    app.inject_available_update_for_tests(release.clone());
+    assert!(app.should_show_status_update_indicator());
+    assert!(
+        build_sim(&app)
+            .find(iced_test::selector::id(STATUS_UPDATE_TRIGGER_ID))
+            .is_ok(),
+        "available update must render the quiet status-bar icon trigger"
+    );
+
+    click_id_through_view(&mut app, STATUS_UPDATE_TRIGGER_ID)
+        .expect("open update popover from status-bar icon");
+    assert!(app.is_update_popover_open());
+    {
+        let mut sim = build_sim(&app);
+        for id in [
+            UPDATE_POPOVER_ID,
+            UPDATE_POPOVER_INSTALL_ID,
+            UPDATE_POPOVER_SKIP_ID,
+        ] {
+            assert!(
+                sim.find(iced_test::selector::id(id)).is_ok(),
+                "update popover missing control {id}"
+            );
+        }
+    }
+
+    // Escape dismisses the popover cleanly without skipping the release.
+    send_key_through_view(
+        &mut app,
+        key_press_named(keyboard::key::Named::Escape, keyboard::Modifiers::empty()),
+    );
+    assert!(!app.is_update_popover_open());
+    assert!(app.should_show_status_update_indicator());
+
+    // Clicking Skip hides the status-bar icon and persists skipped_update_version.
+    click_id_through_view(&mut app, STATUS_UPDATE_TRIGGER_ID).expect("reopen update popover");
+    click_id_through_view(&mut app, UPDATE_POPOVER_SKIP_ID).expect("skip v0.5.0 release");
+    assert!(!app.is_update_popover_open());
+    assert_eq!(
+        app.settings.integrations.updates.skipped_update_version.as_deref(),
+        Some("v0.5.0")
+    );
+    assert!(!app.should_show_status_update_indicator());
+    assert!(
+        build_sim(&app)
+            .find(iced_test::selector::id(STATUS_UPDATE_TRIGGER_ID))
+            .is_err(),
+        "skipping the available release must hide the status-bar update icon"
+    );
+
+    // 4. Re-discovering a newer v0.6.0 release resurfaces the icon and reaches ReadyToRestart.
+    let mut newer = release;
+    newer.tag_name = "v0.6.0".into();
+    newer.version.minor = 6;
+    app.inject_available_update_for_tests(newer.clone());
+    assert!(app.should_show_status_update_indicator());
+
+    let _ = app.update(Message::Update(UpdateAction::InstallFinished {
+        seq: 0,
+        info: Box::new(newer),
+        result: Ok(()),
+    }));
+    assert!(app.is_update_ready_to_restart());
+    click_id_through_view(&mut app, STATUS_UPDATE_TRIGGER_ID)
+        .expect("open ready-to-restart popover");
+    assert!(
+        build_sim(&app)
+            .find(iced_test::selector::id(UPDATE_POPOVER_RESTART_ID))
+            .is_ok(),
+        "ready-to-restart update popover must expose Restart now"
+    );
 }

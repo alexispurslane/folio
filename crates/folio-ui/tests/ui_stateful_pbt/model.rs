@@ -3216,6 +3216,14 @@ impl ReferenceUiModel {
         self.settings.integrations.local_firefox_archive_enabled = enabled;
     }
 
+    pub fn set_local_chrome_archive_enabled(&mut self, enabled: bool) {
+        self.settings.integrations.local_chrome_archive_enabled = enabled;
+    }
+
+    pub fn set_auto_check_updates(&mut self, enabled: bool) {
+        self.settings.integrations.updates.auto_check_updates = enabled;
+    }
+
     pub fn set_firefox_sync_enabled(&mut self, enabled: bool) {
         self.settings.integrations.firefox_sync_enabled = enabled;
     }

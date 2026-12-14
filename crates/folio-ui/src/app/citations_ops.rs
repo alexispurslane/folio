@@ -14,9 +14,10 @@ use crate::workspace::{DocId, PaneId};
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Sender, unbounded};
 use folio_cite::{
-    BookmarkCitation, CitationDocConfig, CitationSearchIndex, CitationStore, FirefoxSyncWatcher,
-    MetadataUpdate, SearchHit, discover_firefox_profiles, fetch_citation_metadata,
-    fetch_domain_favicon, normalize_domain, parse_manual_citation_url,
+    BookmarkCitation, CitationDocConfig, CitationSearchIndex, CitationStore, LocalBrowserProfile,
+    LocalBrowserWatcher, MetadataUpdate, SearchHit, discover_chromium_profiles,
+    discover_firefox_profiles, fetch_citation_metadata, fetch_domain_favicon, normalize_domain,
+    parse_manual_citation_url,
 };
 use folio_integrations::firefox_sync::{FirefoxSyncCredentials, sync_cloud_collections};
 use folio_core::{DocPos, EditOrigin};
@@ -35,7 +36,7 @@ pub(super) struct CitationBackendBundle {
     pub(super) search_index: Arc<ArcSwap<CitationSearchIndex>>,
     pub(super) store_writer: Sender<StoreWriteOp>,
     pub(super) favicon_handles: HashMap<String, image::Handle>,
-    pub(super) firefox_watcher: Option<FirefoxSyncWatcher>,
+    pub(super) firefox_watcher: Option<LocalBrowserWatcher>,
     pub(super) words_typed_today: u64,
 }
 
@@ -83,20 +84,32 @@ fn apply_firefox_watcher_batch(
     }
 }
 
-pub(super) fn spawn_firefox_watcher(
-    enable: bool,
+pub(super) fn spawn_local_browser_watcher(
+    watch_firefox: bool,
+    watch_chrome: bool,
     citation_store: &Arc<Mutex<CitationStore>>,
     worker_events_tx: UnboundedSender<WorkerEvent>,
-) -> Option<FirefoxSyncWatcher> {
-    if !enable {
-        return None;
+) -> Option<LocalBrowserWatcher> {
+    let mut profiles = Vec::new();
+    if watch_firefox {
+        profiles.extend(
+            discover_firefox_profiles()
+                .into_iter()
+                .map(LocalBrowserProfile::Firefox),
+        );
     }
-    let profiles = discover_firefox_profiles();
+    if watch_chrome {
+        profiles.extend(
+            discover_chromium_profiles()
+                .into_iter()
+                .map(LocalBrowserProfile::Chromium),
+        );
+    }
     if profiles.is_empty() {
         return None;
     }
     let store_bg = Arc::clone(citation_store);
-    Some(FirefoxSyncWatcher::spawn_full(
+    Some(LocalBrowserWatcher::spawn_full(
         profiles,
         move |raw_bookmarks, raw_history, raw_favicons| {
             apply_firefox_watcher_batch(
@@ -111,6 +124,7 @@ pub(super) fn spawn_firefox_watcher(
 pub(super) struct BackgroundBootOptions<'a> {
     pub(super) citations_db_path: Option<&'a std::path::Path>,
     pub(super) spawn_local_firefox_watcher: bool,
+    pub(super) spawn_local_chrome_watcher: bool,
     pub(super) load_firefox_sync_from_path: Option<&'a std::path::Path>,
     pub(super) load_atproto_from_path: Option<&'a std::path::Path>,
     pub(super) load_substack_from_path: Option<&'a std::path::Path>,
@@ -132,6 +146,7 @@ pub(super) fn boot_background_services(
     let cite = open_citation_backend(
         opts.citations_db_path,
         opts.spawn_local_firefox_watcher,
+        opts.spawn_local_chrome_watcher,
         worker_events_tx,
     );
     let sync_creds = opts
@@ -169,6 +184,7 @@ pub(super) fn boot_background_services(
 pub(super) fn open_citation_backend(
     citations_db_path: Option<&std::path::Path>,
     enable_firefox_watcher: bool,
+    enable_chrome_watcher: bool,
     worker_events_tx: UnboundedSender<WorkerEvent>,
 ) -> CitationBackendBundle {
     let store = citations_db_path
@@ -188,8 +204,12 @@ pub(super) fn open_citation_backend(
         .into_iter()
         .map(|(dom, bytes)| (dom, image::Handle::from_bytes(bytes)))
         .collect();
-    let firefox_watcher =
-        spawn_firefox_watcher(enable_firefox_watcher, &citation_store, worker_events_tx);
+    let firefox_watcher = spawn_local_browser_watcher(
+        enable_firefox_watcher,
+        enable_chrome_watcher,
+        &citation_store,
+        worker_events_tx,
+    );
     CitationBackendBundle {
         citation_store,
         search_index,

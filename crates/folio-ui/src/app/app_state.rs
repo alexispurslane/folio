@@ -15,8 +15,8 @@ use crate::workspace::{DocId, DropZone, PaneId, PaneRect, TabId};
 use arc_swap::ArcSwap;
 use crossbeam_channel::Sender;
 use folio_cite::{
-    BibliographyPlacement, CitationSearchIndex, CitationStore, CitationStyle, FirefoxSyncWatcher,
-    LibraryFilter, SearchHit,
+    BibliographyPlacement, CitationSearchIndex, CitationStore, CitationStyle, LibraryFilter,
+    LocalBrowserWatcher, SearchHit,
 };
 use folio_core::{BlockType, KeyPrefix, TabSaveState};
 use folio_spell::{PersonalDictionary, SpellDictionary};
@@ -144,7 +144,7 @@ pub struct CitationsUiState {
     pub store: Arc<Mutex<CitationStore>>,
     pub(super) store_writer: Sender<StoreWriteOp>,
     pub search_index: Arc<ArcSwap<CitationSearchIndex>>,
-    pub(super) firefox_watcher: Option<FirefoxSyncWatcher>,
+    pub(super) firefox_watcher: Option<LocalBrowserWatcher>,
     pub(super) allow_firefox_watcher: bool,
     pub(super) http_client: reqwest::Client,
     pub(super) favicon_client: reqwest::Client,

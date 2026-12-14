@@ -1984,6 +1984,8 @@ fn execute_chrome_and_relaunch_action(
             }
         }
         UiAction::ToggleLocalFirefoxArchive(_)
+        | UiAction::ToggleLocalChromeArchive(_)
+        | UiAction::ToggleAutoCheckUpdates(_)
         | UiAction::SetFirefoxSyncSession { .. }
         | UiAction::ToggleFirefoxSyncEnabled(_)
         | UiAction::SetAtprotoSession { .. }
@@ -2643,8 +2645,24 @@ fn execute_integrations_action(
             model.set_local_firefox_archive_enabled(*enabled);
             assert!(
                 !app.has_firefox_watcher_running(),
-                "headless test app booted with enable_firefox_watcher=false must never spawn host Firefox watcher"
+                "headless test app booted with enable_firefox_watcher=false must never spawn host browser watcher"
             );
+        }
+        UiAction::ToggleLocalChromeArchive(enabled) => {
+            let _ = app.update(Message::Integrations(
+                IntegrationsAction::SetLocalChromeArchiveEnabled(*enabled),
+            ));
+            model.set_local_chrome_archive_enabled(*enabled);
+            assert!(
+                !app.has_firefox_watcher_running(),
+                "headless test app booted with enable_firefox_watcher=false must never spawn host browser watcher"
+            );
+        }
+        UiAction::ToggleAutoCheckUpdates(enabled) => {
+            let _ = app.update(Message::Update(
+                folio_ui::app::UpdateAction::SetAutoCheckEnabled(*enabled),
+            ));
+            model.set_auto_check_updates(*enabled);
         }
         UiAction::SetFirefoxSyncSession { signed_in } => {
             if *signed_in {

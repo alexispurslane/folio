@@ -226,17 +226,40 @@ impl Default for PublishIntegrationSettings {
     }
 }
 
-/// External browser archive, cloud sync, and publishing toggles persisted as flat keys
+/// Persisted Linux AppImage auto-update preferences flattened into `IntegrationSettings`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateSettings {
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_update_version: Option<String>,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        Self {
+            auto_check_updates: true,
+            skipped_update_version: None,
+        }
+    }
+}
+
+/// External browser archive, cloud sync, publishing, and update toggles persisted as flat keys
 /// in `settings.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IntegrationSettings {
     #[serde(default = "default_true")]
     pub local_firefox_archive_enabled: bool,
+    #[serde(default)]
+    pub local_chrome_archive_enabled: bool,
     #[serde(default = "default_true")]
     pub firefox_sync_enabled: bool,
     #[serde(flatten)]
     pub publishing: PublishIntegrationSettings,
+    #[serde(flatten)]
+    pub updates: UpdateSettings,
     /// Remembered publication target IDs (`at://...` and `substack:https://...`) pre-checked
     /// in the Publish dialog for future essays.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -247,8 +270,10 @@ impl Default for IntegrationSettings {
     fn default() -> Self {
         Self {
             local_firefox_archive_enabled: true,
+            local_chrome_archive_enabled: false,
             firefox_sync_enabled: true,
             publishing: PublishIntegrationSettings::default(),
+            updates: UpdateSettings::default(),
             default_publish_publications: Vec::new(),
         }
     }
@@ -266,6 +291,11 @@ impl IntegrationSettings {
             }
         }
         self.default_publish_publications = cleaned;
+        self.updates.skipped_update_version = self
+            .updates
+            .skipped_update_version
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         self
     }
 }

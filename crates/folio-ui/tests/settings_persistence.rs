@@ -88,10 +88,15 @@ fn settings_round_trip_every_field_through_json_file_atomically() {
         },
         integrations: IntegrationSettings {
             local_firefox_archive_enabled: false,
+            local_chrome_archive_enabled: true,
             firefox_sync_enabled: false,
             publishing: folio_ui::PublishIntegrationSettings {
                 atproto_publishing_enabled: false,
                 substack_publishing_enabled: false,
+            },
+            updates: folio_ui::UpdateSettings {
+                auto_check_updates: false,
+                skipped_update_version: Some("v0.5.0".into()),
             },
             default_publish_publications: vec![
                 "at://did:plc:alice/site.standard.publication/leaflet".into(),
@@ -1184,23 +1189,36 @@ fn integration_settings_skip_empty_defaults_and_sanitize_order() {
         "empty default_publish_publications must be skipped in JSON: {default_json}"
     );
     assert!(default_json.contains("\"local_firefox_archive_enabled\":true"));
+    assert!(default_json.contains("\"local_chrome_archive_enabled\":false"));
     assert!(default_json.contains("\"firefox_sync_enabled\":true"));
     assert!(default_json.contains("\"atproto_publishing_enabled\":true"));
     assert!(default_json.contains("\"substack_publishing_enabled\":true"));
+    assert!(default_json.contains("\"auto_check_updates\":true"));
+    assert!(
+        !default_json.contains("skipped_update_version"),
+        "unset skipped_update_version must be omitted in JSON: {default_json}"
+    );
 
     let dir = tempdir().expect("tempdir");
     let legacy_path = dir.path().join("legacy.json");
     fs::write(&legacy_path, r#"{"theme":"DarkInk"}"#).expect("write legacy");
     let loaded = AppSettings::load_from_path(&legacy_path);
     assert_eq!(loaded.integrations, IntegrationSettings::default());
+    assert!(!loaded.integrations.local_chrome_archive_enabled);
+    assert!(loaded.integrations.updates.auto_check_updates);
 
     let dirty = AppSettings {
         integrations: IntegrationSettings {
             local_firefox_archive_enabled: false,
+            local_chrome_archive_enabled: true,
             firefox_sync_enabled: true,
             publishing: folio_ui::PublishIntegrationSettings {
                 atproto_publishing_enabled: false,
                 substack_publishing_enabled: false,
+            },
+            updates: folio_ui::UpdateSettings {
+                auto_check_updates: true,
+                skipped_update_version: Some("   ".into()),
             },
             default_publish_publications: vec![
                 "  ".into(),
@@ -1215,6 +1233,11 @@ fn integration_settings_skip_empty_defaults_and_sanitize_order() {
         ..AppSettings::default()
     }
     .sanitized();
+    assert_eq!(
+        dirty.integrations.updates.skipped_update_version,
+        None,
+        "blank skipped_update_version must sanitize to None"
+    );
     assert_eq!(
         dirty.integrations.default_publish_publications,
         vec![
@@ -1312,11 +1335,13 @@ mod integration_settings_pbt {
         ) {
             let cfg = IntegrationSettings {
                 local_firefox_archive_enabled: true,
+                local_chrome_archive_enabled: false,
                 firefox_sync_enabled: true,
                 publishing: folio_ui::PublishIntegrationSettings {
                     atproto_publishing_enabled: true,
                     substack_publishing_enabled: true,
                 },
+                updates: folio_ui::UpdateSettings::default(),
                 default_publish_publications: raw_defaults.clone(),
             };
             let cleaned = cfg.clone().sanitized();

@@ -241,6 +241,7 @@ impl FolioApp {
             Message::SessionTimer(action) => self.update_session_timer(action),
             Message::SessionTimerTick => self.handle_session_timer_tick(),
             Message::Integrations(action) => self.update_integrations(action),
+            Message::Update(action) => self.update_app_updater(action),
             Message::AutosaveTick => self.handle_autosave_tick(),
             Message::RequestQuit => self.handle_request_quit(),
             Message::UnsavedDialog(action) => self.handle_unsaved_dialog_action(action),

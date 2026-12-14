@@ -546,6 +546,8 @@ pub enum UiAction {
     SelectSettingsTab(SettingsTab),
     MutateSetting(TypoMutation),
     ToggleLocalFirefoxArchive(bool),
+    ToggleLocalChromeArchive(bool),
+    ToggleAutoCheckUpdates(bool),
     SetFirefoxSyncSession {
         signed_in: bool,
     },
@@ -1100,6 +1102,8 @@ fn arb_chrome_action() -> impl Strategy<Value = UiAction> {
         .prop_map(UiAction::SelectSettingsTab),
         3 => arb_typo_mutation().prop_map(UiAction::MutateSetting),
         1 => any::<bool>().prop_map(UiAction::ToggleLocalFirefoxArchive),
+        1 => any::<bool>().prop_map(UiAction::ToggleLocalChromeArchive),
+        1 => any::<bool>().prop_map(UiAction::ToggleAutoCheckUpdates),
         1 => any::<bool>().prop_map(|signed_in| UiAction::SetFirefoxSyncSession { signed_in }),
         1 => any::<bool>().prop_map(UiAction::ToggleFirefoxSyncEnabled),
         3 => (any::<bool>(), prop_oneof![1 => Just(0u8), 2 => Just(1u8), 2 => Just(2u8)])

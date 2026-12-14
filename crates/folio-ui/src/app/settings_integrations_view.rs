@@ -7,7 +7,7 @@ use super::integrations_ops::{
     ATPROTO_TOGGLE_LEGACY_MODE_ID, AtprotoSignInMode, IntegrationsAction,
     SETTINGS_ATPROTO_CHECKBOX_ID, SETTINGS_ATPROTO_DISCONNECT_ID, SETTINGS_ATPROTO_SIGNIN_ID,
     SETTINGS_FIREFOX_DISCONNECT_ID, SETTINGS_FIREFOX_SIGNIN_ID, SETTINGS_FIREFOX_SYNC_CHECKBOX_ID,
-    SETTINGS_LOCAL_FIREFOX_CHECKBOX_ID,
+    SETTINGS_LOCAL_CHROME_CHECKBOX_ID, SETTINGS_LOCAL_FIREFOX_CHECKBOX_ID,
 };
 use super::substack_ops::{
     SETTINGS_SUBSTACK_ADD_ID, SETTINGS_SUBSTACK_CHECKBOX_ID, SETTINGS_SUBSTACK_CONNECT_ID,
@@ -22,16 +22,29 @@ use iced::{Alignment, Element, Length};
 impl FolioApp {
     pub(super) fn view_settings_integrations(&self) -> Element<'_, Message> {
         let p = self.settings.theme.palette();
-        let local_row = self.view_settings_local_firefox_row(p);
+        let local_ff_row = self.view_settings_local_firefox_row(p);
+        let local_chrome_row = self.view_settings_local_chrome_row(p);
         let fx_sync_row = self.view_settings_firefox_sync_row(p);
         let atproto_row = self.view_settings_atproto_row(p);
         let substack_row = self.view_settings_substack_row(p);
 
-        kit::topic_section(
+        let services = kit::topic_section(
             "Connected services",
-            kit::grouped_card(vec![local_row, fx_sync_row, atproto_row, substack_row], p),
+            kit::grouped_card(
+                vec![
+                    local_ff_row,
+                    local_chrome_row,
+                    fx_sync_row,
+                    atproto_row,
+                    substack_row,
+                ],
+                p,
+            ),
             p,
-        )
+        );
+        let updates = self.view_settings_updates_section(p);
+
+        column![services, updates].spacing(18).into()
     }
 
     fn view_settings_local_firefox_row(&self, p: ThemePalette) -> Element<'_, Message> {
@@ -42,7 +55,7 @@ impl FolioApp {
             SETTINGS_LOCAL_FIREFOX_CHECKBOX_ID,
             kit::checkbox_option(
                 self.settings.integrations.local_firefox_archive_enabled,
-                "Local Firefox / Zen browser archive",
+                "Local Firefox-family browser archive",
                 |v| Message::Integrations(IntegrationsAction::SetLocalFirefoxArchiveEnabled(v)),
                 p,
             ),
@@ -50,10 +63,30 @@ impl FolioApp {
         column![
             toggle,
             text(format!(
-                "Watch local browser profiles for citations ({bm_count} bookmarks · {hist_count} history entries)."
+                "Watch Firefox, Zen, Waterfox, LibreWolf, Floorp, and Mullvad profiles ({bm_count} bookmarks · {hist_count} history entries)."
             ))
             .size(11.0)
             .color(kit::rgba(p.muted_ink)),
+        ]
+        .spacing(4)
+        .into()
+    }
+
+    fn view_settings_local_chrome_row(&self, p: ThemePalette) -> Element<'_, Message> {
+        let toggle = kit::with_id(
+            SETTINGS_LOCAL_CHROME_CHECKBOX_ID,
+            kit::checkbox_option(
+                self.settings.integrations.local_chrome_archive_enabled,
+                "Local Chrome / Chromium browser archive",
+                |v| Message::Integrations(IntegrationsAction::SetLocalChromeArchiveEnabled(v)),
+                p,
+            ),
+        );
+        column![
+            toggle,
+            text("Watch Chrome, Chromium, Brave, Vivaldi, Edge, Arc, and Opera profiles for bookmarks and history.")
+                .size(11.0)
+                .color(kit::rgba(p.muted_ink)),
         ]
         .spacing(4)
         .into()

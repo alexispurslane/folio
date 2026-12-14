@@ -36,6 +36,7 @@ mod titlebar;
 mod unicode_picker_ops;
 mod update;
 mod update_actions;
+mod update_ops;
 mod video_ops;
 mod widgets;
 pub mod worker_events;
@@ -69,9 +70,17 @@ pub use integrations_ops::{
     PublicationFormatChoice, PublishDialogSnapshot, SETTINGS_ATPROTO_CHECKBOX_ID,
     SETTINGS_ATPROTO_DISCONNECT_ID, SETTINGS_ATPROTO_SIGNIN_ID, SETTINGS_FIREFOX_DISCONNECT_ID,
     SETTINGS_FIREFOX_SIGNIN_ID, SETTINGS_FIREFOX_SYNC_CHECKBOX_ID,
-    SETTINGS_LOCAL_FIREFOX_CHECKBOX_ID, SETTINGS_NAV_INTEGRATIONS_ID, TITLEBAR_PUBLISH_ID,
-    resolve_atproto_account_path, resolve_atproto_client_config, resolve_firefox_sync_path,
+    SETTINGS_LOCAL_CHROME_CHECKBOX_ID, SETTINGS_LOCAL_FIREFOX_CHECKBOX_ID,
+    SETTINGS_NAV_INTEGRATIONS_ID, TITLEBAR_PUBLISH_ID, resolve_atproto_account_path,
+    resolve_atproto_client_config, resolve_firefox_sync_path,
     resolve_initial_checked_publications,
+};
+pub use update_ops::{
+    AppUpdateUiState, SETTINGS_AUTO_UPDATE_CHECKBOX_ID, SETTINGS_UPDATE_CHECK_NOW_ID,
+    SETTINGS_UPDATE_INSTALL_ID, SETTINGS_UPDATE_RESTART_ID, STATUS_UPDATE_TRIGGER_ID,
+    UPDATE_POPOVER_CANCEL_ID, UPDATE_POPOVER_ID, UPDATE_POPOVER_INSTALL_ID,
+    UPDATE_POPOVER_LATER_ID, UPDATE_POPOVER_OPEN_RELEASE_ID, UPDATE_POPOVER_RESTART_ID,
+    UPDATE_POPOVER_SKIP_ID, UpdateAction,
 };
 pub use substack_ops::{
     PUBLISH_SUBSTACK_NOTICE_ID, SETTINGS_SUBSTACK_ADD_ID, SETTINGS_SUBSTACK_CHECKBOX_ID,
@@ -728,6 +737,7 @@ pub enum Message {
     SessionTimer(SessionTimerAction),
     SessionTimerTick,
     Integrations(IntegrationsAction),
+    Update(UpdateAction),
 
     // Headless GPU screenshot verification (`FOLIO_SCREENSHOT_OUT`)
     DiagnosticCaptureStage(u8),
@@ -762,6 +772,7 @@ pub struct FolioApp {
     pub(super) atproto_ui: AtprotoUiState,
     pub(super) substack_ui: SubstackUiState,
     pub(super) publish_runtime: PublishRuntimeState,
+    pub(super) app_update: AppUpdateUiState,
     pub(super) entities_inspector: entities_inspector::EntitiesInspectorState,
     pub(super) session_timer: session_timer::SessionTimerState,
     pub(super) input: InputState,
@@ -1022,12 +1033,14 @@ impl FolioApp {
             settings_path.as_deref(),
             load_sync_creds,
         );
-        let spawn_watcher =
-            enable_firefox_watcher && settings.integrations.local_firefox_archive_enabled;
         let bg_events_tx = worker_events_tx.clone();
         let (init, bg) = std::thread::scope(|s| {
             let bg = s.spawn(|| {
-                let opts = boot_int.background_options(citations_db_path.as_deref(), spawn_watcher);
+                let opts = boot_int.background_options(
+                    citations_db_path.as_deref(),
+                    enable_firefox_watcher && settings.integrations.local_firefox_archive_enabled,
+                    enable_firefox_watcher && settings.integrations.local_chrome_archive_enabled,
+                );
                 citations_ops::boot_background_services(opts, bg_events_tx)
             });
             let init = autosave_ops::build_initial_documents_with_recovery(
@@ -1119,6 +1132,7 @@ impl FolioApp {
             atproto_ui: AtprotoUiState::new(atproto_account_path, atproto_session),
             substack_ui: SubstackUiState::new(substack_config_path, substack_config),
             publish_runtime: PublishRuntimeState::default(),
+            app_update: AppUpdateUiState::from_boot(load_sync_creds),
             entities_inspector: entities_inspector::EntitiesInspectorState::default(),
             session_timer: session_timer::SessionTimerState::default(),
             input: InputState {
@@ -1177,6 +1191,17 @@ impl FolioApp {
             && self.settings.integrations.firefox_sync_enabled
         {
             boot_tasks.push(self.spawn_cloud_sync());
+        }
+        if auto_sync_on_boot && self.app_update.should_auto_check(&self.settings) {
+            boot_tasks.push(Task::perform(
+                async {
+                    tokio::time::sleep(Duration::from_secs(
+                        update_ops::AUTO_UPDATE_STARTUP_DELAY_SECS,
+                    ))
+                    .await;
+                },
+                |_| Message::Update(UpdateAction::AutoCheckTick),
+            ));
         }
         Task::batch(boot_tasks)
     }
@@ -1398,6 +1423,16 @@ impl FolioApp {
             && !self.citations_ui.cloud_sync.in_flight
         {
             subs.push(time::every(Duration::from_secs(600)).map(|_| Message::TriggerCloudSync));
+        }
+
+        // Quietly watch GitHub Releases every 6 hours (ETag/304) only on Linux AppImage builds.
+        if self.app_update.should_auto_check(&self.settings) {
+            subs.push(
+                time::every(Duration::from_secs(
+                    update_ops::AUTO_UPDATE_CHECK_INTERVAL_SECS,
+                ))
+                .map(|_| Message::Update(UpdateAction::AutoCheckTick)),
+            );
         }
 
         // Accept OS file drops and observe window open / DPI scale-factor changes for GPU and CPU.

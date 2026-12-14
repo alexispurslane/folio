@@ -123,6 +123,11 @@ impl FolioApp {
             } else {
                 empty_slot()
             },
+            if self.overlay.is_update_popover() {
+                self.view_update_popover()
+            } else {
+                empty_slot()
+            },
             if let Some(modal) = self.overlay.as_edit_entity() {
                 self.view_edit_entity_modal(modal)
             } else {
@@ -1009,6 +1014,10 @@ impl FolioApp {
                 )
                 .id(Id::new(super::STATUS_AUTOSAVE_INDICATOR_ID)),
             );
+        }
+
+        if let Some(update_icon) = self.view_status_update_trigger(p) {
+            hud = hud.push(update_icon);
         }
 
         let inner_r = self.window_inner_radius();

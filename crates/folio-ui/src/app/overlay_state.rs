@@ -24,6 +24,7 @@ pub(crate) enum ActiveOverlay {
     CitationEditor(Box<CitationEditorState>),
     EditEntity(Box<EditEntityModalState>),
     SessionTimerPopover,
+    UpdatePopover,
     KillRingPicker(KillRingPickerState),
     ContextMenu(Box<ContextMenuState>),
     InsertPicker(InsertPickerState),
@@ -167,6 +168,10 @@ impl ActiveOverlay {
 
     pub(super) fn is_session_timer_popover(&self) -> bool {
         matches!(self, Self::SessionTimerPopover)
+    }
+
+    pub(super) fn is_update_popover(&self) -> bool {
+        matches!(self, Self::UpdatePopover)
     }
 
     pub(super) fn is_kill_ring_picker(&self) -> bool {
@@ -370,6 +375,12 @@ impl ActiveOverlay {
 
     pub(super) fn close_session_timer_popover(&mut self) {
         if self.is_session_timer_popover() {
+            *self = Self::None;
+        }
+    }
+
+    pub(super) fn close_update_popover(&mut self) {
+        if self.is_update_popover() {
             *self = Self::None;
         }
     }
@@ -760,6 +771,7 @@ impl FolioApp {
             | ActiveOverlay::CitationEditor(_)
             | ActiveOverlay::EditEntity(_)
             | ActiveOverlay::SessionTimerPopover
+            | ActiveOverlay::UpdatePopover
             | ActiveOverlay::KillRingPicker(_)
             | ActiveOverlay::ContextMenu(_)
             | ActiveOverlay::InsertPicker(_)

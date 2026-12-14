@@ -55,7 +55,7 @@ pub use popover_dropdown::{
 };
 pub use settings::{
     AppSettings, CanvasGuideSettings, IntegrationSettings, MAX_RECENT_FILES, OpenTypeSettings,
-    PublishIntegrationSettings,
+    PublishIntegrationSettings, UpdateSettings,
     PanelSettings, SETTINGS_SCHEMA_VERSION, WritingBehaviorSettings, default_settings_path,
 };
 pub use spell_minimap::{

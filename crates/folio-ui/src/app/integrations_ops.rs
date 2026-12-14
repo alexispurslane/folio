@@ -1,7 +1,7 @@
 //! External account integrations (`Settings > Integrations`), ATProto authentication/scanning,
 //! and `standard.site` publishing state, persistence, and actions.
 
-use super::citations_ops::spawn_firefox_watcher;
+use super::citations_ops::spawn_local_browser_watcher;
 use super::substack_ops::{
     PreparedSubstackSubJob, resolve_substack_config_path, run_substack_publish_subjob,
 };
@@ -32,6 +32,7 @@ use std::time::Duration;
 /// Stable semantic widget IDs for `Settings > Integrations`, titlebar `Publish`, and `Publish` modal.
 pub const SETTINGS_NAV_INTEGRATIONS_ID: &str = "settings-nav-integrations";
 pub const SETTINGS_LOCAL_FIREFOX_CHECKBOX_ID: &str = "settings-local-firefox-checkbox";
+pub const SETTINGS_LOCAL_CHROME_CHECKBOX_ID: &str = "settings-local-chrome-checkbox";
 pub const SETTINGS_FIREFOX_SIGNIN_ID: &str = "settings-firefox-signin";
 pub const SETTINGS_FIREFOX_SYNC_CHECKBOX_ID: &str = "settings-firefox-sync-checkbox";
 pub const SETTINGS_FIREFOX_DISCONNECT_ID: &str = "settings-firefox-disconnect";
@@ -70,6 +71,7 @@ impl fmt::Display for PublicationFormatChoice {
 #[derive(Debug, Clone)]
 pub enum IntegrationsAction {
     SetLocalFirefoxArchiveEnabled(bool),
+    SetLocalChromeArchiveEnabled(bool),
     SetFirefoxSyncEnabled(bool),
     SetAtprotoPublishingEnabled(bool),
     OpenAtprotoSignIn,
@@ -291,10 +293,12 @@ impl BootIntegrationPaths {
         &'a self,
         citations_db_path: Option<&'a Path>,
         spawn_local_firefox_watcher: bool,
+        spawn_local_chrome_watcher: bool,
     ) -> super::citations_ops::BackgroundBootOptions<'a> {
         super::citations_ops::BackgroundBootOptions {
             citations_db_path,
             spawn_local_firefox_watcher,
+            spawn_local_chrome_watcher,
             load_firefox_sync_from_path: self
                 .load_firefox_sync
                 .then_some(self.firefox_sync_path.as_deref())
@@ -724,6 +728,9 @@ impl FolioApp {
             IntegrationsAction::SetLocalFirefoxArchiveEnabled(enabled) => {
                 self.set_local_firefox_archive_enabled(enabled)
             }
+            IntegrationsAction::SetLocalChromeArchiveEnabled(enabled) => {
+                self.set_local_chrome_archive_enabled(enabled)
+            }
             IntegrationsAction::SetFirefoxSyncEnabled(enabled) => {
                 self.settings.integrations.firefox_sync_enabled = enabled;
                 self.persist_settings();
@@ -848,20 +855,34 @@ impl FolioApp {
         }
     }
 
-    fn set_local_firefox_archive_enabled(&mut self, enabled: bool) -> Task<Message> {
-        self.settings.integrations.local_firefox_archive_enabled = enabled;
-        self.persist_settings();
-        if !enabled {
-            self.citations_ui.firefox_watcher = None;
-        } else if self.citations_ui.allow_firefox_watcher
-            && self.citations_ui.firefox_watcher.is_none()
-        {
-            self.citations_ui.firefox_watcher = spawn_firefox_watcher(
-                true,
+    fn sync_local_browser_watcher(&mut self) {
+        self.citations_ui.firefox_watcher = None;
+        if !self.citations_ui.allow_firefox_watcher {
+            return;
+        }
+        let watch_firefox = self.settings.integrations.local_firefox_archive_enabled;
+        let watch_chrome = self.settings.integrations.local_chrome_archive_enabled;
+        if watch_firefox || watch_chrome {
+            self.citations_ui.firefox_watcher = spawn_local_browser_watcher(
+                watch_firefox,
+                watch_chrome,
                 &self.citations_ui.store,
                 self.worker_events_tx.clone(),
             );
         }
+    }
+
+    fn set_local_firefox_archive_enabled(&mut self, enabled: bool) -> Task<Message> {
+        self.settings.integrations.local_firefox_archive_enabled = enabled;
+        self.persist_settings();
+        self.sync_local_browser_watcher();
+        Task::none()
+    }
+
+    fn set_local_chrome_archive_enabled(&mut self, enabled: bool) -> Task<Message> {
+        self.settings.integrations.local_chrome_archive_enabled = enabled;
+        self.persist_settings();
+        self.sync_local_browser_watcher();
         Task::none()
     }
 
