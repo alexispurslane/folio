@@ -33,19 +33,13 @@ fn ensure_cpu_simulator_backend() {
     });
 }
 
-fn sample_frame_geometry(tab_id: u64, viewport_width: f32, caret_y: f32) -> FrameGeometryUpdate {
+fn sample_frame_geometry(tab_id: u64, viewport_width: f32) -> FrameGeometryUpdate {
     FrameGeometryUpdate {
         tab_id,
         viewport_width,
         viewport_height: 800.0,
         canvas_origin_x: 0.0,
         canvas_origin_y: 48.0,
-        last_caret_rect: Rect {
-            x: 80.0,
-            y: caret_y,
-            width: 2.0,
-            height: 24.0,
-        },
         last_selection_rect: None,
         visible_blocks: Arc::from([VisibleBlockRect {
             block_idx: 0,
@@ -132,9 +126,9 @@ fn boot_test_app(markdown: &str) -> (FolioApp, TempDir) {
 
 #[test]
 fn coalesce_worker_events_deduplicates_all_variants() {
-    let geom_t1_old = sample_frame_geometry(1, 900.0, 24.0);
-    let geom_t1_new = sample_frame_geometry(1, 1024.0, 64.0);
-    let geom_t2 = sample_frame_geometry(2, 640.0, 32.0);
+    let geom_t1_old = sample_frame_geometry(1, 900.0);
+    let geom_t1_new = sample_frame_geometry(1, 1024.0);
+    let geom_t2 = sample_frame_geometry(2, 640.0);
     let burst = vec![
         WorkerEvent::WritebackReady,
         WorkerEvent::SpellUpdated {
@@ -437,7 +431,7 @@ fn all_six_worker_sources_push_events_and_update_folio_app_without_polling_timer
         .active_tab_of(app.workspace.focused_pane)
         .expect("active tab")
         .tab_id;
-    let mut geom = sample_frame_geometry(tab_id.0, 980.0, 144.0);
+    let mut geom = sample_frame_geometry(tab_id.0, 980.0);
     geom.visible_images = Arc::from([VisibleImageRect {
         block_idx: 1,
         path: "figure.png".into(),
@@ -461,7 +455,6 @@ fn all_six_worker_sources_push_events_and_update_folio_app_without_polling_timer
     let tab = app.tab_models.get(&tab_id).expect("owned tab model");
     assert_eq!(tab.visible_blocks.as_ref(), geom.visible_blocks.as_ref());
     assert_eq!(tab.visible_images.as_ref(), geom.visible_images.as_ref());
-    assert_eq!(tab.last_caret_rect, geom.last_caret_rect);
     assert_eq!(tab.images_layout_epoch, 1);
     assert_eq!(app.last_images_epoch(), 1);
     assert!((tab.scroll_y - 215.5).abs() < 0.001);
@@ -477,6 +470,35 @@ fn all_six_worker_sources_push_events_and_update_folio_app_without_polling_timer
     assert!((tab.last_viewport_width - 742.0).abs() < 0.001);
     assert!((tab.last_viewport_height - 612.0).abs() < 0.001);
     assert_eq!(app.drain_worker_events_sync(), 0);
+}
+
+#[test]
+fn apply_frame_geometry_never_rewinds_shared_caret_rect() {
+    let (mut app, _dir) = boot_test_app("# Caret\n\nParagraph.\n");
+    let tab_id = app
+        .workspace
+        .active_tab_of(app.workspace.focused_pane)
+        .expect("active tab")
+        .tab_id;
+    let tab = app.tab_models.get_mut(&tab_id).expect("tab model");
+    let newer_caret = Rect {
+        x: 96.0,
+        y: 240.0,
+        width: 2.0,
+        height: 24.0,
+    };
+    *tab.shared_caret_rect
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = newer_caret;
+
+    // Applying an older FrameGeometryUpdate must NOT rewind the live shared_caret_rect.
+    let stale_geom = sample_frame_geometry(tab_id.0, 900.0);
+    let _ = tab.apply_frame_geometry(stale_geom);
+    assert_eq!(
+        tab.current_caret_rect(),
+        newer_caret,
+        "apply_frame_geometry must never rewind shared_caret_rect"
+    );
 }
 
 #[test]

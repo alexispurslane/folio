@@ -15,7 +15,7 @@ use iced::advanced::renderer::{self, Renderer as CoreRenderer};
 use iced::{Background, Color, Rectangle};
 use ramp::{GlyphRampCache, GlyphRampKey, GlyphUvStep, SharedRampMap, rasterize_glyph_bgra_with_ramp};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use wgsl_rt::{AtlasTex, ShaderCtx, Uniforms, Vec2f, Vec4f, VertexIn, fs_main, vs_main};
 
 /// Default physical pixel height of each cached horizontal render strip.
@@ -36,10 +36,10 @@ const STALE_PANE_TICKS: u64 = 64;
 /// without unbounded memory growth.
 const MAX_CACHED_STRIPS_PER_PANE: usize = 128;
 
-/// Minimum dirty strips in one frame before fanning out across `BlockEvalPool::global()`.
+/// Minimum dirty strips in one frame before fanning out across the dedicated strip raster pool.
 const PARALLEL_STRIP_THRESHOLD: usize = 16;
 
-/// Minimum total dirty strip pixels before fanning out across `BlockEvalPool::global()`.
+/// Minimum total dirty strip pixels before fanning out across the dedicated strip raster pool.
 /// With Naga-baked glyph ramps, a 900p content column (~650k px) rasterizes serially in ~1 ms;
 /// parallel fan-out only pays off on larger 4K/HiDPI viewports without waking workers on small frames.
 const PARALLEL_MIN_PIXELS: usize = 1_500_000;
@@ -47,7 +47,21 @@ const PARALLEL_MIN_PIXELS: usize = 1_500_000;
 /// Minimum dirty strips assigned per worker chunk so pool dispatch never fragments tiny strips.
 const MIN_STRIPS_PER_CHUNK: usize = 6;
 
+/// Maximum worker threads in the dedicated UI-only CPU strip rasterization pool.
+const MAX_STRIP_RASTER_WORKERS: usize = 8;
+
 const _: () = assert!(std::mem::size_of::<GpuQuad>().is_multiple_of(8));
+
+fn strip_raster_pool() -> &'static BlockEvalPool {
+    static POOL: OnceLock<BlockEvalPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let workers = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .clamp(1, MAX_STRIP_RASTER_WORKERS);
+        BlockEvalPool::new(workers)
+    })
+}
 
 #[derive(Clone)]
 struct CachedStrip {
@@ -74,6 +88,31 @@ pub struct CpuDocumentCache {
     draw_tick: u64,
 }
 
+impl CpuDocumentCache {
+    /// Immediately drops all cached horizontal strips for `pane_id`.
+    pub fn evict_pane(&mut self, pane_id: u64) {
+        self.panes.remove(&pane_id);
+    }
+}
+
+/// Lock-free O(1) snapshot of [`GlyphAtlas`] pixels, dimensions, and epoch.
+#[derive(Clone)]
+pub struct AtlasSnapshot {
+    pub pixels: Arc<Vec<u8>>,
+    pub dimensions: (u32, u32),
+    pub epoch: u64,
+}
+
+impl AtlasSnapshot {
+    pub fn from_atlas(atlas: &GlyphAtlas) -> Self {
+        Self {
+            pixels: atlas.pixels_arc(),
+            dimensions: atlas.dimensions(),
+            epoch: atlas.epoch(),
+        }
+    }
+}
+
 /// Viewport and atlas inputs for drawing one `DocumentWidget` frame through the CPU shader.
 pub struct CpuDrawParams<'a> {
     pub pane_id: u64,
@@ -81,7 +120,7 @@ pub struct CpuDrawParams<'a> {
     pub scale_factor: f32,
     pub scroll_y: f64,
     pub quads: &'a [GpuQuad],
-    pub atlas: &'a GlyphAtlas,
+    pub atlas: &'a AtlasSnapshot,
 }
 
 #[derive(Clone, Copy)]
@@ -104,7 +143,6 @@ struct DirtyStripJob {
 struct FrameStripSlot {
     spec: StripSpec,
     fingerprint: u64,
-    bounds: Rectangle,
     pixels: Option<Arc<[u32]>>,
 }
 
@@ -130,7 +168,7 @@ struct StripPlanCtx<'a> {
 struct RasterBatchCtx<'a> {
     shader_ctx: &'a ShaderCtx<'a>,
     uniforms: Uniforms,
-    atlas: &'a GlyphAtlas,
+    atlas: &'a AtlasSnapshot,
     quads: &'a [GpuQuad],
     bg_u32: Option<u32>,
     ramps: SharedRampMap,
@@ -140,9 +178,12 @@ enum CpuDrawCmd {
     FillBg(Color),
     DrawStrip {
         pixels: Arc<[u32]>,
+        offset_x_px: i32,
+        offset_y_px: i32,
         width: u32,
         height: u32,
-        bounds: Rectangle,
+        source_scale: f32,
+        is_opaque: bool,
     },
 }
 
@@ -166,11 +207,26 @@ pub fn draw_document_cpu(
         }
         CpuDrawCmd::DrawStrip {
             pixels,
+            offset_x_px,
+            offset_y_px,
             width,
             height,
-            bounds,
+            source_scale,
+            is_opaque,
         } => {
-            renderer.draw_opaque_bgra(bounds, pane_bounds, width, height, pixels);
+            renderer.draw_opaque_bgra(
+                iced_tiny_skia::BgraBlitSpec {
+                    pane_bounds,
+                    clip_bounds: pane_bounds,
+                    offset_x_px,
+                    offset_y_px,
+                    width,
+                    height,
+                    source_scale,
+                    is_opaque,
+                },
+                pixels,
+            );
         }
     });
 }
@@ -208,7 +264,7 @@ fn submit_document_cpu<F>(
     let last_strip = (scroll_y_phys + i64::from(phys_h) - 1).div_euclid(i64::from(strip_h));
     let strip_count = (last_strip - first_strip + 1).max(1) as usize;
 
-    let atlas_dims = params.atlas.dimensions();
+    let atlas_dims = params.atlas.dimensions;
     let uniforms = Uniforms {
         viewport_px: Vec2f::new(phys_w as f32, phys_h as f32),
         target_is_srgb: 0,
@@ -217,7 +273,7 @@ fn submit_document_cpu<F>(
     let ctx = ShaderCtx {
         u: uniforms,
         atlas_tex: AtlasTex {
-            pixels: params.atlas.pixels(),
+            pixels: params.atlas.pixels.as_slice(),
             width: atlas_dims.0,
             height: atlas_dims.1,
         },
@@ -267,6 +323,7 @@ fn submit_document_cpu<F>(
         &mut slots,
     );
 
+    let is_opaque = bg_color.is_some();
     for slot in slots {
         if let Some(px) = slot.pixels {
             pane_cache.strips.insert(
@@ -282,9 +339,12 @@ fn submit_document_cpu<F>(
             );
             emit(CpuDrawCmd::DrawStrip {
                 pixels: px,
+                offset_x_px: slot.spec.x0 as i32,
+                offset_y_px: slot.spec.y0,
                 width: slot.spec.width,
                 height: slot.spec.height,
-                bounds: slot.bounds,
+                source_scale: scale,
+                is_opaque,
             });
         }
     }
@@ -304,7 +364,7 @@ fn plan_frame_strips(
         scale,
         current_tick,
     } = plan;
-    let atlas_epoch = params.atlas.epoch();
+    let atlas_epoch = params.atlas.epoch;
     let scale_bits = scale.to_bits();
     let mut slots = Vec::with_capacity(geom.strip_count);
     let mut dirty_jobs = Vec::new();
@@ -324,7 +384,10 @@ fn plan_frame_strips(
             .filter(|p| p.height_phys == h)
             .map(|p| (p.x0_phys, p.width_phys));
         let (col_x0, col_w) = if bg_color.is_some() {
-            compute_strip_column(params.quads, bucket, phys_w, prev_horiz)
+            let Some(col) = compute_strip_column(params.quads, bucket, phys_w, prev_horiz) else {
+                continue;
+            };
+            col
         } else {
             (0, phys_w)
         };
@@ -339,12 +402,6 @@ fn plan_frame_strips(
             scale_bits,
         };
         let fp = strip_fingerprint(spec, bg_color, params.quads, bucket);
-        let bounds = Rectangle {
-            x: params.bounds.x + (col_x0 as f32) / scale,
-            y: params.bounds.y + (vp_y0 as f32) / scale,
-            width: (col_w as f32) / scale,
-            height: (h as f32) / scale,
-        };
 
         let cached_px = pane_cache.strips.get_mut(&doc_strip_idx).and_then(|prev| {
             if prev.x0_phys == col_x0
@@ -370,7 +427,6 @@ fn plan_frame_strips(
         slots.push(FrameStripSlot {
             spec,
             fingerprint: fp,
-            bounds,
             pixels: cached_px,
         });
     }
@@ -385,7 +441,7 @@ fn rasterize_dirty_jobs(
     if dirty_jobs.is_empty() {
         return;
     }
-    let pool = BlockEvalPool::global();
+    let pool = strip_raster_pool();
     let dirty_pixels: usize = dirty_jobs
         .iter()
         .map(|job| (job.spec.width as usize).saturating_mul(job.spec.height as usize))
@@ -394,8 +450,8 @@ fn rasterize_dirty_jobs(
         && dirty_pixels >= PARALLEL_MIN_PIXELS
         && pool.worker_count() > 1
     {
-        let atlas_pixels = batch.atlas.pixels_arc();
-        let atlas_dims = batch.atlas.dimensions();
+        let atlas_pixels = Arc::clone(&batch.atlas.pixels);
+        let atlas_dims = batch.atlas.dimensions;
         let shared_quads: Arc<[GpuQuad]> = Arc::from(batch.quads);
         let uniforms = batch.uniforms;
         let bg_u32 = batch.bg_u32;
@@ -497,7 +553,7 @@ fn try_full_pane_bg(
     let qy0 = (1.0 - v0.clip_pos.y) * 0.5 * vp_h;
     let qx1 = (v4.clip_pos.x + 1.0) * 0.5 * vp_w;
     let qy1 = (1.0 - v4.clip_pos.y) * 0.5 * vp_h;
-    if qx0 > 0.5 || qy0 > 0.5 || qx1 < (phys_w as f32) - 0.5 || qy1 < (phys_h as f32) - 0.5 {
+    if qx0 > 0.5 || qy0 > 0.5 || qx1 < (phys_w as f32) - 0.55 || qy1 < (phys_h as f32) - 0.55 {
         return None;
     }
     let src = fs_main(ctx, v0)?;
@@ -517,7 +573,7 @@ fn compute_strip_column(
     bucket: &[usize],
     phys_w: u32,
     prev_horiz: Option<(u32, u32)>,
-) -> (u32, u32) {
+) -> Option<(u32, u32)> {
     let mut min_x = f32::INFINITY;
     let mut max_x = 0.0_f32;
     let max_x_bound = phys_w as f32;
@@ -533,7 +589,7 @@ fn compute_strip_column(
         max_x = max_x.max(x0 + w);
     }
     if !min_x.is_finite() || max_x <= min_x {
-        return (0, phys_w);
+        return None;
     }
     let raw_x0 = (min_x.floor().max(0.0) as u32).min(phys_w.saturating_sub(1));
     let raw_x1 = (max_x.ceil().max(1.0) as u32).min(phys_w);
@@ -542,12 +598,16 @@ fn compute_strip_column(
     let tight_w = aligned_x1.saturating_sub(aligned_x0).max(1);
 
     if let Some((px0, pw)) = prev_horiz {
-        let px1 = px0.saturating_add(pw).min(phys_w);
-        if px0 <= aligned_x0 && px1 >= aligned_x1 && pw <= tight_w + STICKY_WIDTH_SLACK_PX {
-            return (px0, pw);
+        let px1 = px0.saturating_add(pw);
+        if px1 <= phys_w
+            && px0 <= aligned_x0
+            && px1 >= aligned_x1
+            && pw <= tight_w + STICKY_WIDTH_SLACK_PX
+        {
+            return Some((px0, pw));
         }
     }
-    (aligned_x0, tight_w)
+    Some((aligned_x0, tight_w))
 }
 
 /// Rasterizes `quads` into a flat RGBA8 buffer (`phys_w * phys_h * 4` bytes) by executing
@@ -637,6 +697,7 @@ fn strip_fingerprint(
         &mut hash,
         (u64::from(spec.width) << 32) | u64::from(spec.height),
     );
+    mix(&mut hash, u64::from(bg_color.is_some()));
     if let Some(bg) = bg_color {
         mix(
             &mut hash,
@@ -651,11 +712,21 @@ fn strip_fingerprint(
     let strip_y0_f = spec.y0 as f32;
     for &qi in bucket {
         let q = &quads[qi];
-        // Normalize quad Y into strip-local coordinates so scrolling preserves strip fingerprints.
-        let local_y_q = ((q.pos_size[1] - strip_y0_f) * 16.0).round() as i32;
+        // Normalize quad Y into strip-local coordinates so scrolling preserves strip fingerprints,
+        // while hashing the exact `clip_quad_to_strip` pixel-center boundary buckets alongside
+        // quantized sub-pixel Y so positions straddling `0.5` never collide.
+        let local_y0 = q.pos_size[1] - strip_y0_f;
+        let local_y1 = local_y0 + q.pos_size[3];
+        let local_y_q = (local_y0 * 16.0).round() as i32;
+        let local_iy0 = (local_y0 - 0.5).ceil() as i32;
+        let local_iy1 = (local_y1 - 0.5).ceil() as i32;
         mix(
             &mut hash,
             (u64::from(q.pos_size[0].to_bits()) << 32) | u64::from(local_y_q as u32),
+        );
+        mix(
+            &mut hash,
+            (u64::from(local_iy0 as u32) << 32) | u64::from(local_iy1 as u32),
         );
         let bytes: &[u8] = bytemuck::bytes_of(q);
         for chunk in bytes[8..].as_chunks::<8>().0 {
@@ -928,11 +999,12 @@ fn blend_pixel<const BGRA: bool>(dst: &mut [u8], src: Vec4f) {
     let sr = src.x.clamp(0.0, 1.0) * 255.0;
     let sg = src.y.clamp(0.0, 1.0) * 255.0;
     let sb = src.z.clamp(0.0, 1.0) * 255.0;
-    dst[r_i] = (sr * a + f32::from(dst[r_i]) * inv + 0.5) as u8;
-    dst[1] = (sg * a + f32::from(dst[1]) * inv + 0.5) as u8;
-    dst[b_i] = (sb * a + f32::from(dst[b_i]) * inv + 0.5) as u8;
     let da = f32::from(dst[3]) * (1.0 / 255.0);
-    dst[3] = ((a + da * inv).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    let out_a = ((a + da * inv).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    dst[r_i] = ((sr * a + f32::from(dst[r_i]) * inv + 0.5) as u8).min(out_a);
+    dst[1] = ((sg * a + f32::from(dst[1]) * inv + 0.5) as u8).min(out_a);
+    dst[b_i] = ((sb * a + f32::from(dst[b_i]) * inv + 0.5) as u8).min(out_a);
+    dst[3] = out_a;
 }
 
 

@@ -32,7 +32,7 @@ use crate::render_list::{
     VisibleBlockRect, VisibleCitationRect, VisibleImageRect, VisibleLinkRect, VisibleMetadataRect,
     VisibleVideoRect, build_document_frame_from_snapshot,
 };
-use crate::cpu_doc::{CpuDocumentCache, CpuDrawParams, draw_document_cpu};
+use crate::cpu_doc::{AtlasSnapshot, CpuDocumentCache, CpuDrawParams, draw_document_cpu};
 use crate::search_worker::{SearchWorker, SharedSearchCache};
 use crate::theme::PaperTheme;
 use crate::wgpu_doc::{DocumentPrimitive, SharedGlyphAtlas};
@@ -229,7 +229,6 @@ pub struct LiveTabModel {
     pub canvas_origin_y: f32,
     pub last_pointer_window_y: f32,
     pub ime_preedit: Option<String>,
-    pub last_caret_rect: Rect,
     pub shared_caret_rect: Arc<Mutex<Rect>>,
     pub last_selection_rect: Option<Rect>,
     pub visible_blocks: Arc<[VisibleBlockRect]>,
@@ -277,7 +276,6 @@ impl LiveTabModel {
             canvas_origin_y: 0.0,
             last_pointer_window_y: 0.0,
             ime_preedit: None,
-            last_caret_rect: initial_caret,
             shared_caret_rect: Arc::new(Mutex::new(initial_caret)),
             last_selection_rect: None,
             visible_blocks: Arc::from([]),
@@ -828,8 +826,19 @@ impl<Message, Theme> Widget<Message, Theme, iced::Renderer> for DocumentWidget<M
             (**img_dims_guard).clone()
         };
 
-        let scale_factor =
-            f32::from_bits(self.services.observed_scale.load(Ordering::Relaxed)).clamp(0.5, 4.0);
+        let scale_factor = match renderer {
+            iced::Renderer::Secondary(tiny_skia_renderer)
+                if tiny_skia_renderer.has_observed_scale() =>
+            {
+                let observed = tiny_skia_renderer.scale_factor().clamp(0.5, 4.0);
+                self.services
+                    .observed_scale
+                    .store(observed.to_bits(), Ordering::Relaxed);
+                observed
+            }
+            _ => f32::from_bits(self.services.observed_scale.load(Ordering::Relaxed))
+                .clamp(0.5, 4.0),
+        };
         let search_ov = self.services.search_highlights.load_full();
         let search_highlights =
             (search_ov.doc_id == doc_id && !search_ov.is_empty()).then_some(search_ov);
@@ -894,6 +903,8 @@ impl<Message, Theme> Widget<Message, Theme, iced::Renderer> for DocumentWidget<M
                 },
             },
         );
+        let cpu_atlas_snapshot = matches!(renderer, iced::Renderer::Secondary(_))
+            .then(|| AtlasSnapshot::from_atlas(&atlas));
         drop(atlas);
         drop(layout_engine);
 
@@ -914,6 +925,7 @@ impl<Message, Theme> Widget<Message, Theme, iced::Renderer> for DocumentWidget<M
                 scroll_y: drawn_scroll_y,
             },
             prepared_quads,
+            cpu_atlas_snapshot,
         );
     }
 }
@@ -983,7 +995,6 @@ impl<Message> DocumentWidget<Message> {
                         viewport_height,
                         canvas_origin_x: bounds.x,
                         canvas_origin_y: bounds.y,
-                        last_caret_rect: prepared.caret_viewport_rect,
                         last_selection_rect: prepared.selection_viewport_rect,
                         visible_blocks: Arc::from(prepared.block_rects),
                         visible_images: Arc::from(prepared.image_rects),
@@ -1005,6 +1016,7 @@ impl<Message> DocumentWidget<Message> {
         renderer: &mut iced::Renderer,
         geom: FrameSubmitGeometry,
         quads: Vec<crate::render_list::GpuQuad>,
+        cpu_atlas_snapshot: Option<AtlasSnapshot>,
     ) {
         match renderer {
             iced::Renderer::Primary(wgpu_renderer) => {
@@ -1021,10 +1033,17 @@ impl<Message> DocumentWidget<Message> {
                 );
             }
             iced::Renderer::Secondary(tiny_skia_renderer) => {
-                if let (Ok(atlas), Ok(mut cpu_cache)) = (
-                    self.services.atlas.0.lock(),
-                    self.services.cpu_doc_cache.lock(),
-                ) {
+                let atlas_snap = cpu_atlas_snapshot.or_else(|| {
+                    self.services
+                        .atlas
+                        .0
+                        .lock()
+                        .ok()
+                        .map(|atlas| AtlasSnapshot::from_atlas(&atlas))
+                });
+                if let (Some(atlas_snap), Ok(mut cpu_cache)) =
+                    (atlas_snap, self.services.cpu_doc_cache.lock())
+                {
                     draw_document_cpu(
                         tiny_skia_renderer,
                         &mut cpu_cache,
@@ -1034,7 +1053,7 @@ impl<Message> DocumentWidget<Message> {
                             scale_factor: geom.scale_factor,
                             scroll_y: geom.scroll_y,
                             quads: &quads,
-                            atlas: &atlas,
+                            atlas: &atlas_snap,
                         },
                     );
                 }

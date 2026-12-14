@@ -12,23 +12,81 @@ use std::sync::Arc;
 
 pub type Stack = layer::Stack<Layer>;
 
-/// Pre-swizzled opaque `0xFF_RR_GG_BB` pixel buffer submitted directly to `iced_tiny_skia`,
-/// bypassing `image::RgbaImage`, `raster::Cache`, `tiny_skia::Pattern`, and `clip_mask`.
-#[derive(Debug, Clone)]
-pub struct OpaqueBgraBlit {
-    pub bounds: Rectangle,
+/// Specification for a BGRA8 strip blit relative to a logical pane origin.
+///
+/// Alpha convention:
+/// - When `is_opaque == true`, every pixel in `pixels` must have alpha `0xFF` (`0xFF_RR_GG_BB`
+///   in little-endian `u32`, bytes `[B, G, R, 0xFF]`) and is copied directly with `copy_from_slice`.
+/// - When `is_opaque == false`, pixels are premultiplied BGRA8 (`[pb, pg, pr, a]` with
+///   `pb, pg, pr <= a`) and are composited onto the destination with `SourceOver`.
+///
+/// Placement convention:
+/// - `pane_bounds` is the logical pane rectangle before layer transformation.
+/// - `offset_x_px` and `offset_y_px` are exact integer physical pixel offsets relative to the
+///   pane's snapped physical origin `(pane_ox, pane_oy)` at `source_scale`.
+#[derive(Debug, Clone, Copy)]
+pub struct BgraBlitSpec {
+    pub pane_bounds: Rectangle,
     pub clip_bounds: Rectangle,
+    pub offset_x_px: i32,
+    pub offset_y_px: i32,
     pub width: u32,
     pub height: u32,
+    pub source_scale: f32,
+    pub is_opaque: bool,
+}
+
+/// Pre-swizzled BGRA8 pixel buffer submitted directly to `iced_tiny_skia`,
+/// bypassing `image::RgbaImage`, `raster::Cache`, `tiny_skia::Pattern`, and `clip_mask`.
+///
+/// See [`BgraBlitSpec`] for the exact alpha and physical-offset placement conventions.
+#[derive(Debug, Clone)]
+pub struct OpaqueBgraBlit {
+    pub pane_bounds: Rectangle,
+    pub clip_bounds: Rectangle,
+    pub offset_x_px: i32,
+    pub offset_y_px: i32,
+    pub width: u32,
+    pub height: u32,
+    pub source_scale: f32,
+    pub is_opaque: bool,
     pub pixels: Arc<[u32]>,
+}
+
+impl OpaqueBgraBlit {
+    /// Returns the logical bounding rectangle covering this blit's physical placement.
+    ///
+    /// Expands by `1.0` logical pixel on each side when `source_scale` or `pane_bounds` origin
+    /// is fractional so damage tracking always covers rounded physical edges.
+    pub fn logical_bounds(&self) -> Rectangle {
+        let inv_scale = 1.0 / self.source_scale.max(0.5);
+        let base = Rectangle {
+            x: self.pane_bounds.x + (self.offset_x_px as f32) * inv_scale,
+            y: self.pane_bounds.y + (self.offset_y_px as f32) * inv_scale,
+            width: (self.width as f32) * inv_scale,
+            height: (self.height as f32) * inv_scale,
+        };
+        let is_fractional = (self.source_scale - self.source_scale.round()).abs() > 1e-4
+            || (self.pane_bounds.x - self.pane_bounds.x.round()).abs() > 1e-4
+            || (self.pane_bounds.y - self.pane_bounds.y.round()).abs() > 1e-4;
+        if is_fractional {
+            base.expand(1.0)
+        } else {
+            base
+        }
+    }
 }
 
 impl PartialEq for OpaqueBgraBlit {
     fn eq(&self, other: &Self) -> bool {
-        self.bounds == other.bounds
+        self.pane_bounds == other.pane_bounds
             && self.clip_bounds == other.clip_bounds
+            && self.offset_x_px == other.offset_x_px
+            && self.offset_y_px == other.offset_y_px
             && self.width == other.width
             && self.height == other.height
+            && self.source_scale.to_bits() == other.source_scale.to_bits()
+            && self.is_opaque == other.is_opaque
             && Arc::ptr_eq(&self.pixels, &other.pixels)
     }
 }
@@ -212,18 +270,19 @@ impl Layer {
 
     pub fn draw_opaque_bgra(
         &mut self,
-        bounds: Rectangle,
-        clip_bounds: Rectangle,
-        width: u32,
-        height: u32,
+        spec: BgraBlitSpec,
         pixels: Arc<[u32]>,
         transformation: Transformation,
     ) {
         self.blits.push(OpaqueBgraBlit {
-            bounds: bounds * transformation,
-            clip_bounds: clip_bounds * transformation,
-            width,
-            height,
+            pane_bounds: spec.pane_bounds * transformation,
+            clip_bounds: spec.clip_bounds * transformation,
+            offset_x_px: spec.offset_x_px,
+            offset_y_px: spec.offset_y_px,
+            width: spec.width,
+            height: spec.height,
+            source_scale: spec.source_scale,
+            is_opaque: spec.is_opaque,
             pixels,
         });
     }
@@ -275,7 +334,7 @@ impl Layer {
             include(quad_damage_rect(quad));
         }
         for blit in &self.blits {
-            if let Some(r) = blit.bounds.intersection(&blit.clip_bounds) {
+            if let Some(r) = blit.logical_bounds().intersection(&blit.clip_bounds) {
                 include(r);
             }
         }
@@ -390,7 +449,7 @@ impl Layer {
         // indices and marks every subsequent unchanged strip as damaged.
         let mut blits = Vec::new();
         let blit_rect = |blit: &OpaqueBgraBlit| {
-            blit.bounds
+            blit.logical_bounds()
                 .intersection(&blit.clip_bounds)
                 .and_then(|r| r.intersection(&current.bounds))
         };

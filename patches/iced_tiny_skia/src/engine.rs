@@ -445,14 +445,6 @@ impl Engine {
         pixels: &mut tiny_skia::PixmapMut<'_>,
         clip_bounds: Rectangle,
     ) {
-        let physical_bounds = blit.bounds * transformation;
-        let Some(visible) = physical_bounds
-            .intersection(&(blit.clip_bounds * transformation))
-            .and_then(|r| r.intersection(&clip_bounds))
-        else {
-            return;
-        };
-
         let dst_w = pixels.width() as usize;
         let dst_h = pixels.height() as usize;
         let src_w = blit.width as usize;
@@ -461,24 +453,54 @@ impl Engine {
             return;
         }
 
-        let origin_x = physical_bounds.x.round() as i32;
-        let origin_y = physical_bounds.y.round() as i32;
-        let dx0 = (visible.x.floor().max(0.0) as i32).max(origin_x).min(dst_w as i32);
-        let dy0 = (visible.y.floor().max(0.0) as i32).max(origin_y).min(dst_h as i32);
-        let dx1 = ((visible.x + visible.width).ceil().max(0.0) as i32)
-            .min(origin_x.saturating_add(physical_bounds.width.round().max(1.0) as i32))
-            .min(dst_w as i32);
-        let dy1 = ((visible.y + visible.height).ceil().max(0.0) as i32)
-            .min(origin_y.saturating_add(physical_bounds.height.round().max(1.0) as i32))
-            .min(dst_h as i32);
+        let scale = transformation.scale_factor();
+        let translation = transformation.translation();
+        let pane_ox = (blit.pane_bounds.x * scale + translation.x).round() as i32;
+        let pane_oy = (blit.pane_bounds.y * scale + translation.y).round() as i32;
+        let (origin_x, origin_y, phys_w, phys_h) = if (blit.source_scale - scale).abs() < 1e-4 {
+            (
+                pane_ox.saturating_add(blit.offset_x_px),
+                pane_oy.saturating_add(blit.offset_y_px),
+                src_w,
+                src_h,
+            )
+        } else {
+            let ratio = scale / blit.source_scale.max(0.5);
+            let ox = pane_ox.saturating_add(((blit.offset_x_px as f32) * ratio).round() as i32);
+            let oy = pane_oy.saturating_add(((blit.offset_y_px as f32) * ratio).round() as i32);
+            let pw = ((src_w as f32) * ratio).round().max(1.0) as usize;
+            let ph = ((src_h as f32) * ratio).round().max(1.0) as usize;
+            (ox, oy, pw, ph)
+        };
+
+        let bc = blit.clip_bounds * transformation;
+        let bc_x0 = bc.x.round() as i32;
+        let bc_y0 = bc.y.round() as i32;
+        let bc_x1 = (bc.x + bc.width).round() as i32;
+        let bc_y1 = (bc.y + bc.height).round() as i32;
+
+        let dmg_x0 = clip_bounds.x.floor().max(0.0) as i32;
+        let dmg_y0 = clip_bounds.y.floor().max(0.0) as i32;
+        let dmg_x1 = (clip_bounds.x + clip_bounds.width).ceil().max(0.0) as i32;
+        let dmg_y1 = (clip_bounds.y + clip_bounds.height).ceil().max(0.0) as i32;
+
+        let dx0 = origin_x.max(bc_x0).max(dmg_x0).clamp(0, dst_w as i32);
+        let dy0 = origin_y.max(bc_y0).max(dmg_y0).clamp(0, dst_h as i32);
+        let dx1 = origin_x
+            .saturating_add(phys_w as i32)
+            .min(bc_x1)
+            .min(dmg_x1)
+            .clamp(0, dst_w as i32);
+        let dy1 = origin_y
+            .saturating_add(phys_h as i32)
+            .min(bc_y1)
+            .min(dmg_y1)
+            .clamp(0, dst_h as i32);
         if dx0 >= dx1 || dy0 >= dy1 {
             return;
         }
 
-        let phys_w = physical_bounds.width.round().max(1.0) as usize;
-        let phys_h = physical_bounds.height.round().max(1.0) as usize;
         let dst_u32: &mut [u32] = bytemuck::cast_slice_mut(pixels.data_mut());
-
         if phys_w == src_w && phys_h == src_h {
             let sx0 = (dx0 - origin_x) as usize;
             let sy0 = (dy0 - origin_y) as usize;
@@ -486,11 +508,28 @@ impl Engine {
             let copy_h = ((dy1 - dy0) as usize).min(src_h.saturating_sub(sy0));
             let dx0_u = dx0 as usize;
             let dy0_u = dy0 as usize;
-            for row in 0..copy_h {
-                let s_off = (sy0 + row) * src_w + sx0;
-                let d_off = (dy0_u + row) * dst_w + dx0_u;
-                dst_u32[d_off..d_off + copy_w]
-                    .copy_from_slice(&blit.pixels[s_off..s_off + copy_w]);
+            if blit.is_opaque {
+                for row in 0..copy_h {
+                    let s_off = (sy0 + row) * src_w + sx0;
+                    let d_off = (dy0_u + row) * dst_w + dx0_u;
+                    dst_u32[d_off..d_off + copy_w]
+                        .copy_from_slice(&blit.pixels[s_off..s_off + copy_w]);
+                }
+            } else {
+                for row in 0..copy_h {
+                    let s_off = (sy0 + row) * src_w + sx0;
+                    let d_off = (dy0_u + row) * dst_w + dx0_u;
+                    for col in 0..copy_w {
+                        let [sb, sg, sr, sa] = blit.pixels[s_off + col].to_le_bytes();
+                        blend_premul_pixel(
+                            &mut dst_u32[d_off + col],
+                            u32::from(sb),
+                            u32::from(sg),
+                            u32::from(sr),
+                            u32::from(sa),
+                        );
+                    }
+                }
             }
         } else {
             let scale_x = (src_w as f32) / (phys_w as f32);
@@ -501,7 +540,19 @@ impl Engine {
                 let d_row = (dy as usize) * dst_w;
                 for dx in dx0..dx1 {
                     let sx = ((((dx - origin_x) as f32) * scale_x) as usize).min(src_w - 1);
-                    dst_u32[d_row + dx as usize] = blit.pixels[s_row + sx];
+                    let src_px = blit.pixels[s_row + sx];
+                    if blit.is_opaque {
+                        dst_u32[d_row + dx as usize] = src_px;
+                    } else {
+                        let [sb, sg, sr, sa] = src_px.to_le_bytes();
+                        blend_premul_pixel(
+                            &mut dst_u32[d_row + dx as usize],
+                            u32::from(sb),
+                            u32::from(sg),
+                            u32::from(sr),
+                            u32::from(sa),
+                        );
+                    }
                 }
             }
         }

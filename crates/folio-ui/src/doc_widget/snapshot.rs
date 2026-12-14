@@ -82,7 +82,6 @@ pub struct FrameGeometryUpdate {
     pub viewport_height: f32,
     pub canvas_origin_x: f32,
     pub canvas_origin_y: f32,
-    pub last_caret_rect: Rect,
     pub last_selection_rect: Option<Rect>,
     pub visible_blocks: Arc<[VisibleBlockRect]>,
     pub visible_images: Arc<[VisibleImageRect]>,
@@ -177,11 +176,6 @@ impl LiveTabModel {
         self.last_viewport_height = geom.viewport_height;
         self.canvas_origin_x = geom.canvas_origin_x;
         self.canvas_origin_y = geom.canvas_origin_y;
-        self.last_caret_rect = geom.last_caret_rect;
-        *self
-            .shared_caret_rect
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = geom.last_caret_rect;
         if self.last_selection_rect != geom.last_selection_rect {
             self.last_selection_rect = geom.last_selection_rect;
             self.images_layout_epoch = self.images_layout_epoch.wrapping_add(1);

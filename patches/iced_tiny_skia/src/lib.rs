@@ -21,7 +21,7 @@ use iced_debug as debug;
 pub use iced_graphics as graphics;
 pub use iced_graphics::core;
 
-pub use layer::{Layer, OpaqueBgraBlit};
+pub use layer::{BgraBlitSpec, Layer, OpaqueBgraBlit};
 pub use primitive::Primitive;
 pub use settings::Settings;
 
@@ -47,6 +47,8 @@ pub struct Renderer {
     default_text_size: Pixels,
     layers: layer::Stack,
     engine: Engine, // TODO: Shared engine
+    last_scale_factor: f32,
+    scale_observed: bool,
 }
 
 impl Renderer {
@@ -56,6 +58,23 @@ impl Renderer {
             default_text_size,
             layers: layer::Stack::new(),
             engine: Engine::new(),
+            last_scale_factor: 1.0,
+            scale_observed: false,
+        }
+    }
+
+    pub fn scale_factor(&self) -> f32 {
+        self.last_scale_factor
+    }
+
+    pub fn has_observed_scale(&self) -> bool {
+        self.scale_observed
+    }
+
+    pub fn set_scale_factor(&mut self, scale_factor: f32) {
+        if scale_factor.is_finite() && scale_factor > 0.0 {
+            self.last_scale_factor = scale_factor;
+            self.scale_observed = true;
         }
     }
 
@@ -66,21 +85,11 @@ impl Renderer {
 
     pub fn draw_opaque_bgra(
         &mut self,
-        bounds: Rectangle,
-        clip_bounds: Rectangle,
-        width: u32,
-        height: u32,
+        spec: BgraBlitSpec,
         pixels: std::sync::Arc<[u32]>,
     ) {
         let (layer, transformation) = self.layers.current_mut();
-        layer.draw_opaque_bgra(
-            bounds,
-            clip_bounds,
-            width,
-            height,
-            pixels,
-            transformation,
-        );
+        layer.draw_opaque_bgra(spec, pixels, transformation);
     }
 
     pub fn draw(
@@ -92,6 +101,8 @@ impl Renderer {
         background_color: Color,
     ) {
         let scale_factor = viewport.scale_factor();
+        self.last_scale_factor = scale_factor;
+        self.scale_observed = true;
 
         self.layers.flush();
         let mut clip_state = engine::ClipMaskState::new(clip_mask);
@@ -625,9 +636,19 @@ mod tests {
         let pixels: std::sync::Arc<[u32]> = std::sync::Arc::from(vec![crimson; 16 * 12]);
         let bounds = Rectangle::new(Point::new(10.0, 8.0), Size::new(16.0, 12.0));
         let clip = Rectangle::new(Point::new(14.0, 10.0), Size::new(8.0, 6.0));
+        let spec = BgraBlitSpec {
+            pane_bounds: bounds,
+            clip_bounds: clip,
+            offset_x_px: 0,
+            offset_y_px: 0,
+            width: 16,
+            height: 12,
+            source_scale: 1.0,
+            is_opaque: true,
+        };
 
         renderer.reset(Rectangle::with_size(Size::new(64.0, 64.0)));
-        renderer.draw_opaque_bgra(bounds, clip, 16, 12, std::sync::Arc::clone(&pixels));
+        renderer.draw_opaque_bgra(spec, std::sync::Arc::clone(&pixels));
         let layers_a = renderer.layers().to_vec();
 
         let rgba = window::compositor::screenshot(&mut renderer, &viewport, bg);
@@ -641,14 +662,14 @@ mod tests {
 
         // Same Arc pointer -> zero damage.
         renderer.reset(Rectangle::with_size(Size::new(64.0, 64.0)));
-        renderer.draw_opaque_bgra(bounds, clip, 16, 12, std::sync::Arc::clone(&pixels));
+        renderer.draw_opaque_bgra(spec, std::sync::Arc::clone(&pixels));
         let layers_b = renderer.layers().to_vec();
         assert!(Layer::damage(&layers_a[0], &layers_b[0]).is_empty());
 
         // New Arc allocation -> exact clipped damage rect (grouped).
         let pixels2: std::sync::Arc<[u32]> = std::sync::Arc::from(vec![crimson; 16 * 12]);
         renderer.reset(Rectangle::with_size(Size::new(64.0, 64.0)));
-        renderer.draw_opaque_bgra(bounds, clip, 16, 12, pixels2);
+        renderer.draw_opaque_bgra(spec, pixels2);
         let layers_c = renderer.layers().to_vec();
         let grouped = crate::graphics::damage::group(
             Layer::damage(&layers_a[0], &layers_c[0]),
@@ -712,17 +733,27 @@ mod tests {
         let r1 = Rectangle::new(Point::new(448.0, 101.0), Size::new(64.0, 32.0));
         let r2 = Rectangle::new(Point::new(448.0, 133.0), Size::new(64.0, 32.0));
 
+        let mk_spec = |r: Rectangle| BgraBlitSpec {
+            pane_bounds: r,
+            clip_bounds: full,
+            offset_x_px: 0,
+            offset_y_px: 0,
+            width: 64,
+            height: 32,
+            source_scale: 1.0,
+            is_opaque: true,
+        };
         let mut prev = Layer::default();
         prev.bounds = full;
-        prev.draw_opaque_bgra(r0, full, 64, 32, std::sync::Arc::clone(&p0), Transformation::IDENTITY);
-        prev.draw_opaque_bgra(r1, full, 64, 32, std::sync::Arc::clone(&p1), Transformation::IDENTITY);
-        prev.draw_opaque_bgra(r2, full, 64, 32, std::sync::Arc::clone(&p2), Transformation::IDENTITY);
+        prev.draw_opaque_bgra(mk_spec(r0), std::sync::Arc::clone(&p0), Transformation::IDENTITY);
+        prev.draw_opaque_bgra(mk_spec(r1), std::sync::Arc::clone(&p1), Transformation::IDENTITY);
+        prev.draw_opaque_bgra(mk_spec(r2), std::sync::Arc::clone(&p2), Transformation::IDENTITY);
 
         // Removing r0 shifts r1 and r2 down by 1 index; only r0 must be reported damaged.
         let mut curr = Layer::default();
         curr.bounds = full;
-        curr.draw_opaque_bgra(r1, full, 64, 32, std::sync::Arc::clone(&p1), Transformation::IDENTITY);
-        curr.draw_opaque_bgra(r2, full, 64, 32, std::sync::Arc::clone(&p2), Transformation::IDENTITY);
+        curr.draw_opaque_bgra(mk_spec(r1), std::sync::Arc::clone(&p1), Transformation::IDENTITY);
+        curr.draw_opaque_bgra(mk_spec(r2), std::sync::Arc::clone(&p2), Transformation::IDENTITY);
         assert_eq!(Layer::damage(&prev, &curr), vec![r0]);
 
         // Empty 1600x900 layer vs tight popup grid layer with 64 tiles must damage 1 union rect,
@@ -843,7 +874,19 @@ mod tests {
         // Case 2: OpaqueBgraBlit covering an interior damage rect overwrites every pixel cleanly.
         let strip_rect = Rectangle::new(Point::new(8.0, 8.0), Size::new(40.0, 20.0));
         let strip_px: std::sync::Arc<[u32]> = vec![0xFF_AA_BB_CCu32; 40 * 20].into();
-        renderer.draw_opaque_bgra(strip_rect, full, 40, 20, strip_px);
+        renderer.draw_opaque_bgra(
+            BgraBlitSpec {
+                pane_bounds: strip_rect,
+                clip_bounds: full,
+                offset_x_px: 0,
+                offset_y_px: 0,
+                width: 40,
+                height: 20,
+                source_scale: 1.0,
+                is_opaque: true,
+            },
+            strip_px,
+        );
         buf.fill(0xFF_FF_00_FF);
         let mut pixmap2 = tiny_skia::PixmapMut::from_bytes(
             bytemuck::cast_slice_mut(&mut buf),
@@ -857,6 +900,183 @@ mod tests {
                 assert_eq!(buf[y * 64 + x], 0xFF_AA_BB_CC);
             }
         }
+    }
+
+    #[test]
+    fn renderer_records_scale_factor_from_draw_and_set_scale_factor() {
+        let mut renderer = Renderer::new(Font::DEFAULT, Pixels(16.0));
+        assert!(!renderer.has_observed_scale());
+        assert_eq!(renderer.scale_factor(), 1.0);
+
+        renderer.set_scale_factor(1.25);
+        assert!(renderer.has_observed_scale());
+        assert_eq!(renderer.scale_factor(), 1.25);
+
+        // Non-finite or non-positive scale inputs must be ignored.
+        renderer.set_scale_factor(0.0);
+        renderer.set_scale_factor(-2.0);
+        renderer.set_scale_factor(f32::NAN);
+        assert_eq!(renderer.scale_factor(), 1.25);
+
+        let size = Size::new(64u32, 48u32);
+        let viewport = Viewport::with_physical_size(size, 1.5);
+        renderer.reset(Rectangle::with_size(Size::new(64.0 / 1.5, 48.0 / 1.5)));
+        let mut buf = vec![0u32; 64 * 48];
+        let mut clip_mask = tiny_skia::Mask::new(64, 48).unwrap();
+        let mut pixmap = tiny_skia::PixmapMut::from_bytes(
+            bytemuck::cast_slice_mut(&mut buf),
+            64,
+            48,
+        )
+        .unwrap();
+        renderer.draw(
+            &mut pixmap,
+            &mut clip_mask,
+            &viewport,
+            &[Rectangle::with_size(Size::new(64.0 / 1.5, 48.0 / 1.5))],
+            Color::WHITE,
+        );
+        assert!(renderer.has_observed_scale());
+        assert_eq!(renderer.scale_factor(), 1.5);
+    }
+
+    #[test]
+    fn translucent_bgra_blit_alpha_blends_and_never_skips_opaque_clear() {
+        let mut renderer = Renderer::new(Font::DEFAULT, Pixels(16.0));
+        let size = Size::new(64u32, 48u32);
+        let viewport = Viewport::with_physical_size(size, 1.0);
+        let full = Rectangle::with_size(Size::new(64.0, 48.0));
+
+        // 50% premultiplied red over solid green clear color.
+        let half_red = u32::from_le_bytes([0, 0, 128, 128]);
+        let transparent = 0u32;
+        let mut strip = vec![transparent; 32 * 16];
+        for y in 0..16 {
+            for x in 0..16 {
+                strip[y * 32 + x] = half_red;
+            }
+        }
+        renderer.reset(full);
+        let blit_rect = Rectangle::new(Point::new(8.0, 8.0), Size::new(32.0, 16.0));
+        renderer.draw_opaque_bgra(
+            BgraBlitSpec {
+                pane_bounds: blit_rect,
+                clip_bounds: full,
+                offset_x_px: 0,
+                offset_y_px: 0,
+                width: 32,
+                height: 16,
+                source_scale: 1.0,
+                is_opaque: false,
+            },
+            strip.into(),
+        );
+
+        let clear_green = Color::from_rgb8(0x00, 0xC0, 0x00);
+        // Pre-fill with magenta garbage; because is_opaque == false, clear MUST still run!
+        let mut buf = vec![0xFF_FF_00_FFu32; 64 * 48];
+        let mut clip_mask = tiny_skia::Mask::new(64, 48).unwrap();
+        let mut pixmap = tiny_skia::PixmapMut::from_bytes(
+            bytemuck::cast_slice_mut(&mut buf),
+            64,
+            48,
+        )
+        .unwrap();
+        renderer.draw(&mut pixmap, &mut clip_mask, &viewport, &[blit_rect], clear_green);
+
+        // Right half (transparent pixels in blit) must preserve clear_green (BGRA 0xFF_00_C0_00).
+        assert_eq!(buf[12 * 64 + 30], 0xFF_00_C0_00);
+        // Left half (50% premul red over green) must blend red and green cleanly.
+        let [b, g, r, a] = buf[12 * 64 + 12].to_le_bytes();
+        assert_eq!(b, 0);
+        assert!(r >= 127 && r <= 129, "expected ~128 red, got {r}");
+        assert!(g >= 94 && g <= 97, "expected ~96 green, got {g}");
+        assert_eq!(a, 255);
+    }
+
+    #[test]
+    fn physical_offset_strips_tile_exact_at_fractional_scales_and_scale_fallback_works() {
+        for scale in [1.15f32, 1.25f32, 1.5f32, 1.75f32] {
+            let pane = Rectangle::new(Point::new(0.0, 67.0), Size::new(100.0, 120.0));
+            let win_w = (120.0 * scale).ceil() as u32;
+            let win_h = (200.0 * scale).ceil() as u32;
+            let viewport = Viewport::with_physical_size(Size::new(win_w, win_h), scale);
+            let mut renderer = Renderer::new(Font::DEFAULT, Pixels(16.0));
+            renderer.reset(Rectangle::with_size(Size::new(
+                win_w as f32 / scale,
+                win_h as f32 / scale,
+            )));
+
+            // Submit 4 adjacent 32-px strips with unique row colors.
+            for strip_idx in 0..4i32 {
+                let mut px = vec![0u32; 40 * 32];
+                for ly in 0..32u32 {
+                    let global_y = (strip_idx as u32) * 32 + ly;
+                    let col = u32::from_le_bytes([
+                        ((global_y * 3) % 251) as u8,
+                        ((global_y * 7 + 20) % 251) as u8,
+                        ((global_y * 11 + 50) % 251) as u8,
+                        255,
+                    ]);
+                    px[(ly * 40) as usize..((ly + 1) * 40) as usize].fill(col);
+                }
+                renderer.draw_opaque_bgra(
+                    BgraBlitSpec {
+                        pane_bounds: pane,
+                        clip_bounds: pane,
+                        offset_x_px: 10,
+                        offset_y_px: strip_idx * 32,
+                        width: 40,
+                        height: 32,
+                        source_scale: scale,
+                        is_opaque: true,
+                    },
+                    px.into(),
+                );
+            }
+
+            let rgba = window::compositor::screenshot(
+                &mut renderer,
+                &viewport,
+                Color::from_rgb8(0xFF, 0x00, 0xFF),
+            );
+            let pane_oy = (pane.y * scale).round() as u32;
+            for global_y in 0..128u32 {
+                let sy = pane_oy + global_y;
+                let off = ((sy * win_w + 20) * 4) as usize;
+                let actual = [rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]];
+                let expected = [
+                    ((global_y * 11 + 50) % 251) as u8,
+                    ((global_y * 7 + 20) % 251) as u8,
+                    ((global_y * 3) % 251) as u8,
+                    255,
+                ];
+                assert_eq!(actual, expected, "mismatch at scale={scale}, global_y={global_y}");
+            }
+        }
+
+        // Transient scale mismatch (source_scale = 1.0 rendered into 1.5x viewport) scales cleanly.
+        let pane = Rectangle::new(Point::new(10.0, 10.0), Size::new(40.0, 20.0));
+        let viewport = Viewport::with_physical_size(Size::new(90, 60), 1.5);
+        let mut renderer = Renderer::new(Font::DEFAULT, Pixels(16.0));
+        renderer.reset(Rectangle::with_size(Size::new(60.0, 40.0)));
+        let blue = u32::from_le_bytes([0xEE, 0x44, 0x11, 0xFF]);
+        renderer.draw_opaque_bgra(
+            BgraBlitSpec {
+                pane_bounds: pane,
+                clip_bounds: pane,
+                offset_x_px: 0,
+                offset_y_px: 0,
+                width: 40,
+                height: 20,
+                source_scale: 1.0,
+                is_opaque: true,
+            },
+            vec![blue; 40 * 20].into(),
+        );
+        let rgba = window::compositor::screenshot(&mut renderer, &viewport, Color::WHITE);
+        let off = ((30 * 90 + 40) * 4) as usize;
+        assert_eq!([rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]], [0x11, 0x44, 0xEE, 0xFF]);
     }
 }
 
@@ -945,33 +1165,40 @@ fn find_opaque_cover(
             }
         }
         for (blit_idx, blit) in layer.blits.iter().enumerate() {
-            if blit.width == 0
+            if !blit.is_opaque
+                || blit.width == 0
                 || blit.height == 0
                 || blit.pixels.len() < (blit.width as usize) * (blit.height as usize)
             {
                 continue;
             }
-            let pb = blit.bounds * scale_factor;
+            let pane_ox = (blit.pane_bounds.x * scale_factor).round() as i32;
+            let pane_oy = (blit.pane_bounds.y * scale_factor).round() as i32;
+            let (ox, oy, pw, ph) = if (blit.source_scale - scale_factor).abs() < 1e-4 {
+                (
+                    pane_ox.saturating_add(blit.offset_x_px),
+                    pane_oy.saturating_add(blit.offset_y_px),
+                    blit.width as i32,
+                    blit.height as i32,
+                )
+            } else {
+                let ratio = scale_factor / blit.source_scale.max(0.5);
+                (
+                    pane_ox.saturating_add(((blit.offset_x_px as f32) * ratio).round() as i32),
+                    pane_oy.saturating_add(((blit.offset_y_px as f32) * ratio).round() as i32),
+                    ((blit.width as f32) * ratio).round().max(1.0) as i32,
+                    ((blit.height as f32) * ratio).round().max(1.0) as i32,
+                )
+            };
             let bc = blit.clip_bounds * scale_factor;
-            if pb.x > fx0
-                || pb.y > fy0
-                || pb.x + pb.width < fx1
-                || pb.y + pb.height < fy1
-                || bc.x > fx0
-                || bc.y > fy0
-                || bc.x + bc.width < fx1
-                || bc.y + bc.height < fy1
-            {
-                continue;
-            }
-            let ox = pb.x.round() as i32;
-            let oy = pb.y.round() as i32;
-            let pw = pb.width.round().max(1.0) as i32;
-            let ph = pb.height.round().max(1.0) as i32;
-            if ox <= dx0 as i32
-                && oy <= dy0 as i32
-                && ox.saturating_add(pw) >= dx1 as i32
-                && oy.saturating_add(ph) >= dy1 as i32
+            let cov_x0 = ox.max(bc.x.round() as i32);
+            let cov_y0 = oy.max(bc.y.round() as i32);
+            let cov_x1 = ox.saturating_add(pw).min((bc.x + bc.width).round() as i32);
+            let cov_y1 = oy.saturating_add(ph).min((bc.y + bc.height).round() as i32);
+            if cov_x0 <= dx0 as i32
+                && cov_y0 <= dy0 as i32
+                && cov_x1 >= dx1 as i32
+                && cov_y1 >= dy1 as i32
             {
                 best = OpaqueCover::Blit { layer_idx, blit_idx };
             }

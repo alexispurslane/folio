@@ -379,13 +379,15 @@ where
         },
     };
 
-    // 1. Paper background fill.
+    // 1. Paper background fill (cover the full rounded physical pane at fractional DPI).
+    let bg_width = (params.viewport_width * scale).ceil().max(1.0) / scale;
+    let bg_height = (params.viewport_height * scale).ceil().max(1.0) / scale;
     ctx.sink.push_rect(
         Rect {
             x: 0.0,
             y: 0.0,
-            width: params.viewport_width,
-            height: params.viewport_height,
+            width: bg_width,
+            height: bg_height,
         },
         ctx.palette.paper,
         scale,

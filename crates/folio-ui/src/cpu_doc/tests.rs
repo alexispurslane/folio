@@ -149,9 +149,12 @@ fn shader_executes_all_five_quad_kinds_on_cpu() {
 
 struct CapturedStrip {
     pixels: Arc<[u32]>,
+    offset_x_px: i32,
+    offset_y_px: i32,
     width: u32,
     height: u32,
-    bounds: Rectangle,
+    source_scale: f32,
+    is_opaque: bool,
 }
 
 fn collect_cpu_frame(
@@ -164,14 +167,20 @@ fn collect_cpu_frame(
         CpuDrawCmd::FillBg(c) => bg = Some(c),
         CpuDrawCmd::DrawStrip {
             pixels,
+            offset_x_px,
+            offset_y_px,
             width,
             height,
-            bounds,
+            source_scale,
+            is_opaque,
         } => strips.push(CapturedStrip {
             pixels,
+            offset_x_px,
+            offset_y_px,
             width,
             height,
-            bounds,
+            source_scale,
+            is_opaque,
         }),
     });
     (bg, strips)
@@ -191,8 +200,8 @@ fn compose_bgra_strips_to_rgba(
     let max_w = full_w as i32;
     let max_h = full_h as i32;
     for s in strips {
-        let ox = s.bounds.x.round() as i32;
-        let oy = s.bounds.y.round() as i32;
+        let ox = s.offset_x_px;
+        let oy = s.offset_y_px;
         let y0 = (-oy).max(0).min(s.height as i32);
         let y1 = (max_h - oy).max(0).min(s.height as i32);
         let x0 = (-ox).max(0).min(s.width as i32);
@@ -216,6 +225,7 @@ fn compose_bgra_strips_to_rgba(
 #[test]
 fn strip_cache_reuses_unchanged_strips_and_matches_uncached_rasterization() {
     let atlas = GlyphAtlas::new(64, 64);
+    let atlas_snap = AtlasSnapshot::from_atlas(&atlas);
     let mut cache = CpuDocumentCache::default();
     let bounds = Rectangle::new(Point::ORIGIN, Size::new(320.0, 192.0));
     let paper = [0.97, 0.96, 0.94, 1.0];
@@ -235,7 +245,7 @@ fn strip_cache_reuses_unchanged_strips_and_matches_uncached_rasterization() {
                 scale_factor: 1.0,
                 scroll_y: 0.0,
                 quads: q,
-                atlas: &atlas,
+                atlas: &atlas_snap,
             },
         )
     };
@@ -244,8 +254,9 @@ fn strip_cache_reuses_unchanged_strips_and_matches_uncached_rasterization() {
     assert!(bg1.is_some(), "full-pane opaque background must be detected");
     // Quad 1 sits in strip 0 (y=0..32) and quad 2 straddles strips 4..=5 (y=128..192).
     assert_eq!(strips1.len(), 3);
-    assert_eq!(strips1[0].bounds.x, 64.0);
-    assert_eq!(strips1[0].bounds.width, 128.0);
+    assert_eq!(strips1[0].offset_x_px, 64);
+    assert_eq!(strips1[0].width, 128);
+    assert!(strips1[0].is_opaque);
 
     // Differential oracle: compositing bg + cached BGRA strips must be pixel-identical to uncached RGBA.
     let reference = rasterize_quads_rgba(&quads, &atlas, 320, 192);
@@ -260,7 +271,7 @@ fn strip_cache_reuses_unchanged_strips_and_matches_uncached_rasterization() {
     assert!(!Arc::ptr_eq(&strips1[1].pixels, &strips2[1].pixels), "mutated strip 4 must re-rasterize");
     assert!(!Arc::ptr_eq(&strips1[2].pixels, &strips2[2].pixels), "mutated strip 5 must re-rasterize");
 
-    // HiDPI (scale = 2.0) and non-multiple-of-32 height verify physical vs logical strip geometry.
+    // HiDPI (scale = 2.0) and non-multiple-of-32 height verify physical strip geometry.
     let hidpi_bounds = Rectangle::new(Point::new(10.0, 20.0), Size::new(160.0, 75.0));
     let hidpi_quads = vec![
         solid_quad(0.0, 0.0, 320.0, 150.0, paper),
@@ -275,15 +286,14 @@ fn strip_cache_reuses_unchanged_strips_and_matches_uncached_rasterization() {
             scale_factor: 2.0,
             scroll_y: 0.0,
             quads: &hidpi_quads,
-            atlas: &atlas,
+            atlas: &atlas_snap,
         },
     );
     assert!(hidpi_bg.is_some());
     assert_eq!(hidpi_strips.len(), 2);
-    // Strip 0: x0=64 phys -> +32 logical, width=128 phys -> 64 logical, height=32 phys -> 16 logical
-    assert_eq!(hidpi_strips[0].bounds, Rectangle::new(Point::new(42.0, 20.0), Size::new(64.0, 16.0)));
-    // Strip 4: y0=128 phys -> +64 logical, full 32 phys (16 logical) doc strip clipped by pane_bounds
-    assert_eq!(hidpi_strips[1].bounds, Rectangle::new(Point::new(42.0, 84.0), Size::new(64.0, 16.0)));
+    assert_eq!((hidpi_strips[0].offset_x_px, hidpi_strips[0].offset_y_px, hidpi_strips[0].width, hidpi_strips[0].height), (64, 0, 128, 32));
+    assert_eq!(hidpi_strips[0].source_scale, 2.0);
+    assert_eq!((hidpi_strips[1].offset_x_px, hidpi_strips[1].offset_y_px, hidpi_strips[1].width, hidpi_strips[1].height), (64, 128, 128, 32));
     // Verify HiDPI strip 0 actually painted the blue quad at local phys (10, 16) in BGRA format.
     let bgra = hidpi_strips[0].pixels[(16 * hidpi_strips[0].width + 10) as usize].to_le_bytes();
     assert!(bgra[0] > bgra[2].saturating_add(60), "expected HiDPI blue BGRA pixel: {bgra:?}");
@@ -317,6 +327,28 @@ fn try_full_pane_bg_rejects_partial_translucent_and_varying_uv_quads() {
     let mut varying_uv = solid_quad(0.0, 0.0, 200.0, 100.0, opaque);
     varying_uv.uv_rect = [0.0, 0.0, 1.0, 1.0];
     assert!(try_full_pane_bg(&ctx, 200, 100, &[varying_uv]).is_none());
+
+    // Half-integer physical pane dimensions (e.g. 1000.4 * 1.25 = 1250.5 -> phys_w = 1251,
+    // and 320.5 * 1.0 -> phys_w = 321) must pass even with 1 ULP float round-trip drift.
+    let half_ctx = ShaderCtx {
+        u: Uniforms {
+            viewport_px: Vec2f::new(1251.0, 321.0),
+            target_is_srgb: 0,
+            _pad: 0,
+        },
+        atlas_tex: AtlasTex {
+            pixels: &atlas_px,
+            width: 4,
+            height: 4,
+        },
+    };
+    assert!(try_full_pane_bg(
+        &half_ctx,
+        1251,
+        321,
+        &[solid_quad(0.0, 0.0, 1250.5, 320.5, opaque)],
+    )
+    .is_some());
 }
 
 #[test]
@@ -346,6 +378,11 @@ fn strip_fingerprint_depends_on_geometry_and_background_channels() {
     // Distinct non-zero words must not collapse via bitwise OR instead of XOR.
     let alt_q = [solid_quad(10.0, 10.0, 20.0, 20.0, [0.2, 0.3, 0.4, 0.99])];
     assert_ne!(base_fp, strip_fingerprint(base_spec, bg, &alt_q, &[0]));
+    // Presence vs absence of bg_color must produce distinct fingerprints.
+    assert_ne!(
+        strip_fingerprint(base_spec, None, &q, &[0]),
+        strip_fingerprint(base_spec, Some(Color::from_rgba(0.0, 0.0, 0.0, 0.0)), &q, &[0]),
+    );
 }
 
 #[test]
@@ -358,26 +395,27 @@ fn content_column_ignores_offscreen_quads_and_evicts_stale_panes() {
         solid_quad(130.0, 20.0, 50.0, 10.0, [0.0; 4]),
     ];
     let all_idx: Vec<usize> = (0..offscreen.len()).collect();
-    assert_eq!(compute_strip_column(&offscreen, &all_idx, 640, None), (128, 64));
+    assert_eq!(compute_strip_column(&offscreen, &all_idx, 640, None), Some((128, 64)));
 
-    // All offscreen/empty -> safe fallback to full width.
+    // All offscreen/empty -> None so blank strip is skipped instead of rasterizing full width.
     let bad_idx: Vec<usize> = (0..4).collect();
-    assert_eq!(compute_strip_column(&offscreen, &bad_idx, 640, None), (0, 640));
+    assert_eq!(compute_strip_column(&offscreen, &bad_idx, 640, None), None);
 
     // Quads straddling the left viewport edge remain visible and contribute to column bounds.
     let straddling = vec![
         solid_quad(-10.0, 20.0, 25.0, 20.0, [0.0; 4]),
         solid_quad(130.0, 10.0, 50.0, 25.0, [0.0; 4]),
     ];
-    assert_eq!(compute_strip_column(&straddling, &[0, 1], 640, None), (0, 192));
+    assert_eq!(compute_strip_column(&straddling, &[0, 1], 640, None), Some((0, 192)));
 
     // Sticky hysteresis preserves previous horizontal bounds within slack and shrinks beyond slack.
-    assert_eq!(compute_strip_column(&offscreen, &[4], 640, Some((128, 192))), (128, 192));
-    assert_eq!(compute_strip_column(&offscreen, &[4], 640, Some((128, 256))), (128, 64));
+    assert_eq!(compute_strip_column(&offscreen, &[4], 640, Some((128, 192))), Some((128, 192)));
+    assert_eq!(compute_strip_column(&offscreen, &[4], 640, Some((128, 256))), Some((128, 64)));
 
     // Stale closed panes are evicted after periodic STALE_PANE_TICKS sweeps, while active
     // sibling panes touched within the last STALE_PANE_TICKS stay cached.
     let atlas = GlyphAtlas::new(32, 32);
+    let atlas_snap = AtlasSnapshot::from_atlas(&atlas);
     let mut cache = CpuDocumentCache::default();
     let bounds = Rectangle::new(Point::ORIGIN, Size::new(64.0, 64.0));
     let quads = vec![solid_quad(0.0, 0.0, 64.0, 64.0, [1.0, 1.0, 1.0, 1.0])];
@@ -390,7 +428,7 @@ fn content_column_ignores_offscreen_quads_and_evicts_stale_panes() {
                 scale_factor: 1.0,
                 scroll_y: 0.0,
                 quads: &quads,
-                atlas: &atlas,
+                atlas: &atlas_snap,
             },
             |_| {},
         );
@@ -406,7 +444,7 @@ fn content_column_ignores_offscreen_quads_and_evicts_stale_panes() {
                 scale_factor: 1.0,
                 scroll_y: 0.0,
                 quads: &quads,
-                atlas: &atlas,
+                atlas: &atlas_snap,
             },
             |_| {},
         );
@@ -421,6 +459,7 @@ fn per_strip_horizontal_bounds_isolate_widening_and_use_32px_strips() {
     assert_eq!(DEFAULT_STRIP_HEIGHT_PX, 32);
 
     let atlas = GlyphAtlas::new(64, 64);
+    let atlas_snap = AtlasSnapshot::from_atlas(&atlas);
     let mut cache = CpuDocumentCache::default();
     let bounds = Rectangle::new(Point::ORIGIN, Size::new(640.0, 192.0));
     let paper = [0.97, 0.96, 0.94, 1.0];
@@ -442,7 +481,7 @@ fn per_strip_horizontal_bounds_isolate_widening_and_use_32px_strips() {
                 scale_factor: 1.0,
                 scroll_y: 0.0,
                 quads: q,
-                atlas: &atlas,
+                atlas: &atlas_snap,
             },
         )
     };
@@ -451,21 +490,21 @@ fn per_strip_horizontal_bounds_isolate_widening_and_use_32px_strips() {
     assert!(bg1.is_some());
     assert_eq!(s1.len(), 2);
     // Narrow strip 0 gets width 128 (x=64..192), independent of wide strip 4 (x=64..448, w=384).
-    assert_eq!(s1[0].bounds, Rectangle::new(Point::new(64.0, 0.0), Size::new(128.0, 32.0)));
-    assert_eq!(s1[1].bounds, Rectangle::new(Point::new(64.0, 128.0), Size::new(384.0, 32.0)));
+    assert_eq!((s1[0].offset_x_px, s1[0].offset_y_px, s1[0].width, s1[0].height), (64, 0, 128, 32));
+    assert_eq!((s1[1].offset_x_px, s1[1].offset_y_px, s1[1].width, s1[1].height), (64, 128, 384, 32));
 
     // Widening strip 4 across a 64px boundary must NOT invalidate strip 0.
     quads[2].pos_size[2] = 460.0; // x1 = 530 -> aligned x1 = 576, width = 512
     let (bg2, s2) = run_frame(&mut cache, &quads);
     assert_eq!(s2.len(), 2);
     assert!(Arc::ptr_eq(&s2[0].pixels, &s1[0].pixels), "widening strip 4 must keep strip 0 cached");
-    assert_eq!(s2[1].bounds, Rectangle::new(Point::new(64.0, 128.0), Size::new(512.0, 32.0)));
+    assert_eq!((s2[1].offset_x_px, s2[1].offset_y_px, s2[1].width, s2[1].height), (64, 128, 512, 32));
 
     // Slightly shrinking strip 4 stays sticky within 128px hysteresis so bounds do not flap.
     quads[2].pos_size[2] = 430.0; // x1 = 500 -> aligned x1 = 512, within 64px of sticky 576
     let (_, s3) = run_frame(&mut cache, &quads);
     assert!(Arc::ptr_eq(&s3[0].pixels, &s1[0].pixels));
-    assert_eq!(s3[1].bounds.width, 512.0, "small shrink must keep sticky strip width");
+    assert_eq!(s3[1].width, 512, "small shrink must keep sticky strip width");
 
     // Differential oracle: composited bg + BGRA strips equals uncached rasterize_quads_rgba bit-for-bit.
     let reference = rasterize_quads_rgba(&quads, &atlas, 640, 192);
@@ -476,6 +515,7 @@ fn per_strip_horizontal_bounds_isolate_widening_and_use_32px_strips() {
 #[test]
 fn doc_space_strips_reuse_buffers_across_scroll_and_match_uncached_parity() {
     let atlas = GlyphAtlas::new(64, 64);
+    let atlas_snap = AtlasSnapshot::from_atlas(&atlas);
     let mut cache = CpuDocumentCache::default();
     let bounds = Rectangle::new(Point::ORIGIN, Size::new(320.0, 160.0));
     let paper = [0.97, 0.96, 0.94, 1.0];
@@ -501,7 +541,7 @@ fn doc_space_strips_reuse_buffers_across_scroll_and_match_uncached_parity() {
                 scale_factor: 1.0,
                 scroll_y,
                 quads: &q,
-                atlas: &atlas,
+                atlas: &atlas_snap,
             },
         );
         (bg.unwrap(), strips, q)
@@ -528,4 +568,438 @@ fn doc_space_strips_reuse_buffers_across_scroll_and_match_uncached_parity() {
     // must match uncached rasterize_quads_rgba bit-for-bit.
     let composed = compose_bgra_strips_to_rgba(bg1, &s1, 320, 160);
     assert_eq!(composed, rasterize_quads_rgba(&q1, &atlas, 320, 160));
+}
+
+#[test]
+fn fractional_dpi_strips_tile_without_gaps_or_overlaps() {
+    use iced_tiny_skia::core::Renderer as _;
+
+    let atlas = GlyphAtlas::new(32, 32);
+    let atlas_snap = AtlasSnapshot::from_atlas(&atlas);
+    let mut cache = CpuDocumentCache::default();
+    let paper = [0.97, 0.96, 0.94, 1.0];
+
+    for (pane_id, scale, bounds) in [
+        (101u64, 1.15f32, Rectangle::new(Point::new(0.0, 67.0), Size::new(200.0, 220.0))),
+        (102u64, 1.25f32, Rectangle::new(Point::new(0.0, 67.0), Size::new(1000.4, 220.0))),
+        (103u64, 1.5f32, Rectangle::new(Point::new(0.0, 67.0), Size::new(200.0, 220.0))),
+        (104u64, 1.75f32, Rectangle::new(Point::new(0.0, 67.0), Size::new(200.0, 220.0))),
+        (105u64, 1.0f32, Rectangle::new(Point::new(0.0, 67.0), Size::new(320.5, 160.0))),
+    ] {
+        let phys_h = (bounds.height * scale).round() as u32;
+        // Paint a unique 1-px colored row for every physical y so ANY 1-px gap, overlap,
+        // or strip misalignment at fractional DPI immediately fails pixel equality.
+        let mut quads = vec![solid_quad(
+            0.0,
+            0.0,
+            bounds.width * scale,
+            bounds.height * scale,
+            paper,
+        )];
+        for local_y in 0..phys_h {
+            let r = ((local_y * 7) % 251) as f32 / 255.0;
+            let g = ((local_y * 13 + 40) % 251) as f32 / 255.0;
+            let b = ((local_y * 29 + 90) % 251) as f32 / 255.0;
+            quads.push(solid_quad(20.0, local_y as f32, 60.0, 1.0, [r, g, b, 1.0]));
+        }
+
+        let win_w = ((bounds.x + bounds.width + 16.0) * scale).ceil() as u32;
+        let win_h = ((bounds.y + bounds.height + 16.0) * scale).ceil() as u32;
+        let mut renderer = iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, iced::Pixels(16.0));
+        renderer.reset(Rectangle::with_size(Size::new(
+            win_w as f32 / scale,
+            win_h as f32 / scale,
+        )));
+        draw_document_cpu(
+            &mut renderer,
+            &mut cache,
+            CpuDrawParams {
+                pane_id,
+                bounds,
+                scale_factor: scale,
+                scroll_y: 0.0,
+                quads: &quads,
+                atlas: &atlas_snap,
+            },
+        );
+
+        let viewport = iced_tiny_skia::graphics::Viewport::with_physical_size(
+            Size::new(win_w, win_h),
+            scale,
+        );
+        let rgba = iced_tiny_skia::window::compositor::screenshot(
+            &mut renderer,
+            &viewport,
+            Color::from_rgb8(0xFF, 0x00, 0xFF),
+        );
+        let pane_oy = (bounds.y * scale).round() as u32;
+        let pane_ox = (bounds.x * scale).round() as u32;
+        let check_h = phys_h.saturating_sub(2);
+        for local_y in 1..check_h {
+            let r = ((local_y * 7) % 251) as f32 / 255.0;
+            let g = ((local_y * 13 + 40) % 251) as f32 / 255.0;
+            let b = ((local_y * 29 + 90) % 251) as f32 / 255.0;
+            let expected = [to_u8(r), to_u8(g), to_u8(b), 255u8];
+            let py = pane_oy + local_y;
+            let px = pane_ox + 40;
+            let actual = pixel_at(&rgba, win_w, px, py);
+            assert_eq!(
+                actual, expected,
+                "gap/overlap/shift at scale={scale}, local_y={local_y} (screen y={py}): got {actual:?}"
+            );
+        }
+        // Untouched paper margin must also have zero transparent/magenta seams.
+        let expected_paper = [to_u8(paper[0]), to_u8(paper[1]), to_u8(paper[2]), 255u8];
+        for local_y in 1..check_h {
+            assert_eq!(
+                pixel_at(&rgba, win_w, pane_ox + 150, pane_oy + local_y),
+                expected_paper,
+                "paper margin seam at scale={scale}, local_y={local_y}"
+            );
+        }
+    }
+}
+
+#[test]
+fn translucent_strip_without_bg_preserves_underlying_canvas() {
+    use iced_tiny_skia::core::Renderer as _;
+
+    let atlas = GlyphAtlas::new(32, 32);
+    let atlas_snap = AtlasSnapshot::from_atlas(&atlas);
+    let mut cache = CpuDocumentCache::default();
+    let bounds = Rectangle::new(Point::ORIGIN, Size::new(128.0, 64.0));
+    let green_bg = Color::from_rgb8(0x20, 0xC0, 0x40);
+    // No full-pane background quad -> bg_color is None.
+    let quads = vec![
+        solid_quad(10.0, 10.0, 20.0, 12.0, [0.9, 0.1, 0.1, 1.0]),
+        solid_quad(40.0, 10.0, 16.0, 12.0, [0.1, 0.2, 0.9, 0.5]),
+    ];
+
+    let mut renderer = iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, iced::Pixels(16.0));
+    renderer.reset(bounds);
+    draw_document_cpu(
+        &mut renderer,
+        &mut cache,
+        CpuDrawParams {
+            pane_id: 201,
+            bounds,
+            scale_factor: 1.0,
+            scroll_y: 0.0,
+            quads: &quads,
+            atlas: &atlas_snap,
+        },
+    );
+    let viewport = iced_tiny_skia::graphics::Viewport::with_physical_size(Size::new(128, 64), 1.0);
+    let rgba = iced_tiny_skia::window::compositor::screenshot(&mut renderer, &viewport, green_bg);
+
+    // Inside the opaque red quad: red.
+    assert_eq!(pixel_at(&rgba, 128, 15, 15), [to_u8(0.9), to_u8(0.1), to_u8(0.1), 255]);
+    // Inside the 50% translucent blue quad: blended cleanly over green canvas.
+    let blend_px = pixel_at(&rgba, 128, 45, 15);
+    assert!(blend_px[2] > 110 && blend_px[1] > 100 && blend_px[3] == 255, "expected blue-over-green blend, got {blend_px:?}");
+    // Outside both quads (inside strip 0): underlying green canvas must show through cleanly!
+    assert_eq!(
+        pixel_at(&rgba, 128, 90, 15),
+        [0x20, 0xC0, 0x40, 0xFF],
+        "missing bg_color must alpha-blend strips instead of overwriting with transparent black"
+    );
+}
+
+#[test]
+fn narrowing_pane_never_exceeds_phys_w_and_half_pixel_y_never_collides() {
+    // I4: narrowing phys_w from 640 to 256 must not return sticky (128, 192) since 128 + 192 > 256.
+    let quads = vec![solid_quad(130.0, 10.0, 50.0, 10.0, [0.0; 4])];
+    let (x0, w) = compute_strip_column(&quads, &[0], 256, Some((128, 192)))
+        .expect("visible quad must produce column");
+    assert!(
+        x0 + w <= 256,
+        "narrowed strip column ({x0} + {w}) must not exceed phys_w=256"
+    );
+
+    // M2: strip_fingerprint must distinguish Y values straddling the 0.5 pixel-center seam.
+    let spec = StripSpec {
+        doc_strip_idx: 0,
+        x0: 0,
+        y0: 0,
+        width: 128,
+        height: 32,
+        atlas_epoch: 1,
+        scale_bits: 1.0_f32.to_bits(),
+    };
+    let bg = Some(Color::WHITE);
+    let q_below = [solid_quad(10.0, 10.49, 20.0, 10.0, [0.2, 0.3, 0.4, 1.0])];
+    let q_above = [solid_quad(10.0, 10.51, 20.0, 10.0, [0.2, 0.3, 0.4, 1.0])];
+    assert_ne!(
+        strip_fingerprint(spec, bg, &q_below, &[0]),
+        strip_fingerprint(spec, bg, &q_above, &[0]),
+        "strip_fingerprint must not collide across the 0.5 pixel-center clipping boundary"
+    );
+}
+
+#[test]
+fn submit_document_cpu_matches_uncached_for_all_quad_kinds_straddling_strip_seams() {
+    // Build a 64x64 synthetic atlas with 16x16 tiles for grayscale (kind 1),
+    // asymmetric RGB LCD subpixel (kind 2), and translucent color emoji (kind 4).
+    let atlas_w = 64u32;
+    let atlas_h = 64u32;
+    let mut atlas_pixels = vec![0u8; (atlas_w * atlas_h * 4) as usize];
+    for ty in 0..16u32 {
+        for tx in 0..16u32 {
+            let i = (ty * 16 + tx) as usize;
+            // Tile (0..16, 0..16): grayscale coverage (kind 1)
+            let v = ((i * 11) % 256) as u8;
+            let o1 = ((ty * atlas_w + tx) * 4) as usize;
+            atlas_pixels[o1..o1 + 4].copy_from_slice(&[v, v, v, 255]);
+            // Tile (16..32, 0..16): RGB LCD subpixel coverage (kind 2)
+            let o2 = ((ty * atlas_w + (16 + tx)) * 4) as usize;
+            atlas_pixels[o2..o2 + 4].copy_from_slice(&[
+                ((i * 17) % 256) as u8,
+                ((i * 7) % 256) as u8,
+                ((i * 23) % 256) as u8,
+                255,
+            ]);
+            // Tile (32..48, 0..16): color RGBA sprite / emoji (kind 4)
+            let o4 = ((ty * atlas_w + (32 + tx)) * 4) as usize;
+            atlas_pixels[o4..o4 + 4].copy_from_slice(&[
+                ((i * 9) % 256) as u8,
+                140,
+                220,
+                ((i * 13) % 256) as u8,
+            ]);
+        }
+    }
+    let atlas_snap = AtlasSnapshot {
+        pixels: Arc::new(atlas_pixels),
+        dimensions: (atlas_w, atlas_h),
+        epoch: 7,
+    };
+
+    let paper = [0.98, 0.97, 0.95, 1.0];
+    let ink = [0.12, 0.12, 0.15, 1.0];
+    let w = 256u32;
+    let h = 96u32;
+    // Place all 4 non-solid quad kinds directly straddling the 32 px strip seam (y = 24..40).
+    let quads = vec![
+        solid_quad(0.0, 0.0, w as f32, h as f32, paper),
+        GpuQuad {
+            pos_size: [20.0, 24.0, 16.0, 16.0],
+            uv_rect: [0.0, 0.0, 0.25, 0.25],
+            fg_color: ink,
+            bg_color: paper,
+            kind: 1,
+            _pad: [0; 3],
+        },
+        GpuQuad {
+            pos_size: [50.0, 24.0, 16.0, 16.0],
+            uv_rect: [0.25, 0.0, 0.5, 0.25],
+            fg_color: ink,
+            bg_color: paper,
+            kind: 2,
+            _pad: [0; 3],
+        },
+        GpuQuad {
+            pos_size: [80.0, 28.0, 48.0, 10.0],
+            uv_rect: [0.0, 0.0, 48.0, 10.0],
+            fg_color: [0.85, 0.15, 0.15, 1.0],
+            bg_color: [8.0, 0.65, 8.0, 0.0],
+            kind: 3,
+            _pad: [0; 3],
+        },
+        GpuQuad {
+            pos_size: [140.0, 24.0, 16.0, 16.0],
+            uv_rect: [0.5, 0.0, 0.75, 0.25],
+            fg_color: [1.0, 1.0, 1.0, 1.0],
+            bg_color: [0.0; 4],
+            kind: 4,
+            _pad: [0; 3],
+        },
+    ];
+
+    let mut cache = CpuDocumentCache::default();
+    let (bg, strips) = collect_cpu_frame(
+        &mut cache,
+        CpuDrawParams {
+            pane_id: 301,
+            bounds: Rectangle::new(Point::ORIGIN, Size::new(w as f32, h as f32)),
+            scale_factor: 1.0,
+            scroll_y: 0.0,
+            quads: &quads,
+            atlas: &atlas_snap,
+        },
+    );
+    assert_eq!(strips.len(), 2, "straddling quads must populate strips 0 and 1");
+    let composed = compose_bgra_strips_to_rgba(bg.unwrap(), &strips, w, h);
+
+    let ctx = ShaderCtx {
+        u: Uniforms {
+            viewport_px: Vec2f::new(w as f32, h as f32),
+            target_is_srgb: 0,
+            _pad: 0,
+        },
+        atlas_tex: AtlasTex {
+            pixels: atlas_snap.pixels.as_slice(),
+            width: atlas_w,
+            height: atlas_h,
+        },
+    };
+    let all_idx: Vec<usize> = (0..quads.len()).collect();
+    let full_spec = StripSpec {
+        doc_strip_idx: 0,
+        x0: 0,
+        y0: 0,
+        width: w,
+        height: h,
+        atlas_epoch: atlas_snap.epoch,
+        scale_bits: 1.0_f32.to_bits(),
+    };
+    let reference = rasterize_strip(&ctx, full_spec, None, &quads, &all_idx);
+    assert_eq!(
+        composed, reference,
+        "submit_document_cpu drifted from uncached rasterize_strip across strip seams"
+    );
+}
+
+#[test]
+fn parallel_strip_dispatch_matches_uncached_rasterization_bit_for_bit() {
+    let atlas = GlyphAtlas::new(32, 32);
+    let atlas_snap = AtlasSnapshot::from_atlas(&atlas);
+    let mut cache = CpuDocumentCache::default();
+    // 20 strips x 2560 px x 32 px = 1,638,400 dirty pixels (>= 16 strips and >= 1,500,000 px).
+    let w = 2560u32;
+    let h = 640u32;
+    let paper = [0.96, 0.95, 0.93, 1.0];
+    let mut quads = vec![solid_quad(0.0, 0.0, w as f32, h as f32, paper)];
+    for strip in 0..20u32 {
+        let y = (strip * 32 + 4) as f32;
+        let r = ((strip * 29 + 10) % 255) as f32 / 255.0;
+        let g = ((strip * 53 + 20) % 255) as f32 / 255.0;
+        let b = ((strip * 71 + 30) % 255) as f32 / 255.0;
+        // Span full width so every strip allocates width = 2560 -> total > 1.5M dirty pixels.
+        quads.push(solid_quad(0.0, y, w as f32, 18.0, [r, g, b, 0.85]));
+    }
+
+    let (bg, strips) = collect_cpu_frame(
+        &mut cache,
+        CpuDrawParams {
+            pane_id: 401,
+            bounds: Rectangle::new(Point::ORIGIN, Size::new(w as f32, h as f32)),
+            scale_factor: 1.0,
+            scroll_y: 0.0,
+            quads: &quads,
+            atlas: &atlas_snap,
+        },
+    );
+    assert_eq!(strips.len(), 20);
+    let composed = compose_bgra_strips_to_rgba(bg.unwrap(), &strips, w, h);
+    let reference = rasterize_quads_rgba(&quads, &atlas, w, h);
+    assert_eq!(
+        composed, reference,
+        "parallel strip rasterization drifted from uncached rasterize_quads_rgba"
+    );
+}
+
+#[test]
+fn cache_handles_atlas_epoch_invalidation_strip_eviction_empty_quads_and_evict_pane() {
+    let mut atlas = GlyphAtlas::new(32, 32);
+    let mut cache = CpuDocumentCache::default();
+    let paper = [0.97, 0.96, 0.94, 1.0];
+    let bounds = Rectangle::new(Point::ORIGIN, Size::new(256.0, 64.0));
+    let quads = vec![
+        solid_quad(0.0, 0.0, 256.0, 64.0, paper),
+        solid_quad(20.0, 8.0, 40.0, 12.0, [0.2, 0.3, 0.7, 1.0]),
+    ];
+
+    // 1. atlas.clear() bumps atlas epoch -> cached strip must re-rasterize.
+    let snap1 = AtlasSnapshot::from_atlas(&atlas);
+    let (_, s1) = collect_cpu_frame(
+        &mut cache,
+        CpuDrawParams {
+            pane_id: 501,
+            bounds,
+            scale_factor: 1.0,
+            scroll_y: 0.0,
+            quads: &quads,
+            atlas: &snap1,
+        },
+    );
+    atlas.clear();
+    let snap2 = AtlasSnapshot::from_atlas(&atlas);
+    assert_ne!(snap1.epoch, snap2.epoch);
+    let (_, s2) = collect_cpu_frame(
+        &mut cache,
+        CpuDrawParams {
+            pane_id: 501,
+            bounds,
+            scale_factor: 1.0,
+            scroll_y: 0.0,
+            quads: &quads,
+            atlas: &snap2,
+        },
+    );
+    assert!(!Arc::ptr_eq(&s1[0].pixels, &s2[0].pixels), "atlas.clear() must invalidate cached strips");
+
+    // 2. Empty quads clears pane strips and emits no commands.
+    let (bg_empty, s_empty) = collect_cpu_frame(
+        &mut cache,
+        CpuDrawParams {
+            pane_id: 501,
+            bounds,
+            scale_factor: 1.0,
+            scroll_y: 0.0,
+            quads: &[],
+            atlas: &snap2,
+        },
+    );
+    assert!(bg_empty.is_none());
+    assert!(s_empty.is_empty());
+    assert!(cache.panes[&501].strips.is_empty());
+
+    // 3. Horizontally offscreen-only bucket skips emitting a blank strip.
+    let offscreen_only = vec![
+        solid_quad(0.0, 0.0, 256.0, 64.0, paper),
+        solid_quad(500.0, 8.0, 40.0, 12.0, [0.2, 0.3, 0.7, 1.0]),
+    ];
+    let (bg_off, s_off) = collect_cpu_frame(
+        &mut cache,
+        CpuDrawParams {
+            pane_id: 501,
+            bounds,
+            scale_factor: 1.0,
+            scroll_y: 0.0,
+            quads: &offscreen_only,
+            atlas: &snap2,
+        },
+    );
+    assert!(bg_off.is_some());
+    assert!(s_off.is_empty(), "horizontally offscreen bucket must skip emitting a blank strip");
+
+    // 4. Scrolling through > MAX_CACHED_STRIPS_PER_PANE (128) strips evicts oldest strips.
+    for page in 0..75usize {
+        let scroll_y = (page * 64) as f64;
+        let _ = collect_cpu_frame(
+            &mut cache,
+            CpuDrawParams {
+                pane_id: 502,
+                bounds,
+                scale_factor: 1.0,
+                scroll_y,
+                quads: &[
+                    solid_quad(0.0, 0.0, 256.0, 64.0, paper),
+                    solid_quad(20.0, 8.0, 40.0, 12.0, [0.2, 0.3, 0.7, 1.0]),
+                    solid_quad(20.0, 40.0, 40.0, 12.0, [0.2, 0.3, 0.7, 1.0]),
+                ],
+                atlas: &snap2,
+            },
+        );
+    }
+    assert!(
+        cache.panes[&502].strips.len() <= MAX_CACHED_STRIPS_PER_PANE,
+        "cached strips ({}) exceeded cap ({MAX_CACHED_STRIPS_PER_PANE})",
+        cache.panes[&502].strips.len()
+    );
+
+    // 5. evict_pane removes the pane entry immediately.
+    assert!(cache.panes.contains_key(&502));
+    cache.evict_pane(502);
+    assert!(!cache.panes.contains_key(&502));
 }
