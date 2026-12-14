@@ -28,9 +28,9 @@ struct FrameHistory {
 }
 
 #[derive(Debug, PartialEq)]
-enum FrameAction {
-    ReuseAndPresent,
-    RedrawAndPresent(Vec<Rectangle>),
+struct FramePlan {
+    redraw_damage: Vec<Rectangle>,
+    surface_damage: Vec<Rectangle>,
 }
 
 impl FrameHistory {
@@ -51,44 +51,77 @@ impl FrameHistory {
         current_layers: &[Layer],
         background_color: Color,
         logical_size: Size,
-    ) -> FrameAction {
+    ) -> FramePlan {
         self.max_age = self.max_age.max(age);
         self.layer_stack.truncate(self.max_age as usize);
 
-        let last_frame = if age > 0 {
+        let logical_bounds = Rectangle::with_size(logical_size);
+        let back_frame = if age > 0 {
             self.layer_stack.get(age as usize - 1)
         } else {
             None
         };
 
-        let logical_bounds = Rectangle::with_size(logical_size);
-        let damage = last_frame
-            .and_then(|(last_layers, last_bg)| {
-                (*last_bg == background_color).then(|| {
-                    damage::diff(
-                        last_layers,
-                        current_layers,
-                        Layer::content_bounds,
-                        Layer::damage,
-                    )
-                })
-            })
-            .unwrap_or_else(|| vec![logical_bounds]);
+        let redraw_damage = diff_frame(
+            back_frame,
+            current_layers,
+            background_color,
+            logical_bounds,
+        );
+        // Wayland `wl_surface.damage_buffer` is relative to the previously committed front buffer
+        // (`layer_stack.front()`), not the recycled back buffer (`age` frames ago).
+        let surface_damage = if age == 0 {
+            vec![logical_bounds]
+        } else if age == 1 {
+            redraw_damage.clone()
+        } else {
+            diff_frame(
+                self.layer_stack.front(),
+                current_layers,
+                background_color,
+                logical_bounds,
+            )
+        };
 
-        if damage.is_empty() {
-            if let Some(last_frame) = last_frame.cloned() {
-                self.layer_stack.push_front(last_frame);
+        if redraw_damage.is_empty() {
+            if let Some(frame) = back_frame.cloned() {
+                self.layer_stack.push_front(frame);
             }
-            FrameAction::ReuseAndPresent
         } else {
             self.layer_stack
                 .push_front((current_layers.to_vec(), background_color));
-            let damage = collapse_subsumed_damage(
-                damage::group(damage, logical_bounds),
-                logical_bounds,
-            );
-            FrameAction::RedrawAndPresent(damage)
         }
+
+        FramePlan {
+            redraw_damage,
+            surface_damage,
+        }
+    }
+}
+
+fn diff_frame(
+    previous: Option<&(Vec<Layer>, Color)>,
+    current_layers: &[Layer],
+    background_color: Color,
+    logical_bounds: Rectangle,
+) -> Vec<Rectangle> {
+    let raw = previous
+        .and_then(|(last_layers, last_bg)| {
+            (*last_bg == background_color).then(|| {
+                damage::diff(
+                    last_layers,
+                    current_layers,
+                    Layer::content_bounds,
+                    Layer::damage,
+                )
+            })
+        })
+        .unwrap_or_else(|| vec![logical_bounds]);
+
+    if raw.is_empty() {
+        Vec::new()
+    } else {
+        collapse_subsumed_damage(damage::group(raw, logical_bounds), logical_bounds)
     }
 }
 
@@ -229,34 +262,32 @@ pub fn present(
         .map_err(|_| compositor::SurfaceError::Lost)?;
 
     let age = buffer.age();
-    let action = surface.history.plan_frame(
+    let plan = surface.history.plan_frame(
         age,
         renderer.layers(),
         background_color,
         viewport.logical_size(),
     );
 
-    let present_damage = match action {
-        FrameAction::ReuseAndPresent => Vec::new(),
-        FrameAction::RedrawAndPresent(damage) => {
-            let mut pixels = tiny_skia::PixmapMut::from_bytes(
-                bytemuck::cast_slice_mut(&mut buffer),
-                physical_size.width,
-                physical_size.height,
-            )
-            .expect("Create pixel map");
+    if !plan.redraw_damage.is_empty() {
+        let mut pixels = tiny_skia::PixmapMut::from_bytes(
+            bytemuck::cast_slice_mut(&mut buffer),
+            physical_size.width,
+            physical_size.height,
+        )
+        .expect("Create pixel map");
 
-            renderer.draw(
-                &mut pixels,
-                &mut surface.clip_mask,
-                viewport,
-                &damage,
-                background_color,
-            );
+        renderer.draw(
+            &mut pixels,
+            &mut surface.clip_mask,
+            viewport,
+            &plan.redraw_damage,
+            background_color,
+        );
+    }
 
-            logical_to_present_damage(&damage, scale_factor, physical_size)
-        }
-    };
+    let present_damage =
+        logical_to_present_damage(&plan.surface_damage, scale_factor, physical_size);
 
     on_pre_present();
     if present_damage.is_empty() {
@@ -399,7 +430,7 @@ pub fn screenshot(
 #[cfg(test)]
 mod tests {
     use super::{
-        FrameAction, FrameHistory, collapse_subsumed_damage, logical_to_present_damage,
+        FrameHistory, FramePlan, collapse_subsumed_damage, logical_to_present_damage,
     };
     use crate::Layer;
     use crate::core::renderer::Quad;
@@ -436,12 +467,24 @@ mod tests {
         )];
 
         let first = history.plan_frame(0, &layers, Color::BLACK, viewport);
-        assert_eq!(first, FrameAction::RedrawAndPresent(vec![full]));
+        assert_eq!(
+            first,
+            FramePlan {
+                redraw_damage: vec![full],
+                surface_damage: vec![full],
+            }
+        );
 
         // Surface buffer was lost or recreated (age == 0): must force a full redraw
         // even though the layers and background color are identical to the previous frame.
         let lost = history.plan_frame(0, &layers, Color::BLACK, viewport);
-        assert_eq!(lost, FrameAction::RedrawAndPresent(vec![full]));
+        assert_eq!(
+            lost,
+            FramePlan {
+                redraw_damage: vec![full],
+                surface_damage: vec![full],
+            }
+        );
     }
 
     #[test]
@@ -457,8 +500,14 @@ mod tests {
 
         // On non-composited X11 Expose, age == 1 with identical layers must skip
         // rasterization AND still present the intact buffer.
-        let action = history.plan_frame(1, &layers, Color::BLACK, viewport);
-        assert_eq!(action, FrameAction::ReuseAndPresent);
+        let plan = history.plan_frame(1, &layers, Color::BLACK, viewport);
+        assert_eq!(
+            plan,
+            FramePlan {
+                redraw_damage: Vec::new(),
+                surface_damage: Vec::new(),
+            }
+        );
     }
 
     #[test]
@@ -472,8 +521,14 @@ mod tests {
         )];
 
         let _ = history.plan_frame(0, &layers, Color::BLACK, viewport);
-        let action = history.plan_frame(1, &layers, Color::WHITE, viewport);
-        assert_eq!(action, FrameAction::RedrawAndPresent(vec![full]));
+        let plan = history.plan_frame(1, &layers, Color::WHITE, viewport);
+        assert_eq!(
+            plan,
+            FramePlan {
+                redraw_damage: vec![full],
+                surface_damage: vec![full],
+            }
+        );
     }
 
     #[test]
@@ -490,9 +545,75 @@ mod tests {
         let _ = history.plan_frame(0, &layers, Color::BLACK, viewport);
         // Frame 2 (buffer B): WHITE background.
         let _ = history.plan_frame(0, &layers, Color::WHITE, viewport);
-        // Frame 3 (buffer A returns with age == 2): still holds BLACK, so must redraw WHITE.
-        let action = history.plan_frame(2, &layers, Color::WHITE, viewport);
-        assert_eq!(action, FrameAction::RedrawAndPresent(vec![full]));
+        // Frame 3 (buffer A returns with age == 2): still holds BLACK, so must redraw WHITE;
+        // surface_damage vs front buffer (Frame 2, already WHITE) is empty.
+        let plan = history.plan_frame(2, &layers, Color::WHITE, viewport);
+        assert_eq!(plan.redraw_damage, vec![full]);
+        assert!(plan.surface_damage.is_empty());
+    }
+
+    #[test]
+    fn double_buffered_narrowing_reports_front_buffer_surface_damage() {
+        let mut history = FrameHistory::new();
+        let viewport = Size::new(800.0, 600.0);
+        // Frame 1 (buffer B): heading strip extends to x = 400.
+        let frame1 = vec![layer_with_quad(
+            Rectangle::new(Point::new(100.0, 40.0), Size::new(300.0, 32.0)),
+            Color::WHITE,
+        )];
+        // Frame 2 (buffer A, currently displayed front buffer): typing widens heading to x = 480.
+        let frame2 = vec![layer_with_quad(
+            Rectangle::new(Point::new(100.0, 40.0), Size::new(380.0, 32.0)),
+            Color::WHITE,
+        )];
+        // Frame 3 (buffer B recycled at age == 2): word wraps so heading narrows to x = 320.
+        let frame3 = vec![layer_with_quad(
+            Rectangle::new(Point::new(100.0, 40.0), Size::new(220.0, 32.0)),
+            Color::WHITE,
+        )];
+
+        let _ = history.plan_frame(0, &frame1, Color::BLACK, viewport);
+        let _ = history.plan_frame(0, &frame2, Color::BLACK, viewport);
+        let plan = history.plan_frame(2, &frame3, Color::BLACK, viewport);
+
+        // Back buffer (frame1) only needs [99..401] repainted, because [401..481] is already clean
+        // in buffer B.
+        assert_eq!(plan.redraw_damage.len(), 1);
+        assert!(
+            plan.redraw_damage[0].x + plan.redraw_damage[0].width <= 402.0,
+            "redraw_damage only reflects back buffer B: {:?}",
+            plan.redraw_damage
+        );
+        // Front buffer (frame2) had pixels out to x = 480, so Wayland surface_damage MUST cover
+        // through >= 480 to erase the stale tail on screen.
+        assert_eq!(plan.surface_damage.len(), 1);
+        assert!(
+            plan.surface_damage[0].x + plan.surface_damage[0].width >= 480.0,
+            "surface_damage must cover front buffer A's wider tail out to x=480, got {:?}",
+            plan.surface_damage
+        );
+    }
+
+    #[test]
+    fn double_buffered_alternating_frame_skips_redraw_but_reports_surface_damage() {
+        let mut history = FrameHistory::new();
+        let viewport = Size::new(800.0, 600.0);
+        let caret_on = vec![layer_with_quad(
+            Rectangle::new(Point::new(200.0, 80.0), Size::new(2.0, 20.0)),
+            Color::BLACK,
+        )];
+        let caret_off = vec![Layer {
+            bounds: Rectangle::with_size(viewport),
+            ..Layer::default()
+        }];
+
+        let _ = history.plan_frame(0, &caret_on, Color::WHITE, viewport);
+        let _ = history.plan_frame(0, &caret_off, Color::WHITE, viewport);
+        // Buffer A returns with caret already ON (age == 2): skip redraw, damage caret rect on surface.
+        let plan = history.plan_frame(2, &caret_on, Color::WHITE, viewport);
+        assert!(plan.redraw_damage.is_empty());
+        assert_eq!(plan.surface_damage.len(), 1);
+        assert!(plan.surface_damage[0].x <= 200.0 && plan.surface_damage[0].x + plan.surface_damage[0].width >= 202.0);
     }
 
     #[test]
@@ -509,18 +630,16 @@ mod tests {
         )];
 
         let _ = history.plan_frame(0, &layers_a, Color::BLACK, viewport);
-        let action = history.plan_frame(1, &layers_b, Color::BLACK, viewport);
+        let plan = history.plan_frame(1, &layers_b, Color::BLACK, viewport);
 
-        let FrameAction::RedrawAndPresent(damage) = action else {
-            panic!("expected partial redraw, got {action:?}");
-        };
-        assert_eq!(damage.len(), 1);
+        assert_eq!(plan.redraw_damage.len(), 1);
         assert_eq!(
-            damage[0],
+            plan.redraw_damage[0],
             Rectangle::new(Point::new(9.0, 19.0), Size::new(42.0, 32.0))
         );
+        assert_eq!(plan.surface_damage, plan.redraw_damage);
 
-        let present = logical_to_present_damage(&damage, 2.0, Size::new(1600, 1200));
+        let present = logical_to_present_damage(&plan.surface_damage, 2.0, Size::new(1600, 1200));
         assert_eq!(present.len(), 1);
         assert_eq!(present[0].x, 18);
         assert_eq!(present[0].y, 38);
