@@ -18,11 +18,15 @@ use std::collections::HashMap;
 use wgsl_rt::{AtlasTex, ShaderCtx, Uniforms, Vec2f, Vec4f, VertexIn, fs_main, vs_main};
 
 /// Default physical pixel height of each cached horizontal render strip.
-pub const DEFAULT_STRIP_HEIGHT_PX: u32 = 64;
+pub const DEFAULT_STRIP_HEIGHT_PX: u32 = 32;
 
-/// Horizontal quantization granularity (physical pixels) for the active content column so
-/// typing a few characters on one line never shifts column bounds or invalidates neighbor strips.
+/// Horizontal quantization granularity (physical pixels) for each strip's active content range
+/// so typing a few characters on one line rarely reallocates or invalidates cached geometry.
 const CONTENT_COL_ALIGN_PX: u32 = 64;
+
+/// Maximum horizontal slack (physical pixels) retained when a strip narrows slightly, avoiding
+/// width-flapping re-allocations during edits.
+const STICKY_WIDTH_SLACK_PX: u32 = CONTENT_COL_ALIGN_PX * 2;
 
 /// Number of `draw_document_cpu` calls between periodic sweeps that evict closed stale panes.
 const STALE_PANE_TICKS: u64 = 64;
@@ -155,12 +159,6 @@ fn submit_document_cpu<F>(
         emit(CpuDrawCmd::FillBg(color));
     }
 
-    let (col_x0, col_w) = if bg_color.is_some() {
-        compute_content_column(&params.quads[1..], phys_w, phys_h)
-    } else {
-        (0, phys_w)
-    };
-
     let pane_cache = cache.panes.entry(params.pane_id).or_default();
     pane_cache.last_used_tick = current_tick;
     let first_quad = usize::from(bg_color.is_some());
@@ -182,15 +180,25 @@ fn submit_document_cpu<F>(
         let bucket = &pane_cache.quad_buckets[strip_idx];
         if bucket.is_empty() {
             new_strips.push(CachedStrip {
-                x0_phys: col_x0,
+                x0_phys: 0,
                 y0_phys: y0,
-                width_phys: col_w,
+                width_phys: 0,
                 height_phys: h,
                 fingerprint: 0,
                 handle: None,
             });
             continue;
         }
+
+        let prev_strip = pane_cache.strips.get(strip_idx);
+        let prev_horiz = prev_strip
+            .filter(|p| p.handle.is_some() && p.y0_phys == y0 && p.height_phys == h)
+            .map(|p| (p.x0_phys, p.width_phys));
+        let (col_x0, col_w) = if bg_color.is_some() {
+            compute_strip_column(params.quads, bucket, phys_w, prev_horiz)
+        } else {
+            (0, phys_w)
+        };
 
         let spec = StripSpec {
             x0: col_x0,
@@ -202,7 +210,7 @@ fn submit_document_cpu<F>(
         };
         let fp = strip_fingerprint(spec, bg_color, params.quads, bucket);
 
-        let handle = match pane_cache.strips.get(strip_idx) {
+        let handle = match prev_strip {
             Some(prev)
                 if prev.x0_phys == col_x0
                     && prev.y0_phys == y0
@@ -277,23 +285,21 @@ fn try_full_pane_bg(
     ))
 }
 
-fn compute_content_column(quads: &[GpuQuad], phys_w: u32, phys_h: u32) -> (u32, u32) {
+fn compute_strip_column(
+    quads: &[GpuQuad],
+    bucket: &[usize],
+    phys_w: u32,
+    prev_horiz: Option<(u32, u32)>,
+) -> (u32, u32) {
     let mut min_x = f32::INFINITY;
     let mut max_x = 0.0_f32;
     let max_x_bound = phys_w as f32;
-    let max_y_bound = phys_h as f32;
-    for q in quads {
+    for &qi in bucket {
+        let q = &quads[qi];
         let x0 = q.pos_size[0];
-        let y0 = q.pos_size[1];
         let w = q.pos_size[2];
         let h = q.pos_size[3];
-        if w <= 0.0
-            || h <= 0.0
-            || x0 + w <= 0.0
-            || x0 >= max_x_bound
-            || y0 + h <= 0.0
-            || y0 >= max_y_bound
-        {
+        if w <= 0.0 || h <= 0.0 || x0 + w <= 0.0 || x0 >= max_x_bound {
             continue;
         }
         min_x = min_x.min(x0);
@@ -306,8 +312,15 @@ fn compute_content_column(quads: &[GpuQuad], phys_w: u32, phys_h: u32) -> (u32, 
     let raw_x1 = (max_x.ceil().max(1.0) as u32).min(phys_w);
     let aligned_x0 = (raw_x0 / CONTENT_COL_ALIGN_PX) * CONTENT_COL_ALIGN_PX;
     let aligned_x1 = (raw_x1.div_ceil(CONTENT_COL_ALIGN_PX) * CONTENT_COL_ALIGN_PX).min(phys_w);
-    let width = aligned_x1.saturating_sub(aligned_x0).max(1);
-    (aligned_x0, width)
+    let tight_w = aligned_x1.saturating_sub(aligned_x0).max(1);
+
+    if let Some((px0, pw)) = prev_horiz {
+        let px1 = px0.saturating_add(pw).min(phys_w);
+        if px0 <= aligned_x0 && px1 >= aligned_x1 && pw <= tight_w + STICKY_WIDTH_SLACK_PX {
+            return (px0, pw);
+        }
+    }
+    (aligned_x0, tight_w)
 }
 
 /// Rasterizes `quads` into a flat RGBA8 buffer (`phys_w * phys_h * 4` bytes) by executing
@@ -752,8 +765,8 @@ mod tests {
 
         let (bg1, strips1) = render_and_collect(&mut cache, &quads);
         assert!(bg1.is_some(), "full-pane opaque background must be detected");
-        // Strip 1 (y=64..128) is empty so only strips 0 and 2 should submit images.
-        assert_eq!(strips1.len(), 2);
+        // Quad 1 sits in strip 0 (y=0..32) and quad 2 straddles strips 4..=5 (y=128..192).
+        assert_eq!(strips1.len(), 3);
         assert_eq!(strips1[0].1.x, 64.0);
         assert_eq!(strips1[0].1.width, 128.0);
 
@@ -787,12 +800,13 @@ mod tests {
         }
         assert_eq!(composed, reference, "cached strip output drifted from uncached rasterize_quads_rgba");
 
-        // Mutate only strip 2 -> strip 0 must reuse the exact same image handle ID while strip 2 updates.
+        // Mutate only quad 2 -> strip 0 must reuse the exact same image handle ID while strips 4 and 5 update.
         quads[2].fg_color = [0.1, 0.65, 0.3, 0.8];
         let (_, strips2) = render_and_collect(&mut cache, &quads);
-        assert_eq!(strips2.len(), 2);
+        assert_eq!(strips2.len(), 3);
         assert_eq!(strips1[0].0.id(), strips2[0].0.id(), "unchanged strip 0 should reuse handle");
-        assert_ne!(strips1[1].0.id(), strips2[1].0.id(), "mutated strip 2 must re-rasterize");
+        assert_ne!(strips1[1].0.id(), strips2[1].0.id(), "mutated strip 4 must re-rasterize");
+        assert_ne!(strips1[2].0.id(), strips2[2].0.id(), "mutated strip 5 must re-rasterize");
 
         // HiDPI (scale = 2.0) and non-multiple-of-64 height verify physical vs logical strip geometry.
         let hidpi_bounds = Rectangle::new(Point::new(10.0, 20.0), Size::new(160.0, 75.0));
@@ -819,9 +833,9 @@ mod tests {
         );
         assert!(hidpi_bg.is_some());
         assert_eq!(hidpi_strips.len(), 2);
-        // Strip 0: x0=64 phys -> +32 logical, width=128 phys -> 64 logical, height=64 phys -> 32 logical
-        assert_eq!(hidpi_strips[0].1, Rectangle::new(Point::new(42.0, 20.0), Size::new(64.0, 32.0)));
-        // Strip 2: y0=128 phys -> +64 logical, height=150-128=22 phys -> 11 logical
+        // Strip 0: x0=64 phys -> +32 logical, width=128 phys -> 64 logical, height=32 phys -> 16 logical
+        assert_eq!(hidpi_strips[0].1, Rectangle::new(Point::new(42.0, 20.0), Size::new(64.0, 16.0)));
+        // Strip 4: y0=128 phys -> +64 logical, height=150-128=22 phys -> 11 logical
         assert_eq!(hidpi_strips[1].1, Rectangle::new(Point::new(42.0, 84.0), Size::new(64.0, 11.0)));
         // Verify HiDPI strip 0 actually painted the blue quad at local phys (10, 16).
         let image::Handle::Rgba { width, pixels, .. } = &hidpi_strips[0].0 else {
@@ -893,23 +907,27 @@ mod tests {
         let offscreen = vec![
             solid_quad(-40.0, 10.0, 20.0, 10.0, [0.0; 4]),
             solid_quad(900.0, 10.0, 20.0, 10.0, [0.0; 4]),
-            solid_quad(10.0, -40.0, 20.0, 20.0, [0.0; 4]),
-            solid_quad(10.0, 450.0, 20.0, 20.0, [0.0; 4]),
             solid_quad(10.0, 10.0, 0.0, 10.0, [0.0; 4]),
             solid_quad(10.0, 10.0, 10.0, 0.0, [0.0; 4]),
             solid_quad(130.0, 20.0, 50.0, 10.0, [0.0; 4]),
         ];
-        assert_eq!(compute_content_column(&offscreen, 640, 400), (128, 64));
+        let all_idx: Vec<usize> = (0..offscreen.len()).collect();
+        assert_eq!(compute_strip_column(&offscreen, &all_idx, 640, None), (128, 64));
 
         // All offscreen/empty -> safe fallback to full width.
-        assert_eq!(compute_content_column(&offscreen[..6], 640, 400), (0, 640));
+        let bad_idx: Vec<usize> = (0..4).collect();
+        assert_eq!(compute_strip_column(&offscreen, &bad_idx, 640, None), (0, 640));
 
-        // Quads straddling the top or left viewport edge remain visible and contribute to column bounds.
+        // Quads straddling the left viewport edge remain visible and contribute to column bounds.
         let straddling = vec![
             solid_quad(-10.0, 20.0, 25.0, 20.0, [0.0; 4]),
-            solid_quad(130.0, -10.0, 50.0, 25.0, [0.0; 4]),
+            solid_quad(130.0, 10.0, 50.0, 25.0, [0.0; 4]),
         ];
-        assert_eq!(compute_content_column(&straddling, 640, 400), (0, 192));
+        assert_eq!(compute_strip_column(&straddling, &[0, 1], 640, None), (0, 192));
+
+        // Sticky hysteresis preserves previous horizontal bounds within slack and shrinks beyond slack.
+        assert_eq!(compute_strip_column(&offscreen, &[4], 640, Some((128, 192))), (128, 192));
+        assert_eq!(compute_strip_column(&offscreen, &[4], 640, Some((128, 256))), (128, 64));
 
         // Stale closed panes are evicted after periodic STALE_PANE_TICKS sweeps, while active
         // sibling panes touched within the last STALE_PANE_TICKS stay cached.
@@ -948,5 +966,87 @@ mod tests {
         assert_eq!(cache.panes.len(), 2);
         assert!(cache.panes.contains_key(&99));
         assert!(cache.panes.contains_key(&100));
+    }
+
+    #[test]
+    fn per_strip_horizontal_bounds_isolate_widening_and_use_32px_strips() {
+        assert_eq!(DEFAULT_STRIP_HEIGHT_PX, 32);
+
+        let atlas = GlyphAtlas::new(64, 64);
+        let mut cache = CpuDocumentCache::default();
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(640.0, 192.0));
+        let paper = [0.97, 0.96, 0.94, 1.0];
+
+        let mut quads = vec![
+            solid_quad(0.0, 0.0, 640.0, 192.0, paper),
+            // Strip 0 (y=0..32): narrow heading
+            solid_quad(70.0, 6.0, 90.0, 18.0, [0.15, 0.25, 0.55, 1.0]),
+            // Strip 4 (y=128..160): wide paragraph
+            solid_quad(70.0, 132.0, 340.0, 20.0, [0.25, 0.35, 0.45, 1.0]),
+        ];
+
+        let run_frame = |cache: &mut CpuDocumentCache, q: &[GpuQuad]| {
+            let mut bg = None;
+            let mut strips = Vec::new();
+            submit_document_cpu(
+                cache,
+                CpuDrawParams {
+                    pane_id: 21,
+                    bounds,
+                    scale_factor: 1.0,
+                    quads: q,
+                    atlas: &atlas,
+                },
+                |cmd| match cmd {
+                    CpuDrawCmd::FillBg(c) => bg = Some(c),
+                    CpuDrawCmd::DrawStrip(h, r) => strips.push((h, r)),
+                },
+            );
+            (bg, strips)
+        };
+
+        let (bg1, s1) = run_frame(&mut cache, &quads);
+        assert!(bg1.is_some());
+        assert_eq!(s1.len(), 2);
+        // Narrow strip 0 gets width 128 (x=64..192), independent of wide strip 4 (x=64..448, w=384).
+        assert_eq!(s1[0].1, Rectangle::new(Point::new(64.0, 0.0), Size::new(128.0, 32.0)));
+        assert_eq!(s1[1].1, Rectangle::new(Point::new(64.0, 128.0), Size::new(384.0, 32.0)));
+
+        // Widening strip 4 across a 64px boundary must NOT invalidate strip 0.
+        quads[2].pos_size[2] = 460.0; // x1 = 530 -> aligned x1 = 576, width = 512
+        let (bg2, s2) = run_frame(&mut cache, &quads);
+        assert_eq!(s2.len(), 2);
+        assert_eq!(s2[0].0.id(), s1[0].0.id(), "widening strip 4 must keep strip 0 handle cached");
+        assert_eq!(s2[1].1, Rectangle::new(Point::new(64.0, 128.0), Size::new(512.0, 32.0)));
+
+        // Slightly shrinking strip 4 stays sticky within 128px hysteresis so bounds do not flap.
+        quads[2].pos_size[2] = 430.0; // x1 = 500 -> aligned x1 = 512, within 64px of sticky 576
+        let (_, s3) = run_frame(&mut cache, &quads);
+        assert_eq!(s3[0].0.id(), s1[0].0.id());
+        assert_eq!(s3[1].1.width, 512.0, "small shrink must keep sticky strip width");
+
+        // Differential oracle: composited bg + strips equals uncached rasterize_quads_rgba bit-for-bit.
+        let reference = rasterize_quads_rgba(&quads, &atlas, 640, 192);
+        let bg_c = bg2.unwrap();
+        let bg_px = [to_u8(bg_c.r), to_u8(bg_c.g), to_u8(bg_c.b), 255u8];
+        let mut composed = vec![0u8; 640 * 192 * 4];
+        for px in composed.as_chunks_mut::<4>().0 {
+            *px = bg_px;
+        }
+        for (handle, rect) in &s3 {
+            let image::Handle::Rgba { width, height, pixels, .. } = handle else {
+                panic!("expected Rgba handle");
+            };
+            let x0 = rect.x as u32;
+            let y0 = rect.y as u32;
+            for sy in 0..*height {
+                let src_row = (sy * *width * 4) as usize;
+                let dst_row = (((y0 + sy) * 640 + x0) * 4) as usize;
+                let row_bytes = (*width * 4) as usize;
+                composed[dst_row..dst_row + row_bytes]
+                    .copy_from_slice(&pixels[src_row..src_row + row_bytes]);
+            }
+        }
+        assert_eq!(composed, reference);
     }
 }
