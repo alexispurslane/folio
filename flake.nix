@@ -93,6 +93,7 @@
               ./clippy.toml
               ./crates
               ./docs/oauth-client-metadata.json
+              ./extensions
               ./patches
               ./xtask
             ];
@@ -177,6 +178,7 @@
             postInstall = ''
               install -Dm644 "$TMPDIR/folio-dict/en.fst" "$out/share/folio/en.fst"
               install -Dm644 "${./assets/folio.svg}" "$out/share/icons/hicolor/scalable/apps/folio.svg"
+              "$out/bin/xtask" build-extension --out-dir "$out/share/folio/extensions/folio-substack-bridge"
               rm -f "$out/bin/folio-dict-build" "$out/bin/xtask"
             '';
 
@@ -185,6 +187,7 @@
                 --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.ffmpeg ]}"
                 --set-default FOLIO_FONT_DIR "${bundledFonts}/share/fonts"
                 --set-default FOLIO_DICT_DIR "$out/share/folio"
+                --set-default FOLIO_EXTENSIONS_DIR "$out/share/folio/extensions"
                 --set-default SSL_CERT_FILE "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
               )
               ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
@@ -229,6 +232,7 @@
                       "$appdir/usr/bin" \
                       "$appdir/usr/lib" \
                       "$appdir/usr/share/folio/fonts" \
+                      "$appdir/usr/share/folio/extensions" \
                       "$appdir/usr/share/applications" \
                       "$appdir/usr/share/icons/hicolor/scalable/apps" \
                       "$appdir/etc/ssl/certs" \
@@ -242,9 +246,10 @@
                     cp "$folioBin" "$appdir/usr/bin/folio"
                     chmod 0755 "$appdir/usr/bin/folio"
 
-                    # Bundle compiled spellcheck dictionary, fonts, CA certificates, desktop entry, and icon.
+                    # Bundle compiled spellcheck dictionary, fonts, browser extension, CA certificates, desktop entry, and icon.
                     cp "${folio}/share/folio/en.fst" "$appdir/usr/share/folio/en.fst"
                     cp -rL "${bundledFonts}/share/fonts/." "$appdir/usr/share/folio/fonts/"
+                    cp -rL "${folio}/share/folio/extensions/." "$appdir/usr/share/folio/extensions/"
                     cp -L "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt" "$appdir/etc/ssl/certs/ca-bundle.crt"
                     cp -L "${folio}/share/applications/folio.desktop" "$appdir/folio.desktop"
                     cp -L "${folio}/share/applications/folio.desktop" "$appdir/usr/share/applications/folio.desktop"
@@ -358,6 +363,7 @@
                     APPDIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
                     export FOLIO_FONT_DIR="''${FOLIO_FONT_DIR:-$APPDIR/usr/share/folio/fonts}"
                     export FOLIO_DICT_DIR="''${FOLIO_DICT_DIR:-$APPDIR/usr/share/folio}"
+                    export FOLIO_EXTENSIONS_DIR="''${FOLIO_EXTENSIONS_DIR:-$APPDIR/usr/share/folio/extensions}"
                     export SSL_CERT_FILE="''${SSL_CERT_FILE:-$APPDIR/etc/ssl/certs/ca-bundle.crt}"
                     if [ -z "''${FONTCONFIG_FILE:-}" ] && [ ! -e /etc/fonts/fonts.conf ]; then
                       export FONTCONFIG_FILE="$APPDIR/etc/fonts/fonts.conf"
@@ -407,7 +413,7 @@
                   runHook preInstall
 
                   app="$out/Folio.app"
-                  mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/fonts" "$app/Contents/Frameworks"
+                  mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/fonts" "$app/Contents/Resources/extensions" "$app/Contents/Frameworks"
 
                   # Copy the real Mach-O binary rather than the Nix wrapProgram bash script.
                   if [ -f "${folio}/bin/.folio-wrapped" ]; then
@@ -417,10 +423,11 @@
                   fi
                   chmod 0755 "$app/Contents/MacOS/folio"
 
-                  # Bundle the compiled spellcheck FST and dereferenced bundled fonts.
-                  # Folio resolves ../Resources/en.fst and ../Resources/fonts relative to the executable.
+                  # Bundle the compiled spellcheck FST, dereferenced bundled fonts, and browser extension.
+                  # Folio resolves ../Resources/en.fst, ../Resources/fonts, and ../Resources/extensions relative to the executable.
                   cp "${folio}/share/folio/en.fst" "$app/Contents/Resources/en.fst"
                   cp -rL "${bundledFonts}/share/fonts/." "$app/Contents/Resources/fonts/"
+                  cp -rL "${folio}/share/folio/extensions/." "$app/Contents/Resources/extensions/"
 
                   get_nix_rpaths() {
                     otool -l "$1" | awk '

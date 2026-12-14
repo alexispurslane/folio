@@ -86,7 +86,7 @@ pub use search::{
     regex_pattern_has_uppercase_literal, replace_all_search_matches, replace_search_match,
 };
 pub use sum_tree::{BlockRangeIter, BlockSumTree, BlockSummary, MeasuredHeightEntry, TreeRootPin};
-pub use table_export::{excel_col_name, table_to_csv, table_to_xlsx};
+pub use table_export::{build_zip_archive, excel_col_name, table_to_csv, table_to_xlsx};
 pub use unicode_picker::{
     UNICODE_PICKER_GRID_COLS, UNICODE_PICKER_MAX_RESULTS, UnicodeCategory, UnicodeEntry,
     UnicodeMatch, format_codepoint_label, parse_hex_codepoint, rank_unicode_entries,

@@ -11,8 +11,7 @@ use super::integrations_ops::{
 };
 use super::substack_ops::{
     SETTINGS_SUBSTACK_ADD_ID, SETTINGS_SUBSTACK_CHECKBOX_ID, SETTINGS_SUBSTACK_CONNECT_ID,
-    SETTINGS_SUBSTACK_DISCONNECT_ID, SUBSTACK_ADD_SUBMIT_ID, SUBSTACK_CONNECT_CANCEL_ID,
-    SUBSTACK_DETECT_BROWSER_ID, SUBSTACK_NAME_INPUT_ID, SUBSTACK_URL_INPUT_ID,
+    SETTINGS_SUBSTACK_DISCONNECT_ID, SETTINGS_SUBSTACK_EXTENSION_ID, SubstackWizardStep,
 };
 use super::{FolioApp, Message};
 use crate::theme::ThemePalette;
@@ -351,31 +350,28 @@ impl FolioApp {
     fn view_settings_substack_row(&self, p: ThemePalette) -> Element<'_, Message> {
         let pubs = &self.substack_ui.config.publications;
         if pubs.is_empty() {
-            if !self.substack_ui.connect_form_open {
-                return row![
-                    column![
-                        text("Substack").size(12.5).color(kit::rgba(p.ink)),
-                        text("Push formatted drafts to Substack using the Folio browser companion.")
-                            .size(11.0)
-                            .color(kit::rgba(p.muted_ink)),
-                    ]
-                    .spacing(3)
-                    .width(Length::Fill),
-                    kit::with_id(
-                        SETTINGS_SUBSTACK_CONNECT_ID,
-                        kit::icon_label_button(
-                            icons::GLOBE_SVG,
-                            "Connect Substack",
-                            Message::Integrations(IntegrationsAction::OpenSubstackConnectForm),
-                            p,
-                        ),
-                    ),
+            return row![
+                column![
+                    text("Substack").size(12.5).color(kit::rgba(p.ink)),
+                    text("Push formatted drafts to Substack using the Folio browser companion.")
+                        .size(11.0)
+                        .color(kit::rgba(p.muted_ink)),
                 ]
-                .spacing(12)
-                .align_y(Alignment::Center)
-                .into();
-            }
-            return self.view_settings_substack_connect_form(p, true);
+                .spacing(3)
+                .width(Length::Fill),
+                kit::with_id(
+                    SETTINGS_SUBSTACK_CONNECT_ID,
+                    kit::icon_label_button(
+                        icons::GLOBE_SVG,
+                        "Connect Substack",
+                        Message::Integrations(IntegrationsAction::OpenSubstackConnectForm),
+                        p,
+                    ),
+                ),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .into();
         }
 
         let pub_count = pubs.len();
@@ -404,10 +400,22 @@ impl FolioApp {
             .spacing(3)
             .width(Length::Fill),
             kit::with_id(
+                SETTINGS_SUBSTACK_EXTENSION_ID,
+                kit::subtle_button(
+                    "Extension",
+                    Message::Integrations(IntegrationsAction::OpenSubstackWizardAt(
+                        SubstackWizardStep::Install,
+                    )),
+                    p,
+                ),
+            ),
+            kit::with_id(
                 SETTINGS_SUBSTACK_ADD_ID,
                 kit::secondary_button(
                     "Add",
-                    Message::Integrations(IntegrationsAction::OpenSubstackConnectForm),
+                    Message::Integrations(IntegrationsAction::OpenSubstackWizardAt(
+                        SubstackWizardStep::Connect,
+                    )),
                     p,
                 ),
             ),
@@ -447,89 +455,6 @@ impl FolioApp {
             col = col.push(item_row);
         }
 
-        if self.substack_ui.connect_form_open {
-            col = col.push(self.view_settings_substack_connect_form(p, false));
-        }
-
         col.into()
-    }
-
-    fn view_settings_substack_connect_form(
-        &self,
-        p: ThemePalette,
-        include_title: bool,
-    ) -> Element<'_, Message> {
-        let in_flight = self.substack_ui.is_detect_in_flight();
-        let url_input = kit::text_field(
-            "name.substack.com or custom domain",
-            &self.substack_ui.url_input,
-            |v| Message::Integrations(IntegrationsAction::SubstackUrlChanged(v)),
-            p,
-        )
-        .id(Id::new(SUBSTACK_URL_INPUT_ID))
-        .on_submit(Message::Integrations(
-            IntegrationsAction::AddSubstackPublication,
-        ));
-        let name_input = kit::text_field(
-            "Publication name (optional)",
-            &self.substack_ui.name_input,
-            |v| Message::Integrations(IntegrationsAction::SubstackNameChanged(v)),
-            p,
-        )
-        .id(Id::new(SUBSTACK_NAME_INPUT_ID))
-        .on_submit(Message::Integrations(
-            IntegrationsAction::AddSubstackPublication,
-        ));
-
-        let mut form = column![].spacing(8);
-        if include_title {
-            form = form.push(text("Substack").size(12.5).color(kit::rgba(p.ink)));
-        }
-        form = form.push(url_input).push(name_input);
-
-        if let Some(ref msg) = self.substack_ui.status_message {
-            let col = if self.substack_ui.status_is_error {
-                p.spell_error
-            } else {
-                p.muted_ink
-            };
-            form = form.push(text(msg).size(11.0).color(kit::rgba(col)));
-        }
-
-        let add_btn = kit::with_id(
-            SUBSTACK_ADD_SUBMIT_ID,
-            kit::primary_button(
-                "Add",
-                Message::Integrations(IntegrationsAction::AddSubstackPublication),
-                p,
-            ),
-        );
-        let detect_btn = kit::with_id(
-            SUBSTACK_DETECT_BROWSER_ID,
-            kit::secondary_button(
-                if in_flight {
-                    "Detecting…"
-                } else {
-                    "Detect via browser"
-                },
-                Message::Integrations(IntegrationsAction::StartSubstackBrowserDetect),
-                p,
-            ),
-        );
-        let cancel_btn = kit::with_id(
-            SUBSTACK_CONNECT_CANCEL_ID,
-            kit::subtle_button(
-                "Cancel",
-                Message::Integrations(IntegrationsAction::CancelSubstackConnectForm),
-                p,
-            ),
-        );
-
-        form.push(
-            row![add_btn, detect_btn, cancel_btn]
-                .spacing(6)
-                .align_y(Alignment::Center),
-        )
-        .into()
     }
 }

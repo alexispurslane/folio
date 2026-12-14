@@ -148,6 +148,11 @@ impl FolioApp {
             } else {
                 empty_slot()
             },
+            if let Some(wiz) = self.overlay.as_substack_wizard() {
+                self.view_substack_wizard_modal(wiz)
+            } else {
+                empty_slot()
+            },
         ];
 
         GlobalShortcutLayer::new(self.shortcut_context(), layers)

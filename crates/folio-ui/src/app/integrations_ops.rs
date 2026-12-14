@@ -97,6 +97,11 @@ pub enum IntegrationsAction {
     DisconnectAtproto,
     SetSubstackPublishingEnabled(bool),
     OpenSubstackConnectForm,
+    OpenSubstackWizardAt(super::substack_ops::SubstackWizardStep),
+    SetSubstackWizardStep(super::substack_ops::SubstackWizardStep),
+    SetSubstackWizardBrowser(super::substack_ops::SubstackBrowserKind),
+    OpenSubstackExtensionFolder,
+    CopySubstackExtensionPath,
     CancelSubstackConnectForm,
     SubstackUrlChanged(String),
     SubstackNameChanged(String),
@@ -777,6 +782,11 @@ impl FolioApp {
             IntegrationsAction::DisconnectAtproto => self.disconnect_atproto(),
             action @ (IntegrationsAction::SetSubstackPublishingEnabled(_)
             | IntegrationsAction::OpenSubstackConnectForm
+            | IntegrationsAction::OpenSubstackWizardAt(_)
+            | IntegrationsAction::SetSubstackWizardStep(_)
+            | IntegrationsAction::SetSubstackWizardBrowser(_)
+            | IntegrationsAction::OpenSubstackExtensionFolder
+            | IntegrationsAction::CopySubstackExtensionPath
             | IntegrationsAction::CancelSubstackConnectForm
             | IntegrationsAction::SubstackUrlChanged(_)
             | IntegrationsAction::SubstackNameChanged(_)

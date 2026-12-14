@@ -1,0 +1,308 @@
+//! Substack browser companion extension bundling, Mozilla XPI signature detection, and persistent
+//! user-data materialization so Chrome `Load unpacked` and Firefox `.xpi` installs survive
+//! AppImage exits and Nix store upgrades.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Subdirectory name under `share/folio/extensions`, `Resources/extensions`, and user data.
+pub const SUBSTACK_EXTENSION_DIR_NAME: &str = "folio-substack-bridge";
+
+/// Filename of the Gecko (Zen Browser / Firefox) `.xpi` package.
+pub const SUBSTACK_EXTENSION_XPI_NAME: &str = "folio-substack-bridge.xpi";
+
+/// Compiled-in extension sources (`~34 KB` total) used as a zero-failure fallback when running
+/// outside a packaged Nix/AppImage/macOS bundle, and for building the unpacked Chrome folder.
+const EMBEDDED_MANIFEST_JSON: &str =
+    include_str!("../../../../extensions/folio-substack-bridge/manifest.json");
+const EMBEDDED_SHARED_ASSETS: &[(&str, &[u8])] = &[
+    (
+        "bridge_core.js",
+        include_bytes!("../../../../extensions/folio-substack-bridge/bridge_core.js"),
+    ),
+    (
+        "background.js",
+        include_bytes!("../../../../extensions/folio-substack-bridge/background.js"),
+    ),
+    (
+        "content.js",
+        include_bytes!("../../../../extensions/folio-substack-bridge/content.js"),
+    ),
+    (
+        "popup.html",
+        include_bytes!("../../../../extensions/folio-substack-bridge/popup.html"),
+    ),
+    (
+        "popup.js",
+        include_bytes!("../../../../extensions/folio-substack-bridge/popup.js"),
+    ),
+    (
+        "icons/icon-48.png",
+        include_bytes!("../../../../extensions/folio-substack-bridge/icons/icon-48.png"),
+    ),
+    (
+        "icons/icon-128.png",
+        include_bytes!("../../../../extensions/folio-substack-bridge/icons/icon-128.png"),
+    ),
+];
+
+/// Materialized local paths for the Folio Substack Bridge browser extension.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaterializedSubstackExtension {
+    pub root_dir: PathBuf,
+    pub xpi_path: PathBuf,
+    pub chrome_dir: PathBuf,
+    pub xpi_signed: bool,
+}
+
+/// Returns portable bundled extension directories relative to an executable path
+/// (`../share/folio/extensions/folio-substack-bridge` for Nix/AppImage,
+/// `../Resources/extensions/folio-substack-bridge` for macOS `.app`, and flat sibling fallback).
+#[must_use]
+pub fn candidate_bundle_dirs_for_exe(exe_path: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(exe_dir) = exe_path.parent() {
+        if let Some(prefix) = exe_dir.parent() {
+            dirs.push(
+                prefix
+                    .join("share")
+                    .join("folio")
+                    .join("extensions")
+                    .join(SUBSTACK_EXTENSION_DIR_NAME),
+            );
+            dirs.push(
+                prefix
+                    .join("Resources")
+                    .join("extensions")
+                    .join(SUBSTACK_EXTENSION_DIR_NAME),
+            );
+        }
+        dirs.push(exe_dir.join("extensions").join(SUBSTACK_EXTENSION_DIR_NAME));
+    }
+    dirs
+}
+
+/// Resolves an on-disk bundled extension directory from `FOLIO_EXTENSIONS_DIR` or executable paths.
+#[must_use]
+pub fn resolve_bundled_extension_dir(
+    env_override: Option<&Path>,
+    exe_path: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(dir) = env_override
+        && let Some(found) = resolve_bundle_in_dir(dir)
+    {
+        return Some(found);
+    }
+    if let Some(exe) = exe_path {
+        for cand in candidate_bundle_dirs_for_exe(exe) {
+            if let Some(found) = resolve_bundle_in_dir(&cand) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_bundle_in_dir(dir: &Path) -> Option<PathBuf> {
+    if looks_like_extension_bundle(dir) {
+        return Some(dir.to_path_buf());
+    }
+    let nested = dir.join(SUBSTACK_EXTENSION_DIR_NAME);
+    looks_like_extension_bundle(&nested).then_some(nested)
+}
+
+fn looks_like_extension_bundle(dir: &Path) -> bool {
+    dir.join(SUBSTACK_EXTENSION_XPI_NAME).is_file()
+        || dir.join("chrome").join("manifest.json").is_file()
+}
+
+/// Returns `true` when `bytes` is a ZIP archive containing a Mozilla AMO signature entry
+/// (`META-INF/mozilla.rsa` or `META-INF/cose.sig`). Never panics on malformed or truncated input.
+#[must_use]
+pub fn is_mozilla_signed_xpi(bytes: &[u8]) -> bool {
+    let Some(eocd) = find_zip_eocd(bytes) else {
+        return false;
+    };
+    let entry_count = usize::from(read_u16_le(bytes, eocd + 10).unwrap_or(0));
+    let cd_size = read_u32_le(bytes, eocd + 12).unwrap_or(0) as usize;
+    let cd_offset = read_u32_le(bytes, eocd + 16).unwrap_or(0) as usize;
+    let Some(cd_end) = cd_offset.checked_add(cd_size) else {
+        return false;
+    };
+    if cd_end > bytes.len() || cd_offset > eocd {
+        return false;
+    }
+
+    let mut pos = cd_offset;
+    for _ in 0..entry_count {
+        if pos.checked_add(46).is_none_or(|end| end > cd_end) {
+            break;
+        }
+        if read_u32_le(bytes, pos) != Some(0x0201_4b50) {
+            break;
+        }
+        let name_len = usize::from(read_u16_le(bytes, pos + 28).unwrap_or(0));
+        let extra_len = usize::from(read_u16_le(bytes, pos + 30).unwrap_or(0));
+        let comment_len = usize::from(read_u16_le(bytes, pos + 32).unwrap_or(0));
+        let name_start = pos + 46;
+        let Some(name_end) = name_start.checked_add(name_len) else {
+            break;
+        };
+        if name_end > cd_end {
+            break;
+        }
+        if let Ok(name) = std::str::from_utf8(&bytes[name_start..name_end])
+            && (name.eq_ignore_ascii_case("META-INF/mozilla.rsa")
+                || name.eq_ignore_ascii_case("META-INF/cose.sig"))
+        {
+            return true;
+        }
+        let Some(next) = name_end
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+        else {
+            break;
+        };
+        pos = next;
+    }
+    false
+}
+
+/// Materializes or updates `folio-substack-bridge.xpi` and the unpacked `chrome/` extension folder
+/// inside `target_root`, preferring an on-disk `bundled_dir` (preserving any AMO-signed `.xpi`)
+/// and falling back to the compiled-in extension sources.
+pub fn materialize_substack_extension(
+    bundled_dir: Option<&Path>,
+    target_root: &Path,
+) -> Result<MaterializedSubstackExtension, String> {
+    let chrome_dir = target_root.join("chrome");
+    fs::create_dir_all(chrome_dir.join("icons"))
+        .map_err(|e| format!("failed to create extension directory {}: {e}", chrome_dir.display()))?;
+
+    let xpi_bytes = match bundled_dir
+        .map(|d| d.join(SUBSTACK_EXTENSION_XPI_NAME))
+        .filter(|p| p.is_file())
+    {
+        Some(bundled_xpi) => fs::read(&bundled_xpi)
+            .map_err(|e| format!("failed to read bundled {}: {e}", bundled_xpi.display()))?,
+        None => build_embedded_gecko_xpi()?,
+    };
+    let xpi_signed = is_mozilla_signed_xpi(&xpi_bytes);
+    let xpi_path = target_root.join(SUBSTACK_EXTENSION_XPI_NAME);
+    write_if_changed(&xpi_path, &xpi_bytes)?;
+
+    let bundled_chrome = bundled_dir
+        .map(|d| d.join("chrome"))
+        .filter(|p| p.join("manifest.json").is_file());
+    if let Some(src_chrome) = bundled_chrome {
+        sync_chrome_from_dir(&src_chrome, &chrome_dir)?;
+    } else {
+        sync_chrome_from_embedded(&chrome_dir)?;
+    }
+
+    Ok(MaterializedSubstackExtension {
+        root_dir: target_root.to_path_buf(),
+        xpi_path,
+        chrome_dir,
+        xpi_signed,
+    })
+}
+
+fn sync_chrome_from_dir(src_chrome: &Path, dest_chrome: &Path) -> Result<(), String> {
+    let manifest = fs::read(src_chrome.join("manifest.json"))
+        .map_err(|e| format!("failed to read bundled chrome manifest: {e}"))?;
+    write_if_changed(&dest_chrome.join("manifest.json"), &manifest)?;
+    for &(rel, fallback) in EMBEDDED_SHARED_ASSETS {
+        let src = src_chrome.join(rel);
+        let bytes = if src.is_file() {
+            fs::read(&src).map_err(|e| format!("failed to read bundled {}: {e}", src.display()))?
+        } else {
+            fallback.to_vec()
+        };
+        write_if_changed(&dest_chrome.join(rel), &bytes)?;
+    }
+    Ok(())
+}
+
+fn sync_chrome_from_embedded(dest_chrome: &Path) -> Result<(), String> {
+    let manifest = build_chrome_manifest(EMBEDDED_MANIFEST_JSON)?;
+    write_if_changed(&dest_chrome.join("manifest.json"), &manifest)?;
+    for &(rel, bytes) in EMBEDDED_SHARED_ASSETS {
+        write_if_changed(&dest_chrome.join(rel), bytes)?;
+    }
+    Ok(())
+}
+
+fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Ok(existing) = fs::read(path)
+        && existing == bytes
+    {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    fs::write(path, bytes).map_err(|e| format!("failed to write {}: {e}", path.display()))
+}
+
+fn build_embedded_gecko_xpi() -> Result<Vec<u8>, String> {
+    let manifest = build_gecko_manifest(EMBEDDED_MANIFEST_JSON)?;
+    let mut entries: Vec<(&str, &[u8])> = Vec::with_capacity(EMBEDDED_SHARED_ASSETS.len() + 1);
+    entries.push(("manifest.json", &manifest));
+    entries.extend_from_slice(EMBEDDED_SHARED_ASSETS);
+    Ok(folio_core::build_zip_archive(&entries))
+}
+
+fn build_gecko_manifest(raw: &str) -> Result<Vec<u8>, String> {
+    let needle = "    \"service_worker\": \"background.js\",\n";
+    if !raw.contains(needle) {
+        return Err("extension manifest missing background.service_worker entry".to_owned());
+    }
+    Ok(raw.replacen(needle, "", 1).into_bytes())
+}
+
+fn build_chrome_manifest(raw: &str) -> Result<Vec<u8>, String> {
+    let gecko_block = "  \"browser_specific_settings\": {\n    \"gecko\": {\n      \"id\": \"folio-substack-bridge@alexispurslane.github.io\",\n      \"strict_min_version\": \"121.0\"\n    }\n  },\n";
+    let scripts_block = ",\n    \"scripts\": [\n      \"bridge_core.js\",\n      \"background.js\"\n    ]";
+    if !raw.contains(gecko_block) {
+        return Err("extension manifest missing browser_specific_settings block".to_owned());
+    }
+    if !raw.contains(scripts_block) {
+        return Err("extension manifest missing background.scripts block".to_owned());
+    }
+    Ok(raw
+        .replacen(gecko_block, "", 1)
+        .replacen(scripts_block, "", 1)
+        .into_bytes())
+}
+
+fn find_zip_eocd(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 22 {
+        return None;
+    }
+    let min_pos = bytes.len().saturating_sub(22 + u16::MAX as usize);
+    let mut pos = bytes.len() - 22;
+    loop {
+        if read_u32_le(bytes, pos) == Some(0x0605_4b50) {
+            let comment_len = usize::from(read_u16_le(bytes, pos + 20).unwrap_or(0));
+            if pos + 22 + comment_len == bytes.len() {
+                return Some(pos);
+            }
+        }
+        if pos == min_pos {
+            return None;
+        }
+        pos -= 1;
+    }
+}
+
+fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
+    let slice: [u8; 2] = bytes.get(off..off + 2)?.try_into().ok()?;
+    Some(u16::from_le_bytes(slice))
+}
+
+fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
+    let slice: [u8; 4] = bytes.get(off..off + 4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(slice))
+}

@@ -2,18 +2,19 @@
 //! and one-shot loopback bridge publishing for `FolioApp`.
 
 use super::integrations_ops::{
-    IntegrationsAction, PublishFinishedPayload, run_unified_publish_job,
+    IntegrationsAction, PublishFinishedPayload, is_isolated_settings_path, run_unified_publish_job,
 };
-use super::widgets::open_url_in_browser;
-use super::{FolioApp, Message};
+use super::widgets::{open_path_in_file_manager, open_url_in_browser};
+use super::{ActiveOverlay, FolioApp, Message};
 use folio_core::{DisplayProjection, RunStyle, StyledRun, SubstackDraftLink};
 use folio_integrations::atproto::PublicationPublishResult;
 use folio_integrations::publish::{CommonBlock, CommonPublishDoc, FacetKind, FacetedText};
 use folio_integrations::substack::{
-    DiscoveredSubstackPublication, InlineMathFallback, RasterizedBlockImage, SubstackAccountConfig,
+    DiscoveredSubstackPublication, InlineMathFallback, MaterializedSubstackExtension,
+    RasterizedBlockImage, SUBSTACK_EXTENSION_DIR_NAME, SubstackAccountConfig,
     SubstackBridgeServer, SubstackBuildArgs, SubstackPublishOutcome, SubstackPublication,
-    build_substack_draft_payload, convert_inline_math_for_substack,
-    substack_blocks_requiring_rasterization,
+    build_substack_draft_payload, convert_inline_math_for_substack, materialize_substack_extension,
+    resolve_bundled_extension_dir, substack_blocks_requiring_rasterization,
 };
 use folio_typo::FontLibrary;
 use folio_typo::block_raster::{
@@ -26,12 +27,25 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-/// Stable semantic widget IDs for the Substack row in `Settings > Integrations` and the
-/// pre-publish fallback notice inside the unified `Publish` modal.
+/// Stable semantic widget IDs for the Substack row in `Settings > Integrations`, the 3-step
+/// Substack onboarding modal wizard, and the pre-publish fallback notice inside `Publish`.
 pub const SETTINGS_SUBSTACK_CONNECT_ID: &str = "settings-substack-connect";
 pub const SETTINGS_SUBSTACK_CHECKBOX_ID: &str = "settings-substack-checkbox";
 pub const SETTINGS_SUBSTACK_ADD_ID: &str = "settings-substack-add";
+pub const SETTINGS_SUBSTACK_EXTENSION_ID: &str = "settings-substack-extension";
 pub const SETTINGS_SUBSTACK_DISCONNECT_ID: &str = "settings-substack-disconnect";
+pub const SUBSTACK_WIZARD_DIALOG_ID: &str = "substack-wizard-dialog";
+pub const SUBSTACK_WIZARD_CLOSE_ID: &str = "substack-wizard-close";
+pub const SUBSTACK_WIZARD_STEP_OVERVIEW_ID: &str = "substack-wizard-step-overview";
+pub const SUBSTACK_WIZARD_STEP_INSTALL_ID: &str = "substack-wizard-step-install";
+pub const SUBSTACK_WIZARD_STEP_CONNECT_ID: &str = "substack-wizard-step-connect";
+pub const SUBSTACK_WIZARD_NEXT_ID: &str = "substack-wizard-next";
+pub const SUBSTACK_WIZARD_BACK_ID: &str = "substack-wizard-back";
+pub const SUBSTACK_WIZARD_SKIP_ID: &str = "substack-wizard-skip";
+pub const SUBSTACK_WIZARD_BROWSER_GECKO_ID: &str = "substack-wizard-browser-gecko";
+pub const SUBSTACK_WIZARD_BROWSER_CHROME_ID: &str = "substack-wizard-browser-chrome";
+pub const SUBSTACK_WIZARD_OPEN_FOLDER_ID: &str = "substack-wizard-open-folder";
+pub const SUBSTACK_WIZARD_COPY_PATH_ID: &str = "substack-wizard-copy-path";
 pub const SUBSTACK_URL_INPUT_ID: &str = "substack-url-input";
 pub const SUBSTACK_NAME_INPUT_ID: &str = "substack-name-input";
 pub const SUBSTACK_ADD_SUBMIT_ID: &str = "substack-add-submit";
@@ -39,15 +53,42 @@ pub const SUBSTACK_DETECT_BROWSER_ID: &str = "substack-detect-browser";
 pub const SUBSTACK_CONNECT_CANCEL_ID: &str = "substack-connect-cancel";
 pub const PUBLISH_SUBSTACK_NOTICE_ID: &str = "publish-substack-notice";
 
+/// Active step inside the guided 3-step Substack onboarding modal wizard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SubstackWizardStep {
+    #[default]
+    Overview,
+    Install,
+    Connect,
+}
+
+/// Target browser family selected on Step 2 (`Install extension`) of the Substack wizard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SubstackBrowserKind {
+    #[default]
+    Gecko,
+    Chromium,
+}
+
 const SUBSTACK_BRIDGE_TIMEOUT: Duration = Duration::from_secs(120);
 const SUBSTACK_DETECT_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Ephemeral state owned by `ActiveOverlay::SubstackWizard` while the guided modal is open.
+#[derive(Debug, Clone)]
+pub(crate) struct SubstackWizardState {
+    pub(crate) step: SubstackWizardStep,
+    pub(crate) browser: SubstackBrowserKind,
+    pub(crate) return_to_settings: bool,
+    pub(crate) extension: Option<MaterializedSubstackExtension>,
+    pub(crate) extension_error: Option<String>,
+    pub(crate) action_feedback: Option<String>,
+}
 
 /// Owned Substack publication config and ephemeral setup/detection state on `FolioApp`.
 #[derive(Default)]
 pub struct SubstackUiState {
     pub(super) config_path: Option<PathBuf>,
     pub(super) config: SubstackAccountConfig,
-    pub(super) connect_form_open: bool,
     pub(super) url_input: String,
     pub(super) name_input: String,
     pub(super) status_message: Option<String>,
@@ -78,8 +119,7 @@ impl SubstackUiState {
         self.detect_completed_seq = self.detect_seq;
     }
 
-    pub(super) fn reset_connect_form(&mut self) {
-        self.connect_form_open = false;
+    pub(super) fn reset_connect_inputs(&mut self) {
         self.url_input.clear();
         self.name_input.clear();
         self.status_message = None;
@@ -354,6 +394,120 @@ impl FolioApp {
         self.substack_ui.config_path.as_deref()
     }
 
+    /// Returns `true` when the guided Substack onboarding modal wizard is open.
+    #[must_use]
+    pub fn is_substack_wizard_open(&self) -> bool {
+        self.overlay.is_substack_wizard()
+    }
+
+    /// Returns the current step of the Substack onboarding wizard when open.
+    #[must_use]
+    pub fn substack_wizard_step(&self) -> Option<SubstackWizardStep> {
+        self.overlay.as_substack_wizard().map(|w| w.step)
+    }
+
+    /// Resolves the persistent user-data directory where Folio materializes the Substack browser
+    /// extension files (`<settings_dir>/extensions/folio-substack-bridge` in isolated tests, or
+    /// `$XDG_DATA_HOME/folio/extensions/folio-substack-bridge` in desktop sessions).
+    #[must_use]
+    pub fn resolve_substack_extension_dir(&self) -> PathBuf {
+        if is_isolated_settings_path(self.settings_path.as_deref())
+            && let Some(parent) = self.settings_path.as_deref().and_then(Path::parent)
+        {
+            return parent
+                .join("extensions")
+                .join(SUBSTACK_EXTENSION_DIR_NAME);
+        }
+        dirs::data_local_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("folio")
+            .join("extensions")
+            .join(SUBSTACK_EXTENSION_DIR_NAME)
+    }
+
+    fn materialize_substack_extension_now(&self) -> Result<MaterializedSubstackExtension, String> {
+        let env_dir = std::env::var_os("FOLIO_EXTENSIONS_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let exe_path = std::env::current_exe().ok();
+        let bundled = resolve_bundled_extension_dir(env_dir.as_deref(), exe_path.as_deref());
+        let target = self.resolve_substack_extension_dir();
+        materialize_substack_extension(bundled.as_deref(), &target)
+    }
+
+    fn ensure_wizard_extension_materialized(&mut self) -> Option<MaterializedSubstackExtension> {
+        if let Some(ext) = self
+            .overlay
+            .as_substack_wizard()
+            .and_then(|w| w.extension.clone())
+        {
+            return Some(ext);
+        }
+        match self.materialize_substack_extension_now() {
+            Ok(mat) => {
+                if let Some(wiz) = self.overlay.as_substack_wizard_mut() {
+                    wiz.extension = Some(mat.clone());
+                    wiz.extension_error = None;
+                }
+                Some(mat)
+            }
+            Err(err) => {
+                if let Some(wiz) = self.overlay.as_substack_wizard_mut() {
+                    wiz.extension_error = Some(err);
+                }
+                None
+            }
+        }
+    }
+
+    fn open_substack_wizard(&mut self, step: SubstackWizardStep) -> Task<Message> {
+        let return_to_settings = self.overlay.is_settings()
+            || self
+                .overlay
+                .as_substack_wizard()
+                .is_some_and(|w| w.return_to_settings);
+        self.substack_ui.status_message = None;
+        self.substack_ui.status_is_error = false;
+        self.open_overlay(ActiveOverlay::SubstackWizard(Box::new(SubstackWizardState {
+            step,
+            browser: SubstackBrowserKind::Gecko,
+            return_to_settings,
+            extension: None,
+            extension_error: None,
+            action_feedback: None,
+        })));
+        self.apply_substack_wizard_step(step)
+    }
+
+    fn apply_substack_wizard_step(&mut self, step: SubstackWizardStep) -> Task<Message> {
+        if let Some(wiz) = self.overlay.as_substack_wizard_mut() {
+            wiz.step = step;
+            wiz.action_feedback = None;
+        }
+        match step {
+            SubstackWizardStep::Overview => Task::none(),
+            SubstackWizardStep::Install => {
+                let _ = self.ensure_wizard_extension_materialized();
+                Task::none()
+            }
+            SubstackWizardStep::Connect => self.focus_chrome_input(SUBSTACK_URL_INPUT_ID),
+        }
+    }
+
+    fn close_substack_wizard_overlay(&mut self) -> Task<Message> {
+        let return_to_settings = self
+            .overlay
+            .take_substack_wizard()
+            .is_some_and(|w| w.return_to_settings);
+        if return_to_settings {
+            self.chrome.settings_tab = super::SettingsTab::Integrations;
+            self.open_overlay(ActiveOverlay::Settings);
+            Task::none()
+        } else {
+            self.focus_editor()
+        }
+    }
+
     pub(super) fn save_substack_config(&self) {
         let Some(path) = self.substack_ui.config_path.as_deref() else {
             return;
@@ -367,7 +521,7 @@ impl FolioApp {
 
     /// Deterministically installs a Substack configuration in headless tests.
     pub fn set_substack_config_for_tests(&mut self, config: SubstackAccountConfig) {
-        self.substack_ui.reset_connect_form();
+        self.substack_ui.reset_connect_inputs();
         self.substack_ui.config = config;
         if self.substack_ui.config.publications.is_empty() {
             self.overlay.close_publish();
@@ -433,15 +587,31 @@ impl FolioApp {
                 Task::none()
             }
             IntegrationsAction::OpenSubstackConnectForm => {
-                self.substack_ui.connect_form_open = true;
-                self.substack_ui.status_message = None;
-                self.substack_ui.status_is_error = false;
-                self.focus_chrome_input(SUBSTACK_URL_INPUT_ID)
+                self.open_substack_wizard(SubstackWizardStep::Overview)
             }
+            IntegrationsAction::OpenSubstackWizardAt(step) => self.open_substack_wizard(step),
+            IntegrationsAction::SetSubstackWizardStep(step) => {
+                if self.overlay.is_substack_wizard() {
+                    self.apply_substack_wizard_step(step)
+                } else {
+                    Task::none()
+                }
+            }
+            IntegrationsAction::SetSubstackWizardBrowser(browser) => {
+                if let Some(wiz) = self.overlay.as_substack_wizard_mut() {
+                    wiz.browser = browser;
+                    wiz.action_feedback = None;
+                }
+                Task::none()
+            }
+            IntegrationsAction::OpenSubstackExtensionFolder => {
+                self.open_substack_extension_folder()
+            }
+            IntegrationsAction::CopySubstackExtensionPath => self.copy_substack_extension_path(),
             IntegrationsAction::CancelSubstackConnectForm => {
                 self.substack_ui.cancel_detect();
-                self.substack_ui.reset_connect_form();
-                Task::none()
+                self.substack_ui.reset_connect_inputs();
+                self.close_substack_wizard_overlay()
             }
             IntegrationsAction::SubstackUrlChanged(v) => {
                 self.substack_ui.url_input = v;
@@ -464,6 +634,47 @@ impl FolioApp {
         }
     }
 
+    fn open_substack_extension_folder(&mut self) -> Task<Message> {
+        let Some(mat) = self.ensure_wizard_extension_materialized() else {
+            return Task::none();
+        };
+        let browser = self
+            .overlay
+            .as_substack_wizard()
+            .map(|w| w.browser)
+            .unwrap_or_default();
+        let target_dir = match browser {
+            SubstackBrowserKind::Gecko => mat.root_dir,
+            SubstackBrowserKind::Chromium => mat.chrome_dir,
+        };
+        if !is_isolated_settings_path(self.settings_path.as_deref()) {
+            open_path_in_file_manager(&target_dir);
+        }
+        if let Some(wiz) = self.overlay.as_substack_wizard_mut() {
+            wiz.action_feedback = Some("Opened extension folder".into());
+        }
+        Task::none()
+    }
+
+    fn copy_substack_extension_path(&mut self) -> Task<Message> {
+        let Some(mat) = self.ensure_wizard_extension_materialized() else {
+            return Task::none();
+        };
+        let browser = self
+            .overlay
+            .as_substack_wizard()
+            .map(|w| w.browser)
+            .unwrap_or_default();
+        let path_str = match browser {
+            SubstackBrowserKind::Gecko => mat.xpi_path.display().to_string(),
+            SubstackBrowserKind::Chromium => mat.chrome_dir.display().to_string(),
+        };
+        if let Some(wiz) = self.overlay.as_substack_wizard_mut() {
+            wiz.action_feedback = Some("Copied path to clipboard".into());
+        }
+        iced::clipboard::write(path_str)
+    }
+
     fn add_substack_publication(&mut self) -> Task<Message> {
         let name_opt = Some(self.substack_ui.name_input.as_str());
         match SubstackPublication::from_url(&self.substack_ui.url_input, name_opt) {
@@ -471,9 +682,9 @@ impl FolioApp {
                 let name = pub_rec.name.clone();
                 self.substack_ui.config.upsert_publication(pub_rec);
                 self.save_substack_config();
-                self.substack_ui.reset_connect_form();
+                self.substack_ui.reset_connect_inputs();
                 self.status_toast = format!("Added Substack publication {name}");
-                Task::none()
+                self.close_substack_wizard_overlay()
             }
             Err(err) => {
                 let raw = err.to_string();
@@ -504,7 +715,7 @@ impl FolioApp {
         self.substack_ui.cancel_detect();
         self.publish_runtime.cancel_active();
         self.substack_ui.config.publications.clear();
-        self.substack_ui.reset_connect_form();
+        self.substack_ui.reset_connect_inputs();
         self.overlay.close_publish();
         self.save_substack_config();
         self.status_toast = "Disconnected Substack".into();
@@ -563,7 +774,7 @@ impl FolioApp {
                     self.substack_ui.status_is_error = true;
                 } else {
                     self.save_substack_config();
-                    self.substack_ui.reset_connect_form();
+                    self.substack_ui.reset_connect_inputs();
                     self.status_toast = format!(
                         "Connected {added} Substack {}",
                         if added == 1 {
@@ -572,6 +783,7 @@ impl FolioApp {
                             "publications"
                         }
                     );
+                    return self.close_substack_wizard_overlay();
                 }
             }
             Err(err) => {

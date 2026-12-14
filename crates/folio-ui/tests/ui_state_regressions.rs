@@ -5033,11 +5033,18 @@ mod mock_pds_e2e {
         fs::write(&essay_path, "# Lifecycle\n\nBody text.\n").expect("write essay");
         let mut app = boot_test_app(settings_path, vec![essay_path]);
 
-        // 1. Add two Substack publications and verify indexed Remove widget IDs work in Settings
+        // 1. Open Substack onboarding wizard, advance to Connect, verify validation error + cancel reset
         let _ = app.update(Message::OpenSettingsTab(
             folio_ui::app::SettingsTab::Integrations,
         ));
         let _ = app.update(Message::Integrations(IntegrationsAction::OpenSubstackConnectForm));
+        assert_eq!(
+            app.substack_wizard_step(),
+            Some(folio_ui::app::SubstackWizardStep::Overview)
+        );
+        let _ = app.update(Message::Integrations(
+            IntegrationsAction::SetSubstackWizardStep(folio_ui::app::SubstackWizardStep::Connect),
+        ));
         let _ = app.update(Message::Integrations(IntegrationsAction::SubstackUrlChanged(
             "bad url with spaces".into(),
         )));
@@ -5057,9 +5064,12 @@ mod mock_pds_e2e {
                 "invalid Substack URL must display exact clean validation message without protocol prefix"
             );
         }
-        // Error stays visible until CancelSubstackConnectForm resets inputs and error state
+        // Error stays visible until CancelSubstackConnectForm resets inputs and returns to Settings
         let _ = app.update(Message::Integrations(IntegrationsAction::CancelSubstackConnectForm));
-        let _ = app.update(Message::Integrations(IntegrationsAction::OpenSubstackConnectForm));
+        assert!(!app.is_substack_wizard_open());
+        let _ = app.update(Message::Integrations(
+            IntegrationsAction::OpenSubstackWizardAt(folio_ui::app::SubstackWizardStep::Connect),
+        ));
         {
             let mut sim = Simulator::with_size(
                 iced::Settings::default(),
@@ -5080,6 +5090,12 @@ mod mock_pds_e2e {
                 "CancelSubstackConnectForm must clear previous error banner"
             );
         }
+        // Global Escape closes the Substack wizard cleanly.
+        let _ = app.update(Message::DismissOverlay);
+        assert!(!app.is_substack_wizard_open());
+        let _ = app.update(Message::OpenSettingsTab(
+            folio_ui::app::SettingsTab::Integrations,
+        ));
 
         let p1 = SubstackPublication::from_url("first.substack.com", Some("First")).expect("p1");
         let p2 = SubstackPublication::from_url("second.substack.com", Some("Second")).expect("p2");

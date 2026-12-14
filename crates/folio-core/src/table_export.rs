@@ -197,7 +197,8 @@ struct ZipEntryMeta<'a> {
     local_offset: u32,
 }
 
-fn build_zip_archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
+/// Encodes `(path, plain_bytes)` pairs into a deterministic DEFLATE-compressed ZIP archive.
+pub fn build_zip_archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut metas = Vec::with_capacity(entries.len());
 

@@ -780,6 +780,13 @@ pub(super) fn open_url_in_browser(url: &str) {
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
+pub(super) fn open_path_in_file_manager(path: &Path) {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(path).spawn();
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+}
+
 pub(super) fn is_imported_screenplay_path(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())

@@ -38,6 +38,7 @@ pub(crate) enum ActiveOverlay {
         url: String,
     },
     Publish(Box<integrations_ops::PublishDialogState>),
+    SubstackWizard(Box<super::substack_ops::SubstackWizardState>),
 }
 
 impl ActiveOverlay {
@@ -101,6 +102,39 @@ impl ActiveOverlay {
     pub(super) fn close_publish(&mut self) {
         if self.is_publish() {
             *self = Self::None;
+        }
+    }
+
+    pub(super) fn is_substack_wizard(&self) -> bool {
+        matches!(self, Self::SubstackWizard(_))
+    }
+
+    pub(super) fn as_substack_wizard(&self) -> Option<&super::substack_ops::SubstackWizardState> {
+        match self {
+            Self::SubstackWizard(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(super) fn as_substack_wizard_mut(
+        &mut self,
+    ) -> Option<&mut super::substack_ops::SubstackWizardState> {
+        match self {
+            Self::SubstackWizard(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(super) fn take_substack_wizard(
+        &mut self,
+    ) -> Option<Box<super::substack_ops::SubstackWizardState>> {
+        if self.is_substack_wizard() {
+            match std::mem::take(self) {
+                Self::SubstackWizard(s) => Some(s),
+                _ => None,
+            }
+        } else {
+            None
         }
     }
 
@@ -200,6 +234,7 @@ impl ActiveOverlay {
                 | Self::ConfirmConvertToMetadata(_)
                 | Self::UnsavedChangesConfirm(_)
                 | Self::Publish(_)
+                | Self::SubstackWizard(_)
         )
     }
 
@@ -670,6 +705,10 @@ impl FolioApp {
     /// Installs `next` as the sole active overlay, replacing any prior overlay and clearing
     /// transient hover targets and in-flight drags.
     pub(super) fn open_overlay(&mut self, next: ActiveOverlay) {
+        if self.overlay.is_substack_wizard() && !next.is_substack_wizard() {
+            self.substack_ui.cancel_detect();
+            self.substack_ui.reset_connect_inputs();
+        }
         self.overlay = next;
         self.drag = ActiveDrag::None;
         self.hover.drop = None;
@@ -688,6 +727,10 @@ impl FolioApp {
     /// Single-owner overlay transition enforcing modal mutual exclusion: closes any active
     /// window modal or pane popup, cancels any active block drag, and clears hover targets.
     pub(super) fn dismiss_all_modals_and_popups(&mut self) {
+        if self.overlay.is_substack_wizard() {
+            self.substack_ui.cancel_detect();
+            self.substack_ui.reset_connect_inputs();
+        }
         self.overlay = ActiveOverlay::None;
         self.drag.clear_block();
         self.clear_hover_targets();
@@ -704,6 +747,11 @@ impl FolioApp {
             ActiveOverlay::None | ActiveOverlay::Autocomplete(_) => Task::none(),
             ActiveOverlay::BlockMenu(_) => {
                 self.clear_active_block_selection();
+                self.focus_editor()
+            }
+            ActiveOverlay::SubstackWizard(_) => {
+                self.substack_ui.cancel_detect();
+                self.substack_ui.reset_connect_inputs();
                 self.focus_editor()
             }
             ActiveOverlay::Settings

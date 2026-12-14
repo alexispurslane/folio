@@ -10,8 +10,9 @@ use folio_integrations::substack::{
     DiscoveredSubstackPublication, InlineMathFallback, RasterizedBlockImage,
     SUBSTACK_LATEX_MAX_CHARS, SubstackAccountConfig, SubstackBridgeServer, SubstackBuildArgs,
     SubstackConversionNotice, SubstackPublication, analyze_substack_conversions,
-    build_substack_draft_payload, convert_inline_math_for_substack, is_substack_subdomain_host,
-    normalize_substack_publication_url, parse_substack_target_id,
+    build_substack_draft_payload, candidate_bundle_dirs_for_exe, convert_inline_math_for_substack,
+    is_mozilla_signed_xpi, is_substack_subdomain_host, materialize_substack_extension,
+    normalize_substack_publication_url, parse_substack_target_id, resolve_bundled_extension_dir,
     substack_blocks_requiring_rasterization, substack_target_id,
 };
 use proptest::prelude::*;
@@ -1406,4 +1407,199 @@ proptest! {
             .collect();
         prop_assert_eq!(referenced_placeholders, payload_placeholders);
     }
+
+    #[test]
+    fn pbt_is_mozilla_signed_xpi_never_panics_on_arbitrary_bytes(
+        raw in prop::collection::vec(any::<u8>(), 0..512),
+    ) {
+        let _ = is_mozilla_signed_xpi(&raw);
+    }
+
+    #[test]
+    fn pbt_is_mozilla_signed_xpi_detects_exact_signature_entries(
+        include_rsa in any::<bool>(),
+        include_cose in any::<bool>(),
+        extra_names in prop::collection::vec("[a-z0-9_/-]{1,20}\\.(js|json|txt)", 0..4),
+    ) {
+        let mut entries: Vec<(String, Vec<u8>)> = vec![
+            ("manifest.json".to_owned(), b"{}".to_vec()),
+        ];
+        for (idx, name) in extra_names.into_iter().enumerate() {
+            entries.push((format!("extra_{idx}_{name}"), b"ok".to_vec()));
+        }
+        if include_rsa {
+            entries.push(("META-INF/mozilla.rsa".to_owned(), b"pkcs7".to_vec()));
+        }
+        if include_cose {
+            entries.push(("META-INF/cose.sig".to_owned(), b"cose".to_vec()));
+        }
+        let zip = make_test_stored_zip(&entries);
+        prop_assert_eq!(is_mozilla_signed_xpi(&zip), include_rsa || include_cose);
+    }
+}
+
+fn make_test_stored_zip(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central: Vec<(&[u8], u32, u32)> = Vec::new();
+    for (name_str, data) in entries {
+        let name = name_str.as_bytes();
+        let size = data.len() as u32;
+        let offset = out.len() as u32;
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name);
+        out.extend_from_slice(data);
+        central.push((name, size, offset));
+    }
+    let cd_offset = out.len() as u32;
+    for (name, size, offset) in &central {
+        out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&offset.to_le_bytes());
+        out.extend_from_slice(name);
+    }
+    let cd_size = (out.len() as u32) - cd_offset;
+    let count = central.len() as u16;
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[test]
+fn given_exe_paths_when_resolving_bundled_extension_dirs_then_covers_nix_appimage_macos_and_flat() {
+    use std::path::{Path, PathBuf};
+
+    let mac_dirs =
+        candidate_bundle_dirs_for_exe(Path::new("/Applications/Folio.app/Contents/MacOS/folio"));
+    assert_eq!(
+        mac_dirs,
+        vec![
+            PathBuf::from(
+                "/Applications/Folio.app/Contents/share/folio/extensions/folio-substack-bridge"
+            ),
+            PathBuf::from(
+                "/Applications/Folio.app/Contents/Resources/extensions/folio-substack-bridge"
+            ),
+            PathBuf::from("/Applications/Folio.app/Contents/MacOS/extensions/folio-substack-bridge"),
+        ]
+    );
+
+    let tmp = TempDir::new().expect("tempdir");
+    let nested = tmp.path().join("folio-substack-bridge");
+    std::fs::create_dir_all(&nested).expect("mkdir");
+    std::fs::write(nested.join("folio-substack-bridge.xpi"), b"zip").expect("write xpi");
+    assert_eq!(
+        resolve_bundled_extension_dir(Some(tmp.path()), None),
+        Some(nested.clone())
+    );
+    assert_eq!(
+        resolve_bundled_extension_dir(Some(&nested), None),
+        Some(nested)
+    );
+}
+
+#[test]
+fn given_embedded_and_signed_bundles_when_materializing_substack_extension_then_syncs_xpi_and_chrome_unpacked_idempotently()
+{
+    let tmp = TempDir::new().expect("tempdir");
+    let target = tmp.path().join("user-data").join("folio-substack-bridge");
+
+    // 1. Embedded fallback (no external bundle directory): writes valid unsigned Gecko .xpi and
+    // Chrome-clean unpacked folder.
+    let mat = materialize_substack_extension(None, &target).expect("materialize embedded");
+    assert_eq!(mat.root_dir, target);
+    assert!(mat.xpi_path.is_file());
+    assert!(!mat.xpi_signed, "embedded dev fallback must report xpi_signed=false");
+    let xpi_bytes = std::fs::read(&mat.xpi_path).expect("read xpi");
+    assert!(xpi_bytes.starts_with(b"PK\x03\x04"), "xpi must be valid ZIP");
+    for entry_name in [
+        "manifest.json",
+        "bridge_core.js",
+        "background.js",
+        "content.js",
+        "popup.html",
+        "popup.js",
+        "icons/icon-48.png",
+        "icons/icon-128.png",
+    ] {
+        assert!(
+            xpi_bytes
+                .windows(entry_name.len())
+                .any(|w| w == entry_name.as_bytes()),
+            "gecko xpi archive must contain ZIP entry {entry_name}"
+        );
+    }
+
+    let chrome_manifest =
+        std::fs::read_to_string(mat.chrome_dir.join("manifest.json")).expect("chrome manifest");
+    let parsed: Value = serde_json::from_str(&chrome_manifest).expect("valid chrome JSON");
+    assert_eq!(parsed["manifest_version"], 3);
+    assert!(parsed.get("browser_specific_settings").is_none());
+    assert_eq!(parsed["background"]["service_worker"], "background.js");
+    assert!(parsed["background"].get("scripts").is_none());
+    for rel in [
+        "bridge_core.js",
+        "background.js",
+        "content.js",
+        "popup.html",
+        "popup.js",
+        "icons/icon-48.png",
+        "icons/icon-128.png",
+    ] {
+        assert!(
+            mat.chrome_dir.join(rel).is_file(),
+            "missing chrome extension asset {rel}"
+        );
+    }
+
+    // Idempotent second call succeeds with identical bytes.
+    let mat2 = materialize_substack_extension(None, &target).expect("materialize idempotent");
+    assert_eq!(mat2, mat);
+    assert_eq!(std::fs::read(&mat2.xpi_path).expect("re-read"), xpi_bytes);
+
+    // 2. External bundle containing an AMO-signed .xpi preserves the signed archive verbatim and
+    // reports xpi_signed = true.
+    let bundle_dir = tmp.path().join("bundled");
+    std::fs::create_dir_all(&bundle_dir).expect("mkdir bundle");
+    let signed_xpi = make_test_stored_zip(&[
+        ("manifest.json".to_owned(), b"{\"manifest_version\":3}".to_vec()),
+        ("META-INF/mozilla.rsa".to_owned(), b"amo-sig".to_vec()),
+    ]);
+    std::fs::write(bundle_dir.join("folio-substack-bridge.xpi"), &signed_xpi).expect("write signed");
+    let mat_signed =
+        materialize_substack_extension(Some(&bundle_dir), &target).expect("materialize signed");
+    assert!(mat_signed.xpi_signed, "bundled signed .xpi must report xpi_signed=true");
+    assert_eq!(
+        std::fs::read(&mat_signed.xpi_path).expect("read synced signed xpi"),
+        signed_xpi
+    );
 }

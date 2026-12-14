@@ -41,9 +41,14 @@ use folio_ui::app::{
     SETTINGS_FIREFOX_SIGNIN_ID, SETTINGS_FIREFOX_SYNC_CHECKBOX_ID,
     SETTINGS_LOCAL_FIREFOX_CHECKBOX_ID, SETTINGS_NAV_INTEGRATIONS_ID, SETTINGS_SUBSTACK_ADD_ID,
     SETTINGS_SUBSTACK_CHECKBOX_ID, SETTINGS_SUBSTACK_CONNECT_ID, SETTINGS_SUBSTACK_DISCONNECT_ID,
-    STATUS_AUTOSAVE_INDICATOR_ID, STATUS_SESSION_TIMER_TRIGGER_ID, SUBSTACK_ADD_SUBMIT_ID,
-    SUBSTACK_CONNECT_CANCEL_ID, SUBSTACK_DETECT_BROWSER_ID, SUBSTACK_NAME_INPUT_ID,
-    SUBSTACK_URL_INPUT_ID, SettingsTab, TITLEBAR_PUBLISH_ID, UNSAVED_CHANGES_DIALOG_ID,
+    SETTINGS_SUBSTACK_EXTENSION_ID, STATUS_AUTOSAVE_INDICATOR_ID, STATUS_SESSION_TIMER_TRIGGER_ID,
+    SUBSTACK_ADD_SUBMIT_ID, SUBSTACK_CONNECT_CANCEL_ID, SUBSTACK_DETECT_BROWSER_ID,
+    SUBSTACK_NAME_INPUT_ID, SUBSTACK_URL_INPUT_ID, SUBSTACK_WIZARD_BACK_ID,
+    SUBSTACK_WIZARD_BROWSER_CHROME_ID, SUBSTACK_WIZARD_BROWSER_GECKO_ID, SUBSTACK_WIZARD_CLOSE_ID,
+    SUBSTACK_WIZARD_COPY_PATH_ID, SUBSTACK_WIZARD_DIALOG_ID, SUBSTACK_WIZARD_NEXT_ID,
+    SUBSTACK_WIZARD_OPEN_FOLDER_ID, SUBSTACK_WIZARD_SKIP_ID, SUBSTACK_WIZARD_STEP_CONNECT_ID,
+    SUBSTACK_WIZARD_STEP_INSTALL_ID, SUBSTACK_WIZARD_STEP_OVERVIEW_ID, SettingsTab,
+    SubstackWizardStep, TITLEBAR_PUBLISH_ID, UNSAVED_CHANGES_DIALOG_ID,
     UNSAVED_DIALOG_CANCEL_ID, UNSAVED_DIALOG_DISCARD_ID, UNSAVED_DIALOG_SAVE_ID,
     tab_autosaved_dot_id, tab_dirty_dot_id,
 };
@@ -3520,10 +3525,65 @@ fn run_integrations_settings_view_interaction(app: &mut FolioApp, step: usize, m
 fn exercise_substack_settings_row_via_ui(app: &mut FolioApp, step: usize) {
     if !app.substack_config().publications.is_empty() {
         click_id_through_view(app, SETTINGS_SUBSTACK_DISCONNECT_ID)
-            .expect("disconnect Substack before inline connect check");
+            .expect("disconnect Substack before wizard check");
     }
+    // Clicking Connect Substack opens the guided 3-step modal wizard on Step 1 (Overview).
     click_id_through_view(app, SETTINGS_SUBSTACK_CONNECT_ID)
-        .expect("open inline Substack connect form");
+        .expect("open Substack onboarding wizard");
+    assert_eq!(app.substack_wizard_step(), Some(SubstackWizardStep::Overview));
+    {
+        let mut sim = build_sim(app);
+        for id in [
+            SUBSTACK_WIZARD_DIALOG_ID,
+            SUBSTACK_WIZARD_CLOSE_ID,
+            SUBSTACK_WIZARD_STEP_OVERVIEW_ID,
+            SUBSTACK_WIZARD_STEP_INSTALL_ID,
+            SUBSTACK_WIZARD_STEP_CONNECT_ID,
+            SUBSTACK_WIZARD_NEXT_ID,
+            SUBSTACK_WIZARD_SKIP_ID,
+            SUBSTACK_CONNECT_CANCEL_ID,
+        ] {
+            assert!(
+                sim.find(iced_test::selector::id(id)).is_ok(),
+                "step {step}: Substack wizard Overview missing widget {id}"
+            );
+        }
+    }
+    // Step 1 -> Step 2 (Install): materializes extension files into isolated directory.
+    click_id_through_view(app, SUBSTACK_WIZARD_NEXT_ID).expect("advance to Install step");
+    assert_eq!(app.substack_wizard_step(), Some(SubstackWizardStep::Install));
+    let ext_dir = app.resolve_substack_extension_dir();
+    assert!(
+        ext_dir.join("folio-substack-bridge.xpi").is_file(),
+        "step {step}: Step 2 Install must materialize folio-substack-bridge.xpi"
+    );
+    assert!(
+        ext_dir.join("chrome").join("manifest.json").is_file(),
+        "step {step}: Step 2 Install must materialize unpacked chrome/manifest.json"
+    );
+    {
+        let mut sim = build_sim(app);
+        for id in [
+            SUBSTACK_WIZARD_BROWSER_GECKO_ID,
+            SUBSTACK_WIZARD_BROWSER_CHROME_ID,
+            SUBSTACK_WIZARD_OPEN_FOLDER_ID,
+            SUBSTACK_WIZARD_COPY_PATH_ID,
+            SUBSTACK_WIZARD_BACK_ID,
+            SUBSTACK_WIZARD_NEXT_ID,
+        ] {
+            assert!(
+                sim.find(iced_test::selector::id(id)).is_ok(),
+                "step {step}: Substack wizard Install missing widget {id}"
+            );
+        }
+    }
+    click_id_through_view(app, SUBSTACK_WIZARD_BROWSER_CHROME_ID)
+        .expect("switch wizard browser to Chromium");
+    click_id_through_view(app, SUBSTACK_WIZARD_BROWSER_GECKO_ID)
+        .expect("switch wizard browser back to Gecko");
+    // Step 2 -> Step 3 (Connect)
+    click_id_through_view(app, SUBSTACK_WIZARD_NEXT_ID).expect("advance to Connect step");
+    assert_eq!(app.substack_wizard_step(), Some(SubstackWizardStep::Connect));
     {
         let mut sim = build_sim(app);
         for id in [
@@ -3531,17 +3591,19 @@ fn exercise_substack_settings_row_via_ui(app: &mut FolioApp, step: usize) {
             SUBSTACK_NAME_INPUT_ID,
             SUBSTACK_ADD_SUBMIT_ID,
             SUBSTACK_DETECT_BROWSER_ID,
+            SUBSTACK_WIZARD_BACK_ID,
             SUBSTACK_CONNECT_CANCEL_ID,
         ] {
             assert!(
                 sim.find(iced_test::selector::id(id)).is_ok(),
-                "step {step}: Substack connect form missing widget {id}"
+                "step {step}: Substack wizard Connect missing widget {id}"
             );
         }
     }
     replace_text_in_input_via_ui(app, SUBSTACK_URL_INPUT_ID, "alexis.substack.com");
     replace_text_in_input_via_ui(app, SUBSTACK_NAME_INPUT_ID, "Alexis Notes");
     click_id_through_view(app, SUBSTACK_ADD_SUBMIT_ID).expect("add Substack publication");
+    assert!(!app.is_substack_wizard_open());
     assert_eq!(app.substack_config().publications.len(), 1);
     assert_eq!(
         app.substack_config().publications[0].url,
@@ -3762,23 +3824,29 @@ fn layer2_substack_settings_and_unified_publish_modal_work_through_live_view() {
     );
     let (pub_leaflet, pub_custom) = install_l2_atproto_session(&mut app);
 
-    // Open Substack connect form, type scratch text, cancel via live button, and verify reset.
+    // Open Substack onboarding wizard, skip to Connect, type scratch text, cancel, and verify reset.
     open_settings_tab_via_ui(&mut app, SettingsTab::Integrations);
-    click_id_through_view(&mut app, SETTINGS_SUBSTACK_CONNECT_ID).expect("open Substack connect");
+    click_id_through_view(&mut app, SETTINGS_SUBSTACK_CONNECT_ID).expect("open Substack wizard");
+    assert_eq!(app.substack_wizard_step(), Some(SubstackWizardStep::Overview));
+    click_id_through_view(&mut app, SUBSTACK_WIZARD_SKIP_ID).expect("skip wizard to Connect");
+    assert_eq!(app.substack_wizard_step(), Some(SubstackWizardStep::Connect));
     replace_text_in_input_via_ui(&mut app, SUBSTACK_URL_INPUT_ID, "scratch.substack.com");
-    click_id_through_view(&mut app, SUBSTACK_CONNECT_CANCEL_ID).expect("cancel Substack connect");
+    click_id_through_view(&mut app, SUBSTACK_CONNECT_CANCEL_ID).expect("cancel Substack wizard");
+    assert!(!app.is_substack_wizard_open());
     assert!(
         build_sim(&app)
-            .find(iced_test::selector::id(SUBSTACK_URL_INPUT_ID))
+            .find(iced_test::selector::id(SUBSTACK_WIZARD_DIALOG_ID))
             .is_err(),
-        "cancelling Substack connect form must collapse inline inputs"
+        "cancelling Substack wizard must close the modal and return to Settings"
     );
 
-    // Connect Substack via live Settings > Integrations clicks and text input.
-    click_id_through_view(&mut app, SETTINGS_SUBSTACK_CONNECT_ID).expect("reopen Substack connect");
+    // Reopen wizard, step through Overview -> Install -> Connect, verify reset and add publication.
+    click_id_through_view(&mut app, SETTINGS_SUBSTACK_CONNECT_ID).expect("reopen Substack wizard");
+    click_id_through_view(&mut app, SUBSTACK_WIZARD_NEXT_ID).expect("go to Install step");
+    click_id_through_view(&mut app, SUBSTACK_WIZARD_NEXT_ID).expect("go to Connect step");
     assert!(
         build_sim(&app).find("scratch.substack.com").is_err(),
-        "reopened Substack connect form must not retain cancelled URL input"
+        "reopened Substack wizard must not retain cancelled URL input"
     );
     replace_text_in_input_via_ui(&mut app, SUBSTACK_URL_INPUT_ID, "alexis.substack.com");
     replace_text_in_input_via_ui(&mut app, SUBSTACK_NAME_INPUT_ID, "Alexis Notes");
@@ -3792,6 +3860,15 @@ fn layer2_substack_settings_and_unified_publish_modal_work_through_live_view() {
             .is_ok(),
         "connected Substack publication must expose settings-substack-remove-0"
     );
+    // Returning users can jump straight to Install (Extension button) or Connect (Add button).
+    click_id_through_view(&mut app, SETTINGS_SUBSTACK_EXTENSION_ID)
+        .expect("open extension setup from connected row");
+    assert_eq!(app.substack_wizard_step(), Some(SubstackWizardStep::Install));
+    click_id_through_view(&mut app, SUBSTACK_CONNECT_CANCEL_ID).expect("close extension step");
+    click_id_through_view(&mut app, SETTINGS_SUBSTACK_ADD_ID)
+        .expect("open Add publication from connected row");
+    assert_eq!(app.substack_wizard_step(), Some(SubstackWizardStep::Connect));
+    click_id_through_view(&mut app, SUBSTACK_CONNECT_CANCEL_ID).expect("close Add step");
     assert!(app.is_substack_publish_available());
     assert!(app.is_publish_available());
     dismiss_overlays_via_ui(&mut app);

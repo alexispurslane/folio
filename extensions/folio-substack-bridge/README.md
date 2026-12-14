@@ -18,23 +18,26 @@ cargo xtask build-extension
 
 This creates:
 
-- `target/extensions/folio-substack-bridge.xpi` (Zen Browser and Firefox)
-- `target/extensions/folio-substack-bridge-chrome.zip` (Chrome, Chromium, Brave, Arc)
+- `target/extensions/folio-substack-bridge.xpi` (Zen Browser and Firefox; copies `signed/folio-substack-bridge.xpi` automatically when present)
+- `target/extensions/chrome/` (unpacked Chrome, Chromium, Brave, Arc directory)
+- `target/extensions/folio-substack-bridge-chrome.zip` (zipped Chrome package)
 
 ## Install in Zen Browser or Firefox
 
-For local testing:
+Folio bundles the extension inside the Nix package, Linux AppImage, and macOS `.app` bundle and syncs it into your local data directory when you open **Settings > Integrations > Connect Substack**.
 
-1. Open `about:debugging#/runtime/this-firefox`.
-2. Click **Load Temporary Add-on** and select `extensions/folio-substack-bridge/manifest.json`.
-
-For permanent installation on release builds of Zen or Firefox, sign the `.xpi` through Mozilla Add-ons (AMO) unlisted signing:
+For permanent installation on standard Release builds of Firefox and Zen, sign the `.xpi` once per extension release via Mozilla Add-ons (AMO) unlisted signing:
 
 ```bash
-web-ext sign --source-dir extensions/folio-substack-bridge --channel=unlisted
+AMO_JWT_ISSUER=... AMO_JWT_SECRET=... cargo xtask build-extension --sign
 ```
 
-Then install the signed `.xpi` from `about:addons` -> gear menu -> **Install Add-on From File**.
+That stores the signed archive at `extensions/folio-substack-bridge/signed/folio-substack-bridge.xpi`, which Nix and `xtask` bundle automatically. Once signed by Mozilla, an unlisted `.xpi` stays installed permanently with no expiration.
+
+For local testing without signing:
+
+1. Open `about:debugging#/runtime/this-firefox`.
+2. Click **Load Temporary Add-on** and select `folio-substack-bridge.xpi` (active until browser restart).
 
 ## Install in Chrome, Chromium, or Brave
 
