@@ -50,9 +50,10 @@ fn parallel_search_worker_matches_reference_oracle_across_twenty_thousand_blocks
         replace_mode: false,
     });
     // Phase 1 viewport spans must be published immediately while Phase 2 scans off-thread.
-    let immediate = cache.matches();
+    let immediate = cache.snapshot();
+    immediate.check_invariants();
     assert!(
-        !immediate.is_empty(),
+        !immediate.matches.is_empty(),
         "viewport-first Phase 1 must publish immediate matches"
     );
     assert_eq!(
@@ -62,12 +63,13 @@ fn parallel_search_worker_matches_reference_oracle_across_twenty_thousand_blocks
     );
 
     worker.wait_idle();
-    let meta = cache.meta();
-    assert!(!meta.scanning);
-    assert!(!meta.replacements_ready);
+    let snap = cache.snapshot();
+    snap.check_invariants();
+    assert!(!snap.meta.scanning);
+    assert!(!snap.meta.replacements_ready);
 
-    let spans = cache.matches();
-    let runs = cache.block_runs();
+    let spans = &snap.matches;
+    let runs = &snap.block_runs;
     assert_eq!(spans.len(), expected.len());
     for (sp, exp) in spans.iter().zip(expected.iter()) {
         assert_eq!(sp.block_idx as usize, exp.block_idx);
@@ -76,9 +78,9 @@ fn parallel_search_worker_matches_reference_oracle_across_twenty_thousand_blocks
 
     // Verify sparse BlockMatchRun index binary search and range_summary match exact counts.
     let first_match_block = expected[0].block_idx;
-    let run = BlockMatchRun::find(&runs, first_match_block).expect("run for first matched block");
+    let run = BlockMatchRun::find(runs, first_match_block).expect("run for first matched block");
     assert_eq!(run.count, 3);
-    let (total_in_doc, first_idx) = BlockMatchRun::range_summary(&runs, 0..doc.block_count());
+    let (total_in_doc, first_idx) = BlockMatchRun::range_summary(runs, 0..doc.block_count());
     assert_eq!(total_in_doc, expected.len());
     assert_eq!(first_idx, Some(0));
 }
@@ -111,7 +113,7 @@ fn single_block_edit_reuses_cached_generations_and_replacement_edit_preserves_sp
         replace_mode: false,
     });
     worker.wait_idle();
-    let initial_spans = cache.matches();
+    let initial_spans = Arc::clone(&cache.snapshot().matches);
     let cached_before = cache.cached_span_block_count();
     assert_eq!(cached_before, doc.block_count());
     assert_eq!(cache.cached_replacement_block_count(), 0);
@@ -132,12 +134,14 @@ fn single_block_edit_reuses_cached_generations_and_replacement_edit_preserves_sp
         replace_mode: true,
     });
     worker.wait_idle();
+    let repl_snap = cache.snapshot();
+    repl_snap.check_invariants();
     assert!(
-        Arc::ptr_eq(&initial_spans, &cache.matches()),
+        Arc::ptr_eq(&initial_spans, &repl_snap.matches),
         "editing replacement template must NOT recompute or replace match spans"
     );
-    assert!(cache.meta().replacements_ready);
-    let runs = cache.block_runs();
+    assert!(repl_snap.meta.replacements_ready);
+    let runs = &repl_snap.block_runs;
     assert_eq!(cache.cached_replacement_block_count(), runs.len());
     let first_block = doc.block(runs[0].block_idx as usize);
     let cached_first_repl = cache
@@ -165,7 +169,9 @@ fn single_block_edit_reuses_cached_generations_and_replacement_edit_preserves_sp
         replace_mode: true,
     });
     worker.wait_idle();
-    assert_eq!(cache.matches().len(), initial_spans.len() + 1);
+    let edited_snap = cache.snapshot();
+    edited_snap.check_invariants();
+    assert_eq!(edited_snap.matches.len(), initial_spans.len() + 1);
     assert_eq!(
         cache.cached_span_block_count(),
         cached_before + 1,
@@ -291,9 +297,11 @@ fn rapid_query_superseding_cancels_stale_scans_and_publishes_latest_only() {
         block_kind_mask: BlockKindMask::ALL,
     };
     let expected = find_document_matches(&doc, &final_query, &ignores).expect("oracle");
-    assert_eq!(cache.meta().query_epoch, 4);
-    assert!(!cache.meta().scanning);
-    assert_eq!(cache.matches().len(), expected.len());
+    let final_snap = cache.snapshot();
+    final_snap.check_invariants();
+    assert_eq!(final_snap.meta.query_epoch, 4);
+    assert!(!final_snap.meta.scanning);
+    assert_eq!(final_snap.matches.len(), expected.len());
 }
 
 #[test]
@@ -324,15 +332,17 @@ fn incremental_single_block_edit_split_and_merge_patch_search_without_full_resca
         });
         worker.wait_idle();
         let expected = find_document_matches(doc, &query, &ignores).expect("oracle");
-        let spans = cache.matches();
-        let runs = cache.block_runs();
-        assert!(!cache.meta().scanning);
+        let snap = cache.snapshot();
+        snap.check_invariants();
+        let spans = &snap.matches;
+        let runs = &snap.block_runs;
+        assert!(!snap.meta.scanning);
         assert_eq!(spans.len(), expected.len());
         for (sp, exp) in spans.iter().zip(expected.iter()) {
             assert_eq!(sp.block_idx as usize, exp.block_idx);
             assert_eq!(sp.raw_range(), exp.raw_range);
         }
-        let (sum_count, _) = BlockMatchRun::range_summary(&runs, 0..doc.block_count());
+        let (sum_count, _) = BlockMatchRun::range_summary(runs, 0..doc.block_count());
         assert_eq!(sum_count, expected.len());
     };
 
@@ -340,7 +350,7 @@ fn incremental_single_block_edit_split_and_merge_patch_search_without_full_resca
     submit_and_verify(&doc, 1);
     assert_eq!(cache.full_scan_count(), 1);
     assert_eq!(cache.incremental_patch_count(), 0);
-    let matches_before = cache.matches();
+    let matches_before = Arc::clone(&cache.snapshot().matches);
 
     // 2. Edit an unmatched block (block 101 has no 'cat'): zero-copy fast path preserves Arc!
     let end101 = doc.block_text_len(101);
@@ -349,7 +359,7 @@ fn incremental_single_block_edit_split_and_merge_patch_search_without_full_resca
     assert_eq!(cache.full_scan_count(), 1);
     assert_eq!(cache.incremental_patch_count(), 1);
     assert!(
-        Arc::ptr_eq(&matches_before, &cache.matches()),
+        Arc::ptr_eq(&matches_before, &cache.snapshot().matches),
         "editing an unmatched block must reuse existing matches Arc with zero allocation"
     );
 
@@ -412,7 +422,7 @@ fn search_worker_set_on_published_fires_for_async_scan_and_replace_all_and_stays
     worker.wait_idle();
     let rev_before = cache.revision();
     assert!(rev_before > 0);
-    assert!(!cache.matches().is_empty());
+    assert!(!cache.snapshot().matches.is_empty());
 
     // 2. Register push callback and verify async scan publishes with advancing revision.
     let (tx, rx) = std::sync::mpsc::channel::<u64>();
@@ -443,7 +453,7 @@ fn search_worker_set_on_published_fires_for_async_scan_and_replace_all_and_stays
     }
     assert!(last_scan_rev > rev_before);
     assert_eq!(last_scan_rev, cache.revision());
-    assert!(!cache.meta().scanning);
+    assert!(!cache.snapshot().meta.scanning);
 
     // 3. Submit async Replace All and verify on_published fires with a newer revision and ready batch.
     let job_id = worker
@@ -466,4 +476,68 @@ fn search_worker_set_on_published_fires_for_async_scan_and_replace_all_and_stays
         .expect("ready Replace All batch must be published before callback fires");
     assert_eq!(batch.job_id, job_id);
     assert!(!batch.items.is_empty());
+}
+
+#[test]
+fn regression_shared_search_cache_snapshot_is_atomic_under_concurrent_publishes() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let doc = build_large_doc(4_000);
+    let cache = Arc::new(SharedSearchCache::new());
+    let worker = SearchWorker::spawn(Arc::clone(&cache));
+    let ignores = Arc::new(SearchIgnoreSet::default());
+    let done = Arc::new(AtomicBool::new(false));
+
+    let readers: Vec<_> = (0..2)
+        .map(|_| {
+            let cache = Arc::clone(&cache);
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                let mut observed = 0usize;
+                while !done.load(Ordering::Acquire) || observed < 50 {
+                    let snap = cache.snapshot();
+                    snap.check_invariants();
+                    for run in snap.block_runs.iter() {
+                        let first = run.first_match as usize;
+                        let end = first + run.count as usize;
+                        assert_eq!(snap.matches[first..end].len(), run.count as usize);
+                    }
+                    observed += 1;
+                }
+            })
+        })
+        .collect();
+
+    let patterns = [r"\bcat\b", "Chapter 1$", "[invalid_regex", "", "prose"];
+    for i in 0..80u64 {
+        let pat = patterns[(i as usize) % patterns.len()];
+        worker.submit_search_with_threshold(
+            SearchRequest {
+                doc_id: 1,
+                doc_version: doc.version(),
+                query_epoch: i + 1,
+                replacement_epoch: 1,
+                snapshot: doc.snapshot(),
+                viewport_blocks: 0..20,
+                query: SearchQuery {
+                    pattern: pat.into(),
+                    replacement: "dog".into(),
+                    regex_mode: true,
+                    exact_case: false,
+                    block_kind_mask: BlockKindMask::ALL,
+                },
+                ignores: Arc::clone(&ignores),
+                replace_mode: i % 3 == 0,
+            },
+            0,
+        );
+    }
+    worker.wait_idle();
+    done.store(true, Ordering::Release);
+    for handle in readers {
+        handle
+            .join()
+            .expect("concurrent SearchSnapshot readers must never observe torn state");
+    }
+    cache.snapshot().check_invariants();
 }

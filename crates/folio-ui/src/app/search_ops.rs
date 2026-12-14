@@ -332,13 +332,11 @@ impl FolioApp {
             .flatten();
         let prev_override = self.search.preview_override.clone();
 
-        let meta = self.services.search_cache.meta();
-        let err = self.services.search_cache.error();
-        let matches = self.services.search_cache.matches();
-        let runs = self.services.search_cache.block_runs();
+        let snap = self.services.search_cache.snapshot();
+        let meta = snap.meta;
 
         self.search.scanning = meta.scanning;
-        if let Some(ref msg) = *err {
+        if let Some(ref msg) = snap.error {
             self.search.error = Some(msg.clone());
             self.search.matches = Arc::new(Vec::new());
             self.search.block_runs = Arc::new(Vec::new());
@@ -347,8 +345,8 @@ impl FolioApp {
             self.search.preview_override.clear();
         } else {
             self.search.error = None;
-            self.search.matches = matches;
-            self.search.block_runs = runs;
+            self.search.matches = Arc::clone(&snap.matches);
+            self.search.block_runs = Arc::clone(&snap.block_runs);
             let next_focus = if meta.scanning {
                 // Phase 1 viewport preview holds only a subset of document matches; preserve the
                 // target match index until Phase 2 publishes the full document match list.
@@ -459,7 +457,7 @@ impl FolioApp {
             return self.commit_ready_replace_all_batch(batch);
         }
 
-        let meta = self.services.search_cache.meta();
+        let meta = self.services.search_cache.snapshot().meta;
         let matches_active = self.active_doc_id().is_some_and(|id| id.0 == meta.doc_id)
             && meta.query_epoch == self.search.query_epoch;
         if matches_active {

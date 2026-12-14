@@ -197,9 +197,10 @@ fn single_shared_document_edit_drives_all_four_subscribed_workers_without_loops(
     );
 
     // 3. SearchWorker automatically picked up the second 'typography' occurrence via hub broadcast.
-    let search_matches = app.services.search_cache.matches();
+    let search_snap = app.services.search_cache.snapshot();
+    search_snap.check_invariants();
     assert_eq!(
-        search_matches.len(),
+        search_snap.matches.len(),
         2,
         "SearchWorker must automatically find both 'typography' hits after broadcast edit"
     );

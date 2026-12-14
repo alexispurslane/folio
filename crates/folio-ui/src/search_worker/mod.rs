@@ -19,7 +19,9 @@
 //! - Cancellable parallel `Replace All` producing a precomputed batch verified against
 //!   `doc_version` before committing one atomic undoable edit on the UI thread.
 
-use arc_swap::ArcSwap;
+mod cache;
+pub use cache::*;
+
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use folio_core::{
     BlockEvalCache, BlockEvalPool, BlockKindMask, CompiledSearchPattern, ComposedBlockDelta,
@@ -27,7 +29,7 @@ use folio_core::{
     SearchIgnoreStore, SearchMatchSpan, SearchQuery,
 };
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -42,268 +44,12 @@ const PHASE1_VIEWPORT_MAX_BLOCKS: usize = 128;
 /// falling back to a full `N = ceil(B / M)` parallel sweep on `BlockEvalPool`.
 const INCREMENTAL_PATCH_MAX_BLOCKS: usize = 256;
 
-/// Minimum floor capacity for the lock-free span cache (grows automatically on larger manuscripts).
-const MIN_SPAN_CACHE_CAPACITY: usize = 65_536;
-
-/// Minimum floor capacity for the lock-free replacement cache.
-const MIN_REPL_CACHE_CAPACITY: usize = 32_768;
-
 /// Frequency (in matched blocks) at which replacement loops poll the cancellation token.
 const CANCEL_CHECK_INTERVAL: usize = 256;
 
-/// Compact 12-byte run describing all search matches inside one block.
-/// Runs are strictly sorted by `block_idx`, non-empty (`count > 0`), and contiguous in `matches`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BlockMatchRun {
-    pub block_idx: u32,
-    pub first_match: u32,
-    pub count: u32,
-}
-
-impl BlockMatchRun {
-    /// Looks up the match run for `block_idx` in O(log M_blocks).
-    pub fn find(runs: &[Self], block_idx: usize) -> Option<Self> {
-        let key = u32::try_from(block_idx).ok()?;
-        let idx = runs.binary_search_by_key(&key, |r| r.block_idx).ok()?;
-        Some(runs[idx])
-    }
-
-    /// Returns `(total_matches, first_match_index)` across blocks in `range` in O(log M_blocks).
-    pub fn range_summary(runs: &[Self], range: Range<usize>) -> (usize, Option<usize>) {
-        if runs.is_empty() || range.is_empty() {
-            return (0, None);
-        }
-        let start_idx = runs.partition_point(|r| (r.block_idx as usize) < range.start);
-        let end_idx = runs.partition_point(|r| (r.block_idx as usize) < range.end);
-        if start_idx >= end_idx {
-            return (0, None);
-        }
-        let first_match = runs[start_idx].first_match as usize;
-        let last = runs[end_idx - 1];
-        let end_match = last.first_match as usize + last.count as usize;
-        (end_match.saturating_sub(first_match), Some(first_match))
-    }
-}
-
-/// Metadata describing the latest published snapshot in `SharedSearchCache`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct SearchSnapshotMeta {
-    pub doc_id: u64,
-    pub buffer_id: u64,
-    pub doc_version: u64,
-    pub query_epoch: u64,
-    pub replacement_epoch: u64,
-    pub scanning: bool,
-    pub replacements_ready: bool,
-}
-
-/// Precomputed single replacement tuple `(block_idx, block_id, raw_range, replacement)`.
-pub type ReplaceAllItem = (usize, u64, Range<usize>, String);
-
-type BlockSpanList = Arc<[(u32, u32)]>;
-type ReplEpoch = (u64, u64);
-type ResolvedMatchSpans = (Arc<Vec<SearchMatchSpan>>, Arc<Vec<BlockMatchRun>>);
-
-/// Precomputed replacement tuples ready for a single atomic undoable commit on the UI thread.
-#[derive(Debug, Clone)]
-pub struct ReadyReplaceAllBatch {
-    pub job_id: u64,
-    pub doc_id: u64,
-    pub doc_version: u64,
-    pub query_epoch: u64,
-    pub replacement_epoch: u64,
-    pub items: Vec<ReplaceAllItem>,
-}
-
-/// Request submitted whenever search query, document version, ignores, or mode change.
-#[derive(Clone)]
-pub struct SearchRequest {
-    pub doc_id: u64,
-    pub doc_version: u64,
-    pub query_epoch: u64,
-    pub replacement_epoch: u64,
-    pub snapshot: DocumentSnapshot,
-    pub viewport_blocks: Range<usize>,
-    pub query: SearchQuery,
-    pub ignores: Arc<SearchIgnoreSet>,
-    pub replace_mode: bool,
-}
-
-/// Request submitted to prepare a full-document `Replace All` batch off the UI thread.
-#[derive(Clone)]
-pub struct ReplaceAllRequest {
-    pub doc_id: u64,
-    pub doc_version: u64,
-    pub query_epoch: u64,
-    pub replacement_epoch: u64,
-    pub snapshot: DocumentSnapshot,
-    pub query: SearchQuery,
-    pub ignores: Arc<SearchIgnoreSet>,
-}
-
-/// Lock-free readable search result store and generation-keyed span/replacement caches.
-pub struct SharedSearchCache {
-    span_cache: Arc<BlockEvalCache<u64, Option<BlockSpanList>>>,
-    repl_cache: Arc<BlockEvalCache<ReplEpoch, Arc<[String]>>>,
-    publish_lock: Mutex<()>,
-    latest_search_seq: Arc<AtomicU64>,
-    replace_cancel_seq: Arc<AtomicU64>,
-    matches: ArcSwap<Vec<SearchMatchSpan>>,
-    block_runs: ArcSwap<Vec<BlockMatchRun>>,
-    error: ArcSwap<Option<String>>,
-    meta: ArcSwap<SearchSnapshotMeta>,
-    ready_replace_all: ArcSwap<Option<ReadyReplaceAllBatch>>,
-    replace_all_completed: AtomicUsize,
-    replace_all_total: AtomicUsize,
-    revision: AtomicU64,
-    full_scan_count: AtomicU64,
-    incremental_patch_count: AtomicU64,
-}
-
-impl Default for SharedSearchCache {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SharedSearchCache {
-    pub fn new() -> Self {
-        Self {
-            span_cache: Arc::new(BlockEvalCache::new(MIN_SPAN_CACHE_CAPACITY)),
-            repl_cache: Arc::new(BlockEvalCache::new(MIN_REPL_CACHE_CAPACITY)),
-            publish_lock: Mutex::new(()),
-            latest_search_seq: Arc::new(AtomicU64::new(0)),
-            replace_cancel_seq: Arc::new(AtomicU64::new(0)),
-            matches: ArcSwap::from_pointee(Vec::new()),
-            block_runs: ArcSwap::from_pointee(Vec::new()),
-            error: ArcSwap::from_pointee(None),
-            meta: ArcSwap::from_pointee(SearchSnapshotMeta::default()),
-            ready_replace_all: ArcSwap::from_pointee(None),
-            replace_all_completed: AtomicUsize::new(0),
-            replace_all_total: AtomicUsize::new(0),
-            revision: AtomicU64::new(0),
-            full_scan_count: AtomicU64::new(0),
-            incremental_patch_count: AtomicU64::new(0),
-        }
-    }
-
-    pub fn matches(&self) -> Arc<Vec<SearchMatchSpan>> {
-        self.matches.load_full()
-    }
-
-    pub fn block_runs(&self) -> Arc<Vec<BlockMatchRun>> {
-        self.block_runs.load_full()
-    }
-
-    pub fn error(&self) -> Arc<Option<String>> {
-        self.error.load_full()
-    }
-
-    pub fn meta(&self) -> SearchSnapshotMeta {
-        **self.meta.load()
-    }
-
-    pub fn revision(&self) -> u64 {
-        self.revision.load(Ordering::Acquire)
-    }
-
-    /// Number of full-document scans completed by `SearchWorker`.
-    pub fn full_scan_count(&self) -> u64 {
-        self.full_scan_count.load(Ordering::Acquire)
-    }
-
-    /// Number of block-local incremental patches applied without rescanning all `B` blocks.
-    pub fn incremental_patch_count(&self) -> u64 {
-        self.incremental_patch_count.load(Ordering::Acquire)
-    }
-
-    /// Takes any completed async `Replace All` batch waiting for commit on the UI thread.
-    pub fn take_ready_replace_all(&self) -> Option<ReadyReplaceAllBatch> {
-        let prev = self.ready_replace_all.swap(Arc::new(None));
-        Arc::unwrap_or_clone(prev)
-    }
-
-    /// Returns `(completed_matches, total_matches)` for any active async `Replace All` job.
-    pub fn replace_all_progress(&self) -> (usize, usize) {
-        (
-            self.replace_all_completed.load(Ordering::Acquire),
-            self.replace_all_total.load(Ordering::Acquire),
-        )
-    }
-
-    fn set_replace_all_progress(&self, completed: usize, total: usize) {
-        self.replace_all_total.store(total, Ordering::Release);
-        self.replace_all_completed.store(completed, Ordering::Release);
-    }
-
-    /// Wait-free lookup of a cached expanded replacement string for one match inside `generation`.
-    pub fn cached_replacement(
-        &self,
-        generation: u64,
-        query_epoch: u64,
-        replacement_epoch: u64,
-        match_offset_in_block: usize,
-    ) -> Option<String> {
-        self.repl_cache
-            .get(&(query_epoch, replacement_epoch), generation)
-            .and_then(|list| list.get(match_offset_in_block).cloned())
-    }
-
-    /// Number of block generations currently cached in the lock-free span cache.
-    pub fn cached_span_block_count(&self) -> usize {
-        self.span_cache.len()
-    }
-
-    /// Number of matched block generations currently cached in the lock-free replacement cache.
-    pub fn cached_replacement_block_count(&self) -> usize {
-        self.repl_cache.len()
-    }
-
-    /// Verifies underlying lock-free cache invariants on demand.
-    pub fn check_invariants(&self) {
-        self.span_cache.check_invariants();
-        self.repl_cache.check_invariants();
-    }
-
-    fn clear_outputs_for_seq(
-        &self,
-        seq: u64,
-        meta: SearchSnapshotMeta,
-        err: Option<String>,
-    ) -> Option<u64> {
-        let _guard = self.publish_lock.lock().expect("search publish lock");
-        if self.latest_search_seq.load(Ordering::Acquire) != seq {
-            return None;
-        }
-        self.matches.store(Arc::new(Vec::new()));
-        self.block_runs.store(Arc::new(Vec::new()));
-        self.error.store(Arc::new(err));
-        self.meta.store(Arc::new(meta));
-        Some(self.revision.fetch_add(1, Ordering::Release) + 1)
-    }
-
-    fn publish_results(
-        &self,
-        seq: u64,
-        matches: Vec<SearchMatchSpan>,
-        runs: Vec<BlockMatchRun>,
-        meta: SearchSnapshotMeta,
-    ) -> Option<u64> {
-        let _guard = self.publish_lock.lock().expect("search publish lock");
-        if self.latest_search_seq.load(Ordering::Acquire) != seq {
-            return None;
-        }
-        self.matches.store(Arc::new(matches));
-        self.block_runs.store(Arc::new(runs));
-        self.error.store(Arc::new(None));
-        self.meta.store(Arc::new(meta));
-        Some(self.revision.fetch_add(1, Ordering::Release) + 1)
-    }
-}
-
 struct IncrementalPatchCtx {
     seq: u64,
-    prev_meta: SearchSnapshotMeta,
+    prev_snap: Arc<SearchSnapshot>,
     delta: ComposedBlockDelta,
 }
 
@@ -480,15 +226,16 @@ impl SearchWorker {
             self.cache.repl_cache.clear();
         }
 
-        let prev_meta = self.cache.meta();
+        let prev_snap = self.cache.snapshot();
+        let prev_meta = prev_snap.meta;
         let same_query_doc = !prev_meta.scanning
             && prev_meta.doc_id == req.doc_id
             && prev_meta.buffer_id == req.snapshot.buffer_id()
             && prev_meta.query_epoch == req.query_epoch
-            && self.cache.error().is_none();
+            && prev_snap.error.is_none();
 
         if same_query_doc && prev_meta.doc_version == req.doc_version {
-            self.handle_replacement_epoch_only_change(seq, req, Arc::new(compiled), prev_meta);
+            self.handle_replacement_epoch_only_change(seq, req, Arc::new(compiled), prev_snap);
             return;
         }
 
@@ -505,7 +252,7 @@ impl SearchWorker {
             self.apply_incremental_patch(
                 IncrementalPatchCtx {
                     seq,
-                    prev_meta,
+                    prev_snap,
                     delta,
                 },
                 req,
@@ -559,9 +306,10 @@ impl SearchWorker {
     ) {
         let IncrementalPatchCtx {
             seq,
-            prev_meta,
+            prev_snap,
             delta,
         } = patch_ctx;
+        let prev_meta = prev_snap.meta;
         let total = req.snapshot.block_count();
         let dirty_range = delta.start_block..delta.new_end().min(total);
         let dirty_matched = self.cache.span_cache.eval_range_sparse_inline(
@@ -574,12 +322,15 @@ impl SearchWorker {
             },
         );
 
-        let prev_matches = self.cache.matches();
-        let prev_runs = self.cache.block_runs();
-        let patched = splice_search_matches(&prev_matches, &prev_runs, delta, &dirty_matched);
+        let patched = splice_search_matches(
+            &prev_snap.matches,
+            &prev_snap.block_runs,
+            delta,
+            &dirty_matched,
+        );
         let (active_matches, active_runs) = match patched {
             Some((next_m, next_r)) => (Arc::new(next_m), Arc::new(next_r)),
-            None => (prev_matches, prev_runs),
+            None => (Arc::clone(&prev_snap.matches), Arc::clone(&prev_snap.block_runs)),
         };
 
         let same_repl_ready =
@@ -620,19 +371,17 @@ impl SearchWorker {
             scanning: false,
             replacements_ready,
         };
-        let rev = {
-            let _guard = self.cache.publish_lock.lock().expect("search publish lock");
-            if self.cache.latest_search_seq.load(Ordering::Acquire) != seq {
-                return;
-            }
-            self.cache.matches.store(Arc::clone(&active_matches));
-            self.cache.block_runs.store(Arc::clone(&active_runs));
-            self.cache.error.store(Arc::new(None));
-            self.cache.meta.store(Arc::new(next_meta));
-            self.cache
-                .incremental_patch_count
-                .fetch_add(1, Ordering::Release);
-            self.cache.revision.fetch_add(1, Ordering::Release) + 1
+        let Some(rev) = self.cache.publish_incremental_patch(
+            seq,
+            &prev_snap,
+            SearchSnapshot {
+                matches: Arc::clone(&active_matches),
+                block_runs: Arc::clone(&active_runs),
+                error: None,
+                meta: next_meta,
+            },
+        ) else {
+            return;
         };
         notify_search_published(&self.on_published, rev);
 
@@ -708,12 +457,12 @@ impl SearchWorker {
         seq: u64,
         req: SearchRequest,
         pattern: Arc<CompiledSearchPattern>,
-        prev_meta: SearchSnapshotMeta,
+        prev_snap: Arc<SearchSnapshot>,
     ) {
-        let runs = self.cache.block_runs();
+        let prev_meta = prev_snap.meta;
         let same_repl = (prev_meta.replacement_epoch == req.replacement_epoch
             && prev_meta.replacements_ready)
-            || runs.is_empty();
+            || prev_snap.block_runs.is_empty();
         let next_meta = SearchSnapshotMeta {
             doc_id: req.doc_id,
             buffer_id: req.snapshot.buffer_id(),
@@ -723,22 +472,15 @@ impl SearchWorker {
             scanning: false,
             replacements_ready: req.replace_mode && same_repl,
         };
-        let published_rev = {
-            let _guard = self.cache.publish_lock.lock().expect("search publish lock");
-            if self.cache.latest_search_seq.load(Ordering::Acquire) == seq {
-                self.cache.meta.store(Arc::new(next_meta));
-                Some(self.cache.revision.fetch_add(1, Ordering::Release) + 1)
-            } else {
-                None
-            }
-        };
-        if let Some(rev) = published_rev {
+        if let Some(rev) = self
+            .cache
+            .publish_meta_update(seq, Some(&prev_snap), next_meta)
+        {
             notify_search_published(&self.on_published, rev);
         }
         if !req.replace_mode || same_repl {
             return;
         }
-        let matches = self.cache.matches();
         self.submitted_scan_seq.store(seq, Ordering::Release);
         let _ = self.cmd_tx.send(WorkerCommand::WarmReplacements(Box::new(
             WarmReplacementsJob {
@@ -751,8 +493,8 @@ impl SearchWorker {
                 snapshot: req.snapshot,
                 pattern,
                 replacement_template: Arc::from(req.query.replacement.as_str()),
-                runs,
-                matches,
+                runs: Arc::clone(&prev_snap.block_runs),
+                matches: Arc::clone(&prev_snap.matches),
             },
         )));
     }
@@ -818,17 +560,16 @@ impl SearchWorker {
         req: &ReplaceAllRequest,
     ) -> Option<Vec<ReplaceAllItem>> {
         let pattern = CompiledSearchPattern::compile(&req.query).ok()??;
-        let runs = self.cache.block_runs();
-        let matches = self.cache.matches();
+        let snap = self.cache.snapshot();
         let ctx = ReplInlineCtx {
             cache: &self.cache.repl_cache,
             snapshot: &req.snapshot,
             pattern: &pattern,
             template: &req.query.replacement,
             epoch: (req.query_epoch, req.replacement_epoch),
-            matches: &matches,
+            matches: &snap.matches,
         };
-        assemble_replace_all_items(&ctx, &runs, &EvalCancelToken::never())
+        assemble_replace_all_items(&ctx, &snap.block_runs, &EvalCancelToken::never())
     }
 
     /// Submits an async parallel `Replace All` job and returns its monotonic `job_id`.
@@ -990,18 +731,23 @@ impl SearchWorkerLoop {
             return;
         };
 
-        let published_rev = self.cache.publish_results(
+        let all_matches = Arc::new(all_matches);
+        let all_runs = Arc::new(all_runs);
+        let published_rev = self.cache.publish_snapshot(
             job.seq,
-            all_matches,
-            all_runs,
-            SearchSnapshotMeta {
-                doc_id: job.req.doc_id,
-                buffer_id: job.req.snapshot.buffer_id(),
-                doc_version: job.req.doc_version,
-                query_epoch: job.req.query_epoch,
-                replacement_epoch: job.req.replacement_epoch,
-                scanning: false,
-                replacements_ready: false,
+            SearchSnapshot {
+                matches: Arc::clone(&all_matches),
+                block_runs: Arc::clone(&all_runs),
+                error: None,
+                meta: SearchSnapshotMeta {
+                    doc_id: job.req.doc_id,
+                    buffer_id: job.req.snapshot.buffer_id(),
+                    doc_version: job.req.doc_version,
+                    query_epoch: job.req.query_epoch,
+                    replacement_epoch: job.req.replacement_epoch,
+                    scanning: false,
+                    replacements_ready: false,
+                },
             },
         );
         if let Some(rev) = published_rev {
@@ -1020,8 +766,8 @@ impl SearchWorkerLoop {
                 snapshot: job.req.snapshot,
                 pattern: job.pattern,
                 replacement_template: Arc::from(job.req.query.replacement.as_str()),
-                runs: self.cache.block_runs(),
-                matches: self.cache.matches(),
+                runs: all_runs,
+                matches: all_matches,
             };
             self.warm_replacements_and_publish(warm_job);
         }
@@ -1052,12 +798,10 @@ impl SearchWorkerLoop {
         if !warm_replacements_parallel(warm_req) {
             return;
         }
-        let rev = {
-            let _guard = self.cache.publish_lock.lock().expect("search publish lock");
-            if cancel.is_cancelled() {
-                return;
-            }
-            self.cache.meta.store(Arc::new(SearchSnapshotMeta {
+        if let Some(rev) = self.cache.publish_meta_update(
+            job.seq,
+            None,
+            SearchSnapshotMeta {
                 doc_id: job.doc_id,
                 buffer_id: job.buffer_id,
                 doc_version: job.doc_version,
@@ -1065,10 +809,10 @@ impl SearchWorkerLoop {
                 replacement_epoch: job.replacement_epoch,
                 scanning: false,
                 replacements_ready: true,
-            }));
-            self.cache.revision.fetch_add(1, Ordering::Release) + 1
-        };
-        notify_search_published(&self.on_published, rev);
+            },
+        ) {
+            notify_search_published(&self.on_published, rev);
+        }
     }
 
     fn run_replace_all(&self, job: ReplaceAllWorkerJob) {
@@ -1154,14 +898,16 @@ impl SearchWorkerLoop {
         job: &ReplaceAllWorkerJob,
         cancel: &EvalCancelToken,
     ) -> Option<ResolvedMatchSpans> {
-        let meta = self.cache.meta();
+        let snap = self.cache.snapshot();
+        let meta = snap.meta;
         if !meta.scanning
+            && snap.error.is_none()
             && meta.doc_id == job.req.doc_id
             && meta.buffer_id == job.req.snapshot.buffer_id()
             && meta.doc_version == job.req.doc_version
             && meta.query_epoch == job.req.query_epoch
         {
-            return Some((self.cache.matches(), self.cache.block_runs()));
+            return Some((Arc::clone(&snap.matches), Arc::clone(&snap.block_runs)));
         }
 
         let matcher = (Arc::clone(&job.pattern), Arc::clone(&job.req.ignores));
@@ -1367,9 +1113,14 @@ fn warm_replacements_slice(
             continue;
         }
         let first = run.first_match as usize;
-        let end = (first + run.count as usize).min(ctx.matches.len());
+        let Some(end) = first.checked_add(run.count as usize) else {
+            continue;
+        };
+        let Some(run_spans) = ctx.matches.get(first..end) else {
+            continue;
+        };
         scratch_spans.clear();
-        scratch_spans.extend(ctx.matches[first..end].iter().map(|sp| (sp.start, sp.end)));
+        scratch_spans.extend(run_spans.iter().map(|sp| (sp.start, sp.end)));
         let repls = ctx
             .pattern
             .compute_block_replacements(block, &scratch_spans, ctx.template);
@@ -1409,8 +1160,12 @@ fn assemble_replace_all_items_with_progress(
             continue;
         }
         let first = run.first_match as usize;
-        let end = (first + run.count as usize).min(ctx.matches.len());
-        let spans = &ctx.matches[first..end];
+        let Some(end) = first.checked_add(run.count as usize) else {
+            continue;
+        };
+        let Some(spans) = ctx.matches.get(first..end) else {
+            continue;
+        };
         let block = ctx.snapshot.block(block_idx);
         let cached = ctx
             .cache

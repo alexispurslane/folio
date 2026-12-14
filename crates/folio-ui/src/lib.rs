@@ -84,7 +84,7 @@ pub use render_list::{
 };
 pub use search_worker::{
     BlockMatchRun, ReadyReplaceAllBatch, ReplaceAllRequest, SYNC_SEARCH_BLOCK_THRESHOLD,
-    SearchRequest, SearchSnapshotMeta, SearchWorker, SharedSearchCache,
+    SearchRequest, SearchSnapshot, SearchSnapshotMeta, SearchWorker, SharedSearchCache,
 };
 pub use theme::{PaperTheme, ThemePalette};
 pub use unicode_picker::{
