@@ -3,7 +3,8 @@
 use skrifa::instance::{LocationRef, Size as SkrifaSize};
 use skrifa::raw::TableProvider;
 use skrifa::{FontRef, GlyphId, MetadataProvider};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
 
 /// Positioned glyph inside a laid-out mathematical formula (coordinates relative to formula
 /// origin, with `y = 0` at the formula baseline and positive Y downward).
@@ -147,11 +148,27 @@ impl ScaledMathConstants {
     }
 }
 
+const MATH_CACHE_MAX_ENTRIES: usize = 512;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct MathCacheKey {
+    tex: String,
+    font_size_bits: u32,
+    display_style: bool,
+}
+
+#[derive(Default)]
+struct MathLayoutCache {
+    entries: HashMap<MathCacheKey, (u64, Arc<MathLayout>)>,
+    tick: u64,
+}
+
 /// Pure-Rust OpenType `MATH` layout engine backed by a MATH-table font (`STIXTwoMath-Regular.otf`).
 #[derive(Clone)]
 pub struct MathLayoutEngine {
     font_data: Arc<Vec<u8>>,
     font_index: u32,
+    cache: Arc<RwLock<MathLayoutCache>>,
 }
 
 struct MathLayoutCtx<'a> {
@@ -166,6 +183,7 @@ impl MathLayoutEngine {
         Self {
             font_data,
             font_index,
+            cache: Arc::new(RwLock::new(MathLayoutCache::default())),
         }
     }
 
@@ -177,8 +195,46 @@ impl MathLayoutEngine {
             .is_some()
     }
 
+    /// Parses and lays out `tex` at `font_size` in either `display_style` (`$$...$$`) or inline
+    /// (`$...$`), returning a shared cached `Arc<MathLayout>` on repeat hits.
+    pub fn layout_cached(&self, tex: &str, font_size: f32, display_style: bool) -> Arc<MathLayout> {
+        let key = MathCacheKey {
+            tex: tex.to_owned(),
+            font_size_bits: font_size.to_bits(),
+            display_style,
+        };
+        if let Ok(cache) = self.cache.read()
+            && let Some((_, layout)) = cache.entries.get(&key)
+        {
+            return Arc::clone(layout);
+        }
+        let built = Arc::new(self.layout_uncached(tex, font_size, display_style));
+        if let Ok(mut cache) = self.cache.write() {
+            cache.tick = cache.tick.wrapping_add(1);
+            let tick = cache.tick;
+            if cache.entries.len() >= MATH_CACHE_MAX_ENTRIES {
+                let mut ages: Vec<(MathCacheKey, u64)> = cache
+                    .entries
+                    .iter()
+                    .map(|(k, &(t, _))| (k.clone(), t))
+                    .collect();
+                ages.sort_unstable_by_key(|&(_, t)| t);
+                let drop_count = ages.len() / 4;
+                for (old_k, _) in ages.into_iter().take(drop_count.max(1)) {
+                    cache.entries.remove(&old_k);
+                }
+            }
+            cache.entries.insert(key, (tick, Arc::clone(&built)));
+        }
+        built
+    }
+
     /// Parses and lays out `tex` at `font_size` in either `display_style` (`$$...$$`) or inline (`$...$`).
     pub fn layout(&self, tex: &str, font_size: f32, display_style: bool) -> MathLayout {
+        (*self.layout_cached(tex, font_size, display_style)).clone()
+    }
+
+    fn layout_uncached(&self, tex: &str, font_size: f32, display_style: bool) -> MathLayout {
         let Ok(font) = FontRef::from_index(&self.font_data, self.font_index) else {
             return MathLayout {
                 width: 0.0,
@@ -1032,4 +1088,23 @@ fn lookup_latex_symbol(name: &str) -> Option<char> {
         "cdots" => '⋯',
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn math_layout_cached_reuses_arc_and_distinguishes_inputs() {
+        let engine = MathLayoutEngine::new(Arc::new(Vec::new()), 0);
+        let a = engine.layout_cached(r"\frac{1}{2}", 18.0, true);
+        let b = engine.layout_cached(r"\frac{1}{2}", 18.0, true);
+        assert!(Arc::ptr_eq(&a, &b));
+
+        let c = engine.layout_cached(r"\frac{1}{2}", 18.0, false);
+        assert!(!Arc::ptr_eq(&a, &c));
+
+        let d = engine.layout_cached(r"\frac{1}{2}", 14.0, true);
+        assert!(!Arc::ptr_eq(&a, &d));
+    }
 }
