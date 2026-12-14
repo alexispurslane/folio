@@ -104,30 +104,22 @@ pub fn rgba_alpha(c: [f32; 4], alpha: f32) -> Color {
     Color::from_rgba(c[0], c[1], c[2], c[3] * alpha)
 }
 
-fn srgb_luminance(c: [f32; 4]) -> f32 {
-    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
-}
-
-/// Returns `true` when the active theme uses a dark paper surface (such as Dark Ink).
+/// Returns `true` when the active theme uses a dark paper surface (such as Dark Ink or OLED Black).
 pub fn is_dark_palette(p: ThemePalette) -> bool {
-    srgb_luminance(p.paper) < 0.4
+    p.is_dark()
 }
 
 /// Returns a high-contrast foreground color suitable for text drawn over `p.accent`.
 ///
 /// Guarantees readable primary buttons across light, sepia, and dark themes.
 pub fn on_accent_color(p: ThemePalette) -> Color {
-    if srgb_luminance(p.accent) < 0.42 {
-        Color::WHITE
-    } else {
-        rgba(p.paper)
-    }
+    rgba(p.contrasting_ink(p.accent))
 }
 
 /// Returns the background tint for an inline misspelled-word token pill with
 /// readable contrast against `p.spell_error` across all themes.
 pub fn spell_badge_bg(p: ThemePalette) -> Color {
-    let alpha = if is_dark_palette(p) { 0.50 } else { 0.85 };
+    let alpha = if is_dark_palette(p) { 0.40 } else { 0.65 };
     rgba_alpha(p.spell_focus_bg, alpha)
 }
 
@@ -164,23 +156,9 @@ fn control_button_bg(p: ThemePalette, hovered: bool) -> Color {
     }
 }
 
-/// Crisp physical outline for secondary buttons and dropdown triggers (stronger than flat hairlines).
+/// Crisp physical outline for secondary buttons and dropdown triggers meeting SC 1.4.11 (`>= 3.0:1`).
 fn control_button_border(p: ThemePalette) -> Color {
-    if is_dark_palette(p) {
-        Color::from_rgba(
-            (p.border[0] + 0.06).clamp(0.0, 1.0),
-            (p.border[1] + 0.06).clamp(0.0, 1.0),
-            (p.border[2] + 0.06).clamp(0.0, 1.0),
-            1.0,
-        )
-    } else {
-        Color::from_rgba(
-            (p.border[0] * 0.90).clamp(0.0, 1.0),
-            (p.border[1] * 0.90).clamp(0.0, 1.0),
-            (p.border[2] * 0.90).clamp(0.0, 1.0),
-            1.0,
-        )
-    }
+    rgba(p.control_border())
 }
 
 /// Readable chevron affordance color for dropdown triggers.
@@ -375,6 +353,14 @@ fn button_style_for_status(
     inactive_text: [f32; 4],
     border: Border,
 ) -> button::Style {
+    if matches!(status, button::Status::Disabled) {
+        return button::Style {
+            background: None,
+            text_color: rgba(p.dimmed_ink),
+            border,
+            ..button::Style::default()
+        };
+    }
     let bg = if active {
         Some(Background::Color(rgba(p.selection)))
     } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
@@ -393,6 +379,18 @@ fn button_style_for_status(
 /// Solid high-contrast primary action button (one per decision surface, such as
 /// `Replace`, `Fix`, `Save changes`, or `Connect`).
 pub fn primary_button_style(status: button::Status, p: ThemePalette) -> button::Style {
+    if matches!(status, button::Status::Disabled) {
+        return button::Style {
+            background: Some(Background::Color(rgba_alpha(p.accent, 0.35))),
+            text_color: rgba(p.dimmed_ink),
+            border: Border {
+                color: rgba(p.border),
+                width: 1.0,
+                radius: 6.0.into(),
+            },
+            ..button::Style::default()
+        };
+    }
     let fg = on_accent_color(p);
     let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
     let fill = if hovered {
@@ -438,11 +436,8 @@ pub fn danger_primary_button<'a, Message: Clone + 'a>(
     focused: bool,
     p: ThemePalette,
 ) -> Element<'a, Message> {
-    let fg = if srgb_luminance(p.spell_error) < 0.52 {
-        Color::WHITE
-    } else {
-        rgba(p.paper)
-    };
+    let opaque_danger = [p.spell_error[0], p.spell_error[1], p.spell_error[2], 1.0];
+    let fg = rgba(p.contrasting_ink(opaque_danger));
     button(
         text(label.into())
             .size(11.5)
@@ -451,11 +446,23 @@ pub fn danger_primary_button<'a, Message: Clone + 'a>(
     )
     .padding([4, 10])
     .style(move |_, status| {
+        if matches!(status, button::Status::Disabled) {
+            return button::Style {
+                background: Some(Background::Color(rgba_alpha(opaque_danger, 0.35))),
+                text_color: rgba(p.dimmed_ink),
+                border: Border {
+                    color: rgba(p.border),
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..button::Style::default()
+            };
+        }
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         let fill = if hovered {
-            solid_hover_color(p.spell_error, p)
+            solid_hover_color(opaque_danger, p)
         } else {
-            rgba(p.spell_error)
+            rgba(opaque_danger)
         };
         let ring_color = if focused {
             if is_dark_palette(p) {
@@ -503,6 +510,18 @@ pub fn secondary_button<'a, Message: Clone + 'a>(
 /// Secondary button style shared by text buttons, icon-plus-label actions, and
 /// compact stepper buttons.
 pub fn secondary_button_style(status: button::Status, p: ThemePalette) -> button::Style {
+    if matches!(status, button::Status::Disabled) {
+        return button::Style {
+            background: Some(Background::Color(rgba(p.chrome_bg))),
+            text_color: rgba(p.dimmed_ink),
+            border: Border {
+                color: rgba(p.border),
+                width: 1.0,
+                radius: 6.0.into(),
+            },
+            ..button::Style::default()
+        };
+    }
     let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
     button::Style {
         background: Some(Background::Color(control_button_bg(p, hovered))),
@@ -637,6 +656,18 @@ pub fn chrome_toggle_style(active: bool, status: button::Status, p: ThemePalette
 
 /// Borderless style for tab and picker toggles with soft `p.selection` tint when active.
 pub fn tab_toggle_style(active: bool, status: button::Status, p: ThemePalette) -> button::Style {
+    if matches!(status, button::Status::Disabled) {
+        return button::Style {
+            background: Some(Background::Color(rgba(p.chrome_bg))),
+            text_color: rgba(p.dimmed_ink),
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: 6.0.into(),
+            },
+            ..button::Style::default()
+        };
+    }
     let bg = if active {
         rgba(p.selection)
     } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
@@ -709,6 +740,7 @@ pub fn ghost_button_style(text_col: [f32; 4]) -> button::Style {
 
 /// Full-width hoverable row style used in File menus, context menus, Outline, and pickers.
 pub fn menu_row_style(status: button::Status, p: ThemePalette) -> button::Style {
+    let disabled = matches!(status, button::Status::Disabled);
     let bg = match status {
         button::Status::Hovered | button::Status::Pressed => {
             Some(Background::Color(rgba(p.code_bg)))
@@ -717,7 +749,7 @@ pub fn menu_row_style(status: button::Status, p: ThemePalette) -> button::Style 
     };
     button::Style {
         background: bg,
-        text_color: rgba(p.ink),
+        text_color: rgba(if disabled { p.dimmed_ink } else { p.ink }),
         border: Border {
             radius: 6.0.into(),
             ..Border::default()
@@ -1073,41 +1105,45 @@ pub fn text_field<'a, Message: Clone + 'a>(
         .style(move |_, status| text_input_style(status, p))
 }
 
-/// Standard Folio text input style with focus ring on `p.accent`.
+/// Standard Folio text input style with focus ring on `p.accent` and SC 1.4.11 resting border.
 pub fn text_input_style(status: text_input::Status, p: ThemePalette) -> text_input::Style {
+    let disabled = matches!(status, text_input::Status::Disabled);
     let border_col = match status {
         text_input::Status::Focused { .. } => rgba(p.accent),
-        _ => rgba(p.border),
+        text_input::Status::Disabled => rgba(p.border),
+        _ => rgba(p.control_border()),
     };
     text_input::Style {
-        background: Background::Color(rgba(p.paper)),
+        background: Background::Color(rgba(if disabled { p.chrome_bg } else { p.paper })),
         border: Border {
             color: border_col,
             width: 1.0,
             radius: 6.0.into(),
         },
-        icon: rgba(p.muted_ink),
-        placeholder: rgba(p.muted_ink),
-        value: rgba(p.ink),
+        icon: rgba(if disabled { p.dimmed_ink } else { p.muted_ink }),
+        placeholder: rgba(if disabled { p.dimmed_ink } else { p.muted_ink }),
+        value: rgba(if disabled { p.dimmed_ink } else { p.ink }),
         selection: rgba(p.selection),
     }
 }
 
 /// Standard Folio multi-line text editor style matching [`text_input_style`].
 pub fn text_editor_style(status: text_editor::Status, p: ThemePalette) -> text_editor::Style {
+    let disabled = matches!(status, text_editor::Status::Disabled);
     let border_col = match status {
         text_editor::Status::Focused { .. } => rgba(p.accent),
-        _ => rgba(p.border),
+        text_editor::Status::Disabled => rgba(p.border),
+        _ => rgba(p.control_border()),
     };
     text_editor::Style {
-        background: Background::Color(rgba(p.paper)),
+        background: Background::Color(rgba(if disabled { p.chrome_bg } else { p.paper })),
         border: Border {
             color: border_col,
             width: 1.0,
             radius: 6.0.into(),
         },
-        placeholder: rgba(p.muted_ink),
-        value: rgba(p.ink),
+        placeholder: rgba(if disabled { p.dimmed_ink } else { p.muted_ink }),
+        value: rgba(if disabled { p.dimmed_ink } else { p.ink }),
         selection: rgba(p.selection),
     }
 }
@@ -1147,6 +1183,9 @@ where
 /// Standard Folio dropdown trigger style matching [`secondary_button_style`] so
 /// dropdowns read as interactive button controls rather than flat chrome boxes.
 pub fn dropdown_trigger_style(status: button::Status, p: ThemePalette) -> button::Style {
+    if matches!(status, button::Status::Disabled) {
+        return secondary_button_style(status, p);
+    }
     let active = matches!(status, button::Status::Hovered | button::Status::Pressed);
     let border_col = if active {
         rgba(p.accent)
@@ -1201,30 +1240,38 @@ pub fn checkbox_option<'a, Message: 'a>(
 
 /// Standard Folio checkbox style.
 pub fn checkbox_style(status: checkbox::Status, p: ThemePalette) -> checkbox::Style {
-    let (is_checked, hovered) = match status {
-        checkbox::Status::Active { is_checked } => (is_checked, false),
-        checkbox::Status::Hovered { is_checked } => (is_checked, true),
-        checkbox::Status::Disabled { is_checked } => (is_checked, false),
+    let (is_checked, hovered, disabled) = match status {
+        checkbox::Status::Active { is_checked } => (is_checked, false, false),
+        checkbox::Status::Hovered { is_checked } => (is_checked, true, false),
+        checkbox::Status::Disabled { is_checked } => (is_checked, false, true),
     };
     checkbox::Style {
-        background: Background::Color(if is_checked {
+        background: Background::Color(if disabled {
+            rgba_alpha(if is_checked { p.accent } else { p.chrome_bg }, 0.45)
+        } else if is_checked {
             rgba(p.accent)
         } else if hovered {
             rgba(p.chrome_bg)
         } else {
             rgba(p.paper)
         }),
-        icon_color: on_accent_color(p),
+        icon_color: if disabled {
+            rgba(p.dimmed_ink)
+        } else {
+            on_accent_color(p)
+        },
         border: Border {
-            color: if is_checked || hovered {
+            color: if disabled {
+                rgba(p.border)
+            } else if is_checked || hovered {
                 rgba(p.accent)
             } else {
-                rgba(p.border)
+                rgba(p.control_border())
             },
             width: 1.25,
             radius: 4.0.into(),
         },
-        text_color: Some(rgba(p.ink)),
+        text_color: Some(rgba(if disabled { p.dimmed_ink } else { p.ink })),
     }
 }
 
@@ -1268,12 +1315,16 @@ pub fn format_compact_badge_count(count: usize) -> String {
 }
 
 /// Compact pill count badge used on Inspector tabs and the Outline header.
+///
+/// Automatically computes a WCAG AA foreground ink from `bg` via `p.contrasting_ink` so
+/// callers cannot accidentally render low-contrast text on bright amber or coral pills.
 pub fn count_badge<'a, Message: 'a>(
     count: usize,
     bg: [f32; 4],
-    fg: Color,
+    p: ThemePalette,
     border: Option<[f32; 4]>,
 ) -> Element<'a, Message> {
+    let fg = rgba(p.contrasting_ink(bg));
     container(
         text(format_compact_badge_count(count))
             .size(9.5)

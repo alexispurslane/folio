@@ -476,8 +476,7 @@ impl FolioApp {
 
         let mut content = column![top].spacing(2);
         if let Some(sub) = subtitle {
-            let sub_color = if dimmed { p.dimmed_ink } else { p.muted_ink };
-            content = content.push(text(sub).size(10.5).color(kit::rgba(sub_color)));
+            content = content.push(text(sub).size(10.5).color(kit::rgba(p.muted_ink)));
         }
 
         let mut row_btn =

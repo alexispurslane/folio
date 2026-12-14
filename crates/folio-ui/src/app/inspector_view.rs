@@ -14,7 +14,7 @@ use folio_cite::{BibliographyPlacement, CitationStyle, LibraryFilter};
 use folio_core::CalloutKind;
 use folio_spell::{DocSpellIssue, ScriptLintKind, SpellIssueKind};
 use iced::widget::{Id, button, column, container, row, scrollable, space, text};
-use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
+use iced::{Alignment, Background, Border, Element, Length, Padding};
 use std::sync::Arc;
 
 /// Fixed logical width of the left Document sidebar (`Outline`, `Search`, `Spelling`).
@@ -49,7 +49,7 @@ fn view_sidebar_tab<'a>(
     .spacing(4)
     .align_y(Alignment::Center);
     if badge_count > 0 {
-        inner = inner.push(kit::count_badge(badge_count, badge_col, Color::WHITE, None));
+        inner = inner.push(kit::count_badge(badge_count, badge_col, p, None));
     }
     container(
         button(container(inner).width(Length::Fill).center_x(Length::Fill))
@@ -759,7 +759,10 @@ impl FolioApp {
         } else if !dict_loaded {
             ("Dictionary not loaded", kit::rgba(p.muted_ink))
         } else {
-            ("Live check active", Color::from_rgb(0.12, 0.56, 0.31))
+            (
+                "Live check active",
+                kit::rgba(p.semantic_status_colors().success),
+            )
         };
 
         let header = row![
