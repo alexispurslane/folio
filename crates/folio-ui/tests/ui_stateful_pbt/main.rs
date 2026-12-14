@@ -21,7 +21,7 @@ use fixtures::{
 };
 use folio_ui::settings::AppSettings;
 use model::ReferenceUiModel;
-use oracles::{StepCheckCtx, assert_app_matches_model};
+use oracles::{DocBlockIdBijection, StepCheckCtx, assert_app_matches_model};
 use proptest::prelude::*;
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -31,9 +31,16 @@ use std::time::Instant;
 use sub_driver::IcedSubscriptionDriver;
 use tempfile::TempDir;
 
-fn should_verify_render_cache(action: &UiAction, is_large_doc: bool) -> bool {
-    if is_large_doc {
-        return matches!(
+fn should_verify_render_cache(action: &UiAction, step_idx: usize, is_large_doc: bool) -> bool {
+    if !is_large_doc {
+        // Verify cached vs fresh uncached rendering on every settled step for standard documents
+        // so no mutating action can ever slip past a whitelist.
+        return true;
+    }
+    // On >512-block documents, verify on every viewport, setting, structural, or worker-drain step
+    // plus every 4th step unconditionally.
+    step_idx.is_multiple_of(4)
+        || matches!(
             action,
             UiAction::DrainWorkerEvents
                 | UiAction::OpenLargeFixture
@@ -42,61 +49,11 @@ fn should_verify_render_cache(action: &UiAction, is_large_doc: bool) -> bool {
                 | UiAction::JumpToBlock(_)
                 | UiAction::MutateSetting(_)
                 | UiAction::PaletteRunCommand { .. }
-        );
-    }
-    matches!(
-        action,
-        UiAction::NewTab
-            | UiAction::OpenFixtureOrSaved(_)
-            | UiAction::SelectTab { .. }
-            | UiAction::CloseTab { .. }
-            | UiAction::DragTab { .. }
-            | UiAction::SplitPaneKeyboard { .. }
-            | UiAction::FocusNextPane
-            | UiAction::FocusPaneClick(_)
-            | UiAction::NextTabKeyboard
-            | UiAction::CloseTabKeyboard
-            | UiAction::CloseCurrentPane
-            | UiAction::KeepOnlyCurrentPane
-            | UiAction::TypeInBlock { .. }
-            | UiAction::PressEnter { .. }
-            | UiAction::PressBackspace { .. }
-            | UiAction::InsertBlock { .. }
-            | UiAction::ConvertBlock { .. }
-            | UiAction::DuplicateBlock(_)
-            | UiAction::DeleteBlock(_)
-            | UiAction::MoveBlock { .. }
-            | UiAction::MoveSelectedBlocks { .. }
-            | UiAction::ConvertSelectedBlocks { .. }
-            | UiAction::ConvertBlocksToMetadata { .. }
-            | UiAction::MoveDocumentMapBlocks { .. }
-            | UiAction::ReplaceFocusedSearchMatch
-            | UiAction::ReplaceAllSearchMatches
-            | UiAction::ApplySpellSuggestion { .. }
-            | UiAction::AutoCorrectAllIssues
-            | UiAction::CiteBookmarkKey(_)
-            | UiAction::ContextUndo
-            | UiAction::ContextRedo
-            | UiAction::MutateSetting(_)
-            | UiAction::PaletteRunCommand { .. }
-            | UiAction::ActivateLink(_)
-            | UiAction::InsertScriptBlock { .. }
-            | UiAction::SmartTab
-            | UiAction::ToggleDualDialogue { .. }
-            | UiAction::AltLineCycle { .. }
-            | UiAction::RenameCharacter { .. }
-            | UiAction::DragOutlineSection { .. }
-            | UiAction::SetSearchBlockScope { .. }
-            | UiAction::TogglePageBreaks
-            | UiAction::ToggleSpeakerFocus { .. }
-            | UiAction::EditTitlePage { .. }
-            | UiAction::InsertEntityTag { .. }
-            | UiAction::CreateEntityViaAutocomplete { .. }
-            | UiAction::EditOrAddEntity { .. }
-            | UiAction::CloseTabWithChoice { .. }
-            | UiAction::RequestQuitWithChoice { .. }
-            | UiAction::Relaunch { .. }
-    )
+                | UiAction::ToggleDocumentMapSection(_)
+                | UiAction::ToggleBlockFlag { .. }
+                | UiAction::ToggleSpeakerFocus { .. }
+                | UiAction::TogglePageBreaks
+        )
 }
 
 fn run_swarm_trace(
@@ -147,7 +104,7 @@ fn run_swarm_trace(
 
     let mut block_id_oracle: std::collections::HashMap<
         folio_ui::workspace::DocId,
-        std::collections::HashMap<u64, u64>,
+        DocBlockIdBijection,
     > = std::collections::HashMap::new();
 
     assert_app_matches_model(
@@ -177,7 +134,7 @@ fn run_swarm_trace(
         total_actions.fetch_add(1, Ordering::Relaxed);
         let settled = action_requires_settle(action, async_mode) || i + 1 == actions.len();
         let is_large = model.active_doc().blocks.len() > 512;
-        let check_cache = settled && should_verify_render_cache(action, is_large);
+        let check_cache = settled && should_verify_render_cache(action, i + 1, is_large);
         assert_app_matches_model(
             &mut app,
             &model,

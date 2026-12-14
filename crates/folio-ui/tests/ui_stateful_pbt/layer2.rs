@@ -465,20 +465,20 @@ fn select_dropdown_option_through_view(
 }
 
 fn dismiss_overlays_via_ui(app: &mut FolioApp) {
-    if app.is_command_palette_open()
-        || app.inspect_ui_state().overlays.file_menu_open
-        || app.is_session_timer_popover_open()
-        || app.is_edit_entity_modal_open()
-        || app.is_publish_dialog_open()
-        || app.active_autocomplete_snapshot().is_some()
-    {
+    if app.inspect_ui_state().overlays.settings_open {
+        click_id_through_view(app, "settings-close").expect("click Settings close button");
+    }
+    for _ in 0..4 {
+        if !app.shortcut_context().has_dismissable_overlay
+            && !app.inspect_ui_state().overlays.file_menu_open
+            && app.active_autocomplete_snapshot().is_none()
+        {
+            break;
+        }
         send_key_through_view(
             app,
             key_press_named(keyboard::key::Named::Escape, keyboard::Modifiers::empty()),
         );
-    }
-    if app.inspect_ui_state().overlays.settings_open {
-        click_id_through_view(app, "settings-close").expect("click Settings close button");
     }
 }
 
@@ -512,13 +512,38 @@ fn click_focused_editor_canvas(app: &mut FolioApp, step: usize) {
             .find(iced_test::selector::id(canvas_id.clone()))
             .unwrap_or_else(|e| panic!("find editor canvas {canvas_id:?} failed: {e:?}"))
             .bounds();
-        // Stay inside the prose column: clear of the left drag gripper (< 48 px) and clear
-        // of right-margin comment decks / narrow-gutter pills.
+        // Stay inside the prose column: clear of the left drag gripper (< 48 px),
+        // clear of right-margin comment decks / narrow-gutter pills, and below any
+        // rendered opaque DocumentMetadata card.
+        let card_bounds = sim
+            .find(iced_test::selector::id(METADATA_CARD_ID))
+            .ok()
+            .map(|t| t.bounds());
         let left_pad = 56.0_f32.min(bounds.width * 0.25);
         let max_x_span = ((bounds.width * 0.45).min(220.0) - left_pad).max(1.0) as usize;
-        let max_dy = (bounds.height - 32.0).max(1.0) as usize;
-        let x = bounds.x + left_pad + ((step * 37) % max_x_span) as f32;
-        let y = bounds.y + 16.0 + ((step * 29) % max_dy) as f32;
+        let min_y = card_bounds
+            .map_or(bounds.y + 16.0, |mb| (mb.y + mb.height + 12.0).max(bounds.y + 16.0));
+        let (x, y) = if min_y + 12.0 < bounds.y + bounds.height {
+            let max_dy = (bounds.y + bounds.height - min_y - 12.0).max(1.0) as usize;
+            (
+                bounds.x + left_pad + ((step * 37) % max_x_span) as f32,
+                min_y + ((step * 29) % max_dy) as f32,
+            )
+        } else if let Some(mb) = card_bounds {
+            // Card fills pane height: click the canvas gutter outside the opaque card.
+            let gutter_x = if mb.x - bounds.x >= 8.0 {
+                bounds.x + 4.0
+            } else {
+                (bounds.x + bounds.width - 4.0).max(bounds.x + 2.0)
+            };
+            (gutter_x, bounds.y + (bounds.height * 0.5).clamp(4.0, bounds.height - 4.0))
+        } else {
+            let max_dy = (bounds.height - 32.0).max(1.0) as usize;
+            (
+                bounds.x + left_pad + ((step * 37) % max_x_span) as f32,
+                bounds.y + 16.0 + ((step * 29) % max_dy) as f32,
+            )
+        };
         sim.point_at(Point::new(x, y));
         let _ = sim.simulate(iced_test::simulator::click());
         sim.into_messages().collect::<Vec<_>>()
@@ -707,6 +732,25 @@ fn assert_iced_autosave_hud(
     }
 }
 
+fn expected_status_hud_pages(app: &FolioApp, words: usize) -> usize {
+    if app.active_doc_script_block_count() == 0 {
+        return if words == 0 { 0 } else { words.div_ceil(250) };
+    }
+    let Some(open) = app
+        .workspace
+        .active_tab_of(app.workspace.focused_pane)
+        .and_then(|t| app.documents.get(&t.doc_id))
+    else {
+        return 0;
+    };
+    let doc_snap = open.doc.snapshot();
+    folio_typo::compute_screenplay_page_breaks(
+        &doc_snap,
+        &folio_typo::ScreenplayPdfOptions::default(),
+    )
+    .total_body_pages
+}
+
 fn assert_iced_hud_and_sidebars(
     sim: &mut iced_test::Simulator<'_, Message>,
     app: &FolioApp,
@@ -715,38 +759,6 @@ fn assert_iced_hud_and_sidebars(
 ) {
     let words = snap.active_doc_word_count;
     let paragraphs = snap.active_doc_paragraph_count;
-    let pages = if app.active_doc_script_block_count() > 0 {
-        let active_tab = app.workspace.active_tab_of(app.workspace.focused_pane);
-        if let Some((_, map)) = active_tab
-            .and_then(|t| app.documents.get(&t.doc_id))
-            .and_then(|d| d.screenplay_page_breaks.as_ref())
-            && !map.runs.is_empty()
-        {
-            map.total_body_pages
-        } else {
-            let pane_w = active_tab
-                .and_then(|t| app.tab_models.get(&t.tab_id))
-                .map_or(1280.0, |m| m.last_viewport_width.max(240.0));
-            let frame_typo = folio_typo::clamped_frame_typography(&app.typo, pane_w);
-            let page_h =
-                f64::from(folio_typo::screenplay_page_body_height_px(&frame_typo)).max(64.0);
-            let non_omitted_h = active_tab
-                .and_then(|t| app.tab_models.get(&t.tab_id))
-                .map_or(0.0, |m| {
-                    m.doc
-                        .read(|d| d.non_omitted_height_between(0, d.block_count()))
-                });
-            if non_omitted_h <= 0.0 {
-                0
-            } else {
-                (non_omitted_h / page_h).ceil() as usize
-            }
-        }
-    } else if words == 0 {
-        0
-    } else {
-        words.div_ceil(250)
-    };
     let read_mins = if words == 0 { 0 } else { words.div_ceil(230) };
     let word_label = if words == 1 { "word" } else { "words" };
     let para_label = if paragraphs == 1 {
@@ -754,6 +766,7 @@ fn assert_iced_hud_and_sidebars(
     } else {
         "paragraphs"
     };
+    let pages = expected_status_hud_pages(app, words);
     let page_label = if pages == 1 { "page" } else { "pages" };
     if snap.persisted_settings.show_status_bar {
         let expected_stats = format!(
@@ -1349,6 +1362,55 @@ fn run_workbench_button_interaction(app: &mut FolioApp) {
     }
 }
 
+fn run_edit_active_doc_and_verify_view(app: &mut FolioApp, step: usize, choice: usize) {
+    dismiss_overlays_via_ui(app);
+    click_focused_editor_canvas(app, step);
+    let before_blocks = app.inspect_ui_state().active_doc_blocks;
+    let on_metadata_block = app
+        .active_tab_cursor_and_mark()
+        .and_then(|(cur, _)| before_blocks.get(cur.block))
+        .is_some_and(|(bt, _)| *bt == BlockType::DocumentMetadata);
+    if on_metadata_block && before_blocks.len() > 1 {
+        send_key_through_view(
+            app,
+            key_press_named(keyboard::key::Named::ArrowDown, keyboard::Modifiers::empty()),
+        );
+    }
+    if before_blocks.len() <= 1
+        && before_blocks
+            .first()
+            .is_some_and(|(bt, _)| *bt == BlockType::DocumentMetadata)
+    {
+        return;
+    }
+    let type_msgs: Vec<Message> = {
+        let mut sim = build_sim(app);
+        match choice % 2 {
+            0 => {
+                sim.typewrite(" extra words");
+            }
+            _ => {
+                let titles = ["Axiom One", "Proof Sketch", "Closing Note", "Lemma"];
+                let heading = format!("## {}", titles[choice % titles.len()]);
+                let _ = sim.simulate([
+                    key_press_named(
+                        keyboard::key::Named::End,
+                        keyboard::Modifiers::empty(),
+                    ),
+                    key_press_named(
+                        keyboard::key::Named::Enter,
+                        keyboard::Modifiers::empty(),
+                    ),
+                ]);
+                sim.typewrite(&heading);
+            }
+        }
+        sim.into_messages().collect()
+    };
+    apply_messages(app, type_msgs);
+    assert_ne!(app.inspect_ui_state().active_doc_blocks, before_blocks);
+}
+
 fn run_sidebar_and_editor_interaction(
     app: &mut FolioApp,
     step: usize,
@@ -1429,35 +1491,7 @@ fn run_sidebar_and_editor_interaction(
             run_command_palette_interaction(app, step, *choice, *focus_source);
         }
         ViewInteraction::EditActiveDocAndVerifyView(choice) => {
-            dismiss_overlays_via_ui(app);
-            click_focused_editor_canvas(app, step);
-            let before_blocks = app.inspect_ui_state().active_doc_blocks;
-            let type_msgs: Vec<Message> = {
-                let mut sim = build_sim(app);
-                match choice % 2 {
-                    0 => {
-                        sim.typewrite(" extra words");
-                    }
-                    _ => {
-                        let titles = ["Axiom One", "Proof Sketch", "Closing Note", "Lemma"];
-                        let heading = format!("## {}", titles[choice % titles.len()]);
-                        let _ = sim.simulate([
-                            key_press_named(
-                                keyboard::key::Named::End,
-                                keyboard::Modifiers::empty(),
-                            ),
-                            key_press_named(
-                                keyboard::key::Named::Enter,
-                                keyboard::Modifiers::empty(),
-                            ),
-                        ]);
-                        sim.typewrite(&heading);
-                    }
-                }
-                sim.into_messages().collect()
-            };
-            apply_messages(app, type_msgs);
-            assert_ne!(app.inspect_ui_state().active_doc_blocks, before_blocks);
+            run_edit_active_doc_and_verify_view(app, step, *choice);
         }
         ViewInteraction::PressEscapeKey => {
             let had_file_menu = app.inspect_ui_state().overlays.file_menu_open;
@@ -1474,7 +1508,9 @@ fn run_sidebar_and_editor_interaction(
                 assert!(!snap.overlays.settings_open);
             }
         }
-        _ => {}
+        other => unreachable!(
+            "sidebar/editor handler only accepts variants routed by dispatch_view_interaction: {other:?}"
+        ),
     }
 }
 
@@ -1623,8 +1659,17 @@ fn run_link_view_interaction(
     };
     let lx = (cb.width * 0.15).clamp(6.0, 32.0);
     let lw = (cb.width - lx - 6.0).clamp(20.0, 120.0);
-    let max_ly = (cb.height - 26.0).max(8.0);
-    let ly = (cb.height * 0.45).clamp(8.0, max_ly.min(260.0));
+    let min_ly = if let Ok(card) = build_sim(app).find(iced_test::selector::id(METADATA_CARD_ID)) {
+        let mb = card.bounds();
+        ((mb.y + mb.height) - cb.y + 8.0).max(8.0)
+    } else {
+        8.0
+    };
+    let max_ly = cb.height - 26.0;
+    if min_ly > max_ly {
+        return;
+    }
+    let ly = (cb.height * 0.45).clamp(min_ly, max_ly.min(min_ly.max(260.0)));
     let link_local_rect = (lx, ly, lw, 22.0);
     let click_pt = Point::new(cb.x + lx + lw * 0.5, cb.y + ly + 10.0);
     let before_ext = opened_external.lock().expect("opener lock").len();
@@ -2063,50 +2108,16 @@ proptest! {
         sub_driver.borrow_mut().sync(&app);
         assert_iced_view_reflects_app_state(&app, 0);
 
+        let ctx = Layer2RunCtx {
+            paths: &paths,
+            opened_external: &opened_external,
+            sub_driver: &sub_driver,
+        };
         for (step, interaction) in interactions.iter().enumerate() {
-            match interaction {
-                ViewInteraction::OpenFileMenuAndSwitchSubmenus { test_padding_click } => {
-                    run_file_menu_interaction(&mut app, step, *test_padding_click);
-                }
-                ViewInteraction::OpenSettingsAndClickNav(tab) => {
-                    run_settings_nav_interaction(&mut app, *tab);
-                }
-                ViewInteraction::ClickTypographyControl(_)
-                | ViewInteraction::ClickWritingControl(_)
-                | ViewInteraction::ClickCitationsDefaultPlacement(_) => {
-                    run_settings_control_interaction(&mut app, step, interaction);
-                }
-                ViewInteraction::DragSecondTabOntoDropZone {
-                    target_pane_slot,
-                    zone,
-                } => {
-                    run_tab_drag_interaction(&mut app, step, *target_pane_slot, *zone);
-                }
-                ViewInteraction::HoverAndActivateUnfocusedLink(choice) => {
-                    run_link_view_interaction(&mut app, &paths, &opened_external, step, *choice);
-                }
-                ViewInteraction::EditSelectionLinkWithShiftAndColon => {
-                    run_selection_link_shift_interaction(&mut app, step);
-                }
-                ViewInteraction::FlagBlockAndEditMarginComment(choice) => {
-                    run_flag_block_margin_comment_interaction(&mut app, step, *choice);
-                }
-                ViewInteraction::VerifyEntitiesInspectorTab
-                | ViewInteraction::ClickUnfocusedEntityTag
-                | ViewInteraction::VerifySearchBlockScopeDropdown
-                | ViewInteraction::DriveSpeakerFocusPass
-                | ViewInteraction::ToggleSessionTimerPopover
-                | ViewInteraction::OpenScriptBlockPicker { .. }
-                | ViewInteraction::TriggerScriptAutocomplete { .. }
-                | ViewInteraction::OpenUnicodePickerAndPick { .. }
-                | ViewInteraction::AutosaveAndUnsavedDialog { .. }
-                | ViewInteraction::ExerciseIntegrationsSettings(_)
-                | ViewInteraction::ExercisePublishModal { .. } => {
-                    run_screenwriting_view_interaction(&mut app, &sub_driver, step, interaction);
-                }
-                _ => run_sidebar_and_editor_interaction(&mut app, step, interaction),
+            dispatch_view_interaction(&mut app, &ctx, step, interaction);
+            if app.active_doc_script_block_count() > 0 {
+                sub_driver.borrow_mut().settle_workers(&mut app);
             }
-
             sub_driver.borrow_mut().sync(&app);
             assert_iced_view_reflects_app_state(&app, step + 1);
             let _ = HashSet::<PaneId>::from_iter(app.workspace.pane_ids());
@@ -2125,24 +2136,70 @@ proptest! {
     }
 }
 
-fn run_screenwriting_view_interaction(
+struct Layer2RunCtx<'a, 'rt> {
+    paths: &'a crate::fixtures::FixturePaths,
+    opened_external: &'a Arc<Mutex<Vec<String>>>,
+    sub_driver: &'a RefCell<IcedSubscriptionDriver<'rt>>,
+}
+
+/// Single exhaustive Layer 2 dispatcher shared by the randomized proptest and deterministic
+/// replay tests. Has zero wildcard `_ =>` arms so adding a `ViewInteraction` without wiring it
+/// fails to compile.
+fn dispatch_view_interaction(
     app: &mut FolioApp,
-    sub_driver: &RefCell<IcedSubscriptionDriver<'_>>,
+    ctx: &Layer2RunCtx<'_, '_>,
     step: usize,
     interaction: &ViewInteraction,
 ) {
     match interaction {
+        ViewInteraction::OpenFileMenuAndSwitchSubmenus { test_padding_click } => {
+            run_file_menu_interaction(app, step, *test_padding_click);
+        }
+        ViewInteraction::OpenSettingsAndClickNav(tab) => {
+            run_settings_nav_interaction(app, *tab);
+        }
+        ViewInteraction::ClickTypographyControl(_)
+        | ViewInteraction::ClickWritingControl(_)
+        | ViewInteraction::ClickCitationsDefaultPlacement(_) => {
+            run_settings_control_interaction(app, step, interaction);
+        }
+        ViewInteraction::DragSecondTabOntoDropZone {
+            target_pane_slot,
+            zone,
+        } => {
+            run_tab_drag_interaction(app, step, *target_pane_slot, *zone);
+        }
+        ViewInteraction::SwitchLeftDocumentTabs(_)
+        | ViewInteraction::SwitchRightInspectorTabs(_)
+        | ViewInteraction::TypeInRightBookmarksSearch(_)
+        | ViewInteraction::ClickResetDocumentCitationsIfPresent
+        | ViewInteraction::ToggleOutlineSidebar
+        | ViewInteraction::ToggleWorkbenchButton
+        | ViewInteraction::OpenCommandPaletteAndRun { .. }
+        | ViewInteraction::EditActiveDocAndVerifyView(_)
+        | ViewInteraction::PressEscapeKey => {
+            run_sidebar_and_editor_interaction(app, step, interaction);
+        }
+        ViewInteraction::HoverAndActivateUnfocusedLink(choice) => {
+            run_link_view_interaction(app, ctx.paths, ctx.opened_external, step, *choice);
+        }
+        ViewInteraction::EditSelectionLinkWithShiftAndColon => {
+            run_selection_link_shift_interaction(app, step);
+        }
+        ViewInteraction::FlagBlockAndEditMarginComment(choice) => {
+            run_flag_block_margin_comment_interaction(app, step, *choice);
+        }
         ViewInteraction::VerifyEntitiesInspectorTab => {
-            run_verify_entities_inspector_tab(app, sub_driver, step);
+            run_verify_entities_inspector_tab(app, ctx.sub_driver, step);
         }
         ViewInteraction::ClickUnfocusedEntityTag => {
-            run_click_unfocused_entity_tag(app, sub_driver, step);
+            run_click_unfocused_entity_tag(app, ctx.sub_driver, step);
         }
         ViewInteraction::VerifySearchBlockScopeDropdown => {
             run_verify_search_block_scope_dropdown(app, step);
         }
         ViewInteraction::DriveSpeakerFocusPass => {
-            run_drive_speaker_focus_pass(app, sub_driver, step);
+            run_drive_speaker_focus_pass(app, ctx.sub_driver, step);
         }
         ViewInteraction::ToggleSessionTimerPopover => {
             run_toggle_session_timer_popover(app, step);
@@ -2154,7 +2211,7 @@ fn run_screenwriting_view_interaction(
             run_script_block_picker_interaction(app, step, *use_modify_menu, *pick_slot);
         }
         ViewInteraction::TriggerScriptAutocomplete { mode_slot } => {
-            run_trigger_script_autocomplete(app, sub_driver, step, *mode_slot);
+            run_trigger_script_autocomplete(app, ctx.sub_driver, step, *mode_slot);
         }
         ViewInteraction::VerifyAdaptiveMetadataCard => {
             run_verify_adaptive_metadata_card(app, step);
@@ -2174,7 +2231,7 @@ fn run_screenwriting_view_interaction(
         ViewInteraction::AutosaveAndUnsavedDialog { cancel_via_escape } => {
             run_autosave_and_unsaved_dialog_view_interaction(
                 app,
-                sub_driver,
+                ctx.sub_driver,
                 step,
                 *cancel_via_escape,
             );
@@ -2185,7 +2242,6 @@ fn run_screenwriting_view_interaction(
         ViewInteraction::ExercisePublishModal { dismiss_via_escape } => {
             run_publish_modal_view_interaction(app, step, *dismiss_via_escape);
         }
-        _ => {}
     }
 }
 
@@ -2774,6 +2830,27 @@ fn run_verify_adaptive_metadata_card(app: &mut FolioApp, step: usize) {
     }
 }
 
+fn edge_bar_block0_geometry(
+    app: &FolioApp,
+    cb: Rectangle,
+    first_block_type: BlockType,
+) -> (f32, f32, f32, f32) {
+    if first_block_type == BlockType::DocumentMetadata
+        && let Ok(card) = build_sim(app).find(iced_test::selector::id(METADATA_CARD_ID))
+    {
+        let mb = card.bounds();
+        return (
+            (mb.x - cb.x).max(20.0),
+            (mb.y - cb.y).max(12.0),
+            mb.width.max(120.0),
+            mb.height.min((cb.height - 48.0).max(40.0)),
+        );
+    }
+    let px = ((cb.width - 300.0) * 0.5).max(56.0);
+    let pw = (cb.width - px - 32.0).clamp(180.0, 560.0);
+    (px, 28.0, pw, 40.0)
+}
+
 fn run_insert_block_via_edge_bar(app: &mut FolioApp, step: usize, top_edge: bool) {
     dismiss_overlays_via_ui(app);
     let (_pid, cb) = ensure_wide_focused_canvas_for_popup(app);
@@ -2788,45 +2865,49 @@ fn run_insert_block_via_edge_bar(app: &mut FolioApp, step: usize, top_edge: bool
         return;
     }
     let orig_id0 = before.active_doc_block_ids[0];
-    let prose_x = ((cb.width - 300.0) * 0.5).max(56.0);
-    let prose_w = (cb.width - prose_x - 32.0).clamp(180.0, 560.0);
+    // Sync last_viewport_width/height before querying METADATA_CARD_ID so the card's centered X
+    // matches the exact viewport width used when hovering below.
+    app.set_visible_blocks_for_tests(Vec::new(), cb.width, cb.height);
+    let (prose_x, rect0_y, prose_w, rect0_h) = edge_bar_block0_geometry(app, cb, first_block.0);
     let rect0 = VisibleBlockRect {
         block_idx: 0,
         block_type: first_block.0,
         x: prose_x,
-        y: 28.0,
+        y: rect0_y,
         width: prose_w,
-        height: 40.0,
+        height: rect0_h,
         content_indent_x: 0.0,
         content_top_pad_y: 0.0,
-        grip_y: 32.0,
+        grip_y: rect0_y + 4.0,
     };
     let mut visible = vec![rect0];
     if let Some((second_bt, _)) = before.active_doc_blocks.get(1) {
+        let y1 = rect0_y + rect0_h;
         visible.push(VisibleBlockRect {
             block_idx: 1,
             block_type: *second_bt,
             x: prose_x,
-            y: 68.0,
+            y: y1,
             width: prose_w,
             height: 40.0,
             content_indent_x: 0.0,
             content_top_pad_y: 0.0,
-            grip_y: 72.0,
+            grip_y: y1 + 4.0,
         });
     }
     app.set_visible_blocks_for_tests(visible, cb.width, cb.height);
 
-    let hover_local_y = if top_edge {
-        if step.is_multiple_of(2) {
-            rect0.y - 8.0
-        } else {
-            rect0.y + 6.0
-        }
+    let hover_local_x = if first_block.0 == BlockType::DocumentMetadata {
+        (rect0.x - 12.0).max(2.0)
     } else {
-        rect0.y + rect0.height - 6.0
+        rect0.x + rect0.width * 0.5
     };
-    let hover_pt = Point::new(cb.x + rect0.x + rect0.width * 0.5, cb.y + hover_local_y);
+    let hover_local_y = match (top_edge, step.is_multiple_of(2)) {
+        (true, true) => (rect0.y - 8.0).max(2.0),
+        (true, false) => rect0.y + 6.0,
+        (false, _) => rect0.y + rect0.height - 6.0,
+    };
+    let hover_pt = Point::new(cb.x + hover_local_x, cb.y + hover_local_y);
     let hover_msgs: Vec<Message> = {
         let mut sim = build_sim(app);
         sim.point_at(hover_pt);
@@ -2835,6 +2916,7 @@ fn run_insert_block_via_edge_bar(app: &mut FolioApp, step: usize, top_edge: bool
         })]);
         sim.into_messages().collect()
     };
+    let hover_msg_dbg = format!("{hover_msgs:?}");
     apply_messages(app, hover_msgs);
 
     let effective_top = top_edge && first_block.0 != BlockType::DocumentMetadata;
@@ -2857,7 +2939,7 @@ fn run_insert_block_via_edge_bar(app: &mut FolioApp, step: usize, top_edge: bool
             .find(iced_test::selector::id(expected_id))
             .unwrap_or_else(|e| {
                 panic!(
-                    "step {step}: expected {expected_id} when hovering block 0 (top_edge={top_edge}, effective_top={effective_top}): {e:?}"
+                    "step {step}: expected {expected_id} when hovering block 0 (top_edge={top_edge}, effective_top={effective_top}, cb={cb:?}, rect0={rect0:?}, hover_pt={hover_pt:?}, hover_msgs={hover_msg_dbg}): {e:?}"
                 )
             })
             .bounds();
@@ -2939,7 +3021,10 @@ fn run_convert_block_to_metadata_popup(
     };
 
     dismiss_overlays_via_ui(app);
-    let (pid, _cb) = ensure_wide_focused_canvas_for_popup(app);
+    let (pid, cb) = ensure_wide_focused_canvas_for_popup(app);
+    if cb.width < 320.0 || cb.height < 480.0 {
+        return;
+    }
     let before = app.inspect_ui_state();
     let Some(target_idx) = before
         .active_doc_blocks
@@ -2950,7 +3035,9 @@ fn run_convert_block_to_metadata_popup(
     };
     let had_meta = app.active_doc_metadata_snapshot().is_some();
 
-    let _ = app.update(Message::BlockGripperPress(pid, target_idx, 120.0, 140.0));
+    let anchor_x = 64.0_f32.min(cb.width * 0.25);
+    let anchor_y = 40.0_f32.min(cb.height * 0.15);
+    let _ = app.update(Message::BlockGripperPress(pid, target_idx, anchor_x, anchor_y));
     let _ = app.update(Message::BlockDragRelease);
     if had_meta {
         {
@@ -3062,51 +3149,15 @@ fn replay_layer2_interactions(interactions: &[ViewInteraction]) {
     click_id_through_view(&mut app, "titlebar-toggle-right-panel")
         .expect("click right panel toggle");
     sub_driver.borrow_mut().sync(&app);
+    let ctx = Layer2RunCtx {
+        paths: &paths,
+        opened_external: &opened_external,
+        sub_driver: &sub_driver,
+    };
     for (step, interaction) in interactions.iter().enumerate() {
-        match interaction {
-            ViewInteraction::OpenFileMenuAndSwitchSubmenus { test_padding_click } => {
-                run_file_menu_interaction(&mut app, step, *test_padding_click);
-            }
-            ViewInteraction::OpenSettingsAndClickNav(tab) => {
-                run_settings_nav_interaction(&mut app, *tab);
-            }
-            ViewInteraction::ClickTypographyControl(_)
-            | ViewInteraction::ClickWritingControl(_)
-            | ViewInteraction::ClickCitationsDefaultPlacement(_) => {
-                run_settings_control_interaction(&mut app, step, interaction);
-            }
-            ViewInteraction::DragSecondTabOntoDropZone {
-                target_pane_slot,
-                zone,
-            } => {
-                run_tab_drag_interaction(&mut app, step, *target_pane_slot, *zone);
-            }
-            ViewInteraction::HoverAndActivateUnfocusedLink(choice) => {
-                run_link_view_interaction(&mut app, &paths, &opened_external, step, *choice);
-            }
-            ViewInteraction::EditSelectionLinkWithShiftAndColon => {
-                run_selection_link_shift_interaction(&mut app, step);
-            }
-            ViewInteraction::FlagBlockAndEditMarginComment(choice) => {
-                run_flag_block_margin_comment_interaction(&mut app, step, *choice);
-            }
-            ViewInteraction::VerifyEntitiesInspectorTab
-            | ViewInteraction::ClickUnfocusedEntityTag
-            | ViewInteraction::VerifySearchBlockScopeDropdown
-            | ViewInteraction::DriveSpeakerFocusPass
-            | ViewInteraction::ToggleSessionTimerPopover
-            | ViewInteraction::OpenScriptBlockPicker { .. }
-            | ViewInteraction::TriggerScriptAutocomplete { .. }
-            | ViewInteraction::VerifyAdaptiveMetadataCard
-            | ViewInteraction::InsertBlockViaEdgeBar { .. }
-            | ViewInteraction::ConvertBlockToMetadataPopup { .. }
-            | ViewInteraction::OpenUnicodePickerAndPick { .. }
-            | ViewInteraction::AutosaveAndUnsavedDialog { .. }
-            | ViewInteraction::ExerciseIntegrationsSettings(_)
-            | ViewInteraction::ExercisePublishModal { .. } => {
-                run_screenwriting_view_interaction(&mut app, &sub_driver, step, interaction);
-            }
-            _ => run_sidebar_and_editor_interaction(&mut app, step, interaction),
+        dispatch_view_interaction(&mut app, &ctx, step, interaction);
+        if app.active_doc_script_block_count() > 0 {
+            sub_driver.borrow_mut().settle_workers(&mut app);
         }
         sub_driver.borrow_mut().sync(&app);
         assert_iced_view_reflects_app_state(&app, step + 1);
@@ -3273,6 +3324,25 @@ fn layer2_top_of_doc_hover_bar_inserts_at_zero_and_bottom_bar_inserts_at_one() {
         ViewInteraction::InsertBlockViaEdgeBar { top_edge: true },
         ViewInteraction::InsertBlockViaEdgeBar { top_edge: true },
         ViewInteraction::InsertBlockViaEdgeBar { top_edge: false },
+    ];
+    replay_layer2_interactions(&interactions);
+}
+
+#[test]
+fn layer2_metadata_card_split_ids_and_post_menu_hover_insert_bar_stay_consistent() {
+    let interactions = vec![
+        ViewInteraction::VerifyAdaptiveMetadataCard,
+        ViewInteraction::DragSecondTabOntoDropZone {
+            target_pane_slot: 0,
+            zone: SimDropZone::Right,
+        },
+        ViewInteraction::VerifyAdaptiveMetadataCard,
+        ViewInteraction::ConvertBlockToMetadataPopup {
+            confirm: true,
+            use_keyboard: false,
+        },
+        ViewInteraction::InsertBlockViaEdgeBar { top_edge: false },
+        ViewInteraction::EditActiveDocAndVerifyView(0),
     ];
     replay_layer2_interactions(&interactions);
 }

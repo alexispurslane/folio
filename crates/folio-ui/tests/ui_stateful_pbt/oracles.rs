@@ -41,13 +41,20 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
+/// Bidirectional per-document mapping between logical model block UIDs and live `Block::id`s.
+#[derive(Debug, Default)]
+pub struct DocBlockIdBijection {
+    pub uid_to_id: HashMap<u64, u64>,
+    pub id_to_uid: HashMap<u64, u64>,
+}
+
 pub struct StepCheckCtx<'a, 'rt> {
     pub settings_path: &'a Path,
     pub step_idx: usize,
     pub action: &'a UiAction,
     pub settled: bool,
     pub verify_render_cache: bool,
-    pub block_id_oracle: &'a mut HashMap<folio_ui::workspace::DocId, HashMap<u64, u64>>,
+    pub block_id_oracle: &'a mut HashMap<folio_ui::workspace::DocId, DocBlockIdBijection>,
     pub sub_driver: &'a RefCell<IcedSubscriptionDriver<'rt>>,
 }
 
@@ -219,7 +226,7 @@ pub fn assert_app_matches_model(
     assert_panes_and_doc_match(&snap, model, &expected_full_blocks, ctx);
     assert_autosave_state_and_timer_oracle(app, &snap, model, ctx);
     assert_document_sidecar_oracle(app, model, ctx);
-    assert_chrome_and_overlays_match(app, &snap, model, ctx);
+    assert_chrome_and_overlays_match(app, &snap, model, &expected_full_blocks, ctx);
     assert_screenplay_invariants_and_zero_prose_chrome(app, &snap, model, ctx);
     assert_command_palette_oracle_matches(app, model, ctx);
 
@@ -288,6 +295,55 @@ fn assert_pane_layouts_match(
     );
 }
 
+fn verify_block_id_bijection(
+    snap: &FolioUiSnapshot,
+    active_model_blocks: &[ModelBlock],
+    ctx: &mut StepCheckCtx<'_, '_>,
+) {
+    let step_idx = ctx.step_idx;
+    let action = ctx.action;
+    let mut seen_live_ids = HashSet::with_capacity(snap.active_doc_block_ids.len());
+    for (idx, &actual_id) in snap.active_doc_block_ids.iter().enumerate() {
+        assert_ne!(
+            actual_id, 0,
+            "step {step_idx} ({action:?}): block {idx} has invalid zero BlockId"
+        );
+        assert!(
+            seen_live_ids.insert(actual_id),
+            "step {step_idx} ({action:?}): duplicate live BlockId {actual_id} at block {idx}"
+        );
+    }
+    let Some(doc_id) = snap.active_doc_id else {
+        return;
+    };
+    let bij = ctx.block_id_oracle.entry(doc_id).or_default();
+    for (blk, &actual_id) in active_model_blocks
+        .iter()
+        .zip(snap.active_doc_block_ids.iter())
+    {
+        if blk.uid == 0 {
+            continue;
+        }
+        if let Some(&expected_id) = bij.uid_to_id.get(&blk.uid) {
+            assert_eq!(
+                actual_id, expected_id,
+                "step {step_idx} ({action:?}): durable BlockId changed for model uid {} (expected {expected_id}, got {actual_id})",
+                blk.uid
+            );
+        } else {
+            if let Some(&existing_uid) = bij.id_to_uid.get(&actual_id) {
+                assert_eq!(
+                    existing_uid, blk.uid,
+                    "step {step_idx} ({action:?}): BlockId {actual_id} aliased or recycled across distinct model uids ({existing_uid} vs {})",
+                    blk.uid
+                );
+            }
+            bij.uid_to_id.insert(blk.uid, actual_id);
+            bij.id_to_uid.insert(actual_id, blk.uid);
+        }
+    }
+}
+
 fn assert_panes_and_doc_match(
     snap: &FolioUiSnapshot,
     model: &ReferenceUiModel,
@@ -316,27 +372,7 @@ fn assert_panes_and_doc_match(
             snap.active_doc_block_annotations, full_ann,
             "step {step_idx} ({action:?}): settled block annotations (flags/comments) diverged from model"
         );
-        if let Some(doc_id) = snap.active_doc_id {
-            let id_map = ctx.block_id_oracle.entry(doc_id).or_default();
-            for (blk, &actual_id) in active_model
-                .blocks
-                .iter()
-                .zip(snap.active_doc_block_ids.iter())
-            {
-                if blk.uid == 0 {
-                    continue;
-                }
-                if let Some(&expected_id) = id_map.get(&blk.uid) {
-                    assert_eq!(
-                        actual_id, expected_id,
-                        "step {step_idx} ({action:?}): durable BlockId changed for model uid {} (expected {expected_id}, got {actual_id})",
-                        blk.uid
-                    );
-                } else {
-                    id_map.insert(blk.uid, actual_id);
-                }
-            }
-        }
+        verify_block_id_bijection(snap, &active_model.blocks, ctx);
         let expected_words: usize = expected_full_blocks
             .iter()
             .map(ModelBlock::word_count)
@@ -368,6 +404,7 @@ fn assert_panes_and_doc_match(
             user_ann_expected.as_slice(),
             "step {step_idx} ({action:?}): mid-flight user block annotations diverged"
         );
+        verify_block_id_bijection(snap, &active_model.blocks, ctx);
     }
 
     assert_eq!(
@@ -675,6 +712,7 @@ fn assert_chrome_and_overlays_match(
     app: &FolioApp,
     snap: &FolioUiSnapshot,
     model: &ReferenceUiModel,
+    expected_full_blocks: &[ModelBlock],
     ctx: &StepCheckCtx<'_, '_>,
 ) {
     let step_idx = ctx.step_idx;
@@ -771,16 +809,7 @@ fn assert_chrome_and_overlays_match(
     assert!(snap.recent_files.len() <= MAX_RECENT_FILES);
     assert!(!snap.overlays.is_dragging_tab);
 
-    if ctx.settled
-        && snap.panels.outline_open
-        && snap.active_doc_blocks.len() <= VIRTUAL_WINDOW_BLOCK_THRESHOLD
-    {
-        let fresh_headings = app.recompute_active_headings();
-        assert_eq!(
-            snap.active_doc_headings, fresh_headings,
-            "step {step_idx} ({action:?}): cached Outline headings lagged DocumentBuffer"
-        );
-    }
+    assert_outline_headings_match(snap, expected_full_blocks, ctx);
 
     if ctx.settings_path.exists() {
         let on_disk = AppSettings::load_from_path(ctx.settings_path);
@@ -792,6 +821,34 @@ fn assert_chrome_and_overlays_match(
     }
 
     assert_heading_and_metadata_match(app, model, ctx);
+}
+
+fn assert_outline_headings_match(
+    snap: &FolioUiSnapshot,
+    expected_full_blocks: &[ModelBlock],
+    ctx: &StepCheckCtx<'_, '_>,
+) {
+    if !ctx.settled || !snap.panels.outline_open {
+        return;
+    }
+    let step_idx = ctx.step_idx;
+    let action = ctx.action;
+    if expected_full_blocks.len() <= VIRTUAL_WINDOW_BLOCK_THRESHOLD {
+        let expected_headings: Vec<(u8, String)> = expected_full_blocks
+            .iter()
+            .filter_map(|b| b.heading_level().map(|lvl| (lvl, b.text.trim().to_owned())))
+            .collect();
+        assert_eq!(
+            snap.active_doc_headings, expected_headings,
+            "step {step_idx} ({action:?}): cached Outline headings diverged from model"
+        );
+    } else {
+        assert!(
+            snap.active_doc_headings.is_empty(),
+            "step {step_idx} ({action:?}): Outline headings must stay empty above VIRTUAL_WINDOW_BLOCK_THRESHOLD ({} blocks)",
+            expected_full_blocks.len()
+        );
+    }
 }
 
 fn assert_integrations_state_matches_model(
@@ -1263,7 +1320,11 @@ fn assert_spell_oracle_matches(
         "step {step_idx} ({action:?}): SpellWorker cited_authors diverged from cited entries"
     );
     if !shared_spell_dict().is_empty() || model.active_doc().has_script_blocks() {
-        let fresh_issues = app.recompute_active_spell_issues();
+        let fresh_issues = app.recompute_active_spell_issues_with(
+            &model.personal_words,
+            &model.session_ignored,
+            expected_authors,
+        );
         assert_eq!(
             snap.spell_issues, fresh_issues,
             "step {step_idx} ({action:?}): SharedSpellCache doc_issues diverged from active DocumentBuffer"
@@ -1608,17 +1669,40 @@ fn assert_citation_cache_oracle_matches(
         return;
     };
 
-    // Verify CitationSearchIndex keys match model's library (after SaveCitationEditor / Forget*).
+    #[derive(Debug, PartialEq, Eq)]
+    struct CitationLibProjection {
+        title: String,
+        authors: Vec<String>,
+        entry_type: folio_cite::CitationKind,
+        url: String,
+        doi: Option<String>,
+        date: Option<String>,
+        publisher: Option<String>,
+    }
+    let project_cite = |c: &BookmarkCitation| CitationLibProjection {
+        title: c.title.clone(),
+        authors: c.authors.clone(),
+        entry_type: c.entry_type,
+        url: c.url.clone(),
+        doi: c.doi.clone(),
+        date: c.date.clone(),
+        publisher: c.publisher.clone(),
+    };
+    // Verify CitationSearchIndex full metadata fields match model's library (after SaveCitationEditor / Forget*).
     let index_snap = app.citations_ui.search_index.load();
-    let actual_lib_keys: BTreeSet<String> = index_snap
+    let actual_lib_entries: BTreeMap<String, CitationLibProjection> = index_snap
         .entries()
         .iter()
-        .map(|c| c.cite_key.clone())
+        .map(|c| (c.cite_key.clone(), project_cite(c)))
         .collect();
-    let expected_lib_keys: BTreeSet<String> = model.citation_library.keys().cloned().collect();
+    let expected_lib_entries: BTreeMap<String, CitationLibProjection> = model
+        .citation_library
+        .iter()
+        .map(|(k, c)| (k.clone(), project_cite(c)))
+        .collect();
     assert_eq!(
-        actual_lib_keys, expected_lib_keys,
-        "step {step_idx} ({action:?}): CitationSearchIndex library keys diverged from model"
+        actual_lib_entries, expected_lib_entries,
+        "step {step_idx} ({action:?}): CitationSearchIndex library entries diverged from model"
     );
 
     let (doc_version, fresh_occs, block_gens) = open.doc.read(|buf| {
@@ -1635,8 +1719,9 @@ fn assert_citation_cache_oracle_matches(
         .iter()
         .flat_map(|o| o.items.iter())
         .filter_map(|it| {
-            index_snap
-                .get_by_key(&it.key)
+            model
+                .citation_library
+                .get(&it.key)
                 .map(|c| (it.key.clone(), c.clone()))
         })
         .collect();
@@ -1656,13 +1741,16 @@ fn assert_citation_cache_oracle_matches(
         "step {step_idx} ({action:?}): SharedCitationCache occurrences diverged"
     );
     assert_eq!(
+        cached.formatted.heading_title, fresh_formatted.heading_title,
+        "step {step_idx} ({action:?}): SharedCitationCache heading_title diverged"
+    );
+    assert_eq!(
         cached.formatted.inline_labels, fresh_formatted.inline_labels,
         "step {step_idx} ({action:?}): SharedCitationCache inline_labels diverged"
     );
     assert_eq!(
-        cached.formatted.entries.len(),
-        fresh_formatted.entries.len(),
-        "step {step_idx} ({action:?}): SharedCitationCache entry count diverged"
+        cached.formatted.entries, fresh_formatted.entries,
+        "step {step_idx} ({action:?}): SharedCitationCache formatted entries diverged"
     );
     assert_eq!(
         *cached.cited_authors, *expected_authors,
@@ -1962,6 +2050,66 @@ fn naive_hidden_block_indices(
     hidden
 }
 
+fn assert_gpu_quads_equivalent(
+    cached: &[folio_ui::GpuQuad],
+    uncached: &[folio_ui::GpuQuad],
+    pane_id: folio_ui::PaneId,
+    ctx: &StepCheckCtx<'_, '_>,
+) {
+    let step_idx = ctx.step_idx;
+    let action = ctx.action;
+    assert_eq!(
+        cached.len(),
+        uncached.len(),
+        "step {step_idx} ({action:?}): pane {pane_id:?} cached quad count ({}) != fresh uncached ({})",
+        cached.len(),
+        uncached.len()
+    );
+    for (q_idx, (cq, uq)) in cached.iter().zip(uncached.iter()).enumerate() {
+        assert_eq!(
+            cq.kind, uq.kind,
+            "step {step_idx} ({action:?}): pane {pane_id:?} quad {q_idx} kind diverged ({} != {})",
+            cq.kind, uq.kind
+        );
+        for axis in 0..4 {
+            assert!(
+                (cq.pos_size[axis] - uq.pos_size[axis]).abs() <= 0.01,
+                "step {step_idx} ({action:?}): pane {pane_id:?} quad {q_idx} pos_size[{axis}] diverged ({:?} != {:?})",
+                cq.pos_size,
+                uq.pos_size
+            );
+        }
+        assert_eq!(
+            cq.fg_color, uq.fg_color,
+            "step {step_idx} ({action:?}): pane {pane_id:?} quad {q_idx} fg_color diverged ({:?} != {:?})",
+            cq.fg_color, uq.fg_color
+        );
+        assert_eq!(
+            cq.bg_color, uq.bg_color,
+            "step {step_idx} ({action:?}): pane {pane_id:?} quad {q_idx} bg_color diverged ({:?} != {:?})",
+            cq.bg_color, uq.bg_color
+        );
+        if cq.kind == 0 || cq.kind == 3 {
+            assert_eq!(
+                cq.uv_rect, uq.uv_rect,
+                "step {step_idx} ({action:?}): pane {pane_id:?} quad {q_idx} uv_rect diverged ({:?} != {:?})",
+                cq.uv_rect, uq.uv_rect
+            );
+        } else {
+            // Atlas packing origin differs between the persistent and fresh atlases,
+            // but rasterized glyph UV dimensions must match identically.
+            let cw = cq.uv_rect[2] - cq.uv_rect[0];
+            let uw = uq.uv_rect[2] - uq.uv_rect[0];
+            let ch = cq.uv_rect[3] - cq.uv_rect[1];
+            let uh = uq.uv_rect[3] - uq.uv_rect[1];
+            assert!(
+                (cw - uw).abs() <= 1e-4 && (ch - uh).abs() <= 1e-4,
+                "step {step_idx} ({action:?}): pane {pane_id:?} glyph quad {q_idx} UV extent diverged (({cw}, {ch}) != ({uw}, {uh}))"
+            );
+        }
+    }
+}
+
 fn assert_render_cache_matches(app: &FolioApp, snap: &FolioUiSnapshot, ctx: &StepCheckCtx<'_, '_>) {
     let step_idx = ctx.step_idx;
     let action = ctx.action;
@@ -1987,9 +2135,13 @@ fn assert_render_cache_matches(app: &FolioApp, snap: &FolioUiSnapshot, ctx: &Ste
             pane.pane_id
         );
         assert_eq!(
-            cached.block_rects.len(),
-            uncached.block_rects.len(),
-            "step {step_idx} ({action:?}): pane {:?} block_rects count diverged",
+            cached.block_rects, uncached.block_rects,
+            "step {step_idx} ({action:?}): pane {:?} cached block_rects diverged from fresh uncached render",
+            pane.pane_id
+        );
+        assert_eq!(
+            cached.citation_rects, uncached.citation_rects,
+            "step {step_idx} ({action:?}): pane {:?} cached citation_rects diverged from fresh uncached render",
             pane.pane_id
         );
         assert_eq!(
@@ -1997,5 +2149,36 @@ fn assert_render_cache_matches(app: &FolioApp, snap: &FolioUiSnapshot, ctx: &Ste
             "step {step_idx} ({action:?}): pane {:?} cached link_rects diverged from fresh uncached render",
             pane.pane_id
         );
+        assert_eq!(
+            cached.image_rects, uncached.image_rects,
+            "step {step_idx} ({action:?}): pane {:?} cached image_rects diverged from fresh uncached render",
+            pane.pane_id
+        );
+        assert_eq!(
+            cached.video_rects, uncached.video_rects,
+            "step {step_idx} ({action:?}): pane {:?} cached video_rects diverged from fresh uncached render",
+            pane.pane_id
+        );
+        assert_eq!(
+            cached.metadata_rect, uncached.metadata_rect,
+            "step {step_idx} ({action:?}): pane {:?} cached metadata_rect diverged from fresh uncached render",
+            pane.pane_id
+        );
+        assert_eq!(
+            cached.caret_viewport_rect, uncached.caret_viewport_rect,
+            "step {step_idx} ({action:?}): pane {:?} cached caret_viewport_rect diverged",
+            pane.pane_id
+        );
+        assert_eq!(
+            cached.selection_viewport_rect, uncached.selection_viewport_rect,
+            "step {step_idx} ({action:?}): pane {:?} cached selection_viewport_rect diverged",
+            pane.pane_id
+        );
+        assert_eq!(
+            cached.page_breaks, uncached.page_breaks,
+            "step {step_idx} ({action:?}): pane {:?} cached page_breaks diverged",
+            pane.pane_id
+        );
+        assert_gpu_quads_equivalent(&cached.quads, &uncached.quads, pane.pane_id, ctx);
     }
 }

@@ -315,7 +315,7 @@ impl FolioApp {
             });
         }
         if moved {
-            self.hover.block = None;
+            self.clear_block_hover();
             self.mark_document_dirty(tab_entry.doc_id);
         }
     }
@@ -1198,23 +1198,9 @@ impl FolioApp {
                     cache: Some(&self.services.citation_cache),
                     resolve,
                 };
-                // Pass 1: warm the shared UiBlockCache and settle height estimates on the live buffer.
-                let _ = build_document_frame_with_citations(
-                    doc,
-                    &tab.session,
-                    FrameRenderResources {
-                        layout_engine,
-                        math_engine: self.services.math.as_ref(),
-                        atlas,
-                        block_cache: &self.services.block_cache,
-                    },
-                    params,
-                    make_cite_ctx(),
-                );
-
-                // Pass 2 & 3: compare shared-cache render vs brand-new uncached render on IDENTICAL
-                // DocumentBuffer snapshots so height-estimate drift in lookahead blocks cannot create
-                // false divergence while any real cache bug diverges immediately.
+                // Compare the LIVE shared UiBlockCache render (frame 1, with NO pre-warm pass that
+                // could mask frame-1 staleness) against a brand-new uncached render on IDENTICAL
+                // cloned DocumentBuffer snapshots.
                 let mut doc_cached = doc.clone();
                 let mut doc_uncached = doc.clone();
                 let cached = build_document_frame_with_citations(

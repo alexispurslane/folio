@@ -135,8 +135,14 @@ impl FolioApp {
     }
 
     /// Recomputes every `(block_idx, raw_range, word)` spelling + script-lint issue directly from
-    /// the active `DocumentBuffer`, bypassing `SharedSpellCache`, as an independent differential oracle.
-    pub fn recompute_active_spell_issues(&self) -> Vec<(usize, std::ops::Range<usize>, String)> {
+    /// the active `DocumentBuffer` using caller-supplied authoritative dictionary sets (so tests
+    /// feed `ReferenceUiModel` sets instead of reading back from `SpellWorker`).
+    pub fn recompute_active_spell_issues_with(
+        &self,
+        personal: &std::collections::HashSet<String>,
+        session_ignore: &std::collections::HashSet<String>,
+        cited_authors: &std::collections::HashSet<String>,
+    ) -> Vec<(usize, std::ops::Range<usize>, String)> {
         if !self.settings.spellcheck_enabled {
             return Vec::new();
         }
@@ -144,13 +150,10 @@ impl FolioApp {
             return Vec::new();
         };
         let dict_empty = self.services.spell_dict.is_empty();
-        let personal = self.services.spell_worker.personal();
-        let ignore = self.services.spell_worker.session_ignore();
-        let authors = self.services.spell_worker.cited_authors();
         let ctx = CheckContext {
-            personal: &personal,
-            session_ignore: &ignore,
-            cited_authors: &authors,
+            personal,
+            session_ignore,
+            cited_authors,
         };
         open.doc.read(|buf| {
             let snap = buf.snapshot();
@@ -176,6 +179,15 @@ impl FolioApp {
             }
             out
         })
+    }
+
+    /// Recomputes every `(block_idx, raw_range, word)` spelling + script-lint issue directly from
+    /// the active `DocumentBuffer`, bypassing `SharedSpellCache`.
+    pub fn recompute_active_spell_issues(&self) -> Vec<(usize, std::ops::Range<usize>, String)> {
+        let personal = self.services.spell_worker.personal();
+        let ignore = self.services.spell_worker.session_ignore();
+        let authors = self.services.spell_worker.cited_authors();
+        self.recompute_active_spell_issues_with(&personal, &ignore, &authors)
     }
 }
 

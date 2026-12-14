@@ -930,7 +930,7 @@ pub fn execute_spell_action(
             if block >= model.active_doc().blocks.len() {
                 return;
             }
-            let suggestions = suggest_from_oracle(app, &word, 4);
+            let suggestions = suggest_from_model(model, &word, 4);
             if suggestions.is_empty() {
                 return;
             }
@@ -996,47 +996,10 @@ pub fn execute_spell_action(
             let _ = app.update(Message::FocusSpellingIssueAt(*idx));
         }
         UiAction::AutoCorrectFocusedIssue => {
-            sub_driver.borrow_mut().settle_workers(app);
-            let live_issues = app.services.spell_cache.doc_issues();
-            if live_issues.is_empty() {
-                return;
-            }
-            let target_idx = app
-                .focused_spelling_issue_idx()
-                .filter(|&i| i < live_issues.len())
-                .unwrap_or(0);
-            let planned = live_issues
-                .get(target_idx)
-                .and_then(|issue| {
-                    planned_spell_fix(app, issue).map(|repl| (issue.block, issue.raw_range.clone(), repl))
-                })
-                .into_iter()
-                .collect::<Vec<_>>();
-            let _ = app.update(Message::AutoCorrectFocusedIssue);
-            sync_model_after_autocorrect(app, model, &planned);
+            execute_autocorrect_focused(app, model, sub_driver);
         }
         UiAction::AutoCorrectAllIssues => {
-            sub_driver.borrow_mut().settle_workers(app);
-            let live_issues = app.services.spell_cache.doc_issues();
-            if live_issues.is_empty() {
-                return;
-            }
-            let planned: Vec<_> = live_issues
-                .iter()
-                .rev()
-                .filter_map(|issue| {
-                    let block = model.active_doc().blocks.get(issue.block)?;
-                    (block.text.get(issue.raw_range.clone()) == Some(issue.word.as_str()))
-                        .then(|| planned_spell_fix(app, issue))
-                        .flatten()
-                        .map(|repl| (issue.block, issue.raw_range.clone(), repl))
-                })
-                .collect();
-            let _ = app.update(Message::AutoCorrectAllIssues);
-            if app.spell_fix_all_in_flight().is_some() {
-                sub_driver.borrow_mut().settle_workers(app);
-            }
-            sync_model_after_autocorrect(app, model, &planned);
+            execute_autocorrect_all(app, model, sub_driver);
         }
         UiAction::TypePartialWordAndAcceptGhost {
             block_slot,
@@ -1054,60 +1017,141 @@ pub fn execute_spell_action(
     }
 }
 
-fn suggest_from_oracle(app: &FolioApp, word: &str, max_results: usize) -> Vec<String> {
-    let personal = app.active_personal_words();
-    let ignore = app.active_session_ignored_words();
-    let authors = app.active_cited_authors();
+fn execute_autocorrect_focused(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    sub_driver: &RefCell<IcedSubscriptionDriver<'_>>,
+) {
+    sub_driver.borrow_mut().settle_workers(app);
+    let live_issues = app.services.spell_cache.doc_issues();
+    if live_issues.is_empty() {
+        return;
+    }
+    let target_idx = app
+        .focused_spelling_issue_idx()
+        .filter(|&i| i < live_issues.len())
+        .unwrap_or(0);
+    let planned = live_issues
+        .get(target_idx)
+        .and_then(|issue| {
+            let block = model.active_doc().blocks.get(issue.block)?;
+            (block.text.get(issue.raw_range.clone()) == Some(issue.word.as_str()))
+                .then(|| planned_spell_fix_from_model(model, issue))
+                .flatten()
+                .map(|repl| (issue.block, issue.raw_range.clone(), repl))
+        })
+        .into_iter()
+        .collect::<Vec<_>>();
+    let _ = app.update(Message::AutoCorrectFocusedIssue);
+    apply_planned_autocorrect_to_model(model, &planned);
+}
+
+fn execute_autocorrect_all(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    sub_driver: &RefCell<IcedSubscriptionDriver<'_>>,
+) {
+    sub_driver.borrow_mut().settle_workers(app);
+    let live_issues = app.services.spell_cache.doc_issues();
+    if live_issues.is_empty() {
+        return;
+    }
+    let (_, expected_authors) = crate::oracles::expected_reconciled_blocks_and_authors(model);
+    let planned: Vec<_> = live_issues
+        .iter()
+        .rev()
+        .filter_map(|issue| {
+            let block = model.active_doc().blocks.get(issue.block)?;
+            (block.text.get(issue.raw_range.clone()) == Some(issue.word.as_str()))
+                .then(|| planned_spell_fix_with_authors(model, &expected_authors, issue))
+                .flatten()
+                .map(|repl| (issue.block, issue.raw_range.clone(), repl))
+        })
+        .collect();
+    let _ = app.update(Message::AutoCorrectAllIssues);
+    if app.spell_fix_all_in_flight().is_some() {
+        sub_driver.borrow_mut().settle_workers(app);
+    }
+    apply_planned_autocorrect_to_model(model, &planned);
+}
+
+fn suggest_from_model_with_authors(
+    model: &ReferenceUiModel,
+    cited_authors: &std::collections::HashSet<String>,
+    word: &str,
+    max_results: usize,
+) -> Vec<String> {
     let ctx = folio_spell::CheckContext {
-        personal: &personal,
-        session_ignore: &ignore,
-        cited_authors: &authors,
+        personal: &model.personal_words,
+        session_ignore: &model.session_ignored,
+        cited_authors,
     };
     shared_spell_dict().suggest(word, max_results, &ctx)
 }
 
-fn planned_spell_fix(app: &FolioApp, issue: &folio_spell::DocSpellIssue) -> Option<String> {
+fn suggest_from_model(
+    model: &ReferenceUiModel,
+    word: &str,
+    max_results: usize,
+) -> Vec<String> {
+    let (_, expected_authors) = crate::oracles::expected_reconciled_blocks_and_authors(model);
+    suggest_from_model_with_authors(model, &expected_authors, word, max_results)
+}
+
+fn planned_spell_fix_with_authors(
+    model: &ReferenceUiModel,
+    cited_authors: &std::collections::HashSet<String>,
+    issue: &folio_spell::DocSpellIssue,
+) -> Option<String> {
     match issue.kind {
         folio_spell::SpellIssueKind::ScriptLint(_) => issue.quick_fix.clone(),
         folio_spell::SpellIssueKind::Spelling => {
-            suggest_from_oracle(app, &issue.word, 1).into_iter().next()
+            suggest_from_model_with_authors(model, cited_authors, &issue.word, 1)
+                .into_iter()
+                .next()
         }
     }
 }
 
-fn sync_model_after_autocorrect(
-    app: &FolioApp,
+fn planned_spell_fix_from_model(
+    model: &ReferenceUiModel,
+    issue: &folio_spell::DocSpellIssue,
+) -> Option<String> {
+    let (_, expected_authors) = crate::oracles::expected_reconciled_blocks_and_authors(model);
+    planned_spell_fix_with_authors(model, &expected_authors, issue)
+}
+
+/// Applies predicted autocorrect edits forward onto `ReferenceUiModel` without reading back
+/// production block text from `FolioApp` (non-tautological model transition).
+fn apply_planned_autocorrect_to_model(
     model: &mut ReferenceUiModel,
     planned_edits: &[(usize, std::ops::Range<usize>, String)],
 ) {
+    if planned_edits.is_empty() {
+        return;
+    }
     let doc_id = model.active_doc_id();
-    let user_len = model.active_doc().blocks.len();
-    let actual_snap = app.inspect_ui_state().active_doc_blocks;
     let before = model.active_doc().blocks.clone();
     let mut changed = false;
-    for i in 0..user_len {
-        if let Some((_, actual_text)) = actual_snap.get(i)
-            && *actual_text != model.active_doc().blocks[i].text
+    for (block_idx, range, repl) in planned_edits {
+        let Some(blk) = model.active_doc_mut().blocks.get_mut(*block_idx) else {
+            continue;
+        };
+        if range.start > range.end
+            || range.end > blk.text.len()
+            || !blk.text.is_char_boundary(range.start)
+            || !blk.text.is_char_boundary(range.end)
         {
-            model.active_doc_mut().blocks[i].text = actual_text.clone();
-            changed = true;
+            continue;
         }
+        let uid = blk.uid;
+        blk.text.replace_range(range.clone(), repl);
+        changed = true;
+        model
+            .search
+            .adjust_ignores_for_block_edit(doc_id, uid, range.clone(), repl.len());
     }
     if changed {
-        for (block_idx, range, repl) in planned_edits {
-            if let Some(blk) = before.get(*block_idx)
-                && actual_snap
-                    .get(*block_idx)
-                    .is_some_and(|(_, text)| *text != blk.text)
-            {
-                model.search.adjust_ignores_for_block_edit(
-                    doc_id,
-                    blk.uid,
-                    range.clone(),
-                    repl.len(),
-                );
-            }
-        }
         model.active_doc_mut().record_mutation(before);
         model.sync_search_after_context_change(model.search.focused_idx);
     }

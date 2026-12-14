@@ -4143,6 +4143,88 @@ fn cycling_multiline_alt_comment_into_text_block_canonicalizes_block_invariants(
     assert_eq!(snap.active_doc_blocks[1].1, "Line one Line two --> keep");
 }
 
+#[test]
+fn block_hover_sync_clears_tab_state_suppresses_during_overlay_or_drag_and_tracks_pointer_y() {
+    use folio_ui::{BlockInsertEdge, DocumentSignal, HoveredBlock, VisibleBlockRect};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let doc_path = tmp.path().join("hover_sync.md");
+    fs::write(&doc_path, "# First\n\nSecond paragraph.").expect("write doc");
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![doc_path]);
+    let pane = app.workspace.focused_pane;
+    let tab_id = app
+        .workspace
+        .focused_leaf()
+        .map(|(_, tabs, idx)| tabs[idx].tab_id)
+        .expect("active tab");
+
+    let rect0 = VisibleBlockRect {
+        block_idx: 0,
+        block_type: BlockType::Heading1,
+        x: 60.0,
+        y: 32.0,
+        width: 400.0,
+        height: 36.0,
+        content_indent_x: 0.0,
+        content_top_pad_y: 0.0,
+        grip_y: 36.0,
+    };
+
+    // 1. Positive pointer_window_y updates tab.hovered_block, last_pointer_window_y, and live hover.block chrome.
+    let _ = app.update(Message::Document(DocumentSignal::HoverChanged {
+        pane_id: pane.0,
+        hovered: Some(HoveredBlock::new(rect0, BlockInsertEdge::Bottom)),
+        pointer_window_y: 120.0,
+    }));
+    assert_eq!(
+        app.tab_models[&tab_id].hovered_block,
+        Some((0, BlockInsertEdge::Bottom))
+    );
+    assert!((app.tab_models[&tab_id].last_pointer_window_y - 120.0).abs() < 1e-3);
+    assert!(
+        iced_test::Simulator::with_size(
+            iced::Settings::default(),
+            iced::Size::new(1280.0, 800.0),
+            app.view()
+        )
+        .find(iced_test::selector::id(folio_ui::BLOCK_INSERT_BOTTOM_BUTTON_ID))
+        .is_ok(),
+        "unsuppressed HoverChanged must update self.hover.block and render the bottom + insert bar"
+    );
+
+    // 2. Zero pointer_window_y does not clobber a previously tracked positive pointer_window_y.
+    let _ = app.update(Message::Document(DocumentSignal::HoverChanged {
+        pane_id: pane.0,
+        hovered: Some(HoveredBlock::new(rect0, BlockInsertEdge::Bottom)),
+        pointer_window_y: 0.0,
+    }));
+    assert!((app.tab_models[&tab_id].last_pointer_window_y - 120.0).abs() < 1e-3);
+
+    // 3. BlockMenuDelete invokes clear_block_hover and clears tab.hovered_block alongside hover.block.
+    let _ = app.update(Message::BlockMenuDelete(pane, 0));
+    assert_eq!(app.tab_models[&tab_id].hovered_block, None);
+
+    // 4. While BlockMenu overlay is open (drag inactive), HoverChanged is suppressed on tab.hovered_block.
+    let _ = app.update(Message::BlockGripperPress(pane, 0, 64.0, 48.0));
+    // Active drag (overlay inactive) suppresses HoverChanged.
+    let _ = app.update(Message::Document(DocumentSignal::HoverChanged {
+        pane_id: pane.0,
+        hovered: Some(HoveredBlock::new(rect0, BlockInsertEdge::Bottom)),
+        pointer_window_y: 140.0,
+    }));
+    assert_eq!(app.tab_models[&tab_id].hovered_block, None);
+
+    // Releasing drag and opening Settings (overlay blocks drag gripper, drag inactive) also suppresses HoverChanged.
+    let _ = app.update(Message::BlockDragRelease);
+    let _ = app.update(Message::ToggleSettings);
+    let _ = app.update(Message::Document(DocumentSignal::HoverChanged {
+        pane_id: pane.0,
+        hovered: Some(HoveredBlock::new(rect0, BlockInsertEdge::Bottom)),
+        pointer_window_y: 150.0,
+    }));
+    assert_eq!(app.tab_models[&tab_id].hovered_block, None);
+}
+
 mod mock_pds_e2e {
     use super::*;
     use folio_integrations::atproto::{

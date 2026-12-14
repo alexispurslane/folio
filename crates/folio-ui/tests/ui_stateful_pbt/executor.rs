@@ -1306,7 +1306,10 @@ fn execute_document_metadata_action(
             field_idx,
             value_idx,
         } => {
-            let Some((meta_idx, block_id, mut next)) = app.active_doc_metadata_snapshot() else {
+            let Some((meta_idx, block_id, _)) = app.active_doc_metadata_snapshot() else {
+                return;
+            };
+            let Some((_, mut next)) = model.active_doc().metadata_snapshot() else {
                 return;
             };
             let pane_id = app.workspace.focused_pane;

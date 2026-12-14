@@ -11,7 +11,6 @@ use crate::sub_driver::IcedSubscriptionDriver;
 use folio_core::{
     BlockFlags, BlockType, DocPos, DocumentMetadata, DocumentMetadataField, EntityCategory,
     EntityEntry, Key, KeyStroke, Modifiers, ScriptElementKind, canonical_character_name,
-    find_entity_prose_mentions, plan_entity_rename, upsert_entity_in_metadata,
 };
 use folio_ui::FocusFilter;
 use folio_ui::app::{
@@ -391,24 +390,20 @@ fn execute_rename_character(
         new_name = RENAME_CANDIDATES[(new_seed + 1) % RENAME_CANDIDATES.len()];
     }
 
-    let Some(active_doc_id) = app.inspect_ui_state().active_doc_id else {
-        return;
-    };
-    let doc_snap = app.documents[&active_doc_id].doc.snapshot();
-    let action_blocks: BTreeSet<usize> = find_entity_prose_mentions(&doc_snap, &old_canon)
+    let blocks = &model.active_doc().blocks;
+    let action_blocks: BTreeSet<usize> = naive_find_entity_prose_mentions(blocks, &old_canon)
         .into_iter()
-        .map(|m| m.block_idx)
+        .map(|(block_idx, _)| block_idx)
         .collect();
     let selected_actions: HashSet<usize> = if include_actions {
         action_blocks.iter().copied().collect()
     } else {
         HashSet::new()
     };
-    let replacements = plan_entity_rename(&doc_snap, &old_canon, new_name, &selected_actions)
-        .text_replacements;
+    let replacements = naive_plan_entity_rename(blocks, &old_canon, new_name, &selected_actions);
 
-    let existing_meta = doc_snap.document_metadata();
-    let matched_meta_entry = existing_meta.and_then(|m| {
+    let existing_meta = model.active_doc().metadata_snapshot().map(|(_, m)| m);
+    let matched_meta_entry = existing_meta.as_ref().and_then(|m| {
         m.entities
             .iter()
             .find(|e| e.canonical_name.eq_ignore_ascii_case(&old_canon))
@@ -417,8 +412,8 @@ fn execute_rename_character(
     let next_meta = matched_meta_entry.map(|mut entry| {
         let old_key = entry.canonical_name.clone();
         entry.canonical_name = new_name.to_owned();
-        let mut meta = existing_meta.cloned().unwrap_or_default();
-        let _ = upsert_entity_in_metadata(&mut meta, Some(&old_key), entry);
+        let mut meta = existing_meta.clone().unwrap_or_default();
+        naive_upsert_entity_in_metadata(&mut meta, Some(&old_key), entry);
         meta
     });
 
@@ -664,33 +659,22 @@ fn execute_toggle_speaker_focus(
     sub_driver.borrow_mut().settle_workers(app);
     let _ = app.update(Message::FocusEntityAtCaret);
     if let Some(canon) = expected {
-        let active_doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
-        let doc_snap = app.documents[&active_doc_id].doc.snapshot();
         let resolved = naive_resolve_speaker_canonical_name(blocks, &canon);
+        let expected_filter = FocusFilter::Entity {
+            canonical_name: resolved,
+        };
         assert_eq!(
             app.active_focus_filter(),
-            FocusFilter::Entity {
-                canonical_name: resolved
-            },
+            expected_filter,
             "FocusEntityAtCaret on dialogue turn must activate EntityFocus for owning character"
         );
         assert!(
-            folio_ui::render_list::block_matches_focus_filter(
-                &doc_snap,
-                b_idx,
-                &app.active_focus_filter()
-            ),
+            naive_block_matches_focus_filter(blocks, b_idx, &expected_filter),
             "FocusEntityAtCaret on dialogue turn must match the caret block"
         );
     } else if app.active_focus_filter() != active_filter {
-        let active_doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
-        let doc_snap = app.documents[&active_doc_id].doc.snapshot();
         assert!(
-            folio_ui::render_list::block_matches_focus_filter(
-                &doc_snap,
-                b_idx,
-                &app.active_focus_filter()
-            ),
+            naive_block_matches_focus_filter(blocks, b_idx, &app.active_focus_filter()),
             "FocusEntityAtCaret activating on non-dialogue block must match that block"
         );
     }
@@ -974,7 +958,7 @@ fn execute_create_entity_via_autocomplete(
         None
     } else {
         let mut meta = meta_before.unwrap_or_default();
-        let _ = upsert_entity_in_metadata(
+        naive_upsert_entity_in_metadata(
             &mut meta,
             None,
             EntityEntry {
@@ -1029,12 +1013,13 @@ fn execute_edit_or_add_entity(
         vec![alias_csv.to_owned()]
     };
 
+    let model_blocks = &model.active_doc().blocks;
     let prose_blocks: BTreeSet<usize> = old_canon
         .as_deref()
         .map(|old| {
-            find_entity_prose_mentions(&doc_snap, old)
+            naive_find_entity_prose_mentions(model_blocks, old)
                 .into_iter()
-                .map(|m| m.block_idx)
+                .map(|(block_idx, _)| block_idx)
                 .collect()
         })
         .unwrap_or_default();
@@ -1047,7 +1032,7 @@ fn execute_edit_or_add_entity(
     let replacements = if let Some(ref old) = old_canon
         && is_rename
     {
-        plan_entity_rename(&doc_snap, old, new_name, &selected_prose).text_replacements
+        naive_plan_entity_rename(model_blocks, old, new_name, &selected_prose)
     } else {
         Vec::new()
     };
@@ -1105,8 +1090,8 @@ fn execute_edit_or_add_entity(
         "SaveEntity must close ActiveOverlay::EditEntity"
     );
 
-    let existing_meta = doc_snap.document_metadata();
-    let had_meta_entry = existing_meta.is_some_and(|m| {
+    let existing_meta = model.active_doc().metadata_snapshot().map(|(_, m)| m);
+    let had_meta_entry = existing_meta.as_ref().is_some_and(|m| {
         old_canon.as_deref().is_some_and(|old| {
             m.entities
                 .iter()
@@ -1119,8 +1104,8 @@ fn execute_edit_or_add_entity(
         || !aliases.is_empty()
         || spec.case_sensitive;
     let next_meta = needs_metadata.then(|| {
-        let mut meta = existing_meta.cloned().unwrap_or_else(DocumentMetadata::default);
-        let _ = upsert_entity_in_metadata(
+        let mut meta = existing_meta.clone().unwrap_or_default();
+        naive_upsert_entity_in_metadata(
             &mut meta,
             old_canon.as_deref(),
             EntityEntry {
@@ -1157,4 +1142,459 @@ fn execute_edit_or_add_entity(
             .adjust_ignores_for_block_edit(doc_id, u, range, new_len);
     }
     model.sync_search_after_context_change(model.search.focused_idx);
+}
+
+#[derive(Clone)]
+struct NaiveEntitySpec {
+    canonical_name: String,
+    category: EntityCategory,
+    aliases: Vec<String>,
+    case_sensitive: bool,
+}
+
+fn naive_entity_key(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn naive_upper_words(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_uppercase()
+}
+
+fn naive_supports_inline(kind: BlockType) -> bool {
+    !matches!(
+        kind,
+        BlockType::Code
+            | BlockType::Latex
+            | BlockType::Divider
+            | BlockType::DocumentMetadata
+            | BlockType::Image
+            | BlockType::Video
+            | BlockType::Table
+            | BlockType::BibliographyEntry
+    )
+}
+
+fn naive_scene_loc_and_range(raw: &str) -> Option<(String, std::ops::Range<usize>)> {
+    const INTROS: &[&str] = &[
+        "INT./EXT.",
+        "EXT./INT.",
+        "INT/EXT.",
+        "EXT/INT.",
+        "INT./EXT",
+        "EXT./INT",
+        "INT/EXT",
+        "EXT/INT",
+        "I/E.",
+        "I/E",
+        "INT.",
+        "EXT.",
+        "INT",
+        "EXT",
+    ];
+    let lead = raw.len() - raw.trim_start().len();
+    let trimmed = &raw[lead..];
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut rem_start = lead;
+    for prefix in INTROS {
+        if let Some(head) = trimmed.get(..prefix.len())
+            && head.eq_ignore_ascii_case(prefix)
+        {
+            let rest = &trimmed[prefix.len()..];
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                let rest_trimmed = rest.trim_start();
+                let off = rest_trimmed.as_ptr() as usize - trimmed.as_ptr() as usize;
+                rem_start = lead + off;
+                break;
+            }
+        }
+    }
+    let remainder = &raw[rem_start..];
+    let cut = [" - ", " \u{2013} ", " \u{2014} "]
+        .iter()
+        .filter_map(|sep| remainder.rfind(sep))
+        .max()
+        .unwrap_or(remainder.len());
+    let loc_slice = &remainder[..cut];
+    let loc_lead = loc_slice.len() - loc_slice.trim_start().len();
+    let loc_trimmed = loc_slice.trim();
+    if loc_trimmed.is_empty() {
+        return None;
+    }
+    let start = rem_start + loc_lead;
+    Some((naive_upper_words(loc_trimmed), start..(start + loc_trimmed.len())))
+}
+
+fn push_implicit_entity(
+    keys: &mut Vec<String>,
+    specs: &mut Vec<NaiveEntitySpec>,
+    name: String,
+    category: EntityCategory,
+) {
+    if name.is_empty() {
+        return;
+    }
+    let key = naive_entity_key(&name);
+    if !keys.contains(&key) {
+        keys.push(key);
+        specs.push(NaiveEntitySpec {
+            canonical_name: name,
+            category,
+            aliases: Vec::new(),
+            case_sensitive: false,
+        });
+    }
+}
+
+fn naive_collect_entities(blocks: &[ModelBlock]) -> Vec<NaiveEntitySpec> {
+    let mut specs: Vec<NaiveEntitySpec> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
+    if let Some(meta) = blocks.iter().find_map(|b| b.metadata.as_ref()) {
+        for e in &meta.entities {
+            let name = e.canonical_name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let key = naive_entity_key(name);
+            if keys.contains(&key) {
+                continue;
+            }
+            keys.push(key);
+            specs.push(NaiveEntitySpec {
+                canonical_name: name.to_owned(),
+                category: e.category,
+                aliases: e
+                    .aliases
+                    .iter()
+                    .map(|a| a.trim().to_owned())
+                    .filter(|a| !a.is_empty())
+                    .collect(),
+                case_sensitive: e.case_sensitive,
+            });
+        }
+    }
+    for blk in blocks {
+        if blk.kind == BlockType::Character {
+            let (canon, _) = canonical_character_name(&blk.text);
+            push_implicit_entity(&mut keys, &mut specs, canon, EntityCategory::Character);
+        } else if blk.kind == BlockType::SceneHeading
+            && let Some((loc, _)) = naive_scene_loc_and_range(&blk.text)
+        {
+            push_implicit_entity(&mut keys, &mut specs, loc, EntityCategory::Location);
+        }
+        if naive_supports_inline(blk.kind) {
+            for tag in folio_core::parse_entity_tags(&blk.text) {
+                if let Some(tgt) = blk.text.get(tag.target_range).map(str::trim) {
+                    push_implicit_entity(
+                        &mut keys,
+                        &mut specs,
+                        tgt.to_owned(),
+                        EntityCategory::Character,
+                    );
+                }
+            }
+        }
+    }
+    specs
+}
+
+fn naive_is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn naive_term_matches_at(text: &str, start: usize, term: &str, case_sensitive: bool) -> Option<usize> {
+    let tail = text.get(start..)?;
+    if case_sensitive {
+        tail.starts_with(term).then_some(start + term.len())
+    } else {
+        let mut t_chars = tail.char_indices();
+        let mut p_chars = term.chars();
+        let mut end_rel = 0usize;
+        loop {
+            match (p_chars.next(), t_chars.next()) {
+                (None, _) => return Some(start + end_rel),
+                (Some(_), None) => return None,
+                (Some(pc), Some((idx, tc))) => {
+                    if pc.to_lowercase().ne(tc.to_lowercase()) {
+                        return None;
+                    }
+                    end_rel = idx + tc.len_utf8();
+                }
+            }
+        }
+    }
+}
+
+fn naive_scan_block_prose_hits(
+    text: &str,
+    specs: &[NaiveEntitySpec],
+) -> Vec<(usize, std::ops::Range<usize>)> {
+    let skip: Vec<std::ops::Range<usize>> = folio_core::parse_entity_tags(text)
+        .into_iter()
+        .map(|t| t.raw_range)
+        .collect();
+    let mut hits = Vec::new();
+    let mut pos = 0usize;
+    while pos < text.len() {
+        if let Some(sk) = skip.iter().find(|r| pos >= r.start && pos < r.end) {
+            pos = sk.end;
+            continue;
+        }
+        let mut best: Option<(usize, usize)> = None; // (end, spec_idx)
+        for (spec_idx, spec) in specs.iter().enumerate() {
+            let terms = std::iter::once(spec.canonical_name.as_str())
+                .chain(spec.aliases.iter().map(String::as_str));
+            for term in terms {
+                if term.is_empty() {
+                    continue;
+                }
+                let Some(end) = naive_term_matches_at(text, pos, term, spec.case_sensitive) else {
+                    continue;
+                };
+                if skip.iter().any(|r| pos < r.end && r.start < end) {
+                    continue;
+                }
+                let first_w = term.chars().next().is_some_and(naive_is_word_char);
+                let last_w = term.chars().next_back().is_some_and(naive_is_word_char);
+                let left_ok = !first_w
+                    || text[..pos]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|c| !naive_is_word_char(c));
+                let right_ok = !last_w
+                    || text[end..]
+                        .chars()
+                        .next()
+                        .is_none_or(|c| !naive_is_word_char(c));
+                if left_ok && right_ok && best.is_none_or(|(best_end, _)| end > best_end) {
+                    best = Some((end, spec_idx));
+                }
+            }
+        }
+        if let Some((end, spec_idx)) = best {
+            hits.push((spec_idx, pos..end));
+            pos = end;
+        } else {
+            pos += text[pos..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    hits
+}
+
+fn naive_find_entity_prose_mentions(
+    blocks: &[ModelBlock],
+    entity_name: &str,
+) -> Vec<(usize, std::ops::Range<usize>)> {
+    let specs = naive_collect_entities(blocks);
+    let target_key = naive_entity_key(entity_name);
+    let Some(target_idx) = specs
+        .iter()
+        .position(|s| naive_entity_key(&s.canonical_name) == target_key)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (block_idx, blk) in blocks.iter().enumerate() {
+        if !naive_supports_inline(blk.kind)
+            || matches!(blk.kind, BlockType::Character | BlockType::SceneHeading)
+            || blk.text.is_empty()
+        {
+            continue;
+        }
+        for (spec_idx, range) in naive_scan_block_prose_hits(&blk.text, &specs) {
+            if spec_idx == target_idx {
+                out.push((block_idx, range));
+            }
+        }
+    }
+    out
+}
+
+fn naive_adapt_prose_case(matched: &str, new_name: &str) -> String {
+    let has_mixed =
+        new_name.chars().any(char::is_uppercase) && new_name.chars().any(char::is_lowercase);
+    let alpha_count = matched.chars().filter(|c| c.is_alphabetic()).count();
+    let all_upper =
+        alpha_count >= 2 && matched.chars().filter(|c| c.is_alphabetic()).all(char::is_uppercase);
+    if has_mixed {
+        return if all_upper {
+            new_name.to_uppercase()
+        } else {
+            new_name.to_owned()
+        };
+    }
+    if all_upper {
+        return new_name.to_uppercase();
+    }
+    if matched.chars().filter(|c| c.is_alphabetic()).all(char::is_lowercase) {
+        return new_name.to_lowercase();
+    }
+    // Title-case / capitalized word adaptation.
+    let lower = new_name.to_lowercase();
+    let mut chars = lower.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+fn naive_plan_entity_rename(
+    blocks: &[ModelBlock],
+    old_canon: &str,
+    new_name: &str,
+    included_prose_blocks: &HashSet<usize>,
+) -> Vec<(usize, std::ops::Range<usize>, String)> {
+    let trimmed_old = old_canon.trim();
+    let trimmed_new = new_name.trim();
+    if trimmed_old.is_empty() || trimmed_new.is_empty() {
+        return Vec::new();
+    }
+    let new_upper = naive_upper_words(trimmed_new);
+    if new_upper.is_empty() {
+        return Vec::new();
+    }
+    let specs = naive_collect_entities(blocks);
+    let old_key = naive_entity_key(trimmed_old);
+    let matched_spec = specs
+        .iter()
+        .find(|s| naive_entity_key(&s.canonical_name) == old_key);
+    let effective_old = matched_spec.map_or(trimmed_old, |s| s.canonical_name.as_str());
+    let case_sensitive = matched_spec.is_some_and(|s| s.case_sensitive);
+    let category = matched_spec.map_or(EntityCategory::Character, |s| s.category);
+    let (old_char_canon, _) = canonical_character_name(effective_old);
+    let old_loc_upper = naive_upper_words(effective_old);
+
+    let mut replacements: Vec<(usize, std::ops::Range<usize>, String)> = Vec::new();
+    for (block_idx, blk) in blocks.iter().enumerate() {
+        if !naive_supports_inline(blk.kind) {
+            continue;
+        }
+        if blk.kind == BlockType::Character && category == EntityCategory::Character {
+            let (canon, _) = canonical_character_name(&blk.text);
+            let prefix_end = blk.text.find('(').unwrap_or(blk.text.len());
+            let prefix = &blk.text[..prefix_end];
+            let s = prefix.len() - prefix.trim_start().len();
+            let e = prefix.trim_end().len();
+            if canon == old_char_canon && s < e {
+                replacements.push((block_idx, s..e, new_upper.clone()));
+            }
+        } else if blk.kind == BlockType::SceneHeading
+            && category == EntityCategory::Location
+            && let Some((loc, range)) = naive_scene_loc_and_range(&blk.text)
+            && loc == old_loc_upper
+        {
+            replacements.push((block_idx, range, new_upper.clone()));
+        }
+        for tag in folio_core::parse_entity_tags(&blk.text) {
+            let target = &blk.text[tag.target_range.clone()];
+            let tag_matches = if case_sensitive {
+                target.trim() == effective_old.trim()
+            } else {
+                naive_entity_key(target) == naive_entity_key(effective_old)
+            };
+            if tag_matches {
+                replacements.push((block_idx, tag.target_range, trimmed_new.to_owned()));
+            }
+        }
+    }
+
+    if !included_prose_blocks.is_empty() {
+        for (block_idx, range) in naive_find_entity_prose_mentions(blocks, effective_old) {
+            if included_prose_blocks.contains(&block_idx) {
+                let matched = &blocks[block_idx].text[range.clone()];
+                let repl = naive_adapt_prose_case(matched, trimmed_new);
+                replacements.push((block_idx, range, repl));
+            }
+        }
+    }
+
+    replacements.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.start.cmp(&a.1.start)));
+    replacements.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+    replacements
+}
+
+fn naive_upsert_entity_in_metadata(
+    meta: &mut DocumentMetadata,
+    old_name: Option<&str>,
+    mut entry: EntityEntry,
+) {
+    entry.canonical_name = entry.canonical_name.trim().to_owned();
+    if entry.canonical_name.is_empty() {
+        return;
+    }
+    entry.aliases = entry
+        .aliases
+        .into_iter()
+        .map(|a| a.trim().to_owned())
+        .filter(|a| !a.is_empty() && a != &entry.canonical_name)
+        .collect();
+    let match_key = naive_entity_key(old_name.unwrap_or(&entry.canonical_name));
+    if let Some(existing) = meta
+        .entities
+        .iter_mut()
+        .find(|e| naive_entity_key(&e.canonical_name) == match_key)
+    {
+        *existing = entry;
+    } else {
+        meta.entities.push(entry);
+    }
+}
+
+fn naive_block_matches_focus_filter(
+    blocks: &[ModelBlock],
+    block_idx: usize,
+    filter: &FocusFilter,
+) -> bool {
+    let Some(blk) = blocks.get(block_idx) else {
+        return false;
+    };
+    match filter {
+        FocusFilter::None => true,
+        FocusFilter::Flags(flags) => blk.annotations.flags().intersects(*flags),
+        FocusFilter::Entity { canonical_name } => {
+            let specs = naive_collect_entities(blocks);
+            let target_key = naive_entity_key(canonical_name);
+            let case_sensitive = specs
+                .iter()
+                .find(|s| naive_entity_key(&s.canonical_name) == target_key)
+                .is_some_and(|s| s.case_sensitive);
+            // 1. Owning speaker turn (`Character` / `Parenthetical` / `Dialogue`).
+            if let Some(speaker) = expected_speaker_at_model_block(blocks, block_idx)
+                && naive_entity_key(&speaker) == target_key
+            {
+                return true;
+            }
+            // 2. SceneHeading location match.
+            if blk.kind == BlockType::SceneHeading
+                && let Some((loc, _)) = naive_scene_loc_and_range(&blk.text)
+                && naive_entity_key(&loc) == target_key
+            {
+                return true;
+            }
+            // 3. Inline [[Target]] / [[Target|Display]] entity tags.
+            if naive_supports_inline(blk.kind)
+                && folio_core::parse_entity_tags(&blk.text).into_iter().any(|t| {
+                    let tgt = &blk.text[t.target_range];
+                    if case_sensitive {
+                        tgt.trim() == canonical_name.trim()
+                    } else {
+                        naive_entity_key(tgt) == target_key
+                    }
+                })
+            {
+                return true;
+            }
+            // 4. Plain-prose whole-word mentions of canonical name or aliases.
+            naive_find_entity_prose_mentions(blocks, canonical_name)
+                .iter()
+                .any(|(b, _)| *b == block_idx)
+        }
+    }
 }

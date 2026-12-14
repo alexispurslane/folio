@@ -174,6 +174,16 @@ impl FolioApp {
         Task::none()
     }
 
+    /// Single-owner transition clearing both `self.hover.block` and every tab's mirrored
+    /// `hovered_block` key so `DocumentWidget::compute_hover_update` never suppresses a fresh
+    /// `HoverChanged` signal against stale tab hover state.
+    pub(super) fn clear_block_hover(&mut self) {
+        self.hover.block = None;
+        for tab in self.tab_models.values_mut() {
+            tab.hovered_block = None;
+        }
+    }
+
     fn handle_hover_changed_signal(
         &mut self,
         pid: PaneId,
@@ -181,15 +191,18 @@ impl FolioApp {
         pointer_window_y: f32,
     ) -> Task<Message> {
         let normalized = hovered.map(|hb| crate::render_list::HoveredBlock::new(hb.rect, hb.insert_edge));
+        let suppress = self.drag.is_active() || self.overlay.blocks_drag_gripper();
         if let Some(tab_id) = self.workspace.active_tab_of(pid).map(|t| t.tab_id)
             && let Some(tab) = self.tab_models.get_mut(&tab_id)
         {
-            tab.hovered_block = normalized.map(|hb| (hb.rect.block_idx, hb.insert_edge));
             if pointer_window_y > 0.0 {
                 tab.last_pointer_window_y = pointer_window_y;
             }
+            if !suppress {
+                tab.hovered_block = normalized.map(|hb| (hb.rect.block_idx, hb.insert_edge));
+            }
         }
-        if !self.drag.is_active() && !self.overlay.blocks_drag_gripper() {
+        if !suppress {
             self.hover.block = normalized.map(|hb| (pid, hb));
         }
         Task::none()

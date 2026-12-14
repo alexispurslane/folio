@@ -136,7 +136,7 @@ impl FolioApp {
         for session in self.media.video_players.values_mut() {
             session.pause();
         }
-        self.hover.block = None;
+        self.clear_block_hover();
         self.hover.link = None;
         self.mark_editor_focused();
         self.sync_active_document_views();

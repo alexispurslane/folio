@@ -86,6 +86,17 @@ struct MetadataCardTarget {
     pane_id: PaneId,
     block_id: u64,
     block_idx: usize,
+    is_focused_pane: bool,
+}
+
+impl MetadataCardTarget {
+    fn widget_id(self, base: &'static str) -> Id {
+        if self.is_focused_pane {
+            Id::new(base)
+        } else {
+            Id::from(format!("{base}-pane-{}", self.pane_id.0))
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -456,6 +467,7 @@ impl FolioApp {
                         pane_id,
                         block_id,
                         block_idx,
+                        is_focused_pane: pane_id == self.workspace.focused_pane,
                     },
                     |meta, _doc| {
                         meta.set_field(field, value);
@@ -475,6 +487,7 @@ impl FolioApp {
                         pane_id,
                         block_id,
                         block_idx,
+                        is_focused_pane: pane_id == self.workspace.focused_pane,
                     },
                     MultilineMetadataKind::Abstract,
                     ed_action,
@@ -492,6 +505,7 @@ impl FolioApp {
                         pane_id,
                         block_id,
                         block_idx,
+                        is_focused_pane: pane_id == self.workspace.focused_pane,
                     },
                     MultilineMetadataKind::Contact,
                     ed_action,
@@ -515,6 +529,7 @@ impl FolioApp {
                         pane_id,
                         block_id,
                         block_idx,
+                        is_focused_pane: pane_id == self.workspace.focused_pane,
                     },
                     |meta, doc| {
                         let inferred =
@@ -672,6 +687,7 @@ impl FolioApp {
             pane_id,
             block_id: rect.block_id,
             block_idx: rect.block_idx,
+            is_focused_pane: pane_id == self.workspace.focused_pane,
         };
         let Some(cache) = self
             .media
@@ -696,7 +712,7 @@ impl FolioApp {
         let header = view_metadata_card_header(target, has_script_blocks, p);
         let body = view_metadata_card_sections(target, cache, sections, has_script_blocks, p);
         let footer = view_metadata_card_toggle(
-            pane_id,
+            target,
             doc_id,
             &cache.meta,
             (has_script_blocks, toggled),
@@ -709,7 +725,7 @@ impl FolioApp {
 
         let card_bg = p.chrome_bg;
         let card = container(card_body)
-            .id(Id::new(METADATA_CARD_ID))
+            .id(target.widget_id(METADATA_CARD_ID))
             .width(Length::Fixed(rect.width))
             .height(Length::Fixed(rect.height))
             .padding([10, 14])
@@ -752,7 +768,7 @@ fn view_metadata_card_header<'a>(
             block_idx: target.block_idx,
         })),
     )
-    .id(Id::new(METADATA_REFRESH_BUTTON_ID));
+    .id(target.widget_id(METADATA_REFRESH_BUTTON_ID));
 
     row![
         text(title)
@@ -795,7 +811,7 @@ fn view_metadata_text_field<'a>(
         },
         p,
     )
-    .id(Id::new(spec.id_str))
+    .id(target.widget_id(spec.id_str))
     .size(12.0)
     .padding([4, 8]);
     column![
@@ -821,7 +837,7 @@ fn view_multiline_metadata_field<'a>(
     p: crate::theme::ThemePalette,
 ) -> Element<'a, Message> {
     let editor = text_editor(spec.content)
-        .id(Id::new(spec.id_str))
+        .id(target.widget_id(spec.id_str))
         .placeholder(spec.placeholder)
         .wrapping(text::Wrapping::Word)
         .height(Length::Fixed(54.0))
@@ -1189,7 +1205,7 @@ fn view_title_page_extra_rows<'a>(
 }
 
 fn view_metadata_card_toggle<'a>(
-    pane_id: PaneId,
+    target: MetadataCardTarget,
     doc_id: DocId,
     meta: &DocumentMetadata,
     state: (bool, bool),
@@ -1224,12 +1240,14 @@ fn view_metadata_card_toggle<'a>(
         (false, true) => "Hide title page fields ▴",
     };
 
-    kit::with_id(
-        METADATA_TOGGLE_SECONDARY_ID,
-        kit::subtle_button(
-            label,
-            Message::Metadata(MetadataAction::ToggleSecondarySection { pane_id, doc_id }),
-            p,
-        ),
-    )
+    container(kit::subtle_button(
+        label,
+        Message::Metadata(MetadataAction::ToggleSecondarySection {
+            pane_id: target.pane_id,
+            doc_id,
+        }),
+        p,
+    ))
+    .id(target.widget_id(METADATA_TOGGLE_SECONDARY_ID))
+    .into()
 }
