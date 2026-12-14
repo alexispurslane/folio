@@ -78,6 +78,7 @@ impl FolioApp {
         let vp = self
             .active_viewport_blocks()
             .unwrap_or_else(|| 0..snap.block_count().min(32));
+        self.sync_height_worker_typography_if_changed();
         self.services
             .index_hub
             .activate_document(doc_id.0, snap, vp);
@@ -1193,9 +1194,28 @@ impl FolioApp {
             .recenter_viewport(doc_id.0, center);
     }
 
-    /// Pushes updated frame typography to `HeightConvergenceWorker`, which automatically
-    /// re-measures its already-held snapshot.
-    pub(super) fn notify_typography_changed(&self) {
+    /// Returns `true` iff `pane_id` is the single designated height-writeback authority for
+    /// `doc_id` (the focused pane when it shows `doc_id`, else the first pane showing `doc_id`).
+    pub(super) fn is_height_authority_pane(&self, pane_id: PaneId, doc_id: DocId) -> bool {
+        if self
+            .workspace
+            .active_tab_of(self.workspace.focused_pane)
+            .is_some_and(|t| t.doc_id == doc_id)
+        {
+            return pane_id == self.workspace.focused_pane;
+        }
+        self.workspace
+            .pane_ids()
+            .into_iter()
+            .find(|&pid| {
+                self.workspace
+                    .active_tab_of(pid)
+                    .is_some_and(|t| t.doc_id == doc_id)
+            })
+            == Some(pane_id)
+    }
+
+    fn active_clamped_typography(&self) -> folio_typo::TypographyConfig {
         let pane_w = self
             .active_tab_model()
             .map(|m| {
@@ -1206,9 +1226,35 @@ impl FolioApp {
                 }
             })
             .unwrap_or(1280.0);
+        clamped_frame_typography(&self.typo, pane_w)
+    }
+
+    /// Pushes updated frame typography to `HeightConvergenceWorker`, which automatically
+    /// re-measures its already-held snapshot.
+    pub(super) fn notify_typography_changed(&self) {
         self.services
             .height_worker
-            .set_typography(clamped_frame_typography(&self.typo, pane_w));
+            .set_typography(self.active_clamped_typography());
+    }
+
+    /// Synchronizes `HeightConvergenceWorker` with the active pane's clamped column measure only
+    /// when the effective typography actually changed (e.g., narrow split or window resize).
+    pub(super) fn sync_height_worker_typography_if_changed(&self) {
+        self.services
+            .height_worker
+            .set_typography_if_changed(self.active_clamped_typography());
+    }
+
+    /// Synchronizes `HeightConvergenceWorker` if `tab_id` is the active tab of the focused pane
+    /// and its clamped column measure changed.
+    pub(super) fn sync_height_worker_typography_if_active_tab(&self, tab_id: TabId) {
+        if self
+            .workspace
+            .active_tab_of(self.workspace.focused_pane)
+            .is_some_and(|t| t.tab_id == tab_id)
+        {
+            self.sync_height_worker_typography_if_changed();
+        }
     }
 
     pub(super) fn active_doc_id(&self) -> Option<DocId> {

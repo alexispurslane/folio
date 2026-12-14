@@ -290,12 +290,13 @@ impl FolioApp {
         width: f32,
         height: f32,
     ) -> Task<Message> {
+        let mut size_changed = false;
         if width >= 1.0
             && height >= 1.0
             && let Some(tab_id) = self.workspace.active_tab_of(pane_id).map(|t| t.tab_id)
             && let Some(tab) = self.tab_models.get_mut(&tab_id)
         {
-            let size_changed = (tab.last_viewport_width - width).abs() > 0.5
+            size_changed = (tab.last_viewport_width - width).abs() > 0.5
                 || (tab.last_viewport_height - height).abs() > 0.5;
             if size_changed {
                 tab.last_viewport_width = width;
@@ -305,6 +306,9 @@ impl FolioApp {
                 tab.visible_metadata = None;
             }
             tab.last_synced_images_epoch = tab.images_layout_epoch;
+        }
+        if size_changed && pane_id == self.workspace.focused_pane {
+            self.sync_height_worker_typography_if_changed();
         }
         self.ensure_visible_images_loaded();
         self.recenter_convergence_for_viewport();

@@ -472,6 +472,7 @@ impl FolioApp {
                     .tab_models
                     .get_mut(&tab_id)
                     .and_then(|tab| tab.apply_frame_geometry(*geom).then_some(tab.images_layout_epoch));
+                self.sync_height_worker_typography_if_active_tab(tab_id);
                 if let Some(epoch) = new_epoch
                     && epoch != self.media.last_images_epoch
                 {
@@ -491,6 +492,7 @@ impl FolioApp {
                     tab.last_viewport_width = width;
                     tab.last_viewport_height = height;
                 }
+                self.sync_height_worker_typography_if_active_tab(TabId(tab_id));
                 Task::none()
             }
             WorkerEvent::AutosaveCompleted {

@@ -493,6 +493,7 @@ impl DocumentWidgetFlags {
     pub const TYPEWRITER_SCROLL: Self = Self(1 << 6);
     pub const RECESSED_SURFACE: Self = Self(1 << 7);
     pub const SHOW_PAGE_BREAKS: Self = Self(1 << 8);
+    pub const HEIGHT_AUTHORITY: Self = Self(1 << 9);
 
     pub const fn bits(&self) -> u16 {
         self.0
@@ -532,6 +533,10 @@ impl DocumentWidgetFlags {
 
     pub const fn with_show_page_breaks(self, enabled: bool) -> Self {
         self.with_flag(Self::SHOW_PAGE_BREAKS, enabled)
+    }
+
+    pub const fn with_height_authority(self, enabled: bool) -> Self {
+        self.with_flag(Self::HEIGHT_AUTHORITY, enabled)
     }
 
     const fn with_flag(self, flag: Self, enabled: bool) -> Self {
@@ -576,6 +581,10 @@ impl DocumentWidgetFlags {
 
     pub const fn is_show_page_breaks(&self) -> bool {
         (self.0 & Self::SHOW_PAGE_BREAKS.0) != 0
+    }
+
+    pub const fn is_height_authority(&self) -> bool {
+        (self.0 & Self::HEIGHT_AUTHORITY.0) != 0
     }
 }
 
@@ -947,8 +956,8 @@ impl<Message> DocumentWidget<Message> {
         prepared: crate::render_list::PreparedDocumentFrame,
     ) -> f64 {
         let doc_id = self.view.doc_id;
-        let viewport_width = bounds.width.max(320.0);
-        let viewport_height = bounds.height.max(120.0);
+        let viewport_width = bounds.width.max(1.0);
+        let viewport_height = bounds.height.max(1.0);
         let comment_sig = compute_comment_anchors_sig(snap, &prepared.block_rects);
         let typewriter_target_scroll_y = (self.flags.is_typewriter_scroll()
             && (prepared.target_scroll_y - self.view.viewport.scroll_y).abs() > 0.01)
@@ -976,7 +985,7 @@ impl<Message> DocumentWidget<Message> {
             || (self.view.viewport.last_drawn_scroll_y - drawn_scroll_y).abs() > 0.01
             || typewriter_target_scroll_y.is_some();
 
-        if !prepared.measured_heights.is_empty() {
+        if self.flags.is_height_authority() && !prepared.measured_heights.is_empty() {
             let height_changed = prepared.measured_heights.iter().any(|entry| {
                 entry.block_idx < snap.block_count()
                     && (snap.block(entry.block_idx).height() - entry.height_px).abs() >= 0.01

@@ -317,6 +317,8 @@ impl FolioApp {
             .read(|doc| self.metadata_card_height_for_doc(crate::workspace::DocId(tab.doc_id), doc));
         let screenplay_page_breaks =
             self.screenplay_page_breaks_for_doc(crate::workspace::DocId(tab.doc_id));
+        let is_height_authority =
+            self.is_height_authority_pane(pane_id, crate::workspace::DocId(tab.doc_id));
         DocumentWidget {
             pane_id: pane_id.0,
             flags: DocumentWidgetFlags::NONE
@@ -328,7 +330,8 @@ impl FolioApp {
                 .with_spellcheck_enabled(self.settings.spellcheck_enabled)
                 .with_typewriter_scroll(self.settings.typewriter_scroll)
                 .with_recessed_surface(is_recessed)
-                .with_show_page_breaks(self.settings.canvas_guides.show_page_breaks),
+                .with_show_page_breaks(self.settings.canvas_guides.show_page_breaks)
+                .with_height_authority(is_height_authority),
             focused_editor_pane: Arc::clone(&self.input.focused_editor_pane),
             block_drag_active: drag_for_pane.filter(|d| d.moved).map(|d| d.from_block),
             drop_indicator_y: drag_for_pane.and_then(|d| d.drop_indicator_y),

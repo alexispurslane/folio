@@ -192,10 +192,23 @@ impl HeightConvergenceWorker {
 
     /// Updates frame typography and re-measures all blocks in the currently held snapshot.
     pub fn set_typography(&self, config: TypographyConfig) {
+        self.apply_typography(config, true);
+    }
+
+    /// Updates frame typography and re-measures only when `config` differs from the worker's
+    /// current typography, avoiding redundant full-document sweeps on unchanged pane widths.
+    pub fn set_typography_if_changed(&self, config: TypographyConfig) {
+        self.apply_typography(config, false);
+    }
+
+    fn apply_typography(&self, config: TypographyConfig, force: bool) {
         let Some(ref sub) = self.subscribed else {
             return;
         };
         let guard = sub.last_doc.lock().expect("height convergence last_doc lock");
+        if !force && **sub.config.load() == config {
+            return;
+        }
         sub.config.store(Arc::new(config.clone()));
         let Some((doc_id, snap, center)) = guard.as_ref() else {
             return;

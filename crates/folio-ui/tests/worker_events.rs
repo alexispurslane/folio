@@ -564,6 +564,94 @@ fn document_widget_draw_reaches_strict_fixed_point_without_redundant_events() {
 }
 
 #[test]
+fn regression_unequal_width_split_panes_reach_zero_event_fixed_point() {
+    ensure_cpu_simulator_backend();
+    let long_para = "Typography layout width determines wrapping across unequal split panes, \
+        so two panes with different widths viewing one shared document measure different block \
+        heights and must never overwrite each other in an infinite writeback ping-pong loop.";
+    let (mut app, _dir) = boot_test_app(&format!("# Split Parity\n\n{long_para}\n\n{long_para}\n"));
+    app.flush_background_workers_sync();
+    app.flush_store_writer_sync();
+    let _ = app.drain_worker_events_sync();
+
+    // Split right twice -> 3 panes sharing the same doc with unequal widths (640px, 320px, 320px).
+    for _ in 0..2 {
+        let pane_id = app.workspace.focused_pane.0;
+        let _ = app.update(Message::Document(
+            folio_ui::doc_widget::DocumentSignal::AppCommand {
+                pane_id,
+                command: folio_core::EditorCommand::SplitPaneRight,
+            },
+        ));
+    }
+    assert_eq!(app.workspace.pane_ids().len(), 3);
+    app.flush_background_workers_sync();
+    let _ = app.drain_worker_events_sync();
+
+    // Two settle passes allow initial geometry and height authority measurements to commit.
+    for _ in 0..2 {
+        {
+            let mut sim = Simulator::with_size(
+                IcedSettings::default(),
+                Size::new(1280.0, 800.0),
+                app.view(),
+            );
+            let _ = sim.snapshot(&iced::Theme::Light);
+        }
+        let _ = app.drain_worker_events_sync();
+        app.flush_background_workers_sync();
+        let _ = app.drain_worker_events_sync();
+    }
+
+    // Subsequent identical draw passes must emit ZERO WritebackReady or FrameGeometryReady events.
+    for pass in 1..=3 {
+        {
+            let mut sim = Simulator::with_size(
+                IcedSettings::default(),
+                Size::new(1280.0, 800.0),
+                app.view(),
+            );
+            let _ = sim.snapshot(&iced::Theme::Light);
+        }
+        let events = app.drain_worker_events_sync();
+        assert_eq!(
+            events, 0,
+            "unequal split panes emitted {events} worker events on idle pass {pass} (height writeback ping-pong)"
+        );
+    }
+
+    // Editing inside the narrow focused pane must converge HeightConvergenceWorker at that narrow
+    // pane's clamped column width so draw and worker agree on heights without oscillating.
+    app.insert_text_in_active_pane(" extra words");
+    app.flush_background_workers_sync();
+    let _ = app.drain_worker_events_sync();
+    {
+        let mut sim = Simulator::with_size(
+            IcedSettings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        let _ = sim.snapshot(&iced::Theme::Light);
+    }
+    let _ = app.drain_worker_events_sync();
+    app.flush_background_workers_sync();
+    let _ = app.drain_worker_events_sync();
+    {
+        let mut sim = Simulator::with_size(
+            IcedSettings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        let _ = sim.snapshot(&iced::Theme::Light);
+    }
+    assert_eq!(
+        app.drain_worker_events_sync(),
+        0,
+        "editing in a narrow split pane must reach a zero-event fixed point with HeightConvergenceWorker"
+    );
+}
+
+#[test]
 fn writeback_burst_exceeding_drain_budget_rearms_writeback_ready_without_stranding() {
     let (mut app, _dir) = boot_test_app("# Draft\n\nParagraph.\n");
     app.flush_background_workers_sync();
