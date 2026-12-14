@@ -163,22 +163,29 @@ const POW_LUT_LEN: usize = 4096;
 struct PowLuts {
     stem_076: Box<[f32]>,
     inv_gamma_24: Box<[f32]>,
+    gamma_24: Box<[f32]>,
 }
 
 fn pow_luts() -> &'static PowLuts {
     static LUTS: OnceLock<PowLuts> = OnceLock::new();
     LUTS.get_or_init(|| {
-        let mut stem_076 = vec![0.0_f32; POW_LUT_LEN + 1].into_boxed_slice();
-        let mut inv_gamma_24 = vec![0.0_f32; POW_LUT_LEN + 1].into_boxed_slice();
+        let mut stem_076 = vec![0.0_f32; POW_LUT_LEN + 2].into_boxed_slice();
+        let mut inv_gamma_24 = vec![0.0_f32; POW_LUT_LEN + 2].into_boxed_slice();
+        let mut gamma_24 = vec![0.0_f32; POW_LUT_LEN + 2].into_boxed_slice();
         let inv_n = 1.0 / POW_LUT_LEN as f32;
         for i in 0..=POW_LUT_LEN {
             let x = i as f32 * inv_n;
             stem_076[i] = x.powf(0.76);
             inv_gamma_24[i] = x.powf(1.0 / 2.4);
+            gamma_24[i] = x.powf(2.4);
         }
+        stem_076[POW_LUT_LEN + 1] = stem_076[POW_LUT_LEN];
+        inv_gamma_24[POW_LUT_LEN + 1] = inv_gamma_24[POW_LUT_LEN];
+        gamma_24[POW_LUT_LEN + 1] = gamma_24[POW_LUT_LEN];
         PowLuts {
             stem_076,
             inv_gamma_24,
+            gamma_24,
         }
     })
 }
@@ -186,10 +193,10 @@ fn pow_luts() -> &'static PowLuts {
 #[inline(always)]
 fn sample_unit_lut(table: &[f32], x: f32) -> f32 {
     let scaled = x.clamp(0.0, 1.0) * POW_LUT_LEN as f32;
-    let idx = scaled as usize;
+    let idx = (scaled as usize).min(POW_LUT_LEN);
     let frac = scaled - idx as f32;
-    let lo = table[idx.min(POW_LUT_LEN)];
-    let hi = table[(idx + 1).min(POW_LUT_LEN)];
+    let lo = table[idx];
+    let hi = table[idx + 1];
     lo + (hi - lo) * frac
 }
 
@@ -201,6 +208,9 @@ fn scalar_pow(x: f32, y: f32) -> f32 {
         }
         if (y - (1.0 / 2.4)).abs() < 1e-5 {
             return sample_unit_lut(&pow_luts().inv_gamma_24, x);
+        }
+        if (y - 2.4).abs() < 1e-5 {
+            return sample_unit_lut(&pow_luts().gamma_24, x);
         }
     }
     x.powf(y)
@@ -220,6 +230,9 @@ impl WgslPow for f32 {
 impl WgslPow for Vec3f {
     #[inline(always)]
     fn wgsl_pow(self, exp: Self) -> Self {
+        if self.x == self.y && self.y == self.z && exp.x == exp.y && exp.y == exp.z {
+            return Vec3f::splat(scalar_pow(self.x, exp.x));
+        }
         Vec3f::new(
             scalar_pow(self.x, exp.x),
             scalar_pow(self.y, exp.y),
@@ -358,6 +371,16 @@ mod tests {
                     "linear_to_srgb LUT mismatch at x={x}: got={got_u8}, want={want_u8}"
                 );
             }
+            let got_lin = scalar_pow(x, 2.4);
+            let want_lin = x.powf(2.4);
+            assert!(
+                (got_lin - want_lin).abs() < 1e-4,
+                "gamma_24 mismatch at x={x}: got={got_lin}, want={want_lin}"
+            );
+            assert_eq!(
+                Vec3f::splat(x).wgsl_pow(Vec3f::splat(0.76)),
+                Vec3f::splat(got_stem)
+            );
         }
     }
 }

@@ -876,7 +876,7 @@ impl<Message, Theme> Widget<Message, Theme, iced::Renderer> for DocumentWidget<M
         };
 
         let snap = self.view.doc.snapshot();
-        let prepared = build_document_frame_from_snapshot(
+        let mut prepared = build_document_frame_from_snapshot(
             &snap,
             &self.view.cursor_state,
             FrameRenderResources {
@@ -903,7 +903,39 @@ impl<Message, Theme> Widget<Message, Theme, iced::Renderer> for DocumentWidget<M
                 .set_active_viewport(prepared.visible_blocks.clone());
         }
 
-        let comment_sig = compute_comment_anchors_sig(&snap, &prepared.block_rects);
+        let prepared_quads = std::mem::take(&mut prepared.quads);
+        let drawn_scroll_y = self.sync_frame_geometry_and_heights(&snap, bounds, prepared);
+
+        self.submit_frame_to_renderer(
+            renderer,
+            FrameSubmitGeometry {
+                bounds,
+                scale_factor,
+                scroll_y: drawn_scroll_y,
+            },
+            prepared_quads,
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FrameSubmitGeometry {
+    bounds: Rectangle,
+    scale_factor: f32,
+    scroll_y: f64,
+}
+
+impl<Message> DocumentWidget<Message> {
+    fn sync_frame_geometry_and_heights(
+        &self,
+        snap: &folio_core::DocumentSnapshot,
+        bounds: Rectangle,
+        prepared: crate::render_list::PreparedDocumentFrame,
+    ) -> f64 {
+        let doc_id = self.view.doc_id;
+        let viewport_width = bounds.width.max(320.0);
+        let viewport_height = bounds.height.max(120.0);
+        let comment_sig = compute_comment_anchors_sig(snap, &prepared.block_rects);
         let typewriter_target_scroll_y = (self.flags.is_typewriter_scroll()
             && (prepared.target_scroll_y - self.view.viewport.scroll_y).abs() > 0.01)
             .then_some(prepared.target_scroll_y);
@@ -935,7 +967,7 @@ impl<Message, Theme> Widget<Message, Theme, iced::Renderer> for DocumentWidget<M
                 entry.block_idx < snap.block_count()
                     && (snap.block(entry.block_idx).height() - entry.height_px).abs() >= 0.01
             });
-            let wb = TreeWriteback::heights(doc_id, &snap, None, prepared.measured_heights);
+            let wb = TreeWriteback::heights(doc_id, snap, None, prepared.measured_heights);
             if height_changed {
                 let _ = self.services.index_hub.writeback_sender().send(wb);
             } else {
@@ -965,26 +997,22 @@ impl<Message, Theme> Widget<Message, Theme, iced::Renderer> for DocumentWidget<M
                     },
                 )));
         }
-
-        self.submit_frame_to_renderer(renderer, bounds, scale_factor, prepared.quads);
+        drawn_scroll_y
     }
-}
 
-impl<Message> DocumentWidget<Message> {
     fn submit_frame_to_renderer(
         &self,
         renderer: &mut iced::Renderer,
-        bounds: Rectangle,
-        scale_factor: f32,
+        geom: FrameSubmitGeometry,
         quads: Vec<crate::render_list::GpuQuad>,
     ) {
         match renderer {
             iced::Renderer::Primary(wgpu_renderer) => {
                 wgpu_renderer.draw_primitive(
-                    bounds,
+                    geom.bounds,
                     DocumentPrimitive {
                         pane_id: self.pane_id,
-                        scale_factor,
+                        scale_factor: geom.scale_factor,
                         observed_scale: Arc::clone(&self.services.observed_scale),
                         quads: Arc::from(quads),
                         atlas: self.services.atlas.clone(),
@@ -1002,8 +1030,9 @@ impl<Message> DocumentWidget<Message> {
                         &mut cpu_cache,
                         CpuDrawParams {
                             pane_id: self.pane_id,
-                            bounds,
-                            scale_factor,
+                            bounds: geom.bounds,
+                            scale_factor: geom.scale_factor,
+                            scroll_y: geom.scroll_y,
                             quads: &quads,
                             atlas: &atlas,
                         },

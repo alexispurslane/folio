@@ -50,6 +50,11 @@ impl Layer {
         background: Background,
         transformation: Transformation,
     ) {
+        let invisible_bg =
+            matches!(background, Background::Color(c) if c.a <= 0.0);
+        if invisible_bg && quad.border.width <= 0.0 && quad.shadow.color.a <= 0.0 {
+            return;
+        }
         quad.bounds = quad.bounds * transformation;
         self.quads.push((quad, background));
     }
@@ -249,29 +254,72 @@ impl Layer {
         ));
     }
 
+    /// Returns at most one tight union damage rectangle covering every drawn item in this layer
+    /// (clipped to `self.bounds`), so adding or removing a popup/overlay layer with
+    /// `Rectangle::INFINITE` bounds or dozens of grid tiles damages only the widget's union area
+    /// in a single rectangle rather than fragmenting damage across hundreds of tiny sub-rects.
+    pub fn content_bounds(&self) -> Vec<Rectangle> {
+        let mut union: Option<Rectangle> = None;
+        let mut include = |r: Rectangle| {
+            if let Some(clipped) = r.intersection(&self.bounds)
+                && clipped.width > 0.0
+                && clipped.height > 0.0
+            {
+                union = Some(match union {
+                    Some(acc) => acc.union(&clipped),
+                    None => clipped,
+                });
+            }
+        };
+        for (quad, _) in &self.quads {
+            include(quad_damage_rect(quad));
+        }
+        for blit in &self.blits {
+            if let Some(r) = blit.bounds.intersection(&blit.clip_bounds) {
+                include(r);
+            }
+        }
+        for image in &self.images {
+            include(image.bounds().expand(1.0));
+        }
+        for item in &self.primitives {
+            match item {
+                Item::Live(p) => include(p.visible_bounds()),
+                Item::Group(prims, group_bounds, t) => {
+                    for p in prims {
+                        if let Some(r) =
+                            (p.visible_bounds() * *t).intersection(group_bounds)
+                        {
+                            include(r);
+                        }
+                    }
+                }
+                Item::Cached(_, bounds, _) => include(*bounds),
+            }
+        }
+        for item in &self.text {
+            let t = item.transformation();
+            for text in item.as_slice() {
+                if let Some(b) = text.visible_bounds() {
+                    include((b * t).expand(1.0));
+                }
+            }
+        }
+        union.into_iter().collect()
+    }
+
     pub fn damage(previous: &Self, current: &Self) -> Vec<Rectangle> {
         if previous.bounds != current.bounds {
-            return vec![previous.bounds, current.bounds];
+            let mut out = previous.content_bounds();
+            out.extend(current.content_bounds());
+            return out;
         }
 
         let mut damage = damage::list(
             &previous.quads,
             &current.quads,
             |(quad, _)| {
-                let base = quad.bounds.expand(1.0);
-                let total = if quad.shadow.color.a > 0.0 {
-                    let s = quad.shadow;
-                    let shadow_rect = Rectangle {
-                        x: quad.bounds.x + s.offset.x - s.blur_radius - 1.0,
-                        y: quad.bounds.y + s.offset.y - s.blur_radius - 1.0,
-                        width: quad.bounds.width + s.blur_radius * 2.0 + 2.0,
-                        height: quad.bounds.height + s.blur_radius * 2.0 + 2.0,
-                    };
-                    base.union(&shadow_rect)
-                } else {
-                    base
-                };
-                total
+                quad_damage_rect(quad)
                     .intersection(&current.bounds)
                     .into_iter()
                     .collect()
@@ -337,18 +385,29 @@ impl Layer {
             },
         );
 
-        let blits = damage::list(
-            &previous.blits,
-            &current.blits,
-            |blit| {
-                blit.bounds
-                    .intersection(&blit.clip_bounds)
-                    .and_then(|r| r.intersection(&current.bounds))
-                    .into_iter()
-                    .collect()
-            },
-            OpaqueBgraBlit::eq,
-        );
+        // Diff opaque BGRA strip blits position-independently so inserting or removing one strip
+        // (e.g. caret appearing/disappearing on an empty line or focus change) never shifts
+        // indices and marks every subsequent unchanged strip as damaged.
+        let mut blits = Vec::new();
+        let blit_rect = |blit: &OpaqueBgraBlit| {
+            blit.bounds
+                .intersection(&blit.clip_bounds)
+                .and_then(|r| r.intersection(&current.bounds))
+        };
+        for prev in &previous.blits {
+            if !current.blits.contains(prev)
+                && let Some(r) = blit_rect(prev)
+            {
+                blits.push(r);
+            }
+        }
+        for curr in &current.blits {
+            if !previous.blits.contains(curr)
+                && let Some(r) = blit_rect(curr)
+            {
+                blits.push(r);
+            }
+        }
 
         let images = damage::list(
             &previous.images,
@@ -362,6 +421,22 @@ impl Layer {
         damage.extend(blits);
         damage.extend(images);
         damage
+    }
+}
+
+fn quad_damage_rect(quad: &Quad) -> Rectangle {
+    let base = quad.bounds.expand(1.0);
+    if quad.shadow.color.a > 0.0 {
+        let s = quad.shadow;
+        let shadow_rect = Rectangle {
+            x: quad.bounds.x + s.offset.x - s.blur_radius - 1.0,
+            y: quad.bounds.y + s.offset.y - s.blur_radius - 1.0,
+            width: quad.bounds.width + s.blur_radius * 2.0 + 2.0,
+            height: quad.bounds.height + s.blur_radius * 2.0 + 2.0,
+        };
+        base.union(&shadow_rect)
+    } else {
+        base
     }
 }
 

@@ -164,7 +164,7 @@ pub fn present(
         let front_damage = damage::diff(
             front_layers,
             renderer.layers(),
-            |layer| vec![layer.bounds],
+            Layer::content_bounds,
             Layer::damage,
         );
         if front_damage.is_empty() {
@@ -196,7 +196,7 @@ pub fn present(
                 damage::diff(
                     last_layers,
                     renderer.layers(),
-                    |layer| vec![layer.bounds],
+                    Layer::content_bounds,
                     Layer::damage,
                 )
             })
@@ -212,9 +212,10 @@ pub fn present(
         surface.layer_stack.push_front(renderer.layers().to_vec());
         surface.background_color = background_color;
 
-        let damage = damage::group(
-            damage,
-            Rectangle::with_size(viewport.logical_size()),
+        let logical_bounds = Rectangle::with_size(viewport.logical_size());
+        let damage = collapse_subsumed_damage(
+            damage::group(damage, logical_bounds),
+            logical_bounds,
         );
 
         let mut pixels = tiny_skia::PixmapMut::from_bytes(
@@ -261,6 +262,59 @@ pub fn present(
             .present_with_damage(&present_damage)
             .map_err(|_| compositor::SurfaceError::Lost)
     }
+}
+
+/// Coalesces damage rectangles so `renderer.draw` never double-paints overlapping regions or
+/// fragmented strips: drops subsumed rects and merges any pair that overlaps or whose union adds
+/// at most `MERGE_WASTE_PX` pixels of extra area (fixing `damage::group`'s radial-order misses).
+pub(crate) fn collapse_subsumed_damage(
+    rects: Vec<Rectangle>,
+    viewport_bounds: Rectangle,
+) -> Vec<Rectangle> {
+    const MERGE_WASTE_PX: f32 = 20_000.0;
+    if rects.len() <= 1 {
+        return rects;
+    }
+    if rects.iter().any(|r| viewport_bounds.is_within(r)) {
+        return vec![viewport_bounds];
+    }
+    let mut out: Vec<Rectangle> = Vec::with_capacity(rects.len());
+    for (i, r) in rects.iter().enumerate() {
+        let subsumed = rects.iter().enumerate().any(|(j, other)| {
+            if i == j {
+                return false;
+            }
+            if r == other {
+                return j < i;
+            }
+            r.is_within(other)
+        });
+        if !subsumed {
+            out.push(*r);
+        }
+    }
+    let mut merged = true;
+    while merged && out.len() > 1 {
+        merged = false;
+        'outer: for i in 0..out.len() {
+            for j in (i + 1)..out.len() {
+                let a = out[i];
+                let b = out[j];
+                let u = a.union(&b);
+                let waste = u.area() - a.area() - b.area();
+                if a.intersects(&b) || waste <= MERGE_WASTE_PX {
+                    out[i] = u;
+                    let _ = out.swap_remove(j);
+                    merged = true;
+                    break 'outer;
+                }
+            }
+        }
+    }
+    if out.iter().any(|r| viewport_bounds.is_within(r)) {
+        return vec![viewport_bounds];
+    }
+    out
 }
 
 pub fn screenshot(

@@ -641,4 +641,101 @@ mod tests {
         );
         assert_eq!(grouped, vec![clip]);
     }
+
+    #[test]
+    fn transparent_backdrop_and_popup_layer_damage_stay_tight_and_subsumed_rects_collapse() {
+        let mut popup = Layer::default();
+        popup.bounds = Rectangle::INFINITE;
+        // Invisible click-catcher backdrop must be ignored.
+        popup.draw_quad(
+            renderer::Quad {
+                bounds: Rectangle::new(Point::ORIGIN, Size::new(1600.0, 900.0)),
+                border: Border::default(),
+                shadow: Shadow::default(),
+                snap: true,
+            },
+            Background::Color(Color::TRANSPARENT),
+            Transformation::IDENTITY,
+        );
+        assert!(popup.quads.is_empty());
+
+        // Visible 300x200 popup card produces only its tight bounds, not 1600x900.
+        popup.draw_quad(
+            renderer::Quad {
+                bounds: Rectangle::new(Point::new(400.0, 200.0), Size::new(300.0, 200.0)),
+                border: Border::default(),
+                shadow: Shadow::default(),
+                snap: true,
+            },
+            Background::Color(Color::WHITE),
+            Transformation::IDENTITY,
+        );
+        let bounds = popup.content_bounds();
+        assert_eq!(bounds.len(), 1);
+        assert!(bounds[0].width < 310.0 && bounds[0].height < 210.0);
+
+        // Collapsing subsumed rects avoids double-painting when full viewport is already dirty.
+        let full = Rectangle::with_size(Size::new(1600.0, 900.0));
+        let small = Rectangle::new(Point::new(400.0, 200.0), Size::new(300.0, 32.0));
+        let collapsed = window::compositor::collapse_subsumed_damage(vec![small, full], full);
+        assert_eq!(collapsed, vec![full]);
+
+        // Overlapping rects coalesce into one union rect so popups are never drawn twice.
+        let r1 = Rectangle::new(Point::new(400.0, 200.0), Size::new(400.0, 300.0));
+        let r2 = Rectangle::new(Point::new(450.0, 180.0), Size::new(600.0, 32.0));
+        let coalesced = window::compositor::collapse_subsumed_damage(vec![r1, r2], full);
+        assert_eq!(coalesced, vec![r1.union(&r2)]);
+    }
+
+    #[test]
+    fn blits_diff_ignores_index_shifts_and_bounds_mismatch_uses_content_union() {
+        let full = Rectangle::with_size(Size::new(1600.0, 900.0));
+        let p0: std::sync::Arc<[u32]> = std::sync::Arc::from(vec![0xFF_FF_FF_FF; 64 * 32]);
+        let p1: std::sync::Arc<[u32]> = std::sync::Arc::from(vec![0xFF_EE_EE_EE; 64 * 32]);
+        let p2: std::sync::Arc<[u32]> = std::sync::Arc::from(vec![0xFF_DD_DD_DD; 64 * 32]);
+        let r0 = Rectangle::new(Point::new(448.0, 69.0), Size::new(64.0, 32.0));
+        let r1 = Rectangle::new(Point::new(448.0, 101.0), Size::new(64.0, 32.0));
+        let r2 = Rectangle::new(Point::new(448.0, 133.0), Size::new(64.0, 32.0));
+
+        let mut prev = Layer::default();
+        prev.bounds = full;
+        prev.draw_opaque_bgra(r0, full, 64, 32, std::sync::Arc::clone(&p0), Transformation::IDENTITY);
+        prev.draw_opaque_bgra(r1, full, 64, 32, std::sync::Arc::clone(&p1), Transformation::IDENTITY);
+        prev.draw_opaque_bgra(r2, full, 64, 32, std::sync::Arc::clone(&p2), Transformation::IDENTITY);
+
+        // Removing r0 shifts r1 and r2 down by 1 index; only r0 must be reported damaged.
+        let mut curr = Layer::default();
+        curr.bounds = full;
+        curr.draw_opaque_bgra(r1, full, 64, 32, std::sync::Arc::clone(&p1), Transformation::IDENTITY);
+        curr.draw_opaque_bgra(r2, full, 64, 32, std::sync::Arc::clone(&p2), Transformation::IDENTITY);
+        assert_eq!(Layer::damage(&prev, &curr), vec![r0]);
+
+        // Empty 1600x900 layer vs tight popup grid layer with 64 tiles must damage 1 union rect,
+        // never 1600x900 and never 64 individual tile rects.
+        let mut empty = Layer::default();
+        empty.bounds = full;
+        let mut grid = Layer::default();
+        grid.bounds = Rectangle::new(Point::new(460.0, 200.0), Size::new(388.0, 204.0));
+        for row in 0..8 {
+            for col in 0..8 {
+                grid.draw_quad(
+                    renderer::Quad {
+                        bounds: Rectangle::new(
+                            Point::new(464.0 + col as f32 * 46.0, 204.0 + row as f32 * 24.0),
+                            Size::new(42.0, 20.0),
+                        ),
+                        border: Border::default(),
+                        shadow: Shadow::default(),
+                        snap: true,
+                    },
+                    Background::Color(Color::WHITE),
+                    Transformation::IDENTITY,
+                );
+            }
+        }
+        assert_eq!(grid.content_bounds().len(), 1);
+        let mismatch_dmg = Layer::damage(&empty, &grid);
+        assert_eq!(mismatch_dmg.len(), 1);
+        assert!(mismatch_dmg[0].width <= 388.0 && mismatch_dmg[0].height <= 204.0);
+    }
 }

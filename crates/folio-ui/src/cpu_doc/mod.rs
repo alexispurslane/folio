@@ -8,6 +8,7 @@
 mod wgsl_rt;
 
 use crate::render_list::GpuQuad;
+use folio_core::BlockEvalPool;
 use folio_typo::GlyphAtlas;
 use iced::advanced::renderer::{self, Renderer as CoreRenderer};
 use iced::{Background, Color, Rectangle};
@@ -29,21 +30,31 @@ const STICKY_WIDTH_SLACK_PX: u32 = CONTENT_COL_ALIGN_PX * 2;
 /// Number of `draw_document_cpu` calls between periodic sweeps that evict closed stale panes.
 const STALE_PANE_TICKS: u64 = 64;
 
+/// Maximum document-space strips retained per pane so scrolling back and forth reuses strips
+/// without unbounded memory growth.
+const MAX_CACHED_STRIPS_PER_PANE: usize = 128;
+
+/// Minimum dirty strips in one frame before fanning out across `BlockEvalPool::global()`.
+const PARALLEL_STRIP_THRESHOLD: usize = 8;
+
+/// Minimum dirty strips assigned per worker chunk so pool dispatch never fragments tiny strips.
+const MIN_STRIPS_PER_CHUNK: usize = 4;
+
 const _: () = assert!(std::mem::size_of::<GpuQuad>().is_multiple_of(8));
 
 #[derive(Clone)]
 struct CachedStrip {
     x0_phys: u32,
-    y0_phys: u32,
     width_phys: u32,
     height_phys: u32,
     fingerprint: u64,
-    pixels: Option<Arc<[u32]>>,
+    last_used_tick: u64,
+    pixels: Arc<[u32]>,
 }
 
 #[derive(Default)]
 struct PaneStripCache {
-    strips: Vec<CachedStrip>,
+    strips: HashMap<i64, CachedStrip>,
     quad_buckets: Vec<Vec<usize>>,
     last_used_tick: u64,
 }
@@ -60,18 +71,60 @@ pub struct CpuDrawParams<'a> {
     pub pane_id: u64,
     pub bounds: Rectangle,
     pub scale_factor: f32,
+    pub scroll_y: f64,
     pub quads: &'a [GpuQuad],
     pub atlas: &'a GlyphAtlas,
 }
 
 #[derive(Clone, Copy)]
 struct StripSpec {
+    doc_strip_idx: i64,
     x0: u32,
-    y0: u32,
+    y0: i32,
     width: u32,
     height: u32,
     atlas_epoch: u64,
     scale_bits: u32,
+}
+
+struct DirtyStripJob {
+    slot: usize,
+    spec: StripSpec,
+    bucket: Vec<usize>,
+}
+
+struct FrameStripSlot {
+    spec: StripSpec,
+    fingerprint: u64,
+    bounds: Rectangle,
+    pixels: Option<Arc<[u32]>>,
+}
+
+#[derive(Clone, Copy)]
+struct BucketGeometry {
+    first_quad: usize,
+    first_strip: i64,
+    strip_count: usize,
+    scroll_y_phys: i64,
+    phys_h: u32,
+    strip_h: u32,
+}
+
+struct StripPlanCtx<'a> {
+    params: &'a CpuDrawParams<'a>,
+    bg_color: Option<Color>,
+    geom: BucketGeometry,
+    phys_w: u32,
+    scale: f32,
+    current_tick: u64,
+}
+
+struct RasterBatchCtx<'a> {
+    shader_ctx: &'a ShaderCtx<'a>,
+    uniforms: Uniforms,
+    atlas: &'a GlyphAtlas,
+    quads: &'a [GpuQuad],
+    bg_u32: Option<u32>,
 }
 
 enum CpuDrawCmd {
@@ -141,15 +194,19 @@ fn submit_document_cpu<F>(
     let phys_w = (params.bounds.width * scale).round().max(1.0) as u32;
     let phys_h = (params.bounds.height * scale).round().max(1.0) as u32;
     let strip_h = DEFAULT_STRIP_HEIGHT_PX.min(phys_h).max(1);
-    let strip_count = phys_h.div_ceil(strip_h) as usize;
+    let scroll_y_phys = (params.scroll_y * f64::from(scale)).round() as i64;
+    let first_strip = scroll_y_phys.div_euclid(i64::from(strip_h));
+    let last_strip = (scroll_y_phys + i64::from(phys_h) - 1).div_euclid(i64::from(strip_h));
+    let strip_count = (last_strip - first_strip + 1).max(1) as usize;
 
     let atlas_dims = params.atlas.dimensions();
+    let uniforms = Uniforms {
+        viewport_px: Vec2f::new(phys_w as f32, phys_h as f32),
+        target_is_srgb: 0,
+        _pad: 0,
+    };
     let ctx = ShaderCtx {
-        u: Uniforms {
-            viewport_px: Vec2f::new(phys_w as f32, phys_h as f32),
-            target_is_srgb: 0,
-            _pad: 0,
-        },
+        u: uniforms,
         atlas_tex: AtlasTex {
             pixels: params.atlas.pixels(),
             width: atlas_dims.0,
@@ -164,38 +221,96 @@ fn submit_document_cpu<F>(
 
     let pane_cache = cache.panes.entry(params.pane_id).or_default();
     pane_cache.last_used_tick = current_tick;
-    let first_quad = usize::from(bg_color.is_some());
-    bucket_quads_into_strips(
-        params.quads,
-        first_quad,
+    let geom = BucketGeometry {
+        first_quad: usize::from(bg_color.is_some()),
+        first_strip,
+        strip_count,
+        scroll_y_phys,
         phys_h,
         strip_h,
-        &mut pane_cache.quad_buckets,
+    };
+    bucket_quads_into_strips(params.quads, geom, &mut pane_cache.quad_buckets);
+
+    let (mut slots, dirty_jobs) = plan_frame_strips(
+        pane_cache,
+        StripPlanCtx {
+            params: &params,
+            bg_color,
+            geom,
+            phys_w,
+            scale,
+            current_tick,
+        },
     );
 
+    let bg_u32 = bg_color.map(color_to_bgra_u32);
+    rasterize_dirty_jobs(
+        RasterBatchCtx {
+            shader_ctx: &ctx,
+            uniforms,
+            atlas: params.atlas,
+            quads: params.quads,
+            bg_u32,
+        },
+        dirty_jobs,
+        &mut slots,
+    );
+
+    for slot in slots {
+        if let Some(px) = slot.pixels {
+            pane_cache.strips.insert(
+                slot.spec.doc_strip_idx,
+                CachedStrip {
+                    x0_phys: slot.spec.x0,
+                    width_phys: slot.spec.width,
+                    height_phys: slot.spec.height,
+                    fingerprint: slot.fingerprint,
+                    last_used_tick: current_tick,
+                    pixels: Arc::clone(&px),
+                },
+            );
+            emit(CpuDrawCmd::DrawStrip {
+                pixels: px,
+                width: slot.spec.width,
+                height: slot.spec.height,
+                bounds: slot.bounds,
+            });
+        }
+    }
+
+    evict_stale_strips(pane_cache);
+}
+
+fn plan_frame_strips(
+    pane_cache: &mut PaneStripCache,
+    plan: StripPlanCtx<'_>,
+) -> (Vec<FrameStripSlot>, Vec<DirtyStripJob>) {
+    let StripPlanCtx {
+        params,
+        bg_color,
+        geom,
+        phys_w,
+        scale,
+        current_tick,
+    } = plan;
     let atlas_epoch = params.atlas.epoch();
     let scale_bits = scale.to_bits();
-    let mut new_strips = Vec::with_capacity(strip_count);
+    let mut slots = Vec::with_capacity(geom.strip_count);
+    let mut dirty_jobs = Vec::new();
 
-    for strip_idx in 0..strip_count {
-        let y0 = (strip_idx as u32) * strip_h;
-        let h = (phys_h - y0).min(strip_h);
-        let bucket = &pane_cache.quad_buckets[strip_idx];
+    for i in 0..geom.strip_count {
+        let bucket = &pane_cache.quad_buckets[i];
         if bucket.is_empty() {
-            new_strips.push(CachedStrip {
-                x0_phys: 0,
-                y0_phys: y0,
-                width_phys: 0,
-                height_phys: h,
-                fingerprint: 0,
-                pixels: None,
-            });
             continue;
         }
+        let doc_strip_idx = geom.first_strip + i as i64;
+        let vp_y0 = (doc_strip_idx * i64::from(geom.strip_h) - geom.scroll_y_phys) as i32;
+        let h = geom.strip_h;
 
-        let prev_strip = pane_cache.strips.get(strip_idx);
-        let prev_horiz = prev_strip
-            .filter(|p| p.pixels.is_some() && p.y0_phys == y0 && p.height_phys == h)
+        let prev_horiz = pane_cache
+            .strips
+            .get(&doc_strip_idx)
+            .filter(|p| p.height_phys == h)
             .map(|p| (p.x0_phys, p.width_phys));
         let (col_x0, col_w) = if bg_color.is_some() {
             compute_strip_column(params.quads, bucket, phys_w, prev_horiz)
@@ -204,56 +319,142 @@ fn submit_document_cpu<F>(
         };
 
         let spec = StripSpec {
+            doc_strip_idx,
             x0: col_x0,
-            y0,
+            y0: vp_y0,
             width: col_w,
             height: h,
             atlas_epoch,
             scale_bits,
         };
         let fp = strip_fingerprint(spec, bg_color, params.quads, bucket);
-
-        let pixels = match prev_strip {
-            Some(prev)
-                if prev.x0_phys == col_x0
-                    && prev.y0_phys == y0
-                    && prev.width_phys == col_w
-                    && prev.height_phys == h
-                    && prev.fingerprint == fp =>
-            {
-                prev.pixels.clone()
-            }
-            _ => {
-                let bg_quad = bg_color.map(|_| 0usize);
-                Some(rasterize_strip_bgra(&ctx, spec, bg_quad, params.quads, bucket))
-            }
+        let bounds = Rectangle {
+            x: params.bounds.x + (col_x0 as f32) / scale,
+            y: params.bounds.y + (vp_y0 as f32) / scale,
+            width: (col_w as f32) / scale,
+            height: (h as f32) / scale,
         };
 
-        if let Some(ref px) = pixels {
-            let strip_bounds = Rectangle {
-                x: params.bounds.x + (col_x0 as f32) / scale,
-                y: params.bounds.y + (y0 as f32) / scale,
-                width: (col_w as f32) / scale,
-                height: (h as f32) / scale,
-            };
-            emit(CpuDrawCmd::DrawStrip {
-                pixels: Arc::clone(px),
-                width: col_w,
-                height: h,
-                bounds: strip_bounds,
+        let cached_px = pane_cache.strips.get_mut(&doc_strip_idx).and_then(|prev| {
+            if prev.x0_phys == col_x0
+                && prev.width_phys == col_w
+                && prev.height_phys == h
+                && prev.fingerprint == fp
+            {
+                prev.last_used_tick = current_tick;
+                Some(Arc::clone(&prev.pixels))
+            } else {
+                None
+            }
+        });
+
+        let slot_idx = slots.len();
+        if cached_px.is_none() {
+            dirty_jobs.push(DirtyStripJob {
+                slot: slot_idx,
+                spec,
+                bucket: bucket.clone(),
             });
         }
-
-        new_strips.push(CachedStrip {
-            x0_phys: col_x0,
-            y0_phys: y0,
-            width_phys: col_w,
-            height_phys: h,
+        slots.push(FrameStripSlot {
+            spec,
             fingerprint: fp,
-            pixels,
+            bounds,
+            pixels: cached_px,
         });
     }
-    pane_cache.strips = new_strips;
+    (slots, dirty_jobs)
+}
+
+fn rasterize_dirty_jobs(
+    batch: RasterBatchCtx<'_>,
+    dirty_jobs: Vec<DirtyStripJob>,
+    slots: &mut [FrameStripSlot],
+) {
+    if dirty_jobs.is_empty() {
+        return;
+    }
+    let pool = BlockEvalPool::global();
+    if dirty_jobs.len() >= PARALLEL_STRIP_THRESHOLD && pool.worker_count() > 1 {
+        let atlas_pixels = batch.atlas.pixels_arc();
+        let atlas_dims = batch.atlas.dimensions();
+        let shared_quads: Arc<[GpuQuad]> = Arc::from(batch.quads);
+        let uniforms = batch.uniforms;
+        let bg_u32 = batch.bg_u32;
+        let chunk_count = pool
+            .worker_count()
+            .min((dirty_jobs.len() / MIN_STRIPS_PER_CHUNK).max(1));
+        let chunk_size = dirty_jobs.len().div_ceil(chunk_count);
+        let mut chunks: Vec<Vec<DirtyStripJob>> = Vec::with_capacity(chunk_count);
+        let mut iter = dirty_jobs.into_iter();
+        loop {
+            let chunk: Vec<DirtyStripJob> = iter.by_ref().take(chunk_size).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            chunks.push(chunk);
+        }
+        let outputs: Vec<Vec<(usize, Arc<[u32]>)>> = pool.map_parallel(chunks, move |chunk| {
+            let local_ctx = ShaderCtx {
+                u: uniforms,
+                atlas_tex: AtlasTex {
+                    pixels: atlas_pixels.as_slice(),
+                    width: atlas_dims.0,
+                    height: atlas_dims.1,
+                },
+            };
+            chunk
+                .into_iter()
+                .map(|job| {
+                    let px = rasterize_strip_bgra(
+                        &local_ctx,
+                        job.spec,
+                        bg_u32,
+                        &shared_quads,
+                        &job.bucket,
+                    );
+                    (job.slot, px)
+                })
+                .collect()
+        });
+        for chunk_out in outputs {
+            for (slot_idx, px) in chunk_out {
+                slots[slot_idx].pixels = Some(px);
+            }
+        }
+    } else {
+        for job in dirty_jobs {
+            let px = rasterize_strip_bgra(
+                batch.shader_ctx,
+                job.spec,
+                batch.bg_u32,
+                batch.quads,
+                &job.bucket,
+            );
+            slots[job.slot].pixels = Some(px);
+        }
+    }
+}
+
+fn evict_stale_strips(pane_cache: &mut PaneStripCache) {
+    if pane_cache.strips.len() <= MAX_CACHED_STRIPS_PER_PANE {
+        return;
+    }
+    let mut ages: Vec<(i64, u64)> = pane_cache
+        .strips
+        .iter()
+        .map(|(&idx, strip)| (idx, strip.last_used_tick))
+        .collect();
+    ages.sort_unstable_by_key(|&(_, tick)| tick);
+    let drop_count = ages.len().saturating_sub(MAX_CACHED_STRIPS_PER_PANE);
+    for (idx, _) in ages.into_iter().take(drop_count) {
+        pane_cache.strips.remove(&idx);
+    }
+}
+
+#[inline(always)]
+fn color_to_bgra_u32(c: Color) -> u32 {
+    u32::from_le_bytes([to_u8(c.b), to_u8(c.g), to_u8(c.r), 255])
 }
 
 /// Evaluates `quads[0]` through `vs_main` + `fs_main` when it is an opaque constant-UV quad
@@ -355,6 +556,7 @@ pub fn rasterize_quads_rgba(
     };
     let indices: Vec<usize> = (0..quads.len()).collect();
     let spec = StripSpec {
+        doc_strip_idx: 0,
         x0: 0,
         y0: 0,
         width: w,
@@ -367,30 +569,30 @@ pub fn rasterize_quads_rgba(
 
 fn bucket_quads_into_strips(
     quads: &[GpuQuad],
-    start_idx: usize,
-    phys_h: u32,
-    strip_h: u32,
+    geom: BucketGeometry,
     buckets: &mut Vec<Vec<usize>>,
 ) {
-    let strip_count = phys_h.div_ceil(strip_h) as usize;
-    if buckets.len() < strip_count {
-        buckets.resize_with(strip_count, Vec::new);
+    if buckets.len() < geom.strip_count {
+        buckets.resize_with(geom.strip_count, Vec::new);
     } else {
-        buckets.truncate(strip_count);
+        buckets.truncate(geom.strip_count);
     }
     for b in buckets.iter_mut() {
         b.clear();
     }
-    let max_y = phys_h as f32;
-    for (qi, q) in quads.iter().enumerate().skip(start_idx) {
+    let max_y = geom.phys_h as f32;
+    let strip_h_i64 = i64::from(geom.strip_h);
+    let max_slot = (geom.strip_count - 1) as i64;
+    for (qi, q) in quads.iter().enumerate().skip(geom.first_quad) {
         let qy0 = q.pos_size[1];
         let qy1 = qy0 + q.pos_size[3];
         if qy1 <= 0.0 || qy0 >= max_y || q.pos_size[2] <= 0.0 || q.pos_size[3] <= 0.0 {
             continue;
         }
-        let s0 = (((qy0.max(0.0) as u32) / strip_h) as usize).min(strip_count - 1);
-        let s1 = ((((qy1.min(max_y) - 0.001).max(0.0) as u32) / strip_h) as usize)
-            .min(strip_count - 1);
+        let doc_y0 = geom.scroll_y_phys + (qy0.max(0.0).floor() as i64);
+        let doc_y1 = geom.scroll_y_phys + ((qy1.min(max_y) - 0.001).max(0.0).floor() as i64);
+        let s0 = (doc_y0.div_euclid(strip_h_i64) - geom.first_strip).clamp(0, max_slot) as usize;
+        let s1 = (doc_y1.div_euclid(strip_h_i64) - geom.first_strip).clamp(0, max_slot) as usize;
         for bucket in &mut buckets[s0..=s1] {
             bucket.push(qi);
         }
@@ -410,7 +612,8 @@ fn strip_fingerprint(
     };
     mix(&mut hash, spec.atlas_epoch);
     mix(&mut hash, u64::from(spec.scale_bits));
-    mix(&mut hash, (u64::from(spec.x0) << 32) | u64::from(spec.y0));
+    mix(&mut hash, spec.doc_strip_idx as u64);
+    mix(&mut hash, u64::from(spec.x0));
     mix(
         &mut hash,
         (u64::from(spec.width) << 32) | u64::from(spec.height),
@@ -426,9 +629,17 @@ fn strip_fingerprint(
         );
     }
     mix(&mut hash, bucket.len() as u64);
+    let strip_y0_f = spec.y0 as f32;
     for &qi in bucket {
-        let bytes: &[u8] = bytemuck::bytes_of(&quads[qi]);
-        for chunk in bytes.as_chunks::<8>().0 {
+        let q = &quads[qi];
+        // Normalize quad Y into strip-local coordinates so scrolling preserves strip fingerprints.
+        let local_y_q = ((q.pos_size[1] - strip_y0_f) * 16.0).round() as i32;
+        mix(
+            &mut hash,
+            (u64::from(q.pos_size[0].to_bits()) << 32) | u64::from(local_y_q as u32),
+        );
+        let bytes: &[u8] = bytemuck::bytes_of(q);
+        for chunk in bytes[8..].as_chunks::<8>().0 {
             mix(&mut hash, u64::from_ne_bytes(*chunk));
         }
     }
@@ -450,15 +661,13 @@ fn quad_vertex_in(q: &GpuQuad, vid: u32) -> VertexIn {
 fn rasterize_strip_bgra(
     ctx: &ShaderCtx<'_>,
     spec: StripSpec,
-    bg_quad: Option<usize>,
+    bg_u32: Option<u32>,
     quads: &[GpuQuad],
     bucket: &[usize],
 ) -> Arc<[u32]> {
-    let mut bgra = vec![0u32; (spec.width as usize) * (spec.height as usize)];
+    let fill = bg_u32.unwrap_or(0u32);
+    let mut bgra = vec![fill; (spec.width as usize) * (spec.height as usize)];
     let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut bgra);
-    if let Some(bg_idx) = bg_quad {
-        rasterize_one_quad::<true>(ctx, spec, &quads[bg_idx], bytes);
-    }
     for &qi in bucket {
         rasterize_one_quad::<true>(ctx, spec, &quads[qi], bytes);
     }
@@ -489,7 +698,7 @@ fn rasterize_one_quad<const BGRA: bool>(
     out_bytes: &mut [u8],
 ) {
     let strip_x0 = spec.x0 as i32;
-    let strip_y0 = spec.y0 as i32;
+    let strip_y0 = spec.y0;
     let strip_x1 = strip_x0 + spec.width as i32;
     let strip_y1 = strip_y0 + spec.height as i32;
     let vp_w = ctx.u.viewport_px.x;
@@ -532,23 +741,40 @@ fn rasterize_one_quad<const BGRA: bool>(
     let du_dx = (v4.uv.x - v0.uv.x) * inv_w;
     let dv_dy = (v4.uv.y - v0.uv.y) * inv_h;
     let uv_x_start = v0.uv.x + ((ix0 as f32 + 0.5) - qx0) * du_dx;
+    let opaque_glyph = q.kind == 1 || q.kind == 2;
+    let mut frag = v0;
 
     for (ly, py) in (rect.ly0..rect.ly1).zip(iy0..iy1) {
-        let uv_y = v0.uv.y + ((py as f32 + 0.5) - qy0) * dv_dy;
+        frag.uv.y = v0.uv.y + ((py as f32 + 0.5) - qy0) * dv_dy;
         let row_offset = ly * rect.strip_w * 4;
         let mut uv_x = uv_x_start;
         for lx in rect.lx0..rect.lx1 {
-            let mut frag = v0;
-            frag.uv = Vec2f::new(uv_x, uv_y);
+            frag.uv.x = uv_x;
             if let Some(src) = fs_main(ctx, frag) {
-                blend_pixel::<BGRA>(
-                    &mut out_bytes[row_offset + lx * 4..row_offset + lx * 4 + 4],
-                    src,
-                );
+                let dst = &mut out_bytes[row_offset + lx * 4..row_offset + lx * 4 + 4];
+                if opaque_glyph {
+                    write_opaque_pixel::<BGRA>(dst, src);
+                } else {
+                    blend_pixel::<BGRA>(dst, src);
+                }
             }
             uv_x += du_dx;
         }
     }
+}
+
+#[inline(always)]
+fn write_opaque_pixel<const BGRA: bool>(dst: &mut [u8], src: Vec4f) {
+    if BGRA {
+        dst[0] = to_u8(src.z);
+        dst[1] = to_u8(src.y);
+        dst[2] = to_u8(src.x);
+    } else {
+        dst[0] = to_u8(src.x);
+        dst[1] = to_u8(src.y);
+        dst[2] = to_u8(src.z);
+    }
+    dst[3] = 255;
 }
 
 #[derive(Clone, Copy)]
@@ -712,6 +938,7 @@ mod tests {
 
         let indices: Vec<usize> = (0..quads.len()).collect();
         let spec = StripSpec {
+            doc_strip_idx: 0,
             x0: 0,
             y0: 0,
             width: w,
@@ -787,13 +1014,21 @@ mod tests {
         for px in composed.as_chunks_mut::<4>().0 {
             *px = bg_px;
         }
+        let max_w = full_w as i32;
+        let max_h = full_h as i32;
         for s in strips {
-            let x0 = s.bounds.x as u32;
-            let y0 = s.bounds.y as u32;
-            for sy in 0..s.height {
-                for sx in 0..s.width {
-                    let bgra = s.pixels[(sy * s.width + sx) as usize].to_le_bytes();
-                    let dst_off = (((y0 + sy) * full_w + (x0 + sx)) * 4) as usize;
+            let ox = s.bounds.x.round() as i32;
+            let oy = s.bounds.y.round() as i32;
+            let y0 = (-oy).max(0).min(s.height as i32);
+            let y1 = (max_h - oy).max(0).min(s.height as i32);
+            let x0 = (-ox).max(0).min(s.width as i32);
+            let x1 = (max_w - ox).max(0).min(s.width as i32);
+            for sy in y0..y1 {
+                let dy = (oy + sy) as u32;
+                for sx in x0..x1 {
+                    let dx = (ox + sx) as u32;
+                    let bgra = s.pixels[(sy as u32 * s.width + sx as u32) as usize].to_le_bytes();
+                    let dst_off = ((dy * full_w + dx) * 4) as usize;
                     composed[dst_off] = bgra[2];
                     composed[dst_off + 1] = bgra[1];
                     composed[dst_off + 2] = bgra[0];
@@ -826,6 +1061,7 @@ mod tests {
                     pane_id: 7,
                     bounds,
                     scale_factor: 1.0,
+                    scroll_y: 0.0,
                     quads: q,
                     atlas: &atlas,
                 },
@@ -882,6 +1118,7 @@ mod tests {
                 pane_id: 8,
                 bounds: hidpi_bounds,
                 scale_factor: 2.0,
+                scroll_y: 0.0,
                 quads: &hidpi_quads,
                 atlas: &atlas,
             },
@@ -904,8 +1141,8 @@ mod tests {
         assert_eq!(hidpi_strips.len(), 2);
         // Strip 0: x0=64 phys -> +32 logical, width=128 phys -> 64 logical, height=32 phys -> 16 logical
         assert_eq!(hidpi_strips[0].bounds, Rectangle::new(Point::new(42.0, 20.0), Size::new(64.0, 16.0)));
-        // Strip 4: y0=128 phys -> +64 logical, height=150-128=22 phys -> 11 logical
-        assert_eq!(hidpi_strips[1].bounds, Rectangle::new(Point::new(42.0, 84.0), Size::new(64.0, 11.0)));
+        // Strip 4: y0=128 phys -> +64 logical, full 32 phys (16 logical) doc strip clipped by pane_bounds
+        assert_eq!(hidpi_strips[1].bounds, Rectangle::new(Point::new(42.0, 84.0), Size::new(64.0, 16.0)));
         // Verify HiDPI strip 0 actually painted the blue quad at local phys (10, 16) in BGRA format.
         let bgra = hidpi_strips[0].pixels[(16 * hidpi_strips[0].width + 10) as usize].to_le_bytes();
         assert!(bgra[0] > bgra[2].saturating_add(60), "expected HiDPI blue BGRA pixel: {bgra:?}");
@@ -945,6 +1182,7 @@ mod tests {
     fn strip_fingerprint_depends_on_geometry_and_background_channels() {
         let q = [solid_quad(10.0, 10.0, 20.0, 20.0, [0.2, 0.3, 0.4, 1.0])];
         let base_spec = StripSpec {
+            doc_strip_idx: 4,
             x0: 64,
             y0: 128,
             width: 256,
@@ -955,6 +1193,7 @@ mod tests {
         let bg = Some(Color::from_rgba(0.95, 0.94, 0.92, 1.0));
         let base_fp = strip_fingerprint(base_spec, bg, &q, &[0]);
 
+        assert_ne!(base_fp, strip_fingerprint(StripSpec { doc_strip_idx: 2, ..base_spec }, bg, &q, &[0]));
         assert_ne!(base_fp, strip_fingerprint(StripSpec { x0: 0, ..base_spec }, bg, &q, &[0]));
         assert_ne!(base_fp, strip_fingerprint(StripSpec { y0: 64, ..base_spec }, bg, &q, &[0]));
         assert_ne!(base_fp, strip_fingerprint(StripSpec { width: 128, ..base_spec }, bg, &q, &[0]));
@@ -1008,6 +1247,7 @@ mod tests {
                     pane_id,
                     bounds,
                     scale_factor: 1.0,
+                    scroll_y: 0.0,
                     quads: &quads,
                     atlas: &atlas,
                 },
@@ -1023,6 +1263,7 @@ mod tests {
                     pane_id,
                     bounds,
                     scale_factor: 1.0,
+                    scroll_y: 0.0,
                     quads: &quads,
                     atlas: &atlas,
                 },
@@ -1060,6 +1301,7 @@ mod tests {
                     pane_id: 21,
                     bounds,
                     scale_factor: 1.0,
+                    scroll_y: 0.0,
                     quads: q,
                     atlas: &atlas,
                 },
@@ -1105,5 +1347,78 @@ mod tests {
         let reference = rasterize_quads_rgba(&quads, &atlas, 640, 192);
         let composed = compose_bgra_strips_to_rgba(bg2.unwrap(), &s3, 640, 192);
         assert_eq!(composed, reference);
+    }
+
+    #[test]
+    fn doc_space_strips_reuse_buffers_across_scroll_and_match_uncached_parity() {
+        let atlas = GlyphAtlas::new(64, 64);
+        let mut cache = CpuDocumentCache::default();
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(320.0, 160.0));
+        let paper = [0.97, 0.96, 0.94, 1.0];
+
+        // Six lines spaced 32 px apart in document space (so each falls in its own 32 px doc strip).
+        let doc_quads_at = |scroll_y: f64| -> Vec<GpuQuad> {
+            let mut out = vec![solid_quad(0.0, 0.0, 320.0, 160.0, paper)];
+            for line in 0..8usize {
+                let y = (line as f32) * 32.0 + 6.0 - scroll_y as f32;
+                let color = [0.1 + 0.08 * line as f32, 0.25, 0.55 - 0.04 * line as f32, 1.0];
+                out.push(solid_quad(70.0, y, 120.0 + (line as f32) * 8.0, 18.0, color));
+            }
+            out
+        };
+
+        let run_at = |cache: &mut CpuDocumentCache, scroll_y: f64| {
+            let q = doc_quads_at(scroll_y);
+            let mut bg = None;
+            let mut strips = Vec::new();
+            submit_document_cpu(
+                cache,
+                CpuDrawParams {
+                    pane_id: 33,
+                    bounds,
+                    scale_factor: 1.0,
+                    scroll_y,
+                    quads: &q,
+                    atlas: &atlas,
+                },
+                |cmd| match cmd {
+                    CpuDrawCmd::FillBg(c) => bg = Some(c),
+                    CpuDrawCmd::DrawStrip {
+                        pixels,
+                        width,
+                        height,
+                        bounds,
+                    } => strips.push(CapturedStrip {
+                        pixels,
+                        width,
+                        height,
+                        bounds,
+                    }),
+                },
+            );
+            (bg.unwrap(), strips, q)
+        };
+
+        let (bg0, s0, q0) = run_at(&mut cache, 0.0);
+        assert_eq!(compose_bgra_strips_to_rgba(bg0, &s0, 320, 160), rasterize_quads_rgba(&q0, &atlas, 320, 160));
+        // Doc strips 0..5 are visible at scroll_y = 0.
+        assert_eq!(s0.len(), 5);
+
+        // Scroll down by 40 px (non-multiple of 32!):
+        // Doc strips 1, 2, 3, 4 were ALREADY rasterized in frame 0 and MUST reuse their Arc<[u32]> buffers!
+        let (bg1, s1, q1) = run_at(&mut cache, 40.0);
+        assert!(
+            s1.iter().any(|st| Arc::ptr_eq(&st.pixels, &s0[2].pixels)),
+            "doc-space strip 2 must reuse cached Arc<[u32]> across a 40 px scroll"
+        );
+        assert!(
+            s1.iter().any(|st| Arc::ptr_eq(&st.pixels, &s0[3].pixels)),
+            "doc-space strip 3 must reuse cached Arc<[u32]> across a 40 px scroll"
+        );
+
+        // Clipped composition of scrolled doc-space strips (including negative top Y and overflow bottom Y)
+        // must match uncached rasterize_quads_rgba bit-for-bit.
+        let composed = compose_bgra_strips_to_rgba(bg1, &s1, 320, 160);
+        assert_eq!(composed, rasterize_quads_rgba(&q1, &atlas, 320, 160));
     }
 }

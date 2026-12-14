@@ -14,6 +14,7 @@ use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 use zeno::{Command, Fill, Format, Mask, Origin, Style, Transform, Vector};
 
 /// Padding pixels around each packed glyph to prevent bilinear texture bleed.
@@ -133,7 +134,7 @@ pub struct AtlasDirtyRegion {
 pub struct GlyphAtlas {
     width: u32,
     height: u32,
-    pixels: Vec<u8>,
+    pixels: Arc<Vec<u8>>,
     allocator: AtlasAllocator,
     cache: HashMap<GlyphKey, AtlasGlyph>,
     dirty: Vec<AtlasDirtyRegion>,
@@ -148,7 +149,7 @@ impl GlyphAtlas {
         Self {
             width: w,
             height: h,
-            pixels: vec![0u8; (w as usize) * (h as usize) * 4],
+            pixels: Arc::new(vec![0u8; (w as usize) * (h as usize) * 4]),
             allocator: AtlasAllocator::new(size2(w as i32, h as i32)),
             cache: HashMap::new(),
             dirty: Vec::new(),
@@ -163,6 +164,12 @@ impl GlyphAtlas {
 
     pub fn pixels(&self) -> &[u8] {
         &self.pixels
+    }
+
+    /// Returns an O(1) shared handle to the RGBA8 pixel backing buffer for read-only parallel
+    /// CPU strip rasterization without copying atlas bytes.
+    pub fn pixels_arc(&self) -> Arc<Vec<u8>> {
+        Arc::clone(&self.pixels)
     }
 
     pub fn cached_count(&self) -> usize {
@@ -182,7 +189,7 @@ impl GlyphAtlas {
 
     /// Clears the atlas cache when full (e.g., after many font size changes).
     pub fn clear(&mut self) {
-        self.pixels.fill(0);
+        Arc::make_mut(&mut self.pixels).fill(0);
         self.allocator.clear();
         self.cache.clear();
         self.dirty.clear();
@@ -423,11 +430,12 @@ impl GlyphAtlas {
         let dst_x = (alloc.rectangle.min.x + ATLAS_PAD) as u32;
         let dst_y = (alloc.rectangle.min.y + ATLAS_PAD) as u32;
 
+        let pixels = Arc::make_mut(&mut self.pixels);
         for row in 0..gh {
             let src_start = (row * gw * 4) as usize;
             let dst_start = (((dst_y + row) * self.width + dst_x) * 4) as usize;
             let row_bytes = (gw * 4) as usize;
-            self.pixels[dst_start..dst_start + row_bytes]
+            pixels[dst_start..dst_start + row_bytes]
                 .copy_from_slice(&spec.rgba[src_start..src_start + row_bytes]);
         }
 
@@ -472,6 +480,7 @@ impl GlyphAtlas {
             0.0
         };
 
+        let pixels = Arc::make_mut(&mut self.pixels);
         for row in 0..gh {
             for col in 0..gw {
                 let dst_idx = (((dst_y + row) * self.width + (dst_x + col)) * 4) as usize;
@@ -479,20 +488,20 @@ impl GlyphAtlas {
                     RasterMode::Grayscale => {
                         let cov = mask.raw_mask[(row * gw + col) as usize];
                         let boosted = apply_stem_darkening(cov, darken);
-                        self.pixels[dst_idx] = boosted;
-                        self.pixels[dst_idx + 1] = boosted;
-                        self.pixels[dst_idx + 2] = boosted;
-                        self.pixels[dst_idx + 3] = boosted;
+                        pixels[dst_idx] = boosted;
+                        pixels[dst_idx + 1] = boosted;
+                        pixels[dst_idx + 2] = boosted;
+                        pixels[dst_idx + 3] = boosted;
                     }
                     RasterMode::LcdSubpixel => {
                         let src_idx = ((row * gw + col) * 4) as usize;
                         let r = apply_stem_darkening(mask.raw_mask[src_idx], darken);
                         let g = apply_stem_darkening(mask.raw_mask[src_idx + 1], darken);
                         let b = apply_stem_darkening(mask.raw_mask[src_idx + 2], darken);
-                        self.pixels[dst_idx] = r;
-                        self.pixels[dst_idx + 1] = g;
-                        self.pixels[dst_idx + 2] = b;
-                        self.pixels[dst_idx + 3] = r.max(g).max(b);
+                        pixels[dst_idx] = r;
+                        pixels[dst_idx + 1] = g;
+                        pixels[dst_idx + 2] = b;
+                        pixels[dst_idx + 3] = r.max(g).max(b);
                     }
                 }
             }

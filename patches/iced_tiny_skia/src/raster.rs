@@ -2,9 +2,12 @@ use crate::core::image as raster;
 use crate::core::{Rectangle, Size};
 use crate::graphics;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use std::cell::RefCell;
 use std::collections::hash_map;
+
+const RASTER_CACHE_TTL_FRAMES: u64 = 64;
+const RASTER_CACHE_MAX_ENTRIES: usize = 64;
 
 #[derive(Debug)]
 pub struct Pipeline {
@@ -50,6 +53,45 @@ impl Pipeline {
     ) {
         let mut cache = self.cache.borrow_mut();
 
+        // Fast path: for axis-aligned (non-rotated) scaled images, cache the resampled
+        // physical-size pixmap once so subsequent frames hit tiny-skia's 1:1 SkSpriteBlitter.
+        let is_axis_aligned = transform.kx == 0.0
+            && transform.ky == 0.0
+            && transform.sx > 0.0
+            && transform.sy > 0.0;
+        if is_axis_aligned {
+            let phys_w = (bounds.width * transform.sx).round().max(1.0) as u32;
+            let phys_h = (bounds.height * transform.sy).round().max(1.0) as u32;
+            let phys_x = (bounds.x * transform.sx + transform.tx).round() as i32;
+            let phys_y = (bounds.y * transform.sy + transform.ty).round() as i32;
+            let quality = match filter_method {
+                raster::FilterMethod::Linear => tiny_skia::FilterQuality::Bilinear,
+                raster::FilterMethod::Nearest => tiny_skia::FilterQuality::Nearest,
+            };
+            if let Ok((image, is_opaque)) =
+                cache.allocate_scaled(handle, phys_w, phys_h, quality)
+            {
+                let blend_mode = if is_opaque && opacity >= 1.0 - 1e-6 {
+                    tiny_skia::BlendMode::Source
+                } else {
+                    tiny_skia::BlendMode::SourceOver
+                };
+                pixels.draw_pixmap(
+                    phys_x,
+                    phys_y,
+                    image,
+                    &tiny_skia::PixmapPaint {
+                        quality: tiny_skia::FilterQuality::Nearest,
+                        opacity,
+                        blend_mode,
+                    },
+                    tiny_skia::Transform::identity(),
+                    clip_mask,
+                );
+                return;
+            }
+        }
+
         let Ok((image, is_opaque)) = cache.allocate_with_opacity(handle) else {
             return;
         };
@@ -91,7 +133,7 @@ impl Pipeline {
 #[derive(Debug, Default)]
 struct Cache {
     entries: FxHashMap<raster::Id, Option<Entry>>,
-    hits: FxHashSet<raster::Id>,
+    frame_tick: u64,
 }
 
 impl Cache {
@@ -102,18 +144,116 @@ impl Cache {
         self.allocate_with_opacity(handle).map(|(pixmap, _)| pixmap)
     }
 
+    pub fn allocate_scaled(
+        &mut self,
+        handle: &raster::Handle,
+        target_w: u32,
+        target_h: u32,
+        quality: tiny_skia::FilterQuality,
+    ) -> Result<(tiny_skia::PixmapRef<'_>, bool), raster::Error> {
+        self.ensure_loaded(handle)?;
+        let id = handle.id();
+        let tick = self.frame_tick;
+        let entry = self
+            .entries
+            .get_mut(&id)
+            .and_then(Option::as_mut)
+            .expect("Image should be allocated");
+        entry.last_used_tick = tick;
+
+        if entry.width == target_w && entry.height == target_h {
+            return Ok((
+                tiny_skia::PixmapRef::from_bytes(
+                    bytemuck::cast_slice(&entry.pixels),
+                    entry.width,
+                    entry.height,
+                )
+                .expect("Build pixmap from image bytes"),
+                entry.is_opaque,
+            ));
+        }
+
+        let needs_rebuild = entry
+            .scaled
+            .as_ref()
+            .is_none_or(|s| s.width != target_w || s.height != target_h || s.quality != quality);
+        if needs_rebuild {
+            let Some(mut dst) = tiny_skia::Pixmap::new(target_w, target_h) else {
+                return Err(raster::Error::Empty);
+            };
+            let src = tiny_skia::PixmapRef::from_bytes(
+                bytemuck::cast_slice(&entry.pixels),
+                entry.width,
+                entry.height,
+            )
+            .expect("Build source pixmap");
+            let sx = (target_w as f32) / (entry.width as f32);
+            let sy = (target_h as f32) / (entry.height as f32);
+            dst.draw_pixmap(
+                0,
+                0,
+                src,
+                &tiny_skia::PixmapPaint {
+                    quality,
+                    opacity: 1.0,
+                    blend_mode: tiny_skia::BlendMode::Source,
+                },
+                tiny_skia::Transform::from_scale(sx, sy),
+                None,
+            );
+            let scaled_pixels: Vec<u32> = bytemuck::cast_vec(dst.take());
+            entry.scaled = Some(ScaledVariant {
+                width: target_w,
+                height: target_h,
+                quality,
+                pixels: scaled_pixels,
+            });
+        }
+
+        let scaled = entry.scaled.as_ref().expect("scaled variant built");
+        Ok((
+            tiny_skia::PixmapRef::from_bytes(
+                bytemuck::cast_slice(&scaled.pixels),
+                scaled.width,
+                scaled.height,
+            )
+            .expect("Build scaled pixmap"),
+            entry.is_opaque,
+        ))
+    }
+
     pub fn allocate_with_opacity(
         &mut self,
         handle: &raster::Handle,
     ) -> Result<(tiny_skia::PixmapRef<'_>, bool), raster::Error> {
+        self.ensure_loaded(handle)?;
         let id = handle.id();
+        let tick = self.frame_tick;
+        let entry = self
+            .entries
+            .get_mut(&id)
+            .and_then(Option::as_mut)
+            .expect("Image should be allocated");
+        entry.last_used_tick = tick;
 
+        Ok((
+            tiny_skia::PixmapRef::from_bytes(
+                bytemuck::cast_slice(&entry.pixels),
+                entry.width,
+                entry.height,
+            )
+            .expect("Build pixmap from image bytes"),
+            entry.is_opaque,
+        ))
+    }
+
+    fn ensure_loaded(&mut self, handle: &raster::Handle) -> Result<(), raster::Error> {
+        let id = handle.id();
         if let hash_map::Entry::Vacant(entry) = self.entries.entry(id) {
             let image = match graphics::image::load(handle) {
                 Ok(image) => image,
                 Err(error) => {
                     let _ = entry.insert(None);
-
                     return Err(error);
                 }
             };
@@ -142,34 +282,45 @@ impl Cache {
                 height: image.height(),
                 pixels: buffer,
                 is_opaque,
+                last_used_tick: self.frame_tick,
+                scaled: None,
             }));
         }
-
-        let _ = self.hits.insert(id);
-
-        Ok(self
-            .entries
-            .get(&id)
-            .unwrap()
-            .as_ref()
-            .map(|entry| {
-                (
-                    tiny_skia::PixmapRef::from_bytes(
-                        bytemuck::cast_slice(&entry.pixels),
-                        entry.width,
-                        entry.height,
-                    )
-                    .expect("Build pixmap from image bytes"),
-                    entry.is_opaque,
-                )
-            })
-            .expect("Image should be allocated"))
+        if self.entries.get(&id).is_some_and(Option::is_none) {
+            return Err(raster::Error::Empty);
+        }
+        Ok(())
     }
 
     fn trim(&mut self) {
-        self.entries.retain(|key, _| self.hits.contains(key));
-        self.hits.clear();
+        self.frame_tick = self.frame_tick.wrapping_add(1);
+        let now = self.frame_tick;
+        self.entries.retain(|_, maybe| {
+            maybe.as_ref().is_some_and(|e| {
+                now.wrapping_sub(e.last_used_tick) <= RASTER_CACHE_TTL_FRAMES
+            })
+        });
+        if self.entries.len() > RASTER_CACHE_MAX_ENTRIES {
+            let mut ages: Vec<(raster::Id, u64)> = self
+                .entries
+                .iter()
+                .filter_map(|(&id, e)| e.as_ref().map(|v| (id, v.last_used_tick)))
+                .collect();
+            ages.sort_unstable_by_key(|&(_, tick)| tick);
+            let remove_count = ages.len().saturating_sub(RASTER_CACHE_MAX_ENTRIES);
+            for (id, _) in ages.into_iter().take(remove_count) {
+                let _ = self.entries.remove(&id);
+            }
+        }
     }
+}
+
+#[derive(Debug)]
+struct ScaledVariant {
+    width: u32,
+    height: u32,
+    quality: tiny_skia::FilterQuality,
+    pixels: Vec<u32>,
 }
 
 #[derive(Debug)]
@@ -178,4 +329,6 @@ struct Entry {
     height: u32,
     pixels: Vec<u32>,
     is_opaque: bool,
+    last_used_tick: u64,
+    scaled: Option<ScaledVariant>,
 }
