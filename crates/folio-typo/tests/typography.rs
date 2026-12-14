@@ -584,3 +584,154 @@ fn regression_mutable_font_file_loads_owned_and_survives_external_truncation() {
     assert_eq!(loaded.as_ref(), sample.data.as_ref());
     assert!(skrifa::raw::FileRef::new(&loaded).is_ok());
 }
+
+#[test]
+fn regression_cjk_spaceless_prose_and_overlong_tokens_wrap_within_measure_and_respect_kinsoku() {
+    let mut engine = ParagraphLayoutEngine::new(FontLibrary::load_default());
+    let typo = TypographyConfig {
+        measure_px: 240.0,
+        font_size_px: 18.0,
+        enable_hyphenation: false,
+        ..TypographyConfig::default()
+    };
+
+    // 1. Spaceless CJK paragraph with Kinsoku opening/closing punctuation.
+    let cjk = "「これは日本語の長い段落です。空白がなくても行幅に合わせて自然に折り返される必要があります。」さらに続けて文章を書きます。漢字と仮名が混ざっても問題ありません。";
+    let laid_cjk = engine.layout_plain(cjk, &typo);
+    assert!(
+        laid_cjk.lines.len() >= 3,
+        "spaceless CJK paragraph must wrap across multiple lines, got {} line(s) (width={:?})",
+        laid_cjk.lines.len(),
+        laid_cjk.lines.first().map(|l| l.width)
+    );
+    for (idx, line) in laid_cjk.lines.iter().enumerate() {
+        assert!(
+            line.width <= typo.measure_px + 48.0,
+            "CJK line {idx} overflowed measure {} with width {}",
+            typo.measure_px,
+            line.width
+        );
+        let slice = &cjk[line.display_byte_range.clone()];
+        if idx > 0 {
+            let first_ch = slice.chars().next();
+            assert!(
+                !matches!(first_ch, Some('。' | '、' | '」')),
+                "CJK line {idx} must not start with closing Kinsoku char {first_ch:?}: {slice:?}"
+            );
+        }
+        if idx + 1 < laid_cjk.lines.len() {
+            let last_ch = slice.chars().last();
+            assert!(
+                !matches!(last_ch, Some('「')),
+                "CJK line {idx} must not end with opening Kinsoku char {last_ch:?}: {slice:?}"
+            );
+        }
+    }
+
+    // 2. Unbreakable overlong Latin token (e.g., SHA hash / identifier) must emergency-wrap.
+    let hash_token = "0123456789abcdef".repeat(6);
+    let laid_token = engine.layout_plain(&hash_token, &typo);
+    assert!(
+        laid_token.lines.len() >= 3,
+        "overlong unbreakable token must wrap via emergency grapheme breaks, got {} line(s)",
+        laid_token.lines.len()
+    );
+    for (idx, line) in laid_token.lines.iter().enumerate() {
+        assert!(
+            line.width <= typo.measure_px + 32.0,
+            "token line {idx} overflowed measure {} with width {}",
+            typo.measure_px,
+            line.width
+        );
+    }
+}
+
+#[test]
+fn regression_rtl_arabic_and_hebrew_paragraphs_wrap_in_logical_order_with_accurate_caret_hit_testing()
+{
+    let mut engine = ParagraphLayoutEngine::new(FontLibrary::load_default());
+    let typo = TypographyConfig {
+        measure_px: 220.0,
+        font_size_px: 18.0,
+        ..TypographyConfig::default()
+    };
+
+    let samples = [
+        (
+            "Arabic",
+            "مرحبا بكم في عالم الطباعة الرقمية الحديثة حيث تتدفق الكلمات العربية بوضوح وجمال عبر السطور المتعددة",
+        ),
+        (
+            "Hebrew",
+            "שלום לכולם בעולם הטיפוגרפיה הדיגיטלית המודרנית שבו המילים העבריות זורמות בצורה ברורה ויפה לאורך השורות",
+        ),
+    ];
+
+    for (label, text) in samples {
+        let laid = engine.layout_plain(text, &typo);
+        assert!(
+            laid.lines.len() >= 2,
+            "{label}: paragraph must wrap across multiple lines at measure {}, got {}",
+            typo.measure_px,
+            laid.lines.len()
+        );
+        // Line 0 must begin at logical byte 0 (first words at top, NOT reversed!).
+        assert_eq!(
+            laid.lines[0].display_byte_range.start, 0,
+            "{label}: first visual line must start at byte 0, got {:?}",
+            laid.lines[0].display_byte_range
+        );
+        assert_eq!(
+            laid.lines.last().unwrap().display_byte_range.end,
+            text.len(),
+            "{label}: last visual line must end at text.len() ({})",
+            text.len()
+        );
+        for pair in laid.lines.windows(2) {
+            assert!(
+                pair[0].display_byte_range.start < pair[0].display_byte_range.end,
+                "{label}: line byte range must be non-empty: {:?}",
+                pair[0].display_byte_range
+            );
+            assert!(
+                pair[0].display_byte_range.end <= pair[1].display_byte_range.start,
+                "{label}: lines must advance in strictly logical byte order: {:?} vs {:?}",
+                pair[0].display_byte_range,
+                pair[1].display_byte_range
+            );
+        }
+
+        // Caret on line 0 must move right-to-left as logical byte increases, and point hit-testing
+        // must map back onto line 0's logical byte range.
+        let line0 = &laid.lines[0];
+        let start_caret = laid.caret_rect_for_display_byte(line0.display_byte_range.start);
+        let mid_byte = text
+            .char_indices()
+            .map(|(i, _)| i)
+            .find(|&i| i > line0.display_byte_range.start && i < line0.display_byte_range.end)
+            .expect("mid char boundary on line 0");
+        let mid_caret = laid.caret_rect_for_display_byte(mid_byte);
+        assert!(
+            start_caret.x > mid_caret.x + 1.0,
+            "{label}: RTL caret must advance right-to-left on line 0 (byte 0 x={}, byte {mid_byte} x={})",
+            start_caret.x,
+            mid_caret.x
+        );
+
+        let hit_mid = laid.display_byte_at_point(mid_caret.x, mid_caret.y + line0.line_height * 0.5);
+        assert!(
+            hit_mid >= line0.display_byte_range.start && hit_mid <= line0.display_byte_range.end,
+            "{label}: hit-testing line 0 caret point must land inside line 0 byte range {:?}, got {hit_mid}",
+            line0.display_byte_range
+        );
+    }
+
+    // Mixed BiDi paragraph must also produce non-collapsed byte ranges and valid carets.
+    let mixed = "Hello مرحبا world";
+    let laid_mixed = engine.layout_plain(mixed, &typo);
+    assert_eq!(laid_mixed.lines[0].display_byte_range.start, 0);
+    assert_eq!(
+        laid_mixed.lines.last().unwrap().display_byte_range.end,
+        mixed.len()
+    );
+}

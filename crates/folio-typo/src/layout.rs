@@ -122,6 +122,7 @@ pub struct CaretSpan {
     pub x_start: f32,
     pub x_end: f32,
     pub display_byte_range: Range<usize>,
+    pub is_rtl: bool,
 }
 
 /// One laid-out visual line within a paragraph.
@@ -183,21 +184,7 @@ impl PositionedParagraph {
 
         let line_idx = self.line_index_for_display_byte(display_byte);
         let chosen_line = &self.lines[line_idx];
-
-        let mut caret_x = chosen_line.x_origin - chosen_line.left_hang_px;
-        for span in &chosen_line.caret_spans {
-            if display_byte <= span.display_byte_range.start {
-                caret_x = span.x_start;
-                break;
-            }
-            if display_byte < span.display_byte_range.end {
-                let len = span.display_byte_range.len().max(1) as f32;
-                let frac = (display_byte - span.display_byte_range.start) as f32 / len;
-                caret_x = span.x_start + (span.x_end - span.x_start) * frac;
-                break;
-            }
-            caret_x = span.x_end;
-        }
+        let caret_x = crate::layout_breaks::caret_x_on_line(chosen_line, display_byte);
 
         Rect {
             x: caret_x.max(0.0),
@@ -226,17 +213,18 @@ impl PositionedParagraph {
         }
 
         let chosen = &self.lines[chosen_idx];
-        let byte = display_byte_on_line(chosen, x);
-        // When clicking past the right edge of a wrapped line that ends with a consumed
+        let byte = crate::layout_breaks::display_byte_on_line(chosen, x);
+        // When clicking past the trailing edge of a wrapped line that ends with a consumed
         // wrap space, keep the caret at the visual end of that line rather than jumping
         // onto byte 0 of the next visual line.
         if chosen_idx + 1 < self.lines.len()
             && byte == self.lines[chosen_idx + 1].display_byte_range.start
-            && let Some(last_span) = chosen.caret_spans.last()
-            && last_span.display_byte_range.end == byte
-            && last_span.display_byte_range.start < byte
+            && let Some(wrap_span) = chosen
+                .caret_spans
+                .iter()
+                .find(|s| s.display_byte_range.end == byte && s.display_byte_range.start < byte)
         {
-            return last_span.display_byte_range.start;
+            return wrap_span.display_byte_range.start;
         }
         byte
     }
@@ -257,7 +245,7 @@ impl PositionedParagraph {
         if next_idx < 0 || next_idx >= self.lines.len() as isize {
             return None;
         }
-        Some(display_byte_on_line(
+        Some(crate::layout_breaks::display_byte_on_line(
             &self.lines[next_idx as usize],
             preferred_x,
         ))
@@ -273,54 +261,41 @@ impl PositionedParagraph {
         } else {
             &self.lines[self.lines.len() - 1]
         };
-        display_byte_on_line(line, preferred_x)
+        crate::layout_breaks::display_byte_on_line(line, preferred_x)
     }
-}
-
-fn display_byte_on_line(line: &PositionedLine, x: f32) -> usize {
-    if line.caret_spans.is_empty() {
-        return line.display_byte_range.start;
-    }
-    for span in &line.caret_spans {
-        let mid = (span.x_start + span.x_end) * 0.5;
-        if x < mid {
-            return span.display_byte_range.start;
-        }
-    }
-    line.display_byte_range.end
 }
 
 /// Internal shaped cluster extracted from Parley/HarfRust before Knuth-Plass breaking.
 #[derive(Debug, Clone)]
-struct ShapedAtom {
-    byte_range: Range<usize>,
-    advance: f32,
-    is_space: bool,
-    is_newline: bool,
-    font_data: Arc<Vec<u8>>,
-    font_index: u32,
-    font_size: f32,
-    normalized_coords: VarCoords,
-    style: RunStyle,
-    glyphs: Vec<RawGlyph>,
-    inline_object: Option<(InlineObject, f32, f32)>,
+pub(crate) struct ShapedAtom {
+    pub(crate) byte_range: Range<usize>,
+    pub(crate) advance: f32,
+    pub(crate) is_space: bool,
+    pub(crate) is_newline: bool,
+    pub(crate) font_data: Arc<Vec<u8>>,
+    pub(crate) font_index: u32,
+    pub(crate) font_size: f32,
+    pub(crate) normalized_coords: VarCoords,
+    pub(crate) style: RunStyle,
+    pub(crate) glyphs: Vec<RawGlyph>,
+    pub(crate) inline_object: Option<(InlineObject, f32, f32)>,
 }
 
 #[derive(Debug, Clone)]
-struct RawGlyph {
-    id: u32,
-    x_offset: f32,
-    y_offset: f32,
-    advance: f32,
+pub(crate) struct RawGlyph {
+    pub(crate) id: u32,
+    pub(crate) x_offset: f32,
+    pub(crate) y_offset: f32,
+    pub(crate) advance: f32,
 }
 
 #[derive(Debug, Clone)]
-struct BoxPayload {
-    atoms: Vec<ShapedAtom>,
+pub(crate) struct BoxPayload {
+    pub(crate) atoms: Vec<ShapedAtom>,
 }
 
 type LastGlyphFont = (Arc<Vec<u8>>, u32, f32, VarCoords, RunStyle);
-type InlineObjPlacement = (usize, InlineObject, f32, f32);
+pub(crate) type InlineObjPlacement = (usize, InlineObject, f32, f32);
 
 struct CachedParagraph {
     display_text: String,
@@ -477,7 +452,34 @@ impl ParagraphLayoutEngine {
             }
 
             let sub_runs = clip_runs_to_slice(&projection.runs, hard_line_start..hard_line_end);
-            let (layout, inline_objs) = self.shape_with_parley(hard_line, &sub_runs, config);
+            let (mut layout, inline_objs) = self.shape_with_parley(hard_line, &sub_runs, config);
+            if crate::layout_breaks::has_rtl_run(&layout) {
+                let bidi_lines = crate::layout_breaks::layout_bidi_hard_line(
+                    &mut layout,
+                    &mut self.blob_cache,
+                    &crate::layout_breaks::BidiHardLineCtx {
+                        hard_line,
+                        hard_line_start,
+                        inline_objs: &inline_objs,
+                        config,
+                        start_y: y_cursor,
+                    },
+                );
+                if bidi_lines.is_empty() {
+                    lines.push(empty_positioned_line(
+                        y_cursor,
+                        base_line_height,
+                        empty_x_origin,
+                        hard_line_start..hard_line_end,
+                    ));
+                    y_cursor += base_line_height;
+                } else {
+                    y_cursor += bidi_lines.iter().map(|l| l.line_height).sum::<f32>();
+                    lines.extend(bidi_lines);
+                }
+                hard_line_start = hard_line_end + 1;
+                continue;
+            }
             let mut atoms = self.extract_atoms(hard_line, &layout, &inline_objs);
             for atom in &mut atoms {
                 atom.byte_range = (atom.byte_range.start + hard_line_start)
@@ -663,7 +665,7 @@ impl ParagraphLayoutEngine {
                     .map(|c| c.to_bits())
                     .collect();
 
-                for cluster in run.visual_clusters() {
+                for cluster in run.clusters() {
                     let byte_range = cluster.text_range();
                     let style = cluster.style().brush;
                     let slice = text.get(byte_range.clone()).unwrap_or("");
@@ -703,6 +705,7 @@ impl ParagraphLayoutEngine {
             }
         }
 
+        atoms.sort_by_key(|a| a.byte_range.start);
         atoms
     }
 }
@@ -861,55 +864,40 @@ fn emit_word_with_hyphenation(
     let (left_protrusion, right_protrusion) =
         word_margin_protrusions(word_str, word_atoms, config, optical_cache);
 
-    // Apply Liang hyphenation to pure alphabetic words (or words with trailing punctuation stripped).
+    // Apply English Liang hyphenation only to non-CJK alphabetic tokens.
+    let has_cjk = crate::layout_breaks::token_has_cjk(word_str);
     let alpha_word = word_str.trim_matches(|c: char| !c.is_alphabetic());
     let alpha_offset = word_str.find(alpha_word).unwrap_or(0);
-    let breaks = if config.enable_hyphenation {
+    let breaks = if config.enable_hyphenation && !has_cjk {
         hyphenate_word_en_us(alpha_word)
     } else {
         Vec::new()
     };
 
     if breaks.is_empty() {
-        // Allow zero-width breaks after `/`, `-`, `?`, `&`, `=` inside long URLs or hyphenated
-        // tokens so web citations and long paths wrap cleanly inside the measure.
-        let mut split_indices = Vec::new();
-        for (idx, atom) in word_atoms.iter().enumerate() {
-            if idx + 1 < word_atoms.len()
-                && let Some(slice) = text.get(atom.byte_range.clone())
-                && matches!(slice, "/" | "-" | "?" | "&" | "=")
-            {
-                split_indices.push(idx + 1);
-            }
-        }
-        if split_indices.is_empty() {
-            let width: f32 = word_atoms.iter().map(|a| a.advance).sum();
-            out.push(KpItem::Box {
-                width,
-                left_protrusion,
-                right_protrusion,
-                payload: BoxPayload {
-                    atoms: word_atoms.to_vec(),
-                },
-            });
+        let split_points = crate::layout_breaks::collect_word_split_points(text, word_atoms);
+        if split_points.is_empty() {
+            crate::layout_breaks::emit_segment_with_emergency_wrap(
+                word_atoms,
+                (left_protrusion, right_protrusion),
+                config.measure_px,
+                out,
+            );
             return;
         }
         let mut seg_start = 0usize;
-        for &split_at in &split_indices {
+        for &(split_at, penalty) in &split_points {
             if split_at > seg_start {
                 let slice = &word_atoms[seg_start..split_at];
-                let width: f32 = slice.iter().map(|a| a.advance).sum();
-                out.push(KpItem::Box {
-                    width,
-                    left_protrusion: if seg_start == 0 { left_protrusion } else { 0.0 },
-                    right_protrusion: 0.0,
-                    payload: BoxPayload {
-                        atoms: slice.to_vec(),
-                    },
-                });
+                crate::layout_breaks::emit_segment_with_emergency_wrap(
+                    slice,
+                    (if seg_start == 0 { left_protrusion } else { 0.0 }, 0.0),
+                    config.measure_px,
+                    out,
+                );
                 out.push(KpItem::Penalty {
                     width: 0.0,
-                    penalty: 60.0,
+                    penalty,
                     flagged: false,
                     right_protrusion: 0.0,
                 });
@@ -918,15 +906,15 @@ fn emit_word_with_hyphenation(
         }
         if seg_start < word_atoms.len() {
             let slice = &word_atoms[seg_start..];
-            let width: f32 = slice.iter().map(|a| a.advance).sum();
-            out.push(KpItem::Box {
-                width,
-                left_protrusion: if seg_start == 0 { left_protrusion } else { 0.0 },
-                right_protrusion,
-                payload: BoxPayload {
-                    atoms: slice.to_vec(),
-                },
-            });
+            crate::layout_breaks::emit_segment_with_emergency_wrap(
+                slice,
+                (
+                    if seg_start == 0 { left_protrusion } else { 0.0 },
+                    right_protrusion,
+                ),
+                config.measure_px,
+                out,
+            );
         }
         return;
     }
@@ -964,15 +952,12 @@ fn emit_word_with_hyphenation(
             && abs_breaks[break_cursor] == atom.byte_range.start
         {
             let slice = &word_atoms[seg_start..idx];
-            let width: f32 = slice.iter().map(|a| a.advance).sum();
-            out.push(KpItem::Box {
-                width,
-                left_protrusion: if !emitted_any { left_protrusion } else { 0.0 },
-                right_protrusion: 0.0,
-                payload: BoxPayload {
-                    atoms: slice.to_vec(),
-                },
-            });
+            crate::layout_breaks::emit_segment_with_emergency_wrap(
+                slice,
+                (if !emitted_any { left_protrusion } else { 0.0 }, 0.0),
+                config.measure_px,
+                out,
+            );
             out.push(KpItem::Penalty {
                 width: hyphen_w,
                 penalty: 50.0,
@@ -986,15 +971,15 @@ fn emit_word_with_hyphenation(
     }
 
     let tail = &word_atoms[seg_start..];
-    let width: f32 = tail.iter().map(|a| a.advance).sum();
-    out.push(KpItem::Box {
-        width,
-        left_protrusion: if !emitted_any { left_protrusion } else { 0.0 },
-        right_protrusion,
-        payload: BoxPayload {
-            atoms: tail.to_vec(),
-        },
-    });
+    crate::layout_breaks::emit_segment_with_emergency_wrap(
+        tail,
+        (
+            if !emitted_any { left_protrusion } else { 0.0 },
+            right_protrusion,
+        ),
+        config.measure_px,
+        out,
+    );
 }
 
 fn lookup_hyphen_glyph(font_data: &[u8], font_index: u32, font_size: f32) -> Option<(u32, f32)> {
@@ -1147,7 +1132,10 @@ impl LineAssembler {
     }
 
     fn emit_atom(&mut self, atom: &ShapedAtom) {
-        self.byte_start.get_or_insert(atom.byte_range.start);
+        self.byte_start = Some(
+            self.byte_start
+                .map_or(atom.byte_range.start, |cur| cur.min(atom.byte_range.start)),
+        );
         self.byte_end = self.byte_end.max(atom.byte_range.end);
 
         if let Some((ref obj, w, h)) = atom.inline_object {
@@ -1166,6 +1154,7 @@ impl LineAssembler {
                 x_start: self.x,
                 x_end: self.x + w,
                 display_byte_range: atom.byte_range.clone(),
+                is_rtl: false,
             });
             self.x += w;
             return;
@@ -1177,6 +1166,7 @@ impl LineAssembler {
                 x_start: self.x,
                 x_end: self.x + space_w,
                 display_byte_range: atom.byte_range.clone(),
+                is_rtl: false,
             });
             self.x += space_w;
             return;
@@ -1207,6 +1197,7 @@ impl LineAssembler {
             x_start: self.x,
             x_end: self.x + span_w,
             display_byte_range: atom.byte_range.clone(),
+            is_rtl: false,
         });
         self.last_glyph_font = Some((
             Arc::clone(&atom.font_data),
@@ -1220,12 +1211,16 @@ impl LineAssembler {
 
     fn emit_glue(&mut self, width: f32, range: Option<&Range<usize>>) {
         if let Some(gr) = range {
-            self.byte_start.get_or_insert(gr.start);
+            self.byte_start = Some(
+                self.byte_start
+                    .map_or(gr.start, |cur| cur.min(gr.start)),
+            );
             self.byte_end = self.byte_end.max(gr.end);
             self.caret_spans.push(CaretSpan {
                 x_start: self.x,
                 x_end: self.x + width,
                 display_byte_range: gr.clone(),
+                is_rtl: false,
             });
         }
         self.x += width;
@@ -1237,6 +1232,7 @@ impl LineAssembler {
             x_start: self.x,
             x_end: self.x + width,
             display_byte_range: range.clone(),
+            is_rtl: false,
         });
     }
 

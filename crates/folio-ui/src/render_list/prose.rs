@@ -1029,8 +1029,12 @@ pub(super) fn emit_range_highlight(
             let total = (e - s).max(1) as f32;
             let f0 = (range.start.saturating_sub(s) as f32 / total).clamp(0.0, 1.0);
             let f1 = (range.end.min(e).saturating_sub(s) as f32 / total).clamp(0.0, 1.0);
-            let sx = span.x_start + (span.x_end - span.x_start) * f0;
-            let ex = span.x_start + (span.x_end - span.x_start) * f1;
+            let w = span.x_end - span.x_start;
+            let (sx, ex) = if span.is_rtl {
+                (span.x_end - w * f1, span.x_end - w * f0)
+            } else {
+                (span.x_start + w * f0, span.x_start + w * f1)
+            };
             min_x = min_x.min(sx);
             max_x = max_x.max(ex);
         }

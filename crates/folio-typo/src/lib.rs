@@ -10,6 +10,7 @@ pub mod convergence;
 pub mod fonts;
 pub mod knuth_plass;
 pub mod layout;
+mod layout_breaks;
 #[cfg(target_os = "linux")]
 pub mod linux_fonts;
 pub mod math;
