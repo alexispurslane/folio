@@ -1,24 +1,38 @@
-//! WAL-safe Firefox `places.sqlite` bookmark and history discovery, snapshot reader,
-//! and background watcher.
+//! WAL-safe Firefox-family (`places.sqlite`) bookmark and history discovery and snapshot reader
+//! covering Firefox, Zen, Waterfox, LibreWolf, Floorp, Mullvad Browser, and GNU IceCat.
 
-use crate::favicon::read_firefox_favicons_wal_safe;
+use crate::local_watcher::{LocalBrowserProfile, LocalBrowserWatcher};
 use crate::model::{CiteError, RawFirefoxBookmark, RawHistoryEntry};
-use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
-use rusqlite::{Connection, OpenFlags};
+use crate::sqlite_snapshot::{open_sqlite_snapshot, table_columns};
+use rusqlite::Connection;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime};
-use tempfile::TempDir;
 
-/// Discovers local Firefox and Zen Browser profile directories containing `places.sqlite`
-/// under `home`.
+/// Discovers local Firefox-family profile directories containing `places.sqlite` under `home`.
+///
+/// Covers Firefox, Zen, Waterfox, LibreWolf, Floorp, Mullvad Browser, and GNU IceCat across
+/// Linux native, XDG, Flatpak, Snap, and macOS Application Support paths.
 pub fn discover_firefox_profiles_in_home(home: &Path) -> Vec<PathBuf> {
     let roots = [
+        // Firefox (Linux native, XDG, Flatpak, Snap, macOS)
         home.join(".mozilla").join("firefox"),
         home.join(".config").join("mozilla").join("firefox"),
+        home.join(".var")
+            .join("app")
+            .join("org.mozilla.firefox")
+            .join(".mozilla")
+            .join("firefox"),
+        home.join("snap")
+            .join("firefox")
+            .join("common")
+            .join(".mozilla")
+            .join("firefox"),
+        home.join("Library")
+            .join("Application Support")
+            .join("Firefox")
+            .join("Profiles"),
+        // Zen Browser
         home.join(".zen"),
         home.join(".config").join("zen"),
         home.join(".var")
@@ -27,12 +41,51 @@ pub fn discover_firefox_profiles_in_home(home: &Path) -> Vec<PathBuf> {
             .join(".zen"),
         home.join("Library")
             .join("Application Support")
-            .join("Firefox")
-            .join("Profiles"),
-        home.join("Library")
-            .join("Application Support")
             .join("zen")
             .join("Profiles"),
+        // Waterfox
+        home.join(".waterfox"),
+        home.join(".config").join("waterfox"),
+        home.join(".var")
+            .join("app")
+            .join("net.waterfox.waterfox")
+            .join(".waterfox"),
+        home.join("Library")
+            .join("Application Support")
+            .join("Waterfox")
+            .join("Profiles"),
+        // LibreWolf
+        home.join(".librewolf"),
+        home.join(".config").join("librewolf"),
+        home.join(".var")
+            .join("app")
+            .join("io.gitlab.librewolf-community")
+            .join(".librewolf"),
+        home.join("Library")
+            .join("Application Support")
+            .join("LibreWolf")
+            .join("Profiles"),
+        // Floorp
+        home.join(".floorp"),
+        home.join(".config").join("floorp"),
+        home.join(".var")
+            .join("app")
+            .join("one.ablaze.floorp")
+            .join(".floorp"),
+        home.join("Library")
+            .join("Application Support")
+            .join("Floorp")
+            .join("Profiles"),
+        // Mullvad Browser
+        home.join(".mullvad").join("mullvadbrowser"),
+        home.join(".config").join("mullvad").join("mullvadbrowser"),
+        home.join("Library")
+            .join("Application Support")
+            .join("MullvadBrowser")
+            .join("Profiles"),
+        // GNU IceCat
+        home.join(".mozilla").join("icecat"),
+        home.join(".config").join("mozilla").join("icecat"),
     ];
 
     let mut found = Vec::new();
@@ -52,8 +105,7 @@ pub fn discover_firefox_profiles_in_home(home: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// Discovers local Firefox and Zen Browser profile directories containing `places.sqlite`
-/// on Linux and macOS.
+/// Discovers local Firefox-family profile directories containing `places.sqlite` on Linux and macOS.
 pub fn discover_firefox_profiles() -> Vec<PathBuf> {
     let Some(home) = dirs::home_dir() else {
         return Vec::new();
@@ -61,35 +113,11 @@ pub fn discover_firefox_profiles() -> Vec<PathBuf> {
     discover_firefox_profiles_in_home(&home)
 }
 
-fn copy_places_snapshot(places_sqlite: &Path) -> Result<(TempDir, PathBuf), CiteError> {
-    let tmp = TempDir::new()?;
-    let dst_db = tmp.path().join("places.sqlite");
-    fs::copy(places_sqlite, &dst_db)?;
-
-    // Copy companion WAL and SHM files when present so recent uncommitted Firefox writes appear.
-    for suffix in ["-wal", "-shm"] {
-        let mut src_os = places_sqlite.as_os_str().to_os_string();
-        src_os.push(suffix);
-        let src_aux = PathBuf::from(src_os);
-        if src_aux.is_file() {
-            let mut dst_os = dst_db.as_os_str().to_os_string();
-            dst_os.push(suffix);
-            let _ = fs::copy(&src_aux, PathBuf::from(dst_os));
-        }
-    }
-    Ok((tmp, dst_db))
-}
-
 /// Reads both bookmarks and browser history from one WAL-safe snapshot of Firefox's `places.sqlite`.
 pub fn read_firefox_places_wal_safe(
     places_sqlite: &Path,
 ) -> Result<(Vec<RawFirefoxBookmark>, Vec<RawHistoryEntry>), CiteError> {
-    let (_tmp, dst_db) = copy_places_snapshot(places_sqlite)?;
-    let conn = Connection::open_with_flags(
-        &dst_db,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-
+    let (_tmp, conn) = open_sqlite_snapshot(places_sqlite, "places.sqlite")?;
     let bookmarks = query_bookmarks(&conn)?;
     let history = query_history(&conn).unwrap_or_default();
     Ok((bookmarks, history))
@@ -100,11 +128,7 @@ pub fn read_firefox_places_wal_safe(
 pub fn read_firefox_bookmarks_wal_safe(
     places_sqlite: &Path,
 ) -> Result<Vec<RawFirefoxBookmark>, CiteError> {
-    let (_tmp, dst_db) = copy_places_snapshot(places_sqlite)?;
-    let conn = Connection::open_with_flags(
-        &dst_db,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+    let (_tmp, conn) = open_sqlite_snapshot(places_sqlite, "places.sqlite")?;
     query_bookmarks(&conn)
 }
 
@@ -112,11 +136,7 @@ pub fn read_firefox_bookmarks_wal_safe(
 pub fn read_firefox_history_wal_safe(
     places_sqlite: &Path,
 ) -> Result<Vec<RawHistoryEntry>, CiteError> {
-    let (_tmp, dst_db) = copy_places_snapshot(places_sqlite)?;
-    let conn = Connection::open_with_flags(
-        &dst_db,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+    let (_tmp, conn) = open_sqlite_snapshot(places_sqlite, "places.sqlite")?;
     query_history(&conn)
 }
 
@@ -234,13 +254,7 @@ fn query_bookmarks(conn: &Connection) -> Result<Vec<RawFirefoxBookmark>, CiteErr
 
 fn query_history(conn: &Connection) -> Result<Vec<RawHistoryEntry>, CiteError> {
     // Gracefully handle minimal test schemas that may omit optional columns like `frecency` or `hidden`.
-    let mut cols: HashSet<String> = HashSet::new();
-    {
-        let mut stmt = conn.prepare("PRAGMA table_info(moz_places)")?;
-        for name in stmt.query_map([], |r| r.get::<_, String>(1))?.flatten() {
-            cols.insert(name);
-        }
-    }
+    let cols = table_columns(conn, "moz_places")?;
     if !cols.contains("url") {
         return Ok(Vec::new());
     }
@@ -315,11 +329,9 @@ fn build_folder_path(mut folder_id: i64, folders: &HashMap<i64, (i64, String)>) 
     parts.join("/")
 }
 
-/// Background watcher thread that monitors Firefox profile `places.sqlite` / `-wal` changes
-/// and emits fresh bookmark + history snapshots over a callback with zero UI-thread locks.
+/// Backward-compatible wrapper around [`LocalBrowserWatcher`] watching Firefox-family profiles.
 pub struct FirefoxSyncWatcher {
-    stop_tx: mpsc::Sender<()>,
-    _handle: Option<JoinHandle<()>>,
+    _inner: LocalBrowserWatcher,
 }
 
 impl FirefoxSyncWatcher {
@@ -344,152 +356,18 @@ impl FirefoxSyncWatcher {
     }
 
     /// Spawns a background watcher thread emitting bookmarks, history, and WAL-safe favicons.
-    pub fn spawn_full<F>(profile_dirs: Vec<PathBuf>, mut on_snapshot: F) -> Self
+    pub fn spawn_full<F>(profile_dirs: Vec<PathBuf>, on_snapshot: F) -> Self
     where
         F: FnMut(Vec<RawFirefoxBookmark>, Vec<RawHistoryEntry>, Vec<(String, Vec<u8>)>)
             + Send
             + 'static,
     {
-        let (stop_tx, stop_rx) = mpsc::channel::<()>();
-
-        let handle = thread::Builder::new()
-            .name("folio-firefox-sync".into())
-            .spawn(move || {
-                // Initial immediate read on background startup.
-                let (bm, hist, favs) = read_profile_places(&profile_dirs, true);
-                on_snapshot(bm, hist, favs);
-
-                let (fs_tx, fs_rx) = mpsc::channel::<notify::Result<Event>>();
-                let mut watcher: Option<RecommendedWatcher> =
-                    notify::recommended_watcher(move |res| {
-                        let _ = fs_tx.send(res);
-                    })
-                    .ok();
-
-                if let Some(ref mut w) = watcher {
-                    for dir in &profile_dirs {
-                        let _ = w.watch(dir, RecursiveMode::NonRecursive);
-                    }
-                }
-
-                let mut last_places_mtimes: HashMap<PathBuf, Option<SystemTime>> = profile_dirs
-                    .iter()
-                    .map(|d| (d.clone(), wal_mtime(d, "places.sqlite")))
-                    .collect();
-                let mut last_fav_mtimes: HashMap<PathBuf, Option<SystemTime>> = profile_dirs
-                    .iter()
-                    .map(|d| (d.clone(), wal_mtime(d, "favicons.sqlite")))
-                    .collect();
-                let mut last_sync = Instant::now();
-                let mut pending_places = false;
-                let mut pending_favs = false;
-                const RESYNC_COOLDOWN: Duration = Duration::from_secs(30);
-
-                loop {
-                    if stop_rx.try_recv().is_ok() {
-                        break;
-                    }
-                    drain_fs_events(&fs_rx, &mut pending_places, &mut pending_favs);
-                    for dir in &profile_dirs {
-                        pending_places |=
-                            poll_profile_mtime(dir, "places.sqlite", &mut last_places_mtimes);
-                        pending_favs |=
-                            poll_profile_mtime(dir, "favicons.sqlite", &mut last_fav_mtimes);
-                    }
-                    if (pending_places || pending_favs) && last_sync.elapsed() >= RESYNC_COOLDOWN {
-                        let (bm, hist, favs) = read_profile_places(&profile_dirs, pending_favs);
-                        on_snapshot(bm, hist, favs);
-                        pending_places = false;
-                        pending_favs = false;
-                        last_sync = Instant::now();
-                    }
-                    thread::sleep(Duration::from_secs(2));
-                }
-            })
-            .expect("failed to spawn firefox sync watcher");
-
+        let profiles = profile_dirs
+            .into_iter()
+            .map(LocalBrowserProfile::Firefox)
+            .collect();
         Self {
-            stop_tx,
-            _handle: Some(handle),
+            _inner: LocalBrowserWatcher::spawn_full(profiles, on_snapshot),
         }
     }
-}
-
-impl Drop for FirefoxSyncWatcher {
-    fn drop(&mut self) {
-        let _ = self.stop_tx.send(());
-    }
-}
-
-type PlacesSnapshot = (
-    Vec<RawFirefoxBookmark>,
-    Vec<RawHistoryEntry>,
-    Vec<(String, Vec<u8>)>,
-);
-
-fn read_profile_places(dirs: &[PathBuf], include_favicons: bool) -> PlacesSnapshot {
-    let mut all_bm = Vec::new();
-    let mut all_hist = Vec::new();
-    let mut all_favs = Vec::new();
-    for dir in dirs {
-        let db = dir.join("places.sqlite");
-        if db.is_file()
-            && let Ok((mut bm, mut hist)) = read_firefox_places_wal_safe(&db)
-        {
-            all_bm.append(&mut bm);
-            all_hist.append(&mut hist);
-        }
-        if !include_favicons {
-            continue;
-        }
-        let fav_db = dir.join("favicons.sqlite");
-        if fav_db.is_file()
-            && let Ok(mut favs) = read_firefox_favicons_wal_safe(&fav_db)
-        {
-            all_favs.append(&mut favs);
-        }
-    }
-    (all_bm, all_hist, all_favs)
-}
-
-fn drain_fs_events(
-    fs_rx: &mpsc::Receiver<notify::Result<Event>>,
-    pending_places: &mut bool,
-    pending_favs: &mut bool,
-) {
-    while let Ok(Ok(ev)) = fs_rx.try_recv() {
-        for p in &ev.paths {
-            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if name.starts_with("places.sqlite") {
-                *pending_places = true;
-            } else if name.starts_with("favicons.sqlite") {
-                *pending_favs = true;
-            }
-        }
-    }
-}
-
-fn poll_profile_mtime(
-    dir: &Path,
-    base_name: &str,
-    last_mtimes: &mut HashMap<PathBuf, Option<SystemTime>>,
-) -> bool {
-    let cur = wal_mtime(dir, base_name);
-    if last_mtimes.get(dir).copied().flatten() == cur {
-        return false;
-    }
-    last_mtimes.insert(dir.to_path_buf(), cur);
-    true
-}
-
-fn wal_mtime(profile_dir: &Path, base_name: &str) -> Option<SystemTime> {
-    let wal = profile_dir.join(format!("{base_name}-wal"));
-    if let Ok(meta) = fs::metadata(&wal) {
-        return meta.modified().ok();
-    }
-    fs::metadata(profile_dir.join(base_name))
-        .ok()
-        .and_then(|m| m.modified().ok())
 }

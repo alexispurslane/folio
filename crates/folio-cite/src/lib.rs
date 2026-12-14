@@ -2,17 +2,25 @@
 //! Forget controls, lock-free nucleo fuzzy search with bookmark/frecency boost, enrichment,
 //! Hayagriva CSL, and export.
 
+pub mod chromium;
 pub mod csl;
 pub mod enrich;
 pub mod export;
 pub mod favicon;
 pub mod filter;
 pub mod firefox;
+pub mod local_watcher;
 pub mod model;
 pub mod search;
+mod sqlite_snapshot;
 pub mod store;
 pub mod worker;
 
+pub use chromium::{
+    chromium_time_to_unix_secs, discover_chromium_profiles, discover_chromium_profiles_in_home,
+    parse_chromium_bookmarks_json, read_chromium_bookmarks, read_chromium_favicons_wal_safe,
+    read_chromium_history_wal_safe, read_chromium_profile_wal_safe,
+};
 pub use csl::{FormattedBibEntry, FormattedDocumentCitations, format_document_citations};
 pub use enrich::{
     ManualCitationLink, extract_doi_from_url, fetch_citation_metadata, fetch_doi_metadata,
@@ -35,6 +43,7 @@ pub use firefox::{
     FirefoxSyncWatcher, discover_firefox_profiles, discover_firefox_profiles_in_home,
     read_firefox_bookmarks_wal_safe, read_firefox_history_wal_safe, read_firefox_places_wal_safe,
 };
+pub use local_watcher::{LocalBrowserProfile, LocalBrowserWatcher};
 pub use model::{
     BibliographyPlacement, BookmarkCitation, CitationKind, CitationStyle, CiteError, LibraryFilter,
     MetadataUpdate, RawFirefoxBookmark, RawHistoryEntry, SourceKind, SyncStats,

@@ -1376,6 +1376,7 @@ dependencies = [
  "image",
  "notify",
  "nucleo-matcher",
+ "proptest",
  "reqwest",
  "rusqlite",
  "serde",
