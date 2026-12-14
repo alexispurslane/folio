@@ -336,3 +336,58 @@ fn regression_math_deeply_nested_tex_never_overflows_stack() {
         .expect("spawn math depth check thread");
     handle.join().expect("deeply nested math must not overflow stack");
 }
+
+#[test]
+fn regression_glyph_atlas_clear_queues_full_dirty_region_and_oversized_glyph_never_wipes_atlas() {
+    let fonts = FontLibrary::load_default();
+    let face = &fonts.faces[0];
+    let font_ref = FontRef::from_index(&face.data, 0).expect("valid font");
+    let gid = font_ref.charmap().map('M').expect("M glyph").to_u32();
+
+    let mut atlas = GlyphAtlas::new(64, 64);
+    let (small_key, _) = GlyphKey::from_position(
+        GlyphRequest {
+            font_data: &face.data,
+            font_index: 0,
+            glyph_id: gid,
+            font_size: 16.0,
+            normalized_coords: &[],
+        },
+        0.0,
+        RasterMode::Grayscale,
+    );
+    assert!(atlas.get_or_rasterize(&face.data, small_key).is_some());
+    let _ = atlas.take_dirty_regions();
+    let epoch_before = atlas.epoch();
+
+    // An oversized outline glyph (font_size 180 > 64x64 atlas) must return None without wiping.
+    let (huge_key, _) = GlyphKey::from_position(
+        GlyphRequest {
+            font_data: &face.data,
+            font_index: 0,
+            glyph_id: gid,
+            font_size: 180.0,
+            normalized_coords: &[],
+        },
+        0.0,
+        RasterMode::Grayscale,
+    );
+    assert!(atlas.get_or_rasterize(&face.data, huge_key).is_none());
+    assert_eq!(
+        atlas.epoch(),
+        epoch_before,
+        "oversized outline glyph must not wipe the atlas"
+    );
+    assert_eq!(atlas.cached_count(), 1);
+
+    // Clearing the atlas must queue a full-atlas dirty region so GPU VRAM zeroes stale tiles.
+    atlas.clear();
+    let dirty = atlas.take_dirty_regions();
+    assert!(
+        dirty
+            .iter()
+            .any(|r| r.x == 0 && r.y == 0 && r.width == 64 && r.height == 64),
+        "GlyphAtlas::clear() must queue a full-atlas dirty region, got {dirty:?}"
+    );
+    atlas.check_invariants();
+}

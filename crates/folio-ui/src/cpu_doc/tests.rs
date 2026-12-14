@@ -103,10 +103,10 @@ fn shader_executes_all_five_quad_kinds_on_cpu() {
     let bg_px = pixel_at(&rgba, w, 44, 20);
     assert_eq!(bg_px, [250, 250, 245, 255]);
 
-    // Translucent solid quad blended over paper
+    // Translucent solid quad blended over paper in linear light (~[187, 195, 237, 255])
     let sel_px = pixel_at(&rgba, w, 4, 4);
     assert!(
-        sel_px[2] > sel_px[0].saturating_add(50),
+        sel_px[2] >= sel_px[0].saturating_add(45),
         "expected blue tint: {sel_px:?}"
     );
 
@@ -139,10 +139,10 @@ fn shader_executes_all_five_quad_kinds_on_cpu() {
         "expected anti-aliased wavy stroke over paper, got {red_wave_pixels} red and {untouched_pixels} untouched"
     );
 
-    // Color glyph blends atlas RGB over paper
+    // Color glyph blends atlas RGB over paper in linear light (~[128, 172, 226, 255])
     let emoji_px = pixel_at(&rgba, w, 32, 4);
     assert!(
-        emoji_px[2] > emoji_px[0].saturating_add(100),
+        emoji_px[2] >= emoji_px[0].saturating_add(90),
         "expected blue emoji pixel: {emoji_px:?}"
     );
 }
@@ -1002,4 +1002,18 @@ fn cache_handles_atlas_epoch_invalidation_strip_eviction_empty_quads_and_evict_p
     assert!(cache.panes.contains_key(&502));
     cache.evict_pane(502);
     assert!(!cache.panes.contains_key(&502));
+}
+
+#[test]
+fn regression_cpu_blend_pixel_uses_linear_light_matching_srgb_gpu() {
+    let mut dst = [0u8, 0, 0, 255];
+    blend_pixel::<false>(&mut dst, Vec4f::new(1.0, 1.0, 1.0, 0.5));
+    // Linear-light 50% white over black is sRGB(0.5) ~= 0.7353 * 255 = 188 (not gamma 128).
+    assert!(
+        (185..=191).contains(&dst[0])
+            && (185..=191).contains(&dst[1])
+            && (185..=191).contains(&dst[2])
+            && dst[3] == 255,
+        "expected linear-light sRGB blend around 188, got {dst:?}"
+    );
 }

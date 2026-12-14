@@ -428,3 +428,73 @@ fn shared_block_cache_never_collides_across_separate_open_documents() {
     assert_eq!(frame_a.glyph_count, frame_a_again.glyph_count);
     shared_cache.check_invariants();
 }
+
+#[test]
+fn regression_mid_frame_atlas_clear_retries_so_all_glyph_quads_match_current_atlas() {
+    let mut warmup_doc = DocumentBuffer::from_markdown(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789 abcdefghijklmnopqrstuvwxyz !@#$%^&*()",
+    );
+    let mut target_doc = DocumentBuffer::from_markdown("Alpha block.\n\nOmega block.");
+    let mut session = EditorSession::new();
+    session.cursor = DocPos::new(0, 0);
+    let mut layout = ParagraphLayoutEngine::new(FontLibrary::load_default());
+    // Small atlas that holds the warmup glyphs plus block 0, then overflows on block 1.
+    let mut atlas = GlyphAtlas::new(128, 128);
+    let shared_cache = UiBlockCache::new();
+    let params = base_params(0.0, 0);
+
+    let _ = build_document_frame(
+        &mut warmup_doc,
+        &session,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &shared_cache,
+        },
+        &params,
+        |_| None,
+    );
+    let epoch_before = atlas.epoch();
+
+    let frame = build_document_frame(
+        &mut target_doc,
+        &session,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &shared_cache,
+        },
+        &params,
+        |_| None,
+    );
+
+    assert!(
+        atlas.epoch() > epoch_before,
+        "test setup must trigger a mid-frame GlyphAtlas::clear()"
+    );
+    assert!(frame.glyph_count > 0);
+    let (aw, ah) = atlas.dimensions();
+    let pixels = atlas.pixels();
+    for quad in frame.quads.iter().filter(|q| q.kind == 1 || q.kind == 2) {
+        let u0 = (quad.uv_rect[0] * aw as f32).floor().max(0.0) as u32;
+        let v0 = (quad.uv_rect[1] * ah as f32).floor().max(0.0) as u32;
+        let u1 = (quad.uv_rect[2] * aw as f32).ceil().min(aw as f32) as u32;
+        let v1 = (quad.uv_rect[3] * ah as f32).ceil().min(ah as f32) as u32;
+        let mut max_channel = 0u8;
+        for y in v0..v1 {
+            for x in u0..u1 {
+                let off = ((y * aw + x) * 4) as usize;
+                max_channel = max_channel
+                    .max(pixels[off])
+                    .max(pixels[off + 1])
+                    .max(pixels[off + 2]);
+            }
+        }
+        assert!(
+            max_channel > 0,
+            "every glyph quad after a mid-frame atlas clear must reference live non-zero atlas pixels"
+        );
+    }
+}

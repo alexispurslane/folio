@@ -986,6 +986,33 @@ fn fill_solid_rect<const BGRA: bool>(out_bytes: &mut [u8], rect: StripPixelRect,
     }
 }
 
+fn srgb_u8_to_linear_lut() -> &'static [f32; 256] {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        std::array::from_fn(|i| srgb_f32_to_linear(i as f32 * (1.0 / 255.0)))
+    })
+}
+
+#[inline(always)]
+fn srgb_f32_to_linear(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline(always)]
+fn linear_to_srgb_f32(l: f32) -> f32 {
+    let l = l.clamp(0.0, 1.0);
+    if l <= 0.003_130_8 {
+        l * 12.92
+    } else {
+        1.055 * l.powf(1.0 / 2.4) - 0.055
+    }
+}
+
 #[inline(always)]
 fn blend_pixel<const BGRA: bool>(dst: &mut [u8], src: Vec4f) {
     let a = src.w.clamp(0.0, 1.0);
@@ -1001,14 +1028,42 @@ fn blend_pixel<const BGRA: bool>(dst: &mut [u8], src: Vec4f) {
         return;
     }
     let inv = 1.0 - a;
-    let sr = src.x.clamp(0.0, 1.0) * 255.0;
-    let sg = src.y.clamp(0.0, 1.0) * 255.0;
-    let sb = src.z.clamp(0.0, 1.0) * 255.0;
+    let lut = srgb_u8_to_linear_lut();
+    let sr_lin = srgb_f32_to_linear(src.x);
+    let sg_lin = srgb_f32_to_linear(src.y);
+    let sb_lin = srgb_f32_to_linear(src.z);
+    if dst[3] == 255 {
+        // Opaque strip fast path: blend in linear light to match sRGB GPU swapchains.
+        dst[r_i] = to_u8(linear_to_srgb_f32(sr_lin * a + lut[usize::from(dst[r_i])] * inv));
+        dst[1] = to_u8(linear_to_srgb_f32(sg_lin * a + lut[usize::from(dst[1])] * inv));
+        dst[b_i] = to_u8(linear_to_srgb_f32(sb_lin * a + lut[usize::from(dst[b_i])] * inv));
+        dst[3] = 255;
+        return;
+    }
     let da = f32::from(dst[3]) * (1.0 / 255.0);
-    let out_a = ((a + da * inv).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-    dst[r_i] = ((sr * a + f32::from(dst[r_i]) * inv + 0.5) as u8).min(out_a);
-    dst[1] = ((sg * a + f32::from(dst[1]) * inv + 0.5) as u8).min(out_a);
-    dst[b_i] = ((sb * a + f32::from(dst[b_i]) * inv + 0.5) as u8).min(out_a);
+    let out_a_f = (a + da * inv).clamp(0.0, 1.0);
+    let out_a = (out_a_f * 255.0 + 0.5) as u8;
+    if out_a == 0 {
+        dst.fill(0);
+        return;
+    }
+    let (dr_lin, dg_lin, db_lin) = if da > 0.0 {
+        let inv_da = 1.0 / da;
+        (
+            srgb_f32_to_linear(f32::from(dst[r_i]) * (1.0 / 255.0) * inv_da),
+            srgb_f32_to_linear(f32::from(dst[1]) * (1.0 / 255.0) * inv_da),
+            srgb_f32_to_linear(f32::from(dst[b_i]) * (1.0 / 255.0) * inv_da),
+        )
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+    let inv_out = 1.0 / out_a_f;
+    let or_srgb = linear_to_srgb_f32((sr_lin * a + dr_lin * da * inv) * inv_out);
+    let og_srgb = linear_to_srgb_f32((sg_lin * a + dg_lin * da * inv) * inv_out);
+    let ob_srgb = linear_to_srgb_f32((sb_lin * a + db_lin * da * inv) * inv_out);
+    dst[r_i] = ((or_srgb * out_a_f * 255.0 + 0.5) as u8).min(out_a);
+    dst[1] = ((og_srgb * out_a_f * 255.0 + 0.5) as u8).min(out_a);
+    dst[b_i] = ((ob_srgb * out_a_f * 255.0 + 0.5) as u8).min(out_a);
     dst[3] = out_a;
 }
 

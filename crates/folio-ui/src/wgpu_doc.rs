@@ -63,7 +63,7 @@ pub struct DocumentPipeline {
     atlas_width: u32,
     atlas_height: u32,
     target_is_srgb: bool,
-    uploaded_full_once: bool,
+    uploaded_epoch: Option<u64>,
     panes: HashMap<u64, PaneGpuSlot>,
 }
 
@@ -237,7 +237,8 @@ impl DocumentPipeline {
         if aw != self.atlas_width || ah != self.atlas_height {
             return;
         }
-        if !self.uploaded_full_once {
+        let current_epoch = atlas.epoch();
+        if self.uploaded_epoch != Some(current_epoch) {
             let _ = atlas.take_dirty_regions();
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
@@ -258,7 +259,7 @@ impl DocumentPipeline {
                     depth_or_array_layers: 1,
                 },
             );
-            self.uploaded_full_once = true;
+            self.uploaded_epoch = Some(current_epoch);
             return;
         }
         let dirty = atlas.take_dirty_regions();
@@ -330,7 +331,7 @@ impl Pipeline for DocumentPipeline {
             atlas_width,
             atlas_height,
             target_is_srgb,
-            uploaded_full_once: false,
+            uploaded_epoch: None,
             panes: HashMap::new(),
         }
     }
@@ -394,14 +395,11 @@ impl Primitive for DocumentPrimitive {
         self.observed_scale
             .store(actual_scale.to_bits(), Ordering::Relaxed);
 
-        // Divide by the exact coordinate space that `self.quads` were built in (`bounds * self.scale_factor`)
-        // so even the very first frame before `observed_scale` converges fills 100% of the pane cleanly.
+        // Match Iced's rounded physical viewport size so fractional HiDPI scales keep 1:1 texel
+        // centers, scaling only when `quad_scale` lags `actual_scale` on a resize/monitor move.
         let quad_scale = self.scale_factor.max(0.5);
         let uniforms = Uniforms {
-            viewport_px: [
-                (bounds.width * quad_scale).max(1.0),
-                (bounds.height * quad_scale).max(1.0),
-            ],
+            viewport_px: compute_viewport_px(bounds.width, bounds.height, actual_scale, quad_scale),
             target_is_srgb: u32::from(pipeline.target_is_srgb),
             _pad: 0,
         };
@@ -443,5 +441,32 @@ impl Primitive for DocumentPrimitive {
         render_pass.set_vertex_buffer(0, slot.instance_buffer.slice(..));
         render_pass.draw(0..6, 0..slot.quad_count);
         true
+    }
+}
+
+/// Computes `Uniforms::viewport_px` from Iced's rounded physical viewport dimensions, scaling
+/// smoothly by `quad_scale / actual_scale` only on a mismatched-scale frame.
+fn compute_viewport_px(
+    bounds_w: f32,
+    bounds_h: f32,
+    actual_scale: f32,
+    quad_scale: f32,
+) -> [f32; 2] {
+    let phys_w = (bounds_w * actual_scale).round().max(1.0);
+    let phys_h = (bounds_h * actual_scale).round().max(1.0);
+    let ratio = quad_scale / actual_scale;
+    [(phys_w * ratio).max(1.0), (phys_h * ratio).max(1.0)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_viewport_px;
+
+    #[test]
+    fn compute_viewport_px_matches_rounded_physical_viewport_at_fractional_hidpi() {
+        assert_eq!(compute_viewport_px(801.0, 533.0, 1.5, 1.5), [1202.0, 800.0]);
+        assert_eq!(compute_viewport_px(801.0, 533.0, 1.25, 1.25), [1001.0, 666.0]);
+        // Scale-mismatch first frame scales proportionally into quad coordinate space.
+        assert_eq!(compute_viewport_px(800.0, 600.0, 2.0, 1.0), [800.0, 600.0]);
     }
 }

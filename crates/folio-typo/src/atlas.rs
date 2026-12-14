@@ -193,7 +193,35 @@ impl GlyphAtlas {
         self.allocator.clear();
         self.cache.clear();
         self.dirty.clear();
+        self.dirty.push(AtlasDirtyRegion {
+            x: 0,
+            y: 0,
+            width: self.width,
+            height: self.height,
+        });
         self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    fn checked_alloc_size(&self, gw: u32, gh: u32) -> Option<(i32, i32)> {
+        let pad2 = (ATLAS_PAD as u32) * 2;
+        let alloc_w = gw.checked_add(pad2).and_then(|w| i32::try_from(w).ok())?;
+        let alloc_h = gh.checked_add(pad2).and_then(|h| i32::try_from(h).ok())?;
+        if alloc_w > self.width as i32 || alloc_h > self.height as i32 {
+            return None;
+        }
+        Some((alloc_w, alloc_h))
+    }
+
+    fn push_dirty_region(&mut self, region: AtlasDirtyRegion) {
+        if let Some(first) = self.dirty.first()
+            && first.x == 0
+            && first.y == 0
+            && first.width == self.width
+            && first.height == self.height
+        {
+            return;
+        }
+        self.dirty.push(region);
     }
 
     /// Looks up or rasterizes and packs the glyph for `key` at the default font location.
@@ -415,11 +443,7 @@ impl GlyphAtlas {
     ) -> Option<AtlasGlyph> {
         let gw = spec.width;
         let gh = spec.height;
-        let alloc_w = gw as i32 + ATLAS_PAD * 2;
-        let alloc_h = gh as i32 + ATLAS_PAD * 2;
-        if alloc_w > self.width as i32 || alloc_h > self.height as i32 {
-            return None;
-        }
+        let (alloc_w, alloc_h) = self.checked_alloc_size(gw, gh)?;
         let alloc = match self.allocator.allocate(size2(alloc_w, alloc_h)) {
             Some(a) => a,
             None => {
@@ -450,11 +474,14 @@ impl GlyphAtlas {
             is_color: true,
         };
         self.cache.insert(key, entry);
-        self.dirty.push(AtlasDirtyRegion {
-            x: dst_x.saturating_sub(ATLAS_PAD as u32),
-            y: dst_y.saturating_sub(ATLAS_PAD as u32),
-            width: gw + (ATLAS_PAD as u32) * 2,
-            height: gh + (ATLAS_PAD as u32) * 2,
+        let pad = ATLAS_PAD as u32;
+        let dx = dst_x.saturating_sub(pad);
+        let dy = dst_y.saturating_sub(pad);
+        self.push_dirty_region(AtlasDirtyRegion {
+            x: dx,
+            y: dy,
+            width: (gw + pad * 2).min(self.width - dx),
+            height: (gh + pad * 2).min(self.height - dy),
         });
         Some(entry)
     }
@@ -462,8 +489,7 @@ impl GlyphAtlas {
     fn pack_rendered_mask(&mut self, key: GlyphKey, mask: RenderedMaskSpec<'_>) -> Option<AtlasGlyph> {
         let gw = mask.width;
         let gh = mask.height;
-        let alloc_w = gw as i32 + ATLAS_PAD * 2;
-        let alloc_h = gh as i32 + ATLAS_PAD * 2;
+        let (alloc_w, alloc_h) = self.checked_alloc_size(gw, gh)?;
         let alloc = self
             .allocator
             .allocate(size2(alloc_w, alloc_h))
@@ -518,7 +544,7 @@ impl GlyphAtlas {
             is_color: false,
         };
         self.cache.insert(key, entry);
-        self.dirty.push(AtlasDirtyRegion {
+        self.push_dirty_region(AtlasDirtyRegion {
             x: dst_x.saturating_sub(1),
             y: dst_y.saturating_sub(1),
             width: (gw + 2).min(self.width - dst_x.saturating_sub(1)),

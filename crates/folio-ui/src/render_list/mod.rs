@@ -396,8 +396,25 @@ where
     );
 
     // 2. Render only the visible typed blocks (`O(visible)` even on 200,000-word files).
-    let (visible, block_rects, measured_heights, caret_visible) =
+    // If an atlas overflow triggered `GlyphAtlas::clear()` mid-frame, rebuild once so earlier
+    // blocks in the same frame never retain stale pre-clear atlas UVs.
+    let epoch_before = ctx.atlas.epoch();
+    let (mut visible, mut block_rects, mut measured_heights, mut caret_visible) =
         ctx.render_visible_blocks(doc, active_pos, effective_scroll, top_pad);
+    if ctx.atlas.epoch() != epoch_before {
+        ctx.sink.quads.truncate(1);
+        ctx.sink.glyph_count = 0;
+        ctx.sink.rect_count = 1;
+        ctx.image_rects.clear();
+        ctx.video_rects.clear();
+        ctx.metadata_rect = None;
+        ctx.citation_rects.clear();
+        ctx.link_rects.clear();
+        ctx.selection_viewport_rect = None;
+        ctx.page_breaks.clear();
+        (visible, block_rects, measured_heights, caret_visible) =
+            ctx.render_visible_blocks(doc, active_pos, effective_scroll, top_pad);
+    }
 
     // 3. Draw accent marginal landing ink tick after outline/search/citation jumps.
     ctx.emit_landing_pulse(&block_rects);
