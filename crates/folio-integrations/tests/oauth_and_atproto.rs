@@ -7,12 +7,14 @@ use aws_lc_rs::digest::{self, SHA256};
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64_URL;
+use folio_integrations::IntegrationError;
+use folio_integrations::atproto::types::MAX_ICON_BYTES;
 use folio_integrations::atproto::{
     AtprotoAccountSession, AtprotoAuthOutcome, AtprotoClient, AtprotoClientConfig,
     AtprotoCredentials, AtprotoRpc, DEFAULT_ATPROTO_CLIENT_ID, DEFAULT_ATPROTO_OAUTH_SCOPE,
     LegacySessionCredentials, OAuthSessionCredentials, complete_atproto_oauth,
-    create_legacy_session, discover_atproto_oauth_servers, resolve_handle_and_pds,
-    start_atproto_oauth,
+    create_legacy_session, default_atproto_client_id, discover_atproto_oauth_servers,
+    resolve_handle_and_pds, start_atproto_oauth,
 };
 use folio_integrations::firefox_sync::{FirefoxSyncCredentials, ScopedSyncKey, SyncEndpoints};
 use folio_integrations::oauth::{
@@ -23,7 +25,8 @@ use proptest::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -153,10 +156,27 @@ proptest! {
         sec1[33..65].copy_from_slice(&y);
 
         let jwk = P256PublicJwk::from_uncompressed_sec1(&sec1).expect("valid SEC1");
-        prop_assert_eq!(jwk.kty, "EC");
-        prop_assert_eq!(jwk.crv, "P-256");
+        prop_assert_eq!(jwk.kty.as_str(), "EC");
+        prop_assert_eq!(jwk.crv.as_str(), "P-256");
         prop_assert_eq!(B64_URL.decode(&jwk.x).expect("decode x"), x.to_vec());
         prop_assert_eq!(B64_URL.decode(&jwk.y).expect("decode y"), y.to_vec());
+        prop_assert_eq!(jwk.to_uncompressed_sec1().expect("round-trip sec1"), sec1);
+
+        let mut wrong_kty = jwk.clone();
+        wrong_kty.kty = "RSA".into();
+        prop_assert!(wrong_kty.to_uncompressed_sec1().is_err());
+
+        let mut wrong_crv = jwk.clone();
+        wrong_crv.crv = "P-384".into();
+        prop_assert!(wrong_crv.to_uncompressed_sec1().is_err());
+
+        let mut wrong_x = jwk.clone();
+        wrong_x.x = B64_URL.encode(&x[..31]);
+        prop_assert!(wrong_x.to_uncompressed_sec1().is_err());
+
+        let mut wrong_y = jwk;
+        wrong_y.y = B64_URL.encode(&y[..31]);
+        prop_assert!(wrong_y.to_uncompressed_sec1().is_err());
 
         let mut wrong_prefix = sec1;
         wrong_prefix[0] = bad_prefix;
@@ -205,6 +225,12 @@ proptest! {
             access_token.as_deref(),
         );
         prop_assert_eq!(embedded_jwk, key.public_jwk().expect("jwk"));
+        prop_assert!(
+            restored
+                .sign_proof(method, "ftp://pds.example.test/xrpc/a", None, None)
+                .is_err()
+        );
+        prop_assert!(restored.sign_proof("  ", &base_htu, None, None).is_err());
     }
 
     #[test]
@@ -262,8 +288,31 @@ proptest! {
 
         let padded = format!("  {code}  ");
         let (bare_code, bare_state) = parse_oauth_redirect_input(&padded).expect("parse bare");
-        prop_assert_eq!(bare_code, code);
+        prop_assert_eq!(bare_code, code.clone());
         prop_assert_eq!(bare_state, None);
+
+        let empty_opt = format!(
+            "https://accounts.example.test/cb?code={code}&state=&error="
+        );
+        let (c2, s2) = parse_oauth_redirect_input(&empty_opt).expect("empty state/error ignored");
+        prop_assert_eq!(c2, code);
+        prop_assert_eq!(s2, None);
+
+        prop_assert!(
+            parse_oauth_redirect_input("https://accounts.example.test/cb?code=").is_err()
+        );
+        let err_msg = parse_oauth_redirect_input(
+            "https://accounts.example.test/cb?error=access_denied",
+        )
+        .expect_err("error query must fail")
+        .to_string();
+        prop_assert!(err_msg.contains("access_denied"));
+        let empty_err_msg = parse_oauth_redirect_input(
+            "https://accounts.example.test/cb?error=",
+        )
+        .expect_err("empty error without code must report missing code")
+        .to_string();
+        prop_assert!(empty_err_msg.contains("`code`"));
     }
 }
 
@@ -417,10 +466,13 @@ async fn bdd_loopback_listener_ignores_unrelated_paths_serves_html_and_enforces_
     );
 
     let wait_task = tokio::task::spawn_blocking(move || {
-        listener.wait_for_callback(Duration::from_secs(5))
+        listener.wait_for_callback(Duration::from_millis(500))
     });
 
-    let http = reqwest::Client::new();
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(1))
+        .build()
+        .expect("http client");
     let fav_resp = http.get(&favicon_url).send().await.expect("favicon req");
     assert_eq!(fav_resp.status().as_u16(), 404);
 
@@ -434,11 +486,11 @@ async fn bdd_loopback_listener_ignores_unrelated_paths_serves_html_and_enforces_
     assert_eq!(params.state.as_deref(), Some("st-42"));
     assert_eq!(params.iss.as_deref(), Some("https://auth.example.test"));
 
-    // Scenario 2: OAuth error query returns Auth error cleanly.
+    // Scenario 2: OAuth error query returns Auth error cleanly with description.
     let err_listener = LoopbackCallbackListener::bind("/callback").expect("bind err");
     let err_redirect = err_listener.redirect_uri().to_owned();
     let err_task = tokio::task::spawn_blocking(move || {
-        err_listener.wait_for_callback(Duration::from_secs(5))
+        err_listener.wait_for_callback(Duration::from_millis(500))
     });
     let _ = http
         .get(format!(
@@ -449,6 +501,7 @@ async fn bdd_loopback_listener_ignores_unrelated_paths_serves_html_and_enforces_
         .expect("error callback");
     let err = err_task.await.unwrap().expect_err("must return auth error");
     assert!(err.to_string().contains("access_denied"));
+    assert!(err.to_string().contains("User cancelled"));
 
     // Scenario 3: Timeout elapses without any callback.
     let timeout_listener = LoopbackCallbackListener::bind("/callback").expect("bind timeout");
@@ -780,7 +833,7 @@ async fn bdd_atproto_oauth_full_flow_par_dpop_nonce_loopback_and_xrpc_refresh() 
         assert_eq!(resp.status().as_u16(), 200);
     });
 
-    let mut session = complete_atproto_oauth(&http, pending, Duration::from_secs(5))
+    let mut session = complete_atproto_oauth(&http, pending, Duration::from_millis(500))
         .await
         .expect("complete_atproto_oauth");
     cb_sender.await.unwrap();
@@ -960,7 +1013,7 @@ async fn bdd_atproto_oauth_loopback_client_id_and_security_rejections() {
         let _ = h2.get(&cb_bad_state).send().await;
     });
     assert!(
-        complete_atproto_oauth(&http, pending_state, Duration::from_secs(5))
+        complete_atproto_oauth(&http, pending_state, Duration::from_millis(500))
             .await
             .is_err()
     );
@@ -978,7 +1031,7 @@ async fn bdd_atproto_oauth_loopback_client_id_and_security_rejections() {
         let _ = h3.get(&cb_bad_iss).send().await;
     });
     assert!(
-        complete_atproto_oauth(&http, pending_iss, Duration::from_secs(5))
+        complete_atproto_oauth(&http, pending_iss, Duration::from_millis(500))
             .await
             .is_err()
     );
@@ -998,7 +1051,7 @@ async fn bdd_atproto_oauth_loopback_client_id_and_security_rejections() {
         let _ = h4.get(&cb_ok).send().await;
     });
     assert!(
-        complete_atproto_oauth(&http, pending_sub, Duration::from_secs(5))
+        complete_atproto_oauth(&http, pending_sub, Duration::from_millis(500))
             .await
             .is_err()
     );
@@ -1321,6 +1374,13 @@ fn regression_secret_debug_redaction_covers_all_credential_and_key_types() {
     let scoped_dbg = format!("{scoped:?}");
     assert!(!scoped_dbg.contains("SECRET_SCOPED_KEY_MATERIAL"));
     assert!(scoped_dbg.contains("[REDACTED]"));
+
+    let dpop = DpopKeyPair::generate().expect("generate dpop");
+    let dpop_b64 = dpop.to_pkcs8_b64();
+    let dpop_dbg = format!("{dpop:?}");
+    assert!(dpop_dbg.contains("DpopKeyPair"));
+    assert!(dpop_dbg.contains("pkcs8_len"));
+    assert!(!dpop_dbg.contains(&dpop_b64));
 }
 
 #[tokio::test]
@@ -1629,6 +1689,15 @@ fn handle_oauth_hardening_request(
                         "scope": "atproto"
                     }),
                 ),
+                "wrong_token_type" => RawHttpResponse::json(
+                    "200 OK",
+                    json!({
+                        "access_token": "at-1",
+                        "token_type": "Bearer",
+                        "sub": "did:plc:alice234",
+                        "scope": "atproto"
+                    }),
+                ),
                 "bad_scope" => RawHttpResponse::json(
                     "200 OK",
                     json!({
@@ -1698,9 +1767,10 @@ async fn regression_atproto_oauth_verifies_resource_https_token_type_scope_issue
         "non-HTTPS non-loopback token_endpoint must be rejected"
     );
 
-    // 3. Missing token_type, missing atproto scope, and sub->PDS->issuer mismatch rejected
+    // 3. Missing/wrong token_type, missing atproto scope, and sub->PDS->issuer mismatch rejected
     for (token_mode, fault) in [
         ("missing_token_type", DiscoveryFault::None),
+        ("wrong_token_type", DiscoveryFault::None),
         ("bad_scope", DiscoveryFault::None),
         ("ok", DiscoveryFault::SwapIssuerAfterPar),
     ] {
@@ -1725,7 +1795,7 @@ async fn regression_atproto_oauth_verifies_resource_https_token_type_scope_issue
             let _ = h.get(&cb_url).send().await;
         });
         assert!(
-            complete_atproto_oauth(&http, pending, Duration::from_secs(5))
+            complete_atproto_oauth(&http, pending, Duration::from_millis(500))
                 .await
                 .is_err(),
             "complete_atproto_oauth must reject ({token_mode})"
@@ -1776,6 +1846,18 @@ async fn serve_huge_blob_conn(mut sock: tokio::net::TcpStream) {
             0u8,
             32usize,
         )
+    } else if req.target.contains("cid=exact_declared") {
+        (
+            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n",
+            0xCDu8,
+            16usize,
+        )
+    } else if req.target.contains("cid=exact_streamed") {
+        (
+            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nConnection: close\r\n\r\n",
+            0xEFu8,
+            16usize,
+        )
     } else {
         (
             "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nConnection: close\r\n\r\n",
@@ -1799,7 +1881,7 @@ async fn regression_get_blob_enforces_content_length_and_streaming_size_cap() {
     let base = format!("http://{addr}");
 
     let server_task = tokio::spawn(async move {
-        for _ in 0..2 {
+        for _ in 0..4 {
             let Ok((sock, _)) = listener.accept().await else {
                 break;
             };
@@ -1828,6 +1910,16 @@ async fn regression_get_blob_enforces_content_length_and_streaming_size_cap() {
         client.get_blob("streamed_huge").await.is_err(),
         "get_blob must abort streaming response exceeding 1_048_576 bytes"
     );
+    let exact_decl = client
+        .get_blob("exact_declared")
+        .await
+        .expect("exact MAX_ICON_BYTES Content-Length must succeed");
+    assert_eq!(exact_decl.len(), MAX_ICON_BYTES);
+    let exact_stream = client
+        .get_blob("exact_streamed")
+        .await
+        .expect("exact MAX_ICON_BYTES streamed body must succeed");
+    assert_eq!(exact_stream.len(), MAX_ICON_BYTES);
 
     server_task.abort();
 }
@@ -1839,6 +1931,64 @@ struct DpopEdgeState {
     refresh_calls: usize,
 }
 
+fn handle_dpop_edge_request(req: &RawHttpRequest, st: &mut DpopEdgeState) -> RawHttpResponse {
+    if req.target.starts_with("/auth/token") {
+        st.refresh_calls += 1;
+        return RawHttpResponse::json(
+            "200 OK",
+            json!({
+                "access_token": "at-rotated",
+                "refresh_token": "rt-rotated",
+                "token_type": "DPoP",
+                "sub": "did:plc:alice234"
+            }),
+        )
+        .with_header("DPoP-Nonce", "auth-n2");
+    }
+    st.pds_calls += 1;
+    match st.scenario {
+        "multi_www_auth" if st.pds_calls == 1 => RawHttpResponse {
+            status: "401 Unauthorized",
+            content_type: "text/plain",
+            extra_headers: vec![
+                ("WWW-Authenticate".into(), "Bearer realm=\"pds\"".into()),
+                (
+                    "WWW-Authenticate".into(),
+                    "DPoP algs=\"ES256\", error=\"use_dpop_nonce\"".into(),
+                ),
+                ("DPoP-Nonce".into(), "pds-fresh-1".into()),
+            ],
+            body: Vec::new(),
+        },
+        "multi_www_auth" => RawHttpResponse::json("200 OK", json!({ "records": [] })),
+        "invalid_dpop_proof" => RawHttpResponse {
+            status: "401 Unauthorized",
+            content_type: "text/plain",
+            extra_headers: vec![(
+                "WWW-Authenticate".into(),
+                "DPoP error=\"invalid_dpop_proof\"".into(),
+            )],
+            body: Vec::new(),
+        },
+        "same_nonce" if st.pds_calls >= 3 => {
+            RawHttpResponse::json("500 Internal Server Error", json!({ "error": "loop" }))
+        }
+        "same_nonce" => RawHttpResponse::json(
+            "401 Unauthorized",
+            json!({ "error": "use_dpop_nonce" }),
+        )
+        .with_header("DPoP-Nonce", "pds-fresh-1"),
+        "refresh_then_fail" if st.pds_calls == 1 => {
+            RawHttpResponse::json("401 Unauthorized", json!({ "error": "ExpiredToken" }))
+        }
+        "refresh_then_fail" => RawHttpResponse::json(
+            "500 Internal Server Error",
+            json!({ "error": "InternalServerError" }),
+        ),
+        _ => RawHttpResponse::json("404 Not Found", json!({})),
+    }
+}
+
 #[tokio::test]
 async fn regression_dpop_multi_www_authenticate_narrow_401_same_nonce_and_dirty_flag() {
     let state = Arc::new(Mutex::new(DpopEdgeState::default()));
@@ -1846,69 +1996,7 @@ async fn regression_dpop_multi_www_authenticate_narrow_401_same_nonce_and_dirty_
 
     let (base, server_task) = spawn_mock_http_server(move |req| {
         let mut st = state_srv.lock().unwrap();
-        if req.target.starts_with("/auth/token") {
-            st.refresh_calls += 1;
-            return RawHttpResponse::json(
-                "200 OK",
-                json!({
-                    "access_token": "at-rotated",
-                    "refresh_token": "rt-rotated",
-                    "token_type": "DPoP",
-                    "sub": "did:plc:alice234"
-                }),
-            )
-            .with_header("DPoP-Nonce", "auth-n2");
-        }
-        st.pds_calls += 1;
-        match st.scenario {
-            "multi_www_auth" => {
-                if st.pds_calls == 1 {
-                    RawHttpResponse {
-                        status: "401 Unauthorized",
-                        content_type: "text/plain",
-                        extra_headers: vec![
-                            ("WWW-Authenticate".into(), "Bearer realm=\"pds\"".into()),
-                            (
-                                "WWW-Authenticate".into(),
-                                "DPoP algs=\"ES256\", error=\"use_dpop_nonce\"".into(),
-                            ),
-                            ("DPoP-Nonce".into(), "pds-fresh-1".into()),
-                        ],
-                        body: Vec::new(),
-                    }
-                } else {
-                    RawHttpResponse::json("200 OK", json!({ "records": [] }))
-                }
-            }
-            "invalid_dpop_proof" => RawHttpResponse {
-                status: "401 Unauthorized",
-                content_type: "text/plain",
-                extra_headers: vec![(
-                    "WWW-Authenticate".into(),
-                    "DPoP error=\"invalid_dpop_proof\"".into(),
-                )],
-                body: Vec::new(),
-            },
-            "same_nonce" => RawHttpResponse::json(
-                "401 Unauthorized",
-                json!({ "error": "use_dpop_nonce" }),
-            )
-            .with_header("DPoP-Nonce", "pds-fresh-1"),
-            "refresh_then_fail" => {
-                if st.pds_calls == 1 {
-                    RawHttpResponse::json(
-                        "401 Unauthorized",
-                        json!({ "error": "ExpiredToken" }),
-                    )
-                } else {
-                    RawHttpResponse::json(
-                        "500 Internal Server Error",
-                        json!({ "error": "InternalServerError" }),
-                    )
-                }
-            }
-            _ => RawHttpResponse::json("404 Not Found", json!({})),
-        }
+        handle_dpop_edge_request(&req, &mut st)
     })
     .await;
 
@@ -2000,6 +2088,702 @@ async fn regression_dpop_multi_www_authenticate_narrow_401_same_nonce_and_dirty_
         client.is_credentials_dirty(),
         "rotated credentials must mark client dirty even when follow-up XRPC fails"
     );
+
+    server_task.abort();
+}
+
+// ============================================================================
+// Mutation-hardening behavioral specifications (`oauth`, `auth`, `client`)
+// ============================================================================
+
+#[tokio::test]
+async fn bdd_loopback_callback_handles_empty_params_long_headers_and_16kib_cap() {
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(1))
+        .build()
+        .expect("http client");
+
+    // 1. Empty optional query values (`state=&iss=&error=`) are ignored cleanly.
+    let l1 = LoopbackCallbackListener::bind("/callback").expect("bind l1");
+    let u1 = l1.redirect_uri().to_owned();
+    let t1 = tokio::task::spawn_blocking(move || l1.wait_for_callback(Duration::from_millis(500)));
+    let resp1 = http
+        .get(format!("{u1}?code=valid-code&state=&iss=&error="))
+        .send()
+        .await
+        .expect("send l1");
+    assert_eq!(resp1.status().as_u16(), 200);
+    let p1 = t1.await.unwrap().expect("empty optional params ok");
+    assert_eq!(p1.code, "valid-code");
+    assert_eq!(p1.state, None);
+    assert_eq!(p1.iss, None);
+
+    // 2. Empty `code=` is treated as missing authorization code (400 + Auth error).
+    let l2 = LoopbackCallbackListener::bind("/callback").expect("bind l2");
+    let u2 = l2.redirect_uri().to_owned();
+    let t2 = tokio::task::spawn_blocking(move || l2.wait_for_callback(Duration::from_millis(500)));
+    let resp2 = http
+        .get(format!("{u2}?code="))
+        .send()
+        .await
+        .expect("send l2");
+    assert_eq!(resp2.status().as_u16(), 400);
+    assert!(matches!(t2.await.unwrap(), Err(IntegrationError::Auth(_))));
+
+    // 3. Empty `error_description=` does not append a trailing colon/blank description.
+    let l3 = LoopbackCallbackListener::bind("/callback").expect("bind l3");
+    let u3 = l3.redirect_uri().to_owned();
+    let t3 = tokio::task::spawn_blocking(move || l3.wait_for_callback(Duration::from_millis(500)));
+    let _ = http
+        .get(format!("{u3}?error=access_denied&error_description="))
+        .send()
+        .await
+        .expect("send l3");
+    let err3 = t3.await.unwrap().expect_err("error must fail").to_string();
+    assert!(err3.ends_with("(access_denied)"), "unexpected err: {err3}");
+
+    // 4. Multi-chunk callback request (> 2 KiB, < 16 KiB) succeeds intact.
+    let long_code = "c".repeat(2500);
+    let l4 = LoopbackCallbackListener::bind("/callback").expect("bind l4");
+    let u4 = l4.redirect_uri().to_owned();
+    let t4 = tokio::task::spawn_blocking(move || l4.wait_for_callback(Duration::from_millis(500)));
+    let resp4 = http
+        .get(format!("{u4}?code={long_code}"))
+        .send()
+        .await
+        .expect("send l4");
+    assert_eq!(resp4.status().as_u16(), 200);
+    let p4 = t4.await.unwrap().expect("2.5 KiB code accepted");
+    assert_eq!(p4.code, long_code);
+
+    // 5. Request head reading stops strictly at 16 KiB (parameters past byte 16,384 are not read).
+    let l5 = LoopbackCallbackListener::bind("/callback").expect("bind l5");
+    let u5 = Url::parse(l5.redirect_uri()).expect("parse u5");
+    let port5 = u5.port().expect("port5");
+    let t5 = tokio::task::spawn_blocking(move || l5.wait_for_callback(Duration::from_millis(500)));
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port5))
+        .await
+        .expect("connect l5");
+    let prefix = "GET /callback?pad=";
+    let pad_len = (16 * 1024) - prefix.len();
+    let raw_req = format!(
+        "{prefix}{}&code=past16k HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        "a".repeat(pad_len)
+    );
+    stream.write_all(raw_req.as_bytes()).await.expect("write l5");
+    let _ = stream.shutdown().await;
+    let res5 = t5.await.unwrap();
+    assert!(
+        res5.is_err(),
+        "query parameter past 16 KiB cap must not be parsed: {res5:?}"
+    );
+}
+
+#[test]
+fn bdd_secret_json_propagates_non_notfound_io_errors_and_handles_bare_filenames() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+
+    // Non-NotFound I/O error (directory path) must propagate as Err(Io), not Ok(None)/Ok(()).
+    let load_dir = load_secret_json::<TestSecretRecord>(dir.path());
+    assert!(
+        matches!(load_dir, Err(IntegrationError::Io(_))),
+        "load_secret_json on directory must fail with Io error: {load_dir:?}"
+    );
+    let del_dir = delete_secret_json(dir.path());
+    assert!(
+        matches!(del_dir, Err(IntegrationError::Io(_))),
+        "delete_secret_json on directory must fail with Io error: {del_dir:?}"
+    );
+
+    // Bare relative filename (where `path.parent()` is `Some("")`) persists cleanly in CWD.
+    struct CwdGuard(PathBuf);
+    impl Drop for CwdGuard {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.0);
+        }
+    }
+    let orig_cwd = std::env::current_dir().expect("orig cwd");
+    std::env::set_current_dir(dir.path()).expect("chdir tempdir");
+    let _guard = CwdGuard(orig_cwd);
+
+    let bare = Path::new("bare_creds.json");
+    let rec = TestSecretRecord {
+        account: "bare@example.test".into(),
+        token: "tok-bare".into(),
+        nonce: None,
+    };
+    save_secret_json(bare, &rec).expect("save bare filename");
+    let loaded = load_secret_json::<TestSecretRecord>(bare).expect("load bare");
+    assert_eq!(loaded, Some(rec));
+    delete_secret_json(bare).expect("delete bare");
+}
+
+#[test]
+fn bdd_default_atproto_client_id_respects_env_override_and_ignores_blank() {
+    struct EnvGuard(Option<String>);
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: single-test isolated env var (`FOLIO_ATPROTO_CLIENT_ID` is unused elsewhere).
+            unsafe {
+                match &self.0 {
+                    Some(v) => std::env::set_var("FOLIO_ATPROTO_CLIENT_ID", v),
+                    None => std::env::remove_var("FOLIO_ATPROTO_CLIENT_ID"),
+                }
+            }
+        }
+    }
+    let _guard = EnvGuard(std::env::var("FOLIO_ATPROTO_CLIENT_ID").ok());
+
+    // SAFETY: isolated to this test; no other test reads `FOLIO_ATPROTO_CLIENT_ID`.
+    unsafe { std::env::remove_var("FOLIO_ATPROTO_CLIENT_ID") };
+    assert_eq!(default_atproto_client_id(), DEFAULT_ATPROTO_CLIENT_ID);
+
+    // SAFETY: isolated to this test.
+    unsafe { std::env::set_var("FOLIO_ATPROTO_CLIENT_ID", "   \t  ") };
+    assert_eq!(default_atproto_client_id(), DEFAULT_ATPROTO_CLIENT_ID);
+
+    // SAFETY: isolated to this test.
+    unsafe {
+        std::env::set_var(
+            "FOLIO_ATPROTO_CLIENT_ID",
+            "  https://custom.example.test/meta.json  ",
+        );
+    }
+    assert_eq!(
+        default_atproto_client_id(),
+        "https://custom.example.test/meta.json"
+    );
+}
+
+#[tokio::test]
+async fn bdd_atproto_handle_and_did_validation_enforces_rfc_limits_before_network() {
+    let base_holder: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let base_srv = Arc::clone(&base_holder);
+    let last_handle: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let last_handle_srv = Arc::clone(&last_handle);
+    let req_count: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+    let req_count_srv = Arc::clone(&req_count);
+
+    let (base, server_task) = spawn_mock_http_server(move |req| {
+        *req_count_srv.lock().unwrap() += 1;
+        let base = base_srv.lock().unwrap().clone();
+        let parsed = Url::parse(&format!("{base}{}", req.target)).unwrap();
+        match parsed.path() {
+            "/xrpc/com.atproto.identity.resolveHandle" => {
+                let h = parsed
+                    .query_pairs()
+                    .find(|(k, _)| k == "handle")
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap_or_default();
+                *last_handle_srv.lock().unwrap() = h;
+                RawHttpResponse::json("200 OK", json!({ "did": "did:plc:valid234" }))
+            }
+            "/did:plc:valid234" => {
+                let h = last_handle_srv.lock().unwrap().clone();
+                RawHttpResponse::json(
+                    "200 OK",
+                    json!({
+                        "id": "did:plc:valid234",
+                        "alsoKnownAs": [format!("at://{h}")],
+                        "service": [{
+                            "id": "#atproto_pds",
+                            "type": "AtprotoPersonalDataServer",
+                            "serviceEndpoint": format!("{base}/pds")
+                        }]
+                    }),
+                )
+            }
+            _ => RawHttpResponse::json("404 Not Found", json!({})),
+        }
+    })
+    .await;
+    *base_holder.lock().unwrap() = base.clone();
+
+    let cfg = AtprotoClientConfig {
+        client_id: DEFAULT_ATPROTO_CLIENT_ID.into(),
+        scope: DEFAULT_ATPROTO_OAUTH_SCOPE.into(),
+        plc_directory_url: base.clone(),
+        public_api_url: base.clone(),
+    };
+    let http = reqwest::Client::new();
+
+    // Valid handles: 2-label, internal hyphens, 63-char label, 253-char total.
+    let label63 = "a".repeat(63);
+    let handle253 = format!(
+        "{}.{}.{}.{}.com",
+        "a".repeat(63),
+        "b".repeat(63),
+        "c".repeat(63),
+        "d".repeat(57)
+    );
+    assert_eq!(handle253.len(), 253);
+    for valid_handle in [
+        "a.io".to_owned(),
+        "my-blog.example-site.org".to_owned(),
+        format!("{label63}.com"),
+        handle253,
+    ] {
+        let res = resolve_handle_and_pds(&http, &valid_handle, &cfg).await;
+        assert!(res.is_ok(), "valid handle `{valid_handle}` failed: {res:?}");
+    }
+
+    // Invalid handles MUST fail before hitting the network (req_count stays 0).
+    let handle254 = format!(
+        "{}.{}.{}.{}.com",
+        "a".repeat(63),
+        "b".repeat(63),
+        "c".repeat(63),
+        "d".repeat(58)
+    );
+    assert_eq!(handle254.len(), 254);
+    let label64 = format!("{}.com", "a".repeat(64));
+    for invalid_handle in [
+        "café.example.com",
+        handle254.as_str(),
+        "localhost",
+        label64.as_str(),
+        "-abc.example.com",
+        "abc-.example.com",
+        "a_b.example.com",
+    ] {
+        *req_count.lock().unwrap() = 0;
+        let res = resolve_handle_and_pds(&http, invalid_handle, &cfg).await;
+        assert!(res.is_err(), "invalid handle `{invalid_handle}` must fail");
+        assert_eq!(
+            *req_count.lock().unwrap(),
+            0,
+            "invalid handle `{invalid_handle}` must be rejected before network call"
+        );
+    }
+
+    // Invalid DIDs MUST fail with Protocol error and zero network calls.
+    for invalid_did in ["did:plc:", "did:plc:INVALID", "did:foo:bar"] {
+        *req_count.lock().unwrap() = 0;
+        let res = resolve_handle_and_pds(&http, invalid_did, &cfg).await;
+        assert!(
+            matches!(res, Err(IntegrationError::Protocol(_))),
+            "invalid DID `{invalid_did}` must return Protocol error, got {res:?}"
+        );
+        assert_eq!(*req_count.lock().unwrap(), 0);
+    }
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn bdd_atproto_did_web_validation_and_port_parsing() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let accepted = Arc::new(Mutex::new(0usize));
+    let accepted_srv = Arc::clone(&accepted);
+    let accept_task = tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            *accepted_srv.lock().unwrap() += 1;
+            drop(sock);
+        }
+    });
+
+    let http = reqwest::Client::builder()
+        .resolve("didweb.test", SocketAddr::from(([127, 0, 0, 1], 0)))
+        .resolve("localhost", SocketAddr::from(([127, 0, 0, 1], 0)))
+        .resolve("xyzzy", SocketAddr::from(([127, 0, 0, 1], 0)))
+        .timeout(Duration::from_millis(500))
+        .build()
+        .expect("http client");
+    let cfg = AtprotoClientConfig::default();
+
+    // Valid did:web with %3A (localhost) and %3a (domain) pass validation and connect to `port`.
+    for valid_with_port in [
+        format!("did:web:localhost%3A{port}"),
+        format!("did:web:didweb.test%3a{port}"),
+    ] {
+        let before = *accepted.lock().unwrap();
+        let res = resolve_handle_and_pds(&http, &valid_with_port, &cfg).await;
+        assert!(
+            matches!(res, Err(IntegrationError::Http(_))),
+            "valid `{valid_with_port}` should pass validation and fail at TLS/HTTP: {res:?}"
+        );
+        assert!(
+            *accepted.lock().unwrap() > before,
+            "valid `{valid_with_port}` must connect to local port {port}"
+        );
+    }
+
+    // Valid did:web without port and with 5-digit port 65535 pass validation (reach network -> Http).
+    for valid_other in ["did:web:didweb.test", "did:web:localhost%3a65535"] {
+        let res = resolve_handle_and_pds(&http, valid_other, &cfg).await;
+        assert!(
+            matches!(res, Err(IntegrationError::Http(_))),
+            "valid `{valid_other}` must pass validation and return Http error: {res:?}"
+        );
+    }
+
+    // Invalid did:web inputs MUST be rejected with Protocol error without connecting.
+    let before_invalid = *accepted.lock().unwrap();
+    for invalid_did_web in [
+        "did:web:",
+        "did:web:a b.test",
+        "did:web:a\x07b.test",
+        "did:web:a:b.test",
+        "did:web:localhost",
+        "did:web:notdomain%3A443",
+        "did:web:localhost%3A",
+        "did:web:localhost%3A0",
+        "did:web:localhost%3A000080",
+        "did:web:localhost%3A+80",
+        "did:web:localhost%3A99999",
+        "did:web:bad%20host.test",
+    ] {
+        let res = resolve_handle_and_pds(&http, invalid_did_web, &cfg).await;
+        assert!(
+            matches!(res, Err(IntegrationError::Protocol(_))),
+            "invalid `{invalid_did_web}` must fail with Protocol error: {res:?}"
+        );
+    }
+    assert_eq!(*accepted.lock().unwrap(), before_invalid);
+
+    accept_task.abort();
+}
+
+#[tokio::test]
+async fn bdd_atproto_pds_service_selection_and_discovery_https_validation() {
+    let base_holder: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let base_srv = Arc::clone(&base_holder);
+    let rev_mode: Arc<Mutex<&'static str>> = Arc::new(Mutex::new("https"));
+    let rev_mode_srv = Arc::clone(&rev_mode);
+
+    let (base, server_task) = spawn_mock_http_server(move |req| {
+        let base = base_srv.lock().unwrap().clone();
+        let parsed = Url::parse(&format!("{base}{}", req.target)).unwrap();
+        match parsed.path() {
+            "/did:plc:byid2345" => RawHttpResponse::json(
+                "200 OK",
+                json!({
+                    "id": "did:plc:byid2345",
+                    "service": [
+                        { "id": "#other", "type": "OtherType", "serviceEndpoint": "https://wrong.example.test" },
+                        { "id": "#atproto_pds", "type": "CustomType", "serviceEndpoint": "https://pds-by-id.example.test/" }
+                    ]
+                }),
+            ),
+            "/did:plc:byfull23" => RawHttpResponse::json(
+                "200 OK",
+                json!({
+                    "id": "did:plc:byfull23",
+                    "service": [
+                        { "id": "#other", "type": "OtherType", "serviceEndpoint": "https://wrong.example.test" },
+                        { "id": "did:plc:byfull23#atproto_pds", "type": "CustomType", "serviceEndpoint": "https://pds-by-full.example.test" }
+                    ]
+                }),
+            ),
+            "/did:plc:bytype23" => RawHttpResponse::json(
+                "200 OK",
+                json!({
+                    "id": "did:plc:bytype23",
+                    "service": [
+                        { "id": "#other", "type": "OtherType", "serviceEndpoint": "https://wrong.example.test" },
+                        { "id": "#custom_pds", "type": "AtprotoPersonalDataServer", "serviceEndpoint": "https://pds-by-type.example.test" }
+                    ]
+                }),
+            ),
+            "/pds/.well-known/oauth-protected-resource" => RawHttpResponse::json(
+                "200 OK",
+                json!({
+                    "resource": format!("{base}/pds"),
+                    "authorization_servers": [format!("{base}/auth")]
+                }),
+            ),
+            "/auth/.well-known/oauth-authorization-server" => {
+                let (auth_ep, rev) = match *rev_mode_srv.lock().unwrap() {
+                    "https" => (
+                        "https://auth.example.test/authorize",
+                        json!("https://auth.example.test/revoke"),
+                    ),
+                    "ep_user" => ("https://user@auth.example.test/authorize", Value::Null),
+                    "ep_pass" => ("https://:pass@auth.example.test/authorize", Value::Null),
+                    "ep_frag" => ("https://auth.example.test/authorize#frag", Value::Null),
+                    _ => ("https://auth.example.test/authorize", json!("   ")),
+                };
+                RawHttpResponse::json(
+                    "200 OK",
+                    json!({
+                        "issuer": format!("{base}/auth"),
+                        "authorization_endpoint": auth_ep,
+                        "token_endpoint": format!("{base}/auth/token"),
+                        "pushed_authorization_request_endpoint": format!("{base}/auth/par"),
+                        "revocation_endpoint": rev
+                    }),
+                )
+            }
+            _ => RawHttpResponse::json("404 Not Found", json!({})),
+        }
+    })
+    .await;
+    *base_holder.lock().unwrap() = base.clone();
+
+    let cfg = AtprotoClientConfig {
+        client_id: DEFAULT_ATPROTO_CLIENT_ID.into(),
+        scope: DEFAULT_ATPROTO_OAUTH_SCOPE.into(),
+        plc_directory_url: base.clone(),
+        public_api_url: base.clone(),
+    };
+    let http = reqwest::Client::new();
+
+    // PDS service selection works independently by `#atproto_pds`, `<did>#atproto_pds`, and type.
+    let (_, _, pds1) = resolve_handle_and_pds(&http, "did:plc:byid2345", &cfg)
+        .await
+        .expect("by #atproto_pds");
+    assert_eq!(pds1, "https://pds-by-id.example.test");
+    let (_, _, pds2) = resolve_handle_and_pds(&http, "did:plc:byfull23", &cfg)
+        .await
+        .expect("by full id");
+    assert_eq!(pds2, "https://pds-by-full.example.test");
+    let (_, _, pds3) = resolve_handle_and_pds(&http, "did:plc:bytype23", &cfg)
+        .await
+        .expect("by type");
+    assert_eq!(pds3, "https://pds-by-type.example.test");
+
+    // Discovery rejects endpoints containing user, password, or fragment individually.
+    for bad_mode in ["ep_user", "ep_pass", "ep_frag"] {
+        *rev_mode.lock().unwrap() = bad_mode;
+        let res = discover_atproto_oauth_servers(&http, &format!("{base}/pds")).await;
+        assert!(
+            matches!(res, Err(IntegrationError::Protocol(_))),
+            "authorization_endpoint mode `{bad_mode}` must be rejected, got {res:?}"
+        );
+    }
+
+    // Discovery accepts HTTPS endpoints + revocation_endpoint, and treats blank revocation as None.
+    *rev_mode.lock().unwrap() = "https";
+    let disc_https = discover_atproto_oauth_servers(&http, &format!("{base}/pds"))
+        .await
+        .expect("discover https endpoints");
+    assert_eq!(
+        disc_https.authorization_endpoint,
+        "https://auth.example.test/authorize"
+    );
+    assert_eq!(
+        disc_https.revocation_endpoint.as_deref(),
+        Some("https://auth.example.test/revoke")
+    );
+
+    *rev_mode.lock().unwrap() = "blank";
+    let disc_blank = discover_atproto_oauth_servers(&http, &format!("{base}/pds"))
+        .await
+        .expect("discover blank revocation");
+    assert_eq!(disc_blank.revocation_endpoint, None);
+
+    server_task.abort();
+}
+
+#[derive(Default)]
+struct ClientEdgeState {
+    scenario: &'static str,
+    pds_calls: usize,
+    refresh_calls: usize,
+    seen_cursors: Vec<Option<String>>,
+    seen_custom_header: bool,
+}
+
+fn handle_client_edge_request(req: &RawHttpRequest, st: &mut ClientEdgeState) -> RawHttpResponse {
+    if req.target == "/probe" {
+        st.seen_custom_header = req
+            .headers
+            .get("x-folio-probe")
+            .is_some_and(|v| v == "ok");
+        return RawHttpResponse::json("200 OK", json!({ "ok": true }));
+    }
+    if req.target.starts_with("/auth/token") {
+        st.refresh_calls += 1;
+        return match st.scenario {
+            "refresh_fail_same_nonce" => {
+                RawHttpResponse::json("400 Bad Request", json!({ "error": "invalid_grant" }))
+            }
+            "refresh_fail_new_nonce" => {
+                RawHttpResponse::json("400 Bad Request", json!({ "error": "invalid_grant" }))
+                    .with_header("DPoP-Nonce", "auth-rotated-on-fail")
+            }
+            _ => RawHttpResponse::json(
+                "200 OK",
+                json!({
+                    "access_token": format!("at-rot-{}", st.refresh_calls),
+                    "refresh_token": format!("rt-rot-{}", st.refresh_calls),
+                    "token_type": "DPoP",
+                    "sub": "did:plc:alice234"
+                }),
+            ),
+        };
+    }
+    st.pds_calls += 1;
+    let parsed = Url::parse(&format!("http://127.0.0.1{}", req.target)).unwrap();
+    let cur = parsed
+        .query_pairs()
+        .find(|(k, _)| k == "cursor")
+        .map(|(_, v)| v.into_owned());
+    st.seen_cursors.push(cur);
+
+    match st.scenario {
+        "cursor_ok" => RawHttpResponse::json("200 OK", json!({ "records": [] })),
+        "unquoted_nonce_ok" if st.pds_calls == 1 => RawHttpResponse {
+            status: "401 Unauthorized",
+            content_type: "text/plain",
+            extra_headers: vec![
+                (
+                    "WWW-Authenticate".into(),
+                    "DPoP realm=\"pds\", error=use_dpop_nonce_v2, error=use_dpop_nonce".into(),
+                ),
+                ("DPoP-Nonce".into(), "pds-unq-1".into()),
+            ],
+            body: Vec::new(),
+        },
+        "unquoted_nonce_ok" => RawHttpResponse::json("200 OK", json!({ "records": [] })),
+        "unquoted_prefix_only" => RawHttpResponse {
+            status: "401 Unauthorized",
+            content_type: "text/plain",
+            extra_headers: vec![
+                ("WWW-Authenticate".into(), "DPoP error=use_dpop_nonce_v2".into()),
+                ("DPoP-Nonce".into(), "pds-unq-2".into()),
+            ],
+            body: Vec::new(),
+        },
+        "rotating_nonce" if st.pds_calls <= 3 => {
+            RawHttpResponse::json("401 Unauthorized", json!({ "error": "use_dpop_nonce" }))
+                .with_header("DPoP-Nonce", &format!("pds-rot-{}", st.pds_calls))
+        }
+        "rotating_nonce" => RawHttpResponse::json("500 Internal Server Error", json!({})),
+        "expired_400_json" if st.pds_calls == 1 => {
+            RawHttpResponse::json("400 Bad Request", json!({ "error": "ExpiredToken" }))
+        }
+        "expired_400_json" => RawHttpResponse::json("200 OK", json!({ "records": [] })),
+        "expired_401_header" if st.pds_calls == 1 => RawHttpResponse {
+            status: "401 Unauthorized",
+            content_type: "text/plain",
+            extra_headers: vec![("WWW-Authenticate".into(), "DPoP error=\"invalid_token\"".into())],
+            body: Vec::new(),
+        },
+        "expired_401_header" => RawHttpResponse::json("200 OK", json!({ "records": [] })),
+        "refresh_fail_same_nonce" | "refresh_fail_new_nonce" => {
+            RawHttpResponse::json("401 Unauthorized", json!({ "error": "ExpiredToken" }))
+        }
+        "status_403" => RawHttpResponse::json("403 Forbidden", json!({ "error": "Forbidden" })),
+        "status_500" => RawHttpResponse::json("500 Internal Server Error", json!({})),
+        _ => RawHttpResponse::json("404 Not Found", json!({})),
+    }
+}
+
+#[tokio::test]
+async fn bdd_atproto_client_cursor_http_accessor_unquoted_dpop_expiry_and_status_errors() {
+    let state = Arc::new(Mutex::new(ClientEdgeState::default()));
+    let state_srv = Arc::clone(&state);
+    let (base, server_task) = spawn_mock_http_server(move |req| {
+        let mut st = state_srv.lock().unwrap();
+        handle_client_edge_request(&req, &mut st)
+    })
+    .await;
+
+    let mut default_headers = reqwest::header::HeaderMap::new();
+    default_headers.insert(
+        "x-folio-probe",
+        reqwest::header::HeaderValue::from_static("ok"),
+    );
+    let http = reqwest::Client::builder()
+        .default_headers(default_headers)
+        .build()
+        .expect("http");
+    let dpop_b64 = DpopKeyPair::generate().unwrap().to_pkcs8_b64();
+    let mut session = AtprotoAccountSession {
+        did: "did:plc:alice234".into(),
+        handle: "alice.example.test".into(),
+        pds_url: base.clone(),
+        credentials: AtprotoCredentials::OAuth(OAuthSessionCredentials {
+            client_id: DEFAULT_ATPROTO_CLIENT_ID.into(),
+            issuer: format!("{base}/auth"),
+            token_endpoint: format!("{base}/auth/token"),
+            revocation_endpoint: None,
+            access_token: "at-1".into(),
+            refresh_token: Some("rt-1".into()),
+            dpop_pkcs8_b64: dpop_b64,
+            auth_dpop_nonce: None,
+            pds_dpop_nonce: None,
+        }),
+        publications: Vec::new(),
+    };
+    let mut client = AtprotoClient::new(&http, &mut session);
+
+    // 1. `http()` returns the caller's configured client, and `list_records` forwards non-empty cursor.
+    let probe = client.http().get(format!("{base}/probe")).send().await.expect("probe");
+    assert_eq!(probe.status().as_u16(), 200);
+    assert!(state.lock().unwrap().seen_custom_header);
+
+    state.lock().unwrap().scenario = "cursor_ok";
+    client.list_records("site.standard.publication", 10, Some("cur-2")).await.expect("cur-2");
+    client.list_records("site.standard.publication", 10, Some("")).await.expect("empty cur");
+    assert_eq!(
+        state.lock().unwrap().seen_cursors,
+        vec![Some("cur-2".to_owned()), None]
+    );
+
+    // 2. Unquoted WWW-Authenticate skips prefix collision and matches exact `error=use_dpop_nonce`.
+    {
+        let mut st = state.lock().unwrap();
+        st.scenario = "unquoted_nonce_ok";
+        st.pds_calls = 0;
+    }
+    client.list_records("site.standard.publication", 10, None).await.expect("unquoted retry");
+    assert_eq!(state.lock().unwrap().pds_calls, 2);
+
+    {
+        let mut st = state.lock().unwrap();
+        st.scenario = "unquoted_prefix_only";
+        st.pds_calls = 0;
+    }
+    let err_unq = client.list_records("site.standard.publication", 10, None).await.expect_err("no match");
+    assert!(matches!(err_unq, IntegrationError::Auth(_)));
+    assert_eq!(state.lock().unwrap().pds_calls, 1);
+
+    // 3. Rotating DPoP nonces on consecutive 401s retry at most once (2 total calls).
+    {
+        let mut st = state.lock().unwrap();
+        st.scenario = "rotating_nonce";
+        st.pds_calls = 0;
+    }
+    let err_rot = client.list_records("site.standard.publication", 10, None).await.expect_err("cap retries");
+    assert!(matches!(err_rot, IntegrationError::Auth(_)));
+    assert_eq!(state.lock().unwrap().pds_calls, 2);
+
+    // 4. Token expiry via 400 JSON ExpiredToken and 401 WWW-Authenticate invalid_token both refresh.
+    for sc in ["expired_400_json", "expired_401_header"] {
+        {
+            let mut st = state.lock().unwrap();
+            st.scenario = sc;
+            st.pds_calls = 0;
+        }
+        client.list_records("site.standard.publication", 10, None).await.expect(sc);
+        assert_eq!(state.lock().unwrap().pds_calls, 2, "scenario {sc} must refresh and retry");
+    }
+
+    // 5. Failed refresh leaves dirty=false when auth_dpop_nonce is unchanged, dirty=true when rotated.
+    let _ = client.take_credentials_dirty();
+    state.lock().unwrap().scenario = "refresh_fail_same_nonce";
+    assert!(client.list_records("site.standard.publication", 10, None).await.is_err());
+    assert!(!client.is_credentials_dirty());
+
+    state.lock().unwrap().scenario = "refresh_fail_new_nonce";
+    assert!(client.list_records("site.standard.publication", 10, None).await.is_err());
+    assert!(client.is_credentials_dirty());
+    let _ = client.take_credentials_dirty();
+
+    // 6. Status error mapping: 403 -> Auth, 500 -> Http.
+    state.lock().unwrap().scenario = "status_403";
+    assert!(matches!(
+        client.list_records("site.standard.publication", 10, None).await,
+        Err(IntegrationError::Auth(_))
+    ));
+    state.lock().unwrap().scenario = "status_500";
+    assert!(matches!(
+        client.list_records("site.standard.publication", 10, None).await,
+        Err(IntegrationError::Http(_))
+    ));
 
     server_task.abort();
 }

@@ -10,14 +10,14 @@ use folio_integrations::IntegrationError;
 use folio_integrations::atproto::drivers::{
     GreenGaleDocumentBuildArgs, StandardContentTarget, StandardDocumentBuildArgs,
 };
-use folio_integrations::atproto::types::{BlobLink, ListedRecord};
+use folio_integrations::atproto::types::{BlobLink, ListedRecord, MAX_ICON_BYTES};
 use folio_integrations::atproto::{
-    AtprotoRpc, BlobRef, CommonBlock, CommonPublishDoc, FacetKind, ImageSource, PathPattern,
-    PublishRequest, PublicationFormat, RecordListPage, RecordWriteReceipt, ScannedPublication,
-    UploadedBlobInfo, UploadedBlobMap, build_greengale_document_record,
-    build_standard_document_record, encode_content_for_format, extract_common_publish_doc,
-    generate_tid, infer_path_pattern, infer_publication_format, publish_to_publications,
-    scan_publications,
+    AtprotoRpc, BlobRef, CommonBlock, CommonFacet, CommonListItem, CommonPublishDoc, FacetKind,
+    FacetedText, ImageSource, PathPattern, PublishRequest, PublicationFormat, RecordListPage,
+    RecordWriteReceipt, ScannedPublication, UploadedBlobInfo, UploadedBlobMap,
+    build_greengale_document_record, build_standard_document_record, encode_content_for_format,
+    extract_common_publish_doc, generate_tid, infer_path_pattern, infer_publication_format,
+    publish_to_publications, scan_publications,
 };
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -2034,4 +2034,553 @@ async fn regression_scanner_greengale_url_case_rfc3339_and_prefixed_rkey() {
         PublicationFormat::Offprint,
         "scheme/host URL comparison must be case-insensitive"
     );
+}
+
+#[tokio::test]
+async fn bdd_scanner_path_votes_pagination_guards_greengale_and_icon_sizing() {
+    // 1. Majority vote and tie fallback in infer_path_pattern + TID vs 13-letter English word
+    let slug_doc_a = make_record(
+        "at://did:plc:alice/site.standard.document/3doc000000001",
+        json!({ "path": "/documentation" }),
+    );
+    let slug_doc_b = make_record(
+        "at://did:plc:alice/site.standard.document/3doc000000002",
+        json!({ "path": "/another-essay" }),
+    );
+    let prefixed_doc = make_record(
+        "at://did:plc:alice/site.standard.document/3doc000000003",
+        json!({ "path": "/posts/third" }),
+    );
+    assert_eq!(
+        infer_path_pattern(&[&slug_doc_a, &slug_doc_b, &prefixed_doc], PublicationFormat::Leaflet),
+        PathPattern::RootSlug,
+        "2-to-1 majority must win over default Leaflet RkeyOnly"
+    );
+    assert_eq!(
+        infer_path_pattern(&[&slug_doc_a, &prefixed_doc], PublicationFormat::Leaflet),
+        PathPattern::RkeyOnly,
+        "1-to-1 tie must fall back to default format pattern"
+    );
+    let tid_path_empty_uri = make_record("", json!({ "path": "/3mbfqhezge25u" }));
+    assert_eq!(
+        infer_path_pattern(&[&tid_path_empty_uri], PublicationFormat::Offprint),
+        PathPattern::RkeyOnly,
+        "13-char TID segment must be detected as RkeyOnly even without matching URI rkey"
+    );
+    let word_13_chars = make_record("", json!({ "path": "/documentation" }));
+    assert_eq!(
+        infer_path_pattern(&[&word_13_chars], PublicationFormat::Leaflet),
+        PathPattern::RootSlug,
+        "13-letter English slug must not be misclassified as a TID"
+    );
+    let short_12_chars = make_record("", json!({ "path": "/3mbfqhezge25" }));
+    assert_eq!(
+        infer_path_pattern(&[&short_12_chars], PublicationFormat::Leaflet),
+        PathPattern::RootSlug
+    );
+
+    // 2. Pagination loop guards (empty cursor, empty page with cursor, repeated cursor)
+    let mut loop_rpc = MockAtprotoRpc::new("did:plc:alice");
+    let p_a = make_record(
+        "at://did:plc:alice/site.standard.publication/3p1",
+        json!({ "name": "Alpha", "url": "https://a.example.com" }),
+    );
+    let p_b = make_record(
+        "at://did:plc:alice/site.standard.publication/3p2",
+        json!({ "name": "Beta", "url": "https://b.example.com" }),
+    );
+    loop_rpc.add_page("site.standard.publication", None, vec![p_a], Some("cur-1"));
+    loop_rpc.add_page(
+        "site.standard.publication",
+        Some("cur-1"),
+        vec![p_b],
+        Some("cur-1"),
+    );
+    loop_rpc.add_page("site.standard.document", None, vec![], Some("nonempty-on-empty"));
+    loop_rpc.add_page("app.greengale.publication", None, vec![], Some(""));
+    let looped = scan_publications(&mut loop_rpc).await.expect("scan terminates");
+    assert_eq!(looped.len(), 2);
+
+    // 3. GreenGale preference false/null vs rkey match, name fallbacks, and icon sizing bounds
+    let tmp = tempfile::tempdir().expect("tempdir");
+    write_test_png(&tmp.path().join("wide.png"), 128, 32);
+    write_test_png(&tmp.path().join("tall.png"), 32, 128);
+    write_test_png(&tmp.path().join("small.png"), 32, 16);
+    let wide_png = std::fs::read(tmp.path().join("wide.png")).expect("wide png");
+    let tall_png = std::fs::read(tmp.path().join("tall.png")).expect("tall png");
+    let small_png = std::fs::read(tmp.path().join("small.png")).expect("small png");
+
+    let mut rpc = MockAtprotoRpc::new("did:plc:alice");
+    let pub_gg_false = make_record(
+        "at://did:plc:alice/site.standard.publication/3ggfalse00001",
+        json!({
+            "name": "   ",
+            "url": "https://host-fallback.example.org/blog",
+            "preferences": { "greengale": false },
+            "icon": { "ref": { "$link": "bafywide" }, "size": MAX_ICON_BYTES }
+        }),
+    );
+    let pub_gg_null = make_record(
+        "at://did:plc:alice/site.standard.publication/3ggnull000001",
+        json!({
+            "url": "not-a-valid-url",
+            "preferences": { "greengale": null },
+            "icon": { "ref": { "$link": "bafytall" }, "size": 512 }
+        }),
+    );
+    let pub_gg_rkey = make_record(
+        "at://did:plc:alice/site.standard.publication/3sharedrkey01",
+        json!({
+            "name": "Rkey GreenGale",
+            "url": "https://custom-rkey.example.org",
+            "icon": { "ref": { "$link": "bafysmall" }, "size": 256 }
+        }),
+    );
+    let pub_untitled = make_record(
+        "",
+        json!({
+            "url": "not-a-valid-url",
+            "icon": { "ref": { "$link": "bafyempty" }, "size": 10 }
+        }),
+    );
+    let gg_by_rkey = make_record(
+        "at://did:plc:alice/app.greengale.publication/3sharedrkey01",
+        json!({ "$type": "app.greengale.publication", "url": "https://different.example.org" }),
+    );
+    let gg_empty_rkey = make_record(
+        "",
+        json!({ "$type": "app.greengale.publication" }),
+    );
+    rpc.add_page(
+        "site.standard.publication",
+        None,
+        vec![pub_gg_false, pub_gg_null, pub_gg_rkey, pub_untitled],
+        None,
+    );
+    rpc.add_page(
+        "app.greengale.publication",
+        None,
+        vec![gg_by_rkey, gg_empty_rkey],
+        None,
+    );
+    rpc.blobs.insert("bafywide".to_owned(), Ok(wide_png));
+    rpc.blobs.insert("bafytall".to_owned(), Ok(tall_png));
+    rpc.blobs.insert("bafysmall".to_owned(), Ok(small_png));
+    rpc.blobs.insert("bafyempty".to_owned(), Ok(Vec::new()));
+
+    let pubs = scan_publications(&mut rpc).await.expect("scan succeeds");
+    let by_name: BTreeMap<&str, &ScannedPublication> =
+        pubs.iter().map(|p| (p.name.as_str(), p)).collect();
+
+    // Name fallbacks: host -> rkey -> "Untitled Publication"
+    let host_pub = by_name["host-fallback.example.org"];
+    assert_eq!(host_pub.detected_format, PublicationFormat::Markpub);
+    let wide_icon = image::load_from_memory(
+        host_pub.icon_bytes.as_deref().expect("exact MAX_ICON_BYTES must be accepted"),
+    )
+    .expect("wide decoded");
+    assert_eq!((wide_icon.width(), wide_icon.height()), (64, 16));
+
+    let rkey_name_pub = by_name["3ggnull000001"];
+    assert_eq!(rkey_name_pub.detected_format, PublicationFormat::Markpub);
+    let tall_icon = image::load_from_memory(
+        rkey_name_pub.icon_bytes.as_deref().expect("tall icon"),
+    )
+    .expect("tall decoded");
+    assert_eq!((tall_icon.width(), tall_icon.height()), (16, 64));
+
+    let gg_rkey_pub = by_name["Rkey GreenGale"];
+    assert_eq!(gg_rkey_pub.detected_format, PublicationFormat::GreenGale);
+    let small_icon = image::load_from_memory(
+        gg_rkey_pub.icon_bytes.as_deref().expect("small icon"),
+    )
+    .expect("small decoded");
+    assert_eq!((small_icon.width(), small_icon.height()), (32, 16));
+
+    let untitled_pub = by_name["Untitled Publication"];
+    assert_eq!(untitled_pub.detected_format, PublicationFormat::Markpub);
+    assert_eq!(untitled_pub.icon_bytes, None);
+}
+
+#[test]
+fn bdd_drivers_facets_headings_code_lists_blockquotes_alt_and_markdown_rewriting() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let img_a = tmp.path().join("with-alt.png");
+    let img_b = tmp.path().join("no-alt.png");
+    write_test_png(&img_a, 100, 50);
+    write_test_png(&img_b, 80, 40);
+
+    let mut blobs = UploadedBlobMap::new();
+    blobs.insert(
+        img_a.clone(),
+        sample_blob("bafywithalt", "image/png", 1024, 100, 50),
+    );
+    blobs.insert(
+        img_b.clone(),
+        sample_blob("bafynoalt", "image/png", 1024, 80, 40),
+    );
+
+    let doc = CommonPublishDoc {
+        title: "Driver Edge Coverage".to_owned(),
+        description: None,
+        tags: Vec::new(),
+        slug: "driver-edge-coverage".to_owned(),
+        markdown: "Escaped \\![e](with-alt.png) and `![c](with-alt.png)`\n![Has alt](with-alt.png)\n![ ](no-alt.png)".to_owned(),
+        text_content: "Driver Edge Coverage".to_owned(),
+        doc_dir: Some(tmp.path().to_path_buf()),
+        blocks: vec![
+            CommonBlock::Heading {
+                level: 2,
+                text: FacetedText {
+                    plaintext: "Plain heading".to_owned(),
+                    facets: vec![CommonFacet {
+                        byte_start: 3,
+                        byte_end: 3,
+                        kind: FacetKind::Bold,
+                    }],
+                },
+            },
+            CommonBlock::Heading {
+                level: 2,
+                text: FacetedText {
+                    plaintext: "Styled heading".to_owned(),
+                    facets: vec![CommonFacet {
+                        byte_start: 0,
+                        byte_end: 6,
+                        kind: FacetKind::Bold,
+                    }],
+                },
+            },
+            CommonBlock::CodeBlock {
+                language: Some("   ".to_owned()),
+                code: "plain code".to_owned(),
+            },
+            CommonBlock::BulletList {
+                items: vec![CommonListItem {
+                    text: FacetedText {
+                        plaintext: "Bullet text".to_owned(),
+                        facets: Vec::new(),
+                    },
+                    checked: None,
+                }],
+            },
+            CommonBlock::TaskList {
+                items: vec![CommonListItem {
+                    text: FacetedText {
+                        plaintext: "Task item".to_owned(),
+                        facets: Vec::new(),
+                    },
+                    checked: Some(true),
+                }],
+            },
+            CommonBlock::Blockquote {
+                paragraphs: vec![
+                    FacetedText {
+                        plaintext: "First quote".to_owned(),
+                        facets: Vec::new(),
+                    },
+                    FacetedText {
+                        plaintext: "Second bold quote".to_owned(),
+                        facets: vec![CommonFacet {
+                            byte_start: 7,
+                            byte_end: 11,
+                            kind: FacetKind::Bold,
+                        }],
+                    },
+                ],
+            },
+            CommonBlock::Image {
+                source: ImageSource::LocalFile(img_a.clone()),
+                alt: "Alt description".to_owned(),
+            },
+            CommonBlock::Image {
+                source: ImageSource::LocalFile(img_b.clone()),
+                alt: "   ".to_owned(),
+            },
+        ],
+        local_images: vec![img_a, img_b],
+    };
+
+    // Leaflet: heading facet presence/absence, zero-length facet dropped, blank code language omitted,
+    // non-empty list items, and multi-paragraph blockquote join with shifted facet offsets.
+    let leaflet = encode_content_for_format(
+        PublicationFormat::Leaflet,
+        &doc,
+        &blobs,
+        "https://pds.example.test",
+        "did:plc:alice",
+    );
+    let l_blocks = leaflet["pages"][0]["blocks"].as_array().expect("leaflet blocks");
+    assert!(l_blocks[0]["block"].get("facets").is_none());
+    assert_eq!(l_blocks[1]["block"]["facets"].as_array().expect("heading facets").len(), 1);
+    assert!(l_blocks[2]["block"].get("language").is_none());
+    let l_list_children = l_blocks[3]["block"]["children"].as_array().expect("leaflet list items");
+    assert_eq!(l_list_children.len(), 1);
+    assert_eq!(l_list_children[0]["content"]["plaintext"], "Bullet text");
+    let l_quote = &l_blocks[5]["block"];
+    let l_quote_text = l_quote["plaintext"].as_str().expect("quote text");
+    assert_eq!(l_quote_text, "First quote\n\nSecond bold quote");
+    let q_facet = &l_quote["facets"][0]["index"];
+    let start = q_facet["byteStart"].as_u64().expect("start") as usize;
+    let end = q_facet["byteEnd"].as_u64().expect("end") as usize;
+    assert_eq!(&l_quote_text[start..end], "bold");
+
+    // Offprint: list items + task checked + multi-paragraph blockquote
+    let offprint = encode_content_for_format(
+        PublicationFormat::Offprint,
+        &doc,
+        &blobs,
+        "https://pds.example.test",
+        "did:plc:alice",
+    );
+    let o_items = offprint["items"].as_array().expect("offprint items");
+    assert_eq!(o_items[3]["children"][0]["content"]["plaintext"], "Bullet text");
+    assert_eq!(o_items[4]["children"][0]["checked"], true);
+    assert_eq!(o_items[5]["content"][1]["plaintext"], "Second bold quote");
+
+    // Pckt: non-empty alt included, blank alt omitted, list items non-empty, blockquote shifted
+    assert_pckt_greengale_and_markpub_edge_cases(&doc, &blobs);
+}
+
+fn assert_pckt_greengale_and_markpub_edge_cases(doc: &CommonPublishDoc, blobs: &UploadedBlobMap) {
+    let pckt = encode_content_for_format(
+        PublicationFormat::Pckt,
+        doc,
+        blobs,
+        "https://pds.example.test",
+        "did:plc:alice",
+    );
+    let p_items = pckt["items"].as_array().expect("pckt items");
+    assert_eq!(p_items[3]["content"][0]["content"][0]["plaintext"], "Bullet text");
+    assert_eq!(p_items[6]["attrs"]["alt"], "Alt description");
+    assert!(p_items[7]["attrs"].get("alt").is_none());
+
+    // GreenGale: blobs include non-empty alt and omit blank alt; Markdown rewriting skips escapes & code
+    let gg = build_greengale_document_record(
+        doc,
+        blobs,
+        &GreenGaleDocumentBuildArgs {
+            publication_url: "https://garden.example.com",
+            path: "/alice/3tid",
+            published_at: "2026-12-13T00:00:00Z",
+            pds_url: "https://pds.example.test",
+            did: "did:plc:alice",
+        },
+    );
+    let gg_blobs = gg["blobs"].as_array().expect("gg blobs");
+    assert_eq!(gg_blobs[0]["alt"], "Alt description");
+    assert!(gg_blobs[1].get("alt").is_none());
+    let gg_md = gg["content"].as_str().expect("gg markdown");
+    assert!(gg_md.contains("Escaped \\![e](with-alt.png)"));
+    assert!(gg_md.contains("`![c](with-alt.png)`"));
+    assert!(gg_md.contains("\n![Has alt](https://pds.example.test/xrpc/com.atproto.sync.getBlob?did=did:plc:alice&cid=bafywithalt)"));
+    assert!(gg_md.contains("\n![ ](https://pds.example.test/xrpc/com.atproto.sync.getBlob?did=did:plc:alice&cid=bafynoalt)"));
+
+    // Markpub with empty pds_url or did leaves markdown unchanged
+    let mp_no_pds = encode_content_for_format(
+        PublicationFormat::Markpub,
+        doc,
+        blobs,
+        "",
+        "did:plc:alice",
+    );
+    assert_eq!(mp_no_pds["text"]["markdown"], doc.markdown);
+    let mp_no_did = encode_content_for_format(
+        PublicationFormat::Markpub,
+        doc,
+        blobs,
+        "https://pds.example.test",
+        "   ",
+    );
+    assert_eq!(mp_no_did["text"]["markdown"], doc.markdown);
+}
+
+#[tokio::test]
+async fn bdd_publisher_image_limits_and_all_format_validators() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Empty publications list must upload ZERO blobs even when doc has local images
+    let img_ok = tmp.path().join("ok.png");
+    write_test_png(&img_ok, 16, 16);
+    let buf_ok = DocumentBuffer::from_markdown("![Ok](ok.png)");
+    let doc_ok = extract_common_publish_doc(&buf_ok.snapshot(), Some(tmp.path()), "Empty Pubs");
+    let mut rpc_empty = MockAtprotoRpc::new("did:plc:alice");
+    let empty_results = publish_to_publications(
+        &mut rpc_empty,
+        &PublishRequest {
+            doc: doc_ok,
+            publications: Vec::new(),
+            existing_links: BTreeMap::new(),
+            now_iso8601: "2026-12-13T00:00:00Z".to_owned(),
+        },
+    )
+    .await;
+    assert!(empty_results.is_empty());
+    assert!(rpc_empty.upload_blob_calls.is_empty());
+
+    // 2. Exact 1,000,000-byte valid BMP succeeds while 1,000,001-byte BMP fails
+    let mut exact_bmp = vec![0u8; 1_000_000];
+    exact_bmp[0..2].copy_from_slice(b"BM");
+    exact_bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+    exact_bmp[18..22].copy_from_slice(&31i32.to_le_bytes());
+    exact_bmp[22..26].copy_from_slice(&(-43i32).to_le_bytes());
+    std::fs::write(tmp.path().join("exact_limit.bmp"), &exact_bmp).expect("exact bmp");
+
+    let mut over_bmp = exact_bmp.clone();
+    over_bmp.push(0);
+    std::fs::write(tmp.path().join("over_limit.bmp"), &over_bmp).expect("over bmp");
+
+    // 3. Valid formats with distinct dimensions: GIF87a (17x23), BMP OS/2 DIB12 (19x29),
+    //    TIFF BE (1x1), AVIF avis (1x1), SVG with xml/comment/doctype + width/height (120x80),
+    //    SVG with viewBox (240x160), and self-closing SVG (16x16).
+    let mut gif87 = b"GIF87a".to_vec();
+    gif87.extend_from_slice(&17u16.to_le_bytes());
+    gif87.extend_from_slice(&23u16.to_le_bytes());
+    gif87.extend_from_slice(&[0u8; 6]);
+    std::fs::write(tmp.path().join("g87.gif"), &gif87).expect("gif87");
+
+    let mut bmp12 = vec![0u8; 26];
+    bmp12[0..2].copy_from_slice(b"BM");
+    bmp12[14..18].copy_from_slice(&12u32.to_le_bytes());
+    bmp12[18..20].copy_from_slice(&19u16.to_le_bytes());
+    bmp12[20..22].copy_from_slice(&29u16.to_le_bytes());
+    std::fs::write(tmp.path().join("os2.bmp"), &bmp12).expect("bmp12");
+
+    let tiff_be = [b'M', b'M', 0x00, 0x2a, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00];
+    std::fs::write(tmp.path().join("be.tiff"), tiff_be).expect("tiff be");
+
+    let avis: &[u8] = b"\x00\x00\x00\x14ftypavis\x00\x00\x00\x00avis";
+    std::fs::write(tmp.path().join("seq.avif"), avis).expect("avis");
+
+    let svg_prolog = "<?xml version=\"1.0\"?><!-- note --><!DOCTYPE svg><svg width=\"120\" height=\"80\"></svg>";
+    std::fs::write(tmp.path().join("prolog.svg"), svg_prolog).expect("svg prolog");
+
+    let svg_vb = "<svg viewBox=\"0 0 240 160\"></svg>";
+    std::fs::write(tmp.path().join("vb.svg"), svg_vb).expect("svg vb");
+
+    let svg_self = "<svg width=\"16\" height=\"16\"/>";
+    std::fs::write(tmp.path().join("self.svg"), svg_self).expect("svg self");
+
+    let valid_md = "![L](exact_limit.bmp)\n\n![G](g87.gif)\n\n![B](os2.bmp)\n\n![T](be.tiff)\n\n![A](seq.avif)\n\n![S1](prolog.svg)\n\n![S2](vb.svg)\n\n![S3](self.svg)";
+    let buf_valid = DocumentBuffer::from_markdown(valid_md);
+    let doc_valid = extract_common_publish_doc(&buf_valid.snapshot(), Some(tmp.path()), "Valid All");
+    let leaflet_pub = make_pub(
+        "p-dims",
+        "Dims Pub",
+        "https://dims.leaflet.pub",
+        PublicationFormat::Leaflet,
+        PathPattern::RkeyOnly,
+    );
+    let mut rpc_valid = MockAtprotoRpc::new("did:plc:alice");
+    let valid_res = publish_to_publications(
+        &mut rpc_valid,
+        &PublishRequest {
+            doc: doc_valid,
+            publications: vec![leaflet_pub.clone()],
+            existing_links: BTreeMap::new(),
+            now_iso8601: "2026-12-13T00:00:00Z".to_owned(),
+        },
+    )
+    .await;
+    assert!(valid_res[0].outcome.is_ok(), "unexpected error: {:?}", valid_res[0].outcome);
+    let blocks = rpc_valid.writes[0].record["content"]["pages"][0]["blocks"]
+        .as_array()
+        .expect("blocks");
+    let ratios: Vec<(u64, u64)> = blocks
+        .iter()
+        .map(|b| {
+            let ar = &b["block"]["aspectRatio"];
+            (ar["width"].as_u64().unwrap(), ar["height"].as_u64().unwrap())
+        })
+        .collect();
+    assert_eq!(
+        ratios,
+        vec![
+            (31, 43),
+            (17, 23),
+            (19, 29),
+            (1, 1),
+            (1, 1),
+            (120, 80),
+            (240, 160),
+            (16, 16),
+        ]
+    );
+
+    // 4. Reject invalid/boundary image files across every validator
+    assert_invalid_image_validators_reject(tmp.path(), &leaflet_pub, over_bmp).await;
+}
+
+async fn assert_invalid_image_validators_reject(
+    dir: &Path,
+    leaflet_pub: &ScannedPublication,
+    over_bmp: Vec<u8>,
+) {
+    let invalid_cases: Vec<(&str, Vec<u8>)> = vec![
+        ("over_limit.bmp", over_bmp),
+        ("gif_short.gif", b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec()),
+        ("gif_zero_w.gif", b"GIF89a\x00\x00\x05\x00\x00\x00\x00\x00".to_vec()),
+        ("gif_zero_h.gif", b"GIF89a\x05\x00\x00\x00\x00\x00\x00\x00".to_vec()),
+        ("bmp_short.bmp", vec![b'B', b'M', 0, 0, 0, 0, 0, 0, 0, 0]),
+        ("bmp_bad_dib.bmp", {
+            let mut b = vec![0u8; 26];
+            b[0..2].copy_from_slice(b"BM");
+            b[14..18].copy_from_slice(&20u32.to_le_bytes());
+            b
+        }),
+        ("bmp12_zero_w.bmp", {
+            let mut b = vec![0u8; 26];
+            b[0..2].copy_from_slice(b"BM");
+            b[14..18].copy_from_slice(&12u32.to_le_bytes());
+            b[20..22].copy_from_slice(&10u16.to_le_bytes());
+            b
+        }),
+        ("bmp12_zero_h.bmp", {
+            let mut b = vec![0u8; 26];
+            b[0..2].copy_from_slice(b"BM");
+            b[14..18].copy_from_slice(&12u32.to_le_bytes());
+            b[18..20].copy_from_slice(&10u16.to_le_bytes());
+            b
+        }),
+        ("bmp40_zero_h.bmp", {
+            let mut b = vec![0u8; 26];
+            b[0..2].copy_from_slice(b"BM");
+            b[14..18].copy_from_slice(&40u32.to_le_bytes());
+            b[18..22].copy_from_slice(&10i32.to_le_bytes());
+            b
+        }),
+        ("tiff_short.tiff", vec![b'I', b'I', 0x2a, 0x00, 8, 0, 0]),
+        ("tiff_bad_ifd.tiff", vec![b'I', b'I', 0x2a, 0x00, 4, 0, 0, 0, 0, 0]),
+        ("tiff_oob_ifd.tiff", vec![b'I', b'I', 0x2a, 0x00, 9, 0, 0, 0, 0, 0]),
+        ("avif_short.avif", b"\x00\x00\x00\x0bftypavi".to_vec()),
+        ("avif_box_small.avif", b"\x00\x00\x00\x08ftypavif".to_vec()),
+        ("avif_box_big.avif", b"\x00\x00\x00\x40ftypavif".to_vec()),
+        ("avif_wrong_brand.avif", b"\x00\x00\x00\x10ftypmp41\x00\x00\x00\x00".to_vec()),
+        ("svg_bad_tag.svg", b"<svgx></svg>".to_vec()),
+        ("svg_unclosed.svg", b"<svg width=\"10\" height=\"10\">".to_vec()),
+    ];
+    for (name, data) in invalid_cases {
+        std::fs::write(dir.join(name), &data).expect("write invalid");
+        let buf = DocumentBuffer::from_markdown(&format!("![Bad]({name})"));
+        let doc = extract_common_publish_doc(&buf.snapshot(), Some(dir), "Bad");
+        let mut rpc = MockAtprotoRpc::new("did:plc:alice");
+        let res = publish_to_publications(
+            &mut rpc,
+            &PublishRequest {
+                doc,
+                publications: vec![leaflet_pub.clone()],
+                existing_links: BTreeMap::new(),
+                now_iso8601: "2026-12-13T00:00:00Z".to_owned(),
+            },
+        )
+        .await;
+        assert!(
+            res[0].outcome.is_err(),
+            "invalid image `{name}` must be rejected"
+        );
+        assert!(
+            rpc.upload_blob_calls.is_empty(),
+            "invalid image `{name}` must never call uploadBlob"
+        );
+    }
 }

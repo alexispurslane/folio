@@ -238,6 +238,9 @@ fn validate_image_bytes(path: &Path, bytes: &[u8]) -> Result<(&'static str, u32,
     {
         return Ok((mime, dims.0.max(1), dims.1.max(1)));
     }
+    if let Some((w, h)) = parse_avif_valid(bytes) {
+        return Ok(("image/avif", w.max(1), h.max(1)));
+    }
     if let Some((w, h)) = validate_svg_bytes(bytes) {
         return Ok(("image/svg+xml", w.max(1), h.max(1)));
     }
