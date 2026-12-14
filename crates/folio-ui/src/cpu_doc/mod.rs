@@ -93,6 +93,11 @@ impl CpuDocumentCache {
     pub fn evict_pane(&mut self, pane_id: u64) {
         self.panes.remove(&pane_id);
     }
+
+    /// Drops cached strips for any pane not present in `live_panes`.
+    pub fn retain_panes(&mut self, mut keep: impl FnMut(u64) -> bool) {
+        self.panes.retain(|&id, _| keep(id));
+    }
 }
 
 /// Lock-free O(1) snapshot of [`GlyphAtlas`] pixels, dimensions, and epoch.

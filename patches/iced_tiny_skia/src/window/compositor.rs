@@ -221,6 +221,7 @@ pub fn present(
 ) -> Result<(), compositor::SurfaceError> {
     let physical_size = viewport.physical_size();
     let scale_factor = viewport.scale_factor();
+    renderer.set_scale_factor(scale_factor);
 
     let mut buffer = surface
         .window

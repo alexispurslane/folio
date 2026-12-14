@@ -142,13 +142,15 @@ impl FolioApp {
     }
 
     /// Drops any `LiveTabModel` whose `TabId` is no longer present in `self.workspace`,
-    /// releasing worker state for documents with zero remaining open tabs.
+    /// releasing worker and CPU strip cache state for closed panes and documents.
     pub(super) fn prune_orphaned_tab_models(&mut self) {
-        let live: HashSet<TabId> = self
-            .workspace
-            .pane_ids()
-            .into_iter()
-            .flat_map(|pid| {
+        let live_panes: HashSet<PaneId> = self.workspace.pane_ids().into_iter().collect();
+        if let Ok(mut cpu_cache) = self.services.cpu_doc_cache.lock() {
+            cpu_cache.retain_panes(|pid| live_panes.contains(&PaneId(pid)));
+        }
+        let live: HashSet<TabId> = live_panes
+            .iter()
+            .flat_map(|&pid| {
                 self.workspace
                     .tabs_of(pid)
                     .unwrap_or(&[])
