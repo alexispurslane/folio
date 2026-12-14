@@ -225,6 +225,27 @@ pub struct DisplayProjection {
 }
 
 impl DisplayProjection {
+    /// Constructs a pre-styled [`DisplayProjection`] directly from plain display text and runs
+    /// without re-parsing Markdown syntax (used by CPU table rasterization).
+    #[must_use]
+    pub fn from_styled_runs(display_text: String, runs: Vec<StyledRun>) -> Self {
+        let len = display_text.len();
+        let segments = if len == 0 {
+            Vec::new()
+        } else {
+            vec![(0..len, 0..len)]
+        };
+        Self {
+            display_text,
+            runs,
+            citations: Vec::new(),
+            links: Vec::new(),
+            entity_tags: Vec::new(),
+            raw_len: len,
+            segments,
+        }
+    }
+
     /// Maps a byte offset inside the raw block to the corresponding byte offset in `display_text`.
     pub fn raw_to_display(&self, raw_byte: usize) -> usize {
         let clamped = raw_byte.min(self.raw_len);

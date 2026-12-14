@@ -12,14 +12,17 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64_URL;
 use serde_json::{Value, json};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
-use url::Url;
+use url::{Host, Url};
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 256 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(15);
 const STREAM_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const READ_POLL_SLICE: Duration = Duration::from_millis(100);
 
 enum BridgeMode {
     Draft {
@@ -43,6 +46,7 @@ pub struct SubstackBridgeServer {
     token: String,
     handoff_url: String,
     mode: BridgeMode,
+    cancel: Arc<AtomicBool>,
 }
 
 impl SubstackBridgeServer {
@@ -64,6 +68,7 @@ impl SubstackBridgeServer {
                 payload,
                 expected_host,
             },
+            cancel: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -77,7 +82,16 @@ impl SubstackBridgeServer {
             token,
             handoff_url,
             mode: BridgeMode::Discover,
+            cancel: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Attaches a shared cancellation flag so callers can abort the listener immediately on UI
+    /// disconnect, dialog cancel, or shutdown.
+    #[must_use]
+    pub fn with_cancel_flag(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = cancel;
+        self
     }
 
     #[must_use]
@@ -104,6 +118,11 @@ impl SubstackBridgeServer {
     ) -> Result<SubstackBridgeResult, IntegrationError> {
         let deadline = Instant::now() + timeout;
         loop {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err(IntegrationError::Protocol(
+                    "Substack publishing cancelled.".into(),
+                ));
+            }
             if Instant::now() >= deadline {
                 return Err(IntegrationError::Protocol(
                     "Timed out waiting for the Folio Substack browser extension.".into(),
@@ -111,7 +130,9 @@ impl SubstackBridgeServer {
             }
             match self.listener.accept() {
                 Ok((mut stream, _)) => {
-                    if let RequestOutcome::DraftDone(res) = self.handle_connection(&mut stream) {
+                    if let RequestOutcome::DraftDone(res) =
+                        self.handle_connection(&mut stream, deadline)
+                    {
                         return res;
                     }
                 }
@@ -130,6 +151,11 @@ impl SubstackBridgeServer {
     ) -> Result<Vec<DiscoveredSubstackPublication>, IntegrationError> {
         let deadline = Instant::now() + timeout;
         loop {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err(IntegrationError::Protocol(
+                    "Substack browser detection cancelled.".into(),
+                ));
+            }
             if Instant::now() >= deadline {
                 return Err(IntegrationError::Protocol(
                     "Timed out waiting for Substack browser detection.".into(),
@@ -137,7 +163,9 @@ impl SubstackBridgeServer {
             }
             match self.listener.accept() {
                 Ok((mut stream, _)) => {
-                    if let RequestOutcome::DiscoverDone(res) = self.handle_connection(&mut stream) {
+                    if let RequestOutcome::DiscoverDone(res) =
+                        self.handle_connection(&mut stream, deadline)
+                    {
                         return res;
                     }
                 }
@@ -149,12 +177,20 @@ impl SubstackBridgeServer {
         }
     }
 
-    fn handle_connection(&self, stream: &mut TcpStream) -> RequestOutcome {
+    fn handle_connection(
+        &self,
+        stream: &mut TcpStream,
+        server_deadline: Instant,
+    ) -> RequestOutcome {
         let _ = stream.set_nonblocking(false);
-        let _ = stream.set_read_timeout(Some(STREAM_IO_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(STREAM_IO_TIMEOUT));
+        let conn_deadline = (Instant::now() + STREAM_IO_TIMEOUT).min(server_deadline);
+        let write_timeout = conn_deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1));
+        let _ = stream.set_write_timeout(Some(write_timeout));
 
-        let req = match read_http_request(stream) {
+        let expected_host = format!("127.0.0.1:{}", self.port);
+        let req = match read_http_request(stream, &expected_host, conn_deadline, &self.cancel) {
             Ok(req) => req,
             Err(code) => {
                 write_json_response(stream, code, &json!({ "error": "invalid request" }));
@@ -249,17 +285,111 @@ struct ParsedRequest {
     body: Vec<u8>,
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, u16> {
+struct ParsedHeaders {
+    content_length: usize,
+    origin: Option<String>,
+    token: Option<String>,
+}
+
+fn read_chunk_bounded(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Result<usize, u16> {
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(400);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(400);
+        }
+        let slice = (deadline - now).min(READ_POLL_SLICE);
+        let _ = stream.set_read_timeout(Some(slice));
+        match stream.read(buf) {
+            Ok(n) => return Ok(n),
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                continue;
+            }
+            Err(_) => return Err(400),
+        }
+    }
+}
+
+fn parse_request_headers<'a>(
+    lines: impl Iterator<Item = &'a str>,
+    expected_host: &str,
+) -> Result<ParsedHeaders, u16> {
+    let mut host: Option<&'a str> = None;
+    let mut content_length: Option<usize> = None;
+    let mut origin: Option<String> = None;
+    let mut token: Option<String> = None;
+
+    for line in lines {
+        let Some((k, v)) = line.split_once(':') else {
+            return Err(400);
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key.eq_ignore_ascii_case("host") {
+            if host.replace(val).is_some() {
+                return Err(400);
+            }
+        } else if key.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(501);
+        } else if key.eq_ignore_ascii_case("content-length") {
+            let parsed = val.parse::<usize>().map_err(|_| 400u16)?;
+            if parsed > MAX_BODY_BYTES {
+                return Err(413);
+            }
+            if content_length.replace(parsed).is_some() {
+                return Err(400);
+            }
+        } else if key.eq_ignore_ascii_case("origin") {
+            if origin.replace(val.to_owned()).is_some() {
+                return Err(400);
+            }
+        } else if key.eq_ignore_ascii_case("x-folio-bridge-token")
+            && token.replace(val.to_owned()).is_some()
+        {
+            return Err(400);
+        }
+    }
+
+    let Some(req_host) = host else {
+        return Err(400);
+    };
+    if !req_host.eq_ignore_ascii_case(expected_host) {
+        return Err(400);
+    }
+
+    Ok(ParsedHeaders {
+        content_length: content_length.unwrap_or(0),
+        origin,
+        token,
+    })
+}
+
+fn read_http_request(
+    stream: &mut TcpStream,
+    expected_host: &str,
+    conn_deadline: Instant,
+    cancel: &AtomicBool,
+) -> Result<ParsedRequest, u16> {
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 4096];
     let header_end;
     loop {
-        let n = stream.read(&mut chunk).map_err(|_| 400u16)?;
+        let prev_len = buf.len();
+        let n = read_chunk_bounded(stream, &mut chunk, conn_deadline, cancel)?;
         if n == 0 {
             return Err(400);
         }
         buf.extend_from_slice(&chunk[..n]);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        let scan_start = prev_len.saturating_sub(3);
+        if let Some(rel) = buf[scan_start..].windows(4).position(|w| w == b"\r\n\r\n") {
+            let pos = scan_start + rel;
             if pos > MAX_HEADER_BYTES {
                 return Err(431);
             }
@@ -282,43 +412,25 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, u16> {
         .map_or(raw_target, |(p, _)| p)
         .to_owned();
 
-    let mut content_length = 0usize;
-    let mut origin = None;
-    let mut token = None;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim();
-            let val = v.trim();
-            if key.eq_ignore_ascii_case("content-length") {
-                content_length = val.parse::<usize>().map_err(|_| 400u16)?;
-                if content_length > MAX_BODY_BYTES {
-                    return Err(413);
-                }
-            } else if key.eq_ignore_ascii_case("origin") {
-                origin = Some(val.to_owned());
-            } else if key.eq_ignore_ascii_case("x-folio-bridge-token") {
-                token = Some(val.to_owned());
-            }
-        }
-    }
+    let headers = parse_request_headers(lines, expected_host)?;
 
     let mut body = buf[header_end + 4..].to_vec();
-    while body.len() < content_length {
-        let remaining = content_length - body.len();
+    while body.len() < headers.content_length {
+        let remaining = headers.content_length - body.len();
         let to_read = remaining.min(chunk.len());
-        let n = stream.read(&mut chunk[..to_read]).map_err(|_| 400u16)?;
+        let n = read_chunk_bounded(stream, &mut chunk[..to_read], conn_deadline, cancel)?;
         if n == 0 {
             return Err(400);
         }
         body.extend_from_slice(&chunk[..n]);
     }
-    body.truncate(content_length);
+    body.truncate(headers.content_length);
 
     Ok(ParsedRequest {
         method,
         path,
-        origin,
-        token,
+        origin: headers.origin,
+        token: headers.token,
         body,
     })
 }
@@ -344,13 +456,21 @@ fn is_verified_substack_result_url(raw_url: &str, expected_host: &str) -> bool {
     let Ok(parsed) = Url::parse(raw_url.trim()) else {
         return false;
     };
-    if parsed.scheme() != "https" {
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+    {
         return false;
     }
-    let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
+    let Some(Host::Domain(domain)) = parsed.host() else {
         return false;
     };
-    host == expected_host || is_substack_subdomain_host(&host)
+    let host = domain.trim_end_matches('.').to_ascii_lowercase();
+    if host == expected_host {
+        return true;
+    }
+    !is_substack_subdomain_host(expected_host) && is_substack_subdomain_host(&host)
 }
 
 fn parse_bridge_ok_json(
@@ -471,6 +591,7 @@ fn status_reason(status: u16) -> &'static str {
         404 => "Not Found",
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
+        501 => "Not Implemented",
         _ => "Error",
     }
 }

@@ -181,8 +181,8 @@ impl<'a> DocExtractor<'a> {
                     label: label.to_owned(),
                     body,
                 });
+                return;
             }
-            return;
         }
         self.push_paragraph(raw);
     }
@@ -504,7 +504,7 @@ pub(crate) fn is_remote_url(path: &str) -> bool {
             .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
 }
 
-fn is_safe_link_uri(raw: &str) -> bool {
+pub(crate) fn is_safe_link_uri(raw: &str) -> bool {
     let trimmed = raw.trim();
     let Ok(parsed) = Url::parse(trimmed) else {
         return false;
@@ -514,6 +514,14 @@ fn is_safe_link_uri(raw: &str) -> bool {
         "mailto" => !parsed.path().trim().is_empty(),
         _ => false,
     }
+}
+
+pub(crate) fn is_safe_http_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some()
 }
 
 pub(crate) fn resolve_local_image_path(raw: &str, doc_dir: Option<&Path>) -> PathBuf {
@@ -984,7 +992,9 @@ fn try_parse_footnote_def(raw: &str) -> Option<(&str, &str)> {
     let rest = trimmed.strip_prefix("[^")?;
     let close = rest.find("]:")?;
     let label = &rest[..close];
-    let valid = !label.is_empty() && !label.chars().any(char::is_whitespace);
+    let valid = !label.is_empty()
+        && !label.chars().any(char::is_whitespace)
+        && !label.contains(['[', ']']);
     if !valid {
         return None;
     }
@@ -999,6 +1009,7 @@ fn try_parse_footnote_label(text: &str, i: usize) -> Option<(&str, usize)> {
     let after = i + 2 + close + 1;
     let valid = !label.is_empty()
         && !label.chars().any(char::is_whitespace)
+        && !label.contains('[')
         && text.as_bytes().get(after) != Some(&b':');
     valid.then_some((label, after))
 }

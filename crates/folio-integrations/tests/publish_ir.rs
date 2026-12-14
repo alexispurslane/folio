@@ -197,6 +197,34 @@ fn given_inline_math_and_footnotes_when_extracted_then_preserves_facets_and_foot
     }
 }
 
+#[test]
+fn given_bracketed_text_before_colon_or_empty_footnote_def_when_extracted_then_stays_paragraph() {
+    let doc = DocumentBuffer::from_blocks(vec![
+        BlockData::text("[^1],[2]: regular paragraph with brackets"),
+        BlockData::text("[^empty]:"),
+    ]);
+
+    let common = extract_common_publish_doc(&doc.snapshot(), None, "FootnoteEdge.md");
+    assert_valid_publish_doc(&common);
+    assert!(
+        common
+            .blocks
+            .iter()
+            .all(|b| !matches!(b, CommonBlock::FootnoteDef { .. })),
+        "neither block is a valid footnote definition: {:?}",
+        common.blocks
+    );
+    assert_eq!(common.blocks.len(), 2, "bare [^empty]: must not be dropped");
+    match &common.blocks[0] {
+        CommonBlock::Paragraph(p) => assert!(p.plaintext.contains("[1],[2]: regular paragraph")),
+        other => panic!("expected paragraph for bracketed text, got {other:?}"),
+    }
+    match &common.blocks[1] {
+        CommonBlock::Paragraph(p) => assert_eq!(p.plaintext, "[^empty]:"),
+        other => panic!("expected paragraph fallback for empty footnote def, got {other:?}"),
+    }
+}
+
 // =========================================================================
 // Level 2 stateless PBTs
 // =========================================================================

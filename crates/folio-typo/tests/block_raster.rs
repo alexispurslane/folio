@@ -123,6 +123,80 @@ fn given_blank_math_when_rasterized_then_returns_validation_error() {
     assert!(err.to_lowercase().contains("empty"));
 }
 
+#[test]
+fn given_non_finite_options_wide_table_and_star_header_when_rasterized_then_stays_bounded_and_keeps_top_border()
+{
+    let fonts = FontLibrary::load_default();
+
+    // 1. NaN / Inf options fall back safely to finite defaults instead of propagating NaN
+    let nan_opts = BlockRasterOptions {
+        max_width_pt: f32::NAN,
+        font_size_pt: f32::INFINITY,
+        scale: f32::NEG_INFINITY,
+    };
+    let nan_out = rasterize_table_png(
+        &["Metric *USD*".to_owned(), "a * b".to_owned()],
+        &[vec!["10".to_owned(), "20".to_owned()]],
+        &fonts,
+        &nan_opts,
+    )
+    .expect("non-finite options must sanitize cleanly");
+    let nan_rgba = decode_and_verify_png(&nan_out);
+    assert!(nan_out.width >= 400 && nan_out.width <= 1600);
+    assert!(count_dark_ink_pixels(&nan_rgba) > 100);
+
+    // Top border at y = TABLE_OUTER_PAD_PT (12 pt) * scale (2.0) = 24 px must not be overwritten by HEADER_BG
+    let mid_x = nan_out.width / 2;
+    let top_px = nan_rgba.get_pixel(mid_x, 24);
+    assert_eq!(
+        top_px.0,
+        [220, 222, 226, 255],
+        "1pt top border must remain visible above HEADER_BG"
+    );
+
+    // 2. Wide 18-column table must fit strictly inside max_width_pt * scale without clipping
+    let headers: Vec<String> = (1..=18).map(|i| format!("C{i}")).collect();
+    let rows = vec![(1..=18).map(|i| format!("{i}")).collect()];
+    let opts = BlockRasterOptions {
+        max_width_pt: 680.0,
+        font_size_pt: 14.0,
+        scale: 2.0,
+    };
+    let wide = rasterize_table_png(&headers, &rows, &fonts, &opts).expect("wide 18-col table");
+    let _ = decode_and_verify_png(&wide);
+    assert!(
+        wide.width <= (opts.max_width_pt * opts.scale).ceil() as u32 + 2,
+        "18-column table width {} must fit within max_width_pt * scale",
+        wide.width
+    );
+
+    // 3. Pre-styled DisplayProjection table preserves inline runs without double-parsing literal *foo*
+    let header_proj = vec![folio_core::DisplayProjection::from_styled_runs(
+        "Literal *Header*".to_owned(),
+        vec![folio_core::StyledRun {
+            display_range: 0.."Literal *Header*".len(),
+            style: folio_core::RunStyle::default(),
+            object: None,
+        }],
+    )];
+    let body_proj = vec![vec![folio_core::DisplayProjection::from_styled_runs(
+        "Escaped *italic*".to_owned(),
+        vec![folio_core::StyledRun {
+            display_range: 0.."Escaped *italic*".len(),
+            style: folio_core::RunStyle::default().with_italic(true),
+            object: None,
+        }],
+    )]];
+    let styled = folio_typo::rasterize_styled_table_png(&header_proj, &body_proj, &fonts, &opts)
+        .expect("styled table rasterization");
+    let styled_rgba = decode_and_verify_png(&styled);
+    assert!(count_dark_ink_pixels(&styled_rgba) > 100);
+
+    // 4. Exceeding 32 columns returns an explicit validation error instead of clipping
+    let too_wide: Vec<String> = (1..=33).map(|i| format!("C{i}")).collect();
+    assert!(rasterize_table_png(&too_wide, &[], &fonts, &opts).is_err());
+}
+
 // =========================================================================
 // Level 2 stateless PBTs
 // =========================================================================

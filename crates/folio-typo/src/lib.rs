@@ -26,7 +26,8 @@ pub use block_cache::{
     effective_block_typography, hash_typography_config, measured_prose_block_height,
 };
 pub use block_raster::{
-    BlockRasterOptions, RenderedBlockPng, rasterize_math_png, rasterize_table_png,
+    BlockRasterOptions, RenderedBlockPng, rasterize_math_png, rasterize_styled_table_png,
+    rasterize_table_png,
 };
 pub use convergence::{
     CONVERGENCE_LARGE_DOC_RADIUS, CitationLabelsProvider, ConvergenceJob, ConvergenceScope,

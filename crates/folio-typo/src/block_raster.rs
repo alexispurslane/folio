@@ -6,7 +6,7 @@ use crate::fonts::{ArticleFont, FontLibrary};
 use crate::knuth_plass::AlignmentMode;
 use crate::layout::{ParagraphLayoutEngine, PositionedParagraph, TypographyConfig};
 use crate::math::{MathLayout, MathLayoutEngine};
-use folio_core::{BlockData, project_block_data};
+use folio_core::{BlockData, DisplayProjection, project_block_data};
 use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage, codecs::png::PngEncoder};
 use std::sync::Arc;
 
@@ -19,6 +19,8 @@ const INK_COL: [u8; 4] = [26, 26, 28, 255];
 
 const MAX_CANVAS_W_PX: u32 = 2048;
 const MAX_CANVAS_H_PX: u32 = 4096;
+const MAX_TABLE_COLS: usize = 32;
+const MAX_TABLE_ROWS: usize = 250;
 const TABLE_OUTER_PAD_PT: f32 = 12.0;
 const TABLE_CELL_PAD_X_PT: f32 = 12.0;
 const TABLE_CELL_PAD_Y_PT: f32 = 9.0;
@@ -58,10 +60,23 @@ impl Default for BlockRasterOptions {
 
 impl BlockRasterOptions {
     fn sanitized(self) -> Self {
+        let defaults = Self::default();
         Self {
-            max_width_pt: self.max_width_pt.clamp(200.0, 960.0),
-            font_size_pt: self.font_size_pt.clamp(10.0, 32.0),
-            scale: self.scale.clamp(1.0, 3.0),
+            max_width_pt: if self.max_width_pt.is_finite() {
+                self.max_width_pt.clamp(200.0, 960.0)
+            } else {
+                defaults.max_width_pt
+            },
+            font_size_pt: if self.font_size_pt.is_finite() {
+                self.font_size_pt.clamp(10.0, 32.0)
+            } else {
+                defaults.font_size_pt
+            },
+            scale: if self.scale.is_finite() {
+                self.scale.clamp(1.0, 3.0)
+            } else {
+                defaults.scale
+            },
         }
     }
 }
@@ -106,7 +121,16 @@ impl CpuCanvas {
         }
     }
 
-    fn draw_glyph(&mut self, req: GlyphRequest<'_>, pos_pt: (f32, f32), color: [u8; 4]) {
+    fn draw_glyph(
+        &mut self,
+        req: GlyphRequest<'_>,
+        pos_pt: (f32, f32),
+        color: [u8; 4],
+        clip_x_px: Option<(i32, i32)>,
+    ) {
+        if !pos_pt.0.is_finite() || !pos_pt.1.is_finite() {
+            return;
+        }
         let phys_x = pos_pt.0 * self.scale;
         let phys_y = pos_pt.1 * self.scale;
         let (key, snapped_x) = GlyphKey::from_position(req, phys_x, RasterMode::Grayscale);
@@ -120,25 +144,38 @@ impl CpuCanvas {
         if entry.width == 0 || entry.height == 0 {
             return;
         }
-        let dst_x = snapped_x.round() as i32 + entry.placement_left;
-        let dst_y = phys_y.round() as i32 - entry.placement_top;
-        self.blit_atlas_entry(entry, dst_x, dst_y, color);
+        let dst_x = (snapped_x.round() as i32).saturating_add(entry.placement_left);
+        let dst_y = (phys_y.round() as i32).saturating_sub(entry.placement_top);
+        self.blit_atlas_entry(entry, (dst_x, dst_y), color, clip_x_px);
     }
 
-    fn blit_atlas_entry(&mut self, entry: AtlasGlyph, dst_x: i32, dst_y: i32, color: [u8; 4]) {
+    fn blit_atlas_entry(
+        &mut self,
+        entry: AtlasGlyph,
+        dst: (i32, i32),
+        color: [u8; 4],
+        clip_x_px: Option<(i32, i32)>,
+    ) {
         let (atlas_w, _) = self.atlas.dimensions();
         let atlas_pixels = self.atlas.pixels();
         let canvas_w = self.image.width() as i32;
         let canvas_h = self.image.height() as i32;
+        let (min_x, max_x) = match clip_x_px {
+            Some((lo, hi)) => (lo.clamp(0, canvas_w), hi.clamp(0, canvas_w)),
+            None => (0, canvas_w),
+        };
+        if min_x >= max_x {
+            return;
+        }
 
         for gy in 0..entry.height {
-            let cy = dst_y + gy as i32;
+            let cy = dst.1.saturating_add(gy as i32);
             if cy < 0 || cy >= canvas_h {
                 continue;
             }
             for gx in 0..entry.width {
-                let cx = dst_x + gx as i32;
-                if cx < 0 || cx >= canvas_w {
+                let cx = dst.0.saturating_add(gx as i32);
+                if cx < min_x || cx >= max_x {
                     continue;
                 }
                 let src_idx = (((entry.atlas_y + gy) * atlas_w + (entry.atlas_x + gx)) * 4) as usize;
@@ -148,7 +185,19 @@ impl CpuCanvas {
         }
     }
 
-    fn draw_paragraph(&mut self, laid: &PositionedParagraph, origin_pt: (f32, f32), color: [u8; 4]) {
+    fn draw_paragraph(
+        &mut self,
+        laid: &PositionedParagraph,
+        origin_pt: (f32, f32),
+        color: [u8; 4],
+        clip_x_pt: Option<(f32, f32)>,
+    ) {
+        let clip_x_px = clip_x_pt.map(|(x0, x1)| {
+            (
+                (x0 * self.scale).floor() as i32,
+                (x1 * self.scale).ceil() as i32,
+            )
+        });
         for line in &laid.lines {
             for g in &line.glyphs {
                 let req = GlyphRequest {
@@ -158,7 +207,12 @@ impl CpuCanvas {
                     font_size: g.font_size * self.scale,
                     normalized_coords: g.normalized_coords.as_slice(),
                 };
-                self.draw_glyph(req, (origin_pt.0 + g.x, origin_pt.1 + g.y), color);
+                self.draw_glyph(
+                    req,
+                    (origin_pt.0 + g.x, origin_pt.1 + g.y),
+                    color,
+                    clip_x_px,
+                );
             }
         }
     }
@@ -183,7 +237,7 @@ impl CpuCanvas {
                 font_size: g.font_size * self.scale,
                 normalized_coords: &[],
             };
-            self.draw_glyph(req, (origin_pt.0 + g.x, origin_pt.1 + g.y), color);
+            self.draw_glyph(req, (origin_pt.0 + g.x, origin_pt.1 + g.y), color, None);
         }
     }
 
@@ -246,27 +300,41 @@ fn base_cell_typography(opts: BlockRasterOptions, measure_px: f32) -> Typography
     }
 }
 
-fn layout_table_cell(
+fn project_markdown_table_cell(text: &str, bold: bool) -> DisplayProjection {
+    let trimmed = text.trim();
+    let data = BlockData::text(trimmed);
+    let mut proj = project_block_data(&data, None, |_| None);
+    if bold {
+        apply_bold_to_projection(&mut proj);
+    }
+    proj
+}
+
+fn apply_bold_to_projection(proj: &mut DisplayProjection) {
+    for run in &mut proj.runs {
+        run.style.set_bold(true);
+    }
+}
+
+fn layout_projected_cell(
     engine: &mut ParagraphLayoutEngine,
-    text: &str,
+    cell: &DisplayProjection,
     bold: bool,
     cfg: &TypographyConfig,
 ) -> PositionedParagraph {
-    let trimmed = text.trim();
-    let content = if bold && !trimmed.is_empty() {
-        format!("**{trimmed}**")
+    if bold {
+        let mut bolded = cell.clone();
+        apply_bold_to_projection(&mut bolded);
+        engine.layout_projection(&bolded, cfg)
     } else {
-        trimmed.to_owned()
-    };
-    let data = BlockData::text(content);
-    let proj = project_block_data(&data, None, |_| None);
-    engine.layout_projection(&proj, cfg)
+        engine.layout_projection(cell, cfg)
+    }
 }
 
 fn compute_column_widths(
     engine: &mut ParagraphLayoutEngine,
-    headers: &[String],
-    rows: &[Vec<String>],
+    headers: &[DisplayProjection],
+    rows: &[Vec<DisplayProjection>],
     table_w_pt: f32,
     opts: BlockRasterOptions,
 ) -> Vec<f32> {
@@ -275,11 +343,14 @@ fn compute_column_widths(
         .max(rows.iter().map(Vec::len).max().unwrap_or(0))
         .max(1);
     let probe_cfg = base_cell_typography(opts, table_w_pt);
-    let min_col = (table_w_pt / (col_count as f32 * 2.4)).clamp(56.0, 120.0);
+    let max_per_col = table_w_pt / col_count as f32;
+    let min_col = (table_w_pt / (col_count as f32 * 2.4))
+        .clamp(20.0, 120.0)
+        .min(max_per_col);
     let mut weights = vec![min_col; col_count];
 
     for (c, h) in headers.iter().enumerate().take(col_count) {
-        let laid = layout_table_cell(engine, h, true, &probe_cfg);
+        let laid = layout_projected_cell(engine, h, true, &probe_cfg);
         let w = laid
             .lines
             .iter()
@@ -290,7 +361,7 @@ fn compute_column_widths(
     }
     for row in rows {
         for (c, cell) in row.iter().enumerate().take(col_count) {
-            let laid = layout_table_cell(engine, cell, false, &probe_cfg);
+            let laid = layout_projected_cell(engine, cell, false, &probe_cfg);
             let w = laid
                 .lines
                 .iter()
@@ -303,13 +374,24 @@ fn compute_column_widths(
 
     let sum: f32 = weights.iter().sum();
     if sum <= 0.0 {
-        return vec![table_w_pt / col_count as f32; col_count];
+        return vec![max_per_col; col_count];
     }
-    let cap = table_w_pt * 0.65;
+    let cap = (table_w_pt * 0.65).max(max_per_col);
     let clamped: Vec<f32> = weights.into_iter().map(|w| w.min(cap)).collect();
     let clamped_sum: f32 = clamped.iter().sum();
     let scale = table_w_pt / clamped_sum.max(1.0);
-    clamped.into_iter().map(|w| (w * scale).max(48.0)).collect()
+    let floor_w = 48.0_f32.min(max_per_col);
+    let floored: Vec<f32> = clamped
+        .into_iter()
+        .map(|w| (w * scale).max(floor_w))
+        .collect();
+    let floored_sum: f32 = floored.iter().sum();
+    if floored_sum > table_w_pt && floored_sum > 0.0 {
+        let renorm = table_w_pt / floored_sum;
+        floored.into_iter().map(|w| w * renorm).collect()
+    } else {
+        floored
+    }
 }
 
 fn measure_paragraph_height(laid: &PositionedParagraph, min_line_h: f32) -> f32 {
@@ -327,18 +409,20 @@ struct LaidTableRow {
 
 fn layout_table_row(
     engine: &mut ParagraphLayoutEngine,
-    raw_cells: &[String],
+    raw_cells: &[DisplayProjection],
     col_widths: &[f32],
     bold: bool,
     opts: BlockRasterOptions,
 ) -> LaidTableRow {
     let min_line_h = (opts.font_size_pt * 0.88 * 1.42).max(16.0);
+    let empty_cell = DisplayProjection::from_styled_runs(String::new(), Vec::new());
     let mut cells = Vec::with_capacity(col_widths.len());
     let mut max_content_h = min_line_h;
     for (c, &col_w) in col_widths.iter().enumerate() {
-        let cell_text = raw_cells.get(c).map_or("", String::as_str);
-        let cfg = base_cell_typography(opts, (col_w - TABLE_CELL_PAD_X_PT * 2.0).max(32.0));
-        let laid = layout_table_cell(engine, cell_text, bold, &cfg);
+        let cell_proj = raw_cells.get(c).unwrap_or(&empty_cell);
+        let pad_x = TABLE_CELL_PAD_X_PT.min((col_w * 0.25).max(2.0));
+        let cfg = base_cell_typography(opts, (col_w - pad_x * 2.0).max(16.0));
+        let laid = layout_projected_cell(engine, cell_proj, bold, &cfg);
         max_content_h = max_content_h.max(measure_paragraph_height(&laid, min_line_h));
         cells.push(laid);
     }
@@ -355,9 +439,46 @@ pub fn rasterize_table_png(
     fonts: &FontLibrary,
     options: &BlockRasterOptions,
 ) -> Result<RenderedBlockPng, String> {
+    let header_projs: Vec<DisplayProjection> = headers
+        .iter()
+        .map(|h| project_markdown_table_cell(h, true))
+        .collect();
+    let row_projs: Vec<Vec<DisplayProjection>> = rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|cell| project_markdown_table_cell(cell, false))
+                .collect()
+        })
+        .collect();
+    rasterize_styled_table_png(&header_projs, &row_projs, fonts, options)
+}
+
+/// Renders a table whose cells are already projected into [`DisplayProjection`] runs (avoiding
+/// double-parsing Markdown syntax while preserving bold, italic, code, and strikethrough spans).
+pub fn rasterize_styled_table_png(
+    headers: &[DisplayProjection],
+    rows: &[Vec<DisplayProjection>],
+    fonts: &FontLibrary,
+    options: &BlockRasterOptions,
+) -> Result<RenderedBlockPng, String> {
     let has_content = !headers.is_empty() || rows.iter().any(|r| !r.is_empty());
     if !has_content {
         return Err("Table is empty".to_owned());
+    }
+    let col_count = headers
+        .len()
+        .max(rows.iter().map(Vec::len).max().unwrap_or(0));
+    if col_count > MAX_TABLE_COLS {
+        return Err(format!(
+            "Table has {col_count} columns, exceeding the {MAX_TABLE_COLS}-column PNG limit."
+        ));
+    }
+    if rows.len() > MAX_TABLE_ROWS {
+        return Err(format!(
+            "Table has {} rows, exceeding the {MAX_TABLE_ROWS}-row PNG limit.",
+            rows.len()
+        ));
     }
     let opts = options.sanitized();
     let table_w_pt = (opts.max_width_pt - TABLE_OUTER_PAD_PT * 2.0).max(160.0);
@@ -377,13 +498,19 @@ pub fn rasterize_table_png(
     let body_h: f32 = body_rows.iter().map(|r| r.height_pt + 1.0).sum();
     let total_w_pt = total_table_w + TABLE_OUTER_PAD_PT * 2.0;
     let total_h_pt = header_h + body_h + TABLE_OUTER_PAD_PT * 2.0;
+    let effective_scale = if total_h_pt * opts.scale > MAX_CANVAS_H_PX as f32 {
+        let fitted = MAX_CANVAS_H_PX as f32 / total_h_pt;
+        if fitted < 1.0 {
+            return Err("Table exceeds maximum PNG height limit.".to_owned());
+        }
+        fitted
+    } else {
+        opts.scale
+    };
 
-    let mut canvas = CpuCanvas::new(total_w_pt, total_h_pt, opts.scale);
+    let mut canvas = CpuCanvas::new(total_w_pt, total_h_pt, effective_scale);
     let ox = TABLE_OUTER_PAD_PT;
     let mut y = TABLE_OUTER_PAD_PT;
-
-    // Top rule
-    canvas.fill_rect((ox, y, total_table_w, 1.0), BORDER_COL);
 
     if let Some(ref h_row) = header_row {
         canvas.fill_rect((ox, y, total_table_w, h_row.height_pt), HEADER_BG);
@@ -403,8 +530,9 @@ pub fn rasterize_table_png(
         y += 1.0;
     }
 
-    // Subtle left/right outer hairlines framing the table cleanly.
+    // Outer frame painted after fills so HEADER_BG never overwrites the 1pt top hairline.
     let frame_h = (y - TABLE_OUTER_PAD_PT).max(1.0);
+    canvas.fill_rect((ox, TABLE_OUTER_PAD_PT, total_table_w, 1.0), BORDER_COL);
     canvas.fill_rect((ox, TABLE_OUTER_PAD_PT, 1.0, frame_h), BORDER_COL);
     canvas.fill_rect(
         (ox + total_table_w - 1.0, TABLE_OUTER_PAD_PT, 1.0, frame_h),
@@ -422,10 +550,12 @@ fn draw_table_row_cells(
 ) {
     let mut cx = origin_pt.0;
     for (cell, &col_w) in row.cells.iter().zip(col_widths.iter()) {
+        let pad_x = TABLE_CELL_PAD_X_PT.min((col_w * 0.25).max(2.0));
         canvas.draw_paragraph(
             cell,
-            (cx + TABLE_CELL_PAD_X_PT, origin_pt.1 + TABLE_CELL_PAD_Y_PT),
+            (cx + pad_x, origin_pt.1 + TABLE_CELL_PAD_Y_PT),
             INK_COL,
+            Some((cx + 1.0, cx + col_w - 1.0)),
         );
         cx += col_w;
     }
@@ -520,6 +650,6 @@ fn rasterize_math_fallback_text(
     let canvas_w_pt = (content_w + MATH_PAD_X_PT * 2.0).max(120.0);
     let canvas_h_pt = (content_h + MATH_PAD_Y_PT * 2.0).max(40.0);
     let mut canvas = CpuCanvas::new(canvas_w_pt, canvas_h_pt, opts.scale);
-    canvas.draw_paragraph(&laid, (MATH_PAD_X_PT, MATH_PAD_Y_PT), INK_COL);
+    canvas.draw_paragraph(&laid, (MATH_PAD_X_PT, MATH_PAD_Y_PT), INK_COL, None);
     canvas.encode_png()
 }

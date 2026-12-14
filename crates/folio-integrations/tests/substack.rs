@@ -109,7 +109,15 @@ fn given_substack_urls_and_slugs_when_normalized_then_accepts_valid_origins_and_
     assert!(!is_substack_subdomain_host(".substack.com"));
     assert!(!is_substack_subdomain_host("a.b.substack.com"));
     assert!(!is_substack_subdomain_host("substack.com"));
+    assert!(!is_substack_subdomain_host("www.substack.com"));
+    assert!(!is_substack_subdomain_host("-bad.substack.com"));
+    assert!(!is_substack_subdomain_host("bad_.substack.com"));
     assert!(!is_substack_subdomain_host("essays.example.org"));
+
+    assert_eq!(
+        normalize_substack_publication_url("https://alexis.substack.com:443").expect("default 443"),
+        "https://alexis.substack.com"
+    );
 
     let too_long_slug = "a".repeat(64);
     for bad in [
@@ -129,6 +137,10 @@ fn given_substack_urls_and_slugs_when_normalized_then_accepts_valid_origins_and_
         "https://:onlypass@alexis.substack.com",
         "https://127.0.0.1",
         "https://localhost",
+        "https://foo.localhost",
+        "https://a..b.example.org",
+        "https://alexis.substack.com:8443",
+        "https://notes.example.org:8443",
         "https://substack.com",
         "https://www.substack.com",
         "not a url with spaces",
@@ -415,6 +427,27 @@ fn assert_prosemirror_blocks_images_and_footnotes(nodes: &[&Value], draft_body_j
             "expected ProseMirror node type {ty}"
         );
     }
+    let latex_node = nodes
+        .iter()
+        .find(|n| n["type"] == "latex_block")
+        .expect("latex_block node");
+    assert_eq!(
+        latex_node["attrs"]["persistentExpression"],
+        r"\int_0^1 x^2\,dx = \frac{1}{3}"
+    );
+    assert!(
+        latex_node["attrs"].get("latex").is_none(),
+        "Substack latex_block must use persistentExpression, not latex"
+    );
+    let ordered_node = nodes
+        .iter()
+        .find(|n| n["type"] == "ordered_list")
+        .expect("ordered_list node");
+    assert_eq!(ordered_node["attrs"]["order"], 1);
+    assert!(
+        ordered_node["attrs"].get("start").is_none(),
+        "ProseMirror ordered_list must use attrs.order, not attrs.start"
+    );
     let captioned_imgs: Vec<&Value> = nodes
         .iter()
         .copied()
@@ -568,6 +601,163 @@ fn given_exact_latex_limit_and_over_limit_and_table_alt_and_facet_edge_cases_whe
     .expect("build synthetic");
     assert!(syn_payload.draft_body_json.contains("https://first.example"));
     assert!(!syn_payload.draft_body_json.contains("https://second.example"));
+}
+
+#[test]
+fn given_empty_code_blocks_nested_footnotes_unsafe_urls_and_empty_containers_when_built_then_emits_valid_prosemirror()
+{
+    let doc = DocumentBuffer::from_blocks(vec![
+        BlockData::code("rust", ""),
+        BlockData::text("Top ref[^a]."),
+        BlockData::text("[^a]: First note references[^b]."),
+        BlockData::text("[^b]: Nested second note."),
+    ]);
+    let common = extract_common_publish_doc(&doc.snapshot(), None, "EdgeProseMirror.md");
+    let (payload, _) = build_substack_draft_payload(&SubstackBuildArgs {
+        doc: &common,
+        publication_url: "https://alexis.substack.com",
+        existing_draft_id: None,
+        rasterized_blocks: &BTreeMap::new(),
+    })
+    .expect("build edge payload");
+
+    let body: Value = serde_json::from_str(&payload.draft_body_json).expect("valid JSON");
+    let mut nodes = Vec::new();
+    collect_prosemirror_nodes(&body, &mut nodes);
+
+    // 1. No empty text nodes anywhere in the ProseMirror document
+    for node in &nodes {
+        if node.get("type").and_then(Value::as_str) == Some("text") {
+            let text = node.get("text").and_then(Value::as_str).unwrap_or("");
+            assert!(
+                !text.is_empty(),
+                "ProseMirror forbids empty text nodes: {node}"
+            );
+        }
+    }
+    let code_block = nodes
+        .iter()
+        .find(|n| n["type"] == "code_block")
+        .expect("empty code_block present");
+    assert!(
+        code_block.get("content").is_none(),
+        "empty code_block must omit content rather than emit empty text node: {code_block}"
+    );
+
+    // 2. Nested footnote references emit both footnote #1 and footnote #2
+    let anchor_nums: BTreeSet<u64> = nodes
+        .iter()
+        .filter(|n| n["type"] == "footnoteAnchor")
+        .filter_map(|n| n["attrs"]["number"].as_u64())
+        .collect();
+    let def_nums: BTreeSet<u64> = nodes
+        .iter()
+        .filter(|n| n["type"] == "footnote")
+        .filter_map(|n| n["attrs"]["number"].as_u64())
+        .collect();
+    assert_eq!(anchor_nums, BTreeSet::from([1, 2]));
+    assert_eq!(def_nums, BTreeSet::from([1, 2]));
+    assert!(!payload.draft_body_json.contains("[b]: Nested second note."));
+
+    // 3. Unsafe link hrefs are dropped at the ProseMirror boundary; empty containers are omitted
+    let synthetic = CommonPublishDoc {
+        title: "Sanitize".into(),
+        slug: "sanitize".into(),
+        description: None,
+        tags: Vec::new(),
+        markdown: String::new(),
+        text_content: String::new(),
+        local_images: Vec::new(),
+        doc_dir: None,
+        blocks: vec![
+            CommonBlock::Heading {
+                level: 2,
+                text: FacetedText {
+                    plaintext: String::new(),
+                    facets: Vec::new(),
+                },
+            },
+            CommonBlock::Blockquote {
+                paragraphs: Vec::new(),
+            },
+            CommonBlock::BulletList { items: Vec::new() },
+            CommonBlock::OrderedList {
+                start: 1,
+                items: Vec::new(),
+            },
+            CommonBlock::TaskList { items: Vec::new() },
+            CommonBlock::BulletList {
+                items: vec![folio_integrations::publish::CommonListItem {
+                    text: FacetedText {
+                        plaintext: String::new(),
+                        facets: Vec::new(),
+                    },
+                    checked: None,
+                }],
+            },
+            CommonBlock::Paragraph(FacetedText {
+                plaintext: "click me".into(),
+                facets: vec![CommonFacet {
+                    byte_start: 0,
+                    byte_end: 8,
+                    kind: FacetKind::Link("javascript:alert(1)".into()),
+                }],
+            }),
+        ],
+    };
+    let (sanitized_payload, _) = build_substack_draft_payload(&SubstackBuildArgs {
+        doc: &synthetic,
+        publication_url: "https://alexis.substack.com",
+        existing_draft_id: None,
+        rasterized_blocks: &BTreeMap::new(),
+    })
+    .expect("build sanitized synthetic");
+    assert!(!sanitized_payload.draft_body_json.contains("javascript:"));
+    let san_body: Value = serde_json::from_str(&sanitized_payload.draft_body_json).expect("json");
+    let mut san_nodes = Vec::new();
+    collect_prosemirror_nodes(&san_body, &mut san_nodes);
+    assert!(!san_nodes.iter().any(|n| n["type"] == "blockquote"));
+    assert!(!san_nodes.iter().any(|n| n["type"] == "ordered_list"));
+    for node in &san_nodes {
+        if let Some(arr) = node.get("content").and_then(Value::as_array) {
+            assert!(
+                !arr.is_empty(),
+                "ProseMirror container must never emit empty content array: {node}"
+            );
+        }
+    }
+
+    // 4. Unsafe RemoteUrl image schemes (javascript:, data:, folio-upload://) are rejected
+    for bad_src in [
+        "javascript:alert(1)",
+        "data:image/png;base64,AAAA",
+        "folio-upload://spoofed",
+    ] {
+        let bad_img_doc = CommonPublishDoc {
+            title: "BadImg".into(),
+            slug: "badimg".into(),
+            description: None,
+            tags: Vec::new(),
+            markdown: String::new(),
+            text_content: String::new(),
+            local_images: Vec::new(),
+            doc_dir: None,
+            blocks: vec![CommonBlock::Image {
+                source: folio_integrations::publish::ImageSource::RemoteUrl(bad_src.to_owned()),
+                alt: "Bad".into(),
+            }],
+        };
+        assert!(
+            build_substack_draft_payload(&SubstackBuildArgs {
+                doc: &bad_img_doc,
+                publication_url: "https://alexis.substack.com",
+                existing_draft_id: None,
+                rasterized_blocks: &BTreeMap::new(),
+            })
+            .is_err(),
+            "unsafe RemoteUrl {bad_src} must be rejected"
+        );
+    }
 }
 
 #[test]
@@ -867,22 +1057,7 @@ fn given_running_bridge_when_attacker_sends_bad_token_web_origin_limits_or_phish
             String::from_utf8_lossy(&trunc_resp).starts_with("HTTP/1.1 400 Bad Request")
         );
 
-        // 6. Phishing draft_url on unrelated host rejected with 400 Bad Request
-        let evil_body = json!({
-            "ok": true,
-            "draft_id": "123",
-            "draft_url": "https://evil.example.com/phish"
-        })
-        .to_string();
-        let (s3, h3, _) = send_raw_http(
-            port,
-            &format!(
-                "POST /v1/result HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Folio-Bridge-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{evil_body}",
-                evil_body.len()
-            ),
-        );
-        assert_eq!(s3, 400);
-        assert!(h3.starts_with("HTTP/1.1 400 Bad Request"));
+        assert_bridge_rejects_bad_headers_and_phishing_urls(port, &token);
 
         // 7. Clean error report terminates bridge cleanly with 200 OK
         let err_body = json!({ "ok": false, "error": "Please sign in to Substack first." }).to_string();
@@ -902,6 +1077,75 @@ fn given_running_bridge_when_attacker_sends_bad_token_web_origin_limits_or_phish
         .expect_err("error payload must surface as Err");
     client.join().expect("client thread");
     assert!(err.to_string().contains("sign in"));
+}
+
+fn assert_bridge_rejects_bad_headers_and_phishing_urls(port: u16, token: &str) {
+    // 6. Phishing draft_url on unrelated host, another Substack subdomain, embedded creds, or custom port rejected with 400
+    for bad_url in [
+        "https://evil.example.com/phish",
+        "https://other.substack.com/publish/post/123",
+        "https://www.substack.com/publish/post/123",
+        "https://evil.com@alexis.substack.com/publish/post/123",
+        "https://alexis.substack.com:8443/publish/post/123",
+    ] {
+        let evil_body = json!({
+            "ok": true,
+            "draft_id": "123",
+            "draft_url": bad_url
+        })
+        .to_string();
+        let (s3, h3, _) = send_raw_http(
+            port,
+            &format!(
+                "POST /v1/result HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Folio-Bridge-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{evil_body}",
+                evil_body.len()
+            ),
+        );
+        assert_eq!(s3, 400, "expected 400 for draft_url {bad_url}");
+        assert!(h3.starts_with("HTTP/1.1 400 Bad Request"));
+    }
+
+    // 6b. Host header enforcement, duplicate security headers -> 400, Transfer-Encoding -> 501
+    let (s_no_host, _, _) = send_raw_http(
+        port,
+        &format!(
+            "GET /v1/job HTTP/1.1\r\nX-Folio-Bridge-Token: {token}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert_eq!(s_no_host, 400);
+
+    let (s_bad_host, _, _) = send_raw_http(
+        port,
+        &format!(
+            "GET /v1/job HTTP/1.1\r\nHost: evil.example.com\r\nX-Folio-Bridge-Token: {token}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert_eq!(s_bad_host, 400);
+
+    let (s_dup_tok, _, _) = send_raw_http(
+        port,
+        &format!(
+            "GET /v1/job HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Folio-Bridge-Token: {token}\r\nX-Folio-Bridge-Token: {token}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert_eq!(s_dup_tok, 400);
+
+    let (s_dup_orig, _, _) = send_raw_http(
+        port,
+        &format!(
+            "GET /v1/job HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example.com\r\nOrigin: moz-extension://abc\r\nX-Folio-Bridge-Token: {token}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert_eq!(s_dup_orig, 400);
+
+    let (s_te, h_te, _) = send_raw_http(
+        port,
+        &format!(
+            "POST /v1/result HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Folio-Bridge-Token: {token}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n"
+        ),
+    );
+    assert_eq!(s_te, 501);
+    assert!(h_te.starts_with("HTTP/1.1 501 Not Implemented"));
 }
 
 #[test]
@@ -953,6 +1197,44 @@ fn given_running_discover_bridge_when_mock_extension_posts_publications_then_ret
                 url: "https://essays.example.org".to_owned(),
             },
         ]
+    );
+}
+
+#[test]
+fn given_running_bridge_with_stalled_connection_when_cancelled_then_exits_promptly() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let bridge = SubstackBridgeServer::start_discover_job()
+        .expect("start discover bridge")
+        .with_cancel_flag(Arc::clone(&cancel));
+    let port = bridge.port();
+
+    // Open a silent stalled TCP socket that sends partial headers and never finishes
+    let stalled = thread::spawn(move || {
+        let mut sock = TcpStream::connect(("127.0.0.1", port)).expect("connect stalled");
+        let _ = sock.write_all(b"POST /v1/discover HTTP/1.1\r\n");
+        thread::sleep(Duration::from_millis(60));
+        cancel.store(true, Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(150));
+    });
+
+    let started = Instant::now();
+    let err = bridge
+        .wait_for_discover_result(Duration::from_secs(5))
+        .expect_err("cancelled bridge must abort before timeout");
+    let elapsed = started.elapsed();
+    stalled.join().expect("stalled thread");
+
+    assert!(
+        err.to_string().to_lowercase().contains("cancel"),
+        "expected cancellation error, got: {err}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(800),
+        "bridge should abort promptly on cancel even with a stalled socket, took {elapsed:?}"
     );
 }
 

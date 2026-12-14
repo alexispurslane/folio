@@ -2,6 +2,7 @@
 //! placeholder queue, footnote numbering, and pre-publish fallback analysis.
 
 use crate::IntegrationError;
+use crate::publish::common_doc::{is_safe_http_url, is_safe_link_uri};
 use crate::publish::{
     CommonBlock, CommonFacet, CommonListItem, CommonPublishDoc, FacetKind, FacetedText,
     ImageSource,
@@ -14,6 +15,7 @@ use crate::substack::types::{
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
 const MAX_LOCAL_IMAGE_BYTES: usize = 20 * 1024 * 1024;
@@ -170,9 +172,27 @@ impl<'a> ProseMirrorEncoder<'a> {
                 .expect("cached local image must exist in images vec");
             return Ok((existing_id.clone(), entry.width, entry.height));
         }
-        let bytes = fs::read(path).map_err(|err| {
+        let meta = fs::metadata(path).map_err(|err| {
+            IntegrationError::Protocol(format!("Failed to stat image {}: {err}", path.display()))
+        })?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_LOCAL_IMAGE_BYTES as u64 {
+            return Err(IntegrationError::Protocol(format!(
+                "Image {} is not a regular file, is empty, or exceeds Substack's upload limit.",
+                path.display()
+            )));
+        }
+        let file = fs::File::open(path).map_err(|err| {
             IntegrationError::Protocol(format!("Failed to read image {}: {err}", path.display()))
         })?;
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        file.take((MAX_LOCAL_IMAGE_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|err| {
+                IntegrationError::Protocol(format!(
+                    "Failed to read image {}: {err}",
+                    path.display()
+                ))
+            })?;
         if bytes.is_empty() || bytes.len() > MAX_LOCAL_IMAGE_BYTES {
             return Err(IntegrationError::Protocol(format!(
                 "Image {} exceeds Substack upload limit or is empty.",
@@ -185,14 +205,15 @@ impl<'a> ProseMirrorEncoder<'a> {
                 path.display()
             ))
         })?;
-        let (width, height) = image::load_from_memory_with_format(&bytes, format)
-            .map(|im| (im.width(), im.height()))
-            .map_err(|err| {
-                IntegrationError::Protocol(format!(
-                    "Failed to decode image {}: {err}",
-                    path.display()
-                ))
-            })?;
+        let (width, height) =
+            image::ImageReader::with_format(Cursor::new(&bytes), format)
+                .into_dimensions()
+                .map_err(|err| {
+                    IntegrationError::Protocol(format!(
+                        "Failed to read image dimensions for {}: {err}",
+                        path.display()
+                    ))
+                })?;
         let mime_type = format.to_mime_type().to_owned();
         let placeholder_id = format!("local-{}", self.images.len());
         let filename = path
@@ -221,12 +242,20 @@ impl<'a> ProseMirrorEncoder<'a> {
     ) -> Result<Option<Value>, IntegrationError> {
         match block {
             CommonBlock::Paragraph(ft) => Ok(Some(self.encode_paragraph(ft))),
-            CommonBlock::Heading { level, text } => Ok(Some(json!({
-                "type": "heading",
-                "attrs": { "level": (*level).clamp(1, 6) },
-                "content": self.encode_inlines(text),
-            }))),
+            CommonBlock::Heading { level, text } => {
+                let content = self.encode_inlines(text);
+                let mut obj = serde_json::Map::new();
+                obj.insert("type".to_owned(), json!("heading"));
+                obj.insert("attrs".to_owned(), json!({ "level": (*level).clamp(1, 6) }));
+                if !content.is_empty() {
+                    obj.insert("content".to_owned(), Value::Array(content));
+                }
+                Ok(Some(Value::Object(obj)))
+            }
             CommonBlock::Blockquote { paragraphs } => {
+                if paragraphs.is_empty() {
+                    return Ok(None);
+                }
                 let children: Vec<Value> =
                     paragraphs.iter().map(|p| self.encode_paragraph(p)).collect();
                 Ok(Some(json!({
@@ -234,9 +263,12 @@ impl<'a> ProseMirrorEncoder<'a> {
                     "content": children,
                 })))
             }
-            CommonBlock::BulletList { items } => Ok(Some(self.encode_bullet_list(items, false))),
-            CommonBlock::TaskList { items } => Ok(Some(self.encode_bullet_list(items, true))),
+            CommonBlock::BulletList { items } => Ok(self.encode_bullet_list(items, false)),
+            CommonBlock::TaskList { items } => Ok(self.encode_bullet_list(items, true)),
             CommonBlock::OrderedList { start, items } => {
+                if items.is_empty() {
+                    return Ok(None);
+                }
                 let children: Vec<Value> = items
                     .iter()
                     .map(|item| {
@@ -248,15 +280,22 @@ impl<'a> ProseMirrorEncoder<'a> {
                     .collect();
                 Ok(Some(json!({
                     "type": "ordered_list",
-                    "attrs": { "start": (*start).max(1) },
+                    "attrs": { "order": (*start).max(1) },
                     "content": children,
                 })))
             }
-            CommonBlock::CodeBlock { language, code } => Ok(Some(json!({
-                "type": "code_block",
-                "attrs": { "language": language.as_deref().unwrap_or("") },
-                "content": [{ "type": "text", "text": code }],
-            }))),
+            CommonBlock::CodeBlock { language, code } => {
+                let mut obj = serde_json::Map::new();
+                obj.insert("type".to_owned(), json!("code_block"));
+                obj.insert(
+                    "attrs".to_owned(),
+                    json!({ "language": language.as_deref().unwrap_or("") }),
+                );
+                if !code.is_empty() {
+                    obj.insert("content".to_owned(), json!([{ "type": "text", "text": code }]));
+                }
+                Ok(Some(Value::Object(obj)))
+            }
             CommonBlock::MathBlock { tex } => self.encode_math_block(block_idx, tex),
             CommonBlock::Table { headers, rows } => {
                 self.encode_table_block(block_idx, headers, rows)
@@ -267,29 +306,35 @@ impl<'a> ProseMirrorEncoder<'a> {
         }
     }
 
-    fn encode_bullet_list(&mut self, items: &[CommonListItem], is_task: bool) -> Value {
+    fn encode_bullet_list(&mut self, items: &[CommonListItem], is_task: bool) -> Option<Value> {
+        if items.is_empty() {
+            return None;
+        }
         let children: Vec<Value> = items
             .iter()
             .map(|item| {
-                let mut content = self.encode_inlines(&item.text);
-                if is_task {
+                let paragraph = if is_task {
+                    let mut content = self.encode_inlines(&item.text);
                     let prefix = if item.checked.unwrap_or(false) {
                         "☑ "
                     } else {
                         "☐ "
                     };
                     content.insert(0, json!({ "type": "text", "text": prefix }));
-                }
+                    json!({ "type": "paragraph", "content": content })
+                } else {
+                    self.encode_paragraph(&item.text)
+                };
                 json!({
                     "type": "list_item",
-                    "content": [{ "type": "paragraph", "content": content }],
+                    "content": [paragraph],
                 })
             })
             .collect();
-        json!({
+        Some(json!({
             "type": "bullet_list",
             "content": children,
-        })
+        }))
     }
 
     fn encode_math_block(
@@ -304,7 +349,7 @@ impl<'a> ProseMirrorEncoder<'a> {
         if !is_over_limit_latex(trimmed) {
             return Ok(Some(json!({
                 "type": "latex_block",
-                "attrs": { "latex": trimmed },
+                "attrs": { "persistentExpression": trimmed },
             })));
         }
         self.notice.rasterized_math_count += 1;
@@ -350,7 +395,14 @@ impl<'a> ProseMirrorEncoder<'a> {
         alt: &str,
     ) -> Result<Option<Value>, IntegrationError> {
         match source {
-            ImageSource::RemoteUrl(url) => Ok(Some(captioned_image_node(url, 0, 0, alt))),
+            ImageSource::RemoteUrl(url) => {
+                if !is_safe_http_url(url) {
+                    return Err(IntegrationError::Protocol(format!(
+                        "Unsupported remote image URL scheme: {url}"
+                    )));
+                }
+                Ok(Some(captioned_image_node(url.trim(), 0, 0, alt)))
+            }
             ImageSource::LocalFile(path) => {
                 let (placeholder, width, height) = self.enqueue_local_image(path)?;
                 Ok(Some(captioned_image_node(
@@ -467,9 +519,10 @@ impl<'a> ProseMirrorEncoder<'a> {
     }
 
     fn encode_trailing_footnotes(&mut self, out: &mut Vec<Value>, doc: &CommonPublishDoc) {
-        let assigned: Vec<(String, usize)> = self.assigned_footnotes.clone();
-        let used_labels: BTreeSet<String> = assigned.iter().map(|(l, _)| l.clone()).collect();
-        for (label, num) in assigned {
+        let mut idx = 0;
+        while idx < self.assigned_footnotes.len() {
+            let (label, num) = self.assigned_footnotes[idx].clone();
+            idx += 1;
             if let Some(&body) = self.footnote_defs.get(&label) {
                 let para = self.encode_paragraph(body);
                 out.push(json!({
@@ -482,6 +535,11 @@ impl<'a> ProseMirrorEncoder<'a> {
                 }));
             }
         }
+        let used_labels: BTreeSet<String> = self
+            .assigned_footnotes
+            .iter()
+            .map(|(l, _)| l.clone())
+            .collect();
         // Unreferenced footnote definitions remain readable paragraphs so content is never lost.
         for block in &doc.blocks {
             if let CommonBlock::FootnoteDef { label, body } = block
@@ -525,7 +583,9 @@ fn build_marks(active: &[&CommonFacet]) -> Vec<Value> {
             FacetKind::Bold => has_strong = true,
             FacetKind::Italic => has_em = true,
             FacetKind::Strikethrough => has_strike = true,
-            FacetKind::Link(href) if link_href.is_none() => link_href = Some(href.as_str()),
+            FacetKind::Link(href) if link_href.is_none() && is_safe_link_uri(href) => {
+                link_href = Some(href.trim());
+            }
             FacetKind::Underline
             | FacetKind::Code
             | FacetKind::Link(_)

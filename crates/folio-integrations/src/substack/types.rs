@@ -26,13 +26,14 @@ pub fn parse_substack_target_id(target_id: &str) -> Option<&str> {
     target_id.strip_prefix(SUBSTACK_TARGET_PREFIX)
 }
 
-/// Returns `true` when `host` is a Substack publication subdomain (`<slug>.substack.com`).
+/// Returns `true` when `host` is a Substack publication subdomain (`<slug>.substack.com`),
+/// rejecting `www.substack.com` and invalid DNS labels.
 #[must_use]
 pub fn is_substack_subdomain_host(host: &str) -> bool {
     let lower = host.to_ascii_lowercase();
     lower
         .strip_suffix(".substack.com")
-        .is_some_and(|slug| !slug.is_empty() && !slug.contains('.'))
+        .is_some_and(|slug| slug != "www" && is_valid_substack_slug(slug))
 }
 
 fn is_valid_substack_slug(raw: &str) -> bool {
@@ -43,6 +44,18 @@ fn is_valid_substack_slug(raw: &str) -> bool {
         && raw
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn is_valid_dns_domain(host_lower: &str) -> bool {
+    if host_lower.is_empty()
+        || host_lower.len() > 253
+        || !host_lower.contains('.')
+        || host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+    {
+        return false;
+    }
+    host_lower.split('.').all(is_valid_substack_slug)
 }
 
 /// Normalizes a user-entered Substack publication identifier or URL (`"alexis"`,
@@ -90,22 +103,22 @@ pub fn normalize_substack_publication_url(raw: &str) -> Result<String, Integrati
             "Substack publication URL must use a domain name.".into(),
         ));
     };
+    if parsed.port().is_some() {
+        return Err(IntegrationError::Protocol(
+            "Substack publication URL must not specify a non-default port.".into(),
+        ));
+    }
     let host_lower = domain.trim_end_matches('.').to_ascii_lowercase();
-    if !host_lower.contains('.')
+    if !is_valid_dns_domain(&host_lower)
         || host_lower == "substack.com"
         || host_lower == "www.substack.com"
-        || host_lower == "localhost"
     {
         return Err(IntegrationError::Protocol(
             "Enter your publication URL (for example yourname.substack.com), not substack.com."
                 .into(),
         ));
     }
-    if let Some(port) = parsed.port() {
-        Ok(format!("https://{host_lower}:{port}"))
-    } else {
-        Ok(format!("https://{host_lower}"))
-    }
+    Ok(format!("https://{host_lower}"))
 }
 
 fn default_name_for_origin(origin: &str) -> String {
