@@ -240,6 +240,7 @@ where
 
         let state = BlockPassState {
             block_idx: idx,
+            block_id: block_arc.id,
             block_y: col_y,
             indent_x: col_metrics.inner_left_px,
             cursor_in_block: is_active.then_some(args.active_pos.offset),

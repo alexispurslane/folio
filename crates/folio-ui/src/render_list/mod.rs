@@ -249,6 +249,7 @@ pub(super) struct ProsePlacement {
 
 pub(super) struct BlockPassState {
     pub(super) block_idx: usize,
+    pub(super) block_id: u64,
     pub(super) block_y: f32,
     pub(super) indent_x: f32,
     pub(super) cursor_in_block: Option<usize>,
@@ -653,6 +654,7 @@ where
 
         let state = BlockPassState {
             block_idx,
+            block_id: block_arc.id,
             block_y: block_y_f32,
             indent_x,
             cursor_in_block: is_active.then_some(active_pos.offset),
@@ -990,6 +992,7 @@ where
             &MediaBlockSpec {
                 kind,
                 block_idx: state.block_idx,
+                block_id: state.block_id,
                 alt,
                 path,
                 block_y: state.block_y,

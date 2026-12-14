@@ -31,6 +31,7 @@ pub(super) enum MediaBlockKind {
 pub(super) struct MediaBlockSpec<'a> {
     pub(super) kind: MediaBlockKind,
     pub(super) block_idx: usize,
+    pub(super) block_id: u64,
     pub(super) alt: &'a str,
     pub(super) path: &'a str,
     pub(super) block_y: f32,
@@ -320,6 +321,7 @@ where
         }),
         MediaBlockKind::Video => ctx.video_rects.push(VisibleVideoRect {
             block_idx: spec.block_idx,
+            block_id: spec.block_id,
             path: trimmed_path.to_owned(),
             x: img_x,
             y: img_y,

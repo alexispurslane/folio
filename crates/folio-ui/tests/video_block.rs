@@ -214,6 +214,7 @@ fn video_block_renders_in_doc_map_and_simulator_with_inline_play_mute_and_replac
         enable_firefox_watcher: false,
         load_sync_creds: false,
     });
+    app.flush_background_workers_sync();
     let pane_id = app.inspect_ui_state().focused_pane;
 
     // Hovering the video block shows "Replace video…".
@@ -290,6 +291,7 @@ fn video_overlay_syncs_position_on_window_resize_and_captures_surface_clicks() {
         enable_firefox_watcher: false,
         load_sync_creds: false,
     });
+    app.flush_background_workers_sync();
 
     // 1. Delivering Window::Resized(1440x900) must immediately sync the pane width
     //    and publish ViewportChanged so the video overlay aligns without needing hover.
@@ -387,5 +389,127 @@ fn video_overlay_syncs_position_on_window_resize_and_captures_surface_clicks() {
             Message::Document(DocumentSignal::Focused { .. } | DocumentSignal::LeftPressed { .. })
         )),
         "clicking video surface must not leak through to DocumentWidget, got {surface_msgs:?}"
+    );
+}
+
+#[test]
+fn regression_active_stream_pause_kills_slow_ffmpeg_immediately_without_blocking_ui() {
+    let dir = TempDir::new().expect("tempdir");
+    let mp4 = dir.path().join("slow_1fps.mp4");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=5:size=160x90:rate=1",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+        ])
+        .arg(&mp4)
+        .status()
+        .expect("ffmpeg must be available in PATH");
+    assert!(status.success(), "ffmpeg 1fps mp4 synthesis failed");
+
+    let loaded = probe_and_decode_poster(&mp4).expect("probe 1fps clip");
+    let mut session = VideoPlaybackSession::from_loaded(&loaded);
+    session.set_muted(true);
+    session.play();
+
+    // Wait for frame 1 so `ffmpeg -re` is now sleeping ~1.0s before emitting frame 2.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !session.poll_latest_frame() {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    let t0 = Instant::now();
+    session.pause();
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(300),
+        "VideoPlaybackSession::pause() blocked UI thread for {elapsed:?} waiting on ffmpeg -re"
+    );
+}
+
+#[test]
+fn regression_video_session_follows_block_id_across_edits_above_and_stops_on_delete_or_close() {
+    let dir = TempDir::new().expect("tempdir");
+    let mp4 = dir.path().join("demo.mp4");
+    synthesize_test_mp4(&mp4);
+    let md_path = dir.path().join("doc.md");
+    std::fs::write(
+        &md_path,
+        "# Video Demo\n\n<video src=\"demo.mp4\" title=\"Clip\" controls></video>\n",
+    )
+    .expect("write md");
+
+    let (mut app, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: shared_fonts(),
+        spell_dict: shared_spell_dict(),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![md_path],
+        settings_path: Some(dir.path().join("settings.json")),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    app.flush_background_workers_sync();
+    let pane_id = app.inspect_ui_state().focused_pane;
+
+    // 1. Start muted playback on block 1.
+    let _ = app.update(Message::VideoPlayer(VideoPlayerAction::ToggleMute {
+        pane_id,
+        block_idx: 1,
+    }));
+    let _ = app.update(Message::VideoPlayer(VideoPlayerAction::TogglePlay {
+        pane_id,
+        block_idx: 1,
+    }));
+    assert!(app.has_playing_video());
+
+    // 2. Insert a new block above the video (shifting video from block_idx 1 -> 2).
+    //    Toggling play at the new index 2 must pause the SAME session (not orphan block 1).
+    let doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
+    app.documents[&doc_id]
+        .doc
+        .edit(folio_core::EditOrigin::User, |doc| {
+            doc.insert_block(
+                1,
+                BlockData::Text {
+                    text: "Inserted above".into(),
+                },
+                folio_core::DocPos::new(1, 0),
+            );
+        });
+    let _ = app.update(Message::VideoPlayer(VideoPlayerAction::TogglePlay {
+        pane_id,
+        block_idx: 2,
+    }));
+    assert!(
+        !app.has_playing_video(),
+        "video session must follow stable BlockId across edits above instead of orphaning a stuck playing session"
+    );
+
+    // 3. Resume playback at block 2, then delete the video block -> Tick must prune and stop playback.
+    let _ = app.update(Message::VideoPlayer(VideoPlayerAction::TogglePlay {
+        pane_id,
+        block_idx: 2,
+    }));
+    assert!(app.has_playing_video());
+    app.documents[&doc_id]
+        .doc
+        .edit(folio_core::EditOrigin::User, |doc| {
+            let _ = doc.delete_block(2, folio_core::DocPos::new(1, 0));
+        });
+    let _ = app.update(Message::VideoPlayer(VideoPlayerAction::Tick));
+    assert!(
+        !app.has_playing_video(),
+        "deleting a playing video block must stop and prune its playback session"
     );
 }

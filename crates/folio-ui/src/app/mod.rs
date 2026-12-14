@@ -1435,8 +1435,8 @@ impl FolioApp {
         }
         self.push_motion_subscriptions(&mut subs);
 
-        // Poll embedded video decoders at ~30 fps only while at least one video is playing.
-        if self.has_playing_video() {
+        // Poll embedded video decoders at ~30 fps only while at least one video is playing or seeking.
+        if self.has_active_video_work() {
             subs.push(
                 time::every(Duration::from_millis(33))
                     .map(|_| Message::VideoPlayer(VideoPlayerAction::Tick)),

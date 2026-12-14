@@ -167,6 +167,12 @@ impl FolioApp {
             removed_docs.insert(tab.doc_id);
             false
         });
+        self.media
+            .video_players
+            .retain(|(tab_id, _), _| live.contains(tab_id));
+        self.media
+            .video_block_hints
+            .retain(|(tab_id, _), _| live.contains(tab_id));
         for doc_id in removed_docs {
             let still_open = self.tab_models.values().any(|tab| tab.doc_id == doc_id);
             if !still_open {
@@ -350,6 +356,7 @@ impl FolioApp {
                 if is_video {
                     videos.push(VisibleVideoRect {
                         block_idx: idx,
+                        block_id: doc.block(idx).id,
                         path: key.to_owned(),
                         x,
                         y,
@@ -1154,6 +1161,7 @@ impl FolioApp {
             });
         }
         self.clamp_tab_models_for_doc(doc_id, total_blocks);
+        self.prune_stale_video_sessions();
         self.record_session_word_delta(old_words, new_words);
         self.record_typed_words(delta as u64);
         self.on_document_edited_for_autosave(doc_id);

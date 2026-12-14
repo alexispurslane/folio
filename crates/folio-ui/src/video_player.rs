@@ -8,7 +8,7 @@ use iced::widget::image;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -27,7 +27,7 @@ pub struct VideoMetadata {
 }
 
 /// Cached poster frame and video stream dimensions loaded for a video path.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LoadedVideo {
     pub path: PathBuf,
     pub meta: VideoMetadata,
@@ -175,12 +175,12 @@ pub fn probe_and_decode_poster(path: &Path) -> Result<LoadedVideo, String> {
     })
 }
 
-fn decode_single_frame_handle(
+fn decode_single_frame_rgba(
     path: &Path,
     position_secs: f64,
     decode_w: u32,
     decode_h: u32,
-) -> Result<image::Handle, String> {
+) -> Result<Vec<u8>, String> {
     let scale_filter = format!("scale={decode_w}:{decode_h}");
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-v", "error"]);
@@ -207,7 +207,16 @@ fn decode_single_frame_handle(
     if !output.status.success() || output.stdout.len() < expected {
         return Err("ffmpeg did not produce a complete RGBA frame".to_owned());
     }
-    let rgba = output.stdout[..expected].to_vec();
+    Ok(output.stdout[..expected].to_vec())
+}
+
+fn decode_single_frame_handle(
+    path: &Path,
+    position_secs: f64,
+    decode_w: u32,
+    decode_h: u32,
+) -> Result<image::Handle, String> {
+    let rgba = decode_single_frame_rgba(path, position_secs, decode_w, decode_h)?;
     Ok(image::Handle::from_rgba(decode_w, decode_h, rgba))
 }
 
@@ -216,11 +225,13 @@ struct StreamShared {
     latest_rgba: Option<Vec<u8>>,
     position_secs: f64,
     finished: bool,
+    errored: bool,
 }
 
 struct ActiveStream {
     stop: Arc<AtomicBool>,
     shared: Arc<Mutex<StreamShared>>,
+    video_child: Arc<Mutex<Option<Child>>>,
     audio_child: Option<Child>,
     worker: Option<JoinHandle<()>>,
 }
@@ -228,12 +239,28 @@ struct ActiveStream {
 impl ActiveStream {
     fn stop_and_cleanup(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if let Some(mut audio) = self.audio_child.take() {
+        // Kill both subprocesses before joining the decode worker so a slow `ffmpeg -re`
+        // wait or stalled container immediately unblocks `stdout.read_exact` with EOF.
+        let mut video_child = self
+            .video_child
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(ref mut child) = video_child {
+            let _ = child.kill();
+        }
+        let mut audio_child = self.audio_child.take();
+        if let Some(ref mut audio) = audio_child {
             let _ = audio.kill();
-            let _ = audio.wait();
         }
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
+        }
+        if let Some(mut child) = video_child {
+            let _ = child.wait();
+        }
+        if let Some(mut audio) = audio_child {
+            let _ = audio.wait();
         }
     }
 }
@@ -242,6 +269,11 @@ impl Drop for ActiveStream {
     fn drop(&mut self) {
         self.stop_and_cleanup();
     }
+}
+
+struct PendingPausedSeek {
+    seq: u64,
+    rgba: Vec<u8>,
 }
 
 /// Interactive playback session for one embedded Video block.
@@ -256,6 +288,9 @@ pub struct VideoPlaybackSession {
     playing: bool,
     muted: bool,
     stream: Option<ActiveStream>,
+    seek_seq: Arc<AtomicU64>,
+    completed_seek_seq: Arc<AtomicU64>,
+    pending_seek: Arc<Mutex<Option<PendingPausedSeek>>>,
 }
 
 impl VideoPlaybackSession {
@@ -271,6 +306,9 @@ impl VideoPlaybackSession {
             playing: false,
             muted: false,
             stream: None,
+            seek_seq: Arc::new(AtomicU64::new(0)),
+            completed_seek_seq: Arc::new(AtomicU64::new(0)),
+            pending_seek: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -280,6 +318,21 @@ impl VideoPlaybackSession {
 
     pub fn is_playing(&self) -> bool {
         self.playing
+    }
+
+    /// Returns `true` while an asynchronous paused seek frame decode is still in flight.
+    pub fn has_pending_seek(&self) -> bool {
+        self.completed_seek_seq.load(Ordering::Acquire) < self.seek_seq.load(Ordering::Acquire)
+            || self
+                .pending_seek
+                .lock()
+                .ok()
+                .is_some_and(|slot| slot.is_some())
+    }
+
+    /// Returns `true` when this session needs periodic frame polling (`playing` or pending seek).
+    pub fn needs_tick(&self) -> bool {
+        self.playing || self.has_pending_seek()
     }
 
     pub fn is_muted(&self) -> bool {
@@ -319,6 +372,7 @@ impl VideoPlaybackSession {
         if self.meta.duration_secs > 0.0 && self.position_secs >= self.meta.duration_secs - 0.05 {
             self.position_secs = 0.0;
         }
+        self.cancel_paused_seek();
         self.playing = true;
         self.restart_stream_at(self.position_secs);
     }
@@ -340,41 +394,89 @@ impl VideoPlaybackSession {
         }
     }
 
+    fn cancel_paused_seek(&self) {
+        let next = self.seek_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        self.completed_seek_seq.fetch_max(next, Ordering::AcqRel);
+        if let Ok(mut slot) = self.pending_seek.lock() {
+            *slot = None;
+        }
+    }
+
     pub fn seek(&mut self, target_secs: f64) {
         let clamped = clamp_seek_secs(target_secs, self.meta.duration_secs);
         self.position_secs = clamped;
         if self.playing {
             self.restart_stream_at(clamped);
         } else if clamped <= 0.01 {
+            self.cancel_paused_seek();
             self.current_frame = self.poster.clone();
-        } else if let Ok(frame) =
-            decode_single_frame_handle(&self.path, clamped, self.decode_w, self.decode_h)
-        {
-            self.current_frame = frame;
+        } else {
+            let seq = self.seek_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            let seek_seq = Arc::clone(&self.seek_seq);
+            let completed_seq = Arc::clone(&self.completed_seek_seq);
+            let pending = Arc::clone(&self.pending_seek);
+            let path = self.path.clone();
+            let (decode_w, decode_h) = (self.decode_w, self.decode_h);
+            let spawned = thread::Builder::new()
+                .name("folio-video-seek".into())
+                .spawn(move || {
+                    if seek_seq.load(Ordering::Acquire) == seq
+                        && let Ok(rgba) =
+                            decode_single_frame_rgba(&path, clamped, decode_w, decode_h)
+                        && seek_seq.load(Ordering::Acquire) == seq
+                        && let Ok(mut slot) = pending.lock()
+                    {
+                        *slot = Some(PendingPausedSeek { seq, rgba });
+                    }
+                    completed_seq.fetch_max(seq, Ordering::AcqRel);
+                });
+            if spawned.is_err() {
+                self.completed_seek_seq.fetch_max(seq, Ordering::AcqRel);
+            }
         }
     }
 
     /// Pulls the newest decoded frame from the background worker. Returns `true` when the
     /// displayed frame or playback state changed.
     pub fn poll_latest_frame(&mut self) -> bool {
-        let Some(ref active) = self.stream else {
-            return false;
-        };
-        let (next_rgba, next_pos, finished) = {
-            let Ok(mut guard) = active.shared.lock() else {
-                return false;
-            };
-            (guard.latest_rgba.take(), guard.position_secs, guard.finished)
-        };
         let mut changed = false;
+        let current_seek = self.seek_seq.load(Ordering::Acquire);
+        let ready_seek = self
+            .pending_seek
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(seek_frame) = ready_seek
+            && seek_frame.seq == current_seek
+            && !self.playing
+        {
+            self.current_frame =
+                image::Handle::from_rgba(self.decode_w, self.decode_h, seek_frame.rgba);
+            changed = true;
+        }
+
+        let Some(ref active) = self.stream else {
+            return changed;
+        };
+        let (next_rgba, next_pos, finished, errored) = {
+            let Ok(mut guard) = active.shared.lock() else {
+                return changed;
+            };
+            (
+                guard.latest_rgba.take(),
+                guard.position_secs,
+                guard.finished,
+                guard.errored,
+            )
+        };
         if let Some(rgba) = next_rgba {
             self.current_frame = image::Handle::from_rgba(self.decode_w, self.decode_h, rgba);
             self.position_secs = clamp_seek_secs(next_pos, self.meta.duration_secs);
             changed = true;
         }
-        if finished {
+        if finished || errored {
             self.playing = false;
-            if self.meta.duration_secs > 0.0 {
+            if finished && !errored && self.meta.duration_secs > 0.0 {
                 self.position_secs = self.meta.duration_secs;
             }
             self.stream = None;
@@ -390,7 +492,9 @@ impl VideoPlaybackSession {
             latest_rgba: None,
             position_secs: start_secs,
             finished: false,
+            errored: false,
         }));
+        let video_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
 
         let audio_child = if !self.muted {
             Command::new("ffplay")
@@ -422,16 +526,18 @@ impl VideoPlaybackSession {
         };
         let stop_bg = Arc::clone(&stop);
         let shared_bg = Arc::clone(&shared);
+        let video_child_bg = Arc::clone(&video_child);
         let worker = thread::Builder::new()
             .name("folio-video-decode".into())
             .spawn(move || {
-                run_video_decode_loop(&job, &stop_bg, &shared_bg);
+                run_video_decode_loop(&job, &stop_bg, &shared_bg, &video_child_bg);
             })
             .ok();
 
         self.stream = Some(ActiveStream {
             stop,
             shared,
+            video_child,
             audio_child,
             worker,
         });
@@ -446,7 +552,15 @@ struct DecodeJob {
     playback_fps: f64,
 }
 
-fn run_video_decode_loop(job: &DecodeJob, stop: &AtomicBool, shared: &Mutex<StreamShared>) {
+fn run_video_decode_loop(
+    job: &DecodeJob,
+    stop: &AtomicBool,
+    shared: &Mutex<StreamShared>,
+    video_child: &Mutex<Option<Child>>,
+) {
+    if stop.load(Ordering::Acquire) {
+        return;
+    }
     let vf = format!(
         "scale={}:{},fps={:.3}",
         job.decode_w, job.decode_h, job.playback_fps
@@ -466,7 +580,7 @@ fn run_video_decode_loop(job: &DecodeJob, stop: &AtomicBool, shared: &Mutex<Stre
         .spawn()
     else {
         if let Ok(mut s) = shared.lock() {
-            s.finished = true;
+            s.errored = true;
         }
         return;
     };
@@ -475,10 +589,20 @@ fn run_video_decode_loop(job: &DecodeJob, stop: &AtomicBool, shared: &Mutex<Stre
         let _ = child.kill();
         let _ = child.wait();
         if let Ok(mut s) = shared.lock() {
-            s.finished = true;
+            s.errored = true;
         }
         return;
     };
+
+    if let Ok(mut slot) = video_child.lock() {
+        if stop.load(Ordering::Acquire) {
+            drop(slot);
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+        *slot = Some(child);
+    }
 
     let frame_bytes = (job.decode_w as usize) * (job.decode_h as usize) * 4;
     let mut frame_index = 0u64;
@@ -498,11 +622,25 @@ fn run_video_decode_loop(job: &DecodeJob, stop: &AtomicBool, shared: &Mutex<Stre
         }
     }
 
-    let _ = child.kill();
-    let _ = child.wait();
+    let exit_ok = if let Ok(mut slot) = video_child.lock() {
+        if let Some(mut child) = slot.take() {
+            if stop.load(Ordering::Acquire) {
+                let _ = child.kill();
+            }
+            child.wait().is_ok_and(|st| st.success())
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     if !stop.load(Ordering::Acquire)
         && let Ok(mut s) = shared.lock()
     {
-        s.finished = true;
+        if exit_ok {
+            s.finished = true;
+        } else {
+            s.errored = true;
+        }
     }
 }

@@ -62,6 +62,10 @@ pub enum WorkerEvent {
     },
     SearchUpdated { revision: u64 },
     FaviconReady { domain: String, bytes: Vec<u8> },
+    VideoPosterReady {
+        key: String,
+        loaded: Option<Box<crate::video_player::LoadedVideo>>,
+    },
     FrameGeometryReady(Box<FrameGeometryUpdate>),
     PaneViewportSized { tab_id: u64, width: f32, height: f32 },
     AutosaveCompleted {
@@ -171,6 +175,7 @@ struct CoalesceSlots {
     script_pages_idx: HashMap<u64, usize>,
     cite_idx: HashMap<u64, usize>,
     favicon_idx: HashMap<String, usize>,
+    video_poster_idx: HashMap<String, usize>,
     cite_index_replace_idx: Option<usize>,
     cite_index_usages_idx: Option<usize>,
     system_fonts_idx: Option<usize>,
@@ -323,6 +328,16 @@ impl CoalesceSlots {
                     self.out.push(Some(WorkerEvent::SearchUpdated { revision }));
                 }
             }
+            ev @ (WorkerEvent::FaviconReady { .. }
+            | WorkerEvent::VideoPosterReady { .. }
+            | WorkerEvent::FrameGeometryReady(_)
+            | WorkerEvent::PaneViewportSized { .. }
+            | WorkerEvent::AutosaveCompleted { .. }) => self.push_media_or_frame(ev),
+        }
+    }
+
+    fn push_media_or_frame(&mut self, ev: WorkerEvent) {
+        match ev {
             WorkerEvent::FaviconReady { domain, bytes } => {
                 let key = domain.clone();
                 coalesce_keyed_event(
@@ -330,6 +345,15 @@ impl CoalesceSlots {
                     &mut self.favicon_idx,
                     key,
                     WorkerEvent::FaviconReady { domain, bytes },
+                );
+            }
+            WorkerEvent::VideoPosterReady { key, loaded } => {
+                let map_key = key.clone();
+                coalesce_keyed_event(
+                    &mut self.out,
+                    &mut self.video_poster_idx,
+                    map_key,
+                    WorkerEvent::VideoPosterReady { key, loaded },
                 );
             }
             WorkerEvent::FrameGeometryReady(geom) => {
@@ -357,9 +381,7 @@ impl CoalesceSlots {
                     },
                 );
             }
-            ev @ WorkerEvent::AutosaveCompleted { .. } => {
-                self.out.push(Some(ev));
-            }
+            ev => self.out.push(Some(ev)),
         }
     }
 }

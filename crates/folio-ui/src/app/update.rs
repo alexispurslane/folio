@@ -466,6 +466,9 @@ impl FolioApp {
                     .insert(domain, image::Handle::from_bytes(bytes));
                 Task::none()
             }
+            WorkerEvent::VideoPosterReady { key, loaded } => {
+                self.handle_video_poster_ready(key, loaded)
+            }
             WorkerEvent::FrameGeometryReady(geom) => {
                 let tab_id = TabId(geom.tab_id);
                 let new_epoch = self

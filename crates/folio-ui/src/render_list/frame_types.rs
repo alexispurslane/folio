@@ -185,6 +185,7 @@ pub struct VisibleImageRect {
 #[derive(Debug, Clone, PartialEq)]
 pub struct VisibleVideoRect {
     pub block_idx: usize,
+    pub block_id: u64,
     pub path: String,
     pub x: f32,
     pub y: f32,

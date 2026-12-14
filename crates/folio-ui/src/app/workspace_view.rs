@@ -146,16 +146,19 @@ impl FolioApp {
                 ));
             }
         }
-        for vid_rect in &visible_videos {
-            if let Some(loaded) = self.media.video_cache.get(&vid_rect.path) {
-                let vid_widget = self.view_video_overlay(pane_id, vid_rect, loaded);
-                media_stack = media_stack.push(UnclampedPin::new(
-                    vid_widget,
-                    vid_rect.x,
-                    vid_rect.y,
-                    vid_rect.width,
-                    vid_rect.height,
-                ));
+        if let Some(entry) = active_entry {
+            for vid_rect in &visible_videos {
+                if let Some(loaded) = self.media.video_cache.get(&vid_rect.path) {
+                    let vid_widget =
+                        self.view_video_overlay(pane_id, entry.tab_id, vid_rect, loaded);
+                    media_stack = media_stack.push(UnclampedPin::new(
+                        vid_widget,
+                        vid_rect.x,
+                        vid_rect.y,
+                        vid_rect.width,
+                        vid_rect.height,
+                    ));
+                }
             }
         }
 

@@ -1,18 +1,19 @@
 //! Inline playable Video block lifecycle, poster loading, playback actions, and control bar view.
 
-use super::{FolioApp, Message};
+use super::{FolioApp, Message, WorkerEvent};
 use crate::icons;
 use crate::kit;
 use crate::render_list::VisibleVideoRect;
 use crate::video_player::{
     LoadedVideo, VideoPlaybackSession, format_video_time, probe_and_decode_poster,
 };
-use crate::workspace::PaneId;
+use crate::workspace::{PaneId, TabId};
 use folio_core::BlockData;
 use iced::widget::{
     Id, button, column, container, image, mouse_area, opaque, row, slider, space, stack, text,
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Task, Vector};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -39,10 +40,40 @@ pub enum VideoPlayerAction {
     Tick,
 }
 
+fn locate_live_video_block_idx(
+    doc: &folio_core::DocumentBuffer,
+    block_id: u64,
+    visible_hit: Option<usize>,
+    hint: usize,
+) -> Option<usize> {
+    if let Some(idx) = visible_hit
+        && idx < doc.block_count()
+        && doc.block(idx).id == block_id
+    {
+        return matches!(doc.block(idx).data, BlockData::Video { .. }).then_some(idx);
+    }
+    let lo = hint.saturating_sub(32);
+    let hi = hint.saturating_add(33).min(doc.block_count());
+    doc.iter_blocks(lo..hi).enumerate().find_map(|(offset, b)| {
+        (b.id == block_id && matches!(b.data, BlockData::Video { .. })).then_some(lo + offset)
+    })
+}
+
 impl FolioApp {
     /// Returns `true` when at least one embedded Video block is actively playing.
     pub fn has_playing_video(&self) -> bool {
-        self.media.video_players.values().any(VideoPlaybackSession::is_playing)
+        self.media
+            .video_players
+            .values()
+            .any(VideoPlaybackSession::is_playing)
+    }
+
+    /// Returns `true` when any embedded Video block is playing or awaiting a background seek frame.
+    pub(super) fn has_active_video_work(&self) -> bool {
+        self.media
+            .video_players
+            .values()
+            .any(VideoPlaybackSession::needs_tick)
     }
 
     pub(super) fn resolve_video_path(&self, raw_path: &str, base_dir: Option<&Path>) -> PathBuf {
@@ -56,21 +87,114 @@ impl FolioApp {
         }
     }
 
+    /// Schedules asynchronous `ffprobe` + poster decode off the UI thread so opening or scrolling
+    /// a document with embedded videos never stalls input.
     pub(super) fn ensure_video_loaded(&mut self, raw_path: &str, base_dir: Option<&Path>) {
         let key = raw_path.trim();
-        if key.is_empty() || self.media.video_cache.contains_key(key) {
+        if key.is_empty()
+            || self.media.video_cache.contains_key(key)
+            || self.media.video_loading.contains(key)
+            || self.media.video_failed.contains(key)
+        {
             return;
         }
         let resolved = self.resolve_video_path(key, base_dir);
-        let Ok(loaded) = probe_and_decode_poster(&resolved) else {
-            return;
+        let key_owned = key.to_owned();
+        self.media.video_loading.insert(key_owned.clone());
+        let tx = self.worker_events_tx.clone();
+        if std::thread::Builder::new()
+            .name("folio-video-probe".into())
+            .spawn(move || {
+                let loaded = probe_and_decode_poster(&resolved).ok().map(Box::new);
+                let _ = tx.send(WorkerEvent::VideoPosterReady {
+                    key: key_owned,
+                    loaded,
+                });
+            })
+            .is_err()
+        {
+            self.media.video_loading.remove(key);
+        }
+    }
+
+    pub(super) fn handle_video_poster_ready(
+        &mut self,
+        key: String,
+        loaded: Option<Box<LoadedVideo>>,
+    ) -> Task<Message> {
+        self.media.video_loading.remove(&key);
+        let Some(loaded) = loaded else {
+            self.media.video_failed.insert(key);
+            return Task::none();
         };
+        self.media.video_failed.remove(&key);
         let mut next_dims = (**self.services.image_dimensions.load()).clone();
-        next_dims.insert(key.to_owned(), (loaded.meta.width, loaded.meta.height));
+        next_dims.insert(key.clone(), (loaded.meta.width, loaded.meta.height));
         self.services.image_dimensions.store(Arc::new(next_dims));
-        self.media.video_cache.insert(key.to_owned(), loaded);
+        self.media.video_cache.insert(key, *loaded);
         for tab in self.tab_models.values_mut() {
             tab.images_layout_epoch = tab.images_layout_epoch.saturating_add(1);
+        }
+        Task::none()
+    }
+
+    /// Drops playback sessions whose tab closed or whose stable `BlockId` disappeared or ceased
+    /// to be a `BlockData::Video`, and pauses playing sessions that are inactive or scrolled offscreen.
+    /// Runs in strictly O(viewport) per active video session without scanning all blocks.
+    pub(super) fn prune_stale_video_sessions(&mut self) {
+        let active_tabs: HashSet<TabId> = self
+            .workspace
+            .pane_ids()
+            .into_iter()
+            .filter_map(|pid| self.workspace.active_tab_of(pid).map(|t| t.tab_id))
+            .collect();
+
+        let mut stale_keys: Vec<(TabId, u64)> = Vec::new();
+        let mut pause_keys: Vec<(TabId, u64)> = Vec::new();
+        let mut updated_hints: Vec<((TabId, u64), usize)> = Vec::new();
+        for (&(tab_id, block_id), session) in &self.media.video_players {
+            let Some(tab) = self.tab_models.get(&tab_id) else {
+                stale_keys.push((tab_id, block_id));
+                continue;
+            };
+            let visible_hit = tab
+                .visible_videos
+                .iter()
+                .find(|v| v.block_id == block_id)
+                .map(|v| v.block_idx);
+            let hint = self
+                .media
+                .video_block_hints
+                .get(&(tab_id, block_id))
+                .copied()
+                .unwrap_or(0);
+            let located = tab
+                .doc
+                .read(|doc| locate_live_video_block_idx(doc, block_id, visible_hit, hint));
+            let Some(live_idx) = located else {
+                stale_keys.push((tab_id, block_id));
+                continue;
+            };
+            updated_hints.push(((tab_id, block_id), live_idx));
+            if session.is_playing() {
+                let is_active_tab = active_tabs.contains(&tab_id);
+                let scrolled_offscreen = !tab.visible_blocks.is_empty() && visible_hit.is_none();
+                if !is_active_tab || scrolled_offscreen {
+                    pause_keys.push((tab_id, block_id));
+                }
+            }
+        }
+        for (key, idx) in updated_hints {
+            self.media.video_block_hints.insert(key, idx);
+        }
+        for key in stale_keys {
+            self.media.video_players.remove(&key);
+            self.media.video_block_hints.remove(&key);
+        }
+        for key in pause_keys {
+            if let Some(sess) = self.media.video_players.get_mut(&key) {
+                sess.pause();
+            }
         }
     }
 
@@ -79,13 +203,14 @@ impl FolioApp {
         pane_id: PaneId,
         block_idx: usize,
     ) -> Option<&mut VideoPlaybackSession> {
-        let doc_id = self.workspace.active_tab_of(pane_id)?.doc_id;
-        let raw_path = self.documents.get(&doc_id)?.doc.read(|doc| {
+        let (doc_id, tab_id) = self.active_tab_ids(pane_id)?;
+        let (block_id, raw_path) = self.documents.get(&doc_id)?.doc.read(|doc| {
             if block_idx >= doc.block_count() {
                 return None;
             }
-            match &doc.block(block_idx).data {
-                BlockData::Video { path, .. } => Some(path.trim().to_owned()),
+            let block = doc.block(block_idx);
+            match &block.data {
+                BlockData::Video { path, .. } => Some((block.id, path.trim().to_owned())),
                 _ => None,
             }
         })?;
@@ -97,14 +222,16 @@ impl FolioApp {
             .map(Path::to_path_buf);
         self.ensure_video_loaded(&raw_path, base_dir.as_deref());
         let loaded = self.media.video_cache.get(&raw_path)?.clone();
-        let key = (pane_id, block_idx);
+        let key = (tab_id, block_id);
+        self.media.video_block_hints.insert(key, block_idx);
         let needs_replace = self
             .media
             .video_players
             .get(&key)
             .is_none_or(|sess| sess.path() != loaded.path);
         if needs_replace {
-            self.media.video_players
+            self.media
+                .video_players
                 .insert(key, VideoPlaybackSession::from_loaded(&loaded));
         }
         self.media.video_players.get_mut(&key)
@@ -138,6 +265,7 @@ impl FolioApp {
                 self.replace_video_block_via_dialog(pane_id, block_idx)
             }
             VideoPlayerAction::Tick => {
+                self.prune_stale_video_sessions();
                 for session in self.media.video_players.values_mut() {
                     let _ = session.poll_latest_frame();
                 }
@@ -163,7 +291,14 @@ impl FolioApp {
             .and_then(|s| s.to_str())
             .unwrap_or("Video")
             .to_owned();
-        self.media.video_players.remove(&(pane_id, block_idx));
+        if let Some(block_id) = self.documents.get(&doc_id).and_then(|d| {
+            d.doc.read(|doc| {
+                (block_idx < doc.block_count()).then(|| doc.block(block_idx).id)
+            })
+        }) {
+            self.media.video_players.remove(&(tab_id, block_id));
+        }
+        self.media.video_failed.remove(stored_path.trim());
         let base_dir = self
             .documents
             .get(&doc_id)
@@ -186,11 +321,16 @@ impl FolioApp {
     pub(super) fn view_video_overlay<'a>(
         &'a self,
         pane_id: PaneId,
+        tab_id: TabId,
         rect: &VisibleVideoRect,
         loaded: &'a LoadedVideo,
     ) -> Element<'a, Message> {
         let p = self.settings.theme.palette();
-        let session = self.media.video_players.get(&(pane_id, rect.block_idx));
+        let session = self
+            .media
+            .video_players
+            .get(&(tab_id, rect.block_id))
+            .filter(|s| s.path() == loaded.path);
         let is_playing = session.is_some_and(VideoPlaybackSession::is_playing);
         let is_muted = session.is_some_and(VideoPlaybackSession::is_muted);
         let pos_secs = session.map_or(0.0, VideoPlaybackSession::position_secs);

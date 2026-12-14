@@ -373,7 +373,8 @@ impl FolioApp {
                     || self.services.citation_worker.has_pending_work()
                     || self.services.entity_worker.has_pending_work()
                     || self.services.screenplay_pagination_worker.has_pending_work()
-                    || self.services.height_worker.has_pending_work();
+                    || self.services.height_worker.has_pending_work()
+                    || !self.media.video_loading.is_empty();
                 if !busy {
                     break;
                 }
@@ -382,6 +383,9 @@ impl FolioApp {
                     thread::yield_now();
                 } else {
                     thread::sleep(std::time::Duration::from_millis(1));
+                }
+                if !self.media.video_loading.is_empty() {
+                    let _ = self.drain_worker_events_sync();
                 }
             }
             let drained = self.drain_worker_events_sync();
@@ -393,6 +397,7 @@ impl FolioApp {
                 && !self.services.entity_worker.has_pending_work()
                 && !self.services.screenplay_pagination_worker.has_pending_work()
                 && !self.services.height_worker.has_pending_work()
+                && self.media.video_loading.is_empty()
                 && !pending_writebacks
                 && !pending_events
             {
