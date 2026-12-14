@@ -17,6 +17,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tempfile::tempdir;
 
+fn assert_default_integration_settings(i: &IntegrationSettings) {
+    assert!(!i.local_firefox_archive_enabled);
+    assert!(!i.local_chrome_archive_enabled);
+    assert!(i.firefox_sync_enabled);
+    assert!(i.publishing.atproto_publishing_enabled);
+    assert!(i.publishing.substack_publishing_enabled);
+    assert!(i.updates.auto_check_updates);
+    assert!(i.updates.skipped_update_version.is_none());
+    assert!(i.default_publish_publications.is_empty());
+}
+
 #[test]
 fn settings_default_to_cua_keymap_and_spellcheck_enabled() {
     let s = AppSettings::default();
@@ -39,11 +50,7 @@ fn settings_default_to_cua_keymap_and_spellcheck_enabled() {
     assert_eq!(s.right_drawer_tab, RightDrawer::DocumentCitations);
     assert!(s.recent_files.is_empty());
     assert!(s.document_citations.is_empty());
-    assert!(s.integrations.local_firefox_archive_enabled);
-    assert!(s.integrations.firefox_sync_enabled);
-    assert!(s.integrations.publishing.atproto_publishing_enabled);
-    assert!(s.integrations.publishing.substack_publishing_enabled);
-    assert!(s.integrations.default_publish_publications.is_empty());
+    assert_default_integration_settings(&s.integrations);
 }
 
 #[test]
@@ -87,7 +94,7 @@ fn settings_round_trip_every_field_through_json_file_atomically() {
             autosave_enabled: false,
         },
         integrations: IntegrationSettings {
-            local_firefox_archive_enabled: false,
+            local_firefox_archive_enabled: true,
             local_chrome_archive_enabled: true,
             firefox_sync_enabled: false,
             publishing: folio_ui::PublishIntegrationSettings {
@@ -210,11 +217,7 @@ fn settings_migrates_legacy_active_drawer_and_deduplicates_capped_recent_files()
     s.clear_recent_files();
     assert!(s.recent_files.is_empty());
     assert!(s.document_citations.is_empty());
-    assert!(s.integrations.local_firefox_archive_enabled);
-    assert!(s.integrations.firefox_sync_enabled);
-    assert!(s.integrations.publishing.atproto_publishing_enabled);
-    assert!(s.integrations.publishing.substack_publishing_enabled);
-    assert!(s.integrations.default_publish_publications.is_empty());
+    assert_default_integration_settings(&s.integrations);
 }
 
 #[test]
@@ -1188,7 +1191,7 @@ fn integration_settings_skip_empty_defaults_and_sanitize_order() {
         !default_json.contains("default_publish_publications"),
         "empty default_publish_publications must be skipped in JSON: {default_json}"
     );
-    assert!(default_json.contains("\"local_firefox_archive_enabled\":true"));
+    assert!(default_json.contains("\"local_firefox_archive_enabled\":false"));
     assert!(default_json.contains("\"local_chrome_archive_enabled\":false"));
     assert!(default_json.contains("\"firefox_sync_enabled\":true"));
     assert!(default_json.contains("\"atproto_publishing_enabled\":true"));
@@ -1204,12 +1207,13 @@ fn integration_settings_skip_empty_defaults_and_sanitize_order() {
     fs::write(&legacy_path, r#"{"theme":"DarkInk"}"#).expect("write legacy");
     let loaded = AppSettings::load_from_path(&legacy_path);
     assert_eq!(loaded.integrations, IntegrationSettings::default());
+    assert!(!loaded.integrations.local_firefox_archive_enabled);
     assert!(!loaded.integrations.local_chrome_archive_enabled);
     assert!(loaded.integrations.updates.auto_check_updates);
 
     let dirty = AppSettings {
         integrations: IntegrationSettings {
-            local_firefox_archive_enabled: false,
+            local_firefox_archive_enabled: true,
             local_chrome_archive_enabled: true,
             firefox_sync_enabled: true,
             publishing: folio_ui::PublishIntegrationSettings {

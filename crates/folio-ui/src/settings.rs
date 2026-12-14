@@ -250,7 +250,7 @@ impl Default for UpdateSettings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IntegrationSettings {
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub local_firefox_archive_enabled: bool,
     #[serde(default)]
     pub local_chrome_archive_enabled: bool,
@@ -269,7 +269,7 @@ pub struct IntegrationSettings {
 impl Default for IntegrationSettings {
     fn default() -> Self {
         Self {
-            local_firefox_archive_enabled: true,
+            local_firefox_archive_enabled: false,
             local_chrome_archive_enabled: false,
             firefox_sync_enabled: true,
             publishing: PublishIntegrationSettings::default(),

@@ -909,6 +909,15 @@ pub const PALETTE_COMMANDS: &[PaletteCommandSpec] = &[
         84,
     ),
     cmd!(
+        PaletteCommandId::SettingsUpdates,
+        "settings.updates",
+        "Settings: Updates",
+        "updates appimage version release check github",
+        Some("Settings > Updates"),
+        (None, None),
+        84,
+    ),
+    cmd!(
         PaletteCommandId::PublishStandardSite,
         "publish.standard_site",
         "Publish",

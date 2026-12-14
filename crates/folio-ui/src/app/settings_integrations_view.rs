@@ -28,7 +28,7 @@ impl FolioApp {
         let atproto_row = self.view_settings_atproto_row(p);
         let substack_row = self.view_settings_substack_row(p);
 
-        let services = kit::topic_section(
+        kit::topic_section(
             "Connected services",
             kit::grouped_card(
                 vec![
@@ -41,16 +41,10 @@ impl FolioApp {
                 p,
             ),
             p,
-        );
-        let updates = self.view_settings_updates_section(p);
-
-        column![services, updates].spacing(18).into()
+        )
     }
 
     fn view_settings_local_firefox_row(&self, p: ThemePalette) -> Element<'_, Message> {
-        let snap = self.citations_ui.search_index.load();
-        let bm_count = snap.bookmarks_count();
-        let hist_count = snap.history_count();
         let toggle = kit::with_id(
             SETTINGS_LOCAL_FIREFOX_CHECKBOX_ID,
             kit::checkbox_option(
@@ -62,11 +56,9 @@ impl FolioApp {
         );
         column![
             toggle,
-            text(format!(
-                "Watch Firefox, Zen, Waterfox, LibreWolf, Floorp, and Mullvad profiles ({bm_count} bookmarks · {hist_count} history entries)."
-            ))
-            .size(11.0)
-            .color(kit::rgba(p.muted_ink)),
+            text("Watch Firefox, Zen, Waterfox, LibreWolf, Floorp, and Mullvad profiles for bookmarks and history.")
+                .size(11.0)
+                .color(kit::rgba(p.muted_ink)),
         ]
         .spacing(4)
         .into()

@@ -1,5 +1,5 @@
 //! Linux AppImage auto-update controller, calm status-bar indicator, anchored update popover,
-//! and Settings > Integrations update section.
+//! and dedicated `Settings > Updates` page.
 
 use super::{ActiveOverlay, FolioApp, Message};
 use crate::theme::ThemePalette;
@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+pub const SETTINGS_NAV_UPDATES_ID: &str = "settings-nav-updates";
 pub const STATUS_UPDATE_TRIGGER_ID: &str = "status-update-trigger";
 pub const UPDATE_POPOVER_ID: &str = "update-popover";
 pub const UPDATE_POPOVER_INSTALL_ID: &str = "update-popover-install";
@@ -473,6 +474,10 @@ impl FolioApp {
         matches!(self.app_update.phase, UpdatePhase::ReadyToRestart(_))
     }
 
+    pub fn is_appimage_updater_configured(&self) -> bool {
+        self.app_update.is_appimage()
+    }
+
     pub fn set_appimage_updater_for_tests(&mut self, config: Option<UpdaterConfig>) {
         self.app_update = AppUpdateUiState::new(config);
     }
@@ -527,10 +532,14 @@ impl FolioApp {
             _ => return None,
         };
 
-        let halo = kit::rgba(p.paper_recessed);
+        let halo = kit::rgba(if active {
+            p.selection
+        } else {
+            p.paper_recessed
+        });
         let dot = container(space::horizontal())
-            .width(Length::Fixed(5.5))
-            .height(Length::Fixed(5.5))
+            .width(Length::Fixed(5.0))
+            .height(Length::Fixed(5.0))
             .style(move |_| container::Style {
                 background: Some(Background::Color(dot_color)),
                 border: Border {
@@ -542,32 +551,53 @@ impl FolioApp {
             });
 
         let badged_icon = stack![
-            container(icons::icon_svg(icons::CIRCLE_ARROW_UP_SVG, 13.5, icon_color))
-                .width(Length::Fixed(16.0))
-                .height(Length::Fixed(16.0))
+            container(icons::icon_svg(icons::CIRCLE_ARROW_UP_SVG, 14.0, icon_color))
+                .width(Length::Fixed(22.0))
+                .height(Length::Fixed(22.0))
                 .align_x(iced::alignment::Horizontal::Center)
                 .align_y(iced::alignment::Vertical::Center),
             container(dot)
-                .width(Length::Fixed(16.0))
-                .height(Length::Fixed(16.0))
+                .width(Length::Fixed(22.0))
+                .height(Length::Fixed(22.0))
+                .padding(Padding {
+                    top: 3.0,
+                    right: 3.0,
+                    bottom: 0.0,
+                    left: 0.0,
+                })
                 .align_x(iced::alignment::Horizontal::Right)
                 .align_y(iced::alignment::Vertical::Top),
         ];
 
-        let mut inner = row![badged_icon].spacing(4).align_y(Alignment::Center);
-        if let Some(pct) = progress_pct {
-            inner = inner.push(
-                text(format!("{pct}%"))
-                    .size(10.5)
-                    .color(kit::rgba(p.muted_ink)),
-            );
-        }
+        let trigger_btn = if let Some(pct) = progress_pct {
+            button(
+                row![
+                    badged_icon,
+                    text(format!("{pct}%"))
+                        .size(10.5)
+                        .color(kit::rgba(p.muted_ink)),
+                ]
+                .spacing(3)
+                .align_y(Alignment::Center),
+            )
+            .height(Length::Fixed(22.0))
+            .padding(Padding {
+                top: 0.0,
+                right: 6.0,
+                bottom: 0.0,
+                left: 0.0,
+            })
+        } else {
+            button(badged_icon)
+                .width(Length::Fixed(22.0))
+                .height(Length::Fixed(22.0))
+                .padding(0)
+        };
 
         Some(kit::with_id(
             STATUS_UPDATE_TRIGGER_ID,
-            button(inner)
-                .padding([1, 4])
-                .style(move |_, status| kit::chrome_toggle_style(active, status, p))
+            trigger_btn
+                .style(move |_, status| status_update_trigger_style(active, status, p))
                 .on_press(Message::Update(UpdateAction::TogglePopover)),
         ))
     }
@@ -804,8 +834,9 @@ impl FolioApp {
         }
     }
 
-    /// `App updates` section rendered inside `Settings > Integrations`.
-    pub(super) fn view_settings_updates_section(&self, p: ThemePalette) -> Element<'_, Message> {
+    /// Dedicated `Settings > Updates` tab view.
+    pub(super) fn view_settings_updates(&self) -> Element<'_, Message> {
+        let p = self.settings.theme.palette();
         let current_ver = self
             .app_update
             .config
@@ -813,57 +844,96 @@ impl FolioApp {
             .map(|c| c.current_version.to_string())
             .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
 
-        let row_el: Element<'_, Message> = if !self.app_update.is_appimage() {
-            column![
-                text("AppImage updates")
-                    .size(12.5)
-                    .color(kit::rgba(p.ink)),
-                text(format!(
-                    "Folio v{current_ver} · Automatic updates apply to Linux AppImage builds."
-                ))
-                .size(11.0)
-                .color(kit::rgba(p.muted_ink)),
-            ]
-            .spacing(3)
-            .into()
-        } else {
-            let toggle = kit::with_id(
-                SETTINGS_AUTO_UPDATE_CHECKBOX_ID,
-                kit::checkbox_option(
-                    self.settings.integrations.updates.auto_check_updates,
-                    "Automatically check for AppImage updates",
-                    |v| Message::Update(UpdateAction::SetAutoCheckEnabled(v)),
+        let (intro, rows): (&str, Vec<Element<'_, Message>>) = if !self.app_update.is_appimage() {
+            let row_el = row![
+                column![
+                    text(format!("Folio v{current_ver}"))
+                        .size(12.5)
+                        .font(kit::ui_font_semibold())
+                        .color(kit::rgba(p.ink)),
+                    text("Automatic updates are managed outside Folio for this installation.")
+                        .size(11.0)
+                        .color(kit::rgba(p.muted_ink)),
+                ]
+                .spacing(3)
+                .width(Length::Fill),
+                kit::secondary_button(
+                    "GitHub Releases",
+                    Message::Update(UpdateAction::OpenReleasePage),
                     p,
                 ),
-            );
-            let (status_text, is_error, action_btn) = self.settings_update_status(&current_ver, p);
-            row![
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .into();
+            (
+                "Automatic in-place updates apply to Linux AppImage builds. Packages installed through Nix, Homebrew, or your distribution update through their package manager.",
+                vec![row_el],
+            )
+        } else {
+            let (status_text, is_error, action_btn) = self.settings_update_status(p);
+            let status_row: Element<'_, Message> = row![
                 column![
-                    toggle,
+                    text(format!("Folio v{current_ver}"))
+                        .size(12.5)
+                        .font(kit::ui_font_semibold())
+                        .color(kit::rgba(p.ink)),
                     text(status_text)
                         .size(11.0)
                         .color(kit::rgba(if is_error { p.spell_error } else { p.muted_ink })),
                 ]
-                .spacing(4)
+                .spacing(3)
                 .width(Length::Fill),
                 action_btn,
             ]
             .spacing(12)
             .align_y(Alignment::Center)
-            .into()
+            .into();
+
+            let toggle_row: Element<'_, Message> = column![
+                kit::with_id(
+                    SETTINGS_AUTO_UPDATE_CHECKBOX_ID,
+                    kit::checkbox_option(
+                        self.settings.integrations.updates.auto_check_updates,
+                        "Automatically check for AppImage updates",
+                        |v| Message::Update(UpdateAction::SetAutoCheckEnabled(v)),
+                        p,
+                    ),
+                ),
+                container(
+                    text("Checks once at launch and every 6 hours using ETag caching.")
+                        .size(11.0)
+                        .color(kit::rgba(p.muted_ink)),
+                )
+                .padding(Padding {
+                    top: 0.0,
+                    right: 0.0,
+                    bottom: 0.0,
+                    left: 22.0,
+                }),
+            ]
+            .spacing(4)
+            .into();
+
+            (
+                "Folio checks GitHub Releases quietly in the background and verifies downloads with SHA-256 before replacing your AppImage.",
+                vec![status_row, toggle_row],
+            )
         };
 
-        kit::topic_section("App updates", kit::grouped_card(vec![row_el], p), p)
+        let body = column![
+            text(intro).size(11.5).color(kit::rgba(p.muted_ink)),
+            kit::grouped_card(rows, p),
+        ]
+        .spacing(10);
+
+        kit::topic_section("App updates", body, p)
     }
 
-    fn settings_update_status(
-        &self,
-        current_ver: &str,
-        p: ThemePalette,
-    ) -> (String, bool, Element<'_, Message>) {
+    fn settings_update_status(&self, p: ThemePalette) -> (String, bool, Element<'_, Message>) {
         match &self.app_update.phase {
             UpdatePhase::Idle => (
-                format!("Folio v{current_ver} · Watches GitHub Releases for new AppImage builds."),
+                "Watches GitHub Releases for new AppImage builds.".into(),
                 false,
                 kit::with_id(
                     SETTINGS_UPDATE_CHECK_NOW_ID,
@@ -879,7 +949,7 @@ impl FolioApp {
                     .into(),
             ),
             UpdatePhase::UpToDate => (
-                format!("Folio v{current_ver} is up to date."),
+                "You are running the latest release.".into(),
                 false,
                 kit::with_id(
                     SETTINGS_UPDATE_CHECK_NOW_ID,
@@ -904,7 +974,7 @@ impl FolioApp {
                     )
                 };
                 (
-                    format!("Folio {} is available (installed: v{current_ver}).", info.tag_name),
+                    format!("Folio {} is available.", info.tag_name),
                     false,
                     btn,
                 )
@@ -950,6 +1020,30 @@ impl FolioApp {
                 ),
             ),
         }
+    }
+}
+
+fn status_update_trigger_style(
+    active: bool,
+    status: button::Status,
+    p: ThemePalette,
+) -> button::Style {
+    let bg = if active {
+        Some(Background::Color(kit::rgba(p.selection)))
+    } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+        Some(Background::Color(kit::rgba(p.code_bg)))
+    } else {
+        None
+    };
+    button::Style {
+        background: bg,
+        text_color: kit::rgba(if active { p.accent } else { p.muted_ink }),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 6.0.into(),
+        },
+        ..button::Style::default()
     }
 }
 

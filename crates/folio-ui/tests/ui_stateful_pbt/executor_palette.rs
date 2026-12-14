@@ -435,6 +435,10 @@ fn apply_settings_or_view_to_model(
             assert!(app.inspect_ui_state().overlays.settings_open);
             assert_eq!(app.active_settings_tab(), SettingsTab::Integrations);
         }
+        PaletteCommandId::SettingsUpdates => {
+            assert!(app.inspect_ui_state().overlays.settings_open);
+            assert_eq!(app.active_settings_tab(), SettingsTab::Updates);
+        }
         PaletteCommandId::PublishStandardSite => {
             assert!(app.is_publish_dialog_open());
         }

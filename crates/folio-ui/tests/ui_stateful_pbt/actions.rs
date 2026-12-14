@@ -141,6 +141,7 @@ pub const PALETTE_GENERAL_COMMANDS: &[PaletteCommandId] = &[
     PaletteCommandId::SettingsAuthor,
     PaletteCommandId::SettingsCitations,
     PaletteCommandId::SettingsIntegrations,
+    PaletteCommandId::SettingsUpdates,
     PaletteCommandId::ThemePaperLight,
     PaletteCommandId::ThemeWarmSepia,
     PaletteCommandId::ThemeDarkInk,
@@ -1098,6 +1099,7 @@ fn arb_chrome_action() -> impl Strategy<Value = UiAction> {
             Just(SettingsTab::Author),
             Just(SettingsTab::Citations),
             Just(SettingsTab::Integrations),
+            Just(SettingsTab::Updates),
         ]
         .prop_map(UiAction::SelectSettingsTab),
         3 => arb_typo_mutation().prop_map(UiAction::MutateSetting),

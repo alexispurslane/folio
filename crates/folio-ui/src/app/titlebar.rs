@@ -1023,7 +1023,9 @@ impl FolioApp {
         let inner_r = self.window_inner_radius();
         container(hud)
             .id(Id::new("status-hud"))
-            .padding([5, 16])
+            .height(Length::Fixed(30.0))
+            .padding([0, 16])
+            .align_y(iced::alignment::Vertical::Center)
             .width(Length::Fill)
             .style(move |_| {
                 kit::rounded_surface(

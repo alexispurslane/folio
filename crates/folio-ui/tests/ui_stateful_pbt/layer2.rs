@@ -40,7 +40,8 @@ use folio_ui::app::{
     SETTINGS_ATPROTO_DISCONNECT_ID, SETTINGS_ATPROTO_SIGNIN_ID, SETTINGS_AUTO_UPDATE_CHECKBOX_ID,
     SETTINGS_FIREFOX_DISCONNECT_ID, SETTINGS_FIREFOX_SIGNIN_ID, SETTINGS_FIREFOX_SYNC_CHECKBOX_ID,
     SETTINGS_LOCAL_CHROME_CHECKBOX_ID, SETTINGS_LOCAL_FIREFOX_CHECKBOX_ID,
-    SETTINGS_NAV_INTEGRATIONS_ID, SETTINGS_SUBSTACK_ADD_ID, SETTINGS_SUBSTACK_CHECKBOX_ID,
+    SETTINGS_NAV_INTEGRATIONS_ID, SETTINGS_NAV_UPDATES_ID, SETTINGS_SUBSTACK_ADD_ID,
+    SETTINGS_SUBSTACK_CHECKBOX_ID,
     SETTINGS_SUBSTACK_CONNECT_ID, SETTINGS_SUBSTACK_DISCONNECT_ID, SETTINGS_SUBSTACK_EXTENSION_ID,
     SETTINGS_UPDATE_CHECK_NOW_ID, STATUS_AUTOSAVE_INDICATOR_ID, STATUS_SESSION_TIMER_TRIGGER_ID,
     STATUS_UPDATE_TRIGGER_ID, SUBSTACK_ADD_SUBMIT_ID, SUBSTACK_CONNECT_CANCEL_ID,
@@ -147,6 +148,7 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
             Just(SettingsTab::Author),
             Just(SettingsTab::Citations),
             Just(SettingsTab::Integrations),
+            Just(SettingsTab::Updates),
         ]
         .prop_map(ViewInteraction::OpenSettingsAndClickNav),
         1 => (0usize..7).prop_map(ViewInteraction::ClickTypographyControl),
@@ -493,6 +495,7 @@ fn open_settings_tab_via_ui(app: &mut FolioApp, tab: SettingsTab) {
         SettingsTab::Author => "settings-nav-author",
         SettingsTab::Citations => "settings-nav-citations",
         SettingsTab::Integrations => SETTINGS_NAV_INTEGRATIONS_ID,
+        SettingsTab::Updates => SETTINGS_NAV_UPDATES_ID,
     };
     click_id_through_view(app, nav_id).expect("click Settings sidebar tab");
 }
@@ -946,7 +949,22 @@ fn run_settings_nav_interaction(app: &mut FolioApp, tab: SettingsTab) {
             );
         }
         SettingsTab::Integrations => assert_settings_integrations_tab(&mut sim, app),
+        SettingsTab::Updates => assert_settings_updates_tab(&mut sim, app),
     }
+}
+
+fn assert_settings_updates_tab(sim: &mut iced_test::Simulator<'_, Message>, app: &FolioApp) {
+    assert!(
+        sim.find("App updates").is_ok(),
+        "Updates tab must render the App updates section"
+    );
+    let is_appimage = app.is_appimage_updater_configured();
+    assert_eq!(
+        sim.find(iced_test::selector::id(SETTINGS_AUTO_UPDATE_CHECKBOX_ID))
+            .is_ok(),
+        is_appimage,
+        "auto-update checkbox renders on Settings > Updates strictly for AppImage builds"
+    );
 }
 
 fn assert_settings_integrations_tab(
@@ -957,6 +975,21 @@ fn assert_settings_integrations_tab(
         sim.find(iced_test::selector::id(SETTINGS_LOCAL_FIREFOX_CHECKBOX_ID))
             .is_ok(),
         "Integrations tab must render local Firefox archive checkbox"
+    );
+    assert!(
+        sim.find(iced_test::selector::id(SETTINGS_LOCAL_CHROME_CHECKBOX_ID))
+            .is_ok(),
+        "Integrations tab must render local Chrome archive checkbox"
+    );
+    assert!(
+        sim.find(iced_test::selector::id(SETTINGS_AUTO_UPDATE_CHECKBOX_ID))
+            .is_err(),
+        "App updates must live on Settings > Updates, not Settings > Integrations"
+    );
+    assert!(
+        sim.find(iced_test::selector::id(SETTINGS_UPDATE_CHECK_NOW_ID))
+            .is_err(),
+        "Check now must live on Settings > Updates, not Settings > Integrations"
     );
     let fx_signed_in = app.is_firefox_sync_signed_in();
     assert_eq!(
@@ -3983,6 +4016,51 @@ fn layer2_substack_settings_and_unified_publish_modal_work_through_live_view() {
     assert!(!app.is_publish_dialog_open());
 }
 
+fn verify_settings_integrations_and_updates_tabs(app: &mut FolioApp) {
+    open_settings_tab_via_ui(app, SettingsTab::Integrations);
+    {
+        let mut sim = build_sim(app);
+        assert!(
+            sim.find(iced_test::selector::id(SETTINGS_AUTO_UPDATE_CHECKBOX_ID))
+                .is_err(),
+            "Settings > Integrations must not render App updates controls"
+        );
+        assert!(
+            sim.find(iced_test::selector::id(SETTINGS_UPDATE_CHECK_NOW_ID))
+                .is_err(),
+            "Settings > Integrations must not render Check now"
+        );
+    }
+    click_id_through_view(app, SETTINGS_LOCAL_FIREFOX_CHECKBOX_ID)
+        .expect("opt into local Firefox archive in Settings > Integrations");
+    assert!(app.settings.integrations.local_firefox_archive_enabled);
+    click_id_through_view(app, SETTINGS_LOCAL_CHROME_CHECKBOX_ID)
+        .expect("opt into local Chrome archive in Settings > Integrations");
+    assert!(app.settings.integrations.local_chrome_archive_enabled);
+
+    open_settings_tab_via_ui(app, SettingsTab::Updates);
+    {
+        let mut sim = build_sim(app);
+        assert!(
+            sim.find(iced_test::selector::id(SETTINGS_AUTO_UPDATE_CHECKBOX_ID))
+                .is_ok(),
+            "AppImage builds must show the automatic update check toggle on Settings > Updates"
+        );
+        assert!(
+            sim.find(iced_test::selector::id(SETTINGS_UPDATE_CHECK_NOW_ID))
+                .is_ok(),
+            "AppImage builds must show Check now on Settings > Updates"
+        );
+    }
+    click_id_through_view(app, SETTINGS_AUTO_UPDATE_CHECKBOX_ID)
+        .expect("toggle auto_check_updates off");
+    assert!(!app.settings.integrations.updates.auto_check_updates);
+    click_id_through_view(app, SETTINGS_AUTO_UPDATE_CHECKBOX_ID)
+        .expect("toggle auto_check_updates back on");
+    assert!(app.settings.integrations.updates.auto_check_updates);
+    dismiss_overlays_via_ui(app);
+}
+
 #[test]
 fn layer2_chrome_archive_and_appimage_update_flow_work_through_live_view() {
     use folio_integrations::updater::{ReleaseUpdateInfo, SemVer, UpdaterConfig};
@@ -3996,9 +4074,12 @@ fn layer2_chrome_archive_and_appimage_update_flow_work_through_live_view() {
         vec![paths.fixtures[0].clone()],
     );
 
-    // 1. Default state: Chrome archive is disabled, status-bar update icon is hidden.
+    // 1. Default state: both local browser archives are opt-in (disabled), and the status-bar
+    // update icon is hidden.
+    assert!(!app.settings.integrations.local_firefox_archive_enabled);
     assert!(!app.settings.integrations.local_chrome_archive_enabled);
     assert!(app.settings.integrations.updates.auto_check_updates);
+    assert!(!app.should_show_status_update_indicator());
     assert!(
         build_sim(&app)
             .find(iced_test::selector::id(STATUS_UPDATE_TRIGGER_ID))
@@ -4006,7 +4087,8 @@ fn layer2_chrome_archive_and_appimage_update_flow_work_through_live_view() {
         "status bar must hide the update icon when no update is available"
     );
 
-    // 2. Configure a writable fake AppImage target and open Settings > Integrations.
+    // 2. Configure a writable fake AppImage target. Verify Integrations hosts only browser/sync
+    // services (no App updates card), while Settings > Updates hosts the updater controls.
     let fake_appimage = tmp.path().join("Folio-v0.4.0-x86_64.AppImage");
     std::fs::write(&fake_appimage, b"\x7fELF-old-appimage").expect("write fake appimage");
     app.set_appimage_updater_for_tests(Some(UpdaterConfig {
@@ -4020,32 +4102,7 @@ fn layer2_chrome_archive_and_appimage_update_flow_work_through_live_view() {
         target_arch: "x86_64".into(),
         appimage_path: fake_appimage.clone(),
     }));
-
-    open_settings_tab_via_ui(&mut app, SettingsTab::Integrations);
-    click_id_through_view(&mut app, SETTINGS_LOCAL_CHROME_CHECKBOX_ID)
-        .expect("toggle local Chrome archive checkbox in Settings > Integrations");
-    assert!(app.settings.integrations.local_chrome_archive_enabled);
-
-    {
-        let mut sim = build_sim(&app);
-        assert!(
-            sim.find(iced_test::selector::id(SETTINGS_AUTO_UPDATE_CHECKBOX_ID))
-                .is_ok(),
-            "AppImage builds must show the automatic update check toggle in Settings"
-        );
-        assert!(
-            sim.find(iced_test::selector::id(SETTINGS_UPDATE_CHECK_NOW_ID))
-                .is_ok(),
-            "AppImage builds must show Check now in Settings"
-        );
-    }
-    click_id_through_view(&mut app, SETTINGS_AUTO_UPDATE_CHECKBOX_ID)
-        .expect("toggle auto_check_updates off");
-    assert!(!app.settings.integrations.updates.auto_check_updates);
-    click_id_through_view(&mut app, SETTINGS_AUTO_UPDATE_CHECKBOX_ID)
-        .expect("toggle auto_check_updates back on");
-    assert!(app.settings.integrations.updates.auto_check_updates);
-    dismiss_overlays_via_ui(&mut app);
+    verify_settings_integrations_and_updates_tabs(&mut app);
 
     // 3. Inject an available v0.5.0 release -> quiet status-bar icon appears; clicking opens popover.
     let release = ReleaseUpdateInfo {

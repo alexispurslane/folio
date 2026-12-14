@@ -1,4 +1,4 @@
-//! Tabbed Settings modal (Typography, Writing, Author, Citations, Integrations) built on
+//! Tabbed Settings modal (Typography, Writing, Author, Citations, Integrations, Updates) built on
 //! `crate::kit` topic sections and grouped preference cards.
 
 use super::{FolioApp, Message, SettingsTab};
@@ -112,6 +112,7 @@ impl FolioApp {
             SettingsTab::Author => "Author",
             SettingsTab::Citations => "Citations",
             SettingsTab::Integrations => "Integrations",
+            SettingsTab::Updates => "Updates",
         };
 
         let content_header = container(
@@ -144,6 +145,7 @@ impl FolioApp {
             SettingsTab::Author => self.view_settings_author(),
             SettingsTab::Citations => self.view_settings_citations(),
             SettingsTab::Integrations => self.view_settings_integrations(),
+            SettingsTab::Updates => self.view_settings_updates(),
         };
 
         let right_pane = column![
@@ -247,6 +249,12 @@ impl FolioApp {
                 super::SETTINGS_NAV_INTEGRATIONS_ID,
                 icons::PLUG_SVG,
                 "Integrations",
+            ),
+            nav_item(
+                SettingsTab::Updates,
+                super::SETTINGS_NAV_UPDATES_ID,
+                icons::CIRCLE_ARROW_UP_SVG,
+                "Updates",
             ),
         ]
         .spacing(4)

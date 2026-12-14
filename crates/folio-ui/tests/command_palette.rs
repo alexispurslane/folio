@@ -1481,6 +1481,14 @@ fn command_palette_settings_integrations_and_publish_availability() {
         "Settings: Integrations"
     );
     assert_eq!(
+        PaletteCommandId::SettingsUpdates.spec().key,
+        "settings.updates"
+    );
+    assert_eq!(
+        PaletteCommandId::SettingsUpdates.spec().label,
+        "Settings: Updates"
+    );
+    assert_eq!(
         PaletteCommandId::PublishStandardSite.spec().key,
         "publish.standard_site"
     );
@@ -1489,7 +1497,7 @@ fn command_palette_settings_integrations_and_publish_availability() {
     let tmp = TempDir::new().expect("tempdir");
     let mut app = boot_palette_app(tmp.path().join("settings.json"), Vec::new());
 
-    // Signed out: Publish is unavailable and Settings: Integrations opens Integrations tab.
+    // Signed out: Publish is unavailable and Settings: Integrations/Updates open their tabs.
     assert!(!app.is_atproto_publish_available());
     assert_eq!(
         app.command_palette_context_snapshot().atproto_publish,
@@ -1500,6 +1508,12 @@ fn command_palette_settings_integrations_and_publish_availability() {
     )));
     assert!(app.inspect_ui_state().overlays.settings_open);
     assert_eq!(app.active_settings_tab(), SettingsTab::Integrations);
+
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::SettingsUpdates,
+    )));
+    assert!(app.inspect_ui_state().overlays.settings_open);
+    assert_eq!(app.active_settings_tab(), SettingsTab::Updates);
 
     let _ = app.update(Message::Palette(PaletteMessage::Open));
     let _ = app.update(Message::Palette(PaletteMessage::Execute(

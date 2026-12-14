@@ -182,6 +182,7 @@ pub enum PaletteCommandId {
     SettingsAuthor,
     SettingsCitations,
     SettingsIntegrations,
+    SettingsUpdates,
     PublishStandardSite,
     ThemePaperLight,
     ThemeWarmSepia,
@@ -675,6 +676,7 @@ fn workspace_or_settings_message(id: PaletteCommandId, ctx: &PaletteContext) -> 
         PaletteCommandId::SettingsIntegrations => {
             Message::OpenSettingsTab(SettingsTab::Integrations)
         }
+        PaletteCommandId::SettingsUpdates => Message::OpenSettingsTab(SettingsTab::Updates),
         PaletteCommandId::PublishStandardSite => {
             Message::Integrations(crate::app::IntegrationsAction::OpenPublishDialog)
         }
