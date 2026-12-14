@@ -431,7 +431,7 @@ impl<'a> ProseMirrorEncoder<'a> {
         if ft.plaintext.is_empty() {
             return Vec::new();
         }
-        let boundaries = collect_facet_boundaries(ft);
+        let boundaries = ft.facet_boundaries();
         let mut nodes = Vec::new();
         for pair in boundaries.windows(2) {
             let (start, end) = (pair[0], pair[1]);
@@ -550,19 +550,6 @@ impl<'a> ProseMirrorEncoder<'a> {
             }
         }
     }
-}
-
-fn collect_facet_boundaries(ft: &FacetedText) -> Vec<usize> {
-    let mut pts = BTreeSet::new();
-    pts.insert(0);
-    pts.insert(ft.plaintext.len());
-    for f in &ft.facets {
-        if f.byte_start < f.byte_end && f.byte_end <= ft.plaintext.len() {
-            pts.insert(f.byte_start);
-            pts.insert(f.byte_end);
-        }
-    }
-    pts.into_iter().collect()
 }
 
 fn build_marks(active: &[&CommonFacet]) -> Vec<Value> {

@@ -3762,15 +3762,36 @@ fn layer2_substack_settings_and_unified_publish_modal_work_through_live_view() {
     );
     let (pub_leaflet, pub_custom) = install_l2_atproto_session(&mut app);
 
-    // Connect Substack via live Settings > Integrations clicks and text input.
+    // Open Substack connect form, type scratch text, cancel via live button, and verify reset.
     open_settings_tab_via_ui(&mut app, SettingsTab::Integrations);
     click_id_through_view(&mut app, SETTINGS_SUBSTACK_CONNECT_ID).expect("open Substack connect");
+    replace_text_in_input_via_ui(&mut app, SUBSTACK_URL_INPUT_ID, "scratch.substack.com");
+    click_id_through_view(&mut app, SUBSTACK_CONNECT_CANCEL_ID).expect("cancel Substack connect");
+    assert!(
+        build_sim(&app)
+            .find(iced_test::selector::id(SUBSTACK_URL_INPUT_ID))
+            .is_err(),
+        "cancelling Substack connect form must collapse inline inputs"
+    );
+
+    // Connect Substack via live Settings > Integrations clicks and text input.
+    click_id_through_view(&mut app, SETTINGS_SUBSTACK_CONNECT_ID).expect("reopen Substack connect");
+    assert!(
+        build_sim(&app).find("scratch.substack.com").is_err(),
+        "reopened Substack connect form must not retain cancelled URL input"
+    );
     replace_text_in_input_via_ui(&mut app, SUBSTACK_URL_INPUT_ID, "alexis.substack.com");
     replace_text_in_input_via_ui(&mut app, SUBSTACK_NAME_INPUT_ID, "Alexis Notes");
     click_id_through_view(&mut app, SUBSTACK_ADD_SUBMIT_ID).expect("submit Substack add");
     let sub_pub = SubstackPublication::from_url("https://alexis.substack.com", Some("Alexis Notes"))
         .expect("valid substack");
     assert_eq!(app.substack_config().publications, vec![sub_pub.clone()]);
+    assert!(
+        build_sim(&app)
+            .find(iced_test::selector::id("settings-substack-remove-0"))
+            .is_ok(),
+        "connected Substack publication must expose settings-substack-remove-0"
+    );
     assert!(app.is_substack_publish_available());
     assert!(app.is_publish_available());
     dismiss_overlays_via_ui(&mut app);

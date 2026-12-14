@@ -183,8 +183,8 @@ impl FolioApp {
                     .size(11.0)
                     .color(kit::rgba(p.muted_ink)),
             ]
-            .spacing(2),
-            space::horizontal(),
+            .spacing(2)
+            .width(Length::Fill),
             kit::secondary_button(
                 if self.atproto_ui.is_scan_in_flight() {
                     "Refreshing…"

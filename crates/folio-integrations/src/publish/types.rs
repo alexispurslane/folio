@@ -1,6 +1,7 @@
 //! Shared document intermediate representation (`CommonPublishDoc`) used across all Folio
 //! publishing targets (ATProto `standard.site` and Substack).
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 /// Inline rich-text feature carried by a UTF-8 byte-indexed [`CommonFacet`].
@@ -33,6 +34,24 @@ pub struct CommonFacet {
 pub struct FacetedText {
     pub plaintext: String,
     pub facets: Vec<CommonFacet>,
+}
+
+impl FacetedText {
+    /// Returns the sorted, deduplicated UTF-8 byte offsets partitioning `plaintext` across all
+    /// in-bounds non-empty facets (always starting at `0` and ending at `plaintext.len()`).
+    #[must_use]
+    pub fn facet_boundaries(&self) -> Vec<usize> {
+        let mut pts = BTreeSet::new();
+        pts.insert(0);
+        pts.insert(self.plaintext.len());
+        for f in &self.facets {
+            if f.byte_start < f.byte_end && f.byte_end <= self.plaintext.len() {
+                pts.insert(f.byte_start);
+                pts.insert(f.byte_end);
+            }
+        }
+        pts.into_iter().collect()
+    }
 }
 
 /// One list item in the shared publishing document IR.

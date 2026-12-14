@@ -4871,9 +4871,15 @@ mod mock_pds_e2e {
             let tmp = TempDir::new().expect("tempdir");
             let settings_path = tmp.path().join("settings.json");
             let essay_path = tmp.path().join("unified-essay.md");
+            let long_tex = (0..55)
+                .map(|i| format!("x_{i} = a_{i} + b_{i}"))
+                .collect::<Vec<_>>()
+                .join(" + ");
             fs::write(
                 &essay_path,
-                "# Unified Essay\n\nEnergy $E = mc^2$ with note[^1].\n\n| Col A | Col B |\n| --- | --- |\n| 1 | 2 |\n\n$$\n\\int_0^1 x^2\\,dx = \\frac{1}{3}\n$$\n\n[^1]: Footnote body.\n",
+                format!(
+                    "# Unified Essay\n\nEnergy $E = mc^2$ with note[^1].\n\n| Col A | Col B |\n| --- | --- |\n| **Bold** and \\*lit\\* | `code` |\n\n$$\n\\int_0^1 x^2\\,dx = \\frac{{1}}{{3}}\n$$\n\n$$\n{long_tex}\n$$\n\n[^1]: Footnote body.\n"
+                ),
             )
             .expect("write unified essay");
             let client_cfg = AtprotoClientConfig {
@@ -4956,14 +4962,17 @@ mod mock_pds_e2e {
                     .and_then(Value::as_str)
                     .expect("draft_body JSON string");
                 assert!(draft_body_str.contains("latex_block"));
+                assert!(draft_body_str.contains("persistentExpression"));
                 assert!(draft_body_str.contains("captionedImage"));
                 assert!(draft_body_str.contains("footnoteAnchor"));
                 assert!(draft_body_str.contains("footnote"));
-                assert!(
-                    !cap.fetched_image_headers.is_empty(),
-                    "rasterized Markdown table PNG must be uploaded via bridge"
+                assert_eq!(
+                    cap.fetched_image_headers.len(),
+                    2,
+                    "both Markdown table PNG and >950-char display math PNG must upload via bridge"
                 );
                 assert_eq!(cap.fetched_image_headers[0], *b"\x89PNG\r\n\x1a\n");
+                assert_eq!(cap.fetched_image_headers[1], *b"\x89PNG\r\n\x1a\n");
             }
 
             // Relaunch restores substack_config.json, defaults, and sidecar; second submit updates in place.
@@ -5011,6 +5020,136 @@ mod mock_pds_e2e {
             }
             server_task.abort();
         });
+    }
+
+    #[test]
+    fn substack_lifecycle_cancel_remove_and_stale_publish_guards() {
+        use folio_core::SubstackDraftLink;
+        use folio_integrations::substack::{SubstackPublishOutcome, SubstackPublication};
+
+        let tmp = TempDir::new().expect("tempdir");
+        let settings_path = tmp.path().join("settings.json");
+        let essay_path = tmp.path().join("lifecycle.md");
+        fs::write(&essay_path, "# Lifecycle\n\nBody text.\n").expect("write essay");
+        let mut app = boot_test_app(settings_path, vec![essay_path]);
+
+        // 1. Add two Substack publications and verify indexed Remove widget IDs work in Settings
+        let _ = app.update(Message::OpenSettingsTab(
+            folio_ui::app::SettingsTab::Integrations,
+        ));
+        let _ = app.update(Message::Integrations(IntegrationsAction::OpenSubstackConnectForm));
+        let _ = app.update(Message::Integrations(IntegrationsAction::SubstackUrlChanged(
+            "bad url with spaces".into(),
+        )));
+        let _ = app.update(Message::Integrations(IntegrationsAction::SubstackNameChanged(
+            "Scratch".into(),
+        )));
+        let _ = app.update(Message::Integrations(IntegrationsAction::AddSubstackPublication));
+        // Error stays visible until CancelSubstackConnectForm resets inputs and error state
+        let _ = app.update(Message::Integrations(IntegrationsAction::CancelSubstackConnectForm));
+        let _ = app.update(Message::Integrations(IntegrationsAction::OpenSubstackConnectForm));
+        {
+            let mut sim = Simulator::with_size(
+                iced::Settings::default(),
+                Size::new(1280.0, 800.0),
+                app.view(),
+            );
+            assert!(
+                sim.find("Scratch").is_err(),
+                "CancelSubstackConnectForm must clear previously typed name input"
+            );
+            assert!(
+                sim.find("bad url with spaces").is_err(),
+                "CancelSubstackConnectForm must clear previously typed URL input"
+            );
+            assert!(
+                sim.find("Enter a Substack subdomain").is_err(),
+                "CancelSubstackConnectForm must clear previous error banner"
+            );
+        }
+
+        let p1 = SubstackPublication::from_url("first.substack.com", Some("First")).expect("p1");
+        let p2 = SubstackPublication::from_url("second.substack.com", Some("Second")).expect("p2");
+        app.set_substack_config_for_tests(SubstackAccountConfig {
+            publications: vec![p1.clone(), p2.clone()],
+        });
+
+        // Verify stable settings-substack-remove-0 and settings-substack-remove-1 widget IDs exist
+        {
+            let mut sim = Simulator::with_size(
+                iced::Settings::default(),
+                Size::new(1280.0, 800.0),
+                app.view(),
+            );
+            assert!(
+                sim.find(selector::id("settings-substack-remove-0")).is_ok(),
+                "expected stable widget ID settings-substack-remove-0"
+            );
+            assert!(
+                sim.find(selector::id("settings-substack-remove-1")).is_ok(),
+                "expected stable widget ID settings-substack-remove-1"
+            );
+        }
+
+        // 2. Removing one publication while Publish is open reconciles checked_uris cleanly
+        let _ = app.update(Message::CloseSettings);
+        let _ = app.update(Message::Integrations(IntegrationsAction::OpenPublishDialog));
+        let dlg_before = app.publish_dialog_snapshot().expect("publish open");
+        assert!(dlg_before.checked_uris.contains(&p1.id));
+        assert!(dlg_before.checked_uris.contains(&p2.id));
+        let doc_id = dlg_before.doc_id;
+
+        let _ = app.update(Message::Integrations(
+            IntegrationsAction::RemoveSubstackPublication(p1.id.clone()),
+        ));
+        let dlg_after = app
+            .publish_dialog_snapshot()
+            .expect("publish stays open when second publication remains");
+        assert!(
+            !dlg_after.checked_uris.contains(&p1.id),
+            "removed Substack publication ID must be pruned from open Publish dialog checked_uris"
+        );
+        assert!(dlg_after.checked_uris.contains(&p2.id));
+
+        // 3. Disconnecting Substack bumps publish_seq so a stale PublishFinished cannot write to sidecar
+        let _ = app.update(Message::Integrations(IntegrationsAction::DisconnectSubstack));
+        assert!(!app.is_publish_dialog_open());
+        let _ = app.update(Message::Integrations(IntegrationsAction::PublishFinished {
+            seq: 0,
+            doc_id,
+            updated_credentials: None,
+            results: Vec::new(),
+            substack_results: vec![SubstackPublishOutcome {
+                target_id: p2.id.clone(),
+                publication_url: p2.url.clone(),
+                publication_name: p2.name.clone(),
+                outcome: Ok(SubstackDraftLink {
+                    publication_url: p2.url.clone(),
+                    draft_id: "stale-99".to_owned(),
+                    draft_url: "https://second.substack.com/publish/post/stale-99".to_owned(),
+                    post_url: None,
+                    created_at: "2026-12-13T00:00:00Z".to_owned(),
+                    updated_at: "2026-12-13T00:00:00Z".to_owned(),
+                }),
+            }],
+        }));
+        assert!(
+            app.active_doc_substack_drafts().is_empty(),
+            "DisconnectSubstack must invalidate stale publish_seq so late completions never mutate sidecar"
+        );
+
+        // 4. Stale SubstackDetectFinished after CancelSubstackConnectForm is ignored cleanly
+        let _ = app.update(Message::Integrations(IntegrationsAction::SubstackDetectFinished {
+            seq: 0,
+            result: Ok(vec![folio_integrations::substack::DiscoveredSubstackPublication {
+                name: "Stale".to_owned(),
+                url: "https://stale.substack.com".to_owned(),
+            }]),
+        }));
+        assert!(
+            app.substack_config().publications.is_empty(),
+            "stale SubstackDetectFinished must not mutate publications"
+        );
     }
 }
 

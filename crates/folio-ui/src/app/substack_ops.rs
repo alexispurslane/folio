@@ -6,19 +6,24 @@ use super::integrations_ops::{
 };
 use super::widgets::open_url_in_browser;
 use super::{FolioApp, Message};
-use folio_core::SubstackDraftLink;
+use folio_core::{DisplayProjection, RunStyle, StyledRun, SubstackDraftLink};
 use folio_integrations::atproto::PublicationPublishResult;
-use folio_integrations::publish::{CommonBlock, CommonPublishDoc};
+use folio_integrations::publish::{CommonBlock, CommonPublishDoc, FacetKind, FacetedText};
 use folio_integrations::substack::{
-    DiscoveredSubstackPublication, RasterizedBlockImage, SubstackAccountConfig,
+    DiscoveredSubstackPublication, InlineMathFallback, RasterizedBlockImage, SubstackAccountConfig,
     SubstackBridgeServer, SubstackBuildArgs, SubstackPublishOutcome, SubstackPublication,
-    build_substack_draft_payload, substack_blocks_requiring_rasterization,
+    build_substack_draft_payload, convert_inline_math_for_substack,
+    substack_blocks_requiring_rasterization,
 };
 use folio_typo::FontLibrary;
-use folio_typo::block_raster::{BlockRasterOptions, rasterize_math_png, rasterize_table_png};
+use folio_typo::block_raster::{
+    BlockRasterOptions, rasterize_math_png, rasterize_styled_table_png,
+};
 use iced::Task;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// Stable semantic widget IDs for the Substack row in `Settings > Integrations` and the
@@ -49,6 +54,7 @@ pub struct SubstackUiState {
     pub(super) status_is_error: bool,
     pub(super) detect_seq: u64,
     pub(super) detect_completed_seq: u64,
+    pub(super) detect_cancel: Option<Arc<AtomicBool>>,
 }
 
 impl SubstackUiState {
@@ -62,6 +68,14 @@ impl SubstackUiState {
 
     pub(super) fn is_detect_in_flight(&self) -> bool {
         self.detect_seq > self.detect_completed_seq
+    }
+
+    pub(super) fn cancel_detect(&mut self) {
+        if let Some(flag) = self.detect_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.detect_seq = self.detect_seq.saturating_add(1);
+        self.detect_completed_seq = self.detect_seq;
     }
 
     pub(super) fn reset_connect_form(&mut self) {
@@ -78,6 +92,7 @@ pub(super) struct PreparedSubstackSubJob {
     pub(super) publications: Vec<SubstackPublication>,
     pub(super) existing_drafts: BTreeMap<String, SubstackDraftLink>,
     pub(super) fonts: FontLibrary,
+    pub(super) cancel: Arc<AtomicBool>,
 }
 
 /// Resolves the Substack config persistence path (`FOLIO_SUBSTACK_CONFIG_PATH` ->
@@ -95,6 +110,68 @@ pub fn resolve_substack_config_path(settings_path: Option<&Path>) -> Option<Path
         return Some(parent.join("substack_config.json"));
     }
     SubstackAccountConfig::default_path()
+}
+
+fn faceted_text_to_display_projection(ft: &FacetedText) -> DisplayProjection {
+    if ft.plaintext.is_empty() {
+        return DisplayProjection::from_styled_runs(String::new(), Vec::new());
+    }
+    let boundaries = ft.facet_boundaries();
+    let mut display_text = String::with_capacity(ft.plaintext.len());
+    let mut runs = Vec::new();
+    for pair in boundaries.windows(2) {
+        let (start, end) = (pair[0], pair[1]);
+        if start >= end {
+            continue;
+        }
+        let mut style = RunStyle::default();
+        let mut math_tex: Option<&str> = None;
+        let mut math_starts_here = false;
+        for f in &ft.facets {
+            if f.byte_start > start || f.byte_end < end {
+                continue;
+            }
+            match &f.kind {
+                FacetKind::Bold => style.set_bold(true),
+                FacetKind::Italic => style.set_italic(true),
+                FacetKind::Code => style.set_code(true),
+                FacetKind::Strikethrough => style.set_strikethrough(true),
+                FacetKind::Underline => style.set_underline(true),
+                FacetKind::Link(_) => style.set_link(true),
+                FacetKind::FootnoteRef(_) => style.set_footnote_ref(true),
+                FacetKind::InlineMath { tex } => {
+                    math_tex = Some(tex.as_str());
+                    math_starts_here = f.byte_start == start;
+                }
+            }
+        }
+        let seg_text = if let Some(tex) = math_tex {
+            if !math_starts_here {
+                continue;
+            }
+            match convert_inline_math_for_substack(tex) {
+                InlineMathFallback::Unicode(rendered) => rendered,
+                InlineMathFallback::Code(raw) => {
+                    style.set_code(true);
+                    raw
+                }
+            }
+        } else {
+            ft.plaintext[start..end].to_owned()
+        };
+        if seg_text.is_empty() {
+            continue;
+        }
+        let disp_start = display_text.len();
+        display_text.push_str(&seg_text);
+        let disp_end = display_text.len();
+        runs.push(StyledRun {
+            display_range: disp_start..disp_end,
+            style,
+            object: None,
+        });
+    }
+    DisplayProjection::from_styled_runs(display_text, runs)
 }
 
 /// Rasterizes all Markdown tables and over-limit display math blocks in `doc` to crisp high-DPI
@@ -115,12 +192,15 @@ pub(super) fn rasterize_substack_blocks(
         };
         let rendered = match block {
             CommonBlock::Table { headers, rows } => {
-                let header_texts: Vec<String> = headers.iter().map(|c| c.plaintext.clone()).collect();
-                let row_texts: Vec<Vec<String>> = rows
+                let header_projs: Vec<DisplayProjection> = headers
                     .iter()
-                    .map(|r| r.iter().map(|c| c.plaintext.clone()).collect())
+                    .map(faceted_text_to_display_projection)
                     .collect();
-                rasterize_table_png(&header_texts, &row_texts, fonts, &opts)?
+                let row_projs: Vec<Vec<DisplayProjection>> = rows
+                    .iter()
+                    .map(|r| r.iter().map(faceted_text_to_display_projection).collect())
+                    .collect();
+                rasterize_styled_table_png(&header_projs, &row_projs, fonts, &opts)?
             }
             CommonBlock::MathBlock { tex } => rasterize_math_png(tex, fonts, &opts)?,
             _ => continue,
@@ -168,9 +248,13 @@ where
         doc,
         rasterized: &rasterized,
         now_iso8601,
+        cancel: &sub_job.cancel,
     };
     let mut outcomes = Vec::with_capacity(sub_job.publications.len());
     for pub_rec in &sub_job.publications {
+        if sub_job.cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let existing = sub_job.existing_drafts.get(&pub_rec.url);
         let outcome = run_single_substack_draft(&ctx, pub_rec, existing, &mut open_handoff);
         outcomes.push(SubstackPublishOutcome {
@@ -187,6 +271,7 @@ struct SubstackDraftContext<'a> {
     doc: &'a CommonPublishDoc,
     rasterized: &'a BTreeMap<usize, RasterizedBlockImage>,
     now_iso8601: &'a str,
+    cancel: &'a Arc<AtomicBool>,
 }
 
 fn run_single_substack_draft<F>(
@@ -205,7 +290,9 @@ where
         rasterized_blocks: ctx.rasterized,
     })
     .map_err(|e| e.to_string())?;
-    let server = SubstackBridgeServer::start_draft_job(payload).map_err(|e| e.to_string())?;
+    let server = SubstackBridgeServer::start_draft_job(payload)
+        .map_err(|e| e.to_string())?
+        .with_cancel_flag(Arc::clone(ctx.cancel));
     open_handoff(server.handoff_url().to_owned());
     let result = server
         .wait_for_draft_result(SUBSTACK_BRIDGE_TIMEOUT)
@@ -224,8 +311,12 @@ where
     })
 }
 
-fn run_substack_browser_detect_blocking() -> Result<Vec<DiscoveredSubstackPublication>, String> {
-    let server = SubstackBridgeServer::start_discover_job().map_err(|e| e.to_string())?;
+fn run_substack_browser_detect_blocking(
+    cancel: Arc<AtomicBool>,
+) -> Result<Vec<DiscoveredSubstackPublication>, String> {
+    let server = SubstackBridgeServer::start_discover_job()
+        .map_err(|e| e.to_string())?
+        .with_cancel_flag(cancel);
     open_url_in_browser(server.handoff_url());
     server
         .wait_for_discover_result(SUBSTACK_DETECT_TIMEOUT)
@@ -293,7 +384,7 @@ impl FolioApp {
         let Some(doc_id) = self.overlay.as_publish().map(|d| d.doc_id) else {
             return;
         };
-        let seq = self.atproto_ui.publish_seq;
+        let seq = self.publish_runtime.seq;
         let _ = self.handle_publish_finished(PublishFinishedPayload {
             seq,
             doc_id,
@@ -334,6 +425,9 @@ impl FolioApp {
                     .substack_publishing_enabled = enabled;
                 self.persist_settings();
                 if !enabled {
+                    if self.publish_runtime.is_in_flight() {
+                        self.publish_runtime.cancel_active();
+                    }
                     self.overlay.close_publish();
                 }
                 Task::none()
@@ -345,8 +439,7 @@ impl FolioApp {
                 self.focus_chrome_input(SUBSTACK_URL_INPUT_ID)
             }
             IntegrationsAction::CancelSubstackConnectForm => {
-                self.substack_ui.detect_seq = self.substack_ui.detect_seq.saturating_add(1);
-                self.substack_ui.detect_completed_seq = self.substack_ui.detect_seq;
+                self.substack_ui.cancel_detect();
                 self.substack_ui.reset_connect_form();
                 Task::none()
             }
@@ -395,16 +488,19 @@ impl FolioApp {
         self.substack_ui.config.publications.retain(|p| p.id != id);
         if self.substack_ui.config.publications.len() != before {
             self.save_substack_config();
-            if self.substack_ui.config.publications.is_empty() {
+            if !self.is_publish_available() {
+                self.publish_runtime.cancel_active();
                 self.overlay.close_publish();
+            } else {
+                self.reconcile_publish_dialog_checked_after_scan();
             }
         }
         Task::none()
     }
 
     fn disconnect_substack(&mut self) -> Task<Message> {
-        self.substack_ui.detect_seq = self.substack_ui.detect_seq.saturating_add(1);
-        self.substack_ui.detect_completed_seq = self.substack_ui.detect_seq;
+        self.substack_ui.cancel_detect();
+        self.publish_runtime.cancel_active();
         self.substack_ui.config.publications.clear();
         self.substack_ui.reset_connect_form();
         self.overlay.close_publish();
@@ -417,6 +513,8 @@ impl FolioApp {
         if self.substack_ui.is_detect_in_flight() {
             return Task::none();
         }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.substack_ui.detect_cancel = Some(Arc::clone(&cancel));
         self.substack_ui.detect_seq = self.substack_ui.detect_seq.saturating_add(1);
         let seq = self.substack_ui.detect_seq;
         self.substack_ui.status_message =
@@ -424,7 +522,7 @@ impl FolioApp {
         self.substack_ui.status_is_error = false;
         Task::perform(
             async move {
-                tokio::task::spawn_blocking(run_substack_browser_detect_blocking)
+                tokio::task::spawn_blocking(move || run_substack_browser_detect_blocking(cancel))
                     .await
                     .unwrap_or_else(|_| Err("Substack browser detection task failed".into()))
             },
@@ -443,6 +541,7 @@ impl FolioApp {
             return Task::none();
         }
         self.substack_ui.detect_completed_seq = seq;
+        self.substack_ui.detect_cancel = None;
         match result {
             Ok(discovered) => {
                 let mut added = 0usize;

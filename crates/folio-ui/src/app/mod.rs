@@ -61,6 +61,7 @@ pub use integrations_ops::{
     ATPROTO_2FA_INPUT_ID, ATPROTO_HANDLE_INPUT_ID, ATPROTO_LEGACY_SUBMIT_ID,
     ATPROTO_OAUTH_START_ID, ATPROTO_PASSWORD_INPUT_ID, ATPROTO_SIGNIN_CANCEL_ID,
     ATPROTO_TOGGLE_LEGACY_MODE_ID, AtprotoUiState, IntegrationsAction, PUBLISH_CANCEL_ID,
+    PublishRuntimeState,
     PUBLISH_CLOSE_ID, PUBLISH_DESCRIPTION_INPUT_ID, PUBLISH_DIALOG_ID,
     PUBLISH_REFRESH_PUBLICATIONS_ID, PUBLISH_SUBMIT_ID, PUBLISH_TITLE_INPUT_ID,
     PublicationFormatChoice, PublishDialogSnapshot, SETTINGS_ATPROTO_CHECKBOX_ID,
@@ -741,6 +742,7 @@ pub struct FolioApp {
     pub citations_ui: CitationsUiState,
     pub(super) atproto_ui: AtprotoUiState,
     pub(super) substack_ui: SubstackUiState,
+    pub(super) publish_runtime: PublishRuntimeState,
     pub(super) entities_inspector: entities_inspector::EntitiesInspectorState,
     pub(super) session_timer: session_timer::SessionTimerState,
     pub(super) input: InputState,
@@ -1096,6 +1098,7 @@ impl FolioApp {
             },
             atproto_ui: AtprotoUiState::new(atproto_account_path, atproto_session),
             substack_ui: SubstackUiState::new(substack_config_path, substack_config),
+            publish_runtime: PublishRuntimeState::default(),
             entities_inspector: entities_inspector::EntitiesInspectorState::default(),
             session_timer: session_timer::SessionTimerState::default(),
             input: InputState {

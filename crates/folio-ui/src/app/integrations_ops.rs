@@ -25,6 +25,8 @@ use iced::widget::image;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// Stable semantic widget IDs for `Settings > Integrations`, titlebar `Publish`, and `Publish` modal.
@@ -169,7 +171,34 @@ pub struct PublishDialogSnapshot {
     pub substack_results: Vec<SubstackPublishOutcome>,
 }
 
-/// Owned ATProto account session and ephemeral sign-in/scan/publish state on `FolioApp`.
+/// Single owner of unified publish job sequence numbers, cooperative bridge cancellation, and
+/// pre-existing target snapshots across ATProto and Substack.
+#[derive(Default)]
+pub struct PublishRuntimeState {
+    pub(super) seq: u64,
+    pub(super) completed_seq: u64,
+    pub(super) in_flight_doc_id: Option<DocId>,
+    pub(super) pre_existing_uris: HashSet<String>,
+    pub(super) cancel: Option<Arc<AtomicBool>>,
+}
+
+impl PublishRuntimeState {
+    pub(super) fn is_in_flight(&self) -> bool {
+        self.seq > self.completed_seq
+    }
+
+    pub(super) fn cancel_active(&mut self) {
+        if let Some(flag) = self.cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.seq = self.seq.saturating_add(1);
+        self.completed_seq = self.seq;
+        self.in_flight_doc_id = None;
+        self.pre_existing_uris.clear();
+    }
+}
+
+/// Owned ATProto account session and ephemeral sign-in/scan state on `FolioApp`.
 #[derive(Default)]
 pub struct AtprotoUiState {
     pub(super) account_path: Option<PathBuf>,
@@ -186,8 +215,6 @@ pub struct AtprotoUiState {
     pub(super) auth_completed_seq: u64,
     pub(super) scan_seq: u64,
     pub(super) scan_completed_seq: u64,
-    pub(super) publish_seq: u64,
-    pub(super) publish_completed_seq: u64,
 }
 
 impl AtprotoUiState {
@@ -701,6 +728,9 @@ impl FolioApp {
                 self.settings.integrations.publishing.atproto_publishing_enabled = enabled;
                 self.persist_settings();
                 if !enabled {
+                    if self.publish_runtime.is_in_flight() {
+                        self.publish_runtime.cancel_active();
+                    }
                     self.overlay.close_publish();
                 }
                 Task::none()
@@ -759,6 +789,9 @@ impl FolioApp {
             }
             IntegrationsAction::OpenPublishDialog => self.open_publish_dialog(),
             IntegrationsAction::ClosePublishDialog => {
+                if self.publish_runtime.is_in_flight() {
+                    self.publish_runtime.cancel_active();
+                }
                 self.overlay.close_publish();
                 self.focus_editor()
             }
@@ -1062,7 +1095,7 @@ impl FolioApp {
         live
     }
 
-    fn reconcile_publish_dialog_checked_after_scan(&mut self) {
+    pub(super) fn reconcile_publish_dialog_checked_after_scan(&mut self) {
         let live_vec = self.active_publish_target_ids();
         let live: HashSet<String> = live_vec.iter().cloned().collect();
         let fallback = resolve_initial_checked_targets(
@@ -1082,8 +1115,7 @@ impl FolioApp {
         self.atproto_ui.auth_completed_seq = self.atproto_ui.auth_seq;
         self.atproto_ui.scan_seq = self.atproto_ui.scan_seq.saturating_add(1);
         self.atproto_ui.scan_completed_seq = self.atproto_ui.scan_seq;
-        self.atproto_ui.publish_seq = self.atproto_ui.publish_seq.saturating_add(1);
-        self.atproto_ui.publish_completed_seq = self.atproto_ui.publish_seq;
+        self.publish_runtime.cancel_active();
         self.atproto_ui.session = None;
         self.atproto_ui.icon_handles.clear();
         self.atproto_ui.reset_signin_form();
@@ -1113,14 +1145,21 @@ impl FolioApp {
             self.active_publish_target_ids(),
             &self.settings.integrations.default_publish_publications,
         );
+        let same_in_flight =
+            self.publish_runtime.is_in_flight() && self.publish_runtime.in_flight_doc_id == Some(doc_id);
+        let pre_existing_uris = if same_in_flight {
+            self.publish_runtime.pre_existing_uris.clone()
+        } else {
+            HashSet::new()
+        };
         self.open_overlay(ActiveOverlay::Publish(Box::new(PublishDialogState {
             doc_id,
             title: common.title,
             description: common.description.unwrap_or_default(),
             checked_uris,
-            pre_existing_uris: HashSet::new(),
-            in_flight: false,
-            status_message: None,
+            pre_existing_uris,
+            in_flight: same_in_flight,
+            status_message: same_in_flight.then(|| "Publishing…".into()),
             is_error: false,
             results: Vec::new(),
             substack_notice,
@@ -1206,8 +1245,15 @@ impl FolioApp {
         let mut pre_existing: HashSet<String> = existing_links.keys().cloned().collect();
         pre_existing.extend(existing_drafts.keys().map(|u| substack_target_id(u)));
 
-        self.atproto_ui.publish_seq = self.atproto_ui.publish_seq.saturating_add(1);
-        let seq = self.atproto_ui.publish_seq;
+        if let Some(prev) = self.publish_runtime.cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.publish_runtime.seq = self.publish_runtime.seq.saturating_add(1);
+        let seq = self.publish_runtime.seq;
+        self.publish_runtime.in_flight_doc_id = Some(doc_id);
+        self.publish_runtime.pre_existing_uris = pre_existing.clone();
+        self.publish_runtime.cancel = Some(Arc::clone(&cancel));
         if let Some(d) = self.overlay.as_publish_mut() {
             d.pre_existing_uris = pre_existing;
             d.in_flight = true;
@@ -1243,6 +1289,7 @@ impl FolioApp {
                 .expect("layout lock")
                 .fonts()
                 .clone(),
+            cancel,
         });
         Some(PreparedPublishJob {
             seq,
@@ -1294,10 +1341,13 @@ impl FolioApp {
         } = payload;
         // Persist rotated credentials immediately even on partial or total publish failure.
         self.apply_dirty_atproto_credentials(updated_credentials);
-        if seq != self.atproto_ui.publish_seq {
+        if seq != self.publish_runtime.seq {
             return Task::none();
         }
-        self.atproto_ui.publish_completed_seq = seq;
+        self.publish_runtime.completed_seq = seq;
+        self.publish_runtime.in_flight_doc_id = None;
+        self.publish_runtime.cancel = None;
+        let saved_pre_existing = std::mem::take(&mut self.publish_runtime.pre_existing_uris);
 
         let mut atproto_ok = 0usize;
         let mut substack_ok = 0usize;
@@ -1326,6 +1376,9 @@ impl FolioApp {
         if let Some(d) = self.overlay.as_publish_mut()
             && d.doc_id == doc_id
         {
+            if d.pre_existing_uris.is_empty() && !saved_pre_existing.is_empty() {
+                d.pre_existing_uris = saved_pre_existing;
+            }
             d.in_flight = false;
             d.status_message = Some(summary.clone());
             d.is_error = err_count > 0;

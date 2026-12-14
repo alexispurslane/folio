@@ -17,7 +17,7 @@ use super::substack_ops::{
 use super::{FolioApp, Message};
 use crate::theme::ThemePalette;
 use crate::{icons, kit};
-use iced::widget::{Id, column, row, text};
+use iced::widget::{Id, column, container, row, text};
 use iced::{Alignment, Element, Length};
 
 impl FolioApp {
@@ -424,7 +424,7 @@ impl FolioApp {
         .align_y(Alignment::Center);
 
         let mut col = column![header].spacing(8);
-        for pub_rec in pubs {
+        for (idx, pub_rec) in pubs.iter().enumerate() {
             let remove_id = pub_rec.id.clone();
             let item_row = row![
                 column![
@@ -433,11 +433,14 @@ impl FolioApp {
                 ]
                 .spacing(1)
                 .width(Length::Fill),
-                kit::subtle_button(
+                container(kit::subtle_button(
                     "Remove",
-                    Message::Integrations(IntegrationsAction::RemoveSubstackPublication(remove_id)),
+                    Message::Integrations(IntegrationsAction::RemoveSubstackPublication(
+                        remove_id,
+                    )),
                     p,
-                ),
+                ))
+                .id(Id::from(format!("settings-substack-remove-{idx}"))),
             ]
             .spacing(8)
             .align_y(Alignment::Center);
