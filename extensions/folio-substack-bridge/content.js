@@ -1,23 +1,39 @@
-// Content script running inside the user's logged-in Substack origin. Reads one-shot
-// #folio_job / #folio_connect handoffs, strips the fragment immediately, executes same-origin
-// Substack internal API calls, reports back to Folio, and opens the ready draft review screen.
+// Content script running at document_start inside the user's logged-in Substack origin.
+// Captures and strips one-shot #folio_job / #folio_connect handoffs synchronously before page
+// scripts run, executes same-origin Substack API calls, reports back to Folio, and opens the
+// ready draft review screen.
 
 (function () {
   "use strict";
 
-  const extApi = typeof browser !== "undefined" ? browser : chrome;
   const core = globalThis.FolioBridgeCore;
   if (!core) {
     return;
   }
 
-  let activeRun = false;
+  // Capture and strip the single-use port/token fragment synchronously at document_start so
+  // Substack page scripts, analytics, and SPA routers never observe the bridge token.
+  const initialHandoff = core.parseFolioHash(window.location.hash);
+  if (!initialHandoff) {
+    return;
+  }
+  try {
+    window.history.replaceState(null, "", window.location.pathname + window.location.search);
+  } catch {
+    // Ignore if restricted by page policy.
+  }
+
+  let pendingToast = null;
+  let domWaitRegistered = false;
 
   function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
-  function showToast(text, isError) {
+  function renderToastNow(text, isError) {
+    if (!document.body || typeof document.createElement !== "function") {
+      return false;
+    }
     let el = document.getElementById("folio-substack-bridge-toast");
     if (!el) {
       el = document.createElement("div");
@@ -40,13 +56,40 @@
     }
     el.style.backgroundColor = isError ? "#b42318" : "#1d2939";
     el.textContent = text;
+    return true;
+  }
+
+  function showToast(text, isError) {
+    pendingToast = { text, isError };
+    if (renderToastNow(text, isError)) {
+      pendingToast = null;
+      return;
+    }
+    if (!domWaitRegistered && typeof document.addEventListener === "function") {
+      domWaitRegistered = true;
+      document.addEventListener(
+        "DOMContentLoaded",
+        () => {
+          domWaitRegistered = false;
+          if (pendingToast) {
+            const next = pendingToast;
+            pendingToast = null;
+            renderToastNow(next.text, next.isError);
+          }
+        },
+        { once: true }
+      );
+    }
   }
 
   function sendRuntimeMessage(msg) {
+    if (typeof browser !== "undefined" && browser.runtime && typeof browser.runtime.sendMessage === "function") {
+      return browser.runtime.sendMessage(msg);
+    }
     return new Promise((resolve, reject) => {
       try {
-        const maybePromise = extApi.runtime.sendMessage(msg, (resp) => {
-          const err = extApi.runtime.lastError;
+        const maybePromise = chrome.runtime.sendMessage(msg, (resp) => {
+          const err = chrome.runtime.lastError;
           if (err) {
             reject(new Error(err.message));
           } else {
@@ -110,6 +153,9 @@
       if (putResp.ok) {
         return putResp.json();
       }
+      if (putResp.status === 401 || putResp.status === 403) {
+        throw new Error("Sign in to Substack in this browser first, then publish again from Folio.");
+      }
       if (putResp.status !== 404) {
         throw new Error(`Substack draft update failed (HTTP ${putResp.status}).`);
       }
@@ -138,12 +184,15 @@
     try {
       const profile = await fetchSelfProfile();
       const publications = core.extractPublicationsFromSelfProfile(profile);
-      await sendRuntimeMessage({
+      const ack = await sendRuntimeMessage({
         type: "folio:post_discover",
         port: handoff.port,
         token: handoff.token,
         payload: { ok: true, publications },
       });
+      if (!ack || !ack.ok) {
+        throw new Error((ack && ack.error) || "Folio did not acknowledge publication discovery.");
+      }
       showToast(`Folio: connected ${publications.length} Substack publication(s).`, false);
     } catch (err) {
       const msg = String(err && err.message ? err.message : err);
@@ -165,24 +214,36 @@
         port: handoff.port,
         token: handoff.token,
       });
-      if (!fetched || !fetched.ok) {
+      if (!fetched || !fetched.ok || !fetched.job) {
         throw new Error((fetched && fetched.error) || "Could not fetch job from Folio.");
       }
       const job = fetched.job;
-      const imageDataUris = fetched.imageDataUris || {};
+      if (!core.isOriginAllowedForPublication(window.location.origin, job.publication_url)) {
+        throw new Error(
+          `Current browser origin (${window.location.origin}) does not match target Substack publication (${job.publication_url}).`
+        );
+      }
       const profile = await fetchSelfProfile();
       const userId = Number.isInteger(profile && profile.id) ? profile.id : null;
 
-      const uploadedByPlaceholder = {};
+      const uploadedByPlaceholder = Object.create(null);
       const images = Array.isArray(job.images) ? job.images : [];
       for (let idx = 0; idx < images.length; idx += 1) {
         const img = images[idx];
         showToast(`Folio: uploading image ${idx + 1} of ${images.length}…`, false);
-        const dataUri = imageDataUris[img.placeholder_id];
-        if (!dataUri) {
-          throw new Error(`Missing image data for ${img.placeholder_id}`);
+        const imgRes = await sendRuntimeMessage({
+          type: "folio:fetch_image",
+          port: handoff.port,
+          token: handoff.token,
+          placeholderId: img.placeholder_id,
+          mimeType: img.mime_type,
+        });
+        if (!imgRes || !imgRes.ok || !imgRes.dataUri) {
+          throw new Error(
+            (imgRes && imgRes.error) || `Missing image data for ${img.placeholder_id}`
+          );
         }
-        uploadedByPlaceholder[img.placeholder_id] = await uploadImageToSubstack(dataUri);
+        uploadedByPlaceholder[img.placeholder_id] = await uploadImageToSubstack(imgRes.dataUri);
         if (idx + 1 < images.length) {
           await sleep(250);
         }
@@ -203,7 +264,7 @@
         throw new Error("Substack did not return a draft ID.");
       }
       const draftUrl = `${window.location.origin}/publish/post/${encodeURIComponent(draftId)}`;
-      await sendRuntimeMessage({
+      const ack = await sendRuntimeMessage({
         type: "folio:post_result",
         port: handoff.port,
         token: handoff.token,
@@ -213,6 +274,9 @@
           draft_url: draftUrl,
         },
       });
+      if (!ack || !ack.ok) {
+        throw new Error((ack && ack.error) || "Folio did not acknowledge draft save.");
+      }
       showToast("Folio: draft saved. Opening Substack editor…", false);
       window.location.assign(draftUrl);
     } catch (err) {
@@ -227,34 +291,9 @@
     }
   }
 
-  async function inspectHashAndRun() {
-    if (activeRun) {
-      return;
-    }
-    const handoff = core.parseFolioHash(window.location.hash);
-    if (!handoff) {
-      return;
-    }
-    activeRun = true;
-    // Strip the single-use port/token fragment immediately from URL and browser history.
-    try {
-      window.history.replaceState(null, "", window.location.pathname + window.location.search);
-    } catch {
-      // Ignore if restricted by page policy.
-    }
-    try {
-      if (handoff.kind === "connect") {
-        await runConnectFlow(handoff);
-      } else {
-        await runDraftJob(handoff);
-      }
-    } finally {
-      activeRun = false;
-    }
+  if (initialHandoff.kind === "connect") {
+    void runConnectFlow(initialHandoff);
+  } else {
+    void runDraftJob(initialHandoff);
   }
-
-  window.addEventListener("hashchange", () => {
-    void inspectHashAndRun();
-  });
-  void inspectHashAndRun();
 })();

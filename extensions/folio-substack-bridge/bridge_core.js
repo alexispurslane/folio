@@ -4,7 +4,53 @@
   "use strict";
 
   const HASH_RE = /^#folio_(job|connect)=([0-9]{1,5}):([A-Za-z0-9_-]{16,128})$/;
+  const TOKEN_RE = /^[A-Za-z0-9_-]{16,128}$/;
+  const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+  const IPV4_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
   const PLACEHOLDER_PREFIX = "folio-upload://";
+
+  function isValidBridgePort(port) {
+    return Number.isInteger(port) && port >= 1 && port <= 65535;
+  }
+
+  function isValidBridgeToken(token) {
+    return typeof token === "string" && TOKEN_RE.test(token);
+  }
+
+  function assertValidBridgeAuth(port, token) {
+    if (!isValidBridgePort(port)) {
+      throw new Error("Invalid Folio bridge port.");
+    }
+    if (!isValidBridgeToken(token)) {
+      throw new Error("Invalid Folio bridge token.");
+    }
+  }
+
+  function isValidPublicDomain(host) {
+    if (
+      typeof host !== "string" ||
+      !host ||
+      host.length > 253 ||
+      !host.includes(".") ||
+      host.includes(":") ||
+      host.startsWith("[") ||
+      IPV4_RE.test(host) ||
+      host === "localhost" ||
+      host.endsWith(".localhost")
+    ) {
+      return false;
+    }
+    return host.split(".").every((label) => DNS_LABEL_RE.test(label));
+  }
+
+  function isSubstackSubdomainHost(host) {
+    const lower = String(host || "").toLowerCase();
+    if (!lower.endsWith(".substack.com")) {
+      return false;
+    }
+    const slug = lower.slice(0, -".substack.com".length);
+    return slug !== "www" && !slug.includes(".") && DNS_LABEL_RE.test(slug);
+  }
 
   function parseFolioHash(hash) {
     if (typeof hash !== "string") {
@@ -37,7 +83,10 @@
       const rawSrc = copy.attrs.src;
       if (rawSrc.startsWith(PLACEHOLDER_PREFIX)) {
         const id = rawSrc.slice(PLACEHOLDER_PREFIX.length);
-        const uploaded = uploadedByPlaceholder && uploadedByPlaceholder[id];
+        const uploaded =
+          uploadedByPlaceholder && Object.hasOwn(uploadedByPlaceholder, id)
+            ? uploadedByPlaceholder[id]
+            : null;
         if (!uploaded || typeof uploaded.url !== "string" || !uploaded.url) {
           throw new Error(`Missing uploaded Substack image for placeholder "${id}"`);
         }
@@ -157,11 +206,59 @@
     if (parsed.protocol !== "https:") {
       throw new Error("Custom Substack domain must use https://.");
     }
-    const host = parsed.hostname.toLowerCase();
-    if (!host.includes(".") || host === "localhost") {
+    if (parsed.username || parsed.password) {
+      throw new Error("Custom Substack domain must not contain credentials.");
+    }
+    if (parsed.port) {
+      throw new Error("Custom Substack domain must not specify a non-default port.");
+    }
+    const host = parsed.hostname.replace(/\.+$/, "").toLowerCase();
+    if (!isValidPublicDomain(host)) {
       throw new Error("Enter a valid public domain name.");
     }
     return `https://${host}/publish/*`;
+  }
+
+  function customDomainScriptId(rawPattern) {
+    const normalized = normalizeCustomDomainPattern(rawPattern);
+    const parsed = new URL(normalized.replace(/\/\*$/, "/"));
+    return `folio-custom-${parsed.hostname.toLowerCase()}`;
+  }
+
+  function isAllowedPublishSenderUrl(rawUrl) {
+    if (typeof rawUrl !== "string" || !rawUrl) {
+      return false;
+    }
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== "https:") {
+        return false;
+      }
+      return parsed.pathname === "/publish" || parsed.pathname.startsWith("/publish/");
+    } catch {
+      return false;
+    }
+  }
+
+  function isOriginAllowedForPublication(currentOrigin, publicationUrl) {
+    try {
+      const cur = new URL(currentOrigin);
+      const pub = new URL(publicationUrl);
+      if (cur.protocol !== "https:" || pub.protocol !== "https:") {
+        return false;
+      }
+      if (cur.port || pub.port) {
+        return false;
+      }
+      const curHost = cur.hostname.replace(/\.+$/, "").toLowerCase();
+      const pubHost = pub.hostname.replace(/\.+$/, "").toLowerCase();
+      if (curHost === pubHost) {
+        return true;
+      }
+      return !isSubstackSubdomainHost(pubHost) && isSubstackSubdomainHost(curHost);
+    } catch {
+      return false;
+    }
   }
 
   const api = {
@@ -170,6 +267,12 @@
     buildSubstackDraftRequestBody,
     extractPublicationsFromSelfProfile,
     normalizeCustomDomainPattern,
+    customDomainScriptId,
+    isValidBridgePort,
+    isValidBridgeToken,
+    assertValidBridgeAuth,
+    isAllowedPublishSenderUrl,
+    isOriginAllowedForPublication,
   };
 
   if (typeof module !== "undefined" && module.exports) {

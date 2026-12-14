@@ -5,15 +5,36 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const EXTENSION_FILES: &[&str] = &[
-    "manifest.json",
+const SHARED_EXTENSION_FILES: &[&str] = &[
     "bridge_core.js",
     "background.js",
     "content.js",
     "popup.html",
     "popup.js",
-    "icons/icon.svg",
+    "icons/icon-48.png",
+    "icons/icon-128.png",
 ];
+
+fn build_gecko_manifest(raw_manifest: &str) -> Result<Vec<u8>, String> {
+    let needle = "    \"service_worker\": \"background.js\",\n";
+    if !raw_manifest.contains(needle) {
+        return Err("manifest.json missing expected background.service_worker entry".to_owned());
+    }
+    Ok(raw_manifest.replacen(needle, "", 1).into_bytes())
+}
+
+fn build_chrome_manifest(raw_manifest: &str) -> Result<Vec<u8>, String> {
+    let gecko_block = "  \"browser_specific_settings\": {\n    \"gecko\": {\n      \"id\": \"folio-substack-bridge@alexispurslane.github.io\",\n      \"strict_min_version\": \"121.0\"\n    }\n  },\n";
+    let scripts_block = ",\n    \"scripts\": [\n      \"bridge_core.js\",\n      \"background.js\"\n    ]";
+    if !raw_manifest.contains(gecko_block) {
+        return Err("manifest.json missing expected browser_specific_settings block".to_owned());
+    }
+    if !raw_manifest.contains(scripts_block) {
+        return Err("manifest.json missing expected background.scripts block".to_owned());
+    }
+    let without_gecko = raw_manifest.replacen(gecko_block, "", 1);
+    Ok(without_gecko.replacen(scripts_block, "", 1).into_bytes())
+}
 
 pub fn run(args: &[String]) -> Result<ExitCode, String> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
@@ -50,19 +71,31 @@ Usage:
     fs::create_dir_all(&dest_dir)
         .map_err(|e| format!("failed to create {}: {e}", dest_dir.display()))?;
 
-    let mut entries = Vec::with_capacity(EXTENSION_FILES.len());
-    for &rel in EXTENSION_FILES {
+    let raw_manifest = fs::read_to_string(src_dir.join("manifest.json"))
+        .map_err(|e| format!("failed to read extension manifest.json: {e}"))?;
+    let gecko_manifest = build_gecko_manifest(&raw_manifest)?;
+    let chrome_manifest = build_chrome_manifest(&raw_manifest)?;
+
+    let mut shared_entries = Vec::with_capacity(SHARED_EXTENSION_FILES.len());
+    for &rel in SHARED_EXTENSION_FILES {
         let full = src_dir.join(rel);
         let bytes = fs::read(&full)
             .map_err(|e| format!("failed to read extension asset {}: {e}", full.display()))?;
-        entries.push((rel, bytes));
+        shared_entries.push((rel, bytes));
     }
 
-    let zip_bytes = build_stored_zip(&entries);
+    let mut gecko_entries = Vec::with_capacity(shared_entries.len() + 1);
+    gecko_entries.push(("manifest.json", gecko_manifest));
+    gecko_entries.extend(shared_entries.iter().cloned());
+
+    let mut chrome_entries = Vec::with_capacity(shared_entries.len() + 1);
+    chrome_entries.push(("manifest.json", chrome_manifest));
+    chrome_entries.extend(shared_entries);
+
     let xpi_path = dest_dir.join("folio-substack-bridge.xpi");
     let zip_path = dest_dir.join("folio-substack-bridge-chrome.zip");
-    write_archive(&xpi_path, &zip_bytes)?;
-    write_archive(&zip_path, &zip_bytes)?;
+    write_archive(&xpi_path, &build_stored_zip(&gecko_entries))?;
+    write_archive(&zip_path, &build_stored_zip(&chrome_entries))?;
 
     println!("Built {}", xpi_path.display());
     println!("Built {}", zip_path.display());

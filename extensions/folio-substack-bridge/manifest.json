@@ -24,6 +24,7 @@
   "background": {
     "service_worker": "background.js",
     "scripts": [
+      "bridge_core.js",
       "background.js"
     ]
   },
@@ -37,19 +38,19 @@
         "bridge_core.js",
         "content.js"
       ],
-      "run_at": "document_idle"
+      "run_at": "document_start"
     }
   ],
   "action": {
     "default_title": "Folio Substack Bridge",
     "default_popup": "popup.html",
     "default_icon": {
-      "48": "icons/icon.svg",
-      "128": "icons/icon.svg"
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
     }
   },
   "icons": {
-    "48": "icons/icon.svg",
-    "128": "icons/icon.svg"
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
   }
 }
