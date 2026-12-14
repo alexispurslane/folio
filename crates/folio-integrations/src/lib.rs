@@ -12,5 +12,6 @@ pub mod error;
 pub mod firefox_sync;
 pub mod oauth;
 pub mod publish;
+pub mod substack;
 
 pub use error::IntegrationError;

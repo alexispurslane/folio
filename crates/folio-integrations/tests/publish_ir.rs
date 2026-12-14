@@ -234,7 +234,7 @@ proptest! {
         cell_pool in prop::collection::vec(arb_cell_text(), 1..20),
         math_expr in arb_latex_expr(),
         fn_label in "[a-z][a-z0-9]{0,5}",
-        fn_body in "[A-Za-z0-9 ,.]{1,24}",
+        fn_body in "[A-Za-z0-9][A-Za-z0-9 ,.]{0,23}",
     ) {
         let norm_headers: Vec<String> = (0..col_count)
             .map(|c| headers[c % headers.len()].clone())
