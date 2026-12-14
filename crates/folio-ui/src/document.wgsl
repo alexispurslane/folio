@@ -75,8 +75,11 @@ fn vs_main(v: VertexIn) -> VertexOut {
         out.fg_color = vec4<f32>(fg_lin, v.fg_color.a);
         out.bg_color = vec4<f32>(bg_lin, select(0.0, 1.0, fg_luma < bg_luma));
     } else {
-        let fg_rgb = select(v.fg_color.rgb, srgb_to_linear(v.fg_color.rgb), u.target_is_srgb != 0u);
-        out.fg_color = vec4<f32>(fg_rgb, v.fg_color.a);
+        if (u.target_is_srgb != 0u) {
+            out.fg_color = vec4<f32>(srgb_to_linear(v.fg_color.rgb), v.fg_color.a);
+        } else {
+            out.fg_color = v.fg_color;
+        }
         out.bg_color = v.bg_color;
     }
 

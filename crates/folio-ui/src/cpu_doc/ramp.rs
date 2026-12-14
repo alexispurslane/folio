@@ -13,8 +13,17 @@ use crate::render_list::GpuQuad;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-/// Maximum cached `(fg, bg, kind)` glyph ramps before clearing on theme switches.
-const MAX_CACHED_RAMPS: usize = 64;
+/// Maximum cached `(fg, bg, kind)` glyph ramps before evicting keys unused in the current frame.
+const MAX_CACHED_RAMPS: usize = 128;
+
+/// Height of the static 256x3 RGBA8 probe atlas used to bake glyph ramps through `fs_main`:
+/// - row 0 (`[i, i, i, 255]`): diagonal probe for `kind == 1` and `kind == 2` discard/alive mask
+/// - row 1 (`[i, i, 255, 255]`): non-discarding R/G probe for translucent `kind == 2` channels
+/// - row 2 (`[255, 255, i, 255]`): non-discarding B probe for translucent `kind == 2` channels
+const PROBE_ATLAS_HEIGHT: u32 = 3;
+const ROW_DIAG_V: f32 = 0.5 / PROBE_ATLAS_HEIGHT as f32;
+const ROW_RG_PROBE_V: f32 = 1.5 / PROBE_ATLAS_HEIGHT as f32;
+const ROW_B_PROBE_V: f32 = 2.5 / PROBE_ATLAS_HEIGHT as f32;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct GlyphRampKey {
@@ -94,7 +103,7 @@ impl GlyphRampCache {
         }
 
         let mut next = if self.ramps.len() + missing.len() > MAX_CACHED_RAMPS {
-            HashMap::with_capacity(missing.len())
+            self.retain_live_ramps(uniforms.target_is_srgb, quads, dirty_jobs, missing.len())
         } else {
             (*self.ramps).clone()
         };
@@ -105,19 +114,50 @@ impl GlyphRampCache {
         self.ramps = Arc::clone(&shared);
         shared
     }
+
+    fn retain_live_ramps(
+        &self,
+        target_is_srgb: u32,
+        quads: &[GpuQuad],
+        dirty_jobs: &[DirtyStripJob],
+        missing_count: usize,
+    ) -> HashMap<GlyphRampKey, BakedGlyphRamp> {
+        let mut retained = HashMap::with_capacity(missing_count);
+        for job in dirty_jobs {
+            for &qi in &job.bucket {
+                let q = &quads[qi];
+                if q.kind != 1 && q.kind != 2 {
+                    continue;
+                }
+                let key = GlyphRampKey::from_quad(q, target_is_srgb);
+                if !retained.contains_key(&key)
+                    && let Some(ramp) = self.ramps.get(&key)
+                {
+                    retained.insert(key, ramp.clone());
+                }
+            }
+        }
+        retained
+    }
 }
 
-/// Static 256x1 RGBA8 identity atlas where texel `i` holds `[i, i, i, 255]`.
-fn identity_ramp_atlas() -> &'static [u8] {
+/// Static 256x3 RGBA8 probe atlas driving `fs_main` for both grayscale and translucent LCD ramps.
+fn probe_ramp_atlas() -> &'static [u8] {
     static ATLAS: OnceLock<Box<[u8]>> = OnceLock::new();
     ATLAS.get_or_init(|| {
-        let mut bytes = vec![0u8; 256 * 4];
+        let row_bytes = 256 * 4;
+        let mut bytes = vec![0u8; row_bytes * PROBE_ATLAS_HEIGHT as usize];
         for i in 0..256usize {
             let v = i as u8;
-            bytes[i * 4] = v;
-            bytes[i * 4 + 1] = v;
-            bytes[i * 4 + 2] = v;
-            bytes[i * 4 + 3] = 255;
+            let col = i * 4;
+            // Row 0: [i, i, i, 255]
+            bytes[col..col + 4].copy_from_slice(&[v, v, v, 255]);
+            // Row 1: [i, i, 255, 255] (orthogonal B=255 prevents discard when baking R/G)
+            let r1 = row_bytes + col;
+            bytes[r1..r1 + 4].copy_from_slice(&[v, v, 255, 255]);
+            // Row 2: [255, 255, i, 255] (orthogonal R=G=255 prevents discard when baking B)
+            let r2 = row_bytes * 2 + col;
+            bytes[r2..r2 + 4].copy_from_slice(&[255, 255, v, 255]);
         }
         bytes.into_boxed_slice()
     })
@@ -127,9 +167,9 @@ fn bake_ramp_from_shader(uniforms: Uniforms, q: &GpuQuad) -> BakedGlyphRamp {
     let ctx = ShaderCtx {
         u: uniforms,
         atlas_tex: AtlasTex {
-            pixels: identity_ramp_atlas(),
+            pixels: probe_ramp_atlas(),
             width: 256,
-            height: 1,
+            height: PROBE_ATLAS_HEIGHT,
         },
     };
     let mut frag = vs_main(
@@ -143,7 +183,7 @@ fn bake_ramp_from_shader(uniforms: Uniforms, q: &GpuQuad) -> BakedGlyphRamp {
             kind: q.kind,
         },
     );
-    frag.uv.y = 0.5;
+    frag.uv.y = ROW_DIAG_V;
 
     if q.kind == 1 {
         let mut lut = [0u32; 256];
@@ -168,19 +208,24 @@ fn bake_ramp_from_shader(uniforms: Uniforms, q: &GpuQuad) -> BakedGlyphRamp {
                 alive[i] = true;
             }
         }
-        let bg_src = if uniforms.target_is_srgb != 0 {
-            [frag.bg_color.x, frag.bg_color.y, frag.bg_color.z]
-        } else {
-            [q.bg_color[0], q.bg_color[1], q.bg_color[2]]
-        };
-        let bg_r = to_u8(bg_src[0]);
-        let bg_g = to_u8(bg_src[1]);
-        let bg_b = to_u8(bg_src[2]);
-        for i in 0..256usize {
-            if !alive[i] {
-                r[i] = bg_r;
-                g[i] = bg_g;
-                b[i] = bg_b;
+        // Any sub-threshold coverage byte `i` (`!alive[i]`) can still render when an orthogonal
+        // RGB channel in the same texel is alive. Probe rows 1 and 2 set an orthogonal channel to
+        // 255 so `fs_main` evaluates the exact linear-light blend without discarding.
+        if alive[255] {
+            for i in 0..256usize {
+                if alive[i] {
+                    continue;
+                }
+                frag.uv.x = (i as f32 + 0.5) / 256.0;
+                frag.uv.y = ROW_RG_PROBE_V;
+                if let Some(src) = fs_main(&ctx, frag) {
+                    r[i] = to_u8(src.x);
+                    g[i] = to_u8(src.y);
+                }
+                frag.uv.y = ROW_B_PROBE_V;
+                if let Some(src) = fs_main(&ctx, frag) {
+                    b[i] = to_u8(src.z);
+                }
             }
         }
         BakedGlyphRamp::Subpixel { r, g, b, alive }
@@ -508,5 +553,264 @@ mod tests {
                 exp
             );
         }
+    }
+
+    fn assert_ramp_matches_strip(
+        atlas_pixels: &[u8],
+        atlas_dims: (u32, u32),
+        quads: &[GpuQuad],
+        paper: [f32; 4],
+        target_is_srgb: u32,
+    ) {
+        let uniforms = Uniforms {
+            viewport_px: Vec2f::new(64.0, 64.0),
+            target_is_srgb,
+            _pad: 0,
+        };
+        let ctx = ShaderCtx {
+            u: uniforms,
+            atlas_tex: AtlasTex {
+                pixels: atlas_pixels,
+                width: atlas_dims.0,
+                height: atlas_dims.1,
+            },
+        };
+        let spec = StripSpec {
+            doc_strip_idx: 0,
+            x0: 0,
+            y0: 0,
+            width: 64,
+            height: 64,
+            atlas_epoch: 0,
+            scale_bits: 1.0_f32.to_bits(),
+        };
+        let bucket: Vec<usize> = (1..quads.len()).collect();
+        let expected_rgba = rasterize_strip(&ctx, spec, Some(0), quads, &bucket);
+
+        let mut ramp_cache = GlyphRampCache::default();
+        let job = DirtyStripJob {
+            slot: 0,
+            spec,
+            bucket: bucket.clone(),
+        };
+        let ramps = ramp_cache.prepare_for_jobs(uniforms, quads, &[job]);
+        // For target_is_srgb == 1, background quad[0] is shaded through vs_main/fs_main so
+        // read its exact pixel from expected_rgba at (0, 0) instead of raw sRGB `paper`.
+        let bg_u32 = if target_is_srgb == 0 {
+            color_to_bgra_u32(Color::from_rgba(paper[0], paper[1], paper[2], paper[3]))
+        } else {
+            u32::from_le_bytes([
+                expected_rgba[2],
+                expected_rgba[1],
+                expected_rgba[0],
+                expected_rgba[3],
+            ])
+        };
+        let actual_bgra = rasterize_strip_bgra(
+            StripRasterInputs {
+                ctx: &ctx,
+                bg_u32: Some(bg_u32),
+                quads,
+                ramps: &ramps,
+            },
+            spec,
+            &bucket,
+        );
+
+        for idx in 0..(64 * 64) {
+            let [b, g, r, a] = actual_bgra[idx].to_le_bytes();
+            let exp = [
+                expected_rgba[idx * 4],
+                expected_rgba[idx * 4 + 1],
+                expected_rgba[idx * 4 + 2],
+                expected_rgba[idx * 4 + 3],
+            ];
+            assert_eq!(
+                [r, g, b, a],
+                exp,
+                "ramp mismatch (target_is_srgb={target_is_srgb}) at px ({}, {}): actual={:?} expected={:?}",
+                idx % 64,
+                idx / 64,
+                [r, g, b, a],
+                exp
+            );
+        }
+    }
+
+    #[test]
+    fn translucent_and_scaled_lcd_subpixel_ramps_match_fs_main_bit_for_bit() {
+        // 8x8 atlas with asymmetric RGB coverage including sub-threshold live channels like [200, 1, 0].
+        let mut atlas_pixels = vec![0u8; 8 * 8 * 4];
+        let samples: [[u8; 4]; 8] = [
+            [200, 1, 0, 255],
+            [1, 200, 0, 255],
+            [0, 1, 200, 255],
+            [255, 2, 1, 255],
+            [1, 1, 1, 255],
+            [0, 0, 0, 255],
+            [128, 3, 2, 255],
+            [2, 0, 180, 255],
+        ];
+        for y in 0..8usize {
+            for x in 0..8usize {
+                let off = (y * 8 + x) * 4;
+                atlas_pixels[off..off + 4].copy_from_slice(&samples[(x + y) % samples.len()]);
+            }
+        }
+
+        let paper = [0.98, 0.97, 0.95, 1.0];
+        let quads = vec![
+            GpuQuad {
+                pos_size: [0.0, 0.0, 64.0, 64.0],
+                uv_rect: [0.0; 4],
+                fg_color: paper,
+                bg_color: [0.0; 4],
+                kind: 0,
+                _pad: [0; 3],
+            },
+            // Translucent kind == 2 (fg_color.a = 0.4 < 0.51), 1:1 physical blit
+            GpuQuad {
+                pos_size: [4.0, 4.0, 8.0, 8.0],
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                fg_color: [0.08, 0.09, 0.11, 0.4],
+                bg_color: paper,
+                kind: 2,
+                _pad: [0; 3],
+            },
+            // Translucent kind == 2 (fg_color.a = 0.4), scaled 2x -> exercises blit_row_scaled Subpixel
+            GpuQuad {
+                pos_size: [20.0, 4.0, 16.0, 16.0],
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                fg_color: [0.08, 0.09, 0.11, 0.4],
+                bg_color: paper,
+                kind: 2,
+                _pad: [0; 3],
+            },
+            // Very low alpha kind == 2 (fg_color.a = 0.05) where channels 1..=10 discard alone
+            GpuQuad {
+                pos_size: [4.0, 28.0, 16.0, 16.0],
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                fg_color: [0.05, 0.10, 0.15, 0.05],
+                bg_color: paper,
+                kind: 2,
+                _pad: [0; 3],
+            },
+            // Zero-alpha kind == 2 (all channels discard)
+            GpuQuad {
+                pos_size: [28.0, 28.0, 8.0, 8.0],
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                fg_color: [0.1, 0.1, 0.1, 0.0],
+                bg_color: paper,
+                kind: 2,
+                _pad: [0; 3],
+            },
+        ];
+
+        assert_ramp_matches_strip(&atlas_pixels, (8, 8), &quads, paper, 0);
+        assert_ramp_matches_strip(&atlas_pixels, (8, 8), &quads, paper, 1);
+    }
+
+    #[test]
+    fn ramp_cache_srgb_target_matches_fs_main_for_grayscale_and_subpixel() {
+        let mut atlas_pixels = vec![0u8; 8 * 8 * 4];
+        for y in 0..8usize {
+            for x in 0..8usize {
+                let v = ((y * 8 + x) * 4).min(255) as u8;
+                let off = (y * 8 + x) * 4;
+                atlas_pixels[off..off + 4].copy_from_slice(&[v, v / 2, 255 - v, 255]);
+            }
+        }
+        let paper = [0.96, 0.94, 0.90, 1.0];
+        let quads = vec![
+            GpuQuad {
+                pos_size: [0.0, 0.0, 64.0, 64.0],
+                uv_rect: [0.0; 4],
+                fg_color: paper,
+                bg_color: [0.0; 4],
+                kind: 0,
+                _pad: [0; 3],
+            },
+            GpuQuad {
+                pos_size: [8.0, 8.0, 8.0, 8.0],
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                fg_color: [0.12, 0.14, 0.18, 1.0],
+                bg_color: paper,
+                kind: 1,
+                _pad: [0; 3],
+            },
+            GpuQuad {
+                pos_size: [24.0, 8.0, 16.0, 16.0],
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                fg_color: [0.15, 0.25, 0.55, 0.35],
+                bg_color: paper,
+                kind: 2,
+                _pad: [0; 3],
+            },
+        ];
+        assert_ramp_matches_strip(&atlas_pixels, (8, 8), &quads, paper, 1);
+    }
+
+    #[test]
+    fn ramp_cache_overflow_retains_all_live_keys_referenced_by_dirty_jobs() {
+        let uniforms = Uniforms {
+            viewport_px: Vec2f::new(64.0, 64.0),
+            target_is_srgb: 0,
+            _pad: 0,
+        };
+        let spec = StripSpec {
+            doc_strip_idx: 0,
+            x0: 0,
+            y0: 0,
+            width: 64,
+            height: 64,
+            atlas_epoch: 0,
+            scale_bits: 1.0_f32.to_bits(),
+        };
+        let make_glyph = |idx: usize| GpuQuad {
+            pos_size: [0.0, 0.0, 8.0, 8.0],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            fg_color: [(idx as f32) / 255.0, 0.1, 0.2, 1.0],
+            bg_color: [0.98, 0.97, 0.95, 1.0],
+            kind: 1,
+            _pad: [0; 3],
+        };
+
+        // Fill cache to exact capacity MAX_CACHED_RAMPS.
+        let mut cache = GlyphRampCache::default();
+        let initial_quads: Vec<GpuQuad> = (0..MAX_CACHED_RAMPS).map(make_glyph).collect();
+        let initial_job = DirtyStripJob {
+            slot: 0,
+            spec,
+            bucket: (0..initial_quads.len()).collect(),
+        };
+        let r0 = cache.prepare_for_jobs(uniforms, &initial_quads, &[initial_job]);
+        assert_eq!(r0.len(), MAX_CACHED_RAMPS);
+
+        // Next frame references 2 already-cached live keys (0 and 1) PLUS 1 brand-new key
+        // that triggers overflow (> MAX_CACHED_RAMPS). All 3 must be present in the returned map,
+        // while stale keys not referenced by this frame's dirty_jobs are evicted.
+        let live_a = make_glyph(0);
+        let live_b = make_glyph(1);
+        let brand_new = make_glyph(MAX_CACHED_RAMPS + 5);
+        let frame_quads = vec![live_a, live_b, brand_new];
+        let frame_job = DirtyStripJob {
+            slot: 0,
+            spec,
+            bucket: vec![0, 1, 2],
+        };
+        let r1 = cache.prepare_for_jobs(uniforms, &frame_quads, &[frame_job]);
+        assert!(
+            r1.contains_key(&GlyphRampKey::from_quad(&live_a, 0)),
+            "live cached key 0 must not be evicted during overflow"
+        );
+        assert!(
+            r1.contains_key(&GlyphRampKey::from_quad(&live_b, 0)),
+            "live cached key 1 must not be evicted during overflow"
+        );
+        assert!(
+            r1.contains_key(&GlyphRampKey::from_quad(&brand_new, 0)),
+            "new key must be baked during overflow"
+        );
+        assert_eq!(r1.len(), 3, "stale keys outside dirty_jobs should be evicted");
     }
 }
