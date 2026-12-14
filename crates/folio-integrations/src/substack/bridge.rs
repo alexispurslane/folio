@@ -20,7 +20,7 @@ use url::{Host, Url};
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 256 * 1024;
-const POLL_INTERVAL: Duration = Duration::from_millis(15);
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const STREAM_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_POLL_SLICE: Duration = Duration::from_millis(100);
 
@@ -610,4 +610,5 @@ fn write_binary_response(stream: &mut TcpStream, status: u16, content_type: &str
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(body);
     let _ = stream.flush();
+    let _ = stream.shutdown(std::net::Shutdown::Write);
 }

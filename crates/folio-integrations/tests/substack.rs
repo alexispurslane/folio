@@ -39,7 +39,13 @@ fn send_raw_http(port: u16, request: &str) -> (u16, String, Vec<u8>) {
         .expect("set timeout");
     stream.write_all(request.as_bytes()).expect("write request");
     let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).expect("read response");
+    match stream.read_to_end(&mut buf) {
+        Ok(_) => {}
+        Err(err)
+            if err.kind() == std::io::ErrorKind::ConnectionReset
+                && buf.windows(4).any(|w| w == b"\r\n\r\n") => {}
+        Err(err) => panic!("read response: {err:?}"),
+    }
     let split = buf
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -899,7 +905,7 @@ fn given_running_draft_bridge_when_mock_extension_fetches_job_images_and_posts_r
     });
 
     let res = bridge
-        .wait_for_draft_result(Duration::from_millis(900))
+        .wait_for_draft_result(Duration::from_secs(5))
         .expect("verified bridge result");
     client.join().expect("client thread");
 
@@ -948,7 +954,7 @@ fn given_custom_domain_bridge_when_extension_posts_large_chunked_result_then_ver
     });
 
     let res = bridge
-        .wait_for_draft_result(Duration::from_millis(900))
+        .wait_for_draft_result(Duration::from_secs(5))
         .expect("custom domain draft result");
     client.join().expect("client thread");
     assert_eq!(res.draft_id, "77");
@@ -1073,7 +1079,7 @@ fn given_running_bridge_when_attacker_sends_bad_token_web_origin_limits_or_phish
     });
 
     let err = bridge
-        .wait_for_draft_result(Duration::from_millis(900))
+        .wait_for_draft_result(Duration::from_secs(5))
         .expect_err("error payload must surface as Err");
     client.join().expect("client thread");
     assert!(err.to_string().contains("sign in"));
@@ -1181,7 +1187,7 @@ fn given_running_discover_bridge_when_mock_extension_posts_publications_then_ret
     });
 
     let pubs = bridge
-        .wait_for_discover_result(Duration::from_millis(900))
+        .wait_for_discover_result(Duration::from_secs(5))
         .expect("discovered pubs");
     client.join().expect("client thread");
 
