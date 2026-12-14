@@ -2860,9 +2860,13 @@ fn build_scene_card_render_fixture() -> iced::Element<'static, ()> {
 fn unified_document_map_draws_scene_heading_cards_timing_synopsis_and_collapsed_dots() {
     let fonts = folio_typo::FontLibrary::load_default();
     let mut settings = iced::Settings::default();
-    if let Some(bytes) = fonts.ui_font_bytes() {
+    let ui_faces = fonts.ui_font_faces();
+    if !ui_faces.is_empty() {
         let family: &'static str = Box::leak(fonts.ui_family.clone().into_boxed_str());
-        settings.fonts = vec![std::borrow::Cow::Owned((*bytes).clone())];
+        settings.fonts = ui_faces
+            .into_iter()
+            .map(|bytes| std::borrow::Cow::Owned((*bytes).clone()))
+            .collect();
         settings.default_font = iced::Font::with_name(family);
     }
     let mut sim = iced_test::Simulator::with_size(

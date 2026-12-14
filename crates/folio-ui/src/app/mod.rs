@@ -189,7 +189,7 @@ pub(super) const BOOKMARKS_PAGE_SIZE: usize = 25;
 /// Launches the Folio native desktop application.
 pub fn run() -> iced::Result {
     let fonts = FontLibrary::load_default();
-    let ui_font_bytes = fonts.ui_font_bytes();
+    let ui_font_faces = fonts.ui_font_faces();
     let ui_family_static: &'static str = Box::leak(fonts.ui_family.clone().into_boxed_str());
     let cli_paths: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
 
@@ -208,10 +208,11 @@ pub fn run() -> iced::Result {
     .exit_on_close_request(false)
     .centered();
 
-    if let Some(bytes) = ui_font_bytes {
-        app = app
-            .font(Cow::Owned((*bytes).clone()))
-            .default_font(Font::with_name(ui_family_static));
+    if !ui_font_faces.is_empty() {
+        for bytes in ui_font_faces {
+            app = app.font(Cow::Owned((*bytes).clone()));
+        }
+        app = app.default_font(Font::with_name(ui_family_static));
     }
 
     app.run()

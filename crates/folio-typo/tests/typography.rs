@@ -482,3 +482,45 @@ fn hanging_indent_shifts_continuation_lines_without_overflowing_measure() {
         );
     }
 }
+
+#[test]
+fn ui_font_bytes_selects_upright_inter_face_and_ui_font_faces_includes_both_styles() {
+    use skrifa::MetadataProvider as _;
+
+    let lib = FontLibrary::load_default();
+    let primary = lib
+        .ui_font_bytes()
+        .expect("bundled Inter UI font must load from FOLIO_FONT_DIR");
+    let primary_ref = skrifa::FontRef::new(&primary).expect("parse primary UI font");
+    assert!(
+        matches!(primary_ref.attributes().style, skrifa::attribute::Style::Normal),
+        "ui_font_bytes() must select upright InterVariable.ttf, not italic (got {:?})",
+        primary_ref.attributes().style
+    );
+
+    let all = lib.ui_font_faces();
+    assert!(
+        all.len() >= 2,
+        "ui_font_faces() should return both upright and italic bundled Inter faces, got {}",
+        all.len()
+    );
+    let styles: Vec<skrifa::attribute::Style> = all
+        .iter()
+        .map(|bytes| {
+            skrifa::FontRef::new(bytes)
+                .expect("parse UI face")
+                .attributes()
+                .style
+        })
+        .collect();
+    assert!(
+        matches!(styles[0], skrifa::attribute::Style::Normal),
+        "first UI font face must be upright Style::Normal, got {styles:?}"
+    );
+    assert!(
+        styles
+            .iter()
+            .any(|s| !matches!(s, skrifa::attribute::Style::Normal)),
+        "ui_font_faces() should also include the italic UI face, got {styles:?}"
+    );
+}

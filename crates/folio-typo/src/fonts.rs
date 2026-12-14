@@ -249,39 +249,43 @@ impl FontLibrary {
             .unwrap_or("sans-serif")
     }
 
-    /// Returns the raw font file bytes for the UI font (`Inter`), if loaded from `FOLIO_FONT_DIR`.
+    /// Returns the primary upright raw font file bytes for the UI font (`Inter`), if loaded.
+    ///
+    /// Prefers an upright (`Style::Normal`) face so alphabetically earlier italic files such as
+    /// `InterVariable-Italic.ttf` are never chosen over `InterVariable.ttf`.
     pub fn ui_font_bytes(&self) -> Option<Arc<Vec<u8>>> {
-        self.faces
-            .iter()
-            .find(|f| f.family_name.eq_ignore_ascii_case(&self.ui_family))
-            .map(|f| Arc::clone(&f.data))
+        self.ui_font_faces().into_iter().next()
+    }
+
+    /// Returns all raw font file bytes for the UI font (`Inter`) with upright faces first so
+    /// Iced/cosmic-text registers both upright Regular and true Italic weights without relying on
+    /// host system fonts.
+    pub fn ui_font_faces(&self) -> Vec<Arc<Vec<u8>>> {
+        let mut upright: Vec<Arc<Vec<u8>>> = Vec::new();
+        let mut italic: Vec<Arc<Vec<u8>>> = Vec::new();
+        for face in &self.faces {
+            if !face.family_name.eq_ignore_ascii_case(&self.ui_family) {
+                continue;
+            }
+            let (_, is_italic) = face_style_flags(face);
+            let bucket = if is_italic { &mut italic } else { &mut upright };
+            if !bucket.iter().any(|existing| Arc::ptr_eq(existing, &face.data)) {
+                bucket.push(Arc::clone(&face.data));
+            }
+        }
+        upright.extend(italic);
+        upright
     }
 
     /// Returns the loaded static Courier Prime Regular, Bold, Italic, and Bold Italic
     /// TrueType font bytes for screenplay PDF embedding.
     pub fn courier_prime_pdf_fonts(&self) -> CourierPrimePdfFonts {
-        use skrifa::MetadataProvider as _;
-
         let mut out = CourierPrimePdfFonts::default();
         for face in &self.faces {
             if !face.family_name.to_ascii_lowercase().contains("courier prime") {
                 continue;
             }
-            let (is_bold, is_italic) = if let Ok(font_ref) = skrifa::FontRef::new(&face.data) {
-                let attrs = font_ref.attributes();
-                (
-                    attrs.weight.value() >= 600.0,
-                    !matches!(attrs.style, skrifa::attribute::Style::Normal),
-                )
-            } else {
-                let name = face
-                    .path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                (name.contains("bold"), name.contains("italic"))
-            };
+            let (is_bold, is_italic) = face_style_flags(face);
             let target = match (is_bold, is_italic) {
                 (false, false) => &mut out.regular,
                 (true, false) => &mut out.bold,
@@ -293,6 +297,29 @@ impl FontLibrary {
             }
         }
         out
+    }
+}
+
+fn face_style_flags(face: &LoadedFontFace) -> (bool, bool) {
+    use skrifa::MetadataProvider as _;
+
+    if let Ok(font_ref) = skrifa::FontRef::new(&face.data) {
+        let attrs = font_ref.attributes();
+        (
+            attrs.weight.value() >= 600.0,
+            !matches!(attrs.style, skrifa::attribute::Style::Normal),
+        )
+    } else {
+        let name = face
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        (
+            name.contains("bold"),
+            name.contains("italic") || name.contains("oblique"),
+        )
     }
 }
 
