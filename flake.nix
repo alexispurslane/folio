@@ -173,13 +173,22 @@
                 --wiktionary-dz "${pkgs.dictdDBs.wiktionary}/share/dictd/wiktionary-en.dict.dz" \
                 --output "$TMPDIR/folio-dict/en.fst"
               export FOLIO_DICT_DIR="$TMPDIR/folio-dict"
+
+              cargo build --offline --frozen -p xtask
+              xtaskBin=$(find target -maxdepth 3 -path '*/debug/xtask' -type f | head -n 1)
+              if [ -z "$xtaskBin" ]; then
+                echo "xtask binary not found in target/" >&2
+                exit 1
+              fi
+              "$xtaskBin" build-extension --out-dir "$TMPDIR/folio-extensions/folio-substack-bridge"
             '';
 
             postInstall = ''
               install -Dm644 "$TMPDIR/folio-dict/en.fst" "$out/share/folio/en.fst"
               install -Dm644 "${./assets/folio.svg}" "$out/share/icons/hicolor/scalable/apps/folio.svg"
-              "$out/bin/xtask" build-extension --out-dir "$out/share/folio/extensions/folio-substack-bridge"
-              rm -f "$out/bin/folio-dict-build" "$out/bin/xtask"
+              mkdir -p "$out/share/folio/extensions"
+              cp -R "$TMPDIR/folio-extensions/folio-substack-bridge" "$out/share/folio/extensions/folio-substack-bridge"
+              rm -f "$out/bin/folio-dict-build"
             '';
 
             postFixup = ''
