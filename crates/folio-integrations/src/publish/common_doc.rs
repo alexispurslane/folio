@@ -8,7 +8,7 @@ use crate::publish::types::{
 };
 use folio_core::{
     BlockData, DocumentMetadata, DocumentSnapshot, normalize_path_for_autosave_key,
-    split_leading_frontmatter, try_parse_entity_tag_at,
+    try_parse_entity_tag_at,
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -324,7 +324,7 @@ impl<'a> DocExtractor<'a> {
             trimmed_caption
         };
         let mut faceted = parse_faceted_text(label);
-        if is_remote_url(trimmed_path) && !faceted.plaintext.is_empty() {
+        if is_safe_http_url(trimmed_path) && !faceted.plaintext.is_empty() {
             faceted.facets.push(CommonFacet {
                 byte_start: 0,
                 byte_end: faceted.plaintext.len(),
@@ -537,12 +537,11 @@ pub(crate) fn resolve_local_image_path(raw: &str, doc_dir: Option<&Path>) -> Pat
 }
 
 fn clean_publish_markdown(raw_md: &str) -> String {
-    let (_, body) = split_leading_frontmatter(raw_md);
     let mut kept_lines: Vec<&str> = Vec::new();
     let mut fence: Option<(u8, usize)> = None;
     let mut in_folio_comment = false;
 
-    for line in body.lines() {
+    for line in raw_md.lines() {
         let trimmed = line.trim();
         if let Some((ch, len)) = fence {
             kept_lines.push(line);
@@ -600,8 +599,24 @@ pub(crate) fn is_fence_close(trimmed: &str, ch: u8, min_len: usize) -> bool {
 fn collapse_blank_lines(lines: &[&str]) -> String {
     let mut out = Vec::with_capacity(lines.len());
     let mut prev_blank = true;
+    let mut fence: Option<(u8, usize)> = None;
     for &line in lines {
-        let blank = line.trim().is_empty();
+        let trimmed = line.trim();
+        if let Some((ch, len)) = fence {
+            out.push(line);
+            if is_fence_close(trimmed, ch, len) {
+                fence = None;
+            }
+            prev_blank = false;
+            continue;
+        }
+        if let Some(opened) = parse_fence_open(trimmed) {
+            fence = Some(opened);
+            out.push(line);
+            prev_blank = false;
+            continue;
+        }
+        let blank = trimmed.is_empty();
         if blank && prev_blank {
             continue;
         }

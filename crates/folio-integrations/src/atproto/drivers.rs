@@ -2,8 +2,8 @@
 //! wire-format JSON for Leaflet, Offprint, Pckt, GreenGale, and Markpub.
 
 use crate::publish::common_doc::{
-    is_fence_close, is_remote_url, parse_bracket_paren, parse_fence_open, resolve_local_image_path,
-    split_markdown_dest_and_title,
+    is_fence_close, is_remote_url, is_safe_http_url, parse_bracket_paren, parse_fence_open,
+    resolve_local_image_path, split_markdown_dest_and_title,
 };
 use crate::atproto::types::{
     CommonBlock, CommonFacet, CommonListItem, CommonPublishDoc, FacetKind, FacetedText,
@@ -315,6 +315,56 @@ fn encode_list_items(items: &[CommonListItem], style: &ListItemStyle) -> Vec<Val
         .collect()
 }
 
+struct BlobImageStyle {
+    image_block_type: &'static str,
+    fallback_text_type: &'static str,
+    facet_ns: &'static str,
+}
+
+fn encode_blob_or_remote_image(
+    source: &ImageSource,
+    alt: &str,
+    blobs: &UploadedBlobMap,
+    style: &BlobImageStyle,
+) -> Option<Value> {
+    match source {
+        ImageSource::LocalFile(path) => {
+            let uploaded = blobs.get(path)?;
+            Some(json!({
+                "$type": style.image_block_type,
+                "image": uploaded.blob,
+                "alt": alt,
+                "aspectRatio": aspect_ratio_json(uploaded),
+            }))
+        }
+        ImageSource::RemoteUrl(url) => {
+            let trimmed_url = url.trim();
+            if !is_safe_http_url(trimmed_url) {
+                return None;
+            }
+            let trimmed_alt = alt.trim();
+            let label = if trimmed_alt.is_empty() {
+                trimmed_url
+            } else {
+                trimmed_alt
+            };
+            let faceted = FacetedText {
+                plaintext: label.to_owned(),
+                facets: vec![CommonFacet {
+                    byte_start: 0,
+                    byte_end: label.len(),
+                    kind: FacetKind::Link(trimmed_url.to_owned()),
+                }],
+            };
+            Some(encode_rich_text_block(
+                style.fallback_text_type,
+                &faceted,
+                style.facet_ns,
+            ))
+        }
+    }
+}
+
 fn aspect_ratio_json(uploaded: &UploadedBlobInfo) -> Value {
     json!({
         "width": uploaded.width.max(1),
@@ -434,18 +484,16 @@ fn encode_leaflet_block(block: &CommonBlock, blobs: &UploadedBlobMap) -> Option<
         CommonBlock::HorizontalRule => Some(json!({
             "$type": "pub.leaflet.blocks.horizontalRule",
         })),
-        CommonBlock::Image { source, alt } => {
-            let ImageSource::LocalFile(path) = source else {
-                return None;
-            };
-            let uploaded = blobs.get(path)?;
-            Some(json!({
-                "$type": "pub.leaflet.blocks.image",
-                "image": uploaded.blob,
-                "alt": alt,
-                "aspectRatio": aspect_ratio_json(uploaded),
-            }))
-        }
+        CommonBlock::Image { source, alt } => encode_blob_or_remote_image(
+            source,
+            alt,
+            blobs,
+            &BlobImageStyle {
+                image_block_type: "pub.leaflet.blocks.image",
+                fallback_text_type: "pub.leaflet.blocks.text",
+                facet_ns: LEAFLET_FACET_NS,
+            },
+        ),
     }
 }
 
@@ -543,18 +591,16 @@ fn encode_offprint_block(block: &CommonBlock, blobs: &UploadedBlobMap) -> Option
         CommonBlock::HorizontalRule => Some(json!({
             "$type": "app.offprint.block.horizontalRule",
         })),
-        CommonBlock::Image { source, alt } => {
-            let ImageSource::LocalFile(path) = source else {
-                return None;
-            };
-            let uploaded = blobs.get(path)?;
-            Some(json!({
-                "$type": "app.offprint.block.image",
-                "image": uploaded.blob,
-                "alt": alt,
-                "aspectRatio": aspect_ratio_json(uploaded),
-            }))
-        }
+        CommonBlock::Image { source, alt } => encode_blob_or_remote_image(
+            source,
+            alt,
+            blobs,
+            &BlobImageStyle {
+                image_block_type: "app.offprint.block.image",
+                fallback_text_type: "app.offprint.block.text",
+                facet_ns: OFFPRINT_FACET_NS,
+            },
+        ),
     }
 }
 
@@ -662,7 +708,11 @@ fn encode_pckt_image(source: &ImageSource, alt: &str, blobs: &UploadedBlobMap) -
     let mut attrs = Map::new();
     match source {
         ImageSource::RemoteUrl(url) => {
-            attrs.insert("src".to_owned(), json!(url));
+            let trimmed = url.trim();
+            if !is_safe_http_url(trimmed) {
+                return None;
+            }
+            attrs.insert("src".to_owned(), json!(trimmed));
         }
         ImageSource::LocalFile(path) => {
             let uploaded = blobs.get(path)?;

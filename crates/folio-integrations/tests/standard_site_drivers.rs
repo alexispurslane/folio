@@ -2661,3 +2661,116 @@ async fn assert_invalid_image_validators_reject(
         );
     }
 }
+
+#[test]
+fn regression_leaflet_and_offprint_preserve_remote_images_as_linked_text_fallbacks() {
+    let buf = DocumentBuffer::from_blocks(vec![
+        BlockData::Image {
+            alt: "Diagram A".to_owned(),
+            path: "https://cdn.example.test/diagram.png".to_owned(),
+            raw_edit: None,
+        },
+        BlockData::Image {
+            alt: String::new(),
+            path: "https://cdn.example.test/bare.png".to_owned(),
+            raw_edit: None,
+        },
+        BlockData::Image {
+            alt: "Unsafe".to_owned(),
+            path: "http://".to_owned(),
+            raw_edit: None,
+        },
+    ]);
+    let doc = extract_common_publish_doc(&buf.snapshot(), None, "Remote Images");
+    let blobs = UploadedBlobMap::new();
+
+    let leaflet = encode_content_for_format(
+        PublicationFormat::Leaflet,
+        &doc,
+        &blobs,
+        "https://pds.example.test",
+        "did:plc:alice",
+    );
+    let l_blocks = leaflet["pages"][0]["blocks"].as_array().expect("leaflet blocks");
+    assert_eq!(l_blocks.len(), 2, "safe remote images preserved, malformed http:// dropped");
+    assert_eq!(l_blocks[0]["block"]["$type"], "pub.leaflet.blocks.text");
+    assert_eq!(l_blocks[0]["block"]["plaintext"], "Diagram A");
+    assert_eq!(
+        l_blocks[0]["block"]["facets"][0]["features"][0]["uri"],
+        "https://cdn.example.test/diagram.png"
+    );
+    assert_eq!(
+        l_blocks[1]["block"]["plaintext"],
+        "https://cdn.example.test/bare.png"
+    );
+    assert_wire_facets_valid(&leaflet, "pub.leaflet.richtext.facet");
+
+    let offprint = encode_content_for_format(
+        PublicationFormat::Offprint,
+        &doc,
+        &blobs,
+        "https://pds.example.test",
+        "did:plc:alice",
+    );
+    let o_items = offprint["items"].as_array().expect("offprint items");
+    assert_eq!(o_items.len(), 2);
+    assert_eq!(o_items[0]["$type"], "app.offprint.block.text");
+    assert_eq!(o_items[0]["plaintext"], "Diagram A");
+    assert_eq!(
+        o_items[0]["facets"][0]["features"][0]["uri"],
+        "https://cdn.example.test/diagram.png"
+    );
+    assert_wire_facets_valid(&offprint, "app.offprint.richtext.facet");
+
+    let pckt = encode_content_for_format(
+        PublicationFormat::Pckt,
+        &doc,
+        &blobs,
+        "https://pds.example.test",
+        "did:plc:alice",
+    );
+    let p_items = pckt["items"].as_array().expect("pckt items");
+    assert_eq!(p_items.len(), 2, "Pckt also drops malformed http:// remote image");
+}
+
+#[test]
+fn regression_markdown_publish_preserves_code_blank_lines_and_bracketed_image_alt() {
+    let code_body = "fn alpha() {}\n\n\nfn beta() {}";
+    let buf = DocumentBuffer::from_blocks(vec![
+        BlockData::code("rust", code_body),
+        BlockData::Image {
+            alt: "Fig [1] (overview)".to_owned(),
+            path: "fig_0.png".to_owned(),
+            raw_edit: None,
+        },
+    ]);
+    let doc_dir = Path::new("/virtual/docdir");
+    let doc = extract_common_publish_doc(&buf.snapshot(), Some(doc_dir), "Code And Image");
+    assert_eq!(doc.local_images.len(), 1);
+    let mut blobs = UploadedBlobMap::new();
+    blobs.insert(
+        doc.local_images[0].clone(),
+        sample_blob("bafybracket001", "image/png", 128, 2, 2),
+    );
+
+    let gg = build_greengale_document_record(
+        &doc,
+        &blobs,
+        &GreenGaleDocumentBuildArgs {
+            publication_url: "https://greengale.app/alice",
+            path: "/posts/test",
+            published_at: "2026-12-14T00:00:00Z",
+            pds_url: "https://pds.example.test",
+            did: "did:plc:alice",
+        },
+    );
+    let md = gg["content"].as_str().expect("GreenGale markdown");
+    assert!(
+        md.contains(code_body),
+        "consecutive blank lines inside fenced code block must survive clean_publish_markdown"
+    );
+    assert!(
+        md.contains("cid=bafybracket001"),
+        "bracketed image alt must not break CommonMark local-image blob rewriting: {md}"
+    );
+}

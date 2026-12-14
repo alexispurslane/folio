@@ -328,7 +328,7 @@ fn trailing_backslashes(s: &str) -> usize {
     s.bytes().rev().take_while(|&b| b == b'\\').count()
 }
 
-fn unescape_backslash_char(raw: &str, special: char) -> String {
+fn unescape_backslash_chars(raw: &str, specials: &[char]) -> String {
     if !raw.contains('\\') {
         return raw.to_owned();
     }
@@ -337,7 +337,7 @@ fn unescape_backslash_char(raw: &str, special: char) -> String {
     while let Some(ch) = chars.next() {
         if ch == '\\'
             && let Some(&next) = chars.peek()
-            && (next == '\\' || next == special)
+            && (next == '\\' || specials.contains(&next))
         {
             let _ = chars.next();
             out.push(next);
@@ -349,17 +349,18 @@ fn unescape_backslash_char(raw: &str, special: char) -> String {
 }
 
 fn unescape_table_cell(raw: &str) -> String {
-    unescape_backslash_char(raw, '|')
+    unescape_backslash_chars(raw, &['|'])
 }
 
-/// Escapes `\` as `\\` and `]` as `\]` inside CommonMark image alt text `![alt](path)`.
+/// Escapes `\`, `[`, and `]` inside CommonMark image alt text `![alt](path)` so bracket nesting
+/// stays balanced for CommonMark parsers and local-image rewriters.
 pub(super) fn escape_image_alt(alt: &str) -> Cow<'_, str> {
-    if !alt.contains('\\') && !alt.contains(']') {
+    if !alt.contains(['\\', '[', ']']) {
         return Cow::Borrowed(alt);
     }
     let mut out = String::with_capacity(alt.len() + 4);
     for ch in alt.chars() {
-        if ch == '\\' || ch == ']' {
+        if matches!(ch, '\\' | '[' | ']') {
             out.push('\\');
         }
         out.push(ch);
@@ -367,7 +368,7 @@ pub(super) fn escape_image_alt(alt: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Parses standalone `![alt](path)` Markdown, respecting `\]` and `\\` escapes inside `alt`.
+/// Parses standalone `![alt](path)` Markdown, respecting `\[`, `\]`, and `\\` escapes inside `alt`.
 pub(super) fn parse_escaped_image_markdown(raw: &str) -> Option<(String, String)> {
     let trimmed = raw.trim();
     let rest = trimmed.strip_prefix("![")?;
@@ -384,7 +385,7 @@ pub(super) fn parse_escaped_image_markdown(raw: &str) -> Option<(String, String)
         }
     }
     let close = close_bracket?;
-    let alt = unescape_backslash_char(&rest[..close], ']');
+    let alt = unescape_backslash_chars(&rest[..close], &['[', ']']);
     let after = &rest[close + 2..];
     let path = after.strip_suffix(')')?.to_owned();
     Some((alt, path))
