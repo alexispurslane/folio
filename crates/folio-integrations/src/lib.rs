@@ -13,6 +13,7 @@ pub mod firefox_sync;
 pub mod oauth;
 pub mod publish;
 pub mod substack;
+pub mod updater;
 
 pub use error::IntegrationError;
 
