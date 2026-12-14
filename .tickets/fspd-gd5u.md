@@ -1,6 +1,6 @@
 ---
 id: fspd-gd5u
-status: open
+status: closed
 deps: []
 links: []
 created: 2026-12-14T01:16:42Z

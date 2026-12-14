@@ -1102,19 +1102,26 @@ fn arb_chrome_action() -> impl Strategy<Value = UiAction> {
         1 => any::<bool>().prop_map(UiAction::ToggleLocalFirefoxArchive),
         1 => any::<bool>().prop_map(|signed_in| UiAction::SetFirefoxSyncSession { signed_in }),
         1 => any::<bool>().prop_map(UiAction::ToggleFirefoxSyncEnabled),
-        2 => (any::<bool>(), 0u8..3u8)
+        3 => (any::<bool>(), prop_oneof![1 => Just(0u8), 2 => Just(1u8), 2 => Just(2u8)])
             .prop_map(|(signed_in, pub_set)| UiAction::SetAtprotoSession { signed_in, pub_set }),
         1 => any::<bool>().prop_map(UiAction::ToggleAtprotoPublishingEnabled),
-        2 => (0u8..3u8).prop_map(|pub_set| UiAction::SetSubstackPublications { pub_set }),
+        4 => prop_oneof![1 => Just(0u8), 2 => Just(1u8), 2 => Just(2u8)]
+            .prop_map(|pub_set| UiAction::SetSubstackPublications { pub_set }),
         1 => any::<bool>().prop_map(UiAction::ToggleSubstackPublishingEnabled),
-        2 => (0u8..8u8, prop::option::of(0u8..5u8), any::<bool>(), 0u32..10_000u32).prop_map(
-            |(toggle_mask, override_format_slot, submit, rkey_seed)| UiAction::PublishWorkflow {
-                toggle_mask,
-                override_format_slot,
-                submit,
-                rkey_seed,
-            },
-        ),
+        6 => (
+            0u8..8u8,
+            prop::option::of(0u8..5u8),
+            prop_oneof![3 => Just(true), 1 => Just(false)],
+            0u32..10_000u32,
+        )
+            .prop_map(|(toggle_mask, override_format_slot, submit, rkey_seed)| {
+                UiAction::PublishWorkflow {
+                    toggle_mask,
+                    override_format_slot,
+                    submit,
+                    rkey_seed,
+                }
+            }),
         2 => prop_oneof![
             Just(None),
             (0usize..3).prop_map(Some),
@@ -1436,17 +1443,24 @@ fn arb_durability_and_relaunch_action(open_choices: usize) -> impl Strategy<Valu
                 draft_seed,
             }
         }),
-        1 => (any::<bool>(), 0u8..3u8)
+        2 => (any::<bool>(), prop_oneof![1 => Just(0u8), 2 => Just(1u8), 2 => Just(2u8)])
             .prop_map(|(signed_in, pub_set)| UiAction::SetAtprotoSession { signed_in, pub_set }),
-        1 => (0u8..3u8).prop_map(|pub_set| UiAction::SetSubstackPublications { pub_set }),
-        2 => (0u8..8u8, prop::option::of(0u8..5u8), any::<bool>(), 0u32..10_000u32).prop_map(
-            |(toggle_mask, override_format_slot, submit, rkey_seed)| UiAction::PublishWorkflow {
-                toggle_mask,
-                override_format_slot,
-                submit,
-                rkey_seed,
-            },
-        ),
+        3 => prop_oneof![1 => Just(0u8), 2 => Just(1u8), 2 => Just(2u8)]
+            .prop_map(|pub_set| UiAction::SetSubstackPublications { pub_set }),
+        5 => (
+            0u8..8u8,
+            prop::option::of(0u8..5u8),
+            prop_oneof![3 => Just(true), 1 => Just(false)],
+            0u32..10_000u32,
+        )
+            .prop_map(|(toggle_mask, override_format_slot, submit, rkey_seed)| {
+                UiAction::PublishWorkflow {
+                    toggle_mask,
+                    override_format_slot,
+                    submit,
+                    rkey_seed,
+                }
+            }),
         2 => any::<bool>().prop_map(UiAction::SetAutosaveIoFailure),
     ]
 }
