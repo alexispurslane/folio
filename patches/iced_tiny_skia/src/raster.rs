@@ -6,7 +6,7 @@ use rustc_hash::FxHashMap;
 use std::cell::RefCell;
 use std::collections::hash_map;
 
-const RASTER_CACHE_TTL_FRAMES: u64 = 64;
+const RASTER_CACHE_TTL_FRAMES: u64 = 256;
 const RASTER_CACHE_MAX_ENTRIES: usize = 64;
 
 #[derive(Debug)]
@@ -49,12 +49,14 @@ impl Pipeline {
         opacity: f32,
         pixels: &mut tiny_skia::PixmapMut<'_>,
         transform: tiny_skia::Transform,
+        clip_bounds: Rectangle,
         clip_mask: Option<&tiny_skia::Mask>,
     ) {
         let mut cache = self.cache.borrow_mut();
 
         // Fast path: for axis-aligned (non-rotated) scaled images, cache the resampled
-        // physical-size pixmap once so subsequent frames hit tiny-skia's 1:1 SkSpriteBlitter.
+        // physical-size pixmap once and blit only the visible intersection with `clip_bounds`
+        // directly into `pixels` (zero `clip_mask` overhead when partially occluded by overlays).
         let is_axis_aligned = transform.kx == 0.0
             && transform.ky == 0.0
             && transform.sx > 0.0
@@ -71,23 +73,67 @@ impl Pipeline {
             if let Ok((image, is_opaque)) =
                 cache.allocate_scaled(handle, phys_w, phys_h, quality)
             {
-                let blend_mode = if is_opaque && opacity >= 1.0 - 1e-6 {
-                    tiny_skia::BlendMode::Source
+                let dst_w = pixels.width() as i32;
+                let dst_h = pixels.height() as i32;
+                let cx0 = (clip_bounds.x.floor().max(0.0) as i32).min(dst_w);
+                let cy0 = (clip_bounds.y.floor().max(0.0) as i32).min(dst_h);
+                let cx1 = ((clip_bounds.x + clip_bounds.width).ceil().max(0.0) as i32).min(dst_w);
+                let cy1 = ((clip_bounds.y + clip_bounds.height).ceil().max(0.0) as i32).min(dst_h);
+                let dx0 = phys_x.max(cx0);
+                let dy0 = phys_y.max(cy0);
+                let dx1 = phys_x.saturating_add(phys_w as i32).min(cx1);
+                let dy1 = phys_y.saturating_add(phys_h as i32).min(cy1);
+                if dx0 >= dx1 || dy0 >= dy1 {
+                    return;
+                }
+                let src_u32: &[u32] = bytemuck::cast_slice(image.data());
+                let dst_u32: &mut [u32] = bytemuck::cast_slice_mut(pixels.data_mut());
+                let src_stride = phys_w as usize;
+                let dst_stride = dst_w as usize;
+                let sx0 = (dx0 - phys_x) as usize;
+                let sy0 = (dy0 - phys_y) as usize;
+                let copy_w = (dx1 - dx0) as usize;
+                let copy_h = (dy1 - dy0) as usize;
+                let dx0_u = dx0 as usize;
+                let dy0_u = dy0 as usize;
+
+                if is_opaque && opacity >= 1.0 - 1e-6 {
+                    for row in 0..copy_h {
+                        let s_off = (sy0 + row) * src_stride + sx0;
+                        let d_off = (dy0_u + row) * dst_stride + dx0_u;
+                        dst_u32[d_off..d_off + copy_w]
+                            .copy_from_slice(&src_u32[s_off..s_off + copy_w]);
+                    }
                 } else {
-                    tiny_skia::BlendMode::SourceOver
-                };
-                pixels.draw_pixmap(
-                    phys_x,
-                    phys_y,
-                    image,
-                    &tiny_skia::PixmapPaint {
-                        quality: tiny_skia::FilterQuality::Nearest,
-                        opacity,
-                        blend_mode,
-                    },
-                    tiny_skia::Transform::identity(),
-                    clip_mask,
-                );
+                    let op_u8 = (opacity.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+                    for row in 0..copy_h {
+                        let s_off = (sy0 + row) * src_stride + sx0;
+                        let d_off = (dy0_u + row) * dst_stride + dx0_u;
+                        let src_row = &src_u32[s_off..s_off + copy_w];
+                        let dst_row = &mut dst_u32[d_off..d_off + copy_w];
+                        for (d, &s_px) in dst_row.iter_mut().zip(src_row.iter()) {
+                            let [sb, sg, sr, sa] = s_px.to_le_bytes();
+                            let sa = crate::engine::div255(u32::from(sa) * op_u8);
+                            if sa == 0 {
+                                continue;
+                            }
+                            if sa >= 255 {
+                                *d = s_px;
+                                continue;
+                            }
+                            let sb = crate::engine::div255(u32::from(sb) * op_u8);
+                            let sg = crate::engine::div255(u32::from(sg) * op_u8);
+                            let sr = crate::engine::div255(u32::from(sr) * op_u8);
+                            let inv = 255 - sa;
+                            let [db, dg, dr, da] = d.to_le_bytes();
+                            let ob = (sb + crate::engine::div255(u32::from(db) * inv)).min(255) as u8;
+                            let og = (sg + crate::engine::div255(u32::from(dg) * inv)).min(255) as u8;
+                            let or = (sr + crate::engine::div255(u32::from(dr) * inv)).min(255) as u8;
+                            let oa = (sa + crate::engine::div255(u32::from(da) * inv)).min(255) as u8;
+                            *d = u32::from_le_bytes([ob, og, or, oa]);
+                        }
+                    }
+                }
                 return;
             }
         }

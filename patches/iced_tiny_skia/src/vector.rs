@@ -2,14 +2,17 @@ use crate::core::svg::{Data, Handle};
 use crate::core::{Color, Rectangle, Size};
 
 use resvg::usvg;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use tiny_skia::Transform;
 
 use std::cell::RefCell;
-use std::collections::hash_map;
 use std::fs;
 use std::panic;
 use std::sync::Arc;
+
+const VECTOR_CACHE_TTL_FRAMES: u64 = 512;
+const VECTOR_TREE_MAX_ENTRIES: usize = 256;
+const VECTOR_RASTER_MAX_ENTRIES: usize = 512;
 
 #[derive(Debug)]
 pub struct Pipeline {
@@ -30,6 +33,7 @@ impl Pipeline {
             .unwrap_or(Size::new(0, 0))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
         handle: &Handle,
@@ -38,28 +42,118 @@ impl Pipeline {
         opacity: f32,
         pixels: &mut tiny_skia::PixmapMut<'_>,
         transform: Transform,
+        clip_bounds: Rectangle,
         clip_mask: Option<&tiny_skia::Mask>,
     ) {
-        if let Some(image) = self.cache.borrow_mut().draw(
-            handle,
-            color,
-            Size::new(
-                (bounds.width * transform.sx) as u32,
-                (bounds.height * transform.sy) as u32,
-            ),
-        ) {
-            pixels.draw_pixmap(
-                (bounds.x * transform.sx) as i32,
-                (bounds.y * transform.sy) as i32,
-                image,
-                &tiny_skia::PixmapPaint {
-                    opacity,
-                    ..tiny_skia::PixmapPaint::default()
-                },
-                Transform::default(),
-                clip_mask,
-            );
+        let is_axis_aligned = transform.kx == 0.0
+            && transform.ky == 0.0
+            && transform.sx > 0.0
+            && transform.sy > 0.0;
+        let phys_w = (bounds.width * transform.sx.abs()) as u32;
+        let phys_h = (bounds.height * transform.sy.abs()) as u32;
+        let mut cache = self.cache.borrow_mut();
+        let Some(image) = cache.draw(handle, color, Size::new(phys_w, phys_h)) else {
+            return;
+        };
+
+        if is_axis_aligned {
+            let phys_x = (bounds.x * transform.sx + transform.tx) as i32;
+            let phys_y = (bounds.y * transform.sy + transform.ty) as i32;
+            let dst_w = pixels.width() as i32;
+            let dst_h = pixels.height() as i32;
+            let cx0 = (clip_bounds.x.floor().max(0.0) as i32).min(dst_w);
+            let cy0 = (clip_bounds.y.floor().max(0.0) as i32).min(dst_h);
+            let cx1 = ((clip_bounds.x + clip_bounds.width).ceil().max(0.0) as i32).min(dst_w);
+            let cy1 = ((clip_bounds.y + clip_bounds.height).ceil().max(0.0) as i32).min(dst_h);
+            let dx0 = phys_x.max(cx0);
+            let dy0 = phys_y.max(cy0);
+            let dx1 = phys_x.saturating_add(image.width() as i32).min(cx1);
+            let dy1 = phys_y.saturating_add(image.height() as i32).min(cy1);
+            if dx0 >= dx1 || dy0 >= dy1 {
+                return;
+            }
+            let op_u8 = (opacity.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+            if op_u8 == 0 {
+                return;
+            }
+            let src_u32: &[u32] = bytemuck::cast_slice(image.data());
+            let dst_u32: &mut [u32] = bytemuck::cast_slice_mut(pixels.data_mut());
+            let src_stride = image.width() as usize;
+            let dst_stride = dst_w as usize;
+            let sx0 = (dx0 - phys_x) as usize;
+            let sy0 = (dy0 - phys_y) as usize;
+            let copy_w = (dx1 - dx0) as usize;
+            let copy_h = (dy1 - dy0) as usize;
+            let dx0_u = dx0 as usize;
+            let dy0_u = dy0 as usize;
+
+            if op_u8 >= 255 {
+                for row in 0..copy_h {
+                    let s_off = (sy0 + row) * src_stride + sx0;
+                    let d_off = (dy0_u + row) * dst_stride + dx0_u;
+                    let src_row = &src_u32[s_off..s_off + copy_w];
+                    let dst_row = &mut dst_u32[d_off..d_off + copy_w];
+                    for (d, &s_px) in dst_row.iter_mut().zip(src_row.iter()) {
+                        let sa = s_px >> 24;
+                        if sa == 0 {
+                            continue;
+                        }
+                        if sa == 255 {
+                            *d = s_px;
+                            continue;
+                        }
+                        let inv = 255 - sa;
+                        let dst_v = *d;
+                        let drb = dst_v & 0x00FF_00FF;
+                        let dag = (dst_v >> 8) & 0x00FF_00FF;
+                        let mut rb = drb * inv + 0x0080_0080;
+                        rb = (rb + ((rb >> 8) & 0x00FF_00FF)) >> 8;
+                        let mut ag = dag * inv + 0x0080_0080;
+                        ag = (ag + ((ag >> 8) & 0x00FF_00FF)) >> 8;
+                        let srb = s_px & 0x00FF_00FF;
+                        let sag = (s_px >> 8) & 0x00FF_00FF;
+                        *d = ((srb + rb) & 0x00FF_00FF) | (((sag + ag) & 0x00FF_00FF) << 8);
+                    }
+                }
+            } else {
+                for row in 0..copy_h {
+                    let s_off = (sy0 + row) * src_stride + sx0;
+                    let d_off = (dy0_u + row) * dst_stride + dx0_u;
+                    let src_row = &src_u32[s_off..s_off + copy_w];
+                    let dst_row = &mut dst_u32[d_off..d_off + copy_w];
+                    for (d, &s_px) in dst_row.iter_mut().zip(src_row.iter()) {
+                        let [sb, sg, sr, sa] = s_px.to_le_bytes();
+                        let sa = crate::engine::div255(u32::from(sa) * op_u8);
+                        if sa == 0 {
+                            continue;
+                        }
+                        let sb = crate::engine::div255(u32::from(sb) * op_u8);
+                        let sg = crate::engine::div255(u32::from(sg) * op_u8);
+                        let sr = crate::engine::div255(u32::from(sr) * op_u8);
+                        let inv = 255 - sa;
+                        let [db, dg, dr, da] = d.to_le_bytes();
+                        let ob = (sb + crate::engine::div255(u32::from(db) * inv)).min(255) as u8;
+                        let og = (sg + crate::engine::div255(u32::from(dg) * inv)).min(255) as u8;
+                        let or = (sr + crate::engine::div255(u32::from(dr) * inv)).min(255) as u8;
+                        let oa = (sa + crate::engine::div255(u32::from(da) * inv)).min(255) as u8;
+                        *d = u32::from_le_bytes([ob, og, or, oa]);
+                    }
+                }
+            }
+            return;
         }
+
+        pixels.draw_pixmap(
+            (bounds.x * transform.sx) as i32,
+            (bounds.y * transform.sy) as i32,
+            image,
+            &tiny_skia::PixmapPaint {
+                opacity,
+                ..tiny_skia::PixmapPaint::default()
+            },
+            Transform::default(),
+            clip_mask,
+        );
     }
 
     pub fn trim_cache(&mut self) {
@@ -67,13 +161,24 @@ impl Pipeline {
     }
 }
 
+struct TreeEntry {
+    tree: Option<resvg::usvg::Tree>,
+    last_used_tick: u64,
+}
+
+#[derive(Debug)]
+struct RasterEntry {
+    pixmap: tiny_skia::Pixmap,
+    last_used_tick: u64,
+}
+
 #[derive(Default)]
 struct Cache {
-    trees: FxHashMap<u64, Option<resvg::usvg::Tree>>,
-    tree_hits: FxHashSet<u64>,
-    rasters: FxHashMap<RasterKey, tiny_skia::Pixmap>,
-    raster_hits: FxHashSet<RasterKey>,
+    trees: FxHashMap<u64, TreeEntry>,
+    rasters: FxHashMap<RasterKey, RasterEntry>,
+    empty_fontdb: Option<Arc<usvg::fontdb::Database>>,
     fontdb: Option<Arc<usvg::fontdb::Database>>,
+    frame_tick: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -83,44 +188,62 @@ struct RasterKey {
     size: Size<u32>,
 }
 
+fn svg_bytes_use_text(bytes: &[u8]) -> bool {
+    bytes.windows(5).any(|w| w.eq_ignore_ascii_case(b"<text"))
+        || bytes.windows(6).any(|w| w.eq_ignore_ascii_case(b"<tspan"))
+}
+
 impl Cache {
+    fn fontdb_for(&mut self, needs_fonts: bool) -> Arc<usvg::fontdb::Database> {
+        if needs_fonts {
+            if self.fontdb.is_none() {
+                let mut fontdb = usvg::fontdb::Database::new();
+                fontdb.load_system_fonts();
+                self.fontdb = Some(Arc::new(fontdb));
+            }
+            Arc::clone(self.fontdb.as_ref().expect("fontdb must be initialized"))
+        } else {
+            Arc::clone(
+                self.empty_fontdb
+                    .get_or_insert_with(|| Arc::new(usvg::fontdb::Database::new())),
+            )
+        }
+    }
+
     fn load(&mut self, handle: &Handle) -> Option<&usvg::Tree> {
         let id = handle.id();
+        let tick = self.frame_tick;
 
-        // TODO: Reuse `cosmic-text` font database
-        if self.fontdb.is_none() {
-            let mut fontdb = usvg::fontdb::Database::new();
-            fontdb.load_system_fonts();
-
-            self.fontdb = Some(Arc::new(fontdb));
-        }
-
-        let options = usvg::Options {
-            fontdb: self
-                .fontdb
-                .as_ref()
-                .expect("fontdb must be initialized")
-                .clone(),
-            ..usvg::Options::default()
-        };
-
-        if let hash_map::Entry::Vacant(entry) = self.trees.entry(id) {
+        if !self.trees.contains_key(&id) {
             let svg = match handle.data() {
-                Data::Path(path) => {
-                    fs::read_to_string(path).ok().and_then(|contents| {
-                        usvg::Tree::from_str(&contents, &options).ok()
-                    })
-                }
+                Data::Path(path) => fs::read(path).ok().and_then(|bytes| {
+                    let options = usvg::Options {
+                        fontdb: self.fontdb_for(svg_bytes_use_text(&bytes)),
+                        ..usvg::Options::default()
+                    };
+                    usvg::Tree::from_data(&bytes, &options).ok()
+                }),
                 Data::Bytes(bytes) => {
+                    let options = usvg::Options {
+                        fontdb: self.fontdb_for(svg_bytes_use_text(bytes)),
+                        ..usvg::Options::default()
+                    };
                     usvg::Tree::from_data(bytes, &options).ok()
                 }
             };
 
-            let _ = entry.insert(svg);
+            let _ = self.trees.insert(
+                id,
+                TreeEntry {
+                    tree: svg,
+                    last_used_tick: tick,
+                },
+            );
+        } else if let Some(entry) = self.trees.get_mut(&id) {
+            entry.last_used_tick = tick;
         }
 
-        let _ = self.tree_hits.insert(id);
-        self.trees.get(&id).unwrap().as_ref()
+        self.trees.get(&id).and_then(|e| e.tree.as_ref())
     }
 
     fn viewport_dimensions(&mut self, handle: &Handle) -> Option<Size<u32>> {
@@ -145,6 +268,7 @@ impl Cache {
             color: color.map(Color::into_rgba8),
             size,
         };
+        let tick = self.frame_tick;
 
         #[allow(clippy::map_entry)]
         if !self.rasters.contains_key(&key) {
@@ -208,28 +332,61 @@ impl Cache {
                 }
             }
 
-            let _ = self.rasters.insert(key, image);
+            let _ = self.rasters.insert(
+                key,
+                RasterEntry {
+                    pixmap: image,
+                    last_used_tick: tick,
+                },
+            );
+        } else if let Some(entry) = self.rasters.get_mut(&key) {
+            entry.last_used_tick = tick;
         }
 
-        let _ = self.raster_hits.insert(key);
-        self.rasters.get(&key).map(tiny_skia::Pixmap::as_ref)
+        self.rasters.get(&key).map(|e| e.pixmap.as_ref())
     }
 
     fn trim(&mut self) {
-        self.trees.retain(|key, _| self.tree_hits.contains(key));
-        self.rasters.retain(|key, _| self.raster_hits.contains(key));
+        self.frame_tick = self.frame_tick.wrapping_add(1);
+        let now = self.frame_tick;
 
-        self.tree_hits.clear();
-        self.raster_hits.clear();
+        self.trees
+            .retain(|_, entry| now.wrapping_sub(entry.last_used_tick) <= VECTOR_CACHE_TTL_FRAMES);
+        if self.trees.len() > VECTOR_TREE_MAX_ENTRIES {
+            let mut ages: Vec<(u64, u64)> = self
+                .trees
+                .iter()
+                .map(|(&id, e)| (id, e.last_used_tick))
+                .collect();
+            ages.sort_unstable_by_key(|&(_, tick)| tick);
+            let drop_count = ages.len().saturating_sub(VECTOR_TREE_MAX_ENTRIES);
+            for (id, _) in ages.into_iter().take(drop_count) {
+                let _ = self.trees.remove(&id);
+            }
+        }
+
+        self.rasters
+            .retain(|_, entry| now.wrapping_sub(entry.last_used_tick) <= VECTOR_CACHE_TTL_FRAMES);
+        if self.rasters.len() > VECTOR_RASTER_MAX_ENTRIES {
+            let mut ages: Vec<(RasterKey, u64)> = self
+                .rasters
+                .iter()
+                .map(|(&k, e)| (k, e.last_used_tick))
+                .collect();
+            ages.sort_unstable_by_key(|&(_, tick)| tick);
+            let drop_count = ages.len().saturating_sub(VECTOR_RASTER_MAX_ENTRIES);
+            for (k, _) in ages.into_iter().take(drop_count) {
+                let _ = self.rasters.remove(&k);
+            }
+        }
     }
 }
 
 impl std::fmt::Debug for Cache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Cache")
-            .field("tree_hits", &self.tree_hits)
-            .field("rasters", &self.rasters)
-            .field("raster_hits", &self.raster_hits)
+            .field("trees", &self.trees.len())
+            .field("rasters", &self.rasters.len())
             .finish_non_exhaustive()
     }
 }

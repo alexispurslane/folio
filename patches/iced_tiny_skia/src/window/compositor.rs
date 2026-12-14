@@ -72,7 +72,7 @@ impl crate::graphics::Compositor for Compositor {
             clip_mask: tiny_skia::Mask::new(1, 1).expect("Create clip mask"),
             layer_stack: VecDeque::new(),
             background_color: Color::BLACK,
-            max_age: 0,
+            max_age: 3,
         };
 
         if width > 0 && height > 0 {
@@ -177,9 +177,8 @@ pub fn present(
         .buffer_mut()
         .map_err(|_| compositor::SurfaceError::Lost)?;
 
+    let age = buffer.age();
     let last_layers = {
-        let age = buffer.age();
-
         surface.max_age = surface.max_age.max(age);
         surface.layer_stack.truncate(surface.max_age as usize);
 

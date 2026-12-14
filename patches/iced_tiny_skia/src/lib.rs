@@ -98,42 +98,57 @@ impl Renderer {
 
         for &damage_bounds in damage {
             let damage_bounds = damage_bounds * scale_factor;
-
-            let path = tiny_skia::PathBuilder::from_rect(
-                tiny_skia::Rect::from_xywh(
-                    damage_bounds.x,
-                    damage_bounds.y,
-                    damage_bounds.width,
-                    damage_bounds.height,
-                )
-                .expect("Create damage rectangle"),
+            let dst_w = pixels.width() as usize;
+            let dst_h = pixels.height() as usize;
+            let cover = find_opaque_cover(
+                self.layers.as_slice(),
+                damage_bounds,
+                scale_factor,
+                dst_w,
+                dst_h,
             );
 
-            pixels.fill_path(
-                &path,
-                &tiny_skia::Paint {
-                    shader: tiny_skia::Shader::SolidColor(engine::into_color(
-                        background_color,
-                    )),
-                    anti_alias: false,
-                    blend_mode: tiny_skia::BlendMode::Source,
-                    ..Default::default()
-                },
-                tiny_skia::FillRule::default(),
-                tiny_skia::Transform::identity(),
-                None,
-            );
+            match cover {
+                OpaqueCover::None => {
+                    engine::clear_rect_solid(pixels, damage_bounds, background_color);
+                }
+                OpaqueCover::RoundedRootCorners(corners) => {
+                    for corner in corners.into_iter().flatten() {
+                        engine::clear_rect_solid(pixels, corner, background_color);
+                    }
+                }
+                OpaqueCover::Quad { .. } | OpaqueCover::Blit { .. } => {}
+            }
 
-            for layer in self.layers.iter() {
+            let start_layer = match cover {
+                OpaqueCover::Quad { layer_idx, .. } | OpaqueCover::Blit { layer_idx, .. } => {
+                    layer_idx
+                }
+                OpaqueCover::None | OpaqueCover::RoundedRootCorners(_) => 0,
+            };
+
+            for (layer_idx, layer) in self.layers.iter().enumerate().skip(start_layer) {
                 let Some(layer_bounds) =
                     damage_bounds.intersection(&(layer.bounds * scale_factor))
                 else {
                     continue;
                 };
 
-                if !layer.quads.is_empty() {
+                let (quad_start, skip_primitives, blit_start) = match cover {
+                    OpaqueCover::Quad {
+                        layer_idx: occ_l,
+                        quad_idx,
+                    } if occ_l == layer_idx => (quad_idx, false, 0),
+                    OpaqueCover::Blit {
+                        layer_idx: occ_l,
+                        blit_idx,
+                    } if occ_l == layer_idx => (layer.quads.len(), true, blit_idx),
+                    _ => (0, false, 0),
+                };
+
+                if quad_start < layer.quads.len() {
                     let render_span = debug::render(debug::Primitive::Quad);
-                    for (quad, background) in &layer.quads {
+                    for (quad, background) in &layer.quads[quad_start..] {
                         self.engine.draw_quad(
                             quad,
                             background,
@@ -146,7 +161,7 @@ impl Renderer {
                     render_span.finish();
                 }
 
-                if !layer.primitives.is_empty() {
+                if !skip_primitives && !layer.primitives.is_empty() {
                     let render_span = debug::render(debug::Primitive::Triangle);
 
                     for group in &layer.primitives {
@@ -172,9 +187,9 @@ impl Renderer {
                     render_span.finish();
                 }
 
-                if !layer.blits.is_empty() {
+                if blit_start < layer.blits.len() {
                     let render_span = debug::render(debug::Primitive::Image);
-                    for blit in &layer.blits {
+                    for blit in &layer.blits[blit_start..] {
                         self.engine.draw_opaque_bgra(
                             blit,
                             Transformation::scale(scale_factor),
@@ -738,4 +753,229 @@ mod tests {
         assert_eq!(mismatch_dmg.len(), 1);
         assert!(mismatch_dmg[0].width <= 388.0 && mismatch_dmg[0].height <= 204.0);
     }
+
+    #[test]
+    fn fractional_damage_clip_leaves_no_dark_seam_on_opaque_background_quad() {
+        let mut renderer = Renderer::new(Font::DEFAULT, Pixels(16.0));
+        let size = Size::new(80u32, 60u32);
+        let viewport = Viewport::with_physical_size(size, 1.0);
+        let full = Rectangle::with_size(Size::new(80.0, 60.0));
+
+        renderer.reset(full);
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds: full,
+                border: Border {
+                    color: Color::from_rgb8(0xCC, 0xCC, 0xCC),
+                    width: 1.0,
+                    radius: 8.0.into(),
+                },
+                shadow: Shadow::default(),
+                snap: true,
+            },
+            Background::Color(Color::WHITE),
+        );
+
+        let mut buf = vec![0xFF_FF_FF_FFu32; 80 * 60];
+        let mut clip_mask = tiny_skia::Mask::new(80, 60).unwrap();
+        let mut pixmap = tiny_skia::PixmapMut::from_bytes(
+            bytemuck::cast_slice_mut(&mut buf),
+            80,
+            60,
+        )
+        .unwrap();
+
+        // Draw ONLY a fractional interior damage rect with BLACK clear background.
+        let frac_dmg = Rectangle::new(Point::new(12.3, 14.7), Size::new(30.4, 18.6));
+        renderer.draw(&mut pixmap, &mut clip_mask, &viewport, &[frac_dmg], Color::BLACK);
+
+        // Every pixel inside the rounded quad interior must remain pure white (no black seam!).
+        for y in 10..50 {
+            for x in 10..70 {
+                assert_eq!(
+                    buf[y * 80 + x],
+                    0xFF_FF_FF_FF,
+                    "dark seam leaked at ({x}, {y}): {:#010X}",
+                    buf[y * 80 + x]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn opaque_cover_skips_clear_and_matches_rounded_root_and_blit_pixels() {
+        let mut renderer = Renderer::new(Font::DEFAULT, Pixels(16.0));
+        let size = Size::new(64u32, 48u32);
+        let viewport = Viewport::with_physical_size(size, 1.0);
+        let full = Rectangle::with_size(Size::new(64.0, 48.0));
+
+        // Case 1: Rounded root background quad over blue clear color.
+        renderer.reset(full);
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds: full,
+                border: Border {
+                    color: Color::from_rgb8(0x88, 0x88, 0x88),
+                    width: 1.0,
+                    radius: 8.0.into(),
+                },
+                shadow: Shadow::default(),
+                snap: true,
+            },
+            Background::Color(Color::WHITE),
+        );
+        // Pre-fill framebuffer with garbage magenta to verify every pixel (including outside rounded corners) is overwritten.
+        let mut buf = vec![0xFF_FF_00_FFu32; 64 * 48];
+        let mut clip_mask = tiny_skia::Mask::new(64, 48).unwrap();
+        let mut pixmap = tiny_skia::PixmapMut::from_bytes(
+            bytemuck::cast_slice_mut(&mut buf),
+            64,
+            48,
+        )
+        .unwrap();
+        let clear_col = Color::from_rgb8(0x10, 0x20, 0x30);
+        renderer.draw(&mut pixmap, &mut clip_mask, &viewport, &[full], clear_col);
+        // Corner pixel (0, 0) lies outside the r=8 arc, so it must hold the exact clear color (BGRA).
+        assert_eq!(buf[0], 0xFF_10_20_30);
+        // Interior pixel (32, 24) must hold opaque white.
+        assert_eq!(buf[24 * 64 + 32], 0xFF_FF_FF_FF);
+
+        // Case 2: OpaqueBgraBlit covering an interior damage rect overwrites every pixel cleanly.
+        let strip_rect = Rectangle::new(Point::new(8.0, 8.0), Size::new(40.0, 20.0));
+        let strip_px: std::sync::Arc<[u32]> = vec![0xFF_AA_BB_CCu32; 40 * 20].into();
+        renderer.draw_opaque_bgra(strip_rect, full, 40, 20, strip_px);
+        buf.fill(0xFF_FF_00_FF);
+        let mut pixmap2 = tiny_skia::PixmapMut::from_bytes(
+            bytemuck::cast_slice_mut(&mut buf),
+            64,
+            48,
+        )
+        .unwrap();
+        renderer.draw(&mut pixmap2, &mut clip_mask, &viewport, &[strip_rect], clear_col);
+        for y in 8..28 {
+            for x in 8..48 {
+                assert_eq!(buf[y * 64 + x], 0xFF_AA_BB_CC);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum OpaqueCover {
+    None,
+    RoundedRootCorners([Option<Rectangle>; 4]),
+    Quad { layer_idx: usize, quad_idx: usize },
+    Blit { layer_idx: usize, blit_idx: usize },
+}
+
+fn find_opaque_cover(
+    layers: &[Layer],
+    damage_bounds: Rectangle,
+    scale_factor: f32,
+    dst_w: usize,
+    dst_h: usize,
+) -> OpaqueCover {
+    let dx0 = (damage_bounds.x.floor().max(0.0) as usize).min(dst_w);
+    let dy0 = (damage_bounds.y.floor().max(0.0) as usize).min(dst_h);
+    let dx1 = ((damage_bounds.x + damage_bounds.width).ceil().max(0.0) as usize).min(dst_w);
+    let dy1 = ((damage_bounds.y + damage_bounds.height).ceil().max(0.0) as usize).min(dst_h);
+    if dx0 >= dx1 || dy0 >= dy1 {
+        return OpaqueCover::None;
+    }
+    let fx0 = dx0 as f32;
+    let fy0 = dy0 as f32;
+    let fx1 = dx1 as f32;
+    let fy1 = dy1 as f32;
+    let mut best = OpaqueCover::None;
+
+    for (layer_idx, layer) in layers.iter().enumerate() {
+        let lb = layer.bounds * scale_factor;
+        if lb.x > fx0 || lb.y > fy0 || lb.x + lb.width < fx1 || lb.y + lb.height < fy1 {
+            continue;
+        }
+        for (quad_idx, (quad, bg)) in layer.quads.iter().enumerate() {
+            let Background::Color(c) = bg else { continue };
+            if c.a < 1.0 - 1e-6 || quad.shadow.color.a > 0.0 {
+                continue;
+            }
+            let pb = quad.bounds * scale_factor;
+            if pb.x > fx0 || pb.y > fy0 || pb.x + pb.width < fx1 || pb.y + pb.height < fy1 {
+                continue;
+            }
+            let mut radii = <[f32; 4]>::from(quad.border.radius);
+            for r in &mut radii {
+                *r = (*r)
+                    .min(quad.bounds.width / 2.0)
+                    .min(quad.bounds.height / 2.0)
+                    * scale_factor;
+            }
+            let max_r = radii.iter().copied().fold(0.0_f32, f32::max);
+            if max_r <= 0.0 {
+                best = OpaqueCover::Quad { layer_idx, quad_idx };
+                continue;
+            }
+            let b_x1 = pb.x + pb.width;
+            let b_y1 = pb.y + pb.height;
+            let mid_y0 = (pb.y + radii[0].max(radii[1])).ceil().min(b_y1);
+            let mid_y1 = (b_y1 - radii[2].max(radii[3])).floor().max(mid_y0);
+            let left_x = (pb.x + radii[0].max(radii[3])).ceil().min(b_x1);
+            let right_x = (b_x1 - radii[1].max(radii[2])).floor().max(left_x);
+            if (fy0 >= mid_y0 && fy1 <= mid_y1) || (fx0 >= left_x && fx1 <= right_x) {
+                best = OpaqueCover::Quad { layer_idx, quad_idx };
+            } else if layer_idx == 0 && quad_idx == 0 && matches!(best, OpaqueCover::None) {
+                let top_h = (mid_y0 - pb.y).max(0.0);
+                let bot_h = (b_y1 - mid_y1).max(0.0);
+                let tl_w = if radii[0] > 0.0 { (pb.x + radii[0]).ceil().min(b_x1) - pb.x } else { 0.0 };
+                let tr_x = if radii[1] > 0.0 { (b_x1 - radii[1]).floor().max(pb.x) } else { b_x1 };
+                let bl_w = if radii[3] > 0.0 { (pb.x + radii[3]).ceil().min(b_x1) - pb.x } else { 0.0 };
+                let br_x = if radii[2] > 0.0 { (b_x1 - radii[2]).floor().max(pb.x) } else { b_x1 };
+                let raw = [
+                    Rectangle::new(Point::new(pb.x, pb.y), Size::new(tl_w, top_h)),
+                    Rectangle::new(Point::new(tr_x, pb.y), Size::new((b_x1 - tr_x).max(0.0), top_h)),
+                    Rectangle::new(Point::new(br_x, mid_y1), Size::new((b_x1 - br_x).max(0.0), bot_h)),
+                    Rectangle::new(Point::new(pb.x, mid_y1), Size::new(bl_w, bot_h)),
+                ];
+                let mut corners = [None; 4];
+                for (i, c_rect) in raw.into_iter().enumerate() {
+                    if c_rect.width > 0.0 && c_rect.height > 0.0 {
+                        corners[i] = c_rect.intersection(&damage_bounds);
+                    }
+                }
+                best = OpaqueCover::RoundedRootCorners(corners);
+            }
+        }
+        for (blit_idx, blit) in layer.blits.iter().enumerate() {
+            if blit.width == 0
+                || blit.height == 0
+                || blit.pixels.len() < (blit.width as usize) * (blit.height as usize)
+            {
+                continue;
+            }
+            let pb = blit.bounds * scale_factor;
+            let bc = blit.clip_bounds * scale_factor;
+            if pb.x > fx0
+                || pb.y > fy0
+                || pb.x + pb.width < fx1
+                || pb.y + pb.height < fy1
+                || bc.x > fx0
+                || bc.y > fy0
+                || bc.x + bc.width < fx1
+                || bc.y + bc.height < fy1
+            {
+                continue;
+            }
+            let ox = pb.x.round() as i32;
+            let oy = pb.y.round() as i32;
+            let pw = pb.width.round().max(1.0) as i32;
+            let ph = pb.height.round().max(1.0) as i32;
+            if ox <= dx0 as i32
+                && oy <= dy0 as i32
+                && ox.saturating_add(pw) >= dx1 as i32
+                && oy.saturating_add(ph) >= dy1 as i32
+            {
+                best = OpaqueCover::Blit { layer_idx, blit_idx };
+            }
+        }
+    }
+    best
 }
