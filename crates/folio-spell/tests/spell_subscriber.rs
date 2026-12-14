@@ -452,3 +452,99 @@ fn spell_worker_fix_all_cancels_on_edit_or_doc_switch_but_not_viewport_scroll() 
         "cancelled Fix All jobs must not emit Ready, got {ready_after_cancel:?}"
     );
 }
+
+#[test]
+fn regression_set_cited_authors_for_doc_ignores_inactive_doc_and_preserves_dict_epoch_under_contention()
+{
+    let dict = Arc::new(SpellDictionary::from_entries([
+        ("hello", 100),
+        ("world", 100),
+        ("paper", 100),
+    ]));
+    let cache = Arc::new(SharedSpellCache::new());
+    let worker = Arc::new(SpellWorker::spawn(dict, Arc::clone(&cache)));
+    let hub = DocumentIndexHub::new();
+    hub.register(Arc::clone(&worker) as Arc<dyn DocIndexSubscriber>);
+
+    let doc1 = SharedDocument::new(
+        1,
+        DocumentBuffer::from_markdown("hello Knuth alphaerr"),
+        Arc::clone(&hub),
+    );
+    let doc2 = SharedDocument::new(
+        2,
+        DocumentBuffer::from_markdown("world Turing betaerr"),
+        Arc::clone(&hub),
+    );
+
+    hub.activate_document(2, doc2.snapshot(), 0..1);
+    wait_idle(&worker);
+    let epoch_before = worker.dict_epoch();
+    let rev_before = cache.revision();
+
+    // Stale cited-author update for inactive doc 1 must be ignored atomically.
+    let knuth: Arc<HashSet<String>> = Arc::new(["knuth".to_owned()].into_iter().collect());
+    worker.set_cited_authors_for_doc(1, Arc::clone(&knuth));
+    wait_idle(&worker);
+    assert_eq!(
+        worker.dict_epoch(),
+        epoch_before,
+        "stale doc_id cited-author update must not bump dict_epoch"
+    );
+    assert_eq!(cache.revision(), rev_before);
+
+    // Hammer concurrent active switches, cited-author updates, personal dict updates, and toggles.
+    let worker_a = Arc::clone(&worker);
+    let worker_b = Arc::clone(&worker);
+    let t_authors = std::thread::spawn(move || {
+        for i in 0..80 {
+            let mut set = HashSet::new();
+            if i % 2 == 0 {
+                set.insert("knuth".to_owned());
+            } else {
+                set.insert("turing".to_owned());
+            }
+            worker_a.set_cited_authors_for_doc(if i % 2 == 0 { 1 } else { 2 }, Arc::new(set));
+        }
+    });
+    let t_toggles = std::thread::spawn(move || {
+        for i in 0..80 {
+            worker_b.set_enabled(i % 2 == 0);
+            let mut p = HashSet::new();
+            if i % 3 == 0 {
+                p.insert(format!("custom{i}"));
+            }
+            worker_b.set_personal(Arc::new(p));
+        }
+    });
+    for i in 0..80 {
+        if i % 2 == 0 {
+            hub.activate_document(1, doc1.snapshot(), 0..1);
+        } else {
+            hub.activate_document(2, doc2.snapshot(), 0..1);
+        }
+    }
+    t_authors.join().expect("authors thread");
+    t_toggles.join().expect("toggles thread");
+
+    // Settle onto a known final state: doc 2 active, enabled = true, Turing cited.
+    worker.set_enabled(true);
+    hub.activate_document(2, doc2.snapshot(), 0..1);
+    let turing: Arc<HashSet<String>> = Arc::new(["turing".to_owned()].into_iter().collect());
+    worker.set_cited_authors_for_doc(2, turing);
+    wait_idle(&worker);
+
+    let block0_gen = doc2.read(|b| b.block(0).generation);
+    let spans = cache
+        .block_spans(block0_gen, worker.dict_epoch())
+        .expect("current dict_epoch must remain cached in SharedSpellCache after contention");
+    let words: Vec<&str> = spans.iter().map(|s| s.word.as_str()).collect();
+    assert_eq!(words, vec!["betaerr"]);
+    let doc_words: Vec<String> = cache.doc_issues().iter().map(|i| i.word.clone()).collect();
+    assert_eq!(doc_words, vec!["betaerr".to_owned()]);
+
+    // Disabling spellcheck must always clear outputs cleanly without zombie issues.
+    worker.set_enabled(false);
+    wait_idle(&worker);
+    assert!(cache.doc_issues().is_empty());
+}

@@ -119,6 +119,7 @@ type SearchPublishedCallback = Arc<dyn Fn(u64) + Send + Sync>;
 /// sweeps across `folio_core::BlockEvalPool::global()` and patching single-block edits inline.
 pub struct SearchWorker {
     cmd_tx: Sender<WorkerCommand>,
+    submit_lock: Mutex<()>,
     cache: Arc<SharedSearchCache>,
     ignores: Arc<SearchIgnoreStore>,
     sub_config: Mutex<SearchSubscriptionConfig>,
@@ -152,6 +153,7 @@ impl SearchWorker {
 
         Self {
             cmd_tx,
+            submit_lock: Mutex::new(()),
             cache,
             ignores: Arc::new(SearchIgnoreStore::new()),
             sub_config: Mutex::new(SearchSubscriptionConfig::default()),
@@ -163,6 +165,19 @@ impl SearchWorker {
             on_published,
             _handle: Some(handle),
         }
+    }
+
+    fn enqueue_scan_command(&self, seq: u64, cmd: WorkerCommand) {
+        let _guard = self.submit_lock.lock().expect("search submit lock");
+        self.submitted_scan_seq.fetch_max(seq, Ordering::AcqRel);
+        let _ = self.cmd_tx.send(cmd);
+    }
+
+    fn enqueue_replace_command(&self, job_id: u64, cmd: WorkerCommand) {
+        let _guard = self.submit_lock.lock().expect("search submit lock");
+        self.submitted_replace_id
+            .fetch_max(job_id, Ordering::AcqRel);
+        let _ = self.cmd_tx.send(cmd);
     }
 
     /// Registers a push callback fired with the new `revision` right after `SharedSearchCache`
@@ -290,12 +305,14 @@ impl SearchWorker {
             notify_search_published(&self.on_published, rev);
         }
 
-        self.submitted_scan_seq.store(seq, Ordering::Release);
-        let _ = self.cmd_tx.send(WorkerCommand::Scan(Box::new(ScanJob {
+        self.enqueue_scan_command(
             seq,
-            req,
-            pattern: Arc::new(compiled),
-        })));
+            WorkerCommand::Scan(Box::new(ScanJob {
+                seq,
+                req,
+                pattern: Arc::new(compiled),
+            })),
+        );
     }
 
     fn apply_incremental_patch(
@@ -386,9 +403,9 @@ impl SearchWorker {
         notify_search_published(&self.on_published, rev);
 
         if need_bg_repls {
-            self.submitted_scan_seq.store(seq, Ordering::Release);
-            let _ = self.cmd_tx.send(WorkerCommand::WarmReplacements(Box::new(
-                WarmReplacementsJob {
+            self.enqueue_scan_command(
+                seq,
+                WorkerCommand::WarmReplacements(Box::new(WarmReplacementsJob {
                     seq,
                     doc_id: req.doc_id,
                     buffer_id: req.snapshot.buffer_id(),
@@ -400,8 +417,8 @@ impl SearchWorker {
                     replacement_template: Arc::from(req.query.replacement.as_str()),
                     runs: active_runs,
                     matches: active_matches,
-                },
-            )));
+                })),
+            );
         }
     }
 
@@ -481,9 +498,9 @@ impl SearchWorker {
         if !req.replace_mode || same_repl {
             return;
         }
-        self.submitted_scan_seq.store(seq, Ordering::Release);
-        let _ = self.cmd_tx.send(WorkerCommand::WarmReplacements(Box::new(
-            WarmReplacementsJob {
+        self.enqueue_scan_command(
+            seq,
+            WorkerCommand::WarmReplacements(Box::new(WarmReplacementsJob {
                 seq,
                 doc_id: req.doc_id,
                 buffer_id: req.snapshot.buffer_id(),
@@ -495,8 +512,8 @@ impl SearchWorker {
                 replacement_template: Arc::from(req.query.replacement.as_str()),
                 runs: Arc::clone(&prev_snap.block_runs),
                 matches: Arc::clone(&prev_snap.matches),
-            },
-        )));
+            })),
+        );
     }
 
     fn run_complete_inline_scan(
@@ -579,15 +596,15 @@ impl SearchWorker {
         self.cache.ready_replace_all.store(Arc::new(None));
         self.cache.set_replace_all_progress(0, 0);
         let job_id = self.next_replace_job_id.fetch_add(1, Ordering::AcqRel) + 1;
-        self.submitted_replace_id.store(job_id, Ordering::Release);
-        let _ = self
-            .cmd_tx
-            .send(WorkerCommand::ReplaceAll(Box::new(ReplaceAllWorkerJob {
+        self.enqueue_replace_command(
+            job_id,
+            WorkerCommand::ReplaceAll(Box::new(ReplaceAllWorkerJob {
                 job_id,
                 cancel_token,
                 req,
                 pattern,
-            })));
+            })),
+        );
         Some(job_id)
     }
 
@@ -679,6 +696,45 @@ impl SearchWorkerLoop {
 
     fn coalesce_queued(&self, mut current: WorkerCommand) -> WorkerCommand {
         while let Ok(newer) = self.cmd_rx.try_recv() {
+            match (&current, &newer) {
+                (
+                    WorkerCommand::Scan(old),
+                    WorkerCommand::Scan(next),
+                ) if next.seq <= old.seq => {
+                    self.completed_scan_seq.fetch_max(next.seq, Ordering::AcqRel);
+                    continue;
+                }
+                (
+                    WorkerCommand::WarmReplacements(old),
+                    WorkerCommand::WarmReplacements(next),
+                ) if next.seq <= old.seq => {
+                    self.completed_scan_seq.fetch_max(next.seq, Ordering::AcqRel);
+                    continue;
+                }
+                (
+                    WorkerCommand::Scan(old),
+                    WorkerCommand::WarmReplacements(next),
+                ) if next.seq <= old.seq => {
+                    self.completed_scan_seq.fetch_max(next.seq, Ordering::AcqRel);
+                    continue;
+                }
+                (
+                    WorkerCommand::WarmReplacements(old),
+                    WorkerCommand::Scan(next),
+                ) if next.seq <= old.seq => {
+                    self.completed_scan_seq.fetch_max(next.seq, Ordering::AcqRel);
+                    continue;
+                }
+                (
+                    WorkerCommand::ReplaceAll(old),
+                    WorkerCommand::ReplaceAll(next),
+                ) if next.job_id <= old.job_id => {
+                    self.completed_replace_id
+                        .fetch_max(next.job_id, Ordering::AcqRel);
+                    continue;
+                }
+                _ => {}
+            }
             match &current {
                 WorkerCommand::Scan(old) => {
                     self.completed_scan_seq.fetch_max(old.seq, Ordering::AcqRel);

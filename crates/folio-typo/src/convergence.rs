@@ -80,6 +80,7 @@ struct SubscribedState {
 pub struct HeightConvergenceWorker {
     job_tx: Sender<(u64, ConvergenceJob)>,
     result_rx: Receiver<MeasuredBlockHeight>,
+    submit_lock: Mutex<()>,
     submitted_seq: AtomicU64,
     completed_seq: Arc<AtomicU64>,
     last_viewport_center: AtomicUsize,
@@ -168,6 +169,7 @@ impl HeightConvergenceWorker {
         Self {
             job_tx,
             result_rx,
+            submit_lock: Mutex::new(()),
             submitted_seq: AtomicU64::new(0),
             completed_seq,
             last_viewport_center: AtomicUsize::new(0),
@@ -178,6 +180,10 @@ impl HeightConvergenceWorker {
 
     /// Submits a full `ConvergenceJob` with citation labels and scan scope, superseding older queued jobs.
     pub fn submit_job(&self, job: ConvergenceJob) {
+        let _guard = self
+            .submit_lock
+            .lock()
+            .expect("height convergence submit lock");
         self.last_viewport_center
             .store(job.viewport_center, Ordering::Relaxed);
         let seq = self.submitted_seq.fetch_add(1, Ordering::AcqRel) + 1;
@@ -189,8 +195,21 @@ impl HeightConvergenceWorker {
         let Some(ref sub) = self.subscribed else {
             return;
         };
-        sub.config.store(Arc::new(config));
-        self.resubmit_held(None, ConvergenceScope::AllBlocks);
+        let guard = sub.last_doc.lock().expect("height convergence last_doc lock");
+        sub.config.store(Arc::new(config.clone()));
+        let Some((doc_id, snap, center)) = guard.as_ref() else {
+            return;
+        };
+        let (citation_labels, labels_epoch) = (sub.labels_provider)(*doc_id);
+        self.submit_job(ConvergenceJob {
+            doc_id: *doc_id,
+            snapshot: snap.clone(),
+            config,
+            citation_labels,
+            labels_epoch,
+            scope: ConvergenceScope::AllBlocks,
+            viewport_center: *center,
+        });
     }
 
     /// Re-measures the currently held snapshot when citation labels for `doc_id` change.
@@ -208,48 +227,46 @@ impl HeightConvergenceWorker {
         {
             return;
         }
-        let held = sub.last_doc.lock().ok().and_then(|mut g| {
-            let (held_id, snap, center) = g.as_mut()?;
-            if *held_id != doc_id || snap.block_count() <= DEFAULT_SHAPED_LIMIT {
-                return None;
-            }
-            *center = viewport_center;
-            Some((doc_id, snap.clone(), viewport_center))
-        });
-        if let Some((id, snap, center)) = held {
-            let (citation_labels, labels_epoch) = (sub.labels_provider)(id);
-            self.submit_job(ConvergenceJob {
-                doc_id: id,
-                snapshot: snap,
-                config: (**sub.config.load()).clone(),
-                citation_labels,
-                labels_epoch,
-                scope: ConvergenceScope::OnlyUnmeasured,
-                viewport_center: center,
-            });
+        let mut guard = sub.last_doc.lock().expect("height convergence last_doc lock");
+        let Some((held_id, snap, center)) = guard.as_mut() else {
+            return;
+        };
+        if *held_id != doc_id || snap.block_count() <= DEFAULT_SHAPED_LIMIT {
+            return;
         }
+        *center = viewport_center;
+        let (citation_labels, labels_epoch) = (sub.labels_provider)(doc_id);
+        self.submit_job(ConvergenceJob {
+            doc_id,
+            snapshot: snap.clone(),
+            config: (**sub.config.load()).clone(),
+            citation_labels,
+            labels_epoch,
+            scope: ConvergenceScope::OnlyUnmeasured,
+            viewport_center,
+        });
     }
 
     fn resubmit_held(&self, filter_doc: Option<u64>, scope: ConvergenceScope) {
         let Some(ref sub) = self.subscribed else {
             return;
         };
-        let held = sub.last_doc.lock().ok().and_then(|g| g.clone());
-        let Some((doc_id, snap, center)) = held else {
+        let guard = sub.last_doc.lock().expect("height convergence last_doc lock");
+        let Some((doc_id, snap, center)) = guard.as_ref() else {
             return;
         };
-        if filter_doc.is_some_and(|want| want != doc_id) {
+        if filter_doc.is_some_and(|want| want != *doc_id) {
             return;
         }
-        let (citation_labels, labels_epoch) = (sub.labels_provider)(doc_id);
+        let (citation_labels, labels_epoch) = (sub.labels_provider)(*doc_id);
         self.submit_job(ConvergenceJob {
-            doc_id,
-            snapshot: snap,
+            doc_id: *doc_id,
+            snapshot: snap.clone(),
             config: (**sub.config.load()).clone(),
             citation_labels,
             labels_epoch,
             scope,
-            viewport_center: center,
+            viewport_center: *center,
         });
     }
 
@@ -310,9 +327,8 @@ impl DocIndexSubscriber for HeightConvergenceWorker {
             return;
         };
         let center = event.viewport_blocks.start + event.viewport_blocks.len() / 2;
-        if let Ok(mut guard) = sub.last_doc.lock() {
-            *guard = Some((event.doc_id, event.snapshot.clone(), center));
-        }
+        let mut guard = sub.last_doc.lock().expect("height convergence last_doc lock");
+        *guard = Some((event.doc_id, event.snapshot.clone(), center));
         let (citation_labels, labels_epoch) = (sub.labels_provider)(event.doc_id);
         self.submit_job(ConvergenceJob {
             doc_id: event.doc_id,
@@ -348,8 +364,9 @@ where
         while let Ok((seq, job)) = self.job_rx.recv() {
             let (seq, job) = coalesce_queued_jobs(&self.job_rx, seq, job);
             match self.process_job(&job) {
-                Some(true) => self.completed_seq.store(seq, Ordering::Release),
-                Some(false) => {}
+                Some(true) | Some(false) => {
+                    self.completed_seq.fetch_max(seq, Ordering::AcqRel);
+                }
                 None => return,
             }
         }
@@ -460,8 +477,9 @@ fn flush_height_batch(
     writeback_tx.send(wb).ok()
 }
 
-/// Drains to the newest queued job so stale edits are skipped immediately, preserving `AllBlocks`
-/// if any coalesced job requested a full re-layout.
+/// Drains to the highest-sequence queued job so stale edits are skipped immediately without ever
+/// letting an out-of-order lower sequence overwrite a newer job, preserving `AllBlocks` if any
+/// coalesced job requested a full re-layout.
 fn coalesce_queued_jobs(
     job_rx: &Receiver<(u64, ConvergenceJob)>,
     mut seq: u64,
@@ -472,8 +490,10 @@ fn coalesce_queued_jobs(
         if newer.scope == ConvergenceScope::AllBlocks {
             scope = ConvergenceScope::AllBlocks;
         }
-        seq = newer_seq;
-        job = newer;
+        if newer_seq > seq {
+            seq = newer_seq;
+            job = newer;
+        }
     }
     job.scope = scope;
     (seq, job)
@@ -646,4 +666,47 @@ where
     let left_heights: Vec<f32> = pair.left_range.clone().map(&mut measure_col).collect();
     let right_heights: Vec<f32> = pair.right_range.clone().map(&mut measure_col).collect();
     dual_dialogue_block_tree_height(pair, block_idx, &left_heights, &right_heights)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use folio_core::DocumentBuffer;
+
+    #[test]
+    fn regression_coalesce_queued_jobs_keeps_highest_seq_on_out_of_order_delivery() {
+        let (tx, rx) = unbounded::<(u64, ConvergenceJob)>();
+        let snap = DocumentBuffer::from_markdown("Hello world").snapshot();
+        let make_job = |doc_id: u64, scope: ConvergenceScope| ConvergenceJob {
+            doc_id,
+            snapshot: snap.clone(),
+            config: TypographyConfig::default(),
+            citation_labels: Arc::new(HashMap::new()),
+            labels_epoch: 0,
+            scope,
+            viewport_center: 0,
+        };
+
+        // Simulate channel-order inversion where newer seq 10 arrives ahead of older seq 5.
+        tx.send((5, make_job(1, ConvergenceScope::AllBlocks)))
+            .expect("send stale job");
+        let (winning_seq, winning_job) = coalesce_queued_jobs(
+            &rx,
+            10,
+            make_job(2, ConvergenceScope::OnlyUnmeasured),
+        );
+        assert_eq!(
+            winning_seq, 10,
+            "coalescing must never replace a higher seq with an older out-of-order seq"
+        );
+        assert_eq!(
+            winning_job.doc_id, 2,
+            "coalescing must keep the payload belonging to the highest seq"
+        );
+        assert_eq!(
+            winning_job.scope,
+            ConvergenceScope::AllBlocks,
+            "coalescing must still preserve AllBlocks scope from coalesced jobs"
+        );
+    }
 }

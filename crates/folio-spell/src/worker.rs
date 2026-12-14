@@ -295,6 +295,18 @@ enum SpellWorkerCommand {
     FixAll(Box<FixAllWorkerJob>),
 }
 
+/// Authoritative mutable submission state serialized behind `SpellWorker::submit_state` so
+/// `last_event`, `enabled`, `dict_epoch`, dictionary sets, `submitted_seq`, and `cmd_tx.send`
+/// always advance in one total order across the UI and citation worker threads.
+struct SpellSubmitState {
+    enabled: bool,
+    dict_epoch: u64,
+    personal: Arc<HashSet<String>>,
+    session_ignore: Arc<HashSet<String>>,
+    cited_authors: Arc<HashSet<String>>,
+    last_event: Option<(u64, DocumentSnapshot, Range<usize>)>,
+}
+
 /// Dedicated background spellcheck coordinator thread (`folio-spellcheck`) subscribed to
 /// `DocumentIndexHub`.
 pub struct SpellWorker {
@@ -305,12 +317,12 @@ pub struct SpellWorker {
     submitted_fix_all_seq: Arc<AtomicU64>,
     completed_fix_all_seq: Arc<AtomicU64>,
     fix_all_cancel_seq: Arc<AtomicU64>,
-    enabled: AtomicBool,
+    submit_state: Mutex<SpellSubmitState>,
+    // Wait-free read mirrors updated strictly while holding `submit_state`.
     dict_epoch: AtomicU64,
     personal: ArcSwap<HashSet<String>>,
     session_ignore: ArcSwap<HashSet<String>>,
     cited_authors: ArcSwap<HashSet<String>>,
-    last_event: Mutex<Option<(u64, DocumentSnapshot, Range<usize>)>>,
     on_published: Arc<RwLock<Option<SpellPublishedCallback>>>,
     on_fix_all: Arc<RwLock<Option<SpellFixAllCallback>>>,
     _handle: Option<JoinHandle<()>>,
@@ -346,6 +358,9 @@ impl SpellWorker {
             .spawn(move || worker_loop.run())
             .expect("failed to spawn spellcheck worker");
 
+        let empty_personal = Arc::new(HashSet::new());
+        let empty_ignore = Arc::new(HashSet::new());
+        let empty_authors = Arc::new(HashSet::new());
         Self {
             cmd_tx,
             submitted_seq,
@@ -354,12 +369,18 @@ impl SpellWorker {
             submitted_fix_all_seq,
             completed_fix_all_seq,
             fix_all_cancel_seq,
-            enabled: AtomicBool::new(true),
+            submit_state: Mutex::new(SpellSubmitState {
+                enabled: true,
+                dict_epoch: 1,
+                personal: Arc::clone(&empty_personal),
+                session_ignore: Arc::clone(&empty_ignore),
+                cited_authors: Arc::clone(&empty_authors),
+                last_event: None,
+            }),
             dict_epoch: AtomicU64::new(1),
-            personal: ArcSwap::from_pointee(HashSet::new()),
-            session_ignore: ArcSwap::from_pointee(HashSet::new()),
-            cited_authors: ArcSwap::from_pointee(HashSet::new()),
-            last_event: Mutex::new(None),
+            personal: ArcSwap::new(empty_personal),
+            session_ignore: ArcSwap::new(empty_ignore),
+            cited_authors: ArcSwap::new(empty_authors),
             on_published,
             on_fix_all,
             _handle: Some(handle),
@@ -387,6 +408,7 @@ impl SpellWorker {
 
     /// Submits a background `Fix All` job, superseding any earlier in-flight `Fix All` run.
     pub fn submit_fix_all(&self, req: FixAllRequest) {
+        let state = self.submit_state.lock().expect("spell submit_state lock");
         let cancel_token = self.fix_all_cancel_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let seq = self.submitted_fix_all_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let _ = self.cmd_tx.send(SpellWorkerCommand::FixAll(Box::new(
@@ -394,9 +416,9 @@ impl SpellWorker {
                 seq,
                 cancel_token,
                 req,
-                personal: self.personal.load_full(),
-                session_ignore: self.session_ignore.load_full(),
-                cited_authors: self.cited_authors.load_full(),
+                personal: Arc::clone(&state.personal),
+                session_ignore: Arc::clone(&state.session_ignore),
+                cited_authors: Arc::clone(&state.cited_authors),
             },
         )));
     }
@@ -408,14 +430,32 @@ impl SpellWorker {
 
     /// Submits a new snapshot job, superseding any queued older jobs.
     pub fn submit(&self, job: SpellJob) {
-        self.submit_for_doc(0, job);
+        let _guard = self.submit_state.lock().expect("spell submit_state lock");
+        self.enqueue_raw_check_locked(0, job);
     }
 
-    fn submit_for_doc(&self, doc_id: u64, job: SpellJob) {
+    fn enqueue_raw_check_locked(&self, doc_id: u64, job: SpellJob) {
         let seq = self.submitted_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let _ = self
             .cmd_tx
             .send(SpellWorkerCommand::Check { seq, doc_id, job });
+    }
+
+    fn enqueue_last_event_locked(&self, state: &SpellSubmitState) {
+        if let Some((doc_id, snapshot, viewport_blocks)) = state.last_event.clone() {
+            self.enqueue_raw_check_locked(
+                doc_id,
+                SpellJob {
+                    snapshot,
+                    viewport_blocks,
+                    dict_epoch: state.dict_epoch,
+                    personal: Arc::clone(&state.personal),
+                    session_ignore: Arc::clone(&state.session_ignore),
+                    cited_authors: Arc::clone(&state.cited_authors),
+                    enabled: state.enabled,
+                },
+            );
+        }
     }
 
     /// Returns `true` while any submitted snapshot or background `Fix All` job has not yet completed.
@@ -450,68 +490,66 @@ impl SpellWorker {
 
     /// Enables or disables background spellchecking and re-evaluates the latest held snapshot.
     pub fn set_enabled(&self, enabled: bool) {
-        let prev = self.enabled.swap(enabled, Ordering::AcqRel);
-        if prev != enabled {
-            self.resubmit_last();
+        let mut state = self.submit_state.lock().expect("spell submit_state lock");
+        if state.enabled != enabled {
+            state.enabled = enabled;
+            self.enqueue_last_event_locked(&state);
         }
     }
 
     /// Replaces the personal dictionary set, bumps `dict_epoch`, and re-evaluates the held snapshot.
     pub fn set_personal(&self, personal: Arc<HashSet<String>>) {
-        let current = self.personal.load();
-        if *current.as_ref() != *personal {
+        let mut state = self.submit_state.lock().expect("spell submit_state lock");
+        if *state.personal != *personal {
+            state.personal = Arc::clone(&personal);
+            state.dict_epoch += 1;
             self.personal.store(personal);
-            self.dict_epoch.fetch_add(1, Ordering::AcqRel);
-            self.resubmit_last();
+            self.dict_epoch.store(state.dict_epoch, Ordering::Release);
+            self.enqueue_last_event_locked(&state);
         }
     }
 
     /// Replaces the session-ignored word set, bumps `dict_epoch`, and re-evaluates the held snapshot.
     pub fn set_session_ignore(&self, ignore: Arc<HashSet<String>>) {
-        let current = self.session_ignore.load();
-        if *current.as_ref() != *ignore {
+        let mut state = self.submit_state.lock().expect("spell submit_state lock");
+        if *state.session_ignore != *ignore {
+            state.session_ignore = Arc::clone(&ignore);
+            state.dict_epoch += 1;
             self.session_ignore.store(ignore);
-            self.dict_epoch.fetch_add(1, Ordering::AcqRel);
-            self.resubmit_last();
+            self.dict_epoch.store(state.dict_epoch, Ordering::Release);
+            self.enqueue_last_event_locked(&state);
         }
     }
 
-    /// Replaces the cited-author surname set (typically called from `CitationWorkerHooks`),
-    /// bumps `dict_epoch` only if changed, and re-evaluates the held snapshot.
+    /// Replaces the cited-author surname set only if `doc_id` is still the active document held by
+    /// `SpellWorker`, keeping `dict_epoch` and submission serialized atomically.
+    pub fn set_cited_authors_for_doc(&self, doc_id: u64, authors: Arc<HashSet<String>>) {
+        let mut state = self.submit_state.lock().expect("spell submit_state lock");
+        let is_active_doc = state
+            .last_event
+            .as_ref()
+            .is_some_and(|(held_doc, _, _)| *held_doc == doc_id);
+        if !is_active_doc || *state.cited_authors == *authors {
+            return;
+        }
+        state.cited_authors = Arc::clone(&authors);
+        state.dict_epoch += 1;
+        self.cited_authors.store(authors);
+        self.dict_epoch.store(state.dict_epoch, Ordering::Release);
+        self.enqueue_last_event_locked(&state);
+    }
+
+    /// Replaces the cited-author surname set unconditionally, bumps `dict_epoch` only if changed,
+    /// and re-evaluates the held snapshot.
     pub fn set_cited_authors(&self, authors: Arc<HashSet<String>>) {
-        let current = self.cited_authors.load();
-        if *current.as_ref() != *authors {
+        let mut state = self.submit_state.lock().expect("spell submit_state lock");
+        if *state.cited_authors != *authors {
+            state.cited_authors = Arc::clone(&authors);
+            state.dict_epoch += 1;
             self.cited_authors.store(authors);
-            self.dict_epoch.fetch_add(1, Ordering::AcqRel);
-            self.resubmit_last();
+            self.dict_epoch.store(state.dict_epoch, Ordering::Release);
+            self.enqueue_last_event_locked(&state);
         }
-    }
-
-    fn resubmit_last(&self) {
-        let held = self.last_event.lock().ok().and_then(|g| g.clone());
-        if let Some((doc_id, snapshot, viewport_blocks)) = held {
-            self.submit_with_config(doc_id, snapshot, viewport_blocks);
-        }
-    }
-
-    fn submit_with_config(
-        &self,
-        doc_id: u64,
-        snapshot: DocumentSnapshot,
-        viewport_blocks: Range<usize>,
-    ) {
-        self.submit_for_doc(
-            doc_id,
-            SpellJob {
-                snapshot,
-                viewport_blocks,
-                dict_epoch: self.dict_epoch.load(Ordering::Acquire),
-                personal: self.personal.load_full(),
-                session_ignore: self.session_ignore.load_full(),
-                cited_authors: self.cited_authors.load_full(),
-                enabled: self.enabled.load(Ordering::Acquire),
-            },
-        );
     }
 }
 
@@ -520,30 +558,19 @@ impl DocIndexSubscriber for SpellWorker {
         if !event.is_active {
             return;
         }
-        let version_or_doc_changed = self
-            .last_event
-            .lock()
-            .ok()
-            .map(|mut guard| {
-                let changed = guard.as_ref().is_some_and(|(prev_doc, prev_snap, _)| {
-                    *prev_doc != event.doc_id || prev_snap.version != event.snapshot.version
-                });
-                *guard = Some((
-                    event.doc_id,
-                    event.snapshot.clone(),
-                    event.viewport_blocks.clone(),
-                ));
-                changed
-            })
-            .unwrap_or(false);
-        if version_or_doc_changed {
-            self.cancel_fix_all();
-        }
-        self.submit_with_config(
+        let mut state = self.submit_state.lock().expect("spell submit_state lock");
+        let version_or_doc_changed = state.last_event.as_ref().is_some_and(|(prev_doc, prev_snap, _)| {
+            *prev_doc != event.doc_id || prev_snap.version != event.snapshot.version
+        });
+        state.last_event = Some((
             event.doc_id,
             event.snapshot.clone(),
             event.viewport_blocks.clone(),
-        );
+        ));
+        if version_or_doc_changed {
+            self.cancel_fix_all();
+        }
+        self.enqueue_last_event_locked(&state);
     }
 }
 
@@ -621,14 +648,32 @@ impl SpellWorkerLoop {
     ) -> SpellWorkerCommand {
         while let Ok(newer) = self.cmd_rx.try_recv() {
             match (&current, newer) {
-                (SpellWorkerCommand::Check { seq, .. }, next @ SpellWorkerCommand::Check { .. }) => {
-                    self.completed_seq.fetch_max(*seq, Ordering::AcqRel);
-                    current = next;
+                (
+                    SpellWorkerCommand::Check { seq: cur_seq, .. },
+                    next @ SpellWorkerCommand::Check { .. },
+                ) => {
+                    let SpellWorkerCommand::Check { seq: next_seq, .. } = &next else {
+                        unreachable!()
+                    };
+                    if *next_seq > *cur_seq {
+                        self.completed_seq.fetch_max(*cur_seq, Ordering::AcqRel);
+                        current = next;
+                    } else {
+                        self.completed_seq.fetch_max(*next_seq, Ordering::AcqRel);
+                    }
                 }
                 (SpellWorkerCommand::FixAll(old), next @ SpellWorkerCommand::FixAll(_)) => {
-                    self.completed_fix_all_seq
-                        .fetch_max(old.seq, Ordering::AcqRel);
-                    current = next;
+                    let SpellWorkerCommand::FixAll(ref next_job) = next else {
+                        unreachable!()
+                    };
+                    if next_job.seq > old.seq {
+                        self.completed_fix_all_seq
+                            .fetch_max(old.seq, Ordering::AcqRel);
+                        current = next;
+                    } else {
+                        self.completed_fix_all_seq
+                            .fetch_max(next_job.seq, Ordering::AcqRel);
+                    }
                 }
                 (_, other) => {
                     *deferred = Some(other);
@@ -728,11 +773,15 @@ impl SpellWorkerLoop {
     }
 
     fn process_job(&mut self, seq: u64, doc_id: u64, job: SpellJob) {
+        if self.is_superseded(seq) {
+            self.completed_seq.fetch_max(seq, Ordering::AcqRel);
+            return;
+        }
         if !job.enabled || (self.dict.is_empty() && job.snapshot.script_block_count() == 0) {
             self.last_published = None;
             let rev = self.cache.clear_outputs();
             self.notify_published(doc_id, rev);
-            self.completed_seq.store(seq, Ordering::Release);
+            self.completed_seq.fetch_max(seq, Ordering::AcqRel);
             return;
         }
 
@@ -751,6 +800,7 @@ impl SpellWorkerLoop {
 
         self.warm_viewport(seq, doc_id, &job, &ctx);
         if self.is_superseded(seq) {
+            self.completed_seq.fetch_max(seq, Ordering::AcqRel);
             return;
         }
 
@@ -779,9 +829,7 @@ impl SpellWorkerLoop {
         let Some(delta) = maybe_delta else {
             // Exact same version and epoch: warm any newly scrolled viewport blocks only.
             self.warm_viewport(seq, doc_id, job, ctx);
-            if !self.is_superseded(seq) {
-                self.completed_seq.store(seq, Ordering::Release);
-            }
+            self.completed_seq.fetch_max(seq, Ordering::AcqRel);
             return true;
         };
         if delta.new_len > INCREMENTAL_PATCH_MAX_BLOCKS {
@@ -871,7 +919,7 @@ impl SpellWorkerLoop {
         if has_visible_change {
             self.notify_published(req.doc_id, rev);
         }
-        self.completed_seq.store(req.seq, Ordering::Release);
+        self.completed_seq.fetch_max(req.seq, Ordering::AcqRel);
     }
 
     /// Incremental patch for screenplay documents when no `Character` block was added, removed,
@@ -1058,7 +1106,7 @@ impl SpellWorkerLoop {
         self.cache.full_sweep_count.fetch_add(1, Ordering::Release);
         let rev = self.cache.revision.fetch_add(1, Ordering::Release) + 1;
         self.notify_published(doc_id, rev);
-        self.completed_seq.store(seq, Ordering::Release);
+        self.completed_seq.fetch_max(seq, Ordering::AcqRel);
     }
 
     fn collect_dict_matched_parallel(
