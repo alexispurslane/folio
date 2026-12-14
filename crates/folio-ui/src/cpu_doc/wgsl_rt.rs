@@ -382,5 +382,31 @@ mod tests {
                 Vec3f::splat(got_stem)
             );
         }
+
+        // Exact LUT boundary check at the second-to-last knot (2047/2048).
+        let knot = (POW_LUT_LEN - 1) as f32 / POW_LUT_LEN as f32;
+        assert!((scalar_pow(knot, 0.76) - knot.powf(0.76)).abs() < 1e-6);
+        assert!((scalar_pow(knot, 1.0 / 2.4) - knot.powf(1.0 / 2.4)).abs() < 1e-6);
+        assert!((scalar_pow(knot, 2.4) - knot.powf(2.4)).abs() < 1e-6);
+
+        // Exponents outside the three LUT constants must use exact `powf`, never a LUT.
+        assert!((scalar_pow(0.5, 3.0) - 0.5_f32.powf(3.0)).abs() < 1e-6);
+        assert!((scalar_pow(0.5, -2.4) - 0.5_f32.powf(-2.4)).abs() < 1e-5);
+        assert!((scalar_pow(0.5, 0.0) - 1.0).abs() < 1e-6);
+
+        // Non-uniform Vec3f inputs and exponents must preserve distinct per-channel outputs.
+        for (v, e) in [
+            (Vec3f::new(0.2, 0.5, 0.8), Vec3f::splat(2.4)),
+            (Vec3f::new(0.2, 0.2, 0.8), Vec3f::splat(2.4)),
+            (Vec3f::new(0.2, 0.8, 0.8), Vec3f::splat(2.4)),
+            (Vec3f::splat(0.5), Vec3f::new(1.0, 2.0, 3.0)),
+            (Vec3f::splat(0.5), Vec3f::new(2.0, 2.0, 3.0)),
+            (Vec3f::splat(0.5), Vec3f::new(1.0, 3.0, 3.0)),
+        ] {
+            let got = v.wgsl_pow(e);
+            assert!((got.x - v.x.powf(e.x)).abs() < 1e-4);
+            assert!((got.y - v.y.powf(e.y)).abs() < 1e-4);
+            assert!((got.z - v.z.powf(e.z)).abs() < 1e-4);
+        }
     }
 }

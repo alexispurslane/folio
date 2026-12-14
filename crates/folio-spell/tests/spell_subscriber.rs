@@ -144,6 +144,7 @@ fn spell_worker_incremental_clean_edit_updates_cache_without_spurious_on_publish
     wait_idle(&worker);
     assert!(cache.incremental_patch_count() >= 1);
     assert_eq!(cache.minimap().blocks[0].words.len(), 3);
+    assert_eq!(cache.ngrams().bigram_followers("world"), vec!["hello"]);
     assert!(
         rx.try_recv().is_err(),
         "zero-issue-change incremental spell edit must not emit spurious on_published wakeup"
