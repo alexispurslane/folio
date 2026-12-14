@@ -3,7 +3,10 @@
 use skrifa::instance::{LocationRef, Size as SkrifaSize};
 use skrifa::raw::TableProvider;
 use skrifa::{FontRef, GlyphId, MetadataProvider};
+use std::borrow::Borrow;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 /// Positioned glyph inside a laid-out mathematical formula (coordinates relative to formula
@@ -150,17 +153,70 @@ impl ScaledMathConstants {
 
 const MATH_CACHE_MAX_ENTRIES: usize = 512;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+trait MathKeyRef {
+    fn key_parts(&self) -> (&str, u32, bool);
+}
+
+impl PartialEq for dyn MathKeyRef + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for dyn MathKeyRef + '_ {}
+
+impl Hash for dyn MathKeyRef + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct MathCacheKey {
     tex: String,
     font_size_bits: u32,
     display_style: bool,
 }
 
+impl MathKeyRef for MathCacheKey {
+    fn key_parts(&self) -> (&str, u32, bool) {
+        (self.tex.as_str(), self.font_size_bits, self.display_style)
+    }
+}
+
+impl Hash for MathCacheKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+
+impl<'a> Borrow<dyn MathKeyRef + 'a> for MathCacheKey {
+    fn borrow(&self) -> &(dyn MathKeyRef + 'a) {
+        self
+    }
+}
+
+struct MathCacheKeyLookup<'a> {
+    tex: &'a str,
+    font_size_bits: u32,
+    display_style: bool,
+}
+
+impl MathKeyRef for MathCacheKeyLookup<'_> {
+    fn key_parts(&self) -> (&str, u32, bool) {
+        (self.tex, self.font_size_bits, self.display_style)
+    }
+}
+
+struct CachedMathLayout {
+    last_used: AtomicU64,
+    layout: Arc<MathLayout>,
+}
+
 #[derive(Default)]
 struct MathLayoutCache {
-    entries: HashMap<MathCacheKey, (u64, Arc<MathLayout>)>,
-    tick: u64,
+    entries: HashMap<MathCacheKey, CachedMathLayout>,
+    clock: AtomicU64,
 }
 
 /// Pure-Rust OpenType `MATH` layout engine backed by a MATH-table font (`STIXTwoMath-Regular.otf`).
@@ -198,25 +254,32 @@ impl MathLayoutEngine {
     /// Parses and lays out `tex` at `font_size` in either `display_style` (`$$...$$`) or inline
     /// (`$...$`), returning a shared cached `Arc<MathLayout>` on repeat hits.
     pub fn layout_cached(&self, tex: &str, font_size: f32, display_style: bool) -> Arc<MathLayout> {
-        let key = MathCacheKey {
-            tex: tex.to_owned(),
-            font_size_bits: font_size.to_bits(),
+        let font_size_bits = font_size.to_bits();
+        let lookup = MathCacheKeyLookup {
+            tex,
+            font_size_bits,
             display_style,
         };
         if let Ok(cache) = self.cache.read()
-            && let Some((_, layout)) = cache.entries.get(&key)
+            && let Some(entry) = cache.entries.get(&lookup as &dyn MathKeyRef)
         {
-            return Arc::clone(layout);
+            let tick = cache.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            entry.last_used.store(tick, Ordering::Relaxed);
+            return Arc::clone(&entry.layout);
         }
         let built = Arc::new(self.layout_uncached(tex, font_size, display_style));
+        let key = MathCacheKey {
+            tex: tex.to_owned(),
+            font_size_bits,
+            display_style,
+        };
         if let Ok(mut cache) = self.cache.write() {
-            cache.tick = cache.tick.wrapping_add(1);
-            let tick = cache.tick;
-            if cache.entries.len() >= MATH_CACHE_MAX_ENTRIES {
+            let tick = cache.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            if !cache.entries.contains_key(&key) && cache.entries.len() >= MATH_CACHE_MAX_ENTRIES {
                 let mut ages: Vec<(MathCacheKey, u64)> = cache
                     .entries
                     .iter()
-                    .map(|(k, &(t, _))| (k.clone(), t))
+                    .map(|(k, v)| (k.clone(), v.last_used.load(Ordering::Relaxed)))
                     .collect();
                 ages.sort_unstable_by_key(|&(_, t)| t);
                 let drop_count = ages.len() / 4;
@@ -224,7 +287,13 @@ impl MathLayoutEngine {
                     cache.entries.remove(&old_k);
                 }
             }
-            cache.entries.insert(key, (tick, Arc::clone(&built)));
+            cache.entries.insert(
+                key,
+                CachedMathLayout {
+                    last_used: AtomicU64::new(tick),
+                    layout: Arc::clone(&built),
+                },
+            );
         }
         built
     }
@@ -1106,5 +1175,33 @@ mod cache_tests {
 
         let d = engine.layout_cached(r"\frac{1}{2}", 14.0, true);
         assert!(!Arc::ptr_eq(&a, &d));
+    }
+
+    #[test]
+    fn math_layout_cached_uses_true_lru_eviction() {
+        let engine = MathLayoutEngine::new(Arc::new(Vec::new()), 0);
+        let kept = engine.layout_cached("x_0", 16.0, false);
+        let evicted = engine.layout_cached("x_1", 16.0, false);
+        for i in 2..MATH_CACHE_MAX_ENTRIES {
+            let _ = engine.layout_cached(&format!("x_{i}"), 16.0, false);
+        }
+
+        // Touch the oldest entry ("x_0") so true LRU marks it more recent than "x_1".
+        let kept_hit = engine.layout_cached("x_0", 16.0, false);
+        assert!(Arc::ptr_eq(&kept, &kept_hit));
+
+        // Insert one more entry to trigger eviction of the least-recently-used quarter.
+        let _ = engine.layout_cached("x_overflow", 16.0, false);
+
+        let after_kept = engine.layout_cached("x_0", 16.0, false);
+        assert!(
+            Arc::ptr_eq(&kept, &after_kept),
+            "recently touched oldest entry must survive LRU eviction"
+        );
+        let after_evicted = engine.layout_cached("x_1", 16.0, false);
+        assert!(
+            !Arc::ptr_eq(&evicted, &after_evicted),
+            "untouched older entry must be evicted before a touched entry"
+        );
     }
 }

@@ -564,6 +564,7 @@ impl CitationWorkerLoop {
         if prev_had_state && items_same && bib_matches {
             let mut authors_to_emit = None;
             if let Some(tracked) = self.docs.get_mut(&doc_id) {
+                let occurrences_changed = tracked.occurrences != new_occs;
                 tracked.doc_version = snap.version;
                 tracked.snapshot = snap;
                 tracked.occurrences = new_occs;
@@ -576,7 +577,9 @@ impl CitationWorkerLoop {
                     cited_authors: Arc::clone(&tracked.cited_authors),
                 });
                 self.cache.publish_doc(doc_id, out, false);
-                notify_citation_published(&self.on_published, doc_id, false);
+                if occurrences_changed {
+                    notify_citation_published(&self.on_published, doc_id, false);
+                }
                 if emit_active_authors {
                     authors_to_emit = Some(Arc::clone(&tracked.cited_authors));
                 }

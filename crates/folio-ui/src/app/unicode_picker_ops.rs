@@ -41,6 +41,14 @@ const TILE_ROW_GAP: f32 = 4.0;
 const TILE_ROW_STRIDE: f32 = TILE_ROW_H + TILE_ROW_GAP;
 const GRID_VIEWPORT_H: f32 = 204.0;
 
+fn quantize_scroll_y(y_px: f32) -> f32 {
+    (y_px.max(0.0) / TILE_ROW_STRIDE).floor() * TILE_ROW_STRIDE
+}
+
+fn scroll_y_first_row(scroll_y: f32) -> usize {
+    ((scroll_y / TILE_ROW_STRIDE).floor().max(0.0) as usize).saturating_sub(1)
+}
+
 /// Ephemeral UI state for the cursor-anchored Unicode and Emoji picker popup.
 #[derive(Debug, Clone)]
 pub(crate) struct UnicodePickerState {
@@ -88,7 +96,10 @@ impl FolioApp {
             }
             UnicodePickerAction::ScrollY(y_px) => {
                 if let Some(picker) = self.overlay.as_unicode_picker_mut() {
-                    picker.scroll_y = y_px as f32;
+                    let quantized = quantize_scroll_y(y_px as f32);
+                    if scroll_y_first_row(quantized) != scroll_y_first_row(picker.scroll_y) {
+                        picker.scroll_y = quantized;
+                    }
                 }
                 Task::none()
             }
@@ -303,9 +314,7 @@ impl FolioApp {
             .into()
         } else {
             let total_rows = matches.len().div_ceil(UNICODE_PICKER_GRID_COLS);
-            let first_row = ((picker.scroll_y / TILE_ROW_STRIDE).floor().max(0.0) as usize)
-                .saturating_sub(1)
-                .min(total_rows);
+            let first_row = scroll_y_first_row(picker.scroll_y).min(total_rows);
             let visible_rows = ((GRID_VIEWPORT_H / TILE_ROW_STRIDE).ceil() as usize) + 2;
             let last_row = (first_row + visible_rows).min(total_rows);
 
@@ -338,7 +347,7 @@ impl FolioApp {
                 .height(Length::Fixed(GRID_VIEWPORT_H))
                 .width(Length::Fill)
                 .on_scroll(|vp| {
-                    let y = vp.absolute_offset().y.max(0.0).round() as u32;
+                    let y = quantize_scroll_y(vp.absolute_offset().y) as u32;
                     Message::UnicodePicker(UnicodePickerAction::ScrollY(y))
                 })
                 .into()

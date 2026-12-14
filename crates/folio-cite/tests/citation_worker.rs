@@ -657,3 +657,88 @@ fn citation_worker_set_on_published_fires_on_reformat_and_unchanged_items_and_st
     assert_eq!(doc_id_fast, 42);
     assert!(!labels_changed_fast);
 }
+
+#[test]
+fn citation_worker_suppresses_noop_prose_edit_and_notifies_on_duplicate_citation_and_block_shift() {
+    let hub = DocumentIndexHub::new();
+    let index = Arc::new(ArcSwap::from_pointee(CitationSearchIndex::build(vec![
+        sample_citation("smith2020", "Alice Smith", "Book One"),
+    ])));
+    let cache = Arc::new(SharedCitationCache::new());
+    let worker = Arc::new(CitationWorker::spawn(
+        Arc::clone(&cache),
+        Arc::clone(&index),
+        hub.writeback_sender(),
+        CitationDocConfig {
+            style: CitationStyle::Mla,
+            placement: BibliographyPlacement::Bibliography,
+        },
+        CitationWorkerHooks::default(),
+    ));
+    hub.register(Arc::clone(&worker) as Arc<dyn DocIndexSubscriber>);
+
+    let shared = SharedDocument::new(
+        55,
+        DocumentBuffer::from_markdown("Cited [@smith2020].\n\nPlain second block."),
+        Arc::clone(&hub),
+    );
+    hub.activate_document(55, shared.snapshot(), 0..2);
+    wait_idle(&worker);
+    for wb in hub.drain_writebacks(16) {
+        let _ = shared.apply_writeback(wb);
+    }
+    wait_idle(&worker);
+
+    let (pub_tx, pub_rx) = std::sync::mpsc::channel::<(u64, bool)>();
+    worker.set_on_published(Arc::new(move |doc_id, labels_changed| {
+        let _ = pub_tx.send((doc_id, labels_changed));
+    }));
+
+    // 1. Clean prose edit in block 1 leaves occurrences, formatted entries, and labels unchanged:
+    //    on_published must NOT fire.
+    shared.edit(EditOrigin::User, |doc| {
+        doc.insert_text(DocPos::new(1, 5), " calm");
+    });
+    wait_idle(&worker);
+    assert!(
+        pub_rx.try_recv().is_err(),
+        "clean prose edit with zero citation occurrence changes must not fire on_published"
+    );
+
+    // 2. Adding a second occurrence of [@smith2020] keeps inline_labels unchanged (labels_changed == false),
+    //    but changes occurrences count (1 -> 2), so on_published MUST fire.
+    shared.edit(EditOrigin::User, |doc| {
+        let len = doc.block_text_len(1);
+        doc.insert_text(DocPos::new(1, len), " Again [@smith2020].");
+    });
+    let (doc_id, labels_changed) = pub_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("adding a duplicate citation must fire on_published");
+    assert_eq!(doc_id, 55);
+    assert!(!labels_changed);
+    wait_idle(&worker);
+    assert_eq!(cache.doc_output(55).occurrences.len(), 2);
+
+    // 3. Inserting a new block above block 0 shifts the cited blocks' indices (0 -> 1, 1 -> 2),
+    //    so on_published MUST fire to refresh Jump targets even though inline_labels are unchanged.
+    for wb in hub.drain_writebacks(16) {
+        let _ = shared.apply_writeback(wb);
+    }
+    wait_idle(&worker);
+    while pub_rx.try_recv().is_ok() {}
+
+    shared.edit(EditOrigin::User, |doc| {
+        let _ = doc.insert_block(
+            0,
+            folio_core::BlockData::text("New lead block."),
+            DocPos::ZERO,
+        );
+    });
+    let (doc_id_shift, labels_changed_shift) = pub_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("shifting a cited block index must fire on_published");
+    assert_eq!(doc_id_shift, 55);
+    assert!(!labels_changed_shift);
+    wait_idle(&worker);
+    assert_eq!(cache.doc_output(55).occurrences[0].block_idx, 1);
+}

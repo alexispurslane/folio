@@ -164,6 +164,55 @@ fn spell_worker_incremental_clean_edit_updates_cache_without_spurious_on_publish
 }
 
 #[test]
+fn spell_worker_incremental_edit_on_block_with_existing_misspelling_fires_on_published() {
+    let dict = Arc::new(SpellDictionary::from_entries([
+        ("hello", 100),
+        ("world", 100),
+    ]));
+    let cache = Arc::new(SharedSpellCache::new());
+    let worker = Arc::new(SpellWorker::spawn(dict, Arc::clone(&cache)));
+
+    let hub = DocumentIndexHub::new();
+    hub.register(Arc::clone(&worker) as Arc<dyn DocIndexSubscriber>);
+
+    let shared = SharedDocument::new(
+        13,
+        DocumentBuffer::from_markdown("teh hello"),
+        Arc::clone(&hub),
+    );
+    hub.activate_document(13, shared.snapshot(), 0..1);
+    wait_idle(&worker);
+    assert_eq!(cache.doc_issues().len(), 1);
+    assert_eq!(cache.doc_issues()[0].raw_range, 0..3);
+    assert_eq!(cache.doc_issues()[0].word, "teh");
+
+    let (tx, rx) = std::sync::mpsc::channel::<(u64, u64)>();
+    worker.set_on_published(Arc::new(move |doc_id, rev| {
+        let _ = tx.send((doc_id, rev));
+    }));
+
+    // Editing the tail of a block that already has an earlier misspelling bumps block.generation
+    // without changing doc_issues; SpellWorker must still fire on_published so the UI redraws the
+    // restored squiggle under "teh".
+    shared.edit(EditOrigin::User, |doc| {
+        doc.insert_text(DocPos::new(0, 9), " world");
+    });
+    let (doc_id, _rev) = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("editing a block with an existing misspelling must fire on_published");
+    assert_eq!(doc_id, 13);
+    wait_idle(&worker);
+
+    let new_gen = shared.read(|d| d.block(0).generation);
+    let spans = cache
+        .block_spans(new_gen, worker.dict_epoch())
+        .expect("new block generation must be populated in spell cache");
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0].raw_range, 0..3);
+    assert_eq!(spans[0].word, "teh");
+}
+
+#[test]
 fn spell_worker_fix_all_emits_progress_and_ready_in_reverse_order_and_respects_cancel() {
     use folio_spell::{DocSpellIssue, FixAllRequest, SpellFixAllEvent};
 

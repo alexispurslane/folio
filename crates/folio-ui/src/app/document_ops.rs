@@ -169,6 +169,7 @@ impl FolioApp {
             if !still_open {
                 self.services.citation_worker.close_doc(doc_id);
                 self.services.search_worker.remove_doc_ignores(doc_id);
+                self.services.screenplay_pagination_worker.forget_doc(doc_id);
                 self.session_timer.remove_doc_baseline(DocId(doc_id));
                 self.media.metadata_secondary_expanded.remove(&DocId(doc_id));
             }

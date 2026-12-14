@@ -575,6 +575,7 @@ struct IncrementalSpellOutputs {
     patched_map: Option<DocumentMinimap>,
     next_ngrams: Option<DocNgramModel>,
     script: Option<LastScriptState>,
+    populated_dirty_spans: bool,
 }
 
 struct SpellWorkerLoop {
@@ -827,6 +828,7 @@ impl SpellWorkerLoop {
             return true;
         }
 
+        let populated_dirty_spans = !dirty_matched.is_empty();
         self.publish_incremental_outputs(
             req,
             IncrementalSpellOutputs {
@@ -834,6 +836,7 @@ impl SpellWorkerLoop {
                 patched_map,
                 next_ngrams,
                 script: None,
+                populated_dirty_spans,
             },
         );
         true
@@ -844,7 +847,7 @@ impl SpellWorkerLoop {
         req: IncrementalPatchReq<'_>,
         out: IncrementalSpellOutputs,
     ) {
-        let has_visible_change = out.patched_issues.is_some() || out.script.is_some();
+        let has_visible_change = out.patched_issues.is_some() || out.populated_dirty_spans;
         if let Some(issues) = out.patched_issues {
             self.cache.doc_issues.store(Arc::new(issues));
         }
@@ -920,6 +923,9 @@ impl SpellWorkerLoop {
         let next_canon = Arc::clone(&last_script.speaker_canon);
 
         let dirty_range = req.delta.start_block..req.delta.new_end().min(total);
+        let populated_dirty_spans = window_issues
+            .iter()
+            .any(|issue| dirty_range.contains(&issue.block));
         let (patched_map, next_ngrams) = self.update_incremental_aux(req, dirty_range);
         if self.is_superseded(req.seq) {
             return true;
@@ -938,6 +944,7 @@ impl SpellWorkerLoop {
                     speaker_canon: next_canon,
                     linted_blocks: next_linted,
                 }),
+                populated_dirty_spans,
             },
         );
         true

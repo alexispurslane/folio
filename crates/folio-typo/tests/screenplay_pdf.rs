@@ -2163,3 +2163,60 @@ fn screenplay_worker_suppresses_empty_prose_publishes_and_deduplicates_unchanged
         "subsequent prose edit after clearing must stay silent"
     );
 }
+
+#[test]
+fn screenplay_worker_forget_doc_evicts_last_published_state() {
+    use folio_core::{DocIndexSubscriber, DocumentIndexHub, SharedDocument};
+    use folio_typo::ScreenplayPaginationWorker;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let worker = Arc::new(ScreenplayPaginationWorker::spawn());
+    let hub = DocumentIndexHub::new();
+    hub.register(Arc::clone(&worker) as Arc<dyn DocIndexSubscriber>);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    worker.set_on_published(Arc::new(move |doc_id, ver, _paper, map| {
+        let _ = tx.send((doc_id, ver, map));
+    }));
+
+    let wait_settled = |w: &ScreenplayPaginationWorker| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while w.has_pending_work() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!w.has_pending_work(), "screenplay worker did not settle");
+    };
+
+    let mut buf = DocumentBuffer::from_markdown("");
+    let _ = buf.insert_block(
+        0,
+        BlockData::script(ScriptElementKind::Action, "Rain taps the glass."),
+        folio_core::DocPos::ZERO,
+    );
+    let shared = SharedDocument::new(77, buf, Arc::clone(&hub));
+    hub.activate_document(77, shared.snapshot(), 0..1);
+    let (doc_id, _ver, map1) = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("initial screenplay activation must publish");
+    assert_eq!(doc_id, 77);
+    assert_eq!(map1.runs.len(), 1);
+    wait_settled(&worker);
+
+    // Re-activating the exact same document without forgetting is deduplicated.
+    hub.activate_document(77, shared.snapshot(), 0..1);
+    wait_settled(&worker);
+    assert!(rx.try_recv().is_err());
+
+    // After forget_doc(77), last_published is evicted so re-submitting the same doc_id and map
+    // publishes again.
+    worker.forget_doc(77);
+    wait_settled(&worker);
+    hub.activate_document(77, shared.snapshot(), 0..1);
+    let (doc_id2, _ver2, map2) = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("re-submitting after forget_doc must publish again");
+    assert_eq!(doc_id2, 77);
+    assert_eq!(map2.runs.len(), 1);
+    wait_settled(&worker);
+}

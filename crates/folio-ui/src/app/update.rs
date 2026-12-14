@@ -88,6 +88,8 @@ impl FolioApp {
             | Message::WindowMinimize
             | Message::WindowToggleMaximize
             | Message::WindowMaximizedQueried(_, _)
+            | Message::WindowOpened(_)
+            | Message::WindowScaleFactorObserved(_)
             | Message::WindowSystemMenu
             | Message::WindowClose => self.update_window(message),
 
@@ -571,6 +573,13 @@ impl FolioApp {
         }
     }
 
+    pub(super) fn query_initial_window_scale_task() -> Task<Message> {
+        window::oldest().then(|id| {
+            id.map(|w| window::scale_factor(w).map(Message::WindowScaleFactorObserved))
+                .unwrap_or_else(Task::none)
+        })
+    }
+
     fn update_window(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::TitlebarDrag => {
@@ -604,6 +613,17 @@ impl FolioApp {
                 let target = !is_max;
                 self.chrome.window_maximized = target;
                 window::maximize(id, target)
+            }
+            Message::WindowOpened(id) => {
+                window::scale_factor(id).map(Message::WindowScaleFactorObserved)
+            }
+            Message::WindowScaleFactorObserved(scale) => {
+                if scale.is_finite() && scale > 0.0 {
+                    self.services
+                        .observed_scale
+                        .store(scale.clamp(0.5, 4.0).to_bits(), Ordering::Relaxed);
+                }
+                Task::none()
             }
             Message::WindowSystemMenu => {
                 self.overlay.close_file_menu();

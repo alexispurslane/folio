@@ -26,10 +26,15 @@ struct PaginationRequest {
     paper: PaperSize,
 }
 
+enum PaginationCommand {
+    Compute(PaginationRequest),
+    ForgetDoc { seq: u64, doc_id: u64 },
+}
+
 /// Independent background worker subscribing to `DocumentIndexHub` to compute export-accurate
 /// screenplay PDF page-break maps off the UI thread.
 pub struct ScreenplayPaginationWorker {
-    tx: Sender<PaginationRequest>,
+    tx: Sender<PaginationCommand>,
     submitted_seq: Arc<AtomicU64>,
     completed_seq: Arc<AtomicU64>,
     paper: Arc<AtomicU8>,
@@ -40,7 +45,7 @@ pub struct ScreenplayPaginationWorker {
 impl ScreenplayPaginationWorker {
     /// Spawns the background screenplay pagination worker thread.
     pub fn spawn() -> Self {
-        let (tx, rx) = unbounded::<PaginationRequest>();
+        let (tx, rx) = unbounded::<PaginationCommand>();
         let submitted_seq = Arc::new(AtomicU64::new(0));
         let completed_seq = Arc::new(AtomicU64::new(0));
         let paper = Arc::new(AtomicU8::new(0));
@@ -96,6 +101,18 @@ impl ScreenplayPaginationWorker {
     pub fn has_pending_work(&self) -> bool {
         self.completed_seq.load(Ordering::Acquire) < self.submitted_seq.load(Ordering::Acquire)
     }
+
+    /// Releases retained pagination state (`pending_by_doc` and `last_published`) for a closed document.
+    pub fn forget_doc(&self, doc_id: u64) {
+        let seq = self.submitted_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        if self
+            .tx
+            .send(PaginationCommand::ForgetDoc { seq, doc_id })
+            .is_err()
+        {
+            self.completed_seq.store(seq, Ordering::Release);
+        }
+    }
 }
 
 impl DocIndexSubscriber for ScreenplayPaginationWorker {
@@ -110,14 +127,33 @@ impl DocIndexSubscriber for ScreenplayPaginationWorker {
             snapshot: event.snapshot.clone(),
             paper: self.paper_size(),
         };
-        if self.tx.send(req).is_err() {
+        if self.tx.send(PaginationCommand::Compute(req)).is_err() {
             self.completed_seq.store(seq, Ordering::Release);
         }
     }
 }
 
+fn apply_pagination_cmd(
+    cmd: PaginationCommand,
+    pending_by_doc: &mut HashMap<u64, PaginationRequest>,
+    last_published: &mut HashMap<u64, Arc<ScreenplayPageBreakMap>>,
+    max_seen_seq: &mut u64,
+) {
+    match cmd {
+        PaginationCommand::Compute(req) => {
+            *max_seen_seq = (*max_seen_seq).max(req.seq);
+            pending_by_doc.insert(req.doc_id, req);
+        }
+        PaginationCommand::ForgetDoc { seq, doc_id } => {
+            *max_seen_seq = (*max_seen_seq).max(seq);
+            pending_by_doc.remove(&doc_id);
+            last_published.remove(&doc_id);
+        }
+    }
+}
+
 fn run_pagination_loop(
-    rx: Receiver<PaginationRequest>,
+    rx: Receiver<PaginationCommand>,
     submitted_seq: Arc<AtomicU64>,
     completed_seq: Arc<AtomicU64>,
     on_published: Arc<RwLock<Option<PaginationPublishedCallback>>>,
@@ -131,13 +167,21 @@ fn run_pagination_loop(
             let Ok(first) = rx.recv() else {
                 break;
             };
-            max_seen_seq = max_seen_seq.max(first.seq);
-            pending_by_doc.insert(first.doc_id, first);
+            apply_pagination_cmd(
+                first,
+                &mut pending_by_doc,
+                &mut last_published,
+                &mut max_seen_seq,
+            );
         }
 
         while let Ok(more) = rx.try_recv() {
-            max_seen_seq = max_seen_seq.max(more.seq);
-            pending_by_doc.insert(more.doc_id, more);
+            apply_pagination_cmd(
+                more,
+                &mut pending_by_doc,
+                &mut last_published,
+                &mut max_seen_seq,
+            );
         }
 
         let Some(next_doc_id) = pending_by_doc
@@ -145,6 +189,9 @@ fn run_pagination_loop(
             .max_by_key(|r| r.seq)
             .map(|r| r.doc_id)
         else {
+            if rx.is_empty() {
+                completed_seq.store(max_seen_seq, Ordering::Release);
+            }
             continue;
         };
         let Some(req) = pending_by_doc.remove(&next_doc_id) else {

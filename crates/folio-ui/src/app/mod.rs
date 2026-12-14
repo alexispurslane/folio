@@ -473,6 +473,8 @@ pub enum Message {
     WindowMinimize,
     WindowToggleMaximize,
     WindowMaximizedQueried(window::Id, bool),
+    WindowOpened(window::Id),
+    WindowScaleFactorObserved(f32),
     WindowSystemMenu,
     WindowClose,
 
@@ -867,12 +869,10 @@ fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServic
 
     let citation_tx = init.worker_events_tx.clone();
     citation_worker.set_on_published(Arc::new(move |doc_id, labels_changed| {
-        if labels_changed {
-            let _ = citation_tx.send(WorkerEvent::CitationsUpdated {
-                doc_id,
-                labels_changed,
-            });
-        }
+        let _ = citation_tx.send(WorkerEvent::CitationsUpdated {
+            doc_id,
+            labels_changed,
+        });
     }));
 
     init.index_hub
@@ -1138,7 +1138,7 @@ impl FolioApp {
         if let Some(p) = first_recent_path {
             self.record_recent_file(p);
         }
-        let mut boot_tasks = Vec::new();
+        let mut boot_tasks = vec![Self::query_initial_window_scale_task()];
         let root_pane = self.workspace.focused_pane;
         for extra in cli_paths.into_iter().skip(1) {
             boot_tasks.push(self.open_path_in_pane(root_pane, extra));
@@ -1384,9 +1384,13 @@ impl FolioApp {
             subs.push(time::every(Duration::from_secs(600)).map(|_| Message::TriggerCloudSync));
         }
 
-        // Accept OS file drops onto the window to open or import documents directly.
-        subs.push(event::listen_with(|ev, _status, _id| match ev {
+        // Accept OS file drops and observe window open / DPI scale-factor changes for GPU and CPU.
+        subs.push(event::listen_with(|ev, _status, id| match ev {
             Event::Window(window::Event::FileDropped(path)) => Some(Message::FileDropped(path)),
+            Event::Window(window::Event::Opened { .. }) => Some(Message::WindowOpened(id)),
+            Event::Window(window::Event::Rescaled(scale)) => {
+                Some(Message::WindowScaleFactorObserved(scale))
+            }
             _ => None,
         }));
 
