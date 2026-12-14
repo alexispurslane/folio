@@ -879,7 +879,7 @@ impl FolioApp {
                     trig.block_idx = pos.block;
                     trigger_out = Some(super::AutocompleteTrigger::from_citation(trig));
                 }
-                caret_rect = tab.last_caret_rect;
+                caret_rect = tab.current_caret_rect();
             });
         }
         self.mark_document_dirty(doc_id);
@@ -1450,7 +1450,7 @@ fn apply_paste_to_tab(
         }
         if pasted {
             trigger_out = super::detect_active_autocomplete_trigger(doc, tab.session.cursor);
-            caret_rect = tab.last_caret_rect;
+            caret_rect = tab.current_caret_rect();
         }
     });
     (pasted, trigger_out, caret_rect)

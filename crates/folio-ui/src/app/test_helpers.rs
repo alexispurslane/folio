@@ -334,6 +334,11 @@ impl FolioApp {
         count
     }
 
+    /// Non-blocking drain returning queued coalesced `WorkerEvent`s without dispatching them.
+    pub fn take_queued_worker_events_sync(&self) -> Vec<super::WorkerEvent> {
+        self.worker_events_stream.try_drain_coalesced()
+    }
+
     /// Returns `true` if a decoded favicon handle is cached for `domain`.
     pub fn has_favicon_handle(&self, domain: &str) -> bool {
         self.citations_ui.favicon_handles.contains_key(domain)
@@ -604,7 +609,7 @@ impl FolioApp {
                     now_prefix,
                     trigger_evaluated,
                     trigger,
-                    tab.last_caret_rect,
+                    tab.current_caret_rect(),
                 )
             })
         };

@@ -836,10 +836,12 @@ fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServic
 
     let citation_tx = init.worker_events_tx.clone();
     citation_worker.set_on_published(Arc::new(move |doc_id, labels_changed| {
-        let _ = citation_tx.send(WorkerEvent::CitationsUpdated {
-            doc_id,
-            labels_changed,
-        });
+        if labels_changed {
+            let _ = citation_tx.send(WorkerEvent::CitationsUpdated {
+                doc_id,
+                labels_changed,
+            });
+        }
     }));
 
     init.index_hub

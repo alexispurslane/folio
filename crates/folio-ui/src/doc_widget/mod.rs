@@ -230,6 +230,7 @@ pub struct LiveTabModel {
     pub last_pointer_window_y: f32,
     pub ime_preedit: Option<String>,
     pub last_caret_rect: Rect,
+    pub shared_caret_rect: Arc<Mutex<Rect>>,
     pub last_selection_rect: Option<Rect>,
     pub visible_blocks: Arc<[VisibleBlockRect]>,
     pub visible_images: Arc<[VisibleImageRect]>,
@@ -258,6 +259,12 @@ pub struct LiveTabModel {
 
 impl LiveTabModel {
     pub fn new(doc_id: u64, doc: SharedDocument, mode: KeymapMode) -> Self {
+        let initial_caret = Rect {
+            x: 48.0,
+            y: DOCUMENT_TOP_PADDING_PX,
+            width: 2.0,
+            height: 28.0,
+        };
         Self {
             doc_id,
             doc,
@@ -270,12 +277,8 @@ impl LiveTabModel {
             canvas_origin_y: 0.0,
             last_pointer_window_y: 0.0,
             ime_preedit: None,
-            last_caret_rect: Rect {
-                x: 48.0,
-                y: DOCUMENT_TOP_PADDING_PX,
-                width: 2.0,
-                height: 28.0,
-            },
+            last_caret_rect: initial_caret,
+            shared_caret_rect: Arc::new(Mutex::new(initial_caret)),
             last_selection_rect: None,
             visible_blocks: Arc::from([]),
             visible_images: Arc::from([]),
@@ -305,6 +308,13 @@ impl LiveTabModel {
 
     pub fn is_drag_selecting(&self) -> bool {
         self.drag_selection.is_some()
+    }
+
+    pub fn current_caret_rect(&self) -> Rect {
+        *self
+            .shared_caret_rect
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     /// Returns the half-open block index range currently visible in the viewport, or a window
@@ -899,11 +909,16 @@ impl<Message, Theme> Widget<Message, Theme, iced::Renderer> for DocumentWidget<M
             .then_some(prepared.target_scroll_y);
         let drawn_scroll_y = typewriter_target_scroll_y.unwrap_or(self.view.viewport.scroll_y);
 
+        *self
+            .view
+            .shared_caret_rect
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = prepared.caret_viewport_rect;
+
         let geometry_changed = (self.view.viewport.width - viewport_width).abs() > 0.01
             || (self.view.viewport.height - viewport_height).abs() > 0.01
             || (self.view.viewport.origin_x - bounds.x).abs() > 0.01
             || (self.view.viewport.origin_y - bounds.y).abs() > 0.01
-            || self.view.last_caret_rect != prepared.caret_viewport_rect
             || self.view.last_selection_rect != prepared.selection_viewport_rect
             || self.view.visible_blocks.as_ref() != prepared.block_rects.as_slice()
             || self.view.media.images.as_ref() != prepared.image_rects.as_slice()
@@ -916,8 +931,16 @@ impl<Message, Theme> Widget<Message, Theme, iced::Renderer> for DocumentWidget<M
             || typewriter_target_scroll_y.is_some();
 
         if !prepared.measured_heights.is_empty() {
+            let height_changed = prepared.measured_heights.iter().any(|entry| {
+                entry.block_idx < snap.block_count()
+                    && (snap.block(entry.block_idx).height() - entry.height_px).abs() >= 0.01
+            });
             let wb = TreeWriteback::heights(doc_id, &snap, None, prepared.measured_heights);
-            let _ = self.services.index_hub.writeback_sender().send(wb);
+            if height_changed {
+                let _ = self.services.index_hub.writeback_sender().send(wb);
+            } else {
+                let _ = self.view.doc.apply_writeback(wb);
+            }
         }
         if geometry_changed {
             self.services

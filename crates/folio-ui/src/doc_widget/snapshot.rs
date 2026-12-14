@@ -11,7 +11,7 @@ use folio_spell::ActiveWordGhost;
 use folio_typo::Rect;
 use iced::keyboard;
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Cached hover targets captured from `LiveTabModel` for read-only pointer hit-testing.
 #[derive(Clone)]
@@ -59,7 +59,7 @@ pub struct DocumentViewSnapshot {
     pub hover: HoverViewSnapshot,
     pub media: VisibleMediaSnapshot,
     pub ime_preedit: Option<String>,
-    pub last_caret_rect: Rect,
+    pub shared_caret_rect: Arc<Mutex<Rect>>,
     pub last_selection_rect: Option<Rect>,
     pub visible_blocks: Arc<[VisibleBlockRect]>,
     pub visible_citations: Arc<[VisibleCitationRect]>,
@@ -111,6 +111,16 @@ pub enum DocumentWidgetEvent {
 /// `DocumentWidgetEvent`s from `DocumentWidget::layout()` and `DocumentWidget::draw()`.
 pub type WidgetEventCallback = Arc<dyn Fn(DocumentWidgetEvent) + Send + Sync>;
 
+impl DocumentViewSnapshot {
+    /// Returns the most recently drawn viewport-local caret rectangle.
+    pub fn current_caret_rect(&self) -> Rect {
+        *self
+            .shared_caret_rect
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 impl LiveTabModel {
     /// Captures a lightweight immutable `DocumentViewSnapshot` for `DocumentWidget` in O(1)
     /// for all cached visible-geometry slices.
@@ -142,7 +152,7 @@ impl LiveTabModel {
                 metadata: self.visible_metadata,
             },
             ime_preedit: self.ime_preedit.clone(),
-            last_caret_rect: self.last_caret_rect,
+            shared_caret_rect: Arc::clone(&self.shared_caret_rect),
             last_selection_rect: self.last_selection_rect,
             visible_blocks: Arc::clone(&self.visible_blocks),
             visible_citations: Arc::clone(&self.visible_citations),
@@ -168,6 +178,10 @@ impl LiveTabModel {
         self.canvas_origin_x = geom.canvas_origin_x;
         self.canvas_origin_y = geom.canvas_origin_y;
         self.last_caret_rect = geom.last_caret_rect;
+        *self
+            .shared_caret_rect
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = geom.last_caret_rect;
         if self.last_selection_rect != geom.last_selection_rect {
             self.last_selection_rect = geom.last_selection_rect;
             self.images_layout_epoch = self.images_layout_epoch.wrapping_add(1);

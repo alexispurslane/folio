@@ -123,6 +123,7 @@ fn run_pagination_loop(
     on_published: Arc<RwLock<Option<PaginationPublishedCallback>>>,
 ) {
     let mut pending_by_doc: HashMap<u64, PaginationRequest> = HashMap::new();
+    let mut last_published: HashMap<u64, Arc<ScreenplayPageBreakMap>> = HashMap::new();
     let mut max_seen_seq = 0u64;
 
     loop {
@@ -158,9 +159,22 @@ fn run_pagination_loop(
         if let Some(map) =
             compute_screenplay_page_breaks_cancellable(&req.snapshot, &opts, &cancel)
         {
-            let cb = on_published.read().ok().and_then(|g| g.clone());
-            if let Some(cb) = cb {
-                cb(req.doc_id, req.snapshot.version, req.paper, Arc::new(map));
+            let is_empty = map.runs.is_empty() && map.anchors.is_empty();
+            let should_publish = match last_published.get(&req.doc_id) {
+                None => !is_empty,
+                Some(prev) => prev.as_ref() != &map,
+            };
+            if should_publish {
+                let arc_map = Arc::new(map);
+                if is_empty {
+                    last_published.remove(&req.doc_id);
+                } else {
+                    last_published.insert(req.doc_id, Arc::clone(&arc_map));
+                }
+                let cb = on_published.read().ok().and_then(|g| g.clone());
+                if let Some(cb) = cb {
+                    cb(req.doc_id, req.snapshot.version, req.paper, arc_map);
+                }
             }
             if pending_by_doc.is_empty() && rx.is_empty() {
                 completed_seq.store(max_seen_seq, Ordering::Release);

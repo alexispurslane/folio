@@ -135,7 +135,7 @@ impl<Message> DocumentWidget<Message> {
         if !self.is_effectively_focused(state) {
             return;
         }
-        let r = self.view.last_caret_rect;
+        let r = self.view.current_caret_rect();
         shell.request_input_method(&input_method::InputMethod::Enabled {
             cursor: Rectangle {
                 x: bounds.x + r.x,

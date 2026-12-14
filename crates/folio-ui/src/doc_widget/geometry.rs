@@ -590,12 +590,12 @@ mod tests {
                 metadata: None,
             },
             ime_preedit: None,
-            last_caret_rect: folio_typo::Rect {
+            shared_caret_rect: Arc::new(std::sync::Mutex::new(folio_typo::Rect {
                 x: 0.0,
                 y: 0.0,
                 width: 2.0,
                 height: 18.0,
-            },
+            })),
             last_selection_rect: None,
             visible_blocks: Arc::from(blocks),
             visible_citations: Arc::from([]),

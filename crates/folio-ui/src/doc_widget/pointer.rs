@@ -367,7 +367,7 @@ pub(crate) fn apply_ime_event(
                 Some(ImeCommitOutcome {
                     trigger,
                     mutation: DocumentMutationInfo::from_edit(tab, doc),
-                    caret_rect: tab.last_caret_rect,
+                    caret_rect: tab.current_caret_rect(),
                 })
             })
         }

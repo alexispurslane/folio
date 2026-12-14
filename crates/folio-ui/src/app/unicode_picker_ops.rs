@@ -126,8 +126,9 @@ impl FolioApp {
                 height: 22.0,
             },
             |t| {
-                let local = if t.last_caret_rect.height > 0.0 {
-                    t.last_caret_rect
+                let live_caret = t.current_caret_rect();
+                let local = if live_caret.height > 0.0 {
+                    live_caret
                 } else {
                     Rect {
                         x: 140.0,

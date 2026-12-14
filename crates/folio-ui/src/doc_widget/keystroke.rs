@@ -292,7 +292,7 @@ pub(crate) fn execute_key_stroke(
             had_isearch,
             isearch_q: tab.session.isearch.as_ref().map(|s| s.query.clone()),
             trigger_update,
-            caret_rect: tab.last_caret_rect,
+            caret_rect: tab.current_caret_rect(),
             selection_changed: tab.session.selection() != prev_selection,
             clipboard_write: env.clipboard_write.take(),
         })
