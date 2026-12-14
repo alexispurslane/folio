@@ -818,3 +818,53 @@ fn regression_convert_blocks_type_skips_singleton_metadata_without_spurious_edit
     assert!(matches!(doc.block(2).data, BlockData::Heading { level: 2, .. }));
     doc.check_invariants();
 }
+
+#[test]
+fn regression_editing_latex_block_into_bare_fence_via_delete_or_batch_replace_preserves_invariants() {
+    // 1. Single-block deletion turning "$a$" into bare "$$" line via replace_range.
+    let mut doc = DocumentBuffer::from_blocks(vec![
+        BlockData::latex("x\n$a$\ny"),
+        BlockData::text("Following prose must stay separate."),
+    ]);
+    doc.check_invariants();
+    doc.replace_range(DocPos::new(0, 3)..DocPos::new(0, 4), "", DocPos::new(0, 4));
+    doc.check_invariants();
+    let md = doc.to_markdown();
+    let reloaded = DocumentBuffer::from_markdown(&md);
+    reloaded.check_invariants();
+    assert_eq!(reloaded.block_count(), 2);
+    assert_eq!(
+        reloaded.block(1).data,
+        BlockData::text("Following prose must stay separate.")
+    );
+    assert!(doc.undo().is_some());
+    doc.check_invariants();
+    assert_eq!(doc.block(0).data, BlockData::latex("x\n$a$\ny"));
+    assert!(doc.redo().is_some());
+    doc.check_invariants();
+
+    // 2. Batch Find & Replace turning multiple "$a$" / "$b$" lines into bare "$$" lines.
+    let mut batch_doc = DocumentBuffer::from_blocks(vec![
+        BlockData::latex("x\n$a$\n$b$\ny"),
+        BlockData::text("Trailing paragraph."),
+    ]);
+    batch_doc.check_invariants();
+    batch_doc.apply_text_replacements(
+        &[(0, 7..8, String::new()), (0, 3..4, String::new())],
+        DocPos::ZERO,
+    );
+    batch_doc.check_invariants();
+    let batch_md = batch_doc.to_markdown();
+    let batch_reloaded = DocumentBuffer::from_markdown(&batch_md);
+    batch_reloaded.check_invariants();
+    assert_eq!(batch_reloaded.block_count(), 2);
+    assert_eq!(
+        batch_reloaded.block(1).data,
+        BlockData::text("Trailing paragraph.")
+    );
+    assert!(batch_doc.undo().is_some());
+    batch_doc.check_invariants();
+    assert_eq!(batch_doc.block(0).data, BlockData::latex("x\n$a$\n$b$\ny"));
+    assert!(batch_doc.redo().is_some());
+    batch_doc.check_invariants();
+}

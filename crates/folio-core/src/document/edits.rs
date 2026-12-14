@@ -216,20 +216,21 @@ impl DocumentBuffer {
         replacement: &str,
         cursor_before: DocPos,
     ) -> EditOutcome {
-        if replacement.contains('$')
-            && let BlockData::Latex { tex } = &self.block(start.block).data
-        {
-            let mut candidate = tex.as_cow().into_owned();
-            candidate.replace_range(start.offset..end_offset, replacement);
-            if super::md_escape::latex_has_bare_fence_line(&candidate) {
-                let clean = super::md_escape::canonicalize_latex_tex(&candidate);
-                let next_off = (start.offset + replacement.len()).min(clean.len());
-                return self.replace_block_data_with_undo(
-                    start.block,
-                    BlockData::latex(clean.as_ref()),
-                    cursor_before,
-                    DocPos::new(start.block, next_off),
-                );
+        if let BlockData::Latex { tex } = &self.block(start.block).data {
+            let cow = tex.as_cow();
+            if replacement.contains('$') || cow.contains('$') {
+                let mut candidate = cow.into_owned();
+                candidate.replace_range(start.offset..end_offset, replacement);
+                if super::md_escape::latex_has_bare_fence_line(&candidate) {
+                    let clean = super::md_escape::canonicalize_latex_tex(&candidate);
+                    let next_off = (start.offset + replacement.len()).min(clean.len());
+                    return self.replace_block_data_with_undo(
+                        start.block,
+                        BlockData::latex(clean.as_ref()),
+                        cursor_before,
+                        DocPos::new(start.block, next_off),
+                    );
+                }
             }
         }
         let removed = self.apply_edit_text(start.block, start.offset..end_offset, replacement);

@@ -242,6 +242,8 @@ impl DocumentBuffer {
 
         if !replacements.is_empty() {
             let mut undo_edits = Vec::with_capacity(replacements.len());
+            let mut latex_before: std::collections::BTreeMap<usize, BlockData> =
+                std::collections::BTreeMap::new();
             for (block_idx, range, replacement) in replacements {
                 let b = *block_idx;
                 if b >= self.block_count() {
@@ -250,6 +252,11 @@ impl DocumentBuffer {
                 let len = self.block_text_len(b);
                 if range.start > range.end || range.end > len {
                     continue;
+                }
+                if matches!(self.block(b).data, BlockData::Latex { .. }) {
+                    latex_before
+                        .entry(b)
+                        .or_insert_with(|| self.block(b).data.clone());
                 }
                 let clean = if self.block(b).data.allows_internal_newlines() {
                     super::md_escape::normalize_crlf_to_lf(replacement)
@@ -267,9 +274,12 @@ impl DocumentBuffer {
                     inserted: clean.into_owned(),
                 });
             }
+            let latex_ops =
+                self.canonicalize_batch_latex_blocks(latex_before, &mut undo_edits, &mut cursor_after);
             if !undo_edits.is_empty() {
                 compound_ops.push(BlockUndoOp::EditTextBatch(undo_edits));
             }
+            compound_ops.extend(latex_ops);
         }
 
         if meta_changed && let Some(meta) = next_meta {
@@ -329,6 +339,40 @@ impl DocumentBuffer {
             dirty_blocks,
             new_cursor: clamped_after,
         }
+    }
+
+    /// Re-canonicalizes any `BlockData::Latex` block whose batch edits created a bare `$$` line,
+    /// replacing its per-slice text undo records with a single `ReplaceBlockData` snapshot so undo
+    /// and redo both preserve `DocumentBuffer::check_invariants()`.
+    fn canonicalize_batch_latex_blocks(
+        &mut self,
+        latex_before: std::collections::BTreeMap<usize, BlockData>,
+        undo_edits: &mut Vec<TextEditUndo>,
+        cursor_after: &mut DocPos,
+    ) -> Vec<BlockUndoOp> {
+        let mut ops = Vec::new();
+        for (block_idx, old_data) in latex_before {
+            let needs_clean = if let BlockData::Latex { tex } = &self.block(block_idx).data {
+                let cow = tex.as_cow();
+                super::md_escape::latex_has_bare_fence_line(&cow)
+                    .then(|| super::md_escape::canonicalize_latex_tex(&cow).into_owned())
+            } else {
+                None
+            };
+            if let Some(clean_tex) = needs_clean {
+                let _ = self.apply_replace_block_data(block_idx, BlockData::latex(clean_tex));
+                undo_edits.retain(|edit| edit.block_idx != block_idx);
+                if cursor_after.block == block_idx {
+                    let max_off = self.block_text_len(block_idx);
+                    cursor_after.offset = cursor_after.offset.min(max_off);
+                }
+                ops.push(BlockUndoOp::ReplaceBlockData {
+                    block_idx,
+                    old_data,
+                });
+            }
+        }
+        ops
     }
 
     /// Inserts genuinely new unannotated blocks at `start` (`remove_count == 0`).

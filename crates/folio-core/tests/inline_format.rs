@@ -238,3 +238,64 @@ fn inline_format_handles_verbatim_markers_empty_delimiters_and_invalid_ranges() 
     let _ = multi.apply_inline_link(DocPos::new(0, 0)..DocPos::new(0, 5), "   ", DocPos::new(0, 5));
     assert_eq!(multi.version(), v0);
 }
+
+#[test]
+fn regression_selecting_single_or_double_asterisk_never_panics_on_inline_format_or_link() {
+    for (text, start, end) in [
+        ("a * b", 2, 3),
+        ("*", 0, 1),
+        ("**", 0, 2),
+        ("***", 0, 3),
+        ("****", 0, 4),
+    ] {
+        for kind in [
+            InlineFormatKind::Bold,
+            InlineFormatKind::Italic,
+            InlineFormatKind::Underline,
+            InlineFormatKind::Strikethrough,
+        ] {
+            let mut doc = DocumentBuffer::from_blocks(vec![BlockData::text(text)]);
+            let sel = DocPos::new(0, start)..DocPos::new(0, end);
+            let active = doc.active_inline_formats(sel.clone());
+            assert!(
+                !active.is_italic(),
+                "delimiter-only {text:?}[{start}..{end}] must not report italic active"
+            );
+            let (_, next_sel) = doc.toggle_inline_format(sel.clone(), kind, sel.end);
+            assert!(next_sel.start <= next_sel.end);
+            doc.check_invariants();
+        }
+        let mut doc = DocumentBuffer::from_blocks(vec![BlockData::text(text)]);
+        let sel = DocPos::new(0, start)..DocPos::new(0, end);
+        let (_, next_sel) = doc.apply_inline_link(sel.clone(), "https://example.com", sel.end);
+        assert!(next_sel.start <= next_sel.end);
+        doc.check_invariants();
+    }
+}
+
+proptest::proptest! {
+    #[test]
+    fn pbt_inline_format_and_link_never_panic_on_arbitrary_markdown_slices(
+        text in "[*~\\[\\]()<>/uUa-c ]{1,24}",
+        raw_a in 0usize..25,
+        raw_b in 0usize..25,
+        kind_idx in 0usize..5,
+    ) {
+        let len = text.len();
+        let a = raw_a.min(len);
+        let b = raw_b.min(len);
+        let (start, end) = if a <= b { (a, b) } else { (b, a) };
+        let mut doc = DocumentBuffer::from_blocks(vec![BlockData::text(&text)]);
+        let sel = DocPos::new(0, start)..DocPos::new(0, end);
+        let _ = doc.active_inline_formats(sel.clone());
+        let (_, next_sel) = match kind_idx {
+            0 => doc.toggle_inline_format(sel.clone(), InlineFormatKind::Bold, sel.end),
+            1 => doc.toggle_inline_format(sel.clone(), InlineFormatKind::Italic, sel.end),
+            2 => doc.toggle_inline_format(sel.clone(), InlineFormatKind::Underline, sel.end),
+            3 => doc.toggle_inline_format(sel.clone(), InlineFormatKind::Strikethrough, sel.end),
+            _ => doc.apply_inline_link(sel.clone(), "https://example.com", sel.end),
+        };
+        proptest::prop_assert!(next_sel.start <= next_sel.end);
+        doc.check_invariants();
+    }
+}

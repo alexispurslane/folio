@@ -829,3 +829,61 @@ fn block_comment_normalizes_crlf_and_cr_to_lf_and_round_trips_markdown() {
     reloaded.check_invariants();
     assert_eq!(reloaded.block_annotations_at(0), &ann);
 }
+
+#[test]
+fn regression_comment_author_repeated_at_and_whitespace_never_panics_invariants() {
+    assert_eq!(normalize_comment_author("@ @alice"), Some("alice".into()));
+    assert_eq!(normalize_comment_author("@ @ @alice"), Some("alice".into()));
+    assert_eq!(normalize_comment_author("@@ @\t\n bob "), Some("bob".into()));
+    assert_eq!(normalize_comment_author(" @  @@ "), None);
+
+    let mut doc = DocumentBuffer::from_markdown("Target paragraph.");
+    doc.push_block_comment(
+        0,
+        BlockComment::with_author(BlockFlags::CRITIQUE, Some("@ @ @alice"), "note"),
+        DocPos::ZERO,
+    );
+    doc.check_invariants();
+    assert_eq!(
+        doc.block_annotations_at(0).comments()[0].author.as_deref(),
+        Some("alice")
+    );
+
+    doc.replace_block_comment(
+        0,
+        0,
+        BlockComment::with_author(BlockFlags::CRITIQUE, Some("@ @alice"), "updated"),
+        DocPos::ZERO,
+    );
+    doc.check_invariants();
+    assert_eq!(
+        doc.block_annotations_at(0).comments()[0].author.as_deref(),
+        Some("alice")
+    );
+
+    // Reloading untrusted Markdown with repeated `@` sigils and mutating annotations must not panic.
+    let mut loaded =
+        DocumentBuffer::from_markdown("<!-- folio:comment critique @@ @alice: fix -->\nTarget");
+    loaded.check_invariants();
+    loaded.add_block_comment(0, BlockFlags::TODO, "follow-up", DocPos::ZERO);
+    loaded.check_invariants();
+}
+
+proptest::proptest! {
+    #[test]
+    fn pbt_normalize_comment_author_is_idempotent_and_satisfies_invariants(
+        raw in "[@ \t\r\nab]{0,24}"
+    ) {
+        let first = normalize_comment_author(&raw);
+        if let Some(ref author) = first {
+            proptest::prop_assert!(!author.is_empty());
+            proptest::prop_assert_eq!(author.trim(), author.as_str());
+            proptest::prop_assert!(!author.contains('\n'));
+            proptest::prop_assert!(!author.starts_with('@'));
+            proptest::prop_assert_eq!(normalize_comment_author(author), first.clone());
+        }
+        let mut ann = BlockAnnotations::default();
+        ann.push_comment(BlockComment::with_author(BlockFlags::CRITIQUE, Some(&raw), "x"));
+        ann.check_invariants();
+    }
+}

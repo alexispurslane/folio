@@ -262,7 +262,9 @@ impl fmt::Display for BlockFlags {
 /// when empty.
 pub fn normalize_comment_author(raw: &str) -> Option<String> {
     let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    let trimmed = collapsed.trim_start_matches('@').trim();
+    let trimmed = collapsed
+        .trim_start_matches(|c: char| c == '@' || c.is_whitespace())
+        .trim_end();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 

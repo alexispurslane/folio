@@ -134,7 +134,7 @@ fn try_peel_inward(text: &str, range: Range<usize>) -> Option<(WrapperLayer, Ran
             (range.start + 2)..(range.end - 2),
         ));
     }
-    if stars == 1 {
+    if stars == 1 && len > 2 {
         return Some((
             WrapperLayer::Format {
                 kind: InlineFormatKind::Italic,
@@ -243,6 +243,10 @@ fn peel_selection(text: &str, raw_range: Range<usize>) -> PeeledSelection {
     let mut inner = raw_range.clone();
     let mut layers = Vec::new();
     while let Some((layer, next_inner)) = try_peel_inward(text, inner.clone()) {
+        debug_assert!(
+            next_inner.start <= next_inner.end,
+            "try_peel_inward returned inverted range {next_inner:?}"
+        );
         layers.push(layer);
         inner = next_inner;
     }
