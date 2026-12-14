@@ -2,6 +2,9 @@
 //! and `standard.site` publishing state, persistence, and actions.
 
 use super::citations_ops::spawn_firefox_watcher;
+use super::substack_ops::{
+    PreparedSubstackSubJob, resolve_substack_config_path, run_substack_publish_subjob,
+};
 use super::widgets::open_url_in_browser;
 use super::{ActiveOverlay, FolioApp, Message};
 use crate::workspace::DocId;
@@ -12,6 +15,11 @@ use folio_integrations::atproto::{
     publish_to_publications, scan_publications, slugify_ascii, start_atproto_oauth,
 };
 use folio_integrations::firefox_sync::FirefoxSyncCredentials;
+use folio_integrations::publish::CommonPublishDoc;
+use folio_integrations::substack::{
+    DiscoveredSubstackPublication, SubstackPublishOutcome, SubstackPublication,
+    analyze_substack_conversions, substack_target_id,
+};
 use iced::Task;
 use iced::widget::image;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -85,6 +93,19 @@ pub enum IntegrationsAction {
         result: Result<Vec<ScannedPublication>, String>,
     },
     DisconnectAtproto,
+    SetSubstackPublishingEnabled(bool),
+    OpenSubstackConnectForm,
+    CancelSubstackConnectForm,
+    SubstackUrlChanged(String),
+    SubstackNameChanged(String),
+    AddSubstackPublication,
+    RemoveSubstackPublication(String),
+    DisconnectSubstack,
+    StartSubstackBrowserDetect,
+    SubstackDetectFinished {
+        seq: u64,
+        result: Result<Vec<DiscoveredSubstackPublication>, String>,
+    },
     OpenPublishDialog,
     ClosePublishDialog,
     PublishTitleChanged(String),
@@ -103,6 +124,7 @@ pub enum IntegrationsAction {
         doc_id: DocId,
         updated_credentials: Option<Box<AtprotoCredentials>>,
         results: Vec<PublicationPublishResult>,
+        substack_results: Vec<SubstackPublishOutcome>,
     },
 }
 
@@ -128,6 +150,8 @@ pub(crate) struct PublishDialogState {
     pub(crate) status_message: Option<String>,
     pub(crate) is_error: bool,
     pub(crate) results: Vec<PublicationPublishResult>,
+    pub(crate) substack_notice: Option<String>,
+    pub(crate) substack_results: Vec<SubstackPublishOutcome>,
 }
 
 /// Read-only snapshot of the open `Publish` dialog for headless tests and model checking.
@@ -141,6 +165,8 @@ pub struct PublishDialogSnapshot {
     pub status_message: Option<String>,
     pub is_error: bool,
     pub results: Vec<PublicationPublishResult>,
+    pub substack_notice: Option<String>,
+    pub substack_results: Vec<SubstackPublishOutcome>,
 }
 
 /// Owned ATProto account session and ephemeral sign-in/scan/publish state on `FolioApp`.
@@ -222,8 +248,10 @@ fn build_publication_icon_handles(
 pub(super) struct BootIntegrationPaths {
     pub(super) firefox_sync_path: Option<PathBuf>,
     pub(super) atproto_account_path: Option<PathBuf>,
+    pub(super) substack_config_path: Option<PathBuf>,
     pub(super) load_firefox_sync: bool,
     pub(super) load_atproto: bool,
+    pub(super) load_substack: bool,
 }
 
 impl BootIntegrationPaths {
@@ -243,6 +271,10 @@ impl BootIntegrationPaths {
                 .load_atproto
                 .then_some(self.atproto_account_path.as_deref())
                 .flatten(),
+            load_substack_from_path: self
+                .load_substack
+                .then_some(self.substack_config_path.as_deref())
+                .flatten(),
         }
     }
 }
@@ -254,11 +286,15 @@ pub(super) fn resolve_boot_integration_paths(
     let isolated = is_isolated_settings_path(settings_path);
     let has_atproto_env =
         std::env::var_os("FOLIO_ATPROTO_ACCOUNT_PATH").is_some_and(|v| !v.is_empty());
+    let has_substack_env =
+        std::env::var_os("FOLIO_SUBSTACK_CONFIG_PATH").is_some_and(|v| !v.is_empty());
     BootIntegrationPaths {
         firefox_sync_path: resolve_firefox_sync_path(settings_path),
         atproto_account_path: resolve_atproto_account_path(settings_path),
+        substack_config_path: resolve_substack_config_path(settings_path),
         load_firefox_sync: load_sync_creds || isolated,
         load_atproto: load_sync_creds || isolated || has_atproto_env,
+        load_substack: load_sync_creds || isolated || has_substack_env,
     }
 }
 
@@ -320,17 +356,17 @@ pub fn resolve_atproto_client_config(
     cfg
 }
 
-/// Computes initial checked publication AT-URIs when opening the `Publish` modal:
-/// if `defaults` intersects `publications`, checks that exact intersection; otherwise checks all.
+/// Computes initial checked target IDs across any unified set of live publications:
+/// if `defaults` intersects `live_ids`, checks that exact intersection; otherwise checks all.
 #[must_use]
-pub fn resolve_initial_checked_publications(
-    publications: &[ScannedPublication],
+pub fn resolve_initial_checked_targets(
+    live_ids: impl IntoIterator<Item = String>,
     defaults: &[String],
 ) -> HashSet<String> {
-    let live: HashSet<String> = publications.iter().map(|p| p.at_uri.clone()).collect();
+    let live: HashSet<String> = live_ids.into_iter().collect();
     let intersection: HashSet<String> = defaults
         .iter()
-        .filter(|uri| live.contains(*uri))
+        .filter(|id| live.contains(*id))
         .cloned()
         .collect();
     if intersection.is_empty() {
@@ -338,6 +374,16 @@ pub fn resolve_initial_checked_publications(
     } else {
         intersection
     }
+}
+
+/// Computes initial checked publication AT-URIs when opening the `Publish` modal:
+/// if `defaults` intersects `publications`, checks that exact intersection; otherwise checks all.
+#[must_use]
+pub fn resolve_initial_checked_publications(
+    publications: &[ScannedPublication],
+    defaults: &[String],
+) -> HashSet<String> {
+    resolve_initial_checked_targets(publications.iter().map(|p| p.at_uri.clone()), defaults)
 }
 
 struct PreparedLegacySignIn {
@@ -355,12 +401,19 @@ struct PreparedScanJob {
     session: AtprotoAccountSession,
 }
 
-struct PreparedPublishJob {
-    seq: u64,
-    doc_id: DocId,
-    http: reqwest::Client,
-    session: AtprotoAccountSession,
-    request: PublishRequest,
+pub(super) struct PreparedAtprotoSubJob {
+    pub(super) http: reqwest::Client,
+    pub(super) session: AtprotoAccountSession,
+    pub(super) request: PublishRequest,
+}
+
+pub(super) struct PreparedPublishJob {
+    pub(super) seq: u64,
+    pub(super) doc_id: DocId,
+    pub(super) common: CommonPublishDoc,
+    pub(super) now_iso8601: String,
+    pub(super) atproto: Option<PreparedAtprotoSubJob>,
+    pub(super) substack: Option<PreparedSubstackSubJob>,
 }
 
 async fn run_atproto_oauth_job(
@@ -404,14 +457,40 @@ async fn run_atproto_scan_job(
     (updated_credentials, outcome)
 }
 
-async fn run_atproto_publish_job(
-    mut job: PreparedPublishJob,
-) -> (Option<Box<AtprotoCredentials>>, Vec<PublicationPublishResult>) {
-    let mut client = AtprotoClient::new(&job.http, &mut job.session);
-    let results = Box::pin(publish_to_publications(&mut client, &job.request)).await;
-    let dirty = client.take_credentials_dirty();
-    let updated_credentials = dirty.then(|| Box::new(job.session.credentials));
-    (updated_credentials, results)
+pub(super) async fn run_unified_publish_job<F>(
+    job: PreparedPublishJob,
+    open_handoff: F,
+) -> (
+    Option<Box<AtprotoCredentials>>,
+    Vec<PublicationPublishResult>,
+    Vec<SubstackPublishOutcome>,
+)
+where
+    F: FnMut(String) + Send + 'static,
+{
+    let substack_task = job.substack.map(|sub_job| {
+        let doc = job.common.clone();
+        let now = job.now_iso8601.clone();
+        tokio::task::spawn_blocking(move || {
+            run_substack_publish_subjob(&sub_job, &doc, &now, open_handoff)
+        })
+    });
+
+    let (updated_credentials, atproto_results) = if let Some(mut at_job) = job.atproto {
+        let mut client = AtprotoClient::new(&at_job.http, &mut at_job.session);
+        let results = Box::pin(publish_to_publications(&mut client, &at_job.request)).await;
+        let dirty = client.take_credentials_dirty();
+        let updated = dirty.then(|| Box::new(at_job.session.credentials));
+        (updated, results)
+    } else {
+        (None, Vec::new())
+    };
+
+    let substack_results = match substack_task {
+        Some(handle) => handle.await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    (updated_credentials, atproto_results, substack_results)
 }
 
 /// Executes an ATProto async future on a dedicated `spawn_blocking` current-thread runtime so
@@ -457,14 +536,15 @@ impl FolioApp {
     /// Single-owner predicate controlling titlebar `Publish`, Command Palette `Publish`, and modal.
     #[must_use]
     pub fn is_atproto_publish_available(&self) -> bool {
-        self.atproto_ui.session.is_some() && self.settings.integrations.atproto_publishing_enabled
+        self.atproto_ui.session.is_some()
+            && self.settings.integrations.publishing.atproto_publishing_enabled
     }
 
     /// Verifies integration/publish state invariants on demand.
     pub(super) fn check_integrations_invariants(&self) {
         assert!(
-            !self.overlay.is_publish() || self.is_atproto_publish_available(),
-            "ActiveOverlay::Publish must never be open when ATProto publishing is unavailable"
+            !self.overlay.is_publish() || self.is_publish_available(),
+            "ActiveOverlay::Publish must never be open when publishing is unavailable"
         );
     }
 
@@ -486,6 +566,8 @@ impl FolioApp {
             status_message: d.status_message.clone(),
             is_error: d.is_error,
             results: d.results.clone(),
+            substack_notice: d.substack_notice.clone(),
+            substack_results: d.substack_results.clone(),
         })
     }
 
@@ -550,11 +632,7 @@ impl FolioApp {
 
     /// Deterministically completes an in-flight publish in headless tests through the real handler.
     pub fn complete_publish_for_tests(&mut self, results: Vec<PublicationPublishResult>) {
-        let Some(doc_id) = self.overlay.as_publish().map(|d| d.doc_id) else {
-            return;
-        };
-        let seq = self.atproto_ui.publish_seq;
-        let _ = self.handle_publish_finished(seq, doc_id, None, results);
+        self.complete_unified_publish_for_tests(results, Vec::new());
     }
 
     /// Runs the pending ATProto legacy sign-in request against a live or mock PDS.
@@ -587,20 +665,10 @@ impl FolioApp {
 
     /// Submits the open `Publish` modal against a live or mock PDS.
     pub async fn drive_publish_submit_async(&mut self) {
-        let Some(job) = self.prepare_publish_job() else {
-            return;
-        };
-        let seq = job.seq;
-        let doc_id = job.doc_id;
-        let (updated_credentials, results) = run_atproto_publish_job(job).await;
-        let _ = self.update(Message::Integrations(
-            IntegrationsAction::PublishFinished {
-                seq,
-                doc_id,
-                updated_credentials,
-                results,
-            },
-        ));
+        self.drive_publish_submit_with_browser_hook_async(|url| {
+            open_url_in_browser(&url);
+        })
+        .await;
     }
 
     pub(super) fn save_atproto_session(&self) {
@@ -630,7 +698,7 @@ impl FolioApp {
                 Task::none()
             }
             IntegrationsAction::SetAtprotoPublishingEnabled(enabled) => {
-                self.settings.integrations.atproto_publishing_enabled = enabled;
+                self.settings.integrations.publishing.atproto_publishing_enabled = enabled;
                 self.persist_settings();
                 if !enabled {
                     self.overlay.close_publish();
@@ -677,6 +745,18 @@ impl FolioApp {
                 result,
             } => self.handle_atproto_scan_finished(seq, updated_credentials, result),
             IntegrationsAction::DisconnectAtproto => self.disconnect_atproto(),
+            action @ (IntegrationsAction::SetSubstackPublishingEnabled(_)
+            | IntegrationsAction::OpenSubstackConnectForm
+            | IntegrationsAction::CancelSubstackConnectForm
+            | IntegrationsAction::SubstackUrlChanged(_)
+            | IntegrationsAction::SubstackNameChanged(_)
+            | IntegrationsAction::AddSubstackPublication
+            | IntegrationsAction::RemoveSubstackPublication(_)
+            | IntegrationsAction::DisconnectSubstack
+            | IntegrationsAction::StartSubstackBrowserDetect
+            | IntegrationsAction::SubstackDetectFinished { .. }) => {
+                self.update_substack_action(action)
+            }
             IntegrationsAction::OpenPublishDialog => self.open_publish_dialog(),
             IntegrationsAction::ClosePublishDialog => {
                 self.overlay.close_publish();
@@ -714,7 +794,14 @@ impl FolioApp {
                 doc_id,
                 updated_credentials,
                 results,
-            } => self.handle_publish_finished(seq, doc_id, updated_credentials, results),
+                substack_results,
+            } => self.handle_publish_finished(PublishFinishedPayload {
+                seq,
+                doc_id,
+                updated_credentials,
+                results,
+                substack_results,
+            }),
         }
     }
 
@@ -956,17 +1043,30 @@ impl FolioApp {
         Task::none()
     }
 
+    fn active_publish_target_ids(&self) -> Vec<String> {
+        let mut live = Vec::new();
+        if self.is_atproto_publish_available()
+            && let Some(session) = self.atproto_ui.session.as_ref()
+        {
+            live.extend(session.publications.iter().map(|p| p.at_uri.clone()));
+        }
+        if self.is_substack_publish_available() {
+            live.extend(
+                self.substack_ui
+                    .config
+                    .publications
+                    .iter()
+                    .map(|p| p.id.clone()),
+            );
+        }
+        live
+    }
+
     fn reconcile_publish_dialog_checked_after_scan(&mut self) {
-        let Some(session) = self.atproto_ui.session.as_ref() else {
-            return;
-        };
-        let live: HashSet<String> = session
-            .publications
-            .iter()
-            .map(|p| p.at_uri.clone())
-            .collect();
-        let fallback = resolve_initial_checked_publications(
-            &session.publications,
+        let live_vec = self.active_publish_target_ids();
+        let live: HashSet<String> = live_vec.iter().cloned().collect();
+        let fallback = resolve_initial_checked_targets(
+            live_vec,
             &self.settings.integrations.default_publish_publications,
         );
         if let Some(d) = self.overlay.as_publish_mut() {
@@ -996,7 +1096,7 @@ impl FolioApp {
     }
 
     fn open_publish_dialog(&mut self) -> Task<Message> {
-        if !self.is_atproto_publish_available() {
+        if !self.is_publish_available() {
             return Task::none();
         }
         let Some(doc_id) = self.active_doc_id() else {
@@ -1008,17 +1108,11 @@ impl FolioApp {
         let snapshot = open.doc.read(|doc| doc.snapshot());
         let doc_dir = open.path.as_deref().and_then(Path::parent);
         let common = extract_common_publish_doc(&snapshot, doc_dir, &open.title);
-        let checked_uris = self
-            .atproto_ui
-            .session
-            .as_ref()
-            .map(|s| {
-                resolve_initial_checked_publications(
-                    &s.publications,
-                    &self.settings.integrations.default_publish_publications,
-                )
-            })
-            .unwrap_or_default();
+        let substack_notice = analyze_substack_conversions(&common).summary_label();
+        let checked_uris = resolve_initial_checked_targets(
+            self.active_publish_target_ids(),
+            &self.settings.integrations.default_publish_publications,
+        );
         self.open_overlay(ActiveOverlay::Publish(Box::new(PublishDialogState {
             doc_id,
             title: common.title,
@@ -1029,6 +1123,8 @@ impl FolioApp {
             status_message: None,
             is_error: false,
             results: Vec::new(),
+            substack_notice,
+            substack_results: Vec::new(),
         })));
         Task::none()
     }
@@ -1042,7 +1138,7 @@ impl FolioApp {
         }
     }
 
-    fn prepare_publish_job(&mut self) -> Option<PreparedPublishJob> {
+    pub(super) fn prepare_publish_job(&mut self) -> Option<PreparedPublishJob> {
         let (doc_id, title_edit, desc_edit, checked_uris) = {
             let d = self.overlay.as_publish()?;
             if d.in_flight || d.checked_uris.is_empty() {
@@ -1055,18 +1151,41 @@ impl FolioApp {
                 d.checked_uris.clone(),
             )
         };
-        let session = self.atproto_ui.session.clone()?;
-        let selected_pubs: Vec<ScannedPublication> = session
-            .publications
-            .iter()
-            .filter(|p| checked_uris.contains(&p.at_uri))
-            .cloned()
-            .collect();
-        if selected_pubs.is_empty() {
+
+        let selected_atproto: Vec<ScannedPublication> = if self.is_atproto_publish_available() {
+            self.atproto_ui
+                .session
+                .as_ref()
+                .map(|s| {
+                    s.publications
+                        .iter()
+                        .filter(|p| checked_uris.contains(&p.at_uri))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let selected_substack: Vec<SubstackPublication> = if self.is_substack_publish_available() {
+            self.substack_ui
+                .config
+                .publications
+                .iter()
+                .filter(|p| checked_uris.contains(&p.id))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if selected_atproto.is_empty() && selected_substack.is_empty() {
             return None;
         }
-        let ordered_uris: Vec<String> = selected_pubs.iter().map(|p| p.at_uri.clone()).collect();
-        self.settings.integrations.default_publish_publications = ordered_uris;
+
+        let mut ordered_ids: Vec<String> =
+            selected_atproto.iter().map(|p| p.at_uri.clone()).collect();
+        ordered_ids.extend(selected_substack.iter().map(|p| p.id.clone()));
+        self.settings.integrations.default_publish_publications = ordered_ids;
         self.settings.integrations = self.settings.integrations.clone().sanitized();
         self.persist_settings();
 
@@ -1082,28 +1201,56 @@ impl FolioApp {
         let trimmed_desc = desc_edit.trim();
         common.description = (!trimmed_desc.is_empty()).then(|| trimmed_desc.to_owned());
         let existing_links = open.sidecar.published_posts.clone();
+        let existing_drafts = open.sidecar.substack_drafts.clone();
+
+        let mut pre_existing: HashSet<String> = existing_links.keys().cloned().collect();
+        pre_existing.extend(existing_drafts.keys().map(|u| substack_target_id(u)));
 
         self.atproto_ui.publish_seq = self.atproto_ui.publish_seq.saturating_add(1);
         let seq = self.atproto_ui.publish_seq;
         if let Some(d) = self.overlay.as_publish_mut() {
-            d.pre_existing_uris = existing_links.keys().cloned().collect();
+            d.pre_existing_uris = pre_existing;
             d.in_flight = true;
             d.results.clear();
+            d.substack_results.clear();
             d.status_message = Some("Publishing…".into());
             d.is_error = false;
         }
         let now_iso8601 = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let atproto = if !selected_atproto.is_empty()
+            && let Some(session) = self.atproto_ui.session.clone()
+        {
+            Some(PreparedAtprotoSubJob {
+                http: self.citations_ui.http_client.clone(),
+                session,
+                request: PublishRequest {
+                    doc: common.clone(),
+                    publications: selected_atproto,
+                    existing_links,
+                    now_iso8601: now_iso8601.clone(),
+                },
+            })
+        } else {
+            None
+        };
+        let substack = (!selected_substack.is_empty()).then(|| PreparedSubstackSubJob {
+            publications: selected_substack,
+            existing_drafts,
+            fonts: self
+                .services
+                .layout
+                .lock()
+                .expect("layout lock")
+                .fonts()
+                .clone(),
+        });
         Some(PreparedPublishJob {
             seq,
             doc_id,
-            http: self.citations_ui.http_client.clone(),
-            session,
-            request: PublishRequest {
-                doc: common,
-                publications: selected_pubs,
-                existing_links,
-                now_iso8601,
-            },
+            common,
+            now_iso8601,
+            atproto,
+            substack,
         })
     }
 
@@ -1114,25 +1261,37 @@ impl FolioApp {
         let seq = job.seq;
         let doc_id = job.doc_id;
         Task::perform(
-            run_on_blocking_runtime(move || run_atproto_publish_job(job), || (None, Vec::new())),
-            move |(updated_credentials, results)| {
+            run_on_blocking_runtime(
+                move || {
+                    run_unified_publish_job(job, |url| {
+                        open_url_in_browser(&url);
+                    })
+                },
+                || (None, Vec::new(), Vec::new()),
+            ),
+            move |(updated_credentials, results, substack_results)| {
                 Message::Integrations(IntegrationsAction::PublishFinished {
                     seq,
                     doc_id,
                     updated_credentials,
                     results,
+                    substack_results,
                 })
             },
         )
     }
 
-    fn handle_publish_finished(
+    pub(super) fn handle_publish_finished(
         &mut self,
-        seq: u64,
-        doc_id: DocId,
-        updated_credentials: Option<Box<AtprotoCredentials>>,
-        results: Vec<PublicationPublishResult>,
+        payload: PublishFinishedPayload,
     ) -> Task<Message> {
+        let PublishFinishedPayload {
+            seq,
+            doc_id,
+            updated_credentials,
+            results,
+            substack_results,
+        } = payload;
         // Persist rotated credentials immediately even on partial or total publish failure.
         self.apply_dirty_atproto_credentials(updated_credentials);
         if seq != self.atproto_ui.publish_seq {
@@ -1140,32 +1299,29 @@ impl FolioApp {
         }
         self.atproto_ui.publish_completed_seq = seq;
 
-        let mut ok_count = 0usize;
+        let mut atproto_ok = 0usize;
+        let mut substack_ok = 0usize;
         let mut err_count = 0usize;
         for item in &results {
             match &item.outcome {
                 Ok(link) => {
-                    ok_count += 1;
+                    atproto_ok += 1;
                     self.record_published_post(doc_id, link.clone());
                 }
                 Err(_) => err_count += 1,
             }
         }
-
-        let summary = if err_count == 0 {
-            format!(
-                "Published to {ok_count} {}",
-                if ok_count == 1 {
-                    "publication"
-                } else {
-                    "publications"
+        for item in &substack_results {
+            match &item.outcome {
+                Ok(link) => {
+                    substack_ok += 1;
+                    self.record_substack_draft(doc_id, link.clone());
                 }
-            )
-        } else if ok_count == 0 {
-            format!("Publish failed for {err_count} publication(s)")
-        } else {
-            format!("Published {ok_count}, failed {err_count}")
-        };
+                Err(_) => err_count += 1,
+            }
+        }
+
+        let summary = format_unified_publish_summary(atproto_ok, substack_ok, err_count);
 
         if let Some(d) = self.overlay.as_publish_mut()
             && d.doc_id == doc_id
@@ -1174,8 +1330,49 @@ impl FolioApp {
             d.status_message = Some(summary.clone());
             d.is_error = err_count > 0;
             d.results = results;
+            d.substack_results = substack_results;
         }
         self.status_toast = summary;
         Task::none()
+    }
+}
+
+pub(super) struct PublishFinishedPayload {
+    pub(super) seq: u64,
+    pub(super) doc_id: DocId,
+    pub(super) updated_credentials: Option<Box<AtprotoCredentials>>,
+    pub(super) results: Vec<PublicationPublishResult>,
+    pub(super) substack_results: Vec<SubstackPublishOutcome>,
+}
+
+fn format_unified_publish_summary(
+    atproto_ok: usize,
+    substack_ok: usize,
+    err_count: usize,
+) -> String {
+    let ok_total = atproto_ok + substack_ok;
+    if err_count > 0 && ok_total == 0 {
+        return format!("Publish failed for {err_count} publication(s)");
+    }
+    if err_count > 0 {
+        return format!("Completed {ok_total}, failed {err_count}");
+    }
+    match (atproto_ok, substack_ok) {
+        (0, s) if s > 0 => format!(
+            "Substack {} ready ({s})",
+            if s == 1 { "draft" } else { "drafts" }
+        ),
+        (a, 0) => format!(
+            "Published to {a} {}",
+            if a == 1 {
+                "publication"
+            } else {
+                "publications"
+            }
+        ),
+        (a, s) => format!(
+            "Published to {a} · {s} Substack {} ready",
+            if s == 1 { "draft" } else { "drafts" }
+        ),
     }
 }

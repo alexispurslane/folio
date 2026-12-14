@@ -2,14 +2,13 @@
 //! common document IR, format drivers, and publishing.
 
 use crate::IntegrationError;
-use base64::engine::general_purpose::STANDARD as B64_STD;
 use folio_core::PublishedPostLink;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Maximum size in bytes accepted when downloading a publication icon blob via `getBlob`.
 pub const MAX_ICON_BYTES: usize = 1_048_576;
@@ -152,7 +151,7 @@ pub struct ScannedPublication {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        with = "opt_bytes_b64"
+        with = "crate::opt_bytes_b64"
     )]
     pub icon_bytes: Option<Vec<u8>>,
     /// Optional explicit user format override chosen inside the Publish dialog.
@@ -165,39 +164,6 @@ impl ScannedPublication {
     #[must_use]
     pub fn effective_format(&self) -> PublicationFormat {
         self.format_override.unwrap_or(self.detected_format)
-    }
-}
-
-mod opt_bytes_b64 {
-    use super::B64_STD;
-    use base64::Engine;
-    use serde::{Deserialize, Deserializer, Serializer, de};
-
-    pub(super) fn serialize<S>(
-        value: &Option<Vec<u8>>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        match value {
-            Some(bytes) => serializer.serialize_some(&B64_STD.encode(bytes)),
-            None => serializer.serialize_none(),
-        }
-    }
-
-    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<Option<Vec<u8>>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let encoded: Option<String> = Option::deserialize(deserializer)?;
-        match encoded {
-            None => Ok(None),
-            Some(raw) => B64_STD
-                .decode(raw.trim())
-                .map(Some)
-                .map_err(|err| de::Error::custom(format!("invalid base64 icon bytes: {err}"))),
-        }
     }
 }
 
@@ -285,25 +251,7 @@ impl fmt::Debug for AtprotoAccountSession {
     }
 }
 
-impl AtprotoAccountSession {
-    /// Default persistent credential + publication cache path inside the user's local data dir.
-    #[must_use]
-    pub fn default_path() -> Option<PathBuf> {
-        dirs::data_local_dir().map(|d| d.join("folio").join("atproto_account.json"))
-    }
-
-    pub fn load(path: &Path) -> Result<Option<Self>, IntegrationError> {
-        crate::oauth::load_secret_json(path)
-    }
-
-    pub fn save(&self, path: &Path) -> Result<(), IntegrationError> {
-        crate::oauth::save_secret_json(path, self)
-    }
-
-    pub fn delete(path: &Path) -> Result<(), IntegrationError> {
-        crate::oauth::delete_secret_json(path)
-    }
-}
+crate::impl_secret_json_file!(AtprotoAccountSession, "atproto_account.json");
 
 /// Outcome of a legacy `createSession` sign-in attempt (supports Bluesky email 2FA challenge).
 #[derive(Debug, Clone, PartialEq, Eq)]

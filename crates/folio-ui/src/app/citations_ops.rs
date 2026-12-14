@@ -113,12 +113,14 @@ pub(super) struct BackgroundBootOptions<'a> {
     pub(super) spawn_local_firefox_watcher: bool,
     pub(super) load_firefox_sync_from_path: Option<&'a std::path::Path>,
     pub(super) load_atproto_from_path: Option<&'a std::path::Path>,
+    pub(super) load_substack_from_path: Option<&'a std::path::Path>,
 }
 
 pub(super) struct BackgroundBootServices {
     pub(super) cite: CitationBackendBundle,
     pub(super) sync_creds: Option<FirefoxSyncCredentials>,
     pub(super) atproto_session: Option<folio_integrations::atproto::AtprotoAccountSession>,
+    pub(super) substack_config: folio_integrations::substack::SubstackAccountConfig,
     pub(super) http_client: reqwest::Client,
     pub(super) favicon_client: reqwest::Client,
 }
@@ -140,6 +142,14 @@ pub(super) fn boot_background_services(
             .ok()
             .flatten()
     });
+    let substack_config = opts
+        .load_substack_from_path
+        .and_then(|p| {
+            folio_integrations::substack::SubstackAccountConfig::load(p)
+                .ok()
+                .flatten()
+        })
+        .unwrap_or_default();
     let mk_client = |secs| {
         reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(secs))
@@ -150,6 +160,7 @@ pub(super) fn boot_background_services(
         cite,
         sync_creds,
         atproto_session,
+        substack_config,
         http_client: mk_client(15),
         favicon_client: mk_client(4),
     }

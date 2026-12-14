@@ -4145,8 +4145,10 @@ mod mock_pds_e2e {
     use folio_integrations::atproto::{
         AtprotoAccountSession, AtprotoClientConfig, AtprotoCredentials, PublicationFormat,
     };
+    use folio_integrations::substack::SubstackAccountConfig;
     use folio_ui::app::{
-        ATPROTO_2FA_INPUT_ID, IntegrationsAction, PUBLISH_DIALOG_ID, TITLEBAR_PUBLISH_ID,
+        ATPROTO_2FA_INPUT_ID, IntegrationsAction, PUBLISH_DIALOG_ID, PUBLISH_SUBSTACK_NOTICE_ID,
+        TITLEBAR_PUBLISH_ID,
     };
     use iced::Size;
     use iced_test::{Simulator, selector};
@@ -4726,6 +4728,287 @@ mod mock_pds_e2e {
                 client_cfg,
             )
             .await;
+            server_task.abort();
+        });
+    }
+
+    struct MockSubstackCapture {
+        handoff_urls: Vec<String>,
+        jobs: Vec<Value>,
+        fetched_image_headers: Vec<[u8; 8]>,
+    }
+
+    fn sync_bridge_http_exchange(port: u16, request: &str) -> (u16, Vec<u8>) {
+        use std::io::{Read, Write};
+        let mut stream =
+            std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect bridge");
+        stream
+            .write_all(request.as_bytes())
+            .expect("write bridge request");
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).expect("read bridge response");
+        let header_end = resp
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP header separator");
+        let head = std::str::from_utf8(&resp[..header_end]).expect("utf8 headers");
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, resp[header_end + 4..].to_vec())
+    }
+
+    fn spawn_mock_substack_extension(handoff_url: String, capture: Arc<Mutex<MockSubstackCapture>>) {
+        std::thread::spawn(move || {
+            let frag = handoff_url
+                .split_once("#folio_job=")
+                .expect("handoff URL must carry #folio_job=")
+                .1;
+            let (port_str, token) = frag.split_once(':').expect("port:token fragment");
+            let port: u16 = port_str.parse().expect("valid bridge port");
+
+            let get_job = format!(
+                "GET /v1/job HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: moz-extension://folio-e2e-test\r\nX-Folio-Bridge-Token: {token}\r\nConnection: close\r\n\r\n"
+            );
+            let (status, body) = sync_bridge_http_exchange(port, &get_job);
+            assert_eq!(status, 200, "GET /v1/job must succeed");
+            let job: Value = serde_json::from_slice(&body).expect("valid job JSON");
+
+            let mut headers = Vec::new();
+            if let Some(images) = job.get("images").and_then(Value::as_array) {
+                for img in images {
+                    let id = img
+                        .get("placeholder_id")
+                        .and_then(Value::as_str)
+                        .expect("placeholder_id");
+                    let get_img = format!(
+                        "GET /v1/image/{id} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: moz-extension://folio-e2e-test\r\nX-Folio-Bridge-Token: {token}\r\nConnection: close\r\n\r\n"
+                    );
+                    let (img_status, img_bytes) = sync_bridge_http_exchange(port, &get_img);
+                    assert_eq!(img_status, 200, "GET /v1/image/{id} must succeed");
+                    assert!(img_bytes.len() >= 8);
+                    let mut magic = [0u8; 8];
+                    magic.copy_from_slice(&img_bytes[..8]);
+                    headers.push(magic);
+                }
+            }
+
+            let draft_id = job
+                .get("existing_draft_id")
+                .and_then(Value::as_str)
+                .unwrap_or("123456")
+                .to_owned();
+            let pub_url = job
+                .get("publication_url")
+                .and_then(Value::as_str)
+                .expect("publication_url");
+            let result_body = serde_json::to_string(&json!({
+                "ok": true,
+                "draft_id": draft_id,
+                "draft_url": format!("{pub_url}/publish/post/{draft_id}"),
+            }))
+            .expect("serialize result");
+            let post_res = format!(
+                "POST /v1/result HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: moz-extension://folio-e2e-test\r\nX-Folio-Bridge-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                result_body.len(),
+                result_body
+            );
+            let (res_status, _) = sync_bridge_http_exchange(port, &post_res);
+            assert_eq!(res_status, 200, "POST /v1/result must succeed");
+
+            let mut guard = capture.lock().expect("capture lock");
+            guard.handoff_urls.push(handoff_url);
+            guard.jobs.push(job);
+            guard.fetched_image_headers.extend(headers);
+        });
+    }
+
+    fn connect_substack_via_actions(app: &mut FolioApp) -> PathBuf {
+        let _ = app.update(Message::Integrations(
+            IntegrationsAction::OpenSubstackConnectForm,
+        ));
+        let _ = app.update(Message::Integrations(
+            IntegrationsAction::SubstackUrlChanged("alexis.substack.com".into()),
+        ));
+        let _ = app.update(Message::Integrations(
+            IntegrationsAction::SubstackNameChanged("Alexis Notes".into()),
+        ));
+        let _ = app.update(Message::Integrations(
+            IntegrationsAction::AddSubstackPublication,
+        ));
+        assert!(app.is_substack_publish_available());
+        let cfg_path = app
+            .substack_config_path()
+            .expect("isolated substack_config.json path")
+            .to_path_buf();
+        assert!(cfg_path.exists(), "substack_config.json must be written");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&cfg_path)
+                .expect("stat substack_config.json")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        cfg_path
+    }
+
+    #[test]
+    fn e2e_unified_publish_sends_to_mock_atproto_pds_and_mock_substack_bridge_in_one_click() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            let (base_url, state, server_task) = spawn_mock_pds().await;
+            state.lock().expect("lock").fail_custom_pub = false;
+            let tmp = TempDir::new().expect("tempdir");
+            let settings_path = tmp.path().join("settings.json");
+            let essay_path = tmp.path().join("unified-essay.md");
+            fs::write(
+                &essay_path,
+                "# Unified Essay\n\nEnergy $E = mc^2$ with note[^1].\n\n| Col A | Col B |\n| --- | --- |\n| 1 | 2 |\n\n$$\n\\int_0^1 x^2\\,dx = \\frac{1}{3}\n$$\n\n[^1]: Footnote body.\n",
+            )
+            .expect("write unified essay");
+            let client_cfg = AtprotoClientConfig {
+                plc_directory_url: base_url.clone(),
+                public_api_url: base_url,
+                ..AtprotoClientConfig::default()
+            };
+            let mut app = boot_test_app(settings_path.clone(), vec![essay_path.clone()]);
+            app.set_atproto_client_config_for_tests(Some(client_cfg.clone()));
+
+            let (_, pub_leaflet, pub_custom) = run_signin_and_scan(&mut app).await;
+            let sub_cfg_path = connect_substack_via_actions(&mut app);
+            let sub_target_id = "substack:https://alexis.substack.com".to_owned();
+
+            let _ = app.update(Message::CloseSettings);
+            let _ = app.update(Message::Integrations(IntegrationsAction::OpenPublishDialog));
+            let dlg = app.publish_dialog_snapshot().expect("unified dialog open");
+            assert_eq!(dlg.title, "Unified Essay");
+            assert!(dlg.checked_uris.contains(&pub_leaflet));
+            assert!(dlg.checked_uris.contains(&sub_target_id));
+            assert!(
+                dlg.substack_notice
+                    .as_deref()
+                    .is_some_and(|n| n.contains("table") && n.contains("inline")),
+                "pre-publish notice must report table image + inline math: {:?}",
+                dlg.substack_notice
+            );
+            {
+                let mut sim = Simulator::with_size(
+                    iced::Settings::default(),
+                    Size::new(1280.0, 800.0),
+                    app.view(),
+                );
+                assert!(sim.find(selector::id(PUBLISH_SUBSTACK_NOTICE_ID)).is_ok());
+            }
+
+            // Uncheck pub_custom so we publish simultaneously to Leaflet + Substack.
+            let _ = app.update(Message::Integrations(
+                IntegrationsAction::TogglePublishPublication {
+                    uri: pub_custom,
+                    checked: false,
+                },
+            ));
+
+            let capture = Arc::new(Mutex::new(MockSubstackCapture {
+                handoff_urls: Vec::new(),
+                jobs: Vec::new(),
+                fetched_image_headers: Vec::new(),
+            }));
+            let cap1 = Arc::clone(&capture);
+            app.drive_publish_submit_with_browser_hook_async(move |url| {
+                spawn_mock_substack_extension(url, Arc::clone(&cap1));
+            })
+            .await;
+
+            assert_publish_row_status_label(&app, "Published", None);
+            assert_publish_row_status_label(&app, "Draft ready", Some("Draft updated"));
+            assert!(app.active_doc_published_posts().contains_key(&pub_leaflet));
+            let draft_link = app
+                .active_doc_substack_drafts()
+                .get("https://alexis.substack.com")
+                .expect("Substack draft recorded in DocumentSidecar")
+                .clone();
+            assert_eq!(draft_link.draft_id, "123456");
+            assert_eq!(
+                draft_link.draft_url,
+                "https://alexis.substack.com/publish/post/123456"
+            );
+            {
+                let cap = capture.lock().expect("capture");
+                assert_eq!(cap.jobs.len(), 1);
+                assert!(
+                    cap.jobs[0]
+                        .get("existing_draft_id")
+                        .is_none_or(Value::is_null),
+                    "first Substack push must have null existing_draft_id"
+                );
+                let draft_body_str = cap.jobs[0]
+                    .get("draft_body")
+                    .and_then(Value::as_str)
+                    .expect("draft_body JSON string");
+                assert!(draft_body_str.contains("latex_block"));
+                assert!(draft_body_str.contains("captionedImage"));
+                assert!(draft_body_str.contains("footnoteAnchor"));
+                assert!(draft_body_str.contains("footnote"));
+                assert!(
+                    !cap.fetched_image_headers.is_empty(),
+                    "rasterized Markdown table PNG must be uploaded via bridge"
+                );
+                assert_eq!(cap.fetched_image_headers[0], *b"\x89PNG\r\n\x1a\n");
+            }
+
+            // Relaunch restores substack_config.json, defaults, and sidecar; second submit updates in place.
+            let mut relaunched =
+                boot_test_app(settings_path.clone(), vec![essay_path.clone()]);
+            relaunched.set_atproto_client_config_for_tests(Some(client_cfg));
+            assert!(relaunched.is_substack_publish_available());
+            assert_eq!(
+                SubstackAccountConfig::load(&sub_cfg_path)
+                    .expect("load substack config")
+                    .expect("substack config present")
+                    .publications
+                    .len(),
+                1
+            );
+            assert!(
+                relaunched
+                    .active_doc_substack_drafts()
+                    .contains_key("https://alexis.substack.com")
+            );
+            assert_eq!(
+                relaunched.settings.integrations.default_publish_publications,
+                vec![pub_leaflet.clone(), sub_target_id.clone()]
+            );
+
+            let _ = relaunched.update(Message::Integrations(
+                IntegrationsAction::OpenPublishDialog,
+            ));
+            let cap2 = Arc::clone(&capture);
+            relaunched
+                .drive_publish_submit_with_browser_hook_async(move |url| {
+                    spawn_mock_substack_extension(url, Arc::clone(&cap2));
+                })
+                .await;
+            assert_publish_row_status_label(&relaunched, "Updated", None);
+            assert_publish_row_status_label(&relaunched, "Draft updated", None);
+            {
+                let cap = capture.lock().expect("capture");
+                assert_eq!(cap.jobs.len(), 2);
+                assert_eq!(
+                    cap.jobs[1].get("existing_draft_id").and_then(Value::as_str),
+                    Some("123456"),
+                    "second Substack push must send existing_draft_id for in-place PUT update"
+                );
+            }
             server_task.abort();
         });
     }

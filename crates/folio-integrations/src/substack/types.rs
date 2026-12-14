@@ -2,10 +2,8 @@
 //! Substack publishing.
 
 use crate::IntegrationError;
-use base64::engine::general_purpose::STANDARD as B64_STD;
 use folio_core::SubstackDraftLink;
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
 use url::{Host, Url};
 
 /// Disjoint prefix for Substack publication target keys shared with ATProto AT-URIs in
@@ -135,7 +133,7 @@ pub struct SubstackPublication {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        with = "opt_bytes_b64"
+        with = "crate::opt_bytes_b64"
     )]
     pub icon_bytes: Option<Vec<u8>>,
 }
@@ -171,25 +169,9 @@ pub struct SubstackAccountConfig {
     pub publications: Vec<SubstackPublication>,
 }
 
+crate::impl_secret_json_file!(SubstackAccountConfig, "substack_config.json");
+
 impl SubstackAccountConfig {
-    /// Default persistent config path inside the user's local data directory.
-    #[must_use]
-    pub fn default_path() -> Option<PathBuf> {
-        dirs::data_local_dir().map(|d| d.join("folio").join("substack_config.json"))
-    }
-
-    pub fn load(path: &Path) -> Result<Option<Self>, IntegrationError> {
-        crate::oauth::load_secret_json(path)
-    }
-
-    pub fn save(&self, path: &Path) -> Result<(), IntegrationError> {
-        crate::oauth::save_secret_json(path, self)
-    }
-
-    pub fn delete(path: &Path) -> Result<(), IntegrationError> {
-        crate::oauth::delete_secret_json(path)
-    }
-
     /// Inserts or updates a publication by normalized origin URL (`url`), preserving stable order.
     pub fn upsert_publication(&mut self, publication: SubstackPublication) {
         if let Some(existing) = self
@@ -327,37 +309,4 @@ pub struct SubstackPublishOutcome {
     pub publication_url: String,
     pub publication_name: String,
     pub outcome: Result<SubstackDraftLink, String>,
-}
-
-mod opt_bytes_b64 {
-    use super::B64_STD;
-    use base64::Engine;
-    use serde::{Deserialize, Deserializer, Serializer, de};
-
-    pub(super) fn serialize<S>(
-        value: &Option<Vec<u8>>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        match value {
-            Some(bytes) => serializer.serialize_some(&B64_STD.encode(bytes)),
-            None => serializer.serialize_none(),
-        }
-    }
-
-    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<Option<Vec<u8>>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let encoded: Option<String> = Option::deserialize(deserializer)?;
-        match encoded {
-            None => Ok(None),
-            Some(raw) => B64_STD
-                .decode(raw.trim())
-                .map(Some)
-                .map_err(|err| de::Error::custom(format!("invalid base64 icon bytes: {err}"))),
-        }
-    }
 }

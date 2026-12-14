@@ -788,13 +788,28 @@ fn assert_integrations_state_matches_model(
     let step_idx = ctx.step_idx;
     let action = ctx.action;
     assert!(
-        !app.is_publish_dialog_open() || app.is_atproto_publish_available(),
-        "step {step_idx} ({action:?}): Publish modal must never be open when ATProto publishing is unavailable"
+        !app.is_publish_dialog_open() || app.is_publish_available(),
+        "step {step_idx} ({action:?}): Publish modal must never be open when publishing is unavailable"
+    );
+    assert_eq!(
+        app.is_publish_available(),
+        model.is_publish_available(),
+        "step {step_idx} ({action:?}): is_publish_available diverged from model"
     );
     assert_eq!(
         app.is_atproto_publish_available(),
         model.is_atproto_publish_available(),
         "step {step_idx} ({action:?}): is_atproto_publish_available diverged from model"
+    );
+    assert_eq!(
+        app.is_substack_publish_available(),
+        model.is_substack_publish_available(),
+        "step {step_idx} ({action:?}): is_substack_publish_available diverged from model"
+    );
+    assert_eq!(
+        app.substack_config().publications,
+        model.substack_publications,
+        "step {step_idx} ({action:?}): Substack publications diverged from model"
     );
     assert_eq!(
         app.is_firefox_sync_signed_in(),
@@ -965,7 +980,7 @@ fn assert_command_palette_oracle_matches(
         pctx.spellcheck_enabled, model.settings.spellcheck_enabled,
         "step {step_idx} ({action:?}): PaletteContext spellcheck_enabled diverged"
     );
-    let expected_pub_avail = if model.is_atproto_publish_available() {
+    let expected_pub_avail = if model.is_publish_available() {
         folio_ui::PublishAvailability::Available
     } else {
         folio_ui::PublishAvailability::Unavailable

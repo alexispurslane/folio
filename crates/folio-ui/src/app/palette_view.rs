@@ -89,7 +89,7 @@ impl FolioApp {
             has_selection,
             show_status_bar: self.settings.show_status_bar,
             spellcheck_enabled: self.settings.spellcheck_enabled,
-            atproto_publish: if self.is_atproto_publish_available() {
+            atproto_publish: if self.is_publish_available() {
                 crate::command_palette::PublishAvailability::Available
             } else {
                 crate::command_palette::PublishAvailability::Unavailable

@@ -350,27 +350,43 @@ fn is_verified_substack_result_url(raw_url: &str, expected_host: &str) -> bool {
     host == expected_host || is_substack_subdomain_host(&host)
 }
 
+fn parse_bridge_ok_json(
+    stream: &mut TcpStream,
+    body: &[u8],
+    default_error: &str,
+) -> Option<Result<Value, IntegrationError>> {
+    let Ok(val) = serde_json::from_slice::<Value>(body) else {
+        write_json_response(stream, 400, &json!({ "error": "invalid JSON body" }));
+        return None;
+    };
+    if val.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        return Some(Ok(val));
+    }
+    let msg = val
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_error)
+        .to_owned();
+    write_json_response(stream, 200, &json!({ "received": true }));
+    Some(Err(IntegrationError::Protocol(msg)))
+}
+
 fn handle_draft_result_post(
     stream: &mut TcpStream,
     body: &[u8],
     expected_host: &str,
 ) -> RequestOutcome {
-    let Ok(val) = serde_json::from_slice::<Value>(body) else {
-        write_json_response(stream, 400, &json!({ "error": "invalid JSON body" }));
-        return RequestOutcome::Continue;
+    let val = match parse_bridge_ok_json(
+        stream,
+        body,
+        "Substack browser extension reported an error.",
+    ) {
+        None => return RequestOutcome::Continue,
+        Some(Err(err)) => return RequestOutcome::DraftDone(Err(err)),
+        Some(Ok(val)) => val,
     };
-    let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
-    if !ok {
-        let msg = val
-            .get("error")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Substack browser extension reported an error.")
-            .to_owned();
-        write_json_response(stream, 200, &json!({ "received": true }));
-        return RequestOutcome::DraftDone(Err(IntegrationError::Protocol(msg)));
-    }
 
     let draft_id = val
         .get("draft_id")
@@ -409,22 +425,11 @@ fn handle_draft_result_post(
 }
 
 fn handle_discover_post(stream: &mut TcpStream, body: &[u8]) -> RequestOutcome {
-    let Ok(val) = serde_json::from_slice::<Value>(body) else {
-        write_json_response(stream, 400, &json!({ "error": "invalid JSON body" }));
-        return RequestOutcome::Continue;
+    let val = match parse_bridge_ok_json(stream, body, "Substack browser discovery failed.") {
+        None => return RequestOutcome::Continue,
+        Some(Err(err)) => return RequestOutcome::DiscoverDone(Err(err)),
+        Some(Ok(val)) => val,
     };
-    let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
-    if !ok {
-        let msg = val
-            .get("error")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Substack browser discovery failed.")
-            .to_owned();
-        write_json_response(stream, 200, &json!({ "received": true }));
-        return RequestOutcome::DiscoverDone(Err(IntegrationError::Protocol(msg)));
-    }
     let Some(items) = val.get("publications").and_then(Value::as_array) else {
         write_json_response(stream, 400, &json!({ "error": "missing publications array" }));
         return RequestOutcome::Continue;

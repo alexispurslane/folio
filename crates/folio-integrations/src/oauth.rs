@@ -595,3 +595,8 @@ pub fn delete_secret_json(path: &Path) -> Result<(), IntegrationError> {
         Err(err) => Err(IntegrationError::Io(err)),
     }
 }
+
+/// Resolves a default Folio local data file path (`<data_local_dir>/folio/<filename>`).
+pub(crate) fn folio_data_file(filename: &str) -> Option<std::path::PathBuf> {
+    dirs::data_local_dir().map(|d| d.join("folio").join(filename))
+}

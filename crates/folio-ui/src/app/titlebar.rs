@@ -397,7 +397,7 @@ impl FolioApp {
             bar = bar.push(self.view_titlebar_drag_spacer());
         }
 
-        if self.is_atproto_publish_available() {
+        if self.is_publish_available() {
             bar = bar.push(kit::with_id(
                 TITLEBAR_PUBLISH_ID,
                 kit::primary_button(

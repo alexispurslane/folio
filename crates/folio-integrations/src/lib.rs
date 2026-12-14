@@ -15,3 +15,61 @@ pub mod publish;
 pub mod substack;
 
 pub use error::IntegrationError;
+
+macro_rules! impl_secret_json_file {
+    ($ty:ty, $filename:literal) => {
+        impl $ty {
+            /// Default persistent `0600` JSON path inside the user's local data directory.
+            #[must_use]
+            pub fn default_path() -> Option<std::path::PathBuf> {
+                $crate::oauth::folio_data_file($filename)
+            }
+
+            pub fn load(path: &std::path::Path) -> Result<Option<Self>, $crate::IntegrationError> {
+                $crate::oauth::load_secret_json(path)
+            }
+
+            pub fn save(&self, path: &std::path::Path) -> Result<(), $crate::IntegrationError> {
+                $crate::oauth::save_secret_json(path, self)
+            }
+
+            pub fn delete(path: &std::path::Path) -> Result<(), $crate::IntegrationError> {
+                $crate::oauth::delete_secret_json(path)
+            }
+        }
+    };
+}
+pub(crate) use impl_secret_json_file;
+
+pub(crate) mod opt_bytes_b64 {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD as B64_STD;
+    use serde::{Deserialize, Deserializer, Serializer, de};
+
+    pub(crate) fn serialize<S>(
+        value: &Option<Vec<u8>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match value {
+            Some(bytes) => serializer.serialize_some(&B64_STD.encode(bytes)),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub(crate) fn deserialize<'de, D>(deserializer: D) -> Result<Option<Vec<u8>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let encoded: Option<String> = Option::deserialize(deserializer)?;
+        match encoded {
+            None => Ok(None),
+            Some(raw) => B64_STD
+                .decode(raw.trim())
+                .map(Some)
+                .map_err(|err| de::Error::custom(format!("invalid base64 icon bytes: {err}"))),
+        }
+    }
+}

@@ -207,7 +207,26 @@ impl Default for WritingBehaviorSettings {
     }
 }
 
-/// External browser archive, cloud sync, and ATProto publishing toggles persisted as flat keys
+/// Publishing provider toggles persisted alongside `IntegrationSettings` as flat JSON keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PublishIntegrationSettings {
+    #[serde(default = "default_true")]
+    pub atproto_publishing_enabled: bool,
+    #[serde(default = "default_true")]
+    pub substack_publishing_enabled: bool,
+}
+
+impl Default for PublishIntegrationSettings {
+    fn default() -> Self {
+        Self {
+            atproto_publishing_enabled: true,
+            substack_publishing_enabled: true,
+        }
+    }
+}
+
+/// External browser archive, cloud sync, and publishing toggles persisted as flat keys
 /// in `settings.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -216,9 +235,10 @@ pub struct IntegrationSettings {
     pub local_firefox_archive_enabled: bool,
     #[serde(default = "default_true")]
     pub firefox_sync_enabled: bool,
-    #[serde(default = "default_true")]
-    pub atproto_publishing_enabled: bool,
-    /// Remembered publication AT-URIs pre-checked in the Publish dialog for future essays.
+    #[serde(flatten)]
+    pub publishing: PublishIntegrationSettings,
+    /// Remembered publication target IDs (`at://...` and `substack:https://...`) pre-checked
+    /// in the Publish dialog for future essays.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub default_publish_publications: Vec<String>,
 }
@@ -228,7 +248,7 @@ impl Default for IntegrationSettings {
         Self {
             local_firefox_archive_enabled: true,
             firefox_sync_enabled: true,
-            atproto_publishing_enabled: true,
+            publishing: PublishIntegrationSettings::default(),
             default_publish_publications: Vec::new(),
         }
     }

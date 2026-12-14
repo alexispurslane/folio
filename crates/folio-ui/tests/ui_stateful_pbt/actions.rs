@@ -555,6 +555,10 @@ pub enum UiAction {
         pub_set: u8,
     },
     ToggleAtprotoPublishingEnabled(bool),
+    SetSubstackPublications {
+        pub_set: u8,
+    },
+    ToggleSubstackPublishingEnabled(bool),
     PublishWorkflow {
         toggle_mask: u8,
         override_format_slot: Option<u8>,
@@ -1101,6 +1105,8 @@ fn arb_chrome_action() -> impl Strategy<Value = UiAction> {
         2 => (any::<bool>(), 0u8..3u8)
             .prop_map(|(signed_in, pub_set)| UiAction::SetAtprotoSession { signed_in, pub_set }),
         1 => any::<bool>().prop_map(UiAction::ToggleAtprotoPublishingEnabled),
+        2 => (0u8..3u8).prop_map(|pub_set| UiAction::SetSubstackPublications { pub_set }),
+        1 => any::<bool>().prop_map(UiAction::ToggleSubstackPublishingEnabled),
         2 => (0u8..8u8, prop::option::of(0u8..5u8), any::<bool>(), 0u32..10_000u32).prop_map(
             |(toggle_mask, override_format_slot, submit, rkey_seed)| UiAction::PublishWorkflow {
                 toggle_mask,
@@ -1432,6 +1438,7 @@ fn arb_durability_and_relaunch_action(open_choices: usize) -> impl Strategy<Valu
         }),
         1 => (any::<bool>(), 0u8..3u8)
             .prop_map(|(signed_in, pub_set)| UiAction::SetAtprotoSession { signed_in, pub_set }),
+        1 => (0u8..3u8).prop_map(|pub_set| UiAction::SetSubstackPublications { pub_set }),
         2 => (0u8..8u8, prop::option::of(0u8..5u8), any::<bool>(), 0u32..10_000u32).prop_map(
             |(toggle_mask, override_format_slot, submit, rkey_seed)| UiAction::PublishWorkflow {
                 toggle_mask,

@@ -26,7 +26,9 @@ mod search_ops;
 mod search_view;
 mod selection_toolbar;
 pub mod session_timer;
+mod settings_integrations_view;
 mod settings_view;
+mod substack_ops;
 mod test_helpers;
 mod titlebar;
 mod unicode_picker_ops;
@@ -67,6 +69,12 @@ pub use integrations_ops::{
     SETTINGS_LOCAL_FIREFOX_CHECKBOX_ID, SETTINGS_NAV_INTEGRATIONS_ID, TITLEBAR_PUBLISH_ID,
     resolve_atproto_account_path, resolve_atproto_client_config, resolve_firefox_sync_path,
     resolve_initial_checked_publications,
+};
+pub use substack_ops::{
+    PUBLISH_SUBSTACK_NOTICE_ID, SETTINGS_SUBSTACK_ADD_ID, SETTINGS_SUBSTACK_CHECKBOX_ID,
+    SETTINGS_SUBSTACK_CONNECT_ID, SETTINGS_SUBSTACK_DISCONNECT_ID, SUBSTACK_ADD_SUBMIT_ID,
+    SUBSTACK_CONNECT_CANCEL_ID, SUBSTACK_DETECT_BROWSER_ID, SUBSTACK_NAME_INPUT_ID,
+    SUBSTACK_URL_INPUT_ID, SubstackUiState, resolve_substack_config_path,
 };
 pub use margin_comments::{
     BLOCK_MENU_EDIT_ALT_NOTE_ID, BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID,
@@ -732,6 +740,7 @@ pub struct FolioApp {
     pub(super) media: MediaState,
     pub citations_ui: CitationsUiState,
     pub(super) atproto_ui: AtprotoUiState,
+    pub(super) substack_ui: SubstackUiState,
     pub(super) entities_inspector: entities_inspector::EntitiesInspectorState,
     pub(super) session_timer: session_timer::SessionTimerState,
     pub(super) input: InputState,
@@ -1012,11 +1021,13 @@ impl FolioApp {
             cite,
             sync_creds,
             atproto_session,
+            substack_config,
             http_client,
             favicon_client,
         } = bg;
         let firefox_sync_path = boot_int.firefox_sync_path;
         let atproto_account_path = boot_int.atproto_account_path;
+        let substack_config_path = boot_int.substack_config_path;
 
         let services = build_render_services(RenderServicesInit {
             index_hub,
@@ -1084,6 +1095,7 @@ impl FolioApp {
                 bookmarks_page_hits: Vec::new(),
             },
             atproto_ui: AtprotoUiState::new(atproto_account_path, atproto_session),
+            substack_ui: SubstackUiState::new(substack_config_path, substack_config),
             entities_inspector: entities_inspector::EntitiesInspectorState::default(),
             session_timer: session_timer::SessionTimerState::default(),
             input: InputState {

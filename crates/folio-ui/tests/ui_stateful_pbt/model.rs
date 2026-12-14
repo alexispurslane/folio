@@ -17,6 +17,7 @@ use folio_core::{
     SubstackDraftLink, TabSaveState,
 };
 use folio_integrations::atproto::PublicationFormat;
+use folio_integrations::substack::SubstackPublication;
 use folio_spell::normalize_word_entry;
 use folio_ui::app::{LeftDrawer, RightDrawer, SearchPanelMode};
 use folio_ui::settings::{AppSettings, DocumentCitationSettings};
@@ -1848,6 +1849,7 @@ pub struct ReferenceUiModel {
     pub citation_library: BTreeMap<String, BookmarkCitation>,
     pub firefox_sync_signed_in: bool,
     pub atproto_session: Option<ModelAtprotoAccount>,
+    pub substack_publications: Vec<SubstackPublication>,
 }
 
 /// Bundled persistent state passed into `ReferenceUiModel::boot_with_autosaves`.
@@ -1862,6 +1864,7 @@ pub struct ModelBootState {
     pub citation_library: BTreeMap<String, BookmarkCitation>,
     pub firefox_sync_signed_in: bool,
     pub atproto_session: Option<ModelAtprotoAccount>,
+    pub substack_publications: Vec<SubstackPublication>,
     pub cli_path: Option<PathBuf>,
 }
 
@@ -1884,6 +1887,7 @@ impl ReferenceUiModel {
             citation_library,
             firefox_sync_signed_in: false,
             atproto_session: None,
+            substack_publications: Vec::new(),
             cli_path,
         })
     }
@@ -1900,6 +1904,7 @@ impl ReferenceUiModel {
             citation_library,
             firefox_sync_signed_in,
             atproto_session,
+            substack_publications,
             cli_path,
         } = boot;
         let mut settings = initial_settings.sanitized();
@@ -2037,6 +2042,7 @@ impl ReferenceUiModel {
             citation_library,
             firefox_sync_signed_in,
             atproto_session,
+            substack_publications,
         }
     }
 
@@ -3156,7 +3162,21 @@ impl ReferenceUiModel {
     }
 
     pub fn is_atproto_publish_available(&self) -> bool {
-        self.atproto_session.is_some() && self.settings.integrations.atproto_publishing_enabled
+        self.atproto_session.is_some()
+            && self.settings.integrations.publishing.atproto_publishing_enabled
+    }
+
+    pub fn is_substack_publish_available(&self) -> bool {
+        !self.substack_publications.is_empty()
+            && self
+                .settings
+                .integrations
+                .publishing
+                .substack_publishing_enabled
+    }
+
+    pub fn is_publish_available(&self) -> bool {
+        self.is_atproto_publish_available() || self.is_substack_publish_available()
     }
 
     pub fn is_firefox_sync_timer_active(&self) -> bool {
@@ -3164,24 +3184,29 @@ impl ReferenceUiModel {
     }
 
     pub fn expected_initial_checked_publications(&self) -> BTreeSet<String> {
-        let Some(ref session) = self.atproto_session else {
-            return BTreeSet::new();
-        };
-        let live_uris: BTreeSet<String> = session
-            .publications
-            .iter()
-            .map(|p| p.at_uri.clone())
-            .collect();
+        let mut live_ids = BTreeSet::new();
+        if self.is_atproto_publish_available()
+            && let Some(ref session) = self.atproto_session
+        {
+            for p in &session.publications {
+                live_ids.insert(p.at_uri.clone());
+            }
+        }
+        if self.is_substack_publish_available() {
+            for p in &self.substack_publications {
+                live_ids.insert(p.id.clone());
+            }
+        }
         let intersection: BTreeSet<String> = self
             .settings
             .integrations
             .default_publish_publications
             .iter()
-            .filter(|u| live_uris.contains(*u))
+            .filter(|u| live_ids.contains(*u))
             .cloned()
             .collect();
         if intersection.is_empty() {
-            live_uris
+            live_ids
         } else {
             intersection
         }
@@ -3196,7 +3221,11 @@ impl ReferenceUiModel {
     }
 
     pub fn set_atproto_publishing_enabled(&mut self, enabled: bool) {
-        self.settings.integrations.atproto_publishing_enabled = enabled;
+        self.settings.integrations.publishing.atproto_publishing_enabled = enabled;
+    }
+
+    pub fn set_substack_publishing_enabled(&mut self, enabled: bool) {
+        self.settings.integrations.publishing.substack_publishing_enabled = enabled;
     }
 
     pub fn set_default_publish_publications(&mut self, uris: Vec<String>) {

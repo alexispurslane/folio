@@ -1,0 +1,484 @@
+//! Substack publication configuration, browser-extension discovery, CPU block PNG rasterization,
+//! and one-shot loopback bridge publishing for `FolioApp`.
+
+use super::integrations_ops::{
+    IntegrationsAction, PublishFinishedPayload, run_unified_publish_job,
+};
+use super::widgets::open_url_in_browser;
+use super::{FolioApp, Message};
+use folio_core::SubstackDraftLink;
+use folio_integrations::atproto::PublicationPublishResult;
+use folio_integrations::publish::{CommonBlock, CommonPublishDoc};
+use folio_integrations::substack::{
+    DiscoveredSubstackPublication, RasterizedBlockImage, SubstackAccountConfig,
+    SubstackBridgeServer, SubstackBuildArgs, SubstackPublishOutcome, SubstackPublication,
+    build_substack_draft_payload, substack_blocks_requiring_rasterization,
+};
+use folio_typo::FontLibrary;
+use folio_typo::block_raster::{BlockRasterOptions, rasterize_math_png, rasterize_table_png};
+use iced::Task;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Stable semantic widget IDs for the Substack row in `Settings > Integrations` and the
+/// pre-publish fallback notice inside the unified `Publish` modal.
+pub const SETTINGS_SUBSTACK_CONNECT_ID: &str = "settings-substack-connect";
+pub const SETTINGS_SUBSTACK_CHECKBOX_ID: &str = "settings-substack-checkbox";
+pub const SETTINGS_SUBSTACK_ADD_ID: &str = "settings-substack-add";
+pub const SETTINGS_SUBSTACK_DISCONNECT_ID: &str = "settings-substack-disconnect";
+pub const SUBSTACK_URL_INPUT_ID: &str = "substack-url-input";
+pub const SUBSTACK_NAME_INPUT_ID: &str = "substack-name-input";
+pub const SUBSTACK_ADD_SUBMIT_ID: &str = "substack-add-submit";
+pub const SUBSTACK_DETECT_BROWSER_ID: &str = "substack-detect-browser";
+pub const SUBSTACK_CONNECT_CANCEL_ID: &str = "substack-connect-cancel";
+pub const PUBLISH_SUBSTACK_NOTICE_ID: &str = "publish-substack-notice";
+
+const SUBSTACK_BRIDGE_TIMEOUT: Duration = Duration::from_secs(120);
+const SUBSTACK_DETECT_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Owned Substack publication config and ephemeral setup/detection state on `FolioApp`.
+#[derive(Default)]
+pub struct SubstackUiState {
+    pub(super) config_path: Option<PathBuf>,
+    pub(super) config: SubstackAccountConfig,
+    pub(super) connect_form_open: bool,
+    pub(super) url_input: String,
+    pub(super) name_input: String,
+    pub(super) status_message: Option<String>,
+    pub(super) status_is_error: bool,
+    pub(super) detect_seq: u64,
+    pub(super) detect_completed_seq: u64,
+}
+
+impl SubstackUiState {
+    pub(super) fn new(config_path: Option<PathBuf>, config: SubstackAccountConfig) -> Self {
+        Self {
+            config_path,
+            config,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn is_detect_in_flight(&self) -> bool {
+        self.detect_seq > self.detect_completed_seq
+    }
+
+    pub(super) fn reset_connect_form(&mut self) {
+        self.connect_form_open = false;
+        self.url_input.clear();
+        self.name_input.clear();
+        self.status_message = None;
+        self.status_is_error = false;
+    }
+}
+
+/// Prepared off-thread Substack sub-job bundled inside a unified publish submission.
+pub(super) struct PreparedSubstackSubJob {
+    pub(super) publications: Vec<SubstackPublication>,
+    pub(super) existing_drafts: BTreeMap<String, SubstackDraftLink>,
+    pub(super) fonts: FontLibrary,
+}
+
+/// Resolves the Substack config persistence path (`FOLIO_SUBSTACK_CONFIG_PATH` ->
+/// `<settings_dir>/substack_config.json` in isolated tests -> `SubstackAccountConfig::default_path()`).
+#[must_use]
+pub fn resolve_substack_config_path(settings_path: Option<&Path>) -> Option<PathBuf> {
+    if let Some(override_path) = std::env::var_os("FOLIO_SUBSTACK_CONFIG_PATH")
+        && !override_path.is_empty()
+    {
+        return Some(PathBuf::from(override_path));
+    }
+    if super::integrations_ops::is_isolated_settings_path(settings_path)
+        && let Some(parent) = settings_path.and_then(Path::parent)
+    {
+        return Some(parent.join("substack_config.json"));
+    }
+    SubstackAccountConfig::default_path()
+}
+
+/// Rasterizes all Markdown tables and over-limit display math blocks in `doc` to crisp high-DPI
+/// PNGs on a background thread using `folio-typo::block_raster`.
+pub(super) fn rasterize_substack_blocks(
+    doc: &CommonPublishDoc,
+    fonts: &FontLibrary,
+) -> Result<BTreeMap<usize, RasterizedBlockImage>, String> {
+    let indices = substack_blocks_requiring_rasterization(doc);
+    if indices.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let opts = BlockRasterOptions::default();
+    let mut out = BTreeMap::new();
+    for idx in indices {
+        let Some(block) = doc.blocks.get(idx) else {
+            continue;
+        };
+        let rendered = match block {
+            CommonBlock::Table { headers, rows } => {
+                let header_texts: Vec<String> = headers.iter().map(|c| c.plaintext.clone()).collect();
+                let row_texts: Vec<Vec<String>> = rows
+                    .iter()
+                    .map(|r| r.iter().map(|c| c.plaintext.clone()).collect())
+                    .collect();
+                rasterize_table_png(&header_texts, &row_texts, fonts, &opts)?
+            }
+            CommonBlock::MathBlock { tex } => rasterize_math_png(tex, fonts, &opts)?,
+            _ => continue,
+        };
+        out.insert(
+            idx,
+            RasterizedBlockImage {
+                png_bytes: rendered.png_bytes,
+                width: rendered.width,
+                height: rendered.height,
+            },
+        );
+    }
+    Ok(out)
+}
+
+/// Executes a prepared Substack publish sub-job off the UI thread, handing each publication's
+/// one-shot `#folio_job` URL to `open_handoff`.
+pub(super) fn run_substack_publish_subjob<F>(
+    sub_job: &PreparedSubstackSubJob,
+    doc: &CommonPublishDoc,
+    now_iso8601: &str,
+    mut open_handoff: F,
+) -> Vec<SubstackPublishOutcome>
+where
+    F: FnMut(String),
+{
+    let rasterized = match rasterize_substack_blocks(doc, &sub_job.fonts) {
+        Ok(map) => map,
+        Err(err) => {
+            return sub_job
+                .publications
+                .iter()
+                .map(|pub_rec| SubstackPublishOutcome {
+                    target_id: pub_rec.id.clone(),
+                    publication_url: pub_rec.url.clone(),
+                    publication_name: pub_rec.name.clone(),
+                    outcome: Err(format!("Failed to render Substack block image: {err}")),
+                })
+                .collect();
+        }
+    };
+
+    let ctx = SubstackDraftContext {
+        doc,
+        rasterized: &rasterized,
+        now_iso8601,
+    };
+    let mut outcomes = Vec::with_capacity(sub_job.publications.len());
+    for pub_rec in &sub_job.publications {
+        let existing = sub_job.existing_drafts.get(&pub_rec.url);
+        let outcome = run_single_substack_draft(&ctx, pub_rec, existing, &mut open_handoff);
+        outcomes.push(SubstackPublishOutcome {
+            target_id: pub_rec.id.clone(),
+            publication_url: pub_rec.url.clone(),
+            publication_name: pub_rec.name.clone(),
+            outcome,
+        });
+    }
+    outcomes
+}
+
+struct SubstackDraftContext<'a> {
+    doc: &'a CommonPublishDoc,
+    rasterized: &'a BTreeMap<usize, RasterizedBlockImage>,
+    now_iso8601: &'a str,
+}
+
+fn run_single_substack_draft<F>(
+    ctx: &SubstackDraftContext<'_>,
+    pub_rec: &SubstackPublication,
+    existing: Option<&SubstackDraftLink>,
+    open_handoff: &mut F,
+) -> Result<SubstackDraftLink, String>
+where
+    F: FnMut(String),
+{
+    let (payload, _notice) = build_substack_draft_payload(&SubstackBuildArgs {
+        doc: ctx.doc,
+        publication_url: &pub_rec.url,
+        existing_draft_id: existing.map(|e| e.draft_id.as_str()),
+        rasterized_blocks: ctx.rasterized,
+    })
+    .map_err(|e| e.to_string())?;
+    let server = SubstackBridgeServer::start_draft_job(payload).map_err(|e| e.to_string())?;
+    open_handoff(server.handoff_url().to_owned());
+    let result = server
+        .wait_for_draft_result(SUBSTACK_BRIDGE_TIMEOUT)
+        .map_err(|e| e.to_string())?;
+    Ok(SubstackDraftLink {
+        publication_url: pub_rec.url.clone(),
+        draft_id: result.draft_id,
+        draft_url: result.draft_url,
+        post_url: result
+            .post_url
+            .or_else(|| existing.and_then(|e| e.post_url.clone())),
+        created_at: existing
+            .map(|e| e.created_at.clone())
+            .unwrap_or_else(|| ctx.now_iso8601.to_owned()),
+        updated_at: ctx.now_iso8601.to_owned(),
+    })
+}
+
+fn run_substack_browser_detect_blocking() -> Result<Vec<DiscoveredSubstackPublication>, String> {
+    let server = SubstackBridgeServer::start_discover_job().map_err(|e| e.to_string())?;
+    open_url_in_browser(server.handoff_url());
+    server
+        .wait_for_discover_result(SUBSTACK_DETECT_TIMEOUT)
+        .map_err(|e| e.to_string())
+}
+
+impl FolioApp {
+    /// Returns `true` when Substack publishing is configured and enabled in Settings.
+    #[must_use]
+    pub fn is_substack_publish_available(&self) -> bool {
+        !self.substack_ui.config.publications.is_empty()
+            && self
+                .settings
+                .integrations
+                .publishing
+                .substack_publishing_enabled
+    }
+
+    /// Single-owner predicate controlling titlebar `Publish`, Command Palette `Publish`, and
+    /// `ActiveOverlay::Publish` across all publishing targets (ATProto and Substack).
+    #[must_use]
+    pub fn is_publish_available(&self) -> bool {
+        self.is_atproto_publish_available() || self.is_substack_publish_available()
+    }
+
+    /// Returns the persisted Substack configuration currently loaded on `FolioApp`.
+    #[must_use]
+    pub fn substack_config(&self) -> &SubstackAccountConfig {
+        &self.substack_ui.config
+    }
+
+    /// Returns the resolved Substack configuration file path, if any.
+    #[must_use]
+    pub fn substack_config_path(&self) -> Option<&Path> {
+        self.substack_ui.config_path.as_deref()
+    }
+
+    pub(super) fn save_substack_config(&self) {
+        let Some(path) = self.substack_ui.config_path.as_deref() else {
+            return;
+        };
+        if self.substack_ui.config.publications.is_empty() {
+            let _ = SubstackAccountConfig::delete(path);
+        } else {
+            let _ = self.substack_ui.config.save(path);
+        }
+    }
+
+    /// Deterministically installs a Substack configuration in headless tests.
+    pub fn set_substack_config_for_tests(&mut self, config: SubstackAccountConfig) {
+        self.substack_ui.reset_connect_form();
+        self.substack_ui.config = config;
+        if self.substack_ui.config.publications.is_empty() {
+            self.overlay.close_publish();
+        }
+        self.save_substack_config();
+    }
+
+    /// Deterministically completes a unified ATProto + Substack publish in headless tests.
+    pub fn complete_unified_publish_for_tests(
+        &mut self,
+        atproto_results: Vec<PublicationPublishResult>,
+        substack_results: Vec<SubstackPublishOutcome>,
+    ) {
+        let Some(doc_id) = self.overlay.as_publish().map(|d| d.doc_id) else {
+            return;
+        };
+        let seq = self.atproto_ui.publish_seq;
+        let _ = self.handle_publish_finished(PublishFinishedPayload {
+            seq,
+            doc_id,
+            updated_credentials: None,
+            results: atproto_results,
+            substack_results,
+        });
+    }
+
+    /// Submits the open unified `Publish` modal against live/mock ATProto and Substack targets,
+    /// calling `open_handoff(url)` instead of launching the OS browser.
+    pub async fn drive_publish_submit_with_browser_hook_async<F>(&mut self, open_handoff: F)
+    where
+        F: FnMut(String) + Send + 'static,
+    {
+        let Some(job) = self.prepare_publish_job() else {
+            return;
+        };
+        let seq = job.seq;
+        let doc_id = job.doc_id;
+        let (updated_credentials, results, substack_results) =
+            run_unified_publish_job(job, open_handoff).await;
+        let _ = self.update(Message::Integrations(IntegrationsAction::PublishFinished {
+            seq,
+            doc_id,
+            updated_credentials,
+            results,
+            substack_results,
+        }));
+    }
+
+    pub(super) fn update_substack_action(&mut self, action: IntegrationsAction) -> Task<Message> {
+        match action {
+            IntegrationsAction::SetSubstackPublishingEnabled(enabled) => {
+                self.settings
+                    .integrations
+                    .publishing
+                    .substack_publishing_enabled = enabled;
+                self.persist_settings();
+                if !enabled {
+                    self.overlay.close_publish();
+                }
+                Task::none()
+            }
+            IntegrationsAction::OpenSubstackConnectForm => {
+                self.substack_ui.connect_form_open = true;
+                self.substack_ui.status_message = None;
+                self.substack_ui.status_is_error = false;
+                self.focus_chrome_input(SUBSTACK_URL_INPUT_ID)
+            }
+            IntegrationsAction::CancelSubstackConnectForm => {
+                self.substack_ui.detect_seq = self.substack_ui.detect_seq.saturating_add(1);
+                self.substack_ui.detect_completed_seq = self.substack_ui.detect_seq;
+                self.substack_ui.reset_connect_form();
+                Task::none()
+            }
+            IntegrationsAction::SubstackUrlChanged(v) => {
+                self.substack_ui.url_input = v;
+                Task::none()
+            }
+            IntegrationsAction::SubstackNameChanged(v) => {
+                self.substack_ui.name_input = v;
+                Task::none()
+            }
+            IntegrationsAction::AddSubstackPublication => self.add_substack_publication(),
+            IntegrationsAction::RemoveSubstackPublication(id) => {
+                self.remove_substack_publication(&id)
+            }
+            IntegrationsAction::DisconnectSubstack => self.disconnect_substack(),
+            IntegrationsAction::StartSubstackBrowserDetect => self.start_substack_browser_detect(),
+            IntegrationsAction::SubstackDetectFinished { seq, result } => {
+                self.handle_substack_detect_finished(seq, result)
+            }
+            _ => Task::none(),
+        }
+    }
+
+    fn add_substack_publication(&mut self) -> Task<Message> {
+        let name_opt = Some(self.substack_ui.name_input.as_str());
+        match SubstackPublication::from_url(&self.substack_ui.url_input, name_opt) {
+            Ok(pub_rec) => {
+                let name = pub_rec.name.clone();
+                self.substack_ui.config.upsert_publication(pub_rec);
+                self.save_substack_config();
+                self.substack_ui.reset_connect_form();
+                self.status_toast = format!("Added Substack publication {name}");
+                Task::none()
+            }
+            Err(err) => {
+                self.substack_ui.status_message = Some(err.to_string());
+                self.substack_ui.status_is_error = true;
+                self.focus_chrome_input(SUBSTACK_URL_INPUT_ID)
+            }
+        }
+    }
+
+    fn remove_substack_publication(&mut self, id: &str) -> Task<Message> {
+        let before = self.substack_ui.config.publications.len();
+        self.substack_ui.config.publications.retain(|p| p.id != id);
+        if self.substack_ui.config.publications.len() != before {
+            self.save_substack_config();
+            if self.substack_ui.config.publications.is_empty() {
+                self.overlay.close_publish();
+            }
+        }
+        Task::none()
+    }
+
+    fn disconnect_substack(&mut self) -> Task<Message> {
+        self.substack_ui.detect_seq = self.substack_ui.detect_seq.saturating_add(1);
+        self.substack_ui.detect_completed_seq = self.substack_ui.detect_seq;
+        self.substack_ui.config.publications.clear();
+        self.substack_ui.reset_connect_form();
+        self.overlay.close_publish();
+        self.save_substack_config();
+        self.status_toast = "Disconnected Substack".into();
+        Task::none()
+    }
+
+    fn start_substack_browser_detect(&mut self) -> Task<Message> {
+        if self.substack_ui.is_detect_in_flight() {
+            return Task::none();
+        }
+        self.substack_ui.detect_seq = self.substack_ui.detect_seq.saturating_add(1);
+        let seq = self.substack_ui.detect_seq;
+        self.substack_ui.status_message =
+            Some("Waiting for the Folio Substack browser extension…".into());
+        self.substack_ui.status_is_error = false;
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(run_substack_browser_detect_blocking)
+                    .await
+                    .unwrap_or_else(|_| Err("Substack browser detection task failed".into()))
+            },
+            move |result| {
+                Message::Integrations(IntegrationsAction::SubstackDetectFinished { seq, result })
+            },
+        )
+    }
+
+    fn handle_substack_detect_finished(
+        &mut self,
+        seq: u64,
+        result: Result<Vec<DiscoveredSubstackPublication>, String>,
+    ) -> Task<Message> {
+        if seq != self.substack_ui.detect_seq {
+            return Task::none();
+        }
+        self.substack_ui.detect_completed_seq = seq;
+        match result {
+            Ok(discovered) => {
+                let mut added = 0usize;
+                for item in discovered {
+                    if let Ok(pub_rec) =
+                        SubstackPublication::from_url(&item.url, Some(item.name.as_str()))
+                    {
+                        self.substack_ui.config.upsert_publication(pub_rec);
+                        added += 1;
+                    }
+                }
+                if added == 0 {
+                    self.substack_ui.status_message = Some(
+                        "No Substack publications were returned. Sign in to Substack in your browser or enter the URL manually."
+                            .into(),
+                    );
+                    self.substack_ui.status_is_error = true;
+                } else {
+                    self.save_substack_config();
+                    self.substack_ui.reset_connect_form();
+                    self.status_toast = format!(
+                        "Connected {added} Substack {}",
+                        if added == 1 {
+                            "publication"
+                        } else {
+                            "publications"
+                        }
+                    );
+                }
+            }
+            Err(err) => {
+                self.substack_ui.status_message = Some(err.clone());
+                self.substack_ui.status_is_error = true;
+                self.status_toast = format!("Substack detection failed: {err}");
+            }
+        }
+        Task::none()
+    }
+}

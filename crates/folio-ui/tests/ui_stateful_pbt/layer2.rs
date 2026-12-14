@@ -16,6 +16,9 @@ use folio_integrations::atproto::{
     PublicationFormat, PublicationPublishResult, ScannedPublication,
 };
 use folio_integrations::firefox_sync::{FirefoxSyncCredentials, SyncEndpoints};
+use folio_integrations::substack::{
+    SubstackAccountConfig, SubstackPublishOutcome, SubstackPublication,
+};
 use folio_typo::AlignmentMode;
 use folio_ui::app::{
     ATPROTO_HANDLE_INPUT_ID, ATPROTO_LEGACY_SUBMIT_ID, ATPROTO_OAUTH_START_ID,
@@ -31,15 +34,18 @@ use folio_ui::app::{
     METADATA_FIELD_CONTACT_ID, METADATA_FIELD_CREDIT_ID, METADATA_FIELD_DRAFT_ID,
     METADATA_TOGGLE_SECONDARY_ID, Message, PUBLISH_CANCEL_ID, PUBLISH_CLOSE_ID,
     PUBLISH_DESCRIPTION_INPUT_ID, PUBLISH_DIALOG_ID, PUBLISH_REFRESH_PUBLICATIONS_ID,
-    PUBLISH_SUBMIT_ID, PUBLISH_TITLE_INPUT_ID, RIGHT_TAB_ENTITIES_ID, RightDrawer,
-    SEARCH_BLOCK_SCOPE_TRIGGER_ID, SELECTION_LINK_BUTTON_ID, SELECTION_LINK_INPUT_ID,
+    PUBLISH_SUBMIT_ID, PUBLISH_SUBSTACK_NOTICE_ID, PUBLISH_TITLE_INPUT_ID, RIGHT_TAB_ENTITIES_ID,
+    RightDrawer, SEARCH_BLOCK_SCOPE_TRIGGER_ID, SELECTION_LINK_BUTTON_ID, SELECTION_LINK_INPUT_ID,
     SELECTION_TOOLBAR_ID, SESSION_TIMER_POPOVER_ID, SETTINGS_ATPROTO_CHECKBOX_ID,
     SETTINGS_ATPROTO_DISCONNECT_ID, SETTINGS_ATPROTO_SIGNIN_ID, SETTINGS_FIREFOX_DISCONNECT_ID,
     SETTINGS_FIREFOX_SIGNIN_ID, SETTINGS_FIREFOX_SYNC_CHECKBOX_ID,
-    SETTINGS_LOCAL_FIREFOX_CHECKBOX_ID, SETTINGS_NAV_INTEGRATIONS_ID,
-    STATUS_AUTOSAVE_INDICATOR_ID, STATUS_SESSION_TIMER_TRIGGER_ID, SettingsTab,
-    TITLEBAR_PUBLISH_ID, UNSAVED_CHANGES_DIALOG_ID, UNSAVED_DIALOG_CANCEL_ID,
-    UNSAVED_DIALOG_DISCARD_ID, UNSAVED_DIALOG_SAVE_ID, tab_autosaved_dot_id, tab_dirty_dot_id,
+    SETTINGS_LOCAL_FIREFOX_CHECKBOX_ID, SETTINGS_NAV_INTEGRATIONS_ID, SETTINGS_SUBSTACK_ADD_ID,
+    SETTINGS_SUBSTACK_CHECKBOX_ID, SETTINGS_SUBSTACK_CONNECT_ID, SETTINGS_SUBSTACK_DISCONNECT_ID,
+    STATUS_AUTOSAVE_INDICATOR_ID, STATUS_SESSION_TIMER_TRIGGER_ID, SUBSTACK_ADD_SUBMIT_ID,
+    SUBSTACK_CONNECT_CANCEL_ID, SUBSTACK_DETECT_BROWSER_ID, SUBSTACK_NAME_INPUT_ID,
+    SUBSTACK_URL_INPUT_ID, SettingsTab, TITLEBAR_PUBLISH_ID, UNSAVED_CHANGES_DIALOG_ID,
+    UNSAVED_DIALOG_CANCEL_ID, UNSAVED_DIALOG_DISCARD_ID, UNSAVED_DIALOG_SAVE_ID,
+    tab_autosaved_dot_id, tab_dirty_dot_id,
 };
 use folio_ui::block_picker::BLOCK_PICKER_GROUP_SCRIPT_ID;
 use folio_ui::{DocumentSignal, PaneId, PaneRect, PaperTheme, VisibleBlockRect, VisibleLinkRect};
@@ -213,7 +219,7 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
         2 => any::<bool>().prop_map(|cancel_via_escape| {
             ViewInteraction::AutosaveAndUnsavedDialog { cancel_via_escape }
         }),
-        1 => (0u8..4u8).prop_map(ViewInteraction::ExerciseIntegrationsSettings),
+        1 => (0u8..5u8).prop_map(ViewInteraction::ExerciseIntegrationsSettings),
         1 => any::<bool>().prop_map(|dismiss_via_escape| {
             ViewInteraction::ExercisePublishModal { dismiss_via_escape }
         }),
@@ -813,8 +819,8 @@ fn assert_iced_publish_overlay_state(
     assert_eq!(
         sim.find(iced_test::selector::id(TITLEBAR_PUBLISH_ID))
             .is_ok(),
-        app.is_atproto_publish_available(),
-        "step {step}: titlebar-publish visibility must match is_atproto_publish_available()"
+        app.is_publish_available(),
+        "step {step}: titlebar-publish visibility must match is_publish_available()"
     );
     assert_eq!(
         sim.find(iced_test::selector::id(PUBLISH_DIALOG_ID)).is_ok(),
@@ -975,6 +981,27 @@ fn assert_settings_integrations_tab(
         sim.find(iced_test::selector::id(SETTINGS_ATPROTO_SIGNIN_ID))
             .is_ok(),
         !at_signed_in
+    );
+    let sub_connected = !app.substack_config().publications.is_empty();
+    assert_eq!(
+        sim.find(iced_test::selector::id(SETTINGS_SUBSTACK_CHECKBOX_ID))
+            .is_ok(),
+        sub_connected
+    );
+    assert_eq!(
+        sim.find(iced_test::selector::id(SETTINGS_SUBSTACK_ADD_ID))
+            .is_ok(),
+        sub_connected
+    );
+    assert_eq!(
+        sim.find(iced_test::selector::id(SETTINGS_SUBSTACK_DISCONNECT_ID))
+            .is_ok(),
+        sub_connected
+    );
+    assert_eq!(
+        sim.find(iced_test::selector::id(SETTINGS_SUBSTACK_CONNECT_ID))
+            .is_ok(),
+        !sub_connected
     );
 }
 
@@ -3414,7 +3441,7 @@ fn layer2_autosave_dots_status_bar_and_save_dialog_work_through_live_view() {
 
 fn run_integrations_settings_view_interaction(app: &mut FolioApp, step: usize, mode: u8) {
     open_settings_tab_via_ui(app, SettingsTab::Integrations);
-    match mode % 4 {
+    match mode % 5 {
         0 => {
             let local_before = app.settings.integrations.local_firefox_archive_enabled;
             click_id_through_view(app, SETTINGS_LOCAL_FIREFOX_CHECKBOX_ID)
@@ -3468,11 +3495,11 @@ fn run_integrations_settings_view_interaction(app: &mut FolioApp, step: usize, m
                 .expect("disconnect Firefox Sync via Settings UI");
             assert!(!app.is_firefox_sync_signed_in());
         }
-        _ => {
+        3 => {
             if app.atproto_session().is_none() {
                 let _ = install_l2_atproto_session(app);
             }
-            let enabled_before = app.settings.integrations.atproto_publishing_enabled;
+            let enabled_before = app.settings.integrations.publishing.atproto_publishing_enabled;
             click_id_through_view(app, SETTINGS_ATPROTO_CHECKBOX_ID)
                 .expect("toggle ATProto publishing checkbox");
             assert_eq!(app.is_atproto_publish_available(), !enabled_before);
@@ -3480,11 +3507,60 @@ fn run_integrations_settings_view_interaction(app: &mut FolioApp, step: usize, m
             assert!(sim.find(iced_test::selector::id(SETTINGS_ATPROTO_SIGNIN_ID)).is_err());
             assert_eq!(
                 sim.find(iced_test::selector::id(TITLEBAR_PUBLISH_ID)).is_ok(),
-                !enabled_before
+                app.is_publish_available()
             );
+        }
+        _ => {
+            exercise_substack_settings_row_via_ui(app, step);
         }
     }
     dismiss_overlays_via_ui(app);
+}
+
+fn exercise_substack_settings_row_via_ui(app: &mut FolioApp, step: usize) {
+    if !app.substack_config().publications.is_empty() {
+        click_id_through_view(app, SETTINGS_SUBSTACK_DISCONNECT_ID)
+            .expect("disconnect Substack before inline connect check");
+    }
+    click_id_through_view(app, SETTINGS_SUBSTACK_CONNECT_ID)
+        .expect("open inline Substack connect form");
+    {
+        let mut sim = build_sim(app);
+        for id in [
+            SUBSTACK_URL_INPUT_ID,
+            SUBSTACK_NAME_INPUT_ID,
+            SUBSTACK_ADD_SUBMIT_ID,
+            SUBSTACK_DETECT_BROWSER_ID,
+            SUBSTACK_CONNECT_CANCEL_ID,
+        ] {
+            assert!(
+                sim.find(iced_test::selector::id(id)).is_ok(),
+                "step {step}: Substack connect form missing widget {id}"
+            );
+        }
+    }
+    replace_text_in_input_via_ui(app, SUBSTACK_URL_INPUT_ID, "alexis.substack.com");
+    replace_text_in_input_via_ui(app, SUBSTACK_NAME_INPUT_ID, "Alexis Notes");
+    click_id_through_view(app, SUBSTACK_ADD_SUBMIT_ID).expect("add Substack publication");
+    assert_eq!(app.substack_config().publications.len(), 1);
+    assert_eq!(
+        app.substack_config().publications[0].url,
+        "https://alexis.substack.com"
+    );
+    let enabled_before = app.settings.integrations.publishing.substack_publishing_enabled;
+    click_id_through_view(app, SETTINGS_SUBSTACK_CHECKBOX_ID)
+        .expect("toggle Substack publishing checkbox");
+    assert_eq!(app.is_substack_publish_available(), !enabled_before);
+    {
+        let mut sim = build_sim(app);
+        assert_eq!(
+            sim.find(iced_test::selector::id(TITLEBAR_PUBLISH_ID)).is_ok(),
+            app.is_publish_available()
+        );
+    }
+    click_id_through_view(app, SETTINGS_SUBSTACK_DISCONNECT_ID)
+        .expect("disconnect Substack via Settings UI");
+    assert!(app.substack_config().publications.is_empty());
 }
 
 fn run_publish_modal_view_interaction(
@@ -3550,8 +3626,9 @@ fn install_l2_atproto_session(app: &mut FolioApp) -> (String, String) {
 }
 
 fn ensure_l2_atproto_publish_ready(app: &mut FolioApp) -> (String, String) {
+    app.set_substack_config_for_tests(SubstackAccountConfig::default());
     let pair = install_l2_atproto_session(app);
-    if !app.settings.integrations.atproto_publishing_enabled {
+    if !app.settings.integrations.publishing.atproto_publishing_enabled {
         let _ = app.update(Message::Integrations(
             folio_ui::app::IntegrationsAction::SetAtprotoPublishingEnabled(true),
         ));
@@ -3654,6 +3731,7 @@ fn layer2_integrations_settings_and_publish_modal_work_through_live_view() {
         ViewInteraction::ExerciseIntegrationsSettings(1),
         ViewInteraction::ExerciseIntegrationsSettings(2),
         ViewInteraction::ExerciseIntegrationsSettings(3),
+        ViewInteraction::ExerciseIntegrationsSettings(4),
         ViewInteraction::ExercisePublishModal {
             dismiss_via_escape: true,
         },
@@ -3663,4 +3741,134 @@ fn layer2_integrations_settings_and_publish_modal_work_through_live_view() {
         ViewInteraction::ExerciseIntegrationsSettings(1),
     ];
     replay_layer2_interactions(&interactions);
+}
+
+#[test]
+fn layer2_substack_settings_and_unified_publish_modal_work_through_live_view() {
+    ensure_cpu_simulator_backend();
+    let dir = TempDir::new().expect("tempdir");
+    let (paths, _, _) = setup_fixtures(dir.path(), false);
+    let essay_path = dir.path().join("unified-l2.md");
+    std::fs::write(
+        &essay_path,
+        "# Unified L2 Essay\n\nInline math $E = mc^2$ in prose.\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n",
+    )
+    .expect("write essay");
+    let mut app = boot_headless_app(
+        paths.settings_path.clone(),
+        paths.personal_dict_path.clone(),
+        paths.citations_db_path.clone(),
+        vec![essay_path],
+    );
+    let (pub_leaflet, pub_custom) = install_l2_atproto_session(&mut app);
+
+    // Connect Substack via live Settings > Integrations clicks and text input.
+    open_settings_tab_via_ui(&mut app, SettingsTab::Integrations);
+    click_id_through_view(&mut app, SETTINGS_SUBSTACK_CONNECT_ID).expect("open Substack connect");
+    replace_text_in_input_via_ui(&mut app, SUBSTACK_URL_INPUT_ID, "alexis.substack.com");
+    replace_text_in_input_via_ui(&mut app, SUBSTACK_NAME_INPUT_ID, "Alexis Notes");
+    click_id_through_view(&mut app, SUBSTACK_ADD_SUBMIT_ID).expect("submit Substack add");
+    let sub_pub = SubstackPublication::from_url("https://alexis.substack.com", Some("Alexis Notes"))
+        .expect("valid substack");
+    assert_eq!(app.substack_config().publications, vec![sub_pub.clone()]);
+    assert!(app.is_substack_publish_available());
+    assert!(app.is_publish_available());
+    dismiss_overlays_via_ui(&mut app);
+
+    // Open unified Publish modal via live titlebar click and verify both ATProto + Substack rows
+    // and the pre-publish Substack fallback notice.
+    click_id_through_view(&mut app, TITLEBAR_PUBLISH_ID).expect("click titlebar Publish");
+    assert!(app.is_publish_dialog_open());
+    {
+        let mut sim = build_sim(&app);
+        for id in [
+            PUBLISH_DIALOG_ID,
+            "publish-pub-row-0",
+            "publish-pub-row-1",
+            "publish-pub-row-2",
+            "publish-pub-check-0",
+            "publish-pub-check-1",
+            "publish-pub-check-2",
+            PUBLISH_SUBSTACK_NOTICE_ID,
+            PUBLISH_SUBMIT_ID,
+        ] {
+            assert!(
+                sim.find(iced_test::selector::id(id)).is_ok(),
+                "unified publish modal missing widget {id}"
+            );
+        }
+    }
+
+    // Unchecking Substack must hide the Substack fallback notice; re-checking must restore it.
+    click_id_through_view(&mut app, "publish-pub-check-2").expect("uncheck Substack");
+    assert!(
+        build_sim(&app)
+            .find(iced_test::selector::id(PUBLISH_SUBSTACK_NOTICE_ID))
+            .is_err(),
+        "unchecking Substack must hide publish-substack-notice"
+    );
+    click_id_through_view(&mut app, "publish-pub-check-2").expect("re-check Substack");
+    assert!(
+        build_sim(&app)
+            .find(iced_test::selector::id(PUBLISH_SUBSTACK_NOTICE_ID))
+            .is_ok(),
+        "re-checking Substack must restore publish-substack-notice"
+    );
+
+    // Uncheck pub_custom so defaults remember Leaflet + Substack together.
+    click_id_through_view(&mut app, "publish-pub-check-1").expect("uncheck custom pub");
+    click_id_through_view(&mut app, PUBLISH_SUBMIT_ID).expect("submit unified Publish");
+    assert_eq!(
+        app.settings.integrations.default_publish_publications,
+        vec![pub_leaflet.clone(), sub_pub.id.clone()]
+    );
+    let _ = pub_custom;
+
+    app.complete_unified_publish_for_tests(
+        vec![PublicationPublishResult {
+            publication_uri: pub_leaflet.clone(),
+            publication_name: "Leaflet Blog".to_owned(),
+            outcome: Ok(folio_core::PublishedPostLink {
+                publication_uri: pub_leaflet,
+                document_uri: "at://did:plc:l2/site.standard.document/3uni".to_owned(),
+                rkey: "3uni".to_owned(),
+                path: "/3uni".to_owned(),
+                format: "leaflet".to_owned(),
+                published_at: "2026-12-13T12:00:00Z".to_owned(),
+                updated_at: "2026-12-13T12:00:00Z".to_owned(),
+                greengale_uri: None,
+            }),
+        }],
+        vec![SubstackPublishOutcome {
+            target_id: sub_pub.id.clone(),
+            publication_url: sub_pub.url.clone(),
+            publication_name: sub_pub.name.clone(),
+            outcome: Ok(folio_core::SubstackDraftLink {
+                publication_url: sub_pub.url.clone(),
+                draft_id: "445566".to_owned(),
+                draft_url: "https://alexis.substack.com/publish/post/445566".to_owned(),
+                post_url: None,
+                created_at: "2026-12-13T12:00:00Z".to_owned(),
+                updated_at: "2026-12-13T12:00:00Z".to_owned(),
+            }),
+        }],
+    );
+    {
+        let mut sim = build_sim(&app);
+        assert!(sim.find("Published").is_ok(), "ATProto row must show Published");
+        assert!(
+            sim.find("Draft ready").is_ok(),
+            "Substack row must show Draft ready"
+        );
+        assert!(
+            sim.find("Update").is_ok(),
+            "sidecar-backed rows must show Update badge"
+        );
+    }
+
+    send_key_through_view(
+        &mut app,
+        key_press_named(keyboard::key::Named::Escape, keyboard::Modifiers::empty()),
+    );
+    assert!(!app.is_publish_dialog_open());
 }

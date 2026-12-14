@@ -22,6 +22,9 @@ use folio_integrations::atproto::{
     PublicationFormat, PublicationPublishResult, ScannedPublication,
 };
 use folio_integrations::firefox_sync::{FirefoxSyncCredentials, SyncEndpoints};
+use folio_integrations::substack::{
+    SubstackAccountConfig, SubstackPublishOutcome, SubstackPublication,
+};
 use folio_ui::app::{
     BlockFlagAction, FileMenuSubmenu, FocusDimmingChoice, FolioApp, FontChoice,
     HeadingAlignmentChoice, IntegrationsAction, LeftDrawer, Message, MetadataAction,
@@ -1982,6 +1985,8 @@ fn execute_chrome_and_relaunch_action(
         | UiAction::ToggleFirefoxSyncEnabled(_)
         | UiAction::SetAtprotoSession { .. }
         | UiAction::ToggleAtprotoPublishingEnabled(_)
+        | UiAction::SetSubstackPublications { .. }
+        | UiAction::ToggleSubstackPublishingEnabled(_)
         | UiAction::PublishWorkflow { .. } => {
             execute_integrations_action(app, model, harness, action);
         }
@@ -2253,6 +2258,7 @@ fn reboot_app_and_model_after_quit(
     let library = model.citation_library.clone();
     let firefox_sync_signed_in = model.firefox_sync_signed_in;
     let atproto_session = model.atproto_session.clone();
+    let substack_publications = model.substack_publications.clone();
     let boot_clock_ms = app.monotonic_clock_ms();
     *model = ReferenceUiModel::boot_with_autosaves(ModelBootState {
         settings: persisted,
@@ -2265,6 +2271,7 @@ fn reboot_app_and_model_after_quit(
         citation_library: library,
         firefox_sync_signed_in,
         atproto_session,
+        substack_publications,
         cli_path,
     });
     model.palette_clock_secs = prev_palette_clock;
@@ -2595,6 +2602,22 @@ fn build_test_atproto_session(pub_set: u8) -> (AtprotoAccountSession, ModelAtpro
     (session, model_acct)
 }
 
+fn build_test_substack_publications(pub_set: u8) -> Vec<SubstackPublication> {
+    match pub_set % 3 {
+        0 => Vec::new(),
+        1 => vec![
+            SubstackPublication::from_url("https://alpha.substack.com", Some("Alpha Notes"))
+                .expect("valid alpha substack"),
+        ],
+        _ => vec![
+            SubstackPublication::from_url("https://alpha.substack.com", Some("Alpha Notes"))
+                .expect("valid alpha substack"),
+            SubstackPublication::from_url("https://notes.example.org", Some("Custom Notes"))
+                .expect("valid custom substack"),
+        ],
+    }
+}
+
 struct PublishWorkflowArgs {
     toggle_mask: u8,
     override_format_slot: Option<u8>,
@@ -2668,6 +2691,42 @@ fn execute_integrations_action(
                 );
             }
         }
+        UiAction::SetSubstackPublications { pub_set } => {
+            let pubs = build_test_substack_publications(*pub_set);
+            if pubs.is_empty() {
+                let _ = app.update(Message::Integrations(
+                    IntegrationsAction::DisconnectSubstack,
+                ));
+                model.substack_publications.clear();
+                assert!(
+                    !app.is_publish_dialog_open(),
+                    "disconnecting Substack must close an open Publish dialog"
+                );
+                if let Some(p) = app.substack_config_path() {
+                    assert!(
+                        !p.exists(),
+                        "disconnecting Substack must remove persisted substack_config.json"
+                    );
+                }
+            } else {
+                app.set_substack_config_for_tests(SubstackAccountConfig {
+                    publications: pubs.clone(),
+                });
+                model.substack_publications = pubs;
+            }
+        }
+        UiAction::ToggleSubstackPublishingEnabled(enabled) => {
+            let _ = app.update(Message::Integrations(
+                IntegrationsAction::SetSubstackPublishingEnabled(*enabled),
+            ));
+            model.set_substack_publishing_enabled(*enabled);
+            if !*enabled {
+                assert!(
+                    !app.is_publish_dialog_open(),
+                    "disabling Substack publishing must close an open Publish dialog"
+                );
+            }
+        }
         UiAction::PublishWorkflow {
             toggle_mask,
             override_format_slot,
@@ -2701,16 +2760,16 @@ fn execute_publish_workflow(
         rkey_seed,
     } = args;
     let _ = app.update(Message::Integrations(IntegrationsAction::OpenPublishDialog));
-    if !model.is_atproto_publish_available() {
+    if !model.is_publish_available() {
         assert!(
             !app.is_publish_dialog_open(),
-            "OpenPublishDialog must stay closed when ATProto publishing is unavailable"
+            "OpenPublishDialog must stay closed when publishing is unavailable"
         );
         return;
     }
     assert!(
         app.is_publish_dialog_open(),
-        "OpenPublishDialog must open ActiveOverlay::Publish when signed in and enabled"
+        "OpenPublishDialog must open ActiveOverlay::Publish when publishing is available"
     );
     let snap = app
         .publish_dialog_snapshot()
@@ -2721,30 +2780,42 @@ fn execute_publish_workflow(
         "Publish dialog initial checked publications diverged from intersection-or-all rule"
     );
 
-    let pubs = model
-        .atproto_session
-        .as_ref()
-        .map(|s| s.publications.clone())
-        .unwrap_or_default();
+    let atproto_pubs = if model.is_atproto_publish_available() {
+        model
+            .atproto_session
+            .as_ref()
+            .map(|s| s.publications.clone())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let substack_pubs = if model.is_substack_publish_available() {
+        model.substack_publications.clone()
+    } else {
+        Vec::new()
+    };
+    let mut all_ids: Vec<String> = atproto_pubs.iter().map(|p| p.at_uri.clone()).collect();
+    all_ids.extend(substack_pubs.iter().map(|p| p.id.clone()));
+
     let mut expected_checked = expected_initial;
-    for (idx, pub_rec) in pubs.iter().enumerate() {
+    for (idx, target_id) in all_ids.iter().enumerate() {
         if (toggle_mask & (1u8 << (idx.min(7)))) != 0 {
-            let next_checked = !expected_checked.contains(&pub_rec.at_uri);
+            let next_checked = !expected_checked.contains(target_id);
             let _ = app.update(Message::Integrations(
                 IntegrationsAction::TogglePublishPublication {
-                    uri: pub_rec.at_uri.clone(),
+                    uri: target_id.clone(),
                     checked: next_checked,
                 },
             ));
             if next_checked {
-                expected_checked.insert(pub_rec.at_uri.clone());
+                expected_checked.insert(target_id.clone());
             } else {
-                expected_checked.remove(&pub_rec.at_uri);
+                expected_checked.remove(target_id);
             }
         }
     }
     if let Some(slot) = override_format_slot
-        && let Some(fallback_pub) = pubs.iter().find(|p| p.format_inferred_by_fallback)
+        && let Some(fallback_pub) = atproto_pubs.iter().find(|p| p.format_inferred_by_fallback)
     {
         let all = PublicationFormat::all();
         let chosen = all[usize::from(slot) % all.len()];
@@ -2764,19 +2835,40 @@ fn execute_publish_workflow(
 
     if submit && !expected_checked.is_empty() {
         let _ = app.update(Message::Integrations(IntegrationsAction::SubmitPublish));
-        let ordered_checked: Vec<String> = pubs
+        let ordered_checked: Vec<String> = all_ids
             .iter()
-            .filter(|p| expected_checked.contains(&p.at_uri))
-            .map(|p| p.at_uri.clone())
+            .filter(|id| expected_checked.contains(*id))
+            .cloned()
             .collect();
         model.set_default_publish_publications(ordered_checked.clone());
 
-        let model_doc_id = model.active_doc_id();
-        let mut results = Vec::new();
-        for (i, uri) in ordered_checked.iter().enumerate() {
-            let pub_rec = pubs.iter().find(|p| &p.at_uri == uri).expect("pub exists");
+        let (atproto_results, substack_results) = build_mock_unified_publish_results(
+            model,
+            &atproto_pubs,
+            &substack_pubs,
+            &ordered_checked,
+            rkey_seed,
+        );
+        app.complete_unified_publish_for_tests(atproto_results, substack_results);
+        let _ = app.update(Message::Integrations(IntegrationsAction::ClosePublishDialog));
+        assert!(!app.is_publish_dialog_open());
+    }
+}
+
+fn build_mock_unified_publish_results(
+    model: &mut ReferenceUiModel,
+    atproto_pubs: &[ModelScannedPublication],
+    substack_pubs: &[SubstackPublication],
+    ordered_checked: &[String],
+    rkey_seed: u32,
+) -> (Vec<PublicationPublishResult>, Vec<SubstackPublishOutcome>) {
+    let model_doc_id = model.active_doc_id();
+    let mut atproto_results = Vec::new();
+    let mut substack_results = Vec::new();
+    for (i, target_id) in ordered_checked.iter().enumerate() {
+        if let Some(pub_rec) = atproto_pubs.iter().find(|p| &p.at_uri == target_id) {
             let eff_fmt = pub_rec.format_override.unwrap_or(pub_rec.detected_format);
-            let existing = model.active_doc().published_posts.get(uri).cloned();
+            let existing = model.active_doc().published_posts.get(target_id).cloned();
             let rkey = existing
                 .as_ref()
                 .map(|e| e.rkey.clone())
@@ -2786,7 +2878,7 @@ fn execute_publish_workflow(
                 .map(|e| e.path.clone())
                 .unwrap_or_else(|| format!("/{rkey}"));
             let link = folio_core::PublishedPostLink {
-                publication_uri: uri.clone(),
+                publication_uri: target_id.clone(),
                 document_uri: format!("at://did:plc:folio-pbt/site.standard.document/{rkey}"),
                 rkey: rkey.clone(),
                 path,
@@ -2800,15 +2892,37 @@ fn execute_publish_workflow(
                     format!("at://did:plc:folio-pbt/app.greengale.document/{rkey}")
                 }),
             };
-            results.push(PublicationPublishResult {
-                publication_uri: uri.clone(),
+            atproto_results.push(PublicationPublishResult {
+                publication_uri: target_id.clone(),
                 publication_name: pub_rec.name.clone(),
                 outcome: Ok(link.clone()),
             });
             model.record_published_post(model_doc_id, link);
+        } else if let Some(sub_pub) = substack_pubs.iter().find(|p| &p.id == target_id) {
+            let existing = model.active_doc().substack_drafts.get(&sub_pub.url).cloned();
+            let draft_id = existing
+                .as_ref()
+                .map(|e| e.draft_id.clone())
+                .unwrap_or_else(|| format!("{}", 900_000 + u64::from(rkey_seed) + i as u64));
+            let link = folio_core::SubstackDraftLink {
+                publication_url: sub_pub.url.clone(),
+                draft_id: draft_id.clone(),
+                draft_url: format!("{}/publish/post/{draft_id}", sub_pub.url),
+                post_url: existing.as_ref().and_then(|e| e.post_url.clone()),
+                created_at: existing
+                    .as_ref()
+                    .map(|e| e.created_at.clone())
+                    .unwrap_or_else(|| "2026-12-13T12:00:00Z".to_owned()),
+                updated_at: format!("2026-12-13T12:02:{:02}Z", rkey_seed % 60),
+            };
+            substack_results.push(SubstackPublishOutcome {
+                target_id: sub_pub.id.clone(),
+                publication_url: sub_pub.url.clone(),
+                publication_name: sub_pub.name.clone(),
+                outcome: Ok(link.clone()),
+            });
+            model.record_substack_draft(model_doc_id, link);
         }
-        app.complete_publish_for_tests(results);
-        let _ = app.update(Message::Integrations(IntegrationsAction::ClosePublishDialog));
-        assert!(!app.is_publish_dialog_open());
     }
+    (atproto_results, substack_results)
 }

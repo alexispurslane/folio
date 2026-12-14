@@ -41,7 +41,8 @@ fn settings_default_to_cua_keymap_and_spellcheck_enabled() {
     assert!(s.document_citations.is_empty());
     assert!(s.integrations.local_firefox_archive_enabled);
     assert!(s.integrations.firefox_sync_enabled);
-    assert!(s.integrations.atproto_publishing_enabled);
+    assert!(s.integrations.publishing.atproto_publishing_enabled);
+    assert!(s.integrations.publishing.substack_publishing_enabled);
     assert!(s.integrations.default_publish_publications.is_empty());
 }
 
@@ -88,10 +89,14 @@ fn settings_round_trip_every_field_through_json_file_atomically() {
         integrations: IntegrationSettings {
             local_firefox_archive_enabled: false,
             firefox_sync_enabled: false,
-            atproto_publishing_enabled: false,
+            publishing: folio_ui::PublishIntegrationSettings {
+                atproto_publishing_enabled: false,
+                substack_publishing_enabled: false,
+            },
             default_publish_publications: vec![
                 "at://did:plc:alice/site.standard.publication/leaflet".into(),
                 "at://did:plc:alice/site.standard.publication/offprint".into(),
+                "substack:https://alice.substack.com".into(),
             ],
         },
         left_drawer_tab: LeftDrawer::Spelling,
@@ -202,7 +207,8 @@ fn settings_migrates_legacy_active_drawer_and_deduplicates_capped_recent_files()
     assert!(s.document_citations.is_empty());
     assert!(s.integrations.local_firefox_archive_enabled);
     assert!(s.integrations.firefox_sync_enabled);
-    assert!(s.integrations.atproto_publishing_enabled);
+    assert!(s.integrations.publishing.atproto_publishing_enabled);
+    assert!(s.integrations.publishing.substack_publishing_enabled);
     assert!(s.integrations.default_publish_publications.is_empty());
 }
 
@@ -1180,6 +1186,7 @@ fn integration_settings_skip_empty_defaults_and_sanitize_order() {
     assert!(default_json.contains("\"local_firefox_archive_enabled\":true"));
     assert!(default_json.contains("\"firefox_sync_enabled\":true"));
     assert!(default_json.contains("\"atproto_publishing_enabled\":true"));
+    assert!(default_json.contains("\"substack_publishing_enabled\":true"));
 
     let dir = tempdir().expect("tempdir");
     let legacy_path = dir.path().join("legacy.json");
@@ -1191,12 +1198,17 @@ fn integration_settings_skip_empty_defaults_and_sanitize_order() {
         integrations: IntegrationSettings {
             local_firefox_archive_enabled: false,
             firefox_sync_enabled: true,
-            atproto_publishing_enabled: false,
+            publishing: folio_ui::PublishIntegrationSettings {
+                atproto_publishing_enabled: false,
+                substack_publishing_enabled: false,
+            },
             default_publish_publications: vec![
                 "  ".into(),
                 " at://did:plc:a/site.standard.publication/one ".into(),
+                "substack:https://alice.substack.com".into(),
                 "at://did:plc:a/site.standard.publication/two".into(),
                 "at://did:plc:a/site.standard.publication/one".into(),
+                "substack:https://alice.substack.com".into(),
                 "".into(),
             ],
         },
@@ -1207,6 +1219,7 @@ fn integration_settings_skip_empty_defaults_and_sanitize_order() {
         dirty.integrations.default_publish_publications,
         vec![
             "at://did:plc:a/site.standard.publication/one".to_owned(),
+            "substack:https://alice.substack.com".to_owned(),
             "at://did:plc:a/site.standard.publication/two".to_owned(),
         ]
     );
@@ -1300,7 +1313,10 @@ mod integration_settings_pbt {
             let cfg = IntegrationSettings {
                 local_firefox_archive_enabled: true,
                 firefox_sync_enabled: true,
-                atproto_publishing_enabled: true,
+                publishing: folio_ui::PublishIntegrationSettings {
+                    atproto_publishing_enabled: true,
+                    substack_publishing_enabled: true,
+                },
                 default_publish_publications: raw_defaults.clone(),
             };
             let cleaned = cfg.clone().sanitized();
