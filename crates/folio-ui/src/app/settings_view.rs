@@ -11,7 +11,7 @@ use folio_cite::{BibliographyPlacement, CitationStyle};
 use folio_core::KeymapMode;
 use folio_typo::{AlignmentMode, ArticleFont, HeadingAlignment, RasterMode};
 use iced::widget::{Id, button, column, container, image, row, scrollable, space, text};
-use iced::{Alignment, Element, Font, Length, Padding};
+use iced::{Alignment, Element, Length, Padding};
 use std::fmt;
 
 /// Wrapper types implementing `Display` cleanly for Folio dropdown controls.
@@ -118,10 +118,7 @@ impl FolioApp {
             row![
                 text(page_title)
                     .size(14.5)
-                    .font(Font {
-                        weight: iced::font::Weight::Semibold,
-                        ..Font::DEFAULT
-                    })
+                    .font(kit::ui_font_semibold())
                     .color(kit::rgba(p.ink)),
                 space::horizontal(),
                 kit::with_id(
@@ -207,10 +204,7 @@ impl FolioApp {
         let sidebar_header = container(
             text("Settings")
                 .size(14.5)
-                .font(Font {
-                    weight: iced::font::Weight::Semibold,
-                    ..Font::DEFAULT
-                })
+                .font(kit::ui_font_semibold())
                 .color(kit::rgba(p.ink)),
         )
         .height(Length::Fixed(48.0))

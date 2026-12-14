@@ -20,7 +20,7 @@ use folio_integrations::substack::{
 use iced::widget::{
     Id, button, checkbox, column, container, image, row, scrollable, space, text,
 };
-use iced::{Alignment, Background, Border, Element, Font, Length};
+use iced::{Alignment, Background, Border, Element, Length};
 
 impl FolioApp {
     pub(super) fn view_publish_dialog<'a>(
@@ -75,10 +75,7 @@ impl FolioApp {
         let mut bar = row![
             text("Publish")
                 .size(15.0)
-                .font(Font {
-                    weight: iced::font::Weight::Semibold,
-                    ..Font::DEFAULT
-                })
+                .font(kit::ui_font_semibold())
                 .color(kit::rgba(p.ink)),
             space::horizontal(),
         ]

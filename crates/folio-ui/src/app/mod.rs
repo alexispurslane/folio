@@ -190,8 +190,14 @@ pub(super) const BOOKMARKS_PAGE_SIZE: usize = 25;
 pub fn run() -> iced::Result {
     let fonts = FontLibrary::load_default();
     let ui_font_faces = fonts.ui_font_faces();
+    let code_font_faces = fonts.code_font_faces();
     let ui_family_static: &'static str = Box::leak(fonts.ui_family.clone().into_boxed_str());
+    let code_family_static: &'static str = Box::leak(fonts.code_family.clone().into_boxed_str());
     let cli_paths: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
+
+    if !ui_font_faces.is_empty() && !code_font_faces.is_empty() {
+        crate::kit::register_ui_fonts(ui_family_static, code_family_static);
+    }
 
     let mut app = iced::application(
         move || FolioApp::boot(fonts.clone(), cli_paths.clone()),
@@ -213,6 +219,9 @@ pub fn run() -> iced::Result {
             app = app.font(Cow::Owned((*bytes).clone()));
         }
         app = app.default_font(Font::with_name(ui_family_static));
+    }
+    for bytes in code_font_faces {
+        app = app.font(Cow::Owned((*bytes).clone()));
     }
 
     app.run()

@@ -19,7 +19,7 @@ use iced::{Alignment, Element, Font, Length, Task};
 
 fn unicode_glyph_font(category: UnicodeCategory) -> Font {
     if category != UnicodeCategory::Emoji {
-        return Font::DEFAULT;
+        return kit::ui_font();
     }
     #[cfg(target_os = "macos")]
     {

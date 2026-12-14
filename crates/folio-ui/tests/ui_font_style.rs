@@ -9,21 +9,15 @@ use std::borrow::Cow;
 use std::fs;
 use tempfile::tempdir;
 
-fn render_text_rgba(
+fn render_font_rgba(
     fonts: &[std::sync::Arc<Vec<u8>>],
-    family: &'static str,
-    style: Style,
+    default_family: &'static str,
+    font: Font,
 ) -> (u32, u32, Vec<u8>) {
     let settings = Settings {
         fonts: fonts.iter().map(|b| Cow::Owned((**b).clone())).collect(),
-        default_font: Font::with_name(family),
+        default_font: Font::with_name(default_family),
         ..Settings::default()
-    };
-
-    let font = Font {
-        family: Family::Name(family),
-        style,
-        ..Font::DEFAULT
     };
     let view: Element<'static, ()> = iced::widget::container(
         iced::widget::text("HHHHHH")
@@ -96,22 +90,48 @@ fn ink_top_minus_bottom_x_shear(w: u32, h: u32, rgba: &[u8]) -> f64 {
 #[test]
 fn iced_renders_bundled_inter_ui_font_upright_for_normal_and_slanted_for_italic() {
     let fonts = folio_typo::FontLibrary::load_default();
-    let ui_faces = fonts.ui_font_faces();
-    assert!(ui_faces.len() >= 2, "expected upright + italic bundled Inter");
-    let family: &'static str = Box::leak(fonts.ui_family.clone().into_boxed_str());
+    let mut all_faces = fonts.ui_font_faces();
+    let code_faces = fonts.code_font_faces();
+    assert!(all_faces.len() >= 2, "expected upright + italic bundled Inter");
+    assert!(!code_faces.is_empty(), "expected upright bundled monospace code font");
+    all_faces.extend(code_faces);
 
-    let (nw, nh, normal_rgba) = render_text_rgba(&ui_faces, family, Style::Normal);
-    let (iw, ih, italic_rgba) = render_text_rgba(&ui_faces, family, Style::Italic);
+    let ui_family: &'static str = Box::leak(fonts.ui_family.clone().into_boxed_str());
+    let code_family: &'static str = Box::leak(fonts.code_family.clone().into_boxed_str());
+    folio_ui::kit::register_ui_fonts(ui_family, code_family);
+
+    let normal_font = Font {
+        family: Family::Name(ui_family),
+        style: Style::Normal,
+        ..Font::DEFAULT
+    };
+    let (nw, nh, normal_rgba) = render_font_rgba(&all_faces, ui_family, normal_font);
+    let (sw, sh, semibold_rgba) =
+        render_font_rgba(&all_faces, ui_family, folio_ui::kit::ui_font_semibold());
+    let (iw, ih, italic_rgba) =
+        render_font_rgba(&all_faces, ui_family, folio_ui::kit::ui_font_italic());
+    let (mw, mh, mono_rgba) =
+        render_font_rgba(&all_faces, ui_family, folio_ui::kit::ui_font_mono());
 
     let normal_shear = ink_top_minus_bottom_x_shear(nw, nh, &normal_rgba);
+    let semibold_shear = ink_top_minus_bottom_x_shear(sw, sh, &semibold_rgba);
     let italic_shear = ink_top_minus_bottom_x_shear(iw, ih, &italic_rgba);
+    let mono_shear = ink_top_minus_bottom_x_shear(mw, mh, &mono_rgba);
 
     assert!(
         normal_shear.abs() < 1.0,
         "Style::Normal UI text must render upright (near-zero shear), got {normal_shear:.2} px"
     );
     assert!(
+        semibold_shear.abs() < 1.0,
+        "kit::ui_font_semibold() must render visible upright ink, got {semibold_shear:.2} px"
+    );
+    assert!(
         italic_shear > 2.0,
-        "Style::Italic UI text must render slanted right at top, got {italic_shear:.2} px"
+        "kit::ui_font_italic() must render slanted right at top, got {italic_shear:.2} px"
+    );
+    assert!(
+        mono_shear.abs() < 1.0,
+        "kit::ui_font_mono() must render visible upright monospace ink, got {mono_shear:.2} px"
     );
 }

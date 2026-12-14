@@ -13,7 +13,7 @@ use folio_core::{
     BlockData, DocPos, DocumentBuffer, DocumentMetadata, DocumentMetadataField, EditOrigin,
 };
 use iced::widget::{Id, button, column, container, opaque, row, space, text, text_editor};
-use iced::{Alignment, Background, Border, Element, Font, Length, Task};
+use iced::{Alignment, Background, Border, Element, Length, Task};
 use std::path::Path;
 
 /// Widget ID for the pinned inline Document Metadata form card.
@@ -757,10 +757,7 @@ fn view_metadata_card_header<'a>(
     row![
         text(title)
             .size(9.5)
-            .font(Font {
-                weight: iced::font::Weight::Semibold,
-                ..Font::DEFAULT
-            })
+            .font(kit::ui_font_semibold())
             .color(kit::rgba(p.muted_ink)),
         space::horizontal(),
         refresh_btn,

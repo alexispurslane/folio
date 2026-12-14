@@ -23,7 +23,7 @@ use folio_core::{
 };
 use iced::futures::stream::{self, Stream};
 use iced::widget::{Id, column, container, row, space, text};
-use iced::{Alignment, Background, Border, Element, Font, Length, Task};
+use iced::{Alignment, Background, Border, Element, Length, Task};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::future::Future;
@@ -1377,10 +1377,7 @@ impl FolioApp {
         let body = column![
             text(heading)
                 .size(15.0)
-                .font(Font {
-                    weight: iced::font::Weight::Semibold,
-                    ..Font::DEFAULT
-                })
+                .font(kit::ui_font_semibold())
                 .color(kit::rgba(p.ink)),
             text(subtitle).size(12.0).color(kit::rgba(p.muted_ink)),
             container(list_col)

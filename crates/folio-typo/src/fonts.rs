@@ -261,13 +261,29 @@ impl FontLibrary {
     /// Iced/cosmic-text registers both upright Regular and true Italic weights without relying on
     /// host system fonts.
     pub fn ui_font_faces(&self) -> Vec<Arc<Vec<u8>>> {
+        self.collect_family_faces(&self.ui_family, true)
+    }
+
+    /// Returns upright raw font file bytes for the bundled monospace code font (`iA Writer Mono`)
+    /// so Iced UI widgets showing paths or code render crisply without host monospace fonts.
+    ///
+    /// Omits italic variable masters whose OS/2 italic bit is cleared (such as
+    /// `iAWriterMonoV-Italic.ttf`) so `fontdb` never mistakes an italic master for Regular.
+    pub fn code_font_faces(&self) -> Vec<Arc<Vec<u8>>> {
+        self.collect_family_faces(&self.code_family, false)
+    }
+
+    fn collect_family_faces(&self, family: &str, include_italic: bool) -> Vec<Arc<Vec<u8>>> {
         let mut upright: Vec<Arc<Vec<u8>>> = Vec::new();
         let mut italic: Vec<Arc<Vec<u8>>> = Vec::new();
         for face in &self.faces {
-            if !face.family_name.eq_ignore_ascii_case(&self.ui_family) {
+            if !face.family_name.eq_ignore_ascii_case(family) {
                 continue;
             }
             let (_, is_italic) = face_style_flags(face);
+            if is_italic && !include_italic {
+                continue;
+            }
             let bucket = if is_italic { &mut italic } else { &mut upright };
             if !bucket.iter().any(|existing| Arc::ptr_eq(existing, &face.data)) {
                 bucket.push(Arc::clone(&face.data));
@@ -303,23 +319,21 @@ impl FontLibrary {
 fn face_style_flags(face: &LoadedFontFace) -> (bool, bool) {
     use skrifa::MetadataProvider as _;
 
+    let name = face
+        .path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let name_italic = name.contains("italic") || name.contains("oblique");
     if let Ok(font_ref) = skrifa::FontRef::new(&face.data) {
         let attrs = font_ref.attributes();
         (
             attrs.weight.value() >= 600.0,
-            !matches!(attrs.style, skrifa::attribute::Style::Normal),
+            name_italic || !matches!(attrs.style, skrifa::attribute::Style::Normal),
         )
     } else {
-        let name = face
-            .path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        (
-            name.contains("bold"),
-            name.contains("italic") || name.contains("oblique"),
-        )
+        (name.contains("bold"), name_italic)
     }
 }
 

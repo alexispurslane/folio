@@ -29,7 +29,7 @@ use iced::keyboard;
 use iced::widget::{
     Id, button, column, container, mouse_area, opaque, row, scrollable, space, text, text_editor,
 };
-use iced::{Alignment, Background, Border, Color, Element, Font, Length, Shadow, Size, Task, Vector};
+use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Size, Task, Vector};
 
 /// Minimum right-margin gutter width (logical pixels) before collapsing to a compact pill.
 pub const MARGIN_GUTTER_MIN_WIDE_PX: f32 = 160.0;
@@ -347,10 +347,7 @@ fn comment_eyebrow<'a>(
         flag_dot(dot_col),
         text(label)
             .size(9.5)
-            .font(Font {
-                weight: iced::font::Weight::Semibold,
-                ..Font::DEFAULT
-            })
+            .font(kit::ui_font_semibold())
             .wrapping(text::Wrapping::None)
             .color(accent),
     ]
@@ -693,10 +690,7 @@ fn render_chain_turn_row<'a>(
     let mut header = row![
         text(author_label.to_owned())
             .size(10.5)
-            .font(Font {
-                weight: iced::font::Weight::Semibold,
-                ..Font::DEFAULT
-            })
+            .font(kit::ui_font_semibold())
             .color(kit::rgba(p.muted_ink)),
     ]
     .spacing(6)
@@ -706,10 +700,7 @@ fn render_chain_turn_row<'a>(
         header = header.push(
             text("Editing")
                 .size(10.0)
-                .font(Font {
-                    weight: iced::font::Weight::Semibold,
-                    ..Font::DEFAULT
-                })
+                .font(kit::ui_font_semibold())
                 .color(kit::rgba(p.accent)),
         );
     } else {

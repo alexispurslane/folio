@@ -30,6 +30,65 @@ use iced::widget::{
 };
 use iced::{Alignment, Background, Border, Color, Element, Font, Length, Shadow, Vector};
 use std::borrow::Borrow;
+use std::sync::OnceLock;
+
+static UI_FONT_FAMILY: OnceLock<&'static str> = OnceLock::new();
+static CODE_FONT_FAMILY: OnceLock<&'static str> = OnceLock::new();
+
+/// Registers Folio's bundled UI sans-serif (`Inter Variable`) and monospace (`iA Writer Mono`)
+/// family names once at startup so styled UI text widgets never fall back to host `Font::DEFAULT`
+/// or `Font::MONOSPACE` aliases that may be absent on minimal Linux systems.
+pub fn register_ui_fonts(ui_family: &'static str, code_family: &'static str) {
+    let _ = UI_FONT_FAMILY.set(ui_family);
+    let _ = CODE_FONT_FAMILY.set(code_family);
+}
+
+/// Primary bundled UI sans-serif font (`Inter Variable`), falling back to `Font::DEFAULT`.
+#[must_use]
+pub fn ui_font() -> Font {
+    UI_FONT_FAMILY
+        .get()
+        .copied()
+        .map(Font::with_name)
+        .unwrap_or(Font::DEFAULT)
+}
+
+/// Semibold bundled UI sans-serif font.
+#[must_use]
+pub fn ui_font_semibold() -> Font {
+    Font {
+        weight: iced::font::Weight::Semibold,
+        ..ui_font()
+    }
+}
+
+/// Bold bundled UI sans-serif font.
+#[must_use]
+pub fn ui_font_bold() -> Font {
+    Font {
+        weight: iced::font::Weight::Bold,
+        ..ui_font()
+    }
+}
+
+/// Italic bundled UI sans-serif font.
+#[must_use]
+pub fn ui_font_italic() -> Font {
+    Font {
+        style: iced::font::Style::Italic,
+        ..ui_font()
+    }
+}
+
+/// Bundled upright UI monospace font (`iA Writer Mono`), falling back to `Font::MONOSPACE`.
+#[must_use]
+pub fn ui_font_mono() -> Font {
+    CODE_FONT_FAMILY
+        .get()
+        .copied()
+        .map(Font::with_name)
+        .unwrap_or(Font::MONOSPACE)
+}
 
 // =========================================================================
 // Color & contrast helpers
@@ -1271,10 +1330,7 @@ pub fn status_dot<'a, Message: 'a>(color: Color) -> Element<'a, Message> {
 pub fn section_title<'a, Message: 'a>(title: &'a str, p: ThemePalette) -> Element<'a, Message> {
     text(title)
         .size(13.0)
-        .font(Font {
-            weight: iced::font::Weight::Semibold,
-            ..Font::DEFAULT
-        })
+        .font(ui_font_semibold())
         .color(rgba(p.ink))
         .into()
 }

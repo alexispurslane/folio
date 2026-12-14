@@ -10,7 +10,7 @@ use crate::workspace::PaneId;
 use folio_core::{ActiveInlineFormats, InlineFormatKind};
 use folio_typo::Rect;
 use iced::widget::{Id, button, column, container, opaque, row, text};
-use iced::{Alignment, Element, Font, Length, Task};
+use iced::{Alignment, Element, Length, Task};
 
 /// Iced widget ID for the floating selection formatting toolbar.
 pub const SELECTION_TOOLBAR_ID: &str = "selection-format-toolbar";
@@ -313,10 +313,7 @@ fn view_format_buttons<'a>(
     let bold_btn = format_pill_button(
         text("B")
             .size(12.5)
-            .font(Font {
-                weight: iced::font::Weight::Bold,
-                ..Font::DEFAULT
-            })
+            .font(kit::ui_font_bold())
             .color(kit::rgba(if formats.is_bold() { p.accent } else { p.ink })),
         formats.is_bold(),
         Message::SelectionFormat(SelectionFormatAction::Toggle(InlineFormatKind::Bold)),
@@ -325,10 +322,7 @@ fn view_format_buttons<'a>(
     let italic_btn = format_pill_button(
         text("I")
             .size(12.5)
-            .font(Font {
-                style: iced::font::Style::Italic,
-                ..Font::DEFAULT
-            })
+            .font(kit::ui_font_italic())
             .color(kit::rgba(if formats.is_italic() {
                 p.accent
             } else {
