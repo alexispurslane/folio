@@ -5,6 +5,7 @@
 
 pub mod atlas;
 pub mod block_cache;
+pub mod block_raster;
 pub mod convergence;
 pub mod fonts;
 pub mod knuth_plass;
@@ -23,6 +24,9 @@ pub use block_cache::{
     DEFAULT_FULL_LIMIT, DEFAULT_SHAPED_LIMIT, FullBlockPayload, NUMBERED_INDENT_PX,
     QUOTE_INDENT_PX, SharedBlockCache, callout_total_height, clamped_frame_typography,
     effective_block_typography, hash_typography_config, measured_prose_block_height,
+};
+pub use block_raster::{
+    BlockRasterOptions, RenderedBlockPng, rasterize_math_png, rasterize_table_png,
 };
 pub use convergence::{
     CONVERGENCE_LARGE_DOC_RADIUS, CitationLabelsProvider, ConvergenceJob, ConvergenceScope,

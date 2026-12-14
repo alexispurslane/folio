@@ -1,6 +1,6 @@
 ---
 id: fspd-wrsq
-status: open
+status: in_progress
 deps: [fspd-hdzi]
 links: []
 created: 2026-12-14T01:16:43Z
