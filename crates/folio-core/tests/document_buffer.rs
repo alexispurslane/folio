@@ -785,3 +785,36 @@ fn parallel_to_markdown_matches_sequential_across_split_numbered_lists_and_all_b
     let reloaded = DocumentBuffer::from_markdown(&exported);
     assert_eq!(reloaded.to_markdown(), exported);
 }
+
+#[test]
+fn regression_convert_blocks_type_skips_singleton_metadata_without_spurious_edit() {
+    use folio_core::{BlockType, DocumentMetadata};
+
+    let meta = DocumentMetadata {
+        title: "Keep Me".to_owned(),
+        ..Default::default()
+    };
+    let mut doc = DocumentBuffer::from_blocks(vec![
+        BlockData::DocumentMetadata(Box::new(meta)),
+        BlockData::text("Untouched middle"),
+        BlockData::text("Convert me"),
+    ]);
+    let v0 = doc.version();
+    let meta_gen0 = doc.block(0).generation;
+    let mid_gen0 = doc.block(1).generation;
+
+    // Converting only DocumentMetadata must be a clean no-op (no version bump, no undo entry).
+    let out_noop = doc.convert_blocks_type(&[0], BlockType::Heading1, DocPos::ZERO);
+    assert_eq!(out_noop.version, v0);
+    assert_eq!(out_noop.dirty_blocks, 0..0);
+    assert_eq!(doc.undo_log_len(), 0);
+    assert_eq!(doc.block(0).generation, meta_gen0);
+
+    // Converting [0, 2] must leave metadata (0) and intervening block (1) completely untouched.
+    let out_mixed = doc.convert_blocks_type(&[0, 2], BlockType::Heading2, DocPos::ZERO);
+    assert_eq!(out_mixed.dirty_blocks, 2..3);
+    assert_eq!(doc.block(0).generation, meta_gen0);
+    assert_eq!(doc.block(1).generation, mid_gen0);
+    assert!(matches!(doc.block(2).data, BlockData::Heading { level: 2, .. }));
+    doc.check_invariants();
+}

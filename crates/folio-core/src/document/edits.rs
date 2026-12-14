@@ -1024,7 +1024,10 @@ impl DocumentBuffer {
         target: BlockType,
         cursor_before: DocPos,
     ) -> EditOutcome {
-        let sorted = self.normalize_block_indices(indices);
+        let mut sorted = self.normalize_block_indices(indices);
+        if self.has_metadata_block() {
+            sorted.retain(|&i| i != 0);
+        }
         if sorted.is_empty() || target == BlockType::DocumentMetadata {
             return EditOutcome {
                 version: self.version,
