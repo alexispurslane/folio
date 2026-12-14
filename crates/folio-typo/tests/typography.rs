@@ -4,6 +4,7 @@ use folio_typo::{
     ParagraphLayoutEngine, TypographyConfig, break_lines_greedy, break_lines_knuth_plass,
     hyphenate_word_en_us, optical_protrusion_factors,
 };
+use std::fs;
 use std::time::{Duration, Instant};
 
 #[test]
@@ -529,14 +530,57 @@ fn ui_font_bytes_selects_upright_inter_face_and_ui_font_faces_includes_both_styl
 fn bundled_fonts_load_via_mmap_without_copying_large_ttc_into_heap() {
     let lib = FontLibrary::load_default();
     assert!(!lib.faces.is_empty(), "expected bundled fonts to load");
-    let mmap_count = lib.faces.iter().filter(|f| f.data.is_mmap()).count();
-    assert!(
-        mmap_count >= 4,
-        "bundled fonts must load via memory mapping rather than copying 95 MB into heap Vec<u8> (got {mmap_count} mmapped faces out of {})",
-        lib.faces.len()
-    );
+    #[cfg(target_os = "linux")]
+    if lib
+        .faces
+        .iter()
+        .any(|f| fs::canonicalize(&f.path).is_ok_and(|p| p.starts_with("/nix/store")))
+    {
+        let mmap_count = lib.faces.iter().filter(|f| f.data.is_mmap()).count();
+        assert!(
+            mmap_count >= 4,
+            "immutable /nix/store bundled fonts must load via memory mapping rather than copying 95 MB into heap Vec<u8> (got {mmap_count} mmapped faces out of {})",
+            lib.faces.len()
+        );
+    }
     // Verify UI and PDF byte accessors still return valid parsed font data.
     assert!(!lib.ui_font_faces().is_empty());
     assert!(!lib.code_font_faces().is_empty());
     assert!(!lib.courier_prime_pdf_fonts().is_empty());
+}
+
+#[test]
+fn regression_mutable_font_file_loads_owned_and_survives_external_truncation() {
+    let lib = FontLibrary::load_default();
+    let sample = lib
+        .faces
+        .iter()
+        .find(|f| f.path.is_file())
+        .expect("expected at least one bundled font file");
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let mutable_copy = tmp.path().join("mutable_font.ttf");
+    fs::write(&mutable_copy, sample.data.as_ref()).expect("write mutable font copy");
+
+    let loaded = folio_typo::FontBytes::from_path(&mutable_copy).expect("load mutable font");
+    assert!(
+        !loaded.is_mmap(),
+        "mutable font files outside read-only /nix/store must never be memory-mapped"
+    );
+
+    // Even a chmod-readonly file on a mutable filesystem must not be memory-mapped.
+    let ro_mutable_copy = tmp.path().join("readonly_on_mutable_fs.ttf");
+    fs::copy(&sample.path, &ro_mutable_copy).expect("copy readonly sample font into tempdir");
+    let ro_loaded = folio_typo::FontBytes::from_path(&ro_mutable_copy).expect("load ro copy");
+    assert!(
+        !ro_loaded.is_mmap(),
+        "read-only mode bits on a writable mount must not allow unsafe mmap"
+    );
+
+    // Truncating and deleting the backing file after load must never SIGBUS or corrupt bytes.
+    fs::write(&mutable_copy, b"").expect("truncate backing file");
+    fs::remove_file(&mutable_copy).expect("remove backing file");
+    assert_eq!(loaded.len(), sample.data.len());
+    assert_eq!(loaded.as_ref(), sample.data.as_ref());
+    assert!(skrifa::raw::FileRef::new(&loaded).is_ok());
 }

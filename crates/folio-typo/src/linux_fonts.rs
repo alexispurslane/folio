@@ -1,9 +1,10 @@
 //! Pure-Rust Linux system font discovery and fallback registration without `libfontconfig`.
 //!
 //! Reads Fontconfig XML (`FONTCONFIG_FILE`, user config, `/etc/fonts/fonts.conf`, and
-//! `<include>` directories) with `fontconfig-parser`, registers discovered font files lazily
-//! through `fontique::Collection::load_fonts_from_paths`, and populates `GenericFamily` and
-//! per-script `FallbackKey` lists from Fontconfig aliases and OpenType `cmap`/color tables.
+//! `<include>` directories) with `fontconfig-parser`, registers winning font files through
+//! `FontBytes::from_path` and `fontique::Collection::register_fonts`, and populates
+//! `GenericFamily` and per-script `FallbackKey` lists from Fontconfig aliases and OpenType
+//! `cmap`/color tables.
 
 use fontique::{Collection, FamilyId, GenericFamily, Script};
 use skrifa::FontRef;

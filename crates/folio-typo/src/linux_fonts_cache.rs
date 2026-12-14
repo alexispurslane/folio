@@ -17,6 +17,7 @@ use skrifa::string::StringId;
 use skrifa::{FontRef, MetadataProvider as _};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -416,24 +417,34 @@ fn probe_existing_collection_families(
     });
 }
 
+/// Cap single system font reads during discovery so pathological files cannot exhaust RAM.
+const MAX_SCAN_FONT_BYTES: u64 = 64 * 1024 * 1024;
+
 fn scan_system_files_streaming(
     system_files: &[PathBuf],
     families: &mut HashMap<String, ScannedFamily>,
 ) {
+    let mut scratch: Vec<u8> = Vec::new();
     for path in system_files {
         let Ok(file) = fs::File::open(path) else {
             continue;
         };
         let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-        if len == 0 {
+        if len == 0 || len > MAX_SCAN_FONT_BYTES {
             continue;
         }
-        // Drop the mapping at the end of each iteration so large font directories never remain
-        // resident simultaneously during discovery.
-        let Ok(mapped) = (unsafe { memmap2::Mmap::map(&file) }) else {
+        // Reuse one scratch buffer across files so discovery never holds multiple fonts resident
+        // and never calls `unsafe Mmap::map` on mutable system or user font files.
+        scratch.clear();
+        if file
+            .take(MAX_SCAN_FONT_BYTES + 1)
+            .read_to_end(&mut scratch)
+            .is_err()
+            || scratch.len() as u64 > MAX_SCAN_FONT_BYTES
+        {
             continue;
-        };
-        let Ok(file_ref) = FileRef::new(&mapped) else {
+        }
+        let Ok(file_ref) = FileRef::new(&scratch) else {
             continue;
         };
         match file_ref {
@@ -653,8 +664,10 @@ fn build_plan_from_coverage(
 }
 
 fn apply_linux_fallback_plan(collection: &mut Collection, plan: &LinuxFallbackPlan) {
-    if !plan.winning_paths.is_empty() {
-        collection.load_fonts_from_paths(&plan.winning_paths);
+    for path in &plan.winning_paths {
+        if let Ok(bytes) = crate::fonts::FontBytes::from_path(path) {
+            collection.register_fonts(bytes.to_blob(), None);
+        }
     }
     for (generic_code, names) in &plan.generic_families {
         if let Some(generic) = generic_from_u8(*generic_code) {

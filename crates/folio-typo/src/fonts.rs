@@ -6,6 +6,7 @@ use parley::FontContext;
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
+use std::io::Read;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -51,8 +52,8 @@ impl ArticleFont {
     }
 }
 
-/// Immutable font file bytes backed by a zero-copy OS memory mapping (`Mmap`) when available,
-/// falling back to heap-owned bytes (`Owned`) if memory mapping fails.
+/// Immutable font file bytes backed by a zero-copy OS memory mapping (`Mmap`) only when proven to
+/// reside on an immutable read-only `/nix/store` mount, and heap-owned bytes (`Owned`) otherwise.
 #[derive(Clone)]
 pub enum FontBytes {
     Mmap(Arc<memmap2::Mmap>),
@@ -60,16 +61,28 @@ pub enum FontBytes {
 }
 
 impl FontBytes {
-    /// Opens `path` as a read-only memory map when non-empty, falling back to `fs::read`.
+    /// Loads `path` as a read-only memory map strictly when the open file descriptor resolves to a
+    /// regular read-only file inside a read-only `/nix/store` mount; otherwise reads into owned
+    /// heap bytes so external truncation or replacement cannot trigger `SIGBUS` or Rust UB.
     pub fn from_path(path: &Path) -> std::io::Result<Self> {
-        let file = fs::File::open(path)?;
-        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-        if len > 0
+        let mut file = fs::File::open(path)?;
+        #[cfg(target_os = "linux")]
+        if can_soundly_mmap_open_file(&file)
+            // SAFETY: `can_soundly_mmap_open_file` verified via `/proc/self/fd` and
+            // `/proc/self/mountinfo` that this open file descriptor points to a non-empty,
+            // read-only regular file inside a read-only `/nix/store` mount, preventing external
+            // modification or truncation of the mapped backing pages.
             && let Ok(mapped) = unsafe { memmap2::Mmap::map(&file) }
         {
             return Ok(Self::Mmap(Arc::new(mapped)));
         }
-        fs::read(path).map(|bytes| Self::Owned(Arc::new(bytes)))
+        let hint = file
+            .metadata()
+            .map(|m| m.len().min(64 * 1024 * 1024) as usize)
+            .unwrap_or(0);
+        let mut bytes = Vec::with_capacity(hint);
+        file.read_to_end(&mut bytes)?;
+        Ok(Self::Owned(Arc::new(bytes)))
     }
 
     /// Returns `true` when backed by a zero-copy OS memory mapping rather than heap memory.
@@ -585,6 +598,95 @@ fn resolve_default_font_dir() -> Option<PathBuf> {
     None
 }
 
+#[cfg(target_os = "linux")]
+fn can_soundly_mmap_open_file(file: &fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 || !meta.permissions().readonly() {
+        return false;
+    }
+    let Ok(fd_path) = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())) else {
+        return false;
+    };
+    if fd_path.to_string_lossy().ends_with(" (deleted)") {
+        return false;
+    }
+    let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    is_mountinfo_path_readonly_nix_store(&fd_path, &mountinfo)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_mountinfo_path_readonly_nix_store(path: &Path, mountinfo: &str) -> bool {
+    let nix_store = Path::new("/nix/store");
+    if !path.starts_with(nix_store) || path == nix_store {
+        return false;
+    }
+
+    let mut best_match: Option<(usize, bool, bool)> = None;
+    for line in mountinfo.lines() {
+        let Some((mount_point, is_ro)) = parse_mountinfo_entry(line) else {
+            continue;
+        };
+        if !path.starts_with(&mount_point) {
+            continue;
+        }
+        let len = mount_point.as_os_str().len();
+        let under_nix_store = mount_point.starts_with(nix_store);
+        if best_match.is_none_or(|(best_len, _, _)| len >= best_len) {
+            best_match = Some((len, under_nix_store, is_ro));
+        }
+    }
+
+    matches!(best_match, Some((_, true, true)))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_mountinfo_entry(line: &str) -> Option<(PathBuf, bool)> {
+    let (pre_sep, post_sep) = line.split_once(" - ")?;
+    let mut fields = pre_sep.split(' ');
+    let mount_point_raw = fields.nth(4)?;
+    let mount_opts = fields.next()?;
+    let super_opts = post_sep.split(' ').nth(2).unwrap_or("");
+    let is_ro =
+        mount_opts.split(',').any(|o| o == "ro") || super_opts.split(',').any(|o| o == "ro");
+    Some((PathBuf::from(unescape_mountinfo_path(mount_point_raw)), is_ro))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn unescape_mountinfo_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let decoded = match &bytes[i + 1..i + 4] {
+                b"040" => Some(' '),
+                b"011" => Some('\t'),
+                b"012" => Some('\n'),
+                b"134" => Some('\\'),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                i += 4;
+                continue;
+            }
+        }
+        if let Some(ch) = raw[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -600,5 +702,58 @@ mod tests {
                 PathBuf::from("/opt/folio/bin/fonts"),
             ]
         );
+    }
+
+    #[test]
+    fn mountinfo_predicate_allows_only_readonly_nix_store_mounts() {
+        let ro_store = "\
+22 1 0:20 / / rw,relatime - btrfs /dev/root rw\n\
+54 22 0:37 /@nix/store /nix/store ro,nosuid,nodev,noatime - btrfs /dev/root rw\n";
+        assert!(is_mountinfo_path_readonly_nix_store(
+            Path::new("/nix/store/abc-fonts/share/fonts/a.ttf"),
+            ro_store
+        ));
+        assert!(!is_mountinfo_path_readonly_nix_store(
+            Path::new("/nix/store"),
+            ro_store
+        ));
+        assert!(!is_mountinfo_path_readonly_nix_store(
+            Path::new("/usr/share/fonts/a.ttf"),
+            ro_store
+        ));
+
+        let rw_store = "\
+22 1 0:20 / / rw,relatime - btrfs /dev/root rw\n\
+54 22 0:37 /@nix/store /nix/store rw,nosuid,nodev - btrfs /dev/root rw\n";
+        assert!(!is_mountinfo_path_readonly_nix_store(
+            Path::new("/nix/store/abc-fonts/share/fonts/a.ttf"),
+            rw_store
+        ));
+
+        // A writable sub-mount over a specific store path must override the parent ro /nix/store.
+        let rw_overmount = format!(
+            "{ro_store}99 54 0:40 / /nix/store/abc-fonts rw,relatime - tmpfs tmpfs rw\n"
+        );
+        assert!(!is_mountinfo_path_readonly_nix_store(
+            Path::new("/nix/store/abc-fonts/share/fonts/a.ttf"),
+            &rw_overmount
+        ));
+        assert!(is_mountinfo_path_readonly_nix_store(
+            Path::new("/nix/store/other-fonts/share/fonts/a.ttf"),
+            &rw_overmount
+        ));
+
+        // Per-derivation read-only bind-mount inside a Nix sandbox.
+        let sandbox = "\
+22 1 0:20 / / rw - tmpfs tmpfs rw\n\
+60 22 0:37 /@nix/store/abc-fonts /nix/store/abc-fonts ro,nosuid,nodev - btrfs /dev/root rw\n";
+        assert!(is_mountinfo_path_readonly_nix_store(
+            Path::new("/nix/store/abc-fonts/share/fonts/a.ttf"),
+            sandbox
+        ));
+        assert!(!is_mountinfo_path_readonly_nix_store(
+            Path::new("/nix/store/unmounted/a.ttf"),
+            sandbox
+        ));
     }
 }

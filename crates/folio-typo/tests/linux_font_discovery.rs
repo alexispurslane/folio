@@ -1163,3 +1163,71 @@ fn given_linux_fallback_cache_when_reloading_unchanged_dirs_then_cache_hit_match
     let fourth = load_linux_system_fonts_with_cache(&mut col4, &env, &excluded, Some(&cache_path));
     assert_eq!(fourth, LinuxFallbackCacheOutcome::CacheMissScanned);
 }
+
+#[test]
+fn regression_linux_fallback_loader_survives_truncating_mutable_system_font() {
+    use folio_typo::{LinuxFallbackCacheOutcome, load_linux_system_fonts_with_cache};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let font_dir = tmp.path().join("sysfonts");
+    fs::create_dir_all(&font_dir).expect("mkdir sysfonts");
+
+    let bundled = bundled_font_dir_from_env();
+    let sample_font = find_font_file(&bundled, "STIXTwoText-Regular.otf");
+    let expected_bytes = fs::read(&sample_font).expect("read original font bytes");
+    let mutable_copy = font_dir.join("MutableSTIX-Regular.otf");
+    fs::write(&mutable_copy, &expected_bytes).expect("write mutable font copy");
+
+    let fc_path = tmp.path().join("fonts.conf");
+    fs::write(
+        &fc_path,
+        format!(
+            "<?xml version=\"1.0\"?><fontconfig><dir>{}</dir></fontconfig>",
+            font_dir.display()
+        ),
+    )
+    .expect("write fonts.conf");
+    let cache_path = tmp.path().join("cache").join("fallbacks.json");
+    let env = FontDiscoveryEnv {
+        fontconfig_file: Some(fc_path),
+        ..Default::default()
+    };
+    let excluded = HashSet::new();
+
+    // Cold scan + warm cache hit both register the mutable font file without unsafe mmap.
+    let mut col_cold = fontique::Collection::new(fontique::CollectionOptions {
+        shared: false,
+        system_fonts: false,
+    });
+    assert_eq!(
+        load_linux_system_fonts_with_cache(&mut col_cold, &env, &excluded, Some(&cache_path)),
+        LinuxFallbackCacheOutcome::CacheMissScanned
+    );
+
+    let mut col_warm = fontique::Collection::new(fontique::CollectionOptions {
+        shared: false,
+        system_fonts: false,
+    });
+    assert_eq!(
+        load_linux_system_fonts_with_cache(&mut col_warm, &env, &excluded, Some(&cache_path)),
+        LinuxFallbackCacheOutcome::CacheHit
+    );
+
+    // Truncate and delete the mutable font file on disk; reading registered font blobs must stay
+    // sound and return the full original bytes without touching the disk or raising SIGBUS.
+    fs::write(&mutable_copy, b"").expect("truncate mutable font");
+    fs::remove_file(&mutable_copy).expect("delete mutable font");
+
+    for col in [&mut col_cold, &mut col_warm] {
+        let fam_id = col
+            .family_id("STIX Two Text")
+            .expect("STIX Two Text must be registered");
+        let family = col.family(fam_id).expect("family info");
+        let font = family.fonts().first().expect("at least one font face");
+        let mut source_cache = fontique::SourceCache::new_shared();
+        let blob = source_cache
+            .get(font.source())
+            .expect("registered fallback blob must remain readable after backing file deletion");
+        assert_eq!(blob.data(), expected_bytes.as_slice());
+    }
+}
