@@ -1,0 +1,644 @@
+#![allow(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
+pub mod window;
+
+mod engine;
+mod layer;
+mod primitive;
+mod settings;
+mod text;
+
+#[cfg(feature = "image")]
+mod raster;
+
+#[cfg(feature = "svg")]
+mod vector;
+
+#[cfg(feature = "geometry")]
+pub mod geometry;
+
+use iced_debug as debug;
+pub use iced_graphics as graphics;
+pub use iced_graphics::core;
+
+pub use layer::{Layer, OpaqueBgraBlit};
+pub use primitive::Primitive;
+pub use settings::Settings;
+
+#[cfg(feature = "geometry")]
+pub use geometry::Geometry;
+
+use crate::core::renderer;
+use crate::core::{
+    Background, Color, Font, Pixels, Point, Rectangle, Size, Transformation,
+};
+use crate::engine::Engine;
+use crate::graphics::Viewport;
+use crate::graphics::compositor;
+use crate::graphics::text::{Editor, Paragraph};
+
+/// A [`tiny-skia`] graphics renderer for [`iced`].
+///
+/// [`tiny-skia`]: https://github.com/RazrFalcon/tiny-skia
+/// [`iced`]: https://github.com/iced-rs/iced
+#[derive(Debug)]
+pub struct Renderer {
+    default_font: Font,
+    default_text_size: Pixels,
+    layers: layer::Stack,
+    engine: Engine, // TODO: Shared engine
+}
+
+impl Renderer {
+    pub fn new(default_font: Font, default_text_size: Pixels) -> Self {
+        Self {
+            default_font,
+            default_text_size,
+            layers: layer::Stack::new(),
+            engine: Engine::new(),
+        }
+    }
+
+    pub fn layers(&mut self) -> &[Layer] {
+        self.layers.flush();
+        self.layers.as_slice()
+    }
+
+    pub fn draw_opaque_bgra(
+        &mut self,
+        bounds: Rectangle,
+        clip_bounds: Rectangle,
+        width: u32,
+        height: u32,
+        pixels: std::sync::Arc<[u32]>,
+    ) {
+        let (layer, transformation) = self.layers.current_mut();
+        layer.draw_opaque_bgra(
+            bounds,
+            clip_bounds,
+            width,
+            height,
+            pixels,
+            transformation,
+        );
+    }
+
+    pub fn draw(
+        &mut self,
+        pixels: &mut tiny_skia::PixmapMut<'_>,
+        clip_mask: &mut tiny_skia::Mask,
+        viewport: &Viewport,
+        damage: &[Rectangle],
+        background_color: Color,
+    ) {
+        let scale_factor = viewport.scale_factor();
+
+        self.layers.flush();
+        let mut clip_state = engine::ClipMaskState::new(clip_mask);
+
+        for &damage_bounds in damage {
+            let damage_bounds = damage_bounds * scale_factor;
+
+            let path = tiny_skia::PathBuilder::from_rect(
+                tiny_skia::Rect::from_xywh(
+                    damage_bounds.x,
+                    damage_bounds.y,
+                    damage_bounds.width,
+                    damage_bounds.height,
+                )
+                .expect("Create damage rectangle"),
+            );
+
+            pixels.fill_path(
+                &path,
+                &tiny_skia::Paint {
+                    shader: tiny_skia::Shader::SolidColor(engine::into_color(
+                        background_color,
+                    )),
+                    anti_alias: false,
+                    blend_mode: tiny_skia::BlendMode::Source,
+                    ..Default::default()
+                },
+                tiny_skia::FillRule::default(),
+                tiny_skia::Transform::identity(),
+                None,
+            );
+
+            for layer in self.layers.iter() {
+                let Some(layer_bounds) =
+                    damage_bounds.intersection(&(layer.bounds * scale_factor))
+                else {
+                    continue;
+                };
+
+                if !layer.quads.is_empty() {
+                    let render_span = debug::render(debug::Primitive::Quad);
+                    for (quad, background) in &layer.quads {
+                        self.engine.draw_quad(
+                            quad,
+                            background,
+                            Transformation::scale(scale_factor),
+                            pixels,
+                            &mut clip_state,
+                            layer_bounds,
+                        );
+                    }
+                    render_span.finish();
+                }
+
+                if !layer.primitives.is_empty() {
+                    let render_span = debug::render(debug::Primitive::Triangle);
+
+                    for group in &layer.primitives {
+                        let Some(group_bounds) = (group.clip_bounds()
+                            * scale_factor)
+                            .intersection(&layer_bounds)
+                        else {
+                            continue;
+                        };
+
+                        for primitive in group.as_slice() {
+                            self.engine.draw_primitive(
+                                primitive,
+                                Transformation::scale(scale_factor)
+                                    * group.transformation(),
+                                pixels,
+                                &mut clip_state,
+                                group_bounds,
+                            );
+                        }
+                    }
+
+                    render_span.finish();
+                }
+
+                if !layer.blits.is_empty() {
+                    let render_span = debug::render(debug::Primitive::Image);
+                    for blit in &layer.blits {
+                        self.engine.draw_opaque_bgra(
+                            blit,
+                            Transformation::scale(scale_factor),
+                            pixels,
+                            layer_bounds,
+                        );
+                    }
+                    render_span.finish();
+                }
+
+                if !layer.images.is_empty() {
+                    let render_span = debug::render(debug::Primitive::Image);
+
+                    for image in &layer.images {
+                        self.engine.draw_image(
+                            image,
+                            Transformation::scale(scale_factor),
+                            pixels,
+                            &mut clip_state,
+                            layer_bounds,
+                        );
+                    }
+
+                    render_span.finish();
+                }
+
+                if !layer.text.is_empty() {
+                    let render_span = debug::render(debug::Primitive::Image);
+
+                    for group in &layer.text {
+                        for text in group.as_slice() {
+                            self.engine.draw_text(
+                                text,
+                                Transformation::scale(scale_factor)
+                                    * group.transformation(),
+                                pixels,
+                                &mut clip_state,
+                                layer_bounds,
+                            );
+                        }
+                    }
+
+                    render_span.finish();
+                }
+            }
+        }
+
+        clip_state.clear_dirty();
+        self.engine.trim();
+    }
+}
+
+impl core::Renderer for Renderer {
+    fn start_layer(&mut self, bounds: Rectangle) {
+        self.layers.push_clip(bounds);
+    }
+
+    fn end_layer(&mut self) {
+        self.layers.pop_clip();
+    }
+
+    fn start_transformation(&mut self, transformation: Transformation) {
+        self.layers.push_transformation(transformation);
+    }
+
+    fn end_transformation(&mut self) {
+        self.layers.pop_transformation();
+    }
+
+    fn fill_quad(
+        &mut self,
+        quad: renderer::Quad,
+        background: impl Into<Background>,
+    ) {
+        let (layer, transformation) = self.layers.current_mut();
+        layer.draw_quad(quad, background.into(), transformation);
+    }
+
+    fn reset(&mut self, new_bounds: Rectangle) {
+        self.layers.reset(new_bounds);
+    }
+
+    fn allocate_image(
+        &mut self,
+        _handle: &core::image::Handle,
+        callback: impl FnOnce(Result<core::image::Allocation, core::image::Error>)
+        + Send
+        + 'static,
+    ) {
+        #[cfg(feature = "image")]
+        #[allow(unsafe_code)]
+        // TODO: Concurrency
+        callback(self.engine.raster_pipeline.load(_handle));
+
+        #[cfg(not(feature = "image"))]
+        callback(Err(core::image::Error::Unsupported));
+    }
+}
+
+impl core::text::Renderer for Renderer {
+    type Font = Font;
+    type Paragraph = Paragraph;
+    type Editor = Editor;
+
+    const ICON_FONT: Font = Font::with_name("Iced-Icons");
+    const CHECKMARK_ICON: char = '\u{f00c}';
+    const ARROW_DOWN_ICON: char = '\u{e800}';
+    const ICED_LOGO: char = '\u{e801}';
+    const SCROLL_UP_ICON: char = '\u{e802}';
+    const SCROLL_DOWN_ICON: char = '\u{e803}';
+    const SCROLL_LEFT_ICON: char = '\u{e804}';
+    const SCROLL_RIGHT_ICON: char = '\u{e805}';
+
+    fn default_font(&self) -> Self::Font {
+        self.default_font
+    }
+
+    fn default_size(&self) -> Pixels {
+        self.default_text_size
+    }
+
+    fn fill_paragraph(
+        &mut self,
+        text: &Self::Paragraph,
+        position: Point,
+        color: Color,
+        clip_bounds: Rectangle,
+    ) {
+        let (layer, transformation) = self.layers.current_mut();
+
+        layer.draw_paragraph(
+            text,
+            position,
+            color,
+            clip_bounds,
+            transformation,
+        );
+    }
+
+    fn fill_editor(
+        &mut self,
+        editor: &Self::Editor,
+        position: Point,
+        color: Color,
+        clip_bounds: Rectangle,
+    ) {
+        let (layer, transformation) = self.layers.current_mut();
+        layer.draw_editor(editor, position, color, clip_bounds, transformation);
+    }
+
+    fn fill_text(
+        &mut self,
+        text: core::Text,
+        position: Point,
+        color: Color,
+        clip_bounds: Rectangle,
+    ) {
+        let (layer, transformation) = self.layers.current_mut();
+        layer.draw_text(text, position, color, clip_bounds, transformation);
+    }
+}
+
+impl graphics::text::Renderer for Renderer {
+    fn fill_raw(&mut self, raw: graphics::text::Raw) {
+        let (layer, transformation) = self.layers.current_mut();
+        layer.draw_text_raw(raw, transformation);
+    }
+}
+
+#[cfg(feature = "geometry")]
+impl graphics::geometry::Renderer for Renderer {
+    type Geometry = Geometry;
+    type Frame = geometry::Frame;
+
+    fn new_frame(&self, bounds: Rectangle) -> Self::Frame {
+        geometry::Frame::new(bounds)
+    }
+
+    fn draw_geometry(&mut self, geometry: Self::Geometry) {
+        let (layer, transformation) = self.layers.current_mut();
+
+        match geometry {
+            Geometry::Live {
+                primitives,
+                images,
+                text,
+                clip_bounds,
+            } => {
+                layer.draw_primitive_group(
+                    primitives,
+                    clip_bounds,
+                    transformation,
+                );
+
+                for image in images {
+                    layer.draw_image(image, transformation);
+                }
+
+                layer.draw_text_group(text, clip_bounds, transformation);
+            }
+            Geometry::Cache(cache) => {
+                layer.draw_primitive_cache(
+                    cache.primitives,
+                    cache.clip_bounds,
+                    transformation,
+                );
+
+                for image in cache.images.iter() {
+                    layer.draw_image(image.clone(), transformation);
+                }
+
+                layer.draw_text_cache(
+                    cache.text,
+                    cache.clip_bounds,
+                    transformation,
+                );
+            }
+        }
+    }
+}
+
+impl graphics::mesh::Renderer for Renderer {
+    fn draw_mesh(&mut self, _mesh: graphics::Mesh) {
+        log::warn!("iced_tiny_skia does not support drawing meshes");
+    }
+
+    fn draw_mesh_cache(&mut self, _cache: iced_graphics::mesh::Cache) {
+        log::warn!("iced_tiny_skia does not support drawing meshes");
+    }
+}
+
+#[cfg(feature = "image")]
+impl core::image::Renderer for Renderer {
+    type Handle = core::image::Handle;
+
+    fn load_image(
+        &self,
+        handle: &Self::Handle,
+    ) -> Result<core::image::Allocation, core::image::Error> {
+        self.engine.raster_pipeline.load(handle)
+    }
+
+    fn measure_image(
+        &self,
+        handle: &Self::Handle,
+    ) -> Option<crate::core::Size<u32>> {
+        self.engine.raster_pipeline.dimensions(handle)
+    }
+
+    fn draw_image(
+        &mut self,
+        image: core::Image,
+        bounds: Rectangle,
+        clip_bounds: Rectangle,
+    ) {
+        let (layer, transformation) = self.layers.current_mut();
+        layer.draw_raster(image, bounds, clip_bounds, transformation);
+    }
+}
+
+#[cfg(feature = "svg")]
+impl core::svg::Renderer for Renderer {
+    fn measure_svg(
+        &self,
+        handle: &core::svg::Handle,
+    ) -> crate::core::Size<u32> {
+        self.engine.vector_pipeline.viewport_dimensions(handle)
+    }
+
+    fn draw_svg(
+        &mut self,
+        svg: core::Svg,
+        bounds: Rectangle,
+        clip_bounds: Rectangle,
+    ) {
+        let (layer, transformation) = self.layers.current_mut();
+        layer.draw_svg(svg, bounds, clip_bounds, transformation);
+    }
+}
+
+impl compositor::Default for Renderer {
+    type Compositor = window::Compositor;
+}
+
+impl renderer::Headless for Renderer {
+    async fn new(
+        default_font: Font,
+        default_text_size: Pixels,
+        backend: Option<&str>,
+    ) -> Option<Self> {
+        if backend.is_some_and(|backend| {
+            !["tiny-skia", "tiny_skia"].contains(&backend)
+        }) {
+            return None;
+        }
+
+        Some(Self::new(default_font, default_text_size))
+    }
+
+    fn name(&self) -> String {
+        "tiny-skia".to_owned()
+    }
+
+    fn screenshot(
+        &mut self,
+        size: Size<u32>,
+        scale_factor: f32,
+        background_color: Color,
+    ) -> Vec<u8> {
+        let viewport = Viewport::with_physical_size(size, scale_factor);
+
+        window::compositor::screenshot(self, &viewport, background_color)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::Renderer as _;
+    use crate::core::{Border, Shadow, Vector};
+
+    #[test]
+    fn shadow_partial_damage_never_stacks_outside_clip_bounds() {
+        let mut renderer = Renderer::new(Font::DEFAULT, Pixels(16.0));
+        let size = Size::new(200u32, 160u32);
+        let viewport = Viewport::with_physical_size(size, 1.0);
+        let bg = Color::from_rgb(0.96, 0.96, 0.94);
+
+        let card = renderer::Quad {
+            bounds: Rectangle::new(Point::new(40.0, 30.0), Size::new(120.0, 100.0)),
+            border: Border {
+                color: Color::from_rgb(0.8, 0.8, 0.8),
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            shadow: Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, 0.35),
+                offset: Vector::new(0.0, 4.0),
+                blur_radius: 14.0,
+            },
+            snap: true,
+        };
+        renderer.reset(Rectangle::with_size(Size::new(200.0, 160.0)));
+        renderer.fill_quad(card, Background::Color(Color::WHITE));
+
+        let mut buffer = vec![0u32; (size.width * size.height) as usize];
+        let mut clip_mask = tiny_skia::Mask::new(size.width, size.height).unwrap();
+        let full = [Rectangle::with_size(Size::new(200.0, 160.0))];
+        renderer.draw(
+            &mut tiny_skia::PixmapMut::from_bytes(
+                bytemuck::cast_slice_mut(&mut buffer),
+                size.width,
+                size.height,
+            )
+            .unwrap(),
+            &mut clip_mask,
+            &viewport,
+            &full,
+            bg,
+        );
+        let baseline = buffer.clone();
+
+        // Simulate 5 partial-damage repaints of a blinking cursor inside the card.
+        let caret_damage = [Rectangle::new(Point::new(56.0, 46.0), Size::new(10.0, 18.0))];
+        for _ in 0..5 {
+            renderer.draw(
+                &mut tiny_skia::PixmapMut::from_bytes(
+                    bytemuck::cast_slice_mut(&mut buffer),
+                    size.width,
+                    size.height,
+                )
+                .unwrap(),
+                &mut clip_mask,
+                &viewport,
+                &caret_damage,
+                bg,
+            );
+        }
+
+        // Every pixel outside caret_damage must remain bit-for-bit identical (no stacked shadow!).
+        let mut corrupted = 0usize;
+        for y in 0..size.height {
+            for x in 0..size.width {
+                let in_damage = x >= 56 && x < 66 && y >= 46 && y < 64;
+                if !in_damage && buffer[(y * size.width + x) as usize] != baseline[(y * size.width + x) as usize] {
+                    corrupted += 1;
+                }
+            }
+        }
+        assert_eq!(
+            corrupted, 0,
+            "partial damage repaint must not modify pixels outside damage rect (found {corrupted} corrupted pixels)"
+        );
+    }
+
+    #[test]
+    fn shadow_damage_includes_full_blur_halo() {
+        let mut prev = Layer::default();
+        prev.bounds = Rectangle::with_size(Size::new(200.0, 160.0));
+        prev.draw_quad(
+            renderer::Quad {
+                bounds: Rectangle::new(Point::new(50.0, 40.0), Size::new(80.0, 60.0)),
+                border: Border::default(),
+                shadow: Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.3),
+                    offset: Vector::new(0.0, 6.0),
+                    blur_radius: 16.0,
+                },
+                snap: true,
+            },
+            Background::Color(Color::WHITE),
+            Transformation::IDENTITY,
+        );
+        let mut curr = Layer::default();
+        curr.bounds = prev.bounds;
+
+        let dmg = Layer::damage(&prev, &curr);
+        assert!(
+            dmg.iter().any(|r| r.x <= 35.0 && r.y + r.height >= 120.0),
+            "closing a shadowed quad must damage its full blur+offset halo, got {dmg:?}"
+        );
+    }
+
+    #[test]
+    fn opaque_bgra_blit_renders_exact_pixels_clipped_and_diffs_by_arc_ptr() {
+        let mut renderer = Renderer::new(Font::DEFAULT, Pixels(16.0));
+        let size = Size::new(64u32, 64u32);
+        let viewport = Viewport::with_physical_size(size, 1.0);
+        let bg = Color::WHITE;
+
+        // 16x12 opaque crimson block: 0xFF_DC_14_3C (R=0xDC, G=0x14, B=0x3C)
+        let crimson = u32::from_le_bytes([0x3C, 0x14, 0xDC, 0xFF]);
+        let pixels: std::sync::Arc<[u32]> = std::sync::Arc::from(vec![crimson; 16 * 12]);
+        let bounds = Rectangle::new(Point::new(10.0, 8.0), Size::new(16.0, 12.0));
+        let clip = Rectangle::new(Point::new(14.0, 10.0), Size::new(8.0, 6.0));
+
+        renderer.reset(Rectangle::with_size(Size::new(64.0, 64.0)));
+        renderer.draw_opaque_bgra(bounds, clip, 16, 12, std::sync::Arc::clone(&pixels));
+        let layers_a = renderer.layers().to_vec();
+
+        let rgba = window::compositor::screenshot(&mut renderer, &viewport, bg);
+        let px_at = |x: u32, y: u32| -> [u8; 4] {
+            let off = ((y * 64 + x) * 4) as usize;
+            [rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]]
+        };
+        assert_eq!(px_at(16, 12), [0xDC, 0x14, 0x3C, 0xFF], "inside clip must be crimson");
+        assert_eq!(px_at(11, 12), [0xFF, 0xFF, 0xFF, 0xFF], "left of clip must remain white");
+        assert_eq!(px_at(23, 12), [0xFF, 0xFF, 0xFF, 0xFF], "right of clip must remain white");
+
+        // Same Arc pointer -> zero damage.
+        renderer.reset(Rectangle::with_size(Size::new(64.0, 64.0)));
+        renderer.draw_opaque_bgra(bounds, clip, 16, 12, std::sync::Arc::clone(&pixels));
+        let layers_b = renderer.layers().to_vec();
+        assert!(Layer::damage(&layers_a[0], &layers_b[0]).is_empty());
+
+        // New Arc allocation -> exact clipped damage rect (grouped).
+        let pixels2: std::sync::Arc<[u32]> = std::sync::Arc::from(vec![crimson; 16 * 12]);
+        renderer.reset(Rectangle::with_size(Size::new(64.0, 64.0)));
+        renderer.draw_opaque_bgra(bounds, clip, 16, 12, pixels2);
+        let layers_c = renderer.layers().to_vec();
+        let grouped = crate::graphics::damage::group(
+            Layer::damage(&layers_a[0], &layers_c[0]),
+            Rectangle::with_size(Size::new(64.0, 64.0)),
+        );
+        assert_eq!(grouped, vec![clip]);
+    }
+}

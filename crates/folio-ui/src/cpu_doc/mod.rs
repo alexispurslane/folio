@@ -9,12 +9,10 @@ mod wgsl_rt;
 
 use crate::render_list::GpuQuad;
 use folio_typo::GlyphAtlas;
-use iced::advanced::graphics::core::image::FilterMethod;
-use iced::advanced::image::{Image, Renderer as ImageRenderer};
 use iced::advanced::renderer::{self, Renderer as CoreRenderer};
-use iced::widget::image;
 use iced::{Background, Color, Rectangle};
 use std::collections::HashMap;
+use std::sync::Arc;
 use wgsl_rt::{AtlasTex, ShaderCtx, Uniforms, Vec2f, Vec4f, VertexIn, fs_main, vs_main};
 
 /// Default physical pixel height of each cached horizontal render strip.
@@ -40,7 +38,7 @@ struct CachedStrip {
     width_phys: u32,
     height_phys: u32,
     fingerprint: u64,
-    handle: Option<image::Handle>,
+    pixels: Option<Arc<[u32]>>,
 }
 
 #[derive(Default)]
@@ -78,17 +76,21 @@ struct StripSpec {
 
 enum CpuDrawCmd {
     FillBg(Color),
-    DrawStrip(image::Handle, Rectangle),
+    DrawStrip {
+        pixels: Arc<[u32]>,
+        width: u32,
+        height: u32,
+        bounds: Rectangle,
+    },
 }
 
-/// Executes `document.wgsl` (`vs_main` + `fs_main`) on CPU and submits cached strips to `renderer`.
-pub fn draw_document_cpu<R>(
-    renderer: &mut R,
+/// Executes `document.wgsl` (`vs_main` + `fs_main`) on CPU and submits cached BGRA8 strips
+/// directly to `iced_tiny_skia::Renderer` without intermediate `image::Handle` copies.
+pub fn draw_document_cpu(
+    renderer: &mut iced_tiny_skia::Renderer,
     cache: &mut CpuDocumentCache,
     params: CpuDrawParams<'_>,
-) where
-    R: CoreRenderer + ImageRenderer<Handle = image::Handle>,
-{
+) {
     let pane_bounds = params.bounds;
     submit_document_cpu(cache, params, |cmd| match cmd {
         CpuDrawCmd::FillBg(color) => {
@@ -100,12 +102,13 @@ pub fn draw_document_cpu<R>(
                 Background::Color(color),
             );
         }
-        CpuDrawCmd::DrawStrip(handle, strip_bounds) => {
-            renderer.draw_image(
-                Image::new(handle).filter_method(FilterMethod::Nearest),
-                strip_bounds,
-                pane_bounds,
-            );
+        CpuDrawCmd::DrawStrip {
+            pixels,
+            width,
+            height,
+            bounds,
+        } => {
+            renderer.draw_opaque_bgra(bounds, pane_bounds, width, height, pixels);
         }
     });
 }
@@ -185,14 +188,14 @@ fn submit_document_cpu<F>(
                 width_phys: 0,
                 height_phys: h,
                 fingerprint: 0,
-                handle: None,
+                pixels: None,
             });
             continue;
         }
 
         let prev_strip = pane_cache.strips.get(strip_idx);
         let prev_horiz = prev_strip
-            .filter(|p| p.handle.is_some() && p.y0_phys == y0 && p.height_phys == h)
+            .filter(|p| p.pixels.is_some() && p.y0_phys == y0 && p.height_phys == h)
             .map(|p| (p.x0_phys, p.width_phys));
         let (col_x0, col_w) = if bg_color.is_some() {
             compute_strip_column(params.quads, bucket, phys_w, prev_horiz)
@@ -210,7 +213,7 @@ fn submit_document_cpu<F>(
         };
         let fp = strip_fingerprint(spec, bg_color, params.quads, bucket);
 
-        let handle = match prev_strip {
+        let pixels = match prev_strip {
             Some(prev)
                 if prev.x0_phys == col_x0
                     && prev.y0_phys == y0
@@ -218,23 +221,27 @@ fn submit_document_cpu<F>(
                     && prev.height_phys == h
                     && prev.fingerprint == fp =>
             {
-                prev.handle.clone()
+                prev.pixels.clone()
             }
             _ => {
                 let bg_quad = bg_color.map(|_| 0usize);
-                let rgba = rasterize_strip(&ctx, spec, bg_quad, params.quads, bucket);
-                Some(image::Handle::from_rgba(col_w, h, rgba))
+                Some(rasterize_strip_bgra(&ctx, spec, bg_quad, params.quads, bucket))
             }
         };
 
-        if let Some(ref hdl) = handle {
+        if let Some(ref px) = pixels {
             let strip_bounds = Rectangle {
                 x: params.bounds.x + (col_x0 as f32) / scale,
                 y: params.bounds.y + (y0 as f32) / scale,
                 width: (col_w as f32) / scale,
                 height: (h as f32) / scale,
             };
-            emit(CpuDrawCmd::DrawStrip(hdl.clone(), strip_bounds));
+            emit(CpuDrawCmd::DrawStrip {
+                pixels: Arc::clone(px),
+                width: col_w,
+                height: h,
+                bounds: strip_bounds,
+            });
         }
 
         new_strips.push(CachedStrip {
@@ -243,7 +250,7 @@ fn submit_document_cpu<F>(
             width_phys: col_w,
             height_phys: h,
             fingerprint: fp,
-            handle,
+            pixels,
         });
     }
     pane_cache.strips = new_strips;
@@ -440,6 +447,24 @@ fn quad_vertex_in(q: &GpuQuad, vid: u32) -> VertexIn {
     }
 }
 
+fn rasterize_strip_bgra(
+    ctx: &ShaderCtx<'_>,
+    spec: StripSpec,
+    bg_quad: Option<usize>,
+    quads: &[GpuQuad],
+    bucket: &[usize],
+) -> Arc<[u32]> {
+    let mut bgra = vec![0u32; (spec.width as usize) * (spec.height as usize)];
+    let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut bgra);
+    if let Some(bg_idx) = bg_quad {
+        rasterize_one_quad::<true>(ctx, spec, &quads[bg_idx], bytes);
+    }
+    for &qi in bucket {
+        rasterize_one_quad::<true>(ctx, spec, &quads[qi], bytes);
+    }
+    Arc::from(bgra)
+}
+
 fn rasterize_strip(
     ctx: &ShaderCtx<'_>,
     spec: StripSpec,
@@ -449,15 +474,20 @@ fn rasterize_strip(
 ) -> Vec<u8> {
     let mut rgba = vec![0u8; (spec.width as usize) * (spec.height as usize) * 4];
     if let Some(bg_idx) = bg_quad {
-        rasterize_one_quad(ctx, spec, &quads[bg_idx], &mut rgba);
+        rasterize_one_quad::<false>(ctx, spec, &quads[bg_idx], &mut rgba);
     }
     for &qi in bucket {
-        rasterize_one_quad(ctx, spec, &quads[qi], &mut rgba);
+        rasterize_one_quad::<false>(ctx, spec, &quads[qi], &mut rgba);
     }
     rgba
 }
 
-fn rasterize_one_quad(ctx: &ShaderCtx<'_>, spec: StripSpec, q: &GpuQuad, rgba: &mut [u8]) {
+fn rasterize_one_quad<const BGRA: bool>(
+    ctx: &ShaderCtx<'_>,
+    spec: StripSpec,
+    q: &GpuQuad,
+    out_bytes: &mut [u8],
+) {
     let strip_x0 = spec.x0 as i32;
     let strip_y0 = spec.y0 as i32;
     let strip_x1 = strip_x0 + spec.width as i32;
@@ -492,7 +522,7 @@ fn rasterize_one_quad(ctx: &ShaderCtx<'_>, spec: StripSpec, q: &GpuQuad, rgba: &
 
     if v0.uv == v4.uv {
         if let Some(src) = fs_main(ctx, v0) {
-            fill_solid_rect(rgba, rect, src);
+            fill_solid_rect::<BGRA>(out_bytes, rect, src);
         }
         return;
     }
@@ -511,7 +541,10 @@ fn rasterize_one_quad(ctx: &ShaderCtx<'_>, spec: StripSpec, q: &GpuQuad, rgba: &
             let mut frag = v0;
             frag.uv = Vec2f::new(uv_x, uv_y);
             if let Some(src) = fs_main(ctx, frag) {
-                blend_pixel(&mut rgba[row_offset + lx * 4..row_offset + lx * 4 + 4], src);
+                blend_pixel::<BGRA>(
+                    &mut out_bytes[row_offset + lx * 4..row_offset + lx * 4 + 4],
+                    src,
+                );
             }
             uv_x += du_dx;
         }
@@ -532,12 +565,17 @@ fn to_u8(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
 }
 
-fn fill_solid_rect(rgba: &mut [u8], rect: StripPixelRect, src: Vec4f) {
+fn fill_solid_rect<const BGRA: bool>(out_bytes: &mut [u8], rect: StripPixelRect, src: Vec4f) {
     if src.w >= 0.998 {
-        let px = [to_u8(src.x), to_u8(src.y), to_u8(src.z), 255u8];
+        let (r, g, b) = (to_u8(src.x), to_u8(src.y), to_u8(src.z));
+        let px = if BGRA {
+            [b, g, r, 255u8]
+        } else {
+            [r, g, b, 255u8]
+        };
         for ly in rect.ly0..rect.ly1 {
             let row = ly * rect.strip_w * 4;
-            let slice = &mut rgba[row + rect.lx0 * 4..row + rect.lx1 * 4];
+            let slice = &mut out_bytes[row + rect.lx0 * 4..row + rect.lx1 * 4];
             for dst in slice.as_chunks_mut::<4>().0 {
                 *dst = px;
             }
@@ -549,20 +587,21 @@ fn fill_solid_rect(rgba: &mut [u8], rect: StripPixelRect, src: Vec4f) {
     }
     for ly in rect.ly0..rect.ly1 {
         let row = ly * rect.strip_w * 4;
-        let slice = &mut rgba[row + rect.lx0 * 4..row + rect.lx1 * 4];
+        let slice = &mut out_bytes[row + rect.lx0 * 4..row + rect.lx1 * 4];
         for dst in slice.as_chunks_mut::<4>().0 {
-            blend_pixel(dst, src);
+            blend_pixel::<BGRA>(dst, src);
         }
     }
 }
 
 #[inline(always)]
-fn blend_pixel(dst: &mut [u8], src: Vec4f) {
+fn blend_pixel<const BGRA: bool>(dst: &mut [u8], src: Vec4f) {
     let a = src.w.clamp(0.0, 1.0);
+    let (r_i, b_i) = if BGRA { (2usize, 0usize) } else { (0usize, 2usize) };
     if a >= 0.998 {
-        dst[0] = to_u8(src.x);
+        dst[r_i] = to_u8(src.x);
         dst[1] = to_u8(src.y);
-        dst[2] = to_u8(src.z);
+        dst[b_i] = to_u8(src.z);
         dst[3] = 255;
         return;
     }
@@ -573,9 +612,9 @@ fn blend_pixel(dst: &mut [u8], src: Vec4f) {
     let sr = src.x.clamp(0.0, 1.0) * 255.0;
     let sg = src.y.clamp(0.0, 1.0) * 255.0;
     let sb = src.z.clamp(0.0, 1.0) * 255.0;
-    dst[0] = (sr * a + f32::from(dst[0]) * inv + 0.5) as u8;
+    dst[r_i] = (sr * a + f32::from(dst[r_i]) * inv + 0.5) as u8;
     dst[1] = (sg * a + f32::from(dst[1]) * inv + 0.5) as u8;
-    dst[2] = (sb * a + f32::from(dst[2]) * inv + 0.5) as u8;
+    dst[b_i] = (sb * a + f32::from(dst[b_i]) * inv + 0.5) as u8;
     let da = f32::from(dst[3]) * (1.0 / 255.0);
     dst[3] = ((a + da * inv).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
 }
@@ -730,6 +769,41 @@ mod tests {
         );
     }
 
+    struct CapturedStrip {
+        pixels: Arc<[u32]>,
+        width: u32,
+        height: u32,
+        bounds: Rectangle,
+    }
+
+    fn compose_bgra_strips_to_rgba(
+        bg: Color,
+        strips: &[CapturedStrip],
+        full_w: u32,
+        full_h: u32,
+    ) -> Vec<u8> {
+        let bg_px = [to_u8(bg.r), to_u8(bg.g), to_u8(bg.b), 255u8];
+        let mut composed = vec![0u8; (full_w * full_h * 4) as usize];
+        for px in composed.as_chunks_mut::<4>().0 {
+            *px = bg_px;
+        }
+        for s in strips {
+            let x0 = s.bounds.x as u32;
+            let y0 = s.bounds.y as u32;
+            for sy in 0..s.height {
+                for sx in 0..s.width {
+                    let bgra = s.pixels[(sy * s.width + sx) as usize].to_le_bytes();
+                    let dst_off = (((y0 + sy) * full_w + (x0 + sx)) * 4) as usize;
+                    composed[dst_off] = bgra[2];
+                    composed[dst_off + 1] = bgra[1];
+                    composed[dst_off + 2] = bgra[0];
+                    composed[dst_off + 3] = bgra[3];
+                }
+            }
+        }
+        composed
+    }
+
     #[test]
     fn strip_cache_reuses_unchanged_strips_and_matches_uncached_rasterization() {
         let atlas = GlyphAtlas::new(64, 64);
@@ -745,7 +819,7 @@ mod tests {
 
         let render_and_collect = |cache: &mut CpuDocumentCache, q: &[GpuQuad]| {
             let mut bg = None;
-            let mut strips: Vec<(image::Handle, Rectangle)> = Vec::new();
+            let mut strips: Vec<CapturedStrip> = Vec::new();
             submit_document_cpu(
                 cache,
                 CpuDrawParams {
@@ -757,7 +831,17 @@ mod tests {
                 },
                 |cmd| match cmd {
                     CpuDrawCmd::FillBg(c) => bg = Some(c),
-                    CpuDrawCmd::DrawStrip(h, r) => strips.push((h, r)),
+                    CpuDrawCmd::DrawStrip {
+                        pixels,
+                        width,
+                        height,
+                        bounds,
+                    } => strips.push(CapturedStrip {
+                        pixels,
+                        width,
+                        height,
+                        bounds,
+                    }),
                 },
             );
             (bg, strips)
@@ -767,48 +851,23 @@ mod tests {
         assert!(bg1.is_some(), "full-pane opaque background must be detected");
         // Quad 1 sits in strip 0 (y=0..32) and quad 2 straddles strips 4..=5 (y=128..192).
         assert_eq!(strips1.len(), 3);
-        assert_eq!(strips1[0].1.x, 64.0);
-        assert_eq!(strips1[0].1.width, 128.0);
+        assert_eq!(strips1[0].bounds.x, 64.0);
+        assert_eq!(strips1[0].bounds.width, 128.0);
 
-        // Differential oracle: compositing bg + cached strips must be pixel-identical to uncached full frame.
+        // Differential oracle: compositing bg + cached BGRA strips must be pixel-identical to uncached RGBA.
         let reference = rasterize_quads_rgba(&quads, &atlas, 320, 192);
-        let bg_c = bg1.unwrap();
-        let bg_px = [to_u8(bg_c.r), to_u8(bg_c.g), to_u8(bg_c.b), 255u8];
-        let mut composed = vec![0u8; 320 * 192 * 4];
-        for px in composed.as_chunks_mut::<4>().0 {
-            *px = bg_px;
-        }
-        for (handle, rect) in &strips1 {
-            let image::Handle::Rgba {
-                width,
-                height,
-                pixels,
-                ..
-            } = handle
-            else {
-                panic!("expected Rgba handle");
-            };
-            let x0 = rect.x as u32;
-            let y0 = rect.y as u32;
-            for sy in 0..*height {
-                let src_row = (sy * *width * 4) as usize;
-                let dst_row = (((y0 + sy) * 320 + x0) * 4) as usize;
-                let row_bytes = (*width * 4) as usize;
-                composed[dst_row..dst_row + row_bytes]
-                    .copy_from_slice(&pixels[src_row..src_row + row_bytes]);
-            }
-        }
+        let composed = compose_bgra_strips_to_rgba(bg1.unwrap(), &strips1, 320, 192);
         assert_eq!(composed, reference, "cached strip output drifted from uncached rasterize_quads_rgba");
 
-        // Mutate only quad 2 -> strip 0 must reuse the exact same image handle ID while strips 4 and 5 update.
+        // Mutate only quad 2 -> strip 0 must reuse the exact same Arc<[u32]> pointer while strips 4 and 5 update.
         quads[2].fg_color = [0.1, 0.65, 0.3, 0.8];
         let (_, strips2) = render_and_collect(&mut cache, &quads);
         assert_eq!(strips2.len(), 3);
-        assert_eq!(strips1[0].0.id(), strips2[0].0.id(), "unchanged strip 0 should reuse handle");
-        assert_ne!(strips1[1].0.id(), strips2[1].0.id(), "mutated strip 4 must re-rasterize");
-        assert_ne!(strips1[2].0.id(), strips2[2].0.id(), "mutated strip 5 must re-rasterize");
+        assert!(Arc::ptr_eq(&strips1[0].pixels, &strips2[0].pixels), "unchanged strip 0 should reuse Arc buffer");
+        assert!(!Arc::ptr_eq(&strips1[1].pixels, &strips2[1].pixels), "mutated strip 4 must re-rasterize");
+        assert!(!Arc::ptr_eq(&strips1[2].pixels, &strips2[2].pixels), "mutated strip 5 must re-rasterize");
 
-        // HiDPI (scale = 2.0) and non-multiple-of-64 height verify physical vs logical strip geometry.
+        // HiDPI (scale = 2.0) and non-multiple-of-32 height verify physical vs logical strip geometry.
         let hidpi_bounds = Rectangle::new(Point::new(10.0, 20.0), Size::new(160.0, 75.0));
         let hidpi_quads = vec![
             solid_quad(0.0, 0.0, 320.0, 150.0, paper),
@@ -828,21 +887,28 @@ mod tests {
             },
             |cmd| match cmd {
                 CpuDrawCmd::FillBg(c) => hidpi_bg = Some(c),
-                CpuDrawCmd::DrawStrip(h, r) => hidpi_strips.push((h, r)),
+                CpuDrawCmd::DrawStrip {
+                    pixels,
+                    width,
+                    height,
+                    bounds,
+                } => hidpi_strips.push(CapturedStrip {
+                    pixels,
+                    width,
+                    height,
+                    bounds,
+                }),
             },
         );
         assert!(hidpi_bg.is_some());
         assert_eq!(hidpi_strips.len(), 2);
         // Strip 0: x0=64 phys -> +32 logical, width=128 phys -> 64 logical, height=32 phys -> 16 logical
-        assert_eq!(hidpi_strips[0].1, Rectangle::new(Point::new(42.0, 20.0), Size::new(64.0, 16.0)));
+        assert_eq!(hidpi_strips[0].bounds, Rectangle::new(Point::new(42.0, 20.0), Size::new(64.0, 16.0)));
         // Strip 4: y0=128 phys -> +64 logical, height=150-128=22 phys -> 11 logical
-        assert_eq!(hidpi_strips[1].1, Rectangle::new(Point::new(42.0, 84.0), Size::new(64.0, 11.0)));
-        // Verify HiDPI strip 0 actually painted the blue quad at local phys (10, 16).
-        let image::Handle::Rgba { width, pixels, .. } = &hidpi_strips[0].0 else {
-            panic!("expected Rgba handle");
-        };
-        let px = pixel_at(pixels, *width, 10, 16);
-        assert!(px[2] > px[0].saturating_add(60), "expected HiDPI blue quad pixel: {px:?}");
+        assert_eq!(hidpi_strips[1].bounds, Rectangle::new(Point::new(42.0, 84.0), Size::new(64.0, 11.0)));
+        // Verify HiDPI strip 0 actually painted the blue quad at local phys (10, 16) in BGRA format.
+        let bgra = hidpi_strips[0].pixels[(16 * hidpi_strips[0].width + 10) as usize].to_le_bytes();
+        assert!(bgra[0] > bgra[2].saturating_add(60), "expected HiDPI blue BGRA pixel: {bgra:?}");
     }
 
     #[test]
@@ -999,7 +1065,17 @@ mod tests {
                 },
                 |cmd| match cmd {
                     CpuDrawCmd::FillBg(c) => bg = Some(c),
-                    CpuDrawCmd::DrawStrip(h, r) => strips.push((h, r)),
+                    CpuDrawCmd::DrawStrip {
+                        pixels,
+                        width,
+                        height,
+                        bounds,
+                    } => strips.push(CapturedStrip {
+                        pixels,
+                        width,
+                        height,
+                        bounds,
+                    }),
                 },
             );
             (bg, strips)
@@ -1009,44 +1085,25 @@ mod tests {
         assert!(bg1.is_some());
         assert_eq!(s1.len(), 2);
         // Narrow strip 0 gets width 128 (x=64..192), independent of wide strip 4 (x=64..448, w=384).
-        assert_eq!(s1[0].1, Rectangle::new(Point::new(64.0, 0.0), Size::new(128.0, 32.0)));
-        assert_eq!(s1[1].1, Rectangle::new(Point::new(64.0, 128.0), Size::new(384.0, 32.0)));
+        assert_eq!(s1[0].bounds, Rectangle::new(Point::new(64.0, 0.0), Size::new(128.0, 32.0)));
+        assert_eq!(s1[1].bounds, Rectangle::new(Point::new(64.0, 128.0), Size::new(384.0, 32.0)));
 
         // Widening strip 4 across a 64px boundary must NOT invalidate strip 0.
         quads[2].pos_size[2] = 460.0; // x1 = 530 -> aligned x1 = 576, width = 512
         let (bg2, s2) = run_frame(&mut cache, &quads);
         assert_eq!(s2.len(), 2);
-        assert_eq!(s2[0].0.id(), s1[0].0.id(), "widening strip 4 must keep strip 0 handle cached");
-        assert_eq!(s2[1].1, Rectangle::new(Point::new(64.0, 128.0), Size::new(512.0, 32.0)));
+        assert!(Arc::ptr_eq(&s2[0].pixels, &s1[0].pixels), "widening strip 4 must keep strip 0 cached");
+        assert_eq!(s2[1].bounds, Rectangle::new(Point::new(64.0, 128.0), Size::new(512.0, 32.0)));
 
         // Slightly shrinking strip 4 stays sticky within 128px hysteresis so bounds do not flap.
         quads[2].pos_size[2] = 430.0; // x1 = 500 -> aligned x1 = 512, within 64px of sticky 576
         let (_, s3) = run_frame(&mut cache, &quads);
-        assert_eq!(s3[0].0.id(), s1[0].0.id());
-        assert_eq!(s3[1].1.width, 512.0, "small shrink must keep sticky strip width");
+        assert!(Arc::ptr_eq(&s3[0].pixels, &s1[0].pixels));
+        assert_eq!(s3[1].bounds.width, 512.0, "small shrink must keep sticky strip width");
 
-        // Differential oracle: composited bg + strips equals uncached rasterize_quads_rgba bit-for-bit.
+        // Differential oracle: composited bg + BGRA strips equals uncached rasterize_quads_rgba bit-for-bit.
         let reference = rasterize_quads_rgba(&quads, &atlas, 640, 192);
-        let bg_c = bg2.unwrap();
-        let bg_px = [to_u8(bg_c.r), to_u8(bg_c.g), to_u8(bg_c.b), 255u8];
-        let mut composed = vec![0u8; 640 * 192 * 4];
-        for px in composed.as_chunks_mut::<4>().0 {
-            *px = bg_px;
-        }
-        for (handle, rect) in &s3 {
-            let image::Handle::Rgba { width, height, pixels, .. } = handle else {
-                panic!("expected Rgba handle");
-            };
-            let x0 = rect.x as u32;
-            let y0 = rect.y as u32;
-            for sy in 0..*height {
-                let src_row = (sy * *width * 4) as usize;
-                let dst_row = (((y0 + sy) * 640 + x0) * 4) as usize;
-                let row_bytes = (*width * 4) as usize;
-                composed[dst_row..dst_row + row_bytes]
-                    .copy_from_slice(&pixels[src_row..src_row + row_bytes]);
-            }
-        }
+        let composed = compose_bgra_strips_to_rgba(bg2.unwrap(), &s3, 640, 192);
         assert_eq!(composed, reference);
     }
 }

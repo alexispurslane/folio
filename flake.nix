@@ -92,6 +92,7 @@
               ./Cargo.lock
               ./clippy.toml
               ./crates
+              ./patches
               ./xtask
             ];
           };
