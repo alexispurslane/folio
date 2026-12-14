@@ -177,7 +177,7 @@ pub(super) fn boot_background_services(
         atproto_session,
         substack_config,
         http_client: mk_client(15),
-        favicon_client: mk_client(4),
+        favicon_client: folio_cite::build_public_http_client(std::time::Duration::from_secs(10)),
     }
 }
 
@@ -637,7 +637,7 @@ impl FolioApp {
             return Task::none();
         };
         let effective_doi = doi_override.or(stored_doi);
-        let client = self.citations_ui.http_client.clone();
+        let client = self.citations_ui.favicon_client.clone();
         let key_owned = cite_key.to_owned();
         self.status_toast = format!("Enriching metadata for @{cite_key}...");
         Task::perform(

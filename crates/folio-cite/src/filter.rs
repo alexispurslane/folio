@@ -1,7 +1,9 @@
 //! URL noise filtering, domain normalization, and frecency scoring for the permanent
 //! browser history and bookmark archive.
 
-use url::Url;
+use crate::net_guard::{is_blocked_local_hostname, is_public_ip};
+use std::net::IpAddr;
+use url::{Host, Url};
 
 /// Firefox `moz_historyvisits` transition types that represent real navigated content
 /// rather than hidden redirects, embeds, or file downloads.
@@ -12,12 +14,15 @@ const TRANSITION_DOWNLOAD: u8 = 7;
 const TRANSITION_FRAMED_LINK: u8 = 8;
 
 /// Extracts a normalized lowercase domain (without leading `www.`) from a URL or bare host.
+/// Rejects scheme-less inputs carrying credentials (`@`), query (`?`), fragment (`#`), whitespace,
+/// or non-hostname punctuation so crafted strings cannot inject URL syntax into favicon requests.
 pub fn normalize_domain(input: &str) -> String {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return String::new();
     }
     if let Ok(parsed) = Url::parse(trimmed)
+        && matches!(parsed.scheme(), "http" | "https")
         && let Some(host) = parsed.host_str()
     {
         return host
@@ -26,13 +31,30 @@ pub fn normalize_domain(input: &str) -> String {
             .trim_start_matches("www.")
             .to_owned();
     }
-    let without_scheme = trimmed.split_once("://").map_or(trimmed, |(_, r)| r);
-    let host_port = without_scheme.split('/').next().unwrap_or("");
+    if trimmed.contains("://")
+        || trimmed.chars().any(char::is_whitespace)
+        || trimmed.contains('@')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('\\')
+    {
+        return String::new();
+    }
+    let host_port = trimmed.split('/').next().unwrap_or("");
     let host = host_port.split(':').next().unwrap_or("");
-    host.trim_end_matches('.')
+    let cleaned = host
+        .trim_end_matches('.')
         .to_ascii_lowercase()
         .trim_start_matches("www.")
-        .to_owned()
+        .to_owned();
+    if cleaned.is_empty()
+        || !cleaned
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return String::new();
+    }
+    cleaned
 }
 
 /// Returns `true` when `url_domain` matches `ignored_domain` exactly or as a subdomain.
@@ -91,21 +113,37 @@ pub fn is_search_engine_url(url: &Url) -> bool {
     false
 }
 
-/// Returns `true` for local dev endpoints, OAuth bounce pages, and sign-in redirect stubs.
+/// Returns `true` for local dev endpoints, private/non-public IPs, OAuth bounce pages, and
+/// sign-in redirect stubs.
 pub fn is_noise_auth_or_local_url(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Ipv4(v4)) => {
+            if !is_public_ip(IpAddr::V4(v4)) {
+                return true;
+            }
+        }
+        Some(Host::Ipv6(v6)) => {
+            if !is_public_ip(IpAddr::V6(v6)) {
+                return true;
+            }
+        }
+        Some(Host::Domain(dom)) => {
+            let host = dom.to_ascii_lowercase();
+            if is_blocked_local_hostname(&host) {
+                return true;
+            }
+            if let Ok(ip) = host.parse::<IpAddr>()
+                && !is_public_ip(ip)
+            {
+                return true;
+            }
+        }
+        None => return true,
+    }
     let Some(host_raw) = url.host_str() else {
         return true;
     };
     let host = host_raw.to_ascii_lowercase();
-    if host == "localhost"
-        || host == "127.0.0.1"
-        || host == "::1"
-        || host == "[::1]"
-        || host == "0.0.0.0"
-        || host.ends_with(".local")
-    {
-        return true;
-    }
     let path = url.path().to_ascii_lowercase();
     if host == "accounts.firefox.com" && path.contains("/oauth") {
         return true;

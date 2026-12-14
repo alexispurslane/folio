@@ -3,8 +3,15 @@
 
 use crate::filter::normalize_domain;
 use crate::model::{CitationKind, CiteError, MetadataUpdate};
+use crate::net_guard::{
+    read_response_bytes_capped, read_response_html_head_capped, resolve_and_verify_public_host,
+    validate_public_http_url,
+};
 use serde_json::Value;
 use std::time::Duration;
+
+const MAX_DOI_JSON_BYTES: usize = 2 * 1024 * 1024;
+const MAX_HTML_HEAD_BYTES: usize = 131_072;
 
 /// Parsed web URL or DOI typed or pasted manually after `[@` in the editor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,10 +104,7 @@ pub fn parse_manual_citation_url(raw: &str) -> Option<ManualCitationLink> {
         format!("https://{trimmed}")
     };
 
-    let parsed = url::Url::parse(&normalized_input).ok()?;
-    if parsed.scheme() != "http" && parsed.scheme() != "https" {
-        return None;
-    }
+    let parsed = validate_public_http_url(&normalized_input).ok()?;
     let host = parsed.host_str()?;
     if !host.contains('.') || host.starts_with('.') || host.ends_with('.') {
         return None;
@@ -643,7 +647,7 @@ pub async fn fetch_doi_metadata(
 
     // 1. Crossref REST API (fast, open, authoritative for ACM/IEEE/Springer/Elsevier/Wiley/etc.).
     let crossref_url = format!("https://api.crossref.org/works/{encoded}");
-    if let Ok(resp) = client
+    if let Ok(mut resp) = client
         .get(&crossref_url)
         .timeout(Duration::from_secs(8))
         .header(
@@ -654,7 +658,8 @@ pub async fn fetch_doi_metadata(
         .send()
         .await
         && resp.status().is_success()
-        && let Ok(body) = resp.text().await
+        && let Ok(bytes) = read_response_bytes_capped(&mut resp, MAX_DOI_JSON_BYTES).await
+        && let Ok(body) = String::from_utf8(bytes)
         && let Ok(mut meta) = parse_crossref_json(&body)
     {
         if meta.doi.is_none() {
@@ -665,7 +670,7 @@ pub async fn fetch_doi_metadata(
 
     // 2. Fallback: DOI Content Negotiation (works across Crossref, DataCite, arXiv, Zenodo).
     let doi_url = format!("https://doi.org/{encoded}");
-    let resp = client
+    let mut resp = client
         .get(&doi_url)
         .timeout(Duration::from_secs(8))
         .header("User-Agent", "Folio/0.1 (Academic Markdown Writer)")
@@ -681,10 +686,8 @@ pub async fn fetch_doi_metadata(
         )));
     }
 
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| CiteError::Http(e.to_string()))?;
+    let bytes = read_response_bytes_capped(&mut resp, MAX_DOI_JSON_BYTES).await?;
+    let body = String::from_utf8(bytes).map_err(|e| CiteError::Http(e.to_string()))?;
     let mut meta = parse_csl_json(&body)?;
     if meta.doi.is_none() {
         meta.doi = Some(clean_doi);
@@ -710,9 +713,12 @@ pub async fn fetch_citation_metadata(
         return Ok(meta);
     }
 
-    // 2. Fetch HTML `<head>` (first 128 KB) for standard web pages and non-DOI URLs.
-    let resp = client
-        .get(url)
+    // 2. Enforce public-IP SSRF validation and bounded HTML `<head>` streaming (max 128 KiB).
+    let validated_url = validate_public_http_url(url)?;
+    resolve_and_verify_public_host(&validated_url).await?;
+
+    let mut resp = client
+        .get(validated_url.as_str())
         .timeout(Duration::from_secs(6))
         .header("User-Agent", "Folio/0.1 (Academic Markdown Writer)")
         .send()
@@ -724,16 +730,8 @@ pub async fn fetch_citation_metadata(
         return Err(CiteError::Http(format!("HTTP {status} for {url}")));
     }
 
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| CiteError::Http(e.to_string()))?;
-
-    let mut cut = body.len().min(131_072);
-    while cut > 0 && !body.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    let html_meta = parse_html_metadata(url, &body[..cut]);
+    let body = read_response_html_head_capped(&mut resp, MAX_HTML_HEAD_BYTES).await?;
+    let html_meta = parse_html_metadata(url, &body);
 
     // 3. If the HTML page advertised a `citation_doi`, upgrade via Crossref/DOI lookup.
     if let Some(ref discovered_doi) = html_meta.doi

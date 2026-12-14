@@ -4,28 +4,46 @@
 
 use crate::filter::normalize_domain;
 use crate::model::CiteError;
+use crate::net_guard::{
+    read_response_bytes_capped, resolve_and_verify_public_host, validate_public_http_url,
+};
 use crate::sqlite_snapshot::open_sqlite_snapshot;
-use image::ImageFormat;
 use image::imageops::FilterType;
+use image::{ImageFormat, ImageReader, Limits};
 use rusqlite::Connection;
 use std::collections::HashMap;
 use std::io::Cursor;
+use std::net::IpAddr;
 use std::path::Path;
+use std::time::Duration;
 
 const MAX_FAVICON_RAW_BYTES: usize = 512 * 1024;
+const MAX_FAVICON_DIMENSION_PX: u32 = 1024;
+const MAX_FAVICON_DECODE_ALLOC_BYTES: u64 = 8 * 1024 * 1024;
 const TARGET_FAVICON_PX: u32 = 32;
 
-/// Decodes raw ICO, PNG, JPEG, WebP, or BMP favicon bytes and normalizes them into a compact
-/// PNG (scaled down to at most 32x32) suitable for SQLite caching and GPU rendering.
+/// Decodes raw ICO, PNG, JPEG, WebP, or BMP favicon bytes with strict dimension and allocation
+/// limits (`<= 1024x1024`, `<= 8 MiB` decode buffer) and normalizes them into a compact PNG
+/// (scaled down to at most 32x32) suitable for SQLite caching and GPU rendering.
 pub fn normalize_favicon_to_png(raw: &[u8]) -> Option<Vec<u8>> {
     if raw.is_empty() || raw.len() > MAX_FAVICON_RAW_BYTES {
         return None;
     }
-    let decoded = image::load_from_memory(raw).ok()?;
-    let (w, h) = (decoded.width(), decoded.height());
-    if w == 0 || h == 0 {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_FAVICON_DIMENSION_PX);
+    limits.max_image_height = Some(MAX_FAVICON_DIMENSION_PX);
+    limits.max_alloc = Some(MAX_FAVICON_DECODE_ALLOC_BYTES);
+
+    let mut dim_reader = ImageReader::new(Cursor::new(raw)).with_guessed_format().ok()?;
+    dim_reader.limits(limits.clone());
+    let (w, h) = dim_reader.into_dimensions().ok()?;
+    if w == 0 || h == 0 || w > MAX_FAVICON_DIMENSION_PX || h > MAX_FAVICON_DIMENSION_PX {
         return None;
     }
+
+    let mut reader = ImageReader::new(Cursor::new(raw)).with_guessed_format().ok()?;
+    reader.limits(limits);
+    let decoded = reader.decode().ok()?;
     let resized = if w > TARGET_FAVICON_PX || h > TARGET_FAVICON_PX {
         decoded.resize(TARGET_FAVICON_PX, TARGET_FAVICON_PX, FilterType::Lanczos3)
     } else {
@@ -97,31 +115,43 @@ pub fn read_firefox_favicons_wal_safe(
 }
 
 /// Fetches a domain's favicon directly from the site itself (no third-party proxy) and
-/// normalizes it to compact 32x32 PNG bytes.
+/// normalizes it to compact 32x32 PNG bytes. Rejects IP literals and non-public hosts.
 pub async fn fetch_domain_favicon(
     client: &reqwest::Client,
     domain: &str,
 ) -> Result<Option<Vec<u8>>, CiteError> {
     let dom = normalize_domain(domain);
-    if dom.is_empty() {
+    if dom.is_empty() || dom.parse::<IpAddr>().is_ok() {
+        return Ok(None);
+    }
+    let probe_url = format!("https://{dom}/favicon.ico");
+    if validate_public_http_url(&probe_url).is_err() {
         return Ok(None);
     }
     let candidates = [
-        format!("https://{dom}/favicon.ico"),
+        probe_url,
         format!("https://{dom}/favicon.png"),
         format!("https://{dom}/apple-touch-icon.png"),
     ];
     fetch_favicon_from_urls(client, &candidates).await
 }
 
-/// Tries each candidate URL in order and returns the first valid normalized 32x32 PNG.
+/// Tries each candidate URL in order (after SSRF public-IP validation and bounded streaming)
+/// and returns the first valid normalized 32x32 PNG.
 pub async fn fetch_favicon_from_urls(
     client: &reqwest::Client,
     urls: &[String],
 ) -> Result<Option<Vec<u8>>, CiteError> {
     for url in urls {
-        let Ok(resp) = client
-            .get(url)
+        let Ok(validated) = validate_public_http_url(url) else {
+            continue;
+        };
+        if resolve_and_verify_public_host(&validated).await.is_err() {
+            continue;
+        }
+        let Ok(mut resp) = client
+            .get(validated.as_str())
+            .timeout(Duration::from_secs(4))
             .header("User-Agent", "Folio/0.1 (+https://folio.local)")
             .send()
             .await
@@ -131,12 +161,7 @@ pub async fn fetch_favicon_from_urls(
         if !resp.status().is_success() {
             continue;
         }
-        if let Some(len) = resp.content_length()
-            && len as usize > MAX_FAVICON_RAW_BYTES
-        {
-            continue;
-        }
-        let Ok(bytes) = resp.bytes().await else {
+        let Ok(bytes) = read_response_bytes_capped(&mut resp, MAX_FAVICON_RAW_BYTES).await else {
             continue;
         };
         if let Some(png) = normalize_favicon_to_png(&bytes) {

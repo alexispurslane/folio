@@ -11,6 +11,7 @@ pub mod filter;
 pub mod firefox;
 pub mod local_watcher;
 pub mod model;
+pub mod net_guard;
 pub mod search;
 mod sqlite_snapshot;
 pub mod store;
@@ -48,6 +49,7 @@ pub use model::{
     BibliographyPlacement, BookmarkCitation, CitationKind, CitationStyle, CiteError, LibraryFilter,
     MetadataUpdate, RawFirefoxBookmark, RawHistoryEntry, SourceKind, SyncStats,
 };
+pub use net_guard::{build_public_http_client, is_public_ip, validate_public_http_url};
 pub use search::{CitationSearchIndex, SearchHit};
 pub use store::{CitationStore, build_manual_citation_record};
 pub use worker::{
