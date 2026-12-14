@@ -8,6 +8,8 @@ use std::collections::hash_map;
 
 const RASTER_CACHE_TTL_FRAMES: u64 = 256;
 const RASTER_CACHE_MAX_ENTRIES: usize = 64;
+const RASTER_CACHE_MAX_SCALED_VARIANTS: usize = 4;
+const RASTER_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct Pipeline {
@@ -52,6 +54,14 @@ impl Pipeline {
         clip_bounds: Rectangle,
         clip_mask: Option<&tiny_skia::Mask>,
     ) {
+        if bounds.width <= 0.0
+            || bounds.height <= 0.0
+            || !bounds.width.is_finite()
+            || !bounds.height.is_finite()
+        {
+            return;
+        }
+
         let mut cache = self.cache.borrow_mut();
 
         // Fast path: for axis-aligned (non-rotated) scaled images, cache the resampled
@@ -219,11 +229,14 @@ impl Cache {
             ));
         }
 
-        let needs_rebuild = entry
-            .scaled
-            .as_ref()
-            .is_none_or(|s| s.width != target_w || s.height != target_h || s.quality != quality);
-        if needs_rebuild {
+        let existing_idx = entry.scaled.iter().position(|s| {
+            s.width == target_w && s.height == target_h && s.quality == quality
+        });
+
+        let variant_idx = if let Some(idx) = existing_idx {
+            entry.scaled[idx].last_used_tick = tick;
+            idx
+        } else {
             let Some(mut dst) = tiny_skia::Pixmap::new(target_w, target_h) else {
                 return Err(raster::Error::Empty);
             };
@@ -247,16 +260,33 @@ impl Cache {
                 tiny_skia::Transform::from_scale(sx, sy),
                 None,
             );
-            let scaled_pixels: Vec<u32> = bytemuck::cast_vec(dst.take());
-            entry.scaled = Some(ScaledVariant {
+            let scaled_pixels: Vec<u32> = dst
+                .data()
+                .chunks_exact(4)
+                .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+
+            if entry.scaled.len() >= RASTER_CACHE_MAX_SCALED_VARIANTS
+                && let Some((oldest_idx, _)) = entry
+                    .scaled
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, v)| tick.wrapping_sub(v.last_used_tick))
+            {
+                let _ = entry.scaled.swap_remove(oldest_idx);
+            }
+
+            entry.scaled.push(ScaledVariant {
                 width: target_w,
                 height: target_h,
                 quality,
                 pixels: scaled_pixels,
+                last_used_tick: tick,
             });
-        }
+            entry.scaled.len() - 1
+        };
 
-        let scaled = entry.scaled.as_ref().expect("scaled variant built");
+        let scaled = &entry.scaled[variant_idx];
         Ok((
             tiny_skia::PixmapRef::from_bytes(
                 bytemuck::cast_slice(&scaled.pixels),
@@ -329,7 +359,7 @@ impl Cache {
                 pixels: buffer,
                 is_opaque,
                 last_used_tick: self.frame_tick,
-                scaled: None,
+                scaled: Vec::new(),
             }));
         }
         if self.entries.get(&id).is_some_and(Option::is_none) {
@@ -338,24 +368,54 @@ impl Cache {
         Ok(())
     }
 
+    fn total_bytes(&self) -> usize {
+        self.entries
+            .values()
+            .filter_map(Option::as_ref)
+            .map(Entry::byte_size)
+            .sum()
+    }
+
     fn trim(&mut self) {
         self.frame_tick = self.frame_tick.wrapping_add(1);
         let now = self.frame_tick;
         self.entries.retain(|_, maybe| {
-            maybe.as_ref().is_some_and(|e| {
-                now.wrapping_sub(e.last_used_tick) <= RASTER_CACHE_TTL_FRAMES
-            })
+            let Some(entry) = maybe.as_mut() else {
+                return false;
+            };
+            if now.wrapping_sub(entry.last_used_tick) > RASTER_CACHE_TTL_FRAMES {
+                return false;
+            }
+            entry.scaled.retain(|variant| {
+                now.wrapping_sub(variant.last_used_tick) <= RASTER_CACHE_TTL_FRAMES
+            });
+            true
         });
-        if self.entries.len() > RASTER_CACHE_MAX_ENTRIES {
-            let mut ages: Vec<(raster::Id, u64)> = self
+
+        let mut total_bytes = self.total_bytes();
+        if self.entries.len() > RASTER_CACHE_MAX_ENTRIES
+            || total_bytes > RASTER_CACHE_MAX_BYTES
+        {
+            let mut entries_by_age: Vec<(raster::Id, u64, usize)> = self
                 .entries
                 .iter()
-                .filter_map(|(&id, e)| e.as_ref().map(|v| (id, v.last_used_tick)))
+                .filter_map(|(&id, e)| {
+                    e.as_ref().map(|v| {
+                        (id, now.wrapping_sub(v.last_used_tick), v.byte_size())
+                    })
+                })
                 .collect();
-            ages.sort_unstable_by_key(|&(_, tick)| tick);
-            let remove_count = ages.len().saturating_sub(RASTER_CACHE_MAX_ENTRIES);
-            for (id, _) in ages.into_iter().take(remove_count) {
-                let _ = self.entries.remove(&id);
+            // Oldest (largest age) first.
+            entries_by_age.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+            for (id, _, bytes) in entries_by_age {
+                if self.entries.len() <= RASTER_CACHE_MAX_ENTRIES
+                    && total_bytes <= RASTER_CACHE_MAX_BYTES
+                {
+                    break;
+                }
+                if self.entries.remove(&id).is_some() {
+                    total_bytes = total_bytes.saturating_sub(bytes);
+                }
             }
         }
     }
@@ -367,6 +427,7 @@ struct ScaledVariant {
     height: u32,
     quality: tiny_skia::FilterQuality,
     pixels: Vec<u32>,
+    last_used_tick: u64,
 }
 
 #[derive(Debug)]
@@ -376,5 +437,182 @@ struct Entry {
     pixels: Vec<u32>,
     is_opaque: bool,
     last_used_tick: u64,
-    scaled: Option<ScaledVariant>,
+    scaled: Vec<ScaledVariant>,
+}
+
+impl Entry {
+    fn byte_size(&self) -> usize {
+        let base_bytes = self.pixels.len() * std::mem::size_of::<u32>();
+        let scaled_bytes: usize = self
+            .scaled
+            .iter()
+            .map(|v| v.pixels.len() * std::mem::size_of::<u32>())
+            .sum();
+        base_bytes + scaled_bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Cache, Pipeline, RASTER_CACHE_MAX_BYTES, RASTER_CACHE_MAX_ENTRIES,
+        RASTER_CACHE_MAX_SCALED_VARIANTS,
+    };
+    use crate::core::image as raster;
+    use crate::core::{Point, Rectangle, Size};
+
+    impl Cache {
+        fn scaled_variant_count(&self, id: raster::Id) -> usize {
+            self.entries
+                .get(&id)
+                .and_then(Option::as_ref)
+                .map_or(0, |e| e.scaled.len())
+        }
+    }
+
+    fn solid_rgba_handle(width: u32, height: u32, rgba: [u8; 4]) -> raster::Handle {
+        let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
+        for _ in 0..(width as usize * height as usize) {
+            pixels.extend_from_slice(&rgba);
+        }
+        raster::Handle::from_rgba(width, height, pixels)
+    }
+
+    #[test]
+    fn split_pane_caches_multiple_scaled_sizes_without_thrashing() {
+        let mut cache = Cache::default();
+        let handle = solid_rgba_handle(16, 16, [255, 0, 0, 255]);
+
+        let ptr_a1 = {
+            let (pix, _) = cache
+                .allocate_scaled(&handle, 32, 32, tiny_skia::FilterQuality::Bilinear)
+                .expect("scale size A");
+            pix.data().as_ptr()
+        };
+        let ptr_b1 = {
+            let (pix, _) = cache
+                .allocate_scaled(&handle, 48, 48, tiny_skia::FilterQuality::Bilinear)
+                .expect("scale size B");
+            pix.data().as_ptr()
+        };
+
+        assert_eq!(
+            cache.scaled_variant_count(handle.id()),
+            2,
+            "both split-pane scaled variants should stay cached"
+        );
+
+        let ptr_a2 = {
+            let (pix, _) = cache
+                .allocate_scaled(&handle, 32, 32, tiny_skia::FilterQuality::Bilinear)
+                .expect("reuse size A");
+            pix.data().as_ptr()
+        };
+        let ptr_b2 = {
+            let (pix, _) = cache
+                .allocate_scaled(&handle, 48, 48, tiny_skia::FilterQuality::Bilinear)
+                .expect("reuse size B");
+            pix.data().as_ptr()
+        };
+
+        assert_eq!(ptr_a1, ptr_a2, "size A variant should be reused without rebuilding");
+        assert_eq!(ptr_b1, ptr_b2, "size B variant should be reused without rebuilding");
+
+        // Adding more sizes beyond RASTER_CACHE_MAX_SCALED_VARIANTS evicts the oldest variant.
+        cache.frame_tick = 10;
+        let _ = cache
+            .allocate_scaled(&handle, 64, 64, tiny_skia::FilterQuality::Bilinear)
+            .expect("scale size C");
+        cache.frame_tick = 11;
+        let _ = cache
+            .allocate_scaled(&handle, 80, 80, tiny_skia::FilterQuality::Bilinear)
+            .expect("scale size D");
+        cache.frame_tick = 12;
+        let _ = cache
+            .allocate_scaled(&handle, 96, 96, tiny_skia::FilterQuality::Bilinear)
+            .expect("scale size E");
+        assert_eq!(
+            cache.scaled_variant_count(handle.id()),
+            RASTER_CACHE_MAX_SCALED_VARIANTS
+        );
+    }
+
+    #[test]
+    fn video_frames_are_evicted_under_byte_budget() {
+        let mut cache = Cache::default();
+        // 20 unique 1024x1024 RGBA frames = 80 MiB total, well under RASTER_CACHE_MAX_ENTRIES (64),
+        // but above the 64 MiB byte budget.
+        let frame_count = 20_u8;
+        assert!((frame_count as usize) < RASTER_CACHE_MAX_ENTRIES);
+        let mut handles = Vec::new();
+
+        for i in 0..frame_count {
+            let handle = solid_rgba_handle(1024, 1024, [i, 100, 150, 255]);
+            let _ = cache.allocate(&handle).expect("allocate frame");
+            handles.push(handle);
+            cache.trim();
+        }
+
+        let total_bytes = cache.total_bytes();
+        assert!(
+            total_bytes <= RASTER_CACHE_MAX_BYTES,
+            "cached video frames ({total_bytes} bytes) exceeded {RASTER_CACHE_MAX_BYTES}-byte budget"
+        );
+        // Oldest frame must have been evicted while the newest frame stays cached.
+        assert!(!cache.entries.contains_key(&handles[0].id()));
+        assert!(cache.entries.contains_key(&handles[handles.len() - 1].id()));
+    }
+
+    #[test]
+    fn tiny_one_by_one_image_scales_without_alignment_panic() {
+        let mut cache = Cache::default();
+        let handle = solid_rgba_handle(1, 1, [40, 80, 120, 255]);
+
+        let (scaled, is_opaque) = cache
+            .allocate_scaled(&handle, 3, 3, tiny_skia::FilterQuality::Bilinear)
+            .expect("scale 1x1 to 3x3");
+        assert!(is_opaque);
+        assert_eq!(scaled.width(), 3);
+        assert_eq!(scaled.height(), 3);
+
+        let (same, _) = cache
+            .allocate_scaled(&handle, 1, 1, tiny_skia::FilterQuality::Nearest)
+            .expect("reuse 1x1 base");
+        assert_eq!(same.width(), 1);
+        assert_eq!(same.height(), 1);
+    }
+
+    #[test]
+    fn zero_width_or_height_draw_returns_early_without_stray_pixel() {
+        let mut pipeline = Pipeline::new();
+        let handle = solid_rgba_handle(4, 4, [255, 0, 0, 255]);
+        let mut pixmap = tiny_skia::Pixmap::new(16, 16).expect("create pixmap");
+        let clip = Rectangle::new(Point::ORIGIN, Size::new(16.0, 16.0));
+
+        pipeline.draw(
+            &handle,
+            raster::FilterMethod::Linear,
+            Rectangle::new(Point::new(2.0, 2.0), Size::new(0.0, 8.0)),
+            1.0,
+            &mut pixmap.as_mut(),
+            tiny_skia::Transform::identity(),
+            clip,
+            None,
+        );
+        pipeline.draw(
+            &handle,
+            raster::FilterMethod::Linear,
+            Rectangle::new(Point::new(2.0, 2.0), Size::new(8.0, 0.0)),
+            1.0,
+            &mut pixmap.as_mut(),
+            tiny_skia::Transform::identity(),
+            clip,
+            None,
+        );
+
+        assert!(
+            pixmap.data().iter().all(|&b| b == 0),
+            "zero-size image draw painted stray pixels"
+        );
+    }
 }

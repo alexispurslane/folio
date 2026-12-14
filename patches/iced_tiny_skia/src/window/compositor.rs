@@ -19,9 +19,77 @@ pub struct Surface {
         Box<dyn compositor::Window>,
     >,
     clip_mask: tiny_skia::Mask,
-    layer_stack: VecDeque<Vec<Layer>>,
-    background_color: Color,
+    history: FrameHistory,
+}
+
+struct FrameHistory {
+    layer_stack: VecDeque<(Vec<Layer>, Color)>,
     max_age: u8,
+}
+
+#[derive(Debug, PartialEq)]
+enum FrameAction {
+    ReuseAndPresent,
+    RedrawAndPresent(Vec<Rectangle>),
+}
+
+impl FrameHistory {
+    fn new() -> Self {
+        Self {
+            layer_stack: VecDeque::new(),
+            max_age: 3,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.layer_stack.clear();
+    }
+
+    fn plan_frame(
+        &mut self,
+        age: u8,
+        current_layers: &[Layer],
+        background_color: Color,
+        logical_size: Size,
+    ) -> FrameAction {
+        self.max_age = self.max_age.max(age);
+        self.layer_stack.truncate(self.max_age as usize);
+
+        let last_frame = if age > 0 {
+            self.layer_stack.get(age as usize - 1)
+        } else {
+            None
+        };
+
+        let logical_bounds = Rectangle::with_size(logical_size);
+        let damage = last_frame
+            .and_then(|(last_layers, last_bg)| {
+                (*last_bg == background_color).then(|| {
+                    damage::diff(
+                        last_layers,
+                        current_layers,
+                        Layer::content_bounds,
+                        Layer::damage,
+                    )
+                })
+            })
+            .unwrap_or_else(|| vec![logical_bounds]);
+
+        if damage.is_empty() {
+            if let Some(last_frame) = last_frame.cloned() {
+                self.layer_stack.push_front(last_frame);
+            }
+            FrameAction::ReuseAndPresent
+        } else {
+            self.layer_stack
+                .push_front((current_layers.to_vec(), background_color));
+            let damage = collapse_subsumed_damage(
+                damage::group(damage, logical_bounds),
+                logical_bounds,
+            );
+            FrameAction::RedrawAndPresent(damage)
+        }
+    }
 }
 
 impl crate::graphics::Compositor for Compositor {
@@ -70,9 +138,7 @@ impl crate::graphics::Compositor for Compositor {
         let mut surface = Surface {
             window,
             clip_mask: tiny_skia::Mask::new(1, 1).expect("Create clip mask"),
-            layer_stack: VecDeque::new(),
-            background_color: Color::BLACK,
-            max_age: 3,
+            history: FrameHistory::new(),
         };
 
         if width > 0 && height > 0 {
@@ -98,7 +164,7 @@ impl crate::graphics::Compositor for Compositor {
 
         surface.clip_mask =
             tiny_skia::Mask::new(width, height).expect("Create clip mask");
-        surface.layer_stack.clear();
+        surface.history.clear();
     }
 
     fn information(&self) -> Information {
@@ -156,102 +222,40 @@ pub fn present(
     let physical_size = viewport.physical_size();
     let scale_factor = viewport.scale_factor();
 
-    // If the currently displayed front buffer already holds an identical frame,
-    // skip buffer_mut(), drawing, and wl_surface.commit() entirely.
-    if surface.background_color == background_color
-        && let Some(front_layers) = surface.layer_stack.front()
-    {
-        let front_damage = damage::diff(
-            front_layers,
-            renderer.layers(),
-            Layer::content_bounds,
-            Layer::damage,
-        );
-        if front_damage.is_empty() {
-            return Ok(());
-        }
-    }
-
     let mut buffer = surface
         .window
         .buffer_mut()
         .map_err(|_| compositor::SurfaceError::Lost)?;
 
     let age = buffer.age();
-    let last_layers = {
-        surface.max_age = surface.max_age.max(age);
-        surface.layer_stack.truncate(surface.max_age as usize);
+    let action = surface.history.plan_frame(
+        age,
+        renderer.layers(),
+        background_color,
+        viewport.logical_size(),
+    );
 
-        if age > 0 {
-            surface.layer_stack.get(age as usize - 1)
-        } else {
-            None
+    let present_damage = match action {
+        FrameAction::ReuseAndPresent => Vec::new(),
+        FrameAction::RedrawAndPresent(damage) => {
+            let mut pixels = tiny_skia::PixmapMut::from_bytes(
+                bytemuck::cast_slice_mut(&mut buffer),
+                physical_size.width,
+                physical_size.height,
+            )
+            .expect("Create pixel map");
+
+            renderer.draw(
+                &mut pixels,
+                &mut surface.clip_mask,
+                viewport,
+                &damage,
+                background_color,
+            );
+
+            logical_to_present_damage(&damage, scale_factor, physical_size)
         }
     };
-
-    let damage = last_layers
-        .and_then(|last_layers| {
-            (surface.background_color == background_color).then(|| {
-                damage::diff(
-                    last_layers,
-                    renderer.layers(),
-                    Layer::content_bounds,
-                    Layer::damage,
-                )
-            })
-        })
-        .unwrap_or_else(|| vec![Rectangle::with_size(viewport.logical_size())]);
-
-    let mut present_damage: Vec<softbuffer::Rect> = Vec::new();
-    if damage.is_empty() {
-        if let Some(last_layers) = last_layers {
-            surface.layer_stack.push_front(last_layers.clone());
-        }
-    } else {
-        surface.layer_stack.push_front(renderer.layers().to_vec());
-        surface.background_color = background_color;
-
-        let logical_bounds = Rectangle::with_size(viewport.logical_size());
-        let damage = collapse_subsumed_damage(
-            damage::group(damage, logical_bounds),
-            logical_bounds,
-        );
-
-        let mut pixels = tiny_skia::PixmapMut::from_bytes(
-            bytemuck::cast_slice_mut(&mut buffer),
-            physical_size.width,
-            physical_size.height,
-        )
-        .expect("Create pixel map");
-
-        renderer.draw(
-            &mut pixels,
-            &mut surface.clip_mask,
-            viewport,
-            &damage,
-            background_color,
-        );
-
-        present_damage.reserve(damage.len());
-        for rect in &damage {
-            let phys = *rect * scale_factor;
-            let x0 = (phys.x.floor().max(0.0) as u32).min(physical_size.width);
-            let y0 = (phys.y.floor().max(0.0) as u32).min(physical_size.height);
-            let x1 = ((phys.x + phys.width).ceil().max(0.0) as u32).min(physical_size.width);
-            let y1 = ((phys.y + phys.height).ceil().max(0.0) as u32).min(physical_size.height);
-            if let (Some(w), Some(h)) = (
-                NonZeroU32::new(x1.saturating_sub(x0)),
-                NonZeroU32::new(y1.saturating_sub(y0)),
-            ) {
-                present_damage.push(softbuffer::Rect {
-                    x: x0,
-                    y: y0,
-                    width: w,
-                    height: h,
-                });
-            }
-        }
-    }
 
     on_pre_present();
     if present_damage.is_empty() {
@@ -261,6 +265,33 @@ pub fn present(
             .present_with_damage(&present_damage)
             .map_err(|_| compositor::SurfaceError::Lost)
     }
+}
+
+fn logical_to_present_damage(
+    damage: &[Rectangle],
+    scale_factor: f32,
+    physical_size: Size<u32>,
+) -> Vec<softbuffer::Rect> {
+    let mut present_damage = Vec::with_capacity(damage.len());
+    for rect in damage {
+        let phys = *rect * scale_factor;
+        let x0 = (phys.x.floor().max(0.0) as u32).min(physical_size.width);
+        let y0 = (phys.y.floor().max(0.0) as u32).min(physical_size.height);
+        let x1 = ((phys.x + phys.width).ceil().max(0.0) as u32).min(physical_size.width);
+        let y1 = ((phys.y + phys.height).ceil().max(0.0) as u32).min(physical_size.height);
+        if let (Some(w), Some(h)) = (
+            NonZeroU32::new(x1.saturating_sub(x0)),
+            NonZeroU32::new(y1.saturating_sub(y0)),
+        ) {
+            present_damage.push(softbuffer::Rect {
+                x: x0,
+                y: y0,
+                width: w,
+                height: h,
+            });
+        }
+    }
+    present_damage
 }
 
 /// Coalesces damage rectangles so `renderer.draw` never double-paints overlapping regions or
@@ -362,4 +393,152 @@ pub fn screenshot(
             acc
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        FrameAction, FrameHistory, collapse_subsumed_damage, logical_to_present_damage,
+    };
+    use crate::Layer;
+    use crate::core::renderer::Quad;
+    use crate::core::{Background, Color, Point, Rectangle, Size, Transformation};
+
+    fn layer_with_quad(rect: Rectangle, color: Color) -> Layer {
+        let mut layer = Layer {
+            bounds: Rectangle::with_size(Size::new(800.0, 600.0)),
+            quads: Vec::new(),
+            primitives: Vec::new(),
+            blits: Vec::new(),
+            images: Vec::new(),
+            text: Vec::new(),
+        };
+        layer.draw_quad(
+            Quad {
+                bounds: rect,
+                ..Quad::default()
+            },
+            Background::Color(color),
+            Transformation::IDENTITY,
+        );
+        layer
+    }
+
+    #[test]
+    fn age_zero_forces_full_damage_even_when_layers_match() {
+        let mut history = FrameHistory::new();
+        let viewport = Size::new(800.0, 600.0);
+        let full = Rectangle::with_size(viewport);
+        let layers = vec![layer_with_quad(
+            Rectangle::new(Point::new(10.0, 10.0), Size::new(50.0, 50.0)),
+            Color::WHITE,
+        )];
+
+        let first = history.plan_frame(0, &layers, Color::BLACK, viewport);
+        assert_eq!(first, FrameAction::RedrawAndPresent(vec![full]));
+
+        // Surface buffer was lost or recreated (age == 0): must force a full redraw
+        // even though the layers and background color are identical to the previous frame.
+        let lost = history.plan_frame(0, &layers, Color::BLACK, viewport);
+        assert_eq!(lost, FrameAction::RedrawAndPresent(vec![full]));
+    }
+
+    #[test]
+    fn positive_age_with_identical_layers_reuses_buffer_and_still_presents() {
+        let mut history = FrameHistory::new();
+        let viewport = Size::new(800.0, 600.0);
+        let layers = vec![layer_with_quad(
+            Rectangle::new(Point::new(10.0, 10.0), Size::new(50.0, 50.0)),
+            Color::WHITE,
+        )];
+
+        let _ = history.plan_frame(0, &layers, Color::BLACK, viewport);
+
+        // On non-composited X11 Expose, age == 1 with identical layers must skip
+        // rasterization AND still present the intact buffer.
+        let action = history.plan_frame(1, &layers, Color::BLACK, viewport);
+        assert_eq!(action, FrameAction::ReuseAndPresent);
+    }
+
+    #[test]
+    fn positive_age_with_background_color_change_forces_full_damage() {
+        let mut history = FrameHistory::new();
+        let viewport = Size::new(800.0, 600.0);
+        let full = Rectangle::with_size(viewport);
+        let layers = vec![layer_with_quad(
+            Rectangle::new(Point::new(10.0, 10.0), Size::new(50.0, 50.0)),
+            Color::WHITE,
+        )];
+
+        let _ = history.plan_frame(0, &layers, Color::BLACK, viewport);
+        let action = history.plan_frame(1, &layers, Color::WHITE, viewport);
+        assert_eq!(action, FrameAction::RedrawAndPresent(vec![full]));
+    }
+
+    #[test]
+    fn double_buffered_background_change_repaints_stale_back_buffer() {
+        let mut history = FrameHistory::new();
+        let viewport = Size::new(800.0, 600.0);
+        let full = Rectangle::with_size(viewport);
+        let layers = vec![layer_with_quad(
+            Rectangle::new(Point::new(10.0, 10.0), Size::new(50.0, 50.0)),
+            Color::WHITE,
+        )];
+
+        // Frame 1 (buffer A): BLACK background.
+        let _ = history.plan_frame(0, &layers, Color::BLACK, viewport);
+        // Frame 2 (buffer B): WHITE background.
+        let _ = history.plan_frame(0, &layers, Color::WHITE, viewport);
+        // Frame 3 (buffer A returns with age == 2): still holds BLACK, so must redraw WHITE.
+        let action = history.plan_frame(2, &layers, Color::WHITE, viewport);
+        assert_eq!(action, FrameAction::RedrawAndPresent(vec![full]));
+    }
+
+    #[test]
+    fn positive_age_with_changed_quad_returns_partial_damage_and_physical_rects() {
+        let mut history = FrameHistory::new();
+        let viewport = Size::new(800.0, 600.0);
+        let layers_a = vec![layer_with_quad(
+            Rectangle::new(Point::new(10.0, 20.0), Size::new(40.0, 30.0)),
+            Color::WHITE,
+        )];
+        let layers_b = vec![layer_with_quad(
+            Rectangle::new(Point::new(10.0, 20.0), Size::new(40.0, 30.0)),
+            Color::from_rgb(0.2, 0.4, 0.8),
+        )];
+
+        let _ = history.plan_frame(0, &layers_a, Color::BLACK, viewport);
+        let action = history.plan_frame(1, &layers_b, Color::BLACK, viewport);
+
+        let FrameAction::RedrawAndPresent(damage) = action else {
+            panic!("expected partial redraw, got {action:?}");
+        };
+        assert_eq!(damage.len(), 1);
+        assert_eq!(
+            damage[0],
+            Rectangle::new(Point::new(9.0, 19.0), Size::new(42.0, 32.0))
+        );
+
+        let present = logical_to_present_damage(&damage, 2.0, Size::new(1600, 1200));
+        assert_eq!(present.len(), 1);
+        assert_eq!(present[0].x, 18);
+        assert_eq!(present[0].y, 38);
+        assert_eq!(present[0].width.get(), 84);
+        assert_eq!(present[0].height.get(), 64);
+    }
+
+    #[test]
+    fn collapse_subsumed_damage_drops_nested_merges_overlapping_and_keeps_distant() {
+        let bounds = Rectangle::with_size(Size::new(1000.0, 1000.0));
+        let outer = Rectangle::new(Point::new(10.0, 10.0), Size::new(100.0, 100.0));
+        let inner = Rectangle::new(Point::new(20.0, 20.0), Size::new(30.0, 30.0));
+        let overlapping = Rectangle::new(Point::new(90.0, 10.0), Size::new(50.0, 100.0));
+        let distant = Rectangle::new(Point::new(700.0, 700.0), Size::new(50.0, 50.0));
+
+        let result = collapse_subsumed_damage(vec![outer, inner, overlapping, distant], bounds);
+        assert_eq!(result.len(), 2);
+        let merged = outer.union(&overlapping);
+        assert!(result.contains(&merged));
+        assert!(result.contains(&distant));
+    }
 }

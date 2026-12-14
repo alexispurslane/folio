@@ -217,21 +217,19 @@ fn draw_clipped(
     let mut lazy_guard = None;
 
     for run in buffer.layout_runs() {
-        let run_baseline_y = position.y + (run.line_y * scale).round();
         let line_top = (position.y + run.line_top * scale).floor() as i32;
         let line_h = (run.line_height * scale).ceil() as i32;
         // Skip scrolled-offscreen lines before touching the glyph cache or swash rasterizer.
-        if line_top + line_h + 16 < cy0 || line_top - 16 > cy1 {
+        if is_line_culled(line_top, line_h, scale, cy0, cy1) {
             continue;
         }
         let line_y_i = (run.line_y * scale).round() as i32;
-        let _ = run_baseline_y;
 
         for glyph in run.glyphs {
             let physical_glyph = glyph.physical((position.x, position.y), scale);
             let gx_approx = physical_glyph.x;
             let gw_approx = (glyph.w * scale).ceil() as i32;
-            if gx_approx + gw_approx + 32 < cx0 || gx_approx - 32 > cx1 {
+            if is_glyph_culled(gx_approx, gw_approx, line_h, scale, cx0, cx1) {
                 continue;
             }
 
@@ -362,6 +360,7 @@ struct GlyphCache {
 impl GlyphCache {
     const TRIM_INTERVAL: usize = 300;
     const CAPACITY_LIMIT: usize = 16 * 1024;
+    const EVICT_TARGET: usize = Self::CAPACITY_LIMIT * 3 / 4;
 
     fn new() -> Self {
         GlyphCache::default()
@@ -445,10 +444,129 @@ impl GlyphCache {
             self.entries
                 .retain(|_, (_, _, last_used)| now.wrapping_sub(*last_used) <= ttl);
 
+            if self.entries.len() >= Self::CAPACITY_LIMIT {
+                let remove_count = self.entries.len().saturating_sub(Self::EVICT_TARGET);
+                let mut entries_by_age: Vec<((cosmic_text::CacheKey, [u8; 3]), u32)> = self
+                    .entries
+                    .iter()
+                    .map(|(&key, &(_, _, last_used))| (key, now.wrapping_sub(last_used)))
+                    .collect();
+                if remove_count > 0 && remove_count < entries_by_age.len() {
+                    let _ = entries_by_age
+                        .select_nth_unstable_by(remove_count, |a, b| b.1.cmp(&a.1));
+                }
+                for (key, _) in entries_by_age.into_iter().take(remove_count) {
+                    let _ = self.entries.remove(&key);
+                }
+            }
+
             self.entries.shrink_to(Self::CAPACITY_LIMIT);
             self.trim_count = 0;
         } else {
             self.trim_count += 1;
         }
+    }
+}
+
+#[inline]
+fn is_line_culled(line_top: i32, line_h: i32, scale: f32, cy0: i32, cy1: i32) -> bool {
+    let v_margin = line_h.max((16.0 * scale.max(1.0)).ceil() as i32);
+    line_top.saturating_add(line_h).saturating_add(v_margin) < cy0
+        || line_top.saturating_sub(v_margin) > cy1
+}
+
+#[inline]
+fn is_glyph_culled(
+    gx_approx: i32,
+    gw_approx: i32,
+    line_h: i32,
+    scale: f32,
+    cx0: i32,
+    cx1: i32,
+) -> bool {
+    let h_margin = gw_approx.max(line_h).max((32.0 * scale.max(1.0)).ceil() as i32);
+    gx_approx.saturating_add(gw_approx).saturating_add(h_margin) < cx0
+        || gx_approx.saturating_sub(h_margin) > cx1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GlyphCache, is_glyph_culled, is_line_culled};
+
+    fn synthetic_key(id: u32) -> (cosmic_text::CacheKey, [u8; 3]) {
+        let mut cache_key = cosmic_text::CacheKey {
+            font_id: cosmic_text::fontdb::ID::dummy(),
+            glyph_id: (id & 0xFFFF) as u16,
+            font_size_bits: (16.0_f32).to_bits(),
+            x_bin: cosmic_text::SubpixelBin::Zero,
+            y_bin: cosmic_text::SubpixelBin::Zero,
+            font_weight: cosmic_text::Weight::NORMAL,
+            flags: cosmic_text::CacheKeyFlags::empty(),
+        };
+        if id > 0xFFFF {
+            cache_key.font_size_bits = ((16 + (id >> 16)) as f32).to_bits();
+        }
+        (cache_key, [0, 0, 0])
+    }
+
+    #[test]
+    fn glyph_cache_trim_evicts_oldest_hot_entries_above_capacity_limit() {
+        let mut cache = GlyphCache::new();
+        let placement = cosmic_text::Placement {
+            left: 0,
+            top: 0,
+            width: 1,
+            height: 1,
+        };
+        let total = GlyphCache::CAPACITY_LIMIT + 1024;
+        for i in 0..total {
+            // Advance tick gradually so all entries stay hot (< TRIM_INTERVAL = 300 frames).
+            let tick = (i / 200) as u32;
+            cache.frame_tick = tick;
+            let _ = cache.entries.insert(synthetic_key(i as u32), (vec![0u32], placement, tick));
+        }
+        let newest_tick = cache.frame_tick;
+        assert!(newest_tick < GlyphCache::TRIM_INTERVAL as u32);
+        assert_eq!(cache.entries.len(), total);
+
+        cache.trim();
+
+        let target = GlyphCache::CAPACITY_LIMIT * 3 / 4;
+        assert!(
+            cache.entries.len() <= target,
+            "expected hot cache to evict down to <= {target}, got {}",
+            cache.entries.len()
+        );
+        // Oldest entries (tick 0) must be evicted; newest entries must survive.
+        assert!(!cache.entries.contains_key(&synthetic_key(0)));
+        assert!(cache.entries.contains_key(&synthetic_key((total - 1) as u32)));
+    }
+
+    #[test]
+    fn line_culling_scales_margin_for_hidpi_and_large_headings() {
+        // At 3x scale with a 96px heading line sitting 40px above the clip edge,
+        // descenders can overhang into [cy0, cy1] and must not be culled prematurely.
+        assert!(
+            !is_line_culled(100, 96, 3.0, 236, 500),
+            "large heading descender overhang at 3x scale was culled"
+        );
+        // Far offscreen lines must still be culled.
+        assert!(is_line_culled(-500, 48, 2.0, 0, 800));
+    }
+
+    #[test]
+    fn glyph_culling_scales_margin_for_hidpi_and_wide_italics() {
+        // At 3x scale with a 72px line height, a wide italic glyph starting 60px
+        // right of cx1 (or ending 60px left of cx0) can overhang into the clip rect.
+        assert!(
+            !is_glyph_culled(260, 40, 72, 3.0, 0, 200),
+            "wide italic negative bearing at 3x scale was culled"
+        );
+        assert!(
+            !is_glyph_culled(100, 40, 72, 3.0, 200, 400),
+            "wide italic right overhang at 3x scale was culled"
+        );
+        // Far offscreen glyphs must still be culled.
+        assert!(is_glyph_culled(2000, 24, 48, 2.0, 0, 800));
     }
 }

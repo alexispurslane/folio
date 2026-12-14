@@ -189,8 +189,16 @@ struct RasterKey {
 }
 
 fn svg_bytes_use_text(bytes: &[u8]) -> bool {
-    bytes.windows(5).any(|w| w.eq_ignore_ascii_case(b"<text"))
-        || bytes.windows(6).any(|w| w.eq_ignore_ascii_case(b"<tspan"))
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        return true;
+    }
+
+    bytes
+        .windows(5)
+        .any(|w| w.eq_ignore_ascii_case(b"<text") || w.eq_ignore_ascii_case(b":text"))
+        || bytes
+            .windows(6)
+            .any(|w| w.eq_ignore_ascii_case(b"<tspan") || w.eq_ignore_ascii_case(b":tspan"))
 }
 
 impl Cache {
@@ -388,5 +396,47 @@ impl std::fmt::Debug for Cache {
             .field("trees", &self.trees.len())
             .field("rasters", &self.rasters.len())
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::svg_bytes_use_text;
+
+    #[test]
+    fn detects_plain_text_and_tspan_elements() {
+        assert!(svg_bytes_use_text(
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"><text x=\"0\" y=\"10\">Hi</text></svg>"
+        ));
+        assert!(svg_bytes_use_text(
+            b"<svg><TEXT x=\"0\" y=\"10\">Hi</TEXT></svg>"
+        ));
+        assert!(svg_bytes_use_text(
+            b"<svg><tspan dx=\"2\">Sub</tspan></svg>"
+        ));
+    }
+
+    #[test]
+    fn detects_xml_namespaced_text_elements() {
+        assert!(svg_bytes_use_text(
+            b"<svg:svg xmlns:svg=\"http://www.w3.org/2000/svg\"><svg:text>Hi</svg:text></svg:svg>"
+        ));
+        assert!(svg_bytes_use_text(
+            b"<s:svg xmlns:s=\"http://www.w3.org/2000/svg\"><s:tspan>Sub</s:tspan></s:svg>"
+        ));
+    }
+
+    #[test]
+    fn detects_gzipped_svgz_magic_bytes() {
+        let svgz = [0x1f_u8, 0x8b, 0x08, 0x00, 0x00, 0x00];
+        assert!(svg_bytes_use_text(&svgz));
+    }
+
+    #[test]
+    fn ignores_pure_path_only_svg_icons() {
+        let icon = b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path d=\"M4 12h16\"/></svg>";
+        assert!(!svg_bytes_use_text(icon));
+        assert!(!svg_bytes_use_text(b""));
+        assert!(!svg_bytes_use_text(&[0x1f]));
     }
 }
