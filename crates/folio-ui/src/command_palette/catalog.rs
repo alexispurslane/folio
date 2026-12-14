@@ -21,6 +21,15 @@ macro_rules! cmd {
 pub const PALETTE_COMMANDS: &[PaletteCommandSpec] = &[
     // --- Sidebar smart toggles ---
     cmd!(
+        PaletteCommandId::ToggleWorkbench,
+        "panel.workbench",
+        "Toggle Workbench (Focus Mode)",
+        "focus workbench panels sidebars zen distraction free",
+        Some("Titlebar > Workbench"),
+        (Some("Ctrl+Shift+B"), Some("Ctrl+Shift+B")),
+        10,
+    ),
+    cmd!(
         PaletteCommandId::ToggleSearch,
         "panel.search",
         "Search",

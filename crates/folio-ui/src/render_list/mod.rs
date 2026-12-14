@@ -325,7 +325,9 @@ where
     F: Fn(&[CitationToken]) -> Option<String>,
 {
     let mut palette = params.theme.palette();
-    if params.surface == PaneSurface::Recessed {
+    if let Some(bg) = params.motion.surface_bg_override {
+        palette.paper = bg;
+    } else if params.surface == PaneSurface::Recessed {
         palette.paper = palette.paper_recessed;
     }
     let scale = params.scale_factor.max(0.5);
@@ -397,10 +399,13 @@ where
     let (visible, block_rects, measured_heights, caret_visible) =
         ctx.render_visible_blocks(doc, active_pos, effective_scroll, top_pad);
 
-    // 3. Draw horizontal drop-target indicator line when reordering blocks via the left gripper.
+    // 3. Draw accent marginal landing ink tick after outline/search/citation jumps.
+    ctx.emit_landing_pulse(&block_rects);
+
+    // 4. Draw horizontal drop-target indicator line when reordering blocks via the left gripper.
     ctx.emit_drop_indicator();
 
-    // 4. Draw IME preedit underline and crisp vertical caret when visible.
+    // 5. Draw IME preedit underline and crisp vertical caret when visible.
     ctx.emit_caret_and_preedit(caret_visible);
 
     PreparedDocumentFrame {
@@ -1287,6 +1292,30 @@ where
         )
     }
 
+    fn emit_landing_pulse(&mut self, block_rects: &[VisibleBlockRect]) {
+        let Some((target_block, alpha)) = self.params.motion.landing_pulse else {
+            return;
+        };
+        if alpha <= 0.005 {
+            return;
+        }
+        let Some(br) = block_rects.iter().find(|r| r.block_idx == target_block) else {
+            return;
+        };
+        let mut color = self.palette.accent;
+        color[3] = (color[3] * alpha).clamp(0.0, 1.0);
+        self.sink.push_rect(
+            Rect {
+                x: (self.margin_x - 14.0).max(4.0),
+                y: br.y + 3.0,
+                width: 2.5,
+                height: (br.height - 6.0).max(16.0),
+            },
+            color,
+            self.scale,
+        );
+    }
+
     fn emit_drop_indicator(&mut self) {
         let Some(drop_y) = self.params.drop_indicator_y else {
             return;
@@ -1322,6 +1351,13 @@ where
             return;
         }
 
+        let draw_rect = match self.params.motion.caret_glide {
+            Some((from, progress)) => {
+                crate::motion::resolve_caret_glide_rect(from, self.caret_viewport_rect, progress)
+            }
+            None => self.caret_viewport_rect,
+        };
+
         if let Some(ref preedit) = self.params.ime_preedit
             && !preedit.is_empty()
         {
@@ -1329,8 +1365,8 @@ where
                 (preedit.chars().count() as f32 * self.frame_typo.font_size_px * 0.55).max(16.0);
             self.sink.push_rect(
                 Rect {
-                    x: self.caret_viewport_rect.x,
-                    y: self.caret_viewport_rect.y + self.caret_viewport_rect.height - 2.0,
+                    x: draw_rect.x,
+                    y: draw_rect.y + draw_rect.height - 2.0,
                     width: preedit_w,
                     height: 2.0,
                 },
@@ -1340,10 +1376,10 @@ where
         }
         self.sink.push_rect(
             Rect {
-                x: self.caret_viewport_rect.x,
-                y: self.caret_viewport_rect.y + 2.0,
+                x: draw_rect.x,
+                y: draw_rect.y + 2.0,
                 width: 2.0,
-                height: (self.caret_viewport_rect.height - 4.0).max(14.0),
+                height: (draw_rect.height - 4.0).max(14.0),
             },
             self.palette.caret,
             self.scale,

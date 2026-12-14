@@ -14,22 +14,16 @@ use crate::render_list::{
     PANE_HEADER_SLOT_HEIGHT_PX, VisibleImageRect, VisibleVideoRect, citation_popup_rect,
     resolve_gripper_target,
 };
-use crate::workspace::{DropZone, PaneEdgeSeams, PaneId, PaneNode, SplitAxis, TabEntry};
+use crate::workspace::{DropZone, PaneId, PaneNode, SplitAxis, TabEntry};
 use folio_core::BlockType;
 use iced::widget::{
-    Id, button, column, container, image, mouse_area, opaque, pin, row, scrollable, space, stack,
-    text,
+    Id, button, column, container, image, mouse_area, opaque, pin, row, space, stack, text,
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Vector, mouse};
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 impl FolioApp {
-    pub(super) fn view_pane_node<'a>(
-        &'a self,
-        node: &'a PaneNode,
-        seams: &BTreeMap<PaneId, PaneEdgeSeams>,
-    ) -> Element<'a, Message> {
+    pub(super) fn view_pane_node<'a>(&'a self, node: &'a PaneNode) -> Element<'a, Message> {
         match node {
             PaneNode::Split {
                 axis,
@@ -39,8 +33,8 @@ impl FolioApp {
             } => {
                 let first_portion = ((*ratio * 100.0).round() as u16).clamp(10, 90);
                 let second_portion = 100 - first_portion;
-                let a = self.view_pane_node(first, seams);
-                let b = self.view_pane_node(second, seams);
+                let a = self.view_pane_node(first);
+                let b = self.view_pane_node(second);
                 match axis {
                     SplitAxis::Vertical => row![
                         container(a)
@@ -50,6 +44,7 @@ impl FolioApp {
                             .width(Length::FillPortion(second_portion))
                             .height(Length::Fill),
                     ]
+                    .spacing(8)
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .into(),
@@ -61,6 +56,7 @@ impl FolioApp {
                             .width(Length::Fill)
                             .height(Length::FillPortion(second_portion)),
                     ]
+                    .spacing(8)
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .into(),
@@ -70,10 +66,7 @@ impl FolioApp {
                 pane_id,
                 tabs,
                 active_tab,
-            } => {
-                let edge_seams = seams.get(pane_id).copied().unwrap_or(PaneEdgeSeams::NONE);
-                self.view_leaf_pane(*pane_id, tabs, *active_tab, edge_seams)
-            }
+            } => self.view_leaf_pane(*pane_id, tabs, *active_tab),
         }
     }
 
@@ -82,8 +75,8 @@ impl FolioApp {
         pane_id: PaneId,
         tabs: &'a [TabEntry],
         active_tab: usize,
-        edge_seams: PaneEdgeSeams,
     ) -> Element<'a, Message> {
+        let p = self.settings.theme.palette();
         let is_focused = self.workspace.focused_pane == pane_id;
         let single_pane = self.workspace.is_single_pane();
         let hold_unfocused_header = self
@@ -91,23 +84,37 @@ impl FolioApp {
             .as_tab()
             .is_some_and(|d| d.from_pane == pane_id && !d.from_was_focused);
         let is_recessed = !single_pane && !is_focused;
+        let sheet_t = self.motion.workbench_sheet.value();
+        let focus_t = if single_pane {
+            1.0
+        } else {
+            self.motion.pane_focus_value(pane_id.0, is_focused)
+        };
+        let card_t = (sheet_t * focus_t).clamp(0.0, 1.0);
+        let card_radius = 12.0 * card_t;
+        let surface_bg = crate::motion::lerp_rgba(p.paper_recessed, p.paper, focus_t);
+        let dark = kit::is_dark_palette(p);
+        let card_pad = if dark && sheet_t > 0.05 { 1.0 } else { 0.0 };
+        let inner_radius = (card_radius - card_pad).max(0.0);
+        let top_radius = iced::border::Radius {
+            top_left: inner_radius,
+            top_right: inner_radius,
+            bottom_right: 0.0,
+            bottom_left: 0.0,
+        };
+        let header_h = PANE_HEADER_SLOT_HEIGHT_PX - card_pad;
+
         // Tonal Focus Wash: pre-allocate the 28 px mini-tab-bar slot at the top of every leaf
-        // pane at all times so focus changes and splits never shift document content vertically,
-        // and the mini tab bar never overlays the document canvas.
+        // pane at all times (subtracting dark-theme `card_pad` so `canvas.y - pane.y` stays an
+        // exact 28.0 px across Light and Dark themes, focus changes, and splits).
         let header_slot: Element<'_, Message> =
             if !single_pane && (!is_focused || hold_unfocused_header) {
-                self.view_pane_tab_bar(pane_id, tabs, active_tab, false)
+                self.view_pane_tab_bar(pane_id, tabs, active_tab, (surface_bg, top_radius, header_h))
             } else {
-                let p = self.settings.theme.palette();
-                let bg = if is_recessed {
-                    p.paper_recessed
-                } else {
-                    p.paper
-                };
                 container(space::horizontal())
-                    .height(Length::Fixed(PANE_HEADER_SLOT_HEIGHT_PX))
+                    .height(Length::Fixed(header_h))
                     .width(Length::Fill)
-                    .style(move |_| kit::flat_surface(bg))
+                    .style(move |_| kit::rounded_surface(surface_bg, top_radius))
                     .into()
             };
 
@@ -201,17 +208,31 @@ impl FolioApp {
             .height(Length::Fill)
             .clip(true);
 
-        let p = self.settings.theme.palette();
-        let pane_body = column![header_slot, clipped_layers]
+        let mut pane_body = column![header_slot, clipped_layers]
             .width(Length::Fill)
             .height(Length::Fill);
+        if sheet_t > 0.01 {
+            let bottom_cap_h = ((12.0 * sheet_t).round() - card_pad).max(1.0);
+            let bottom_radius = iced::border::Radius {
+                top_left: 0.0,
+                top_right: 0.0,
+                bottom_right: inner_radius,
+                bottom_left: inner_radius,
+            };
+            pane_body = pane_body.push(
+                container(space::horizontal())
+                    .height(Length::Fixed(bottom_cap_h))
+                    .width(Length::Fill)
+                    .style(move |_| kit::rounded_surface(surface_bg, bottom_radius)),
+            );
+        }
 
-        let pane_framed = wrap_pane_edge_seams(pane_body.into(), pane_id, edge_seams, p);
-
-        container(pane_framed)
+        container(pane_body)
             .id(Id::from(format!("workspace-pane-{}", pane_id.0)))
             .width(Length::Fill)
             .height(Length::Fill)
+            .padding(card_pad)
+            .style(move |_| document_sheet_card_style(p, surface_bg, card_t))
             .into()
     }
 
@@ -220,41 +241,17 @@ impl FolioApp {
         pane_id: PaneId,
         tabs: &'a [TabEntry],
         active_tab: usize,
-        is_focused: bool,
+        surface: ([f32; 4], iced::border::Radius, f32),
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
-        let tail_slot = DropZone::TabSlot(tabs.len());
-        let tail_area: Element<'_, Message> = if self.drag.is_tab() {
-            mouse_area(space::horizontal())
-                .on_enter(Message::TabHoverDrop(Some((pane_id, tail_slot))))
-                .on_exit(Message::TabExitDrop(pane_id, tail_slot))
-                .on_release(Message::TabDropOn(pane_id, tail_slot))
-                .into()
-        } else {
-            space::horizontal().into()
-        };
-        let tabs_scroller = scrollable(
-            row![
-                self.view_tab_pill_list(pane_id, tabs, active_tab, is_focused),
-                tail_area,
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center),
-        )
-        .direction(scrollable::Direction::Horizontal(
-            scrollable::Scrollbar::hidden(),
-        ))
-        .width(Length::Fill);
-        let tab_row = row![tabs_scroller, self.view_new_tab_button(pane_id)]
-            .spacing(4)
-            .align_y(Alignment::Center);
-        container(tab_row)
+        let (surface_bg, top_radius, header_h) = surface;
+        let tab_strip = self.view_scrollable_tab_strip(pane_id, tabs, active_tab, false);
+        container(tab_strip)
             .id(Id::from(format!("pane-recessed-header-{}", pane_id.0)))
-            .height(Length::Fixed(PANE_HEADER_SLOT_HEIGHT_PX))
+            .height(Length::Fixed(header_h))
             .padding([3, 12])
             .width(Length::Fill)
             .align_y(Alignment::Center)
-            .style(move |_| kit::flat_surface(p.paper_recessed))
+            .style(move |_| kit::rounded_surface(surface_bg, top_radius))
             .into()
     }
 
@@ -346,6 +343,12 @@ impl FolioApp {
             focus_dimming: self.settings.focus_dimming,
             metadata_card_height_px,
             screenplay_page_breaks,
+            motion: self.motion.canvas_motion_for_pane(
+                pane_id.0,
+                is_focused,
+                self.workspace.is_single_pane(),
+                self.settings.theme.palette(),
+            ),
             on_signal: Box::new(Message::Document),
         }
         .into()
@@ -1032,61 +1035,48 @@ fn block_menu_selection_summary(
     })
 }
 
-/// Overlays 1 px faint seams along edges where a recessed pane meets another recessed surface
-/// so adding or removing a seam on focus changes never shifts document pixels.
-fn wrap_pane_edge_seams<'a>(
-    pane_body: Element<'a, Message>,
-    pane_id: PaneId,
-    edge_seams: PaneEdgeSeams,
+/// Floating rounded paper sheet card surface on the seamless `paper_recessed` Workbench desk.
+///
+/// Declares elevation once: light themes use a soft paper shadow with zero border; dark themes
+/// use a quiet `1 px` hairline with zero shadow. At `card_t == 0.0` (Focus mode or recessed split
+/// pane), renders completely flat and borderless.
+fn document_sheet_card_style(
     p: crate::theme::ThemePalette,
-) -> Element<'a, Message> {
-    if edge_seams == PaneEdgeSeams::NONE {
-        return pane_body;
+    surface_bg: [f32; 4],
+    card_t: f32,
+) -> container::Style {
+    let t = card_t.clamp(0.0, 1.0);
+    if t <= 0.01 {
+        return kit::flat_surface(surface_bg);
     }
-    let mut framed = stack![pane_body];
-    if edge_seams.has(PaneEdgeSeams::TOP) {
-        framed = framed.push(
-            container(
-                container(kit::faint_seam_h(p))
-                    .id(Id::from(format!("pane-seam-top-{}", pane_id.0))),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_top(Length::Fill),
-        );
+    let dark = kit::is_dark_palette(p);
+    let radius = 12.0 * t;
+    let border = if dark {
+        Border {
+            color: kit::rgba_alpha(p.border, 0.72 * t),
+            width: if t > 0.05 { 1.0 } else { 0.0 },
+            radius: radius.into(),
+        }
+    } else {
+        Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: radius.into(),
+        }
+    };
+    let shadow = if dark {
+        Shadow::default()
+    } else {
+        Shadow {
+            color: kit::rgba_alpha(p.ink, 0.075 * t),
+            offset: Vector::new(0.0, 2.0 * t),
+            blur_radius: 14.0 * t,
+        }
+    };
+    container::Style {
+        background: Some(Background::Color(kit::rgba(surface_bg))),
+        border,
+        shadow,
+        ..container::Style::default()
     }
-    if edge_seams.has(PaneEdgeSeams::BOTTOM) {
-        framed = framed.push(
-            container(
-                container(kit::faint_seam_h(p))
-                    .id(Id::from(format!("pane-seam-bottom-{}", pane_id.0))),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_bottom(Length::Fill),
-        );
-    }
-    if edge_seams.has(PaneEdgeSeams::LEFT) {
-        framed = framed.push(
-            container(
-                container(kit::faint_seam_v(p))
-                    .id(Id::from(format!("pane-seam-left-{}", pane_id.0))),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_left(Length::Fill),
-        );
-    }
-    if edge_seams.has(PaneEdgeSeams::RIGHT) {
-        framed = framed.push(
-            container(
-                container(kit::faint_seam_v(p))
-                    .id(Id::from(format!("pane-seam-right-{}", pane_id.0))),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_right(Length::Fill),
-        );
-    }
-    framed.into()
 }

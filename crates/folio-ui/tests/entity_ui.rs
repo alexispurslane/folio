@@ -153,6 +153,7 @@ fn unfocused_entity_tag_renders_dotted_underline_subtle_tint_and_visible_entity_
             search_highlights: None,
             metadata_card_height_px: 0.0,
             screenplay_page_breaks: None,
+            motion: Default::default(),
         };
         let res = FrameRenderResources {
             layout_engine: &mut layout,

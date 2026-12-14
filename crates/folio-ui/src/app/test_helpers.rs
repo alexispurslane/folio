@@ -945,6 +945,7 @@ impl FolioApp {
     /// tabs 1-to-1, and checks every open `DocumentBuffer`'s and `UiBlockCache`'s invariants.
     pub fn check_internal_invariants(&self) {
         self.workspace.check_invariants();
+        self.motion.check_invariants();
         self.check_integrations_invariants();
         let live_tabs: std::collections::HashSet<crate::workspace::TabId> = self
             .workspace
@@ -1106,6 +1107,7 @@ impl FolioApp {
                 .read(|doc| self.metadata_card_height_for_doc(crate::workspace::DocId(tab.doc_id), doc)),
             screenplay_page_breaks: self
                 .screenplay_page_breaks_for_doc(crate::workspace::DocId(tab.doc_id)),
+            motion: crate::render_list::CanvasMotionParams::default(),
         }
     }
 

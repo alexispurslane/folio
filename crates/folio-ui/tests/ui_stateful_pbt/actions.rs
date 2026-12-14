@@ -81,6 +81,7 @@ pub enum TypoMutation {
     Spellcheck(bool),
     SmartQuotes(bool),
     Autosave(bool),
+    ReduceMotion(bool),
     AuthorProfileSlot(u8),
 }
 
@@ -131,6 +132,7 @@ pub const PALETTE_GUARDED_COMMANDS: &[PaletteCommandId] = &[
 ];
 
 pub const PALETTE_GENERAL_COMMANDS: &[PaletteCommandId] = &[
+    PaletteCommandId::ToggleWorkbench,
     PaletteCommandId::NewTab,
     PaletteCommandId::SplitPaneRight,
     PaletteCommandId::SplitPaneBelow,
@@ -530,6 +532,7 @@ pub enum UiAction {
     },
 
     // --- Sidebars, citation settings, chrome overlays & cold relaunch ---
+    ToggleWorkbench,
     ToggleOutline,
     SelectLeftDrawer(LeftDrawer),
     ToggleRightPanel,
@@ -727,6 +730,7 @@ fn arb_typo_mutation() -> impl Strategy<Value = TypoMutation> {
         any::<bool>().prop_map(TypoMutation::Spellcheck),
         any::<bool>().prop_map(TypoMutation::SmartQuotes),
         any::<bool>().prop_map(TypoMutation::Autosave),
+        any::<bool>().prop_map(TypoMutation::ReduceMotion),
         (0u8..3).prop_map(TypoMutation::AuthorProfileSlot),
     ]
 }
@@ -1063,6 +1067,7 @@ fn arb_link_action_choice() -> impl Strategy<Value = LinkActionChoice> {
 
 fn arb_chrome_action() -> impl Strategy<Value = UiAction> {
     prop_oneof![
+        2 => Just(UiAction::ToggleWorkbench),
         2 => Just(UiAction::ToggleOutline),
         3 => prop_oneof![
             Just(LeftDrawer::Outline),

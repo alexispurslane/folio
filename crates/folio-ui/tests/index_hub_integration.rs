@@ -316,6 +316,7 @@ fn test_frame_params(measure_px: f32) -> DocumentFrameParams {
         search_highlights: None,
         metadata_card_height_px: 0.0,
         screenplay_page_breaks: None,
+        motion: Default::default(),
     }
 }
 

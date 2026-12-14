@@ -1329,13 +1329,6 @@ where
 
         let p = self.view.palette;
         let to_color = |c: [f32; 4], alpha: f32| Color::from_rgba(c[0], c[1], c[2], c[3] * alpha);
-        fill_bordered_quad(
-            renderer,
-            bounds,
-            to_color(p.paper, 1.0),
-            to_color(p.border, 1.0),
-            6.0,
-        );
 
         let vp = self.viewport_spec(bounds);
         let state = tree.state.downcast_ref::<DocMapWidgetState>();
@@ -1349,7 +1342,7 @@ where
             palette: p,
             ink: to_color(p.ink, 1.0),
             muted_ink: to_color(p.muted_ink, 1.0),
-            pill_normal: to_color(p.muted_ink, 0.30),
+            pill_normal: to_color(p.muted_ink, 0.32),
             border: to_color(p.border, 1.0),
             paper: to_color(p.paper, 1.0),
             code_bg: to_color(p.code_bg, 1.0),

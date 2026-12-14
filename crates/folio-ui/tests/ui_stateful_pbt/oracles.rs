@@ -951,6 +951,18 @@ fn assert_palette_and_settings_context(
         "step {step_idx} ({action:?}): writing settings diverged from model"
     );
     assert_eq!(
+        app.saved_workbench_panels(),
+        model.saved_workbench_panels,
+        "step {step_idx} ({action:?}): saved_workbench_panels diverged from model"
+    );
+    app.motion_clock().check_invariants();
+    if app.motion_clock().is_instant_mode() {
+        assert!(
+            !app.motion_clock().has_active(),
+            "step {step_idx} ({action:?}): instant-mode MotionClock must never leave active animations"
+        );
+    }
+    assert_eq!(
         app.command_palette_usage_snapshot(),
         model.settings.command_palette_usage,
         "step {step_idx} ({action:?}): persisted command_palette_usage diverged from model"

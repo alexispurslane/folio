@@ -488,13 +488,18 @@ impl FolioApp {
 
     /// Ultra-subtle status-bar icon: muted circle-up-arrow with a very pale yellow dot in its
     /// upper-right corner when a release is available. Renders nothing when up to date.
-    pub(super) fn view_status_update_trigger(&self, p: ThemePalette) -> Option<Element<'_, Message>> {
+    pub(super) fn view_status_update_trigger(
+        &self,
+        p: ThemePalette,
+        surface_bg: [f32; 4],
+    ) -> Option<Element<'_, Message>> {
         if !self.should_show_status_update_indicator() {
             return None;
         }
         let active = self.overlay.is_update_popover();
+        let veil = self.motion.focus_veil.value();
         let is_dark = p.paper[0] < 0.5;
-        let (icon_color, dot_color, progress_pct) = match &self.app_update.phase {
+        let (mut icon_color, mut dot_color, progress_pct) = match &self.app_update.phase {
             UpdatePhase::Available(_) => {
                 let pale_yellow = if is_dark {
                     Color::from_rgba(0.95, 0.87, 0.52, 0.88)
@@ -531,12 +536,10 @@ impl FolioApp {
             }
             _ => return None,
         };
+        icon_color.a *= veil;
+        dot_color.a *= veil;
 
-        let halo = kit::rgba(if active {
-            p.selection
-        } else {
-            p.paper_recessed
-        });
+        let halo = kit::rgba(if active { p.selection } else { surface_bg });
         let dot = container(space::horizontal())
             .width(Length::Fixed(5.0))
             .height(Length::Fixed(5.0))

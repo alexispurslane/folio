@@ -807,22 +807,9 @@ impl FolioApp {
         self.spelling.focused_issue_idx = Some(idx);
         self.spelling.focused_issue = Some((issue.block, issue.raw_range.clone()));
 
-        if let Some(tab) = self.active_tab_model_mut() {
-            let doc_handle = tab.doc.clone();
-            doc_handle.read(|doc| {
-                if issue.block < doc.block_count() {
-                    tab.session.cursor =
-                        doc.clamp_pos(DocPos::new(issue.block, issue.raw_range.end));
-                    tab.session.clear_selection();
-                    tab.session.reset_kill_yank_chain();
-                    tab.active_word_ghost = None;
-                    let vh = f64::from(tab.last_viewport_height.max(160.0));
-                    let max_scroll = (doc.total_height() - vh + 200.0).max(0.0);
-                    let target_y = doc.block_y_offset(issue.block) - vh * 0.28;
-                    tab.scroll_y = target_y.clamp(0.0, max_scroll);
-                }
-            });
-        }
+        self.navigate_active_tab_to_block(issue.block, issue.raw_range.end, true, |doc, blk, vh| {
+            (blk < doc.block_count()).then(|| doc.block_y_offset(blk) - vh * 0.28)
+        });
 
         Task::none()
     }

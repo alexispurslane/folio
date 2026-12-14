@@ -1833,6 +1833,7 @@ pub struct ReferenceUiModel {
     pub focused_pane_id: usize,
 
     pub settings: AppSettings,
+    pub saved_workbench_panels: (bool, bool),
     pub disk_files: DiskFileMap,
     pub next_disk_rev: u64,
     pub clock_ms: u64,
@@ -2027,6 +2028,7 @@ impl ReferenceUiModel {
             next_pane_id: 2,
             focused_pane_id: 1,
             settings,
+            saved_workbench_panels: (true, true),
             disk_files,
             next_disk_rev,
             clock_ms,
@@ -3246,6 +3248,31 @@ impl ReferenceUiModel {
             && let Some(pub_rec) = session.publications.iter_mut().find(|p| p.at_uri == uri)
         {
             pub_rec.format_override = Some(format);
+        }
+    }
+
+    pub fn toggle_workbench(&mut self) {
+        if self.settings.panels.outline_open || self.settings.panels.right_panel_open {
+            self.saved_workbench_panels = (
+                self.settings.panels.outline_open,
+                self.settings.panels.right_panel_open,
+            );
+            self.settings.panels.outline_open = false;
+            self.settings.panels.right_panel_open = false;
+        } else {
+            let (left, right) = if self.saved_workbench_panels == (false, false) {
+                (true, true)
+            } else {
+                self.saved_workbench_panels
+            };
+            self.settings.panels.outline_open = left;
+            self.settings.panels.right_panel_open = right;
+            if self.settings.panels.outline_open
+                && self.settings.left_drawer_tab == LeftDrawer::Search
+                && self.search.focused_idx.is_none()
+            {
+                self.sync_search_after_context_change(None);
+            }
         }
     }
 

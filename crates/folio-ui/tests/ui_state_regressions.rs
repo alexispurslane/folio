@@ -362,6 +362,7 @@ fn end_of_document_frame_clamps_scroll_and_never_renders_blank_after_height_shri
         search_highlights: None,
         metadata_card_height_px: 0.0,
         screenplay_page_breaks: None,
+        motion: Default::default(),
     };
 
     let frame = build_document_frame(
@@ -2036,9 +2037,8 @@ fn split_pane_canvas_geometry_stays_pixel_identical_across_focus_changes_and_spl
     let a_unfocused = canvas_bounds(&app, pane_a);
     let b_focused = canvas_bounds(&app, pane_b);
     assert!(
-        (a_unfocused.y - single_canvas.y).abs() < 0.5
-            && (a_unfocused.height - single_canvas.height).abs() < 0.5,
-        "pane A canvas must not shift vertically when losing focus after split (before={single_canvas:?}, after={a_unfocused:?})"
+        (a_unfocused.y - single_canvas.y).abs() < 0.5,
+        "pane A top canvas Y must not shift vertically when entering split Workbench mode (before={single_canvas:?}, after={a_unfocused:?})"
     );
     assert!(
         (a_unfocused.y - b_focused.y).abs() < 0.5
@@ -2261,8 +2261,8 @@ fn tonal_focus_side_panels_omit_titlebar_and_active_pane_seams_but_mark_recessed
     }
 
     // 2. Vertical split: pane_a (left, focused) | pane_b (right, unfocused).
-    //    Only pane_b touches a same-colored recessed panel (right sidebar), so only
-    //    pane-seam-right-{pane_b} appears.
+    //    Floating document sheet cards sit on the seamless paper_recessed desk separated by an
+    //    8 px desk gap with zero 1 px `pane-seam-*` clutter on any edge.
     let _ = app.update(Message::TabDragStart(pane_a, 1, "b.md".into()));
     let _ = app.update(Message::TabHoverDrop(Some((pane_a, DropZone::Right))));
     let _ = app.update(Message::TabDropOn(pane_a, DropZone::Right));
@@ -2283,26 +2283,29 @@ fn tonal_focus_side_panels_omit_titlebar_and_active_pane_seams_but_mark_recessed
             Size::new(1280.0, 800.0),
             app.view(),
         );
-        assert!(
-            sim.find(selector::id(format!("pane-seam-left-{}", pane_a.0)))
-                .is_err(),
-            "focused left pane must not draw a seam against the left sidebar"
-        );
-        assert!(
-            sim.find(selector::id(format!("pane-seam-right-{}", pane_a.0)))
-                .is_err(),
-            "focused left pane must not draw a seam against recessed right pane"
-        );
-        assert!(
-            sim.find(selector::id(format!("pane-seam-left-{}", pane_b.0)))
-                .is_err(),
-            "unfocused right pane must not draw a seam against focused left pane"
-        );
-        let right_seam = sim
-            .find(selector::id(format!("pane-seam-right-{}", pane_b.0)))
-            .expect("unfocused right pane must draw a faint seam against the right sidebar")
+        for pane_id in [pane_a, pane_b] {
+            for side in ["left", "right", "top", "bottom"] {
+                assert!(
+                    sim.find(selector::id(format!("pane-seam-{side}-{}", pane_id.0)))
+                        .is_err(),
+                    "borderless floating sheet workspace must not render pane-seam-{side}-{}",
+                    pane_id.0
+                );
+            }
+        }
+        let a_bounds = sim
+            .find(selector::id(format!("workspace-pane-{}", pane_a.0)))
+            .expect("workspace-pane-a")
             .bounds();
-        assert!((right_seam.width - 1.0).abs() < 0.2);
+        let b_bounds = sim
+            .find(selector::id(format!("workspace-pane-{}", pane_b.0)))
+            .expect("workspace-pane-b")
+            .bounds();
+        let gap = b_bounds.x - (a_bounds.x + a_bounds.width);
+        assert!(
+            gap >= 6.0,
+            "split floating document cards must be separated by a visible desk gap (got {gap} px)"
+        );
     }
 }
 
@@ -5284,4 +5287,115 @@ fn tiny_skia_fallback_renders_visible_document_ink_and_updates_on_typing() {
         "Dark Ink full-pane margin fill_quad must cover pane bounds, got {margin_px:?}"
     );
 }
+
+#[test]
+fn workbench_titlebar_keeps_workbench_settings_and_new_tab_visible_with_many_tabs() {
+    use iced::Size;
+    use iced_test::{Simulator, selector};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let mut paths = Vec::new();
+    for name in [
+        "essay.md",
+        "chapter-two.md",
+        "chapter-three.md",
+        "notes.md",
+        "appendix.md",
+    ] {
+        let p = tmp.path().join(name);
+        fs::write(&p, format!("# {name}\n\nBody paragraph.\n")).expect("write doc");
+        paths.push(p);
+    }
+
+    let mut app = boot_test_app(tmp.path().join("settings.json"), paths);
+    let _ = app.update(Message::ToggleWorkbench);
+    app.step_motion_ms(500.0);
+    assert!(app.inspect_ui_state().panels.outline_open);
+    assert!(app.inspect_ui_state().panels.right_panel_open);
+
+    let pane_id = app.workspace.focused_pane;
+    let new_tab_id = format!("pane-new-tab-{}", pane_id.0);
+    let center_right_edge = 1280.0 - 340.0;
+
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        let wb_bounds = sim
+            .find(selector::id(folio_ui::app::TITLEBAR_WORKBENCH_ID))
+            .expect("Workbench button must exist in titlebar")
+            .bounds();
+        let settings_bounds = sim
+            .find(selector::id("titlebar-toggle-settings"))
+            .expect("Settings button must exist in titlebar")
+            .bounds();
+        let plus_bounds = sim
+            .find(selector::id(new_tab_id.clone()))
+            .expect("'+' new-tab button must exist in titlebar")
+            .bounds();
+
+        assert!(
+            wb_bounds.width >= 60.0
+                && wb_bounds.x >= 324.0
+                && wb_bounds.x + wb_bounds.width <= center_right_edge + 1.0,
+            "Workbench button {wb_bounds:?} overflowed or collapsed past center titlebar right edge {center_right_edge}"
+        );
+        assert!(
+            settings_bounds.width >= 20.0
+                && settings_bounds.x + settings_bounds.width <= center_right_edge + 1.0,
+            "Settings button {settings_bounds:?} overflowed or collapsed past center titlebar right edge {center_right_edge}"
+        );
+        assert!(
+            plus_bounds.width >= 20.0 && plus_bounds.x + plus_bounds.width <= wb_bounds.x + 1.0,
+            "'+' button {plus_bounds:?} must stay strictly visible left of Workbench {wb_bounds:?}"
+        );
+
+        let _ = sim
+            .click(selector::id(folio_ui::app::TITLEBAR_WORKBENCH_ID))
+            .expect("click Workbench button");
+        let msgs: Vec<Message> = sim.into_messages().collect();
+        assert!(
+            msgs.iter().any(|m| matches!(m, Message::ToggleWorkbench)),
+            "clicking visible Workbench button must emit ToggleWorkbench, got {msgs:?}"
+        );
+        for msg in msgs {
+            let _ = app.update(msg);
+        }
+    }
+
+    app.step_motion_ms(500.0);
+    assert!(
+        !app.inspect_ui_state().panels.outline_open
+            && !app.inspect_ui_state().panels.right_panel_open,
+        "clicking Workbench must close both sidebars into Focus mode"
+    );
+
+    // Close down to 2 tabs in wide Focus mode and confirm '+' sits beside the 2nd tab
+    // (leaving open titlebar drag space left of Workbench rather than pinning to the far right).
+    for _ in 0..3 {
+        let _ = app.update(Message::CloseTab(pane_id, 2));
+    }
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        let wb_bounds = sim
+            .find(selector::id(folio_ui::app::TITLEBAR_WORKBENCH_ID))
+            .expect("Workbench button in Focus mode")
+            .bounds();
+        let plus_bounds = sim
+            .find(selector::id(new_tab_id))
+            .expect("'+' button in Focus mode")
+            .bounds();
+        assert!(
+            plus_bounds.x + plus_bounds.width + 120.0 < wb_bounds.x,
+            "with 2 tabs in 1280 px Focus mode, '+' ({plus_bounds:?}) must sit beside the tabs, leaving open drag space before Workbench ({wb_bounds:?})"
+        );
+    }
+}
+
 

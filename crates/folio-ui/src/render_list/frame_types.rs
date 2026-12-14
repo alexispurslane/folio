@@ -373,6 +373,19 @@ pub enum PaneSurface {
     Recessed,
 }
 
+/// Optional per-frame optical motion parameters applied identically by `wgpu` and `cpu_doc`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CanvasMotionParams {
+    /// Optional active caret glide `(from_rect, eased_progress)` snapped automatically on jumps.
+    pub caret_glide: Option<(Rect, f32)>,
+    /// Optional accent marginal landing ink tick `(block_idx, alpha)` after jump navigation.
+    pub landing_pulse: Option<(usize, f32)>,
+    /// Optional Focus Dimming reading-lamp cross-fade `(outgoing_block, incoming_block, progress)`.
+    pub focus_lamp: Option<(usize, usize, f32)>,
+    /// Optional interpolated paper surface background during split-pane Tonal Focus Wash transitions.
+    pub surface_bg_override: Option<[f32; 4]>,
+}
+
 /// Parameters controlling how one document viewport frame is rendered.
 #[derive(Debug, Clone)]
 pub struct DocumentFrameParams {
@@ -412,6 +425,8 @@ pub struct DocumentFrameParams {
     /// Optional export-accurate screenplay PDF page-break anchors computed off-thread.
     /// Pass `None` when the user hides script page breaks or before the first worker pass.
     pub screenplay_page_breaks: Option<Arc<folio_typo::ScreenplayPageBreakMap>>,
+    /// Optional per-frame optical motion parameters (gliding caret, landing tick, lamp fade, wash).
+    pub motion: CanvasMotionParams,
 }
 
 /// Output of `build_document_frame`, ready to submit to `wgpu` and inspect in tests.

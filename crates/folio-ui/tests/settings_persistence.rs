@@ -47,6 +47,7 @@ fn settings_default_to_cua_keymap_and_spellcheck_enabled() {
     assert_eq!(s.placement, BibliographyPlacement::Bibliography);
     assert!(!s.panels.outline_open);
     assert!(!s.panels.right_panel_open);
+    assert!(!s.writing.reduce_motion);
     assert_eq!(s.right_drawer_tab, RightDrawer::DocumentCitations);
     assert!(s.recent_files.is_empty());
     assert!(s.document_citations.is_empty());
@@ -92,6 +93,7 @@ fn settings_round_trip_every_field_through_json_file_atomically() {
         writing: folio_ui::WritingBehaviorSettings {
             smart_quotes: false,
             autosave_enabled: false,
+            reduce_motion: true,
         },
         integrations: IntegrationSettings {
             local_firefox_archive_enabled: true,

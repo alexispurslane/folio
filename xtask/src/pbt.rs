@@ -816,7 +816,10 @@ fn not_a_proptest() {}
             ..PbtArgs::default()
         };
         let stateless = filter_targets(&discovered, &stateless_args);
-        assert!(stateless.iter().all(|t| t.package != "folio-ui"));
+        assert!(stateless.iter().all(|t| t.suite_kind == SuiteKind::Stateless));
+        assert!(stateless
+            .iter()
+            .all(|t| t.kind != TargetKind::IntegrationTest("ui_stateful_pbt".to_owned())));
 
         let l1_args = PbtArgs {
             scope: PbtScope::Layer1,

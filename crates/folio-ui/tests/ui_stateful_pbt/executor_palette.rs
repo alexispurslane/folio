@@ -350,6 +350,7 @@ fn apply_panel_or_workspace_to_model(
     guard: &PreRunGuard,
 ) -> bool {
     match cmd {
+        PaletteCommandId::ToggleWorkbench => model.toggle_workbench(),
         PaletteCommandId::ToggleOutline => model.toggle_palette_panel(PanelTarget::Outline),
         PaletteCommandId::ToggleSearch => {
             apply_palette_search_toggle(model, SearchPanelMode::Find, guard.search_seed.as_deref());

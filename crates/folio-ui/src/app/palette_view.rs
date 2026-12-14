@@ -405,7 +405,8 @@ impl FolioApp {
                 .style(move |_| kit::elevated_popover_surface(p)),
         );
 
-        let backdrop_alpha = if kit::is_dark_palette(p) { 0.32 } else { 0.14 };
+        let appear = self.motion.modal_appear.value();
+        let backdrop_alpha = (if kit::is_dark_palette(p) { 0.32 } else { 0.14 }) * appear;
         let backdrop = mouse_area(
             container(space::horizontal())
                 .width(Length::Fill)
@@ -426,11 +427,12 @@ impl FolioApp {
         )
         .on_press(Message::Palette(PaletteMessage::Close));
 
+        let top_pad = 76.0 - ((1.0 - appear) * 8.0).round();
         let positioned = container(card)
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(Padding {
-                top: 76.0,
+                top: top_pad,
                 right: 24.0,
                 bottom: 24.0,
                 left: 24.0,

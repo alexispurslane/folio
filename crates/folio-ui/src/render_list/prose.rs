@@ -37,6 +37,26 @@ pub(super) struct ProseBlockSpec<'a> {
     pub(super) typo: &'a TypographyConfig,
 }
 
+fn focus_lamp_dim_blend(
+    params: &super::DocumentFrameParams,
+    block_idx: usize,
+) -> Option<f32> {
+    if params.focus_dimming == FocusDimmingMode::Off || !params.focus_filter.is_none() {
+        return None;
+    }
+    let (outgoing, incoming, progress) = params.motion.focus_lamp?;
+    if outgoing == incoming {
+        return None;
+    }
+    if block_idx == outgoing {
+        Some(progress.clamp(0.0, 1.0))
+    } else if block_idx == incoming {
+        Some((1.0 - progress).clamp(0.0, 1.0))
+    } else {
+        None
+    }
+}
+
 fn block_measured_height(
     data: &BlockData,
     laid: &PositionedParagraph,
@@ -111,11 +131,15 @@ where
     };
     let spell_slice: &[SpellSpan] = spell_spans.as_deref().unwrap_or(&[]);
 
+    let lamp_dim_blend = focus_lamp_dim_blend(ctx.params, spec.block_idx);
+
     if spec.bg_override.is_none()
         && spec.cursor_in_block.is_none()
         && !has_selection_overlap
         && !has_search_overlap
         && focused_spell_range.is_none()
+        && lamp_dim_blend.is_none()
+        && ctx.params.motion.surface_bg_override.is_none()
     {
         return render_cached_static_prose(ctx, spec, cache_key, spell_slice);
     }
@@ -454,7 +478,15 @@ fn emit_live_prose_line<F>(
         } else {
             spec.bg_override.unwrap_or(ctx.palette.paper)
         };
-        let fg = choose_glyph_color(g.style, spec.is_dimmed || dimmed_sentence, &ctx.palette);
+        let fg = if let Some(blend) = focus_lamp_dim_blend(ctx.params, spec.block_idx)
+            && !dimmed_sentence
+        {
+            let bright = choose_glyph_color(g.style, false, &ctx.palette);
+            let dim = choose_glyph_color(g.style, true, &ctx.palette);
+            crate::motion::lerp_rgba(bright, dim, blend)
+        } else {
+            choose_glyph_color(g.style, spec.is_dimmed || dimmed_sentence, &ctx.palette)
+        };
         let draw_style = GlyphDrawStyle {
             fg,
             bg,

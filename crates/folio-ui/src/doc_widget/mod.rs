@@ -27,10 +27,10 @@ pub(crate) use pointer::{
 
 use crate::app::AutocompleteTrigger;
 use crate::render_list::{
-    CitationFrameCtx, DOCUMENT_TOP_PADDING_PX, DocumentFrameParams, FocusDimmingMode, FocusFilter,
-    FrameRenderResources, PaneSurface, SearchHighlightOverlay, SpellFrameParams, UiBlockCache,
-    VisibleBlockRect, VisibleCitationRect, VisibleImageRect, VisibleLinkRect, VisibleMetadataRect,
-    VisibleVideoRect, build_document_frame_from_snapshot,
+    CanvasMotionParams, CitationFrameCtx, DOCUMENT_TOP_PADDING_PX, DocumentFrameParams,
+    FocusDimmingMode, FocusFilter, FrameRenderResources, PaneSurface, SearchHighlightOverlay,
+    SpellFrameParams, UiBlockCache, VisibleBlockRect, VisibleCitationRect, VisibleImageRect,
+    VisibleLinkRect, VisibleMetadataRect, VisibleVideoRect, build_document_frame_from_snapshot,
 };
 use crate::cpu_doc::{AtlasSnapshot, CpuDocumentCache, CpuDrawParams, draw_document_cpu};
 use crate::search_worker::{SearchWorker, SharedSearchCache};
@@ -613,6 +613,7 @@ pub struct DocumentWidget<Message> {
     pub focus_dimming: FocusDimmingMode,
     pub metadata_card_height_px: f32,
     pub screenplay_page_breaks: Option<Arc<folio_typo::ScreenplayPageBreakMap>>,
+    pub motion: CanvasMotionParams,
     pub on_signal: Box<dyn Fn(DocumentSignal) -> Message>,
 }
 
@@ -882,6 +883,7 @@ impl<Message, Theme> Widget<Message, Theme, iced::Renderer> for DocumentWidget<M
             search_highlights,
             metadata_card_height_px: self.metadata_card_height_px,
             screenplay_page_breaks: self.screenplay_page_breaks.clone(),
+            motion: self.motion,
         };
 
         let snap = self.view.doc.snapshot();
@@ -1098,7 +1100,14 @@ impl<'a, Message: 'a, Theme: 'a> From<DocumentWidget<Message>>
 
 enum PinMode {
     Fixed(f32, f32),
-    ClampedToLimits { margin: f32 },
+    ClampedToLimits {
+        margin: f32,
+    },
+    ClippedDrawer {
+        fixed_width: f32,
+        visible_width: f32,
+        anchor_right: bool,
+    },
 }
 
 /// Positions an overlay at `(x, y)` either with fixed `(width, height)` WITHOUT shrinking layout
@@ -1140,6 +1149,26 @@ impl<'a, Message, Theme, Renderer> UnclampedPin<'a, Message, Theme, Renderer> {
             mode: PinMode::ClampedToLimits { margin },
         }
     }
+
+    /// Clips a fixed-width sidebar child into an animated outer box of width `visible_width`
+    /// so opening and closing drawers slide cleanly with zero mid-slide text reflow.
+    pub fn clipped_drawer(
+        content: impl Into<Element<'a, Message, Theme, Renderer>>,
+        fixed_width: f32,
+        visible_width: f32,
+        anchor_right: bool,
+    ) -> Self {
+        Self {
+            content: content.into(),
+            x: 0.0,
+            y: 0.0,
+            mode: PinMode::ClippedDrawer {
+                fixed_width,
+                visible_width: visible_width.clamp(0.0, fixed_width),
+                anchor_right,
+            },
+        }
+    }
 }
 
 impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
@@ -1156,9 +1185,15 @@ where
     }
 
     fn size(&self) -> Size<Length> {
-        Size {
-            width: Length::Fill,
-            height: Length::Fill,
+        match self.mode {
+            PinMode::ClippedDrawer { visible_width, .. } => Size {
+                width: Length::Fixed(visible_width),
+                height: Length::Fill,
+            },
+            _ => Size {
+                width: Length::Fill,
+                height: Length::Fill,
+            },
         }
     }
 
@@ -1169,6 +1204,31 @@ where
         limits: &layout::Limits,
     ) -> layout::Node {
         let max = limits.max();
+        if let PinMode::ClippedDrawer {
+            fixed_width,
+            visible_width,
+            anchor_right,
+        } = self.mode
+        {
+            let outer = limits.resolve(
+                Length::Fixed(visible_width),
+                Length::Fill,
+                Size::new(visible_width, max.height),
+            );
+            let exact = Size::new(fixed_width.max(1.0), outer.height.max(1.0));
+            let child_limits = layout::Limits::new(exact, exact);
+            let offset_x = if anchor_right {
+                0.0
+            } else {
+                outer.width - fixed_width
+            };
+            let child = self
+                .content
+                .as_widget_mut()
+                .layout(&mut tree.children[0], renderer, &child_limits)
+                .move_to(iced::Point::new(offset_x, 0.0));
+            return layout::Node::with_children(outer, vec![child]);
+        }
         let child = match self.mode {
             PinMode::Fixed(width, height) => {
                 let exact = Size::new(width.max(1.0), height.max(1.0));
@@ -1198,6 +1258,7 @@ where
                     .clamp(margin, (max.height - sz.height - margin).max(margin));
                 node.move_to(iced::Point::new(cx, cy))
             }
+            PinMode::ClippedDrawer { .. } => unreachable!(),
         };
         layout::Node::with_children(max, vec![child])
     }
@@ -1209,6 +1270,9 @@ where
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
+        if layout.bounds().width <= 0.5 {
+            return;
+        }
         if let Some(child_layout) = layout.children().next() {
             self.content.as_widget_mut().operate(
                 &mut tree.children[0],

@@ -87,6 +87,7 @@ fn unfocused_markdown_and_autolinks_emit_visible_link_rects_and_omit_focused_lin
         search_highlights: None,
         metadata_card_height_px: 0.0,
         screenplay_page_breaks: None,
+        motion: Default::default(),
     };
 
     // Cold pass + warm cached pass must emit identical visible link rects for all 3 links.

@@ -620,8 +620,7 @@ pub fn accent_chip<'a, Message: Clone + 'a>(
     .into()
 }
 
-/// Style for toolbar and tab toggles that light up with `p.selection` and a 1 px
-/// `p.accent` border when active.
+/// Style for borderless toolbar and chrome toggles that light up with a soft `p.selection` fill.
 pub fn chrome_toggle_style(active: bool, status: button::Status, p: ThemePalette) -> button::Style {
     button_style_for_status(
         active,
@@ -629,18 +628,14 @@ pub fn chrome_toggle_style(active: bool, status: button::Status, p: ThemePalette
         p,
         p.muted_ink,
         Border {
-            color: if active {
-                rgba(p.accent)
-            } else {
-                Color::TRANSPARENT
-            },
-            width: if active { 1.0 } else { 0.0 },
+            color: Color::TRANSPARENT,
+            width: 0.0,
             radius: 6.0.into(),
         },
     )
 }
 
-/// Style for inspector tab buttons with tinted selection when active and soft hover.
+/// Borderless style for tab and picker toggles with soft `p.selection` tint when active.
 pub fn tab_toggle_style(active: bool, status: button::Status, p: ThemePalette) -> button::Style {
     let bg = if active {
         rgba(p.selection)
@@ -653,12 +648,8 @@ pub fn tab_toggle_style(active: bool, status: button::Status, p: ThemePalette) -
         background: Some(Background::Color(bg)),
         text_color: rgba(if active { p.accent } else { p.ink }),
         border: Border {
-            color: if active {
-                rgba(p.accent)
-            } else {
-                Color::TRANSPARENT
-            },
-            width: if active { 1.0 } else { 0.0 },
+            color: Color::TRANSPARENT,
+            width: 0.0,
             radius: 6.0.into(),
         },
         ..button::Style::default()

@@ -1257,11 +1257,12 @@ impl FolioApp {
     }
 
     /// Renders a crisp 7×7 px circular tab status dot (`Dirty` = bold accent, `Autosaved` = muted
-    /// gray, `Clean` = omitted).
+    /// gray, `Clean` = omitted), scaling its alpha by `veil` for Focus Veil dimming.
     pub(super) fn view_tab_save_dot(
         &self,
         tab_id: TabId,
         save_state: TabSaveState,
+        veil: f32,
     ) -> Option<Element<'_, Message>> {
         let p = self.settings.theme.palette();
         let (dot_id, dot_color) = match save_state {
@@ -1269,11 +1270,12 @@ impl FolioApp {
             TabSaveState::Dirty => (tab_dirty_dot_id(tab_id), p.accent),
             TabSaveState::Autosaved => (tab_autosaved_dot_id(tab_id), p.muted_ink),
         };
+        let fill = crate::motion_widgets::rgba_scaled(dot_color, veil);
         Some(
             container(space::horizontal().width(7.0).height(7.0))
                 .id(Id::from(dot_id))
                 .style(move |_| container::Style {
-                    background: Some(Background::Color(kit::rgba(dot_color))),
+                    background: Some(Background::Color(fill)),
                     border: Border {
                         radius: 3.5.into(),
                         ..Border::default()
@@ -1394,10 +1396,11 @@ impl FolioApp {
             .padding(20)
             .style(move |_| kit::elevated_popover_surface(p));
 
-        kit::modal_dialog(
+        crate::motion_widgets::modal_dialog_animated(
             card,
             self.window_outer_radius(),
             0.28,
+            self.motion.modal_appear.value(),
             Message::UnsavedDialog(UnsavedDialogAction::Cancel),
         )
     }

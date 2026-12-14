@@ -427,6 +427,9 @@ fn classify_key_press(press: &KeyPressView<'_>, ctx: ShortcutContext) -> Shortcu
     if let Some(dispatch) = map_global_unicode_shortcut(press) {
         return dispatch;
     }
+    if let Some(dispatch) = map_global_workbench_shortcut(press) {
+        return dispatch;
+    }
     map_global_search_shortcut(press).unwrap_or(ShortcutDispatch::PassThrough)
 }
 
@@ -584,6 +587,20 @@ fn matches_ascii_letter(press: &KeyPressView<'_>, target: char, code: keyboard::
     matches!(press.key, keyboard::Key::Unidentified)
         && matches!(press.modified_key, keyboard::Key::Unidentified)
         && matches!(press.physical_key, keyboard::key::Physical::Code(c) if c == code)
+}
+
+fn map_global_workbench_shortcut(press: &KeyPressView<'_>) -> Option<ShortcutDispatch> {
+    if (press.modifiers.control() || press.modifiers.logo())
+        && press.modifiers.shift()
+        && !press.modifiers.alt()
+        && matches_ascii_letter(press, 'b', keyboard::key::Code::KeyB)
+    {
+        if press.repeat {
+            return Some(ShortcutDispatch::Suppress);
+        }
+        return Some(ShortcutDispatch::Intercept(Message::ToggleWorkbench));
+    }
+    None
 }
 
 fn map_global_function_key(press: &KeyPressView<'_>) -> Option<Message> {

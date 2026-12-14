@@ -375,6 +375,7 @@ fn document_frame_renders_search_match_and_focused_match_highlight_quads() {
         search_highlights: Some(overlay),
         metadata_card_height_px: 0.0,
         screenplay_page_breaks: None,
+        motion: Default::default(),
     };
 
     let frame = build_document_frame(

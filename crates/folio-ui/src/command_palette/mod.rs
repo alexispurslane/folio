@@ -74,6 +74,7 @@ pub enum PaletteMessage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PaletteCommandId {
     // Sidebar smart toggles
+    ToggleWorkbench,
     ToggleOutline,
     ToggleSearch,
     ToggleReplace,
@@ -455,6 +456,7 @@ pub fn command_to_message(id: PaletteCommandId, ctx: &PaletteContext) -> Message
 
 fn panel_or_edit_message(id: PaletteCommandId, ctx: &PaletteContext) -> Option<Message> {
     let msg = match id {
+        PaletteCommandId::ToggleWorkbench => Message::ToggleWorkbench,
         PaletteCommandId::ToggleOutline => {
             Message::Palette(PaletteMessage::TogglePanel(PanelTarget::Outline))
         }

@@ -1882,6 +1882,10 @@ fn execute_typo_mutation(
             sub_driver.borrow_mut().sync_and_settle_autosave(app);
             model.set_autosave_enabled(v);
         }
+        TypoMutation::ReduceMotion(v) => {
+            let _ = app.update(Message::SetReduceMotion(v));
+            model.settings.writing.reduce_motion = v;
+        }
         TypoMutation::AuthorProfileSlot(slot) => {
             let (name, email, affiliation, orcid, website) = match slot % 3 {
                 0 => ("", "", "", "", ""),
@@ -1916,6 +1920,10 @@ fn execute_chrome_and_relaunch_action(
 ) {
     let paths = harness.paths;
     match action {
+        UiAction::ToggleWorkbench => {
+            let _ = app.update(Message::ToggleWorkbench);
+            model.toggle_workbench();
+        }
         UiAction::ToggleOutline => {
             let _ = app.update(Message::ToggleOutline);
             model.settings.panels.outline_open = !model.settings.panels.outline_open;

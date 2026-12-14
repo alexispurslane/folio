@@ -97,12 +97,25 @@ pub struct FolioUiSnapshot {
 }
 
 /// Non-persisted window chrome state and remembered Settings navigation tab.
-#[derive(Default)]
 pub(crate) struct ChromeState {
     pub(super) window_maximized: bool,
     pub(super) settings_tab: SettingsTab,
     pub(super) quit_committed: bool,
     pub(super) autosave_retry_after_ms: Option<u64>,
+    /// Last non-empty `(outline_open, right_panel_open)` pair remembered by `ToggleWorkbench`.
+    pub(super) saved_workbench_panels: (bool, bool),
+}
+
+impl Default for ChromeState {
+    fn default() -> Self {
+        Self {
+            window_maximized: false,
+            settings_tab: SettingsTab::default(),
+            quit_committed: false,
+            autosave_retry_after_ms: None,
+            saved_workbench_panels: (true, true),
+        }
+    }
 }
 
 /// Transient pointer hover targets across panes, blocks, citations, links, and margin comments.

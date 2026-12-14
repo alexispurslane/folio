@@ -745,11 +745,15 @@ pub(super) fn view_status_timer_trigger<'a>(
     metrics: String,
 ) -> Element<'a, Message> {
     let p = app.settings.theme.palette();
+    let veil = app.motion.focus_veil.value();
     let active = app.overlay.is_session_timer_popover();
     let mut inner = row![
         text(metrics)
             .size(11.5)
-            .color(kit::rgba(if active { p.accent } else { p.muted_ink })),
+            .color(crate::motion_widgets::rgba_scaled(
+                if active { p.accent } else { p.muted_ink },
+                veil,
+            )),
     ]
     .spacing(8)
     .align_y(Alignment::Center);

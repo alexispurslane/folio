@@ -168,10 +168,11 @@ impl FolioApp {
         .padding(1)
         .style(move |_| kit::elevated_popover_surface(p));
 
-        kit::modal_dialog(
+        crate::motion_widgets::modal_dialog_animated(
             card,
             self.window_outer_radius(),
             0.22,
+            self.motion.modal_appear.value(),
             Message::CloseSettings,
         )
     }
@@ -567,6 +568,15 @@ impl FolioApp {
                         self.settings.writing.autosave_enabled,
                         "Autosave backups every second (crash recovery)",
                         Message::SetAutosave,
+                        p,
+                    ),
+                ),
+                kit::with_id(
+                    super::SETTINGS_REDUCE_MOTION_ID,
+                    kit::checkbox_option(
+                        self.settings.writing.reduce_motion,
+                        "Reduce motion (disable sliding and gliding animations)",
+                        Message::SetReduceMotion,
                         p,
                     ),
                 ),

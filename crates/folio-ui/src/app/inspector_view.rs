@@ -9,6 +9,7 @@ use crate::doc_map::{
 use crate::icons;
 use crate::kit::{self, SegmentOption};
 use crate::match_review::{MatchReviewColors, MatchReviewPanelSpec, view_match_review_panel};
+use crate::motion_widgets::{SlidingInkRule, sidebar_ink_tab_style};
 use folio_cite::{BibliographyPlacement, CitationStyle, LibraryFilter};
 use folio_core::CalloutKind;
 use folio_spell::{DocSpellIssue, ScriptLintKind, SpellIssueKind};
@@ -36,11 +37,12 @@ fn view_sidebar_tab<'a>(
     p: crate::theme::ThemePalette,
 ) -> Element<'a, Message> {
     let (badge_count, badge_col) = spec.badge;
-    let fg = kit::rgba(if spec.active { p.accent } else { p.muted_ink });
+    let fg = kit::rgba(if spec.active { p.ink } else { p.muted_ink });
+    let icon_fg = kit::rgba(if spec.active { p.accent } else { p.muted_ink });
     let mut inner = row![
-        icons::icon_svg(spec.icon_bytes, 13.0, fg),
+        icons::icon_svg(spec.icon_bytes, 13.0, icon_fg),
         text(spec.label)
-            .size(11.0)
+            .size(11.5)
             .wrapping(text::Wrapping::None)
             .color(fg),
     ]
@@ -53,7 +55,7 @@ fn view_sidebar_tab<'a>(
         button(container(inner).width(Length::Fill).center_x(Length::Fill))
             .width(Length::Fill)
             .padding([6, 4])
-            .style(move |_, status| kit::tab_toggle_style(spec.active, status, p))
+            .style(move |_, status| sidebar_ink_tab_style(spec.active, status, p))
             .on_press(spec.on_press),
     )
     .id(Id::new(spec.id_str))
@@ -114,11 +116,20 @@ impl FolioApp {
         };
         let search_match_count = self.search.matches.len();
 
+        let toggle_btn = kit::icon_button(
+            icons::PANEL_LEFT_SVG,
+            16.0,
+            self.settings.panels.outline_open,
+            Message::ToggleOutline,
+            p,
+        );
+        let toggle_el = if self.settings.panels.outline_open {
+            kit::with_id("titlebar-toggle-outline", toggle_btn)
+        } else {
+            toggle_btn
+        };
         let header = row![
-            kit::with_id(
-                "titlebar-toggle-outline",
-                kit::icon_button(icons::PANEL_LEFT_SVG, 16.0, true, Message::ToggleOutline, p),
-            ),
+            toggle_el,
             text("Document").size(12.5).color(kit::rgba(p.ink)),
             self.view_titlebar_drag_spacer(),
         ]
@@ -126,43 +137,47 @@ impl FolioApp {
         .align_y(Alignment::Center)
         .into();
 
-        let tabs = row![
-            view_sidebar_tab(
-                SidebarTabSpec {
-                    id_str: "left-tab-outline",
-                    icon_bytes: icons::OUTLINE_SVG,
-                    label: "Outline",
-                    active: drawer == LeftDrawer::Outline,
-                    badge: (0, p.accent),
-                    on_press: Message::SelectLeftDrawer(LeftDrawer::Outline),
-                },
-                p,
-            ),
-            view_sidebar_tab(
-                SidebarTabSpec {
-                    id_str: "inspector-tab-search",
-                    icon_bytes: icons::SEARCH_SVG,
-                    label: "Search",
-                    active: drawer == LeftDrawer::Search,
-                    badge: (search_match_count, p.search_minimap_pill),
-                    on_press: Message::SelectLeftDrawer(LeftDrawer::Search),
-                },
-                p,
-            ),
-            view_sidebar_tab(
-                SidebarTabSpec {
-                    id_str: "inspector-tab-spelling",
-                    icon_bytes: icons::SPELL_CHECK_SVG,
-                    label: "Spelling",
-                    active: drawer == LeftDrawer::Spelling,
-                    badge: (spell_issue_count, p.spell_error),
-                    on_press: Message::SelectLeftDrawer(LeftDrawer::Spelling),
-                },
-                p,
-            ),
+        let tabs = column![
+            row![
+                view_sidebar_tab(
+                    SidebarTabSpec {
+                        id_str: "left-tab-outline",
+                        icon_bytes: icons::OUTLINE_SVG,
+                        label: "Outline",
+                        active: drawer == LeftDrawer::Outline,
+                        badge: (0, p.accent),
+                        on_press: Message::SelectLeftDrawer(LeftDrawer::Outline),
+                    },
+                    p,
+                ),
+                view_sidebar_tab(
+                    SidebarTabSpec {
+                        id_str: "inspector-tab-search",
+                        icon_bytes: icons::SEARCH_SVG,
+                        label: "Search",
+                        active: drawer == LeftDrawer::Search,
+                        badge: (search_match_count, p.search_minimap_pill),
+                        on_press: Message::SelectLeftDrawer(LeftDrawer::Search),
+                    },
+                    p,
+                ),
+                view_sidebar_tab(
+                    SidebarTabSpec {
+                        id_str: "inspector-tab-spelling",
+                        icon_bytes: icons::SPELL_CHECK_SVG,
+                        label: "Spelling",
+                        active: drawer == LeftDrawer::Spelling,
+                        badge: (spell_issue_count, p.spell_error),
+                        on_press: Message::SelectLeftDrawer(LeftDrawer::Spelling),
+                    },
+                    p,
+                ),
+            ]
+            .spacing(2)
+            .align_y(Alignment::Center),
+            SlidingInkRule::new(3, self.motion.left_tab_rule.value(), kit::rgba(p.accent)),
         ]
-        .spacing(4)
-        .align_y(Alignment::Center)
+        .spacing(2)
         .into();
 
         let body: Element<'_, Message> = match drawer {
@@ -203,62 +218,71 @@ impl FolioApp {
                 }
             });
 
-        let header = row![
-            kit::with_id(
-                "titlebar-toggle-right-panel",
-                kit::icon_button(
-                    icons::PANEL_RIGHT_SVG,
-                    16.0,
-                    true,
-                    Message::ToggleRightPanel,
-                    p,
-                ),
-            ),
+        let toggle_btn = kit::icon_button(
+            icons::PANEL_RIGHT_SVG,
+            16.0,
+            self.settings.panels.right_panel_open,
+            Message::ToggleRightPanel,
+            p,
+        );
+        let toggle_el = if self.settings.panels.right_panel_open {
+            kit::with_id("titlebar-toggle-right-panel", toggle_btn)
+        } else {
+            toggle_btn
+        };
+        let mut header_row = row![
+            toggle_el,
             text("Sources").size(12.5).color(kit::rgba(p.ink)),
             self.view_titlebar_drag_spacer(),
-            self.view_window_controls(),
         ]
         .spacing(8)
-        .align_y(Alignment::Center)
-        .into();
+        .align_y(Alignment::Center);
+        if self.settings.panels.right_panel_open {
+            header_row = header_row.push(self.view_window_controls());
+        }
+        let header = header_row.into();
 
-        let tabs = row![
-            view_sidebar_tab(
-                SidebarTabSpec {
-                    id_str: "inspector-tab-citations",
-                    icon_bytes: icons::BOOK_OPEN_SVG,
-                    label: "Citations",
-                    active: drawer == RightDrawer::DocumentCitations,
-                    badge: (0, p.accent),
-                    on_press: Message::SelectRightDrawer(RightDrawer::DocumentCitations),
-                },
-                p,
-            ),
-            view_sidebar_tab(
-                SidebarTabSpec {
-                    id_str: "inspector-tab-library",
-                    icon_bytes: icons::LIBRARY_SVG,
-                    label: "Library",
-                    active: drawer == RightDrawer::AllBookmarks,
-                    badge: (0, p.accent),
-                    on_press: Message::SelectRightDrawer(RightDrawer::AllBookmarks),
-                },
-                p,
-            ),
-            view_sidebar_tab(
-                SidebarTabSpec {
-                    id_str: super::RIGHT_TAB_ENTITIES_ID,
-                    icon_bytes: icons::USER_SVG,
-                    label: "Entities",
-                    active: drawer == RightDrawer::Entities,
-                    badge: (entity_badge_count, p.accent),
-                    on_press: Message::SelectRightDrawer(RightDrawer::Entities),
-                },
-                p,
-            ),
+        let tabs = column![
+            row![
+                view_sidebar_tab(
+                    SidebarTabSpec {
+                        id_str: "inspector-tab-citations",
+                        icon_bytes: icons::BOOK_OPEN_SVG,
+                        label: "Citations",
+                        active: drawer == RightDrawer::DocumentCitations,
+                        badge: (0, p.accent),
+                        on_press: Message::SelectRightDrawer(RightDrawer::DocumentCitations),
+                    },
+                    p,
+                ),
+                view_sidebar_tab(
+                    SidebarTabSpec {
+                        id_str: "inspector-tab-library",
+                        icon_bytes: icons::LIBRARY_SVG,
+                        label: "Library",
+                        active: drawer == RightDrawer::AllBookmarks,
+                        badge: (0, p.accent),
+                        on_press: Message::SelectRightDrawer(RightDrawer::AllBookmarks),
+                    },
+                    p,
+                ),
+                view_sidebar_tab(
+                    SidebarTabSpec {
+                        id_str: super::RIGHT_TAB_ENTITIES_ID,
+                        icon_bytes: icons::USER_SVG,
+                        label: "Entities",
+                        active: drawer == RightDrawer::Entities,
+                        badge: (entity_badge_count, p.accent),
+                        on_press: Message::SelectRightDrawer(RightDrawer::Entities),
+                    },
+                    p,
+                ),
+            ]
+            .spacing(2)
+            .align_y(Alignment::Center),
+            SlidingInkRule::new(3, self.motion.right_tab_rule.value(), kit::rgba(p.accent)),
         ]
-        .spacing(4)
-        .align_y(Alignment::Center)
+        .spacing(2)
         .into();
 
         let body: Element<'_, Message> = match drawer {
@@ -352,8 +376,8 @@ impl FolioApp {
                     .color(kit::rgba(p.muted_ink)),
             );
         } else {
-            let mut entries_col = column![].spacing(4);
-            for (idx, entry) in cite_out.formatted.entries.iter().enumerate() {
+            let mut entries_col = column![].spacing(10);
+            for entry in &cite_out.formatted.entries {
                 let first_block = cite_out
                     .occurrences
                     .iter()
@@ -395,15 +419,12 @@ impl FolioApp {
                 ]
                 .spacing(5)
                 .padding(Padding {
-                    top: 8.0,
+                    top: 6.0,
                     right: 12.0,
-                    bottom: 8.0,
+                    bottom: 6.0,
                     left: 0.0,
                 });
                 entries_col = entries_col.push(item);
-                if idx + 1 < cite_out.formatted.entries.len() {
-                    entries_col = entries_col.push(kit::faint_seam_h(p));
-                }
             }
             col = col.push(scrollable(entries_col).height(Length::Fill));
         }
@@ -417,9 +438,8 @@ impl FolioApp {
         let total_synced = snap.len();
         let page_hits = self.citations_ui.bookmarks_page_hits.clone();
 
-        let count = page_hits.len();
-        let mut list = column![].spacing(2);
-        for (idx, hit) in page_hits.into_iter().enumerate() {
+        let mut list = column![].spacing(10);
+        for hit in page_hits {
             let meta_line = if hit.is_bookmark && hit.visit_count > 0 {
                 format!(
                     "★ · {} · {} visits",
@@ -488,16 +508,13 @@ impl FolioApp {
             list = list.push(
                 container(row_col)
                     .padding(Padding {
-                        top: 8.0,
+                        top: 6.0,
                         right: 12.0,
-                        bottom: 8.0,
+                        bottom: 6.0,
                         left: 0.0,
                     })
                     .width(Length::Fill),
             );
-            if idx + 1 < count {
-                list = list.push(kit::faint_seam_h(p));
-            }
         }
 
         let filter_row = kit::segmented_control(

@@ -196,6 +196,9 @@ pub struct WritingBehaviorSettings {
     /// Whether modified documents automatically flush atomic backups every bounded 1-second window.
     #[serde(default = "default_true")]
     pub autosave_enabled: bool,
+    /// Whether spatial UI and canvas animations snap immediately to their resting state.
+    #[serde(default)]
+    pub reduce_motion: bool,
 }
 
 impl Default for WritingBehaviorSettings {
@@ -203,6 +206,7 @@ impl Default for WritingBehaviorSettings {
         Self {
             smart_quotes: true,
             autosave_enabled: true,
+            reduce_motion: false,
         }
     }
 }

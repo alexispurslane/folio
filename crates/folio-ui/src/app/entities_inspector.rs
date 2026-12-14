@@ -649,7 +649,7 @@ impl FolioApp {
 
         let filter_pills = self.view_entity_filter_pills();
 
-        let mut col = column![header_row, filter_pills].spacing(6);
+        let mut col = column![header_row, filter_pills].spacing(8);
         if let Some(timing) = self.screenplay_timing_summary() {
             col = col.push(
                 container(text(timing).size(10.5).color(kit::rgba(p.muted_ink)))
@@ -659,7 +659,6 @@ impl FolioApp {
                     .style(move |_| kit::tinted_band_surface(p)),
             );
         }
-        col = col.push(kit::hairline_h(p.border));
         col = col.push(self.view_entities_list(all_entities));
         col.height(Length::Fill).into()
     }
@@ -743,7 +742,7 @@ impl FolioApp {
         let selected_name = self.entities_inspector.selected_entity.as_deref();
 
         let shown = filtered.len().min(MAX_RENDERED_ENTITY_ROWS);
-        let mut list = column![].spacing(2);
+        let mut list = column![].spacing(6);
         for (idx, entity) in filtered.iter().take(shown).enumerate() {
             let is_focused = active_focus
                 .is_some_and(|f| f.eq_ignore_ascii_case(&entity.canonical_name));
@@ -812,9 +811,6 @@ impl FolioApp {
 
             if is_selected {
                 list = list.push(self.view_entity_occurrences(entity));
-            }
-            if idx + 1 < shown {
-                list = list.push(kit::faint_seam_h(p));
             }
         }
 
@@ -1024,10 +1020,11 @@ impl FolioApp {
             .padding(20)
             .style(move |_| kit::elevated_popover_surface(p));
 
-        kit::modal_dialog(
+        crate::motion_widgets::modal_dialog_animated(
             card,
             self.window_outer_radius(),
             0.24,
+            self.motion.modal_appear.value(),
             Message::EntitiesInspector(EntitiesInspectorAction::CancelEdit),
         )
     }

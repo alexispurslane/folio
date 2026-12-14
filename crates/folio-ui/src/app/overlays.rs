@@ -229,10 +229,11 @@ impl FolioApp {
             .padding(20)
             .style(move |_| kit::elevated_popover_surface(p));
 
-        kit::modal_dialog(
+        crate::motion_widgets::modal_dialog_animated(
             card,
             self.window_outer_radius(),
             0.24,
+            self.motion.modal_appear.value(),
             Message::CloseCitationEditor,
         )
     }
@@ -1248,10 +1249,11 @@ impl FolioApp {
         .padding(14)
         .style(move |_| kit::elevated_popover_surface(p));
 
-        kit::modal_dialog(
+        crate::motion_widgets::modal_dialog_animated(
             modal,
             self.window_outer_radius(),
             0.28,
+            self.motion.modal_appear.value(),
             Message::CloseKillRingPicker,
         )
     }

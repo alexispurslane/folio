@@ -64,6 +64,7 @@ fn frame_params(spell: SpellFrameParams) -> DocumentFrameParams {
         search_highlights: None,
         metadata_card_height_px: 0.0,
         screenplay_page_breaks: None,
+        motion: Default::default(),
     }
 }
 

@@ -18,6 +18,13 @@ use iced::mouse;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+#[derive(Clone, Copy)]
+struct CursorMotionAnchor {
+    tab_id: crate::workspace::TabId,
+    block: usize,
+    caret: folio_typo::Rect,
+}
+
 impl FolioApp {
     pub(super) fn handle_document_signal(&mut self, sig: DocumentSignal) -> Task<Message> {
         match sig {
@@ -313,6 +320,7 @@ impl FolioApp {
         let Some(tab_id) = self.workspace.active_tab_of(pane_id).map(|t| t.tab_id) else {
             return Task::none();
         };
+        self.motion.cancel_scroll_glide(Some(tab_id.0));
         let Some(tab) = self.tab_models.get_mut(&tab_id) else {
             return Task::none();
         };
@@ -377,6 +385,37 @@ impl FolioApp {
         Some(f(tab, &env))
     }
 
+    fn pane_active_tab_mut(&mut self, pane_id: PaneId) -> Option<&mut crate::doc_widget::LiveTabModel> {
+        let tab_id = self.workspace.active_tab_of(pane_id)?.tab_id;
+        self.tab_models.get_mut(&tab_id)
+    }
+
+    fn active_pane_cursor_anchor(&self, pane_id: PaneId) -> Option<CursorMotionAnchor> {
+        let tab_id = self.workspace.active_tab_of(pane_id)?.tab_id;
+        let tab = self.tab_models.get(&tab_id)?;
+        Some(CursorMotionAnchor {
+            tab_id,
+            block: tab.session.cursor.block,
+            caret: tab.current_caret_rect(),
+        })
+    }
+
+    fn apply_cursor_motion_delta(
+        &mut self,
+        pane_id: PaneId,
+        anchor: CursorMotionAnchor,
+        next_block: usize,
+    ) {
+        self.motion.cancel_scroll_glide(Some(anchor.tab_id.0));
+        self.motion.begin_caret_glide(pane_id.0, anchor.caret);
+        if self.settings.focus_dimming != crate::render_list::FocusDimmingMode::Off
+            && anchor.block != next_block
+        {
+            self.motion
+                .trigger_focus_lamp(pane_id.0, anchor.block, next_block);
+        }
+    }
+
     fn handle_left_pressed_signal(
         &mut self,
         pane_id: PaneId,
@@ -385,12 +424,21 @@ impl FolioApp {
         viewport_width: f32,
     ) -> Task<Message> {
         let focus_task = self.focus_pane_on_press(pane_id, true);
+        let prev_anchor = self.active_pane_cursor_anchor(pane_id);
 
         let Some(outcome) = self.with_pane_pointer_env(pane_id, |tab, env| {
             apply_left_press(tab, local_x, local_y, viewport_width, env)
         }) else {
             return focus_task;
         };
+        if let Some(anchor) = prev_anchor
+            && let Some(next_block) = self
+                .tab_models
+                .get(&anchor.tab_id)
+                .map(|t| t.session.cursor.block)
+        {
+            self.apply_cursor_motion_delta(pane_id, anchor, next_block);
+        }
         if outcome.cleared_citation_hover {
             self.hover.citation = None;
         }
@@ -424,10 +472,7 @@ impl FolioApp {
         if self.drag.as_block().is_some() {
             return self.update(Message::BlockDragRelease);
         }
-        let Some(tab_id) = self.workspace.active_tab_of(pane_id).map(|t| t.tab_id) else {
-            return Task::none();
-        };
-        let Some(tab) = self.tab_models.get_mut(&tab_id) else {
+        let Some(tab) = self.pane_active_tab_mut(pane_id) else {
             return Task::none();
         };
         let outcome = finish_drag_selection(tab);
@@ -469,14 +514,12 @@ impl FolioApp {
     }
 
     fn handle_accept_word_ghost_signal(&mut self, pane_id: PaneId) -> Task<Message> {
-        let Some(tab_id) = self.workspace.active_tab_of(pane_id).map(|t| t.tab_id) else {
+        let services = Arc::clone(&self.services);
+        let typewriter = self.settings.typewriter_scroll;
+        let Some(tab) = self.pane_active_tab_mut(pane_id) else {
             return Task::none();
         };
-        let Some(tab) = self.tab_models.get_mut(&tab_id) else {
-            return Task::none();
-        };
-        let mutation =
-            accept_active_word_ghost_in_tab(tab, &self.services, self.settings.typewriter_scroll);
+        let mutation = accept_active_word_ghost_in_tab(tab, &services, typewriter);
         if let Some(m) = mutation {
             return self.handle_document_mutated(DocId(m.doc_id), m.word_count, m.block_count);
         }
@@ -488,11 +531,21 @@ impl FolioApp {
             .overlay
             .as_autocomplete()
             .is_some_and(|a| a.pane_id == pane_id);
+        let prev_anchor = self.active_pane_cursor_anchor(pane_id);
         let Some(Some(commit)) =
             self.with_pane_pointer_env(pane_id, |tab, env| apply_ime_event(tab, event, env))
         else {
             return Task::none();
         };
+        if let Some(anchor) = prev_anchor
+            && let Some(next_block) = self
+                .tab_models
+                .get(&anchor.tab_id)
+                .map(|t| t.session.cursor.block)
+        {
+            self.apply_cursor_motion_delta(pane_id, anchor, next_block);
+        }
+        self.arm_focus_veil_if_eligible();
         let mut tasks = Vec::new();
         if commit.trigger.is_some() || ac_open {
             if let Some(trig) = commit.trigger {
@@ -529,6 +582,8 @@ impl FolioApp {
         let Some(tab) = self.tab_models.get_mut(&tab_id) else {
             return Task::none();
         };
+        let prev_caret = tab.current_caret_rect();
+        let prev_block = tab.session.cursor.block;
         let mut env = KeyStrokeEnv {
             services: &self.services,
             typo: &self.typo,
@@ -541,6 +596,17 @@ impl FolioApp {
             clipboard_write: None,
         };
         let result = execute_key_stroke(tab, stroke, &mut env);
+        let next_block = tab.session.cursor.block;
+        self.apply_cursor_motion_delta(
+            pane_id,
+            CursorMotionAnchor {
+                tab_id,
+                block: prev_block,
+                caret: prev_caret,
+            },
+            next_block,
+        );
+        self.arm_focus_veil_if_eligible();
         match result {
             KeyStrokeResult::IsearchHandled { isearch_query } => {
                 self.input.active_prefix = None;

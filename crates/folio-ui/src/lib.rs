@@ -10,6 +10,8 @@ pub mod font_preview;
 pub mod icons;
 pub mod kit;
 pub mod match_review;
+pub mod motion;
+pub mod motion_widgets;
 pub mod popover_dropdown;
 pub mod render_list;
 pub mod search_worker;
@@ -70,14 +72,15 @@ pub use doc_widget::{
 };
 pub use render_list::{
     BLOCK_INSERT_BOTTOM_BUTTON_ID, BLOCK_INSERT_TOP_BUTTON_ID, BlockInsertEdge, BlockQuadStyleKey,
-    CachedBlockQuads, CitationFrameCtx, DOCUMENT_TOP_PADDING_PX, DocumentFrameParams,
-    FocusDimmingMode, FocusFilter, FrameCursorState, FrameRenderResources, GpuQuad, HoveredBlock,
-    LocalCitationRect, LocalLinkRect, PANE_HEADER_SLOT_HEIGHT_PX, PaneSurface,
-    PreparedDocumentFrame, SearchHighlightOverlay, SearchHighlightSpan, SpellFrameParams,
-    UiBlockCache, VisibleBlockRect, VisibleCitationRect, VisibleImageRect, VisibleLinkKind,
-    VisibleLinkRect, VisibleMetadataRect, VisibleVideoRect, block_matches_focus_filter,
-    build_document_frame, build_document_frame_from_snapshot, build_document_frame_with_citations,
-    citation_popup_rect, compute_image_display_rect, resolve_gripper_target,
+    CachedBlockQuads, CanvasMotionParams, CitationFrameCtx, DOCUMENT_TOP_PADDING_PX,
+    DocumentFrameParams, FocusDimmingMode, FocusFilter, FrameCursorState, FrameRenderResources,
+    GpuQuad, HoveredBlock, LocalCitationRect, LocalLinkRect, PANE_HEADER_SLOT_HEIGHT_PX,
+    PaneSurface, PreparedDocumentFrame, SearchHighlightOverlay, SearchHighlightSpan,
+    SpellFrameParams, UiBlockCache, VisibleBlockRect, VisibleCitationRect, VisibleImageRect,
+    VisibleLinkKind, VisibleLinkRect, VisibleMetadataRect, VisibleVideoRect,
+    block_matches_focus_filter, build_document_frame, build_document_frame_from_snapshot,
+    build_document_frame_with_citations, citation_popup_rect, compute_image_display_rect,
+    resolve_gripper_target,
 };
 pub use search_worker::{
     BlockMatchRun, ReadyReplaceAllBatch, ReplaceAllRequest, SYNC_SEARCH_BLOCK_THRESHOLD,

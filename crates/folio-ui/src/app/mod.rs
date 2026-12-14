@@ -16,6 +16,7 @@ mod integrations_ops;
 mod link_ops;
 mod margin_comments;
 mod metadata_ops;
+mod motion_ops;
 mod overlay_state;
 mod overlays;
 mod palette_view;
@@ -121,6 +122,7 @@ pub use metadata_ops::{
     METADATA_FIELD_TITLE_ID, METADATA_FIELD_WEBSITE_ID, METADATA_REFRESH_BUTTON_ID,
     METADATA_TOGGLE_SECONDARY_ID, MetadataAction, infer_document_metadata, local_today_ymd,
 };
+pub use motion_ops::{SETTINGS_REDUCE_MOTION_ID, TITLEBAR_WORKBENCH_ID};
 pub use script_autocomplete::{
     AUTOCOMPLETE_POPUP_ID, AutocompleteTrigger, ScriptAutocompleteCandidate,
     build_script_candidates, detect_active_autocomplete_trigger,
@@ -559,6 +561,7 @@ pub enum Message {
     SetSpellcheck(bool),
     SetSmartQuotes(bool),
     SetAutosave(bool),
+    SetReduceMotion(bool),
     AutosaveTick,
     RequestQuit,
     UnsavedDialog(UnsavedDialogAction),
@@ -570,6 +573,7 @@ pub enum Message {
     StepMeasure(f32),
 
     // Left Document panel (Outline, Search, Spelling), right Sources panel, and Settings modal
+    ToggleWorkbench,
     ToggleOutline,
     SelectLeftDrawer(LeftDrawer),
     ToggleLeftDrawer(LeftDrawer),
@@ -740,6 +744,11 @@ pub enum Message {
     Integrations(IntegrationsAction),
     Update(UpdateAction),
 
+    // Motion clock & Focus Veil (subscribed strictly while animations are active -> 0% idle CPU)
+    MotionFrame(std::time::Instant),
+    FocusVeilTimeout,
+    FocusVeilWake,
+
     // Headless GPU screenshot verification (`FOLIO_SCREENSHOT_OUT`)
     DiagnosticCaptureStage(u8),
     DiagnosticScreenshotReady(window::Screenshot),
@@ -777,6 +786,7 @@ pub struct FolioApp {
     pub(super) entities_inspector: entities_inspector::EntitiesInspectorState,
     pub(super) session_timer: session_timer::SessionTimerState,
     pub(super) input: InputState,
+    pub(super) motion: crate::motion::MotionClock,
     pub(super) test_hooks: TestHooks,
 
     pub(super) words_typed_today: u64,
@@ -982,7 +992,7 @@ impl FolioApp {
         let personal_dict = PersonalDictionary::load_default();
         let citations_db_path =
             dirs::data_local_dir().map(|d| d.join("folio").join("citations.sqlite"));
-        let (app, boot_task) = Self::boot_with_config(FolioBootConfig {
+        let (mut app, boot_task) = Self::boot_with_config(FolioBootConfig {
             fonts,
             spell_dict,
             personal_dict,
@@ -992,6 +1002,7 @@ impl FolioApp {
             enable_firefox_watcher: true,
             load_sync_creds: true,
         });
+        app.set_motion_instant_mode(false);
         let capture_task =
             if std::env::var_os("FOLIO_SCREENSHOT_OUT").is_some_and(|v| !v.is_empty()) {
                 Task::perform(
@@ -1080,6 +1091,7 @@ impl FolioApp {
         let initial_focused_pane = init.workspace.focused_pane.0;
         let search_ignores = services.search_worker.ignore_store();
         let autosave_worker = autosave_ops::AutosaveWorker::spawn(worker_events_tx.clone());
+        let initial_motion = motion_ops::initial_motion_clock(&settings, &init.workspace);
         let mut app = Self {
             workspace: init.workspace,
             documents: init.documents,
@@ -1142,6 +1154,7 @@ impl FolioApp {
                 active_prefix: None,
                 active_isearch: None,
             },
+            motion: initial_motion,
             test_hooks: TestHooks::default(),
             words_typed_today: cite.words_typed_today,
             status_toast: init.initial_toast,
@@ -1409,6 +1422,7 @@ impl FolioApp {
         if self.session_timer.is_ticking() {
             subs.push(time::every(Duration::from_secs(1)).map(|_| Message::SessionTimerTick));
         }
+        self.push_motion_subscriptions(&mut subs);
 
         // Poll embedded video decoders at ~30 fps only while at least one video is playing.
         if self.has_playing_video() {

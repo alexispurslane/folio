@@ -111,6 +111,48 @@ fn command_palette_fuzzy_search_caps_at_five_and_exposes_paths_and_keymap_shortc
         .find(|m| m.spec.id == PaletteCommandId::ExportBibtex)
         .expect("bibtex query must find ExportBibtex");
     assert_eq!(bib_entry.spec.ui_path, Some("File > Export As > BibTeX"));
+
+    // Fuzzy query for Workbench surfaces ToggleWorkbench with Ctrl+Shift+B.
+    let wb = rank_palette_commands("workbench", &cua_ctx, &empty_usage, 1_000_000);
+    let wb_entry = wb
+        .iter()
+        .find(|m| m.spec.id == PaletteCommandId::ToggleWorkbench)
+        .expect("workbench query must surface ToggleWorkbench");
+    assert_eq!(wb_entry.spec.shortcut_for(KeymapMode::Cua), Some("Ctrl+Shift+B"));
+}
+
+#[test]
+fn command_palette_toggle_workbench_remembers_and_restores_panel_pair() {
+    let tmp = TempDir::new().expect("tempdir");
+    let mut app = boot_palette_app(tmp.path().join("settings.json"), vec![]);
+
+    // Given fresh Focus mode (both sidebars closed)
+    assert!(!app.settings.panels.outline_open);
+    assert!(!app.settings.panels.right_panel_open);
+
+    // When executing ToggleWorkbench from the Command Palette
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::ToggleWorkbench,
+    )));
+    // Then both Document and Sources sidebars open
+    assert!(app.settings.panels.outline_open);
+    assert!(app.settings.panels.right_panel_open);
+
+    // When closing the right sidebar manually so only Document is open, then toggling Workbench
+    let _ = app.update(Message::ToggleRightPanel);
+    assert!(app.settings.panels.outline_open && !app.settings.panels.right_panel_open);
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::ToggleWorkbench,
+    )));
+    // Then Focus mode closes the remaining sidebar and remembers (true, false)
+    assert!(!app.settings.panels.outline_open && !app.settings.panels.right_panel_open);
+    assert_eq!(app.saved_workbench_panels(), (true, false));
+
+    // When toggling Workbench again, only the remembered left sidebar reopens
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::ToggleWorkbench,
+    )));
+    assert!(app.settings.panels.outline_open && !app.settings.panels.right_panel_open);
 }
 
 #[test]

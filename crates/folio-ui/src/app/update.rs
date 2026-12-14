@@ -11,7 +11,7 @@ use crate::render_list::FocusDimmingMode;
 use crate::settings::DocumentCitationSettings;
 use crate::theme::PaperTheme;
 use crate::workspace::{DocId, DropZone, TabId};
-use folio_core::{DocPos, DocumentBuffer, KeymapMode};
+use folio_core::{DocumentBuffer, KeymapMode};
 use folio_typo::ArticleFont;
 use iced::widget::image;
 use iced::{Task, window};
@@ -64,8 +64,16 @@ fn restore_doc_scroll_anchors(
 
 impl FolioApp {
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let was_overlay_open = !matches!(self.overlay, ActiveOverlay::None);
+        let is_motion_tick = matches!(
+            message,
+            Message::MotionFrame(_) | Message::FocusVeilTimeout | Message::FocusVeilWake
+        );
         let task = self.dispatch_update(message);
         self.sync_metadata_abstract_editors();
+        if !is_motion_tick {
+            self.sync_motion_targets(was_overlay_open);
+        }
         task
     }
 
@@ -146,6 +154,7 @@ impl FolioApp {
             | Message::SetSpellcheck(_)
             | Message::SetSmartQuotes(_)
             | Message::SetAutosave(_)
+            | Message::SetReduceMotion(_)
             | Message::StepGhostMinChars(_)
             | Message::SetAuthorField(_, _)
             | Message::StepFontSize(_)
@@ -158,6 +167,7 @@ impl FolioApp {
             | Message::OpenSettingsTab(_)
             | Message::CloseSettings
             | Message::DismissOverlay
+            | Message::ToggleWorkbench
             | Message::ToggleOutline
             | Message::SelectLeftDrawer(_)
             | Message::ToggleLeftDrawer(_)
@@ -243,6 +253,9 @@ impl FolioApp {
             Message::Integrations(action) => self.update_integrations(action),
             Message::Update(action) => self.update_app_updater(action),
             Message::AutosaveTick => self.handle_autosave_tick(),
+            Message::MotionFrame(now) => self.handle_motion_frame(now),
+            Message::FocusVeilTimeout => self.handle_focus_veil_timeout(),
+            Message::FocusVeilWake => self.handle_focus_veil_wake(),
             Message::RequestQuit => self.handle_request_quit(),
             Message::UnsavedDialog(action) => self.handle_unsaved_dialog_action(action),
 
@@ -966,6 +979,7 @@ impl FolioApp {
                 Task::none()
             }
             Message::SetAutosave(enabled) => self.set_autosave_enabled(enabled),
+            Message::SetReduceMotion(enabled) => self.set_reduce_motion(enabled),
             Message::SetAuthorField(field, value) => {
                 self.settings.author.set_field(field, value);
                 self.persist_settings();
@@ -1185,6 +1199,7 @@ impl FolioApp {
                 self.focus_editor()
             }
             Message::DismissOverlay => self.dismiss_top_overlay(),
+            Message::ToggleWorkbench => self.toggle_workbench(),
             Message::ToggleOutline => {
                 self.overlay.close_file_menu();
                 self.settings.panels.outline_open = !self.settings.panels.outline_open;
@@ -1282,26 +1297,17 @@ impl FolioApp {
     fn jump_to_block(&mut self, block_idx: usize) -> Task<Message> {
         let focus_task = self.focus_editor();
         self.dismiss_pane_popups();
-        if let Some(tab) = self.active_tab_model_mut() {
-            let doc_handle = tab.doc.clone();
-            doc_handle.read(|doc| {
-                let clamped_block = block_idx.min(doc.block_count().saturating_sub(1));
-                tab.session.cursor = DocPos::new(clamped_block, 0);
-                tab.session.clear_selection();
-                tab.session.reset_kill_yank_chain();
-                let top_pad = f64::from(crate::render_list::DOCUMENT_TOP_PADDING_PX);
-                let vh = f64::from(tab.last_viewport_height.max(160.0));
-                let block_y = doc.block_y_offset(clamped_block);
-                let block_h = f64::from(doc.block(clamped_block).height()).max(24.0);
-                let target_y = if block_h >= vh * 0.85 {
-                    block_y
-                } else {
-                    block_y + top_pad + block_h * 0.5 - vh * 0.5
-                };
-                let max_scroll = (doc.total_height() - vh + 200.0).max(0.0);
-                tab.scroll_y = target_y.clamp(0.0, max_scroll);
-            });
-        }
+        self.navigate_active_tab_to_block(block_idx, 0, false, |doc, requested, vh| {
+            let clamped = requested.min(doc.block_count().saturating_sub(1));
+            let top_pad = f64::from(crate::render_list::DOCUMENT_TOP_PADDING_PX);
+            let block_y = doc.block_y_offset(clamped);
+            let block_h = f64::from(doc.block(clamped).height()).max(24.0);
+            Some(if block_h >= vh * 0.85 {
+                block_y
+            } else {
+                block_y + top_pad + block_h * 0.5 - vh * 0.5
+            })
+        });
         self.ensure_visible_images_loaded();
         self.recenter_convergence_for_viewport();
         focus_task

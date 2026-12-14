@@ -40,7 +40,8 @@ use folio_ui::app::{
     SETTINGS_ATPROTO_DISCONNECT_ID, SETTINGS_ATPROTO_SIGNIN_ID, SETTINGS_AUTO_UPDATE_CHECKBOX_ID,
     SETTINGS_FIREFOX_DISCONNECT_ID, SETTINGS_FIREFOX_SIGNIN_ID, SETTINGS_FIREFOX_SYNC_CHECKBOX_ID,
     SETTINGS_LOCAL_CHROME_CHECKBOX_ID, SETTINGS_LOCAL_FIREFOX_CHECKBOX_ID,
-    SETTINGS_NAV_INTEGRATIONS_ID, SETTINGS_NAV_UPDATES_ID, SETTINGS_SUBSTACK_ADD_ID,
+    SETTINGS_NAV_INTEGRATIONS_ID, SETTINGS_NAV_UPDATES_ID, SETTINGS_REDUCE_MOTION_ID,
+    SETTINGS_SUBSTACK_ADD_ID,
     SETTINGS_SUBSTACK_CHECKBOX_ID,
     SETTINGS_SUBSTACK_CONNECT_ID, SETTINGS_SUBSTACK_DISCONNECT_ID, SETTINGS_SUBSTACK_EXTENSION_ID,
     SETTINGS_UPDATE_CHECK_NOW_ID, STATUS_AUTOSAVE_INDICATOR_ID, STATUS_SESSION_TIMER_TRIGGER_ID,
@@ -51,7 +52,7 @@ use folio_ui::app::{
     SUBSTACK_WIZARD_NEXT_ID, SUBSTACK_WIZARD_OPEN_FOLDER_ID, SUBSTACK_WIZARD_SKIP_ID,
     SUBSTACK_WIZARD_STEP_CONNECT_ID, SUBSTACK_WIZARD_STEP_INSTALL_ID,
     SUBSTACK_WIZARD_STEP_OVERVIEW_ID, SettingsTab, SubstackWizardStep, TITLEBAR_PUBLISH_ID,
-    UNSAVED_CHANGES_DIALOG_ID, UNSAVED_DIALOG_CANCEL_ID, UNSAVED_DIALOG_DISCARD_ID,
+    TITLEBAR_WORKBENCH_ID, UNSAVED_CHANGES_DIALOG_ID, UNSAVED_DIALOG_CANCEL_ID, UNSAVED_DIALOG_DISCARD_ID,
     UNSAVED_DIALOG_SAVE_ID, UPDATE_POPOVER_ID, UPDATE_POPOVER_INSTALL_ID,
     UPDATE_POPOVER_RESTART_ID, UPDATE_POPOVER_SKIP_ID, UpdateAction, tab_autosaved_dot_id,
     tab_dirty_dot_id,
@@ -94,6 +95,7 @@ enum ViewInteraction {
     TypeInRightBookmarksSearch(usize),
     ClickResetDocumentCitationsIfPresent,
     ToggleOutlineSidebar,
+    ToggleWorkbenchButton,
     OpenCommandPaletteAndRun {
         choice: usize,
         focus_source: PaletteFocusSource,
@@ -152,7 +154,7 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
         ]
         .prop_map(ViewInteraction::OpenSettingsAndClickNav),
         1 => (0usize..7).prop_map(ViewInteraction::ClickTypographyControl),
-        2 => (0usize..6).prop_map(ViewInteraction::ClickWritingControl),
+        2 => (0usize..7).prop_map(ViewInteraction::ClickWritingControl),
         1 => arb_placement().prop_map(ViewInteraction::ClickCitationsDefaultPlacement),
         3 => (
             0usize..4,
@@ -184,6 +186,7 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
         2 => (0usize..BOOKMARKS_QUERIES.len()).prop_map(ViewInteraction::TypeInRightBookmarksSearch),
         1 => Just(ViewInteraction::ClickResetDocumentCitationsIfPresent),
         1 => Just(ViewInteraction::ToggleOutlineSidebar),
+        1 => Just(ViewInteraction::ToggleWorkbenchButton),
         2 => (
             0usize..4,
             prop_oneof![
@@ -1117,7 +1120,7 @@ fn run_settings_control_interaction(
         ViewInteraction::ClickWritingControl(choice) => {
             open_settings_tab_via_ui(app, SettingsTab::Writing);
             let before = app.inspect_ui_state().persisted_settings;
-            match choice % 6 {
+            match choice % 7 {
                 0 => {
                     select_dropdown_option_through_view(
                         app,
@@ -1152,11 +1155,18 @@ fn run_settings_control_interaction(
                         !before.writing.smart_quotes
                     );
                 }
-                _ => {
+                5 => {
                     click_id_through_view(app, "settings-autosave").unwrap();
                     assert_eq!(
                         app.settings.writing.autosave_enabled,
                         !before.writing.autosave_enabled
+                    );
+                }
+                _ => {
+                    click_id_through_view(app, SETTINGS_REDUCE_MOTION_ID).unwrap();
+                    assert_eq!(
+                        app.settings.writing.reduce_motion,
+                        !before.writing.reduce_motion
                     );
                 }
             }
@@ -1326,6 +1336,19 @@ fn run_citation_reset_via_ui(app: &mut FolioApp) {
     assert_eq!(snap.active_doc_placement, Some(snap.default_placement));
 }
 
+fn run_workbench_button_interaction(app: &mut FolioApp) {
+    dismiss_overlays_via_ui(app);
+    let before = app.inspect_ui_state().panels;
+    let was_workbench = before.outline_open || before.right_panel_open;
+    click_id_through_view(app, TITLEBAR_WORKBENCH_ID).expect("toggle Workbench button");
+    let after = app.inspect_ui_state().panels;
+    if was_workbench {
+        assert!(!after.outline_open && !after.right_panel_open);
+    } else {
+        assert!(after.outline_open || after.right_panel_open);
+    }
+}
+
 fn run_sidebar_and_editor_interaction(
     app: &mut FolioApp,
     step: usize,
@@ -1398,6 +1421,7 @@ fn run_sidebar_and_editor_interaction(
             click_id_through_view(app, "titlebar-toggle-outline").expect("toggle left sidebar");
             assert_eq!(app.inspect_ui_state().panels.outline_open, !before);
         }
+        ViewInteraction::ToggleWorkbenchButton => run_workbench_button_interaction(app),
         ViewInteraction::OpenCommandPaletteAndRun {
             choice,
             focus_source,
@@ -4190,5 +4214,90 @@ fn layer2_chrome_archive_and_appimage_update_flow_work_through_live_view() {
             .find(iced_test::selector::id(UPDATE_POPOVER_RESTART_ID))
             .is_ok(),
         "ready-to-restart update popover must expose Restart now"
+    );
+}
+
+#[test]
+fn workbench_toggle_borderless_sheet_and_live_motion_lifecycle() {
+    ensure_cpu_simulator_backend();
+    let dir = TempDir::new().expect("tempdir");
+    let (paths, _, _) = setup_fixtures(dir.path(), false);
+    let mut app = boot_headless_app(
+        paths.settings_path.clone(),
+        paths.personal_dict_path.clone(),
+        paths.citations_db_path.clone(),
+        vec![paths.fixtures[0].clone()],
+    );
+    app.set_motion_instant_mode(false);
+
+    // 1. Focus mode boots settled with both sidebars closed and zero active animation frames.
+    assert!(!app.settings.panels.outline_open);
+    assert!(!app.settings.panels.right_panel_open);
+    assert!(!app.motion_clock().has_active());
+    assert_eq!(app.motion_clock().workbench_sheet.value(), 0.0);
+
+    // 2. Clicking the single titlebar Workbench button opens both sidebars and starts motion.
+    click_id_through_view(&mut app, TITLEBAR_WORKBENCH_ID).expect("click titlebar Workbench");
+    assert!(app.settings.panels.outline_open);
+    assert!(app.settings.panels.right_panel_open);
+    assert!(app.motion_clock().has_active());
+
+    // Mid-flight step renders smoothly through intermediate clipped width & sheet progress.
+    assert!(app.step_motion_ms(48.0));
+    let mid_left = app.motion_clock().left_sidebar.value();
+    let mid_sheet = app.motion_clock().workbench_sheet.value();
+    assert!(
+        mid_left > 0.05 && mid_left < 0.99,
+        "expected mid-flight left sidebar, got {mid_left}"
+    );
+    assert!(
+        mid_sheet > 0.05 && mid_sheet < 0.99,
+        "expected mid-flight sheet, got {mid_sheet}"
+    );
+    drop(build_sim(&app));
+
+    // Stepping past duration settles to 1.0 with zero idle CPU (`has_active() == false`).
+    for _ in 0..16 {
+        let _ = app.step_motion_ms(16.0);
+    }
+    assert_eq!(app.motion_clock().left_sidebar.value(), 1.0);
+    assert_eq!(app.motion_clock().right_sidebar.value(), 1.0);
+    assert_eq!(app.motion_clock().workbench_sheet.value(), 1.0);
+    assert!(!app.motion_clock().has_active());
+
+    // 3. Ctrl+Shift+B toggles back to Focus mode through GlobalShortcutLayer.
+    let ctrl_shift = keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT;
+    send_key_through_view(
+        &mut app,
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character("B".into()),
+            modified_key: keyboard::Key::Character("B".into()),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyB),
+            location: keyboard::Location::Standard,
+            modifiers: ctrl_shift,
+            text: None,
+            repeat: false,
+        }),
+    );
+    assert!(!app.settings.panels.outline_open && !app.settings.panels.right_panel_open);
+    assert!(app.motion_clock().has_active());
+    for _ in 0..16 {
+        let _ = app.step_motion_ms(16.0);
+    }
+    assert_eq!(app.motion_clock().workbench_sheet.value(), 0.0);
+    assert!(!app.motion_clock().has_active());
+
+    // 4. Enabling Reduce motion in Settings > Writing snaps Workbench transitions immediately.
+    open_settings_tab_via_ui(&mut app, SettingsTab::Writing);
+    click_id_through_view(&mut app, SETTINGS_REDUCE_MOTION_ID).expect("toggle Reduce motion");
+    assert!(app.settings.writing.reduce_motion);
+    dismiss_overlays_via_ui(&mut app);
+    click_id_through_view(&mut app, TITLEBAR_WORKBENCH_ID)
+        .expect("reopen Workbench with reduce motion");
+    assert!(app.settings.panels.outline_open && app.settings.panels.right_panel_open);
+    assert_eq!(app.motion_clock().workbench_sheet.value(), 1.0);
+    assert!(
+        !app.motion_clock().has_active(),
+        "Reduce motion must snap spatial Workbench transitions without subscribing frames"
     );
 }
