@@ -92,6 +92,7 @@
               ./Cargo.lock
               ./clippy.toml
               ./crates
+              ./docs/oauth-client-metadata.json
               ./xtask
             ];
           };
