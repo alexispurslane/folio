@@ -1282,6 +1282,7 @@ pub fn execute_citation_action(
             let url = entries[slot % entries.len()].clone();
             app.forget_url_sync(&url);
             model.forget_url(&url);
+            model.sync_search_after_context_change(model.search.focused_idx);
         }
         UiAction::ForgetCitationDomain(slot) => {
             let entries: Vec<String> = model
@@ -1295,6 +1296,7 @@ pub fn execute_citation_action(
             let dom = entries[slot % entries.len()].clone();
             app.forget_domain_sync(&dom);
             model.forget_domain(&dom);
+            model.sync_search_after_context_change(model.search.focused_idx);
         }
         UiAction::SetDocCitationStyle(style) => {
             apply_doc_citation_settings(app, model, Some(*style), None);
@@ -1316,6 +1318,7 @@ pub fn execute_citation_action(
             if let Some(p) = path {
                 model.settings.clear_document_citation_settings(&p);
             }
+            model.sync_search_after_context_change(model.search.focused_idx);
         }
         UiAction::SetDefaultCitationStyle(style) => {
             let _ = app.update(Message::SelectDefaultCitationStyle(StyleChoice(*style)));

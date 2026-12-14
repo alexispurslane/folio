@@ -121,6 +121,9 @@ pub fn action_requires_settle(action: &UiAction, async_interleave: bool) -> bool
             | UiAction::EditCitationModal { .. }
             | UiAction::ForgetCitationUrl(_)
             | UiAction::ForgetCitationDomain(_)
+            | UiAction::SetDocCitationStyle(_)
+            | UiAction::SetDocPlacement(_)
+            | UiAction::ResetDocCitations
             | UiAction::PaletteRunCommand { .. }
             | UiAction::ActivateLink(_)
             | UiAction::RenameCharacter { .. }
@@ -2393,6 +2396,7 @@ pub fn apply_doc_citation_settings(
     if let Some((p, cfg)) = path_and_cfg {
         model.settings.set_document_citation_settings(p, cfg);
     }
+    model.sync_search_after_context_change(model.search.focused_idx);
 }
 
 const LINK_HOVER_TARGETS: &[&str] = &[

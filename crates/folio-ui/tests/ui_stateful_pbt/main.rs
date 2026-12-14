@@ -354,6 +354,38 @@ fn regression_press_enter_at_start_and_palette_turn_into_keep_search_ignore_orac
         &palette_turn_into_trace,
         (&done, &acts, &cov, start, 2),
     );
+
+    // 3. Ignoring a search match inside a managed bibliography heading must stay ignored across
+    //    unrelated prose edits (e.g., Unicode picker insert) and prune when the heading title
+    //    changes via citation style switch.
+    let managed_bib_ignore_trace = vec![
+        UiAction::PositionCursorAndSelect {
+            block_slot: 0,
+            pos_kind: BlockOffsetPos::Middle,
+            motion: actions::SelectMotionKind::CharForward,
+        },
+        UiAction::OpenSearchPanel { replace: false },
+        UiAction::TriggerCitationAutocomplete {
+            block_slot: 0,
+            query_idx: 0,
+            move_delta: 0,
+            accept: true,
+        },
+        UiAction::StepSearchMatch { forward: false },
+        UiAction::IgnoreFocusedSearchMatch,
+        UiAction::OpenUnicodePickerAndInsert {
+            query_slot: 0,
+            step_right: 0,
+            accept: true,
+        },
+        UiAction::SetDocCitationStyle(folio_cite::CitationStyle::ChicagoNotes),
+    ];
+    run_swarm_trace(
+        SwarmProfile::CiteAndSpellHeavy,
+        1,
+        &managed_bib_ignore_trace,
+        (&done, &acts, &cov, start, 3),
+    );
 }
 
 #[test]

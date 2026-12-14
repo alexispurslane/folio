@@ -53,6 +53,19 @@ pub struct StepCheckCtx<'a, 'rt> {
 
 const MANAGED_BIB_HEADINGS: &[&str] = &["Works Cited", "Bibliography", "Notes", "References"];
 
+/// Stable reserved UID for each managed bibliography heading title so `ModelSearchState` keeps
+/// ignores anchored to an unchanged managed heading and prunes them when the heading title
+/// changes or the bibliography disappears.
+fn managed_bib_heading_uid(heading_title: &str) -> u64 {
+    match heading_title.trim() {
+        "Works Cited" => u64::MAX - 1,
+        "Bibliography" => u64::MAX - 2,
+        "Notes" => u64::MAX - 3,
+        "References" => u64::MAX - 4,
+        _ => u64::MAX - 5,
+    }
+}
+
 /// Strips any trailing managed bibliography section (`## Works Cited` + `BibliographyEntry`s)
 /// from `blocks` so mid-flight checks can assert user blocks match `ReferenceUiModel` immediately.
 pub fn strip_managed_bibliography_tail(blocks: &[(BlockType, String)]) -> &[(BlockType, String)] {
@@ -106,10 +119,11 @@ pub fn expected_reconciled_blocks_and_authors(
         folio_cite::format_document_citations(&occs, &by_key, doc.citation_style, doc.placement);
     let specs = formatted.bibliography_specs();
     if !specs.is_empty() {
+        let heading = formatted.heading_title.trim();
         full.push(ModelBlock::with_uid(
-            0,
+            managed_bib_heading_uid(heading),
             BlockType::Heading2,
-            formatted.heading_title.trim(),
+            heading,
         ));
         for spec in specs {
             full.push(ModelBlock::with_uid(

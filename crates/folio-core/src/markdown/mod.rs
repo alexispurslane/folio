@@ -503,12 +503,35 @@ fn plan_bibliography_reconcile(
         };
     }
 
+    let heading_matches = has_heading
+        && tree.get(existing[0] - 1).is_some_and(|b| {
+            matches!(
+                &b.data,
+                BlockData::Heading { level: 2, text } if text.to_string().trim() == heading_clean
+            )
+        });
+
     if is_contiguous
-        && has_heading
+        && heading_matches
         && existing.len() == entries.len()
-        && existing_bibliography_matches(tree, &existing, heading_clean, entries)
+        && existing_bibliography_entries_match(tree, &existing, entries)
     {
         return BibReconcilePlan::NoChange;
+    }
+
+    if is_contiguous && heading_matches {
+        let desired_entries = entries
+            .iter()
+            .map(|spec| BlockData::BibliographyEntry {
+                cite_key: spec.cite_key.clone(),
+                text: BlockText::from_str_slice(&spec.formatted_markdown),
+            })
+            .collect();
+        return BibReconcilePlan::ContiguousSplice {
+            start: existing[0],
+            remove_count: existing.len(),
+            desired: desired_entries,
+        };
     }
 
     let mut desired = Vec::with_capacity(entries.len() + 1);
@@ -546,21 +569,11 @@ fn plan_bibliography_reconcile(
     }
 }
 
-fn existing_bibliography_matches(
+fn existing_bibliography_entries_match(
     tree: &BlockSumTree,
     existing: &[usize],
-    heading_clean: &str,
     entries: &[BibliographyEntrySpec],
 ) -> bool {
-    let heading_ok = tree.get(existing[0] - 1).is_some_and(|b| {
-        matches!(
-            &b.data,
-            BlockData::Heading { level: 2, text } if text.to_string().trim() == heading_clean
-        )
-    });
-    if !heading_ok {
-        return false;
-    }
     existing.iter().zip(entries.iter()).all(|(&idx, spec)| {
         tree.get(idx).is_some_and(|b| {
             matches!(

@@ -951,14 +951,11 @@ impl DocumentBuffer {
         }
     }
 
-    /// Applies a worker-produced `TreeWriteback`.
-    ///
-    /// - Fast path: if the tree root `Arc<Node>` still matches `wb.base_root`, installs
-    ///   `wb.candidate_tree` with a single O(1) root pointer swap.
-    /// - Rebase path: if the user edited or another worker committed first, rebases `wb.patch`
-    ///   onto the live tree using `composed_delta_since` and block-generation checks.
-    fn prune_annotations_for_range(&mut self, start_block: usize, old_len: usize) {
-        if self.annotations.is_empty() {
+    /// Records `BlockRemoved` content changes and prunes annotations for blocks replaced by a
+    /// fast-path `DerivedBibliography` tree swap so subscribers (such as `SearchIgnoreStore`)
+    /// match the rebase path's `apply_recorded_splice` semantics.
+    fn record_and_prune_removed_range(&mut self, start_block: usize, old_len: usize) {
+        if old_len == 0 {
             return;
         }
         let old_end = (start_block + old_len).min(self.block_count());
@@ -966,7 +963,13 @@ impl DocumentBuffer {
             .iter_blocks(start_block..old_end)
             .map(|b| b.id)
             .collect();
-        if removed_ids.iter().any(|id| self.annotations.contains_key(id)) {
+        for &block_id in &removed_ids {
+            self.pending_content_changes
+                .push(BlockContentChange::BlockRemoved { block_id });
+        }
+        if !self.annotations.is_empty()
+            && removed_ids.iter().any(|id| self.annotations.contains_key(id))
+        {
             let map = Arc::make_mut(&mut self.annotations);
             for id in removed_ids {
                 map.remove(&id);
@@ -974,6 +977,12 @@ impl DocumentBuffer {
         }
     }
 
+    /// Applies a worker-produced `TreeWriteback`.
+    ///
+    /// - Fast path: if the tree root `Arc<Node>` still matches `wb.base_root`, installs
+    ///   `wb.candidate_tree` with a single O(1) root pointer swap.
+    /// - Rebase path: if the user edited or another worker committed first, rebases `wb.patch`
+    ///   onto the live tree using `composed_delta_since` and block-generation checks.
     pub fn apply_tree_writeback(&mut self, wb: TreeWriteback) -> WritebackOutcome {
         let origin = wb.origin();
         if wb.base_buffer_id != self.buffer_id {
@@ -989,7 +998,7 @@ impl DocumentBuffer {
             if origin == EditOrigin::DerivedBibliography
                 && let Some(delta) = wb.candidate_delta
             {
-                self.prune_annotations_for_range(delta.start_block, delta.old_len);
+                self.record_and_prune_removed_range(delta.start_block, delta.old_len);
             }
             self.tree = candidate;
             self.next_id = self.next_id.max(wb.candidate_next_id);

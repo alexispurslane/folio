@@ -1,7 +1,8 @@
 use folio_core::{
-    BibliographyEntrySpec, BlockData, DocIndexSubscriber, DocPos, DocumentBuffer, DocumentEvent,
-    DocumentIndexHub, EditOrigin, MeasuredHeightEntry, SharedDocument, TreePatch, TreeWriteback,
-    build_bibliography_writeback, extract_document_citations, extract_snapshot_citations,
+    BibliographyEntrySpec, BlockContentChange, BlockData, DocIndexSubscriber, DocPos,
+    DocumentBuffer, DocumentEvent, DocumentIndexHub, EditOrigin, MeasuredHeightEntry,
+    SharedDocument, TreePatch, TreeWriteback, build_bibliography_writeback,
+    extract_document_citations, extract_snapshot_citations,
 };
 use std::sync::{Arc, Mutex};
 
@@ -485,16 +486,22 @@ fn bibliography_writeback_tracks_exact_delta_on_replace_and_empty_document_fallb
     let _ = doc.apply_tree_writeback(wb1);
     assert_eq!(doc.block_count(), 3);
 
+    let heading_id_before = doc.block(1).id;
     let snap_mid = doc.snapshot();
     let wb2 = build_bibliography_writeback(1, &snap_mid, "Works Cited", &[spec_a, spec_b])
         .expect("replace bibliography writeback");
     let delta2 = wb2.candidate_delta.expect("contiguous splice delta");
-    assert_eq!(delta2.start_block, 1);
-    assert_eq!(delta2.old_len, 2);
-    assert_eq!(delta2.new_len, 3);
+    assert_eq!(delta2.start_block, 2);
+    assert_eq!(delta2.old_len, 1);
+    assert_eq!(delta2.new_len, 2);
     let out2 = doc.apply_tree_writeback(wb2);
     assert!(out2.changed && out2.swapped_root);
     assert_eq!(doc.block_count(), 4);
+    assert_eq!(
+        doc.block(1).id,
+        heading_id_before,
+        "updating bibliography entries with unchanged heading title must preserve heading BlockId"
+    );
 
     // 2. Removing the bibliography when the document contains ONLY bibliography blocks must
     //    insert one fresh empty Text block with a distinct non-colliding Block::id and advance next_id!
@@ -592,4 +599,75 @@ fn writeback_sender_invokes_on_writeback_after_enqueue_and_stays_silent_when_uns
         "on_writeback must fire after the writeback is enqueued"
     );
     assert_eq!(hub.drain_writebacks(4).len(), 2);
+}
+
+#[test]
+fn bibliography_fast_path_writeback_emits_block_removed_for_replaced_or_cleared_heading() {
+    let hub = DocumentIndexHub::new();
+    let sub = RecordingSubscriber::new();
+    hub.register(Arc::clone(&sub) as Arc<dyn DocIndexSubscriber>);
+
+    let shared = SharedDocument::new(
+        1,
+        DocumentBuffer::from_markdown("Body citing [@a]."),
+        Arc::clone(&hub),
+    );
+    let spec_a = BibliographyEntrySpec {
+        cite_key: "a".into(),
+        formatted_markdown: "Author A. 2020.".into(),
+    };
+    let wb_init = build_bibliography_writeback(
+        1,
+        &shared.snapshot(),
+        "Works Cited",
+        std::slice::from_ref(&spec_a),
+    )
+    .expect("initial bibliography writeback");
+    let out_init = shared.apply_writeback(wb_init);
+    assert!(out_init.changed && out_init.swapped_root);
+    let heading_id = shared.read(|d| d.block(1).id);
+    let _ = sub.take();
+
+    // Changing the heading title replaces the heading via fast-path root swap and must emit
+    // BlockContentChange::BlockRemoved for the old heading so SearchIgnoreStore prunes ignores.
+    let wb_retitle = build_bibliography_writeback(
+        1,
+        &shared.snapshot(),
+        "Bibliography",
+        std::slice::from_ref(&spec_a),
+    )
+    .expect("retitle bibliography writeback");
+    let out_retitle = shared.apply_writeback(wb_retitle);
+    assert!(out_retitle.changed && out_retitle.swapped_root);
+    let events = sub.take();
+    assert_eq!(events.len(), 1);
+    assert!(
+        events[0]
+            .content_changes
+            .contains(&BlockContentChange::BlockRemoved {
+                block_id: heading_id,
+            }),
+        "fast-path bibliography retitle must emit BlockRemoved for old heading id {heading_id}, got {:?}",
+        events[0].content_changes
+    );
+
+    // Clearing the bibliography must also emit BlockRemoved for the current heading.
+    let new_heading_id = shared.read(|d| d.block(1).id);
+    assert_ne!(new_heading_id, heading_id);
+    let wb_clear =
+        build_bibliography_writeback(1, &shared.snapshot(), "Bibliography", &[])
+            .expect("clear bibliography writeback");
+    let out_clear = shared.apply_writeback(wb_clear);
+    assert!(out_clear.changed && out_clear.swapped_root);
+    let clear_events = sub.take();
+    assert_eq!(clear_events.len(), 1);
+    assert!(
+        clear_events[0]
+            .content_changes
+            .contains(&BlockContentChange::BlockRemoved {
+                block_id: new_heading_id,
+            }),
+        "fast-path bibliography clear must emit BlockRemoved for removed heading id {new_heading_id}, got {:?}",
+        clear_events[0].content_changes
+    );
 }

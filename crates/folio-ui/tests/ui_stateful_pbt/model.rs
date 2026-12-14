@@ -2113,13 +2113,13 @@ impl ReferenceUiModel {
         let has_script = self.active_doc().has_script_blocks();
         let scope_reset = self.search.reset_script_only_scope_if_prose(has_script);
         let eff_keep = if scope_reset { Some(0) } else { keep_index };
-        let live_uids: HashSet<u64> = self.active_doc().blocks.iter().map(|b| b.uid).collect();
+        let (blocks, _) = crate::oracles::expected_reconciled_blocks_and_authors(self);
+        let live_uids: HashSet<u64> = blocks.iter().map(|b| b.uid).collect();
         self.search.retain_live_uids(doc_id, &live_uids);
         if (self.settings.panels.outline_open
             && self.settings.left_drawer_tab == LeftDrawer::Search)
             || !self.search.pattern.is_empty()
         {
-            let (blocks, _) = crate::oracles::expected_reconciled_blocks_and_authors(self);
             self.search
                 .sync_focus_on_blocks(doc_id, &blocks, eff_keep);
         }
