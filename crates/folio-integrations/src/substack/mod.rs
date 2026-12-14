@@ -11,7 +11,7 @@ pub use bridge::SubstackBridgeServer;
 pub use inline_math::{InlineMathFallback, convert_inline_math_for_substack};
 pub use prosemirror::{
     SubstackBuildArgs, analyze_substack_conversions, build_substack_draft_payload,
-    substack_blocks_requiring_rasterization,
+    encode_substack_prosemirror, substack_blocks_requiring_rasterization,
 };
 pub use types::{
     DiscoveredSubstackPublication, RasterizedBlockImage, SUBSTACK_LATEX_MAX_CHARS,

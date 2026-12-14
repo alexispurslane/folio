@@ -5,7 +5,7 @@ use crate::IntegrationError;
 use crate::publish::common_doc::{is_safe_http_url, is_safe_link_uri};
 use crate::publish::{
     CommonBlock, CommonFacet, CommonListItem, CommonPublishDoc, FacetKind, FacetedText,
-    ImageSource,
+    ImageSource, LoadedLocalImageMap, load_unique_local_images,
 };
 use crate::substack::inline_math::{InlineMathFallback, convert_inline_math_for_substack};
 use crate::substack::types::{
@@ -14,8 +14,6 @@ use crate::substack::types::{
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
 const MAX_LOCAL_IMAGE_BYTES: usize = 20 * 1024 * 1024;
@@ -100,6 +98,7 @@ pub fn substack_blocks_requiring_rasterization(doc: &CommonPublishDoc) -> Vec<us
 }
 
 struct ProseMirrorEncoder<'a> {
+    local_images: &'a LoadedLocalImageMap,
     rasterized_blocks: &'a BTreeMap<usize, RasterizedBlockImage>,
     footnote_defs: BTreeMap<String, &'a FacetedText>,
     assigned_footnotes: Vec<(String, usize)>,
@@ -112,6 +111,7 @@ struct ProseMirrorEncoder<'a> {
 impl<'a> ProseMirrorEncoder<'a> {
     fn new(
         doc: &'a CommonPublishDoc,
+        local_images: &'a LoadedLocalImageMap,
         rasterized_blocks: &'a BTreeMap<usize, RasterizedBlockImage>,
     ) -> Self {
         let mut footnote_defs = BTreeMap::new();
@@ -121,6 +121,7 @@ impl<'a> ProseMirrorEncoder<'a> {
             }
         }
         Self {
+            local_images,
             rasterized_blocks,
             footnote_defs,
             assigned_footnotes: Vec::new(),
@@ -172,67 +173,24 @@ impl<'a> ProseMirrorEncoder<'a> {
                 .expect("cached local image must exist in images vec");
             return Ok((existing_id.clone(), entry.width, entry.height));
         }
-        let meta = fs::metadata(path).map_err(|err| {
-            IntegrationError::Protocol(format!("Failed to stat image {}: {err}", path.display()))
-        })?;
-        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_LOCAL_IMAGE_BYTES as u64 {
+        let Some(loaded) = self.local_images.get(path) else {
             return Err(IntegrationError::Protocol(format!(
-                "Image {} is not a regular file, is empty, or exceeds Substack's upload limit.",
+                "Missing preloaded local image for {}",
                 path.display()
             )));
-        }
-        let file = fs::File::open(path).map_err(|err| {
-            IntegrationError::Protocol(format!("Failed to read image {}: {err}", path.display()))
-        })?;
-        let mut bytes = Vec::with_capacity(meta.len() as usize);
-        file.take((MAX_LOCAL_IMAGE_BYTES + 1) as u64)
-            .read_to_end(&mut bytes)
-            .map_err(|err| {
-                IntegrationError::Protocol(format!(
-                    "Failed to read image {}: {err}",
-                    path.display()
-                ))
-            })?;
-        if bytes.is_empty() || bytes.len() > MAX_LOCAL_IMAGE_BYTES {
-            return Err(IntegrationError::Protocol(format!(
-                "Image {} exceeds Substack upload limit or is empty.",
-                path.display()
-            )));
-        }
-        let format = image::guess_format(&bytes).map_err(|err| {
-            IntegrationError::Protocol(format!(
-                "Unsupported image format for {}: {err}",
-                path.display()
-            ))
-        })?;
-        let (width, height) =
-            image::ImageReader::with_format(Cursor::new(&bytes), format)
-                .into_dimensions()
-                .map_err(|err| {
-                    IntegrationError::Protocol(format!(
-                        "Failed to read image dimensions for {}: {err}",
-                        path.display()
-                    ))
-                })?;
-        let mime_type = format.to_mime_type().to_owned();
+        };
         let placeholder_id = format!("local-{}", self.images.len());
-        let filename = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("image.png")
-            .to_owned();
         self.images.push(SubstackImagePayload {
             placeholder_id: placeholder_id.clone(),
-            filename,
-            mime_type,
-            width,
-            height,
-            bytes,
+            filename: loaded.filename.clone(),
+            mime_type: loaded.mime_type.to_owned(),
+            width: loaded.width,
+            height: loaded.height,
+            bytes: loaded.bytes.clone(),
         });
         self.local_image_placeholders
             .insert(path.to_path_buf(), placeholder_id.clone());
-        Ok((placeholder_id, width, height))
+        Ok((placeholder_id, loaded.width, loaded.height))
     }
 
     fn encode_block(
@@ -644,21 +602,23 @@ fn summarize_table_alt(headers: &[FacetedText], row_count: usize) -> String {
     }
 }
 
-/// Converts `args.doc` into a complete [`SubstackDraftPayload`] and its exact
-/// [`SubstackConversionNotice`].
-pub fn build_substack_draft_payload(
-    args: &SubstackBuildArgs<'_>,
-) -> Result<(SubstackDraftPayload, SubstackConversionNotice), IntegrationError> {
-    let publication_url = normalize_substack_publication_url(args.publication_url)?;
-    let mut encoder = ProseMirrorEncoder::new(args.doc, args.rasterized_blocks);
-    let mut content = Vec::with_capacity(args.doc.blocks.len());
+/// Pure thin driver turning [`CommonPublishDoc`], preloaded local images, and pre-rasterized
+/// block PNGs into Substack ProseMirror v1 JSON, queued upload payloads, and the exact conversion
+/// notice (with zero filesystem or network I/O).
+pub fn encode_substack_prosemirror(
+    doc: &CommonPublishDoc,
+    local_images: &LoadedLocalImageMap,
+    rasterized_blocks: &BTreeMap<usize, RasterizedBlockImage>,
+) -> Result<(Value, Vec<SubstackImagePayload>, SubstackConversionNotice), IntegrationError> {
+    let mut encoder = ProseMirrorEncoder::new(doc, local_images, rasterized_blocks);
+    let mut content = Vec::with_capacity(doc.blocks.len());
 
-    for (idx, block) in args.doc.blocks.iter().enumerate() {
+    for (idx, block) in doc.blocks.iter().enumerate() {
         if let Some(node) = encoder.encode_block(idx, block)? {
             content.push(node);
         }
     }
-    encoder.encode_trailing_footnotes(&mut content, args.doc);
+    encoder.encode_trailing_footnotes(&mut content, doc);
 
     if content.is_empty() {
         content.push(json!({ "type": "paragraph" }));
@@ -669,6 +629,23 @@ pub fn build_substack_draft_payload(
         "attrs": { "schemaVersion": "v1" },
         "content": content,
     });
+    Ok((doc_value, encoder.images, encoder.notice))
+}
+
+/// Converts `args.doc` into a complete [`SubstackDraftPayload`] and its exact
+/// [`SubstackConversionNotice`], loading unique local images via the shared publish image loader
+/// before invoking the pure [`encode_substack_prosemirror`] driver.
+pub fn build_substack_draft_payload(
+    args: &SubstackBuildArgs<'_>,
+) -> Result<(SubstackDraftPayload, SubstackConversionNotice), IntegrationError> {
+    let publication_url = normalize_substack_publication_url(args.publication_url)?;
+    let local_images = load_unique_local_images(
+        &args.doc.local_images,
+        MAX_LOCAL_IMAGE_BYTES,
+        "20 MiB Substack upload",
+    )?;
+    let (doc_value, images, notice) =
+        encode_substack_prosemirror(args.doc, &local_images, args.rasterized_blocks)?;
     let draft_body_json = serde_json::to_string(&doc_value)
         .map_err(|err| IntegrationError::Protocol(format!("Failed to encode ProseMirror JSON: {err}")))?;
 
@@ -682,7 +659,7 @@ pub fn build_substack_draft_payload(
         title: args.doc.title.clone(),
         subtitle: args.doc.description.clone().unwrap_or_default(),
         draft_body_json,
-        images: encoder.images,
+        images,
     };
-    Ok((payload, encoder.notice))
+    Ok((payload, notice))
 }
