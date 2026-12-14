@@ -6,8 +6,9 @@ use crate::theme::ThemePalette;
 use crate::{icons, kit};
 use folio_integrations::updater::{
     DEFAULT_GITHUB_RELEASES_HTML_URL, ReleaseUpdateInfo, UpdateCheckOutcome, UpdaterConfig,
-    check_for_appimage_update, download_verify_and_install_appimage, is_appimage_dir_writable,
-    relaunch_appimage,
+    UpdaterOriginPolicy, build_updater_http_client, check_for_appimage_update,
+    download_verify_and_install_appimage, is_appimage_dir_writable, relaunch_appimage,
+    validate_release_html_url,
 };
 use iced::futures::stream;
 use iced::widget::{Id, button, column, container, mouse_area, opaque, row, space, stack, text};
@@ -215,9 +216,13 @@ impl FolioApp {
                 self.focus_editor()
             }
             UpdateAction::OpenReleasePage => {
-                let url = self.app_update.current_release_url().to_owned();
+                let raw_url = self.app_update.current_release_url();
+                let safe_url =
+                    validate_release_html_url(raw_url, &UpdaterOriginPolicy::GitHubReleases)
+                        .map(String::from)
+                        .unwrap_or_else(|_| DEFAULT_GITHUB_RELEASES_HTML_URL.to_owned());
                 if self.allow_external_open() {
-                    super::widgets::open_url_in_browser(&url);
+                    super::widgets::open_url_in_browser(&safe_url);
                 }
                 self.overlay.close_update_popover();
                 self.focus_editor()
@@ -255,7 +260,7 @@ impl FolioApp {
         if manual {
             self.app_update.phase = UpdatePhase::Checking;
         }
-        let client = self.citations_ui.http_client.clone();
+        let client = build_updater_http_client(Duration::from_secs(15), cfg.origin_policy.clone());
         Task::perform(
             async move { check_for_appimage_update(&client, &cfg, etag.as_deref()).await },
             move |result| {
@@ -341,10 +346,7 @@ impl FolioApp {
         };
 
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(600))
-            .build()
-            .unwrap_or_else(|_| self.citations_ui.http_client.clone());
+        let client = build_updater_http_client(Duration::from_secs(600), cfg.origin_policy.clone());
 
         tokio::spawn(async move {
             let mut last_emit = Instant::now()

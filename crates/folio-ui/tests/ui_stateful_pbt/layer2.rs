@@ -4087,7 +4087,9 @@ fn verify_settings_integrations_and_updates_tabs(app: &mut FolioApp) {
 
 #[test]
 fn layer2_chrome_archive_and_appimage_update_flow_work_through_live_view() {
-    use folio_integrations::updater::{ReleaseUpdateInfo, SemVer, UpdaterConfig};
+    use folio_integrations::updater::{
+        ReleaseUpdateInfo, SemVer, SignaturePolicy, UpdaterConfig, UpdaterOriginPolicy,
+    };
 
     let tmp = TempDir::new().expect("tempdir");
     let (paths, _, _) = setup_fixtures(tmp.path(), false);
@@ -4125,6 +4127,8 @@ fn layer2_chrome_archive_and_appimage_update_flow_work_through_live_view() {
         },
         target_arch: "x86_64".into(),
         appimage_path: fake_appimage.clone(),
+        origin_policy: UpdaterOriginPolicy::LoopbackMock { port: 9 },
+        signature_policy: SignaturePolicy::UnconfiguredFailClosed,
     }));
     verify_settings_integrations_and_updates_tabs(&mut app);
 
@@ -4143,6 +4147,7 @@ fn layer2_chrome_archive_and_appimage_update_flow_work_through_live_view() {
         asset_url: "http://127.0.0.1:9/Folio-v0.5.0-x86_64.AppImage".into(),
         asset_size: Some(64_000_000),
         checksums_url: Some("http://127.0.0.1:9/SHA256SUMS.txt".into()),
+        signature_url: Some("http://127.0.0.1:9/SHA256SUMS.txt.sig".into()),
     };
     app.inject_available_update_for_tests(release.clone());
     assert!(app.should_show_status_update_indicator());

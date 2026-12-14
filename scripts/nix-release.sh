@@ -282,19 +282,27 @@ publish_artifacts_to_release() {
   done
   sort -k2 "$merged" -o "$merged"
 
+  local upload_files=("${staged_files[@]}" "$merged")
+  if [ -n "${FOLIO_RELEASE_SIGNING_KEY:-}" ]; then
+    [ -f "$FOLIO_RELEASE_SIGNING_KEY" ] || die "FOLIO_RELEASE_SIGNING_KEY not found: ${FOLIO_RELEASE_SIGNING_KEY}"
+    openssl pkeyutl -sign -inkey "$FOLIO_RELEASE_SIGNING_KEY" -rawin -in "$merged" -out "${merged}.sig"
+    chmod 0644 "${merged}.sig"
+    upload_files+=("${merged}.sig")
+  fi
+
   say "staged release artifacts and SHA256SUMS.txt:"
-  ls -lh "${staged_files[@]}" "$merged" >&2
+  ls -lh "${upload_files[@]}" >&2
   cat "$merged" >&2
 
   if [ "$release_exists" -eq 1 ]; then
     say "updating existing GitHub Release ${tag}"
-    gh release upload "$tag" "${staged_files[@]}" "$merged" --clobber
+    gh release upload "$tag" "${upload_files[@]}" --clobber
     if [ -n "$notes_file" ]; then
       gh release edit "$tag" --notes-file "$notes_file"
     fi
   else
     say "creating GitHub Release ${tag}"
-    local create_args=("$tag" "${staged_files[@]}" "$merged" --title "$tag")
+    local create_args=("$tag" "${upload_files[@]}" --title "$tag")
     if [[ "$tag" == *-* ]]; then
       create_args+=(--prerelease)
     fi

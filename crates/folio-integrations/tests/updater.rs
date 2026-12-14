@@ -1,14 +1,17 @@
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use folio_core::sha256_hex;
 use folio_integrations::updater::{
-    GitHubRelease, GitHubReleaseAsset, SemVer, UpdateCheckOutcome, UpdaterConfig,
-    check_for_appimage_update, download_verify_and_install_appimage, expected_appimage_asset_name,
-    is_appimage_dir_writable, parse_semver, parse_sha256sums, select_release_update,
+    GitHubRelease, GitHubReleaseAsset, SemVer, SignaturePolicy, UpdateCheckOutcome, UpdaterConfig,
+    UpdaterOriginPolicy, build_updater_http_client, check_for_appimage_update,
+    download_verify_and_install_appimage, expected_appimage_asset_name, is_appimage_dir_writable,
+    parse_semver, parse_sha256sums, select_release_update_with_policy,
 };
 use proptest::prelude::*;
 use std::collections::HashMap;
 use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -21,7 +24,7 @@ struct MockRoute {
 
 async fn spawn_mock_release_server(
     routes: HashMap<String, MockRoute>,
-) -> (String, tokio::task::JoinHandle<()>) {
+) -> (u16, String, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind mock update server");
@@ -85,7 +88,45 @@ async fn spawn_mock_release_server(
         }
     });
 
-    (format!("http://{addr}"), handle)
+    (addr.port(), format!("http://{addr}"), handle)
+}
+
+fn test_ed25519_keypair() -> (Ed25519KeyPair, [u8; 32]) {
+    let key = Ed25519KeyPair::generate().expect("generate test ed25519 keypair");
+    let pubkey: [u8; 32] = key
+        .public_key()
+        .as_ref()
+        .try_into()
+        .expect("32-byte ed25519 public key");
+    (key, pubkey)
+}
+
+async fn serve_etag_release_connection(mut stream: tokio::net::TcpStream, body_bytes: Vec<u8>) {
+    let mut buf = vec![0u8; 8192];
+    let n = stream.read(&mut buf).await.unwrap_or(0);
+    if n == 0 {
+        return;
+    }
+    let req = String::from_utf8_lossy(&buf[..n]);
+    let req_etag = req.lines().find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.eq_ignore_ascii_case("if-none-match")
+            .then(|| v.trim().to_owned())
+    });
+    if req_etag.as_deref() == Some("\"etag-v050\"") {
+        let _ = stream
+            .write_all(
+                b"HTTP/1.1 304 Not Modified\r\nETag: \"etag-v050\"\r\nContent-Length: 0\r\n\r\n",
+            )
+            .await;
+        return;
+    }
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nETag: \"etag-v050\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body_bytes.len()
+    );
+    let _ = stream.write_all(head.as_bytes()).await;
+    let _ = stream.write_all(&body_bytes).await;
 }
 
 #[tokio::test]
@@ -93,6 +134,13 @@ async fn check_for_update_detects_newer_release_honors_etag_304_and_skips_draft_
     let tmp = tempdir().expect("tempdir");
     let appimage_path = tmp.path().join("Folio-v0.4.0-x86_64.AppImage");
     fs::write(&appimage_path, b"\x7fELF-old").expect("write old appimage");
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock update server");
+    let addr = listener.local_addr().expect("local addr");
+    let port = addr.port();
+    let base = format!("http://{addr}");
 
     let release_json = serde_json::json!({
         "tag_name": "v0.5.0",
@@ -103,35 +151,39 @@ async fn check_for_update_detects_newer_release_honors_etag_304_and_skips_draft_
         "assets": [
             {
                 "name": "Folio-v0.5.0-x86_64.AppImage",
-                "browser_download_url": "http://127.0.0.1:9/Folio-v0.5.0-x86_64.AppImage",
+                "browser_download_url": format!("{base}/Folio-v0.5.0-x86_64.AppImage"),
                 "size": 123456
             },
             {
                 "name": "SHA256SUMS.txt",
-                "browser_download_url": "http://127.0.0.1:9/SHA256SUMS.txt",
+                "browser_download_url": format!("{base}/SHA256SUMS.txt"),
                 "size": 128
+            },
+            {
+                "name": "SHA256SUMS.txt.sig",
+                "browser_download_url": format!("{base}/SHA256SUMS.txt.sig"),
+                "size": 64
             }
         ]
     });
 
-    let mut routes = HashMap::new();
-    routes.insert(
-        "/releases/latest".into(),
-        MockRoute {
-            status: 200,
-            etag: Some("\"etag-v050\"".into()),
-            body: serde_json::to_vec(&release_json).expect("json"),
-        },
-    );
-    let (base, server) = spawn_mock_release_server(routes).await;
+    let body_bytes = serde_json::to_vec(&release_json).expect("json");
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(serve_etag_release_connection(stream, body_bytes.clone()));
+        }
+    });
 
+    let policy = UpdaterOriginPolicy::LoopbackMock { port };
     let cfg = UpdaterConfig {
         releases_api_url: format!("{base}/releases/latest"),
         current_version: parse_semver("0.4.0").expect("0.4.0"),
         target_arch: "x86_64".into(),
         appimage_path,
+        origin_policy: policy.clone(),
+        signature_policy: SignaturePolicy::UnconfiguredFailClosed,
     };
-    let client = reqwest::Client::new();
+    let client = build_updater_http_client(Duration::from_secs(5), policy.clone());
 
     // First check returns UpdateAvailable with ETag.
     let first = check_for_appimage_update(&client, &cfg, None)
@@ -143,6 +195,7 @@ async fn check_for_update_detects_newer_release_honors_etag_304_and_skips_draft_
     };
     assert_eq!(info.tag_name, "v0.5.0");
     assert_eq!(info.asset_name, "Folio-v0.5.0-x86_64.AppImage");
+    assert!(info.signature_url.is_some());
     assert_eq!(etag.as_deref(), Some("\"etag-v050\""));
 
     // Repeating with the same ETag receives 304 Not Modified -> UpToDate with same ETag.
@@ -156,19 +209,21 @@ async fn check_for_update_detects_newer_release_honors_etag_304_and_skips_draft_
         }
     );
 
-    // Draft, prerelease, or older versions are skipped by select_release_update.
+    // Draft, prerelease, or older versions are skipped by select_release_update_with_policy.
     let mut draft_rel: GitHubRelease =
         serde_json::from_value(release_json.clone()).expect("parse release");
     draft_rel.draft = true;
     assert_eq!(
-        select_release_update(&draft_rel, &cfg.current_version, "x86_64").expect("draft"),
+        select_release_update_with_policy(&draft_rel, &cfg.current_version, "x86_64", &policy)
+            .expect("draft"),
         None
     );
 
     let older = parse_semver("0.5.0").expect("0.5.0");
     let live_rel: GitHubRelease = serde_json::from_value(release_json).expect("parse release");
     assert_eq!(
-        select_release_update(&live_rel, &older, "x86_64").expect("equal version"),
+        select_release_update_with_policy(&live_rel, &older, "x86_64", &policy)
+            .expect("equal version"),
         None
     );
 
@@ -180,13 +235,21 @@ async fn download_verify_and_install_atomically_replaces_appimage_with_0755_and_
     let tmp = tempdir().expect("tempdir");
     let appimage_path = tmp.path().join("Folio.AppImage");
     fs::write(&appimage_path, b"\x7fELF-old-version-0.4.0").expect("write old appimage");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&appimage_path, fs::Permissions::from_mode(0o755))
+            .expect("chmod initial 0755");
+    }
     assert!(is_appimage_dir_writable(&appimage_path));
 
+    let (signing_key, pubkey) = test_ed25519_keypair();
     let mut new_bytes = b"\x7fELF\x02\x01\x01\x00".to_vec();
     new_bytes.extend_from_slice(&vec![0x5a; 32 * 1024]);
     let digest = sha256_hex(&new_bytes);
     let asset_name = expected_appimage_asset_name("v0.5.0", "x86_64");
     let sums_body = format!("{digest}  {asset_name}\n").into_bytes();
+    let sig_body = signing_key.sign(&sums_body).as_ref().to_vec();
 
     let mut routes = HashMap::new();
     routes.insert(
@@ -205,7 +268,16 @@ async fn download_verify_and_install_atomically_replaces_appimage_with_0755_and_
             body: sums_body,
         },
     );
-    let (base, server) = spawn_mock_release_server(routes).await;
+    routes.insert(
+        "/SHA256SUMS.txt.sig".into(),
+        MockRoute {
+            status: 200,
+            etag: None,
+            body: sig_body,
+        },
+    );
+    let (port, base, server) = spawn_mock_release_server(routes).await;
+    let policy = UpdaterOriginPolicy::LoopbackMock { port };
 
     let release = GitHubRelease {
         tag_name: "v0.5.0".into(),
@@ -224,10 +296,15 @@ async fn download_verify_and_install_atomically_replaces_appimage_with_0755_and_
                 browser_download_url: format!("{base}/SHA256SUMS.txt"),
                 size: Some(100),
             },
+            GitHubReleaseAsset {
+                name: "SHA256SUMS.txt.sig".into(),
+                browser_download_url: format!("{base}/SHA256SUMS.txt.sig"),
+                size: Some(64),
+            },
         ],
     };
     let current = parse_semver("0.4.0").expect("0.4.0");
-    let info = select_release_update(&release, &current, "x86_64")
+    let info = select_release_update_with_policy(&release, &current, "x86_64", &policy)
         .expect("select")
         .expect("available");
     let cfg = UpdaterConfig {
@@ -235,11 +312,14 @@ async fn download_verify_and_install_atomically_replaces_appimage_with_0755_and_
         current_version: current,
         target_arch: "x86_64".into(),
         appimage_path: appimage_path.clone(),
+        origin_policy: policy.clone(),
+        signature_policy: SignaturePolicy::RequireEd25519(pubkey),
     };
+    let client = build_updater_http_client(Duration::from_secs(5), policy);
 
     let mut seen_bytes = 0u64;
     let installed = download_verify_and_install_appimage(
-        &reqwest::Client::new(),
+        &client,
         &cfg,
         &info,
         Arc::new(AtomicBool::new(false)),
@@ -250,7 +330,7 @@ async fn download_verify_and_install_atomically_replaces_appimage_with_0755_and_
     .await
     .expect("download, verify, and atomically install");
 
-    assert_eq!(installed, appimage_path);
+    assert_eq!(installed, fs::canonicalize(&appimage_path).expect("canonical"));
     assert_eq!(seen_bytes, new_bytes.len() as u64);
     assert_eq!(fs::read(&appimage_path).expect("read replaced"), new_bytes);
 
@@ -286,54 +366,48 @@ async fn download_rejects_mismatched_sha256_or_non_elf_payload_and_preserves_exi
     let original = b"\x7fELF-intact-original".to_vec();
     fs::write(&appimage_path, &original).expect("write original");
 
+    let (signing_key, pubkey) = test_ed25519_keypair();
     let bad_html = b"<html>502 Bad Gateway</html>".to_vec();
     let bad_html_sha = sha256_hex(&bad_html);
     let elf_payload = b"\x7fELF-tampered-payload".to_vec();
     let wrong_sha = "0".repeat(64);
 
     let asset_name = expected_appimage_asset_name("v0.5.0", "x86_64");
+    let wrong_sums = format!("{wrong_sha}  {asset_name}\n").into_bytes();
+    let wrong_sums_sig = signing_key.sign(&wrong_sums).as_ref().to_vec();
+    let non_elf_sums = format!("{bad_html_sha}  {asset_name}\n").into_bytes();
+    let non_elf_sums_sig = signing_key.sign(&non_elf_sums).as_ref().to_vec();
+
     let mut routes = HashMap::new();
-    routes.insert(
-        "/bad-sha.AppImage".into(),
-        MockRoute {
-            status: 200,
-            etag: None,
-            body: elf_payload,
-        },
-    );
-    routes.insert(
-        "/wrong-sums.txt".into(),
-        MockRoute {
-            status: 200,
-            etag: None,
-            body: format!("{wrong_sha}  {asset_name}\n").into_bytes(),
-        },
-    );
-    routes.insert(
-        "/non-elf.AppImage".into(),
-        MockRoute {
-            status: 200,
-            etag: None,
-            body: bad_html,
-        },
-    );
-    routes.insert(
-        "/non-elf-sums.txt".into(),
-        MockRoute {
-            status: 200,
-            etag: None,
-            body: format!("{bad_html_sha}  {asset_name}\n").into_bytes(),
-        },
-    );
-    let (base, server) = spawn_mock_release_server(routes).await;
+    for (path, body) in [
+        ("/bad-sha.AppImage", elf_payload),
+        ("/wrong-sums.txt", wrong_sums),
+        ("/wrong-sums.txt.sig", wrong_sums_sig),
+        ("/non-elf.AppImage", bad_html),
+        ("/non-elf-sums.txt", non_elf_sums),
+        ("/non-elf-sums.txt.sig", non_elf_sums_sig),
+    ] {
+        routes.insert(
+            path.into(),
+            MockRoute {
+                status: 200,
+                etag: None,
+                body,
+            },
+        );
+    }
+    let (port, base, server) = spawn_mock_release_server(routes).await;
+    let policy = UpdaterOriginPolicy::LoopbackMock { port };
 
     let cfg = UpdaterConfig {
         releases_api_url: format!("{base}/releases/latest"),
         current_version: parse_semver("0.4.0").expect("0.4.0"),
         target_arch: "x86_64".into(),
         appimage_path: appimage_path.clone(),
+        origin_policy: policy.clone(),
+        signature_policy: SignaturePolicy::RequireEd25519(pubkey),
     };
-    let client = reqwest::Client::new();
+    let client = build_updater_http_client(Duration::from_secs(5), policy);
 
     // Case 1: SHA-256 mismatch
     let bad_sha_info = folio_integrations::updater::ReleaseUpdateInfo {
@@ -345,6 +419,7 @@ async fn download_rejects_mismatched_sha256_or_non_elf_payload_and_preserves_exi
         asset_url: format!("{base}/bad-sha.AppImage"),
         asset_size: None,
         checksums_url: Some(format!("{base}/wrong-sums.txt")),
+        signature_url: Some(format!("{base}/wrong-sums.txt.sig")),
     };
     let err1 = download_verify_and_install_appimage(
         &client,
@@ -362,6 +437,7 @@ async fn download_rejects_mismatched_sha256_or_non_elf_payload_and_preserves_exi
     let non_elf_info = folio_integrations::updater::ReleaseUpdateInfo {
         asset_url: format!("{base}/non-elf.AppImage"),
         checksums_url: Some(format!("{base}/non-elf-sums.txt")),
+        signature_url: Some(format!("{base}/non-elf-sums.txt.sig")),
         ..bad_sha_info.clone()
     };
     let err2 = download_verify_and_install_appimage(
