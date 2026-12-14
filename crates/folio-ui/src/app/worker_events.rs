@@ -71,6 +71,7 @@ pub enum WorkerEvent {
         ok: bool,
         completed_at_ms: u64,
     },
+    SystemFontsReady,
 }
 
 /// Cloneable, `Hash`-stable handle to one `FolioApp`'s `WorkerEvent` receiver.
@@ -172,6 +173,7 @@ struct CoalesceSlots {
     favicon_idx: HashMap<String, usize>,
     cite_index_replace_idx: Option<usize>,
     cite_index_usages_idx: Option<usize>,
+    system_fonts_idx: Option<usize>,
 }
 
 impl CoalesceSlots {
@@ -218,6 +220,12 @@ impl CoalesceSlots {
                 if self.writeback_idx.is_none() {
                     self.writeback_idx = Some(self.out.len());
                     self.out.push(Some(WorkerEvent::WritebackReady));
+                }
+            }
+            WorkerEvent::SystemFontsReady => {
+                if self.system_fonts_idx.is_none() {
+                    self.system_fonts_idx = Some(self.out.len());
+                    self.out.push(Some(WorkerEvent::SystemFontsReady));
                 }
             }
             WorkerEvent::CitationsUpdated {

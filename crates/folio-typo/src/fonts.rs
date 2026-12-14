@@ -4,7 +4,9 @@
 use fontique::{Blob, Collection, CollectionOptions, FontInfoOverride, FontStyle, SourceCache};
 use parley::FontContext;
 use std::collections::HashMap;
+use std::fmt;
 use std::fs;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -49,12 +51,102 @@ impl ArticleFont {
     }
 }
 
+/// Immutable font file bytes backed by a zero-copy OS memory mapping (`Mmap`) when available,
+/// falling back to heap-owned bytes (`Owned`) if memory mapping fails.
+#[derive(Clone)]
+pub enum FontBytes {
+    Mmap(Arc<memmap2::Mmap>),
+    Owned(Arc<Vec<u8>>),
+}
+
+impl FontBytes {
+    /// Opens `path` as a read-only memory map when non-empty, falling back to `fs::read`.
+    pub fn from_path(path: &Path) -> std::io::Result<Self> {
+        let file = fs::File::open(path)?;
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        if len > 0
+            && let Ok(mapped) = unsafe { memmap2::Mmap::map(&file) }
+        {
+            return Ok(Self::Mmap(Arc::new(mapped)));
+        }
+        fs::read(path).map(|bytes| Self::Owned(Arc::new(bytes)))
+    }
+
+    /// Returns `true` when backed by a zero-copy OS memory mapping rather than heap memory.
+    #[must_use]
+    pub fn is_mmap(&self) -> bool {
+        matches!(self, Self::Mmap(_))
+    }
+
+    /// Returns `true` when both handles share the exact same underlying allocation or mapping.
+    #[must_use]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Mmap(a), Self::Mmap(b)) => Arc::ptr_eq(a, b),
+            (Self::Owned(a), Self::Owned(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    /// Wraps these font bytes in a zero-copy `fontique::Blob<u8>`.
+    #[must_use]
+    pub fn to_blob(&self) -> Blob<u8> {
+        let arc: Arc<dyn AsRef<[u8]> + Send + Sync> = match self {
+            Self::Mmap(m) => {
+                let cloned: Arc<memmap2::Mmap> = Arc::clone(m);
+                cloned
+            }
+            Self::Owned(v) => {
+                let cloned: Arc<Vec<u8>> = Arc::clone(v);
+                cloned
+            }
+        };
+        Blob::new(arc)
+    }
+
+    /// Materializes an owned `Arc<Vec<u8>>` for APIs that require owned byte vectors (small UI,
+    /// math, and PDF-embedded faces only).
+    #[must_use]
+    pub fn to_vec_arc(&self) -> Arc<Vec<u8>> {
+        match self {
+            Self::Owned(v) => Arc::clone(v),
+            Self::Mmap(m) => Arc::new(m.as_ref().to_vec()),
+        }
+    }
+}
+
+impl Deref for FontBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Mmap(m) => m.as_ref(),
+            Self::Owned(v) => v.as_slice(),
+        }
+    }
+}
+
+impl AsRef<[u8]> for FontBytes {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
+impl fmt::Debug for FontBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Mmap(m) => write!(f, "FontBytes::Mmap({} bytes)", m.len()),
+            Self::Owned(v) => write!(f, "FontBytes::Owned({} bytes)", v.len()),
+        }
+    }
+}
+
 /// Raw bytes and family name for one registered font file.
 #[derive(Debug, Clone)]
 pub struct LoadedFontFace {
     pub family_name: String,
     pub path: PathBuf,
-    pub data: Arc<Vec<u8>>,
+    pub data: FontBytes,
 }
 
 /// Raw TrueType font bytes for the four static Courier Prime faces used when
@@ -110,7 +202,59 @@ impl FontLibrary {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            Self::load_bundled_only(font_dir).0
+            Self::load_bundled_only(font_dir, false).0
+        }
+    }
+
+    /// Loads bundled fonts for interactive desktop startup without blocking window creation on a
+    /// cold Linux system-font scan.
+    ///
+    /// Returns `(library, needs_background_system_font_scan)`. When the second value is `true`,
+    /// the caller should invoke [`Self::finish_background_linux_system_fonts`] on a worker thread
+    /// using a clone of `library` (both share one thread-safe `fontique::Collection`).
+    pub fn load_default_for_app() -> (Self, bool) {
+        #[cfg(target_os = "linux")]
+        {
+            let dir = resolve_default_font_dir();
+            let env = crate::linux_fonts::FontDiscoveryEnv::from_process();
+            let (mut lib, excluded) = Self::load_bundled_only(dir.as_deref(), true);
+            let cache_path = crate::linux_fonts::default_linux_font_cache_path();
+            if crate::linux_fonts::try_apply_cached_linux_system_fonts(
+                &mut lib.font_cx.collection,
+                &env,
+                &excluded,
+                cache_path.as_deref(),
+            ) {
+                (lib, false)
+            } else {
+                crate::linux_fonts::seed_bundled_generic_fallbacks(&mut lib.font_cx.collection);
+                (lib, true)
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            (Self::load_default(), false)
+        }
+    }
+
+    /// Completes a cold Linux system-font fallback scan on a background thread and updates the
+    /// shared `fontique::Collection` plus on-disk fallback cache.
+    pub fn finish_background_linux_system_fonts(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            let env = crate::linux_fonts::FontDiscoveryEnv::from_process();
+            let cache_path = crate::linux_fonts::default_linux_font_cache_path();
+            let excluded: std::collections::HashSet<PathBuf> = self
+                .faces
+                .iter()
+                .filter_map(|f| fs::canonicalize(&f.path).ok())
+                .collect();
+            let _ = crate::linux_fonts::load_linux_system_fonts_with_cache(
+                &mut self.font_cx.collection,
+                &env,
+                &excluded,
+                cache_path.as_deref(),
+            );
         }
     }
 
@@ -121,12 +265,15 @@ impl FontLibrary {
         font_dir: Option<&Path>,
         env: &crate::linux_fonts::FontDiscoveryEnv,
     ) -> Self {
-        let (mut lib, excluded) = Self::load_bundled_only(font_dir);
+        let (mut lib, excluded) = Self::load_bundled_only(font_dir, false);
         crate::linux_fonts::load_linux_system_fonts(&mut lib.font_cx.collection, env, &excluded);
         lib
     }
 
-    fn load_bundled_only(font_dir: Option<&Path>) -> (Self, std::collections::HashSet<PathBuf>) {
+    fn load_bundled_only(
+        font_dir: Option<&Path>,
+        shared_collection: bool,
+    ) -> (Self, std::collections::HashSet<PathBuf>) {
         let mut font_files = Vec::new();
         if let Some(dir) = font_dir {
             collect_font_files(dir, &mut font_files);
@@ -141,7 +288,7 @@ impl FontLibrary {
         }
 
         let mut collection = Collection::new(CollectionOptions {
-            shared: false,
+            shared: shared_collection,
             system_fonts: cfg!(not(target_os = "linux")),
         });
 
@@ -152,14 +299,13 @@ impl FontLibrary {
         let mut math_font_data: Option<Arc<Vec<u8>>> = None;
 
         for path in font_files {
-            // Prefer static QuattroS and variable/regular fonts; skip duplicates if already loaded.
             let file_name = path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
 
-            // Skip unused font duplicates BEFORE reading bytes from disk.
+            // Skip unused font duplicates BEFORE mapping or reading bytes from disk.
             if file_name == "inter.ttc"
                 || (file_name.starts_with("stixtwotext") && file_name.ends_with(".ttf"))
                 || file_name.starts_with("iawriterquattros")
@@ -167,20 +313,17 @@ impl FontLibrary {
                 continue;
             }
 
-            // Prefer static QuattroS and variable/regular fonts; skip duplicates if already loaded.
-            let Ok(bytes) = fs::read(&path) else {
+            let Ok(data) = FontBytes::from_path(&path) else {
                 continue;
             };
-            let data = Arc::new(bytes);
 
             if file_name.contains("stixtwomath")
                 && (math_font_data.is_none() || file_name.ends_with(".otf"))
             {
-                math_font_data = Some(Arc::clone(&data));
+                math_font_data = Some(data.to_vec_arc());
             }
 
-            let arc_dyn: Arc<dyn AsRef<[u8]> + Send + Sync> = data.clone();
-            let blob = Blob::new(arc_dyn);
+            let blob = data.to_blob();
             // iAWriterQuattroV-Italic.ttf and iAWriterMonoV-Italic.ttf clear the variable master
             // italic bit in OS/2; declare FontStyle::Italic explicitly so Parley matches *italic*.
             let info_override = file_name.contains("italic").then(|| FontInfoOverride {
@@ -201,7 +344,7 @@ impl FontLibrary {
                 faces.push(LoadedFontFace {
                     family_name: name,
                     path: path.clone(),
-                    data: Arc::clone(&data),
+                    data: data.clone(),
                 });
             }
         }
@@ -274,8 +417,8 @@ impl FontLibrary {
     }
 
     fn collect_family_faces(&self, family: &str, include_italic: bool) -> Vec<Arc<Vec<u8>>> {
-        let mut upright: Vec<Arc<Vec<u8>>> = Vec::new();
-        let mut italic: Vec<Arc<Vec<u8>>> = Vec::new();
+        let mut upright: Vec<FontBytes> = Vec::new();
+        let mut italic: Vec<FontBytes> = Vec::new();
         for face in &self.faces {
             if !face.family_name.eq_ignore_ascii_case(family) {
                 continue;
@@ -284,13 +427,19 @@ impl FontLibrary {
             if is_italic && !include_italic {
                 continue;
             }
-            let bucket = if is_italic { &mut italic } else { &mut upright };
-            if !bucket.iter().any(|existing| Arc::ptr_eq(existing, &face.data)) {
-                bucket.push(Arc::clone(&face.data));
+            if upright.iter().any(|existing| existing.ptr_eq(&face.data))
+                || italic.iter().any(|existing| existing.ptr_eq(&face.data))
+            {
+                continue;
             }
+            let bucket = if is_italic { &mut italic } else { &mut upright };
+            bucket.push(face.data.clone());
         }
-        upright.extend(italic);
         upright
+            .into_iter()
+            .chain(italic)
+            .map(|bytes| bytes.to_vec_arc())
+            .collect()
     }
 
     /// Returns the loaded static Courier Prime Regular, Bold, Italic, and Bold Italic
@@ -309,7 +458,7 @@ impl FontLibrary {
                 (true, true) => &mut out.bold_italic,
             };
             if target.is_none() {
-                *target = Some(Arc::clone(&face.data));
+                *target = Some(face.data.to_vec_arc());
             }
         }
         out

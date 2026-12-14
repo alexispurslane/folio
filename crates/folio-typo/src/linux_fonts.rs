@@ -5,13 +5,21 @@
 //! through `fontique::Collection::load_fonts_from_paths`, and populates `GenericFamily` and
 //! per-script `FallbackKey` lists from Fontconfig aliases and OpenType `cmap`/color tables.
 
-use fontique::{Collection, FallbackKey, FamilyId, GenericFamily, Script, SourceCache};
+use fontique::{Collection, FamilyId, GenericFamily, Script};
+use skrifa::FontRef;
 use skrifa::raw::types::Tag;
-use skrifa::{FontRef, MetadataProvider};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+#[path = "linux_fonts_cache.rs"]
+mod cache;
+
+pub use cache::{
+    LinuxFallbackCacheOutcome, default_linux_font_cache_path, load_linux_system_fonts_with_cache,
+};
+pub(crate) use cache::{seed_bundled_generic_fallbacks, try_apply_cached_linux_system_fonts};
 
 const MAX_SCRIPT_FALLBACKS: usize = 8;
 const MAX_COMMON_TEXT_FALLBACKS: usize = 8;
@@ -247,22 +255,15 @@ fn rank_candidates_by_tier(
 }
 
 /// Discovers Linux system fonts from `env`, skips any font file whose canonical path is listed
-/// in `excluded_canonical_files`, registers remaining files lazily into `collection`, and
-/// populates `collection`'s generic families and per-script fallback chains.
+/// in `excluded_canonical_files`, scans candidate files in a single streaming pass without
+/// retaining mapped files, registers winning fallback families into `collection`, and populates
+/// `collection`'s generic families and per-script fallback chains.
 pub fn load_linux_system_fonts(
     collection: &mut Collection,
     env: &FontDiscoveryEnv,
     excluded_canonical_files: &HashSet<PathBuf>,
 ) {
-    let parsed = parse_linux_font_config(env);
-    let system_files = collect_unique_system_font_files(&parsed.font_dirs, excluded_canonical_files);
-    if !system_files.is_empty() {
-        collection.load_fonts_from_paths(&system_files);
-    }
-
-    let coverage = probe_collection_capabilities(collection, &parsed.generic_aliases);
-    register_generic_families(collection, &parsed.generic_aliases, &coverage);
-    register_script_fallbacks(collection, &coverage);
+    let _ = load_linux_system_fonts_with_cache(collection, env, excluded_canonical_files, None);
 }
 
 #[derive(Default)]
@@ -271,179 +272,6 @@ struct CollectionCoverage {
     common_text_candidates: Vec<FallbackCandidate>,
     outline_candidates: Vec<FallbackCandidate>,
     script_candidates: HashMap<Script, Vec<FallbackCandidate>>,
-}
-
-fn probe_collection_capabilities(
-    collection: &mut Collection,
-    generic_aliases: &HashMap<GenericFamily, Vec<String>>,
-) -> CollectionCoverage {
-    let emoji_ranks = build_alias_rank_map(generic_aliases, &[GenericFamily::Emoji]);
-    let text_ranks = build_alias_rank_map(
-        generic_aliases,
-        &[
-            GenericFamily::SansSerif,
-            GenericFamily::Serif,
-            GenericFamily::SystemUi,
-            GenericFamily::Monospace,
-        ],
-    );
-
-    let family_ids: Vec<FamilyId> = collection.family_ids().collect();
-    let mut probe_cache = SourceCache::default();
-    let mut coverage = CollectionCoverage::default();
-
-    for family_id in family_ids {
-        let Some(family) = collection.family(family_id) else {
-            continue;
-        };
-        let Some(face) = family
-            .fonts()
-            .get(family.default_font_index())
-            .or_else(|| family.fonts().first())
-        else {
-            continue;
-        };
-        let Some(blob) = probe_cache.get(face.source()) else {
-            continue;
-        };
-        let Ok(font_ref) = FontRef::from_index(blob.data(), face.index()) else {
-            continue;
-        };
-
-        let family_name = family.name().to_owned();
-        let lower_name = family_name.to_ascii_lowercase();
-        let has_color_emoji_table = has_color_table(&font_ref);
-        let has_outline_table = has_outline_tables(&font_ref);
-        let charmap = font_ref.charmap();
-
-        let text_candidate = FallbackCandidate {
-            family_id,
-            family_name: family_name.clone(),
-            alias_rank: text_ranks.get(&lower_name).copied(),
-            has_color_emoji_table,
-            has_outline_table,
-        };
-
-        if has_outline_table {
-            coverage.outline_candidates.push(text_candidate.clone());
-        }
-
-        if EMOJI_PROBE_CHARS
-            .iter()
-            .any(|&ch| charmap.map(ch).is_some())
-        {
-            coverage.emoji_candidates.push(FallbackCandidate {
-                family_id,
-                family_name,
-                alias_rank: emoji_ranks.get(&lower_name).copied(),
-                has_color_emoji_table,
-                has_outline_table,
-            });
-        }
-
-        if COMMON_SYMBOL_PROBE_CHARS
-            .iter()
-            .any(|&ch| charmap.map(ch).is_some())
-        {
-            coverage.common_text_candidates.push(text_candidate.clone());
-        }
-
-        for &(script, probes) in SCRIPT_PROBES {
-            if probes.iter().any(|&ch| charmap.map(ch).is_some()) {
-                coverage
-                    .script_candidates
-                    .entry(script)
-                    .or_default()
-                    .push(text_candidate.clone());
-            }
-        }
-    }
-
-    coverage
-}
-
-fn register_generic_families(
-    collection: &mut Collection,
-    generic_aliases: &HashMap<GenericFamily, Vec<String>>,
-    coverage: &CollectionCoverage,
-) {
-    let emoji_ranked = rank_emoji_families(&coverage.emoji_candidates);
-    if !emoji_ranked.is_empty() {
-        collection.append_generic_families(GenericFamily::Emoji, emoji_ranked.into_iter());
-    }
-
-    let text_generics = [
-        GenericFamily::Serif,
-        GenericFamily::SansSerif,
-        GenericFamily::Monospace,
-        GenericFamily::Cursive,
-        GenericFamily::Fantasy,
-        GenericFamily::SystemUi,
-        GenericFamily::Math,
-    ];
-    for generic in text_generics {
-        if let Some(names) = generic_aliases.get(&generic) {
-            let resolved = resolve_family_names(collection, names);
-            if !resolved.is_empty() {
-                collection.append_generic_families(generic, resolved.into_iter());
-            }
-        }
-    }
-
-    // Ensure Parley's last-resort `any_font` query has at least one generic family even on
-    // environments without Fontconfig alias files.
-    let fallback_outline = rank_script_fallbacks(&coverage.outline_candidates);
-    if let Some(&first_outline) = fallback_outline.first() {
-        for generic in [
-            GenericFamily::SansSerif,
-            GenericFamily::Serif,
-            GenericFamily::Monospace,
-        ] {
-            if collection.generic_families(generic).next().is_none() {
-                collection.append_generic_families(generic, std::iter::once(first_outline));
-            }
-        }
-    }
-}
-
-fn register_script_fallbacks(collection: &mut Collection, coverage: &CollectionCoverage) {
-    for &(script, _) in SCRIPT_PROBES {
-        let Some(candidates) = coverage.script_candidates.get(&script) else {
-            continue;
-        };
-        let ranked = rank_script_fallbacks(candidates);
-        if !ranked.is_empty() {
-            collection.append_fallbacks(
-                FallbackKey::new(script, None),
-                ranked.into_iter().take(MAX_SCRIPT_FALLBACKS),
-            );
-        }
-    }
-
-    let mut common_fallbacks = Vec::new();
-    let mut seen = HashSet::new();
-    for id in rank_script_fallbacks(&coverage.common_text_candidates)
-        .into_iter()
-        .take(MAX_COMMON_TEXT_FALLBACKS)
-    {
-        if seen.insert(id) {
-            common_fallbacks.push(id);
-        }
-    }
-    for id in rank_emoji_families(&coverage.emoji_candidates)
-        .into_iter()
-        .take(MAX_EMOJI_FALLBACKS)
-    {
-        if seen.insert(id) {
-            common_fallbacks.push(id);
-        }
-    }
-    if !common_fallbacks.is_empty() {
-        collection.append_fallbacks(
-            FallbackKey::new(Script::COMMON, None),
-            common_fallbacks.into_iter(),
-        );
-    }
 }
 
 fn expand_tilde_with_home(path: &Path, home: Option<&Path>) -> PathBuf {

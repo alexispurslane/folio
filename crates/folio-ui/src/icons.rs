@@ -1,18 +1,114 @@
 //! Consistent single-stroke Lucide 24x24 SVG icon set for Folio's custom titlebar,
 //! left Outline sidebar, right Inspector sidebar, File menu, and Settings modal.
+//!
+//! Icons are parsed and rasterized directly through `resvg` with an empty `usvg::Options`
+//! (zero system font scanning) and cached as crisp 2x RGBA `image::Handle`s, completely
+//! avoiding `iced_wgpu`'s `usvg::fontdb::Database::load_system_fonts()` startup stall.
 
-use iced::widget::svg;
+use iced::widget::image;
 use iced::{Color, Length};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+const ICON_SUPERSAMPLE: f32 = 2.0;
+const ICON_HANDLE_CACHE_LIMIT: usize = 512;
+
+type IconTreeCache = Mutex<HashMap<usize, Arc<resvg::usvg::Tree>>>;
+type IconHandleCache = Mutex<HashMap<(usize, u32, u32), image::Handle>>;
+
+fn cached_svg_tree(bytes: &'static [u8]) -> Option<Arc<resvg::usvg::Tree>> {
+    static TREES: OnceLock<IconTreeCache> = OnceLock::new();
+    let key = bytes.as_ptr() as usize;
+    let map = TREES.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = map.lock()
+        && let Some(existing) = guard.get(&key)
+    {
+        return Some(Arc::clone(existing));
+    }
+    let opts = resvg::usvg::Options::default();
+    let tree = Arc::new(resvg::usvg::Tree::from_data(bytes, &opts).ok()?);
+    if let Ok(mut guard) = map.lock() {
+        guard.insert(key, Arc::clone(&tree));
+    }
+    Some(tree)
+}
+
+/// Rasterizes a static monochrome `currentColor` SVG icon at 2x HiDPI resolution into
+/// un-premultiplied RGBA bytes tinted to `color`'s RGB channels without loading system fonts.
+#[must_use]
+pub fn rasterize_icon_rgba(bytes: &'static [u8], size: f32, color: Color) -> (u32, u32, Vec<u8>) {
+    let px = (size * ICON_SUPERSAMPLE).round().max(1.0) as u32;
+    let Some(tree) = cached_svg_tree(bytes) else {
+        return (px, px, vec![0; (px * px * 4) as usize]);
+    };
+    let Some(mut pixmap) = resvg::tiny_skia::Pixmap::new(px, px) else {
+        return (px, px, vec![0; (px * px * 4) as usize]);
+    };
+    let src = tree.size();
+    let sx = if src.width() > 0.0 {
+        px as f32 / src.width()
+    } else {
+        1.0
+    };
+    let sy = if src.height() > 0.0 {
+        px as f32 / src.height()
+    } else {
+        1.0
+    };
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(sx, sy),
+        &mut pixmap.as_mut(),
+    );
+    let r = (color.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let g = (color.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let b = (color.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let mut rgba = pixmap.take();
+    // Monochrome `currentColor` icons render black into `pixmap`, so each pixel's alpha channel
+    // holds the exact anti-aliased coverage; replace RGB with the target tint color directly.
+    for chunk in rgba.as_chunks_mut::<4>().0 {
+        if chunk[3] != 0 {
+            chunk[0] = r;
+            chunk[1] = g;
+            chunk[2] = b;
+        }
+    }
+    (px, px, rgba)
+}
+
+fn cached_icon_handle(bytes: &'static [u8], size: f32, color: Color) -> image::Handle {
+    static HANDLES: OnceLock<IconHandleCache> = OnceLock::new();
+    let px = (size * ICON_SUPERSAMPLE).round().max(1.0) as u32;
+    let r = (color.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = (color.g.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = (color.b.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let rgb_key = (r << 16) | (g << 8) | b;
+    let key = (bytes.as_ptr() as usize, px, rgb_key);
+
+    let map = HANDLES.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = map.lock()
+        && let Some(existing) = guard.get(&key)
+    {
+        return existing.clone();
+    }
+    let (w, h, rgba) = rasterize_icon_rgba(bytes, size, color);
+    let handle = image::Handle::from_rgba(w, h, rgba);
+    if let Ok(mut guard) = map.lock() {
+        if guard.len() >= ICON_HANDLE_CACHE_LIMIT {
+            guard.clear();
+        }
+        guard.insert(key, handle.clone());
+    }
+    handle
+}
 
 /// Renders a crisp single-color vector icon from embedded SVG bytes at `size` logical pixels.
-pub fn icon_svg<'a>(bytes: &'static [u8], size: f32, color: Color) -> svg::Svg<'a> {
-    svg(svg::Handle::from_memory(bytes))
+pub fn icon_svg(bytes: &'static [u8], size: f32, color: Color) -> image::Image<image::Handle> {
+    let handle = cached_icon_handle(bytes, size, color);
+    image(handle)
         .width(Length::Fixed(size))
         .height(Length::Fixed(size))
         .opacity(color.a)
-        .style(move |_, _| svg::Style {
-            color: Some(Color { a: 1.0, ..color }),
-        })
 }
 
 // =========================================================================

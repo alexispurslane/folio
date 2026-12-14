@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 arc-swap.workspace = true
 crossbeam-channel.workspace = true
+dirs.workspace = true
 etagere.workspace = true
 flate2.workspace = true
 folio-core.workspace = true
@@ -13,8 +14,10 @@ fontique.workspace = true
 harfrust.workspace = true
 hyphenation.workspace = true
 image.workspace = true
+memmap2.workspace = true
 parley.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 skrifa.workspace = true
 zeno.workspace = true
 

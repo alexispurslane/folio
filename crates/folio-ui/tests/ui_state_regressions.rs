@@ -5398,4 +5398,31 @@ fn workbench_titlebar_keeps_workbench_settings_and_new_tab_visible_with_many_tab
     }
 }
 
+#[test]
+fn lucide_icon_rasterizer_renders_tinted_alpha_pixels_without_svg_fontdb() {
+    let (w, h, rgba) = folio_ui::icons::rasterize_icon_rgba(
+        folio_ui::icons::WORKBENCH_SVG,
+        16.0,
+        iced::Color::from_rgb8(0x2B, 0x5B, 0xA8),
+    );
+    assert_eq!((w, h), (32, 32), "16 px icon must rasterize at 2x HiDPI (32x32)");
+    assert_eq!(rgba.len(), (w * h * 4) as usize);
+    let mut tinted_pixels = 0usize;
+    let mut transparent_pixels = 0usize;
+    for px in rgba.as_chunks::<4>().0 {
+        if px[3] == 0 {
+            transparent_pixels += 1;
+        } else {
+            assert_eq!(
+                (px[0], px[1], px[2]),
+                (0x2B, 0x5B, 0xA8),
+                "every visible stroke pixel must carry the exact un-premultiplied tint RGB"
+            );
+            tinted_pixels += 1;
+        }
+    }
+    assert!(tinted_pixels > 40, "expected visible Lucide strokes, got {tinted_pixels}");
+    assert!(transparent_pixels > 200, "expected transparent background pixels");
+}
+
 

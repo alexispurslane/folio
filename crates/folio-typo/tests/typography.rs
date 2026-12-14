@@ -524,3 +524,19 @@ fn ui_font_bytes_selects_upright_inter_face_and_ui_font_faces_includes_both_styl
         "ui_font_faces() should also include the italic UI face, got {styles:?}"
     );
 }
+
+#[test]
+fn bundled_fonts_load_via_mmap_without_copying_large_ttc_into_heap() {
+    let lib = FontLibrary::load_default();
+    assert!(!lib.faces.is_empty(), "expected bundled fonts to load");
+    let mmap_count = lib.faces.iter().filter(|f| f.data.is_mmap()).count();
+    assert!(
+        mmap_count >= 4,
+        "bundled fonts must load via memory mapping rather than copying 95 MB into heap Vec<u8> (got {mmap_count} mmapped faces out of {})",
+        lib.faces.len()
+    );
+    // Verify UI and PDF byte accessors still return valid parsed font data.
+    assert!(!lib.ui_font_faces().is_empty());
+    assert!(!lib.code_font_faces().is_empty());
+    assert!(!lib.courier_prime_pdf_fonts().is_empty());
+}

@@ -33,10 +33,11 @@ pub use convergence::{
     CONVERGENCE_LARGE_DOC_RADIUS, CitationLabelsProvider, ConvergenceJob, ConvergenceScope,
     HEIGHT_WRITEBACK_BATCH_SIZE, HeightConvergenceWorker, MeasuredBlockHeight,
 };
-pub use fonts::{ArticleFont, CourierPrimePdfFonts, FontLibrary, LoadedFontFace};
+pub use fonts::{ArticleFont, CourierPrimePdfFonts, FontBytes, FontLibrary, LoadedFontFace};
 #[cfg(target_os = "linux")]
 pub use linux_fonts::{
-    FallbackCandidate, FontDiscoveryEnv, ParsedLinuxFontConfig, load_linux_system_fonts,
+    FallbackCandidate, FontDiscoveryEnv, LinuxFallbackCacheOutcome, ParsedLinuxFontConfig,
+    default_linux_font_cache_path, load_linux_system_fonts, load_linux_system_fonts_with_cache,
     parse_linux_font_config, rank_emoji_families, rank_script_fallbacks,
 };
 pub use knuth_plass::{

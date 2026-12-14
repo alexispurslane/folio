@@ -1057,3 +1057,109 @@ fn given_process_env_lookup_when_building_discovery_env_then_empty_values_fall_b
             .contains(&PathBuf::from("/etc/profiles/per-user/alice/share/fonts"))
     );
 }
+
+#[test]
+fn given_linux_fallback_cache_when_reloading_unchanged_dirs_then_cache_hit_matches_fresh_scan_and_invalidates_on_change()
+{
+    use folio_typo::{
+        LinuxFallbackCacheOutcome, load_linux_system_fonts_with_cache,
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+    let font_dir = tmp.path().join("sysfonts");
+    fs::create_dir_all(&font_dir).expect("mkdir sysfonts");
+
+    let bundled = bundled_font_dir_from_env();
+    let sample_font = find_font_file(&bundled, "CourierPrime-Regular.ttf");
+    let sample_copy = font_dir.join("Sample-Regular.ttf");
+    fs::copy(&sample_font, &sample_copy).expect("copy sample font");
+
+    let fc_path = tmp.path().join("fonts.conf");
+    fs::write(
+        &fc_path,
+        format!(
+            r#"<?xml version="1.0"?>
+<fontconfig>
+  <dir>{}</dir>
+  <alias>
+    <family>monospace</family>
+    <prefer><family>Courier Prime</family></prefer>
+  </alias>
+</fontconfig>"#,
+            font_dir.display()
+        ),
+    )
+    .expect("write fonts.conf");
+
+    let cache_path = tmp.path().join("cache").join("linux-font-fallbacks-v1.json");
+    let env = FontDiscoveryEnv {
+        fontconfig_file: Some(fc_path.clone()),
+        ..Default::default()
+    };
+    let excluded = HashSet::new();
+
+    // 1. Cold start misses the cache, scans once, and writes the disk cache.
+    let mut col1 = fontique::Collection::new(fontique::CollectionOptions {
+        shared: false,
+        system_fonts: false,
+    });
+    let first = load_linux_system_fonts_with_cache(&mut col1, &env, &excluded, Some(&cache_path));
+    assert_eq!(first, LinuxFallbackCacheOutcome::CacheMissScanned);
+    assert!(cache_path.is_file(), "expected fallback cache file to be written");
+    assert!(
+        col1.generic_families(GenericFamily::Monospace).next().is_some(),
+        "monospace generic alias must resolve after cold scan"
+    );
+
+    // 2. Warm start hits the disk cache without rescanning and produces identical generic families.
+    let mut col2 = fontique::Collection::new(fontique::CollectionOptions {
+        shared: false,
+        system_fonts: false,
+    });
+    let second = load_linux_system_fonts_with_cache(&mut col2, &env, &excluded, Some(&cache_path));
+    assert_eq!(second, LinuxFallbackCacheOutcome::CacheHit);
+    let mono1_ids: Vec<FamilyId> = col1.generic_families(GenericFamily::Monospace).collect();
+    let mono1: Vec<String> = mono1_ids
+        .into_iter()
+        .filter_map(|id| col1.family_name(id).map(str::to_owned))
+        .collect();
+    let mono2_ids: Vec<FamilyId> = col2.generic_families(GenericFamily::Monospace).collect();
+    let mono2: Vec<String> = mono2_ids
+        .into_iter()
+        .filter_map(|id| col2.family_name(id).map(str::to_owned))
+        .collect();
+    assert_eq!(mono1, mono2, "warm cache hit must register identical fallback order");
+
+    // 3. Corrupting the cache file falls back cleanly to a fresh scan.
+    fs::write(&cache_path, b"{not valid json").expect("corrupt cache");
+    let mut col3 = fontique::Collection::new(fontique::CollectionOptions {
+        shared: false,
+        system_fonts: false,
+    });
+    let third = load_linux_system_fonts_with_cache(&mut col3, &env, &excluded, Some(&cache_path));
+    assert_eq!(third, LinuxFallbackCacheOutcome::CacheMissScanned);
+
+    // 4. Updating fonts.conf invalidates the cache fingerprint and triggers a fresh scan.
+    fs::write(
+        &fc_path,
+        format!(
+            r#"<?xml version="1.0"?>
+<fontconfig>
+  <!-- updated config comment to bump file size and mtime -->
+  <dir>{}</dir>
+  <alias>
+    <family>monospace</family>
+    <prefer><family>Courier Prime</family></prefer>
+  </alias>
+</fontconfig>"#,
+            font_dir.display()
+        ),
+    )
+    .expect("rewrite fonts.conf");
+    let mut col4 = fontique::Collection::new(fontique::CollectionOptions {
+        shared: false,
+        system_fonts: false,
+    });
+    let fourth = load_linux_system_fonts_with_cache(&mut col4, &env, &excluded, Some(&cache_path));
+    assert_eq!(fourth, LinuxFallbackCacheOutcome::CacheMissScanned);
+}

@@ -205,7 +205,7 @@ pub(super) const BOOKMARKS_PAGE_SIZE: usize = 25;
 
 /// Launches the Folio native desktop application.
 pub fn run() -> iced::Result {
-    let fonts = FontLibrary::load_default();
+    let (fonts, needs_bg_linux_fonts) = FontLibrary::load_default_for_app();
     let ui_font_faces = fonts.ui_font_faces();
     let code_font_faces = fonts.code_font_faces();
     let ui_family_static: &'static str = Box::leak(fonts.ui_family.clone().into_boxed_str());
@@ -217,7 +217,7 @@ pub fn run() -> iced::Result {
     }
 
     let mut app = iced::application(
-        move || FolioApp::boot(fonts.clone(), cli_paths.clone()),
+        move || FolioApp::boot(fonts.clone(), cli_paths.clone(), needs_bg_linux_fonts),
         FolioApp::update,
         FolioApp::view,
     )
@@ -233,12 +233,14 @@ pub fn run() -> iced::Result {
 
     if !ui_font_faces.is_empty() {
         for bytes in ui_font_faces {
-            app = app.font(Cow::Owned((*bytes).clone()));
+            let owned = Arc::try_unwrap(bytes).unwrap_or_else(|arc| (*arc).clone());
+            app = app.font(Cow::Owned(owned));
         }
         app = app.default_font(Font::with_name(ui_family_static));
     }
     for bytes in code_font_faces {
-        app = app.font(Cow::Owned((*bytes).clone()));
+        let owned = Arc::try_unwrap(bytes).unwrap_or_else(|arc| (*arc).clone());
+        app = app.font(Cow::Owned(owned));
     }
 
     app.run()
@@ -986,12 +988,17 @@ pub(super) struct InitialDocumentBundle {
 }
 
 impl FolioApp {
-    fn boot(fonts: FontLibrary, cli_paths: Vec<PathBuf>) -> (Self, Task<Message>) {
+    fn boot(
+        fonts: FontLibrary,
+        cli_paths: Vec<PathBuf>,
+        needs_bg_linux_fonts: bool,
+    ) -> (Self, Task<Message>) {
         let spell_dict =
             Arc::new(SpellDictionary::load_default().unwrap_or_else(SpellDictionary::empty));
         let personal_dict = PersonalDictionary::load_default();
         let citations_db_path =
             dirs::data_local_dir().map(|d| d.join("folio").join("citations.sqlite"));
+        let bg_fonts = needs_bg_linux_fonts.then(|| fonts.clone());
         let (mut app, boot_task) = Self::boot_with_config(FolioBootConfig {
             fonts,
             spell_dict,
@@ -1002,6 +1009,15 @@ impl FolioApp {
             enable_firefox_watcher: true,
             load_sync_creds: true,
         });
+        if let Some(mut bg_fonts) = bg_fonts {
+            let tx = app.worker_events_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("folio-sys-fonts".into())
+                .spawn(move || {
+                    bg_fonts.finish_background_linux_system_fonts();
+                    let _ = tx.send(WorkerEvent::SystemFontsReady);
+                });
+        }
         app.set_motion_instant_mode(false);
         let capture_task =
             if std::env::var_os("FOLIO_SCREENSHOT_OUT").is_some_and(|v| !v.is_empty()) {

@@ -484,6 +484,14 @@ where
         self.debug_assert_postconditions(&inner);
     }
 
+    /// Clears all cached `Shaped` and `Full` entries while preserving cache limits.
+    pub fn clear(&self) {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        inner.entries.clear();
+        inner.full_count = 0;
+        self.debug_assert_postconditions(&inner);
+    }
+
     /// Returns occupancy counts and limits for telemetry and tests.
     pub fn stats(&self) -> BlockCacheStats {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());

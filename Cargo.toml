@@ -55,6 +55,7 @@ hyphenation = { version = "0.8", features = ["embed_en-us"] }
 iced = { version = "0.14", features = ["wgpu", "advanced", "tokio", "lazy", "image", "svg"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "ico"] }
 levenshtein_automata = { version = "0.2.1", features = ["fst_automaton"] }
+memmap2 = "0.9"
 notify = "9"
 nucleo-matcher = "0.3"
 papaya = "0.2.5"
@@ -62,6 +63,7 @@ parley = { version = "0.14", default-features = false, features = ["std"] }
 pulldown-cmark = "0.13"
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "charset", "http2"] }
+resvg = { version = "0.45", default-features = false }
 rfd = "0.18"
 ropey = "1.6"
 rusqlite = { version = "0.43", features = ["bundled", "functions"] }

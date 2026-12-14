@@ -506,6 +506,13 @@ impl FolioApp {
                 ok,
                 completed_at_ms,
             }),
+            WorkerEvent::SystemFontsReady => {
+                self.services.block_cache.clear();
+                if let Ok(mut cpu) = self.services.cpu_doc_cache.lock() {
+                    cpu.retain_panes(|_| false);
+                }
+                Task::none()
+            }
         }
     }
 
