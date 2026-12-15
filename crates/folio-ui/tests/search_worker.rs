@@ -541,3 +541,146 @@ fn regression_shared_search_cache_snapshot_is_atomic_under_concurrent_publishes(
     }
     cache.snapshot().check_invariants();
 }
+
+#[test]
+fn regression_search_worker_repopulates_repl_cache_after_overflow_reset_on_incremental_patch() {
+    let md = (0..10)
+        .map(|i| format!("Block {i} has cat here."))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let mut doc = DocumentBuffer::from_markdown(&md);
+    let query = SearchQuery {
+        pattern: r"\bcat\b".into(),
+        replacement: "hound".into(),
+        regex_mode: true,
+        exact_case: false,
+        block_kind_mask: BlockKindMask::ALL,
+    };
+    let ignores = Arc::new(SearchIgnoreSet::default());
+    let cache = Arc::new(SharedSearchCache::with_capacities(64, 64));
+    let worker = SearchWorker::spawn(Arc::clone(&cache));
+
+    let submit = |doc: &DocumentBuffer| {
+        worker.submit_search(SearchRequest {
+            doc_id: 3,
+            doc_version: doc.version(),
+            query_epoch: 1,
+            replacement_epoch: 1,
+            snapshot: doc.snapshot(),
+            viewport_blocks: 0..10,
+            query: query.clone(),
+            ignores: Arc::clone(&ignores),
+            replace_mode: true,
+        });
+        worker.wait_idle();
+    };
+
+    submit(&doc);
+    assert!(cache.snapshot().meta.replacements_ready);
+    let unedited_gens: Vec<u64> = (1..10).map(|i| doc.block(i).generation).collect();
+
+    // Edit block 0 65 times (keeping "cat") so repl_cache overflows its 64-entry cap on the same epoch.
+    for step in 0..65 {
+        let end = doc.block_text_len(0);
+        if step % 2 == 0 {
+            doc.insert_text(DocPos::new(0, end), " x");
+        } else {
+            doc.replace_range(
+                DocPos::new(0, end - 2)..DocPos::new(0, end),
+                "",
+                DocPos::new(0, end - 2),
+            );
+        }
+        submit(&doc);
+    }
+
+    let snap = cache.snapshot();
+    assert!(snap.meta.replacements_ready);
+    for (idx, &block_gen) in unedited_gens.iter().enumerate() {
+        assert_eq!(
+            cache.cached_replacement(block_gen, 1, 1, 0).as_deref(),
+            Some("hound"),
+            "unedited block {} lost its cached replacement after repl_cache overflow reset",
+            idx + 1
+        );
+    }
+}
+
+#[test]
+fn regression_search_worker_does_not_drop_scan_queued_ahead_of_cancelled_replace_all() {
+    let doc = build_large_doc(4_000);
+    let query = SearchQuery {
+        pattern: r"\bcat\b".into(),
+        replacement: "hound".into(),
+        regex_mode: true,
+        exact_case: false,
+        block_kind_mask: BlockKindMask::ALL,
+    };
+    let ignores = Arc::new(SearchIgnoreSet::default());
+    let expected = find_document_matches(&doc, &query, &ignores).expect("oracle");
+    let cache = Arc::new(SharedSearchCache::new());
+    let worker = SearchWorker::spawn(Arc::clone(&cache));
+
+    // Repeat several rounds where an async Scan is immediately followed by a ReplaceAll that is
+    // cancelled while the worker is busy on a prior Scan, exercising coalesce_queued cross-variant.
+    for round in 0..12u64 {
+        let epoch = round * 2 + 1;
+        // Keep the worker thread briefly busy on epoch so the next Scan + ReplaceAll queue together.
+        worker.submit_search_with_threshold(
+            SearchRequest {
+                doc_id: 1,
+                doc_version: doc.version(),
+                query_epoch: epoch,
+                replacement_epoch: 1,
+                snapshot: doc.snapshot(),
+                viewport_blocks: 0..10,
+                query: query.clone(),
+                ignores: Arc::clone(&ignores),
+                replace_mode: false,
+            },
+            0,
+        );
+        worker.submit_search_with_threshold(
+            SearchRequest {
+                doc_id: 1,
+                doc_version: doc.version(),
+                query_epoch: epoch + 1,
+                replacement_epoch: 1,
+                snapshot: doc.snapshot(),
+                viewport_blocks: 0..10,
+                query: query.clone(),
+                ignores: Arc::clone(&ignores),
+                replace_mode: false,
+            },
+            0,
+        );
+        let _ = worker.submit_replace_all(ReplaceAllRequest {
+            doc_id: 1,
+            doc_version: doc.version(),
+            query_epoch: epoch + 1,
+            replacement_epoch: 1,
+            snapshot: doc.snapshot(),
+            query: query.clone(),
+            ignores: Arc::clone(&ignores),
+        });
+        worker.cancel_replace_all();
+        worker.wait_idle();
+
+        let snap = cache.snapshot();
+        assert!(
+            !snap.meta.scanning,
+            "round {round}: queued Scan behind cancelled ReplaceAll must not leave scanning stuck true"
+        );
+        assert_eq!(snap.meta.query_epoch, epoch + 1);
+        assert_eq!(snap.matches.len(), expected.len());
+        assert!(
+            cache.take_ready_replace_all().is_none(),
+            "round {round}: cancelled ReplaceAll must not publish a ready batch"
+        );
+        assert_eq!(
+            cache.replace_all_progress(),
+            (0, 0),
+            "round {round}: cancelled ReplaceAll must leave progress reset at (0, 0)"
+        );
+    }
+}

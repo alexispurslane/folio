@@ -548,3 +548,71 @@ fn regression_set_cited_authors_for_doc_ignores_inactive_doc_and_preserves_dict_
     wait_idle(&worker);
     assert!(cache.doc_issues().is_empty());
 }
+
+#[test]
+fn regression_spell_worker_repopulates_all_blocks_after_span_cache_overflow_reset() {
+    let dict = Arc::new(SpellDictionary::from_entries([
+        ("hello", 100),
+        ("world", 100),
+    ]));
+    // Small floor capacity (64) lets 65 edits trigger the exact same overflow reset as 65,537
+    // keystrokes in production.
+    let cache = Arc::new(SharedSpellCache::with_capacity(64));
+    let worker = Arc::new(SpellWorker::spawn(dict, Arc::clone(&cache)));
+    let hub = DocumentIndexHub::new();
+    hub.register(Arc::clone(&worker) as Arc<dyn DocIndexSubscriber>);
+
+    let md = (0..10)
+        .map(|i| {
+            let suffix = (b'a' + i as u8) as char;
+            format!("hello zzzerr{suffix} world")
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let shared = SharedDocument::new(21, DocumentBuffer::from_markdown(&md), Arc::clone(&hub));
+    hub.activate_document(21, shared.snapshot(), 0..2);
+    wait_idle(&worker);
+
+    let epoch = worker.dict_epoch();
+    let unedited_gens: Vec<u64> = shared.read(|d| (1..10).map(|i| d.block(i).generation).collect());
+    for (idx, &block_gen) in unedited_gens.iter().enumerate() {
+        let spans = cache.block_spans(block_gen, epoch).unwrap_or_else(|| {
+            panic!("block {} must be cached after initial sweep", idx + 1)
+        });
+        assert_eq!(spans.len(), 1);
+    }
+    let sweeps_before = cache.full_sweep_count();
+
+    // Edit block 0 repeatedly so dead generations exceed the 64-entry cap on the same dict_epoch.
+    for step in 0..65 {
+        shared.edit(EditOrigin::User, |doc| {
+            let end = doc.block_text_len(0);
+            if step % 2 == 0 {
+                doc.insert_text(DocPos::new(0, end), " hello");
+            } else {
+                doc.replace_range(
+                    DocPos::new(0, end - 6)..DocPos::new(0, end),
+                    "",
+                    DocPos::new(0, end - 6),
+                );
+            }
+        });
+        wait_idle(&worker);
+    }
+
+    assert!(
+        cache.full_sweep_count() > sweeps_before,
+        "span cache overflow reset must fall back to a full sweep instead of incremental patch"
+    );
+    for (idx, &block_gen) in unedited_gens.iter().enumerate() {
+        let suffix = (b'a' + (idx + 1) as u8) as char;
+        let spans = cache.block_spans(block_gen, epoch).unwrap_or_else(|| {
+            panic!(
+                "unedited block {} lost its cached spell spans after overflow reset",
+                idx + 1
+            )
+        });
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].word, format!("zzzerr{suffix}"));
+    }
+}

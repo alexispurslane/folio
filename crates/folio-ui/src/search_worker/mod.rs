@@ -53,6 +53,15 @@ struct IncrementalPatchCtx {
     delta: ComposedBlockDelta,
 }
 
+struct IncrementalReplCheck<'a> {
+    seq: u64,
+    prev_meta: SearchSnapshotMeta,
+    delta: ComposedBlockDelta,
+    has_dirty_matches: bool,
+    matches: &'a [SearchMatchSpan],
+    runs: &'a [BlockMatchRun],
+}
+
 enum WorkerCommand {
     Scan(Box<ScanJob>),
     WarmReplacements(Box<WarmReplacementsJob>),
@@ -254,10 +263,16 @@ impl SearchWorker {
             return;
         }
 
+        let cancel = EvalCancelToken::when_neq(Arc::clone(&self.cache.latest_search_seq), seq);
         let total_blocks = req.snapshot.block_count();
-        self.cache
+        if self
+            .cache
             .span_cache
-            .prepare_epoch(req.query_epoch, total_blocks);
+            .prepare_epoch_if_active(req.query_epoch, total_blocks, &cancel)
+            .is_none()
+        {
+            return;
+        }
 
         // Block-local incremental fast path: splice only the dirty blocks without rescanning all B.
         if same_query_doc
@@ -350,34 +365,20 @@ impl SearchWorker {
             None => (Arc::clone(&prev_snap.matches), Arc::clone(&prev_snap.block_runs)),
         };
 
-        let same_repl_ready =
-            prev_meta.replacement_epoch == req.replacement_epoch && prev_meta.replacements_ready;
-        let mut replacements_ready = false;
-        let mut need_bg_repls = false;
-        if req.replace_mode {
-            if same_repl_ready || active_runs.is_empty() {
-                if !dirty_matched.is_empty() {
-                    let epoch = (req.query_epoch, req.replacement_epoch);
-                    self.cache
-                        .repl_cache
-                        .prepare_epoch(epoch, active_runs.len());
-                    let dirty_runs =
-                        dirty_runs_in_slice(&active_runs, delta.start_block..delta.new_end());
-                    let ctx = ReplInlineCtx {
-                        cache: &self.cache.repl_cache,
-                        snapshot: &req.snapshot,
-                        pattern: &pattern,
-                        template: &req.query.replacement,
-                        epoch,
-                        matches: &active_matches,
-                    };
-                    warm_replacements_slice(&ctx, dirty_runs, &EvalCancelToken::never());
-                }
-                replacements_ready = true;
-            } else {
-                need_bg_repls = true;
-            }
-        }
+        let Some((replacements_ready, need_bg_repls)) = self.prepare_incremental_replacements(
+            &req,
+            &pattern,
+            IncrementalReplCheck {
+                seq,
+                prev_meta,
+                delta,
+                has_dirty_matches: !dirty_matched.is_empty(),
+                matches: &active_matches,
+                runs: &active_runs,
+            },
+        ) else {
+            return;
+        };
 
         let next_meta = SearchSnapshotMeta {
             doc_id: req.doc_id,
@@ -420,6 +421,49 @@ impl SearchWorker {
                 })),
             );
         }
+    }
+
+    fn prepare_incremental_replacements(
+        &self,
+        req: &SearchRequest,
+        pattern: &CompiledSearchPattern,
+        check: IncrementalReplCheck<'_>,
+    ) -> Option<(bool, bool)> {
+        if !req.replace_mode {
+            return Some((false, false));
+        }
+        if check.runs.is_empty() {
+            return Some((true, false));
+        }
+        let same_repl_ready = check.prev_meta.replacement_epoch == req.replacement_epoch
+            && check.prev_meta.replacements_ready;
+        if !same_repl_ready {
+            return Some((false, true));
+        }
+        let cancel =
+            EvalCancelToken::when_neq(Arc::clone(&self.cache.latest_search_seq), check.seq);
+        let epoch = (req.query_epoch, req.replacement_epoch);
+        let repl_reset =
+            self.cache
+                .repl_cache
+                .prepare_epoch_if_active(epoch, check.runs.len(), &cancel)?;
+        if repl_reset {
+            return Some((false, true));
+        }
+        if check.has_dirty_matches {
+            let dirty_runs =
+                dirty_runs_in_slice(check.runs, check.delta.start_block..check.delta.new_end());
+            let ctx = ReplInlineCtx {
+                cache: &self.cache.repl_cache,
+                snapshot: &req.snapshot,
+                pattern,
+                template: &req.query.replacement,
+                epoch,
+                matches: check.matches,
+            };
+            warm_replacements_slice(&ctx, dirty_runs, &EvalCancelToken::never());
+        }
+        Some((true, false))
     }
 
     fn compile_or_publish_empty(
@@ -522,12 +566,20 @@ impl SearchWorker {
         req: &SearchRequest,
         pattern: &CompiledSearchPattern,
     ) {
+        let cancel = EvalCancelToken::when_neq(Arc::clone(&self.cache.latest_search_seq), seq);
         let range = 0..req.snapshot.block_count();
         let (spans, runs) = self.scan_inline_and_cache(req, pattern, range);
         let mut replacements_ready = false;
         if req.replace_mode {
             let epoch = (req.query_epoch, req.replacement_epoch);
-            self.cache.repl_cache.prepare_epoch(epoch, runs.len());
+            if self
+                .cache
+                .repl_cache
+                .prepare_epoch_if_active(epoch, runs.len(), &cancel)
+                .is_none()
+            {
+                return;
+            }
             let ctx = ReplInlineCtx {
                 cache: &self.cache.repl_cache,
                 snapshot: &req.snapshot,
@@ -592,9 +644,7 @@ impl SearchWorker {
     /// Submits an async parallel `Replace All` job and returns its monotonic `job_id`.
     pub fn submit_replace_all(&self, req: ReplaceAllRequest) -> Option<u64> {
         let pattern = Arc::new(CompiledSearchPattern::compile(&req.query).ok()??);
-        let cancel_token = self.cache.replace_cancel_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        self.cache.ready_replace_all.store(Arc::new(None));
-        self.cache.set_replace_all_progress(0, 0);
+        let cancel_token = self.cache.begin_replace_all();
         let job_id = self.next_replace_job_id.fetch_add(1, Ordering::AcqRel) + 1;
         self.enqueue_replace_command(
             job_id,
@@ -610,9 +660,7 @@ impl SearchWorker {
 
     /// Immediately cancels any in-flight `Replace All` computation and drops unapplied batches.
     pub fn cancel_replace_all(&self) {
-        self.cache.replace_cancel_seq.fetch_add(1, Ordering::AcqRel);
-        self.cache.ready_replace_all.store(Arc::new(None));
-        self.cache.set_replace_all_progress(0, 0);
+        self.cache.cancel_replace_all();
     }
 
     /// Returns `true` while any background scan or `Replace All` job is still in flight.
@@ -674,6 +722,20 @@ impl DocIndexSubscriber for SearchWorker {
     }
 }
 
+enum ScanOrWarm {
+    Scan(Box<ScanJob>),
+    WarmReplacements(Box<WarmReplacementsJob>),
+}
+
+impl ScanOrWarm {
+    fn seq(&self) -> u64 {
+        match self {
+            Self::Scan(job) => job.seq,
+            Self::WarmReplacements(job) => job.seq,
+        }
+    }
+}
+
 struct SearchWorkerLoop {
     cmd_rx: Receiver<WorkerCommand>,
     cache: Arc<SharedSearchCache>,
@@ -684,72 +746,73 @@ struct SearchWorkerLoop {
 
 impl SearchWorkerLoop {
     fn run(self) {
-        while let Ok(first) = self.cmd_rx.recv() {
-            let next = self.coalesce_queued(first);
-            match next {
-                WorkerCommand::Scan(job) => self.run_scan_job(*job),
-                WorkerCommand::WarmReplacements(job) => self.run_warm_replacements(*job),
-                WorkerCommand::ReplaceAll(job) => self.run_replace_all(*job),
+        let mut pending_scan: Option<ScanOrWarm> = None;
+        let mut pending_replace: Option<Box<ReplaceAllWorkerJob>> = None;
+        loop {
+            if pending_scan.is_none() && pending_replace.is_none() {
+                let Ok(first) = self.cmd_rx.recv() else {
+                    break;
+                };
+                self.absorb_command(first, &mut pending_scan, &mut pending_replace);
+            }
+            while let Ok(newer) = self.cmd_rx.try_recv() {
+                self.absorb_command(newer, &mut pending_scan, &mut pending_replace);
+            }
+            // Prefer running pending_scan first so Scan completes (`scanning = false`) before
+            // ReplaceAll executes, letting ReplaceAll reuse the published snapshot and ensuring
+            // a queued or cancelled ReplaceAll never drops a pending Scan or WarmReplacements.
+            if let Some(scan_cmd) = pending_scan.take() {
+                match scan_cmd {
+                    ScanOrWarm::Scan(job) => self.run_scan_job(*job),
+                    ScanOrWarm::WarmReplacements(job) => self.run_warm_replacements(*job),
+                }
+            } else if let Some(replace_job) = pending_replace.take() {
+                self.run_replace_all(*replace_job);
             }
         }
     }
 
-    fn coalesce_queued(&self, mut current: WorkerCommand) -> WorkerCommand {
-        while let Ok(newer) = self.cmd_rx.try_recv() {
-            match (&current, &newer) {
-                (
-                    WorkerCommand::Scan(old),
-                    WorkerCommand::Scan(next),
-                ) if next.seq <= old.seq => {
-                    self.completed_scan_seq.fetch_max(next.seq, Ordering::AcqRel);
-                    continue;
-                }
-                (
-                    WorkerCommand::WarmReplacements(old),
-                    WorkerCommand::WarmReplacements(next),
-                ) if next.seq <= old.seq => {
-                    self.completed_scan_seq.fetch_max(next.seq, Ordering::AcqRel);
-                    continue;
-                }
-                (
-                    WorkerCommand::Scan(old),
-                    WorkerCommand::WarmReplacements(next),
-                ) if next.seq <= old.seq => {
-                    self.completed_scan_seq.fetch_max(next.seq, Ordering::AcqRel);
-                    continue;
-                }
-                (
-                    WorkerCommand::WarmReplacements(old),
-                    WorkerCommand::Scan(next),
-                ) if next.seq <= old.seq => {
-                    self.completed_scan_seq.fetch_max(next.seq, Ordering::AcqRel);
-                    continue;
-                }
-                (
-                    WorkerCommand::ReplaceAll(old),
-                    WorkerCommand::ReplaceAll(next),
-                ) if next.job_id <= old.job_id => {
-                    self.completed_replace_id
-                        .fetch_max(next.job_id, Ordering::AcqRel);
-                    continue;
-                }
-                _ => {}
+    fn absorb_command(
+        &self,
+        cmd: WorkerCommand,
+        pending_scan: &mut Option<ScanOrWarm>,
+        pending_replace: &mut Option<Box<ReplaceAllWorkerJob>>,
+    ) {
+        match cmd {
+            WorkerCommand::Scan(job) => {
+                self.absorb_scan_or_warm(ScanOrWarm::Scan(job), pending_scan);
             }
-            match &current {
-                WorkerCommand::Scan(old) => {
-                    self.completed_scan_seq.fetch_max(old.seq, Ordering::AcqRel);
-                }
-                WorkerCommand::WarmReplacements(old) => {
-                    self.completed_scan_seq.fetch_max(old.seq, Ordering::AcqRel);
-                }
-                WorkerCommand::ReplaceAll(old) => {
-                    self.completed_replace_id
-                        .fetch_max(old.job_id, Ordering::AcqRel);
-                }
+            WorkerCommand::WarmReplacements(job) => {
+                self.absorb_scan_or_warm(ScanOrWarm::WarmReplacements(job), pending_scan);
             }
-            current = newer;
+            WorkerCommand::ReplaceAll(job) => {
+                if let Some(prev) = pending_replace.as_ref() {
+                    if job.job_id <= prev.job_id {
+                        self.completed_replace_id
+                            .fetch_max(job.job_id, Ordering::AcqRel);
+                        return;
+                    }
+                    self.completed_replace_id
+                        .fetch_max(prev.job_id, Ordering::AcqRel);
+                }
+                *pending_replace = Some(job);
+            }
         }
-        current
+    }
+
+    fn absorb_scan_or_warm(&self, next: ScanOrWarm, pending_scan: &mut Option<ScanOrWarm>) {
+        let next_seq = next.seq();
+        if let Some(prev) = pending_scan.as_ref() {
+            let prev_seq = prev.seq();
+            if next_seq <= prev_seq {
+                self.completed_scan_seq
+                    .fetch_max(next_seq, Ordering::AcqRel);
+                return;
+            }
+            self.completed_scan_seq
+                .fetch_max(prev_seq, Ordering::AcqRel);
+        }
+        *pending_scan = Some(next);
     }
 
     fn scan_cancel_token(&self, seq: u64) -> EvalCancelToken {
@@ -887,7 +950,14 @@ impl SearchWorkerLoop {
         };
 
         let total_matches = spans.len();
-        self.cache.set_replace_all_progress(0, total_matches);
+        if !self
+            .cache
+            .set_replace_all_progress_if_active(&cancel, 0, total_matches)
+        {
+            self.completed_replace_id
+                .fetch_max(job.job_id, Ordering::AcqRel);
+            return;
+        }
 
         let epoch = (job.req.query_epoch, job.req.replacement_epoch);
         let warm_ok = warm_replacements_parallel(ReplParallelJob {
@@ -915,34 +985,35 @@ impl SearchWorkerLoop {
             matches: &spans,
         };
         let mut last_notify = Instant::now();
-        let Some(items) = assemble_replace_all_items_with_progress(&inline_ctx, &runs, &cancel, |done| {
-            self.cache.set_replace_all_progress(done, total_matches);
-            if last_notify.elapsed() >= Duration::from_millis(25) {
-                let rev = self.cache.revision.fetch_add(1, Ordering::Release) + 1;
-                notify_search_published(&self.on_published, rev);
-                last_notify = Instant::now();
-            }
-        }) else {
+        let Some(items) =
+            assemble_replace_all_items_with_progress(&inline_ctx, &runs, &cancel, |done| {
+                if self
+                    .cache
+                    .set_replace_all_progress_if_active(&cancel, done, total_matches)
+                    && last_notify.elapsed() >= Duration::from_millis(25)
+                {
+                    let rev = self.cache.revision.fetch_add(1, Ordering::Release) + 1;
+                    notify_search_published(&self.on_published, rev);
+                    last_notify = Instant::now();
+                }
+            })
+        else {
             self.completed_replace_id
                 .fetch_max(job.job_id, Ordering::AcqRel);
             return;
         };
 
-        let mut published_rev = None;
-        if !cancel.is_cancelled() {
-            self.cache
-                .ready_replace_all
-                .store(Arc::new(Some(ReadyReplaceAllBatch {
-                    job_id: job.job_id,
-                    doc_id: job.req.doc_id,
-                    doc_version: job.req.doc_version,
-                    query_epoch: job.req.query_epoch,
-                    replacement_epoch: job.req.replacement_epoch,
-                    items,
-                })));
-            published_rev = Some(self.cache.revision.fetch_add(1, Ordering::Release) + 1);
-        }
-        if let Some(rev) = published_rev {
+        if let Some(rev) = self.cache.publish_ready_replace_all_if_active(
+            &cancel,
+            ReadyReplaceAllBatch {
+                job_id: job.job_id,
+                doc_id: job.req.doc_id,
+                doc_version: job.req.doc_version,
+                query_epoch: job.req.query_epoch,
+                replacement_epoch: job.req.replacement_epoch,
+                items,
+            },
+        ) {
             notify_search_published(&self.on_published, rev);
         }
         self.completed_replace_id
@@ -1120,7 +1191,13 @@ fn warm_replacements_parallel(job: ReplParallelJob) -> bool {
     if job.runs.is_empty() {
         return true;
     }
-    job.repl_cache.prepare_epoch(job.epoch, job.runs.len());
+    if job
+        .repl_cache
+        .prepare_epoch_if_active(job.epoch, job.runs.len(), &job.cancel)
+        .is_none()
+    {
+        return false;
+    }
     let pool = BlockEvalPool::global();
     if job.runs.len() <= 256 || pool.worker_count() <= 1 {
         let ctx = ReplInlineCtx {
@@ -1243,4 +1320,90 @@ fn assemble_replace_all_items_with_progress(
         }
     }
     Some(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use folio_core::DocumentBuffer;
+
+    #[test]
+    fn regression_absorb_command_preserves_scan_and_replace_all_independently() {
+        let (_tx, rx) = unbounded::<WorkerCommand>();
+        let cache = Arc::new(SharedSearchCache::new());
+        let completed_scan_seq = Arc::new(AtomicU64::new(0));
+        let completed_replace_id = Arc::new(AtomicU64::new(0));
+        let loop_state = SearchWorkerLoop {
+            cmd_rx: rx,
+            cache,
+            completed_scan_seq: Arc::clone(&completed_scan_seq),
+            completed_replace_id: Arc::clone(&completed_replace_id),
+            on_published: Arc::new(RwLock::new(None)),
+        };
+
+        let doc = DocumentBuffer::from_markdown("cat and cat");
+        let query = SearchQuery {
+            pattern: "cat".into(),
+            replacement: "dog".into(),
+            regex_mode: false,
+            exact_case: false,
+            block_kind_mask: BlockKindMask::ALL,
+        };
+        let pattern = Arc::new(CompiledSearchPattern::compile(&query).unwrap().unwrap());
+        let ignores = Arc::new(SearchIgnoreSet::default());
+
+        let mut pending_scan: Option<ScanOrWarm> = None;
+        let mut pending_replace: Option<Box<ReplaceAllWorkerJob>> = None;
+
+        loop_state.absorb_command(
+            WorkerCommand::Scan(Box::new(ScanJob {
+                seq: 3,
+                req: SearchRequest {
+                    doc_id: 1,
+                    doc_version: doc.version(),
+                    query_epoch: 1,
+                    replacement_epoch: 1,
+                    snapshot: doc.snapshot(),
+                    viewport_blocks: 0..1,
+                    query: query.clone(),
+                    ignores: Arc::clone(&ignores),
+                    replace_mode: false,
+                },
+                pattern: Arc::clone(&pattern),
+            })),
+            &mut pending_scan,
+            &mut pending_replace,
+        );
+        loop_state.absorb_command(
+            WorkerCommand::ReplaceAll(Box::new(ReplaceAllWorkerJob {
+                job_id: 1,
+                cancel_token: 1,
+                req: ReplaceAllRequest {
+                    doc_id: 1,
+                    doc_version: doc.version(),
+                    query_epoch: 1,
+                    replacement_epoch: 1,
+                    snapshot: doc.snapshot(),
+                    query,
+                    ignores,
+                },
+                pattern,
+            })),
+            &mut pending_scan,
+            &mut pending_replace,
+        );
+
+        assert_eq!(
+            pending_scan.as_ref().map(ScanOrWarm::seq),
+            Some(3),
+            "ReplaceAll must never evict a queued Scan"
+        );
+        assert_eq!(
+            pending_replace.as_ref().map(|j| j.job_id),
+            Some(1),
+            "ReplaceAll must remain queued in its own slot"
+        );
+        assert_eq!(completed_scan_seq.load(Ordering::Acquire), 0);
+        assert_eq!(completed_replace_id.load(Ordering::Acquire), 0);
+    }
 }

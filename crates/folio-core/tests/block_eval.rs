@@ -500,3 +500,80 @@ fn snapshot_composed_delta_tracks_single_edits_splits_merges_and_coalesced_seque
     }
     assert_eq!(doc.snapshot().composed_delta_since(v_before_burst), None);
 }
+
+#[test]
+fn regression_prepare_epoch_reports_reset_on_epoch_change_and_overflow() {
+    let cache: BlockEvalCache<u64, u32> = BlockEvalCache::new(64);
+    assert!(
+        cache.prepare_epoch(1, 32),
+        "first prepare_epoch on empty cache must report reset"
+    );
+    assert!(
+        !cache.prepare_epoch(1, 32),
+        "subsequent prepare_epoch on same epoch under capacity must not reset"
+    );
+    for g in 1..=65u64 {
+        cache.insert(&1, g, g as u32);
+    }
+    assert!(
+        cache.prepare_epoch(1, 32),
+        "prepare_epoch after exceeding max_entries must report reset"
+    );
+    assert_eq!(cache.len(), 0);
+    assert!(
+        !cache.prepare_epoch(1, 32),
+        "prepare_epoch immediately after overflow reset must keep the fresh table"
+    );
+    assert!(
+        cache.prepare_epoch(2, 32),
+        "prepare_epoch on epoch change must report reset"
+    );
+    cache.check_invariants();
+}
+
+#[test]
+fn regression_cancelled_prepare_epoch_and_eval_sparse_never_roll_back_newer_epoch() {
+    let doc = make_doc(32);
+    let cache: Arc<BlockEvalCache<u64, Option<usize>>> = Arc::new(BlockEvalCache::new(64));
+
+    // Populate epoch 2 first.
+    let active_seq = Arc::new(AtomicU64::new(2));
+    let active_tok = EvalCancelToken::when_neq(Arc::clone(&active_seq), 2);
+    assert_eq!(
+        cache.prepare_epoch_if_active(2, doc.block_count(), &active_tok),
+        Some(true)
+    );
+    let g0 = doc.block(0).generation;
+    cache.insert(&2, g0, Some(77));
+    assert_eq!(cache.get(&2, g0), Some(Some(77)));
+
+    // A cancelled job from older epoch 1 must neither swap nor wipe epoch 2.
+    let cancelled_tok = EvalCancelToken::when_neq(Arc::clone(&active_seq), 1);
+    assert_eq!(
+        cache.prepare_epoch_if_active(1, doc.block_count(), &cancelled_tok),
+        None
+    );
+    assert_eq!(
+        cache.get(&2, g0),
+        Some(Some(77)),
+        "cancelled prepare_epoch_if_active must leave newer epoch 2 intact"
+    );
+
+    let pool = BlockEvalPool::new(2);
+    let res = pool.eval_sparse(
+        &cache,
+        BlockEvalJob {
+            snapshot: doc.snapshot(),
+            epoch: 1,
+            cancel: cancelled_tok,
+        },
+        |_| Some(1),
+    );
+    assert!(res.is_none());
+    assert_eq!(
+        cache.get(&2, g0),
+        Some(Some(77)),
+        "cancelled eval_sparse must leave newer epoch 2 intact"
+    );
+    cache.check_invariants();
+}

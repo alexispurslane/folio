@@ -235,11 +235,7 @@ impl BlockEvalPool {
         if total == 0 {
             return Some(Vec::new());
         }
-        if job.cancel.is_cancelled() {
-            return None;
-        }
-
-        let table = cache.ensure_epoch_table(job.epoch, total);
+        let (table, _) = cache.ensure_epoch_table_if_active(job.epoch, total, &job.cancel)?;
         let ranges = Self::partition_blocks(total, self.worker_count);
         let eval_fn = Arc::new(eval_block);
         let snapshot = job.snapshot;
@@ -401,8 +397,26 @@ where
 
     /// Ensures the active table matches `epoch` and has capacity for `expected_blocks`,
     /// atomically swapping in a fresh pre-sized table on epoch change or stale-entry overflow.
-    pub fn prepare_epoch(&self, epoch: E, expected_blocks: usize) {
-        let _ = self.ensure_epoch_table(epoch, expected_blocks);
+    ///
+    /// Returns `true` when a fresh empty table was swapped in and `false` when the existing
+    /// table was kept in place.
+    pub fn prepare_epoch(&self, epoch: E, expected_blocks: usize) -> bool {
+        let (_, was_reset) = self.ensure_epoch_table(epoch, expected_blocks);
+        was_reset
+    }
+
+    /// Cancellation-aware variant of [`Self::prepare_epoch`] that re-checks `cancel` inside
+    /// `swap_lock` so a cancelled job can never roll the cache backward to a stale epoch.
+    ///
+    /// Returns `None` if `cancel` is already triggered; otherwise returns `Some(was_reset)`.
+    pub fn prepare_epoch_if_active(
+        &self,
+        epoch: E,
+        expected_blocks: usize,
+        cancel: &EvalCancelToken,
+    ) -> Option<bool> {
+        self.ensure_epoch_table_if_active(epoch, expected_blocks, cancel)
+            .map(|(_, was_reset)| was_reset)
     }
 
     /// Wait-free lookup of a cached value for `(epoch, generation)`.
@@ -418,7 +432,7 @@ where
 
     /// Lock-free lookup that evaluates and inserts `eval()` on a cache miss for `(epoch, generation)`.
     pub fn get_or_eval(&self, epoch: &E, generation: u64, eval: impl FnOnce() -> V) -> V {
-        let table = self.ensure_epoch_table(epoch.clone(), 64);
+        let (table, _) = self.ensure_epoch_table(epoch.clone(), 64);
         let guard = table.map.pin();
         if let Some(hit) = guard.get(&generation) {
             return hit.clone();
@@ -468,7 +482,24 @@ where
         );
     }
 
-    fn ensure_epoch_table(&self, epoch: E, expected_blocks: usize) -> Arc<EpochTable<E, V>> {
+    fn ensure_epoch_table(
+        &self,
+        epoch: E,
+        expected_blocks: usize,
+    ) -> (Arc<EpochTable<E, V>>, bool) {
+        self.ensure_epoch_table_if_active(epoch, expected_blocks, &EvalCancelToken::never())
+            .expect("EvalCancelToken::never() cannot cancel")
+    }
+
+    fn ensure_epoch_table_if_active(
+        &self,
+        epoch: E,
+        expected_blocks: usize,
+        cancel: &EvalCancelToken,
+    ) -> Option<(Arc<EpochTable<E, V>>, bool)> {
+        if cancel.is_cancelled() {
+            return None;
+        }
         let needed_max = expected_blocks
             .saturating_mul(2)
             .max(self.min_capacity)
@@ -477,16 +508,19 @@ where
         if cur.epoch.as_ref() == Some(&epoch) {
             cur.max_entries.fetch_max(needed_max, Ordering::Relaxed);
             if cur.map.len() <= cur.max_entries.load(Ordering::Relaxed) {
-                return cur;
+                return Some((cur, false));
             }
         }
 
         let _guard = self.swap_lock.lock().expect("block eval cache swap lock");
+        if cancel.is_cancelled() {
+            return None;
+        }
         let cur = self.table.load_full();
         if cur.epoch.as_ref() == Some(&epoch) {
             cur.max_entries.fetch_max(needed_max, Ordering::Relaxed);
             if cur.map.len() <= cur.max_entries.load(Ordering::Relaxed) {
-                return cur;
+                return Some((cur, false));
             }
         }
 
@@ -496,7 +530,7 @@ where
             self.min_capacity,
         ));
         self.table.store(Arc::clone(&fresh));
-        fresh
+        Some((fresh, true))
     }
 }
 
@@ -522,7 +556,7 @@ where
         if clamped.is_empty() {
             return Vec::new();
         }
-        let table = self.ensure_epoch_table(epoch.clone(), total);
+        let (table, _) = self.ensure_epoch_table(epoch.clone(), total);
         let cancel = EvalCancelToken::never();
         eval_slice_sparse(&table, snapshot, clamped, &cancel, &eval_block)
             .expect("inline eval never cancels")

@@ -1,7 +1,10 @@
 //! Lock-free `SharedSearchCache` and atomic `SearchSnapshot` storage.
 
 use arc_swap::ArcSwap;
-use folio_core::{BlockEvalCache, DocumentSnapshot, SearchIgnoreSet, SearchMatchSpan, SearchQuery};
+use folio_core::{
+    BlockEvalCache, DocumentSnapshot, EvalCancelToken, SearchIgnoreSet, SearchMatchSpan,
+    SearchQuery,
+};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -171,6 +174,7 @@ pub struct SharedSearchCache {
     pub(super) span_cache: Arc<BlockEvalCache<u64, Option<BlockSpanList>>>,
     pub(super) repl_cache: Arc<BlockEvalCache<ReplEpoch, Arc<[String]>>>,
     pub(super) publish_lock: Mutex<()>,
+    pub(super) replace_lock: Mutex<()>,
     pub(super) latest_search_seq: Arc<AtomicU64>,
     pub(super) replace_cancel_seq: Arc<AtomicU64>,
     snapshot: ArcSwap<SearchSnapshot>,
@@ -190,10 +194,16 @@ impl Default for SharedSearchCache {
 
 impl SharedSearchCache {
     pub fn new() -> Self {
+        Self::with_capacities(MIN_SPAN_CACHE_CAPACITY, MIN_REPL_CACHE_CAPACITY)
+    }
+
+    /// Creates a shared search cache with explicit floor capacities for span and replacement caches.
+    pub fn with_capacities(span_capacity: usize, repl_capacity: usize) -> Self {
         Self {
-            span_cache: Arc::new(BlockEvalCache::new(MIN_SPAN_CACHE_CAPACITY)),
-            repl_cache: Arc::new(BlockEvalCache::new(MIN_REPL_CACHE_CAPACITY)),
+            span_cache: Arc::new(BlockEvalCache::new(span_capacity)),
+            repl_cache: Arc::new(BlockEvalCache::new(repl_capacity)),
             publish_lock: Mutex::new(()),
+            replace_lock: Mutex::new(()),
             latest_search_seq: Arc::new(AtomicU64::new(0)),
             replace_cancel_seq: Arc::new(AtomicU64::new(0)),
             snapshot: ArcSwap::from_pointee(SearchSnapshot::default()),
@@ -227,21 +237,64 @@ impl SharedSearchCache {
 
     /// Takes any completed async `Replace All` batch waiting for commit on the UI thread.
     pub fn take_ready_replace_all(&self) -> Option<ReadyReplaceAllBatch> {
+        let _guard = self.replace_lock.lock().expect("search replace lock");
         let prev = self.ready_replace_all.swap(Arc::new(None));
         Arc::unwrap_or_clone(prev)
     }
 
     /// Returns `(completed_matches, total_matches)` for any active async `Replace All` job.
     pub fn replace_all_progress(&self) -> (usize, usize) {
+        let _guard = self.replace_lock.lock().expect("search replace lock");
         (
             self.replace_all_completed.load(Ordering::Acquire),
             self.replace_all_total.load(Ordering::Acquire),
         )
     }
 
-    pub(super) fn set_replace_all_progress(&self, completed: usize, total: usize) {
+    pub(super) fn begin_replace_all(&self) -> u64 {
+        let _guard = self.replace_lock.lock().expect("search replace lock");
+        let token = self.replace_cancel_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        self.ready_replace_all.store(Arc::new(None));
+        self.replace_all_total.store(0, Ordering::Release);
+        self.replace_all_completed.store(0, Ordering::Release);
+        token
+    }
+
+    pub(super) fn cancel_replace_all(&self) {
+        let _guard = self.replace_lock.lock().expect("search replace lock");
+        self.replace_cancel_seq.fetch_add(1, Ordering::AcqRel);
+        self.ready_replace_all.store(Arc::new(None));
+        self.replace_all_total.store(0, Ordering::Release);
+        self.replace_all_completed.store(0, Ordering::Release);
+    }
+
+    pub(super) fn set_replace_all_progress_if_active(
+        &self,
+        cancel: &EvalCancelToken,
+        completed: usize,
+        total: usize,
+    ) -> bool {
+        let _guard = self.replace_lock.lock().expect("search replace lock");
+        if cancel.is_cancelled() {
+            return false;
+        }
         self.replace_all_total.store(total, Ordering::Release);
-        self.replace_all_completed.store(completed, Ordering::Release);
+        self.replace_all_completed
+            .store(completed, Ordering::Release);
+        true
+    }
+
+    pub(super) fn publish_ready_replace_all_if_active(
+        &self,
+        cancel: &EvalCancelToken,
+        batch: ReadyReplaceAllBatch,
+    ) -> Option<u64> {
+        let _guard = self.replace_lock.lock().expect("search replace lock");
+        if cancel.is_cancelled() {
+            return None;
+        }
+        self.ready_replace_all.store(Arc::new(Some(batch)));
+        Some(self.revision.fetch_add(1, Ordering::Release) + 1)
     }
 
     /// Wait-free lookup of a cached expanded replacement string for one match inside `generation`.
@@ -362,5 +415,44 @@ impl SharedSearchCache {
         self.snapshot.store(Arc::new(next));
         self.incremental_patch_count.fetch_add(1, Ordering::Release);
         Some(self.revision.fetch_add(1, Ordering::Release) + 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regression_replace_all_cancel_blocks_stale_progress_and_ready_batch_publish() {
+        let cache = SharedSearchCache::new();
+        let token = cache.begin_replace_all();
+        let cancel = EvalCancelToken::when_neq(Arc::clone(&cache.replace_cancel_seq), token);
+
+        // Active token updates progress cleanly.
+        assert!(cache.set_replace_all_progress_if_active(&cancel, 5, 20));
+        assert_eq!(cache.replace_all_progress(), (5, 20));
+
+        // Cancelling resets progress and blocks both stale progress and stale ready-batch publish.
+        cache.cancel_replace_all();
+        assert_eq!(cache.replace_all_progress(), (0, 0));
+        assert!(!cache.set_replace_all_progress_if_active(&cancel, 10, 20));
+        assert_eq!(cache.replace_all_progress(), (0, 0));
+
+        let stale_rev = cache.publish_ready_replace_all_if_active(
+            &cancel,
+            ReadyReplaceAllBatch {
+                job_id: 1,
+                doc_id: 1,
+                doc_version: 1,
+                query_epoch: 1,
+                replacement_epoch: 1,
+                items: Vec::new(),
+            },
+        );
+        assert!(
+            stale_rev.is_none(),
+            "cancelled Replace All must never publish a ReadyReplaceAllBatch"
+        );
+        assert!(cache.take_ready_replace_all().is_none());
     }
 }

@@ -135,8 +135,13 @@ impl Default for SharedSpellCache {
 
 impl SharedSpellCache {
     pub fn new() -> Self {
+        Self::with_capacity(MIN_SPELL_CACHE_CAPACITY)
+    }
+
+    /// Creates a shared spell cache with an explicit floor capacity for the span cache.
+    pub fn with_capacity(min_capacity: usize) -> Self {
         Self {
-            spans: Arc::new(BlockEvalCache::new(MIN_SPELL_CACHE_CAPACITY)),
+            spans: Arc::new(BlockEvalCache::new(min_capacity)),
             empty_spans: Arc::from([]),
             script_lint_overlay: ArcSwap::from_pointee(ScriptLintOverlay::default()),
             has_script_lints: AtomicBool::new(false),
@@ -785,9 +790,18 @@ impl SpellWorkerLoop {
             return;
         }
 
-        self.cache
-            .spans
-            .prepare_epoch(job.dict_epoch, job.snapshot.block_count());
+        let cancel = EvalCancelToken::when_neq(Arc::clone(&self.submitted_seq), seq);
+        let Some(spans_reset) = self.cache.spans.prepare_epoch_if_active(
+            job.dict_epoch,
+            job.snapshot.block_count(),
+            &cancel,
+        ) else {
+            self.completed_seq.fetch_max(seq, Ordering::AcqRel);
+            return;
+        };
+        if spans_reset {
+            self.last_published = None;
+        }
         let ctx = CheckContext {
             personal: &job.personal,
             session_ignore: &job.session_ignore,

@@ -504,6 +504,10 @@ pub struct DocumentBuffer {
     redo_indices: Vec<usize>,
     recent_deltas: Arc<Vec<BlockDelta>>,
     pending_content_changes: Vec<BlockContentChange>,
+    /// Highest `base_version` already committed by a `DerivedBibliography` writeback so queued
+    /// stale writebacks from earlier versions (or an already-reconciled version) cannot regress
+    /// a newer bibliography during rebase.
+    last_bibliography_base_version: u64,
 }
 
 impl DocumentBuffer {
@@ -523,6 +527,7 @@ impl DocumentBuffer {
             redo_indices: Vec::new(),
             recent_deltas: Arc::new(Vec::new()),
             pending_content_changes: Vec::new(),
+            last_bibliography_base_version: 0,
         }
     }
 
@@ -1003,6 +1008,15 @@ impl DocumentBuffer {
                 origin,
             };
         }
+        if origin == EditOrigin::DerivedBibliography
+            && wb.base_version <= self.last_bibliography_base_version
+        {
+            return WritebackOutcome {
+                changed: false,
+                swapped_root: false,
+                origin,
+            };
+        }
         if let Some(candidate) = wb.candidate_tree
             && self.tree.matches_root_pin(&wb.base_root)
         {
@@ -1013,15 +1027,17 @@ impl DocumentBuffer {
             }
             self.tree = candidate;
             self.next_id = self.next_id.max(wb.candidate_next_id);
-            if origin == EditOrigin::DerivedBibliography
-                && let Some(delta) = wb.candidate_delta
-            {
-                self.record_mutation(delta.start_block, delta.old_len, delta.new_len);
-                self.rebase_undo_log_for_derived_splice(
-                    delta.start_block,
-                    delta.old_len,
-                    delta.new_len,
-                );
+            if origin == EditOrigin::DerivedBibliography {
+                self.last_bibliography_base_version =
+                    self.last_bibliography_base_version.max(wb.base_version);
+                if let Some(delta) = wb.candidate_delta {
+                    self.record_mutation(delta.start_block, delta.old_len, delta.new_len);
+                    self.rebase_undo_log_for_derived_splice(
+                        delta.start_block,
+                        delta.old_len,
+                        delta.new_len,
+                    );
+                }
             }
             return WritebackOutcome {
                 changed: true,
@@ -1043,6 +1059,8 @@ impl DocumentBuffer {
                 entries,
             } => {
                 let changed = reconcile_bibliography(self, &heading_title, &entries);
+                self.last_bibliography_base_version =
+                    self.last_bibliography_base_version.max(wb.base_version);
                 WritebackOutcome {
                     changed,
                     swapped_root: false,
@@ -1113,6 +1131,12 @@ impl DocumentBuffer {
         assert!(
             self.block_count() >= 1,
             "document must hold at least one block"
+        );
+        assert!(
+            self.last_bibliography_base_version <= self.version,
+            "last_bibliography_base_version ({}) exceeded document version ({})",
+            self.last_bibliography_base_version,
+            self.version
         );
         assert!(
             self.tree.metadata_block_count() <= 1,

@@ -125,3 +125,141 @@ fn regression_height_convergence_concurrent_submits_never_stick_pending_work() {
     wait_idle(&worker);
     let _ = hub.drain_writebacks(256);
 }
+
+#[test]
+fn regression_height_convergence_preserves_all_blocks_scope_across_midflight_preemption() {
+    let hub = DocumentIndexHub::new();
+    let cache: Arc<SharedBlockCache<u64, String>> = Arc::new(SharedBlockCache::new());
+    let labels_provider = Arc::new(|_doc_id: u64| (Arc::new(HashMap::new()), 0u64));
+    let small_typo = TypographyConfig {
+        font_size_px: 14.0,
+        ..TypographyConfig::default()
+    };
+    let large_typo = TypographyConfig {
+        font_size_px: 28.0,
+        ..TypographyConfig::default()
+    };
+    let worker = Arc::new(HeightConvergenceWorker::spawn_subscribed(
+        Arc::clone(&cache),
+        FontLibrary::load_default(),
+        hub.writeback_sender(),
+        small_typo,
+        labels_provider,
+    ));
+    hub.register(Arc::clone(&worker) as Arc<dyn DocIndexSubscriber>);
+
+    // 450 multi-line blocks span 4 batches so AllBlocks runs long enough for mid-flight preemption.
+    let md = (0..450)
+        .map(|i| {
+            format!(
+                "Paragraph {i} contains enough prose to wrap across multiple lines when font size doubles from fourteen to twenty eight pixels."
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let shared = SharedDocument::new(1, DocumentBuffer::from_markdown(&md), Arc::clone(&hub));
+    hub.activate_document(1, shared.snapshot(), 0..10);
+    wait_idle(&worker);
+    for wb in hub.drain_writebacks(64) {
+        let _ = shared.apply_writeback(wb);
+    }
+    assert_eq!(shared.read(|d| d.summary().unmeasured_count), 0);
+    let tail_h_14 = shared.read(|d| d.block(449).height());
+
+    // Trigger AllBlocks via typography change, then preempt mid-flight with OnlyUnmeasured edits.
+    worker.set_typography(large_typo);
+    for step in 0..8 {
+        std::thread::sleep(Duration::from_millis(2));
+        shared.edit(EditOrigin::User, |doc| {
+            doc.insert_text(DocPos::new(0, 0), if step % 2 == 0 { "A" } else { "B" });
+        });
+    }
+    wait_idle(&worker);
+    for wb in hub.drain_writebacks(256) {
+        let _ = shared.apply_writeback(wb);
+    }
+
+    let tail_h_28 = shared.read(|d| d.block(449).height());
+    assert!(
+        tail_h_28 > tail_h_14 * 1.4,
+        "preempted AllBlocks sweep must finish re-measuring tail block 449 at 28px (14px={tail_h_14}, got {tail_h_28})"
+    );
+}
+
+#[test]
+fn regression_height_convergence_stale_typography_never_overwrites_newer_heights() {
+    use folio_core::{MeasuredHeightEntry, TreeWriteback};
+
+    let hub = DocumentIndexHub::new();
+    let cache: Arc<SharedBlockCache<u64, String>> = Arc::new(SharedBlockCache::new());
+    let labels_provider = Arc::new(|_doc_id: u64| (Arc::new(HashMap::new()), 0u64));
+    let small_typo = TypographyConfig {
+        font_size_px: 14.0,
+        ..TypographyConfig::default()
+    };
+    let large_typo = TypographyConfig {
+        font_size_px: 28.0,
+        ..TypographyConfig::default()
+    };
+    let worker = Arc::new(HeightConvergenceWorker::spawn_subscribed(
+        Arc::clone(&cache),
+        FontLibrary::load_default(),
+        hub.writeback_sender(),
+        small_typo,
+        labels_provider,
+    ));
+    hub.register(Arc::clone(&worker) as Arc<dyn DocIndexSubscriber>);
+
+    let md = (0..450)
+        .map(|i| {
+            format!(
+                "Paragraph {i} contains multi-line text to measure under small and large typography settings."
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let shared = SharedDocument::new(2, DocumentBuffer::from_markdown(&md), Arc::clone(&hub));
+    hub.activate_document(2, shared.snapshot(), 0..10);
+
+    // Let the 14px worker run briefly, then switch to 28px and immediately enqueue a 28px UI draw
+    // writeback for block 0 (higher height marker) after set_typography returns.
+    std::thread::sleep(Duration::from_millis(2));
+    worker.set_typography(large_typo);
+    let snap = shared.snapshot();
+    let ui_wb = TreeWriteback::heights(
+        2,
+        &snap,
+        None,
+        vec![MeasuredHeightEntry {
+            block_idx: 0,
+            generation: snap.block(0).generation,
+            height_px: 500.0,
+        }],
+    );
+    hub.writeback_sender()
+        .send(ui_wb)
+        .expect("send UI draw writeback");
+    wait_idle(&worker);
+
+    // Drain every writeback in FIFO order: any pre-switch 14px batch must precede `ui_wb`,
+    // and no post-switch 14px batch may ever be emitted after `ui_wb`.
+    let mut saw_ui_wb = false;
+    for wb in hub.drain_writebacks(256) {
+        let is_marker = matches!(
+            &wb.patch,
+            folio_core::TreePatch::SetHeights { entries }
+                if entries.len() == 1 && (entries[0].height_px - 500.0).abs() < 0.01
+        );
+        let _ = shared.apply_writeback(wb);
+        if is_marker {
+            saw_ui_wb = true;
+        } else if saw_ui_wb {
+            let h0 = shared.read(|d| d.block(0).height());
+            assert!(
+                h0 > 70.0,
+                "post-switch writeback must not overwrite block 0 back to 14px height (got {h0})"
+            );
+        }
+    }
+    assert!(saw_ui_wb);
+}

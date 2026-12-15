@@ -719,3 +719,83 @@ fn regression_build_bibliography_writeback_fast_path_canonicalizes_and_rebases_u
     doc2.check_invariants();
     assert_eq!(doc2.block(1).data, folio_core::BlockData::text("Trailing note."));
 }
+
+#[test]
+fn regression_stale_bibliography_writeback_rebase_cannot_overwrite_newer_bibliography() {
+    let mut doc = DocumentBuffer::from_markdown("Body citing [@a].");
+    let snap_v1 = doc.snapshot();
+    let spec_a = BibliographyEntrySpec {
+        cite_key: "a".into(),
+        formatted_markdown: "Author A. 2020.".into(),
+    };
+    let spec_b = BibliographyEntrySpec {
+        cite_key: "b".into(),
+        formatted_markdown: "Author B. 2021.".into(),
+    };
+
+    // Queued stale writeback built from v1 (only [A]).
+    let wb_stale_v1 = build_bibliography_writeback(
+        1,
+        &snap_v1,
+        "Works Cited",
+        std::slice::from_ref(&spec_a),
+    )
+    .expect("stale v1 bibliography writeback");
+
+    // User inserts [@b] (v2), and a newer writeback (e.g. flush_sync) commits [A, B] -> v3.
+    doc.insert_text(DocPos::new(0, doc.block_text_len(0)), " Also [@b].");
+    let snap_v2 = doc.snapshot();
+    let wb_newer_v2 = build_bibliography_writeback(
+        1,
+        &snap_v2,
+        "Works Cited",
+        &[spec_a.clone(), spec_b.clone()],
+    )
+    .expect("newer v2 bibliography writeback");
+    let out_new = doc.apply_tree_writeback(wb_newer_v2);
+    assert!(out_new.changed && out_new.swapped_root);
+    let version_after_new = doc.version();
+    assert_eq!(doc.bibliography_entry_count(), 2);
+
+    // Late arrival of wb_stale_v1 (base_version = 1 < 2) must be rejected without clobbering [A, B].
+    let out_stale = doc.apply_tree_writeback(wb_stale_v1);
+    assert!(
+        !out_stale.changed,
+        "stale bibliography writeback must not overwrite newer committed bibliography"
+    );
+    assert_eq!(doc.version(), version_after_new);
+    assert_eq!(doc.bibliography_entry_count(), 2);
+    doc.check_invariants();
+
+    // Same-version stale overwrite (e.g. style change + flush_sync at same base_version):
+    // a second writeback anchored to an already-reconciled base_version must also be rejected.
+    let mut doc_same_ver = DocumentBuffer::from_markdown("Body citing [@a].");
+    let snap_same = doc_same_ver.snapshot();
+    let wb_apa = build_bibliography_writeback(
+        2,
+        &snap_same,
+        "Works Cited",
+        std::slice::from_ref(&spec_a),
+    )
+    .expect("apa writeback");
+    let wb_chicago = build_bibliography_writeback(
+        2,
+        &snap_same,
+        "Bibliography",
+        &[BibliographyEntrySpec {
+            cite_key: "a".into(),
+            formatted_markdown: "Author A (Chicago).".into(),
+        }],
+    )
+    .expect("chicago writeback");
+    assert!(doc_same_ver.apply_tree_writeback(wb_chicago).changed);
+    let ver_after_chicago = doc_same_ver.version();
+    let out_old_apa = doc_same_ver.apply_tree_writeback(wb_apa);
+    assert!(
+        !out_old_apa.changed,
+        "queued stale writeback at same base_version must not clobber already-committed bibliography"
+    );
+    assert_eq!(doc_same_ver.version(), ver_after_chicago);
+    assert_eq!(doc_same_ver.block(1).data.editable_text(), "Bibliography");
+    doc_same_ver.check_invariants();
+}
