@@ -320,6 +320,10 @@ pub(crate) struct HyphenMetricsCache {
 }
 
 impl HyphenMetricsCache {
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
     pub(crate) fn lookup(&mut self, rf: &RunFont) -> Option<(u32, f32)> {
         let key = (
             blob_font_id(&rf.font_data),
@@ -377,10 +381,13 @@ pub struct ParagraphLayoutEngine {
     /// repeated snippets skip re-shaping unchanged `(display_text, runs, config)` tuples.
     para_cache: HashMap<u64, CachedParagraph>,
     cache_clock: u64,
+    /// Last observed `FontLibrary::font_epoch()`; mismatches automatically clear cached layouts.
+    seen_font_epoch: u64,
 }
 
 impl ParagraphLayoutEngine {
     pub fn new(fonts: FontLibrary) -> Self {
+        let seen_font_epoch = fonts.font_epoch();
         let math = fonts
             .math_font_data
             .as_ref()
@@ -394,11 +401,21 @@ impl ParagraphLayoutEngine {
             scratch: LayoutScratch::default(),
             para_cache: HashMap::new(),
             cache_clock: 0,
+            seen_font_epoch,
         }
     }
 
     pub fn fonts(&self) -> &FontLibrary {
         &self.fonts
+    }
+
+    /// Clears cached paragraph layouts and per-face metric caches (for example after background
+    /// system fonts finish registering into the shared `FontLibrary`).
+    pub fn clear_caches(&mut self) {
+        self.para_cache.clear();
+        self.optical_cache = OpticalMarginCache::new();
+        self.hyphen_cache.clear();
+        self.seen_font_epoch = self.fonts.font_epoch();
     }
 
     /// Shapes raw plain text with default paragraph styling, returning a shared cached `Arc`.
@@ -423,6 +440,9 @@ impl ParagraphLayoutEngine {
         projection: &DisplayProjection,
         config: &TypographyConfig,
     ) -> Arc<PositionedParagraph> {
+        if self.seen_font_epoch != self.fonts.font_epoch() {
+            self.clear_caches();
+        }
         self.cache_clock = self.cache_clock.wrapping_add(1);
         let tick = self.cache_clock;
         let key = hash_projection_key(projection, config);

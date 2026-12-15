@@ -17,11 +17,14 @@ use skrifa::string::StringId;
 use skrifa::{FontRef, MetadataProvider as _};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
-const CACHE_SCHEMA_VERSION: u32 = 1;
+const CACHE_SCHEMA_VERSION: u32 = 2;
+
+static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Whether Linux system font discovery hit the validated on-disk cache or ran a fresh scan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +45,7 @@ struct PathStamp {
 struct CacheFingerprint {
     stamps: Vec<PathStamp>,
     excluded_files: Vec<PathBuf>,
+    generic_aliases: Vec<(u8, Vec<String>)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,7 +53,8 @@ struct LinuxFallbackPlan {
     version: u32,
     stamps: Vec<PathStamp>,
     excluded_files: Vec<PathBuf>,
-    winning_paths: Vec<PathBuf>,
+    generic_aliases: Vec<(u8, Vec<String>)>,
+    winning_stamps: Vec<PathStamp>,
     generic_families: Vec<(u8, Vec<String>)>,
     script_fallbacks: Vec<([u8; 4], Vec<String>)>,
 }
@@ -92,9 +97,8 @@ pub(crate) fn try_apply_cached_linux_system_fonts(
         return false;
     };
     let parsed = parse_linux_font_config(env);
-    let expected_stamps = collect_validation_stamps(env, &parsed);
-    let expected_excluded = sorted_paths(excluded_canonical_files);
-    let Some(plan) = try_read_valid_cache(cache_file, &expected_stamps, &expected_excluded) else {
+    let expected = build_cache_fingerprint(env, &parsed, excluded_canonical_files);
+    let Some(plan) = try_read_valid_cache(cache_file, &expected) else {
         return false;
     };
     apply_linux_fallback_plan(collection, &plan);
@@ -110,25 +114,16 @@ pub fn load_linux_system_fonts_with_cache(
     cache_path: Option<&Path>,
 ) -> LinuxFallbackCacheOutcome {
     let parsed = parse_linux_font_config(env);
-    let expected_stamps = collect_validation_stamps(env, &parsed);
-    let expected_excluded = sorted_paths(excluded_canonical_files);
+    let expected = build_cache_fingerprint(env, &parsed, excluded_canonical_files);
 
     if let Some(cache_file) = cache_path
-        && let Some(plan) = try_read_valid_cache(cache_file, &expected_stamps, &expected_excluded)
+        && let Some(plan) = try_read_valid_cache(cache_file, &expected)
     {
         apply_linux_fallback_plan(collection, &plan);
         return LinuxFallbackCacheOutcome::CacheHit;
     }
 
-    let plan = scan_linux_fallback_plan(
-        collection,
-        &parsed,
-        excluded_canonical_files,
-        CacheFingerprint {
-            stamps: expected_stamps,
-            excluded_files: expected_excluded,
-        },
-    );
+    let plan = scan_linux_fallback_plan(collection, &parsed, excluded_canonical_files, expected);
     apply_linux_fallback_plan(collection, &plan);
     if let Some(cache_file) = cache_path {
         write_cache_atomic(cache_file, &plan);
@@ -192,8 +187,34 @@ fn sorted_paths(set: &HashSet<PathBuf>) -> Vec<PathBuf> {
     out
 }
 
-fn stamp_for_path(path: &Path) -> Option<PathStamp> {
+fn canonical_generic_aliases(
+    aliases: &HashMap<GenericFamily, Vec<String>>,
+) -> Vec<(u8, Vec<String>)> {
+    let mut out: Vec<(u8, Vec<String>)> = aliases
+        .iter()
+        .map(|(&generic, names)| (generic_to_u8(generic), names.clone()))
+        .collect();
+    out.sort_by_key(|(code, _)| *code);
+    out
+}
+
+fn build_cache_fingerprint(
+    env: &FontDiscoveryEnv,
+    parsed: &ParsedLinuxFontConfig,
+    excluded_canonical_files: &HashSet<PathBuf>,
+) -> CacheFingerprint {
+    CacheFingerprint {
+        stamps: collect_validation_stamps(env, parsed),
+        excluded_files: sorted_paths(excluded_canonical_files),
+        generic_aliases: canonical_generic_aliases(&parsed.generic_aliases),
+    }
+}
+
+fn stamp_for_path_checked(path: &Path, require_file: bool) -> Option<PathStamp> {
     let meta = fs::metadata(path).ok()?;
+    if require_file && !meta.is_file() {
+        return None;
+    }
     let modified = meta.modified().ok()?;
     let dur = modified.duration_since(UNIX_EPOCH).unwrap_or_default();
     let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -203,6 +224,14 @@ fn stamp_for_path(path: &Path) -> Option<PathStamp> {
         mtime_nanos: dur.subsec_nanos(),
         len: if meta.is_dir() { 0 } else { meta.len() },
     })
+}
+
+fn stamp_for_path(path: &Path) -> Option<PathStamp> {
+    stamp_for_path_checked(path, false)
+}
+
+fn stamp_for_file(path: &Path) -> Option<PathStamp> {
+    stamp_for_path_checked(path, true)
 }
 
 fn collect_validation_stamps(
@@ -220,7 +249,7 @@ fn collect_validation_stamps(
         raw_paths.extend(env.system_config_paths.iter().cloned());
         raw_paths.push(PathBuf::from("/etc/fonts/conf.d"));
     }
-    raw_paths.extend(parsed.font_dirs.iter().cloned());
+    raw_paths.extend(parsed.config_files.iter().cloned());
 
     let mut seen = HashSet::new();
     let mut stamps = Vec::new();
@@ -231,31 +260,66 @@ fn collect_validation_stamps(
             stamps.push(stamp);
         }
     }
+
+    let mut visited_dirs = HashSet::new();
+    for font_dir in &parsed.font_dirs {
+        crate::fonts::walk_dir_tree(
+            font_dir,
+            &mut visited_dirs,
+            &mut |canon_dir| {
+                if let Some(stamp) = stamp_for_path(canon_dir)
+                    && seen.insert(stamp.path.clone())
+                {
+                    stamps.push(stamp);
+                }
+            },
+            &mut |_| {},
+        );
+    }
+
     stamps.sort_by(|a, b| a.path.cmp(&b.path));
     stamps
 }
 
 fn try_read_valid_cache(
     cache_path: &Path,
-    expected_stamps: &[PathStamp],
-    expected_excluded: &[PathBuf],
+    expected: &CacheFingerprint,
 ) -> Option<LinuxFallbackPlan> {
     let bytes = fs::read(cache_path).ok()?;
     let plan: LinuxFallbackPlan = serde_json::from_slice(&bytes).ok()?;
     if plan.version != CACHE_SCHEMA_VERSION
-        || plan.stamps != expected_stamps
-        || plan.excluded_files != expected_excluded
+        || plan.stamps != expected.stamps
+        || plan.excluded_files != expected.excluded_files
+        || plan.generic_aliases != expected.generic_aliases
     {
         return None;
     }
     if !plan
-        .winning_paths
+        .winning_stamps
         .iter()
-        .all(|p| fs::metadata(p).is_ok_and(|m| m.is_file()))
+        .all(|expected_stamp| stamp_for_file(&expected_stamp.path).as_ref() == Some(expected_stamp))
     {
         return None;
     }
     Some(plan)
+}
+
+fn create_unique_temp_file(parent: &Path) -> Option<(PathBuf, fs::File)> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!(".linux-font-fallbacks-{pid}-{seq}.tmp"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => return Some((path, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 fn write_cache_atomic(cache_path: &Path, plan: &LinuxFallbackPlan) {
@@ -268,12 +332,13 @@ fn write_cache_atomic(cache_path: &Path, plan: &LinuxFallbackPlan) {
     let Ok(bytes) = serde_json::to_vec(plan) else {
         return;
     };
-    let tmp = parent.join(format!(
-        ".linux-font-fallbacks-{}.tmp",
-        std::process::id()
-    ));
-    if fs::write(&tmp, bytes).is_ok() {
-        let _ = fs::rename(&tmp, cache_path);
+    let Some((tmp, mut file)) = create_unique_temp_file(parent) else {
+        return;
+    };
+    let write_ok = file.write_all(&bytes).is_ok();
+    drop(file);
+    if !write_ok || fs::rename(&tmp, cache_path).is_err() {
+        let _ = fs::remove_file(&tmp);
     }
 }
 
@@ -552,7 +617,11 @@ fn build_plan_from_coverage(
     let mut needed_families: HashSet<String> = HashSet::new();
     let mut generic_families: Vec<(u8, Vec<String>)> = Vec::new();
 
-    let emoji_names = names_from_ids(&rank_emoji_families(&coverage.emoji_candidates), id_to_name);
+    let ranked_emoji: Vec<FamilyId> = rank_emoji_families(&coverage.emoji_candidates)
+        .into_iter()
+        .take(MAX_EMOJI_FALLBACKS)
+        .collect();
+    let emoji_names = names_from_ids(&ranked_emoji, id_to_name);
     if !emoji_names.is_empty() {
         for n in &emoji_names {
             needed_families.insert(n.to_ascii_lowercase());
@@ -651,39 +720,111 @@ fn build_plan_from_coverage(
             }
         }
     }
-    let winning_paths = sorted_paths(&path_set);
+    let winning_stamps: Vec<PathStamp> = sorted_paths(&path_set)
+        .into_iter()
+        .filter_map(|p| stamp_for_file(&p))
+        .collect();
 
     LinuxFallbackPlan {
         version: CACHE_SCHEMA_VERSION,
         stamps: fingerprint.stamps,
         excluded_files: fingerprint.excluded_files,
-        winning_paths,
+        generic_aliases: fingerprint.generic_aliases,
+        winning_stamps,
         generic_families,
         script_fallbacks,
     }
 }
 
 fn apply_linux_fallback_plan(collection: &mut Collection, plan: &LinuxFallbackPlan) {
-    for path in &plan.winning_paths {
-        if let Ok(bytes) = crate::fonts::FontBytes::from_path(path) {
+    for stamp in &plan.winning_stamps {
+        if let Ok(bytes) = crate::fonts::FontBytes::from_path(&stamp.path) {
             collection.register_fonts(bytes.to_blob(), None);
         }
     }
-    for (generic_code, names) in &plan.generic_families {
-        if let Some(generic) = generic_from_u8(*generic_code) {
+
+    // Resolve every family name in one read pass before mutating generic/fallback tables so
+    // shared collections perform a single `sync_shared()` across all name lookups instead of
+    // interleaving reads and writes.
+    let resolved_generics: Vec<(GenericFamily, Vec<FamilyId>)> = plan
+        .generic_families
+        .iter()
+        .filter_map(|(generic_code, names)| {
+            let generic = generic_from_u8(*generic_code)?;
             let resolved = resolve_family_names(collection, names);
-            if !resolved.is_empty() {
-                collection.set_generic_families(generic, resolved.into_iter());
-            }
-        }
+            (!resolved.is_empty()).then_some((generic, resolved))
+        })
+        .collect();
+    let resolved_scripts: Vec<(FallbackKey, Vec<FamilyId>)> = plan
+        .script_fallbacks
+        .iter()
+        .filter_map(|(script_bytes, names)| {
+            let resolved = resolve_family_names(collection, names);
+            (!resolved.is_empty())
+                .then_some((FallbackKey::new(Script::from_bytes(*script_bytes), None), resolved))
+        })
+        .collect();
+
+    for (generic, resolved) in resolved_generics {
+        collection.set_generic_families(generic, resolved.into_iter());
     }
-    for (script_bytes, names) in &plan.script_fallbacks {
-        let resolved = resolve_family_names(collection, names);
-        if !resolved.is_empty() {
-            collection.set_fallbacks(
-                FallbackKey::new(Script::from_bytes(*script_bytes), None),
-                resolved.into_iter(),
+    for (key, resolved) in resolved_scripts {
+        collection.set_fallbacks(key, resolved.into_iter());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generic_emoji_fallback_list_is_capped_at_max_emoji_fallbacks() {
+        let mut families = HashMap::new();
+        let mut id_to_name = HashMap::new();
+        let mut coverage = CollectionCoverage::default();
+        for idx in 0..8 {
+            let name = format!("Color Emoji {idx}");
+            let id = FamilyId::new();
+            id_to_name.insert(id, name.clone());
+            families.insert(
+                name.to_ascii_lowercase(),
+                ScannedFamily {
+                    display_name: name.clone(),
+                    slots: [None, None, None, None],
+                    best_probe_score: 0,
+                    flags: FLAG_COLOR_EMOJI | FLAG_COVERS_EMOJI,
+                    scripts: Vec::new(),
+                },
             );
+            coverage.emoji_candidates.push(FallbackCandidate {
+                family_id: id,
+                family_name: name,
+                alias_rank: None,
+                has_color_emoji_table: true,
+                has_outline_table: false,
+            });
         }
+
+        let plan = build_plan_from_coverage(
+            &families,
+            &id_to_name,
+            &HashMap::new(),
+            &coverage,
+            CacheFingerprint {
+                stamps: Vec::new(),
+                excluded_files: Vec::new(),
+                generic_aliases: Vec::new(),
+            },
+        );
+        let emoji_entry = plan
+            .generic_families
+            .iter()
+            .find(|(code, _)| *code == generic_to_u8(GenericFamily::Emoji))
+            .expect("emoji generic entry must be present");
+        assert_eq!(
+            emoji_entry.1.len(),
+            MAX_EMOJI_FALLBACKS,
+            "GenericFamily::Emoji must be capped at MAX_EMOJI_FALLBACKS"
+        );
     }
 }

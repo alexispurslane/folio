@@ -159,6 +159,8 @@ pub struct ParsedLinuxFontConfig {
     /// Ordered, deduplicated family names for each CSS generic family (`prefer`, `accept`,
     /// `default`).
     pub generic_aliases: HashMap<GenericFamily, Vec<String>>,
+    /// Sorted canonical paths of all Fontconfig XML files merged (including `<include>` targets).
+    pub config_files: Vec<PathBuf>,
 }
 
 /// Font family capability descriptor used to order Linux fallback candidates deterministically.
@@ -212,10 +214,13 @@ pub fn parse_linux_font_config(env: &FontDiscoveryEnv) -> ParsedLinuxFontConfig 
     }
 
     let generic_aliases = extract_generic_aliases(&fc.aliases);
+    let mut config_files: Vec<PathBuf> = fc.config_files.into_iter().collect();
+    config_files.sort();
 
     ParsedLinuxFontConfig {
         font_dirs,
         generic_aliases,
+        config_files,
     }
 }
 
@@ -360,43 +365,22 @@ fn collect_unique_system_font_files(
     let mut seen_files = excluded_canonical_files.clone();
     let mut out = Vec::new();
     for dir in dirs {
-        walk_font_dir(dir, &mut visited_dirs, &mut seen_files, &mut out);
+        crate::fonts::walk_dir_tree(
+            dir,
+            &mut visited_dirs,
+            &mut |_| {},
+            &mut |path| {
+                if is_supported_font_extension(path)
+                    && let Ok(canon_file) = fs::canonicalize(path)
+                    && seen_files.insert(canon_file.clone())
+                {
+                    out.push(canon_file);
+                }
+            },
+        );
     }
     out.sort();
     out
-}
-
-fn walk_font_dir(
-    dir: &Path,
-    visited_dirs: &mut HashSet<PathBuf>,
-    seen_files: &mut HashSet<PathBuf>,
-    out: &mut Vec<PathBuf>,
-) {
-    let Ok(canon_dir) = fs::canonicalize(dir) else {
-        return;
-    };
-    if !visited_dirs.insert(canon_dir) {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = fs::metadata(&path) else {
-            continue;
-        };
-        if meta.is_dir() {
-            walk_font_dir(&path, visited_dirs, seen_files, out);
-        } else if meta.is_file() && is_supported_font_extension(&path) {
-            let Ok(canon_file) = fs::canonicalize(&path) else {
-                continue;
-            };
-            if seen_files.insert(canon_file.clone()) {
-                out.push(canon_file);
-            }
-        }
-    }
 }
 
 fn is_supported_font_extension(path: &Path) -> bool {

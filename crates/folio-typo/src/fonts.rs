@@ -3,12 +3,13 @@
 
 use fontique::{Blob, Collection, CollectionOptions, FontInfoOverride, FontStyle, SourceCache};
 use parley::FontContext;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::Read;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// Built-in prose font families available in Folio.
@@ -202,6 +203,12 @@ pub struct FontLibrary {
     pub ui_family: String,
     pub code_family: String,
     pub math_font_data: Option<Arc<Vec<u8>>>,
+    /// Canonical paths of every font file found in the bundled font directory (including skipped
+    /// duplicate files), shared between startup cache lookup and background discovery.
+    bundled_excluded_paths: Arc<HashSet<PathBuf>>,
+    /// Monotonic counter bumped whenever background system-font registration finishes mutating the
+    /// shared `fontique::Collection`, so every `ParagraphLayoutEngine` invalidates stale caches.
+    font_epoch: Arc<AtomicU64>,
 }
 
 impl FontLibrary {
@@ -215,8 +222,15 @@ impl FontLibrary {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            Self::load_bundled_only(font_dir, false).0
+            Self::load_bundled_only(font_dir, false)
         }
+    }
+
+    /// Returns a monotonic counter incremented whenever background font registration updates the
+    /// shared `fontique::Collection`.
+    #[must_use]
+    pub fn font_epoch(&self) -> u64 {
+        self.font_epoch.load(Ordering::Acquire)
     }
 
     /// Loads bundled fonts for interactive desktop startup without blocking window creation on a
@@ -230,24 +244,37 @@ impl FontLibrary {
         {
             let dir = resolve_default_font_dir();
             let env = crate::linux_fonts::FontDiscoveryEnv::from_process();
-            let (mut lib, excluded) = Self::load_bundled_only(dir.as_deref(), true);
             let cache_path = crate::linux_fonts::default_linux_font_cache_path();
-            if crate::linux_fonts::try_apply_cached_linux_system_fonts(
-                &mut lib.font_cx.collection,
-                &env,
-                &excluded,
-                cache_path.as_deref(),
-            ) {
-                (lib, false)
-            } else {
-                crate::linux_fonts::seed_bundled_generic_fallbacks(&mut lib.font_cx.collection);
-                (lib, true)
-            }
+            Self::load_for_app_with_linux_env(dir.as_deref(), &env, cache_path.as_deref())
         }
         #[cfg(not(target_os = "linux"))]
         {
             (Self::load_default(), false)
         }
+    }
+
+    /// Loads bundled fonts for app startup using an explicit Linux discovery environment and
+    /// fallback cache path.
+    #[cfg(target_os = "linux")]
+    pub fn load_for_app_with_linux_env(
+        font_dir: Option<&Path>,
+        env: &crate::linux_fonts::FontDiscoveryEnv,
+        cache_path: Option<&Path>,
+    ) -> (Self, bool) {
+        // Populate bundled fonts and synchronous cache hit or seeding while `Collection` is still
+        // unshared so startup avoids repeated `CommonData` deep clones, then promote to shared.
+        let mut lib = Self::load_bundled_only(font_dir, true);
+        let cache_hit = crate::linux_fonts::try_apply_cached_linux_system_fonts(
+            &mut lib.font_cx.collection,
+            env,
+            &lib.bundled_excluded_paths,
+            cache_path,
+        );
+        if !cache_hit {
+            crate::linux_fonts::seed_bundled_generic_fallbacks(&mut lib.font_cx.collection);
+        }
+        lib.font_cx.collection.make_shared();
+        (lib, !cache_hit)
     }
 
     /// Completes a cold Linux system-font fallback scan on a background thread and updates the
@@ -257,18 +284,25 @@ impl FontLibrary {
         {
             let env = crate::linux_fonts::FontDiscoveryEnv::from_process();
             let cache_path = crate::linux_fonts::default_linux_font_cache_path();
-            let excluded: std::collections::HashSet<PathBuf> = self
-                .faces
-                .iter()
-                .filter_map(|f| fs::canonicalize(&f.path).ok())
-                .collect();
-            let _ = crate::linux_fonts::load_linux_system_fonts_with_cache(
-                &mut self.font_cx.collection,
-                &env,
-                &excluded,
-                cache_path.as_deref(),
-            );
+            self.finish_background_linux_system_fonts_with_env(&env, cache_path.as_deref());
         }
+    }
+
+    /// Completes a cold Linux system-font fallback scan using an explicit Linux discovery
+    /// environment and fallback cache path.
+    #[cfg(target_os = "linux")]
+    pub fn finish_background_linux_system_fonts_with_env(
+        &mut self,
+        env: &crate::linux_fonts::FontDiscoveryEnv,
+        cache_path: Option<&Path>,
+    ) {
+        let _ = crate::linux_fonts::load_linux_system_fonts_with_cache(
+            &mut self.font_cx.collection,
+            env,
+            &self.bundled_excluded_paths,
+            cache_path,
+        );
+        self.font_epoch.fetch_add(1, Ordering::Release);
     }
 
     /// Loads bundled fonts from `font_dir` and discovers Linux system fonts strictly according to
@@ -278,30 +312,34 @@ impl FontLibrary {
         font_dir: Option<&Path>,
         env: &crate::linux_fonts::FontDiscoveryEnv,
     ) -> Self {
-        let (mut lib, excluded) = Self::load_bundled_only(font_dir, false);
-        crate::linux_fonts::load_linux_system_fonts(&mut lib.font_cx.collection, env, &excluded);
+        let mut lib = Self::load_bundled_only(font_dir, false);
+        crate::linux_fonts::load_linux_system_fonts(
+            &mut lib.font_cx.collection,
+            env,
+            &lib.bundled_excluded_paths,
+        );
         lib
     }
 
-    fn load_bundled_only(
-        font_dir: Option<&Path>,
-        shared_collection: bool,
-    ) -> (Self, std::collections::HashSet<PathBuf>) {
+    fn load_bundled_only(font_dir: Option<&Path>, shared_source_cache: bool) -> Self {
         let mut font_files = Vec::new();
         if let Some(dir) = font_dir {
             collect_font_files(dir, &mut font_files);
         }
         font_files.sort();
 
-        let mut excluded_canonical = std::collections::HashSet::new();
+        let mut excluded_canonical = HashSet::new();
         for path in &font_files {
             if let Ok(canon) = fs::canonicalize(path) {
                 excluded_canonical.insert(canon);
             }
         }
 
+        // Keep `Collection` unshared during bulk bundled registration to avoid per-face mutex
+        // locks and `sync_shared()` deep clones. Callers needing cross-thread sharing call
+        // `collection.make_shared()` after startup seeding completes.
         let mut collection = Collection::new(CollectionOptions {
-            shared: shared_collection,
+            shared: false,
             system_fonts: cfg!(not(target_os = "linux")),
         });
 
@@ -362,22 +400,26 @@ impl FontLibrary {
             }
         }
 
+        let source_cache = if shared_source_cache {
+            SourceCache::new_shared()
+        } else {
+            SourceCache::default()
+        };
         let font_cx = FontContext {
             collection,
-            source_cache: SourceCache::default(),
+            source_cache,
         };
 
-        (
-            Self {
-                font_cx,
-                faces,
-                family_by_preset,
-                ui_family,
-                code_family,
-                math_font_data,
-            },
-            excluded_canonical,
-        )
+        Self {
+            font_cx,
+            faces,
+            family_by_preset,
+            ui_family,
+            code_family,
+            math_font_data,
+            bundled_excluded_paths: Arc::new(excluded_canonical),
+            font_epoch: Arc::new(AtomicU64::new(0)),
+        }
     }
 
     /// Loads fonts from disk without process-wide caching, using `FOLIO_FONT_DIR` if present,
@@ -499,25 +541,62 @@ fn face_style_flags(face: &LoadedFontFace) -> (bool, bool) {
     }
 }
 
-fn collect_font_files(dir: &Path, out: &mut Vec<PathBuf>) {
+/// Recursively visits `dir` and all reachable subdirectories (following symlinks while guarding
+/// against cycles via canonicalized `visited_dirs`), invoking `on_dir` for each canonical
+/// directory and `on_file` for each discovered file path.
+pub(crate) fn walk_dir_tree(
+    dir: &Path,
+    visited_dirs: &mut HashSet<PathBuf>,
+    on_dir: &mut impl FnMut(&Path),
+    on_file: &mut impl FnMut(&Path),
+) {
+    let Ok(canon_dir) = fs::canonicalize(dir) else {
+        return;
+    };
+    if !visited_dirs.insert(canon_dir.clone()) {
+        return;
+    }
+    on_dir(&canon_dir);
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        // Follow symlinks (Nix symlinkJoin creates symlinked subdirectories).
-        let Ok(meta) = fs::metadata(&path) else {
+        let Ok(ft) = entry.file_type() else {
             continue;
         };
-        if meta.is_dir() {
-            collect_font_files(&path, out);
-        } else if meta.is_file()
-            && let Some(ext) = path.extension().and_then(|e| e.to_str())
-            && matches!(ext.to_ascii_lowercase().as_str(), "otf" | "ttf" | "ttc")
-        {
-            out.push(path);
+        // Follow symlinks (Nix symlinkJoin creates symlinked subdirectories), while avoiding
+        // redundant `stat` syscalls on regular files and directories.
+        let (is_dir, is_file) = if ft.is_symlink() {
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            (meta.is_dir(), meta.is_file())
+        } else {
+            (ft.is_dir(), ft.is_file())
+        };
+        if is_dir {
+            walk_dir_tree(&path, visited_dirs, on_dir, on_file);
+        } else if is_file {
+            on_file(&path);
         }
     }
+}
+
+fn collect_font_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let mut visited_dirs = HashSet::new();
+    walk_dir_tree(
+        dir,
+        &mut visited_dirs,
+        &mut |_| {},
+        &mut |path| {
+            if let Some(ext) = path.extension().and_then(|e| e.to_str())
+                && matches!(ext.to_ascii_lowercase().as_str(), "otf" | "ttf" | "ttc")
+            {
+                out.push(path.to_path_buf());
+            }
+        },
+    );
 }
 
 /// Returns portable bundled-font candidate directories relative to an executable path.

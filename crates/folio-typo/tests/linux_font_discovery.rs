@@ -294,7 +294,7 @@ proptest! {
         fs::write(&root_conf, root_xml).unwrap();
 
         let env = FontDiscoveryEnv {
-            fontconfig_file: Some(root_conf),
+            fontconfig_file: Some(root_conf.clone()),
             ..Default::default()
         };
         let parsed = parse_linux_font_config(&env);
@@ -306,9 +306,16 @@ proptest! {
             .chain(root_after.iter())
             .collect();
         let (expected_dirs, expected_aliases) = naive_eval_directives(&ordered, &real_dirs);
+        let mut expected_config_files = vec![
+            fs::canonicalize(&root_conf).unwrap(),
+            fs::canonicalize(conf_d.join("10-first.conf")).unwrap(),
+            fs::canonicalize(conf_d.join("20-second.conf")).unwrap(),
+        ];
+        expected_config_files.sort();
 
         prop_assert_eq!(parsed.font_dirs, expected_dirs);
         prop_assert_eq!(parsed.generic_aliases, expected_aliases);
+        prop_assert_eq!(parsed.config_files, expected_config_files);
     }
 
     #[test]
@@ -1231,4 +1238,604 @@ fn regression_linux_fallback_loader_survives_truncating_mutable_system_font() {
             .expect("registered fallback blob must remain readable after backing file deletion");
         assert_eq!(blob.data(), expected_bytes.as_slice());
     }
+}
+
+#[test]
+fn regression_app_startup_cache_hits_when_bundled_dir_contains_skipped_duplicates() {
+    let bundled_src = bundled_font_dir_from_env();
+    let courier = find_font_file(&bundled_src, "CourierPrime-Regular.ttf");
+    let stix_text = find_font_file(&bundled_src, "STIXTwoText-Regular.otf");
+    let inter = find_font_file(&bundled_src, "InterVariable.ttf");
+
+    let tmp = TempDir::new().expect("tempdir");
+    let bundled_dir = tmp.path().join("bundled");
+    let system_dir = tmp.path().join("system");
+    fs::create_dir_all(&bundled_dir).expect("mkdir bundled");
+    fs::create_dir_all(&system_dir).expect("mkdir system");
+
+    // Include skipped duplicate filenames alongside a normal bundled face (matches Nix bundledFonts).
+    // Use regular files for the skipped duplicates so their canonical paths are distinct from
+    // `system_dir`'s `STIXTwoText-Regular.otf`.
+    symlink(&courier, bundled_dir.join("CourierPrime-Regular.ttf")).expect("link courier");
+    fs::write(
+        bundled_dir.join("Inter.ttc"),
+        fs::read(&inter).expect("read inter"),
+    )
+    .expect("write skipped Inter.ttc");
+    fs::write(
+        bundled_dir.join("STIXTwoText-Regular.ttf"),
+        fs::read(&stix_text).expect("read stix"),
+    )
+    .expect("write skipped stix ttf");
+    fs::write(
+        bundled_dir.join("iAWriterQuattroS-Regular.ttf"),
+        fs::read(&courier).expect("read courier"),
+    )
+    .expect("write skipped quattro static");
+
+    symlink(&stix_text, system_dir.join("STIXTwoText-Regular.otf")).expect("link sys stix");
+
+    let fc_path = tmp.path().join("fonts.conf");
+    fs::write(
+        &fc_path,
+        format!(
+            "<?xml version=\"1.0\"?><fontconfig><dir>{}</dir></fontconfig>",
+            system_dir.display()
+        ),
+    )
+    .expect("write fonts.conf");
+    let cache_path = tmp.path().join("cache").join("fallbacks.json");
+    let env = FontDiscoveryEnv {
+        fontconfig_file: Some(fc_path),
+        ..Default::default()
+    };
+
+    // Launch 1: cold cache miss, followed by background scan persisting the disk cache.
+    let (lib1, needs_bg_1) =
+        FontLibrary::load_for_app_with_linux_env(Some(&bundled_dir), &env, Some(&cache_path));
+    assert!(needs_bg_1, "cold launch with empty cache must request background scan");
+    let mut bg = lib1.clone();
+    bg.finish_background_linux_system_fonts_with_env(&env, Some(&cache_path));
+    assert!(cache_path.is_file(), "background scan must persist cache file");
+
+    // Launch 2: identical bundled dir and system dir MUST hit the on-disk cache immediately.
+    let (mut lib2, needs_bg_2) =
+        FontLibrary::load_for_app_with_linux_env(Some(&bundled_dir), &env, Some(&cache_path));
+    assert!(
+        !needs_bg_2,
+        "warm launch with skipped duplicates in bundled_dir must hit disk cache (TYPO-02)"
+    );
+    assert!(
+        lib2.font_cx.collection.family_id("STIX Two Text").is_some(),
+        "warm cache hit must register system fallback family synchronously"
+    );
+}
+
+#[test]
+fn regression_linux_fallback_cache_invalidates_on_nested_dir_xml_include_and_winning_file() {
+    use folio_typo::{LinuxFallbackCacheOutcome, load_linux_system_fonts_with_cache};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let bundled = bundled_font_dir_from_env();
+    let courier = find_font_file(&bundled, "CourierPrime-Regular.ttf");
+    let stix_text = find_font_file(&bundled, "STIXTwoText-Regular.otf");
+    let inter = find_font_file(&bundled, "InterVariable.ttf");
+
+    let tmp = TempDir::new().expect("tempdir");
+    let sys_root = tmp.path().join("sysfonts");
+    let nested_dir = sys_root.join("nested");
+    fs::create_dir_all(&nested_dir).expect("mkdir nested");
+    let sample_copy = nested_dir.join("Sample.ttf");
+    fs::write(&sample_copy, fs::read(&courier).expect("read courier"))
+        .expect("write writable courier copy into nested");
+    // Pin nested_dir mtime into the past so later file creation advances it deterministically
+    // without sleeping.
+    let old_time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    fs::File::open(&nested_dir)
+        .expect("open nested_dir")
+        .set_modified(old_time)
+        .expect("set nested_dir mtime");
+
+    let included_conf = tmp.path().join("included.conf");
+    fs::write(
+        &included_conf,
+        format!(
+            "<?xml version=\"1.0\"?>\n\
+             <fontconfig>\n\
+               <dir>{}</dir>\n\
+               <alias>\n\
+                 <family>sans-serif</family>\n\
+                 <prefer><family>Courier Prime</family></prefer>\n\
+               </alias>\n\
+             </fontconfig>\n",
+            sys_root.display()
+        ),
+    )
+    .expect("write included.conf");
+
+    let root_conf = tmp.path().join("root.conf");
+    fs::write(
+        &root_conf,
+        format!(
+            "<?xml version=\"1.0\"?>\n\
+             <fontconfig>\n\
+               <include>{}</include>\n\
+             </fontconfig>\n",
+            included_conf.display()
+        ),
+    )
+    .expect("write root.conf");
+
+    let cache_path = tmp.path().join("cache").join("fallbacks.json");
+    let env = FontDiscoveryEnv {
+        fontconfig_file: Some(root_conf),
+        ..Default::default()
+    };
+    let excluded = HashSet::new();
+
+    // Parsed config must expose both root.conf and included.conf.
+    let parsed = parse_linux_font_config(&env);
+    assert!(
+        parsed
+            .config_files
+            .contains(&fs::canonicalize(&included_conf).unwrap()),
+        "parsed.config_files must include XML <include> targets"
+    );
+
+    let new_col = || {
+        fontique::Collection::new(fontique::CollectionOptions {
+            shared: false,
+            system_fonts: false,
+        })
+    };
+
+    // Cold scan + warm hit baseline.
+    let mut col = new_col();
+    assert_eq!(
+        load_linux_system_fonts_with_cache(&mut col, &env, &excluded, Some(&cache_path)),
+        LinuxFallbackCacheOutcome::CacheMissScanned
+    );
+    let mut col = new_col();
+    assert_eq!(
+        load_linux_system_fonts_with_cache(&mut col, &env, &excluded, Some(&cache_path)),
+        LinuxFallbackCacheOutcome::CacheHit
+    );
+
+    // Subcase A: Adding a font inside a nested subdirectory must invalidate the cache.
+    fs::copy(&stix_text, nested_dir.join("STIXTwoText-Regular.otf"))
+        .expect("copy stix into nested");
+    let mut col = new_col();
+    assert_eq!(
+        load_linux_system_fonts_with_cache(&mut col, &env, &excluded, Some(&cache_path)),
+        LinuxFallbackCacheOutcome::CacheMissScanned,
+        "adding a font in a nested subdirectory must invalidate the cache"
+    );
+    assert!(
+        col.family_id("STIX Two Text").is_some(),
+        "rescanned collection must contain font added to nested subdirectory"
+    );
+
+    // Subcase B: Editing an <include> target (without touching root.conf) must invalidate cache.
+    fs::copy(&inter, nested_dir.join("InterVariable.ttf")).expect("copy inter into nested");
+    let mut col = new_col();
+    let _ = load_linux_system_fonts_with_cache(&mut col, &env, &excluded, Some(&cache_path));
+    fs::write(
+        &included_conf,
+        format!(
+            "<?xml version=\"1.0\"?>\n\
+             <fontconfig>\n\
+               <!-- comment bumping included.conf size -->\n\
+               <dir>{}</dir>\n\
+               <alias>\n\
+                 <family>sans-serif</family>\n\
+                 <prefer><family>Inter Variable</family><family>STIX Two Text</family></prefer>\n\
+               </alias>\n\
+             </fontconfig>\n",
+            sys_root.display()
+        ),
+    )
+    .expect("edit included.conf");
+    let mut col = new_col();
+    assert_eq!(
+        load_linux_system_fonts_with_cache(&mut col, &env, &excluded, Some(&cache_path)),
+        LinuxFallbackCacheOutcome::CacheMissScanned,
+        "editing an XML <include> file must invalidate the cache"
+    );
+
+    // Subcase C: Overwriting a winning font file in place without changing parent dir mtime
+    // must invalidate the cache.
+    let stix_bytes = fs::read(&stix_text).expect("read stix");
+    fs::write(&sample_copy, &stix_bytes).expect("overwrite winning Sample.ttf in place");
+    let mut col = new_col();
+    assert_eq!(
+        load_linux_system_fonts_with_cache(&mut col, &env, &excluded, Some(&cache_path)),
+        LinuxFallbackCacheOutcome::CacheMissScanned,
+        "overwriting a winning font file in place must invalidate the cache"
+    );
+}
+
+#[test]
+fn regression_linux_fallback_cache_invalidates_on_generic_aliases_change_with_identical_stamp() {
+    use folio_typo::{LinuxFallbackCacheOutcome, load_linux_system_fonts_with_cache};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let bundled = bundled_font_dir_from_env();
+    let stix_text = find_font_file(&bundled, "STIXTwoText-Regular.otf");
+    let inter = find_font_file(&bundled, "InterVariable.ttf");
+
+    let tmp = TempDir::new().expect("tempdir");
+    let sys_root = tmp.path().join("sysfonts");
+    fs::create_dir_all(&sys_root).expect("mkdir sysfonts");
+    symlink(&stix_text, sys_root.join("STIXTwoText-Regular.otf")).expect("link stix");
+    symlink(&inter, sys_root.join("InterVariable.ttf")).expect("link inter");
+
+    let old_time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let conf_path = tmp.path().join("fonts.conf");
+    let alias_a = format!(
+        "<?xml version=\"1.0\"?>\n\
+         <fontconfig>\n\
+           <dir>{}</dir>\n\
+           <alias>\n\
+             <family>sans-serif</family>\n\
+             <prefer><family>Inter Variable</family><family>STIX Two Text</family></prefer>\n\
+           </alias>\n\
+         </fontconfig>\n",
+        sys_root.display()
+    );
+    let alias_b = format!(
+        "<?xml version=\"1.0\"?>\n\
+         <fontconfig>\n\
+           <dir>{}</dir>\n\
+           <alias>\n\
+             <family>sans-serif</family>\n\
+             <prefer><family>STIX Two Text</family><family>Inter Variable</family></prefer>\n\
+           </alias>\n\
+         </fontconfig>\n",
+        sys_root.display()
+    );
+    assert_eq!(
+        alias_a.len(),
+        alias_b.len(),
+        "test setup requires identical XML byte length"
+    );
+
+    let cache_path = tmp.path().join("cache").join("fallbacks.json");
+    let env = FontDiscoveryEnv {
+        fontconfig_file: Some(conf_path.clone()),
+        ..Default::default()
+    };
+    let excluded = HashSet::new();
+
+    fs::write(&conf_path, &alias_a).expect("write alias_a");
+    fs::File::open(&conf_path)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+    let mut col1 = fontique::Collection::new(fontique::CollectionOptions {
+        shared: false,
+        system_fonts: false,
+    });
+    assert_eq!(
+        load_linux_system_fonts_with_cache(&mut col1, &env, &excluded, Some(&cache_path)),
+        LinuxFallbackCacheOutcome::CacheMissScanned
+    );
+
+    fs::write(&conf_path, &alias_b).expect("write alias_b");
+    fs::File::open(&conf_path)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+    let mut col2 = fontique::Collection::new(fontique::CollectionOptions {
+        shared: false,
+        system_fonts: false,
+    });
+    assert_eq!(
+        load_linux_system_fonts_with_cache(&mut col2, &env, &excluded, Some(&cache_path)),
+        LinuxFallbackCacheOutcome::CacheMissScanned,
+        "changing generic_aliases with identical mtime and byte length must invalidate the cache"
+    );
+    let stix_id = col2.family_id("STIX Two Text").unwrap();
+    let greek_first = col2
+        .fallback_families(FallbackKey::new(Script::from_bytes(*b"Grek"), None))
+        .next();
+    assert_eq!(
+        greek_first,
+        Some(stix_id),
+        "rescanned fallback priority must reflect updated generic_aliases order"
+    );
+}
+
+#[test]
+fn regression_background_system_fonts_invalidate_paragraph_layout_para_cache() {
+    let bundled_src = bundled_font_dir_from_env();
+    let courier = find_font_file(&bundled_src, "CourierPrime-Regular.ttf");
+    let stix_text = find_font_file(&bundled_src, "STIXTwoText-Regular.otf");
+
+    let tmp = TempDir::new().expect("tempdir");
+    let bundled_dir = tmp.path().join("bundled");
+    let system_dir = tmp.path().join("system");
+    fs::create_dir_all(&bundled_dir).expect("mkdir bundled");
+    fs::create_dir_all(&system_dir).expect("mkdir system");
+    symlink(&courier, bundled_dir.join("CourierPrime-Regular.ttf")).expect("link courier");
+    symlink(&stix_text, system_dir.join("STIXTwoText-Regular.otf")).expect("link stix");
+
+    let fc_path = tmp.path().join("fonts.conf");
+    fs::write(
+        &fc_path,
+        format!(
+            "<?xml version=\"1.0\"?><fontconfig><dir>{}</dir></fontconfig>",
+            system_dir.display()
+        ),
+    )
+    .expect("write fonts.conf");
+    let cache_path = tmp.path().join("cache").join("fallbacks.json");
+    let env = FontDiscoveryEnv {
+        fontconfig_file: Some(fc_path),
+        ..Default::default()
+    };
+
+    let (lib, needs_bg) =
+        FontLibrary::load_for_app_with_linux_env(Some(&bundled_dir), &env, Some(&cache_path));
+    assert!(needs_bg);
+    let epoch_before = lib.font_epoch();
+
+    let typo = TypographyConfig {
+        article_font: ArticleFont::CourierPrime,
+        ..TypographyConfig::default()
+    };
+    let mut engine_auto = ParagraphLayoutEngine::new(lib.clone());
+    let mut engine_explicit = ParagraphLayoutEngine::new(lib.clone());
+
+    // Prime para_cache on both engines before background system fonts finish loading.
+    let before_auto = engine_auto.layout_plain_cached("Ψ", &typo);
+    assert!(
+        before_auto
+            .lines
+            .iter()
+            .flat_map(|l| l.glyphs.iter())
+            .all(|g| g.glyph_id == 0),
+        "pre-scan bundled Courier Prime must produce .notdef for 'Ψ'"
+    );
+    let _ = engine_explicit.layout_plain_cached("Ψ", &typo);
+
+    // Background scan registers STIX Two Text into the shared Collection and bumps font_epoch.
+    let mut bg = lib.clone();
+    bg.finish_background_linux_system_fonts_with_env(&env, Some(&cache_path));
+    assert!(
+        lib.font_epoch() > epoch_before,
+        "finish_background_linux_system_fonts must increment shared font_epoch"
+    );
+
+    // Engine 1 (e.g. HeightConvergenceWorker) automatically invalidates para_cache via font_epoch.
+    let after_auto = engine_auto.layout_plain_cached("Ψ", &typo);
+    let auto_gid = after_auto
+        .lines
+        .iter()
+        .flat_map(|l| l.glyphs.iter())
+        .next()
+        .expect("glyph after background load")
+        .glyph_id;
+    assert_ne!(
+        auto_gid, 0,
+        "layout_plain_cached must not return stale pre-scan .notdef from para_cache"
+    );
+
+    // Engine 2 explicitly cleared on SystemFontsReady also resolves 'Ψ' cleanly.
+    engine_explicit.clear_caches();
+    let after_explicit = engine_explicit.layout_plain_cached("Ψ", &typo);
+    let explicit_gid = after_explicit
+        .lines
+        .iter()
+        .flat_map(|l| l.glyphs.iter())
+        .next()
+        .expect("glyph after explicit clear_caches")
+        .glyph_id;
+    assert_ne!(
+        explicit_gid, 0,
+        "clear_caches must evict stale pre-scan entries from para_cache"
+    );
+
+    // Verify clear_caches itself invalidates para_cache even when collection mutates directly
+    // without incrementing font_epoch.
+    let (direct_lib, _) =
+        FontLibrary::load_for_app_with_linux_env(Some(&bundled_dir), &env, None);
+    let mut direct_engine = ParagraphLayoutEngine::new(direct_lib.clone());
+    let direct_before = direct_engine.layout_plain_cached("Ψ", &typo);
+    assert!(
+        direct_before
+            .lines
+            .iter()
+            .flat_map(|l| l.glyphs.iter())
+            .all(|g| g.glyph_id == 0)
+    );
+    let mut direct_bg = direct_lib;
+    folio_typo::load_linux_system_fonts(
+        &mut direct_bg.font_cx.collection,
+        &env,
+        &HashSet::new(),
+    );
+    direct_engine.clear_caches();
+    let direct_after = direct_engine.layout_plain_cached("Ψ", &typo);
+    let direct_gid = direct_after
+        .lines
+        .iter()
+        .flat_map(|l| l.glyphs.iter())
+        .next()
+        .expect("glyph after direct mutation + clear_caches")
+        .glyph_id;
+    assert_ne!(
+        direct_gid, 0,
+        "explicit clear_caches must clear para_cache independently of font_epoch"
+    );
+}
+
+#[test]
+fn regression_cache_writes_are_race_free_and_clean_up_tmp_files_on_error() {
+    use folio_typo::load_linux_system_fonts_with_cache;
+
+    let bundled = bundled_font_dir_from_env();
+    let courier = find_font_file(&bundled, "CourierPrime-Regular.ttf");
+
+    let tmp = TempDir::new().expect("tempdir");
+    let sys_dir = tmp.path().join("sysfonts");
+    fs::create_dir_all(&sys_dir).expect("mkdir sysfonts");
+    symlink(&courier, sys_dir.join("CourierPrime-Regular.ttf")).expect("link courier");
+
+    let fc_path = tmp.path().join("fonts.conf");
+    fs::write(
+        &fc_path,
+        format!(
+            "<?xml version=\"1.0\"?><fontconfig><dir>{}</dir></fontconfig>",
+            sys_dir.display()
+        ),
+    )
+    .expect("write fonts.conf");
+    let env = FontDiscoveryEnv {
+        fontconfig_file: Some(fc_path),
+        ..Default::default()
+    };
+
+    // Part 1: When rename fails (cache_path is an existing directory), no orphan .tmp file leaks.
+    let err_parent = tmp.path().join("err_cache_parent");
+    let dir_blocking_cache = err_parent.join("fallbacks.json");
+    fs::create_dir_all(&dir_blocking_cache).expect("mkdir blocking dir");
+    let mut col = fontique::Collection::new(fontique::CollectionOptions {
+        shared: false,
+        system_fonts: false,
+    });
+    let _ = load_linux_system_fonts_with_cache(
+        &mut col,
+        &env,
+        &HashSet::new(),
+        Some(&dir_blocking_cache),
+    );
+    let leaked_tmps: Vec<PathBuf> = fs::read_dir(&err_parent)
+        .expect("read err_parent")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".tmp"))
+        })
+        .collect();
+    assert!(
+        leaked_tmps.is_empty(),
+        "failed atomic cache write must remove its temporary file; found: {leaked_tmps:?}"
+    );
+
+    // Part 2: Concurrent same-PID threads writing the same cache path never corrupt JSON or leak
+    // temporary files.
+    let race_dir = tmp.path().join("race_cache");
+    let cache_path = race_dir.join("fallbacks.json");
+    for _round in 0..4 {
+        let _ = fs::remove_file(&cache_path);
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                let env_ref = &env;
+                let cache_ref = &cache_path;
+                scope.spawn(move || {
+                    let mut col = fontique::Collection::new(fontique::CollectionOptions {
+                        shared: false,
+                        system_fonts: false,
+                    });
+                    let _ = load_linux_system_fonts_with_cache(
+                        &mut col,
+                        env_ref,
+                        &HashSet::new(),
+                        Some(cache_ref),
+                    );
+                });
+            }
+        });
+        let raw = fs::read(&cache_path).expect("cache file must exist after concurrent writes");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&raw).expect("cache file must remain valid JSON");
+        assert!(parsed.is_object());
+    }
+    let race_tmps: Vec<PathBuf> = fs::read_dir(&race_dir)
+        .expect("read race_dir")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".tmp"))
+        })
+        .collect();
+    assert!(
+        race_tmps.is_empty(),
+        "concurrent cache writes must leave no orphan .tmp files; found: {race_tmps:?}"
+    );
+}
+
+#[test]
+fn regression_bundled_and_system_font_dir_symlink_cycles_do_not_overflow_stack() {
+    use folio_typo::{LinuxFallbackCacheOutcome, load_linux_system_fonts_with_cache};
+
+    let bundled_src = bundled_font_dir_from_env();
+    let courier = find_font_file(&bundled_src, "CourierPrime-Regular.ttf");
+
+    let tmp = TempDir::new().expect("tempdir");
+    let bundled_dir = tmp.path().join("bundled");
+    let sys_dir = tmp.path().join("sysfonts");
+    fs::create_dir_all(&bundled_dir).expect("mkdir bundled");
+    fs::create_dir_all(&sys_dir).expect("mkdir sysfonts");
+
+    symlink(&courier, bundled_dir.join("CourierPrime-Regular.ttf")).expect("link courier");
+    symlink(&bundled_dir, bundled_dir.join("self_loop")).expect("create bundled symlink cycle");
+
+    symlink(&courier, sys_dir.join("SysCourier.ttf")).expect("link sys courier");
+    symlink(&sys_dir, sys_dir.join("sys_loop")).expect("create system symlink cycle");
+
+    let empty_conf = tmp.path().join("empty.conf");
+    fs::write(&empty_conf, "<?xml version=\"1.0\"?><fontconfig></fontconfig>").unwrap();
+    let lib = FontLibrary::load_from_dir_with_linux_env(
+        Some(&bundled_dir),
+        &FontDiscoveryEnv {
+            fontconfig_file: Some(empty_conf),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        lib.family_name(ArticleFont::CourierPrime),
+        "Courier Prime",
+        "bundled directory with symlink cycle must still discover Courier Prime without overflowing stack"
+    );
+    assert_eq!(
+        lib.faces.len(),
+        1,
+        "symlink cycle in bundled_dir must not revisit directory or register duplicate faces"
+    );
+
+    let sys_conf = tmp.path().join("sys.conf");
+    fs::write(
+        &sys_conf,
+        format!(
+            "<?xml version=\"1.0\"?><fontconfig><dir>{}</dir></fontconfig>",
+            sys_dir.display()
+        ),
+    )
+    .unwrap();
+    let cache_path = tmp.path().join("cache").join("fallbacks.json");
+    let env = FontDiscoveryEnv {
+        fontconfig_file: Some(sys_conf),
+        ..Default::default()
+    };
+    let mut col1 = fontique::Collection::new(fontique::CollectionOptions {
+        shared: false,
+        system_fonts: false,
+    });
+    assert_eq!(
+        load_linux_system_fonts_with_cache(&mut col1, &env, &HashSet::new(), Some(&cache_path)),
+        LinuxFallbackCacheOutcome::CacheMissScanned
+    );
+    let mut col2 = fontique::Collection::new(fontique::CollectionOptions {
+        shared: false,
+        system_fonts: false,
+    });
+    assert_eq!(
+        load_linux_system_fonts_with_cache(&mut col2, &env, &HashSet::new(), Some(&cache_path)),
+        LinuxFallbackCacheOutcome::CacheHit
+    );
 }
