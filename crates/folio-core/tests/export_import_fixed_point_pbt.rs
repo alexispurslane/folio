@@ -1601,6 +1601,20 @@ proptest! {
 }
 
 #[test]
+fn regression_fdx_illegal_xml_vertical_tab_reaches_one_step_fixed_point() {
+    // Regression from proptest seed generating `*\u{b}¡*`: illegal XML 1.0 whitespace (`\u{b}`)
+    // must be stripped before inline style parsing so round 1 and round 2 agree.
+    let doc = DocumentBuffer::from_blocks(vec![BlockData::script(
+        ScriptElementKind::Action,
+        "*\u{b}¡*",
+    )]);
+    let export_1 = export_fdx(&doc, false);
+    let import_1 = import_fdx(&export_1).expect("first FDX import");
+    let export_2 = export_fdx(&import_1, false);
+    assert_eq!(export_2, export_1);
+}
+
+#[test]
 fn markdown_uses_visible_commonmark_escaping_for_sigils() {
     // 1. Normal portable blocks emit standard Markdown with zero escaping and zero raw comments.
     let clean_doc = DocumentBuffer::from_blocks(vec![

@@ -3,7 +3,7 @@
 
 use super::xml::{
     XmlElement, XmlNode, collect_element_text, collect_plain_text, parse_xml_document,
-    write_xml_escaped,
+    strip_illegal_xml10_chars, write_xml_escaped,
 };
 use crate::document::{
     AnnotatedBlock, BlockComment, BlockData, BlockFlags, DocumentBuffer, DocumentMetadata,
@@ -329,7 +329,8 @@ fn write_fdx_paragraph(
 
     let raw_text = block.data.editable_text();
     let single_line = crate::document::collapse_line_breaks_to_space(&raw_text);
-    let text = strip_entity_tags_to_display(&single_line);
+    let stripped = strip_entity_tags_to_display(&single_line);
+    let text = strip_illegal_xml10_chars(&stripped);
     let runs = parse_inline_style_runs(&text);
     if runs.is_empty() {
         out.push_str(indent);

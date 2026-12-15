@@ -73,6 +73,14 @@ fn is_valid_xml10_char(ch: char) -> bool {
     )
 }
 
+pub(super) fn strip_illegal_xml10_chars(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.chars().all(is_valid_xml10_char) {
+        std::borrow::Cow::Borrowed(s)
+    } else {
+        std::borrow::Cow::Owned(s.chars().filter(|&ch| is_valid_xml10_char(ch)).collect())
+    }
+}
+
 pub(super) fn write_xml_escaped(s: &str, out: &mut String) {
     for ch in s.chars() {
         match ch {
