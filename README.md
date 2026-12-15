@@ -75,7 +75,8 @@ Folio includes native screenwriting inside the same Markdown buffer, formatted w
 
 An off-thread two-pass `EntityIndexWorker` tracks recurring people, places, ideas, and terms across both prose drafts and screenplays.
 
-- Four entity categories: manage `Characters`, `Locations`, `Concepts`, and `Terms` in YAML frontmatter through the Document Metadata card or the Entities drawer. Tag mentions inline with `[[` autocomplete, and click any dotted-underlined entity tag to inspect it.
+- Define once, match everywhere: type `[[` inline to define a new entity on first use and pick its category (`Character`, `Location`, `Concept`, or `Term`) right in the autocomplete popup. The full workflow stays available even in focus mode. After you define an entity, Folio finds every plain-prose reference to it and to any aliases configured in the sidebar automatically. You only need `[[` again for a defined entity when you want autocomplete, and clicking any dotted-underlined tag opens its inspector.
+- Sidebar and frontmatter management: organize all four categories (`Characters`, `Locations`, `Concepts`, and `Terms`) and their aliases in the Entities drawer or in YAML frontmatter through the Document Metadata card.
 - Entity Focus Pass: activate Focus on an entity to keep matching blocks at full contrast and dim the rest of the manuscript. A centered stepper bar jumps between mentions.
 - Semantic Rename: rename an entity and its aliases across the whole manuscript from the Edit Entity modal in one atomic undoable edit.
 
