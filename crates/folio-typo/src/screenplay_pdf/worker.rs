@@ -5,7 +5,7 @@ use super::{
     PaperSize, ScreenplayPageBreakMap, ScreenplayPdfOptions,
     compute_screenplay_page_breaks_cancellable,
 };
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, unbounded};
 use folio_core::{DocIndexSubscriber, DocumentEvent, DocumentSnapshot, EditOrigin, EvalCancelToken};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -29,6 +29,7 @@ struct PaginationRequest {
 enum PaginationCommand {
     Compute(PaginationRequest),
     ForgetDoc { seq: u64, doc_id: u64 },
+    RepaginateAll { seq: u64, paper: PaperSize },
 }
 
 /// Independent background worker subscribing to `DocumentIndexHub` to compute export-accurate
@@ -80,13 +81,24 @@ impl ScreenplayPaginationWorker {
         }
     }
 
-    /// Updates the paper size used for subsequent pagination passes.
+    /// Updates the paper size used for subsequent pagination passes and repaginates open
+    /// screenplay documents when the paper size changes.
     pub fn set_paper_size(&self, paper: PaperSize) {
         let code = match paper {
             PaperSize::UsLetter => 0,
             PaperSize::A4 => 1,
         };
-        self.paper.store(code, Ordering::Release);
+        let prev = self.paper.swap(code, Ordering::AcqRel);
+        if prev != code {
+            let seq = self.submitted_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            if self
+                .tx
+                .send(PaginationCommand::RepaginateAll { seq, paper })
+                .is_err()
+            {
+                self.completed_seq.store(seq, Ordering::Release);
+            }
+        }
     }
 
     /// Returns the currently configured paper size.
@@ -133,22 +145,86 @@ impl DocIndexSubscriber for ScreenplayPaginationWorker {
     }
 }
 
-fn apply_pagination_cmd(
-    cmd: PaginationCommand,
-    pending_by_doc: &mut HashMap<u64, PaginationRequest>,
-    last_published: &mut HashMap<u64, Arc<ScreenplayPageBreakMap>>,
-    max_seen_seq: &mut u64,
-) {
-    match cmd {
-        PaginationCommand::Compute(req) => {
-            *max_seen_seq = (*max_seen_seq).max(req.seq);
-            pending_by_doc.insert(req.doc_id, req);
+#[derive(Default)]
+struct WorkerLoopState {
+    pending_by_doc: HashMap<u64, PaginationRequest>,
+    last_published: HashMap<u64, Arc<ScreenplayPageBreakMap>>,
+    last_snapshots: HashMap<u64, DocumentSnapshot>,
+    max_seen_seq: u64,
+}
+
+impl WorkerLoopState {
+    fn apply_cmd(&mut self, cmd: PaginationCommand) {
+        match cmd {
+            PaginationCommand::Compute(req) => {
+                self.max_seen_seq = self.max_seen_seq.max(req.seq);
+                self.pending_by_doc.insert(req.doc_id, req);
+            }
+            PaginationCommand::ForgetDoc { seq, doc_id } => {
+                self.max_seen_seq = self.max_seen_seq.max(seq);
+                self.pending_by_doc.remove(&doc_id);
+                self.last_published.remove(&doc_id);
+                self.last_snapshots.remove(&doc_id);
+            }
+            PaginationCommand::RepaginateAll { seq, paper } => {
+                self.max_seen_seq = self.max_seen_seq.max(seq);
+                for req in self.pending_by_doc.values_mut() {
+                    req.paper = paper;
+                    req.seq = seq;
+                }
+                for (&doc_id, snap) in &self.last_snapshots {
+                    self.pending_by_doc
+                        .entry(doc_id)
+                        .or_insert_with(|| PaginationRequest {
+                            seq,
+                            doc_id,
+                            snapshot: snap.clone(),
+                            paper,
+                        });
+                }
+            }
         }
-        PaginationCommand::ForgetDoc { seq, doc_id } => {
-            *max_seen_seq = (*max_seen_seq).max(seq);
-            pending_by_doc.remove(&doc_id);
-            last_published.remove(&doc_id);
+    }
+
+    fn drain_ready(&mut self, rx: &Receiver<PaginationCommand>) -> bool {
+        loop {
+            match rx.try_recv() {
+                Ok(more) => self.apply_cmd(more),
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Disconnected) => return false,
+            }
         }
+    }
+
+    fn record_and_publish(
+        &mut self,
+        req: &PaginationRequest,
+        map: ScreenplayPageBreakMap,
+        on_published: &RwLock<Option<PaginationPublishedCallback>>,
+    ) {
+        let is_empty = map.runs.is_empty() && map.anchors.is_empty();
+        if is_empty {
+            self.last_snapshots.remove(&req.doc_id);
+        } else {
+            self.last_snapshots.insert(req.doc_id, req.snapshot.clone());
+        }
+        let should_publish = match self.last_published.get(&req.doc_id) {
+            None => !is_empty,
+            Some(prev) => prev.as_ref() != &map,
+        };
+        if !should_publish {
+            return;
+        }
+        let Some(cb) = on_published.read().ok().and_then(|g| g.clone()) else {
+            return;
+        };
+        let arc_map = Arc::new(map);
+        if is_empty {
+            self.last_published.remove(&req.doc_id);
+        } else {
+            self.last_published.insert(req.doc_id, Arc::clone(&arc_map));
+        }
+        cb(req.doc_id, req.snapshot.version, req.paper, arc_map);
     }
 }
 
@@ -158,47 +234,36 @@ fn run_pagination_loop(
     completed_seq: Arc<AtomicU64>,
     on_published: Arc<RwLock<Option<PaginationPublishedCallback>>>,
 ) {
-    let mut pending_by_doc: HashMap<u64, PaginationRequest> = HashMap::new();
-    let mut last_published: HashMap<u64, Arc<ScreenplayPageBreakMap>> = HashMap::new();
-    let mut max_seen_seq = 0u64;
+    let mut state = WorkerLoopState::default();
 
     loop {
-        if pending_by_doc.is_empty() {
+        if state.pending_by_doc.is_empty() {
             let Ok(first) = rx.recv() else {
                 break;
             };
-            apply_pagination_cmd(
-                first,
-                &mut pending_by_doc,
-                &mut last_published,
-                &mut max_seen_seq,
-            );
+            state.apply_cmd(first);
         }
 
-        while let Ok(more) = rx.try_recv() {
-            apply_pagination_cmd(
-                more,
-                &mut pending_by_doc,
-                &mut last_published,
-                &mut max_seen_seq,
-            );
+        if !state.drain_ready(&rx) {
+            break;
         }
 
-        let Some(next_doc_id) = pending_by_doc
+        let Some(next_doc_id) = state
+            .pending_by_doc
             .values()
             .max_by_key(|r| r.seq)
             .map(|r| r.doc_id)
         else {
             if rx.is_empty() {
-                completed_seq.store(max_seen_seq, Ordering::Release);
+                completed_seq.store(state.max_seen_seq, Ordering::Release);
             }
             continue;
         };
-        let Some(req) = pending_by_doc.remove(&next_doc_id) else {
+        let Some(req) = state.pending_by_doc.remove(&next_doc_id) else {
             continue;
         };
 
-        let cancel = EvalCancelToken::when_neq(Arc::clone(&submitted_seq), max_seen_seq);
+        let cancel = EvalCancelToken::when_neq(Arc::clone(&submitted_seq), state.max_seen_seq);
         let opts = ScreenplayPdfOptions {
             paper: req.paper,
             ..ScreenplayPdfOptions::default()
@@ -206,30 +271,67 @@ fn run_pagination_loop(
         if let Some(map) =
             compute_screenplay_page_breaks_cancellable(&req.snapshot, &opts, &cancel)
         {
-            let is_empty = map.runs.is_empty() && map.anchors.is_empty();
-            let should_publish = match last_published.get(&req.doc_id) {
-                None => !is_empty,
-                Some(prev) => prev.as_ref() != &map,
-            };
-            if should_publish {
-                let arc_map = Arc::new(map);
-                if is_empty {
-                    last_published.remove(&req.doc_id);
-                } else {
-                    last_published.insert(req.doc_id, Arc::clone(&arc_map));
-                }
-                let cb = on_published.read().ok().and_then(|g| g.clone());
-                if let Some(cb) = cb {
-                    cb(req.doc_id, req.snapshot.version, req.paper, arc_map);
-                }
-            }
-            if pending_by_doc.is_empty() && rx.is_empty() {
-                completed_seq.store(max_seen_seq, Ordering::Release);
+            state.record_and_publish(&req, map, &on_published);
+            if state.pending_by_doc.is_empty() && rx.is_empty() {
+                completed_seq.store(state.max_seen_seq, Ordering::Release);
             }
         } else {
             // Re-queue so another document's work is never lost if a different doc triggered cancel;
-            // a newer event for `req.doc_id` overwrites this entry on the next `try_recv` drain.
-            pending_by_doc.insert(req.doc_id, req);
+            // a newer event for `req.doc_id` overwrites this entry on the next drain.
+            state.pending_by_doc.insert(req.doc_id, req);
+            // Block cleanly if a sender bumped `submitted_seq` and has not yet delivered its command,
+            // avoiding busy-spin and exiting immediately if the sender disconnected.
+            if rx.is_empty() && submitted_seq.load(Ordering::Acquire) != state.max_seen_seq {
+                let Ok(next_cmd) = rx.recv() else {
+                    break;
+                };
+                state.apply_cmd(next_cmd);
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use folio_core::{BlockData, DocumentBuffer, ScriptElementKind};
+    use std::time::Duration;
+
+    #[test]
+    fn typo17_disconnected_channel_with_stale_seq_exits_without_livelock() {
+        let (tx, rx) = unbounded::<PaginationCommand>();
+        // Simulate a sender incrementing submitted_seq to 2, sending only seq 1, and then
+        // dropping `tx` (e.g. panic or drop mid-send) while pending_by_doc holds doc 1.
+        let submitted_seq = Arc::new(AtomicU64::new(2));
+        let completed_seq = Arc::new(AtomicU64::new(0));
+        let on_published: Arc<RwLock<Option<PaginationPublishedCallback>>> =
+            Arc::new(RwLock::new(None));
+
+        let doc = DocumentBuffer::from_blocks(vec![
+            BlockData::script(ScriptElementKind::SceneHeading, "INT. LAB - DAY"),
+            BlockData::script(ScriptElementKind::Action, "Test line."),
+        ]);
+        tx.send(PaginationCommand::Compute(PaginationRequest {
+            seq: 1,
+            doc_id: 1,
+            snapshot: doc.snapshot(),
+            paper: PaperSize::UsLetter,
+        }))
+        .unwrap();
+        drop(tx);
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let submitted_bg = Arc::clone(&submitted_seq);
+        let completed_bg = Arc::clone(&completed_seq);
+        let on_pub_bg = Arc::clone(&on_published);
+        std::thread::spawn(move || {
+            run_pagination_loop(rx, submitted_bg, completed_bg, on_pub_bg);
+            let _ = done_tx.send(());
+        });
+
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(500)).is_ok(),
+            "run_pagination_loop livelocked after channel disconnected with submitted_seq != max_seen_seq"
+        );
     }
 }

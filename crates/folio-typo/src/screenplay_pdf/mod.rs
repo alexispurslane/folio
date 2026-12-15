@@ -9,6 +9,7 @@
 
 mod paginator;
 mod pdf_encode;
+mod ttf_subset;
 mod worker;
 
 pub use worker::{PaginationPublishedCallback, ScreenplayPaginationWorker};
@@ -184,10 +185,13 @@ pub(crate) fn compute_screenplay_page_breaks_cancellable(
         let units = paginator::build_pagination_units_in_range(
             doc,
             run.clone(),
-            spec,
-            opts.auto_contd,
-            true,
-        );
+            paginator::UnitBuildConfig {
+                spec,
+                auto_contd: opts.auto_contd,
+                script_only: true,
+            },
+            cancel,
+        )?;
         if units.is_empty() {
             runs.push(ScreenplayRunPages {
                 run_start: run.start,
@@ -197,7 +201,9 @@ pub(crate) fn compute_screenplay_page_breaks_cancellable(
             continue;
         }
         let mut pag = paginator::PdfPaginator::for_page_breaks(spec, run.start, run.end);
-        pag.paginate_units(&units);
+        if !pag.paginate_units_cancellable(&units, cancel) {
+            return None;
+        }
         let (body_pages, run_anchors) = pag.finish_anchors();
         runs.push(ScreenplayRunPages {
             run_start: run.start,
@@ -277,11 +283,11 @@ impl PageLayoutSpec {
         let lines_per_page = (usable_h / LINE_HEIGHT_PT).floor() as usize + 1;
         let right_edge_x = width_pt - RIGHT_MARGIN_PT;
         let body_w = (right_edge_x - LEFT_MARGIN_PT).max(120.0);
-        let body_chars = ((body_w / CHAR_WIDTH_PT).round() as usize).max(20);
+        let body_chars = (((body_w / CHAR_WIDTH_PT) + 1e-4).floor() as usize).max(20);
         let char_w = (right_edge_x - CHARACTER_X_PT).max(120.0);
-        let char_chars = ((char_w / CHAR_WIDTH_PT).round() as usize).max(16);
+        let char_chars = (((char_w / CHAR_WIDTH_PT) + 1e-4).floor() as usize).max(16);
         let dual_col_w = ((body_w - DUAL_GAP_PT) * 0.5).max(100.0);
-        let dual_col_chars = ((dual_col_w / CHAR_WIDTH_PT).floor() as usize).max(14);
+        let dual_col_chars = (((dual_col_w / CHAR_WIDTH_PT) + 1e-4).floor() as usize).max(14);
         let dual_right_x = LEFT_MARGIN_PT + dual_col_w + DUAL_GAP_PT;
 
         Self {

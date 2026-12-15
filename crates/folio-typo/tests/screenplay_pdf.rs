@@ -15,12 +15,197 @@ use std::time::{Duration, Instant};
 
 /// Minimal structural PDF 1.4 verifier that validates header, `xref` byte offsets,
 /// `/Catalog`, `/Pages`, `/Font` resources, `trailer`, `startxref`, `%%EOF`, and extracts
-/// every page's content stream text plus any embedded `/FontFile2` streams.
+/// every page's content stream text (inflating `/FlateDecode` streams), `/ToUnicode` maps,
+/// and any embedded `/FontFile2` streams.
 struct ParsedPdf {
     page_streams: Vec<String>,
+    page_streams_compressed: Vec<bool>,
     media_boxes: Vec<String>,
     font_file2_streams: Vec<(usize, Vec<u8>)>,
+    to_unicode_by_font: std::collections::HashMap<String, std::collections::HashMap<u16, String>>,
     raw: String,
+}
+
+fn parse_object_stream_bytes<'a>(obj_bytes: &'a [u8], obj_str: &str) -> (&'a [u8], bool) {
+    let l_pos = obj_str.find("/Length ").expect("missing /Length");
+    let stream_len: usize = obj_str[l_pos + "/Length ".len()..]
+        .split_whitespace()
+        .next()
+        .expect("missing /Length value")
+        .parse()
+        .expect("invalid /Length value");
+    let marker = b"stream\n";
+    let s_pos = obj_bytes
+        .windows(marker.len())
+        .position(|w| w == marker)
+        .expect("missing stream keyword")
+        + marker.len();
+    let slice = &obj_bytes[s_pos..s_pos + stream_len];
+    assert_eq!(
+        &obj_bytes[s_pos + stream_len..s_pos + stream_len + b"\nendstream".len()],
+        b"\nendstream",
+        "/Length must match exact stream byte count"
+    );
+    let flate = obj_str[..s_pos].contains("/Filter /FlateDecode");
+    (slice, flate)
+}
+
+fn inflate_flate(data: &[u8]) -> Vec<u8> {
+    let mut decoder = ZlibDecoder::new(data);
+    let mut out = Vec::new();
+    decoder
+        .read_to_end(&mut out)
+        .expect("FlateDecode stream must inflate cleanly");
+    out
+}
+
+fn parse_tounicode_cmap(cmap: &str) -> std::collections::HashMap<u16, String> {
+    let mut map = std::collections::HashMap::new();
+    let mut in_bfchar = false;
+    for line in cmap.lines() {
+        let t = line.trim();
+        if t.ends_with("beginbfchar") {
+            in_bfchar = true;
+            continue;
+        }
+        if t == "endbfchar" {
+            in_bfchar = false;
+            continue;
+        }
+        if !in_bfchar {
+            continue;
+        }
+        let parts: Vec<&str> = t.split_whitespace().collect();
+        if parts.len() == 2
+            && let (Some(src), Some(dst)) = (
+                parts[0].strip_prefix('<').and_then(|s| s.strip_suffix('>')),
+                parts[1].strip_prefix('<').and_then(|s| s.strip_suffix('>')),
+            )
+            && let Ok(gid) = u16::from_str_radix(src, 16)
+        {
+            let mut units = Vec::new();
+            for chunk in dst.as_bytes().as_chunks::<4>().0 {
+                if let Ok(hex_str) = std::str::from_utf8(chunk)
+                    && let Ok(u) = u16::from_str_radix(hex_str, 16)
+                {
+                    units.push(u);
+                }
+            }
+            if let Ok(decoded) = String::from_utf16(&units) {
+                map.insert(gid, decoded);
+            }
+        }
+    }
+    map
+}
+
+fn decode_pdf_stream_unicode(parsed: &ParsedPdf, page_idx: usize) -> String {
+    let stream = &parsed.page_streams[page_idx];
+    let mut cur_font = String::from("/F1");
+    let mut lines = Vec::new();
+    for line in stream.lines() {
+        let t = line.trim();
+        if t.starts_with("/F") && t.ends_with(" Tf") {
+            if let Some(fname) = t.split_whitespace().next() {
+                cur_font = fname.to_owned();
+            }
+            continue;
+        }
+        if let Some(open) = t.find('<')
+            && let Some(close) = t.rfind("> Tj")
+            && open < close
+        {
+            let hex_str = &t[open + 1..close];
+            let cmap = parsed.to_unicode_by_font.get(&cur_font);
+            let mut decoded = String::new();
+            for chunk in hex_str.as_bytes().as_chunks::<4>().0 {
+                let s = std::str::from_utf8(chunk).unwrap();
+                let gid = u16::from_str_radix(s, 16).unwrap();
+                if let Some(ch_str) = cmap.and_then(|m| m.get(&gid)) {
+                    decoded.push_str(ch_str);
+                } else {
+                    decoded.push('\u{FFFD}');
+                }
+            }
+            lines.push(decoded);
+        } else if let Some(open) = t.find('(')
+            && let Some(close) = t.rfind(") Tj")
+            && open < close
+        {
+            lines.push(
+                t[open + 1..close]
+                    .replace("\\(", "(")
+                    .replace("\\)", ")")
+                    .replace("\\\\", "\\"),
+            );
+        }
+    }
+    lines.join("\n")
+}
+
+fn extract_page_font_resources(
+    obj_str: &str,
+    font_res_obj_ids: &mut std::collections::HashMap<String, usize>,
+) {
+    let Some(f_pos) = obj_str.find("/Font << ") else {
+        return;
+    };
+    let Some(f_end) = obj_str[f_pos + 9..].find(">>") else {
+        return;
+    };
+    let tokens: Vec<&str> = obj_str[f_pos + 9..f_pos + 9 + f_end]
+        .split_whitespace()
+        .collect();
+    for &[name, id_s, gen_s, r_s] in tokens.as_chunks::<4>().0 {
+        if name.starts_with("/F")
+            && gen_s == "0"
+            && r_s == "R"
+            && let Ok(fid) = id_s.parse::<usize>()
+        {
+            font_res_obj_ids.insert(name.to_owned(), fid);
+        }
+    }
+}
+
+fn extract_tounicode_maps(
+    bytes: &[u8],
+    offsets: &[usize],
+    xref_offset: usize,
+    font_res_obj_ids: &std::collections::HashMap<String, usize>,
+) -> std::collections::HashMap<String, std::collections::HashMap<u16, String>> {
+    let obj_slice = |id: usize| -> &[u8] {
+        let off = offsets[id];
+        let end = offsets
+            .get(id + 1)
+            .copied()
+            .unwrap_or(xref_offset)
+            .min(bytes.len());
+        &bytes[off..end]
+    };
+    let mut to_unicode_by_font = std::collections::HashMap::new();
+    for (fname, &fid) in font_res_obj_ids {
+        let f_str = String::from_utf8_lossy(obj_slice(fid));
+        let Some(tu_pos) = f_str.find("/ToUnicode ") else {
+            continue;
+        };
+        let Some(tu_id) = f_str[tu_pos + "/ToUnicode ".len()..]
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse::<usize>().ok())
+        else {
+            continue;
+        };
+        let tu_bytes = obj_slice(tu_id);
+        let tu_str = String::from_utf8_lossy(tu_bytes);
+        let (raw_cmap, flate) = parse_object_stream_bytes(tu_bytes, &tu_str);
+        let cmap_text = if flate {
+            String::from_utf8_lossy(&inflate_flate(raw_cmap)).into_owned()
+        } else {
+            String::from_utf8_lossy(raw_cmap).into_owned()
+        };
+        to_unicode_by_font.insert(fname.clone(), parse_tounicode_cmap(&cmap_text));
+    }
+    to_unicode_by_font
 }
 
 fn verify_and_parse_pdf(bytes: &[u8]) -> ParsedPdf {
@@ -82,17 +267,22 @@ fn verify_and_parse_pdf(bytes: &[u8]) -> ParsedPdf {
     assert!(raw.contains("/Type /Font"));
     assert!(raw.contains("trailer"));
 
-    // Extract page content streams (via /Contents N 0 R), MediaBoxes, and FontFile2 streams.
-    let mut content_ids = Vec::new();
-    let mut media_boxes = Vec::new();
-    let mut font_file2_streams = Vec::new();
-    for (idx, &off) in offsets.iter().enumerate().skip(1) {
+    let obj_slice = |id: usize| -> &[u8] {
+        let off = offsets[id];
         let end = offsets
-            .get(idx + 1)
+            .get(id + 1)
             .copied()
             .unwrap_or(xref_offset)
             .min(bytes.len());
-        let obj_bytes = &bytes[off..end];
+        &bytes[off..end]
+    };
+
+    let mut content_ids = Vec::new();
+    let mut media_boxes = Vec::new();
+    let mut font_file2_streams = Vec::new();
+    let mut font_res_obj_ids = std::collections::HashMap::new();
+    for idx in 1..offsets.len() {
+        let obj_bytes = obj_slice(idx);
         let obj_str = String::from_utf8_lossy(obj_bytes);
         if obj_str.contains("/Type /Page\n") || obj_str.contains("/Type /Page ") {
             if let Some(mb_start) = obj_str.find("/MediaBox [")
@@ -100,6 +290,7 @@ fn verify_and_parse_pdf(bytes: &[u8]) -> ParsedPdf {
             {
                 media_boxes.push(obj_str[mb_start..mb_start + mb_end + 1].to_owned());
             }
+            extract_page_font_resources(&obj_str, &mut font_res_obj_ids);
             if let Some(c_pos) = obj_str.find("/Contents ") {
                 let id: usize = obj_str[c_pos + "/Contents ".len()..]
                     .split_whitespace()
@@ -117,49 +308,34 @@ fn verify_and_parse_pdf(bytes: &[u8]) -> ParsedPdf {
                 .unwrap()
                 .parse()
                 .unwrap();
-            let l_pos = obj_str.find("/Length ").unwrap();
-            let comp_len: usize = obj_str[l_pos + "/Length ".len()..]
-                .split_whitespace()
-                .next()
-                .unwrap()
-                .parse()
-                .unwrap();
-            let marker = b"stream\n";
-            let s_pos = obj_bytes
-                .windows(marker.len())
-                .position(|w| w == marker)
-                .expect("missing stream in FontFile2")
-                + marker.len();
-            let stream_slice = &obj_bytes[s_pos..s_pos + comp_len];
-            assert_eq!(
-                &obj_bytes[s_pos + comp_len..s_pos + comp_len + b"\nendstream".len()],
-                b"\nendstream",
-                "/Length in FontFile2 must match exact compressed byte count"
-            );
+            let (stream_slice, _flate) = parse_object_stream_bytes(obj_bytes, &obj_str);
             font_file2_streams.push((length1, stream_slice.to_vec()));
         }
     }
 
+    let to_unicode_by_font =
+        extract_tounicode_maps(bytes, &offsets, xref_offset, &font_res_obj_ids);
+
     let mut page_streams = Vec::with_capacity(content_ids.len());
+    let mut page_streams_compressed = Vec::with_capacity(content_ids.len());
     for cid in content_ids {
-        let off = offsets[cid];
-        let end = offsets
-            .get(cid + 1)
-            .copied()
-            .unwrap_or(xref_offset)
-            .min(bytes.len());
-        let obj_str = String::from_utf8_lossy(&bytes[off..end]);
-        let s_pos = obj_str.find("stream\n").expect("missing page stream");
-        let e_pos = obj_str[s_pos + 7..]
-            .find("\nendstream")
-            .expect("missing endstream");
-        page_streams.push(obj_str[s_pos + 7..s_pos + 7 + e_pos].to_owned());
+        let obj_bytes = obj_slice(cid);
+        let obj_str = String::from_utf8_lossy(obj_bytes);
+        let (stream_slice, flate) = parse_object_stream_bytes(obj_bytes, &obj_str);
+        page_streams_compressed.push(flate);
+        if flate {
+            page_streams.push(String::from_utf8_lossy(&inflate_flate(stream_slice)).into_owned());
+        } else {
+            page_streams.push(String::from_utf8_lossy(stream_slice).into_owned());
+        }
     }
 
     ParsedPdf {
         page_streams,
+        page_streams_compressed,
         media_boxes,
         font_file2_streams,
+        to_unicode_by_font,
         raw,
     }
 }
@@ -880,14 +1056,20 @@ fn pdf_pagination_keep_with_next_exact_boundaries_for_all_follower_kinds() {
         b.push(BlockData::script(ScriptElementKind::Character, "MARA"));
         b.push(BlockData::script(
             ScriptElementKind::Dialogue,
-            "Spoken line long enough to wrap neatly onto two full dialogue lines.",
+            "Spoken line long enough to wrap neatly onto two lines.",
         ));
         let out = export_screenplay_pdf(&DocumentBuffer::from_blocks(b), &opts);
         let p = verify_and_parse_pdf(&out.bytes);
+        let p1_text = page_joined_text(&p.page_streams[0]);
         assert_eq!(
-            page_joined_text(&p.page_streams[0]).contains("INT. DIALTEST - DAY"),
+            p1_text.contains("INT. DIALTEST - DAY"),
             exp_on_p1,
             "SceneHeading+Dialogue at row {rows}"
+        );
+        assert_eq!(
+            p1_text.contains("MARA"),
+            exp_on_p1,
+            "SceneHeading+Dialogue must keep MARA on the same page as SceneHeading at row {rows}"
         );
     }
 
@@ -1108,10 +1290,10 @@ fn pdf_pagination_dialogue_split_exact_boundaries_parenthetical_and_unbreakable_
     let p3 = verify_and_parse_pdf(&out3.bytes);
     assert!(!page_joined_text(&p3.page_streams[0]).contains("MARA"));
 
-    // 4. Mid-turn Parenthetical must NEVER be stranded at bottom of page 1 (or right before split):
-    // Turn = [Char, D1, D2, (beat), D3, D4] (6 lines) at row 49 (avail = 5 -> max_split = 4):
-    // split_at = 4 has prev = (beat) (Parenthetical!) -> must skip 4 and try 3 (next = (beat) -> skip 3!) ->
-    // no valid split with >=2 dial before & after, so whole turn moves cleanly to p2!
+    // 4. Mid-turn Parenthetical must NEVER be stranded at bottom of page 1:
+    // 4a. Turn = [Char, D1, D2, (beat), D3, D4] (6 lines) at row 49 (avail = 5 -> max_split = 4):
+    // split_at = 4 has prev = (beat) (Parenthetical -> forbidden!), so it backs up to split_at = 3
+    // (before (beat), with 2 dialogue lines before and 2 after): clean split keeping (beat) on p2!
     let mut b_paren = fill_rows_with_beats(49);
     b_paren.push(BlockData::script(ScriptElementKind::Character, "MARA"));
     b_paren.push(BlockData::script(ScriptElementKind::Dialogue, "One."));
@@ -1122,9 +1304,27 @@ fn pdf_pagination_dialogue_split_exact_boundaries_parenthetical_and_unbreakable_
     let out_p = export_screenplay_pdf(&DocumentBuffer::from_blocks(b_paren), &opts);
     assert_eq!(out_p.page_count, 2);
     let p_p = verify_and_parse_pdf(&out_p.bytes);
+    let p_p1 = page_joined_text(&p_p.page_streams[0]);
+    let p_p2 = page_joined_text(&p_p.page_streams[1]);
+    assert!(p_p1.contains("MARA") && p_p1.contains("Two.") && p_p1.contains("(MORE)"));
+    assert!(!p_p1.contains("(beat)"), "Parenthetical must never be stranded before (MORE)");
+    assert!(p_p2.contains("MARA (CONT'D)") && p_p2.contains("(beat)") && p_p2.contains("Three."));
+
+    // 4b. Turn = [Char, D1, (beat), D2, D3] at row 50 (avail = 4 -> max_split = 3):
+    // split_at = 3 has prev = (beat) (forbidden) and split_at = 2 has dial_before = 1 (< 2),
+    // so whole turn moves cleanly to p2!
+    let mut b_paren_whole = fill_rows_with_beats(50);
+    b_paren_whole.push(BlockData::script(ScriptElementKind::Character, "MARA"));
+    b_paren_whole.push(BlockData::script(ScriptElementKind::Dialogue, "One."));
+    b_paren_whole.push(BlockData::script(ScriptElementKind::Parenthetical, "(beat)"));
+    b_paren_whole.push(BlockData::script(ScriptElementKind::Dialogue, "Two."));
+    b_paren_whole.push(BlockData::script(ScriptElementKind::Dialogue, "Three."));
+    let out_pw = export_screenplay_pdf(&DocumentBuffer::from_blocks(b_paren_whole), &opts);
+    assert_eq!(out_pw.page_count, 2);
+    let p_pw = verify_and_parse_pdf(&out_pw.bytes);
     assert!(
-        !page_joined_text(&p_p.page_streams[0]).contains("MARA"),
-        "turn with Parenthetical at split boundary must move whole to p2 (never orphan 1 line)"
+        !page_joined_text(&p_pw.page_streams[0]).contains("MARA"),
+        "turn with only 1 dialogue line before Parenthetical must move whole to p2"
     );
 
     // 5. Unbreakable >55-line turn starting at row 0 (60 Parenthetical lines -> find_clean_dialogue_split
@@ -1198,49 +1398,53 @@ fn embedded_courier_prime_pdf_embeds_only_used_truetype_styles_with_valid_flate_
         Some(&courier),
     );
     let parsed = verify_and_parse_pdf(&out.bytes);
-    assert!(parsed.raw.contains("/Subtype /TrueType"));
-    assert!(parsed.raw.contains("/BaseFont /CourierPrime "));
-    assert!(parsed.raw.contains("/BaseFont /CourierPrime-Bold "));
-    assert!(!parsed.raw.contains("/BaseFont /CourierPrime-Italic"));
-    assert!(!parsed.raw.contains("/BaseFont /CourierPrime-BoldItalic"));
+    assert!(parsed.raw.contains("/Subtype /Type0"));
+    assert!(parsed.raw.contains("/Subtype /CIDFontType2"));
+    assert!(parsed.raw.contains("+CourierPrime "));
+    assert!(parsed.raw.contains("+CourierPrime-Bold "));
+    assert!(!parsed.raw.contains("CourierPrime-Italic"));
+    assert!(!parsed.raw.contains("CourierPrime-BoldItalic"));
     assert!(!parsed.raw.contains("/BaseFont /Courier "));
-    assert!(parsed.raw.contains("/FirstChar 32"));
-    assert!(parsed.raw.contains("/LastChar 255"));
-    assert!(parsed.raw.contains("/Widths [600 600 "));
-    assert!(parsed.raw.contains("/Encoding /WinAnsiEncoding"));
+    assert!(parsed.raw.contains("/Encoding /Identity-H"));
+    assert!(parsed.raw.contains("/CIDToGIDMap /Identity"));
+    assert!(parsed.raw.contains("/DW 600"));
+    assert!(parsed.raw.contains("/ToUnicode "));
     assert!(parsed.raw.contains("/FontDescriptor "));
     assert!(parsed.raw.contains("/FontFile2 "));
     assert!(parsed.raw.contains("/Filter /FlateDecode"));
+    assert!(parsed.page_streams_compressed.iter().all(|&c| c));
     assert_eq!(
         parsed.font_file2_streams.len(),
         2,
-        "only Regular and Bold TTF streams should be embedded"
+        "only Regular and Bold subsetted TTF streams should be embedded"
     );
 
-    // Decompress each /FontFile2 stream and verify exact TTF byte round-trip.
+    // Decompress each /FontFile2 stream and verify it is a valid, smaller subsetted TTF.
     let expected_faces = [
         courier.regular.as_ref().unwrap().as_slice(),
         courier.bold.as_ref().unwrap().as_slice(),
     ];
-    for ((length1, compressed), expected_ttf) in parsed
+    for ((length1, compressed), full_ttf) in parsed
         .font_file2_streams
         .iter()
         .zip(expected_faces.iter())
     {
-        assert_eq!(*length1, expected_ttf.len());
-        let mut decoder = ZlibDecoder::new(compressed.as_slice());
-        let mut inflated = Vec::new();
-        decoder
-            .read_to_end(&mut inflated)
-            .expect("FlateDecode stream must inflate cleanly");
-        assert_eq!(inflated.as_slice(), *expected_ttf);
+        let inflated = inflate_flate(compressed);
+        assert_eq!(*length1, inflated.len());
+        assert!(skrifa::FontRef::new(&inflated).is_ok());
+        assert!(
+            inflated.len() < full_ttf.len(),
+            "subsetted TTF ({} bytes) must be smaller than full TTF ({} bytes)",
+            inflated.len(),
+            full_ttf.len()
+        );
     }
 
-    // Verify WinAnsi smart quotes & em-dash escapes are present in the page stream.
-    let stream0 = &parsed.page_streams[0];
-    assert!(stream0.contains("\\223Wait\\224"));
-    assert!(stream0.contains("\\227"));
-    assert!(stream0.contains("Mara\\222s"));
+    // Verify smart quotes & em-dash round-trip verbatim through the embedded /ToUnicode CMap.
+    let decoded0 = decode_pdf_stream_unicode(&parsed, 0);
+    assert!(decoded0.contains("\u{201C}Wait\u{201D}"), "{decoded0}");
+    assert!(decoded0.contains("\u{2014}"), "{decoded0}");
+    assert!(decoded0.contains("Mara\u{2019}s"), "{decoded0}");
 }
 
 #[test]
@@ -1262,10 +1466,10 @@ fn embedded_courier_prime_pdf_embeds_all_four_styles_when_used() {
         Some(&courier),
     );
     let parsed_all = verify_and_parse_pdf(&out_all.bytes);
-    assert!(parsed_all.raw.contains("/BaseFont /CourierPrime "));
-    assert!(parsed_all.raw.contains("/BaseFont /CourierPrime-Bold "));
-    assert!(parsed_all.raw.contains("/BaseFont /CourierPrime-Italic "));
-    assert!(parsed_all.raw.contains("/BaseFont /CourierPrime-BoldItalic "));
+    assert!(parsed_all.raw.contains("+CourierPrime "));
+    assert!(parsed_all.raw.contains("+CourierPrime-Bold "));
+    assert!(parsed_all.raw.contains("+CourierPrime-Italic "));
+    assert!(parsed_all.raw.contains("+CourierPrime-BoldItalic "));
     assert_eq!(parsed_all.font_file2_streams.len(), 4);
 }
 
@@ -1328,13 +1532,20 @@ fn embedded_courier_prime_pdf_passes_poppler_pdffonts_and_pdftotext_when_install
         ] {
             let line = stdout
                 .lines()
-                .find(|l| l.split_whitespace().next() == Some(name))
+                .find(|l| {
+                    l.split_whitespace()
+                        .next()
+                        .is_some_and(|col| col == name || col.ends_with(&format!("+{name}")))
+                })
                 .unwrap_or_else(|| panic!("missing {name} in pdffonts output:\n{stdout}"));
             let cols: Vec<&str> = line.split_whitespace().collect();
-            // Columns: name type encoding emb sub uni object ID
-            assert_eq!(cols.get(1).copied(), Some("TrueType"), "line: {line}");
-            assert_eq!(cols.get(2).copied(), Some("WinAnsi"), "line: {line}");
-            assert_eq!(cols.get(3).copied(), Some("yes"), "emb must be yes: {line}");
+            // Columns: name "CID" "TrueType" Identity-H emb(yes) sub(yes) uni(yes) object ID
+            assert_eq!(cols.get(1).copied(), Some("CID"), "line: {line}");
+            assert_eq!(cols.get(2).copied(), Some("TrueType"), "line: {line}");
+            assert_eq!(cols.get(3).copied(), Some("Identity-H"), "line: {line}");
+            assert_eq!(cols.get(4).copied(), Some("yes"), "emb must be yes: {line}");
+            assert_eq!(cols.get(5).copied(), Some("yes"), "sub must be yes: {line}");
+            assert_eq!(cols.get(6).copied(), Some("yes"), "uni must be yes: {line}");
         }
         eprintln!("pdffonts output:\n{stdout}");
     }
@@ -1786,6 +1997,53 @@ proptest::proptest! {
             ..ScreenplayPdfOptions::default()
         };
         assert_break_map_matches_exported_pdf(&doc, &opts);
+
+        // Verify pagination invariants across every exported page:
+        // 1. Every body line fits inside the right margin (including A4).
+        // 2. No non-final page ends with an orphaned SceneHeading.
+        // 3. No body page >= 2 starts with an orphaned CUT TO: (unless preceded by another Transition).
+        let pdf = export_screenplay_pdf(&doc, &opts);
+        let parsed = verify_and_parse_pdf(&pdf.bytes);
+        let (page_w, page_h) = opts.paper.dimensions_pt();
+        let right_edge = page_w - 72.0;
+        let max_body_y = page_h - 60.0;
+        let last_page_idx = parsed.page_streams.len().saturating_sub(1);
+        let mut prev_page_ended_with_transition = false;
+        for (p_idx, stream) in parsed.page_streams.iter().enumerate() {
+            let body: Vec<_> = extract_positioned_text(stream)
+                .into_iter()
+                .filter(|(_, y, _)| *y <= max_body_y)
+                .collect();
+            for (x, _, text) in &body {
+                let line_right = x + (text.chars().count() as f32) * 7.2;
+                proptest::prop_assert!(
+                    line_right <= right_edge + 0.05,
+                    "page {} line overflowed right margin ({right_edge}): x={x}, right={line_right}, text={text:?}",
+                    p_idx + 1
+                );
+            }
+            if p_idx < last_page_idx && let Some((_, _, last_text)) = body.last() {
+                proptest::prop_assert!(
+                    !SCENES.contains(&last_text.as_str()),
+                    "page {} ended with orphaned SceneHeading {:?}",
+                    p_idx + 1,
+                    last_text
+                );
+            }
+            if p_idx > 0
+                && !prev_page_ended_with_transition
+                && let Some((_, _, first_text)) = body.first()
+            {
+                proptest::prop_assert!(
+                    first_text != "CUT TO:",
+                    "page {} started with orphaned Transition CUT TO:",
+                    p_idx + 1
+                );
+            }
+            prev_page_ended_with_transition = body
+                .last()
+                .is_some_and(|(_, _, t)| t.as_str() == "CUT TO:");
+        }
     }
 }
 
@@ -1956,6 +2214,43 @@ fn screenplay_page_break_map_boundaries_and_worker_paper_size() {
     assert_eq!(*pub_map, compute_screenplay_page_breaks(&shared.snapshot(), &a4_opts));
 }
 
+fn assert_embedded_font_descriptor_and_kids(parsed: &ParsedPdf, page_count: usize) {
+    // 3. Embedded FontDescriptor flags (35 upright, 99 italic), scaled metrics, and /DW 600.
+    assert!(parsed.raw.contains("+CourierPrime /Flags 35 "), "missing upright Flags 35");
+    assert!(parsed.raw.contains("+CourierPrime-Italic /Flags 99 "), "missing italic Flags 99");
+    assert!(parsed.raw.contains("/DW 600"), "CIDFontType2 must declare /DW 600");
+    for key in ["/Ascent ", "/Descent ", "/CapHeight "] {
+        let pos = parsed.raw.find(key).unwrap() + key.len();
+        let val: i32 = parsed.raw[pos..]
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .expect("integer PDF font metric");
+        match key {
+            "/Ascent " => assert!((500..=1100).contains(&val), "unexpected Ascent {val}"),
+            "/Descent " => assert!((-500..=-100).contains(&val), "unexpected Descent {val}"),
+            _ => assert!((400..=900).contains(&val), "unexpected CapHeight {val}"),
+        }
+    }
+
+    // 4. `/Pages /Kids` entries must match every `/Type /Page` object ID.
+    let kids_start = parsed.raw.find("/Kids [ ").expect("/Kids array") + "/Kids [ ".len();
+    let kids_end = kids_start + parsed.raw[kids_start..].find(']').expect("closing ]");
+    let kid_ids: Vec<usize> = parsed.raw[kids_start..kids_end]
+        .split(" 0 R")
+        .filter_map(|s| s.trim().parse::<usize>().ok())
+        .collect();
+    assert_eq!(kid_ids.len(), page_count);
+    for id in kid_ids {
+        let needle = format!("{id} 0 obj\n<< /Type /Page ");
+        assert!(
+            parsed.raw.contains(&needle),
+            "/Kids referenced non-page object {id}"
+        );
+    }
+}
+
 #[test]
 fn screenplay_pdf_encodes_winansi_underlines_title_meta_and_embedded_font_descriptor() {
     let meta = DocumentMetadata {
@@ -1995,6 +2290,22 @@ fn screenplay_pdf_encodes_winansi_underlines_title_meta_and_embedded_font_descri
 
     let lib = FontLibrary::load_default();
     let courier = lib.courier_prime_pdf_fonts();
+
+    // Standard-14 WinAnsi escaping verification on the exact same document.
+    let std14_out = export_screenplay_pdf(&doc, &ScreenplayPdfOptions::default());
+    let parsed_std14 = verify_and_parse_pdf(&std14_out.bytes);
+    let std14_title = &parsed_std14.page_streams[0];
+    assert!(std14_title.contains("84.00 Tm\n(Rev 2) Tj"), "{std14_title}");
+    assert!(std14_title.contains("72.00 Tm\n(Dec 12) Tj"), "{std14_title}");
+    let std14_body1 = &parsed_std14.page_streams[1];
+    assert!(std14_body1.contains("PROSE HEADING FALLBACK"), "{std14_body1}");
+    assert!(
+        std14_body1.contains("C:\\\\a \\(b\\) \\221q\\222 \\226 \\205 caf\\351"),
+        "{std14_body1}"
+    );
+
+    // Embedded Type0 TrueType verification: Unicode /ToUnicode round-trip, underlines,
+    // FontDescriptor flags/metrics, /DW 600, and /Pages /Kids object IDs.
     let out = export_screenplay_pdf_with_fonts(
         &doc,
         &ScreenplayPdfOptions::default(),
@@ -2006,13 +2317,20 @@ fn screenplay_pdf_encodes_winansi_underlines_title_meta_and_embedded_font_descri
 
     // 1. Title page draft + date right-aligned at y = 84.00 and y = 72.00.
     let title_stream = &parsed.page_streams[0];
-    assert!(title_stream.contains("84.00 Tm\n(Rev 2) Tj"), "{title_stream}");
-    assert!(title_stream.contains("72.00 Tm\n(Dec 12) Tj"), "{title_stream}");
+    assert!(title_stream.contains("84.00 Tm\n<"), "{title_stream}");
+    assert!(title_stream.contains("72.00 Tm\n<"), "{title_stream}");
+    let title_decoded = decode_pdf_stream_unicode(&parsed, 0);
+    assert!(title_decoded.contains("Rev 2"), "{title_decoded}");
+    assert!(title_decoded.contains("Dec 12"), "{title_decoded}");
 
-    // 2. Prose heading fallback, WinAnsi escapes, and exact underline coords.
+    // 2. Prose heading fallback, Unicode round-trip, and exact underline coords.
     let body1 = &parsed.page_streams[1];
-    assert!(body1.contains("PROSE HEADING FALLBACK"), "{body1}");
-    assert!(body1.contains("C:\\\\a \\(b\\) \\221q\\222 \\226 \\205 caf\\351"), "{body1}");
+    let body1_decoded = decode_pdf_stream_unicode(&parsed, 1);
+    assert!(body1_decoded.contains("PROSE HEADING FALLBACK"), "{body1_decoded}");
+    assert!(
+        body1_decoded.contains("Path C:\\a (b) \u{2018}q\u{2019} \u{2013} \u{2026} caf\u{00E9}"),
+        "{body1_decoded}"
+    );
     // **Bold** (4 chars * 7.2 = 28.8 -> 108 + 28.8 = 136.8), " " (+7.2 = 144.0), "_under_" (5 chars * 7.2 = 36.0 -> 180.0).
     assert!(body1.contains("1 0 0 1 108.00 "), "{body1}");
     assert!(body1.contains("1 0 0 1 144.00 "), "{body1}");
@@ -2037,44 +2355,7 @@ fn screenplay_pdf_encodes_winansi_underlines_title_meta_and_embedded_font_descri
         "only the underlined segment should emit an underline stroke"
     );
 
-    // 3. Embedded FontDescriptor flags (35 upright, 99 italic), scaled metrics, and 224-entry /Widths.
-    assert!(parsed.raw.contains("/FontName /CourierPrime /Flags 35 "), "missing upright Flags 35");
-    assert!(parsed.raw.contains("/FontName /CourierPrime-Italic /Flags 99 "), "missing italic Flags 99");
-    let widths_start = parsed.raw.find("/Widths [").expect("/Widths array") + "/Widths [".len();
-    let widths_end = widths_start + parsed.raw[widths_start..].find(']').expect("closing ]");
-    let widths: Vec<&str> = parsed.raw[widths_start..widths_end].split_whitespace().collect();
-    assert_eq!(widths.len(), 224, "WinAnsi 32..=255 must emit 224 widths");
-    assert!(widths.iter().all(|&w| w == "600"));
-    for key in ["/Ascent ", "/Descent ", "/CapHeight "] {
-        let pos = parsed.raw.find(key).unwrap() + key.len();
-        let val: i32 = parsed.raw[pos..]
-            .split_whitespace()
-            .next()
-            .unwrap()
-            .parse()
-            .expect("integer PDF font metric");
-        match key {
-            "/Ascent " => assert!((500..=1100).contains(&val), "unexpected Ascent {val}"),
-            "/Descent " => assert!((-500..=-100).contains(&val), "unexpected Descent {val}"),
-            _ => assert!((400..=900).contains(&val), "unexpected CapHeight {val}"),
-        }
-    }
-
-    // 4. `/Pages /Kids` entries must match every `/Type /Page` object ID.
-    let kids_start = parsed.raw.find("/Kids [ ").expect("/Kids array") + "/Kids [ ".len();
-    let kids_end = kids_start + parsed.raw[kids_start..].find(']').expect("closing ]");
-    let kid_ids: Vec<usize> = parsed.raw[kids_start..kids_end]
-        .split(" 0 R")
-        .filter_map(|s| s.trim().parse::<usize>().ok())
-        .collect();
-    assert_eq!(kid_ids.len(), out.page_count);
-    for id in kid_ids {
-        let needle = format!("{id} 0 obj\n<< /Type /Page ");
-        assert!(
-            parsed.raw.contains(&needle),
-            "/Kids referenced non-page object {id}"
-        );
-    }
+    assert_embedded_font_descriptor_and_kids(&parsed, out.page_count);
 }
 
 #[test]
@@ -2219,4 +2500,653 @@ fn screenplay_worker_forget_doc_evicts_last_published_state() {
     assert_eq!(doc_id2, 77);
     assert_eq!(map2.runs.len(), 1);
     wait_settled(&worker);
+}
+
+fn build_minimal_cff_otf_bytes() -> Vec<u8> {
+    // Valid OTTO OpenType CFF container with head, hhea, maxp, OS/2, and CFF tables (NO glyf).
+    let mut head = vec![0u8; 54];
+    head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes()); // magicNumber
+    head[18..20].copy_from_slice(&1000u16.to_be_bytes()); // unitsPerEm
+    head[36..38].copy_from_slice(&0i16.to_be_bytes()); // xMin
+    head[38..40].copy_from_slice(&(-200i16).to_be_bytes()); // yMin
+    head[40..42].copy_from_slice(&600i16.to_be_bytes()); // xMax
+    head[42..44].copy_from_slice(&800i16.to_be_bytes()); // yMax
+
+    let mut hhea = vec![0u8; 36];
+    hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
+    hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+    hhea[34..36].copy_from_slice(&1u16.to_be_bytes());
+
+    let mut maxp = vec![0u8; 6];
+    maxp[0..4].copy_from_slice(&0x0000_5000u32.to_be_bytes()); // CFF maxp v0.5
+    maxp[4..6].copy_from_slice(&1u16.to_be_bytes());
+
+    let cff = vec![1u8, 0, 4, 1]; // minimal CFF header
+
+    let tables: [([u8; 4], Vec<u8>); 4] = [
+        (*b"CFF ", cff),
+        (*b"head", head),
+        (*b"hhea", hhea),
+        (*b"maxp", maxp),
+    ];
+
+    let num_tables = tables.len() as u16;
+    let mut out = Vec::new();
+    out.extend_from_slice(b"OTTO");
+    out.extend_from_slice(&num_tables.to_be_bytes());
+    out.extend_from_slice(&64u16.to_be_bytes()); // searchRange
+    out.extend_from_slice(&2u16.to_be_bytes()); // entrySelector
+    out.extend_from_slice(&0u16.to_be_bytes()); // rangeShift
+
+    let mut offset = 12 + tables.len() * 16;
+    for (tag, data) in &tables {
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&(offset as u32).to_be_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        offset += (data.len() + 3) & !3;
+    }
+    for (_, data) in &tables {
+        out.extend_from_slice(data);
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+    }
+    assert!(
+        skrifa::FontRef::new(&out).is_ok(),
+        "synthetic CFF OTF must parse cleanly with skrifa"
+    );
+    out
+}
+
+#[test]
+fn typo14_scene_heading_never_orphans_before_3line_action_dialogue_dual_or_chained_shot() {
+    let opts = ScreenplayPdfOptions::default();
+
+    // 1. SceneHeading at row 49 + 3-line Action (cannot split since len < 4):
+    // SceneHeading must move together with the 3-line Action onto page 2.
+    let three_line_action = "\
+Alpha line one takes fifty-five characters to fill line one. \
+Bravo line two takes fifty-five characters to fill line two. \
+Charlie three finishes the three-line action block cleanly.";
+    let mut b1 = fill_rows_with_beats(49);
+    b1.push(BlockData::script(
+        ScriptElementKind::SceneHeading,
+        "INT. THREE-LINE ACTION - DAY",
+    ));
+    b1.push(BlockData::script(
+        ScriptElementKind::Action,
+        three_line_action,
+    ));
+    let out1 = export_screenplay_pdf(&DocumentBuffer::from_blocks(b1), &opts);
+    assert_eq!(out1.page_count, 2);
+    let p1 = verify_and_parse_pdf(&out1.bytes);
+    assert!(
+        !page_joined_text(&p1.page_streams[0]).contains("INT. THREE-LINE ACTION - DAY"),
+        "SceneHeading must not orphan at page 1 bottom before a 3-line Action"
+    );
+    assert!(page_joined_text(&p1.page_streams[1]).contains("INT. THREE-LINE ACTION - DAY"));
+    assert!(page_joined_text(&p1.page_streams[1]).contains("Alpha line one"));
+
+    // 2. SceneHeading at row 48 + DialogueTurn with 1 Char + 3 Dialogue lines (4 lines, unbreakable):
+    let mut b2 = fill_rows_with_beats(48);
+    b2.push(BlockData::script(
+        ScriptElementKind::SceneHeading,
+        "INT. THREE-LINE DIALOGUE - DAY",
+    ));
+    b2.push(BlockData::script(ScriptElementKind::Character, "MARA"));
+    for k in 1..=3 {
+        b2.push(BlockData::script(
+            ScriptElementKind::Dialogue,
+            format!("Spoken line {k}."),
+        ));
+    }
+    let out2 = export_screenplay_pdf(&DocumentBuffer::from_blocks(b2), &opts);
+    assert_eq!(out2.page_count, 2);
+    let p2 = verify_and_parse_pdf(&out2.bytes);
+    assert!(
+        !page_joined_text(&p2.page_streams[0]).contains("INT. THREE-LINE DIALOGUE - DAY"),
+        "SceneHeading must not orphan before a 3-line DialogueTurn"
+    );
+    assert!(page_joined_text(&p2.page_streams[1]).contains("INT. THREE-LINE DIALOGUE - DAY"));
+    assert!(page_joined_text(&p2.page_streams[1]).contains("MARA"));
+
+    // 3. SceneHeading at row 48 + DialogueTurn with 1 Char + 5 Dialogue lines (needs avail >= 4 for split):
+    // Row 48 + 2 lead + 1 heading + 1 blank = row 52 -> avail = 3 < 4 -> must push to page 2.
+    let mut b3 = fill_rows_with_beats(48);
+    b3.push(BlockData::script(
+        ScriptElementKind::SceneHeading,
+        "INT. FIVE-LINE DIALOGUE - DAY",
+    ));
+    b3.push(BlockData::script(ScriptElementKind::Character, "MARA"));
+    for k in 1..=5 {
+        b3.push(BlockData::script(
+            ScriptElementKind::Dialogue,
+            format!("Longer line {k}."),
+        ));
+    }
+    let out3 = export_screenplay_pdf(&DocumentBuffer::from_blocks(b3), &opts);
+    assert_eq!(out3.page_count, 2);
+    let p3 = verify_and_parse_pdf(&out3.bytes);
+    assert!(
+        !page_joined_text(&p3.page_streams[0]).contains("INT. FIVE-LINE DIALOGUE - DAY"),
+        "SceneHeading must not orphan before a 5-line DialogueTurn when avail < 4"
+    );
+    assert!(page_joined_text(&p3.page_streams[1]).contains("INT. FIVE-LINE DIALOGUE - DAY"));
+
+    // 4. SceneHeading at row 48 + 5-line DualDialogue (never splits when row > 0):
+    let mut b4 = fill_rows_with_beats(48);
+    b4.push(BlockData::script(
+        ScriptElementKind::SceneHeading,
+        "INT. TALL DUAL - DAY",
+    ));
+    b4.push(BlockData::script(ScriptElementKind::Character, "MARA"));
+    for k in 1..=4 {
+        b4.push(BlockData::script(
+            ScriptElementKind::Dialogue,
+            format!("Left {k}."),
+        ));
+    }
+    b4.push(BlockData::script_dual_character("ELIAS"));
+    b4.push(BlockData::script(ScriptElementKind::Dialogue, "Right 1."));
+    let out4 = export_screenplay_pdf(&DocumentBuffer::from_blocks(b4), &opts);
+    assert_eq!(out4.page_count, 2);
+    let p4 = verify_and_parse_pdf(&out4.bytes);
+    assert!(
+        !page_joined_text(&p4.page_streams[0]).contains("INT. TALL DUAL - DAY"),
+        "SceneHeading must not orphan before a 5-line DualDialogue"
+    );
+    assert!(page_joined_text(&p4.page_streams[1]).contains("INT. TALL DUAL - DAY"));
+
+    // 5. Chained SceneHeading -> Shot -> 2-line Action at row 48:
+    // Needs 2 + 1 (SH) + 1 + 1 (Shot) + 1 + 2 (Action) = 8 -> 48 + 8 = 56 > 55 -> all three move to page 2!
+    let mut b5 = fill_rows_with_beats(48);
+    b5.push(BlockData::script(
+        ScriptElementKind::SceneHeading,
+        "INT. CHAINED HEADING - DAY",
+    ));
+    b5.push(BlockData::script(
+        ScriptElementKind::Shot,
+        "ANGLE ON COMPASS",
+    ));
+    b5.push(BlockData::script(
+        ScriptElementKind::Action,
+        "This action paragraph is definitely long enough to wrap neatly onto two separate lines.",
+    ));
+    let out5 = export_screenplay_pdf(&DocumentBuffer::from_blocks(b5), &opts);
+    assert_eq!(out5.page_count, 2);
+    let p5 = verify_and_parse_pdf(&out5.bytes);
+    let p5_1 = page_joined_text(&p5.page_streams[0]);
+    let p5_2 = page_joined_text(&p5.page_streams[1]);
+    assert!(
+        !p5_1.contains("INT. CHAINED HEADING - DAY") && !p5_1.contains("ANGLE ON COMPASS"),
+        "chained SceneHeading + Shot must not split or orphan on page 1:\n{p5_1}"
+    );
+    assert!(p5_2.contains("INT. CHAINED HEADING - DAY"));
+    assert!(p5_2.contains("ANGLE ON COMPASS"));
+    assert!(p5_2.contains("This action paragraph"));
+}
+
+#[test]
+fn typo14_transition_never_orphans_alone_at_page_top() {
+    let opts = ScreenplayPdfOptions::default();
+
+    // 1. Preceding single-line Action fills row 54 -> Transition must pull preceding beat onto page 2.
+    let mut b1 = fill_rows_with_beats(54);
+    b1.push(BlockData::script(ScriptElementKind::Transition, "CUT TO:"));
+    let out1 = export_screenplay_pdf(&DocumentBuffer::from_blocks(b1), &opts);
+    assert_eq!(out1.page_count, 2);
+    let p1 = verify_and_parse_pdf(&out1.bytes);
+    let p1_body2 = extract_body_positioned_text(&p1.page_streams[1]);
+    assert!(
+        p1_body2.first().is_some_and(|(_, _, t)| t.trim() != "CUT TO:"),
+        "Transition must never orphan at row 0 of page 2; got page 2 body: {p1_body2:?}"
+    );
+    assert!(
+        p1_body2.iter().any(|(_, _, t)| t.trim() == "CUT TO:"),
+        "Transition must appear on page 2 below the carried beat"
+    );
+
+    // 2. 4-line Action ending exactly at row 55 followed by Transition:
+    // Action must split 2 lines on page 1 + 2 lines on page 2 ahead of Transition.
+    let four_line = "\
+Alpha line one takes fifty-five characters to fill line one. \
+Bravo line two takes fifty-five characters to fill line two. \
+Charlie three takes fifty-five characters to fill line now. \
+Delta line four finishes the four-line action block cleanly.";
+    let mut b2 = fill_rows_with_beats(50);
+    b2.push(BlockData::script(ScriptElementKind::Action, four_line));
+    b2.push(BlockData::script(ScriptElementKind::Transition, "CUT TO:"));
+    let out2 = export_screenplay_pdf(&DocumentBuffer::from_blocks(b2), &opts);
+    assert_eq!(out2.page_count, 2);
+    let p2 = verify_and_parse_pdf(&out2.bytes);
+    let p2_body2 = extract_body_positioned_text(&p2.page_streams[1]);
+    assert!(
+        p2_body2.first().is_some_and(|(_, _, t)| t.contains("Charlie three")),
+        "last 2 lines of preceding 4-line Action must precede Transition on page 2: {p2_body2:?}"
+    );
+    assert!(p2_body2.iter().any(|(_, _, t)| t.trim() == "CUT TO:"));
+
+    // 3. DialogueTurn ending at row 55 followed by Transition:
+    let mut b3 = fill_rows_with_beats(51);
+    b3.push(BlockData::script(ScriptElementKind::Character, "MARA"));
+    b3.push(BlockData::script(ScriptElementKind::Dialogue, "Line one."));
+    b3.push(BlockData::script(ScriptElementKind::Dialogue, "Line two."));
+    b3.push(BlockData::script(ScriptElementKind::Transition, "CUT TO:"));
+    let out3 = export_screenplay_pdf(&DocumentBuffer::from_blocks(b3), &opts);
+    assert_eq!(out3.page_count, 2);
+    let p3 = verify_and_parse_pdf(&out3.bytes);
+    let p3_body2 = extract_body_positioned_text(&p3.page_streams[1]);
+    assert!(
+        p3_body2.first().is_some_and(|(_, _, t)| t.trim() == "MARA"),
+        "DialogueTurn must move with Transition onto page 2 so CUT TO: is never orphaned: {p3_body2:?}"
+    );
+    assert!(p3_body2.iter().any(|(_, _, t)| t.trim() == "CUT TO:"));
+
+    // 4. SceneHeading -> 2-line Action -> Transition at row 48:
+    // Action (2 lines) + Transition (2 lines) won't fit after SceneHeading at row 48,
+    // so SceneHeading must NOT orphan on page 1.
+    let mut b4 = fill_rows_with_beats(48);
+    b4.push(BlockData::script(
+        ScriptElementKind::SceneHeading,
+        "INT. BEFORE TRANSITION - DAY",
+    ));
+    b4.push(BlockData::script(
+        ScriptElementKind::Action,
+        "This action paragraph is definitely long enough to wrap neatly onto two separate lines.",
+    ));
+    b4.push(BlockData::script(ScriptElementKind::Transition, "CUT TO:"));
+    let out4 = export_screenplay_pdf(&DocumentBuffer::from_blocks(b4), &opts);
+    assert_eq!(out4.page_count, 2);
+    let p4 = verify_and_parse_pdf(&out4.bytes);
+    assert!(
+        !page_joined_text(&p4.page_streams[0]).contains("INT. BEFORE TRANSITION - DAY"),
+        "SceneHeading must not orphan when its 2-line Action moves with a following Transition"
+    );
+    assert!(page_joined_text(&p4.page_streams[1]).contains("INT. BEFORE TRANSITION - DAY"));
+}
+
+#[test]
+fn typo15_winansi_maps_all_27_0x80_to_0x9f_chars_and_normalizes_tabs_and_crlf() {
+    let all_19_missing = "€ ‚ ƒ „ † ‡ ˆ ‰ Š ‹ Œ Ž • ˜ ™ š › œ Ÿ";
+    let doc = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::Action, all_19_missing),
+        BlockData::script(ScriptElementKind::Action, "cœur €50\tindented\r\nsecond line"),
+    ]);
+
+    let out = export_screenplay_pdf(&doc, &ScreenplayPdfOptions::default());
+    let parsed = verify_and_parse_pdf(&out.bytes);
+    let stream = &parsed.page_streams[0];
+
+    assert!(
+        !stream.contains('?'),
+        "none of the 19 Windows-1252 chars, tabs, or CR may turn into '?':\n{stream}"
+    );
+    for expected_escape in [
+        "\\200", "\\202", "\\203", "\\204", "\\206", "\\207", "\\210", "\\211", "\\212", "\\213",
+        "\\214", "\\216", "\\225", "\\230", "\\231", "\\232", "\\233", "\\234", "\\237",
+    ] {
+        assert!(
+            stream.contains(expected_escape),
+            "missing WinAnsi octal escape {expected_escape} in stream:\n{stream}"
+        );
+    }
+    assert!(
+        stream.contains("c\\234ur \\20050    indented"),
+        "expected French ligature, Euro sign, and 4-space tab expansion in:\n{stream}"
+    );
+    assert!(stream.contains("second line"), "CRLF line break must preserve second line");
+}
+
+#[test]
+fn typo15_embedded_truetype_uses_type0_unicode_cmap_subsetting_and_flate_streams() {
+    let lib = FontLibrary::load_default();
+    let courier = lib.courier_prime_pdf_fonts();
+    assert!(!courier.is_empty());
+
+    let doc = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. CAFÉ ŁÓDŹ - NIGHT"),
+        BlockData::script(
+            ScriptElementKind::Action,
+            "French cœur €50, Polish żółć, Czech Příliš, Turkish İstanbul ğş, Math ≠≤≥±, smart \u{201C}quotes\u{201D}.",
+        ),
+    ]);
+
+    let out = export_screenplay_pdf_with_fonts(
+        &doc,
+        &ScreenplayPdfOptions::default(),
+        Some(&courier),
+    );
+    let parsed = verify_and_parse_pdf(&out.bytes);
+
+    assert!(parsed.raw.contains("/Subtype /Type0"), "embedded TTF must emit Type0 font");
+    assert!(
+        parsed.raw.contains("/Subtype /CIDFontType2"),
+        "embedded TTF must emit CIDFontType2 descendant"
+    );
+    assert!(
+        parsed.raw.contains("/Encoding /Identity-H"),
+        "Type0 font must use /Identity-H encoding"
+    );
+    assert!(
+        parsed.raw.contains("/CIDToGIDMap /Identity"),
+        "CIDFontType2 must use /CIDToGIDMap /Identity"
+    );
+    assert!(parsed.raw.contains("/ToUnicode "), "Type0 font must include /ToUnicode CMap");
+    assert!(
+        parsed.page_streams_compressed.iter().all(|&c| c),
+        "all page content streams must use /FlateDecode compression"
+    );
+
+    // Every embedded FontFile2 must be a valid subsetted TrueType font smaller than the full TTF.
+    let full_regular_len = courier.regular.as_ref().unwrap().len();
+    assert_eq!(parsed.font_file2_streams.len(), 2);
+    for (length1, compressed) in &parsed.font_file2_streams {
+        let inflated = inflate_flate(compressed);
+        assert_eq!(*length1, inflated.len());
+        assert!(
+            skrifa::FontRef::new(&inflated).is_ok(),
+            "subsetted FontFile2 stream must parse cleanly as TrueType"
+        );
+        assert!(
+            inflated.len() < full_regular_len,
+            "subsetted TTF ({} bytes) must be smaller than full TTF ({full_regular_len} bytes)",
+            inflated.len()
+        );
+    }
+
+    // Decoded Unicode via /ToUnicode CMap must preserve every Unicode character verbatim.
+    let decoded = decode_pdf_stream_unicode(&parsed, 0);
+    let collapsed = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(collapsed.contains("INT. CAFÉ ŁÓDŹ - NIGHT"), "got:\n{decoded}");
+    assert!(collapsed.contains("French cœur €50"), "got:\n{decoded}");
+    assert!(collapsed.contains("Polish żółć"), "got:\n{decoded}");
+    assert!(collapsed.contains("Czech Příliš"), "got:\n{decoded}");
+    assert!(collapsed.contains("Turkish İstanbul ğş"), "got:\n{decoded}");
+    assert!(collapsed.contains("Math ≠≤≥±"), "got:\n{decoded}");
+    assert!(collapsed.contains("\u{201C}quotes\u{201D}"), "got:\n{decoded}");
+}
+
+#[test]
+fn typo15_cff_otf_font_without_glyf_is_rejected_and_falls_back_to_standard14() {
+    use folio_typo::CourierPrimePdfFonts;
+
+    let cff_otf = Arc::new(build_minimal_cff_otf_bytes());
+    let fonts = CourierPrimePdfFonts {
+        regular: Some(Arc::clone(&cff_otf)),
+        bold: Some(Arc::clone(&cff_otf)),
+        italic: None,
+        bold_italic: None,
+    };
+    let doc = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. CFF TEST - DAY"),
+        BlockData::script(ScriptElementKind::Action, "Must never emit CFF bytes as FontFile2."),
+    ]);
+
+    let out = export_screenplay_pdf_with_fonts(&doc, &ScreenplayPdfOptions::default(), Some(&fonts));
+    let parsed = verify_and_parse_pdf(&out.bytes);
+    assert!(
+        parsed.font_file2_streams.is_empty(),
+        "CFF .otf fonts without a glyf table must never be embedded as /FontFile2"
+    );
+    assert!(
+        parsed.raw.contains("/Subtype /Type1 /BaseFont /Courier "),
+        "rejected CFF font must fall back to Standard-14 Courier"
+    );
+}
+
+#[test]
+fn typo16_contd_cue_parses_inline_markdown_and_wraps_to_char_chars() {
+    let opts = ScreenplayPdfOptions::default();
+
+    // 1. Character cue with inline Markdown (**MARA**) must render bold on page 2, never literal '**'.
+    let mut b1 = fill_rows_with_beats(48);
+    b1.push(BlockData::script(ScriptElementKind::Character, "**MARA**"));
+    for k in 1..=8 {
+        b1.push(BlockData::script(
+            ScriptElementKind::Dialogue,
+            format!("Dialogue beat {k}."),
+        ));
+    }
+    let out1 = export_screenplay_pdf(&DocumentBuffer::from_blocks(b1), &opts);
+    assert_eq!(out1.page_count, 2);
+    let p1 = verify_and_parse_pdf(&out1.bytes);
+    let p1_stream2 = &p1.page_streams[1];
+    let p1_text2 = page_joined_text(p1_stream2);
+    assert!(
+        !p1_text2.contains("**"),
+        "(CONT'D) cue must parse inline Markdown instead of leaking literal '**':\n{p1_text2}"
+    );
+    assert!(
+        p1_stream2.contains("/F2 12 Tf"),
+        "(CONT'D) cue for **MARA** must switch to bold /F2 on page 2:\n{p1_stream2}"
+    );
+    assert!(p1_text2.contains("MARA"));
+    assert!(p1_text2.contains("(CONT'D)"));
+
+    // 2. Long Character cue whose length + " (CONT'D)" exceeds char_chars must wrap within right margin.
+    let mut b2 = fill_rows_with_beats(48);
+    b2.push(BlockData::script(
+        ScriptElementKind::Character,
+        "COMMANDER ALEXANDRA VANCE-STERLING (V.O.)",
+    ));
+    for k in 1..=8 {
+        b2.push(BlockData::script(
+            ScriptElementKind::Dialogue,
+            format!("Speech line {k}."),
+        ));
+    }
+    let out2 = export_screenplay_pdf(&DocumentBuffer::from_blocks(b2), &opts);
+    assert_eq!(out2.page_count, 2);
+    let p2 = verify_and_parse_pdf(&out2.bytes);
+    for (x, _, text) in extract_body_positioned_text(&p2.page_streams[1]) {
+        let right_edge = x + (text.chars().count() as f32) * 7.2;
+        assert!(
+            right_edge <= 540.0 + 0.05,
+            "wrapped (CONT'D) cue overflowed right margin: x={x}, text={text:?}, right={right_edge}"
+        );
+    }
+}
+
+#[test]
+fn typo16_parenthetical_clean_split_before_paren_and_alternating_fallback_never_orphans_paren() {
+    let opts = ScreenplayPdfOptions::default();
+
+    // 1. [Char, D1, D2, (beat), D3, D4] at row 49 (avail = 5):
+    // Clean split BEFORE (beat) keeps D1, D2, (MORE) on p1 and MARA (CONT'D), (beat), D3, D4 on p2.
+    let mut b1 = fill_rows_with_beats(49);
+    b1.push(BlockData::script(ScriptElementKind::Character, "MARA"));
+    b1.push(BlockData::script(ScriptElementKind::Dialogue, "One."));
+    b1.push(BlockData::script(ScriptElementKind::Dialogue, "Two."));
+    b1.push(BlockData::script(ScriptElementKind::Parenthetical, "(beat)"));
+    b1.push(BlockData::script(ScriptElementKind::Dialogue, "Three."));
+    b1.push(BlockData::script(ScriptElementKind::Dialogue, "Four."));
+    let out1 = export_screenplay_pdf(&DocumentBuffer::from_blocks(b1), &opts);
+    assert_eq!(out1.page_count, 2);
+    let p1 = verify_and_parse_pdf(&out1.bytes);
+    let p1_text1 = page_joined_text(&p1.page_streams[0]);
+    let p1_text2 = page_joined_text(&p1.page_streams[1]);
+    assert!(p1_text1.contains("One.") && p1_text1.contains("Two.") && p1_text1.contains("(MORE)"));
+    assert!(!p1_text1.contains("(beat)"), "Parenthetical must move cleanly onto page 2");
+    assert!(p1_text2.contains("MARA (CONT'D)") && p1_text2.contains("(beat)") && p1_text2.contains("Three."));
+
+    // 2. Long >55-line monologue alternating 1-line Dialogue and 1-line Parenthetical:
+    // Page 1 must NEVER end with a Parenthetical right before (MORE).
+    let mut b2 = vec![BlockData::script(ScriptElementKind::Character, "MARA")];
+    for k in 0..32 {
+        b2.push(BlockData::script(
+            ScriptElementKind::Dialogue,
+            format!("Spoken beat {k}."),
+        ));
+        b2.push(BlockData::script(
+            ScriptElementKind::Parenthetical,
+            format!("(pause {k})"),
+        ));
+    }
+    b2.push(BlockData::script(ScriptElementKind::Dialogue, "Final line."));
+    let out2 = export_screenplay_pdf(&DocumentBuffer::from_blocks(b2), &opts);
+    assert!(out2.page_count >= 2);
+    let p2 = verify_and_parse_pdf(&out2.bytes);
+    let p2_body1 = extract_body_positioned_text(&p2.page_streams[0]);
+    assert_eq!(p2_body1.last().map(|(_, _, t)| t.as_str()), Some("(MORE)"));
+    let before_more = &p2_body1[p2_body1.len() - 2].2;
+    assert!(
+        !before_more.starts_with("(pause"),
+        "alternating dialogue/parenthetical must never strand a Parenthetical before (MORE), got {before_more:?}"
+    );
+}
+
+#[test]
+fn typo16_multipage_dual_dialogue_emits_more_and_contd() {
+    let opts = ScreenplayPdfOptions::default();
+
+    // Both left and right columns exceed 55 lines.
+    let mut blocks = vec![BlockData::script(ScriptElementKind::Character, "MARA")];
+    for k in 0..58 {
+        blocks.push(BlockData::script(
+            ScriptElementKind::Dialogue,
+            format!("Left line {k}."),
+        ));
+    }
+    blocks.push(BlockData::script_dual_character("ELIAS"));
+    for k in 0..58 {
+        blocks.push(BlockData::script(
+            ScriptElementKind::Dialogue,
+            format!("Right line {k}."),
+        ));
+    }
+    let out = export_screenplay_pdf(&DocumentBuffer::from_blocks(blocks), &opts);
+    assert_eq!(out.page_count, 2);
+    let parsed = verify_and_parse_pdf(&out.bytes);
+    let p1 = page_joined_text(&parsed.page_streams[0]);
+    let p2 = page_joined_text(&parsed.page_streams[1]);
+    assert_eq!(
+        p1.matches("(MORE)").count(),
+        2,
+        "both overflowing Dual Dialogue columns must emit (MORE) on page 1:\n{p1}"
+    );
+    assert!(p2.contains("MARA (CONT'D)"), "left column must emit MARA (CONT'D) on page 2:\n{p2}");
+    assert!(p2.contains("ELIAS (CONT'D)"), "right column must emit ELIAS (CONT'D) on page 2:\n{p2}");
+
+    // Only left column exceeds 55 lines; right finishes on page 1.
+    let mut asym = vec![BlockData::script(ScriptElementKind::Character, "MARA")];
+    for k in 0..58 {
+        asym.push(BlockData::script(
+            ScriptElementKind::Dialogue,
+            format!("Left only {k}."),
+        ));
+    }
+    asym.push(BlockData::script_dual_character("ELIAS"));
+    asym.push(BlockData::script(ScriptElementKind::Dialogue, "Short right."));
+    let asym_out = export_screenplay_pdf(&DocumentBuffer::from_blocks(asym), &opts);
+    assert_eq!(asym_out.page_count, 2);
+    let p_asym = verify_and_parse_pdf(&asym_out.bytes);
+    let ap1 = page_joined_text(&p_asym.page_streams[0]);
+    let ap2 = page_joined_text(&p_asym.page_streams[1]);
+    assert_eq!(
+        ap1.matches("(MORE)").count(),
+        1,
+        "only the overflowing left column should emit (MORE)"
+    );
+    assert!(ap2.contains("MARA (CONT'D)"));
+    assert!(!ap2.contains("ELIAS (CONT'D)"));
+}
+
+#[test]
+fn typo16_a4_body_and_character_lines_stay_within_right_margin() {
+    let a4_opts = ScreenplayPdfOptions {
+        paper: PaperSize::A4,
+        ..ScreenplayPdfOptions::default()
+    };
+    let doc = DocumentBuffer::from_blocks(vec![
+        BlockData::script(
+            ScriptElementKind::Action,
+            "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW",
+        ),
+        BlockData::script(
+            ScriptElementKind::Character,
+            "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+        ),
+        BlockData::script(ScriptElementKind::Dialogue, "Short line."),
+    ]);
+    let out = export_screenplay_pdf(&doc, &a4_opts);
+    let parsed = verify_and_parse_pdf(&out.bytes);
+    let a4_right_edge = 595.28_f32 - 72.0;
+    let a4_max_body_y = 841.89_f32 - 60.0;
+    let body_lines: Vec<_> = extract_positioned_text(&parsed.page_streams[0])
+        .into_iter()
+        .filter(|(_, y, _)| *y <= a4_max_body_y)
+        .collect();
+    assert!(
+        body_lines.len() >= 4,
+        "expected wrapped A4 Action + Character + Dialogue lines, got {body_lines:?}"
+    );
+    for (x, _, text) in body_lines {
+        let line_right = x + (text.chars().count() as f32) * 7.2;
+        assert!(
+            line_right <= a4_right_edge + 0.01,
+            "A4 line overflowed right margin ({a4_right_edge}): x={x}, chars={}, right={line_right}, text={text:?}",
+            text.chars().count()
+        );
+    }
+}
+
+#[test]
+fn typo17_worker_late_callback_and_paper_size_change_publish_cleanly() {
+    let worker = Arc::new(ScreenplayPaginationWorker::spawn());
+    let hub = DocumentIndexHub::new();
+    hub.register(Arc::clone(&worker) as Arc<dyn DocIndexSubscriber>);
+
+    let mut blocks = vec![BlockData::script(
+        ScriptElementKind::SceneHeading,
+        "INT. WORKER TEST - NIGHT",
+    )];
+    for i in 0..40 {
+        blocks.push(BlockData::script(
+            ScriptElementKind::Action,
+            format!("Beat {i} spans multiple pages so paper size changes shift breaks cleanly."),
+        ));
+    }
+    let shared = SharedDocument::new(91, DocumentBuffer::from_blocks(blocks), Arc::clone(&hub));
+
+    // 1. Activate BEFORE set_on_published is registered.
+    hub.activate_document(91, shared.snapshot(), 0..20);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while worker.has_pending_work() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!worker.has_pending_work());
+
+    // Now register callback and re-activate the exact same document: must NOT be suppressed!
+    let (tx, rx) = std::sync::mpsc::channel();
+    worker.set_on_published(Arc::new(move |doc_id, ver, paper, map| {
+        let _ = tx.send((doc_id, ver, paper, map));
+    }));
+    hub.activate_document(91, shared.snapshot(), 0..20);
+    let (doc_id, _ver, paper, map_us) = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("completion before set_on_published must not suppress later publish");
+    assert_eq!(doc_id, 91);
+    assert_eq!(paper, PaperSize::UsLetter);
+    assert_eq!(map_us.paper, PaperSize::UsLetter);
+
+    // 2. Changing paper size on the worker must immediately repaginate open screenplay docs.
+    worker.set_paper_size(PaperSize::A4);
+    let (doc_id2, _ver2, paper2, map_a4) = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("set_paper_size must trigger immediate repagination of open screenplay docs");
+    assert_eq!(doc_id2, 91);
+    assert_eq!(paper2, PaperSize::A4);
+    assert_eq!(
+        *map_a4,
+        compute_screenplay_page_breaks(
+            &shared.snapshot(),
+            &ScreenplayPdfOptions {
+                paper: PaperSize::A4,
+                ..ScreenplayPdfOptions::default()
+            }
+        )
+    );
 }

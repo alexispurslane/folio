@@ -18,7 +18,7 @@ use std::ops::Range;
 /// `&DocumentSnapshot` (off-thread canvas page-break map), eliminating parallel paginators.
 pub(super) trait PdfBlockSource {
     fn block_count(&self) -> usize;
-    fn for_each_block_in(&self, range: Range<usize>, f: impl FnMut(usize, &Block));
+    fn try_for_each_block_in(&self, range: Range<usize>, f: impl FnMut(usize, &Block) -> bool) -> bool;
     fn block_flags_for(&self, block_id: u64) -> BlockFlags;
 }
 
@@ -29,11 +29,18 @@ macro_rules! impl_pdf_block_source {
                 <$ty>::block_count(self)
             }
 
-            fn for_each_block_in(&self, range: Range<usize>, mut f: impl FnMut(usize, &Block)) {
+            fn try_for_each_block_in(
+                &self,
+                range: Range<usize>,
+                mut f: impl FnMut(usize, &Block) -> bool,
+            ) -> bool {
                 let start = range.start;
                 for (rel, block) in self.iter_blocks(range).enumerate() {
-                    f(start + rel, block);
+                    if !f(start + rel, block) {
+                        return false;
+                    }
                 }
+                true
             }
 
             fn block_flags_for(&self, block_id: u64) -> BlockFlags {
@@ -45,6 +52,13 @@ macro_rules! impl_pdf_block_source {
 
 impl_pdf_block_source!(DocumentBuffer);
 impl_pdf_block_source!(DocumentSnapshot);
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct UnitBuildConfig {
+    pub(super) spec: PageLayoutSpec,
+    pub(super) auto_contd: bool,
+    pub(super) script_only: bool,
+}
 
 #[derive(Debug, Clone)]
 struct RawPdfBlock {
@@ -78,6 +92,8 @@ pub(super) enum PaginationUnit {
         lines: Vec<TurnLine>,
     },
     DualDialogue {
+        left_cue: String,
+        right_cue: String,
         left_lines: Vec<TurnLine>,
         right_lines: Vec<TurnLine>,
     },
@@ -117,11 +133,17 @@ fn collect_visible_blocks_in_range<S: PdfBlockSource>(
     doc: &S,
     range: Range<usize>,
     script_only: bool,
-) -> Vec<RawPdfBlock> {
+    cancel: &EvalCancelToken,
+) -> Option<Vec<RawPdfBlock>> {
     let mut out = Vec::with_capacity(range.len());
-    doc.for_each_block_in(range, |block_idx, block| {
+    let mut seen = 0usize;
+    let completed = doc.try_for_each_block_in(range, |block_idx, block| {
+        if (seen & 255) == 0 && cancel.is_cancelled() {
+            return false;
+        }
+        seen += 1;
         if block.omitted || doc.block_flags_for(block.id).contains(BlockFlags::OMITTED) {
-            return;
+            return true;
         }
         match &block.data {
             BlockData::Script { kind, text, dual } => {
@@ -169,8 +191,9 @@ fn collect_visible_blocks_in_range<S: PdfBlockSource>(
             }
             _ => {}
         }
+        true
     });
-    out
+    completed.then_some(out)
 }
 
 fn is_dialogue_body_kind(kind: ScriptElementKind) -> bool {
@@ -228,28 +251,61 @@ fn wrap_turn_lines(
     out
 }
 
+fn build_dual_dialogue_unit(
+    left_blocks: &[RawPdfBlock],
+    right_blocks: &[RawPdfBlock],
+    spec: PageLayoutSpec,
+) -> PaginationUnit {
+    let col_char_w = spec.dual_col_chars.saturating_sub(6).max(12);
+    let col_paren_w = spec.dual_col_chars.saturating_sub(6).max(12);
+    let left_cue = left_blocks[0].text.trim().to_owned();
+    let right_cue = right_blocks[0].text.trim().to_owned();
+    let left_lines = wrap_turn_lines(left_blocks, col_char_w, col_paren_w, spec.dual_col_chars);
+    let right_lines = wrap_turn_lines(right_blocks, col_char_w, col_paren_w, spec.dual_col_chars);
+    PaginationUnit::DualDialogue {
+        left_cue,
+        right_cue,
+        left_lines,
+        right_lines,
+    }
+}
+
 pub(super) fn build_pagination_units<S: PdfBlockSource>(
     doc: &S,
     spec: PageLayoutSpec,
     auto_contd: bool,
 ) -> Vec<PaginationUnit> {
-    build_pagination_units_in_range(doc, 0..doc.block_count(), spec, auto_contd, false)
+    build_pagination_units_in_range(
+        doc,
+        0..doc.block_count(),
+        UnitBuildConfig {
+            spec,
+            auto_contd,
+            script_only: false,
+        },
+        &EvalCancelToken::never(),
+    )
+    .unwrap_or_default()
 }
 
 pub(super) fn build_pagination_units_in_range<S: PdfBlockSource>(
     doc: &S,
     range: Range<usize>,
-    spec: PageLayoutSpec,
-    auto_contd: bool,
-    script_only: bool,
-) -> Vec<PaginationUnit> {
-    let blocks = collect_visible_blocks_in_range(doc, range, script_only);
+    cfg: UnitBuildConfig,
+    cancel: &EvalCancelToken,
+) -> Option<Vec<PaginationUnit>> {
+    let spec = cfg.spec;
+    let auto_contd = cfg.auto_contd;
+    let blocks = collect_visible_blocks_in_range(doc, range, cfg.script_only, cancel)?;
     let mut units = Vec::with_capacity(blocks.len());
     let mut last_speaker: Option<String> = None;
     let mut intervening_action = false;
     let mut i = 0usize;
 
     while i < blocks.len() {
+        if (i & 255) == 0 && cancel.is_cancelled() {
+            return None;
+        }
         let blk = &blocks[i];
         match blk.kind {
             ScriptElementKind::SceneHeading => {
@@ -325,24 +381,11 @@ pub(super) fn build_pagination_units_in_range<S: PdfBlockSource>(
                     {
                         right_end += 1;
                     }
-                    let col_char_w = spec.dual_col_chars.saturating_sub(6).max(12);
-                    let col_paren_w = spec.dual_col_chars.saturating_sub(6).max(12);
-                    let left_lines = wrap_turn_lines(
+                    units.push(build_dual_dialogue_unit(
                         &blocks[i..left_end],
-                        col_char_w,
-                        col_paren_w,
-                        spec.dual_col_chars,
-                    );
-                    let right_lines = wrap_turn_lines(
                         &blocks[left_end..right_end],
-                        col_char_w,
-                        col_paren_w,
-                        spec.dual_col_chars,
-                    );
-                    units.push(PaginationUnit::DualDialogue {
-                        left_lines,
-                        right_lines,
-                    });
+                        spec,
+                    ));
                     last_speaker = None;
                     intervening_action = false;
                     i = right_end;
@@ -388,38 +431,84 @@ pub(super) fn build_pagination_units_in_range<S: PdfBlockSource>(
         }
     }
 
-    units
+    Some(units)
 }
 
-fn next_unit_keep_lines(next: Option<&PaginationUnit>) -> usize {
-    let Some(unit) = next else {
-        return 0;
-    };
-    match unit {
-        PaginationUnit::HeadingLike { kind, lines } => {
-            let gap = if *kind == ScriptElementKind::SceneHeading {
-                2
-            } else {
-                1
-            };
-            gap + lines.len().min(2)
+fn following_transition_rows(units: &[PaginationUnit], idx: usize, max_lines: usize) -> usize {
+    match units.get(idx + 1) {
+        Some(PaginationUnit::Transition { lines }) if !lines.is_empty() => {
+            let rows = 1 + lines.len();
+            if rows < max_lines { rows } else { 0 }
         }
-        PaginationUnit::Action { lines } | PaginationUnit::Transition { lines } => {
-            1 + lines.len().min(2)
-        }
-        PaginationUnit::DialogueTurn { lines, .. } => {
-            let char_n = lines
-                .iter()
-                .take_while(|l| l.kind == ScriptElementKind::Character)
-                .count();
-            let body_n = lines.len().saturating_sub(char_n);
-            1 + char_n + body_n.min(2)
-        }
-        PaginationUnit::DualDialogue {
-            left_lines,
-            right_lines,
-        } => 1 + left_lines.len().max(right_lines.len()).min(3),
+        _ => 0,
     }
+}
+
+/// Computes the exact minimum rows (including leading blank lines) required to keep
+/// `units[start_idx]` (and any chained headings or bound trailing transitions) from
+/// jumping to a new page and orphaning the preceding heading.
+fn min_keep_lines(units: &[PaginationUnit], start_idx: usize, max_lines: usize) -> usize {
+    let mut total = 0usize;
+    let mut idx = start_idx;
+    while let Some(unit) = units.get(idx) {
+        let tr_after = following_transition_rows(units, idx, max_lines);
+        let add = match unit {
+            PaginationUnit::HeadingLike { kind, lines } => {
+                let gap = if *kind == ScriptElementKind::SceneHeading {
+                    2
+                } else {
+                    1
+                };
+                total = total.saturating_add(gap + lines.len());
+                if total >= max_lines {
+                    return max_lines;
+                }
+                idx += 1;
+                continue;
+            }
+            PaginationUnit::Transition { lines } => {
+                if lines.is_empty() {
+                    0
+                } else {
+                    1 + lines.len()
+                }
+            }
+            PaginationUnit::Action { lines } => {
+                if lines.is_empty() {
+                    0
+                } else if lines.len() <= 3 {
+                    1 + lines.len() + tr_after
+                } else {
+                    1 + 2
+                }
+            }
+            PaginationUnit::DialogueTurn { lines, .. } => {
+                if lines.is_empty() {
+                    0
+                } else if let Some(split_at) = first_clean_dialogue_split(lines) {
+                    1 + (split_at + 1).max(4).min(lines.len())
+                } else {
+                    1 + lines.len() + tr_after
+                }
+            }
+            PaginationUnit::DualDialogue {
+                left_lines,
+                right_lines,
+                ..
+            } => {
+                let tall = left_lines.len().max(right_lines.len());
+                if tall == 0 {
+                    0
+                } else if tall <= max_lines {
+                    1 + tall + tr_after
+                } else {
+                    1 + tall
+                }
+            }
+        };
+        return total.saturating_add(add).min(max_lines);
+    }
+    total.min(max_lines)
 }
 
 enum PaginatorSink {
@@ -559,23 +648,46 @@ impl PdfPaginator {
     }
 
     pub(super) fn paginate_units(&mut self, units: &[PaginationUnit]) {
+        let _ = self.paginate_units_cancellable(units, &EvalCancelToken::never());
+    }
+
+    pub(super) fn paginate_units_cancellable(
+        &mut self,
+        units: &[PaginationUnit],
+        cancel: &EvalCancelToken,
+    ) -> bool {
         for (idx, unit) in units.iter().enumerate() {
+            if (idx & 255) == 0 && cancel.is_cancelled() {
+                return false;
+            }
+            let follow_tr = following_transition_rows(units, idx, self.spec.lines_per_page);
             match unit {
                 PaginationUnit::HeadingLike { kind, lines } => {
-                    let keep_after = next_unit_keep_lines(units.get(idx + 1));
+                    let keep_after = min_keep_lines(units, idx + 1, self.spec.lines_per_page);
                     self.paginate_heading_like(*kind, lines, keep_after);
                 }
-                PaginationUnit::Action { lines } => self.paginate_action(lines),
+                PaginationUnit::Action { lines } => self.paginate_action(lines, follow_tr),
                 PaginationUnit::Transition { lines } => self.paginate_transition(lines),
                 PaginationUnit::DialogueTurn { cue_base, lines } => {
-                    self.paginate_dialogue_turn(cue_base, lines);
+                    self.paginate_dialogue_turn(cue_base, lines, follow_tr);
                 }
                 PaginationUnit::DualDialogue {
+                    left_cue,
+                    right_cue,
                     left_lines,
                     right_lines,
-                } => self.paginate_dual_dialogue(left_lines, right_lines),
+                } => self.paginate_dual_dialogue(
+                    DualDialogueRef {
+                        left_cue,
+                        right_cue,
+                        left: left_lines,
+                        right: right_lines,
+                    },
+                    follow_tr,
+                ),
             }
         }
+        true
     }
 
     fn paginate_heading_like(
@@ -624,7 +736,7 @@ impl PdfPaginator {
         }
     }
 
-    fn paginate_action(&mut self, lines: &[WrappedLine]) {
+    fn paginate_action(&mut self, lines: &[WrappedLine], follow_tr: usize) {
         if lines.is_empty() {
             return;
         }
@@ -633,7 +745,7 @@ impl PdfPaginator {
             let lead = usize::from(self.row > 0 && cursor == 0);
             let remaining = &lines[cursor..];
             let avail = self.spec.lines_per_page.saturating_sub(self.row + lead);
-            if remaining.len() <= avail {
+            if remaining.len() + follow_tr <= avail {
                 self.row += lead;
                 for line in remaining {
                     self.emit_line_at(LEFT_MARGIN_PT, self.row, line);
@@ -654,6 +766,12 @@ impl PdfPaginator {
                 self.start_new_page();
             } else if self.row > 0 {
                 self.start_new_page();
+            } else if remaining.len() <= avail {
+                for line in remaining {
+                    self.emit_line_at(LEFT_MARGIN_PT, self.row, line);
+                    self.row += 1;
+                }
+                return;
             } else {
                 let take = avail.max(1).min(remaining.len());
                 for line in &remaining[..take] {
@@ -678,7 +796,7 @@ impl PdfPaginator {
         self.row += 1;
     }
 
-    fn paginate_dialogue_turn(&mut self, cue_base: &str, lines: &[TurnLine]) {
+    fn paginate_dialogue_turn(&mut self, cue_base: &str, lines: &[TurnLine], follow_tr: usize) {
         if lines.is_empty() {
             return;
         }
@@ -688,7 +806,7 @@ impl PdfPaginator {
         loop {
             let lead = usize::from(self.row > 0 && is_first_chunk);
             let avail = self.spec.lines_per_page.saturating_sub(self.row + lead);
-            if slice.len() <= avail {
+            if slice.len() + follow_tr <= avail {
                 self.row += lead;
                 for tl in &slice {
                     self.emit_turn_line(tl);
@@ -701,10 +819,13 @@ impl PdfPaginator {
             } else if self.row > 0 {
                 self.start_new_page();
                 continue;
+            } else if slice.len() <= avail {
+                for tl in &slice {
+                    self.emit_turn_line(tl);
+                }
+                return;
             } else {
-                // Consume at least the cue plus one body line so prepending a `(CONT'D)` cue
-                // strictly shrinks the remaining slice and guarantees termination.
-                Some(avail.saturating_sub(1).max(2).min(slice.len()))
+                Some(choose_forced_dialogue_split(&slice, avail))
             };
 
             if let Some(take) = split_at {
@@ -721,27 +842,19 @@ impl PdfPaginator {
                     &WrappedLine::plain(String::from("(MORE)"), 0),
                 );
                 self.start_new_page();
-                slice = build_continuation_chunk(cue_base, &slice[take..]);
+                slice = build_continuation_chunk(
+                    cue_base,
+                    self.spec.char_chars,
+                    &slice[take..],
+                    take.saturating_sub(1),
+                );
                 is_first_chunk = false;
             }
         }
     }
 
-    fn paginate_dual_dialogue(&mut self, left: &[TurnLine], right: &[TurnLine]) {
-        let total = left.len().max(right.len());
-        if total == 0 {
-            return;
-        }
-        let lead = usize::from(self.row > 0);
-        if self.row > 0 && self.row + lead + total > self.spec.lines_per_page {
-            self.start_new_page();
-        } else {
-            self.row += lead;
-        }
-        for idx in 0..total {
-            if self.row >= self.spec.lines_per_page {
-                self.start_new_page();
-            }
+    fn emit_dual_pair_rows(&mut self, left: &[TurnLine], right: &[TurnLine], count: usize) {
+        for idx in 0..count {
             if let Some(l) = left.get(idx) {
                 let lx = LEFT_MARGIN_PT + dual_inner_offset_pt(l.kind);
                 self.emit_line_at(lx, self.row, &l.line);
@@ -753,15 +866,119 @@ impl PdfPaginator {
             self.row += 1;
         }
     }
+
+    fn paginate_dual_dialogue(&mut self, dual: DualDialogueRef<'_>, follow_tr: usize) {
+        let total = dual.left.len().max(dual.right.len());
+        if total == 0 {
+            return;
+        }
+        let lead = usize::from(self.row > 0);
+        if self.row > 0 && self.row + lead + total + follow_tr > self.spec.lines_per_page {
+            self.start_new_page();
+        } else {
+            self.row += lead;
+        }
+
+        let avail = self.spec.lines_per_page.saturating_sub(self.row);
+        if total <= avail {
+            self.emit_dual_pair_rows(dual.left, dual.right, total);
+            return;
+        }
+
+        let col_char_w = self.spec.dual_col_chars.saturating_sub(6).max(12);
+        let mut left_slice = dual.left.to_vec();
+        let mut right_slice = dual.right.to_vec();
+        let more_line = WrappedLine::plain(String::from("(MORE)"), 0);
+
+        loop {
+            let cur_avail = self.spec.lines_per_page.saturating_sub(self.row);
+            let rem_total = left_slice.len().max(right_slice.len());
+            if rem_total == 0 {
+                return;
+            }
+            if rem_total <= cur_avail {
+                self.emit_dual_pair_rows(&left_slice, &right_slice, rem_total);
+                return;
+            }
+
+            let left_take = choose_dual_column_take(&left_slice, cur_avail);
+            let right_take = choose_dual_column_take(&right_slice, cur_avail);
+            let rows_emitted = left_take.max(right_take);
+            self.emit_dual_pair_rows(&left_slice, &right_slice, rows_emitted);
+
+            let left_more = left_take < left_slice.len();
+            let right_more = right_take < right_slice.len();
+            if left_more {
+                let lx = LEFT_MARGIN_PT + dual_inner_offset_pt(ScriptElementKind::Character);
+                self.emit_line_at(lx, self.row, &more_line);
+            }
+            if right_more {
+                let rx =
+                    self.spec.dual_right_x + dual_inner_offset_pt(ScriptElementKind::Character);
+                self.emit_line_at(rx, self.row, &more_line);
+            }
+            self.start_new_page();
+
+            left_slice = if left_more {
+                build_continuation_chunk(
+                    dual.left_cue,
+                    col_char_w,
+                    &left_slice[left_take..],
+                    left_take.saturating_sub(1),
+                )
+            } else {
+                Vec::new()
+            };
+            right_slice = if right_more {
+                build_continuation_chunk(
+                    dual.right_cue,
+                    col_char_w,
+                    &right_slice[right_take..],
+                    right_take.saturating_sub(1),
+                )
+            } else {
+                Vec::new()
+            };
+        }
+    }
 }
 
-fn build_continuation_chunk(cue_base: &str, remaining: &[TurnLine]) -> Vec<TurnLine> {
-    let mut next_chunk = Vec::with_capacity(remaining.len() + 1);
-    if !cue_base.is_empty() {
-        next_chunk.push(TurnLine {
-            kind: ScriptElementKind::Character,
-            line: WrappedLine::plain(append_contd_if_missing(cue_base), 0),
-        });
+struct DualDialogueRef<'a> {
+    left_cue: &'a str,
+    right_cue: &'a str,
+    left: &'a [TurnLine],
+    right: &'a [TurnLine],
+}
+
+fn choose_dual_column_take(slice: &[TurnLine], avail: usize) -> usize {
+    let body_avail = avail.saturating_sub(1).max(1);
+    if slice.len() <= body_avail {
+        slice.len()
+    } else {
+        find_clean_dialogue_split(slice, avail)
+            .unwrap_or_else(|| choose_forced_dialogue_split(slice, avail))
+    }
+}
+
+fn build_continuation_chunk(
+    cue_base: &str,
+    char_chars: usize,
+    remaining: &[TurnLine],
+    max_cue_lines: usize,
+) -> Vec<TurnLine> {
+    let mut next_chunk = Vec::with_capacity(remaining.len() + 2);
+    if !cue_base.is_empty() && max_cue_lines > 0 {
+        let cue_text = append_contd_if_missing(cue_base);
+        let segs = parse_pdf_inlines(&cue_text, 0);
+        for line in wrap_styled_segments(&segs, char_chars)
+            .into_iter()
+            .take(max_cue_lines)
+        {
+            next_chunk.push(TurnLine {
+                kind: ScriptElementKind::Character,
+                line,
+            });
+        }
     }
     next_chunk.extend_from_slice(remaining);
     next_chunk
@@ -776,33 +993,69 @@ fn dual_inner_offset_pt(kind: ScriptElementKind) -> f32 {
     }
 }
 
+fn is_clean_dialogue_split_at(lines: &[TurnLine], split_at: usize) -> bool {
+    if split_at == 0 || split_at >= lines.len() {
+        return false;
+    }
+    let prev = &lines[split_at - 1];
+    let next = &lines[split_at];
+    if prev.kind != ScriptElementKind::Dialogue
+        || !matches!(
+            next.kind,
+            ScriptElementKind::Dialogue | ScriptElementKind::Parenthetical
+        )
+    {
+        return false;
+    }
+    let dial_before = lines[..split_at]
+        .iter()
+        .filter(|l| l.kind == ScriptElementKind::Dialogue)
+        .count();
+    let dial_after = lines[split_at..]
+        .iter()
+        .filter(|l| l.kind == ScriptElementKind::Dialogue)
+        .count();
+    dial_before >= 2 && dial_after >= 2
+}
+
 /// Finds the largest index `split_at` inside a dialogue turn that fits `split_at + 1 <= avail`
-/// (reserving 1 line for `(MORE)`), never splits before `Character` or directly after a
-/// `Parenthetical`, and keeps at least 2 `Dialogue` lines before and 2 `Dialogue` lines after.
+/// (reserving 1 line for `(MORE)`), permits clean splits before `Dialogue` or `Parenthetical`
+/// (never directly after `Character` or `Parenthetical`), and keeps at least 2 `Dialogue` lines
+/// before and 2 `Dialogue` lines after.
 fn find_clean_dialogue_split(lines: &[TurnLine], avail: usize) -> Option<usize> {
     if avail < 4 || lines.len() < 4 {
         return None;
     }
     let max_split = (avail - 1).min(lines.len().saturating_sub(2));
-    for split_at in (1..=max_split).rev() {
-        let prev = &lines[split_at - 1];
-        let next = &lines[split_at];
-        if prev.kind != ScriptElementKind::Dialogue || next.kind != ScriptElementKind::Dialogue {
-            continue;
-        }
-        let dial_before = lines[..split_at]
-            .iter()
-            .filter(|l| l.kind == ScriptElementKind::Dialogue)
-            .count();
-        let dial_after = lines[split_at..]
-            .iter()
-            .filter(|l| l.kind == ScriptElementKind::Dialogue)
-            .count();
-        if dial_before >= 2 && dial_after >= 2 {
-            return Some(split_at);
-        }
+    (1..=max_split)
+        .rev()
+        .find(|&split_at| is_clean_dialogue_split_at(lines, split_at))
+}
+
+fn first_clean_dialogue_split(lines: &[TurnLine]) -> Option<usize> {
+    if lines.len() < 4 {
+        return None;
     }
-    None
+    let max_split = lines.len().saturating_sub(2);
+    (1..=max_split).find(|&split_at| is_clean_dialogue_split_at(lines, split_at))
+}
+
+fn choose_forced_dialogue_split(slice: &[TurnLine], avail: usize) -> usize {
+    let char_n = slice
+        .iter()
+        .take_while(|l| l.kind == ScriptElementKind::Character)
+        .count();
+    let min_take = (char_n + 1).max(2);
+    let mut take = avail.saturating_sub(1).max(min_take).min(slice.len());
+    if take < slice.len()
+        && slice[take - 1].kind == ScriptElementKind::Parenthetical
+        && let Some(back) = (min_take..take)
+            .rev()
+            .find(|&k| slice[k - 1].kind == ScriptElementKind::Dialogue)
+    {
+        take = back;
+    }
+    take
 }
 
 pub(super) fn build_title_page(spec: PageLayoutSpec, meta: &DocumentMetadata) -> Vec<DrawCmd> {
@@ -846,11 +1099,12 @@ pub(super) fn build_title_page(spec: PageLayoutSpec, meta: &DocumentMetadata) ->
         let lines: Vec<&str> = contact.lines().collect();
         let mut cy = BOTTOM_MARGIN_PT + (lines.len().saturating_sub(1) as f32) * LINE_HEIGHT_PT;
         for line in lines {
+            let normalized = normalize_pdf_whitespace(line.trim());
             cmds.push(DrawCmd {
                 x: LEFT_MARGIN_PT,
                 y: cy,
                 segments: vec![StyledSegment {
-                    text: line.trim().to_owned(),
+                    text: normalized,
                     style: 0,
                 }],
             });
@@ -858,12 +1112,12 @@ pub(super) fn build_title_page(spec: PageLayoutSpec, meta: &DocumentMetadata) ->
         }
     }
 
-    let mut right_meta: Vec<&str> = Vec::new();
+    let mut right_meta: Vec<String> = Vec::new();
     if !meta.draft.trim().is_empty() {
-        right_meta.push(meta.draft.trim());
+        right_meta.push(normalize_pdf_whitespace(meta.draft.trim()));
     }
     if !meta.date.trim().is_empty() {
-        right_meta.push(meta.date.trim());
+        right_meta.push(normalize_pdf_whitespace(meta.date.trim()));
     }
     if !right_meta.is_empty() {
         let mut ry =
@@ -875,7 +1129,7 @@ pub(super) fn build_title_page(spec: PageLayoutSpec, meta: &DocumentMetadata) ->
                 x: rx,
                 y: ry,
                 segments: vec![StyledSegment {
-                    text: line.to_owned(),
+                    text: line,
                     style: 0,
                 }],
             });
@@ -1037,13 +1291,33 @@ fn wrap_styled_segments_with_source(
     lines
 }
 
+fn normalize_pdf_whitespace(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\r' => {}
+            '\t' => out.push_str("    "),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// Word-wraps styled segments into fixed-column monospace lines (`<= max_chars` characters).
 fn wrap_styled_segments(segments: &[StyledSegment], max_chars: usize) -> Vec<WrappedLine> {
     let limit = max_chars.max(1);
     let mut chars: Vec<(char, u8)> = Vec::new();
     for seg in segments {
         for ch in seg.text.chars() {
-            chars.push((ch, seg.style));
+            match ch {
+                '\r' => {}
+                '\t' => {
+                    for _ in 0..4 {
+                        chars.push((' ', seg.style));
+                    }
+                }
+                _ => chars.push((ch, seg.style)),
+            }
         }
     }
     if chars.is_empty() {
@@ -1132,5 +1406,63 @@ fn build_wrapped_line(slice: &[(char, u8)]) -> WrappedLine {
         segments,
         char_count: slice.len(),
         source: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn typo17_single_run_unit_build_and_pagination_respect_cancel_token() {
+        let mut blocks = Vec::with_capacity(600);
+        for i in 0..600 {
+            blocks.push(BlockData::script(
+                ScriptElementKind::Action,
+                format!("Single-run beat {i} verifies mid-loop cancellation."),
+            ));
+        }
+        let doc = DocumentBuffer::from_blocks(blocks);
+        let snap = doc.snapshot();
+        let spec = PageLayoutSpec::new(super::super::PaperSize::UsLetter);
+
+        let seq = Arc::new(AtomicU64::new(2));
+        let cancelled = EvalCancelToken::when_neq(Arc::clone(&seq), 1);
+        assert!(
+            build_pagination_units_in_range(
+                &snap,
+                0..snap.block_count(),
+                UnitBuildConfig {
+                    spec,
+                    auto_contd: true,
+                    script_only: true,
+                },
+                &cancelled,
+            )
+            .is_none(),
+            "build_pagination_units_in_range must abort when cancel token triggers"
+        );
+
+        let units = build_pagination_units_in_range(
+            &snap,
+            0..snap.block_count(),
+            UnitBuildConfig {
+                spec,
+                auto_contd: true,
+                script_only: true,
+            },
+            &EvalCancelToken::never(),
+        )
+        .expect("uncancelled build must succeed");
+        let mut pag = PdfPaginator::for_page_breaks(spec, 0, snap.block_count());
+        assert!(
+            !pag.paginate_units_cancellable(&units, &cancelled),
+            "paginate_units_cancellable must abort when cancel token triggers"
+        );
+        seq.store(1, Ordering::Release);
+        let mut pag_ok = PdfPaginator::for_page_breaks(spec, 0, snap.block_count());
+        assert!(pag_ok.paginate_units_cancellable(&units, &cancelled));
     }
 }
