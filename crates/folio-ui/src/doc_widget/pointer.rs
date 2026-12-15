@@ -78,6 +78,7 @@ pub(crate) fn apply_left_press(
         tab.drag_selection = None;
         let cleared_blocks = !tab.selected_blocks.is_empty();
         tab.selected_blocks.clear();
+        tab.block_selection_anchor = None;
         return LeftPressOutcome {
             cleared_citation_hover,
             cleared_blocks,
@@ -133,15 +134,22 @@ fn apply_left_press_hit(
         tab.last_click_pos = (local_x, local_y);
 
         if tab.current_modifiers.shift() {
-            tab.session.ensure_shift_mark();
-            let anchor = tab.session.mark.unwrap_or(tab.session.cursor);
+            let anchor = if let Some(anchor_block) = tab.block_selection_anchor {
+                DocPos::new(anchor_block.min(doc.block_count().saturating_sub(1)), 0)
+            } else {
+                tab.session.ensure_shift_mark();
+                tab.session.mark.unwrap_or(tab.session.cursor)
+            };
             if pos.block != anchor.block {
+                tab.block_selection_anchor = Some(anchor.block);
                 select_block_range(tab, anchor.block, pos.block);
             } else {
+                tab.block_selection_anchor = None;
                 tab.session.cursor = pos;
             }
             tab.drag_selection = Some(SelectionDragMode::Char(anchor));
         } else {
+            tab.block_selection_anchor = None;
             match tab.click_streak {
                 2 => {
                     let text = doc.block_text(pos.block).into_owned();
@@ -290,6 +298,7 @@ pub(crate) fn apply_right_press(
         if !inside_existing {
             tab.session.cursor = pos;
             tab.session.clear_selection();
+            tab.block_selection_anchor = None;
         }
         (tab.session.selection().is_some(), pos)
     })
@@ -347,6 +356,7 @@ pub(crate) fn apply_ime_event(
             }
             tab.ime_preedit = None;
             tab.preferred_visual_x = None;
+            tab.block_selection_anchor = None;
             let doc_handle = tab.doc.clone();
             doc_handle.edit(EditOrigin::User, |doc| {
                 let cur = doc.clamp_pos(tab.session.cursor);
@@ -471,10 +481,12 @@ fn apply_selection_drag_mode(
             if pos.block != anchor.block {
                 // Dragging across block boundaries promotes cleanly to whole-block selection
                 // so releasing opens the Block Action Menu just like Shift-clicking handles.
+                tab.block_selection_anchor = Some(anchor.block);
                 select_block_range(tab, anchor.block, pos.block);
                 return;
             }
             tab.selected_blocks.clear();
+            tab.block_selection_anchor = None;
             if pos != anchor {
                 tab.session.mark = Some(anchor);
                 tab.session.mark_from_shift = true;
@@ -486,10 +498,12 @@ fn apply_selection_drag_mode(
         }
         SelectionDragMode::Word { block, anchor } => {
             if pos.block != block {
+                tab.block_selection_anchor = Some(block);
                 select_block_range(tab, block, pos.block);
                 return;
             }
             tab.selected_blocks.clear();
+            tab.block_selection_anchor = None;
             let text = doc.block_text(pos.block).into_owned();
             let cur_wr = word_range_at(&text, pos.offset);
             let anchor_start = DocPos::new(block, anchor.start);
@@ -507,10 +521,12 @@ fn apply_selection_drag_mode(
         }
         SelectionDragMode::Block { anchor_block } => {
             if pos.block != anchor_block {
+                tab.block_selection_anchor = Some(anchor_block);
                 select_block_range(tab, anchor_block, pos.block);
                 return;
             }
             tab.selected_blocks.clear();
+            tab.block_selection_anchor = None;
             let hi_len = doc.block_text_len(anchor_block);
             tab.session.mark = Some(DocPos::new(anchor_block, 0));
             tab.session.cursor = DocPos::new(anchor_block, hi_len);

@@ -247,8 +247,10 @@ pub(super) fn move_visual_vertical_in_tab(
     let cur = doc.clamp_pos(tab.session.cursor);
     let prev_block = cur.block;
     let frame_typo = clamped_frame_typography(base_typo, mv.viewport_width);
+    let margin_x = ((mv.viewport_width - frame_typo.measure_px) * 0.5).max(48.0);
     let snap = doc.snapshot();
     let cur_geom = resolve_hit_test_block_geom(&snap, cur.block, &frame_typo, true);
+    let cur_origin_x = block_text_origin_x(&snap, cur.block, &frame_typo, margin_x, &cur_geom);
     let cur_data = &snap.block(cur.block).data;
     let proj = project_block_data_with_offsets(cur_data, Some(cur.offset), |byte_start, items| {
         resolve_citation_label_at(cur.block, byte_start, items, &labels)
@@ -260,15 +262,18 @@ pub(super) fn move_visual_vertical_in_tab(
     };
     let disp_cur = proj.raw_to_display(cur.offset);
     let caret_local = laid.caret_rect_for_display_byte(disp_cur);
-    let pref_x = *tab.preferred_visual_x.get_or_insert(caret_local.x);
+    let pref_viewport_x = *tab
+        .preferred_visual_x
+        .get_or_insert(cur_origin_x + caret_local.x);
+    let cur_local_pref_x = (pref_viewport_x - cur_origin_x).max(0.0);
 
-    if let Some(next_disp) = laid.move_vertical_visual(disp_cur, mv.delta, pref_x) {
+    if let Some(next_disp) = laid.move_vertical_visual(disp_cur, mv.delta, cur_local_pref_x) {
         let next_raw = proj.display_to_raw(next_disp);
         tab.session.cursor = doc.clamp_pos(DocPos::new(cur.block, next_raw));
         return;
     }
 
-    // Cross into the previous or next block preserving horizontal visual X.
+    // Cross into the previous or next block preserving horizontal viewport visual X.
     let next_block = if mv.delta < 0 {
         if cur.block == 0 {
             return;
@@ -282,6 +287,7 @@ pub(super) fn move_visual_vertical_in_tab(
     };
 
     let next_geom = resolve_hit_test_block_geom(&snap, next_block, &frame_typo, true);
+    let next_origin_x = block_text_origin_x(&snap, next_block, &frame_typo, margin_x, &next_geom);
     let next_data = &snap.block(next_block).data;
     let next_proj = project_block_data_with_offsets(next_data, Some(0), |byte_start, items| {
         resolve_citation_label_at(next_block, byte_start, items, &labels)
@@ -292,11 +298,84 @@ pub(super) fn move_visual_vertical_in_tab(
         None => next_raw_laid,
     };
     let from_top = mv.delta > 0;
-    let disp_target = next_laid.display_byte_on_edge_line(from_top, pref_x);
+    let next_local_pref_x = (pref_viewport_x - next_origin_x).max(0.0);
+    let disp_target = next_laid.display_byte_on_edge_line(from_top, next_local_pref_x);
     let raw_target = next_proj.display_to_raw(disp_target);
     tab.session.cursor = doc.clamp_pos(DocPos::new(next_block, raw_target));
     if prev_block != next_block && prev_block < doc.block_count() {
         doc.commit_transient_edit(prev_block);
+    }
+}
+
+fn block_text_origin_x(
+    snap: &DocumentSnapshot,
+    block_idx: usize,
+    frame_typo: &TypographyConfig,
+    margin_x: f32,
+    geom: &HitTestBlockGeom,
+) -> f32 {
+    if let BlockData::Script { kind, .. } = &snap.block(block_idx).data
+        && let Some(pair) = dual_dialogue_pair_at(snap, block_idx)
+        && pair.right_range.contains(&block_idx)
+    {
+        let (_, metrics) = dual_dialogue_column_typography(frame_typo, *kind);
+        return margin_x + metrics.right_column_offset_px + metrics.inner_left_px;
+    }
+    margin_x + geom.indent_x
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct EntityFocusCacheKey {
+    buffer_id: u64,
+    doc_id: u64,
+    metadata_generation: Option<u64>,
+    canonical_name: String,
+}
+
+impl SharedRenderServices {
+    /// Returns a cached `Arc<EntityFocusMatcher>` keyed by `(doc_id, metadata_generation, canonical_name)`
+    /// so active Entity Focus Pass does not rebuild Aho-Corasick on every draw frame.
+    pub fn cached_entity_focus_matcher(
+        &self,
+        doc_id: u64,
+        doc: &DocumentSnapshot,
+        canonical_name: &str,
+    ) -> Arc<folio_core::EntityFocusMatcher> {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+
+        const MAX_CACHED_MATCHERS: usize = 32;
+        static CACHE: OnceLock<
+            Mutex<HashMap<EntityFocusCacheKey, Arc<folio_core::EntityFocusMatcher>>>,
+        > = OnceLock::new();
+
+        let metadata_generation = (doc.block_count() > 0)
+            .then(|| doc.block(0))
+            .filter(|b| matches!(b.data, BlockData::DocumentMetadata(_)))
+            .map(|b| b.generation);
+        let key = EntityFocusCacheKey {
+            buffer_id: doc.buffer_id,
+            doc_id,
+            metadata_generation,
+            canonical_name: canonical_name.to_owned(),
+        };
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock()
+            && let Some(hit) = guard.get(&key)
+        {
+            return Arc::clone(hit);
+        }
+        let built = Arc::new(folio_core::EntityFocusMatcher::from_snapshot(
+            doc,
+            canonical_name,
+        ));
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= MAX_CACHED_MATCHERS {
+                guard.clear();
+            }
+            guard.insert(key, Arc::clone(&built));
+        }
+        built
     }
 }
 

@@ -1017,3 +1017,104 @@ fn regression_cpu_blend_pixel_uses_linear_light_matching_srgb_gpu() {
         "expected linear-light sRGB blend around 188, got {dst:?}"
     );
 }
+
+#[test]
+fn r11_wavy_underline_at_1x_scale_fits_inside_quad_bounds_without_clipping() {
+    let atlas_px = vec![0u8; 4 * 4 * 4];
+    let ctx = ShaderCtx {
+        u: Uniforms {
+            viewport_px: Vec2f::new(64.0, 32.0),
+            target_is_srgb: 0,
+            _pad: 0,
+        },
+        atlas_tex: AtlasTex {
+            pixels: &atlas_px,
+            width: 4,
+            height: 4,
+        },
+    };
+    let h = 4.5_f32;
+    let quad = GpuQuad {
+        pos_size: [4.0, 10.0, 32.0, h],
+        uv_rect: [0.0, 0.0, 32.0, h],
+        fg_color: [0.85, 0.15, 0.15, 1.0],
+        bg_color: [5.5, 0.68, h, 0.0],
+        kind: 3,
+        _pad: [0; 3],
+    };
+    let mut frag = vs_main(&ctx, quad_vertex_in(&quad, 0));
+    for step in 0..=55 {
+        let x = step as f32 * 0.1;
+        for edge_y in [0.0_f32, h] {
+            frag.uv = Vec2f::new(x, edge_y);
+            assert!(
+                fs_main(&ctx, frag).is_none(),
+                "R-11: wavy underline at 1.0x scale clipped against quad boundary y={edge_y} at x={x}"
+            );
+        }
+    }
+}
+
+#[test]
+fn r11_dimmed_color_emoji_desaturates_and_fades_across_light_and_dark_themes() {
+    let mut atlas_px = vec![0u8; 4 * 4 * 4];
+    // Vivid saturated blue-cyan emoji texel at (0, 0).
+    atlas_px[0..4].copy_from_slice(&[20, 120, 240, 255]);
+    let w = 24u32;
+    let h = 12u32;
+    let ctx = ShaderCtx {
+        u: Uniforms {
+            viewport_px: Vec2f::new(w as f32, h as f32),
+            target_is_srgb: 0,
+            _pad: 0,
+        },
+        atlas_tex: AtlasTex {
+            pixels: &atlas_px,
+            width: 4,
+            height: 4,
+        },
+    };
+    let spec = StripSpec {
+        doc_strip_idx: 0,
+        x0: 0,
+        y0: 0,
+        width: w,
+        height: h,
+        atlas_epoch: 1,
+        scale_bits: 1.0_f32.to_bits(),
+    };
+    for bg in [
+        [0.98, 0.98, 0.96, 1.0], // Paper Light
+        [0.95, 0.91, 0.84, 1.0], // Warm Sepia
+        [0.12, 0.12, 0.14, 1.0], // Dark Ink
+    ] {
+        let quads = vec![
+            solid_quad(0.0, 0.0, w as f32, h as f32, bg),
+            GpuQuad {
+                pos_size: [2.0, 2.0, 6.0, 6.0],
+                uv_rect: [0.0, 0.0, 0.25, 0.25],
+                fg_color: [1.0, 1.0, 1.0, 1.0],
+                bg_color: bg,
+                kind: 4,
+                _pad: [0; 3],
+            },
+            GpuQuad {
+                pos_size: [12.0, 2.0, 6.0, 6.0],
+                uv_rect: [0.0, 0.0, 0.25, 0.25],
+                fg_color: [0.5, 0.5, 0.5, 0.35],
+                bg_color: bg,
+                kind: 4,
+                _pad: [0; 3],
+            },
+        ];
+        let rgba = rasterize_strip(&ctx, spec, None, &quads, &[0, 1, 2]);
+        let full_px = pixel_at(&rgba, w, 4, 4);
+        let dim_px = pixel_at(&rgba, w, 14, 4);
+        let full_chroma = full_px[2].abs_diff(full_px[0]);
+        let dim_chroma = dim_px[2].abs_diff(dim_px[0]);
+        assert!(
+            full_chroma > 120 && u32::from(dim_chroma) * 4 < u32::from(full_chroma),
+            "R-11: dimmed color emoji on bg {bg:?} must both fade and desaturate (full={full_px:?}, dim={dim_px:?})"
+        );
+    }
+}

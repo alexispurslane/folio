@@ -6570,5 +6570,383 @@ fn f11_doc_citations_drawer_caps_rendered_rows_for_large_bibliographies() {
     );
 }
 
+#[test]
+fn r12_drawn_scroll_y_clamps_to_target_scroll_when_scroll_y_exceeds_max_scroll() {
+    use iced::Size;
+    use iced_test::Simulator;
+
+    let (mut app, _dir) = boot_md_app_for_audit_01("Short single paragraph.\n");
+    let pane_id = app.workspace.focused_pane;
+    let tab_id = app.workspace.active_tab_of(pane_id).unwrap().tab_id;
+    assert!(!app.settings.typewriter_scroll);
+
+    // Simulate scroll_y temporarily exceeding max_scroll after blocks shrink/delete.
+    app.tab_models.get_mut(&tab_id).unwrap().scroll_y = 9_999.0;
+
+    // Render one frame so DocumentWidget::draw runs sync_frame_geometry_and_heights and emits FrameGeometryReady.
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1000.0, 700.0),
+            app.view(),
+        );
+        let _ = sim.snapshot(&iced::Theme::Light);
+    }
+    app.flush_background_workers_sync();
+
+    let drawn = app.tab_models[&tab_id].last_drawn_scroll_y;
+    assert!(
+        drawn < 1.0,
+        "R-12: drawn_scroll_y must use clamped prepared.target_scroll_y (~0.0), got {drawn}"
+    );
+}
+
+#[test]
+fn r13_vertical_caret_preserves_viewport_x_across_indented_blocks() {
+    use folio_core::{BlockData, DocPos, DocumentBuffer, Key, KeyStroke, Modifiers};
+
+    let (mut app, _dir) = boot_md_app_for_audit_01("Placeholder\n");
+    let pane_id = app.workspace.focused_pane;
+    let tab_id = app.workspace.active_tab_of(pane_id).unwrap().tab_id;
+    let doc_id = app.inspect_ui_state().active_doc_id.unwrap();
+    let sample = "The quick brown fox jumps over the lazy dog in the afternoon sun.";
+    app.documents[&doc_id]
+        .doc
+        .edit(folio_core::EditOrigin::User, |d| {
+            *d = DocumentBuffer::from_blocks(vec![
+                BlockData::text(sample),
+                BlockData::Quote { text: sample.into() },
+                BlockData::BulletItem { text: sample.into() },
+                BlockData::text(sample),
+            ]);
+        });
+    app.tab_models.get_mut(&tab_id).unwrap().last_viewport_width = 1000.0;
+    app.set_active_cursor_and_mark(DocPos::new(0, 20), None);
+
+    let send_down = |app: &mut FolioApp| {
+        let _ = app.update(Message::Document(folio_ui::DocumentSignal::KeyStroke {
+            pane_id: pane_id.0,
+            stroke: KeyStroke::new(Key::ArrowDown, Modifiers::NONE),
+            external_clipboard: None,
+        }));
+    };
+
+    // Move down: Text (indent 0) -> Quote (indent +18 px). Keeping viewport X must land at an earlier byte offset.
+    send_down(&mut app);
+    let quote_pos = app.tab_models[&tab_id].session.cursor;
+    assert_eq!(quote_pos.block, 1);
+    assert!(
+        quote_pos.offset < 20,
+        "R-13: crossing from Text (offset 20) into +18px indented Quote must land left of offset 20 to preserve viewport X, got {}",
+        quote_pos.offset
+    );
+
+    // Move down: Quote (+18 px) -> BulletItem (+22 px). Offset stays <= Quote offset.
+    send_down(&mut app);
+    let bullet_pos = app.tab_models[&tab_id].session.cursor;
+    assert_eq!(bullet_pos.block, 2);
+    assert!(
+        bullet_pos.offset <= quote_pos.offset,
+        "R-13: BulletItem (+22px indent) offset ({}) must be <= Quote (+18px) offset ({})",
+        bullet_pos.offset,
+        quote_pos.offset
+    );
+
+    // Move down: BulletItem -> Text (indent 0). Sticky viewport X returns caret to original column ~20.
+    send_down(&mut app);
+    let back_text_pos = app.tab_models[&tab_id].session.cursor;
+    assert_eq!(back_text_pos.block, 3);
+    assert!(
+        back_text_pos.offset.abs_diff(20) <= 1,
+        "R-13: returning to unindented Text must restore original column ~20, got {}",
+        back_text_pos.offset
+    );
+}
+
+#[test]
+fn r13_dual_dialogue_drop_target_groups_pair_and_uses_taller_column_bottom() {
+    use folio_core::{
+        BlockData, BlockType, DocumentBuffer, DocumentIndexHub, KeymapMode, ScriptElementKind,
+        SharedDocument,
+    };
+    use folio_ui::{LiveTabModel, VisibleBlockRect};
+
+    let buf = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::Action, "Opening beat."),
+        BlockData::script(ScriptElementKind::Character, "ALICE"),
+        BlockData::script(ScriptElementKind::Dialogue, "Long left column speech."),
+        BlockData::script_dual_character("BOB"),
+        BlockData::script(ScriptElementKind::Dialogue, "Short."),
+        BlockData::script(ScriptElementKind::Action, "Closing beat."),
+    ]);
+    let shared = SharedDocument::new(1, buf, DocumentIndexHub::new());
+    let mut tab = LiveTabModel::new(1, shared, KeymapMode::default());
+    let mk = |idx: usize, bt: BlockType, x: f32, y: f32, w: f32, h: f32| VisibleBlockRect {
+        block_idx: idx,
+        block_type: bt,
+        x,
+        y,
+        width: w,
+        height: h,
+        content_indent_x: 0.0,
+        content_top_pad_y: 0.0,
+        grip_y: y,
+    };
+    // Left column (1, 2): y = 60..220 (taller). Right column (3, 4): y = 60..140 (shorter).
+    tab.visible_blocks = Arc::from(vec![
+        mk(0, BlockType::Action, 100.0, 20.0, 600.0, 40.0),
+        mk(1, BlockType::Character, 100.0, 60.0, 280.0, 30.0),
+        mk(2, BlockType::Dialogue, 100.0, 90.0, 280.0, 130.0),
+        mk(3, BlockType::Character, 420.0, 60.0, 280.0, 30.0),
+        mk(4, BlockType::Dialogue, 420.0, 90.0, 280.0, 50.0),
+        mk(5, BlockType::Action, 100.0, 220.0, 600.0, 40.0),
+    ]);
+
+    // Upper half of Dual Dialogue pair (mid = (60 + 220)/2 = 140): snaps above pair (idx 1, y 58).
+    let (idx_top, y_top) = tab.compute_block_drop_target(100.0, 6);
+    assert_eq!(idx_top, 1, "R-13: upper half of Dual Dialogue pair must snap above pair, not inside");
+    assert!((y_top - 58.0).abs() < 0.01);
+
+    // Lower half of pair (local_y = 180, past shorter right col bottom 140 but inside left col 220):
+    // must snap below the whole pair (idx 5, y 218), never into block 2/3/4.
+    let (idx_bot, y_bot) = tab.compute_block_drop_target(180.0, 6);
+    assert_eq!(idx_bot, 5, "R-13: lower half of Dual Dialogue pair must snap after pair (idx 5)");
+    assert!((y_bot - 218.0).abs() < 0.01);
+
+    // When the Dual Dialogue pair is last in visible_blocks, bottom indicator must use the taller left column (220 - 6 = 214), not right column (140 - 6 = 134).
+    tab.visible_blocks = Arc::from(tab.visible_blocks[..5].to_vec());
+    let (idx_end, y_end) = tab.compute_block_drop_target(180.0, 5);
+    assert_eq!(idx_end, 5);
+    assert!(
+        (y_end - 214.0).abs() < 0.01,
+        "R-13: drop below trailing Dual Dialogue pair must use taller column bottom 214.0, got {y_end}"
+    );
+}
+
+#[test]
+fn r13_repeated_shift_clicks_preserve_original_block_selection_anchor() {
+    use folio_core::{BlockType, DocPos};
+    use folio_ui::{DocumentSignal, VisibleBlockRect};
+    use iced::keyboard;
+
+    let (mut app, _dir) = boot_md_app_for_audit_01(
+        "Block zero.\n\nBlock one.\n\nBlock two.\n\nBlock three.\n\nBlock four.\n\nBlock five.\n",
+    );
+    let pane_id = app.workspace.focused_pane;
+    let tab_id = app.workspace.active_tab_of(pane_id).unwrap().tab_id;
+    let rects: Vec<VisibleBlockRect> = (0..6)
+        .map(|i| VisibleBlockRect {
+            block_idx: i,
+            block_type: BlockType::Text,
+            x: 100.0,
+            y: 20.0 + i as f32 * 50.0,
+            width: 600.0,
+            height: 40.0,
+            content_indent_x: 0.0,
+            content_top_pad_y: 0.0,
+            grip_y: 20.0 + i as f32 * 50.0,
+        })
+        .collect();
+    app.tab_models.get_mut(&tab_id).unwrap().visible_blocks = Arc::from(rects);
+    app.set_active_cursor_and_mark(DocPos::new(1, 0), None);
+
+    // Hold Shift.
+    let _ = app.update(Message::Document(DocumentSignal::ModifiersChanged {
+        pane_id: pane_id.0,
+        modifiers: keyboard::Modifiers::SHIFT,
+    }));
+
+    // 1st Shift+click on block 3 -> selects {1, 2, 3}.
+    let _ = app.update(Message::Document(DocumentSignal::LeftPressed {
+        pane_id: pane_id.0,
+        local_x: 150.0,
+        local_y: 20.0 + 3.0 * 50.0 + 10.0,
+        viewport_width: 1000.0,
+    }));
+    let _ = app.update(Message::Document(DocumentSignal::LeftReleased { pane_id: pane_id.0 }));
+    assert_eq!(
+        app.tab_models[&tab_id].selected_blocks.iter().copied().collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+
+    // 2nd Shift+click on block 5 -> must keep original anchor (block 1) and select {1, 2, 3, 4, 5}.
+    let _ = app.update(Message::Document(DocumentSignal::LeftPressed {
+        pane_id: pane_id.0,
+        local_x: 150.0,
+        local_y: 20.0 + 5.0 * 50.0 + 10.0,
+        viewport_width: 1000.0,
+    }));
+    let _ = app.update(Message::Document(DocumentSignal::LeftReleased { pane_id: pane_id.0 }));
+    assert_eq!(
+        app.tab_models[&tab_id].selected_blocks.iter().copied().collect::<Vec<_>>(),
+        vec![1, 2, 3, 4, 5],
+        "R-13: second Shift+click must preserve original anchor block 1 instead of re-anchoring on block 3"
+    );
+
+    // 3rd Shift+click above anchor on block 0 -> must select {0, 1}.
+    let _ = app.update(Message::Document(DocumentSignal::LeftPressed {
+        pane_id: pane_id.0,
+        local_x: 150.0,
+        local_y: 20.0 + 10.0,
+        viewport_width: 1000.0,
+    }));
+    let _ = app.update(Message::Document(DocumentSignal::LeftReleased { pane_id: pane_id.0 }));
+    assert_eq!(
+        app.tab_models[&tab_id].selected_blocks.iter().copied().collect::<Vec<_>>(),
+        vec![0, 1],
+        "R-13: third Shift+click above anchor must select 0..=1 around original anchor block 1"
+    );
+
+    // Release Shift and plain-click block 4 -> clears block selection anchor.
+    let _ = app.update(Message::Document(DocumentSignal::ModifiersChanged {
+        pane_id: pane_id.0,
+        modifiers: keyboard::Modifiers::empty(),
+    }));
+    let _ = app.update(Message::Document(DocumentSignal::LeftPressed {
+        pane_id: pane_id.0,
+        local_x: 150.0,
+        local_y: 20.0 + 4.0 * 50.0 + 10.0,
+        viewport_width: 1000.0,
+    }));
+    let _ = app.update(Message::Document(DocumentSignal::LeftReleased { pane_id: pane_id.0 }));
+    assert!(app.tab_models[&tab_id].selected_blocks.is_empty());
+
+    // Shift+click block 5 now anchors on block 4 -> {4, 5}.
+    let _ = app.update(Message::Document(DocumentSignal::ModifiersChanged {
+        pane_id: pane_id.0,
+        modifiers: keyboard::Modifiers::SHIFT,
+    }));
+    let _ = app.update(Message::Document(DocumentSignal::LeftPressed {
+        pane_id: pane_id.0,
+        local_x: 150.0,
+        local_y: 20.0 + 5.0 * 50.0 + 10.0,
+        viewport_width: 1000.0,
+    }));
+    let _ = app.update(Message::Document(DocumentSignal::LeftReleased { pane_id: pane_id.0 }));
+    assert_eq!(
+        app.tab_models[&tab_id].selected_blocks.iter().copied().collect::<Vec<_>>(),
+        vec![4, 5]
+    );
+}
+
+#[test]
+fn r15_unclamped_pin_clips_pointer_clicks_outside_pane_bounds() {
+    use folio_ui::UnclampedPin;
+    use iced::widget::{button, column, container, space, text};
+    use iced::{Element, Length, Point, Size};
+    use iced_test::Simulator;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum PinMsg {
+        Clicked,
+    }
+
+    // Pane starts at y = 100..200; pinned child sits at y = -30..+30 relative to pane (window y = 70..130).
+    let make_view = || -> Element<'static, PinMsg> {
+        let pinned_btn = UnclampedPin::new(
+            button(text("Overlay"))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .on_press(PinMsg::Clicked),
+            10.0,
+            -30.0,
+            180.0,
+            60.0,
+        );
+        column![
+            container(space::vertical())
+                .width(Length::Fill)
+                .height(Length::Fixed(100.0)),
+            container(pinned_btn)
+                .width(Length::Fixed(200.0))
+                .height(Length::Fixed(100.0)),
+        ]
+        .into()
+    };
+
+    // Click at (50, 85) is inside child button layout [70..130] but ABOVE the pane clip [100..200].
+    let mut sim_out = Simulator::with_size(
+        iced::Settings::default(),
+        Size::new(300.0, 300.0),
+        make_view(),
+    );
+    sim_out.point_at(Point::new(50.0, 85.0));
+    let _ = sim_out.simulate([
+        iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+        iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)),
+    ]);
+    assert!(
+        sim_out.into_messages().collect::<Vec<_>>().is_empty(),
+        "R-15: UnclampedPin must clip pointer events outside pane bounds"
+    );
+
+    // Click at (50, 115) is inside BOTH child button [70..130] and pane clip [100..200].
+    let mut sim_in = Simulator::with_size(
+        iced::Settings::default(),
+        Size::new(300.0, 300.0),
+        make_view(),
+    );
+    sim_in.point_at(Point::new(50.0, 115.0));
+    let _ = sim_in.simulate([
+        iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+        iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)),
+    ]);
+    assert_eq!(
+        sim_in.into_messages().collect::<Vec<_>>(),
+        vec![PinMsg::Clicked],
+        "R-15: UnclampedPin must deliver clicks inside the clipped visible portion"
+    );
+}
+
+#[test]
+fn r16_cached_entity_focus_matcher_reuses_arc_and_invalidates_on_metadata_edit() {
+    use folio_core::{EntityCategory, EntityEntry};
+
+    let (mut app, _dir) = boot_md_app_for_audit_01("Mara enters.\n\nCaptain walks in.\n");
+    let _ = app.update(Message::OpenOrInsertDocumentMetadata);
+    let doc_id = app.inspect_ui_state().active_doc_id.unwrap();
+    let snap1 = app.documents[&doc_id].doc.snapshot();
+
+    let m1 = app
+        .services
+        .cached_entity_focus_matcher(doc_id.0, &snap1, "Mara");
+    let m2 = app
+        .services
+        .cached_entity_focus_matcher(doc_id.0, &snap1, "Mara");
+    assert!(
+        Arc::ptr_eq(&m1, &m2),
+        "R-16: repeated frames with unchanged metadata must reuse cached EntityFocusMatcher Arc"
+    );
+
+    // Edit metadata to add alias "Captain" for "Mara" -> metadata block generation bumps -> matcher rebuilds.
+    app.documents[&doc_id]
+        .doc
+        .edit(folio_core::EditOrigin::User, |d| {
+            let mut meta = match &d.block(0).data {
+                folio_core::BlockData::DocumentMetadata(m) => (**m).clone(),
+                _ => panic!("expected metadata at block 0"),
+            };
+            meta.entities.push(EntityEntry {
+                canonical_name: "Mara".into(),
+                category: EntityCategory::Character,
+                aliases: vec!["Captain".into()],
+                case_sensitive: false,
+            });
+            let _ = d.update_document_metadata(0, meta, folio_core::DocPos::ZERO);
+        });
+    let snap2 = app.documents[&doc_id].doc.snapshot();
+    let m3 = app
+        .services
+        .cached_entity_focus_matcher(doc_id.0, &snap2, "Mara");
+    assert!(
+        !Arc::ptr_eq(&m1, &m3),
+        "R-16: metadata edit must invalidate cached EntityFocusMatcher"
+    );
+    assert!(
+        m3.matches_block(&snap2, 2),
+        "rebuilt EntityFocusMatcher must match new alias 'Captain'"
+    );
+}
+
 
 

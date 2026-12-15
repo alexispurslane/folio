@@ -134,12 +134,8 @@ where
                 },
                 &ctx.palette,
             );
-            let draw_style = GlyphDrawStyle {
-                fg,
-                bg,
-                scale: ctx.scale,
-                raster_mode: ctx.params.raster_mode,
-            };
+            let draw_style = GlyphDrawStyle::new(fg, bg, ctx.scale, ctx.params.raster_mode)
+                .with_dim(if spec.is_dimmed { 1.0 } else { 0.0 });
             ctx.sink
                 .emit_positioned_glyph(g, text_origin, draw_style, ctx.atlas);
         }
@@ -179,12 +175,12 @@ fn emit_frame_badge<F>(
     };
     let measure = ctx.frame_typo.measure_px;
     let bx = (ctx.margin_x + measure - first_line.width - 10.0).max(ctx.margin_x + 10.0);
-    let draw_style = GlyphDrawStyle {
-        fg: ctx.palette.muted_ink,
-        bg: ctx.palette.code_bg,
-        scale: ctx.scale,
-        raster_mode: ctx.params.raster_mode,
-    };
+    let draw_style = GlyphDrawStyle::new(
+        ctx.palette.muted_ink,
+        ctx.palette.code_bg,
+        ctx.scale,
+        ctx.params.raster_mode,
+    );
     for g in &first_line.glyphs {
         ctx.sink
             .emit_positioned_glyph(g, (bx, origin_y + 4.0), draw_style, ctx.atlas);
@@ -219,13 +215,13 @@ where
         ph_typo.measure_px = (measure - 24.0).max(120.0);
         let laid = ctx
             .layout_engine
-            .layout_plain("Empty LaTeX block (click to write equation)", &ph_typo);
-        let draw_style = GlyphDrawStyle {
-            fg: ctx.palette.muted_ink,
-            bg: ctx.palette.code_bg,
-            scale: ctx.scale,
-            raster_mode: ctx.params.raster_mode,
-        };
+            .layout_plain_cached("Empty LaTeX block (click to write equation)", &ph_typo);
+        let draw_style = GlyphDrawStyle::new(
+            ctx.palette.muted_ink,
+            ctx.palette.code_bg,
+            ctx.scale,
+            ctx.params.raster_mode,
+        );
         if let Some(line) = laid.lines.first() {
             for g in &line.glyphs {
                 ctx.sink.emit_positioned_glyph(
@@ -251,12 +247,8 @@ where
     } else {
         ctx.palette.ink
     };
-    let draw_style = GlyphDrawStyle {
-        fg,
-        bg: ctx.palette.paper,
-        scale: ctx.scale,
-        raster_mode: ctx.params.raster_mode,
-    };
+    let draw_style = GlyphDrawStyle::new(fg, ctx.palette.paper, ctx.scale, ctx.params.raster_mode)
+        .with_dim(if is_dimmed { 1.0 } else { 0.0 });
     ctx.sink
         .emit_math_layout(&ml, (origin_x, baseline_y), draw_style, ctx.atlas);
     h
@@ -268,7 +260,7 @@ where
 {
     let trimmed_path = spec.path.trim();
     if !trimmed_path.is_empty()
-        && let Some(&(nat_w, nat_h)) = ctx.params.image_dimensions.get(trimmed_path)
+        && let Some(&(nat_w, nat_h)) = ctx.image_dimensions.get(trimmed_path)
         && nat_w > 0
         && nat_h > 0
     {
@@ -359,12 +351,8 @@ where
     } else {
         ctx.palette.paper
     };
-    let draw_style = GlyphDrawStyle {
-        fg: ctx.palette.muted_ink,
-        bg: cap_bg,
-        scale: ctx.scale,
-        raster_mode: ctx.params.raster_mode,
-    };
+    let draw_style =
+        GlyphDrawStyle::new(ctx.palette.muted_ink, cap_bg, ctx.scale, ctx.params.raster_mode);
     if let Some(line) = laid.lines.first() {
         let cx = ctx.margin_x + ((measure - line.width) * 0.5).max(0.0);
         for g in &line.glyphs {
@@ -431,12 +419,9 @@ where
     } else {
         ctx.palette.ink
     };
-    let title_style = GlyphDrawStyle {
-        fg,
-        bg: ctx.palette.code_bg,
-        scale: ctx.scale,
-        raster_mode: ctx.params.raster_mode,
-    };
+    let title_style =
+        GlyphDrawStyle::new(fg, ctx.palette.code_bg, ctx.scale, ctx.params.raster_mode)
+            .with_dim(if spec.is_dimmed { 1.0 } else { 0.0 });
     let l1 = ctx.layout_engine.layout_plain_cached(title, &t_typo);
     if let Some(line) = l1.lines.first() {
         for g in &line.glyphs {
@@ -450,12 +435,12 @@ where
     }
 
     t_typo.font_size_px = 12.0;
-    let sub_style = GlyphDrawStyle {
-        fg: ctx.palette.muted_ink,
-        bg: ctx.palette.code_bg,
-        scale: ctx.scale,
-        raster_mode: ctx.params.raster_mode,
-    };
+    let sub_style = GlyphDrawStyle::new(
+        ctx.palette.muted_ink,
+        ctx.palette.code_bg,
+        ctx.scale,
+        ctx.params.raster_mode,
+    );
     let l2 = ctx.layout_engine.layout_plain_cached(subtitle, &t_typo);
     if let Some(line) = l2.lines.first() {
         for g in &line.glyphs {
@@ -662,12 +647,8 @@ fn render_table_header_row<F>(
                     },
                     &ctx.palette,
                 );
-                let draw_style = GlyphDrawStyle {
-                    fg,
-                    bg,
-                    scale: ctx.scale,
-                    raster_mode: ctx.params.raster_mode,
-                };
+                let draw_style = GlyphDrawStyle::new(fg, bg, ctx.scale, ctx.params.raster_mode)
+                    .with_dim(if fg == ctx.palette.dimmed_ink { 1.0 } else { 0.0 });
                 ctx.sink
                     .emit_positioned_glyph(g, origin, draw_style, ctx.atlas);
             }
@@ -761,12 +742,8 @@ fn emit_table_cell_glyphs<F>(
             },
             &ctx.palette,
         );
-        let draw_style = GlyphDrawStyle {
-            fg,
-            bg,
-            scale: ctx.scale,
-            raster_mode: ctx.params.raster_mode,
-        };
+        let draw_style = GlyphDrawStyle::new(fg, bg, ctx.scale, ctx.params.raster_mode)
+            .with_dim(if fg == ctx.palette.dimmed_ink { 1.0 } else { 0.0 });
         ctx.sink
             .emit_positioned_glyph(g, origin, draw_style, ctx.atlas);
     }

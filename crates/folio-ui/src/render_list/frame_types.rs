@@ -483,6 +483,15 @@ pub struct BlockQuadStyleKey {
     pub has_math_engine: bool,
     /// Fingerprint of this block's cached `SpellSpan` ranges (`0` when clean or spellcheck disabled).
     pub spell_state_hash: u64,
+    /// Optional GFM callout variant so inactive `BlockData::Callout` blocks use `Full` quad caching.
+    pub callout_kind: Option<folio_core::CalloutKind>,
+}
+
+/// Zero-clone per-frame borrowed/shared cache overrides supplied by `DocumentWidget::draw()`.
+#[derive(Default)]
+pub(crate) struct FrameSharedOverrides<'a> {
+    pub image_dimensions: Option<&'a HashMap<String, (u32, u32)>>,
+    pub entity_focus_matcher: Option<Arc<folio_core::EntityFocusMatcher>>,
 }
 
 /// Block-local inline citation bounding box in logical pixels relative to `(origin_x, origin_y)`.

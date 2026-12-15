@@ -131,38 +131,82 @@ pub fn effective_block_typography(
     }
 }
 
+fn canonical_f32_bits(v: f32) -> u32 {
+    if v == 0.0 {
+        0.0_f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+/// Lossless, `Copy + Eq + Hash` mirror of all shaping fields in `TypographyConfig`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ExactTypographyKey {
+    article_font: crate::fonts::ArticleFont,
+    font_size_bits: u32,
+    line_height_bits: u32,
+    measure_bits: u32,
+    alignment: AlignmentMode,
+    heading_alignment: crate::knuth_plass::HeadingAlignment,
+    flags: u8,
+    hanging_indent_bits: u32,
+    display_scale_bits: u32,
+}
+
+impl ExactTypographyKey {
+    fn from_config(config: &TypographyConfig) -> Self {
+        let flags = u8::from(config.enable_ligatures)
+            | (u8::from(config.enable_hyphenation) << 1)
+            | (u8::from(config.enable_hanging_punctuation) << 2);
+        Self {
+            article_font: config.article_font,
+            font_size_bits: canonical_f32_bits(config.font_size_px),
+            line_height_bits: canonical_f32_bits(config.line_height_mult),
+            measure_bits: canonical_f32_bits(config.measure_px),
+            alignment: config.alignment,
+            heading_alignment: config.heading_alignment,
+            flags,
+            hanging_indent_bits: canonical_f32_bits(config.hanging_indent_px),
+            display_scale_bits: canonical_f32_bits(config.display_scale),
+        }
+    }
+}
+
 /// Deterministic hash of all fields in `TypographyConfig` that affect paragraph shaping.
 pub fn hash_typography_config(config: &TypographyConfig) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    config.article_font.hash(&mut h);
-    config.font_size_px.to_bits().hash(&mut h);
-    config.line_height_mult.to_bits().hash(&mut h);
-    config.measure_px.to_bits().hash(&mut h);
-    config.alignment.hash(&mut h);
-    config.heading_alignment.hash(&mut h);
-    config.enable_ligatures.hash(&mut h);
-    config.enable_hyphenation.hash(&mut h);
-    config.enable_hanging_punctuation.hash(&mut h);
-    config.hanging_indent_px.to_bits().hash(&mut h);
-    config.display_scale.to_bits().hash(&mut h);
+    ExactTypographyKey::from_config(config).hash(&mut h);
     h.finish()
 }
 
 /// Identity of one inactive block's shaped representation inside `SharedBlockCache`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockCacheKey {
     pub block_generation: u64,
     pub labels_epoch: u64,
     pub config_hash: u64,
+    config: ExactTypographyKey,
+}
+
+impl Hash for BlockCacheKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.block_generation.hash(state);
+        self.labels_epoch.hash(state);
+        self.config_hash.hash(state);
+    }
 }
 
 impl BlockCacheKey {
     /// Builds a cache key for one block generation, citation-label epoch, and effective typography.
     pub fn new(block_generation: u64, labels_epoch: u64, config: &TypographyConfig) -> Self {
+        let exact = ExactTypographyKey::from_config(config);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        exact.hash(&mut h);
         Self {
             block_generation,
             labels_epoch,
-            config_hash: hash_typography_config(config),
+            config_hash: h.finish(),
+            config: exact,
         }
     }
 }

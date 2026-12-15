@@ -154,6 +154,7 @@ struct FrameStripSlot {
     spec: StripSpec,
     fingerprint: u64,
     pixels: Option<Arc<[u32]>>,
+    was_cached: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -336,17 +337,19 @@ fn submit_document_cpu<F>(
     let is_opaque = bg_color.is_some();
     for slot in slots {
         if let Some(px) = slot.pixels {
-            pane_cache.strips.insert(
-                slot.spec.doc_strip_idx,
-                CachedStrip {
-                    x0_phys: slot.spec.x0,
-                    width_phys: slot.spec.width,
-                    height_phys: slot.spec.height,
-                    fingerprint: slot.fingerprint,
-                    last_used_tick: current_tick,
-                    pixels: Arc::clone(&px),
-                },
-            );
+            if !slot.was_cached {
+                pane_cache.strips.insert(
+                    slot.spec.doc_strip_idx,
+                    CachedStrip {
+                        x0_phys: slot.spec.x0,
+                        width_phys: slot.spec.width,
+                        height_phys: slot.spec.height,
+                        fingerprint: slot.fingerprint,
+                        last_used_tick: current_tick,
+                        pixels: Arc::clone(&px),
+                    },
+                );
+            }
             emit(CpuDrawCmd::DrawStrip {
                 pixels: px,
                 offset_x_px: slot.spec.x0 as i32,
@@ -426,8 +429,9 @@ fn plan_frame_strips(
             }
         });
 
+        let was_cached = cached_px.is_some();
         let slot_idx = slots.len();
-        if cached_px.is_none() {
+        if !was_cached {
             dirty_jobs.push(DirtyStripJob {
                 slot: slot_idx,
                 spec,
@@ -438,6 +442,7 @@ fn plan_frame_strips(
             spec,
             fingerprint: fp,
             pixels: cached_px,
+            was_cached,
         });
     }
     (slots, dirty_jobs)
@@ -883,21 +888,22 @@ fn rasterize_one_quad<const BGRA: bool>(
     q: &GpuQuad,
     out_bytes: &mut [u8],
 ) {
-    let vp_w = ctx.u.viewport_px.x;
-    let vp_h = ctx.u.viewport_px.y;
-
-    let base_in = quad_vertex_in(q, 0);
-    let v0 = vs_main(ctx, base_in);
-    let v4 = vs_main(ctx, VertexIn { vid: 4, ..base_in });
-
-    let qx0 = (v0.clip_pos.x + 1.0) * 0.5 * vp_w;
-    let qy0 = (1.0 - v0.clip_pos.y) * 0.5 * vp_h;
-    let qx1 = (v4.clip_pos.x + 1.0) * 0.5 * vp_w;
-    let qy1 = (1.0 - v4.clip_pos.y) * 0.5 * vp_h;
+    let qx0 = q.pos_size[0];
+    let qy0 = q.pos_size[1];
+    let qw = q.pos_size[2];
+    let qh = q.pos_size[3];
+    if qw <= 0.0 || qh <= 0.0 {
+        return;
+    }
+    let qx1 = qx0 + qw;
+    let qy1 = qy0 + qh;
 
     let Some((ix0, iy0, rect)) = clip_quad_to_strip(spec, qx0, qy0, qx1, qy1) else {
         return;
     };
+    let base_in = quad_vertex_in(q, 0);
+    let v0 = vs_main(ctx, base_in);
+    let v4 = vs_main(ctx, VertexIn { vid: 4, ..base_in });
     let iy1 = iy0 + (rect.ly1 - rect.ly0) as i32;
 
     if v0.uv == v4.uv {
@@ -907,8 +913,8 @@ fn rasterize_one_quad<const BGRA: bool>(
         return;
     }
 
-    let inv_w = 1.0 / (qx1 - qx0).max(1e-6);
-    let inv_h = 1.0 / (qy1 - qy0).max(1e-6);
+    let inv_w = 1.0 / qw.max(1e-6);
+    let inv_h = 1.0 / qh.max(1e-6);
     let du_dx = (v4.uv.x - v0.uv.x) * inv_w;
     let dv_dy = (v4.uv.y - v0.uv.y) * inv_h;
     let uv_x_start = v0.uv.x + ((ix0 as f32 + 0.5) - qx0) * du_dx;

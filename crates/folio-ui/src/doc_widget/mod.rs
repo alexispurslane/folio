@@ -28,9 +28,10 @@ pub(crate) use pointer::{
 use crate::app::AutocompleteTrigger;
 use crate::render_list::{
     CanvasMotionParams, CitationFrameCtx, DOCUMENT_TOP_PADDING_PX, DocumentFrameParams,
-    FocusDimmingMode, FocusFilter, FrameRenderResources, PaneSurface, SearchHighlightOverlay,
-    SpellFrameParams, UiBlockCache, VisibleBlockRect, VisibleCitationRect, VisibleImageRect,
-    VisibleLinkRect, VisibleMetadataRect, VisibleVideoRect, build_document_frame_from_snapshot,
+    FocusDimmingMode, FocusFilter, FrameRenderResources, FrameSharedOverrides, PaneSurface,
+    SearchHighlightOverlay, SpellFrameParams, UiBlockCache, VisibleBlockRect, VisibleCitationRect,
+    VisibleImageRect, VisibleLinkRect, VisibleMetadataRect, VisibleVideoRect,
+    build_document_frame_from_snapshot_shared,
 };
 use crate::cpu_doc::{AtlasSnapshot, CpuDocumentCache, CpuDrawParams, draw_document_cpu};
 use crate::search_worker::{SearchWorker, SharedSearchCache};
@@ -256,6 +257,7 @@ pub struct LiveTabModel {
     pub(super) click_streak: u8,
     pub(crate) current_modifiers: keyboard::Modifiers,
     pub(super) preferred_visual_x: Option<f32>,
+    pub(crate) block_selection_anchor: Option<usize>,
 }
 
 impl LiveTabModel {
@@ -304,6 +306,7 @@ impl LiveTabModel {
             click_streak: 0,
             current_modifiers: keyboard::Modifiers::empty(),
             preferred_visual_x: None,
+            block_selection_anchor: None,
         }
     }
 
@@ -353,20 +356,51 @@ impl LiveTabModel {
         })
     }
 
-    /// Computes the drop insertion index and horizontal indicator Y coordinate for gripper drag.
+    /// Computes the drop insertion index and horizontal indicator Y coordinate for gripper drag,
+    /// grouping Dual Dialogue pairs into one visual row span so drops never snap inside a pair.
     pub fn compute_block_drop_target(&self, local_y: f32, total_blocks: usize) -> (usize, f32) {
         if self.visible_blocks.is_empty() {
             return (0, DOCUMENT_TOP_PADDING_PX);
         }
-        for br in self.visible_blocks.iter() {
-            let mid_y = br.y + br.height * 0.5;
+        let snap = self.doc.snapshot();
+        let mut i = 0;
+        let mut last_end_idx = 0usize;
+        let mut last_bottom_y = DOCUMENT_TOP_PADDING_PX;
+
+        while i < self.visible_blocks.len() {
+            let br = self.visible_blocks[i];
+            let (start_idx, end_idx, top_y, bottom_y) = if br.block_idx < snap.block_count()
+                && let Some(pair) = folio_typo::dual_dialogue_pair_at(&snap, br.block_idx)
+            {
+                let full = pair.full_range();
+                let mut top = br.y;
+                let mut bot = br.y + br.height;
+                let mut j = i + 1;
+                while j < self.visible_blocks.len()
+                    && full.contains(&self.visible_blocks[j].block_idx)
+                {
+                    let r = self.visible_blocks[j];
+                    top = top.min(r.y);
+                    bot = bot.max(r.y + r.height);
+                    j += 1;
+                }
+                i = j;
+                (full.start, full.end, top, bot)
+            } else {
+                i += 1;
+                (br.block_idx, br.block_idx + 1, br.y, br.y + br.height)
+            };
+
+            let mid_y = (top_y + bottom_y) * 0.5;
             if local_y < mid_y {
-                return (br.block_idx, br.y - 2.0);
+                return (start_idx, top_y - 2.0);
             }
+            last_end_idx = end_idx;
+            last_bottom_y = bottom_y;
         }
-        let last = self.visible_blocks.last().unwrap();
-        let idx = (last.block_idx + 1).min(total_blocks);
-        (idx, last.y + last.height - 6.0)
+
+        let idx = last_end_idx.min(total_blocks);
+        (idx, last_bottom_y - 6.0)
     }
 
     /// Ensures the caret remains comfortably inside `[DOCUMENT_TOP_PADDING_PX, viewport_height - 56.0]`.
@@ -833,11 +867,6 @@ impl<Message, Theme> Widget<Message, Theme, iced::Renderer> for DocumentWidget<M
         let labels = self.services.citation_labels_for_doc(doc_id);
         let labels_epoch = self.services.citation_cache.labels_epoch();
         let img_dims_guard = self.services.image_dimensions.load();
-        let image_dimensions = if img_dims_guard.is_empty() {
-            HashMap::new()
-        } else {
-            (**img_dims_guard).clone()
-        };
 
         let scale_factor = match renderer {
             iced::Renderer::Secondary(tiny_skia_renderer)
@@ -881,7 +910,7 @@ impl<Message, Theme> Widget<Message, Theme, iced::Renderer> for DocumentWidget<M
             drop_indicator_y: self.drop_indicator_y,
             dragging_block: self.block_drag_active,
             selected_blocks: self.view.selected_blocks.clone(),
-            image_dimensions,
+            image_dimensions: HashMap::new(),
             labels_epoch,
             spell: SpellFrameParams {
                 cache: Some(Arc::clone(&self.services.spell_cache)),
@@ -900,7 +929,14 @@ impl<Message, Theme> Widget<Message, Theme, iced::Renderer> for DocumentWidget<M
             motion: self.motion,
         };
 
-        let mut prepared = build_document_frame_from_snapshot(
+        let entity_focus_matcher = match &self.view.focus_filter {
+            FocusFilter::Entity { canonical_name } => Some(
+                self.services
+                    .cached_entity_focus_matcher(doc_id, &snap, canonical_name),
+            ),
+            _ => None,
+        };
+        let mut prepared = build_document_frame_from_snapshot_shared(
             &snap,
             &self.view.cursor_state,
             FrameRenderResources {
@@ -909,7 +945,13 @@ impl<Message, Theme> Widget<Message, Theme, iced::Renderer> for DocumentWidget<M
                 atlas: &mut atlas,
                 block_cache: &self.services.block_cache,
             },
-            &params,
+            (
+                &params,
+                FrameSharedOverrides {
+                    image_dimensions: Some(&img_dims_guard),
+                    entity_focus_matcher,
+                },
+            ),
             CitationFrameCtx {
                 doc_id,
                 cache: Some(&self.services.citation_cache),
@@ -966,7 +1008,7 @@ impl<Message> DocumentWidget<Message> {
         let typewriter_target_scroll_y = (self.flags.is_typewriter_scroll()
             && (prepared.target_scroll_y - self.view.viewport.scroll_y).abs() > 0.01)
             .then_some(prepared.target_scroll_y);
-        let drawn_scroll_y = typewriter_target_scroll_y.unwrap_or(self.view.viewport.scroll_y);
+        let drawn_scroll_y = prepared.target_scroll_y;
 
         *self
             .view
@@ -1371,6 +1413,7 @@ where
         if let Some(clip) = bounds.intersection(viewport)
             && let Some(child_layout) = layout.children().next()
         {
+            let clipped_cursor = clip_cursor_to_rect(cursor, clip);
             renderer.with_layer(clip, |renderer| {
                 self.content.as_widget().draw(
                     &tree.children[0],
@@ -1378,7 +1421,7 @@ where
                     theme,
                     style,
                     child_layout,
-                    cursor,
+                    clipped_cursor,
                     &clip,
                 );
             });

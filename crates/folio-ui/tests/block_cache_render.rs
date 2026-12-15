@@ -498,3 +498,168 @@ fn regression_mid_frame_atlas_clear_retries_so_all_glyph_quads_match_current_atl
         );
     }
 }
+
+#[test]
+fn r11_wavy_underline_uses_non_clipping_height_and_continuous_screen_x_phase() {
+    use folio_spell::{SharedSpellCache, SpellDictionary, SpellJob, SpellWorker};
+    use std::collections::HashSet;
+
+    let mut doc = DocumentBuffer::from_markdown(
+        "Active top paragraph.\n\nFirst teh typo and second wrldd typo on the same line.",
+    );
+    let dict = Arc::new(SpellDictionary::from_entries([
+        ("active", 10),
+        ("top", 10),
+        ("paragraph", 10),
+        ("first", 10),
+        ("the", 10),
+        ("typo", 10),
+        ("and", 10),
+        ("second", 10),
+        ("world", 10),
+        ("on", 10),
+        ("same", 10),
+        ("line", 10),
+    ]));
+    let spell_cache = Arc::new(SharedSpellCache::new());
+    let worker = SpellWorker::spawn(Arc::clone(&dict), Arc::clone(&spell_cache));
+    worker.submit(SpellJob {
+        snapshot: doc.snapshot(),
+        viewport_blocks: 0..2,
+        dict_epoch: 1,
+        personal: Arc::new(HashSet::new()),
+        session_ignore: Arc::new(HashSet::new()),
+        cited_authors: Arc::new(HashSet::new()),
+        enabled: true,
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while spell_cache.doc_issues().len() < 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(spell_cache.doc_issues().len() >= 2, "must flag both typos");
+
+    let mut session = EditorSession::new();
+    session.cursor = DocPos::new(0, 0);
+    let mut layout = ParagraphLayoutEngine::new(FontLibrary::load_default());
+    let mut atlas = GlyphAtlas::new(1024, 1024);
+    let cache = UiBlockCache::new();
+
+    let mut params = base_params(0.0, 0);
+    params.spell.cache = Some(Arc::clone(&spell_cache));
+    params.spell.dict_epoch = 1;
+    params.spell.enabled = true;
+
+    let frame = build_document_frame(
+        &mut doc,
+        &session,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
+        &params,
+        |_| None,
+    );
+    let waves: Vec<_> = frame.quads.iter().filter(|q| q.kind == 3).collect();
+    assert!(waves.len() >= 2, "expected at least two wavy underline quads");
+    for w in &waves {
+        assert!(
+            w.pos_size[3] >= 4.5,
+            "R-11: wavy underline height must be >= 4.5 px at 1.0x scale, got {}",
+            w.pos_size[3]
+        );
+        let period = w.bg_color[0].max(4.0);
+        let expected_u0 = w.pos_size[0].rem_euclid(period);
+        assert!(
+            (w.uv_rect[0] - expected_u0).abs() < 0.01,
+            "R-11: wavy underline u0 must carry continuous screen-X phase {expected_u0}, got {}",
+            w.uv_rect[0]
+        );
+        assert!(
+            ((w.uv_rect[2] - w.uv_rect[0]) - w.pos_size[2]).abs() < 0.01,
+            "R-11: wavy underline uv width must equal physical quad width"
+        );
+    }
+    assert!(
+        waves.iter().any(|w| w.uv_rect[0] > 0.05),
+        "R-11: at least one wavy span must have non-zero continuous X phase instead of resetting to 0"
+    );
+
+    // Cached Full render on a second frame must preserve the exact same continuous phase.
+    let frame_cached = build_document_frame(
+        &mut doc,
+        &session,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
+        &params,
+        |_| None,
+    );
+    let cached_waves: Vec<_> = frame_cached.quads.iter().filter(|q| q.kind == 3).collect();
+    assert_eq!(waves.len(), cached_waves.len());
+    for (a, b) in waves.iter().zip(cached_waves.iter()) {
+        assert_eq!(a.pos_size, b.pos_size);
+        assert_eq!(a.uv_rect, b.uv_rect);
+    }
+}
+
+#[test]
+fn r14_inactive_callout_block_uses_full_quad_cache_and_matches_uncached() {
+    use folio_core::{BlockData, CalloutKind};
+
+    let mut doc = DocumentBuffer::from_blocks(vec![
+        BlockData::text("Active heading paragraph."),
+        BlockData::Callout {
+            kind: CalloutKind::Tip,
+            text: "Inactive callout body with **bold** and `code`.".into(),
+        },
+    ]);
+    let mut session = EditorSession::new();
+    session.cursor = DocPos::new(0, 0);
+
+    let mut layout = ParagraphLayoutEngine::new(FontLibrary::load_default());
+    let mut atlas = GlyphAtlas::new(1024, 1024);
+    let cache = UiBlockCache::new();
+    let params = base_params(0.0, 0);
+    let frame_typo = clamped_frame_typography(&params.typo, params.viewport_width);
+
+    let first = build_document_frame(
+        &mut doc,
+        &session,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
+        &params,
+        |_| None,
+    );
+    let callout_blk = doc.block(1);
+    let callout_typo = effective_block_typography(&callout_blk.data, &frame_typo).unwrap();
+    let callout_key = BlockCacheKey::new(callout_blk.generation, 0, &callout_typo);
+    assert_eq!(
+        cache.stage(callout_key, None),
+        BlockCacheStage::Full,
+        "R-14: inactive Callout block must promote into Full quad cache"
+    );
+
+    let second = build_document_frame(
+        &mut doc,
+        &session,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
+        &params,
+        |_| None,
+    );
+    assert_eq!(first.glyph_count, second.glyph_count);
+    assert_eq!(first.quads.len(), second.quads.len());
+}

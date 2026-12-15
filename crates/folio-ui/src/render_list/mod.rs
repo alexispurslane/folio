@@ -24,8 +24,9 @@ use folio_typo::{
     ParagraphLayoutEngine, QUOTE_INDENT_PX, Rect, TypographyConfig, clamped_frame_typography,
     effective_block_typography,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
+use std::sync::Arc;
 
 use self::blocks::{
     FramedBlockSpec, MediaBlockKind, MediaBlockSpec, render_framed_editable_block,
@@ -167,7 +168,9 @@ struct FrameContext<'a, F> {
     selection_viewport_rect: Option<Rect>,
     caret_viewport_rect: Rect,
     page_breaks: Vec<(usize, f32)>,
-    entity_focus_matcher: Option<folio_core::EntityFocusMatcher>,
+    image_dimensions: &'a HashMap<String, (u32, u32)>,
+    entity_focus_matcher: Option<Arc<folio_core::EntityFocusMatcher>>,
+    current_numbered_ordinal: Option<usize>,
 }
 
 pub(super) struct BlockDisplayHighlights {
@@ -333,6 +336,26 @@ pub fn build_document_frame_from_snapshot<F>(
 where
     F: Fn(&[CitationToken]) -> Option<String>,
 {
+    build_document_frame_from_snapshot_shared(
+        doc,
+        cursor_state,
+        resources,
+        (params, FrameSharedOverrides::default()),
+        citations,
+    )
+}
+
+pub(crate) fn build_document_frame_from_snapshot_shared<F>(
+    doc: &DocumentSnapshot,
+    cursor_state: &FrameCursorState,
+    resources: FrameRenderResources<'_>,
+    frame_inputs: (&DocumentFrameParams, FrameSharedOverrides<'_>),
+    citations: CitationFrameCtx<'_, F>,
+) -> PreparedDocumentFrame
+where
+    F: Fn(&[CitationToken]) -> Option<String>,
+{
+    let (params, shared) = frame_inputs;
     let mut palette = params.theme.palette();
     if let Some(bg) = params.motion.surface_bg_override {
         palette.paper = bg;
@@ -383,12 +406,14 @@ where
             height: frame_typo.font_size_px * frame_typo.line_height_mult,
         },
         page_breaks: Vec::new(),
-        entity_focus_matcher: match &params.focus_filter {
-            FocusFilter::Entity { canonical_name } => {
-                Some(folio_core::EntityFocusMatcher::from_snapshot(doc, canonical_name))
-            }
+        image_dimensions: shared.image_dimensions.unwrap_or(&params.image_dimensions),
+        entity_focus_matcher: shared.entity_focus_matcher.or_else(|| match &params.focus_filter {
+            FocusFilter::Entity { canonical_name } => Some(Arc::new(
+                folio_core::EntityFocusMatcher::from_snapshot(doc, canonical_name),
+            )),
             _ => None,
-        },
+        }),
+        current_numbered_ordinal: None,
     };
 
     // 1. Paper background fill (cover the full rounded physical pane at fractional DPI).
@@ -516,6 +541,7 @@ where
         let mut caret_visible = false;
         let mut block_idx = visible_start;
 
+        self.current_numbered_ordinal = None;
         while block_idx < total_blocks
             && (block_idx < visible_seed.end
                 || running_y < f64::from(self.params.viewport_height) + 80.0)
@@ -524,6 +550,7 @@ where
             if let Some(pair) = folio_typo::dual_dialogue_pair_at(doc, block_idx)
                 && block_idx == pair.left_range.start
             {
+                self.current_numbered_ordinal = None;
                 let args = screenplay::DualDialoguePassArgs {
                     doc,
                     pair: &pair,
@@ -806,6 +833,9 @@ where
         block: &folio_core::Block,
         state: &BlockPassState,
     ) -> f32 {
+        if !matches!(block.data, BlockData::NumberedItem { .. }) {
+            self.current_numbered_ordinal = None;
+        }
         match &block.data {
             BlockData::Divider => self.render_divider_block(state),
             BlockData::DocumentMetadata(meta) => {
@@ -1077,12 +1107,12 @@ where
         } else {
             colors.accent
         };
-        let header_style = GlyphDrawStyle {
-            fg: header_fg,
-            bg: colors.surface_tint,
-            scale: self.scale,
-            raster_mode: self.params.raster_mode,
-        };
+        let header_style = GlyphDrawStyle::new(
+            header_fg,
+            colors.surface_tint,
+            self.scale,
+            self.params.raster_mode,
+        );
         self.sink.emit_vector_icon(
             VectorIconDraw {
                 icon_id,
@@ -1199,13 +1229,17 @@ where
         block: &folio_core::Block,
         state: &BlockPassState,
     ) -> f32 {
-        let ord = doc.numbered_ordinal(state.block_idx);
+        let ord = match self.current_numbered_ordinal {
+            Some(prev) => prev + 1,
+            None => doc.numbered_ordinal(state.block_idx),
+        };
+        self.current_numbered_ordinal = Some(ord);
         let marker = format!("{ord}.");
         let mut marker_typo = self.frame_typo.clone();
         marker_typo.measure_px = state.indent_x;
         marker_typo.alignment = AlignmentMode::RaggedRight;
         marker_typo.enable_hyphenation = false;
-        let marker_laid = self.layout_engine.layout_plain(&marker, &marker_typo);
+        let marker_laid = self.layout_engine.layout_plain_cached(&marker, &marker_typo);
         let marker_fg = if state.is_dimmed {
             self.palette.dimmed_ink
         } else {
@@ -1216,12 +1250,8 @@ where
         } else {
             self.palette.paper
         };
-        let draw_style = GlyphDrawStyle {
-            fg: marker_fg,
-            bg: marker_bg,
-            scale: self.scale,
-            raster_mode: self.params.raster_mode,
-        };
+        let draw_style =
+            GlyphDrawStyle::new(marker_fg, marker_bg, self.scale, self.params.raster_mode);
         if let Some(first_line) = marker_laid.lines.first() {
             for g in &first_line.glyphs {
                 self.sink.emit_positioned_glyph(

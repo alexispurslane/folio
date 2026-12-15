@@ -4,6 +4,7 @@
 //! Decodes poster frames on load and streams real-time RGBA frames from a paced `ffmpeg` worker
 //! while playing, with optional `ffplay -nodisp` audio and guaranteed child cleanup on `Drop`.
 
+use std::borrow::Cow;
 use iced::widget::image;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -138,8 +139,18 @@ pub fn target_decode_size(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u3
     (even(sw * scale), even(sh * scale))
 }
 
+/// Guards relative filenames starting with `-` against CLI flag injection in FFmpeg tools.
+pub fn safe_ffmpeg_input_path(path: &Path) -> Cow<'_, Path> {
+    if path.is_relative() && path.as_os_str().as_encoded_bytes().starts_with(b"-") {
+        Cow::Owned(Path::new(".").join(path))
+    } else {
+        Cow::Borrowed(path)
+    }
+}
+
 /// Probes `path` with `ffprobe` and decodes its first frame into a poster `image::Handle`.
 pub fn probe_and_decode_poster(path: &Path) -> Result<LoadedVideo, String> {
+    let safe_path = safe_ffmpeg_input_path(path);
     let probe = Command::new("ffprobe")
         .args([
             "-v",
@@ -152,8 +163,9 @@ pub fn probe_and_decode_poster(path: &Path) -> Result<LoadedVideo, String> {
             "format=duration",
             "-of",
             "json",
+            "-i",
         ])
-        .arg(path)
+        .arg(safe_path.as_ref())
         .output()
         .map_err(|e| format!("failed to launch ffprobe: {e}"))?;
     if !probe.status.success() {
@@ -187,9 +199,10 @@ fn decode_single_frame_rgba(
     if position_secs > 0.01 {
         cmd.args(["-ss", &format!("{position_secs:.3}")]);
     }
+    let safe_path = safe_ffmpeg_input_path(path);
     let output = cmd
         .arg("-i")
-        .arg(path)
+        .arg(safe_path.as_ref())
         .args([
             "-frames:v",
             "1",
@@ -223,9 +236,10 @@ fn decode_single_frame_handle(
 #[derive(Default)]
 struct StreamShared {
     latest_rgba: Option<Vec<u8>>,
+    recycle_rgba: Option<Vec<u8>>,
     position_secs: f64,
     finished: bool,
-    errored: bool,
+    error: Option<String>,
 }
 
 struct ActiveStream {
@@ -287,6 +301,7 @@ pub struct VideoPlaybackSession {
     position_secs: f64,
     playing: bool,
     muted: bool,
+    last_error: Option<String>,
     stream: Option<ActiveStream>,
     seek_seq: Arc<AtomicU64>,
     completed_seek_seq: Arc<AtomicU64>,
@@ -305,6 +320,7 @@ impl VideoPlaybackSession {
             position_secs: 0.0,
             playing: false,
             muted: false,
+            last_error: None,
             stream: None,
             seek_seq: Arc::new(AtomicU64::new(0)),
             completed_seek_seq: Arc::new(AtomicU64::new(0)),
@@ -318,6 +334,10 @@ impl VideoPlaybackSession {
 
     pub fn is_playing(&self) -> bool {
         self.playing
+    }
+
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
     }
 
     /// Returns `true` while an asynchronous paused seek frame decode is still in flight.
@@ -373,6 +393,7 @@ impl VideoPlaybackSession {
             self.position_secs = 0.0;
         }
         self.cancel_paused_seek();
+        self.last_error = None;
         self.playing = true;
         self.restart_stream_at(self.position_secs);
     }
@@ -405,6 +426,7 @@ impl VideoPlaybackSession {
     pub fn seek(&mut self, target_secs: f64) {
         let clamped = clamp_seek_secs(target_secs, self.meta.duration_secs);
         self.position_secs = clamped;
+        self.last_error = None;
         if self.playing {
             self.restart_stream_at(clamped);
         } else if clamped <= 0.01 {
@@ -458,7 +480,7 @@ impl VideoPlaybackSession {
         let Some(ref active) = self.stream else {
             return changed;
         };
-        let (next_rgba, next_pos, finished, errored) = {
+        let (next_rgba, next_pos, finished, error) = {
             let Ok(mut guard) = active.shared.lock() else {
                 return changed;
             };
@@ -466,17 +488,32 @@ impl VideoPlaybackSession {
                 guard.latest_rgba.take(),
                 guard.position_secs,
                 guard.finished,
-                guard.errored,
+                guard.error.take(),
             )
         };
         if let Some(rgba) = next_rgba {
-            self.current_frame = image::Handle::from_rgba(self.decode_w, self.decode_h, rgba);
+            let new_frame = image::Handle::from_rgba(self.decode_w, self.decode_h, rgba);
+            let old_frame = std::mem::replace(&mut self.current_frame, new_frame);
+            if old_frame != self.poster
+                && let iced::advanced::image::Handle::Rgba { pixels, .. } = old_frame
+                && let Ok(mut_bytes) = pixels.try_into_mut()
+            {
+                let expected = (self.decode_w as usize) * (self.decode_h as usize) * 4;
+                if mut_bytes.len() == expected
+                    && let Ok(mut guard) = active.shared.lock()
+                    && guard.recycle_rgba.is_none()
+                {
+                    guard.recycle_rgba = Some(Vec::from(mut_bytes));
+                }
+            }
             self.position_secs = clamp_seek_secs(next_pos, self.meta.duration_secs);
             changed = true;
         }
-        if finished || errored {
+        if finished || error.is_some() {
             self.playing = false;
-            if finished && !errored && self.meta.duration_secs > 0.0 {
+            if let Some(err) = error {
+                self.last_error = Some(err);
+            } else if finished && self.meta.duration_secs > 0.0 {
                 self.position_secs = self.meta.duration_secs;
             }
             self.stream = None;
@@ -485,17 +522,29 @@ impl VideoPlaybackSession {
         changed
     }
 
+    fn abort_failed_stream_spawn(&mut self, audio_child: Option<Child>, err: std::io::Error) {
+        if let Some(mut audio) = audio_child {
+            let _ = audio.kill();
+            let _ = audio.wait();
+        }
+        self.playing = false;
+        self.last_error = Some(format!("failed to start video decoder thread: {err}"));
+        self.stream = None;
+    }
+
     fn restart_stream_at(&mut self, start_secs: f64) {
         self.stream = None;
         let stop = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Mutex::new(StreamShared {
             latest_rgba: None,
+            recycle_rgba: None,
             position_secs: start_secs,
             finished: false,
-            errored: false,
+            error: None,
         }));
         let video_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
 
+        let safe_path = safe_ffmpeg_input_path(&self.path);
         let audio_child = if !self.muted {
             Command::new("ffplay")
                 .args([
@@ -506,8 +555,9 @@ impl VideoPlaybackSession {
                     "-vn",
                     "-ss",
                     &format!("{start_secs:.3}"),
+                    "-i",
                 ])
-                .arg(&self.path)
+                .arg(safe_path.as_ref())
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -527,20 +577,24 @@ impl VideoPlaybackSession {
         let stop_bg = Arc::clone(&stop);
         let shared_bg = Arc::clone(&shared);
         let video_child_bg = Arc::clone(&video_child);
-        let worker = thread::Builder::new()
+        match thread::Builder::new()
             .name("folio-video-decode".into())
             .spawn(move || {
                 run_video_decode_loop(&job, &stop_bg, &shared_bg, &video_child_bg);
-            })
-            .ok();
-
-        self.stream = Some(ActiveStream {
-            stop,
-            shared,
-            video_child,
-            audio_child,
-            worker,
-        });
+            }) {
+            Ok(worker) => {
+                self.stream = Some(ActiveStream {
+                    stop,
+                    shared,
+                    video_child,
+                    audio_child,
+                    worker: Some(worker),
+                });
+            }
+            Err(err) => {
+                self.abort_failed_stream_spawn(audio_child, err);
+            }
+        }
     }
 }
 
@@ -570,26 +624,30 @@ fn run_video_decode_loop(
     if job.start_secs > 0.01 {
         cmd.args(["-ss", &format!("{:.3}", job.start_secs)]);
     }
-    let Ok(mut child) = cmd
+    let safe_path = safe_ffmpeg_input_path(&job.path);
+    let mut child = match cmd
         .arg("-i")
-        .arg(&job.path)
+        .arg(safe_path.as_ref())
         .args(["-vf", &vf, "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-    else {
-        if let Ok(mut s) = shared.lock() {
-            s.errored = true;
+    {
+        Ok(child) => child,
+        Err(err) => {
+            if let Ok(mut s) = shared.lock() {
+                s.error = Some(format!("failed to launch ffmpeg: {err}"));
+            }
+            return;
         }
-        return;
     };
 
     let Some(mut stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
         if let Ok(mut s) = shared.lock() {
-            s.errored = true;
+            s.error = Some("ffmpeg stdout pipe unavailable".to_owned());
         }
         return;
     };
@@ -605,20 +663,27 @@ fn run_video_decode_loop(
     }
 
     let frame_bytes = (job.decode_w as usize) * (job.decode_h as usize) * 4;
+    let mut buf = vec![0u8; frame_bytes];
     let mut frame_index = 0u64;
     loop {
         if stop.load(Ordering::Acquire) {
             break;
         }
-        let mut buf = vec![0u8; frame_bytes];
         if stdout.read_exact(&mut buf).is_err() {
             break;
         }
         frame_index += 1;
         let pos = job.start_secs + (frame_index as f64) / job.playback_fps;
-        if let Ok(mut s) = shared.lock() {
-            s.latest_rgba = Some(buf);
+        let recycled = if let Ok(mut s) = shared.lock() {
+            let displaced = s.latest_rgba.replace(buf);
             s.position_secs = pos;
+            displaced.or_else(|| s.recycle_rgba.take())
+        } else {
+            break;
+        };
+        buf = recycled.unwrap_or_else(|| vec![0u8; frame_bytes]);
+        if buf.len() != frame_bytes {
+            buf.resize(frame_bytes, 0);
         }
     }
 
@@ -640,7 +705,34 @@ fn run_video_decode_loop(
         if exit_ok {
             s.finished = true;
         } else {
-            s.errored = true;
+            s.error = Some("ffmpeg decoder exited with an error".to_owned());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r15_abort_failed_stream_spawn_stops_playing_and_records_error() {
+        let loaded = LoadedVideo {
+            path: PathBuf::from("clip.mp4"),
+            meta: VideoMetadata {
+                width: 320,
+                height: 180,
+                duration_secs: 5.0,
+                fps: 24.0,
+            },
+            decode_w: 320,
+            decode_h: 180,
+            poster: image::Handle::from_rgba(2, 2, vec![0u8; 16]),
+        };
+        let mut session = VideoPlaybackSession::from_loaded(&loaded);
+        session.playing = true;
+        session.abort_failed_stream_spawn(None, std::io::Error::other("resource limit"));
+        assert!(!session.is_playing(), "spawn failure must clear playing flag");
+        assert!(!session.needs_tick(), "spawn failure must stop 33ms tick timer");
+        assert!(session.last_error().is_some(), "spawn failure must record error");
     }
 }

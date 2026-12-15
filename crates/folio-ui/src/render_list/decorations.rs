@@ -106,14 +106,16 @@ impl QuadSink {
         scale: f32,
     ) {
         let w_phys = (width * scale).max(2.0);
-        let h_phys = (3.6 * scale).max(3.6);
+        let h_phys = (4.5 * scale).max(4.5);
         let x_phys = (origin.0 * scale).round();
         let y_phys = (origin.1 * scale).round();
+        let period = (5.5 * scale).max(4.0);
+        let phase_x = x_phys.rem_euclid(period);
         self.quads.push(GpuQuad {
             pos_size: [x_phys, y_phys, w_phys, h_phys],
-            uv_rect: [0.0, 0.0, w_phys, h_phys],
+            uv_rect: [phase_x, 0.0, phase_x + w_phys, h_phys],
             fg_color: color,
-            bg_color: [5.5 * scale, 0.68 * scale, h_phys, 0.0],
+            bg_color: [period, 0.68 * scale, h_phys, 0.0],
             kind: 3,
             _pad: [0; 3],
         });
@@ -224,6 +226,10 @@ impl QuadSink {
         let inv_ah = 1.0 / atlas_dims.1 as f32;
         let gx = pos_phys.0 + ag.placement_left as f32;
         let gy = pos_phys.1.round() - ag.placement_top as f32;
+        let mut fg_color = style.fg;
+        if ag.is_color && style.dim_factor > 0.0 {
+            fg_color[3] *= 1.0 - style.dim_factor.clamp(0.0, 1.0) * 0.65;
+        }
         self.quads.push(GpuQuad {
             pos_size: [gx, gy, ag.width as f32, ag.height as f32],
             uv_rect: [
@@ -232,7 +238,7 @@ impl QuadSink {
                 (ag.atlas_x + ag.width) as f32 * inv_aw,
                 (ag.atlas_y + ag.height) as f32 * inv_ah,
             ],
-            fg_color: style.fg,
+            fg_color,
             bg_color: style.bg,
             kind: if ag.is_color {
                 4
@@ -255,13 +261,36 @@ pub(super) struct VectorIconDraw<'a> {
     pub(super) commands: &'a [zeno::Command],
 }
 
-/// Color, scale, and rasterization mode for emitting one glyph or math run.
+/// Color, scale, rasterization mode, and optional color-emoji dimming blend (`0.0..=1.0`).
 #[derive(Debug, Clone, Copy)]
 pub(super) struct GlyphDrawStyle {
     pub(super) fg: [f32; 4],
     pub(super) bg: [f32; 4],
     pub(super) scale: f32,
     pub(super) raster_mode: RasterMode,
+    pub(super) dim_factor: f32,
+}
+
+impl GlyphDrawStyle {
+    pub(super) const fn new(
+        fg: [f32; 4],
+        bg: [f32; 4],
+        scale: f32,
+        raster_mode: RasterMode,
+    ) -> Self {
+        Self {
+            fg,
+            bg,
+            scale,
+            raster_mode,
+            dim_factor: 0.0,
+        }
+    }
+
+    pub(super) const fn with_dim(mut self, dim_factor: f32) -> Self {
+        self.dim_factor = dim_factor;
+        self
+    }
 }
 
 /// Parameters for emitting spellcheck wavy underlines across one block.
@@ -438,7 +467,7 @@ pub(super) fn emit_active_word_ghost(
     ghost_typo.measure_px = 600.0;
 
     let ghost_proj = project_block_data(&BlockData::text(&text), None, |_| None);
-    let ghost_laid = layout_engine.layout_projection(&ghost_proj, &ghost_typo);
+    let ghost_laid = layout_engine.layout_projection_cached(&ghost_proj, &ghost_typo);
     let Some(g_line) = ghost_laid.lines.first() else {
         return;
     };
@@ -557,12 +586,7 @@ pub(super) fn emit_active_word_ghost(
         }
     }
 
-    let draw_style = GlyphDrawStyle {
-        fg: fg_color,
-        bg: bg_color,
-        scale: params.scale,
-        raster_mode: params.raster_mode,
-    };
+    let draw_style = GlyphDrawStyle::new(fg_color, bg_color, params.scale, params.raster_mode);
     let repl_x = ghost_x + arrow_prefix_w;
     for g in &g_line.glyphs {
         sink.emit_positioned_glyph(g, (repl_x, baseline_shift_y), draw_style, atlas);
@@ -581,6 +605,13 @@ pub(super) fn append_shifted_cached_quads(
         let mut shifted = *q;
         shifted.pos_size[0] += shift.shift_x_phys;
         shifted.pos_size[1] += shift.shift_y_phys;
+        if shifted.kind == 3 {
+            let period = shifted.bg_color[0].max(4.0);
+            let phase_x = shifted.pos_size[0].rem_euclid(period);
+            let w_phys = shifted.pos_size[2];
+            shifted.uv_rect[0] = phase_x;
+            shifted.uv_rect[2] = phase_x + w_phys;
+        }
         sink.quads.push(shifted);
     }
     sink.rect_count += cached.rect_count;
@@ -724,4 +755,62 @@ pub(super) fn sentence_range_around(text: &str, byte_pos: usize) -> Range<usize>
         }
     }
     start..end
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r11_color_emoji_dim_factor_reduces_alpha_without_affecting_monochrome_glyphs() {
+        let mut sink = QuadSink::with_capacity(4);
+        let color_ag = folio_typo::AtlasGlyph {
+            atlas_x: 0,
+            atlas_y: 0,
+            width: 16,
+            height: 16,
+            placement_left: 0,
+            placement_top: 14,
+            is_lcd: false,
+            is_color: true,
+        };
+        let mono_ag = folio_typo::AtlasGlyph {
+            is_color: false,
+            ..color_ag
+        };
+        let base_fg = [0.2, 0.2, 0.2, 1.0];
+        let base_bg = [0.98, 0.98, 0.96, 1.0];
+
+        sink.push_atlas_glyph(
+            color_ag,
+            (256, 256),
+            (10.0, 20.0),
+            GlyphDrawStyle::new(base_fg, base_bg, 1.0, RasterMode::Grayscale).with_dim(0.0),
+        );
+        sink.push_atlas_glyph(
+            color_ag,
+            (256, 256),
+            (30.0, 20.0),
+            GlyphDrawStyle::new(base_fg, base_bg, 1.0, RasterMode::Grayscale).with_dim(1.0),
+        );
+        sink.push_atlas_glyph(
+            mono_ag,
+            (256, 256),
+            (50.0, 20.0),
+            GlyphDrawStyle::new(base_fg, base_bg, 1.0, RasterMode::Grayscale).with_dim(1.0),
+        );
+
+        assert_eq!(sink.quads[0].kind, 4);
+        assert!((sink.quads[0].fg_color[3] - 1.0).abs() < 1e-4);
+        assert_eq!(sink.quads[1].kind, 4);
+        assert!(
+            sink.quads[1].fg_color[3] < 0.5,
+            "dimmed color emoji must lower fg_color.a for shader dimming"
+        );
+        assert_eq!(sink.quads[2].kind, 1);
+        assert!(
+            (sink.quads[2].fg_color[3] - 1.0).abs() < 1e-4,
+            "monochrome glyphs keep full alpha (dimming is carried in dimmed_ink RGB)"
+        );
+    }
 }

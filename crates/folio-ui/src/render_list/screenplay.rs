@@ -443,17 +443,17 @@ where
     label_typo.enable_hyphenation = false;
     label_typo.enable_ligatures = false;
     label_typo.measure_px = 140.0;
-    let laid = ctx.layout_engine.layout_plain(&label, &label_typo);
+    let laid = ctx.layout_engine.layout_plain_cached(&label, &label_typo);
     let Some(first_line) = laid.lines.first() else {
         return;
     };
     let lx = (ctx.margin_x + measure - first_line.width).max(ctx.margin_x);
-    let draw_style = GlyphDrawStyle {
-        fg: ctx.palette.muted_ink,
-        bg: ctx.palette.paper,
-        scale: ctx.scale,
-        raster_mode: ctx.params.raster_mode,
-    };
+    let draw_style = GlyphDrawStyle::new(
+        ctx.palette.muted_ink,
+        ctx.palette.paper,
+        ctx.scale,
+        ctx.params.raster_mode,
+    );
     for g in &first_line.glyphs {
         ctx.sink
             .emit_positioned_glyph(g, (lx, line_y + 2.0), draw_style, ctx.atlas);

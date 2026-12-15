@@ -84,6 +84,7 @@ struct StaticEmitParams<'a> {
     proj: &'a DisplayProjection,
     laid: &'a PositionedParagraph,
     local_origin_x: f32,
+    base_bg: [f32; 4],
     is_dimmed_block: bool,
     is_selected_block: bool,
     spell_spans: &'a [SpellSpan],
@@ -96,6 +97,7 @@ struct StaticEmitParams<'a> {
 
 struct InlineBoxStyle<'a> {
     origin: (f32, f32),
+    base_bg: [f32; 4],
     is_dimmed: bool,
     font_size_px: f32,
     scale: f32,
@@ -136,7 +138,7 @@ where
 
     let lamp_dim_blend = focus_lamp_dim_blend(ctx.params, spec.block_idx);
 
-    if spec.bg_override.is_none()
+    if (spec.bg_override.is_none() || matches!(spec.data, BlockData::Callout { .. }))
         && spec.cursor_in_block.is_none()
         && !has_selection_overlap
         && !has_search_overlap
@@ -169,6 +171,10 @@ where
     let ox_floor = ox_phys.floor();
     let ox_frac = ox_phys - ox_floor;
     let oy_round = (spec.origin.1 * ctx.scale).round();
+    let callout_kind = match spec.data {
+        BlockData::Callout { kind, .. } => Some(*kind),
+        _ => None,
+    };
     let mut style_key = BlockQuadStyleKey {
         theme: ctx.params.theme,
         surface: ctx.params.surface,
@@ -180,6 +186,7 @@ where
         origin_x_frac_bits: ox_frac.to_bits(),
         has_math_engine: ctx.math_engine.is_some(),
         spell_state_hash: hash_spell_spans(spell_slice),
+        callout_kind,
     };
 
     let (laid, full) = match ctx.block_cache.lookup(cache_key, style_key) {
@@ -202,6 +209,7 @@ where
                 proj: &projection,
                 laid: aligned_laid.as_ref().unwrap_or(&layout),
                 local_origin_x: ox_frac / ctx.scale,
+                base_bg: spec.bg_override.unwrap_or(ctx.palette.paper),
                 is_dimmed_block: spec.is_dimmed,
                 is_selected_block: spec.is_selected,
                 spell_spans: spell_slice,
@@ -541,21 +549,21 @@ fn emit_live_prose_line<F>(
             },
             &ctx.palette,
         );
-        let fg = if let Some(blend) = focus_lamp_dim_blend(ctx.params, spec.block_idx)
+        let (fg, dim_factor) = if let Some(blend) = focus_lamp_dim_blend(ctx.params, spec.block_idx)
             && !dimmed_sentence
         {
             let bright = choose_glyph_color(g.style, false, &ctx.palette);
             let dim = choose_glyph_color(g.style, true, &ctx.palette);
-            crate::motion::lerp_rgba(bright, dim, blend)
+            (crate::motion::lerp_rgba(bright, dim, blend), blend)
         } else {
-            choose_glyph_color(g.style, spec.is_dimmed || dimmed_sentence, &ctx.palette)
+            let dimmed = spec.is_dimmed || dimmed_sentence;
+            (
+                choose_glyph_color(g.style, dimmed, &ctx.palette),
+                if dimmed { 1.0 } else { 0.0 },
+            )
         };
-        let draw_style = GlyphDrawStyle {
-            fg,
-            bg,
-            scale: ctx.scale,
-            raster_mode: ctx.params.raster_mode,
-        };
+        let draw_style =
+            GlyphDrawStyle::new(fg, bg, ctx.scale, ctx.params.raster_mode).with_dim(dim_factor);
         ctx.sink
             .emit_positioned_glyph(g, spec.origin, draw_style, ctx.atlas);
         emit_glyph_decorations(
@@ -569,6 +577,7 @@ fn emit_live_prose_line<F>(
 
     let box_style = InlineBoxStyle {
         origin: spec.origin,
+        base_bg: spec.bg_override.unwrap_or(ctx.palette.paper),
         is_dimmed: spec.is_dimmed,
         font_size_px: spec.typo.font_size_px,
         scale: ctx.scale,
@@ -656,15 +665,11 @@ fn emit_static_block_quads_once(
             } else if g.style.is_code() {
                 params.palette.code_bg
             } else {
-                params.palette.paper
+                params.base_bg
             };
             let fg = choose_glyph_color(g.style, params.is_dimmed_block, params.palette);
-            let draw_style = GlyphDrawStyle {
-                fg,
-                bg,
-                scale: params.scale,
-                raster_mode: params.raster_mode,
-            };
+            let draw_style = GlyphDrawStyle::new(fg, bg, params.scale, params.raster_mode)
+                .with_dim(if params.is_dimmed_block { 1.0 } else { 0.0 });
             sink.emit_positioned_glyph(g, origin, draw_style, atlas);
             emit_glyph_decorations(
                 g,
@@ -677,6 +682,7 @@ fn emit_static_block_quads_once(
 
         let box_style = InlineBoxStyle {
             origin,
+            base_bg: params.base_bg,
             is_dimmed: params.is_dimmed_block,
             font_size_px: params.typo.font_size_px,
             scale: params.scale,
@@ -830,12 +836,8 @@ fn emit_inline_boxes(
     } else {
         style.palette.ink
     };
-    let draw_style = GlyphDrawStyle {
-        fg: math_fg,
-        bg: style.palette.paper,
-        scale: style.scale,
-        raster_mode: style.raster_mode,
-    };
+    let draw_style = GlyphDrawStyle::new(math_fg, style.base_bg, style.scale, style.raster_mode)
+        .with_dim(if style.is_dimmed { 1.0 } else { 0.0 });
 
     for ib in &line.inline_boxes {
         match &ib.object {

@@ -47,6 +47,27 @@ fn linear_to_srgb(rgb: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(linear_to_srgb_ch(rgb.x), linear_to_srgb_ch(rgb.y), linear_to_srgb_ch(rgb.z));
 }
 
+fn shade_color_glyph(rgb: vec3<f32>, fg_alpha: f32, alpha: f32) -> vec4<f32> {
+    if (fg_alpha < 0.995) {
+        let dim_t = clamp((1.0 - fg_alpha) * 1.15, 0.0, 0.78);
+        let tex_lin = srgb_to_linear(rgb);
+        let luma = dot(tex_lin, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let desat_lin = mix(
+            tex_lin,
+            vec3<f32>(luma, luma, luma),
+            vec3<f32>(dim_t, dim_t, dim_t),
+        );
+        if (u.target_is_srgb != 0u) {
+            return vec4<f32>(desat_lin, alpha);
+        }
+        return vec4<f32>(linear_to_srgb(desat_lin), alpha);
+    }
+    if (u.target_is_srgb != 0u) {
+        return vec4<f32>(srgb_to_linear(rgb), alpha);
+    }
+    return vec4<f32>(rgb, alpha);
+}
+
 @vertex
 fn vs_main(v: VertexIn) -> VertexOut {
     var corners = array<vec2<f32>, 6>(
@@ -99,7 +120,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let period = max(in.bg_color.x, 4.0);
         let half_stroke = max(in.bg_color.y, 0.55);
         let h = max(in.bg_color.z, 3.0);
-        let amp = max((h - half_stroke * 2.0 - 0.8) * 0.5, 0.75);
+        let amp = max((h - half_stroke * 2.0 - 1.2) * 0.5, 0.75);
         let mid_y = h * 0.5;
         let phase = (in.uv.x / period) * 6.2831853;
         let wave_y = mid_y + amp * sin(phase);
@@ -118,10 +139,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         if (alpha <= 0.004) {
             discard;
         }
-        if (u.target_is_srgb != 0u) {
-            return vec4<f32>(srgb_to_linear(tex.rgb), alpha);
-        }
-        return vec4<f32>(tex.rgb, alpha);
+        return shade_color_glyph(tex.rgb, in.fg_color.a, alpha);
     }
 
     let sample_cov = textureSample(atlas_tex, atlas_samp, in.uv);

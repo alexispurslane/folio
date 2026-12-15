@@ -95,6 +95,7 @@ pub(crate) fn accept_active_word_ghost_in_tab(
         let out = doc.replace_range(range, &ghost.replacement, tab.session.cursor);
         tab.session.cursor = out.new_cursor;
         tab.session.clear_selection();
+        tab.block_selection_anchor = None;
         tab.active_word_ghost = None;
         if !typewriter_scroll {
             tab.scroll_caret_into_view(doc);
@@ -253,6 +254,9 @@ pub(crate) fn execute_key_stroke(
         }
 
         let mutated = doc.version() != prev_version;
+        if mutated || tab.selected_blocks.is_empty() {
+            tab.block_selection_anchor = None;
+        }
         if mutated {
             let vis = tab.visible_block_range(doc);
             env.services.index_hub.set_active_viewport(vis);

@@ -32,7 +32,9 @@ pub fn generate_document_shader_cpu(manifest_dir: &Path, out_dir: &Path) {
         "vs_main must branch on u.target_is_srgb instead of eagerly evaluating srgb_to_linear in select()"
     );
     let out_path = out_dir.join("document_shader_cpu.rs");
-    fs::write(&out_path, rust_src).expect("write generated document_shader_cpu.rs");
+    if fs::read(&out_path).ok().as_deref() != Some(rust_src.as_bytes()) {
+        fs::write(&out_path, &rust_src).expect("write generated document_shader_cpu.rs");
+    }
 }
 
 fn has_eager_srgb_select_in_vs_main(rust_src: &str) -> bool {
@@ -187,6 +189,17 @@ fn scan_block_calls(block: &Block, out: &mut Vec<Handle<Function>>) {
             Statement::If { accept, reject, .. } => {
                 scan_block_calls(accept, out);
                 scan_block_calls(reject, out);
+            }
+            Statement::Switch { cases, .. } => {
+                for case in cases {
+                    scan_block_calls(&case.body, out);
+                }
+            }
+            Statement::Loop {
+                body, continuing, ..
+            } => {
+                scan_block_calls(body, out);
+                scan_block_calls(continuing, out);
             }
             _ => {}
         }
@@ -1249,6 +1262,7 @@ fn run_self_checks() {
     check_bitcast_and_binary_codegen();
     check_local_init_and_const_splat();
     check_rejection_traps();
+    check_control_flow_callee_traps();
 }
 
 fn check_bitcast_and_binary_codegen() {
@@ -1434,6 +1448,49 @@ fn check_rejection_traps() {
         ),
     ];
 
+    assert_rejection_cases(cases);
+}
+
+fn check_control_flow_callee_traps() {
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "fs_main reading clip_pos via helper inside switch",
+            "struct VertexOut {
+                 @builtin(position) clip_pos: vec4<f32>,
+                 @location(0) uv: vec2<f32>,
+                 @location(1) @interpolate(flat) kind: u32,
+             };
+             fn read_pos(v: VertexOut) -> vec4<f32> { return v.clip_pos; }
+             @fragment fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+                 switch (in.kind) {
+                     case 0u: { return read_pos(in); }
+                     default: { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+                 }
+             }",
+            "clip_pos",
+        ),
+        (
+            "fs_main reading clip_pos via helper inside loop",
+            "struct VertexOut {
+                 @builtin(position) clip_pos: vec4<f32>,
+                 @location(0) uv: vec2<f32>,
+             };
+             fn read_pos(v: VertexOut) -> vec4<f32> { return v.clip_pos; }
+             @fragment fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+                 var out = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+                 loop {
+                     out = read_pos(in);
+                     break;
+                 }
+                 return out;
+             }",
+            "clip_pos",
+        ),
+    ];
+    assert_rejection_cases(cases);
+}
+
+fn assert_rejection_cases(cases: &[(&str, &str, &str)]) {
     for &(label, wgsl, expected_err) in cases {
         let Err(err) = compile_wgsl_to_rust(wgsl) else {
             panic!("wgsl_to_rust self-check `{label}` unexpectedly succeeded");

@@ -513,3 +513,67 @@ fn regression_video_session_follows_block_id_across_edits_above_and_stops_on_del
         "deleting a playing video block must stop and prune its playback session"
     );
 }
+
+#[test]
+fn r15_video_guards_leading_dash_flag_injection_and_surfaces_decoder_error_without_faking_eof() {
+    use folio_ui::video_player::{LoadedVideo, safe_ffmpeg_input_path};
+    use iced::widget::image;
+
+    // 1. Relative filenames starting with `-` must be prefixed with `./` so FFmpeg tools never parse them as flags.
+    assert_eq!(
+        safe_ffmpeg_input_path(Path::new("-clip.mp4")).as_ref(),
+        Path::new("./-clip.mp4")
+    );
+    assert_eq!(
+        safe_ffmpeg_input_path(Path::new("-dir/clip.mp4")).as_ref(),
+        Path::new("./-dir/clip.mp4")
+    );
+    assert_eq!(
+        safe_ffmpeg_input_path(Path::new("/tmp/-clip.mp4")).as_ref(),
+        Path::new("/tmp/-clip.mp4")
+    );
+    assert_eq!(
+        safe_ffmpeg_input_path(Path::new("normal.mp4")).as_ref(),
+        Path::new("normal.mp4")
+    );
+
+    // 2. Probing a leading-dash filename must pass `-i` and never fail with ffprobe's "Unrecognized option".
+    let err = probe_and_decode_poster(Path::new("-definitely-not-a-flag.mp4"))
+        .expect_err("missing file must error");
+    assert!(
+        !err.contains("Unrecognized option"),
+        "R-15: ffprobe parsed leading-dash filename as CLI option: {err}"
+    );
+
+    // 3. Decoder failure on a broken/missing video must surface `last_error()` and NOT fake EOF by jumping to duration.
+    let broken = LoadedVideo {
+        path: Path::new("/nonexistent/folio-r15-broken-video.mp4").to_path_buf(),
+        meta: VideoMetadata {
+            width: 320,
+            height: 180,
+            duration_secs: 12.0,
+            fps: 24.0,
+        },
+        decode_w: 320,
+        decode_h: 180,
+        poster: image::Handle::from_rgba(2, 2, vec![0u8; 16]),
+    };
+    let mut session = VideoPlaybackSession::from_loaded(&broken);
+    session.set_muted(true);
+    session.play();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && session.is_playing() {
+        let _ = session.poll_latest_frame();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(!session.is_playing(), "errored stream must stop playing");
+    assert!(
+        session.position_secs() < 1.0,
+        "R-15: decoder failure must not jump position_secs to duration_secs (EOF), got {}",
+        session.position_secs()
+    );
+    assert!(
+        session.last_error().is_some(),
+        "R-15: decoder failure must surface an error message via VideoPlaybackSession::last_error()"
+    );
+}

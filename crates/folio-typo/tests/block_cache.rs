@@ -1091,3 +1091,66 @@ fn typo13_full_of_full_worker_inserts_short_circuit_without_eviction_spin() {
     assert_eq!(cache.stats().shaped_entries, cap);
     cache.check_invariants();
 }
+
+#[test]
+fn r14_block_cache_key_verifies_exact_typography_config_even_under_hash_collision() {
+    let mut engine = ParagraphLayoutEngine::new(FontLibrary::load_default());
+    let cfg_a = TypographyConfig {
+        measure_px: 640.0,
+        font_size_px: 16.0,
+        ..TypographyConfig::default()
+    };
+    let cfg_b = TypographyConfig {
+        measure_px: 420.0,
+        font_size_px: 20.0,
+        ..TypographyConfig::default()
+    };
+    let (proj_a, laid_a) = sample_shaped(&mut engine, "Exact config verification.", &cfg_a);
+
+    let key_a = BlockCacheKey::new(7, 0, &cfg_a);
+    let mut key_b = BlockCacheKey::new(7, 0, &cfg_b);
+    // Simulate a 64-bit hash collision by forcing identical `config_hash` values.
+    key_b.config_hash = key_a.config_hash;
+
+    assert_ne!(
+        key_a, key_b,
+        "R-14: BlockCacheKey equality must compare exact TypographyConfig fields, not config_hash alone"
+    );
+
+    let cache: SharedBlockCache<u64, usize> = SharedBlockCache::new();
+    cache.promote_shaped(key_a, proj_a, laid_a);
+    assert!(
+        cache.lookup_shaped(key_b).is_none(),
+        "R-14: simulated 64-bit config_hash collision must not serve mis-shaped paragraph"
+    );
+}
+
+#[test]
+fn r14_layout_projection_cached_distinguishes_underline_and_entity_tag_styles() {
+    use folio_core::{BlockData, project_block_data};
+
+    let mut engine = ParagraphLayoutEngine::new(FontLibrary::load_default());
+    let cfg = TypographyConfig::default();
+
+    let plain = project_block_data(&BlockData::text("Captain Mara"), None, |_| None);
+    let underlined = project_block_data(&BlockData::text("<u>Captain Mara</u>"), None, |_| None);
+    let tagged = project_block_data(&BlockData::text("[[Captain Mara]]"), None, |_| None);
+
+    assert_eq!(plain.display_text, "Captain Mara");
+    assert_eq!(underlined.display_text, "Captain Mara");
+    assert_eq!(tagged.display_text, "Captain Mara");
+
+    let laid_plain = engine.layout_projection_cached(&plain, &cfg);
+    let laid_underlined = engine.layout_projection_cached(&underlined, &cfg);
+    let laid_tagged = engine.layout_projection_cached(&tagged, &cfg);
+
+    assert!(!laid_plain.lines[0].glyphs[0].style.is_underline());
+    assert!(
+        laid_underlined.lines[0].glyphs[0].style.is_underline(),
+        "R-14: para_cache must distinguish underlined runs from plain runs"
+    );
+    assert!(
+        laid_tagged.lines[0].glyphs[0].style.is_entity_tag(),
+        "R-14: para_cache must distinguish entity-tag runs from plain runs"
+    );
+}
