@@ -279,12 +279,13 @@ fn click_focused_editor_and_type(app: &mut FolioApp, step: usize, snippet: &str)
             .find(iced_test::selector::id(canvas_id.clone()))
             .unwrap_or_else(|e| panic!("find editor canvas {canvas_id:?} failed: {e:?}"))
             .bounds();
-        let x = bounds.x + 80.0 + ((step * 37) % 240) as f32;
-        let y = bounds.y + 60.0 + ((step * 29) % 160) as f32;
-        sim.point_at(iced::Point::new(
-            x.min(bounds.x + bounds.width - 16.0),
-            y.min(bounds.y + bounds.height - 16.0),
-        ));
+        let pad_x = 16.0_f32.min(bounds.width * 0.25).max(1.0);
+        let pad_y = 16.0_f32.min(bounds.height * 0.25).max(1.0);
+        let span_x = (bounds.width - pad_x * 2.0).clamp(1.0, 240.0) as usize;
+        let span_y = (bounds.height - pad_y * 2.0).clamp(1.0, 160.0) as usize;
+        let x = bounds.x + pad_x + ((step * 37) % span_x) as f32;
+        let y = bounds.y + pad_y + ((step * 29) % span_y) as f32;
+        sim.point_at(iced::Point::new(x, y));
         let _ = sim.simulate(iced_test::simulator::click());
         sim.into_messages().collect::<Vec<_>>()
     };

@@ -434,13 +434,13 @@ impl FolioApp {
     pub(super) fn view_block_export_dropdown<'a>(
         &'a self,
         menu: BlockExportMenuState,
-        vp_w: f32,
-        vp_h: f32,
+        origin_x: f32,
+        origin_y: f32,
     ) -> Element<'a, Message> {
         let p = self.settings.theme.palette();
-        let (menu_w, est_h) = match menu.kind {
-            BlockExportKind::Table => (TABLE_DROPDOWN_W, 106.0),
-            BlockExportKind::Bibliography => (BIB_DROPDOWN_W, 224.0),
+        let menu_w = match menu.kind {
+            BlockExportKind::Table => TABLE_DROPDOWN_W,
+            BlockExportKind::Bibliography => BIB_DROPDOWN_W,
         };
 
         let header = button(
@@ -511,9 +511,10 @@ impl FolioApp {
             .padding([4, 4])
             .style(move |_| kit::popover_card_style(p));
 
-        let px = (menu.right_x - menu_w).clamp(16.0, (vp_w - menu_w - 16.0).max(16.0));
-        let py = menu.top_y.clamp(8.0, (vp_h - est_h - 12.0).max(8.0));
-        pin(iced::widget::opaque(card)).x(px).y(py).into()
+        let win_x = origin_x + menu.right_x - menu_w;
+        let win_y = origin_y + menu.top_y;
+        crate::doc_widget::UnclampedPin::clamped(iced::widget::opaque(card), win_x, win_y, 8.0)
+            .into()
     }
 }
 

@@ -69,18 +69,7 @@ impl FolioApp {
         let local_anchor = tab
             .last_selection_rect
             .unwrap_or_else(|| tab.current_caret_rect());
-        let left_w = if self.settings.panels.outline_open {
-            super::inspector_view::LEFT_SIDEBAR_WIDTH
-        } else {
-            0.0
-        };
-        let top_h = 40.0
-            + if self.workspace.pane_count() > 1 {
-                PANE_HEADER_SLOT_HEIGHT_PX
-            } else {
-                0.0
-            };
-        let (origin_x, origin_y) = self.focused_pane_window_origin(pane_id, tab, left_w, top_h);
+        let (origin_x, origin_y, left_w, top_h) = self.pane_canvas_window_origin(pane_id);
         let anchor_rect = Rect {
             x: origin_x + local_anchor.x,
             y: origin_y + local_anchor.y,
@@ -101,15 +90,34 @@ impl FolioApp {
         self.active_selection_for_toolbar(pane_id, tab)
     }
 
-    fn focused_pane_window_origin(
-        &self,
-        pane_id: PaneId,
-        tab: &LiveTabModel,
-        left_w: f32,
-        top_h: f32,
-    ) -> (f32, f32) {
-        if tab.canvas_origin_x > 0.0 || tab.canvas_origin_y > 0.0 {
-            return (tab.canvas_origin_x.max(left_w), tab.canvas_origin_y.max(top_h));
+    /// Returns `(origin_x, origin_y, left_sidebar_w, top_chrome_h)` for `pane_id`'s document
+    /// canvas in window-space logical pixels, shared by window-level anchored popovers and the
+    /// selection formatting toolbar.
+    pub(super) fn pane_canvas_window_origin(&self, pane_id: PaneId) -> (f32, f32, f32, f32) {
+        let left_w = if self.settings.panels.outline_open {
+            super::inspector_view::LEFT_SIDEBAR_WIDTH
+        } else {
+            0.0
+        };
+        let top_h = 40.0
+            + if self.workspace.pane_count() > 1 {
+                PANE_HEADER_SLOT_HEIGHT_PX
+            } else {
+                0.0
+            };
+        let tab = self
+            .workspace
+            .active_tab_of(pane_id)
+            .and_then(|e| self.tab_models.get(&e.tab_id));
+        if let Some(tab) = tab
+            && (tab.canvas_origin_x > 0.0 || tab.canvas_origin_y > 0.0)
+        {
+            return (
+                tab.canvas_origin_x.max(left_w),
+                tab.canvas_origin_y.max(top_h),
+                left_w,
+                top_h,
+            );
         }
         let pane_rect = self
             .workspace
@@ -127,6 +135,8 @@ impl FolioApp {
         (
             left_w + pane_rect.x * approx_ws_w,
             top_h + pane_rect.y * approx_ws_h,
+            left_w,
+            top_h,
         )
     }
 

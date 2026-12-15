@@ -1180,6 +1180,14 @@ impl<'a, Message, Theme, Renderer> UnclampedPin<'a, Message, Theme, Renderer> {
     }
 }
 
+fn clip_cursor_to_rect(cursor: mouse::Cursor, clip: Rectangle) -> mouse::Cursor {
+    match cursor {
+        mouse::Cursor::Available(p) if clip.contains(p) => cursor,
+        mouse::Cursor::Levitating(p) if clip.contains(p) => cursor,
+        _ => mouse::Cursor::Unavailable,
+    }
+}
+
 impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
     for UnclampedPin<'_, Message, Theme, Renderer>
 where
@@ -1307,11 +1315,12 @@ where
         if let Some(clip) = bounds.intersection(viewport)
             && let Some(child_layout) = layout.children().next()
         {
+            let clipped_cursor = clip_cursor_to_rect(cursor, clip);
             self.content.as_widget_mut().update(
                 &mut tree.children[0],
                 event,
                 child_layout,
-                cursor,
+                clipped_cursor,
                 renderer,
                 clipboard,
                 shell,
@@ -1332,10 +1341,11 @@ where
         if let Some(clip) = bounds.intersection(viewport)
             && let Some(child_layout) = layout.children().next()
         {
+            let clipped_cursor = clip_cursor_to_rect(cursor, clip);
             return self.content.as_widget().mouse_interaction(
                 &tree.children[0],
                 child_layout,
-                cursor,
+                clipped_cursor,
                 &clip,
                 renderer,
             );

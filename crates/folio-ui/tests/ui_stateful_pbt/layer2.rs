@@ -337,42 +337,77 @@ fn send_key_in_sim(app: &mut FolioApp, focus_id: Option<&str>, ev: Event) {
     apply_messages(app, msgs);
 }
 
+fn pane_safe_local_point(
+    cb: Rectangle,
+    x_frac: f32,
+    y_frac: f32,
+    pad_x: f32,
+    pad_y: f32,
+) -> (f32, f32) {
+    let px = pad_x.min((cb.width * 0.45).max(1.0));
+    let py = pad_y.min((cb.height * 0.45).max(1.0));
+    let lx = (cb.width * x_frac).clamp(px, (cb.width - px).max(px));
+    let ly = (cb.height * y_frac).clamp(py, (cb.height - py).max(py));
+    (lx, ly)
+}
+
+fn sim_viewport_rect() -> Rectangle {
+    Rectangle {
+        x: 0.0,
+        y: 0.0,
+        width: SIM_VIEWPORT.width,
+        height: SIM_VIEWPORT.height,
+    }
+}
+
 fn click_id_through_view(app: &mut FolioApp, id_str: &str) -> Result<Rectangle, String> {
-    let (bounds, msgs) = {
+    let (bounds, click_pt, msgs) = {
         let mut sim = build_sim(app);
         let target = sim
             .find(iced_test::selector::id(id_str.to_owned()))
             .map_err(|e| format!("widget id {id_str:?} not found in FolioApp::view(): {e:?}"))?;
         let bounds = target.bounds();
-        sim.point_at(bounds.center());
+        let visible = bounds.intersection(&sim_viewport_rect()).ok_or_else(|| {
+            format!(
+                "widget id {id_str:?} bounds {bounds:?} lie completely outside SIM_VIEWPORT {:?}",
+                sim_viewport_rect()
+            )
+        })?;
+        let click_pt = visible.center();
+        sim.point_at(click_pt);
         let _ = sim.simulate(iced_test::simulator::click());
-        (bounds, sim.into_messages().collect::<Vec<_>>())
+        (bounds, click_pt, sim.into_messages().collect::<Vec<_>>())
     };
     let emitted = apply_messages(app, msgs);
     assert!(
         emitted > 0,
-        "clicking widget id {id_str:?} at {:?} emitted zero Messages!",
-        bounds.center()
+        "clicking widget id {id_str:?} at {click_pt:?} (bounds={bounds:?}) emitted zero Messages!"
     );
     Ok(bounds)
 }
 
 fn click_text_through_view(app: &mut FolioApp, label: &str) -> Result<Rectangle, String> {
-    let (bounds, msgs) = {
+    let (bounds, click_pt, msgs) = {
         let mut sim = build_sim(app);
         let target = sim
             .find(label)
             .map_err(|e| format!("selector {label:?} not found in FolioApp::view(): {e:?}"))?;
         let bounds = target.bounds();
-        sim.point_at(bounds.center());
+        let visible = bounds.intersection(&sim_viewport_rect()).ok_or_else(|| {
+            format!(
+                "selector {label:?} bounds {bounds:?} lie completely outside SIM_VIEWPORT {:?}",
+                sim_viewport_rect()
+            )
+        })?;
+        let click_pt = visible.center();
+        sim.point_at(click_pt);
         let _ = sim.simulate(iced_test::simulator::click());
-        (bounds, sim.into_messages().collect::<Vec<_>>())
+        (bounds, click_pt, sim.into_messages().collect::<Vec<_>>())
     };
     let emitted = apply_messages(app, msgs);
     assert!(
         emitted > 0,
-        "clicking visible widget {label:?} at {:?} (bounds={bounds:?}) emitted zero Messages!",
-        bounds.center()
+        "clicking visible widget {label:?} at {click_pt:?} (bounds={bounds:?}) emitted zero Messages!"
     );
     Ok(bounds)
 }
@@ -519,10 +554,19 @@ fn click_focused_editor_canvas(app: &mut FolioApp, step: usize) {
             .find(iced_test::selector::id(METADATA_CARD_ID))
             .ok()
             .map(|t| t.bounds());
+        let comment_bounds = sim
+            .find(iced_test::selector::id("margin-comment-card-0-0"))
+            .or_else(|_| sim.find(iced_test::selector::id("margin-comment-pill-0")))
+            .ok()
+            .map(|t| t.bounds())
+            .filter(|b| b.intersection(&bounds).is_some());
         let left_pad = 56.0_f32.min(bounds.width * 0.25);
         let max_x_span = ((bounds.width * 0.45).min(220.0) - left_pad).max(1.0) as usize;
-        let min_y = card_bounds
+        let mut min_y = card_bounds
             .map_or(bounds.y + 16.0, |mb| (mb.y + mb.height + 12.0).max(bounds.y + 16.0));
+        if let Some(cb_comment) = comment_bounds {
+            min_y = min_y.max(cb_comment.y + cb_comment.height + 12.0);
+        }
         let (x, y) = if min_y + 12.0 < bounds.y + bounds.height {
             let max_dy = (bounds.y + bounds.height - min_y - 12.0).max(1.0) as usize;
             (
@@ -1713,9 +1757,14 @@ fn run_link_view_interaction(
                 let _ = sim.simulate(iced_test::simulator::click());
                 sim.into_messages().collect()
             };
+            let click_dbg = format!("{click_msgs:?}");
             apply_messages(app, click_msgs);
             let opened = opened_external.lock().expect("opener lock");
-            assert_eq!(opened.len(), before_ext + 1);
+            assert_eq!(
+                opened.len(),
+                before_ext + 1,
+                "step {step}: clicking hovered link at {click_pt:?} (cb={cb:?}, link={link_local_rect:?}) failed; click_msgs={click_dbg}"
+            );
             assert_eq!(opened.last().map(String::as_str), Some(url));
         }
         1 => {
@@ -1764,10 +1813,11 @@ fn run_link_view_interaction(
                 .rev()
                 .find_map(|(bi, (_, txt))| txt.find("[CtxLink]").map(|off| (bi, off + 2)))
                 .expect("inserted context link exists");
+            let (ctx_lx, ctx_ly) = pane_safe_local_point(cb, 0.5, 0.5, 16.0, 12.0);
             let _ = app.update(Message::Document(DocumentSignal::ContextMenuRequested {
                 pane_id: pid.0,
-                window_x: cb.x + 120.0,
-                window_y: cb.y + 120.0,
+                window_x: cb.x + ctx_lx,
+                window_y: cb.y + ctx_ly,
                 has_selection: false,
                 click_pos: DocPos::new(block_idx, offset),
             }));
@@ -1944,15 +1994,18 @@ fn run_flag_block_margin_comment_interaction(app: &mut FolioApp, step: usize, ch
             .bounds();
     }
     let prose_w = (cb.width - 280.0).clamp(120.0, 620.0);
+    let block_y = (cb.height * 0.15).clamp(4.0, (cb.height - 24.0).max(4.0));
+    let block_h = 36.0_f32.min((cb.height - block_y - 4.0).max(16.0));
+    let (grip_x, grip_y) = pane_safe_local_point(cb, 0.2, 0.3, 16.0, 8.0);
     app.set_visible_blocks_for_tests(
         vec![VisibleBlockRect {
             block_idx: 0,
             block_type: folio_core::BlockType::Text,
             x: 48.0,
-            y: 56.0,
+            y: block_y,
             width: prose_w,
-            height: 36.0,
-            grip_y: 60.0,
+            height: block_h,
+            grip_y: block_y + 4.0,
             content_indent_x: 0.0,
             content_top_pad_y: 0.0,
         }],
@@ -1982,7 +2035,7 @@ fn run_flag_block_margin_comment_interaction(app: &mut FolioApp, step: usize, ch
         .is_some_and(|a| a.has_flag(target_flag));
 
     // Open Block Menu on block 0, open the flag submenu, and click Mark via real Simulator click.
-    let _ = app.update(Message::BlockGripperPress(pid, 0, 64.0, 80.0));
+    let _ = app.update(Message::BlockGripperPress(pid, 0, grip_x, grip_y));
     let _ = app.update(Message::BlockDragRelease);
     click_id_through_view(app, flag_row_id).expect("open Block Menu flag submenu");
     click_id_through_view(app, toggle_id).expect("click Block Menu flag toggle");
@@ -2000,7 +2053,7 @@ fn run_flag_block_margin_comment_interaction(app: &mut FolioApp, step: usize, ch
     }
 
     // Re-open Block Menu, open the flag submenu, and click Comment to open the chain editor card.
-    let _ = app.update(Message::BlockGripperPress(pid, 0, 64.0, 80.0));
+    let _ = app.update(Message::BlockGripperPress(pid, 0, grip_x, grip_y));
     let _ = app.update(Message::BlockDragRelease);
     click_id_through_view(app, flag_row_id).expect("open Block Menu flag submenu");
     click_id_through_view(app, note_id).expect("click Block Menu note chain action");
@@ -2070,7 +2123,11 @@ fn run_flag_block_margin_comment_interaction(app: &mut FolioApp, step: usize, ch
     if wide_gutter {
         assert!(sim.find(iced_test::selector::id("margin-comment-card-0-0")).is_ok());
     } else {
-        assert!(sim.find(iced_test::selector::id("margin-comment-pill-0")).is_ok());
+        assert!(
+            sim.find(iced_test::selector::id("margin-comment-pill-0")).is_ok()
+                || sim.find(iced_test::selector::id("margin-comment-card-0-0")).is_ok(),
+            "step {step}: narrow gutter must show either collapsed pill or hovered fanned card for block 0"
+        );
     }
 }
 
@@ -2597,9 +2654,6 @@ fn run_script_block_picker_interaction(
 ) {
     dismiss_overlays_via_ui(app);
     let (pid, cb) = ensure_wide_focused_canvas_for_popup(app);
-    if cb.height < 360.0 {
-        return;
-    }
     let script_items = [
         ("Scene Heading", BlockType::SceneHeading),
         ("Action", BlockType::Action),
@@ -2616,8 +2670,7 @@ fn run_script_block_picker_interaction(
         .len()
         .saturating_sub(1);
     let id_before = app.inspect_ui_state().active_doc_block_ids[target_block_idx];
-    let anchor_x = 24.0;
-    let anchor_y = 12.0;
+    let (anchor_x, anchor_y) = pane_safe_local_point(cb, 0.15, 0.25, 16.0, 8.0);
 
     if use_modify_menu {
         let _ = app.update(Message::BlockGripperPress(
@@ -2854,7 +2907,7 @@ fn edge_bar_block0_geometry(
 fn run_insert_block_via_edge_bar(app: &mut FolioApp, step: usize, top_edge: bool) {
     dismiss_overlays_via_ui(app);
     let (_pid, cb) = ensure_wide_focused_canvas_for_popup(app);
-    if cb.width < 360.0 || cb.height < 420.0 {
+    if cb.width < 280.0 || cb.height < 80.0 {
         return;
     }
     let before = app.inspect_ui_state();
@@ -3022,9 +3075,6 @@ fn run_convert_block_to_metadata_popup(
 
     dismiss_overlays_via_ui(app);
     let (pid, cb) = ensure_wide_focused_canvas_for_popup(app);
-    if cb.width < 320.0 || cb.height < 480.0 {
-        return;
-    }
     let before = app.inspect_ui_state();
     let Some(target_idx) = before
         .active_doc_blocks
@@ -3035,8 +3085,7 @@ fn run_convert_block_to_metadata_popup(
     };
     let had_meta = app.active_doc_metadata_snapshot().is_some();
 
-    let anchor_x = 64.0_f32.min(cb.width * 0.25);
-    let anchor_y = 40.0_f32.min(cb.height * 0.15);
+    let (anchor_x, anchor_y) = pane_safe_local_point(cb, 0.2, 0.25, 16.0, 8.0);
     let _ = app.update(Message::BlockGripperPress(pid, target_idx, anchor_x, anchor_y));
     let _ = app.update(Message::BlockDragRelease);
     if had_meta {
@@ -3345,6 +3394,68 @@ fn layer2_metadata_card_split_ids_and_post_menu_hover_insert_bar_stay_consistent
         ViewInteraction::EditActiveDocAndVerifyView(0),
     ];
     replay_layer2_interactions(&interactions);
+}
+
+#[test]
+fn layer2_popovers_stay_clickable_in_deeply_stacked_vertical_and_narrow_splits() {
+    // 1. Three stacked vertical splits shrink the focused leaf canvas below 130 px; floating
+    // pane popovers (BlockMenu, flag submenu, CommentEditor, InsertPicker, ScriptBlockPicker,
+    // ContextMenu) must render at window level and remain fully clickable without clipping.
+    let vertical = vec![
+        ViewInteraction::DragSecondTabOntoDropZone {
+            target_pane_slot: 0,
+            zone: SimDropZone::Bottom,
+        },
+        ViewInteraction::DragSecondTabOntoDropZone {
+            target_pane_slot: 1,
+            zone: SimDropZone::Bottom,
+        },
+        ViewInteraction::DragSecondTabOntoDropZone {
+            target_pane_slot: 2,
+            zone: SimDropZone::Bottom,
+        },
+        ViewInteraction::FlagBlockAndEditMarginComment(1),
+        ViewInteraction::HoverAndActivateUnfocusedLink(2),
+        ViewInteraction::OpenScriptBlockPicker {
+            use_modify_menu: false,
+            pick_slot: 0,
+        },
+        ViewInteraction::ConvertBlockToMetadataPopup {
+            confirm: true,
+            use_keyboard: false,
+        },
+    ];
+    replay_layer2_interactions(&vertical);
+
+    // 2. Narrow horizontal splits with sidebar open must not clip BlockMenu flag submenus.
+    let narrow_horizontal = vec![
+        ViewInteraction::DragSecondTabOntoDropZone {
+            target_pane_slot: 0,
+            zone: SimDropZone::Left,
+        },
+        ViewInteraction::SwitchLeftDocumentTabs(LeftDrawer::Outline),
+        ViewInteraction::DragSecondTabOntoDropZone {
+            target_pane_slot: 0,
+            zone: SimDropZone::Right,
+        },
+        ViewInteraction::FlagBlockAndEditMarginComment(0),
+    ];
+    replay_layer2_interactions(&narrow_horizontal);
+
+    // 3. Narrow split with DocumentMetadata card and unfocused link click.
+    let narrow_meta_link = vec![
+        ViewInteraction::VerifyAdaptiveMetadataCard,
+        ViewInteraction::DragSecondTabOntoDropZone {
+            target_pane_slot: 0,
+            zone: SimDropZone::Left,
+        },
+        ViewInteraction::DragSecondTabOntoDropZone {
+            target_pane_slot: 1,
+            zone: SimDropZone::Right,
+        },
+        ViewInteraction::HoverAndActivateUnfocusedLink(0),
+    ];
+    replay_layer2_interactions(&narrow_meta_link);
 }
 
 #[test]

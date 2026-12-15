@@ -196,13 +196,13 @@ impl FolioApp {
         }
 
         let margin_comments_layer = self.view_pane_margin_comments(pane_id, active_tab_model);
-        let popups_stack = self.view_pane_popups(pane_id, active_entry, active_tab_model);
+        let clipped_overlays = self.view_pane_clipped_overlays(pane_id, active_tab_model);
         let layers = stack![
             media_stack.width(Length::Fill).height(Length::Fill),
             metadata_layer,
             margin_comments_layer,
             hover_stack.width(Length::Fill).height(Length::Fill),
-            popups_stack,
+            clipped_overlays,
         ];
 
         let clipped_layers = container(layers)
@@ -548,69 +548,13 @@ impl FolioApp {
         pin(insert_bar).x(br.x).y(bar_y).into()
     }
 
-    fn view_pane_popups<'a>(
+    /// Pane-local overlays that belong inside the clipped leaf canvas (`FocusFilter` banner and
+    /// tab-drag split drop zones).
+    fn view_pane_clipped_overlays<'a>(
         &'a self,
         pane_id: PaneId,
-        active_entry: Option<&'a TabEntry>,
         active_tab: Option<&'a LiveTabModel>,
     ) -> Element<'a, Message> {
-        let (vp_w, vp_h) = active_tab.map_or((1200.0, 800.0), |t| {
-            (t.last_viewport_width, t.last_viewport_height)
-        });
-
-        let citation_slot = if !self.drag.is_active()
-            && !self.overlay.blocks_hover_chrome()
-            && let Some((cp, ref cit)) = self.hover.citation
-            && cp == pane_id
-            && let Some(entry) = active_entry
-        {
-            let (cx, cy, card_w, _card_h) = citation_popup_rect(cit, vp_w, vp_h);
-            let card = self.view_citation_hover_card(entry.doc_id, cit, card_w);
-            pin(card).x(cx).y(cy).into()
-        } else {
-            empty_stack_slot()
-        };
-
-        let autocomplete_slot = if let Some(ac) = self.overlay.as_autocomplete()
-            && ac.pane_id == pane_id
-        {
-            let popup = self.view_citation_autocomplete(ac);
-            let px = ac.caret_rect.x.clamp(16.0, (vp_w - 476.0).max(16.0));
-            let py = (ac.caret_rect.y + ac.caret_rect.height + 6.0)
-                .clamp(16.0, (vp_h - 340.0).max(16.0));
-            pin(opaque(popup)).x(px).y(py).into()
-        } else {
-            empty_stack_slot()
-        };
-
-        let insert_picker_slot = if let Some(picker) = self.overlay.as_insert_picker()
-            && picker.pane_id == pane_id
-        {
-            let px = picker.x.clamp(16.0, (vp_w - 332.0).max(16.0));
-            let py = picker.y.clamp(16.0, (vp_h - 380.0).max(16.0));
-            stack![
-                dismiss_backdrop(),
-                pin(opaque(self.view_insert_picker(picker))).x(px).y(py),
-            ]
-            .into()
-        } else {
-            empty_stack_slot()
-        };
-
-        let block_menu_slot = self.view_block_menu_slot(pane_id, active_tab, vp_w, vp_h);
-
-        let block_export_slot = if let Some(menu) = self.overlay.as_block_export_menu()
-            && menu.pane_id == pane_id
-        {
-            stack![
-                dismiss_backdrop(),
-                self.view_block_export_dropdown(menu, vp_w, vp_h),
-            ]
-            .into()
-        } else {
-            empty_stack_slot()
-        };
-
         let can_drop_onto_pane = self.drag.as_tab().is_some_and(|drag| {
             drag.from_pane != pane_id
                 || self
@@ -635,9 +579,84 @@ impl FolioApp {
             empty_stack_slot()
         };
 
-        let comment_editor_slot = if let Some(ed) = self.overlay.as_comment_editor()
-            && ed.pane_id == pane_id
+        let focus_filter_slot = self
+            .view_pane_focus_filter_bar(pane_id, active_tab)
+            .unwrap_or_else(empty_stack_slot);
+
+        stack![focus_filter_slot, drop_zone_slot]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    /// Window-level layer hosting floating pane-anchored popovers (`CitationHover`,
+    /// `Autocomplete`, `InsertPicker`, `BlockMenu`, `BlockExport`, `CommentEditor`) in fixed
+    /// positional slots translated to window coordinates and clamped by `UnclampedPin::clamped`,
+    /// so short or narrow split panes never clip popover rendering or click hit-testing.
+    pub(super) fn view_window_pane_popups(&self) -> Element<'_, Message> {
+        let pane_context = |pane_id: PaneId| -> (Option<&TabEntry>, Option<&LiveTabModel>, f32, f32, f32, f32) {
+            let entry = self.workspace.active_tab_of(pane_id);
+            let tab = entry.and_then(|e| self.tab_models.get(&e.tab_id));
+            let (origin_x, origin_y, _, _) = self.pane_canvas_window_origin(pane_id);
+            let (vp_w, vp_h) = tab.map_or((1200.0, 800.0), |t| {
+                (t.last_viewport_width.max(200.0), t.last_viewport_height.max(120.0))
+            });
+            (entry, tab, origin_x, origin_y, vp_w, vp_h)
+        };
+
+        let citation_slot = if !self.drag.is_active()
+            && !self.overlay.blocks_hover_chrome()
+            && let Some((cp, ref cit)) = self.hover.citation
+            && let (Some(entry), _, origin_x, origin_y, vp_w, vp_h) = pane_context(cp)
         {
+            let (cx, cy, card_w, _card_h) = citation_popup_rect(cit, vp_w, vp_h);
+            let card = self.view_citation_hover_card(entry.doc_id, cit, card_w);
+            UnclampedPin::clamped(card, origin_x + cx, origin_y + cy, 8.0).into()
+        } else {
+            empty_stack_slot()
+        };
+
+        let autocomplete_slot = if let Some(ac) = self.overlay.as_autocomplete() {
+            let (_, _, origin_x, origin_y, _, _) = pane_context(ac.pane_id);
+            let popup = self.view_citation_autocomplete(ac);
+            let win_x = origin_x + ac.caret_rect.x;
+            let win_y = origin_y + ac.caret_rect.y + ac.caret_rect.height + 6.0;
+            UnclampedPin::clamped(opaque(popup), win_x, win_y, 8.0).into()
+        } else {
+            empty_stack_slot()
+        };
+
+        let insert_picker_slot = if let Some(picker) = self.overlay.as_insert_picker() {
+            let (_, _, origin_x, origin_y, _, _) = pane_context(picker.pane_id);
+            stack![
+                dismiss_backdrop(),
+                UnclampedPin::clamped(
+                    opaque(self.view_insert_picker(picker)),
+                    origin_x + picker.x,
+                    origin_y + picker.y,
+                    8.0,
+                ),
+            ]
+            .into()
+        } else {
+            empty_stack_slot()
+        };
+
+        let block_menu_slot = self.view_window_block_menu_slot();
+
+        let block_export_slot = if let Some(menu) = self.overlay.as_block_export_menu() {
+            let (_, _, origin_x, origin_y, _, _) = pane_context(menu.pane_id);
+            stack![
+                dismiss_backdrop(),
+                self.view_block_export_dropdown(menu, origin_x, origin_y),
+            ]
+            .into()
+        } else {
+            empty_stack_slot()
+        };
+
+        let comment_editor_slot = if let Some(ed) = self.overlay.as_comment_editor() {
+            let (_, active_tab, origin_x, origin_y, vp_w, vp_h) = pane_context(ed.pane_id);
             let anchor_xy = comment_editor_anchor_xy(
                 active_tab,
                 ed.block_id,
@@ -653,7 +672,12 @@ impl FolioApp {
                     ed,
                     &chain_entries,
                     anchor_xy,
-                    iced::Size::new(vp_w, vp_h),
+                    iced::Rectangle {
+                        x: origin_x,
+                        y: origin_y,
+                        width: vp_w,
+                        height: vp_h,
+                    },
                 ),
             ]
             .into()
@@ -661,49 +685,47 @@ impl FolioApp {
             empty_stack_slot()
         };
 
-        let focus_filter_slot = self
-            .view_pane_focus_filter_bar(pane_id, active_tab)
-            .unwrap_or_else(empty_stack_slot);
-
         stack![
-            focus_filter_slot,
             citation_slot,
             autocomplete_slot,
             insert_picker_slot,
             block_menu_slot,
             block_export_slot,
             comment_editor_slot,
-            drop_zone_slot,
         ]
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
     }
 
-    fn view_block_menu_slot<'a>(
-        &'a self,
-        pane_id: PaneId,
-        active_tab: Option<&'a LiveTabModel>,
-        vp_w: f32,
-        vp_h: f32,
-    ) -> Element<'a, Message> {
+    fn view_window_block_menu_slot(&self) -> Element<'_, Message> {
         let Some(menu) = self.overlay.as_block_menu() else {
             return empty_stack_slot();
         };
-        if menu.pane_id != pane_id {
-            return empty_stack_slot();
-        }
-        let sel = block_menu_selection_summary(active_tab, menu.block_idx);
-        let menu_w = (vp_w - 16.0).clamp(180.0, 316.0);
-        let min_menu_x = if vp_w >= 376.0 { 44.0 } else { 8.0 };
-        let px = menu.x.clamp(min_menu_x, (vp_w - menu_w - 8.0).max(min_menu_x));
-        let py = menu.y.clamp(16.0, (vp_h - 480.0).max(16.0));
-        let sub_span = super::overlays::BLOCK_MENU_SUBMENU_W + super::overlays::BLOCK_MENU_SUBMENU_GAP;
-        let submenu_on_left = px + menu_w + sub_span + 8.0 > vp_w;
-        let pin_x = if menu.open_submenu.is_some() && submenu_on_left {
-            (px - sub_span).max(8.0)
+        let active_tab = self
+            .workspace
+            .active_tab_of(menu.pane_id)
+            .and_then(|e| self.tab_models.get(&e.tab_id));
+        let (origin_x, origin_y, _, _) = self.pane_canvas_window_origin(menu.pane_id);
+        let vp_w = active_tab.map_or(1200.0, |t| t.last_viewport_width.max(200.0));
+        let right_w = if self.settings.panels.right_panel_open {
+            super::inspector_view::RIGHT_SIDEBAR_WIDTH
         } else {
-            px
+            0.0
+        };
+        let est_window_w = (origin_x + vp_w + right_w).max(960.0);
+
+        let sel = block_menu_selection_summary(active_tab, menu.block_idx);
+        let menu_w = 316.0;
+        let win_x = (origin_x + menu.x).max(8.0);
+        let win_y = (origin_y + menu.y).max(16.0);
+        let sub_span =
+            super::overlays::BLOCK_MENU_SUBMENU_W + super::overlays::BLOCK_MENU_SUBMENU_GAP;
+        let submenu_on_left = win_x + menu_w + sub_span + 8.0 > est_window_w;
+        let pin_x = if menu.open_submenu.is_some() && submenu_on_left {
+            (win_x - sub_span).max(8.0)
+        } else {
+            win_x
         };
         UnclampedPin::clamped(
             self.view_block_menu(
@@ -720,7 +742,7 @@ impl FolioApp {
                 },
             ),
             pin_x,
-            py,
+            win_y,
             8.0,
         )
         .into()

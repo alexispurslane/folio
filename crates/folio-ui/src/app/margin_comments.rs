@@ -1281,16 +1281,17 @@ impl FolioApp {
         stack.width(Length::Fill).height(Length::Fill).into()
     }
 
-    /// Renders the elevated expanded chain card and growing multi-line composer beside its block.
+    /// Renders the elevated expanded chain card and growing multi-line composer in window space,
+    /// anchored beside its block in `pane_bounds` and clamped cleanly to the full window viewport.
     pub(super) fn view_margin_comment_editor<'a>(
         &'a self,
         ed: &'a CommentEditorState,
         chain_entries: &[(usize, BlockComment)],
         anchor_xy: (f32, f32),
-        vp_size: Size,
+        pane_bounds: iced::Rectangle,
     ) -> Element<'a, Message> {
         let p = self.settings.theme.palette();
-        let (vp_w, vp_h) = (vp_size.width, vp_size.height);
+        let vp_w = pane_bounds.width;
         let badge = (!chain_entries.is_empty()).then(|| {
             if chain_entries.len() == 1 {
                 "1 note".to_owned()
@@ -1358,8 +1359,8 @@ impl FolioApp {
             card_w >= 190.0,
             p,
         ));
-        let est_h = (170.0 + (chain_entries.len().min(3) as f32) * 58.0).min(420.0);
-        let py = anchor_xy.1.clamp(8.0, (vp_h - est_h).max(8.0));
+        let win_px = pane_bounds.x + px;
+        let win_py = pane_bounds.y + anchor_xy.1;
 
         let card = container(card_col)
             .id(Id::new(MARGIN_COMMENT_EDITOR_ID))
@@ -1367,6 +1368,6 @@ impl FolioApp {
             .padding([10, 10])
             .style(move |_| elevated_comment_card_style(p));
 
-        UnclampedPin::clamped(opaque(card), px, py, 8.0).into()
+        UnclampedPin::clamped(opaque(card), win_px, win_py, 8.0).into()
     }
 }

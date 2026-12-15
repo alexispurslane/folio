@@ -41,6 +41,7 @@ impl FolioApp {
             } else {
                 empty_slot()
             },
+            self.view_window_pane_popups(),
             if let Some(cm) = self.overlay.as_context_menu() {
                 self.view_context_menu_overlay(cm)
             } else {
