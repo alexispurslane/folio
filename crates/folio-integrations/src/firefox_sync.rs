@@ -666,6 +666,16 @@ pub fn build_hawk_header(
     ts_secs: u64,
     nonce: &str,
 ) -> Result<String, IntegrationError> {
+    if creds.id.is_empty()
+        || creds
+            .id
+            .bytes()
+            .any(|b| b == b'"' || b == b'\\' || b < 0x20 || b == 0x7F)
+    {
+        return Err(IntegrationError::Auth(
+            "Sync HAWK credential id contains invalid characters".into(),
+        ));
+    }
     let host = url
         .host_str()
         .ok_or_else(|| IntegrationError::Http("Sync URL missing host".into()))?;
@@ -1003,13 +1013,22 @@ async fn fetch_collection_key_bundles(
     let k_sync = KeyBundle::from_scoped_key_b64(k_b64)?;
     let crypto_keys_url = Url::parse(&format!("{api_base}/storage/crypto/keys"))
         .map_err(|e| IntegrationError::Http(format!("invalid crypto/keys URL: {e}")))?;
-    let (keys_body, _) = hawk_get(
+    let (keys_body, _) = match hawk_get(
         client,
         &crypto_keys_url,
         hawk_creds,
+        None,
         MAX_METADATA_AND_TOKEN_BYTES,
     )
-    .await?;
+    .await?
+    {
+        HawkGetOutcome::Ok(body, headers) => (body, headers),
+        HawkGetOutcome::NotFound => {
+            return Err(IntegrationError::Auth(
+                "Firefox Sync account has no initialized crypto/keys record yet; open Firefox Sync on a signed-in browser first".into(),
+            ));
+        }
+    };
 
     #[derive(Deserialize)]
     struct RawBso {
@@ -1062,24 +1081,33 @@ struct CollectionBso {
     payload: String,
 }
 
-async fn hawk_get(
+enum HawkGetOutcome {
+    Ok(String, reqwest::header::HeaderMap),
+    NotFound,
+}
+
+async fn send_hawk_get_once(
     client: &reqwest::Client,
     url: &Url,
     creds: HawkCredentials<'_>,
-    max_bytes: usize,
-) -> Result<(String, reqwest::header::HeaderMap), IntegrationError> {
+    if_unmodified_since: Option<&str>,
+    ts: u64,
+) -> Result<(reqwest::StatusCode, reqwest::header::HeaderMap, reqwest::Response), IntegrationError> {
     let rng = SystemRandom::new();
     let mut nonce_bytes = [0u8; 6];
     rng.fill(&mut nonce_bytes)
         .map_err(|_| IntegrationError::Crypto("CSPRNG failure for HAWK nonce".into()))?;
     let nonce = hex::encode(nonce_bytes);
-    let ts = Utc::now().timestamp().max(0) as u64;
     let auth = build_hawk_header("GET", url, creds, ts, &nonce)?;
 
-    let resp = client
+    let mut req = client
         .get(url.as_str())
         .header("Authorization", auth)
-        .header("Accept", "application/json")
+        .header("Accept", "application/json");
+    if let Some(unmod) = if_unmodified_since {
+        req = req.header("X-If-Unmodified-Since", unmod);
+    }
+    let resp = req
         .send()
         .await
         .map_err(|e| IntegrationError::Http(format!("Sync storage GET failed: {e}")))?;
@@ -1091,10 +1119,37 @@ async fn hawk_get(
         )));
     }
     let headers = resp.headers().clone();
-    let body = read_bounded_text(resp, max_bytes, "Sync storage response").await?;
+    Ok((status, headers, resp))
+}
 
+async fn hawk_get(
+    client: &reqwest::Client,
+    url: &Url,
+    creds: HawkCredentials<'_>,
+    if_unmodified_since: Option<&str>,
+    max_bytes: usize,
+) -> Result<HawkGetOutcome, IntegrationError> {
+    let local_ts = Utc::now().timestamp().max(0) as u64;
+    let (mut status, mut headers, mut resp) =
+        send_hawk_get_once(client, url, creds, if_unmodified_since, local_ts).await?;
+
+    // Single clock-skew retry if server returned 401 with an x-weave-timestamp differing by >30s.
+    if status == reqwest::StatusCode::UNAUTHORIZED
+        && let Some(server_ts) = headers
+            .get("x-weave-timestamp")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|&t| t.is_finite() && t > 0.0)
+            .map(|t| t.round() as u64)
+        && server_ts.abs_diff(local_ts) > 30
+    {
+        (status, headers, resp) =
+            send_hawk_get_once(client, url, creds, if_unmodified_since, server_ts).await?;
+    }
+
+    let body = read_bounded_text(resp, max_bytes, "Sync storage response").await?;
     if status == reqwest::StatusCode::NOT_FOUND {
-        return Ok(("[]".to_owned(), headers));
+        return Ok(HawkGetOutcome::NotFound);
     }
     if !status.is_success() {
         return Err(IntegrationError::Http(format_http_error(
@@ -1103,7 +1158,7 @@ async fn hawk_get(
             body.as_bytes(),
         )));
     }
-    Ok((body, headers))
+    Ok(HawkGetOutcome::Ok(body, headers))
 }
 
 async fn fetch_collection_bsos(
@@ -1113,11 +1168,15 @@ async fn fetch_collection_bsos(
     newer: Option<f64>,
     creds: HawkCredentials<'_>,
 ) -> Result<(Vec<CollectionBso>, Option<f64>), IntegrationError> {
+    const MAX_PAGES: usize = 50;
     let mut all = Vec::new();
     let mut next_offset: Option<String> = None;
+    let mut seen_offsets = std::collections::HashSet::new();
     let mut latest_ts: Option<f64> = newer;
+    let mut page1_ts_header: Option<String> = None;
+    let mut completed_naturally = false;
 
-    for _ in 0..50 {
+    for _ in 0..MAX_PAGES {
         let mut url = Url::parse(&format!("{api_base}/storage/{collection}"))
             .map_err(|e| IntegrationError::Http(format!("invalid collection URL: {e}")))?;
         {
@@ -1132,14 +1191,29 @@ async fn fetch_collection_bsos(
             }
         }
 
-        let (body, headers) =
-            hawk_get(client, &url, creds, MAX_SYNC_STORAGE_PAGE_BYTES).await?;
-        if let Some(ts_val) = headers
-            .get("x-weave-timestamp")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<f64>().ok())
+        let (body, headers) = match hawk_get(
+            client,
+            &url,
+            creds,
+            page1_ts_header.as_deref(),
+            MAX_SYNC_STORAGE_PAGE_BYTES,
+        )
+        .await?
         {
-            latest_ts = Some(latest_ts.map_or(ts_val, |prev| prev.max(ts_val)));
+            HawkGetOutcome::Ok(body, headers) => (body, headers),
+            HawkGetOutcome::NotFound => {
+                completed_naturally = true;
+                break;
+            }
+        };
+        if let Some(raw_ts) = headers.get("x-weave-timestamp").and_then(|v| v.to_str().ok()) {
+            let trimmed_ts = raw_ts.trim();
+            if page1_ts_header.is_none() && !trimmed_ts.is_empty() {
+                page1_ts_header = Some(trimmed_ts.to_owned());
+            }
+            if let Ok(ts_val) = trimmed_ts.parse::<f64>() {
+                latest_ts = Some(latest_ts.map_or(ts_val, |prev| prev.max(ts_val)));
+            }
         }
 
         let page: Vec<CollectionBso> = serde_json::from_str(&body).map_err(|e| {
@@ -1153,12 +1227,22 @@ async fn fetch_collection_bsos(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        if next_offset.is_none() {
-            break;
+        match next_offset {
+            None => {
+                completed_naturally = true;
+                break;
+            }
+            Some(ref off) if !seen_offsets.insert(off.clone()) => {
+                // Server repeated an offset token; abort pagination without advancing cursor.
+                break;
+            }
+            Some(_) => {}
         }
     }
 
-    Ok((all, latest_ts))
+    // Only advance `last_*_modified` when pagination drained all pages naturally.
+    let next_cursor = if completed_naturally { latest_ts } else { newer };
+    Ok((all, next_cursor))
 }
 
 fn decrypt_history_collection(bsos: &[CollectionBso], bundle: &KeyBundle) -> Vec<RawHistoryEntry> {

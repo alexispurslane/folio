@@ -130,16 +130,9 @@ pub fn format_document_citations(
         let mut items = Vec::with_capacity(occ.items.len());
         for (tok_idx, tok) in occ.items.iter().enumerate() {
             if let Some(entry) = haya_entries.get(&tok.key) {
-                let locator = locator_strings[occ_idx][tok_idx].as_deref().map(|raw| {
-                    let clean = raw
-                        .trim_start_matches("pp.")
-                        .trim_start_matches("p.")
-                        .trim();
-                    SpecificLocator(
-                        citationberg::taxonomy::Locator::Page,
-                        hayagriva::LocatorPayload::Str(clean),
-                    )
-                });
+                let locator = locator_strings[occ_idx][tok_idx]
+                    .as_deref()
+                    .map(parse_specific_locator);
                 items.push(CitationItem::new(entry, locator, None, false, None));
             }
         }
@@ -270,9 +263,7 @@ pub fn bookmark_to_hayagriva_entry(cite: &BookmarkCitation) -> Entry {
 
     let accessed = parse_flexible_date(&cite.accessed_at);
     let pub_date = cite.date.as_deref().and_then(parse_flexible_date);
-    // When a web/bookmark source has no known publication date, fall back to its accessed date
-    // so author-date inline styles (like Chicago Author-Date) carry the year instead of dropping it.
-    if let Some(d) = pub_date.or(accessed) {
+    if let Some(d) = pub_date {
         entry.set_date(d);
     }
 
@@ -372,6 +363,82 @@ pub fn bookmark_to_hayagriva_entry(cite: &BookmarkCitation) -> Entry {
     entry
 }
 
+fn parse_specific_locator(raw: &str) -> SpecificLocator<'_> {
+    use citationberg::taxonomy::Locator;
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let prefixes: &[(&str, Locator)] = &[
+        ("chapters ", Locator::Chapter),
+        ("chapter ", Locator::Chapter),
+        ("chap. ", Locator::Chapter),
+        ("chap.", Locator::Chapter),
+        ("ch. ", Locator::Chapter),
+        ("ch.", Locator::Chapter),
+        ("sections ", Locator::Section),
+        ("section ", Locator::Section),
+        ("sec. ", Locator::Section),
+        ("sec.", Locator::Section),
+        ("§ ", Locator::Section),
+        ("§", Locator::Section),
+        ("paragraphs ", Locator::Paragraph),
+        ("paragraph ", Locator::Paragraph),
+        ("para. ", Locator::Paragraph),
+        ("para.", Locator::Paragraph),
+        ("par. ", Locator::Paragraph),
+        ("par.", Locator::Paragraph),
+        ("¶ ", Locator::Paragraph),
+        ("¶", Locator::Paragraph),
+        ("figures ", Locator::Figure),
+        ("figure ", Locator::Figure),
+        ("fig. ", Locator::Figure),
+        ("fig.", Locator::Figure),
+        ("parts ", Locator::Part),
+        ("part ", Locator::Part),
+        ("pt. ", Locator::Part),
+        ("pt.", Locator::Part),
+        ("volumes ", Locator::Volume),
+        ("volume ", Locator::Volume),
+        ("vol. ", Locator::Volume),
+        ("vol.", Locator::Volume),
+        ("notes ", Locator::Note),
+        ("note ", Locator::Note),
+        ("n. ", Locator::Note),
+        ("n.", Locator::Note),
+        ("lines ", Locator::Line),
+        ("line ", Locator::Line),
+        ("ll. ", Locator::Line),
+        ("l. ", Locator::Line),
+        ("pp. ", Locator::Page),
+        ("pp.", Locator::Page),
+        ("p. ", Locator::Page),
+        ("p.", Locator::Page),
+    ];
+    for &(prefix, kind) in prefixes {
+        if lower.starts_with(prefix) {
+            let rest = trimmed[prefix.len()..].trim();
+            if !rest.is_empty() {
+                return SpecificLocator(kind, hayagriva::LocatorPayload::Str(rest));
+            }
+        }
+    }
+    SpecificLocator(Locator::Page, hayagriva::LocatorPayload::Str(trimmed))
+}
+
+fn is_name_particle(word: &str) -> bool {
+    const PARTICLES: &[&str] = &[
+        "van", "von", "de", "del", "della", "da", "di", "du", "la", "le", "den", "der", "ter",
+        "ten", "dos", "das", "al", "bin", "ibn", "st.", "st", "mac", "mc", "el",
+    ];
+    PARTICLES.contains(&word.to_ascii_lowercase().as_str())
+}
+
+fn is_name_suffix(word: &str) -> bool {
+    matches!(
+        word,
+        "Jr." | "Jr" | "Sr." | "Sr" | "II" | "III" | "IV" | "V"
+    )
+}
+
 fn parse_author_person(raw: &str) -> Option<Person> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -381,28 +448,38 @@ fn parse_author_person(raw: &str) -> Option<Person> {
         return Person::from_str(trimmed).ok();
     }
     let words: Vec<&str> = trimmed.split_whitespace().collect();
-    if (2..=4).contains(&words.len()) && !looks_like_organization(&words) {
-        let (family_idx, suffix) = if words.len() >= 3
-            && matches!(
-                words.last().copied().unwrap_or(""),
-                "Jr." | "Jr" | "Sr." | "Sr" | "II" | "III" | "IV"
-            ) {
-            (words.len() - 2, Some(*words.last().unwrap()))
-        } else {
-            (words.len() - 1, None)
-        };
-        let family = words[family_idx];
-        let given = words[..family_idx].join(" ");
-        let formatted = if let Some(suf) = suffix {
-            format!("{family}, {given}, {suf}")
-        } else {
-            format!("{family}, {given}")
-        };
-        if let Ok(p) = Person::from_str(&formatted) {
-            return Some(p);
-        }
+    if words.len() == 1 || words.len() > 5 || looks_like_organization(&words) {
+        return Some(Person {
+            name: trimmed.to_owned(),
+            given_name: None,
+            prefix: None,
+            suffix: None,
+            comma_suffix: false,
+            alias: None,
+        });
     }
-    Person::from_str(trimmed).ok()
+
+    let (end_idx, suffix) = if words.len() >= 3 && is_name_suffix(words[words.len() - 1]) {
+        (words.len() - 1, Some(words[words.len() - 1].to_owned()))
+    } else {
+        (words.len(), None)
+    };
+    let family = words[end_idx - 1].to_owned();
+    let mut prefix_start = end_idx - 1;
+    while prefix_start > 1 && is_name_particle(words[prefix_start - 1]) {
+        prefix_start -= 1;
+    }
+    let prefix = (prefix_start < end_idx - 1).then(|| words[prefix_start..end_idx - 1].join(" "));
+    let given_name = (prefix_start > 0).then(|| words[..prefix_start].join(" "));
+
+    Some(Person {
+        name: family,
+        given_name,
+        prefix,
+        suffix,
+        comma_suffix: false,
+        alias: None,
+    })
 }
 
 fn looks_like_organization(words: &[&str]) -> bool {
@@ -432,11 +509,31 @@ fn looks_like_organization(words: &[&str]) -> bool {
         "center",
         "centre",
         "journal",
+        "times",
+        "post",
+        "news",
+        "guardian",
+        "reuters",
+        "bbc",
+        "nyt",
+        "research",
+        "google",
+        "deepmind",
+        "openai",
+        "anthropic",
+        "microsoft",
+        "apple",
+        "meta",
+        "amazon",
+        "github",
         "acm",
         "ieee",
         "w3c",
         "wikipedia",
         "mozilla",
+        "associated",
+        "national",
+        "united",
     ];
     words
         .iter()
@@ -485,7 +582,7 @@ fn elem_children_to_plain(children: &ElemChildren) -> String {
     for child in &children.0 {
         append_child(child, &mut out, false);
     }
-    out.trim().replace(",.", ".")
+    out.trim().to_owned()
 }
 
 fn elem_children_to_markdown(children: &ElemChildren) -> String {
@@ -493,7 +590,33 @@ fn elem_children_to_markdown(children: &ElemChildren) -> String {
     for child in &children.0 {
         append_child(child, &mut out, true);
     }
-    out.trim().replace(",.", ".")
+    out.trim().to_owned()
+}
+
+fn escape_md_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(ch, '*' | '_' | '[' | ']' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn encode_md_link_url(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '(' => out.push_str("%28"),
+            ')' => out.push_str("%29"),
+            ' ' => out.push_str("%20"),
+            '<' => out.push_str("%3C"),
+            '>' => out.push_str("%3E"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn append_child(child: &ElemChild, out: &mut String, markdown: bool) {
@@ -503,29 +626,56 @@ fn append_child(child: &ElemChild, out: &mut String, markdown: bool) {
                 markdown && formatted.formatting.font_style == citationberg::FontStyle::Italic;
             let bold =
                 markdown && formatted.formatting.font_weight == citationberg::FontWeight::Bold;
-            if bold {
-                out.push_str("**");
+            if !italic && !bold {
+                if markdown {
+                    out.push_str(&escape_md_text(&formatted.text));
+                } else {
+                    out.push_str(&formatted.text);
+                }
+                return;
             }
-            if italic {
-                out.push('*');
+            let raw = formatted.text.as_str();
+            let trimmed_start = raw.trim_start();
+            let lead_len = raw.len() - trimmed_start.len();
+            let core = trimmed_start.trim_end();
+            let trail_start = lead_len + core.len();
+            out.push_str(&raw[..lead_len]);
+            if !core.is_empty() {
+                if bold {
+                    out.push_str("**");
+                }
+                if italic {
+                    out.push('*');
+                }
+                out.push_str(&escape_md_text(core));
+                if italic {
+                    out.push('*');
+                }
+                if bold {
+                    out.push_str("**");
+                }
             }
-            out.push_str(&formatted.text);
-            if italic {
-                out.push('*');
-            }
-            if bold {
-                out.push_str("**");
-            }
+            out.push_str(&raw[trail_start..]);
         }
         ElemChild::Elem(Elem { children, .. }) => {
             for c in &children.0 {
                 append_child(c, out, markdown);
             }
         }
-        ElemChild::Markup(m) => out.push_str(m),
+        ElemChild::Markup(m) => {
+            if markdown {
+                out.push_str(&escape_md_text(m));
+            } else {
+                out.push_str(m);
+            }
+        }
         ElemChild::Link { text, url } => {
             if markdown {
-                out.push_str(&format!("[{}]({})", text.text, url));
+                out.push_str(&format!(
+                    "[{}]({})",
+                    escape_md_text(&text.text),
+                    encode_md_link_url(url)
+                ));
             } else {
                 out.push_str(&text.text);
             }

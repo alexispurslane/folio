@@ -298,6 +298,7 @@ pub struct LoopbackCallbackListener {
     port: u16,
     redirect_uri: String,
     callback_path: String,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl LoopbackCallbackListener {
@@ -319,7 +320,18 @@ impl LoopbackCallbackListener {
             port,
             redirect_uri,
             callback_path: normalized_path,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
+    }
+
+    /// Attaches a shared cancellation flag so callers can abort `wait_for_callback` immediately.
+    #[must_use]
+    pub fn with_cancel_flag(
+        mut self,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.cancel = cancel;
+        self
     }
 
     /// Returns the full bound redirect URI (`http://127.0.0.1:<port><callback_path>`).
@@ -329,7 +341,7 @@ impl LoopbackCallbackListener {
     }
 
     /// Blocks (inside `spawn_blocking` or caller thread) until one callback matching
-    /// `expected_state` (in constant time) arrives or `timeout` elapses.
+    /// `expected_state` (in constant time) arrives, `cancel` is raised, or `timeout` elapses.
     ///
     /// Stray probes with mismatched `Host`, malformed targets, non-GET methods, wrong paths, or
     /// missing/mismatched `state` receive `400`/`404`/`405` and do NOT abort the listener.
@@ -342,6 +354,9 @@ impl LoopbackCallbackListener {
         let deadline = Instant::now() + timeout;
 
         loop {
+            if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(IntegrationError::Auth("OAuth sign-in cancelled".into()));
+            }
             let now = Instant::now();
             if now >= deadline {
                 return Err(IntegrationError::Auth(
@@ -699,7 +714,13 @@ fn create_secret_parent_dirs(dir: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    builder.create(dir)
+    builder.create(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 fn sync_parent_dir(dir: &Path) -> std::io::Result<()> {

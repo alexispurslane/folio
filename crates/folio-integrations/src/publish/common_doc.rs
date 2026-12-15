@@ -648,6 +648,42 @@ impl InlineCtx {
     }
 }
 
+/// Bitmask tracking unclosed inline delimiters already scanned to EOF in the current slice,
+/// preventing O(N^2) rescans on pathological inputs with thousands of unclosed markers.
+#[derive(Default)]
+struct NoCloseMask(u32);
+
+impl NoCloseMask {
+    const DOLLAR: u32 = 1 << 0;
+    const TILDE: u32 = 1 << 1;
+    const ANGLE: u32 = 1 << 2;
+    const LINK_CLOSE: u32 = 1 << 3;
+    const TICK_BASE: u32 = 4; // bits 4..11 for backtick lengths 1..=8
+    const STAR_BASE: u32 = 12; // bits 12..14 for * lengths 1..=3
+    const UNDER_BASE: u32 = 15; // bits 15..17 for _ lengths 1..=3
+
+    fn has(&self, bit: u32) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    fn set(&mut self, bit: u32) {
+        self.0 |= bit;
+    }
+
+    fn tick_bit(len: usize) -> Option<u32> {
+        (1..=8).contains(&len).then(|| 1u32 << (Self::TICK_BASE + (len as u32 - 1)))
+    }
+
+    fn emph_bit(delim: u8, len: usize) -> Option<u32> {
+        let base = if delim == b'*' {
+            Self::STAR_BASE
+        } else {
+            Self::UNDER_BASE
+        };
+        (1..=3).contains(&len).then(|| 1u32 << (base + (len as u32 - 1)))
+    }
+}
+
 struct FacetBuilder {
     plaintext: String,
     facets: Vec<CommonFacet>,
@@ -666,9 +702,10 @@ impl FacetBuilder {
             self.plaintext.push_str(text);
             return;
         }
+        let mut no_close = NoCloseMask::default();
         let mut i = 0usize;
         while i < text.len() {
-            if let Some(next_i) = self.try_parse_token(text, i, ctx) {
+            if let Some(next_i) = self.try_parse_token(text, i, ctx, &mut no_close) {
                 i = next_i;
                 continue;
             }
@@ -678,18 +715,26 @@ impl FacetBuilder {
         }
     }
 
-    fn try_parse_token(&mut self, text: &str, i: usize, ctx: InlineCtx) -> Option<usize> {
+    fn try_parse_token(
+        &mut self,
+        text: &str,
+        i: usize,
+        ctx: InlineCtx,
+        no_close: &mut NoCloseMask,
+    ) -> Option<usize> {
         let bytes = text.as_bytes();
         match bytes[i] {
             b'\\' => self.try_parse_escape(text, i),
-            b'`' => self.try_parse_code(text, i),
-            b'$' if bytes.get(i + 1) != Some(&b'$') => self.try_parse_inline_math(text, i),
-            b'!' if bytes.get(i + 1) == Some(&b'[') => self.try_parse_inline_image(text, i),
-            b'[' => self.try_parse_bracket(text, i, ctx),
-            b'~' if bytes.get(i + 1) == Some(&b'~') => self.try_parse_strikethrough(text, i, ctx),
-            b'<' => self.try_parse_angle_or_underline(text, i, ctx),
+            b'`' => self.try_parse_code(text, i, no_close),
+            b'$' if bytes.get(i + 1) != Some(&b'$') => self.try_parse_inline_math(text, i, no_close),
+            b'!' if bytes.get(i + 1) == Some(&b'[') => self.try_parse_inline_image(text, i, no_close),
+            b'[' => self.try_parse_bracket(text, i, ctx, no_close),
+            b'~' if bytes.get(i + 1) == Some(&b'~') => {
+                self.try_parse_strikethrough(text, i, ctx, no_close)
+            }
+            b'<' => self.try_parse_angle_or_underline(text, i, ctx, no_close),
             b'h' | b'H' if !ctx.inside_link => self.try_parse_bare_url(text, i),
-            b'*' | b'_' => self.try_parse_emphasis(text, i, ctx),
+            b'*' | b'_' => self.try_parse_emphasis(text, i, ctx, no_close),
             _ => None,
         }
     }
@@ -704,11 +749,21 @@ impl FacetBuilder {
         }
     }
 
-    fn try_parse_code(&mut self, text: &str, i: usize) -> Option<usize> {
+    fn try_parse_code(&mut self, text: &str, i: usize, no_close: &mut NoCloseMask) -> Option<usize> {
         let bytes = text.as_bytes();
         let ticks = count_leading_byte(&bytes[i..], b'`');
+        if let Some(bit) = NoCloseMask::tick_bit(ticks)
+            && no_close.has(bit)
+        {
+            return None;
+        }
         let content_start = i + ticks;
-        let close_pos = find_closing_ticks(bytes, content_start, ticks)?;
+        let Some(close_pos) = find_closing_ticks(bytes, content_start, ticks) else {
+            if let Some(bit) = NoCloseMask::tick_bit(ticks) {
+                no_close.set(bit);
+            }
+            return None;
+        };
         let start = self.plaintext.len();
         self.plaintext.push_str(&text[content_start..close_pos]);
         let end = self.plaintext.len();
@@ -722,13 +777,24 @@ impl FacetBuilder {
         Some(close_pos + ticks)
     }
 
-    fn try_parse_inline_math(&mut self, text: &str, i: usize) -> Option<usize> {
+    fn try_parse_inline_math(
+        &mut self,
+        text: &str,
+        i: usize,
+        no_close: &mut NoCloseMask,
+    ) -> Option<usize> {
+        if no_close.has(NoCloseMask::DOLLAR) {
+            return None;
+        }
         let bytes = text.as_bytes();
         let content_start = i + 1;
         if content_start >= bytes.len() || bytes[content_start].is_ascii_whitespace() {
             return None;
         }
-        let close_pos = find_closing_dollar(text, bytes, content_start)?;
+        let Some(close_pos) = find_closing_dollar(text, bytes, content_start) else {
+            no_close.set(NoCloseMask::DOLLAR);
+            return None;
+        };
         if close_pos == content_start {
             return None;
         }
@@ -748,13 +814,32 @@ impl FacetBuilder {
         Some(close_pos + 1)
     }
 
-    fn try_parse_inline_image(&mut self, text: &str, i: usize) -> Option<usize> {
-        let (alt_range, _, raw_end) = parse_bracket_paren(text, i + 1)?;
+    fn try_parse_inline_image(
+        &mut self,
+        text: &str,
+        i: usize,
+        no_close: &mut NoCloseMask,
+    ) -> Option<usize> {
+        if no_close.has(NoCloseMask::LINK_CLOSE) {
+            return None;
+        }
+        let Some((alt_range, _, raw_end)) = parse_bracket_paren(text, i + 1) else {
+            if !text[i + 1..].contains("](") {
+                no_close.set(NoCloseMask::LINK_CLOSE);
+            }
+            return None;
+        };
         self.plaintext.push_str(&text[alt_range]);
         Some(raw_end)
     }
 
-    fn try_parse_bracket(&mut self, text: &str, i: usize, ctx: InlineCtx) -> Option<usize> {
+    fn try_parse_bracket(
+        &mut self,
+        text: &str,
+        i: usize,
+        ctx: InlineCtx,
+        no_close: &mut NoCloseMask,
+    ) -> Option<usize> {
         let bytes = text.as_bytes();
         if bytes.get(i + 1) == Some(&b'[')
             && let Some(tag) = try_parse_entity_tag_at(text, i)
@@ -775,10 +860,15 @@ impl FacetBuilder {
             });
             return Some(raw_end);
         }
-        if ctx.inside_link {
+        if ctx.inside_link || no_close.has(NoCloseMask::LINK_CLOSE) {
             return None;
         }
-        let (label_range, url_range, raw_end) = parse_bracket_paren(text, i)?;
+        let Some((label_range, url_range, raw_end)) = parse_bracket_paren(text, i) else {
+            if !text[i..].contains("](") {
+                no_close.set(NoCloseMask::LINK_CLOSE);
+            }
+            return None;
+        };
         let (dest, _) = split_markdown_dest_and_title(&text[url_range]);
         let start = self.plaintext.len();
         self.parse(&text[label_range], ctx.nested(true));
@@ -793,9 +883,22 @@ impl FacetBuilder {
         Some(raw_end)
     }
 
-    fn try_parse_strikethrough(&mut self, text: &str, i: usize, ctx: InlineCtx) -> Option<usize> {
+    fn try_parse_strikethrough(
+        &mut self,
+        text: &str,
+        i: usize,
+        ctx: InlineCtx,
+        no_close: &mut NoCloseMask,
+    ) -> Option<usize> {
+        if no_close.has(NoCloseMask::TILDE) {
+            return None;
+        }
         let content_start = i + 2;
-        let close_pos = find_closing_double_tilde(text, text.as_bytes(), content_start)?;
+        let Some(close_pos) = find_closing_double_tilde(text, text.as_bytes(), content_start)
+        else {
+            no_close.set(NoCloseMask::TILDE);
+            return None;
+        };
         if close_pos == content_start {
             return None;
         }
@@ -817,7 +920,11 @@ impl FacetBuilder {
         text: &str,
         i: usize,
         ctx: InlineCtx,
+        no_close: &mut NoCloseMask,
     ) -> Option<usize> {
+        if no_close.has(NoCloseMask::ANGLE) {
+            return None;
+        }
         if let Some(open) = text.get(i..i + 3)
             && open.eq_ignore_ascii_case("<u>")
             && let Some(close_pos) = find_case_insensitive_close_u(text, i + 3)
@@ -838,7 +945,10 @@ impl FacetBuilder {
             return None;
         }
         let rest = text.get(i + 1..)?;
-        let close_rel = rest.find('>')?;
+        let Some(close_rel) = rest.find('>') else {
+            no_close.set(NoCloseMask::ANGLE);
+            return None;
+        };
         let inner = &rest[..close_rel];
         if inner.is_empty()
             || inner.contains('<')
@@ -906,7 +1016,13 @@ impl FacetBuilder {
         Some(trimmed_end)
     }
 
-    fn try_parse_emphasis(&mut self, text: &str, i: usize, ctx: InlineCtx) -> Option<usize> {
+    fn try_parse_emphasis(
+        &mut self,
+        text: &str,
+        i: usize,
+        ctx: InlineCtx,
+        no_close: &mut NoCloseMask,
+    ) -> Option<usize> {
         let bytes = text.as_bytes();
         let delim = bytes[i];
         if delim == b'_'
@@ -918,16 +1034,25 @@ impl FacetBuilder {
             return None;
         }
         let total_run = count_leading_byte(&bytes[i..], delim).min(3);
-        let (run_len, close_pos) = (1..=total_run)
-            .rev()
-            .find_map(|candidate| {
-                let content_start = i + candidate;
-                if content_start >= bytes.len() || bytes[content_start].is_ascii_whitespace() {
-                    return None;
+        let (run_len, close_pos) = (1..=total_run).rev().find_map(|candidate| {
+            let bit = NoCloseMask::emph_bit(delim, candidate);
+            if bit.is_some_and(|b| no_close.has(b)) {
+                return None;
+            }
+            let content_start = i + candidate;
+            if content_start >= bytes.len() || bytes[content_start].is_ascii_whitespace() {
+                return None;
+            }
+            match find_closing_emphasis(text, bytes, content_start, delim, candidate) {
+                Some(pos) => Some((candidate, pos)),
+                None => {
+                    if let Some(b) = bit {
+                        no_close.set(b);
+                    }
+                    None
                 }
-                find_closing_emphasis(text, bytes, content_start, delim, candidate)
-                    .map(|pos| (candidate, pos))
-            })?;
+            }
+        })?;
         let content_start = i + run_len;
         let start = self.plaintext.len();
         self.parse(&text[content_start..close_pos], ctx.nested(false));

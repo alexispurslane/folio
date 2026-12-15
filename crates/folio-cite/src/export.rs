@@ -23,12 +23,17 @@ pub fn export_bibtex(citations: &[BookmarkCitation]) -> String {
             CitationKind::Preprint => "misc",
             CitationKind::Webpage => "online",
         };
-        out.push_str(&format!("@{kind}{{{},\n", cite.cite_key));
+        out.push_str(&format!("@{kind}{{{},\n", sanitize_bibtex_key(&cite.cite_key)));
         out.push_str(&format!("  title = {{{}}},\n", escape_bibtex(&cite.title)));
         if !cite.authors.is_empty() {
+            let formatted_authors: Vec<String> = cite
+                .authors
+                .iter()
+                .map(|a| format_bibtex_author(a))
+                .collect();
             out.push_str(&format!(
                 "  author = {{{}}},\n",
-                escape_bibtex(&cite.authors.join(" and "))
+                formatted_authors.join(" and ")
             ));
         }
         if let Some(ref container) = cite.container_title {
@@ -60,7 +65,10 @@ pub fn export_bibtex(citations: &[BookmarkCitation]) -> String {
             out.push_str(&format!("  doi = {{{}}},\n", escape_bibtex(doi)));
         }
         out.push_str(&format!("  url = {{{}}},\n", escape_bibtex(&cite.url)));
-        out.push_str(&format!("  urldate = {{{}}}\n", cite.accessed_at));
+        out.push_str(&format!(
+            "  urldate = {{{}}}\n",
+            escape_bibtex(&cite.accessed_at)
+        ));
         out.push_str("}\n\n");
     }
     out
@@ -126,10 +134,7 @@ pub fn export_csl_json(citations: &[BookmarkCitation]) -> String {
                 obj.insert("author".into(), serde_json::Value::Array(authors));
             }
             if let Some(ref date) = cite.date {
-                let parts: Vec<i32> = date
-                    .split('-')
-                    .filter_map(|p| p.parse::<i32>().ok())
-                    .collect();
+                let parts = parse_csl_date_parts(date);
                 if !parts.is_empty() {
                     obj.insert(
                         "issued".into(),
@@ -168,7 +173,7 @@ pub fn export_hayagriva_yaml(citations: &[BookmarkCitation]) -> String {
             CitationKind::Report => "Report",
             CitationKind::Webpage => "Web",
         };
-        out.push_str(&format!("{}:\n", cite.cite_key));
+        out.push_str(&format!("{}:\n", format_yaml_key(&cite.cite_key)));
         out.push_str(&format!("  type: {kind}\n"));
         out.push_str(&format!("  title: \"{}\"\n", escape_yaml(&cite.title)));
         if cite.authors.len() == 1 {
@@ -183,7 +188,11 @@ pub fn export_hayagriva_yaml(citations: &[BookmarkCitation]) -> String {
             }
         }
         if let Some(ref date) = cite.date {
-            out.push_str(&format!("  date: {date}\n"));
+            if let Some(norm) = format_hayagriva_date(date) {
+                out.push_str(&format!("  date: {norm}\n"));
+            } else {
+                out.push_str(&format!("  date: \"{}\"\n", escape_yaml(date)));
+            }
         }
         if let Some(ref pages) = cite.pages {
             out.push_str(&format!("  page-range: \"{}\"\n", escape_yaml(pages)));
@@ -210,11 +219,17 @@ pub fn export_hayagriva_yaml(citations: &[BookmarkCitation]) -> String {
         } else if let Some(ref pub_name) = cite.publisher {
             out.push_str(&format!("  publisher: \"{}\"\n", escape_yaml(pub_name)));
         }
-        out.push_str(&format!(
-            "  url:\n    value: \"{}\"\n    date: {}\n",
-            escape_yaml(&cite.url),
-            cite.accessed_at
-        ));
+        if let Some(norm_acc) = format_hayagriva_date(&cite.accessed_at) {
+            out.push_str(&format!(
+                "  url:\n    value: \"{}\"\n    date: {norm_acc}\n",
+                escape_yaml(&cite.url),
+            ));
+        } else {
+            out.push_str(&format!(
+                "  url:\n    value: \"{}\"\n",
+                escape_yaml(&cite.url),
+            ));
+        }
         if let Some(ref doi) = cite.doi {
             out.push_str(&format!(
                 "  serial-number:\n    doi: \"{}\"\n",
@@ -230,7 +245,9 @@ pub fn export_hayagriva_yaml(citations: &[BookmarkCitation]) -> String {
 /// (`[@cite_key]`) is replaced by its chosen style's rendered citation (for example
 /// `(Bringhurst 2004)` or Markdown footnotes `[^1]`), followed by the formatted bibliography.
 pub fn export_markdown(doc: &DocumentBuffer, formatted: &FormattedDocumentCitations) -> String {
-    if formatted.inline_labels.is_empty()
+    let has_omitted = doc.iter_blocks(0..doc.block_count()).any(|b| b.omitted);
+    if !has_omitted
+        && formatted.inline_labels.is_empty()
         && formatted.entries.is_empty()
         && doc.bibliography_entry_count() == 0
     {
@@ -257,6 +274,9 @@ pub fn export_markdown(doc: &DocumentBuffer, formatted: &FormattedDocumentCitati
     };
 
     for (idx, block) in doc.iter_blocks(0..doc.block_count()).enumerate() {
+        if block.omitted {
+            continue;
+        }
         let data = &block.data;
         if matches!(data, BlockData::BibliographyEntry { .. }) || managed_bib_heading == Some(idx) {
             numbered_ordinal = 0;
@@ -400,8 +420,15 @@ fn append_bibliography_html_section(formatted: &FormattedDocumentCitations, body
     } else {
         formatted.heading_title.as_str()
     };
+    let (open_tag, close_tag) = match formatted.placement {
+        BibliographyPlacement::Footnote => ("<ol>", "</ol>"),
+        BibliographyPlacement::Bibliography => (
+            "<ul style=\"list-style: none; padding-left: 0;\">",
+            "</ul>",
+        ),
+    };
     body.push_str(&format!(
-        "<section class=\"bibliography\"><h2>{}</h2><ol>\n",
+        "<section class=\"bibliography\"><h2>{}</h2>{open_tag}\n",
         escape_html(heading)
     ));
     for entry in &formatted.entries {
@@ -410,7 +437,7 @@ fn append_bibliography_html_section(formatted: &FormattedDocumentCitations, body
             escape_html(&entry.formatted_text)
         ));
     }
-    body.push_str("</ol></section>\n");
+    body.push_str(&format!("{close_tag}</section>\n"));
 }
 
 /// Exports only the formatted bibliography entries as a self-contained HTML5 page.
@@ -425,6 +452,31 @@ pub fn export_bibliography_html(formatted: &FormattedDocumentCitations, title: &
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HtmlListKind {
+    Ul,
+    Ol,
+}
+
+fn sync_html_list(open_list: &mut Option<HtmlListKind>, want: Option<HtmlListKind>, body: &mut String) {
+    if *open_list == want {
+        return;
+    }
+    if let Some(prev) = open_list.take() {
+        body.push_str(match prev {
+            HtmlListKind::Ul => "</ul>\n",
+            HtmlListKind::Ol => "</ol>\n",
+        });
+    }
+    if let Some(next) = want {
+        body.push_str(match next {
+            HtmlListKind::Ul => "<ul>\n",
+            HtmlListKind::Ol => "<ol>\n",
+        });
+        *open_list = Some(next);
+    }
+}
+
 /// Exports the full document as a clean, self-contained HTML5 essay with formatted citations
 /// and bibliography.
 pub fn export_html(
@@ -436,124 +488,30 @@ pub fn export_html(
     let occ_idx = Cell::new(0usize);
 
     let mut body = String::new();
+    let mut open_list: Option<HtmlListKind> = None;
     for (idx, block) in doc.iter_blocks(0..doc.block_count()).enumerate() {
-        let data = &block.data;
-        if matches!(data, BlockData::BibliographyEntry { .. }) || managed_bib_heading == Some(idx) {
+        if block.omitted {
             continue;
         }
+        let data = &block.data;
+        if matches!(data, BlockData::BibliographyEntry { .. }) || managed_bib_heading == Some(idx) {
+            sync_html_list(&mut open_list, None, &mut body);
+            continue;
+        }
+        let want_list = match data {
+            BlockData::BulletItem { .. } => Some(HtmlListKind::Ul),
+            BlockData::NumberedItem { .. } => Some(HtmlListKind::Ol),
+            _ => None,
+        };
+        sync_html_list(&mut open_list, want_list, &mut body);
         let resolve = |_items: &[folio_core::CitationToken]| {
             let cur = occ_idx.get();
             occ_idx.set(cur + 1);
             formatted.inline_labels.get(cur).cloned()
         };
-        match data {
-            BlockData::BibliographyEntry { .. } => continue,
-            BlockData::DocumentMetadata(meta) => append_metadata_html(meta, &mut body),
-            BlockData::Divider => body.push_str("<hr />\n"),
-            BlockData::Code { language, code } => {
-                body.push_str(&format!(
-                    "<pre><code class=\"language-{}\">{}</code></pre>\n",
-                    escape_html(language),
-                    escape_html(&code.to_string())
-                ));
-            }
-            BlockData::Latex { tex } => {
-                body.push_str(&format!(
-                    "<div class=\"math-display\">$${}$$</div>\n",
-                    escape_html(&tex.to_string())
-                ));
-            }
-            BlockData::Image { alt, path, .. } => {
-                if let Some(safe_src) = sanitize_html_media_src(path) {
-                    body.push_str(&format!(
-                        "<figure><img src=\"{}\" alt=\"{}\" /><figcaption>{}</figcaption></figure>\n",
-                        escape_html(safe_src),
-                        escape_html(alt),
-                        escape_html(alt)
-                    ));
-                } else {
-                    body.push_str(&format!(
-                        "<figure><figcaption>{}</figcaption></figure>\n",
-                        escape_html(alt)
-                    ));
-                }
-            }
-            BlockData::Video { caption, path, .. } => {
-                if let Some(safe_src) = sanitize_html_media_src(path) {
-                    body.push_str(&format!(
-                        "<figure><video controls src=\"{}\"></video><figcaption>{}</figcaption></figure>\n",
-                        escape_html(safe_src),
-                        escape_html(caption)
-                    ));
-                } else {
-                    body.push_str(&format!(
-                        "<figure><figcaption>{}</figcaption></figure>\n",
-                        escape_html(caption)
-                    ));
-                }
-            }
-            BlockData::Table { headers, rows, .. } => {
-                body.push_str("<table><thead><tr>");
-                for h in headers {
-                    body.push_str(&format!("<th>{}</th>", escape_html(h)));
-                }
-                body.push_str("</tr></thead><tbody>");
-                for row in rows {
-                    body.push_str("<tr>");
-                    for cell in row {
-                        body.push_str(&format!("<td>{}</td>", escape_html(cell)));
-                    }
-                    body.push_str("</tr>");
-                }
-                body.push_str("</tbody></table>\n");
-            }
-            BlockData::Heading { level, .. } => {
-                let proj = folio_core::project_block_data(data, None, resolve);
-                let lvl = (*level).clamp(1, 6);
-                body.push_str(&format!(
-                    "<h{lvl}>{}</h{lvl}>\n",
-                    escape_html(proj.display_text.trim())
-                ));
-            }
-            BlockData::BulletItem { .. } => {
-                let proj = folio_core::project_block_data(data, None, resolve);
-                body.push_str(&format!(
-                    "<ul><li>{}</li></ul>\n",
-                    escape_html(proj.display_text.trim())
-                ));
-            }
-            BlockData::NumberedItem { .. } => {
-                let proj = folio_core::project_block_data(data, None, resolve);
-                body.push_str(&format!(
-                    "<ol><li>{}</li></ol>\n",
-                    escape_html(proj.display_text.trim())
-                ));
-            }
-            BlockData::Quote { .. } => {
-                let proj = folio_core::project_block_data(data, None, resolve);
-                body.push_str(&format!(
-                    "<blockquote>{}</blockquote>\n",
-                    escape_html(proj.display_text.trim())
-                ));
-            }
-            BlockData::Callout { kind, .. } => {
-                let proj = folio_core::project_block_data(data, None, resolve);
-                let tag_lower = kind.gfm_tag().to_ascii_lowercase();
-                body.push_str(&format!(
-                    "<div class=\"callout callout-{tag_lower}\"><strong>{}</strong><p>{}</p></div>\n",
-                    kind.label(),
-                    escape_html(proj.display_text.trim())
-                ));
-            }
-            BlockData::Text { .. } | BlockData::Script { .. } => {
-                let proj = folio_core::project_block_data(data, None, resolve);
-                let txt = proj.display_text.trim();
-                if !txt.is_empty() {
-                    body.push_str(&format!("<p>{}</p>\n", escape_html(txt)));
-                }
-            }
-        }
+        append_html_block(data, resolve, &mut body);
     }
+    sync_html_list(&mut open_list, None, &mut body);
 
     if !formatted.entries.is_empty() {
         append_bibliography_html_section(formatted, &mut body);
@@ -565,6 +523,112 @@ pub fn export_html(
     )
 }
 
+fn append_html_block<F>(data: &BlockData, resolve: F, body: &mut String)
+where
+    F: Fn(&[folio_core::CitationToken]) -> Option<String>,
+{
+    match data {
+        BlockData::BibliographyEntry { .. } => {}
+        BlockData::DocumentMetadata(meta) => append_metadata_html(meta, body),
+        BlockData::Divider => body.push_str("<hr />\n"),
+        BlockData::Code { language, code } => {
+            body.push_str(&format!(
+                "<pre><code class=\"language-{}\">{}</code></pre>\n",
+                escape_html(language),
+                escape_html(&code.to_string())
+            ));
+        }
+        BlockData::Latex { tex } => {
+            body.push_str(&format!(
+                "<div class=\"math-display\">$${}$$</div>\n",
+                escape_html(&tex.to_string())
+            ));
+        }
+        BlockData::Image { alt, path, .. } => {
+            if let Some(safe_src) = sanitize_html_media_src(path) {
+                body.push_str(&format!(
+                    "<figure><img src=\"{}\" alt=\"{}\" /><figcaption>{}</figcaption></figure>\n",
+                    escape_html(safe_src),
+                    escape_html(alt),
+                    escape_html(alt)
+                ));
+            } else {
+                body.push_str(&format!(
+                    "<figure><figcaption>{}</figcaption></figure>\n",
+                    escape_html(alt)
+                ));
+            }
+        }
+        BlockData::Video { caption, path, .. } => {
+            if let Some(safe_src) = sanitize_html_media_src(path) {
+                body.push_str(&format!(
+                    "<figure><video controls src=\"{}\"></video><figcaption>{}</figcaption></figure>\n",
+                    escape_html(safe_src),
+                    escape_html(caption)
+                ));
+            } else {
+                body.push_str(&format!(
+                    "<figure><figcaption>{}</figcaption></figure>\n",
+                    escape_html(caption)
+                ));
+            }
+        }
+        BlockData::Table { headers, rows, .. } => {
+            body.push_str("<table><thead><tr>");
+            for h in headers {
+                body.push_str(&format!("<th>{}</th>", escape_html(h)));
+            }
+            body.push_str("</tr></thead><tbody>");
+            for row in rows {
+                body.push_str("<tr>");
+                for cell in row {
+                    body.push_str(&format!("<td>{}</td>", escape_html(cell)));
+                }
+                body.push_str("</tr>");
+            }
+            body.push_str("</tbody></table>\n");
+        }
+        BlockData::Heading { level, .. } => {
+            let proj = folio_core::project_block_data(data, None, resolve);
+            let lvl = (*level).clamp(1, 6);
+            body.push_str(&format!(
+                "<h{lvl}>{}</h{lvl}>\n",
+                escape_html(proj.display_text.trim())
+            ));
+        }
+        BlockData::BulletItem { .. } | BlockData::NumberedItem { .. } => {
+            let proj = folio_core::project_block_data(data, None, resolve);
+            body.push_str(&format!(
+                "<li>{}</li>\n",
+                escape_html(proj.display_text.trim())
+            ));
+        }
+        BlockData::Quote { .. } => {
+            let proj = folio_core::project_block_data(data, None, resolve);
+            body.push_str(&format!(
+                "<blockquote>{}</blockquote>\n",
+                escape_html(proj.display_text.trim())
+            ));
+        }
+        BlockData::Callout { kind, .. } => {
+            let proj = folio_core::project_block_data(data, None, resolve);
+            let tag_lower = kind.gfm_tag().to_ascii_lowercase();
+            body.push_str(&format!(
+                "<div class=\"callout callout-{tag_lower}\"><strong>{}</strong><p>{}</p></div>\n",
+                kind.label(),
+                escape_html(proj.display_text.trim())
+            ));
+        }
+        BlockData::Text { .. } | BlockData::Script { .. } => {
+            let proj = folio_core::project_block_data(data, None, resolve);
+            let txt = proj.display_text.trim();
+            if !txt.is_empty() {
+                body.push_str(&format!("<p>{}</p>\n", escape_html(txt)));
+            }
+        }
+    }
+}
+
 fn find_managed_bib_heading_idx(doc: &DocumentBuffer) -> Option<usize> {
     if doc.bibliography_entry_count() == 0 {
         return None;
@@ -574,12 +638,112 @@ fn find_managed_bib_heading_idx(doc: &DocumentBuffer) -> Option<usize> {
     folio_core::is_managed_bibliography_heading(doc, candidate).then_some(candidate)
 }
 
+fn sanitize_bibtex_key(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '_' | '-'))
+        .collect();
+    if cleaned.is_empty() {
+        "ref".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+fn format_bibtex_author(author: &str) -> String {
+    let escaped = escape_bibtex(author);
+    let lower = author.to_ascii_lowercase();
+    if lower.contains(" and ") {
+        format!("{{{escaped}}}")
+    } else {
+        escaped
+    }
+}
+
 fn escape_bibtex(s: &str) -> String {
-    s.replace('{', "\\{").replace('}', "\\}")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\textbackslash{}"),
+            '{' => out.push_str("\\{"),
+            '}' => out.push_str("\\}"),
+            '%' => out.push_str("\\%"),
+            '#' => out.push_str("\\#"),
+            '&' => out.push_str("\\&"),
+            '\r' | '\n' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn format_yaml_key(key: &str) -> String {
+    if !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        key.to_owned()
+    } else {
+        format!("\"{}\"", escape_yaml(key))
+    }
 }
 
 fn escape_yaml(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7F => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn format_hayagriva_date(raw: &str) -> Option<String> {
+    let parts = parse_csl_date_parts(raw);
+    match parts.as_slice() {
+        [y, m, d] if (1000..=2999).contains(y) && (1..=12).contains(m) && (1..=31).contains(d) => {
+            Some(format!("{y:04}-{m:02}-{d:02}"))
+        }
+        [y, m] if (1000..=2999).contains(y) && (1..=12).contains(m) => {
+            Some(format!("{y:04}-{m:02}"))
+        }
+        [y] if (1000..=2999).contains(y) => Some(format!("{y:04}")),
+        _ => None,
+    }
+}
+
+fn parse_csl_date_parts(raw: &str) -> Vec<i32> {
+    let trimmed = raw.trim();
+    let date_part = trimmed.split_once('T').map_or(trimmed, |(d, _)| d);
+    let date_part = date_part.split_whitespace().next().unwrap_or(date_part);
+    let normalized = date_part.replace('/', "-");
+    let parts: Vec<i32> = normalized
+        .split('-')
+        .take(3)
+        .filter_map(|p| p.parse::<i32>().ok())
+        .collect();
+    if !parts.is_empty() {
+        return parts;
+    }
+    for tok in trimmed.split(|c: char| !c.is_ascii_digit()) {
+        if tok.len() == 4
+            && let Ok(y) = tok.parse::<i32>()
+            && (1000..=2999).contains(&y)
+        {
+            return vec![y];
+        }
+    }
+    Vec::new()
 }
 
 fn append_metadata_html(meta: &folio_core::DocumentMetadata, body: &mut String) {

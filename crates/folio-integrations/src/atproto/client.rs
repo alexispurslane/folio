@@ -266,6 +266,32 @@ impl AtprotoRpc for AtprotoClient<'_> {
         self.post_json_write_record("com.atproto.repo.putRecord", "putRecord", payload)
             .await
     }
+
+    async fn delete_record(
+        &mut self,
+        collection: &str,
+        rkey: &str,
+    ) -> Result<(), IntegrationError> {
+        let payload = serde_json::json!({
+            "repo": self.session.did,
+            "collection": collection,
+            "rkey": rkey,
+        });
+        let body = serde_json::to_vec(&payload)
+            .map_err(|e| IntegrationError::Protocol(format!("serialize deleteRecord failed: {e}")))?;
+        let url = self.xrpc_url("com.atproto.repo.deleteRecord")?;
+        let _ = self
+            .send_authenticated(XrpcRequest {
+                method: Method::POST,
+                url,
+                content_type: Some("application/json"),
+                body: Some(&body),
+                max_response_bytes: MAX_METADATA_AND_TOKEN_BYTES,
+                policy: self.endpoint_policy,
+            })
+            .await?;
+        Ok(())
+    }
 }
 
 async fn send_oauth_xrpc(

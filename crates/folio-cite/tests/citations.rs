@@ -744,9 +744,9 @@ fn accessed_date_flows_into_inline_chicago_author_date_when_publication_date_is_
     );
     assert!(
         chi.inline_labels[0].contains("Bringhurst")
-            && chi.inline_labels[0].contains("2026")
+            && !chi.inline_labels[0].contains("2026")
             && !chi.inline_labels[0].contains("Robert"),
-        "expected surname + accessed year 2026 in Chicago Author-Date inline, got {:?}",
+        "undated webpage must emit surname without fabricating access year 2026 as pub year, got {:?}",
         chi.inline_labels
     );
 

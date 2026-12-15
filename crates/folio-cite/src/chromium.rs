@@ -93,12 +93,19 @@ pub fn discover_chromium_profiles_in_home(home: &Path) -> Vec<PathBuf> {
             .join("net.imput.helium"),
     ];
 
-    let mut found = Vec::new();
+    let mut raw = Vec::new();
     for root in roots {
-        collect_chromium_profiles_under_root(&root, &mut found);
+        collect_chromium_profiles_under_root(&root, &mut raw);
+    }
+    let mut found = Vec::new();
+    let mut seen_canonical = std::collections::HashSet::new();
+    for path in raw {
+        let canon = fs::canonicalize(&path).unwrap_or(path);
+        if seen_canonical.insert(canon.clone()) {
+            found.push(canon);
+        }
     }
     found.sort();
-    found.dedup();
     found
 }
 

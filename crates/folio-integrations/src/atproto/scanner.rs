@@ -146,7 +146,9 @@ pub async fn scan_publications<R: AtprotoRpc>(
     )
     .await?;
 
+    const MAX_PUBLICATION_ICONS: usize = 100;
     let mut scanned = Vec::with_capacity(pub_records.len());
+    let mut icon_downloads = 0usize;
     for pub_rec in &pub_records {
         let rkey = extract_rkey(&pub_rec.uri).to_owned();
         let url = pub_rec
@@ -171,7 +173,12 @@ pub async fn scan_publications<R: AtprotoRpc>(
         let (detected_format, format_inferred_by_fallback) =
             infer_publication_format(&url, &siblings, has_gg);
         let path_pattern = infer_path_pattern(&siblings, detected_format);
-        let icon_bytes = fetch_publication_icon(rpc, &pub_rec.value).await;
+        let icon_bytes = if icon_downloads < MAX_PUBLICATION_ICONS {
+            icon_downloads += 1;
+            fetch_publication_icon(rpc, &pub_rec.value).await
+        } else {
+            None
+        };
 
         scanned.push(ScannedPublication {
             at_uri: pub_rec.uri.clone(),

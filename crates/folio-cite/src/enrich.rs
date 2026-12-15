@@ -452,10 +452,16 @@ fn scalar_string(val: Option<&Value>) -> Option<String> {
     None
 }
 
+const MAX_EXTRACTED_AUTHORS: usize = 256;
+
 fn extract_work_authors(val: Option<&Value>) -> Option<Vec<String>> {
     let arr = val?.as_array()?;
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for item in arr {
+        if out.len() >= MAX_EXTRACTED_AUTHORS {
+            break;
+        }
         let family = item
             .get("family")
             .and_then(Value::as_str)
@@ -480,7 +486,7 @@ fn extract_work_authors(val: Option<&Value>) -> Option<Vec<String>> {
             _ => None,
         };
         if let Some(name) = formatted
-            && !out.contains(&name)
+            && seen.insert(name.clone())
         {
             out.push(name);
         }
@@ -511,20 +517,45 @@ fn extract_date_parts(val: Option<&Value>) -> Option<String> {
 }
 
 fn strip_inline_markup(s: &str) -> String {
+    const MAX_TAG_BYTES: usize = 64;
+    let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
-    let mut in_tag = false;
-    for ch in s.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<'
+            && let Some(end) = match_inline_html_tag(s, i, MAX_TAG_BYTES)
+        {
+            i = end;
+            continue;
         }
+        let ch = s[i..].chars().next().expect("valid utf8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
     }
     decode_html_entities(&out)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn match_inline_html_tag(s: &str, start: usize, max_len: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let next = *bytes.get(start + 1)?;
+    if !(next == b'/' || next.is_ascii_alphabetic()) {
+        return None;
+    }
+    let limit = (start + max_len).min(bytes.len());
+    let mut j = start + 2;
+    while j < limit {
+        if bytes[j] == b'<' {
+            return None;
+        }
+        if bytes[j] == b'>' {
+            return Some(j + 1);
+        }
+        j += 1;
+    }
+    None
 }
 
 /// Extracts citation metadata from an HTML document (Highwire `citation_*`, OpenGraph,
@@ -546,13 +577,17 @@ pub fn parse_html_metadata(_url: &str, html: &str) -> MetadataUpdate {
 
     let all_of = |keys: &[&str]| -> Vec<String> {
         let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for &k in keys {
             for (_, val) in metas
                 .iter()
                 .filter(|(name, _)| name.eq_ignore_ascii_case(k))
             {
+                if out.len() >= MAX_EXTRACTED_AUTHORS {
+                    break;
+                }
                 let clean = decode_html_entities(val.trim());
-                if !clean.is_empty() && !out.contains(&clean) {
+                if !clean.is_empty() && seen.insert(clean.clone()) {
                     out.push(clean);
                 }
             }
@@ -769,40 +804,119 @@ fn merge_metadata(base: MetadataUpdate, preferred: MetadataUpdate) -> MetadataUp
     }
 }
 
-fn extract_meta_tags(html: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
+fn strip_html_comments_scripts_and_styles(html: &str) -> String {
+    let bytes = html.as_bytes();
     let lower = html.to_ascii_lowercase();
+    let mut out = String::with_capacity(html.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if lower[i..].starts_with("<!--") {
+            i = lower[i + 4..]
+                .find("-->")
+                .map_or(bytes.len(), |rel| i + 4 + rel + 3);
+            continue;
+        }
+        if let Some(skip_end) = try_skip_raw_html_block(&lower, i, "script")
+            .or_else(|| try_skip_raw_html_block(&lower, i, "style"))
+        {
+            i = skip_end;
+            continue;
+        }
+        let ch = html[i..].chars().next().expect("valid utf8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn try_skip_raw_html_block(lower: &str, start: usize, tag: &str) -> Option<usize> {
+    let rest = &lower[start..];
+    if !rest.starts_with('<') || !rest[1..].starts_with(tag) {
+        return None;
+    }
+    let after = rest.as_bytes().get(1 + tag.len()).copied();
+    if !matches!(after, Some(b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r')) {
+        return None;
+    }
+    let close = format!("</{tag}");
+    let open_end = start + rest.find('>')? + 1;
+    let close_start = open_end + lower[open_end..].find(&close)?;
+    let close_end = close_start + lower[close_start..].find('>')? + 1;
+    Some(close_end)
+}
+
+fn find_html_tag_end(html: &str, start: usize) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_meta_tags(html: &str) -> Vec<(String, String)> {
+    let cleaned = strip_html_comments_scripts_and_styles(html);
+    let lower = cleaned.to_ascii_lowercase();
+    let mut out = Vec::new();
     let mut pos = 0usize;
 
     while let Some(rel) = lower[pos..].find("<meta") {
         let start = pos + rel;
-        let Some(end_rel) = html[start..].find('>') else {
+        let boundary = cleaned.as_bytes().get(start + 5).copied();
+        if !matches!(boundary, Some(b' ' | b'\t' | b'\n' | b'\r' | b'/' | b'>')) {
+            pos = start + 5;
+            continue;
+        }
+        let Some(end) = find_html_tag_end(&cleaned, start + 5) else {
             break;
         };
-        let tag = &html[start..=start + end_rel];
+        let tag = &cleaned[start..=end];
         let name = extract_attr(tag, "name").or_else(|| extract_attr(tag, "property"));
         let content = extract_attr(tag, "content");
         if let (Some(n), Some(c)) = (name, content) {
             out.push((n, c));
         }
-        pos = start + end_rel + 1;
+        pos = end + 1;
     }
     out
 }
 
 fn extract_attr(tag: &str, attr: &str) -> Option<String> {
+    let bytes = tag.as_bytes();
     let lower = tag.to_ascii_lowercase();
-    let pattern = format!("{attr}=");
     let mut search_from = 0usize;
-    while let Some(rel) = lower[search_from..].find(&pattern) {
+    while let Some(rel) = lower[search_from..].find(attr) {
         let idx = search_from + rel;
-        let prev_ok = idx == 0 || tag.as_bytes()[idx - 1].is_ascii_whitespace();
+        let prev_ok = idx == 0 || bytes[idx - 1].is_ascii_whitespace();
+        let after_name = idx + attr.len();
         if !prev_ok {
-            search_from = idx + pattern.len();
+            search_from = after_name;
             continue;
         }
-        let val_start = idx + pattern.len();
-        let rest = tag[val_start..].trim_start();
+        let mut cursor = after_name;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if bytes.get(cursor) != Some(&b'=') {
+            search_from = after_name;
+            continue;
+        }
+        cursor += 1;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        let rest = &tag[cursor..];
         let first = rest.as_bytes().first().copied()?;
         if first == b'"' || first == b'\'' {
             let quote = first as char;
@@ -818,12 +932,22 @@ fn extract_attr(tag: &str, attr: &str) -> Option<String> {
 }
 
 fn extract_title_tag(html: &str) -> Option<String> {
-    let lower = html.to_ascii_lowercase();
-    let start = lower.find("<title")?;
-    let after_open = start + html[start..].find('>')? + 1;
-    let end = after_open + lower[after_open..].find("</title>")?;
-    let title = decode_html_entities(html[after_open..end].trim());
-    (!title.is_empty()).then_some(title)
+    let cleaned = strip_html_comments_scripts_and_styles(html);
+    let lower = cleaned.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("<title") {
+        let start = pos + rel;
+        let boundary = cleaned.as_bytes().get(start + 6).copied();
+        if !matches!(boundary, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r')) {
+            pos = start + 6;
+            continue;
+        }
+        let open_end = find_html_tag_end(&cleaned, start + 6)? + 1;
+        let close = open_end + lower[open_end..].find("</title>")?;
+        let title = decode_html_entities(cleaned[open_end..close].trim());
+        return (!title.is_empty()).then_some(title);
+    }
+    None
 }
 
 fn normalize_iso_date(raw: &str) -> String {
@@ -834,12 +958,52 @@ fn normalize_iso_date(raw: &str) -> String {
     trimmed.replace('/', "-")
 }
 
+fn decode_named_or_numeric_entity(entity: &str) -> Option<char> {
+    if let Some(num) = entity.strip_prefix('#') {
+        let code = if let Some(hex) = num.strip_prefix('x').or_else(|| num.strip_prefix('X')) {
+            u32::from_str_radix(hex, 16).ok()?
+        } else {
+            num.parse::<u32>().ok()?
+        };
+        return (code != 0).then(|| char::from_u32(code)).flatten();
+    }
+    match entity {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        "nbsp" => Some('\u{00A0}'),
+        "mdash" => Some('\u{2014}'),
+        "ndash" => Some('\u{2013}'),
+        "lsquo" => Some('\u{2018}'),
+        "rsquo" => Some('\u{2019}'),
+        "ldquo" => Some('\u{201C}'),
+        "rdquo" => Some('\u{201D}'),
+        "hellip" => Some('\u{2026}'),
+        "copy" => Some('\u{00A9}'),
+        "reg" => Some('\u{00AE}'),
+        "trade" => Some('\u{2122}'),
+        _ => None,
+    }
+}
+
 fn decode_html_entities(input: &str) -> String {
-    input
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&'
+            && let Some(semi_rel) = input[i + 1..(i + 14).min(bytes.len())].find(';')
+            && let Some(decoded) = decode_named_or_numeric_entity(&input[i + 1..i + 1 + semi_rel])
+        {
+            out.push(decoded);
+            i += semi_rel + 2;
+            continue;
+        }
+        let ch = input[i..].chars().next().expect("valid utf8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }

@@ -962,11 +962,15 @@ async fn bdd_atproto_oauth_loopback_client_id_and_security_rejections() {
                     json!({ "request_uri": "urn:req:loopback", "expires_in": 60 }),
                 )
             }
+            ("GET", "/xrpc/com.atproto.identity.resolveHandle") => {
+                RawHttpResponse::json("200 OK", json!({ "did": "did:plc:bob456" }))
+            }
             ("POST", "/auth/token") => RawHttpResponse::json(
                 "200 OK",
                 json!({
                     "access_token": "at-wrong-sub",
                     "token_type": "DPoP",
+                    "scope": "atproto",
                     "sub": "did:plc:impostor234"
                 }),
             ),

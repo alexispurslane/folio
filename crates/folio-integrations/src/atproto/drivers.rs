@@ -886,10 +886,26 @@ fn try_rewrite_image_dest(
     }
     let resolved = resolve_local_image_path(dest, doc_dir);
     let uploaded = blobs.get(&resolved)?;
-    let url = format!(
-        "{pds_base}/xrpc/com.atproto.sync.getBlob?did={did}&cid={}",
-        uploaded.blob.link.cid
-    );
+    let cid = uploaded.blob.link.cid.as_str();
+    if cid.is_empty() || !cid.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let clean_base = pds_base.trim_end_matches('/');
+    let mut parsed = url::Url::parse(&format!("{clean_base}/xrpc/com.atproto.sync.getBlob")).ok()?;
+    let did_safe_unencoded = !did.is_empty()
+        && did
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'-' | b'_'));
+    let url = if did_safe_unencoded {
+        parsed.set_query(Some(&format!("did={did}&cid={cid}")));
+        parsed.to_string()
+    } else {
+        parsed
+            .query_pairs_mut()
+            .append_pair("did", did)
+            .append_pair("cid", cid);
+        parsed.to_string()
+    };
     Some(match title {
         Some(t) => format!("{url} {t}"),
         None => url,

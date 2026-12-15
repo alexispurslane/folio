@@ -120,8 +120,39 @@
     return resp.json();
   }
 
+  function parseRetryAfterMs(resp, fallbackMs) {
+    try {
+      const raw = resp && resp.headers && typeof resp.headers.get === "function"
+        ? resp.headers.get("retry-after")
+        : null;
+      if (raw) {
+        const secs = Number(raw.trim());
+        if (Number.isFinite(secs) && secs >= 0) {
+          return Math.min(15000, Math.max(50, Math.round(secs * 1000)));
+        }
+      }
+    } catch {
+      // Fall back to exponential backoff.
+    }
+    return fallbackMs;
+  }
+
+  async function fetchWithRetry(url, init) {
+    const maxAttempts = 4;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const resp = await fetch(url, init);
+      const retryable = resp.status === 429 || (resp.status >= 500 && resp.status <= 504);
+      if (!retryable || attempt + 1 >= maxAttempts) {
+        return resp;
+      }
+      const backoffMs = Math.min(8000, 400 * Math.pow(2, attempt));
+      await sleep(parseRetryAfterMs(resp, backoffMs));
+    }
+    return fetch(url, init);
+  }
+
   async function uploadImageToSubstack(dataUri) {
-    const resp = await fetch("/api/v1/image", {
+    const resp = await fetchWithRetry("/api/v1/image", {
       method: "POST",
       credentials: "include",
       headers: {
@@ -141,7 +172,7 @@
 
   async function upsertSubstackDraft(existingDraftId, requestBody) {
     if (existingDraftId) {
-      const putResp = await fetch(`/api/v1/drafts/${encodeURIComponent(existingDraftId)}`, {
+      const putResp = await fetchWithRetry(`/api/v1/drafts/${encodeURIComponent(existingDraftId)}`, {
         method: "PUT",
         credentials: "include",
         headers: {
@@ -161,7 +192,7 @@
       }
     }
 
-    const postResp = await fetch("/api/v1/drafts", {
+    const postResp = await fetchWithRetry("/api/v1/drafts", {
       method: "POST",
       credentials: "include",
       headers: {

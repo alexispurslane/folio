@@ -91,6 +91,7 @@ pub fn discover_firefox_profiles_in_home(home: &Path) -> Vec<PathBuf> {
     ];
 
     let mut found = Vec::new();
+    let mut seen_canonical = std::collections::HashSet::new();
     for root in roots {
         let Ok(entries) = fs::read_dir(&root) else {
             continue;
@@ -98,12 +99,14 @@ pub fn discover_firefox_profiles_in_home(home: &Path) -> Vec<PathBuf> {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() && path.join("places.sqlite").is_file() {
-                found.push(path);
+                let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                if seen_canonical.insert(canon.clone()) {
+                    found.push(canon);
+                }
             }
         }
     }
     found.sort();
-    found.dedup();
     found
 }
 

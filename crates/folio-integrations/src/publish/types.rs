@@ -45,7 +45,11 @@ impl FacetedText {
         pts.insert(0);
         pts.insert(self.plaintext.len());
         for f in &self.facets {
-            if f.byte_start < f.byte_end && f.byte_end <= self.plaintext.len() {
+            if f.byte_start < f.byte_end
+                && f.byte_end <= self.plaintext.len()
+                && self.plaintext.is_char_boundary(f.byte_start)
+                && self.plaintext.is_char_boundary(f.byte_end)
+            {
                 pts.insert(f.byte_start);
                 pts.insert(f.byte_end);
             }

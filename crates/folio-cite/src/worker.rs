@@ -318,13 +318,22 @@ type CitationPublishedCallback = Arc<dyn Fn(u64, bool) + Send + Sync>;
 /// Dedicated background citation indexing and Hayagriva CSL formatting worker subscribed to
 /// `DocumentIndexHub`.
 pub struct CitationWorker {
-    cmd_tx: Sender<(u64, CitationCmd)>,
+    cmd_tx: Option<Sender<(u64, CitationCmd)>>,
     cache: Arc<SharedCitationCache>,
     search_index: Arc<ArcSwap<CitationSearchIndex>>,
     submitted_seq: Arc<AtomicU64>,
     completed_seq: Arc<AtomicU64>,
     on_published: Arc<RwLock<Option<CitationPublishedCallback>>>,
-    _handle: Option<JoinHandle<()>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for CitationWorker {
+    fn drop(&mut self) {
+        self.cmd_tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl CitationWorker {
@@ -366,13 +375,13 @@ impl CitationWorker {
             .expect("failed to spawn folio-citations worker");
 
         Self {
-            cmd_tx,
+            cmd_tx: Some(cmd_tx),
             cache,
             search_index,
             submitted_seq,
             completed_seq,
             on_published,
-            _handle: Some(handle),
+            handle: Some(handle),
         }
     }
 
@@ -465,7 +474,9 @@ impl CitationWorker {
 
     fn send_cmd(&self, cmd: CitationCmd) {
         let seq = self.submitted_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = self.cmd_tx.send((seq, cmd));
+        if let Some(ref tx) = self.cmd_tx {
+            let _ = tx.send((seq, cmd));
+        }
     }
 }
 

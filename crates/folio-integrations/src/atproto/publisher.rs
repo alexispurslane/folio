@@ -171,12 +171,21 @@ async fn publish_one_publication<R: AtprotoRpc>(
         did: rpc.did(),
     };
     let std_record = build_standard_document_record(&request.doc, blobs, &build_args);
-    let std_receipt = if is_update {
+    let std_res = if is_update {
         rpc.put_record(STANDARD_DOCUMENT_COLLECTION, &rkey, std_record)
-            .await?
+            .await
     } else {
         rpc.create_record(STANDARD_DOCUMENT_COLLECTION, Some(&rkey), std_record)
-            .await?
+            .await
+    };
+    let std_receipt = match std_res {
+        Ok(receipt) => receipt,
+        Err(err) => {
+            if !is_update && greengale_receipt.is_some() {
+                let _ = rpc.delete_record(GREENGALE_DOCUMENT_COLLECTION, &rkey).await;
+            }
+            return Err(err);
+        }
     };
 
     Ok(PublishedPostLink {

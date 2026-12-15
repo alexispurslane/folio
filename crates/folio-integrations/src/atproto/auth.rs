@@ -105,7 +105,9 @@ pub async fn resolve_handle_and_pds(
         let did = trimmed.to_owned();
         let doc = fetch_did_document(client, &did, cfg).await?;
         let pds_url = extract_pds_endpoint(&doc, cfg.endpoint_policy)?;
-        let handle = extract_handle_from_did_doc(&doc).unwrap_or_else(|| did.clone());
+        let handle = verify_did_doc_handle(client, &doc, &did, cfg)
+            .await
+            .unwrap_or_else(|| did.clone());
         return Ok((did, handle, pds_url));
     }
 
@@ -122,6 +124,18 @@ pub async fn resolve_handle_and_pds(
     }
     let pds_url = extract_pds_endpoint(&doc, cfg.endpoint_policy)?;
     Ok((did, handle, pds_url))
+}
+
+async fn verify_did_doc_handle(
+    client: &reqwest::Client,
+    doc: &Value,
+    expected_did: &str,
+    cfg: &AtprotoClientConfig,
+) -> Option<String> {
+    let cand = extract_handle_from_did_doc(doc)?;
+    validate_atproto_handle(&cand).ok()?;
+    let forward = resolve_handle_to_did(client, &cand, cfg).await.ok()?;
+    (forward == expected_did).then_some(cand)
 }
 
 fn validate_atproto_handle(handle: &str) -> Result<(), IntegrationError> {
@@ -857,12 +871,18 @@ pub async fn complete_atproto_oauth(
             ));
         }
     }
-    if let Some(ref granted_scope) = tok.scope
-        && !granted_scope.split_whitespace().any(|s| s == "atproto")
-    {
-        return Err(IntegrationError::Auth(format!(
-            "ATProto OAuth token scope `{granted_scope}` does not include required `atproto`"
-        )));
+    match tok.scope.as_deref() {
+        Some(granted_scope) if granted_scope.split_whitespace().any(|s| s == "atproto") => {}
+        Some(granted_scope) => {
+            return Err(IntegrationError::Auth(format!(
+                "ATProto OAuth token scope `{granted_scope}` does not include required `atproto`"
+            )));
+        }
+        None => {
+            return Err(IntegrationError::Auth(
+                "ATProto OAuth token response missing required `scope` containing `atproto`".into(),
+            ));
+        }
     }
     validate_atproto_did(&tok.sub, config.endpoint_policy)?;
     if tok.sub != did {
@@ -892,6 +912,39 @@ pub async fn complete_atproto_oauth(
         }),
         publications: Vec::new(),
     })
+}
+
+/// Revokes ATProto OAuth session tokens at the discovered `revocation_endpoint` (best-effort).
+pub async fn revoke_atproto_session(
+    client: &reqwest::Client,
+    session: &mut AtprotoAccountSession,
+    policy: EndpointPolicy,
+) -> Result<(), IntegrationError> {
+    let AtprotoCredentials::OAuth(ref mut oauth) = session.credentials else {
+        return Ok(());
+    };
+    let Some(ref rev_url) = oauth.revocation_endpoint.clone() else {
+        return Ok(());
+    };
+    let _ = validate_endpoint_url(rev_url, "ATProto revocation_endpoint", policy, false)?;
+    let dpop_key = DpopKeyPair::from_pkcs8_b64(&oauth.dpop_pkcs8_b64)?;
+    let token_to_revoke = oauth
+        .refresh_token
+        .as_deref()
+        .unwrap_or(oauth.access_token.as_str());
+    let form = [
+        ("client_id", oauth.client_id.as_str()),
+        ("token", token_to_revoke),
+    ];
+    let _ = Box::pin(post_form_with_dpop(
+        client,
+        rev_url,
+        &form,
+        &dpop_key,
+        &mut oauth.auth_dpop_nonce,
+    ))
+    .await;
+    Ok(())
 }
 
 async fn verify_subject_pds_issuer(

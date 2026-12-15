@@ -465,3 +465,101 @@ test("background.js enforces sender identity, blocks content scripts from custom
   assert.equal(imgRes.ok, true);
   assert.equal(imgRes.dataUri, "data:image/png;base64,AQID");
 });
+
+test("content.js retries HTTP 429 image upload with Retry-After before succeeding", async () => {
+  const validToken = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-";
+  let imageAttempts = 0;
+  const postedResults = [];
+  const sleepDelays = [];
+
+  const fakeBrowser = {
+    runtime: {
+      sendMessage(msg) {
+        if (msg.type === "folio:fetch_job") {
+          return Promise.resolve({
+            ok: true,
+            job: {
+              publication_url: "https://alexis.substack.com",
+              existing_draft_id: null,
+              title: "Retry Test",
+              subtitle: "",
+              draft_body: JSON.stringify({
+                type: "doc",
+                content: [{ type: "image2", attrs: { src: "folio-upload://p0" } }],
+              }),
+              images: [{ placeholder_id: "p0", mime_type: "image/png" }],
+            },
+          });
+        }
+        if (msg.type === "folio:fetch_image") {
+          return Promise.resolve({ ok: true, dataUri: "data:image/png;base64,AAAA" });
+        }
+        if (msg.type === "folio:post_result") {
+          postedResults.push(msg.payload);
+          return Promise.resolve({ ok: true });
+        }
+        return Promise.resolve({ ok: true });
+      },
+    },
+  };
+
+  const fakeWindow = {
+    location: {
+      origin: "https://alexis.substack.com",
+      pathname: "/publish/posts",
+      search: "",
+      hash: `#folio_job=45123:${validToken}`,
+      assign() {},
+    },
+    history: { replaceState() {} },
+    addEventListener() {},
+  };
+  const fakeDoc = { readyState: "complete", body: null, addEventListener() {} };
+
+  const context = vm.createContext({
+    window: fakeWindow,
+    document: fakeDoc,
+    browser: fakeBrowser,
+    FolioBridgeCore: core,
+    setTimeout(fn, ms) {
+      sleepDelays.push(ms);
+      fn();
+    },
+    fetch: async (url) => {
+      if (url === "/api/v1/user/profile/self") {
+        return { ok: true, status: 200, json: async () => ({ id: 42 }) };
+      }
+      if (url === "/api/v1/image") {
+        imageAttempts += 1;
+        if (imageAttempts === 1) {
+          return {
+            ok: false,
+            status: 429,
+            headers: { get: (k) => (k.toLowerCase() === "retry-after" ? "0.05" : null) },
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ url: "https://substackcdn.com/img.png", imageWidth: 10, imageHeight: 10 }),
+        };
+      }
+      if (url === "/api/v1/drafts") {
+        return { ok: true, status: 200, json: async () => ({ id: 99 }) };
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    },
+  });
+  context.globalThis = context;
+
+  const contentSrc = fs.readFileSync(path.join(EXT_DIR, "content.js"), "utf8");
+  vm.runInContext(contentSrc, context);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(imageAttempts, 2, "image upload must retry once after HTTP 429");
+  assert.ok(sleepDelays.includes(50), `expected Retry-After delay 50ms, got ${JSON.stringify(sleepDelays)}`);
+  assert.equal(postedResults.length, 1);
+  assert.equal(postedResults[0].ok, true);
+  assert.equal(postedResults[0].draft_id, "99");
+});

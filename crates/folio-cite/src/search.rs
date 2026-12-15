@@ -156,16 +156,7 @@ impl CitationSearchIndex {
     /// bookmark flag, and frecency so empty-query views show the highest-signal entries first.
     pub fn build(mut entries: Vec<BookmarkCitation>) -> Self {
         let now_secs = Utc::now().timestamp();
-        entries.sort_by(|a, b| {
-            let a_cited = !a.used_in_docs.is_empty();
-            let b_cited = !b.used_in_docs.is_empty();
-            b_cited
-                .cmp(&a_cited)
-                .then_with(|| b.is_bookmark.cmp(&a.is_bookmark))
-                .then_with(|| b.frecency.cmp(&a.frecency))
-                .then_with(|| b.last_visit_secs.cmp(&a.last_visit_secs))
-                .then_with(|| b.id.cmp(&a.id))
-        });
+        entries.sort_by(compare_entries_canonical);
 
         let mut overlay = CitationIndexOverlay::default();
         let mut by_key = HashMap::with_capacity(entries.len());
@@ -627,29 +618,51 @@ impl CitationSearchIndex {
     }
 
     fn empty_query_hits(&self, filter: LibraryFilter, limit: usize) -> Vec<SearchHit> {
-        let mut out = Vec::with_capacity(limit.min(self.len()));
-        for idx in 0..self.base.entries.len() {
-            if out.len() >= limit {
-                return out;
+        let mut candidates: Vec<(usize, &BookmarkCitation)> =
+            Vec::with_capacity(limit + self.overlay.overrides.len() + self.overlay.added.len());
+        let mut base_taken = 0usize;
+        for (idx, entry) in self.base.entries.iter().enumerate() {
+            if base_taken >= limit {
+                break;
             }
-            if let Some(e) = self.base_entry(idx)
-                && matches_library_filter(e, filter)
-            {
-                out.push(hit_from_entry(idx, e, u32::MAX - idx as u32));
+            if self.overlay.removed.contains(&idx) || self.overlay.overrides.contains_key(&idx) {
+                continue;
+            }
+            if matches_library_filter(entry, filter) {
+                candidates.push((idx, entry));
+                base_taken += 1;
+            }
+        }
+        for (&idx, item) in &self.overlay.overrides {
+            if !self.overlay.removed.contains(&idx) && matches_library_filter(&item.entry, filter) {
+                candidates.push((idx, &item.entry));
             }
         }
         let base_len = self.base.entries.len();
         for (a_idx, item) in self.overlay.added.iter().enumerate() {
-            if out.len() >= limit {
-                break;
-            }
             if matches_library_filter(&item.entry, filter) {
-                let idx = base_len + a_idx;
-                out.push(hit_from_entry(idx, &item.entry, u32::MAX - idx as u32));
+                candidates.push((base_len + a_idx, &item.entry));
             }
         }
-        out
+        candidates.sort_by(|(_, a), (_, b)| compare_entries_canonical(a, b));
+        candidates.truncate(limit);
+        candidates
+            .into_iter()
+            .enumerate()
+            .map(|(rank, (idx, e))| hit_from_entry(idx, e, u32::MAX - rank as u32))
+            .collect()
     }
+}
+
+fn compare_entries_canonical(a: &BookmarkCitation, b: &BookmarkCitation) -> std::cmp::Ordering {
+    let a_cited = !a.used_in_docs.is_empty();
+    let b_cited = !b.used_in_docs.is_empty();
+    b_cited
+        .cmp(&a_cited)
+        .then_with(|| b.is_bookmark.cmp(&a.is_bookmark))
+        .then_with(|| b.frecency.cmp(&a.frecency))
+        .then_with(|| b.last_visit_secs.cmp(&a.last_visit_secs))
+        .then_with(|| b.id.cmp(&a.id))
 }
 
 fn matches_library_filter(e: &BookmarkCitation, filter: LibraryFilter) -> bool {
@@ -753,7 +766,11 @@ fn score_added_slice(
 }
 
 fn build_haystack(e: &BookmarkCitation) -> String {
-    let mut s = String::with_capacity(e.title.len() + e.url.len() + e.folder.len() + 48);
+    let mut s = String::with_capacity(
+        e.cite_key.len() + e.title.len() + e.url.len() + e.folder.len() + 52,
+    );
+    s.push_str(&e.cite_key);
+    s.push(' ');
     s.push_str(&e.title);
     s.push(' ');
     s.push_str(&e.url);

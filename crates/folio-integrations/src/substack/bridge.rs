@@ -13,17 +13,19 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64_URL;
 use serde_json::{Value, json};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use url::{Host, Url};
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 256 * 1024;
+const MAX_CONCURRENT_CONNS: usize = 8;
+const MAX_BRIDGE_ERROR_CHARS: usize = 256;
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
-const STREAM_IO_TIMEOUT: Duration = Duration::from_secs(5);
-const READ_POLL_SLICE: Duration = Duration::from_millis(100);
+const STREAM_IO_TIMEOUT: Duration = Duration::from_secs(2);
+const READ_POLL_SLICE: Duration = Duration::from_millis(25);
 
 enum BridgeMode {
     Draft {
@@ -39,6 +41,20 @@ enum RequestOutcome {
     Continue,
     DraftDone(Result<SubstackBridgeResult, IntegrationError>),
     DiscoverDone(Result<Vec<DiscoveredSubstackPublication>, IntegrationError>),
+}
+
+struct BridgeSharedState {
+    port: u16,
+    token: String,
+    mode: Mutex<BridgeMode>,
+    cancel: Arc<AtomicBool>,
+    active_conns: AtomicUsize,
+}
+
+impl Drop for BridgeSharedState {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.token);
+    }
 }
 
 /// Ephemeral one-shot loopback bridge bound strictly to `127.0.0.1:0` with a single-use random
@@ -135,105 +151,174 @@ impl SubstackBridgeServer {
     /// Waits up to `timeout` for the companion extension to upload images, save the draft, and
     /// post back a verified [`SubstackBridgeResult`].
     pub fn wait_for_draft_result(
-        mut self,
+        self,
         timeout: Duration,
     ) -> Result<SubstackBridgeResult, IntegrationError> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if self.cancel.load(Ordering::Relaxed) {
-                return Err(IntegrationError::Protocol(
-                    "Substack publishing cancelled.".into(),
-                ));
-            }
-            if Instant::now() >= deadline {
-                return Err(IntegrationError::Protocol(
-                    "Timed out waiting for the Folio Substack browser extension.".into(),
-                ));
-            }
-            match self.listener.accept() {
-                Ok((mut stream, _)) => {
-                    if let RequestOutcome::DraftDone(res) =
-                        self.handle_connection(&mut stream, deadline)
-                    {
-                        return res;
-                    }
-                }
-                Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                    std::thread::sleep(POLL_INTERVAL);
-                }
-                Err(err) => return Err(IntegrationError::Io(err)),
-            }
+        match self.run_concurrent_wait_loop(
+            timeout,
+            "Substack publishing cancelled.",
+            "Timed out waiting for the Folio Substack browser extension.",
+        )? {
+            RequestOutcome::DraftDone(res) => res,
+            _ => Err(IntegrationError::Protocol(
+                "Unexpected bridge completion outcome.".into(),
+            )),
         }
     }
 
     /// Waits up to `timeout` for the companion extension to return discovered publications.
     pub fn wait_for_discover_result(
-        mut self,
+        self,
         timeout: Duration,
     ) -> Result<Vec<DiscoveredSubstackPublication>, IntegrationError> {
+        match self.run_concurrent_wait_loop(
+            timeout,
+            "Substack browser detection cancelled.",
+            "Timed out waiting for Substack browser detection.",
+        )? {
+            RequestOutcome::DiscoverDone(res) => res,
+            _ => Err(IntegrationError::Protocol(
+                "Unexpected bridge completion outcome.".into(),
+            )),
+        }
+    }
+
+    fn run_concurrent_wait_loop(
+        self,
+        timeout: Duration,
+        cancel_msg: &str,
+        timeout_msg: &str,
+    ) -> Result<RequestOutcome, IntegrationError> {
+        let listener = self.listener.try_clone()?;
+        let shared = Arc::new(BridgeSharedState {
+            port: self.port,
+            token: self.token.clone(),
+            mode: Mutex::new(match self.mode {
+                BridgeMode::Discover => BridgeMode::Discover,
+                BridgeMode::Draft {
+                    ref payload,
+                    ref expected_host,
+                    ref paired_substack_host,
+                    job_fetched,
+                } => BridgeMode::Draft {
+                    payload: payload.clone(),
+                    expected_host: expected_host.clone(),
+                    paired_substack_host: paired_substack_host.clone(),
+                    job_fetched,
+                },
+            }),
+            cancel: Arc::clone(&self.cancel),
+            active_conns: AtomicUsize::new(0),
+        });
+        let (done_tx, done_rx) = mpsc::channel::<RequestOutcome>();
         let deadline = Instant::now() + timeout;
+
         loop {
-            if self.cancel.load(Ordering::Relaxed) {
-                return Err(IntegrationError::Protocol(
-                    "Substack browser detection cancelled.".into(),
-                ));
+            if let Ok(outcome) = done_rx.try_recv() {
+                shared.cancel.store(true, Ordering::Relaxed);
+                return Ok(outcome);
+            }
+            if shared.cancel.load(Ordering::Relaxed) {
+                return Err(IntegrationError::Protocol(cancel_msg.into()));
             }
             if Instant::now() >= deadline {
-                return Err(IntegrationError::Protocol(
-                    "Timed out waiting for Substack browser detection.".into(),
-                ));
+                shared.cancel.store(true, Ordering::Relaxed);
+                return Err(IntegrationError::Protocol(timeout_msg.into()));
             }
-            match self.listener.accept() {
-                Ok((mut stream, _)) => {
-                    if let RequestOutcome::DiscoverDone(res) =
-                        self.handle_connection(&mut stream, deadline)
-                    {
-                        return res;
-                    }
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    spawn_bridge_connection_worker(
+                        stream,
+                        Arc::clone(&shared),
+                        done_tx.clone(),
+                        deadline,
+                    );
                 }
                 Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                    std::thread::sleep(POLL_INTERVAL);
+                    if let Ok(outcome) = done_rx.recv_timeout(POLL_INTERVAL) {
+                        shared.cancel.store(true, Ordering::Relaxed);
+                        return Ok(outcome);
+                    }
                 }
-                Err(err) => return Err(IntegrationError::Io(err)),
+                Err(err) => {
+                    shared.cancel.store(true, Ordering::Relaxed);
+                    return Err(IntegrationError::Io(err));
+                }
             }
         }
     }
+}
 
-    fn handle_connection(
-        &mut self,
-        stream: &mut TcpStream,
-        server_deadline: Instant,
-    ) -> RequestOutcome {
-        let _ = stream.set_nonblocking(false);
-        let conn_deadline = (Instant::now() + STREAM_IO_TIMEOUT).min(server_deadline);
-        let write_timeout = conn_deadline
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_millis(1));
-        let _ = stream.set_write_timeout(Some(write_timeout));
-
-        let expected_host = format!("127.0.0.1:{}", self.port);
-        let req = match read_http_request(stream, &expected_host, conn_deadline, &self.cancel) {
-            Ok(req) => req,
-            Err(code) => {
-                write_json_response(stream, code, &json!({ "error": "invalid request" }));
-                return RequestOutcome::Continue;
+fn spawn_bridge_connection_worker(
+    mut stream: TcpStream,
+    shared: Arc<BridgeSharedState>,
+    done_tx: mpsc::Sender<RequestOutcome>,
+    server_deadline: Instant,
+) {
+    let prev = shared.active_conns.fetch_add(1, Ordering::AcqRel);
+    if prev >= MAX_CONCURRENT_CONNS {
+        shared.active_conns.fetch_sub(1, Ordering::AcqRel);
+        write_json_response(&mut stream, 503, &json!({ "error": "bridge busy" }));
+        return;
+    }
+    let shared_bg = Arc::clone(&shared);
+    let spawned = std::thread::Builder::new()
+        .name("folio-substack-conn".into())
+        .spawn(move || {
+            let outcome = handle_shared_connection(&shared_bg, &mut stream, server_deadline);
+            shared_bg.active_conns.fetch_sub(1, Ordering::AcqRel);
+            if !matches!(outcome, RequestOutcome::Continue) {
+                let _ = done_tx.send(outcome);
             }
-        };
+        });
+    if spawned.is_err() {
+        shared.active_conns.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
-        if !is_allowed_origin(req.origin.as_deref()) {
-            write_json_response(stream, 403, &json!({ "error": "forbidden origin" }));
+fn handle_shared_connection(
+    shared: &BridgeSharedState,
+    stream: &mut TcpStream,
+    server_deadline: Instant,
+) -> RequestOutcome {
+    let _ = stream.set_nonblocking(false);
+    let conn_deadline = (Instant::now() + STREAM_IO_TIMEOUT).min(server_deadline);
+    let write_timeout = conn_deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(1));
+    let _ = stream.set_write_timeout(Some(write_timeout));
+
+    let expected_host = format!("127.0.0.1:{}", shared.port);
+    let req = match read_http_request(stream, &expected_host, conn_deadline, &shared.cancel) {
+        Ok(req) => req,
+        Err(code) => {
+            write_json_response(stream, code, &json!({ "error": "invalid request" }));
             return RequestOutcome::Continue;
         }
-        if !token_matches(&self.token, req.token.as_deref()) {
-            write_json_response(stream, 403, &json!({ "error": "unauthorized" }));
-            return RequestOutcome::Continue;
-        }
+    };
 
-        self.dispatch_request(stream, &req)
+    if !is_allowed_origin(req.origin.as_deref()) {
+        write_json_response(stream, 403, &json!({ "error": "forbidden origin" }));
+        return RequestOutcome::Continue;
+    }
+    if !token_matches(&shared.token, req.token.as_deref()) {
+        write_json_response(stream, 403, &json!({ "error": "unauthorized" }));
+        return RequestOutcome::Continue;
     }
 
-    fn dispatch_request(&mut self, stream: &mut TcpStream, req: &ParsedRequest) -> RequestOutcome {
-        match (&mut self.mode, req.method.as_str(), req.path.as_str()) {
+    let mut mode = shared
+        .mode
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    dispatch_bridge_request(&mut mode, stream, &req)
+}
+
+fn dispatch_bridge_request(
+    mode: &mut BridgeMode,
+    stream: &mut TcpStream,
+    req: &ParsedRequest,
+) -> RequestOutcome {
+    match (mode, req.method.as_str(), req.path.as_str()) {
             (
                 BridgeMode::Draft {
                     payload,
@@ -304,10 +389,9 @@ impl SubstackBridgeServer {
             (BridgeMode::Discover, "POST", "/v1/discover") => {
                 handle_discover_post(stream, &req.body)
             }
-            _ => {
-                write_json_response(stream, 404, &json!({ "error": "not found" }));
-                RequestOutcome::Continue
-            }
+        _ => {
+            write_json_response(stream, 404, &json!({ "error": "not found" }));
+            RequestOutcome::Continue
         }
     }
 }
@@ -551,6 +635,34 @@ fn is_verified_substack_result_url(
     true
 }
 
+fn sanitize_bridge_error_message(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_BRIDGE_ERROR_CHARS));
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        let mapped = if ch == '\n' || ch == '\r' || ch == '\t' {
+            ' '
+        } else if ch.is_control() {
+            continue;
+        } else {
+            ch
+        };
+        if mapped == ' ' {
+            if prev_space || out.is_empty() {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        if out.chars().count() >= MAX_BRIDGE_ERROR_CHARS {
+            out.push('…');
+            break;
+        }
+        out.push(mapped);
+    }
+    out.trim_end().to_owned()
+}
+
 fn parse_bridge_ok_json(
     stream: &mut TcpStream,
     body: &[u8],
@@ -566,10 +678,9 @@ fn parse_bridge_ok_json(
     let msg = val
         .get("error")
         .and_then(Value::as_str)
-        .map(str::trim)
+        .map(sanitize_bridge_error_message)
         .filter(|s| !s.is_empty())
-        .unwrap_or(default_error)
-        .to_owned();
+        .unwrap_or_else(|| default_error.to_owned());
     write_json_response(stream, 200, &json!({ "received": true }));
     Some(Err(IntegrationError::Protocol(msg)))
 }
@@ -687,7 +798,23 @@ fn status_reason(status: u16) -> &'static str {
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
         501 => "Not Implemented",
+        503 => "Service Unavailable",
         _ => "Error",
+    }
+}
+
+fn sanitize_content_type(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let valid = !trimmed.is_empty()
+        && trimmed.len() <= 128
+        && trimmed.contains('/')
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'.' | b'+' | b'_'));
+    if valid {
+        trimmed
+    } else {
+        "application/octet-stream"
     }
 }
 
@@ -698,8 +825,9 @@ fn write_json_response(stream: &mut TcpStream, status: u16, value: &Value) {
 
 fn write_binary_response(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) {
     let reason = status_reason(status);
+    let safe_ct = sanitize_content_type(content_type);
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {safe_ct}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(head.as_bytes());

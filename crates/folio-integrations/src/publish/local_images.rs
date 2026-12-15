@@ -238,11 +238,17 @@ fn validate_svg_bytes(bytes: &[u8]) -> Option<(u32, u32)> {
             rest = after[end + 3..].trim_start();
             continue;
         }
-        if let Some(after) = rest.strip_prefix("<!DOCTYPE")
-            && let Some(end) = after.find('>')
-        {
+        if let Some(after) = rest.strip_prefix("<!DOCTYPE") {
+            let end = after.find('>')?;
+            // Reject internal DTD subsets (`<!DOCTYPE svg [ <!ENTITY ...> ]>`) completely.
+            if after[..end].contains('[') {
+                return None;
+            }
             rest = after[end + 1..].trim_start();
             continue;
+        }
+        if rest.starts_with("<!ENTITY") || rest.starts_with("<!ELEMENT") {
+            return None;
         }
         break;
     }

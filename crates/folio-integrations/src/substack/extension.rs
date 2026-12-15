@@ -275,11 +275,33 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<(), String> {
     {
         return Ok(());
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("asset");
+    let tmp = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        std::io::Write::write_all(&mut f, bytes)?;
+        f.sync_all()?;
+        fs::rename(&tmp, path)
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("failed to write {}: {err}", path.display()));
     }
-    fs::write(path, bytes).map_err(|e| format!("failed to write {}: {e}", path.display()))
+    Ok(())
 }
 
 fn build_embedded_gecko_xpi() -> Result<Vec<u8>, String> {
@@ -291,26 +313,41 @@ fn build_embedded_gecko_xpi() -> Result<Vec<u8>, String> {
 }
 
 fn build_gecko_manifest(raw: &str) -> Result<Vec<u8>, String> {
-    let needle = "    \"service_worker\": \"background.js\",\n";
-    if !raw.contains(needle) {
+    let mut root: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid extension manifest JSON: {e}"))?;
+    let bg = root
+        .get_mut("background")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(|| "extension manifest missing background object".to_owned())?;
+    if bg.remove("service_worker").is_none() {
         return Err("extension manifest missing background.service_worker entry".to_owned());
     }
-    Ok(raw.replacen(needle, "", 1).into_bytes())
+    let mut out = serde_json::to_string_pretty(&root)
+        .map_err(|e| format!("serialize gecko manifest failed: {e}"))?;
+    out.push('\n');
+    Ok(out.into_bytes())
 }
 
 fn build_chrome_manifest(raw: &str) -> Result<Vec<u8>, String> {
-    let gecko_block = "  \"browser_specific_settings\": {\n    \"gecko\": {\n      \"id\": \"folio-substack-bridge@alexispurslane.github.io\",\n      \"strict_min_version\": \"121.0\"\n    }\n  },\n";
-    let scripts_block = ",\n    \"scripts\": [\n      \"bridge_core.js\",\n      \"background.js\"\n    ]";
-    if !raw.contains(gecko_block) {
+    let mut root: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid extension manifest JSON: {e}"))?;
+    let obj = root
+        .as_object_mut()
+        .ok_or_else(|| "extension manifest root is not a JSON object".to_owned())?;
+    if obj.remove("browser_specific_settings").is_none() {
         return Err("extension manifest missing browser_specific_settings block".to_owned());
     }
-    if !raw.contains(scripts_block) {
+    let bg = obj
+        .get_mut("background")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(|| "extension manifest missing background object".to_owned())?;
+    if bg.remove("scripts").is_none() {
         return Err("extension manifest missing background.scripts block".to_owned());
     }
-    Ok(raw
-        .replacen(gecko_block, "", 1)
-        .replacen(scripts_block, "", 1)
-        .into_bytes())
+    let mut out = serde_json::to_string_pretty(&root)
+        .map_err(|e| format!("serialize chrome manifest failed: {e}"))?;
+    out.push('\n');
+    Ok(out.into_bytes())
 }
 
 fn find_zip_eocd(bytes: &[u8]) -> Option<usize> {

@@ -44,6 +44,8 @@ struct SyncBatchContext<'a> {
     ignored_domains: HashSet<String>,
     /// Loaded lazily only if this sync batch actually inserts a new citation row.
     existing_keys: Option<HashSet<String>>,
+    /// Per-base next collision suffix counter so batch key allocation stays amortized O(1).
+    base_counters: HashMap<String, usize>,
     stats: SyncStats,
 }
 
@@ -60,7 +62,19 @@ impl SyncBatchContext<'_> {
             .existing_keys
             .as_mut()
             .expect("existing_keys initialized directly above");
-        let key = generate_unique_cite_key(title, url, keys);
+        let base = build_cite_key_base(title, url);
+        let key = if !keys.contains(&base) {
+            base
+        } else {
+            let n = self.base_counters.entry(base.clone()).or_insert(2);
+            loop {
+                let candidate = format!("{base}-{n}");
+                *n += 1;
+                if !keys.contains(&candidate) {
+                    break candidate;
+                }
+            }
+        };
         keys.insert(key.clone());
         Ok(key)
     }
@@ -84,12 +98,33 @@ pub struct CitationStore {
 impl CitationStore {
     /// Opens or initializes a persistent SQLite database in WAL mode at `path`.
     pub fn open(path: &Path) -> Result<Self, CiteError> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
         }
         let conn = Connection::open(path)?;
         let store = Self { conn };
         store.init_schema(true)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            for suffix in ["-wal", "-shm"] {
+                let mut peer = path.as_os_str().to_os_string();
+                peer.push(suffix);
+                let peer_path = std::path::PathBuf::from(peer);
+                if peer_path.exists() {
+                    let _ =
+                        std::fs::set_permissions(&peer_path, std::fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
         Ok(store)
     }
 
@@ -102,6 +137,7 @@ impl CitationStore {
     }
 
     fn init_schema(&self, enable_wal: bool) -> Result<(), CiteError> {
+        self.conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
         if enable_wal {
             self.conn
                 .execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
@@ -134,6 +170,11 @@ impl CitationStore {
                 frecency INTEGER NOT NULL DEFAULT 0,
                 source TEXT NOT NULL DEFAULT 'bookmark'
             );
+
+            CREATE INDEX IF NOT EXISTS idx_citations_ranking
+                ON citations(is_bookmark DESC, frecency DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_citations_source
+                ON citations(source);
 
             CREATE TABLE IF NOT EXISTS document_usages (
                 cite_key TEXT NOT NULL,
@@ -266,6 +307,7 @@ impl CitationStore {
             ignored_urls,
             ignored_domains,
             existing_keys: None,
+            base_counters: HashMap::new(),
             stats: SyncStats {
                 inserted: 0,
                 updated: 0,
@@ -599,25 +641,45 @@ impl CitationStore {
         ctx.finish()
     }
 
-    /// Permanently removes a specific URL from the archive and records an ignore rule so
-    /// future Firefox Sync passes never re-import it.
+    /// Permanently removes a specific URL (including trailing-slash variants) and its usage rows
+    /// from the archive, recording an ignore rule so future sync passes never re-import it.
     pub fn forget_url(&mut self, url: &str) -> Result<usize, CiteError> {
         let trimmed = url.trim();
         if trimmed.is_empty() {
             return Ok(0);
         }
+        let stripped = trimmed.trim_end_matches('/');
+        let with_slash = format!("{stripped}/");
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT OR IGNORE INTO ignored_rules (kind, pattern) VALUES ('url', ?1)",
-            params![trimmed],
+            params![stripped],
         )?;
-        let removed = tx.execute("DELETE FROM citations WHERE url = ?1", params![trimmed])?;
+        let keys: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT cite_key FROM citations WHERE url = ?1 OR url = ?2 OR url = ?3",
+            )?;
+            let rows = stmt.query_map(params![trimmed, stripped, with_slash], |r| {
+                r.get::<_, String>(0)
+            })?;
+            rows.flatten().collect()
+        };
+        for key in &keys {
+            tx.execute(
+                "DELETE FROM document_usages WHERE cite_key = ?1",
+                params![key],
+            )?;
+        }
+        let removed = tx.execute(
+            "DELETE FROM citations WHERE url = ?1 OR url = ?2 OR url = ?3",
+            params![trimmed, stripped, with_slash],
+        )?;
         tx.commit()?;
         Ok(removed)
     }
 
-    /// Permanently removes every archived entry matching `domain` (or its subdomains) and
-    /// records a permanent domain ignore rule so future syncs skip that site.
+    /// Permanently removes every archived entry matching `domain` (or its subdomains), cleans up
+    /// orphaned usage rows and subdomain favicons, and records a permanent domain ignore rule.
     pub fn forget_domain(&mut self, domain_or_url: &str) -> Result<usize, CiteError> {
         let dom = normalize_domain(domain_or_url);
         if dom.is_empty() {
@@ -629,23 +691,34 @@ impl CitationStore {
             params![dom],
         )?;
 
-        let mut to_delete: Vec<i64> = Vec::new();
+        let mut to_delete: Vec<(i64, String)> = Vec::new();
         {
-            let mut stmt = tx.prepare("SELECT id, url FROM citations")?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-            for (id, url) in rows.flatten() {
+            let mut stmt = tx.prepare("SELECT id, cite_key, url FROM citations")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for (id, cite_key, url) in rows.flatten() {
                 if domain_matches(&url, &dom) {
-                    to_delete.push(id);
+                    to_delete.push((id, cite_key));
                 }
             }
         }
         let mut removed = 0usize;
-        for id in to_delete {
+        for (id, cite_key) in to_delete {
+            tx.execute(
+                "DELETE FROM document_usages WHERE cite_key = ?1",
+                params![cite_key],
+            )?;
             removed += tx.execute("DELETE FROM citations WHERE id = ?1", params![id])?;
         }
+        let sub_pattern = format!("%.{}", dom);
         let _ = tx.execute(
-            "DELETE FROM domain_favicons WHERE domain = ?1",
-            params![dom],
+            "DELETE FROM domain_favicons WHERE domain = ?1 OR domain LIKE ?2",
+            params![dom, sub_pattern],
         );
         tx.commit()?;
         Ok(removed)
@@ -1058,14 +1131,7 @@ where
     }
 }
 
-fn generate_unique_cite_key(title: &str, url: &str, existing: &HashSet<String>) -> String {
-    generate_unique_cite_key_with(title, url, |k| existing.contains(k))
-}
-
-fn generate_unique_cite_key_with<F>(title: &str, url: &str, key_exists: F) -> String
-where
-    F: Fn(&str) -> bool,
-{
+fn build_cite_key_base(title: &str, url: &str) -> String {
     let host = extract_domain_slug(url);
     let words: Vec<String> = title
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -1080,7 +1146,7 @@ where
         .map(|w| w.to_ascii_lowercase())
         .collect();
 
-    let base = if words.is_empty() {
+    if words.is_empty() {
         if host.is_empty() {
             "ref".to_owned()
         } else {
@@ -1090,8 +1156,18 @@ where
         words.join("-")
     } else {
         format!("{host}-{}", words.join("-"))
-    };
+    }
+}
 
+fn generate_unique_cite_key(title: &str, url: &str, existing: &HashSet<String>) -> String {
+    generate_unique_cite_key_with(title, url, |k| existing.contains(k))
+}
+
+fn generate_unique_cite_key_with<F>(title: &str, url: &str, key_exists: F) -> String
+where
+    F: Fn(&str) -> bool,
+{
+    let base = build_cite_key_base(title, url);
     if !key_exists(&base) {
         return base;
     }

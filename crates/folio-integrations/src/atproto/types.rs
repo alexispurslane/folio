@@ -363,4 +363,12 @@ pub trait AtprotoRpc {
         rkey: &str,
         record: Value,
     ) -> impl Future<Output = Result<RecordWriteReceipt, IntegrationError>>;
+
+    fn delete_record(
+        &mut self,
+        _collection: &str,
+        _rkey: &str,
+    ) -> impl Future<Output = Result<(), IntegrationError>> {
+        async { Ok(()) }
+    }
 }
