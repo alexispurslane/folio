@@ -21,8 +21,27 @@ pub const AUTOSAVE_IO_BUDGET_MS: u64 = 200;
 /// `AUTOSAVE_FLUSH_DELAY_MS + AUTOSAVE_IO_BUDGET_MS == CRASH_LOSS_BOUND_MS`.
 pub const AUTOSAVE_FLUSH_DELAY_MS: u64 = CRASH_LOSS_BOUND_MS - AUTOSAVE_IO_BUDGET_MS;
 
+/// Initial retry backoff (in milliseconds) after a failed autosave flush.
+pub const AUTOSAVE_RETRY_BASE_MS: u64 = AUTOSAVE_IO_BUDGET_MS;
+
+/// Maximum exponential retry backoff (in milliseconds) after repeated autosave flush failures.
+pub const AUTOSAVE_RETRY_MAX_MS: u64 = 30_000;
+
 const _: () = assert!(AUTOSAVE_IO_BUDGET_MS <= AUTOSAVE_FLUSH_DELAY_MS);
 const _: () = assert!(AUTOSAVE_FLUSH_DELAY_MS + AUTOSAVE_IO_BUDGET_MS == CRASH_LOSS_BOUND_MS);
+const _: () = assert!(AUTOSAVE_RETRY_BASE_MS > 0 && AUTOSAVE_RETRY_BASE_MS <= AUTOSAVE_RETRY_MAX_MS);
+
+/// Computes the exponential retry backoff delay in milliseconds for `consecutive_failures`.
+#[must_use]
+pub fn autosave_retry_backoff_ms(consecutive_failures: u32) -> u64 {
+    if consecutive_failures == 0 {
+        return 0;
+    }
+    let shift = consecutive_failures.saturating_sub(1).min(30);
+    AUTOSAVE_RETRY_BASE_MS
+        .saturating_mul(1u64 << shift)
+        .min(AUTOSAVE_RETRY_MAX_MS)
+}
 
 static NEXT_ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -46,11 +65,14 @@ pub enum AutosaveState {
     DirtyPending {
         oldest_unautosaved_ms: u64,
         dirty_version: u64,
+        retry_after_ms: Option<u64>,
+        consecutive_failures: u32,
     },
     Autosaving {
         oldest_unautosaved_ms: u64,
         target_version: u64,
         next_oldest_unautosaved_ms: Option<u64>,
+        consecutive_failures: u32,
     },
     Autosaved {
         saved_version: u64,
@@ -61,37 +83,46 @@ pub enum AutosaveState {
 impl AutosaveState {
     /// Records a committed user edit at `now_ms` producing buffer `doc_version`.
     ///
-    /// Preserves `oldest_unautosaved_ms` when already `DirtyPending`, and keeps
-    /// `next_oldest_unautosaved_ms` sticky when edits arrive mid-flush (`Autosaving`),
-    /// so continuous typing can never starve the bounded flush deadline.
+    /// Preserves `oldest_unautosaved_ms` (and any active retry backoff) when already
+    /// `DirtyPending`, and keeps `next_oldest_unautosaved_ms` sticky when edits arrive
+    /// mid-flush (`Autosaving`), so continuous typing can never starve the bounded flush
+    /// deadline or reset failure backoff into a retry storm.
     #[must_use]
     pub fn on_edit(self, now_ms: u64, doc_version: u64) -> Self {
         match self {
             Self::Clean | Self::Autosaved { .. } => Self::DirtyPending {
                 oldest_unautosaved_ms: now_ms,
                 dirty_version: doc_version,
+                retry_after_ms: None,
+                consecutive_failures: 0,
             },
             Self::DirtyPending {
                 oldest_unautosaved_ms,
+                retry_after_ms,
+                consecutive_failures,
                 ..
             } => Self::DirtyPending {
                 oldest_unautosaved_ms,
                 dirty_version: doc_version,
+                retry_after_ms,
+                consecutive_failures,
             },
             Self::Autosaving {
                 oldest_unautosaved_ms,
                 target_version,
                 next_oldest_unautosaved_ms,
+                consecutive_failures,
             } => Self::Autosaving {
                 oldest_unautosaved_ms,
                 target_version,
                 next_oldest_unautosaved_ms: next_oldest_unautosaved_ms.or(Some(now_ms)),
+                consecutive_failures,
             },
         }
     }
 
     /// Returns `true` when `autosave_enabled` is on and `now_ms` has reached
-    /// `oldest_unautosaved_ms + AUTOSAVE_FLUSH_DELAY_MS`.
+    /// `deadline_ms()` (`max(oldest_unautosaved_ms + AUTOSAVE_FLUSH_DELAY_MS, retry_after_ms)`).
     #[must_use]
     pub fn is_flush_due(self, now_ms: u64, autosave_enabled: bool) -> bool {
         if !autosave_enabled {
@@ -100,14 +131,22 @@ impl AutosaveState {
         self.deadline_ms().is_some_and(|deadline| now_ms >= deadline)
     }
 
-    /// Returns the flush start deadline (`oldest_unautosaved_ms + AUTOSAVE_FLUSH_DELAY_MS`).
+    /// Returns the flush start deadline (`oldest_unautosaved_ms + AUTOSAVE_FLUSH_DELAY_MS`,
+    /// bounded below by any active exponential retry backoff after I/O failures).
     #[must_use]
     pub fn deadline_ms(self) -> Option<u64> {
         match self {
             Self::DirtyPending {
                 oldest_unautosaved_ms,
+                retry_after_ms,
                 ..
-            } => Some(oldest_unautosaved_ms.saturating_add(AUTOSAVE_FLUSH_DELAY_MS)),
+            } => {
+                let base_deadline = oldest_unautosaved_ms.saturating_add(AUTOSAVE_FLUSH_DELAY_MS);
+                Some(match retry_after_ms {
+                    Some(retry_ms) => base_deadline.max(retry_ms),
+                    None => base_deadline,
+                })
+            }
             Self::Clean | Self::Autosaving { .. } | Self::Autosaved { .. } => None,
         }
     }
@@ -118,11 +157,13 @@ impl AutosaveState {
         match self {
             Self::DirtyPending {
                 oldest_unautosaved_ms,
+                consecutive_failures,
                 ..
             } => Self::Autosaving {
                 oldest_unautosaved_ms,
                 target_version: snapshot_version,
                 next_oldest_unautosaved_ms: None,
+                consecutive_failures,
             },
             other => other,
         }
@@ -141,6 +182,7 @@ impl AutosaveState {
             oldest_unautosaved_ms,
             target_version,
             next_oldest_unautosaved_ms,
+            consecutive_failures,
         } = self
         else {
             return self;
@@ -149,9 +191,13 @@ impl AutosaveState {
             return self;
         }
         if !ok {
+            let failures = consecutive_failures.saturating_add(1);
+            let backoff = autosave_retry_backoff_ms(failures);
             return Self::DirtyPending {
                 oldest_unautosaved_ms,
                 dirty_version: current_doc_version,
+                retry_after_ms: Some(completed_at_ms.saturating_add(backoff)),
+                consecutive_failures: failures,
             };
         }
         if current_doc_version == flushed_version && next_oldest_unautosaved_ms.is_none() {
@@ -163,6 +209,8 @@ impl AutosaveState {
             Self::DirtyPending {
                 oldest_unautosaved_ms: next_oldest_unautosaved_ms.unwrap_or(completed_at_ms),
                 dirty_version: current_doc_version,
+                retry_after_ms: None,
+                consecutive_failures: 0,
             }
         }
     }
@@ -319,12 +367,15 @@ pub fn untitled_autosave_filename(slot_id: &str) -> String {
     crate::doc_sidecar::DocumentKey::untitled(slot_id).autosave_filename()
 }
 
+pub(crate) fn is_valid_untitled_slot(slot: &str) -> bool {
+    !slot.is_empty()
+        && !slot.contains(['.', '/', '\\'])
+        && !slot.chars().any(char::is_control)
+}
+
 pub(crate) fn parse_untitled_slot_with_suffix<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
     let slot = name.strip_prefix("untitled-")?.strip_suffix(suffix)?;
-    if slot.is_empty() || slot.contains(['.', '/', '\\']) {
-        return None;
-    }
-    Some(slot)
+    is_valid_untitled_slot(slot).then_some(slot)
 }
 
 /// Extracts `<slot_id>` from `untitled-<slot_id>.md`, returning `None` for non-matching names.
@@ -380,6 +431,12 @@ pub fn list_untitled_autosaves(autosave_dir: &Path) -> Vec<(String, PathBuf)> {
     list_untitled_entries_with_suffix(autosave_dir, ".md")
 }
 
+pub(crate) fn normalized_parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 pub(crate) fn sync_parent_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -398,25 +455,28 @@ pub(crate) fn sync_parent_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Atomically writes `bytes` to `target` via a same-directory temporary file, optional mtime
-/// stamp, `sync_all()`, `fs::rename`, and parent-directory `sync_all()`.
+/// Atomically writes `bytes` to `target` via a same-directory temporary file (with owner-only
+/// `0o600` permissions on Unix), optional mtime stamp, `sync_all()`, `fs::rename`, and
+/// parent-directory `sync_all()`.
 pub fn atomic_write_bytes(
     target: &Path,
     bytes: &[u8],
     mtime: Option<SystemTime>,
 ) -> io::Result<()> {
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    if !parent.as_os_str().is_empty() {
-        fs::create_dir_all(parent)?;
-    }
+    let parent = normalized_parent_dir(target);
+    fs::create_dir_all(parent)?;
     let seq = NEXT_ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".folio-autosave-{}-{seq}.tmp", std::process::id()));
 
     let write_res = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
+        let mut open_opts = OpenOptions::new();
+        open_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open_opts.mode(0o600);
+        }
+        let mut file = open_opts.open(&tmp_path)?;
         file.write_all(bytes)?;
         if let Some(stamp) = mtime {
             file.set_modified(stamp)?;
@@ -434,38 +494,76 @@ pub fn atomic_write_bytes(
     write_res
 }
 
-/// Atomically writes a path-backed or untitled autosave file and, when `base_sha256` is
-/// supplied, its companion `.meta` base-hash sidecar (writing `.meta` before `.md` so a crash
-/// never leaves a new `.md` without its base digest).
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Atomically writes a path-backed or untitled autosave file and, when a valid 64-hex
+/// `base_sha256` is supplied, writes its companion `.meta` sidecar *after* `.md` with both
+/// `base_sha256` and `autosave_sha256` so a mid-flush crash can never pair a new base hash
+/// with a stale `.md` draft.
 pub fn atomic_write_autosave(
     autosave_md_path: &Path,
     markdown_bytes: &[u8],
     base_sha256: Option<&str>,
     mtime: Option<SystemTime>,
 ) -> io::Result<()> {
-    if let Some(hash) = base_sha256 {
-        let meta_path = autosave_meta_path(autosave_md_path);
-        let meta_body = format!("base_sha256={hash}\n");
+    atomic_write_bytes(autosave_md_path, markdown_bytes, mtime)?;
+    let meta_path = autosave_meta_path(autosave_md_path);
+    if let Some(hash) = base_sha256
+        .map(str::trim)
+        .filter(|h| is_valid_sha256_hex(h))
+    {
+        let autosave_hash = sha256_hex(markdown_bytes);
+        let meta_body = format!(
+            "base_sha256={}\nautosave_sha256={autosave_hash}\n",
+            hash.to_ascii_lowercase()
+        );
         atomic_write_bytes(&meta_path, meta_body.as_bytes(), mtime)?;
+    } else if meta_path.exists() {
+        let _ = fs::remove_file(&meta_path);
+        let _ = sync_parent_dir(normalized_parent_dir(&meta_path));
     }
-    atomic_write_bytes(autosave_md_path, markdown_bytes, mtime)
+    Ok(())
 }
 
-fn read_meta_base_sha256(meta_path: &Path) -> Option<String> {
+struct AutosaveMeta {
+    base_sha256: String,
+    autosave_sha256: Option<String>,
+}
+
+fn read_autosave_meta(meta_path: &Path) -> Option<AutosaveMeta> {
     let text = fs::read_to_string(meta_path).ok()?;
+    let mut base_sha256 = None;
+    let mut autosave_sha256 = None;
     for line in text.lines() {
         if let Some(val) = line.strip_prefix("base_sha256=") {
-            return Some(val.trim().to_owned());
+            let trimmed = val.trim();
+            if is_valid_sha256_hex(trimmed) {
+                base_sha256 = Some(trimmed.to_ascii_lowercase());
+            } else {
+                return None;
+            }
+        } else if let Some(val) = line.strip_prefix("autosave_sha256=") {
+            let trimmed = val.trim();
+            if is_valid_sha256_hex(trimmed) {
+                autosave_sha256 = Some(trimmed.to_ascii_lowercase());
+            } else {
+                return None;
+            }
         }
     }
-    None
+    Some(AutosaveMeta {
+        base_sha256: base_sha256?,
+        autosave_sha256,
+    })
 }
 
 /// Decides whether to restore or discard `autosave_path` when opening `target_path`.
 ///
-/// Prefers the companion `.meta` base-file SHA-256 comparison (immune to 1-second filesystem
-/// mtime granularity and backward NTP clock skew), falling back to `autosave_mtime > file_mtime`
-/// when no `.meta` sidecar is present.
+/// Prefers the companion `.meta` base-file and autosave-file SHA-256 comparison (immune to
+/// 1-second filesystem mtime granularity, backward NTP clock skew, and torn two-file crash
+/// windows), falling back to `autosave_mtime > file_mtime` when `.meta` is absent or malformed.
 #[must_use]
 pub fn decide_autosave_on_open(
     target_path: &Path,
@@ -475,10 +573,18 @@ pub fn decide_autosave_on_open(
         return AutosaveOpenDecision::UseTarget;
     }
     let meta_path = autosave_meta_path(autosave_path);
-    if let Some(base_hash) = read_meta_base_sha256(&meta_path) {
+    if let Some(meta) = read_autosave_meta(&meta_path) {
+        if let Some(expected_auto_hash) = meta.autosave_sha256 {
+            let Ok(auto_bytes) = fs::read(autosave_path) else {
+                return AutosaveOpenDecision::UseTarget;
+            };
+            if sha256_hex(&auto_bytes) != expected_auto_hash {
+                return AutosaveOpenDecision::DiscardStaleAutosave(autosave_path.to_path_buf());
+            }
+        }
         return match fs::read(target_path) {
             Ok(target_bytes) => {
-                if !base_hash.is_empty() && sha256_hex(&target_bytes) == base_hash {
+                if sha256_hex(&target_bytes) == meta.base_sha256 {
                     AutosaveOpenDecision::RestoreAutosave(autosave_path.to_path_buf())
                 } else {
                     AutosaveOpenDecision::DiscardStaleAutosave(autosave_path.to_path_buf())
@@ -510,7 +616,5 @@ pub fn delete_autosave_if_exists(path: &Path) {
     let _ = fs::remove_file(path);
     let meta = autosave_meta_path(path);
     let _ = fs::remove_file(&meta);
-    if let Some(parent) = path.parent() {
-        let _ = sync_parent_dir(parent);
-    }
+    let _ = sync_parent_dir(normalized_parent_dir(path));
 }

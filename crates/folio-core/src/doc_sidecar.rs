@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -31,10 +32,26 @@ impl DocumentKey {
         Self::Path(normalize_path_for_document_key(path))
     }
 
-    /// Builds an untitled-slot `DocumentKey`.
+    /// Builds an untitled-slot `DocumentKey`, deterministically sanitizing invalid slot names
+    /// so generated filenames can never escape their storage directory.
     #[must_use]
     pub fn untitled(slot: impl Into<String>) -> Self {
-        Self::Untitled(slot.into())
+        let slot = slot.into();
+        if crate::autosave::is_valid_untitled_slot(&slot) {
+            Self::Untitled(slot)
+        } else {
+            Self::Untitled(format!(
+                "sanitized-{}",
+                crate::autosave::sha256_hex(slot.as_bytes())
+            ))
+        }
+    }
+
+    /// Validates `slot` and builds an untitled-slot `DocumentKey`, returning `None` if invalid.
+    #[must_use]
+    pub fn try_untitled(slot: impl Into<String>) -> Option<Self> {
+        let slot = slot.into();
+        crate::autosave::is_valid_untitled_slot(&slot).then_some(Self::Untitled(slot))
     }
 
     /// Returns the deterministic filename stem shared by autosave (`.md`) and sidecar (`.json`).
@@ -45,7 +62,16 @@ impl DocumentKey {
                 let normalized = normalize_path_for_document_key(path);
                 crate::autosave::sha256_hex(normalized.as_os_str().as_encoded_bytes())
             }
-            Self::Untitled(slot) => format!("untitled-{slot}"),
+            Self::Untitled(slot) => {
+                if crate::autosave::is_valid_untitled_slot(slot) {
+                    format!("untitled-{slot}")
+                } else {
+                    format!(
+                        "untitled-sanitized-{}",
+                        crate::autosave::sha256_hex(slot.as_bytes())
+                    )
+                }
+            }
         }
     }
 
@@ -62,56 +88,87 @@ impl DocumentKey {
     }
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
+fn resolve_components_into(
+    path: &Path,
+    acc: &mut PathBuf,
+    tail: &mut Vec<OsString>,
+    symlink_depth: &mut usize,
+) {
+    const MAX_SYMLINK_DEPTH: usize = 40;
     for comp in path.components() {
         match comp {
             Component::CurDir => {}
-            Component::ParentDir => match out.components().next_back() {
-                Some(Component::Normal(_)) => {
-                    let _ = out.pop();
+            Component::Prefix(_) | Component::RootDir => {
+                acc.push(comp.as_os_str());
+                tail.clear();
+            }
+            Component::ParentDir => {
+                if tail.pop().is_some() {
+                    continue;
                 }
-                Some(Component::RootDir | Component::Prefix(_)) => {}
-                _ => out.push(comp.as_os_str()),
-            },
-            other => out.push(other.as_os_str()),
+                let candidate = acc.join("..");
+                if let Ok(canon) = fs::canonicalize(&candidate) {
+                    *acc = canon;
+                } else if !acc.pop() && !acc.is_absolute() {
+                    acc.push("..");
+                }
+            }
+            Component::Normal(seg) => {
+                if !tail.is_empty() {
+                    tail.push(seg.to_os_string());
+                    continue;
+                }
+                let candidate = if acc.as_os_str().is_empty() {
+                    PathBuf::from(seg)
+                } else {
+                    acc.join(seg)
+                };
+                if let Ok(canon) = fs::canonicalize(&candidate) {
+                    *acc = canon;
+                } else if *symlink_depth < MAX_SYMLINK_DEPTH
+                    && fs::symlink_metadata(&candidate)
+                        .is_ok_and(|meta| meta.file_type().is_symlink())
+                    && let Ok(link_target) = fs::read_link(&candidate)
+                {
+                    *symlink_depth += 1;
+                    if link_target.is_absolute() {
+                        acc.clear();
+                    }
+                    resolve_components_into(&link_target, acc, tail, symlink_depth);
+                } else {
+                    tail.push(seg.to_os_string());
+                }
+            }
         }
     }
-    out
 }
 
 /// Normalizes a filesystem path into its canonical document key form so symlinks and
 /// lexical `.`/`..` variants hash identically across autosaves and durable sidecars.
+///
+/// Resolves existing prefixes and symlinks component-by-component *before* collapsing `..`
+/// on non-existent tails, so paths like `/tmp/link/../new.md` stay identical before and
+/// after file creation.
 #[must_use]
 pub fn normalize_path_for_document_key(path: &Path) -> PathBuf {
+    if path.as_os_str().is_empty() {
+        return PathBuf::new();
+    }
     if let Ok(canon) = fs::canonicalize(path) {
         return canon;
     }
-    let lexical = normalize_lexical(path);
+    let mut acc = if path.is_relative() {
+        fs::canonicalize(".").unwrap_or_default()
+    } else {
+        PathBuf::new()
+    };
     let mut tail = Vec::new();
-    let mut cur = lexical.as_path();
-    while let Some(parent) = cur.parent() {
-        if let Some(name) = cur.file_name() {
-            tail.push(name.to_os_string());
-        }
-        let probe = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
-        if let Ok(canon_parent) = fs::canonicalize(probe) {
-            let mut full = canon_parent;
-            for seg in tail.into_iter().rev() {
-                full.push(seg);
-            }
-            return full;
-        }
-        if parent.as_os_str().is_empty() {
-            break;
-        }
-        cur = parent;
+    let mut symlink_depth = 0usize;
+    resolve_components_into(path, &mut acc, &mut tail, &mut symlink_depth);
+    for seg in tail {
+        acc.push(seg);
     }
-    lexical
+    acc
 }
 
 /// Persisted link between one local Folio document and its published ATProto record inside a
@@ -181,22 +238,99 @@ pub fn sidecar_path(sidecar_dir: &Path, key: &DocumentKey) -> PathBuf {
     sidecar_dir.join(key.sidecar_filename())
 }
 
-/// Loads `DocumentSidecar` for `key`, returning an empty default if absent or unreadable.
+/// Error returned when reading or parsing an existing durable sidecar file fails.
+#[derive(Debug)]
+pub enum SidecarLoadError {
+    /// Underlying filesystem read failure (other than `io::ErrorKind::NotFound`).
+    Io(io::Error),
+    /// The sidecar file exists and was read, but its JSON payload failed to parse.
+    CorruptJson(serde_json::Error),
+}
+
+impl std::fmt::Display for SidecarLoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "failed to read document sidecar: {err}"),
+            Self::CorruptJson(err) => write!(f, "corrupt document sidecar JSON: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for SidecarLoadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            Self::CorruptJson(err) => Some(err),
+        }
+    }
+}
+
+fn sidecar_load_error_to_io(err: SidecarLoadError) -> io::Error {
+    match err {
+        SidecarLoadError::Io(io_err) => io_err,
+        SidecarLoadError::CorruptJson(json_err) => {
+            io::Error::new(io::ErrorKind::InvalidData, json_err)
+        }
+    }
+}
+
+fn quarantine_corrupt_sidecar(path: &Path) {
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let parent = crate::autosave::normalized_parent_dir(path);
+    let mut candidate = parent.join(format!("{file_name}.corrupt"));
+    let mut suffix = 1u64;
+    while fs::symlink_metadata(&candidate).is_ok() {
+        candidate = parent.join(format!("{file_name}.corrupt.{suffix}"));
+        suffix = suffix.saturating_add(1);
+    }
+    if fs::rename(path, &candidate).is_ok() {
+        let _ = crate::autosave::sync_parent_dir(parent);
+    }
+}
+
+/// Loads `DocumentSidecar` for `key`, returning `Ok(None)` when absent and preserving errors.
+pub fn try_load_document_sidecar(
+    sidecar_dir: &Path,
+    key: &DocumentKey,
+) -> Result<Option<DocumentSidecar>, SidecarLoadError> {
+    let path = sidecar_path(sidecar_dir, key);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(SidecarLoadError::Io(err)),
+    };
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(SidecarLoadError::CorruptJson)
+}
+
+/// Loads `DocumentSidecar` for `key`, quarantining corrupt JSON to `<stem>.json.corrupt`
+/// before returning an empty default, and leaving unreadable files untouched.
 #[must_use]
 pub fn load_document_sidecar(sidecar_dir: &Path, key: &DocumentKey) -> DocumentSidecar {
-    let path = sidecar_path(sidecar_dir, key);
-    let Ok(bytes) = fs::read(&path) else {
-        return DocumentSidecar::default();
-    };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+    match try_load_document_sidecar(sidecar_dir, key) {
+        Ok(Some(sidecar)) => sidecar,
+        Ok(None) | Err(SidecarLoadError::Io(_)) => DocumentSidecar::default(),
+        Err(SidecarLoadError::CorruptJson(_)) => {
+            quarantine_corrupt_sidecar(&sidecar_path(sidecar_dir, key));
+            DocumentSidecar::default()
+        }
+    }
 }
 
 /// Atomically persists `sidecar` for `key`, deleting the file when `sidecar.is_empty()`.
+///
+/// Refuses to overwrite or delete an existing sidecar file that is unreadable or contains
+/// corrupt JSON.
 pub fn save_document_sidecar(
     sidecar_dir: &Path,
     key: &DocumentKey,
     sidecar: &DocumentSidecar,
 ) -> io::Result<()> {
+    let _existing =
+        try_load_document_sidecar(sidecar_dir, key).map_err(sidecar_load_error_to_io)?;
     if sidecar.is_empty() {
         delete_document_sidecar_if_exists(sidecar_dir, key);
         return Ok(());
@@ -210,12 +344,13 @@ pub fn save_document_sidecar(
 pub fn delete_document_sidecar_if_exists(sidecar_dir: &Path, key: &DocumentKey) {
     let path = sidecar_path(sidecar_dir, key);
     let _ = fs::remove_file(&path);
-    if let Some(parent) = path.parent() {
-        let _ = crate::autosave::sync_parent_dir(parent);
-    }
+    let _ = crate::autosave::sync_parent_dir(crate::autosave::normalized_parent_dir(&path));
 }
 
 /// Atomically migrates a sidecar from `from` to `to` (such as on `Save As` or tab detach).
+///
+/// Preserves corrupt or unreadable source/destination sidecars by returning an error instead
+/// of silently deleting them, and clears `to` when `from` is genuinely absent or empty.
 pub fn migrate_document_sidecar(
     sidecar_dir: &Path,
     from: &DocumentKey,
@@ -224,11 +359,13 @@ pub fn migrate_document_sidecar(
     if from == to || from.stem() == to.stem() {
         return Ok(());
     }
-    let sidecar = load_document_sidecar(sidecar_dir, from);
-    if !sidecar.is_empty() {
-        save_document_sidecar(sidecar_dir, to, &sidecar)?;
+    let loaded =
+        try_load_document_sidecar(sidecar_dir, from).map_err(sidecar_load_error_to_io)?;
+    let dest_sidecar = loaded.as_ref().cloned().unwrap_or_default();
+    save_document_sidecar(sidecar_dir, to, &dest_sidecar)?;
+    if loaded.is_some() {
+        delete_document_sidecar_if_exists(sidecar_dir, from);
     }
-    delete_document_sidecar_if_exists(sidecar_dir, from);
     Ok(())
 }
 

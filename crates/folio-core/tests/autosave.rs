@@ -4,6 +4,9 @@
 //! sticky mid-flush `next_oldest_unautosaved_ms`, atomic writes with parent-directory `sync_all`,
 //! and content-hash base tracking immune to coarse mtime precision and backward NTP clock skew.
 
+use folio_core::autosave::{
+    AUTOSAVE_RETRY_BASE_MS, AUTOSAVE_RETRY_MAX_MS, autosave_retry_backoff_ms,
+};
 use folio_core::{
     AUTOSAVE_FLUSH_DELAY_MS, AUTOSAVE_IO_BUDGET_MS, AutosaveOpenDecision, AutosaveState,
     CRASH_LOSS_BOUND_MS, TabSaveState, atomic_write_autosave, atomic_write_bytes,
@@ -195,14 +198,223 @@ fn bounded_window_uses_io_margin_and_keeps_next_oldest_sticky_across_mid_flush_e
 }
 
 #[test]
-fn failed_autosave_flush_preserves_oldest_unautosaved_timestamp_for_retry() {
-    let state = AutosaveState::Clean
+fn failed_autosave_flush_backs_off_exponentially_and_resets_after_success() {
+    assert_eq!(autosave_retry_backoff_ms(0), 0);
+    assert_eq!(autosave_retry_backoff_ms(1), AUTOSAVE_RETRY_BASE_MS);
+    assert_eq!(autosave_retry_backoff_ms(2), 2 * AUTOSAVE_RETRY_BASE_MS);
+
+    // Given a dirty document whose first flush at t = 5_900 ms fails
+    let failed_once = AutosaveState::Clean
         .on_edit(5_000, 1)
         .begin_flush(1)
         .complete_flush(1, 1, 5_900, false);
-    assert_eq!(state.deadline_ms(), Some(5_800));
-    assert!(state.is_flush_due(5_900, true));
-    assert_eq!(state.tab_save_state(), TabSaveState::Dirty);
+    // Then it does NOT spin at 0 ms; it backs off by AUTOSAVE_RETRY_BASE_MS (200 ms)
+    assert_eq!(failed_once.tab_save_state(), TabSaveState::Dirty);
+    assert_eq!(failed_once.deadline_ms(), Some(5_900 + AUTOSAVE_RETRY_BASE_MS));
+    assert!(!failed_once.is_flush_due(5_900, true));
+    assert!(!failed_once.is_flush_due(5_900 + AUTOSAVE_RETRY_BASE_MS - 1, true));
+    assert!(failed_once.is_flush_due(5_900 + AUTOSAVE_RETRY_BASE_MS, true));
+
+    // When additional edits arrive while waiting for retry backoff
+    let edited_during_backoff = failed_once.on_edit(5_950, 2);
+    // Then backoff deadline is preserved (typing during disk-full cannot cause a retry storm)
+    assert_eq!(
+        edited_during_backoff.deadline_ms(),
+        Some(5_900 + AUTOSAVE_RETRY_BASE_MS)
+    );
+
+    // When a 2nd and 3rd consecutive flush fail, backoff doubles each time (400 ms, 800 ms)
+    let failed_twice = edited_during_backoff
+        .begin_flush(2)
+        .complete_flush(2, 2, 6_100, false);
+    assert_eq!(
+        failed_twice.deadline_ms(),
+        Some(6_100 + 2 * AUTOSAVE_RETRY_BASE_MS)
+    );
+    let failed_thrice = failed_twice
+        .begin_flush(2)
+        .complete_flush(2, 2, 6_500, false);
+    assert_eq!(
+        failed_thrice.deadline_ms(),
+        Some(6_500 + 4 * AUTOSAVE_RETRY_BASE_MS)
+    );
+
+    // When repeated failures continue, backoff caps at AUTOSAVE_RETRY_MAX_MS
+    let mut state = failed_thrice;
+    let mut now = 6_500u64;
+    for _ in 0..12 {
+        now = state.deadline_ms().expect("pending retry deadline");
+        state = state.begin_flush(2).complete_flush(2, 2, now, false);
+    }
+    assert_eq!(state.deadline_ms(), Some(now + AUTOSAVE_RETRY_MAX_MS));
+
+    // When a subsequent flush succeeds, failure count resets so a later failure starts at base delay
+    let recovered = state.begin_flush(2).complete_flush(2, 2, now + 100, true);
+    assert_eq!(recovered.tab_save_state(), TabSaveState::Autosaved);
+    let failed_fresh = recovered
+        .on_edit(now + 1_000, 3)
+        .begin_flush(3)
+        .complete_flush(3, 3, now + 1_800, false);
+    assert_eq!(
+        failed_fresh.deadline_ms(),
+        Some(now + 1_800 + AUTOSAVE_RETRY_BASE_MS)
+    );
+}
+
+#[test]
+fn meta_binds_autosave_md_hash_and_rejects_stale_draft_across_crash_window() {
+    let tmp = TestDir::new();
+    let target = tmp.path().join("chapter.md");
+    let autosave = tmp.path().join("chapter-auto.md");
+    let meta = autosave_meta_path(&autosave);
+
+    let target_v2 = b"# Chapter\n\nVersion 2 on disk.";
+    let target_v2_hash = sha256_hex(target_v2);
+    let stale_draft = b"# Chapter\n\nStale v1 draft from earlier session.";
+    let new_draft = b"# Chapter\n\nNew v2 draft.";
+
+    atomic_write_bytes(&target, target_v2, Some(UNIX_EPOCH + Duration::from_millis(10_000)))
+        .expect("write target v2");
+
+    // Given a normal atomic_write_autosave, .meta binds both base_sha256 and autosave_sha256
+    atomic_write_autosave(
+        &autosave,
+        new_draft,
+        Some(&target_v2_hash),
+        Some(UNIX_EPOCH + Duration::from_millis(12_000)),
+    )
+    .expect("write autosave");
+    let meta_text = fs::read_to_string(&meta).expect("read meta");
+    assert!(
+        meta_text.contains(&format!("base_sha256={target_v2_hash}")),
+        "meta must record base_sha256: {meta_text:?}"
+    );
+    assert!(
+        meta_text.contains(&format!("autosave_sha256={}", sha256_hex(new_draft))),
+        "meta must bind autosave_sha256 to .md bytes: {meta_text:?}"
+    );
+    assert_eq!(
+        decide_autosave_on_open(&target, &autosave),
+        AutosaveOpenDecision::RestoreAutosave(autosave.clone())
+    );
+
+    // Given a torn crash window where .md still holds stale_draft while .meta claims new_draft
+    atomic_write_bytes(
+        &autosave,
+        stale_draft,
+        Some(UNIX_EPOCH + Duration::from_millis(12_000)),
+    )
+    .expect("plant stale draft");
+    // When deciding on open
+    // Then decide_autosave_on_open MUST discard the mismatched stale draft instead of restoring it
+    assert_eq!(
+        decide_autosave_on_open(&target, &autosave),
+        AutosaveOpenDecision::DiscardStaleAutosave(autosave.clone())
+    );
+
+    // Given a legacy .meta containing only a valid 64-hex base_sha256 (no autosave_sha256)
+    fs::write(&meta, format!("base_sha256={target_v2_hash}\n")).expect("write legacy meta");
+    // Then legacy .meta remains backward-compatible and restores when target matches
+    assert_eq!(
+        decide_autosave_on_open(&target, &autosave),
+        AutosaveOpenDecision::RestoreAutosave(autosave.clone())
+    );
+}
+
+#[test]
+fn empty_or_corrupt_meta_falls_back_to_mtime_instead_of_discarding_valid_draft() {
+    let tmp = TestDir::new();
+    let target = tmp.path().join("essay.md");
+    let autosave = tmp.path().join("essay-auto.md");
+    let meta = autosave_meta_path(&autosave);
+
+    atomic_write_bytes(&target, b"disk v1", Some(UNIX_EPOCH + Duration::from_millis(10_000)))
+        .expect("write target");
+    atomic_write_bytes(
+        &autosave,
+        b"newer valid draft",
+        Some(UNIX_EPOCH + Duration::from_millis(15_000)),
+    )
+    .expect("write newer autosave");
+
+    // Given .meta has an empty or malformed base_sha256 or malformed autosave_sha256
+    let valid_hash = sha256_hex(b"disk v1");
+    for corrupt_meta in [
+        "base_sha256=\n".to_owned(),
+        "base_sha256=not-a-valid-sha256\n".to_owned(),
+        format!("base_sha256={valid_hash}\nautosave_sha256=\n"),
+        format!("base_sha256={valid_hash}\nautosave_sha256=short\n"),
+    ] {
+        fs::write(&meta, &corrupt_meta).expect("write corrupt meta");
+        // When deciding on open
+        // Then it falls back to mtime (15_000 > 10_000) and restores the newer draft
+        assert_eq!(
+            decide_autosave_on_open(&target, &autosave),
+            AutosaveOpenDecision::RestoreAutosave(autosave.clone()),
+            "corrupt meta {corrupt_meta:?} must fall back to mtime instead of discarding"
+        );
+    }
+
+    // Calling atomic_write_autosave with empty base_sha256 must not write a corrupt .meta file
+    atomic_write_autosave(
+        &autosave,
+        b"draft without base hash",
+        Some(""),
+        Some(UNIX_EPOCH + Duration::from_millis(16_000)),
+    )
+    .expect("write autosave with empty base hash");
+    assert!(
+        !meta.exists(),
+        "empty base_sha256 must not leave a corrupt base_sha256= .meta file on disk"
+    );
+}
+
+#[test]
+fn bare_relative_path_atomic_write_and_delete_succeed_without_enoent_and_use_owner_only_mode() {
+    struct BareFileCleanup(PathBuf);
+    impl Drop for BareFileCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+            let _ = fs::remove_file(autosave_meta_path(&self.0));
+        }
+    }
+
+    static BARE_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = BARE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let bare = PathBuf::from(format!(
+        ".folio-bare-rel-test-{}-{seq}.md",
+        std::process::id()
+    ));
+    let _guard = BareFileCleanup(bare.clone());
+    assert_eq!(
+        bare.parent(),
+        Some(Path::new("")),
+        "test precondition: bare relative filename has empty parent path"
+    );
+
+    // When writing and deleting a bare relative path
+    atomic_write_bytes(&bare, b"bare relative payload", None)
+        .expect("atomic_write_bytes on bare relative path must not fail with ENOENT");
+    assert_eq!(fs::read(&bare).expect("read bare"), b"bare relative payload");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&bare).expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "atomic_write_bytes temp/target files must use restrictive 0o600 permissions on Unix"
+        );
+    }
+
+    let hash = sha256_hex(b"base");
+    atomic_write_autosave(&bare, b"autosave bare payload", Some(&hash), None)
+        .expect("atomic_write_autosave on bare relative path must succeed");
+    assert!(autosave_meta_path(&bare).is_file());
+
+    delete_autosave_if_exists(&bare);
+    assert!(!bare.exists());
+    assert!(!autosave_meta_path(&bare).exists());
 }
 
 #[test]
@@ -318,7 +530,11 @@ fn arb_sim_op() -> impl Strategy<Value = SimOp> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(128))]
+    #![proptest_config(ProptestConfig {
+        cases: 128,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
 
     #[test]
     fn pbt_sha256_hex_is_deterministic_64_lowercase_hex_chars(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
@@ -515,5 +731,66 @@ proptest! {
                 }
             }
         }
+    }
+
+    #[test]
+    fn pbt_autosave_retry_backoff_is_monotonic_exponential_and_bounded(
+        failures in 1u32..40,
+        start_ms in 1_000u64..1_000_000_000,
+    ) {
+        let mut prev_delay = 0u64;
+        let mut state = AutosaveState::Clean.on_edit(start_ms, 1);
+        let mut now = start_ms + AUTOSAVE_FLUSH_DELAY_MS;
+        for f in 1..=failures {
+            let delay = autosave_retry_backoff_ms(f);
+            prop_assert!(delay >= AUTOSAVE_RETRY_BASE_MS);
+            prop_assert!(delay <= AUTOSAVE_RETRY_MAX_MS);
+            prop_assert!(delay >= prev_delay);
+            state = state.begin_flush(1).complete_flush(1, 1, now, false);
+            prop_assert!(!state.is_flush_due(now, true));
+            prop_assert_eq!(state.deadline_ms(), Some(now.saturating_add(delay)));
+            prop_assert!(!state.is_flush_due(now.saturating_add(delay) - 1, true));
+            prop_assert!(state.is_flush_due(now.saturating_add(delay), true));
+            now = now.saturating_add(delay);
+            prev_delay = delay;
+        }
+    }
+
+    #[test]
+    fn pbt_decide_autosave_rejects_mismatched_autosave_hash(
+        base_bytes in prop::collection::vec(any::<u8>(), 0..128),
+        draft_a in prop::collection::vec(any::<u8>(), 0..128),
+        draft_b in prop::collection::vec(any::<u8>(), 0..128),
+    ) {
+        prop_assume!(draft_a != draft_b);
+        let tmp = TestDir::new();
+        let target = tmp.path().join("doc.md");
+        let auto_path = tmp.path().join("auto.md");
+        let base_hash = sha256_hex(&base_bytes);
+        atomic_write_bytes(&target, &base_bytes, Some(UNIX_EPOCH + Duration::from_millis(10_000)))
+            .expect("write target");
+        atomic_write_autosave(
+            &auto_path,
+            &draft_a,
+            Some(&base_hash),
+            Some(UNIX_EPOCH + Duration::from_millis(20_000)),
+        )
+        .expect("write autosave");
+        prop_assert_eq!(
+            decide_autosave_on_open(&target, &auto_path),
+            AutosaveOpenDecision::RestoreAutosave(auto_path.clone())
+        );
+
+        // Overwriting .md without updating .meta leaves autosave_sha256 mismatched -> must discard.
+        atomic_write_bytes(
+            &auto_path,
+            &draft_b,
+            Some(UNIX_EPOCH + Duration::from_millis(20_000)),
+        )
+        .expect("overwrite md only");
+        prop_assert_eq!(
+            decide_autosave_on_open(&target, &auto_path),
+            AutosaveOpenDecision::DiscardStaleAutosave(auto_path)
+        );
     }
 }

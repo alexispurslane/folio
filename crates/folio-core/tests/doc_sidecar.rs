@@ -2,6 +2,7 @@
 //! `folio_core::doc_sidecar` (`DocumentKey`, `DocumentSidecar`, atomic persistence,
 //! untitled->path migration, and unified slot allocation across autosave + sidecar dirs).
 
+use folio_core::doc_sidecar::{SidecarLoadError, try_load_document_sidecar};
 use folio_core::{
     DOCUMENT_SIDECAR_SCHEMA_VERSION, DocumentKey, DocumentSidecar, PublishedPostLink,
     SubstackDraftLink, autosave_filename_for_path, delete_document_sidecar_if_exists,
@@ -109,6 +110,265 @@ fn given_absent_or_corrupt_sidecar_when_loaded_then_returns_empty_default() {
     // Then serde defaults `version` to DOCUMENT_SIDECAR_SCHEMA_VERSION (1)
     assert!(minimal.is_empty());
     assert_eq!(minimal.version, DOCUMENT_SIDECAR_SCHEMA_VERSION);
+}
+
+#[test]
+fn given_corrupt_or_unreadable_sidecar_then_never_silently_deleted_or_overwritten() {
+    let tmp = TestDir::new();
+    let sidecar_dir = tmp.path().join("documents");
+    fs::create_dir_all(&sidecar_dir).expect("mkdir");
+
+    let from_key = DocumentKey::for_path(&tmp.path().join("corrupt.md"));
+    let to_key = DocumentKey::for_path(&tmp.path().join("dest.md"));
+    let from_path = sidecar_path(&sidecar_dir, &from_key);
+    let corrupt_payload = b"{ \"version\": 99, not valid json";
+    fs::write(&from_path, corrupt_payload).expect("write corrupt sidecar");
+
+    let mut dest_sidecar = DocumentSidecar::default();
+    let dest_link = sample_link("dest-pub", "3l000000000de", false);
+    dest_sidecar
+        .published_posts
+        .insert(dest_link.publication_uri.clone(), dest_link);
+    save_document_sidecar(&sidecar_dir, &to_key, &dest_sidecar).expect("save dest");
+
+    // try_load_document_sidecar surfaces CorruptJson without mutating the file
+    let corrupt_err = try_load_document_sidecar(&sidecar_dir, &from_key)
+        .expect_err("corrupt JSON sidecar must return Err");
+    assert!(matches!(corrupt_err, SidecarLoadError::CorruptJson(_)));
+    assert!(corrupt_err.to_string().contains("corrupt"));
+    assert!(std::error::Error::source(&corrupt_err).is_some());
+    assert_eq!(fs::read(&from_path).expect("read corrupt"), corrupt_payload);
+
+    // save_document_sidecar refuses to silently delete (empty) or overwrite (non-empty) corrupt JSON
+    assert!(save_document_sidecar(&sidecar_dir, &from_key, &DocumentSidecar::default()).is_err());
+    assert_eq!(fs::read(&from_path).expect("still corrupt"), corrupt_payload);
+    assert!(save_document_sidecar(&sidecar_dir, &from_key, &dest_sidecar).is_err());
+    assert_eq!(fs::read(&from_path).expect("still corrupt 2"), corrupt_payload);
+
+    // migrate_document_sidecar refuses to delete corrupt `from` or clobber `to`
+    assert!(migrate_document_sidecar(&sidecar_dir, &from_key, &to_key).is_err());
+    assert_eq!(fs::read(&from_path).expect("from preserved"), corrupt_payload);
+    assert_eq!(load_document_sidecar(&sidecar_dir, &to_key), dest_sidecar);
+
+    // load_document_sidecar quarantines corrupt JSON to `<stem>.json.corrupt` before returning default
+    let loaded = load_document_sidecar(&sidecar_dir, &from_key);
+    assert_eq!(loaded, DocumentSidecar::default());
+    assert!(!from_path.exists(), "corrupt file should be moved out of active slot");
+    let quarantine_path = sidecar_dir.join(format!("{}.corrupt", from_key.sidecar_filename()));
+    assert_eq!(
+        fs::read(&quarantine_path).expect("read quarantine"),
+        corrupt_payload
+    );
+
+    // A second corrupt file for the same key does not clobber the first quarantine backup
+    let corrupt_payload_2 = b"{second corrupt";
+    fs::write(&from_path, corrupt_payload_2).expect("write second corrupt");
+    assert_eq!(
+        load_document_sidecar(&sidecar_dir, &from_key),
+        DocumentSidecar::default()
+    );
+    assert_eq!(
+        fs::read(&quarantine_path).expect("first backup intact"),
+        corrupt_payload
+    );
+    let quarantine_path_2 = sidecar_dir.join(format!("{}.corrupt.1", from_key.sidecar_filename()));
+    assert_eq!(
+        fs::read(&quarantine_path_2).expect("second backup intact"),
+        corrupt_payload_2
+    );
+}
+
+#[test]
+fn given_unreadable_sidecar_then_never_silently_deleted_or_overwritten() {
+    let tmp = TestDir::new();
+    let sidecar_dir = tmp.path().join("documents");
+    fs::create_dir_all(&sidecar_dir).expect("mkdir");
+    let to_key = DocumentKey::for_path(&tmp.path().join("dest.md"));
+
+    // Unreadable sidecar (directory occupying the file path -> IsADirectory IO error)
+    let unreadable_key = DocumentKey::for_path(&tmp.path().join("unreadable.md"));
+    let unreadable_path = sidecar_path(&sidecar_dir, &unreadable_key);
+    fs::create_dir_all(&unreadable_path).expect("create dir at sidecar path");
+    let io_err = try_load_document_sidecar(&sidecar_dir, &unreadable_key)
+        .expect_err("unreadable sidecar must return Err");
+    assert!(matches!(io_err, SidecarLoadError::Io(_)));
+    assert!(io_err.to_string().contains("read"));
+    assert!(std::error::Error::source(&io_err).is_some());
+    assert_eq!(
+        load_document_sidecar(&sidecar_dir, &unreadable_key),
+        DocumentSidecar::default()
+    );
+    assert!(
+        unreadable_path.is_dir(),
+        "unreadable sidecar must not be deleted or quarantined by load_document_sidecar"
+    );
+    assert!(
+        save_document_sidecar(&sidecar_dir, &unreadable_key, &DocumentSidecar::default()).is_err()
+    );
+    assert!(migrate_document_sidecar(&sidecar_dir, &unreadable_key, &to_key).is_err());
+    assert!(unreadable_path.is_dir());
+}
+
+#[test]
+fn given_absent_source_when_migrated_over_existing_dest_then_clears_stale_dest_sidecar() {
+    let tmp = TestDir::new();
+    let sidecar_dir = tmp.path().join("documents");
+    let from = DocumentKey::untitled("9");
+    let to = DocumentKey::for_path(&tmp.path().join("overwritten.md"));
+
+    // Given `to` has old publication links and `from` has no sidecar at all
+    let mut old_dest = DocumentSidecar::default();
+    let link = sample_link("old-pub", "3l00000000old", false);
+    old_dest
+        .published_posts
+        .insert(link.publication_uri.clone(), link);
+    save_document_sidecar(&sidecar_dir, &to, &old_dest).expect("seed dest");
+    assert!(matches!(
+        try_load_document_sidecar(&sidecar_dir, &from),
+        Ok(None)
+    ));
+
+    // When migrating `from` -> `to` (such as Save As overwriting `overwritten.md`)
+    migrate_document_sidecar(&sidecar_dir, &from, &to).expect("migrate empty source");
+
+    // Then stale links at `to` are cleared instead of staying attached to the new document
+    assert!(!sidecar_path(&sidecar_dir, &to).exists());
+    assert!(matches!(
+        try_load_document_sidecar(&sidecar_dir, &to),
+        Ok(None)
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn given_symlink_with_parent_dir_traversal_when_normalized_before_creation_then_resolves_symlink_first() {
+    let tmp = TestDir::new();
+    let real_parent = tmp.path().join("var_data");
+    let real_sub = real_parent.join("sub");
+    fs::create_dir_all(&real_sub).expect("mkdir real_sub");
+
+    let link = tmp.path().join("link");
+    std::os::unix::fs::symlink(&real_sub, &link).expect("create dir symlink");
+
+    // `/tmp/.../link/../new.md` resolves on POSIX to `/tmp/.../var_data/new.md`, NOT `/tmp/.../new.md`
+    let via_symlink_parent = link.join("..").join("new.md");
+    let expected_real = real_parent.join("new.md");
+    let distinct_tmp_sibling = tmp.path().join("new.md");
+
+    let norm_before = normalize_path_for_document_key(&via_symlink_parent);
+    let norm_expected = normalize_path_for_document_key(&expected_real);
+    let norm_sibling = normalize_path_for_document_key(&distinct_tmp_sibling);
+
+    assert_eq!(
+        norm_before, norm_expected,
+        "symlink must be resolved before collapsing '..' on non-existent target"
+    );
+    assert_ne!(
+        norm_before, norm_sibling,
+        "symlink/.. path must not collide with sibling under symlink's parent dir"
+    );
+    assert_eq!(
+        DocumentKey::for_path(&via_symlink_parent),
+        DocumentKey::for_path(&expected_real)
+    );
+
+    // After creating the file on disk, normalization must remain identical (zero key drift on save)
+    fs::write(&expected_real, "# Created").expect("create new.md");
+    assert_eq!(
+        normalize_path_for_document_key(&via_symlink_parent),
+        norm_before
+    );
+    // Parent traversal past a regular file falls back cleanly to popping the file segment
+    assert_eq!(
+        normalize_path_for_document_key(&expected_real.join("..").join("sibling.md")),
+        fs::canonicalize(&real_parent)
+            .expect("canon real_parent")
+            .join("sibling.md")
+    );
+
+    // Multi-hop broken symlink chain with `..` resolves all hops before collapsing `..`
+    let broken_hop2 = tmp.path().join("broken_hop2");
+    std::os::unix::fs::symlink(real_parent.join("missing_dir").join("leaf"), &broken_hop2)
+        .expect("create broken symlink hop 2");
+    let broken_hop1 = tmp.path().join("broken_hop1");
+    std::os::unix::fs::symlink(&broken_hop2, &broken_hop1).expect("create broken symlink hop 1");
+    assert_eq!(
+        normalize_path_for_document_key(&broken_hop1.join("..").join("doc.md")),
+        fs::canonicalize(&real_parent)
+            .expect("canon real_parent")
+            .join("missing_dir")
+            .join("doc.md")
+    );
+
+    // Cyclic symlinks terminate cleanly without hanging
+    let loop_a = tmp.path().join("loop_a");
+    let loop_b = tmp.path().join("loop_b");
+    std::os::unix::fs::symlink(&loop_b, &loop_a).expect("symlink a->b");
+    std::os::unix::fs::symlink(&loop_a, &loop_b).expect("symlink b->a");
+    let _ = normalize_path_for_document_key(&loop_a.join("doc.md"));
+}
+
+#[test]
+fn given_traversal_or_invalid_untitled_slot_then_rejected_or_safely_contained() {
+    let tmp = TestDir::new();
+    let sidecar_dir = tmp.path().join("documents");
+
+    for invalid in ["", ".", "..", "../escape", "a/b", "a\\b", "1.2", "bad\0slot"] {
+        assert_eq!(
+            DocumentKey::try_untitled(invalid),
+            None,
+            "try_untitled must reject invalid slot {invalid:?}"
+        );
+        let key = DocumentKey::untitled(invalid);
+        let filename = key.sidecar_filename();
+        assert!(
+            !filename.contains('/') && !filename.contains('\\') && !filename.contains(".."),
+            "sidecar_filename for {invalid:?} escaped: {filename:?}"
+        );
+        assert_eq!(
+            sidecar_path(&sidecar_dir, &key).parent(),
+            Some(sidecar_dir.as_path()),
+            "sidecar_path for {invalid:?} must stay inside sidecar_dir"
+        );
+        // Even raw DocumentKey::Untitled(...) constructed directly cannot escape in stem()
+        let raw_key = DocumentKey::Untitled(invalid.to_owned());
+        assert_eq!(raw_key.sidecar_filename(), filename);
+        assert_eq!(
+            sidecar_path(&sidecar_dir, &raw_key).parent(),
+            Some(sidecar_dir.as_path())
+        );
+    }
+
+    assert_ne!(
+        DocumentKey::untitled("../escape-a").stem(),
+        DocumentKey::untitled("../escape-b").stem(),
+        "distinct invalid untitled slots must not collide"
+    );
+    assert_eq!(
+        DocumentKey::try_untitled("42"),
+        Some(DocumentKey::untitled("42"))
+    );
+}
+
+#[test]
+fn bare_relative_sidecar_delete_succeeds_without_enoent() {
+    struct BareSidecarCleanup(PathBuf);
+    impl Drop for BareSidecarCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let key = DocumentKey::untitled(format!("baretest-{}-{id}", std::process::id()));
+    let path = sidecar_path(Path::new(""), &key);
+    let _guard = BareSidecarCleanup(path.clone());
+    assert_eq!(path.parent(), Some(Path::new("")));
+
+    fs::write(&path, b"{}").expect("write bare sidecar");
+    delete_document_sidecar_if_exists(Path::new(""), &key);
+    assert!(!path.exists());
 }
 
 #[test]
@@ -483,12 +743,7 @@ proptest! {
             prop_assert_eq!(load_document_sidecar(&sidecar_dir, &from_key), from_sidecar);
         } else {
             prop_assert!(!sidecar_path(&sidecar_dir, &from_key).exists());
-            let expected_to = if from_sidecar.is_empty() {
-                to_initial
-            } else {
-                from_sidecar
-            };
-            prop_assert_eq!(load_document_sidecar(&sidecar_dir, &to_key), expected_to);
+            prop_assert_eq!(load_document_sidecar(&sidecar_dir, &to_key), from_sidecar);
         }
     }
 
@@ -532,5 +787,49 @@ proptest! {
         let expected_next = all_used.iter().copied().max().unwrap_or(0) + 1;
         prop_assert_eq!(allocated_num, expected_next);
         prop_assert!(!all_used.contains(&allocated_num));
+    }
+
+    #[test]
+    fn pbt_document_key_untitled_never_escapes_sidecar_directory(raw_slot in ".*") {
+        let tmp = TestDir::new();
+        let sidecar_dir = tmp.path().join("documents");
+        for key in [DocumentKey::untitled(raw_slot.clone()), DocumentKey::Untitled(raw_slot)] {
+            let sidecar_name = key.sidecar_filename();
+            let autosave_name = key.autosave_filename();
+            prop_assert!(!sidecar_name.contains(['/', '\\', '\0']));
+            prop_assert!(!autosave_name.contains(['/', '\\', '\0']));
+            prop_assert!(!sidecar_name.contains(".."));
+            prop_assert!(!autosave_name.contains(".."));
+            let sp = sidecar_path(&sidecar_dir, &key);
+            prop_assert_eq!(sp.parent(), Some(sidecar_dir.as_path()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pbt_symlink_parent_normalization_matches_post_creation_canonical_path(
+        target_parent in arb_segment(),
+        target_sub in arb_segment(),
+        link_name in arb_segment(),
+        file_stem in arb_segment(),
+    ) {
+        prop_assume!(target_parent != link_name);
+        let tmp = TestDir::new();
+        let real_parent = tmp.path().join(&target_parent);
+        let real_sub = real_parent.join(&target_sub);
+        fs::create_dir_all(&real_sub).expect("mkdir real_sub");
+        let link = tmp.path().join(&link_name);
+        std::os::unix::fs::symlink(&real_sub, &link).expect("symlink");
+
+        let via_link = link.join("..").join(format!("{file_stem}.md"));
+        let real_file = real_parent.join(format!("{file_stem}.md"));
+
+        let before = normalize_path_for_document_key(&via_link);
+        prop_assert_eq!(&before, &normalize_path_for_document_key(&real_file));
+        prop_assert_eq!(normalize_path_for_document_key(&before), before.clone());
+
+        fs::write(&real_file, "created").expect("write real_file");
+        let after = normalize_path_for_document_key(&via_link);
+        prop_assert_eq!(before, after);
     }
 }
