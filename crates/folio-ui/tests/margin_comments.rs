@@ -263,6 +263,7 @@ fn assert_view_contains(app: &FolioApp, needle: &str) {
 fn block_menu_flags_table_edits_and_removes_margin_note_and_undoes_cleanly() {
     let (_dir, mut app) =
         boot_with_markdown("Intro paragraph.\n\n| Col A | Col B |\n|---|---|\n| 1 | 2 |\n");
+    let _ = app.update(Message::ToggleOutline);
     let pane = app.inspect_ui_state().focused_pane;
     assert_eq!(app.inspect_ui_state().active_doc_blocks[1].0, BlockType::Table);
 

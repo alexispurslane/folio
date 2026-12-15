@@ -667,10 +667,115 @@ OMITTED_SECRET_BEAT
 
     let pdf_bytes = fs::read(&out_pdf).expect("read out.pdf");
     assert!(pdf_bytes.starts_with(b"%PDF-1.4"));
-    let pdf_lossy = String::from_utf8_lossy(&pdf_bytes);
-    assert!(pdf_lossy.contains("SIGNAL ZERO"));
-    assert!(pdf_lossy.contains("Rivera Lit"));
-    assert!(!pdf_lossy.contains("OMITTED_SECRET_BEAT"));
+    let pdf_decoded = extract_pdf_decoded_text(&pdf_bytes);
+    assert!(
+        pdf_decoded.contains("SIGNAL ZERO"),
+        "decoded PDF text missing title: {pdf_decoded:?}"
+    );
+    assert!(
+        pdf_decoded.contains("Rivera Lit"),
+        "decoded PDF text missing contact: {pdf_decoded:?}"
+    );
+    assert!(!pdf_decoded.contains("OMITTED_SECRET_BEAT"));
+}
+
+fn parse_hex_u16_chunks(hex: &str) -> Vec<u16> {
+    hex.as_bytes()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter_map(|chunk| std::str::from_utf8(chunk).ok())
+        .filter_map(|h| u16::from_str_radix(h, 16).ok())
+        .collect()
+}
+
+fn parse_bfchar_entries(stream: &str, out: &mut std::collections::HashMap<u16, String>) {
+    if !stream.contains("beginbfchar") {
+        return;
+    }
+    for line in stream.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        let Some(src) = parts
+            .first()
+            .and_then(|s| s.strip_prefix('<')?.strip_suffix('>'))
+        else {
+            continue;
+        };
+        let Some(dst) = parts
+            .get(1)
+            .and_then(|s| s.strip_prefix('<')?.strip_suffix('>'))
+        else {
+            continue;
+        };
+        if parts.len() == 2
+            && let Ok(gid) = u16::from_str_radix(src, 16)
+            && let Ok(decoded) = String::from_utf16(&parse_hex_u16_chunks(dst))
+        {
+            out.insert(gid, decoded);
+        }
+    }
+}
+
+fn extract_pdf_decoded_text(pdf_bytes: &[u8]) -> String {
+    use flate2::read::ZlibDecoder;
+    use std::collections::HashMap;
+    use std::io::Read as _;
+
+    let mut inflated_streams = Vec::new();
+    let mut pos = 0usize;
+    let stream_marker = b"stream\n";
+    let end_marker = b"\nendstream";
+    while let Some(rel) = pdf_bytes[pos..]
+        .windows(stream_marker.len())
+        .position(|w| w == stream_marker)
+    {
+        let start = pos + rel + stream_marker.len();
+        let Some(end_rel) = pdf_bytes[start..]
+            .windows(end_marker.len())
+            .position(|w| w == end_marker)
+        else {
+            break;
+        };
+        let raw = &pdf_bytes[start..start + end_rel];
+        let mut decoder = ZlibDecoder::new(raw);
+        let mut out = Vec::new();
+        if decoder.read_to_end(&mut out).is_ok()
+            && let Ok(text) = String::from_utf8(out)
+        {
+            inflated_streams.push(text);
+        }
+        pos = start + end_rel + end_marker.len();
+    }
+
+    let mut gid_to_unicode: HashMap<u16, String> = HashMap::new();
+    for s in &inflated_streams {
+        parse_bfchar_entries(s, &mut gid_to_unicode);
+    }
+
+    let mut combined = String::from_utf8_lossy(pdf_bytes).into_owned();
+    for s in &inflated_streams {
+        combined.push('\n');
+        combined.push_str(s);
+        for line in s.lines() {
+            let t = line.trim();
+            let Some(open) = t.find('<') else {
+                continue;
+            };
+            let Some(close) = t.rfind("> Tj") else {
+                continue;
+            };
+            if open >= close {
+                continue;
+            }
+            combined.push('\n');
+            for gid in parse_hex_u16_chunks(&t[open + 1..close]) {
+                if let Some(ch) = gid_to_unicode.get(&gid) {
+                    combined.push_str(ch);
+                }
+            }
+        }
+    }
+    combined
 }
 
 #[test]

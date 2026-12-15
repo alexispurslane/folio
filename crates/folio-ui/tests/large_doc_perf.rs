@@ -150,11 +150,12 @@ fn large_doc_loads_images_lazily_around_viewport_and_on_jump() {
         load_sync_creds: false,
     });
 
+    app.flush_background_workers_sync();
     let dims_boot = app.services.image_dimensions.load();
     assert_eq!(
         dims_boot.get("img_top.png").copied(),
         Some((1, 1)),
-        "near-viewport top image must load immediately on boot"
+        "near-viewport top image must load on boot without scanning far blocks"
     );
     assert!(
         !dims_boot.contains_key("img_far.png"),
@@ -167,6 +168,7 @@ fn large_doc_loads_images_lazily_around_viewport_and_on_jump() {
         .next()
         .map_or(0, |d| d.doc.read(|b| b.block_count().saturating_sub(1)));
     let _ = app.update(Message::JumpToBlock(last_block));
+    app.flush_background_workers_sync();
 
     let dims_after = app.services.image_dimensions.load();
     assert_eq!(

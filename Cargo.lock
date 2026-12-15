@@ -1477,6 +1477,7 @@ dependencies = [
  "chrono",
  "crossbeam-channel",
  "dirs",
+ "flate2",
  "folio-cite",
  "folio-core",
  "folio-integrations",

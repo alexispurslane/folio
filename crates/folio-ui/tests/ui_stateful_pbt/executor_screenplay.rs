@@ -1233,19 +1233,22 @@ fn naive_scene_loc_and_range(raw: &str) -> Option<(String, std::ops::Range<usize
 }
 
 fn push_implicit_entity(
-    keys: &mut Vec<String>,
+    exact_keys: &mut Vec<String>,
+    ci_keys: &mut Vec<String>,
     specs: &mut Vec<NaiveEntitySpec>,
     name: String,
     category: EntityCategory,
 ) {
-    if name.is_empty() {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
         return;
     }
-    let key = naive_entity_key(&name);
-    if !keys.contains(&key) {
-        keys.push(key);
+    let key = naive_entity_key(trimmed);
+    if !exact_keys.iter().any(|k| k == trimmed) && !ci_keys.contains(&key) {
+        exact_keys.push(trimmed.to_owned());
+        ci_keys.push(key);
         specs.push(NaiveEntitySpec {
-            canonical_name: name,
+            canonical_name: trimmed.to_owned(),
             category,
             aliases: Vec::new(),
             case_sensitive: false,
@@ -1253,9 +1256,41 @@ fn push_implicit_entity(
     }
 }
 
+fn naive_find_entity_idx(specs: &[NaiveEntitySpec], name: &str) -> Option<usize> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(exact) = specs.iter().position(|s| s.canonical_name == trimmed) {
+        return Some(exact);
+    }
+    let key = naive_entity_key(trimmed);
+    specs
+        .iter()
+        .position(|s| !s.case_sensitive && naive_entity_key(&s.canonical_name) == key)
+}
+
+fn register_entity_keys(
+    exact_keys: &mut Vec<String>,
+    ci_keys: &mut Vec<String>,
+    term: &str,
+    case_sensitive: bool,
+) {
+    if !exact_keys.iter().any(|k| k == term) {
+        exact_keys.push(term.to_owned());
+    }
+    if !case_sensitive {
+        let key = naive_entity_key(term);
+        if !ci_keys.contains(&key) {
+            ci_keys.push(key);
+        }
+    }
+}
+
 fn naive_collect_entities(blocks: &[ModelBlock]) -> Vec<NaiveEntitySpec> {
     let mut specs: Vec<NaiveEntitySpec> = Vec::new();
-    let mut keys: Vec<String> = Vec::new();
+    let mut exact_keys: Vec<String> = Vec::new();
+    let mut ci_keys: Vec<String> = Vec::new();
     if let Some(meta) = blocks.iter().find_map(|b| b.metadata.as_ref()) {
         for e in &meta.entities {
             let name = e.canonical_name.trim();
@@ -1263,19 +1298,25 @@ fn naive_collect_entities(blocks: &[ModelBlock]) -> Vec<NaiveEntitySpec> {
                 continue;
             }
             let key = naive_entity_key(name);
-            if keys.contains(&key) {
+            let dup = exact_keys.iter().any(|k| k == name)
+                || (!e.case_sensitive && ci_keys.contains(&key));
+            if dup {
                 continue;
             }
-            keys.push(key);
+            register_entity_keys(&mut exact_keys, &mut ci_keys, name, e.case_sensitive);
+            let aliases: Vec<String> = e
+                .aliases
+                .iter()
+                .map(|a| a.trim().to_owned())
+                .filter(|a| !a.is_empty())
+                .collect();
+            for alias in &aliases {
+                register_entity_keys(&mut exact_keys, &mut ci_keys, alias, e.case_sensitive);
+            }
             specs.push(NaiveEntitySpec {
                 canonical_name: name.to_owned(),
                 category: e.category,
-                aliases: e
-                    .aliases
-                    .iter()
-                    .map(|a| a.trim().to_owned())
-                    .filter(|a| !a.is_empty())
-                    .collect(),
+                aliases,
                 case_sensitive: e.case_sensitive,
             });
         }
@@ -1283,17 +1324,30 @@ fn naive_collect_entities(blocks: &[ModelBlock]) -> Vec<NaiveEntitySpec> {
     for blk in blocks {
         if blk.kind == BlockType::Character {
             let (canon, _) = canonical_character_name(&blk.text);
-            push_implicit_entity(&mut keys, &mut specs, canon, EntityCategory::Character);
+            push_implicit_entity(
+                &mut exact_keys,
+                &mut ci_keys,
+                &mut specs,
+                canon,
+                EntityCategory::Character,
+            );
         } else if blk.kind == BlockType::SceneHeading
             && let Some((loc, _)) = naive_scene_loc_and_range(&blk.text)
         {
-            push_implicit_entity(&mut keys, &mut specs, loc, EntityCategory::Location);
+            push_implicit_entity(
+                &mut exact_keys,
+                &mut ci_keys,
+                &mut specs,
+                loc,
+                EntityCategory::Location,
+            );
         }
         if naive_supports_inline(blk.kind) {
             for tag in folio_core::parse_entity_tags(&blk.text) {
                 if let Some(tgt) = blk.text.get(tag.target_range).map(str::trim) {
                     push_implicit_entity(
-                        &mut keys,
+                        &mut exact_keys,
+                        &mut ci_keys,
                         &mut specs,
                         tgt.to_owned(),
                         EntityCategory::Character,
@@ -1393,11 +1447,7 @@ fn naive_find_entity_prose_mentions(
     entity_name: &str,
 ) -> Vec<(usize, std::ops::Range<usize>)> {
     let specs = naive_collect_entities(blocks);
-    let target_key = naive_entity_key(entity_name);
-    let Some(target_idx) = specs
-        .iter()
-        .position(|s| naive_entity_key(&s.canonical_name) == target_key)
-    else {
+    let Some(target_idx) = naive_find_entity_idx(&specs, entity_name) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -1461,10 +1511,7 @@ fn naive_plan_entity_rename(
         return Vec::new();
     }
     let specs = naive_collect_entities(blocks);
-    let old_key = naive_entity_key(trimmed_old);
-    let matched_spec = specs
-        .iter()
-        .find(|s| naive_entity_key(&s.canonical_name) == old_key);
+    let matched_spec = naive_find_entity_idx(&specs, trimmed_old).map(|idx| &specs[idx]);
     let effective_old = matched_spec.map_or(trimmed_old, |s| s.canonical_name.as_str());
     let case_sensitive = matched_spec.is_some_and(|s| s.case_sensitive);
     let category = matched_spec.map_or(EntityCategory::Character, |s| s.category);

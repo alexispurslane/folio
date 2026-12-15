@@ -473,18 +473,20 @@ fn iced_subscription_driver_retries_failing_autosave_with_backoff_and_recovers()
         Some(AUTOSAVE_FLUSH_DELAY_MS + AUTOSAVE_IO_BUDGET_MS)
     );
 
-    // While I/O stays broken, advancing 200 ms retries once at 1,000 ms and backs off to 1,200 ms.
+    // While I/O stays broken, advancing 200 ms retries once at 1,000 ms and exponentially backs
+    // off by 400 ms (autosave_retry_backoff_ms(2)) to 1,400 ms.
+    let second_backoff_ms = folio_core::autosave::autosave_retry_backoff_ms(2);
     sub_driver.advance_time_and_pump(&mut app, AUTOSAVE_IO_BUDGET_MS);
     assert_eq!(app.active_doc_save_state(), TabSaveState::Dirty);
     assert_eq!(sub_driver.delivered_autosave_ticks(), 2);
     assert_eq!(
         app.earliest_autosave_deadline_ms(),
-        Some(AUTOSAVE_FLUSH_DELAY_MS + 2 * AUTOSAVE_IO_BUDGET_MS)
+        Some(AUTOSAVE_FLUSH_DELAY_MS + AUTOSAVE_IO_BUDGET_MS + second_backoff_ms)
     );
 
-    // Clear the I/O fault and advance 200 ms: Iced fires at 1,200 ms, writes disk, and disarms.
+    // Clear the I/O fault and advance 400 ms: Iced fires at 1,400 ms, writes disk, and disarms.
     app.set_autosave_io_failure_for_tests(false);
-    sub_driver.advance_time_and_pump(&mut app, AUTOSAVE_IO_BUDGET_MS);
+    sub_driver.advance_time_and_pump(&mut app, second_backoff_ms);
     assert_eq!(app.active_doc_save_state(), TabSaveState::Autosaved);
     assert_eq!(sub_driver.delivered_autosave_ticks(), 3);
     assert_eq!(sub_driver.delivered_autosave_completions(), 3);
@@ -501,7 +503,8 @@ fn iced_subscription_driver_retries_failing_autosave_with_backoff_and_recovers()
     assert!(!expected_file.exists());
 
     // Saving the sole overdue failed doc clears retry backoff so a non-overdue sibling keeps its
-    // own earlier future deadline (2,100 ms rather than 2,200 ms).
+    // own earlier future deadline (base_ms + 900 ms rather than base_ms + 1,000 ms).
+    let base_ms = AUTOSAVE_FLUSH_DELAY_MS + AUTOSAVE_IO_BUDGET_MS + second_backoff_ms;
     let _ = app.open_file_in_focused_pane(paths.fixtures[0].clone());
     app.set_autosave_io_failure_for_tests(true);
     let _ = app.update(folio_ui::app::Message::SelectTab(root, 0));
@@ -514,13 +517,13 @@ fn iced_subscription_driver_retries_failing_autosave_with_backoff_and_recovers()
     sub_driver.advance_time_and_pump(&mut app, AUTOSAVE_FLUSH_DELAY_MS - 100);
     assert_eq!(
         app.earliest_autosave_deadline_ms(),
-        Some(1_200 + AUTOSAVE_FLUSH_DELAY_MS + AUTOSAVE_IO_BUDGET_MS)
+        Some(base_ms + AUTOSAVE_FLUSH_DELAY_MS + AUTOSAVE_IO_BUDGET_MS)
     );
     let _ = app.update(folio_ui::app::Message::SelectTab(root, 0));
     let _ = app.update(folio_ui::app::Message::SaveActiveDocument);
     assert_eq!(
         app.earliest_autosave_deadline_ms(),
-        Some(1_200 + 100 + AUTOSAVE_FLUSH_DELAY_MS)
+        Some(base_ms + 100 + AUTOSAVE_FLUSH_DELAY_MS)
     );
 }
 

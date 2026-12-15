@@ -261,23 +261,48 @@ fn is_pure_script_speaker(entity: &EntityStats) -> bool {
             .all(|o| o.kind == EntityOccurrenceKind::ScriptCharacter)
 }
 
+fn is_own_dialogue_continuation(
+    doc: &DocumentBuffer,
+    entity: &EntityStats,
+    block_idx: usize,
+) -> bool {
+    let Some(ch) = &entity.script_character else {
+        return false;
+    };
+    if block_idx >= doc.block_count()
+        || matches!(
+            doc.block(block_idx).data,
+            BlockData::Script {
+                kind: ScriptElementKind::Character,
+                ..
+            }
+        )
+    {
+        return false;
+    }
+    speaker_at_block(doc, block_idx).as_deref() == Some(ch.canonical_name.as_str())
+}
+
 fn current_entity_turn_idx(
     doc: &DocumentBuffer,
     entity: &EntityStats,
     turn_starts: &[usize],
     cur_block: usize,
 ) -> Option<usize> {
-    if let Ok(idx) = turn_starts.binary_search(&cur_block) {
-        return Some(idx);
-    }
     if let Some(ch) = &entity.script_character
         && speaker_at_block(doc, cur_block).as_deref() == Some(ch.canonical_name.as_str())
     {
+        let pos = ch.character_block_indices.partition_point(|&b| b <= cur_block);
+        if let Some(char_block) = pos.checked_sub(1).map(|i| ch.character_block_indices[i])
+            && let Ok(idx) = turn_starts.binary_search(&char_block)
+        {
+            return Some(idx);
+        }
         return turn_starts
             .partition_point(|&b| b <= cur_block)
             .checked_sub(1);
     }
-    None
+    turn_starts.binary_search(&cur_block).ok()
 }
 
 fn next_entity_turn_jump(
@@ -297,22 +322,31 @@ fn next_entity_turn_jump(
         return None;
     }
     let len = turn_starts.len();
-    let target_idx = if let Some(cur) = current_entity_turn_idx(doc, entity, turn_starts, cur_block)
-    {
+    let step = |idx: usize| -> usize {
         if delta >= 0 {
-            (cur + 1) % len
-        } else if cur == 0 {
+            (idx + 1) % len
+        } else if idx == 0 {
             len - 1
         } else {
-            cur - 1
+            idx - 1
         }
-    } else if delta >= 0 {
-        let pos = turn_starts.partition_point(|&b| b <= cur_block);
-        if pos < len { pos } else { 0 }
-    } else {
-        let pos = turn_starts.partition_point(|&b| b < cur_block);
-        pos.checked_sub(1).unwrap_or(len - 1)
     };
+    let mut target_idx =
+        if let Some(cur) = current_entity_turn_idx(doc, entity, turn_starts, cur_block) {
+            step(cur)
+        } else if delta >= 0 {
+            let pos = turn_starts.partition_point(|&b| b <= cur_block);
+            if pos < len { pos } else { 0 }
+        } else {
+            let pos = turn_starts.partition_point(|&b| b < cur_block);
+            pos.checked_sub(1).unwrap_or(len - 1)
+        };
+    for _ in 0..len {
+        if !is_own_dialogue_continuation(doc, entity, turn_starts[target_idx]) {
+            break;
+        }
+        target_idx = step(target_idx);
+    }
     Some(turn_jump_block_for_start(doc, turn_starts[target_idx]))
 }
 

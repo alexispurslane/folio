@@ -1227,8 +1227,8 @@ fn focus_filter_large_document_uses_cached_script_index_and_caps_flag_scan_windo
         assert!(ui.find("1 / 2").is_ok());
     }
 
-    // 2. Flag filter on 10,000 blocks scans strictly [5000 - 4096, 5000 - 4096 + 8192) = [904, 9096):
-    // Place TODO at blocks 100 (below lo), 1000 (inside), and 9500 + 9600 (above hi) -> MUST see exactly 1 block!
+    // 2. Flag filter on 10,000 blocks scans all blocks into the cached FocusFilterCache
+    // (no truncation across 10,000 blocks, and zero per-frame rescans in view()).
     app.tab_models[&tab_id]
         .doc
         .edit(folio_core::EditOrigin::User, |d| {
@@ -1242,8 +1242,8 @@ fn focus_filter_large_document_uses_cached_script_index_and_caps_flag_scan_windo
     {
         let mut ui = Simulator::with_size(iced::Settings::default(), Size::new(1280.0, 800.0), app.view());
         assert!(
-            ui.find("Todo (1 block)").is_ok(),
-            "flag scan window around block 5000 must see only block 1000, excluding blocks 100 and 9500"
+            ui.find("Todo (4 blocks)").is_ok(),
+            "cached flag focus filter on 10,000 blocks must surface all 4 flagged blocks"
         );
     }
 }
