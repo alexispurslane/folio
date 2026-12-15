@@ -1,6 +1,6 @@
 ---
 id: fol-gjvc
-status: open
+status: closed
 deps: []
 links: []
 created: 2026-12-12T12:31:42Z

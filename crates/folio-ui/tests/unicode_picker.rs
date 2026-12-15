@@ -298,3 +298,71 @@ fn regression_unicode_picker_keyboard_reaches_all_columns_and_cycles_categories(
         "Alt+ArrowRight must step horizontally even while search query is non-empty"
     );
 }
+
+#[test]
+fn regression_unicode_picker_clamps_width_and_wraps_categories_in_narrow_window() {
+    use folio_core::UnicodeCategory;
+    use folio_ui::UNICODE_PICKER_POPUP_ID;
+    use iced::Size;
+    use iced_test::{Simulator, selector};
+
+    let dir = tempdir().expect("tempdir");
+    let doc_path = dir.path().join("unicode_narrow.md");
+    fs::write(&doc_path, "Hello ").expect("write unicode_narrow.md");
+    let (mut app, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: FontLibrary::load_default(),
+        spell_dict: Arc::new(SpellDictionary::empty()),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![doc_path],
+        settings_path: Some(dir.path().join("settings.json")),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    app.set_active_cursor_and_mark(DocPos::new(0, 6), None);
+    let _ = app.update(Message::UnicodePicker(UnicodePickerAction::Open));
+
+    for win_w in [260.0_f32, 320.0_f32] {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(win_w, 560.0),
+            app.view(),
+        );
+        let popup = sim
+            .find(selector::id(UNICODE_PICKER_POPUP_ID))
+            .expect("unicode picker popup")
+            .bounds();
+        assert!(
+            popup.x >= 0.0 && popup.x + popup.width <= win_w + 0.5,
+            "UnicodePicker popup ({popup:?}) overflowed narrow {win_w} px window"
+        );
+        let labels: Vec<&str> = std::iter::once("All")
+            .chain(UnicodeCategory::ALL.iter().map(|c| c.label()))
+            .collect();
+        for label in labels {
+            let chip = sim
+                .find(label)
+                .unwrap_or_else(|_| panic!("missing category chip `{label}` at win_w={win_w}"))
+                .bounds();
+            assert!(
+                chip.width > 12.0
+                    && chip.height > 10.0
+                    && chip.x >= popup.x - 0.5
+                    && chip.x + chip.width <= popup.x + popup.width + 0.5,
+                "category chip `{label}` ({chip:?}) clipped outside UnicodePicker popup ({popup:?}) at win_w={win_w}"
+            );
+        }
+        // Clicking the last category chip inside the narrow window must work.
+        let last_cat = *UnicodeCategory::ALL.last().unwrap();
+        let _ = sim.click(last_cat.label());
+        let msgs: Vec<_> = sim.into_messages().collect();
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                Message::UnicodePicker(UnicodePickerAction::SelectCategory(Some(c))) if *c == last_cat
+            )),
+            "clicking `{}` chip in {win_w} px window must emit SelectCategory({last_cat:?})",
+            last_cat.label()
+        );
+    }
+}

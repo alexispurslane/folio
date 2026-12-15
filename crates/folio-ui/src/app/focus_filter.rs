@@ -678,12 +678,14 @@ impl FolioApp {
         self.recenter_convergence_for_viewport();
     }
 
-    /// Quiet floating top-center stepper bar mounted over the focused pane only while a
-    /// `FocusFilter` (`Entity` or `Flags`) is active.
+    /// Quiet floating stepper bar mounted over the focused pane while a `FocusFilter` (`Entity`
+    /// or `Flags`) is active, truncating the label and stacking into two compact rows in narrow
+    /// split panes (`vp_w < 300 px`) so `Prev`, `Next`, and `Clear` never clip.
     pub(super) fn view_pane_focus_filter_bar<'a>(
         &'a self,
         pane_id: PaneId,
         active_tab: Option<&'a crate::doc_widget::LiveTabModel>,
+        vp_w: f32,
     ) -> Option<Element<'a, Message>> {
         if self.workspace.focused_pane != pane_id {
             return None;
@@ -698,19 +700,29 @@ impl FolioApp {
         let (total_turns, current_1based, count, unit) =
             self.focus_filter_bar_counts(tab, filter, cur_block);
 
+        let max_pill_w = (vp_w - 24.0).max(180.0);
+        let stacked = vp_w < 300.0;
+        let include_unit = vp_w >= 340.0;
         let unit_label = format_unit_label(count, unit);
-        let summary_label = match filter {
-            FocusFilter::Entity { canonical_name } => {
-                format!("{canonical_name} ({count} {unit_label})")
-            }
-            FocusFilter::Flags(mask) => {
-                format!(
-                    "{} ({count} {unit_label})",
-                    format_flag_filter_label(*mask)
-                )
-            }
-            FocusFilter::None => String::new(),
+        let base_name = match filter {
+            FocusFilter::Entity { canonical_name } => canonical_name.as_str(),
+            FocusFilter::Flags(mask) => format_flag_filter_label(*mask),
+            FocusFilter::None => "",
         };
+        let counter_chars = format!("{current_1based} / {total_turns}").len() as f32;
+        let fixed_chrome_px = 148.0 + counter_chars * 7.2;
+        let label_budget_px = if stacked {
+            (max_pill_w - 20.0).max(80.0)
+        } else {
+            (max_pill_w - fixed_chrome_px).max(48.0)
+        };
+        let summary_label = format_focus_filter_summary(
+            base_name,
+            count,
+            unit_label,
+            label_budget_px,
+            include_unit,
+        );
 
         let stepper = kit::match_stepper_with_ids(
             (current_1based, total_turns),
@@ -722,20 +734,31 @@ impl FolioApp {
             FOCUS_FILTER_CLEAR_ID,
             kit::accent_chip("Clear", Message::ClearFocusFilter, p),
         );
+        let summary_text = text(summary_label)
+            .size(12.0)
+            .wrapping(text::Wrapping::None)
+            .color(kit::rgba(p.ink));
 
-        let bar_inner = row![
-            text(summary_label)
-                .size(12.0)
-                .wrapping(text::Wrapping::None)
-                .color(kit::rgba(p.ink)),
-            stepper,
-            clear_chip,
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center);
+        let bar_inner: Element<'_, Message> = if stacked {
+            iced::widget::column![
+                summary_text,
+                row![stepper, clear_chip]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+            ]
+            .spacing(4)
+            .align_x(Alignment::Center)
+            .into()
+        } else {
+            row![summary_text, stepper, clear_chip]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .into()
+        };
 
         let pill = container(bar_inner)
             .id(Id::new(FOCUS_FILTER_BAR_ID))
+            .max_width(max_pill_w)
             .padding([5, 10])
             .style(move |_| kit::elevated_popover_surface(p));
 
@@ -832,4 +855,36 @@ impl FolioApp {
         };
         (0, 0, 0, unit)
     }
+}
+
+fn format_focus_filter_summary(
+    base_name: &str,
+    count: usize,
+    unit_label: &str,
+    max_text_px: f32,
+    include_unit: bool,
+) -> String {
+    let suffix = if include_unit {
+        format!(" ({count} {unit_label})")
+    } else {
+        format!(" ({count})")
+    };
+    let suffix_px = suffix.chars().count() as f32 * 6.8;
+    let name_px = (max_text_px - suffix_px).max(28.0);
+    let max_chars = (name_px / 7.2).floor().max(4.0) as usize;
+    let display_name = truncate_with_ellipsis(base_name, max_chars);
+    format!("{display_name}{suffix}")
+}
+
+fn truncate_with_ellipsis(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_owned();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = s.chars().take(keep).collect();
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push('…');
+    out
 }

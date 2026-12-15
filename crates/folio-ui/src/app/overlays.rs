@@ -530,6 +530,7 @@ impl FolioApp {
     pub(super) fn view_insert_picker<'a>(
         &'a self,
         picker: &'a InsertPickerState,
+        picker_w: f32,
     ) -> Element<'a, Message> {
         let p = self.settings.theme.palette();
         let pane_id = picker.pane_id;
@@ -547,7 +548,8 @@ impl FolioApp {
         });
 
         container(selector)
-            .width(Length::Fixed(316.0))
+            .width(Length::Fill)
+            .max_width(picker_w)
             .padding(10)
             .style(move |_| kit::elevated_popover_surface(p))
             .into()

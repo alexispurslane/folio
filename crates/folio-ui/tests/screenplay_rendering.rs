@@ -1479,3 +1479,143 @@ fn hybrid_prose_and_screenplay_renders_pdf_guides_only_on_multi_page_contiguous_
         );
     }
 }
+
+#[test]
+fn regression_focus_filter_bar_and_insert_picker_fit_inside_narrow_split_panes() {
+    use folio_core::EditorCommand;
+    use folio_ui::app::{
+        FOCUS_FILTER_BAR_ID, FOCUS_FILTER_CLEAR_ID, FOCUS_FILTER_NEXT_ID, FOCUS_FILTER_PREV_ID,
+    };
+    use folio_ui::block_picker::INSERT_PICKER_SEARCH_ID;
+
+    let long_speaker = "PROFESSOR ALISTAIR VANDERBILT";
+    let blocks = vec![
+        BlockData::script(
+            ScriptElementKind::SceneHeading,
+            "INT. GRAND CENTRAL STATION CONCOURSE - NIGHT",
+        ),
+        BlockData::script(ScriptElementKind::Character, long_speaker),
+        BlockData::script(ScriptElementKind::Dialogue, "First spoken line in the hall."),
+        BlockData::script(ScriptElementKind::Action, "He steps toward the platform."),
+        BlockData::script(ScriptElementKind::Character, long_speaker),
+        BlockData::script(ScriptElementKind::Dialogue, "Second spoken line in the hall."),
+    ];
+    let dir = TempDir::new().expect("tempdir");
+    let mut app = boot_app_with_blocks(&dir, blocks);
+    app.flush_background_workers_sync();
+    let initial_pane = app.workspace.focused_pane;
+    // Split side-by-side so we have two narrow split panes.
+    let _ = app.update(Message::Document(DocumentSignal::AppCommand {
+        pane_id: initial_pane.0,
+        command: EditorCommand::SplitPaneRight,
+    }));
+    let pane_id = app.workspace.focused_pane;
+    let canvas_id = format!("workspace-pane-canvas-{}", pane_id.0);
+
+    // Test both stacked narrow width (~270 px pane) and compact single-row width (~325 px pane).
+    for win_w in [540.0_f32, 650.0_f32] {
+        // First render updates tab.last_viewport_width via PaneViewportSized / FrameGeometryReady.
+        {
+            let _sim = Simulator::with_size(
+                iced::Settings::default(),
+                Size::new(win_w, 720.0),
+                app.view(),
+            );
+        }
+        app.drain_worker_events_sync();
+
+        app.set_active_cursor_and_mark(DocPos::new(1, 0), None);
+        let _ = app.update(Message::FocusEntityAtCaret);
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(win_w, 720.0),
+            app.view(),
+        );
+        let pane_bounds = sim
+            .find(selector::id(canvas_id.clone()))
+            .expect("focused split pane canvas")
+            .bounds();
+        assert!(
+            pane_bounds.width >= 230.0 && pane_bounds.width <= 340.0,
+            "expected narrow split pane width in 230..=340, got {}",
+            pane_bounds.width
+        );
+
+        let bar = sim
+            .find(selector::id(FOCUS_FILTER_BAR_ID))
+            .expect("focus filter bar")
+            .bounds();
+        assert!(
+            bar.x >= pane_bounds.x - 0.5
+                && bar.x + bar.width <= pane_bounds.x + pane_bounds.width + 0.5,
+            "focus filter bar ({bar:?}) must stay inside narrow split pane ({pane_bounds:?})"
+        );
+        for ctrl_id in [
+            FOCUS_FILTER_PREV_ID,
+            FOCUS_FILTER_NEXT_ID,
+            FOCUS_FILTER_CLEAR_ID,
+        ] {
+            let b = sim
+                .find(selector::id(ctrl_id))
+                .expect("focus filter control")
+                .bounds();
+            assert!(
+                b.width > 12.0
+                    && b.height > 12.0
+                    && b.x >= pane_bounds.x - 0.5
+                    && b.x + b.width <= pane_bounds.x + pane_bounds.width + 0.5
+                    && b.y >= pane_bounds.y - 0.5
+                    && b.y + b.height <= pane_bounds.y + pane_bounds.height + 0.5,
+                "control `{ctrl_id}` ({b:?}) clipped outside narrow split pane ({pane_bounds:?})"
+            );
+        }
+
+        // Clicking Next and Clear inside the narrow split pane must deliver their messages.
+        let _ = sim.click(selector::id(FOCUS_FILTER_NEXT_ID));
+        let next_msgs: Vec<_> = sim.into_messages().collect();
+        assert!(
+            next_msgs
+                .iter()
+                .any(|m| matches!(m, Message::StepFocusFilter(1))),
+            "clicking `{FOCUS_FILTER_NEXT_ID}` in narrow pane (win_w={win_w}) must emit StepFocusFilter(1)"
+        );
+        let mut sim2 = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(win_w, 720.0),
+            app.view(),
+        );
+        let _ = sim2.click(selector::id(FOCUS_FILTER_CLEAR_ID));
+        let clear_msgs: Vec<_> = sim2.into_messages().collect();
+        assert!(
+            clear_msgs
+                .iter()
+                .any(|m| matches!(m, Message::ClearFocusFilter)),
+            "clicking `{FOCUS_FILTER_CLEAR_ID}` in narrow pane (win_w={win_w}) must emit ClearFocusFilter"
+        );
+        let _ = app.update(Message::ClearFocusFilter);
+    }
+
+    // InsertPicker in a 260 px window/pane must adapt its width so search input + card never clip.
+    {
+        let _sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(540.0, 720.0),
+            app.view(),
+        );
+    }
+    app.drain_worker_events_sync();
+    let _ = app.update(Message::OpenInsertPicker(pane_id, 0, 180.0, 80.0));
+    let mut sim_picker = Simulator::with_size(
+        iced::Settings::default(),
+        Size::new(260.0, 720.0),
+        app.view(),
+    );
+    let search_bounds = sim_picker
+        .find(selector::id(INSERT_PICKER_SEARCH_ID))
+        .expect("insert picker search input")
+        .bounds();
+    assert!(
+        search_bounds.x >= 0.0 && search_bounds.x + search_bounds.width <= 260.0,
+        "InsertPicker search input ({search_bounds:?}) overflowed 260 px narrow viewport"
+    );
+}

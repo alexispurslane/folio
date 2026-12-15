@@ -579,8 +579,9 @@ impl FolioApp {
             empty_stack_slot()
         };
 
+        let vp_w = active_tab.map_or(1200.0, |t| t.last_viewport_width.max(180.0));
         let focus_filter_slot = self
-            .view_pane_focus_filter_bar(pane_id, active_tab)
+            .view_pane_focus_filter_bar(pane_id, active_tab, vp_w)
             .unwrap_or_else(empty_stack_slot);
 
         stack![focus_filter_slot, drop_zone_slot]
@@ -627,11 +628,12 @@ impl FolioApp {
         };
 
         let insert_picker_slot = if let Some(picker) = self.overlay.as_insert_picker() {
-            let (_, _, origin_x, origin_y, _, _) = pane_context(picker.pane_id);
+            let (_, _, origin_x, origin_y, vp_w, _) = pane_context(picker.pane_id);
+            let picker_w = (vp_w - 16.0).clamp(180.0, 316.0);
             stack![
                 dismiss_backdrop(),
                 UnclampedPin::clamped(
-                    opaque(self.view_insert_picker(picker)),
+                    opaque(self.view_insert_picker(picker, picker_w)),
                     origin_x + picker.x,
                     origin_y + picker.y,
                     8.0,

@@ -276,7 +276,19 @@ impl FolioApp {
         &'a self,
         picker: &'a UnicodePickerState,
     ) -> Element<'a, Message> {
-        let popup_w = 404.0_f32;
+        let (origin_x, _, _, _) = self.pane_canvas_window_origin(picker.pane_id);
+        let vp_w = self
+            .workspace
+            .active_tab_of(picker.pane_id)
+            .and_then(|e| self.tab_models.get(&e.tab_id))
+            .map_or(1200.0, |t| t.last_viewport_width.max(200.0));
+        let right_w = if self.settings.panels.right_panel_open {
+            super::inspector_view::RIGHT_SIDEBAR_WIDTH
+        } else {
+            0.0
+        };
+        let est_window_w = origin_x + vp_w + right_w;
+        let popup_w = (est_window_w - 16.0).clamp(220.0, 404.0);
         let card = self.view_unicode_picker(picker, popup_w);
         let px = picker.caret_rect.x.max(8.0);
         let py = (picker.caret_rect.y + picker.caret_rect.height + 6.0).max(8.0);
@@ -324,6 +336,7 @@ impl FolioApp {
                 picker.category == Some(cat),
             ));
         }
+        let cat_bar = cat_row.wrap().vertical_spacing(3);
 
         let grid_body: Element<'_, Message> = if matches.is_empty() {
             container(
@@ -380,8 +393,10 @@ impl FolioApp {
                     .size(16.0)
                     .font(unicode_glyph_font(active.category))
                     .color(kit::rgba(p.ink)),
-                text(active.name.clone()).size(11.5).color(kit::rgba(p.ink)),
-                iced::widget::space::horizontal(),
+                text(active.name.clone())
+                    .size(11.5)
+                    .width(Length::Fill)
+                    .color(kit::rgba(p.ink)),
                 text(active.codepoint_label.clone())
                     .size(10.5)
                     .color(kit::rgba(p.muted_ink)),
@@ -399,7 +414,7 @@ impl FolioApp {
         container(
             column![
                 search,
-                cat_row,
+                cat_bar,
                 kit::hairline_h(p.border),
                 grid_body,
                 kit::hairline_h(p.border),
@@ -408,7 +423,8 @@ impl FolioApp {
             .spacing(6),
         )
         .id(Id::new(UNICODE_PICKER_POPUP_ID))
-        .width(Length::Fixed(popup_w))
+        .width(Length::Fill)
+        .max_width(popup_w)
         .padding(8)
         .style(move |_| kit::elevated_popover_surface(p))
         .into()
