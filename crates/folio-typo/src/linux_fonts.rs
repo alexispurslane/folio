@@ -406,12 +406,7 @@ fn is_supported_font_extension(path: &Path) -> bool {
 }
 
 fn has_color_table(font: &FontRef<'_>) -> bool {
-    const COLOR_TAGS: [Tag; 4] = [
-        Tag::new(b"CBDT"),
-        Tag::new(b"sbix"),
-        Tag::new(b"COLR"),
-        Tag::new(b"SVG "),
-    ];
+    const COLOR_TAGS: [Tag; 3] = [Tag::new(b"CBDT"), Tag::new(b"sbix"), Tag::new(b"COLR")];
     COLOR_TAGS.iter().any(|&tag| font.table_data(tag).is_some())
 }
 

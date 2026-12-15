@@ -6,10 +6,12 @@
 pub mod atlas;
 pub mod block_cache;
 pub mod block_raster;
+mod colr;
 pub mod convergence;
 pub mod fonts;
 pub mod knuth_plass;
 pub mod layout;
+mod layout_assemble;
 mod layout_breaks;
 #[cfg(target_os = "linux")]
 pub mod linux_fonts;
@@ -18,7 +20,9 @@ pub mod optical_margin;
 pub mod screenplay;
 pub mod screenplay_pdf;
 
-pub use atlas::{AtlasDirtyRegion, AtlasGlyph, GlyphAtlas, GlyphKey, GlyphRequest, RasterMode};
+pub use atlas::{
+    AtlasDirtyRegion, AtlasGlyph, GlyphAtlas, GlyphKey, GlyphRequest, RasterMode, blob_font_id,
+};
 pub use block_cache::{
     BULLET_INDENT_PX, BlockCacheKey, BlockCacheLookup, BlockCacheStage, BlockCacheStats,
     CALLOUT_BLOCK_GAP_PX, CALLOUT_BOTTOM_PAD_PX, CALLOUT_HEADER_H_PX, CALLOUT_PAD_X_PX,

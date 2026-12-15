@@ -1,12 +1,14 @@
 //! Paragraph shaping and layout engine combining Parley, HarfRust, Knuth-Plass,
 //! Liang hyphenation, and optical hanging punctuation.
 
+use crate::atlas::blob_font_id;
 use crate::block_cache::hash_typography_config;
 use crate::fonts::{ArticleFont, FontLibrary};
 use crate::knuth_plass::{
-    AlignmentMode, BrokenLine, HeadingAlignment, KpItem, break_lines_knuth_plass_with_indent,
-    hyphenate_word_en_us,
+    AlignmentMode, HeadingAlignment, KpItem, KpScratch,
+    break_lines_knuth_plass_with_indent_scratch, hyphenate_word_en_us,
 };
+use crate::layout_assemble::{HardLineContext, position_broken_line};
 use crate::math::MathLayoutEngine;
 use crate::optical_margin::{OpticalFaceRef, OpticalMarginCache};
 use folio_core::{DisplayProjection, InlineObject, RunStyle, StyledRun};
@@ -17,7 +19,7 @@ use parley::{
 };
 use skrifa::{
     MetadataProvider,
-    instance::{LocationRef, Size as SkrifaSize},
+    instance::{LocationRef, NormalizedCoord, Size as SkrifaSize},
 };
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -95,7 +97,7 @@ impl FromIterator<i16> for VarCoords {
 /// One positioned glyph ready to upload into the GPU glyph atlas and draw.
 #[derive(Debug, Clone)]
 pub struct PositionedGlyph {
-    pub font_data: Arc<Vec<u8>>,
+    pub font_data: fontique::Blob<u8>,
     pub font_index: u32,
     pub font_size: f32,
     pub normalized_coords: VarCoords,
@@ -105,6 +107,13 @@ pub struct PositionedGlyph {
     pub advance: f32,
     pub style: RunStyle,
     pub display_byte_range: Range<usize>,
+}
+
+impl PositionedGlyph {
+    /// Non-zero stable font identifier derived from the underlying zero-copy `fontique::Blob`.
+    pub fn font_id(&self) -> u64 {
+        blob_font_id(&self.font_data)
+    }
 }
 
 /// Positioned inline math or image placeholder box.
@@ -265,6 +274,14 @@ impl PositionedParagraph {
     }
 }
 
+/// Per-run shared font metadata stored once per Parley run instead of cloned per cluster.
+pub(crate) struct RunFont {
+    pub(crate) font_data: fontique::Blob<u8>,
+    pub(crate) font_index: u32,
+    pub(crate) font_size: f32,
+    pub(crate) normalized_coords: VarCoords,
+}
+
 /// Internal shaped cluster extracted from Parley/HarfRust before Knuth-Plass breaking.
 #[derive(Debug, Clone)]
 pub(crate) struct ShapedAtom {
@@ -272,16 +289,13 @@ pub(crate) struct ShapedAtom {
     pub(crate) advance: f32,
     pub(crate) is_space: bool,
     pub(crate) is_newline: bool,
-    pub(crate) font_data: Arc<Vec<u8>>,
-    pub(crate) font_index: u32,
-    pub(crate) font_size: f32,
-    pub(crate) normalized_coords: VarCoords,
+    pub(crate) run_font_idx: u32,
     pub(crate) style: RunStyle,
-    pub(crate) glyphs: Vec<RawGlyph>,
-    pub(crate) inline_object: Option<(InlineObject, f32, f32)>,
+    pub(crate) glyph_range: Range<u32>,
+    pub(crate) inline_obj_idx: Option<u32>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct RawGlyph {
     pub(crate) id: u32,
     pub(crate) x_offset: f32,
@@ -289,13 +303,53 @@ pub(crate) struct RawGlyph {
     pub(crate) advance: f32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct BoxPayload {
-    pub(crate) atoms: Vec<ShapedAtom>,
+    pub(crate) atom_start: u32,
+    pub(crate) atom_end: u32,
 }
 
-type LastGlyphFont = (Arc<Vec<u8>>, u32, f32, VarCoords, RunStyle);
 pub(crate) type InlineObjPlacement = (usize, InlineObject, f32, f32);
+
+type HyphenCacheKey = (u64, u32, u32, VarCoords);
+type HyphenGlyphMetrics = (u32, f32);
+
+#[derive(Default)]
+pub(crate) struct HyphenMetricsCache {
+    entries: HashMap<HyphenCacheKey, Option<HyphenGlyphMetrics>>,
+}
+
+impl HyphenMetricsCache {
+    pub(crate) fn lookup(&mut self, rf: &RunFont) -> Option<(u32, f32)> {
+        let key = (
+            blob_font_id(&rf.font_data),
+            rf.font_index,
+            rf.font_size.to_bits(),
+            rf.normalized_coords,
+        );
+        *self.entries.entry(key).or_insert_with(|| {
+            lookup_hyphen_glyph(
+                rf.font_data.data(),
+                rf.font_index,
+                rf.font_size,
+                rf.normalized_coords.as_slice(),
+            )
+        })
+    }
+}
+
+#[derive(Default)]
+struct LayoutScratch {
+    sub_runs: Vec<StyledRun>,
+    inline_objs: Vec<InlineObjPlacement>,
+    run_fonts: Vec<RunFont>,
+    raw_glyphs: Vec<RawGlyph>,
+    atoms: Vec<ShapedAtom>,
+    kp_items: Vec<KpItem<BoxPayload>>,
+    glue_ranges: Vec<Option<Range<usize>>>,
+    word_splits: Vec<(usize, f32)>,
+    kp_scratch: KpScratch,
+}
 
 struct CachedParagraph {
     display_text: String,
@@ -307,15 +361,18 @@ struct CachedParagraph {
 
 const PARA_CACHE_LIMIT: usize = 512;
 
-/// Stateful paragraph shaper reusing Parley's `LayoutContext` scratch buffers across blocks.
+/// Stateful paragraph shaper reusing Parley's `LayoutContext` and Knuth-Plass scratch buffers
+/// across blocks.
 pub struct ParagraphLayoutEngine {
     fonts: FontLibrary,
     math: Option<MathLayoutEngine>,
     layout_cx: parley::LayoutContext<RunStyle>,
-    /// Cache mapping font blob raw pointer -> `Arc<Vec<u8>>` to avoid copying font bytes per glyph.
-    blob_cache: HashMap<usize, Arc<Vec<u8>>>,
     /// Per-face optical margin profiles derived once from OpenType metrics via `skrifa`.
     optical_cache: OpticalMarginCache,
+    /// Cached hyphen glyph ID and variable-font advance width per `(font_id, index, size, coords)`.
+    hyphen_cache: HyphenMetricsCache,
+    /// Reusable per-hard-line shaping and Knuth-Plass scratch buffers.
+    scratch: LayoutScratch,
     /// LRU-evicted memoization cache of shaped paragraphs so active-block cursor moves and
     /// repeated snippets skip re-shaping unchanged `(display_text, runs, config)` tuples.
     para_cache: HashMap<u64, CachedParagraph>,
@@ -332,8 +389,9 @@ impl ParagraphLayoutEngine {
             fonts,
             math,
             layout_cx: parley::LayoutContext::new(),
-            blob_cache: HashMap::new(),
             optical_cache: OpticalMarginCache::new(),
+            hyphen_cache: HyphenMetricsCache::default(),
+            scratch: LayoutScratch::default(),
             para_cache: HashMap::new(),
             cache_clock: 0,
         }
@@ -451,16 +509,26 @@ impl ParagraphLayoutEngine {
                 continue;
             }
 
-            let sub_runs = clip_runs_to_slice(&projection.runs, hard_line_start..hard_line_end);
-            let (mut layout, inline_objs) = self.shape_with_parley(hard_line, &sub_runs, config);
+            let mut layout = if hard_line_start == 0 && hard_line_end == full_text.len() {
+                self.shape_with_parley(hard_line, &projection.runs, config)
+            } else {
+                clip_runs_to_slice(
+                    &projection.runs,
+                    hard_line_start..hard_line_end,
+                    &mut self.scratch.sub_runs,
+                );
+                let runs_buf = std::mem::take(&mut self.scratch.sub_runs);
+                let l = self.shape_with_parley(hard_line, &runs_buf, config);
+                self.scratch.sub_runs = runs_buf;
+                l
+            };
             if crate::layout_breaks::has_rtl_run(&layout) {
                 let bidi_lines = crate::layout_breaks::layout_bidi_hard_line(
                     &mut layout,
-                    &mut self.blob_cache,
                     &crate::layout_breaks::BidiHardLineCtx {
                         hard_line,
                         hard_line_start,
-                        inline_objs: &inline_objs,
+                        inline_objs: &self.scratch.inline_objs,
                         config,
                         start_y: y_cursor,
                     },
@@ -480,13 +548,9 @@ impl ParagraphLayoutEngine {
                 hard_line_start = hard_line_end + 1;
                 continue;
             }
-            let mut atoms = self.extract_atoms(hard_line, &layout, &inline_objs);
-            for atom in &mut atoms {
-                atom.byte_range = (atom.byte_range.start + hard_line_start)
-                    ..(atom.byte_range.end + hard_line_start);
-            }
+            extract_atoms(hard_line, hard_line_start, &layout, &mut self.scratch);
 
-            if atoms.is_empty() {
+            if self.scratch.atoms.is_empty() {
                 lines.push(empty_positioned_line(
                     y_cursor,
                     base_line_height,
@@ -498,24 +562,41 @@ impl ParagraphLayoutEngine {
                 continue;
             }
 
-            let (kp_items, glue_ranges) =
-                build_kp_items(full_text, &atoms, config, &mut self.optical_cache);
-            let broken = break_lines_knuth_plass_with_indent(
-                &kp_items,
+            build_kp_items(
+                full_text,
+                config,
+                &mut self.scratch,
+                &mut self.optical_cache,
+                &mut self.hyphen_cache,
+            );
+            let broken = break_lines_knuth_plass_with_indent_scratch(
+                &self.scratch.kp_items,
                 config.measure_px,
                 config.hanging_indent_px,
                 config.alignment,
+                &mut self.scratch.kp_scratch,
             );
             let last_line_idx = broken.len().saturating_sub(1);
             let ctx = HardLineContext {
-                kp_items: &kp_items,
-                glue_ranges: &glue_ranges,
+                kp_items: &self.scratch.kp_items,
+                glue_ranges: &self.scratch.glue_ranges,
+                atoms: &self.scratch.atoms,
+                raw_glyphs: &self.scratch.raw_glyphs,
+                run_fonts: &self.scratch.run_fonts,
+                inline_objs: &self.scratch.inline_objs,
                 config,
                 hard_line_start,
             };
 
             for (line_idx, bl) in broken.iter().enumerate() {
-                let line = position_broken_line(bl, line_idx, last_line_idx, &ctx, y_cursor);
+                let next_start = broken.get(line_idx + 1).map(|next| next.item_range.start);
+                let line = position_broken_line(
+                    bl,
+                    (line_idx, last_line_idx, next_start),
+                    &ctx,
+                    y_cursor,
+                    &mut self.hyphen_cache,
+                );
                 y_cursor += line.line_height;
                 lines.push(line);
             }
@@ -535,9 +616,13 @@ impl ParagraphLayoutEngine {
         text: &str,
         runs: &[StyledRun],
         config: &TypographyConfig,
-    ) -> (Layout<RunStyle>, Vec<InlineObjPlacement>) {
-        let primary_family = self.fonts.family_name(config.article_font).to_owned();
-        let code_family = self.fonts.code_family.clone();
+    ) -> Layout<RunStyle> {
+        let primary_family = self
+            .fonts
+            .family_by_preset
+            .get(&config.article_font)
+            .map_or(config.article_font.display_name(), String::as_str);
+        let code_family = self.fonts.code_family.as_str();
         let no_bundled_faces = self.fonts.faces.is_empty();
 
         // Always shape in logical pixels (`scale = 1.0`) so line breaking, heights, and
@@ -548,7 +633,7 @@ impl ParagraphLayoutEngine {
             .ranged_builder(&mut self.fonts.font_cx, text, 1.0, false);
 
         builder.push_default(StyleProperty::FontFamily(FontFamily::named(
-            &primary_family,
+            primary_family,
         )));
         builder.push_default(StyleProperty::FontSize(config.font_size_px));
         if matches!(
@@ -572,7 +657,7 @@ impl ParagraphLayoutEngine {
             std::borrow::Cow::Borrowed(&features),
         )));
 
-        let mut inline_objs = Vec::new();
+        self.scratch.inline_objs.clear();
         for (obj_id, run) in runs.iter().enumerate() {
             let clamped_start = run.display_range.start.min(text.len());
             let clamped_end = run.display_range.end.min(text.len());
@@ -604,7 +689,7 @@ impl ParagraphLayoutEngine {
             }
             if run.style.is_code() {
                 builder.push(
-                    StyleProperty::FontFamily(FontFamily::named(&code_family)),
+                    StyleProperty::FontFamily(FontFamily::named(code_family)),
                     r.clone(),
                 );
                 builder.push(
@@ -624,7 +709,9 @@ impl ParagraphLayoutEngine {
                     baseline: Some(h * 0.8),
                     vertical_align: VerticalAlign::BASELINE,
                 });
-                inline_objs.push((clamped_start, obj.clone(), w, h));
+                self.scratch
+                    .inline_objs
+                    .push((clamped_start, obj.clone(), w, h));
             }
         }
 
@@ -637,81 +724,80 @@ impl ParagraphLayoutEngine {
 
         let mut layout = builder.build(text);
         layout.break_all_lines(None);
-        (layout, inline_objs)
-    }
-
-    fn extract_atoms(
-        &mut self,
-        text: &str,
-        layout: &Layout<RunStyle>,
-        inline_objs: &[InlineObjPlacement],
-    ) -> Vec<ShapedAtom> {
-        let mut atoms = Vec::new();
-
-        for line in layout.lines() {
-            for run in line.runs() {
-                let font_data_ref = run.font();
-                let ptr = font_data_ref.data.as_ref().as_ptr() as usize;
-                let font_arc = self
-                    .blob_cache
-                    .entry(ptr)
-                    .or_insert_with(|| Arc::new(font_data_ref.data.as_ref().to_vec()))
-                    .clone();
-                let font_index = font_data_ref.index;
-                let font_size = run.font_size();
-                let normalized_coords: VarCoords = run
-                    .normalized_coords()
-                    .iter()
-                    .map(|c| c.to_bits())
-                    .collect();
-
-                for cluster in run.clusters() {
-                    let byte_range = cluster.text_range();
-                    let style = cluster.style().brush;
-                    let slice = text.get(byte_range.clone()).unwrap_or("");
-                    let is_newline = slice == "\n";
-                    let is_space =
-                        !is_newline && !slice.is_empty() && slice.chars().all(char::is_whitespace);
-
-                    let glyphs: Vec<RawGlyph> = cluster
-                        .glyphs()
-                        .map(|g| RawGlyph {
-                            id: g.id,
-                            x_offset: g.x,
-                            y_offset: g.y,
-                            advance: g.advance,
-                        })
-                        .collect();
-
-                    let inline_object = inline_objs
-                        .iter()
-                        .find(|(idx, _, _, _)| *idx == byte_range.start)
-                        .map(|(_, obj, w, h)| (obj.clone(), *w, *h));
-
-                    atoms.push(ShapedAtom {
-                        byte_range,
-                        advance: cluster.advance(),
-                        is_space,
-                        is_newline,
-                        font_data: Arc::clone(&font_arc),
-                        font_index,
-                        font_size,
-                        normalized_coords,
-                        style,
-                        glyphs,
-                        inline_object,
-                    });
-                }
-            }
-        }
-
-        atoms.sort_by_key(|a| a.byte_range.start);
-        atoms
+        layout
     }
 }
 
-fn clip_runs_to_slice(runs: &[StyledRun], slice: Range<usize>) -> Vec<StyledRun> {
-    let mut out = Vec::new();
+fn extract_atoms(
+    text: &str,
+    hard_line_start: usize,
+    layout: &Layout<RunStyle>,
+    scratch: &mut LayoutScratch,
+) {
+    scratch.run_fonts.clear();
+    scratch.raw_glyphs.clear();
+    scratch.atoms.clear();
+
+    for line in layout.lines() {
+        for run in line.runs() {
+            let font_data_ref = run.font();
+            let run_font_idx = scratch.run_fonts.len() as u32;
+            scratch.run_fonts.push(RunFont {
+                font_data: font_data_ref.data.clone(),
+                font_index: font_data_ref.index,
+                font_size: run.font_size(),
+                normalized_coords: run
+                    .normalized_coords()
+                    .iter()
+                    .map(|c| c.to_bits())
+                    .collect(),
+            });
+
+            for cluster in run.clusters() {
+                let raw_range = cluster.text_range();
+                let style = cluster.style().brush;
+                let slice = text.get(raw_range.clone()).unwrap_or("");
+                let is_newline = slice == "\n";
+                let is_space =
+                    !is_newline && !slice.is_empty() && slice.chars().all(char::is_whitespace);
+
+                let g_start = scratch.raw_glyphs.len() as u32;
+                for g in cluster.glyphs() {
+                    scratch.raw_glyphs.push(RawGlyph {
+                        id: g.id,
+                        x_offset: g.x,
+                        y_offset: g.y,
+                        advance: g.advance,
+                    });
+                }
+                let g_end = scratch.raw_glyphs.len() as u32;
+
+                let inline_obj_idx = scratch
+                    .inline_objs
+                    .iter()
+                    .position(|(idx, _, _, _)| *idx == raw_range.start)
+                    .map(|idx| idx as u32);
+
+                scratch.atoms.push(ShapedAtom {
+                    byte_range: (raw_range.start + hard_line_start)
+                        ..(raw_range.end + hard_line_start),
+                    advance: cluster.advance(),
+                    is_space,
+                    is_newline,
+                    run_font_idx,
+                    style,
+                    glyph_range: g_start..g_end,
+                    inline_obj_idx,
+                });
+            }
+        }
+    }
+
+    scratch.atoms.sort_by_key(|a| a.byte_range.start);
+}
+
+fn clip_runs_to_slice(runs: &[StyledRun], slice: Range<usize>, out: &mut Vec<StyledRun>) {
+    out.clear();
     for r in runs {
         let s = r.display_range.start.max(slice.start);
         let e = r.display_range.end.min(slice.end);
@@ -723,112 +809,121 @@ fn clip_runs_to_slice(runs: &[StyledRun], slice: Range<usize>) -> Vec<StyledRun>
             });
         }
     }
-    out
 }
 
 fn build_kp_items(
     text: &str,
-    atoms: &[ShapedAtom],
     config: &TypographyConfig,
+    scratch: &mut LayoutScratch,
     optical_cache: &mut OpticalMarginCache,
-) -> (Vec<KpItem<BoxPayload>>, Vec<Option<Range<usize>>>) {
-    let mut items = Vec::with_capacity(atoms.len());
-    let mut glue_ranges: Vec<Option<Range<usize>>> = Vec::with_capacity(atoms.len());
+    hyphen_cache: &mut HyphenMetricsCache,
+) {
+    scratch.kp_items.clear();
+    scratch.glue_ranges.clear();
 
     // Identify trailing whitespace run so trailing spaces stay visible/advanceable as Boxes.
-    let trailing_space_start = atoms
+    let trailing_space_start = scratch
+        .atoms
         .iter()
         .rposition(|a| !a.is_space && !a.is_newline)
         .map_or(0, |last_non_space| last_non_space + 1);
 
     let mut seen_non_space = false;
     let mut i = 0usize;
+    let atom_len = scratch.atoms.len();
 
-    while i < atoms.len() {
-        let atom = &atoms[i];
-        if atom.is_newline {
-            items.push(KpItem::Penalty {
+    while i < atom_len {
+        let is_newline = scratch.atoms[i].is_newline;
+        if is_newline {
+            scratch.kp_items.push(KpItem::Penalty {
                 width: 0.0,
                 penalty: -10_000.0,
                 flagged: false,
                 right_protrusion: 0.0,
             });
-            glue_ranges.push(None);
+            scratch.glue_ranges.push(None);
             i += 1;
             continue;
         }
-        if atom.is_space {
-            let space_w = atom.advance.max(config.font_size_px * 0.25);
+        if scratch.atoms[i].is_space {
+            let space_w = scratch.atoms[i].advance.max(config.font_size_px * 0.25);
             if !seen_non_space || i >= trailing_space_start {
                 // Keep leading indentation and trailing spaces as explicit advanceable Boxes.
-                items.push(KpItem::Box {
+                scratch.kp_items.push(KpItem::Box {
                     width: space_w,
                     left_protrusion: 0.0,
                     right_protrusion: 0.0,
                     payload: BoxPayload {
-                        atoms: vec![atom.clone()],
+                        atom_start: i as u32,
+                        atom_end: (i + 1) as u32,
                     },
                 });
-                glue_ranges.push(None);
+                scratch.glue_ranges.push(None);
             } else {
-                items.push(KpItem::Glue {
+                scratch.kp_items.push(KpItem::Glue {
                     width: space_w,
                     stretch: space_w * 0.65,
                     shrink: space_w * 0.33,
                 });
-                glue_ranges.push(Some(atom.byte_range.clone()));
+                scratch
+                    .glue_ranges
+                    .push(Some(scratch.atoms[i].byte_range.clone()));
             }
             i += 1;
             continue;
         }
         seen_non_space = true;
-        if atom.inline_object.is_some() {
-            let w = atom
-                .inline_object
-                .as_ref()
-                .map_or(atom.advance, |(_, w, _)| *w);
-            items.push(KpItem::Box {
+        if let Some(obj_idx) = scratch.atoms[i].inline_obj_idx {
+            let w = scratch
+                .inline_objs
+                .get(obj_idx as usize)
+                .map_or(scratch.atoms[i].advance, |(_, _, w, _)| *w);
+            scratch.kp_items.push(KpItem::Box {
                 width: w,
                 left_protrusion: 0.0,
                 right_protrusion: 0.0,
                 payload: BoxPayload {
-                    atoms: vec![atom.clone()],
+                    atom_start: i as u32,
+                    atom_end: (i + 1) as u32,
                 },
             });
-            glue_ranges.push(None);
+            scratch.glue_ranges.push(None);
             i += 1;
             continue;
         }
 
         let word_start = i;
-        while i < atoms.len()
-            && !atoms[i].is_space
-            && !atoms[i].is_newline
-            && atoms[i].inline_object.is_none()
+        while i < atom_len
+            && !scratch.atoms[i].is_space
+            && !scratch.atoms[i].is_newline
+            && scratch.atoms[i].inline_obj_idx.is_none()
         {
             i += 1;
         }
-        let word_atoms = &atoms[word_start..i];
-        let before_len = items.len();
-        emit_word_with_hyphenation(text, word_atoms, config, optical_cache, &mut items);
-        glue_ranges.resize(items.len(), None);
-        let _ = before_len;
+        emit_word_with_hyphenation(
+            text,
+            word_start..i,
+            config,
+            scratch,
+            (optical_cache, hyphen_cache),
+        );
+        scratch.glue_ranges.resize(scratch.kp_items.len(), None);
     }
-
-    (items, glue_ranges)
 }
 
-fn atom_face_ref(atom: &ShapedAtom) -> OpticalFaceRef<'_> {
+fn run_font_face_ref(rf: &RunFont) -> OpticalFaceRef<'_> {
     OpticalFaceRef {
-        data: &atom.font_data,
-        index: atom.font_index,
-        coords: atom.normalized_coords,
+        font_id: blob_font_id(&rf.font_data),
+        data: rf.font_data.data(),
+        index: rf.font_index,
+        coords: rf.normalized_coords,
     }
 }
 
 fn word_margin_protrusions(
     word_str: &str,
     word_atoms: &[ShapedAtom],
+    run_fonts: &[RunFont],
     config: &TypographyConfig,
     optical_cache: &mut OpticalMarginCache,
 ) -> (f32, f32) {
@@ -836,12 +931,13 @@ fn word_margin_protrusions(
         return (0.0, 0.0);
     }
     let left = word_str.chars().next().map_or(0.0, |c| {
-        let first = &word_atoms[0];
-        optical_cache.left_protrusion_px(atom_face_ref(first), c, first.font_size)
+        let rf = &run_fonts[word_atoms[0].run_font_idx as usize];
+        optical_cache.left_protrusion_px(run_font_face_ref(rf), c, rf.font_size)
     });
     let right = word_str.chars().last().map_or(0.0, |c| {
         word_atoms.last().map_or(0.0, |last| {
-            optical_cache.right_protrusion_px(atom_face_ref(last), c, last.font_size)
+            let rf = &run_fonts[last.run_font_idx as usize];
+            optical_cache.right_protrusion_px(run_font_face_ref(rf), c, rf.font_size)
         })
     });
     (left, right)
@@ -849,20 +945,27 @@ fn word_margin_protrusions(
 
 fn emit_word_with_hyphenation(
     text: &str,
-    word_atoms: &[ShapedAtom],
+    word_range: Range<usize>,
     config: &TypographyConfig,
-    optical_cache: &mut OpticalMarginCache,
-    out: &mut Vec<KpItem<BoxPayload>>,
+    scratch: &mut LayoutScratch,
+    caches: (&mut OpticalMarginCache, &mut HyphenMetricsCache),
 ) {
-    if word_atoms.is_empty() {
+    let (optical_cache, hyphen_cache) = caches;
+    if word_range.start >= word_range.end {
         return;
     }
 
+    let word_atoms = &scratch.atoms[word_range.clone()];
     let first_byte = word_atoms.first().map_or(0, |a| a.byte_range.start);
     let last_byte = word_atoms.last().map_or(0, |a| a.byte_range.end);
     let word_str = text.get(first_byte..last_byte).unwrap_or("");
-    let (left_protrusion, right_protrusion) =
-        word_margin_protrusions(word_str, word_atoms, config, optical_cache);
+    let (left_protrusion, right_protrusion) = word_margin_protrusions(
+        word_str,
+        word_atoms,
+        &scratch.run_fonts,
+        config,
+        optical_cache,
+    );
 
     // Apply English Liang hyphenation only to non-CJK alphabetic tokens.
     let has_cjk = crate::layout_breaks::token_has_cjk(word_str);
@@ -875,27 +978,34 @@ fn emit_word_with_hyphenation(
     };
 
     if breaks.is_empty() {
-        let split_points = crate::layout_breaks::collect_word_split_points(text, word_atoms);
-        if split_points.is_empty() {
+        crate::layout_breaks::collect_word_split_points(
+            text,
+            &scratch.atoms[word_range.clone()],
+            &mut scratch.word_splits,
+        );
+        if scratch.word_splits.is_empty() {
             crate::layout_breaks::emit_segment_with_emergency_wrap(
-                word_atoms,
+                &scratch.atoms,
+                word_range,
                 (left_protrusion, right_protrusion),
                 config.measure_px,
-                out,
+                &mut scratch.kp_items,
             );
             return;
         }
         let mut seg_start = 0usize;
-        for &(split_at, penalty) in &split_points {
+        let word_len = word_range.end - word_range.start;
+        for split_idx in 0..scratch.word_splits.len() {
+            let (split_at, penalty) = scratch.word_splits[split_idx];
             if split_at > seg_start {
-                let slice = &word_atoms[seg_start..split_at];
                 crate::layout_breaks::emit_segment_with_emergency_wrap(
-                    slice,
+                    &scratch.atoms,
+                    (word_range.start + seg_start)..(word_range.start + split_at),
                     (if seg_start == 0 { left_protrusion } else { 0.0 }, 0.0),
                     config.measure_px,
-                    out,
+                    &mut scratch.kp_items,
                 );
-                out.push(KpItem::Penalty {
+                scratch.kp_items.push(KpItem::Penalty {
                     width: 0.0,
                     penalty,
                     flagged: false,
@@ -904,61 +1014,56 @@ fn emit_word_with_hyphenation(
                 seg_start = split_at;
             }
         }
-        if seg_start < word_atoms.len() {
-            let slice = &word_atoms[seg_start..];
+        if seg_start < word_len {
             crate::layout_breaks::emit_segment_with_emergency_wrap(
-                slice,
+                &scratch.atoms,
+                (word_range.start + seg_start)..word_range.end,
                 (
                     if seg_start == 0 { left_protrusion } else { 0.0 },
                     right_protrusion,
                 ),
                 config.measure_px,
-                out,
+                &mut scratch.kp_items,
             );
         }
         return;
     }
 
     // Partition `word_atoms` cleanly at Liang byte break offsets (only where an atom boundary aligns,
-    // so OpenType ligatures are never split mid-glyph).
-    let hyphen_w = lookup_hyphen_glyph(
-        &word_atoms[0].font_data,
-        word_atoms[0].font_index,
-        word_atoms[0].font_size,
-    )
-    .map_or(word_atoms[0].font_size * 0.33, |(_, adv)| adv);
-    let hyphen_right_protrusion = if config.enable_hanging_punctuation {
-        let first = &word_atoms[0];
-        optical_cache.right_protrusion_px(atom_face_ref(first), '-', first.font_size)
-    } else {
-        0.0
-    };
-
-    let abs_breaks: Vec<usize> = breaks
-        .into_iter()
-        .map(|b| first_byte + alpha_offset + b)
-        .collect();
-
+    // so OpenType ligatures are never split mid-glyph), measuring hyphen width and protrusion from
+    // the exact atom immediately preceding each break point (`idx - 1`).
+    let base_byte = first_byte + alpha_offset;
+    let word_len = word_range.end - word_range.start;
     let mut seg_start = 0usize;
     let mut break_cursor = 0usize;
     let mut emitted_any = false;
 
-    for (idx, atom) in word_atoms.iter().enumerate() {
-        while break_cursor < abs_breaks.len() && abs_breaks[break_cursor] < atom.byte_range.start {
+    for idx in 0..word_len {
+        let atom_start_byte = scratch.atoms[word_range.start + idx].byte_range.start;
+        while break_cursor < breaks.len() && base_byte + breaks[break_cursor] < atom_start_byte {
             break_cursor += 1;
         }
-        if break_cursor < abs_breaks.len()
+        if break_cursor < breaks.len()
             && idx > seg_start
-            && abs_breaks[break_cursor] == atom.byte_range.start
+            && base_byte + breaks[break_cursor] == atom_start_byte
         {
-            let slice = &word_atoms[seg_start..idx];
+            let prev_rf = &scratch.run_fonts[scratch.atoms[word_range.start + idx - 1].run_font_idx as usize];
+            let hyphen_w = hyphen_cache
+                .lookup(prev_rf)
+                .map_or(prev_rf.font_size * 0.33, |(_, adv)| adv);
+            let hyphen_right_protrusion = if config.enable_hanging_punctuation {
+                optical_cache.right_protrusion_px(run_font_face_ref(prev_rf), '-', prev_rf.font_size)
+            } else {
+                0.0
+            };
             crate::layout_breaks::emit_segment_with_emergency_wrap(
-                slice,
+                &scratch.atoms,
+                (word_range.start + seg_start)..(word_range.start + idx),
                 (if !emitted_any { left_protrusion } else { 0.0 }, 0.0),
                 config.measure_px,
-                out,
+                &mut scratch.kp_items,
             );
-            out.push(KpItem::Penalty {
+            scratch.kp_items.push(KpItem::Penalty {
                 width: hyphen_w,
                 penalty: 50.0,
                 flagged: true,
@@ -970,22 +1075,37 @@ fn emit_word_with_hyphenation(
         }
     }
 
-    let tail = &word_atoms[seg_start..];
     crate::layout_breaks::emit_segment_with_emergency_wrap(
-        tail,
+        &scratch.atoms,
+        (word_range.start + seg_start)..word_range.end,
         (
             if !emitted_any { left_protrusion } else { 0.0 },
             right_protrusion,
         ),
         config.measure_px,
-        out,
+        &mut scratch.kp_items,
     );
 }
 
-fn lookup_hyphen_glyph(font_data: &[u8], font_index: u32, font_size: f32) -> Option<(u32, f32)> {
+fn lookup_hyphen_glyph(
+    font_data: &[u8],
+    font_index: u32,
+    font_size: f32,
+    normalized_coords: &[i16],
+) -> Option<(u32, f32)> {
     let font = skrifa::FontRef::from_index(font_data, font_index).ok()?;
     let gid = font.charmap().map('-')?;
-    let metrics = font.glyph_metrics(SkrifaSize::new(font_size), LocationRef::default());
+    let mut coords_buf = [NormalizedCoord::default(); 4];
+    let count = normalized_coords.len().min(4);
+    for (dst, &bits) in coords_buf.iter_mut().take(count).zip(normalized_coords) {
+        *dst = NormalizedCoord::from_bits(bits);
+    }
+    let location = if count == 0 {
+        LocationRef::default()
+    } else {
+        LocationRef::new(&coords_buf[..count])
+    };
+    let metrics = font.glyph_metrics(SkrifaSize::new(font_size), location);
     let adv = metrics.advance_width(gid).unwrap_or(font_size * 0.33);
     Some((gid.to_u32(), adv))
 }
@@ -1059,323 +1179,6 @@ fn empty_positioned_line(
     }
 }
 
-struct HardLineContext<'a> {
-    kp_items: &'a [KpItem<BoxPayload>],
-    glue_ranges: &'a [Option<Range<usize>>],
-    config: &'a TypographyConfig,
-    hard_line_start: usize,
-}
-
-fn compute_line_height(items: &[KpItem<BoxPayload>], config: &TypographyConfig) -> f32 {
-    let mut max_font_size = config.font_size_px;
-    let mut max_obj_height = 0.0_f32;
-    for item in items {
-        let KpItem::Box { payload, .. } = item else {
-            continue;
-        };
-        for atom in &payload.atoms {
-            max_font_size = max_font_size.max(atom.font_size);
-            if let Some((_, _, h)) = atom.inline_object {
-                max_obj_height = max_obj_height.max(h);
-            }
-        }
-    }
-    (max_font_size * config.line_height_mult)
-        .max(max_obj_height + 6.0)
-        .max(12.0)
-}
-
-fn adjusted_glue_width(width: f32, stretch: f32, shrink: f32, justified_ratio: Option<f32>) -> f32 {
-    let Some(ratio) = justified_ratio else {
-        return width;
-    };
-    if ratio >= 0.0 {
-        width + ratio * stretch
-    } else {
-        (width + ratio * shrink).max(width * 0.5)
-    }
-}
-
-struct LineAssembler {
-    y_top: f32,
-    line_height: f32,
-    baseline_y: f32,
-    x: f32,
-    glyphs: Vec<PositionedGlyph>,
-    inline_boxes: Vec<PositionedInlineObject>,
-    caret_spans: Vec<CaretSpan>,
-    byte_start: Option<usize>,
-    byte_end: usize,
-    last_glyph_font: Option<LastGlyphFont>,
-}
-
-impl LineAssembler {
-    fn new(y_top: f32, line_height: f32, start_x: f32, hard_line_start: usize) -> Self {
-        Self {
-            y_top,
-            line_height,
-            baseline_y: y_top + line_height * 0.74,
-            x: start_x,
-            glyphs: Vec::new(),
-            inline_boxes: Vec::new(),
-            caret_spans: Vec::new(),
-            byte_start: None,
-            byte_end: hard_line_start,
-            last_glyph_font: None,
-        }
-    }
-
-    fn emit_box(&mut self, payload: &BoxPayload) {
-        for atom in &payload.atoms {
-            self.emit_atom(atom);
-        }
-    }
-
-    fn emit_atom(&mut self, atom: &ShapedAtom) {
-        self.byte_start = Some(
-            self.byte_start
-                .map_or(atom.byte_range.start, |cur| cur.min(atom.byte_range.start)),
-        );
-        self.byte_end = self.byte_end.max(atom.byte_range.end);
-
-        if let Some((ref obj, w, h)) = atom.inline_object {
-            self.inline_boxes.push(PositionedInlineObject {
-                rect: Rect {
-                    x: self.x,
-                    y: self.baseline_y - h * 0.8,
-                    width: w,
-                    height: h,
-                },
-                baseline_y: self.baseline_y,
-                object: obj.clone(),
-                display_byte_range: atom.byte_range.clone(),
-            });
-            self.caret_spans.push(CaretSpan {
-                x_start: self.x,
-                x_end: self.x + w,
-                display_byte_range: atom.byte_range.clone(),
-                is_rtl: false,
-            });
-            self.x += w;
-            return;
-        }
-
-        if atom.is_space {
-            let space_w = atom.advance.max(atom.font_size * 0.25);
-            self.caret_spans.push(CaretSpan {
-                x_start: self.x,
-                x_end: self.x + space_w,
-                display_byte_range: atom.byte_range.clone(),
-                is_rtl: false,
-            });
-            self.x += space_w;
-            return;
-        }
-
-        let mut gx = self.x;
-        for rg in &atom.glyphs {
-            self.glyphs.push(PositionedGlyph {
-                font_data: Arc::clone(&atom.font_data),
-                font_index: atom.font_index,
-                font_size: atom.font_size,
-                normalized_coords: atom.normalized_coords,
-                glyph_id: rg.id,
-                x: gx + rg.x_offset,
-                y: self.baseline_y - rg.y_offset,
-                advance: rg.advance,
-                style: atom.style,
-                display_byte_range: atom.byte_range.clone(),
-            });
-            gx += rg.advance;
-        }
-        let span_w = if atom.advance > 0.0 {
-            atom.advance
-        } else {
-            (gx - self.x).max(0.0)
-        };
-        self.caret_spans.push(CaretSpan {
-            x_start: self.x,
-            x_end: self.x + span_w,
-            display_byte_range: atom.byte_range.clone(),
-            is_rtl: false,
-        });
-        self.last_glyph_font = Some((
-            Arc::clone(&atom.font_data),
-            atom.font_index,
-            atom.font_size,
-            atom.normalized_coords,
-            atom.style,
-        ));
-        self.x += atom.advance;
-    }
-
-    fn emit_glue(&mut self, width: f32, range: Option<&Range<usize>>) {
-        if let Some(gr) = range {
-            self.byte_start = Some(
-                self.byte_start
-                    .map_or(gr.start, |cur| cur.min(gr.start)),
-            );
-            self.byte_end = self.byte_end.max(gr.end);
-            self.caret_spans.push(CaretSpan {
-                x_start: self.x,
-                x_end: self.x + width,
-                display_byte_range: gr.clone(),
-                is_rtl: false,
-            });
-        }
-        self.x += width;
-    }
-
-    fn append_wrap_space(&mut self, width: f32, range: &Range<usize>) {
-        self.byte_end = self.byte_end.max(range.end);
-        self.caret_spans.push(CaretSpan {
-            x_start: self.x,
-            x_end: self.x + width,
-            display_byte_range: range.clone(),
-            is_rtl: false,
-        });
-    }
-
-    fn append_discretionary_hyphen(&mut self) {
-        let Some((font_data, font_index, font_size, normalized_coords, style)) =
-            self.last_glyph_font.take()
-        else {
-            return;
-        };
-        let Some((gid, adv)) = lookup_hyphen_glyph(&font_data, font_index, font_size) else {
-            return;
-        };
-        self.glyphs.push(PositionedGlyph {
-            font_data,
-            font_index,
-            font_size,
-            normalized_coords,
-            glyph_id: gid,
-            x: self.x,
-            y: self.baseline_y,
-            advance: adv,
-            style,
-            display_byte_range: self.byte_end..self.byte_end,
-        });
-        self.x += adv;
-    }
-
-    fn shift_x(&mut self, dx: f32) {
-        if dx.abs() <= 1e-4 {
-            return;
-        }
-        for g in &mut self.glyphs {
-            g.x += dx;
-        }
-        for ib in &mut self.inline_boxes {
-            ib.rect.x += dx;
-        }
-        for cs in &mut self.caret_spans {
-            cs.x_start += dx;
-            cs.x_end += dx;
-        }
-        self.x += dx;
-    }
-
-    fn finish(
-        self,
-        bl: &BrokenLine,
-        default_start: usize,
-        geom: (f32, f32, f32),
-    ) -> PositionedLine {
-        let (x_origin, left_hang_px, width) = geom;
-        let byte_start = self.byte_start.unwrap_or(default_start);
-        PositionedLine {
-            y_top: self.y_top,
-            baseline_y: self.baseline_y,
-            line_height: self.line_height,
-            x_origin,
-            width,
-            left_hang_px,
-            right_hang_px: bl.right_hang_px,
-            ends_with_hyphen: bl.ends_with_hyphen,
-            display_byte_range: byte_start..self.byte_end,
-            glyphs: self.glyphs,
-            inline_boxes: self.inline_boxes,
-            caret_spans: self.caret_spans,
-        }
-    }
-}
-
-fn position_broken_line(
-    bl: &BrokenLine,
-    line_idx: usize,
-    last_line_idx: usize,
-    ctx: &HardLineContext<'_>,
-    y_cursor: f32,
-) -> PositionedLine {
-    let line_height = compute_line_height(&ctx.kp_items[bl.item_range.clone()], ctx.config);
-    let line_indent = if line_idx > 0 {
-        ctx.config.hanging_indent_px.max(0.0)
-    } else {
-        0.0
-    };
-    let is_centered = ctx.config.alignment == AlignmentMode::Centered;
-    let left_hang = if is_centered { 0.0 } else { bl.left_hang_px };
-    let start_x = line_indent - left_hang;
-    let mut assembler = LineAssembler::new(y_cursor, line_height, start_x, ctx.hard_line_start);
-
-    let justified_ratio = (ctx.config.alignment == AlignmentMode::Justified
-        && line_idx < last_line_idx
-        && bl.adjustment_ratio.is_finite())
-    .then_some(bl.adjustment_ratio);
-
-    for item_idx in bl.item_range.clone() {
-        match &ctx.kp_items[item_idx] {
-            KpItem::Box { payload, .. } => assembler.emit_box(payload),
-            KpItem::Glue {
-                width,
-                stretch,
-                shrink,
-            } => {
-                let w = adjusted_glue_width(*width, *stretch, *shrink, justified_ratio);
-                assembler.emit_glue(w, ctx.glue_ranges[item_idx].as_ref());
-            }
-            KpItem::Penalty { .. } => {}
-        }
-    }
-
-    // Include the consumed wrap-boundary space at the end of a wrapped line so
-    // caret movement and selection highlight pass smoothly through wrap spaces.
-    if line_idx < last_line_idx
-        && bl.item_range.end < ctx.kp_items.len()
-        && let KpItem::Glue { width, .. } = ctx.kp_items[bl.item_range.end]
-        && let Some(ref gr) = ctx.glue_ranges[bl.item_range.end]
-    {
-        assembler.append_wrap_space(width, gr);
-    }
-
-    // Append discretionary hyphen glyph when Knuth-Plass broke inside a word.
-    if bl.ends_with_hyphen {
-        assembler.append_discretionary_hyphen();
-    }
-
-    let content_w = (assembler.x - start_x).max(0.0);
-    let x_origin = if is_centered {
-        let shift = ((ctx.config.measure_px - line_indent - content_w) * 0.5).max(0.0);
-        assembler.shift_x(shift);
-        line_indent + shift
-    } else {
-        line_indent
-    };
-    let line_width = if is_centered {
-        content_w
-    } else {
-        assembler.x + left_hang
-    };
-
-    assembler.finish(
-        bl,
-        ctx.hard_line_start,
-        (x_origin, left_hang, line_width),
-    )
-}
-
 fn evict_oldest_quarter<K, V, F>(map: &mut HashMap<K, V>, stamp: F)
 where
     K: Eq + Hash + Copy,
@@ -1398,16 +1201,19 @@ fn hash_projection_key(projection: &DisplayProjection, config: &TypographyConfig
     for r in &projection.runs {
         r.display_range.start.hash(&mut h);
         r.display_range.end.hash(&mut h);
-        r.style.is_bold().hash(&mut h);
-        r.style.is_italic().hash(&mut h);
-        r.style.is_strikethrough().hash(&mut h);
-        r.style.is_code().hash(&mut h);
-        r.style.heading_level.hash(&mut h);
-        r.style.is_syntax_marker().hash(&mut h);
-        r.style.is_link().hash(&mut h);
-        r.style.is_citation().hash(&mut h);
-        r.style.is_footnote_ref().hash(&mut h);
-        r.object.is_some().hash(&mut h);
+        r.style.hash(&mut h);
+        match &r.object {
+            None => 0u8.hash(&mut h),
+            Some(InlineObject::Math { tex }) => {
+                1u8.hash(&mut h);
+                tex.hash(&mut h);
+            }
+            Some(InlineObject::Image { alt, path }) => {
+                2u8.hash(&mut h);
+                alt.hash(&mut h);
+                path.hash(&mut h);
+            }
+        }
     }
     hash_typography_config(config).hash(&mut h);
     h.finish()

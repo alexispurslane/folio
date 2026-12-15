@@ -182,7 +182,8 @@ fn blit_preview_block(
             let phys_size = g.font_size * scale;
             let (key, snapped_x) = GlyphKey::from_position(
                 GlyphRequest {
-                    font_data: &g.font_data,
+                    font_id: g.font_id(),
+                    font_data: g.font_data.data(),
                     font_index: g.font_index,
                     glyph_id: g.glyph_id,
                     font_size: phys_size,
@@ -192,7 +193,7 @@ fn blit_preview_block(
                 RasterMode::Grayscale,
             );
             let Some(ag) = atlas.get_or_rasterize_with_coords(
-                &g.font_data,
+                g.font_data.data(),
                 key,
                 g.normalized_coords.as_slice(),
             ) else {

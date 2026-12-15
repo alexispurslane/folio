@@ -13,6 +13,8 @@ use std::sync::{Arc, RwLock};
 /// origin, with `y = 0` at the formula baseline and positive Y downward).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MathGlyph {
+    /// Non-zero stable font identifier for [`crate::GlyphRequest::font_id`].
+    pub font_id: u64,
     pub font_data: Arc<Vec<u8>>,
     pub font_index: u32,
     pub font_size: f32,
@@ -222,6 +224,7 @@ struct MathLayoutCache {
 /// Pure-Rust OpenType `MATH` layout engine backed by a MATH-table font (`STIXTwoMath-Regular.otf`).
 #[derive(Clone)]
 pub struct MathLayoutEngine {
+    font_id: u64,
     font_data: Arc<Vec<u8>>,
     font_index: u32,
     cache: Arc<RwLock<MathLayoutCache>>,
@@ -278,7 +281,12 @@ impl<'a> MathLayoutCtx<'a> {
 
 impl MathLayoutEngine {
     pub fn new(font_data: Arc<Vec<u8>>, font_index: u32) -> Self {
+        let cloned = Arc::clone(&font_data);
+        let arc: Arc<dyn AsRef<[u8]> + Send + Sync> = cloned;
+        let blob = fontique::Blob::new(arc);
+        let font_id = crate::atlas::blob_font_id(&blob);
         Self {
+            font_id,
             font_data,
             font_index,
             cache: Arc::new(RwLock::new(MathLayoutCache::default())),
@@ -829,6 +837,7 @@ impl MathLayoutEngine {
             ascent,
             descent,
             glyphs: vec![MathGlyph {
+                font_id: self.font_id,
                 font_data: Arc::clone(&self.font_data),
                 font_index: self.font_index,
                 font_size,

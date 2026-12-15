@@ -53,9 +53,11 @@ pub struct MarginReference {
     pub inner_sb: f32,
 }
 
-/// Font face slice and variable-axis location used to query or cache an optical profile.
+/// Font face slice, stable blob identifier, and variable-axis location used to query or cache an
+/// optical profile.
 #[derive(Debug, Clone, Copy)]
 pub struct OpticalFaceRef<'a> {
+    pub font_id: u64,
     pub data: &'a [u8],
     pub index: u32,
     pub coords: VarCoords,
@@ -209,11 +211,11 @@ impl FontOpticalProfile {
     }
 }
 
-/// Per-engine cache of `FontOpticalProfile` keyed by font buffer address, face index, and
+/// Per-engine cache of `FontOpticalProfile` keyed by stable font blob ID, face index, and
 /// normalized variable-font coordinates.
 #[derive(Debug, Default)]
 pub struct OpticalMarginCache {
-    profiles: HashMap<(usize, u32, VarCoords), Option<FontOpticalProfile>>,
+    profiles: HashMap<(u64, u32, VarCoords), Option<FontOpticalProfile>>,
 }
 
 impl OpticalMarginCache {
@@ -222,7 +224,7 @@ impl OpticalMarginCache {
     }
 
     pub fn profile(&mut self, face: OpticalFaceRef<'_>) -> Option<&FontOpticalProfile> {
-        let key = (face.data.as_ptr() as usize, face.index, face.coords);
+        let key = (face.font_id, face.index, face.coords);
         self.profiles
             .entry(key)
             .or_insert_with(|| {

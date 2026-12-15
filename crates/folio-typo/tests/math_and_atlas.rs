@@ -65,6 +65,7 @@ fn glyph_atlas_rasterizes_quarter_pixel_bins_in_grayscale_and_lcd_subpixel_modes
 
     // Rasterize 'R' at subpixel phase 0.0 and 0.50 -> distinct atlas entries & dirty regions.
     let req_20 = GlyphRequest {
+        font_id: 1,
         font_data: &face.data,
         font_index: 0,
         glyph_id: gid,
@@ -98,6 +99,7 @@ fn glyph_atlas_rasterizes_quarter_pixel_bins_in_grayscale_and_lcd_subpixel_modes
 
     // Rasterize LCD subpixel mode -> produces non-zero RGB subpixel coverage.
     let req_16 = GlyphRequest {
+        font_id: 1,
         font_data: &face.data,
         font_index: 0,
         glyph_id: gid,
@@ -142,6 +144,7 @@ fn glyph_baseline_placement_keeps_periods_on_baseline_hyphens_centered_and_desce
         let gid = font_ref.charmap().map(ch).expect("mapped").to_u32();
         let (key, _) = GlyphKey::from_position(
             GlyphRequest {
+                font_id: 2,
                 font_data: &quattro.data,
                 font_index: 0,
                 glyph_id: gid,
@@ -225,7 +228,8 @@ fn variable_font_bold_renders_heavier_ink_coverage_than_regular() {
             for g in &line.glyphs {
                 let (key, _) = GlyphKey::from_position(
                     GlyphRequest {
-                        font_data: &g.font_data,
+                        font_id: g.font_id(),
+                        font_data: g.font_data.data(),
                         font_index: g.font_index,
                         glyph_id: g.glyph_id,
                         font_size: g.font_size,
@@ -235,7 +239,7 @@ fn variable_font_bold_renders_heavier_ink_coverage_than_regular() {
                     RasterMode::Grayscale,
                 );
                 let Some(ag) = atlas.get_or_rasterize_with_coords(
-                    &g.font_data,
+                    g.font_data.data(),
                     key,
                     g.normalized_coords.as_slice(),
                 ) else {
@@ -347,6 +351,7 @@ fn regression_glyph_atlas_clear_queues_full_dirty_region_and_oversized_glyph_nev
     let mut atlas = GlyphAtlas::new(64, 64);
     let (small_key, _) = GlyphKey::from_position(
         GlyphRequest {
+            font_id: 3,
             font_data: &face.data,
             font_index: 0,
             glyph_id: gid,
@@ -363,6 +368,7 @@ fn regression_glyph_atlas_clear_queues_full_dirty_region_and_oversized_glyph_nev
     // An oversized outline glyph (font_size 180 > 64x64 atlas) must return None without wiping.
     let (huge_key, _) = GlyphKey::from_position(
         GlyphRequest {
+            font_id: 3,
             font_data: &face.data,
             font_index: 0,
             glyph_id: gid,

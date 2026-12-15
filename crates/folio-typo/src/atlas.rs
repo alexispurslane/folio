@@ -32,11 +32,18 @@ pub enum RasterMode {
     LcdSubpixel,
 }
 
+/// Converts a `fontique::Blob` identifier into a non-zero `GlyphKey::font_id` so font blobs
+/// never collide with vector icons (which reserve `font_id == 0`).
+pub fn blob_font_id(blob: &fontique::Blob<u8>) -> u64 {
+    blob.id().saturating_add(1)
+}
+
 /// Cache key uniquely identifying a rasterized glyph at a 1/4-pixel subpixel X offset
 /// and variable-font axis location.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GlyphKey {
-    pub font_ptr: usize,
+    /// Unique non-zero font blob identifier (`0` is reserved for vector icons).
+    pub font_id: u64,
     pub font_index: u32,
     pub glyph_id: u32,
     /// Font size quantized to quarter-pixels (`(size * 4.0).round() as u32`).
@@ -51,6 +58,8 @@ pub struct GlyphKey {
 /// Font, glyph, size, and variable-axis parameters identifying a glyph to key.
 #[derive(Debug, Clone, Copy)]
 pub struct GlyphRequest<'a> {
+    /// Non-zero stable font identifier (use [`blob_font_id`] for `fontique::Blob`).
+    pub font_id: u64,
     pub font_data: &'a [u8],
     pub font_index: u32,
     pub glyph_id: u32,
@@ -62,12 +71,16 @@ impl GlyphKey {
     /// Builds a `GlyphKey` for `req` at horizontal pixel position `x_px` and returns
     /// `(key, snapped_integer_x)`.
     pub fn from_position(req: GlyphRequest<'_>, x_px: f32, mode: RasterMode) -> (Self, f32) {
+        debug_assert_ne!(
+            req.font_id, 0,
+            "GlyphRequest::font_id must be non-zero (0 is reserved for vector icons)"
+        );
         let floor_x = x_px.floor();
         let frac = (x_px - floor_x).clamp(0.0, 0.9999);
         let bin = ((frac * 4.0).floor() as u8).min(3);
         let coords_hash = hash_coords(req.normalized_coords);
         let key = Self {
-            font_ptr: req.font_data.as_ptr() as usize,
+            font_id: req.font_id,
             font_index: req.font_index,
             glyph_id: req.glyph_id,
             size_quarter_px: (req.font_size * 4.0).round().max(4.0) as u32,
@@ -242,8 +255,15 @@ impl GlyphAtlas {
 
         let font = FontRef::from_index(font_data, key.font_index).ok()?;
         let gid = GlyphId::new(key.glyph_id);
-        if let Some(color_entry) = self.try_rasterize_bitmap_glyph(&font, key, gid) {
-            return Some(color_entry);
+        match self.try_rasterize_bitmap_glyph(&font, key, gid) {
+            ColorRasterOutcome::Rendered(entry) => return Some(entry),
+            ColorRasterOutcome::Oversized => return None,
+            ColorRasterOutcome::NotPresent => {}
+        }
+        match self.try_rasterize_colr_glyph(&font, key, gid, normalized_coords) {
+            ColorRasterOutcome::Rendered(entry) => return Some(entry),
+            ColorRasterOutcome::Oversized => return None,
+            ColorRasterOutcome::NotPresent => {}
         }
 
         let outlines = font.outline_glyphs();
@@ -340,7 +360,7 @@ impl GlyphAtlas {
         let size_q = (size_px * 4.0).round().max(4.0) as u32;
         let stroke_q = (stroke_width_24 * 16.0).round().max(0.0) as u64;
         let key = GlyphKey {
-            font_ptr: 0,
+            font_id: 0,
             font_index: 0,
             glyph_id: icon_id,
             size_quarter_px: size_q,
@@ -384,28 +404,62 @@ impl GlyphAtlas {
         )
     }
 
+    fn canonical_color_key(key: GlyphKey) -> GlyphKey {
+        GlyphKey {
+            subpixel_x_bin: 0,
+            mode: RasterMode::Grayscale,
+            ..key
+        }
+    }
+
+    fn lookup_cached_color_alias(&mut self, key: GlyphKey) -> Option<AtlasGlyph> {
+        let canonical = Self::canonical_color_key(key);
+        let &cached = self.cache.get(&canonical)?;
+        if !cached.is_color {
+            return None;
+        }
+        if key != canonical {
+            self.cache.insert(key, cached);
+        }
+        Some(cached)
+    }
+
     fn try_rasterize_bitmap_glyph(
         &mut self,
         font: &FontRef<'_>,
         key: GlyphKey,
         gid: GlyphId,
-    ) -> Option<AtlasGlyph> {
+    ) -> ColorRasterOutcome {
         let strikes = BitmapStrikes::new(font);
         if strikes.is_empty() {
-            return None;
+            return ColorRasterOutcome::NotPresent;
+        }
+        if let Some(cached) = self.lookup_cached_color_alias(key) {
+            return ColorRasterOutcome::Rendered(cached);
         }
         let target_px = key.font_size_px().max(4.0);
-        let bitmap = strikes.glyph_for_size(SkrifaSize::new(target_px), gid)?;
-        let BitmapData::Png(png_bytes) = bitmap.data else {
-            return None;
+        let Some(bitmap) = strikes.glyph_for_size(SkrifaSize::new(target_px), gid) else {
+            return ColorRasterOutcome::NotPresent;
         };
-        let decoded =
-            image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png).ok()?;
-        let rgba = decoded.to_rgba8();
-        let ppem_y = bitmap.ppem_y.max(1.0);
-        let scale = target_px / ppem_y;
-        let dst_w = ((rgba.width() as f32) * scale).round().max(1.0) as u32;
-        let dst_h = ((rgba.height() as f32) * scale).round().max(1.0) as u32;
+        let Some(rgba) = decode_color_bitmap(&bitmap.data, bitmap.width, bitmap.height) else {
+            return ColorRasterOutcome::NotPresent;
+        };
+        let scale_x = target_px / bitmap.ppem_x.max(1.0);
+        let scale_y = target_px / bitmap.ppem_y.max(1.0);
+        let dst_w_f = (rgba.width() as f32 * scale_x).round();
+        let dst_h_f = (rgba.height() as f32 * scale_y).round();
+        if !dst_w_f.is_finite()
+            || !dst_h_f.is_finite()
+            || dst_w_f > self.width as f32
+            || dst_h_f > self.height as f32
+        {
+            return ColorRasterOutcome::Oversized;
+        }
+        let dst_w = dst_w_f.max(1.0) as u32;
+        let dst_h = dst_h_f.max(1.0) as u32;
+        if self.checked_alloc_size(dst_w, dst_h).is_none() {
+            return ColorRasterOutcome::Oversized;
+        }
         let resized = if rgba.width() == dst_w && rgba.height() == dst_h {
             rgba
         } else {
@@ -417,15 +471,16 @@ impl GlyphAtlas {
             .units_per_em as f32;
         let font_scale = target_px / units_per_em.max(1.0);
         let placement_left =
-            (bitmap.bearing_x * font_scale + bitmap.inner_bearing_x * scale).round() as i32;
+            (bitmap.bearing_x * font_scale + bitmap.inner_bearing_x * scale_x).round() as i32;
         let base_y =
-            (bitmap.bearing_y * font_scale + bitmap.inner_bearing_y * scale).round() as i32;
+            (bitmap.bearing_y * font_scale + bitmap.inner_bearing_y * scale_y).round() as i32;
         let placement_top = match bitmap.placement_origin {
             BitmapOrigin::TopLeft => base_y,
             BitmapOrigin::BottomLeft => base_y + dst_h as i32,
         };
-        self.pack_color_rgba(
-            key,
+        let canonical = Self::canonical_color_key(key);
+        let Some(entry) = self.pack_color_rgba(
+            canonical,
             ColorBitmapSpec {
                 rgba: resized.as_raw(),
                 width: dst_w,
@@ -433,7 +488,56 @@ impl GlyphAtlas {
                 placement_left,
                 placement_top,
             },
-        )
+        ) else {
+            return ColorRasterOutcome::Oversized;
+        };
+        if key != canonical {
+            self.cache.insert(key, entry);
+        }
+        ColorRasterOutcome::Rendered(entry)
+    }
+
+    fn try_rasterize_colr_glyph(
+        &mut self,
+        font: &FontRef<'_>,
+        key: GlyphKey,
+        gid: GlyphId,
+        normalized_coords: &[i16],
+    ) -> ColorRasterOutcome {
+        if font.color_glyphs().get(gid).is_none() {
+            return ColorRasterOutcome::NotPresent;
+        }
+        if let Some(cached) = self.lookup_cached_color_alias(key) {
+            return ColorRasterOutcome::Rendered(cached);
+        }
+        let pad2 = (ATLAS_PAD as u32) * 2;
+        let max_dims = (
+            self.width.saturating_sub(pad2),
+            self.height.saturating_sub(pad2),
+        );
+        let target_px = key.font_size_px().max(4.0);
+        let Some(rendered) =
+            crate::colr::rasterize_colr_glyph(font, gid, target_px, normalized_coords, max_dims)
+        else {
+            return ColorRasterOutcome::NotPresent;
+        };
+        let canonical = Self::canonical_color_key(key);
+        let Some(entry) = self.pack_color_rgba(
+            canonical,
+            ColorBitmapSpec {
+                rgba: &rendered.rgba,
+                width: rendered.width,
+                height: rendered.height,
+                placement_left: rendered.placement_left,
+                placement_top: rendered.placement_top,
+            },
+        ) else {
+            return ColorRasterOutcome::Oversized;
+        };
+        if key != canonical {
+            self.cache.insert(key, entry);
+        }
+        ColorRasterOutcome::Rendered(entry)
     }
 
     fn pack_color_rgba(
@@ -575,6 +679,35 @@ impl GlyphAtlas {
                 "glyph {key:?} overflows atlas height"
             );
         }
+    }
+}
+
+enum ColorRasterOutcome {
+    NotPresent,
+    Oversized,
+    Rendered(AtlasGlyph),
+}
+
+fn decode_color_bitmap(data: &BitmapData<'_>, width: u32, height: u32) -> Option<image::RgbaImage> {
+    match data {
+        BitmapData::Png(png_bytes) => {
+            image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png)
+                .ok()
+                .map(|img| img.to_rgba8())
+        }
+        BitmapData::Bgra(bgra_bytes) => {
+            if width == 0 || height == 0 {
+                return None;
+            }
+            let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+            let slice = bgra_bytes.get(..expected)?;
+            let mut rgba = Vec::with_capacity(expected);
+            for px in slice.as_chunks::<4>().0 {
+                rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+            }
+            image::RgbaImage::from_raw(width, height, rgba)
+        }
+        BitmapData::Mask(_) => None,
     }
 }
 

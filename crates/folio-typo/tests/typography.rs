@@ -735,3 +735,484 @@ fn regression_rtl_arabic_and_hebrew_paragraphs_wrap_in_logical_order_with_accura
         mixed.len()
     );
 }
+
+#[test]
+fn regression_hanging_indent_does_not_prune_valid_line_zero_solution() {
+    use folio_typo::knuth_plass::break_lines_knuth_plass_with_indent;
+
+    // Line 0 width = 200 px, continuation lines (hanging_indent = 60 px) = 140 px.
+    // Under RaggedRight, `best[1]` (word 0 alone on line 0) is reachable (`Some`).
+    // At `b_idx = 3` (end of all 3 words), `a_idx = 1` evaluates words 1+2 = 75 + 6 + 75 = 156 px
+    // (> 140 + shrink 2 = 142 -> overfull with 2 boxes), which must NOT break out before trying
+    // `a_idx = 0` where words 0+1+2 = 30 + 6 + 75 + 6 + 75 = 192 px fit cleanly inside 200 px!
+    let items = vec![
+        KpItem::Box {
+            width: 30.0,
+            left_protrusion: 0.0,
+            right_protrusion: 0.0,
+            payload: "a",
+        },
+        KpItem::Glue {
+            width: 6.0,
+            stretch: 3.0,
+            shrink: 2.0,
+        },
+        KpItem::Box {
+            width: 75.0,
+            left_protrusion: 0.0,
+            right_protrusion: 0.0,
+            payload: "bbbb",
+        },
+        KpItem::Glue {
+            width: 6.0,
+            stretch: 3.0,
+            shrink: 2.0,
+        },
+        KpItem::Box {
+            width: 75.0,
+            left_protrusion: 0.0,
+            right_protrusion: 0.0,
+            payload: "cccc",
+        },
+    ];
+
+    let lines =
+        break_lines_knuth_plass_with_indent(&items, 200.0, 60.0, AlignmentMode::RaggedRight);
+    assert_eq!(
+        lines.len(),
+        1,
+        "all 3 boxes (192 px) fit inside line-0 measure (200 px) even though boxes 1..=2 overflow the indented continuation measure (140 px); got {lines:?}"
+    );
+    assert_eq!(lines[0].item_range, 0..items.len());
+}
+
+#[test]
+fn regression_knuth_plass_sanitizes_nan_and_inf_inputs_without_poisoning_dp() {
+    use folio_typo::knuth_plass::break_lines_knuth_plass_with_indent;
+
+    let normal_items = vec![
+        KpItem::Box {
+            width: 50.0,
+            left_protrusion: 0.0,
+            right_protrusion: 0.0,
+            payload: "hello",
+        },
+        KpItem::Glue {
+            width: 6.0,
+            stretch: 3.0,
+            shrink: 2.0,
+        },
+        KpItem::Box {
+            width: 50.0,
+            left_protrusion: 0.0,
+            right_protrusion: 0.0,
+            payload: "world",
+        },
+    ];
+
+    for alignment in [
+        AlignmentMode::Justified,
+        AlignmentMode::RaggedRight,
+        AlignmentMode::Centered,
+    ] {
+        for &(lw, hang) in &[
+            (f32::INFINITY, 0.0),
+            (f32::NAN, 0.0),
+            (200.0, f32::NAN),
+            (200.0, f32::INFINITY),
+        ] {
+            let lines = break_lines_knuth_plass_with_indent(&normal_items, lw, hang, alignment);
+            assert!(
+                !lines.is_empty(),
+                "must produce lines for lw={lw}, hang={hang}, {alignment:?}"
+            );
+            for line in &lines {
+                assert!(
+                    line.demerits.is_finite() && line.adjustment_ratio.is_finite(),
+                    "non-finite output for lw={lw}, hang={hang}, {alignment:?}: {line:?}"
+                );
+            }
+        }
+    }
+
+    // Non-finite item dimensions must never poison the DP with NaN demerits or ratios.
+    let poisoned_items = vec![
+        KpItem::Box {
+            width: f32::NAN,
+            left_protrusion: f32::NAN,
+            right_protrusion: f32::INFINITY,
+            payload: "bad",
+        },
+        KpItem::Glue {
+            width: f32::INFINITY,
+            stretch: f32::NAN,
+            shrink: f32::NEG_INFINITY,
+        },
+        KpItem::Penalty {
+            width: f32::NAN,
+            penalty: f32::NAN,
+            flagged: true,
+            right_protrusion: f32::NAN,
+        },
+        KpItem::Box {
+            width: 60.0,
+            left_protrusion: 0.0,
+            right_protrusion: 0.0,
+            payload: "ok",
+        },
+    ];
+
+    for alignment in [
+        AlignmentMode::Justified,
+        AlignmentMode::RaggedRight,
+        AlignmentMode::Centered,
+    ] {
+        let lines = break_lines_knuth_plass_with_indent(&poisoned_items, 180.0, 0.0, alignment);
+        assert!(!lines.is_empty());
+        for line in &lines {
+            assert!(
+                line.demerits.is_finite()
+                    && line.adjustment_ratio.is_finite()
+                    && line.left_hang_px.is_finite()
+                    && line.right_hang_px.is_finite(),
+                "non-finite output on poisoned items ({alignment:?}): {line:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn regression_multi_space_line_wrap_preserves_all_caret_spans_and_byte_ranges() {
+    let mut engine = ParagraphLayoutEngine::new(FontLibrary::load_default());
+    let text = "Typography     continuity";
+    let space_start = "Typography".len();
+    let second_word_start = text.find("continuity").unwrap();
+
+    // Choose a measure that forces a wrap between "Typography" and "continuity".
+    let cfg = TypographyConfig {
+        measure_px: 140.0,
+        font_size_px: 18.0,
+        alignment: AlignmentMode::RaggedRight,
+        enable_hyphenation: false,
+        ..TypographyConfig::default()
+    };
+    let laid = engine.layout_plain(text, &cfg);
+    assert_eq!(
+        laid.lines.len(),
+        2,
+        "expected 2 wrapped lines at measure 140, got {}",
+        laid.lines.len()
+    );
+    assert_eq!(
+        laid.lines[0].display_byte_range.end, second_word_start,
+        "line 0 must cover all 5 wrap spaces up to byte {second_word_start}, got {:?}",
+        laid.lines[0].display_byte_range
+    );
+    assert_eq!(laid.lines[1].display_byte_range.start, second_word_start);
+
+    // Every single space byte in space_start..second_word_start must have its own CaretSpan on line 0
+    // with strictly increasing caret X positions.
+    let mut prev_x = f32::NEG_INFINITY;
+    for byte in space_start..second_word_start {
+        assert!(
+            laid.lines[0]
+                .caret_spans
+                .iter()
+                .any(|s| s.display_byte_range == (byte..byte + 1)),
+            "missing CaretSpan for wrap space byte {byte}..{} on line 0: {:?}",
+            byte + 1,
+            laid.lines[0].caret_spans
+        );
+        let rect = laid.caret_rect_for_display_byte(byte);
+        assert!(
+            rect.x > prev_x,
+            "caret x at wrap space byte {byte} ({}) must strictly advance past previous ({prev_x})",
+            rect.x
+        );
+        prev_x = rect.x;
+    }
+}
+
+#[test]
+fn regression_discretionary_hyphen_uses_variable_weight_and_breakpoint_style() {
+    use folio_core::{DisplayProjection, RunStyle, StyledRun};
+    use skrifa::MetadataProvider as _;
+    use skrifa::instance::{LocationRef, NormalizedCoord, Size as SkrifaSize};
+
+    let fonts = FontLibrary::load_default();
+    let mut engine = ParagraphLayoutEngine::new(fonts);
+
+    // 1. Mid-word style change: prefix is regular 18pt, suffix is heading level 1 (1.75x size) bold.
+    // The hyphen break inside the large bold suffix must measure its penalty and glyph from the
+    // break-point atom (idx - 1), NOT word_atoms[0] (regular 18pt).
+    let text = "preinternationalization continues smoothly across the page.";
+    let prefix_len = "pre".len();
+    let word_len = "preinternationalization".len();
+    let mut heading_style = RunStyle::default();
+    heading_style.heading_level = 1;
+    let proj = DisplayProjection::from_styled_runs(
+        text.to_owned(),
+        vec![
+            StyledRun {
+                display_range: 0..prefix_len,
+                style: RunStyle::default(),
+                object: None,
+            },
+            StyledRun {
+                display_range: prefix_len..word_len,
+                style: heading_style,
+                object: None,
+            },
+            StyledRun {
+                display_range: word_len..text.len(),
+                style: RunStyle::default(),
+                object: None,
+            },
+        ],
+    );
+    let cfg = TypographyConfig {
+        article_font: ArticleFont::StixTwoText,
+        font_size_px: 18.0,
+        measure_px: 260.0,
+        alignment: AlignmentMode::Justified,
+        enable_hyphenation: true,
+        ..TypographyConfig::default()
+    };
+    let laid = engine.layout_projection(&proj, &cfg);
+    let hyphen_line = laid
+        .lines
+        .iter()
+        .find(|l| l.ends_with_hyphen)
+        .expect("expected a hyphenated break inside the large bold suffix");
+    let hyphen_glyph = hyphen_line
+        .glyphs
+        .last()
+        .expect("hyphenated line must end with discretionary hyphen glyph");
+    assert!(
+        hyphen_glyph.font_size > cfg.font_size_px * 1.5,
+        "discretionary hyphen must inherit break-point atom font_size ({}), not word_atoms[0] ({})",
+        hyphen_glyph.font_size,
+        cfg.font_size_px
+    );
+
+    // 2. Variable-font coordinates: Inter Variable's hyphen width increases significantly at Bold
+    // weight (700) vs default weight (400). Use a custom FontLibrary preset or verify directly via
+    // a FontLibrary whose preset points at bundled InterVariable.
+    let mut inter_fonts = FontLibrary::load_default();
+    let inter_family = inter_fonts.ui_family.clone();
+    inter_fonts
+        .family_by_preset
+        .insert(ArticleFont::IaWriterQuattro, inter_family);
+    let mut inter_engine = ParagraphLayoutEngine::new(inter_fonts);
+    let raw_bold = "**Internationalization** and **characterization** require precise hyphen metrics.";
+    let parsed_bold = parse_block(raw_bold);
+    let proj_bold = project_block(raw_bold, &parsed_bold, None, |_| None);
+    let bold_cfg = TypographyConfig {
+        article_font: ArticleFont::IaWriterQuattro,
+        font_size_px: 24.0,
+        measure_px: 190.0,
+        alignment: AlignmentMode::Justified,
+        enable_hyphenation: true,
+        ..TypographyConfig::default()
+    };
+    let laid_bold = inter_engine.layout_projection(&proj_bold, &bold_cfg);
+    let bold_hyphen_line = laid_bold
+        .lines
+        .iter()
+        .find(|l| l.ends_with_hyphen)
+        .expect("expected hyphenated line in bold Inter Variable prose");
+    let bold_hyphen = bold_hyphen_line
+        .glyphs
+        .last()
+        .expect("hyphenated line must end with discretionary hyphen glyph");
+    assert!(
+        !bold_hyphen.normalized_coords.as_slice().is_empty(),
+        "expected non-default variable-font coordinates on bold Inter Variable"
+    );
+
+    let font = skrifa::FontRef::from_index(bold_hyphen.font_data.as_ref(), bold_hyphen.font_index)
+        .expect("valid font");
+    let gid = skrifa::GlyphId::new(bold_hyphen.glyph_id);
+    let coords: Vec<NormalizedCoord> = bold_hyphen
+        .normalized_coords
+        .as_slice()
+        .iter()
+        .copied()
+        .map(NormalizedCoord::from_bits)
+        .collect();
+    let expected_adv = font
+        .glyph_metrics(
+            SkrifaSize::new(bold_hyphen.font_size),
+            LocationRef::new(&coords),
+        )
+        .advance_width(gid)
+        .expect("hyphen advance at variable location");
+    let default_adv = font
+        .glyph_metrics(
+            SkrifaSize::new(bold_hyphen.font_size),
+            LocationRef::default(),
+        )
+        .advance_width(gid)
+        .expect("hyphen advance at default location");
+
+    assert!(
+        (expected_adv - default_adv).abs() > 0.05,
+        "test precondition: bold Inter Variable location ({expected_adv}) must differ from default ({default_adv})"
+    );
+    assert!(
+        (bold_hyphen.advance - expected_adv).abs() < 1e-3,
+        "discretionary hyphen advance ({}) must match variable-font location advance ({expected_adv}), not default ({default_adv})",
+        bold_hyphen.advance
+    );
+}
+
+#[test]
+fn regression_para_cache_distinguishes_inline_objects_with_identical_display_text() {
+    use folio_core::{DisplayProjection, InlineObject, RunStyle, StyledRun};
+    use std::sync::Arc;
+
+    let mut engine = ParagraphLayoutEngine::new(FontLibrary::load_default());
+    let cfg = TypographyConfig::default();
+
+    let proj_short = DisplayProjection::from_styled_runs(
+        "\u{FFFC}".to_owned(),
+        vec![StyledRun {
+            display_range: 0.."\u{FFFC}".len(),
+            style: RunStyle::default(),
+            object: Some(InlineObject::Math {
+                tex: "x".to_owned(),
+            }),
+        }],
+    );
+    let proj_long = DisplayProjection::from_styled_runs(
+        "\u{FFFC}".to_owned(),
+        vec![StyledRun {
+            display_range: 0.."\u{FFFC}".len(),
+            style: RunStyle::default(),
+            object: Some(InlineObject::Math {
+                tex: r"\frac{\alpha + \beta + \gamma}{\delta + \epsilon}".to_owned(),
+            }),
+        }],
+    );
+
+    let first_short = engine.layout_projection_cached(&proj_short, &cfg);
+    let first_long = engine.layout_projection_cached(&proj_long, &cfg);
+    let second_short = engine.layout_projection_cached(&proj_short, &cfg);
+
+    let w_short = first_short.lines[0].inline_boxes[0].rect.width;
+    let w_long = first_long.lines[0].inline_boxes[0].rect.width;
+    assert!(
+        w_long > w_short + 10.0,
+        "longer inline math ({w_long}) must be wider than short inline math ({w_short})"
+    );
+    assert!(
+        Arc::ptr_eq(&first_short, &second_short),
+        "different InlineObject payloads must hash to distinct para_cache keys instead of colliding and evicting each other"
+    );
+}
+
+#[test]
+fn regression_glyph_font_data_uses_zero_copy_blob_and_stable_non_zero_font_id() {
+    use folio_typo::{OpticalFaceRef, OpticalMarginCache};
+
+    let lib = FontLibrary::load_default();
+    let mut engine_a = ParagraphLayoutEngine::new(lib.clone());
+    let mut engine_b = ParagraphLayoutEngine::new(lib);
+    let cfg = TypographyConfig::default();
+
+    let para_a = engine_a.layout_plain("Zero-copy blob identity.", &cfg);
+    let para_b = engine_b.layout_plain("Zero-copy blob identity.", &cfg);
+    let ga = &para_a.lines[0].glyphs[0];
+    let gb = &para_b.lines[0].glyphs[0];
+
+    // Both engines share the exact same underlying fontique::Blob (same Blob::id and same pointer,
+    // no per-engine `.to_vec()` copy!).
+    assert_eq!(ga.font_data.id(), gb.font_data.id());
+    assert_eq!(ga.font_data.data().as_ptr(), gb.font_data.data().as_ptr());
+    assert_ne!(
+        ga.font_id(),
+        0,
+        "font_id must be non-zero so font glyphs never collide with vector icon font_id == 0"
+    );
+
+    // OpticalMarginCache keys by stable font_id rather than raw pointer address.
+    let mut opt_cache = OpticalMarginCache::new();
+    let prof = opt_cache.profile(OpticalFaceRef {
+        font_id: ga.font_id(),
+        data: ga.font_data.data(),
+        index: ga.font_index,
+        coords: ga.normalized_coords,
+    });
+    assert!(prof.is_some());
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig {
+        cases: 64,
+        failure_persistence: None,
+        ..proptest::prelude::ProptestConfig::default()
+    })]
+
+    #[test]
+    fn pbt_knuth_plass_and_greedy_always_return_finite_valid_ranges(
+        widths in proptest::collection::vec(
+            proptest::prop_oneof![
+                0.0f32..180.0f32,
+                proptest::prelude::Just(f32::NAN),
+                proptest::prelude::Just(f32::INFINITY),
+                proptest::prelude::Just(f32::NEG_INFINITY),
+                proptest::prelude::Just(-10.0f32),
+            ],
+            1..20,
+        ),
+        line_width in proptest::prop_oneof![
+            40.0f32..400.0f32,
+            proptest::prelude::Just(f32::NAN),
+            proptest::prelude::Just(f32::INFINITY),
+            proptest::prelude::Just(-50.0f32),
+        ],
+        hanging_indent in proptest::prop_oneof![
+            0.0f32..120.0f32,
+            proptest::prelude::Just(f32::NAN),
+            proptest::prelude::Just(f32::INFINITY),
+        ],
+        align_idx in 0usize..3,
+    ) {
+        use folio_typo::knuth_plass::break_lines_knuth_plass_with_indent;
+
+        let alignment = match align_idx {
+            0 => AlignmentMode::Justified,
+            1 => AlignmentMode::RaggedRight,
+            _ => AlignmentMode::Centered,
+        };
+        let mut items = Vec::with_capacity(widths.len() * 2);
+        for (idx, w) in widths.into_iter().enumerate() {
+            if idx > 0 {
+                items.push(KpItem::Glue {
+                    width: 6.0,
+                    stretch: 3.0,
+                    shrink: 2.0,
+                });
+            }
+            items.push(KpItem::Box {
+                width: w,
+                left_protrusion: 0.0,
+                right_protrusion: 0.0,
+                payload: idx,
+            });
+        }
+
+        let kp = break_lines_knuth_plass_with_indent(&items, line_width, hanging_indent, alignment);
+        let greedy = break_lines_greedy(&items, line_width);
+        proptest::prop_assert!(!kp.is_empty());
+        proptest::prop_assert!(!greedy.is_empty());
+        for line in kp.iter().chain(greedy.iter()) {
+            proptest::prop_assert!(line.item_range.start <= line.item_range.end);
+            proptest::prop_assert!(line.item_range.end <= items.len());
+            proptest::prop_assert!(line.demerits.is_finite());
+            proptest::prop_assert!(line.adjustment_ratio.is_finite());
+            proptest::prop_assert!(line.left_hang_px.is_finite());
+            proptest::prop_assert!(line.right_hang_px.is_finite());
+        }
+    }
+}

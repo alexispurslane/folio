@@ -10,6 +10,56 @@ const FORCED_BREAK_PENALTY: f32 = -10_000.0;
 const FLAGGED_DEMERITS: f32 = 3_000.0;
 const FITNESS_DEMERITS: f32 = 3_000.0;
 const LINE_PENALTY: f32 = 10.0;
+const MAX_FINITE_MEASURE: f32 = 1_000_000.0;
+
+fn sanitize_line_width(w: f32) -> f32 {
+    if w.is_finite() {
+        w.clamp(40.0, MAX_FINITE_MEASURE)
+    } else if w.is_infinite() && w.is_sign_positive() {
+        MAX_FINITE_MEASURE
+    } else {
+        40.0
+    }
+}
+
+fn sanitize_hanging_indent(h: f32, target_w: f32) -> f32 {
+    if h.is_finite() {
+        h.clamp(0.0, (target_w - 40.0).max(0.0))
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_dim(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, MAX_FINITE_MEASURE)
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_penalty(p: f32) -> f32 {
+    if p.is_finite() {
+        p.clamp(FORCED_BREAK_PENALTY, INFINITY_PENALTY)
+    } else if p.is_infinite() && p.is_sign_positive() {
+        INFINITY_PENALTY
+    } else if p.is_infinite() && p.is_sign_negative() {
+        FORCED_BREAK_PENALTY
+    } else {
+        0.0
+    }
+}
+
+/// Reusable scratch buffers for Knuth-Plass DP so per-line layout allocates zero heap buffers
+/// across steady-state calls.
+#[derive(Default)]
+pub(crate) struct KpScratch {
+    sum_w: Vec<f64>,
+    sum_y: Vec<f64>,
+    sum_z: Vec<f64>,
+    breakpoints: Vec<usize>,
+    dp_best: Vec<Option<DpNode>>,
+}
 
 static EN_US_DICT: OnceLock<Standard> = OnceLock::new();
 
@@ -148,53 +198,78 @@ pub fn break_lines_knuth_plass_with_indent<T>(
     hanging_indent_px: f32,
     alignment: AlignmentMode,
 ) -> Vec<BrokenLine> {
+    let mut scratch = KpScratch::default();
+    break_lines_knuth_plass_with_indent_scratch(
+        items,
+        line_width,
+        hanging_indent_px,
+        alignment,
+        &mut scratch,
+    )
+}
+
+/// Same as [`break_lines_knuth_plass_with_indent`], reusing caller-owned DP scratch buffers.
+pub(crate) fn break_lines_knuth_plass_with_indent_scratch<T>(
+    items: &[KpItem<T>],
+    line_width: f32,
+    hanging_indent_px: f32,
+    alignment: AlignmentMode,
+    scratch: &mut KpScratch,
+) -> Vec<BrokenLine> {
     if items.is_empty() {
         return Vec::new();
     }
-    let target_w = line_width.max(40.0);
-    let hang = hanging_indent_px.clamp(0.0, (target_w - 40.0).max(0.0));
+    let target_w = sanitize_line_width(line_width);
+    let hang = sanitize_hanging_indent(hanging_indent_px, target_w);
 
     // Precompute prefix sums of natural width, stretch, and shrink over `items`.
     let n = items.len();
-    let mut sum_w = vec![0.0_f64; n + 1];
-    let mut sum_y = vec![0.0_f64; n + 1];
-    let mut sum_z = vec![0.0_f64; n + 1];
-    for i in 0..n {
-        let (w, y, z) = match items[i] {
-            KpItem::Box { width, .. } => (f64::from(width), 0.0, 0.0),
+    scratch.sum_w.clear();
+    scratch.sum_w.resize(n + 1, 0.0_f64);
+    scratch.sum_y.clear();
+    scratch.sum_y.resize(n + 1, 0.0_f64);
+    scratch.sum_z.clear();
+    scratch.sum_z.resize(n + 1, 0.0_f64);
+    for (i, item) in items.iter().enumerate() {
+        let (w, y, z) = match *item {
+            KpItem::Box { width, .. } => (f64::from(sanitize_dim(width)), 0.0, 0.0),
             KpItem::Glue {
                 width,
                 stretch,
                 shrink,
-            } => (f64::from(width), f64::from(stretch), f64::from(shrink)),
+            } => (
+                f64::from(sanitize_dim(width)),
+                f64::from(sanitize_dim(stretch)),
+                f64::from(sanitize_dim(shrink)),
+            ),
             KpItem::Penalty { .. } => (0.0, 0.0, 0.0),
         };
-        sum_w[i + 1] = sum_w[i] + w;
-        sum_y[i + 1] = sum_y[i] + y;
-        sum_z[i + 1] = sum_z[i] + z;
+        scratch.sum_w[i + 1] = scratch.sum_w[i] + w;
+        scratch.sum_y[i + 1] = scratch.sum_y[i] + y;
+        scratch.sum_z[i + 1] = scratch.sum_z[i] + z;
     }
 
     // Collect legal break positions: glue preceded by a box, non-infinite penalties, and end `n`.
-    let mut breakpoints = Vec::with_capacity(n / 2 + 2);
-    breakpoints.push(0usize);
-    for i in 0..n {
-        let is_legal = match items[i] {
+    scratch.breakpoints.clear();
+    scratch.breakpoints.push(0usize);
+    for (i, item) in items.iter().enumerate() {
+        let is_legal = match *item {
             KpItem::Glue { .. } => i > 0 && matches!(items[i - 1], KpItem::Box { .. }),
-            KpItem::Penalty { penalty, .. } => penalty < INFINITY_PENALTY,
+            KpItem::Penalty { penalty, .. } => sanitize_penalty(penalty) < INFINITY_PENALTY,
             KpItem::Box { .. } => false,
         };
         if is_legal {
-            breakpoints.push(i);
+            scratch.breakpoints.push(i);
         }
     }
-    breakpoints.push(n);
+    scratch.breakpoints.push(n);
 
     let problem = KpProblem {
         items,
-        breakpoints: &breakpoints,
-        sum_w: &sum_w,
-        sum_y: &sum_y,
-        sum_z: &sum_z,
+        breakpoints: &scratch.breakpoints,
+        sum_w: &scratch.sum_w,
+        sum_y: &scratch.sum_y,
+        sum_z: &scratch.sum_z,
         target_w,
         hanging_indent_px: hang,
         alignment,
@@ -203,7 +278,12 @@ pub fn break_lines_knuth_plass_with_indent<T>(
     // Try standard tolerance first, then relax smoothly (TeX emergency stretch) so
     // narrow columns or unbreakable tokens always yield a clean feasible solution.
     for &(max_ratio, emergency_stretch) in &[(2.5_f32, 0.0_f32), (6.0, 24.0), (50.0, 120.0)] {
-        if let Some(lines) = solve_kp_dp(&problem, max_ratio, emergency_stretch) {
+        if let Some(lines) = solve_kp_dp(
+            &problem,
+            max_ratio,
+            emergency_stretch,
+            &mut scratch.dp_best,
+        ) {
             return lines;
         }
     }
@@ -245,7 +325,12 @@ fn end_penalty_info<T>(items: &[KpItem<T>], end_pos: usize, is_final_end: bool) 
             penalty,
             flagged,
             right_protrusion,
-        } => (width, penalty, flagged, right_protrusion),
+        } => (
+            sanitize_dim(width),
+            sanitize_penalty(penalty),
+            flagged,
+            sanitize_dim(right_protrusion),
+        ),
         _ => (0.0, 0.0, false, 0.0),
     }
 }
@@ -254,6 +339,7 @@ fn solve_kp_dp<T>(
     problem: &KpProblem<'_, T>,
     max_ratio: f32,
     emergency_stretch: f32,
+    best: &mut Vec<Option<DpNode>>,
 ) -> Option<Vec<BrokenLine>> {
     let KpProblem {
         items,
@@ -266,7 +352,8 @@ fn solve_kp_dp<T>(
         alignment,
     } = *problem;
     let m = breakpoints.len();
-    let mut best: Vec<Option<DpNode>> = vec![None; m];
+    best.clear();
+    best.resize(m, None);
     best[0] = Some(DpNode {
         demerits: 0.0,
         prev_bp_idx: 0,
@@ -288,7 +375,9 @@ fn solve_kp_dp<T>(
 
         let mut best_for_end: Option<DpNode> = None;
 
-        for a_idx in (0..b_idx).rev() {
+        let mut a_idx = b_idx;
+        while a_idx > 0 {
+            a_idx -= 1;
             let Some(prev) = best[a_idx] else {
                 continue;
             };
@@ -325,54 +414,43 @@ fn solve_kp_dp<T>(
                 is_forced_last,
             );
 
-            // If this line is already overfull past shrink tolerance, earlier starts are even longer.
-            if ratio < -1.0 {
-                // Allow a single indivisible box wider than line_target_w so we never dead-end.
-                let single_box = count_boxes(items, start_pos, end_pos) <= 1;
-                if !single_box {
-                    break;
+            // If this line is already overfull past shrink tolerance, earlier continuation starts
+            // are even longer; when `hanging_indent_px > 0`, still test `a_idx == 0` because line 0
+            // has the wider unindented `target_w`.
+            if ratio < -1.0 && count_boxes(items, start_pos, end_pos) > 1 {
+                if a_idx > 0 && hanging_indent_px > 0.0 {
+                    a_idx = 1;
+                    continue;
                 }
+                break;
             }
             if ratio > max_ratio && !is_forced_last {
                 continue;
             }
 
             let clamped_r = ratio.clamp(-1.0, max_ratio);
-            let badness = if is_forced_last && raw_w <= line_target_w {
-                0.0_f32
-            } else if matches!(
+            let badness = compute_line_badness(
                 alignment,
-                AlignmentMode::RaggedRight | AlignmentMode::Centered
-            ) {
-                // Minimize squared slack variance for balanced ragged or centered lines.
-                let slack = (line_target_w - raw_w).max(0.0) / line_target_w;
-                100.0 * slack * slack * 4.0
-            } else {
-                (100.0 * clamped_r.abs().powi(3)).min(10_000.0)
-            };
+                is_forced_last,
+                raw_w,
+                line_target_w,
+                clamped_r,
+            );
 
-            let mut line_d = if pen_val >= 0.0 {
-                (LINE_PENALTY + badness + pen_val).powi(2)
-            } else if pen_val > FORCED_BREAK_PENALTY {
-                (LINE_PENALTY + badness).powi(2) - pen_val * pen_val
-            } else {
-                (LINE_PENALTY + badness).powi(2)
-            };
-
+            let mut line_d = compute_line_demerits(badness, pen_val);
             if pen_flagged && prev.flagged {
                 line_d += FLAGGED_DEMERITS;
             }
-
             let fitness = fitness_class(clamped_r);
             if fitness.abs_diff(prev.fitness) > 1 {
                 line_d += FITNESS_DEMERITS;
             }
 
             let total_d = prev.demerits + f64::from(line_d);
-            let replace = match best_for_end {
-                None => true,
-                Some(cur) => total_d < cur.demerits,
-            };
+            if !line_d.is_finite() || !total_d.is_finite() {
+                continue;
+            }
+            let replace = best_for_end.is_none_or(|cur| total_d < cur.demerits);
             if replace {
                 best_for_end = Some(DpNode {
                     demerits: total_d,
@@ -394,7 +472,45 @@ fn solve_kp_dp<T>(
         best[b_idx] = best_for_end;
     }
 
-    let mut cur_idx = m - 1;
+    reconstruct_broken_lines(items, breakpoints, best)
+}
+
+fn compute_line_badness(
+    alignment: AlignmentMode,
+    is_forced_last: bool,
+    raw_w: f32,
+    line_target_w: f32,
+    clamped_r: f32,
+) -> f32 {
+    if is_forced_last && raw_w <= line_target_w {
+        0.0_f32
+    } else if matches!(
+        alignment,
+        AlignmentMode::RaggedRight | AlignmentMode::Centered
+    ) {
+        let slack = (line_target_w - raw_w).max(0.0) / line_target_w;
+        100.0 * slack * slack * 4.0
+    } else {
+        (100.0 * clamped_r.abs().powi(3)).min(10_000.0)
+    }
+}
+
+fn compute_line_demerits(badness: f32, pen_val: f32) -> f32 {
+    if pen_val >= 0.0 {
+        (LINE_PENALTY + badness + pen_val).powi(2)
+    } else if pen_val > FORCED_BREAK_PENALTY {
+        (LINE_PENALTY + badness).powi(2) - pen_val * pen_val
+    } else {
+        (LINE_PENALTY + badness).powi(2)
+    }
+}
+
+fn reconstruct_broken_lines<T>(
+    items: &[KpItem<T>],
+    breakpoints: &[usize],
+    best: &[Option<DpNode>],
+) -> Option<Vec<BrokenLine>> {
+    let mut cur_idx = breakpoints.len() - 1;
     best[cur_idx]?;
 
     let mut lines = Vec::new();
@@ -422,7 +538,7 @@ pub fn break_lines_greedy<T>(items: &[KpItem<T>], line_width: f32) -> Vec<Broken
     if items.is_empty() {
         return Vec::new();
     }
-    let target_w = line_width.max(40.0);
+    let target_w = sanitize_line_width(line_width);
     let n = items.len();
     let mut lines = Vec::new();
     let mut line_start = 0usize;
@@ -441,6 +557,7 @@ pub fn break_lines_greedy<T>(items: &[KpItem<T>], line_width: f32) -> Vec<Broken
         while i < n {
             match items[i] {
                 KpItem::Box { width: w, .. } => {
+                    let w = sanitize_dim(w);
                     if width + w > target_w && last_legal_break.is_some() {
                         break;
                     }
@@ -454,9 +571,9 @@ pub fn break_lines_greedy<T>(items: &[KpItem<T>], line_width: f32) -> Vec<Broken
                     if i > start && matches!(items[i - 1], KpItem::Box { .. }) {
                         last_legal_break = Some((i, width, stretch, shrink, false));
                     }
-                    width += w;
-                    stretch += y;
-                    shrink += z;
+                    width += sanitize_dim(w);
+                    stretch += sanitize_dim(y);
+                    shrink += sanitize_dim(z);
                 }
                 KpItem::Penalty {
                     width: pw,
@@ -464,6 +581,8 @@ pub fn break_lines_greedy<T>(items: &[KpItem<T>], line_width: f32) -> Vec<Broken
                     flagged,
                     ..
                 } => {
+                    let pw = sanitize_dim(pw);
+                    let penalty = sanitize_penalty(penalty);
                     if penalty <= FORCED_BREAK_PENALTY {
                         last_legal_break = Some((i, width + pw, stretch, shrink, flagged));
                         i += 1;
@@ -510,7 +629,7 @@ pub fn break_lines_greedy<T>(items: &[KpItem<T>], line_width: f32) -> Vec<Broken
                 right_protrusion, ..
             } = items[end]
         {
-            right_protrusion
+            sanitize_dim(right_protrusion)
         } else {
             last_box_right_protrusion(items, start, end)
         };
@@ -550,7 +669,7 @@ fn first_box_left_protrusion<T>(items: &[KpItem<T>], start: usize, end: usize) -
             left_protrusion, ..
         } = *item
         {
-            return left_protrusion;
+            return sanitize_dim(left_protrusion);
         }
     }
     0.0
@@ -562,7 +681,7 @@ fn last_box_right_protrusion<T>(items: &[KpItem<T>], start: usize, end: usize) -
             right_protrusion, ..
         } = *item
         {
-            return right_protrusion;
+            return sanitize_dim(right_protrusion);
         }
     }
     0.0
@@ -583,6 +702,9 @@ struct LineMeasure {
 }
 
 fn compute_ratio(measure: LineMeasure, alignment: AlignmentMode, is_forced_last: bool) -> f32 {
+    if !measure.raw_w.is_finite() || !measure.target_w.is_finite() || measure.target_w <= 0.0 {
+        return 0.0;
+    }
     if measure.raw_w < measure.target_w {
         if is_forced_last
             || matches!(

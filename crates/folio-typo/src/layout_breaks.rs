@@ -8,8 +8,7 @@ use crate::layout::{
 };
 use folio_core::RunStyle;
 use parley::Layout;
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::ops::Range;
 
 /// Emergency mid-token break penalty (below `INF_PENALTY = 10_000`, far above normal word/hyphen
 /// penalties) so Knuth-Plass breaks inside indivisible tokens only when they exceed `measure_px`.
@@ -123,9 +122,13 @@ pub(crate) fn token_has_cjk(word: &str) -> bool {
 }
 
 /// Collects `(atom_split_idx, penalty)` boundaries inside a non-hyphenated token for both URL
-/// punctuation breaks (`/` `-` `?` `&` `=`) and UAX #14 CJK/Kinsoku breaks.
-pub(crate) fn collect_word_split_points(text: &str, word_atoms: &[ShapedAtom]) -> Vec<(usize, f32)> {
-    let mut splits = Vec::new();
+/// punctuation breaks (`/` `-` `?` `&` `=`) and UAX #14 CJK/Kinsoku breaks into `splits`.
+pub(crate) fn collect_word_split_points(
+    text: &str,
+    word_atoms: &[ShapedAtom],
+    splits: &mut Vec<(usize, f32)>,
+) {
+    splits.clear();
     for idx in 0..word_atoms.len().saturating_sub(1) {
         let Some(prev_slice) = text.get(word_atoms[idx].byte_range.clone()) else {
             continue;
@@ -150,31 +153,34 @@ pub(crate) fn collect_word_split_points(text: &str, word_atoms: &[ShapedAtom]) -
             splits.push((idx + 1, 0.0));
         }
     }
-    splits
 }
 
-/// Emits `slice` as a single `KpItem::Box`, or splits it into per-atom boxes with high-penalty
-/// emergency breaks (`5000.0`) when a single indivisible token exceeds `measure_px`.
+/// Emits `atoms[range]` as a single `KpItem::Box`, or splits it into per-atom boxes with
+/// high-penalty emergency breaks (`5000.0`) when a single indivisible token exceeds `measure_px`.
 pub(crate) fn emit_segment_with_emergency_wrap(
-    slice: &[ShapedAtom],
+    atoms: &[ShapedAtom],
+    range: Range<usize>,
     protrusions: (f32, f32),
     measure_px: f32,
     out: &mut Vec<KpItem<BoxPayload>>,
 ) {
-    if slice.is_empty() {
+    if range.start >= range.end || range.end > atoms.len() {
         return;
     }
+    let slice = &atoms[range.clone()];
     let (left_protrusion, right_protrusion) = protrusions;
     let total_width: f32 = slice.iter().map(|a| a.advance).sum();
     if slice.len() > 1 && measure_px > 0.0 && total_width > measure_px {
         let last_idx = slice.len() - 1;
         for (idx, atom) in slice.iter().enumerate() {
+            let abs_idx = (range.start + idx) as u32;
             out.push(KpItem::Box {
                 width: atom.advance,
                 left_protrusion: if idx == 0 { left_protrusion } else { 0.0 },
                 right_protrusion: if idx == last_idx { right_protrusion } else { 0.0 },
                 payload: BoxPayload {
-                    atoms: vec![atom.clone()],
+                    atom_start: abs_idx,
+                    atom_end: abs_idx + 1,
                 },
             });
             if idx < last_idx {
@@ -193,7 +199,8 @@ pub(crate) fn emit_segment_with_emergency_wrap(
         left_protrusion,
         right_protrusion,
         payload: BoxPayload {
-            atoms: slice.to_vec(),
+            atom_start: range.start as u32,
+            atom_end: range.end as u32,
         },
     });
 }
@@ -340,7 +347,6 @@ struct BidiLinePlacement {
 /// `CaretSpan`s.
 pub(crate) fn layout_bidi_hard_line(
     layout: &mut Layout<RunStyle>,
-    blob_cache: &mut HashMap<usize, Arc<Vec<u8>>>,
     ctx: &BidiHardLineCtx<'_>,
 ) -> Vec<PositionedLine> {
     let measure = ctx.config.measure_px.max(1.0);
@@ -357,7 +363,6 @@ pub(crate) fn layout_bidi_hard_line(
                 rtl_base,
                 y_cursor,
             },
-            blob_cache,
             ctx,
         );
         y_cursor += built.line_height;
@@ -370,7 +375,6 @@ pub(crate) fn layout_bidi_hard_line(
 fn build_bidi_positioned_line(
     pline: &parley::Line<'_, RunStyle>,
     place: BidiLinePlacement,
-    blob_cache: &mut HashMap<usize, Arc<Vec<u8>>>,
     ctx: &BidiHardLineCtx<'_>,
 ) -> PositionedLine {
     let BidiLinePlacement {
@@ -390,11 +394,7 @@ fn build_bidi_positioned_line(
     for run in pline.runs() {
         let is_rtl = run.is_rtl();
         let font_data_ref = run.font();
-        let ptr = font_data_ref.data.as_ref().as_ptr() as usize;
-        let font_arc = blob_cache
-            .entry(ptr)
-            .or_insert_with(|| Arc::new(font_data_ref.data.as_ref().to_vec()))
-            .clone();
+        let font_blob = font_data_ref.data.clone();
         let font_index = font_data_ref.index;
         let font_size = run.font_size();
         max_font_size = max_font_size.max(font_size);
@@ -458,7 +458,7 @@ fn build_bidi_positioned_line(
             let mut gx = x;
             for g in cluster.glyphs() {
                 glyphs.push(PositionedGlyph {
-                    font_data: Arc::clone(&font_arc),
+                    font_data: font_blob.clone(),
                     font_index,
                     font_size,
                     normalized_coords,

@@ -798,7 +798,8 @@ fn given_host_system_fonts_when_shaping_non_latin_scripts_and_emoji_then_glyphs_
     let mut atlas = GlyphAtlas::new(512, 512);
     let (key, _) = GlyphKey::from_position(
         GlyphRequest {
-            font_data: &emoji_glyph.font_data,
+            font_id: emoji_glyph.font_id(),
+            font_data: emoji_glyph.font_data.data(),
             font_index: emoji_glyph.font_index,
             glyph_id: emoji_glyph.glyph_id,
             font_size: emoji_glyph.font_size * 2.0,
@@ -809,7 +810,7 @@ fn given_host_system_fonts_when_shaping_non_latin_scripts_and_emoji_then_glyphs_
     );
     let tile = atlas
         .get_or_rasterize_with_coords(
-            &emoji_glyph.font_data,
+            emoji_glyph.font_data.data(),
             key,
             emoji_glyph.normalized_coords.as_slice(),
         )

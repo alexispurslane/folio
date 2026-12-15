@@ -197,6 +197,140 @@ fn given_non_finite_options_wide_table_and_star_header_when_rasterized_then_stay
     assert!(rasterize_table_png(&too_wide, &[], &fonts, &opts).is_err());
 }
 
+#[test]
+fn regression_math_rasterizer_preserves_latex_matrices_and_nested_environments() {
+    let fonts = FontLibrary::load_default();
+    let opts = BlockRasterOptions::default();
+
+    let single_line = r"\begin{pmatrix} 1 & 2 \\ 3 & 4 \end{pmatrix}";
+    let multi_line = "\\begin{pmatrix}\n1 & 2 \\\\\n3 & 4\n\\end{pmatrix}";
+
+    let out_single = rasterize_math_png(single_line, &fonts, &opts)
+        .expect("single-line pmatrix must rasterize");
+    let out_multi = rasterize_math_png(multi_line, &fonts, &opts)
+        .expect("multi-line formatted pmatrix must rasterize");
+
+    let _ = decode_and_verify_png(&out_single);
+    let _ = decode_and_verify_png(&out_multi);
+
+    // Both representations of the exact same 2x2 matrix must produce identical PNG dimensions and
+    // identical rendered pixels (neither should split on `\\` or `\n` inside `\begin{pmatrix}`).
+    assert_eq!(
+        out_single.png_bytes, out_multi.png_bytes,
+        "single-line and multi-line formatted pmatrix must render identically without splitting inner \\\\ or \\n"
+    );
+
+    // Outer `\\` outside `\begin{...}...\end{...}` must still split into separate display lines.
+    let two_lines = r"A = \begin{pmatrix} 1 & 2 \\ 3 & 4 \end{pmatrix} \\ B = \begin{bmatrix} 5 & 6 \\ 7 & 8 \end{bmatrix}";
+    let out_two = rasterize_math_png(two_lines, &fonts, &opts)
+        .expect("two-line expression with two matrices must rasterize");
+    let _ = decode_and_verify_png(&out_two);
+    assert!(
+        out_two.height > (out_single.height as f32 * 1.5) as u32,
+        "two stacked matrix lines (h={}) must be substantially taller than one matrix (h={})",
+        out_two.height,
+        out_single.height
+    );
+}
+
+#[test]
+fn regression_table_and_math_rasterizers_fit_canvas_bounds_without_silent_clipping() {
+    let fonts = FontLibrary::load_default();
+
+    // 1. Wide table at max_width_pt = 960.0 and scale = 3.0 (960 * 3 = 2880 > MAX_CANVAS_W_PX = 2048)
+    // must scale down to fit MAX_CANVAS_W_PX so the rightmost outer border is NOT clipped off!
+    let wide_opts = BlockRasterOptions {
+        max_width_pt: 960.0,
+        font_size_pt: 16.0,
+        scale: 3.0,
+    };
+    let wide = rasterize_table_png(
+        &["Col A".to_owned(), "Col B".to_owned(), "Col C".to_owned()],
+        &[vec!["1".to_owned(), "2".to_owned(), "3".to_owned()]],
+        &fonts,
+        &wide_opts,
+    )
+    .expect("wide 960pt 3x table must fit by scaling down to MAX_CANVAS_W_PX");
+    let wide_rgba = decode_and_verify_png(&wide);
+    assert!(wide.width <= 2048);
+
+    // Check that the right outer border (non-white pixel) exists inside the rightmost 40px margin.
+    let mid_y = wide.height / 2;
+    let right_border_present = (wide.width.saturating_sub(40)..wide.width).any(|x| {
+        let p = wide_rgba.get_pixel(x, mid_y).0;
+        p != [255, 255, 255, 255] && p != [245, 245, 247, 255] && p != [250, 250, 251, 255]
+    });
+    assert!(
+        right_border_present,
+        "right outer table border must remain visible inside the 2048px canvas (not silently clipped)"
+    );
+
+    // 2. Moderately tall multi-line math whose 2x height exceeds 4096 px (but 1x fits) must scale
+    // down and render the bottom line cleanly instead of clipping it off.
+    let tall_fit_tex = (1..=65)
+        .map(|i| format!(r"x_{i} = \frac{{a_{i} + 1}}{{b_{i} + 2}}"))
+        .collect::<Vec<_>>()
+        .join(" \\\\\n");
+    let tall_fit = rasterize_math_png(&tall_fit_tex, &fonts, &BlockRasterOptions::default())
+        .expect("65-line equation must scale down to fit MAX_CANVAS_H_PX");
+    let tall_rgba = decode_and_verify_png(&tall_fit);
+    assert!(tall_fit.height <= 4096);
+    // Verify the very bottom margin (~16pt * scale) is clean paper AND ink exists right above it.
+    let bottom_band_y0 = tall_fit.height.saturating_sub(140);
+    let bottom_band_y1 = tall_fit.height.saturating_sub(15);
+    let mut bottom_ink = 0usize;
+    for y in bottom_band_y0..bottom_band_y1 {
+        for x in 0..tall_fit.width {
+            let p = tall_rgba.get_pixel(x, y).0;
+            if p[0] < 180 || p[1] < 180 || p[2] < 180 {
+                bottom_ink += 1;
+            }
+        }
+    }
+    assert!(bottom_ink > 20, "bottom lines must remain visible after scale-to-fit");
+
+    // 3. Extremely tall math exceeding MAX_CANVAS_H_PX even at scale 1.0 must return Err.
+    let too_tall_tex = (1..=160)
+        .map(|i| format!(r"y_{i} = \frac{{a_{i} + b_{i}}}{{c_{i} + 1}}"))
+        .collect::<Vec<_>>()
+        .join(" \\\\\n");
+    assert!(
+        rasterize_math_png(&too_tall_tex, &fonts, &BlockRasterOptions::default()).is_err(),
+        "equation exceeding 4096px even at 1x must return Err instead of silently clipping"
+    );
+}
+
+#[test]
+fn regression_table_cells_render_inline_math_with_visible_ink() {
+    let fonts = FontLibrary::load_default();
+    let opts = BlockRasterOptions::default();
+
+    let empty_body = rasterize_table_png(
+        &["Formula".to_owned()],
+        &[vec!["".to_owned()]],
+        &fonts,
+        &opts,
+    )
+    .expect("empty-cell baseline table");
+    let math_body = rasterize_table_png(
+        &["Formula".to_owned()],
+        &[vec![r"$\frac{\alpha + \beta}{\gamma} + x^2$".to_owned()]],
+        &fonts,
+        &opts,
+    )
+    .expect("inline-math table");
+
+    let empty_rgba = decode_and_verify_png(&empty_body);
+    let math_rgba = decode_and_verify_png(&math_body);
+
+    let empty_ink = count_dark_ink_pixels(&empty_rgba);
+    let math_ink = count_dark_ink_pixels(&math_rgba);
+    assert!(
+        math_ink > empty_ink + 80,
+        "table cell containing inline LaTeX must render visible math ink (math_ink={math_ink}, empty_ink={empty_ink})"
+    );
+}
+
 // =========================================================================
 // Level 2 stateless PBTs
 // =========================================================================
@@ -217,6 +351,7 @@ fn arb_math_expr() -> impl Strategy<Value = String> {
         Just(r"\frac{\alpha + \beta}{\gamma^2 + 1}".to_owned()),
         Just(r"\sum_{i=1}^{n} x_i^2 = \sqrt{y}".to_owned()),
         Just(r"a = b \\ c = \frac{d}{e}".to_owned()),
+        Just(r"\begin{pmatrix} 1 & 2 \\ 3 & 4 \end{pmatrix}".to_owned()),
         "[a-z]{1,3}".prop_map(|v| format!(r"{v}_0 + {v}_1 = 1")),
     ]
 }

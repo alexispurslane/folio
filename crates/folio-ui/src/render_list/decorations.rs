@@ -131,7 +131,8 @@ impl QuadSink {
         let phys_y = (origin.1 + g.y) * style.scale;
         let (key, snapped_x) = GlyphKey::from_position(
             GlyphRequest {
-                font_data: &g.font_data,
+                font_id: g.font_id(),
+                font_data: g.font_data.data(),
                 font_index: g.font_index,
                 glyph_id: g.glyph_id,
                 font_size: g.font_size * style.scale,
@@ -140,9 +141,11 @@ impl QuadSink {
             phys_x,
             style.raster_mode,
         );
-        if let Some(ag) =
-            atlas.get_or_rasterize_with_coords(&g.font_data, key, g.normalized_coords.as_slice())
-        {
+        if let Some(ag) = atlas.get_or_rasterize_with_coords(
+            g.font_data.data(),
+            key,
+            g.normalized_coords.as_slice(),
+        ) {
             self.push_atlas_glyph(ag, atlas.dimensions(), (snapped_x, phys_y), style);
         }
     }
@@ -194,6 +197,7 @@ impl QuadSink {
             let phys_y = (origin.1 + mg.y) * style.scale;
             let (key, snapped_x) = GlyphKey::from_position(
                 GlyphRequest {
+                    font_id: mg.font_id,
                     font_data: &mg.font_data,
                     font_index: mg.font_index,
                     glyph_id: mg.glyph_id,

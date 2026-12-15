@@ -4,7 +4,7 @@
 use folio_core::CalloutKind;
 use zeno::{Command, Vector};
 
-/// Stable glyph-atlas icon IDs (disjoint from font glyphs because `GlyphKey::font_ptr == 0`).
+/// Stable glyph-atlas icon IDs (disjoint from font glyphs because `GlyphKey::font_id == 0`).
 pub(super) const ICON_CALLOUT_NOTE: u32 = 1;
 pub(super) const ICON_CALLOUT_TIP: u32 = 2;
 pub(super) const ICON_CALLOUT_IMPORTANT: u32 = 3;

@@ -6,7 +6,7 @@ use crate::fonts::{ArticleFont, FontLibrary};
 use crate::knuth_plass::AlignmentMode;
 use crate::layout::{ParagraphLayoutEngine, PositionedParagraph, TypographyConfig};
 use crate::math::{MathLayout, MathLayoutEngine};
-use folio_core::{BlockData, DisplayProjection, project_block_data};
+use folio_core::{BlockData, DisplayProjection, InlineObject, project_block_data};
 use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage, codecs::png::PngEncoder};
 use std::sync::Arc;
 
@@ -87,6 +87,12 @@ struct CpuCanvas {
     scale: f32,
 }
 
+struct ParagraphDrawOpts<'a> {
+    clip_x_pt: Option<(f32, f32)>,
+    math: Option<&'a MathLayoutEngine>,
+    inline_math_size_pt: f32,
+}
+
 impl CpuCanvas {
     fn new(width_pt: f32, height_pt: f32, scale: f32) -> Self {
         let width = ((width_pt * scale).ceil().max(16.0) as u32).min(MAX_CANVAS_W_PX);
@@ -100,13 +106,25 @@ impl CpuCanvas {
     }
 
     fn fill_rect(&mut self, rect_pt: (f32, f32, f32, f32), color: [u8; 4]) {
+        self.fill_rect_clipped(rect_pt, color, None);
+    }
+
+    fn fill_rect_clipped(
+        &mut self,
+        rect_pt: (f32, f32, f32, f32),
+        color: [u8; 4],
+        clip_x_px: Option<(i32, i32)>,
+    ) {
         let (x_pt, y_pt, w_pt, h_pt) = rect_pt;
-        let x0 = (x_pt * self.scale).round().max(0.0) as u32;
+        let canvas_w = self.image.width() as i32;
+        let (clip_min_x, clip_max_x) = match clip_x_px {
+            Some((lo, hi)) => (lo.clamp(0, canvas_w), hi.clamp(0, canvas_w)),
+            None => (0, canvas_w),
+        };
+        let x0 = ((x_pt * self.scale).round() as i32).clamp(clip_min_x, clip_max_x) as u32;
         let y0 = (y_pt * self.scale).round().max(0.0) as u32;
-        let x1 = ((x_pt + w_pt) * self.scale)
-            .round()
-            .max(0.0)
-            .min(self.image.width() as f32) as u32;
+        let x1 = (((x_pt + w_pt) * self.scale).round() as i32)
+            .clamp(clip_min_x, clip_max_x) as u32;
         let y1 = ((y_pt + h_pt) * self.scale)
             .round()
             .max(0.0)
@@ -190,9 +208,9 @@ impl CpuCanvas {
         laid: &PositionedParagraph,
         origin_pt: (f32, f32),
         color: [u8; 4],
-        clip_x_pt: Option<(f32, f32)>,
+        opts: ParagraphDrawOpts<'_>,
     ) {
-        let clip_x_px = clip_x_pt.map(|(x0, x1)| {
+        let clip_x_px = opts.clip_x_pt.map(|(x0, x1)| {
             (
                 (x0 * self.scale).floor() as i32,
                 (x1 * self.scale).ceil() as i32,
@@ -201,7 +219,8 @@ impl CpuCanvas {
         for line in &laid.lines {
             for g in &line.glyphs {
                 let req = GlyphRequest {
-                    font_data: &g.font_data,
+                    font_id: g.font_id(),
+                    font_data: g.font_data.data(),
                     font_index: g.font_index,
                     glyph_id: g.glyph_id,
                     font_size: g.font_size * self.scale,
@@ -213,13 +232,56 @@ impl CpuCanvas {
                     color,
                     clip_x_px,
                 );
+                if g.style.is_strikethrough() {
+                    self.fill_rect_clipped(
+                        (
+                            origin_pt.0 + g.x,
+                            origin_pt.1 + line.baseline_y - g.font_size * 0.28,
+                            g.advance,
+                            1.2,
+                        ),
+                        color,
+                        clip_x_px,
+                    );
+                }
+                if g.style.is_underline() || g.style.is_link() {
+                    self.fill_rect_clipped(
+                        (
+                            origin_pt.0 + g.x,
+                            origin_pt.1 + line.baseline_y + 2.5,
+                            g.advance,
+                            1.0,
+                        ),
+                        color,
+                        clip_x_px,
+                    );
+                }
+            }
+            for ib in &line.inline_boxes {
+                if let InlineObject::Math { tex } = &ib.object
+                    && let Some(math_eng) = opts.math
+                {
+                    let ml = math_eng.layout(tex, opts.inline_math_size_pt, false);
+                    self.draw_math_layout(
+                        &ml,
+                        (origin_pt.0 + ib.rect.x, origin_pt.1 + ib.baseline_y),
+                        color,
+                        clip_x_px,
+                    );
+                }
             }
         }
     }
 
-    fn draw_math_layout(&mut self, ml: &MathLayout, origin_pt: (f32, f32), color: [u8; 4]) {
+    fn draw_math_layout(
+        &mut self,
+        ml: &MathLayout,
+        origin_pt: (f32, f32),
+        color: [u8; 4],
+        clip_x_px: Option<(i32, i32)>,
+    ) {
         for rule in &ml.rules {
-            self.fill_rect(
+            self.fill_rect_clipped(
                 (
                     origin_pt.0 + rule.x,
                     origin_pt.1 + rule.y,
@@ -227,17 +289,24 @@ impl CpuCanvas {
                     rule.height.max(1.0 / self.scale),
                 ),
                 color,
+                clip_x_px,
             );
         }
         for g in &ml.glyphs {
             let req = GlyphRequest {
+                font_id: g.font_id,
                 font_data: &g.font_data,
                 font_index: g.font_index,
                 glyph_id: g.glyph_id,
                 font_size: g.font_size * self.scale,
                 normalized_coords: &[],
             };
-            self.draw_glyph(req, (origin_pt.0 + g.x, origin_pt.1 + g.y), color, None);
+            self.draw_glyph(
+                req,
+                (origin_pt.0 + g.x, origin_pt.1 + g.y),
+                color,
+                clip_x_px,
+            );
         }
     }
 
@@ -498,23 +567,26 @@ pub fn rasterize_styled_table_png(
     let body_h: f32 = body_rows.iter().map(|r| r.height_pt + 1.0).sum();
     let total_w_pt = total_table_w + TABLE_OUTER_PAD_PT * 2.0;
     let total_h_pt = header_h + body_h + TABLE_OUTER_PAD_PT * 2.0;
-    let effective_scale = if total_h_pt * opts.scale > MAX_CANVAS_H_PX as f32 {
-        let fitted = MAX_CANVAS_H_PX as f32 / total_h_pt;
-        if fitted < 1.0 {
-            return Err("Table exceeds maximum PNG height limit.".to_owned());
-        }
-        fitted
-    } else {
-        opts.scale
-    };
+    let effective_scale = fit_canvas_scale(total_w_pt, total_h_pt, opts.scale, "Table")?;
 
+    let math_eng = fonts
+        .math_font_data
+        .as_ref()
+        .map(|d| MathLayoutEngine::new(Arc::clone(d), 0));
+    let cell_font_pt = (opts.font_size_pt * 0.88).max(11.0);
     let mut canvas = CpuCanvas::new(total_w_pt, total_h_pt, effective_scale);
     let ox = TABLE_OUTER_PAD_PT;
     let mut y = TABLE_OUTER_PAD_PT;
 
     if let Some(ref h_row) = header_row {
         canvas.fill_rect((ox, y, total_table_w, h_row.height_pt), HEADER_BG);
-        draw_table_row_cells(&mut canvas, h_row, &col_widths, (ox, y));
+        draw_table_row_cells(
+            &mut canvas,
+            h_row,
+            &col_widths,
+            (ox, y),
+            (math_eng.as_ref(), cell_font_pt),
+        );
         y += h_row.height_pt;
         canvas.fill_rect((ox, y, total_table_w, 1.5), HEADER_BORDER_COL);
         y += 1.5;
@@ -524,7 +596,13 @@ pub fn rasterize_styled_table_png(
         if idx % 2 == 1 {
             canvas.fill_rect((ox, y, total_table_w, row.height_pt), ZEBRA_BG);
         }
-        draw_table_row_cells(&mut canvas, row, &col_widths, (ox, y));
+        draw_table_row_cells(
+            &mut canvas,
+            row,
+            &col_widths,
+            (ox, y),
+            (math_eng.as_ref(), cell_font_pt),
+        );
         y += row.height_pt;
         canvas.fill_rect((ox, y, total_table_w, 1.0), BORDER_COL);
         y += 1.0;
@@ -542,12 +620,38 @@ pub fn rasterize_styled_table_png(
     canvas.encode_png()
 }
 
+fn fit_canvas_scale(
+    total_w_pt: f32,
+    total_h_pt: f32,
+    requested_scale: f32,
+    subject: &str,
+) -> Result<f32, String> {
+    let max_w = MAX_CANVAS_W_PX as f32 / total_w_pt.max(1.0);
+    let max_h = MAX_CANVAS_H_PX as f32 / total_h_pt.max(1.0);
+    let mut effective = requested_scale.min(max_w).min(max_h);
+    if !effective.is_finite() || effective < 1.0 {
+        return Err(format!(
+            "{subject} exceeds maximum PNG dimensions ({MAX_CANVAS_W_PX}x{MAX_CANVAS_H_PX} px)."
+        ));
+    }
+    // Step down 1 ULP if floating-point rounding would push `.ceil()` above the hard cap.
+    while effective > 1.0
+        && ((total_w_pt * effective).ceil() > MAX_CANVAS_W_PX as f32
+            || (total_h_pt * effective).ceil() > MAX_CANVAS_H_PX as f32)
+    {
+        effective = f32::from_bits(effective.to_bits().saturating_sub(1));
+    }
+    Ok(effective)
+}
+
 fn draw_table_row_cells(
     canvas: &mut CpuCanvas,
     row: &LaidTableRow,
     col_widths: &[f32],
     origin_pt: (f32, f32),
+    math_ctx: (Option<&MathLayoutEngine>, f32),
 ) {
+    let (math, inline_math_size_pt) = math_ctx;
     let mut cx = origin_pt.0;
     for (cell, &col_w) in row.cells.iter().zip(col_widths.iter()) {
         let pad_x = TABLE_CELL_PAD_X_PT.min((col_w * 0.25).max(2.0));
@@ -555,22 +659,82 @@ fn draw_table_row_cells(
             cell,
             (cx + pad_x, origin_pt.1 + TABLE_CELL_PAD_Y_PT),
             INK_COL,
-            Some((cx + 1.0, cx + col_w - 1.0)),
+            ParagraphDrawOpts {
+                clip_x_pt: Some((cx + 1.0, cx + col_w - 1.0)),
+                math,
+                inline_math_size_pt,
+            },
         );
         cx += col_w;
     }
 }
 
-fn split_math_lines(tex: &str) -> Vec<&str> {
-    let mut lines = Vec::new();
-    for raw_line in tex.split("\\\\") {
-        for sub in raw_line.lines() {
-            let trimmed = sub.trim();
-            if !trimmed.is_empty() {
-                lines.push(trimmed);
-            }
-        }
+fn match_env_command(rest: &str, cmd: &str) -> Option<usize> {
+    if !rest.starts_with(cmd) {
+        return None;
     }
+    let bytes = rest.as_bytes();
+    let mut j = cmd.len();
+    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    if bytes.get(j) != Some(&b'{') {
+        return None;
+    }
+    j += 1;
+    while j < bytes.len() && bytes[j] != b'}' {
+        j += 1;
+    }
+    Some(if j < bytes.len() { j + 1 } else { j })
+}
+
+fn push_non_empty_math_line<'a>(tex: &'a str, start: usize, end: usize, lines: &mut Vec<&'a str>) {
+    let trimmed = tex[start..end].trim();
+    if !trimmed.is_empty() {
+        lines.push(trimmed);
+    }
+}
+
+fn split_math_lines(tex: &str) -> Vec<&str> {
+    let bytes = tex.as_bytes();
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut env_depth = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'\\') {
+            if env_depth == 0 {
+                push_non_empty_math_line(tex, start, i, &mut lines);
+                start = i + 2;
+            }
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'\\' {
+            if let Some(len) = match_env_command(&tex[i..], r"\begin") {
+                env_depth += 1;
+                i += len;
+                continue;
+            }
+            if let Some(len) = match_env_command(&tex[i..], r"\end") {
+                env_depth = env_depth.saturating_sub(1);
+                i += len;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'\n' && env_depth == 0 {
+            push_non_empty_math_line(tex, start, i, &mut lines);
+            i += 1;
+            start = i;
+            continue;
+        }
+        i += 1;
+    }
+
+    push_non_empty_math_line(tex, start, tex.len(), &mut lines);
     lines
 }
 
@@ -616,13 +780,14 @@ pub fn rasterize_math_png(
 
     let canvas_w_pt = (content_w + MATH_PAD_X_PT * 2.0).max(120.0);
     let canvas_h_pt = (content_h + MATH_PAD_Y_PT * 2.0).max(40.0);
+    let effective_scale = fit_canvas_scale(canvas_w_pt, canvas_h_pt, opts.scale, "Math equation")?;
 
-    let mut canvas = CpuCanvas::new(canvas_w_pt, canvas_h_pt, opts.scale);
+    let mut canvas = CpuCanvas::new(canvas_w_pt, canvas_h_pt, effective_scale);
     let mut y = MATH_PAD_Y_PT;
     for ml in &layouts {
         let ox = ((canvas_w_pt - ml.width) * 0.5).max(MATH_PAD_X_PT);
         let baseline_y = y + ml.ascent;
-        canvas.draw_math_layout(ml, (ox, baseline_y), INK_COL);
+        canvas.draw_math_layout(ml, (ox, baseline_y), INK_COL, None);
         y += ml.total_height() + MATH_LINE_GAP_PT;
     }
 
@@ -649,7 +814,17 @@ fn rasterize_math_fallback_text(
     let content_h = measure_paragraph_height(&laid, opts.font_size_pt * 1.4);
     let canvas_w_pt = (content_w + MATH_PAD_X_PT * 2.0).max(120.0);
     let canvas_h_pt = (content_h + MATH_PAD_Y_PT * 2.0).max(40.0);
-    let mut canvas = CpuCanvas::new(canvas_w_pt, canvas_h_pt, opts.scale);
-    canvas.draw_paragraph(&laid, (MATH_PAD_X_PT, MATH_PAD_Y_PT), INK_COL, None);
+    let effective_scale = fit_canvas_scale(canvas_w_pt, canvas_h_pt, opts.scale, "Math equation")?;
+    let mut canvas = CpuCanvas::new(canvas_w_pt, canvas_h_pt, effective_scale);
+    canvas.draw_paragraph(
+        &laid,
+        (MATH_PAD_X_PT, MATH_PAD_Y_PT),
+        INK_COL,
+        ParagraphDrawOpts {
+            clip_x_pt: None,
+            math: None,
+            inline_math_size_pt: cfg.font_size_px,
+        },
+    );
     canvas.encode_png()
 }
