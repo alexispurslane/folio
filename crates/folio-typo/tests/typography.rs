@@ -531,15 +531,14 @@ fn bundled_fonts_load_via_mmap_without_copying_large_ttc_into_heap() {
     let lib = FontLibrary::load_default();
     assert!(!lib.faces.is_empty(), "expected bundled fonts to load");
     #[cfg(target_os = "linux")]
-    if lib
-        .faces
-        .iter()
-        .any(|f| fs::canonicalize(&f.path).is_ok_and(|p| p.starts_with("/nix/store")))
-    {
+    if lib.faces.iter().any(|f| {
+        fs::canonicalize(&f.path)
+            .is_ok_and(|p| folio_typo::fonts::is_readonly_nix_store_path(&p))
+    }) {
         let mmap_count = lib.faces.iter().filter(|f| f.data.is_mmap()).count();
         assert!(
             mmap_count >= 4,
-            "immutable /nix/store bundled fonts must load via memory mapping rather than copying 95 MB into heap Vec<u8> (got {mmap_count} mmapped faces out of {})",
+            "immutable read-only /nix/store bundled fonts must load via memory mapping rather than copying 95 MB into heap Vec<u8> (got {mmap_count} mmapped faces out of {})",
             lib.faces.len()
         );
     }

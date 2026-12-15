@@ -205,6 +205,7 @@ pub struct FontLibrary {
     pub math_font_data: Option<Arc<Vec<u8>>>,
     /// Canonical paths of every font file found in the bundled font directory (including skipped
     /// duplicate files), shared between startup cache lookup and background discovery.
+    #[cfg(target_os = "linux")]
     bundled_excluded_paths: Arc<HashSet<PathBuf>>,
     /// Monotonic counter bumped whenever background system-font registration finishes mutating the
     /// shared `fontique::Collection`, so every `ParagraphLayoutEngine` invalidates stale caches.
@@ -328,12 +329,16 @@ impl FontLibrary {
         }
         font_files.sort();
 
-        let mut excluded_canonical = HashSet::new();
-        for path in &font_files {
-            if let Ok(canon) = fs::canonicalize(path) {
-                excluded_canonical.insert(canon);
+        #[cfg(target_os = "linux")]
+        let excluded_canonical = {
+            let mut set = HashSet::new();
+            for path in &font_files {
+                if let Ok(canon) = fs::canonicalize(path) {
+                    set.insert(canon);
+                }
             }
-        }
+            set
+        };
 
         // Keep `Collection` unshared during bulk bundled registration to avoid per-face mutex
         // locks and `sync_shared()` deep clones. Callers needing cross-thread sharing call
@@ -417,6 +422,7 @@ impl FontLibrary {
             ui_family,
             code_family,
             math_font_data,
+            #[cfg(target_os = "linux")]
             bundled_excluded_paths: Arc::new(excluded_canonical),
             font_epoch: Arc::new(AtomicU64::new(0)),
         }
@@ -675,6 +681,18 @@ fn resolve_default_font_dir() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Returns `true` when `path` currently resolves inside a read-only `/nix/store` mount in
+/// `/proc/self/mountinfo` (false inside Linux Nix build sandboxes where store inputs are
+/// bind-mounted read-write).
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn is_readonly_nix_store_path(path: &Path) -> bool {
+    let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    is_mountinfo_path_readonly_nix_store(path, &mountinfo)
 }
 
 #[cfg(target_os = "linux")]
