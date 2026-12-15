@@ -4,7 +4,8 @@
 //! Markdown scanner so live-preview projection and `EntityIndexWorker` always agree on
 //! exact UTF-8 byte spans.
 
-use super::inlines::find_closing_ticks;
+use super::InlineKind;
+use super::inlines::parse_inlines;
 use std::borrow::Cow;
 use std::ops::Range;
 
@@ -120,48 +121,21 @@ pub fn try_parse_entity_tag_at(raw: &str, start: usize) -> Option<EntityTagRange
     })
 }
 
-/// Extracts all valid `[[Target]]` and `[[Target|Display]]` entity tags in `raw` outside
-/// backtick code spans and backslash-escaped `\[[` sequences.
+/// Extracts all valid `[[Target]]` and `[[Target|Display]]` entity tags in `raw` using the
+/// shared [`parse_inlines`] scanner so live-preview projection, indexing, rename, and export
+/// always observe the exact same tag set across escapes, code spans, math, links, images, and
+/// citations.
 pub fn parse_entity_tags(raw: &str) -> Vec<EntityTagRange> {
     if !raw.contains("[[") {
         return Vec::new();
     }
-    let bytes = raw.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut out = Vec::new();
-
-    while i < len {
-        match bytes[i] {
-            b'\\' => {
-                i += 1;
-                if i < len {
-                    i += raw[i..].chars().next().map_or(1, char::len_utf8);
-                }
-            }
-            b'`' => {
-                let tick_count = bytes[i..].iter().take_while(|&&b| b == b'`').count();
-                if let Some(close_rel) = find_closing_ticks(bytes, i + tick_count, tick_count) {
-                    i = i + tick_count + close_rel + tick_count;
-                } else {
-                    i += tick_count;
-                }
-            }
-            b'[' if bytes.get(i + 1) == Some(&b'[') => {
-                if let Some(tag) = try_parse_entity_tag_at(raw, i) {
-                    i = tag.raw_range.end;
-                    out.push(tag);
-                } else {
-                    i += 1;
-                }
-            }
-            _ => {
-                i += raw[i..].chars().next().map_or(1, char::len_utf8);
-            }
-        }
-    }
-
-    out
+    parse_inlines(raw, 0)
+        .into_iter()
+        .filter_map(|span| match span.kind {
+            InlineKind::EntityTag { .. } => try_parse_entity_tag_at(raw, span.raw_range.start),
+            _ => None,
+        })
+        .collect()
 }
 
 fn trimmed_byte_range(raw: &str, start: usize, end: usize) -> Option<Range<usize>> {

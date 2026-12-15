@@ -517,63 +517,104 @@ fn import_paragraph(p: &XmlElement, dual: bool) -> AnnotatedBlock {
     block
 }
 
+const STYLE_BOLD: u8 = 1;
+const STYLE_ITALIC: u8 = 2;
+const STYLE_UNDERLINE: u8 = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct StyleMask(u8);
+
+impl StyleMask {
+    fn from_fdx_attr(style: &str) -> Self {
+        let mut bits = 0u8;
+        for tok in style.split(['+', ',', ' ']) {
+            if tok.eq_ignore_ascii_case("bold") {
+                bits |= STYLE_BOLD;
+            } else if tok.eq_ignore_ascii_case("italic") {
+                bits |= STYLE_ITALIC;
+            } else if tok.eq_ignore_ascii_case("underline") {
+                bits |= STYLE_UNDERLINE;
+            }
+        }
+        Self(bits)
+    }
+
+    fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    fn contains(self, flag: u8) -> bool {
+        (self.0 & flag) != 0
+    }
+
+    fn with(self, flags: u8) -> Self {
+        Self(self.0 | flags)
+    }
+
+    fn style_attr(self) -> Option<&'static str> {
+        match self.0 {
+            0 => None,
+            1 => Some("Bold"),
+            2 => Some("Italic"),
+            4 => Some("Underline"),
+            3 => Some("Bold+Italic"),
+            5 => Some("Bold+Underline"),
+            6 => Some("Italic+Underline"),
+            7 => Some("Bold+Italic+Underline"),
+            _ => None,
+        }
+    }
+}
+
 fn append_styled_markdown(raw: &str, style: &str, out: &mut String) {
     if raw.is_empty() {
         return;
     }
-    let mut bold = false;
-    let mut italic = false;
-    let mut underline = false;
-    for tok in style.split(['+', ',', ' ']) {
-        if tok.eq_ignore_ascii_case("bold") {
-            bold = true;
-        } else if tok.eq_ignore_ascii_case("italic") {
-            italic = true;
-        } else if tok.eq_ignore_ascii_case("underline") {
-            underline = true;
-        }
+    let mask = StyleMask::from_fdx_attr(style);
+    if mask.is_empty() {
+        out.push_str(raw);
+        return;
     }
-    if underline {
+    let after_lead = raw.trim_start();
+    let core = after_lead.trim_end();
+    if core.is_empty() {
+        out.push_str(raw);
+        return;
+    }
+    let lead_len = raw.len() - after_lead.len();
+    let trail_start = lead_len + core.len();
+    out.push_str(&raw[..lead_len]);
+    if mask.contains(STYLE_UNDERLINE) {
         out.push_str("<u>");
     }
-    if bold {
+    if mask.contains(STYLE_BOLD) {
         out.push_str("**");
     }
-    if italic {
+    if mask.contains(STYLE_ITALIC) {
         out.push('*');
     }
-    out.push_str(raw);
-    if italic {
+    out.push_str(core);
+    if mask.contains(STYLE_ITALIC) {
         out.push('*');
     }
-    if bold {
+    if mask.contains(STYLE_BOLD) {
         out.push_str("**");
     }
-    if underline {
+    if mask.contains(STYLE_UNDERLINE) {
         out.push_str("</u>");
     }
+    out.push_str(&raw[trail_start..]);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StyledTextRun {
     text: String,
-    bold: bool,
-    italic: bool,
-    underline: bool,
+    style: StyleMask,
 }
 
 impl StyledTextRun {
     fn style_attr(&self) -> Option<&'static str> {
-        match (self.bold, self.italic, self.underline) {
-            (false, false, false) => None,
-            (true, false, false) => Some("Bold"),
-            (false, true, false) => Some("Italic"),
-            (false, false, true) => Some("Underline"),
-            (true, true, false) => Some("Bold+Italic"),
-            (true, false, true) => Some("Bold+Underline"),
-            (false, true, true) => Some("Italic+Underline"),
-            (true, true, true) => Some("Bold+Italic+Underline"),
-        }
+        self.style.style_attr()
     }
 }
 
@@ -590,17 +631,27 @@ struct FdxStyleCursors {
 
 fn parse_inline_style_runs(input: &str) -> Vec<StyledTextRun> {
     let mut runs: Vec<StyledTextRun> = Vec::new();
+    parse_styled_segment(input, StyleMask::default(), &mut runs);
+    runs
+}
+
+fn parse_styled_segment(input: &str, active: StyleMask, runs: &mut Vec<StyledTextRun>) {
     let mut plain_start = 0usize;
     let mut i = 0usize;
     let bytes = input.as_bytes();
     let mut cursors = FdxStyleCursors::default();
 
     while i < bytes.len() {
-        if let Some((next_i, run)) = try_match_inline_style(input, i, &mut cursors) {
+        if let Some((next_i, inner, added)) = try_match_inline_style(input, i, &mut cursors) {
             if plain_start < i {
-                push_plain_run(&mut runs, &input[plain_start..i]);
+                push_styled_run(runs, &input[plain_start..i], active);
             }
-            runs.push(run);
+            let next_style = active.with(added);
+            if next_style != active {
+                parse_styled_segment(&input[inner], next_style, runs);
+            } else {
+                push_styled_run(runs, &input[inner], next_style);
+            }
             i = next_i;
             plain_start = i;
             continue;
@@ -609,20 +660,23 @@ fn parse_inline_style_runs(input: &str) -> Vec<StyledTextRun> {
     }
 
     if plain_start < input.len() {
-        push_plain_run(&mut runs, &input[plain_start..]);
+        push_styled_run(runs, &input[plain_start..], active);
     }
-    runs
 }
 
-fn push_plain_run(runs: &mut Vec<StyledTextRun>, text: &str) {
+fn push_styled_run(runs: &mut Vec<StyledTextRun>, text: &str, style: StyleMask) {
     if text.is_empty() {
+        return;
+    }
+    if let Some(last) = runs.last_mut()
+        && last.style == style
+    {
+        last.text.push_str(text);
         return;
     }
     runs.push(StyledTextRun {
         text: text.to_owned(),
-        bold: false,
-        italic: false,
-        underline: false,
+        style,
     });
 }
 
@@ -630,121 +684,151 @@ fn try_match_inline_style(
     input: &str,
     i: usize,
     cursors: &mut FdxStyleCursors,
-) -> Option<(usize, StyledTextRun)> {
-    use crate::markdown::inlines::find_ascii_ci_from;
-
+) -> Option<(usize, std::ops::Range<usize>, u8)> {
     let rest = &input[i..];
-    if rest.starts_with("***") {
-        let start = i + 3;
-        if let Some(end) = cursors
-            .star3
-            .next_from(start, |s| input[s..].find("***").map(|r| s + r))
-            && end > start
-        {
-            return Some((
-                end + 3,
-                StyledTextRun {
-                    text: input[start..end].to_owned(),
-                    bold: true,
-                    italic: true,
-                    underline: false,
-                },
-            ));
-        }
+    if rest.starts_with('*') {
+        return try_match_star_style(input, i, rest, cursors);
     }
-    if rest.starts_with("**") {
-        let start = i + 2;
-        if let Some(end) = cursors
-            .star2
-            .next_from(start, |s| input[s..].find("**").map(|r| s + r))
-            && end > start
-        {
-            return Some((
-                end + 2,
-                StyledTextRun {
-                    text: input[start..end].to_owned(),
-                    bold: true,
-                    italic: false,
-                    underline: false,
-                },
-            ));
-        }
-    }
-    if let Some(after) = rest.strip_prefix('*')
-        && !after.starts_with('*')
-    {
-        let start = i + 1;
-        if let Some(end) = cursors
-            .star1
-            .next_from(start, |s| input[s..].find('*').map(|r| s + r))
-            && end > start
-        {
-            return Some((
-                end + 1,
-                StyledTextRun {
-                    text: input[start..end].to_owned(),
-                    bold: false,
-                    italic: true,
-                    underline: false,
-                },
-            ));
-        }
-    }
-    if let Some(after) = rest.strip_prefix('_')
-        && !input[..i].ends_with('_')
-        && !after.starts_with('_')
-    {
-        let start = i + 1;
-        if let Some(end) = cursors
-            .under
-            .next_from(start, |s| input[s..].find('_').map(|r| s + r))
-            && end > start
-            && !input[end + 1..].starts_with('_')
-        {
-            let has_lt = cursors
-                .lt
-                .next_from(start, |s| input[s..].find('<').map(|r| s + r))
-                .is_some_and(|p| p < end);
-            if !has_lt {
-                return Some((
-                    end + 1,
-                    StyledTextRun {
-                        text: input[start..end].to_owned(),
-                        bold: false,
-                        italic: false,
-                        underline: true,
-                    },
-                ));
-            }
-        }
+    if rest.starts_with('_') {
+        return try_match_underscore_style(input, i, rest, cursors);
     }
     if rest
         .as_bytes()
         .get(..3)
         .is_some_and(|b| b.eq_ignore_ascii_case(b"<u>"))
     {
+        return try_match_u_tag_style(input, i, cursors);
+    }
+    None
+}
+
+fn find_closing_star(input: &str, from: usize, marker: &str) -> Option<usize> {
+    let mut pos = from;
+    while let Some(rel) = input[pos..].find(marker) {
+        let idx = pos + rel;
+        let prev_ok = input[..idx]
+            .chars()
+            .next_back()
+            .is_some_and(|c| !c.is_whitespace());
+        if prev_ok {
+            return Some(idx);
+        }
+        pos = idx + marker.len();
+    }
+    None
+}
+
+fn try_match_star_style(
+    input: &str,
+    i: usize,
+    rest: &str,
+    cursors: &mut FdxStyleCursors,
+) -> Option<(usize, std::ops::Range<usize>, u8)> {
+    if let Some(after) = rest.strip_prefix("***")
+        && !after.starts_with(char::is_whitespace)
+    {
         let start = i + 3;
         if let Some(end) = cursors
-            .close_u
-            .next_from(start, |s| find_ascii_ci_from(input, s, b"</u>"))
+            .star3
+            .next_from(start, |s| find_closing_star(input, s, "***"))
             && end > start
         {
-            let nested_open = cursors
-                .open_u
-                .next_from(start, |s| find_ascii_ci_from(input, s, b"<u>"))
-                .is_some_and(|p| p < end);
-            if !nested_open {
-                return Some((
-                    end + 4,
-                    StyledTextRun {
-                        text: input[start..end].to_owned(),
-                        bold: false,
-                        italic: false,
-                        underline: true,
-                    },
-                ));
-            }
+            return Some((end + 3, start..end, STYLE_BOLD | STYLE_ITALIC));
+        }
+    }
+    if let Some(after) = rest.strip_prefix("**")
+        && !after.starts_with(char::is_whitespace)
+    {
+        let start = i + 2;
+        if let Some(end) = cursors
+            .star2
+            .next_from(start, |s| find_closing_star(input, s, "**"))
+            && end > start
+        {
+            return Some((end + 2, start..end, STYLE_BOLD));
+        }
+    }
+    if let Some(after) = rest.strip_prefix('*')
+        && !after.starts_with('*')
+        && !after.starts_with(char::is_whitespace)
+    {
+        let start = i + 1;
+        if let Some(end) = cursors
+            .star1
+            .next_from(start, |s| find_closing_star(input, s, "*"))
+            && end > start
+        {
+            return Some((end + 1, start..end, STYLE_ITALIC));
         }
     }
     None
+}
+
+fn find_closing_underscore(input: &str, from: usize) -> Option<usize> {
+    let mut pos = from;
+    while let Some(rel) = input[pos..].find('_') {
+        let idx = pos + rel;
+        let prev_ok = input[..idx]
+            .chars()
+            .next_back()
+            .is_some_and(|c| !c.is_whitespace() && c != '_');
+        let next_ok = input[idx + 1..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+        if prev_ok && next_ok {
+            return Some(idx);
+        }
+        pos = idx + 1;
+    }
+    None
+}
+
+fn try_match_underscore_style(
+    input: &str,
+    i: usize,
+    rest: &str,
+    cursors: &mut FdxStyleCursors,
+) -> Option<(usize, std::ops::Range<usize>, u8)> {
+    let after = rest.strip_prefix('_')?;
+    let prev_ok = input[..i]
+        .chars()
+        .next_back()
+        .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+    if !prev_ok || after.starts_with('_') || after.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let start = i + 1;
+    let end = cursors
+        .under
+        .next_from(start, |s| find_closing_underscore(input, s))?;
+    if end <= start {
+        return None;
+    }
+    let has_lt = cursors
+        .lt
+        .next_from(start, |s| input[s..].find('<').map(|r| s + r))
+        .is_some_and(|p| p < end);
+    (!has_lt).then_some((end + 1, start..end, STYLE_UNDERLINE))
+}
+
+fn try_match_u_tag_style(
+    input: &str,
+    i: usize,
+    cursors: &mut FdxStyleCursors,
+) -> Option<(usize, std::ops::Range<usize>, u8)> {
+    use crate::markdown::inlines::find_ascii_ci_from;
+
+    let start = i + 3;
+    let end = cursors
+        .close_u
+        .next_from(start, |s| find_ascii_ci_from(input, s, b"</u>"))?;
+    if end <= start {
+        return None;
+    }
+    let nested_open = cursors
+        .open_u
+        .next_from(start, |s| find_ascii_ci_from(input, s, b"<u>"))
+        .is_some_and(|p| p < end);
+    (!nested_open).then_some((end + 4, start..end, STYLE_UNDERLINE))
 }

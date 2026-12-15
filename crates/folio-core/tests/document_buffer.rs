@@ -1081,3 +1081,62 @@ fn regression_commit_transient_edit_records_version_delta_and_preserves_undo_int
     idoc.check_invariants();
     assert!(matches!(idoc.block(0).data, BlockData::Video { ref path, .. } if path == "a.mp4"));
 }
+
+#[test]
+fn regression_cross_block_replace_starting_at_document_metadata_preserves_replacement() {
+    use folio_core::DocumentMetadata;
+
+    let meta = DocumentMetadata {
+        title: "Keep Me".into(),
+        author: "Ada".into(),
+        ..DocumentMetadata::default()
+    };
+
+    // 1. Single-line replacement across DocumentMetadata + prose preserves block 0 and writes "World".
+    let mut doc = DocumentBuffer::from_blocks(vec![
+        BlockData::document_metadata(meta.clone()),
+        BlockData::text("Hello"),
+    ]);
+    let meta_id = doc.block(0).id;
+    let out = doc.replace_range(DocPos::ZERO..DocPos::new(1, 5), "World", DocPos::ZERO);
+    doc.check_invariants();
+    assert_eq!(doc.block_count(), 2);
+    assert_eq!(doc.block(0).id, meta_id);
+    assert_eq!(doc.document_metadata(), Some(&meta));
+    assert_eq!(doc.block(1).data, BlockData::text("World"));
+    assert_eq!(out.new_cursor, DocPos::new(1, 5));
+
+    assert!(doc.undo().is_some());
+    doc.check_invariants();
+    assert_eq!(doc.block(0).id, meta_id);
+    assert_eq!(doc.block(1).data, BlockData::text("Hello"));
+
+    // 2. Multi-line paste across DocumentMetadata + multiple prose blocks keeps block 0 and both lines.
+    let mut doc2 = DocumentBuffer::from_blocks(vec![
+        BlockData::document_metadata(meta.clone()),
+        BlockData::text("First"),
+        BlockData::text("Second"),
+    ]);
+    let out2 = doc2.replace_range(
+        DocPos::ZERO..DocPos::new(2, 6),
+        "Line 1\nLine 2",
+        DocPos::ZERO,
+    );
+    doc2.check_invariants();
+    assert_eq!(doc2.block_count(), 3);
+    assert_eq!(doc2.document_metadata(), Some(&meta));
+    assert_eq!(doc2.block(1).data, BlockData::text("Line 1"));
+    assert_eq!(doc2.block(2).data, BlockData::text("Line 2"));
+    assert_eq!(out2.new_cursor, DocPos::new(2, 6));
+
+    // 3. Partial tail preservation when selection ends mid-block.
+    let mut doc3 = DocumentBuffer::from_blocks(vec![
+        BlockData::document_metadata(meta.clone()),
+        BlockData::text("Hello"),
+    ]);
+    let out3 = doc3.replace_range(DocPos::ZERO..DocPos::new(1, 2), "X", DocPos::ZERO);
+    doc3.check_invariants();
+    assert_eq!(doc3.document_metadata(), Some(&meta));
+    assert_eq!(doc3.block(1).data, BlockData::text("Xllo"));
+    assert_eq!(out3.new_cursor, DocPos::new(1, 1));
+}

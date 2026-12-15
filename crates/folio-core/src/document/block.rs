@@ -380,7 +380,7 @@ impl BlockType {
             },
             Self::Video => BlockData::Video {
                 caption: "Video".to_owned(),
-                path: String::new(),
+                path: "video.mp4".to_owned(),
                 raw_edit: None,
             },
             Self::Table => BlockData::Table {
@@ -1237,13 +1237,17 @@ pub(super) fn make_block_with_text(
                     raw_edit: None,
                 }
             } else {
+                let fallback_path = match existing {
+                    BlockData::Video { path, .. } if !path.trim().is_empty() => path.clone(),
+                    _ => "video.mp4".to_owned(),
+                };
                 BlockData::Video {
                     caption: if s.is_empty() {
                         "Video".to_owned()
                     } else {
                         s
                     },
-                    path: String::new(),
+                    path: fallback_path,
                     raw_edit: None,
                 }
             }

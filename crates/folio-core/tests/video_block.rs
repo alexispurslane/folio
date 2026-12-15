@@ -98,3 +98,33 @@ fn video_blocks_round_trip_through_markdown() {
         BlockData::Video { .. }
     ));
 }
+
+#[test]
+fn regression_video_default_data_and_convert_satisfy_invariants_and_round_trip() {
+    use folio_core::DocPos;
+
+    // Every BlockType's default_data() must satisfy check_invariants() directly.
+    for bt in BlockType::insertable_all() {
+        bt.default_data().check_invariants();
+    }
+
+    // Inserting BlockType::Video.default_data() must remain BlockData::Video (not turn into Text)
+    // and round-trip cleanly through Markdown.
+    let mut doc = DocumentBuffer::from_blocks(vec![BlockData::text("Intro")]);
+    let _ = doc.insert_block(1, BlockType::Video.default_data(), DocPos::ZERO);
+    doc.check_invariants();
+    assert_eq!(doc.block(1).data.block_type(), BlockType::Video);
+    let reparsed = DocumentBuffer::from_markdown(&doc.to_markdown());
+    reparsed.check_invariants();
+    assert_eq!(reparsed.block(1).data, doc.block(1).data);
+
+    // Converting a Text block into Video preserves its text as caption with a valid non-empty path.
+    let mut conv = DocumentBuffer::from_blocks(vec![BlockData::text("Trailer")]);
+    let _ = conv.convert_block_type(0, BlockType::Video, DocPos::ZERO);
+    conv.check_invariants();
+    assert_eq!(conv.block(0).data.block_type(), BlockType::Video);
+    assert!(matches!(
+        &conv.block(0).data,
+        BlockData::Video { caption, path, .. } if caption == "Trailer" && !path.trim().is_empty()
+    ));
+}

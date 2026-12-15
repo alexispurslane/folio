@@ -29,8 +29,11 @@ use crate::markdown::parse_entity_tags;
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use matcher::{EntityDictSpec, EntityDictionary};
-use script::{classify_scene_intro, eval_script_block, predict_next_character_from_facts};
-use std::collections::{HashMap, HashSet};
+use script::{
+    canonical_character_name as script_canonical_character_name, classify_scene_intro,
+    eval_script_block, normalize_uppercase_words, predict_next_character_from_facts,
+};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -180,7 +183,11 @@ impl EntityIndexSnapshot {
             blocks.insert(hit.block_idx);
         }
         if let Some(ch) = &entity.script_character {
-            collect_script_speaker_blocks(&self.script_facts, &ch.canonical_name, &mut blocks);
+            collect_script_speaker_blocks(
+                &self.script_facts,
+                &ch.character_block_indices,
+                &mut blocks,
+            );
         }
         blocks
     }
@@ -194,15 +201,15 @@ impl EntityIndexSnapshot {
 
 fn collect_script_speaker_blocks(
     script_facts: &[(usize, ScriptBlockFact)],
-    target_upper: &str,
+    character_block_indices: &[usize],
     blocks: &mut HashSet<usize>,
 ) {
     let mut active = false;
     for (b_idx, fact) in script_facts {
         match fact {
             ScriptBlockFact::SceneHeading { .. } => active = false,
-            ScriptBlockFact::Character { canonical_name, .. } => {
-                active = canonical_name == target_upper;
+            ScriptBlockFact::Character { .. } => {
+                active = character_block_indices.binary_search(b_idx).is_ok();
                 if active {
                     blocks.insert(*b_idx);
                 }
@@ -438,7 +445,83 @@ impl PassAFold {
 struct CharacterAcc {
     stats: CharacterStats,
     last_scene_id: usize,
-    entity_idx: Option<usize>,
+}
+
+fn non_empty_or(preferred: String, fallback: &str) -> String {
+    if preferred.is_empty() {
+        fallback.to_owned()
+    } else {
+        preferred
+    }
+}
+
+fn record_location_heading<K: Ord>(
+    map: &mut BTreeMap<K, LocationStats>,
+    key: K,
+    display_name: impl FnOnce() -> String,
+    flags: (bool, bool),
+    block_idx: usize,
+) {
+    let (is_int, is_ext) = flags;
+    let entry = map.entry(key).or_insert_with(|| LocationStats {
+        name: display_name(),
+        int_count: 0,
+        ext_count: 0,
+        scene_indices: Vec::new(),
+    });
+    if is_int {
+        entry.int_count += 1;
+    }
+    if is_ext {
+        entry.ext_count += 1;
+    }
+    entry.scene_indices.push(block_idx);
+}
+
+fn record_character_cue<K: Ord>(
+    map: &mut BTreeMap<K, CharacterAcc>,
+    key: K,
+    display_name: impl FnOnce() -> String,
+    block_idx: usize,
+    current_scene_id: usize,
+) {
+    map.entry(key)
+        .and_modify(|acc| {
+            acc.stats.last_block_idx = block_idx;
+            acc.stats.character_block_indices.push(block_idx);
+            if acc.last_scene_id != current_scene_id {
+                acc.stats.scene_count += 1;
+                acc.last_scene_id = current_scene_id;
+            }
+        })
+        .or_insert_with(|| CharacterAcc {
+            stats: CharacterStats {
+                canonical_name: display_name(),
+                line_count: 0,
+                word_count: 0,
+                scene_count: 1,
+                first_block_idx: block_idx,
+                last_block_idx: block_idx,
+                character_block_indices: vec![block_idx],
+            },
+            last_scene_id: current_scene_id,
+        });
+}
+
+fn record_dialogue_line<K>(
+    map: &mut BTreeMap<K::Owned, CharacterAcc>,
+    key: &K,
+    word_count: usize,
+    block_idx: usize,
+) where
+    K: Ord + ToOwned + ?Sized,
+    K::Owned: Ord + std::borrow::Borrow<K>,
+{
+    if let Some(acc) = map.get_mut(key) {
+        acc.stats.line_count += 1;
+        acc.stats.word_count += word_count;
+        acc.stats.last_block_idx = block_idx;
+    }
 }
 
 fn fold_script_facts(
@@ -450,10 +533,12 @@ fn fold_script_facts(
     Vec<(usize, ScriptBlockFact)>,
 ) {
     let mut script_facts: Vec<(usize, ScriptBlockFact)> = Vec::new();
-    let mut char_map: HashMap<String, CharacterAcc> = HashMap::new();
-    let mut loc_map: HashMap<String, (LocationStats, Option<usize>)> = HashMap::new();
+    let mut char_map: BTreeMap<String, CharacterAcc> = BTreeMap::new();
+    let mut loc_map: BTreeMap<String, LocationStats> = BTreeMap::new();
+    let mut entity_char_map: BTreeMap<usize, CharacterAcc> = BTreeMap::new();
+    let mut entity_loc_map: BTreeMap<usize, LocationStats> = BTreeMap::new();
     let mut current_scene_id = 0usize;
-    let mut current_speaker: Option<String> = None;
+    let mut current_speaker: Option<(String, Option<usize>)> = None;
 
     for (block_idx, fact) in facts {
         let Some(sf) = &fact.script else {
@@ -468,44 +553,47 @@ fn fold_script_facts(
             } => {
                 current_scene_id += 1;
                 current_speaker = None;
-                if !normalized_location.is_empty() {
-                    let e_idx = reg
-                        .resolve_or_insert_implicit(normalized_location, EntityCategory::Location);
-                    if let Some(idx) = e_idx {
-                        reg.entities[idx]
-                            .declared_occurrences
-                            .push(EntityOccurrence {
-                                block_idx: *block_idx,
-                                kind: EntityOccurrenceKind::ScriptSceneHeading,
-                            });
-                    }
-                    let (is_int, is_ext) = classify_scene_intro(intro);
-                    let (entry, _) = loc_map
-                        .entry(normalized_location.clone())
-                        .or_insert_with(|| {
-                            (
-                                LocationStats {
-                                    name: normalized_location.clone(),
-                                    int_count: 0,
-                                    ext_count: 0,
-                                    scene_indices: Vec::new(),
-                                },
-                                e_idx,
-                            )
+                if normalized_location.is_empty() {
+                    continue;
+                }
+                let e_idx =
+                    reg.resolve_or_insert_implicit(normalized_location, EntityCategory::Location);
+                let flags = classify_scene_intro(intro);
+                record_location_heading(
+                    &mut loc_map,
+                    normalized_location.clone(),
+                    || normalized_location.clone(),
+                    flags,
+                    *block_idx,
+                );
+                if let Some(idx) = e_idx {
+                    reg.entities[idx]
+                        .declared_occurrences
+                        .push(EntityOccurrence {
+                            block_idx: *block_idx,
+                            kind: EntityOccurrenceKind::ScriptSceneHeading,
                         });
-                    if is_int {
-                        entry.int_count += 1;
-                    }
-                    if is_ext {
-                        entry.ext_count += 1;
-                    }
-                    entry.scene_indices.push(*block_idx);
+                    let canon_loc = normalize_uppercase_words(&reg.entities[idx].canonical_name);
+                    record_location_heading(
+                        &mut entity_loc_map,
+                        idx,
+                        || non_empty_or(canon_loc, normalized_location),
+                        flags,
+                        *block_idx,
+                    );
                 }
             }
             ScriptBlockFact::Character { canonical_name, .. } => {
-                current_speaker = Some(canonical_name.clone());
                 let e_idx =
                     reg.resolve_or_insert_implicit(canonical_name, EntityCategory::Character);
+                current_speaker = Some((canonical_name.clone(), e_idx));
+                record_character_cue(
+                    &mut char_map,
+                    canonical_name.clone(),
+                    || canonical_name.clone(),
+                    *block_idx,
+                    current_scene_id,
+                );
                 if let Some(idx) = e_idx {
                     reg.entities[idx]
                         .declared_occurrences
@@ -513,62 +601,38 @@ fn fold_script_facts(
                             block_idx: *block_idx,
                             kind: EntityOccurrenceKind::ScriptCharacter,
                         });
+                    let (canon_ch, _) =
+                        script_canonical_character_name(&reg.entities[idx].canonical_name);
+                    record_character_cue(
+                        &mut entity_char_map,
+                        idx,
+                        || non_empty_or(canon_ch, canonical_name),
+                        *block_idx,
+                        current_scene_id,
+                    );
                 }
-                char_map
-                    .entry(canonical_name.clone())
-                    .and_modify(|acc| {
-                        acc.stats.last_block_idx = *block_idx;
-                        acc.stats.character_block_indices.push(*block_idx);
-                        if acc.last_scene_id != current_scene_id {
-                            acc.stats.scene_count += 1;
-                            acc.last_scene_id = current_scene_id;
-                        }
-                    })
-                    .or_insert_with(|| CharacterAcc {
-                        stats: CharacterStats {
-                            canonical_name: canonical_name.clone(),
-                            line_count: 0,
-                            word_count: 0,
-                            scene_count: 1,
-                            first_block_idx: *block_idx,
-                            last_block_idx: *block_idx,
-                            character_block_indices: vec![*block_idx],
-                        },
-                        last_scene_id: current_scene_id,
-                        entity_idx: e_idx,
-                    });
             }
             ScriptBlockFact::Dialogue { word_count } => {
-                if let Some(speaker) = current_speaker.as_deref()
-                    && let Some(acc) = char_map.get_mut(speaker)
-                {
-                    acc.stats.line_count += 1;
-                    acc.stats.word_count += *word_count;
-                    acc.stats.last_block_idx = *block_idx;
+                if let Some((speaker, e_idx)) = &current_speaker {
+                    record_dialogue_line(&mut char_map, speaker.as_str(), *word_count, *block_idx);
+                    if let Some(idx) = e_idx {
+                        record_dialogue_line(&mut entity_char_map, idx, *word_count, *block_idx);
+                    }
                 }
             }
             ScriptBlockFact::Other => {}
         }
     }
 
-    let mut characters: Vec<CharacterStats> = Vec::with_capacity(char_map.len());
-    for acc in char_map.into_values() {
-        if let Some(idx) = acc.entity_idx {
-            reg.entities[idx].script_character = Some(acc.stats.clone());
-        }
-        characters.push(acc.stats);
+    for (idx, acc) in entity_char_map {
+        reg.entities[idx].script_character = Some(acc.stats);
     }
-    characters.sort_by(|a, b| a.canonical_name.cmp(&b.canonical_name));
-
-    let mut locations: Vec<LocationStats> = Vec::with_capacity(loc_map.len());
-    for (loc, e_idx) in loc_map.into_values() {
-        if let Some(idx) = e_idx {
-            reg.entities[idx].script_location = Some(loc.clone());
-        }
-        locations.push(loc);
+    for (idx, loc) in entity_loc_map {
+        reg.entities[idx].script_location = Some(loc);
     }
-    locations.sort_by(|a, b| a.name.cmp(&b.name));
 
+    let characters: Vec<CharacterStats> = char_map.into_values().map(|a| a.stats).collect();
+    let locations: Vec<LocationStats> = loc_map.into_values().collect();
     (characters, locations, script_facts)
 }
 

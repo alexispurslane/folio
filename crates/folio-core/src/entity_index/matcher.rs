@@ -4,7 +4,7 @@
 use crate::document::{
     Block, BlockData, DocumentMetadata, DocumentSnapshot, EntityCategory, ScriptElementKind,
 };
-use crate::markdown::parse_entity_tags;
+use crate::markdown::{InlineKind, parse_entity_tags, parse_inlines};
 use super::script::{canonical_character_name, parse_scene_heading};
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use std::collections::HashMap;
@@ -201,7 +201,8 @@ impl EntityDictionary {
     }
 
     /// Evaluates one block for Pass B, skipping non-inline-markdown blocks, screenplay
-    /// `Character` / `SceneHeading` blocks, and `[[...]]` entity tag byte ranges.
+    /// `Character` / `SceneHeading` blocks, `[[...]]` entity tags, inline code, inline math,
+    /// images, citations, footnote refs, and link URLs.
     pub(crate) fn eval_block(&self, block: &Block) -> Vec<ProseHitRaw> {
         if self.is_empty() || !block.data.supports_inline_markdown() {
             return Vec::new();
@@ -219,16 +220,67 @@ impl EntityDictionary {
         if cow.is_empty() {
             return Vec::new();
         }
-        if block.data.contains_entity_tag_start() {
-            let skip: Vec<Range<usize>> = parse_entity_tags(&cow)
-                .into_iter()
-                .map(|t| t.raw_range)
-                .collect();
-            self.scan_text(&cow, &skip)
-        } else {
-            self.scan_text(&cow, &[])
+        let skip = collect_non_prose_skip_ranges(&cow);
+        self.scan_text(&cow, &skip)
+    }
+}
+
+fn collect_non_prose_skip_ranges(text: &str) -> Vec<Range<usize>> {
+    if !text
+        .as_bytes()
+        .iter()
+        .any(|&b| matches!(b, b'`' | b'$' | b'[' | b':'))
+    {
+        return Vec::new();
+    }
+    let mut skip = Vec::new();
+    let bytes = text.as_bytes();
+    for span in parse_inlines(text, 0) {
+        match span.kind {
+            InlineKind::Code
+            | InlineKind::InlineMath { .. }
+            | InlineKind::Image { .. }
+            | InlineKind::Citation { .. }
+            | InlineKind::FootnoteRef { .. }
+            | InlineKind::EntityTag { .. } => skip.push(span.raw_range),
+            InlineKind::Link { .. } => {
+                if bytes.get(span.raw_range.start) == Some(&b'[')
+                    && span.content_range.end < span.raw_range.end
+                {
+                    skip.push(span.content_range.end..span.raw_range.end);
+                } else {
+                    skip.push(span.raw_range);
+                }
+            }
+            InlineKind::Strong
+            | InlineKind::Emphasis
+            | InlineKind::StrongEmphasis
+            | InlineKind::Strikethrough
+            | InlineKind::Underline => {}
         }
     }
+    skip
+}
+
+fn title_case_words(term: &str) -> String {
+    let mut out = String::with_capacity(term.len());
+    let mut at_word_start = true;
+    for ch in term.chars() {
+        if !ch.is_alphabetic() {
+            out.push(ch);
+            at_word_start = true;
+        } else if at_word_start {
+            for up in ch.to_uppercase() {
+                out.push(up);
+            }
+            at_word_start = false;
+        } else {
+            for lo in ch.to_lowercase() {
+                out.push(lo);
+            }
+        }
+    }
+    out
 }
 
 fn pattern_variants(term: &str, case_sensitive: bool) -> Vec<String> {
@@ -236,13 +288,10 @@ fn pattern_variants(term: &str, case_sensitive: bool) -> Vec<String> {
         return vec![term.to_owned()];
     }
     let mut out = vec![term.to_owned()];
-    let lower = term.to_lowercase();
-    if !out.contains(&lower) {
-        out.push(lower);
-    }
-    let upper = term.to_uppercase();
-    if !out.contains(&upper) {
-        out.push(upper);
+    for candidate in [term.to_lowercase(), term.to_uppercase(), title_case_words(term)] {
+        if !out.contains(&candidate) {
+            out.push(candidate);
+        }
     }
     out
 }

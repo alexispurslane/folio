@@ -502,3 +502,89 @@ fn parse_entity_tags_handles_escapes_multitick_code_single_bracket_and_offsets()
     assert_eq!(adj_tags.len(), 1);
     assert_eq!(&adjacent_ticks[adj_tags[0].target_range.clone()], "Yes2");
 }
+
+#[test]
+fn regression_parse_entity_tags_and_strip_align_with_parse_inlines_across_math_links_and_cites() {
+    use folio_core::{InlineKind, markdown::strip_entity_tags_to_display, parse_inlines};
+
+    let raw = "Math $[[Alice]]$, link [bio](https://x.io/[[Alice]]), image ![pic](https://x.io/[[Alice]].png), cite [@key, p. [[Alice]]], angle <https://x.io/[[Alice]]>, bare https://x.io/[[Alice]], real [[Bob|Bobby]].";
+    let tags = parse_entity_tags(raw);
+    assert_eq!(tags.len(), 1, "only [[Bob|Bobby]] is a real entity tag: {tags:?}");
+    assert_eq!(&raw[tags[0].target_range.clone()], "Bob");
+    assert_eq!(&raw[tags[0].display_range.clone()], "Bobby");
+
+    let inline_tags: Vec<_> = parse_inlines(raw, 0)
+        .into_iter()
+        .filter(|s| matches!(s.kind, InlineKind::EntityTag { .. }))
+        .collect();
+    assert_eq!(inline_tags.len(), 1);
+    assert_eq!(inline_tags[0].raw_range, tags[0].raw_range);
+
+    let stripped = strip_entity_tags_to_display(raw);
+    assert_eq!(
+        stripped,
+        "Math $[[Alice]]$, link [bio](https://x.io/[[Alice]]), image ![pic](https://x.io/[[Alice]].png), cite [@key, p. [[Alice]]], angle <https://x.io/[[Alice]]>, bare https://x.io/[[Alice]], real Bobby."
+    );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 96,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn prop_parse_entity_tags_always_matches_parse_inlines(
+        tokens in prop::collection::vec(
+            prop_oneof![
+                Just("[[Alice]]"),
+                Just("[[Alice|Al]]"),
+                Just("$"),
+                Just("`"),
+                Just("``"),
+                Just("\\"),
+                Just("["),
+                Just("]("),
+                Just(")"),
+                Just("!["),
+                Just("[@k, "),
+                Just("]"),
+                Just("*"),
+                Just("**"),
+                Just("<https://x.io/"),
+                Just(">"),
+                Just("https://x.io/"),
+                Just(" "),
+                Just("word"),
+            ],
+            1..12,
+        )
+    ) {
+        use folio_core::{InlineKind, parse_inlines};
+
+        let raw: String = tokens.concat();
+        let tags = parse_entity_tags(&raw);
+        let inline_tags: Vec<(std::ops::Range<usize>, std::ops::Range<usize>, String)> =
+            parse_inlines(&raw, 0)
+                .into_iter()
+                .filter_map(|span| match span.kind {
+                    InlineKind::EntityTag { target_name } => {
+                        Some((span.raw_range, span.content_range, target_name))
+                    }
+                    _ => None,
+                })
+                .collect();
+        let parsed_tuples: Vec<(std::ops::Range<usize>, std::ops::Range<usize>, String)> = tags
+            .into_iter()
+            .map(|t| {
+                (
+                    t.raw_range,
+                    t.display_range,
+                    raw[t.target_range].to_owned(),
+                )
+            })
+            .collect();
+        prop_assert_eq!(parsed_tuples, inline_tags);
+    }
+}

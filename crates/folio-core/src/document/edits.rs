@@ -88,18 +88,22 @@ impl DocumentBuffer {
         self.undo_cursor = None;
         self.redo_indices.clear();
 
-        // Fast path: single-block O(log B + log N_block) edit on inner Rope with incremental word delta.
-        if start.block == end.block
-            && matches!(
-                self.block(start.block).data,
-                BlockData::DocumentMetadata(_)
-            )
-        {
-            return EditOutcome {
-                version: self.version,
-                dirty_blocks: 0..0,
-                new_cursor: start,
-            };
+        // Preserve singleton DocumentMetadata blocks: single-block edits are a no-op,
+        // and cross-block replacements starting at DocumentMetadata keep block 0 untouched
+        // by advancing the replacement start to the first editable block.
+        let mut start = start;
+        if matches!(
+            self.block(start.block).data,
+            BlockData::DocumentMetadata(_)
+        ) {
+            if start.block == end.block {
+                return EditOutcome {
+                    version: self.version,
+                    dirty_blocks: 0..0,
+                    new_cursor: start,
+                };
+            }
+            start = DocPos::new(start.block + 1, 0);
         }
         let allows_nl = self.block(start.block).data.allows_internal_newlines();
         let is_divider = matches!(self.block(start.block).data, BlockData::Divider);

@@ -1206,3 +1206,139 @@ fn entity_worker_buffer_switch_bulk_edit_noop_fingerprint_and_pending_fast_path(
     assert_eq!(cache.snapshot().doc_id, 12);
     assert!(cache.snapshot().is_empty());
 }
+
+#[test]
+fn regression_aliased_script_stats_merge_deterministically_and_non_ascii_title_case_matches() {
+    let meta = DocumentMetadata {
+        entities: vec![
+            EntityEntry {
+                canonical_name: "Alice".into(),
+                category: EntityCategory::Character,
+                aliases: vec!["Ali".into()],
+                case_sensitive: false,
+            },
+            EntityEntry {
+                canonical_name: "Harbor Diner".into(),
+                category: EntityCategory::Location,
+                aliases: vec!["The Diner".into()],
+                case_sensitive: false,
+            },
+        ],
+        ..DocumentMetadata::default()
+    };
+    let doc = DocumentBuffer::from_blocks(vec![
+        BlockData::document_metadata(meta),
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. HARBOR DINER - DAY"),
+        BlockData::script(ScriptElementKind::Character, "ALICE"),
+        BlockData::script(ScriptElementKind::Dialogue, "One two three."),
+        BlockData::script(ScriptElementKind::Character, "ALI"),
+        BlockData::script(ScriptElementKind::Dialogue, "Four five six seven."),
+        BlockData::script(ScriptElementKind::SceneHeading, "EXT. THE DINER - NIGHT"),
+        BlockData::script(ScriptElementKind::Character, "ALI"),
+        BlockData::script(ScriptElementKind::Dialogue, "Eight nine ten eleven twelve."),
+        BlockData::script(ScriptElementKind::Character, "ÉLÈNE"),
+        BlockData::script(ScriptElementKind::Dialogue, "Bonjour."),
+        BlockData::text("Élène arrived with élène and ÉLÈNE."),
+    ]);
+    let snap = doc.snapshot();
+
+    for run in 0..20 {
+        let idx = compute_entity_index_uncached(1, &snap);
+        let alice = idx.find_entity("Alice").expect("Alice entity");
+        let ch = alice
+            .script_character
+            .as_ref()
+            .expect("merged character stats");
+        assert_eq!(ch.line_count, 3, "run {run}: line_count must sum ALICE + ALI");
+        assert_eq!(ch.word_count, 12, "run {run}: word_count must sum ALICE + ALI");
+        assert_eq!(
+            ch.scene_count, 2,
+            "run {run}: ALICE and ALI in scene 1 count once, plus scene 2"
+        );
+        assert_eq!(ch.first_block_idx, 2);
+        assert_eq!(ch.last_block_idx, 8);
+        assert_eq!(ch.character_block_indices, vec![2, 4, 7]);
+
+        let diner = idx.find_entity("Harbor Diner").expect("Harbor Diner entity");
+        let loc = diner
+            .script_location
+            .as_ref()
+            .expect("merged location stats");
+        assert_eq!(loc.int_count, 1, "run {run}: INT count must merge aliases");
+        assert_eq!(loc.ext_count, 1, "run {run}: EXT count must merge aliases");
+        assert_eq!(loc.scene_indices, vec![1, 6]);
+
+        let elene = idx.find_entity("ÉLÈNE").expect("ÉLÈNE entity");
+        assert_eq!(
+            elene.prose_hits.len(),
+            3,
+            "run {run}: Title Case 'Élène', lowercase 'élène', and uppercase 'ÉLÈNE' must all match"
+        );
+    }
+}
+
+#[test]
+fn regression_entity_prose_matcher_and_rename_protect_non_prose_and_validate_inputs() {
+    let mut doc = DocumentBuffer::from_blocks(vec![
+        BlockData::text("Meet [[Alice]] here."),
+        BlockData::text(
+            "Alice checks `alice`, $alice$, [@alice], [^alice], ![alice](https://alice.com/a.png), <https://alice.com>, https://alice.com/page, and [Meet Alice](https://alice.com/bio).",
+        ),
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. [[HARBOR DINER]] - DAY"),
+    ]);
+    let snap = doc.snapshot();
+
+    // Prose mentions must skip code, math, citations, footnotes, images, and link URLs, while
+    // matching plain prose and visible link labels.
+    let mentions = find_entity_prose_mentions(&snap, "Alice");
+    let block1_text = doc.block_text(1);
+    let matched_slices: Vec<&str> = mentions
+        .iter()
+        .map(|m| &block1_text[m.range.clone()])
+        .collect();
+    assert_eq!(mentions.len(), 2, "only plain prose and link label should match: {mentions:?}");
+    assert_eq!(matched_slices, vec!["Alice", "Alice"]);
+    assert_eq!(mentions[0].range, 0..5);
+
+    // Semantic rename with prose block opted in must leave URLs, math, code, citations untouched.
+    let mut included = HashSet::new();
+    included.insert(1);
+    let plan = plan_entity_rename(&snap, "Alice", "Clara", &included);
+    let _ = doc.apply_text_replacements(&plan.text_replacements, DocPos::ZERO);
+    doc.check_invariants();
+    assert_eq!(doc.block_text(0), "Meet [[Clara]] here.");
+    assert_eq!(
+        doc.block_text(1),
+        "Clara checks `alice`, $alice$, [@alice], [^alice], ![alice](https://alice.com/a.png), <https://alice.com>, https://alice.com/page, and [Meet Clara](https://alice.com/bio)."
+    );
+
+    // Invalid new_name containing entity tag syntax or line breaks must be rejected cleanly.
+    let snap2 = doc.snapshot();
+    for bad in ["Bad|Name", "Bad[Name", "Bad]Name", "Bad\nName", "Bad\rName"] {
+        let bad_plan = plan_entity_rename(&snap2, "Clara", bad, &included);
+        assert!(
+            bad_plan.text_replacements.is_empty() && bad_plan.metadata_updated.is_none(),
+            "new_name {bad:?} must be rejected"
+        );
+    }
+
+    // Overlapping SceneHeading location + [[HARBOR DINER]] tag ranges must produce non-overlapping
+    // replacements that apply without corruption.
+    let mut overlap_doc = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. [[HARBOR DINER]] - DAY"),
+    ]);
+    let overlap_snap = overlap_doc.snapshot();
+    let overlap_plan =
+        plan_entity_rename(&overlap_snap, "HARBOR DINER", "BAYSIDE CAFE", &HashSet::new());
+    for pair in overlap_plan.text_replacements.windows(2) {
+        if pair[0].0 == pair[1].0 {
+            assert!(
+                pair[1].1.end <= pair[0].1.start,
+                "replacements must be strictly non-overlapping: {:?}",
+                overlap_plan.text_replacements
+            );
+        }
+    }
+    let _ = overlap_doc.apply_text_replacements(&overlap_plan.text_replacements, DocPos::ZERO);
+    overlap_doc.check_invariants();
+}

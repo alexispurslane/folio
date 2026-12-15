@@ -190,6 +190,29 @@ fn collect_declared_replacements_in_block(
     }
 }
 
+fn is_valid_entity_rename_target(trimmed_new: &str) -> bool {
+    !trimmed_new.is_empty() && !trimmed_new.contains(['[', ']', '|', '\n', '\r'])
+}
+
+fn sort_and_filter_non_overlapping_desc(mut replacements: Vec<TextReplacement>) -> Vec<TextReplacement> {
+    replacements.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.start.cmp(&b.1.start))
+            .then_with(|| b.1.end.cmp(&a.1.end))
+    });
+    let mut filtered: Vec<TextReplacement> = Vec::with_capacity(replacements.len());
+    for item in replacements {
+        let overlaps = filtered
+            .last()
+            .is_some_and(|prev| prev.0 == item.0 && item.1.start < prev.1.end);
+        if !overlaps {
+            filtered.push(item);
+        }
+    }
+    filtered.reverse();
+    filtered
+}
+
 /// Plans exact byte replacements and optional `DocumentMetadata::entities` update using an already
 /// computed [`super::EntityIndexSnapshot`], visiting only matching blocks instead of scanning `0..B`.
 pub fn plan_entity_rename_from_index(
@@ -201,7 +224,7 @@ pub fn plan_entity_rename_from_index(
 ) -> EntityRenamePlan {
     let trimmed_old = old_canonical.trim();
     let trimmed_new = new_name.trim();
-    if trimmed_old.is_empty() || trimmed_new.is_empty() {
+    if trimmed_old.is_empty() || !is_valid_entity_rename_target(trimmed_new) {
         return EntityRenamePlan::default();
     }
     let new_upper = normalize_uppercase_words(trimmed_new);
@@ -269,7 +292,10 @@ pub fn plan_entity_rename_from_index(
                 continue;
             }
             let cow = snapshot.block(hit.block_idx).data.editable_text();
-            if hit.range.end > cow.len() {
+            if hit.range.end > cow.len()
+                || !cow.is_char_boundary(hit.range.start)
+                || !cow.is_char_boundary(hit.range.end)
+            {
                 continue;
             }
             let matched = &cow[hit.range.clone()];
@@ -278,8 +304,7 @@ pub fn plan_entity_rename_from_index(
         }
     }
 
-    replacements.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.start.cmp(&a.1.start)));
-    replacements.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+    let replacements = sort_and_filter_non_overlapping_desc(replacements);
 
     let metadata_updated = snapshot.document_metadata().and_then(|meta| {
         let mut next = meta.clone();
@@ -322,7 +347,7 @@ pub fn rename_entity_in_metadata(
     new_name: &str,
 ) -> bool {
     let trimmed_new = new_name.trim();
-    if trimmed_new.is_empty() {
+    if !is_valid_entity_rename_target(trimmed_new) {
         return false;
     }
     let old_key = normalize_entity_key(old_name);

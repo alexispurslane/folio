@@ -62,6 +62,17 @@ pub(super) fn collect_plain_text(el: &XmlElement) -> String {
     out
 }
 
+fn is_valid_xml10_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\t' | '\n'
+            | '\r'
+            | '\u{0020}'..='\u{D7FF}'
+            | '\u{E000}'..='\u{FFFD}'
+            | '\u{10000}'..='\u{10FFFF}'
+    )
+}
+
 pub(super) fn write_xml_escaped(s: &str, out: &mut String) {
     for ch in s.chars() {
         match ch {
@@ -70,7 +81,8 @@ pub(super) fn write_xml_escaped(s: &str, out: &mut String) {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
-            _ => out.push(ch),
+            ch if is_valid_xml10_char(ch) => out.push(ch),
+            _ => {}
         }
     }
 }

@@ -368,27 +368,71 @@ pub(super) fn escape_image_alt(alt: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Parses standalone `![alt](path)` Markdown, respecting `\[`, `\]`, and `\\` escapes inside `alt`.
+/// Parses standalone `![alt](path)` Markdown, respecting `\[`, `\]`, and `\\` escapes inside
+/// `alt` and balanced parentheses inside `path`, rejecting trailing text or second images.
 pub(super) fn parse_escaped_image_markdown(raw: &str) -> Option<(String, String)> {
     let trimmed = raw.trim();
     let rest = trimmed.strip_prefix("![")?;
+    let close = find_image_alt_close(rest)?;
+    let alt = unescape_backslash_chars(&rest[..close], &['[', ']']);
+    let after = &rest[close + 2..];
+    let path = parse_image_destination(after)?;
+    Some((alt, path.to_owned()))
+}
+
+fn find_image_alt_close(rest: &str) -> Option<usize> {
     let mut chars = rest.char_indices();
-    let mut close_bracket = None;
     while let Some((idx, ch)) = chars.next() {
         if ch == '\\' {
             let _ = chars.next();
             continue;
         }
         if ch == ']' && rest[idx + 1..].starts_with('(') {
-            close_bracket = Some(idx);
-            break;
+            return Some(idx);
         }
     }
-    let close = close_bracket?;
-    let alt = unescape_backslash_chars(&rest[..close], &['[', ']']);
-    let after = &rest[close + 2..];
-    let path = after.strip_suffix(')')?.to_owned();
-    Some((alt, path))
+    None
+}
+
+fn parse_image_destination(after: &str) -> Option<&str> {
+    if let Some(inner) = after.strip_prefix('<') {
+        let mut chars = inner.char_indices();
+        while let Some((idx, ch)) = chars.next() {
+            match ch {
+                '\\' => {
+                    let _ = chars.next();
+                }
+                '\n' | '\r' | '<' => return None,
+                '>' => {
+                    let close_end = 1 + idx + 1;
+                    return (after.get(close_end..) == Some(")"))
+                        .then_some(&after[..close_end]);
+                }
+                _ => {}
+            }
+        }
+        return None;
+    }
+
+    let mut chars = after.char_indices();
+    let mut paren_depth = 1usize;
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '\\' => {
+                let _ = chars.next();
+            }
+            '\n' | '\r' => return None,
+            '(' => paren_depth += 1,
+            ')' => {
+                paren_depth -= 1;
+                if paren_depth == 0 {
+                    return (idx + 1 == after.len()).then_some(&after[..idx]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn canonicalize_single_line_block_text(text: &mut BlockText) {

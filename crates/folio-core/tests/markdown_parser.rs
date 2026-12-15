@@ -631,3 +631,57 @@ fn regression_parse_inlines_stays_linear_on_repeated_unclosed_openers() {
         }
     }
 }
+
+#[test]
+fn regression_multi_image_and_trailing_paren_paragraphs_stay_text() {
+    use folio_core::parse_video_markdown;
+
+    // Multi-image paragraphs and trailing parentheticals must remain Text blocks (never swallowed
+    // into one corrupted Image or Video block).
+    for line in [
+        "![first](a.png) and ![second](b.png)",
+        "![logo](logo.png) (copyright 2026)",
+        "![logo](logo.png) (see demo.mp4)",
+        "![a](x.png) trailing text",
+        "![broken](unbalanced(path.png)",
+    ] {
+        let doc = DocumentBuffer::from_markdown(line);
+        doc.check_invariants();
+        assert_eq!(doc.block_count(), 1, "expected 1 block for {line:?}");
+        assert_eq!(
+            doc.block(0).data,
+            BlockData::text(line),
+            "{line:?} must parse as plain Text, not Image/Video"
+        );
+        assert_eq!(
+            parse_video_markdown(line),
+            None,
+            "{line:?} must not parse as Video"
+        );
+        let roundtrip = DocumentBuffer::from_markdown(&doc.to_markdown());
+        assert_eq!(roundtrip.block(0).data, BlockData::text(line));
+    }
+
+    // Valid standalone images with balanced parens or spaces in local paths still parse as Image.
+    for (line, expected_alt, expected_path) in [
+        ("![shot](assets/photo (1).png)", "shot", "assets/photo (1).png"),
+        (
+            "![shot](My Photos/Screenshot 2026.png)",
+            "shot",
+            "My Photos/Screenshot 2026.png",
+        ),
+        (r"![bad\]alt](a.png)", "bad]alt", "a.png"),
+    ] {
+        let doc = DocumentBuffer::from_markdown(line);
+        doc.check_invariants();
+        assert_eq!(
+            doc.block(0).data,
+            BlockData::Image {
+                alt: expected_alt.into(),
+                path: expected_path.into(),
+                raw_edit: None,
+            },
+            "{line:?} should parse as standalone Image"
+        );
+    }
+}

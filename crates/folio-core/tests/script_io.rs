@@ -2072,3 +2072,133 @@ fn regression_fountain_and_fdx_stay_linear_on_repeated_unclosed_openers() {
     );
     assert_eq!(imported.block_count(), 4_000);
 }
+
+#[test]
+fn regression_fdx_nested_underline_underscore_boundaries_whitespace_padding_and_xml_controls() {
+    use folio_core::{InlineKind, parse_inlines};
+
+    // 1. Combined underline styles must round-trip FDX -> Markdown -> FDX without literal asterisks.
+    let combined_fdx = r#"<?xml version="1.0" encoding="UTF-8"?>
+<FinalDraft DocumentType="Script" Template="No" Version="5">
+  <Content>
+    <Paragraph Type="Action">
+      <Text Style="Bold+Underline">Hi</Text>
+      <Text> </Text>
+      <Text Style="Italic+Underline">Mid</Text>
+      <Text> </Text>
+      <Text Style="Bold+Italic+Underline">All</Text>
+    </Paragraph>
+  </Content>
+</FinalDraft>"#;
+    let imported = import_fdx(combined_fdx).expect("combined underline FDX parses");
+    imported.check_invariants();
+    let exported = export_fdx(&imported, false);
+    assert!(
+        exported.contains("<Text Style=\"Bold+Underline\">Hi</Text>"),
+        "Bold+Underline lost on export:\n{exported}"
+    );
+    assert!(
+        exported.contains("<Text Style=\"Italic+Underline\">Mid</Text>"),
+        "Italic+Underline lost on export:\n{exported}"
+    );
+    assert!(
+        exported.contains("<Text Style=\"Bold+Italic+Underline\">All</Text>"),
+        "Bold+Italic+Underline lost on export:\n{exported}"
+    );
+    let reimported = import_fdx(&exported).expect("reimported combined styles parse");
+    assert_eq!(reimported.block(0).data, imported.block(0).data);
+
+    // 2. Snake-case identifiers must not be corrupted by unguarded `_..._` matching.
+    let snake_doc = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::Action, "ACTION_SCENE_ONE and foo_bar_baz."),
+    ]);
+    let snake_xml = export_fdx(&snake_doc, false);
+    assert!(
+        snake_xml.contains("<Text>ACTION_SCENE_ONE and foo_bar_baz.</Text>"),
+        "snake_case text corrupted on FDX export:\n{snake_xml}"
+    );
+    assert!(!snake_xml.contains("Style=\"Underline\""));
+
+    // 3. Whitespace-padded styled runs on FDX import must move outer spaces outside delimiters
+    //    so parse_inlines renders them as formatted spans instead of literal asterisks.
+    let padded_fdx = r#"<?xml version="1.0" encoding="UTF-8"?>
+<FinalDraft DocumentType="Script" Template="No" Version="5">
+  <Content>
+    <Paragraph Type="Action">
+      <Text Style="Italic">hello </Text>
+      <Text>world</Text>
+      <Text Style="Bold">  </Text>
+      <Text Style="Bold+Underline"> Hi </Text>
+    </Paragraph>
+  </Content>
+</FinalDraft>"#;
+    let padded_doc = import_fdx(padded_fdx).expect("padded FDX parses");
+    let padded_text = padded_doc.block_text(0);
+    assert_eq!(padded_text, "*hello* world   <u>**Hi**</u> ");
+    let spans = parse_inlines(&padded_text, 0);
+    assert!(
+        spans.iter().any(|s| s.kind == InlineKind::Emphasis && &padded_text[s.content_range.clone()] == "hello"),
+        "imported italic run must parse cleanly in parse_inlines: {padded_text:?}"
+    );
+
+    // 4. Illegal XML 1.0 control characters and non-characters must be stripped on export.
+    let mut act = AnnotatedBlock::plain(BlockData::script(
+        ScriptElementKind::Action,
+        "Clean\x00\x07\x0B\x0C\x1F\u{FFFE}\u{FFFF}\ttext",
+    ));
+    act.annotations.push_comment(BlockComment::new(
+        BlockFlags::CRITIQUE,
+        "Note\x01\x08\u{FFFF}ok",
+    ));
+    let ctrl_doc = DocumentBuffer::from_annotated_blocks(vec![
+        AnnotatedBlock::plain(BlockData::document_metadata(DocumentMetadata {
+            title: "Title\x00\x1B\u{FFFE}One".into(),
+            ..DocumentMetadata::default()
+        })),
+        act,
+    ]);
+    let ctrl_xml = export_fdx(&ctrl_doc, true);
+    for ch in ctrl_xml.chars() {
+        let valid_xml10 = matches!(
+            ch,
+            '\t' | '\n' | '\r' | '\u{0020}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}'
+        );
+        assert!(
+            valid_xml10,
+            "export_fdx emitted illegal XML 1.0 scalar U+{:04X}",
+            ch as u32
+        );
+    }
+    assert!(ctrl_xml.contains("<Text>Clean\ttext</Text>"));
+    assert!(ctrl_xml.contains("<Text>Noteok</Text>"));
+    assert!(ctrl_xml.contains("<Text>TitleOne</Text>"));
+    assert!(import_fdx(&ctrl_xml).is_ok());
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: env_pbt_u32("FOLIO_PBT_CASES", 48),
+        max_shrink_iters: env_pbt_u32("FOLIO_PBT_SHRINK_ITERS", 1024),
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn proptest_fdx_export_emits_only_valid_xml10_chars_and_reimports(
+        raw in "[A-Za-z0-9 _*<>\\x00-\\x1f\\u{FFFE}\\u{FFFF}é]{0,64}"
+    ) {
+        let doc = DocumentBuffer::from_blocks(vec![
+            BlockData::script(ScriptElementKind::Action, raw),
+        ]);
+        let xml = export_fdx(&doc, true);
+        for ch in xml.chars() {
+            let valid_xml10 = matches!(
+                ch,
+                '\t' | '\n' | '\r' | '\u{0020}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}'
+            );
+            prop_assert!(valid_xml10, "illegal XML 1.0 char U+{:04X}", ch as u32);
+        }
+        let reimported = import_fdx(&xml);
+        prop_assert!(reimported.is_ok(), "exported FDX failed to parse: {reimported:?}");
+    }
+}
