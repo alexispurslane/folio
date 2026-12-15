@@ -106,13 +106,26 @@ fn wcag_aa_contrast_holds_across_all_four_themes() {
         let chrome = kit::rgba(p.chrome_bg);
         let code = kit::rgba(p.code_bg);
         let ink = kit::rgba(p.ink);
+        let quote_ink = kit::rgba(p.quote_ink());
         let muted = kit::rgba(p.muted_ink);
         let accent = kit::rgba(p.accent);
         let selection = kit::rgba(p.selection);
 
+        assert_ne!(
+            p.quote_ink(),
+            p.ink,
+            "{theme:?}: quote_ink must be visibly softer/lighter than body ink"
+        );
+        assert!(
+            wcag_contrast(quote_ink, paper) < wcag_contrast(ink, paper),
+            "{theme:?}: quote_ink should sit slightly lighter than full body ink"
+        );
+
         // Text pairs (WCAG 2.1 AA >= 4.5:1)
         let text_pairs = [
             ("ink / paper", ink, paper),
+            ("quote_ink / paper", quote_ink, paper),
+            ("quote_ink / paper_recessed", quote_ink, kit::rgba(p.paper_recessed)),
             ("ink / chrome_bg", ink, chrome),
             ("ink / code_bg", ink, code),
             ("ink / selection", ink, selection),

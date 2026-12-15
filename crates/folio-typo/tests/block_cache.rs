@@ -303,7 +303,14 @@ fn effective_block_typography_matches_every_prose_block_kind_and_skips_non_prose
     );
 
     let quote_t = effective_block_typography(&BlockData::quote("Quoted"), &base).unwrap();
-    assert_eq!(quote_t.measure_px, 680.0 - 18.0);
+    assert_eq!(quote_t.measure_px, 680.0 - folio_typo::QUOTE_INDENT_PX * 2.0);
+    assert_eq!(quote_t.alignment, base.alignment);
+    assert_eq!(quote_t.base_slant, folio_typo::BaseFontSlant::Italic);
+    assert_ne!(
+        hash_typography_config(&base),
+        hash_typography_config(&quote_t),
+        "quote symmetric indent and italic base slant must distinguish cache keys"
+    );
 
     let bullet_t = effective_block_typography(&BlockData::bullet_item("Item"), &base).unwrap();
     assert_eq!(bullet_t.measure_px, 680.0 - 22.0);
@@ -477,7 +484,7 @@ fn convergence_worker_writes_shaped_entries_with_citation_labels_directly_into_s
     );
     assert!((l0.total_height - b0.height()).abs() < 0.05);
 
-    // Uncited Quote block 1 uses labels_epoch=0 and quote measure (680 - 18).
+    // Uncited Quote block 1 uses labels_epoch=0 and symmetric quote measure (680 - 2 * QUOTE_INDENT_PX).
     let b1 = doc.block(1);
     let t1 = effective_block_typography(&b1.data, &base).unwrap();
     let k1 = BlockCacheKey::new(b1.generation, 0, &t1);

@@ -1075,7 +1075,7 @@ where
     fn render_quote_block(&mut self, block: &folio_core::Block, state: &BlockPassState) -> f32 {
         let q_typo = effective_block_typography(&block.data, &self.frame_typo)
             .expect("Quote must have prose typography");
-        let h = self.render_standard_prose(
+        self.render_standard_prose(
             block,
             state,
             ProsePlacement {
@@ -1085,19 +1085,7 @@ where
                 right_align_width: None,
             },
             &q_typo,
-        );
-        let bar_h = (h - q_typo.font_size_px * 0.8).max(20.0);
-        self.sink.push_rect(
-            Rect {
-                x: self.margin_x + 4.0,
-                y: state.block_y + 3.0,
-                width: 3.0,
-                height: bar_h,
-            },
-            self.palette.accent,
-            self.scale,
-        );
-        h
+        )
     }
 
     fn render_callout_block(

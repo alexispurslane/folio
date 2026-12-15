@@ -797,17 +797,7 @@ fn draw_item<Renderer>(
                 draw_pill(renderer, pill, origin, dp);
             }
         }
-        DocumentMapItemVisual::Quote { bar_x } => {
-            let rail = Rectangle::new(
-                Point::new(bounds.x + bar_x, bounds.y + item.y_top),
-                Size::new(2.0, (item.y_bot - item.y_top).max(4.0)),
-            );
-            fill_simple_quad(
-                renderer,
-                rail,
-                Color::from_rgba(dp.muted_ink.r, dp.muted_ink.g, dp.muted_ink.b, 0.55),
-                1.0,
-            );
+        DocumentMapItemVisual::Quote => {
             for pill in pills {
                 draw_pill(renderer, pill, origin, dp);
             }

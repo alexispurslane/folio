@@ -707,6 +707,7 @@ pub(super) fn append_shifted_cached_quads(
 pub(super) fn choose_glyph_color(
     style: RunStyle,
     dimmed: bool,
+    is_quote: bool,
     palette: &ThemePalette,
 ) -> [f32; 4] {
     if dimmed {
@@ -720,6 +721,9 @@ pub(super) fn choose_glyph_color(
     }
     if style.is_entity_tag() {
         return palette.entity_tag_colors(false).0;
+    }
+    if is_quote {
+        return palette.quote_ink();
     }
     palette.ink
 }

@@ -87,6 +87,7 @@ struct StaticEmitParams<'a> {
     base_bg: [f32; 4],
     is_dimmed_block: bool,
     is_selected_block: bool,
+    tone: super::BlockRenderTone,
     spell_spans: &'a [SpellSpan],
     palette: &'a ThemePalette,
     typo: &'a TypographyConfig,
@@ -99,6 +100,7 @@ struct InlineBoxStyle<'a> {
     origin: (f32, f32),
     base_bg: [f32; 4],
     is_dimmed: bool,
+    is_quote: bool,
     font_size_px: f32,
     scale: f32,
     raster_mode: RasterMode,
@@ -182,6 +184,10 @@ where
         BlockData::Callout { kind, .. } => Some(*kind),
         _ => None,
     };
+    let tone = super::BlockRenderTone::from_flags(
+        ctx.in_transclusion,
+        matches!(spec.data, BlockData::Quote { .. }),
+    );
     let mut style_key = BlockQuadStyleKey {
         theme: ctx.params.theme,
         surface: ctx.params.surface,
@@ -194,11 +200,7 @@ where
         has_math_engine: ctx.math_engine.is_some(),
         spell_state_hash: hash_spell_spans(spell_slice),
         callout_kind,
-        tone: if ctx.in_transclusion {
-            super::BlockRenderTone::Transcluded
-        } else {
-            super::BlockRenderTone::Normal
-        },
+        tone,
     };
 
     let (laid, full) = match ctx.block_cache.lookup(cache_key, style_key) {
@@ -224,6 +226,7 @@ where
                 base_bg: spec.bg_override.unwrap_or(ctx.palette.paper),
                 is_dimmed_block: spec.is_dimmed,
                 is_selected_block: spec.is_selected,
+                tone,
                 spell_spans: spell_slice,
                 palette: &ctx.palette,
                 typo: spec.typo,
@@ -561,16 +564,17 @@ fn emit_live_prose_line<F>(
             },
             &ctx.palette,
         );
+        let is_quote = matches!(spec.data, BlockData::Quote { .. });
         let (fg, dim_factor) = if let Some(blend) = focus_lamp_dim_blend(ctx.params, spec.block_idx)
             && !dimmed_sentence
         {
-            let bright = choose_glyph_color(g.style, false, &ctx.palette);
-            let dim = choose_glyph_color(g.style, true, &ctx.palette);
+            let bright = choose_glyph_color(g.style, false, is_quote, &ctx.palette);
+            let dim = choose_glyph_color(g.style, true, is_quote, &ctx.palette);
             (crate::motion::lerp_rgba(bright, dim, blend), blend)
         } else {
             let dimmed = spec.is_dimmed || dimmed_sentence;
             (
-                choose_glyph_color(g.style, dimmed, &ctx.palette),
+                choose_glyph_color(g.style, dimmed, is_quote, &ctx.palette),
                 if dimmed { 1.0 } else { 0.0 },
             )
         };
@@ -591,6 +595,7 @@ fn emit_live_prose_line<F>(
         origin: spec.origin,
         base_bg: spec.bg_override.unwrap_or(ctx.palette.paper),
         is_dimmed: spec.is_dimmed,
+        is_quote: matches!(spec.data, BlockData::Quote { .. }),
         font_size_px: spec.typo.font_size_px,
         scale: ctx.scale,
         raster_mode: ctx.params.raster_mode,
@@ -679,7 +684,12 @@ fn emit_static_block_quads_once(
             } else {
                 params.base_bg
             };
-            let fg = choose_glyph_color(g.style, params.is_dimmed_block, params.palette);
+            let fg = choose_glyph_color(
+                g.style,
+                params.is_dimmed_block,
+                params.tone.is_quote(),
+                params.palette,
+            );
             let draw_style = GlyphDrawStyle::new(fg, bg, params.scale, params.raster_mode)
                 .with_dim(if params.is_dimmed_block { 1.0 } else { 0.0 });
             sink.emit_positioned_glyph(g, origin, draw_style, atlas);
@@ -696,6 +706,7 @@ fn emit_static_block_quads_once(
             origin,
             base_bg: params.base_bg,
             is_dimmed: params.is_dimmed_block,
+            is_quote: params.tone.is_quote(),
             font_size_px: params.typo.font_size_px,
             scale: params.scale,
             raster_mode: params.raster_mode,
@@ -845,6 +856,8 @@ fn emit_inline_boxes(
 ) {
     let math_fg = if style.is_dimmed {
         style.palette.dimmed_ink
+    } else if style.is_quote {
+        style.palette.quote_ink()
     } else {
         style.palette.ink
     };

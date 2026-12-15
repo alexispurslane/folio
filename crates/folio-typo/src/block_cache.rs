@@ -13,7 +13,7 @@
 //! - Offscreen worker inserts (`insert_worker_shaped`) never evict a `Full` entry.
 
 use crate::knuth_plass::AlignmentMode;
-use crate::layout::{PositionedParagraph, TypographyConfig};
+use crate::layout::{BaseFontSlant, PositionedParagraph, TypographyConfig};
 use crate::screenplay::{script_block_height, script_block_typography};
 use folio_core::{BlockData, DisplayProjection};
 use std::collections::HashMap;
@@ -29,8 +29,8 @@ pub const DEFAULT_SHAPED_LIMIT: usize = 8_192;
 /// Excess `Full` entries demote back to `Shaped` without discarding shaping.
 pub const DEFAULT_FULL_LIMIT: usize = 512;
 
-/// Horizontal text indent in logical pixels for `BlockData::Quote`.
-pub const QUOTE_INDENT_PX: f32 = 18.0;
+/// Symmetric horizontal text indent (each side) in logical pixels for `BlockData::Quote`.
+pub const QUOTE_INDENT_PX: f32 = 36.0;
 
 /// Horizontal text indent in logical pixels for `BlockData::BulletItem`.
 pub const BULLET_INDENT_PX: f32 = 22.0;
@@ -100,7 +100,8 @@ pub fn effective_block_typography(
             Some(cfg)
         }
         BlockData::Quote { .. } => {
-            cfg.measure_px = (cfg.measure_px - QUOTE_INDENT_PX).max(160.0);
+            cfg.measure_px = (cfg.measure_px - QUOTE_INDENT_PX * 2.0).max(160.0);
+            cfg.base_slant = BaseFontSlant::Italic;
             Some(cfg)
         }
         BlockData::Callout { .. } => {
@@ -158,7 +159,8 @@ impl ExactTypographyKey {
     fn from_config(config: &TypographyConfig) -> Self {
         let flags = u8::from(config.enable_ligatures)
             | (u8::from(config.enable_hyphenation) << 1)
-            | (u8::from(config.enable_hanging_punctuation) << 2);
+            | (u8::from(config.enable_hanging_punctuation) << 2)
+            | (u8::from(config.base_slant == BaseFontSlant::Italic) << 3);
         Self {
             article_font: config.article_font,
             font_size_bits: canonical_f32_bits(config.font_size_px),

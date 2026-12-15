@@ -50,8 +50,8 @@ pub use knuth_plass::{
     break_lines_knuth_plass, hyphenate_word_en_us, optical_protrusion_factors,
 };
 pub use layout::{
-    CaretSpan, ParagraphLayoutEngine, PositionedGlyph, PositionedInlineObject, PositionedLine,
-    PositionedParagraph, Rect, TypographyConfig, VarCoords,
+    BaseFontSlant, CaretSpan, ParagraphLayoutEngine, PositionedGlyph, PositionedInlineObject,
+    PositionedLine, PositionedParagraph, Rect, TypographyConfig, VarCoords,
 };
 pub use math::{MathGlyph, MathLayout, MathLayoutEngine, MathRule};
 pub use optical_margin::{

@@ -220,12 +220,31 @@ pub struct TransclusionFrameParams {
     pub hovered_block: Option<usize>,
 }
 
-/// Visual tone distinguishing normal prose quads from faintly dimmed transcluded quads in `UiBlockCache`.
+/// Visual tone distinguishing normal, quoted, and faintly dimmed transcluded quads in `UiBlockCache`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum BlockRenderTone {
     #[default]
     Normal,
+    Quote,
     Transcluded,
+    TranscludedQuote,
+}
+
+impl BlockRenderTone {
+    #[inline]
+    pub const fn from_flags(in_transclusion: bool, is_quote: bool) -> Self {
+        match (in_transclusion, is_quote) {
+            (false, false) => Self::Normal,
+            (false, true) => Self::Quote,
+            (true, false) => Self::Transcluded,
+            (true, true) => Self::TranscludedQuote,
+        }
+    }
+
+    #[inline]
+    pub const fn is_quote(self) -> bool {
+        matches!(self, Self::Quote | Self::TranscludedQuote)
+    }
 }
 
 /// Viewport geometry for the singleton visible Document Metadata interactive form block.

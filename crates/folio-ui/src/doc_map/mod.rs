@@ -194,9 +194,7 @@ pub enum DocumentMapItemVisual {
         width: f32,
     },
     Paragraph,
-    Quote {
-        bar_x: f32,
-    },
+    Quote,
     Callout {
         kind: CalloutKind,
         x: f32,
@@ -808,20 +806,21 @@ pub(super) fn build_body_item(
             (bot, DocumentMapItemVisual::Paragraph)
         }
         DocumentMapBlockKind::Quote => {
-            let bar_x = spec.block_x + 2.0;
-            let pills_x = bar_x + 6.0;
+            let inset = 8.0_f32;
+            let pills_x = spec.block_x + inset;
+            let pills_max = (spec.max_x - inset).max(pills_x + 20.0);
             let bot = layout_word_pills(
                 spec.words,
                 PillWrapSpec {
                     start_x: pills_x,
                     wrap_x: pills_x,
-                    max_x: spec.max_x,
+                    max_x: pills_max,
                     right_align: false,
                 },
                 y_top,
                 pills,
             );
-            (bot, DocumentMapItemVisual::Quote { bar_x })
+            (bot, DocumentMapItemVisual::Quote)
         }
         DocumentMapBlockKind::Callout { kind } => {
             let inner_x = spec.block_x + 6.0;

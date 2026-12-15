@@ -199,6 +199,13 @@ fn mix_rgb(base: [f32; 4], tint: [f32; 4], weight: f32) -> [f32; 4] {
 }
 
 impl ThemePalette {
+    /// Slightly lighter ink tone for indented italic block quotations, keeping strong
+    /// WCAG AA/AAA readability across all four themes.
+    #[inline]
+    pub fn quote_ink(self) -> [f32; 4] {
+        mix_rgb(self.ink, self.muted_ink, 0.68)
+    }
+
     /// Returns `true` when this palette uses a dark paper surface (computed with true linearized
     /// WCAG relative luminance).
     #[inline]

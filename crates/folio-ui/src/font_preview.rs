@@ -266,6 +266,7 @@ fn render_font_preview_rgba_with_atlas(
         enable_hanging_punctuation: typo.enable_hanging_punctuation,
         hanging_indent_px: 0.0,
         display_scale: 1.0,
+        ..TypographyConfig::default()
     };
 
     let heading_block = BlockData::heading(3, PREVIEW_HEADING);

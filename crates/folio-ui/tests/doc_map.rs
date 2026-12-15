@@ -70,10 +70,7 @@ fn heading_text_x(item: &folio_ui::doc_map::DocumentMapItem, expected_level: u8)
 }
 
 fn assert_rich_non_prose_shapes(items: &[folio_ui::doc_map::DocumentMapItem]) {
-    assert!(matches!(
-        items[2].visual,
-        DocumentMapItemVisual::Quote { .. }
-    ));
+    assert!(matches!(items[2].visual, DocumentMapItemVisual::Quote));
     assert!(matches!(
         items[5].visual,
         DocumentMapItemVisual::BulletItem { .. }

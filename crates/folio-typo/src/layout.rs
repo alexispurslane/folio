@@ -26,6 +26,14 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
 
+/// Default font slant for unstyled runs inside a prose block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BaseFontSlant {
+    #[default]
+    Normal,
+    Italic,
+}
+
 /// User-facing typography configuration controlling font family, measure, alignment,
 /// and OpenType features.
 #[derive(Debug, Clone, PartialEq)]
@@ -36,6 +44,7 @@ pub struct TypographyConfig {
     pub measure_px: f32,
     pub alignment: AlignmentMode,
     pub heading_alignment: HeadingAlignment,
+    pub base_slant: BaseFontSlant,
     pub enable_ligatures: bool,
     pub enable_hyphenation: bool,
     pub enable_hanging_punctuation: bool,
@@ -52,6 +61,7 @@ impl Default for TypographyConfig {
             measure_px: 680.0,
             alignment: AlignmentMode::Justified,
             heading_alignment: HeadingAlignment::Left,
+            base_slant: BaseFontSlant::Normal,
             enable_ligatures: true,
             enable_hyphenation: true,
             enable_hanging_punctuation: true,
@@ -663,6 +673,10 @@ impl ParagraphLayoutEngine {
             // Optical "Text" weight (430) in iA Writer variable fonts prevents spindly hairlines.
             builder.push_default(StyleProperty::FontWeight(FontWeight::new(430.0)));
         }
+        let italic_default = config.base_slant == BaseFontSlant::Italic;
+        if italic_default {
+            builder.push_default(StyleProperty::FontStyle(FontStyle::Italic));
+        }
         builder.push_default(StyleProperty::Brush(RunStyle::default()));
 
         let lig_val = u16::from(config.enable_ligatures);
@@ -704,8 +718,17 @@ impl ParagraphLayoutEngine {
                 builder.push(StyleProperty::FontWeight(FontWeight::BOLD), r.clone());
             }
 
-            if run.style.is_italic() {
+            let effective_italic = if run.style.is_code() {
+                false
+            } else if italic_default {
+                !run.style.is_italic()
+            } else {
+                run.style.is_italic()
+            };
+            if effective_italic {
                 builder.push(StyleProperty::FontStyle(FontStyle::Italic), r.clone());
+            } else if italic_default {
+                builder.push(StyleProperty::FontStyle(FontStyle::Normal), r.clone());
             }
             if run.style.is_code() {
                 builder.push(

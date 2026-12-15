@@ -1060,3 +1060,158 @@ fn flagged_blocks_render_subtle_left_margin_accent_bar_and_doc_map_flag_bar() {
     assert_eq!(laid.items[1].flags, BlockFlags::CRITIQUE);
     assert_eq!(laid.items[2].flags, BlockFlags::EMPTY);
 }
+
+#[test]
+fn quote_block_renders_symmetrically_indented_italic_softer_gray_with_no_left_bar() {
+    let md = "Standard opening prose spanning the full column measure cleanly.\n\n> Typography exists to honor *content*. Every margin, ligature, and optical overhang should recede behind the voice of the author across long lines.\n\nClosing prose.";
+    let mut doc = DocumentBuffer::from_markdown(md);
+    let mut session = EditorSession::new();
+    session.cursor = DocPos::new(0, 0);
+    let fonts = shared_fonts();
+    let mut layout = ParagraphLayoutEngine::new(fonts);
+    let mut atlas = GlyphAtlas::new(1024, 1024);
+    let cache = UiBlockCache::new();
+
+    for alignment in [
+        folio_typo::AlignmentMode::Justified,
+        folio_typo::AlignmentMode::RaggedRight,
+    ] {
+        let params = DocumentFrameParams {
+            viewport_width: 1000.0,
+            viewport_height: 800.0,
+            scroll_y: 0.0,
+            scale_factor: 1.0,
+            theme: PaperTheme::PaperLight,
+            surface: folio_ui::PaneSurface::Paper,
+            typo: TypographyConfig {
+                measure_px: 640.0,
+                alignment,
+                article_font: folio_typo::ArticleFont::StixTwoText,
+                ..TypographyConfig::default()
+            },
+            raster_mode: RasterMode::Grayscale,
+            focus_dimming: FocusDimmingMode::Off,
+            show_caret: false,
+            typewriter_scroll: false,
+            focus_filter: folio_ui::FocusFilter::None,
+            show_page_breaks: false,
+            selected_blocks: Default::default(),
+            dragging_block: None,
+            drop_indicator: None,
+            ime_preedit: None,
+            image_dimensions: Default::default(),
+            labels_epoch: 0,
+            spell: Default::default(),
+            search_highlights: None,
+            metadata_card_height_px: 0.0,
+            screenplay_page_breaks: None,
+            motion: Default::default(),
+            transclusion: Default::default(),
+        };
+
+        let frame = build_document_frame(
+            &mut doc,
+            &session,
+            FrameRenderResources {
+                layout_engine: &mut layout,
+                math_engine: None,
+                atlas: &mut atlas,
+                block_cache: &cache,
+            },
+            &params,
+            |_| None,
+        );
+
+        let text_rect = frame.block_rects[0];
+        let quote_rect = frame.block_rects[1];
+        let palette = PaperTheme::PaperLight.palette();
+
+        // 1. No vertical accent left bar drawn beside the quote block.
+        let left_bars = frame
+            .quads
+            .iter()
+            .filter(|q| {
+                q.kind == 0
+                    && q.fg_color == palette.accent
+                    && q.pos_size[1] >= quote_rect.y - 4.0
+                    && q.pos_size[1] <= quote_rect.y + quote_rect.height
+                    && q.pos_size[2] <= 5.0
+                    && q.pos_size[3] >= 12.0
+            })
+            .count();
+        assert_eq!(
+            left_bars, 0,
+            "quote block must not draw a left accent bar ({alignment:?})"
+        );
+
+        // 2. Symmetric left and right indentation within the column measure, with softer quote_ink.
+        let quote_glyphs: Vec<_> = frame
+            .quads
+            .iter()
+            .filter(|q| {
+                q.kind == 1
+                    && q.pos_size[1] >= quote_rect.y - 4.0
+                    && q.pos_size[1] <= quote_rect.y + quote_rect.height
+            })
+            .collect();
+        assert!(!quote_glyphs.is_empty(), "quote block must emit glyph quads");
+        let min_x = quote_glyphs
+            .iter()
+            .map(|q| q.pos_size[0])
+            .fold(f32::INFINITY, f32::min);
+        let max_x = quote_glyphs
+            .iter()
+            .map(|q| q.pos_size[0] + q.pos_size[2])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let col_left = text_rect.x;
+        let col_right = text_rect.x + 640.0;
+        let expected_indent = folio_typo::QUOTE_INDENT_PX;
+        assert!(
+            (min_x - (col_left + expected_indent)).abs() <= 4.0,
+            "quote glyphs must start at col_left + QUOTE_INDENT_PX ({alignment:?}): min_x={min_x}, expected={}",
+            col_left + expected_indent
+        );
+        assert!(
+            max_x <= col_right - expected_indent + 4.0,
+            "quote glyphs must stay inset by QUOTE_INDENT_PX on the right ({alignment:?}): max_x={max_x}, right_limit={}",
+            col_right - expected_indent
+        );
+        assert!(
+            quote_glyphs.iter().all(|q| q.fg_color == palette.quote_ink()),
+            "unfocused quote glyphs must render in palette.quote_ink()"
+        );
+
+        // 3. Plain quote text shapes in italic while nested *emphasis* toggles upright.
+        let quote_cfg = folio_typo::effective_block_typography(
+            &doc.block(1).data,
+            &folio_typo::clamped_frame_typography(&params.typo, params.viewport_width),
+        )
+        .expect("quote typography");
+        let proj = folio_core::project_block_data(&doc.block(1).data, None, |_| None);
+        let laid = layout.layout_projection(&proj, &quote_cfg);
+        let text_proj = folio_core::project_block_data(&doc.block(0).data, None, |_| None);
+        let text_cfg = folio_typo::effective_block_typography(
+            &doc.block(0).data,
+            &folio_typo::clamped_frame_typography(&params.typo, params.viewport_width),
+        )
+        .expect("text typography");
+        let text_laid = layout.layout_projection(&text_proj, &text_cfg);
+        let normal_font_id = text_laid.lines[0].glyphs[0].font_id();
+        let quote_plain_font_id = laid.lines[0].glyphs[0].font_id();
+        let content_byte = proj.display_text.find("content").expect("content word");
+        let nested_em_font_id = laid.lines[0]
+            .glyphs
+            .iter()
+            .find(|g| g.display_byte_range.start >= content_byte)
+            .expect("nested emphasis glyph")
+            .font_id();
+        assert_ne!(
+            quote_plain_font_id, normal_font_id,
+            "plain quote text must select the italic face rather than regular upright"
+        );
+        assert_eq!(
+            nested_em_font_id, normal_font_id,
+            "nested *emphasis* inside an italic quote block must toggle back to upright roman"
+        );
+    }
+}
