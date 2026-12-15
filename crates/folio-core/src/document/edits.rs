@@ -233,15 +233,27 @@ impl DocumentBuffer {
                 }
             }
         }
+        let is_structured_transient = matches!(
+            self.block(start.block).data,
+            BlockData::Table { .. } | BlockData::Image { .. } | BlockData::Video { .. }
+        );
+        let old_structured = is_structured_transient.then(|| self.block(start.block).data.clone());
         let removed = self.apply_edit_text(start.block, start.offset..end_offset, replacement);
         let cursor_after = DocPos::new(start.block, start.offset + replacement.len());
-        self.undo_log.push(UndoRecord {
-            op: BlockUndoOp::EditText {
+        let op = match old_structured {
+            Some(old_data) => BlockUndoOp::ReplaceBlockData {
+                block_idx: start.block,
+                old_data,
+            },
+            None => BlockUndoOp::EditText {
                 block_idx: start.block,
                 byte_start: start.offset,
                 removed,
                 inserted: replacement.to_owned(),
             },
+        };
+        self.undo_log.push(UndoRecord {
+            op,
             cursor_before,
             cursor_after,
         });

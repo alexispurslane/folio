@@ -619,7 +619,8 @@ pub fn build_bibliography_writeback(
             let actual_old_len = end - start;
             let mut next_id = snap.next_id();
             let mut new_nodes = Vec::with_capacity(desired.len());
-            for data in desired {
+            for mut data in desired {
+                data.canonicalize();
                 let word_count = data.count_words();
                 let est = data.estimate_height_px();
                 let id = next_id;

@@ -868,3 +868,216 @@ fn regression_editing_latex_block_into_bare_fence_via_delete_or_batch_replace_pr
     assert!(batch_doc.redo().is_some());
     batch_doc.check_invariants();
 }
+
+#[test]
+fn regression_vertical_tab_ascii_word_count_stays_in_sync_across_edits_and_promotion() {
+    let mut doc = DocumentBuffer::from_blocks(vec![BlockData::text("a\x0bb")]);
+    doc.check_invariants();
+    assert_eq!(doc.total_words(), 2);
+
+    // Deleting "b" (bytes 2..3) must decrement total_words from 2 to 1 without invariant drift.
+    doc.replace_range(DocPos::new(0, 2)..DocPos::new(0, 3), "", DocPos::new(0, 3));
+    doc.check_invariants();
+    assert_eq!(doc.total_words(), 1);
+
+    // Inserting non-ASCII "é" after vertical tab must keep word count exact across ASCII -> Unicode.
+    let mut doc2 = DocumentBuffer::from_blocks(vec![BlockData::text("a\x0bb")]);
+    doc2.replace_range(DocPos::new(0, 3)..DocPos::new(0, 3), "é", DocPos::new(0, 3));
+    doc2.check_invariants();
+    assert_eq!(doc2.total_words(), 2);
+}
+
+proptest::proptest! {
+    #[test]
+    fn pbt_vertical_tab_and_whitespace_edits_preserve_word_count_invariants(
+        seed in "[a-z \\t\\r\\n\\x0b\\x0c]{0,24}",
+        ins in "[a-z é\\t\\x0b]{0,8}",
+        cut_a in 0usize..24,
+        cut_b in 0usize..24,
+    ) {
+        let mut doc = DocumentBuffer::from_blocks(vec![BlockData::text(seed)]);
+        doc.check_invariants();
+        let len = doc.block_text_len(0);
+        let lo = cut_a.min(cut_b).min(len);
+        let hi = cut_a.max(cut_b).min(len);
+        doc.replace_range(DocPos::new(0, lo)..DocPos::new(0, hi), &ins, DocPos::new(0, lo));
+        doc.check_invariants();
+    }
+}
+
+#[test]
+fn regression_reconcile_bibliography_rebases_undo_log_preventing_corruption_and_duplicate_ids() {
+    use folio_core::reconcile_bibliography;
+
+    let mut doc = DocumentBuffer::from_blocks(vec![
+        BlockData::text("See [@a]."),
+        BlockData::heading(2, "References"),
+        BlockData::BibliographyEntry {
+            cite_key: "a".into(),
+            text: "Author A. 2020.".into(),
+        },
+    ]);
+    // Insert Block 3 ("Postscript") after the bibliography, then delete "[@a]" in Block 0.
+    doc.insert_block(3, BlockData::text("Postscript"), DocPos::new(0, 0));
+    doc.replace_range(DocPos::new(0, 4)..DocPos::new(0, 8), "", DocPos::new(0, 8));
+    // Removing the bibliography shifts "Postscript" from index 3 to index 1.
+    assert!(reconcile_bibliography(&mut doc, "References", &[]));
+    assert_eq!(doc.block_count(), 2);
+    assert_eq!(doc.block(1).data, BlockData::text("Postscript"));
+    doc.check_invariants();
+
+    // Undo twice (restoring "[@a]", then removing "Postscript") and Redo twice:
+    // must never duplicate BlockIds or leave stale blocks behind.
+    assert!(doc.undo().is_some());
+    doc.check_invariants();
+    assert_eq!(doc.block(0).data, BlockData::text("See [@a]."));
+    assert!(doc.undo().is_some());
+    doc.check_invariants();
+    assert_eq!(doc.block_count(), 1);
+    assert!(doc.redo().is_some());
+    doc.check_invariants();
+    assert_eq!(doc.block_count(), 2);
+    assert_eq!(doc.block(1).data, BlockData::text("Postscript"));
+    assert!(doc.redo().is_some());
+    doc.check_invariants();
+    assert_eq!(doc.block(0).data, BlockData::text("See ."));
+
+    // Editing blocks after a bibliography and removing the bibliography must still undo the
+    // right shifted block without corrupting neighbors.
+    let mut doc2 = DocumentBuffer::from_blocks(vec![
+        BlockData::text("See [@a]."),
+        BlockData::heading(2, "References"),
+        BlockData::BibliographyEntry {
+            cite_key: "a".into(),
+            text: "Author A. 2020.".into(),
+        },
+        BlockData::text("After one."),
+        BlockData::text("After two."),
+    ]);
+    doc2.replace_range(DocPos::new(3, 0)..DocPos::new(3, 5), "Edited", DocPos::new(3, 0));
+    assert!(reconcile_bibliography(&mut doc2, "References", &[]));
+    assert_eq!(doc2.block(1).data, BlockData::text("Edited one."));
+    assert_eq!(doc2.block(2).data, BlockData::text("After two."));
+    assert!(doc2.undo().is_some());
+    doc2.check_invariants();
+    assert_eq!(doc2.block(1).data, BlockData::text("After one."));
+    assert_eq!(doc2.block(2).data, BlockData::text("After two."));
+
+    // Pure insertion at `start == idx` (old_len == 0, new_len == 2): user block at index 1 must
+    // shift to index 3 when a 2-block derived section is inserted at index 1.
+    let mut doc3 = DocumentBuffer::from_blocks(vec![
+        BlockData::text("Lead."),
+        BlockData::text("Original tail."),
+    ]);
+    doc3.replace_range(DocPos::new(1, 0)..DocPos::new(1, 8), "Changed", DocPos::new(1, 0));
+    doc3.replace_blocks_without_undo(
+        1,
+        0,
+        &[
+            BlockData::heading(2, "References"),
+            BlockData::BibliographyEntry {
+                cite_key: "a".into(),
+                text: "Author A.".into(),
+            },
+        ],
+    );
+    assert_eq!(doc3.block(3).data, BlockData::text("Changed tail."));
+    assert!(doc3.undo().is_some());
+    doc3.check_invariants();
+    assert_eq!(doc3.block(3).data, BlockData::text("Original tail."));
+
+    // Partial shrink over an edited block strictly inside `start..start+old_len` clamps its
+    // recorded index to `start + (idx - start).min(new_len)` instead of jumping outside the span.
+    let mut doc4 = DocumentBuffer::from_blocks(vec![
+        BlockData::text("Zero."),
+        BlockData::text("One."),
+        BlockData::text("Two."),
+        BlockData::text("Three."),
+        BlockData::text("Four."),
+    ]);
+    doc4.replace_range(DocPos::new(2, 0)..DocPos::new(2, 3), "TwoEdit", DocPos::new(2, 0));
+    doc4.replace_blocks_without_undo(
+        1,
+        3,
+        &[BlockData::text("One."), BlockData::text("TwoEdit.")],
+    );
+    let undo_out = doc4.undo().expect("undo clamped inside shrunk derived span");
+    doc4.check_invariants();
+    assert_eq!(undo_out.new_cursor.block, 2);
+    assert_eq!(doc4.block(2).data, BlockData::text("Two."));
+}
+
+#[test]
+fn regression_commit_transient_edit_records_version_delta_and_preserves_undo_integrity() {
+    // 1. Video transient edit committed into Text must bump version and emit delta for workers.
+    let mut vdoc = DocumentBuffer::from_blocks(vec![BlockData::Video {
+        caption: "Clip".into(),
+        path: "clip.mp4".into(),
+        raw_edit: None,
+    }]);
+    let vlen = vdoc.block_text_len(0);
+    vdoc.replace_range(
+        DocPos::ZERO..DocPos::new(0, vlen),
+        "<video src=\"\" controls></video>",
+        DocPos::ZERO,
+    );
+    let ver_before_commit = vdoc.version();
+    vdoc.commit_transient_edit(0);
+    vdoc.check_invariants();
+    assert!(
+        vdoc.version() > ver_before_commit,
+        "commit_transient_edit must increment DocumentBuffer::version so workers rescan"
+    );
+    let delta = vdoc
+        .snapshot()
+        .composed_delta_since(ver_before_commit)
+        .expect("recent delta available")
+        .expect("commit_transient_edit must record non-empty BlockDelta");
+    assert_eq!(delta.start_block, 0);
+    assert!(vdoc.undo().is_some());
+    vdoc.check_invariants();
+    assert!(matches!(vdoc.block(0).data, BlockData::Video { ref path, .. } if path == "clip.mp4"));
+
+    // 2. Table transient edit trimmed on commit must undo cleanly without corrupting pipes.
+    let mut tdoc = DocumentBuffer::from_blocks(vec![BlockData::Table {
+        headers: vec!["A".into(), "B".into()],
+        rows: vec![vec!["1".into(), "2".into()]],
+        raw_edit: None,
+    }]);
+    let before_table = tdoc.block(0).data.clone();
+    tdoc.replace_range(DocPos::new(0, 2)..DocPos::new(0, 2), "   x", DocPos::new(0, 2));
+    tdoc.commit_transient_edit(0);
+    tdoc.check_invariants();
+    assert!(tdoc.undo().is_some());
+    tdoc.check_invariants();
+    assert_eq!(tdoc.block(0).data, before_table);
+
+    // 3. Image promoted to Video on commit must undo cleanly back to Image and redo back to Video.
+    let mut idoc = DocumentBuffer::from_blocks(vec![BlockData::Image {
+        alt: "pic".into(),
+        path: "a.png".into(),
+        raw_edit: None,
+    }]);
+    let ilen = idoc.block_text_len(0);
+    idoc.replace_range(
+        DocPos::new(0, ilen - 4)..DocPos::new(0, ilen - 1),
+        "mp4",
+        DocPos::new(0, ilen - 1),
+    );
+    idoc.commit_transient_edit(0);
+    idoc.check_invariants();
+    assert!(matches!(idoc.block(0).data, BlockData::Video { ref path, .. } if path == "a.mp4"));
+    assert!(idoc.undo().is_some());
+    idoc.check_invariants();
+    assert_eq!(
+        idoc.block(0).data,
+        BlockData::Image {
+            alt: "pic".into(),
+            path: "a.png".into(),
+            raw_edit: None,
+        }
+    );
+    assert!(idoc.redo().is_some());
+    idoc.check_invariants();
+    assert!(matches!(idoc.block(0).data, BlockData::Video { ref path, .. } if path == "a.mp4"));
+}

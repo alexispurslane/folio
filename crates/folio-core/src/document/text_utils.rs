@@ -19,7 +19,7 @@ pub fn count_words_str(s: &str) -> usize {
         let mut words = 0usize;
         let mut in_word = false;
         for &b in s.as_bytes() {
-            let ws = b.is_ascii_whitespace();
+            let ws = b.is_ascii_whitespace() || b == 0x0B;
             if !ws && !in_word {
                 words += 1;
             }

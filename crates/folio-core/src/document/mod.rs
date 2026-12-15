@@ -699,6 +699,9 @@ impl DocumentBuffer {
         remove_count: usize,
         inserted: &[BlockData],
     ) {
+        let old_total = self.block_count();
+        let actual_start = start.min(old_total);
+        let actual_old_len = remove_count.min(old_total.saturating_sub(actual_start));
         let entries: Vec<RecordedBlock> = inserted
             .iter()
             .map(|data| {
@@ -712,6 +715,10 @@ impl DocumentBuffer {
             })
             .collect();
         let _ = self.apply_recorded_splice(start, remove_count, &entries);
+        let new_total = self.block_count();
+        let actual_new_len =
+            (new_total as isize - old_total as isize + actual_old_len as isize).max(0) as usize;
+        self.rebase_undo_log_for_derived_splice(actual_start, actual_old_len, actual_new_len);
     }
 
     /// Applies an undoable mutation to `block_idx`'s [`BlockAnnotations`], returning `true`
@@ -928,6 +935,7 @@ impl DocumentBuffer {
             }
         );
         if needs_commit {
+            let block_id = self.block(block_idx).id;
             let next_gen = alloc_block_generation();
             self.tree.update_at(block_idx, |b| {
                 b.data.commit_transient_edit();
@@ -936,6 +944,9 @@ impl DocumentBuffer {
                 b.height_state = HeightState::Estimated(est);
                 b.generation = next_gen;
             });
+            self.pending_content_changes
+                .push(BlockContentChange::BlockRemoved { block_id });
+            self.record_mutation(block_idx, 1, 1);
         }
     }
 
@@ -1006,6 +1017,11 @@ impl DocumentBuffer {
                 && let Some(delta) = wb.candidate_delta
             {
                 self.record_mutation(delta.start_block, delta.old_len, delta.new_len);
+                self.rebase_undo_log_for_derived_splice(
+                    delta.start_block,
+                    delta.old_len,
+                    delta.new_len,
+                );
             }
             return WritebackOutcome {
                 changed: true,

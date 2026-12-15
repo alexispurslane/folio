@@ -671,3 +671,51 @@ fn bibliography_fast_path_writeback_emits_block_removed_for_replaced_or_cleared_
         clear_events[0].content_changes
     );
 }
+
+#[test]
+fn regression_build_bibliography_writeback_fast_path_canonicalizes_and_rebases_undo() {
+    // 1. Fast-path TreeWriteback must canonicalize multiline heading/entry text and directive keys.
+    let mut doc = DocumentBuffer::from_markdown("Body citing [@k1].");
+    let snap = doc.snapshot();
+    let wb = build_bibliography_writeback(
+        1,
+        &snap,
+        "Works\nCited",
+        &[BibliographyEntrySpec {
+            cite_key: " k1 --> ".into(),
+            formatted_markdown: "Line 1\nLine 2".into(),
+        }],
+    )
+    .expect("bibliography writeback");
+    let out = doc.apply_tree_writeback(wb);
+    assert!(out.changed && out.swapped_root);
+    doc.check_invariants();
+    assert_eq!(doc.block(1).data.editable_text(), "Works Cited");
+    assert_eq!(doc.block(2).data.editable_text(), "Line 1 Line 2");
+
+    // 2. Fast-path TreeWriteback removing a mid-document bibliography must rebase undo_log indices.
+    let mut doc2 = DocumentBuffer::from_blocks(vec![
+        folio_core::BlockData::text("See [@a]."),
+        folio_core::BlockData::heading(2, "References"),
+        folio_core::BlockData::BibliographyEntry {
+            cite_key: "a".into(),
+            text: "Author A. 2020.".into(),
+        },
+        folio_core::BlockData::text("Trailing note."),
+    ]);
+    doc2.replace_range(
+        DocPos::new(3, 0)..DocPos::new(3, 8),
+        "Updated",
+        DocPos::new(3, 0),
+    );
+    let snap2 = doc2.snapshot();
+    let wb2 = build_bibliography_writeback(2, &snap2, "References", &[])
+        .expect("clear mid-doc bibliography");
+    let out2 = doc2.apply_tree_writeback(wb2);
+    assert!(out2.changed && out2.swapped_root);
+    assert_eq!(doc2.block_count(), 2);
+    assert_eq!(doc2.block(1).data, folio_core::BlockData::text("Updated note."));
+    assert!(doc2.undo().is_some());
+    doc2.check_invariants();
+    assert_eq!(doc2.block(1).data, folio_core::BlockData::text("Trailing note."));
+}

@@ -244,6 +244,8 @@ impl DocumentBuffer {
             let mut undo_edits = Vec::with_capacity(replacements.len());
             let mut latex_before: std::collections::BTreeMap<usize, BlockData> =
                 std::collections::BTreeMap::new();
+            let mut structured_before: std::collections::BTreeMap<usize, BlockData> =
+                std::collections::BTreeMap::new();
             for (block_idx, range, replacement) in replacements {
                 let b = *block_idx;
                 if b >= self.block_count() {
@@ -253,7 +255,15 @@ impl DocumentBuffer {
                 if range.start > range.end || range.end > len {
                     continue;
                 }
-                if matches!(self.block(b).data, BlockData::Latex { .. }) {
+                let is_structured = matches!(
+                    self.block(b).data,
+                    BlockData::Table { .. } | BlockData::Image { .. } | BlockData::Video { .. }
+                );
+                if is_structured {
+                    structured_before
+                        .entry(b)
+                        .or_insert_with(|| self.block(b).data.clone());
+                } else if matches!(self.block(b).data, BlockData::Latex { .. }) {
                     latex_before
                         .entry(b)
                         .or_insert_with(|| self.block(b).data.clone());
@@ -267,17 +277,25 @@ impl DocumentBuffer {
                 min_b = min_b.min(b);
                 max_b = max_b.max(b + 1);
                 cursor_after = DocPos::new(b, range.start + clean.len());
-                undo_edits.push(TextEditUndo {
-                    block_idx: b,
-                    byte_start: range.start,
-                    removed,
-                    inserted: clean.into_owned(),
-                });
+                if !is_structured {
+                    undo_edits.push(TextEditUndo {
+                        block_idx: b,
+                        byte_start: range.start,
+                        removed,
+                        inserted: clean.into_owned(),
+                    });
+                }
             }
             let latex_ops =
                 self.canonicalize_batch_latex_blocks(latex_before, &mut undo_edits, &mut cursor_after);
             if !undo_edits.is_empty() {
                 compound_ops.push(BlockUndoOp::EditTextBatch(undo_edits));
+            }
+            for (block_idx, old_data) in structured_before {
+                compound_ops.push(BlockUndoOp::ReplaceBlockData {
+                    block_idx,
+                    old_data,
+                });
             }
             compound_ops.extend(latex_ops);
         }
@@ -836,11 +854,20 @@ impl DocumentBuffer {
                 inserted,
             } => {
                 let s = (*start).min(self.block_count());
-                let dirty = self.apply_recorded_splice(s, inserted.len(), removed);
+                let remove_end = (s + inserted.len()).min(self.block_count());
+                let actually_removed: Vec<RecordedBlock> = self
+                    .iter_blocks(s..remove_end)
+                    .map(|b| RecordedBlock {
+                        id: b.id,
+                        data: b.data.clone(),
+                        annotations: self.block_annotations_or_empty(b.id).clone(),
+                    })
+                    .collect();
+                let dirty = self.apply_recorded_splice(s, actually_removed.len(), removed);
                 (
                     BlockUndoOp::SpliceBlocks {
                         start: s,
-                        removed: inserted.clone(),
+                        removed: actually_removed,
                         inserted: removed.clone(),
                     },
                     dirty,
@@ -954,6 +981,78 @@ impl DocumentBuffer {
                 )
             }
             _ => unreachable!("apply_inverse_reorder called on non-reorder op"),
+        }
+    }
+
+    /// Shifts recorded block indices across `self.undo_log` when an undo-invisible derived splice
+    /// (such as managed bibliography reconciliation) changes block count at `start`.
+    pub(super) fn rebase_undo_log_for_derived_splice(
+        &mut self,
+        start: usize,
+        old_len: usize,
+        new_len: usize,
+    ) {
+        if old_len == new_len {
+            return;
+        }
+        for rec in &mut self.undo_log {
+            rec.cursor_before.block =
+                rebase_block_index(rec.cursor_before.block, start, old_len, new_len);
+            rec.cursor_after.block =
+                rebase_block_index(rec.cursor_after.block, start, old_len, new_len);
+            rebase_undo_op(&mut rec.op, start, old_len, new_len);
+        }
+    }
+}
+
+fn rebase_block_index(idx: usize, start: usize, old_len: usize, new_len: usize) -> usize {
+    if idx < start {
+        return idx;
+    }
+    let old_end = start.saturating_add(old_len);
+    if idx >= old_end {
+        let shift = new_len as isize - old_len as isize;
+        (idx as isize + shift).max(0) as usize
+    } else {
+        start + (idx - start).min(new_len)
+    }
+}
+
+fn rebase_undo_op(op: &mut BlockUndoOp, start: usize, old_len: usize, new_len: usize) {
+    match op {
+        BlockUndoOp::EditText { block_idx, .. }
+        | BlockUndoOp::ReplaceBlockData { block_idx, .. }
+        | BlockUndoOp::ReplaceBlockAndAnnotations { block_idx, .. } => {
+            *block_idx = rebase_block_index(*block_idx, start, old_len, new_len);
+        }
+        BlockUndoOp::EditTextBatch(edits) => {
+            for edit in edits {
+                edit.block_idx = rebase_block_index(edit.block_idx, start, old_len, new_len);
+            }
+        }
+        BlockUndoOp::SpliceBlocks { start: op_start, .. }
+        | BlockUndoOp::PermuteSpan {
+            start: op_start, ..
+        } => {
+            *op_start = rebase_block_index(*op_start, start, old_len, new_len);
+        }
+        BlockUndoOp::MoveBlock { from, to } => {
+            *from = rebase_block_index(*from, start, old_len, new_len);
+            *to = rebase_block_index(*to, start, old_len, new_len);
+        }
+        BlockUndoOp::MoveBlockRange {
+            from_start,
+            to_start,
+            ..
+        } => {
+            *from_start = rebase_block_index(*from_start, start, old_len, new_len);
+            *to_start = rebase_block_index(*to_start, start, old_len, new_len);
+        }
+        BlockUndoOp::UpdateBlockAnnotations { .. } => {}
+        BlockUndoOp::Compound(ops) => {
+            for sub in ops {
+                rebase_undo_op(sub, start, old_len, new_len);
+            }
         }
     }
 }
