@@ -651,7 +651,7 @@ impl BlockData {
         )
     }
 
-    fn primary_block_text(&self) -> Option<&BlockText> {
+    pub(super) fn primary_block_text(&self) -> Option<&BlockText> {
         match_primary_block_text!(self)
     }
 

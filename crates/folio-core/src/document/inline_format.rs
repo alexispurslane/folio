@@ -146,21 +146,27 @@ fn try_peel_inward(text: &str, range: Range<usize>) -> Option<(WrapperLayer, Ran
     }
     if slice.starts_with('[')
         && slice.ends_with(')')
-        && let Some(mid) = slice.rfind("](")
-        && mid > 1
+        && let Some(mid_rel) = slice[1..].find(']')
+        && mid_rel > 0
+        && !slice[1..1 + mid_rel].contains('\n')
     {
-        let label_end = range.start + mid;
-        let url_start = label_end + 2;
-        let url_end = range.end - 1;
-        if !text[url_start..url_end].contains([')', '\n']) {
-            return Some((
-                WrapperLayer::Link {
-                    open_bracket: range.start..(range.start + 1),
-                    close_url: label_end..range.end,
-                    url_range: url_start..url_end,
-                },
-                (range.start + 1)..label_end,
-            ));
+        let mid = 1 + mid_rel;
+        if slice.as_bytes().get(mid + 1) == Some(&b'(') {
+            let label_end = range.start + mid;
+            let url_start = label_end + 2;
+            let url_end = range.end - 1;
+            if crate::markdown::find_link_destination_end(text.as_bytes(), url_start)
+                == Some(url_end)
+            {
+                return Some((
+                    WrapperLayer::Link {
+                        open_bracket: range.start..(range.start + 1),
+                        close_url: label_end..range.end,
+                        url_range: url_start..url_end,
+                    },
+                    (range.start + 1)..label_end,
+                ));
+            }
         }
     }
     None
@@ -220,12 +226,12 @@ fn try_peel_outward(text: &str, range: Range<usize>) -> Option<(WrapperLayer, Ra
         ));
     }
     if before.ends_with('[')
-        && let Some(after_paren) = after.strip_prefix("](")
-        && let Some(close_rel) = after_paren.find(')')
-        && !after_paren[..close_rel].contains('\n')
+        && !text[range.clone()].contains([']', '\n'])
+        && after.starts_with("](")
+        && let Some(url_end) =
+            crate::markdown::find_link_destination_end(text.as_bytes(), range.end + 2)
     {
         let url_start = range.end + 2;
-        let url_end = url_start + close_rel;
         let close_end = url_end + 1;
         return Some((
             WrapperLayer::Link {
@@ -273,6 +279,20 @@ fn rebuild_without_delimiters(
     rebuilt.push_str(&text[open.end..close.start]);
     rebuilt.push_str(&text[close.end..outer.end]);
     rebuilt
+}
+
+fn sanitize_inline_link_url(url: &str) -> String {
+    let trimmed = url.trim();
+    let mut out = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        match ch {
+            '\r' | '\n' => {}
+            '(' => out.push_str("%28"),
+            ')' => out.push_str("%29"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn normalize_single_block_range(doc: &DocumentBuffer, range: Range<DocPos>) -> Option<(usize, Range<usize>)> {
@@ -387,7 +407,7 @@ impl DocumentBuffer {
         url: &str,
         cursor_before: DocPos,
     ) -> (EditOutcome, Range<DocPos>) {
-        let clean_url = url.trim().replace(['\r', '\n'], "");
+        let clean_url = sanitize_inline_link_url(url);
         self.apply_inline_edit(range, cursor_before, |text, peeled| {
             let existing = peeled.layers.iter().find_map(|l| match l {
                 WrapperLayer::Link {

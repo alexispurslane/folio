@@ -326,6 +326,18 @@ fn write_opt_scalar_field(key: &str, value: &str, out: &mut String) {
     out.push('\n');
 }
 
+/// Formats a single non-canonical top-level YAML key/value pair into a canonical `extra_yaml`
+/// entry, returning `None` if `key` is a known frontmatter key or cannot form a valid YAML key.
+pub(crate) fn format_extra_yaml_entry(key: &str, value: &str) -> Option<String> {
+    if value.is_empty() || is_known_yaml_key(key) {
+        return None;
+    }
+    let mut out = String::new();
+    write_yaml_multiline_field(key, value, &mut out);
+    let trimmed = out.trim_end_matches('\n').to_owned();
+    is_valid_extra_yaml_entry(&trimmed).then_some(trimmed)
+}
+
 fn write_yaml_multiline_field(key: &str, value: &str, out: &mut String) {
     let can_block = value.contains('\n')
         && !value.contains('\r')
@@ -731,6 +743,8 @@ fn is_valid_extra_yaml_entry(entry: &str) -> bool {
 }
 
 pub(super) fn canonicalize_document_metadata(meta: &mut DocumentMetadata) {
+    meta.entities
+        .retain(|entry| !entry.canonical_name.trim().is_empty());
     meta.extra_yaml.retain_mut(|raw| {
         canonicalize_string_lf(raw);
         let mut lines: Vec<&str> = raw.split('\n').collect();
@@ -746,6 +760,12 @@ pub(super) fn canonicalize_document_metadata(meta: &mut DocumentMetadata) {
 }
 
 pub(super) fn check_document_metadata_invariants(meta: &DocumentMetadata) {
+    for entry in &meta.entities {
+        assert!(
+            !entry.canonical_name.trim().is_empty(),
+            "DocumentMetadata entity has empty canonical_name: {entry:?}"
+        );
+    }
     for entry in &meta.extra_yaml {
         assert!(
             is_valid_extra_yaml_entry(entry),
@@ -932,7 +952,7 @@ fn consume_yaml_entities(val_rest: &str, lines: &[&str], i: &mut usize) -> Vec<E
             .or_else(|| (trimmed == "-").then_some(""))
         {
             if let Some(entry) = current.take()
-                && !entry.canonical_name.is_empty()
+                && !entry.canonical_name.trim().is_empty()
             {
                 entries.push(entry);
             }
@@ -945,7 +965,7 @@ fn consume_yaml_entities(val_rest: &str, lines: &[&str], i: &mut usize) -> Vec<E
             *i += 1;
             let item_rest = after_dash.trim();
             if !item_rest.is_empty() {
-                apply_yaml_entity_kv(&mut next, item_rest, lines, i, indent);
+                apply_yaml_entity_kv(&mut next, item_rest, lines, i, indent + 2);
             }
             current = Some(next);
             continue;
@@ -957,7 +977,7 @@ fn consume_yaml_entities(val_rest: &str, lines: &[&str], i: &mut usize) -> Vec<E
     }
 
     if let Some(entry) = current
-        && !entry.canonical_name.is_empty()
+        && !entry.canonical_name.trim().is_empty()
     {
         entries.push(entry);
     }
@@ -1006,7 +1026,7 @@ fn consume_indented_yaml_list(
 ) -> Option<Vec<String>> {
     let start = *i;
     let mut items = Vec::new();
-    while let Some((_, trimmed)) = next_indented_yaml_line(lines, i, parent_indent + 1) {
+    while let Some((_, trimmed)) = next_indented_yaml_line(lines, i, parent_indent) {
         if let Some(rest) = trimmed.strip_prefix("- ") {
             items.push(parse_yaml_scalar(rest.trim()));
             *i += 1;

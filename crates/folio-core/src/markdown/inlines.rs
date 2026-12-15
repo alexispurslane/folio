@@ -507,6 +507,50 @@ fn find_closing_dollar_or_stop(bytes: &[u8], start: usize) -> Result<usize, usiz
     Err(bytes.len())
 }
 
+/// Scans a Markdown link destination starting at `url_start` (immediately after `](`) and
+/// returns the byte offset of the matching closing `)` (never crossing `\n` or `\r`).
+///
+/// Supports `<...>` angle-bracketed destinations as well as bare destinations with balanced
+/// parentheses up to nesting depth 32 and backslash-escaped `(` / `)`.
+pub(crate) fn find_link_destination_end(bytes: &[u8], url_start: usize) -> Option<usize> {
+    if bytes.get(url_start) == Some(&b'<') {
+        let mut j = url_start + 1;
+        while j < bytes.len() {
+            match bytes[j] {
+                b'\n' | b'\r' | b'<' => return None,
+                b'>' => return (bytes.get(j + 1) == Some(&b')')).then_some(j + 1),
+                _ => j += 1,
+            }
+        }
+        return None;
+    }
+
+    let mut j = url_start;
+    let mut depth = 0usize;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'\\' if j + 1 < bytes.len() => j += 2,
+            b'\n' | b'\r' => return None,
+            b'(' => {
+                depth += 1;
+                if depth > 32 {
+                    return None;
+                }
+                j += 1;
+            }
+            b')' => {
+                if depth == 0 {
+                    return Some(j);
+                }
+                depth -= 1;
+                j += 1;
+            }
+            _ => j += 1,
+        }
+    }
+    None
+}
+
 fn parse_bracket_paren(
     text: &str,
     open_bracket: usize,
@@ -519,9 +563,14 @@ fn parse_bracket_paren(
         return None;
     }
     let url_start = close_bracket + 2;
-    let url_end = cursors
+    let first_close = cursors
         .close_paren
         .next_from(url_start, |s| text[s..].find(')').map(|r| s + r))?;
+    let url_end = if !text[url_start..first_close].contains(['(', '<', '\\', '\n', '\r']) {
+        first_close
+    } else {
+        find_link_destination_end(text.as_bytes(), url_start)?
+    };
     Some((
         (open_bracket + 1)..close_bracket,
         url_start..url_end,

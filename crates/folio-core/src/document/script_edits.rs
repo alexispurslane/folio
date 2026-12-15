@@ -467,8 +467,19 @@ impl DocumentBuffer {
         }
 
         let mut next_data = self.block(block_idx).data.clone();
+        let allow_newlines = next_data.allows_internal_newlines();
         let active_text = next_data.primary_block_text_mut()?;
         let mut comments: Vec<BlockComment> = cur_ann.comments().to_vec();
+        if !allow_newlines {
+            for &idx in &alt_indices {
+                let raw = comments[idx].text.as_cow();
+                if let std::borrow::Cow::Owned(clean) =
+                    super::md_escape::collapse_line_breaks_to_space(&raw)
+                {
+                    comments[idx].text = BlockText::from(clean);
+                }
+            }
+        }
         rotate_alt_ring(active_text, &mut comments, &alt_indices, forward);
 
         let next_ann = BlockAnnotations::from_parts(cur_ann.flags(), comments);

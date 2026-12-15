@@ -1167,17 +1167,39 @@ fn entity_worker_buffer_switch_bulk_edit_noop_fingerprint_and_pending_fast_path(
     assert!(cache.full_sweep_count() > full_pre_bulk);
     assert!(cache.pass_b_sweep_count() > pb_pre_bulk);
 
-    // 4. Plain-prose fast-path preserves `revision` when switching empty doc_id while idle.
+    // 4. Plain-prose fast-path increments `revision` and notifies `on_published` when switching
+    //    empty `doc_id` while idle, while keeping revision unchanged on same-doc edits.
+    let fast_notified: Arc<std::sync::Mutex<Vec<(u64, u64)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let fn_cb = Arc::clone(&fast_notified);
+    worker.set_on_published(Arc::new(move |doc_id, rev| {
+        fn_cb.lock().expect("fast notify lock").push((doc_id, rev));
+    }));
     let plain1 = SharedDocument::new(10, DocumentBuffer::from_markdown("Plain one."), Arc::clone(&hub));
     hub.activate_document(10, plain1.snapshot(), 0..1);
     worker.wait_idle();
     let empty_rev = cache.snapshot().revision;
     assert!(empty_rev > 0);
+    fast_notified.lock().expect("fast notify lock").clear();
     let plain2 = SharedDocument::new(11, DocumentBuffer::from_markdown("Plain two."), Arc::clone(&hub));
     hub.activate_document(11, plain2.snapshot(), 0..1);
     worker.wait_idle();
     assert_eq!(cache.snapshot().doc_id, 11);
-    assert_eq!(cache.snapshot().revision, empty_rev);
+    assert!(
+        cache.snapshot().revision > empty_rev,
+        "switching to a different plain-prose doc_id must bump revision"
+    );
+    assert_eq!(
+        *fast_notified.lock().expect("fast notify lock"),
+        vec![(11, cache.snapshot().revision)]
+    );
+    // Same-doc plain prose edit keeps fast path zero-notification.
+    let same_doc_rev = cache.snapshot().revision;
+    plain2.edit(EditOrigin::User, |buf| {
+        let _ = buf.replace_range(DocPos::new(0, 0)..DocPos::new(0, 5), "Still", DocPos::ZERO);
+    });
+    worker.wait_idle();
+    assert_eq!(cache.snapshot().revision, same_doc_rev);
 
     // 5. Deterministic `has_pending_work()` == true check via `on_published` barrier, plus
     //    ensuring plain-prose fast path does NOT bypass pending work.

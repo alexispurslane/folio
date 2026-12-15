@@ -61,7 +61,10 @@ pub fn import_osf_xml(xml: &str) -> Result<DocumentBuffer, String> {
 // Bounded zero-extra-dep ZIP reader (Store method 0 + Deflate method 8)
 // =============================================================================
 
+const ZIP_FLAG_ENCRYPTED: u16 = 0x0001;
+
 struct ZipCentralEntry {
+    flags: u16,
     method: u16,
     crc32: u32,
     comp_size: u32,
@@ -132,6 +135,8 @@ fn find_document_xml_entry(bytes: &[u8]) -> Result<ZipCentralEntry, String> {
         if read_u32_le(bytes, cursor) != Some(ZIP_CENTRAL_SIG) {
             return Err("corrupt ZIP central directory header".to_owned());
         }
+        let flags = read_u16_le(bytes, cursor + 8)
+            .ok_or_else(|| "truncated ZIP central directory header".to_owned())?;
         let method = read_u16_le(bytes, cursor + 10)
             .ok_or_else(|| "truncated ZIP central directory header".to_owned())?;
         let crc32 = read_u32_le(bytes, cursor + 16)
@@ -172,6 +177,7 @@ fn find_document_xml_entry(bytes: &[u8]) -> Result<ZipCentralEntry, String> {
         let name_bytes = &bytes[name_start..name_end];
         let norm = normalize_zip_entry_name(&String::from_utf8_lossy(name_bytes));
         let entry = ZipCentralEntry {
+            flags,
             method,
             crc32,
             comp_size,
@@ -197,6 +203,9 @@ fn find_document_xml_entry(bytes: &[u8]) -> Result<ZipCentralEntry, String> {
 
 fn extract_fadein_document_xml(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let entry = find_document_xml_entry(bytes)?;
+    if (entry.flags & ZIP_FLAG_ENCRYPTED) != 0 {
+        return Err("encrypted Fade In archives are not supported".to_owned());
+    }
     if u64::from(entry.uncomp_size) > MAX_UNCOMPRESSED_BYTES {
         return Err(format!(
             "Fade In document.xml exceeds {} MiB uncompressed size limit",
@@ -207,6 +216,11 @@ fn extract_fadein_document_xml(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let local = entry.local_offset as usize;
     if read_u32_le(bytes, local) != Some(ZIP_LOCAL_SIG) {
         return Err("corrupt ZIP local file header for document.xml".to_owned());
+    }
+    let local_flags =
+        read_u16_le(bytes, local + 6).ok_or_else(|| "truncated ZIP local header".to_owned())?;
+    if (local_flags & ZIP_FLAG_ENCRYPTED) != 0 {
+        return Err("encrypted Fade In archives are not supported".to_owned());
     }
     let local_name_len = usize::from(
         read_u16_le(bytes, local + 26).ok_or_else(|| "truncated ZIP local header".to_owned())?,
@@ -263,6 +277,9 @@ fn decompress_zip_payload(
                     "Fade In document.xml exceeds {} MiB uncompressed size limit",
                     MAX_UNCOMPRESSED_BYTES / (1024 * 1024)
                 ));
+            }
+            if out.len() != declared_uncomp as usize {
+                return Err("corrupt deflated ZIP entry size mismatch".to_owned());
             }
             Ok(out)
         }

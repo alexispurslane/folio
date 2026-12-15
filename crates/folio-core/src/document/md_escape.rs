@@ -296,7 +296,7 @@ pub(super) fn write_escaped_table_cell(cell: &str, out: &mut String) {
 }
 
 /// Splits a GFM table row on unescaped `|` separators and unescapes `\|` and `\\` in each cell.
-pub(super) fn split_escaped_pipe_row(line: &str) -> Vec<String> {
+pub(crate) fn split_escaped_pipe_row(line: &str) -> Vec<String> {
     let mut trimmed = line.trim();
     if let Some(stripped) = trimmed.strip_prefix('|') {
         trimmed = stripped;

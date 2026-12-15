@@ -157,6 +157,8 @@ pub enum EditorCommand {
     SelectBackwardWord,
     SelectForwardBlock,
     SelectBackwardBlock,
+    SelectPageDown,
+    SelectPageUp,
 
     // Editing & Kill Ring
     DeleteForwardChar,
@@ -480,6 +482,8 @@ fn dispatch_common_unmodified(stroke: KeyStroke) -> KeyOutcome {
             Key::ArrowDown => return KeyOutcome::Command(EditorCommand::SelectNextLine),
             Key::Home => return KeyOutcome::Command(EditorCommand::SelectLineStart),
             Key::End => return KeyOutcome::Command(EditorCommand::SelectLineEnd),
+            Key::PageUp => return KeyOutcome::Command(EditorCommand::SelectPageUp),
+            Key::PageDown => return KeyOutcome::Command(EditorCommand::SelectPageDown),
             Key::Enter => return KeyOutcome::Command(EditorCommand::ExitBlockNewline),
             _ => {}
         }

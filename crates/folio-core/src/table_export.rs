@@ -97,7 +97,28 @@ fn is_excel_number(raw: &str) -> bool {
     if !unsigned.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
         return false;
     }
+    if count_significant_decimal_digits(unsigned) > 15 {
+        return false;
+    }
     raw.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+fn count_significant_decimal_digits(unsigned: &str) -> usize {
+    let mut seen_nonzero = false;
+    let mut count = 0usize;
+    for b in unsigned.bytes() {
+        if b == b'.' {
+            continue;
+        }
+        if !seen_nonzero {
+            if b == b'0' {
+                continue;
+            }
+            seen_nonzero = true;
+        }
+        count += 1;
+    }
+    count
 }
 
 fn escape_xml_text(s: &str) -> String {
@@ -109,6 +130,7 @@ fn escape_xml_text(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
+            '\u{fffe}' | '\u{ffff}' => {}
             c if (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r') => {}
             c => out.push(c),
         }
@@ -199,11 +221,14 @@ struct ZipEntryMeta<'a> {
 
 /// Encodes `(path, plain_bytes)` pairs into a deterministic DEFLATE-compressed ZIP archive.
 pub fn build_zip_archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let count = u16::try_from(entries.len()).expect("ZIP archive entry count exceeds u16::MAX");
     let mut out = Vec::new();
     let mut metas = Vec::with_capacity(entries.len());
 
     for &(name_str, plain) in entries {
         let name = name_str.as_bytes();
+        let name_len =
+            u16::try_from(name.len()).expect("ZIP archive entry name length exceeds u16::MAX");
         let mut crc_hasher = Crc::new();
         crc_hasher.update(plain);
         let crc = crc_hasher.sum();
@@ -212,9 +237,12 @@ pub fn build_zip_archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
         enc.write_all(plain).expect("deflate write to Vec");
         let compressed = enc.finish().expect("deflate finish");
 
-        let local_offset = out.len() as u32;
-        let comp_size = compressed.len() as u32;
-        let uncomp_size = plain.len() as u32;
+        let local_offset =
+            u32::try_from(out.len()).expect("ZIP archive local header offset exceeds u32::MAX");
+        let comp_size = u32::try_from(compressed.len())
+            .expect("ZIP archive compressed entry size exceeds u32::MAX");
+        let uncomp_size = u32::try_from(plain.len())
+            .expect("ZIP archive uncompressed entry size exceeds u32::MAX");
 
         // Local file header (PK\x03\x04)
         out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
@@ -226,7 +254,7 @@ pub fn build_zip_archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
         out.extend_from_slice(&crc.to_le_bytes());
         out.extend_from_slice(&comp_size.to_le_bytes());
         out.extend_from_slice(&uncomp_size.to_le_bytes());
-        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // extra len
         out.extend_from_slice(name);
         out.extend_from_slice(&compressed);
@@ -240,8 +268,11 @@ pub fn build_zip_archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
         });
     }
 
-    let cd_offset = out.len() as u32;
+    let cd_offset =
+        u32::try_from(out.len()).expect("ZIP archive central directory offset exceeds u32::MAX");
     for meta in &metas {
+        let name_len =
+            u16::try_from(meta.name.len()).expect("ZIP archive entry name length exceeds u16::MAX");
         // Central directory file header (PK\x01\x02)
         out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
         out.extend_from_slice(&20u16.to_le_bytes()); // version made by
@@ -253,7 +284,7 @@ pub fn build_zip_archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
         out.extend_from_slice(&meta.crc.to_le_bytes());
         out.extend_from_slice(&meta.comp_size.to_le_bytes());
         out.extend_from_slice(&meta.uncomp_size.to_le_bytes());
-        out.extend_from_slice(&(meta.name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // extra len
         out.extend_from_slice(&0u16.to_le_bytes()); // comment len
         out.extend_from_slice(&0u16.to_le_bytes()); // disk number start
@@ -263,8 +294,8 @@ pub fn build_zip_archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
         out.extend_from_slice(meta.name);
     }
 
-    let cd_size = (out.len() as u32) - cd_offset;
-    let count = metas.len() as u16;
+    let cd_end = u32::try_from(out.len()).expect("ZIP archive total size exceeds u32::MAX");
+    let cd_size = cd_end - cd_offset;
     // End of central directory record (PK\x05\x06)
     out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes()); // disk num

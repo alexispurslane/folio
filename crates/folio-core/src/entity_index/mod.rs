@@ -1153,6 +1153,12 @@ impl EntityIndexWorker {
             guard = cvar.wait(guard).expect("entity index idle wait");
         }
     }
+    fn notify_published(&self, doc_id: u64, rev: u64) {
+        let cb = self.on_published.read().ok().and_then(|g| g.clone());
+        if let Some(cb) = cb {
+            cb(doc_id, rev);
+        }
+    }
 }
 
 impl DocIndexSubscriber for EntityIndexWorker {
@@ -1166,11 +1172,12 @@ impl DocIndexSubscriber for EntityIndexWorker {
             let cur = self.cache.snapshot.load();
             if cur.is_empty() {
                 if cur.doc_id != event.doc_id {
-                    self.cache.snapshot.store(Arc::new(EntityIndexSnapshot {
+                    let rev = self.cache.store_snapshot(EntityIndexSnapshot {
                         doc_id: event.doc_id,
-                        revision: cur.revision,
+                        doc_version: event.snapshot.version(),
                         ..EntityIndexSnapshot::default()
-                    }));
+                    });
+                    self.notify_published(event.doc_id, rev);
                 }
                 return;
             }

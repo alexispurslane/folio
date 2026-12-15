@@ -251,10 +251,14 @@ impl DocumentBuffer {
                 if b >= self.block_count() {
                     continue;
                 }
+                if matches!(self.block(b).data, BlockData::DocumentMetadata(_)) {
+                    continue;
+                }
                 let len = self.block_text_len(b);
                 if range.start > range.end || range.end > len {
                     continue;
                 }
+                let floored = self.clamp_and_floor_block_range(b, range.clone());
                 let is_structured = matches!(
                     self.block(b).data,
                     BlockData::Table { .. } | BlockData::Image { .. } | BlockData::Video { .. }
@@ -273,14 +277,14 @@ impl DocumentBuffer {
                 } else {
                     super::md_escape::collapse_line_breaks_to_space(replacement)
                 };
-                let removed = self.apply_edit_text(b, range.clone(), &clean);
+                let removed = self.apply_edit_text(b, floored.clone(), &clean);
                 min_b = min_b.min(b);
                 max_b = max_b.max(b + 1);
-                cursor_after = DocPos::new(b, range.start + clean.len());
+                cursor_after = DocPos::new(b, floored.start + clean.len());
                 if !is_structured {
                     undo_edits.push(TextEditUndo {
                         block_idx: b,
-                        byte_start: range.start,
+                        byte_start: floored.start,
                         removed,
                         inserted: clean.into_owned(),
                     });

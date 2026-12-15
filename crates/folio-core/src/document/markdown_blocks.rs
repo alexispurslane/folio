@@ -13,7 +13,7 @@ use super::script_md::{
     parse_script_block_body, parse_text_block_body,
 };
 use super::video_md::parse_video_markdown;
-use std::thread;
+use crate::block_eval::BlockEvalPool;
 
 /// Minimum UTF-8 byte length before `parse_markdown_to_blocks` fans out across worker threads.
 const PARALLEL_MD_MIN_BYTES: usize = 128 * 1024;
@@ -116,16 +116,9 @@ pub fn parse_markdown_to_annotated_blocks(md: &str) -> Vec<AnnotatedBlock> {
         return parse_markdown_to_annotated_blocks_sequential(md);
     }
 
-    let per_chunk: Vec<Vec<AnnotatedBlock>> = thread::scope(|scope| {
-        let handles: Vec<_> = chunks
-            .into_iter()
-            .map(|slice| scope.spawn(move || parse_markdown_slice_annotated(slice)))
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("markdown parse worker"))
-            .collect()
-    });
+    let owned_chunks: Vec<String> = chunks.into_iter().map(str::to_owned).collect();
+    let per_chunk: Vec<Vec<AnnotatedBlock>> = BlockEvalPool::global()
+        .map_parallel(owned_chunks, |slice| parse_markdown_slice_annotated(&slice));
 
     let total: usize = per_chunk.iter().map(Vec::len).sum::<usize>() + usize::from(leading_meta.is_some());
     if total == 0 {
@@ -163,10 +156,7 @@ pub(super) fn parallel_worker_count(byte_len: usize) -> usize {
     if byte_len < PARALLEL_MD_MIN_BYTES {
         return 1;
     }
-    let avail = thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
-        .clamp(1, 32);
+    let avail = BlockEvalPool::global().worker_count();
     avail.min((byte_len / (PARALLEL_MD_MIN_BYTES / 2)).max(1))
 }
 

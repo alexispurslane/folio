@@ -615,8 +615,8 @@ fn parse_title_page(input: &str) -> (Option<DocumentMetadata>, &str) {
         return (None, input);
     }
 
-    let mut meta = DocumentMetadata::default();
-    let mut current_key: Option<String> = None;
+    let mut entries: Vec<(String, String)> = Vec::new();
+    let mut has_known_key = false;
     let mut offset = 0usize;
 
     for raw_line in input.split('\n') {
@@ -626,16 +626,33 @@ fn parse_title_page(input: &str) -> (Option<DocumentMetadata>, &str) {
             break;
         }
         if let Some((key, value)) = split_title_kv(raw_line) {
-            set_title_field(&mut meta, &key, value.trim());
-            current_key = Some(key);
+            if TITLE_PAGE_KEYS.contains(&key.as_str()) {
+                has_known_key = true;
+            }
+            entries.push((key, value.trim().to_owned()));
         } else if (raw_line.starts_with("   ") || raw_line.starts_with('\t'))
-            && let Some(ref key) = current_key
+            && let Some((_, last_val)) = entries.last_mut()
         {
-            append_title_field(&mut meta, key, raw_line.trim());
+            let trimmed = raw_line.trim();
+            if !trimmed.is_empty() {
+                if !last_val.is_empty() {
+                    last_val.push('\n');
+                }
+                last_val.push_str(trimmed);
+            }
         } else {
             return (None, input);
         }
         offset += advance;
+    }
+
+    if !has_known_key {
+        return (None, input);
+    }
+
+    let mut meta = DocumentMetadata::default();
+    for (key, value) in entries {
+        apply_title_field(&mut meta, &key, &value);
     }
 
     let rest = &input[offset.min(input.len())..];
@@ -651,15 +668,24 @@ fn split_title_kv(line: &str) -> Option<(String, &str)> {
         return None;
     }
     let colon = line.find(':')?;
-    let key = line[..colon].trim().to_ascii_lowercase();
-    if TITLE_PAGE_KEYS.contains(&key.as_str()) {
-        Some((key, &line[colon + 1..]))
-    } else {
-        None
+    let raw_key = line[..colon].trim();
+    if raw_key.is_empty()
+        || !raw_key.bytes().any(|b| b.is_ascii_alphanumeric())
+        || !raw_key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'_' | b'-'))
+    {
+        return None;
     }
+    let key = raw_key
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    Some((key, &line[colon + 1..]))
 }
 
-fn set_title_field(meta: &mut DocumentMetadata, key: &str, val: &str) {
+fn apply_title_field(meta: &mut DocumentMetadata, key: &str, val: &str) {
     if val.is_empty() {
         return;
     }
@@ -668,31 +694,22 @@ fn set_title_field(meta: &mut DocumentMetadata, key: &str, val: &str) {
         "subtitle" => meta.subtitle = val.to_owned(),
         "credit" => meta.credit = val.to_owned(),
         "author" | "authors" => meta.author = val.to_owned(),
+        "affiliation" | "institute" => meta.affiliation = val.to_owned(),
+        "email" => meta.email = val.to_owned(),
+        "orcid" => meta.orcid = val.to_owned(),
+        "website" | "url" => meta.website = val.to_owned(),
         "draft" => meta.draft = val.to_owned(),
-        "draft date" | "date" => meta.date = val.to_owned(),
+        "draft date" | "draft_date" | "draft-date" | "date" => meta.date = val.to_owned(),
         "contact" => meta.contact = val.to_owned(),
-        _ => {}
+        "notes" | "abstract" => meta.abstract_text = val.to_owned(),
+        "keywords" => meta.keywords = val.to_owned(),
+        other => {
+            let yaml_key = other.replace(' ', "_");
+            if let Some(entry) = crate::document::format_extra_yaml_entry(&yaml_key, val) {
+                meta.extra_yaml.push(entry);
+            }
+        }
     }
-}
-
-fn append_title_field(meta: &mut DocumentMetadata, key: &str, val: &str) {
-    if val.is_empty() {
-        return;
-    }
-    let slot = match key {
-        "title" => &mut meta.title,
-        "subtitle" => &mut meta.subtitle,
-        "credit" => &mut meta.credit,
-        "author" | "authors" => &mut meta.author,
-        "draft" => &mut meta.draft,
-        "draft date" | "date" => &mut meta.date,
-        "contact" => &mut meta.contact,
-        _ => return,
-    };
-    if !slot.is_empty() {
-        slot.push('\n');
-    }
-    slot.push_str(val);
 }
 
 fn split_boneyard_segments(body: &str) -> Vec<(bool, &str)> {

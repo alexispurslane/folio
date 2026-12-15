@@ -305,6 +305,7 @@ impl EditorSession {
             let prefix = &block_text[..range.start.offset.min(block_text.len())];
             if let Some(sr) =
                 crate::compute_smart_typography(&doc.block(block_idx).data, prefix, text)
+                && (range.start == range.end || sr.replace_back_bytes == 0)
             {
                 self.isearch = None;
                 self.last_was_kill = false;
@@ -369,6 +370,8 @@ impl EditorSession {
                 | EditorCommand::SelectPreviousLine
                 | EditorCommand::PageDown
                 | EditorCommand::PageUp
+                | EditorCommand::SelectPageDown
+                | EditorCommand::SelectPageUp
         );
         let is_yank_cmd = matches!(cmd, EditorCommand::Yank | EditorCommand::YankPop);
         let is_isearch_cmd = matches!(
@@ -523,6 +526,14 @@ impl EditorSession {
             EditorCommand::SelectPreviousLine => {
                 self.ensure_shift_mark();
                 self.move_vertical(doc, -1);
+            }
+            EditorCommand::SelectPageDown => {
+                self.ensure_shift_mark();
+                self.move_vertical(doc, 16);
+            }
+            EditorCommand::SelectPageUp => {
+                self.ensure_shift_mark();
+                self.move_vertical(doc, -16);
             }
             EditorCommand::SetMark => {
                 self.mark = Some(self.cursor);
@@ -697,13 +708,17 @@ impl EditorSession {
             || self.cursor.offset < doc.block_text_len(self.cursor.block)
         {
             // At end of line/block, kill the newline / join next block (Emacs C-k).
-            self.kill_ring.push("\n".to_owned(), prev_was_kill, false);
+            let prev_version = doc.version();
             let out = doc.smart_delete_forward(self.cursor, None);
             self.cursor = out.new_cursor;
             self.clear_selection();
-            return CommandEffect::CopiedToClipboard(
-                self.kill_ring.current().unwrap_or("\n").to_owned(),
-            );
+            if out.version != prev_version {
+                self.kill_ring.push("\n".to_owned(), prev_was_kill, false);
+                return CommandEffect::CopiedToClipboard(
+                    self.kill_ring.current().unwrap_or("\n").to_owned(),
+                );
+            }
+            self.last_was_kill = false;
         }
         CommandEffect::Handled
     }
@@ -945,6 +960,15 @@ impl EditorSession {
     }
 }
 
+/// Maximum number of empty/non-word blocks scanned in one `step_word_forward`/`backward` call,
+/// keeping UI-thread word navigation O(viewport) on giant documents.
+const MAX_WORD_STEP_BLOCKS: usize = 64;
+
+#[inline]
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
 /// Returns the word byte range surrounding `offset` inside `text` (used for double-click selection).
 pub fn word_range_at(text: &str, offset: usize) -> Range<usize> {
     if text.is_empty() {
@@ -956,14 +980,13 @@ pub fn word_range_at(text: &str, offset: usize) -> Range<usize> {
     } else {
         off
     };
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    let target_is_word = text[pivot..].chars().next().is_some_and(is_word);
+    let target_is_word = text[pivot..].chars().next().is_some_and(is_word_char);
 
     let mut start = pivot;
     while start > 0 {
         let p = prev_char_boundary(text, start);
         let ch = text[p..start].chars().next().unwrap_or(' ');
-        if is_word(ch) == target_is_word
+        if is_word_char(ch) == target_is_word
             && !ch.is_whitespace() == !text[pivot..].chars().next().unwrap_or(' ').is_whitespace()
         {
             start = p;
@@ -975,7 +998,7 @@ pub fn word_range_at(text: &str, offset: usize) -> Range<usize> {
     while end < text.len() {
         let n = next_char_boundary(text, end);
         let ch = text[end..n].chars().next().unwrap_or(' ');
-        if is_word(ch) == target_is_word
+        if is_word_char(ch) == target_is_word
             && !ch.is_whitespace() == !text[pivot..].chars().next().unwrap_or(' ').is_whitespace()
         {
             end = n;
@@ -1014,18 +1037,23 @@ pub fn step_char_backward(doc: &DocumentBuffer, pos: DocPos) -> DocPos {
 pub fn step_word_forward(doc: &DocumentBuffer, pos: DocPos) -> DocPos {
     let mut cur = doc.clamp_pos(pos);
     let mut moved_word = false;
+    let mut blocks_scanned = 0usize;
     loop {
         let rope = doc.block_rope(cur.block);
         let total = rope.len_chars();
         let mut ch = rope.byte_to_char(cur.offset.min(rope.len_bytes()));
-        while ch < total && !rope.char(ch).is_alphanumeric() {
+        while ch < total && !is_word_char(rope.char(ch)) {
             ch += 1;
         }
-        while ch < total && rope.char(ch).is_alphanumeric() {
+        while ch < total && is_word_char(rope.char(ch)) {
             moved_word = true;
             ch += 1;
         }
-        if moved_word || cur.block + 1 >= doc.block_count() {
+        blocks_scanned += 1;
+        if moved_word
+            || cur.block + 1 >= doc.block_count()
+            || blocks_scanned >= MAX_WORD_STEP_BLOCKS
+        {
             return DocPos::new(cur.block, rope.char_to_byte(ch));
         }
         cur = DocPos::new(cur.block + 1, 0);
@@ -1035,17 +1063,19 @@ pub fn step_word_forward(doc: &DocumentBuffer, pos: DocPos) -> DocPos {
 pub fn step_word_backward(doc: &DocumentBuffer, pos: DocPos) -> DocPos {
     let mut cur = doc.clamp_pos(pos);
     let mut moved_word = false;
+    let mut blocks_scanned = 0usize;
     loop {
         let rope = doc.block_rope(cur.block);
         let mut ch = rope.byte_to_char(cur.offset.min(rope.len_bytes()));
-        while ch > 0 && !rope.char(ch - 1).is_alphanumeric() {
+        while ch > 0 && !is_word_char(rope.char(ch - 1)) {
             ch -= 1;
         }
-        while ch > 0 && rope.char(ch - 1).is_alphanumeric() {
+        while ch > 0 && is_word_char(rope.char(ch - 1)) {
             moved_word = true;
             ch -= 1;
         }
-        if moved_word || cur.block == 0 {
+        blocks_scanned += 1;
+        if moved_word || cur.block == 0 || blocks_scanned >= MAX_WORD_STEP_BLOCKS {
             return DocPos::new(cur.block, rope.char_to_byte(ch));
         }
         let prev = cur.block - 1;
@@ -1133,15 +1163,32 @@ fn find_in_slice(
         let s = range.start + rel;
         return Some(s..(s + nb.len()));
     }
-    let lower = sub.to_lowercase();
+    let mut lower = String::with_capacity(sub.len());
+    let mut lower_to_orig: Vec<usize> = Vec::with_capacity(sub.len() + 1);
+    for (orig_idx, ch) in sub.char_indices() {
+        let mut buf = [0u8; 4];
+        for lc in ch.to_lowercase() {
+            let encoded = lc.encode_utf8(&mut buf);
+            for _ in 0..encoded.len() {
+                lower_to_orig.push(orig_idx);
+            }
+            lower.push_str(encoded);
+        }
+    }
+    lower_to_orig.push(sub.len());
+
     let rel = if reverse {
         lower.rfind(needle_lower)
     } else {
         lower.find(needle_lower)
     }?;
-    let s = floor_char_boundary(text, range.start + rel);
-    let e = floor_char_boundary(text, (s + needle_lower.len()).min(text.len()));
-    Some(s..e)
+    let rel_end = rel + needle_lower.len();
+    let orig_start = lower_to_orig[rel];
+    let mut orig_end = lower_to_orig[rel_end];
+    if rel_end > rel && rel_end < lower.len() && orig_end == lower_to_orig[rel_end - 1] {
+        orig_end = next_char_boundary(sub, orig_end);
+    }
+    Some((range.start + orig_start)..(range.start + orig_end))
 }
 
 fn find_forward(doc: &DocumentBuffer, needle: &str, from: DocPos) -> Option<Range<DocPos>> {

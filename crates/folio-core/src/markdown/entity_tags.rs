@@ -51,9 +51,9 @@ pub fn detect_active_entity_trigger(
         return None;
     }
 
-    // Reject triggers inside inline code spans (odd backticks before `[[`).
-    let backticks_before = before[..open].bytes().filter(|&b| b == b'`').count();
-    if backticks_before % 2 == 1 {
+    // Reject triggers inside open inline code or math spans (respecting backslash escapes and
+    // multi-backtick code delimiters).
+    if crate::document::in_open_code_or_math_span(&before[..open]) {
         return None;
     }
 

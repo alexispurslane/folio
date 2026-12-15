@@ -22,10 +22,10 @@ pub struct SmartReplacement {
 
 /// Computes an optional smart quote or en/em dash replacement for one live-typed character.
 ///
-/// Skips non-prose blocks (`Code`, `Latex`, `DocumentMetadata`, `Divider`, `Image`, `Video`,
-/// `BibliographyEntry`) and protected inline Markdown syntax spans (inline code backticks,
-/// inline math `$...$`, link URLs `](...)`, citation brackets `[@...]`, `<...>` autolinks,
-/// and backslash-escaped punctuation).
+/// Skips non-prose blocks (`Code`, `Latex`, `Table`, `DocumentMetadata`, `Divider`, `Image`,
+/// `Video`, `BibliographyEntry`) and protected inline Markdown syntax spans (inline code
+/// backticks, inline math `$...$`, link URLs `](...)`, citation brackets `[@...]`, `<...>`
+/// autolinks, and backslash-escaped punctuation).
 pub fn compute_smart_typography(
     block_data: &BlockData,
     prefix_before_caret: &str,
@@ -80,7 +80,6 @@ fn block_supports_smart_typography(data: &BlockData) -> bool {
             | BlockData::Callout { .. }
             | BlockData::BulletItem { .. }
             | BlockData::NumberedItem { .. }
-            | BlockData::Table { .. }
             | BlockData::Script { .. }
     )
 }
@@ -134,7 +133,7 @@ fn has_odd_trailing_backslashes(s: &str) -> bool {
     count % 2 == 1
 }
 
-fn in_open_code_or_math_span(prefix: &str) -> bool {
+pub(crate) fn in_open_code_or_math_span(prefix: &str) -> bool {
     let bytes = prefix.as_bytes();
     let mut i = 0usize;
     let mut code_ticks: usize = 0;

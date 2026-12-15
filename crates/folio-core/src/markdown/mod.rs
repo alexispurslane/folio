@@ -15,6 +15,7 @@ pub use entity_tags::{
     EntityTagRange, EntityTrigger, detect_active_entity_trigger, parse_entity_tags,
     strip_entity_tags_to_display, try_parse_entity_tag_at,
 };
+pub(crate) use inlines::find_link_destination_end;
 pub use inlines::parse_inlines;
 pub use link_target::{
     ResolvedLinkTarget, resolve_link_target, should_open_local_path_in_folio,
@@ -410,9 +411,8 @@ pub fn detect_active_citation_trigger(
     }
     let before = &block_text[..cursor];
     let open = before.rfind("[@")?;
-    // Do not trigger citation autocomplete when `[@` sits inside an inline code span (odd backticks).
-    let backticks_before = before[..open].bytes().filter(|&b| b == b'`').count();
-    if backticks_before % 2 == 1 {
+    // Do not trigger citation autocomplete when `[@` sits inside an open inline code or math span.
+    if crate::document::in_open_code_or_math_span(&before[..open]) {
         return None;
     }
     let query = &before[open + 2..];
@@ -892,13 +892,7 @@ fn try_parse_gfm_table(trimmed: &str) -> Option<BlockKind> {
 }
 
 fn split_table_row(line: &str) -> Vec<String> {
-    let trimmed = line.trim();
-    let inner = trimmed
-        .strip_prefix('|')
-        .unwrap_or(trimmed)
-        .strip_suffix('|')
-        .unwrap_or(trimmed.strip_prefix('|').unwrap_or(trimmed));
-    inner.split('|').map(|c| c.trim().to_owned()).collect()
+    crate::document::split_escaped_pipe_row(line)
 }
 
 fn try_parse_footnote_def(block_text: &str) -> Option<(String, usize)> {

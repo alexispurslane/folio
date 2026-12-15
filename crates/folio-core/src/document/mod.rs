@@ -41,11 +41,12 @@ pub use flags::{
     unescape_folio_comment_body, write_block_annotations_markdown,
 };
 pub use inline_format::{ActiveInlineFormats, InlineFormatKind};
-pub(crate) use md_escape::collapse_line_breaks_to_space;
+pub(crate) use md_escape::{collapse_line_breaks_to_space, split_escaped_pipe_row};
 pub use markdown_blocks::{
     parse_markdown_to_annotated_blocks, parse_markdown_to_annotated_blocks_sequential,
     parse_markdown_to_blocks, parse_markdown_to_blocks_sequential,
 };
+pub(crate) use metadata::format_extra_yaml_entry;
 pub use metadata::{
     DOCUMENT_METADATA_HEIGHT_PX, DocumentMetadata, DocumentMetadataField, EntityCategory,
     EntityEntry, parse_yaml_frontmatter, split_leading_frontmatter, write_yaml_frontmatter,
@@ -53,6 +54,7 @@ pub use metadata::{
 pub use script::{
     DualDialogueSpan, ScriptElementKind, detect_dual_dialogue_pair, is_auto_transition,
 };
+pub(crate) use smart_typography::in_open_code_or_math_span;
 pub use smart_typography::{SmartReplacement, compute_smart_typography, in_citation_or_link_url};
 pub use video_md::{format_video_markdown, is_video_path, parse_video_markdown};
 pub use text_utils::{
@@ -627,23 +629,14 @@ impl DocumentBuffer {
         }
 
         // Phase 1: Parse slices and compute block word counts, citations, and heights in parallel.
-        let mut prepared: Vec<Vec<PreparedBlock>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = slices
-                .into_iter()
-                .map(|slice| {
-                    scope.spawn(move || {
-                        markdown_blocks::parse_markdown_slice_annotated(slice)
-                            .into_iter()
-                            .map(prepare_block)
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("markdown parse worker"))
-                .collect()
-        });
+        let owned_slices: Vec<String> = slices.into_iter().map(str::to_owned).collect();
+        let mut prepared: Vec<Vec<PreparedBlock>> =
+            BlockEvalPool::global().map_parallel(owned_slices, |slice| {
+                markdown_blocks::parse_markdown_slice_annotated(&slice)
+                    .into_iter()
+                    .map(prepare_block)
+                    .collect::<Vec<_>>()
+            });
         if let Some(meta_block) = leading_meta {
             prepared.insert(0, vec![prepare_block(meta_block)]);
         }
@@ -843,11 +836,20 @@ impl DocumentBuffer {
     pub fn push_block_comment(
         &mut self,
         block_idx: usize,
-        comment: BlockComment,
+        mut comment: BlockComment,
         cursor_before: DocPos,
     ) -> bool {
         if comment.flags.is_empty() || !comment.text.has_non_whitespace() {
             return false;
+        }
+        if block_idx < self.block_count()
+            && comment.flags.contains(BlockFlags::ALT)
+            && !self.block(block_idx).data.allows_internal_newlines()
+        {
+            let raw = comment.text.as_cow();
+            if let Cow::Owned(clean) = collapse_line_breaks_to_space(&raw) {
+                comment.text = BlockText::from(clean);
+            }
         }
         self.mutate_block_annotations(block_idx, cursor_before, |ann| {
             ann.push_comment(comment);
@@ -862,7 +864,20 @@ impl DocumentBuffer {
         text: impl Into<BlockText>,
         cursor_before: DocPos,
     ) -> bool {
-        let body = text.into();
+        let mut body = text.into();
+        if block_idx < self.block_count()
+            && !self.block(block_idx).data.allows_internal_newlines()
+            && self
+                .block_annotations_at(block_idx)
+                .comments()
+                .get(comment_idx)
+                .is_some_and(|c| c.flags.contains(BlockFlags::ALT))
+        {
+            let raw = body.as_cow();
+            if let Cow::Owned(clean) = collapse_line_breaks_to_space(&raw) {
+                body = BlockText::from(clean);
+            }
+        }
         self.mutate_block_annotations(block_idx, cursor_before, |ann| {
             let _ = ann.update_comment_text(comment_idx, body);
         })
@@ -874,9 +889,25 @@ impl DocumentBuffer {
         &mut self,
         block_idx: usize,
         comment_idx: usize,
-        updated: BlockComment,
+        mut updated: BlockComment,
         cursor_before: DocPos,
     ) -> bool {
+        let is_alt = updated.flags.contains(BlockFlags::ALT)
+            || (block_idx < self.block_count()
+                && self
+                    .block_annotations_at(block_idx)
+                    .comments()
+                    .get(comment_idx)
+                    .is_some_and(|c| c.flags.contains(BlockFlags::ALT)));
+        if block_idx < self.block_count()
+            && is_alt
+            && !self.block(block_idx).data.allows_internal_newlines()
+        {
+            let raw = updated.text.as_cow();
+            if let Cow::Owned(clean) = collapse_line_breaks_to_space(&raw) {
+                updated.text = BlockText::from(clean);
+            }
+        }
         self.mutate_block_annotations(block_idx, cursor_before, |ann| {
             let _ = ann.update_comment(comment_idx, updated.author.as_deref(), updated.text);
         })
@@ -1215,15 +1246,35 @@ impl DocumentBuffer {
         });
     }
 
+    pub(super) fn clamp_and_floor_block_range(
+        &self,
+        block_idx: usize,
+        byte_range: Range<usize>,
+    ) -> Range<usize> {
+        let data = &self.block(block_idx).data;
+        if let Some(bt) = data.primary_block_text() {
+            let len = bt.len_bytes();
+            let start = bt.floor_char_boundary(byte_range.start.min(len));
+            let end = bt.floor_char_boundary(byte_range.end.min(len)).max(start);
+            return start..end;
+        }
+        let text = data.editable_text();
+        let len = text.len();
+        let start = floor_char_boundary(&text, byte_range.start.min(len));
+        let end = floor_char_boundary(&text, byte_range.end.min(len)).max(start);
+        start..end
+    }
+
     pub(super) fn apply_edit_text(
         &mut self,
         block_idx: usize,
         byte_range: Range<usize>,
         replacement: &str,
     ) -> String {
+        let floored = self.clamp_and_floor_block_range(block_idx, byte_range);
         let next_gen = alloc_block_generation();
-        let edit_start = byte_range.start;
-        let edit_end = byte_range.end;
+        let edit_start = floored.start;
+        let edit_end = floored.end;
         let inserted_len = replacement.len();
         let (block_id, removed) = self
             .tree
@@ -1231,7 +1282,7 @@ impl DocumentBuffer {
                 let id = b.id;
                 let (rem, delta) = b
                     .data
-                    .replace_editable_range_incremental(byte_range, replacement);
+                    .replace_editable_range_incremental(floored, replacement);
                 b.word_count = match delta {
                     Some(d) => (b.word_count as isize + d).max(0) as usize,
                     None => b.data.count_words(),

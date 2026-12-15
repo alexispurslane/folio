@@ -191,11 +191,16 @@ impl BlockText {
         }
     }
 
-    /// Returns the line count matching `ropey::Rope::len_lines` (`>= 1`).
+    /// Returns the LF-delimited line count (`>= 1`) identically for `Compact` and `Rope`.
     pub fn len_lines(&self) -> usize {
         match &self.repr {
             BlockTextRepr::Compact(s) => 1 + s.bytes().filter(|&b| b == b'\n').count(),
-            BlockTextRepr::Rope(r) => r.len_lines(),
+            BlockTextRepr::Rope(r) => {
+                1 + r
+                    .chunks()
+                    .map(|chunk| chunk.bytes().filter(|&b| b == b'\n').count())
+                    .sum::<usize>()
+            }
         }
     }
 

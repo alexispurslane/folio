@@ -105,7 +105,13 @@ pub fn should_open_local_path_in_folio(
             return false;
         }
     }
-    sample_bytes.is_some_and(|bytes| !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok())
+    sample_bytes.is_some_and(|bytes| {
+        !bytes.contains(&0)
+            && match std::str::from_utf8(bytes) {
+                Ok(_) => true,
+                Err(err) => err.error_len().is_none(),
+            }
+    })
 }
 
 fn unwrap_angle_destination(s: &str) -> &str {
