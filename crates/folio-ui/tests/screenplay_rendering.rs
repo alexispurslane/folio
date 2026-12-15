@@ -1172,16 +1172,20 @@ fn focus_filter_flag_labels_pluralization_stepping_and_uncached_speaker_scan() {
         assert!(ui.find("SILENT (1 line)").is_ok());
     }
 
-    // Exercise revision == 0 guard in cached_speaker_bar_counts (matching doc_id, no pending work, revision == 0).
+    // Exercise cold-cache fallback in cached_entity_bar_counts when entity_cache has not indexed
+    // the tab's document yet (after F-23, initial pure-prose boot publishes revision == 1).
     let dir_prose = TempDir::new().expect("tempdir");
     let mut prose_app = boot_app_with_blocks(&dir_prose, vec![BlockData::text("Pure prose.")]);
     prose_app.flush_background_workers_sync();
-    assert_eq!(prose_app.services.entity_cache.revision(), 0);
+    assert_eq!(prose_app.services.entity_cache.revision(), 1);
     let p_pane = prose_app.workspace.focused_pane;
     let p_tab = prose_app.workspace.active_tab_of(p_pane).unwrap().tab_id;
-    let p_doc_id = prose_app.tab_models[&p_tab].doc_id;
-    prose_app.tab_models.get_mut(&p_tab).unwrap().doc =
-        folio_core::SharedDocument::new(p_doc_id, one_line_mara, hub_isolated);
+    let unindexed_doc_id = prose_app.tab_models[&p_tab].doc_id + 100;
+    {
+        let tab = prose_app.tab_models.get_mut(&p_tab).unwrap();
+        tab.doc_id = unindexed_doc_id;
+        tab.doc = folio_core::SharedDocument::new(unindexed_doc_id, one_line_mara, hub_isolated);
+    }
     let _ = prose_app.update(Message::SetFocusFilter(FocusFilter::Entity {
         canonical_name: "MARA".into(),
     }));
@@ -1189,7 +1193,7 @@ fn focus_filter_flag_labels_pluralization_stepping_and_uncached_speaker_scan() {
         let mut ui = Simulator::with_size(iced::Settings::default(), Size::new(1280.0, 800.0), prose_app.view());
         assert!(
             ui.find("MARA (1 line)").is_ok(),
-            "revision == 0 must bypass empty script_cache and fall back to scanning tab.doc"
+            "unindexed doc_id must bypass entity_cache and fall back to scanning tab.doc"
         );
     }
 }

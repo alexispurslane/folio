@@ -253,7 +253,7 @@ impl FolioApp {
         record_palette_usage(&mut self.settings.command_palette_usage, id, now);
         self.persist_settings();
         let msg = command_to_message(id, &ctx);
-        self.update(msg)
+        self.dispatch_update(msg)
     }
 
     fn handle_palette_panel_toggle(&mut self, target: PanelTarget) -> Task<Message> {
@@ -274,9 +274,9 @@ impl FolioApp {
 
     fn toggle_left_drawer_target(&mut self, drawer: LeftDrawer) -> Task<Message> {
         if self.settings.panels.outline_open && self.settings.left_drawer_tab == drawer {
-            return self.update(Message::ToggleOutline);
+            return self.dispatch_update(Message::ToggleOutline);
         }
-        self.update(Message::SelectLeftDrawer(drawer))
+        self.dispatch_update(Message::SelectLeftDrawer(drawer))
     }
 
     fn toggle_search_drawer_mode(&mut self, mode: SearchPanelMode) -> Task<Message> {
@@ -284,18 +284,18 @@ impl FolioApp {
             && self.settings.left_drawer_tab == LeftDrawer::Search
             && self.search.mode == mode
         {
-            return self.update(Message::ToggleOutline);
+            return self.dispatch_update(Message::ToggleOutline);
         }
-        self.update(Message::OpenSearchPanel {
+        self.dispatch_update(Message::OpenSearchPanel {
             replace: mode == SearchPanelMode::Replace,
         })
     }
 
     fn toggle_right_drawer_target(&mut self, drawer: RightDrawer) -> Task<Message> {
         if self.settings.panels.right_panel_open && self.settings.right_drawer_tab == drawer {
-            return self.update(Message::ToggleRightPanel);
+            return self.dispatch_update(Message::ToggleRightPanel);
         }
-        self.update(Message::SelectRightDrawer(drawer))
+        self.dispatch_update(Message::SelectRightDrawer(drawer))
     }
 
     fn toggle_library_filter_target(&mut self, filter: LibraryFilter) -> Task<Message> {
@@ -303,10 +303,10 @@ impl FolioApp {
             && self.settings.right_drawer_tab == RightDrawer::AllBookmarks
             && self.citations_ui.library_filter == filter
         {
-            return self.update(Message::ToggleRightPanel);
+            return self.dispatch_update(Message::ToggleRightPanel);
         }
-        let open_task = self.update(Message::SelectRightDrawer(RightDrawer::AllBookmarks));
-        let filter_task = self.update(Message::SetLibraryFilter(filter));
+        let open_task = self.dispatch_update(Message::SelectRightDrawer(RightDrawer::AllBookmarks));
+        let filter_task = self.dispatch_update(Message::SetLibraryFilter(filter));
         let focus_task = self.focus_chrome_input("bookmarks-search");
         Task::batch([open_task, filter_task, focus_task])
     }

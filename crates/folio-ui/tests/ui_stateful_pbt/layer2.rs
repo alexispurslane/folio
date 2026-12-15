@@ -1992,6 +1992,10 @@ fn run_selection_link_shift_interaction(app: &mut FolioApp, step: usize) {
     else {
         return;
     };
+    // Bring `b_idx` into the pane viewport before selecting text (in a narrow vertical split
+    // below a tall metadata card, `b_idx` can sit below the fold, where `fol-tpzq` hides the
+    // floating selection toolbar).
+    let _ = app.update(Message::JumpToBlock(b_idx));
     app.set_active_cursor_and_mark(
         DocPos::new(b_idx, word_start + "luminous".len()),
         Some(DocPos::new(b_idx, word_start)),

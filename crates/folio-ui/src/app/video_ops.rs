@@ -273,6 +273,9 @@ impl FolioApp {
         let margin_x = ((vp_w - measure) * 0.5).max(48.0);
         let top_pad = f64::from(crate::render_list::DOCUMENT_TOP_PADDING_PX);
         tab.doc.read(|doc| {
+            if doc.media_block_count() == 0 {
+                return (Vec::new(), Vec::new());
+            }
             let max_scroll = (doc.total_height() - f64::from(vp_h) + 200.0).max(0.0);
             let scroll_y = tab.scroll_y.clamp(0.0, max_scroll);
             let doc_top = (scroll_y - top_pad).max(0.0);
