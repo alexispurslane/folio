@@ -527,7 +527,8 @@ fn regression_selection_toolbar_hides_when_scrolled_offscreen_closes_link_editor
     let pane = app.workspace.focused_pane;
     app.set_active_cursor_and_mark(DocPos::new(0, 14), Some(DocPos::new(0, 6)));
 
-    // 1. Draw initial frame and apply FrameGeometryReady so visible_blocks + last_selection_rect are populated.
+    // 1. Draw initial frame and flush background height convergence so all blocks have stable
+    //    heights and `visible_blocks` + `last_selection_rect` are populated before scrolling.
     {
         let mut sim = Simulator::with_size(
             iced::Settings::default(),
@@ -536,7 +537,7 @@ fn regression_selection_toolbar_hides_when_scrolled_offscreen_closes_link_editor
         );
         assert!(sim.find(selector::id(SELECTION_TOOLBAR_ID)).is_ok());
     }
-    app.drain_worker_events_sync();
+    app.flush_background_workers_sync();
 
     // Open the inline Link editor so we also verify scrolling offscreen closes it cleanly.
     let _ = app.update(Message::SelectionFormat(
@@ -590,11 +591,24 @@ fn regression_selection_toolbar_hides_when_scrolled_offscreen_closes_link_editor
     }
 
     // 4. Scroll back to the top so the selected text re-enters the viewport -> toolbar reappears.
+    //    Use the live scroll offset rather than assuming `-900` was unchanged by height anchoring.
+    let current_scroll_y = app
+        .active_tab_scroll_and_viewport()
+        .map(|(y, _)| y)
+        .unwrap_or(900.0);
     let _ = app.update(Message::Document(DocumentSignal::WheelScrolled {
         pane_id: pane.0,
-        delta: ScrollDelta::Pixels { x: 0.0, y: 900.0 },
+        delta: ScrollDelta::Pixels {
+            x: 0.0,
+            y: (current_scroll_y as f32).max(900.0),
+        },
         viewport_height: 500.0,
     }));
+    let scroll_after_back = app.active_tab_scroll_and_viewport().map(|(y, _)| y);
+    assert!(
+        scroll_after_back.is_some_and(|y| y <= 0.01),
+        "scrolling back up must return to top of document (after_back={scroll_after_back:?})"
+    );
     {
         let mut sim = Simulator::with_size(
             iced::Settings::default(),
