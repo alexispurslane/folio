@@ -630,21 +630,17 @@ fn command_palette_spotlight_ui_renders_pills_paths_navigation_and_keymap_hotkey
 
 #[test]
 fn command_palette_global_hotkeys_ignore_remapped_physical_escape_and_work_from_captured_inputs() {
-    use folio_ui::app::{ShortcutContext, ShortcutDispatch, map_global_shortcut};
+    use folio_ui::app::{ShortcutContext, ShortcutDispatch, ShortcutOverlayState, map_global_shortcut};
     use iced::{Event, Size, keyboard};
     use iced_test::Simulator;
 
     let cua_overlay_ctx = ShortcutContext {
         keymap_mode: KeymapMode::Cua,
-        command_palette_open: false,
-        has_dismissable_overlay: true,
-        block_menu_open: false,
+        overlay: ShortcutOverlayState::DismissablePopup,
     };
     let emacs_overlay_ctx = ShortcutContext {
         keymap_mode: KeymapMode::Emacs,
-        command_palette_open: false,
-        has_dismissable_overlay: true,
-        block_menu_open: false,
+        overlay: ShortcutOverlayState::DismissablePopup,
     };
 
     // 1. A synthesized/remapped key whose logical key is 'p' or 'x' must never trigger
@@ -707,9 +703,7 @@ fn command_palette_global_hotkeys_ignore_remapped_physical_escape_and_work_from_
     ));
     let no_overlay_ctx = ShortcutContext {
         keymap_mode: KeymapMode::Cua,
-        command_palette_open: false,
-        has_dismissable_overlay: false,
-        block_menu_open: false,
+        overlay: ShortcutOverlayState::None,
     };
     assert!(matches!(
         map_global_shortcut(&named_esc, no_overlay_ctx),
@@ -1140,7 +1134,7 @@ fn has_dismissable_overlay_tracks_every_dismissable_modal_and_popup() {
         load_sync_creds: false,
     });
     let pane = app.inspect_ui_state().focused_pane;
-    assert!(!app.shortcut_context().has_dismissable_overlay);
+    assert!(!app.shortcut_context().has_dismissable_overlay());
 
     let esc = iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
         key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
@@ -1191,12 +1185,12 @@ fn has_dismissable_overlay_tracks_every_dismissable_modal_and_popup() {
     for (name, open) in open_ops {
         open(&mut app);
         assert!(
-            app.shortcut_context().has_dismissable_overlay,
+            app.shortcut_context().has_dismissable_overlay(),
             "overlay {name} must set has_dismissable_overlay=true"
         );
         dispatch_key_through_view(&mut app, None, esc.clone());
         assert!(
-            !app.shortcut_context().has_dismissable_overlay,
+            !app.shortcut_context().has_dismissable_overlay(),
             "Escape via FolioApp::view() must dismiss overlay {name}"
         );
     }
@@ -1222,22 +1216,22 @@ fn kp(
 
 #[test]
 fn global_shortcut_classifier_locks_shift_block_menu_and_escape_boundaries() {
-    use folio_ui::app::{ShortcutContext, ShortcutDispatch, map_global_shortcut};
+    use folio_ui::app::{ShortcutContext, ShortcutDispatch, ShortcutOverlayState, map_global_shortcut};
     use iced::{Event, keyboard, keyboard::key::{Code, Named, Physical}};
 
     let base_ctx = ShortcutContext {
         keymap_mode: KeymapMode::Cua,
-        command_palette_open: false,
-        has_dismissable_overlay: false,
-        block_menu_open: false,
+        overlay: ShortcutOverlayState::None,
     };
     let overlay_ctx = ShortcutContext {
-        has_dismissable_overlay: true,
+        overlay: ShortcutOverlayState::DismissablePopup,
         ..base_ctx
     };
     let block_menu_ctx = ShortcutContext {
-        block_menu_open: true,
-        ..overlay_ctx
+        overlay: ShortcutOverlayState::PaletteLike {
+            empty_block_menu: true,
+        },
+        ..base_ctx
     };
 
     assert!(matches!(
@@ -1295,14 +1289,12 @@ fn global_shortcut_classifier_locks_shift_block_menu_and_escape_boundaries() {
 
 #[test]
 fn global_shortcut_classifier_locks_function_key_boundaries() {
-    use folio_ui::app::{ShortcutContext, ShortcutDispatch, map_global_shortcut};
+    use folio_ui::app::{ShortcutContext, ShortcutDispatch, ShortcutOverlayState, map_global_shortcut};
     use iced::{keyboard, keyboard::key::{Code, Named, Physical}};
 
     let base_ctx = ShortcutContext {
         keymap_mode: KeymapMode::Cua,
-        command_palette_open: false,
-        has_dismissable_overlay: false,
-        block_menu_open: false,
+        overlay: ShortcutOverlayState::None,
     };
 
     for mods in [keyboard::Modifiers::CTRL, keyboard::Modifiers::ALT, keyboard::Modifiers::LOGO] {
@@ -1335,14 +1327,12 @@ fn global_shortcut_classifier_locks_function_key_boundaries() {
 
 #[test]
 fn global_shortcut_classifier_locks_palette_hotkey_and_letter_boundaries() {
-    use folio_ui::app::{ShortcutContext, ShortcutDispatch, map_global_shortcut};
+    use folio_ui::app::{ShortcutContext, ShortcutDispatch, ShortcutOverlayState, map_global_shortcut};
     use iced::{keyboard, keyboard::key::{Code, Physical}};
 
     let cua = ShortcutContext {
         keymap_mode: KeymapMode::Cua,
-        command_palette_open: false,
-        has_dismissable_overlay: false,
-        block_menu_open: false,
+        overlay: ShortcutOverlayState::None,
     };
     let emacs = ShortcutContext {
         keymap_mode: KeymapMode::Emacs,
@@ -1393,18 +1383,17 @@ fn global_shortcut_classifier_locks_palette_hotkey_and_letter_boundaries() {
 
 #[test]
 fn global_shortcut_classifier_locks_palette_navigation_boundaries() {
-    use folio_ui::app::{ShortcutContext, ShortcutDispatch, map_global_shortcut};
+    use folio_ui::app::{ShortcutContext, ShortcutDispatch, ShortcutOverlayState, map_global_shortcut};
     use iced::{keyboard, keyboard::key::{Code, Named, Physical}};
 
     let cua = ShortcutContext {
         keymap_mode: KeymapMode::Cua,
-        command_palette_open: false,
-        has_dismissable_overlay: false,
-        block_menu_open: false,
+        overlay: ShortcutOverlayState::None,
     };
     let palette_cua = ShortcutContext {
-        command_palette_open: true,
-        has_dismissable_overlay: true,
+        overlay: ShortcutOverlayState::PaletteLike {
+            empty_block_menu: false,
+        },
         ..cua
     };
     let palette_emacs = ShortcutContext {

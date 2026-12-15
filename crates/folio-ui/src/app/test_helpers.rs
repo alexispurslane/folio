@@ -960,6 +960,10 @@ impl FolioApp {
         self.check_workspace_doc_bijection_invariants();
         self.check_document_durability_invariants();
         self.check_media_and_cache_invariants();
+        assert!(
+            !self.overlay.blocks_editor_keyboard() || !self.is_editor_focused(),
+            "keyboard-blocking overlay must clear focused_editor_pane"
+        );
         if let Some(palette) = self.overlay.as_command_palette() {
             let count = crate::command_palette::rank_palette_commands(
                 &palette.query,

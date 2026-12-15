@@ -10,7 +10,7 @@ use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::FontLibrary;
 use folio_ui::app::{
     FolioApp, FolioBootConfig, Message, STATUS_AUTOSAVE_INDICATOR_ID, ShortcutContext,
-    ShortcutDispatch, UNSAVED_CHANGES_DIALOG_ID, UNSAVED_DIALOG_CANCEL_ID,
+    ShortcutDispatch, ShortcutOverlayState, UNSAVED_CHANGES_DIALOG_ID, UNSAVED_DIALOG_CANCEL_ID,
     UNSAVED_DIALOG_DISCARD_ID, UNSAVED_DIALOG_SAVE_ID, UnsavedDialogAction, WorkerEvent,
     autosave_deadline_stream_with, map_global_shortcut, remaining_autosave_wait_ms,
     tab_autosaved_dot_id, tab_dirty_dot_id,
@@ -259,9 +259,7 @@ fn ctrl_q_window_close_and_tab_close_open_unified_save_dialog_and_dont_save_eras
     for mode in [KeymapMode::Cua, KeymapMode::Emacs] {
         let ctx = ShortcutContext {
             keymap_mode: mode,
-            command_palette_open: false,
-            has_dismissable_overlay: false,
-            block_menu_open: false,
+            overlay: ShortcutOverlayState::None,
         };
         assert!(matches!(
             map_global_shortcut(&ctrl_q, ctx),

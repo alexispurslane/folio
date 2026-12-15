@@ -7,7 +7,8 @@ use folio_core::{
 use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::FontLibrary;
 use folio_ui::app::{
-    FolioBootConfig, Message, ShortcutContext, ShortcutDispatch, map_global_shortcut,
+    FolioBootConfig, Message, ShortcutContext, ShortcutDispatch, ShortcutOverlayState,
+    map_global_shortcut,
 };
 use folio_ui::{FolioApp, UnicodePickerAction};
 use iced::keyboard;
@@ -30,9 +31,7 @@ fn ctrl_dot_shortcut_works_in_cua_and_emacs_and_cx_8_works_in_emacs() {
     for mode in [KeymapMode::Cua, KeymapMode::Emacs] {
         let ctx = ShortcutContext {
             keymap_mode: mode,
-            command_palette_open: false,
-            has_dismissable_overlay: false,
-            block_menu_open: false,
+            overlay: ShortcutOverlayState::None,
         };
         assert!(
             matches!(
@@ -65,9 +64,7 @@ fn ctrl_dot_shortcut_works_in_cua_and_emacs_and_cx_8_works_in_emacs() {
     // Matching via key, modified_key, or physical Code::Period independently must each trigger Toggle.
     let cua_ctx = ShortcutContext {
         keymap_mode: KeymapMode::Cua,
-        command_palette_open: false,
-        has_dismissable_overlay: false,
-        block_menu_open: false,
+        overlay: ShortcutOverlayState::None,
     };
     let variants = [
         (

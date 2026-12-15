@@ -504,7 +504,7 @@ fn dismiss_overlays_via_ui(app: &mut FolioApp) {
         click_id_through_view(app, "settings-close").expect("click Settings close button");
     }
     for _ in 0..4 {
-        if !app.shortcut_context().has_dismissable_overlay
+        if !app.shortcut_context().has_dismissable_overlay()
             && !app.inspect_ui_state().overlays.file_menu_open
             && app.active_autocomplete_snapshot().is_none()
         {
@@ -2805,7 +2805,7 @@ fn run_verify_adaptive_metadata_card(app: &mut FolioApp, step: usize) {
     click_text_through_view(app, "Title Page & Metadata")
         .expect("click File -> Title Page & Metadata");
     assert!(
-        !app.shortcut_context().has_dismissable_overlay,
+        !app.shortcut_context().has_dismissable_overlay(),
         "step {step}: File -> Title Page & Metadata must insert/jump inline without opening a modal"
     );
     let (_, _, meta) = app

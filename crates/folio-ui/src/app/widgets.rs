@@ -12,13 +12,65 @@ use iced::advanced::{Clipboard, Shell};
 use iced::{Element, Event, Length, Rectangle, Size, Vector, keyboard, mouse};
 use std::path::Path;
 
+/// Exclusive overlay state inspected by `GlobalShortcutLayer` before child widgets run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShortcutOverlayState {
+    #[default]
+    None,
+    /// Non-blocking dismissable popup (for example FileMenu, ContextMenu, Autocomplete,
+    /// CommentEditor, SelectionLinkEditor, UpdatePopover, SessionTimerPopover).
+    DismissablePopup,
+    /// Fuzzy picker or Command Palette accepting Up/Down/Ctrl+P/Ctrl+N/Ctrl+G navigation.
+    PaletteLike {
+        /// True when `BlockMenu` has an empty filter query so Backspace/Delete deletes blocks.
+        empty_block_menu: bool,
+    },
+    /// Auto-saving Settings preferences modal: Escape dismisses and Command Palette hotkey
+    /// (`Ctrl+Shift+P` / `M-x`) switches cleanly to the palette; all editor/search/file global
+    /// shortcuts stay blocked so they cannot pierce Settings inputs or steal focus behind it.
+    SettingsModal,
+    /// Blocking form or confirmation modal (`CitationEditor`, `EditEntity`, `KillRingPicker`,
+    /// `ConfirmConvertToMetadata`, `UnsavedChangesConfirm`, `Publish`, `SubstackWizard`).
+    /// Only Escape (`DismissOverlay`) intercepts; all other global shortcuts pass through.
+    BlockingModal,
+}
+
 /// Read-only application context inspected by `GlobalShortcutLayer` before child widgets run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShortcutContext {
     pub keymap_mode: KeymapMode,
-    pub command_palette_open: bool,
-    pub has_dismissable_overlay: bool,
-    pub block_menu_open: bool,
+    pub overlay: ShortcutOverlayState,
+}
+
+impl ShortcutContext {
+    /// Returns `true` when Escape should dispatch `Message::DismissOverlay`.
+    #[must_use]
+    pub const fn has_dismissable_overlay(self) -> bool {
+        !matches!(self.overlay, ShortcutOverlayState::None)
+    }
+
+    /// Returns `true` when a blocking modal is open and non-Escape global shortcuts must stay gated.
+    #[must_use]
+    pub const fn is_blocking_modal(self) -> bool {
+        matches!(self.overlay, ShortcutOverlayState::BlockingModal)
+    }
+
+    /// Returns `true` when a fuzzy palette/picker overlay is active.
+    #[must_use]
+    pub const fn is_palette_like(self) -> bool {
+        matches!(self.overlay, ShortcutOverlayState::PaletteLike { .. })
+    }
+
+    /// Returns `true` when `BlockMenu` is open with an empty filter query.
+    #[must_use]
+    pub const fn is_empty_block_menu(self) -> bool {
+        matches!(
+            self.overlay,
+            ShortcutOverlayState::PaletteLike {
+                empty_block_menu: true
+            }
+        )
+    }
 }
 
 /// Disposition returned by [`map_global_shortcut`] for one incoming Iced event.
@@ -387,26 +439,35 @@ struct KeyPressView<'a> {
 
 fn classify_key_press(press: &KeyPressView<'_>, ctx: ShortcutContext) -> ShortcutDispatch {
     if is_escape_press(press) {
-        return if ctx.has_dismissable_overlay {
+        return if ctx.has_dismissable_overlay() {
             ShortcutDispatch::Intercept(Message::DismissOverlay)
         } else {
             ShortcutDispatch::PassThrough
         };
     }
+    if ctx.is_blocking_modal() {
+        return ShortcutDispatch::PassThrough;
+    }
     if let Some(dispatch) = map_global_palette_hotkey(press, ctx.keymap_mode) {
         return dispatch;
     }
-    if ctx.command_palette_open
+    if matches!(ctx.overlay, ShortcutOverlayState::SettingsModal) {
+        return ShortcutDispatch::PassThrough;
+    }
+    if matches!(ctx.overlay, ShortcutOverlayState::PaletteLike { .. })
         && let Some(msg) = map_palette_navigation_key(press)
     {
         return ShortcutDispatch::Intercept(msg);
     }
-    if ctx.block_menu_open
-        && matches!(
-            press.key,
-            keyboard::Key::Named(keyboard::key::Named::Backspace | keyboard::key::Named::Delete)
-        )
-    {
+    if matches!(
+        ctx.overlay,
+        ShortcutOverlayState::PaletteLike {
+            empty_block_menu: true
+        }
+    ) && matches!(
+        press.key,
+        keyboard::Key::Named(keyboard::key::Named::Backspace | keyboard::key::Named::Delete)
+    ) {
         return ShortcutDispatch::Intercept(Message::DeleteSelectedBlocks);
     }
     if let Some(msg) = map_global_function_key(press) {
@@ -424,7 +485,7 @@ fn classify_key_press(press: &KeyPressView<'_>, ctx: ShortcutContext) -> Shortcu
     if let Some(dispatch) = map_global_workbench_shortcut(press) {
         return dispatch;
     }
-    map_global_search_shortcut(press).unwrap_or(ShortcutDispatch::PassThrough)
+    map_global_search_shortcut(press, ctx.keymap_mode).unwrap_or(ShortcutDispatch::PassThrough)
 }
 
 fn intercept_inline_overlay_key(
@@ -866,7 +927,10 @@ fn map_global_unicode_shortcut(press: &KeyPressView<'_>) -> Option<ShortcutDispa
     )))
 }
 
-fn map_global_search_shortcut(press: &KeyPressView<'_>) -> Option<ShortcutDispatch> {
+fn map_global_search_shortcut(
+    press: &KeyPressView<'_>,
+    keymap_mode: KeymapMode,
+) -> Option<ShortcutDispatch> {
     if !(press.modifiers.control() || press.modifiers.logo()) || press.modifiers.alt() {
         return None;
     }
@@ -874,7 +938,9 @@ fn map_global_search_shortcut(press: &KeyPressView<'_>) -> Option<ShortcutDispat
         && matches_ascii_letter(press, 'f', keyboard::key::Code::KeyF)
     {
         false
-    } else if matches_ascii_letter(press, 'h', keyboard::key::Code::KeyH) {
+    } else if (keymap_mode == KeymapMode::Cua || press.modifiers.logo())
+        && matches_ascii_letter(press, 'h', keyboard::key::Code::KeyH)
+    {
         true
     } else {
         return None;

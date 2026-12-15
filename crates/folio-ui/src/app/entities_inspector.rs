@@ -271,18 +271,22 @@ impl FolioApp {
         pane_id: PaneId,
         entity_name: &str,
     ) -> Task<Message> {
+        self.focus_pane_and_sync(pane_id);
         self.hover.link = None;
+        let pane_doc_id = self.workspace.active_tab_of(pane_id).map(|t| t.doc_id);
         if let Some(tab_id) = self.workspace.active_tab_of(pane_id).map(|t| t.tab_id)
             && let Some(tab) = self.tab_models.get_mut(&tab_id)
         {
             tab.hovered_link = None;
         }
-        let resolved = self
-            .services
-            .entity_cache
-            .snapshot()
-            .find_entity(entity_name)
-            .map_or_else(|| entity_name.trim().to_owned(), |e| e.canonical_name.clone());
+        let cache_snap = self.services.entity_cache.snapshot();
+        let resolved = if pane_doc_id.is_some_and(|id| cache_snap.doc_id == id.0) {
+            cache_snap
+                .find_entity(entity_name)
+                .map_or_else(|| entity_name.trim().to_owned(), |e| e.canonical_name.clone())
+        } else {
+            entity_name.trim().to_owned()
+        };
         if resolved.is_empty() {
             return Task::none();
         }

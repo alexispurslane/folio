@@ -2652,7 +2652,7 @@ fn active_overlay_enforces_mutual_exclusion_across_modals_popups_and_selection_l
     // 6. InsertPicker replaces ContextMenu.
     let _ = app.update(Message::OpenInsertPicker(pane, 0, 120.0, 120.0));
     assert!(!app.is_context_menu_open());
-    assert!(app.shortcut_context().command_palette_open);
+    assert!(app.shortcut_context().is_palette_like());
 
     // 7. BlockMenu replaces InsertPicker.
     let _ = app.update(Message::Document(
@@ -2661,7 +2661,7 @@ fn active_overlay_enforces_mutual_exclusion_across_modals_popups_and_selection_l
             anchor_block: 0,
         },
     ));
-    assert!(app.shortcut_context().block_menu_open);
+    assert!(app.shortcut_context().is_empty_block_menu());
 
     // 8. BlockExportMenu replaces BlockMenu.
     let _ = app.update(Message::BlockExport(BlockExportAction::Open {
@@ -2671,8 +2671,8 @@ fn active_overlay_enforces_mutual_exclusion_across_modals_popups_and_selection_l
         right_x: 320.0,
         top_y: 120.0,
     }));
-    assert!(!app.shortcut_context().block_menu_open);
-    assert!(app.shortcut_context().has_dismissable_overlay);
+    assert!(!app.shortcut_context().is_empty_block_menu());
+    assert!(app.shortcut_context().has_dismissable_overlay());
 
     // 9. CommentEditor replaces BlockExportMenu.
     let _ = app.update(Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
@@ -2681,14 +2681,14 @@ fn active_overlay_enforces_mutual_exclusion_across_modals_popups_and_selection_l
         comment_idx: None,
         default_flags: BlockFlags::TODO,
     }));
-    assert!(app.shortcut_context().has_dismissable_overlay);
+    assert!(app.shortcut_context().has_dismissable_overlay());
 
     // 10. SelectionLinkEditor replaces CommentEditor when text is selected.
     app.set_active_cursor_and_mark(DocPos::new(0, 5), Some(DocPos::new(0, 0)));
     let _ = app.update(Message::SelectionFormat(
         SelectionFormatAction::OpenLinkEditor,
     ));
-    assert!(app.shortcut_context().has_dismissable_overlay);
+    assert!(app.shortcut_context().has_dismissable_overlay());
 
     // 11. KillRingPicker replaces SelectionLinkEditor.
     app.dispatch_editor_key_stroke(KeyStroke::ctrl('c'));
@@ -2707,7 +2707,7 @@ fn active_overlay_enforces_mutual_exclusion_across_modals_popups_and_selection_l
         app.active_autocomplete_snapshot().is_none(),
         "opening SelectionLinkEditor must replace Autocomplete"
     );
-    assert!(app.shortcut_context().has_dismissable_overlay);
+    assert!(app.shortcut_context().has_dismissable_overlay());
 }
 
 #[test]
@@ -2766,7 +2766,7 @@ fn active_drag_enforces_tab_vs_block_drag_mutual_exclusion_and_cleanup() {
 
     let _ = app.update(Message::BlockDragRelease);
     assert!(
-        !app.shortcut_context().block_menu_open,
+        !app.shortcut_context().is_empty_block_menu(),
         "stale BlockDragRelease after tab drag replaced block drag must be a no-op"
     );
     assert!(app.inspect_ui_state().overlays.is_dragging_tab);
@@ -2796,10 +2796,10 @@ fn dismiss_overlay_closes_each_overlay_restores_focus_and_clears_block_selection
     // close BlockMenu, clear selected_blocks, and restore editor focus.
     let _ = app.update(Message::BlockGripperPress(pane, 0, 48.0, 48.0));
     let _ = app.update(Message::BlockDragRelease);
-    assert!(app.shortcut_context().block_menu_open);
+    assert!(app.shortcut_context().is_empty_block_menu());
     assert_eq!(app.active_selected_block_count(), 1);
     let _ = app.update(Message::DismissOverlay);
-    assert!(!app.shortcut_context().has_dismissable_overlay);
+    assert!(!app.shortcut_context().has_dismissable_overlay());
     assert_eq!(
         app.active_selected_block_count(),
         0,
@@ -2875,12 +2875,12 @@ fn dismiss_overlay_closes_each_overlay_restores_focus_and_clears_block_selection
     for (name, open) in openers {
         open(&mut app);
         assert!(
-            app.shortcut_context().has_dismissable_overlay,
+            app.shortcut_context().has_dismissable_overlay(),
             "{name} must report has_dismissable_overlay = true"
         );
         let _ = app.update(Message::DismissOverlay);
         assert!(
-            !app.shortcut_context().has_dismissable_overlay,
+            !app.shortcut_context().has_dismissable_overlay(),
             "DismissOverlay must close {name}"
         );
         assert!(
@@ -2892,10 +2892,10 @@ fn dismiss_overlay_closes_each_overlay_restores_focus_and_clears_block_selection
     // Autocomplete also closes cleanly on DismissOverlay.
     trigger_citation_autocomplete(&mut app, 17);
     assert!(app.active_autocomplete_snapshot().is_some());
-    assert!(app.shortcut_context().has_dismissable_overlay);
+    assert!(app.shortcut_context().has_dismissable_overlay());
     let _ = app.update(Message::DismissOverlay);
     assert!(app.active_autocomplete_snapshot().is_none());
-    assert!(!app.shortcut_context().has_dismissable_overlay);
+    assert!(!app.shortcut_context().has_dismissable_overlay());
 }
 
 fn assert_single_authority_settings_values(
@@ -4649,6 +4649,364 @@ fn appimage_restart_flushes_debounced_autosaves_and_gates_when_autosave_disabled
         relaunched_paths, expected_paths,
         "relaunch must pass only live open file paths, never closed documents"
     );
+}
+
+#[test]
+fn blocking_modals_gate_global_shortcuts_and_emacs_ctrl_h_passes_through() {
+    use folio_core::KeymapMode;
+    use folio_ui::app::{
+        ShortcutContext, ShortcutDispatch, ShortcutOverlayState, map_global_shortcut,
+    };
+    use iced::keyboard::key::{Code, Named, Physical};
+    use iced::{Event, keyboard};
+
+    let key = |k: keyboard::Key, code: Code, modifiers: keyboard::Modifiers| {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: k.clone(),
+            modified_key: k,
+            physical_key: Physical::Code(code),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        })
+    };
+
+    let blocking_shortcuts = [
+        key(keyboard::Key::Character("p".into()), Code::KeyP, keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT),
+        key(keyboard::Key::Character("x".into()), Code::KeyX, keyboard::Modifiers::ALT),
+        key(keyboard::Key::Named(Named::F3), Code::F3, keyboard::Modifiers::empty()),
+        key(keyboard::Key::Named(Named::F7), Code::F7, keyboard::Modifiers::empty()),
+        key(keyboard::Key::Character("s".into()), Code::KeyS, keyboard::Modifiers::CTRL),
+        key(keyboard::Key::Character("q".into()), Code::KeyQ, keyboard::Modifiers::CTRL),
+        key(keyboard::Key::Character(".".into()), Code::Period, keyboard::Modifiers::CTRL),
+        key(keyboard::Key::Character("b".into()), Code::KeyB, keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT),
+        key(keyboard::Key::Character("f".into()), Code::KeyF, keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT),
+        key(keyboard::Key::Character("h".into()), Code::KeyH, keyboard::Modifiers::CTRL),
+    ];
+
+    for mode in [KeymapMode::Cua, KeymapMode::Emacs] {
+        let modal_ctx = ShortcutContext {
+            keymap_mode: mode,
+            overlay: ShortcutOverlayState::BlockingModal,
+        };
+        for ev in &blocking_shortcuts {
+            assert!(
+                matches!(map_global_shortcut(ev, modal_ctx), ShortcutDispatch::PassThrough),
+                "blocking modal in {mode:?} mode must block non-Escape global shortcut {ev:?}"
+            );
+        }
+        let esc = key(
+            keyboard::Key::Named(Named::Escape),
+            Code::Escape,
+            keyboard::Modifiers::empty(),
+        );
+        assert!(matches!(
+            map_global_shortcut(&esc, modal_ctx),
+            ShortcutDispatch::Intercept(Message::DismissOverlay)
+        ));
+    }
+
+    // Outside blocking modals: Ctrl+H opens Replace in CUA, but passes through in Emacs mode.
+    let ctrl_h = key(
+        keyboard::Key::Character("h".into()),
+        Code::KeyH,
+        keyboard::Modifiers::CTRL,
+    );
+    assert!(matches!(
+        map_global_shortcut(
+            &ctrl_h,
+            ShortcutContext {
+                keymap_mode: KeymapMode::Cua,
+                overlay: ShortcutOverlayState::None,
+            }
+        ),
+        ShortcutDispatch::Intercept(Message::OpenSearchPanel { replace: true })
+    ));
+    assert!(matches!(
+        map_global_shortcut(
+            &ctrl_h,
+            ShortcutContext {
+                keymap_mode: KeymapMode::Emacs,
+                overlay: ShortcutOverlayState::None,
+            }
+        ),
+        ShortcutDispatch::PassThrough
+    ));
+
+    // Live app check: Settings gates editor/search/file shortcuts while permitting Command Palette;
+    // UnsavedChangesConfirm reports BlockingModal and blocks ALL non-Escape shortcuts.
+    let tmp = TempDir::new().expect("tempdir");
+    let doc = tmp.path().join("modal_gate.md");
+    fs::write(&doc, "# Modal\n\nBody.").expect("write doc");
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![doc]);
+    let _ = app.update(Message::ToggleSettings);
+    assert_eq!(
+        app.shortcut_context().overlay,
+        ShortcutOverlayState::SettingsModal,
+        "Settings must report ShortcutOverlayState::SettingsModal"
+    );
+    for ev in &blocking_shortcuts[2..] {
+        assert!(
+            matches!(
+                map_global_shortcut(ev, app.shortcut_context()),
+                ShortcutDispatch::PassThrough
+            ),
+            "Settings must block editor/search/file shortcut {ev:?}"
+        );
+    }
+    let _ = app.update(Message::DismissOverlay);
+    app.type_in_block_at(1, 0, "Unsaved ");
+    let _ = app.update(Message::RequestQuit);
+    assert!(
+        app.shortcut_context().is_blocking_modal(),
+        "UnsavedChangesConfirm must report ShortcutOverlayState::BlockingModal"
+    );
+}
+
+#[test]
+fn unfocused_pane_metadata_flags_comments_and_entity_clicks_sync_active_document() {
+    use folio_core::BlockFlags;
+    use folio_ui::app::{BlockFlagAction, MetadataAction};
+    use folio_ui::workspace::DropZone;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let alpha = tmp.path().join("alpha.md");
+    let beta = tmp.path().join("beta.md");
+    fs::write(
+        &alpha,
+        "---\ntitle: Alpha\n---\n\n# Alpha Heading\n\n[[Alice]] meets someone.",
+    )
+    .expect("write alpha");
+    fs::write(
+        &beta,
+        "---\ntitle: Beta\n---\n\n# Beta Heading\n\n[[Bob]] arrives later.",
+    )
+    .expect("write beta");
+
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![alpha, beta]);
+    app.flush_background_workers_sync();
+    let p0 = app.workspace.focused_pane;
+    // Open outline so active headings sync is directly observable.
+    if !app.settings.panels.outline_open {
+        let _ = app.update(Message::ToggleOutline);
+    }
+
+    // Move beta (tab 1) to right split pane p1, then focus back onto p0 (alpha).
+    let _ = app.update(Message::TabDragStart(p0, 1, "beta.md".into()));
+    let _ = app.update(Message::TabDropOn(p0, DropZone::Right));
+    let p1 = app.workspace.focused_pane;
+    assert_ne!(p1, p0);
+    let beta_doc_id = app.workspace.active_tab_of(p1).unwrap().doc_id;
+    let _ = app.update(Message::Document(DocumentSignal::Focused { pane_id: p0.0 }));
+    app.flush_background_workers_sync();
+    assert_eq!(
+        app.inspect_ui_state().active_doc_headings,
+        vec![(1, "Alpha Heading".into())]
+    );
+
+    // 1. MetadataAction::ToggleSecondarySection on unfocused p1 must focus p1 AND sync hub/outline to Beta!
+    let _ = app.update(Message::Metadata(MetadataAction::ToggleSecondarySection {
+        pane_id: p1,
+        doc_id: beta_doc_id,
+    }));
+    assert_eq!(app.workspace.focused_pane, p1);
+    assert_eq!(app.services.index_hub.active_doc_id(), beta_doc_id.0);
+    assert_eq!(
+        app.inspect_ui_state().active_doc_headings,
+        vec![(1, "Beta Heading".into())]
+    );
+
+    // Focus back on p0 (Alpha).
+    let _ = app.update(Message::Document(DocumentSignal::Focused { pane_id: p0.0 }));
+    app.flush_background_workers_sync();
+    assert_eq!(
+        app.inspect_ui_state().active_doc_headings,
+        vec![(1, "Alpha Heading".into())]
+    );
+
+    // 2. Margin flag toggle on unfocused p1 must focus p1 AND sync hub/outline to Beta!
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::ToggleFlag {
+        pane_id: p1,
+        block_idx: 1,
+        flag: BlockFlags::TODO,
+    }));
+    assert_eq!(app.workspace.focused_pane, p1);
+    assert_eq!(app.services.index_hub.active_doc_id(), beta_doc_id.0);
+    assert_eq!(
+        app.inspect_ui_state().active_doc_headings,
+        vec![(1, "Beta Heading".into())]
+    );
+
+    // Focus back on p0 (Alpha).
+    let _ = app.update(Message::Document(DocumentSignal::Focused { pane_id: p0.0 }));
+    app.flush_background_workers_sync();
+
+    // 3. Clicking [[Bob]] entity link on unfocused p1 must focus p1 AND sync hub/outline/entities to Beta!
+    let _ = app.update(Message::Document(DocumentSignal::EntityActivated {
+        pane_id: p1.0,
+        entity_name: "Bob".into(),
+    }));
+    assert_eq!(app.workspace.focused_pane, p1);
+    assert_eq!(app.services.index_hub.active_doc_id(), beta_doc_id.0);
+    assert_eq!(
+        app.inspect_ui_state().active_doc_headings,
+        vec![(1, "Beta Heading".into())]
+    );
+    assert_eq!(app.selected_inspector_entity(), Some("Bob"));
+    app.flush_background_workers_sync();
+    app.check_internal_invariants();
+}
+
+#[test]
+fn overlay_exit_cleanup_and_open_path_editor_focus() {
+    use folio_core::BlockType;
+    use folio_ui::command_palette::{PaletteMessage, PaletteNavKey};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let first = tmp.path().join("first.md");
+    let second = tmp.path().join("second.md");
+    fs::write(&first, "# First\n\nParagraph.").expect("write first");
+    fs::write(&second, "# Second\n\nOpened fresh.").expect("write second");
+
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![first]);
+    let pane = app.workspace.focused_pane;
+
+    // 1. Opening a blocking overlay clears editor focus immediately; FileDropped (open_path_in_pane)
+    // dismisses the overlay and restores editor focus on the newly opened file.
+    let _ = app.update(Message::ToggleSettings);
+    assert!(
+        !app.is_editor_focused(),
+        "opening Settings must clear focused_editor_pane so caret does not blink behind modal"
+    );
+    app.check_internal_invariants();
+
+    let _ = app.update(Message::FileDropped(second));
+    assert!(
+        app.is_editor_focused(),
+        "open_path_in_pane must focus the editor on the newly opened document"
+    );
+    app.check_internal_invariants();
+
+    // 2. Escape (DismissOverlay) on ConfirmConvertToMetadata clears selected_blocks.
+    app.select_blocks_in_active_pane(&[1]);
+    let _ = app.update(Message::BlockMenuConvert(
+        pane,
+        1,
+        BlockType::DocumentMetadata,
+    ));
+    assert!(app.is_confirm_convert_to_metadata_open());
+    let _ = app.update(Message::DismissOverlay);
+    assert!(!app.is_confirm_convert_to_metadata_open());
+    assert_eq!(
+        app.active_selected_block_count(),
+        0,
+        "DismissOverlay on ConfirmConvertToMetadata must clear selected_blocks"
+    );
+
+    // 3. Shift-clicking a second block gripper keeps both blocks selected (`BlockMenu -> BlockMenu`),
+    // and Ctrl+G (PaletteNavKey::Cancel) on BlockMenu clears selected_blocks.
+    let _ = app.update(Message::BlockGripperPress(pane, 0, 50.0, 40.0));
+    let _ = app.update(Message::BlockDragRelease);
+    assert_eq!(app.active_selected_block_count(), 1);
+    let _ = app.update(Message::ShiftHeldChanged(true));
+    let _ = app.update(Message::BlockGripperPress(pane, 1, 50.0, 80.0));
+    let _ = app.update(Message::ShiftHeldChanged(false));
+    assert_eq!(
+        app.active_selected_block_count(),
+        2,
+        "Shift-clicking second block while BlockMenu is open must preserve multi-block selection"
+    );
+    let _ = app.update(Message::Palette(PaletteMessage::Nav(PaletteNavKey::Cancel)));
+    assert_eq!(
+        app.active_selected_block_count(),
+        0,
+        "Ctrl+G cancel on BlockMenu must clear selected_blocks"
+    );
+
+    // 4. Reopening SubstackWizard while open keeps typed inputs; DismissOverlay clears them.
+    use folio_ui::app::{IntegrationsAction, SUBSTACK_URL_INPUT_ID, SubstackWizardStep};
+    use iced::Size;
+    use iced_test::{Simulator, selector};
+    let _ = app.update(Message::Integrations(
+        IntegrationsAction::OpenSubstackWizardAt(SubstackWizardStep::Connect),
+    ));
+    let _ = app.update(Message::Integrations(IntegrationsAction::SubstackUrlChanged(
+        "https://keep.substack.com".into(),
+    )));
+    let _ = app.update(Message::Integrations(
+        IntegrationsAction::OpenSubstackWizardAt(SubstackWizardStep::Connect),
+    ));
+    {
+        let mut sim = Simulator::with_size(iced::Settings::default(), Size::new(1280.0, 800.0), app.view());
+        assert!(sim.find(selector::id(SUBSTACK_URL_INPUT_ID)).is_ok());
+        assert!(
+            sim.find("https://keep.substack.com").is_ok(),
+            "re-targeting open SubstackWizard must keep typed connect URL"
+        );
+    }
+    let _ = app.update(Message::DismissOverlay);
+    let _ = app.update(Message::Integrations(
+        IntegrationsAction::OpenSubstackWizardAt(SubstackWizardStep::Connect),
+    ));
+    {
+        let mut sim = Simulator::with_size(iced::Settings::default(), Size::new(1280.0, 800.0), app.view());
+        assert!(
+            sim.find("https://keep.substack.com").is_err(),
+            "DismissOverlay on SubstackWizard must reset connect inputs"
+        );
+    }
+    let _ = app.update(Message::DismissOverlay);
+
+    // 5. DismissOverlay (Escape) on an in-flight Publish dialog cancels publish_runtime so a late
+    // PublishFinished cannot mutate the document sidecar.
+    use folio_core::SubstackDraftLink;
+    use folio_integrations::substack::{
+        SubstackAccountConfig, SubstackPublishOutcome, SubstackPublication,
+    };
+    let pub_sub = SubstackPublication::from_url("esc.substack.com", Some("Esc")).expect("pub");
+    app.set_substack_config_for_tests(SubstackAccountConfig {
+        publications: vec![pub_sub.clone()],
+    });
+    let _ = app.update(Message::Integrations(IntegrationsAction::OpenPublishDialog));
+    let doc_id = app.publish_dialog_snapshot().expect("publish open").doc_id;
+    let _ = app.update(Message::Integrations(IntegrationsAction::SubmitPublish));
+    // Re-targeting OpenPublishDialog twice while Publish is in flight must keep publish_runtime
+    // active (the second reopen re-reads publish_runtime.is_in_flight()).
+    let _ = app.update(Message::Integrations(IntegrationsAction::OpenPublishDialog));
+    let _ = app.update(Message::Integrations(IntegrationsAction::OpenPublishDialog));
+    assert!(
+        app.publish_dialog_snapshot()
+            .expect("publish still open")
+            .in_flight,
+        "reopening Publish while already open must preserve active in-flight publish"
+    );
+    let _ = app.update(Message::DismissOverlay);
+    assert!(!app.is_publish_dialog_open());
+    let _ = app.update(Message::Integrations(IntegrationsAction::PublishFinished {
+        seq: 1,
+        doc_id,
+        updated_credentials: None,
+        results: Vec::new(),
+        substack_results: vec![SubstackPublishOutcome {
+            target_id: pub_sub.id.clone(),
+            publication_url: pub_sub.url.clone(),
+            publication_name: pub_sub.name.clone(),
+            outcome: Ok(SubstackDraftLink {
+                publication_url: pub_sub.url.clone(),
+                draft_id: "esc-cancelled".into(),
+                draft_url: "https://esc.substack.com/publish/post/esc-cancelled".into(),
+                post_url: None,
+                created_at: "2026-12-14T00:00:00Z".into(),
+                updated_at: "2026-12-14T00:00:00Z".into(),
+            }),
+        }],
+    }));
+    assert!(
+        app.active_doc_substack_drafts().is_empty(),
+        "DismissOverlay on in-flight Publish must cancel publish_runtime and reject late results"
+    );
+    app.check_internal_invariants();
 }
 
 mod mock_pds_e2e {

@@ -18,11 +18,7 @@ impl FolioApp {
     pub(super) fn update_block_actions(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::OpenInsertPicker(pane_id, insert_at, x, y) => {
-                let pane_changed = self.workspace.focused_pane != pane_id;
-                self.workspace.focused_pane = pane_id;
-                if pane_changed {
-                    self.sync_active_document_views();
-                }
+                self.focus_pane_and_sync(pane_id);
                 self.open_overlay(ActiveOverlay::InsertPicker(InsertPickerState {
                     pane_id,
                     insert_at,
@@ -303,11 +299,7 @@ impl FolioApp {
         anchor_x: f32,
         anchor_y: f32,
     ) -> Task<Message> {
-        let pane_changed = self.workspace.focused_pane != pane_id;
-        self.workspace.focused_pane = pane_id;
-        if pane_changed {
-            self.sync_active_document_views();
-        }
+        self.focus_pane_and_sync(pane_id);
         if self.input.shift_held {
             self.toggle_shift_block_selection(pane_id, block_idx, anchor_x, anchor_y);
             return if self.overlay.is_block_menu() {

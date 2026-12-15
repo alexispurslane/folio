@@ -100,19 +100,27 @@ impl FolioApp {
         }
     }
 
-    /// Updates the shared atomic focus stock to mark the active editor pane focused.
+    /// Updates the shared atomic focus stock to mark the active editor pane focused,
+    /// keeping focus cleared whenever a keyboard-blocking overlay is open.
     pub(super) fn mark_editor_focused(&self) {
+        let next = if self.overlay.blocks_editor_keyboard() {
+            0
+        } else {
+            self.workspace.focused_pane.0
+        };
         self.input
             .focused_editor_pane
-            .store(self.workspace.focused_pane.0, Ordering::Release);
+            .store(next, Ordering::Release);
     }
 
     /// Returns keyboard focus to the active editor pane via Iced's native `Focusable` protocol.
+    /// No-ops and keeps `focused_editor_pane` cleared while a keyboard-blocking overlay is open.
     pub(super) fn focus_editor(&mut self) -> Task<Message> {
+        self.mark_editor_focused();
+        if self.overlay.blocks_editor_keyboard() {
+            return Task::none();
+        }
         let pane_id = self.workspace.focused_pane.0;
-        self.input
-            .focused_editor_pane
-            .store(pane_id, Ordering::Release);
         operation::focus(DocumentWidget::<Message>::focus_id(pane_id))
     }
 
@@ -128,6 +136,17 @@ impl FolioApp {
         operation::focus(Id::new(id))
     }
 
+    /// Single-owner pane focus switch that updates `self.workspace.focused_pane` and triggers
+    /// `on_active_document_changed()` whenever focus moves to another live pane.
+    pub(super) fn focus_pane_and_sync(&mut self, pane_id: PaneId) -> bool {
+        if self.workspace.focus_pane(pane_id) {
+            self.on_active_document_changed();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Single-owner transition called whenever user navigation switches the active document.
     pub(super) fn on_active_document_changed(&mut self) {
         self.cancel_spell_fix_all_internal(None);
@@ -138,7 +157,9 @@ impl FolioApp {
         }
         self.clear_block_hover();
         self.hover.link = None;
-        self.mark_editor_focused();
+        if !self.overlay.blocks_editor_keyboard() {
+            self.mark_editor_focused();
+        }
         self.sync_active_document_views();
     }
 
@@ -763,7 +784,7 @@ impl FolioApp {
             let verb = if loaded.imported { "Imported" } else { "Opened" };
             self.status_toast = format!("{verb} {} ({words} words)", path.display());
         }
-        Task::none()
+        self.focus_editor()
     }
 
     pub(super) fn on_left_drawer_activated(&mut self, drawer: LeftDrawer) -> Task<Message> {

@@ -2507,7 +2507,7 @@ fn execute_press_escape(app: &mut FolioApp) {
     match map_global_shortcut(&ev, app.shortcut_context()) {
         ShortcutDispatch::Intercept(msg) => {
             assert!(
-                had_any_overlay || app.shortcut_context().has_dismissable_overlay,
+                had_any_overlay || app.shortcut_context().has_dismissable_overlay(),
                 "Escape should only intercept when an overlay or popup is open"
             );
             let _ = app.update(msg);

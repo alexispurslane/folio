@@ -690,7 +690,7 @@ fn execute_edit_title_page(app: &mut FolioApp, model: &mut ReferenceUiModel, tit
 
     let _ = app.update(Message::OpenOrInsertDocumentMetadata);
     assert!(
-        !app.shortcut_context().has_dismissable_overlay,
+        !app.shortcut_context().has_dismissable_overlay(),
         "OpenOrInsertDocumentMetadata must never open a modal overlay"
     );
     assert!(app.active_autocomplete_snapshot().is_none());
@@ -819,7 +819,7 @@ fn execute_insert_entity_tag(
     name_seed: usize,
     display_seed: Option<usize>,
 ) {
-    if app.shortcut_context().has_dismissable_overlay {
+    if app.shortcut_context().has_dismissable_overlay() {
         return;
     }
     let Some(b_idx) = pick_inline_markdown_block(&model.active_doc().blocks, name_seed) else {
@@ -872,7 +872,7 @@ fn execute_create_entity_via_autocomplete(
     name_seed: usize,
     category_idx: u8,
 ) {
-    if app.shortcut_context().has_dismissable_overlay {
+    if app.shortcut_context().has_dismissable_overlay() {
         return;
     }
     let Some(b_idx) = pick_inline_markdown_block(&model.active_doc().blocks, name_seed) else {

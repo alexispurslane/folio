@@ -543,7 +543,7 @@ fn regression_block_menu_heading_dropdown_handles_arrows_and_backspace_without_c
     // Open BlockMenu with empty query (sets command_palette_open = true and block_menu_open = true).
     let _ = app.update(Message::BlockGripperPress(pane_id, 0, 80.0, 140.0));
     let _ = app.update(Message::BlockDragRelease);
-    assert!(app.shortcut_context().block_menu_open);
+    assert!(app.shortcut_context().is_empty_block_menu());
 
     let msgs: Vec<Message> = {
         let mut sim = Simulator::with_size(

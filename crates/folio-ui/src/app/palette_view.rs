@@ -170,10 +170,7 @@ impl FolioApp {
 
     fn handle_block_picker_nav(&mut self, nav: PaletteNavKey) -> Task<Message> {
         if nav == PaletteNavKey::Cancel {
-            self.overlay.close_insert_picker();
-            self.overlay.close_block_menu();
-            self.overlay.close_unicode_picker();
-            return self.focus_editor();
+            return self.dismiss_top_overlay();
         }
         let now = self.palette_now_secs();
         match &mut self.overlay {

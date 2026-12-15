@@ -532,13 +532,13 @@ impl FolioApp {
                         LiveTabModel::new(doc_id.0, doc_handle, self.settings.keymap_mode),
                     );
                 }
-                self.workspace.focused_pane = pane_id;
+                self.workspace.focus_pane(pane_id);
                 self.on_active_document_changed();
                 self.focus_editor()
             }
             Message::SelectTab(pane_id, idx) => {
                 self.workspace.select_tab(pane_id, idx);
-                self.workspace.focused_pane = pane_id;
+                self.workspace.focus_pane(pane_id);
                 self.on_active_document_changed();
                 self.focus_editor()
             }
@@ -546,6 +546,7 @@ impl FolioApp {
             Message::TabDragStart(pane_id, tab_idx, title) => {
                 let from_was_focused = self.workspace.focused_pane == pane_id;
                 self.workspace.select_tab(pane_id, tab_idx);
+                self.on_active_document_changed();
                 let sole_tab = self.workspace.is_single_pane()
                     && self
                         .workspace
@@ -562,7 +563,6 @@ impl FolioApp {
                     });
                 }
                 self.hover.drop = None;
-                self.sync_active_document_views();
                 Task::none()
             }
             Message::TabHoverDrop(target) => {

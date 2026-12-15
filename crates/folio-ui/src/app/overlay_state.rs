@@ -40,7 +40,6 @@ pub(crate) enum OverlayEditorInput {
 pub(crate) struct OverlayDescriptor {
     pub scope: OverlayScope,
     pub editor_input: OverlayEditorInput,
-    pub is_palette_like: bool,
     pub refocuses_editor_on_dismiss: bool,
 }
 
@@ -81,48 +80,34 @@ impl ActiveOverlay {
             Self::None => OverlayDescriptor {
                 scope: OverlayScope::None,
                 editor_input: OverlayEditorInput::Full,
-                is_palette_like: false,
                 refocuses_editor_on_dismiss: false,
             },
             Self::Autocomplete(_) => OverlayDescriptor {
                 scope: OverlayScope::PanePopup,
                 editor_input: OverlayEditorInput::AutocompleteOnly,
-                is_palette_like: false,
                 refocuses_editor_on_dismiss: false,
             },
             Self::BlockMenu(_) => OverlayDescriptor {
                 scope: OverlayScope::PanePopup,
                 editor_input: OverlayEditorInput::BlockMenuGripper,
-                is_palette_like: true,
                 refocuses_editor_on_dismiss: true,
             },
             Self::SelectionLinkEditor { .. } => OverlayDescriptor {
                 scope: OverlayScope::PanePopup,
                 editor_input: OverlayEditorInput::InlineSelectionToolbar,
-                is_palette_like: false,
                 refocuses_editor_on_dismiss: true,
             },
-            Self::InsertPicker(_) | Self::UnicodePicker(_) => OverlayDescriptor {
+            Self::InsertPicker(_)
+            | Self::UnicodePicker(_)
+            | Self::ContextMenu(_)
+            | Self::BlockExportMenu(_)
+            | Self::CommentEditor(_) => OverlayDescriptor {
                 scope: OverlayScope::PanePopup,
                 editor_input: OverlayEditorInput::Blocked,
-                is_palette_like: true,
                 refocuses_editor_on_dismiss: true,
             },
-            Self::ContextMenu(_) | Self::BlockExportMenu(_) | Self::CommentEditor(_) => {
-                OverlayDescriptor {
-                    scope: OverlayScope::PanePopup,
-                    editor_input: OverlayEditorInput::Blocked,
-                    is_palette_like: false,
-                    refocuses_editor_on_dismiss: true,
-                }
-            }
-            Self::CommandPalette(_) => OverlayDescriptor {
-                scope: OverlayScope::WindowModal,
-                editor_input: OverlayEditorInput::Blocked,
-                is_palette_like: true,
-                refocuses_editor_on_dismiss: true,
-            },
-            Self::Settings
+            Self::CommandPalette(_)
+            | Self::Settings
             | Self::FileMenu(_)
             | Self::CitationEditor(_)
             | Self::EditEntity(_)
@@ -135,9 +120,39 @@ impl ActiveOverlay {
             | Self::SubstackWizard(_) => OverlayDescriptor {
                 scope: OverlayScope::WindowModal,
                 editor_input: OverlayEditorInput::Blocked,
-                is_palette_like: false,
                 refocuses_editor_on_dismiss: true,
             },
+        }
+    }
+
+    /// Exhaustive `GlobalShortcutLayer` classification for every `ActiveOverlay` variant.
+    pub(super) fn shortcut_state(&self) -> super::ShortcutOverlayState {
+        match self {
+            Self::None => super::ShortcutOverlayState::None,
+            Self::CommandPalette(_) | Self::InsertPicker(_) | Self::UnicodePicker(_) => {
+                super::ShortcutOverlayState::PaletteLike {
+                    empty_block_menu: false,
+                }
+            }
+            Self::BlockMenu(menu) => super::ShortcutOverlayState::PaletteLike {
+                empty_block_menu: menu.query.is_empty(),
+            },
+            Self::Settings => super::ShortcutOverlayState::SettingsModal,
+            Self::CitationEditor(_)
+            | Self::EditEntity(_)
+            | Self::KillRingPicker(_)
+            | Self::ConfirmConvertToMetadata(_)
+            | Self::UnsavedChangesConfirm(_)
+            | Self::Publish(_)
+            | Self::SubstackWizard(_) => super::ShortcutOverlayState::BlockingModal,
+            Self::FileMenu(_)
+            | Self::SessionTimerPopover
+            | Self::UpdatePopover
+            | Self::ContextMenu(_)
+            | Self::BlockExportMenu(_)
+            | Self::Autocomplete(_)
+            | Self::CommentEditor(_)
+            | Self::SelectionLinkEditor { .. } => super::ShortcutOverlayState::DismissablePopup,
         }
     }
 
@@ -182,16 +197,6 @@ impl ActiveOverlay {
             self.descriptor().editor_input,
             OverlayEditorInput::Full | OverlayEditorInput::InlineSelectionToolbar
         )
-    }
-
-    /// Returns `true` when global arrow/Enter navigation should route to a fuzzy picker.
-    pub(super) fn is_palette_like_open(&self) -> bool {
-        self.descriptor().is_palette_like
-    }
-
-    /// Returns `true` when `BlockMenu` is open with an empty filter query (enabling Backspace/Delete).
-    pub(super) fn is_empty_block_menu(&self) -> bool {
-        matches!(self, Self::BlockMenu(m) if m.query.is_empty())
     }
 
     pub(super) fn is_settings(&self) -> bool {
@@ -571,14 +576,42 @@ impl FolioApp {
         }
     }
 
-    /// Installs `next` as the sole active overlay, replacing any prior overlay and clearing
+    /// Centralized per-overlay cleanup executed whenever an active overlay is replaced or closed.
+    fn on_overlay_exited(&mut self, prev: ActiveOverlay) {
+        match prev {
+            ActiveOverlay::SubstackWizard(_) if !self.overlay.is_substack_wizard() => {
+                self.substack_ui.cancel_detect();
+                self.substack_ui.reset_connect_inputs();
+            }
+            ActiveOverlay::BlockMenu(_)
+                if !matches!(
+                    self.overlay,
+                    ActiveOverlay::BlockMenu(_) | ActiveOverlay::ConfirmConvertToMetadata(_)
+                ) =>
+            {
+                self.clear_active_block_selection();
+            }
+            ActiveOverlay::ConfirmConvertToMetadata(_) => {
+                self.clear_active_block_selection();
+            }
+            ActiveOverlay::Publish(_) if !self.overlay.is_publish() => {
+                self.publish_runtime.cancel_active();
+            }
+            _ => {}
+        }
+    }
+
+    /// Installs `next` as the sole active overlay, replacing any prior overlay, running exit
+    /// cleanup, clearing editor focus when `next` blocks editor keyboard input, and clearing
     /// transient hover targets and in-flight drags.
     pub(super) fn open_overlay(&mut self, next: ActiveOverlay) {
-        if self.overlay.is_substack_wizard() && !next.is_substack_wizard() {
-            self.substack_ui.cancel_detect();
-            self.substack_ui.reset_connect_inputs();
+        let prev = std::mem::replace(&mut self.overlay, next);
+        self.on_overlay_exited(prev);
+        if self.overlay.blocks_editor_keyboard() {
+            self.input
+                .focused_editor_pane
+                .store(0, std::sync::atomic::Ordering::Release);
         }
-        self.overlay = next;
         self.drag = ActiveDrag::None;
         self.hover.drop = None;
         self.clear_hover_targets();
@@ -587,7 +620,8 @@ impl FolioApp {
     /// Closes any pane-scoped popup, cancels any active block drag, and clears hover targets.
     pub(super) fn dismiss_pane_popups(&mut self) {
         if self.overlay.descriptor().scope == OverlayScope::PanePopup {
-            self.overlay = ActiveOverlay::None;
+            let prev = std::mem::take(&mut self.overlay);
+            self.on_overlay_exited(prev);
         }
         self.drag.clear_block();
         self.clear_hover_targets();
@@ -596,31 +630,17 @@ impl FolioApp {
     /// Single-owner overlay transition enforcing modal mutual exclusion: closes any active
     /// window modal or pane popup, cancels any active block drag, and clears hover targets.
     pub(super) fn dismiss_all_modals_and_popups(&mut self) {
-        if self.overlay.is_substack_wizard() {
-            self.substack_ui.cancel_detect();
-            self.substack_ui.reset_connect_inputs();
-        }
-        self.overlay = ActiveOverlay::None;
+        let prev = std::mem::take(&mut self.overlay);
+        self.on_overlay_exited(prev);
         self.drag.clear_block();
         self.clear_hover_targets();
-    }
-
-    /// Returns `true` when any overlay or popup dismissed by `dismiss_top_overlay` is open.
-    pub(super) fn has_dismissable_overlay(&self) -> bool {
-        self.overlay.is_open()
     }
 
     /// Dismisses the active overlay (Escape / backdrop click), preserving per-overlay cleanup.
     pub(super) fn dismiss_top_overlay(&mut self) -> Task<Message> {
         let refocus = self.overlay.descriptor().refocuses_editor_on_dismiss;
-        match std::mem::take(&mut self.overlay) {
-            ActiveOverlay::BlockMenu(_) => self.clear_active_block_selection(),
-            ActiveOverlay::SubstackWizard(_) => {
-                self.substack_ui.cancel_detect();
-                self.substack_ui.reset_connect_inputs();
-            }
-            _ => {}
-        }
+        let prev = std::mem::take(&mut self.overlay);
+        self.on_overlay_exited(prev);
         if refocus {
             self.focus_editor()
         } else {

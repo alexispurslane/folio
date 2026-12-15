@@ -547,7 +547,7 @@ fn open_or_insert_document_metadata_seeds_screenplay_card_and_jumps_without_dupl
     let (mut app, _dir, _) = boot_app_with_files(&[("signal.fountain", fountain)]);
 
     let _ = app.update(Message::OpenOrInsertDocumentMetadata);
-    assert!(!app.shortcut_context().has_dismissable_overlay);
+    assert!(!app.shortcut_context().has_dismissable_overlay());
     let (meta_idx, block_id, seeded) = app
         .active_doc_metadata_snapshot()
         .expect("OpenOrInsertDocumentMetadata must insert DocumentMetadata");
@@ -805,7 +805,7 @@ fn overlay_exclusivity_and_command_palette_wiring_for_session_timer_and_title_pa
         PaletteCommandId::EditTitlePage,
     )));
     assert!(!app.session_timer_snapshot().popover_open);
-    assert!(!app.shortcut_context().has_dismissable_overlay);
+    assert!(!app.shortcut_context().has_dismissable_overlay());
     assert_eq!(
         app.active_doc_metadata_snapshot().map(|(idx, _, _)| idx),
         Some(0),

@@ -286,12 +286,8 @@ impl FolioApp {
     }
 
     fn handle_focused_signal(&mut self, target: PaneId) -> Task<Message> {
-        let pane_changed = self.workspace.focused_pane != target;
-        self.workspace.focused_pane = target;
         self.overlay.close_settings();
-        if pane_changed {
-            self.on_active_document_changed();
-        } else {
+        if !self.focus_pane_and_sync(target) {
             self.dismiss_pane_popups();
         }
         self.focus_editor()
@@ -359,20 +355,21 @@ impl FolioApp {
     }
 
     fn focus_pane_on_press(&mut self, pane_id: PaneId, dismiss_popups: bool) -> Task<Message> {
+        self.overlay.close_settings();
+        if dismiss_popups {
+            self.dismiss_pane_popups();
+        }
+        if self.overlay.blocks_editor_keyboard() {
+            self.input.focused_editor_pane.store(0, Ordering::Release);
+            return Task::none();
+        }
         let was_editor_focused = self
             .input
             .focused_editor_pane
             .swap(pane_id.0, Ordering::AcqRel)
             == pane_id.0;
-        let pane_changed = self.workspace.focused_pane != pane_id;
-        self.workspace.focused_pane = pane_id;
-        self.overlay.close_settings();
-        if pane_changed {
-            self.on_active_document_changed();
+        if self.focus_pane_and_sync(pane_id) {
             return self.focus_editor();
-        }
-        if dismiss_popups {
-            self.dismiss_pane_popups();
         }
         if !was_editor_focused {
             self.focus_editor()
@@ -709,11 +706,7 @@ impl FolioApp {
         pid: PaneId,
         anchor_block: usize,
     ) -> Task<Message> {
-        let pane_changed = self.workspace.focused_pane != pid;
-        self.workspace.focused_pane = pid;
-        if pane_changed {
-            self.sync_active_document_views();
-        }
+        self.focus_pane_and_sync(pid);
         let anchor_rect = self
             .workspace
             .active_tab_of(pid)
@@ -755,11 +748,7 @@ impl FolioApp {
         has_selection: bool,
         click_pos: DocPos,
     ) -> Task<Message> {
-        let pane_changed = self.workspace.focused_pane != pid;
-        self.workspace.focused_pane = pid;
-        if pane_changed {
-            self.sync_active_document_views();
-        }
+        self.focus_pane_and_sync(pid);
         let spell_hit = self.lookup_context_spell_hit(pid, click_pos);
         let link_target = self.lookup_context_link_target(pid, click_pos);
         self.open_overlay(ActiveOverlay::ContextMenu(Box::new(ContextMenuState {

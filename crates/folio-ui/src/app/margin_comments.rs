@@ -887,7 +887,7 @@ impl FolioApp {
         flag: BlockFlags,
     ) -> Task<Message> {
         self.overlay.close_block_menu();
-        self.workspace.focused_pane = pane_id;
+        self.focus_pane_and_sync(pane_id);
         let Some(tab_entry) = self.workspace.active_tab_of(pane_id).cloned() else {
             return Task::none();
         };
@@ -950,7 +950,7 @@ impl FolioApp {
         comment_idx: Option<usize>,
         default_flags: BlockFlags,
     ) -> Task<Message> {
-        self.workspace.focused_pane = pane_id;
+        self.focus_pane_and_sync(pane_id);
         let block_id = self.resolve_block_id(pane_id, block_idx).unwrap_or(0);
         let (editing_idx, flags, author, content) = if let Some(idx) = comment_idx
             && let Some(c) = self.read_block_comment_by_id(pane_id, block_id, idx)

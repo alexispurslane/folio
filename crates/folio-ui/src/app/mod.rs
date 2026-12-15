@@ -166,7 +166,7 @@ pub use settings_view::{
     PlacementChoice, RasterChoice, StyleChoice, ThemeChoice,
 };
 pub use video_ops::VideoPlayerAction;
-pub use widgets::{ShortcutContext, ShortcutDispatch, map_global_shortcut};
+pub use widgets::{ShortcutContext, ShortcutDispatch, ShortcutOverlayState, map_global_shortcut};
 pub use worker_events::{
     CitationIndexPatch, WorkerEvent, WorkerEventStreamHandle, coalesce_worker_events,
     worker_event_stream,
@@ -596,9 +596,7 @@ impl FolioApp {
     pub fn shortcut_context(&self) -> ShortcutContext {
         ShortcutContext {
             keymap_mode: self.settings.keymap_mode,
-            command_palette_open: self.overlay.is_palette_like_open(),
-            has_dismissable_overlay: self.has_dismissable_overlay(),
-            block_menu_open: self.overlay.is_empty_block_menu(),
+            overlay: self.overlay.shortcut_state(),
         }
     }
 

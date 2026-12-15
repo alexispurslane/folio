@@ -545,7 +545,7 @@ impl FolioApp {
                 Task::none()
             }
             MetadataAction::ToggleSecondarySection { pane_id, doc_id } => {
-                self.workspace.focused_pane = pane_id;
+                self.focus_pane_and_sync(pane_id);
                 let entry = self
                     .media
                     .metadata_secondary_expanded
@@ -568,7 +568,7 @@ impl FolioApp {
         target: MetadataCardTarget,
         mutate: impl FnOnce(&mut DocumentMetadata, &DocumentBuffer) -> bool,
     ) -> bool {
-        self.workspace.focused_pane = target.pane_id;
+        self.focus_pane_and_sync(target.pane_id);
         let Some((doc_id, tab_id)) = self.active_tab_ids(target.pane_id) else {
             return false;
         };
@@ -617,7 +617,7 @@ impl FolioApp {
         kind: MultilineMetadataKind,
         ed_action: text_editor::Action,
     ) {
-        self.workspace.focused_pane = target.pane_id;
+        self.focus_pane_and_sync(target.pane_id);
         let Some((doc_id, tab_id)) = self.active_tab_ids(target.pane_id) else {
             return;
         };

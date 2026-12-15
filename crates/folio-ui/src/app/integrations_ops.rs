@@ -592,11 +592,14 @@ impl FolioApp {
             }
             IntegrationsAction::OpenPublishDialog => self.open_publish_dialog(),
             IntegrationsAction::ClosePublishDialog => {
-                if self.publish_runtime.is_in_flight() {
-                    self.publish_runtime.cancel_active();
+                if self.overlay.is_publish() {
+                    self.dismiss_top_overlay()
+                } else {
+                    if self.publish_runtime.is_in_flight() {
+                        self.publish_runtime.cancel_active();
+                    }
+                    self.focus_editor()
                 }
-                self.overlay.close_publish();
-                self.focus_editor()
             }
             IntegrationsAction::PublishTitleChanged(title) => {
                 if let Some(d) = self.overlay.as_publish_mut() {

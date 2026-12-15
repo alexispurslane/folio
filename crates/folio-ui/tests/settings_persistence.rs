@@ -994,7 +994,7 @@ fn oled_black_theme_selectable_in_settings_has_pure_black_canvas_and_persists() 
 #[test]
 fn global_save_and_save_as_shortcuts_follow_cua_and_emacs_rules() {
     use folio_core::KeymapMode;
-    use folio_ui::app::{ShortcutContext, ShortcutDispatch, map_global_shortcut};
+    use folio_ui::app::{ShortcutContext, ShortcutDispatch, ShortcutOverlayState, map_global_shortcut};
     use iced::keyboard;
     use iced_test::Simulator;
 
@@ -1012,9 +1012,7 @@ fn global_save_and_save_as_shortcuts_follow_cua_and_emacs_rules() {
 
     let cua_ctx = ShortcutContext {
         keymap_mode: KeymapMode::Cua,
-        command_palette_open: false,
-        has_dismissable_overlay: false,
-        block_menu_open: false,
+        overlay: ShortcutOverlayState::None,
     };
     let emacs_ctx = ShortcutContext {
         keymap_mode: KeymapMode::Emacs,

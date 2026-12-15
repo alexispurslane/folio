@@ -3,7 +3,7 @@ use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::{FontLibrary, GlyphAtlas, ParagraphLayoutEngine, RasterMode, TypographyConfig};
 use folio_ui::app::{
     FolioBootConfig, LeftDrawer, Message, SearchPanelMode, ShortcutContext, ShortcutDispatch,
-    map_global_shortcut,
+    ShortcutOverlayState, map_global_shortcut,
 };
 use folio_ui::{
     DocumentFrameParams, FocusDimmingMode, FolioApp, FrameRenderResources, MatchAnchor,
@@ -454,9 +454,7 @@ fn match_minimap_builds_and_hit_tests_multi_word_and_zero_length_matches_without
 fn global_keyboard_mapper_routes_f3_f7_and_ctrl_search_shortcuts_synchronously() {
     let ctx = ShortcutContext {
         keymap_mode: folio_core::KeymapMode::Cua,
-        command_palette_open: false,
-        has_dismissable_overlay: false,
-        block_menu_open: false,
+        overlay: ShortcutOverlayState::None,
     };
     let f3 = iced::Event::Keyboard(keyboard::Event::KeyPressed {
         key: keyboard::Key::Named(Named::F3),

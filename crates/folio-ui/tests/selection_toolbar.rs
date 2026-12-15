@@ -126,7 +126,7 @@ fn selection_toolbar_link_button_expands_url_input_applies_unlinks_and_dismisses
     // 4. Clicking Link expands the toolbar inline to reveal the auto-focused URL input.
     let _ = app.update(Message::SelectionFormat(SelectionFormatAction::OpenLinkEditor));
     assert!(!app.is_editor_focused());
-    assert!(app.shortcut_context().has_dismissable_overlay);
+    assert!(app.shortcut_context().has_dismissable_overlay());
     {
         let mut sim = Simulator::with_size(
             iced::Settings::default(),
@@ -191,7 +191,7 @@ fn selection_toolbar_link_button_expands_url_input_applies_unlinks_and_dismisses
     // 7. Opening link editor then pressing Escape (DismissOverlay) closes only the link input.
     let _ = app.update(Message::SelectionFormat(SelectionFormatAction::OpenLinkEditor));
     let _ = app.update(Message::DismissOverlay);
-    assert!(!app.shortcut_context().has_dismissable_overlay);
+    assert!(!app.shortcut_context().has_dismissable_overlay());
     {
         let mut sim = Simulator::with_size(
             iced::Settings::default(),

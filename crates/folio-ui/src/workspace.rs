@@ -289,6 +289,15 @@ impl WorkspaceLayout {
         }
     }
 
+    pub fn focus_pane(&mut self, pane_id: PaneId) -> bool {
+        if self.focused_pane != pane_id && self.tabs_of(pane_id).is_some() {
+            self.focused_pane = pane_id;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn select_tab(&mut self, pane_id: PaneId, tab_idx: usize) -> bool {
         if let Some((tabs, active)) = find_leaf_mut(&mut self.root, pane_id)
             && tab_idx < tabs.len()

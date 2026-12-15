@@ -80,7 +80,7 @@ fn execute_palette_hotkey(
     let ev = palette_hotkey_event(hotkey, false);
     let dispatch = map_global_shortcut(&ev, ctx);
 
-    if active_for_mode {
+    if active_for_mode && !ctx.is_blocking_modal() {
         assert!(
             matches!(repeat_dispatch, ShortcutDispatch::Suppress),
             "held repeat of active {hotkey:?} in {:?} mode must be suppressed",
@@ -121,19 +121,22 @@ fn execute_palette_hotkey(
     } else {
         assert!(
             matches!(dispatch, ShortcutDispatch::PassThrough),
-            "inactive {hotkey:?} in {:?} mode must pass through without intercepting",
-            model.settings.keymap_mode
+            "{hotkey:?} in {:?} mode (blocking_modal={}) must pass through without intercepting",
+            model.settings.keymap_mode,
+            ctx.is_blocking_modal()
         );
         assert!(
             matches!(repeat_dispatch, ShortcutDispatch::PassThrough),
-            "repeat of inactive {hotkey:?} in {:?} mode must pass through",
-            model.settings.keymap_mode
+            "repeat of {hotkey:?} in {:?} mode (blocking_modal={}) must pass through",
+            model.settings.keymap_mode,
+            ctx.is_blocking_modal()
         );
         assert_eq!(
             app.is_command_palette_open(),
             was_open,
-            "{hotkey:?} must be ignored in {:?} mode",
-            model.settings.keymap_mode
+            "{hotkey:?} must be ignored in {:?} mode (blocking_modal={})",
+            model.settings.keymap_mode,
+            ctx.is_blocking_modal()
         );
     }
 }
