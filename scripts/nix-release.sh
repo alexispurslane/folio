@@ -155,10 +155,76 @@ build_systems_parallel() {
   shift 4
   local systems=("$@")
 
+  local has_aarch64_linux=0
+  local has_aarch64_darwin=0
+  local sys
+  for sys in "${systems[@]}"; do
+    [ "$sys" = "aarch64-linux" ] && has_aarch64_linux=1
+    [ "$sys" = "aarch64-darwin" ] && has_aarch64_darwin=1
+  done
+
+  if [ "${FOLIO_PARALLEL_MAC_BUILDERS:-0}" != "1" ] \
+    && [ "$has_aarch64_linux" -eq 1 ] \
+    && [ "$has_aarch64_darwin" -eq 1 ]; then
+    say "building ${#systems[@]} target(s) via Nix (serializing aarch64-linux and aarch64-darwin on shared Mac Studio host): ${systems[*]}"
+    local -A pids=()
+    local other_systems=()
+    for sys in "${systems[@]}"; do
+      if [ "$sys" != "aarch64-linux" ] && [ "$sys" != "aarch64-darwin" ]; then
+        other_systems+=("$sys")
+        build_one_system "$sys" "$flake_ref" "$sha" "$post_status" "$workdir" &
+        pids["$sys"]=$!
+      fi
+    done
+
+    local aarch64_failed_file="${workdir}/aarch64.failed"
+    (
+      local f=()
+      if ! build_one_system "aarch64-linux" "$flake_ref" "$sha" "$post_status" "$workdir"; then
+        f+=("aarch64-linux")
+      fi
+      if [ "${#f[@]}" -eq 0 ] || [ "$post_status" -eq 1 ]; then
+        if ! build_one_system "aarch64-darwin" "$flake_ref" "$sha" "$post_status" "$workdir"; then
+          f+=("aarch64-darwin")
+        fi
+      fi
+      if [ "${#f[@]}" -gt 0 ]; then
+        printf '%s\n' "${f[@]}" > "$aarch64_failed_file"
+        exit 1
+      fi
+    ) &
+    local aarch64_pid=$!
+
+    local failed=()
+    for sys in "${other_systems[@]}"; do
+      if ! wait "${pids[$sys]}"; then
+        failed+=("$sys")
+      fi
+    done
+    if ! wait "$aarch64_pid"; then
+      if [ -f "$aarch64_failed_file" ]; then
+        while IFS= read -r sys; do
+          [ -n "$sys" ] && failed+=("$sys")
+        done < "$aarch64_failed_file"
+      else
+        failed+=("aarch64-linux" "aarch64-darwin")
+      fi
+    fi
+
+    if [ "${#failed[@]}" -gt 0 ]; then
+      say "build failed for: ${failed[*]}"
+      for sys in "${failed[@]}"; do
+        printf '\n--- tail of %s build log ---\n' "$sys" >&2
+        tail -n 60 "${workdir}/${sys}.log" >&2 || true
+      done
+      return 1
+    fi
+    return 0
+  fi
+
   say "building ${#systems[@]} target(s) in parallel via Nix: ${systems[*]}"
 
   local -A pids=()
-  local sys
   for sys in "${systems[@]}"; do
     build_one_system "$sys" "$flake_ref" "$sha" "$post_status" "$workdir" &
     pids["$sys"]=$!
