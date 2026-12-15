@@ -42,6 +42,15 @@ fn step_selection(current: usize, count: usize, nav: PaletteNavKey) -> usize {
     }
 }
 
+fn step_grid_nav(selected: usize, count: usize, nav: PaletteNavKey) -> usize {
+    let dy = match nav {
+        PaletteNavKey::Up => -1,
+        PaletteNavKey::Down => 1,
+        PaletteNavKey::Cancel => return 0,
+    };
+    crate::block_picker::step_picker_grid(selected, count, 0, dy)
+}
+
 impl FolioApp {
     pub(super) fn palette_now_secs(&self) -> u64 {
         self.test_hooks.palette_clock_override.unwrap_or_else(unix_now_secs)
@@ -172,48 +181,53 @@ impl FolioApp {
         if nav == PaletteNavKey::Cancel {
             return self.dismiss_top_overlay();
         }
+        if matches!(self.overlay, ActiveOverlay::UnicodePicker(_)) {
+            let dy = match nav {
+                PaletteNavKey::Up => -1,
+                PaletteNavKey::Down => 1,
+                PaletteNavKey::Cancel => 0,
+            };
+            return self.update_unicode_picker(
+                crate::unicode_picker::UnicodePickerAction::Step { dx: 0, dy },
+            );
+        }
         let now = self.palette_now_secs();
+        let Some((pane_id, is_insert, query_empty, query)) = (match &self.overlay {
+            ActiveOverlay::InsertPicker(p) => {
+                Some((p.pane_id, true, p.query.trim().is_empty(), p.query.clone()))
+            }
+            ActiveOverlay::BlockMenu(m) => {
+                Some((m.pane_id, false, m.query.trim().is_empty(), m.query.clone()))
+            }
+            _ => None,
+        }) else {
+            return Task::none();
+        };
+        let candidates = self.active_block_picker_candidates(pane_id, is_insert);
+        let count = if query_empty {
+            crate::block_picker::build_default_picker_grid(&candidates).len()
+        } else {
+            crate::block_picker::rank_block_types(
+                &candidates,
+                &query,
+                &self.settings.block_type_usage,
+                now,
+            )
+            .len()
+        };
+        if count == 0 {
+            return Task::none();
+        }
+        let step = |cur: usize| {
+            if query_empty {
+                step_grid_nav(cur, count, nav)
+            } else {
+                step_selection(cur.min(count - 1), count, nav)
+            }
+        };
         match &mut self.overlay {
-            ActiveOverlay::UnicodePicker(_) => {
-                let dy = match nav {
-                    PaletteNavKey::Up => -1,
-                    PaletteNavKey::Down => 1,
-                    PaletteNavKey::Cancel => 0,
-                };
-                return self.update_unicode_picker(
-                    crate::unicode_picker::UnicodePickerAction::Step { dx: 0, dy },
-                );
-            }
-            ActiveOverlay::InsertPicker(picker) => {
-                if picker.query.trim().is_empty() {
-                    return Task::none();
-                }
-                let count = crate::block_picker::rank_block_types(
-                    folio_core::BlockType::insertable_all(),
-                    &picker.query,
-                    &self.settings.block_type_usage,
-                    now,
-                )
-                .len();
-                if count > 0 {
-                    picker.selected = step_selection(picker.selected.min(count - 1), count, nav);
-                }
-            }
-            ActiveOverlay::BlockMenu(menu) => {
-                if menu.query.trim().is_empty() {
-                    return Task::none();
-                }
-                let count = crate::block_picker::rank_block_types(
-                    folio_core::BlockType::convertible_all(),
-                    &menu.query,
-                    &self.settings.block_type_usage,
-                    now,
-                )
-                .len();
-                if count > 0 {
-                    menu.selected = step_selection(menu.selected.min(count - 1), count, nav);
-                }
-            }
+            ActiveOverlay::InsertPicker(picker) => picker.selected = step(picker.selected),
+            ActiveOverlay::BlockMenu(menu) => menu.selected = step(menu.selected),
             _ => {}
         }
         Task::none()

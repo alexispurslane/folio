@@ -200,6 +200,7 @@ impl FolioApp {
             Message::OpenInsertPicker(_, _, _, _)
             | Message::InsertBlockType(_, _, _)
             | Message::BlockPickerQueryChanged(_)
+            | Message::BlockPickerGridStep(_)
             | Message::BlockPickerSubmit
             | Message::ReplaceImageBlock(_, _)
             | Message::BlockGripperPress(_, _, _, _)

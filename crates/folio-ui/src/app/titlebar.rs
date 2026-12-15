@@ -119,6 +119,16 @@ impl FolioApp {
             InlineOverlayShortcutMode::ConfirmConvertMetadata
         } else if self.overlay.is_selection_link_editor() {
             InlineOverlayShortcutMode::SelectionLink
+        } else if self
+            .overlay
+            .as_insert_picker()
+            .is_some_and(|p| p.query.trim().is_empty())
+            || self
+                .overlay
+                .as_block_menu()
+                .is_some_and(|m| m.query.trim().is_empty())
+        {
+            InlineOverlayShortcutMode::BlockPickerGrid
         } else if let Some(picker) = self.overlay.as_unicode_picker() {
             InlineOverlayShortcutMode::UnicodePicker {
                 query_empty: picker.query.is_empty(),

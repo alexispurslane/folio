@@ -2985,3 +2985,31 @@ fn unified_document_map_draws_scene_heading_cards_timing_synopsis_and_collapsed_
         "Scene 1 with empty timing_label must use full width past x=230: {title1_pbox:?}"
     );
 }
+
+#[test]
+fn document_map_exact_pill_hit_beats_neighbor_apron() {
+    let doc = DocumentBuffer::from_blocks(vec![BlockData::text("alpha beta")]);
+    let anchors = vec![
+        MatchAnchor {
+            block_idx: 0,
+            raw_range: 0..5,
+        },
+        MatchAnchor {
+            block_idx: 0,
+            raw_range: 6..10,
+        },
+    ];
+    let data = build_document_map(&doc, &anchors, &HashMap::new());
+    let layout = compute_document_map_layout(&data, &BTreeSet::new(), 280.0);
+    let p0 = layout.pills[0];
+    let p1 = layout.pills[1];
+    assert_eq!(p0.match_idx, Some(0));
+    assert_eq!(p1.match_idx, Some(1));
+    assert!(p0.x + p0.width + 3.0 > p1.x);
+
+    assert_eq!(
+        hit_test_document_map(&layout, p1.x + 0.2, p1.y + p1.height * 0.5, true),
+        Some(DocumentMapHit::Match(1)),
+        "clicking inside Pill 1's left edge in UnifiedDocumentMap must return Match(1), not Match(0)"
+    );
+}

@@ -176,6 +176,7 @@ pub enum Message {
     OpenInsertPicker(PaneId, usize, f32, f32),
     InsertBlockType(PaneId, usize, BlockType),
     BlockPickerQueryChanged(String),
+    BlockPickerGridStep(isize),
     BlockPickerSubmit,
     ReplaceImageBlock(PaneId, usize),
     BlockGripperPress(PaneId, usize, f32, f32),

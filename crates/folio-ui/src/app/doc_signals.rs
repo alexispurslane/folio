@@ -729,13 +729,14 @@ impl FolioApp {
         let (x, y) = anchor_rect
             .map(|br| ((br.x - 4.0).max(44.0), br.grip_y.max(16.0)))
             .unwrap_or((120.0, 120.0));
+        let selected = self.initial_block_menu_selected(pid, anchor_block);
         self.open_overlay(ActiveOverlay::BlockMenu(BlockMenuState {
             pane_id: pid,
             block_idx: anchor_block,
             x,
             y,
             query: String::new(),
-            selected: 0,
+            selected,
             open_submenu: None,
         }));
         self.focus_popup_input(crate::block_picker::BLOCK_MENU_SEARCH_ID)

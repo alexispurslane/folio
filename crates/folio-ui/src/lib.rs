@@ -53,7 +53,7 @@ pub use match_review::{
 };
 pub use popover_dropdown::{
     PopoverDropdown, PopoverOption, PopoverTriggerConfig, PopoverTriggerStyle, clamp_popover_rect,
-    step_dropdown_index,
+    open_popover_dropdown, step_dropdown_index,
 };
 pub use settings::{
     AppSettings, CanvasGuideSettings, IntegrationSettings, MAX_RECENT_FILES, OpenTypeSettings,

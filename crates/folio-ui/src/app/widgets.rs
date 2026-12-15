@@ -93,6 +93,7 @@ pub(super) enum InlineOverlayShortcutMode {
     None,
     SelectionLink,
     ConfirmConvertMetadata,
+    BlockPickerGrid,
     UnicodePicker {
         query_empty: bool,
     },
@@ -500,6 +501,7 @@ fn intercept_inline_overlay_key(
         }
         InlineOverlayShortcutMode::SelectionLink => is_plain_enter_event(event)
             .then_some(Message::SelectionFormat(SelectionFormatAction::ApplyLink)),
+        InlineOverlayShortcutMode::BlockPickerGrid => map_block_picker_grid_inline_key(event),
         InlineOverlayShortcutMode::UnicodePicker { query_empty } => {
             map_unicode_picker_inline_key(query_empty, event)
         }
@@ -510,6 +512,31 @@ fn intercept_inline_overlay_key(
         return true;
     }
     false
+}
+
+fn map_block_picker_grid_inline_key(ev: &Event) -> Option<Message> {
+    if is_plain_enter_event(ev) {
+        return Some(Message::BlockPickerSubmit);
+    }
+    let Event::Keyboard(keyboard::Event::KeyPressed {
+        key, modifiers, ..
+    }) = ev
+    else {
+        return None;
+    };
+    if modifiers.control() || modifiers.alt() || modifiers.logo() || modifiers.shift() {
+        return None;
+    }
+    match key {
+        keyboard::Key::Named(keyboard::key::Named::ArrowLeft) => {
+            Some(Message::BlockPickerGridStep(-1))
+        }
+        keyboard::Key::Named(keyboard::key::Named::ArrowRight) => {
+            Some(Message::BlockPickerGridStep(1))
+        }
+        keyboard::Key::Named(keyboard::key::Named::Space) => Some(Message::BlockPickerSubmit),
+        _ => None,
+    }
 }
 
 fn map_unicode_picker_inline_key(query_empty: bool, ev: &Event) -> Option<Message> {

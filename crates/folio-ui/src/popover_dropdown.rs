@@ -9,16 +9,20 @@ use crate::theme::ThemePalette;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::overlay;
 use iced::advanced::renderer;
+use iced::advanced::text::{self as adv_text, Paragraph as _};
+use iced::advanced::widget::operation::{self, Focusable, Scrollable};
 use iced::advanced::widget::{Id, Operation, Tree, Widget, tree};
 use iced::advanced::{Clipboard, Shell};
-use iced::widget::{button, column, container, row, scrollable, space, text};
+use iced::widget::{button, column, container, row, scrollable, text};
 use iced::{
-    Alignment, Background, Border, Color, Element, Event, Length, Point, Rectangle, Size, Vector,
-    keyboard, mouse,
+    Alignment, Background, Border, Color, Element, Event, Length, Point, Rectangle, Size, Task,
+    Vector, keyboard, mouse,
 };
+use std::any::Any;
 
 const POPOVER_MARGIN_PX: f32 = 8.0;
 const DEFAULT_MAX_MENU_HEIGHT_PX: f32 = 300.0;
+const ROW_MARKER_ID: &str = "__folio_popover_option_row__";
 
 /// One selectable option inside a [`PopoverDropdown`].
 #[derive(Debug, Clone)]
@@ -117,13 +121,134 @@ enum MenuAction {
     Toggle,
     Close,
     Select(usize),
+    Scrolled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DropdownOpenState {
+    #[default]
+    Closed,
+    Open {
+        highlighted: Option<usize>,
+        keyboard_nav: bool,
+        pending_scroll: bool,
+    },
 }
 
 #[derive(Debug, Default)]
 struct DropdownState {
-    is_open: bool,
-    highlighted: Option<usize>,
-    keyboard_nav: bool,
+    open: DropdownOpenState,
+    is_focused: bool,
+    default_highlight: Option<usize>,
+    focus_ring_rect: Option<Rectangle>,
+}
+
+impl DropdownState {
+    fn is_open(&self) -> bool {
+        matches!(self.open, DropdownOpenState::Open { .. })
+    }
+
+    fn open_with(&mut self, highlighted: Option<usize>, keyboard_nav: bool) {
+        self.open = DropdownOpenState::Open {
+            highlighted,
+            keyboard_nav,
+            pending_scroll: true,
+        };
+        self.focus_ring_rect = None;
+    }
+
+    fn close(&mut self) {
+        self.open = DropdownOpenState::Closed;
+        self.focus_ring_rect = None;
+    }
+
+    fn highlighted(&self) -> Option<usize> {
+        match self.open {
+            DropdownOpenState::Closed => None,
+            DropdownOpenState::Open { highlighted, .. } => highlighted,
+        }
+    }
+
+    fn keyboard_nav(&self) -> bool {
+        matches!(
+            self.open,
+            DropdownOpenState::Open {
+                keyboard_nav: true,
+                ..
+            }
+        )
+    }
+
+    fn take_pending_scroll(&mut self) -> bool {
+        match &mut self.open {
+            DropdownOpenState::Open { pending_scroll, .. } => {
+                std::mem::replace(pending_scroll, false)
+            }
+            DropdownOpenState::Closed => false,
+        }
+    }
+
+    fn set_highlighted(&mut self, idx: Option<usize>, keyboard_nav: bool) {
+        if let DropdownOpenState::Open {
+            highlighted,
+            keyboard_nav: nav,
+            ..
+        } = &mut self.open
+        {
+            *highlighted = idx;
+            *nav = keyboard_nav;
+        }
+    }
+
+    fn clear_keyboard_nav(&mut self) {
+        if let DropdownOpenState::Open { keyboard_nav, .. } = &mut self.open {
+            *keyboard_nav = false;
+        }
+    }
+}
+
+impl Focusable for DropdownState {
+    fn is_focused(&self) -> bool {
+        self.is_focused
+    }
+
+    fn focus(&mut self) {
+        self.is_focused = true;
+    }
+
+    fn unfocus(&mut self) {
+        self.is_focused = false;
+    }
+}
+
+struct OpenDropdownOp {
+    target: Id,
+}
+
+impl<T> Operation<T> for OpenDropdownOp {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<T>)) {
+        operate(self);
+    }
+
+    fn custom(&mut self, id: Option<&Id>, _bounds: Rectangle, state: &mut dyn Any) {
+        if id == Some(&self.target)
+            && let Some(dd) = state.downcast_mut::<DropdownState>()
+        {
+            let default_idx = dd.default_highlight;
+            dd.is_focused = true;
+            dd.open_with(default_idx, true);
+        }
+    }
+}
+
+/// Returns an Iced [`Task`] that opens the [`PopoverDropdown`] matching `id` in keyboard
+/// navigation mode, highlighting its currently selected (or first) option.
+pub fn open_popover_dropdown<Message: Send + 'static>(id: Id) -> Task<Message> {
+    iced::advanced::widget::operate(OpenDropdownOp { target: id })
+}
+
+fn row_marker_id() -> Id {
+    Id::new(ROW_MARKER_ID)
 }
 
 /// Clamps the top-left position of an opened dropdown card inside window bounds while
@@ -187,6 +312,18 @@ fn build_badge_box<'a>(
     .into()
 }
 
+fn clipped_label<'a>(label: String, color: [f32; 4]) -> Element<'a, MenuAction> {
+    container(
+        text(label)
+            .size(12.0)
+            .wrapping(text::Wrapping::None)
+            .color(kit::rgba(color)),
+    )
+    .width(Length::Fill)
+    .clip(true)
+    .into()
+}
+
 fn build_trigger_element<'a>(
     cfg: &PopoverTriggerConfig,
     p: ThemePalette,
@@ -201,13 +338,7 @@ fn build_trigger_element<'a>(
         inner = inner.push(build_badge_box(badge, active, cfg.badge_color, p));
     }
     inner = inner
-        .push(
-            text(cfg.label.clone())
-                .size(12.0)
-                .wrapping(text::Wrapping::None)
-                .color(kit::rgba(label_col)),
-        )
-        .push(space::horizontal())
+        .push(clipped_label(cfg.label.clone(), label_col))
         .push(
             text("▾")
                 .size(10.5)
@@ -244,14 +375,7 @@ fn build_option_row<'a, T>(
     if let Some(ref badge) = opt.badge {
         r = r.push(build_badge_box(badge, selected, opt.badge_color, p));
     }
-    r = r
-        .push(
-            text(opt.label.clone())
-                .size(12.0)
-                .wrapping(text::Wrapping::None)
-                .color(kit::rgba(label_col)),
-        )
-        .push(space::horizontal());
+    r = r.push(clipped_label(opt.label.clone(), label_col));
     if selected {
         r = r.push(
             text("✓")
@@ -281,14 +405,15 @@ fn build_option_row<'a, T>(
         })
         .on_press(MenuAction::Select(idx));
 
-    if let Some(id_str) = opt.id {
-        container(btn)
-            .id(Id::new(id_str))
-            .width(Length::Fill)
-            .into()
+    let inner: Element<'a, MenuAction> = if let Some(id_str) = opt.id {
+        container(btn).id(Id::new(id_str)).width(Length::Fill).into()
     } else {
         btn.into()
-    }
+    };
+    container(inner)
+        .id(row_marker_id())
+        .width(Length::Fill)
+        .into()
 }
 
 fn build_menu_element<'a, T>(
@@ -301,13 +426,7 @@ fn build_menu_element<'a, T>(
         header_row = header_row.push(build_badge_box(badge, true, cfg.badge_color, p));
     }
     header_row = header_row
-        .push(
-            text(cfg.label.clone())
-                .size(12.0)
-                .wrapping(text::Wrapping::None)
-                .color(kit::rgba(p.accent)),
-        )
-        .push(space::horizontal())
+        .push(clipped_label(cfg.label.clone(), p.accent))
         .push(
             text("▴")
                 .size(10.5)
@@ -329,6 +448,7 @@ fn build_menu_element<'a, T>(
     let list_body: Element<'a, MenuAction> = scrollable(rows_col)
         .width(Length::Fill)
         .height(Length::Shrink)
+        .on_scroll(|_| MenuAction::Scrolled)
         .into();
 
     let card_col = column![header, kit::hairline_h(p.border), list_body]
@@ -347,6 +467,7 @@ pub struct PopoverDropdown<'a, T, Message> {
     trigger: Element<'a, MenuAction>,
     menu: Element<'a, MenuAction>,
     values: Vec<T>,
+    row_labels: Vec<(String, bool)>,
     selected_index: Option<usize>,
     on_select: Box<dyn Fn(T) -> Message + 'a>,
     width: Length,
@@ -371,11 +492,17 @@ where
         let selected_index = options.iter().position(|o| o.selected);
         let trigger = build_trigger_element(&cfg, palette);
         let menu = build_menu_element(&cfg, &options, palette);
+        let mut row_labels = Vec::with_capacity(options.len() + 1);
+        row_labels.push((cfg.label.clone(), cfg.badge.is_some()));
+        for opt in &options {
+            row_labels.push((opt.label.clone(), opt.badge.is_some()));
+        }
         let values = options.into_iter().map(|o| o.value).collect();
         Self {
             trigger,
             menu,
             values,
+            row_labels,
             selected_index,
             on_select: Box::new(on_select),
             width: cfg.width,
@@ -408,6 +535,11 @@ where
     pub fn id(mut self, id: Id) -> Self {
         self.id = Some(id);
         self
+    }
+
+    fn default_highlight_index(&self) -> Option<usize> {
+        self.selected_index
+            .or_else(|| (!self.values.is_empty()).then_some(0))
     }
 }
 
@@ -456,7 +588,12 @@ where
         renderer: &iced::Renderer,
         operation: &mut dyn Operation,
     ) {
+        let default_index = self.default_highlight_index();
+        let state = tree.state.downcast_mut::<DropdownState>();
+        state.default_highlight = default_index;
         operation.container(self.id.as_ref(), layout.bounds());
+        operation.focusable(self.id.as_ref(), layout.bounds(), state);
+        operation.custom(self.id.as_ref(), layout.bounds(), state);
         operation.traverse(&mut |operation| {
             self.trigger.as_widget_mut().operate(
                 &mut tree.children[0],
@@ -478,8 +615,37 @@ where
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        let default_idx = self.default_highlight_index();
         let state = tree.state.downcast_mut::<DropdownState>();
-        if state.is_open {
+        if state.is_open() {
+            return;
+        }
+        if matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_)))
+            && !cursor.is_over(layout.bounds())
+            && state.is_focused
+        {
+            state.is_focused = false;
+            shell.request_redraw();
+        }
+        if state.is_focused
+            && let Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) = event
+            && !modifiers.control()
+            && !modifiers.alt()
+            && !modifiers.logo()
+            && matches!(
+                key,
+                keyboard::Key::Named(
+                    keyboard::key::Named::Enter
+                        | keyboard::key::Named::Space
+                        | keyboard::key::Named::ArrowDown
+                        | keyboard::key::Named::ArrowUp
+                )
+            )
+        {
+            state.open_with(default_idx, true);
+            shell.capture_event();
+            shell.invalidate_layout();
+            shell.request_redraw();
             return;
         }
         let mut local_msgs = Vec::new();
@@ -499,9 +665,8 @@ where
             .iter()
             .any(|m| matches!(m, MenuAction::Toggle))
         {
-            state.is_open = true;
-            state.highlighted = self.selected_index.or_else(|| (!self.values.is_empty()).then_some(0));
-            state.keyboard_nav = false;
+            state.is_focused = true;
+            state.open_with(default_idx, false);
             shell.capture_event();
             shell.invalidate_layout();
             shell.request_redraw();
@@ -516,10 +681,16 @@ where
         viewport: &Rectangle,
         renderer: &iced::Renderer,
     ) -> mouse::Interaction {
+        let state = tree.state.downcast_ref::<DropdownState>();
+        let effective_cursor = if state.is_open() {
+            mouse::Cursor::Unavailable
+        } else {
+            cursor
+        };
         self.trigger.as_widget().mouse_interaction(
             &tree.children[0],
             layout,
-            cursor,
+            effective_cursor,
             viewport,
             renderer,
         )
@@ -535,15 +706,36 @@ where
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
+        let state = tree.state.downcast_ref::<DropdownState>();
+        let effective_cursor = if state.is_open() {
+            mouse::Cursor::Unavailable
+        } else {
+            cursor
+        };
         self.trigger.as_widget().draw(
             &tree.children[0],
             renderer,
             theme,
             style,
             layout,
-            cursor,
+            effective_cursor,
             viewport,
         );
+        if state.is_focused && !state.is_open() {
+            use iced::advanced::Renderer as _;
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: layout.bounds(),
+                    border: Border {
+                        color: kit::rgba(self.palette.accent),
+                        width: 1.5,
+                        radius: 6.0.into(),
+                    },
+                    ..renderer::Quad::default()
+                },
+                Background::Color(Color::TRANSPARENT),
+            );
+        }
     }
 
     fn overlay<'b>(
@@ -551,22 +743,30 @@ where
         tree: &'b mut Tree,
         layout: Layout<'b>,
         _renderer: &iced::Renderer,
-        _viewport: &Rectangle,
+        viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
         let state = tree.state.downcast_mut::<DropdownState>();
-        if !state.is_open {
+        if !state.is_open() {
             return None;
         }
         let mut trigger_bounds = layout.bounds();
         trigger_bounds.x += translation.x;
         trigger_bounds.y += translation.y;
+        if viewport.width > 0.0
+            && viewport.height > 0.0
+            && trigger_bounds.intersection(viewport).is_none()
+        {
+            state.close();
+            return None;
+        }
         Some(overlay::Element::new(Box::new(PopoverDropdownOverlay {
             state,
             menu: &mut self.menu,
             menu_tree: &mut tree.children[1],
             trigger_bounds,
             values: &self.values,
+            row_labels: &self.row_labels,
             on_select: self.on_select.as_ref(),
             min_menu_width: self.min_menu_width,
             max_menu_height: self.max_menu_height,
@@ -585,12 +785,113 @@ where
     }
 }
 
+struct InspectMenuRows {
+    marker_id: Id,
+    scroll_bounds: Option<Rectangle>,
+    content_bounds: Option<Rectangle>,
+    translation: Vector,
+    rows: Vec<Rectangle>,
+}
+
+impl InspectMenuRows {
+    fn new() -> Self {
+        Self {
+            marker_id: row_marker_id(),
+            scroll_bounds: None,
+            content_bounds: None,
+            translation: Vector::ZERO,
+            rows: Vec::new(),
+        }
+    }
+}
+
+impl Operation for InspectMenuRows {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+
+    fn scrollable(
+        &mut self,
+        _id: Option<&Id>,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+        translation: Vector,
+        _state: &mut dyn Scrollable,
+    ) {
+        if self.scroll_bounds.is_none() {
+            self.scroll_bounds = Some(bounds);
+            self.content_bounds = Some(content_bounds);
+            self.translation = translation;
+        }
+    }
+
+    fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+        if id == Some(&self.marker_id) {
+            self.rows.push(bounds);
+        }
+    }
+}
+
+struct ScrollMenuToY {
+    target_y: f32,
+    applied: bool,
+}
+
+impl Operation for ScrollMenuToY {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+
+    fn scrollable(
+        &mut self,
+        _id: Option<&Id>,
+        _bounds: Rectangle,
+        _content_bounds: Rectangle,
+        _translation: Vector,
+        state: &mut dyn Scrollable,
+    ) {
+        if !self.applied {
+            state.scroll_to(operation::scrollable::AbsoluteOffset {
+                x: None,
+                y: Some(self.target_y),
+            });
+            self.applied = true;
+        }
+    }
+}
+
+fn measure_intrinsic_menu_width(renderer: &iced::Renderer, row_labels: &[(String, bool)]) -> f32 {
+    use adv_text::Renderer as _;
+    type P = <iced::Renderer as adv_text::Renderer>::Paragraph;
+    let font = renderer.default_font();
+    let mut widest = 0.0_f32;
+    for (label, has_badge) in row_labels {
+        let para = P::with_text(adv_text::Text {
+            content: label.as_str(),
+            bounds: Size::INFINITE,
+            size: iced::Pixels(12.0),
+            line_height: adv_text::LineHeight::default(),
+            font,
+            align_x: adv_text::Alignment::Left,
+            align_y: iced::alignment::Vertical::Top,
+            shaping: adv_text::Shaping::Auto,
+            wrapping: adv_text::Wrapping::None,
+        });
+        let badge_px = if *has_badge { 43.0 } else { 0.0 };
+        // Outer card padding (8) + button padding (20) + gap & trailing checkmark/chevron + scrollbar slack (36).
+        let needed = (para.min_width() + badge_px + 64.0).ceil();
+        widest = widest.max(needed);
+    }
+    widest
+}
+
 struct PopoverDropdownOverlay<'a, 'b, T, Message> {
     state: &'b mut DropdownState,
     menu: &'b mut Element<'a, MenuAction>,
     menu_tree: &'b mut Tree,
     trigger_bounds: Rectangle,
     values: &'b [T],
+    row_labels: &'b [(String, bool)],
     on_select: &'b dyn Fn(T) -> Message,
     min_menu_width: f32,
     max_menu_height: f32,
@@ -601,7 +902,83 @@ impl<T, Message> PopoverDropdownOverlay<'_, '_, T, Message>
 where
     T: Clone,
 {
-    fn handle_keyboard(&mut self, event: &Event, shell: &mut Shell<'_, Message>) -> bool {
+    fn sync_scroll_and_focus_ring(
+        &mut self,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        scroll_into_view: bool,
+    ) {
+        let Some(idx) = self.state.highlighted() else {
+            self.state.focus_ring_rect = None;
+            return;
+        };
+        let mut inspect = InspectMenuRows::new();
+        self.menu
+            .as_widget_mut()
+            .operate(self.menu_tree, layout, renderer, &mut inspect);
+        let (Some(scroll_bounds), Some(content_bounds), Some(row_rect)) = (
+            inspect.scroll_bounds,
+            inspect.content_bounds,
+            inspect.rows.get(idx).copied(),
+        ) else {
+            self.state.focus_ring_rect = None;
+            return;
+        };
+
+        let mut scroll_y = inspect.translation.y;
+        if scroll_into_view {
+            let view_h = scroll_bounds.height;
+            let max_scroll = (content_bounds.height - view_h).max(0.0);
+            let row_top = row_rect.y - scroll_bounds.y;
+            let row_bot = row_top + row_rect.height;
+            let target_y = if row_top < scroll_y {
+                Some(row_top.clamp(0.0, max_scroll))
+            } else if row_bot > scroll_y + view_h {
+                Some((row_bot - view_h).clamp(0.0, max_scroll))
+            } else {
+                None
+            };
+            if let Some(y) = target_y {
+                let mut scroll_op = ScrollMenuToY {
+                    target_y: y,
+                    applied: false,
+                };
+                self.menu
+                    .as_widget_mut()
+                    .operate(self.menu_tree, layout, renderer, &mut scroll_op);
+                scroll_y = y;
+            }
+        }
+
+        let shifted = Rectangle {
+            x: row_rect.x - inspect.translation.x,
+            y: row_rect.y - scroll_y,
+            width: row_rect.width,
+            height: row_rect.height,
+        };
+        self.state.focus_ring_rect = shifted.intersection(&scroll_bounds);
+    }
+
+    fn move_highlight(
+        &mut self,
+        next: Option<usize>,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        self.state.set_highlighted(next, true);
+        self.sync_scroll_and_focus_ring(layout, renderer, true);
+        shell.capture_event();
+        shell.request_redraw();
+    }
+
+    fn handle_keyboard(
+        &mut self,
+        event: &Event,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        shell: &mut Shell<'_, Message>,
+    ) -> bool {
         let Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) = event else {
             return false;
         };
@@ -611,23 +988,27 @@ where
                 true
             }
             keyboard::Key::Named(keyboard::key::Named::ArrowDown) => {
-                self.state.highlighted =
-                    step_dropdown_index(self.state.highlighted, self.values.len(), 1);
-                self.state.keyboard_nav = true;
-                shell.capture_event();
-                shell.request_redraw();
+                let next = step_dropdown_index(self.state.highlighted(), self.values.len(), 1);
+                self.move_highlight(next, layout, renderer, shell);
                 true
             }
             keyboard::Key::Named(keyboard::key::Named::ArrowUp) => {
-                self.state.highlighted =
-                    step_dropdown_index(self.state.highlighted, self.values.len(), -1);
-                self.state.keyboard_nav = true;
-                shell.capture_event();
-                shell.request_redraw();
+                let next = step_dropdown_index(self.state.highlighted(), self.values.len(), -1);
+                self.move_highlight(next, layout, renderer, shell);
+                true
+            }
+            keyboard::Key::Named(keyboard::key::Named::Home) => {
+                let next = (!self.values.is_empty()).then_some(0);
+                self.move_highlight(next, layout, renderer, shell);
+                true
+            }
+            keyboard::Key::Named(keyboard::key::Named::End) => {
+                let next = self.values.len().checked_sub(1);
+                self.move_highlight(next, layout, renderer, shell);
                 true
             }
             keyboard::Key::Named(keyboard::key::Named::Enter | keyboard::key::Named::Space) => {
-                if let Some(idx) = self.state.highlighted
+                if let Some(idx) = self.state.highlighted()
                     && let Some(val) = self.values.get(idx)
                 {
                     shell.publish((self.on_select)(val.clone()));
@@ -648,20 +1029,11 @@ where
     }
 
     fn close(&mut self, shell: &mut Shell<'_, Message>) {
-        self.state.is_open = false;
-        self.state.keyboard_nav = false;
+        self.state.close();
         shell.capture_event();
         shell.invalidate_layout();
         shell.request_redraw();
     }
-}
-
-fn keyboard_focus_row_rect(layout: Layout<'_>, idx: usize) -> Option<Rectangle> {
-    let col = layout.children().next()?;
-    let scroll = col.children().nth(2)?;
-    let rows = scroll.children().next()?;
-    let target = rows.children().nth(idx)?;
-    target.bounds().intersection(&scroll.bounds())
 }
 
 impl<T, Message> overlay::Overlay<Message, iced::Theme, iced::Renderer>
@@ -674,10 +1046,12 @@ where
         let max_h = (bounds.height - POPOVER_MARGIN_PX * 2.0)
             .min(self.max_menu_height)
             .max(1.0);
+        let intrinsic_w = measure_intrinsic_menu_width(renderer, self.row_labels);
         let card_w = self
             .trigger_bounds
             .width
             .max(self.min_menu_width)
+            .max(intrinsic_w)
             .min(max_w);
         let limits = layout::Limits::new(Size::new(card_w, 0.0), Size::new(card_w, max_h));
         let node = self
@@ -685,7 +1059,10 @@ where
             .as_widget_mut()
             .layout(self.menu_tree, renderer, &limits);
         let pos = clamp_popover_rect(self.trigger_bounds, node.size(), bounds, POPOVER_MARGIN_PX);
-        node.move_to(pos)
+        let moved = node.move_to(pos);
+        let pending_scroll = self.state.take_pending_scroll();
+        self.sync_scroll_and_focus_ring(Layout::new(&moved), renderer, pending_scroll);
+        moved
     }
 
     fn draw(
@@ -700,9 +1077,8 @@ where
         self.menu
             .as_widget()
             .draw(self.menu_tree, renderer, theme, style, layout, cursor, &bounds);
-        if self.state.keyboard_nav
-            && let Some(idx) = self.state.highlighted
-            && let Some(rect) = keyboard_focus_row_rect(layout, idx)
+        if self.state.keyboard_nav()
+            && let Some(rect) = self.state.focus_ring_rect
         {
             use iced::advanced::Renderer as _;
             renderer.fill_quad(
@@ -729,13 +1105,13 @@ where
         clipboard: &mut dyn Clipboard,
         shell: &mut Shell<'_, Message>,
     ) {
-        if self.handle_keyboard(event, shell) {
+        if self.handle_keyboard(event, layout, renderer, shell) {
             return;
         }
         let bounds = layout.bounds();
         if matches!(event, Event::Mouse(mouse::Event::CursorMoved { .. })) && cursor.is_over(bounds)
         {
-            self.state.keyboard_nav = false;
+            self.state.clear_keyboard_nav();
         }
         if matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_))) && !cursor.is_over(bounds)
         {
@@ -757,9 +1133,13 @@ where
         );
         merge_shell_flags(shell, local_shell);
 
+        let mut scrolled = false;
         for action in local_msgs {
             match action {
                 MenuAction::Toggle => {}
+                MenuAction::Scrolled => {
+                    scrolled = true;
+                }
                 MenuAction::Close => {
                     self.close(shell);
                     return;
@@ -772,6 +1152,9 @@ where
                     return;
                 }
             }
+        }
+        if scrolled {
+            self.sync_scroll_and_focus_ring(layout, renderer, false);
         }
 
         if cursor.is_over(bounds)

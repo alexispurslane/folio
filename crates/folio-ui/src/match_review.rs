@@ -16,7 +16,7 @@ use folio_core::{BlockData, DocumentBuffer};
 use folio_spell::{DocSpellIssue, DocumentMinimap};
 use iced::widget::{column, container, row, space, text};
 use iced::{Alignment, Element, Font, Length};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -95,20 +95,16 @@ pub fn build_match_minimap_from_spell(
     minimap: &DocumentMinimap,
     issues: &[DocSpellIssue],
 ) -> MatchMinimapData {
-    let mut block_first_issue: Vec<Option<usize>> = vec![None; minimap.blocks.len()];
+    let mut block_first_issue: HashMap<usize, usize> = HashMap::new();
     for (global_idx, issue) in issues.iter().enumerate() {
-        if let Some(slot) = block_first_issue.get_mut(issue.block)
-            && slot.is_none()
-        {
-            *slot = Some(global_idx);
-        }
+        block_first_issue.entry(issue.block).or_insert(global_idx);
     }
 
     let blocks = minimap
         .blocks
         .iter()
         .map(|mb| {
-            let base = block_first_issue.get(mb.block_idx).copied().flatten();
+            let base = block_first_issue.get(&mb.block_idx).copied();
             let words = mb
                 .words
                 .iter()
@@ -239,8 +235,37 @@ pub fn compute_match_minimap_layout(data: &MatchMinimapData, width: f32) -> Matc
     }
 }
 
-/// Returns the hit-tested match (preferring highlighted pills with a 3 px forgiving apron)
-/// or fallback block index at `(local_x, local_y)`.
+/// Squared Euclidean distance from `(px, py)` to the axis-aligned rect `[x, x+w] x [y, y+h]`
+/// when the point lies inside its `±apron` neighborhood; returns `Some(0.0)` for exact interior hits.
+pub(crate) fn rect_apron_dist_sq(
+    rect: (f32, f32, f32, f32),
+    px: f32,
+    py: f32,
+    apron: f32,
+) -> Option<f32> {
+    let (x, y, w, h) = rect;
+    if px < x - apron || px > x + w + apron || py < y - apron || py > y + h + apron {
+        return None;
+    }
+    let dx = if px < x {
+        x - px
+    } else if px > x + w {
+        px - (x + w)
+    } else {
+        0.0
+    };
+    let dy = if py < y {
+        y - py
+    } else if py > y + h {
+        py - (y + h)
+    } else {
+        0.0
+    };
+    Some(dx * dx + dy * dy)
+}
+
+/// Returns the hit-tested match (preferring exact pill interiors, then the closest highlighted
+/// pill within a 3 px forgiving apron) or fallback block index at `(local_x, local_y)`.
 pub fn hit_test_match_minimap(
     layout: &MatchMinimapLayout,
     local_x: f32,
@@ -251,27 +276,47 @@ pub fn hit_test_match_minimap(
     }
     let idx = layout.blocks.partition_point(|b| b.y_bot + 4.0 < local_y);
     let lo = idx.saturating_sub(1);
-    let hi = (idx + 1).min(layout.blocks.len());
+    let hi = (idx + 2).min(layout.blocks.len());
 
+    let mut best_pill: Option<(f32, usize)> = None;
     for b in &layout.blocks[lo..hi] {
         for pill in &layout.pills[b.pill_start..b.pill_end] {
             if let Some(match_idx) = pill.match_idx
-                && local_x >= pill.x - 3.0
-                && local_x <= pill.x + pill.width + 3.0
-                && local_y >= pill.y - 3.0
-                && local_y <= pill.y + pill.height + 3.0
+                && let Some(dist_sq) =
+                    rect_apron_dist_sq((pill.x, pill.y, pill.width, pill.height), local_x, local_y, 3.0)
             {
-                return Some(MatchMinimapHit::Match(match_idx));
+                if dist_sq == 0.0 {
+                    return Some(MatchMinimapHit::Match(match_idx));
+                }
+                if best_pill.is_none_or(|(best_d, _)| dist_sq < best_d) {
+                    best_pill = Some((dist_sq, match_idx));
+                }
             }
         }
     }
+    if let Some((_, match_idx)) = best_pill {
+        return Some(MatchMinimapHit::Match(match_idx));
+    }
 
+    let mut best_block: Option<(f32, usize)> = None;
     for b in &layout.blocks[lo..hi] {
         if local_y >= b.y_top - 3.0 && local_y <= b.y_bot + 3.0 {
-            return Some(MatchMinimapHit::Block(b.block_idx));
+            let dy = if local_y < b.y_top {
+                b.y_top - local_y
+            } else if local_y > b.y_bot {
+                local_y - b.y_bot
+            } else {
+                0.0
+            };
+            if dy == 0.0 {
+                return Some(MatchMinimapHit::Block(b.block_idx));
+            }
+            if best_block.is_none_or(|(best_d, _)| dy < best_d) {
+                best_block = Some((dy, b.block_idx));
+            }
         }
     }
-    None
+    best_block.map(|(_, idx)| MatchMinimapHit::Block(idx))
 }
 
 /// Computes the Y position of `focused_match_idx` inside the minimap for scroll-into-view.

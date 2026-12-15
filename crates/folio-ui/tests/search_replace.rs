@@ -914,3 +914,86 @@ fn document_widget_native_focusable_handles_same_frame_right_sidebar_split_panes
         "clicking left split pane must focus it without right pane's blur clobbering it"
     );
 }
+
+#[test]
+fn match_minimap_exact_pill_beats_neighbor_apron_widens_block_window_and_handles_sparse_spell_blocks()
+{
+    use folio_core::BlockData;
+    use folio_spell::{DocSpellIssue, DocumentMinimap, MiniBlock, MiniWord};
+    use folio_ui::{
+        MatchMinimapHit, build_match_minimap_from_spell, hit_test_match_minimap,
+    };
+
+    // 1. Two adjacent highlighted words ("alpha" and "beta") sit 2.5 px apart, so Pill 0's +3.0 px
+    // apron extends 0.5 px into Pill 1. Clicking 0.2 px inside Pill 1 MUST select Match(1), not Match(0).
+    let doc = DocumentBuffer::from_blocks(vec![
+        BlockData::text("alpha beta"),
+        BlockData::text("gamma delta"),
+    ]);
+    let anchors = vec![
+        MatchAnchor {
+            block_idx: 0,
+            raw_range: 0..5,
+        },
+        MatchAnchor {
+            block_idx: 0,
+            raw_range: 6..10,
+        },
+        MatchAnchor {
+            block_idx: 1,
+            raw_range: 0..5,
+        },
+    ];
+    let data = build_match_minimap_from_doc(&doc, &anchors);
+    let layout = compute_match_minimap_layout(&data, 320.0);
+    let p0 = layout.pills[0];
+    let p1 = layout.pills[1];
+    assert_eq!(p0.match_idx, Some(0));
+    assert_eq!(p1.match_idx, Some(1));
+    assert!(
+        p0.x + p0.width + 3.0 > p1.x,
+        "test requires Pill 0's +3px apron to overlap Pill 1's left edge"
+    );
+    assert_eq!(
+        hit_test_match_minimap(&layout, p1.x + 0.2, p1.y + p1.height * 0.5),
+        Some(MatchMinimapHit::Match(1)),
+        "clicking inside Pill 1's left edge must select Match(1), not be stolen by Pill 0's apron"
+    );
+
+    // 2. Clicking at `b0.y_bot + 3.5` lies inside b1's 3.0 px top apron while `b0.y_bot + 4.0 >= local_y`:
+    // the block search window must include block k+1 rather than returning None.
+    let b0 = &layout.blocks[0];
+    let b1 = &layout.blocks[1];
+    let click_y = b0.y_bot + 3.5;
+    assert!(
+        click_y >= b1.y_top - 3.0 && click_y <= b0.y_bot + 4.0,
+        "expected b0.y_bot+3.5 ({click_y}) inside b1 top apron (b1.y_top={})",
+        b1.y_top
+    );
+    assert_eq!(
+        hit_test_match_minimap(&layout, 200.0, click_y),
+        Some(MatchMinimapHit::Block(1)),
+        "click inside block 1's top apron must hit Block(1), not return None"
+    );
+
+    // 3. Sparse DocumentMinimap where block_idx >= minimap.blocks.len() must keep its spell issue clickable.
+    let sparse_minimap = DocumentMinimap {
+        blocks: vec![MiniBlock {
+            block_idx: 4,
+            is_heading: false,
+            words: vec![MiniWord {
+                len: 6,
+                is_error: true,
+                error_idx: 0,
+            }]
+            .into(),
+        }],
+    };
+    let issues = vec![DocSpellIssue::spelling(4, 0..6, "tehxxx".into())];
+    let mapped = build_match_minimap_from_spell(&sparse_minimap, &issues);
+    assert_eq!(
+        mapped.blocks[0].words[0].match_idx,
+        Some(0),
+        "sparse minimap block_idx >= blocks.len() must not lose its issue match_idx"
+    );
+}

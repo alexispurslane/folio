@@ -611,3 +611,291 @@ fn regression_block_menu_heading_dropdown_handles_arrows_and_backspace_without_c
         "document block count must remain intact"
     );
 }
+
+#[test]
+fn popover_dropdown_scrolls_on_keyboard_and_expands_for_long_labels() {
+    use folio_ui::{PopoverDropdown, PopoverOption, PopoverTriggerConfig};
+    use iced::widget::Id;
+
+    // 1. Long option list (30 items) inside 300 px max height: End/Home scroll the menu so
+    // bottom options scroll into view and become clickable / selectable via Enter.
+    let long_options: Vec<PopoverOption<usize>> = (0..30)
+        .map(|i| PopoverOption::plain(i, format!("Option Number {i:02}"), i == 0))
+        .collect();
+    let long_view = || -> Element<'static, usize> {
+        let p = PaperTheme::PaperLight.palette();
+        let dd = PopoverDropdown::new(
+            PopoverTriggerConfig::control("Option Number 00"),
+            long_options.clone(),
+            |v| v,
+            p,
+        )
+        .id(Id::new("long-dropdown"))
+        .width(Length::Fixed(180.0));
+        container(dd).padding(12).into()
+    };
+    let end_event = key_press(
+        keyboard::Key::Named(keyboard::key::Named::End),
+        keyboard::key::Code::End,
+        keyboard::Modifiers::empty(),
+    );
+    let home_event = key_press(
+        keyboard::Key::Named(keyboard::key::Named::Home),
+        keyboard::key::Code::Home,
+        keyboard::Modifiers::empty(),
+    );
+
+    struct MenuScrollState;
+    impl iced_test::Selector for MenuScrollState {
+        type Output = (f32, iced::Rectangle, iced::Rectangle);
+        fn select(&mut self, candidate: iced_test::selector::Candidate<'_>) -> Option<Self::Output> {
+            match candidate {
+                iced_test::selector::Candidate::Scrollable {
+                    bounds,
+                    content_bounds,
+                    translation,
+                    ..
+                } => Some((translation.y, bounds, content_bounds)),
+                _ => None,
+            }
+        }
+        fn description(&self) -> String {
+            "dropdown scrollable state".into()
+        }
+    }
+
+    let mut sim = Simulator::with_size(iced::Settings::default(), Size::new(420.0, 420.0), long_view());
+    sim.click(iced_test::selector::id("long-dropdown"))
+        .expect("open long dropdown");
+    let (y_before, s_bounds, s_content) = sim
+        .find(MenuScrollState)
+        .expect("opened long dropdown must expose scrollable");
+    assert_eq!(y_before, 0.0, "dropdown must start scrolled to top");
+    assert!(
+        s_content.height > s_bounds.height + 100.0,
+        "30 options must overflow 300 px max card height: bounds={s_bounds:?} content={s_content:?}"
+    );
+    let _ = sim.simulate([end_event.clone()]);
+    let (y_after_end, _, _) = sim
+        .find(MenuScrollState)
+        .expect("scrollable state after End");
+    assert!(
+        y_after_end > 200.0,
+        "pressing End must scroll the dropdown scrollable down to Option 29 (got y={y_after_end}, bounds={s_bounds:?}, content={s_content:?})"
+    );
+    // Clicking near the bottom of the visible scroll viewport must hit a bottom option (>= 20).
+    let click_bottom = Point::new(s_bounds.x + 60.0, s_bounds.y + s_bounds.height - 12.0);
+    sim.point_at(click_bottom);
+    let _ = sim.simulate([
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+    ]);
+    let scrolled_click_msgs: Vec<usize> = sim.into_messages().collect();
+    assert!(
+        scrolled_click_msgs.first().copied().is_some_and(|v| v >= 20),
+        "clicking bottom of scrolled menu ({click_bottom:?}) must select a bottom option (>= 20), got {scrolled_click_msgs:?}"
+    );
+
+    let mut sim_end =
+        Simulator::with_size(iced::Settings::default(), Size::new(420.0, 420.0), long_view());
+    sim_end
+        .click(iced_test::selector::id("long-dropdown"))
+        .expect("open long dropdown for End+Enter");
+    let _ = sim_end.simulate([end_event.clone(), enter_event()]);
+    assert_eq!(
+        sim_end.into_messages().collect::<Vec<_>>(),
+        vec![29],
+        "End + Enter must select the last option (29)"
+    );
+
+    let mut sim_home =
+        Simulator::with_size(iced::Settings::default(), Size::new(420.0, 420.0), long_view());
+    sim_home
+        .click(iced_test::selector::id("long-dropdown"))
+        .expect("open long dropdown for Home test");
+    let _ = sim_home.simulate([end_event, home_event, enter_event()]);
+    assert_eq!(
+        sim_home.into_messages().collect::<Vec<_>>(),
+        vec![0],
+        "End then Home + Enter must select option 0"
+    );
+
+    // 2. Narrow trigger (84 px) with a very long option label: card width must expand wider than
+    // the narrow trigger, and trigger's `▾` chevron must stay inside the 84 px trigger bounds.
+    let narrow_view = || -> Element<'static, usize> {
+        let p = PaperTheme::PaperLight.palette();
+        let dd = PopoverDropdown::new(
+            PopoverTriggerConfig::control("Very Long Current Selection Label"),
+            vec![
+                PopoverOption::plain(0, "Very Long Current Selection Label", true),
+                PopoverOption::plain(1, "Extraordinarily Wide Option Entry Label", false),
+            ],
+            |v| v,
+            p,
+        )
+        .id(Id::new("narrow-dropdown"))
+        .width(Length::Fixed(84.0));
+        container(dd).padding(12).into()
+    };
+    let mut sim_narrow =
+        Simulator::with_size(iced::Settings::default(), Size::new(420.0, 300.0), narrow_view());
+    let trig = sim_narrow
+        .find(iced_test::selector::id("narrow-dropdown"))
+        .expect("narrow trigger");
+    let chev = sim_narrow.find("▾").expect("trigger chevron");
+    assert!(
+        chev.bounds().x + chev.bounds().width <= trig.bounds().x + trig.bounds().width + 1.0,
+        "trigger chevron {:?} must not overflow narrow trigger {:?}",
+        chev.bounds(),
+        trig.bounds()
+    );
+    sim_narrow
+        .click(iced_test::selector::id("narrow-dropdown"))
+        .expect("open narrow dropdown");
+    let wide_opt = sim_narrow
+        .find("Extraordinarily Wide Option Entry Label")
+        .expect("wide option rendered");
+    assert!(
+        wide_opt.bounds().width > trig.bounds().width + 40.0,
+        "opened card must expand wider than narrow 84 px trigger to fit option label (opt={:?}, trig={:?})",
+        wide_opt.bounds(),
+        trig.bounds()
+    );
+}
+
+#[test]
+fn popover_dropdown_focusable_keyboard_reopen_and_closes_on_parent_scroll() {
+    use folio_ui::{PopoverDropdown, PopoverOption, PopoverTriggerConfig};
+    use iced::widget::{Id, scrollable};
+
+    let space_event = key_press(
+        keyboard::Key::Named(keyboard::key::Named::Space),
+        keyboard::key::Code::Space,
+        keyboard::Modifiers::empty(),
+    );
+
+    // 1. Focusable keyboard access when closed: PopoverDropdown registers as `Candidate::Focusable`,
+    // keeps focus after Escape closes it so Space re-opens without mouse input, and loses focus on outside click.
+    {
+        struct FocusableById(Id);
+        impl iced_test::Selector for FocusableById {
+            type Output = bool;
+            fn select(&mut self, candidate: iced_test::selector::Candidate<'_>) -> Option<bool> {
+                match candidate {
+                    iced_test::selector::Candidate::Focusable { id, state, .. }
+                        if id == Some(&self.0) =>
+                    {
+                        Some(state.is_focused())
+                    }
+                    _ => None,
+                }
+            }
+            fn description(&self) -> String {
+                "focusable PopoverDropdown by id".into()
+            }
+        }
+
+        let focusable_view = || -> Element<'static, Fruit> {
+            let p = PaperTheme::PaperLight.palette();
+            let dd = kit::dropdown(Fruit::ALL, Some(Fruit::Apple), |f| f, p)
+                .width(Length::Fixed(180.0))
+                .id(Id::new("focusable-fruit-dropdown"));
+            container(dd)
+                .padding(16)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        };
+        let mut sim_kb = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(420.0, 320.0),
+            focusable_view(),
+        );
+        assert_eq!(
+            sim_kb.find(FocusableById(Id::new("focusable-fruit-dropdown"))).ok(),
+            Some(false),
+            "PopoverDropdown must register in Iced's Focusable tree initially unfocused"
+        );
+        sim_kb
+            .click(iced_test::selector::id("focusable-fruit-dropdown"))
+            .expect("focus and open dropdown");
+        let _ = sim_kb.simulate([escape_event()]);
+        assert!(sim_kb.find("▴").is_err(), "Escape must close dropdown");
+        assert_eq!(
+            sim_kb.find(FocusableById(Id::new("focusable-fruit-dropdown"))).ok(),
+            Some(true),
+            "closing with Escape must leave PopoverDropdown focused for keyboard re-open"
+        );
+        let _ = sim_kb.simulate([space_event.clone()]);
+        assert!(
+            sim_kb.find("▴").is_ok(),
+            "Space on focused closed PopoverDropdown must open its overlay"
+        );
+        let _ = sim_kb.simulate([arrow_down_event(), enter_event()]);
+        assert_eq!(
+            sim_kb.into_messages().collect::<Vec<_>>(),
+            vec![Fruit::Banana],
+            "Space on focused closed PopoverDropdown must open it for ArrowDown + Enter"
+        );
+
+        let mut sim_blur = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(420.0, 320.0),
+            focusable_view(),
+        );
+        sim_blur
+            .click(iced_test::selector::id("focusable-fruit-dropdown"))
+            .expect("open");
+        let _ = sim_blur.simulate([escape_event()]);
+        sim_blur.point_at(Point::new(390.0, 300.0));
+        let _ = sim_blur.simulate([
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            space_event,
+        ]);
+        assert!(
+            sim_blur.find("▴").is_err(),
+            "clicking outside must blur PopoverDropdown so Space does not reopen it"
+        );
+    }
+
+    // 2. Parent-scroll detachment: scrolling parent scrollable until trigger leaves viewport closes overlay.
+    let scrolled_parent_view = || -> Element<'static, usize> {
+        let p = PaperTheme::PaperLight.palette();
+        let dd = PopoverDropdown::new(
+            PopoverTriggerConfig::control("Scoped"),
+            vec![
+                PopoverOption::plain(0, "Scoped", true),
+                PopoverOption::plain(1, "Other", false),
+            ],
+            |v| v,
+            p,
+        )
+        .id(Id::new("scrolled-dd"))
+        .width(Length::Fixed(140.0));
+        let content = column![dd, space::vertical().height(Length::Fixed(900.0))]
+            .width(Length::Fill)
+            .padding(8);
+        container(scrollable(content).height(Length::Fixed(200.0)))
+            .width(Length::Fixed(320.0))
+            .height(Length::Fixed(200.0))
+            .into()
+    };
+    let mut sim_scroll = Simulator::with_size(
+        iced::Settings::default(),
+        Size::new(420.0, 300.0),
+        scrolled_parent_view(),
+    );
+    sim_scroll
+        .click(iced_test::selector::id("scrolled-dd"))
+        .expect("open dropdown inside scrollable");
+    assert!(sim_scroll.find("▴").is_ok(), "dropdown must be open before parent scroll");
+    sim_scroll.point_at(Point::new(280.0, 150.0));
+    let _ = sim_scroll.simulate([Event::Mouse(mouse::Event::WheelScrolled {
+        delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -400.0 },
+    })]);
+    assert!(
+        sim_scroll.find("▴").is_err(),
+        "scrolling parent scrollable so trigger leaves viewport must close the floating popover"
+    );
+}

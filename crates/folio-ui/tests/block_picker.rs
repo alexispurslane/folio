@@ -1169,3 +1169,101 @@ fn scrolled_off_top_of_block_zero_hides_top_insert_bar() {
     };
     assert_eq!(raw_top_meta.insert_at(), 1);
 }
+
+#[test]
+fn block_picker_empty_query_grid_nav_and_metadata_candidate_parity() {
+    let (_dir, mut app) = boot_test_app();
+    let pane = app.inspect_ui_state().focused_pane;
+
+    // 1. Empty-query keyboard navigation in InsertPicker:
+    // Grid starts at index 0 (Text), row 1 col 0 is BulletItem (ArrowDown from 0).
+    let before_count = app.inspect_ui_state().active_doc_blocks.len();
+    let _ = app.update(Message::OpenInsertPicker(pane, 1, 120.0, 160.0));
+    let _ = app.update(Message::Palette(PaletteMessage::Nav(PaletteNavKey::Down)));
+    let _ = app.update(Message::BlockPickerSubmit);
+    let after_insert = app.inspect_ui_state();
+    assert_eq!(
+        after_insert.active_doc_blocks.len(),
+        before_count + 1,
+        "empty-query ArrowDown + Enter in InsertPicker must insert the highlighted grid tile"
+    );
+    assert_eq!(
+        after_insert.active_doc_blocks[1].0,
+        BlockType::BulletItem,
+        "row 1 col 0 in InsertPicker grid must insert BulletItem"
+    );
+
+    // 2. Empty-query navigation in BlockMenu: open on block 0 (Heading1 -> Group(Heading) at idx 1,
+    // or navigate Down to NumberedItem at idx 3) and submit converts block 0.
+    let _ = app.update(Message::BlockGripperPress(pane, 1, 80.0, 140.0));
+    let _ = app.update(Message::BlockDragRelease);
+    // Block 1 is BulletItem (idx 2 in grid); ArrowDown moves to Quote (idx 4).
+    let _ = app.update(Message::Palette(PaletteMessage::Nav(PaletteNavKey::Down)));
+    let _ = app.update(Message::BlockPickerSubmit);
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[1].0,
+        BlockType::Quote,
+        "empty-query ArrowDown + Enter from BulletItem in BlockMenu must convert to Quote"
+    );
+
+    // 3. Candidate-list parity in BlockMenu when DocumentMetadata is absent:
+    // Searching "metadata" must be navigable and submit DocumentMetadata (opening confirm popup).
+    let _ = app.update(Message::BlockGripperPress(pane, 1, 80.0, 140.0));
+    let _ = app.update(Message::BlockDragRelease);
+    let _ = app.update(Message::BlockPickerQueryChanged("metadata".into()));
+    let _ = app.update(Message::Palette(PaletteMessage::Nav(PaletteNavKey::Down)));
+    let _ = app.update(Message::BlockPickerSubmit);
+    assert!(
+        app.is_confirm_convert_to_metadata_open(),
+        "BlockMenu search for 'metadata' when document has no metadata must navigate & submit DocumentMetadata"
+    );
+    let _ = app.update(Message::DismissOverlay);
+
+    // 4. Candidate-list parity in InsertPicker when DocumentMetadata ALREADY exists:
+    // Insert DocumentMetadata first, then query "title": matches Heading1 ("title") + Heading2 ("subtitle")
+    // (2 items when DocumentMetadata is excluded, vs 3 items if buggy insertable_all() leaked DocumentMetadata).
+    let _ = app.update(Message::InsertBlockType(pane, 0, BlockType::DocumentMetadata));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].0,
+        BlockType::DocumentMetadata
+    );
+    let _ = app.update(Message::OpenInsertPicker(pane, 1, 120.0, 160.0));
+    let _ = app.update(Message::BlockPickerQueryChanged("title".into()));
+    let expected_candidates: Vec<BlockType> = BlockType::insertable_all()
+        .iter()
+        .copied()
+        .filter(|&bt| bt != BlockType::DocumentMetadata)
+        .collect();
+    let expected_ranked = rank_block_types(
+        &expected_candidates,
+        "title",
+        &app.block_type_usage_snapshot(),
+        0,
+    );
+    assert!(
+        expected_ranked.len() >= 2,
+        "expected >= 2 non-metadata candidates matching 'title', got {expected_ranked:?}"
+    );
+    let expected_last = *expected_ranked.last().expect("last match");
+    // ArrowUp from 0 wraps to the LAST valid candidate (`expected_last`), whereas stale
+    // insertable_all() would step to out-of-bounds index `expected_ranked.len()` and submit index 0!
+    let _ = app.update(Message::Palette(PaletteMessage::Nav(PaletteNavKey::Up)));
+    let _ = app.update(Message::BlockPickerSubmit);
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[1].0,
+        expected_last,
+        "ArrowUp from 0 on 'title' when DocumentMetadata already exists must submit the last matching candidate ({expected_last:?}), not wrap to index 0"
+    );
+
+    // 5. Empty-query horizontal stepping (`ArrowRight` -> Group(Heading)) + submit keeps InsertPicker open
+    // and requests opening the Heading group dropdown without inserting a spurious block.
+    let before_group_submit = app.inspect_ui_state().active_doc_blocks.len();
+    let _ = app.update(Message::OpenInsertPicker(pane, 1, 120.0, 160.0));
+    let _ = app.update(Message::BlockPickerGridStep(1));
+    let _ = app.update(Message::BlockPickerSubmit);
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks.len(),
+        before_group_submit,
+        "submitting a grouped tile (Heading) must open its dropdown instead of inserting a block"
+    );
+}

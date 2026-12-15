@@ -205,15 +205,19 @@ pub(crate) fn apply_drag_move(
     let Some(mode) = tab.drag_selection.clone() else {
         return false;
     };
-    let prev_scroll = tab.scroll_y;
+    let mut scrolled = false;
     let doc_handle = tab.doc.clone();
     doc_handle.read(|doc| {
         // Gentle edge auto-scroll when dragging past top/bottom of viewport.
-        if local_y < 16.0 {
-            tab.scroll_y = (tab.scroll_y - 24.0).max(0.0);
+        let scroll_dy = if local_y < 16.0 {
+            -24.0
         } else if local_y > viewport_height - 16.0 {
-            let max_s = (doc.total_height() - f64::from(viewport_height) + 200.0).max(0.0);
-            tab.scroll_y = (tab.scroll_y + 24.0).min(max_s);
+            24.0
+        } else {
+            0.0
+        };
+        if scroll_dy != 0.0 {
+            scrolled = tab.apply_scroll_delta(doc, scroll_dy, viewport_height);
         }
 
         let pos = hit_test_pos_in_tab(
@@ -229,7 +233,7 @@ pub(crate) fn apply_drag_move(
         );
         apply_selection_drag_mode(tab, doc, mode, pos);
     });
-    (tab.scroll_y - prev_scroll).abs() > 0.01
+    scrolled
 }
 
 pub(crate) fn finish_drag_selection(tab: &mut LiveTabModel) -> LeftReleaseOutcome {

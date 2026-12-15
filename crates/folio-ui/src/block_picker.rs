@@ -151,6 +151,56 @@ pub fn build_default_picker_grid(candidates: &[BlockType]) -> Vec<BlockPickerGri
     out
 }
 
+/// Returns the grid cell index in `entries` matching `bt` (either directly or inside its group).
+pub fn grid_index_for_block_type(
+    entries: &[BlockPickerGridEntry],
+    bt: BlockType,
+) -> Option<usize> {
+    entries.iter().position(|entry| match *entry {
+        BlockPickerGridEntry::Single(s) => s == bt,
+        BlockPickerGridEntry::Group(g) => group_contains(g, bt),
+    })
+}
+
+/// Steps a selection index across the 2-column empty-query picker grid (`count` cells).
+/// Horizontal steps (`dx`) cycle in reading order; vertical steps (`dy`) move by 2-column rows
+/// within the same column and wrap symmetrically so `Up` and `Down` are exact inverses.
+pub fn step_picker_grid(selected: usize, count: usize, dx: isize, dy: isize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let cur = selected.min(count - 1);
+    if dx > 0 {
+        return (cur + 1) % count;
+    }
+    if dx < 0 {
+        return (cur + count - 1) % count;
+    }
+    let col = cur % 2;
+    if dy > 0 {
+        if cur + 2 < count {
+            cur + 2
+        } else if col < count {
+            col
+        } else {
+            0
+        }
+    } else if dy < 0 {
+        if cur >= 2 {
+            cur - 2
+        } else {
+            let last = count - 1;
+            if last % 2 == col {
+                last
+            } else {
+                last.saturating_sub(1)
+            }
+        }
+    } else {
+        cur
+    }
+}
+
 /// Stable key used to persist block-type selection frecency in `AppSettings::block_type_usage`.
 pub const fn block_type_stable_key(bt: BlockType) -> &'static str {
     match bt {

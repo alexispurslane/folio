@@ -5009,6 +5009,105 @@ fn overlay_exit_cleanup_and_open_path_editor_focus() {
     app.check_internal_invariants();
 }
 
+#[test]
+fn drag_edge_autoscroll_shifts_visible_blocks_before_hit_test() {
+    use folio_core::DocPos;
+    use folio_ui::VisibleBlockRect;
+    use folio_ui::doc_widget::DocumentSignal;
+    use iced::Point;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let doc_path = tmp.path().join("drag_autoscroll.md");
+    let mut md = String::new();
+    for i in 0..40 {
+        md.push_str(&format!(
+            "Paragraph {i:02} has enough words to occupy a distinct vertical row on screen.\n\n"
+        ));
+    }
+    fs::write(&doc_path, md).expect("write long doc");
+
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![doc_path]);
+    let pane = app.workspace.focused_pane;
+    let doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
+    let tab_id = app
+        .workspace
+        .focused_leaf()
+        .map(|(_, tabs, idx)| tabs[idx].tab_id)
+        .expect("active tab");
+
+    // Seed initial visible_blocks matching blocks 0..10 in the 520 px viewport.
+    let seeded: Vec<VisibleBlockRect> = app.documents[&doc_id].doc.read(|doc| {
+        let top_pad = folio_ui::render_list::DOCUMENT_TOP_PADDING_PX;
+        (0..10)
+            .map(|i| {
+                let y = doc.block_y_offset(i) as f32 + top_pad;
+                let h = ((doc.block_y_offset(i + 1) - doc.block_y_offset(i)) as f32).max(36.0);
+                VisibleBlockRect {
+                    block_idx: i,
+                    block_type: BlockType::Text,
+                    x: 110.0,
+                    y,
+                    width: 680.0,
+                    height: h,
+                    content_indent_x: 0.0,
+                    content_top_pad_y: 0.0,
+                    grip_y: y + 4.0,
+                }
+            })
+            .collect()
+    });
+    app.set_visible_blocks_for_tests(seeded, 900.0, 520.0);
+
+    let before_blocks = app.tab_models[&tab_id].visible_blocks.clone();
+    let initial_first_y = before_blocks[0].y;
+    let last_initial_block = before_blocks.last().expect("last visible block").block_idx;
+    let start_rect = before_blocks[1];
+
+    // Press inside block 1 to start drag selection.
+    let _ = app.update(Message::Document(DocumentSignal::LeftPressed {
+        pane_id: pane.0,
+        local_x: start_rect.x + 20.0,
+        local_y: start_rect.y + 8.0,
+        viewport_width: 900.0,
+    }));
+
+    // Drag past bottom edge 12 times without re-rendering frames: each drag auto-scrolls by 24 px,
+    // so `visible_blocks` must shift upward by the applied scroll delta and hit-testing must advance
+    // selection past `last_initial_block` instead of staying stuck on stale pre-scroll rects!
+    for _ in 0..12 {
+        let _ = app.update(Message::Document(DocumentSignal::PointerDragged {
+            pane_id: pane.0,
+            local_x: start_rect.x + 20.0,
+            local_y: 515.0,
+            viewport_width: 900.0,
+            viewport_height: 520.0,
+            window_pos: Point::new(start_rect.x + 20.0, 515.0),
+        }));
+    }
+
+    let tab = &app.tab_models[&tab_id];
+    assert!(
+        tab.scroll_y > 200.0,
+        "edge drag must auto-scroll scroll_y (got {})",
+        tab.scroll_y
+    );
+    let expected_first_y = initial_first_y - tab.scroll_y as f32;
+    assert!(
+        (tab.visible_blocks[0].y - expected_first_y).abs() < 0.5,
+        "apply_drag_move must shift visible_blocks by applied scroll delta: expected y={expected_first_y}, got {}",
+        tab.visible_blocks[0].y
+    );
+    let cursor = app
+        .active_tab_cursor_and_mark()
+        .map(|(c, _)| c)
+        .unwrap_or(DocPos::ZERO);
+    assert!(
+        cursor.block > last_initial_block,
+        "drag selection cursor (block {}) must advance past initial bottom visible block ({last_initial_block})",
+        cursor.block
+    );
+}
+
 mod mock_pds_e2e {
     use super::*;
     use folio_integrations::atproto::{

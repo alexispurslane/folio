@@ -102,10 +102,11 @@ fn callout_badge_color(bt: BlockType, p: crate::theme::ThemePalette) -> Option<[
 fn view_block_picker_group<'a>(
     group: BlockPickerGroup,
     uniform_type: Option<BlockType>,
+    highlighted: bool,
     make_msg: impl Fn(BlockType) -> Message + 'a,
     p: crate::theme::ThemePalette,
 ) -> Element<'a, Message> {
-    let active = uniform_type.is_some_and(|bt| group_contains(group, bt));
+    let active = highlighted || uniform_type.is_some_and(|bt| group_contains(group, bt));
     let badge_color = match group {
         BlockPickerGroup::Heading | BlockPickerGroup::Script => None,
         BlockPickerGroup::Alert => uniform_type
@@ -130,24 +131,35 @@ fn view_block_picker_group<'a>(
         .into()
 }
 
-fn push_grouped_block_grid<'a>(
+fn push_grouped_block_grid<'a, F>(
     mut col: iced::widget::Column<'a, Message>,
-    candidates: &[BlockType],
-    uniform_type: Option<BlockType>,
-    make_msg: impl Fn(BlockType) -> Message + Copy + 'a,
+    spec: &BlockSelectorSpec<'a, '_, F>,
     p: crate::theme::ThemePalette,
-) -> iced::widget::Column<'a, Message> {
-    let entries = build_default_picker_grid(candidates);
-    for pair in entries.chunks(2) {
+) -> iced::widget::Column<'a, Message>
+where
+    F: Fn(BlockType) -> Message + Copy + 'a,
+{
+    let entries = build_default_picker_grid(spec.candidates);
+    let clamped = spec.selected.min(entries.len().saturating_sub(1));
+    for (row_idx, pair) in entries.chunks(2).enumerate() {
         let mut r = row![].spacing(4);
-        for &entry in pair {
+        for (col_idx, &entry) in pair.iter().enumerate() {
+            let idx = row_idx * 2 + col_idx;
+            let is_selected = idx == clamped;
             let cell = match entry {
-                BlockPickerGridEntry::Single(bt) => {
-                    view_block_picker_button(bt, uniform_type == Some(bt), make_msg(bt), p)
-                }
-                BlockPickerGridEntry::Group(group) => {
-                    view_block_picker_group(group, uniform_type, make_msg, p)
-                }
+                BlockPickerGridEntry::Single(bt) => view_block_picker_button(
+                    bt,
+                    is_selected || spec.uniform_type == Some(bt),
+                    (spec.on_pick)(bt),
+                    p,
+                ),
+                BlockPickerGridEntry::Group(group) => view_block_picker_group(
+                    group,
+                    spec.uniform_type,
+                    is_selected,
+                    spec.on_pick,
+                    p,
+                ),
             };
             r = r.push(cell);
         }
@@ -502,13 +514,7 @@ impl FolioApp {
         .spacing(6);
 
         if spec.query.trim().is_empty() {
-            content = push_grouped_block_grid(
-                content,
-                spec.candidates,
-                spec.uniform_type,
-                spec.on_pick,
-                p,
-            );
+            content = push_grouped_block_grid(content, &spec, p);
         } else {
             let ranked = rank_block_types(
                 spec.candidates,
@@ -528,7 +534,7 @@ impl FolioApp {
         let p = self.settings.theme.palette();
         let pane_id = picker.pane_id;
         let insert_at = picker.insert_at;
-        let candidates = self.insertable_block_types_for_pane(pane_id);
+        let candidates = self.active_block_picker_candidates(pane_id, true);
         let selector = self.view_block_selector(BlockSelectorSpec {
             header_label: "Insert block",
             placeholder: "Filter block types…",
@@ -800,7 +806,7 @@ impl FolioApp {
         let block_idx = menu.block_idx;
         col = col.push(actions_col);
         if !is_sole_metadata {
-            let candidates = self.convertible_block_types_for_pane(pane_id);
+            let candidates = self.active_block_picker_candidates(pane_id, false);
             let selector = mouse_area(self.view_block_selector(BlockSelectorSpec {
                 header_label: "Turn into",
                 placeholder: "Filter block types…",

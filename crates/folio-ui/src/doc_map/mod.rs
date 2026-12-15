@@ -1192,22 +1192,30 @@ pub fn compute_document_map_layout(
     }
 }
 
-fn hit_test_item_pills(
+fn best_item_pill_hit(
     pills: &[DocumentMapPill],
     local_x: f32,
     local_y: f32,
-) -> Option<DocumentMapHit> {
+) -> Option<(f32, usize)> {
+    let mut best: Option<(f32, usize)> = None;
     for pill in pills {
         if let Some(match_idx) = pill.match_idx
-            && local_x >= pill.x - 3.0
-            && local_x <= pill.x + pill.width + 3.0
-            && local_y >= pill.y - 3.0
-            && local_y <= pill.y + pill.height + 3.0
+            && let Some(dist_sq) = crate::match_review::rect_apron_dist_sq(
+                (pill.x, pill.y, pill.width, pill.height),
+                local_x,
+                local_y,
+                3.0,
+            )
         {
-            return Some(DocumentMapHit::Match(match_idx));
+            if dist_sq == 0.0 {
+                return Some((0.0, match_idx));
+            }
+            if best.is_none_or(|(best_d, _)| dist_sq < best_d) {
+                best = Some((dist_sq, match_idx));
+            }
         }
     }
-    None
+    best
 }
 
 fn item_contains_point_x(item: &DocumentMapItem, local_x: f32) -> bool {
@@ -1247,16 +1255,25 @@ pub fn hit_test_document_map(
         }
     }
 
-    // Priority 2: highlighted word pills (only when highlights are active).
+    // Priority 2: highlighted word pills (preferring exact interiors, then nearest 3 px apron).
     if show_highlights {
+        let mut best_pill: Option<(f32, usize)> = None;
         for it in &layout.items {
             if local_y >= it.y_top - 3.0
                 && local_y <= it.y_bot + 3.0
-                && let Some(hit) =
-                    hit_test_item_pills(&layout.pills[it.pill_start..it.pill_end], local_x, local_y)
+                && let Some((dist_sq, match_idx)) =
+                    best_item_pill_hit(&layout.pills[it.pill_start..it.pill_end], local_x, local_y)
             {
-                return Some(hit);
+                if dist_sq == 0.0 {
+                    return Some(DocumentMapHit::Match(match_idx));
+                }
+                if best_pill.is_none_or(|(best_d, _)| dist_sq < best_d) {
+                    best_pill = Some((dist_sq, match_idx));
+                }
             }
+        }
+        if let Some((_, match_idx)) = best_pill {
+            return Some(DocumentMapHit::Match(match_idx));
         }
     }
 
