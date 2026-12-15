@@ -37,6 +37,7 @@ pub const INITIAL_MODEL_CLOCK_MS: u64 = 0;
 pub struct DiskFileContent {
     pub blocks: Vec<ModelBlock>,
     pub content_rev: u64,
+    pub disk_sha256: String,
 }
 
 pub type DiskFileMap = BTreeMap<PathBuf, DiskFileContent>;
@@ -313,6 +314,8 @@ pub struct ModelDoc {
     pub dirty: bool,
     pub save_state: TabSaveState,
     pub base_content_rev: Option<u64>,
+    pub base_sha256: Option<String>,
+    pub reload_epoch: u64,
     pub untitled_slot: Option<String>,
     pub oldest_unautosaved_ms: Option<u64>,
     pub autosave_retry_after_ms: Option<u64>,
@@ -368,6 +371,8 @@ impl ModelDoc {
             dirty: false,
             save_state: TabSaveState::Clean,
             base_content_rev: None,
+            base_sha256: None,
+            reload_epoch: 0,
             untitled_slot: None,
             oldest_unautosaved_ms: None,
             autosave_retry_after_ms: None,
@@ -388,6 +393,39 @@ impl ModelDoc {
             published_posts: BTreeMap::new(),
             substack_drafts: BTreeMap::new(),
         }
+    }
+
+    /// Replaces document blocks from a clean external disk reload, clearing undo/redo and
+    /// collapsed headings and advancing `reload_epoch` so `DocBlockIdBijection` re-learns fresh IDs.
+    pub fn replace_blocks_from_external_reload(
+        &mut self,
+        mut blocks: Vec<ModelBlock>,
+        rev: u64,
+        disk_sha256: String,
+    ) {
+        let mut uid = 1u64;
+        for b in &mut blocks {
+            b.uid = uid;
+            b.dual = b.dual && b.kind == BlockType::Character;
+            uid += 1;
+        }
+        self.blocks = blocks;
+        self.next_uid = uid;
+        self.dirty = false;
+        self.save_state = TabSaveState::Clean;
+        self.base_content_rev = Some(rev);
+        self.base_sha256 = Some(disk_sha256);
+        self.reload_epoch = self.reload_epoch.wrapping_add(1);
+        self.oldest_unautosaved_ms = None;
+        self.autosave_retry_after_ms = None;
+        self.autosave_consecutive_failures = 0;
+        self.autosave_always_on_since_dirty = true;
+        self.committed_history.clear();
+        self.undo_log.clear();
+        self.undo_cursor = None;
+        self.redo_indices.clear();
+        self.collapsed_headings.clear();
+        self.last_word_count = self.blocks.iter().map(ModelBlock::word_count).sum();
     }
 
     pub fn autosave_deadline_ms(&self) -> Option<u64> {
@@ -1926,6 +1964,8 @@ pub struct ReferenceUiModel {
     pub saved_workbench_panels: (bool, bool),
     pub disk_files: DiskFileMap,
     pub next_disk_rev: u64,
+    pub disk_conflicts: BTreeMap<AutosaveModelKey, String>,
+    pub dismissed_conflict_hashes: BTreeMap<AutosaveModelKey, String>,
     pub clock_ms: u64,
     pub autosave_files: BTreeMap<AutosaveModelKey, AutosaveModelEntry>,
     pub sidecar_files: BTreeMap<AutosaveModelKey, ModelSidecar>,
@@ -2330,12 +2370,14 @@ impl ReferenceUiModel {
                 .to_owned();
             let disk_entry = disk_files.get(&p);
             let disk_rev = disk_entry.map(|d| d.content_rev);
+            let disk_sha = disk_entry.map(|d| d.disk_sha256.clone());
             let (blocks, restored) = resolve_boot_path_blocks(&p, disk_entry, &mut autosave_files);
             let has_custom = settings.document_citations.contains_key(&p);
             let cite_cfg = settings.citation_settings_for_path(Some(&p));
             settings.record_recent_file(p.clone());
             let mut doc = ModelDoc::new(name, Some(p.clone()), blocks, cite_cfg, has_custom);
             doc.base_content_rev = disk_rev;
+            doc.base_sha256 = disk_sha;
             let loaded_sidecar = sidecar_files
                 .get(&AutosaveModelKey::for_normalized_path(&p))
                 .cloned()
@@ -2414,6 +2456,8 @@ impl ReferenceUiModel {
             saved_workbench_panels: (true, true),
             disk_files,
             next_disk_rev,
+            disk_conflicts: BTreeMap::new(),
+            dismissed_conflict_hashes: BTreeMap::new(),
             clock_ms,
             autosave_files,
             sidecar_files,
@@ -2479,23 +2523,21 @@ impl ReferenceUiModel {
     }
 
     /// Updates a disk file's modeled content after an external file mutation.
-    pub fn update_disk_file(&mut self, path: PathBuf, blocks: Vec<ModelBlock>) {
-        let rev = self.next_disk_rev;
-        self.next_disk_rev += 1;
-        self.disk_files.insert(
-            path,
-            DiskFileContent {
-                blocks,
-                content_rev: rev,
-            },
-        );
+    pub fn update_disk_file(
+        &mut self,
+        path: PathBuf,
+        blocks: Vec<ModelBlock>,
+        disk_sha256: String,
+    ) {
+        self.external_disk_modify(path, blocks, disk_sha256);
     }
 
     /// Independent naive single-level transclusion oracle for the active document.
     ///
-    /// Resolves each `BlockType::Transclusion` block against saved `self.disk_files` (never
-    /// unsaved edits in another tab), rejecting any target that contains a `BlockType::Transclusion`
-    /// block with `TransclusionStatus::NestedTransclusion`.
+    /// Resolves each `BlockType::Transclusion` block against any open live document first
+    /// (Pathway 2: `TransclusionSyncWorker`), falling back to saved `self.disk_files` when
+    /// closed (Pathway 1: `FileSyncWorker`). Rejects any target that contains a
+    /// `BlockType::Transclusion` block with `TransclusionStatus::NestedTransclusion`.
     pub fn expected_active_doc_materialized(
         &self,
         expected_full_blocks: &[ModelBlock],
@@ -2605,11 +2647,23 @@ impl ReferenceUiModel {
         };
         let target_key = AutosaveModelKey::for_normalized_path(&resolved_path);
 
-        let target_blocks: Option<&[ModelBlock]> = self
-            .disk_files
-            .iter()
-            .find(|(p, _)| AutosaveModelKey::for_normalized_path(p) == target_key)
-            .map(|(_, content)| content.blocks.as_slice());
+        let open_doc_blocks: Option<&[ModelBlock]> = self
+            .live_open_doc_ids()
+            .into_iter()
+            .filter_map(|id| self.docs.get(&id))
+            .find(|d| {
+                d.path
+                    .as_deref()
+                    .is_some_and(|p| AutosaveModelKey::for_normalized_path(p) == target_key)
+            })
+            .map(|d| d.blocks.as_slice());
+
+        let target_blocks: Option<&[ModelBlock]> = open_doc_blocks.or_else(|| {
+            self.disk_files
+                .iter()
+                .find(|(p, _)| AutosaveModelKey::for_normalized_path(p) == target_key)
+                .map(|(_, content)| content.blocks.as_slice())
+        });
 
         let Some(blocks) = target_blocks else {
             return Err(folio_core::TransclusionStatus::Missing {
@@ -2621,12 +2675,15 @@ impl ReferenceUiModel {
                 target: trimmed.to_owned(),
             });
         }
-        let expanded = blocks
+        let mut expanded: Vec<(BlockType, String)> = blocks
             .iter()
             .filter(|b| b.kind != BlockType::DocumentMetadata)
             .take(folio_core::DEFAULT_MAX_TRANSCLUSION_BLOCKS)
             .map(|b| (b.kind, b.text.clone()))
             .collect();
+        if expanded.is_empty() {
+            expanded.push((BlockType::Text, String::new()));
+        }
         Ok(expanded)
     }
 
@@ -2657,6 +2714,20 @@ impl ReferenceUiModel {
                 self.docs.remove(&doc_id);
             }
         }
+        self.prune_stale_disk_conflicts();
+    }
+
+    fn prune_stale_disk_conflicts(&mut self) {
+        let live_keys: BTreeSet<AutosaveModelKey> = self
+            .live_open_doc_ids()
+            .into_iter()
+            .filter_map(|id| self.docs.get(&id))
+            .filter_map(|d| d.path.as_deref())
+            .map(AutosaveModelKey::for_normalized_path)
+            .collect();
+        self.disk_conflicts.retain(|k, _| live_keys.contains(k));
+        self.dismissed_conflict_hashes
+            .retain(|k, _| live_keys.contains(k));
     }
 
     pub fn sync_search_after_context_change(&mut self, keep_index: Option<usize>) {
@@ -2722,6 +2793,7 @@ impl ReferenceUiModel {
             .to_owned();
         let disk_entry = self.disk_files.get(&path).cloned();
         let disk_rev = disk_entry.as_ref().map(|d| d.content_rev);
+        let disk_sha = disk_entry.as_ref().map(|d| d.disk_sha256.clone());
         let auto_key = AutosaveModelKey::Path(path.clone());
         let (blocks, restored) = if let Some(auto) = self.autosave_files.get(&auto_key).cloned() {
             if disk_rev.is_none() || auto.base_content_rev == disk_rev {
@@ -2749,6 +2821,7 @@ impl ReferenceUiModel {
         let cite_cfg = self.settings.citation_settings_for_path(Some(&path));
         let mut doc = ModelDoc::new(title, Some(path.clone()), blocks, cite_cfg, has_custom);
         doc.base_content_rev = disk_rev;
+        doc.base_sha256 = disk_sha;
         let loaded_sidecar = self
             .sidecar_files
             .get(&AutosaveModelKey::for_normalized_path(&path))
@@ -3131,33 +3204,45 @@ impl ReferenceUiModel {
         }
         self.autosave_files
             .remove(&AutosaveModelKey::Path(path.clone()));
-        let Some((blocks, custom_cfg, doc_sidecar)) = self.docs.get_mut(&doc_id).map(|doc| {
-            doc.path = Some(path.clone());
-            doc.untitled_slot = None;
-            doc.title = new_title;
-            doc.dirty = false;
-            doc.save_state = TabSaveState::Clean;
-            doc.base_content_rev = Some(new_rev);
-            doc.oldest_unautosaved_ms = None;
-            doc.autosave_retry_after_ms = None;
-            doc.autosave_consecutive_failures = 0;
-            doc.autosave_always_on_since_dirty = true;
-            doc.committed_history.clear();
-            let cfg = doc
-                .has_custom_citations
-                .then_some(DocumentCitationSettings {
-                    citation_style: doc.citation_style,
-                    placement: doc.placement,
-                });
-            let sidecar = ModelSidecar {
-                published_posts: doc.published_posts.clone(),
-                substack_drafts: doc.substack_drafts.clone(),
-            };
-            (doc.blocks.clone(), cfg, sidecar)
-        }) else {
+        let Some((blocks, custom_cfg, doc_sidecar, saved_sha)) =
+            self.docs.get_mut(&doc_id).map(|doc| {
+                let saved_sha = if doc.dirty {
+                    format!("model-saved-{new_rev}")
+                } else {
+                    doc.base_sha256
+                        .clone()
+                        .unwrap_or_else(|| format!("model-saved-{new_rev}"))
+                };
+                doc.path = Some(path.clone());
+                doc.untitled_slot = None;
+                doc.title = new_title;
+                doc.dirty = false;
+                doc.save_state = TabSaveState::Clean;
+                doc.base_content_rev = Some(new_rev);
+                doc.base_sha256 = Some(saved_sha.clone());
+                doc.oldest_unautosaved_ms = None;
+                doc.autosave_retry_after_ms = None;
+                doc.autosave_consecutive_failures = 0;
+                doc.autosave_always_on_since_dirty = true;
+                doc.committed_history.clear();
+                let cfg = doc
+                    .has_custom_citations
+                    .then_some(DocumentCitationSettings {
+                        citation_style: doc.citation_style,
+                        placement: doc.placement,
+                    });
+                let sidecar = ModelSidecar {
+                    published_posts: doc.published_posts.clone(),
+                    substack_drafts: doc.substack_drafts.clone(),
+                };
+                (doc.blocks.clone(), cfg, sidecar, saved_sha)
+            })
+        else {
             return;
         };
         let new_sidecar_key = AutosaveModelKey::for_normalized_path(&path);
+        self.disk_conflicts.remove(&new_sidecar_key);
+        self.dismissed_conflict_hashes.remove(&new_sidecar_key);
         if doc_sidecar.is_empty() {
             self.sidecar_files.remove(&new_sidecar_key);
         } else {
@@ -3174,6 +3259,7 @@ impl ReferenceUiModel {
             DiskFileContent {
                 blocks,
                 content_rev: new_rev,
+                disk_sha256: saved_sha,
             },
         );
         if let Some(cfg) = custom_cfg {
@@ -3426,16 +3512,117 @@ impl ReferenceUiModel {
         }
     }
 
-    pub fn external_disk_modify(&mut self, path: PathBuf, blocks: Vec<ModelBlock>) {
+    pub fn external_disk_modify(
+        &mut self,
+        path: PathBuf,
+        blocks: Vec<ModelBlock>,
+        disk_sha256: String,
+    ) {
         let rev = self.next_disk_rev;
         self.next_disk_rev += 1;
+        let key = AutosaveModelKey::for_normalized_path(&path);
         self.disk_files.insert(
             path,
             DiskFileContent {
-                blocks,
+                blocks: blocks.clone(),
                 content_rev: rev,
+                disk_sha256: disk_sha256.clone(),
             },
         );
+
+        let matching_open_ids: Vec<usize> = self
+            .live_open_doc_ids()
+            .into_iter()
+            .filter(|id| {
+                self.docs.get(id).and_then(|d| d.path.as_deref()).is_some_and(
+                    |p| AutosaveModelKey::for_normalized_path(p) == key,
+                )
+            })
+            .collect();
+
+        let mut any_reloaded = false;
+        let mut any_dirty_conflict = false;
+        for doc_id in matching_open_ids {
+            let Some(doc) = self.docs.get_mut(&doc_id) else {
+                continue;
+            };
+            if doc.base_sha256.as_deref() == Some(disk_sha256.as_str()) {
+                continue;
+            }
+            if doc.dirty {
+                any_dirty_conflict = true;
+            } else {
+                doc.replace_blocks_from_external_reload(blocks.clone(), rev, disk_sha256.clone());
+                self.search.remove_doc_ignores(doc_id);
+                any_reloaded = true;
+            }
+        }
+        if any_reloaded {
+            self.disk_conflicts.remove(&key);
+            self.dismissed_conflict_hashes.remove(&key);
+            self.sync_search_after_context_change(self.search.focused_idx);
+        } else if any_dirty_conflict
+            && self.dismissed_conflict_hashes.get(&key).map(String::as_str)
+                != Some(disk_sha256.as_str())
+        {
+            self.disk_conflicts.insert(key, disk_sha256);
+        }
+    }
+
+    pub fn resolve_disk_conflict(&mut self, canon_path: &std::path::Path, reload: bool) {
+        let key = AutosaveModelKey::for_normalized_path(canon_path);
+        let Some(conflict_sha) = self.disk_conflicts.remove(&key) else {
+            return;
+        };
+        if !reload {
+            self.dismissed_conflict_hashes.insert(key, conflict_sha);
+            return;
+        }
+        self.dismissed_conflict_hashes.remove(&key);
+        let disk_entry = self
+            .disk_files
+            .iter()
+            .find(|(p, _)| AutosaveModelKey::for_normalized_path(p) == key)
+            .map(|(p, c)| (p.clone(), c.clone()));
+        let Some((disk_path, entry)) = disk_entry else {
+            return;
+        };
+        self.autosave_files.remove(&AutosaveModelKey::Path(disk_path));
+        self.autosave_files.remove(&key);
+        let matching_open_ids: Vec<usize> = self
+            .live_open_doc_ids()
+            .into_iter()
+            .filter(|id| {
+                self.docs.get(id).and_then(|d| d.path.as_deref()).is_some_and(
+                    |p| AutosaveModelKey::for_normalized_path(p) == key,
+                )
+            })
+            .collect();
+        for doc_id in matching_open_ids {
+            if let Some(doc) = self.docs.get_mut(&doc_id) {
+                doc.replace_blocks_from_external_reload(
+                    entry.blocks.clone(),
+                    entry.content_rev,
+                    entry.disk_sha256.clone(),
+                );
+                self.search.remove_doc_ignores(doc_id);
+            }
+        }
+        self.clear_retry_backoff_if_no_overdue_doc();
+        self.sync_search_after_context_change(self.search.focused_idx);
+    }
+
+    pub fn expected_disk_conflict_keys(&self) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = self
+            .disk_conflicts
+            .keys()
+            .filter_map(|k| match k {
+                AutosaveModelKey::Path(p) => Some(p.clone()),
+                AutosaveModelKey::Untitled(_) => None,
+            })
+            .collect();
+        out.sort();
+        out
     }
 
     pub fn tab_doc_id_at(&self, pane_dfs_idx: usize, tab_idx: usize) -> Option<usize> {

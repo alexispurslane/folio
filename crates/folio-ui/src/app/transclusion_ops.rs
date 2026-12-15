@@ -7,9 +7,7 @@ use crate::render_list::{
     BlockInsertEdge, DOCUMENT_TOP_PADDING_PX, HoveredBlock, VisibleBlockRect,
     VisibleTransclusionRect,
 };
-use crate::transclusion_worker::{
-    MAX_TRANSCLUSION_FILE_BYTES, TransclusionJob, TransclusionParentJob,
-};
+use crate::transclusion_worker::{MAX_TRANSCLUSION_FILE_BYTES, TransclusionDocRegistration};
 use crate::workspace::{DocId, PaneId};
 use folio_core::{
     DocumentBuffer, EditOrigin, SharedDocument, TransclusionSlotState, canonical_transclusion_key,
@@ -190,132 +188,28 @@ impl FolioApp {
         focus_task
     }
 
-    /// Schedules an off-UI-thread sync for all transclusion slots in `doc_id`.
-    pub(super) fn schedule_transclusion_sync_for_doc(&self, doc_id: DocId) {
-        let Some(open) = self.documents.get(&doc_id) else {
-            return;
-        };
-        let snap = open.doc.snapshot();
-        if snap.transclusions().is_empty() {
-            return;
-        }
-        let base_dir = open
-            .path
-            .as_deref()
-            .and_then(Path::parent)
-            .map(Path::to_path_buf);
-        let _ = self.services.transclusion_worker.submit(TransclusionJob {
-            parents: vec![TransclusionParentJob {
-                doc_id: doc_id.0,
-                snapshot: snap,
-                base_dir,
-                slot_ids: Vec::new(),
-                only_target_path: None,
-            }],
-        });
+    /// Synchronizes subscriptions and resolves all transclusion slots in `doc_id`.
+    pub(super) fn schedule_transclusion_sync_for_doc(&mut self, doc_id: DocId) {
+        self.force_sync_doc_subscriptions(doc_id);
     }
 
-    /// Schedules an off-UI-thread sync for only `Pending` slots in `doc_id` (e.g. newly inserted
-    /// transclusions), without touching other open parent documents.
-    pub(super) fn schedule_pending_transclusions_for_doc(&self, doc_id: DocId) {
-        let Some(open) = self.documents.get(&doc_id) else {
-            return;
-        };
-        let snap = open.doc.snapshot();
-        let pending_ids: Vec<u64> = snap
-            .transclusions()
-            .values()
-            .filter(|s| matches!(s.state, TransclusionSlotState::Pending))
-            .map(|s| s.id)
-            .collect();
-        if pending_ids.is_empty() {
-            return;
-        }
-        let base_dir = open
-            .path
-            .as_deref()
-            .and_then(Path::parent)
-            .map(Path::to_path_buf);
-        let _ = self.services.transclusion_worker.submit(TransclusionJob {
-            parents: vec![TransclusionParentJob {
-                doc_id: doc_id.0,
-                snapshot: snap,
-                base_dir,
-                slot_ids: pending_ids,
-                only_target_path: None,
-            }],
-        });
-    }
-
-    /// Schedules an off-UI-thread `TreeWriteback` sync across all open parent documents that
-    /// reference `saved_path`. Called only when `saved_path` is saved to disk.
-    pub(super) fn schedule_transclusion_sync_for_saved_target(&self, saved_path: &Path) {
-        let parents = self.collect_parent_transclusion_jobs(Some(saved_path.to_path_buf()));
-        if !parents.is_empty() {
-            let _ = self
-                .services
-                .transclusion_worker
-                .submit(TransclusionJob { parents });
-        }
-    }
-
-    /// Schedules an off-UI-thread refresh across all open parent documents with transclusions
-    /// (skipping slots that hold unsaved parent-side edits).
+    /// Refreshes all subscribed on-disk files and closed transclusions without overwriting dirty docs.
     pub(super) fn schedule_transclusion_refresh(&self) {
-        let parents = self.collect_parent_transclusion_jobs(None);
-        if !parents.is_empty() {
-            let _ = self
-                .services
-                .transclusion_worker
-                .submit(TransclusionJob { parents });
-        }
-    }
-
-    fn collect_parent_transclusion_jobs(
-        &self,
-        only_target_path: Option<PathBuf>,
-    ) -> Vec<TransclusionParentJob> {
-        let mut live_doc_ids: Vec<DocId> = self
-            .tab_models
-            .values()
-            .map(|t| DocId(t.doc_id))
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        live_doc_ids.sort_by_key(|d| d.0);
-
-        let mut parents = Vec::new();
-        for doc_id in live_doc_ids {
-            let Some(open) = self.documents.get(&doc_id) else {
-                continue;
-            };
-            let snap = open.doc.snapshot();
-            if snap.transclusions().is_empty() {
-                continue;
-            }
-            let base_dir = open
-                .path
-                .as_deref()
-                .and_then(Path::parent)
-                .map(Path::to_path_buf);
-            parents.push(TransclusionParentJob {
-                doc_id: doc_id.0,
-                snapshot: snap,
-                base_dir,
-                slot_ids: Vec::new(),
-                only_target_path: only_target_path.clone(),
-            });
-        }
-        parents
+        self.services.file_sync_worker.refresh_all();
     }
 
     /// Schedules sync if `tab_id` has pending transclusions waiting for resolution.
-    pub(super) fn refresh_unresolved_visible_transclusions(&self, tab_id: crate::workspace::TabId) {
-        if self.services.transclusion_worker.has_pending_work() {
+    pub(super) fn refresh_unresolved_visible_transclusions(
+        &mut self,
+        tab_id: crate::workspace::TabId,
+    ) {
+        if self.services.transclusion_worker.has_pending_work()
+            || self.services.file_sync_worker.has_pending_work()
+        {
             return;
         }
-        if let Some(tab) = self.tab_models.get(&tab_id) {
-            self.schedule_pending_transclusions_for_doc(DocId(tab.doc_id));
+        if let Some(doc_id) = self.tab_models.get(&tab_id).map(|t| DocId(t.doc_id)) {
+            self.sync_doc_subscriptions_if_changed(doc_id);
         }
     }
 
@@ -352,38 +246,43 @@ impl FolioApp {
             let open_target_id = self
                 .find_open_doc_id_by_canon_path(&canon)
                 .filter(|&id| id != parent_doc_id);
-            let (saved_ok, needs_manual_sync) = if let Some(target_doc_id) = open_target_id {
+            let saved_ok = if let Some(target_doc_id) = open_target_id {
                 let target_path = self
                     .documents
                     .get(&target_doc_id)
                     .and_then(|d| d.path.clone())
                     .unwrap_or_else(|| canon.clone());
-                (
-                    self.write_document_to_path(target_doc_id, target_path)
-                        .is_ok(),
-                    false,
-                )
-            } else if let Some(bg) = self.transclusion_targets.get(&canon) {
-                let md = bg.doc.read(DocumentBuffer::to_markdown);
-                let path = bg.path.clone();
-                let mtime = self.mtime_override();
-                let ok = folio_core::atomic_write_bytes(&path, md.as_bytes(), mtime).is_ok();
-                if ok && let Some(bg_mut) = self.transclusion_targets.get_mut(&canon) {
-                    bg_mut.dirty = false;
-                }
-                (ok, true)
+                self.write_document_to_path(target_doc_id, target_path)
+                    .is_ok()
             } else {
-                (false, false)
+                self.save_background_transclusion_target(&canon)
             };
             if saved_ok {
                 let _ = parent_doc.edit(EditOrigin::User, |buf| {
                     buf.clear_transclusion_dirty_from_parent(tid)
                 });
-                if needs_manual_sync {
-                    self.schedule_transclusion_sync_for_saved_target(&canon);
-                }
+                self.sync_doc_subscriptions_if_changed(parent_doc_id);
             }
         }
+    }
+
+    fn save_background_transclusion_target(&mut self, canon: &Path) -> bool {
+        let Some((md, path)) = self
+            .transclusion_targets
+            .get(canon)
+            .map(|bg| (bg.doc.read(DocumentBuffer::to_markdown), bg.path.clone()))
+        else {
+            return false;
+        };
+        let mtime = self.mtime_override();
+        if folio_core::atomic_write_bytes(&path, md.as_bytes(), mtime).is_err() {
+            return false;
+        }
+        if let Some(bg_mut) = self.transclusion_targets.get_mut(canon) {
+            bg_mut.dirty = false;
+        }
+        self.record_saved_path_for_sync(&path, md.as_bytes());
+        true
     }
 
     /// Drops cached background transclusion targets no longer referenced by any live open document,
@@ -396,8 +295,17 @@ impl FolioApp {
         for open in self.documents.values() {
             collect_referenced_transclusion_paths(open, &mut referenced);
         }
-        self.transclusion_targets
-            .retain(|canon, _| referenced.contains(canon));
+        let mut removed_ids = Vec::new();
+        self.transclusion_targets.retain(|canon, bg| {
+            let keep = referenced.contains(canon);
+            if !keep {
+                removed_ids.push(bg.doc.doc_id());
+            }
+            keep
+        });
+        for bg_id in removed_ids {
+            self.services.transclusion_worker.unregister_doc(bg_id);
+        }
     }
 
     fn find_open_doc_id_by_canon_path(&self, canon: &Path) -> Option<DocId> {
@@ -442,9 +350,9 @@ impl FolioApp {
             if !matches!(slot.state, TransclusionSlotState::Resolved { .. }) {
                 return None;
             }
-            Some((tid, span, slot.target.clone(), slot.dirty_from_parent))
+            Some((tid, span, slot.target.clone()))
         });
-        let Some((tid, span, target_str, dirty_from_parent)) = slot_info else {
+        let Some((tid, span, target_str)) = slot_info else {
             return Ok(None);
         };
         let base_dir = self
@@ -462,12 +370,6 @@ impl FolioApp {
             let Some(open) = self.documents.get(&open_doc_id) else {
                 return Ok(None);
             };
-            if open.dirty && !dirty_from_parent {
-                return Err(format!(
-                    "Save {} before editing its transclusion here",
-                    open.title
-                ));
-            }
             return Ok(Some(TransclusionEditTarget {
                 parent_doc_id,
                 parent_doc,
@@ -496,6 +398,14 @@ impl FolioApp {
             let bg_id = self.next_doc_id;
             self.next_doc_id += 1;
             let shared = SharedDocument::new(bg_id, buf, Arc::clone(&self.services.index_hub));
+            self.services
+                .transclusion_worker
+                .register_or_update_doc(TransclusionDocRegistration {
+                    doc_id: bg_id,
+                    doc: shared.snapshot_handle(),
+                    canon_path: Some(canon.clone()),
+                    slots: Vec::new(),
+                });
             self.transclusion_targets.insert(
                 canon.clone(),
                 BackgroundTransclusionTarget {
@@ -527,7 +437,11 @@ impl FolioApp {
         path: &Path,
     ) -> Option<BackgroundTransclusionTarget> {
         let canon = canonical_transclusion_key(path);
-        self.transclusion_targets.remove(&canon)
+        let removed = self.transclusion_targets.remove(&canon)?;
+        self.services
+            .transclusion_worker
+            .unregister_doc(removed.doc.doc_id());
+        Some(removed)
     }
 
     /// Installs a deterministic OS file dialog override for headless transclusion tests.

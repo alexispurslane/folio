@@ -44,6 +44,7 @@ use std::sync::Arc;
 /// Bidirectional per-document mapping between logical model block UIDs and live `Block::id`s.
 #[derive(Debug, Default)]
 pub struct DocBlockIdBijection {
+    pub reload_epoch: u64,
     pub uid_to_id: HashMap<u64, u64>,
     pub id_to_uid: HashMap<u64, u64>,
 }
@@ -239,6 +240,7 @@ pub fn assert_app_matches_model(
 
     if ctx.settled {
         assert_transclusion_oracle_matches(&snap, &expected_transclusions, model, ctx);
+        assert_external_disk_conflicts_match(app, model, ctx);
         assert_search_oracle_matches(app, &snap, model, &expected_materialized_blocks, ctx);
         assert_spell_oracle_matches(app, &snap, model, &expected_authors, ctx);
         assert_citation_cache_oracle_matches(app, &snap, model, &expected_authors, ctx);
@@ -249,6 +251,26 @@ pub fn assert_app_matches_model(
     if ctx.verify_render_cache {
         assert_render_cache_matches(app, &snap, ctx);
     }
+}
+
+fn assert_external_disk_conflicts_match(
+    app: &FolioApp,
+    model: &ReferenceUiModel,
+    ctx: &StepCheckCtx<'_, '_>,
+) {
+    let step_idx = ctx.step_idx;
+    let action = ctx.action;
+    let mut actual: Vec<std::path::PathBuf> = app
+        .external_disk_conflicts()
+        .into_iter()
+        .map(|p| folio_core::canonical_transclusion_key(&p))
+        .collect();
+    actual.sort();
+    let expected = model.expected_disk_conflict_keys();
+    assert_eq!(
+        actual, expected,
+        "step {step_idx} ({action:?}): active external disk conflict set diverged from model"
+    );
 }
 
 fn assert_transclusion_oracle_matches(
@@ -361,6 +383,7 @@ fn assert_pane_layouts_match(
 fn verify_block_id_bijection(
     snap: &FolioUiSnapshot,
     active_model_blocks: &[ModelBlock],
+    active_reload_epoch: u64,
     ctx: &mut StepCheckCtx<'_, '_>,
 ) {
     let step_idx = ctx.step_idx;
@@ -380,6 +403,11 @@ fn verify_block_id_bijection(
         return;
     };
     let bij = ctx.block_id_oracle.entry(doc_id).or_default();
+    if bij.reload_epoch != active_reload_epoch {
+        bij.reload_epoch = active_reload_epoch;
+        bij.uid_to_id.clear();
+        bij.id_to_uid.clear();
+    }
     for (blk, &actual_id) in active_model_blocks
         .iter()
         .zip(snap.active_doc_block_ids.iter())
@@ -435,7 +463,7 @@ fn assert_panes_and_doc_match(
             snap.active_doc_block_annotations, full_ann,
             "step {step_idx} ({action:?}): settled block annotations (flags/comments) diverged from model"
         );
-        verify_block_id_bijection(snap, expected_full_blocks, ctx);
+        verify_block_id_bijection(snap, expected_full_blocks, active_model.reload_epoch, ctx);
         let expected_words: usize = expected_full_blocks
             .iter()
             .map(ModelBlock::word_count)
@@ -471,7 +499,7 @@ fn assert_panes_and_doc_match(
             user_ann_expected.as_slice(),
             "step {step_idx} ({action:?}): mid-flight user block annotations diverged"
         );
-        verify_block_id_bijection(snap, &active_model.blocks, ctx);
+        verify_block_id_bijection(snap, &active_model.blocks, active_model.reload_epoch, ctx);
     }
 
     assert_eq!(

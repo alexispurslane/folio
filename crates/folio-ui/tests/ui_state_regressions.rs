@@ -7228,5 +7228,172 @@ fn f18_view_base_shell_keeps_fixed_three_slot_main_row_across_sidebar_toggles() 
     );
 }
 
+#[test]
+fn save_as_clears_self_transclusion_and_resolves_previous_file_from_disk() {
+    let dir = TempDir::new().expect("tempdir");
+    let beta_path = dir.path().join("beta.md");
+    let saved_path = dir.path().join("saved-0.md");
+    std::fs::write(&beta_path, "# Second Study\n\nOriginal beta body.").expect("write beta");
+
+    let (mut app, _task) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: shared_fonts(),
+        spell_dict: Arc::new(folio_spell::SpellDictionary::empty()),
+        personal_dict: folio_spell::PersonalDictionary::load_from_path(
+            &dir.path().join("personal_dict.txt"),
+        ),
+        cli_paths: vec![beta_path.clone()],
+        settings_path: Some(dir.path().join("settings.json")),
+        citations_db_path: Some(dir.path().join("citations.sqlite")),
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    app.flush_background_workers_sync();
+    let pane_id = app.workspace.focused_pane;
+
+    // 1. Insert self-transclusion `![[beta.md]]` while beta.md is open -> NestedTransclusion!
+    let target = beta_path.clone();
+    app.set_transclusion_picker_override_for_tests(Some(Arc::new(move || Some(target.clone()))));
+    let _ = app.update(Message::InsertBlockType(pane_id, 0, BlockType::Transclusion));
+    app.set_transclusion_picker_override_for_tests(None);
+    app.flush_background_workers_sync();
+    assert_eq!(
+        app.inspect_ui_state().active_doc_transclusions,
+        vec![(
+            0,
+            Some(Err(folio_core::TransclusionStatus::NestedTransclusion {
+                target: "beta.md".to_owned(),
+            }))
+        )]
+    );
+
+    // 2. Save As `saved-0.md`: beta.md is now closed on disk with zero transclusions, so
+    //    `FileSyncWorker` must immediately resolve `![[beta.md]]` from disk!
+    app.save_active_document_to_path(saved_path)
+        .expect("save as saved-0.md");
+    app.flush_background_workers_sync();
+    assert_eq!(
+        app.inspect_ui_state().active_doc_transclusions,
+        vec![(
+            0,
+            Some(Ok(vec![
+                (BlockType::Heading1, "Second Study".to_owned()),
+                (BlockType::Text, "Original beta body.".to_owned()),
+            ]))
+        )],
+        "renaming a self-transcluding doc via Save As must resolve the old closed file from disk"
+    );
+}
+
+#[test]
+fn pending_transclusion_slot_after_multi_block_convert_always_re_resolves() {
+    let dir = TempDir::new().expect("tempdir");
+    let plain_path = dir.path().join("plain.md");
+    let main_path = dir.path().join("main.md");
+    std::fs::write(&plain_path, "# Included\n\nBody text.").expect("write plain");
+    std::fs::write(&main_path, "Intro paragraph.\n\n![[plain.md]]\n\nOutro paragraph.")
+        .expect("write main");
+
+    let (mut app, _task) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: shared_fonts(),
+        spell_dict: Arc::new(folio_spell::SpellDictionary::empty()),
+        personal_dict: folio_spell::PersonalDictionary::load_from_path(
+            &dir.path().join("personal_dict.txt"),
+        ),
+        cli_paths: vec![main_path],
+        settings_path: Some(dir.path().join("settings.json")),
+        citations_db_path: Some(dir.path().join("citations.sqlite")),
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    app.flush_background_workers_sync();
+    let pane_id = app.workspace.focused_pane;
+
+    // Make doc dirty first so `dirty` stays `true` across subsequent multi-block ops.
+    app.type_in_block_at(0, 0, "Draft ");
+    app.flush_background_workers_sync();
+
+    // Select block 0 and block 3 (around the resolved transclusion span 1..3) and convert to Divider.
+    app.select_blocks_in_active_pane(&[0, 3]);
+    let _ = app.update(Message::BlockMenuConvert(pane_id, 0, BlockType::Divider));
+    app.flush_background_workers_sync();
+
+    let snap = app.inspect_ui_state();
+    assert_eq!(
+        snap.active_doc_transclusions,
+        vec![(
+            1,
+            Some(Ok(vec![
+                (BlockType::Heading1, "Included".to_owned()),
+                (BlockType::Text, "Body text.".to_owned()),
+            ]))
+        )],
+        "transclusion slot must never stay stuck Pending after multi-block conversion"
+    );
+}
+
+#[test]
+fn save_as_after_self_transclusion_resolves_just_saved_previous_file_despite_self_write_cache() {
+    let dir = TempDir::new().expect("tempdir");
+    let start_path = dir.path().join("start.md");
+    let slot0_path = dir.path().join("saved-0.md");
+    let slot1_path = dir.path().join("saved-1.md");
+    std::fs::write(&start_path, "# Study\n\nOriginal body.").expect("write start");
+
+    let (mut app, _task) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: shared_fonts(),
+        spell_dict: Arc::new(folio_spell::SpellDictionary::empty()),
+        personal_dict: folio_spell::PersonalDictionary::load_from_path(
+            &dir.path().join("personal_dict.txt"),
+        ),
+        cli_paths: vec![start_path],
+        settings_path: Some(dir.path().join("settings.json")),
+        citations_db_path: Some(dir.path().join("citations.sqlite")),
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    app.flush_background_workers_sync();
+    let pane_id = app.workspace.focused_pane;
+
+    // 1. Save active doc to saved-0.md (records `self_writes[saved-0.md]`).
+    app.save_active_document_to_path(slot0_path.clone())
+        .expect("save slot 0");
+    app.flush_background_workers_sync();
+
+    // 2. Insert self-transclusion `![[saved-0.md]]` -> NestedTransclusion while still open at saved-0.md.
+    let target = slot0_path.clone();
+    app.set_transclusion_picker_override_for_tests(Some(Arc::new(move || Some(target.clone()))));
+    let _ = app.update(Message::InsertBlockType(pane_id, 0, BlockType::Transclusion));
+    app.set_transclusion_picker_override_for_tests(None);
+    app.flush_background_workers_sync();
+    assert_eq!(
+        app.inspect_ui_state().active_doc_transclusions,
+        vec![(
+            0,
+            Some(Err(folio_core::TransclusionStatus::NestedTransclusion {
+                target: "saved-0.md".to_owned(),
+            }))
+        )]
+    );
+
+    // 3. Save As saved-1.md: saved-0.md is now closed on disk with clean content; explicit sync
+    //    must NOT be suppressed by step 1's `self_writes` entry.
+    app.save_active_document_to_path(slot1_path)
+        .expect("save slot 1");
+    app.flush_background_workers_sync();
+    assert_eq!(
+        app.inspect_ui_state().active_doc_transclusions,
+        vec![(
+            0,
+            Some(Ok(vec![
+                (BlockType::Heading1, "Study".to_owned()),
+                (BlockType::Text, "Original body.".to_owned()),
+            ]))
+        )],
+        "Save As leaving a just-saved file closed must resolve its transclusion from disk"
+    );
+}
+
+
+
 
 

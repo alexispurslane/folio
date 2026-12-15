@@ -1205,18 +1205,10 @@ impl DocumentBuffer {
     ) -> EditOutcome {
         let mut data = BlockData::Transclusion { target };
         data.canonicalize();
-        if let Some((tid, span)) = self.transclusion_span_at(block_idx)
-            && span.len() > 1
-        {
-            return self.splice_blocks_with_undo(SpliceBlocksOp {
-                start: span.start,
-                remove_count: span.len(),
-                inserted: vec![SpliceEntry::preserve(tid, data)],
-                cursor_before: self.clamp_pos(cursor_before),
-                cursor_after: DocPos::new(span.start, 0),
-            });
-        }
-        self.replace_single_block(block_idx, data, cursor_before)
+        let target_idx = self
+            .transclusion_span_at(block_idx)
+            .map_or(block_idx, |(_, span)| span.start);
+        self.replace_single_block(target_idx, data, cursor_before)
     }
 
     fn replace_single_block(

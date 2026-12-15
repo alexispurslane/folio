@@ -181,6 +181,10 @@ pub enum Message {
     ReplaceImageBlock(PaneId, usize),
     ReplaceTransclusionBlock(PaneId, usize),
     RefreshTransclusions,
+    ResolveExternalDiskConflict {
+        canon_path: PathBuf,
+        reload: bool,
+    },
     BlockGripperPress(PaneId, usize, f32, f32),
     BlockDragMove(f32),
     BlockDragRelease,

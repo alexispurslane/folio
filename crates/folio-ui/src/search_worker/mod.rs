@@ -711,7 +711,9 @@ impl Drop for SearchWorker {
 
 impl DocIndexSubscriber for SearchWorker {
     fn on_document_event(&self, event: &DocumentEvent) {
-        if !event.content_changes.is_empty() {
+        if event.origin == folio_core::EditOrigin::ExternalDiskReload {
+            self.ignores.remove_doc(event.doc_id);
+        } else if !event.content_changes.is_empty() {
             self.ignores
                 .apply_content_changes(event.doc_id, &event.content_changes);
         }

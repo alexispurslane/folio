@@ -6,6 +6,7 @@
 
 use super::Message;
 use crate::doc_widget::FrameGeometryUpdate;
+use crate::file_sync_worker::{ExternalDiskConflictEvent, FileSyncWorker};
 use crate::transclusion_worker::TransclusionWorker;
 use folio_cite::CitationSearchIndex;
 use iced::futures::stream::{self, Stream};
@@ -111,6 +112,7 @@ pub enum WorkerEvent {
         completed_at_ms: u64,
     },
     SystemFontsReady,
+    ExternalDiskConflict(Box<ExternalDiskConflictEvent>),
 }
 
 /// Cloneable, `Hash`-stable handle to one `FolioApp`'s `WorkerEvent` receiver.
@@ -216,6 +218,7 @@ struct CoalesceSlots {
     cite_index_replace_idx: Option<usize>,
     cite_index_usages_idx: Option<usize>,
     system_fonts_idx: Option<usize>,
+    disk_conflict_idx: HashMap<std::path::PathBuf, usize>,
 }
 
 impl CoalesceSlots {
@@ -372,7 +375,8 @@ impl CoalesceSlots {
             | WorkerEvent::DocumentLoaded { .. }
             | WorkerEvent::FrameGeometryReady(_)
             | WorkerEvent::PaneViewportSized { .. }
-            | WorkerEvent::AutosaveCompleted { .. }) => self.push_media_or_frame(ev),
+            | WorkerEvent::AutosaveCompleted { .. }
+            | WorkerEvent::ExternalDiskConflict(_)) => self.push_media_or_frame(ev),
         }
     }
 
@@ -451,6 +455,15 @@ impl CoalesceSlots {
                     },
                 );
             }
+            WorkerEvent::ExternalDiskConflict(conflict) => {
+                let key = conflict.canon_path.clone();
+                coalesce_keyed_event(
+                    &mut self.out,
+                    &mut self.disk_conflict_idx,
+                    key,
+                    WorkerEvent::ExternalDiskConflict(conflict),
+                );
+            }
             ev => self.out.push(Some(ev)),
         }
     }
@@ -507,6 +520,20 @@ pub(super) fn spawn_screenplay_pagination_worker(
         });
     }));
     worker
+}
+
+pub(super) fn spawn_file_sync_worker(
+    writeback_tx: folio_core::WritebackSender,
+    worker_events_tx: &UnboundedSender<WorkerEvent>,
+) -> Arc<FileSyncWorker> {
+    let tx = worker_events_tx.clone();
+    Arc::new(FileSyncWorker::spawn(
+        writeback_tx,
+        Arc::new(move |ev| {
+            let _ = tx.send(WorkerEvent::ExternalDiskConflict(Box::new(ev)));
+        }),
+        false,
+    ))
 }
 
 pub(super) fn spawn_transclusion_worker(

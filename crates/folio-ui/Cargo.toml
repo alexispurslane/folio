@@ -22,6 +22,7 @@ iced.workspace = true
 iced_tiny_skia = "0.14.1"
 iced_wgpu = "0.14"
 image.workspace = true
+notify.workspace = true
 nucleo-matcher.workspace = true
 reqwest.workspace = true
 resvg.workspace = true

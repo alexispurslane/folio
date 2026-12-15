@@ -28,7 +28,8 @@ use folio_ui::app::{
     BLOCK_MENU_FLAG_TODO_ID, BLOCK_MENU_TOGGLE_CRITIQUE_ID, BLOCK_MENU_TOGGLE_TODO_ID,
     BlockFlagAction, EDIT_ENTITY_MODAL_ID, ENTITIES_ADD_BTN_ID, ENTITIES_FILTER_ALL_ID,
     ENTITIES_FILTER_CHARACTERS_ID, ENTITIES_FILTER_CONCEPTS_ID, ENTITIES_FILTER_LOCATIONS_ID,
-    ENTITIES_FILTER_TERMS_ID, ENTITIES_SCRIPT_TIMING_ID, FOCUS_FILTER_BAR_ID,
+    ENTITIES_FILTER_TERMS_ID, ENTITIES_SCRIPT_TIMING_ID, EXTERNAL_DISK_CONFLICT_BANNER_ID,
+    EXTERNAL_DISK_CONFLICT_KEEP_ID, EXTERNAL_DISK_CONFLICT_RELOAD_ID, FOCUS_FILTER_BAR_ID,
     FOCUS_FILTER_CLEAR_ID, FOCUS_FILTER_NEXT_ID, FileMenuSubmenu, FolioApp, LeftDrawer,
     MARGIN_COMMENT_AUTHOR_ID, MARGIN_COMMENT_EDITOR_ID, MARGIN_COMMENT_INPUT_ID, METADATA_CARD_ID,
     METADATA_FIELD_ABSTRACT_ID, METADATA_FIELD_AFFILIATION_ID, METADATA_FIELD_CONTACT_ID,
@@ -145,6 +146,9 @@ enum ViewInteraction {
         choice: usize,
     },
     InsertAndReplaceTransclusion,
+    ExerciseExternalDiskConflictBanner {
+        reload: bool,
+    },
     PressEscapeKey,
 }
 
@@ -251,6 +255,9 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
         2 => any::<bool>().prop_map(|is_bib| ViewInteraction::ExerciseBlockExportMenu { is_bib }),
         2 => (0usize..4).prop_map(|choice| ViewInteraction::SearchPanelOp { choice }),
         2 => Just(ViewInteraction::InsertAndReplaceTransclusion),
+        2 => any::<bool>().prop_map(|reload| {
+            ViewInteraction::ExerciseExternalDiskConflictBanner { reload }
+        }),
         1 => Just(ViewInteraction::PressEscapeKey),
     ]
 }
@@ -2486,6 +2493,9 @@ fn dispatch_view_interaction(
         }
         ViewInteraction::InsertAndReplaceTransclusion => {
             run_transclusion_view_interaction(app, ctx.sub_driver, step);
+        }
+        ViewInteraction::ExerciseExternalDiskConflictBanner { reload } => {
+            run_external_disk_conflict_banner_interaction(app, ctx.paths, ctx.sub_driver, step, *reload);
         }
     }
 }
@@ -5099,6 +5109,126 @@ fn run_transclusion_view_interaction(
         ),
         "step {step}: target containing a transclusion must be rejected as NestedTransclusion, got {rejected:?}"
     );
+}
+
+fn run_external_disk_conflict_banner_interaction(
+    app: &mut FolioApp,
+    paths: &FixturePaths,
+    sub_driver: &RefCell<IcedSubscriptionDriver<'_>>,
+    step: usize,
+    reload: bool,
+) {
+    dismiss_overlays_via_ui(app);
+    let target_path = match app.inspect_ui_state().active_doc_path {
+        Some(p) if p.exists() => p,
+        _ => {
+            let fallback = paths.fixtures[0].clone();
+            let _ = app.open_file_in_focused_pane(fallback.clone());
+            sub_driver.borrow_mut().settle_workers(app);
+            fallback
+        }
+    };
+
+    // Dirty the active document first so an external disk change raises the non-blocking banner.
+    run_edit_active_doc_and_verify_view(app, step, 0);
+    sub_driver.borrow_mut().settle_workers(app);
+    assert!(
+        app.inspect_ui_state().active_doc_dirty,
+        "step {step}: active document must be dirty before triggering external disk conflict"
+    );
+
+    let ext_md = format!("# External Conflict {step}\n\nUpdated outside Folio at step {step}.");
+    folio_core::atomic_write_bytes(&target_path, ext_md.as_bytes(), None)
+        .expect("write external conflict fixture");
+    app.notify_external_disk_path_changed(&target_path);
+    sub_driver.borrow_mut().settle_workers(app);
+
+    // Banner and both action buttons must be visible and unclipped inside the viewport.
+    {
+        let mut sim = build_sim(app);
+        let banner = sim
+            .find(iced_test::selector::id(EXTERNAL_DISK_CONFLICT_BANNER_ID))
+            .unwrap_or_else(|e| {
+                panic!("step {step}: expected external disk conflict banner in view tree: {e:?}")
+            })
+            .bounds();
+        let reload_btn = sim
+            .find(iced_test::selector::id(EXTERNAL_DISK_CONFLICT_RELOAD_ID))
+            .unwrap_or_else(|e| {
+                panic!("step {step}: expected Reload button in conflict banner: {e:?}")
+            })
+            .bounds();
+        let keep_btn = sim
+            .find(iced_test::selector::id(EXTERNAL_DISK_CONFLICT_KEEP_ID))
+            .unwrap_or_else(|e| {
+                panic!("step {step}: expected Keep button in conflict banner: {e:?}")
+            })
+            .bounds();
+        assert!(banner.width > 120.0 && banner.height >= 24.0 && banner.height <= 64.0);
+        assert!(reload_btn.width > 40.0 && keep_btn.width > 40.0);
+        assert!(banner.x >= 0.0 && banner.x + banner.width <= SIM_VIEWPORT.width + 1.0);
+    }
+
+    // Banner must be strictly non-blocking: typing in the editor still succeeds while visible.
+    run_edit_active_doc_and_verify_view(app, step, 0);
+
+    let btn_id = if reload {
+        EXTERNAL_DISK_CONFLICT_RELOAD_ID
+    } else {
+        EXTERNAL_DISK_CONFLICT_KEEP_ID
+    };
+    click_id_through_view(app, btn_id).expect("click conflict banner resolution button");
+    sub_driver.borrow_mut().settle_workers(app);
+
+    assert!(
+        app.active_doc_external_disk_conflict().is_none(),
+        "step {step}: resolving conflict banner must clear active_doc_external_disk_conflict"
+    );
+    let mut sim_after = build_sim(app);
+    assert!(
+        sim_after
+            .find(iced_test::selector::id(EXTERNAL_DISK_CONFLICT_BANNER_ID))
+            .is_err(),
+        "step {step}: conflict banner must disappear after clicking {btn_id}"
+    );
+    if reload {
+        let snap = app.inspect_ui_state();
+        assert!(!snap.active_doc_dirty, "step {step}: Reload must clear dirty flag");
+        assert_eq!(
+            snap.active_doc_blocks,
+            vec![
+                (BlockType::Heading1, format!("External Conflict {step}")),
+                (
+                    BlockType::Text,
+                    format!("Updated outside Folio at step {step}.")
+                ),
+            ]
+        );
+    }
+}
+
+#[test]
+fn layer2_external_disk_conflict_banner_is_non_blocking_and_resolves_via_ui() {
+    ensure_cpu_simulator_backend();
+    let dir = TempDir::new().expect("tempdir");
+    let (paths, _, _) = setup_fixtures(dir.path(), false);
+    let rt = IcedSubscriptionDriver::build_runtime();
+    let sub_driver = RefCell::new(IcedSubscriptionDriver::new(&rt));
+    let mut app = boot_headless_app(
+        paths.settings_path.clone(),
+        paths.personal_dict_path.clone(),
+        paths.citations_db_path.clone(),
+        vec![paths.fixtures[0].clone()],
+    );
+    sub_driver.borrow_mut().settle_workers(&mut app);
+
+    // 1. Keep my edits keeps local changes and dismisses banner for that external hash.
+    run_external_disk_conflict_banner_interaction(&mut app, &paths, &sub_driver, 1, false);
+    assert!(app.inspect_ui_state().active_doc_dirty);
+
+    // 2. Writing a newer external revision re-alerts, and Reload from disk restores disk content.
+    run_external_disk_conflict_banner_interaction(&mut app, &paths, &sub_driver, 2, true);
+    assert!(!app.inspect_ui_state().active_doc_dirty);
 }
 
 #[test]

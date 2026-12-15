@@ -606,6 +606,7 @@ impl CitationWorkerLoop {
     fn should_emit_active_authors(&self, event: &DocumentEvent) -> bool {
         event.is_active
             && (event.origin == EditOrigin::ActiveSwitch
+                || event.origin == EditOrigin::ExternalDiskReload
                 || self.last_notified_active_doc != Some(event.doc_id))
     }
 
@@ -684,17 +685,16 @@ impl CitationWorkerLoop {
                 .docs
                 .get(&doc_id)
                 .is_some_and(|prev| prev.occurrences != new_occs);
-        if prev_had_state && let Some(tracked) = self.docs.get_mut(&doc_id) {
+        if let Some(tracked) = self.docs.get_mut(&doc_id) {
+            tracked.buffer_id = snap.buffer_id();
             tracked.doc_version = snap.version;
             tracked.snapshot = snap.clone();
             tracked.occurrences = new_occs;
         } else {
-            let cfg = self
-                .docs
-                .get(&doc_id)
-                .map_or(default_cfg, |prev| prev.config);
-            self.docs
-                .insert(doc_id, TrackedCitationDoc::new(snap.clone(), cfg, new_occs));
+            self.docs.insert(
+                doc_id,
+                TrackedCitationDoc::new(snap.clone(), default_cfg, new_occs),
+            );
         }
         self.reformat_tracked(
             doc_id,

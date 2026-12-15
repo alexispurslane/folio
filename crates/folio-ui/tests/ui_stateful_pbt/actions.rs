@@ -764,6 +764,10 @@ pub enum UiAction {
         slot: usize,
         marker: u16,
     },
+    ResolveExternalDiskConflict {
+        slot: usize,
+        reload: bool,
+    },
     CloseTabWithChoice {
         pane_slot: usize,
         tab_slot: usize,
@@ -1849,8 +1853,10 @@ fn arb_durability_and_relaunch_action(open_choices: usize) -> impl Strategy<Valu
     prop_oneof![
         5 => prop_oneof![Just(100u64), Just(250), Just(400), Just(500), Just(800), Just(1_200)]
             .prop_map(UiAction::AdvanceClockMs),
-        2 => (0usize..FIXTURES.len(), 1u16..999)
+        4 => (0usize..FIXTURES.len(), 1u16..999)
             .prop_map(|(slot, marker)| UiAction::ExternalDiskModify { slot, marker }),
+        3 => (0usize..FIXTURES.len(), any::<bool>())
+            .prop_map(|(slot, reload)| UiAction::ResolveExternalDiskConflict { slot, reload }),
         2 => (0usize..4, 0usize..6, arb_unsaved_choice()).prop_map(
             |(pane_slot, tab_slot, choice)| UiAction::CloseTabWithChoice {
                 pane_slot,

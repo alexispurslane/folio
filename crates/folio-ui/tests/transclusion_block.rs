@@ -179,7 +179,7 @@ fn transclusion_resolves_off_thread_via_worker_event_with_faint_dimming_and_hove
 }
 
 #[test]
-fn external_target_edits_only_propagate_on_target_save_via_writeback_and_never_dirty_parent() {
+fn open_target_edits_propagate_live_via_writeback_and_never_dirty_parent() {
     let dir = TempDir::new().expect("tempdir");
     let child_path = dir.path().join("child.md");
     let main_path = dir.path().join("main.md");
@@ -192,36 +192,21 @@ fn external_target_edits_only_propagate_on_target_save_via_writeback_and_never_d
     app.flush_background_workers_sync();
     assert!(!app.inspect_ui_state().active_doc_dirty);
 
-    // Tab 1 is `child.md`: edit it unsaved in memory -> parent must NOT update or become dirty!
+    // Tab 1 is `child.md`: edit it unsaved in memory -> TransclusionSyncWorker streams live
+    // TreeWriteback to parent immediately WITHOUT saving and WITHOUT dirtying parent!
     let _ = app.update(Message::SelectTab(pane_id, 1));
     let _ = app.update(Message::InsertBlockType(pane_id, 1, BlockType::Heading2));
     app.flush_background_workers_sync();
 
     let _ = app.update(Message::SelectTab(pane_id, 0));
     app.flush_background_workers_sync();
-    let snap_unsaved = app.inspect_ui_state();
-    assert!(!snap_unsaved.active_doc_dirty);
-    assert_eq!(
-        snap_unsaved.active_doc_transclusions,
-        vec![(1, Some(Ok(vec![(BlockType::Text, "Initial child text.".to_owned())])))],
-        "unsaved external edits in target tab must NOT propagate to parent before save"
-    );
-
-    // Now SAVE `child.md` -> TransclusionWorker pushes TreeWriteback via WritebackReady,
-    // updating parent WITHOUT dirtying parent!
-    let _ = app.update(Message::SelectTab(pane_id, 1));
-    app.save_active_document_to_path(child_path.clone())
-        .expect("save child");
-    let _ = app.update(Message::SelectTab(pane_id, 0));
-    app.flush_background_workers_sync();
-
-    let snap_saved = app.inspect_ui_state();
+    let snap_live = app.inspect_ui_state();
     assert!(
-        !snap_saved.active_doc_dirty,
-        "external target save must NOT dirty parent"
+        !snap_live.active_doc_dirty,
+        "live open-target edit must NOT dirty parent"
     );
     assert_eq!(
-        snap_saved.active_doc_transclusions,
+        snap_live.active_doc_transclusions,
         vec![(
             1,
             Some(Ok(vec![
@@ -229,10 +214,18 @@ fn external_target_edits_only_propagate_on_target_save_via_writeback_and_never_d
                 (BlockType::Heading2, String::new()),
             ]))
         )],
-        "saving target document must propagate materialized blocks via TreeWriteback"
+        "live open-target edits must propagate immediately to open parent via TransclusionSyncWorker"
     );
 
-    // Insert a transclusion inside `child.md` and save -> parent rejects as NestedTransclusion!
+    // Saving `child.md` keeps parent clean and synchronized.
+    let _ = app.update(Message::SelectTab(pane_id, 1));
+    app.save_active_document_to_path(child_path.clone())
+        .expect("save child");
+    let _ = app.update(Message::SelectTab(pane_id, 0));
+    app.flush_background_workers_sync();
+    assert!(!app.inspect_ui_state().active_doc_dirty);
+
+    // Insert a transclusion inside `child.md` (unsaved!) -> parent rejects live as NestedTransclusion!
     let _ = app.update(Message::SelectTab(pane_id, 1));
     let nested_target = dir.path().join("leaf.md");
     std::fs::write(&nested_target, "Leaf").expect("write leaf");
@@ -240,8 +233,7 @@ fn external_target_edits_only_propagate_on_target_save_via_writeback_and_never_d
     app.set_transclusion_picker_override_for_tests(Some(Arc::new(move || Some(p.clone()))));
     let _ = app.update(Message::InsertBlockType(pane_id, 2, BlockType::Transclusion));
     app.set_transclusion_picker_override_for_tests(None);
-    app.save_active_document_to_path(child_path.clone())
-        .expect("save nested child");
+    app.flush_background_workers_sync();
 
     let _ = app.update(Message::SelectTab(pane_id, 0));
     app.flush_background_workers_sync();
@@ -254,14 +246,13 @@ fn external_target_edits_only_propagate_on_target_save_via_writeback_and_never_d
                 target: "child.md".to_owned(),
             }))
         )],
-        "saved target containing a transclusion must be rejected as NestedTransclusion"
+        "open target containing a transclusion must be rejected live as NestedTransclusion"
     );
 
-    // Delete inner transclusion and save -> parent recovers cleanly!
+    // Delete inner transclusion -> parent recovers live!
     let _ = app.update(Message::SelectTab(pane_id, 1));
     let _ = app.update(Message::BlockMenuDelete(pane_id, 2));
-    app.save_active_document_to_path(child_path)
-        .expect("save restored child");
+    app.flush_background_workers_sync();
     let _ = app.update(Message::SelectTab(pane_id, 0));
     app.flush_background_workers_sync();
     assert!(
@@ -269,7 +260,7 @@ fn external_target_edits_only_propagate_on_target_save_via_writeback_and_never_d
             app.inspect_ui_state().active_doc_transclusions.as_slice(),
             [(1, Some(Ok(_)))]
         ),
-        "removing the nested transclusion and saving must restore parent expansion"
+        "removing the nested transclusion must restore parent expansion live"
     );
 }
 

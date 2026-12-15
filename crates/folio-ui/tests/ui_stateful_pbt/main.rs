@@ -53,6 +53,8 @@ fn should_verify_render_cache(action: &UiAction, step_idx: usize, is_large_doc: 
                 | UiAction::InsertTransclusion { .. }
                 | UiAction::ReplaceTransclusion { .. }
                 | UiAction::MutateExternalTransclusionFile { .. }
+                | UiAction::ExternalDiskModify { .. }
+                | UiAction::ResolveExternalDiskConflict { .. }
                 | UiAction::ToggleDocumentMapSection(_)
                 | UiAction::ToggleBlockFlag { .. }
                 | UiAction::ToggleSpeakerFocus { .. }

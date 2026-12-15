@@ -234,6 +234,9 @@ impl FolioApp {
             Message::CycleAltLine { block_idx, forward } => {
                 self.handle_cycle_alt_line(block_idx, forward)
             }
+            Message::ResolveExternalDiskConflict { canon_path, reload } => {
+                self.resolve_external_disk_conflict(canon_path, reload)
+            }
 
             other => self.update_editing_and_tools(other),
         }
@@ -343,6 +346,21 @@ impl FolioApp {
             });
         for wb in writebacks {
             let doc_id = DocId(wb.doc_id);
+            let reload_meta = match &wb.patch {
+                folio_core::TreePatch::ReloadFromDisk {
+                    disk_sha256,
+                    force_overwrite,
+                    ..
+                } => Some((disk_sha256.clone(), *force_overwrite)),
+                _ => None,
+            };
+            if let Some((ref disk_sha256, force_overwrite)) = reload_meta
+                && !force_overwrite
+                && self.documents.get(&doc_id).is_some_and(|open| open.dirty)
+            {
+                self.record_concurrent_reload_conflict(doc_id, disk_sha256.clone());
+                continue;
+            }
             let Some(doc_handle) = self.documents.get(&doc_id).map(|open| open.doc.clone()) else {
                 continue;
             };
@@ -358,6 +376,15 @@ impl FolioApp {
                 |buf| capture_doc_scroll_anchors(&doc_tabs, buf),
                 |buf, anchors| restore_doc_scroll_anchors(tab_models, buf, anchors),
             );
+
+            if let Some((disk_sha256, force_overwrite)) = reload_meta {
+                if outcome.changed {
+                    self.on_external_disk_reload_committed(doc_id, disk_sha256);
+                } else if !force_overwrite {
+                    self.record_concurrent_reload_conflict(doc_id, disk_sha256);
+                }
+                continue;
+            }
 
             if outcome.changed && outcome.origin == folio_core::EditOrigin::DerivedLayout {
                 clear_tab_overlay_caches_for_doc(&mut self.tab_models, doc_id);
@@ -547,6 +574,9 @@ impl FolioApp {
                     cpu.retain_panes(|_| false);
                 }
                 Task::none()
+            }
+            WorkerEvent::ExternalDiskConflict(conflict) => {
+                self.handle_external_disk_conflict(*conflict)
             }
         }
     }

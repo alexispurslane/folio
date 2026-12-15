@@ -19,7 +19,7 @@
 
 use crate::document::{
     Block, BlockContentChange, ComposedBlockDelta, DocumentBuffer, DocumentSnapshot,
-    TransclusionSlotState,
+    TransclusionSlotState, TransclusionSyncPolicy,
 };
 use crate::markdown::BibliographyEntrySpec;
 use crate::sum_tree::{BlockSumTree, MeasuredHeightEntry, TreeRootPin};
@@ -28,7 +28,7 @@ use crossbeam_channel::{Receiver, SendError, Sender, unbounded};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 
 /// Identifies who caused a document mutation or broadcast event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -40,9 +40,12 @@ pub enum EditOrigin {
     /// Derived bibliography reconciliation from `CitationWorker`. Broadcasts to indexers so
     /// search, spelling, and heights cover the bibliography without looping citations.
     DerivedBibliography,
-    /// Derived transclusion synchronization from `TransclusionWorker` (triggered on open or target
-    /// save). Updates materialized transclusion spans without dirtying the parent or pushing undo.
+    /// Derived transclusion synchronization from `TransclusionSyncWorker` or `FileSyncWorker`.
+    /// Updates materialized transclusion spans without dirtying the parent or pushing undo.
     DerivedTransclusion,
+    /// Clean external on-disk reload committed by `FileSyncWorker`. Replaces the document tree,
+    /// clears undo/redo, and broadcasts so `TransclusionSyncWorker` and indexers update.
+    ExternalDiskReload,
     /// Active tab or focused pane switched to another open document (content unchanged).
     ActiveSwitch,
 }
@@ -73,9 +76,14 @@ pub enum TreePatch {
         target: String,
         state: TransclusionSlotState,
         blocks: Vec<Block>,
-        /// When `true`, overwrites even a slot currently marked `dirty_from_parent` (used when
-        /// the target document itself was explicitly saved to disk).
-        force_if_dirty: bool,
+        /// Governs how this sync interacts with a slot currently marked `dirty_from_parent`.
+        policy: TransclusionSyncPolicy,
+    },
+    ReloadFromDisk {
+        reloaded: DocumentSnapshot,
+        disk_sha256: String,
+        /// When `false`, refuses to overwrite if the document version advanced concurrently.
+        force_overwrite: bool,
     },
 }
 
@@ -112,6 +120,30 @@ impl TreeWriteback {
         }
     }
 
+    /// Builds an external-disk-reload writeback anchored to `base`.
+    pub fn reload_from_disk(
+        doc_id: u64,
+        base: &DocumentSnapshot,
+        reloaded: DocumentSnapshot,
+        disk_sha256: String,
+        force_overwrite: bool,
+    ) -> Self {
+        Self {
+            doc_id,
+            base_buffer_id: base.buffer_id(),
+            base_root: base.root_pin(),
+            base_version: base.version,
+            candidate_tree: Some(reloaded.tree().clone()),
+            candidate_delta: None,
+            candidate_next_id: reloaded.next_id(),
+            patch: TreePatch::ReloadFromDisk {
+                reloaded,
+                disk_sha256,
+                force_overwrite,
+            },
+        }
+    }
+
     /// Overrides the expected `base_root` pin for chained persistent off-thread batches built
     /// sequentially on top of a prior batch's `candidate_tree`.
     pub fn with_base_root(mut self, base_root: TreeRootPin) -> Self {
@@ -125,6 +157,7 @@ impl TreeWriteback {
             TreePatch::SetHeights { .. } => EditOrigin::DerivedLayout,
             TreePatch::ReconcileBibliography { .. } => EditOrigin::DerivedBibliography,
             TreePatch::SyncTransclusion { .. } => EditOrigin::DerivedTransclusion,
+            TreePatch::ReloadFromDisk { .. } => EditOrigin::ExternalDiskReload,
         }
     }
 }
@@ -163,7 +196,9 @@ impl WritebackSender {
     /// Sends `wb` on the priority queue for its `EditOrigin` and immediately fires the callback.
     pub fn send(&self, wb: TreeWriteback) -> Result<(), Box<SendError<TreeWriteback>>> {
         let tx = match wb.origin() {
-            EditOrigin::DerivedBibliography => &self.bib_tx,
+            EditOrigin::DerivedBibliography
+            | EditOrigin::DerivedTransclusion
+            | EditOrigin::ExternalDiskReload => &self.bib_tx,
             _ => &self.height_tx,
         };
         tx.send(wb).map_err(Box::new)?;
@@ -496,6 +531,22 @@ fn drain_queue_filtered(
     }
 }
 
+/// Weak read-only snapshot handle to a `DocumentBuffer` without retaining `Arc<DocumentIndexHub>`,
+/// preventing reference cycles when `DocIndexSubscriber` or background workers hold live handles.
+#[derive(Clone)]
+pub struct DocumentSnapshotHandle {
+    inner: Weak<Mutex<DocumentBuffer>>,
+}
+
+impl DocumentSnapshotHandle {
+    /// Captures an O(1) `DocumentSnapshot`, or returns `None` once the owning document drops.
+    pub fn snapshot(&self) -> Option<DocumentSnapshot> {
+        let arc = self.inner.upgrade()?;
+        let guard = arc.lock().ok()?;
+        Some(guard.snapshot())
+    }
+}
+
 /// Single-owner document handle keeping `Mutex<DocumentBuffer>` private so every content
 /// mutation automatically snapshots and broadcasts a `DocumentEvent` after dropping the lock.
 #[derive(Clone)]
@@ -541,6 +592,14 @@ impl SharedDocument {
     /// Takes an O(1) immutable `DocumentSnapshot` (`Arc::clone` of root and delta history).
     pub fn snapshot(&self) -> DocumentSnapshot {
         self.read(DocumentBuffer::snapshot)
+    }
+
+    /// Returns a cycle-free weak handle capable of taking O(1) `DocumentSnapshot`s without
+    /// retaining `Arc<DocumentIndexHub>`.
+    pub fn snapshot_handle(&self) -> DocumentSnapshotHandle {
+        DocumentSnapshotHandle {
+            inner: Arc::downgrade(&self.inner),
+        }
     }
 
     /// Executes a mutation on the underlying `DocumentBuffer`, acquires `publish_state` in
@@ -597,7 +656,9 @@ impl SharedDocument {
         if outcome.changed
             && matches!(
                 outcome.origin,
-                EditOrigin::DerivedBibliography | EditOrigin::DerivedTransclusion
+                EditOrigin::DerivedBibliography
+                    | EditOrigin::DerivedTransclusion
+                    | EditOrigin::ExternalDiskReload
             )
         {
             let snap = doc.snapshot();

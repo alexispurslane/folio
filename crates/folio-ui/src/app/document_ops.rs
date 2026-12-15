@@ -25,7 +25,7 @@ use iced::clipboard;
 use iced::widget::{Id, operation};
 use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
@@ -254,6 +254,7 @@ impl FolioApp {
             self.services
                 .screenplay_pagination_worker
                 .forget_doc(doc_id.0);
+            self.unregister_closed_doc_sync(doc_id);
             self.session_timer.remove_doc_baseline(doc_id);
             self.media.metadata_secondary_expanded.remove(&doc_id);
             self.media.metadata_editors.remove(&doc_id);
@@ -556,6 +557,7 @@ impl FolioApp {
         self.register_doc_citation_meta(spec.id);
         self.record_doc_script_baseline(spec.id);
         self.sync_metadata_editors_for_doc(spec.id);
+        self.force_sync_doc_subscriptions(spec.id);
         shared_doc
     }
 
@@ -1068,12 +1070,6 @@ impl FolioApp {
             .get(&doc_id)
             .map(|open| open.doc.read(DocumentBuffer::to_markdown))
             .unwrap_or_default();
-        let old_parent_dir = self
-            .documents
-            .get(&doc_id)
-            .and_then(|open| open.path.as_deref())
-            .and_then(Path::parent)
-            .map(Path::to_path_buf);
         let old_key = self.document_key_for_doc(doc_id);
         let mtime = self.mtime_override();
         let write_result = folio_core::atomic_write_bytes(&path, content.as_bytes(), mtime);
@@ -1111,13 +1107,8 @@ impl FolioApp {
                 );
                 self.record_recent_file(path.clone());
                 self.save_dirty_transclusions_for_parent(doc_id);
-                self.schedule_transclusion_sync_for_saved_target(&path);
-                let new_parent_dir = path.parent().map(Path::to_path_buf);
-                if old_parent_dir != new_parent_dir {
-                    self.schedule_transclusion_sync_for_doc(doc_id);
-                } else {
-                    self.schedule_pending_transclusions_for_doc(doc_id);
-                }
+                self.record_saved_path_for_sync(&path, content.as_bytes());
+                self.force_sync_doc_subscriptions(doc_id);
                 self.status_toast = format!("Saved {}", path.display());
                 Ok(())
             }
@@ -1164,10 +1155,10 @@ impl FolioApp {
         }
         self.clamp_tab_models_for_doc(doc_id, total_blocks);
         self.prune_stale_video_sessions();
-        self.schedule_pending_transclusions_for_doc(doc_id);
         self.record_session_word_delta(old_words, new_words);
         self.record_typed_words(delta as u64);
         self.sync_after_document_mutation(doc_id);
+        self.sync_doc_subscriptions_if_changed(doc_id);
     }
 
     pub(super) fn record_typed_words(&mut self, delta: u64) {

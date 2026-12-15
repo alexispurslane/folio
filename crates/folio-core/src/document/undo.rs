@@ -405,14 +405,14 @@ impl DocumentBuffer {
 
         if meta_changed && let Some(meta) = next_meta {
             if let Some(meta_idx) = self.metadata_block_index() {
-                let old_data = self.apply_replace_block_data(
+                let (target_idx, old_data, dirty) = self.apply_replace_block_data(
                     meta_idx,
                     BlockData::DocumentMetadata(Box::new(meta)),
                 );
-                min_b = min_b.min(meta_idx);
-                max_b = max_b.max(meta_idx + 1);
+                min_b = min_b.min(dirty.start);
+                max_b = max_b.max(dirty.end);
                 compound_ops.push(BlockUndoOp::ReplaceBlockData {
-                    block_idx: meta_idx,
+                    block_idx: target_idx,
                     old_data,
                 });
             } else {
@@ -534,11 +534,11 @@ impl DocumentBuffer {
         let cursor_before = self.clamp_pos(cursor_before);
         self.undo_cursor = None;
         self.redo_indices.clear();
-        let old_data = self.apply_replace_block_data(block_idx, new_data);
+        let (target_idx, old_data, dirty_blocks) = self.apply_replace_block_data(block_idx, new_data);
         let clamped_after = self.clamp_pos(cursor_after);
         self.undo_log.push(UndoRecord {
             op: BlockUndoOp::ReplaceBlockData {
-                block_idx,
+                block_idx: target_idx,
                 old_data,
             },
             cursor_before,
@@ -546,7 +546,7 @@ impl DocumentBuffer {
         });
         EditOutcome {
             version: self.version,
-            dirty_blocks: block_idx..(block_idx + 1),
+            dirty_blocks,
             new_cursor: clamped_after,
         }
     }
@@ -712,7 +712,27 @@ impl DocumentBuffer {
         }
     }
 
-    fn apply_replace_block_data(&mut self, block_idx: usize, mut new_data: BlockData) -> BlockData {
+    fn collapse_transclusion_span_tail(&mut self, span: &Range<usize>) {
+        if span.len() <= 1 {
+            return;
+        }
+        let tail_ids: Vec<u64> = self
+            .iter_blocks((span.start + 1)..span.end)
+            .map(|b| b.id)
+            .collect();
+        for block_id in tail_ids {
+            self.pending_content_changes
+                .push(BlockContentChange::BlockRemoved { block_id });
+        }
+        self.tree.splice((span.start + 1)..span.end, Vec::new());
+        self.rebase_undo_log_for_derived_splice(span.start, span.len(), 1);
+    }
+
+    fn apply_replace_block_data(
+        &mut self,
+        block_idx: usize,
+        mut new_data: BlockData,
+    ) -> (usize, BlockData, Range<usize>) {
         new_data.canonicalize();
         let word_count = new_data.count_words();
         let est = new_data.estimate_height_px();
@@ -721,17 +741,24 @@ impl DocumentBuffer {
             BlockData::Transclusion { target } => Some(target.clone()),
             _ => None,
         };
-        let cur_id = self.block(block_idx).id;
+        let existing_trans = self.transclusion_span_at(block_idx);
+        let (target_idx, old_span_len, prev_slot_target, old_tid) =
+            if let Some((tid, span)) = existing_trans {
+                let prev_target = self.transclusions.get(&tid).map(|s| s.target.clone());
+                self.collapse_transclusion_span_tail(&span);
+                (span.start, span.len(), prev_target, Some(tid))
+            } else {
+                (block_idx, 1, None, None)
+            };
+        let cur_id = self.block(target_idx).id;
         let slot_omitted = self
             .block_annotations_or_empty(cur_id)
             .flags()
             .contains(BlockFlags::OMITTED);
-        let (block_id, changed, old_data, old_tid) = self
+        let (block_id, changed, old_data) = self
             .tree
-            .update_at(block_idx, |b| {
+            .update_at(target_idx, |b| {
                 let id = b.id;
-                let prev_tid = b.transclusion_id;
-                let was_placeholder = matches!(b.data, BlockData::Transclusion { .. });
                 let changed = b.data != new_data;
                 let prev = std::mem::replace(&mut b.data, new_data);
                 b.word_count = word_count;
@@ -740,10 +767,11 @@ impl DocumentBuffer {
                 if new_trans_target.is_some() {
                     b.transclusion_id = Some(id);
                     b.omitted = slot_omitted;
-                } else if was_placeholder {
+                } else if old_tid.is_some() {
                     b.transclusion_id = None;
+                    b.omitted = slot_omitted;
                 }
-                (id, changed, prev, if was_placeholder { prev_tid } else { None })
+                (id, changed, prev)
             })
             .expect("block index in bounds");
         if let Some(target) = new_trans_target {
@@ -764,12 +792,15 @@ impl DocumentBuffer {
         } else if let Some(tid) = old_tid {
             Arc::make_mut(&mut self.transclusions).remove(&tid);
         }
-        if changed {
+        if changed || old_span_len > 1 {
             self.pending_content_changes
                 .push(BlockContentChange::BlockRemoved { block_id });
         }
-        self.record_mutation(block_idx, 1, 1);
-        old_data
+        self.record_mutation(target_idx, old_span_len, 1);
+        let logical_old = prev_slot_target
+            .map(BlockData::transclusion)
+            .unwrap_or(old_data);
+        (target_idx, logical_old, target_idx..(target_idx + 1))
     }
 
     fn apply_replace_block_and_annotations(
@@ -1040,13 +1071,13 @@ impl DocumentBuffer {
                 old_data,
             } => {
                 let b = (*block_idx).min(self.block_count().saturating_sub(1));
-                let cur = self.apply_replace_block_data(b, old_data.clone());
+                let (target_idx, cur, dirty) = self.apply_replace_block_data(b, old_data.clone());
                 (
                     BlockUndoOp::ReplaceBlockData {
-                        block_idx: b,
+                        block_idx: target_idx,
                         old_data: cur,
                     },
-                    b..(b + 1),
+                    dirty,
                 )
             }
             BlockUndoOp::ReplaceBlockAndAnnotations {

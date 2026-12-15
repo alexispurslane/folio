@@ -6,6 +6,7 @@ pub mod command_palette;
 pub mod cpu_doc;
 pub mod doc_map;
 pub mod doc_widget;
+pub mod file_sync_worker;
 pub mod font_preview;
 pub mod icons;
 pub mod kit;
@@ -41,6 +42,10 @@ pub use doc_map::{
     build_document_map_with_secondary, compute_document_map_layout,
     compute_viewport_camera_frame, focused_document_map_y, hit_test_document_map,
     viewport_handle_drag_to_fraction, viewport_handle_hit_rect,
+};
+pub use file_sync_worker::{
+    DiskSubscriberView, ExternalDiskConflictEvent, FileSyncDecision, FileSyncSubscription,
+    FileSyncWorker, MAX_SYNC_FILE_BYTES, TransclusionFileSub, classify_disk_change,
 };
 pub use font_preview::{
     FontPreviewCache, FontPreviewKey, FontPreviewViewport, RenderedFontPreview,
@@ -84,7 +89,8 @@ pub use search_worker::{
 };
 pub use theme::{PaperTheme, ThemePalette};
 pub use transclusion_worker::{
-    TransclusionJob, TransclusionParentJob, TransclusionWorker,
+    ParentTransclusionSlot, TransclusionDocRegistration, TransclusionSyncWorker,
+    TransclusionWorker,
 };
 pub use unicode_picker::{
     UNICODE_PICKER_GRID_COLS, UNICODE_PICKER_POPUP_ID, UNICODE_PICKER_SEARCH_ID, UnicodeCategory,

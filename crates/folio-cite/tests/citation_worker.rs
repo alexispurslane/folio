@@ -754,3 +754,77 @@ fn citation_worker_suppresses_noop_prose_edit_and_notifies_on_duplicate_citation
     wait_idle(&worker);
     assert_eq!(cache.doc_output(55).occurrences[0].block_idx, 1);
 }
+
+#[test]
+fn external_disk_reload_clears_cited_authors_and_notifies_spell_hook() {
+    use folio_core::TreeWriteback;
+    use std::sync::Mutex;
+
+    let hub = DocumentIndexHub::new();
+    let index = Arc::new(ArcSwap::from_pointee(CitationSearchIndex::build(vec![
+        sample_citation("zylberberg2020", "Ariel Zylberberg", "Perceptual Study"),
+    ])));
+    let cache = Arc::new(SharedCitationCache::new());
+    type AuthorLog = Arc<Mutex<Vec<(u64, HashSet<String>)>>>;
+    let received_authors: AuthorLog = Arc::new(Mutex::new(Vec::new()));
+    let authors_sink = Arc::clone(&received_authors);
+    let worker = Arc::new(CitationWorker::spawn(
+        Arc::clone(&cache),
+        Arc::clone(&index),
+        hub.writeback_sender(),
+        CitationDocConfig {
+            style: CitationStyle::Mla,
+            placement: BibliographyPlacement::Bibliography,
+        },
+        CitationWorkerHooks {
+            on_cited_authors: Some(Arc::new(move |doc_id, authors| {
+                authors_sink.lock().unwrap().push((doc_id, (*authors).clone()));
+            })),
+            ..CitationWorkerHooks::default()
+        },
+    ));
+    hub.register(Arc::clone(&worker) as Arc<dyn DocIndexSubscriber>);
+
+    let shared = SharedDocument::new(
+        77,
+        DocumentBuffer::from_markdown("See [@zylberberg2020]."),
+        Arc::clone(&hub),
+    );
+    hub.activate_document(77, shared.snapshot(), 0..1);
+    wait_idle(&worker);
+    assert!(
+        received_authors
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|(id, a)| *id == 77 && a.contains("zylberberg")),
+        "initial active cited doc must notify cited_authors"
+    );
+
+    // ReloadFromDisk replaces buffer_id with uncited disk content: CitationWorker must still compare
+    // against previous cited_authors and fire `on_cited_authors` with the empty set.
+    let base_snap = shared.snapshot();
+    let fresh_disk = DocumentBuffer::from_markdown("Plain reloaded prose with no citations.");
+    let wb = TreeWriteback::reload_from_disk(
+        77,
+        &base_snap,
+        fresh_disk.snapshot(),
+        "sha-reloaded".to_owned(),
+        true,
+    );
+    let outcome = shared.apply_writeback(wb);
+    assert!(outcome.changed);
+    wait_idle(&worker);
+
+    let last = received_authors
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .expect("reloaded cited_authors notification");
+    assert_eq!(
+        last,
+        (77, HashSet::new()),
+        "ExternalDiskReload dropping all citations must push empty cited_authors to SpellWorker"
+    );
+}

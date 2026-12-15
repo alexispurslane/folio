@@ -215,24 +215,13 @@ impl FolioApp {
             .height(Length::Fill)
             .clip(true);
 
-        let mut pane_body = column![header_slot, clipped_layers]
-            .width(Length::Fill)
-            .height(Length::Fill);
-        if sheet_t > 0.01 {
-            let bottom_cap_h = ((12.0 * sheet_t).round() - card_pad).max(1.0);
-            let bottom_radius = iced::border::Radius {
-                top_left: 0.0,
-                top_right: 0.0,
-                bottom_right: inner_radius,
-                bottom_left: inner_radius,
-            };
-            pane_body = pane_body.push(
-                container(space::horizontal())
-                    .height(Length::Fixed(bottom_cap_h))
-                    .width(Length::Fill)
-                    .style(move |_| kit::rounded_surface(surface_bg, bottom_radius)),
-            );
-        }
+        let conflict_banner = self.view_pane_external_disk_conflict_banner(pane_id, active_entry);
+        let pane_body = build_leaf_pane_body(
+            header_slot,
+            conflict_banner,
+            clipped_layers.into(),
+            (surface_bg, sheet_t, card_pad, inner_radius),
+        );
 
         container(pane_body)
             .id(Id::from(format!("workspace-pane-{}", pane_id.0)))
@@ -509,9 +498,15 @@ impl FolioApp {
         let active_idx = tab.session.cursor.block;
         let vp_h = tab.last_viewport_height.max(120.0);
         let vp_w = tab.last_viewport_width.max(200.0);
+        let doc_id = crate::workspace::DocId(tab.doc_id);
         for tr in self.visible_transclusions_for_tab(tab) {
             if tr.y + tr.height <= 12.0 || tr.y >= vp_h - 8.0 {
                 continue;
+            }
+            if let Some(conflict_chip) =
+                self.view_transclusion_conflict_banner(doc_id, &tr, (vp_w, vp_h))
+            {
+                out.push(conflict_chip);
             }
             let in_span = |idx: usize| idx >= tr.block_idx && idx < tr.span_end.max(tr.block_idx + 1);
             let show = tr.needs_attention
@@ -1017,6 +1012,38 @@ impl FolioApp {
         .height(Length::Fill)
         .into()
     }
+}
+
+fn build_leaf_pane_body<'a>(
+    header_slot: Element<'a, Message>,
+    conflict_banner: Option<Element<'a, Message>>,
+    clipped_layers: Element<'a, Message>,
+    sheet_geom: ([f32; 4], f32, f32, f32),
+) -> Element<'a, Message> {
+    let (surface_bg, sheet_t, card_pad, inner_radius) = sheet_geom;
+    let mut pane_body = column![header_slot]
+        .width(Length::Fill)
+        .height(Length::Fill);
+    if let Some(banner) = conflict_banner {
+        pane_body = pane_body.push(banner);
+    }
+    pane_body = pane_body.push(clipped_layers);
+    if sheet_t > 0.01 {
+        let bottom_cap_h = ((12.0 * sheet_t).round() - card_pad).max(1.0);
+        let bottom_radius = iced::border::Radius {
+            top_left: 0.0,
+            top_right: 0.0,
+            bottom_right: inner_radius,
+            bottom_left: inner_radius,
+        };
+        pane_body = pane_body.push(
+            container(space::horizontal())
+                .height(Length::Fixed(bottom_cap_h))
+                .width(Length::Fill)
+                .style(move |_| kit::rounded_surface(surface_bg, bottom_radius)),
+        );
+    }
+    pane_body.into()
 }
 
 fn empty_stack_slot<'a>() -> Element<'a, Message> {

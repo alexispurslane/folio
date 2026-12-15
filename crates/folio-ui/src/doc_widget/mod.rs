@@ -437,6 +437,7 @@ pub struct SharedRenderServices {
     pub height_worker: Arc<HeightConvergenceWorker>,
     pub doc_usage_tags: Arc<RwLock<HashMap<u64, String>>>,
     pub image_dimensions: ArcSwap<HashMap<String, (u32, u32)>>,
+    pub file_sync_worker: Arc<crate::file_sync_worker::FileSyncWorker>,
     pub transclusion_worker: Arc<crate::transclusion_worker::TransclusionWorker>,
     pub observed_scale: Arc<AtomicU32>,
     pub spell_dict: Arc<SpellDictionary>,

@@ -822,6 +822,7 @@ impl FolioApp {
                     &migrated_sidecar,
                 );
             }
+            self.force_sync_doc_subscriptions(other_id);
         }
     }
 
@@ -1075,6 +1076,32 @@ impl FolioApp {
         delete_autosave_if_exists(&new_autosave_path);
         self.autosave_worker
             .discard_doc(doc_id.0, next_job_id, new_autosave_path);
+    }
+
+    /// Resets `open.base_sha256` and autosave state to `Clean` and removes any path-backed
+    /// autosave file after `FileSyncWorker` reloads `doc_id` cleanly from disk.
+    pub(super) fn clear_autosave_on_external_reload(
+        &mut self,
+        doc_id: DocId,
+        path: &Path,
+        disk_sha256: &str,
+    ) {
+        let next_job_id = self
+            .documents
+            .get_mut(&doc_id)
+            .map(|open| {
+                open.base_sha256 = Some(disk_sha256.to_owned());
+                open.autosave_state = AutosaveState::Clean;
+                open.autosave_job_id = open.autosave_job_id.wrapping_add(1);
+                open.dirty = false;
+                open.autosave_job_id
+            })
+            .unwrap_or(1);
+        self.clear_retry_backoff_if_no_overdue_doc();
+        let auto_path = self.autosave_dir.join(autosave_filename_for_path(path));
+        delete_autosave_if_exists(&auto_path);
+        self.autosave_worker
+            .discard_doc(doc_id.0, next_job_id, auto_path);
     }
 
     /// Unconditionally deletes `doc_id`'s autosave file (`.md` + `.meta`, whether newer or older

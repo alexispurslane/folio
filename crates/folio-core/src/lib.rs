@@ -27,8 +27,8 @@ pub use autosave::{
 };
 pub use block_eval::{BlockEvalCache, BlockEvalJob, BlockEvalPool, EvalCancelToken};
 pub use doc_hub::{
-    DocIndexSubscriber, DocumentEvent, DocumentIndexHub, EditOrigin, SharedDocument, TreePatch,
-    TreeWriteback, WritebackOutcome, WritebackSender,
+    DocIndexSubscriber, DocumentEvent, DocumentIndexHub, DocumentSnapshotHandle, EditOrigin,
+    SharedDocument, TreePatch, TreeWriteback, WritebackOutcome, WritebackSender,
 };
 pub use doc_sidecar::{
     DOCUMENT_SIDECAR_SCHEMA_VERSION, DocumentKey, DocumentSidecar, PublishedPostLink,
@@ -44,7 +44,8 @@ pub use document::{
     DOCUMENT_METADATA_HEIGHT_PX, DocPos, DocumentBuffer, DocumentMetadata, DocumentMetadataField,
     DocumentSnapshot, DualDialogueSpan, EditOutcome, EntityCategory, EntityEntry, HeightState,
     InlineFormatKind, ScriptElementKind, SmartReplacement, TransclusionExpansion, TransclusionSlot,
-    TransclusionSlotState, TransclusionStatus, TransclusionUndoStep, build_transclusion_writeback,
+    TransclusionSlotState, TransclusionStatus, TransclusionSyncPolicy, TransclusionUndoStep,
+    build_transclusion_writeback, build_transclusion_writeback_with_policy,
     canonical_transclusion_key, compose_block_deltas, compute_smart_typography,
     detect_dual_dialogue_pair, escape_folio_comment_body, expand_single_level_transclusion,
     expand_single_level_transclusion_with_limit, format_transclusion_markdown,

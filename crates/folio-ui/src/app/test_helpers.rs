@@ -159,6 +159,11 @@ impl FolioApp {
                 word_count,
                 block_count,
             }));
+        } else if self.overlay.is_autocomplete()
+            && new_cursor != cursor
+            && doc_handle.read(|buf| check_trigger(buf, new_cursor).is_none())
+        {
+            self.overlay.close_autocomplete();
         }
     }
 
@@ -424,6 +429,7 @@ impl FolioApp {
             || self.services.citation_worker.has_pending_work()
             || self.services.entity_worker.has_pending_work()
             || self.services.screenplay_pagination_worker.has_pending_work()
+            || self.services.file_sync_worker.has_pending_work()
             || self.services.transclusion_worker.has_pending_work()
             || self.services.height_worker.has_pending_work()
     }
@@ -447,13 +453,7 @@ impl FolioApp {
         while std::time::Instant::now() < deadline {
             let mut spins = 0u32;
             while std::time::Instant::now() < deadline {
-                let busy = self.services.spell_worker.has_pending_work()
-                    || self.services.search_worker.has_pending_work()
-                    || self.services.citation_worker.has_pending_work()
-                    || self.services.entity_worker.has_pending_work()
-                    || self.services.screenplay_pagination_worker.has_pending_work()
-                    || self.services.transclusion_worker.has_pending_work()
-                    || self.services.height_worker.has_pending_work()
+                let busy = self.has_pending_background_workers()
                     || !self.media.image_loading.is_empty()
                     || !self.media.video_loading.is_empty()
                     || !self.media.file_loading.is_empty()
@@ -478,13 +478,7 @@ impl FolioApp {
             let drained = self.drain_worker_events_sync();
             let pending_writebacks = self.services.index_hub.has_pending_writebacks();
             let pending_events = self.worker_events_stream.has_pending_events();
-            if !self.services.spell_worker.has_pending_work()
-                && !self.services.search_worker.has_pending_work()
-                && !self.services.citation_worker.has_pending_work()
-                && !self.services.entity_worker.has_pending_work()
-                && !self.services.screenplay_pagination_worker.has_pending_work()
-                && !self.services.transclusion_worker.has_pending_work()
-                && !self.services.height_worker.has_pending_work()
+            if !self.has_pending_background_workers()
                 && self.media.image_loading.is_empty()
                 && self.media.video_loading.is_empty()
                 && self.media.file_loading.is_empty()

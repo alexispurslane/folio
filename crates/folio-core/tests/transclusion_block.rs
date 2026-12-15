@@ -823,3 +823,166 @@ fn omitted_flag_on_resolved_transclusion_survives_collapse_to_placeholder_on_bot
         "status placeholder writeback must mirror slot's OMITTED flag"
     );
 }
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 64,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn pbt_reload_from_disk_writeback_swaps_clean_and_blocks_concurrent_edit(
+        initial_lines in prop::collection::vec("[a-zA-Z0-9 ]{1,24}", 1..6),
+        reloaded_lines in prop::collection::vec("[a-zA-Z0-9 ]{1,24}", 1..6),
+        concurrent_edit in any::<bool>(),
+        force_overwrite in any::<bool>(),
+    ) {
+        use folio_core::{
+            DocIndexSubscriber, DocumentEvent, DocumentIndexHub, EditOrigin, SharedDocument,
+            TreeWriteback,
+        };
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingSub(Arc<Mutex<Vec<EditOrigin>>>);
+        impl DocIndexSubscriber for RecordingSub {
+            fn on_document_event(&self, event: &DocumentEvent) {
+                self.0.lock().expect("sub lock").push(event.origin);
+            }
+        }
+
+        let initial_md = initial_lines.join("\n\n");
+        let reloaded_md = reloaded_lines.join("\n\n");
+        let hub = DocumentIndexHub::new();
+        let origins = Arc::new(Mutex::new(Vec::new()));
+        hub.register(Arc::new(RecordingSub(Arc::clone(&origins))));
+
+        let shared = SharedDocument::new(7, DocumentBuffer::from_markdown(&initial_md), Arc::clone(&hub));
+        // Push one undoable edit so we can verify ReloadFromDisk clears undo history.
+        shared.edit(EditOrigin::User, |buf| {
+            let _ = buf.insert_text(DocPos::ZERO, "draft ");
+        });
+        origins.lock().expect("clear origins").clear();
+
+        let base_snap = shared.snapshot();
+        let old_buf_id = base_snap.buffer_id();
+        let reloaded_buf = DocumentBuffer::from_markdown(&reloaded_md);
+        let reloaded_snap = reloaded_buf.snapshot();
+        let disk_sha = folio_core::sha256_hex(reloaded_md.as_bytes());
+
+        if concurrent_edit {
+            shared.edit(EditOrigin::User, |buf| {
+                let _ = buf.insert_text(DocPos::ZERO, "race ");
+            });
+            origins.lock().expect("clear race origins").clear();
+        }
+        let before_md = shared.read(DocumentBuffer::to_markdown);
+
+        let wb = TreeWriteback::reload_from_disk(
+            7,
+            &base_snap,
+            reloaded_snap,
+            disk_sha,
+            force_overwrite,
+        );
+        let outcome = shared.apply_writeback(wb);
+        assert_eq!(outcome.origin, EditOrigin::ExternalDiskReload);
+        shared.read(DocumentBuffer::check_invariants);
+
+        let expected_apply = !concurrent_edit || force_overwrite;
+        assert_eq!(
+            outcome.changed, expected_apply,
+            "ReloadFromDisk apply outcome must match (!concurrent_edit || force_overwrite)"
+        );
+        if expected_apply {
+            assert!(outcome.swapped_root, "ReloadFromDisk must install via O(1) root swap");
+            assert_eq!(shared.read(DocumentBuffer::to_markdown), reloaded_buf.to_markdown());
+            assert_ne!(
+                shared.snapshot().buffer_id(),
+                old_buf_id,
+                "ReloadFromDisk must allocate a fresh buffer_id so stale incremental deltas invalidate"
+            );
+            assert!(
+                shared.edit(EditOrigin::User, DocumentBuffer::undo).is_none(),
+                "ReloadFromDisk must clear prior undo history"
+            );
+            assert_eq!(
+                *origins.lock().expect("origins"),
+                vec![EditOrigin::ExternalDiskReload],
+                "ReloadFromDisk must broadcast ExternalDiskReload on DocumentIndexHub"
+            );
+        } else {
+            assert_eq!(
+                shared.read(DocumentBuffer::to_markdown),
+                before_md,
+                "concurrent edit must prevent non-forced ReloadFromDisk from dropping user edits"
+            );
+            assert!(
+                origins.lock().expect("origins").is_empty(),
+                "rejected ReloadFromDisk must not broadcast"
+            );
+        }
+    }
+}
+
+#[test]
+fn undo_redo_replace_transclusion_collapses_expanded_span_and_preserves_slot_invariants() {
+    let mut parent = DocumentBuffer::from_markdown("Intro.\n\n![[nested.md]]\n\nOutro.\n");
+    let tid = *parent.transclusions().keys().next().expect("slot id");
+    let multi_child =
+        DocumentBuffer::from_markdown("# Gamma\n\nFirst line.\n\nSecond line.\n\nThird line.\n");
+
+    // 1. Replace placeholder (span.len() == 1) with gamma.md, then materialize 4 child blocks.
+    let _ = parent.set_transclusion_block(1, "gamma.md".into(), DocPos::new(1, 0));
+    let wb_expand = folio_core::build_transclusion_writeback(
+        1,
+        &parent.snapshot(),
+        (tid, "gamma.md".into()),
+        folio_core::resolve_transclusion_snapshot("gamma.md", &multi_child.snapshot(), 512),
+        false,
+    )
+    .expect("expand gamma");
+    let _ = parent.apply_tree_writeback(wb_expand);
+    parent.check_invariants();
+    assert_eq!(parent.block_count(), 6);
+    assert_eq!(parent.transclusion_span(tid), Some(1..5));
+
+    // 2. Undo must collapse the 4-block resolved span back to a 1-block placeholder for nested.md
+    //    while preserving `tid` and all buffer invariants.
+    assert!(parent.undo().is_some());
+    parent.check_invariants();
+    assert_eq!(parent.block_count(), 3);
+    assert_eq!(parent.block(1).id, tid);
+    assert_eq!(parent.block(1).data, BlockData::transclusion("nested.md"));
+    assert_eq!(parent.block(2).data, BlockData::text("Outro."));
+
+    // 3. Redo must restore gamma.md placeholder (Pending) with `tid` intact.
+    assert!(parent.redo().is_some());
+    parent.check_invariants();
+    assert_eq!(parent.block_count(), 3);
+    assert_eq!(parent.block(1).id, tid);
+    assert_eq!(parent.block(1).data, BlockData::transclusion("gamma.md"));
+
+    // 4. Convert a plain text block to Transclusion, expand to 4 blocks, then Undo back to Text.
+    let orig_text_id = parent.block(0).id;
+    let _ = parent.convert_block_type(0, BlockType::Transclusion, DocPos::ZERO);
+    let _ = parent.set_transclusion_block(0, "gamma.md".into(), DocPos::ZERO);
+    let wb_expand0 = folio_core::build_transclusion_writeback(
+        1,
+        &parent.snapshot(),
+        (orig_text_id, "gamma.md".into()),
+        folio_core::resolve_transclusion_snapshot("gamma.md", &multi_child.snapshot(), 512),
+        false,
+    )
+    .expect("expand block 0");
+    let _ = parent.apply_tree_writeback(wb_expand0);
+    parent.check_invariants();
+    assert_eq!(parent.transclusion_span(orig_text_id), Some(0..4));
+
+    assert!(parent.undo().is_some());
+    parent.check_invariants();
+    assert!(parent.undo().is_some());
+    parent.check_invariants();
+    assert_eq!(parent.block(0).id, orig_text_id);
+    assert_eq!(parent.block(0).data, BlockData::text("Intro."));
+    assert!(parent.block(0).transclusion_id.is_none());
+}

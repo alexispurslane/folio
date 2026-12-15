@@ -265,8 +265,14 @@ fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServic
         Arc::clone(&screenplay_pagination_worker) as Arc<dyn DocIndexSubscriber>,
     );
 
+    let file_sync_worker = worker_events::spawn_file_sync_worker(
+        init.index_hub.writeback_sender(),
+        &init.worker_events_tx,
+    );
     let transclusion_worker =
         worker_events::spawn_transclusion_worker(init.index_hub.writeback_sender());
+    init.index_hub
+        .register(Arc::clone(&transclusion_worker) as Arc<dyn DocIndexSubscriber>);
     let widget_event_tx = init.worker_events_tx;
     let on_widget_event = RwLock::new(Some(Arc::new(move |ev| {
         let worker_ev = match ev {
@@ -300,6 +306,7 @@ fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServic
         height_worker,
         doc_usage_tags,
         image_dimensions: ArcSwap::from_pointee(HashMap::new()),
+        file_sync_worker,
         transclusion_worker,
         observed_scale: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
         spell_dict: init.spell_dict,
@@ -397,6 +404,7 @@ impl FolioApp {
                 });
         }
         app.set_motion_instant_mode(false);
+        app.set_os_file_watcher_enabled(true);
         let capture_task =
             if std::env::var_os("FOLIO_SCREENSHOT_OUT").is_some_and(|v| !v.is_empty()) {
                 Task::perform(
@@ -509,6 +517,9 @@ impl FolioApp {
             font_preview_lru: crate::font_preview::FontPreviewCache::new(),
             block_picker_ranked_cache: Vec::new(),
             transclusion_targets: HashMap::new(),
+            external_disk_conflicts: HashMap::new(),
+            dismissed_disk_conflicts: HashMap::new(),
+            doc_sync_sigs: HashMap::new(),
             citations_ui,
             atproto_ui: AtprotoUiState::new(boot_int.atproto_account_path, atproto_session),
             substack_ui: SubstackUiState::new(boot_int.substack_config_path, substack_config),
@@ -561,6 +572,7 @@ impl FolioApp {
             self.record_doc_script_baseline(doc_id);
             self.ensure_document_images_loaded(doc_id);
         }
+        self.register_all_open_documents_for_sync();
         let _ = first_doc_id;
         self.activate_active_document_on_hub();
         if self.is_right_drawer_open(RightDrawer::AllBookmarks) {
@@ -667,7 +679,6 @@ impl FolioApp {
         // Accept OS file drops and observe window open / DPI scale-factor changes for GPU and CPU.
         subs.push(event::listen_with(|ev, _status, id| match ev {
             Event::Window(window::Event::FileDropped(path)) => Some(Message::FileDropped(path)),
-            Event::Window(window::Event::Focused) => Some(Message::RefreshTransclusions),
             Event::Window(window::Event::Opened { .. }) => Some(Message::WindowOpened(id)),
             Event::Window(window::Event::Rescaled(scale)) => {
                 Some(Message::WindowScaleFactorObserved(scale))

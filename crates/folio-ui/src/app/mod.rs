@@ -13,6 +13,7 @@ mod close_confirm_ops;
 mod doc_export;
 mod doc_signals;
 mod document_ops;
+mod file_sync_ops;
 mod focus_filter;
 mod inspector_view;
 mod integrations_ops;
@@ -68,6 +69,11 @@ pub use close_confirm_ops::{
     PendingCloseAction, SaveAsPickerOverride, UNSAVED_CHANGES_DIALOG_ID, UNSAVED_DIALOG_CANCEL_ID,
     UNSAVED_DIALOG_DISCARD_ID, UNSAVED_DIALOG_SAVE_ID, UnsavedChangesDialogState,
     UnsavedDialogAction, UnsavedDocSummary,
+};
+pub use file_sync_ops::{
+    EXTERNAL_DISK_CONFLICT_BANNER_ID, EXTERNAL_DISK_CONFLICT_KEEP_ID,
+    EXTERNAL_DISK_CONFLICT_RELOAD_ID, ExternalDiskConflict, transclusion_conflict_banner_id,
+    transclusion_conflict_keep_id, transclusion_conflict_reload_id,
 };
 pub use focus_filter::{
     FOCUS_FILTER_BAR_ID, FOCUS_FILTER_CLEAR_ID, FOCUS_FILTER_NEXT_ID, FOCUS_FILTER_PREV_ID,
@@ -446,6 +452,9 @@ pub struct FolioApp {
     pub(super) font_preview_lru: FontPreviewCache,
     pub(super) block_picker_ranked_cache: Vec<folio_core::BlockType>,
     pub(super) transclusion_targets: HashMap<PathBuf, app_state::BackgroundTransclusionTarget>,
+    pub(super) external_disk_conflicts: HashMap<PathBuf, file_sync_ops::ExternalDiskConflict>,
+    pub(super) dismissed_disk_conflicts: HashMap<PathBuf, String>,
+    pub(super) doc_sync_sigs: HashMap<DocId, file_sync_ops::DocSyncSignature>,
     pub citations_ui: CitationsUiState,
     pub(super) atproto_ui: AtprotoUiState,
     pub(super) substack_ui: SubstackUiState,

@@ -1,276 +1,500 @@
-//! Dedicated off-UI-thread worker that resolves single-level `BlockData::Transclusion` targets
-//! from saved files on disk and pushes persistent `TreeWriteback`s over `DocumentIndexHub`.
+//! Pure in-memory `DocIndexSubscriber` worker (`TransclusionSyncWorker`) that propagates edits
+//! from open or inline-edited target documents to every referencing open parent document over
+//! `DocumentIndexHub` as persistent `TreeWriteback`s.
 //!
-//! No filesystem I/O, canonicalization, or Markdown parsing runs on the UI thread. Any target
-//! document that itself contains a transclusion (`transclusion_count() > 0`) is rejected in O(1)
-//! with `TransclusionStatus::NestedTransclusion`. Updates flow into parent documents only on
-//! initial load, target change, target save, or explicit external refresh (never on unsaved
-//! keystrokes in another tab), and never dirty the parent document.
+//! Pathway 2 (In-App Open Document -> Open Parent Transclusions):
+//! - Zero filesystem I/O, zero Markdown parsing, zero OS file watches.
+//! - Uses an immediate coalesced mailbox and an O(1) reverse dependency index
+//!   (`target_canon_path -> Vec<(parent_doc_id, slot_id)>`).
+//! - When no open document contains any transclusion slots (`active_parent_count == 0`),
+//!   `on_document_event` returns in one atomic load with zero wakeups.
 
 use folio_core::{
-    DEFAULT_MAX_TRANSCLUSION_BLOCKS, DocumentBuffer, DocumentSnapshot, TransclusionExpansion,
-    TransclusionStatus, WritebackSender, build_transclusion_writeback,
-    canonical_transclusion_key, resolve_transclusion_path, resolve_transclusion_snapshot,
+    DEFAULT_MAX_TRANSCLUSION_BLOCKS, DocIndexSubscriber, DocumentEvent, DocumentSnapshot,
+    DocumentSnapshotHandle, EditOrigin, TransclusionExpansion, TransclusionStatus,
+    TransclusionSyncPolicy, WritebackSender, build_transclusion_writeback_with_policy,
+    canonical_transclusion_key, resolve_transclusion_snapshot,
 };
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
-use std::thread;
-use std::time::SystemTime;
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 
-const SMALL_DISK_COMPARE_LIMIT_BYTES: u64 = 256 * 1024;
 /// Maximum file size read from disk for a single transcluded Markdown target (32 MiB).
-pub const MAX_TRANSCLUSION_FILE_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_DISK_CACHE_ENTRIES: usize = 64;
+pub const MAX_TRANSCLUSION_FILE_BYTES: u64 = crate::file_sync_worker::MAX_SYNC_FILE_BYTES;
 
-/// One parent document queued for off-thread transclusion synchronization.
+/// One transclusion slot owned by an open parent document registered with `TransclusionSyncWorker`.
 #[derive(Debug, Clone)]
-pub struct TransclusionParentJob {
+pub struct ParentTransclusionSlot {
+    pub slot_id: u64,
+    pub target: String,
+    pub canon_path: Option<PathBuf>,
+}
+
+/// Registration payload for one open document (or background inline-edited transclusion target).
+#[derive(Clone)]
+pub struct TransclusionDocRegistration {
     pub doc_id: u64,
-    pub snapshot: DocumentSnapshot,
-    pub base_dir: Option<PathBuf>,
-    /// Specific slot IDs to check, or empty to check all non-parent-dirty slots on `snapshot`.
-    pub slot_ids: Vec<u64>,
-    /// When `Some(path)`, only slots resolving to `path` are synchronized (used on target save).
-    pub only_target_path: Option<PathBuf>,
+    pub doc: DocumentSnapshotHandle,
+    pub canon_path: Option<PathBuf>,
+    pub slots: Vec<ParentTransclusionSlot>,
 }
 
-/// Self-contained synchronization job submitted by `FolioApp` to `TransclusionWorker`.
-#[derive(Debug, Clone, Default)]
-pub struct TransclusionJob {
-    pub parents: Vec<TransclusionParentJob>,
+enum ControlCmd {
+    RegisterOrUpdate(Box<TransclusionDocRegistration>),
+    Unregister(u64),
+    NotifyTargetSaved(PathBuf),
 }
 
-struct CachedDiskDoc {
-    mtime: Option<SystemTime>,
-    len: u64,
-    raw: Option<String>,
+struct PendingDocEvent {
+    seq: u64,
+    doc_id: u64,
     snapshot: DocumentSnapshot,
-    last_used: u64,
+    origin: EditOrigin,
 }
 
-/// Off-UI-thread worker resolving saved single-level transclusions into persistent `TreeWriteback`s.
-pub struct TransclusionWorker {
-    tx: Option<Sender<(u64, TransclusionJob)>>,
-    handle: Option<thread::JoinHandle<()>>,
+#[derive(Default)]
+struct Mailbox {
+    closed: bool,
+    controls: VecDeque<(u64, ControlCmd)>,
+    doc_events: HashMap<u64, PendingDocEvent>,
+    doc_order: VecDeque<u64>,
+}
+
+enum WorkItem {
+    Control(u64, ControlCmd),
+    DocEvent(PendingDocEvent),
+}
+
+impl Mailbox {
+    fn pop_next(&mut self) -> Option<WorkItem> {
+        if let Some((seq, cmd)) = self.controls.pop_front() {
+            return Some(WorkItem::Control(seq, cmd));
+        }
+        while let Some(doc_id) = self.doc_order.pop_front() {
+            if let Some(ev) = self.doc_events.remove(&doc_id) {
+                return Some(WorkItem::DocEvent(ev));
+            }
+        }
+        None
+    }
+
+    fn min_pending_seq(&self) -> Option<u64> {
+        let min_ctrl = self.controls.front().map(|(s, _)| *s);
+        let min_doc = self.doc_events.values().map(|e| e.seq).min();
+        match (min_ctrl, min_doc) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+}
+
+/// Pure in-memory `DocIndexSubscriber` streaming live open-target edits into referencing parents.
+pub struct TransclusionSyncWorker {
+    mailbox: Arc<(Mutex<Mailbox>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
     submitted_seq: Arc<AtomicU64>,
     completed_seq: Arc<AtomicU64>,
+    active_parent_count: Arc<AtomicUsize>,
 }
 
-impl TransclusionWorker {
-    /// Spawns one persistent `"folio-transclusion"` background worker thread delivering
-    /// persistent `TreeWriteback`s into `writeback_tx`.
+/// Compatibility alias while callers adopt the `TransclusionSyncWorker` name.
+pub type TransclusionWorker = TransclusionSyncWorker;
+
+impl TransclusionSyncWorker {
+    /// Spawns one persistent `"folio-transclusion-sync"` background thread delivering persistent
+    /// `TreeWriteback`s into `writeback_tx`.
     pub fn spawn(writeback_tx: WritebackSender) -> Self {
-        let (tx, rx) = mpsc::channel();
+        let mailbox = Arc::new((Mutex::new(Mailbox::default()), Condvar::new()));
         let submitted_seq = Arc::new(AtomicU64::new(0));
         let completed_seq = Arc::new(AtomicU64::new(0));
+        let active_parent_count = Arc::new(AtomicUsize::new(0));
 
+        let worker_mailbox = Arc::clone(&mailbox);
         let worker_completed = Arc::clone(&completed_seq);
+        let worker_parents = Arc::clone(&active_parent_count);
         let handle = thread::Builder::new()
-            .name("folio-transclusion".to_owned())
-            .spawn(move || run_worker_loop(rx, worker_completed, writeback_tx))
+            .name("folio-transclusion-sync".to_owned())
+            .spawn(move || {
+                let mut state = SyncLoopState::new(writeback_tx, worker_parents);
+                state.run(&worker_mailbox, &worker_completed);
+            })
             .ok();
 
         Self {
-            tx: Some(tx),
+            mailbox,
             handle,
             submitted_seq,
             completed_seq,
+            active_parent_count,
         }
     }
 
-    /// Submits a transclusion synchronization job and returns its monotonic sequence number.
-    pub fn submit(&self, job: TransclusionJob) -> u64 {
+    fn enqueue_control(&self, cmd: ControlCmd) -> u64 {
         let seq = self.submitted_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let sent = self
-            .tx
-            .as_ref()
-            .is_some_and(|tx| tx.send((seq, job)).is_ok());
-        if !sent {
-            self.completed_seq.store(seq, Ordering::Release);
+        let (lock, cvar) = &*self.mailbox;
+        if let Ok(mut guard) = lock.lock() {
+            if guard.closed {
+                self.completed_seq.store(seq, Ordering::Release);
+            } else {
+                guard.controls.push_back((seq, cmd));
+                cvar.notify_one();
+            }
         }
         seq
     }
 
-    /// Returns `true` while any submitted synchronization job has not yet completed.
+    /// Registers or refreshes one open document or background target and immediately syncs any
+    /// newly linked open target <-> open parent pairs in memory.
+    pub fn register_or_update_doc(&self, reg: TransclusionDocRegistration) {
+        let _ = self.enqueue_control(ControlCmd::RegisterOrUpdate(Box::new(reg)));
+    }
+
+    /// Unregisters a closed document or pruned background target.
+    pub fn unregister_doc(&self, doc_id: u64) {
+        let _ = self.enqueue_control(ControlCmd::Unregister(doc_id));
+    }
+
+    /// Clears `dirty_from_parent` on any open parent referencing `canon_path` after a save.
+    pub fn notify_target_saved(&self, canon_path: PathBuf) {
+        let key = canonical_transclusion_key(&canon_path);
+        let _ = self.enqueue_control(ControlCmd::NotifyTargetSaved(key));
+    }
+
+    /// Returns `true` while any queued control command or coalesced document event is in flight.
     pub fn has_pending_work(&self) -> bool {
         self.completed_seq.load(Ordering::Acquire) < self.submitted_seq.load(Ordering::Acquire)
     }
 }
 
-impl Drop for TransclusionWorker {
+impl DocIndexSubscriber for TransclusionSyncWorker {
+    fn on_document_event(&self, event: &DocumentEvent) {
+        if matches!(
+            event.origin,
+            EditOrigin::DerivedLayout | EditOrigin::ActiveSwitch | EditOrigin::DerivedTransclusion
+        ) {
+            return;
+        }
+        if self.active_parent_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let seq = self.submitted_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let (lock, cvar) = &*self.mailbox;
+        let Ok(mut guard) = lock.lock() else {
+            self.completed_seq.store(seq, Ordering::Release);
+            return;
+        };
+        if guard.closed {
+            self.completed_seq.store(seq, Ordering::Release);
+            return;
+        }
+        let merged_origin = guard
+            .doc_events
+            .get(&event.doc_id)
+            .map_or(event.origin, |prev| {
+                if prev.origin == EditOrigin::ExternalDiskReload
+                    || event.origin == EditOrigin::ExternalDiskReload
+                {
+                    EditOrigin::ExternalDiskReload
+                } else {
+                    event.origin
+                }
+            });
+        let is_new = !guard.doc_events.contains_key(&event.doc_id);
+        guard.doc_events.insert(
+            event.doc_id,
+            PendingDocEvent {
+                seq,
+                doc_id: event.doc_id,
+                snapshot: event.snapshot.clone(),
+                origin: merged_origin,
+            },
+        );
+        if is_new {
+            guard.doc_order.push_back(event.doc_id);
+        }
+        cvar.notify_one();
+    }
+}
+
+impl Drop for TransclusionSyncWorker {
     fn drop(&mut self) {
-        drop(self.tx.take());
+        let (lock, cvar) = &*self.mailbox;
+        if let Ok(mut guard) = lock.lock() {
+            guard.closed = true;
+            cvar.notify_all();
+        }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
     }
 }
 
-fn run_worker_loop(
-    rx: Receiver<(u64, TransclusionJob)>,
-    completed_seq: Arc<AtomicU64>,
+fn wait_next_work_item(mailbox: &(Mutex<Mailbox>, Condvar)) -> Option<WorkItem> {
+    let (lock, cvar) = mailbox;
+    let mut guard = lock.lock().ok()?;
+    loop {
+        if let Some(next) = guard.pop_next() {
+            return Some(next);
+        }
+        if guard.closed {
+            return None;
+        }
+        guard = cvar.wait(guard).ok()?;
+    }
+}
+
+struct RegisteredDoc {
+    doc: DocumentSnapshotHandle,
+    canon_path: Option<PathBuf>,
+    slots: Vec<ParentTransclusionSlot>,
+}
+
+struct SyncLoopState {
     writeback_tx: WritebackSender,
-) {
-    let mut disk_cache: HashMap<PathBuf, CachedDiskDoc> = HashMap::new();
-    let mut access_clock = 0u64;
-    while let Ok((seq, job)) = rx.recv() {
-        for parent in job.parents {
-            evaluate_parent_job(parent, &mut disk_cache, &mut access_clock, &writeback_tx);
-        }
-        completed_seq.store(seq, Ordering::Release);
-    }
+    active_parent_count: Arc<AtomicUsize>,
+    docs: HashMap<u64, RegisteredDoc>,
+    path_to_doc: HashMap<PathBuf, u64>,
+    reverse_deps: HashMap<PathBuf, Vec<(u64, u64)>>,
 }
 
-fn evaluate_parent_job(
-    parent: TransclusionParentJob,
-    disk_cache: &mut HashMap<PathBuf, CachedDiskDoc>,
-    access_clock: &mut u64,
-    writeback_tx: &WritebackSender,
-) {
-    if parent.snapshot.transclusions().is_empty() {
-        return;
-    }
-    let only_canon = parent
-        .only_target_path
-        .as_deref()
-        .map(canonical_transclusion_key);
-    let force_if_dirty = only_canon.is_some();
-
-    let slot_ids: Vec<u64> = if parent.slot_ids.is_empty() {
-        parent.snapshot.transclusions().keys().copied().collect()
-    } else {
-        parent.slot_ids
-    };
-
-    let mut emitted_any = false;
-
-    for tid in slot_ids {
-        let Some(slot) = parent.snapshot.transclusion_slot(tid).cloned() else {
-            continue;
-        };
-        // Never overwrite unsaved edits made through this parent unless the target itself was just saved.
-        if slot.dirty_from_parent && !force_if_dirty {
-            continue;
+impl SyncLoopState {
+    fn new(writeback_tx: WritebackSender, active_parent_count: Arc<AtomicUsize>) -> Self {
+        Self {
+            writeback_tx,
+            active_parent_count,
+            docs: HashMap::new(),
+            path_to_doc: HashMap::new(),
+            reverse_deps: HashMap::new(),
         }
-        let trimmed = slot.target.trim();
-        let expansion = if trimmed.is_empty() {
-            if force_if_dirty {
-                continue;
+    }
+
+    fn run(&mut self, mailbox: &(Mutex<Mailbox>, Condvar), completed_seq: &AtomicU64) {
+        let (lock, _) = mailbox;
+        let mut max_completed = 0u64;
+        while let Some(item) = wait_next_work_item(mailbox) {
+            let item_seq = match item {
+                WorkItem::Control(seq, cmd) => {
+                    self.handle_control(cmd);
+                    seq
+                }
+                WorkItem::DocEvent(ev) => {
+                    self.handle_doc_event(ev.doc_id, &ev.snapshot, ev.origin);
+                    ev.seq
+                }
+            };
+            max_completed = max_completed.max(item_seq);
+            let safe_completed = lock
+                .lock()
+                .ok()
+                .and_then(|g| g.min_pending_seq())
+                .map_or(max_completed, |min_pending| {
+                    max_completed.min(min_pending.saturating_sub(1))
+                });
+            completed_seq.store(safe_completed, Ordering::Release);
+        }
+    }
+
+    fn handle_control(&mut self, cmd: ControlCmd) {
+        match cmd {
+            ControlCmd::RegisterOrUpdate(reg) => self.register_or_update(*reg),
+            ControlCmd::Unregister(doc_id) => self.unregister(doc_id),
+            ControlCmd::NotifyTargetSaved(canon) => {
+                if let Some(&target_doc_id) = self.path_to_doc.get(&canon)
+                    && let Some(snap) = self.docs.get(&target_doc_id).and_then(|d| d.doc.snapshot())
+                {
+                    self.propagate_target_to_parents(
+                        &canon,
+                        &snap,
+                        TransclusionSyncPolicy::ForceClearDirty,
+                    );
+                }
             }
-            TransclusionExpansion::Status(TransclusionStatus::Unconfigured)
+        }
+    }
+
+    fn handle_doc_event(&self, doc_id: u64, snapshot: &DocumentSnapshot, origin: EditOrigin) {
+        let Some(canon) = self.docs.get(&doc_id).and_then(|d| d.canon_path.clone()) else {
+            return;
+        };
+        let policy = if origin == EditOrigin::ExternalDiskReload {
+            TransclusionSyncPolicy::ForceClearDirty
         } else {
-            match resolve_transclusion_path(trimmed, parent.base_dir.as_deref()) {
-                None => {
-                    if force_if_dirty {
-                        continue;
-                    }
-                    TransclusionExpansion::Status(TransclusionStatus::Missing {
-                        target: trimmed.to_owned(),
-                    })
-                }
-                Some(resolved_path) => {
-                    let canon = canonical_transclusion_key(&resolved_path);
-                    if let Some(ref filter) = only_canon
-                        && canon != *filter
-                        && resolved_path != *filter
-                    {
-                        continue;
-                    }
-                    match load_disk_snapshot(&canon, disk_cache, access_clock) {
-                        Some(target_snap) => resolve_transclusion_snapshot(
-                            trimmed,
-                            &target_snap,
-                            DEFAULT_MAX_TRANSCLUSION_BLOCKS,
-                        ),
-                        None => TransclusionExpansion::Status(TransclusionStatus::Missing {
-                            target: trimmed.to_owned(),
-                        }),
-                    }
+            TransclusionSyncPolicy::LiveInMemoryPreserveDirty
+        };
+        self.propagate_target_to_parents(&canon, snapshot, policy);
+    }
+
+    fn register_or_update(&mut self, reg: TransclusionDocRegistration) {
+        let doc_id = reg.doc_id;
+        self.remove_doc_indices(doc_id);
+
+        if let Some(ref canon) = reg.canon_path {
+            self.path_to_doc.insert(canon.clone(), doc_id);
+        }
+        for slot in &reg.slots {
+            if let Some(ref target_canon) = slot.canon_path {
+                self.reverse_deps
+                    .entry(target_canon.clone())
+                    .or_default()
+                    .push((doc_id, slot.slot_id));
+            }
+        }
+
+        let canon_for_downstream = reg.canon_path.clone();
+        let doc_for_downstream = reg.doc.clone();
+        self.docs.insert(
+            doc_id,
+            RegisteredDoc {
+                doc: reg.doc,
+                canon_path: reg.canon_path,
+                slots: reg.slots,
+            },
+        );
+        self.sync_active_parent_count();
+
+        // 1. Resolve this parent's own slots that point to currently open targets (or empty target).
+        self.sync_parent_open_slots(doc_id);
+
+        // 2. If any existing open parent references this newly registered doc's path, sync them live!
+        if let Some(canon) = canon_for_downstream
+            && self.reverse_deps.contains_key(&canon)
+            && let Some(snap) = doc_for_downstream.snapshot()
+        {
+            self.propagate_target_to_parents(
+                &canon,
+                &snap,
+                TransclusionSyncPolicy::LiveInMemoryPreserveDirty,
+            );
+        }
+    }
+
+    fn unregister(&mut self, doc_id: u64) {
+        self.remove_doc_indices(doc_id);
+        self.sync_active_parent_count();
+    }
+
+    fn remove_doc_indices(&mut self, doc_id: u64) {
+        let Some(old) = self.docs.remove(&doc_id) else {
+            return;
+        };
+        if let Some(ref canon) = old.canon_path
+            && self.path_to_doc.get(canon) == Some(&doc_id)
+        {
+            self.path_to_doc.remove(canon);
+        }
+        for slot in &old.slots {
+            if let Some(ref target_canon) = slot.canon_path {
+                let empty = if let Some(list) = self.reverse_deps.get_mut(target_canon) {
+                    list.retain(|&(pid, _)| pid != doc_id);
+                    list.is_empty()
+                } else {
+                    false
+                };
+                if empty {
+                    self.reverse_deps.remove(target_canon);
                 }
             }
-        };
-
-        let Some(mut wb) = build_transclusion_writeback(
-            parent.doc_id,
-            &parent.snapshot,
-            (tid, slot.target.clone()),
-            expansion,
-            force_if_dirty,
-        ) else {
-            continue;
-        };
-
-        if emitted_any {
-            wb.candidate_tree = None;
-            wb.candidate_delta = None;
         }
-        emitted_any = true;
-        let _ = writeback_tx.send(wb);
     }
-}
 
-fn load_disk_snapshot(
-    canon: &Path,
-    disk_cache: &mut HashMap<PathBuf, CachedDiskDoc>,
-    access_clock: &mut u64,
-) -> Option<DocumentSnapshot> {
-    let Ok(meta) = std::fs::metadata(canon) else {
-        disk_cache.remove(canon);
-        return None;
-    };
-    if !meta.is_file() || meta.len() > MAX_TRANSCLUSION_FILE_BYTES {
-        disk_cache.remove(canon);
-        return None;
+    fn sync_active_parent_count(&self) {
+        let count = self.docs.values().filter(|d| !d.slots.is_empty()).count();
+        self.active_parent_count.store(count, Ordering::Release);
     }
-    let mtime = meta.modified().ok();
-    let len = meta.len();
-    *access_clock = access_clock.wrapping_add(1);
-    let stamp = *access_clock;
-    if len > SMALL_DISK_COMPARE_LIMIT_BYTES
-        && let Some(cached) = disk_cache.get_mut(canon)
-        && cached.mtime == mtime
-        && cached.len == len
-    {
-        cached.last_used = stamp;
-        return Some(cached.snapshot.clone());
-    }
-    let Ok(md) = std::fs::read_to_string(canon) else {
-        disk_cache.remove(canon);
-        return None;
-    };
-    if let Some(cached) = disk_cache.get_mut(canon)
-        && cached.raw.as_deref() == Some(md.as_str())
-    {
-        cached.last_used = stamp;
-        return Some(cached.snapshot.clone());
-    }
-    let snap = DocumentBuffer::from_markdown(&md).snapshot();
-    let stored_raw = (len <= SMALL_DISK_COMPARE_LIMIT_BYTES).then_some(md);
-    if !disk_cache.contains_key(canon) && disk_cache.len() >= MAX_DISK_CACHE_ENTRIES {
-        evict_oldest_disk_cache_entry(disk_cache);
-    }
-    disk_cache.insert(
-        canon.to_path_buf(),
-        CachedDiskDoc {
-            mtime,
-            len,
-            raw: stored_raw,
-            snapshot: snap.clone(),
-            last_used: stamp,
-        },
-    );
-    Some(snap)
-}
 
-fn evict_oldest_disk_cache_entry(disk_cache: &mut HashMap<PathBuf, CachedDiskDoc>) {
-    let oldest = disk_cache
-        .iter()
-        .min_by_key(|(_, entry)| entry.last_used)
-        .map(|(k, _)| k.clone());
-    if let Some(key) = oldest {
-        disk_cache.remove(&key);
+    fn sync_parent_open_slots(&self, parent_doc_id: u64) {
+        let Some(parent_entry) = self.docs.get(&parent_doc_id) else {
+            return;
+        };
+        if parent_entry.slots.is_empty() {
+            return;
+        }
+        let Some(parent_snap) = parent_entry.doc.snapshot() else {
+            return;
+        };
+        let mut emitted_any = false;
+        for slot in &parent_entry.slots {
+            let expansion = if slot.target.trim().is_empty() {
+                TransclusionExpansion::Status(TransclusionStatus::Unconfigured)
+            } else if let Some(ref target_canon) = slot.canon_path
+                && let Some(&target_doc_id) = self.path_to_doc.get(target_canon)
+                && let Some(target_snap) = self.docs.get(&target_doc_id).and_then(|d| d.doc.snapshot())
+            {
+                resolve_transclusion_snapshot(
+                    slot.target.trim(),
+                    &target_snap,
+                    DEFAULT_MAX_TRANSCLUSION_BLOCKS,
+                )
+            } else {
+                continue;
+            };
+
+            let Some(mut wb) = build_transclusion_writeback_with_policy(
+                parent_doc_id,
+                &parent_snap,
+                (slot.slot_id, slot.target.clone()),
+                expansion,
+                TransclusionSyncPolicy::LiveInMemoryPreserveDirty,
+            ) else {
+                continue;
+            };
+            if emitted_any {
+                wb.candidate_tree = None;
+                wb.candidate_delta = None;
+            }
+            emitted_any = true;
+            let _ = self.writeback_tx.send(wb);
+        }
+    }
+
+    fn propagate_target_to_parents(
+        &self,
+        target_canon: &PathBuf,
+        target_snap: &DocumentSnapshot,
+        policy: TransclusionSyncPolicy,
+    ) {
+        let Some(dependents) = self.reverse_deps.get(target_canon) else {
+            return;
+        };
+        let mut by_parent: HashMap<u64, Vec<u64>> = HashMap::new();
+        for &(parent_doc_id, slot_id) in dependents {
+            by_parent.entry(parent_doc_id).or_default().push(slot_id);
+        }
+        for (parent_doc_id, slot_ids) in by_parent {
+            let Some(parent_snap) = self.docs.get(&parent_doc_id).and_then(|d| d.doc.snapshot())
+            else {
+                continue;
+            };
+            let mut emitted_any = false;
+            for slot_id in slot_ids {
+                let Some(slot) = parent_snap.transclusion_slot(slot_id) else {
+                    continue;
+                };
+                let expansion = resolve_transclusion_snapshot(
+                    slot.target.trim(),
+                    target_snap,
+                    DEFAULT_MAX_TRANSCLUSION_BLOCKS,
+                );
+                let Some(mut wb) = build_transclusion_writeback_with_policy(
+                    parent_doc_id,
+                    &parent_snap,
+                    (slot_id, slot.target.clone()),
+                    expansion,
+                    policy,
+                ) else {
+                    continue;
+                };
+                if emitted_any {
+                    wb.candidate_tree = None;
+                    wb.candidate_delta = None;
+                }
+                emitted_any = true;
+                let _ = self.writeback_tx.send(wb);
+            }
+        }
     }
 }

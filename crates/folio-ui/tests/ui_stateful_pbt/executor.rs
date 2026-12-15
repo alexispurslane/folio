@@ -103,6 +103,7 @@ pub fn action_requires_settle(action: &UiAction, async_interleave: bool) -> bool
             | UiAction::AdvanceClockMs(_)
             | UiAction::SetAutosaveIoFailure(_)
             | UiAction::ExternalDiskModify { .. }
+            | UiAction::ResolveExternalDiskConflict { .. }
             | UiAction::InsertTransclusion { .. }
             | UiAction::ReplaceTransclusion { .. }
             | UiAction::MutateExternalTransclusionFile { .. }
@@ -1560,9 +1561,10 @@ fn execute_transclusion_action(
                     ]),
                 )
             };
+            let disk_sha = folio_core::sha256_hex(md.as_bytes());
             std::fs::write(&paths.transclusion_plain, md).expect("mutate transclusion_plain");
-            model.update_disk_file(paths.transclusion_plain.clone(), blocks);
-            let _ = app.update(Message::RefreshTransclusions);
+            model.update_disk_file(paths.transclusion_plain.clone(), blocks, disk_sha);
+            app.notify_external_disk_path_changed(&paths.transclusion_plain);
         }
         _ => {}
     }
@@ -2365,20 +2367,8 @@ fn execute_chrome_and_relaunch_action(
             app.set_autosave_io_failure_for_tests(*fail);
             model.set_autosave_io_failing(*fail);
         }
-        UiAction::ExternalDiskModify { slot, marker } => {
-            let path = paths.fixtures[slot % paths.fixtures.len()].clone();
-            let heading = format!("External Update {marker}");
-            let body = format!("Modified externally at revision {marker}.");
-            let md = format!("# {heading}\n\n{body}");
-            folio_core::atomic_write_bytes(&path, md.as_bytes(), None)
-                .or_else(|_| std::fs::write(&path, &md))
-                .expect("external disk modify write");
-            let blocks = vec![
-                ModelBlock::with_uid(1, BlockType::Heading1, heading),
-                ModelBlock::with_uid(2, BlockType::Text, body),
-            ];
-            model.external_disk_modify(path, blocks);
-            let _ = app.update(Message::RefreshTransclusions);
+        UiAction::ExternalDiskModify { .. } | UiAction::ResolveExternalDiskConflict { .. } => {
+            execute_external_disk_action(app, model, paths, action);
         }
         UiAction::CloseTabWithChoice {
             pane_slot,
@@ -2402,6 +2392,45 @@ fn execute_chrome_and_relaunch_action(
         UiAction::PressEscape => execute_press_escape(app),
         UiAction::Relaunch { cli_slot } => {
             execute_crash_and_relaunch(app, model, harness, *cli_slot);
+        }
+        _ => {}
+    }
+}
+
+fn execute_external_disk_action(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    paths: &FixturePaths,
+    action: &UiAction,
+) {
+    match action {
+        UiAction::ExternalDiskModify { slot, marker } => {
+            let path = paths.fixtures[slot % paths.fixtures.len()].clone();
+            let heading = format!("External Update {marker}");
+            let body = format!("Modified externally at revision {marker}.");
+            let md = format!("# {heading}\n\n{body}");
+            let disk_sha = folio_core::sha256_hex(md.as_bytes());
+            folio_core::atomic_write_bytes(&path, md.as_bytes(), None)
+                .or_else(|_| std::fs::write(&path, &md))
+                .expect("external disk modify write");
+            let blocks = vec![
+                ModelBlock::with_uid(1, BlockType::Heading1, heading),
+                ModelBlock::with_uid(2, BlockType::Text, body),
+            ];
+            model.external_disk_modify(path.clone(), blocks, disk_sha);
+            app.notify_external_disk_path_changed(&path);
+        }
+        UiAction::ResolveExternalDiskConflict { slot, reload } => {
+            let conflicts = model.expected_disk_conflict_keys();
+            if conflicts.is_empty() {
+                return;
+            }
+            let canon_path = conflicts[slot % conflicts.len()].clone();
+            let _ = app.update(Message::ResolveExternalDiskConflict {
+                canon_path: canon_path.clone(),
+                reload: *reload,
+            });
+            model.resolve_disk_conflict(&canon_path, *reload);
         }
         _ => {}
     }
@@ -3287,10 +3316,10 @@ fn execute_integrations_action(
                 IntegrationsAction::SetSubstackPublishingEnabled(*enabled),
             ));
             model.set_substack_publishing_enabled(*enabled);
-            if !*enabled {
+            if !*enabled && !model.is_publish_available() {
                 assert!(
                     !app.is_publish_dialog_open(),
-                    "disabling Substack publishing must close an open Publish dialog"
+                    "disabling Substack publishing when no other publisher is available must close an open Publish dialog"
                 );
             }
         }

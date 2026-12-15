@@ -49,6 +49,18 @@ pub enum TransclusionSlotState {
     Status(TransclusionStatus),
 }
 
+/// Governs how a `TreePatch::SyncTransclusion` interacts with `TransclusionSlot::dirty_from_parent`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransclusionSyncPolicy {
+    /// Disk-side refresh: skip any slot holding unsaved parent-side edits.
+    SkipParentDirty,
+    /// Live in-memory target edit: update materialized blocks even when `dirty_from_parent` is
+    /// `true`, preserving the slot's existing `dirty_from_parent` flag.
+    LiveInMemoryPreserveDirty,
+    /// Authoritative target save or external disk reload: overwrite and clear `dirty_from_parent`.
+    ForceClearDirty,
+}
+
 /// Metadata for one transclusion slot owned by a parent `DocumentBuffer`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransclusionSlot {
@@ -146,12 +158,28 @@ pub fn build_transclusion_writeback(
     expansion: TransclusionExpansion,
     force_if_dirty: bool,
 ) -> Option<TreeWriteback> {
+    let policy = if force_if_dirty {
+        TransclusionSyncPolicy::ForceClearDirty
+    } else {
+        TransclusionSyncPolicy::SkipParentDirty
+    };
+    build_transclusion_writeback_with_policy(doc_id, snap, slot_target, expansion, policy)
+}
+
+/// Builds a persistent off-thread `TreeWriteback` using an explicit [`TransclusionSyncPolicy`].
+pub fn build_transclusion_writeback_with_policy(
+    doc_id: u64,
+    snap: &DocumentSnapshot,
+    slot_target: (u64, String),
+    expansion: TransclusionExpansion,
+    policy: TransclusionSyncPolicy,
+) -> Option<TreeWriteback> {
     let (tid, target) = slot_target;
     let slot = snap.transclusion_slot(tid)?;
     if slot.target != target {
         return None;
     }
-    if slot.dirty_from_parent && !force_if_dirty {
+    if slot.dirty_from_parent && policy == TransclusionSyncPolicy::SkipParentDirty {
         return None;
     }
     let span = snap.transclusion_span(tid)?;
@@ -198,7 +226,9 @@ pub fn build_transclusion_writeback(
 
     let existing: Vec<Block> = snap.iter_blocks(span.clone()).cloned().collect();
     let state_changed = slot.state != new_state;
-    let unchanged = !slot.dirty_from_parent
+    let dirty_needs_clear =
+        slot.dirty_from_parent && policy == TransclusionSyncPolicy::ForceClearDirty;
+    let unchanged = !dirty_needs_clear
         && !state_changed
         && existing.len() == desired_blocks.len()
         && existing
@@ -239,7 +269,7 @@ pub fn build_transclusion_writeback(
             target,
             state: new_state,
             blocks: desired_blocks,
-            force_if_dirty,
+            policy,
         },
     })
 }
@@ -557,20 +587,28 @@ impl DocumentBuffer {
         candidate: BlockSumTree,
         delta: Option<ComposedBlockDelta>,
         candidate_next_id: u64,
-        patch_meta: (u64, &str, &TransclusionSlotState, bool),
+        patch_meta: (u64, &str, &TransclusionSlotState, TransclusionSyncPolicy),
     ) -> bool {
-        let (tid, target, state, force_if_dirty) = patch_meta;
+        let (tid, target, state, policy) = patch_meta;
         let Some(slot) = self.transclusions.get(&tid) else {
             return false;
         };
-        if slot.target != target || (slot.dirty_from_parent && !force_if_dirty) {
+        if slot.target != target
+            || (slot.dirty_from_parent && policy == TransclusionSyncPolicy::SkipParentDirty)
+        {
             return false;
         }
+        let next_dirty = match policy {
+            TransclusionSyncPolicy::LiveInMemoryPreserveDirty => slot.dirty_from_parent,
+            TransclusionSyncPolicy::SkipParentDirty | TransclusionSyncPolicy::ForceClearDirty => {
+                false
+            }
+        };
         self.tree = candidate;
         self.next_id = self.next_id.max(candidate_next_id);
         if let Some(slot) = Arc::make_mut(&mut self.transclusions).get_mut(&tid) {
             slot.state = state.clone();
-            slot.dirty_from_parent = false;
+            slot.dirty_from_parent = next_dirty;
         }
         if let Some(d) = delta {
             if d.old_len != d.new_len {
@@ -586,22 +624,32 @@ impl DocumentBuffer {
         slot_ref: (u64, &str),
         state: TransclusionSlotState,
         blocks: Vec<Block>,
-        force_if_dirty: bool,
+        policy: TransclusionSyncPolicy,
     ) -> bool {
         let (tid, target) = slot_ref;
         let Some(slot) = self.transclusions.get(&tid) else {
             return false;
         };
-        if slot.target != target || (slot.dirty_from_parent && !force_if_dirty) {
+        if slot.target != target
+            || (slot.dirty_from_parent && policy == TransclusionSyncPolicy::SkipParentDirty)
+        {
             return false;
         }
         let state_changed = slot.state != state;
         let dirty_before = slot.dirty_from_parent;
+        let dirty_needs_clear =
+            dirty_before && policy == TransclusionSyncPolicy::ForceClearDirty;
+        let next_dirty = match policy {
+            TransclusionSyncPolicy::LiveInMemoryPreserveDirty => dirty_before,
+            TransclusionSyncPolicy::SkipParentDirty | TransclusionSyncPolicy::ForceClearDirty => {
+                false
+            }
+        };
         let Some((span, existing, blocks)) = self.prepare_transclusion_span_sync(tid, blocks)
         else {
             return false;
         };
-        let unchanged = !dirty_before
+        let unchanged = !dirty_needs_clear
             && !state_changed
             && existing.len() == blocks.len()
             && existing
@@ -615,7 +663,7 @@ impl DocumentBuffer {
             (tid, span),
             &existing,
             &blocks,
-            (state, false, state_changed),
+            (state, next_dirty, state_changed),
         );
         true
     }

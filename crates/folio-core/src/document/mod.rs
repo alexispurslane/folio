@@ -64,7 +64,8 @@ pub(crate) use smart_typography::in_open_code_or_math_span;
 pub use smart_typography::{SmartReplacement, compute_smart_typography, in_citation_or_link_url};
 pub use transclusion::{
     DEFAULT_MAX_TRANSCLUSION_BLOCKS, TransclusionExpansion, TransclusionSlot,
-    TransclusionSlotState, TransclusionStatus, build_transclusion_writeback,
+    TransclusionSlotState, TransclusionStatus, TransclusionSyncPolicy,
+    build_transclusion_writeback, build_transclusion_writeback_with_policy,
     canonical_transclusion_key, expand_single_level_transclusion,
     expand_single_level_transclusion_with_limit, format_transclusion_markdown,
     normalize_lexical_path, parse_transclusion_markdown, relative_or_absolute_transclusion_target,
@@ -531,6 +532,14 @@ impl DocumentSnapshot {
         self.next_id
     }
 
+    pub(crate) fn annotations_arc(&self) -> Arc<BTreeMap<u64, BlockAnnotations>> {
+        Arc::clone(&self.annotations)
+    }
+
+    pub(crate) fn transclusions_arc(&self) -> Arc<BTreeMap<u64, TransclusionSlot>> {
+        Arc::clone(&self.transclusions)
+    }
+
     /// Returns the exact contiguous `BlockDelta` slice from `from_version` to `self.version`,
     /// or `None` if `from_version` fell outside the retained tail or is ahead of `self.version`.
     pub fn deltas_since(&self, from_version: u64) -> Option<&[BlockDelta]> {
@@ -906,6 +915,39 @@ impl DocumentBuffer {
     ///   onto the live tree using `composed_delta_since` and block-generation checks.
     pub fn apply_tree_writeback(&mut self, wb: TreeWriteback) -> WritebackOutcome {
         let origin = wb.origin();
+        if let TreePatch::ReloadFromDisk {
+            reloaded,
+            force_overwrite,
+            ..
+        } = wb.patch
+        {
+            if !force_overwrite
+                && (wb.base_buffer_id != self.buffer_id || self.version != wb.base_version)
+            {
+                return WritebackOutcome {
+                    changed: false,
+                    swapped_root: false,
+                    origin: EditOrigin::ExternalDiskReload,
+                };
+            }
+            self.buffer_id = alloc_buffer_id();
+            self.tree = reloaded.tree().clone();
+            self.annotations = reloaded.annotations_arc();
+            self.transclusions = reloaded.transclusions_arc();
+            self.next_id = reloaded.next_id();
+            self.version = self.version.saturating_add(1);
+            self.undo_log.clear();
+            self.undo_cursor = None;
+            self.redo_indices.clear();
+            self.recent_deltas = Arc::new(Vec::new());
+            self.pending_content_changes.clear();
+            self.last_bibliography_base_version = 0;
+            return WritebackOutcome {
+                changed: true,
+                swapped_root: true,
+                origin: EditOrigin::ExternalDiskReload,
+            };
+        }
         if wb.base_buffer_id != self.buffer_id {
             return WritebackOutcome {
                 changed: false,
@@ -930,7 +972,7 @@ impl DocumentBuffer {
                 transclusion_id,
                 ref target,
                 ref state,
-                force_if_dirty,
+                policy,
                 ..
             } = wb.patch
             {
@@ -938,7 +980,7 @@ impl DocumentBuffer {
                     candidate,
                     wb.candidate_delta,
                     wb.candidate_next_id,
-                    (transclusion_id, target, state, force_if_dirty),
+                    (transclusion_id, target, state, policy),
                 );
                 return WritebackOutcome {
                     changed,
@@ -998,13 +1040,13 @@ impl DocumentBuffer {
                 target,
                 state,
                 blocks,
-                force_if_dirty,
+                policy,
             } => {
                 let changed = self.rebase_transclusion_sync(
                     (transclusion_id, &target),
                     state,
                     blocks,
-                    force_if_dirty,
+                    policy,
                 );
                 WritebackOutcome {
                     changed,
@@ -1012,6 +1054,11 @@ impl DocumentBuffer {
                     origin: EditOrigin::DerivedTransclusion,
                 }
             }
+            TreePatch::ReloadFromDisk { .. } => WritebackOutcome {
+                changed: false,
+                swapped_root: false,
+                origin: EditOrigin::ExternalDiskReload,
+            },
         }
     }
 

@@ -508,6 +508,7 @@ pub fn setup_fixtures(
             DiskFileContent {
                 blocks: ModelBlock::from_pairs(fx.initial_blocks),
                 content_rev: 1,
+                disk_sha256: folio_core::sha256_hex(fx.markdown.as_bytes()),
             },
         );
         fixture_paths.push(p);
@@ -515,6 +516,7 @@ pub fn setup_fixtures(
     let large_fixture = if include_large {
         let (md, blocks) = build_large_fixture_content();
         let p = dir.join("large_1600.md");
+        let large_sha = folio_core::sha256_hex(md.as_bytes());
         fs::write(&p, md).expect("write large fixture");
         let f = fs::OpenOptions::new().write(true).open(&p).expect("open large fixture");
         let _ = f.set_modified(stamp);
@@ -523,6 +525,7 @@ pub fn setup_fixtures(
             DiskFileContent {
                 blocks,
                 content_rev: 1,
+                disk_sha256: large_sha,
             },
         );
         Some(p)
@@ -532,11 +535,8 @@ pub fn setup_fixtures(
     let pdf_fixture = dir.join("spec.pdf");
     fs::write(&pdf_fixture, b"%PDF-1.7\n\x00binary-fixture").expect("write binary pdf fixture");
     let transclusion_plain = dir.join("transclude_plain.md");
-    fs::write(
-        &transclusion_plain,
-        "# Transcluded Note\n\nIncluded body prose.",
-    )
-    .expect("write transclusion_plain");
+    let plain_md = "# Transcluded Note\n\nIncluded body prose.";
+    fs::write(&transclusion_plain, plain_md).expect("write transclusion_plain");
     disk.insert(
         transclusion_plain.clone(),
         DiskFileContent {
@@ -545,14 +545,12 @@ pub fn setup_fixtures(
                 (BlockType::Text, "Included body prose."),
             ]),
             content_rev: 1,
+            disk_sha256: folio_core::sha256_hex(plain_md.as_bytes()),
         },
     );
     let transclusion_nested = dir.join("transclude_nested.md");
-    fs::write(
-        &transclusion_nested,
-        "Outer nested note\n\n![[transclude_plain.md]]",
-    )
-    .expect("write transclusion_nested");
+    let nested_md = "Outer nested note\n\n![[transclude_plain.md]]";
+    fs::write(&transclusion_nested, nested_md).expect("write transclusion_nested");
     disk.insert(
         transclusion_nested.clone(),
         DiskFileContent {
@@ -561,6 +559,7 @@ pub fn setup_fixtures(
                 (BlockType::Transclusion, "![[transclude_plain.md]]"),
             ]),
             content_rev: 1,
+            disk_sha256: folio_core::sha256_hex(nested_md.as_bytes()),
         },
     );
     let transclusion_missing = dir.join("missing_transclude.md");
