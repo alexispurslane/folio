@@ -140,29 +140,37 @@
     if (!pub || typeof pub !== "object") {
       return null;
     }
+    let substackOrigin = null;
+    if (typeof pub.subdomain === "string" && pub.subdomain.trim()) {
+      const slug = pub.subdomain.trim().toLowerCase();
+      if (slug !== "www" && DNS_LABEL_RE.test(slug)) {
+        substackOrigin = `https://${slug}.substack.com`;
+      }
+    }
     let origin = null;
     if (typeof pub.custom_domain === "string" && pub.custom_domain.trim()) {
       const raw = pub.custom_domain.trim();
       const candidate = raw.includes("://") ? raw : `https://${raw}`;
       try {
         const parsed = new URL(candidate);
-        if (parsed.protocol === "https:" && parsed.hostname) {
-          origin = `https://${parsed.hostname.toLowerCase()}`;
+        const host = parsed.hostname.replace(/\.+$/, "").toLowerCase();
+        if (parsed.protocol === "https:" && !parsed.port && isValidPublicDomain(host)) {
+          origin = `https://${host}`;
         }
       } catch {
         origin = null;
       }
     }
-    if (!origin && typeof pub.subdomain === "string" && pub.subdomain.trim()) {
-      const slug = pub.subdomain.trim().toLowerCase();
-      if (/^[a-z0-9-]+$/.test(slug)) {
-        origin = `https://${slug}.substack.com`;
-      }
+    if (!origin) {
+      origin = substackOrigin;
     }
     if (!origin) {
       return null;
     }
     const name = typeof pub.name === "string" && pub.name.trim() ? pub.name.trim() : origin;
+    if (substackOrigin && substackOrigin !== origin) {
+      return { name, url: origin, substack_url: substackOrigin };
+    }
     return { name, url: origin };
   }
 
@@ -240,7 +248,7 @@
     }
   }
 
-  function isOriginAllowedForPublication(currentOrigin, publicationUrl) {
+  function isOriginAllowedForPublication(currentOrigin, publicationUrl, pairedSubstackUrl = null) {
     try {
       const cur = new URL(currentOrigin);
       const pub = new URL(publicationUrl);
@@ -255,7 +263,15 @@
       if (curHost === pubHost) {
         return true;
       }
-      return !isSubstackSubdomainHost(pubHost) && isSubstackSubdomainHost(curHost);
+      if (typeof pairedSubstackUrl === "string" && pairedSubstackUrl.trim()) {
+        const paired = new URL(pairedSubstackUrl.trim());
+        if (paired.protocol !== "https:" || paired.port) {
+          return false;
+        }
+        const pairedHost = paired.hostname.replace(/\.+$/, "").toLowerCase();
+        return isSubstackSubdomainHost(pairedHost) && curHost === pairedHost;
+      }
+      return false;
     } catch {
       return false;
     }

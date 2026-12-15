@@ -229,7 +229,10 @@ impl FolioApp {
         }
         self.citations_ui.cloud_sync.in_flight = true;
         self.status_toast = "Connecting Mozilla Accounts…".into();
-        let client = self.citations_ui.http_client.clone();
+        let client = folio_integrations::build_no_redirect_http_client(
+            std::time::Duration::from_secs(15),
+            pending.endpoints.endpoint_policy,
+        );
         Task::perform(
             async move {
                 exchange_code_for_credentials(&client, &pending, &input)
@@ -310,7 +313,10 @@ impl FolioApp {
         if let Some(ref path) = self.citations_ui.cloud_sync.creds_path {
             let _ = FirefoxSyncCredentials::delete(path);
         }
-        let client = self.citations_ui.http_client.clone();
+        let client = folio_integrations::build_no_redirect_http_client(
+            std::time::Duration::from_secs(15),
+            creds.endpoints.endpoint_policy,
+        );
         self.status_toast = "Disconnected Firefox Sync (local history archive kept)".into();
         Task::future(async move {
             let _ = revoke_refresh_token(&client, &creds).await;

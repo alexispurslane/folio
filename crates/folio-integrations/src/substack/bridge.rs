@@ -2,6 +2,7 @@
 //! publication discovery requests to the Folio browser companion WebExtension via URL `#fragment`.
 
 use crate::IntegrationError;
+use crate::oauth::zeroize_string;
 use crate::substack::types::{
     DiscoveredSubstackPublication, SubstackBridgeResult, SubstackDraftPayload,
     is_substack_subdomain_host, normalize_substack_publication_url,
@@ -26,8 +27,10 @@ const READ_POLL_SLICE: Duration = Duration::from_millis(100);
 
 enum BridgeMode {
     Draft {
-        payload: SubstackDraftPayload,
+        payload: Box<SubstackDraftPayload>,
         expected_host: String,
+        paired_substack_host: Option<String>,
+        job_fetched: bool,
     },
     Discover,
 }
@@ -49,6 +52,22 @@ pub struct SubstackBridgeServer {
     cancel: Arc<AtomicBool>,
 }
 
+impl Drop for SubstackBridgeServer {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.token);
+        zeroize_string(&mut self.handoff_url);
+    }
+}
+
+fn parse_paired_substack_host(raw: Option<&str>) -> Option<String> {
+    let normalized = normalize_substack_publication_url(raw?).ok()?;
+    let host = Url::parse(&normalized)
+        .ok()?
+        .host_str()?
+        .to_ascii_lowercase();
+    is_substack_subdomain_host(&host).then_some(host)
+}
+
 impl SubstackBridgeServer {
     /// Starts a one-shot bridge serving `payload` and its image binaries for one Substack draft.
     pub fn start_draft_job(payload: SubstackDraftPayload) -> Result<Self, IntegrationError> {
@@ -57,6 +76,7 @@ impl SubstackBridgeServer {
             .ok()
             .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
             .ok_or_else(|| IntegrationError::Protocol("Invalid Substack publication host".into()))?;
+        let paired_substack_host = parse_paired_substack_host(payload.substack_url.as_deref());
         let (listener, port, token) = bind_ephemeral_bridge()?;
         let handoff_url = format!("{normalized}/publish/posts#folio_job={port}:{token}");
         Ok(Self {
@@ -65,8 +85,10 @@ impl SubstackBridgeServer {
             token,
             handoff_url,
             mode: BridgeMode::Draft {
-                payload,
+                payload: Box::new(payload),
                 expected_host,
+                paired_substack_host,
+                job_fetched: false,
             },
             cancel: Arc::new(AtomicBool::new(false)),
         })
@@ -113,7 +135,7 @@ impl SubstackBridgeServer {
     /// Waits up to `timeout` for the companion extension to upload images, save the draft, and
     /// post back a verified [`SubstackBridgeResult`].
     pub fn wait_for_draft_result(
-        self,
+        mut self,
         timeout: Duration,
     ) -> Result<SubstackBridgeResult, IntegrationError> {
         let deadline = Instant::now() + timeout;
@@ -146,7 +168,7 @@ impl SubstackBridgeServer {
 
     /// Waits up to `timeout` for the companion extension to return discovered publications.
     pub fn wait_for_discover_result(
-        self,
+        mut self,
         timeout: Duration,
     ) -> Result<Vec<DiscoveredSubstackPublication>, IntegrationError> {
         let deadline = Instant::now() + timeout;
@@ -178,7 +200,7 @@ impl SubstackBridgeServer {
     }
 
     fn handle_connection(
-        &self,
+        &mut self,
         stream: &mut TcpStream,
         server_deadline: Instant,
     ) -> RequestOutcome {
@@ -210,9 +232,22 @@ impl SubstackBridgeServer {
         self.dispatch_request(stream, &req)
     }
 
-    fn dispatch_request(&self, stream: &mut TcpStream, req: &ParsedRequest) -> RequestOutcome {
-        match (&self.mode, req.method.as_str(), req.path.as_str()) {
-            (BridgeMode::Draft { payload, .. }, "GET", "/v1/job") => {
+    fn dispatch_request(&mut self, stream: &mut TcpStream, req: &ParsedRequest) -> RequestOutcome {
+        match (&mut self.mode, req.method.as_str(), req.path.as_str()) {
+            (
+                BridgeMode::Draft {
+                    payload,
+                    job_fetched,
+                    ..
+                },
+                "GET",
+                "/v1/job",
+            ) => {
+                if *job_fetched {
+                    write_json_response(stream, 410, &json!({ "error": "job already claimed" }));
+                    return RequestOutcome::Continue;
+                }
+                *job_fetched = true;
                 let images: Vec<Value> = payload
                     .images
                     .iter()
@@ -231,6 +266,7 @@ impl SubstackBridgeServer {
                     200,
                     &json!({
                         "publication_url": payload.publication_url,
+                        "substack_url": payload.substack_url,
                         "existing_draft_id": payload.existing_draft_id,
                         "title": payload.title,
                         "subtitle": payload.subtitle,
@@ -251,9 +287,20 @@ impl SubstackBridgeServer {
                 }
                 RequestOutcome::Continue
             }
-            (BridgeMode::Draft { expected_host, .. }, "POST", "/v1/result") => {
-                handle_draft_result_post(stream, &req.body, expected_host)
-            }
+            (
+                BridgeMode::Draft {
+                    expected_host,
+                    paired_substack_host,
+                    ..
+                },
+                "POST",
+                "/v1/result",
+            ) => handle_draft_result_post(
+                stream,
+                &req.body,
+                expected_host,
+                paired_substack_host.as_deref(),
+            ),
             (BridgeMode::Discover, "POST", "/v1/discover") => {
                 handle_discover_post(stream, &req.body)
             }
@@ -436,13 +483,21 @@ fn read_http_request(
 }
 
 fn is_allowed_origin(origin: Option<&str>) -> bool {
-    match origin {
-        None => true,
-        Some(raw) => {
-            let lower = raw.trim().to_ascii_lowercase();
-            lower.starts_with("moz-extension://") || lower.starts_with("chrome-extension://")
-        }
-    }
+    let Some(raw) = origin else {
+        return false;
+    };
+    let lower = raw.trim().to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("moz-extension://")
+        .or_else(|| lower.strip_prefix("chrome-extension://"));
+    let Some(ext_id) = rest else {
+        return false;
+    };
+    !ext_id.is_empty()
+        && ext_id.len() <= 128
+        && ext_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 fn token_matches(expected: &str, provided: Option<&str>) -> bool {
@@ -452,7 +507,20 @@ fn token_matches(expected: &str, provided: Option<&str>) -> bool {
     expected.len() == given.len() && bool::from(expected.as_bytes().ct_eq(given.as_bytes()))
 }
 
-fn is_verified_substack_result_url(raw_url: &str, expected_host: &str) -> bool {
+fn is_valid_substack_draft_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 128
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn is_verified_substack_result_url(
+    raw_url: &str,
+    expected_host: &str,
+    paired_substack_host: Option<&str>,
+    require_draft_path: bool,
+) -> bool {
     let Ok(parsed) = Url::parse(raw_url.trim()) else {
         return false;
     };
@@ -467,10 +535,20 @@ fn is_verified_substack_result_url(raw_url: &str, expected_host: &str) -> bool {
         return false;
     };
     let host = domain.trim_end_matches('.').to_ascii_lowercase();
-    if host == expected_host {
-        return true;
+    let host_ok = host == expected_host
+        || paired_substack_host.is_some_and(|paired| host == paired);
+    if !host_ok {
+        return false;
     }
-    !is_substack_subdomain_host(expected_host) && is_substack_subdomain_host(&host)
+    if require_draft_path {
+        let Some(rest) = parsed.path().strip_prefix("/publish/post/") else {
+            return false;
+        };
+        if rest.is_empty() || rest.contains("..") {
+            return false;
+        }
+    }
+    true
 }
 
 fn parse_bridge_ok_json(
@@ -500,6 +578,7 @@ fn handle_draft_result_post(
     stream: &mut TcpStream,
     body: &[u8],
     expected_host: &str,
+    paired_substack_host: Option<&str>,
 ) -> RequestOutcome {
     let val = match parse_bridge_ok_json(
         stream,
@@ -515,19 +594,19 @@ fn handle_draft_result_post(
         .get("draft_id")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| is_valid_substack_draft_id(s))
         .map(str::to_owned);
     let draft_url = val
         .get("draft_url")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| is_verified_substack_result_url(s, expected_host))
+        .filter(|s| is_verified_substack_result_url(s, expected_host, paired_substack_host, true))
         .map(str::to_owned);
     let post_url = val
         .get("post_url")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| is_verified_substack_result_url(s, expected_host))
+        .filter(|s| is_verified_substack_result_url(s, expected_host, paired_substack_host, false))
         .map(str::to_owned);
 
     let (Some(draft_id), Some(draft_url)) = (draft_id, draft_url) else {
@@ -570,6 +649,17 @@ fn handle_discover_post(stream: &mut TcpStream, body: &[u8]) -> RequestOutcome {
         if !seen.insert(url.clone()) {
             continue;
         }
+        let substack_url = item
+            .get("substack_url")
+            .and_then(Value::as_str)
+            .and_then(|raw| normalize_substack_publication_url(raw).ok())
+            .filter(|sub_url| {
+                !sub_url.eq_ignore_ascii_case(&url)
+                    && Url::parse(sub_url)
+                        .ok()
+                        .and_then(|u| u.host_str().map(is_substack_subdomain_host))
+                        .unwrap_or(false)
+            });
         let name = item
             .get("name")
             .and_then(Value::as_str)
@@ -577,7 +667,11 @@ fn handle_discover_post(stream: &mut TcpStream, body: &[u8]) -> RequestOutcome {
             .filter(|s| !s.is_empty())
             .unwrap_or(&url)
             .to_owned();
-        out.push(DiscoveredSubstackPublication { name, url });
+        out.push(DiscoveredSubstackPublication {
+            name,
+            url,
+            substack_url,
+        });
     }
     write_json_response(stream, 200, &json!({ "received": true }));
     RequestOutcome::DiscoverDone(Ok(out))
@@ -589,6 +683,7 @@ fn status_reason(status: u16) -> &'static str {
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
+        410 => "Gone",
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
         501 => "Not Implemented",

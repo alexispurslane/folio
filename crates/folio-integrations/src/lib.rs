@@ -10,12 +10,14 @@
 pub mod atproto;
 pub mod error;
 pub mod firefox_sync;
+pub mod http_guard;
 pub mod oauth;
 pub mod publish;
 pub mod substack;
 pub mod updater;
 
 pub use error::IntegrationError;
+pub use http_guard::{EndpointPolicy, build_no_redirect_http_client};
 
 macro_rules! impl_secret_json_file {
     ($ty:ty, $filename:literal) => {

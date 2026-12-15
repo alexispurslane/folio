@@ -208,7 +208,6 @@ pub struct CitationsUiState {
     pub search_index: Arc<ArcSwap<CitationSearchIndex>>,
     pub(super) firefox_watcher: Option<LocalBrowserWatcher>,
     pub(super) allow_firefox_watcher: bool,
-    pub(super) http_client: reqwest::Client,
     pub(super) favicon_client: reqwest::Client,
     pub(super) cloud_sync: CloudSyncState,
     pub(super) favicon_handles: HashMap<String, image::Handle>,

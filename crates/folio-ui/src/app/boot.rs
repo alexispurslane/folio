@@ -273,7 +273,6 @@ fn build_citations_ui_state(
     let citations_ops::BackgroundBootServices {
         cite,
         sync_creds,
-        http_client,
         favicon_client,
         ..
     } = bg;
@@ -284,7 +283,6 @@ fn build_citations_ui_state(
         search_index: cite.search_index,
         firefox_watcher: cite.firefox_watcher,
         allow_firefox_watcher,
-        http_client,
         favicon_client,
         cloud_sync: CloudSyncState {
             creds_path,

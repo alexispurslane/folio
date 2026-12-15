@@ -185,6 +185,16 @@ pub struct OAuthSessionCredentials {
     pub pds_dpop_nonce: Option<String>,
 }
 
+impl Drop for OAuthSessionCredentials {
+    fn drop(&mut self) {
+        crate::oauth::zeroize_string(&mut self.access_token);
+        crate::oauth::zeroize_opt_string(&mut self.refresh_token);
+        crate::oauth::zeroize_string(&mut self.dpop_pkcs8_b64);
+        crate::oauth::zeroize_opt_string(&mut self.auth_dpop_nonce);
+        crate::oauth::zeroize_opt_string(&mut self.pds_dpop_nonce);
+    }
+}
+
 impl fmt::Debug for OAuthSessionCredentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OAuthSessionCredentials")
@@ -209,6 +219,13 @@ impl fmt::Debug for OAuthSessionCredentials {
 pub struct LegacySessionCredentials {
     pub access_jwt: String,
     pub refresh_jwt: String,
+}
+
+impl Drop for LegacySessionCredentials {
+    fn drop(&mut self) {
+        crate::oauth::zeroize_string(&mut self.access_jwt);
+        crate::oauth::zeroize_string(&mut self.refresh_jwt);
+    }
 }
 
 impl fmt::Debug for LegacySessionCredentials {

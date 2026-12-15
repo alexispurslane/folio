@@ -12,7 +12,7 @@ pub use bridge::SubstackBridgeServer;
 pub use extension::{
     MaterializedSubstackExtension, SUBSTACK_EXTENSION_DIR_NAME, SUBSTACK_EXTENSION_XPI_NAME,
     candidate_bundle_dirs_for_exe, is_mozilla_signed_xpi, materialize_substack_extension,
-    resolve_bundled_extension_dir,
+    resolve_bundled_extension_dir, resolve_bundled_extension_dir_with_policy,
 };
 pub use inline_math::{InlineMathFallback, convert_inline_math_for_substack};
 pub use prosemirror::{

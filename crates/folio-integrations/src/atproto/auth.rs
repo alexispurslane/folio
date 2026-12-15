@@ -6,15 +6,19 @@ use crate::atproto::types::{
     AtprotoAccountSession, AtprotoAuthOutcome, AtprotoCredentials, LegacySessionCredentials,
     OAuthSessionCredentials,
 };
-use crate::error::format_http_error;
-use crate::oauth::{DpopKeyPair, LoopbackCallbackListener, PkceChallenge};
+use crate::error::{format_http_error, format_redacted_json_error};
+use crate::http_guard::{
+    EndpointPolicy, MAX_METADATA_AND_TOKEN_BYTES, ct_eq_str, is_blocked_local_hostname,
+    read_bounded_text, validate_endpoint_url,
+};
+use crate::oauth::{DpopKeyPair, LoopbackCallbackListener, PkceChallenge, zeroize_string};
 use reqwest::StatusCode;
 use reqwest::header::{CONTENT_TYPE, HeaderMap};
 use serde::Deserialize;
 use serde_json::Value;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 use std::time::Duration;
-use url::{Host, Url};
+use url::Url;
 
 /// Default hosted native ATProto OAuth client metadata URL for Folio.
 pub const DEFAULT_ATPROTO_CLIENT_ID: &str =
@@ -41,6 +45,7 @@ pub struct AtprotoClientConfig {
     pub scope: String,
     pub plc_directory_url: String,
     pub public_api_url: String,
+    pub endpoint_policy: crate::EndpointPolicy,
 }
 
 impl Default for AtprotoClientConfig {
@@ -50,6 +55,7 @@ impl Default for AtprotoClientConfig {
             scope: DEFAULT_ATPROTO_OAUTH_SCOPE.to_owned(),
             plc_directory_url: "https://plc.directory".to_owned(),
             public_api_url: "https://public.api.bsky.app".to_owned(),
+            endpoint_policy: crate::EndpointPolicy::PublicHttps,
         }
     }
 }
@@ -95,10 +101,10 @@ pub async fn resolve_handle_and_pds(
     }
 
     if trimmed.starts_with("did:") {
-        validate_atproto_did(trimmed)?;
+        validate_atproto_did(trimmed, cfg.endpoint_policy)?;
         let did = trimmed.to_owned();
         let doc = fetch_did_document(client, &did, cfg).await?;
-        let pds_url = extract_pds_endpoint(&doc)?;
+        let pds_url = extract_pds_endpoint(&doc, cfg.endpoint_policy)?;
         let handle = extract_handle_from_did_doc(&doc).unwrap_or_else(|| did.clone());
         return Ok((did, handle, pds_url));
     }
@@ -107,14 +113,14 @@ pub async fn resolve_handle_and_pds(
     validate_atproto_handle(&handle)?;
 
     let did = resolve_handle_to_did(client, &handle, cfg).await?;
-    validate_atproto_did(&did)?;
+    validate_atproto_did(&did, cfg.endpoint_policy)?;
     let doc = fetch_did_document(client, &did, cfg).await?;
     if !did_doc_claims_handle(&doc, &handle) {
         return Err(IntegrationError::Auth(format!(
             "DID document for `{did}` does not bidirectionally claim handle `{handle}`"
         )));
     }
-    let pds_url = extract_pds_endpoint(&doc)?;
+    let pds_url = extract_pds_endpoint(&doc, cfg.endpoint_policy)?;
     Ok((did, handle, pds_url))
 }
 
@@ -160,7 +166,7 @@ fn is_valid_domain_labels(host: &str, require_alpha_tld: bool) -> bool {
     true
 }
 
-fn validate_atproto_did(did: &str) -> Result<(), IntegrationError> {
+fn validate_atproto_did(did: &str, policy: EndpointPolicy) -> Result<(), IntegrationError> {
     if let Some(suffix) = did.strip_prefix("did:plc:") {
         let valid = !suffix.is_empty()
             && suffix
@@ -174,7 +180,7 @@ fn validate_atproto_did(did: &str) -> Result<(), IntegrationError> {
         )));
     }
     if let Some(host_part) = did.strip_prefix("did:web:") {
-        let _ = parse_did_web_host(did, host_part)?;
+        let _ = parse_did_web_host(did, host_part, policy)?;
         return Ok(());
     }
     Err(IntegrationError::Protocol(format!(
@@ -182,7 +188,11 @@ fn validate_atproto_did(did: &str) -> Result<(), IntegrationError> {
     )))
 }
 
-fn parse_did_web_host(did: &str, host_part: &str) -> Result<String, IntegrationError> {
+fn parse_did_web_host(
+    did: &str,
+    host_part: &str,
+    policy: EndpointPolicy,
+) -> Result<String, IntegrationError> {
     let forbidden = |ch: char| {
         matches!(ch, '@' | '?' | '#' | '/' | '\\' | ':') || ch.is_whitespace() || ch.is_control()
     };
@@ -197,8 +207,22 @@ fn parse_did_web_host(did: &str, host_part: &str) -> Result<String, IntegrationE
             "invalid did:web host encoding in `{did}`"
         )));
     }
-    let host_ok = is_valid_domain_labels(raw_host, false)
-        || (opt_port.is_some() && raw_host.eq_ignore_ascii_case("localhost"));
+    if opt_port.is_some() && !matches!(policy, EndpointPolicy::LoopbackHttpForTests) {
+        return Err(IntegrationError::Protocol(format!(
+            "custom ports are forbidden in did:web identifier `{did}`"
+        )));
+    }
+    if raw_host.parse::<IpAddr>().is_ok() {
+        return Err(IntegrationError::Protocol(format!(
+            "IP literals are forbidden in did:web identifier `{did}`"
+        )));
+    }
+    let lower_host = raw_host.to_ascii_lowercase();
+    let allow_test_localhost = matches!(policy, EndpointPolicy::LoopbackHttpForTests)
+        && opt_port.is_some()
+        && lower_host == "localhost";
+    let host_ok = allow_test_localhost
+        || (!is_blocked_local_hostname(&lower_host) && is_valid_domain_labels(raw_host, true));
     if !host_ok {
         return Err(IntegrationError::Protocol(format!(
             "invalid did:web hostname `{did}`"
@@ -230,32 +254,14 @@ fn split_did_web_port(host_part: &str) -> (&str, Option<&str>) {
     }
 }
 
-fn validate_https_or_loopback_url(raw: &str, label: &str) -> Result<String, IntegrationError> {
-    let trimmed = raw.trim();
-    let parsed = Url::parse(trimmed)
-        .map_err(|e| IntegrationError::Protocol(format!("invalid {label} URL: {e}")))?;
-    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.fragment().is_some() {
-        return Err(IntegrationError::Protocol(format!(
-            "{label} URL must not include credentials or fragment"
-        )));
-    }
-    let scheme_ok = match parsed.scheme() {
-        "https" => parsed.host().is_some(),
-        "http" => matches!(
-            parsed.host(),
-            Some(Host::Ipv4(ip)) if ip == Ipv4Addr::LOCALHOST
-        ) || matches!(
-            parsed.host(),
-            Some(Host::Ipv6(ip)) if ip == Ipv6Addr::LOCALHOST
-        ),
-        _ => false,
-    };
-    if !scheme_ok {
-        return Err(IntegrationError::Protocol(format!(
-            "{label} URL `{trimmed}` must use https (or loopback http for local tests)"
-        )));
-    }
-    Ok(trimmed.to_owned())
+fn validate_atproto_url(
+    raw: &str,
+    label: &str,
+    policy: EndpointPolicy,
+    origin_only: bool,
+) -> Result<String, IntegrationError> {
+    let _ = validate_endpoint_url(raw, label, policy, origin_only)?;
+    Ok(raw.trim().to_owned())
 }
 
 async fn resolve_handle_to_did(
@@ -263,7 +269,13 @@ async fn resolve_handle_to_did(
     handle: &str,
     cfg: &AtprotoClientConfig,
 ) -> Result<String, IntegrationError> {
-    let api_base = cfg.public_api_url.trim_end_matches('/');
+    let valid_api = validate_atproto_url(
+        &cfg.public_api_url,
+        "ATProto public API",
+        cfg.endpoint_policy,
+        false,
+    )?;
+    let api_base = valid_api.trim_end_matches('/');
     let mut resolve_url =
         Url::parse(&format!("{api_base}/xrpc/com.atproto.identity.resolveHandle")).map_err(
             |e| IntegrationError::Protocol(format!("invalid public API URL: {e}")),
@@ -272,21 +284,24 @@ async fn resolve_handle_to_did(
 
     if let Ok(resp) = client.get(resolve_url).send().await
         && resp.status().is_success()
-        && let Ok(text) = resp.text().await
+        && let Ok(text) =
+            read_bounded_text(resp, MAX_METADATA_AND_TOKEN_BYTES, "resolveHandle response").await
         && let Ok(val) = serde_json::from_str::<Value>(&text)
         && let Some(did) = val.get("did").and_then(Value::as_str)
-        && validate_atproto_did(did).is_ok()
+        && validate_atproto_did(did, cfg.endpoint_policy).is_ok()
     {
         return Ok(did.to_owned());
     }
 
     let well_known_url = format!("https://{handle}/.well-known/atproto-did");
-    if let Ok(resp) = client.get(&well_known_url).send().await
+    if validate_endpoint_url(&well_known_url, "atproto-did", cfg.endpoint_policy, false).is_ok()
+        && let Ok(resp) = client.get(&well_known_url).send().await
         && resp.status().is_success()
-        && let Ok(text) = resp.text().await
+        && let Ok(text) =
+            read_bounded_text(resp, MAX_METADATA_AND_TOKEN_BYTES, "atproto-did response").await
     {
         let candidate = text.trim();
-        if validate_atproto_did(candidate).is_ok() {
+        if validate_atproto_did(candidate, cfg.endpoint_policy).is_ok() {
             return Ok(candidate.to_owned());
         }
     }
@@ -301,11 +316,17 @@ async fn fetch_did_document(
     did: &str,
     cfg: &AtprotoClientConfig,
 ) -> Result<Value, IntegrationError> {
-    validate_atproto_did(did)?;
+    validate_atproto_did(did, cfg.endpoint_policy)?;
     let doc_url = if did.starts_with("did:plc:") {
-        format!("{}/{did}", cfg.plc_directory_url.trim_end_matches('/'))
+        let valid_plc = validate_atproto_url(
+            &cfg.plc_directory_url,
+            "PLC directory",
+            cfg.endpoint_policy,
+            false,
+        )?;
+        format!("{}/{did}", valid_plc.trim_end_matches('/'))
     } else if let Some(host_part) = did.strip_prefix("did:web:") {
-        let decoded_host = parse_did_web_host(did, host_part)?;
+        let decoded_host = parse_did_web_host(did, host_part, cfg.endpoint_policy)?;
         let candidate = format!("https://{decoded_host}/.well-known/did.json");
         let parsed = Url::parse(&candidate)
             .map_err(|e| IntegrationError::Protocol(format!("invalid did:web URL: {e}")))?;
@@ -332,10 +353,12 @@ async fn fetch_did_document(
         .await
         .map_err(|e| IntegrationError::Http(format!("fetching DID document failed: {e}")))?;
     let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| IntegrationError::Http(format!("reading DID document failed: {e}")))?;
+    if status.is_redirection() {
+        return Err(IntegrationError::Protocol(format!(
+            "DID document lookup for `{did}` returned forbidden redirect (HTTP {status})"
+        )));
+    }
+    let text = read_bounded_text(resp, MAX_METADATA_AND_TOKEN_BYTES, "DID document").await?;
     if !status.is_success() {
         return Err(IntegrationError::Protocol(format_http_error(
             &format!("DID document lookup for `{did}` failed"),
@@ -353,7 +376,7 @@ async fn fetch_did_document(
     Ok(doc)
 }
 
-fn extract_pds_endpoint(doc: &Value) -> Result<String, IntegrationError> {
+fn extract_pds_endpoint(doc: &Value, policy: EndpointPolicy) -> Result<String, IntegrationError> {
     let services = doc
         .get("service")
         .and_then(Value::as_array)
@@ -370,7 +393,7 @@ fn extract_pds_endpoint(doc: &Value) -> Result<String, IntegrationError> {
             continue;
         };
         let cleaned = endpoint.trim().trim_end_matches('/');
-        if validate_https_or_loopback_url(cleaned, "PDS serviceEndpoint").is_ok() {
+        if validate_atproto_url(cleaned, "PDS serviceEndpoint", policy, true).is_ok() {
             return Ok(cleaned.to_owned());
         }
     }
@@ -404,10 +427,12 @@ fn extract_handle_from_did_doc(doc: &Value) -> Option<String> {
     None
 }
 
-/// Discovers the Authorization Server endpoints for a PDS via RFC 9728 / RFC 8414.
-pub async fn discover_atproto_oauth_servers(
+/// Discovers the Authorization Server endpoints for a PDS via RFC 9728 / RFC 8414
+/// using an explicit [`EndpointPolicy`].
+pub async fn discover_atproto_oauth_servers_with_policy(
     client: &reqwest::Client,
     pds_url: &str,
+    policy: EndpointPolicy,
 ) -> Result<DiscoveredOAuthServer, IntegrationError> {
     #[derive(Deserialize)]
     struct ProtectedResourceMeta {
@@ -426,7 +451,7 @@ pub async fn discover_atproto_oauth_servers(
         revocation_endpoint: Option<String>,
     }
 
-    let pds_validated = validate_https_or_loopback_url(pds_url, "PDS")?;
+    let pds_validated = validate_atproto_url(pds_url, "PDS", policy, true)?;
     let pds = pds_validated.trim_end_matches('/');
     let pr_url = format!("{pds}/.well-known/oauth-protected-resource");
     let pr_meta: ProtectedResourceMeta =
@@ -451,7 +476,7 @@ pub async fn discover_atproto_oauth_servers(
                 "PDS `.well-known/oauth-protected-resource` listed no authorization_servers".into(),
             )
         })?;
-    let _ = validate_https_or_loopback_url(&expected_issuer, "OAuth authorization_server")?;
+    let _ = validate_atproto_url(&expected_issuer, "OAuth authorization_server", policy, true)?;
 
     let as_url = format!("{expected_issuer}/.well-known/oauth-authorization-server");
     let meta: AuthServerMeta =
@@ -464,16 +489,18 @@ pub async fn discover_atproto_oauth_servers(
     }
 
     let authorization_endpoint =
-        validate_https_or_loopback_url(&meta.authorization_endpoint, "authorization_endpoint")?;
+        validate_atproto_url(&meta.authorization_endpoint, "authorization_endpoint", policy, false)?;
     let token_endpoint =
-        validate_https_or_loopback_url(&meta.token_endpoint, "token_endpoint")?;
-    let pushed_authorization_request_endpoint = validate_https_or_loopback_url(
+        validate_atproto_url(&meta.token_endpoint, "token_endpoint", policy, false)?;
+    let pushed_authorization_request_endpoint = validate_atproto_url(
         &meta.pushed_authorization_request_endpoint,
         "pushed_authorization_request_endpoint",
+        policy,
+        false,
     )?;
     let revocation_endpoint = match meta.revocation_endpoint.as_deref() {
         Some(raw) if !raw.trim().is_empty() => {
-            Some(validate_https_or_loopback_url(raw, "revocation_endpoint")?)
+            Some(validate_atproto_url(raw, "revocation_endpoint", policy, false)?)
         }
         _ => None,
     };
@@ -487,6 +514,15 @@ pub async fn discover_atproto_oauth_servers(
     })
 }
 
+/// Discovers the Authorization Server endpoints for a PDS via RFC 9728 / RFC 8414
+/// under the strict production [`EndpointPolicy::PublicHttps`] policy.
+pub async fn discover_atproto_oauth_servers(
+    client: &reqwest::Client,
+    pds_url: &str,
+) -> Result<DiscoveredOAuthServer, IntegrationError> {
+    discover_atproto_oauth_servers_with_policy(client, pds_url, EndpointPolicy::PublicHttps).await
+}
+
 async fn fetch_json_get<T: serde::de::DeserializeOwned>(
     client: &reqwest::Client,
     url: &str,
@@ -498,10 +534,17 @@ async fn fetch_json_get<T: serde::de::DeserializeOwned>(
         .await
         .map_err(|e| IntegrationError::Http(format!("fetching {label} metadata failed: {e}")))?;
     let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| IntegrationError::Http(format!("reading {label} metadata failed: {e}")))?;
+    if status.is_redirection() {
+        return Err(IntegrationError::Protocol(format!(
+            "{label} metadata endpoint returned forbidden redirect (HTTP {status})"
+        )));
+    }
+    let text = read_bounded_text(
+        resp,
+        MAX_METADATA_AND_TOKEN_BYTES,
+        &format!("{label} metadata"),
+    )
+    .await?;
     if !status.is_success() {
         return Err(IntegrationError::Protocol(format_http_error(
             &format!("{label} metadata endpoint failed"),
@@ -577,7 +620,7 @@ pub(crate) async fn post_form_with_dpop(
     for &(k, v) in form {
         serializer.append_pair(k, v);
     }
-    let body = serializer.finish();
+    let mut body = serializer.finish();
 
     for attempt in 0..2 {
         let prev_nonce = dpop_nonce.clone();
@@ -592,6 +635,12 @@ pub(crate) async fn post_form_with_dpop(
             .map_err(|e| IntegrationError::Http(format!("OAuth POST `{endpoint}` failed: {e}")))?;
 
         let status = resp.status();
+        if status.is_redirection() {
+            zeroize_string(&mut body);
+            return Err(IntegrationError::Protocol(format!(
+                "OAuth POST `{endpoint}` returned forbidden redirect (HTTP {status})"
+            )));
+        }
         let headers = resp.headers().clone();
         let new_nonce = extract_dpop_nonce_header(&headers);
         let nonce_changed = match (&prev_nonce, &new_nonce) {
@@ -602,10 +651,8 @@ pub(crate) async fn post_form_with_dpop(
         if let Some(ref n) = new_nonce {
             *dpop_nonce = Some(n.clone());
         }
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| IntegrationError::Http(format!("reading OAuth response failed: {e}")))?;
+        let text =
+            read_bounded_text(resp, MAX_METADATA_AND_TOKEN_BYTES, "OAuth response").await?;
 
         if attempt == 0
             && nonce_changed
@@ -613,9 +660,11 @@ pub(crate) async fn post_form_with_dpop(
         {
             continue;
         }
+        zeroize_string(&mut body);
         return Ok((status, text));
     }
 
+    zeroize_string(&mut body);
     Err(IntegrationError::Protocol(
         "exhausted DPoP nonce retry budget".into(),
     ))
@@ -641,7 +690,12 @@ pub async fn start_atproto_oauth(
 ) -> Result<PendingAtprotoOAuth, IntegrationError> {
     let (did, handle, pds_url) =
         Box::pin(resolve_handle_and_pds(client, handle_or_did, cfg)).await?;
-    let server = Box::pin(discover_atproto_oauth_servers(client, &pds_url)).await?;
+    let server = Box::pin(discover_atproto_oauth_servers_with_policy(
+        client,
+        &pds_url,
+        cfg.endpoint_policy,
+    ))
+    .await?;
     let listener = LoopbackCallbackListener::bind("/callback")?;
     let redirect_uri = listener.redirect_uri().to_owned();
     let client_id = build_effective_client_id(cfg, &redirect_uri);
@@ -729,11 +783,17 @@ pub async fn complete_atproto_oauth(
         config,
     } = pending;
 
-    let callback = tokio::task::spawn_blocking(move || listener.wait_for_callback(timeout))
-        .await
-        .map_err(|e| IntegrationError::Protocol(format!("loopback listener task failed: {e}")))??;
+    let expected_state = pkce.state.clone();
+    let callback =
+        tokio::task::spawn_blocking(move || listener.wait_for_callback(&expected_state, timeout))
+            .await
+            .map_err(|e| IntegrationError::Protocol(format!("loopback listener task failed: {e}")))??;
 
-    if callback.state.as_deref() != Some(pkce.state.as_str()) {
+    if !callback
+        .state
+        .as_deref()
+        .is_some_and(|st| ct_eq_str(st, &pkce.state))
+    {
         return Err(IntegrationError::Auth(
             "OAuth callback `state` did not match; start sign-in again".into(),
         ));
@@ -752,7 +812,7 @@ pub async fn complete_atproto_oauth(
         ("code", callback.code.as_str()),
         ("code_verifier", pkce.code_verifier.as_str()),
     ];
-    let (status, text) = Box::pin(post_form_with_dpop(
+    let (status, mut text) = Box::pin(post_form_with_dpop(
         client,
         &server.token_endpoint,
         &form,
@@ -762,11 +822,9 @@ pub async fn complete_atproto_oauth(
     .await?;
 
     if !status.is_success() {
-        return Err(IntegrationError::Auth(format_http_error(
-            "ATProto OAuth token exchange failed",
-            status,
-            text.as_bytes(),
-        )));
+        let msg = format_http_error("ATProto OAuth token exchange failed", status, text.as_bytes());
+        zeroize_string(&mut text);
+        return Err(IntegrationError::Auth(msg));
     }
 
     #[derive(Deserialize)]
@@ -780,8 +838,11 @@ pub async fn complete_atproto_oauth(
         #[serde(default)]
         scope: Option<String>,
     }
-    let tok: TokenResponse = serde_json::from_str(&text)
-        .map_err(|e| IntegrationError::Protocol(format!("invalid OAuth token JSON: {e}")))?;
+    let parsed_tok = serde_json::from_str::<TokenResponse>(&text).map_err(|e| {
+        IntegrationError::Protocol(format_redacted_json_error("invalid OAuth token JSON", &e))
+    });
+    zeroize_string(&mut text);
+    let tok = parsed_tok?;
 
     match tok.token_type.as_deref() {
         Some(tt) if tt.eq_ignore_ascii_case("dpop") => {}
@@ -803,7 +864,7 @@ pub async fn complete_atproto_oauth(
             "ATProto OAuth token scope `{granted_scope}` does not include required `atproto`"
         )));
     }
-    validate_atproto_did(&tok.sub)?;
+    validate_atproto_did(&tok.sub, config.endpoint_policy)?;
     if tok.sub != did {
         return Err(IntegrationError::Auth(format!(
             "OAuth token subject `{}` did not match expected DID `{did}`",
@@ -840,8 +901,13 @@ async fn verify_subject_pds_issuer(
     cfg: &AtprotoClientConfig,
 ) -> Result<String, IntegrationError> {
     let doc = Box::pin(fetch_did_document(client, sub_did, cfg)).await?;
-    let pds_url = extract_pds_endpoint(&doc)?;
-    let discovered = Box::pin(discover_atproto_oauth_servers(client, &pds_url)).await?;
+    let pds_url = extract_pds_endpoint(&doc, cfg.endpoint_policy)?;
+    let discovered = Box::pin(discover_atproto_oauth_servers_with_policy(
+        client,
+        &pds_url,
+        cfg.endpoint_policy,
+    ))
+    .await?;
     if discovered.issuer.trim_end_matches('/') != expected_issuer.trim_end_matches('/') {
         return Err(IntegrationError::Auth(format!(
             "re-verified issuer `{}` for `{sub_did}` did not match `{expected_issuer}`",
@@ -885,19 +951,29 @@ pub async fn create_legacy_session(
     }
 
     let endpoint = format!("{pds_url}/xrpc/com.atproto.server.createSession");
-    let resp = client
+    let mut body_json = payload.to_string();
+    let send_res = client
         .post(&endpoint)
         .header(CONTENT_TYPE, "application/json")
-        .body(payload.to_string())
+        .body(body_json.clone())
         .send()
-        .await
+        .await;
+    zeroize_string(&mut body_json);
+    let resp = send_res
         .map_err(|e| IntegrationError::Http(format!("createSession request failed: {e}")))?;
 
     let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| IntegrationError::Http(format!("reading createSession response failed: {e}")))?;
+    if status.is_redirection() {
+        return Err(IntegrationError::Protocol(format!(
+            "ATProto createSession returned forbidden redirect (HTTP {status})"
+        )));
+    }
+    let mut text = read_bounded_text(
+        resp,
+        MAX_METADATA_AND_TOKEN_BYTES,
+        "createSession response",
+    )
+    .await?;
 
     if !status.is_success() {
         if let Ok(err_json) = serde_json::from_str::<Value>(&text)
@@ -908,17 +984,20 @@ pub async fn create_legacy_session(
                 .and_then(Value::as_str)
                 .unwrap_or("A sign-in verification code was sent to your email address.")
                 .to_owned();
+            zeroize_string(&mut text);
             return Ok(AtprotoAuthOutcome::NeedsEmail2Fa {
                 handle: resolved_handle,
                 pds_url,
                 message,
             });
         }
-        return Err(IntegrationError::Auth(format_http_error(
+        let msg = format_http_error(
             "ATProto createSession rejected credentials",
             status,
             text.as_bytes(),
-        )));
+        );
+        zeroize_string(&mut text);
+        return Err(IntegrationError::Auth(msg));
     }
 
     #[derive(Deserialize)]
@@ -930,8 +1009,14 @@ pub async fn create_legacy_session(
         #[serde(rename = "refreshJwt")]
         refresh_jwt: String,
     }
-    let parsed: CreateSessionResp = serde_json::from_str(&text)
-        .map_err(|e| IntegrationError::Protocol(format!("invalid createSession JSON: {e}")))?;
+    let parsed_res = serde_json::from_str::<CreateSessionResp>(&text).map_err(|e| {
+        IntegrationError::Protocol(format_redacted_json_error(
+            "invalid createSession JSON",
+            &e,
+        ))
+    });
+    zeroize_string(&mut text);
+    let parsed = parsed_res?;
 
     if parsed.did != resolved_did {
         return Err(IntegrationError::Auth(format!(

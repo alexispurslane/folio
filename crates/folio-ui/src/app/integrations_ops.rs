@@ -12,6 +12,7 @@ use folio_integrations::atproto::{
     AtprotoCredentials, PublicationFormat, PublicationPublishResult, ScannedPublication,
     complete_atproto_oauth, create_legacy_session, scan_publications, start_atproto_oauth,
 };
+use folio_integrations::{EndpointPolicy, build_no_redirect_http_client};
 use folio_integrations::firefox_sync::FirefoxSyncCredentials;
 use folio_integrations::substack::{DiscoveredSubstackPublication, SubstackPublishOutcome};
 use iced::Task;
@@ -319,6 +320,7 @@ struct PreparedLegacySignIn {
 struct PreparedScanJob {
     seq: u64,
     http: reqwest::Client,
+    endpoint_policy: EndpointPolicy,
     session: AtprotoAccountSession,
 }
 
@@ -354,7 +356,8 @@ async fn run_atproto_legacy_job(
 async fn run_atproto_scan_job(
     mut job: PreparedScanJob,
 ) -> (Option<Box<AtprotoCredentials>>, Result<Vec<ScannedPublication>, String>) {
-    let mut client = AtprotoClient::new(&job.http, &mut job.session);
+    let mut client =
+        AtprotoClient::new(&job.http, &mut job.session).with_endpoint_policy(job.endpoint_policy);
     let outcome = Box::pin(scan_publications(&mut client))
         .await
         .map_err(|e| e.to_string());
@@ -706,8 +709,8 @@ impl FolioApp {
         let seq = self.atproto_ui.auth_seq;
         self.atproto_ui.signin_message = Some("Waiting for browser authorization…".into());
         self.atproto_ui.signin_is_error = false;
-        let http = self.citations_ui.http_client.clone();
         let cfg = resolve_atproto_client_config(self.atproto_ui.client_config_override.as_ref());
+        let http = build_no_redirect_http_client(Duration::from_secs(15), cfg.endpoint_policy);
         Task::perform(
             run_on_blocking_runtime(
                 move || run_atproto_oauth_job(http, cfg, handle),
@@ -736,10 +739,11 @@ impl FolioApp {
         let seq = self.atproto_ui.auth_seq;
         self.atproto_ui.signin_message = Some("Signing in…".into());
         self.atproto_ui.signin_is_error = false;
+        let cfg = resolve_atproto_client_config(self.atproto_ui.client_config_override.as_ref());
         Some(PreparedLegacySignIn {
             seq,
-            http: self.citations_ui.http_client.clone(),
-            cfg: resolve_atproto_client_config(self.atproto_ui.client_config_override.as_ref()),
+            http: build_no_redirect_http_client(Duration::from_secs(15), cfg.endpoint_policy),
+            cfg,
             handle,
             password,
             two_factor,
@@ -826,10 +830,14 @@ impl FolioApp {
 
     fn prepare_atproto_scan_job(&mut self) -> Option<PreparedScanJob> {
         let session = self.atproto_ui.session.clone()?;
+        let endpoint_policy =
+            resolve_atproto_client_config(self.atproto_ui.client_config_override.as_ref())
+                .endpoint_policy;
         self.atproto_ui.scan_seq = self.atproto_ui.scan_seq.saturating_add(1);
         Some(PreparedScanJob {
             seq: self.atproto_ui.scan_seq,
-            http: self.citations_ui.http_client.clone(),
+            http: build_no_redirect_http_client(Duration::from_secs(15), endpoint_policy),
+            endpoint_policy,
             session,
         })
     }

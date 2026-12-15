@@ -5666,6 +5666,15 @@ mod mock_pds_e2e {
         assert!(sim.find(selector::id(PUBLISH_DIALOG_ID)).is_err());
     }
 
+    fn mock_loopback_atproto_cfg(base_url: String) -> AtprotoClientConfig {
+        AtprotoClientConfig {
+            plc_directory_url: base_url.clone(),
+            public_api_url: base_url,
+            endpoint_policy: folio_integrations::EndpointPolicy::LoopbackHttpForTests,
+            ..AtprotoClientConfig::default()
+        }
+    }
+
     #[test]
     fn atproto_mock_pds_end_to_end_signin_2fa_scan_publish_update_and_disconnect() {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -5679,11 +5688,7 @@ mod mock_pds_e2e {
             let essay_path = tmp.path().join("essay.md");
             fs::write(&essay_path, "# First Essay\n\nBody paragraph for ATProto.\n")
                 .expect("write essay");
-            let client_cfg = AtprotoClientConfig {
-                plc_directory_url: base_url.clone(),
-                public_api_url: base_url,
-                ..AtprotoClientConfig::default()
-            };
+            let client_cfg = mock_loopback_atproto_cfg(base_url);
             let mut app = boot_test_app(settings_path.clone(), vec![essay_path.clone()]);
             app.set_atproto_client_config_for_tests(Some(client_cfg.clone()));
 
@@ -5850,11 +5855,7 @@ mod mock_pds_e2e {
                 ),
             )
             .expect("write unified essay");
-            let client_cfg = AtprotoClientConfig {
-                plc_directory_url: base_url.clone(),
-                public_api_url: base_url,
-                ..AtprotoClientConfig::default()
-            };
+            let client_cfg = mock_loopback_atproto_cfg(base_url);
             let mut app = boot_test_app(settings_path.clone(), vec![essay_path.clone()]);
             app.set_atproto_client_config_for_tests(Some(client_cfg.clone()));
 
@@ -6141,6 +6142,7 @@ mod mock_pds_e2e {
             result: Ok(vec![folio_integrations::substack::DiscoveredSubstackPublication {
                 name: "Stale".to_owned(),
                 url: "https://stale.substack.com".to_owned(),
+                substack_url: None,
             }]),
         }));
         assert!(

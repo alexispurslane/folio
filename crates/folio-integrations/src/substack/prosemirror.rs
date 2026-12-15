@@ -651,6 +651,7 @@ pub fn build_substack_draft_payload(
 
     let payload = SubstackDraftPayload {
         publication_url,
+        substack_url: None,
         existing_draft_id: args
             .existing_draft_id
             .map(str::trim)

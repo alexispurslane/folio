@@ -2,6 +2,10 @@
 //! and `std::net::TcpListener` (zero external OAuth crates).
 
 use crate::IntegrationError;
+use crate::error::{
+    MAX_HTTP_ERROR_DETAIL_CHARS, format_redacted_json_error, sanitize_and_cap_detail,
+};
+use crate::http_guard::ct_eq_str;
 use aws_lc_rs::digest::{self, SHA256};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
@@ -29,12 +33,31 @@ pub(crate) fn zeroize_bytes(bytes: &mut [u8]) {
     std::sync::atomic::compiler_fence(Ordering::SeqCst);
 }
 
+pub(crate) fn zeroize_string(s: &mut String) {
+    let mut bytes = std::mem::take(s).into_bytes();
+    zeroize_bytes(&mut bytes);
+}
+
+pub(crate) fn zeroize_opt_string(s: &mut Option<String>) {
+    if let Some(mut inner) = s.take() {
+        zeroize_string(&mut inner);
+    }
+}
+
 /// Generated PKCE S256 verifier, challenge, and CSRF `state` token.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PkceChallenge {
     pub code_verifier: String,
     pub code_challenge: String,
     pub state: String,
+}
+
+impl Drop for PkceChallenge {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.code_verifier);
+        zeroize_string(&mut self.code_challenge);
+        zeroize_string(&mut self.state);
+    }
 }
 
 impl std::fmt::Debug for PkceChallenge {
@@ -56,6 +79,7 @@ impl PkceChallenge {
         rng.fill(&mut verifier_bytes)
             .map_err(|_| IntegrationError::Crypto("CSPRNG failure generating PKCE verifier".into()))?;
         let code_verifier = B64_URL.encode(verifier_bytes);
+        zeroize_bytes(&mut verifier_bytes);
         let challenge_hash = digest::digest(&SHA256, code_verifier.as_bytes());
         let code_challenge = B64_URL.encode(challenge_hash.as_ref());
 
@@ -63,6 +87,7 @@ impl PkceChallenge {
         rng.fill(&mut state_bytes)
             .map_err(|_| IntegrationError::Crypto("CSPRNG failure generating OAuth state".into()))?;
         let state = B64_URL.encode(state_bytes);
+        zeroize_bytes(&mut state_bytes);
 
         Ok(Self {
             code_verifier,
@@ -270,6 +295,7 @@ pub struct OAuthCallbackParams {
 /// One-shot loopback HTTP listener (`127.0.0.1:0`) for desktop native OAuth callbacks.
 pub struct LoopbackCallbackListener {
     listener: TcpListener,
+    port: u16,
     redirect_uri: String,
     callback_path: String,
 }
@@ -290,6 +316,7 @@ impl LoopbackCallbackListener {
         let redirect_uri = format!("http://127.0.0.1:{port}{normalized_path}");
         Ok(Self {
             listener,
+            port,
             redirect_uri,
             callback_path: normalized_path,
         })
@@ -301,9 +328,14 @@ impl LoopbackCallbackListener {
         &self.redirect_uri
     }
 
-    /// Blocks (inside `spawn_blocking` or caller thread) until one callback arrives or `timeout` elapses.
+    /// Blocks (inside `spawn_blocking` or caller thread) until one callback matching
+    /// `expected_state` (in constant time) arrives or `timeout` elapses.
+    ///
+    /// Stray probes with mismatched `Host`, malformed targets, non-GET methods, wrong paths, or
+    /// missing/mismatched `state` receive `400`/`404`/`405` and do NOT abort the listener.
     pub fn wait_for_callback(
         self,
+        expected_state: &str,
         timeout: Duration,
     ) -> Result<OAuthCallbackParams, IntegrationError> {
         self.listener.set_nonblocking(true)?;
@@ -319,9 +351,13 @@ impl LoopbackCallbackListener {
             let remaining = deadline.saturating_duration_since(now);
             match self.listener.accept() {
                 Ok((stream, _)) => {
-                    if let Some(outcome) =
-                        handle_loopback_stream(stream, &self.callback_path, remaining)
-                    {
+                    if let Some(outcome) = handle_loopback_stream(
+                        stream,
+                        self.port,
+                        &self.callback_path,
+                        expected_state,
+                        remaining,
+                    ) {
                         return outcome;
                     }
                 }
@@ -334,9 +370,44 @@ impl LoopbackCallbackListener {
     }
 }
 
+fn validate_loopback_host_header(head: &str, port: u16) -> bool {
+    let expected_host = format!("127.0.0.1:{port}");
+    let mut found_host: Option<&str> = None;
+    for line in head.lines().skip(1) {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            break;
+        }
+        let Some((k, v)) = trimmed.split_once(':') else {
+            return false;
+        };
+        if k.trim().eq_ignore_ascii_case("host") && found_host.replace(v.trim()).is_some() {
+            return false;
+        }
+    }
+    found_host.is_some_and(|h| h.eq_ignore_ascii_case(&expected_host))
+}
+
+fn parse_loopback_origin_target(target: &str, port: u16) -> Option<Url> {
+    if !target.starts_with('/') || target.starts_with("//") {
+        return None;
+    }
+    let parsed = Url::parse(&format!("http://127.0.0.1:{port}{target}")).ok()?;
+    if parsed.host_str() != Some("127.0.0.1")
+        || parsed.port() != Some(port)
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    Some(parsed)
+}
+
 fn handle_loopback_stream(
     mut stream: TcpStream,
+    port: u16,
     expected_path: &str,
+    expected_state: &str,
     remaining: Duration,
 ) -> Option<Result<OAuthCallbackParams, IntegrationError>> {
     let io_timeout = remaining.min(Duration::from_secs(5));
@@ -360,16 +431,24 @@ fn handle_loopback_stream(
         return None;
     }
 
-    let Ok(parsed) = Url::parse(&format!("http://127.0.0.1{target}")) else {
+    if !validate_loopback_host_header(&head, port) {
+        write_http_response(
+            &mut stream,
+            "400 Bad Request",
+            "text/plain; charset=utf-8",
+            "Invalid Host header",
+        );
+        return None;
+    }
+
+    let Some(parsed) = parse_loopback_origin_target(target, port) else {
         write_http_response(
             &mut stream,
             "400 Bad Request",
             "text/plain; charset=utf-8",
             "Invalid OAuth callback request",
         );
-        return Some(Err(IntegrationError::Protocol(
-            "malformed OAuth callback URL".into(),
-        )));
+        return None;
     };
 
     if parsed.path() != expected_path {
@@ -382,7 +461,7 @@ fn handle_loopback_stream(
         return None;
     }
 
-    Some(parse_loopback_callback_query(&mut stream, &parsed))
+    parse_loopback_callback_query(&mut stream, &parsed, expected_state)
 }
 
 fn read_http_request_head(stream: &mut TcpStream) -> Option<String> {
@@ -392,7 +471,8 @@ fn read_http_request_head(stream: &mut TcpStream) -> Option<String> {
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
-                buf.extend_from_slice(&chunk[..n]);
+                let take = n.min(MAX_LOOPBACK_REQUEST_BYTES - buf.len());
+                buf.extend_from_slice(&chunk[..take]);
                 if buf.windows(4).any(|w| w == b"\r\n\r\n") {
                     break;
                 }
@@ -409,7 +489,8 @@ fn read_http_request_head(stream: &mut TcpStream) -> Option<String> {
 fn parse_loopback_callback_query(
     stream: &mut TcpStream,
     parsed: &Url,
-) -> Result<OAuthCallbackParams, IntegrationError> {
+    expected_state: &str,
+) -> Option<Result<OAuthCallbackParams, IntegrationError>> {
     let mut code = None;
     let mut state = None;
     let mut iss = None;
@@ -427,51 +508,82 @@ fn parse_loopback_callback_query(
         }
     }
 
+    let state_matches = !expected_state.is_empty()
+        && state
+            .as_deref()
+            .is_some_and(|st| ct_eq_str(st, expected_state));
+    if !state_matches {
+        let html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Folio</title></head><body><p>Invalid OAuth state — you can close this tab.</p></body></html>";
+        write_http_response(stream, "400 Bad Request", "text/html; charset=utf-8", html);
+        return None;
+    }
+
     if let Some(err_code) = error {
         let html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Folio</title></head><body><p>Sign-in did not complete — you can close this tab.</p></body></html>";
         write_http_response(stream, "400 Bad Request", "text/html; charset=utf-8", html);
-        let msg = match error_description {
-            Some(desc) => format!("OAuth authorization failed ({err_code}): {desc}"),
-            None => format!("OAuth authorization failed ({err_code})"),
+        let safe_code = sanitize_and_cap_detail(&err_code, 64).unwrap_or_else(|| "unknown".into());
+        let safe_desc = error_description
+            .as_deref()
+            .and_then(|d| sanitize_and_cap_detail(d, MAX_HTTP_ERROR_DETAIL_CHARS));
+        let msg = match safe_desc {
+            Some(desc) => format!("OAuth authorization failed ({safe_code}): {desc}"),
+            None => format!("OAuth authorization failed ({safe_code})"),
         };
-        return Err(IntegrationError::Auth(msg));
+        return Some(Err(IntegrationError::Auth(msg)));
     }
 
     let Some(code) = code else {
         let html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Folio</title></head><body><p>Missing authorization code — you can close this tab.</p></body></html>";
         write_http_response(stream, "400 Bad Request", "text/html; charset=utf-8", html);
-        return Err(IntegrationError::Auth(
+        return Some(Err(IntegrationError::Auth(
             "OAuth callback did not contain a `code` query parameter".into(),
-        ));
+        )));
     };
 
     let html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Folio</title></head><body><p>Signed in to Folio — you can close this tab.</p></body></html>";
     write_http_response(stream, "200 OK", "text/html; charset=utf-8", html);
-    Ok(OAuthCallbackParams { code, state, iss })
+    Some(Ok(OAuthCallbackParams { code, state, iss }))
 }
 
 fn write_http_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) {
     let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
 }
 
-/// Parses either a pasted OAuth redirect URL (`...?code=...&state=...`) or a bare code string.
-pub fn parse_oauth_redirect_input(
-    input: &str,
-) -> Result<(String, Option<String>), IntegrationError> {
+/// Distinguished result of parsing user-pasted OAuth callback input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OAuthRedirectInput {
+    /// A pasted HTTP(S) redirect URL with required `code` and non-empty `state`.
+    RedirectUrl {
+        url: Url,
+        code: String,
+        state: String,
+    },
+    /// A bare authorization code pasted directly without a URL wrapper.
+    BareCode(String),
+}
+
+/// Parses either a pasted OAuth redirect URL (`https://...?code=...&state=...`, requiring a
+/// non-empty `state` parameter) or a bare authorization code string.
+pub fn parse_oauth_redirect(input: &str) -> Result<OAuthRedirectInput, IntegrationError> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err(IntegrationError::Auth(
             "paste the redirect URL or authorization code".into(),
         ));
     }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    if trimmed.contains("://") {
         let parsed = Url::parse(trimmed)
             .map_err(|e| IntegrationError::Auth(format!("could not parse redirect URL: {e}")))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(IntegrationError::Auth(
+                "redirect URL must use http:// or https://".into(),
+            ));
+        }
         let mut code = None;
         let mut state = None;
         let mut error = None;
@@ -484,18 +596,48 @@ pub fn parse_oauth_redirect_input(
             }
         }
         if let Some(code) = code {
-            return Ok((code, state));
+            let Some(state) = state else {
+                return Err(IntegrationError::Auth(
+                    "redirect URL is missing required `state` query parameter; start sign-in again"
+                        .into(),
+                ));
+            };
+            return Ok(OAuthRedirectInput::RedirectUrl {
+                url: parsed,
+                code,
+                state,
+            });
         }
         if let Some(err) = error {
+            let safe_err = sanitize_and_cap_detail(&err, 64).unwrap_or_else(|| "unknown".into());
             return Err(IntegrationError::Auth(format!(
-                "redirect URL reported OAuth error `{err}`"
+                "redirect URL reported OAuth error `{safe_err}`"
             )));
         }
         return Err(IntegrationError::Auth(
             "redirect URL does not contain a `code` query parameter".into(),
         ));
     }
-    Ok((trimmed.to_owned(), None))
+    if trimmed.chars().any(|c| {
+        c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '/' | '\\' | ':')
+    }) {
+        return Err(IntegrationError::Auth(
+            "invalid authorization code; paste the full https:// redirect URL or a bare code"
+                .into(),
+        ));
+    }
+    Ok(OAuthRedirectInput::BareCode(trimmed.to_owned()))
+}
+
+/// Parses either a pasted OAuth redirect URL (`...?code=...&state=...`, requiring `state`) or a
+/// bare authorization code string.
+pub fn parse_oauth_redirect_input(
+    input: &str,
+) -> Result<(String, Option<String>), IntegrationError> {
+    match parse_oauth_redirect(input)? {
+        OAuthRedirectInput::RedirectUrl { code, state, .. } => Ok((code, Some(state))),
+        OAuthRedirectInput::BareCode(code) => Ok((code, None)),
+    }
 }
 
 /// Atomically persists secret JSON credentials with Unix mode `0600` (creating missing parent
@@ -576,15 +718,19 @@ fn sync_parent_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Loads a previously persisted secret JSON file, returning `Ok(None)` if absent.
+///
+/// Redacts `serde_json::Error` value details so corrupt secret files never leak credentials
+/// into UI toasts or logs, and zeroizes the temporary file contents buffer before returning.
 pub fn load_secret_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, IntegrationError> {
-    let raw = match fs::read_to_string(path) {
+    let mut raw = match fs::read_to_string(path) {
         Ok(s) => s,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(IntegrationError::Io(err)),
     };
-    let parsed: T = serde_json::from_str(&raw)
-        .map_err(|e| IntegrationError::Auth(format!("corrupt saved credentials: {e}")))?;
-    Ok(Some(parsed))
+    let parsed = serde_json::from_str::<T>(&raw)
+        .map_err(|e| IntegrationError::Auth(format_redacted_json_error("corrupt saved credentials", &e)));
+    zeroize_string(&mut raw);
+    Ok(Some(parsed?))
 }
 
 /// Deletes a secret JSON file if it exists.

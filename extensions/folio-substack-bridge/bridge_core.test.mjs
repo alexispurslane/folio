@@ -131,7 +131,11 @@ test("extractPublicationsFromSelfProfile normalizes subdomains and custom domain
 
   assert.deepEqual(core.extractPublicationsFromSelfProfile(profile), [
     { name: "Alexis Notes", url: "https://alexis.substack.com" },
-    { name: "Custom Blog", url: "https://blog.example.org" },
+    {
+      name: "Custom Blog",
+      url: "https://blog.example.org",
+      substack_url: "https://customblog.substack.com",
+    },
   ]);
 });
 
@@ -196,9 +200,27 @@ test("customDomainScriptId avoids collisions on shared prefixes and bridge auth 
     core.isOriginAllowedForPublication("https://www.substack.com", "https://blog.example.org"),
     false
   );
+  // Custom domain without a paired Substack subdomain MUST reject arbitrary *.substack.com origins!
   assert.equal(
-    core.isOriginAllowedForPublication("https://alexis.substack.com", "https://blog.example.org"),
+    core.isOriginAllowedForPublication("https://evil.substack.com", "https://blog.example.org"),
+    false
+  );
+  // Custom domain WITH a paired Substack subdomain allows ONLY that paired subdomain and itself.
+  assert.equal(
+    core.isOriginAllowedForPublication(
+      "https://alexis.substack.com",
+      "https://blog.example.org",
+      "https://alexis.substack.com"
+    ),
     true
+  );
+  assert.equal(
+    core.isOriginAllowedForPublication(
+      "https://evil.substack.com",
+      "https://blog.example.org",
+      "https://alexis.substack.com"
+    ),
+    false
   );
 
   // Prototype keys must never satisfy placeholder lookups

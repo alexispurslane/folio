@@ -10,8 +10,12 @@ use crate::atproto::types::{
     AtprotoAccountSession, AtprotoCredentials, AtprotoRpc, BlobRef, LegacySessionCredentials,
     ListedRecord, MAX_ICON_BYTES, OAuthSessionCredentials, RecordListPage, RecordWriteReceipt,
 };
-use crate::error::format_http_error;
-use crate::oauth::DpopKeyPair;
+use crate::error::{format_http_error, format_redacted_json_error};
+use crate::http_guard::{
+    EndpointPolicy, MAX_LIST_RECORDS_BYTES, MAX_METADATA_AND_TOKEN_BYTES, read_bounded_body,
+    read_bounded_text, validate_endpoint_url,
+};
+use crate::oauth::{DpopKeyPair, zeroize_string};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap};
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
@@ -22,6 +26,7 @@ use url::Url;
 pub struct AtprotoClient<'a> {
     http: &'a reqwest::Client,
     session: &'a mut AtprotoAccountSession,
+    endpoint_policy: EndpointPolicy,
     credentials_dirty: bool,
 }
 
@@ -30,18 +35,27 @@ struct XrpcRequest<'a> {
     url: Url,
     content_type: Option<&'a str>,
     body: Option<&'a [u8]>,
-    max_response_bytes: Option<usize>,
+    max_response_bytes: usize,
+    policy: EndpointPolicy,
 }
 
 impl<'a> AtprotoClient<'a> {
     /// Creates an authenticated XRPC client mutably borrowing `session` so rotated tokens and
-    /// DPoP nonces persist across requests.
+    /// DPoP nonces persist across requests. Enforces [`EndpointPolicy::PublicHttps`] by default.
     pub fn new(http: &'a reqwest::Client, session: &'a mut AtprotoAccountSession) -> Self {
         Self {
             http,
             session,
+            endpoint_policy: EndpointPolicy::PublicHttps,
             credentials_dirty: false,
         }
+    }
+
+    /// Overrides the outbound endpoint policy (for local mock-PDS integration tests).
+    #[must_use]
+    pub fn with_endpoint_policy(mut self, policy: EndpointPolicy) -> Self {
+        self.endpoint_policy = policy;
+        self
     }
 
     /// Returns a shared reference to the underlying HTTP client.
@@ -68,7 +82,13 @@ impl<'a> AtprotoClient<'a> {
     }
 
     fn xrpc_url(&self, nsid: &str) -> Result<Url, IntegrationError> {
-        let base = self.session.pds_url.trim_end_matches('/');
+        let _ = validate_endpoint_url(
+            &self.session.pds_url,
+            "persisted PDS",
+            self.endpoint_policy,
+            true,
+        )?;
+        let base = self.session.pds_url.trim().trim_end_matches('/');
         Url::parse(&format!("{base}/xrpc/{nsid}"))
             .map_err(|e| IntegrationError::Protocol(format!("invalid XRPC URL for `{nsid}`: {e}")))
     }
@@ -77,15 +97,44 @@ impl<'a> AtprotoClient<'a> {
         let http = self.http;
         let expected_did = self.session.did.clone();
         let pds_url = self.session.pds_url.clone();
+        let policy = self.endpoint_policy;
         let dirty = &mut self.credentials_dirty;
         match &mut self.session.credentials {
             AtprotoCredentials::OAuth(oauth) => {
+                let _ = validate_endpoint_url(
+                    &oauth.token_endpoint,
+                    "persisted OAuth token_endpoint",
+                    policy,
+                    false,
+                )?;
                 Box::pin(send_oauth_xrpc(http, &expected_did, oauth, &req, dirty)).await
             }
             AtprotoCredentials::Legacy(legacy) => {
                 Box::pin(send_legacy_xrpc(http, &pds_url, legacy, &req, dirty)).await
             }
         }
+    }
+
+    async fn post_json_write_record(
+        &mut self,
+        nsid: &str,
+        label: &str,
+        payload: Value,
+    ) -> Result<RecordWriteReceipt, IntegrationError> {
+        let url = self.xrpc_url(nsid)?;
+        let body = payload.to_string().into_bytes();
+        let raw = self
+            .send_authenticated(XrpcRequest {
+                method: Method::POST,
+                url,
+                content_type: Some("application/json"),
+                body: Some(&body),
+                max_response_bytes: MAX_METADATA_AND_TOKEN_BYTES,
+                policy: self.endpoint_policy,
+            })
+            .await?;
+        serde_json::from_slice(&raw)
+            .map_err(|e| IntegrationError::Protocol(format!("invalid {label} JSON: {e}")))
     }
 }
 
@@ -120,7 +169,8 @@ impl AtprotoRpc for AtprotoClient<'_> {
                 url,
                 content_type: None,
                 body: None,
-                max_response_bytes: None,
+                max_response_bytes: MAX_LIST_RECORDS_BYTES,
+                policy: self.endpoint_policy,
             })
             .await?;
 
@@ -149,7 +199,8 @@ impl AtprotoRpc for AtprotoClient<'_> {
             url,
             content_type: None,
             body: None,
-            max_response_bytes: Some(MAX_ICON_BYTES),
+            max_response_bytes: MAX_ICON_BYTES,
+            policy: self.endpoint_policy,
         })
         .await
     }
@@ -166,7 +217,8 @@ impl AtprotoRpc for AtprotoClient<'_> {
                 url,
                 content_type: Some(mime_type),
                 body: Some(&bytes),
-                max_response_bytes: None,
+                max_response_bytes: MAX_METADATA_AND_TOKEN_BYTES,
+                policy: self.endpoint_policy,
             })
             .await?;
 
@@ -185,7 +237,6 @@ impl AtprotoRpc for AtprotoClient<'_> {
         rkey: Option<&str>,
         record: Value,
     ) -> Result<RecordWriteReceipt, IntegrationError> {
-        let url = self.xrpc_url("com.atproto.repo.createRecord")?;
         let mut payload = serde_json::json!({
             "repo": self.session.did,
             "collection": collection,
@@ -196,19 +247,8 @@ impl AtprotoRpc for AtprotoClient<'_> {
         {
             obj.insert("rkey".to_owned(), Value::String(key.to_owned()));
         }
-        let body = payload.to_string().into_bytes();
-        let raw = self
-            .send_authenticated(XrpcRequest {
-                method: Method::POST,
-                url,
-                content_type: Some("application/json"),
-                body: Some(&body),
-                max_response_bytes: None,
-            })
-            .await?;
-
-        serde_json::from_slice(&raw)
-            .map_err(|e| IntegrationError::Protocol(format!("invalid createRecord JSON: {e}")))
+        self.post_json_write_record("com.atproto.repo.createRecord", "createRecord", payload)
+            .await
     }
 
     async fn put_record(
@@ -217,27 +257,14 @@ impl AtprotoRpc for AtprotoClient<'_> {
         rkey: &str,
         record: Value,
     ) -> Result<RecordWriteReceipt, IntegrationError> {
-        let url = self.xrpc_url("com.atproto.repo.putRecord")?;
-        let body = serde_json::json!({
+        let payload = serde_json::json!({
             "repo": self.session.did,
             "collection": collection,
             "rkey": rkey,
             "record": record,
-        })
-        .to_string()
-        .into_bytes();
-        let raw = self
-            .send_authenticated(XrpcRequest {
-                method: Method::POST,
-                url,
-                content_type: Some("application/json"),
-                body: Some(&body),
-                max_response_bytes: None,
-            })
-            .await?;
-
-        serde_json::from_slice(&raw)
-            .map_err(|e| IntegrationError::Protocol(format!("invalid putRecord JSON: {e}")))
+        });
+        self.post_json_write_record("com.atproto.repo.putRecord", "putRecord", payload)
+            .await
     }
 }
 
@@ -311,7 +338,7 @@ async fn refresh_oauth_session(
     dpop_key: &DpopKeyPair,
     credentials_dirty: &mut bool,
 ) -> Result<(), IntegrationError> {
-    let refresh_token = oauth
+    let mut refresh_token = oauth
         .refresh_token
         .clone()
         .filter(|s| !s.is_empty())
@@ -335,17 +362,16 @@ async fn refresh_oauth_session(
         &mut oauth.auth_dpop_nonce,
     )
     .await;
+    zeroize_string(&mut refresh_token);
     if oauth.auth_dpop_nonce != prev_auth_nonce {
         *credentials_dirty = true;
     }
-    let (status, text) = post_res?;
+    let (status, mut text) = post_res?;
 
     if !status.is_success() {
-        return Err(IntegrationError::Auth(format_http_error(
-            "ATProto OAuth token refresh failed",
-            status,
-            text.as_bytes(),
-        )));
+        let msg = format_http_error("ATProto OAuth token refresh failed", status, text.as_bytes());
+        zeroize_string(&mut text);
+        return Err(IntegrationError::Auth(msg));
     }
 
     #[derive(Deserialize)]
@@ -358,8 +384,11 @@ async fn refresh_oauth_session(
         #[serde(default)]
         token_type: Option<String>,
     }
-    let parsed: RefreshResp = serde_json::from_str(&text)
-        .map_err(|e| IntegrationError::Protocol(format!("invalid OAuth refresh JSON: {e}")))?;
+    let parsed_res = serde_json::from_str::<RefreshResp>(&text).map_err(|e| {
+        IntegrationError::Protocol(format_redacted_json_error("invalid OAuth refresh JSON", &e))
+    });
+    zeroize_string(&mut text);
+    let parsed = parsed_res?;
     if !parsed
         .token_type
         .as_deref()
@@ -392,8 +421,10 @@ async fn send_legacy_xrpc(
     req: &XrpcRequest<'_>,
     credentials_dirty: &mut bool,
 ) -> Result<Vec<u8>, IntegrationError> {
-    let auth_value = format!("Bearer {}", legacy.access_jwt);
-    let (status, headers, bytes) = execute_raw_request(http, req, &auth_value, None).await?;
+    let mut auth_value = format!("Bearer {}", legacy.access_jwt);
+    let first_res = execute_raw_request(http, req, &auth_value, None).await;
+    zeroize_string(&mut auth_value);
+    let (status, headers, bytes) = first_res?;
     if status.is_success() {
         return Ok(bytes);
     }
@@ -401,10 +432,19 @@ async fn send_legacy_xrpc(
         return Err(http_status_error(status, &bytes));
     }
 
-    Box::pin(refresh_legacy_session(http, pds_url, legacy, credentials_dirty)).await?;
+    Box::pin(refresh_legacy_session(
+        http,
+        pds_url,
+        req.policy,
+        legacy,
+        credentials_dirty,
+    ))
+    .await?;
 
-    let retry_auth = format!("Bearer {}", legacy.access_jwt);
-    let (retry_status, _, retry_bytes) = execute_raw_request(http, req, &retry_auth, None).await?;
+    let mut retry_auth = format!("Bearer {}", legacy.access_jwt);
+    let retry_res = execute_raw_request(http, req, &retry_auth, None).await;
+    zeroize_string(&mut retry_auth);
+    let (retry_status, _, retry_bytes) = retry_res?;
     if retry_status.is_success() {
         return Ok(retry_bytes);
     }
@@ -414,31 +454,41 @@ async fn send_legacy_xrpc(
 async fn refresh_legacy_session(
     http: &reqwest::Client,
     pds_url: &str,
+    policy: EndpointPolicy,
     legacy: &mut LegacySessionCredentials,
     credentials_dirty: &mut bool,
 ) -> Result<(), IntegrationError> {
+    let _ = validate_endpoint_url(pds_url, "persisted PDS", policy, true)?;
     let url = format!(
         "{}/xrpc/com.atproto.server.refreshSession",
-        pds_url.trim_end_matches('/')
+        pds_url.trim().trim_end_matches('/')
     );
-    let resp = http
+    let mut bearer = format!("Bearer {}", legacy.refresh_jwt);
+    let send_res = http
         .post(&url)
-        .header(AUTHORIZATION, format!("Bearer {}", legacy.refresh_jwt))
+        .header(AUTHORIZATION, bearer.as_str())
         .send()
-        .await
+        .await;
+    zeroize_string(&mut bearer);
+    let resp = send_res
         .map_err(|e| IntegrationError::Http(format!("refreshSession request failed: {e}")))?;
 
     let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| IntegrationError::Http(format!("reading refreshSession response failed: {e}")))?;
-    if !status.is_success() {
-        return Err(IntegrationError::Auth(format_http_error(
-            "ATProto refreshSession failed",
-            status,
-            text.as_bytes(),
+    if status.is_redirection() {
+        return Err(IntegrationError::Protocol(format!(
+            "ATProto refreshSession returned forbidden redirect (HTTP {status})"
         )));
+    }
+    let mut text = read_bounded_text(
+        resp,
+        MAX_METADATA_AND_TOKEN_BYTES,
+        "refreshSession response",
+    )
+    .await?;
+    if !status.is_success() {
+        let msg = format_http_error("ATProto refreshSession failed", status, text.as_bytes());
+        zeroize_string(&mut text);
+        return Err(IntegrationError::Auth(msg));
     }
 
     #[derive(Deserialize)]
@@ -448,8 +498,14 @@ async fn refresh_legacy_session(
         #[serde(rename = "refreshJwt")]
         refresh_jwt: String,
     }
-    let parsed: RefreshSessionResp = serde_json::from_str(&text)
-        .map_err(|e| IntegrationError::Protocol(format!("invalid refreshSession JSON: {e}")))?;
+    let parsed_res = serde_json::from_str::<RefreshSessionResp>(&text).map_err(|e| {
+        IntegrationError::Protocol(format_redacted_json_error(
+            "invalid refreshSession JSON",
+            &e,
+        ))
+    });
+    zeroize_string(&mut text);
+    let parsed = parsed_res?;
     legacy.access_jwt = parsed.access_jwt;
     legacy.refresh_jwt = parsed.refresh_jwt;
     *credentials_dirty = true;
@@ -480,43 +536,14 @@ async fn execute_raw_request(
         .await
         .map_err(|e| IntegrationError::Http(format!("ATProto XRPC request failed: {e}")))?;
     let status = resp.status();
-    let headers = resp.headers().clone();
-    let bytes = match req.max_response_bytes {
-        Some(limit) => read_bounded_body(resp, limit).await?,
-        None => resp
-            .bytes()
-            .await
-            .map_err(|e| IntegrationError::Http(format!("reading ATProto XRPC body failed: {e}")))?
-            .to_vec(),
-    };
-    Ok((status, headers, bytes))
-}
-
-async fn read_bounded_body(
-    mut resp: reqwest::Response,
-    max_bytes: usize,
-) -> Result<Vec<u8>, IntegrationError> {
-    if let Some(len) = resp.content_length()
-        && len > max_bytes as u64
-    {
+    if status.is_redirection() {
         return Err(IntegrationError::Protocol(format!(
-            "ATProto response exceeded {max_bytes}-byte limit (Content-Length: {len})"
+            "ATProto XRPC request returned forbidden redirect (HTTP {status})"
         )));
     }
-    let mut out = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| IntegrationError::Http(format!("reading ATProto XRPC stream failed: {e}")))?
-    {
-        if out.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(IntegrationError::Protocol(format!(
-                "ATProto response body exceeded {max_bytes}-byte limit"
-            )));
-        }
-        out.extend_from_slice(&chunk);
-    }
-    Ok(out)
+    let headers = resp.headers().clone();
+    let bytes = read_bounded_body(resp, req.max_response_bytes, "ATProto XRPC response").await?;
+    Ok((status, headers, bytes))
 }
 
 fn is_expired_token_error(status: StatusCode, headers: &HeaderMap, body: &[u8]) -> bool {

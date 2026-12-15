@@ -464,19 +464,33 @@ pub fn export_html(
                 ));
             }
             BlockData::Image { alt, path, .. } => {
-                body.push_str(&format!(
-                    "<figure><img src=\"{}\" alt=\"{}\" /><figcaption>{}</figcaption></figure>\n",
-                    escape_html(path),
-                    escape_html(alt),
-                    escape_html(alt)
-                ));
+                if let Some(safe_src) = sanitize_html_media_src(path) {
+                    body.push_str(&format!(
+                        "<figure><img src=\"{}\" alt=\"{}\" /><figcaption>{}</figcaption></figure>\n",
+                        escape_html(safe_src),
+                        escape_html(alt),
+                        escape_html(alt)
+                    ));
+                } else {
+                    body.push_str(&format!(
+                        "<figure><figcaption>{}</figcaption></figure>\n",
+                        escape_html(alt)
+                    ));
+                }
             }
             BlockData::Video { caption, path, .. } => {
-                body.push_str(&format!(
-                    "<figure><video controls src=\"{}\"></video><figcaption>{}</figcaption></figure>\n",
-                    escape_html(path),
-                    escape_html(caption)
-                ));
+                if let Some(safe_src) = sanitize_html_media_src(path) {
+                    body.push_str(&format!(
+                        "<figure><video controls src=\"{}\"></video><figcaption>{}</figcaption></figure>\n",
+                        escape_html(safe_src),
+                        escape_html(caption)
+                    ));
+                } else {
+                    body.push_str(&format!(
+                        "<figure><figcaption>{}</figcaption></figure>\n",
+                        escape_html(caption)
+                    ));
+                }
             }
             BlockData::Table { headers, rows, .. } => {
                 body.push_str("<table><thead><tr>");
@@ -599,9 +613,34 @@ fn append_metadata_html(meta: &folio_core::DocumentMetadata, body: &mut String) 
     body.push_str("</header>\n");
 }
 
+fn sanitize_html_media_src(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_control)
+        || trimmed.starts_with("//")
+        || trimmed.starts_with('\\')
+        || trimmed.starts_with("/\\")
+    {
+        return None;
+    }
+    let prefix_end = trimmed.find(['/', '?', '#']).unwrap_or(trimmed.len());
+    if let Some(colon_pos) = trimmed[..prefix_end].find(':') {
+        let scheme = &trimmed[..colon_pos];
+        let after_colon = &trimmed[colon_pos + 1..];
+        let http_or_https =
+            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
+        if http_or_https && after_colon.starts_with("//") {
+            return Some(trimmed);
+        }
+        return None;
+    }
+    Some(trimmed)
+}
+
 fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }

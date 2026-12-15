@@ -143,6 +143,10 @@ pub struct SubstackPublication {
     pub url: String,
     #[serde(default)]
     pub custom_domain: bool,
+    /// Optional canonical `https://<slug>.substack.com` origin paired with a custom domain during
+    /// discovery so the bridge accepts only `{custom_domain, paired_substack_subdomain}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub substack_url: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -170,6 +174,7 @@ impl SubstackPublication {
             name: display_name,
             url,
             custom_domain,
+            substack_url: None,
             icon_bytes: None,
         })
     }
@@ -196,6 +201,9 @@ impl SubstackAccountConfig {
             existing.name = publication.name;
             existing.url = publication.url;
             existing.custom_domain = publication.custom_domain;
+            if publication.substack_url.is_some() {
+                existing.substack_url = publication.substack_url;
+            }
             if publication.icon_bytes.is_some() {
                 existing.icon_bytes = publication.icon_bytes;
             }
@@ -292,6 +300,7 @@ pub struct SubstackImagePayload {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubstackDraftPayload {
     pub publication_url: String,
+    pub substack_url: Option<String>,
     pub existing_draft_id: Option<String>,
     pub title: String,
     pub subtitle: String,
@@ -313,6 +322,8 @@ pub struct SubstackBridgeResult {
 pub struct DiscoveredSubstackPublication {
     pub name: String,
     pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub substack_url: Option<String>,
 }
 
 /// Per-publication Substack publish outcome reported back to the Folio UI.

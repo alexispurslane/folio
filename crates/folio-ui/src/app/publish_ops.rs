@@ -12,6 +12,7 @@ use folio_integrations::atproto::{
     publish_to_publications, slugify_ascii,
 };
 use folio_integrations::publish::CommonPublishDoc;
+use folio_integrations::{EndpointPolicy, build_no_redirect_http_client};
 use folio_integrations::substack::{
     SubstackPublishOutcome, SubstackPublication, analyze_substack_conversions, substack_target_id,
 };
@@ -132,6 +133,7 @@ pub fn resolve_initial_checked_publications(
 
 pub(super) struct PreparedAtprotoSubJob {
     pub(super) http: reqwest::Client,
+    pub(super) endpoint_policy: EndpointPolicy,
     pub(super) session: AtprotoAccountSession,
     pub(super) request: PublishRequest,
 }
@@ -173,7 +175,8 @@ where
     });
 
     let (updated_credentials, atproto_results) = if let Some(mut at_job) = job.atproto {
-        let mut client = AtprotoClient::new(&at_job.http, &mut at_job.session);
+        let mut client = AtprotoClient::new(&at_job.http, &mut at_job.session)
+            .with_endpoint_policy(at_job.endpoint_policy);
         let results = Box::pin(publish_to_publications(&mut client, &at_job.request)).await;
         let dirty = client.take_credentials_dirty();
         let updated = dirty.then(|| Box::new(at_job.session.credentials));
@@ -446,8 +449,16 @@ impl FolioApp {
         let atproto = if !selected_atproto.is_empty()
             && let Some(session) = self.atproto_ui.session.clone()
         {
+            let endpoint_policy = super::integrations_ops::resolve_atproto_client_config(
+                self.atproto_ui.client_config_override.as_ref(),
+            )
+            .endpoint_policy;
             Some(PreparedAtprotoSubJob {
-                http: self.citations_ui.http_client.clone(),
+                http: build_no_redirect_http_client(
+                    std::time::Duration::from_secs(15),
+                    endpoint_policy,
+                ),
+                endpoint_policy,
                 session,
                 request: PublishRequest {
                     doc: common.clone(),

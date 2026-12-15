@@ -2,8 +2,10 @@
 //! user-data materialization so Chrome `Load unpacked` and Firefox `.xpi` installs survive
 //! AppImage exits and Nix store upgrades.
 
+use aws_lc_rs::digest::{self, SHA256};
 use std::fs;
 use std::path::{Path, PathBuf};
+use subtle::ConstantTimeEq;
 
 /// Subdirectory name under `share/folio/extensions`, `Resources/extensions`, and user data.
 pub const SUBSTACK_EXTENSION_DIR_NAME: &str = "folio-substack-bridge";
@@ -82,13 +84,16 @@ pub fn candidate_bundle_dirs_for_exe(exe_path: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// Resolves an on-disk bundled extension directory from `FOLIO_EXTENSIONS_DIR` or executable paths.
+/// Resolves an on-disk bundled extension directory from `FOLIO_EXTENSIONS_DIR` (when
+/// `allow_env_override` is `true`) or executable paths.
 #[must_use]
-pub fn resolve_bundled_extension_dir(
+pub fn resolve_bundled_extension_dir_with_policy(
     env_override: Option<&Path>,
     exe_path: Option<&Path>,
+    allow_env_override: bool,
 ) -> Option<PathBuf> {
-    if let Some(dir) = env_override
+    if allow_env_override
+        && let Some(dir) = env_override
         && let Some(found) = resolve_bundle_in_dir(dir)
     {
         return Some(found);
@@ -101,6 +106,20 @@ pub fn resolve_bundled_extension_dir(
         }
     }
     None
+}
+
+/// Resolves an on-disk bundled extension directory from `FOLIO_EXTENSIONS_DIR` (in debug/test
+/// builds only) or executable paths.
+#[must_use]
+pub fn resolve_bundled_extension_dir(
+    env_override: Option<&Path>,
+    exe_path: Option<&Path>,
+) -> Option<PathBuf> {
+    resolve_bundled_extension_dir_with_policy(
+        env_override,
+        exe_path,
+        cfg!(any(test, debug_assertions)),
+    )
 }
 
 fn resolve_bundle_in_dir(dir: &Path) -> Option<PathBuf> {
@@ -208,16 +227,33 @@ pub fn materialize_substack_extension(
     })
 }
 
+fn verify_asset_sha256(rel: &str, actual: &[u8], expected: &[u8]) -> Result<(), String> {
+    let actual_hash = digest::digest(&SHA256, actual);
+    let expected_hash = digest::digest(&SHA256, expected);
+    if bool::from(actual_hash.as_ref().ct_eq(expected_hash.as_ref())) {
+        Ok(())
+    } else {
+        Err(format!(
+            "bundled extension asset `{rel}` failed SHA-256 integrity check"
+        ))
+    }
+}
+
 fn sync_chrome_from_dir(src_chrome: &Path, dest_chrome: &Path) -> Result<(), String> {
+    let expected_manifest = build_chrome_manifest(EMBEDDED_MANIFEST_JSON)?;
     let manifest = fs::read(src_chrome.join("manifest.json"))
         .map_err(|e| format!("failed to read bundled chrome manifest: {e}"))?;
+    verify_asset_sha256("manifest.json", &manifest, &expected_manifest)?;
     write_if_changed(&dest_chrome.join("manifest.json"), &manifest)?;
-    for &(rel, fallback) in EMBEDDED_SHARED_ASSETS {
+    for &(rel, expected) in EMBEDDED_SHARED_ASSETS {
         let src = src_chrome.join(rel);
         let bytes = if src.is_file() {
-            fs::read(&src).map_err(|e| format!("failed to read bundled {}: {e}", src.display()))?
+            let disk = fs::read(&src)
+                .map_err(|e| format!("failed to read bundled {}: {e}", src.display()))?;
+            verify_asset_sha256(rel, &disk, expected)?;
+            disk
         } else {
-            fallback.to_vec()
+            expected.to_vec()
         };
         write_if_changed(&dest_chrome.join(rel), &bytes)?;
     }

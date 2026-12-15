@@ -13,9 +13,10 @@ use folio_integrations::atproto::{
     AtprotoAccountSession, AtprotoAuthOutcome, AtprotoClient, AtprotoClientConfig,
     AtprotoCredentials, AtprotoRpc, DEFAULT_ATPROTO_CLIENT_ID, DEFAULT_ATPROTO_OAUTH_SCOPE,
     LegacySessionCredentials, OAuthSessionCredentials, complete_atproto_oauth,
-    create_legacy_session, default_atproto_client_id, discover_atproto_oauth_servers,
+    create_legacy_session, default_atproto_client_id, discover_atproto_oauth_servers_with_policy,
     resolve_handle_and_pds, start_atproto_oauth,
 };
+use folio_integrations::EndpointPolicy;
 use folio_integrations::firefox_sync::{FirefoxSyncCredentials, ScopedSyncKey, SyncEndpoints};
 use folio_integrations::oauth::{
     DpopKeyPair, LoopbackCallbackListener, P256PublicJwk, PkceChallenge, delete_secret_json,
@@ -134,13 +135,13 @@ proptest! {
         let expected_challenge = B64_URL.encode(
             digest::digest(&SHA256, a.code_verifier.as_bytes()).as_ref(),
         );
-        prop_assert_eq!(a.code_challenge, expected_challenge);
+        prop_assert_eq!(a.code_challenge.as_str(), expected_challenge.as_str());
 
         prop_assert!(!a.state.contains('='));
         prop_assert_eq!(B64_URL.decode(&a.state).expect("state b64url").len(), 16);
 
-        prop_assert_ne!(a.code_verifier, b.code_verifier);
-        prop_assert_ne!(a.state, b.state);
+        prop_assert_ne!(a.code_verifier.as_str(), b.code_verifier.as_str());
+        prop_assert_ne!(a.state.as_str(), b.state.as_str());
     }
 
     #[test]
@@ -270,33 +271,30 @@ proptest! {
     #[test]
     fn pbt_parse_oauth_redirect_input_accepts_urls_and_bare_codes(
         code in "[a-zA-Z0-9_-]{4,32}",
-        state in prop::option::of("[a-zA-Z0-9_-]{4,24}"),
+        state in "[a-zA-Z0-9_-]{4,24}",
     ) {
         let mut url = Url::parse("https://accounts.example.test/oauth/success").unwrap();
         {
             let mut qp = url.query_pairs_mut();
             qp.append_pair("extra", "1");
             qp.append_pair("code", &code);
-            if let Some(ref st) = state {
-                qp.append_pair("state", st);
-            }
+            qp.append_pair("state", &state);
         }
         let (parsed_code, parsed_state) =
             parse_oauth_redirect_input(url.as_str()).expect("parse URL");
         prop_assert_eq!(parsed_code, code.clone());
-        prop_assert_eq!(parsed_state, state);
+        prop_assert_eq!(parsed_state, Some(state.clone()));
 
         let padded = format!("  {code}  ");
         let (bare_code, bare_state) = parse_oauth_redirect_input(&padded).expect("parse bare");
         prop_assert_eq!(bare_code, code.clone());
         prop_assert_eq!(bare_state, None);
 
-        let empty_opt = format!(
+        // Redirect URLs with empty or missing `state` MUST be rejected (CSRF protection).
+        let empty_state = format!(
             "https://accounts.example.test/cb?code={code}&state=&error="
         );
-        let (c2, s2) = parse_oauth_redirect_input(&empty_opt).expect("empty state/error ignored");
-        prop_assert_eq!(c2, code);
-        prop_assert_eq!(s2, None);
+        prop_assert!(parse_oauth_redirect_input(&empty_state).is_err());
 
         prop_assert!(
             parse_oauth_redirect_input("https://accounts.example.test/cb?code=").is_err()
@@ -466,7 +464,7 @@ async fn bdd_loopback_listener_ignores_unrelated_paths_serves_html_and_enforces_
     );
 
     let wait_task = tokio::task::spawn_blocking(move || {
-        listener.wait_for_callback(Duration::from_millis(500))
+        listener.wait_for_callback("st-42", Duration::from_millis(500))
     });
 
     let http = reqwest::Client::builder()
@@ -486,15 +484,15 @@ async fn bdd_loopback_listener_ignores_unrelated_paths_serves_html_and_enforces_
     assert_eq!(params.state.as_deref(), Some("st-42"));
     assert_eq!(params.iss.as_deref(), Some("https://auth.example.test"));
 
-    // Scenario 2: OAuth error query returns Auth error cleanly with description.
+    // Scenario 2: OAuth error query with matching state returns Auth error cleanly with description.
     let err_listener = LoopbackCallbackListener::bind("/callback").expect("bind err");
     let err_redirect = err_listener.redirect_uri().to_owned();
     let err_task = tokio::task::spawn_blocking(move || {
-        err_listener.wait_for_callback(Duration::from_millis(500))
+        err_listener.wait_for_callback("err-st-1", Duration::from_millis(500))
     });
     let _ = http
         .get(format!(
-            "{err_redirect}?error=access_denied&error_description=User+cancelled"
+            "{err_redirect}?state=err-st-1&error=access_denied&error_description=User+cancelled"
         ))
         .send()
         .await
@@ -506,7 +504,7 @@ async fn bdd_loopback_listener_ignores_unrelated_paths_serves_html_and_enforces_
     // Scenario 3: Timeout elapses without any callback.
     let timeout_listener = LoopbackCallbackListener::bind("/callback").expect("bind timeout");
     let timeout_res = tokio::task::spawn_blocking(move || {
-        timeout_listener.wait_for_callback(Duration::from_millis(60))
+        timeout_listener.wait_for_callback("st-timeout", Duration::from_millis(60))
     })
     .await
     .unwrap();
@@ -809,6 +807,7 @@ async fn bdd_atproto_oauth_full_flow_par_dpop_nonce_loopback_and_xrpc_refresh() 
         scope: DEFAULT_ATPROTO_OAUTH_SCOPE.into(),
         plc_directory_url: base.clone(),
         public_api_url: base.clone(),
+        endpoint_policy: EndpointPolicy::LoopbackHttpForTests,
     };
     let http = reqwest::Client::new();
 
@@ -841,7 +840,8 @@ async fn bdd_atproto_oauth_full_flow_par_dpop_nonce_loopback_and_xrpc_refresh() 
     assert_eq!(session.did, "did:plc:alice234");
     assert_eq!(session.handle, "alice.example.test");
 
-    let mut rpc = AtprotoClient::new(&http, &mut session);
+    let mut rpc =
+        AtprotoClient::new(&http, &mut session).with_endpoint_policy(EndpointPolicy::LoopbackHttpForTests);
     assert_eq!(rpc.did(), "did:plc:alice234");
     assert_eq!(rpc.pds_url(), format!("{base}/pds"));
 
@@ -982,6 +982,7 @@ async fn bdd_atproto_oauth_loopback_client_id_and_security_rejections() {
         scope: DEFAULT_ATPROTO_OAUTH_SCOPE.into(),
         plc_directory_url: base.clone(),
         public_api_url: base.clone(),
+        endpoint_policy: EndpointPolicy::LoopbackHttpForTests,
     };
 
     // Direct DID resolution extracts handle from alsoKnownAs without handle RPC
@@ -994,7 +995,7 @@ async fn bdd_atproto_oauth_loopback_client_id_and_security_rejections() {
 
     // 1. Mismatched issuer in discovery metadata must be rejected
     *mode.lock().unwrap() = "bad_issuer";
-    let bad_disc = discover_atproto_oauth_servers(&http, &format!("{base}/pds")).await;
+    let bad_disc = discover_atproto_oauth_servers_with_policy(&http, &format!("{base}/pds"), EndpointPolicy::LoopbackHttpForTests).await;
     assert!(bad_disc.is_err(), "mismatched AS issuer must fail");
     *mode.lock().unwrap() = "normal";
 
@@ -1148,6 +1149,7 @@ async fn bdd_atproto_legacy_create_session_handles_email_2fa_and_refresh_session
         scope: DEFAULT_ATPROTO_OAUTH_SCOPE.into(),
         plc_directory_url: base.clone(),
         public_api_url: base.clone(),
+        endpoint_policy: EndpointPolicy::LoopbackHttpForTests,
     };
     let http = reqwest::Client::new();
 
@@ -1184,7 +1186,8 @@ async fn bdd_atproto_legacy_create_session_handles_email_2fa_and_refresh_session
     };
 
     // Expired legacy access JWT refreshes via refreshSession and retries transparently
-    let mut rpc = AtprotoClient::new(&http, &mut session);
+    let mut rpc =
+        AtprotoClient::new(&http, &mut session).with_endpoint_policy(EndpointPolicy::LoopbackHttpForTests);
     let page = rpc
         .list_records("site.standard.publication", 25, None)
         .await
@@ -1417,7 +1420,8 @@ async fn regression_http_errors_bound_json_details_and_suppress_raw_html_bodies(
         }),
         publications: Vec::new(),
     };
-    let mut client = AtprotoClient::new(&http, &mut session);
+    let mut client =
+        AtprotoClient::new(&http, &mut session).with_endpoint_policy(EndpointPolicy::LoopbackHttpForTests);
 
     let html_err = client
         .list_records("site.standard.publication", 10, None)
@@ -1497,6 +1501,7 @@ async fn regression_atproto_identity_rejects_invalid_handles_dids_doc_id_and_uni
         scope: DEFAULT_ATPROTO_OAUTH_SCOPE.into(),
         plc_directory_url: base.clone(),
         public_api_url: base.clone(),
+        endpoint_policy: EndpointPolicy::LoopbackHttpForTests,
     };
     let http = reqwest::Client::new();
 
@@ -1747,12 +1752,13 @@ async fn regression_atproto_oauth_verifies_resource_https_token_type_scope_issue
         scope: DEFAULT_ATPROTO_OAUTH_SCOPE.into(),
         plc_directory_url: base.clone(),
         public_api_url: base.clone(),
+        endpoint_policy: EndpointPolicy::LoopbackHttpForTests,
     };
 
     // 1. pr_meta.resource mismatch rejected
     state.lock().unwrap().discovery_fault = DiscoveryFault::ResourceMismatch;
     assert!(
-        discover_atproto_oauth_servers(&http, &format!("{base}/pds"))
+        discover_atproto_oauth_servers_with_policy(&http, &format!("{base}/pds"), EndpointPolicy::LoopbackHttpForTests)
             .await
             .is_err(),
         "mismatched protected-resource `resource` must be rejected"
@@ -1761,7 +1767,7 @@ async fn regression_atproto_oauth_verifies_resource_https_token_type_scope_issue
     // 2. Non-HTTPS non-loopback endpoint rejected
     state.lock().unwrap().discovery_fault = DiscoveryFault::NonHttpsEndpoint;
     assert!(
-        discover_atproto_oauth_servers(&http, &format!("{base}/pds"))
+        discover_atproto_oauth_servers_with_policy(&http, &format!("{base}/pds"), EndpointPolicy::LoopbackHttpForTests)
             .await
             .is_err(),
         "non-HTTPS non-loopback token_endpoint must be rejected"
@@ -1823,7 +1829,8 @@ async fn regression_atproto_oauth_verifies_resource_https_token_type_scope_issue
             }),
             publications: Vec::new(),
         };
-        let mut client = AtprotoClient::new(&http, &mut session);
+        let mut client =
+        AtprotoClient::new(&http, &mut session).with_endpoint_policy(EndpointPolicy::LoopbackHttpForTests);
         assert!(
             client
                 .list_records("site.standard.publication", 10, None)
@@ -1900,7 +1907,8 @@ async fn regression_get_blob_enforces_content_length_and_streaming_size_cap() {
         }),
         publications: Vec::new(),
     };
-    let mut client = AtprotoClient::new(&http, &mut session);
+    let mut client =
+        AtprotoClient::new(&http, &mut session).with_endpoint_policy(EndpointPolicy::LoopbackHttpForTests);
 
     assert!(
         client.get_blob("declared_huge").await.is_err(),
@@ -2019,7 +2027,8 @@ async fn regression_dpop_multi_www_authenticate_narrow_401_same_nonce_and_dirty_
         }),
         publications: Vec::new(),
     };
-    let mut client = AtprotoClient::new(&http, &mut session);
+    let mut client =
+        AtprotoClient::new(&http, &mut session).with_endpoint_policy(EndpointPolicy::LoopbackHttpForTests);
     assert!(!client.is_credentials_dirty());
 
     // 1. Multiple WWW-Authenticate headers: second carries use_dpop_nonce -> retry succeeds & sets dirty
@@ -2103,39 +2112,42 @@ async fn bdd_loopback_callback_handles_empty_params_long_headers_and_16kib_cap()
         .build()
         .expect("http client");
 
-    // 1. Empty optional query values (`state=&iss=&error=`) are ignored cleanly.
+    // 1. Empty optional query values (`iss=&error=`) are ignored cleanly when `state` matches.
     let l1 = LoopbackCallbackListener::bind("/callback").expect("bind l1");
     let u1 = l1.redirect_uri().to_owned();
-    let t1 = tokio::task::spawn_blocking(move || l1.wait_for_callback(Duration::from_millis(500)));
+    let t1 =
+        tokio::task::spawn_blocking(move || l1.wait_for_callback("st-1", Duration::from_millis(500)));
     let resp1 = http
-        .get(format!("{u1}?code=valid-code&state=&iss=&error="))
+        .get(format!("{u1}?code=valid-code&state=st-1&iss=&error="))
         .send()
         .await
         .expect("send l1");
     assert_eq!(resp1.status().as_u16(), 200);
     let p1 = t1.await.unwrap().expect("empty optional params ok");
     assert_eq!(p1.code, "valid-code");
-    assert_eq!(p1.state, None);
+    assert_eq!(p1.state.as_deref(), Some("st-1"));
     assert_eq!(p1.iss, None);
 
-    // 2. Empty `code=` is treated as missing authorization code (400 + Auth error).
+    // 2. Empty `code=` with matching state is treated as missing authorization code (400 + Auth error).
     let l2 = LoopbackCallbackListener::bind("/callback").expect("bind l2");
     let u2 = l2.redirect_uri().to_owned();
-    let t2 = tokio::task::spawn_blocking(move || l2.wait_for_callback(Duration::from_millis(500)));
+    let t2 =
+        tokio::task::spawn_blocking(move || l2.wait_for_callback("st-2", Duration::from_millis(500)));
     let resp2 = http
-        .get(format!("{u2}?code="))
+        .get(format!("{u2}?state=st-2&code="))
         .send()
         .await
         .expect("send l2");
     assert_eq!(resp2.status().as_u16(), 400);
     assert!(matches!(t2.await.unwrap(), Err(IntegrationError::Auth(_))));
 
-    // 3. Empty `error_description=` does not append a trailing colon/blank description.
+    // 3. Empty `error_description=` with matching state does not append a trailing colon/blank description.
     let l3 = LoopbackCallbackListener::bind("/callback").expect("bind l3");
     let u3 = l3.redirect_uri().to_owned();
-    let t3 = tokio::task::spawn_blocking(move || l3.wait_for_callback(Duration::from_millis(500)));
+    let t3 =
+        tokio::task::spawn_blocking(move || l3.wait_for_callback("st-3", Duration::from_millis(500)));
     let _ = http
-        .get(format!("{u3}?error=access_denied&error_description="))
+        .get(format!("{u3}?state=st-3&error=access_denied&error_description="))
         .send()
         .await
         .expect("send l3");
@@ -2146,9 +2158,10 @@ async fn bdd_loopback_callback_handles_empty_params_long_headers_and_16kib_cap()
     let long_code = "c".repeat(2500);
     let l4 = LoopbackCallbackListener::bind("/callback").expect("bind l4");
     let u4 = l4.redirect_uri().to_owned();
-    let t4 = tokio::task::spawn_blocking(move || l4.wait_for_callback(Duration::from_millis(500)));
+    let t4 =
+        tokio::task::spawn_blocking(move || l4.wait_for_callback("st-4", Duration::from_millis(500)));
     let resp4 = http
-        .get(format!("{u4}?code={long_code}"))
+        .get(format!("{u4}?state=st-4&code={long_code}"))
         .send()
         .await
         .expect("send l4");
@@ -2160,14 +2173,15 @@ async fn bdd_loopback_callback_handles_empty_params_long_headers_and_16kib_cap()
     let l5 = LoopbackCallbackListener::bind("/callback").expect("bind l5");
     let u5 = Url::parse(l5.redirect_uri()).expect("parse u5");
     let port5 = u5.port().expect("port5");
-    let t5 = tokio::task::spawn_blocking(move || l5.wait_for_callback(Duration::from_millis(500)));
+    let t5 =
+        tokio::task::spawn_blocking(move || l5.wait_for_callback("st-5", Duration::from_millis(200)));
     let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port5))
         .await
         .expect("connect l5");
-    let prefix = "GET /callback?pad=";
+    let prefix = "GET /callback?state=st-5&pad=";
     let pad_len = (16 * 1024) - prefix.len();
     let raw_req = format!(
-        "{prefix}{}&code=past16k HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        "{prefix}{}&code=past16k HTTP/1.1\r\nHost: 127.0.0.1:{port5}\r\n\r\n",
         "a".repeat(pad_len)
     );
     stream.write_all(raw_req.as_bytes()).await.expect("write l5");
@@ -2304,6 +2318,7 @@ async fn bdd_atproto_handle_and_did_validation_enforces_rfc_limits_before_networ
         scope: DEFAULT_ATPROTO_OAUTH_SCOPE.into(),
         plc_directory_url: base.clone(),
         public_api_url: base.clone(),
+        endpoint_policy: EndpointPolicy::LoopbackHttpForTests,
     };
     let http = reqwest::Client::new();
 
@@ -2390,9 +2405,28 @@ async fn bdd_atproto_did_web_validation_and_port_parsing() {
         .timeout(Duration::from_millis(500))
         .build()
         .expect("http client");
-    let cfg = AtprotoClientConfig::default();
+    let prod_cfg = AtprotoClientConfig::default();
+    let cfg = AtprotoClientConfig {
+        endpoint_policy: EndpointPolicy::LoopbackHttpForTests,
+        ..AtprotoClientConfig::default()
+    };
 
-    // Valid did:web with %3A (localhost) and %3a (domain) pass validation and connect to `port`.
+    // Production policy rejects localhost and custom ports in did:web without touching network.
+    for blocked_in_prod in [
+        format!("did:web:localhost%3A{port}"),
+        format!("did:web:didweb.test%3a{port}"),
+        "did:web:127.0.0.1".to_owned(),
+    ] {
+        let before = *accepted.lock().unwrap();
+        let res = resolve_handle_and_pds(&http, &blocked_in_prod, &prod_cfg).await;
+        assert!(
+            matches!(res, Err(IntegrationError::Protocol(_))),
+            "production did:web must reject `{blocked_in_prod}`: {res:?}"
+        );
+        assert_eq!(*accepted.lock().unwrap(), before);
+    }
+
+    // Test-only LoopbackHttpForTests policy allows localhost/domain with %3A/%3a port.
     for valid_with_port in [
         format!("did:web:localhost%3A{port}"),
         format!("did:web:didweb.test%3a{port}"),
@@ -2526,6 +2560,7 @@ async fn bdd_atproto_pds_service_selection_and_discovery_https_validation() {
         scope: DEFAULT_ATPROTO_OAUTH_SCOPE.into(),
         plc_directory_url: base.clone(),
         public_api_url: base.clone(),
+        endpoint_policy: EndpointPolicy::LoopbackHttpForTests,
     };
     let http = reqwest::Client::new();
 
@@ -2546,7 +2581,7 @@ async fn bdd_atproto_pds_service_selection_and_discovery_https_validation() {
     // Discovery rejects endpoints containing user, password, or fragment individually.
     for bad_mode in ["ep_user", "ep_pass", "ep_frag"] {
         *rev_mode.lock().unwrap() = bad_mode;
-        let res = discover_atproto_oauth_servers(&http, &format!("{base}/pds")).await;
+        let res = discover_atproto_oauth_servers_with_policy(&http, &format!("{base}/pds"), EndpointPolicy::LoopbackHttpForTests).await;
         assert!(
             matches!(res, Err(IntegrationError::Protocol(_))),
             "authorization_endpoint mode `{bad_mode}` must be rejected, got {res:?}"
@@ -2555,7 +2590,7 @@ async fn bdd_atproto_pds_service_selection_and_discovery_https_validation() {
 
     // Discovery accepts HTTPS endpoints + revocation_endpoint, and treats blank revocation as None.
     *rev_mode.lock().unwrap() = "https";
-    let disc_https = discover_atproto_oauth_servers(&http, &format!("{base}/pds"))
+    let disc_https = discover_atproto_oauth_servers_with_policy(&http, &format!("{base}/pds"), EndpointPolicy::LoopbackHttpForTests)
         .await
         .expect("discover https endpoints");
     assert_eq!(
@@ -2568,7 +2603,7 @@ async fn bdd_atproto_pds_service_selection_and_discovery_https_validation() {
     );
 
     *rev_mode.lock().unwrap() = "blank";
-    let disc_blank = discover_atproto_oauth_servers(&http, &format!("{base}/pds"))
+    let disc_blank = discover_atproto_oauth_servers_with_policy(&http, &format!("{base}/pds"), EndpointPolicy::LoopbackHttpForTests)
         .await
         .expect("discover blank revocation");
     assert_eq!(disc_blank.revocation_endpoint, None);
@@ -2708,7 +2743,8 @@ async fn bdd_atproto_client_cursor_http_accessor_unquoted_dpop_expiry_and_status
         }),
         publications: Vec::new(),
     };
-    let mut client = AtprotoClient::new(&http, &mut session);
+    let mut client =
+        AtprotoClient::new(&http, &mut session).with_endpoint_policy(EndpointPolicy::LoopbackHttpForTests);
 
     // 1. `http()` returns the caller's configured client, and `list_records` forwards non-empty cursor.
     let probe = client.http().get(format!("{base}/probe")).send().await.expect("probe");

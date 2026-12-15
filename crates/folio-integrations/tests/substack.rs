@@ -12,8 +12,8 @@ use folio_integrations::substack::{
     SubstackConversionNotice, SubstackPublication, analyze_substack_conversions,
     build_substack_draft_payload, candidate_bundle_dirs_for_exe, convert_inline_math_for_substack,
     is_mozilla_signed_xpi, is_substack_subdomain_host, materialize_substack_extension,
-    normalize_substack_publication_url, parse_substack_target_id, resolve_bundled_extension_dir,
-    substack_blocks_requiring_rasterization, substack_target_id,
+    normalize_substack_publication_url, parse_substack_target_id,
+    resolve_bundled_extension_dir_with_policy, substack_blocks_requiring_rasterization, substack_target_id,
 };
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -881,7 +881,7 @@ fn given_running_draft_bridge_when_mock_extension_fetches_job_images_and_posts_r
         let (img_status, img_head, img_bytes) = send_raw_http(
             port,
             &format!(
-                "GET /v1/image/{img_id} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Folio-Bridge-Token: {token}\r\nConnection: close\r\n\r\n"
+                "GET /v1/image/{img_id} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: moz-extension://test-ext\r\nX-Folio-Bridge-Token: {token}\r\nConnection: close\r\n\r\n"
             ),
         );
         assert_eq!(img_status, 200);
@@ -1017,7 +1017,7 @@ fn given_running_bridge_when_attacker_sends_bad_token_web_origin_limits_or_phish
         let (s_nf, h_nf, b_nf) = send_raw_http(
             port,
             &format!(
-                "GET /v1/bad HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Folio-Bridge-Token: {token}\r\nConnection: close\r\n\r\n"
+                "GET /v1/bad HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: moz-extension://test-ext\r\nX-Folio-Bridge-Token: {token}\r\nConnection: close\r\n\r\n"
             ),
         );
         assert_eq!(s_nf, 404);
@@ -1071,7 +1071,7 @@ fn given_running_bridge_when_attacker_sends_bad_token_web_origin_limits_or_phish
         let (s4, h4, _) = send_raw_http(
             port,
             &format!(
-                "POST /v1/result HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Folio-Bridge-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
+                "POST /v1/result HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: moz-extension://test-ext\r\nX-Folio-Bridge-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
                 err_body.len()
             ),
         );
@@ -1104,7 +1104,7 @@ fn assert_bridge_rejects_bad_headers_and_phishing_urls(port: u16, token: &str) {
         let (s3, h3, _) = send_raw_http(
             port,
             &format!(
-                "POST /v1/result HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Folio-Bridge-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{evil_body}",
+                "POST /v1/result HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: moz-extension://test-ext\r\nX-Folio-Bridge-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{evil_body}",
                 evil_body.len()
             ),
         );
@@ -1198,10 +1198,12 @@ fn given_running_discover_bridge_when_mock_extension_posts_publications_then_ret
             DiscoveredSubstackPublication {
                 name: "Alexis Notes".to_owned(),
                 url: "https://alexis.substack.com".to_owned(),
+                substack_url: None,
             },
             DiscoveredSubstackPublication {
                 name: "Custom".to_owned(),
                 url: "https://essays.example.org".to_owned(),
+                substack_url: None,
             },
         ]
     );
@@ -1518,11 +1520,15 @@ fn given_exe_paths_when_resolving_bundled_extension_dirs_then_covers_nix_appimag
     std::fs::create_dir_all(&nested).expect("mkdir");
     std::fs::write(nested.join("folio-substack-bridge.xpi"), b"zip").expect("write xpi");
     assert_eq!(
-        resolve_bundled_extension_dir(Some(tmp.path()), None),
+        resolve_bundled_extension_dir_with_policy(Some(tmp.path()), None, false),
+        None
+    );
+    assert_eq!(
+        resolve_bundled_extension_dir_with_policy(Some(tmp.path()), None, true),
         Some(nested.clone())
     );
     assert_eq!(
-        resolve_bundled_extension_dir(Some(&nested), None),
+        resolve_bundled_extension_dir_with_policy(Some(&nested), None, true),
         Some(nested)
     );
 }

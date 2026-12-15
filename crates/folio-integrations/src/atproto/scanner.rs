@@ -24,6 +24,8 @@ const MAX_GREENGALE_PUB_PAGES: usize = 5;
 const MAX_DOCUMENTS_TO_SCAN: usize = 200;
 const MAX_DOCUMENT_PAGES: usize = 10;
 const MAX_ICON_PX: u32 = 64;
+const MAX_ICON_SOURCE_DIM: u32 = 2048;
+const MAX_ICON_DECODE_ALLOC_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Infers `(PublicationFormat, inferred_by_fallback)` from sibling `site.standard.document`
 /// records, publication base `url`, and optional `app.greengale.publication` presence.
@@ -448,12 +450,29 @@ fn normalize_publication_icon_to_png(raw: &[u8]) -> Option<Vec<u8>> {
     if raw.is_empty() || raw.len() > MAX_ICON_BYTES {
         return None;
     }
-    let decoded = image::load_from_memory(raw).ok()?;
-    let (w, h) = (decoded.width(), decoded.height());
-    if w == 0 || h == 0 {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_ICON_SOURCE_DIM);
+    limits.max_image_height = Some(MAX_ICON_SOURCE_DIM);
+    limits.max_alloc = Some(MAX_ICON_DECODE_ALLOC_BYTES);
+
+    let dim_reader = image::ImageReader::new(Cursor::new(raw))
+        .with_guessed_format()
+        .ok()?;
+    let (w, h) = dim_reader.into_dimensions().ok()?;
+    if w == 0 || h == 0 || w > MAX_ICON_SOURCE_DIM || h > MAX_ICON_SOURCE_DIM {
         return None;
     }
-    let resized = if w > MAX_ICON_PX || h > MAX_ICON_PX {
+
+    let mut decoder = image::ImageReader::new(Cursor::new(raw))
+        .with_guessed_format()
+        .ok()?;
+    decoder.limits(limits);
+    let decoded = decoder.decode().ok()?;
+    let (dw, dh) = (decoded.width(), decoded.height());
+    if dw == 0 || dh == 0 || dw > MAX_ICON_SOURCE_DIM || dh > MAX_ICON_SOURCE_DIM {
+        return None;
+    }
+    let resized = if dw > MAX_ICON_PX || dh > MAX_ICON_PX {
         decoded.resize(MAX_ICON_PX, MAX_ICON_PX, FilterType::Lanczos3)
     } else {
         decoded

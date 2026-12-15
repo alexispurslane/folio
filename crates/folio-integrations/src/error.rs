@@ -32,7 +32,13 @@ impl From<std::io::Error> for IntegrationError {
     }
 }
 
-const MAX_HTTP_ERROR_DETAIL_CHARS: usize = 256;
+pub(crate) const MAX_HTTP_ERROR_DETAIL_CHARS: usize = 256;
+
+/// Formats a `serde_json::Error` on secret-bearing payloads without calling `Display` or `Debug`,
+/// preventing `invalid type: string "<plaintext_secret>"` leaks into logs or UI toasts.
+pub(crate) fn format_redacted_json_error(context: &str, err: &serde_json::Error) -> String {
+    format!("{context} (line {}, column {})", err.line(), err.column())
+}
 
 /// Formats an HTTP error into a bounded, log-safe message that extracts structured JSON
 /// `error` + `error_description`/`message` fields (capped to 256 chars) and avoids dumping
@@ -91,7 +97,7 @@ fn looks_like_html(trimmed: &str) -> bool {
     lower.contains("<!doctype") || lower.contains("<html") || lower.contains("<body")
 }
 
-fn sanitize_and_cap_detail(raw: &str, max_chars: usize) -> Option<String> {
+pub(crate) fn sanitize_and_cap_detail(raw: &str, max_chars: usize) -> Option<String> {
     let mut out = String::new();
     let mut count = 0usize;
     let mut prev_space = true;

@@ -690,6 +690,7 @@ async fn end_to_end_mock_firefox_sync_15_protocol_auth_tokenserver_hawk_and_bso_
         tokenserver_url: format!("{base}/1.0/sync/1.5"),
         client_id: "a2270f727f45f648".into(),
         redirect_uri: format!("{base}/oauth/success"),
+        endpoint_policy: folio_integrations::EndpointPolicy::LoopbackHttpForTests,
     };
 
     let pending = PendingFxAuth::begin(endpoints.clone()).unwrap();

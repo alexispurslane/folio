@@ -13,7 +13,7 @@ use folio_integrations::substack::{
     RasterizedBlockImage, SUBSTACK_EXTENSION_DIR_NAME, SubstackAccountConfig,
     SubstackBridgeServer, SubstackBuildArgs, SubstackPublishOutcome, SubstackPublication,
     build_substack_draft_payload, convert_inline_math_for_substack, materialize_substack_extension,
-    resolve_bundled_extension_dir, substack_blocks_requiring_rasterization,
+    substack_blocks_requiring_rasterization,
 };
 use folio_typo::FontLibrary;
 use folio_typo::block_raster::{
@@ -322,13 +322,14 @@ fn run_single_substack_draft<F>(
 where
     F: FnMut(String),
 {
-    let (payload, _notice) = build_substack_draft_payload(&SubstackBuildArgs {
+    let (mut payload, _notice) = build_substack_draft_payload(&SubstackBuildArgs {
         doc: ctx.doc,
         publication_url: &pub_rec.url,
         existing_draft_id: existing.map(|e| e.draft_id.as_str()),
         rasterized_blocks: ctx.rasterized,
     })
     .map_err(|e| e.to_string())?;
+    payload.substack_url = pub_rec.substack_url.clone();
     let server = SubstackBridgeServer::start_draft_job(payload)
         .map_err(|e| e.to_string())?
         .with_cancel_flag(Arc::clone(ctx.cancel));
@@ -429,7 +430,11 @@ impl FolioApp {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
         let exe_path = std::env::current_exe().ok();
-        let bundled = resolve_bundled_extension_dir(env_dir.as_deref(), exe_path.as_deref());
+        let bundled = folio_integrations::substack::resolve_bundled_extension_dir_with_policy(
+            env_dir.as_deref(),
+            exe_path.as_deref(),
+            cfg!(any(test, debug_assertions)),
+        );
         let target = self.resolve_substack_extension_dir();
         materialize_substack_extension(bundled.as_deref(), &target)
     }
@@ -761,9 +766,10 @@ impl FolioApp {
             Ok(discovered) => {
                 let mut added = 0usize;
                 for item in discovered {
-                    if let Ok(pub_rec) =
+                    if let Ok(mut pub_rec) =
                         SubstackPublication::from_url(&item.url, Some(item.name.as_str()))
                     {
+                        pub_rec.substack_url = item.substack_url;
                         self.substack_ui.config.upsert_publication(pub_rec);
                         added += 1;
                     }

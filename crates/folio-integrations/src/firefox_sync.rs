@@ -6,9 +6,14 @@
 //! Works completely standalone without requiring a local Firefox or Zen installation.
 
 use crate::IntegrationError;
-use crate::error::format_http_error;
+use crate::error::{format_http_error, format_redacted_json_error};
+use crate::http_guard::{
+    MAX_METADATA_AND_TOKEN_BYTES, MAX_SYNC_STORAGE_PAGE_BYTES, ct_eq_str, read_bounded_text,
+    validate_endpoint_url,
+};
 use crate::oauth::{
-    P256PublicJwk, PkceChallenge, delete_secret_json, load_secret_json, save_secret_json,
+    OAuthRedirectInput, P256PublicJwk, PkceChallenge, delete_secret_json, load_secret_json,
+    parse_oauth_redirect, save_secret_json, zeroize_bytes, zeroize_string,
 };
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use aws_lc_rs::agreement::{self, ECDH_P256, EphemeralPrivateKey, UnparsedPublicKey};
@@ -53,6 +58,22 @@ pub struct SyncEndpoints {
     pub tokenserver_url: String,
     pub client_id: String,
     pub redirect_uri: String,
+    #[serde(skip)]
+    pub endpoint_policy: crate::EndpointPolicy,
+}
+
+impl SyncEndpoints {
+    /// Validates every FxA and Token Server endpoint URL against `self.endpoint_policy`.
+    pub fn validate(&self) -> Result<(), IntegrationError> {
+        let policy = self.endpoint_policy;
+        let _ = validate_endpoint_url(&self.authorization_url, "FxA authorization_url", policy, false)?;
+        let _ = validate_endpoint_url(&self.token_url, "FxA token_url", policy, false)?;
+        let _ = validate_endpoint_url(&self.revocation_url, "FxA revocation_url", policy, false)?;
+        let _ = validate_endpoint_url(&self.profile_url, "FxA profile_url", policy, false)?;
+        let _ = validate_endpoint_url(&self.tokenserver_url, "Sync tokenserver_url", policy, false)?;
+        let _ = validate_endpoint_url(&self.redirect_uri, "FxA redirect_uri", policy, false)?;
+        Ok(())
+    }
 }
 
 impl Default for SyncEndpoints {
@@ -65,6 +86,7 @@ impl Default for SyncEndpoints {
             tokenserver_url: "https://token.services.mozilla.com/1.0/sync/1.5".to_owned(),
             client_id: DEFAULT_FXA_CLIENT_ID.to_owned(),
             redirect_uri: DEFAULT_FXA_REDIRECT_URI.to_owned(),
+            endpoint_policy: crate::EndpointPolicy::PublicHttps,
         }
     }
 }
@@ -81,6 +103,14 @@ pub struct FirefoxSyncCredentials {
     pub last_bookmarks_modified: Option<f64>,
     #[serde(default)]
     pub endpoints: SyncEndpoints,
+}
+
+impl Drop for FirefoxSyncCredentials {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.refresh_token);
+        zeroize_string(&mut self.kid);
+        zeroize_string(&mut self.k_b64);
+    }
 }
 
 impl std::fmt::Debug for FirefoxSyncCredentials {
@@ -128,10 +158,17 @@ pub struct PendingFxAuth {
     private_key: Arc<Mutex<Option<EphemeralPrivateKey>>>,
 }
 
+impl Drop for PendingFxAuth {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.state);
+        zeroize_string(&mut self.code_verifier);
+    }
+}
+
 impl std::fmt::Debug for PendingFxAuth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PendingFxAuth")
-            .field("state", &self.state)
+            .field("state", &"[REDACTED]")
             .field("auth_url", &self.auth_url)
             .finish()
     }
@@ -140,6 +177,7 @@ impl std::fmt::Debug for PendingFxAuth {
 impl PendingFxAuth {
     /// Generates fresh PKCE verifier/challenge, random OAuth state, and ephemeral P-256 JWK.
     pub fn begin(endpoints: SyncEndpoints) -> Result<Self, IntegrationError> {
+        endpoints.validate()?;
         let pkce = PkceChallenge::generate()?;
         let rng = SystemRandom::new();
 
@@ -169,8 +207,8 @@ impl PendingFxAuth {
 
         Ok(Self {
             endpoints,
-            state: pkce.state,
-            code_verifier: pkce.code_verifier,
+            state: pkce.state.clone(),
+            code_verifier: pkce.code_verifier.clone(),
             auth_url: url.into(),
             private_key: Arc::new(Mutex::new(Some(priv_key))),
         })
@@ -196,6 +234,13 @@ pub struct ScopedSyncKey {
     pub k_b64: String,
 }
 
+impl Drop for ScopedSyncKey {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.kid);
+        zeroize_string(&mut self.k_b64);
+    }
+}
+
 impl std::fmt::Debug for ScopedSyncKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ScopedSyncKey")
@@ -212,6 +257,13 @@ pub struct KeyBundle {
     pub hmac_key: [u8; 32],
 }
 
+impl Drop for KeyBundle {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.enc_key);
+        zeroize_bytes(&mut self.hmac_key);
+    }
+}
+
 impl std::fmt::Debug for KeyBundle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("KeyBundle")
@@ -225,42 +277,53 @@ impl KeyBundle {
     /// Builds `kSync` directly from the 64-byte URL-safe base64 scoped key `k`
     /// (`enc = k[0..32]`, `hmac = k[32..64]`, matching `mozilla/application-services`).
     pub fn from_scoped_key_b64(k_b64: &str) -> Result<Self, IntegrationError> {
-        let raw = B64_URL
+        let mut raw = B64_URL
             .decode(k_b64.trim())
             .or_else(|_| B64_STD.decode(k_b64.trim()))
             .map_err(|e| IntegrationError::Crypto(format!("invalid scoped key base64: {e}")))?;
         if raw.len() != 64 {
+            let len = raw.len();
+            zeroize_bytes(&mut raw);
             return Err(IntegrationError::Crypto(format!(
-                "expected 64-byte kSync scoped key, got {} bytes",
-                raw.len()
+                "expected 64-byte kSync scoped key, got {len} bytes"
             )));
         }
         let mut enc_key = [0u8; 32];
         let mut hmac_key = [0u8; 32];
         enc_key.copy_from_slice(&raw[0..32]);
         hmac_key.copy_from_slice(&raw[32..64]);
+        zeroize_bytes(&mut raw);
         Ok(Self { enc_key, hmac_key })
     }
 
     /// Builds a bulk collection `KeyBundle` from `[enc_b64_std, hmac_b64_std]` in `/storage/crypto/keys`.
     pub fn from_bulk_pair(enc_b64: &str, hmac_b64: &str) -> Result<Self, IntegrationError> {
-        let enc = B64_STD
+        let mut enc = B64_STD
             .decode(enc_b64.trim())
             .map_err(|e| IntegrationError::Crypto(format!("invalid bulk enc key base64: {e}")))?;
-        let mac = B64_STD
-            .decode(hmac_b64.trim())
-            .map_err(|e| IntegrationError::Crypto(format!("invalid bulk hmac key base64: {e}")))?;
+        let mut mac = match B64_STD.decode(hmac_b64.trim()) {
+            Ok(m) => m,
+            Err(e) => {
+                zeroize_bytes(&mut enc);
+                return Err(IntegrationError::Crypto(format!(
+                    "invalid bulk hmac key base64: {e}"
+                )));
+            }
+        };
         if enc.len() != 32 || mac.len() != 32 {
+            let (el, ml) = (enc.len(), mac.len());
+            zeroize_bytes(&mut enc);
+            zeroize_bytes(&mut mac);
             return Err(IntegrationError::Crypto(format!(
-                "expected 32-byte bulk keys, got ({}, {})",
-                enc.len(),
-                mac.len()
+                "expected 32-byte bulk keys, got ({el}, {ml})"
             )));
         }
         let mut enc_key = [0u8; 32];
         let mut hmac_key = [0u8; 32];
         enc_key.copy_from_slice(&enc);
         hmac_key.copy_from_slice(&mac);
+        zeroize_bytes(&mut enc);
+        zeroize_bytes(&mut mac);
         Ok(Self { enc_key, hmac_key })
     }
 
@@ -353,21 +416,41 @@ impl KeyBundle {
 }
 
 /// RFC 7518 §4.6.2 Concat KDF (NIST SP 800-56A, SHA-256) deriving a 256-bit `A256GCM` CEK
-/// from the P-256 ECDH shared secret `z`.
-fn concat_kdf_a256gcm(z: &[u8]) -> [u8; 32] {
+/// from the P-256 ECDH shared secret `z` and optional `PartyUInfo` (`apu`) / `PartyVInfo` (`apv`).
+fn concat_kdf_a256gcm(z: &[u8], apu: &[u8], apv: &[u8]) -> [u8; 32] {
     let alg = b"A256GCM";
     let mut ctx = digest::Context::new(&SHA256);
     ctx.update(&1u32.to_be_bytes());
     ctx.update(z);
     ctx.update(&(alg.len() as u32).to_be_bytes());
     ctx.update(alg);
-    ctx.update(&0u32.to_be_bytes());
-    ctx.update(&0u32.to_be_bytes());
+    ctx.update(&(apu.len() as u32).to_be_bytes());
+    ctx.update(apu);
+    ctx.update(&(apv.len() as u32).to_be_bytes());
+    ctx.update(apv);
     ctx.update(&256u32.to_be_bytes());
     let d = ctx.finish();
     let mut cek = [0u8; 32];
     cek.copy_from_slice(d.as_ref());
     cek
+}
+
+fn decode_optional_jwe_party_info(
+    raw: Option<&str>,
+    field: &str,
+) -> Result<Vec<u8>, IntegrationError> {
+    let Some(val) = raw else {
+        return Ok(Vec::new());
+    };
+    let decoded = B64_URL
+        .decode(val)
+        .map_err(|e| IntegrationError::Crypto(format!("invalid JWE `{field}` base64: {e}")))?;
+    if u32::try_from(decoded.len()).is_err() {
+        return Err(IntegrationError::Crypto(format!(
+            "JWE `{field}` exceeds maximum length"
+        )));
+    }
+    Ok(decoded)
 }
 
 /// Decrypts Mozilla Accounts `keys_jwe` (`ECDH-ES` + `A256GCM`) and extracts the `oldsync` scoped key.
@@ -382,14 +465,23 @@ pub fn decrypt_keys_jwe(
             parts.len()
         )));
     }
-    let (protected_b64, _enc_key_b64, iv_b64, ct_b64, tag_b64) =
+    let (protected_b64, enc_key_b64, iv_b64, ct_b64, tag_b64) =
         (parts[0], parts[1], parts[2], parts[3], parts[4]);
+    if !enc_key_b64.is_empty() {
+        return Err(IntegrationError::Crypto(
+            "JWE encrypted key must be empty for ECDH-ES".into(),
+        ));
+    }
 
     #[derive(Deserialize)]
     struct JweHeader {
         alg: String,
         enc: String,
         epk: P256PublicJwk,
+        #[serde(default)]
+        apu: Option<String>,
+        #[serde(default)]
+        apv: Option<String>,
     }
 
     let header_bytes = B64_URL.decode(protected_b64).map_err(|e| {
@@ -403,13 +495,15 @@ pub fn decrypt_keys_jwe(
             header.alg, header.enc
         )));
     }
+    let apu = decode_optional_jwe_party_info(header.apu.as_deref(), "apu")?;
+    let apv = decode_optional_jwe_party_info(header.apv.as_deref(), "apv")?;
     let peer_uncompressed = header.epk.to_uncompressed_sec1()?;
     let peer_pub = UnparsedPublicKey::new(&ECDH_P256, peer_uncompressed);
-    let cek = agreement::agree_ephemeral(
+    let mut cek = agreement::agree_ephemeral(
         private_key,
         peer_pub,
         IntegrationError::Crypto("ECDH failed".into()),
-        |z| Ok(concat_kdf_a256gcm(z)),
+        |z| Ok(concat_kdf_a256gcm(z, &apu, &apv)),
     )?;
 
     let iv = B64_URL
@@ -418,39 +512,63 @@ pub fn decrypt_keys_jwe(
     let mut ct_and_tag = B64_URL
         .decode(ct_b64)
         .map_err(|e| IntegrationError::Crypto(format!("invalid JWE ciphertext base64: {e}")))?;
-    let tag = B64_URL
+    let mut tag = B64_URL
         .decode(tag_b64)
         .map_err(|e| IntegrationError::Crypto(format!("invalid JWE tag base64: {e}")))?;
+    if tag.len() != AES_256_GCM.tag_len() {
+        let got = tag.len();
+        zeroize_bytes(&mut cek);
+        zeroize_bytes(&mut ct_and_tag);
+        zeroize_bytes(&mut tag);
+        return Err(IntegrationError::Crypto(format!(
+            "expected {}-byte JWE GCM tag, got {got}",
+            AES_256_GCM.tag_len()
+        )));
+    }
     ct_and_tag.extend_from_slice(&tag);
+    zeroize_bytes(&mut tag);
 
-    let nonce = Nonce::try_assume_unique_for_key(&iv)
-        .map_err(|_| IntegrationError::Crypto("invalid 96-bit AES-GCM nonce".into()))?;
-    let aead_key = LessSafeKey::new(
-        UnboundKey::new(&AES_256_GCM, &cek)
-            .map_err(|_| IntegrationError::Crypto("failed to bind AES-256-GCM key".into()))?,
-    );
-    let plaintext = aead_key
-        .open_in_place(nonce, Aad::from(protected_b64.as_bytes()), &mut ct_and_tag)
-        .map_err(|_| IntegrationError::Crypto("keys_jwe AES-256-GCM decryption failed".into()))?;
+    let parse_res = (|| -> Result<ScopedSyncKey, IntegrationError> {
+        let nonce = Nonce::try_assume_unique_for_key(&iv)
+            .map_err(|_| IntegrationError::Crypto("invalid 96-bit AES-GCM nonce".into()))?;
+        let aead_key = LessSafeKey::new(
+            UnboundKey::new(&AES_256_GCM, &cek)
+                .map_err(|_| IntegrationError::Crypto("failed to bind AES-256-GCM key".into()))?,
+        );
+        let plaintext = aead_key
+            .open_in_place(nonce, Aad::from(protected_b64.as_bytes()), &mut ct_and_tag)
+            .map_err(|_| {
+                IntegrationError::Crypto("keys_jwe AES-256-GCM decryption failed".into())
+            })?;
 
-    let bundle: HashMap<String, serde_json::Value> = serde_json::from_slice(plaintext)
-        .map_err(|e| IntegrationError::Crypto(format!("invalid decrypted keys_jwe JSON: {e}")))?;
-    let oldsync = bundle.get(OLDSYNC_SCOPE).ok_or_else(|| {
-        IntegrationError::Crypto(format!("keys_jwe missing `{OLDSYNC_SCOPE}` entry"))
-    })?;
-    let kid = oldsync
-        .get("kid")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| IntegrationError::Crypto("oldsync key missing `kid`".into()))?
-        .to_owned();
-    let k_b64 = oldsync
-        .get("k")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| IntegrationError::Crypto("oldsync key missing `k`".into()))?
-        .to_owned();
+        let bundle: HashMap<String, serde_json::Value> = serde_json::from_slice(plaintext)
+            .map_err(|e| {
+                IntegrationError::Crypto(format_redacted_json_error(
+                    "invalid decrypted keys_jwe JSON",
+                    &e,
+                ))
+            })?;
+        let oldsync = bundle.get(OLDSYNC_SCOPE).ok_or_else(|| {
+            IntegrationError::Crypto(format!("keys_jwe missing `{OLDSYNC_SCOPE}` entry"))
+        })?;
+        let kid = oldsync
+            .get("kid")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| IntegrationError::Crypto("oldsync key missing `kid`".into()))?
+            .to_owned();
+        let k_b64 = oldsync
+            .get("k")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| IntegrationError::Crypto("oldsync key missing `k`".into()))?
+            .to_owned();
 
-    let _ = KeyBundle::from_scoped_key_b64(&k_b64)?;
-    Ok(ScopedSyncKey { kid, k_b64 })
+        let _ = KeyBundle::from_scoped_key_b64(&k_b64)?;
+        Ok(ScopedSyncKey { kid, k_b64 })
+    })();
+
+    zeroize_bytes(&mut cek);
+    zeroize_bytes(&mut ct_and_tag);
+    parse_res
 }
 
 /// Encrypts a scoped-key JSON payload into a valid compact `ECDH-ES` + `A256GCM` JWE
@@ -487,7 +605,7 @@ pub fn encrypt_keys_jwe_for_test(
         ephem_priv,
         UnparsedPublicKey::new(&ECDH_P256, rec_pub),
         IntegrationError::Crypto("test ECDH failed".into()),
-        |z| Ok(concat_kdf_a256gcm(z)),
+        |z| Ok(concat_kdf_a256gcm(z, &[], &[])),
     )?;
 
     let mut iv = [0u8; 12];
@@ -585,17 +703,31 @@ pub async fn exchange_code_for_credentials(
     pending: &PendingFxAuth,
     redirect_or_code: &str,
 ) -> Result<FirefoxSyncCredentials, IntegrationError> {
-    let (code, returned_state) = parse_oauth_redirect_input(redirect_or_code)?;
-    if let Some(ref st) = returned_state
-        && st != &pending.state
-    {
-        return Err(IntegrationError::Auth(
-            "OAuth state mismatch; start sign-in again".into(),
-        ));
-    }
+    pending.endpoints.validate()?;
+    let code = match parse_oauth_redirect(redirect_or_code)? {
+        OAuthRedirectInput::RedirectUrl { url, code, state } => {
+            if !ct_eq_str(&state, &pending.state) {
+                return Err(IntegrationError::Auth(
+                    "OAuth state mismatch; start sign-in again".into(),
+                ));
+            }
+            let expected_redirect = Url::parse(&pending.endpoints.redirect_uri)
+                .map_err(|e| IntegrationError::Protocol(format!("invalid redirect_uri: {e}")))?;
+            if url.origin() != expected_redirect.origin()
+                || url.path().trim_end_matches('/')
+                    != expected_redirect.path().trim_end_matches('/')
+            {
+                return Err(IntegrationError::Auth(
+                    "redirect URL origin or path did not match expected FxA redirect URI".into(),
+                ));
+            }
+            code
+        }
+        OAuthRedirectInput::BareCode(code) => code,
+    };
     let private_key = pending.take_private_key()?;
 
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "client_id": pending.endpoints.client_id,
         "grant_type": "authorization_code",
         "code": code,
@@ -603,25 +735,32 @@ pub async fn exchange_code_for_credentials(
     })
     .to_string();
 
-    let resp = client
+    let send_res = client
         .post(&pending.endpoints.token_url)
         .header(CONTENT_TYPE, "application/json")
-        .body(body)
+        .body(body.clone())
         .send()
-        .await
+        .await;
+    zeroize_string(&mut body);
+    let resp = send_res
         .map_err(|e| IntegrationError::Http(format!("FxA token exchange failed: {e}")))?;
 
     let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| IntegrationError::Http(format!("reading FxA token response failed: {e}")))?;
-    if !status.is_success() {
-        return Err(IntegrationError::Auth(format_http_error(
-            "Mozilla Accounts rejected code",
-            status,
-            text.as_bytes(),
+    if status.is_redirection() {
+        return Err(IntegrationError::Protocol(format!(
+            "FxA token exchange returned forbidden redirect (HTTP {status})"
         )));
+    }
+    let mut text = read_bounded_text(
+        resp,
+        MAX_METADATA_AND_TOKEN_BYTES,
+        "FxA token response",
+    )
+    .await?;
+    if !status.is_success() {
+        let msg = format_http_error("Mozilla Accounts rejected code", status, text.as_bytes());
+        zeroize_string(&mut text);
+        return Err(IntegrationError::Auth(msg));
     }
 
     #[derive(Deserialize)]
@@ -631,23 +770,28 @@ pub async fn exchange_code_for_credentials(
         keys_jwe: Option<String>,
     }
 
-    let tok: TokenResp = serde_json::from_str(&text)
-        .map_err(|e| IntegrationError::Auth(format!("invalid FxA token JSON: {e}")))?;
-    let refresh_token = tok.refresh_token.ok_or_else(|| {
+    let tok_res = serde_json::from_str::<TokenResp>(&text).map_err(|e| {
+        IntegrationError::Auth(format_redacted_json_error("invalid FxA token JSON", &e))
+    });
+    zeroize_string(&mut text);
+    let mut tok = tok_res?;
+    let refresh_token = tok.refresh_token.take().ok_or_else(|| {
         IntegrationError::Auth("FxA response did not include a refresh_token".into())
     })?;
     let keys_jwe = tok
         .keys_jwe
+        .take()
         .ok_or_else(|| IntegrationError::Auth("FxA response did not include `keys_jwe`".into()))?;
 
     let scoped = decrypt_keys_jwe(&keys_jwe, private_key)?;
     let email = fetch_fxa_email(client, &pending.endpoints.profile_url, &tok.access_token).await;
+    zeroize_string(&mut tok.access_token);
 
     Ok(FirefoxSyncCredentials {
         email,
         refresh_token,
-        kid: scoped.kid,
-        k_b64: scoped.k_b64,
+        kid: scoped.kid.clone(),
+        k_b64: scoped.k_b64.clone(),
         last_history_modified: None,
         last_bookmarks_modified: None,
         endpoints: pending.endpoints.clone(),
@@ -665,10 +809,12 @@ async fn fetch_fxa_email(
         .send()
         .await
         .ok()?;
-    if !resp.status().is_success() {
+    if resp.status().is_redirection() || !resp.status().is_success() {
         return None;
     }
-    let body = resp.text().await.ok()?;
+    let body = read_bounded_text(resp, MAX_METADATA_AND_TOKEN_BYTES, "FxA profile")
+        .await
+        .ok()?;
     let v: serde_json::Value = serde_json::from_str(&body).ok()?;
     v.get("email").and_then(|e| e.as_str()).map(str::to_owned)
 }
@@ -678,7 +824,8 @@ pub async fn revoke_refresh_token(
     client: &reqwest::Client,
     creds: &FirefoxSyncCredentials,
 ) -> Result<(), IntegrationError> {
-    let body = serde_json::json!({
+    creds.endpoints.validate()?;
+    let mut body = serde_json::json!({
         "client_id": creds.endpoints.client_id,
         "refresh_token": creds.refresh_token,
     })
@@ -686,9 +833,10 @@ pub async fn revoke_refresh_token(
     let _ = client
         .post(&creds.endpoints.revocation_url)
         .header(CONTENT_TYPE, "application/json")
-        .body(body)
+        .body(body.clone())
         .send()
         .await;
+    zeroize_string(&mut body);
     Ok(())
 }
 
@@ -697,9 +845,19 @@ pub async fn sync_cloud_collections(
     client: &reqwest::Client,
     creds: &mut FirefoxSyncCredentials,
 ) -> Result<CloudSyncBatch, IntegrationError> {
-    let access_token = refresh_fxa_access_token(client, creds).await?;
-    let sync_tok = fetch_sync_token(client, creds, &access_token).await?;
-    let api_base = sync_tok.api_endpoint.trim_end_matches('/');
+    creds.endpoints.validate()?;
+    let mut access_token = refresh_fxa_access_token(client, creds).await?;
+    let sync_tok_res = fetch_sync_token(client, creds, &access_token).await;
+    zeroize_string(&mut access_token);
+    let sync_tok = sync_tok_res?;
+
+    let _ = validate_endpoint_url(
+        &sync_tok.api_endpoint,
+        "Sync Token Server api_endpoint",
+        creds.endpoints.endpoint_policy,
+        false,
+    )?;
+    let api_base = sync_tok.api_endpoint.trim().trim_end_matches('/');
 
     let hawk_creds = HawkCredentials {
         id: &sync_tok.id,
@@ -744,38 +902,55 @@ struct SyncToken {
     api_endpoint: String,
 }
 
+impl Drop for SyncToken {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.id);
+        zeroize_string(&mut self.key);
+    }
+}
+
 async fn refresh_fxa_access_token(
     client: &reqwest::Client,
     creds: &FirefoxSyncCredentials,
 ) -> Result<String, IntegrationError> {
-    let refresh_body = serde_json::json!({
+    let mut refresh_body = serde_json::json!({
         "client_id": creds.endpoints.client_id,
         "grant_type": "refresh_token",
         "refresh_token": creds.refresh_token,
         "scope": FULL_OAUTH_SCOPE,
     })
     .to_string();
-    let tok_resp = client
+    let send_res = client
         .post(&creds.endpoints.token_url)
         .header(CONTENT_TYPE, "application/json")
-        .body(refresh_body)
+        .body(refresh_body.clone())
         .send()
-        .await
+        .await;
+    zeroize_string(&mut refresh_body);
+    let tok_resp = send_res
         .map_err(|e| IntegrationError::Http(format!("FxA token refresh failed: {e}")))?;
     let tok_status = tok_resp.status();
-    let tok_text = tok_resp
-        .text()
-        .await
-        .map_err(|e| IntegrationError::Http(format!("reading refresh response failed: {e}")))?;
-    if !tok_status.is_success() {
-        return Err(IntegrationError::Auth(format_http_error(
-            "FxA refresh failed",
-            tok_status,
-            tok_text.as_bytes(),
+    if tok_status.is_redirection() {
+        return Err(IntegrationError::Protocol(format!(
+            "FxA token refresh returned forbidden redirect (HTTP {tok_status})"
         )));
     }
-    let tok_json: serde_json::Value = serde_json::from_str(&tok_text)
-        .map_err(|e| IntegrationError::Auth(format!("invalid refresh JSON: {e}")))?;
+    let mut tok_text = read_bounded_text(
+        tok_resp,
+        MAX_METADATA_AND_TOKEN_BYTES,
+        "FxA refresh response",
+    )
+    .await?;
+    if !tok_status.is_success() {
+        let msg = format_http_error("FxA refresh failed", tok_status, tok_text.as_bytes());
+        zeroize_string(&mut tok_text);
+        return Err(IntegrationError::Auth(msg));
+    }
+    let tok_json_res = serde_json::from_str::<serde_json::Value>(&tok_text).map_err(|e| {
+        IntegrationError::Auth(format_redacted_json_error("invalid refresh JSON", &e))
+    });
+    zeroize_string(&mut tok_text);
+    let tok_json = tok_json_res?;
     tok_json
         .get("access_token")
         .and_then(|v| v.as_str())
@@ -796,19 +971,27 @@ async fn fetch_sync_token(
         .await
         .map_err(|e| IntegrationError::Http(format!("Token Server request failed: {e}")))?;
     let ts_status = ts_resp.status();
-    let ts_text = ts_resp
-        .text()
-        .await
-        .map_err(|e| IntegrationError::Http(format!("reading Token Server response failed: {e}")))?;
-    if !ts_status.is_success() {
-        return Err(IntegrationError::Auth(format_http_error(
-            "Sync Token Server error",
-            ts_status,
-            ts_text.as_bytes(),
+    if ts_status.is_redirection() {
+        return Err(IntegrationError::Protocol(format!(
+            "Sync Token Server returned forbidden redirect (HTTP {ts_status})"
         )));
     }
-    serde_json::from_str(&ts_text)
-        .map_err(|e| IntegrationError::Auth(format!("invalid Token Server JSON: {e}")))
+    let mut ts_text = read_bounded_text(
+        ts_resp,
+        MAX_METADATA_AND_TOKEN_BYTES,
+        "Token Server response",
+    )
+    .await?;
+    if !ts_status.is_success() {
+        let msg = format_http_error("Sync Token Server error", ts_status, ts_text.as_bytes());
+        zeroize_string(&mut ts_text);
+        return Err(IntegrationError::Auth(msg));
+    }
+    let parsed = serde_json::from_str::<SyncToken>(&ts_text).map_err(|e| {
+        IntegrationError::Auth(format_redacted_json_error("invalid Token Server JSON", &e))
+    });
+    zeroize_string(&mut ts_text);
+    parsed
 }
 
 async fn fetch_collection_key_bundles(
@@ -820,7 +1003,13 @@ async fn fetch_collection_key_bundles(
     let k_sync = KeyBundle::from_scoped_key_b64(k_b64)?;
     let crypto_keys_url = Url::parse(&format!("{api_base}/storage/crypto/keys"))
         .map_err(|e| IntegrationError::Http(format!("invalid crypto/keys URL: {e}")))?;
-    let (keys_body, _) = hawk_get(client, &crypto_keys_url, hawk_creds).await?;
+    let (keys_body, _) = hawk_get(
+        client,
+        &crypto_keys_url,
+        hawk_creds,
+        MAX_METADATA_AND_TOKEN_BYTES,
+    )
+    .await?;
 
     #[derive(Deserialize)]
     struct RawBso {
@@ -828,7 +1017,7 @@ async fn fetch_collection_key_bundles(
     }
     let keys_bso: RawBso = serde_json::from_str(&keys_body)
         .map_err(|e| IntegrationError::Crypto(format!("invalid crypto/keys BSO JSON: {e}")))?;
-    let keys_plain = k_sync.decrypt_bso_payload(&keys_bso.payload)?;
+    let mut keys_plain = k_sync.decrypt_bso_payload(&keys_bso.payload)?;
 
     #[derive(Deserialize)]
     struct CryptoKeysRecord {
@@ -836,19 +1025,36 @@ async fn fetch_collection_key_bundles(
         #[serde(default)]
         collections: HashMap<String, [String; 2]>,
     }
-    let ck: CryptoKeysRecord = serde_json::from_slice(&keys_plain)
-        .map_err(|e| IntegrationError::Crypto(format!("invalid decrypted crypto/keys JSON: {e}")))?;
+    let ck_res = serde_json::from_slice::<CryptoKeysRecord>(&keys_plain).map_err(|e| {
+        IntegrationError::Crypto(format_redacted_json_error(
+            "invalid decrypted crypto/keys JSON",
+            &e,
+        ))
+    });
+    zeroize_bytes(&mut keys_plain);
+    let mut ck = ck_res?;
 
-    let default_bundle = KeyBundle::from_bulk_pair(&ck.default[0], &ck.default[1])?;
-    let history_bundle = match ck.collections.get("history") {
-        Some([e, h]) => KeyBundle::from_bulk_pair(e, h)?,
-        None => default_bundle.clone(),
-    };
-    let bookmarks_bundle = match ck.collections.get("bookmarks") {
-        Some([e, h]) => KeyBundle::from_bulk_pair(e, h)?,
-        None => default_bundle,
-    };
-    Ok((bookmarks_bundle, history_bundle))
+    let default_bundle = KeyBundle::from_bulk_pair(&ck.default[0], &ck.default[1]);
+    let bundles_res = (|| -> Result<(KeyBundle, KeyBundle), IntegrationError> {
+        let def = default_bundle?;
+        let history_bundle = match ck.collections.get("history") {
+            Some([e, h]) => KeyBundle::from_bulk_pair(e, h)?,
+            None => def.clone(),
+        };
+        let bookmarks_bundle = match ck.collections.get("bookmarks") {
+            Some([e, h]) => KeyBundle::from_bulk_pair(e, h)?,
+            None => def,
+        };
+        Ok((bookmarks_bundle, history_bundle))
+    })();
+    for key_str in &mut ck.default {
+        zeroize_string(key_str);
+    }
+    for pair in ck.collections.values_mut() {
+        zeroize_string(&mut pair[0]);
+        zeroize_string(&mut pair[1]);
+    }
+    bundles_res
 }
 
 #[derive(Deserialize)]
@@ -860,6 +1066,7 @@ async fn hawk_get(
     client: &reqwest::Client,
     url: &Url,
     creds: HawkCredentials<'_>,
+    max_bytes: usize,
 ) -> Result<(String, reqwest::header::HeaderMap), IntegrationError> {
     let rng = SystemRandom::new();
     let mut nonce_bytes = [0u8; 6];
@@ -878,11 +1085,13 @@ async fn hawk_get(
         .map_err(|e| IntegrationError::Http(format!("Sync storage GET failed: {e}")))?;
 
     let status = resp.status();
+    if status.is_redirection() {
+        return Err(IntegrationError::Protocol(format!(
+            "Sync storage GET returned forbidden redirect (HTTP {status})"
+        )));
+    }
     let headers = resp.headers().clone();
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| IntegrationError::Http(format!("reading Sync storage body failed: {e}")))?;
+    let body = read_bounded_text(resp, max_bytes, "Sync storage response").await?;
 
     if status == reqwest::StatusCode::NOT_FOUND {
         return Ok(("[]".to_owned(), headers));
@@ -923,7 +1132,8 @@ async fn fetch_collection_bsos(
             }
         }
 
-        let (body, headers) = hawk_get(client, &url, creds).await?;
+        let (body, headers) =
+            hawk_get(client, &url, creds, MAX_SYNC_STORAGE_PAGE_BYTES).await?;
         if let Some(ts_val) = headers
             .get("x-weave-timestamp")
             .and_then(|v| v.to_str().ok())

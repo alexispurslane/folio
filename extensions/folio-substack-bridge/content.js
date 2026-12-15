@@ -218,7 +218,13 @@
         throw new Error((fetched && fetched.error) || "Could not fetch job from Folio.");
       }
       const job = fetched.job;
-      if (!core.isOriginAllowedForPublication(window.location.origin, job.publication_url)) {
+      if (
+        !core.isOriginAllowedForPublication(
+          window.location.origin,
+          job.publication_url,
+          job.substack_url || null
+        )
+      ) {
         throw new Error(
           `Current browser origin (${window.location.origin}) does not match target Substack publication (${job.publication_url}).`
         );

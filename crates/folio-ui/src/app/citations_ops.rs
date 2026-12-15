@@ -135,7 +135,6 @@ pub(super) struct BackgroundBootServices {
     pub(super) sync_creds: Option<FirefoxSyncCredentials>,
     pub(super) atproto_session: Option<folio_integrations::atproto::AtprotoAccountSession>,
     pub(super) substack_config: folio_integrations::substack::SubstackAccountConfig,
-    pub(super) http_client: reqwest::Client,
     pub(super) favicon_client: reqwest::Client,
 }
 
@@ -165,18 +164,11 @@ pub(super) fn boot_background_services(
                 .flatten()
         })
         .unwrap_or_default();
-    let mk_client = |secs| {
-        reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(secs))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    };
     BackgroundBootServices {
         cite,
         sync_creds,
         atproto_session,
         substack_config,
-        http_client: mk_client(15),
         favicon_client: folio_cite::build_public_http_client(std::time::Duration::from_secs(10)),
     }
 }
@@ -519,7 +511,10 @@ impl FolioApp {
             return Task::none();
         };
         self.citations_ui.cloud_sync.in_flight = true;
-        let client = self.citations_ui.http_client.clone();
+        let client = folio_integrations::build_no_redirect_http_client(
+            std::time::Duration::from_secs(15),
+            creds.endpoints.endpoint_policy,
+        );
         Task::perform(
             async move {
                 match sync_cloud_collections(&client, &mut creds).await {
