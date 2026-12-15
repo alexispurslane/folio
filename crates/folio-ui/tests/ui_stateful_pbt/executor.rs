@@ -177,8 +177,8 @@ fn execute_step_inner(
         | UiAction::FocusPaneClick(_)
         | UiAction::NextTabKeyboard
         | UiAction::CloseTabKeyboard
-        | UiAction::CloseCurrentPane
-        | UiAction::KeepOnlyCurrentPane => {
+        | UiAction::CloseCurrentPane(_)
+        | UiAction::KeepOnlyCurrentPane(_) => {
             harness.coverage.workspace.fetch_add(1, Ordering::Relaxed);
             execute_workspace_action(app, model, harness.paths, action);
         }
@@ -454,8 +454,8 @@ fn execute_workspace_action(
         | UiAction::FocusPaneClick(_)
         | UiAction::NextTabKeyboard
         | UiAction::CloseTabKeyboard
-        | UiAction::CloseCurrentPane
-        | UiAction::KeepOnlyCurrentPane => {
+        | UiAction::CloseCurrentPane(_)
+        | UiAction::KeepOnlyCurrentPane(_) => {
             execute_pane_nav_action(app, model, paths, &pane_ids, action);
         }
         _ => {}
@@ -526,21 +526,33 @@ fn execute_pane_nav_action(
                 UnsavedChoice::DontSave,
             );
         }
-        UiAction::CloseCurrentPane => {
+        UiAction::CloseCurrentPane(choice) => {
             let focused = app.workspace.focused_pane;
             let _ = app.update(Message::Document(DocumentSignal::AppCommand {
                 pane_id: focused.0,
                 command: EditorCommand::ClosePane,
             }));
-            model.close_current_pane();
+            finish_possible_unsaved_pane_close_dialog(
+                app,
+                model,
+                paths,
+                PaneCloseKind::ClosePane,
+                *choice,
+            );
         }
-        UiAction::KeepOnlyCurrentPane => {
+        UiAction::KeepOnlyCurrentPane(choice) => {
             let focused = app.workspace.focused_pane;
             let _ = app.update(Message::Document(DocumentSignal::AppCommand {
                 pane_id: focused.0,
                 command: EditorCommand::KeepOnlyPane,
             }));
-            model.keep_only_current_pane();
+            finish_possible_unsaved_pane_close_dialog(
+                app,
+                model,
+                paths,
+                PaneCloseKind::KeepOnlyPane,
+                *choice,
+            );
         }
         _ => {}
     }
@@ -2124,6 +2136,162 @@ pub fn finish_active_tab_close_discard(app: &mut FolioApp, model: &mut Reference
         }
     }
     model.close_tab(p_idx, t_idx);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneCloseKind {
+    ClosePane,
+    KeepOnlyPane,
+}
+
+impl PaneCloseKind {
+    fn dirty_docs(self, model: &ReferenceUiModel) -> Vec<usize> {
+        match self {
+            Self::ClosePane => model.dirty_docs_closed_by_close_pane(),
+            Self::KeepOnlyPane => model.dirty_docs_closed_by_keep_only_pane(),
+        }
+    }
+
+    fn apply_model(self, model: &mut ReferenceUiModel) {
+        match self {
+            Self::ClosePane => model.close_current_pane(),
+            Self::KeepOnlyPane => model.keep_only_current_pane(),
+        }
+    }
+}
+
+pub fn finish_possible_unsaved_pane_close_dialog(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    paths: &FixturePaths,
+    kind: PaneCloseKind,
+    choice: UnsavedChoice,
+) {
+    let expected_dirty = kind.dirty_docs(model);
+    let expected_prompt = !expected_dirty.is_empty();
+    assert_eq!(
+        app.is_unsaved_changes_dialog_open(),
+        expected_prompt,
+        "{kind:?} prompt mismatch (expected {} dirty docs)",
+        expected_dirty.len()
+    );
+    if !expected_prompt {
+        kind.apply_model(model);
+        return;
+    }
+    assert_eq!(
+        app.unsaved_changes_dialog_docs().len(),
+        expected_dirty.len(),
+        "{kind:?} dialog doc count mismatch"
+    );
+    match choice {
+        UnsavedChoice::Cancel => {
+            let _ = app.update(Message::UnsavedDialog(UnsavedDialogAction::Cancel));
+            assert!(!app.is_unsaved_changes_dialog_open());
+        }
+        UnsavedChoice::DontSave => {
+            let _ = app.update(Message::UnsavedDialog(UnsavedDialogAction::Discard));
+            assert!(!app.is_unsaved_changes_dialog_open());
+            for doc_id in expected_dirty {
+                model.discard_autosave_for_doc(doc_id);
+            }
+            kind.apply_model(model);
+        }
+        UnsavedChoice::Save => {
+            let assigned = save_unsaved_dialog_docs_in_app(app, model, paths, &expected_dirty);
+            assert!(!app.is_unsaved_changes_dialog_open());
+            for (doc_id, path) in assigned {
+                model.save_doc_to(doc_id, path);
+            }
+            kind.apply_model(model);
+        }
+    }
+}
+
+pub fn finish_pane_close_discard(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    kind: PaneCloseKind,
+) {
+    let expected_dirty = kind.dirty_docs(model);
+    let expected_prompt = !expected_dirty.is_empty();
+    assert_eq!(
+        app.is_unsaved_changes_dialog_open(),
+        expected_prompt,
+        "{kind:?} shortcut/palette prompt mismatch"
+    );
+    if expected_prompt {
+        assert_eq!(app.unsaved_changes_dialog_docs().len(), expected_dirty.len());
+        let _ = app.update(Message::UnsavedDialog(UnsavedDialogAction::Discard));
+        assert!(!app.is_unsaved_changes_dialog_open());
+        for doc_id in expected_dirty {
+            model.discard_autosave_for_doc(doc_id);
+        }
+    }
+    kind.apply_model(model);
+}
+
+fn save_unsaved_dialog_docs_in_app(
+    app: &mut FolioApp,
+    model: &ReferenceUiModel,
+    paths: &FixturePaths,
+    dirty_docs: &[usize],
+) -> Vec<(usize, std::path::PathBuf)> {
+    let mut live_paths: std::collections::HashMap<usize, Option<std::path::PathBuf>> = model
+        .docs
+        .iter()
+        .map(|(&id, d)| (id, d.path.clone()))
+        .collect();
+    let mut claimed: std::collections::HashSet<std::path::PathBuf> = live_paths
+        .values()
+        .filter_map(|p| {
+            p.as_ref()
+                .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.clone()))
+        })
+        .collect();
+    let mut assigned: Vec<(usize, std::path::PathBuf)> = Vec::new();
+    let mut untitled_picks: Vec<std::path::PathBuf> = Vec::new();
+    let mut slot_cursor = 0usize;
+    for &doc_id in dirty_docs {
+        let target = if let Some(existing) = live_paths.get(&doc_id).cloned().flatten() {
+            existing
+        } else {
+            let picked = paths
+                .save_paths
+                .iter()
+                .find(|p| {
+                    let c = std::fs::canonicalize(p).unwrap_or_else(|_| (*p).clone());
+                    !claimed.contains(&c)
+                })
+                .cloned()
+                .unwrap_or_else(|| {
+                    let p = paths.save_paths[slot_cursor % paths.save_paths.len()].clone();
+                    slot_cursor += 1;
+                    p
+                });
+            untitled_picks.push(picked.clone());
+            picked
+        };
+        let target_canon = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+        claimed.insert(target_canon.clone());
+        for (&other_id, other_path) in &mut live_paths {
+            if other_id != doc_id
+                && other_path.as_ref().is_some_and(|p| {
+                    std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()) == target_canon
+                })
+            {
+                *other_path = None;
+            }
+        }
+        assigned.push((doc_id, target));
+    }
+    let pick_queue = Arc::new(Mutex::new(std::collections::VecDeque::from(untitled_picks)));
+    app.set_save_as_picker_override(Some(Arc::new(move |_| {
+        pick_queue.lock().expect("pick queue").pop_front()
+    })));
+    let _ = app.update(Message::UnsavedDialog(UnsavedDialogAction::Save));
+    app.set_save_as_picker_override(None);
+    assigned
 }
 
 fn execute_request_quit_with_choice(

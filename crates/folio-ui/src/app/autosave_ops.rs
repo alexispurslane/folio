@@ -854,45 +854,89 @@ impl FolioApp {
                 .documents
                 .get(&doc_id)
                 .is_some_and(|d| d.autosave_state.is_flush_due(now_ms, true));
-            if !due {
-                continue;
+            if due {
+                self.enqueue_autosave_write_for_doc(doc_id, now_ms, mtime);
             }
-            let needs_slot = self
-                .documents
-                .get(&doc_id)
-                .is_some_and(|d| d.path.is_none() && d.untitled_slot.is_none());
-            let allocated = needs_slot.then(|| self.alloc_untitled_slot());
-            if let Some(slot) = allocated
-                && let Some(open) = self.documents.get_mut(&doc_id)
-            {
-                open.untitled_slot = Some(slot);
-            }
-            let Some(target_path) = self.autosave_path_for_doc(doc_id) else {
-                continue;
-            };
-            let Some(open) = self.documents.get_mut(&doc_id) else {
-                continue;
-            };
-            let snapshot = open.doc.snapshot();
-            let doc_version = snapshot.version();
-            open.autosave_job_id = open.autosave_job_id.wrapping_add(1);
-            let job_id = open.autosave_job_id;
-            open.autosave_state = open.autosave_state.begin_flush(doc_version);
-            open.dirty = open.autosave_state.is_dirty();
-            let base_sha256 = open.path.is_some().then(|| {
-                open.base_sha256.clone().unwrap_or_default()
-            });
-            let _ = self.autosave_worker.tx.send(AutosaveCommand::WriteSnapshot {
-                job_id,
-                doc_id: doc_id.0,
-                doc_version,
-                target_path,
-                snapshot,
-                base_sha256,
-                mtime,
-                completed_at_ms: now_ms,
-            });
         }
+    }
+
+    /// Immediately enqueues and synchronously completes atomic autosave writes for every live
+    /// document with un-autosaved edits, bypassing the 1 s debounce delay (used before AppImage
+    /// restart). Returns any `DocId`s that remain un-autosaved (for example due to an I/O error).
+    pub(super) fn force_flush_all_dirty_autosaves_sync(&mut self) -> Vec<DocId> {
+        let now_ms = self.now_ms();
+        let mtime = self.mtime_override();
+        let mut pending: Vec<DocId> = self
+            .documents
+            .iter()
+            .filter_map(|(&id, doc)| {
+                matches!(
+                    doc.autosave_state,
+                    AutosaveState::DirtyPending { .. } | AutosaveState::Autosaving { .. }
+                )
+                .then_some(id)
+            })
+            .collect();
+        pending.sort_unstable();
+        for &doc_id in &pending {
+            self.enqueue_autosave_write_for_doc(doc_id, now_ms, mtime);
+        }
+        self.flush_autosave_worker_sync();
+        pending
+            .into_iter()
+            .filter(|id| {
+                self.documents.get(id).is_some_and(|doc| {
+                    matches!(
+                        doc.autosave_state,
+                        AutosaveState::DirtyPending { .. } | AutosaveState::Autosaving { .. }
+                    )
+                })
+            })
+            .collect()
+    }
+
+    fn enqueue_autosave_write_for_doc(
+        &mut self,
+        doc_id: DocId,
+        now_ms: u64,
+        mtime: Option<SystemTime>,
+    ) {
+        let needs_slot = self
+            .documents
+            .get(&doc_id)
+            .is_some_and(|d| d.path.is_none() && d.untitled_slot.is_none());
+        let allocated = needs_slot.then(|| self.alloc_untitled_slot());
+        if let Some(slot) = allocated
+            && let Some(open) = self.documents.get_mut(&doc_id)
+        {
+            open.untitled_slot = Some(slot);
+        }
+        let Some(target_path) = self.autosave_path_for_doc(doc_id) else {
+            return;
+        };
+        let Some(open) = self.documents.get_mut(&doc_id) else {
+            return;
+        };
+        let snapshot = open.doc.snapshot();
+        let doc_version = snapshot.version();
+        open.autosave_job_id = open.autosave_job_id.wrapping_add(1);
+        let job_id = open.autosave_job_id;
+        open.autosave_state = open.autosave_state.begin_flush(doc_version);
+        open.dirty = open.autosave_state.is_dirty();
+        let base_sha256 = open
+            .path
+            .is_some()
+            .then(|| open.base_sha256.clone().unwrap_or_default());
+        let _ = self.autosave_worker.tx.send(AutosaveCommand::WriteSnapshot {
+            job_id,
+            doc_id: doc_id.0,
+            doc_version,
+            target_path,
+            snapshot,
+            base_sha256,
+            mtime,
+            completed_at_ms: now_ms,
+        });
     }
 
     pub(super) fn handle_autosave_tick(&mut self) -> Task<Message> {

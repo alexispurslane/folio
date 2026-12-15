@@ -425,13 +425,47 @@ impl FolioApp {
     }
 
     fn restart_updated_appimage(&mut self) -> Task<Message> {
+        if self.app_update.config.is_none()
+            || !matches!(self.app_update.phase, UpdatePhase::ReadyToRestart(_))
+        {
+            return Task::none();
+        }
+        if self.settings.writing.autosave_enabled {
+            let unautosaved = self.force_flush_all_dirty_autosaves_sync();
+            if !unautosaved.is_empty() {
+                let docs = self.collect_dirty_summaries_for_ids(&unautosaved);
+                if !docs.is_empty() {
+                    self.open_overlay(ActiveOverlay::UnsavedChangesConfirm(
+                        super::UnsavedChangesDialogState {
+                            action: super::PendingCloseAction::RestartAppImage,
+                            docs,
+                        },
+                    ));
+                    return Task::none();
+                }
+            }
+        } else {
+            let docs = self.collect_open_dirty_summaries();
+            if !docs.is_empty() {
+                self.open_overlay(ActiveOverlay::UnsavedChangesConfirm(
+                    super::UnsavedChangesDialogState {
+                        action: super::PendingCloseAction::RestartAppImage,
+                        docs,
+                    },
+                ));
+                return Task::none();
+            }
+        }
+        self.finish_restart_updated_appimage()
+    }
+
+    pub(super) fn finish_restart_updated_appimage(&mut self) -> Task<Message> {
         let Some(cfg) = self.app_update.config.clone() else {
             return Task::none();
         };
         if !matches!(self.app_update.phase, UpdatePhase::ReadyToRestart(_)) {
             return Task::none();
         }
-        // Flush every pending autosave so open buffers recover cleanly on the next launch.
         self.flush_autosave_worker_sync();
         let open_paths: Vec<OsString> = self
             .documents

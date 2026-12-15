@@ -20,11 +20,14 @@ pub const UNSAVED_DIALOG_CANCEL_ID: &str = "unsaved-dialog-cancel";
 /// Injectable Save As file picker for deterministic headless tests of `Save?` on untitled drafts.
 pub type SaveAsPickerOverride = Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>;
 
-/// Pending close or quit operation gated by `ActiveOverlay::UnsavedChangesConfirm`.
+/// Pending close, quit, or update-restart operation gated by `ActiveOverlay::UnsavedChangesConfirm`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingCloseAction {
     CloseTab(PaneId, usize),
+    ClosePane(PaneId),
+    KeepOnlyPane(PaneId),
     Quit,
+    RestartAppImage,
 }
 
 /// One modified document summarized inside the `Save?` confirmation dialog.
@@ -101,6 +104,44 @@ impl FolioApp {
         self.finish_close_tab(pane_id, idx)
     }
 
+    /// Requests closing pane `pane_id` (`C-x 0`): closes immediately when no dirty document
+    /// loses its last live tab; opens `UnsavedChangesConfirm` otherwise.
+    pub(super) fn request_close_pane(&mut self, pane_id: PaneId) -> Task<Message> {
+        if self.workspace.pane_ids().len() <= 1 {
+            return Task::none();
+        }
+        let docs = self.dirty_docs_closed_by_panes(|pid| pid != pane_id);
+        if !docs.is_empty() {
+            self.open_overlay(ActiveOverlay::UnsavedChangesConfirm(
+                UnsavedChangesDialogState {
+                    action: PendingCloseAction::ClosePane(pane_id),
+                    docs,
+                },
+            ));
+            return Task::none();
+        }
+        self.finish_close_pane(pane_id)
+    }
+
+    /// Requests keeping only pane `keep_pane_id` (`C-x 1`): collapses immediately when no dirty
+    /// document in the other panes loses its last live tab; opens `UnsavedChangesConfirm` otherwise.
+    pub(super) fn request_keep_only_pane(&mut self, keep_pane_id: PaneId) -> Task<Message> {
+        if self.workspace.pane_ids().len() <= 1 {
+            return Task::none();
+        }
+        let docs = self.dirty_docs_closed_by_panes(|pid| pid == keep_pane_id);
+        if !docs.is_empty() {
+            self.open_overlay(ActiveOverlay::UnsavedChangesConfirm(
+                UnsavedChangesDialogState {
+                    action: PendingCloseAction::KeepOnlyPane(keep_pane_id),
+                    docs,
+                },
+            ));
+            return Task::none();
+        }
+        self.finish_keep_only_pane(keep_pane_id)
+    }
+
     fn finish_close_tab(&mut self, pane_id: PaneId, idx: usize) -> Task<Message> {
         if self.workspace.close_tab(pane_id, idx).is_some() {
             self.reconcile_closed_tabs_and_docs();
@@ -110,12 +151,63 @@ impl FolioApp {
         self.focus_editor()
     }
 
-    fn collect_open_dirty_summaries(&self) -> Vec<UnsavedDocSummary> {
+    fn finish_close_pane(&mut self, pane_id: PaneId) -> Task<Message> {
+        if self.workspace.close_pane(pane_id) {
+            self.reconcile_closed_tabs_and_docs();
+            self.on_active_document_changed();
+        }
+        self.focus_editor()
+    }
+
+    fn finish_keep_only_pane(&mut self, keep_pane_id: PaneId) -> Task<Message> {
+        self.workspace.keep_only_pane(keep_pane_id);
+        self.reconcile_closed_tabs_and_docs();
+        self.on_active_document_changed();
+        self.focus_editor()
+    }
+
+    pub(super) fn collect_open_dirty_summaries(&self) -> Vec<UnsavedDocSummary> {
+        self.dirty_docs_closed_by_panes(|_| false)
+    }
+
+    pub(super) fn collect_dirty_summaries_for_ids(&self, ids: &[DocId]) -> Vec<UnsavedDocSummary> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for pid in self.workspace.pane_ids() {
+        for &doc_id in ids {
+            if !seen.insert(doc_id) {
+                continue;
+            }
+            if let Some(open) = self.documents.get(&doc_id)
+                && open.autosave_state.is_dirty()
+            {
+                out.push(UnsavedDocSummary {
+                    doc_id,
+                    title: open.title.clone(),
+                    autosaved: matches!(open.autosave_state, AutosaveState::Autosaved { .. }),
+                });
+            }
+        }
+        out
+    }
+
+    fn dirty_docs_closed_by_panes(&self, keep_pane: impl Fn(PaneId) -> bool) -> Vec<UnsavedDocSummary> {
+        let pane_ids = self.workspace.pane_ids();
+        let mut surviving_docs = HashSet::new();
+        for &pid in &pane_ids {
+            if keep_pane(pid) {
+                for tab in self.workspace.tabs_of(pid).unwrap_or(&[]) {
+                    surviving_docs.insert(tab.doc_id);
+                }
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for &pid in &pane_ids {
+            if keep_pane(pid) {
+                continue;
+            }
             for tab in self.workspace.tabs_of(pid).unwrap_or(&[]) {
-                if !seen.insert(tab.doc_id) {
+                if surviving_docs.contains(&tab.doc_id) || !seen.insert(tab.doc_id) {
                     continue;
                 }
                 if let Some(open) = self.documents.get(&tab.doc_id)
@@ -145,6 +237,19 @@ impl FolioApp {
             },
         ));
         Task::none()
+    }
+
+    fn commit_pending_close_action(&mut self, action: PendingCloseAction) -> Task<Message> {
+        match action {
+            PendingCloseAction::CloseTab(pane_id, idx) => self.finish_close_tab(pane_id, idx),
+            PendingCloseAction::ClosePane(pane_id) => self.finish_close_pane(pane_id),
+            PendingCloseAction::KeepOnlyPane(pane_id) => self.finish_keep_only_pane(pane_id),
+            PendingCloseAction::Quit => {
+                self.chrome.quit_committed = true;
+                iced::exit()
+            }
+            PendingCloseAction::RestartAppImage => self.finish_restart_updated_appimage(),
+        }
     }
 
     fn pick_save_as_path_for_doc(&self, doc_id: DocId) -> Option<PathBuf> {
@@ -197,29 +302,13 @@ impl FolioApp {
                 for doc in &state.docs {
                     self.discard_document_autosave_sync(doc.doc_id);
                 }
-                match state.action {
-                    PendingCloseAction::CloseTab(pane_id, idx) => {
-                        self.finish_close_tab(pane_id, idx)
-                    }
-                    PendingCloseAction::Quit => {
-                        self.chrome.quit_committed = true;
-                        iced::exit()
-                    }
-                }
+                self.commit_pending_close_action(state.action)
             }
             UnsavedDialogAction::Save => {
                 if !self.save_all_listed_docs(&state.docs) {
                     return self.focus_editor();
                 }
-                match state.action {
-                    PendingCloseAction::CloseTab(pane_id, idx) => {
-                        self.finish_close_tab(pane_id, idx)
-                    }
-                    PendingCloseAction::Quit => {
-                        self.chrome.quit_committed = true;
-                        iced::exit()
-                    }
-                }
+                self.commit_pending_close_action(state.action)
             }
         }
     }
@@ -231,24 +320,41 @@ impl FolioApp {
     ) -> Element<'a, Message> {
         let p = self.settings.theme.palette();
         let multi = state.docs.len() > 1;
+        let single_name = state
+            .docs
+            .first()
+            .map_or("this document", |d| d.title.as_str());
         let heading = match (&state.action, multi) {
-            (PendingCloseAction::CloseTab(_, _), _) => {
-                let name = state
-                    .docs
-                    .first()
-                    .map_or("this document", |d| d.title.as_str());
-                format!("Save changes to \"{name}\" before closing?")
-            }
+            (
+                PendingCloseAction::CloseTab(_, _)
+                | PendingCloseAction::ClosePane(_)
+                | PendingCloseAction::KeepOnlyPane(_),
+                false,
+            ) => format!("Save changes to \"{single_name}\" before closing?"),
+            (
+                PendingCloseAction::CloseTab(_, _)
+                | PendingCloseAction::ClosePane(_)
+                | PendingCloseAction::KeepOnlyPane(_),
+                true,
+            ) => format!(
+                "Save changes to {} modified documents before closing?",
+                state.docs.len()
+            ),
             (PendingCloseAction::Quit, false) => {
-                let name = state
-                    .docs
-                    .first()
-                    .map_or("this document", |d| d.title.as_str());
-                format!("Save changes to \"{name}\" before quitting?")
+                format!("Save changes to \"{single_name}\" before quitting?")
             }
             (PendingCloseAction::Quit, true) => {
                 format!(
                     "Save changes to {} modified documents before quitting?",
+                    state.docs.len()
+                )
+            }
+            (PendingCloseAction::RestartAppImage, false) => {
+                format!("Save changes to \"{single_name}\" before restarting to update?")
+            }
+            (PendingCloseAction::RestartAppImage, true) => {
+                format!(
+                    "Save changes to {} modified documents before restarting to update?",
                     state.docs.len()
                 )
             }

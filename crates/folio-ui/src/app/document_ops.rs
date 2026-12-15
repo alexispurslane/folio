@@ -561,17 +561,8 @@ impl FolioApp {
             EditorCommand::SplitPaneRight => {
                 self.split_pane_sharing_active_doc(pid, SplitAxis::Vertical);
             }
-            EditorCommand::ClosePane => {
-                if self.workspace.close_pane(pid) {
-                    self.reconcile_closed_tabs_and_docs();
-                    self.on_active_document_changed();
-                }
-            }
-            EditorCommand::KeepOnlyPane => {
-                self.workspace.keep_only_pane(pid);
-                self.reconcile_closed_tabs_and_docs();
-                self.on_active_document_changed();
-            }
+            EditorCommand::ClosePane => return self.request_close_pane(pid),
+            EditorCommand::KeepOnlyPane => return self.request_keep_only_pane(pid),
             EditorCommand::FocusNextPane => {
                 let prev = self.workspace.focused_pane;
                 let next = self.workspace.focus_next_pane();

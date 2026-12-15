@@ -289,8 +289,8 @@ pub enum UiAction {
     FocusPaneClick(usize),
     NextTabKeyboard,
     CloseTabKeyboard,
-    CloseCurrentPane,
-    KeepOnlyCurrentPane,
+    CloseCurrentPane(UnsavedChoice),
+    KeepOnlyCurrentPane(UnsavedChoice),
     HoverLink(Option<usize>),
     ActivateLink(LinkActionChoice),
 
@@ -1048,8 +1048,8 @@ fn arb_workspace_and_tiling_action() -> impl Strategy<Value = UiAction> {
         2 => (0usize..4).prop_map(UiAction::FocusPaneClick),
         2 => Just(UiAction::NextTabKeyboard),
         2 => Just(UiAction::CloseTabKeyboard),
-        1 => Just(UiAction::CloseCurrentPane),
-        1 => Just(UiAction::KeepOnlyCurrentPane),
+        2 => arb_unsaved_choice().prop_map(UiAction::CloseCurrentPane),
+        2 => arb_unsaved_choice().prop_map(UiAction::KeepOnlyCurrentPane),
         3 => arb_link_action_choice().prop_map(UiAction::ActivateLink),
     ]
 }

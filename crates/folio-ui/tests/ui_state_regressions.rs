@@ -4349,6 +4349,308 @@ fn session_favicon_caches_stay_bounded_under_churn() {
     app.check_internal_invariants();
 }
 
+#[test]
+fn close_pane_and_keep_only_pane_gate_unsaved_edits_and_respect_shared_tabs() {
+    use folio_core::{AUTOSAVE_FLUSH_DELAY_MS, TabSaveState, autosave_filename_for_path};
+    use folio_ui::app::UnsavedDialogAction;
+    use folio_ui::workspace::DropZone;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let shared_path = tmp.path().join("shared.md");
+    let draft_path = tmp.path().join("draft.md");
+    let extra_path = tmp.path().join("extra.md");
+    fs::write(&shared_path, "# Shared\n\nOriginal.").expect("write shared");
+    fs::write(&draft_path, "# Draft\n\nOriginal draft.").expect("write draft");
+    fs::write(&extra_path, "# Extra\n\nOriginal extra.").expect("write extra");
+
+    let mut app = boot_test_app(
+        tmp.path().join("settings.json"),
+        vec![shared_path.clone(), draft_path.clone()],
+    );
+    app.set_autosave_clock_ms(Some(1_000));
+    let p0 = app.workspace.focused_pane;
+
+    // Select shared.md (tab 0) in p0, edit it, then split right so p1 shares shared.md.
+    let _ = app.update(Message::SelectTab(p0, 0));
+    app.type_in_block_at(1, 0, "SharedEdit ");
+    let _ = app.update(Message::Document(DocumentSignal::AppCommand {
+        pane_id: p0.0,
+        command: EditorCommand::SplitPaneRight,
+    }));
+    let p1 = app.workspace.focused_pane;
+    assert_ne!(p1, p0);
+
+    // Move draft.md from p0 into p1 and edit it + flush its autosave so draft.md has an on-disk
+    // autosave backup, while shared.md lives in BOTH p0 and p1.
+    let _ = app.update(Message::TabDragStart(p0, 1, "draft.md".into()));
+    let _ = app.update(Message::TabDropOn(p1, DropZone::Center));
+    app.type_in_block_at(1, 0, "DraftEdit ");
+    app.advance_autosave_clock_ms(AUTOSAVE_FLUSH_DELAY_MS);
+    app.flush_autosave_worker_sync();
+    assert_eq!(app.active_doc_save_state(), TabSaveState::Autosaved);
+    let draft_autosave = app
+        .autosave_dir()
+        .join(autosave_filename_for_path(&draft_path));
+    assert!(draft_autosave.exists());
+
+    // 1. ClosePane (C-x 0) on p1 must open UnsavedChangesConfirm listing ONLY draft.md (shared.md
+    // survives in p0). Cancel must preserve p1 and draft.md.
+    let _ = app.update(Message::Document(DocumentSignal::AppCommand {
+        pane_id: p1.0,
+        command: EditorCommand::ClosePane,
+    }));
+    assert!(
+        app.is_unsaved_changes_dialog_open(),
+        "ClosePane on pane owning dirty sole-tab doc must open UnsavedChangesConfirm"
+    );
+    let dialog_docs = app.unsaved_changes_dialog_docs();
+    assert_eq!(dialog_docs.len(), 1);
+    assert_eq!(dialog_docs[0].title, "draft.md");
+
+    let _ = app.update(Message::UnsavedDialog(UnsavedDialogAction::Cancel));
+    assert!(!app.is_unsaved_changes_dialog_open());
+    assert_eq!(app.workspace.pane_ids().len(), 2);
+    app.check_internal_invariants();
+
+    // Re-trigger ClosePane and choose Don't Save: discards draft.md's autosave, closes p1, and
+    // leaves shared.md intact and dirty in p0.
+    let _ = app.update(Message::Document(DocumentSignal::AppCommand {
+        pane_id: p1.0,
+        command: EditorCommand::ClosePane,
+    }));
+    assert!(app.is_unsaved_changes_dialog_open());
+    let _ = app.update(Message::UnsavedDialog(UnsavedDialogAction::Discard));
+    assert!(!app.is_unsaved_changes_dialog_open());
+    assert_eq!(app.workspace.pane_ids().len(), 1);
+    assert!(
+        !draft_autosave.exists(),
+        "Don't Save on ClosePane must delete discarded doc's autosave backup"
+    );
+    assert_eq!(app.documents.len(), 1);
+    assert_eq!(app.active_doc_save_state(), TabSaveState::Autosaved);
+    app.check_internal_invariants();
+
+    // 2. Open extra.md in a split pane p2, edit it, focus p0, and trigger KeepOnlyPane (C-x 1):
+    // must prompt for extra.md, and choosing Save persists extra.md to disk and closes p2.
+    let _ = app.update(Message::FileDropped(extra_path.clone()));
+    let _ = app.update(Message::TabDragStart(p0, 1, "extra.md".into()));
+    let _ = app.update(Message::TabDropOn(p0, DropZone::Right));
+    app.type_in_block_at(1, 0, "SavedViaKeepOnly ");
+    let _ = app.update(Message::Document(DocumentSignal::AppCommand {
+        pane_id: p0.0,
+        command: EditorCommand::KeepOnlyPane,
+    }));
+    assert!(
+        app.is_unsaved_changes_dialog_open(),
+        "KeepOnlyPane closing another pane with dirty sole-tab doc must open UnsavedChangesConfirm"
+    );
+    let keep_docs = app.unsaved_changes_dialog_docs();
+    assert_eq!(keep_docs.len(), 1);
+    assert_eq!(keep_docs[0].title, "extra.md");
+    let _ = app.update(Message::UnsavedDialog(UnsavedDialogAction::Save));
+    assert!(!app.is_unsaved_changes_dialog_open());
+    assert_eq!(app.workspace.pane_ids().len(), 1);
+    assert_eq!(app.documents.len(), 1);
+    let saved_extra = fs::read_to_string(&extra_path).expect("read saved extra.md");
+    assert!(saved_extra.contains("SavedViaKeepOnly "));
+    app.check_internal_invariants();
+}
+
+fn install_mock_ready_appimage_update(app: &mut FolioApp, appimage_path: &std::path::Path) {
+    use folio_integrations::updater::{
+        ReleaseUpdateInfo, SemVer, SignaturePolicy, UpdaterConfig, UpdaterOriginPolicy,
+    };
+    use folio_ui::app::UpdateAction;
+
+    let cfg = UpdaterConfig {
+        releases_api_url: "http://127.0.0.1:9/releases/latest".into(),
+        current_version: SemVer {
+            major: 0,
+            minor: 5,
+            patch: 0,
+            prerelease: None,
+        },
+        target_arch: "x86_64".into(),
+        appimage_path: appimage_path.to_path_buf(),
+        origin_policy: UpdaterOriginPolicy::LoopbackMock { port: 9 },
+        signature_policy: SignaturePolicy::UnconfiguredFailClosed,
+    };
+    let release = ReleaseUpdateInfo {
+        tag_name: "v0.6.0".into(),
+        version: SemVer {
+            major: 0,
+            minor: 6,
+            patch: 0,
+            prerelease: None,
+        },
+        html_url: "https://github.com/alexispurslane/folio/releases/tag/v0.6.0".into(),
+        body: "Release notes".into(),
+        asset_name: "Folio-v0.6.0-x86_64.AppImage".into(),
+        asset_url: "http://127.0.0.1:9/Folio-v0.6.0-x86_64.AppImage".into(),
+        asset_size: Some(1024),
+        checksums_url: Some("http://127.0.0.1:9/SHA256SUMS.txt".into()),
+        signature_url: Some("http://127.0.0.1:9/SHA256SUMS.txt.sig".into()),
+    };
+    app.set_appimage_updater_for_tests(Some(cfg));
+    app.inject_available_update_for_tests(release.clone());
+    let _ = app.update(Message::Update(UpdateAction::InstallFinished {
+        seq: 0,
+        info: Box::new(release),
+        result: Ok(()),
+    }));
+}
+
+#[test]
+fn appimage_restart_flushes_debounced_autosaves_and_gates_when_autosave_disabled() {
+    use folio_core::{TabSaveState, autosave_filename_for_path};
+    use folio_ui::app::{UnsavedDialogAction, UpdateAction};
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let open_doc = tmp.path().join("open.md");
+    let clean_doc = tmp.path().join("clean.md");
+    let closed_doc = tmp.path().join("closed.md");
+    fs::write(&open_doc, "# Open\n\nBody.").expect("write open");
+    fs::write(&clean_doc, "# Clean\n\nUntouched.").expect("write clean");
+    fs::write(&closed_doc, "# Closed\n\nBody.").expect("write closed");
+
+    let args_capture = tmp.path().join("relaunched_args.txt");
+    let fake_appimage = tmp.path().join("Folio-v0.6.0-x86_64.AppImage");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n",
+        args_capture.display()
+    );
+    fs::write(&fake_appimage, script).expect("write mock appimage");
+    fs::set_permissions(&fake_appimage, fs::Permissions::from_mode(0o755))
+        .expect("chmod mock appimage");
+
+    let mut app = boot_test_app(
+        tmp.path().join("settings.json"),
+        vec![open_doc.clone(), clean_doc.clone(), closed_doc],
+    );
+    let pane = app.workspace.focused_pane;
+    // Close closed_doc so it must NEVER be passed to the relaunched AppImage, and select open_doc.
+    let _ = app.update(Message::CloseTab(pane, 2));
+    let _ = app.update(Message::SelectTab(pane, 0));
+    assert_eq!(app.documents.len(), 2);
+
+    install_mock_ready_appimage_update(&mut app, &fake_appimage);
+    assert!(app.is_update_ready_to_restart());
+
+    // Case A: autosave_enabled == false with a dirty doc -> RestartNow must open Save? dialog
+    // instead of dropping edits and relaunching immediately; clicking Cancel aborts, and clicking
+    // Save writes the file to disk before relaunching.
+    app.set_autosave_clock_ms(Some(1_000));
+    let _ = app.update(Message::SetAutosave(false));
+    app.type_in_block_at(1, 0, "NoAutosaveEdit ");
+    assert_eq!(app.active_doc_save_state(), TabSaveState::Dirty);
+    let _ = app.update(Message::Update(UpdateAction::RestartNow));
+    assert!(
+        app.is_unsaved_changes_dialog_open(),
+        "RestartNow with autosave disabled and dirty docs must open UnsavedChangesConfirm"
+    );
+    {
+        let mut sim = iced_test::Simulator::with_size(
+            iced::Settings::default(),
+            iced::Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(
+            sim.find(iced_test::selector::id(
+                folio_ui::app::UNSAVED_CHANGES_DIALOG_ID
+            ))
+            .is_ok(),
+            "RestartAppImage Save? modal must render in live view"
+        );
+    }
+    assert!(
+        !args_capture.exists(),
+        "RestartNow must not launch the new AppImage before user confirms Save?"
+    );
+    let _ = app.update(Message::UnsavedDialog(UnsavedDialogAction::Cancel));
+    assert!(!app.is_unsaved_changes_dialog_open());
+
+    // Confirm Save via the RestartAppImage dialog persists edits to disk and relaunches.
+    let _ = app.update(Message::Update(UpdateAction::RestartNow));
+    assert!(app.is_unsaved_changes_dialog_open());
+    let _ = app.update(Message::UnsavedDialog(UnsavedDialogAction::Save));
+    assert!(!app.is_unsaved_changes_dialog_open());
+    assert_eq!(app.active_doc_save_state(), TabSaveState::Clean);
+    let saved_on_disk = fs::read_to_string(&open_doc).expect("read saved open.md");
+    assert!(saved_on_disk.contains("NoAutosaveEdit "));
+    for _ in 0..50 {
+        if args_capture.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let _ = fs::remove_file(&args_capture);
+
+    // Case B: autosave_enabled == true with forced I/O failure -> forced flush fails, so
+    // RestartNow must open UnsavedChangesConfirm rather than silently dropping the edit.
+    let _ = app.update(Message::SetAutosave(true));
+    app.type_in_block_at(1, 0, "FailingFlushEdit ");
+    app.set_autosave_io_failure_for_tests(true);
+    let _ = app.update(Message::Update(UpdateAction::RestartNow));
+    assert!(
+        app.is_unsaved_changes_dialog_open(),
+        "RestartNow must gate with UnsavedChangesConfirm if forced autosave flush fails"
+    );
+    assert!(!args_capture.exists());
+    let _ = app.update(Message::UnsavedDialog(UnsavedDialogAction::Cancel));
+    app.set_autosave_io_failure_for_tests(false);
+
+    // Case C: autosave_enabled == true, 0 ms elapsed since edit (debounce timer NOT expired) ->
+    // RestartNow must force-flush the dirty autosave to disk BEFORE relaunching, and pass ONLY
+    // the live open file path.
+    app.type_in_block_at(1, 0, "ImmediateRestart ");
+    assert_eq!(app.active_doc_save_state(), TabSaveState::Dirty);
+    let _ = app.update(Message::Update(UpdateAction::RestartNow));
+    assert!(!app.is_unsaved_changes_dialog_open());
+    assert_eq!(
+        app.active_doc_save_state(),
+        TabSaveState::Autosaved,
+        "RestartNow must force-flush debounced dirty documents before relaunching"
+    );
+    let autosave_file = app
+        .autosave_dir()
+        .join(autosave_filename_for_path(&open_doc));
+    let backed_up = fs::read_to_string(&autosave_file)
+        .expect("forced autosave file must exist on disk before relaunch");
+    assert!(backed_up.contains("ImmediateRestart FailingFlushEdit NoAutosaveEdit "));
+
+    let clean_autosave = app
+        .autosave_dir()
+        .join(autosave_filename_for_path(&clean_doc));
+    assert!(
+        !clean_autosave.exists(),
+        "RestartNow must not fabricate autosave backups for clean documents"
+    );
+
+    // Wait briefly for the spawned mock shell script to write its captured arguments.
+    let mut captured = String::new();
+    for _ in 0..50 {
+        if let Ok(s) = fs::read_to_string(&args_capture)
+            && !s.is_empty()
+        {
+            captured = s;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let mut relaunched_paths: Vec<&str> = captured.lines().collect();
+    relaunched_paths.sort_unstable();
+    let mut expected_paths = vec![
+        clean_doc.to_string_lossy().into_owned(),
+        open_doc.to_string_lossy().into_owned(),
+    ];
+    expected_paths.sort_unstable();
+    assert_eq!(
+        relaunched_paths, expected_paths,
+        "relaunch must pass only live open file paths, never closed documents"
+    );
+}
+
 mod mock_pds_e2e {
     use super::*;
     use folio_integrations::atproto::{

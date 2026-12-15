@@ -165,8 +165,16 @@ fn apply_emacs_chord_to_model(app: &mut FolioApp, model: &mut ReferenceUiModel, 
     match chord {
         EmacsChord::SplitBelow => model.split_focused_keyboard(false),
         EmacsChord::SplitRight => model.split_focused_keyboard(true),
-        EmacsChord::ClosePane => model.close_current_pane(),
-        EmacsChord::KeepOnlyPane => model.keep_only_current_pane(),
+        EmacsChord::ClosePane => crate::executor::finish_pane_close_discard(
+            app,
+            model,
+            crate::executor::PaneCloseKind::ClosePane,
+        ),
+        EmacsChord::KeepOnlyPane => crate::executor::finish_pane_close_discard(
+            app,
+            model,
+            crate::executor::PaneCloseKind::KeepOnlyPane,
+        ),
         EmacsChord::FocusNextPane => model.focus_next_pane(),
         EmacsChord::NextTab => model.next_tab_in_focused_pane(),
         EmacsChord::CloseTab => crate::executor::finish_active_tab_close_discard(app, model),

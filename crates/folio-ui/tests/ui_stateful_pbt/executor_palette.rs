@@ -370,8 +370,16 @@ fn apply_panel_or_workspace_to_model(
         PaletteCommandId::NewTab => model.new_tab(),
         PaletteCommandId::SplitPaneRight => model.split_focused_keyboard(true),
         PaletteCommandId::SplitPaneBelow => model.split_focused_keyboard(false),
-        PaletteCommandId::ClosePane => model.close_current_pane(),
-        PaletteCommandId::KeepOnlyPane => model.keep_only_current_pane(),
+        PaletteCommandId::ClosePane => crate::executor::finish_pane_close_discard(
+            app,
+            model,
+            crate::executor::PaneCloseKind::ClosePane,
+        ),
+        PaletteCommandId::KeepOnlyPane => crate::executor::finish_pane_close_discard(
+            app,
+            model,
+            crate::executor::PaneCloseKind::KeepOnlyPane,
+        ),
         PaletteCommandId::FocusNextPane => model.focus_next_pane(),
         PaletteCommandId::NextTab => model.next_tab_in_focused_pane(),
         PaletteCommandId::CloseTab => crate::executor::finish_active_tab_close_discard(app, model),

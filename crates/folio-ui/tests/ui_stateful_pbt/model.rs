@@ -2896,11 +2896,43 @@ impl ReferenceUiModel {
     }
 
     pub fn open_dirty_doc_ids(&self) -> Vec<usize> {
+        self.dirty_docs_closed_by_panes(|_| false)
+    }
+
+    pub fn dirty_docs_closed_by_close_pane(&self) -> Vec<usize> {
+        if self.layout.leaf_count() <= 1 {
+            return Vec::new();
+        }
+        let target = self.focused_pane_id;
+        self.dirty_docs_closed_by_panes(|pid| pid != target)
+    }
+
+    pub fn dirty_docs_closed_by_keep_only_pane(&self) -> Vec<usize> {
+        if self.layout.leaf_count() <= 1 {
+            return Vec::new();
+        }
+        let keep = self.focused_pane_id;
+        self.dirty_docs_closed_by_panes(|pid| pid == keep)
+    }
+
+    fn dirty_docs_closed_by_panes(&self, keep_pane: impl Fn(usize) -> bool) -> Vec<usize> {
+        let surviving: HashSet<usize> = self
+            .layout
+            .panes()
+            .into_iter()
+            .filter(|pane| keep_pane(pane.id))
+            .flat_map(|pane| pane.tabs)
+            .filter_map(|tid| self.tab_docs.get(&tid).copied())
+            .collect();
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for pane in self.layout.panes() {
+            if keep_pane(pane.id) {
+                continue;
+            }
             for tid in pane.tabs {
                 if let Some(&doc_id) = self.tab_docs.get(&tid)
+                    && !surviving.contains(&doc_id)
                     && seen.insert(doc_id)
                     && self.docs.get(&doc_id).is_some_and(|d| d.dirty)
                 {
