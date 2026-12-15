@@ -1,0 +1,4326 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="paper-light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Folio — Research &amp; Citation Workbench</title>
+  <style>
+    /* =========================================================================
+       Folio Real Palette Tokens (mirrored from crates/folio-ui/src/theme.rs)
+       ========================================================================= */
+    :root,
+    [data-theme="paper-light"] {
+      --paper: #fbf9f6;
+      --paper-recessed: #f4f2ec;
+      --chrome-bg: #f2f0eb;
+      --ink: #1c1917;
+      --muted-ink: #6a645d;
+      --dimmed-ink: #b7b1a8;
+      --accent: #1d4ed8;
+      --accent-hover: #1a44be;
+      --on-accent: #ffffff;
+      --selection: #e0ebfd;
+      --search-match: #feee8a;
+      --search-focus: #fccd41;
+      --code-bg: #efece5;
+      --border: #e3dfd7;
+      --border-strong: #d3cec4;
+      --caret: #1d4ed8;
+      --success: #1e824e;
+      --success-tint: #e8f4ee;
+      --warning: #a16207;
+      --warning-tint: #fcf3db;
+      --control-bg: #fbf9f6;
+      --control-hover: #eae6de;
+      --popover-bg: #fbf9f6;
+      --popover-shadow: 0 14px 36px rgba(28, 25, 23, 0.14), 0 2px 6px rgba(28, 25, 23, 0.06);
+      --passage-wash: rgba(29, 78, 216, 0.065);
+      --passage-ring: rgba(29, 78, 216, 0.28);
+      --cite-chip-bg: rgba(29, 78, 216, 0.075);
+      --cite-chip-hover: rgba(29, 78, 216, 0.14);
+      --cite-chip-raw-bg: rgba(161, 98, 7, 0.10);
+      --cite-chip-raw-ink: #8f5405;
+      --scrollbar-thumb: rgba(106, 100, 93, 0.24);
+      --scrollbar-thumb-hover: rgba(106, 100, 93, 0.42);
+      --backdrop: rgba(28, 25, 23, 0.16);
+    }
+
+    [data-theme="warm-sepia"] {
+      --paper: #f6f0e2;
+      --paper-recessed: #efe8d9;
+      --chrome-bg: #ede5d4;
+      --ink: #2a2017;
+      --muted-ink: #6d5f4e;
+      --dimmed-ink: #bcaf9b;
+      --accent: #9a3412;
+      --accent-hover: #832b0e;
+      --on-accent: #ffffff;
+      --selection: #ebdac0;
+      --search-match: #fadfa5;
+      --search-focus: #eeb938;
+      --code-bg: #ebe2ce;
+      --border: #dbd0ba;
+      --border-strong: #c9bca2;
+      --caret: #9a3412;
+      --success: #1e7a48;
+      --success-tint: #e4edd8;
+      --warning: #92540a;
+      --warning-tint: #f4e6c3;
+      --control-bg: #f6f0e2;
+      --control-hover: #e5dcc9;
+      --popover-bg: #f6f0e2;
+      --popover-shadow: 0 14px 36px rgba(42, 32, 23, 0.16), 0 2px 6px rgba(42, 32, 23, 0.08);
+      --passage-wash: rgba(154, 52, 18, 0.075);
+      --passage-ring: rgba(154, 52, 18, 0.30);
+      --cite-chip-bg: rgba(154, 52, 18, 0.09);
+      --cite-chip-hover: rgba(154, 52, 18, 0.16);
+      --cite-chip-raw-bg: rgba(146, 84, 10, 0.13);
+      --cite-chip-raw-ink: #7d4707;
+      --scrollbar-thumb: rgba(109, 95, 78, 0.25);
+      --scrollbar-thumb-hover: rgba(109, 95, 78, 0.44);
+      --backdrop: rgba(42, 32, 23, 0.20);
+    }
+
+    [data-theme="dark-ink"] {
+      --paper: #17181b;
+      --paper-recessed: #121316;
+      --chrome-bg: #1e2024;
+      --ink: #e9e7e2;
+      --muted-ink: #9a9da7;
+      --dimmed-ink: #555863;
+      --accent: #6eadfc;
+      --accent-hover: #86bcff;
+      --on-accent: #121316;
+      --selection: #283955;
+      --search-match: #785d19;
+      --search-focus: #b78820;
+      --code-bg: #23252b;
+      --border: #2f323a;
+      --border-strong: #3e424d;
+      --caret: #6eadfc;
+      --success: #5ac88b;
+      --success-tint: rgba(90, 200, 139, 0.14);
+      --warning: #eeaf41;
+      --warning-tint: rgba(238, 175, 65, 0.14);
+      --control-bg: #23252b;
+      --control-hover: #2d3038;
+      --popover-bg: #1c1e23;
+      --popover-shadow: 0 18px 44px rgba(0, 0, 0, 0.56), 0 0 0 1px rgba(255, 255, 255, 0.07);
+      --passage-wash: rgba(110, 173, 252, 0.09);
+      --passage-ring: rgba(110, 173, 252, 0.34);
+      --cite-chip-bg: rgba(110, 173, 252, 0.13);
+      --cite-chip-hover: rgba(110, 173, 252, 0.22);
+      --cite-chip-raw-bg: rgba(238, 175, 65, 0.14);
+      --cite-chip-raw-ink: #f3bd59;
+      --scrollbar-thumb: rgba(154, 157, 167, 0.24);
+      --scrollbar-thumb-hover: rgba(154, 157, 167, 0.42);
+      --backdrop: rgba(0, 0, 0, 0.42);
+    }
+
+    [data-theme="oled-black"] {
+      --paper: #000000;
+      --paper-recessed: #060607;
+      --chrome-bg: #0b0b0c;
+      --ink: #eeeeef;
+      --muted-ink: #9497a1;
+      --dimmed-ink: #4d5059;
+      --accent: #74b4ff;
+      --accent-hover: #90c4ff;
+      --on-accent: #000000;
+      --selection: #203353;
+      --search-match: #6b5214;
+      --search-focus: #b78820;
+      --code-bg: #111215;
+      --border: #25262a;
+      --border-strong: #34363c;
+      --caret: #74b4ff;
+      --success: #5ac88b;
+      --success-tint: rgba(90, 200, 139, 0.15);
+      --warning: #f5ba38;
+      --warning-tint: rgba(245, 186, 56, 0.15);
+      --control-bg: #111215;
+      --control-hover: #1b1d22;
+      --popover-bg: #0d0e11;
+      --popover-shadow: 0 20px 48px rgba(0, 0, 0, 0.85), 0 0 0 1px rgba(255, 255, 255, 0.11);
+      --passage-wash: rgba(116, 180, 255, 0.10);
+      --passage-ring: rgba(116, 180, 255, 0.38);
+      --cite-chip-bg: rgba(116, 180, 255, 0.14);
+      --cite-chip-hover: rgba(116, 180, 255, 0.24);
+      --cite-chip-raw-bg: rgba(245, 186, 56, 0.15);
+      --cite-chip-raw-ink: #f7c75b;
+      --scrollbar-thumb: rgba(148, 151, 161, 0.26);
+      --scrollbar-thumb-hover: rgba(148, 151, 161, 0.45);
+      --backdrop: rgba(0, 0, 0, 0.62);
+    }
+
+    /* =========================================================================
+       Typography, Reset & Browser Surface Polish
+       ========================================================================= */
+    :root {
+      --font-ui: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      --font-serif: 'Charter', 'Iowan Old Style', 'Palatino Linotype', 'Book Antiqua', Georgia, serif;
+      --font-mono: 'iA Writer Mono', 'JetBrains Mono', 'SFMono-Regular', ui-monospace, Menlo, monospace;
+      --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+      --left-w: 220px;
+      --right-w: 396px;
+      --titlebar-h: 44px;
+      --statusbar-h: 28px;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      overflow: hidden;
+      background: var(--chrome-bg);
+      color: var(--ink);
+      font-family: var(--font-ui);
+      font-size: 13px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+
+    ::selection {
+      background: var(--selection);
+      color: var(--ink);
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 1px;
+    }
+
+    button, input, select {
+      font-family: inherit;
+      color: inherit;
+    }
+
+    button {
+      cursor: pointer;
+    }
+
+    .tabular {
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Custom subtle scrollbars matching theme */
+    ::-webkit-scrollbar {
+      width: 7px;
+      height: 7px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: var(--scrollbar-thumb);
+      border-radius: 99px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: var(--scrollbar-thumb-hover);
+    }
+
+    /* =========================================================================
+       App Shell Layout (Folio Workbench: Titlebar + 3-pane Body + Status Bar)
+       ========================================================================= */
+    .app-shell {
+      display: grid;
+      grid-template-rows: var(--titlebar-h) 1fr var(--statusbar-h);
+      height: 100vh;
+      width: 100vw;
+      background: var(--chrome-bg);
+    }
+
+    /* Top Titlebar */
+    .titlebar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 0 12px;
+      background: var(--chrome-bg);
+      border-bottom: 1px solid var(--border);
+      user-select: none;
+      z-index: 20;
+    }
+
+    .titlebar-left,
+    .titlebar-center,
+    .titlebar-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .titlebar-center {
+      flex: 1;
+      justify-content: center;
+      min-width: 0;
+    }
+
+    .app-mark {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--ink);
+      padding: 0 6px 0 2px;
+      letter-spacing: -0.01em;
+    }
+
+    .app-mark svg {
+      color: var(--accent);
+    }
+
+    .doc-tab {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 4px 12px;
+      background: var(--paper);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--ink);
+      max-width: 380px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .dirty-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--accent);
+      flex-shrink: 0;
+      opacity: 0;
+      transform: scale(0.5);
+      transition: opacity 150ms var(--ease-out), transform 150ms var(--ease-out);
+    }
+    .dirty-dot.visible {
+      opacity: 1;
+      transform: scale(1);
+    }
+
+    /* Theme Switcher (4 real Folio themes) */
+    .theme-switcher {
+      display: inline-flex;
+      align-items: center;
+      padding: 4px;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      gap: 2px;
+    }
+
+    .theme-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border: none;
+      border-radius: 5px;
+      background: transparent;
+      color: var(--muted-ink);
+      font-size: 11px;
+      font-weight: 500;
+      transition: background 140ms var(--ease-out), color 140ms var(--ease-out);
+      white-space: nowrap;
+    }
+
+    .theme-btn:hover {
+      color: var(--ink);
+    }
+
+    .theme-btn.active {
+      background: var(--paper);
+      color: var(--ink);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    }
+
+    .theme-swatch {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      border: 1px solid rgba(128, 128, 128, 0.35);
+      flex-shrink: 0;
+    }
+
+    /* Chrome Buttons */
+    .icon-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 28px;
+      height: 28px;
+      border: 1px solid transparent;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--muted-ink);
+      transition: background 130ms var(--ease-out), color 130ms var(--ease-out);
+    }
+    .icon-btn:hover {
+      background: var(--control-hover);
+      color: var(--ink);
+    }
+    .icon-btn.active {
+      background: var(--selection);
+      color: var(--accent);
+    }
+
+    .chrome-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 26px;
+      padding: 0 9px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--control-bg);
+      color: var(--ink);
+      font-size: 11.5px;
+      font-weight: 500;
+      white-space: nowrap;
+      transition: background 130ms var(--ease-out), border-color 130ms var(--ease-out), color 130ms var(--ease-out);
+    }
+    .chrome-btn:hover {
+      background: var(--control-hover);
+      border-color: var(--border-strong);
+    }
+    .chrome-btn.active {
+      background: var(--selection);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    .subtle-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 23px;
+      padding: 0 7px;
+      border: 1px solid transparent;
+      border-radius: 5px;
+      background: transparent;
+      color: var(--muted-ink);
+      font-size: 11px;
+      font-weight: 500;
+      white-space: nowrap;
+      transition: background 120ms var(--ease-out), color 120ms var(--ease-out), border-color 120ms var(--ease-out);
+    }
+    .subtle-btn:hover {
+      background: var(--control-hover);
+      color: var(--ink);
+    }
+    .subtle-btn.accent {
+      color: var(--accent);
+    }
+    .subtle-btn.accent:hover {
+      background: var(--selection);
+    }
+    .subtle-btn.warn {
+      color: var(--warning);
+      background: var(--warning-tint);
+    }
+    .subtle-btn.warn:hover {
+      filter: brightness(0.95);
+    }
+    .subtle-btn.pinned {
+      color: var(--accent);
+      background: var(--selection);
+    }
+
+    .primary-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 26px;
+      padding: 0 10px;
+      border: none;
+      border-radius: 6px;
+      background: var(--accent);
+      color: var(--on-accent);
+      font-size: 11.5px;
+      font-weight: 500;
+      white-space: nowrap;
+      transition: background 130ms var(--ease-out);
+    }
+    .primary-btn:hover {
+      background: var(--accent-hover);
+    }
+
+    /* =========================================================================
+       Main 3-Column Workbench
+       ========================================================================= */
+    .workbench {
+      display: flex;
+      min-height: 0;
+      overflow: hidden;
+      position: relative;
+    }
+
+    /* Left Document Outline Sidebar */
+    .left-sidebar {
+      width: var(--left-w);
+      flex-shrink: 0;
+      background: var(--paper-recessed);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      transition: width 180ms var(--ease-out), opacity 160ms var(--ease-out);
+      overflow: hidden;
+    }
+    .left-sidebar.collapsed {
+      width: 0;
+      border-right-width: 0;
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    .sidebar-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 9px 14px;
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+    .sidebar-title {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink);
+      letter-spacing: -0.005em;
+    }
+    .sidebar-meta {
+      font-size: 11px;
+      color: var(--muted-ink);
+    }
+
+    .outline-list {
+      padding: 10px 8px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .outline-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      width: 100%;
+      padding: 6px 8px;
+      border: none;
+      border-radius: 5px;
+      background: transparent;
+      color: var(--muted-ink);
+      font-size: 12px;
+      text-align: left;
+      transition: background 120ms var(--ease-out), color 120ms var(--ease-out);
+    }
+    .outline-item:hover {
+      background: var(--control-hover);
+      color: var(--ink);
+    }
+    .outline-item.h1 {
+      font-weight: 600;
+      color: var(--ink);
+    }
+    .outline-item.h2 {
+      padding-left: 14px;
+    }
+    .outline-item.bib-anchor {
+      margin-top: 8px;
+      padding-top: 8px;
+      border-top: 1px solid var(--border);
+      border-radius: 0 0 5px 5px;
+      color: var(--ink);
+      font-weight: 500;
+    }
+    .outline-item.has-match {
+      background: var(--passage-wash);
+      color: var(--accent);
+    }
+    .outline-count {
+      font-size: 11px;
+      color: var(--muted-ink);
+      flex-shrink: 0;
+    }
+
+    /* Center Paper Sheet Surface */
+    .paper-stage {
+      flex: 1;
+      min-width: 0;
+      background: var(--paper);
+      display: flex;
+      flex-direction: column;
+      position: relative;
+      overflow: hidden;
+    }
+
+    /* Active Passage Filter Banner (appears calmly when a cited source is clicked) */
+    .passage-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 7px 20px;
+      background: var(--paper-recessed);
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--ink);
+      flex-shrink: 0;
+      animation: slideDown 150ms var(--ease-out);
+    }
+    .passage-bar.hidden {
+      display: none;
+    }
+    .passage-bar-info {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .passage-bar-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--accent);
+      flex-shrink: 0;
+    }
+    .passage-bar-label {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .passage-bar-actions {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    @keyframes slideDown {
+      from { opacity: 0; transform: translateY(-4px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    .paper-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 48px 44px 120px;
+      scroll-behavior: smooth;
+    }
+
+    .paper-sheet {
+      max-width: 66ch;
+      margin: 0 auto;
+      font-family: var(--font-serif);
+      font-size: 17.5px;
+      line-height: 1.72;
+      color: var(--ink);
+      caret-color: var(--caret);
+    }
+
+    .manuscript-title {
+      font-family: var(--font-serif);
+      font-size: 30px;
+      font-weight: 600;
+      line-height: 1.24;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+      margin: 0 0 8px;
+    }
+
+    .manuscript-byline {
+      font-family: var(--font-ui);
+      font-size: 12px;
+      color: var(--muted-ink);
+      margin: 0 0 34px;
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+
+    .manuscript-h2 {
+      font-family: var(--font-serif);
+      font-size: 20px;
+      font-weight: 600;
+      line-height: 1.32;
+      letter-spacing: -0.015em;
+      color: var(--ink);
+      margin: 34px 0 12px;
+    }
+
+    /* Paragraph blocks with subtle hover cite trigger & passage highlighting */
+    .doc-paragraph-wrap {
+      position: relative;
+      margin: 0 -14px 16px;
+      padding: 8px 14px;
+      border-radius: 7px;
+      transition: background 180ms var(--ease-out), box-shadow 180ms var(--ease-out);
+    }
+
+    .doc-paragraph-wrap.cited-highlight {
+      background: var(--passage-wash);
+      box-shadow: inset 0 0 0 1px var(--passage-ring);
+    }
+
+    .doc-paragraph-wrap.cited-focus {
+      background: var(--passage-wash);
+      box-shadow: inset 0 0 0 1px var(--accent);
+    }
+
+    .para-gutter-btn {
+      position: absolute;
+      left: -34px;
+      top: 10px;
+      width: 26px;
+      height: 24px;
+      border-radius: 5px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted-ink);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      opacity: 0;
+      transition: opacity 130ms var(--ease-out), background 130ms var(--ease-out), color 130ms var(--ease-out);
+    }
+    .doc-paragraph-wrap:hover .para-gutter-btn,
+    .doc-paragraph-wrap:focus-within .para-gutter-btn,
+    .para-gutter-btn:focus-visible {
+      opacity: 1;
+    }
+    .para-gutter-btn:hover {
+      background: var(--selection);
+      color: var(--accent);
+    }
+
+    .doc-paragraph {
+      margin: 0;
+      outline: none;
+      min-height: 1.72em;
+    }
+
+    /* Inline Citation Tokens inside WYSIWYG prose */
+    .cite-token {
+      display: inline;
+      padding: 1px 4px;
+      margin: 0 1px;
+      border-radius: 4px;
+      background: var(--cite-chip-bg);
+      color: var(--accent);
+      font-family: var(--font-serif);
+      font-size: 0.96em;
+      cursor: pointer;
+      user-select: none;
+      text-decoration: none;
+      transition: background 130ms var(--ease-out), box-shadow 130ms var(--ease-out);
+    }
+    .cite-token:hover {
+      background: var(--cite-chip-hover);
+    }
+    .cite-token.raw {
+      background: var(--cite-chip-raw-bg);
+      color: var(--cite-chip-raw-ink);
+      text-decoration: underline dotted;
+      text-underline-offset: 3px;
+    }
+    .cite-token.footnote-sup {
+      padding: 0 3px;
+      font-family: var(--font-ui);
+      font-size: 0.72em;
+      font-weight: 600;
+      vertical-align: super;
+      line-height: 1;
+      border-radius: 3px;
+      font-variant-numeric: tabular-nums;
+    }
+    .cite-token.active-match {
+      background: var(--accent);
+      color: var(--on-accent);
+    }
+    .cite-token.just-inserted {
+      animation: citePulse 650ms var(--ease-out);
+    }
+    @keyframes citePulse {
+      0% { box-shadow: 0 0 0 4px var(--passage-ring); }
+      100% { box-shadow: 0 0 0 0 transparent; }
+    }
+
+    /* Subtle inline [@ prompt affordance at the active draft line */
+    .inline-trigger-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 1px 7px;
+      margin-left: 4px;
+      border-radius: 5px;
+      border: 1px dashed var(--border-strong);
+      background: var(--paper-recessed);
+      color: var(--muted-ink);
+      font-family: var(--font-ui);
+      font-size: 12px;
+      line-height: 1.5;
+      vertical-align: baseline;
+      user-select: none;
+      transition: border-color 130ms var(--ease-out), color 130ms var(--ease-out), background 130ms var(--ease-out);
+    }
+    .inline-trigger-chip:hover {
+      border-color: var(--accent);
+      background: var(--selection);
+      color: var(--accent);
+    }
+    .inline-trigger-chip code {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--accent);
+    }
+
+    /* Managed Bibliography / Notes Block at Bottom of Paper Sheet */
+    .bib-section {
+      margin-top: 56px;
+      padding-top: 26px;
+      border-top: 1px solid var(--border);
+    }
+
+    .bib-header-row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+
+    .bib-heading {
+      font-family: var(--font-serif);
+      font-size: 21px;
+      font-weight: 600;
+      margin: 0;
+      letter-spacing: -0.015em;
+      color: var(--ink);
+    }
+
+    .bib-style-select {
+      font-family: var(--font-ui);
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--muted-ink);
+      background: var(--paper-recessed);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 24px 4px 9px;
+      appearance: none;
+      background-image: linear-gradient(45deg, transparent 50%, var(--muted-ink) 50%),
+                        linear-gradient(135deg, var(--muted-ink) 50%, transparent 50%);
+      background-position: calc(100% - 12px) 10px, calc(100% - 7px) 10px;
+      background-size: 5px 5px, 5px 5px;
+      background-repeat: no-repeat;
+      cursor: pointer;
+    }
+    .bib-style-select:hover {
+      border-color: var(--border-strong);
+      color: var(--ink);
+    }
+
+    .bib-entries {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .bib-entry {
+      font-family: var(--font-serif);
+      font-size: 15.5px;
+      line-height: 1.62;
+      color: var(--ink);
+      padding-left: 2em;
+      text-indent: -2em;
+      border-radius: 5px;
+      padding-top: 4px;
+      padding-bottom: 4px;
+      padding-right: 8px;
+      cursor: pointer;
+      transition: background 150ms var(--ease-out);
+    }
+    .bib-entry.footnote-item {
+      padding-left: 1.8em;
+      text-indent: -1.8em;
+    }
+    .bib-entry:hover {
+      background: var(--paper-recessed);
+    }
+    .bib-entry.highlighted {
+      background: var(--passage-wash);
+    }
+    .bib-entry.just-added {
+      animation: bibFlash 700ms var(--ease-out);
+    }
+    @keyframes bibFlash {
+      0% { background: var(--selection); }
+      100% { background: transparent; }
+    }
+
+    .bib-note-num {
+      display: inline-block;
+      min-width: 1.8em;
+      font-family: var(--font-ui);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--accent);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .bib-raw-hint {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      margin-left: 8px;
+      text-indent: 0;
+      font-family: var(--font-ui);
+      font-size: 11px;
+      color: var(--warning);
+      background: var(--warning-tint);
+      padding: 1px 6px;
+      border-radius: 4px;
+      vertical-align: middle;
+    }
+
+    /* =========================================================================
+       Right Sources Workbench Sidebar (360px embedded utility panel)
+       ========================================================================= */
+    .right-sidebar {
+      width: var(--right-w);
+      flex-shrink: 0;
+      background: var(--paper-recessed);
+      border-left: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+
+    .sources-tabs-wrap {
+      padding: 8px 10px 6px;
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+      position: relative;
+    }
+
+    .sources-tabs {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 2px;
+      position: relative;
+    }
+
+    .source-tab-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      padding: 6px 4px;
+      border: none;
+      border-radius: 5px;
+      background: transparent;
+      color: var(--muted-ink);
+      font-size: 11.5px;
+      font-weight: 500;
+      white-space: nowrap;
+      transition: color 140ms var(--ease-out), background 140ms var(--ease-out);
+    }
+    .source-tab-btn:hover {
+      color: var(--ink);
+      background: var(--control-hover);
+    }
+    .source-tab-btn.active {
+      color: var(--ink);
+      font-weight: 600;
+    }
+    .source-tab-btn.active svg {
+      color: var(--accent);
+    }
+
+    .tab-count {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 18px;
+      height: 17px;
+      padding: 0 5px;
+      border-radius: 99px;
+      background: var(--code-bg);
+      color: var(--muted-ink);
+      font-size: 11px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+    }
+    .source-tab-btn.active .tab-count {
+      background: var(--selection);
+      color: var(--accent);
+    }
+
+    /* Folio SlidingInkRule indicator */
+    .sliding-ink-track {
+      position: absolute;
+      left: 10px;
+      right: 10px;
+      bottom: 0;
+      height: 2px;
+    }
+    .sliding-ink-rule {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 33.3333%;
+      height: 2px;
+      background: var(--accent);
+      border-radius: 2px;
+      transition: transform 200ms var(--ease-out);
+    }
+
+    .sidebar-body {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    /* Style Selector Band inside In Manuscript tab */
+    .panel-band {
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .band-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .band-label {
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--muted-ink);
+    }
+
+    .style-select {
+      width: 100%;
+      height: 30px;
+      padding: 0 28px 0 9px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--control-bg);
+      color: var(--ink);
+      font-size: 12px;
+      font-weight: 500;
+      appearance: none;
+      background-image: linear-gradient(45deg, transparent 50%, var(--muted-ink) 50%),
+                        linear-gradient(135deg, var(--muted-ink) 50%, transparent 50%);
+      background-position: calc(100% - 14px) 12px, calc(100% - 9px) 12px;
+      background-size: 5px 5px, 5px 5px;
+      background-repeat: no-repeat;
+      cursor: pointer;
+    }
+    .style-select:hover {
+      border-color: var(--border-strong);
+    }
+
+    .style-pills {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 6px;
+    }
+    .style-pill-btn {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 2px;
+      padding: 7px 9px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--control-bg);
+      color: var(--muted-ink);
+      font-size: 11.5px;
+      font-weight: 500;
+      text-align: left;
+      transition: background 120ms var(--ease-out), border-color 120ms var(--ease-out), color 120ms var(--ease-out);
+    }
+    .style-pill-btn:hover {
+      background: var(--control-hover);
+      color: var(--ink);
+    }
+    .style-pill-btn.active {
+      background: var(--selection);
+      border-color: var(--accent);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .style-pill-sample {
+      font-family: var(--font-serif);
+      font-size: 11.5px;
+      font-weight: 400;
+      color: var(--muted-ink);
+    }
+    .style-pill-btn.active .style-pill-sample {
+      color: var(--accent);
+    }
+
+    /* Search & Filter controls inside Browser Library */
+    .search-field-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+    .search-field-wrap svg {
+      position: absolute;
+      left: 9px;
+      color: var(--muted-ink);
+      pointer-events: none;
+    }
+    .text-field {
+      width: 100%;
+      height: 30px;
+      padding: 0 10px 0 30px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--control-bg);
+      color: var(--ink);
+      font-size: 12px;
+      outline: none;
+      transition: border-color 130ms var(--ease-out);
+    }
+    .text-field::placeholder {
+      color: var(--muted-ink);
+    }
+    .text-field:focus {
+      border-color: var(--accent);
+    }
+
+    .segmented {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      padding: 2px;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      gap: 2px;
+    }
+    .seg-btn {
+      height: 23px;
+      border: none;
+      border-radius: 4px;
+      background: transparent;
+      color: var(--muted-ink);
+      font-size: 11px;
+      font-weight: 500;
+      transition: background 120ms var(--ease-out), color 120ms var(--ease-out);
+    }
+    .seg-btn:hover {
+      color: var(--ink);
+    }
+    .seg-btn.active {
+      background: var(--paper);
+      color: var(--ink);
+      font-weight: 600;
+    }
+
+    /* Scrollable source rows (hairline-separated, ZERO nested cards) */
+    .source-list {
+      flex: 1;
+      overflow-y: auto;
+      padding: 4px 0 18px;
+    }
+
+    .list-section-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 14px 6px;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted-ink);
+      border-bottom: 1px solid var(--border);
+      background: var(--paper-recessed);
+      position: sticky;
+      top: 0;
+      z-index: 2;
+    }
+
+    .source-row {
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      transition: background 130ms var(--ease-out);
+    }
+    .source-row:hover {
+      background: var(--control-hover);
+    }
+    .source-row.selected-filter {
+      background: var(--passage-wash);
+    }
+    .source-row.enriching {
+      opacity: 0.72;
+    }
+    .source-row.clickable-cited {
+      cursor: pointer;
+    }
+
+    .source-row-top {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 4px;
+    }
+
+    .source-identity {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .source-key {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--accent);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .source-title {
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--ink);
+      line-height: 1.38;
+      margin-bottom: 3px;
+    }
+
+    .source-ref-preview {
+      font-family: var(--font-serif);
+      font-size: 12.5px;
+      line-height: 1.48;
+      color: var(--ink);
+      margin-bottom: 6px;
+    }
+
+    .source-meta-line {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      font-size: 11px;
+      color: var(--muted-ink);
+      margin-bottom: 6px;
+    }
+
+    .browser-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 11px;
+      color: var(--muted-ink);
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 1px 6px;
+      border-radius: 4px;
+      font-size: 11px;
+      font-weight: 500;
+      white-space: nowrap;
+    }
+    .status-pill.cited {
+      background: var(--selection);
+      color: var(--accent);
+    }
+    .status-pill.raw {
+      background: var(--warning-tint);
+      color: var(--warning);
+    }
+    .status-pill.enriched {
+      background: var(--success-tint);
+      color: var(--success);
+    }
+
+    .source-excerpt {
+      font-family: var(--font-serif);
+      font-style: italic;
+      font-size: 12px;
+      line-height: 1.48;
+      color: var(--muted-ink);
+      margin: 4px 0 7px;
+      padding-left: 9px;
+      border-left: 1px solid var(--border-strong);
+    }
+
+    .source-actions {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 4px;
+      margin-top: 2px;
+    }
+    .source-actions-group {
+      display: flex;
+      align-items: center;
+      gap: 3px;
+    }
+
+    .occ-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 22px;
+      padding: 0 8px;
+      border: 1px solid var(--border);
+      border-radius: 99px;
+      background: var(--paper);
+      color: var(--accent);
+      font-size: 11px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      transition: background 120ms var(--ease-out), border-color 120ms var(--ease-out);
+    }
+    .occ-btn:hover,
+    .occ-btn.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--on-accent);
+    }
+
+    .empty-state {
+      padding: 28px 18px;
+      text-align: center;
+      color: var(--muted-ink);
+      font-size: 12px;
+      line-height: 1.55;
+    }
+    .empty-state strong {
+      display: block;
+      color: var(--ink);
+      font-weight: 600;
+      margin-bottom: 4px;
+    }
+
+    /* Quick URL / DOI Manual Add Bar */
+    .quick-add-box {
+      display: flex;
+      gap: 5px;
+      margin-top: 2px;
+    }
+    .quick-add-box input {
+      flex: 1;
+      height: 28px;
+      padding: 0 8px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--control-bg);
+      color: var(--ink);
+      font-size: 11.5px;
+      outline: none;
+    }
+    .quick-add-box input:focus {
+      border-color: var(--accent);
+    }
+
+    /* =========================================================================
+       Inline [@ Citation Autocomplete Popover (Two-Pane Precision)
+       ========================================================================= */
+    .ac-popover {
+      position: fixed;
+      z-index: 80;
+      width: 660px;
+      max-width: calc(100vw - 24px);
+      background: var(--popover-bg);
+      border-radius: 10px;
+      box-shadow: var(--popover-shadow);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      opacity: 0;
+      transform: translateY(4px) scale(0.99);
+      pointer-events: none;
+      transition: opacity 140ms var(--ease-out), transform 140ms var(--ease-out);
+    }
+    .ac-popover.open {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+      pointer-events: auto;
+    }
+
+    .ac-header {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 9px 12px;
+      border-bottom: 1px solid var(--border);
+      background: var(--paper-recessed);
+    }
+
+    .ac-prefix {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--accent);
+      flex-shrink: 0;
+    }
+
+    .ac-query-input {
+      flex: 1;
+      border: none;
+      background: transparent;
+      color: var(--ink);
+      font-size: 13px;
+      outline: none;
+      min-width: 120px;
+    }
+    .ac-query-input::placeholder {
+      color: var(--muted-ink);
+    }
+
+    .ac-key-hints {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 11px;
+      color: var(--muted-ink);
+      flex-shrink: 0;
+    }
+    .kbd {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 1px 5px;
+      border: 1px solid var(--border-strong);
+      border-radius: 4px;
+      background: var(--paper);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--ink);
+    }
+
+    .ac-body {
+      display: grid;
+      grid-template-columns: 1.15fr 1fr;
+      min-height: 270px;
+      max-height: 320px;
+    }
+
+    .ac-results {
+      overflow-y: auto;
+      border-right: 1px solid var(--border);
+      padding: 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .ac-group-label {
+      padding: 6px 8px 3px;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted-ink);
+    }
+
+    .ac-row {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      padding: 7px 9px;
+      border-radius: 6px;
+      border: none;
+      background: transparent;
+      text-align: left;
+      width: 100%;
+      transition: background 100ms var(--ease-out);
+    }
+    .ac-row:hover {
+      background: var(--control-hover);
+    }
+    .ac-row.selected {
+      background: var(--selection);
+    }
+
+    .ac-row-title {
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--ink);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .ac-row-title mark {
+      background: var(--search-match);
+      color: var(--ink);
+      border-radius: 2px;
+      padding: 0 1px;
+    }
+
+    .ac-row-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 11px;
+      color: var(--muted-ink);
+    }
+    .ac-row-meta-left {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    /* Right Metadata & Excerpt Preview inside [@ Popover */
+    .ac-preview {
+      padding: 12px 14px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      background: var(--paper);
+    }
+
+    .ac-preview-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .ac-preview-type {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--accent);
+      background: var(--selection);
+      padding: 2px 7px;
+      border-radius: 4px;
+    }
+
+    .ac-preview-title {
+      font-family: var(--font-serif);
+      font-size: 14.5px;
+      font-weight: 600;
+      line-height: 1.35;
+      color: var(--ink);
+      margin: 0;
+    }
+
+    .ac-preview-meta {
+      font-size: 11.5px;
+      color: var(--muted-ink);
+      line-height: 1.45;
+    }
+
+    .ac-preview-excerpt {
+      font-family: var(--font-serif);
+      font-style: italic;
+      font-size: 12.5px;
+      line-height: 1.5;
+      color: var(--ink);
+      padding-left: 9px;
+      border-left: 1px solid var(--border-strong);
+      margin: 2px 0;
+    }
+
+    .ac-preview-live {
+      margin-top: auto;
+      padding: 8px 10px;
+      border-radius: 6px;
+      background: var(--paper-recessed);
+      border: 1px solid var(--border);
+    }
+    .ac-preview-live-label {
+      font-size: 11px;
+      color: var(--muted-ink);
+      margin-bottom: 3px;
+    }
+    .ac-preview-live-text {
+      font-family: var(--font-serif);
+      font-size: 13.5px;
+      color: var(--accent);
+      font-weight: 500;
+    }
+
+    /* Bottom One-Keystroke Locator Bar inside [@ Popover */
+    .ac-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 12px;
+      border-top: 1px solid var(--border);
+      background: var(--paper-recessed);
+    }
+
+    .locator-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex: 1;
+      min-width: 0;
+    }
+
+    .locator-label {
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--muted-ink);
+      white-space: nowrap;
+    }
+
+    .locator-input {
+      width: 124px;
+      height: 25px;
+      padding: 0 8px;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      background: var(--paper);
+      color: var(--ink);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      outline: none;
+    }
+    .locator-input:focus {
+      border-color: var(--accent);
+    }
+
+    .locator-presets {
+      display: flex;
+      align-items: center;
+      gap: 3px;
+    }
+
+    .locator-chip {
+      height: 23px;
+      padding: 0 7px;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      background: var(--paper);
+      color: var(--muted-ink);
+      font-family: var(--font-mono);
+      font-size: 11px;
+    }
+    .locator-chip:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    /* =========================================================================
+       Inline Citation Inspector Popover (when clicking a citation in the prose)
+       ========================================================================= */
+    .cite-inspector {
+      position: fixed;
+      z-index: 75;
+      width: 360px;
+      max-width: calc(100vw - 24px);
+      background: var(--popover-bg);
+      border-radius: 9px;
+      box-shadow: var(--popover-shadow);
+      padding: 12px 14px;
+      display: none;
+      flex-direction: column;
+      gap: 9px;
+    }
+    .cite-inspector.open {
+      display: flex;
+      animation: slideDown 130ms var(--ease-out);
+    }
+    .cite-inspector-ref {
+      font-family: var(--font-serif);
+      font-size: 13.5px;
+      line-height: 1.5;
+      color: var(--ink);
+    }
+    .cite-inspector-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      justify-content: space-between;
+    }
+
+    /* =========================================================================
+       Collapsible Design Rationale Drawer
+       ========================================================================= */
+    .rationale-backdrop {
+      position: fixed;
+      inset: 0;
+      background: var(--backdrop);
+      z-index: 88;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 180ms var(--ease-out);
+    }
+    .rationale-backdrop.open {
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    .rationale-drawer {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      z-index: 90;
+      max-height: 62vh;
+      background: var(--paper);
+      border-top: 1px solid var(--border-strong);
+      box-shadow: 0 -12px 36px rgba(0, 0, 0, 0.16);
+      display: flex;
+      flex-direction: column;
+      transform: translateY(100%);
+      transition: transform 220ms var(--ease-out);
+    }
+    .rationale-drawer.open {
+      transform: translateY(0);
+    }
+
+    .rationale-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 11px 22px;
+      background: var(--paper-recessed);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+    .rationale-head h2 {
+      font-size: 13.5px;
+      font-weight: 600;
+      margin: 0;
+      color: var(--ink);
+    }
+
+    .rationale-body {
+      padding: 18px 24px 26px;
+      overflow-y: auto;
+      display: grid;
+      grid-template-columns: 1fr 1.6fr;
+      gap: 24px;
+      max-width: 1240px;
+      margin: 0 auto;
+      width: 100%;
+    }
+
+    .rationale-col h3 {
+      font-size: 13px;
+      font-weight: 600;
+      margin: 0 0 8px;
+      color: var(--ink);
+    }
+    .rationale-col p {
+      font-size: 12.5px;
+      line-height: 1.58;
+      color: var(--muted-ink);
+      margin: 0 0 12px;
+    }
+    .rationale-col ul {
+      margin: 0 0 12px;
+      padding-left: 16px;
+      font-size: 12.5px;
+      line-height: 1.55;
+      color: var(--muted-ink);
+    }
+    .rationale-col li {
+      margin-bottom: 6px;
+    }
+
+    .arch-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+    .arch-table th {
+      text-align: left;
+      padding: 6px 8px;
+      border-bottom: 1px solid var(--border-strong);
+      color: var(--ink);
+      font-weight: 600;
+      background: var(--paper-recessed);
+    }
+    .arch-table td {
+      padding: 7px 8px;
+      border-bottom: 1px solid var(--border);
+      color: var(--muted-ink);
+      vertical-align: top;
+      line-height: 1.48;
+    }
+    .arch-table td:first-child {
+      color: var(--ink);
+      font-weight: 500;
+      white-space: nowrap;
+    }
+    .arch-table code,
+    .rationale-col code {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 1px 4px;
+      border-radius: 4px;
+      background: var(--code-bg);
+      color: var(--ink);
+    }
+
+    /* =========================================================================
+       Bottom Status Bar (Folio Style)
+       ========================================================================= */
+    .statusbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 14px;
+      background: var(--chrome-bg);
+      border-top: 1px solid var(--border);
+      font-size: 11px;
+      color: var(--muted-ink);
+      user-select: none;
+    }
+    .statusbar-group {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+    .status-toast {
+      color: var(--accent);
+      font-weight: 500;
+      transition: opacity 200ms var(--ease-out);
+    }
+
+    /* Responsive adjustments */
+    @media (max-width: 1160px) {
+      .left-sidebar {
+        position: absolute;
+        left: 0;
+        top: 0;
+        bottom: 0;
+        z-index: 30;
+        box-shadow: 8px 0 24px rgba(0, 0, 0, 0.14);
+      }
+      .paper-scroll {
+        padding: 36px 28px 100px;
+      }
+    }
+    @media (max-width: 900px) {
+      .rationale-body {
+        grid-template-columns: 1fr;
+      }
+      .theme-label {
+        display: none;
+      }
+    }
+    @media (max-width: 760px) {
+      .right-sidebar {
+        width: 310px;
+      }
+      .ac-body {
+        grid-template-columns: 1fr;
+      }
+      .ac-preview {
+        display: none;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Chrome Titlebar -->
+    <header class="titlebar">
+      <div class="titlebar-left">
+        <button class="icon-btn active" id="btn-toggle-outline" title="Toggle Outline sidebar" aria-label="Toggle Outline sidebar">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="1.5" y="2.5" width="13" height="11" rx="2" />
+            <line x1="5.5" y1="2.5" x2="5.5" y2="13.5" />
+          </svg>
+        </button>
+        <span class="app-mark">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 2.5h7.5L13 5v8.5a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Z" />
+            <path d="M5 7h6M5 9.8h4.5" />
+          </svg>
+          Folio
+        </span>
+      </div>
+
+      <div class="titlebar-center">
+        <div class="doc-tab" title="Marginalia and the Architecture of Long-Form Attention.md">
+          <span class="dirty-dot" id="dirty-dot" aria-hidden="true"></span>
+          <span>Marginalia and Long-Form Attention.md</span>
+        </div>
+        <button class="chrome-btn" id="btn-top-cite" title="Insert citation at cursor ([@)">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M5 3.5H3.2A1.2 1.2 0 0 0 2 4.7v6.6a1.2 1.2 0 0 0 1.2 1.2H5" />
+            <path d="M11 3.5h1.8a1.2 1.2 0 0 1 1.2 1.2v6.6a1.2 1.2 0 0 1-1.2 1.2H11" />
+            <circle cx="8" cy="8" r="1.9" />
+            <path d="M9.9 8v.6a1.3 1.3 0 0 0 2.1 1" />
+          </svg>
+          Cite <span class="kbd">[@</span>
+        </button>
+      </div>
+
+      <div class="titlebar-right">
+        <div class="theme-switcher" role="group" aria-label="Paper theme">
+          <button class="theme-btn active" data-theme-pick="paper-light" title="Paper Light">
+            <span class="theme-swatch" style="background:#fbf9f6"></span>
+            <span class="theme-label">Paper Light</span>
+          </button>
+          <button class="theme-btn" data-theme-pick="warm-sepia" title="Warm Sepia">
+            <span class="theme-swatch" style="background:#f6f0e2"></span>
+            <span class="theme-label">Warm Sepia</span>
+          </button>
+          <button class="theme-btn" data-theme-pick="dark-ink" title="Dark Ink">
+            <span class="theme-swatch" style="background:#17181b"></span>
+            <span class="theme-label">Dark Ink</span>
+          </button>
+          <button class="theme-btn" data-theme-pick="oled-black" title="OLED Black">
+            <span class="theme-swatch" style="background:#000000"></span>
+            <span class="theme-label">OLED Black</span>
+          </button>
+        </div>
+
+        <button class="chrome-btn" id="btn-rationale" aria-expanded="false" aria-controls="rationale-drawer">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="8" cy="8" r="6" />
+            <line x1="8" y1="7.2" x2="8" y2="11" />
+            <circle cx="8" cy="4.8" r="0.6" fill="currentColor" stroke="none" />
+          </svg>
+          Design Rationale
+        </button>
+      </div>
+    </header>
+
+    <!-- Main 3-Pane Workbench -->
+    <main class="workbench">
+      <!-- Left Document Outline Rail -->
+      <aside class="left-sidebar" id="left-sidebar" aria-label="Document Outline">
+        <div class="sidebar-header">
+          <span class="sidebar-title">Document Outline</span>
+          <span class="sidebar-meta tabular" id="outline-word-count">412 words</span>
+        </div>
+        <nav class="outline-list" id="outline-list"></nav>
+      </aside>
+
+      <!-- Center Live Paper Sheet -->
+      <section class="paper-stage" aria-label="Manuscript editor">
+        <div class="passage-bar hidden" id="passage-bar" role="status">
+          <div class="passage-bar-info">
+            <span class="passage-bar-dot"></span>
+            <span class="passage-bar-label" id="passage-bar-label"></span>
+          </div>
+          <div class="passage-bar-actions">
+            <span class="sidebar-meta tabular" id="passage-bar-counter">1 / 2</span>
+            <button class="subtle-btn" id="btn-passage-prev" title="Previous passage">Prev</button>
+            <button class="subtle-btn" id="btn-passage-next" title="Next passage">Next</button>
+            <button class="subtle-btn" id="btn-passage-clear" title="Clear passage highlight">Clear</button>
+          </div>
+        </div>
+
+        <div class="paper-scroll" id="paper-scroll">
+          <article class="paper-sheet" id="paper-sheet">
+            <h1 class="manuscript-title" id="sec-title">Marginalia and the Architecture of Long-Form Attention</h1>
+            <div class="manuscript-byline">
+              <span>Draft Essay</span>
+              <span class="tabular" id="byline-cite-summary">4 sources cited</span>
+              <span>Type <code>[@</code> in any paragraph to cite</span>
+            </div>
+
+            <div class="doc-paragraph-wrap" data-para-id="p1" data-section="sec-title">
+              <button class="para-gutter-btn" title="Insert citation in this paragraph" data-gutter-para="p1">[@</button>
+              <p class="doc-paragraph" contenteditable="true" spellcheck="false" data-para-id="p1"></p>
+            </div>
+
+            <h2 class="manuscript-h2" id="sec-trails">Associative Trails and Visible Provenance</h2>
+
+            <div class="doc-paragraph-wrap" data-para-id="p2" data-section="sec-trails">
+              <button class="para-gutter-btn" title="Insert citation in this paragraph" data-gutter-para="p2">[@</button>
+              <p class="doc-paragraph" contenteditable="true" spellcheck="false" data-para-id="p2"></p>
+            </div>
+
+            <div class="doc-paragraph-wrap" data-para-id="p3" data-section="sec-trails">
+              <button class="para-gutter-btn" title="Insert citation in this paragraph" data-gutter-para="p3">[@</button>
+              <p class="doc-paragraph" contenteditable="true" spellcheck="false" data-para-id="p3"></p>
+            </div>
+
+            <h2 class="manuscript-h2" id="sec-active">From Passive Bookmarks to Active Margins</h2>
+
+            <div class="doc-paragraph-wrap" data-para-id="p4" data-section="sec-active">
+              <button class="para-gutter-btn" title="Insert citation in this paragraph" data-gutter-para="p4">[@</button>
+              <p class="doc-paragraph" contenteditable="true" spellcheck="false" data-para-id="p4"></p>
+            </div>
+
+            <!-- Live Managed Bibliography / Footnotes Block -->
+            <section class="bib-section" id="sec-bib" aria-label="Managed bibliography">
+              <div class="bib-header-row">
+                <h2 class="bib-heading" id="bib-heading">Bibliography</h2>
+                <select class="bib-style-select" id="bib-style-select" aria-label="Bibliography citation style">
+                  <option value="chicago-author-date">Chicago Author-Date (18th ed.)</option>
+                  <option value="mla">MLA (9th ed.)</option>
+                  <option value="apa">APA (7th ed.)</option>
+                  <option value="chicago-footnotes">Chicago Footnotes (18th ed.)</option>
+                </select>
+              </div>
+              <div class="bib-entries" id="bib-entries"></div>
+            </section>
+          </article>
+        </div>
+      </section>
+
+      <!-- Right Sources Workbench Sidebar -->
+      <aside class="right-sidebar" aria-label="Sources Workbench">
+        <div class="sidebar-header">
+          <span class="sidebar-title">Sources</span>
+          <span class="sidebar-meta" id="sync-status-label">Zen · Firefox · Chrome synced</span>
+        </div>
+
+        <div class="sources-tabs-wrap">
+          <div class="sources-tabs" role="tablist">
+            <button class="source-tab-btn active" role="tab" aria-selected="true" data-tab="manuscript">
+              <span>In Manuscript</span>
+              <span class="tab-count tabular" id="count-manuscript">4</span>
+            </button>
+            <button class="source-tab-btn" role="tab" aria-selected="false" data-tab="desk">
+              <span>Reading Desk</span>
+              <span class="tab-count tabular" id="count-desk">4</span>
+            </button>
+            <button class="source-tab-btn" role="tab" aria-selected="false" data-tab="library">
+              <span>Browser Library</span>
+              <span class="tab-count tabular" id="count-library">11</span>
+            </button>
+          </div>
+          <div class="sliding-ink-track">
+            <div class="sliding-ink-rule" id="sliding-ink-rule"></div>
+          </div>
+        </div>
+
+        <div class="sidebar-body" id="sidebar-body"></div>
+      </aside>
+    </main>
+
+    <!-- Bottom Status Bar -->
+    <footer class="statusbar">
+      <div class="statusbar-group">
+        <span class="tabular" id="status-words">412 words</span>
+        <span class="tabular" id="status-cites">5 citations · 4 works</span>
+        <span id="status-style">Chicago Author-Date</span>
+      </div>
+      <div class="statusbar-group">
+        <span class="status-toast" id="status-toast">Ready</span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Floating Two-Pane [@ Citation Autocomplete Popover -->
+  <div class="ac-popover" id="ac-popover" role="dialog" aria-label="Insert citation">
+    <div class="ac-header">
+      <span class="ac-prefix">[@</span>
+      <input
+        type="text"
+        class="ac-query-input"
+        id="ac-query-input"
+        placeholder="Search Reading Desk, Firefox, Zen, Chrome, or paste URL / DOI..."
+        autocomplete="off"
+        spellcheck="false"
+      />
+      <div class="ac-key-hints">
+        <span><span class="kbd">↑↓</span> move</span>
+        <span><span class="kbd">,</span> locator</span>
+        <span><span class="kbd">↵</span> insert</span>
+        <span><span class="kbd">Esc</span></span>
+      </div>
+    </div>
+
+    <div class="ac-body">
+      <div class="ac-results" id="ac-results" role="listbox"></div>
+      <div class="ac-preview" id="ac-preview"></div>
+    </div>
+
+    <div class="ac-footer">
+      <div class="locator-group">
+        <label class="locator-label" for="ac-locator-input">Locator</label>
+        <input
+          type="text"
+          class="locator-input"
+          id="ac-locator-input"
+          placeholder="e.g. p. 42"
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <div class="locator-presets">
+          <button type="button" class="locator-chip" data-loc-prefix="p. ">p.</button>
+          <button type="button" class="locator-chip" data-loc-prefix="pp. ">pp.</button>
+          <button type="button" class="locator-chip" data-loc-prefix="ch. ">ch.</button>
+        </div>
+      </div>
+      <button type="button" class="primary-btn" id="ac-insert-btn">Insert citation</button>
+    </div>
+  </div>
+
+  <!-- Inline Citation Inspector Popover (opens when clicking an existing inline citation) -->
+  <div class="cite-inspector" id="cite-inspector" role="dialog" aria-label="Edit citation"></div>
+
+  <!-- Collapsible Design Rationale Drawer -->
+  <div class="rationale-backdrop" id="rationale-backdrop"></div>
+  <section class="rationale-drawer" id="rationale-drawer" aria-label="Design Rationale">
+    <div class="rationale-head">
+      <h2>Design Rationale and Architecture Mapping</h2>
+      <button class="subtle-btn" id="btn-close-rationale">Close <span class="kbd">Esc</span></button>
+    </div>
+    <div class="rationale-body">
+      <div class="rationale-col">
+        <h3>One Scholarly Lifecycle</h3>
+        <p>
+          Folio already captures browser history and bookmarks from Firefox, Zen, and Chromium into SQLite, enriches URLs via Crossref and Highwire metadata, and formats documents with Hayagriva CSL off the UI thread. Today, the right sidebar splits that pipeline into two flat lists and leaves the <code>[@</code> popover without preview or locator controls.
+        </p>
+        <p>
+          This proposal organizes the right Sources workbench around three progressive stages:
+        </p>
+        <ul>
+          <li><strong>Browser Library</strong> holds the raw synced archive from Firefox, Zen, and Chrome. Writers enrich raw links on demand and pin relevant sources.</li>
+          <li><strong>Reading Desk</strong> stages pinned sources for the active manuscript and separates unused sources from already cited sources. Pinned sources rank first in <code>[@</code> autocomplete.</li>
+          <li><strong>In Manuscript</strong> owns the active style preset, shows formatted references, and highlights every citing paragraph in the draft with one click.</li>
+        </ul>
+        <h3>Scaling and Test Guarantees</h3>
+        <p>
+          Every interaction keeps the UI thread in <code>O(viewport)</code>. Passage highlighting reads pre-indexed <code>CitationOccurrence.block_idx</code> entries from <code>SharedCitationCache</code> without scanning the buffer. Reading Desk pins persist in SQLite and join <code>ReferenceUiModel</code> as durable state for Tier 2 stateful property testing.
+        </p>
+      </div>
+
+      <div class="rationale-col">
+        <h3>Mapping to Existing Folio Crates</h3>
+        <table class="arch-table">
+          <thead>
+            <tr>
+              <th>Interaction</th>
+              <th>Existing Folio Module</th>
+              <th>Proposed Extension</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Two-pane <code>[@</code> popover and <code>,</code> locator bar</td>
+              <td><code>folio-ui/src/app/overlays.rs</code> (<code>view_citation_autocomplete</code>) and <code>folio-core/src/markdown/inlines.rs</code> (<code>parse_citation_items</code>)</td>
+              <td>Add <code>locator_draft</code> and <code>locator_focused</code> to <code>AutocompleteState</code>. Emit <code>[@key, p. 42]</code> directly; <code>parse_citation_items</code> and Hayagriva <code>SpecificLocator</code> already support locators.</td>
+            </tr>
+            <tr>
+              <td>Live 4-style switching (including APA 7th)</td>
+              <td><code>folio-cite/src/model.rs</code> (<code>CitationStyle</code>, <code>BibliographyPlacement</code>) and <code>folio-cite/src/csl.rs</code></td>
+              <td>Add <code>CitationStyle::Apa</code> via <code>ArchivedStyle::AmericanPsychologicalAssociation</code> and unify style plus placement into one document preset picker backed by <code>CitationWorker</code> and <code>TreeWriteback</code>.</td>
+            </tr>
+            <tr>
+              <td>Reading Desk staging (unused vs. cited)</td>
+              <td><code>folio-cite/src/store.rs</code> (<code>CitationStore</code>) and <code>folio-cite/src/search.rs</code> (<code>CitationSearchIndex</code>)</td>
+              <td>Add a <code>document_pins(doc_tag, cite_key)</code> table written through <code>StoreWriteOp</code>, boost pinned keys in <code>compute_entry_boost</code>, and split unused vs. cited rows against <code>SharedCitationCache::doc_output</code>.</td>
+            </tr>
+            <tr>
+              <td>Click source to highlight passages</td>
+              <td><code>folio-cite/src/worker.rs</code> (<code>SharedCitationCache</code>) and <code>folio-ui/src/render_list/</code></td>
+              <td>Store <code>highlighted_cite_key: Option&lt;String&gt;</code> on active pane state; match visible blocks in <code>O(viewport)</code> using <code>doc_output.occurrences</code> and step via <code>JumpToBlock</code>.</td>
+            </tr>
+            <tr>
+              <td>Inline URL enrichment</td>
+              <td><code>folio-cite/src/enrich.rs</code> (<code>fetch_citation_metadata</code>) and <code>citations_ops.rs</code> (<code>TriggerEnrich</code>)</td>
+              <td>Surface raw browser captures with a subtle amber cue inside the manuscript, preview pane, and library; dispatch existing <code>Message::TriggerEnrich</code> and hot-swap <code>ArcSwap&lt;CitationSearchIndex&gt;</code>.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <script>
+    (() => {
+      'use strict';
+
+      /* =======================================================================
+         Inline SVG Icons (consistent 1.5px stroke system, zero emoji icons)
+         ======================================================================= */
+      const ICONS = {
+        zen: `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="6"/><circle cx="8" cy="8" r="2.8"/></svg>`,
+        firefox: `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"><path d="M13.2 9.4A5.5 5.5 0 1 1 8.6 2.6c-.8 1.5-.3 3 1.1 3.7 1.2.6 2.7.5 3.5 3.1Z"/></svg>`,
+        chrome: `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45"><circle cx="8" cy="8" r="6"/><circle cx="8" cy="8" r="2.2"/><line x1="8" y1="5.8" x2="13.5" y2="5.8"/><line x1="6.1" y1="9.1" x2="3.4" y2="4.4"/><line x1="9.9" y1="9.1" x2="7.2" y2="13.8"/></svg>`,
+        manual: `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"><path d="M6.5 9.5 9.5 6.5"/><path d="M9 4.5 10.5 3a2.1 2.1 0 1 1 3 3L12 7.5"/><path d="M7 11.5 5.5 13a2.1 2.1 0 1 1-3-3L4 8.5"/></svg>`,
+        star: `<svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor"><path d="M8 1.8l1.9 3.9 4.3.6-3.1 3 .7 4.3L8 11.6l-3.8 2 .7-4.3-3.1-3 4.3-.6L8 1.8Z"/></svg>`,
+        clock: `<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="5.8"/><path d="M8 4.8V8l2.2 1.4"/></svg>`,
+        pin: `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M9.6 2.4 13.6 6.4l-1.4 1.4-1.2-.5-2.5 2.5.4 1.9-1.1 1.1-2.8-2.8-2.6 2.6"/><path d="M5.7 7.4 8.1 5l-.5-1.2L9 2.4"/></svg>`,
+        spark: `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2v2.4M8 11.6V14M2 8h2.4M11.6 8H14M4 4l1.6 1.6M10.4 10.4 12 12M12 4l-1.6 1.6M5.6 10.4 4 12"/></svg>`,
+        check: `<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.6 12.8 4.6"/></svg>`,
+        search: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="7" cy="7" r="4.8"/><line x1="10.6" y1="10.6" x2="14" y2="14"/></svg>`,
+        plus: `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><line x1="8" y1="3" x2="8" y2="13"/><line x1="3" y1="8" x2="13" y2="8"/></svg>`,
+        locate: `<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="4.5"/><circle cx="8" cy="8" r="1.4" fill="currentColor" stroke="none"/></svg>`
+      };
+
+      /* =======================================================================
+         Scholarly & Browser Source Library (realistic Folio SQLite snapshot)
+         ======================================================================= */
+      const SOURCES = [
+        {
+          key: 'bringhurst2004',
+          title: 'The Elements of Typographic Style',
+          shortTitle: 'Elements of Typographic Style',
+          authors: [{ first: 'Robert', last: 'Bringhurst' }],
+          year: '2004',
+          entryType: 'Book',
+          edition: '3rd ed.',
+          place: 'Point Roberts, WA',
+          publisher: 'Hartley & Marks',
+          container: '',
+          volume: '',
+          issue: '',
+          pages: '',
+          doi: '',
+          url: 'https://hartleyandmarks.com/elements-typographic-style',
+          domain: 'hartleyandmarks.com',
+          browser: 'zen',
+          browserLabel: 'Zen Bookmark',
+          folder: 'Research / Typography',
+          isBookmark: true,
+          visitCount: 18,
+          enriched: true,
+          pinned: true,
+          excerpt: 'Typography exists to honor content. Like Orpheus, it has the power to open gates to the underworld, or to lock them.'
+        },
+        {
+          key: 'bush1945',
+          title: 'As We May Think',
+          shortTitle: 'As We May Think',
+          authors: [{ first: 'Vannevar', last: 'Bush' }],
+          year: '1945',
+          entryType: 'Journal Article',
+          edition: '',
+          place: '',
+          publisher: '',
+          container: 'The Atlantic Monthly',
+          volume: '176',
+          issue: '1',
+          pages: '101–108',
+          doi: '',
+          url: 'https://www.theatlantic.com/magazine/archive/1945/07/as-we-may-think/303881/',
+          domain: 'theatlantic.com',
+          browser: 'firefox',
+          browserLabel: 'Firefox Bookmark',
+          folder: 'History of Computing',
+          isBookmark: true,
+          visitCount: 12,
+          enriched: true,
+          pinned: true,
+          excerpt: 'Wholly new forms of encyclopedias will appear, ready made with a mesh of associative trails running through them.'
+        },
+        {
+          key: 'tufte1990',
+          title: 'Envisioning Information',
+          shortTitle: 'Envisioning Information',
+          authors: [{ first: 'Edward R.', last: 'Tufte' }],
+          year: '1990',
+          entryType: 'Book',
+          edition: '',
+          place: 'Cheshire, CT',
+          publisher: 'Graphics Press',
+          container: '',
+          volume: '',
+          issue: '',
+          pages: '',
+          doi: '',
+          url: 'https://www.edwardtufte.com/book/envisioning-information/',
+          domain: 'edwardtufte.com',
+          browser: 'zen',
+          browserLabel: 'Zen Bookmark',
+          folder: 'Research / Visual Rhetoric',
+          isBookmark: true,
+          visitCount: 7,
+          enriched: true,
+          pinned: false,
+          excerpt: 'Layering and separation, visually stratifying various aspects of the data, is the single most effective technique for reducing clutter.'
+        },
+        {
+          key: 'victor2011',
+          title: 'Explorable Explanations — worrydream.com',
+          shortTitle: 'Explorable Explanations',
+          authors: [],
+          year: '',
+          entryType: 'Webpage',
+          edition: '',
+          place: '',
+          publisher: '',
+          container: '',
+          volume: '',
+          issue: '',
+          pages: '',
+          doi: '',
+          url: 'https://worrydream.com/ExplorableExplanations/',
+          domain: 'worrydream.com',
+          browser: 'zen',
+          browserLabel: 'Zen History',
+          folder: '',
+          isBookmark: false,
+          visitCount: 9,
+          enriched: false,
+          pinned: false,
+          excerpt: '',
+          enrichmentPayload: {
+            title: 'Explorable Explanations',
+            shortTitle: 'Explorable Explanations',
+            authors: [{ first: 'Bret', last: 'Victor' }],
+            year: '2011',
+            entryType: 'Webpage',
+            container: 'Worrydream',
+            publisher: 'Worrydream',
+            excerpt: 'An active reader asks questions, considers alternatives, questions assumptions, and tests the author’s model directly inside the text.'
+          }
+        },
+        {
+          key: 'grafton1997',
+          title: 'The Footnote: A Curious History',
+          shortTitle: 'The Footnote',
+          authors: [{ first: 'Anthony', last: 'Grafton' }],
+          year: '1997',
+          entryType: 'Book',
+          edition: '',
+          place: 'Cambridge, MA',
+          publisher: 'Harvard University Press',
+          container: '',
+          volume: '',
+          issue: '',
+          pages: '',
+          doi: '',
+          url: 'https://www.hup.harvard.edu/books/9780674307605',
+          domain: 'hup.harvard.edu',
+          browser: 'firefox',
+          browserLabel: 'Firefox Bookmark',
+          folder: 'Scholarly Craft',
+          isBookmark: true,
+          visitCount: 5,
+          enriched: true,
+          pinned: true,
+          excerpt: 'In the modern world, historians are not free to invent their facts; the footnote is the outward and visible sign of that discipline.'
+        },
+        {
+          key: 'knuth1981',
+          title: 'Breaking Paragraphs into Lines - Software: Practice and Experience',
+          shortTitle: 'Breaking Paragraphs into Lines',
+          authors: [],
+          year: '',
+          entryType: 'Webpage',
+          edition: '',
+          place: '',
+          publisher: '',
+          container: '',
+          volume: '',
+          issue: '',
+          pages: '',
+          doi: '10.1002/spe.4380111102',
+          url: 'https://doi.org/10.1002/spe.4380111102',
+          domain: 'doi.org',
+          browser: 'firefox',
+          browserLabel: 'Firefox Bookmark',
+          folder: 'Typesetting Algorithms',
+          isBookmark: true,
+          visitCount: 11,
+          enriched: false,
+          pinned: true,
+          excerpt: '',
+          enrichmentPayload: {
+            title: 'Breaking Paragraphs into Lines',
+            shortTitle: 'Breaking Paragraphs into Lines',
+            authors: [
+              { first: 'Donald E.', last: 'Knuth' },
+              { first: 'Michael F.', last: 'Plass' }
+            ],
+            year: '1981',
+            entryType: 'Journal Article',
+            container: 'Software: Practice and Experience',
+            volume: '11',
+            issue: '11',
+            pages: '1119–1184',
+            doi: '10.1002/spe.4380111102',
+            excerpt: 'A dynamic programming algorithm considers the whole paragraph at once so line breaks distribute spacing evenly across every line.'
+          }
+        },
+        {
+          key: 'blair2010',
+          title: 'Too Much to Know: Managing Scholarly Information before the Modern Age',
+          shortTitle: 'Too Much to Know',
+          authors: [{ first: 'Ann M.', last: 'Blair' }],
+          year: '2010',
+          entryType: 'Book',
+          edition: '',
+          place: 'New Haven, CT',
+          publisher: 'Yale University Press',
+          container: '',
+          volume: '',
+          issue: '',
+          pages: '',
+          doi: '10.12987/9780300168495',
+          url: 'https://yalebooks.yale.edu/book/9780300165395/too-much-to-know/',
+          domain: 'yalebooks.yale.edu',
+          browser: 'zen',
+          browserLabel: 'Zen Bookmark',
+          folder: 'Information History',
+          isBookmark: true,
+          visitCount: 8,
+          enriched: true,
+          pinned: false,
+          excerpt: 'Early modern scholars devised commonplace books, indices, and loose slips of paper so reading stayed portable across drafts.'
+        },
+        {
+          key: 'engelbart1962',
+          title: 'Augmenting Human Intellect: A Conceptual Framework',
+          shortTitle: 'Augmenting Human Intellect',
+          authors: [{ first: 'Douglas C.', last: 'Engelbart' }],
+          year: '1962',
+          entryType: 'Report',
+          edition: '',
+          place: 'Menlo Park, CA',
+          publisher: 'Stanford Research Institute',
+          container: 'Summary Report AFOSR-3223',
+          volume: '',
+          issue: '',
+          pages: '',
+          doi: '',
+          url: 'https://dougengelbart.org/pubs/augment-3906.html',
+          domain: 'dougengelbart.org',
+          browser: 'chrome',
+          browserLabel: 'Chrome History',
+          folder: '',
+          isBookmark: false,
+          visitCount: 14,
+          enriched: true,
+          pinned: false,
+          excerpt: 'By augmenting human intellect we mean increasing the capability of a person to approach a complex problem situation and gain comprehension.'
+        },
+        {
+          key: 'nelson1965',
+          title: 'Complex Information Processing: A File Structure for the Complex, the Changing and the Indeterminate',
+          shortTitle: 'Complex Information Processing',
+          authors: [{ first: 'Theodor H.', last: 'Nelson' }],
+          year: '1965',
+          entryType: 'Conference Paper',
+          edition: '',
+          place: 'New York',
+          publisher: 'ACM',
+          container: 'Proceedings of the 20th ACM National Conference',
+          volume: '',
+          issue: '',
+          pages: '84–100',
+          doi: '10.1145/800197.806036',
+          url: 'https://dl.acm.org/doi/10.1145/800197.806036',
+          domain: 'dl.acm.org',
+          browser: 'zen',
+          browserLabel: 'Zen History',
+          folder: '',
+          isBookmark: false,
+          visitCount: 6,
+          enriched: true,
+          pinned: false,
+          excerpt: 'Let me introduce the word hypertext to mean a body of written or pictorial material interconnected too richly for flat paper.'
+        },
+        {
+          key: 'matuschak2020',
+          title: 'Evergreen notes should be atomic — notes.andymatuschak.org',
+          shortTitle: 'Evergreen Notes',
+          authors: [],
+          year: '',
+          entryType: 'Webpage',
+          edition: '',
+          place: '',
+          publisher: '',
+          container: '',
+          volume: '',
+          issue: '',
+          pages: '',
+          doi: '',
+          url: 'https://notes.andymatuschak.org/Evergreen_notes',
+          domain: 'notes.andymatuschak.org',
+          browser: 'chrome',
+          browserLabel: 'Chrome History',
+          folder: '',
+          isBookmark: false,
+          visitCount: 23,
+          enriched: false,
+          pinned: false,
+          excerpt: '',
+          enrichmentPayload: {
+            title: 'Evergreen Notes',
+            shortTitle: 'Evergreen Notes',
+            authors: [{ first: 'Andy', last: 'Matuschak' }],
+            year: '2020',
+            entryType: 'Webpage',
+            container: 'Andy’s Working Notes',
+            publisher: 'notes.andymatuschak.org',
+            excerpt: 'Evergreen notes should be concept-oriented and densely linked so they accumulate insight across projects rather than expiring with one draft.'
+          }
+        },
+        {
+          key: 'eisenstein1979',
+          title: 'The Printing Press as an Agent of Change',
+          shortTitle: 'Printing Press as an Agent of Change',
+          authors: [{ first: 'Elizabeth L.', last: 'Eisenstein' }],
+          year: '1979',
+          entryType: 'Book',
+          edition: '',
+          place: 'Cambridge',
+          publisher: 'Cambridge University Press',
+          container: '',
+          volume: '',
+          issue: '',
+          pages: '',
+          doi: '',
+          url: 'https://www.cambridge.org/core/books/printing-press-as-an-agent-of-change/',
+          domain: 'cambridge.org',
+          browser: 'firefox',
+          browserLabel: 'Firefox Bookmark',
+          folder: 'Print Culture',
+          isBookmark: true,
+          visitCount: 4,
+          enriched: true,
+          pinned: false,
+          excerpt: 'Standardized pagination, title pages, and cross-referenced indices transformed how scholars verified one another’s claims.'
+        }
+      ];
+
+      /* =======================================================================
+         Initial Manuscript Content (structured tokens for live WYSIWYG editing)
+         ======================================================================= */
+      const INITIAL_PARAGRAPHS = {
+        p1: [
+          { t: 'text', v: 'A calm writing surface treats proportion as an epistemic tool rather than mere ornament. Measure, leading, and margin width determine how easily a reader holds two competing clauses in working memory while checking the evidence beneath them ' },
+          { t: 'cite', id: 'c1', key: 'bringhurst2004', locator: 'p. 26' },
+          { t: 'text', v: '. When software crowds the page with persistent toolbars and disconnected reference windows, it fractures that rhythm before the second paragraph begins.' }
+        ],
+        p2: [
+          { t: 'text', v: 'Early visions of personal knowledge machines assumed that reading and writing would share one continuous desk. Vannevar Bush imagined scholars weaving private associative trails directly beside their prose so every claim stayed tethered to the archival page that provoked it ' },
+          { t: 'cite', id: 'c2', key: 'bush1945', locator: 'p. 106' },
+          { t: 'text', v: '. In practice, browser tabs and citation managers drifted into separate worlds, forcing writers to copy URLs across three windows just to ground a single sentence.' }
+        ],
+        p3: [
+          { t: 'text', v: 'Good page design resolves dense secondary material through visual layering instead of exile ' },
+          { t: 'cite', id: 'c3', key: 'tufte1990', locator: 'p. 53' },
+          { t: 'text', v: '. Classical bookmakers used marginal glosses and shoulder notes so citations stayed quiet when unread and immediately legible when verified ' },
+          { t: 'cite', id: 'c4', key: 'bringhurst2004', locator: 'p. 143' },
+          { t: 'text', v: '. Try staging a note from the Reading Desk or adding a reference right here: ' },
+          { t: 'prompt' }
+        ],
+        p4: [
+          { t: 'text', v: 'The next step for scholarly editors is turning ephemeral browser reading into live, verifiable prose. As Bret Victor observed in his essays on active reading, readers understand an argument far more deeply when the evidence remains inspectable on the same canvas ' },
+          { t: 'cite', id: 'c5', key: 'victor2011', locator: '' },
+          { t: 'text', v: '. Because that reference arrived as a raw Zen history capture, clicking Enrich in the Sources panel upgrades both the inline citation and the bibliography below without breaking the draft.' }
+        ]
+      };
+
+      /* =======================================================================
+         Application State
+         ======================================================================= */
+      const state = {
+        theme: 'paper-light',
+        style: 'chicago-author-date', // chicago-author-date | mla | apa | chicago-footnotes
+        defaultStyle: 'chicago-author-date',
+        rightTab: 'manuscript', // manuscript | desk | library
+        libraryFilter: 'all', // all | bookmarks | history
+        libraryQuery: '',
+        highlightedKey: null,
+        passageIndex: 0,
+        dirty: false,
+        nextCiteSeq: 6,
+        outlineOpen: window.innerWidth >= 1160,
+        rationaleOpen: false,
+        // Autocomplete popover state
+        ac: {
+          open: false,
+          paraId: 'p3',
+          savedRange: null,
+          replacePromptNode: null,
+          query: '',
+          locator: '',
+          selectedIndex: 0,
+          hits: []
+        },
+        // Inline citation inspector state
+        inspector: {
+          open: false,
+          citeId: null,
+          tokenEl: null
+        }
+      };
+
+      /* =======================================================================
+         CSL Formatting Engine (Chicago Author-Date, MLA 9, APA 7, Chicago Notes)
+         ======================================================================= */
+      const STYLE_META = {
+        'chicago-author-date': {
+          label: 'Chicago Author-Date',
+          fullLabel: 'Chicago Author-Date (18th ed.)',
+          heading: 'Bibliography',
+          sample: '(Author 2004, 26)'
+        },
+        'mla': {
+          label: 'MLA (9th ed.)',
+          fullLabel: 'MLA (9th ed.)',
+          heading: 'Works Cited',
+          sample: '(Author 26)'
+        },
+        'apa': {
+          label: 'APA (7th ed.)',
+          fullLabel: 'APA (7th ed.)',
+          heading: 'References',
+          sample: '(Author, 2004, p. 26)'
+        },
+        'chicago-footnotes': {
+          label: 'Chicago Footnotes',
+          fullLabel: 'Chicago Notes (18th ed.)',
+          heading: 'Notes',
+          sample: '¹ Footnote'
+        }
+      };
+
+      function getSource(key) {
+        return SOURCES.find(s => s.key === key) || null;
+      }
+
+      function stripLocatorPrefix(loc) {
+        return (loc || '').trim().replace(/^(pp\.|p\.)\s*/i, '').trim();
+      }
+
+      function formatAuthorInline(src, style) {
+        if (!src) return 'Unknown';
+        if (!src.authors || src.authors.length === 0) {
+          return src.domain || src.key;
+        }
+        const a = src.authors;
+        if (a.length === 1) return a[0].last;
+        if (a.length === 2) {
+          return style === 'apa' ? `${a[0].last} & ${a[1].last}` : `${a[0].last} and ${a[1].last}`;
+        }
+        return `${a[0].last} et al.`;
+      }
+
+      function toInitials(firstName) {
+        return firstName
+          .split(/\s+/)
+          .filter(Boolean)
+          .map(part => part.endsWith('.') ? part : `${part[0]}.`)
+          .join(' ');
+      }
+
+      function sentenceCase(title) {
+        if (!title) return '';
+        const keep = new Set(['ACM', 'HTML', 'CSL', 'DOI', 'URL', 'Zen', 'Firefox', 'Chrome']);
+        return title.split(':').map(seg => {
+          const trimmed = seg.trim();
+          const words = trimmed.split(/\s+/);
+          return words.map((w, idx) => {
+            if (keep.has(w)) return w;
+            if (idx === 0) return w;
+            return w.toLowerCase();
+          }).join(' ');
+        }).join(': ');
+      }
+
+      function formatAuthorsBib(src, style) {
+        if (!src.authors || src.authors.length === 0) {
+          return '';
+        }
+        const a = src.authors;
+        if (style === 'apa') {
+          const parts = a.map(p => `${p.last}, ${toInitials(p.first)}`);
+          if (parts.length === 1) return parts[0];
+          if (parts.length === 2) return `${parts[0]}, & ${parts[1]}`;
+          return `${parts.slice(0, -1).join(', ')}, & ${parts[parts.length - 1]}`;
+        }
+        if (style === 'chicago-footnotes') {
+          const parts = a.map(p => `${p.first} ${p.last}`);
+          if (parts.length === 1) return parts[0];
+          if (parts.length === 2) return `${parts[0]} and ${parts[1]}`;
+          return `${parts.slice(0, -1).join(', ')}, and ${parts[parts.length - 1]}`;
+        }
+        // Chicago Author-Date & MLA
+        const first = `${a[0].last}, ${a[0].first}`;
+        if (a.length === 1) return first;
+        if (a.length === 2) return `${first}, and ${a[1].first} ${a[1].last}`;
+        return `${first}, et al.`;
+      }
+
+      function formatInlineCitation(src, locator, style, noteNumber) {
+        if (style === 'chicago-footnotes') {
+          return String(noteNumber || 1);
+        }
+        const author = formatAuthorInline(src, style);
+        const year = src && src.year ? src.year : 'n.d.';
+        const rawLoc = (locator || '').trim();
+        const numLoc = stripLocatorPrefix(rawLoc);
+
+        if (!src || !src.enriched) {
+          if (rawLoc) return `(${author}, ${rawLoc})`;
+          return `(${author})`;
+        }
+
+        if (style === 'chicago-author-date') {
+          return numLoc ? `(${author} ${year}, ${numLoc})` : `(${author} ${year})`;
+        }
+        if (style === 'mla') {
+          return numLoc ? `(${author} ${numLoc})` : `(${author})`;
+        }
+        if (style === 'apa') {
+          if (rawLoc) {
+            const locFormatted = /^(p\.|pp\.|ch\.|sec\.)/i.test(rawLoc) ? rawLoc : `p. ${rawLoc}`;
+            return `(${author}, ${year}, ${locFormatted})`;
+          }
+          return `(${author}, ${year})`;
+        }
+        return `(${author})`;
+      }
+
+      function escHtml(str) {
+        return String(str || '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;');
+      }
+
+      function formatBibliographyHtml(src, style, options = {}) {
+        if (!src) return '';
+        if (!src.enriched) {
+          const t = escHtml(src.title);
+          const u = escHtml(src.url);
+          if (style === 'chicago-footnotes') {
+            const loc = options.locator ? `, ${escHtml(stripLocatorPrefix(options.locator))}` : '';
+            return `“${t},” accessed December 14, 2026${loc}, ${u}.`;
+          }
+          return `“${t}.” <em>${escHtml(src.domain)}</em>. Accessed December 14, 2026. ${u}.`;
+        }
+
+        const authors = escHtml(formatAuthorsBib(src, style));
+        const year = escHtml(src.year || 'n.d.');
+        const title = escHtml(src.title);
+        const container = escHtml(src.container);
+        const publisher = escHtml(src.publisher);
+        const place = escHtml(src.place);
+        const edition = escHtml(src.edition);
+        const doiPart = src.doi ? ` https://doi.org/${escHtml(src.doi)}.` : '';
+
+        if (style === 'chicago-footnotes') {
+          const loc = options.locator ? `, ${escHtml(stripLocatorPrefix(options.locator))}` : '';
+          if (options.isSubsequent) {
+            const shortA = escHtml(formatAuthorInline(src, 'chicago-author-date'));
+            const shortT = escHtml(src.shortTitle || src.title);
+            const titleHtml = (src.entryType === 'Book' || src.entryType === 'Report')
+              ? `<em>${shortT}</em>`
+              : `“${shortT}”`;
+            return `${shortA}, ${titleHtml}${loc}.`;
+          }
+          if (src.entryType === 'Book') {
+            const edPart = edition ? `, ${edition}` : '';
+            const pubChunk = [place, publisher].filter(Boolean).join(': ');
+            return `${authors}, <em>${title}</em>${edPart} (${pubChunk}, ${year})${loc}.`;
+          }
+          if (src.entryType === 'Journal Article') {
+            const volIssue = src.volume ? ` ${escHtml(src.volume)}${src.issue ? `, no. ${escHtml(src.issue)}` : ''}` : '';
+            const pg = loc || (src.pages ? `: ${escHtml(src.pages)}` : '');
+            return `${authors}, “${title},” <em>${container}</em>${volIssue} (${year})${pg}.${doiPart}`;
+          }
+          if (src.entryType === 'Conference Paper') {
+            return `${authors}, “${title},” in <em>${container}</em> (${place || publisher}, ${year})${loc || (src.pages ? `, ${escHtml(src.pages)}` : '')}.${doiPart}`;
+          }
+          if (src.entryType === 'Report') {
+            return `${authors}, <em>${title}</em>, ${container} (${place ? `${place}: ` : ''}${publisher}, ${year})${loc}.`;
+          }
+          return `${authors}, “${title},” <em>${container || escHtml(src.domain)}</em>, ${year}${loc}, ${escHtml(src.url)}.`;
+        }
+
+        if (style === 'chicago-author-date') {
+          if (src.entryType === 'Book') {
+            const edPart = edition ? ` ${edition}` : '';
+            const pubChunk = [place, publisher].filter(Boolean).join(': ');
+            return `${authors}. ${year}. <em>${title}</em>.${edPart} ${pubChunk}.${doiPart}`;
+          }
+          if (src.entryType === 'Journal Article') {
+            const vol = src.volume ? ` ${escHtml(src.volume)}${src.issue ? ` (${escHtml(src.issue)})` : ''}` : '';
+            const pgs = src.pages ? `: ${escHtml(src.pages)}` : '';
+            return `${authors}. ${year}. “${title}.” <em>${container}</em>${vol}${pgs}.${doiPart}`;
+          }
+          if (src.entryType === 'Conference Paper') {
+            const pgs = src.pages ? `, ${escHtml(src.pages)}` : '';
+            return `${authors}. ${year}. “${title}.” In <em>${container}</em>${pgs}. ${place ? `${place}: ` : ''}${publisher}.${doiPart}`;
+          }
+          if (src.entryType === 'Report') {
+            return `${authors}. ${year}. <em>${title}</em>. ${container}. ${place ? `${place}: ` : ''}${publisher}.`;
+          }
+          return `${authors}. ${year}. “${title}.” <em>${container || escHtml(src.domain)}</em>. ${escHtml(src.url)}.`;
+        }
+
+        if (style === 'mla') {
+          if (src.entryType === 'Book') {
+            const edPart = edition ? ` ${edition},` : '';
+            return `${authors}. <em>${title}</em>.${edPart} ${publisher}, ${year}.`;
+          }
+          if (src.entryType === 'Journal Article') {
+            const vol = src.volume ? `, vol. ${escHtml(src.volume)}` : '';
+            const iss = src.issue ? `, no. ${escHtml(src.issue)}` : '';
+            const pgs = src.pages ? `, pp. ${escHtml(src.pages)}` : '';
+            return `${authors}. “${title}.” <em>${container}</em>${vol}${iss}, ${year}${pgs}.${doiPart}`;
+          }
+          if (src.entryType === 'Conference Paper') {
+            const pgs = src.pages ? `, pp. ${escHtml(src.pages)}` : '';
+            return `${authors}. “${title}.” <em>${container}</em>, ${publisher}, ${year}${pgs}.${doiPart}`;
+          }
+          if (src.entryType === 'Report') {
+            return `${authors}. <em>${title}</em>. ${publisher}, ${year}. ${container}.`;
+          }
+          return `${authors}. “${title}.” <em>${container || escHtml(src.domain)}</em>, ${year}, ${escHtml(src.url)}.`;
+        }
+
+        // APA 7th ed.
+        const apaTitle = escHtml(sentenceCase(src.title));
+        if (src.entryType === 'Book') {
+          const edPart = edition ? ` (${edition})` : '';
+          return `${authors} (${year}). <em>${apaTitle}</em>${edPart}. ${publisher}.${doiPart}`;
+        }
+        if (src.entryType === 'Journal Article') {
+          const vol = src.volume ? `, <em>${escHtml(src.volume)}</em>${src.issue ? `(${escHtml(src.issue)})` : ''}` : '';
+          const pgs = src.pages ? `, ${escHtml(src.pages)}` : '';
+          return `${authors} (${year}). ${apaTitle}. <em>${container}</em>${vol}${pgs}.${doiPart}`;
+        }
+        if (src.entryType === 'Conference Paper') {
+          const pgs = src.pages ? ` (pp. ${escHtml(src.pages)})` : '';
+          return `${authors} (${year}). ${apaTitle}. In <em>${container}</em>${pgs}. ${publisher}.${doiPart}`;
+        }
+        if (src.entryType === 'Report') {
+          return `${authors} (${year}). <em>${apaTitle}</em> (${container}). ${publisher}.`;
+        }
+        return `${authors} (${year}). ${apaTitle}. <em>${container || escHtml(src.domain)}</em>. ${escHtml(src.url)}`;
+      }
+
+      /* =======================================================================
+         DOM Helpers & Live Manuscript Scanning (mirrors CitationWorker)
+         ======================================================================= */
+      function collectDocumentOccurrences() {
+        const occs = [];
+        const tokens = document.querySelectorAll('.doc-paragraph .cite-token');
+        tokens.forEach((el, idx) => {
+          const paraEl = el.closest('.doc-paragraph');
+          const wrapEl = el.closest('.doc-paragraph-wrap');
+          occs.push({
+            index: idx,
+            noteNumber: idx + 1,
+            citeId: el.dataset.citeId,
+            key: el.dataset.citeKey,
+            locator: el.dataset.locator || '',
+            paraId: paraEl ? paraEl.dataset.paraId : '',
+            sectionId: wrapEl ? wrapEl.dataset.section : '',
+            el
+          });
+        });
+        return occs;
+      }
+
+      function computeWordCount() {
+        let total = 0;
+        document.querySelectorAll('.doc-paragraph').forEach(p => {
+          const clone = p.cloneNode(true);
+          clone.querySelectorAll('.inline-trigger-chip').forEach(n => n.remove());
+          const words = (clone.textContent || '').trim().split(/\s+/).filter(Boolean);
+          total += words.length;
+        });
+        return total;
+      }
+
+      function showToast(msg) {
+        const el = document.getElementById('status-toast');
+        el.textContent = msg;
+        clearTimeout(showToast._timer);
+        showToast._timer = setTimeout(() => {
+          el.textContent = 'Ready';
+        }, 3200);
+      }
+
+      function markDirty() {
+        state.dirty = true;
+        document.getElementById('dirty-dot').classList.add('visible');
+      }
+
+      /* =======================================================================
+         Build Initial Manuscript Paragraphs
+         ======================================================================= */
+      function buildCiteTokenEl(citeId, key, locator) {
+        const span = document.createElement('span');
+        span.className = 'cite-token';
+        span.contentEditable = 'false';
+        span.dataset.citeId = citeId;
+        span.dataset.citeKey = key;
+        span.dataset.locator = locator || '';
+        span.tabIndex = 0;
+        span.title = `Click to inspect @${key}`;
+        return span;
+      }
+
+      function buildPromptChipEl() {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'inline-trigger-chip';
+        btn.contentEditable = 'false';
+        btn.innerHTML = `<code>[@</code> <span>insert citation</span>`;
+        btn.title = 'Click or type [@ anywhere in the manuscript';
+        btn.addEventListener('click', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const rect = btn.getBoundingClientRect();
+          const paraEl = btn.closest('.doc-paragraph');
+          openAutocomplete({
+            paraId: paraEl ? paraEl.dataset.paraId : 'p3',
+            anchorRect: rect,
+            replacePromptNode: btn,
+            initialQuery: ''
+          });
+        });
+        return btn;
+      }
+
+      function renderInitialManuscript() {
+        Object.entries(INITIAL_PARAGRAPHS).forEach(([paraId, segments]) => {
+          const p = document.querySelector(`.doc-paragraph[data-para-id="${paraId}"]`);
+          if (!p) return;
+          p.innerHTML = '';
+          segments.forEach(seg => {
+            if (seg.t === 'text') {
+              p.appendChild(document.createTextNode(seg.v));
+            } else if (seg.t === 'cite') {
+              p.appendChild(buildCiteTokenEl(seg.id, seg.key, seg.locator));
+            } else if (seg.t === 'prompt') {
+              p.appendChild(buildPromptChipEl());
+            }
+          });
+        });
+      }
+
+      /* =======================================================================
+         Live Formatting & Bibliography Sync
+         ======================================================================= */
+      function syncDocumentCitations(justAddedKey = null) {
+        const occs = collectDocumentOccurrences();
+        const style = state.style;
+        const styleInfo = STYLE_META[style];
+
+        // 1. Update every inline citation token in the live prose
+        occs.forEach(occ => {
+          const src = getSource(occ.key);
+          const label = formatInlineCitation(src, occ.locator, style, occ.noteNumber);
+          occ.el.textContent = label;
+          occ.el.classList.toggle('footnote-sup', style === 'chicago-footnotes');
+          occ.el.classList.toggle('raw', Boolean(src && !src.enriched));
+          occ.el.classList.toggle('active-match', state.highlightedKey === occ.key);
+        });
+
+        // 2. Rebuild live Bibliography / Works Cited / References / Notes section
+        document.getElementById('bib-heading').textContent = styleInfo.heading;
+        const bibSelect = document.getElementById('bib-style-select');
+        if (bibSelect) bibSelect.value = style;
+        const bibContainer = document.getElementById('bib-entries');
+        bibContainer.innerHTML = '';
+
+        const uniqueKeys = [];
+        const keyCounts = new Map();
+        occs.forEach(occ => {
+          if (!keyCounts.has(occ.key)) uniqueKeys.push(occ.key);
+          keyCounts.set(occ.key, (keyCounts.get(occ.key) || 0) + 1);
+        });
+
+        if (occs.length === 0) {
+          bibContainer.innerHTML = `<div class="empty-state">No citations in this manuscript yet. Type <code>[@</code> in any paragraph to insert a source.</div>`;
+        } else if (style === 'chicago-footnotes') {
+          const seenKeys = new Set();
+          occs.forEach(occ => {
+            const src = getSource(occ.key);
+            const isSub = seenKeys.has(occ.key);
+            seenKeys.add(occ.key);
+            const row = document.createElement('div');
+            row.className = 'bib-entry footnote-item';
+            if (state.highlightedKey === occ.key) row.classList.add('highlighted');
+            if (justAddedKey && justAddedKey === occ.key) row.classList.add('just-added');
+            const rawHint = src && !src.enriched
+              ? `<span class="bib-raw-hint">Raw URL</span>`
+              : '';
+            row.innerHTML = `<span class="bib-note-num">${occ.noteNumber}.</span>${formatBibliographyHtml(src, style, { locator: occ.locator, isSubsequent: isSub })}${rawHint}`;
+            row.addEventListener('click', () => togglePassageHighlight(occ.key));
+            bibContainer.appendChild(row);
+          });
+        } else {
+          // Alphabetical sort by author last name (or domain/title for raw entries)
+          const sortedKeys = [...uniqueKeys].sort((ka, kb) => {
+            const sa = getSource(ka);
+            const sb = getSource(kb);
+            const na = sa && sa.authors.length ? sa.authors[0].last : (sa ? sa.title : ka);
+            const nb = sb && sb.authors.length ? sb.authors[0].last : (sb ? sb.title : kb);
+            return na.localeCompare(nb);
+          });
+          sortedKeys.forEach(key => {
+            const src = getSource(key);
+            const row = document.createElement('div');
+            row.className = 'bib-entry';
+            if (state.highlightedKey === key) row.classList.add('highlighted');
+            if (justAddedKey && justAddedKey === key) row.classList.add('just-added');
+            const rawHint = src && !src.enriched
+              ? `<span class="bib-raw-hint">Raw URL</span>`
+              : '';
+            row.innerHTML = `${formatBibliographyHtml(src, style)}${rawHint}`;
+            row.addEventListener('click', () => togglePassageHighlight(key));
+            bibContainer.appendChild(row);
+          });
+        }
+
+        // 3. Update status counters, outline, and right Sources panel
+        const words = computeWordCount();
+        document.getElementById('outline-word-count').textContent = `${words} words`;
+        document.getElementById('status-words').textContent = `${words} words`;
+        document.getElementById('status-cites').textContent = `${occs.length} citation${occs.length === 1 ? '' : 's'} · ${uniqueKeys.length} work${uniqueKeys.length === 1 ? '' : 's'}`;
+        document.getElementById('byline-cite-summary').textContent = `${uniqueKeys.length} source${uniqueKeys.length === 1 ? '' : 's'} cited`;
+        document.getElementById('status-style').textContent = styleInfo.label;
+
+        // Tab counts
+        document.getElementById('count-manuscript').textContent = String(uniqueKeys.length);
+        document.getElementById('count-desk').textContent = String(SOURCES.filter(s => s.pinned).length);
+        document.getElementById('count-library').textContent = String(SOURCES.length);
+
+        applyPassageHighlights(occs);
+        renderOutline(occs, uniqueKeys.length);
+        renderRightSidebar(occs, keyCounts);
+      }
+
+      /* =======================================================================
+         Passage Highlighting (Click any cited source -> illuminate all paragraphs)
+         ======================================================================= */
+      function togglePassageHighlight(key, forceEnable = false) {
+        if (!forceEnable && state.highlightedKey === key) {
+          state.highlightedKey = null;
+          state.passageIndex = 0;
+        } else {
+          state.highlightedKey = key;
+          state.passageIndex = 0;
+        }
+        const occs = collectDocumentOccurrences();
+        applyPassageHighlights(occs, true);
+        const keyCounts = new Map();
+        occs.forEach(o => keyCounts.set(o.key, (keyCounts.get(o.key) || 0) + 1));
+        renderOutline(occs, keyCounts.size);
+        renderRightSidebar(occs, keyCounts);
+      }
+
+      function applyPassageHighlights(occs, shouldScroll = false) {
+        const bar = document.getElementById('passage-bar');
+        const wraps = document.querySelectorAll('.doc-paragraph-wrap');
+        wraps.forEach(w => {
+          w.classList.remove('cited-highlight', 'cited-focus');
+        });
+        document.querySelectorAll('.cite-token').forEach(tok => {
+          tok.classList.toggle('active-match', Boolean(state.highlightedKey && tok.dataset.citeKey === state.highlightedKey));
+        });
+        document.querySelectorAll('.bib-entry').forEach(b => b.classList.remove('highlighted'));
+
+        if (!state.highlightedKey) {
+          bar.classList.add('hidden');
+          return;
+        }
+
+        const matchingOccs = occs.filter(o => o.key === state.highlightedKey);
+        if (matchingOccs.length === 0) {
+          state.highlightedKey = null;
+          bar.classList.add('hidden');
+          return;
+        }
+
+        const matchingParaIds = [];
+        matchingOccs.forEach(o => {
+          if (!matchingParaIds.includes(o.paraId)) matchingParaIds.push(o.paraId);
+        });
+
+        if (state.passageIndex >= matchingParaIds.length) state.passageIndex = 0;
+        if (state.passageIndex < 0) state.passageIndex = matchingParaIds.length - 1;
+
+        matchingParaIds.forEach((pid, idx) => {
+          const wrap = document.querySelector(`.doc-paragraph-wrap[data-para-id="${pid}"]`);
+          if (!wrap) return;
+          wrap.classList.add('cited-highlight');
+          if (idx === state.passageIndex) {
+            wrap.classList.add('cited-focus');
+            if (shouldScroll) {
+              wrap.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }
+          }
+        });
+
+        const src = getSource(state.highlightedKey);
+        const label = src
+          ? `${formatAuthorInline(src, state.style)}${src.year ? ` (${src.year})` : ''}`
+          : `@${state.highlightedKey}`;
+        document.getElementById('passage-bar-label').textContent =
+          `Highlighting ${matchingParaIds.length} paragraph${matchingParaIds.length === 1 ? '' : 's'} citing ${label}`;
+        document.getElementById('passage-bar-counter').textContent =
+          `${state.passageIndex + 1} / ${matchingParaIds.length}`;
+        bar.classList.remove('hidden');
+      }
+
+      /* =======================================================================
+         Left Outline Rail
+         ======================================================================= */
+      function renderOutline(occs, uniqueCount) {
+        const list = document.getElementById('outline-list');
+        const sections = [
+          { id: 'sec-title', label: 'Introduction', level: 'h1' },
+          { id: 'sec-trails', label: 'Associative Trails and Provenance', level: 'h2' },
+          { id: 'sec-active', label: 'From Bookmarks to Active Margins', level: 'h2' }
+        ];
+
+        list.innerHTML = '';
+        sections.forEach(sec => {
+          const secOccs = occs.filter(o => o.sectionId === sec.id);
+          const hasMatch = Boolean(state.highlightedKey && secOccs.some(o => o.key === state.highlightedKey));
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = `outline-item ${sec.level}${hasMatch ? ' has-match' : ''}`;
+          btn.innerHTML = `<span>${escHtml(sec.label)}</span><span class="outline-count tabular">${secOccs.length ? `${secOccs.length} cite${secOccs.length === 1 ? '' : 's'}` : ''}</span>`;
+          btn.addEventListener('click', () => {
+            const target = document.getElementById(sec.id);
+            if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          });
+          list.appendChild(btn);
+        });
+
+        const bibBtn = document.createElement('button');
+        bibBtn.type = 'button';
+        bibBtn.className = 'outline-item bib-anchor';
+        bibBtn.innerHTML = `<span>${escHtml(STYLE_META[state.style].heading)}</span><span class="outline-count tabular">${uniqueCount}</span>`;
+        bibBtn.addEventListener('click', () => {
+          document.getElementById('sec-bib').scrollIntoView({ behavior: 'smooth', block: 'start' });
+        });
+        list.appendChild(bibBtn);
+      }
+
+      /* =======================================================================
+         Right Sources Workbench Renderer (In Manuscript / Reading Desk / Library)
+         ======================================================================= */
+      function setRightTab(tabName) {
+        state.rightTab = tabName;
+        const tabOrder = ['manuscript', 'desk', 'library'];
+        const idx = tabOrder.indexOf(tabName);
+        document.querySelectorAll('.source-tab-btn').forEach(btn => {
+          const active = btn.dataset.tab === tabName;
+          btn.classList.toggle('active', active);
+          btn.setAttribute('aria-selected', String(active));
+        });
+        document.getElementById('sliding-ink-rule').style.transform = `translateX(${idx * 100}%)`;
+        const occs = collectDocumentOccurrences();
+        const keyCounts = new Map();
+        occs.forEach(o => keyCounts.set(o.key, (keyCounts.get(o.key) || 0) + 1));
+        renderRightSidebar(occs, keyCounts);
+      }
+
+      function browserIconHtml(browser) {
+        return ICONS[browser] || ICONS.manual;
+      }
+
+      function renderRightSidebar(occs, keyCounts) {
+        const body = document.getElementById('sidebar-body');
+        const prevScroll = body.querySelector('.source-list') ? body.querySelector('.source-list').scrollTop : 0;
+
+        if (state.rightTab === 'manuscript') {
+          renderInManuscriptTab(body, occs, keyCounts);
+        } else if (state.rightTab === 'desk') {
+          renderReadingDeskTab(body, keyCounts);
+        } else {
+          renderBrowserLibraryTab(body, keyCounts);
+        }
+
+        const newList = body.querySelector('.source-list');
+        if (newList) newList.scrollTop = prevScroll;
+      }
+
+      function renderInManuscriptTab(body, occs, keyCounts) {
+        const isCustom = state.style !== state.defaultStyle;
+        const uniqueKeys = Array.from(keyCounts.keys());
+
+        body.innerHTML = `
+          <div class="panel-band">
+            <div class="band-row">
+              <span class="band-label">Document citation style</span>
+              ${isCustom
+                ? `<button type="button" class="subtle-btn accent" id="btn-reset-style">Reset to default</button>`
+                : `<span class="band-label">Default</span>`}
+            </div>
+            <div class="style-pills" role="group" aria-label="Citation style presets">
+              ${Object.entries(STYLE_META).map(([id, meta]) => `
+                <button type="button" class="style-pill-btn${state.style === id ? ' active' : ''}" data-style-pick="${id}">
+                  <span>${escHtml(meta.label)}</span>
+                  <span class="style-pill-sample">${escHtml(meta.sample)}</span>
+                </button>
+              `).join('')}
+            </div>
+          </div>
+          <div class="source-list" id="manuscript-source-list"></div>
+        `;
+
+        body.querySelectorAll('[data-style-pick]').forEach(btn => {
+          btn.addEventListener('click', () => {
+            state.style = btn.dataset.stylePick;
+            markDirty();
+            syncDocumentCitations();
+            showToast(`Reformatted manuscript in ${STYLE_META[state.style].label}`);
+          });
+        });
+
+        const resetBtn = body.querySelector('#btn-reset-style');
+        if (resetBtn) {
+          resetBtn.addEventListener('click', () => {
+            state.style = state.defaultStyle;
+            syncDocumentCitations();
+            showToast('Reset citation style to document default');
+          });
+        }
+
+        const list = body.querySelector('#manuscript-source-list');
+        if (uniqueKeys.length === 0) {
+          list.innerHTML = `<div class="empty-state"><strong>No cited sources yet</strong>Type <code>[@</code> inside the manuscript or click Cite on any Reading Desk source.</div>`;
+          return;
+        }
+
+        uniqueKeys.forEach((key, idx) => {
+          const src = getSource(key);
+          if (!src) return;
+          const count = keyCounts.get(key) || 0;
+          const isSelected = state.highlightedKey === key;
+          const row = document.createElement('div');
+          row.className = `source-row clickable-cited${isSelected ? ' selected-filter' : ''}`;
+          row.dataset.sourceKey = key;
+
+          const statusHtml = src.enriched
+            ? `<span class="status-pill enriched">${ICONS.check} CSL</span>`
+            : `<span class="status-pill raw">Raw URL</span>`;
+
+          row.innerHTML = `
+            <div class="source-row-top">
+              <div class="source-identity">
+                <span class="source-key">@${escHtml(src.key)}</span>
+                ${statusHtml}
+              </div>
+              <button type="button" class="occ-btn${isSelected ? ' active' : ''}" title="Highlight citing paragraphs in draft" data-action="highlight">
+                ${ICONS.locate} ${count}×
+              </button>
+            </div>
+            <div class="source-ref-preview">${formatBibliographyHtml(src, state.style === 'chicago-footnotes' ? 'chicago-author-date' : state.style)}</div>
+            <div class="source-actions">
+              <div class="source-actions-group">
+                <button type="button" class="subtle-btn accent" data-action="highlight">${isSelected ? 'Clear highlight' : 'Show passages'}</button>
+                <button type="button" class="subtle-btn" data-action="cite-again">Cite again</button>
+                ${!src.enriched ? `<button type="button" class="subtle-btn warn" data-action="enrich">${ICONS.spark} Enrich</button>` : ''}
+              </div>
+              <button type="button" class="subtle-btn${src.pinned ? ' pinned' : ''}" data-action="pin" title="${src.pinned ? 'Pinned on Reading Desk' : 'Pin to Reading Desk'}">
+                ${ICONS.pin} ${src.pinned ? 'On Desk' : 'Pin'}
+              </button>
+            </div>
+          `;
+
+          row.addEventListener('click', (e) => {
+            if (!e.target.closest('button')) togglePassageHighlight(key);
+          });
+          row.querySelectorAll('[data-action="highlight"]').forEach(el => {
+            el.addEventListener('click', () => togglePassageHighlight(key));
+          });
+          row.querySelector('[data-action="cite-again"]').addEventListener('click', () => {
+            quickInsertSourceAtActiveParagraph(key);
+          });
+          const enrichBtn = row.querySelector('[data-action="enrich"]');
+          if (enrichBtn) {
+            enrichBtn.addEventListener('click', () => enrichSource(key, row));
+          }
+          row.querySelector('[data-action="pin"]').addEventListener('click', () => {
+            togglePinSource(key);
+          });
+
+          list.appendChild(row);
+        });
+      }
+
+      function renderReadingDeskTab(body, keyCounts) {
+        const pinned = SOURCES.filter(s => s.pinned);
+        const unused = pinned.filter(s => !keyCounts.has(s.key));
+        const cited = pinned.filter(s => keyCounts.has(s.key));
+
+        body.innerHTML = `
+          <div class="panel-band">
+            <div class="band-row">
+              <span class="band-label">Staged for this manuscript</span>
+              <span class="band-label tabular">${unused.length} unused · ${cited.length} cited</span>
+            </div>
+          </div>
+          <div class="source-list" id="desk-source-list"></div>
+        `;
+
+        const list = body.querySelector('#desk-source-list');
+        if (pinned.length === 0) {
+          list.innerHTML = `<div class="empty-state"><strong>Reading Desk is empty</strong>Pin papers or bookmarks from the Browser Library to stage them for this draft without cluttering the bibliography.</div>`;
+          return;
+        }
+
+        // Unused (Ready to cite) section
+        const unusedHeader = document.createElement('div');
+        unusedHeader.className = 'list-section-header';
+        unusedHeader.innerHTML = `<span>Unused · Ready to cite</span><span class="tabular">${unused.length}</span>`;
+        list.appendChild(unusedHeader);
+
+        if (unused.length === 0) {
+          const doneMsg = document.createElement('div');
+          doneMsg.className = 'empty-state';
+          doneMsg.style.padding = '14px';
+          doneMsg.textContent = 'Every pinned source is already cited in this draft.';
+          list.appendChild(doneMsg);
+        } else {
+          unused.forEach(src => list.appendChild(buildDeskRow(src, 0)));
+        }
+
+        // Already cited section
+        const citedHeader = document.createElement('div');
+        citedHeader.className = 'list-section-header';
+        citedHeader.innerHTML = `<span>Cited in draft</span><span class="tabular">${cited.length}</span>`;
+        list.appendChild(citedHeader);
+
+        if (cited.length === 0) {
+          const noneMsg = document.createElement('div');
+          noneMsg.className = 'empty-state';
+          noneMsg.style.padding = '14px';
+          noneMsg.textContent = 'Pinned sources move here automatically once cited.';
+          list.appendChild(noneMsg);
+        } else {
+          cited.forEach(src => list.appendChild(buildDeskRow(src, keyCounts.get(src.key) || 0)));
+        }
+      }
+
+      function buildDeskRow(src, count) {
+        const isSelected = state.highlightedKey === src.key;
+        const row = document.createElement('div');
+        row.className = `source-row${isSelected ? ' selected-filter' : ''}`;
+
+        const authorYear = src.enriched
+          ? `${formatAuthorInline(src, state.style)} (${src.year || 'n.d.'})`
+          : src.domain;
+
+        row.innerHTML = `
+          <div class="source-row-top">
+            <div class="source-identity">
+              <span class="source-key">@${escHtml(src.key)}</span>
+              ${!src.enriched ? `<span class="status-pill raw">Raw URL</span>` : ''}
+            </div>
+            ${count > 0
+              ? `<button type="button" class="occ-btn${isSelected ? ' active' : ''}" data-action="highlight">${ICONS.locate} ${count}×</button>`
+              : `<span class="band-label">Unused</span>`}
+          </div>
+          <div class="source-title">${escHtml(src.title)}</div>
+          <div class="source-meta-line">
+            <span>${escHtml(authorYear)}</span>
+            <span>·</span>
+            <span class="browser-tag">${browserIconHtml(src.browser)} ${escHtml(src.browserLabel)}</span>
+          </div>
+          ${src.excerpt ? `<div class="source-excerpt">${escHtml(src.excerpt)}</div>` : ''}
+          <div class="source-actions">
+            <div class="source-actions-group">
+              <button type="button" class="subtle-btn accent" data-action="cite">${ICONS.plus} Cite</button>
+              ${!src.enriched ? `<button type="button" class="subtle-btn warn" data-action="enrich">${ICONS.spark} Enrich URL</button>` : ''}
+              ${count > 0 ? `<button type="button" class="subtle-btn" data-action="highlight">Passages</button>` : ''}
+            </div>
+            <button type="button" class="subtle-btn" data-action="unpin">Unpin</button>
+          </div>
+        `;
+
+        row.querySelector('[data-action="cite"]').addEventListener('click', () => {
+          quickInsertSourceAtActiveParagraph(src.key);
+        });
+        const enrichBtn = row.querySelector('[data-action="enrich"]');
+        if (enrichBtn) {
+          enrichBtn.addEventListener('click', () => enrichSource(src.key, row));
+        }
+        row.querySelectorAll('[data-action="highlight"]').forEach(el => {
+          el.addEventListener('click', () => togglePassageHighlight(src.key));
+        });
+        row.querySelector('[data-action="unpin"]').addEventListener('click', () => {
+          togglePinSource(src.key);
+        });
+        return row;
+      }
+
+      function renderBrowserLibraryTab(body, keyCounts) {
+        const q = state.libraryQuery.trim().toLowerCase();
+        const filtered = SOURCES.filter(src => {
+          if (state.libraryFilter === 'bookmarks' && !src.isBookmark) return false;
+          if (state.libraryFilter === 'history' && src.isBookmark) return false;
+          if (!q) return true;
+          const hay = `${src.title} ${src.key} ${src.domain} ${src.folder} ${src.doi} ${src.authors.map(a => `${a.first} ${a.last}`).join(' ')}`.toLowerCase();
+          return hay.includes(q);
+        });
+
+        body.innerHTML = `
+          <div class="panel-band">
+            <div class="search-field-wrap">
+              ${ICONS.search}
+              <input type="text" class="text-field" id="lib-search-input" value="${escHtml(state.libraryQuery)}" placeholder="Search Firefox, Zen, Chrome, or DOI..." autocomplete="off" />
+            </div>
+            <div class="segmented" role="group" aria-label="Library filter">
+              <button type="button" class="seg-btn${state.libraryFilter === 'all' ? ' active' : ''}" data-lib-filter="all">All</button>
+              <button type="button" class="seg-btn${state.libraryFilter === 'bookmarks' ? ' active' : ''}" data-lib-filter="bookmarks">Bookmarks</button>
+              <button type="button" class="seg-btn${state.libraryFilter === 'history' ? ' active' : ''}" data-lib-filter="history">History</button>
+            </div>
+            <div class="quick-add-box">
+              <input type="text" id="quick-url-input" placeholder="Paste URL or DOI (e.g. 10.1145/3586183)" autocomplete="off" />
+              <button type="button" class="chrome-btn" id="btn-quick-add">Add</button>
+            </div>
+          </div>
+          <div class="source-list" id="library-source-list"></div>
+        `;
+
+        const searchInput = body.querySelector('#lib-search-input');
+        searchInput.addEventListener('input', (e) => {
+          const pos = e.target.selectionStart;
+          state.libraryQuery = e.target.value;
+          const occs = collectDocumentOccurrences();
+          const counts = new Map();
+          occs.forEach(o => counts.set(o.key, (counts.get(o.key) || 0) + 1));
+          renderLibraryRowsOnly(body.querySelector('#library-source-list'), counts);
+        });
+
+        body.querySelectorAll('[data-lib-filter]').forEach(btn => {
+          btn.addEventListener('click', () => {
+            state.libraryFilter = btn.dataset.libFilter;
+            renderBrowserLibraryTab(body, keyCounts);
+          });
+        });
+
+        const urlInput = body.querySelector('#quick-url-input');
+        const addBtn = body.querySelector('#btn-quick-add');
+        const handleManualAdd = () => {
+          const val = urlInput.value.trim();
+          if (!val) return;
+          const created = addManualUrlOrDoi(val);
+          if (created) {
+            urlInput.value = '';
+            showToast(`Added @${created.key} to library and pinned to Reading Desk`);
+            syncDocumentCitations();
+          }
+        };
+        addBtn.addEventListener('click', handleManualAdd);
+        urlInput.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') handleManualAdd();
+        });
+
+        renderLibraryRowsOnly(body.querySelector('#library-source-list'), keyCounts);
+      }
+
+      function renderLibraryRowsOnly(list, keyCounts) {
+        const q = state.libraryQuery.trim().toLowerCase();
+        const filtered = SOURCES.filter(src => {
+          if (state.libraryFilter === 'bookmarks' && !src.isBookmark) return false;
+          if (state.libraryFilter === 'history' && src.isBookmark) return false;
+          if (!q) return true;
+          const hay = `${src.title} ${src.key} ${src.domain} ${src.folder} ${src.doi} ${src.authors.map(a => `${a.first} ${a.last}`).join(' ')}`.toLowerCase();
+          return hay.includes(q);
+        });
+
+        list.innerHTML = '';
+        if (filtered.length === 0) {
+          list.innerHTML = `<div class="empty-state"><strong>No matching browser entries</strong>Try another keyword, or paste a DOI or URL above to index it directly.</div>`;
+          return;
+        }
+
+        filtered.forEach(src => {
+          const count = keyCounts.get(src.key) || 0;
+          const row = document.createElement('div');
+          row.className = 'source-row';
+
+          const statusTag = count > 0
+            ? `<span class="status-pill cited">Cited ${count}×</span>`
+            : (!src.enriched
+              ? `<span class="status-pill raw">Raw URL</span>`
+              : `<span class="status-pill enriched">${ICONS.check} CSL</span>`);
+
+          const visitMeta = src.isBookmark
+            ? `${ICONS.star} ${escHtml(src.folder || 'Bookmarks')}`
+            : `${ICONS.clock} ${src.visitCount} visits`;
+
+          row.innerHTML = `
+            <div class="source-row-top">
+              <div class="source-identity">
+                <span class="browser-tag">${browserIconHtml(src.browser)} ${escHtml(src.browserLabel)}</span>
+              </div>
+              ${statusTag}
+            </div>
+            <div class="source-title">${escHtml(src.title)}</div>
+            <div class="source-meta-line">
+              <span class="source-key">@${escHtml(src.key)}</span>
+              <span>·</span>
+              <span>${escHtml(src.domain)}</span>
+              <span>·</span>
+              <span class="browser-tag">${visitMeta}</span>
+            </div>
+            <div class="source-actions">
+              <div class="source-actions-group">
+                <button type="button" class="subtle-btn accent" data-action="cite">${ICONS.plus} Cite</button>
+                <button type="button" class="subtle-btn${src.pinned ? ' pinned' : ''}" data-action="pin">
+                  ${ICONS.pin} ${src.pinned ? 'Pinned' : 'Pin to Desk'}
+                </button>
+              </div>
+              ${!src.enriched
+                ? `<button type="button" class="subtle-btn warn" data-action="enrich">${ICONS.spark} Enrich</button>`
+                : `<span class="band-label">${escHtml(src.entryType)}</span>`}
+            </div>
+          `;
+
+          row.querySelector('[data-action="cite"]').addEventListener('click', () => {
+            quickInsertSourceAtActiveParagraph(src.key);
+          });
+          row.querySelector('[data-action="pin"]').addEventListener('click', () => {
+            togglePinSource(src.key);
+          });
+          const enrichBtn = row.querySelector('[data-action="enrich"]');
+          if (enrichBtn) {
+            enrichBtn.addEventListener('click', () => enrichSource(src.key, row));
+          }
+          list.appendChild(row);
+        });
+      }
+
+      /* =======================================================================
+         Actions: Pin, Enrich Raw URL -> CSL, Add Manual URL/DOI, Quick Cite
+         ======================================================================= */
+      function togglePinSource(key) {
+        const src = getSource(key);
+        if (!src) return;
+        src.pinned = !src.pinned;
+        syncDocumentCitations();
+        showToast(src.pinned ? `Pinned @${key} to Reading Desk` : `Removed @${key} from Reading Desk`);
+      }
+
+      function enrichSource(key, rowEl = null) {
+        const src = getSource(key);
+        if (!src || src.enriched) return;
+        if (rowEl) rowEl.classList.add('enriching');
+        showToast(`Fetching CSL metadata for @${key}...`);
+
+        setTimeout(() => {
+          const payload = src.enrichmentPayload || {
+            title: src.title.replace(/\s+[—-]\s+[^—-]+$/, ''),
+            shortTitle: src.title.slice(0, 32),
+            authors: [{ first: 'Archive', last: 'Contributor' }],
+            year: '2026',
+            entryType: 'Webpage',
+            container: src.domain,
+            publisher: src.domain,
+            excerpt: 'Structured citation metadata resolved via Highwire citation_* and Crossref CSL-JSON.'
+          };
+          Object.assign(src, payload, { enriched: true });
+          markDirty();
+          syncDocumentCitations(key);
+          if (state.ac.open) renderAutocomplete();
+          showToast(`Enriched @${key} into structured ${src.entryType} metadata`);
+        }, 320);
+      }
+
+      function parseManualInput(raw) {
+        const trimmed = raw.trim();
+        if (!trimmed || /\s/.test(trimmed)) return null;
+        const doiClean = trimmed.replace(/^doi:/i, '');
+        if (/^10\.\d{4,9}\/\S+$/.test(doiClean)) {
+          return {
+            url: `https://doi.org/${doiClean}`,
+            domain: 'doi.org',
+            doi: doiClean,
+            title: `DOI ${doiClean}`,
+            key: `doi_${doiClean.replace(/[^a-z0-9]/gi, '').slice(-6).toLowerCase()}`
+          };
+        }
+        if (/^(https?:\/\/|www\.)/i.test(trimmed) || /^[a-z0-9-]+\.(org|edu|com|io|net|ac\.uk|app)\//i.test(trimmed)) {
+          const fullUrl = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+          try {
+            const u = new URL(fullUrl);
+            const domain = u.hostname.replace(/^www\./, '');
+            const slug = u.pathname.split('/').filter(Boolean).pop() || domain;
+            const readable = slug.replace(/[-_]/g, ' ').replace(/\.(html|pdf)$/i, '');
+            const title = readable.charAt(0).toUpperCase() + readable.slice(1);
+            const baseKey = domain.split('.')[0].replace(/[^a-z0-9]/gi, '').toLowerCase() + '2026';
+            let key = baseKey;
+            let n = 2;
+            while (getSource(key)) { key = `${baseKey}${n++}`; }
+            return { url: fullUrl, domain, doi: '', title, key };
+          } catch (_) {
+            return null;
+          }
+        }
+        return null;
+      }
+
+      function addManualUrlOrDoi(raw, pinByDefault = true) {
+        const parsed = parseManualInput(raw);
+        if (!parsed) return null;
+        const existing = SOURCES.find(s => s.url.replace(/\/$/, '') === parsed.url.replace(/\/$/, ''));
+        if (existing) return existing;
+
+        const record = {
+          key: parsed.key,
+          title: parsed.title,
+          shortTitle: parsed.title.slice(0, 32),
+          authors: [],
+          year: '',
+          entryType: parsed.doi ? 'Journal Article' : 'Webpage',
+          edition: '',
+          place: '',
+          publisher: '',
+          container: '',
+          volume: '',
+          issue: '',
+          pages: '',
+          doi: parsed.doi,
+          url: parsed.url,
+          domain: parsed.domain,
+          browser: 'manual',
+          browserLabel: 'Manual Link',
+          folder: '',
+          isBookmark: true,
+          visitCount: 1,
+          enriched: false,
+          pinned: pinByDefault,
+          excerpt: '',
+          enrichmentPayload: {
+            title: parsed.doi ? 'Interactive Marginalia in Scholarly Writing Tools' : parsed.title,
+            shortTitle: parsed.doi ? 'Interactive Marginalia' : parsed.title,
+            authors: [{ first: 'Claire', last: 'Linden' }],
+            year: '2025',
+            entryType: parsed.doi ? 'Journal Article' : 'Webpage',
+            container: parsed.doi ? 'Proceedings of UIST' : parsed.domain,
+            volume: parsed.doi ? '38' : '',
+            issue: '',
+            pages: parsed.doi ? '14–27' : '',
+            doi: parsed.doi,
+            excerpt: 'Resolved automatically from DOI / HTML metadata on first citation.'
+          }
+        };
+        SOURCES.unshift(record);
+        return record;
+      }
+
+      function quickInsertSourceAtActiveParagraph(key, locator = '') {
+        const para = document.querySelector('.doc-paragraph[data-para-id="p3"]') || document.querySelector('.doc-paragraph');
+        if (!para) return;
+        const citeId = `c${state.nextCiteSeq++}`;
+        const chip = buildCiteTokenEl(citeId, key, locator);
+        chip.classList.add('just-inserted');
+
+        const promptNode = para.querySelector('.inline-trigger-chip');
+        if (promptNode) {
+          para.insertBefore(chip, promptNode);
+          para.insertBefore(document.createTextNode(' '), promptNode);
+        } else {
+          para.appendChild(document.createTextNode(' '));
+          para.appendChild(chip);
+        }
+
+        markDirty();
+        syncDocumentCitations(key);
+        chip.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        showToast(`Inserted @${key}${locator ? `, ${locator}` : ''} into manuscript`);
+      }
+
+      /* =======================================================================
+         Inline [@ Autocomplete Popover (Fuzzy Search + Preview + Locator Bar)
+         ======================================================================= */
+      function fuzzyScore(haystack, query) {
+        if (!query) return 1;
+        const h = haystack.toLowerCase();
+        const q = query.toLowerCase();
+        if (h.includes(q)) return 100 - h.indexOf(q) * 0.2;
+        let qi = 0;
+        let score = 0;
+        for (let i = 0; i < h.length && qi < q.length; i++) {
+          if (h[i] === q[qi]) {
+            score += 10;
+            qi++;
+          }
+        }
+        return qi === q.length ? score : 0;
+      }
+
+      function highlightMatch(text, query) {
+        const safe = escHtml(text);
+        if (!query.trim()) return safe;
+        const q = query.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return safe.replace(new RegExp(`(${q})`, 'ig'), '<mark>$1</mark>');
+      }
+
+      function computeAutocompleteHits(query) {
+        const occs = collectDocumentOccurrences();
+        const citedSet = new Set(occs.map(o => o.key));
+        const q = query.trim();
+        const manual = parseManualInput(q);
+        const results = [];
+
+        if (manual && !SOURCES.some(s => s.url.replace(/\/$/, '') === manual.url.replace(/\/$/, ''))) {
+          results.push({ type: 'manual', manual, group: 'New link', score: 9999 });
+        }
+
+        SOURCES.forEach(src => {
+          const hay = `${src.title} ${src.key} ${src.domain} ${src.doi} ${src.folder} ${src.authors.map(a => `${a.first} ${a.last}`).join(' ')}`;
+          const base = fuzzyScore(hay, q);
+          if (base <= 0) return;
+          const pinBoost = src.pinned ? 200 : 0;
+          const citeBoost = citedSet.has(src.key) ? 40 : 0;
+          const bmBoost = src.isBookmark ? 15 : 0;
+          results.push({
+            type: 'source',
+            src,
+            isCited: citedSet.has(src.key),
+            group: src.pinned ? 'Reading Desk' : 'Browser Library',
+            score: base + pinBoost + citeBoost + bmBoost
+          });
+        });
+
+        results.sort((a, b) => {
+          if (a.type === 'manual') return -1;
+          if (b.type === 'manual') return 1;
+          if (a.src.pinned !== b.src.pinned) return a.src.pinned ? -1 : 1;
+          return b.score - a.score;
+        });
+
+        return results.slice(0, 8);
+      }
+
+      function openAutocomplete({ paraId, anchorRect, savedRange = null, replacePromptNode = null, initialQuery = '' }) {
+        closeCitationInspector();
+        state.ac.open = true;
+        state.ac.paraId = paraId;
+        state.ac.savedRange = savedRange;
+        state.ac.replacePromptNode = replacePromptNode;
+        state.ac.query = initialQuery;
+        state.ac.locator = '';
+        state.ac.selectedIndex = 0;
+
+        const pop = document.getElementById('ac-popover');
+        const qInput = document.getElementById('ac-query-input');
+        const lInput = document.getElementById('ac-locator-input');
+        qInput.value = initialQuery;
+        lInput.value = '';
+
+        // Position clamped within viewport
+        const popW = Math.min(660, window.innerWidth - 24);
+        const popH = 385;
+        let left = anchorRect.left;
+        let top = anchorRect.bottom + 8;
+
+        if (left + popW > window.innerWidth - 12) {
+          left = window.innerWidth - popW - 12;
+        }
+        if (left < 12) left = 12;
+        if (top + popH > window.innerHeight - 16) {
+          top = Math.max(48, anchorRect.top - popH - 8);
+        }
+
+        pop.style.left = `${Math.round(left)}px`;
+        pop.style.top = `${Math.round(top)}px`;
+        pop.classList.add('open');
+
+        renderAutocomplete();
+        requestAnimationFrame(() => qInput.focus());
+      }
+
+      function closeAutocomplete() {
+        state.ac.open = false;
+        state.ac.savedRange = null;
+        state.ac.replacePromptNode = null;
+        document.getElementById('ac-popover').classList.remove('open');
+      }
+
+      function renderAutocomplete() {
+        const hits = computeAutocompleteHits(state.ac.query);
+        state.ac.hits = hits;
+        if (state.ac.selectedIndex >= hits.length) state.ac.selectedIndex = 0;
+
+        const resultsEl = document.getElementById('ac-results');
+        const previewEl = document.getElementById('ac-preview');
+        resultsEl.innerHTML = '';
+
+        if (hits.length === 0) {
+          resultsEl.innerHTML = `<div class="empty-state"><strong>No matching sources</strong>Paste a URL or DOI after <code>[@</code> to add and cite it directly.</div>`;
+          previewEl.innerHTML = `<div class="empty-state">Metadata preview appears here when a source is selected.</div>`;
+          return;
+        }
+
+        let lastGroup = '';
+        hits.forEach((hit, idx) => {
+          if (hit.group !== lastGroup) {
+            lastGroup = hit.group;
+            const gLabel = document.createElement('div');
+            gLabel.className = 'ac-group-label';
+            gLabel.textContent = hit.group;
+            resultsEl.appendChild(gLabel);
+          }
+
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = `ac-row${idx === state.ac.selectedIndex ? ' selected' : ''}`;
+          btn.setAttribute('role', 'option');
+          btn.setAttribute('aria-selected', String(idx === state.ac.selectedIndex));
+
+          if (hit.type === 'manual') {
+            btn.innerHTML = `
+              <div class="ac-row-title">${escHtml(hit.manual.title)}</div>
+              <div class="ac-row-meta">
+                <span class="ac-row-meta-left">@${escHtml(hit.manual.key)} · ${escHtml(hit.manual.domain)}</span>
+                <span class="status-pill cited">Add &amp; Cite</span>
+              </div>
+            `;
+          } else {
+            const s = hit.src;
+            const authorSummary = s.enriched
+              ? `${formatAuthorInline(s, state.style)}${s.year ? ` ${s.year}` : ''}`
+              : s.domain;
+            const badge = hit.isCited
+              ? `<span class="status-pill cited">Cited</span>`
+              : (!s.enriched
+                ? `<span class="status-pill raw">Raw</span>`
+                : (s.pinned ? `<span class="status-pill enriched">Desk</span>` : ''));
+
+            btn.innerHTML = `
+              <div class="ac-row-title">${highlightMatch(s.title, state.ac.query)}</div>
+              <div class="ac-row-meta">
+                <span class="ac-row-meta-left">${browserIconHtml(s.browser)} <span>@${escHtml(s.key)}</span> · <span>${escHtml(authorSummary)}</span></span>
+                ${badge}
+              </div>
+            `;
+          }
+
+          btn.addEventListener('mouseenter', () => {
+            if (state.ac.selectedIndex !== idx) {
+              state.ac.selectedIndex = idx;
+              updateAutocompleteSelectionVisuals();
+            }
+          });
+          btn.addEventListener('click', () => {
+            state.ac.selectedIndex = idx;
+            acceptAutocompleteSelection();
+          });
+          resultsEl.appendChild(btn);
+        });
+
+        renderAutocompletePreview();
+      }
+
+      function updateAutocompleteSelectionVisuals() {
+        const rows = document.querySelectorAll('#ac-results .ac-row');
+        rows.forEach((r, idx) => {
+          const sel = idx === state.ac.selectedIndex;
+          r.classList.toggle('selected', sel);
+          r.setAttribute('aria-selected', String(sel));
+          if (sel) r.scrollIntoView({ block: 'nearest' });
+        });
+        renderAutocompletePreview();
+      }
+
+      function renderAutocompletePreview() {
+        const previewEl = document.getElementById('ac-preview');
+        const hit = state.ac.hits[state.ac.selectedIndex];
+        if (!hit) {
+          previewEl.innerHTML = '';
+          return;
+        }
+
+        const nextNum = collectDocumentOccurrences().length + 1;
+
+        if (hit.type === 'manual') {
+          const m = hit.manual;
+          previewEl.innerHTML = `
+            <div class="ac-preview-head">
+              <span class="ac-preview-type">${m.doi ? 'New DOI' : 'New Web Link'}</span>
+              <span class="source-key">@${escHtml(m.key)}</span>
+            </div>
+            <h4 class="ac-preview-title">${escHtml(m.title)}</h4>
+            <div class="ac-preview-meta">${escHtml(m.url)}</div>
+            <div class="ac-preview-meta">Saves to your SQLite library and runs Crossref / HTML metadata enrichment automatically on insert.</div>
+            <div class="ac-preview-live">
+              <div class="ac-preview-live-label">Will insert (${escHtml(STYLE_META[state.style].label)})</div>
+              <div class="ac-preview-live-text">${state.style === 'chicago-footnotes' ? `Superscript note ${nextNum}` : `(${escHtml(m.domain)}${state.ac.locator ? `, ${escHtml(state.ac.locator)}` : ''})`}</div>
+            </div>
+          `;
+          return;
+        }
+
+        const s = hit.src;
+        const inlinePreview = state.style === 'chicago-footnotes'
+          ? `Superscript ${nextNum} · ${formatBibliographyHtml(s, 'chicago-footnotes', { locator: state.ac.locator })}`
+          : escHtml(formatInlineCitation(s, state.ac.locator, state.style, nextNum));
+
+        const authorsLine = s.authors.length
+          ? s.authors.map(a => `${a.first} ${a.last}`).join(', ')
+          : 'Unenriched browser capture';
+        const pubLine = [s.container || s.publisher, s.year, s.doi ? `DOI ${s.doi}` : s.domain]
+          .filter(Boolean)
+          .join(' · ');
+
+        previewEl.innerHTML = `
+          <div class="ac-preview-head">
+            <span class="ac-preview-type">${escHtml(s.entryType)}</span>
+            <span class="browser-tag">${browserIconHtml(s.browser)} ${escHtml(s.browserLabel)}</span>
+          </div>
+          <h4 class="ac-preview-title">${escHtml(s.title)}</h4>
+          <div class="ac-preview-meta">
+            <div>${escHtml(authorsLine)}</div>
+            <div>${escHtml(pubLine)}</div>
+          </div>
+          ${s.excerpt
+            ? `<div class="ac-preview-excerpt">“${escHtml(s.excerpt)}”</div>`
+            : `<div class="ac-preview-meta">No excerpt stored yet. Enrich this browser capture to pull authors, venue, and abstract.</div>`}
+          ${!s.enriched
+            ? `<div><button type="button" class="subtle-btn warn" id="ac-enrich-btn">${ICONS.spark} Enrich before inserting</button></div>`
+            : ''}
+          <div class="ac-preview-live">
+            <div class="ac-preview-live-label">Live preview · ${escHtml(STYLE_META[state.style].label)}</div>
+            <div class="ac-preview-live-text">${inlinePreview}</div>
+          </div>
+        `;
+
+        const enrichBtn = previewEl.querySelector('#ac-enrich-btn');
+        if (enrichBtn) {
+          enrichBtn.addEventListener('click', () => enrichSource(s.key));
+        }
+      }
+
+      function acceptAutocompleteSelection() {
+        const hit = state.ac.hits[state.ac.selectedIndex];
+        if (!hit) return;
+
+        let citeKey;
+        let autoEnrich = false;
+        if (hit.type === 'manual') {
+          const created = addManualUrlOrDoi(state.ac.query, true);
+          if (!created) return;
+          citeKey = created.key;
+          autoEnrich = true;
+        } else {
+          citeKey = hit.src.key;
+        }
+
+        const locator = state.ac.locator.trim();
+        const citeId = `c${state.nextCiteSeq++}`;
+        const chip = buildCiteTokenEl(citeId, citeKey, locator);
+        chip.classList.add('just-inserted');
+
+        if (state.ac.replacePromptNode && state.ac.replacePromptNode.parentNode) {
+          const parent = state.ac.replacePromptNode.parentNode;
+          parent.insertBefore(chip, state.ac.replacePromptNode);
+          parent.insertBefore(document.createTextNode(' '), state.ac.replacePromptNode);
+        } else if (state.ac.savedRange) {
+          const range = state.ac.savedRange;
+          range.deleteContents();
+          const spaceAfter = document.createTextNode(' ');
+          range.insertNode(spaceAfter);
+          range.insertNode(chip);
+          const sel = window.getSelection();
+          if (sel) {
+            const after = document.createRange();
+            after.setStartAfter(spaceAfter);
+            after.collapse(true);
+            sel.removeAllRanges();
+            sel.addRange(after);
+          }
+        } else {
+          const para = document.querySelector(`.doc-paragraph[data-para-id="${state.ac.paraId}"]`);
+          if (para) {
+            para.appendChild(document.createTextNode(' '));
+            para.appendChild(chip);
+          }
+        }
+
+        closeAutocomplete();
+        markDirty();
+        syncDocumentCitations(citeKey);
+        showToast(`Inserted @${citeKey}${locator ? `, ${locator}` : ''} and updated ${STYLE_META[state.style].heading}`);
+
+        if (autoEnrich) {
+          enrichSource(citeKey);
+        }
+      }
+
+      /* =======================================================================
+         Inline Citation Inspector (click any formatted citation in the prose)
+         ======================================================================= */
+      function openCitationInspector(tokenEl) {
+        closeAutocomplete();
+        const key = tokenEl.dataset.citeKey;
+        const src = getSource(key);
+        if (!src) return;
+
+        state.inspector.open = true;
+        state.inspector.citeId = tokenEl.dataset.citeId;
+        state.inspector.tokenEl = tokenEl;
+
+        const box = document.getElementById('cite-inspector');
+        const currentLoc = tokenEl.dataset.locator || '';
+
+        box.innerHTML = `
+          <div class="cite-inspector-row">
+            <span class="ac-preview-type">${escHtml(src.entryType)}</span>
+            <span class="source-key">@${escHtml(src.key)}</span>
+          </div>
+          <div class="cite-inspector-ref">${formatBibliographyHtml(src, state.style === 'chicago-footnotes' ? 'chicago-author-date' : state.style)}</div>
+          <div class="cite-inspector-row">
+            <label class="locator-label" for="insp-locator">Page / locator</label>
+            <input type="text" class="locator-input" id="insp-locator" value="${escHtml(currentLoc)}" placeholder="e.g. p. 42" />
+            <button type="button" class="primary-btn" id="insp-save-loc">Apply</button>
+          </div>
+          <div class="cite-inspector-row" style="padding-top:4px; border-top:1px solid var(--border);">
+            <div class="source-actions-group">
+              <button type="button" class="subtle-btn accent" id="insp-highlight">Highlight passages</button>
+              ${!src.enriched ? `<button type="button" class="subtle-btn warn" id="insp-enrich">${ICONS.spark} Enrich</button>` : ''}
+            </div>
+            <button type="button" class="subtle-btn" id="insp-remove">Remove</button>
+          </div>
+        `;
+
+        const rect = tokenEl.getBoundingClientRect();
+        const boxW = 360;
+        let left = rect.left;
+        let top = rect.bottom + 8;
+        if (left + boxW > window.innerWidth - 12) left = window.innerWidth - boxW - 12;
+        if (left < 12) left = 12;
+        if (top + 210 > window.innerHeight - 12) top = Math.max(48, rect.top - 200);
+
+        box.style.left = `${Math.round(left)}px`;
+        box.style.top = `${Math.round(top)}px`;
+        box.classList.add('open');
+
+        const locInput = box.querySelector('#insp-locator');
+        const applyLoc = () => {
+          tokenEl.dataset.locator = locInput.value.trim();
+          markDirty();
+          closeCitationInspector();
+          syncDocumentCitations();
+          showToast(`Updated locator on @${key}`);
+        };
+        box.querySelector('#insp-save-loc').addEventListener('click', applyLoc);
+        locInput.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') { e.preventDefault(); applyLoc(); }
+          if (e.key === 'Escape') closeCitationInspector();
+        });
+        box.querySelector('#insp-highlight').addEventListener('click', () => {
+          closeCitationInspector();
+          togglePassageHighlight(key, true);
+        });
+        const enrichBtn = box.querySelector('#insp-enrich');
+        if (enrichBtn) {
+          enrichBtn.addEventListener('click', () => {
+            closeCitationInspector();
+            enrichSource(key);
+          });
+        }
+        box.querySelector('#insp-remove').addEventListener('click', () => {
+          tokenEl.remove();
+          markDirty();
+          closeCitationInspector();
+          syncDocumentCitations();
+          showToast(`Removed citation @${key}`);
+        });
+      }
+
+      function closeCitationInspector() {
+        state.inspector.open = false;
+        state.inspector.citeId = null;
+        state.inspector.tokenEl = null;
+        document.getElementById('cite-inspector').classList.remove('open');
+      }
+
+      /* =======================================================================
+         Detect [@ Typed Directly Inside Any Editable Paragraph
+         ======================================================================= */
+      function handleParagraphInput(e) {
+        markDirty();
+        const para = e.currentTarget;
+        const sel = window.getSelection();
+        if (!sel || !sel.rangeCount || !sel.isCollapsed) return;
+        const range = sel.getRangeAt(0);
+        const node = range.startContainer;
+        if (node.nodeType !== Node.TEXT_NODE) return;
+
+        const textBefore = node.textContent.slice(0, range.startOffset);
+        const match = textBefore.match(/\[@([^\[\]\n]*)$/);
+        if (match) {
+          const triggerStart = range.startOffset - match[0].length;
+          const replaceRange = document.createRange();
+          replaceRange.setStart(node, triggerStart);
+          replaceRange.setEnd(node, range.startOffset);
+          const rect = replaceRange.getBoundingClientRect();
+          openAutocomplete({
+            paraId: para.dataset.paraId,
+            anchorRect: rect.width || rect.height ? rect : para.getBoundingClientRect(),
+            savedRange: replaceRange,
+            initialQuery: match[1] || ''
+          });
+        } else {
+          // Update word count live while typing
+          const words = computeWordCount();
+          document.getElementById('outline-word-count').textContent = `${words} words`;
+          document.getElementById('status-words').textContent = `${words} words`;
+        }
+      }
+
+      /* =======================================================================
+         Wire All Events & Initialize Workbench
+         ======================================================================= */
+      function initEvents() {
+        // Theme switcher
+        document.querySelectorAll('[data-theme-pick]').forEach(btn => {
+          btn.addEventListener('click', () => {
+            state.theme = btn.dataset.themePick;
+            document.documentElement.setAttribute('data-theme', state.theme);
+            document.querySelectorAll('[data-theme-pick]').forEach(b => {
+              b.classList.toggle('active', b.dataset.themePick === state.theme);
+            });
+            showToast(`Theme switched to ${btn.title}`);
+          });
+        });
+
+        // Outline toggle
+        const leftSidebar = document.getElementById('left-sidebar');
+        const btnOutline = document.getElementById('btn-toggle-outline');
+        if (!state.outlineOpen) {
+          leftSidebar.classList.add('collapsed');
+          btnOutline.classList.remove('active');
+        }
+        btnOutline.addEventListener('click', () => {
+          state.outlineOpen = !state.outlineOpen;
+          leftSidebar.classList.toggle('collapsed', !state.outlineOpen);
+          btnOutline.classList.toggle('active', state.outlineOpen);
+        });
+
+        // Live style dropdown directly on Bibliography header
+        const bibSelect = document.getElementById('bib-style-select');
+        if (bibSelect) {
+          bibSelect.addEventListener('change', (e) => {
+            state.style = e.target.value;
+            markDirty();
+            syncDocumentCitations();
+            showToast(`Reformatted manuscript in ${STYLE_META[state.style].label}`);
+          });
+        }
+
+        // Right panel tabs
+        document.querySelectorAll('.source-tab-btn').forEach(btn => {
+          btn.addEventListener('click', () => setRightTab(btn.dataset.tab));
+        });
+
+        // Top Cite [@ button
+        document.getElementById('btn-top-cite').addEventListener('click', () => {
+          const promptChip = document.querySelector('.inline-trigger-chip');
+          const targetRect = promptChip
+            ? promptChip.getBoundingClientRect()
+            : document.querySelector('.doc-paragraph[data-para-id="p3"]').getBoundingClientRect();
+          openAutocomplete({
+            paraId: 'p3',
+            anchorRect: targetRect,
+            replacePromptNode: promptChip,
+            initialQuery: ''
+          });
+        });
+
+        // Paragraph gutter [@ triggers & live typing listener
+        document.querySelectorAll('.para-gutter-btn').forEach(btn => {
+          btn.addEventListener('click', () => {
+            const paraId = btn.dataset.gutterPara;
+            const para = document.querySelector(`.doc-paragraph[data-para-id="${paraId}"]`);
+            if (!para) return;
+            const rect = para.getBoundingClientRect();
+            openAutocomplete({
+              paraId,
+              anchorRect: { left: rect.left + 20, top: rect.bottom - 10, bottom: rect.bottom, right: rect.right, width: 10, height: 10 },
+              replacePromptNode: para.querySelector('.inline-trigger-chip'),
+              initialQuery: ''
+            });
+          });
+        });
+
+        document.querySelectorAll('.doc-paragraph').forEach(p => {
+          p.addEventListener('input', handleParagraphInput);
+        });
+
+        // Click on inline citation token opens Inline Citation Inspector
+        document.getElementById('paper-sheet').addEventListener('click', (e) => {
+          const tok = e.target.closest('.cite-token');
+          if (tok) {
+            e.preventDefault();
+            e.stopPropagation();
+            openCitationInspector(tok);
+          }
+        });
+
+        // Passage highlight navigation bar
+        document.getElementById('btn-passage-prev').addEventListener('click', () => {
+          state.passageIndex -= 1;
+          applyPassageHighlights(collectDocumentOccurrences(), true);
+        });
+        document.getElementById('btn-passage-next').addEventListener('click', () => {
+          state.passageIndex += 1;
+          applyPassageHighlights(collectDocumentOccurrences(), true);
+        });
+        document.getElementById('btn-passage-clear').addEventListener('click', () => {
+          state.highlightedKey = null;
+          syncDocumentCitations();
+        });
+
+        // Autocomplete popover inputs & keyboard navigation
+        const qInput = document.getElementById('ac-query-input');
+        const lInput = document.getElementById('ac-locator-input');
+
+        qInput.addEventListener('input', (e) => {
+          const val = e.target.value;
+          // One-keystroke comma jumps cleanly into locator bar!
+          if (val.endsWith(',')) {
+            qInput.value = val.slice(0, -1);
+            state.ac.query = qInput.value;
+            renderAutocomplete();
+            lInput.focus();
+            return;
+          }
+          state.ac.query = val;
+          state.ac.selectedIndex = 0;
+          renderAutocomplete();
+        });
+
+        qInput.addEventListener('keydown', (e) => {
+          if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            if (state.ac.hits.length) {
+              state.ac.selectedIndex = (state.ac.selectedIndex + 1) % state.ac.hits.length;
+              updateAutocompleteSelectionVisuals();
+            }
+          } else if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            if (state.ac.hits.length) {
+              state.ac.selectedIndex = (state.ac.selectedIndex - 1 + state.ac.hits.length) % state.ac.hits.length;
+              updateAutocompleteSelectionVisuals();
+            }
+          } else if (e.key === 'Tab') {
+            e.preventDefault();
+            lInput.focus();
+          } else if (e.key === 'Enter') {
+            e.preventDefault();
+            acceptAutocompleteSelection();
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            closeAutocomplete();
+          }
+        });
+
+        lInput.addEventListener('input', (e) => {
+          state.ac.locator = e.target.value;
+          renderAutocompletePreview();
+        });
+
+        lInput.addEventListener('keydown', (e) => {
+          if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            if (state.ac.hits.length) {
+              state.ac.selectedIndex = (state.ac.selectedIndex + 1) % state.ac.hits.length;
+              updateAutocompleteSelectionVisuals();
+            }
+          } else if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            if (state.ac.hits.length) {
+              state.ac.selectedIndex = (state.ac.selectedIndex - 1 + state.ac.hits.length) % state.ac.hits.length;
+              updateAutocompleteSelectionVisuals();
+            }
+          } else if (e.key === 'Enter') {
+            e.preventDefault();
+            acceptAutocompleteSelection();
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            closeAutocomplete();
+          } else if (e.key === 'Backspace' && lInput.value === '') {
+            e.preventDefault();
+            qInput.focus();
+          }
+        });
+
+        document.querySelectorAll('[data-loc-prefix]').forEach(btn => {
+          btn.addEventListener('click', () => {
+            const prefix = btn.dataset.locPrefix;
+            const currentNum = stripLocatorPrefix(lInput.value);
+            lInput.value = `${prefix}${currentNum}`;
+            state.ac.locator = lInput.value;
+            renderAutocompletePreview();
+            lInput.focus();
+          });
+        });
+
+        document.getElementById('ac-insert-btn').addEventListener('click', () => {
+          acceptAutocompleteSelection();
+        });
+
+        // Design Rationale drawer
+        const toggleRationale = (open) => {
+          state.rationaleOpen = open;
+          document.getElementById('rationale-drawer').classList.toggle('open', open);
+          document.getElementById('rationale-backdrop').classList.toggle('open', open);
+          const btn = document.getElementById('btn-rationale');
+          btn.classList.toggle('active', open);
+          btn.setAttribute('aria-expanded', String(open));
+        };
+        document.getElementById('btn-rationale').addEventListener('click', () => {
+          toggleRationale(!state.rationaleOpen);
+        });
+        document.getElementById('btn-close-rationale').addEventListener('click', () => toggleRationale(false));
+        document.getElementById('rationale-backdrop').addEventListener('click', () => toggleRationale(false));
+
+        // Global outside-click and Escape handling
+        document.addEventListener('mousedown', (e) => {
+          if (state.ac.open && !e.target.closest('#ac-popover') && !e.target.closest('.inline-trigger-chip') && !e.target.closest('#btn-top-cite') && !e.target.closest('.para-gutter-btn')) {
+            closeAutocomplete();
+          }
+          if (state.inspector.open && !e.target.closest('#cite-inspector') && !e.target.closest('.cite-token')) {
+            closeCitationInspector();
+          }
+        });
+
+        document.addEventListener('keydown', (e) => {
+          if (e.key === 'Escape') {
+            if (state.rationaleOpen) toggleRationale(false);
+            else if (state.ac.open) closeAutocomplete();
+            else if (state.inspector.open) closeCitationInspector();
+            else if (state.highlightedKey) {
+              state.highlightedKey = null;
+              syncDocumentCitations();
+            }
+          }
+        });
+      }
+
+      renderInitialManuscript();
+      initEvents();
+      syncDocumentCitations();
+    })();
+  </script>
+</body>
+</html>

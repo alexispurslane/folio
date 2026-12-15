@@ -1,0 +1,3942 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="paper-light" data-density="drafting" data-viewport="wide" data-reduce-motion="false">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Folio — Editorial Margin Annotations, Footnotes &amp; Revision Notes</title>
+  <style>
+    /* =========================================================================
+       1. FOLIO THEME TOKENS (exact values from crates/folio-ui/src/theme.rs)
+       ========================================================================= */
+    :root {
+      --font-serif: "Charter", "Iowan Old Style", "Palatino Linotype", "Book Antiqua", "URW Bookman", "Liberation Serif", Georgia, serif;
+      --font-ui: "Inter", "Inter Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+      --font-mono: "iA Writer Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+      --ease-expo: cubic-bezier(0.16, 1, 0.3, 1);
+      --dur-fast: 140ms;
+      --dur-mid: 175ms;
+      --dur-slow: 220ms;
+
+      /* Paper Light (default) */
+      --paper: #fbf9f6;
+      --paper-recessed: #f4f2ec;
+      --chrome-bg: #f2f0eb;
+      --ink: #1c1917;
+      --muted-ink: #6a645d;
+      --muted-ink-chrome: #5e5851;
+      --dimmed-ink: #b7b1a8;
+      --accent: #1d4ed8;
+      --accent-hover: #1942b8;
+      --on-accent: #ffffff;
+      --selection: #e0ebfd;
+      --code-bg: #efece5;
+      --border: #e3dfd7;
+      --border-strong: #cec8bc;
+      --caret: #1d4ed8;
+      --entity-ink: #1c2b59;
+      --entity-dot: #9fb2e6;
+
+      --sheet-shadow: 0 2px 10px rgba(28, 25, 23, 0.045), 0 1px 2px rgba(28, 25, 23, 0.03);
+      --sheet-border: transparent;
+      --popover-shadow: 0 8px 24px rgba(28, 25, 23, 0.13), 0 1px 3px rgba(28, 25, 23, 0.06);
+      --popover-border: transparent;
+      --hover-wash: rgba(28, 25, 23, 0.045);
+      --active-wash: rgba(28, 25, 23, 0.075);
+      --band-bg: rgba(251, 249, 246, 0.56);
+      --control-bg: #fbf9f6;
+      --control-hover: #efece5;
+
+      /* Calibrated editorial proofreaders' inks (>= 4.5:1 text contrast on --paper) */
+      --flag-citation: #945205;
+      --flag-citation-soft: rgba(148, 82, 5, 0.09);
+      --flag-rewrite: #1d4ed8;
+      --flag-rewrite-soft: rgba(29, 78, 216, 0.085);
+      --flag-factcheck: #126b58;
+      --flag-factcheck-soft: rgba(18, 107, 88, 0.085);
+      --flag-cut: #b32424;
+      --flag-cut-soft: rgba(179, 36, 36, 0.085);
+      --flag-footnote: #1d4ed8;
+      --flag-footnote-soft: rgba(29, 78, 216, 0.075);
+
+      --scrollbar-thumb: rgba(106, 100, 93, 0.28);
+      --scrollbar-thumb-hover: rgba(106, 100, 93, 0.48);
+    }
+
+    html[data-theme="warm-sepia"] {
+      --paper: #f6f0e2;
+      --paper-recessed: #efe8d9;
+      --chrome-bg: #ede5d4;
+      --ink: #2a2017;
+      --muted-ink: #726352;
+      --muted-ink-chrome: #655746;
+      --dimmed-ink: #bcaf9b;
+      --accent: #9a3412;
+      --accent-hover: #802b0e;
+      --on-accent: #ffffff;
+      --selection: #ebdac0;
+      --code-bg: #ebe2ce;
+      --border: #dbd0ba;
+      --border-strong: #c4b79c;
+      --caret: #9a3412;
+      --entity-ink: #512817;
+      --entity-dot: #caa089;
+
+      --sheet-shadow: 0 2px 10px rgba(42, 32, 23, 0.055), 0 1px 2px rgba(42, 32, 23, 0.035);
+      --sheet-border: transparent;
+      --popover-shadow: 0 8px 24px rgba(42, 32, 23, 0.15), 0 1px 3px rgba(42, 32, 23, 0.07);
+      --popover-border: transparent;
+      --hover-wash: rgba(42, 32, 23, 0.05);
+      --active-wash: rgba(42, 32, 23, 0.085);
+      --band-bg: rgba(246, 240, 226, 0.56);
+      --control-bg: #f6f0e2;
+      --control-hover: #ebe2ce;
+
+      --flag-citation: #8a4a04;
+      --flag-citation-soft: rgba(138, 74, 4, 0.10);
+      --flag-rewrite: #214b9e;
+      --flag-rewrite-soft: rgba(33, 75, 158, 0.095);
+      --flag-factcheck: #126352;
+      --flag-factcheck-soft: rgba(18, 99, 82, 0.095);
+      --flag-cut: #a3211b;
+      --flag-cut-soft: rgba(163, 33, 27, 0.095);
+      --flag-footnote: #9a3412;
+      --flag-footnote-soft: rgba(154, 52, 18, 0.09);
+
+      --scrollbar-thumb: rgba(114, 99, 82, 0.30);
+      --scrollbar-thumb-hover: rgba(114, 99, 82, 0.50);
+    }
+
+    html[data-theme="dark-ink"] {
+      --paper: #17181b;
+      --paper-recessed: #121316;
+      --chrome-bg: #1e2024;
+      --ink: #e9e7e2;
+      --muted-ink: #9a9da7;
+      --muted-ink-chrome: #a2a5af;
+      --dimmed-ink: #555863;
+      --accent: #6eadfc;
+      --accent-hover: #87bcff;
+      --on-accent: #17181b;
+      --selection: #283955;
+      --code-bg: #23252b;
+      --border: #2f323a;
+      --border-strong: #3e424d;
+      --caret: #6eadfc;
+      --entity-ink: #bdd6f4;
+      --entity-dot: #415e87;
+
+      --sheet-shadow: none;
+      --sheet-border: #2f323a;
+      --popover-shadow: 0 10px 28px rgba(0, 0, 0, 0.48), 0 2px 6px rgba(0, 0, 0, 0.30);
+      --popover-border: #353944;
+      --hover-wash: rgba(233, 231, 226, 0.06);
+      --active-wash: rgba(233, 231, 226, 0.10);
+      --band-bg: rgba(23, 24, 27, 0.48);
+      --control-bg: #272a31;
+      --control-hover: #30343d;
+
+      --flag-citation: #f1b735;
+      --flag-citation-soft: rgba(241, 183, 53, 0.12);
+      --flag-rewrite: #74b4ff;
+      --flag-rewrite-soft: rgba(116, 180, 255, 0.12);
+      --flag-factcheck: #53c9ad;
+      --flag-factcheck-soft: rgba(83, 201, 173, 0.12);
+      --flag-cut: #f27474;
+      --flag-cut-soft: rgba(242, 116, 116, 0.12);
+      --flag-footnote: #6eadfc;
+      --flag-footnote-soft: rgba(110, 173, 252, 0.12);
+
+      --scrollbar-thumb: rgba(154, 157, 167, 0.28);
+      --scrollbar-thumb-hover: rgba(154, 157, 167, 0.48);
+    }
+
+    html[data-theme="oled-black"] {
+      --paper: #000000;
+      --paper-recessed: #060607;
+      --chrome-bg: #0b0b0c;
+      --ink: #eeeeef;
+      --muted-ink: #9497a1;
+      --muted-ink-chrome: #9ea1ab;
+      --dimmed-ink: #4d5059;
+      --accent: #74b4ff;
+      --accent-hover: #8fc3ff;
+      --on-accent: #000000;
+      --selection: #203353;
+      --code-bg: #111215;
+      --border: #25262a;
+      --border-strong: #34363d;
+      --caret: #74b4ff;
+      --entity-ink: #c1daf8;
+      --entity-dot: #365780;
+
+      --sheet-shadow: none;
+      --sheet-border: #25262a;
+      --popover-shadow: 0 12px 32px rgba(0, 0, 0, 0.80);
+      --popover-border: #2f3138;
+      --hover-wash: rgba(238, 238, 239, 0.07);
+      --active-wash: rgba(238, 238, 239, 0.11);
+      --band-bg: rgba(0, 0, 0, 0.48);
+      --control-bg: #141519;
+      --control-hover: #1d1f25;
+
+      --flag-citation: #f5ba38;
+      --flag-citation-soft: rgba(245, 186, 56, 0.14);
+      --flag-rewrite: #74b4ff;
+      --flag-rewrite-soft: rgba(116, 180, 255, 0.14);
+      --flag-factcheck: #5ad4b8;
+      --flag-factcheck-soft: rgba(90, 212, 184, 0.14);
+      --flag-cut: #f57676;
+      --flag-cut-soft: rgba(245, 118, 118, 0.14);
+      --flag-footnote: #74b4ff;
+      --flag-footnote-soft: rgba(116, 180, 255, 0.14);
+
+      --scrollbar-thumb: rgba(148, 151, 161, 0.28);
+      --scrollbar-thumb-hover: rgba(148, 151, 161, 0.50);
+    }
+
+    html[data-reduce-motion="true"],
+    html[data-reduce-motion="true"] * {
+      --dur-fast: 0ms !important;
+      --dur-mid: 0ms !important;
+      --dur-slow: 0ms !important;
+      transition-duration: 0ms !important;
+      animation-duration: 0ms !important;
+      scroll-behavior: auto !important;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      html:not([data-reduce-motion="false"]) {
+        --dur-fast: 0ms;
+        --dur-mid: 0ms;
+        --dur-slow: 0ms;
+      }
+    }
+
+    /* =========================================================================
+       2. RESET & BROWSER SURFACES
+       ========================================================================= */
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    ::selection {
+      background: var(--selection);
+      color: var(--ink);
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--chrome-bg);
+      color: var(--ink);
+      font-family: var(--font-ui);
+      font-size: 13px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+      transition: background-color var(--dur-mid) var(--ease-expo), color var(--dur-mid) var(--ease-expo);
+    }
+
+    button, input, textarea {
+      font-family: inherit;
+      color: inherit;
+    }
+
+    button {
+      cursor: pointer;
+      background: none;
+      border: none;
+      padding: 0;
+    }
+
+    button:focus-visible,
+    input:focus-visible,
+    textarea:focus-visible,
+    [tabindex]:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    textarea, input {
+      caret-color: var(--caret);
+    }
+
+    /* Custom quiet scrollbars */
+    * {
+      scrollbar-width: thin;
+      scrollbar-color: var(--scrollbar-thumb) transparent;
+    }
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: var(--scrollbar-thumb);
+      border-radius: 99px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: var(--scrollbar-thumb-hover);
+    }
+
+    /* =========================================================================
+       3. WORKBENCH SHELL (Titlebar + Editorial Filter Strip + Paper Desk)
+       ========================================================================= */
+    .workbench {
+      display: flex;
+      flex-direction: column;
+      min-height: 760px;
+      background: var(--chrome-bg);
+    }
+
+    .workbench-chrome-sticky {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: var(--chrome-bg);
+    }
+
+    /* Top Titlebar */
+    .titlebar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      min-height: 48px;
+      padding: 6px 14px;
+      background: var(--chrome-bg);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+      user-select: none;
+    }
+
+    .titlebar-left,
+    .titlebar-center,
+    .titlebar-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .doc-identity {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .folio-mark {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 22px;
+      height: 22px;
+      color: var(--muted-ink-chrome);
+      flex-shrink: 0;
+    }
+
+    .doc-filename {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink);
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .doc-meta-sep {
+      width: 1px;
+      height: 12px;
+      background: var(--border-strong);
+      flex-shrink: 0;
+    }
+
+    .doc-status {
+      font-size: 12px;
+      color: var(--muted-ink-chrome);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    @media (max-width: 1260px) {
+      .doc-meta-sep,
+      .doc-status {
+        display: none;
+      }
+    }
+
+    /* Segmented controls (Folio kit::segmented_control) */
+    .seg-control {
+      display: inline-flex;
+      align-items: center;
+      padding: 4px;
+      border-radius: 8px;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      gap: 3px;
+    }
+
+    .seg-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 5px;
+      font-size: 12px;
+      line-height: 1.3;
+      font-weight: 500;
+      color: var(--muted-ink-chrome);
+      white-space: nowrap;
+      transition: background-color var(--dur-fast) var(--ease-expo), color var(--dur-fast) var(--ease-expo);
+    }
+
+    .seg-btn:hover {
+      color: var(--ink);
+    }
+
+    .seg-btn[aria-pressed="true"] {
+      background: var(--control-bg);
+      color: var(--ink);
+      font-weight: 600;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    }
+
+    .seg-btn svg {
+      width: 13px;
+      height: 13px;
+      flex-shrink: 0;
+    }
+
+    /* Theme switcher */
+    .theme-switcher {
+      display: inline-flex;
+      align-items: center;
+      padding: 4px;
+      border-radius: 8px;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      gap: 3px;
+    }
+
+    .theme-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 8px;
+      border-radius: 5px;
+      font-size: 12px;
+      line-height: 1.3;
+      font-weight: 500;
+      color: var(--muted-ink-chrome);
+      transition: background-color var(--dur-fast) var(--ease-expo), color var(--dur-fast) var(--ease-expo);
+    }
+
+    .theme-btn:hover {
+      color: var(--ink);
+    }
+
+    .theme-btn[aria-pressed="true"] {
+      background: var(--control-bg);
+      color: var(--ink);
+      font-weight: 600;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    }
+
+    .theme-swatch {
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      border: 1px solid rgba(128, 128, 128, 0.42);
+      display: inline-block;
+      flex-shrink: 0;
+    }
+
+    .theme-swatch[data-swatch="paper-light"] {
+      background: linear-gradient(135deg, #fbf9f6 55%, #1d4ed8 55%);
+    }
+    .theme-swatch[data-swatch="warm-sepia"] {
+      background: linear-gradient(135deg, #f6f0e2 55%, #9a3412 55%);
+    }
+    .theme-swatch[data-swatch="dark-ink"] {
+      background: linear-gradient(135deg, #17181b 55%, #6eadfc 55%);
+    }
+    .theme-swatch[data-swatch="oled-black"] {
+      background: linear-gradient(135deg, #000000 55%, #74b4ff 55%);
+    }
+
+    .theme-label {
+      display: none;
+    }
+    @media (min-width: 1280px) {
+      .theme-btn[aria-pressed="true"] .theme-label {
+        display: inline;
+      }
+    }
+
+    /* Chrome utility buttons (kit::secondary_button / kit::subtle_button) */
+    .chrome-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      line-height: 1.25;
+      font-weight: 500;
+      color: var(--muted-ink-chrome);
+      border: 1px solid transparent;
+      white-space: nowrap;
+      transition: background-color var(--dur-fast) var(--ease-expo), color var(--dur-fast) var(--ease-expo), border-color var(--dur-fast) var(--ease-expo);
+    }
+
+    .chrome-btn:hover {
+      background: var(--hover-wash);
+      color: var(--ink);
+    }
+
+    .chrome-btn.bordered {
+      background: var(--control-bg);
+      border-color: var(--border-strong);
+      color: var(--ink);
+    }
+
+    .chrome-btn.bordered:hover {
+      background: var(--control-hover);
+    }
+
+    .chrome-btn[aria-pressed="true"],
+    .chrome-btn[aria-expanded="true"] {
+      background: var(--selection);
+      color: var(--accent);
+      border-color: transparent;
+      font-weight: 600;
+    }
+
+    .chrome-btn svg {
+      width: 14px;
+      height: 14px;
+      flex-shrink: 0;
+    }
+
+    /* Editorial Filter Strip (Embedded Utility Band) */
+    .filter-strip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      min-height: 40px;
+      padding: 6px 14px;
+      background: var(--band-bg);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+      user-select: none;
+      overflow-x: auto;
+    }
+
+    .filter-group {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: nowrap;
+    }
+
+    .filter-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 9px;
+      border-radius: 5px;
+      font-size: 12px;
+      line-height: 1.25;
+      font-weight: 500;
+      color: var(--muted-ink-chrome);
+      white-space: nowrap;
+      transition: background-color var(--dur-fast) var(--ease-expo), color var(--dur-fast) var(--ease-expo);
+    }
+
+    .filter-btn:hover {
+      background: var(--hover-wash);
+      color: var(--ink);
+    }
+
+    .filter-btn[aria-pressed="true"] {
+      background: var(--control-bg);
+      color: var(--ink);
+      font-weight: 600;
+      box-shadow: inset 0 0 0 1px var(--border-strong);
+    }
+
+    .filter-btn[data-filter="citation"][aria-pressed="true"] { color: var(--flag-citation); background: var(--flag-citation-soft); box-shadow: none; }
+    .filter-btn[data-filter="rewrite"][aria-pressed="true"] { color: var(--flag-rewrite); background: var(--flag-rewrite-soft); box-shadow: none; }
+    .filter-btn[data-filter="factcheck"][aria-pressed="true"] { color: var(--flag-factcheck); background: var(--flag-factcheck-soft); box-shadow: none; }
+    .filter-btn[data-filter="cut"][aria-pressed="true"] { color: var(--flag-cut); background: var(--flag-cut-soft); box-shadow: none; }
+    .filter-btn[data-filter="footnote"][aria-pressed="true"] { color: var(--flag-footnote); background: var(--flag-footnote-soft); box-shadow: none; }
+
+    .filter-btn .mark-icon {
+      width: 13px;
+      height: 13px;
+      flex-shrink: 0;
+    }
+    .filter-btn[data-filter="citation"] .mark-icon { color: var(--flag-citation); }
+    .filter-btn[data-filter="rewrite"] .mark-icon { color: var(--flag-rewrite); }
+    .filter-btn[data-filter="factcheck"] .mark-icon { color: var(--flag-factcheck); }
+    .filter-btn[data-filter="cut"] .mark-icon { color: var(--flag-cut); }
+    .filter-btn[data-filter="footnote"] .mark-icon { color: var(--flag-footnote); }
+
+    .filter-count {
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+      color: inherit;
+    }
+
+    .filter-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    /* Focus Filter Match Stepper (mirrors focus_filter.rs & kit::icon_step_button) */
+    .filter-stepper {
+      display: none;
+      align-items: center;
+      gap: 6px;
+      padding-right: 8px;
+      border-right: 1px solid var(--border);
+    }
+    .filter-stepper.visible {
+      display: inline-flex;
+    }
+
+    .stepper-readout {
+      font-size: 12px;
+      color: var(--muted-ink-chrome);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .step-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 24px;
+      height: 24px;
+      border-radius: 5px;
+      background: var(--control-bg);
+      border: 1px solid var(--border-strong);
+      color: var(--ink);
+      transition: background-color var(--dur-fast) var(--ease-expo);
+    }
+    .step-btn:hover:not(:disabled) {
+      background: var(--control-hover);
+    }
+    .step-btn:disabled {
+      opacity: 0.4;
+      cursor: default;
+    }
+    .step-btn svg {
+      width: 12px;
+      height: 12px;
+    }
+
+    .subtle-action {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--muted-ink-chrome);
+      padding: 4px 8px;
+      border-radius: 4px;
+      transition: background-color var(--dur-fast) var(--ease-expo), color var(--dur-fast) var(--ease-expo);
+    }
+    .subtle-action:hover {
+      background: var(--hover-wash);
+      color: var(--ink);
+    }
+
+    /* =========================================================================
+       4. WORKSPACE DESK & SPLIT-PANE ARCHITECTURE
+       ========================================================================= */
+    .workspace-desk {
+      flex: 1;
+      display: flex;
+      align-items: stretch;
+      gap: 8px;
+      padding: 8px 10px 16px;
+      min-height: 0;
+      position: relative;
+    }
+
+    .pane {
+      display: flex;
+      flex-direction: column;
+      border-radius: 12px;
+      min-width: 0;
+      position: relative;
+      transition: flex-basis var(--dur-mid) var(--ease-expo), background-color var(--dur-mid) var(--ease-expo), border-color var(--dur-mid) var(--ease-expo);
+    }
+
+    .pane-primary {
+      flex: 1 1 100%;
+      background: var(--paper);
+      box-shadow: var(--sheet-shadow);
+      border: 1px solid var(--sheet-border);
+    }
+
+    .pane-companion {
+      display: none;
+      flex: 0 0 43%;
+      background: var(--paper-recessed);
+      border: 1px solid var(--sheet-border);
+    }
+
+    /* Narrow Split Pane Mode: active manuscript pane narrows (<160px right gutter) */
+    html[data-viewport="narrow"] .pane-primary {
+      flex: 1 1 57%;
+      max-width: 640px;
+    }
+    html[data-viewport="narrow"] .pane-companion {
+      display: flex;
+      flex: 1 1 43%;
+    }
+    html[data-viewport="narrow"] .workspace-desk {
+      justify-content: center;
+    }
+
+    /* Pre-allocated pane header slot (mirrors workspace_view.rs:107) */
+    .pane-header-slot {
+      min-height: 36px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      padding: 8px 16px;
+      font-size: 12px;
+      color: var(--muted-ink);
+    }
+
+    .pane-companion .pane-header-slot {
+      border-bottom: 1px solid var(--border);
+      gap: 6px;
+      padding: 7px 12px;
+    }
+
+    .pane-tab {
+      display: inline-flex;
+      align-items: center;
+      padding: 4px 9px;
+      border-radius: 5px;
+      font-size: 12px;
+      line-height: 1.25;
+      font-weight: 500;
+      color: var(--muted-ink);
+      transition: background-color var(--dur-fast) var(--ease-expo), color var(--dur-fast) var(--ease-expo);
+    }
+    .pane-tab:hover {
+      color: var(--ink);
+      background: var(--hover-wash);
+    }
+    .pane-tab[aria-selected="true"] {
+      color: var(--ink);
+      font-weight: 600;
+      background: var(--hover-wash);
+    }
+
+    .pane-mode-hint {
+      margin-left: auto;
+      font-size: 12px;
+      color: var(--muted-ink);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    /* Scrollable Manuscript Surface */
+    .manuscript-scroll {
+      flex: 1;
+      position: relative;
+      padding: 20px 28px 64px;
+    }
+
+    html[data-viewport="narrow"] .manuscript-scroll {
+      padding: 16px 14px 64px;
+    }
+
+    /* Centered Editorial Galley Spread */
+    .galley-spread {
+      position: relative;
+      width: 100%;
+      max-width: 976px;
+      margin: 0 auto;
+      display: flex;
+      align-items: flex-start;
+    }
+
+    /* Wide Desk geometry: Left 48px track | 620px prose (~66ch) | 28px connector gap | 272px Tufte margin */
+    .manuscript-column {
+      position: relative;
+      width: 620px;
+      margin-left: 48px;
+      flex-shrink: 0;
+    }
+
+    html[data-viewport="narrow"] .galley-spread {
+      max-width: 540px;
+    }
+
+    html[data-viewport="narrow"] .manuscript-column {
+      width: calc(100% - 68px);
+      margin-left: 34px;
+      margin-right: 34px;
+    }
+
+    /* Right Tufte Sidenote Layer (absolute overlay synced to exact paragraph Y via JS) */
+    .tufte-margin-layer {
+      position: absolute;
+      top: 0;
+      left: calc(48px + 620px + 28px);
+      width: 272px;
+      min-height: 100%;
+      pointer-events: none;
+    }
+
+    /* SVG Layer for delicate 1px anchor leader connectors */
+    .leader-svg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      overflow: visible;
+    }
+
+    .leader-path {
+      fill: none;
+      stroke: var(--border-strong);
+      stroke-width: 1;
+      opacity: 0.55;
+      transition: stroke var(--dur-fast) var(--ease-expo), opacity var(--dur-fast) var(--ease-expo);
+    }
+
+    .leader-path.active {
+      opacity: 0.92;
+    }
+
+    .leader-path.kind-citation.active { stroke: var(--flag-citation); }
+    .leader-path.kind-rewrite.active { stroke: var(--flag-rewrite); }
+    .leader-path.kind-factcheck.active { stroke: var(--flag-factcheck); }
+    .leader-path.kind-cut.active { stroke: var(--flag-cut); }
+    .leader-path.kind-footnote.active { stroke: var(--flag-footnote); }
+
+    /* In Narrow Split Pane, collapse the wide Tufte lane */
+    html[data-viewport="narrow"] .tufte-margin-layer,
+    html[data-viewport="narrow"] .leader-svg {
+      display: none;
+    }
+
+    /* Responsive fallback when browser viewport itself is narrow in Wide mode */
+    @media (max-width: 1040px) {
+      .manuscript-column {
+        width: calc(100% - 280px);
+        margin-left: 40px;
+      }
+      .tufte-margin-layer {
+        left: calc(40px + (100% - 280px) + 20px);
+        width: 216px;
+      }
+    }
+
+    /* =========================================================================
+       5. MANUSCRIPT TYPOGRAPHY & BLOCK INTERACTION
+       ========================================================================= */
+    .doc-title {
+      font-family: var(--font-serif);
+      font-size: 30px;
+      font-weight: 600;
+      line-height: 1.2;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+      margin: 8px 0 6px;
+      text-wrap: balance;
+    }
+
+    .doc-byline {
+      font-family: var(--font-serif);
+      font-style: italic;
+      font-size: 14.5px;
+      color: var(--muted-ink);
+      margin: 0 0 30px;
+    }
+
+    .block-row {
+      position: relative;
+      margin: 0 0 18px;
+      transition: opacity var(--dur-mid) var(--ease-expo);
+    }
+
+    .block-prose {
+      font-family: var(--font-serif);
+      font-size: 16.5px;
+      line-height: 1.72;
+      color: var(--ink);
+      margin: 0;
+      font-variant-numeric: oldstyle-nums;
+      text-rendering: optimizeLegibility;
+      transition: color var(--dur-mid) var(--ease-expo);
+    }
+
+    .block-row.is-cut .block-prose {
+      color: var(--muted-ink);
+    }
+    html[data-density="review"] .block-row.is-cut .block-prose {
+      text-decoration: line-through;
+      text-decoration-color: color-mix(in srgb, var(--flag-cut) 46%, transparent);
+      text-decoration-thickness: 1px;
+    }
+
+    /* Focus-Filter Dimming (matches crates/folio-ui/src/app/focus_filter.rs) */
+    .block-row.is-dimmed .block-prose,
+    .block-row.is-dimmed .cite-token,
+    .block-row.is-dimmed .entity-tag,
+    .block-row.is-dimmed .fn-marker {
+      color: var(--dimmed-ink);
+      border-bottom-color: transparent;
+    }
+    .block-row.is-dimmed .left-gutter-trigger {
+      opacity: 0.25;
+    }
+
+    /* Subtle marginal landing ink-tick when stepping to a filtered block */
+    .block-row::after {
+      content: "";
+      position: absolute;
+      left: -10px;
+      top: 5px;
+      bottom: 5px;
+      width: 1px;
+      background: var(--accent);
+      opacity: 0;
+      transition: opacity 420ms var(--ease-expo);
+      pointer-events: none;
+    }
+    .block-row.landing-pulse::after {
+      opacity: 1;
+    }
+
+    /* Inline Folio typography tokens: Pandoc citations, [[Entities]], Footnote refs */
+    .cite-token {
+      color: var(--accent);
+      font-variant-numeric: lining-nums;
+      transition: color var(--dur-fast) var(--ease-expo);
+    }
+
+    .entity-tag {
+      color: var(--entity-ink);
+      border-bottom: 1px dotted var(--entity-dot);
+      padding-bottom: 1px;
+    }
+
+    .fn-marker {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-family: var(--font-ui);
+      font-size: 10.5px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      line-height: 1;
+      color: var(--flag-footnote);
+      vertical-align: super;
+      padding: 1px 2.5px;
+      margin: 0 0 0 1px;
+      border-radius: 3px;
+      cursor: pointer;
+      transition: background-color var(--dur-fast) var(--ease-expo), color var(--dur-fast) var(--ease-expo);
+    }
+
+    .fn-marker:hover,
+    .fn-marker[aria-expanded="true"] {
+      background: var(--flag-footnote-soft);
+      text-decoration: underline;
+      text-underline-offset: 2px;
+    }
+
+    /* =========================================================================
+       6. LEFT PROOFREADER'S GUTTER (Whisper marks -> tactile cycle/pick)
+       ========================================================================= */
+    .left-gutter {
+      position: absolute;
+      right: calc(100% + 12px);
+      top: 4px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+      width: 28px;
+    }
+
+    html[data-viewport="narrow"] .left-gutter {
+      right: calc(100% + 10px);
+      width: 22px;
+    }
+
+    html[data-viewport="narrow"] .block-register-rule {
+      left: -7px;
+    }
+
+    .left-gutter-trigger {
+      display: inline-flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 3px;
+      min-width: 24px;
+      min-height: 24px;
+      padding: 3px;
+      border-radius: 5px;
+      color: var(--muted-ink);
+      opacity: 0;
+      transition: opacity var(--dur-fast) var(--ease-expo), background-color var(--dur-fast) var(--ease-expo), color var(--dur-fast) var(--ease-expo), transform var(--dur-fast) var(--ease-expo);
+    }
+
+    /* Flagged paragraphs show quiet muted mark at rest in Drafting */
+    .block-row.has-flag .left-gutter-trigger {
+      opacity: 0.56;
+    }
+
+    /* Review mode brings proof marks into crisp full ink */
+    html[data-density="review"] .block-row.has-flag .left-gutter-trigger {
+      opacity: 1;
+    }
+
+    /* Hovering the paragraph or gutter wakes any gutter slot cleanly */
+    .block-row:hover .left-gutter-trigger,
+    .block-row.is-hovered .left-gutter-trigger,
+    .block-row.is-active .left-gutter-trigger,
+    .left-gutter-trigger:focus-visible {
+      opacity: 1;
+    }
+
+    .left-gutter-trigger:hover {
+      background: var(--hover-wash);
+    }
+
+    .left-gutter-trigger svg {
+      width: 14px;
+      height: 14px;
+      display: block;
+    }
+
+    /* Resting proof marks stay quiet monochrome in Drafting, bloom to ink on hover/review */
+    html[data-density="drafting"] .block-row.has-flag:not(:hover):not(.is-hovered):not(.is-active) .proof-glyph {
+      color: var(--muted-ink);
+    }
+
+    .proof-glyph.kind-citation { color: var(--flag-citation); }
+    .proof-glyph.kind-rewrite { color: var(--flag-rewrite); }
+    .proof-glyph.kind-factcheck { color: var(--flag-factcheck); }
+    .proof-glyph.kind-cut { color: var(--flag-cut); }
+    .proof-glyph.kind-footnote { color: var(--flag-footnote); }
+
+    /* Subtle hairline register rule beside flagged blocks in Review or Hover */
+    .block-register-rule {
+      position: absolute;
+      left: -10px;
+      top: 6px;
+      bottom: 6px;
+      width: 1px;
+      background: var(--border);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity var(--dur-fast) var(--ease-expo), background-color var(--dur-fast) var(--ease-expo);
+    }
+    .block-row.has-flag .block-register-rule {
+      opacity: 0.35;
+    }
+    .block-row.has-flag:hover .block-register-rule,
+    .block-row.has-flag.is-hovered .block-register-rule,
+    .block-row.has-flag.is-active .block-register-rule,
+    html[data-density="review"] .block-row.has-flag .block-register-rule {
+      opacity: 0.85;
+    }
+    .block-row[data-primary-flag="citation"] .block-register-rule { background: var(--flag-citation); }
+    .block-row[data-primary-flag="rewrite"] .block-register-rule { background: var(--flag-rewrite); }
+    .block-row[data-primary-flag="factcheck"] .block-register-rule { background: var(--flag-factcheck); }
+    .block-row[data-primary-flag="cut"] .block-register-rule { background: var(--flag-cut); }
+
+    /* Quiet right-gutter "+ Note" ghost trigger on paragraph hover (Wide Desk) */
+    .right-add-trigger {
+      position: absolute;
+      left: calc(100% + 26px);
+      top: 4px;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 22px;
+      padding: 0 7px;
+      border-radius: 4px;
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--muted-ink);
+      white-space: nowrap;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity var(--dur-fast) var(--ease-expo), background-color var(--dur-fast) var(--ease-expo), color var(--dur-fast) var(--ease-expo);
+    }
+    .block-row:not(.has-margin-item):hover .right-add-trigger,
+    .block-row:not(.has-margin-item).is-hovered .right-add-trigger,
+    .right-add-trigger:focus-visible {
+      opacity: 0.85;
+      pointer-events: auto;
+    }
+    .right-add-trigger:hover {
+      opacity: 1;
+      background: var(--hover-wash);
+      color: var(--ink);
+    }
+    .right-add-trigger svg {
+      width: 12px;
+      height: 12px;
+    }
+
+    html[data-viewport="narrow"] .right-add-trigger {
+      display: none;
+    }
+
+    /* =========================================================================
+       7. RIGHT TUFTE SIDENOTES (Zero chat bubbles, book-margin craft)
+       ========================================================================= */
+    .sidenote-item {
+      position: absolute;
+      left: 0;
+      right: 0;
+      pointer-events: auto;
+      transition: top var(--dur-mid) var(--ease-expo), opacity var(--dur-fast) var(--ease-expo), transform var(--dur-fast) var(--ease-expo);
+    }
+
+    .sidenote-item.is-dimmed {
+      opacity: 0.22;
+      pointer-events: none;
+    }
+
+    /* Resting Tufte Sidenote: set directly onto paper, razor-straight 1px rule, NO box, NO shadow */
+    .sidenote-surface {
+      padding: 3px 8px 5px 11px;
+      border-radius: 0;
+      border-left: 1px solid var(--border);
+      transition: background-color var(--dur-fast) var(--ease-expo), border-color var(--dur-fast) var(--ease-expo), box-shadow var(--dur-fast) var(--ease-expo), border-radius var(--dur-fast) var(--ease-expo);
+    }
+
+    /* Drafting mode: quiet folded marginal stub (full >=4.5:1 contrast via --muted-ink, zero opacity washout) */
+    html[data-density="drafting"] .sidenote-item:not(.is-bloomed):not(.is-expanded) .sidenote-surface {
+      border-left-color: var(--border);
+    }
+
+    html[data-density="drafting"] .sidenote-item:not(.is-bloomed):not(.is-expanded) .sidenote-body {
+      display: -webkit-box;
+      -webkit-line-clamp: 1;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      color: var(--muted-ink);
+    }
+
+    html[data-density="drafting"] .sidenote-item:not(.is-bloomed):not(.is-expanded) .sidenote-replies,
+    html[data-density="drafting"] .sidenote-item:not(.is-bloomed):not(.is-expanded) .sidenote-actions {
+      display: none;
+    }
+
+    /* Drafting mode hides un-peeked footnotes from the margin until clicked */
+    html[data-density="drafting"] .sidenote-item.is-footnote:not(.is-expanded) {
+      display: none;
+    }
+
+    /* Hover / Focus Bloom in Drafting mode OR resting in Editorial Review */
+    .sidenote-item.is-bloomed .sidenote-surface,
+    html[data-density="review"] .sidenote-item .sidenote-surface {
+      opacity: 1;
+    }
+
+    .sidenote-item.is-bloomed .sidenote-surface {
+      background: var(--paper);
+      border-left-color: transparent;
+      border-radius: 8px;
+      box-shadow: var(--popover-shadow);
+      padding: 8px 10px 9px 11px;
+      z-index: 15;
+    }
+
+    html[data-theme="dark-ink"] .sidenote-item.is-bloomed .sidenote-surface,
+    html[data-theme="oled-black"] .sidenote-item.is-bloomed .sidenote-surface {
+      box-shadow: var(--popover-shadow), inset 0 0 0 1px var(--popover-border);
+    }
+
+    /* Expanded Editor / Open Thread / Inline Footnote Editor */
+    .sidenote-item.is-expanded {
+      z-index: 25;
+    }
+
+    .sidenote-item.is-expanded .sidenote-surface {
+      background: var(--paper);
+      border-left-color: transparent;
+      box-shadow: var(--popover-shadow);
+      padding: 10px 11px 10px;
+      border-radius: 8px;
+      opacity: 1;
+    }
+
+    html[data-theme="dark-ink"] .sidenote-item.is-expanded .sidenote-surface,
+    html[data-theme="oled-black"] .sidenote-item.is-expanded .sidenote-surface {
+      box-shadow: var(--popover-shadow), inset 0 0 0 1px var(--popover-border);
+    }
+
+    /* Editorial Review: resting accent hairline on the left (1px only!) */
+    html[data-density="review"] .sidenote-item.kind-citation:not(.is-expanded):not(.is-bloomed) .sidenote-surface { border-left-color: var(--flag-citation); }
+    html[data-density="review"] .sidenote-item.kind-rewrite:not(.is-expanded):not(.is-bloomed) .sidenote-surface { border-left-color: var(--flag-rewrite); }
+    html[data-density="review"] .sidenote-item.kind-factcheck:not(.is-expanded):not(.is-bloomed) .sidenote-surface { border-left-color: var(--flag-factcheck); }
+    html[data-density="review"] .sidenote-item.kind-cut:not(.is-expanded):not(.is-bloomed) .sidenote-surface { border-left-color: var(--flag-cut); }
+    html[data-density="review"] .sidenote-item.kind-footnote:not(.is-expanded):not(.is-bloomed) .sidenote-surface { border-left-color: var(--border-strong); }
+
+    /* Sidenote Header (proof glyph + inline semantic label + author + quiet count) */
+    .sidenote-meta {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      margin-bottom: 3px;
+      font-size: 12px;
+      line-height: 1.3;
+      color: var(--muted-ink);
+    }
+
+    .sidenote-glyph {
+      width: 12px;
+      height: 12px;
+      flex-shrink: 0;
+    }
+
+    .sidenote-kind-label {
+      font-weight: 600;
+      letter-spacing: -0.005em;
+    }
+
+    .sidenote-item.is-bloomed .sidenote-kind-label,
+    .sidenote-item.is-expanded .sidenote-kind-label,
+    html[data-density="review"] .sidenote-kind-label {
+      color: var(--ink);
+    }
+    .sidenote-item.is-bloomed.kind-citation .sidenote-kind-label,
+    .sidenote-item.is-expanded.kind-citation .sidenote-kind-label,
+    html[data-density="review"] .sidenote-item.kind-citation .sidenote-kind-label,
+    .sidenote-item.is-bloomed.kind-citation .sidenote-glyph,
+    .sidenote-item.is-expanded.kind-citation .sidenote-glyph,
+    html[data-density="review"] .sidenote-item.kind-citation .sidenote-glyph {
+      color: var(--flag-citation);
+    }
+
+    .sidenote-item.is-bloomed.kind-rewrite .sidenote-kind-label,
+    .sidenote-item.is-expanded.kind-rewrite .sidenote-kind-label,
+    html[data-density="review"] .sidenote-item.kind-rewrite .sidenote-kind-label,
+    .sidenote-item.is-bloomed.kind-rewrite .sidenote-glyph,
+    .sidenote-item.is-expanded.kind-rewrite .sidenote-glyph,
+    html[data-density="review"] .sidenote-item.kind-rewrite .sidenote-glyph {
+      color: var(--flag-rewrite);
+    }
+
+    .sidenote-item.is-bloomed.kind-factcheck .sidenote-kind-label,
+    .sidenote-item.is-expanded.kind-factcheck .sidenote-kind-label,
+    html[data-density="review"] .sidenote-item.kind-factcheck .sidenote-kind-label,
+    .sidenote-item.is-bloomed.kind-factcheck .sidenote-glyph,
+    .sidenote-item.is-expanded.kind-factcheck .sidenote-glyph,
+    html[data-density="review"] .sidenote-item.kind-factcheck .sidenote-glyph {
+      color: var(--flag-factcheck);
+    }
+
+    .sidenote-item.is-bloomed.kind-cut .sidenote-kind-label,
+    .sidenote-item.is-expanded.kind-cut .sidenote-kind-label,
+    html[data-density="review"] .sidenote-item.kind-cut .sidenote-kind-label,
+    .sidenote-item.is-bloomed.kind-cut .sidenote-glyph,
+    .sidenote-item.is-expanded.kind-cut .sidenote-glyph,
+    html[data-density="review"] .sidenote-item.kind-cut .sidenote-glyph {
+      color: var(--flag-cut);
+    }
+
+    .sidenote-item.kind-footnote .sidenote-fn-num {
+      font-family: var(--font-ui);
+      font-size: 12px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      color: var(--flag-footnote);
+    }
+
+    .sidenote-author {
+      color: var(--muted-ink);
+      font-weight: 400;
+    }
+
+    .sidenote-thread-tally {
+      margin-left: auto;
+      font-size: 11.5px;
+      color: var(--muted-ink);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .sidenote-body {
+      font-family: var(--font-serif);
+      font-size: 13.5px;
+      line-height: 1.5;
+      color: var(--ink);
+      margin: 0;
+      cursor: pointer;
+    }
+
+    .sidenote-item.is-footnote .sidenote-body {
+      font-size: 13px;
+      color: var(--muted-ink);
+    }
+    .sidenote-item.is-footnote.is-bloomed .sidenote-body,
+    .sidenote-item.is-footnote.is-expanded .sidenote-body {
+      color: var(--ink);
+    }
+
+    /* Replies inside a Tufte thread */
+    .sidenote-replies {
+      margin-top: 7px;
+      padding-top: 7px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .sidenote-turn-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--muted-ink);
+      margin-bottom: 2px;
+    }
+
+    .sidenote-turn-author {
+      font-weight: 600;
+      color: var(--muted-ink);
+    }
+
+    .sidenote-turn-text {
+      font-family: var(--font-serif);
+      font-size: 13px;
+      line-height: 1.48;
+      color: var(--ink);
+      margin: 0;
+    }
+
+    /* Quiet inline actions row */
+    .sidenote-actions {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      margin-top: 6px;
+      opacity: 0;
+      transition: opacity var(--dur-fast) var(--ease-expo);
+    }
+    .sidenote-item.is-bloomed .sidenote-actions,
+    .sidenote-item.is-expanded .sidenote-actions,
+    .sidenote-surface:hover .sidenote-actions,
+    .sidenote-surface:focus-within .sidenote-actions {
+      opacity: 1;
+    }
+    html[data-density="review"] .sidenote-actions {
+      opacity: 0.72;
+    }
+    html[data-density="review"] .sidenote-surface:hover .sidenote-actions {
+      opacity: 1;
+    }
+
+    .mini-link-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--muted-ink);
+      transition: background-color var(--dur-fast) var(--ease-expo), color var(--dur-fast) var(--ease-expo);
+    }
+    .mini-link-btn:hover {
+      background: var(--hover-wash);
+      color: var(--ink);
+    }
+    .mini-link-btn.resolve:hover {
+      color: var(--flag-factcheck);
+    }
+    .mini-link-btn svg {
+      width: 11px;
+      height: 11px;
+    }
+
+    /* Inline Composer & Footnote Editor */
+    .inline-composer {
+      margin-top: 8px;
+      padding-top: 8px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .composer-flag-row {
+      display: flex;
+      align-items: center;
+      gap: 3px;
+      flex-wrap: wrap;
+    }
+
+    .flag-choice {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px 6px;
+      border-radius: 4px;
+      font-size: 10.5px;
+      font-weight: 500;
+      color: var(--muted-ink);
+      border: 1px solid transparent;
+      transition: background-color var(--dur-fast) var(--ease-expo), color var(--dur-fast) var(--ease-expo);
+    }
+    .flag-choice:hover {
+      background: var(--hover-wash);
+      color: var(--ink);
+    }
+    .flag-choice svg {
+      width: 11px;
+      height: 11px;
+    }
+    .flag-choice[data-flag="citation"][aria-pressed="true"] { background: var(--flag-citation-soft); color: var(--flag-citation); font-weight: 600; }
+    .flag-choice[data-flag="rewrite"][aria-pressed="true"] { background: var(--flag-rewrite-soft); color: var(--flag-rewrite); font-weight: 600; }
+    .flag-choice[data-flag="factcheck"][aria-pressed="true"] { background: var(--flag-factcheck-soft); color: var(--flag-factcheck); font-weight: 600; }
+    .flag-choice[data-flag="cut"][aria-pressed="true"] { background: var(--flag-cut-soft); color: var(--flag-cut); font-weight: 600; }
+
+    .composer-author {
+      width: 100%;
+      padding: 4px 7px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: var(--paper-recessed);
+      font-size: 11px;
+      color: var(--ink);
+    }
+    .composer-author::placeholder {
+      color: var(--muted-ink);
+    }
+
+    .composer-textarea {
+      width: 100%;
+      min-height: 62px;
+      max-height: 180px;
+      padding: 7px 8px;
+      border-radius: 5px;
+      border: 1px solid var(--border-strong);
+      background: var(--paper);
+      font-family: var(--font-serif);
+      font-size: 13px;
+      line-height: 1.48;
+      color: var(--ink);
+      resize: vertical;
+    }
+    .composer-textarea::placeholder {
+      font-family: var(--font-ui);
+      font-size: 11.5px;
+      color: var(--muted-ink);
+    }
+
+    .composer-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .shortcut-hint {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--muted-ink);
+    }
+
+    .composer-btns {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    /* Folio closed button grammar: Secondary & Primary */
+    .btn-secondary {
+      height: 24px;
+      padding: 0 8px;
+      border-radius: 5px;
+      font-size: 11px;
+      font-weight: 500;
+      background: var(--control-bg);
+      border: 1px solid var(--border-strong);
+      color: var(--ink);
+      transition: background-color var(--dur-fast) var(--ease-expo);
+    }
+    .btn-secondary:hover {
+      background: var(--control-hover);
+    }
+
+    .btn-primary {
+      height: 24px;
+      padding: 0 10px;
+      border-radius: 5px;
+      font-size: 11px;
+      font-weight: 600;
+      background: var(--accent);
+      color: var(--on-accent);
+      transition: background-color var(--dur-fast) var(--ease-expo);
+    }
+    .btn-primary:hover {
+      background: var(--accent-hover);
+    }
+
+    /* =========================================================================
+       8. NARROW SPLIT PANE COLLAPSE (Edge Rail Pips + Inline Apparatus Slips)
+       ========================================================================= */
+    .narrow-rail-pip {
+      display: none;
+      position: absolute;
+      left: calc(100% + 6px);
+      top: 4px;
+      align-items: center;
+      justify-content: center;
+      gap: 2px;
+      min-width: 24px;
+      height: 22px;
+      padding: 0 4px;
+      border-radius: 5px;
+      color: var(--muted-ink);
+      font-size: 10.5px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      transition: background-color var(--dur-fast) var(--ease-expo), color var(--dur-fast) var(--ease-expo), opacity var(--dur-fast) var(--ease-expo);
+    }
+
+    html[data-viewport="narrow"] .narrow-rail-pip.has-items {
+      display: inline-flex;
+      opacity: 0.78;
+    }
+
+    html[data-viewport="narrow"] .block-row:hover .narrow-rail-pip.is-empty-add {
+      display: inline-flex;
+      opacity: 0.65;
+    }
+
+    html[data-viewport="narrow"] .narrow-rail-pip:hover,
+    html[data-viewport="narrow"] .narrow-rail-pip[aria-expanded="true"] {
+      opacity: 1;
+      background: var(--hover-wash);
+      color: var(--ink);
+    }
+
+    .narrow-rail-pip svg {
+      width: 12px;
+      height: 12px;
+    }
+
+    .narrow-rail-pip.kind-citation { color: var(--flag-citation); }
+    .narrow-rail-pip.kind-rewrite { color: var(--flag-rewrite); }
+    .narrow-rail-pip.kind-factcheck { color: var(--flag-factcheck); }
+    .narrow-rail-pip.kind-cut { color: var(--flag-cut); }
+    .narrow-rail-pip.kind-footnote { color: var(--flag-footnote); }
+
+    /* Narrow Split Pane Inline Apparatus Slip (visible in Review or when clicked/editing) */
+    .narrow-inline-slip {
+      display: none;
+      margin: 8px 0 4px;
+      padding: 8px 10px 9px 11px;
+      border-radius: 6px;
+      border-left: 1px solid var(--border-strong);
+      background: var(--paper-recessed);
+    }
+
+    html[data-viewport="narrow"][data-density="review"] .narrow-inline-slip.has-content {
+      display: block;
+    }
+
+    html[data-viewport="narrow"] .narrow-inline-slip.is-open {
+      display: block;
+      background: var(--paper);
+      border-left-color: transparent;
+      box-shadow: var(--popover-shadow);
+    }
+
+    html[data-theme="dark-ink"][data-viewport="narrow"] .narrow-inline-slip.is-open,
+    html[data-theme="oled-black"][data-viewport="narrow"] .narrow-inline-slip.is-open {
+      box-shadow: var(--popover-shadow), inset 0 0 0 1px var(--popover-border);
+    }
+
+    .narrow-slip-item + .narrow-slip-item {
+      margin-top: 9px;
+      padding-top: 9px;
+      border-top: 1px solid var(--border);
+    }
+
+    /* =========================================================================
+       9. FOOTNOTES REGISTER AT END OF MANUSCRIPT (Live-Synced)
+       ========================================================================= */
+    .footnotes-register {
+      margin-top: 44px;
+      padding-top: 18px;
+      position: relative;
+    }
+
+    .footnotes-register::before {
+      content: "";
+      display: block;
+      width: 72px;
+      height: 1px;
+      background: var(--border-strong);
+      margin-bottom: 16px;
+    }
+
+    .footnotes-heading {
+      font-family: var(--font-ui);
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--muted-ink);
+      margin: 0 0 12px;
+      letter-spacing: 0.01em;
+    }
+
+    .footnote-def-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .footnote-def-row {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      font-family: var(--font-serif);
+      font-size: 14px;
+      line-height: 1.56;
+      color: var(--muted-ink);
+      padding: 5px 8px;
+      margin: 0 -8px;
+      border-radius: 5px;
+      transition: background-color var(--dur-fast) var(--ease-expo), color var(--dur-fast) var(--ease-expo);
+    }
+
+    .footnote-def-row.is-highlighted {
+      background: var(--flag-footnote-soft);
+      color: var(--ink);
+    }
+
+    .footnote-def-num {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+      color: var(--flag-footnote);
+      flex-shrink: 0;
+    }
+
+    .footnote-backref {
+      margin-left: auto;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-family: var(--font-ui);
+      font-size: 12px;
+      color: var(--muted-ink);
+      padding: 2px 6px;
+      border-radius: 4px;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .footnote-backref svg {
+      width: 11px;
+      height: 11px;
+    }
+    .footnote-backref:hover {
+      background: var(--hover-wash);
+      color: var(--ink);
+    }
+
+    /* =========================================================================
+       10. COMPANION PANE (Recessed Tonal Focus Wash for Narrow Split Mode)
+       ========================================================================= */
+    .companion-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 20px 24px 48px;
+      color: var(--muted-ink);
+    }
+
+    .companion-title {
+      font-family: var(--font-serif);
+      font-size: 18px;
+      font-weight: 600;
+      color: var(--ink);
+      opacity: 0.82;
+      margin: 0 0 12px;
+      letter-spacing: -0.015em;
+    }
+
+    .companion-note {
+      font-family: var(--font-serif);
+      font-size: 14px;
+      line-height: 1.65;
+      margin: 0 0 14px;
+    }
+
+    .companion-bib {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      line-height: 1.6;
+      white-space: pre-wrap;
+      background: var(--code-bg);
+      padding: 12px 14px;
+      border-radius: 6px;
+      color: var(--muted-ink);
+      margin: 0 0 12px;
+    }
+
+    /* =========================================================================
+       11. MICRO FLAG PICKER POPOVER (Shift+Click or Gutter Quick-Menu)
+       ========================================================================= */
+    .gutter-menu {
+      position: fixed;
+      z-index: 60;
+      min-width: 192px;
+      padding: 5px;
+      border-radius: 8px;
+      background: var(--paper);
+      box-shadow: var(--popover-shadow);
+      display: none;
+      flex-direction: column;
+      gap: 2px;
+    }
+    html[data-theme="dark-ink"] .gutter-menu,
+    html[data-theme="oled-black"] .gutter-menu {
+      box-shadow: var(--popover-shadow), inset 0 0 0 1px var(--popover-border);
+    }
+    .gutter-menu.open {
+      display: flex;
+    }
+
+    .gutter-menu-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      width: 100%;
+      padding: 6px 8px;
+      border-radius: 5px;
+      font-size: 12px;
+      color: var(--ink);
+      text-align: left;
+      transition: background-color var(--dur-fast) var(--ease-expo);
+    }
+    .gutter-menu-item:hover {
+      background: var(--hover-wash);
+    }
+    .gutter-menu-item svg {
+      width: 13px;
+      height: 13px;
+      flex-shrink: 0;
+    }
+    .gutter-menu-check {
+      margin-left: auto;
+      font-size: 11px;
+      color: var(--accent);
+    }
+    .gutter-menu-sep {
+      height: 1px;
+      background: var(--border);
+      margin: 3px 4px;
+    }
+
+    /* =========================================================================
+       12. RESOLVED ARCHIVE DRAWER & DESIGN RATIONALE SHEET
+       ========================================================================= */
+    .side-drawer {
+      position: fixed;
+      top: 81px;
+      right: 10px;
+      bottom: 10px;
+      width: 340px;
+      max-width: calc(100vw - 20px);
+      background: var(--paper);
+      border-radius: 12px;
+      box-shadow: var(--popover-shadow);
+      z-index: 50;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      transform: translateX(calc(100% + 20px));
+      opacity: 0;
+      pointer-events: none;
+      transition: transform var(--dur-mid) var(--ease-expo), opacity var(--dur-fast) var(--ease-expo);
+    }
+
+    html[data-theme="dark-ink"] .side-drawer,
+    html[data-theme="oled-black"] .side-drawer {
+      box-shadow: var(--popover-shadow), inset 0 0 0 1px var(--popover-border);
+    }
+
+    .side-drawer.open {
+      transform: translateX(0);
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    .drawer-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+
+    .drawer-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink);
+      margin: 0;
+    }
+
+    .drawer-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 12px 14px 20px;
+    }
+
+    .resolved-row {
+      padding: 10px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .resolved-row:last-child {
+      border-bottom: none;
+    }
+
+    .resolved-row-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 4px;
+      font-size: 11px;
+      color: var(--muted-ink);
+    }
+
+    .resolved-row-body {
+      font-family: var(--font-serif);
+      font-size: 13px;
+      line-height: 1.48;
+      color: var(--muted-ink);
+      margin: 0 0 5px;
+    }
+
+    .resolved-row-meta {
+      font-size: 10.5px;
+      color: var(--muted-ink);
+      opacity: 0.85;
+    }
+
+    .empty-state {
+      padding: 28px 12px;
+      text-align: center;
+      color: var(--muted-ink);
+      font-size: 12px;
+      line-height: 1.55;
+    }
+
+    /* Collapsible Design Rationale Sheet (Unfolds directly beneath the Workbench bar) */
+    .rationale-sheet {
+      flex-shrink: 0;
+      background: var(--paper);
+      border-bottom: 1px solid transparent;
+      max-height: 0;
+      overflow: hidden;
+      transition: max-height var(--dur-slow) var(--ease-expo), border-color var(--dur-fast) var(--ease-expo);
+    }
+
+    .rationale-sheet.open {
+      max-height: 460px;
+      border-bottom-color: var(--border);
+      overflow-y: auto;
+    }
+
+    .rationale-inner {
+      max-width: 1080px;
+      margin: 0 auto;
+      padding: 16px 22px 22px;
+    }
+
+    .rationale-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 14px;
+    }
+
+    .rationale-heading {
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--ink);
+      margin: 0;
+    }
+
+    .rationale-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      gap: 18px 24px;
+    }
+
+    .rationale-col h3 {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink);
+      margin: 0 0 6px;
+    }
+
+    .rationale-col p {
+      font-size: 12.5px;
+      line-height: 1.58;
+      color: var(--muted-ink);
+      margin: 0;
+    }
+
+    .rationale-col code {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      background: var(--code-bg);
+      color: var(--ink);
+      padding: 1px 4px;
+      border-radius: 3px;
+    }
+
+    /* =========================================================================
+       13. CALM UNDO TOAST (Resolve / Archive / Footnote Sync)
+       ========================================================================= */
+    .toast-bar {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      z-index: 70;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 9px 12px;
+      border-radius: 8px;
+      background: var(--paper);
+      box-shadow: var(--popover-shadow);
+      font-size: 12px;
+      color: var(--ink);
+      transform: translateY(14px);
+      opacity: 0;
+      pointer-events: none;
+      transition: transform var(--dur-mid) var(--ease-expo), opacity var(--dur-fast) var(--ease-expo);
+    }
+
+    html[data-theme="dark-ink"] .toast-bar,
+    html[data-theme="oled-black"] .toast-bar {
+      box-shadow: var(--popover-shadow), inset 0 0 0 1px var(--popover-border);
+    }
+
+    .toast-bar.visible {
+      transform: translateY(0);
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    .toast-undo-btn {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--accent);
+      padding: 2px 7px;
+      border-radius: 4px;
+      background: var(--selection);
+      transition: opacity var(--dur-fast) var(--ease-expo);
+    }
+    .toast-undo-btn:hover {
+      opacity: 0.85;
+    }
+
+    /* Quiet inline legend inside the sheet footer */
+    .galley-hint {
+      margin-top: 28px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+      font-size: 12.5px;
+      color: var(--muted-ink);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px 16px;
+    }
+    .galley-hint kbd {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      background: var(--code-bg);
+      padding: 1px 5px;
+      border-radius: 3px;
+      color: var(--ink);
+    }
+  </style>
+</head>
+<body>
+  <div class="workbench">
+    <div class="workbench-chrome-sticky">
+    <!-- ===================================================================
+         TOP WORKBENCH BAR
+         =================================================================== -->
+    <header class="titlebar" role="banner">
+      <div class="titlebar-left">
+        <div class="doc-identity">
+          <span class="folio-mark" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3.25 2.25h6.5L12.75 5.25v8.5h-9.5z"/>
+              <path d="M9.5 2.25v3.25h3.25"/>
+              <path d="M5.5 8h5M5.5 10.5h3.5"/>
+            </svg>
+          </span>
+          <span class="doc-filename">chapter-04-margins.md</span>
+          <span class="doc-meta-sep" aria-hidden="true"></span>
+          <span class="doc-status" id="docStatus">612 words · Saved</span>
+        </div>
+      </div>
+
+      <div class="titlebar-center">
+        <div class="seg-control" role="group" aria-label="Margin density mode">
+          <button type="button" class="seg-btn" id="densityDrafting" data-set-density="drafting" aria-pressed="true" title="Quiet marginal marks that bloom on hover or focus">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M2.5 4.25h7.5M2.5 8h7.5M2.5 11.75h5.5"/>
+              <circle cx="13" cy="4.25" r="1.15" fill="currentColor" stroke="none"/>
+            </svg>
+            <span>Drafting</span>
+          </button>
+          <button type="button" class="seg-btn" id="densityReview" data-set-density="review" aria-pressed="false" title="Expanded Tufte sidenotes and visible footnote apparatus">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M2 4.25h6.5M2 8h6.5M2 11.75h5"/>
+              <path d="M11 4.25h3M11 6.75h2.4M11 10.25h3"/>
+            </svg>
+            <span>Editorial Review</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="titlebar-right">
+        <div class="seg-control" role="group" aria-label="Viewport layout width">
+          <button type="button" class="seg-btn" id="vpWide" data-set-viewport="wide" aria-pressed="true" title="Wide desk with open Tufte margin">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2" y="3" width="12" height="10" rx="1.75"/>
+              <path d="M10.5 3v10"/>
+            </svg>
+            <span>Wide Desk</span>
+          </button>
+          <button type="button" class="seg-btn" id="vpNarrow" data-set-viewport="narrow" aria-pressed="false" title="Narrow split pane with collapsed margin rail">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2" y="3" width="12" height="10" rx="1.75"/>
+              <path d="M8.25 3v10"/>
+            </svg>
+            <span>Narrow Split</span>
+          </button>
+        </div>
+
+        <div class="theme-switcher" role="group" aria-label="Paper theme">
+          <button type="button" class="theme-btn" data-set-theme="paper-light" aria-pressed="true" title="Paper Light">
+            <span class="theme-swatch" data-swatch="paper-light" aria-hidden="true"></span>
+            <span class="theme-label">Paper Light</span>
+          </button>
+          <button type="button" class="theme-btn" data-set-theme="warm-sepia" aria-pressed="false" title="Warm Sepia">
+            <span class="theme-swatch" data-swatch="warm-sepia" aria-hidden="true"></span>
+            <span class="theme-label">Warm Sepia</span>
+          </button>
+          <button type="button" class="theme-btn" data-set-theme="dark-ink" aria-pressed="false" title="Dark Ink">
+            <span class="theme-swatch" data-swatch="dark-ink" aria-hidden="true"></span>
+            <span class="theme-label">Dark Ink</span>
+          </button>
+          <button type="button" class="theme-btn" data-set-theme="oled-black" aria-pressed="false" title="OLED Black">
+            <span class="theme-swatch" data-swatch="oled-black" aria-hidden="true"></span>
+            <span class="theme-label">OLED Black</span>
+          </button>
+        </div>
+
+        <button type="button" class="chrome-btn" id="motionToggle" aria-pressed="false" title="Toggle Reduce Motion">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2.5 8c1.4-2.6 2.8-2.6 4.2 0s2.8 2.6 4.2 0 1.8-1.8 2.6-1.2"/>
+          </svg>
+          <span id="motionLabel">Motion</span>
+        </button>
+
+        <button type="button" class="chrome-btn bordered" id="rationaleToggle" aria-expanded="false" aria-controls="rationaleSheet">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2.5 4h11M2.5 8h7.5M2.5 12h11"/>
+            <path d="M12 7.5l1.5 1.5-1.5 1.5"/>
+          </svg>
+          <span>Design Rationale</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- ===================================================================
+         EDITORIAL FILTER & ARCHIVE STRIP
+         =================================================================== -->
+    <nav class="filter-strip" aria-label="Filter annotations by editorial flag">
+      <div class="filter-group" id="filterGroup">
+        <!-- Populated dynamically with live counts -->
+      </div>
+
+      <div class="filter-right">
+        <div class="filter-stepper" id="filterStepper" aria-live="polite">
+          <span class="stepper-readout" id="stepperReadout">1 / 2</span>
+          <button type="button" class="step-btn" id="stepPrev" aria-label="Previous matching passage">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M10 4L6 8l4 4"/>
+            </svg>
+          </button>
+          <button type="button" class="step-btn" id="stepNext" aria-label="Next matching passage">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M6 4l4 4-4 4"/>
+            </svg>
+          </button>
+          <button type="button" class="subtle-action" id="filterClear">Clear</button>
+        </div>
+
+        <button type="button" class="chrome-btn" id="resolvedToggle" aria-expanded="false" aria-controls="resolvedDrawer">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 8.25l3.25 3.25L13 4.75"/>
+          </svg>
+          <span id="resolvedLabel">Resolved (1)</span>
+        </button>
+      </div>
+    </nav>
+    </div>
+
+    <!-- ===================================================================
+         COLLAPSIBLE DESIGN RATIONALE SHEET (Iced Implementation Fit)
+         =================================================================== -->
+    <section class="rationale-sheet" id="rationaleSheet" aria-label="Design rationale and Iced implementation fit">
+      <div class="rationale-inner">
+        <div class="rationale-top">
+          <h2 class="rationale-heading">Design Rationale &amp; Folio / Iced Implementation Fit</h2>
+          <button type="button" class="subtle-action" id="rationaleClose">Close</button>
+        </div>
+        <div class="rationale-grid">
+          <div class="rationale-col">
+            <h3>Book-Margin Craft Over Chat Bubbles</h3>
+            <p>Resting annotations drop rounded card boxes, <code>+N</code> pills, and 3 px side bars. In Drafting mode, paragraphs carry quiet 14 px proofreader marks and one-line margin stubs set directly onto <code>p.paper</code>. Hovering a passage or switching to Editorial Review blooms full baseline-aligned Tufte sidenotes linked by 1 px hairline leaders.</p>
+          </div>
+          <div class="rationale-col">
+            <h3>Lossless <code>folio-core</code> Domain Fit</h3>
+            <p>All four editorial flags extend the existing 32-bit <code>BlockFlags(u32)</code> bitset and serialize losslessly in <code>&lt;!-- folio:flags ... --&gt;</code> and <code>&lt;!-- folio:comment ... --&gt;</code> comments. Resolving archives a thread inside <code>BlockAnnotations</code> with full undo history. Inline footnote edits mutate the matching <code>BlockKind::FootnoteDef</code> block without scrolling the viewport.</p>
+          </div>
+          <div class="rationale-col">
+            <h3>Hybrid <code>wgpu</code> + Iced 0.14 Layering</h3>
+            <p>Left proofreader marks, 1 px register rules, and leader lines render inside <code>DocumentWidget</code>'s <code>QuadSink</code> pass in <code>O(viewport)</code> time with zero widget overhead on unmarked blocks. Interactive sidenotes, composers, and narrow-pane slips reuse <code>UnclampedPin</code>, <code>text_editor</code>, <code>margin_comment_key_binding</code>, and the <code>MARGIN_GUTTER_MIN_WIDE_PX = 160.0</code> breakpoint.</p>
+          </div>
+          <div class="rationale-col">
+            <h3>Zero-Idle-CPU Motion &amp; Split Collapse</h3>
+            <p>Bloom lifts, focus-filter dimming (<code>focus_filter.rs</code>), and landing pulses run through <code>MotionClock</code> using <code>ease_out_expo</code> (140–180 ms) and snap cleanly under Reduce Motion. When a split pane narrows below 160 px of right gutter, the Tufte lane collapses into edge-rail pips (Drafting) or folded apparatus slips (Editorial Review).</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================================================================
+         WORKBENCH PAPER DESK (Wide Sheet or Split Panes)
+         =================================================================== -->
+    <main class="workspace-desk" id="workspaceDesk">
+      <!-- Primary Active Manuscript Pane -->
+      <section class="pane pane-primary" aria-label="Active manuscript editor">
+        <div class="pane-header-slot">
+          <span class="pane-mode-hint" id="paneModeHint">Drafting · Quiet Marks</span>
+        </div>
+
+        <div class="manuscript-scroll" id="manuscriptScroll">
+          <div class="galley-spread" id="galleySpread">
+            <!-- Delicate 1px SVG leader connectors drawn between prose and right sidenotes -->
+            <svg class="leader-svg" id="leaderSvg" aria-hidden="true"></svg>
+
+            <!-- Manuscript Column -->
+            <article class="manuscript-column" id="manuscriptColumn">
+              <h1 class="doc-title">The Architecture of the Margin</h1>
+              <p class="doc-byline">Chapter Four · Working Draft</p>
+
+              <div id="blocksContainer"></div>
+
+              <!-- Live-synced Footnotes Register -->
+              <section class="footnotes-register" id="footnotesRegister" aria-label="Document footnotes">
+                <h2 class="footnotes-heading">Footnotes</h2>
+                <ol class="footnote-def-list" id="footnoteDefList"></ol>
+              </section>
+
+              <div class="galley-hint">
+                <span>Click a left margin mark to cycle editorial flags · <kbd>Shift</kbd>+Click to pick</span>
+                <span>Click <kbd>+ Note</kbd> in the right margin to attach a sidenote</span>
+                <span>Click any superscript numeral to peek and edit its footnote in place</span>
+              </div>
+            </article>
+
+            <!-- Right Tufte Sidenote Column (Wide Desk) -->
+            <aside class="tufte-margin-layer" id="tufteMarginLayer" aria-label="Margin annotations and sidenotes"></aside>
+          </div>
+        </div>
+      </section>
+
+      <!-- Companion Recessed Split Pane (visible in Narrow Split mode, Folio Tonal Focus Wash) -->
+      <aside class="pane pane-companion" aria-label="Secondary reference pane">
+        <div class="pane-header-slot" role="tablist" aria-label="Companion tabs">
+          <button type="button" class="pane-tab" role="tab" data-companion-tab="notes" aria-selected="true">research-notes.md</button>
+          <button type="button" class="pane-tab" role="tab" data-companion-tab="bib" aria-selected="false">bibliography.bib</button>
+        </div>
+        <div class="companion-body" id="companionBody"></div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Resolved / Archived Threads Drawer -->
+  <aside class="side-drawer" id="resolvedDrawer" aria-label="Resolved margin threads">
+    <div class="drawer-header">
+      <h2 class="drawer-title" id="resolvedDrawerTitle">Resolved Threads</h2>
+      <button type="button" class="subtle-action" id="resolvedClose">Close</button>
+    </div>
+    <div class="drawer-body" id="resolvedList"></div>
+  </aside>
+
+  <!-- Quick Flag Picker Menu (Shift+Click on Left Gutter) -->
+  <div class="gutter-menu" id="gutterMenu" role="menu" aria-label="Choose editorial flag or add note"></div>
+
+  <!-- Calm Undo Toast -->
+  <div class="toast-bar" id="toastBar" role="status" aria-live="polite">
+    <span id="toastMessage"></span>
+    <button type="button" class="toast-undo-btn" id="toastUndo" hidden>Undo</button>
+  </div>
+
+  <script>
+    (() => {
+      /* =======================================================================
+         1. PROOFREADERS' SVG ICON SYSTEM (uniform 1.45px stroke, 16x16 viewBox)
+         ======================================================================= */
+      const FLAG_ORDER = ["citation", "rewrite", "factcheck", "cut"];
+
+      const FLAG_META = {
+        citation: {
+          label: "Needs Citation",
+          shortLabel: "Citation",
+          token: "needs_citation",
+          svg: `<svg class="mark-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M5.5 3.25H3.5v9.5h2"/>
+            <path d="M10.5 3.25h2v9.5h-2"/>
+            <circle cx="8" cy="8" r="1.25" fill="currentColor" stroke="none"/>
+          </svg>`
+        },
+        rewrite: {
+          label: "Rewrite",
+          shortLabel: "Rewrite",
+          token: "rewrite",
+          svg: `<svg class="mark-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2.5 9.75c1.1-3 3.2-3.5 5.5-.5s4.4 2.5 5.5-.5"/>
+            <path d="M11.6 6.75l1.9 1.9-2.2 1.2"/>
+          </svg>`
+        },
+        factcheck: {
+          label: "Fact-Check",
+          shortLabel: "Fact-Check",
+          token: "fact_check",
+          svg: `<svg class="mark-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M5.75 5.75a2.35 2.35 0 1 1 3.7 1.92c-.85.62-1.45 1.05-1.45 2.08"/>
+            <circle cx="8" cy="12.5" r="0.95" fill="currentColor" stroke="none"/>
+          </svg>`
+        },
+        cut: {
+          label: "Cut?",
+          shortLabel: "Cut?",
+          token: "cut",
+          /* Historic letterpress deleatur (dele) loop */
+          svg: `<svg class="mark-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3.25 12.25c3.2-2.6 6.2-5.4 7.75-8.25.55-1-.35-1.75-1.1-1.15-1.45 1.15-2.6 4.75-1.2 7.45 1.1 2.1 3.45 2.15 4.3.7"/>
+            <path d="M4.25 6.5h6.5"/>
+          </svg>`
+        },
+        footnote: {
+          label: "Footnotes",
+          shortLabel: "Footnote",
+          token: "footnote",
+          /* Typographic obelisk / dagger */
+          svg: `<svg class="mark-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M8 2.5v11"/>
+            <path d="M4.5 6h7"/>
+          </svg>`
+        }
+      };
+
+      const ICONS = {
+        plus: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M8 3.5v9M3.5 8h9"/></svg>`,
+        check: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.25 8.5l3 3 6.5-6.75"/></svg>`,
+        reply: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.25 5L3 8l3.25 3"/><path d="M3.25 8h6.25a3.5 3.5 0 0 1 3.5 3.5v.5"/></svg>`,
+        edit: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.75 3.25l2 2-7.25 7.25H3.5v-2z"/></svg>`,
+        restore: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 5.5H2.75V3.75"/><path d="M3 5.5a5.25 5.25 0 1 1-.35 4.25"/></svg>`,
+        arrowUpRight: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 11L11 5M6.25 5H11v4.75"/></svg>`,
+        arrowDown: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3.5v9M4.75 9.25L8 12.5l3.25-3.25"/></svg>`
+      };
+
+      /* =======================================================================
+         2. DOMAIN STATE (Mirrors Folio BlockAnnotations, Threads & FootnoteDef)
+         ======================================================================= */
+      const state = {
+        theme: "paper-light",
+        density: "drafting",       // "drafting" | "review"
+        viewport: "wide",          // "wide" | "narrow"
+        reduceMotion: false,
+        activeFilter: "all",       // "all" | "citation" | "rewrite" | "factcheck" | "cut" | "footnote"
+        filterStepIndex: 0,
+        companionTab: "notes",     // "notes" | "bib"
+        rationaleOpen: false,
+        resolvedDrawerOpen: false,
+
+        hoveredBlockId: null,
+        hoveredNoteId: null,
+        expandedNoteId: null,      // active note thread open for reading/replying
+        editingTurn: null,         // { noteId, turnId }
+        composingForBlockId: null, // new sidenote composer anchored to a block
+        composerFlag: "rewrite",
+        peekFootnoteId: null,      // footnote id currently peeked in margin
+        editingFootnoteId: null,   // footnote id currently open in inline editor
+        narrowOpenBlockId: null,   // narrow split pane open apparatus slip
+        gutterMenuBlockId: null,
+        landingBlockId: null,
+
+        lastUndo: null,
+        toastTimer: null,
+        nextId: 100,
+
+        blocks: [
+          {
+            id: "b1",
+            indexLabel: "¶ 1",
+            flags: [],
+            segments: [
+              { type: "text", value: "Before the printed codex settled into its industrial trim sizes, the white paper surrounding a block of type carried a working responsibility. Renaissance Venetian printers proportioned the inner, head, outer, and foot margins not for ornament, but to leave room for thumbs, binding stitches, and the slow dialogue of readers who worked in ink alongside the text." },
+              { type: "footnote", id: "fn1" },
+              { type: "text", value: " A generous outer margin invited a reader to argue back without defacing the sentence itself." }
+            ]
+          },
+          {
+            id: "b2",
+            indexLabel: "¶ 2",
+            flags: ["citation"],
+            segments: [
+              { type: "text", value: "When Aldus Manutius issued his pocket octavos in 1501, the measure shrank to fit a saddlebag while the page architecture stayed remarkably calm " },
+              { type: "cite", value: "[@bringhurst2004]" },
+              { type: "text", value: ". Contemporary binders trimmed copies unevenly, yet surviving leaves in the Marciana collection still show nearly a third of the sheet reserved for marginalia, rubrics, and scholarly cross-references." }
+            ]
+          },
+          {
+            id: "b3",
+            indexLabel: "¶ 3",
+            flags: ["rewrite"],
+            segments: [
+              { type: "text", value: "Five centuries later, Edward Tufte revived that exact spatial contract by moving explanatory apparatus out of the basement of the page and back beside the clause it qualifies " },
+              { type: "cite", value: "[@tufte1990]" },
+              { type: "text", value: ". Readers no longer flip to an endnote and surrender their visual anchor;" },
+              { type: "footnote", id: "fn2" },
+              { type: "text", value: " evidence and commentary share one horizontal glance." }
+            ]
+          },
+          {
+            id: "b4",
+            indexLabel: "¶ 4",
+            flags: ["factcheck"],
+            segments: [
+              { type: "text", value: "Proofreaders working over wet galley sheets refined an even quieter dialect. Rather than prose paragraphs stuffed into boxes, " },
+              { type: "entity", value: "Joseph Moxon" },
+              { type: "text", value: " catalogued single-stroke marginal marks in 1678 so a compositor could scan a full column of lead type in seconds: a transpose loop for awkward syntax, a query mark for an unverified date, and a swift deleatur loop for any passage marked for removal." }
+            ]
+          },
+          {
+            id: "b5",
+            indexLabel: "¶ 5",
+            flags: [],
+            segments: [
+              { type: "text", value: "What endures in those galley marks is restraint. Each mark signals intent without competing with the weight of the body face. The deleatur" },
+              { type: "footnote", id: "fn3" },
+              { type: "text", value: " never shouts over the sentence it questions; it rests cleanly in the track outside the measure until the author returns for a revision pass." }
+            ]
+          },
+          {
+            id: "b6",
+            indexLabel: "¶ 6",
+            flags: ["cut"],
+            segments: [
+              { type: "text", value: "By contrast, most cloud word processors borrowed their margin grammar from group chat software. Every remark inflates into a shadowed card with avatar badges, reply buttons, and bright highlight washes that turn a quiet manuscript into an inbox." }
+            ]
+          },
+          {
+            id: "b7",
+            indexLabel: "¶ 7",
+            flags: ["citation", "rewrite"],
+            segments: [
+              { type: "text", value: "A writing desk should respect the difference between drafting and proofing. While sentences are still forming, marginalia belong at a whisper; when the writer enters editorial review, the margins should open like a broadsheet galley, aligning every open question, citation gap, and footnote directly beside its passage." }
+            ]
+          }
+        ],
+
+        footnotes: {
+          fn1: {
+            id: "fn1",
+            num: 1,
+            blockId: "b1",
+            text: "Jan Tschichold reconstructed this late-medieval page canon as a 2:3:4:6 ratio across inner, top, outer, and bottom margins, keeping the visual center of two facing pages unified."
+          },
+          fn2: {
+            id: "fn2",
+            num: 2,
+            blockId: "b3",
+            text: "Tufte, Envisioning Information (Graphics Press, 1990), pp. 46-49. Sidenotes eliminate eye travel back to the bottom of the leaf or the rear of the book."
+          },
+          fn3: {
+            id: "fn3",
+            num: 3,
+            blockId: "b5",
+            text: "From Latin deleatur, 'let it be deleted' (third-person singular present passive subjunctive of delere). Traditionally drawn as a single counter-clockwise cursive loop."
+          }
+        },
+
+        notes: [
+          {
+            id: "n1",
+            blockId: "b2",
+            flag: "citation",
+            turns: [
+              {
+                id: "t1",
+                author: "Clara",
+                time: "14m ago",
+                text: "Verify whether Manutius used the 2:3 Venetian canon on the 1501 Virgil octavo, and add the Marciana shelfmark."
+              },
+              {
+                id: "t2",
+                author: "You",
+                time: "6m ago",
+                text: "Checking Pollard's 1909 catalogue tonight. Will cite the exact Aldine leaf measurements."
+              }
+            ]
+          },
+          {
+            id: "n2",
+            blockId: "b3",
+            flag: "rewrite",
+            turns: [
+              {
+                id: "t3",
+                author: "Clara",
+                time: "22m ago",
+                text: "The leap from Aldine bindings straight to Tufte feels abrupt. Bridge with one concrete sentence on compositor galleys."
+              }
+            ]
+          },
+          {
+            id: "n3",
+            blockId: "b4",
+            flag: "factcheck",
+            turns: [
+              {
+                id: "t4",
+                author: "Clara",
+                time: "19m ago",
+                text: "Check the Moxon date: Mechanick Exercises on the Whole Art of Printing appeared in 1683, not 1678."
+              }
+            ]
+          },
+          {
+            id: "n4",
+            blockId: "b6",
+            flag: "cut",
+            turns: [
+              {
+                id: "t5",
+                author: "You",
+                time: "11m ago",
+                text: "This critique of cloud chat-bubble sidebars repeats chapter 2. Consider cutting or folding its last clause into the closing paragraph."
+              }
+            ]
+          },
+          {
+            id: "n5",
+            blockId: "b7",
+            flag: "rewrite",
+            turns: [
+              {
+                id: "t6",
+                author: "You",
+                time: "4m ago",
+                text: "Ground the closing claim in one observed editing habit rather than an abstract prescription."
+              }
+            ]
+          }
+        ],
+
+        resolvedNotes: [
+          {
+            id: "r1",
+            blockId: "b1",
+            blockLabel: "¶ 1",
+            flag: "rewrite",
+            resolvedAt: "Yesterday",
+            turns: [
+              {
+                id: "rt1",
+                author: "Clara",
+                time: "Yesterday",
+                text: "Replaced 'blank white frame' with 'working responsibility' so the opening line states the argument directly."
+              }
+            ]
+          }
+        ]
+      };
+
+      const COMPANION_CONTENT = {
+        notes: `
+          <h2 class="companion-title">Research Notes · Chapter 4</h2>
+          <p class="companion-note"><strong>Moxon (1683):</strong> Vol. II of <em>Mechanick Exercises on the Whole Art of Printing</em> codifies English corrector marks (dele, stet, transpose, space, wrong fount) printed in the margin directly horizontal to the faulty line.</p>
+          <p class="companion-note"><strong>Aldine Octavo (1501):</strong> Leaf trim ~156 × 96 mm; type area ~112 × 62 mm. Even pocket editions preserved a clear outer thumb-and-gloss margin.</p>
+          <p class="companion-note"><strong>Split-pane cue:</strong> Notice how this companion pane rests in Folio's <code>paper_recessed</code> wash while the focused manuscript on the left collapses its right Tufte lane into quiet edge-rail pips.</p>
+        `,
+        bib: `
+          <h2 class="companion-title">bibliography.bib</h2>
+          <pre class="companion-bib">@book{bringhurst2004,
+  author    = {Robert Bringhurst},
+  title     = {The Elements of Typographic Style},
+  edition   = {3rd},
+  publisher = {Hartley &amp; Marks},
+  year      = {2004}
+}</pre>
+          <pre class="companion-bib">@book{tufte1990,
+  author    = {Edward R. Tufte},
+  title     = {Envisioning Information},
+  publisher = {Graphics Press},
+  year      = {1990}
+}</pre>
+          <pre class="companion-bib">@book{moxon1683,
+  author    = {Joseph Moxon},
+  title     = {Mechanick Exercises on the Whole Art of Printing},
+  year      = {1683},
+  address   = {London}
+}</pre>
+        `
+      };
+
+      /* =======================================================================
+         3. HELPERS & SELECTORS
+         ======================================================================= */
+      const $ = (id) => document.getElementById(id);
+
+      function escapeHtml(str) {
+        return String(str)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
+      }
+
+      function getBlock(blockId) {
+        return state.blocks.find((b) => b.id === blockId);
+      }
+
+      function getNotesForBlock(blockId) {
+        return state.notes.filter((n) => n.blockId === blockId);
+      }
+
+      function getFootnotesForBlock(blockId) {
+        return Object.values(state.footnotes)
+          .filter((fn) => fn.blockId === blockId)
+          .sort((a, b) => a.num - b.num);
+      }
+
+      function primaryFlagOfBlock(block) {
+        for (const f of FLAG_ORDER) {
+          if (block.flags.includes(f)) return f;
+        }
+        const notes = getNotesForBlock(block.id);
+        if (notes.length > 0) return notes[0].flag;
+        return null;
+      }
+
+      function blockMatchesFilter(block, filter = state.activeFilter) {
+        if (filter === "all") return true;
+        if (filter === "footnote") return getFootnotesForBlock(block.id).length > 0;
+        if (block.flags.includes(filter)) return true;
+        return getNotesForBlock(block.id).some((n) => n.flag === filter);
+      }
+
+      function matchingBlocks(filter = state.activeFilter) {
+        return state.blocks.filter((b) => blockMatchesFilter(b, filter));
+      }
+
+      function countByFilter(filter) {
+        if (filter === "all") {
+          return state.notes.length + Object.keys(state.footnotes).length;
+        }
+        if (filter === "footnote") {
+          return Object.keys(state.footnotes).length;
+        }
+        const blockIds = new Set();
+        for (const b of state.blocks) {
+          if (b.flags.includes(filter)) blockIds.add(b.id);
+        }
+        for (const n of state.notes) {
+          if (n.flag === filter) blockIds.add(n.blockId);
+        }
+        return blockIds.size;
+      }
+
+      function showToast(message, undoFn = null) {
+        clearTimeout(state.toastTimer);
+        state.lastUndo = undoFn;
+        $("toastMessage").textContent = message;
+        const undoBtn = $("toastUndo");
+        if (undoFn) {
+          undoBtn.hidden = false;
+        } else {
+          undoBtn.hidden = true;
+        }
+        $("toastBar").classList.add("visible");
+        state.toastTimer = setTimeout(() => {
+          $("toastBar").classList.remove("visible");
+        }, undoFn ? 6500 : 3200);
+      }
+
+      function markSavedStatus(text) {
+        $("docStatus").textContent = `612 words · ${text}`;
+      }
+
+      /* =======================================================================
+         4. STATE MUTATIONS (Cycle Flag, Add/Edit/Reply Note, Resolve + Undo, Footnotes)
+         ======================================================================= */
+      function cycleBlockFlag(blockId) {
+        const block = getBlock(blockId);
+        if (!block) return;
+        const prevFlags = [...block.flags];
+        const current = primaryFlagOfBlock(block);
+        let next = null;
+        if (!current) {
+          next = FLAG_ORDER[0];
+        } else {
+          const idx = FLAG_ORDER.indexOf(current);
+          next = idx < FLAG_ORDER.length - 1 ? FLAG_ORDER[idx + 1] : null;
+        }
+
+        if (next) {
+          // Replace primary flag while keeping any additional secondary flags intact
+          const rest = block.flags.filter((f) => f !== current && f !== next);
+          block.flags = [next, ...rest];
+          showToast(`${block.indexLabel} flagged as ${FLAG_META[next].label}`, () => {
+            block.flags = prevFlags;
+            renderAll();
+          });
+        } else {
+          block.flags = block.flags.filter((f) => f !== current);
+          showToast(`Cleared ${FLAG_META[current].label} mark on ${block.indexLabel}`, () => {
+            block.flags = prevFlags;
+            renderAll();
+          });
+        }
+        markSavedStatus("Updated");
+        renderAll();
+      }
+
+      function toggleSpecificFlag(blockId, flag) {
+        const block = getBlock(blockId);
+        if (!block) return;
+        const prevFlags = [...block.flags];
+        if (block.flags.includes(flag)) {
+          block.flags = block.flags.filter((f) => f !== flag);
+          showToast(`Cleared ${FLAG_META[flag].label} on ${block.indexLabel}`, () => {
+            block.flags = prevFlags;
+            renderAll();
+          });
+        } else {
+          block.flags = [...block.flags, flag];
+          showToast(`Marked ${block.indexLabel} as ${FLAG_META[flag].label}`, () => {
+            block.flags = prevFlags;
+            renderAll();
+          });
+        }
+        markSavedStatus("Updated");
+        closeGutterMenu();
+        renderAll();
+      }
+
+      function openNewNoteComposer(blockId, defaultFlag = null) {
+        const block = getBlock(blockId);
+        if (!block) return;
+        closeGutterMenu();
+        state.expandedNoteId = null;
+        state.editingTurn = null;
+        state.editingFootnoteId = null;
+        state.peekFootnoteId = null;
+        state.composingForBlockId = blockId;
+        state.composerFlag = defaultFlag || primaryFlagOfBlock(block) || "rewrite";
+        if (state.viewport === "narrow") {
+          state.narrowOpenBlockId = blockId;
+        }
+        renderAll();
+        requestAnimationFrame(() => {
+          const ta = document.querySelector(".composer-textarea[data-new-note='true']");
+          if (ta) ta.focus();
+        });
+      }
+
+      function saveNewNote(blockId, flag, author, body) {
+        const trimmed = body.trim();
+        if (!trimmed) return;
+        const block = getBlock(blockId);
+        if (!block) return;
+        if (!block.flags.includes(flag)) {
+          block.flags = [...block.flags, flag];
+        }
+        const id = `n${++state.nextId}`;
+        state.notes.push({
+          id,
+          blockId,
+          flag,
+          turns: [
+            {
+              id: `t${++state.nextId}`,
+              author: author.trim() || "You",
+              time: "Just now",
+              text: trimmed
+            }
+          ]
+        });
+        state.composingForBlockId = null;
+        state.expandedNoteId = null;
+        markSavedStatus("Saved");
+        showToast(`Added ${FLAG_META[flag].label} sidenote on ${block.indexLabel}`);
+        renderAll();
+      }
+
+      function saveReplyOrTurnEdit(noteId, author, body) {
+        const trimmed = body.trim();
+        if (!trimmed) return;
+        const note = state.notes.find((n) => n.id === noteId);
+        if (!note) return;
+        if (state.editingTurn && state.editingTurn.noteId === noteId) {
+          const turn = note.turns.find((t) => t.id === state.editingTurn.turnId);
+          if (turn) {
+            turn.author = author.trim() || "You";
+            turn.text = trimmed;
+            turn.time = "Edited just now";
+          }
+          state.editingTurn = null;
+          showToast("Updated margin note");
+        } else {
+          note.turns.push({
+            id: `t${++state.nextId}`,
+            author: author.trim() || "You",
+            time: "Just now",
+            text: trimmed
+          });
+          showToast("Added reply to thread");
+        }
+        markSavedStatus("Saved");
+        renderAll();
+      }
+
+      function deleteTurn(noteId, turnId) {
+        const noteIdx = state.notes.findIndex((n) => n.id === noteId);
+        if (noteIdx === -1) return;
+        const note = state.notes[noteIdx];
+        const snapshot = JSON.parse(JSON.stringify(note));
+        const turnIdx = note.turns.findIndex((t) => t.id === turnId);
+        if (turnIdx === -1) return;
+
+        if (note.turns.length === 1) {
+          resolveNote(noteId);
+          return;
+        }
+        note.turns.splice(turnIdx, 1);
+        if (state.editingTurn && state.editingTurn.turnId === turnId) {
+          state.editingTurn = null;
+        }
+        markSavedStatus("Saved");
+        showToast("Deleted reply", () => {
+          const cur = state.notes.find((n) => n.id === noteId);
+          if (cur) cur.turns = snapshot.turns;
+          renderAll();
+        });
+        renderAll();
+      }
+
+      function resolveNote(noteId) {
+        const idx = state.notes.findIndex((n) => n.id === noteId);
+        if (idx === -1) return;
+        const note = state.notes[idx];
+        const block = getBlock(note.blockId);
+        const prevFlags = block ? [...block.flags] : [];
+
+        state.notes.splice(idx, 1);
+
+        // If no remaining notes on this block share the resolved flag, clear the flag cleanly
+        if (block) {
+          const stillHasSameFlag = state.notes.some(
+            (n) => n.blockId === block.id && n.flag === note.flag
+          );
+          if (!stillHasSameFlag) {
+            block.flags = block.flags.filter((f) => f !== note.flag);
+          }
+        }
+
+        const archived = {
+          ...note,
+          blockLabel: block ? block.indexLabel : "¶",
+          resolvedAt: "Just now"
+        };
+        state.resolvedNotes.unshift(archived);
+
+        if (state.expandedNoteId === noteId) state.expandedNoteId = null;
+        if (state.editingTurn && state.editingTurn.noteId === noteId) state.editingTurn = null;
+
+        markSavedStatus("Saved");
+        showToast(
+          `Resolved ${FLAG_META[note.flag].label} thread on ${archived.blockLabel}`,
+          () => {
+            const rIdx = state.resolvedNotes.findIndex((r) => r.id === archived.id);
+            if (rIdx !== -1) state.resolvedNotes.splice(rIdx, 1);
+            state.notes.splice(idx, 0, note);
+            if (block) block.flags = prevFlags;
+            renderAll();
+          }
+        );
+        renderAll();
+      }
+
+      function restoreResolvedNote(archivedId) {
+        const idx = state.resolvedNotes.findIndex((r) => r.id === archivedId);
+        if (idx === -1) return;
+        const item = state.resolvedNotes.splice(idx, 1)[0];
+        const restored = {
+          id: item.id,
+          blockId: item.blockId,
+          flag: item.flag,
+          turns: item.turns
+        };
+        state.notes.push(restored);
+        const block = getBlock(item.blockId);
+        if (block && !block.flags.includes(item.flag)) {
+          block.flags.push(item.flag);
+        }
+        markSavedStatus("Saved");
+        showToast(`Restored ${FLAG_META[item.flag].label} note to ${item.blockLabel}`);
+        renderAll();
+      }
+
+      function toggleFootnotePeek(fnId) {
+        const fn = state.footnotes[fnId];
+        if (!fn) return;
+        state.composingForBlockId = null;
+        state.expandedNoteId = null;
+        state.editingTurn = null;
+
+        if (state.viewport === "narrow") {
+          const same = state.peekFootnoteId === fnId && state.narrowOpenBlockId === fn.blockId;
+          if (same) {
+            state.peekFootnoteId = null;
+            state.editingFootnoteId = null;
+            state.narrowOpenBlockId = null;
+          } else {
+            state.peekFootnoteId = fnId;
+            state.narrowOpenBlockId = fn.blockId;
+            state.editingFootnoteId = null;
+          }
+        } else {
+          if (state.peekFootnoteId === fnId && !state.editingFootnoteId) {
+            state.peekFootnoteId = null;
+          } else {
+            state.peekFootnoteId = fnId;
+            state.editingFootnoteId = null;
+          }
+        }
+        renderAll();
+      }
+
+      function saveFootnoteEdit(fnId, newText) {
+        const fn = state.footnotes[fnId];
+        const trimmed = newText.trim();
+        if (!fn || !trimmed) return;
+        const prevText = fn.text;
+        fn.text = trimmed;
+        state.editingFootnoteId = null;
+        markSavedStatus("Saved");
+        showToast(`Updated [^${fn.num}] in margin · scroll preserved`, () => {
+          fn.text = prevText;
+          renderAll();
+        });
+        renderAll();
+      }
+
+      function stepFilterMatch(delta) {
+        const matches = matchingBlocks();
+        if (matches.length === 0) return;
+        state.filterStepIndex = (state.filterStepIndex + delta + matches.length) % matches.length;
+        const target = matches[state.filterStepIndex];
+        state.landingBlockId = target.id;
+        renderFilterStrip();
+        const el = document.querySelector(`.block-row[data-block-id="${target.id}"]`);
+        if (el) {
+          el.scrollIntoView({ behavior: state.reduceMotion ? "auto" : "smooth", block: "center" });
+          el.classList.remove("landing-pulse");
+          void el.offsetWidth;
+          el.classList.add("landing-pulse");
+          setTimeout(() => {
+            el.classList.remove("landing-pulse");
+          }, 520);
+        }
+      }
+
+      function openGutterMenu(blockId, anchorRect) {
+        state.gutterMenuBlockId = blockId;
+        const block = getBlock(blockId);
+        const menu = $("gutterMenu");
+        let html = FLAG_ORDER.map((flag) => {
+          const active = block.flags.includes(flag);
+          return `
+            <button type="button" class="gutter-menu-item" role="menuitemcheckbox" aria-checked="${active}" data-menu-flag="${flag}" style="color: var(--flag-${flag})">
+              ${FLAG_META[flag].svg}
+              <span style="color: var(--ink)">${FLAG_META[flag].label}</span>
+              ${active ? `<span class="gutter-menu-check" aria-hidden="true">${ICONS.check}</span>` : ""}
+            </button>
+          `;
+        }).join("");
+        html += `
+          <div class="gutter-menu-sep" role="separator"></div>
+          <button type="button" class="gutter-menu-item" role="menuitem" data-menu-add-note="true">
+            ${ICONS.plus}
+            <span>Add margin sidenote…</span>
+          </button>
+        `;
+        menu.innerHTML = html;
+        menu.classList.add("open");
+        const left = Math.min(window.innerWidth - 210, Math.max(12, anchorRect.left));
+        const top = Math.min(window.innerHeight - 230, anchorRect.bottom + 6);
+        menu.style.left = `${left}px`;
+        menu.style.top = `${top}px`;
+      }
+
+      function closeGutterMenu() {
+        state.gutterMenuBlockId = null;
+        $("gutterMenu").classList.remove("open");
+      }
+
+      /* =======================================================================
+         5. RENDERERS
+         ======================================================================= */
+      function renderFilterStrip() {
+        const filters = [
+          { key: "all", label: "All", icon: "" },
+          { key: "citation", label: FLAG_META.citation.label, icon: FLAG_META.citation.svg },
+          { key: "rewrite", label: FLAG_META.rewrite.label, icon: FLAG_META.rewrite.svg },
+          { key: "factcheck", label: FLAG_META.factcheck.label, icon: FLAG_META.factcheck.svg },
+          { key: "cut", label: FLAG_META.cut.label, icon: FLAG_META.cut.svg },
+          { key: "footnote", label: FLAG_META.footnote.label, icon: FLAG_META.footnote.svg }
+        ];
+
+        $("filterGroup").innerHTML = filters.map((f) => {
+          const count = countByFilter(f.key);
+          const pressed = state.activeFilter === f.key;
+          return `
+            <button type="button" class="filter-btn" data-filter="${f.key}" aria-pressed="${pressed}">
+              ${f.icon}
+              <span>${f.label}</span>
+              <span class="filter-count">${count}</span>
+            </button>
+          `;
+        }).join("");
+
+        const stepper = $("filterStepper");
+        if (state.activeFilter !== "all") {
+          const matches = matchingBlocks();
+          stepper.classList.add("visible");
+          if (matches.length === 0) {
+            $("stepperReadout").textContent = "0 matches";
+            $("stepPrev").disabled = true;
+            $("stepNext").disabled = true;
+          } else {
+            if (state.filterStepIndex >= matches.length) state.filterStepIndex = 0;
+            $("stepperReadout").textContent = `${state.filterStepIndex + 1} / ${matches.length}`;
+            $("stepPrev").disabled = matches.length <= 1;
+            $("stepNext").disabled = matches.length <= 1;
+          }
+        } else {
+          stepper.classList.remove("visible");
+        }
+
+        $("resolvedLabel").textContent = `Resolved (${state.resolvedNotes.length})`;
+      }
+
+      function renderInlineSegments(segments) {
+        return segments.map((seg) => {
+          if (seg.type === "text") return escapeHtml(seg.value);
+          if (seg.type === "cite") return `<span class="cite-token">${escapeHtml(seg.value)}</span>`;
+          if (seg.type === "entity") return `<span class="entity-tag" title="Tracked entity">${escapeHtml(seg.value)}</span>`;
+          if (seg.type === "footnote") {
+            const fn = state.footnotes[seg.id];
+            const isOpen = state.peekFootnoteId === fn.id || state.editingFootnoteId === fn.id;
+            return `<button type="button" class="fn-marker" data-fn-id="${fn.id}" aria-expanded="${isOpen}" aria-label="Peek and edit footnote ${fn.num}" title="Click to peek &amp; edit footnote ${fn.num} in margin">${fn.num}</button>`;
+          }
+          return "";
+        }).join("");
+      }
+
+      function renderComposerMarkup({ isNew, blockId, noteId, flag, defaultAuthor, initialText, primaryLabel, placeholder }) {
+        const flagRow = isNew ? `
+          <div class="composer-flag-row" role="group" aria-label="Choose editorial flag">
+            ${FLAG_ORDER.map((f) => `
+              <button type="button" class="flag-choice" data-flag="${f}" data-pick-composer-flag="${f}" aria-pressed="${f === flag}">
+                ${FLAG_META[f].svg}
+                <span>${FLAG_META[f].shortLabel}</span>
+              </button>
+            `).join("")}
+          </div>
+        ` : "";
+
+        return `
+          <div class="inline-composer" data-composer-scope="${isNew ? `new:${blockId}` : `note:${noteId}`}">
+            ${flagRow}
+            <input type="text" class="composer-author" value="${escapeHtml(defaultAuthor)}" placeholder="Author (optional)" aria-label="Author name" />
+            <textarea class="composer-textarea" ${isNew ? 'data-new-note="true"' : `data-reply-note="${noteId}"`} placeholder="${escapeHtml(placeholder)}" aria-label="${escapeHtml(placeholder)}">${escapeHtml(initialText)}</textarea>
+            <div class="composer-footer">
+              <span class="shortcut-hint">Ctrl/⌘+↵</span>
+              <div class="composer-btns">
+                <button type="button" class="btn-secondary" data-composer-cancel="true">Cancel</button>
+                <button type="button" class="btn-primary" data-composer-save="true">${primaryLabel}</button>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      function renderFootnoteEditorMarkup(fn) {
+        return `
+          <div class="inline-composer" data-fn-composer="${fn.id}">
+            <textarea class="composer-textarea" data-fn-edit="${fn.id}" aria-label="Edit footnote ${fn.num}">${escapeHtml(fn.text)}</textarea>
+            <div class="composer-footer">
+              <button type="button" class="mini-link-btn" data-jump-fn-def="${fn.id}" title="Scroll to bottom footnote list">List ${ICONS.arrowDown}</button>
+              <div class="composer-btns">
+                <button type="button" class="btn-secondary" data-fn-cancel="${fn.id}">Done</button>
+                <button type="button" class="btn-primary" data-fn-save="${fn.id}">Save</button>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      function renderNarrowSlip(block) {
+        const notes = getNotesForBlock(block.id);
+        const fns = getFootnotesForBlock(block.id);
+        const isComposingHere = state.composingForBlockId === block.id;
+        const isOpen = state.narrowOpenBlockId === block.id || isComposingHere;
+        const hasContent = notes.length > 0 || fns.length > 0 || isComposingHere;
+
+        if (!hasContent) return "";
+
+        const pieces = [];
+        for (const note of notes) {
+          const isEditingThisNote = state.expandedNoteId === note.id;
+          const firstTurn = note.turns[0];
+          const extraTurns = note.turns.slice(1);
+          const editTurn = state.editingTurn && state.editingTurn.noteId === note.id
+            ? note.turns.find((t) => t.id === state.editingTurn.turnId)
+            : null;
+
+          pieces.push(`
+            <div class="narrow-slip-item">
+              <div class="sidenote-meta">
+                <span class="sidenote-glyph proof-glyph kind-${note.flag}">${FLAG_META[note.flag].svg}</span>
+                <span class="sidenote-kind-label" style="color: var(--flag-${note.flag})">${FLAG_META[note.flag].label}</span>
+                <span class="sidenote-author">· ${escapeHtml(firstTurn.author)}</span>
+              </div>
+              <p class="sidenote-body" data-open-note="${note.id}">${escapeHtml(firstTurn.text)}</p>
+              ${extraTurns.length > 0 ? `
+                <div class="sidenote-replies">
+                  ${extraTurns.map((t) => `
+                    <div>
+                      <div class="sidenote-turn-head">
+                        <span class="sidenote-turn-author">${escapeHtml(t.author)} · ${escapeHtml(t.time)}</span>
+                      </div>
+                      <p class="sidenote-turn-text">${escapeHtml(t.text)}</p>
+                    </div>
+                  `).join("")}
+                </div>
+              ` : ""}
+              <div class="sidenote-actions" style="opacity: 1;">
+                <button type="button" class="mini-link-btn" data-open-note="${note.id}">${ICONS.reply} Reply</button>
+                <button type="button" class="mini-link-btn resolve" data-resolve-note="${note.id}">${ICONS.check} Resolve</button>
+              </div>
+              ${isEditingThisNote ? renderComposerMarkup({
+                isNew: false,
+                blockId: block.id,
+                noteId: note.id,
+                flag: note.flag,
+                defaultAuthor: editTurn ? editTurn.author : "You",
+                initialText: editTurn ? editTurn.text : "",
+                primaryLabel: editTurn ? "Save" : "Reply",
+                placeholder: editTurn ? "Edit margin note…" : "Write a reply…"
+              }) : ""}
+            </div>
+          `);
+        }
+
+        for (const fn of fns) {
+          const showFn = state.density === "review" || state.peekFootnoteId === fn.id || state.editingFootnoteId === fn.id;
+          if (!showFn) continue;
+          const isEditingFn = state.editingFootnoteId === fn.id;
+          pieces.push(`
+            <div class="narrow-slip-item">
+              <div class="sidenote-meta">
+                <span class="sidenote-fn-num">[^${fn.num}]</span>
+                <span class="sidenote-author">Footnote</span>
+              </div>
+              ${isEditingFn
+                ? renderFootnoteEditorMarkup(fn)
+                : `<p class="sidenote-body" data-edit-fn="${fn.id}">${escapeHtml(fn.text)}</p>
+                   <div class="sidenote-actions" style="opacity: 1;">
+                     <button type="button" class="mini-link-btn" data-edit-fn="${fn.id}">${ICONS.edit} Edit inline</button>
+                   </div>`
+              }
+            </div>
+          `);
+        }
+
+        if (isComposingHere) {
+          pieces.push(`
+            <div class="narrow-slip-item">
+              <div class="sidenote-meta">
+                <span class="sidenote-kind-label">New sidenote on ${block.indexLabel}</span>
+              </div>
+              ${renderComposerMarkup({
+                isNew: true,
+                blockId: block.id,
+                noteId: null,
+                flag: state.composerFlag,
+                defaultAuthor: "You",
+                initialText: "",
+                primaryLabel: "Save note",
+                placeholder: "Write a concise editorial note…"
+              })}
+            </div>
+          `);
+        }
+
+        if (pieces.length === 0) return "";
+        return `<div class="narrow-inline-slip ${hasContent ? "has-content" : ""} ${isOpen ? "is-open" : ""}" data-narrow-slip="${block.id}">${pieces.join("")}</div>`;
+      }
+
+      function renderBlocks() {
+        const container = $("blocksContainer");
+        container.innerHTML = state.blocks.map((block) => {
+          const primaryFlag = primaryFlagOfBlock(block);
+          const notes = getNotesForBlock(block.id);
+          const fns = getFootnotesForBlock(block.id);
+          const hasFlag = block.flags.length > 0;
+          const isCut = block.flags.includes("cut");
+          const dimmed = !blockMatchesFilter(block);
+          const hovered = state.hoveredBlockId === block.id;
+          const hasMarginItem =
+            notes.length > 0 ||
+            state.composingForBlockId === block.id ||
+            (state.density === "review" && fns.length > 0) ||
+            fns.some((f) => f.id === state.peekFootnoteId);
+
+          const active =
+            state.composingForBlockId === block.id ||
+            notes.some((n) => n.id === state.expandedNoteId) ||
+            fns.some((f) => f.id === state.peekFootnoteId || f.id === state.editingFootnoteId);
+
+          // Left proofreader's gutter: shows all assigned flag glyphs (supports multi-flag!) or quiet '+'
+          const gutterIcons = hasFlag
+            ? block.flags.map((f) => `<span class="proof-glyph kind-${f}">${FLAG_META[f].svg}</span>`).join("")
+            : ICONS.plus;
+
+          const flagNames = hasFlag
+            ? block.flags.map((f) => FLAG_META[f].label).join(" · ")
+            : "No flag";
+
+          // Narrow split-pane right-edge pip
+          const totalItems = notes.length + fns.length;
+          const pipKind = primaryFlag || (fns.length > 0 ? "footnote" : null);
+          const pipIcon = pipKind ? FLAG_META[pipKind].svg : ICONS.plus;
+          const narrowExpanded = state.narrowOpenBlockId === block.id;
+
+          return `
+            <div class="block-row ${hasFlag ? "has-flag" : ""} ${isCut ? "is-cut" : ""} ${dimmed ? "is-dimmed" : ""} ${hovered ? "is-hovered" : ""} ${active ? "is-active" : ""} ${hasMarginItem ? "has-margin-item" : ""}"
+                 data-block-id="${block.id}"
+                 ${primaryFlag ? `data-primary-flag="${primaryFlag}"` : ""}>
+              <span class="block-register-rule" aria-hidden="true"></span>
+
+              <div class="left-gutter">
+                <button type="button"
+                        class="left-gutter-trigger"
+                        data-gutter-block="${block.id}"
+                        aria-label="${block.indexLabel}: ${flagNames}. Click to cycle editorial flag, Shift+Click for flag menu."
+                        title="${flagNames} · Click to cycle flag · Shift+Click to pick or add note">
+                  ${gutterIcons}
+                </button>
+              </div>
+
+              <p class="block-prose">${renderInlineSegments(block.segments)}</p>
+
+              <button type="button"
+                      class="right-add-trigger"
+                      data-add-note-block="${block.id}"
+                      aria-label="Add margin sidenote to ${block.indexLabel}">
+                ${ICONS.plus}
+                <span>Note</span>
+              </button>
+
+              <button type="button"
+                      class="narrow-rail-pip ${totalItems > 0 ? "has-items" : "is-empty-add"} ${pipKind ? `kind-${pipKind}` : ""}"
+                      data-narrow-pip="${block.id}"
+                      aria-expanded="${narrowExpanded}"
+                      aria-label="${totalItems > 0 ? `Open ${totalItems} margin annotation${totalItems > 1 ? "s" : ""} on ${block.indexLabel}` : `Add margin note on ${block.indexLabel}`}"
+                      title="${totalItems > 0 ? `${totalItems} marginal note${totalItems > 1 ? "s" : ""}` : "Add margin note"}">
+                ${pipIcon}
+                ${totalItems > 1 ? `<span>${totalItems}</span>` : ""}
+              </button>
+
+              ${renderNarrowSlip(block)}
+            </div>
+          `;
+        }).join("");
+      }
+
+      function renderTufteMargin() {
+        const layer = $("tufteMarginLayer");
+        const items = [];
+
+        // Build ordered list of margin items anchored to blocks in manuscript order
+        for (const block of state.blocks) {
+          const blockNotes = getNotesForBlock(block.id);
+          const blockFns = getFootnotesForBlock(block.id);
+
+          for (const note of blockNotes) {
+            const isExpanded = state.expandedNoteId === note.id;
+            const isBloomed =
+              isExpanded ||
+              state.hoveredNoteId === note.id ||
+              state.hoveredBlockId === block.id;
+            const dimmed = state.activeFilter !== "all" && state.activeFilter !== note.flag;
+            const first = note.turns[0];
+            const rest = note.turns.slice(1);
+            const editingThis =
+              state.editingTurn && state.editingTurn.noteId === note.id
+                ? note.turns.find((t) => t.id === state.editingTurn.turnId)
+                : null;
+
+            const tallyLabel = note.turns.length > 1 ? `${note.turns.length} turns` : "";
+
+            items.push(`
+              <div class="sidenote-item kind-${note.flag} ${isBloomed ? "is-bloomed" : ""} ${isExpanded ? "is-expanded" : ""} ${dimmed ? "is-dimmed" : ""}"
+                   data-margin-anchor="${block.id}"
+                   data-note-id="${note.id}"
+                   data-kind="${note.flag}">
+                <div class="sidenote-surface">
+                  <div class="sidenote-meta">
+                    <span class="sidenote-glyph">${FLAG_META[note.flag].svg}</span>
+                    <span class="sidenote-kind-label">${FLAG_META[note.flag].label}</span>
+                    <span class="sidenote-author">· ${escapeHtml(first.author)}</span>
+                    ${tallyLabel ? `<span class="sidenote-thread-tally">${tallyLabel}</span>` : ""}
+                  </div>
+
+                  <p class="sidenote-body" data-open-note="${note.id}">${escapeHtml(first.text)}</p>
+
+                  ${rest.length > 0 ? `
+                    <div class="sidenote-replies">
+                      ${rest.map((turn) => `
+                        <div>
+                          <div class="sidenote-turn-head">
+                            <span class="sidenote-turn-author">${escapeHtml(turn.author)} · ${escapeHtml(turn.time)}</span>
+                            ${isExpanded ? `
+                              <span>
+                                <button type="button" class="mini-link-btn" data-edit-turn="${note.id}:${turn.id}">Edit</button>
+                                <button type="button" class="mini-link-btn" data-delete-turn="${note.id}:${turn.id}">Delete</button>
+                              </span>
+                            ` : ""}
+                          </div>
+                          <p class="sidenote-turn-text">${escapeHtml(turn.text)}</p>
+                        </div>
+                      `).join("")}
+                    </div>
+                  ` : ""}
+
+                  <div class="sidenote-actions">
+                    <button type="button" class="mini-link-btn" data-open-note="${note.id}">${ICONS.reply} ${isExpanded ? "Compose" : "Reply"}</button>
+                    ${isExpanded ? `<button type="button" class="mini-link-btn" data-edit-turn="${note.id}:${first.id}">${ICONS.edit} Edit</button>` : ""}
+                    <button type="button" class="mini-link-btn" data-add-note-block="${block.id}" title="Add another note on ${block.indexLabel}">${ICONS.plus} Note</button>
+                    <button type="button" class="mini-link-btn resolve" data-resolve-note="${note.id}">${ICONS.check} Resolve</button>
+                  </div>
+
+                  ${isExpanded ? renderComposerMarkup({
+                    isNew: false,
+                    blockId: block.id,
+                    noteId: note.id,
+                    flag: note.flag,
+                    defaultAuthor: editingThis ? editingThis.author : "You",
+                    initialText: editingThis ? editingThis.text : "",
+                    primaryLabel: editingThis ? "Save edit" : "Reply",
+                    placeholder: editingThis ? "Edit note…" : "Add a reply to this thread…"
+                  }) : ""}
+                </div>
+              </div>
+            `);
+          }
+
+          // Footnote sidenotes (always shown in Review, or peeked/editing on click in Drafting)
+          for (const fn of blockFns) {
+            const isEditing = state.editingFootnoteId === fn.id;
+            const isPeeked = state.peekFootnoteId === fn.id || isEditing;
+            const isBloomed = isPeeked || state.hoveredBlockId === block.id;
+            const dimmed = state.activeFilter !== "all" && state.activeFilter !== "footnote";
+
+            items.push(`
+              <div class="sidenote-item is-footnote kind-footnote ${isBloomed ? "is-bloomed" : ""} ${isPeeked ? "is-expanded" : ""} ${dimmed ? "is-dimmed" : ""}"
+                   data-margin-anchor="${block.id}"
+                   data-fn-anchor="${fn.id}"
+                   data-kind="footnote">
+                <div class="sidenote-surface">
+                  <div class="sidenote-meta">
+                    <span class="sidenote-fn-num">[^${fn.num}]</span>
+                    <span class="sidenote-author">Footnote · inline edit</span>
+                  </div>
+                  ${isEditing
+                    ? renderFootnoteEditorMarkup(fn)
+                    : `<p class="sidenote-body" data-edit-fn="${fn.id}">${escapeHtml(fn.text)}</p>
+                       <div class="sidenote-actions">
+                         <button type="button" class="mini-link-btn" data-edit-fn="${fn.id}">${ICONS.edit} Edit inline</button>
+                         <button type="button" class="mini-link-btn" data-jump-fn-def="${fn.id}">Footnote list ${ICONS.arrowDown}</button>
+                         ${state.peekFootnoteId === fn.id ? `<button type="button" class="mini-link-btn" data-fn-cancel="${fn.id}">Close</button>` : ""}
+                       </div>`
+                  }
+                </div>
+              </div>
+            `);
+          }
+
+          // New note inline composer anchored directly to this paragraph
+          if (state.composingForBlockId === block.id) {
+            items.push(`
+              <div class="sidenote-item kind-${state.composerFlag} is-expanded"
+                   data-margin-anchor="${block.id}"
+                   data-composer-anchor="${block.id}"
+                   data-kind="${state.composerFlag}">
+                <div class="sidenote-surface">
+                  <div class="sidenote-meta">
+                    <span class="sidenote-glyph">${FLAG_META[state.composerFlag].svg}</span>
+                    <span class="sidenote-kind-label">New Sidenote</span>
+                    <span class="sidenote-author">· ${block.indexLabel}</span>
+                  </div>
+                  ${renderComposerMarkup({
+                    isNew: true,
+                    blockId: block.id,
+                    noteId: null,
+                    flag: state.composerFlag,
+                    defaultAuthor: "You",
+                    initialText: "",
+                    primaryLabel: "Save note",
+                    placeholder: "Write a concise margin note…"
+                  })}
+                </div>
+              </div>
+            `);
+          }
+        }
+
+        layer.innerHTML = items.join("");
+        requestAnimationFrame(layoutRightMargin);
+      }
+
+      /* Deterministic O(viewport) greedy collision solver mirroring Folio's
+         compute_margin_comment_placement + delicate 1px SVG leader connectors */
+      function layoutRightMargin() {
+        const svg = $("leaderSvg");
+        if (state.viewport === "narrow") {
+          svg.innerHTML = "";
+          return;
+        }
+        const spread = $("galleySpread");
+        const layer = $("tufteMarginLayer");
+        const spreadRect = spread.getBoundingClientRect();
+        const colRect = $("manuscriptColumn").getBoundingClientRect();
+        const layerRect = layer.getBoundingClientRect();
+
+        const proseRightX = colRect.right - spreadRect.left;
+        const marginLeftX = layerRect.left - spreadRect.left;
+
+        let nextMinY = 0;
+        const paths = [];
+
+        const nodes = layer.querySelectorAll(".sidenote-item");
+        for (const node of nodes) {
+          const style = window.getComputedStyle(node);
+          if (style.display === "none") continue;
+
+          const blockId = node.getAttribute("data-margin-anchor");
+          const fnId = node.getAttribute("data-fn-anchor");
+          const kind = node.getAttribute("data-kind") || "rewrite";
+          const blockEl = document.querySelector(`.block-row[data-block-id="${blockId}"]`);
+          if (!blockEl) continue;
+
+          // Align footnotes to their superscript line; align notes to the paragraph's top line
+          let anchorY = blockEl.getBoundingClientRect().top - spreadRect.top;
+          if (fnId) {
+            const fnEl = blockEl.querySelector(`.fn-marker[data-fn-id="${fnId}"]`);
+            if (fnEl) {
+              anchorY = fnEl.getBoundingClientRect().top - spreadRect.top - 4;
+            }
+          }
+
+          const placedY = Math.max(anchorY, nextMinY);
+          node.style.top = `${Math.round(placedY)}px`;
+
+          const height = node.offsetHeight || 54;
+          nextMinY = placedY + height + 10;
+
+          // At rest: quiet 10px horizontal register tick; on hover/expand: full 1px elbow leader to exact anchor line
+          const startX = proseRightX + 8;
+          const endX = marginLeftX - 3;
+          const startY = Math.round(anchorY + 11) + 0.5;
+          const endY = Math.round(placedY + 11) + 0.5;
+          const isActive =
+            node.classList.contains("is-bloomed") ||
+            node.classList.contains("is-expanded");
+          const isDimmed = node.classList.contains("is-dimmed");
+
+          if (!isDimmed && isActive) {
+            const midX = Math.round(startX + (endX - startX) * 0.5) + 0.5;
+            const d = Math.abs(endY - startY) <= 2
+              ? `M ${startX} ${startY} L ${endX} ${endY}`
+              : `M ${startX} ${startY} L ${midX} ${startY} L ${midX} ${endY} L ${endX} ${endY}`;
+            paths.push(`<path class="leader-path kind-${kind} active" d="${d}" />`);
+          } else if (!isDimmed && state.density === "review" && Math.abs(endY - startY) <= 4) {
+            paths.push(`<path class="leader-path kind-${kind}" d="M ${endX - 9} ${endY} L ${endX} ${endY}" />`);
+          }
+        }
+
+        // Ensure galley spread is tall enough for any lower sidenote
+        const minSpreadH = Math.max($("manuscriptColumn").offsetHeight, nextMinY + 24);
+        layer.style.minHeight = `${minSpreadH}px`;
+        svg.innerHTML = paths.join("");
+      }
+
+      function renderFootnotesRegister() {
+        const list = $("footnoteDefList");
+        const ordered = Object.values(state.footnotes).sort((a, b) => a.num - b.num);
+        list.innerHTML = ordered.map((fn) => {
+          const highlighted = state.peekFootnoteId === fn.id || state.editingFootnoteId === fn.id;
+          return `
+            <li class="footnote-def-row ${highlighted ? "is-highlighted" : ""}" data-fn-def-row="${fn.id}">
+              <span class="footnote-def-num">[^${fn.num}]</span>
+              <span>${escapeHtml(fn.text)}</span>
+              <button type="button" class="footnote-backref" data-edit-fn="${fn.id}" title="Peek and edit in margin"><span>Edit in margin</span>${ICONS.arrowUpRight}</button>
+            </li>
+          `;
+        }).join("");
+      }
+
+      function renderResolvedDrawer() {
+        const drawer = $("resolvedDrawer");
+        drawer.classList.toggle("open", state.resolvedDrawerOpen);
+        $("resolvedToggle").setAttribute("aria-expanded", String(state.resolvedDrawerOpen));
+        $("resolvedDrawerTitle").textContent = `Resolved Threads (${state.resolvedNotes.length})`;
+
+        const list = $("resolvedList");
+        if (state.resolvedNotes.length === 0) {
+          list.innerHTML = `<div class="empty-state">No archived threads yet.<br/>Resolve any active sidenote to move it here with full undo.</div>`;
+          return;
+        }
+
+        list.innerHTML = state.resolvedNotes.map((r) => {
+          const lead = r.turns[0];
+          const more = r.turns.length > 1 ? ` · +${r.turns.length - 1} replies` : "";
+          return `
+            <div class="resolved-row">
+              <div class="resolved-row-top">
+                <span style="display:inline-flex;align-items:center;gap:5px;color:var(--flag-${r.flag});font-weight:600;">
+                  ${FLAG_META[r.flag].svg}
+                  <span>${FLAG_META[r.flag].label}</span>
+                  <span style="color:var(--muted-ink);font-weight:400;">· ${escapeHtml(r.blockLabel)}</span>
+                </span>
+                <button type="button" class="mini-link-btn" data-restore-resolved="${r.id}">${ICONS.restore} Restore</button>
+              </div>
+              <p class="resolved-row-body">${escapeHtml(lead.text)}</p>
+              <div class="resolved-row-meta">${escapeHtml(lead.author)} · Resolved ${escapeHtml(r.resolvedAt)}${more}</div>
+            </div>
+          `;
+        }).join("");
+      }
+
+      function renderCompanionPane() {
+        document.querySelectorAll("[data-companion-tab]").forEach((tab) => {
+          tab.setAttribute("aria-selected", String(tab.dataset.companionTab === state.companionTab));
+        });
+        $("companionBody").innerHTML = COMPANION_CONTENT[state.companionTab];
+      }
+
+      function renderChromeState() {
+        const root = document.documentElement;
+        root.dataset.theme = state.theme;
+        root.dataset.density = state.density;
+        root.dataset.viewport = state.viewport;
+        root.dataset.reduceMotion = String(state.reduceMotion);
+
+        document.querySelectorAll("[data-set-theme]").forEach((btn) => {
+          btn.setAttribute("aria-pressed", String(btn.dataset.setTheme === state.theme));
+        });
+        document.querySelectorAll("[data-set-density]").forEach((btn) => {
+          btn.setAttribute("aria-pressed", String(btn.dataset.setDensity === state.density));
+        });
+        document.querySelectorAll("[data-set-viewport]").forEach((btn) => {
+          btn.setAttribute("aria-pressed", String(btn.dataset.setViewport === state.viewport));
+        });
+
+        $("motionToggle").setAttribute("aria-pressed", String(state.reduceMotion));
+        $("motionLabel").textContent = state.reduceMotion ? "Reduced" : "Motion";
+
+        $("rationaleToggle").setAttribute("aria-expanded", String(state.rationaleOpen));
+        $("rationaleSheet").classList.toggle("open", state.rationaleOpen);
+
+        const densityLabel = state.density === "drafting"
+          ? "Drafting · Quiet Marks"
+          : "Editorial Review · Expanded Sidenotes";
+        const widthLabel = state.viewport === "narrow" ? " · Collapsed Rail (<160 px gutter)" : "";
+        $("paneModeHint").textContent = `${densityLabel}${widthLabel}`;
+      }
+
+      function renderAll() {
+        renderChromeState();
+        renderFilterStrip();
+        renderBlocks();
+        renderTufteMargin();
+        renderFootnotesRegister();
+        renderResolvedDrawer();
+        renderCompanionPane();
+      }
+
+      /* =======================================================================
+         6. EVENT DELEGATION & KEYBOARD ACCESSIBILITY
+         ======================================================================= */
+      document.addEventListener("click", (e) => {
+        const target = e.target;
+
+        // Close gutter menu on outside click
+        if (state.gutterMenuBlockId && !target.closest("#gutterMenu") && !target.closest(".left-gutter-trigger")) {
+          closeGutterMenu();
+        }
+
+        // Theme buttons
+        const themeBtn = target.closest("[data-set-theme]");
+        if (themeBtn) {
+          state.theme = themeBtn.dataset.setTheme;
+          renderChromeState();
+          return;
+        }
+
+        // Density toggle
+        const densityBtn = target.closest("[data-set-density]");
+        if (densityBtn) {
+          state.density = densityBtn.dataset.setDensity;
+          renderAll();
+          return;
+        }
+
+        // Viewport toggle
+        const vpBtn = target.closest("[data-set-viewport]");
+        if (vpBtn) {
+          state.viewport = vpBtn.dataset.setViewport;
+          renderAll();
+          return;
+        }
+
+        // Reduce motion
+        if (target.closest("#motionToggle")) {
+          state.reduceMotion = !state.reduceMotion;
+          renderChromeState();
+          showToast(state.reduceMotion ? "Reduce Motion enabled (0 ms transitions)" : "Motion restored (Folio expo ease-out)");
+          return;
+        }
+
+        // Design Rationale sheet
+        if (target.closest("#rationaleToggle") || target.closest("#rationaleClose")) {
+          state.rationaleOpen = target.closest("#rationaleClose") ? false : !state.rationaleOpen;
+          renderChromeState();
+          requestAnimationFrame(layoutRightMargin);
+          return;
+        }
+
+        // Resolved archive drawer
+        if (target.closest("#resolvedToggle") || target.closest("#resolvedClose")) {
+          state.resolvedDrawerOpen = target.closest("#resolvedClose") ? false : !state.resolvedDrawerOpen;
+          renderResolvedDrawer();
+          return;
+        }
+
+        // Restore resolved thread
+        const restoreBtn = target.closest("[data-restore-resolved]");
+        if (restoreBtn) {
+          restoreResolvedNote(restoreBtn.dataset.restoreResolved);
+          return;
+        }
+
+        // Companion tab switch
+        const compTab = target.closest("[data-companion-tab]");
+        if (compTab) {
+          state.companionTab = compTab.dataset.companionTab;
+          renderCompanionPane();
+          return;
+        }
+
+        // Filter buttons
+        const filterBtn = target.closest("[data-filter]");
+        if (filterBtn) {
+          const next = filterBtn.dataset.filter;
+          state.activeFilter = (state.activeFilter === next && next !== "all") ? "all" : next;
+          state.filterStepIndex = 0;
+          renderAll();
+          if (state.activeFilter !== "all") stepFilterMatch(0);
+          return;
+        }
+
+        if (target.closest("#filterClear")) {
+          state.activeFilter = "all";
+          renderAll();
+          return;
+        }
+        if (target.closest("#stepPrev")) {
+          stepFilterMatch(-1);
+          return;
+        }
+        if (target.closest("#stepNext")) {
+          stepFilterMatch(1);
+          return;
+        }
+
+        // Left proofreader's gutter: Click cycles flag, Shift+Click opens flag picker menu
+        const gutterBtn = target.closest("[data-gutter-block]");
+        if (gutterBtn) {
+          const blockId = gutterBtn.dataset.gutterBlock;
+          if (e.shiftKey) {
+            openGutterMenu(blockId, gutterBtn.getBoundingClientRect());
+          } else {
+            cycleBlockFlag(blockId);
+          }
+          return;
+        }
+
+        // Gutter menu items
+        const menuFlag = target.closest("[data-menu-flag]");
+        if (menuFlag && state.gutterMenuBlockId) {
+          toggleSpecificFlag(state.gutterMenuBlockId, menuFlag.dataset.menuFlag);
+          return;
+        }
+        if (target.closest("[data-menu-add-note]") && state.gutterMenuBlockId) {
+          openNewNoteComposer(state.gutterMenuBlockId);
+          return;
+        }
+
+        // Right "+ Note" trigger
+        const addNoteBtn = target.closest("[data-add-note-block]");
+        if (addNoteBtn) {
+          openNewNoteComposer(addNoteBtn.dataset.addNoteBlock);
+          return;
+        }
+
+        // Narrow Split Pane edge-rail pip
+        const narrowPip = target.closest("[data-narrow-pip]");
+        if (narrowPip) {
+          const blockId = narrowPip.dataset.narrowPip;
+          const notes = getNotesForBlock(blockId);
+          const fns = getFootnotesForBlock(blockId);
+          if (notes.length === 0 && fns.length === 0) {
+            openNewNoteComposer(blockId);
+          } else {
+            state.narrowOpenBlockId = state.narrowOpenBlockId === blockId ? null : blockId;
+            if (state.narrowOpenBlockId && fns.length > 0 && notes.length === 0) {
+              state.peekFootnoteId = fns[0].id;
+            }
+            renderAll();
+          }
+          return;
+        }
+
+        // Footnote marker click (inline peek/edit in margin without scrolling!)
+        const fnMarker = target.closest("[data-fn-id]");
+        if (fnMarker) {
+          toggleFootnotePeek(fnMarker.dataset.fnId);
+          return;
+        }
+
+        // Edit footnote inline button / body click
+        const editFnBtn = target.closest("[data-edit-fn]");
+        if (editFnBtn) {
+          const fnId = editFnBtn.dataset.editFn;
+          const fn = state.footnotes[fnId];
+          state.peekFootnoteId = fnId;
+          state.editingFootnoteId = fnId;
+          if (state.viewport === "narrow" && fn) state.narrowOpenBlockId = fn.blockId;
+          renderAll();
+          requestAnimationFrame(() => {
+            const ta = document.querySelector(`.composer-textarea[data-fn-edit="${fnId}"]`);
+            if (ta) {
+              ta.focus();
+              ta.setSelectionRange(ta.value.length, ta.value.length);
+            }
+          });
+          return;
+        }
+
+        // Save / Cancel inline footnote edit
+        const fnSave = target.closest("[data-fn-save]");
+        if (fnSave) {
+          const fnId = fnSave.dataset.fnSave;
+          const ta = document.querySelector(`.composer-textarea[data-fn-edit="${fnId}"]`);
+          if (ta) saveFootnoteEdit(fnId, ta.value);
+          return;
+        }
+        const fnCancel = target.closest("[data-fn-cancel]");
+        if (fnCancel) {
+          state.editingFootnoteId = null;
+          if (state.density === "drafting") state.peekFootnoteId = null;
+          renderAll();
+          return;
+        }
+
+        // Jump to bottom footnote definition (explicit user opt-in only)
+        const jumpFn = target.closest("[data-jump-fn-def]");
+        if (jumpFn) {
+          const fnId = jumpFn.dataset.jumpFnDef;
+          const row = document.querySelector(`[data-fn-def-row="${fnId}"]`);
+          if (row) {
+            row.scrollIntoView({ behavior: state.reduceMotion ? "auto" : "smooth", block: "center" });
+          }
+          return;
+        }
+
+        // Open/toggle thread composer
+        const openNote = target.closest("[data-open-note]");
+        if (openNote) {
+          const noteId = openNote.dataset.openNote;
+          state.composingForBlockId = null;
+          state.editingFootnoteId = null;
+          state.editingTurn = null;
+          state.expandedNoteId = state.expandedNoteId === noteId ? null : noteId;
+          renderAll();
+          if (state.expandedNoteId) {
+            requestAnimationFrame(() => {
+              const ta = document.querySelector(`.composer-textarea[data-reply-note="${noteId}"]`);
+              if (ta) ta.focus();
+            });
+          }
+          return;
+        }
+
+        // Edit / Delete turn
+        const editTurnBtn = target.closest("[data-edit-turn]");
+        if (editTurnBtn) {
+          const [noteId, turnId] = editTurnBtn.dataset.editTurn.split(":");
+          state.expandedNoteId = noteId;
+          state.editingTurn = { noteId, turnId };
+          renderAll();
+          requestAnimationFrame(() => {
+            const ta = document.querySelector(`.composer-textarea[data-reply-note="${noteId}"]`);
+            if (ta) ta.focus();
+          });
+          return;
+        }
+
+        const delTurnBtn = target.closest("[data-delete-turn]");
+        if (delTurnBtn) {
+          const [noteId, turnId] = delTurnBtn.dataset.deleteTurn.split(":");
+          deleteTurn(noteId, turnId);
+          return;
+        }
+
+        // Resolve thread
+        const resolveBtn = target.closest("[data-resolve-note]");
+        if (resolveBtn) {
+          resolveNote(resolveBtn.dataset.resolveNote);
+          return;
+        }
+
+        // Composer flag choice
+        const pickFlag = target.closest("[data-pick-composer-flag]");
+        if (pickFlag) {
+          state.composerFlag = pickFlag.dataset.pickComposerFlag;
+          const scope = pickFlag.closest(".inline-composer");
+          const currentAuthor = scope?.querySelector(".composer-author")?.value || "You";
+          const currentDraft = scope?.querySelector(".composer-textarea")?.value || "";
+          renderAll();
+          requestAnimationFrame(() => {
+            const newScope = document.querySelector(".inline-composer[data-composer-scope^='new:']");
+            if (newScope) {
+              newScope.querySelector(".composer-author").value = currentAuthor;
+              const ta = newScope.querySelector(".composer-textarea");
+              ta.value = currentDraft;
+              ta.focus();
+            }
+          });
+          return;
+        }
+
+        // Composer Save / Cancel
+        if (target.closest("[data-composer-save]")) {
+          const scope = target.closest(".inline-composer");
+          const kindSpec = scope.dataset.composerScope;
+          const author = scope.querySelector(".composer-author").value;
+          const body = scope.querySelector(".composer-textarea").value;
+          if (kindSpec.startsWith("new:")) {
+            saveNewNote(kindSpec.slice(4), state.composerFlag, author, body);
+          } else if (kindSpec.startsWith("note:")) {
+            saveReplyOrTurnEdit(kindSpec.slice(5), author, body);
+          }
+          return;
+        }
+
+        if (target.closest("[data-composer-cancel]")) {
+          state.composingForBlockId = null;
+          state.expandedNoteId = null;
+          state.editingTurn = null;
+          renderAll();
+          return;
+        }
+
+        // Toast Undo
+        if (target.closest("#toastUndo") && state.lastUndo) {
+          const fn = state.lastUndo;
+          state.lastUndo = null;
+          $("toastBar").classList.remove("visible");
+          fn();
+          showToast("Restored previous state");
+          return;
+        }
+      });
+
+      // Right-click on left gutter also opens the quick flag menu
+      document.addEventListener("contextmenu", (e) => {
+        const gutterBtn = e.target.closest("[data-gutter-block]");
+        if (gutterBtn) {
+          e.preventDefault();
+          openGutterMenu(gutterBtn.dataset.gutterBlock, gutterBtn.getBoundingClientRect());
+        }
+      });
+
+      // Paired hover coupling between prose blocks and their right-margin sidenotes
+      function setHoverPair(blockId, noteId) {
+        if (state.hoveredBlockId === blockId && state.hoveredNoteId === noteId) return;
+        state.hoveredBlockId = blockId;
+        state.hoveredNoteId = noteId;
+
+        document.querySelectorAll(".block-row").forEach((el) => {
+          el.classList.toggle("is-hovered", el.dataset.blockId === blockId);
+        });
+        document.querySelectorAll(".sidenote-item").forEach((el) => {
+          const anchor = el.dataset.marginAnchor;
+          const nId = el.dataset.noteId;
+          const bloom =
+            el.classList.contains("is-expanded") ||
+            (nId && nId === noteId) ||
+            (blockId && anchor === blockId);
+          el.classList.toggle("is-bloomed", Boolean(bloom));
+        });
+        requestAnimationFrame(layoutRightMargin);
+      }
+
+      $("galleySpread").addEventListener("mouseover", (e) => {
+        const noteEl = e.target.closest(".sidenote-item");
+        if (noteEl) {
+          setHoverPair(noteEl.dataset.marginAnchor, noteEl.dataset.noteId || null);
+          return;
+        }
+        const blockEl = e.target.closest(".block-row");
+        if (blockEl) {
+          setHoverPair(blockEl.dataset.blockId, null);
+        }
+      });
+
+      $("galleySpread").addEventListener("mouseleave", () => {
+        setHoverPair(null, null);
+      });
+
+      // Keyboard bindings: Ctrl/Cmd+Enter saves composer, Escape dismisses, Ctrl/Cmd+Z undoes resolve
+      document.addEventListener("keydown", (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+          const ta = document.activeElement;
+          if (ta && ta.classList.contains("composer-textarea")) {
+            e.preventDefault();
+            if (ta.dataset.fnEdit) {
+              saveFootnoteEdit(ta.dataset.fnEdit, ta.value);
+            } else {
+              const scope = ta.closest(".inline-composer");
+              const saveBtn = scope?.querySelector("[data-composer-save]");
+              if (saveBtn) saveBtn.click();
+            }
+          }
+          return;
+        }
+
+        if (e.key === "Escape") {
+          if (state.gutterMenuBlockId) {
+            closeGutterMenu();
+          } else if (state.composingForBlockId || state.expandedNoteId || state.editingFootnoteId || state.peekFootnoteId) {
+            state.composingForBlockId = null;
+            state.expandedNoteId = null;
+            state.editingTurn = null;
+            state.editingFootnoteId = null;
+            state.peekFootnoteId = null;
+            state.narrowOpenBlockId = null;
+            renderAll();
+          } else if (state.resolvedDrawerOpen) {
+            state.resolvedDrawerOpen = false;
+            renderResolvedDrawer();
+          } else if (state.rationaleOpen) {
+            state.rationaleOpen = false;
+            renderChromeState();
+          }
+          return;
+        }
+
+        const isTyping = ["INPUT", "TEXTAREA"].includes(document.activeElement?.tagName);
+        if (!isTyping && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && state.lastUndo) {
+          e.preventDefault();
+          $("toastUndo").click();
+          return;
+        }
+
+        if (!isTyping && state.activeFilter !== "all") {
+          if (e.key === "]") stepFilterMatch(1);
+          if (e.key === "[") stepFilterMatch(-1);
+        }
+      });
+
+      // Keep leader connectors and collision layout tight on resize
+      const ro = new ResizeObserver(() => {
+        requestAnimationFrame(layoutRightMargin);
+      });
+      ro.observe($("galleySpread"));
+      window.addEventListener("resize", () => requestAnimationFrame(layoutRightMargin));
+
+      // Initial render
+      renderAll();
+    })();
+  </script>
+</body>
+</html>

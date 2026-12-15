@@ -1,0 +1,4320 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="paper-light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Folio — Editorial Publishing Studio &amp; Pre-Flight Proofing</title>
+  <style>
+    /* =========================================================================
+       1. Folio Theme Tokens (derived directly from crates/folio-ui/src/theme.rs)
+       ========================================================================= */
+    :root,
+    [data-theme="paper-light"] {
+      --paper: #fbf9f6;
+      --paper-recessed: #f4f2ec;
+      --chrome-bg: #f2f0eb;
+      --ink: #1c1917;
+      --muted-ink: #6a645d;
+      --dimmed-ink: #b7b1a8;
+      --accent: #1d4ed8;
+      --accent-hover: #1944bd;
+      --on-accent: #ffffff;
+      --selection: #e0ebfd;
+      --search-match: #feee8a;
+      --search-focus: #fccd41;
+      --code-bg: #efece5;
+      --border: #e3dfd7;
+      --border-strong: #d3cec4;
+      --caret: #1d4ed8;
+      --spell-error: #d53232;
+      --spell-focus-bg: #fee0e0;
+
+      /* Semantic tones calibrated against Paper Light */
+      --control-bg: #fbf9f6;
+      --control-hover: #eae6de;
+      --row-hover: rgba(28, 25, 23, 0.035);
+      --success: #17693f;
+      --success-bg: rgba(30, 130, 78, 0.10);
+      --success-border: rgba(30, 130, 78, 0.28);
+      --warning: #8f5407;
+      --warning-bg: rgba(176, 111, 14, 0.11);
+      --warning-border: rgba(176, 111, 14, 0.30);
+      --danger: #b82525;
+      --danger-bg: rgba(213, 50, 50, 0.10);
+      --danger-border: rgba(213, 50, 50, 0.28);
+      --sheet-shadow: 0 1px 2px rgba(28, 25, 23, 0.05), 0 12px 32px rgba(28, 25, 23, 0.06);
+      --drawer-shadow: -8px 0 32px rgba(28, 25, 23, 0.12);
+      --backdrop: rgba(28, 25, 23, 0.28);
+      --print-paper: #fdfcfa;
+      --print-ink: #1c1917;
+      --print-muted: #5f5952;
+      --print-border: #dfd9ce;
+      --substack-paper: #ffffff;
+      --substack-ink: #1a1a1a;
+      --substack-muted: #595959;
+      --substack-border: #e6e6e6;
+      --substack-brand: #b53d00;
+      --color-scheme: light;
+    }
+
+    [data-theme="warm-sepia"] {
+      --paper: #f6f0e2;
+      --paper-recessed: #efe8d9;
+      --chrome-bg: #ede5d4;
+      --ink: #2a2017;
+      --muted-ink: #776857;
+      --dimmed-ink: #bcaf9b;
+      --accent: #9a3412;
+      --accent-hover: #832b0e;
+      --on-accent: #ffffff;
+      --selection: #ebdac0;
+      --search-match: #fadfa4;
+      --search-focus: #eeb938;
+      --code-bg: #ebe2ce;
+      --border: #dbd0ba;
+      --border-strong: #cabda4;
+      --caret: #9a3412;
+      --spell-error: #c32e25;
+      --spell-focus-bg: #f4d6c9;
+
+      --control-bg: #f6f0e2;
+      --control-hover: #e4dac5;
+      --row-hover: rgba(42, 32, 23, 0.04);
+      --success: #1b653c;
+      --success-bg: rgba(30, 122, 72, 0.11);
+      --success-border: rgba(30, 122, 72, 0.30);
+      --warning: #875009;
+      --warning-bg: rgba(160, 98, 12, 0.12);
+      --warning-border: rgba(160, 98, 12, 0.32);
+      --danger: #a8241d;
+      --danger-bg: rgba(195, 46, 37, 0.11);
+      --danger-border: rgba(195, 46, 37, 0.30);
+      --sheet-shadow: 0 1px 2px rgba(42, 32, 23, 0.06), 0 12px 32px rgba(42, 32, 23, 0.07);
+      --drawer-shadow: -8px 0 32px rgba(42, 32, 23, 0.14);
+      --backdrop: rgba(42, 32, 23, 0.30);
+      --print-paper: #fcf9f2;
+      --print-ink: #231b14;
+      --print-muted: #685b4c;
+      --print-border: #d9ceba;
+      --substack-paper: #ffffff;
+      --substack-ink: #1a1a1a;
+      --substack-muted: #595959;
+      --substack-border: #e5e0d7;
+      --substack-brand: #b53d00;
+      --color-scheme: light;
+    }
+
+    [data-theme="dark-ink"] {
+      --paper: #17181b;
+      --paper-recessed: #121316;
+      --chrome-bg: #1e2024;
+      --ink: #e9e7e2;
+      --muted-ink: #9a9da7;
+      --dimmed-ink: #555863;
+      --accent: #6eadfc;
+      --accent-hover: #84bafd;
+      --on-accent: #17181b;
+      --selection: #283955;
+      --search-match: #785d19;
+      --search-focus: #b78820;
+      --code-bg: #23252b;
+      --border: #2f323a;
+      --border-strong: #3e424d;
+      --caret: #6eadfc;
+      --spell-error: #f16969;
+      --spell-focus-bg: #5d2a2e;
+
+      --control-bg: #262930;
+      --control-hover: #2f333c;
+      --row-hover: rgba(233, 231, 226, 0.04);
+      --success: #5fd194;
+      --success-bg: rgba(90, 200, 139, 0.14);
+      --success-border: rgba(90, 200, 139, 0.34);
+      --warning: #f0b849;
+      --warning-bg: rgba(238, 176, 65, 0.14);
+      --warning-border: rgba(238, 176, 65, 0.34);
+      --danger: #f57676;
+      --danger-bg: rgba(241, 105, 105, 0.14);
+      --danger-border: rgba(241, 105, 105, 0.34);
+      --sheet-shadow: 0 2px 4px rgba(0, 0, 0, 0.28), 0 18px 40px rgba(0, 0, 0, 0.36);
+      --drawer-shadow: -12px 0 40px rgba(0, 0, 0, 0.45);
+      --backdrop: rgba(0, 0, 0, 0.50);
+      --print-paper: #faf8f4;
+      --print-ink: #1c1917;
+      --print-muted: #5d5750;
+      --print-border: #3a3d46;
+      --substack-paper: #ffffff;
+      --substack-ink: #1a1a1a;
+      --substack-muted: #595959;
+      --substack-border: #343740;
+      --substack-brand: #b53d00;
+      --color-scheme: dark;
+    }
+
+    [data-theme="oled-black"] {
+      --paper: #000000;
+      --paper-recessed: #060607;
+      --chrome-bg: #0b0b0c;
+      --ink: #eeeef0;
+      --muted-ink: #9497a1;
+      --dimmed-ink: #4d5059;
+      --accent: #74b4ff;
+      --accent-hover: #8dc2ff;
+      --on-accent: #000000;
+      --selection: #203353;
+      --search-match: #6b5214;
+      --search-focus: #b78820;
+      --code-bg: #111215;
+      --border: #25262a;
+      --border-strong: #35373d;
+      --caret: #74b4ff;
+      --spell-error: #f56969;
+      --spell-focus-bg: #542125;
+
+      --control-bg: #141519;
+      --control-hover: #1e2026;
+      --row-hover: rgba(238, 238, 240, 0.045);
+      --success: #5fd898;
+      --success-bg: rgba(90, 212, 148, 0.15);
+      --success-border: rgba(90, 212, 148, 0.36);
+      --warning: #f4b84a;
+      --warning-bg: rgba(244, 184, 74, 0.15);
+      --warning-border: rgba(244, 184, 74, 0.36);
+      --danger: #f77474;
+      --danger-bg: rgba(245, 105, 105, 0.15);
+      --danger-border: rgba(245, 105, 105, 0.36);
+      --sheet-shadow: 0 0 0 1px var(--border), 0 18px 44px rgba(0, 0, 0, 0.72);
+      --drawer-shadow: -12px 0 44px rgba(0, 0, 0, 0.75);
+      --backdrop: rgba(0, 0, 0, 0.68);
+      --print-paper: #faf8f4;
+      --print-ink: #1a1816;
+      --print-muted: #5d5750;
+      --print-border: #2c2e34;
+      --substack-paper: #ffffff;
+      --substack-ink: #1a1a1a;
+      --substack-muted: #595959;
+      --substack-border: #2a2c32;
+      --substack-brand: #b53d00;
+      --color-scheme: dark;
+    }
+
+    /* =========================================================================
+       2. Base, Typography & Browser Surfaces
+       ========================================================================= */
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      color-scheme: var(--color-scheme);
+      background: var(--paper-recessed);
+      color: var(--ink);
+      font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 13.5px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+
+    ::selection {
+      background: var(--selection);
+      color: var(--ink);
+    }
+
+    input, textarea, select, button {
+      font: inherit;
+      color: inherit;
+      caret-color: var(--caret);
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    /* Calm custom scrollbars themed from Folio palette */
+    ::-webkit-scrollbar {
+      width: 9px;
+      height: 9px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: var(--border-strong);
+      border: 2px solid transparent;
+      background-clip: padding-box;
+      border-radius: 99px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: var(--muted-ink);
+      border: 2px solid transparent;
+      background-clip: padding-box;
+    }
+
+    .mono {
+      font-family: "iA Writer Mono", "JetBrains Mono", "SFMono-Regular", ui-monospace, Consolas, monospace;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .serif {
+      font-family: "Charter", "Iowan Old Style", "Palatino Linotype", "Book Antiqua", "Liberation Serif", Georgia, serif;
+    }
+
+    .screenplay-font {
+      font-family: "Courier Prime", "Courier New", Courier, monospace;
+    }
+
+    .tabular {
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* =========================================================================
+       3. Application Shell Layout
+       ========================================================================= */
+    .studio-shell {
+      display: flex;
+      flex-direction: column;
+      min-height: 820px;
+      background: var(--paper-recessed);
+    }
+
+    /* Top Titlebar Chrome */
+    .studio-topbar {
+      position: sticky;
+      top: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      min-height: 50px;
+      padding: 8px 16px;
+      background: var(--chrome-bg);
+      border-bottom: 1px solid var(--border);
+      user-select: none;
+      z-index: 20;
+    }
+
+    .topbar-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .topbar-divider {
+      width: 1px;
+      height: 18px;
+      background: var(--border);
+      flex-shrink: 0;
+    }
+
+    .studio-title-group {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .studio-title {
+      margin: 0;
+      font-size: 13.5px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: var(--ink);
+      white-space: nowrap;
+    }
+
+    .doc-filename {
+      font-size: 12px;
+      color: var(--muted-ink);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .topbar-center {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 0;
+    }
+
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    /* Closed Button Grammar (matching docs/ui-kit.md) */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      line-height: 1;
+      padding: 7px 11px;
+      border: 1px solid transparent;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, opacity 140ms ease;
+    }
+
+    .btn:disabled {
+      opacity: 0.48;
+      cursor: not-allowed;
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      color: var(--on-accent);
+      border-color: var(--accent);
+      font-weight: 600;
+      padding: 8px 14px;
+    }
+    .btn-primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+
+    .btn-secondary {
+      background: var(--control-bg);
+      color: var(--ink);
+      border-color: var(--border-strong);
+    }
+    .btn-secondary:hover:not(:disabled) {
+      background: var(--control-hover);
+    }
+
+    .btn-subtle {
+      background: transparent;
+      color: var(--muted-ink);
+      border-color: transparent;
+      padding: 6px 8px;
+    }
+    .btn-subtle:hover:not(:disabled) {
+      background: var(--row-hover);
+      color: var(--ink);
+    }
+
+    .btn-accent-chip {
+      background: var(--selection);
+      color: var(--accent);
+      border-color: transparent;
+      padding: 5px 9px;
+      font-size: 12px;
+      font-weight: 500;
+    }
+    .btn-accent-chip:hover:not(:disabled) {
+      filter: brightness(0.96);
+    }
+
+    .btn-compact {
+      padding: 5px 9px;
+      font-size: 12px;
+      border-radius: 5px;
+    }
+
+    .icon-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted-ink);
+      cursor: pointer;
+      transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+    }
+    .icon-btn:hover {
+      background: var(--row-hover);
+      color: var(--ink);
+    }
+
+    /* Segmented Controls */
+    .segmented {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      gap: 2px;
+    }
+
+    .segmented button {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      border: none;
+      background: transparent;
+      color: var(--muted-ink);
+      font-size: 12px;
+      font-weight: 500;
+      padding: 5px 10px;
+      border-radius: 5px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+    }
+
+    .segmented button:hover:not([aria-selected="true"]) {
+      color: var(--ink);
+    }
+
+    .segmented button[aria-selected="true"] {
+      background: var(--paper);
+      color: var(--ink);
+      font-weight: 600;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    }
+
+    /* Theme Switcher Swatches */
+    .theme-switcher {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      gap: 2px;
+    }
+
+    .theme-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      border: none;
+      background: transparent;
+      color: var(--muted-ink);
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 4px 8px;
+      border-radius: 5px;
+      cursor: pointer;
+      transition: background-color 140ms ease, color 140ms ease;
+    }
+
+    .theme-btn:hover {
+      color: var(--ink);
+    }
+
+    .theme-btn[aria-selected="true"] {
+      background: var(--paper);
+      color: var(--ink);
+      font-weight: 600;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    }
+
+    .swatch {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      border: 1px solid rgba(128, 128, 128, 0.35);
+      flex-shrink: 0;
+    }
+    .swatch-light { background: #fbf9f6; }
+    .swatch-sepia { background: #f3e8d2; }
+    .swatch-dark { background: #1c1e24; }
+    .swatch-oled { background: #000000; }
+
+    /* =========================================================================
+       4. Main Two-Pane Workbench
+       ========================================================================= */
+    .studio-workspace {
+      flex: 1;
+      display: flex;
+      align-items: stretch;
+      min-height: 0;
+    }
+
+    /* Left: Proofing Desk */
+    .proof-desk {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      background: var(--paper-recessed);
+    }
+
+    .proof-subbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 22px;
+      background: var(--paper-recessed);
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted-ink);
+    }
+
+    .proof-subbar-left,
+    .proof-subbar-right {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+    }
+
+    .proof-spec {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .inline-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+      color: var(--muted-ink);
+      user-select: none;
+    }
+    .inline-toggle:hover {
+      color: var(--ink);
+    }
+    .inline-toggle input[type="checkbox"] {
+      accent-color: var(--accent);
+      width: 13px;
+      height: 13px;
+      margin: 0;
+      cursor: pointer;
+    }
+
+    .book-controls {
+      display: none;
+      align-items: center;
+      gap: 8px;
+    }
+    .book-controls.visible {
+      display: inline-flex;
+    }
+
+    .mini-seg {
+      display: inline-flex;
+      padding: 3px;
+      gap: 3px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--chrome-bg);
+    }
+    .mini-seg button {
+      border: none;
+      background: transparent;
+      color: var(--muted-ink);
+      font-size: 11.5px;
+      padding: 4px 9px;
+      border-radius: 4px;
+      cursor: pointer;
+    }
+    .mini-seg button[aria-pressed="true"] {
+      background: var(--paper);
+      color: var(--ink);
+      font-weight: 600;
+    }
+
+    .proof-stage {
+      flex: 1;
+      padding: 28px 32px 56px;
+    }
+
+    .proof-view {
+      display: none;
+      margin: 0 auto;
+    }
+    .proof-view.active {
+      display: block;
+    }
+
+    /* =========================================================================
+       5. Proof Formats
+       ========================================================================= */
+
+    /* 5A. Web Essay Proof (ATProto / Leaflet / Offprint / GreenGale) */
+    .web-sheet {
+      max-width: 720px;
+      margin: 0 auto;
+      background: var(--paper);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      box-shadow: var(--sheet-shadow);
+      overflow: hidden;
+    }
+
+    .web-masthead {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 13px 40px;
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted-ink);
+    }
+
+    .web-pub-id {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      color: var(--ink);
+      font-weight: 600;
+    }
+
+    .web-canonical-bar {
+      font-size: 12px;
+      color: var(--muted-ink);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .web-body-wrap {
+      padding: 36px 48px 44px;
+    }
+
+    .cover-figure {
+      margin: 0 0 28px;
+      position: relative;
+      border-radius: 6px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      background: var(--paper-recessed);
+    }
+    .cover-figure.hidden {
+      display: none;
+    }
+
+    .cover-svg {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+
+    .cover-figcaption {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 9px 14px;
+      border-top: 1px solid var(--border);
+      background: var(--chrome-bg);
+      font-size: 12px;
+      color: var(--muted-ink);
+    }
+
+    .alt-status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 8px;
+      border-radius: 4px;
+      font-size: 11.5px;
+      font-weight: 600;
+      flex-shrink: 0;
+    }
+    .alt-status-pill.missing {
+      background: var(--warning-bg);
+      color: var(--warning);
+      border: 1px solid var(--warning-border);
+    }
+    .alt-status-pill.ok {
+      background: var(--success-bg);
+      color: var(--success);
+      border: 1px solid var(--success-border);
+    }
+
+    .proof-article-title {
+      margin: 0 0 12px;
+      font-size: 31px;
+      line-height: 1.18;
+      letter-spacing: -0.025em;
+      font-weight: 700;
+      color: var(--ink);
+      text-wrap: balance;
+    }
+
+    .proof-article-subtitle {
+      margin: 0 0 20px;
+      font-size: 16.5px;
+      line-height: 1.5;
+      color: var(--muted-ink);
+      font-weight: 400;
+    }
+
+    .proof-byline {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding-bottom: 20px;
+      margin-bottom: 26px;
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted-ink);
+    }
+
+    .proof-tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .proof-tag {
+      padding: 3px 9px;
+      border-radius: 99px;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      color: var(--muted-ink);
+      font-size: 11.5px;
+    }
+
+    .essay-prose {
+      font-size: 16px;
+      line-height: 1.72;
+      color: var(--ink);
+      max-width: 65ch;
+    }
+
+    .essay-prose p {
+      margin: 0 0 18px;
+    }
+
+    .essay-prose h2 {
+      margin: 28px 0 12px;
+      font-size: 19px;
+      line-height: 1.3;
+      letter-spacing: -0.015em;
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    .essay-prose blockquote {
+      margin: 22px 0;
+      padding: 2px 0 2px 18px;
+      border-left: 1px solid var(--border-strong);
+      color: var(--muted-ink);
+      font-style: italic;
+    }
+
+    .inline-math {
+      font-family: "Charter", "STIX Two Math", Georgia, serif;
+      font-style: italic;
+      padding: 0 3px;
+      white-space: nowrap;
+    }
+
+    .essay-table-wrap {
+      margin: 24px 0;
+      overflow-x: auto;
+    }
+
+    .essay-table {
+      width: 100%;
+      border-collapse: separate;
+      border-spacing: 0;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      overflow: hidden;
+      font-family: "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
+      font-size: 13px;
+    }
+
+    .essay-table th,
+    .essay-table td {
+      padding: 10px 14px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .essay-table tr:last-child td {
+      border-bottom: none;
+    }
+
+    .essay-table th {
+      background: var(--code-bg);
+      font-weight: 600;
+      color: var(--ink);
+    }
+
+    .essay-table td.num,
+    .essay-table th.num {
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Live Proofing Annotations inside the Manuscript */
+    .spell-mark {
+      text-decoration: underline wavy var(--spell-error);
+      text-underline-offset: 3px;
+      background: var(--spell-focus-bg);
+      padding: 0 2px;
+      border-radius: 2px;
+      cursor: pointer;
+    }
+
+    .spell-fixed {
+      background: transparent;
+      text-decoration: none;
+    }
+
+    .cite-unresolved {
+      font-family: "iA Writer Mono", ui-monospace, monospace;
+      font-size: 0.85em;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--warning-bg);
+      color: var(--warning);
+      border: 1px dashed var(--warning-border);
+      cursor: pointer;
+    }
+
+    .cite-resolved {
+      color: var(--accent);
+      text-decoration: underline;
+      text-decoration-color: var(--border-strong);
+      text-underline-offset: 3px;
+    }
+
+    .fn-ref {
+      font-size: 0.72em;
+      vertical-align: super;
+      line-height: 0;
+      color: var(--accent);
+      font-weight: 600;
+      margin-left: 1px;
+    }
+
+    .proof-endmatter {
+      margin-top: 32px;
+      padding-top: 20px;
+      border-top: 1px solid var(--border);
+      font-size: 13px;
+      line-height: 1.58;
+      color: var(--muted-ink);
+    }
+
+    .proof-endmatter h3 {
+      margin: 0 0 10px;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--ink);
+      font-family: "Inter", -apple-system, sans-serif;
+    }
+
+    .proof-endmatter ol {
+      margin: 0 0 18px;
+      padding-left: 20px;
+    }
+
+    .proof-endmatter li {
+      margin-bottom: 6px;
+    }
+
+    .bib-entry {
+      padding-left: 22px;
+      text-indent: -22px;
+      margin-bottom: 7px;
+      color: var(--ink);
+    }
+
+    /* Spotlight pulse when clicking a Pre-Flight jump item */
+    @keyframes spotlightPulse {
+      0% { box-shadow: 0 0 0 0 rgba(29, 78, 216, 0.35); background: var(--selection); }
+      70% { box-shadow: 0 0 0 6px rgba(29, 78, 216, 0); background: var(--selection); }
+      100% { box-shadow: 0 0 0 0 rgba(29, 78, 216, 0); }
+    }
+
+    .spotlight-target {
+      border-radius: 4px;
+      animation: spotlightPulse 1100ms ease-out;
+    }
+
+    /* 5B. Substack Newsletter Proof (fixed light email/web surface like folio-typo::block_raster) */
+    .substack-sheet {
+      max-width: 680px;
+      margin: 0 auto;
+      background: var(--substack-paper);
+      color: var(--substack-ink);
+      border: 1px solid var(--substack-border);
+      border-radius: 10px;
+      box-shadow: var(--sheet-shadow);
+      overflow: hidden;
+    }
+
+    .substack-envelope {
+      padding: 12px 24px;
+      background: #f8f7f5;
+      border-bottom: 1px solid #e6e6e6;
+      font-size: 12px;
+      color: #555555;
+      display: grid;
+      grid-template-columns: auto 1fr;
+      gap: 4px 12px;
+    }
+
+    .substack-envelope dt {
+      color: #595959;
+      font-weight: 600;
+    }
+    .substack-envelope dd {
+      margin: 0;
+      color: #242424;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .substack-body {
+      padding: 34px 48px 42px;
+    }
+
+    .substack-pub-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-bottom: 18px;
+      margin-bottom: 24px;
+      border-bottom: 1px solid #ececec;
+      font-size: 13px;
+      font-weight: 700;
+      color: #1a1a1a;
+    }
+
+    .substack-badge {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--substack-brand);
+      background: #fff1ea;
+      padding: 4px 9px;
+      border-radius: 4px;
+    }
+
+    .substack-title {
+      margin: 0 0 10px;
+      font-size: 30px;
+      line-height: 1.18;
+      letter-spacing: -0.02em;
+      font-weight: 700;
+      color: #1a1a1a;
+    }
+
+    .substack-subtitle {
+      margin: 0 0 18px;
+      font-size: 17px;
+      line-height: 1.48;
+      color: #666666;
+    }
+
+    .substack-meta {
+      font-size: 12.5px;
+      color: #595959;
+      margin-bottom: 24px;
+    }
+
+    .substack-prose {
+      font-size: 16px;
+      line-height: 1.72;
+      color: #1f1f1f;
+    }
+
+    .substack-prose p {
+      margin: 0 0 18px;
+    }
+
+    .raster-frame {
+      margin: 22px 0;
+      border: 1px solid #dcdcdc;
+      border-radius: 6px;
+      background: #ffffff;
+      overflow: hidden;
+    }
+
+    .raster-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 14px;
+      background: #f5f5f5;
+      border-bottom: 1px solid #e4e4e4;
+      font-size: 12px;
+      color: #525252;
+      font-family: "Inter", sans-serif;
+    }
+
+    .substack-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+      color: #1a1a1a;
+      font-family: "Inter", sans-serif;
+    }
+    .substack-table th,
+    .substack-table td {
+      padding: 8px 12px;
+      border-bottom: 1px solid #e5e5e5;
+      text-align: left;
+    }
+    .substack-table th {
+      background: #f7f7f7;
+      font-weight: 600;
+    }
+    .substack-table tr:last-child td {
+      border-bottom: none;
+    }
+    .substack-table .num {
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .substack-unicode-math {
+      font-family: "Charter", Georgia, serif;
+      background: #f4f4f2;
+      padding: 1px 5px;
+      border-radius: 3px;
+      font-size: 0.94em;
+    }
+
+    .substack-footnotes {
+      margin-top: 28px;
+      padding-top: 16px;
+      border-top: 1px solid #e6e6e6;
+      font-size: 13px;
+      color: #555555;
+    }
+
+    .substack-footnotes ol {
+      margin: 8px 0 0;
+      padding-left: 18px;
+    }
+
+    .substack-footnotes li {
+      margin-bottom: 6px;
+    }
+
+    /* 5C. Book Print Proof (6x9 Trade / A5 physical pages) */
+    .book-spread {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 28px;
+    }
+
+    .book-page {
+      width: 576px; /* 6in at 96dpi */
+      min-height: 820px;
+      background: var(--print-paper);
+      color: var(--print-ink);
+      border: 1px solid var(--print-border);
+      box-shadow: var(--sheet-shadow);
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      padding: 58px 68px 54px 76px;
+      transition: width 180ms ease, padding 180ms ease;
+    }
+
+    .book-page.a5 {
+      width: 520px;
+      min-height: 736px;
+      padding: 52px 58px 48px 66px;
+    }
+
+    .book-page.verso {
+      padding: 58px 76px 54px 68px;
+    }
+    .book-page.a5.verso {
+      padding: 52px 66px 48px 58px;
+    }
+
+    /* Optional margin guide hairlines */
+    .book-margin-box {
+      position: absolute;
+      inset: 58px 68px 54px 76px;
+      border: 1px dashed rgba(29, 78, 216, 0.35);
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 140ms ease;
+    }
+    .book-page.verso .book-margin-box {
+      inset: 58px 76px 54px 68px;
+    }
+    .book-page.a5 .book-margin-box {
+      inset: 52px 58px 48px 66px;
+    }
+    .book-page.a5.verso .book-margin-box {
+      inset: 52px 66px 48px 58px;
+    }
+    .show-guides .book-margin-box {
+      opacity: 1;
+    }
+
+    /* Subtle pressroom corner crop marks */
+    .crop-mark {
+      position: absolute;
+      width: 12px;
+      height: 12px;
+      pointer-events: none;
+      opacity: 0.45;
+    }
+    .crop-tl { top: 10px; left: 10px; border-top: 1px solid var(--print-muted); border-left: 1px solid var(--print-muted); }
+    .crop-tr { top: 10px; right: 10px; border-top: 1px solid var(--print-muted); border-right: 1px solid var(--print-muted); }
+    .crop-bl { bottom: 10px; left: 10px; border-bottom: 1px solid var(--print-muted); border-left: 1px solid var(--print-muted); }
+    .crop-br { bottom: 10px; right: 10px; border-bottom: 1px solid var(--print-muted); border-right: 1px solid var(--print-muted); }
+
+    .book-running-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      font-size: 11px;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      color: var(--print-muted);
+      margin-bottom: 24px;
+      min-height: 16px;
+    }
+
+    .book-chapter-drop {
+      margin-top: 34px;
+      margin-bottom: 28px;
+    }
+
+    .book-title {
+      margin: 0 0 12px;
+      font-size: 25px;
+      line-height: 1.22;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      color: var(--print-ink);
+    }
+
+    .book-subtitle {
+      margin: 0;
+      font-size: 13.5px;
+      line-height: 1.5;
+      font-style: italic;
+      color: var(--print-muted);
+    }
+
+    .book-prose {
+      flex: 1;
+      font-size: 13.2px;
+      line-height: 1.62;
+      text-align: justify;
+      hyphens: auto;
+      color: var(--print-ink);
+    }
+
+    .book-prose p {
+      margin: 0;
+      text-indent: 1.5em;
+    }
+
+    .book-prose p.first-para {
+      text-indent: 0;
+    }
+
+    .book-prose h2 {
+      margin: 22px 0 8px;
+      font-size: 14px;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      text-align: left;
+      text-indent: 0;
+    }
+
+    .book-footnotes {
+      margin-top: 24px;
+      padding-top: 10px;
+      border-top: 1px solid var(--print-border);
+      font-size: 11.5px;
+      line-height: 1.5;
+      color: var(--print-muted);
+      text-align: left;
+    }
+
+    .book-footnotes p {
+      margin: 0 0 5px;
+      text-indent: 0;
+    }
+
+    .book-folio {
+      margin-top: 22px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11.5px;
+      color: var(--print-muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .book-folio-center {
+      margin: 0 auto;
+    }
+
+    /* 5D. Screenplay PDF Proof (US Letter, Courier 12pt, 1.5" left / 1" right) */
+    .screenplay-page {
+      width: 680px;
+      min-height: 880px;
+      margin: 0 auto;
+      background: var(--print-paper);
+      color: #141414;
+      border: 1px solid var(--print-border);
+      box-shadow: var(--sheet-shadow);
+      padding: 58px 72px 64px 112px;
+      font-size: 13px;
+      line-height: 1.38;
+      position: relative;
+    }
+
+    .sp-page-num {
+      position: absolute;
+      top: 32px;
+      right: 72px;
+      font-size: 12.5px;
+      color: #3a3a3a;
+    }
+
+    .sp-header-note {
+      font-size: 12px;
+      color: #595959;
+      margin-bottom: 22px;
+      border-bottom: 1px solid #e4e0d8;
+      padding-bottom: 8px;
+      font-family: "Inter", sans-serif;
+    }
+
+    .sp-slug {
+      font-weight: 700;
+      text-transform: uppercase;
+      margin: 20px 0 12px;
+    }
+
+    .sp-action {
+      margin: 0 0 14px;
+    }
+
+    .sp-char {
+      margin: 14px 0 0 165px;
+      text-transform: uppercase;
+    }
+
+    .sp-paren {
+      margin: 0 0 0 122px;
+    }
+
+    .sp-dialog {
+      margin: 0 92px 12px 76px;
+    }
+
+    .sp-trans {
+      margin: 18px 0 10px;
+      text-align: right;
+      text-transform: uppercase;
+    }
+
+    /* 5E. Standard.site Card & Live ATProto Record Proof */
+    .card-proof-wrap {
+      max-width: 640px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    .standard-card {
+      background: var(--paper);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      box-shadow: var(--sheet-shadow);
+    }
+
+    .standard-card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 13px 18px;
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted-ink);
+    }
+
+    .standard-card-author {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      color: var(--ink);
+      font-weight: 600;
+    }
+
+    .standard-card-cover {
+      border-bottom: 1px solid var(--border);
+      background: var(--paper-recessed);
+    }
+    .standard-card-cover.hidden {
+      display: none;
+    }
+
+    .standard-card-body {
+      padding: 20px 22px 18px;
+    }
+
+    .standard-card-title {
+      margin: 0 0 8px;
+      font-size: 21px;
+      line-height: 1.25;
+      letter-spacing: -0.02em;
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    .standard-card-desc {
+      margin: 0 0 16px;
+      font-size: 14px;
+      line-height: 1.55;
+      color: var(--muted-ink);
+    }
+
+    .standard-card-footer {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+      font-size: 11.5px;
+      color: var(--muted-ink);
+    }
+
+    .record-inspector {
+      background: var(--paper);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+
+    .record-inspector-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 16px;
+      background: var(--chrome-bg);
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+
+    .record-json {
+      margin: 0;
+      padding: 14px 16px;
+      background: var(--code-bg);
+      color: var(--ink);
+      font-size: 11.5px;
+      line-height: 1.55;
+      overflow-x: auto;
+      white-space: pre;
+    }
+
+    /* =========================================================================
+       6. Right Production & Pre-Flight Inspector Rail
+       ========================================================================= */
+    .inspector-rail {
+      flex: 0 0 420px;
+      display: flex;
+      flex-direction: column;
+      background: var(--chrome-bg);
+      border-left: 1px solid var(--border);
+      min-height: 0;
+      position: relative;
+    }
+
+    .inspector-scroll {
+      flex: 1;
+      overflow-y: auto;
+      min-height: 0;
+    }
+
+    .inspector-band {
+      padding: 16px 18px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .inspector-band:last-child {
+      border-bottom: none;
+    }
+
+    .band-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+
+    .band-title {
+      margin: 0;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink);
+      letter-spacing: -0.005em;
+    }
+
+    .band-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    /* Form Controls */
+    .field-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .field-label-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--muted-ink);
+    }
+
+    .field-label {
+      font-weight: 500;
+      color: var(--muted-ink);
+    }
+
+    .field-hint {
+      font-size: 12px;
+      color: var(--muted-ink);
+    }
+
+    .text-input,
+    .textarea-input,
+    .select-input {
+      width: 100%;
+      background: var(--paper);
+      color: var(--ink);
+      border: 1px solid var(--border-strong);
+      border-radius: 6px;
+      padding: 7px 9px;
+      font-size: 12.5px;
+      line-height: 1.4;
+      transition: border-color 120ms ease, box-shadow 120ms ease;
+    }
+
+    .text-input:focus,
+    .textarea-input:focus,
+    .select-input:focus {
+      outline: none;
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px var(--selection);
+    }
+
+    .textarea-input {
+      resize: vertical;
+      min-height: 54px;
+    }
+
+    .slug-input-wrap {
+      display: flex;
+      align-items: center;
+      background: var(--paper);
+      border: 1px solid var(--border-strong);
+      border-radius: 6px;
+      overflow: hidden;
+      transition: border-color 120ms ease, box-shadow 120ms ease;
+    }
+
+    .slug-input-wrap:focus-within {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px var(--selection);
+    }
+
+    .slug-prefix {
+      padding: 7px 0 7px 9px;
+      color: var(--muted-ink);
+      font-size: 12px;
+      user-select: none;
+    }
+
+    .slug-input-wrap input {
+      border: none;
+      background: transparent;
+      padding: 7px 9px 7px 2px;
+      width: 100%;
+      font-size: 12px;
+    }
+
+    .slug-input-wrap input:focus {
+      outline: none;
+    }
+
+    .slug-url-preview {
+      font-size: 12px;
+      color: var(--muted-ink);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      margin-top: 2px;
+    }
+
+    /* Tag Chips Input */
+    .tags-editor {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 5px;
+      padding: 5px 7px;
+      background: var(--paper);
+      border: 1px solid var(--border-strong);
+      border-radius: 6px;
+      min-height: 34px;
+    }
+
+    .tags-editor:focus-within {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px var(--selection);
+    }
+
+    .tag-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 6px 2px 8px;
+      border-radius: 99px;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      font-size: 11.5px;
+      color: var(--ink);
+    }
+
+    .tag-chip button {
+      border: none;
+      background: transparent;
+      color: var(--muted-ink);
+      padding: 0;
+      width: 14px;
+      height: 14px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 50%;
+      cursor: pointer;
+    }
+    .tag-chip button:hover {
+      background: var(--border);
+      color: var(--ink);
+    }
+
+    .tag-text-input {
+      border: none;
+      background: transparent;
+      flex: 1;
+      min-width: 72px;
+      font-size: 12px;
+      padding: 2px 3px;
+    }
+    .tag-text-input:focus {
+      outline: none;
+    }
+
+    /* Pre-Flight Checklist */
+    .readiness-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 9px;
+      border-radius: 99px;
+      font-size: 11.5px;
+      font-weight: 600;
+    }
+    .readiness-pill.pending {
+      background: var(--warning-bg);
+      color: var(--warning);
+      border: 1px solid var(--warning-border);
+    }
+    .readiness-pill.ready {
+      background: var(--success-bg);
+      color: var(--success);
+      border: 1px solid var(--success-border);
+    }
+
+    .preflight-list {
+      display: flex;
+      flex-direction: column;
+      border-top: 1px solid var(--border);
+      margin: 0 -18px;
+    }
+
+    .preflight-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 10px 18px;
+      border-bottom: 1px solid var(--border);
+      transition: background-color 120ms ease;
+    }
+    .preflight-row:last-child {
+      border-bottom: none;
+    }
+    .preflight-row:hover {
+      background: var(--row-hover);
+    }
+
+    .preflight-icon {
+      flex: 0 0 18px;
+      height: 18px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      margin-top: 1px;
+    }
+    .preflight-icon.warn { color: var(--warning); }
+    .preflight-icon.error { color: var(--danger); }
+    .preflight-icon.pass { color: var(--success); }
+    .preflight-icon.info { color: var(--muted-ink); }
+
+    .preflight-main {
+      flex: 1;
+      min-width: 0;
+      cursor: pointer;
+    }
+
+    .preflight-name {
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--ink);
+      line-height: 1.35;
+    }
+
+    .preflight-row.resolved .preflight-name {
+      color: var(--muted-ink);
+    }
+
+    .preflight-detail {
+      font-size: 12px;
+      color: var(--muted-ink);
+      margin-top: 2px;
+      line-height: 1.45;
+    }
+
+    .preflight-cta {
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    /* Destinations List */
+    .dest-group-label {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted-ink);
+      padding: 10px 0 6px;
+    }
+
+    .dest-group-label:first-of-type {
+      padding-top: 0;
+    }
+
+    .dest-list {
+      display: flex;
+      flex-direction: column;
+      margin: 0 -18px 8px;
+      border-top: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .dest-list:last-child {
+      margin-bottom: 0;
+    }
+
+    .dest-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 10px 18px;
+      border-bottom: 1px solid var(--border);
+      transition: background-color 120ms ease;
+    }
+    .dest-row:last-child {
+      border-bottom: none;
+    }
+    .dest-row:hover {
+      background: var(--row-hover);
+    }
+
+    .dest-check {
+      margin: 4px 0 0;
+      width: 15px;
+      height: 15px;
+      accent-color: var(--accent);
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .dest-icon {
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--paper);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--ink);
+      flex-shrink: 0;
+      margin-top: 1px;
+    }
+
+    .dest-info {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .dest-name-line {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .dest-name {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+
+    .driver-tag {
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--muted-ink);
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      padding: 2px 6px;
+      border-radius: 4px;
+    }
+
+    .dest-sub {
+      font-size: 12px;
+      color: var(--muted-ink);
+      margin-top: 2px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .dest-sync-line {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 4px;
+      font-size: 11.5px;
+      color: var(--muted-ink);
+    }
+
+    .sync-badge {
+      padding: 2px 7px;
+      border-radius: 4px;
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .sync-badge.update {
+      background: var(--selection);
+      color: var(--accent);
+    }
+    .sync-badge.new-post {
+      background: var(--code-bg);
+      color: var(--muted-ink);
+    }
+
+    .dest-controls-inline {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-top: 7px;
+      flex-wrap: wrap;
+    }
+
+    .format-chip {
+      border: 1px solid var(--border-strong);
+      background: var(--paper);
+      color: var(--muted-ink);
+      border-radius: 5px;
+      padding: 3px 8px;
+      font-size: 11px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+    }
+    .format-chip[aria-pressed="true"] {
+      background: var(--selection);
+      border-color: var(--accent);
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    .fallback-select {
+      font-size: 11px;
+      padding: 3px 6px;
+      border-radius: 5px;
+      background: var(--paper);
+      border: 1px solid var(--border-strong);
+      color: var(--ink);
+      width: auto;
+    }
+
+    .substack-notice-band {
+      margin-top: 10px;
+      padding: 9px 11px;
+      border-radius: 6px;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted-ink);
+      line-height: 1.48;
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+    }
+    .substack-notice-band.hidden {
+      display: none;
+    }
+
+    .local-formats-muted .format-chip {
+      opacity: 0.52;
+    }
+    .local-formats-muted .format-chip:hover {
+      opacity: 0.9;
+    }
+
+    /* Footer Publish Bar */
+    .inspector-footer {
+      flex: 0 0 auto;
+      padding: 13px 18px 14px;
+      background: var(--chrome-bg);
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .footer-summary-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--muted-ink);
+    }
+
+    .footer-action-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .footer-action-row .btn-primary {
+      flex: 1;
+    }
+
+    /* =========================================================================
+       7. Publish Progress & Confirmation Receipt Panel (Inside Right Rail)
+       ========================================================================= */
+    .receipt-panel {
+      display: none;
+      flex: 1;
+      flex-direction: column;
+      min-height: 0;
+    }
+
+    .inspector-rail.is-receipt .inspector-scroll,
+    .inspector-rail.is-receipt .inspector-footer {
+      display: none;
+    }
+
+    .inspector-rail.is-receipt .receipt-panel {
+      display: flex;
+    }
+
+    .receipt-head {
+      padding: 16px 18px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .receipt-head-title {
+      margin: 0;
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+
+    .receipt-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 16px 18px;
+    }
+
+    .pipeline-steps {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding-bottom: 14px;
+      margin-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .pipeline-step {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      font-size: 12px;
+      color: var(--muted-ink);
+    }
+    .pipeline-step.active {
+      color: var(--ink);
+      font-weight: 500;
+    }
+    .pipeline-step.done {
+      color: var(--success);
+    }
+
+    .step-spinner {
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      border: 1.5px solid var(--border-strong);
+      border-top-color: var(--accent);
+      animation: spin 650ms linear infinite;
+      flex-shrink: 0;
+    }
+
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+
+    .receipt-list {
+      display: flex;
+      flex-direction: column;
+      margin: 0 -18px;
+      border-top: 1px solid var(--border);
+    }
+
+    .receipt-item {
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      opacity: 1;
+      transition: opacity 200ms ease, transform 200ms ease;
+    }
+
+    .receipt-item-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .receipt-item-name {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+
+    .receipt-status {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 99px;
+    }
+    .receipt-status.running {
+      background: var(--selection);
+      color: var(--accent);
+    }
+    .receipt-status.done {
+      background: var(--success-bg);
+      color: var(--success);
+    }
+
+    .copy-line {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      background: var(--paper);
+      border: 1px solid var(--border);
+      font-size: 11.5px;
+    }
+
+    .copy-line-text {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--ink);
+    }
+
+    .at-uri-pill {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: 99px;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      font-size: 11px;
+      color: var(--muted-ink);
+    }
+
+    .at-uri-pill span {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .copy-btn {
+      border: none;
+      background: transparent;
+      color: var(--accent);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 6px;
+      border-radius: 4px;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .copy-btn:hover {
+      background: var(--selection);
+    }
+
+    .receipt-foot {
+      padding: 12px 18px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    /* =========================================================================
+       8. Collapsible Design Rationale Drawer
+       ========================================================================= */
+    .drawer-backdrop {
+      position: fixed;
+      inset: 0;
+      background: var(--backdrop);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 180ms ease;
+      z-index: 40;
+    }
+    .drawer-backdrop.open {
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    .rationale-drawer {
+      position: fixed;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      width: min(520px, 92vw);
+      background: var(--paper);
+      border-left: 1px solid var(--border);
+      box-shadow: var(--drawer-shadow);
+      transform: translateX(100%);
+      transition: transform 220ms cubic-bezier(0.16, 1, 0.3, 1);
+      z-index: 50;
+      display: flex;
+      flex-direction: column;
+    }
+    .rationale-drawer.open {
+      transform: translateX(0);
+    }
+
+    .drawer-header {
+      padding: 16px 22px;
+      border-bottom: 1px solid var(--border);
+      background: var(--chrome-bg);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .drawer-title {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+
+    .drawer-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 22px 24px 36px;
+      color: var(--ink);
+      font-size: 13px;
+      line-height: 1.62;
+    }
+
+    .drawer-body h3 {
+      margin: 22px 0 8px;
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+    .drawer-body h3:first-child {
+      margin-top: 0;
+    }
+
+    .drawer-body p {
+      margin: 0 0 12px;
+      color: var(--muted-ink);
+    }
+
+    .driver-map {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 12px 0 18px;
+      font-size: 12px;
+      border: 1px solid var(--border);
+    }
+
+    .driver-map th,
+    .driver-map td {
+      padding: 8px 10px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+
+    .driver-map th {
+      background: var(--chrome-bg);
+      color: var(--ink);
+      font-weight: 600;
+    }
+
+    .driver-map td {
+      color: var(--muted-ink);
+    }
+
+    .driver-map code {
+      font-family: "iA Writer Mono", ui-monospace, monospace;
+      font-size: 11px;
+      color: var(--ink);
+      background: var(--code-bg);
+      padding: 1px 4px;
+      border-radius: 3px;
+    }
+
+    .drawer-pref-row {
+      margin-top: 18px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 12px;
+      color: var(--ink);
+    }
+
+    /* Toast Feedback */
+    .studio-toast {
+      position: fixed;
+      bottom: 20px;
+      left: 50%;
+      transform: translateX(-50%) translateY(10px);
+      background: var(--ink);
+      color: var(--paper);
+      padding: 8px 14px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 500;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 150ms ease, transform 150ms ease;
+      z-index: 60;
+    }
+    .studio-toast.show {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
+
+    /* =========================================================================
+       9. Reduce Motion & Responsive Breakpoints
+       ========================================================================= */
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
+      }
+    }
+
+    html.reduce-motion *,
+    html.reduce-motion *::before,
+    html.reduce-motion *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+
+    @media (max-width: 1140px) {
+      .studio-topbar {
+        flex-wrap: wrap;
+        height: auto;
+        flex: 0 0 auto;
+        padding: 8px 12px;
+      }
+      .topbar-center {
+        order: 3;
+        width: 100%;
+        justify-content: flex-start;
+        overflow-x: auto;
+      }
+      .studio-workspace {
+        flex-direction: column;
+        overflow-y: auto;
+      }
+      .proof-desk {
+        overflow: visible;
+      }
+      .proof-stage {
+        overflow: visible;
+        padding: 20px 16px 32px;
+      }
+      .inspector-rail {
+        flex: none;
+        width: 100%;
+        border-left: none;
+        border-top: 1px solid var(--border);
+      }
+      .book-page,
+      .screenplay-page {
+        width: 100%;
+        min-height: auto;
+        padding: 36px 28px;
+      }
+      .web-body-wrap,
+      .substack-body {
+        padding: 24px 22px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="studio-shell">
+    <!-- Top Chrome Bar -->
+    <header class="studio-topbar" aria-label="Publishing Studio navigation">
+      <div class="topbar-left">
+        <button type="button" class="btn btn-subtle" id="back-to-editor" title="Return to Manuscript">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M10 3.5L5.5 8 10 12.5" />
+          </svg>
+          Manuscript
+        </button>
+        <span class="topbar-divider" aria-hidden="true"></span>
+        <div class="studio-title-group">
+          <h1 class="studio-title">Publishing Studio</h1>
+          <span class="doc-filename mono">quiet-mechanics-of-the-page.md</span>
+        </div>
+      </div>
+
+      <div class="topbar-center">
+        <div class="segmented" role="tablist" aria-label="Proof format">
+          <button type="button" role="tab" id="tab-web" aria-selected="true" data-format="web">Web Essay</button>
+          <button type="button" role="tab" id="tab-substack" aria-selected="false" data-format="substack">Substack</button>
+          <button type="button" role="tab" id="tab-book" aria-selected="false" data-format="book">6&times;9 Book PDF</button>
+          <button type="button" role="tab" id="tab-screenplay" aria-selected="false" data-format="screenplay">Screenplay PDF</button>
+          <button type="button" role="tab" id="tab-card" aria-selected="false" data-format="card">Standard.site Card</button>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="theme-switcher" role="tablist" aria-label="Paper theme">
+          <button type="button" role="tab" class="theme-btn" data-theme-set="paper-light" aria-selected="true" title="Paper Light">
+            <span class="swatch swatch-light" aria-hidden="true"></span>Paper
+          </button>
+          <button type="button" role="tab" class="theme-btn" data-theme-set="warm-sepia" aria-selected="false" title="Warm Sepia">
+            <span class="swatch swatch-sepia" aria-hidden="true"></span>Sepia
+          </button>
+          <button type="button" role="tab" class="theme-btn" data-theme-set="dark-ink" aria-selected="false" title="Dark Ink">
+            <span class="swatch swatch-dark" aria-hidden="true"></span>Dark
+          </button>
+          <button type="button" role="tab" class="theme-btn" data-theme-set="oled-black" aria-selected="false" title="OLED Black">
+            <span class="swatch swatch-oled" aria-hidden="true"></span>OLED
+          </button>
+        </div>
+
+        <button type="button" class="btn btn-secondary btn-compact" id="open-rationale" aria-expanded="false" aria-controls="rationale-drawer">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2.5 3.5h4.2c1 0 1.8.8 1.8 1.8v7.7c0-.8-.7-1.5-1.5-1.5H2.5v-8z" />
+            <path d="M13.5 3.5H9.3c-1 0-1.8.8-1.8 1.8v7.7c0-.8.7-1.5 1.5-1.5h4.5v-8z" />
+          </svg>
+          Design rationale
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Workbench -->
+    <main class="studio-workspace">
+      <!-- Left: Live Proofing Desk -->
+      <section class="proof-desk" aria-label="Live publication proof">
+        <div class="proof-subbar">
+          <div class="proof-subbar-left">
+            <span class="proof-spec" id="proof-spec-label">Web Essay · site.standard.document · 65ch reading measure</span>
+            <div class="book-controls" id="book-controls">
+              <div class="mini-seg" role="group" aria-label="Book trim size">
+                <button type="button" id="trim-6x9" aria-pressed="true">6&times;9 Trade</button>
+                <button type="button" id="trim-a5" aria-pressed="false">A5</button>
+              </div>
+              <label class="inline-toggle">
+                <input type="checkbox" id="toggle-guides" />
+                Margin guides
+              </label>
+            </div>
+          </div>
+
+          <div class="proof-subbar-right">
+            <label class="inline-toggle" id="cover-toggle-wrap">
+              <input type="checkbox" id="toggle-cover" checked />
+              Cover plate
+            </label>
+            <span class="tabular" id="word-telemetry">1,384 words · 6 min read</span>
+          </div>
+        </div>
+
+        <div class="proof-stage" id="proof-stage">
+          <!-- Format 1: Web Essay (ATProto / Leaflet / Offprint / GreenGale) -->
+          <article class="proof-view active" id="view-web" aria-label="Web Essay proof">
+            <div class="web-sheet">
+              <div class="web-masthead">
+                <div class="web-pub-id">
+                  <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="3" y="3" width="14" height="14" rx="3" />
+                    <path d="M6.5 7.5h7M6.5 10.5h5M6.5 13.5h3.5" />
+                  </svg>
+                  <span>Field Notes</span>
+                </div>
+                <span class="web-canonical-bar mono" data-bind="canonical-url">fieldnotes.offprint.app/essays/quiet-mechanics-of-the-page</span>
+              </div>
+
+              <div class="web-body-wrap">
+                <figure class="cover-figure" id="web-cover-figure">
+                  <!-- Crisp geometric Van de Graaf page-proportion diagram (pure geometry) -->
+                  <svg class="cover-svg" viewBox="0 0 640 242" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" id="web-cover-svg" aria-label="">
+                    <rect width="640" height="242" fill="var(--paper-recessed)" />
+                    <!-- Spread outer border -->
+                    <rect x="110" y="22" width="420" height="182" fill="var(--paper)" stroke="var(--border-strong)" stroke-width="1.2" />
+                    <!-- Spine center line -->
+                    <line x1="320" y1="22" x2="320" y2="204" stroke="var(--border-strong)" stroke-width="1.2" />
+                    <!-- Van de Graaf construction diagonals -->
+                    <line x1="110" y1="204" x2="320" y2="22" stroke="var(--dimmed-ink)" stroke-width="0.9" stroke-dasharray="4 3" />
+                    <line x1="320" y1="22" x2="530" y2="204" stroke="var(--dimmed-ink)" stroke-width="0.9" stroke-dasharray="4 3" />
+                    <line x1="110" y1="204" x2="530" y2="22" stroke="var(--dimmed-ink)" stroke-width="0.9" />
+                    <line x1="530" y1="204" x2="110" y2="22" stroke="var(--dimmed-ink)" stroke-width="0.9" />
+                    <!-- Verso and recto harmonious text blocks -->
+                    <rect x="156" y="43" width="140" height="122" fill="var(--selection)" fill-opacity="0.58" stroke="var(--accent)" stroke-width="1.2" />
+                    <rect x="344" y="43" width="140" height="122" fill="var(--selection)" fill-opacity="0.58" stroke="var(--accent)" stroke-width="1.2" />
+                    <!-- Simulated text measure rules inside text blocks -->
+                    <g stroke="var(--accent)" stroke-opacity="0.45" stroke-width="1">
+                      <line x1="168" y1="62" x2="284" y2="62" />
+                      <line x1="168" y1="74" x2="284" y2="74" />
+                      <line x1="168" y1="86" x2="270" y2="86" />
+                      <line x1="168" y1="104" x2="284" y2="104" />
+                      <line x1="168" y1="116" x2="284" y2="116" />
+                      <line x1="168" y1="128" x2="262" y2="128" />
+                      <line x1="168" y1="140" x2="278" y2="140" />
+                      <line x1="356" y1="62" x2="472" y2="62" />
+                      <line x1="356" y1="74" x2="472" y2="74" />
+                      <line x1="356" y1="86" x2="458" y2="86" />
+                      <line x1="356" y1="104" x2="472" y2="104" />
+                      <line x1="356" y1="116" x2="472" y2="116" />
+                      <line x1="356" y1="128" x2="466" y2="128" />
+                      <line x1="356" y1="140" x2="444" y2="140" />
+                    </g>
+                    <!-- Ratio ticks -->
+                    <circle cx="320" cy="113" r="2.5" fill="var(--accent)" />
+                    <circle cx="296" cy="43" r="2.5" fill="var(--accent)" />
+                    <circle cx="344" cy="43" r="2.5" fill="var(--accent)" />
+                    <text x="110" y="224" fill="var(--muted-ink)" font-family="ui-monospace, monospace" font-size="10">MARGINS 2 : 3 : 4 : 6</text>
+                    <text x="530" y="224" text-anchor="end" fill="var(--muted-ink)" font-family="ui-monospace, monospace" font-size="10">6 &times; 9 IN TRADE SPREAD</text>
+                  </svg>
+                  <figcaption class="cover-figcaption">
+                    <span id="web-cover-alt-caption">No alt-text assigned for ATProto image blob</span>
+                    <span class="alt-status-pill missing" id="web-cover-alt-pill">Missing alt</span>
+                  </figcaption>
+                </figure>
+
+                <h1 class="proof-article-title serif" data-bind="title">The Quiet Mechanics of the Printed Page</h1>
+                <p class="proof-article-subtitle serif" data-bind="subtitle">Why margin proportion, line breaking, and optical rhythm still decide whether readers trust digital prose.</p>
+
+                <div class="proof-byline">
+                  <span>Alexis Purslane · 14 Dec 2026 · <span class="tabular" data-bind="reading-time">6 min read</span></span>
+                  <div class="proof-tags" data-bind="tags"></div>
+                </div>
+
+                <div class="essay-prose serif">
+                  <p>
+                    Readers judge the weight of an essay in less than a second, long before the opening argument closes. Good digital
+                    <span class="spell-mark" id="web-spell-target" data-jump-fix="spell" title="Spelling alert: click Fix in Pre-Flight">typeseting</span>
+                    borrows its calm from five centuries of bookmaking: generous outer margins, balanced line lengths, and rag rhythm that does not catch the eye.<sup class="fn-ref">1</sup>
+                  </p>
+
+                  <p>
+                    In a 6&times;9 trade book, the text block never floats at random inside the trim edge. Classical page canons hold the outer margin to a constant proportion of the inner gutter, expressed cleanly as
+                    <span class="inline-math">m<sub>outer</sub> = &phi; &middot; m<sub>inner</sub></span>, so the facing spread opens as one unified field rather than two crowded columns. Recent measurements of sustained reading speed confirm that uneven word spacing tires readers faster than tight leading
+                    <span class="cite-unresolved" id="web-cite-target" data-jump-fix="citation" title="Unresolved citation key">[@keller2024]</span>.
+                  </p>
+
+                  <h2>Measure and margin budgets across formats</h2>
+
+                  <p>
+                    Publishing a single manuscript across open web feeds, email newsletters, and physical trade editions forces each surface to adapt its measure without mutating the underlying text.<sup class="fn-ref">2</sup>
+                  </p>
+
+                  <div class="essay-table-wrap" id="web-table-target">
+                    <table class="essay-table">
+                      <thead>
+                        <tr>
+                          <th>Edition surface</th>
+                          <th>Measure</th>
+                          <th class="num">Line height</th>
+                          <th class="num">Outer margin</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <tr>
+                          <td>ATProto Web Essay</td>
+                          <td>62&ndash;68 ch</td>
+                          <td class="num">1.72</td>
+                          <td class="num">48 px</td>
+                        </tr>
+                        <tr>
+                          <td>Substack Newsletter</td>
+                          <td>60&ndash;64 ch</td>
+                          <td class="num">1.68</td>
+                          <td class="num">40 px</td>
+                        </tr>
+                        <tr>
+                          <td>6&times;9 Trade Book PDF</td>
+                          <td>58&ndash;64 ch</td>
+                          <td class="num">1.46</td>
+                          <td class="num">0.85 in</td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <blockquote>
+                    A page should feel settled before the reader begins the first sentence. When margins and hyphens do their work quietly, the prose carries the whole room.
+                  </blockquote>
+
+                  <p>
+                    Separating manuscript intent from target rendering lets a writer proof every destination before a single record leaves the machine. One canonical source produces clean UTF-8 facets for decentralized sites, light-paper PNG tables for email clients, and justified running-header pages for print.
+                  </p>
+                </div>
+
+                <footer class="proof-endmatter serif">
+                  <h3>Notes</h3>
+                  <ol>
+                    <li>Knuth-Plass total-fit line breaking minimizes raggedness across the whole paragraph rather than greedily breaking line by line.</li>
+                    <li>Folio exports a single shared <span class="mono">CommonPublishDoc</span> intermediate representation across all ATProto and Substack drivers.</li>
+                  </ol>
+                  <h3>References</h3>
+                  <div id="web-bibliography">
+                    <p class="bib-entry">Bringhurst, R. (2012). <em>The Elements of Typographic Style</em> (4th ed.). Seattle: Hartley &amp; Marks.</p>
+                    <p class="bib-entry" id="web-bib-keller" style="display: none;">Keller, M. (2024). <em>Optical Rhythm in Digital Typesetting</em>. Basel: Typographische Monatsbl&auml;tter.</p>
+                  </div>
+                </footer>
+              </div>
+            </div>
+          </article>
+
+          <!-- Format 2: Substack Newsletter Proof -->
+          <article class="proof-view" id="view-substack" aria-label="Substack Newsletter proof">
+            <div class="substack-sheet">
+              <dl class="substack-envelope">
+                <dt>From</dt>
+                <dd>Quiet Press &lt;quietpress.substack.com&gt;</dd>
+                <dt>Subject</dt>
+                <dd data-bind="title">The Quiet Mechanics of the Printed Page</dd>
+                <dt>Preview</dt>
+                <dd data-bind="subtitle">Why margin proportion, line breaking, and optical rhythm still decide whether readers trust digital prose.</dd>
+              </dl>
+
+              <div class="substack-body">
+                <div class="substack-pub-header">
+                  <span>Quiet Press</span>
+                  <span class="substack-badge" id="substack-mode-pill">Draft preview · ProseMirror v1</span>
+                </div>
+
+                <h1 class="substack-title serif" data-bind="title">The Quiet Mechanics of the Printed Page</h1>
+                <p class="substack-subtitle serif" data-bind="subtitle">Why margin proportion, line breaking, and optical rhythm still decide whether readers trust digital prose.</p>
+                <div class="substack-meta">Alexis Purslane · 14 Dec 2026 · <span class="tabular" data-bind="reading-time">6 min read</span></div>
+
+                <figure class="cover-figure" id="substack-cover-figure" style="border-color: #e4e4e4; background: #faf9f7;">
+                  <svg class="cover-svg" viewBox="0 0 640 200" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                    <rect width="640" height="200" fill="#faf9f7" />
+                    <rect x="120" y="20" width="400" height="160" fill="#ffffff" stroke="#d9d5cc" stroke-width="1.2" />
+                    <line x1="320" y1="20" x2="320" y2="180" stroke="#d9d5cc" stroke-width="1.2" />
+                    <line x1="120" y1="180" x2="520" y2="20" stroke="#c8c2b7" stroke-width="0.9" />
+                    <line x1="520" y1="180" x2="120" y2="20" stroke="#c8c2b7" stroke-width="0.9" />
+                    <rect x="164" y="40" width="132" height="106" fill="#eef4fe" stroke="#1d4ed8" stroke-width="1.1" />
+                    <rect x="344" y="40" width="132" height="106" fill="#eef4fe" stroke="#1d4ed8" stroke-width="1.1" />
+                  </svg>
+                  <figcaption class="cover-figcaption" style="background: #f6f5f2; border-top-color: #e4e4e4; color: #5f5f5f;">
+                    <span id="substack-cover-alt-caption">No alt-text assigned for Substack image2 block</span>
+                    <span class="alt-status-pill missing" id="substack-cover-alt-pill">Missing alt</span>
+                  </figcaption>
+                </figure>
+
+                <div class="substack-prose serif">
+                  <p>
+                    Readers judge the weight of an essay in less than a second, long before the opening argument closes. Good digital
+                    <span class="spell-mark" id="substack-spell-target">typeseting</span>
+                    borrows its calm from five centuries of bookmaking: generous outer margins, balanced line lengths, and rag rhythm that does not catch the eye.<sup class="fn-ref">1</sup>
+                  </p>
+                  <p>
+                    Classical page canons hold the outer margin to a constant proportion of the inner gutter, converted for Substack email clients as Unicode
+                    <span class="substack-unicode-math" id="substack-math-target">m&#8338;&#7524;&#8348;&#8337;&#691; = &phi; &middot; m&#7522;&#8345;&#8345;&#8337;&#691;</span>,
+                    keeping the formula crisp without unsupported inline LaTeX. Recent measurements confirm that uneven spacing tires readers faster than tight leading
+                    <span class="cite-unresolved" id="substack-cite-target">[@keller2024]</span>.
+                  </p>
+
+                  <div class="raster-frame" id="substack-table-target">
+                    <div class="raster-bar">
+                      <span>Rasterized by folio-typo::block_raster (light-paper canvas)</span>
+                      <span class="mono">2&times; PNG · 1360&times;412 px</span>
+                    </div>
+                    <table class="substack-table">
+                      <thead>
+                        <tr>
+                          <th>Edition surface</th>
+                          <th>Measure</th>
+                          <th class="num">Line height</th>
+                          <th class="num">Outer margin</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <tr>
+                          <td>ATProto Web Essay</td>
+                          <td>62&ndash;68 ch</td>
+                          <td class="num">1.72</td>
+                          <td class="num">48 px</td>
+                        </tr>
+                        <tr>
+                          <td>Substack Newsletter</td>
+                          <td>60&ndash;64 ch</td>
+                          <td class="num">1.68</td>
+                          <td class="num">40 px</td>
+                        </tr>
+                        <tr>
+                          <td>6&times;9 Trade Book PDF</td>
+                          <td>58&ndash;64 ch</td>
+                          <td class="num">1.46</td>
+                          <td class="num">0.85 in</td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <p>
+                    Folio pairs each uploaded PNG via <span class="mono" style="font-size:12px;">/api/v1/image</span> and numbers footnotes 1&ndash;2 natively inside the Substack ProseMirror tree.<sup class="fn-ref">2</sup>
+                  </p>
+                </div>
+
+                <div class="substack-footnotes serif">
+                  <strong style="font-family: Inter, sans-serif; font-size: 12px; color: #1a1a1a;">Substack ProseMirror Footnotes</strong>
+                  <ol>
+                    <li>Knuth-Plass total-fit line breaking minimizes raggedness across the entire paragraph.</li>
+                    <li>Prepared via Folio's authenticated <span class="mono" style="font-size:11px;">127.0.0.1</span> companion bridge.</li>
+                  </ol>
+                  <div id="substack-bib-keller" style="display: none; margin-top: 10px; padding-top: 10px; border-top: 1px solid #ececec; font-size: 12.5px; color: #333;">
+                    Reference added: Keller, M. (2024). <em>Optical Rhythm in Digital Typesetting</em>. Basel: Typographische Monatsbl&auml;tter.
+                  </div>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <!-- Format 3: 6x9 Trade Book / A5 Print Proof -->
+          <article class="proof-view" id="view-book" aria-label="Book Print PDF proof">
+            <div class="book-spread" id="book-spread">
+              <!-- Page 1: Chapter Opener (Recto) -->
+              <div class="book-page serif" data-book-page>
+                <span class="crop-mark crop-tl" aria-hidden="true"></span>
+                <span class="crop-mark crop-tr" aria-hidden="true"></span>
+                <span class="crop-mark crop-bl" aria-hidden="true"></span>
+                <span class="crop-mark crop-br" aria-hidden="true"></span>
+                <div class="book-margin-box" aria-hidden="true"></div>
+
+                <div class="book-running-head">
+                  <span></span>
+                  <span></span>
+                </div>
+
+                <div class="book-chapter-drop">
+                  <h1 class="book-title" data-bind="title">The Quiet Mechanics of the Printed Page</h1>
+                  <p class="book-subtitle" data-bind="subtitle">Why margin proportion, line breaking, and optical rhythm still decide whether readers trust digital prose.</p>
+                </div>
+
+                <div class="book-prose">
+                  <p class="first-para">
+                    Readers judge the weight of an essay in less than a second, long before the opening argument closes. Good digital
+                    <span class="spell-mark" id="book-spell-target">typeseting</span>
+                    borrows its calm from five centuries of bookmaking: generous outer margins, balanced line lengths, and rag rhythm that does not catch the eye.<sup class="fn-ref">1</sup>
+                  </p>
+                  <p>
+                    In a trade edition, the text block never floats at random inside the trim edge. Classical page canons hold the outer margin to a constant proportion of the inner gutter, expressed as
+                    <span class="inline-math">m<sub>outer</sub> = &phi; &middot; m<sub>inner</sub></span>, so the facing spread opens as one unified field rather than two crowded columns. Recent measurements of sustained reading speed confirm that uneven word spacing tires readers faster than tight leading
+                    <span class="cite-unresolved" id="book-cite-target">[@keller2024]</span>.
+                  </p>
+                  <h2>Measure and margin budgets</h2>
+                  <p class="first-para">
+                    Publishing one manuscript across open web feeds, email newsletters, and physical trade editions requires each surface to adapt its measure without mutating the underlying words. When Knuth-Plass line breaking solves each paragraph globally, vertical rivers disappear and grey density stays uniform down the page.<sup class="fn-ref">2</sup>
+                  </p>
+                </div>
+
+                <div class="book-footnotes">
+                  <p>1. Knuth-Plass total-fit line breaking solves line endings globally across each paragraph.</p>
+                  <p>2. Exported directly from Folio's typography layout engine with optical margin protrusion.</p>
+                </div>
+
+                <div class="book-folio">
+                  <span class="book-folio-center">1</span>
+                </div>
+              </div>
+
+              <!-- Page 2: Verso Facing Page with Running Header & Bibliography -->
+              <div class="book-page verso serif" data-book-page>
+                <span class="crop-mark crop-tl" aria-hidden="true"></span>
+                <span class="crop-mark crop-tr" aria-hidden="true"></span>
+                <span class="crop-mark crop-bl" aria-hidden="true"></span>
+                <span class="crop-mark crop-br" aria-hidden="true"></span>
+                <div class="book-margin-box" aria-hidden="true"></div>
+
+                <div class="book-running-head">
+                  <span>2</span>
+                  <span data-bind="running-head">THE QUIET MECHANICS OF THE PRINTED PAGE</span>
+                </div>
+
+                <div class="book-prose">
+                  <p class="first-para">
+                    Separating manuscript intent from target rendering lets a writer inspect every print and network surface before a single byte leaves the machine. One canonical buffer produces clean UTF-8 byte facets for ATProto publications, crisp high-DPI tables for email newsletters, and running-header print proofs with balanced gutters.
+                  </p>
+                  <p>
+                    Optical margin alignment nudges punctuation and hyphens slightly into the margin boundary so the visual vertical stem reads straight. Combined with disciplined running heads and quiet folio numbers, the book format recedes until only the argument remains.
+                  </p>
+                  <h2>References</h2>
+                  <p class="first-para" style="padding-left: 1.6em; text-indent: -1.6em; margin-bottom: 8px; text-align: left;">
+                    Bringhurst, R. (2012). <em>The Elements of Typographic Style</em> (4th ed.). Seattle: Hartley &amp; Marks.
+                  </p>
+                  <p id="book-bib-keller" class="first-para" style="display: none; padding-left: 1.6em; text-indent: -1.6em; margin-bottom: 8px; text-align: left;">
+                    Keller, M. (2024). <em>Optical Rhythm in Digital Typesetting</em>. Basel: Typographische Monatsbl&auml;tter.
+                  </p>
+                  <h2>Colophon</h2>
+                  <p class="first-para" style="font-size: 12px; color: var(--print-muted); text-align: left;">
+                    Set in Charter on <span id="colophon-trim">6 &times; 9 in trade</span> stock. Canonical slug: <span class="mono" data-bind="slug">quiet-mechanics-of-the-page</span>. Keywords: <span data-bind="tags-plain">typography, editorial, publishing</span>.
+                  </p>
+                </div>
+
+                <div class="book-folio">
+                  <span>Alexis Purslane</span>
+                  <span id="colophon-folio-size">6&times;9 Trade</span>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <!-- Format 4: Screenplay PDF Proof -->
+          <article class="proof-view" id="view-screenplay" aria-label="Screenplay PDF proof">
+            <div class="screenplay-page screenplay-font">
+              <div class="sp-page-num">2.</div>
+              <div class="sp-header-note">
+                Screenplay Proof · US Letter (8.5 &times; 11 in) · 1.5" left / 1.0" right · Source: <strong data-bind="title">The Quiet Mechanics of the Printed Page</strong>
+              </div>
+
+              <div class="sp-slug">INT. LETTERPRESS STUDIO - LATE AFTERNOON</div>
+
+              <div class="sp-action">
+                Winter light slants across a maple proofing table. Two damp galley sheets sit beside a brass pica gauge. MARA (40s), calm eyes behind wire spectacles, leans over the recto spread.
+              </div>
+
+              <div class="sp-action">
+                She runs a pencil lightly along the outer margin, measuring the gutter with practiced patience.
+              </div>
+
+              <div class="sp-char">MARA</div>
+              <div class="sp-paren">(without looking up)</div>
+              <div class="sp-dialog">
+                Look at the top line on page two. The eye catches before the sentence even turns.
+              </div>
+
+              <div class="sp-action">
+                DEVON (30s) steps beside the composing stone, holding a fresh laser proof from Folio. He sets it beside the letterpress sheet.
+              </div>
+
+              <div class="sp-char">DEVON</div>
+              <div class="sp-dialog">
+                Tightened the measure to sixty-two characters and fixed the <span class="spell-mark" id="sp-spell-target">typeseting</span> slip in the opening lead.
+              </div>
+
+              <div class="sp-action">
+                Mara compares both sheets side by side. The margin diagonals align. She nods once and taps the proof stamp onto the corner.
+              </div>
+
+              <div class="sp-char">MARA</div>
+              <div class="sp-dialog">
+                That settles the whole spread. Send it to the web edition and lock the trade signature.
+              </div>
+
+              <div class="sp-trans">CUT TO:</div>
+            </div>
+          </article>
+
+          <!-- Format 5: Standard.site Card + Live Record JSON -->
+          <article class="proof-view" id="view-card" aria-label="Standard.site Card proof">
+            <div class="card-proof-wrap">
+              <div class="standard-card">
+                <div class="standard-card-header">
+                  <div class="standard-card-author">
+                    <span class="dest-icon" aria-hidden="true">
+                      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+                        <rect x="2.5" y="2.5" width="11" height="11" rx="2.5" />
+                        <path d="M5 6h6M5 8.5h4.2M5 11h3" />
+                      </svg>
+                    </span>
+                    <span>Field Notes · @alexis.bsky.social</span>
+                  </div>
+                  <span class="mono" style="font-size: 11px;">site.standard.document</span>
+                </div>
+
+                <div class="standard-card-cover" id="card-cover-wrap">
+                  <svg class="cover-svg" viewBox="0 0 640 210" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                    <rect width="640" height="210" fill="var(--paper-recessed)" />
+                    <rect x="118" y="20" width="404" height="170" fill="var(--paper)" stroke="var(--border-strong)" stroke-width="1.2" />
+                    <line x1="320" y1="20" x2="320" y2="190" stroke="var(--border-strong)" stroke-width="1.2" />
+                    <line x1="118" y1="190" x2="522" y2="20" stroke="var(--dimmed-ink)" stroke-width="0.9" />
+                    <line x1="522" y1="190" x2="118" y2="20" stroke="var(--dimmed-ink)" stroke-width="0.9" />
+                    <rect x="160" y="40" width="136" height="112" fill="var(--selection)" fill-opacity="0.6" stroke="var(--accent)" stroke-width="1.2" />
+                    <rect x="344" y="40" width="136" height="112" fill="var(--selection)" fill-opacity="0.6" stroke="var(--accent)" stroke-width="1.2" />
+                  </svg>
+                </div>
+
+                <div class="standard-card-body">
+                  <h2 class="standard-card-title serif" data-bind="title">The Quiet Mechanics of the Printed Page</h2>
+                  <p class="standard-card-desc" data-bind="subtitle">Why margin proportion, line breaking, and optical rhythm still decide whether readers trust digital prose.</p>
+                  <div class="proof-tags" data-bind="tags" style="margin-bottom: 14px;"></div>
+                  <div class="standard-card-footer">
+                    <span class="mono" data-bind="canonical-url">fieldnotes.offprint.app/essays/quiet-mechanics-of-the-page</span>
+                    <span class="tabular" data-bind="reading-time">6 min read</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="record-inspector">
+                <div class="record-inspector-head">
+                  <span>Live ATProto record payload</span>
+                  <span class="mono" style="font-size: 11px; color: var(--muted-ink);">com.atproto.repo.putRecord</span>
+                </div>
+                <pre class="record-json mono" id="live-atproto-json"></pre>
+              </div>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <!-- Right: Production, Pre-Flight & Destinations Inspector -->
+      <aside class="inspector-rail" id="inspector-rail" aria-label="Metadata, pre-flight checks, and publish destinations">
+        <div class="inspector-scroll">
+          <!-- Band 1: Document Metadata -->
+          <section class="inspector-band" aria-labelledby="meta-heading">
+            <div class="band-header">
+              <h2 class="band-title" id="meta-heading">Publication metadata</h2>
+              <span class="field-hint mono">CommonPublishDoc</span>
+            </div>
+
+            <div class="field-stack">
+              <div class="field">
+                <div class="field-label-row">
+                  <label class="field-label" for="input-title">Title</label>
+                  <span class="field-hint tabular" id="title-char-count">38 chars</span>
+                </div>
+                <input id="input-title" class="text-input" type="text" value="The Quiet Mechanics of the Printed Page" autocomplete="off" />
+              </div>
+
+              <div class="field">
+                <div class="field-label-row">
+                  <label class="field-label" for="input-subtitle">Subtitle / Summary</label>
+                  <span class="field-hint tabular" id="subtitle-char-count">101 / 240</span>
+                </div>
+                <textarea id="input-subtitle" class="textarea-input" rows="2">Why margin proportion, line breaking, and optical rhythm still decide whether readers trust digital prose.</textarea>
+              </div>
+
+              <div class="field">
+                <div class="field-label-row">
+                  <label class="field-label" for="input-slug">Canonical slug</label>
+                  <button type="button" class="btn btn-subtle btn-compact" id="slug-from-title" style="padding: 2px 5px; font-size: 11px;">From title</button>
+                </div>
+                <div class="slug-input-wrap">
+                  <span class="slug-prefix mono">/essays/</span>
+                  <input id="input-slug" class="mono" type="text" value="quiet-mechanics-of-the-page" autocomplete="off" />
+                </div>
+                <div class="slug-url-preview mono" id="slug-preview-url">https://fieldnotes.offprint.app/essays/quiet-mechanics-of-the-page</div>
+              </div>
+
+              <div class="field">
+                <div class="field-label-row">
+                  <label class="field-label" for="input-tag-add">Tags</label>
+                  <span class="field-hint">Press Enter to add</span>
+                </div>
+                <div class="tags-editor" id="tags-editor">
+                  <!-- Tag chips rendered by JS -->
+                  <input id="input-tag-add" class="tag-text-input" type="text" placeholder="Add tag..." autocomplete="off" />
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Band 2: Quiet Pre-Flight Proofing Checklist -->
+          <section class="inspector-band" aria-labelledby="preflight-heading">
+            <div class="band-header">
+              <div style="display: flex; align-items: center; gap: 8px;">
+                <h2 class="band-title" id="preflight-heading">Pre-Flight</h2>
+                <span class="readiness-pill pending" id="readiness-pill" aria-live="polite">3 to review</span>
+              </div>
+              <div class="band-actions">
+                <button type="button" class="btn btn-subtle btn-compact" id="fix-all-btn">Fix all</button>
+              </div>
+            </div>
+
+            <div class="preflight-list" id="preflight-list">
+              <!-- Populated dynamically by JS -->
+            </div>
+          </section>
+
+          <!-- Band 3: Multi-Destination Publish Targets -->
+          <section class="inspector-band" aria-labelledby="destinations-heading">
+            <div class="band-header">
+              <h2 class="band-title" id="destinations-heading">Destinations</h2>
+              <div class="band-actions">
+                <button type="button" class="icon-btn" id="refresh-pds-btn" title="Refresh ATProto PDS publications">
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M13.5 8a5.5 5.5 0 1 1-1.3-3.55" />
+                    <path d="M13.5 2.5v2.8h-2.8" />
+                  </svg>
+                </button>
+              </div>
+            </div>
+
+            <div class="dest-group-label">
+              <span>ATProto · @alexis.bsky.social</span>
+              <span class="mono" style="font-weight: 400;">site.standard</span>
+            </div>
+            <div class="dest-list" id="atproto-dest-list"></div>
+
+            <div class="dest-group-label">
+              <span>Substack</span>
+              <span class="mono" style="font-weight: 400;">127.0.0.1 bridge</span>
+            </div>
+            <div class="dest-list" id="substack-dest-list"></div>
+
+            <div class="substack-notice-band" id="substack-notice-band">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink: 0; margin-top: 2px;" aria-hidden="true">
+                <circle cx="8" cy="8" r="6" />
+                <path d="M8 7.2v3.6M8 5h.01" />
+              </svg>
+              <span>Substack converts 1 inline formula to Unicode and rasterizes 1 table at 2&times; light-paper PNG before uploading.</span>
+            </div>
+
+            <div class="dest-group-label" style="margin-top: 8px;">
+              <span>Local Export</span>
+              <span class="mono" style="font-weight: 400;">~/Documents/Exports</span>
+            </div>
+            <div class="dest-list" id="local-dest-list"></div>
+          </section>
+        </div>
+
+        <!-- Sticky Bottom Publish Action Bar -->
+        <div class="inspector-footer">
+          <div class="footer-summary-row">
+            <span id="footer-target-summary">3 destinations selected · 2 updates, 1 new</span>
+            <span id="footer-preflight-note" style="color: var(--warning);">3 checks open</span>
+          </div>
+          <div class="footer-action-row">
+            <button type="button" class="btn btn-primary" id="publish-submit-btn">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M8 12.5V3.5M4.5 7L8 3.5 11.5 7" />
+                <path d="M3 13.5h10" />
+              </svg>
+              <span id="publish-btn-label">Publish &amp; Update (3)</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Publish Pipeline & Confirmation Receipt Panel -->
+        <div class="receipt-panel" id="receipt-panel" aria-live="polite">
+          <div class="receipt-head">
+            <div>
+              <h2 class="receipt-head-title" id="receipt-title">Publishing manuscript...</h2>
+              <div class="field-hint" id="receipt-subtitle">Extracting CommonPublishDoc and syncing selected targets</div>
+            </div>
+            <button type="button" class="btn btn-subtle btn-compact" id="receipt-close-btn">Back</button>
+          </div>
+
+          <div class="receipt-scroll">
+            <div class="pipeline-steps" id="pipeline-steps"></div>
+            <div class="receipt-list" id="receipt-list"></div>
+          </div>
+
+          <div class="receipt-foot">
+            <span class="field-hint" id="receipt-sidecar-note">DocumentSidecar updated</span>
+            <button type="button" class="btn btn-secondary" id="receipt-done-btn">Done</button>
+          </div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Design Rationale Drawer -->
+  <div class="drawer-backdrop" id="drawer-backdrop"></div>
+  <aside class="rationale-drawer" id="rationale-drawer" role="dialog" aria-modal="true" aria-labelledby="rationale-title">
+    <div class="drawer-header">
+      <h2 class="drawer-title" id="rationale-title">Design rationale and Folio driver architecture</h2>
+      <button type="button" class="icon-btn" id="close-rationale" aria-label="Close design rationale">
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+          <path d="M4 4l8 8M12 4l-8 8" />
+        </svg>
+      </button>
+    </div>
+
+    <div class="drawer-body">
+      <h3>Why a full-canvas studio replaces the 520px Publish modal</h3>
+      <p>
+        Folio's current Publish modal (<span class="mono">crates/folio-ui/src/app/publish_view.rs</span>) handles destination checkboxes cleanly, but writers cannot see how their manuscript reflows across ATProto sites, Substack email clients, or 6&times;9 print margins before sending it out. Moving publishing into a dedicated workbench view keeps the editor window serene during drafting and opens a calm pressroom proofing desk when the writer is ready to ship.
+      </p>
+
+      <h3>Direct mapping to Folio's existing crates and drivers</h3>
+      <table class="driver-map">
+        <thead>
+          <tr>
+            <th>Studio surface</th>
+            <th>Folio module and boundary</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Shared metadata &amp; live proof IR</td>
+            <td><code>folio-integrations::publish::CommonPublishDoc</code> extracts UTF-8 byte-indexed facets, stripped <code>textContent</code>, tables, footnotes, and deduplicated local images once per publish.</td>
+          </tr>
+          <tr>
+            <td>ATProto destinations &amp; AT-URI pills</td>
+            <td><code>folio-integrations::atproto::{scanner, drivers, publisher}</code> scans <code>site.standard.publication</code> records, infers <code>PathPattern</code>, converts via <code>Leaflet</code>, <code>Offprint</code>, <code>Pckt</code>, <code>GreenGale</code>, and <code>Markpub</code>/<code>WhiteWind</code> drivers, and updates existing records via <code>putRecord</code> with DPoP auth.</td>
+          </tr>
+          <tr>
+            <td>Substack proof &amp; draft handoff</td>
+            <td><code>folio-integrations::substack::{prosemirror, inline_math, bridge}</code> runs <code>analyze_substack_conversions</code> for the pre-flight notice, builds ProseMirror v1 JSON, and hands off via a single-use <code>127.0.0.1</code> WebExtension bridge.</td>
+          </tr>
+          <tr>
+            <td>Book PDF, Screenplay PDF &amp; 2&times; tables</td>
+            <td><code>folio-typo::{knuth_plass, optical_margin, screenplay_pdf, block_raster}</code> drives justified print pages, US Letter screenplay pagination, and 2&times; light-paper PNG table rasterization for Substack.</td>
+          </tr>
+          <tr>
+            <td>Pre-Flight checks</td>
+            <td>Reads existing <code>DocIndexSubscriber</code> worker snapshots from <code>folio-cite</code> (unresolved <code>[@key]</code>) and <code>folio-spell</code> (misspellings) in O(1) without blocking the UI thread.</td>
+          </tr>
+          <tr>
+            <td>Sync status ("Synced 2h ago · Update")</td>
+            <td>Persisted per document in <code>folio-core::doc_sidecar::DocumentSidecar</code> (<code>published_posts</code> and <code>substack_drafts</code>) keyed by <code>DocumentKey</code>, surviving <code>Ctrl+S</code> and <code>Save As</code>.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h3>Calm pre-flight ergonomics</h3>
+      <p>
+        Editorial checks never lock the Publish button. Writers keep full authority to publish with open notes, while one-click Jump and Fix controls let them inspect the exact passage on the proof sheet and clear citations, alt-text, or spelling alerts without switching windows.
+      </p>
+
+      <h3>Visual restraint and paper fidelity</h3>
+      <p>
+        Every UI surface inherits Folio's exact <code>ThemePalette</code> tokens across Paper Light, Warm Sepia, Dark Ink, and OLED Black. Physical print proofs (6&times;9 Trade Book, A5, and Screenplay PDF) and email-client Substack previews stay on honest light paper over the recessed desk even in dark themes so margin density and table contrast match what readers actually receive.
+      </p>
+
+      <div class="drawer-pref-row">
+        <div>
+          <strong>Simulate Reduce Motion</strong>
+          <div class="field-hint">Honors OS prefers-reduced-motion automatically; toggle here to preview instant transitions.</div>
+        </div>
+        <label class="inline-toggle">
+          <input type="checkbox" id="toggle-reduce-motion" />
+          Reduced
+        </label>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Subtle Copy / Action Toast -->
+  <div class="studio-toast" id="studio-toast" role="status" aria-live="polite"></div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      /* =======================================================================
+         State Model (mirrors Folio's DocumentSidecar + PublishDialogState)
+         ======================================================================= */
+      const INITIAL_STATE = {
+        theme: 'paper-light',
+        format: 'web',
+        bookTrim: '6x9',
+        showGuides: false,
+        showCover: true,
+        reduceMotionOverride: false,
+        title: 'The Quiet Mechanics of the Printed Page',
+        subtitle: 'Why margin proportion, line breaking, and optical rhythm still decide whether readers trust digital prose.',
+        slug: 'quiet-mechanics-of-the-page',
+        tags: ['typography', 'editorial', 'publishing'],
+        checks: {
+          citationFixed: false,
+          altFixed: false,
+          spellFixed: false
+        },
+        altText: '',
+        suggestedAltText: 'Van de Graaf page construction diagram showing balanced 2:3:4:6 margin proportions on a 6x9 trade book spread',
+        atprotoTargets: [
+          {
+            id: 'at://did:plc:7k9m2v8x4q1r/site.standard.publication/3l9f2a8k1m',
+            name: 'Field Notes',
+            host: 'fieldnotes.offprint.app',
+            driver: 'Offprint',
+            pathPrefix: '/essays/',
+            useRkey: false,
+            checked: true,
+            syncedLabel: 'Synced 2h ago',
+            isUpdate: true,
+            rkey: '3mbfqhezge25u',
+            fallback: false,
+            monogram: 'FN'
+          },
+          {
+            id: 'at://did:plc:7k9m2v8x4q1r/site.standard.publication/3l8c4d9p2q',
+            name: 'Marginalia',
+            host: 'marginalia.leaflet.pub',
+            driver: 'Leaflet',
+            pathPrefix: '/',
+            useRkey: true,
+            checked: true,
+            syncedLabel: null,
+            isUpdate: false,
+            rkey: '3mch8k2n9v4ta',
+            fallback: false,
+            monogram: 'MG'
+          },
+          {
+            id: 'at://did:plc:7k9m2v8x4q1r/app.greengale.publication/self',
+            name: 'GreenGale Notebook',
+            host: 'greengale.app/alexis',
+            driver: 'GreenGale',
+            pathPrefix: '/',
+            useRkey: true,
+            checked: false,
+            syncedLabel: 'Synced 4d ago',
+            isUpdate: true,
+            rkey: '3ma9r5w1x8k2b',
+            fallback: false,
+            monogram: 'GG'
+          },
+          {
+            id: 'at://did:plc:7k9m2v8x4q1r/site.standard.publication/3l6v1z4b9y',
+            name: 'Public Archive',
+            host: 'archive.pckt.blog',
+            driver: 'Pckt',
+            pathPrefix: '/',
+            useRkey: false,
+            checked: false,
+            syncedLabel: null,
+            isUpdate: false,
+            rkey: '3mch8k2p6m3wc',
+            fallback: false,
+            monogram: 'PA'
+          },
+          {
+            id: 'at://did:plc:7k9m2v8x4q1r/site.standard.publication/3l5n8q2r7w',
+            name: 'WhiteWind Journal',
+            host: 'whtwnd.com/alexis',
+            driver: 'WhiteWind',
+            pathPrefix: '/entries/',
+            useRkey: false,
+            checked: false,
+            syncedLabel: null,
+            isUpdate: false,
+            rkey: '3mch8k2r4p8xd',
+            fallback: true,
+            monogram: 'WW'
+          }
+        ],
+        substackTarget: {
+          id: 'substack:https://quietpress.substack.com',
+          name: 'Quiet Press',
+          host: 'quietpress.substack.com',
+          checked: true,
+          mode: 'draft', // 'draft' | 'publish'
+          syncedLabel: 'Draft synced 1d ago',
+          isUpdate: true,
+          draftId: '154928310'
+        },
+        localExport: {
+          checked: false,
+          formats: {
+            pdf: true,
+            html: false,
+            docx: false,
+            md: false
+          }
+        },
+        publishing: false
+      };
+
+      const state = structuredClone(INITIAL_STATE);
+
+      /* =======================================================================
+         DOM References
+         ======================================================================= */
+      const root = document.documentElement;
+      const proofSpecLabel = document.getElementById('proof-spec-label');
+      const bookControls = document.getElementById('book-controls');
+      const coverToggleWrap = document.getElementById('cover-toggle-wrap');
+      const wordTelemetry = document.getElementById('word-telemetry');
+      const proofStage = document.getElementById('proof-stage');
+
+      const inputTitle = document.getElementById('input-title');
+      const inputSubtitle = document.getElementById('input-subtitle');
+      const inputSlug = document.getElementById('input-slug');
+      const inputTagAdd = document.getElementById('input-tag-add');
+      const tagsEditor = document.getElementById('tags-editor');
+      const titleCharCount = document.getElementById('title-char-count');
+      const subtitleCharCount = document.getElementById('subtitle-char-count');
+      const slugPreviewUrl = document.getElementById('slug-preview-url');
+
+      const readinessPill = document.getElementById('readiness-pill');
+      const preflightList = document.getElementById('preflight-list');
+      const fixAllBtn = document.getElementById('fix-all-btn');
+
+      const atprotoDestList = document.getElementById('atproto-dest-list');
+      const substackDestList = document.getElementById('substack-dest-list');
+      const localDestList = document.getElementById('local-dest-list');
+      const substackNoticeBand = document.getElementById('substack-notice-band');
+
+      const footerTargetSummary = document.getElementById('footer-target-summary');
+      const footerPreflightNote = document.getElementById('footer-preflight-note');
+      const publishSubmitBtn = document.getElementById('publish-submit-btn');
+      const publishBtnLabel = document.getElementById('publish-btn-label');
+
+      const inspectorRail = document.getElementById('inspector-rail');
+      const receiptTitle = document.getElementById('receipt-title');
+      const receiptSubtitle = document.getElementById('receipt-subtitle');
+      const pipelineSteps = document.getElementById('pipeline-steps');
+      const receiptList = document.getElementById('receipt-list');
+      const receiptSidecarNote = document.getElementById('receipt-sidecar-note');
+      const receiptCloseBtn = document.getElementById('receipt-close-btn');
+      const receiptDoneBtn = document.getElementById('receipt-done-btn');
+
+      const drawerBackdrop = document.getElementById('drawer-backdrop');
+      const rationaleDrawer = document.getElementById('rationale-drawer');
+      const openRationaleBtn = document.getElementById('open-rationale');
+      const closeRationaleBtn = document.getElementById('close-rationale');
+      const toggleReduceMotion = document.getElementById('toggle-reduce-motion');
+      const studioToast = document.getElementById('studio-toast');
+
+      let toastTimer = null;
+
+      /* =======================================================================
+         Utility Helpers
+         ======================================================================= */
+      function prefersReducedMotion() {
+        return state.reduceMotionOverride || window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      }
+
+      function sanitizeSlug(raw) {
+        return raw
+          .toLowerCase()
+          .trim()
+          .replace(/[^a-z0-9\s-]/g, '')
+          .replace(/\s+/g, '-')
+          .replace(/-+/g, '-')
+          .replace(/^-|-$/g, '');
+      }
+
+      function showToast(message) {
+        studioToast.textContent = message;
+        studioToast.classList.add('show');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => {
+          studioToast.classList.remove('show');
+        }, 2200);
+      }
+
+      function copyToClipboard(text, btnEl) {
+        const markCopied = () => {
+          if (btnEl) {
+            const orig = btnEl.textContent;
+            btnEl.textContent = 'Copied';
+            setTimeout(() => { btnEl.textContent = orig; }, 1400);
+          }
+          showToast('Copied to clipboard');
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(markCopied).catch(() => fallbackCopy(text, markCopied));
+        } else {
+          fallbackCopy(text, markCopied);
+        }
+      }
+
+      function fallbackCopy(text, onDone) {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand('copy'); } catch (_) {}
+        document.body.removeChild(ta);
+        onDone();
+      }
+
+      function svgIcon(kind) {
+        const icons = {
+          warn: '<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.4L14.2 13.2H1.8L8 2.4z"/><path d="M8 6.3v3.1M8 11.4h.01"/></svg>',
+          error: '<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M8 5.2v3.3M8 10.8h.01"/></svg>',
+          pass: '<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M5.4 8.2L7.2 10l3.5-3.8"/></svg>',
+          info: '<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M8 7.2v3.5M8 5h.01"/></svg>',
+          close: '<svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3 3l6 6M9 3l-6 6"/></svg>',
+          substack: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3h10M3 6h10M3 9h10v4.5L8 11 3 13.5V9z"/></svg>',
+          export: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.5v7.5M5 7l3 3 3-3"/><path d="M2.5 11.5v1.5a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-1.5"/></svg>'
+        };
+        return icons[kind] || '';
+      }
+
+      /* =======================================================================
+         Live Document Telemetry & Bindings
+         ======================================================================= */
+      function computeTelemetry() {
+        const baseEssayWords = 1362;
+        const metaWords = (state.title + ' ' + state.subtitle).trim().split(/\s+/).filter(Boolean).length;
+        const bibWords = state.checks.citationFixed ? 14 : 0;
+        const total = baseEssayWords + metaWords + bibWords;
+        const minutes = Math.max(1, Math.round(total / 230));
+        return { total, minutes };
+      }
+
+      function computeCanonicalUrl() {
+        const slug = state.slug.trim() || 'untitled-post';
+        return 'fieldnotes.offprint.app/essays/' + slug;
+      }
+
+      function renderLiveBindings() {
+        const title = state.title.trim() || 'Untitled Essay';
+        const subtitle = state.subtitle.trim() || 'Add a short summary for feeds and readers.';
+        const slug = state.slug.trim() || 'untitled-post';
+        const canonical = computeCanonicalUrl();
+        const { total, minutes } = computeTelemetry();
+
+        document.querySelectorAll('[data-bind="title"]').forEach((el) => { el.textContent = title; });
+        document.querySelectorAll('[data-bind="subtitle"]').forEach((el) => { el.textContent = subtitle; });
+        document.querySelectorAll('[data-bind="running-head"]').forEach((el) => { el.textContent = title.toUpperCase(); });
+        document.querySelectorAll('[data-bind="slug"]').forEach((el) => { el.textContent = slug; });
+        document.querySelectorAll('[data-bind="canonical-url"]').forEach((el) => { el.textContent = canonical; });
+        document.querySelectorAll('[data-bind="reading-time"]').forEach((el) => { el.textContent = minutes + ' min read'; });
+        document.querySelectorAll('[data-bind="tags-plain"]').forEach((el) => {
+          el.textContent = state.tags.length ? state.tags.join(', ') : 'none';
+        });
+
+        wordTelemetry.textContent = total.toLocaleString() + ' words · ' + minutes + ' min read';
+        titleCharCount.textContent = state.title.length + ' chars';
+        subtitleCharCount.textContent = state.subtitle.length + ' / 240';
+        slugPreviewUrl.textContent = 'https://' + canonical;
+
+        // Render tag badges inside proof sheets
+        document.querySelectorAll('[data-bind="tags"]').forEach((container) => {
+          container.innerHTML = '';
+          state.tags.forEach((tag) => {
+            const span = document.createElement('span');
+            span.className = 'proof-tag';
+            span.textContent = '#' + tag;
+            container.appendChild(span);
+          });
+        });
+
+        // Update cover banner visibility
+        const coverIds = ['web-cover-figure', 'substack-cover-figure', 'card-cover-wrap'];
+        coverIds.forEach((id) => {
+          const el = document.getElementById(id);
+          if (el) el.classList.toggle('hidden', !state.showCover);
+        });
+
+        // Update cover alt-text indicators
+        const webAltCap = document.getElementById('web-cover-alt-caption');
+        const webAltPill = document.getElementById('web-cover-alt-pill');
+        const subAltCap = document.getElementById('substack-cover-alt-caption');
+        const subAltPill = document.getElementById('substack-cover-alt-pill');
+        const webCoverSvg = document.getElementById('web-cover-svg');
+
+        if (state.checks.altFixed) {
+          webAltCap.textContent = 'Alt: "' + state.altText + '"';
+          webAltPill.textContent = 'Alt ready';
+          webAltPill.className = 'alt-status-pill ok';
+          subAltCap.textContent = 'Alt: "' + state.altText + '"';
+          subAltPill.textContent = 'Alt ready';
+          subAltPill.className = 'alt-status-pill ok';
+          webCoverSvg.setAttribute('aria-label', state.altText);
+        } else {
+          webAltCap.textContent = 'No alt-text assigned for ATProto image blob';
+          webAltPill.textContent = 'Missing alt';
+          webAltPill.className = 'alt-status-pill missing';
+          subAltCap.textContent = 'No alt-text assigned for Substack image2 block';
+          subAltPill.textContent = 'Missing alt';
+          subAltPill.className = 'alt-status-pill missing';
+          webCoverSvg.setAttribute('aria-label', '');
+        }
+
+        // Update spelling target across all proofs
+        ['web-spell-target', 'substack-spell-target', 'book-spell-target', 'sp-spell-target'].forEach((id) => {
+          const el = document.getElementById(id);
+          if (!el) return;
+          if (state.checks.spellFixed) {
+            el.textContent = 'typesetting';
+            el.className = 'spell-fixed';
+          } else {
+            el.textContent = 'typeseting';
+            el.className = 'spell-mark';
+          }
+        });
+
+        // Update citation target & bibliography across all proofs
+        ['web-cite-target', 'substack-cite-target', 'book-cite-target'].forEach((id) => {
+          const el = document.getElementById(id);
+          if (!el) return;
+          if (state.checks.citationFixed) {
+            el.textContent = '(Keller, 2024)';
+            el.className = 'cite-resolved';
+          } else {
+            el.textContent = '[@keller2024]';
+            el.className = 'cite-unresolved';
+          }
+        });
+
+        ['web-bib-keller', 'substack-bib-keller', 'book-bib-keller'].forEach((id) => {
+          const el = document.getElementById(id);
+          if (el) el.style.display = state.checks.citationFixed ? 'block' : 'none';
+        });
+
+        // Update Substack mode badge in preview
+        const subModePill = document.getElementById('substack-mode-pill');
+        if (subModePill) {
+          subModePill.textContent = state.substackTarget.mode === 'publish'
+            ? 'Publish review · ProseMirror v1'
+            : 'Draft preview · ProseMirror v1';
+        }
+
+        // Update live site.standard.document JSON inspector
+        const recordPayload = {
+          $type: 'site.standard.document',
+          site: state.atprotoTargets[0].id,
+          path: '/essays/' + slug,
+          title: title,
+          description: state.subtitle.trim(),
+          tags: state.tags,
+          publishedAt: '2026-12-14T21:16:00Z',
+          content: {
+            $type: 'app.offprint.content',
+            items: state.showCover
+              ? [{ $type: 'app.offprint.block.image', alt: state.checks.altFixed ? state.altText : '' }, '... 6 text & table blocks']
+              : ['... 6 text & table blocks']
+          }
+        };
+        const jsonEl = document.getElementById('live-atproto-json');
+        if (jsonEl) {
+          jsonEl.textContent = JSON.stringify(recordPayload, null, 2);
+        }
+
+        renderPreflight();
+        renderFooter();
+      }
+
+      /* =======================================================================
+         Tags Editor
+         ======================================================================= */
+      function renderTagsEditor() {
+        tagsEditor.querySelectorAll('.tag-chip').forEach((chip) => chip.remove());
+        state.tags.forEach((tag, idx) => {
+          const chip = document.createElement('span');
+          chip.className = 'tag-chip';
+          chip.innerHTML = '<span>' + escapeHtml(tag) + '</span>' +
+            '<button type="button" aria-label="Remove tag ' + escapeHtml(tag) + '" data-tag-remove="' + idx + '">' + svgIcon('close') + '</button>';
+          tagsEditor.insertBefore(chip, inputTagAdd);
+        });
+      }
+
+      function escapeHtml(str) {
+        return String(str)
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;');
+      }
+
+      /* =======================================================================
+         Pre-Flight Proofing Checklist
+         ======================================================================= */
+      function getPreflightItems() {
+        const items = [];
+
+        // 1. Unresolved citation
+        items.push({
+          id: 'citation',
+          severity: state.checks.citationFixed ? 'pass' : 'warn',
+          resolved: state.checks.citationFixed,
+          title: state.checks.citationFixed ? 'Citation resolved: (Keller, 2024)' : 'Unresolved citation [@keller2024]',
+          detail: state.checks.citationFixed
+            ? 'Formatted entry added to References block'
+            : 'Matched in local folio-cite library · Paragraph 2',
+          jumpTarget: 'cite',
+          actionLabel: state.checks.citationFixed ? 'Undo' : 'Fix'
+        });
+
+        // 2. Missing cover alt-text (only flags when cover plate is enabled)
+        if (state.showCover) {
+          items.push({
+            id: 'alt',
+            severity: state.checks.altFixed ? 'pass' : 'warn',
+            resolved: state.checks.altFixed,
+            title: state.checks.altFixed ? 'Cover plate alt-text set' : 'Missing cover plate alt-text',
+            detail: state.checks.altFixed
+              ? 'Included on ATProto image blobs and Substack image2'
+              : 'Required for accessible Leaflet, Offprint, and Substack cards',
+            jumpTarget: 'cover',
+            actionLabel: state.checks.altFixed ? 'Undo' : 'Fix'
+          });
+        }
+
+        // 3. Spelling alert from folio-spell worker
+        items.push({
+          id: 'spell',
+          severity: state.checks.spellFixed ? 'pass' : 'error',
+          resolved: state.checks.spellFixed,
+          title: state.checks.spellFixed ? 'Spelling clear' : 'Spelling alert: "typeseting"',
+          detail: state.checks.spellFixed
+            ? 'Corrected to "typesetting" across all proof formats'
+            : 'Suggestion: typesetting · Paragraph 1',
+          jumpTarget: 'spell',
+          actionLabel: state.checks.spellFixed ? 'Undo' : 'Fix'
+        });
+
+        // 4. Dynamic metadata completeness check (Summary + Slug)
+        const missingSummary = state.subtitle.trim().length === 0;
+        const missingSlug = state.slug.trim().length === 0;
+        const metaIssue = missingSummary || missingSlug;
+        items.push({
+          id: 'meta',
+          severity: metaIssue ? 'warn' : 'pass',
+          resolved: !metaIssue,
+          title: metaIssue
+            ? (missingSummary && missingSlug ? 'Missing summary and canonical slug' : missingSummary ? 'Missing post summary' : 'Missing canonical slug')
+            : 'Summary and canonical slug set',
+          detail: metaIssue
+            ? 'Recommended for feed excerpts and stable ATProto paths'
+            : 'URL preview: /essays/' + state.slug.trim(),
+          jumpTarget: 'meta',
+          actionLabel: metaIssue ? 'Restore' : null
+        });
+
+        // 5. Substack conversion notice when Substack is checked
+        if (state.substackTarget.checked) {
+          items.push({
+            id: 'substack-info',
+            severity: 'info',
+            resolved: true,
+            title: 'Substack format conversions ready',
+            detail: '1 table rasterized at 2x PNG · 1 inline formula set as Unicode',
+            jumpTarget: 'table',
+            actionLabel: 'Inspect'
+          });
+        }
+
+        return items;
+      }
+
+      function renderPreflight() {
+        const items = getPreflightItems();
+        const openCount = items.filter((item) => !item.resolved).length;
+
+        if (openCount === 0) {
+          readinessPill.className = 'readiness-pill ready';
+          readinessPill.textContent = 'Ready to publish';
+          fixAllBtn.style.display = 'none';
+        } else {
+          readinessPill.className = 'readiness-pill pending';
+          readinessPill.textContent = openCount + (openCount === 1 ? ' to review' : ' to review');
+          fixAllBtn.style.display = openCount > 1 ? 'inline-flex' : 'none';
+        }
+
+        preflightList.innerHTML = '';
+        items.forEach((item) => {
+          const row = document.createElement('div');
+          row.className = 'preflight-row' + (item.resolved ? ' resolved' : '');
+
+          const ctaHtml = item.actionLabel
+            ? '<button type="button" class="btn ' +
+                (item.resolved ? 'btn-subtle' : 'btn-accent-chip') +
+                ' btn-compact" data-preflight-action="' + item.id + '">' + item.actionLabel + '</button>'
+            : '';
+
+          row.innerHTML =
+            '<span class="preflight-icon ' + item.severity + '" aria-hidden="true">' + svgIcon(item.severity) + '</span>' +
+            '<div class="preflight-main" data-preflight-jump="' + item.jumpTarget + '" tabindex="0" role="button" title="Jump to passage in proof">' +
+              '<div class="preflight-name">' + escapeHtml(item.title) + '</div>' +
+              '<div class="preflight-detail">' + escapeHtml(item.detail) + '</div>' +
+            '</div>' +
+            '<div class="preflight-cta">' + ctaHtml + '</div>';
+
+          preflightList.appendChild(row);
+        });
+      }
+
+      function jumpToProofAnchor(jumpTarget) {
+        if (jumpTarget === 'meta') {
+          if (!state.subtitle.trim()) {
+            inputSubtitle.focus();
+          } else {
+            inputSlug.focus();
+          }
+          return;
+        }
+
+        // Ensure an appropriate proof format containing that anchor is visible
+        if (jumpTarget === 'table' && state.format !== 'substack' && state.format !== 'web') {
+          setFormat('substack');
+        } else if (jumpTarget === 'cover' && (state.format === 'book' || state.format === 'screenplay')) {
+          setFormat('web');
+        } else if (jumpTarget === 'cite' && (state.format === 'screenplay' || state.format === 'card')) {
+          setFormat('web');
+        } else if (jumpTarget === 'spell' && state.format === 'card') {
+          setFormat('web');
+        }
+
+        const formatPrefix = state.format === 'substack'
+          ? 'substack'
+          : state.format === 'book'
+            ? 'book'
+            : state.format === 'screenplay'
+              ? 'sp'
+              : 'web';
+
+        let targetId = null;
+        if (jumpTarget === 'cite') targetId = formatPrefix + '-cite-target';
+        if (jumpTarget === 'spell') targetId = formatPrefix + '-spell-target';
+        if (jumpTarget === 'cover') targetId = state.format === 'substack' ? 'substack-cover-figure' : 'web-cover-figure';
+        if (jumpTarget === 'table') targetId = state.format === 'substack' ? 'substack-table-target' : 'web-table-target';
+
+        const el = targetId ? document.getElementById(targetId) : null;
+        if (!el) return;
+
+        el.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'center' });
+        el.classList.remove('spotlight-target');
+        void el.offsetWidth;
+        el.classList.add('spotlight-target');
+      }
+
+      function handlePreflightAction(id) {
+        if (id === 'citation') {
+          state.checks.citationFixed = !state.checks.citationFixed;
+          renderLiveBindings();
+          if (state.checks.citationFixed) {
+            jumpToProofAnchor('cite');
+            showToast('Resolved [@keller2024] and updated References');
+          }
+        } else if (id === 'alt') {
+          state.checks.altFixed = !state.checks.altFixed;
+          state.altText = state.checks.altFixed ? state.suggestedAltText : '';
+          renderLiveBindings();
+          if (state.checks.altFixed) {
+            jumpToProofAnchor('cover');
+            showToast('Applied cover plate alt-text');
+          }
+        } else if (id === 'spell') {
+          state.checks.spellFixed = !state.checks.spellFixed;
+          renderLiveBindings();
+          if (state.checks.spellFixed) {
+            jumpToProofAnchor('spell');
+            showToast('Corrected "typeseting" to "typesetting"');
+          }
+        } else if (id === 'meta') {
+          if (!state.subtitle.trim()) {
+            state.subtitle = INITIAL_STATE.subtitle;
+            inputSubtitle.value = state.subtitle;
+          }
+          if (!state.slug.trim()) {
+            state.slug = sanitizeSlug(state.title) || INITIAL_STATE.slug;
+            inputSlug.value = state.slug;
+          }
+          renderLiveBindings();
+          showToast('Restored missing metadata fields');
+        } else if (id === 'substack-info') {
+          setFormat('substack');
+          setTimeout(() => jumpToProofAnchor('table'), 40);
+        }
+      }
+
+      /* =======================================================================
+         Destinations Rendering
+         ======================================================================= */
+      function renderDestinations() {
+        // 1. ATProto targets
+        atprotoDestList.innerHTML = '';
+        state.atprotoTargets.forEach((pub, idx) => {
+          const row = document.createElement('div');
+          row.className = 'dest-row';
+
+          const syncBadge = pub.isUpdate
+            ? '<span class="sync-badge update">' + escapeHtml(pub.syncedLabel) + ' · Update post</span>'
+            : '<span class="sync-badge new-post">New post</span>';
+
+          const fallbackControl = pub.fallback
+            ? '<div class="dest-controls-inline">' +
+                '<label class="field-hint" for="fmt-override-' + idx + '">Driver</label>' +
+                '<select class="fallback-select" id="fmt-override-' + idx + '" data-atproto-driver="' + idx + '">' +
+                  ['WhiteWind', 'Markpub', 'Offprint', 'Leaflet', 'Pckt', 'GreenGale'].map((opt) =>
+                    '<option value="' + opt + '"' + (pub.driver === opt ? ' selected' : '') + '>' + opt + '</option>'
+                  ).join('') +
+                '</select>' +
+              '</div>'
+            : '';
+
+          row.innerHTML =
+            '<input type="checkbox" class="dest-check" id="at-check-' + idx + '" data-atproto-toggle="' + idx + '"' + (pub.checked ? ' checked' : '') + ' />' +
+            '<span class="dest-icon mono" style="font-size: 10px; font-weight: 700;" aria-hidden="true">' + pub.monogram + '</span>' +
+            '<div class="dest-info">' +
+              '<label class="dest-name-line" for="at-check-' + idx + '" style="cursor: pointer;">' +
+                '<span class="dest-name">' + escapeHtml(pub.name) + '</span>' +
+                '<span class="driver-tag">' + escapeHtml(pub.driver) + '</span>' +
+              '</label>' +
+              '<div class="dest-sub mono">' + escapeHtml(pub.host) + '</div>' +
+              '<div class="dest-sync-line">' + syncBadge + '</div>' +
+              fallbackControl +
+            '</div>';
+
+          atprotoDestList.appendChild(row);
+        });
+
+        // 2. Substack target
+        const sub = state.substackTarget;
+        const subBadge = sub.isUpdate
+          ? '<span class="sync-badge update">' + escapeHtml(sub.syncedLabel) + ' · Update ' + sub.mode + '</span>'
+          : '<span class="sync-badge new-post">New ' + sub.mode + '</span>';
+
+        substackDestList.innerHTML = '';
+        const subRow = document.createElement('div');
+        subRow.className = 'dest-row';
+        subRow.innerHTML =
+          '<input type="checkbox" class="dest-check" id="substack-check"' + (sub.checked ? ' checked' : '') + ' />' +
+          '<span class="dest-icon" aria-hidden="true">' + svgIcon('substack') + '</span>' +
+          '<div class="dest-info">' +
+            '<label class="dest-name-line" for="substack-check" style="cursor: pointer;">' +
+              '<span class="dest-name">' + escapeHtml(sub.name) + '</span>' +
+              '<span class="driver-tag">Substack</span>' +
+            '</label>' +
+            '<div class="dest-sub mono">' + escapeHtml(sub.host) + '</div>' +
+            '<div class="dest-sync-line">' + subBadge + '</div>' +
+            '<div class="dest-controls-inline">' +
+              '<div class="mini-seg" role="group" aria-label="Substack delivery mode">' +
+                '<button type="button" data-substack-mode="draft" aria-pressed="' + (sub.mode === 'draft') + '">Draft</button>' +
+                '<button type="button" data-substack-mode="publish" aria-pressed="' + (sub.mode === 'publish') + '">Publish</button>' +
+              '</div>' +
+              '<span class="field-hint">' + (sub.mode === 'publish' ? 'Opens ready publish dialog in browser' : 'Updates draft in browser tab') + '</span>' +
+            '</div>' +
+          '</div>';
+        substackDestList.appendChild(subRow);
+
+        substackNoticeBand.classList.toggle('hidden', !sub.checked);
+
+        // 3. Local Export target
+        const loc = state.localExport;
+        localDestList.innerHTML = '';
+        const locRow = document.createElement('div');
+        locRow.className = 'dest-row';
+        const fmtDefs = [
+          { key: 'pdf', label: 'PDF' },
+          { key: 'html', label: 'HTML' },
+          { key: 'docx', label: 'DOCX' },
+          { key: 'md', label: 'Markdown' }
+        ];
+        const chipsHtml = fmtDefs.map((f) =>
+          '<button type="button" class="format-chip" data-local-fmt="' + f.key + '" aria-pressed="' + Boolean(loc.formats[f.key]) + '">' + f.label + '</button>'
+        ).join('');
+
+        locRow.innerHTML =
+          '<input type="checkbox" class="dest-check" id="local-check"' + (loc.checked ? ' checked' : '') + ' />' +
+          '<span class="dest-icon" aria-hidden="true">' + svgIcon('export') + '</span>' +
+          '<div class="dest-info">' +
+            '<label class="dest-name-line" for="local-check" style="cursor: pointer;">' +
+              '<span class="dest-name">Export local files</span>' +
+            '</label>' +
+            '<div class="dest-sub">Writes print or portable copies to disk</div>' +
+            '<div class="dest-controls-inline' + (loc.checked ? '' : ' local-formats-muted') + '">' + chipsHtml + '</div>' +
+          '</div>';
+        localDestList.appendChild(locRow);
+
+        renderPreflight();
+        renderFooter();
+      }
+
+      /* =======================================================================
+         Footer Selection Count & Primary CTA
+         ======================================================================= */
+      function getSelectedTargets() {
+        const targets = [];
+        state.atprotoTargets.forEach((pub) => {
+          if (pub.checked) targets.push({ kind: 'atproto', pub });
+        });
+        if (state.substackTarget.checked) {
+          targets.push({ kind: 'substack', pub: state.substackTarget });
+        }
+        if (state.localExport.checked) {
+          const activeFmts = Object.keys(state.localExport.formats).filter((k) => state.localExport.formats[k]);
+          if (activeFmts.length > 0) {
+            targets.push({ kind: 'local', formats: activeFmts });
+          }
+        }
+        return targets;
+      }
+
+      function renderFooter() {
+        const selected = getSelectedTargets();
+        const openChecks = getPreflightItems().filter((i) => !i.resolved).length;
+
+        const updates = selected.filter((t) => (t.kind === 'atproto' || t.kind === 'substack') && t.pub.isUpdate).length;
+        const fresh = selected.filter((t) => (t.kind === 'atproto' || t.kind === 'substack') && !t.pub.isUpdate).length;
+        const hasLocal = selected.some((t) => t.kind === 'local');
+
+        if (selected.length === 0) {
+          footerTargetSummary.textContent = 'Select at least one destination';
+          publishBtnLabel.textContent = 'Publish';
+          publishSubmitBtn.disabled = true;
+        } else {
+          const parts = [];
+          if (updates) parts.push(updates + (updates === 1 ? ' update' : ' updates'));
+          if (fresh) parts.push(fresh + ' new');
+          if (hasLocal) parts.push('local export');
+          footerTargetSummary.textContent = selected.length + (selected.length === 1 ? ' destination' : ' destinations') + ' · ' + parts.join(', ');
+          publishBtnLabel.textContent = (updates > 0 ? 'Publish & Update' : 'Publish') + ' (' + selected.length + ')';
+          publishSubmitBtn.disabled = false;
+        }
+
+        if (openChecks === 0) {
+          footerPreflightNote.textContent = 'Pre-Flight clear';
+          footerPreflightNote.style.color = 'var(--success)';
+        } else {
+          footerPreflightNote.textContent = openChecks + (openChecks === 1 ? ' check open' : ' checks open');
+          footerPreflightNote.style.color = 'var(--warning)';
+        }
+      }
+
+      /* =======================================================================
+         Simulated Multi-Destination Publish Flow (Respects Reduce Motion)
+         ======================================================================= */
+      function buildLiveUrl(pub) {
+        const slug = state.slug.trim() || 'untitled-post';
+        if (pub.useRkey) {
+          return 'https://' + pub.host + '/' + pub.rkey;
+        }
+        return 'https://' + pub.host + pub.pathPrefix + slug;
+      }
+
+      function buildAtUri(pub) {
+        const collection = pub.driver === 'GreenGale' ? 'app.greengale.document' : 'site.standard.document';
+        return 'at://did:plc:7k9m2v8x4q1r/' + collection + '/' + pub.rkey;
+      }
+
+      async function runPublishFlow() {
+        const targets = getSelectedTargets();
+        if (targets.length === 0 || state.publishing) return;
+
+        state.publishing = true;
+        inspectorRail.classList.add('is-receipt');
+        receiptDoneBtn.disabled = true;
+        receiptCloseBtn.disabled = true;
+
+        const instant = prefersReducedMotion();
+        const stepDelay = (ms) => new Promise((resolve) => setTimeout(resolve, instant ? 0 : ms));
+
+        const hasSubstack = targets.some((t) => t.kind === 'substack');
+        const hasAtproto = targets.some((t) => t.kind === 'atproto');
+
+        const phases = [
+          { id: 'ir', label: 'Extracted CommonPublishDoc & UTF-8 byte facets' },
+          {
+            id: 'assets',
+            label: hasSubstack && hasAtproto
+              ? 'Uploaded 1 deduplicated blob (uploadBlob) & rasterized 2x table PNG'
+              : hasSubstack
+                ? 'Rasterized 1 table at 2x PNG via folio-typo::block_raster'
+                : 'Uploaded 1 deduplicated image blob via uploadBlob'
+          },
+          { id: 'dispatch', label: 'Writing records to ' + targets.length + (targets.length === 1 ? ' destination' : ' destinations') }
+        ];
+
+        receiptTitle.textContent = 'Publishing manuscript...';
+        receiptSubtitle.textContent = 'Running folio-integrations publish pipeline';
+        receiptSidecarNote.textContent = 'Waiting for target receipts...';
+
+        function renderPhases(activeIdx) {
+          pipelineSteps.innerHTML = phases.map((ph, i) => {
+            const cls = i < activeIdx ? 'done' : i === activeIdx ? 'active' : '';
+            const icon = i < activeIdx
+              ? svgIcon('pass')
+              : i === activeIdx
+                ? (instant ? svgIcon('info') : '<span class="step-spinner" aria-hidden="true"></span>')
+                : '<span style="width:14px;display:inline-block;text-align:center;">&middot;</span>';
+            return '<div class="pipeline-step ' + cls + '">' + icon + '<span>' + escapeHtml(ph.label) + '</span></div>';
+          }).join('');
+        }
+
+        // Prepare destination receipt rows
+        receiptList.innerHTML = '';
+        const rowEls = targets.map((target, idx) => {
+          const el = document.createElement('div');
+          el.className = 'receipt-item';
+          const name = target.kind === 'local'
+            ? 'Local Export (' + target.formats.map((f) => f.toUpperCase()).join(', ') + ')'
+            : target.pub.name;
+          el.innerHTML =
+            '<div class="receipt-item-head">' +
+              '<div class="receipt-item-name"><span>' + escapeHtml(name) + '</span></div>' +
+              '<span class="receipt-status running" id="r-status-' + idx + '">Queued</span>' +
+            '</div>' +
+            '<div id="r-body-' + idx + '" class="field-hint">Waiting for pipeline...</div>';
+          receiptList.appendChild(el);
+          return el;
+        });
+
+        renderPhases(0);
+        await stepDelay(320);
+        renderPhases(1);
+        await stepDelay(380);
+        renderPhases(2);
+
+        for (let i = 0; i < targets.length; i++) {
+          const target = targets[i];
+          const statusEl = document.getElementById('r-status-' + i);
+          const bodyEl = document.getElementById('r-body-' + i);
+
+          statusEl.textContent = target.kind === 'substack'
+            ? 'Handing off...'
+            : target.kind === 'local'
+              ? 'Writing files...'
+              : (target.pub.isUpdate ? 'putRecord...' : 'createRecord...');
+          await stepDelay(360);
+
+          statusEl.className = 'receipt-status done';
+
+          if (target.kind === 'atproto') {
+            const pub = target.pub;
+            const liveUrl = buildLiveUrl(pub);
+            const atUri = buildAtUri(pub);
+            statusEl.textContent = pub.isUpdate ? 'Updated' : 'Published';
+
+            bodyEl.innerHTML =
+              '<div class="copy-line">' +
+                '<span class="copy-line-text mono" title="' + escapeHtml(liveUrl) + '">' + escapeHtml(liveUrl) + '</span>' +
+                '<button type="button" class="copy-btn" data-copy="' + escapeHtml(liveUrl) + '">Copy URL</button>' +
+              '</div>' +
+              '<div class="at-uri-pill mono" title="' + escapeHtml(atUri) + '">' +
+                '<span>' + escapeHtml(atUri) + '</span>' +
+                '<button type="button" class="copy-btn" data-copy="' + escapeHtml(atUri) + '">Copy AT-URI</button>' +
+              '</div>';
+
+            // Persist simulated DocumentSidecar sync update
+            pub.isUpdate = true;
+            pub.syncedLabel = 'Synced just now';
+          } else if (target.kind === 'substack') {
+            const sub = target.pub;
+            const draftUrl = 'https://' + sub.host + '/publish/post/' + sub.draftId;
+            statusEl.textContent = sub.mode === 'publish'
+              ? 'Ready to publish'
+              : (sub.isUpdate ? 'Draft updated' : 'Draft created');
+
+            bodyEl.innerHTML =
+              '<div class="copy-line">' +
+                '<span class="copy-line-text mono" title="' + escapeHtml(draftUrl) + '">' + escapeHtml(draftUrl) + '</span>' +
+                '<button type="button" class="copy-btn" data-copy="' + escapeHtml(draftUrl) + '">Copy URL</button>' +
+              '</div>' +
+              '<div class="field-hint">Handed off via one-shot 127.0.0.1 companion bridge (' +
+                (sub.mode === 'publish' ? 'publish review tab opened' : 'draft saved on Substack') + ').</div>';
+
+            sub.isUpdate = true;
+            sub.syncedLabel = 'Draft synced just now';
+          } else if (target.kind === 'local') {
+            const slug = state.slug.trim() || 'untitled-post';
+            const files = target.formats.map((ext) => '~/Documents/Exports/' + slug + '.' + ext);
+            statusEl.textContent = 'Exported';
+            bodyEl.innerHTML = files.map((filePath) =>
+              '<div class="copy-line" style="margin-bottom: 4px;">' +
+                '<span class="copy-line-text mono" title="' + escapeHtml(filePath) + '">' + escapeHtml(filePath) + '</span>' +
+                '<button type="button" class="copy-btn" data-copy="' + escapeHtml(filePath) + '">Copy path</button>' +
+              '</div>'
+            ).join('');
+          }
+        }
+
+        renderPhases(phases.length);
+        receiptTitle.textContent = 'Published to ' + targets.length + (targets.length === 1 ? ' destination' : ' destinations');
+        receiptSubtitle.textContent = 'All records and local exports completed cleanly';
+        receiptSidecarNote.textContent = 'DocumentSidecar saved · Ctrl+S safe';
+        receiptDoneBtn.disabled = false;
+        receiptCloseBtn.disabled = false;
+        state.publishing = false;
+
+        renderDestinations();
+        showToast('Publishing complete');
+      }
+
+      /* =======================================================================
+         Format & Theme Switching
+         ======================================================================= */
+      function setFormat(fmt) {
+        state.format = fmt;
+        document.querySelectorAll('[data-format]').forEach((btn) => {
+          btn.setAttribute('aria-selected', String(btn.dataset.format === fmt));
+        });
+        document.querySelectorAll('.proof-view').forEach((view) => {
+          view.classList.toggle('active', view.id === 'view-' + fmt);
+        });
+
+        bookControls.classList.toggle('visible', fmt === 'book');
+        coverToggleWrap.style.display = (fmt === 'web' || fmt === 'substack' || fmt === 'card') ? 'inline-flex' : 'none';
+
+        const specs = {
+          web: 'Web Essay · site.standard.document · 65ch reading measure',
+          substack: 'Substack Newsletter · ProseMirror v1 · Fixed light email canvas',
+          book: (state.bookTrim === 'a5' ? 'A5 (148 × 210 mm)' : '6×9 in Trade') + ' · Running headers & asymmetric gutters · 2 pages',
+          screenplay: 'Screenplay PDF · US Letter · Courier 12pt · 1.5" left / 1.0" right',
+          card: 'Standard.site Card · ATProto syndication preview & live record JSON'
+        };
+        proofSpecLabel.textContent = specs[fmt] || '';
+        proofStage.scrollTop = 0;
+      }
+
+      function setTheme(theme) {
+        state.theme = theme;
+        root.setAttribute('data-theme', theme);
+        document.querySelectorAll('[data-theme-set]').forEach((btn) => {
+          btn.setAttribute('aria-selected', String(btn.dataset.themeSet === theme));
+        });
+      }
+
+      function setBookTrim(trim) {
+        state.bookTrim = trim;
+        document.getElementById('trim-6x9').setAttribute('aria-pressed', String(trim === '6x9'));
+        document.getElementById('trim-a5').setAttribute('aria-pressed', String(trim === 'a5'));
+        document.querySelectorAll('[data-book-page]').forEach((page) => {
+          page.classList.toggle('a5', trim === 'a5');
+        });
+        const trimText = trim === 'a5' ? 'A5 (148 × 210 mm)' : '6 × 9 in trade';
+        document.getElementById('colophon-trim').textContent = trimText;
+        document.getElementById('colophon-folio-size').textContent = trim === 'a5' ? 'A5 Edition' : '6×9 Trade';
+        if (state.format === 'book') setFormat('book');
+      }
+
+      function setDrawerOpen(open) {
+        rationaleDrawer.classList.toggle('open', open);
+        drawerBackdrop.classList.toggle('open', open);
+        openRationaleBtn.setAttribute('aria-expanded', String(open));
+        if (open) {
+          closeRationaleBtn.focus();
+        } else {
+          openRationaleBtn.focus();
+        }
+      }
+
+      /* =======================================================================
+         Event Listeners
+         ======================================================================= */
+      // Format switcher
+      document.querySelectorAll('[data-format]').forEach((btn) => {
+        btn.addEventListener('click', () => setFormat(btn.dataset.format));
+      });
+
+      // 4-Theme switcher
+      document.querySelectorAll('[data-theme-set]').forEach((btn) => {
+        btn.addEventListener('click', () => setTheme(btn.dataset.themeSet));
+      });
+
+      // Book trim & guides
+      document.getElementById('trim-6x9').addEventListener('click', () => setBookTrim('6x9'));
+      document.getElementById('trim-a5').addEventListener('click', () => setBookTrim('a5'));
+      document.getElementById('toggle-guides').addEventListener('change', (e) => {
+        state.showGuides = e.target.checked;
+        document.getElementById('book-spread').classList.toggle('show-guides', state.showGuides);
+      });
+
+      // Cover banner toggle
+      document.getElementById('toggle-cover').addEventListener('change', (e) => {
+        state.showCover = e.target.checked;
+        renderLiveBindings();
+      });
+
+      // Live metadata editing
+      inputTitle.addEventListener('input', (e) => {
+        state.title = e.target.value;
+        renderLiveBindings();
+      });
+
+      inputSubtitle.addEventListener('input', (e) => {
+        state.subtitle = e.target.value;
+        renderLiveBindings();
+      });
+
+      inputSlug.addEventListener('input', (e) => {
+        state.slug = e.target.value;
+        renderLiveBindings();
+      });
+
+      document.getElementById('slug-from-title').addEventListener('click', () => {
+        const nextSlug = sanitizeSlug(state.title) || 'untitled-post';
+        state.slug = nextSlug;
+        inputSlug.value = nextSlug;
+        renderLiveBindings();
+        showToast('Updated slug from title');
+      });
+
+      // Tags editing
+      inputTagAdd.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ',') {
+          e.preventDefault();
+          const val = inputTagAdd.value.trim().toLowerCase().replace(/^#+/, '').replace(/,/g, '');
+          if (val && !state.tags.includes(val)) {
+            state.tags.push(val);
+            renderTagsEditor();
+            renderLiveBindings();
+          }
+          inputTagAdd.value = '';
+        } else if (e.key === 'Backspace' && !inputTagAdd.value && state.tags.length > 0) {
+          state.tags.pop();
+          renderTagsEditor();
+          renderLiveBindings();
+        }
+      });
+
+      tagsEditor.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-tag-remove]');
+        if (btn) {
+          const idx = Number(btn.dataset.tagRemove);
+          state.tags.splice(idx, 1);
+          renderTagsEditor();
+          renderLiveBindings();
+        } else if (e.target === tagsEditor) {
+          inputTagAdd.focus();
+        }
+      });
+
+      // Pre-Flight actions & jumps
+      preflightList.addEventListener('click', (e) => {
+        const actionBtn = e.target.closest('[data-preflight-action]');
+        if (actionBtn) {
+          handlePreflightAction(actionBtn.dataset.preflightAction);
+          return;
+        }
+        const jumpEl = e.target.closest('[data-preflight-jump]');
+        if (jumpEl) {
+          jumpToProofAnchor(jumpEl.dataset.preflightJump);
+        }
+      });
+
+      preflightList.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          const jumpEl = e.target.closest('[data-preflight-jump]');
+          if (jumpEl) {
+            e.preventDefault();
+            jumpToProofAnchor(jumpEl.dataset.preflightJump);
+          }
+        }
+      });
+
+      // Direct clicks on proof annotations also fix cleanly or spotlight
+      document.addEventListener('click', (e) => {
+        const fixMarker = e.target.closest('[data-jump-fix]');
+        if (!fixMarker) return;
+        const kind = fixMarker.dataset.jumpFix;
+        if (kind === 'spell' && !state.checks.spellFixed) handlePreflightAction('spell');
+        if (kind === 'citation' && !state.checks.citationFixed) handlePreflightAction('citation');
+      });
+
+      fixAllBtn.addEventListener('click', () => {
+        state.checks.citationFixed = true;
+        state.checks.spellFixed = true;
+        if (state.showCover) {
+          state.checks.altFixed = true;
+          state.altText = state.suggestedAltText;
+        }
+        if (!state.subtitle.trim()) {
+          state.subtitle = INITIAL_STATE.subtitle;
+          inputSubtitle.value = state.subtitle;
+        }
+        if (!state.slug.trim()) {
+          state.slug = sanitizeSlug(state.title) || INITIAL_STATE.slug;
+          inputSlug.value = state.slug;
+        }
+        renderLiveBindings();
+        showToast('All pre-flight checks resolved');
+      });
+
+      // Destinations delegation
+      atprotoDestList.addEventListener('change', (e) => {
+        const check = e.target.closest('[data-atproto-toggle]');
+        if (check) {
+          state.atprotoTargets[Number(check.dataset.atprotoToggle)].checked = check.checked;
+          renderFooter();
+          return;
+        }
+        const sel = e.target.closest('[data-atproto-driver]');
+        if (sel) {
+          const pub = state.atprotoTargets[Number(sel.dataset.atprotoDriver)];
+          pub.driver = sel.value;
+          renderDestinations();
+        }
+      });
+
+      substackDestList.addEventListener('change', (e) => {
+        if (e.target.id === 'substack-check') {
+          state.substackTarget.checked = e.target.checked;
+          renderDestinations();
+        }
+      });
+
+      substackDestList.addEventListener('click', (e) => {
+        const modeBtn = e.target.closest('[data-substack-mode]');
+        if (modeBtn) {
+          state.substackTarget.mode = modeBtn.dataset.substackMode;
+          renderDestinations();
+          renderLiveBindings();
+        }
+      });
+
+      localDestList.addEventListener('change', (e) => {
+        if (e.target.id === 'local-check') {
+          state.localExport.checked = e.target.checked;
+          renderDestinations();
+        }
+      });
+
+      localDestList.addEventListener('click', (e) => {
+        const fmtBtn = e.target.closest('[data-local-fmt]');
+        if (fmtBtn) {
+          const key = fmtBtn.dataset.localFmt;
+          state.localExport.formats[key] = !state.localExport.formats[key];
+          if (Object.values(state.localExport.formats).some(Boolean)) {
+            state.localExport.checked = true;
+          } else {
+            state.localExport.checked = false;
+          }
+          renderDestinations();
+        }
+      });
+
+      // Simulated PDS Refresh
+      document.getElementById('refresh-pds-btn').addEventListener('click', () => {
+        showToast('Scanned @alexis.bsky.social PDS · 5 publications up to date');
+      });
+
+      // Publish button & receipt panel
+      publishSubmitBtn.addEventListener('click', runPublishFlow);
+
+      function exitReceipt() {
+        if (state.publishing) return;
+        inspectorRail.classList.remove('is-receipt');
+      }
+      receiptCloseBtn.addEventListener('click', exitReceipt);
+      receiptDoneBtn.addEventListener('click', exitReceipt);
+
+      receiptList.addEventListener('click', (e) => {
+        const copyBtn = e.target.closest('[data-copy]');
+        if (copyBtn) {
+          copyToClipboard(copyBtn.dataset.copy, copyBtn);
+        }
+      });
+
+      // Back to manuscript button (gentle feedback inside standalone mockup)
+      document.getElementById('back-to-editor').addEventListener('click', () => {
+        showToast('In Folio, returns focus directly to the active document pane');
+      });
+
+      // Design Rationale drawer
+      openRationaleBtn.addEventListener('click', () => setDrawerOpen(true));
+      closeRationaleBtn.addEventListener('click', () => setDrawerOpen(false));
+      drawerBackdrop.addEventListener('click', () => setDrawerOpen(false));
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && rationaleDrawer.classList.contains('open')) {
+          setDrawerOpen(false);
+        }
+      });
+
+      toggleReduceMotion.addEventListener('change', (e) => {
+        state.reduceMotionOverride = e.target.checked;
+        root.classList.toggle('reduce-motion', state.reduceMotionOverride);
+        showToast(state.reduceMotionOverride ? 'Reduced motion active' : 'Standard motion active');
+      });
+
+      /* =======================================================================
+         Initial Render
+         ======================================================================= */
+      renderTagsEditor();
+      renderDestinations();
+      renderLiveBindings();
+      setFormat('web');
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,3340 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="paper-light" data-reduce-motion="false">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Folio — Calm Focus Flow, Bookcraft Studio &amp; Session Rhythm</title>
+  <style>
+    /* =====================================================================
+       Folio Design Exploration 05: Focus Flow, Typography Lab & Rhythm
+       Color tokens mapped directly from crates/folio-ui/src/theme.rs
+       Motion constants mapped directly from crates/folio-ui/src/motion.rs
+       ===================================================================== */
+
+    :root {
+      /* Paper Light (default) */
+      --paper: #FBF9F6;
+      --paper-recessed: #F4F2EC;
+      --chrome-bg: #F2F0EB;
+      --ink: #1C1917;
+      --muted-ink: #6A645D;
+      --dimmed-ink: #B7B1A8;
+      --accent: #1D4ED8;
+      --on-accent: #FFFFFF;
+      --selection: #E0EBFD;
+      --code-bg: #EFECE5;
+      --border: #E3DFD7;
+      --caret: #1D4ED8;
+      --horizon-track: rgba(28, 25, 23, 0.07);
+      --horizon-fill: rgba(29, 78, 216, 0.56);
+      --horizon-done: rgba(29, 78, 216, 0.85);
+      --guide-line: rgba(29, 78, 216, 0.28);
+      --guide-wash: rgba(29, 78, 216, 0.04);
+      --hover-fill: rgba(28, 25, 23, 0.055);
+      --active-pill: #FBF9F6;
+      --popover-shadow: 0 12px 32px rgba(28, 25, 23, 0.10), 0 2px 6px rgba(28, 25, 23, 0.05);
+      --sheet-shadow: 0 1px 3px rgba(28, 25, 23, 0.04);
+      --tint-band: #F4F2EC;
+
+      /* MotionClock constants (motion.rs) */
+      --ease-expo: cubic-bezier(0.16, 1, 0.3, 1);
+      --dur-sidebar-open: 180ms;
+      --dur-sidebar-close: 145ms;
+      --dur-tab-rule: 150ms;
+      --dur-modal: 140ms;
+      --dur-focus-lamp: 160ms;
+      --dur-veil-dim: 300ms;
+      --dur-veil-wake: 140ms;
+      --veil-alpha: 1;
+
+      /* UI Chrome typography */
+      --font-ui: 'Inter Variable', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+      --font-mono: 'iA Writer Mono S', 'iA Writer Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+      /* Live Bookcraft Studio typography variables */
+      --prose-font: 'iA Writer Quattro S', 'iA Writer Quattro V', 'iA Writer Quattro', 'iA Writer Duospace', 'IBM Plex Sans', 'Liberation Sans', 'Noto Sans', system-ui, sans-serif;
+      --prose-size: 18px;
+      --prose-scale: 1;
+      --prose-leading: 1.65;
+      --prose-measure: 68ch;
+      --prose-tracking: -0.004em;
+      --prose-align: justify;
+      --prose-hyphens: auto;
+      --prose-ligatures: common-ligatures contextual;
+      --prose-hang-indent: -0.44em;
+    }
+
+    html[data-theme="warm-sepia"] {
+      --paper: #F6F0E2;
+      --paper-recessed: #EFE8D9;
+      --chrome-bg: #EDE5D4;
+      --ink: #2A2017;
+      --muted-ink: #776857;
+      --dimmed-ink: #BCAF9B;
+      --accent: #9A3412;
+      --on-accent: #FFFFFF;
+      --selection: #EBDAC0;
+      --code-bg: #EBE2CE;
+      --border: #DBD0BA;
+      --caret: #9A3412;
+      --horizon-track: rgba(42, 32, 23, 0.08);
+      --horizon-fill: rgba(154, 52, 18, 0.56);
+      --horizon-done: rgba(154, 52, 18, 0.86);
+      --guide-line: rgba(154, 52, 18, 0.30);
+      --guide-wash: rgba(154, 52, 18, 0.045);
+      --hover-fill: rgba(42, 32, 23, 0.06);
+      --active-pill: #F6F0E2;
+      --popover-shadow: 0 12px 32px rgba(42, 32, 23, 0.12), 0 2px 6px rgba(42, 32, 23, 0.06);
+      --sheet-shadow: 0 1px 3px rgba(42, 32, 23, 0.05);
+      --tint-band: #EFE8D9;
+    }
+
+    html[data-theme="dark-ink"] {
+      --paper: #17181B;
+      --paper-recessed: #121316;
+      --chrome-bg: #1E2024;
+      --ink: #E9E7E2;
+      --muted-ink: #9A9DA7;
+      --dimmed-ink: #555863;
+      --accent: #6EADFC;
+      --on-accent: #17181B;
+      --selection: #283955;
+      --code-bg: #23252B;
+      --border: #2F323A;
+      --caret: #6EADFC;
+      --horizon-track: rgba(233, 231, 226, 0.08);
+      --horizon-fill: rgba(110, 173, 252, 0.55);
+      --horizon-done: rgba(110, 173, 252, 0.88);
+      --guide-line: rgba(110, 173, 252, 0.30);
+      --guide-wash: rgba(110, 173, 252, 0.05);
+      --hover-fill: rgba(233, 231, 226, 0.075);
+      --active-pill: #262930;
+      --popover-shadow: 0 14px 36px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.30);
+      --sheet-shadow: 0 1px 3px rgba(0, 0, 0, 0.32);
+      --tint-band: #1E2024;
+    }
+
+    html[data-theme="oled-black"] {
+      --paper: #000000;
+      --paper-recessed: #060607;
+      --chrome-bg: #0B0B0C;
+      --ink: #EEEEF0;
+      --muted-ink: #9497A1;
+      --dimmed-ink: #4D5059;
+      --accent: #74B4FF;
+      --on-accent: #000000;
+      --selection: #203353;
+      --code-bg: #111215;
+      --border: #25262A;
+      --caret: #74B4FF;
+      --horizon-track: rgba(238, 238, 240, 0.10);
+      --horizon-fill: rgba(116, 180, 255, 0.60);
+      --horizon-done: rgba(116, 180, 255, 0.92);
+      --guide-line: rgba(116, 180, 255, 0.34);
+      --guide-wash: rgba(116, 180, 255, 0.06);
+      --hover-fill: rgba(238, 238, 240, 0.085);
+      --active-pill: #181A1F;
+      --popover-shadow: 0 14px 36px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.05);
+      --sheet-shadow: none;
+      --tint-band: #0B0B0C;
+    }
+
+    /* Reduce Motion: mirrors MotionClock::spatial_instant() (snaps spatial moves/transforms) */
+    html[data-reduce-motion="true"] {
+      --dur-sidebar-open: 0ms;
+      --dur-sidebar-close: 0ms;
+      --dur-tab-rule: 0ms;
+      --dur-modal: 0ms;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    ::selection {
+      background: var(--selection);
+      color: var(--ink);
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 800px;
+      width: 100%;
+      overflow: hidden;
+      background: var(--paper);
+      color: var(--ink);
+      font-family: var(--font-ui);
+      font-size: 13.5px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+    }
+
+    button, input, select {
+      font-family: inherit;
+      color: inherit;
+    }
+
+    button:focus-visible,
+    input:focus-visible,
+    [tabindex]:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .tabular {
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* =====================================================================
+       Application Shell (Workbench Sheet + Collapsible Rationale Drawer)
+       ===================================================================== */
+
+    .app-shell {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      background: var(--paper);
+      transition: background-color 180ms var(--ease-expo);
+    }
+
+    .app-shell.drawer-open {
+      background: var(--paper-recessed);
+    }
+
+    /* Collapsible Design Rationale Drawer (Left Sidebar Archetype) */
+    .rationale-drawer {
+      width: 0;
+      flex: 0 0 auto;
+      overflow: hidden;
+      background: var(--chrome-bg);
+      border-right: 0 solid var(--border);
+      transition:
+        width var(--dur-sidebar-close) var(--ease-expo),
+        border-right-width var(--dur-sidebar-close) var(--ease-expo);
+      display: flex;
+      flex-direction: column;
+    }
+
+    .app-shell.drawer-open .rationale-drawer {
+      width: 356px;
+      border-right-width: 1px;
+      transition:
+        width var(--dur-sidebar-open) var(--ease-expo),
+        border-right-width var(--dur-sidebar-open) var(--ease-expo);
+    }
+
+    .drawer-inner {
+      width: 355px;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .drawer-header {
+      min-height: 48px;
+      padding: 10px 14px 10px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--border);
+      flex: 0 0 auto;
+    }
+
+    .drawer-title {
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--ink);
+      letter-spacing: -0.01em;
+    }
+
+    .drawer-scroll {
+      flex: 1 1 auto;
+      overflow-y: auto;
+      scrollbar-width: thin;
+      scrollbar-color: var(--border) transparent;
+    }
+
+    .drawer-band {
+      padding: 14px 16px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .drawer-band.tinted {
+      background: var(--tint-band);
+    }
+
+    .drawer-band h3 {
+      margin: 0 0 8px 0;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink);
+      letter-spacing: -0.005em;
+    }
+
+    .drawer-band p {
+      margin: 0 0 9px 0;
+      font-size: 12.5px;
+      line-height: 1.58;
+      color: var(--muted-ink);
+    }
+
+    .drawer-band p:last-child {
+      margin-bottom: 0;
+    }
+
+    .telemetry-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px 12px;
+    }
+
+    .telemetry-cell {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .telemetry-label {
+      font-size: 11.5px;
+      color: var(--muted-ink);
+    }
+
+    .telemetry-value {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--ink);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .telemetry-value.active-accent {
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    .arch-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+
+    .arch-table th {
+      text-align: left;
+      font-weight: 600;
+      color: var(--ink);
+      padding: 6px 8px 6px 0;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .arch-table td {
+      padding: 7px 8px 7px 0;
+      border-bottom: 1px solid var(--border);
+      color: var(--muted-ink);
+      vertical-align: top;
+      line-height: 1.45;
+    }
+
+    .arch-table tr:last-child td {
+      border-bottom: none;
+    }
+
+    .code-chip {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      background: var(--code-bg);
+      color: var(--ink);
+      padding: 1px 5px;
+      border-radius: 3px;
+    }
+
+    /* =====================================================================
+       Main Center Workspace (Titlebar + Paper Sheet + Whisper Bar)
+       ===================================================================== */
+
+    .workspace-column {
+      flex: 1 1 auto;
+      min-width: 0;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      position: relative;
+      padding: 0;
+      transition: padding var(--dur-sidebar-open) var(--ease-expo);
+    }
+
+    .app-shell.drawer-open .workspace-column {
+      padding: 0 10px 8px 10px;
+    }
+
+    /* Edge wake detectors (invisible trigger strips along top & bottom edges) */
+    .edge-wake-top {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 54px;
+      pointer-events: none;
+      z-index: 5;
+    }
+
+    /* Top Titlebar — obeys Focus Veil */
+    .titlebar {
+      height: 48px;
+      flex: 0 0 auto;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 0 16px;
+      user-select: none;
+      position: relative;
+      z-index: 20;
+    }
+
+    .titlebar-chrome,
+    .whisper-chrome {
+      opacity: var(--veil-alpha);
+      transition: opacity var(--dur-veil-wake) var(--ease-expo);
+    }
+
+    body.is-veiled .titlebar-chrome,
+    body.is-veiled .whisper-chrome {
+      transition: opacity var(--dur-veil-dim) var(--ease-expo);
+    }
+
+    .titlebar-left,
+    .titlebar-center,
+    .titlebar-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .titlebar-left {
+      flex: 1 1 0;
+    }
+
+    .titlebar-center {
+      flex: 0 0 auto;
+    }
+
+    .titlebar-right {
+      flex: 1 1 0;
+      justify-content: flex-end;
+    }
+
+    .brand-mark {
+      width: 20px;
+      height: 20px;
+      flex: 0 0 auto;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .doc-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+      padding: 4px 6px;
+      border-radius: 6px;
+    }
+
+    .doc-title {
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--ink);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .save-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--accent);
+      opacity: 0;
+      transform: scale(0.6);
+      transition: opacity 160ms var(--ease-expo), transform 160ms var(--ease-expo);
+      flex: 0 0 auto;
+    }
+
+    .save-dot.is-dirty {
+      opacity: 0.85;
+      transform: scale(1);
+    }
+
+    .veil-badge {
+      font-size: 12px;
+      color: var(--muted-ink);
+      padding: 2px 6px;
+      border-radius: 4px;
+      white-space: nowrap;
+      display: none;
+    }
+
+    @media (min-width: 1180px) {
+      .veil-badge {
+        display: inline-block;
+      }
+    }
+
+    /* =====================================================================
+       Folio UI Kit Controls (kit.rs closed grammar)
+       ===================================================================== */
+
+    .kit-icon-btn,
+    .kit-subtle-btn {
+      appearance: none;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted-ink);
+      height: 30px;
+      padding: 0 9px;
+      border-radius: 6px;
+      font-size: 12.5px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+    }
+
+    .kit-icon-btn {
+      width: 30px;
+      padding: 0;
+    }
+
+    .kit-icon-btn:hover,
+    .kit-subtle-btn:hover {
+      background: var(--hover-fill);
+      color: var(--ink);
+    }
+
+    .kit-icon-btn.is-active,
+    .kit-subtle-btn.is-active {
+      background: var(--selection);
+      color: var(--accent);
+      border-color: color-mix(in srgb, var(--accent) 28%, transparent);
+    }
+
+    .kit-secondary-btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--paper);
+      color: var(--ink);
+      height: 28px;
+      padding: 0 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+    }
+
+    .kit-secondary-btn:hover {
+      background: var(--hover-fill);
+      border-color: color-mix(in srgb, var(--ink) 22%, var(--border));
+    }
+
+    .kit-primary-btn {
+      appearance: none;
+      border: 1px solid transparent;
+      background: var(--accent);
+      color: var(--on-accent);
+      height: 28px;
+      padding: 0 11px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: filter 120ms ease;
+    }
+
+    .kit-primary-btn:hover {
+      filter: brightness(1.06);
+    }
+
+    /* Segmented control with sliding ink indicator (TAB_RULE_MS = 150ms) */
+    .kit-segmented {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      background: var(--chrome-bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 4px;
+      height: 34px;
+      gap: 2px;
+    }
+
+    .kit-seg-indicator {
+      position: absolute;
+      top: 4px;
+      bottom: 4px;
+      left: 4px;
+      border-radius: 5px;
+      background: var(--active-pill);
+      border: 1px solid var(--border);
+      pointer-events: none;
+      transition:
+        transform var(--dur-tab-rule) var(--ease-expo),
+        width var(--dur-tab-rule) var(--ease-expo);
+      z-index: 0;
+    }
+
+    .kit-seg-btn {
+      position: relative;
+      z-index: 1;
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: var(--muted-ink);
+      height: 24px;
+      padding: 0 11px;
+      border-radius: 5px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      white-space: nowrap;
+      transition: color 120ms ease;
+    }
+
+    .kit-seg-btn:hover {
+      color: var(--ink);
+    }
+
+    .kit-seg-btn.is-active {
+      color: var(--ink);
+    }
+
+    /* Compact 4-Theme Swatch Strip */
+    .theme-swatches {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 7px;
+      border-radius: 8px;
+      background: var(--chrome-bg);
+      border: 1px solid var(--border);
+      height: 34px;
+    }
+
+    .theme-swatch {
+      appearance: none;
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      border: 1px solid rgba(128, 128, 128, 0.35);
+      cursor: pointer;
+      padding: 0;
+      position: relative;
+      transition: transform 120ms var(--ease-expo), box-shadow 120ms ease;
+    }
+
+    .theme-swatch:hover {
+      transform: scale(1.1);
+    }
+
+    .theme-swatch.is-active {
+      box-shadow: 0 0 0 1.5px var(--paper), 0 0 0 3px var(--accent);
+    }
+
+    .theme-swatch[data-set-theme="paper-light"] { background: #FBF9F6; }
+    .theme-swatch[data-set-theme="warm-sepia"] { background: #F2E6CC; }
+    .theme-swatch[data-set-theme="dark-ink"] { background: #1D1F24; }
+    .theme-swatch[data-set-theme="oled-black"] { background: #000000; }
+
+    .chrome-divider {
+      width: 1px;
+      height: 16px;
+      background: var(--border);
+      flex: 0 0 auto;
+    }
+
+    /* =====================================================================
+       Paper Sheet & Manuscript Canvas
+       ===================================================================== */
+
+    .paper-stage {
+      flex: 1 1 auto;
+      min-height: 0;
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      background: var(--paper);
+      border-radius: 0;
+      border: 0 solid var(--border);
+      box-shadow: none;
+      overflow: hidden;
+      transition:
+        border-radius var(--dur-sidebar-open) var(--ease-expo),
+        border-width var(--dur-sidebar-open) var(--ease-expo),
+        background-color 180ms var(--ease-expo);
+    }
+
+    .app-shell.drawer-open .paper-stage {
+      border-radius: 10px;
+      border-width: 1px;
+      box-shadow: var(--sheet-shadow);
+    }
+
+    .paper-scroller {
+      flex: 1 1 auto;
+      overflow-y: auto;
+      overflow-x: hidden;
+      position: relative;
+      scrollbar-width: thin;
+      scrollbar-color: var(--border) transparent;
+      padding: 52px 36px 128px 36px;
+    }
+
+    /* Soft paper apron just above the Word-Goal Horizon Line so scrolling text dissolves gently */
+    .paper-bottom-fade {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 38px;
+      height: 36px;
+      pointer-events: none;
+      background: linear-gradient(to bottom, transparent, var(--paper));
+      z-index: 6;
+    }
+
+    /* Typewriter optical horizon indicator (very subtle 1px margin ticks only when Typewriter is ON) */
+    .typewriter-horizon {
+      position: absolute;
+      top: 42%;
+      left: 0;
+      right: 0;
+      height: 1px;
+      pointer-events: none;
+      z-index: 3;
+      opacity: 0;
+      transition: opacity 200ms var(--ease-expo);
+    }
+
+    .paper-stage.typewriter-on .typewriter-horizon {
+      opacity: 1;
+    }
+
+    .typewriter-horizon::before,
+    .typewriter-horizon::after {
+      content: "";
+      position: absolute;
+      top: 0;
+      width: 14px;
+      height: 1px;
+      background: var(--accent);
+      opacity: 0.42;
+    }
+
+    .typewriter-horizon::before { left: 16px; }
+    .typewriter-horizon::after { right: 16px; }
+
+    /* Centered Measure Frame with Architectural Margin Caliper Guides */
+    .manuscript-column {
+      position: relative;
+      width: 100%;
+      max-width: var(--prose-measure);
+      margin: 0 auto;
+      transition: max-width 140ms var(--ease-expo);
+    }
+
+    .manuscript-column.is-dragging-measure {
+      transition: none;
+    }
+
+    /* Margin guides: visible while hovering/dragging Measure or pinned */
+    .measure-guides {
+      position: absolute;
+      top: -28px;
+      bottom: -24px;
+      left: 0;
+      right: 0;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 180ms var(--ease-expo);
+      z-index: 2;
+    }
+
+    .manuscript-column.show-guides .measure-guides {
+      opacity: 1;
+    }
+
+    .guide-edge-left,
+    .guide-edge-right {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      width: 1px;
+      background: var(--guide-line);
+    }
+
+    .guide-edge-left { left: 0; }
+    .guide-edge-right { right: 0; }
+
+    .guide-caliper {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 1px;
+      background: var(--guide-line);
+      display: flex;
+      justify-content: center;
+      align-items: center;
+    }
+
+    .guide-caliper::before,
+    .guide-caliper::after {
+      content: "";
+      position: absolute;
+      top: -4px;
+      width: 1px;
+      height: 9px;
+      background: var(--accent);
+      opacity: 0.65;
+    }
+
+    .guide-caliper::before { left: 0; }
+    .guide-caliper::after { right: 0; }
+
+    .guide-caliper-label {
+      background: var(--paper);
+      color: var(--accent);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-variant-numeric: tabular-nums;
+      padding: 3px 10px;
+      border: 1px solid var(--guide-line);
+      border-radius: 999px;
+      white-space: nowrap;
+      transform: translateY(-1px);
+    }
+
+    /* =====================================================================
+       Editable Manuscript Prose & Focus Spotlight Engine
+       ===================================================================== */
+
+    .manuscript {
+      font-family: var(--prose-font);
+      font-size: calc(var(--prose-size) * var(--prose-scale));
+      line-height: var(--prose-leading);
+      letter-spacing: var(--prose-tracking);
+      color: var(--ink);
+      caret-color: var(--caret);
+      font-variant-ligatures: var(--prose-ligatures);
+      hyphens: var(--prose-hyphens);
+      -webkit-hyphens: var(--prose-hyphens);
+      hanging-punctuation: first allow-end last;
+      position: relative;
+      z-index: 1;
+    }
+
+    .manuscript[data-hanging="false"] {
+      hanging-punctuation: none;
+    }
+
+    .doc-block {
+      outline: none;
+      margin: 0 0 1.05em 0;
+      text-align: var(--prose-align);
+      text-justify: inter-word;
+      color: var(--ink);
+      transition: color var(--dur-focus-lamp) var(--ease-expo);
+      position: relative;
+      min-height: 1.4em;
+      overflow-wrap: break-word;
+    }
+
+    .doc-block[data-kind="h1"] {
+      font-size: 1.72em;
+      line-height: 1.24;
+      font-weight: 600;
+      letter-spacing: -0.025em;
+      margin: 0 0 0.72em 0;
+      text-align: left;
+      hyphens: none;
+      -webkit-hyphens: none;
+    }
+
+    .doc-block[data-kind="h2"] {
+      font-size: 1.26em;
+      line-height: 1.32;
+      font-weight: 600;
+      letter-spacing: -0.018em;
+      margin: 1.65em 0 0.55em 0;
+      text-align: left;
+      hyphens: none;
+      -webkit-hyphens: none;
+    }
+
+    .doc-block[data-kind="quote"] {
+      padding-left: 1.25em;
+      margin: 1.25em 0;
+      font-style: italic;
+      border-left: 1px solid var(--border);
+    }
+
+    .doc-block[data-align-center="true"] {
+      text-align: center;
+    }
+
+    /* Optical Hanging Punctuation (cross-browser guaranteed visible margin hang!) */
+    .manuscript[data-hanging="true"] .doc-block[data-opens-quote="true"] {
+      text-indent: var(--prose-hang-indent);
+    }
+
+    .doc-block[data-opens-quote="true"] {
+      transition:
+        color var(--dur-focus-lamp) var(--ease-expo),
+        text-indent 160ms var(--ease-expo);
+    }
+
+    html[data-reduce-motion="true"] .doc-block[data-opens-quote="true"] {
+      transition: color var(--dur-focus-lamp) var(--ease-expo);
+    }
+
+    .sentence {
+      transition: color var(--dur-focus-lamp) var(--ease-expo);
+    }
+
+    /* Focus Dimming Mode: Paragraph */
+    .manuscript[data-focus-mode="paragraph"] .doc-block {
+      color: var(--dimmed-ink);
+    }
+
+    .manuscript[data-focus-mode="paragraph"] .doc-block.is-focused-block {
+      color: var(--ink);
+    }
+
+    /* Focus Dimming Mode: Sentence */
+    .manuscript[data-focus-mode="sentence"] .doc-block {
+      color: var(--dimmed-ink);
+    }
+
+    .manuscript[data-focus-mode="sentence"] .doc-block.is-focused-block[data-kind="h1"],
+    .manuscript[data-focus-mode="sentence"] .doc-block.is-focused-block[data-kind="h2"] {
+      color: var(--ink);
+    }
+
+    .manuscript[data-focus-mode="sentence"] .doc-block.is-focused-block .sentence {
+      color: var(--dimmed-ink);
+    }
+
+    .manuscript[data-focus-mode="sentence"] .doc-block.is-focused-block .sentence.is-focused-sentence {
+      color: var(--ink);
+    }
+
+    /* =====================================================================
+       Quiet Session Rhythm Whisper Bar + Soft Word-Goal Horizon Line
+       ===================================================================== */
+
+    .whisper-bar-wrap {
+      flex: 0 0 auto;
+      position: relative;
+      z-index: 15;
+      background: var(--paper);
+      user-select: none;
+    }
+
+    /* Soft Word-Goal Horizon Line along bottom edge of paper sheet */
+    .goal-horizon {
+      position: relative;
+      height: 2px;
+      width: 100%;
+      background: var(--horizon-track);
+      overflow: hidden;
+    }
+
+    .goal-horizon-fill {
+      position: absolute;
+      top: 0;
+      left: 0;
+      bottom: 0;
+      width: 0%;
+      background: var(--horizon-fill);
+      transition: width 220ms var(--ease-expo);
+    }
+
+    .goal-horizon.is-complete .goal-horizon-fill {
+      background: var(--horizon-done);
+    }
+
+    .goal-horizon.is-sprint-complete .goal-horizon-fill {
+      animation: calm-horizon-breath 1800ms var(--ease-expo) 2;
+    }
+
+    @keyframes calm-horizon-breath {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.42; }
+    }
+
+    html[data-reduce-motion="true"] .goal-horizon.is-sprint-complete .goal-horizon-fill {
+      animation: none;
+    }
+
+    .whisper-bar {
+      height: 36px;
+      padding: 0 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 12px;
+      color: var(--muted-ink);
+    }
+
+    .whisper-left,
+    .whisper-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .whisper-trigger {
+      appearance: none;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted-ink);
+      height: 26px;
+      padding: 0 8px;
+      margin-left: -8px;
+      border-radius: 5px;
+      font-size: 12px;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 120ms ease, color 120ms ease;
+    }
+
+    .whisper-trigger:hover,
+    .whisper-trigger.is-open {
+      background: var(--hover-fill);
+      color: var(--ink);
+    }
+
+    .sprint-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--muted-ink);
+      opacity: 0.45;
+      flex: 0 0 auto;
+      transition: background-color 200ms ease, opacity 200ms ease;
+    }
+
+    .sprint-dot.is-running {
+      background: var(--accent);
+      opacity: 0.85;
+      animation: quiet-breath 3600ms ease-in-out infinite;
+    }
+
+    .sprint-dot.is-done {
+      background: var(--accent);
+      opacity: 1;
+      animation: none;
+    }
+
+    @keyframes quiet-breath {
+      0%, 100% { opacity: 0.88; transform: scale(1); }
+      50% { opacity: 0.34; transform: scale(0.86); }
+    }
+
+    html[data-reduce-motion="true"] .sprint-dot.is-running {
+      animation: none;
+      opacity: 0.85;
+    }
+
+    .whisper-clock {
+      color: var(--ink);
+      font-weight: 500;
+      letter-spacing: 0.01em;
+    }
+
+    .whisper-quick-controls {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+    }
+
+    .whisper-mini-btn {
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: var(--muted-ink);
+      height: 24px;
+      padding: 0 7px;
+      border-radius: 4px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      transition: background-color 120ms ease, color 120ms ease;
+    }
+
+    .whisper-mini-btn:hover {
+      background: var(--hover-fill);
+      color: var(--ink);
+    }
+
+    .whisper-mini-btn.is-accent {
+      color: var(--accent);
+    }
+
+    .whisper-sep {
+      color: var(--border);
+    }
+
+    .whisper-metrics {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .goal-pill {
+      color: var(--ink);
+      font-weight: 500;
+    }
+
+    .goal-pill.is-met {
+      color: var(--accent);
+    }
+
+    /* =====================================================================
+       Floating Popovers: Bookcraft Studio & Session Rhythm
+       Folio elevated_popover_surface + embedded utility hairline grammar
+       ===================================================================== */
+
+    .popover-panel {
+      position: fixed;
+      z-index: 60;
+      background: var(--paper);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      box-shadow: var(--popover-shadow);
+      opacity: 0;
+      pointer-events: none;
+      transform: translateY(-4px);
+      transition:
+        opacity var(--dur-modal) var(--ease-expo),
+        transform var(--dur-modal) var(--ease-expo);
+      overflow: hidden;
+    }
+
+    .popover-panel.from-bottom {
+      transform: translateY(4px);
+    }
+
+    .popover-panel.is-open {
+      opacity: 1;
+      pointer-events: auto;
+      transform: translateY(0);
+    }
+
+    .bookcraft-popover {
+      top: 54px;
+      right: 16px;
+      width: 328px;
+      max-height: calc(100% - 102px);
+      display: flex;
+      flex-direction: column;
+    }
+
+    .session-popover {
+      bottom: 46px;
+      left: 16px;
+      width: 332px;
+    }
+
+    .popover-head {
+      padding: 10px 12px 10px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--border);
+      flex: 0 0 auto;
+    }
+
+    .popover-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink);
+      letter-spacing: -0.01em;
+    }
+
+    .popover-body {
+      overflow-y: auto;
+      scrollbar-width: thin;
+      scrollbar-color: var(--border) transparent;
+    }
+
+    .popover-zone {
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .popover-zone:last-child {
+      border-bottom: none;
+    }
+
+    .popover-zone.tinted {
+      background: var(--tint-band);
+    }
+
+    .zone-label-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 7px;
+    }
+
+    .zone-label {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--muted-ink);
+    }
+
+    .zone-readout {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--ink);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* 2x2 Typeface Specimen Grid inside Bookcraft Studio */
+    .font-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+    }
+
+    .font-choice {
+      appearance: none;
+      text-align: left;
+      padding: 7px 9px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--paper);
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+      transition: border-color 120ms ease, background-color 120ms ease;
+    }
+
+    .font-choice:hover {
+      background: var(--hover-fill);
+    }
+
+    .font-choice.is-selected {
+      border-color: var(--accent);
+      background: var(--selection);
+    }
+
+    .font-specimen {
+      font-size: 18px;
+      line-height: 1.2;
+      color: var(--ink);
+    }
+
+    .font-choice.is-selected .font-specimen {
+      color: var(--accent);
+    }
+
+    .font-name {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink);
+      margin-top: 2px;
+    }
+
+    .font-meta {
+      font-size: 11.5px;
+      color: var(--muted-ink);
+    }
+
+    /* Custom Precision Hairline Sliders */
+    .slider-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .slider-row {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .slider-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .slider-label {
+      font-size: 12.5px;
+      color: var(--ink);
+    }
+
+    .slider-val {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--muted-ink);
+      font-variant-numeric: tabular-nums;
+    }
+
+    input[type="range"].folio-range {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 100%;
+      height: 18px;
+      background: transparent;
+      cursor: pointer;
+      margin: 0;
+    }
+
+    input[type="range"].folio-range::-webkit-slider-runnable-track {
+      height: 2px;
+      background: var(--border);
+      border-radius: 999px;
+    }
+
+    input[type="range"].folio-range::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 13px;
+      height: 13px;
+      border-radius: 50%;
+      background: var(--paper);
+      border: 1.5px solid var(--accent);
+      margin-top: -5.5px;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);
+      transition: transform 110ms var(--ease-expo), background-color 110ms ease;
+    }
+
+    input[type="range"].folio-range:hover::-webkit-slider-thumb,
+    input[type="range"].folio-range:active::-webkit-slider-thumb {
+      transform: scale(1.12);
+      background: var(--accent);
+    }
+
+    input[type="range"].folio-range::-moz-range-track {
+      height: 2px;
+      background: var(--border);
+      border-radius: 999px;
+    }
+
+    input[type="range"].folio-range::-moz-range-thumb {
+      width: 13px;
+      height: 13px;
+      border-radius: 50%;
+      background: var(--paper);
+      border: 1.5px solid var(--accent);
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);
+    }
+
+    /* Toggle Rows inside Bookcraft Studio */
+    .toggle-list {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .toggle-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      cursor: pointer;
+    }
+
+    .toggle-text {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+    }
+
+    .toggle-name {
+      font-size: 12.5px;
+      color: var(--ink);
+    }
+
+    .toggle-hint {
+      font-size: 12px;
+      color: var(--muted-ink);
+    }
+
+    .folio-switch {
+      position: relative;
+      width: 32px;
+      height: 18px;
+      flex: 0 0 auto;
+    }
+
+    .folio-switch input {
+      position: absolute;
+      opacity: 0;
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      cursor: pointer;
+    }
+
+    .folio-switch-track {
+      position: absolute;
+      inset: 0;
+      border-radius: 999px;
+      background: var(--chrome-bg);
+      border: 1px solid var(--border);
+      transition: background-color 140ms var(--ease-expo), border-color 140ms ease;
+    }
+
+    .folio-switch-knob {
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: var(--muted-ink);
+      transition: transform 140ms var(--ease-expo), background-color 140ms ease;
+    }
+
+    .folio-switch input:checked + .folio-switch-track {
+      background: var(--accent);
+      border-color: var(--accent);
+    }
+
+    .folio-switch input:checked + .folio-switch-track .folio-switch-knob {
+      transform: translateX(14px);
+      background: var(--on-accent);
+    }
+
+    .folio-switch input:focus-visible + .folio-switch-track {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    /* Alignment full-width segmented control inside popover */
+    .full-segmented {
+      width: 100%;
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+    }
+
+    .full-segmented .kit-seg-btn {
+      justify-content: center;
+    }
+
+    .popover-footer {
+      padding: 8px 12px 8px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-top: 1px solid var(--border);
+      background: var(--tint-band);
+      flex: 0 0 auto;
+    }
+
+    /* Session Rhythm Popover internals */
+    .session-metrics-band {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+    }
+
+    .session-metric {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .session-metric-label {
+      font-size: 12px;
+      color: var(--muted-ink);
+    }
+
+    .session-metric-value {
+      font-size: 14.5px;
+      font-weight: 600;
+      color: var(--ink);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .preset-row {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: nowrap;
+    }
+
+    .preset-chip {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--paper);
+      color: var(--muted-ink);
+      height: 28px;
+      padding: 0 9px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+    }
+
+    .preset-chip:hover {
+      background: var(--hover-fill);
+      color: var(--ink);
+    }
+
+    .preset-chip.is-active {
+      background: var(--selection);
+      color: var(--accent);
+      border-color: color-mix(in srgb, var(--accent) 36%, transparent);
+    }
+
+    .inline-input-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-top: 8px;
+    }
+
+    .folio-input {
+      flex: 1 1 auto;
+      min-width: 0;
+      height: 28px;
+      padding: 0 9px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--paper);
+      color: var(--ink);
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .folio-input::placeholder {
+      color: var(--muted-ink);
+    }
+
+    .goal-progress-bar {
+      height: 4px;
+      border-radius: 999px;
+      background: var(--horizon-track);
+      overflow: hidden;
+      margin-top: 8px;
+    }
+
+    .goal-progress-bar-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--accent);
+      border-radius: 999px;
+      transition: width 200ms var(--ease-expo);
+    }
+
+    .sprint-complete-note {
+      margin-top: 9px;
+      padding: 9px 11px;
+      border-radius: 6px;
+      background: var(--selection);
+      color: var(--ink);
+      font-size: 12px;
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .sprint-complete-note.is-visible {
+      display: flex;
+    }
+
+    /* Responsive adjustments */
+    @media (max-width: 1220px) {
+      .titlebar-left,
+      .titlebar-right {
+        flex: 0 1 auto;
+      }
+      .titlebar-left {
+        min-width: 0;
+      }
+      .doc-title {
+        max-width: 150px;
+      }
+    }
+
+    @media (max-width: 960px) {
+      .doc-title { max-width: 120px; }
+      .hide-narrow { display: none; }
+      .app-shell.drawer-open .rationale-drawer {
+        position: fixed;
+        top: 0;
+        left: 0;
+        bottom: 0;
+        z-index: 70;
+        box-shadow: var(--popover-shadow);
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell" id="appShell">
+
+    <!-- ===============================================================
+         Collapsible Design Rationale Drawer (MotionClock Architecture)
+         =============================================================== -->
+    <aside class="rationale-drawer" id="rationaleDrawer" aria-label="Design Rationale">
+      <div class="drawer-inner">
+        <div class="drawer-header">
+          <span class="drawer-title">Design Rationale &amp; MotionClock</span>
+          <button class="kit-icon-btn" id="closeDrawerBtn" type="button" aria-label="Close Design Rationale">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+              <path d="M4 4l8 8M12 4l-8 8"/>
+            </svg>
+          </button>
+        </div>
+
+        <div class="drawer-scroll">
+          <section class="drawer-band tinted" aria-label="Live MotionClock telemetry">
+            <h3>Live MotionClock telemetry</h3>
+            <div class="telemetry-grid">
+              <div class="telemetry-cell">
+                <span class="telemetry-label">has_active()</span>
+                <span class="telemetry-value" id="telActive">false · 0.0% idle</span>
+              </div>
+              <div class="telemetry-cell">
+                <span class="telemetry-label">focus_veil.value()</span>
+                <span class="telemetry-value" id="telVeil">1.00 (awake)</span>
+              </div>
+              <div class="telemetry-cell">
+                <span class="telemetry-label">spotlight_scope</span>
+                <span class="telemetry-value" id="telScope">Sentence</span>
+              </div>
+              <div class="telemetry-cell">
+                <span class="telemetry-label">spatial_instant()</span>
+                <span class="telemetry-value" id="telReduce">false</span>
+              </div>
+              <div class="telemetry-cell">
+                <span class="telemetry-label">session_tick_sub</span>
+                <span class="telemetry-value" id="telTimerSub">unsubscribed</span>
+              </div>
+              <div class="telemetry-cell">
+                <span class="telemetry-label">measure_guide</span>
+                <span class="telemetry-value" id="telMeasure">68 ch (settled)</span>
+              </div>
+            </div>
+          </section>
+
+          <section class="drawer-band">
+            <h3>Zero-idle-CPU contract</h3>
+            <p>
+              Folio subscribes to <span class="code-chip">iced::window::frames()</span> only while
+              <span class="code-chip">MotionClock::has_active()</span> returns true. Every slider drag,
+              reading-lamp fade, and typewriter scroll settles cleanly back to 0.0% resting CPU.
+            </p>
+            <p>
+              While typing in Focus mode, a single one-shot <span class="code-chip">focus_veil_deadline_stream</span>
+              waits <span class="code-chip">1,100 ms</span> before dimming top and bottom chrome to
+              <span class="code-chip">0.28</span> opacity over <span class="code-chip">300 ms</span>. Pointer wake
+              listeners attach only while veiled and clear immediately on edge approach (<span class="code-chip">140 ms</span>).
+            </p>
+          </section>
+
+          <section class="drawer-band">
+            <h3>Calm, non-gamified rhythm</h3>
+            <p>
+              Writing sprints run in ephemeral <span class="code-chip">SessionTimerState</span> and attach a 1 Hz clock
+              subscription only during <span class="code-chip">TimerRunState::Running</span>. Progress lives on a
+              2 px bottom horizon hairline along the paper edge rather than streaks or alerts.
+            </p>
+            <p>
+              When a sprint completes, the clock settles softly in the accent hue and offers a rest interval instead of
+              flashing red or stealing keyboard focus from the manuscript.
+            </p>
+          </section>
+
+          <section class="drawer-band">
+            <h3>Bookcraft Studio &amp; margin calipers</h3>
+            <p>
+              Moving typeface, size, measure, leading, alignment, and hanging punctuation into a right-anchored
+              floating popover lets writers watch <span class="code-chip">TypographyConfig</span> reshape the live
+              page without opening a blocking Settings modal.
+            </p>
+            <p>
+              Transient 1 px margin hairlines and a live <span class="code-chip">ch · px</span> caliper appear only
+              while sculpting measure or toggling hanging punctuation, making optical protrusion visible on the edge.
+            </p>
+          </section>
+
+          <section class="drawer-band">
+            <h3>Folio module mapping</h3>
+            <table class="arch-table">
+              <thead>
+                <tr>
+                  <th>Surface</th>
+                  <th>Owner &amp; constants</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Focus Veil</td>
+                  <td><span class="code-chip">motion.rs</span> · <span class="code-chip">1100 / 300 / 140 ms</span>, alpha <span class="code-chip">0.28</span></td>
+                </tr>
+                <tr>
+                  <td>Spotlight</td>
+                  <td><span class="code-chip">FocusDimmingMode</span> + <span class="code-chip">FOCUS_LAMP_MS (160 ms)</span></td>
+                </tr>
+                <tr>
+                  <td>Typewriter</td>
+                  <td><span class="code-chip">typewriter_scroll</span> + <span class="code-chip">SCROLL_GLIDE_MS (220 ms)</span></td>
+                </tr>
+                <tr>
+                  <td>Bookcraft</td>
+                  <td><span class="code-chip">AppSettings</span> → <span class="code-chip">TypographyConfig</span>, <span class="code-chip">MODAL_APPEAR_MS</span></td>
+                </tr>
+                <tr>
+                  <td>Whisper bar</td>
+                  <td><span class="code-chip">session_timer.rs</span> + <span class="code-chip">view_status_hud</span></td>
+                </tr>
+                <tr>
+                  <td>Reduce Motion</td>
+                  <td><span class="code-chip">MotionClock::spatial_instant()</span> snaps spatial slides</td>
+                </tr>
+              </tbody>
+            </table>
+          </section>
+        </div>
+      </div>
+    </aside>
+
+    <!-- ===============================================================
+         Main Writing Surface
+         =============================================================== -->
+    <div class="workspace-column" id="workspaceCol">
+
+      <!-- Top Titlebar -->
+      <header class="titlebar" id="titlebar" aria-label="Document controls">
+        <div class="titlebar-left titlebar-chrome">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="19" height="19" viewBox="0 0 256 256" fill="none">
+              <rect x="20" y="12" width="216" height="232" rx="36" fill="var(--paper)" stroke="var(--border)" stroke-width="10"/>
+              <line x1="62" y1="66" x2="194" y2="66" stroke="var(--border)" stroke-width="8" stroke-linecap="round"/>
+              <line x1="62" y1="194" x2="194" y2="194" stroke="var(--border)" stroke-width="8" stroke-linecap="round"/>
+              <path d="M96 86h76v16h-54v30h44v16h-44v34h-22V86z" fill="var(--ink)"/>
+              <circle cx="176" cy="172" r="11" fill="var(--accent)"/>
+            </svg>
+          </span>
+          <div class="doc-title-wrap">
+            <span class="doc-title">On Quiet Instruments.md</span>
+            <span class="save-dot" id="saveDot" title="Unsaved edits"></span>
+          </div>
+          <span class="veil-badge" id="veilStateNote" title="Focus Veil dims chrome while you write and wakes at screen edges"></span>
+        </div>
+
+        <!-- Center Focus Spotlight & Typewriter Cluster -->
+        <div class="titlebar-center titlebar-chrome">
+          <div class="kit-segmented" id="spotlightSegmented" role="radiogroup" aria-label="Focus spotlight scope">
+            <div class="kit-seg-indicator" id="spotlightIndicator"></div>
+            <button type="button" class="kit-seg-btn" data-spotlight="off" role="radio" aria-checked="false">Off</button>
+            <button type="button" class="kit-seg-btn" data-spotlight="paragraph" role="radio" aria-checked="false">Paragraph</button>
+            <button type="button" class="kit-seg-btn is-active" data-spotlight="sentence" role="radio" aria-checked="true">Sentence</button>
+          </div>
+
+          <button type="button" class="kit-subtle-btn" id="typewriterBtn" aria-pressed="false" title="Keep active line centered vertically (Alt+T)">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+              <path d="M2.5 8h2.5M11 8h2.5"/>
+              <path d="M6 4.5h4M5.5 8h5M6.5 11.5h3"/>
+            </svg>
+            <span class="hide-narrow">Typewriter</span>
+          </button>
+        </div>
+
+        <!-- Right Studio, Theme, Reduce Motion & Rationale Controls -->
+        <div class="titlebar-right titlebar-chrome">
+          <button type="button" class="kit-subtle-btn" id="bookcraftBtn" aria-expanded="false" aria-controls="bookcraftPopover" title="Bookcraft Studio typography lab (Alt+B)">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M2.5 12.5L5.8 3.5l3.3 9"/>
+              <path d="M3.6 9.8h4.4"/>
+              <path d="M13.5 12.5V8.4c0-1-.7-1.6-1.8-1.6-.9 0-1.5.4-1.8.9"/>
+              <path d="M13.5 9.7c-1.7 0-3.2.4-3.2 1.5 0 .8.6 1.3 1.5 1.3.9 0 1.4-.4 1.7-1"/>
+            </svg>
+            <span class="hide-narrow">Bookcraft</span>
+          </button>
+
+          <div class="theme-swatches" role="radiogroup" aria-label="Paper theme">
+            <button type="button" class="theme-swatch is-active" data-set-theme="paper-light" aria-label="Paper Light" title="Paper Light" aria-checked="true" role="radio"></button>
+            <button type="button" class="theme-swatch" data-set-theme="warm-sepia" aria-label="Warm Sepia" title="Warm Sepia" aria-checked="false" role="radio"></button>
+            <button type="button" class="theme-swatch" data-set-theme="dark-ink" aria-label="Dark Ink" title="Dark Ink" aria-checked="false" role="radio"></button>
+            <button type="button" class="theme-swatch" data-set-theme="oled-black" aria-label="OLED Black" title="OLED Black" aria-checked="false" role="radio"></button>
+          </div>
+
+          <button type="button" class="kit-icon-btn" id="reduceMotionBtn" aria-pressed="false" aria-label="Reduce motion" title="Reduce motion: snaps spatial transitions">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="10.8" cy="8" r="2.7"/>
+              <path d="M5.5 5.4A3.8 3.8 0 0 0 5.5 10.6"/>
+              <path d="M2.8 4A5.5 5.5 0 0 0 2.8 12"/>
+              <path d="M2.5 2.5l11 11" id="reduceMotionSlash" style="opacity:0;transition:opacity 120ms ease"/>
+            </svg>
+          </button>
+
+          <span class="chrome-divider" aria-hidden="true"></span>
+
+          <button type="button" class="kit-subtle-btn" id="rationaleBtn" aria-expanded="false" aria-controls="rationaleDrawer" title="Toggle Design Rationale &amp; MotionClock drawer (Alt+R)">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2.2" y="2.5" width="11.6" height="11" rx="2"/>
+              <path d="M6 2.5v11"/>
+            </svg>
+            <span class="hide-narrow">Rationale</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Paper Sheet Stage -->
+      <main class="paper-stage" id="paperStage">
+        <div class="typewriter-horizon" aria-hidden="true"></div>
+
+        <div class="paper-scroller" id="paperScroller">
+          <div class="manuscript-column" id="manuscriptColumn">
+            <!-- Architectural Measure & Hanging Punctuation Caliper Guides -->
+            <div class="measure-guides" aria-hidden="true">
+              <div class="guide-edge-left"></div>
+              <div class="guide-edge-right"></div>
+              <div class="guide-caliper">
+                <span class="guide-caliper-label" id="caliperLabel">68 ch · 680 px</span>
+              </div>
+            </div>
+
+            <!-- Live Editable Manuscript -->
+            <article
+              class="manuscript"
+              id="manuscript"
+              data-focus-mode="sentence"
+              data-hanging="true"
+              aria-label="Editable manuscript"
+            >
+              <div class="doc-block" data-kind="h1" contenteditable="true" spellcheck="false">On Quiet Instruments</div>
+
+              <div class="doc-block" data-kind="p" data-opens-quote="true" contenteditable="true" spellcheck="false">“Every reliable writing surface begins by subtracting noise from the desk.” When a page holds a balanced measure of sixty-five to seventy characters, the eye tracks across each line without strain. The margin stops feeling like empty screen space and becomes a resting place for peripheral vision. Click any sentence here or keep typing to feel the reading-lamp spotlight follow your cursor.</div>
+
+              <div class="doc-block" data-kind="p" contenteditable="true" spellcheck="false">As your hands settle into a steady cadence, the Focus Veil gently softens the surrounding window chrome after 1,100 milliseconds. Your toolbars never vanish abruptly or jump the layout beneath your eyes. Move the pointer back toward the top or bottom edge whenever you need a control, and the interface glides back into full contrast within 140 milliseconds.</div>
+
+              <div class="doc-block" data-kind="quote" data-opens-quote="true" contenteditable="true" spellcheck="false">“Letters are things, not pictures of things. Optical margin alignment honors the visual weight of punctuation so an opening quote hangs cleanly outside the vertical stem of the column.”</div>
+
+              <div class="doc-block" data-kind="p" contenteditable="true" spellcheck="false">Open Bookcraft Studio in the upper right to test that claim directly against this live manuscript. Drag the measure slider and watch the architectural hairlines appear beside the prose column with a live character caliper. Toggle Optical Hanging Punctuation on and off while watching the quotation marks above shift across the left margin rule.</div>
+
+              <div class="doc-block" data-kind="h2" contenteditable="true" spellcheck="false">The Rhythm of a Session</div>
+
+              <div class="doc-block" data-kind="p" contenteditable="true" spellcheck="false">Most writing timers borrow the anxious language of productivity dashboards, flashing red countdowns and counting consecutive streak days. Deep drafting works differently. A writer needs only a quiet horizon line along the lower edge of the paper, creeping forward word by word as sentences accumulate.</div>
+
+              <div class="doc-block" data-kind="p" contenteditable="true" spellcheck="false">Start the sprint timer below or add a new sentence right here to watch the bottom horizon line advance in real time. Because Folio's MotionClock wakes the display loop only while a transition or active sprint is running, the entire desk returns to zero percent idle CPU the moment your thoughts pause.</div>
+            </article>
+          </div>
+        </div>
+
+        <!-- Quiet Session Rhythm Whisper Bar -->
+        <div class="paper-bottom-fade" aria-hidden="true"></div>
+        <footer class="whisper-bar-wrap" id="whisperBarWrap" aria-label="Session rhythm and metrics">
+          <!-- 2px Soft Word-Goal Horizon Line -->
+          <div class="goal-horizon" id="goalHorizon" role="progressbar" aria-label="Session word goal progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="66">
+            <div class="goal-horizon-fill" id="goalHorizonFill"></div>
+          </div>
+
+          <div class="whisper-bar whisper-chrome">
+            <div class="whisper-left">
+              <button type="button" class="whisper-trigger" id="sessionBtn" aria-expanded="false" aria-controls="sessionPopover" title="Open Session Rhythm &amp; Goal popover">
+                <span class="sprint-dot" id="sprintDot"></span>
+                <span class="whisper-clock tabular" id="whisperClock">25:00</span>
+                <span id="whisperSprintState">Sprint ready</span>
+              </button>
+
+              <div class="whisper-quick-controls" aria-label="Quick sprint controls">
+                <button type="button" class="whisper-mini-btn is-accent" id="quickStartPauseBtn">Start</button>
+                <button type="button" class="whisper-mini-btn" id="quickResetBtn" title="Reset sprint clock">Reset</button>
+              </div>
+            </div>
+
+            <div class="whisper-right">
+              <div class="whisper-metrics tabular">
+                <button type="button" class="whisper-mini-btn" id="whisperGoalBtn" title="Edit session word goal">
+                  <span class="goal-pill" id="whisperGoalText">165 / 250 goal</span>
+                </button>
+                <span class="whisper-sep" aria-hidden="true">·</span>
+                <span id="whisperDocWords">254 words</span>
+                <span class="whisper-sep hide-narrow" aria-hidden="true">·</span>
+                <span class="hide-narrow" id="whisperReadTime">2 min read</span>
+                <span class="whisper-sep" aria-hidden="true">·</span>
+                <span id="whisperTodayWords">642 today</span>
+              </div>
+            </div>
+          </div>
+        </footer>
+      </main>
+    </div>
+
+    <!-- ===============================================================
+         Floating Popover 1: Bookcraft Studio (Live Typography Lab)
+         =============================================================== -->
+    <section class="popover-panel bookcraft-popover" id="bookcraftPopover" role="dialog" aria-label="Bookcraft Studio">
+      <div class="popover-head">
+        <span class="popover-title">Bookcraft Studio</span>
+        <button type="button" class="kit-icon-btn" id="closeBookcraftBtn" aria-label="Close Bookcraft Studio">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+            <path d="M4 4l8 8M12 4l-8 8"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="popover-body">
+        <!-- Typeface Specimen Picker -->
+        <div class="popover-zone">
+          <div class="zone-label-row">
+            <span class="zone-label">Typeface</span>
+            <span class="zone-readout" id="activeFontLabel">iA Writer Quattro</span>
+          </div>
+          <div class="font-grid" role="radiogroup" aria-label="Typeface preset">
+            <button type="button" class="font-choice is-selected" data-font="quattro" role="radio" aria-checked="true">
+              <span class="font-specimen" style="font-family: 'iA Writer Quattro S', 'iA Writer Quattro V', 'iA Writer Quattro', 'IBM Plex Sans', 'Liberation Sans', sans-serif;">Ag</span>
+              <span class="font-name">iA Writer Quattro</span>
+              <span class="font-meta">Quattrospace</span>
+            </button>
+            <button type="button" class="font-choice" data-font="stix" role="radio" aria-checked="false">
+              <span class="font-specimen" style="font-family: 'STIX Two Text', 'STIX Two Serif', 'Liberation Serif', Georgia, serif;">Ag</span>
+              <span class="font-name">STIX Two Serif</span>
+              <span class="font-meta">Editorial serif</span>
+            </button>
+            <button type="button" class="font-choice" data-font="iosevka" role="radio" aria-checked="false">
+              <span class="font-specimen" style="font-family: 'Iosevka Etoile', 'Iosevka', 'DejaVu Serif', 'Courier New', monospace;">Ag</span>
+              <span class="font-name">Iosevka Etoile</span>
+              <span class="font-meta">Narrow slab</span>
+            </button>
+            <button type="button" class="font-choice" data-font="inter" role="radio" aria-checked="false">
+              <span class="font-specimen" style="font-family: 'Inter Variable', 'Inter', system-ui, sans-serif;">Ag</span>
+              <span class="font-name">Inter</span>
+              <span class="font-meta">Neo-grotesque</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Size, Measure (with live guides), and Leading Sliders -->
+        <div class="popover-zone">
+          <div class="slider-stack">
+            <div class="slider-row">
+              <div class="slider-head">
+                <label class="slider-label" for="sizeSlider">Type size</label>
+                <span class="slider-val" id="sizeReadout">18 px</span>
+              </div>
+              <input type="range" class="folio-range" id="sizeSlider" min="14" max="24" step="0.5" value="18">
+            </div>
+
+            <div class="slider-row" id="measureSliderRow">
+              <div class="slider-head">
+                <label class="slider-label" for="measureSlider">Measure</label>
+                <span class="slider-val" id="measureReadout">68 ch</span>
+              </div>
+              <input type="range" class="folio-range" id="measureSlider" min="55" max="80" step="1" value="68">
+            </div>
+
+            <div class="slider-row">
+              <div class="slider-head">
+                <label class="slider-label" for="leadingSlider">Line leading</label>
+                <span class="slider-val" id="leadingReadout">1.65</span>
+              </div>
+              <input type="range" class="folio-range" id="leadingSlider" min="1.30" max="2.10" step="0.05" value="1.65">
+            </div>
+          </div>
+        </div>
+
+        <!-- Justification / Alignment -->
+        <div class="popover-zone">
+          <div class="zone-label-row">
+            <span class="zone-label">Alignment</span>
+            <span class="zone-readout" id="alignReadout">Knuth-Plass</span>
+          </div>
+          <div class="kit-segmented full-segmented" id="alignSegmented" role="radiogroup" aria-label="Text alignment">
+            <div class="kit-seg-indicator" id="alignIndicator"></div>
+            <button type="button" class="kit-seg-btn is-active" data-align="justify" role="radio" aria-checked="true">Justified</button>
+            <button type="button" class="kit-seg-btn" data-align="left" role="radio" aria-checked="false">Ragged</button>
+            <button type="button" class="kit-seg-btn" data-align="center" role="radio" aria-checked="false">Centered</button>
+          </div>
+        </div>
+
+        <!-- Optical Micro-Typography Toggles -->
+        <div class="popover-zone">
+          <div class="toggle-list">
+            <label class="toggle-row">
+              <span class="toggle-text">
+                <span class="toggle-name">Optical hanging punctuation</span>
+                <span class="toggle-hint">Protrudes quotes past left margin rule</span>
+              </span>
+              <span class="folio-switch">
+                <input type="checkbox" id="hangingToggle" checked>
+                <span class="folio-switch-track"><span class="folio-switch-knob"></span></span>
+              </span>
+            </label>
+
+            <label class="toggle-row">
+              <span class="toggle-text">
+                <span class="toggle-name">Automatic hyphenation</span>
+                <span class="toggle-hint">Smooths justified word spacing</span>
+              </span>
+              <span class="folio-switch">
+                <input type="checkbox" id="hyphenToggle" checked>
+                <span class="folio-switch-track"><span class="folio-switch-knob"></span></span>
+              </span>
+            </label>
+
+            <label class="toggle-row">
+              <span class="toggle-text">
+                <span class="toggle-name">Pin margin guides</span>
+                <span class="toggle-hint">Keep 1 px measure hairlines visible</span>
+              </span>
+              <span class="folio-switch">
+                <input type="checkbox" id="pinGuidesToggle">
+                <span class="folio-switch-track"><span class="folio-switch-knob"></span></span>
+              </span>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <div class="popover-footer">
+        <span class="zone-readout" id="bookcraftSummary">18 px / 1.65 · 68 ch</span>
+        <button type="button" class="kit-subtle-btn" id="resetTypoBtn">Reset</button>
+      </div>
+    </section>
+
+    <!-- ===============================================================
+         Floating Popover 2: Session Rhythm & Word Goal
+         =============================================================== -->
+    <section class="popover-panel from-bottom session-popover" id="sessionPopover" role="dialog" aria-label="Session Rhythm">
+      <div class="popover-head">
+        <span class="popover-title">Session Rhythm</span>
+        <div style="display:flex;align-items:center;gap:4px;">
+          <button type="button" class="kit-subtle-btn" id="resetSessionStatsBtn">Reset stats</button>
+          <button type="button" class="kit-icon-btn" id="closeSessionBtn" aria-label="Close Session Rhythm">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+              <path d="M4 4l8 8M12 4l-8 8"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- Ephemeral Session Metrics Band -->
+      <div class="popover-zone tinted">
+        <div class="session-metrics-band">
+          <div class="session-metric">
+            <span class="session-metric-label">Elapsed</span>
+            <span class="session-metric-value" id="popElapsed">00:00</span>
+          </div>
+          <div class="session-metric">
+            <span class="session-metric-label">Session</span>
+            <span class="session-metric-value" id="popSessionWords">+165</span>
+          </div>
+          <div class="session-metric">
+            <span class="session-metric-label">Daily total</span>
+            <span class="session-metric-value" id="popDailyWords">642</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Word-Goal Horizon Settings -->
+      <div class="popover-zone">
+        <div class="zone-label-row">
+          <span class="zone-label">Word-goal horizon</span>
+          <span class="zone-readout" id="popGoalPct">66%</span>
+        </div>
+        <div class="preset-row" id="goalPresets">
+          <button type="button" class="preset-chip" data-goal="200">200</button>
+          <button type="button" class="preset-chip is-active" data-goal="250">250</button>
+          <button type="button" class="preset-chip" data-goal="500">500</button>
+          <button type="button" class="preset-chip" data-goal="1000">1,000</button>
+        </div>
+        <div class="inline-input-row">
+          <input type="text" inputmode="numeric" class="folio-input" id="customGoalInput" placeholder="Custom word goal (e.g. 300)" aria-label="Custom word goal">
+          <button type="button" class="kit-secondary-btn" id="applyGoalBtn">Set</button>
+        </div>
+        <div class="goal-progress-bar" aria-hidden="true">
+          <div class="goal-progress-bar-fill" id="popGoalBar"></div>
+        </div>
+      </div>
+
+      <!-- Calm Sprint Clock -->
+      <div class="popover-zone">
+        <div class="zone-label-row">
+          <span class="zone-label">Sprint rhythm</span>
+          <span class="zone-readout" id="popClockDisplay">25:00 remaining</span>
+        </div>
+        <div class="preset-row" id="sprintPresets">
+          <button type="button" class="preset-chip" data-sprint-secs="900">15m</button>
+          <button type="button" class="preset-chip is-active" data-sprint-secs="1500">25m</button>
+          <button type="button" class="preset-chip" data-sprint-secs="2700">45m</button>
+          <button type="button" class="preset-chip" data-sprint-secs="0">Stopwatch</button>
+          <button type="button" class="preset-chip" data-sprint-secs="10" title="10-second preview sprint to test calm completion">10s</button>
+        </div>
+        <div class="inline-input-row">
+          <button type="button" class="kit-primary-btn" id="popStartPauseBtn" style="flex:1">Start sprint</button>
+          <button type="button" class="kit-secondary-btn" id="popResetClockBtn">Reset</button>
+        </div>
+        <div class="sprint-complete-note" id="sprintCompleteNote">
+          <span>Sprint settled quietly. Take a breath.</span>
+          <button type="button" class="kit-subtle-btn" id="startRestBtn">Rest 5m</button>
+        </div>
+      </div>
+    </section>
+
+  </div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      /* ===================================================================
+         Folio Design State & MotionClock Constants (mirrors motion.rs)
+         =================================================================== */
+      const FOCUS_VEIL_IDLE_MS = 1100;
+      const FOCUS_VEIL_DIM_ALPHA = 0.28;
+      const SCROLL_GLIDE_MS = 220;
+      const EDGE_WAKE_TOP_PX = 62;
+      const EDGE_WAKE_BOTTOM_PX = 54;
+
+      const FONT_PRESETS = {
+        quattro: {
+          label: 'iA Writer Quattro',
+          family: "'iA Writer Quattro S', 'iA Writer Quattro V', 'iA Writer Quattro', 'iA Writer Duospace', 'IBM Plex Sans', 'Liberation Sans', 'Noto Sans', system-ui, sans-serif",
+          scale: 1.00,
+          tracking: '-0.004em',
+          hangIndent: '-0.44em'
+        },
+        stix: {
+          label: 'STIX Two Serif',
+          family: "'STIX Two Text', 'STIX Two Serif', 'Liberation Serif', Georgia, 'Times New Roman', serif",
+          scale: 1.07,
+          tracking: '0em',
+          hangIndent: '-0.42em'
+        },
+        iosevka: {
+          label: 'Iosevka Etoile',
+          family: "'Iosevka Etoile', 'Iosevka', 'DejaVu Serif', 'Courier Prime', 'Courier New', monospace",
+          scale: 0.96,
+          tracking: '0.005em',
+          hangIndent: '-0.50em'
+        },
+        inter: {
+          label: 'Inter',
+          family: "'Inter Variable', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif",
+          scale: 0.96,
+          tracking: '-0.012em',
+          hangIndent: '-0.40em'
+        }
+      };
+
+      const TYPO_DEFAULTS = {
+        font: 'quattro',
+        size: 18,
+        measure: 68,
+        leading: 1.65,
+        align: 'justify',
+        hanging: true,
+        hyphen: true,
+        pinGuides: false
+      };
+
+      const state = {
+        theme: 'paper-light',
+        reduceMotion: false,
+        spotlight: 'sentence', // 'off' | 'paragraph' | 'sentence'
+        typewriter: false,
+        bookcraftOpen: false,
+        sessionOpen: false,
+        drawerOpen: false,
+        typo: Object.assign({}, TYPO_DEFAULTS),
+
+        // Focus Veil state machine (motion.rs / motion_ops.rs)
+        veil: {
+          status: 'awake', // 'awake' | 'armed' | 'veiled'
+          alpha: 1.0,
+          timerId: null
+        },
+
+        // MotionClock active tracking for telemetry
+        motionActiveCount: 0,
+        measureGuideTimer: null,
+        measureDragging: false,
+        autosaveTimer: null,
+
+        // Document & Session Rhythm metrics (session_timer.rs)
+        initialDocWords: 0,
+        sessionSeedWords: 165, // illustrative earlier session baseline (cleared by Reset stats)
+        dailySeedWords: 642,   // illustrative earlier daily total
+        goalWords: 250,
+
+        timer: {
+          mode: 'countdown', // 'countdown' | 'stopwatch'
+          totalSecs: 1500,
+          remainingSecs: 1500,
+          elapsedSecs: 0,
+          runState: 'idle', // 'idle' | 'running' | 'paused' | 'completed'
+          intervalId: null
+        },
+
+        scrollGlideRaf: null
+      };
+
+      /* ===================================================================
+         DOM References
+         =================================================================== */
+      const rootEl = document.documentElement;
+      const bodyEl = document.body;
+      const appShell = document.getElementById('appShell');
+      const paperStage = document.getElementById('paperStage');
+      const paperScroller = document.getElementById('paperScroller');
+      const manuscriptColumn = document.getElementById('manuscriptColumn');
+      const manuscript = document.getElementById('manuscript');
+      const caliperLabel = document.getElementById('caliperLabel');
+      const saveDot = document.getElementById('saveDot');
+      const veilStateNote = document.getElementById('veilStateNote');
+
+      // Titlebar controls
+      const spotlightSegmented = document.getElementById('spotlightSegmented');
+      const spotlightIndicator = document.getElementById('spotlightIndicator');
+      const typewriterBtn = document.getElementById('typewriterBtn');
+      const bookcraftBtn = document.getElementById('bookcraftBtn');
+      const reduceMotionBtn = document.getElementById('reduceMotionBtn');
+      const reduceMotionSlash = document.getElementById('reduceMotionSlash');
+      const rationaleBtn = document.getElementById('rationaleBtn');
+      const closeDrawerBtn = document.getElementById('closeDrawerBtn');
+
+      // Bookcraft Studio popover controls
+      const bookcraftPopover = document.getElementById('bookcraftPopover');
+      const closeBookcraftBtn = document.getElementById('closeBookcraftBtn');
+      const activeFontLabel = document.getElementById('activeFontLabel');
+      const sizeSlider = document.getElementById('sizeSlider');
+      const sizeReadout = document.getElementById('sizeReadout');
+      const measureSlider = document.getElementById('measureSlider');
+      const measureSliderRow = document.getElementById('measureSliderRow');
+      const measureReadout = document.getElementById('measureReadout');
+      const leadingSlider = document.getElementById('leadingSlider');
+      const leadingReadout = document.getElementById('leadingReadout');
+      const alignSegmented = document.getElementById('alignSegmented');
+      const alignIndicator = document.getElementById('alignIndicator');
+      const alignReadout = document.getElementById('alignReadout');
+      const hangingToggle = document.getElementById('hangingToggle');
+      const hyphenToggle = document.getElementById('hyphenToggle');
+      const pinGuidesToggle = document.getElementById('pinGuidesToggle');
+      const bookcraftSummary = document.getElementById('bookcraftSummary');
+      const resetTypoBtn = document.getElementById('resetTypoBtn');
+
+      // Whisper bar & Session Rhythm controls
+      const goalHorizon = document.getElementById('goalHorizon');
+      const goalHorizonFill = document.getElementById('goalHorizonFill');
+      const sessionBtn = document.getElementById('sessionBtn');
+      const sprintDot = document.getElementById('sprintDot');
+      const whisperClock = document.getElementById('whisperClock');
+      const whisperSprintState = document.getElementById('whisperSprintState');
+      const quickStartPauseBtn = document.getElementById('quickStartPauseBtn');
+      const quickResetBtn = document.getElementById('quickResetBtn');
+      const whisperGoalBtn = document.getElementById('whisperGoalBtn');
+      const whisperGoalText = document.getElementById('whisperGoalText');
+      const whisperDocWords = document.getElementById('whisperDocWords');
+      const whisperReadTime = document.getElementById('whisperReadTime');
+      const whisperTodayWords = document.getElementById('whisperTodayWords');
+
+      const sessionPopover = document.getElementById('sessionPopover');
+      const closeSessionBtn = document.getElementById('closeSessionBtn');
+      const resetSessionStatsBtn = document.getElementById('resetSessionStatsBtn');
+      const popElapsed = document.getElementById('popElapsed');
+      const popSessionWords = document.getElementById('popSessionWords');
+      const popDailyWords = document.getElementById('popDailyWords');
+      const popGoalPct = document.getElementById('popGoalPct');
+      const popGoalBar = document.getElementById('popGoalBar');
+      const customGoalInput = document.getElementById('customGoalInput');
+      const applyGoalBtn = document.getElementById('applyGoalBtn');
+      const popClockDisplay = document.getElementById('popClockDisplay');
+      const popStartPauseBtn = document.getElementById('popStartPauseBtn');
+      const popResetClockBtn = document.getElementById('popResetClockBtn');
+      const sprintCompleteNote = document.getElementById('sprintCompleteNote');
+      const startRestBtn = document.getElementById('startRestBtn');
+
+      // Telemetry elements
+      const telActive = document.getElementById('telActive');
+      const telVeil = document.getElementById('telVeil');
+      const telScope = document.getElementById('telScope');
+      const telReduce = document.getElementById('telReduce');
+      const telTimerSub = document.getElementById('telTimerSub');
+      const telMeasure = document.getElementById('telMeasure');
+
+      /* ===================================================================
+         MotionClock Telemetry Helper (0.0% idle CPU visualization)
+         =================================================================== */
+      function pulseMotionWindow(durationMs) {
+        if (state.reduceMotion || durationMs <= 0) {
+          updateTelemetry();
+          return;
+        }
+        state.motionActiveCount += 1;
+        updateTelemetry();
+        window.setTimeout(function () {
+          state.motionActiveCount = Math.max(0, state.motionActiveCount - 1);
+          updateTelemetry();
+        }, durationMs + 30);
+      }
+
+      function updateTelemetry() {
+        const active = state.motionActiveCount > 0 || state.scrollGlideRaf !== null;
+        telActive.textContent = active ? 'true · vsync active' : 'false · 0.0% idle';
+        telActive.classList.toggle('active-accent', active);
+
+        if (state.veil.status === 'veiled') {
+          telVeil.textContent = '0.28 (veiled)';
+          telVeil.classList.add('active-accent');
+        } else if (state.veil.status === 'armed') {
+          telVeil.textContent = '1.00 (armed 1100ms)';
+          telVeil.classList.remove('active-accent');
+        } else {
+          telVeil.textContent = '1.00 (awake)';
+          telVeil.classList.remove('active-accent');
+        }
+
+        const scopeLabel =
+          state.spotlight === 'off' ? 'Off' :
+          state.spotlight === 'paragraph' ? 'Paragraph' : 'Sentence';
+        telScope.textContent = state.typewriter ? scopeLabel + ' + Typewriter' : scopeLabel;
+
+        telReduce.textContent = state.reduceMotion ? 'true (spatial snap)' : 'false';
+        telReduce.classList.toggle('active-accent', state.reduceMotion);
+
+        telTimerSub.textContent =
+          state.timer.runState === 'running' ? '1 Hz interval' : 'unsubscribed';
+        telTimerSub.classList.toggle('active-accent', state.timer.runState === 'running');
+
+        const guidesOn = manuscriptColumn.classList.contains('show-guides');
+        telMeasure.textContent = state.typo.measure + ' ch ' + (guidesOn ? '(caliper live)' : '(settled)');
+      }
+
+      /* ===================================================================
+         Segmented Control Sliding Indicator (TAB_RULE_MS = 150ms)
+         =================================================================== */
+      function positionSegmentedIndicator(container, indicator) {
+        const activeBtn = container.querySelector('.kit-seg-btn.is-active');
+        if (!activeBtn) return;
+        const left = activeBtn.offsetLeft - 4;
+        const width = activeBtn.offsetWidth;
+        indicator.style.width = width + 'px';
+        indicator.style.transform = 'translateX(' + left + 'px)';
+      }
+
+      /* ===================================================================
+         Focus Veil Lifecycle (matches motion.rs & motion_ops.rs)
+         =================================================================== */
+      function isEligibleForFocusVeil() {
+        return !state.bookcraftOpen && !state.sessionOpen && !state.drawerOpen;
+      }
+
+      function wakeFocusVeil() {
+        if (state.veil.timerId !== null) {
+          window.clearTimeout(state.veil.timerId);
+          state.veil.timerId = null;
+        }
+        const wasVeiled = state.veil.status === 'veiled';
+        state.veil.status = 'awake';
+        state.veil.alpha = 1.0;
+        rootEl.style.setProperty('--veil-alpha', '1');
+        bodyEl.classList.remove('is-veiled');
+        veilStateNote.textContent = '';
+        if (wasVeiled) {
+          pulseMotionWindow(140);
+        } else {
+          updateTelemetry();
+        }
+      }
+
+      function armFocusVeilFromTyping() {
+        if (!isEligibleForFocusVeil()) {
+          wakeFocusVeil();
+          return;
+        }
+        if (state.veil.status === 'veiled' || state.veil.status === 'armed') {
+          return;
+        }
+        state.veil.status = 'armed';
+        updateTelemetry();
+        state.veil.timerId = window.setTimeout(function () {
+          state.veil.timerId = null;
+          if (!isEligibleForFocusVeil()) {
+            wakeFocusVeil();
+            return;
+          }
+          state.veil.status = 'veiled';
+          state.veil.alpha = FOCUS_VEIL_DIM_ALPHA;
+          bodyEl.classList.add('is-veiled');
+          rootEl.style.setProperty('--veil-alpha', String(FOCUS_VEIL_DIM_ALPHA));
+          veilStateNote.textContent = 'Focus Veil active';
+          pulseMotionWindow(300);
+        }, FOCUS_VEIL_IDLE_MS);
+      }
+
+      // Pointer edge wake: only triggers when veiled and pointer enters top or bottom chrome band
+      window.addEventListener('mousemove', function (ev) {
+        if (state.veil.status !== 'veiled') return;
+        const nearTop = ev.clientY <= EDGE_WAKE_TOP_PX;
+        const nearBottom = ev.clientY >= window.innerHeight - EDGE_WAKE_BOTTOM_PX;
+        if (nearTop || nearBottom) {
+          wakeFocusVeil();
+        }
+      }, { passive: true });
+
+      /* ===================================================================
+         Sentence Segmentation & Caret-Preserving Spotlight Engine
+         =================================================================== */
+      function getBlockBlocks() {
+        return Array.from(manuscript.querySelectorAll('.doc-block'));
+      }
+
+      function splitIntoSentences(text) {
+        if (!text) return [''];
+        // Split cleanly after sentence-ending punctuation + optional closing quotes + whitespace
+        const parts = [];
+        const re = /[^.!?]+(?:[.!?]+["”’')\]]*(?:\s+|$)|$)/g;
+        let match;
+        while ((match = re.exec(text)) !== null) {
+          if (match[0].length > 0) {
+            parts.push(match[0]);
+          }
+        }
+        return parts.length ? parts : [text];
+      }
+
+      function updateOpeningQuoteAttr(block) {
+        const text = (block.textContent || '').trimStart();
+        const opensQuote = /^[“"‘'(]/.test(text);
+        block.setAttribute('data-opens-quote', opensQuote ? 'true' : 'false');
+      }
+
+      function getCaretOffsetWithin(el) {
+        const sel = window.getSelection();
+        if (!sel || sel.rangeCount === 0) return null;
+        const range = sel.getRangeAt(0);
+        if (!el.contains(range.startContainer)) return null;
+        const pre = range.cloneRange();
+        pre.selectNodeContents(el);
+        pre.setEnd(range.startContainer, range.startOffset);
+        return pre.toString().length;
+      }
+
+      function setCaretOffsetWithin(el, targetOffset) {
+        const sel = window.getSelection();
+        if (!sel) return;
+        const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, null);
+        let remaining = targetOffset;
+        let lastTextNode = null;
+        let node;
+        while ((node = walker.nextNode())) {
+          lastTextNode = node;
+          const len = node.nodeValue.length;
+          if (remaining <= len) {
+            const r = document.createRange();
+            r.setStart(node, remaining);
+            r.collapse(true);
+            sel.removeAllRanges();
+            sel.addRange(r);
+            return;
+          }
+          remaining -= len;
+        }
+        const r = document.createRange();
+        if (lastTextNode) {
+          r.setStart(lastTextNode, lastTextNode.nodeValue.length);
+        } else {
+          r.selectNodeContents(el);
+          r.collapse(false);
+        }
+        r.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(r);
+      }
+
+      function segmentBlockSentences(block, preserveCaret) {
+        const kind = block.getAttribute('data-kind');
+        updateOpeningQuoteAttr(block);
+        if (kind === 'h1' || kind === 'h2') return;
+
+        const caretOffset = preserveCaret ? getCaretOffsetWithin(block) : null;
+        const rawText = block.textContent || '';
+        const sentences = splitIntoSentences(rawText);
+
+        // Skip DOM rebuild if existing spans already match exactly
+        const existingSpans = block.querySelectorAll(':scope > span.sentence');
+        if (existingSpans.length === sentences.length) {
+          let identical = true;
+          for (let i = 0; i < sentences.length; i++) {
+            if (existingSpans[i].textContent !== sentences[i]) {
+              identical = false;
+              break;
+            }
+          }
+          if (identical) return;
+        }
+
+        const frag = document.createDocumentFragment();
+        for (let i = 0; i < sentences.length; i++) {
+          const span = document.createElement('span');
+          span.className = 'sentence';
+          span.textContent = sentences[i];
+          frag.appendChild(span);
+        }
+        block.textContent = '';
+        block.appendChild(frag);
+
+        if (preserveCaret && caretOffset !== null) {
+          setCaretOffsetWithin(block, Math.min(caretOffset, rawText.length));
+        }
+      }
+
+      let currentFocusedBlock = null;
+      let currentFocusedSentence = null;
+
+      function applySpotlight(block, sentenceEl, triggerScroll) {
+        const blocks = getBlockBlocks();
+        const prevBlock = currentFocusedBlock;
+        const prevSentence = currentFocusedSentence;
+
+        for (let i = 0; i < blocks.length; i++) {
+          blocks[i].classList.toggle('is-focused-block', blocks[i] === block);
+        }
+
+        const allSentences = manuscript.querySelectorAll('span.sentence.is-focused-sentence');
+        for (let i = 0; i < allSentences.length; i++) {
+          if (allSentences[i] !== sentenceEl) {
+            allSentences[i].classList.remove('is-focused-sentence');
+          }
+        }
+        if (sentenceEl) {
+          sentenceEl.classList.add('is-focused-sentence');
+        }
+
+        currentFocusedBlock = block;
+        currentFocusedSentence = sentenceEl;
+
+        if ((prevBlock !== block || prevSentence !== sentenceEl) && state.spotlight !== 'off') {
+          pulseMotionWindow(160); // FOCUS_LAMP_MS
+        }
+
+        if (triggerScroll && state.typewriter && block) {
+          glideTypewriterToActive(sentenceEl || block);
+        }
+      }
+
+      function syncSpotlightFromSelection(triggerScroll) {
+        const sel = window.getSelection();
+        if (!sel || sel.rangeCount === 0) return;
+        let node = sel.anchorNode;
+        if (!node || !manuscript.contains(node)) return;
+        if (node.nodeType === Node.TEXT_NODE) node = node.parentElement;
+
+        const block = node.closest ? node.closest('.doc-block') : null;
+        if (!block) return;
+
+        let sentenceEl = node.closest ? node.closest('span.sentence') : null;
+        if (!sentenceEl && block.getAttribute('data-kind') !== 'h1' && block.getAttribute('data-kind') !== 'h2') {
+          sentenceEl = block.querySelector('span.sentence');
+        }
+        applySpotlight(block, sentenceEl, triggerScroll);
+      }
+
+      /* ===================================================================
+         Typewriter Centering Smooth Glide (SCROLL_GLIDE_MS = 220ms)
+         =================================================================== */
+      function easeOutExpo(t) {
+        if (t <= 0) return 0;
+        if (t >= 1) return 1;
+        const raw = 1 - Math.pow(2, -10 * t);
+        const norm = 1 - Math.pow(2, -10);
+        return Math.min(1, Math.max(0, raw / norm));
+      }
+
+      function cancelScrollGlide() {
+        if (state.scrollGlideRaf !== null) {
+          window.cancelAnimationFrame(state.scrollGlideRaf);
+          state.scrollGlideRaf = null;
+          updateTelemetry();
+        }
+      }
+
+      function glideTypewriterToActive(fallbackEl) {
+        let rect = null;
+        const sel = window.getSelection();
+        if (sel && sel.rangeCount > 0) {
+          const r = sel.getRangeAt(0).cloneRange();
+          r.collapse(true);
+          const rects = r.getClientRects();
+          if (rects.length > 0 && rects[0].height > 0) {
+            rect = rects[0];
+          }
+        }
+        if (!rect && fallbackEl) {
+          rect = fallbackEl.getBoundingClientRect();
+        }
+        if (!rect) return;
+
+        const scrollerRect = paperScroller.getBoundingClientRect();
+        const opticalAnchorY = scrollerRect.top + scrollerRect.height * 0.42;
+        const currentY = rect.top + rect.height * 0.5;
+        const delta = currentY - opticalAnchorY;
+
+        if (Math.abs(delta) < 6) return;
+
+        const fromY = paperScroller.scrollTop;
+        const maxScroll = Math.max(0, paperScroller.scrollHeight - paperScroller.clientHeight);
+        const targetY = Math.min(maxScroll, Math.max(0, fromY + delta));
+
+        cancelScrollGlide();
+
+        if (state.reduceMotion) {
+          paperScroller.scrollTop = targetY;
+          return;
+        }
+
+        const startTs = performance.now();
+        function step(now) {
+          const elapsed = now - startTs;
+          const u = Math.min(1, elapsed / SCROLL_GLIDE_MS);
+          paperScroller.scrollTop = fromY + (targetY - fromY) * easeOutExpo(u);
+          if (u < 1) {
+            state.scrollGlideRaf = window.requestAnimationFrame(step);
+          } else {
+            state.scrollGlideRaf = null;
+            updateTelemetry();
+          }
+        }
+        state.scrollGlideRaf = window.requestAnimationFrame(step);
+        updateTelemetry();
+      }
+
+      paperScroller.addEventListener('wheel', cancelScrollGlide, { passive: true });
+
+      /* ===================================================================
+         Live Document Editing & Word Count Metrics
+         =================================================================== */
+      function countWords(text) {
+        const trimmed = (text || '').trim();
+        if (!trimmed) return 0;
+        return trimmed.split(/\s+/).length;
+      }
+
+      function computeDocWordCount() {
+        const blocks = getBlockBlocks();
+        let total = 0;
+        for (let i = 0; i < blocks.length; i++) {
+          total += countWords(blocks[i].textContent);
+        }
+        return total;
+      }
+
+      function refreshWordMetrics() {
+        const docWords = computeDocWordCount();
+        const delta = docWords - state.initialDocWords;
+        const sessionWords = Math.max(0, state.sessionSeedWords + delta);
+        const dailyWords = Math.max(0, state.dailySeedWords + delta);
+        const readMins = docWords === 0 ? 0 : Math.ceil(docWords / 230);
+        const ratio = state.goalWords > 0 ? Math.min(1, sessionWords / state.goalWords) : 1;
+        const pct = Math.round(ratio * 100);
+
+        whisperDocWords.textContent = docWords + (docWords === 1 ? ' word' : ' words');
+        whisperReadTime.textContent = readMins + ' min read';
+        whisperTodayWords.textContent = dailyWords + ' today';
+        whisperGoalText.textContent = sessionWords + ' / ' + state.goalWords + ' goal';
+        whisperGoalText.classList.toggle('is-met', sessionWords >= state.goalWords);
+
+        goalHorizonFill.style.width = (ratio * 100).toFixed(2) + '%';
+        goalHorizon.setAttribute('aria-valuenow', String(pct));
+        goalHorizon.classList.toggle('is-complete', sessionWords >= state.goalWords);
+
+        popSessionWords.textContent = '+' + sessionWords;
+        popDailyWords.textContent = String(dailyWords);
+        popGoalPct.textContent = pct + '%';
+        popGoalBar.style.width = (ratio * 100).toFixed(2) + '%';
+      }
+
+      function triggerAutosavePulse() {
+        saveDot.classList.add('is-dirty');
+        if (state.autosaveTimer !== null) {
+          window.clearTimeout(state.autosaveTimer);
+        }
+        state.autosaveTimer = window.setTimeout(function () {
+          state.autosaveTimer = null;
+          saveDot.classList.remove('is-dirty');
+        }, 1000);
+      }
+
+      manuscript.addEventListener('input', function (ev) {
+        const target = ev.target && ev.target.closest ? ev.target.closest('.doc-block') : null;
+        if (target) {
+          updateOpeningQuoteAttr(target);
+          // Re-segment if sentence punctuation changed or a fresh block needs sentence spans
+          const kind = target.getAttribute('data-kind');
+          if (kind !== 'h1' && kind !== 'h2') {
+            const hasSpans = target.querySelector(':scope > span.sentence');
+            const inputChar = ev.data || '';
+            if (!hasSpans || /[.!?]/.test(inputChar) || ev.inputType === 'insertFromPaste' || ev.inputType === 'deleteContentBackward') {
+              segmentBlockSentences(target, true);
+            }
+          }
+          syncSpotlightFromSelection(true);
+        }
+        refreshWordMetrics();
+        triggerAutosavePulse();
+        armFocusVeilFromTyping();
+      });
+
+      // Handle Enter key cleanly to split into a new paragraph block (true block-editor feel)
+      manuscript.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Enter' && !ev.shiftKey) {
+          const sel = window.getSelection();
+          if (!sel || sel.rangeCount === 0) return;
+          let node = sel.anchorNode;
+          if (node.nodeType === Node.TEXT_NODE) node = node.parentElement;
+          const block = node.closest ? node.closest('.doc-block') : null;
+          if (!block) return;
+
+          ev.preventDefault();
+          const offset = getCaretOffsetWithin(block) || 0;
+          const fullText = block.textContent || '';
+          const beforeText = fullText.slice(0, offset);
+          const afterText = fullText.slice(offset);
+
+          block.textContent = beforeText;
+          segmentBlockSentences(block, false);
+
+          const nextBlock = document.createElement('div');
+          nextBlock.className = 'doc-block';
+          nextBlock.setAttribute('data-kind', 'p');
+          nextBlock.setAttribute('contenteditable', 'true');
+          nextBlock.setAttribute('spellcheck', 'false');
+          nextBlock.textContent = afterText;
+          segmentBlockSentences(nextBlock, false);
+
+          block.insertAdjacentElement('afterend', nextBlock);
+          nextBlock.focus();
+          setCaretOffsetWithin(nextBlock, 0);
+          syncSpotlightFromSelection(true);
+          refreshWordMetrics();
+          triggerAutosavePulse();
+          armFocusVeilFromTyping();
+        }
+      });
+
+      document.addEventListener('selectionchange', function () {
+        const sel = window.getSelection();
+        if (!sel || sel.rangeCount === 0) return;
+        if (!manuscript.contains(sel.anchorNode)) return;
+        syncSpotlightFromSelection(true);
+      });
+
+      manuscript.addEventListener('click', function () {
+        syncSpotlightFromSelection(true);
+      });
+
+      /* ===================================================================
+         Focus Spotlight & Typewriter Controls
+         =================================================================== */
+      function setSpotlight(mode) {
+        state.spotlight = mode;
+        manuscript.setAttribute('data-focus-mode', mode);
+        const btns = spotlightSegmented.querySelectorAll('.kit-seg-btn');
+        for (let i = 0; i < btns.length; i++) {
+          const active = btns[i].getAttribute('data-spotlight') === mode;
+          btns[i].classList.toggle('is-active', active);
+          btns[i].setAttribute('aria-checked', String(active));
+        }
+        positionSegmentedIndicator(spotlightSegmented, spotlightIndicator);
+        pulseMotionWindow(160);
+      }
+
+      spotlightSegmented.addEventListener('click', function (ev) {
+        const btn = ev.target.closest('.kit-seg-btn');
+        if (!btn) return;
+        setSpotlight(btn.getAttribute('data-spotlight'));
+      });
+
+      function syncTypewriterPadding() {
+        if (state.typewriter) {
+          const h = Math.max(420, paperScroller.clientHeight);
+          paperScroller.style.paddingTop = Math.round(h * 0.38) + 'px';
+          paperScroller.style.paddingBottom = Math.round(h * 0.52) + 'px';
+        } else {
+          paperScroller.style.paddingTop = '';
+          paperScroller.style.paddingBottom = '';
+        }
+      }
+
+      function setTypewriter(enabled) {
+        state.typewriter = enabled;
+        typewriterBtn.classList.toggle('is-active', enabled);
+        typewriterBtn.setAttribute('aria-pressed', String(enabled));
+        paperStage.classList.toggle('typewriter-on', enabled);
+        syncTypewriterPadding();
+        if (enabled && currentFocusedBlock) {
+          window.requestAnimationFrame(function () {
+            glideTypewriterToActive(currentFocusedSentence || currentFocusedBlock);
+          });
+        }
+        updateTelemetry();
+      }
+
+      typewriterBtn.addEventListener('click', function () {
+        setTypewriter(!state.typewriter);
+      });
+
+      /* ===================================================================
+         4-Theme Switcher & Reduce Motion
+         =================================================================== */
+      function setTheme(themeId) {
+        state.theme = themeId;
+        rootEl.setAttribute('data-theme', themeId);
+        const swatches = document.querySelectorAll('.theme-swatch');
+        for (let i = 0; i < swatches.length; i++) {
+          const active = swatches[i].getAttribute('data-set-theme') === themeId;
+          swatches[i].classList.toggle('is-active', active);
+          swatches[i].setAttribute('aria-checked', String(active));
+        }
+        pulseMotionWindow(180);
+      }
+
+      document.querySelectorAll('.theme-swatch').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          setTheme(btn.getAttribute('data-set-theme'));
+        });
+      });
+
+      function setReduceMotion(enabled) {
+        state.reduceMotion = enabled;
+        rootEl.setAttribute('data-reduce-motion', String(enabled));
+        reduceMotionBtn.classList.toggle('is-active', enabled);
+        reduceMotionBtn.setAttribute('aria-pressed', String(enabled));
+        reduceMotionSlash.style.opacity = enabled ? '1' : '0';
+        if (enabled) {
+          cancelScrollGlide();
+          state.motionActiveCount = 0;
+        }
+        updateTelemetry();
+      }
+
+      reduceMotionBtn.addEventListener('click', function () {
+        setReduceMotion(!state.reduceMotion);
+      });
+
+      /* ===================================================================
+         Bookcraft Studio Live Typography Lab + Measure Guides
+         =================================================================== */
+      function updateCaliperWidth() {
+        const px = Math.round(manuscriptColumn.getBoundingClientRect().width);
+        caliperLabel.textContent = state.typo.measure + ' ch · ' + px + ' px';
+      }
+
+      function showMeasureGuidesTemporarily(holdMs) {
+        manuscriptColumn.classList.add('show-guides');
+        updateCaliperWidth();
+        updateTelemetry();
+        if (state.measureGuideTimer !== null) {
+          window.clearTimeout(state.measureGuideTimer);
+          state.measureGuideTimer = null;
+        }
+        if (!state.typo.pinGuides && !state.measureDragging && holdMs > 0) {
+          state.measureGuideTimer = window.setTimeout(function () {
+            state.measureGuideTimer = null;
+            if (!state.typo.pinGuides && !state.measureDragging) {
+              manuscriptColumn.classList.remove('show-guides');
+              updateTelemetry();
+            }
+          }, holdMs);
+        }
+      }
+
+      function applyTypography() {
+        const preset = FONT_PRESETS[state.typo.font];
+        rootEl.style.setProperty('--prose-font', preset.family);
+        rootEl.style.setProperty('--prose-scale', String(preset.scale));
+        rootEl.style.setProperty('--prose-tracking', preset.tracking);
+        rootEl.style.setProperty('--prose-hang-indent', preset.hangIndent);
+        rootEl.style.setProperty('--prose-size', state.typo.size + 'px');
+        rootEl.style.setProperty('--prose-measure', state.typo.measure + 'ch');
+        rootEl.style.setProperty('--prose-leading', state.typo.leading.toFixed(2));
+        rootEl.style.setProperty('--prose-align', state.typo.align);
+        rootEl.style.setProperty('--prose-hyphens', state.typo.hyphen ? 'auto' : 'none');
+
+        manuscript.setAttribute('data-hanging', state.typo.hanging ? 'true' : 'false');
+
+        // Align headings cleanly if user selects Centered
+        const headings = manuscript.querySelectorAll('[data-kind="h1"], [data-kind="h2"]');
+        for (let i = 0; i < headings.length; i++) {
+          headings[i].setAttribute('data-align-center', state.typo.align === 'center' ? 'true' : 'false');
+        }
+
+        // Sync UI readouts
+        activeFontLabel.textContent = preset.label;
+        sizeSlider.value = String(state.typo.size);
+        sizeReadout.textContent = state.typo.size + ' px';
+        measureSlider.value = String(state.typo.measure);
+        measureReadout.textContent = state.typo.measure + ' ch';
+        leadingSlider.value = state.typo.leading.toFixed(2);
+        leadingReadout.textContent = state.typo.leading.toFixed(2);
+
+        alignReadout.textContent =
+          state.typo.align === 'justify' ? 'Knuth-Plass' :
+          state.typo.align === 'left' ? 'Ragged right' : 'Centered';
+
+        hangingToggle.checked = state.typo.hanging;
+        hyphenToggle.checked = state.typo.hyphen;
+        pinGuidesToggle.checked = state.typo.pinGuides;
+
+        document.querySelectorAll('.font-choice').forEach(function (card) {
+          const selected = card.getAttribute('data-font') === state.typo.font;
+          card.classList.toggle('is-selected', selected);
+          card.setAttribute('aria-checked', String(selected));
+        });
+
+        alignSegmented.querySelectorAll('.kit-seg-btn').forEach(function (btn) {
+          const active = btn.getAttribute('data-align') === state.typo.align;
+          btn.classList.toggle('is-active', active);
+          btn.setAttribute('aria-checked', String(active));
+        });
+        positionSegmentedIndicator(alignSegmented, alignIndicator);
+
+        bookcraftSummary.textContent =
+          state.typo.size + ' px / ' + state.typo.leading.toFixed(2) + ' · ' + state.typo.measure + ' ch';
+
+        if (state.typo.pinGuides) {
+          manuscriptColumn.classList.add('show-guides');
+        } else if (!state.measureDragging && state.measureGuideTimer === null) {
+          manuscriptColumn.classList.remove('show-guides');
+        }
+
+        window.requestAnimationFrame(updateCaliperWidth);
+        updateTelemetry();
+      }
+
+      document.querySelectorAll('.font-choice').forEach(function (card) {
+        card.addEventListener('click', function () {
+          state.typo.font = card.getAttribute('data-font');
+          applyTypography();
+        });
+      });
+
+      sizeSlider.addEventListener('input', function () {
+        state.typo.size = parseFloat(sizeSlider.value);
+        applyTypography();
+      });
+
+      measureSliderRow.addEventListener('mouseenter', function () {
+        showMeasureGuidesTemporarily(0);
+      });
+
+      measureSliderRow.addEventListener('mouseleave', function () {
+        if (!state.measureDragging && !state.typo.pinGuides) {
+          showMeasureGuidesTemporarily(260);
+        }
+      });
+
+      measureSlider.addEventListener('pointerdown', function () {
+        state.measureDragging = true;
+        manuscriptColumn.classList.add('is-dragging-measure');
+        showMeasureGuidesTemporarily(0);
+      });
+
+      measureSlider.addEventListener('input', function () {
+        state.typo.measure = parseInt(measureSlider.value, 10);
+        applyTypography();
+        showMeasureGuidesTemporarily(state.measureDragging ? 0 : 750);
+      });
+
+      function finishMeasureDrag() {
+        if (!state.measureDragging) return;
+        state.measureDragging = false;
+        manuscriptColumn.classList.remove('is-dragging-measure');
+        showMeasureGuidesTemporarily(650);
+      }
+
+      window.addEventListener('pointerup', finishMeasureDrag);
+      window.addEventListener('pointercancel', finishMeasureDrag);
+
+      leadingSlider.addEventListener('input', function () {
+        state.typo.leading = parseFloat(leadingSlider.value);
+        applyTypography();
+      });
+
+      alignSegmented.addEventListener('click', function (ev) {
+        const btn = ev.target.closest('.kit-seg-btn');
+        if (!btn) return;
+        state.typo.align = btn.getAttribute('data-align');
+        applyTypography();
+        pulseMotionWindow(150);
+      });
+
+      hangingToggle.addEventListener('change', function () {
+        state.typo.hanging = hangingToggle.checked;
+        applyTypography();
+        // Briefly pulse margin hairlines so optical quote protrusion is unmistakable
+        showMeasureGuidesTemporarily(950);
+      });
+
+      hyphenToggle.addEventListener('change', function () {
+        state.typo.hyphen = hyphenToggle.checked;
+        applyTypography();
+      });
+
+      pinGuidesToggle.addEventListener('change', function () {
+        state.typo.pinGuides = pinGuidesToggle.checked;
+        applyTypography();
+      });
+
+      resetTypoBtn.addEventListener('click', function () {
+        state.typo = Object.assign({}, TYPO_DEFAULTS);
+        applyTypography();
+        showMeasureGuidesTemporarily(700);
+      });
+
+      /* ===================================================================
+         Session Rhythm Sprint Timer (zero-idle-CPU gated interval)
+         =================================================================== */
+      function formatClock(secs) {
+        const s = Math.max(0, Math.floor(secs));
+        const hrs = Math.floor(s / 3600);
+        const mins = Math.floor((s % 3600) / 60);
+        const rem = s % 60;
+        const pad = function (n) { return n < 10 ? '0' + n : String(n); };
+        return hrs > 0 ? pad(hrs) + ':' + pad(mins) + ':' + pad(rem) : pad(mins) + ':' + pad(rem);
+      }
+
+      function renderTimerUi() {
+        const t = state.timer;
+        const primarySecs = t.mode === 'countdown' ? t.remainingSecs : t.elapsedSecs;
+        whisperClock.textContent = formatClock(primarySecs);
+        popElapsed.textContent = formatClock(t.elapsedSecs);
+
+        sprintDot.classList.toggle('is-running', t.runState === 'running');
+        sprintDot.classList.toggle('is-done', t.runState === 'completed');
+
+        if (t.runState === 'running') {
+          whisperSprintState.textContent = t.mode === 'countdown' ? 'In sprint' : 'Flowing';
+          quickStartPauseBtn.textContent = 'Pause';
+          popStartPauseBtn.textContent = 'Pause sprint';
+          popClockDisplay.textContent = t.mode === 'countdown'
+            ? formatClock(t.remainingSecs) + ' remaining'
+            : formatClock(t.elapsedSecs) + ' elapsed';
+        } else if (t.runState === 'paused') {
+          whisperSprintState.textContent = 'Paused';
+          quickStartPauseBtn.textContent = 'Resume';
+          popStartPauseBtn.textContent = 'Resume sprint';
+          popClockDisplay.textContent = formatClock(primarySecs) + ' paused';
+        } else if (t.runState === 'completed') {
+          whisperSprintState.textContent = 'Sprint settled';
+          quickStartPauseBtn.textContent = 'Start';
+          popStartPauseBtn.textContent = 'New sprint';
+          popClockDisplay.textContent = '00:00 settled';
+        } else {
+          whisperSprintState.textContent = t.mode === 'countdown' ? 'Sprint ready' : 'Stopwatch';
+          quickStartPauseBtn.textContent = 'Start';
+          popStartPauseBtn.textContent = t.mode === 'countdown' ? 'Start sprint' : 'Start stopwatch';
+          popClockDisplay.textContent = t.mode === 'countdown'
+            ? formatClock(t.remainingSecs) + ' ready'
+            : '00:00 ready';
+        }
+
+        sprintCompleteNote.classList.toggle('is-visible', t.runState === 'completed');
+        updateTelemetry();
+      }
+
+      function stopTimerSubscription() {
+        if (state.timer.intervalId !== null) {
+          window.clearInterval(state.timer.intervalId);
+          state.timer.intervalId = null;
+        }
+      }
+
+      function startTimer() {
+        const t = state.timer;
+        if (t.runState === 'completed' && t.mode === 'countdown') {
+          t.remainingSecs = t.totalSecs;
+        }
+        goalHorizon.classList.remove('is-sprint-complete');
+        t.runState = 'running';
+        stopTimerSubscription();
+        t.intervalId = window.setInterval(function () {
+          t.elapsedSecs += 1;
+          if (t.mode === 'countdown') {
+            if (t.remainingSecs > 0) {
+              t.remainingSecs -= 1;
+            }
+            if (t.remainingSecs <= 0) {
+              t.remainingSecs = 0;
+              t.runState = 'completed';
+              stopTimerSubscription();
+              goalHorizon.classList.add('is-sprint-complete');
+            }
+          }
+          renderTimerUi();
+        }, 1000);
+        renderTimerUi();
+      }
+
+      function pauseTimer() {
+        stopTimerSubscription();
+        state.timer.runState = 'paused';
+        renderTimerUi();
+      }
+
+      function resetTimer() {
+        stopTimerSubscription();
+        goalHorizon.classList.remove('is-sprint-complete');
+        state.timer.runState = 'idle';
+        state.timer.elapsedSecs = 0;
+        if (state.timer.mode === 'countdown') {
+          state.timer.remainingSecs = state.timer.totalSecs;
+        }
+        renderTimerUi();
+      }
+
+      function toggleStartPauseTimer() {
+        if (state.timer.runState === 'running') {
+          pauseTimer();
+        } else {
+          startTimer();
+        }
+      }
+
+      quickStartPauseBtn.addEventListener('click', toggleStartPauseTimer);
+      quickResetBtn.addEventListener('click', resetTimer);
+      popStartPauseBtn.addEventListener('click', toggleStartPauseTimer);
+      popResetClockBtn.addEventListener('click', resetTimer);
+
+      document.getElementById('sprintPresets').addEventListener('click', function (ev) {
+        const chip = ev.target.closest('.preset-chip');
+        if (!chip) return;
+        const secs = parseInt(chip.getAttribute('data-sprint-secs'), 10);
+        document.querySelectorAll('#sprintPresets .preset-chip').forEach(function (c) {
+          c.classList.toggle('is-active', c === chip);
+        });
+        stopTimerSubscription();
+        goalHorizon.classList.remove('is-sprint-complete');
+        if (secs === 0) {
+          state.timer.mode = 'stopwatch';
+          state.timer.elapsedSecs = 0;
+          state.timer.runState = 'idle';
+        } else {
+          state.timer.mode = 'countdown';
+          state.timer.totalSecs = secs;
+          state.timer.remainingSecs = secs;
+          state.timer.elapsedSecs = 0;
+          state.timer.runState = 'idle';
+        }
+        renderTimerUi();
+      });
+
+      startRestBtn.addEventListener('click', function () {
+        state.timer.mode = 'countdown';
+        state.timer.totalSecs = 300;
+        state.timer.remainingSecs = 300;
+        startTimer();
+      });
+
+      function setWordGoal(val) {
+        const parsed = parseInt(val, 10);
+        if (!Number.isFinite(parsed) || parsed <= 0) return;
+        state.goalWords = Math.min(50000, parsed);
+        document.querySelectorAll('#goalPresets .preset-chip').forEach(function (c) {
+          c.classList.toggle('is-active', parseInt(c.getAttribute('data-goal'), 10) === state.goalWords);
+        });
+        customGoalInput.value = '';
+        refreshWordMetrics();
+      }
+
+      document.getElementById('goalPresets').addEventListener('click', function (ev) {
+        const chip = ev.target.closest('.preset-chip');
+        if (!chip) return;
+        setWordGoal(chip.getAttribute('data-goal'));
+      });
+
+      applyGoalBtn.addEventListener('click', function () {
+        setWordGoal(customGoalInput.value);
+      });
+
+      customGoalInput.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Enter') {
+          setWordGoal(customGoalInput.value);
+        }
+      });
+
+      resetSessionStatsBtn.addEventListener('click', function () {
+        state.initialDocWords = computeDocWordCount();
+        state.sessionSeedWords = 0;
+        refreshWordMetrics();
+      });
+
+      /* ===================================================================
+         Popovers & Rationale Drawer State Ownership
+         =================================================================== */
+      function setBookcraftOpen(open) {
+        state.bookcraftOpen = open;
+        if (open) {
+          state.sessionOpen = false;
+          sessionPopover.classList.remove('is-open');
+          sessionBtn.classList.remove('is-open');
+          sessionBtn.setAttribute('aria-expanded', 'false');
+          wakeFocusVeil();
+        }
+        bookcraftPopover.classList.toggle('is-open', open);
+        bookcraftBtn.classList.toggle('is-active', open);
+        bookcraftBtn.setAttribute('aria-expanded', String(open));
+        if (open) {
+          window.requestAnimationFrame(function () {
+            positionSegmentedIndicator(alignSegmented, alignIndicator);
+          });
+        }
+        pulseMotionWindow(140);
+      }
+
+      function positionSessionPopover() {
+        const triggerRect = sessionBtn.getBoundingClientRect();
+        const drawerShift = state.drawerOpen && window.innerWidth > 960 ? 372 : 16;
+        const desiredLeft = Math.max(drawerShift, Math.round(triggerRect.left));
+        const maxLeft = Math.max(16, window.innerWidth - 348);
+        sessionPopover.style.left = Math.min(desiredLeft, maxLeft) + 'px';
+      }
+
+      function setSessionOpen(open) {
+        state.sessionOpen = open;
+        if (open) {
+          state.bookcraftOpen = false;
+          bookcraftPopover.classList.remove('is-open');
+          bookcraftBtn.classList.remove('is-active');
+          bookcraftBtn.setAttribute('aria-expanded', 'false');
+          wakeFocusVeil();
+          positionSessionPopover();
+        }
+        sessionPopover.classList.toggle('is-open', open);
+        sessionBtn.classList.toggle('is-open', open);
+        sessionBtn.setAttribute('aria-expanded', String(open));
+        pulseMotionWindow(140);
+      }
+
+      function setDrawerOpen(open) {
+        state.drawerOpen = open;
+        if (open) wakeFocusVeil();
+        appShell.classList.toggle('drawer-open', open);
+        rationaleBtn.classList.toggle('is-active', open);
+        rationaleBtn.setAttribute('aria-expanded', String(open));
+        if (state.sessionOpen) {
+          positionSessionPopover();
+          window.setTimeout(positionSessionPopover, 195);
+        }
+        pulseMotionWindow(open ? 180 : 145);
+      }
+
+      bookcraftBtn.addEventListener('click', function () { setBookcraftOpen(!state.bookcraftOpen); });
+      closeBookcraftBtn.addEventListener('click', function () { setBookcraftOpen(false); });
+
+      sessionBtn.addEventListener('click', function () { setSessionOpen(!state.sessionOpen); });
+      whisperGoalBtn.addEventListener('click', function () { setSessionOpen(true); });
+      closeSessionBtn.addEventListener('click', function () { setSessionOpen(false); });
+
+      rationaleBtn.addEventListener('click', function () { setDrawerOpen(!state.drawerOpen); });
+      closeDrawerBtn.addEventListener('click', function () { setDrawerOpen(false); });
+
+      // Dismiss popovers on outside click
+      document.addEventListener('mousedown', function (ev) {
+        if (state.bookcraftOpen && !bookcraftPopover.contains(ev.target) && !bookcraftBtn.contains(ev.target)) {
+          setBookcraftOpen(false);
+        }
+        if (state.sessionOpen && !sessionPopover.contains(ev.target) && !sessionBtn.contains(ev.target) && !whisperGoalBtn.contains(ev.target)) {
+          setSessionOpen(false);
+        }
+      });
+
+      // Keyboard shortcuts (Escape + Alt+letter so manuscript typing stays clean)
+      document.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Escape') {
+          if (state.bookcraftOpen) { setBookcraftOpen(false); return; }
+          if (state.sessionOpen) { setSessionOpen(false); return; }
+          if (state.drawerOpen) { setDrawerOpen(false); return; }
+        }
+        if (ev.altKey && !ev.ctrlKey && !ev.metaKey) {
+          if (ev.key === '1') { ev.preventDefault(); setSpotlight('off'); }
+          else if (ev.key === '2') { ev.preventDefault(); setSpotlight('paragraph'); }
+          else if (ev.key === '3') { ev.preventDefault(); setSpotlight('sentence'); }
+          else if (ev.key.toLowerCase() === 't') { ev.preventDefault(); setTypewriter(!state.typewriter); }
+          else if (ev.key.toLowerCase() === 'b') { ev.preventDefault(); setBookcraftOpen(!state.bookcraftOpen); }
+          else if (ev.key.toLowerCase() === 'r') { ev.preventDefault(); setDrawerOpen(!state.drawerOpen); }
+        }
+      });
+
+      window.addEventListener('resize', function () {
+        positionSegmentedIndicator(spotlightSegmented, spotlightIndicator);
+        positionSegmentedIndicator(alignSegmented, alignIndicator);
+        syncTypewriterPadding();
+        updateCaliperWidth();
+        if (state.sessionOpen) positionSessionPopover();
+      });
+
+      /* ===================================================================
+         Bootstrap Initial Manuscript State
+         =================================================================== */
+      getBlockBlocks().forEach(function (block) {
+        segmentBlockSentences(block, false);
+      });
+
+      state.initialDocWords = computeDocWordCount();
+      refreshWordMetrics();
+      renderTimerUi();
+      applyTypography();
+      setSpotlight('sentence');
+
+      // Highlight opening sentence on load so Sentence Spotlight is immediately legible
+      const firstBodyBlock = manuscript.querySelector('.doc-block[data-kind="p"]');
+      const firstSentence = firstBodyBlock ? firstBodyBlock.querySelector('span.sentence') : null;
+      applySpotlight(firstBodyBlock, firstSentence, false);
+
+      // Measure segmented indicator once fonts & layout settle
+      window.requestAnimationFrame(function () {
+        positionSegmentedIndicator(spotlightSegmented, spotlightIndicator);
+        positionSegmentedIndicator(alignSegmented, alignIndicator);
+        updateCaliperWidth();
+        updateTelemetry();
+      });
+    })();
+  </script>
+</body>
+</html>

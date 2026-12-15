@@ -1,0 +1,4871 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="paper-light">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Folio — Multi-Pane Split Craft &amp; Manuscript Binder</title>
+<style>
+  /* =========================================================================
+     Folio Exact Color Tokens (crates/folio-ui/src/theme.rs)
+     ========================================================================= */
+  :root,
+  [data-theme="paper-light"] {
+    --paper: #fbf9f6;
+    --paper-recessed: #f4f2ec;
+    --chrome-bg: #f2f0eb;
+    --ink: #1c1917;
+    --ink-rgb: 28, 25, 23;
+    --muted-ink: #6a645d;
+    --dimmed-ink: #b7b1a8;
+    --accent: #1d4ed8;
+    --accent-rgb: 29, 78, 216;
+    --on-accent: #ffffff;
+    --selection: #e0ebfd;
+    --search-match: #feee8a;
+    --search-focus: #fccd41;
+    --search-pill: #d8860e;
+    --code-bg: #efece5;
+    --border: #e3dfd7;
+    --border-strong: #cbc6bc;
+    --caret: #1d4ed8;
+    --spell-error: #d53232;
+    --spell-focus-bg: #fee0e0;
+    --active-tab-bg: rgba(28, 25, 23, 0.068);
+    --hover-tint: rgba(28, 25, 23, 0.045);
+    --hover-tint-strong: rgba(28, 25, 23, 0.08);
+    --sheet-shadow: 0 2px 14px rgba(28, 25, 23, 0.075);
+    --sheet-border: transparent;
+    --sheet-border-width: 0px;
+    --popover-shadow: 0 10px 30px rgba(28, 25, 23, 0.13), 0 1px 3px rgba(28, 25, 23, 0.08);
+    --status-draft: #d8860e;
+    --status-revised: #7246b5;
+    --status-final: #1e824e;
+    --is-dark: 0;
+  }
+
+  [data-theme="warm-sepia"] {
+    --paper: #f6f0e2;
+    --paper-recessed: #efe8d9;
+    --chrome-bg: #ede5d4;
+    --ink: #2a2017;
+    --ink-rgb: 42, 32, 23;
+    --muted-ink: #776857;
+    --dimmed-ink: #bcaf9b;
+    --accent: #9a3412;
+    --accent-rgb: 154, 52, 18;
+    --on-accent: #ffffff;
+    --selection: #ebd9c0;
+    --search-match: #fadf85;
+    --search-focus: #eeb938;
+    --search-pill: #c3740e;
+    --code-bg: #ebe2ce;
+    --border: #dbd0ba;
+    --border-strong: #c5b89e;
+    --caret: #9a3412;
+    --spell-error: #c32e25;
+    --spell-focus-bg: #f4d6ca;
+    --active-tab-bg: rgba(42, 32, 23, 0.075);
+    --hover-tint: rgba(42, 32, 23, 0.05);
+    --hover-tint-strong: rgba(42, 32, 23, 0.085);
+    --sheet-shadow: 0 2px 14px rgba(42, 32, 23, 0.085);
+    --sheet-border: transparent;
+    --sheet-border-width: 0px;
+    --popover-shadow: 0 10px 30px rgba(42, 32, 23, 0.16), 0 1px 3px rgba(42, 32, 23, 0.09);
+    --status-draft: #c3740e;
+    --status-revised: #6c4694;
+    --status-final: #23744b;
+    --is-dark: 0;
+  }
+
+  [data-theme="dark-ink"] {
+    --paper: #17181b;
+    --paper-recessed: #121316;
+    --chrome-bg: #1e2024;
+    --ink: #e9e7e2;
+    --ink-rgb: 233, 231, 226;
+    --muted-ink: #9a9da7;
+    --dimmed-ink: #555863;
+    --accent: #6eadfc;
+    --accent-rgb: 110, 173, 252;
+    --on-accent: #17181b;
+    --selection: #283955;
+    --search-match: #785d19;
+    --search-focus: #b78820;
+    --search-pill: #f1b735;
+    --code-bg: #23252b;
+    --border: #2f323a;
+    --border-strong: #414550;
+    --caret: #6eadfc;
+    --spell-error: #f16969;
+    --spell-focus-bg: #5d2a2e;
+    --active-tab-bg: rgba(233, 231, 226, 0.085);
+    --hover-tint: rgba(233, 231, 226, 0.055);
+    --hover-tint-strong: rgba(233, 231, 226, 0.095);
+    --sheet-shadow: none;
+    --sheet-border: rgba(65, 69, 80, 0.72);
+    --sheet-border-width: 1px;
+    --popover-shadow: 0 14px 36px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(233, 231, 226, 0.06);
+    --status-draft: #f1b735;
+    --status-revised: #b58af0;
+    --status-final: #5ac88b;
+    --is-dark: 1;
+  }
+
+  [data-theme="oled-black"] {
+    --paper: #000000;
+    --paper-recessed: #060607;
+    --chrome-bg: #0b0b0c;
+    --ink: #eeeeef;
+    --ink-rgb: 238, 238, 239;
+    --muted-ink: #9497a1;
+    --dimmed-ink: #4d4f59;
+    --accent: #74b4ff;
+    --accent-rgb: 116, 180, 255;
+    --on-accent: #000000;
+    --selection: #203353;
+    --search-match: #6b5214;
+    --search-focus: #b78820;
+    --search-pill: #f5ba38;
+    --code-bg: #111215;
+    --border: #25262a;
+    --border-strong: #373940;
+    --caret: #74b4ff;
+    --spell-error: #f56969;
+    --spell-focus-bg: #542125;
+    --active-tab-bg: rgba(238, 238, 239, 0.095);
+    --hover-tint: rgba(238, 238, 239, 0.06);
+    --hover-tint-strong: rgba(238, 238, 239, 0.11);
+    --sheet-shadow: none;
+    --sheet-border: rgba(55, 57, 64, 0.85);
+    --sheet-border-width: 1px;
+    --popover-shadow: 0 14px 40px rgba(0, 0, 0, 0.85), 0 0 0 1px rgba(238, 238, 239, 0.08);
+    --status-draft: #f5ba38;
+    --status-revised: #bd94ff;
+    --status-final: #5ed493;
+    --is-dark: 1;
+  }
+
+  /* =========================================================================
+     Base Reset & Browser Surface Theming
+     ========================================================================= */
+  *, *::before, *::after {
+    box-sizing: border-box;
+  }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    min-height: 860px;
+    width: 100%;
+    overflow: hidden;
+    background: var(--paper-recessed);
+    color: var(--ink);
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif;
+    font-size: 13px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    caret-color: var(--caret);
+  }
+
+  ::selection {
+    background: var(--selection);
+    color: var(--ink);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  body.is-dragging,
+  body.is-dragging * {
+    user-select: none !important;
+    cursor: grabbing !important;
+  }
+
+  body.is-resizing-v,
+  body.is-resizing-v * {
+    user-select: none !important;
+    cursor: col-resize !important;
+  }
+
+  body.is-resizing-h,
+  body.is-resizing-h * {
+    user-select: none !important;
+    cursor: row-resize !important;
+  }
+
+  /* Custom Scrollbars */
+  ::-webkit-scrollbar {
+    width: 7px;
+    height: 7px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: transparent;
+    border-radius: 99px;
+    border: 2px solid transparent;
+    background-clip: content-box;
+  }
+  *:hover::-webkit-scrollbar-thumb {
+    background-color: var(--border-strong);
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background-color: var(--muted-ink);
+  }
+
+  button {
+    font: inherit;
+    color: inherit;
+    background: none;
+    border: none;
+    padding: 0;
+    cursor: pointer;
+  }
+
+  button:disabled {
+    opacity: 0.38;
+    cursor: default;
+    pointer-events: none;
+  }
+
+  input {
+    font: inherit;
+    color: var(--ink);
+  }
+
+  .num {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .mono {
+    font-family: 'iA Writer Mono', 'JetBrains Mono', 'SFMono-Regular', ui-monospace, Menlo, monospace;
+  }
+
+  /* =========================================================================
+     Root Layout: Exploration Prototype Bar + Folio App Shell
+     ========================================================================= */
+  .app-viewport {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    background: var(--paper-recessed);
+  }
+
+  /* Compact top bar for switching Folio's 4 themes, testing presets, & opening Rationale */
+  .proto-bar {
+    height: 36px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 0 12px;
+    background: var(--chrome-bg);
+    border-bottom: 1px solid var(--border);
+    font-size: 11.5px;
+    z-index: 40;
+  }
+
+  .proto-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .proto-brand {
+    font-weight: 600;
+    color: var(--ink);
+    letter-spacing: -0.01em;
+    white-space: nowrap;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .proto-sep {
+    width: 1px;
+    height: 14px;
+    background: var(--border);
+    margin: 0 2px;
+    flex-shrink: 0;
+  }
+
+  .segmented-pill-group {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px;
+    border-radius: 7px;
+    background: var(--hover-tint);
+    border: 1px solid var(--border);
+    gap: 1px;
+  }
+
+  .seg-btn {
+    height: 22px;
+    padding: 0 8px;
+    border-radius: 5px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--muted-ink);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+    transition: background 140ms ease, color 140ms ease;
+  }
+
+  .seg-btn:hover {
+    color: var(--ink);
+  }
+
+  .seg-btn.active {
+    background: var(--paper);
+    color: var(--ink);
+    box-shadow: 0 1px 2px rgba(var(--ink-rgb), 0.08);
+  }
+
+  .theme-swatch {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    border: 1px solid rgba(var(--ink-rgb), 0.22);
+    flex-shrink: 0;
+  }
+
+  .proto-btn {
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 6px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--muted-ink);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+    border: 1px solid transparent;
+    transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+  }
+
+  .proto-btn:hover {
+    background: var(--hover-tint);
+    color: var(--ink);
+  }
+
+  .proto-btn.active {
+    background: var(--selection);
+    color: var(--accent);
+    border-color: rgba(var(--accent-rgb), 0.28);
+  }
+
+  .proto-btn.secondary {
+    background: var(--paper);
+    border-color: var(--border);
+    color: var(--ink);
+  }
+
+  .proto-btn.secondary:hover {
+    background: var(--code-bg);
+  }
+
+  /* =========================================================================
+     Folio Workbench Shell
+     ========================================================================= */
+  .folio-shell {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--paper-recessed);
+    position: relative;
+  }
+
+  .folio-main-row {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    position: relative;
+    overflow: hidden;
+  }
+
+  /* =========================================================================
+     Left Workbench Drawer (312px, Embedded Utility Panel Archetype)
+     ========================================================================= */
+  .left-drawer {
+    width: 312px;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--paper-recessed);
+    transition: width 210ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease;
+    overflow: hidden;
+    position: relative;
+    z-index: 10;
+  }
+
+  .left-drawer.collapsed {
+    width: 0;
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .drawer-inner {
+    width: 312px;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  .drawer-header {
+    height: 40px;
+    flex-shrink: 0;
+    padding: 0 10px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .drawer-title {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--ink);
+    letter-spacing: -0.01em;
+    flex: 1;
+  }
+
+  .icon-btn {
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--muted-ink);
+    transition: background 140ms ease, color 140ms ease;
+    flex-shrink: 0;
+  }
+
+  .icon-btn:hover {
+    background: var(--hover-tint);
+    color: var(--ink);
+  }
+
+  .icon-btn.active {
+    color: var(--accent);
+    background: var(--hover-tint);
+  }
+
+  .icon-btn-sm {
+    width: 22px;
+    height: 22px;
+    border-radius: 5px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--muted-ink);
+    transition: background 130ms ease, color 130ms ease;
+    flex-shrink: 0;
+  }
+
+  .icon-btn-sm:hover {
+    background: var(--hover-tint-strong);
+    color: var(--ink);
+  }
+
+  .icon-btn-sm.active {
+    color: var(--accent);
+    background: var(--selection);
+  }
+
+  /* SlidingInkRule Sidebar Tab Bar */
+  .sidebar-tabs-wrap {
+    padding: 2px 10px 0;
+    flex-shrink: 0;
+  }
+
+  .sidebar-tabs-row {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 2px;
+  }
+
+  .sidebar-tab-btn {
+    padding: 6px 2px;
+    border-radius: 6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    font-size: 11.2px;
+    font-weight: 500;
+    color: var(--muted-ink);
+    transition: background 140ms ease, color 140ms ease;
+    white-space: nowrap;
+  }
+
+  .sidebar-tab-btn:hover {
+    background: var(--hover-tint);
+    color: var(--ink);
+  }
+
+  .sidebar-tab-btn.active {
+    color: var(--ink);
+  }
+
+  .sidebar-tab-btn.active svg {
+    color: var(--accent);
+  }
+
+  .tab-count-mini {
+    font-size: 9.5px;
+    font-weight: 600;
+    padding: 0 4px;
+    height: 14px;
+    line-height: 14px;
+    border-radius: 99px;
+    background: var(--search-pill);
+    color: var(--on-accent);
+  }
+
+  .tab-count-mini.spell {
+    background: var(--spell-error);
+  }
+
+  .ink-rule-track {
+    position: relative;
+    height: 2px;
+    margin-top: 2px;
+  }
+
+  .ink-rule-bar {
+    position: absolute;
+    top: 0;
+    height: 1.5px;
+    width: calc(25% - 14px);
+    left: 7px;
+    border-radius: 1px;
+    background: var(--accent);
+    transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .hairline-h {
+    height: 1px;
+    width: 100%;
+    background: var(--border);
+    flex-shrink: 0;
+  }
+
+  .drawer-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  /* =========================================================================
+     Manuscript Binder Mode (Embedded Utility Panel — Zero Nested Cards)
+     ========================================================================= */
+  .binder-summary-band {
+    padding: 12px 14px 10px;
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+
+  .binder-book-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .binder-book-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--ink);
+    letter-spacing: -0.015em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .binder-book-actions {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .binder-stats-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    margin-top: 5px;
+    font-size: 11.5px;
+    color: var(--muted-ink);
+  }
+
+  .binder-words-total {
+    color: var(--ink);
+    font-weight: 600;
+  }
+
+  .binder-goal-btn {
+    color: var(--muted-ink);
+    border-bottom: 1px dashed var(--dimmed-ink);
+    padding-bottom: 0;
+    transition: color 130ms ease, border-color 130ms ease;
+  }
+
+  .binder-goal-btn:hover {
+    color: var(--accent);
+    border-color: var(--accent);
+  }
+
+  /* Segmented manuscript maturity progress bar */
+  .progress-rail {
+    margin-top: 7px;
+    height: 4px;
+    width: 100%;
+    border-radius: 99px;
+    background: var(--border);
+    display: flex;
+    overflow: hidden;
+    gap: 1px;
+  }
+
+  .progress-seg {
+    height: 100%;
+    transition: width 260ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .progress-seg.final { background: var(--status-final); }
+  .progress-seg.revised { background: var(--status-revised); }
+  .progress-seg.draft { background: var(--status-draft); }
+  .progress-seg.outline { background: var(--dimmed-ink); }
+
+  /* Quiet status filter chips */
+  .binder-filter-strip {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    margin-top: 9px;
+    flex-wrap: nowrap;
+  }
+
+  .filter-chip {
+    height: 20px;
+    padding: 0 6px;
+    border-radius: 4px;
+    font-size: 10.5px;
+    font-weight: 500;
+    color: var(--muted-ink);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    transition: background 130ms ease, color 130ms ease;
+    white-space: nowrap;
+  }
+
+  .filter-chip:hover {
+    background: var(--hover-tint);
+    color: var(--ink);
+  }
+
+  .filter-chip.active {
+    background: var(--selection);
+    color: var(--accent);
+  }
+
+  /* Binder Tree List */
+  .binder-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 6px 0 12px;
+    position: relative;
+  }
+
+  .binder-part {
+    margin-bottom: 4px;
+  }
+
+  .binder-part-header {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 14px 5px 10px;
+    cursor: pointer;
+    user-select: none;
+    transition: background 120ms ease;
+  }
+
+  .binder-part-header:hover {
+    background: var(--hover-tint);
+  }
+
+  .part-chevron {
+    width: 14px;
+    height: 14px;
+    color: var(--muted-ink);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+    flex-shrink: 0;
+  }
+
+  .binder-part.collapsed .part-chevron {
+    transform: rotate(-90deg);
+  }
+
+  .part-label {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--muted-ink);
+    letter-spacing: 0.01em;
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .part-words {
+    font-size: 10.5px;
+    color: var(--muted-ink);
+    opacity: 0.85;
+  }
+
+  .binder-part-children {
+    overflow: hidden;
+  }
+
+  .binder-part.collapsed .binder-part-children {
+    display: none;
+  }
+
+  .binder-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 30px;
+    padding: 0 10px 0 18px;
+    cursor: pointer;
+    position: relative;
+    transition: background 120ms ease;
+  }
+
+  .binder-row:hover {
+    background: var(--hover-tint);
+  }
+
+  .binder-row.is-active {
+    background: var(--active-tab-bg);
+  }
+
+  .binder-row.is-active .binder-row-title {
+    color: var(--ink);
+    font-weight: 500;
+  }
+
+  .binder-row.is-dragging-source {
+    opacity: 0.38;
+  }
+
+  .binder-grip {
+    position: absolute;
+    left: 4px;
+    width: 12px;
+    height: 20px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--dimmed-ink);
+    opacity: 0;
+    cursor: grab;
+    transition: opacity 120ms ease, color 120ms ease;
+  }
+
+  .binder-row:hover .binder-grip {
+    opacity: 1;
+  }
+
+  .binder-grip:hover {
+    color: var(--muted-ink);
+  }
+
+  /* Quiet Chapter Status Dot (click to cycle Outline -> Draft -> Revised -> Final) */
+  .status-dot-btn {
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    transition: background 130ms ease, transform 130ms ease;
+  }
+
+  .status-dot-btn:hover {
+    background: var(--hover-tint-strong);
+    transform: scale(1.12);
+  }
+
+  .status-dot {
+    width: 6.5px;
+    height: 6.5px;
+    border-radius: 50%;
+    display: block;
+    transition: background 150ms ease, border-color 150ms ease, transform 150ms ease;
+  }
+
+  .status-dot.outline {
+    background: transparent;
+    border: 1.5px solid var(--muted-ink);
+  }
+  .status-dot.draft {
+    background: var(--status-draft);
+  }
+  .status-dot.revised {
+    background: var(--status-revised);
+  }
+  .status-dot.final {
+    background: var(--status-final);
+  }
+
+  .note-doc-icon {
+    width: 18px;
+    height: 18px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--muted-ink);
+    flex-shrink: 0;
+  }
+
+  .binder-row-title {
+    flex: 1;
+    min-width: 0;
+    font-size: 12.2px;
+    color: var(--ink);
+    opacity: 0.9;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .binder-row-dirty {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--accent);
+    flex-shrink: 0;
+  }
+
+  .binder-open-badge {
+    font-size: 9.5px;
+    font-weight: 600;
+    color: var(--muted-ink);
+    background: var(--hover-tint-strong);
+    border-radius: 3px;
+    padding: 0 4px;
+    line-height: 14px;
+    flex-shrink: 0;
+  }
+
+  .binder-row-meta {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .binder-row-words {
+    font-size: 11px;
+    color: var(--muted-ink);
+    min-width: 36px;
+    text-align: right;
+  }
+
+  .binder-split-quick {
+    width: 20px;
+    height: 20px;
+    border-radius: 4px;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    color: var(--muted-ink);
+  }
+
+  .binder-split-quick:hover {
+    background: var(--selection);
+    color: var(--accent);
+  }
+
+  .binder-row:hover .binder-split-quick {
+    display: inline-flex;
+  }
+
+  .binder-row:hover .binder-row-words {
+    display: none;
+  }
+
+  .binder-section-divider {
+    margin: 8px 14px 6px;
+    height: 1px;
+    background: var(--border);
+  }
+
+  .binder-section-meta {
+    padding: 2px 14px 4px;
+    font-size: 10.5px;
+    color: var(--muted-ink);
+    display: flex;
+    justify-content: space-between;
+  }
+
+  /* Binder Reorder Insertion Line */
+  .binder-drop-line {
+    position: fixed;
+    height: 2px;
+    background: var(--accent);
+    border-radius: 2px;
+    pointer-events: none;
+    z-index: 200;
+    display: none;
+  }
+  .binder-drop-line::before {
+    content: '';
+    position: absolute;
+    left: -3px;
+    top: -2.5px;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+
+  /* Binder Footer (Compile Preview + Hint) */
+  .binder-footer {
+    padding: 10px 12px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .compile-trigger-btn {
+    width: 100%;
+    height: 32px;
+    padding: 0 10px;
+    border-radius: 7px;
+    background: var(--paper);
+    border: 1px solid var(--border-strong);
+    color: var(--ink);
+    font-size: 12px;
+    font-weight: 500;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+  }
+
+  .compile-trigger-btn:hover {
+    background: var(--code-bg);
+  }
+
+  .compile-trigger-btn.active {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--on-accent);
+  }
+
+  .compile-trigger-btn.active .compile-meta {
+    color: var(--on-accent);
+    opacity: 0.85;
+  }
+
+  .compile-trigger-left {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .compile-meta {
+    font-size: 10.5px;
+    color: var(--muted-ink);
+  }
+
+  .binder-hint {
+    font-size: 10.5px;
+    color: var(--muted-ink);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 2px;
+  }
+
+  /* Outline / Search / Spelling Drawer Panes */
+  .subdrawer-pad {
+    padding: 10px 12px;
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .outline-doc-caption {
+    font-size: 11px;
+    color: var(--muted-ink);
+    padding: 2px 4px 6px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .outline-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    width: 100%;
+    text-align: left;
+    padding: 6px 8px;
+    border-radius: 6px;
+    font-size: 12px;
+    color: var(--ink);
+    transition: background 120ms ease;
+  }
+
+  .outline-item:hover {
+    background: var(--hover-tint);
+  }
+
+  .outline-item.h2 { padding-left: 18px; color: var(--muted-ink); }
+  .outline-item.h3 { padding-left: 28px; color: var(--muted-ink); font-size: 11.5px; }
+
+  .search-input-box {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--paper);
+    border: 1px solid var(--border-strong);
+    border-radius: 7px;
+    padding: 0 8px;
+    height: 30px;
+  }
+
+  .search-input-box:focus-within {
+    border-color: var(--accent);
+  }
+
+  .search-input-box input {
+    border: none;
+    background: transparent;
+    outline: none;
+    width: 100%;
+    font-size: 12px;
+  }
+
+  .search-match-row {
+    width: 100%;
+    text-align: left;
+    padding: 7px 8px;
+    border-radius: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    transition: background 120ms ease;
+  }
+
+  .search-match-row:hover {
+    background: var(--hover-tint);
+  }
+
+  .search-match-doc {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted-ink);
+  }
+
+  .search-match-snip {
+    font-size: 11.5px;
+    color: var(--ink);
+    line-height: 1.4;
+  }
+
+  .search-match-snip mark {
+    background: var(--search-match);
+    color: var(--ink);
+    border-radius: 2px;
+    padding: 0 2px;
+  }
+
+  .spell-row {
+    padding: 8px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .spell-token {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: var(--spell-focus-bg);
+    color: var(--spell-error);
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+
+  .spell-actions {
+    display: flex;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+
+  .chip-accent {
+    height: 22px;
+    padding: 0 8px;
+    border-radius: 5px;
+    font-size: 11px;
+    font-weight: 500;
+    background: var(--selection);
+    color: var(--accent);
+    border: 1px solid rgba(var(--accent-rgb), 0.25);
+  }
+
+  .chip-subtle {
+    height: 22px;
+    padding: 0 8px;
+    border-radius: 5px;
+    font-size: 11px;
+    color: var(--muted-ink);
+  }
+  .chip-subtle:hover {
+    background: var(--hover-tint);
+    color: var(--ink);
+  }
+
+  /* =========================================================================
+     Center Column: Titlebar + Recursive Split Pane Workspace
+     ========================================================================= */
+  .center-col {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--paper-recessed);
+    position: relative;
+  }
+
+  .folio-titlebar {
+    height: 40px;
+    flex-shrink: 0;
+    padding: 0 12px 0 8px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .chrome-btn {
+    height: 27px;
+    padding: 0 9px;
+    border-radius: 6px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
+    color: var(--ink);
+    white-space: nowrap;
+    transition: background 140ms ease, color 140ms ease;
+  }
+
+  .chrome-btn:hover {
+    background: var(--hover-tint);
+  }
+
+  .chrome-btn.muted {
+    color: var(--muted-ink);
+  }
+
+  .chrome-btn.muted:hover {
+    color: var(--ink);
+  }
+
+  .chrome-btn.active {
+    background: var(--selection);
+    color: var(--accent);
+  }
+
+  .titlebar-spacer {
+    flex: 1;
+    min-width: 12px;
+  }
+
+  .workspace-controls-cluster {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  /* Workspace Canvas Area */
+  .workspace-root {
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    padding: 0 10px 8px 4px;
+    display: flex;
+    position: relative;
+  }
+
+  .left-drawer.collapsed ~ .center-col .workspace-root {
+    padding-left: 10px;
+  }
+
+  /* =========================================================================
+     Binary Split Tree Rendering (PaneNode::Split & PaneNode::Leaf)
+     ========================================================================= */
+  .pane-split {
+    display: flex;
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
+  }
+
+  .pane-split.vertical {
+    flex-direction: row;
+  }
+
+  .pane-split.horizontal {
+    flex-direction: column;
+  }
+
+  .pane-branch {
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+  }
+
+  /* Ergonomic 8px Split Gutter */
+  .split-gutter {
+    flex-shrink: 0;
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 6;
+  }
+
+  .pane-split.vertical > .split-gutter {
+    width: 8px;
+    cursor: col-resize;
+  }
+
+  .pane-split.horizontal > .split-gutter {
+    height: 8px;
+    cursor: row-resize;
+  }
+
+  .split-gutter-handle {
+    border-radius: 99px;
+    background: transparent;
+    transition: background 150ms ease, transform 150ms ease;
+  }
+
+  .pane-split.vertical > .split-gutter .split-gutter-handle {
+    width: 2.5px;
+    height: 36px;
+  }
+
+  .pane-split.horizontal > .split-gutter .split-gutter-handle {
+    height: 2.5px;
+    width: 36px;
+  }
+
+  .split-gutter:hover .split-gutter-handle,
+  .split-gutter.dragging .split-gutter-handle {
+    background: var(--dimmed-ink);
+  }
+
+  .split-gutter.dragging .split-gutter-handle {
+    background: var(--accent);
+  }
+
+  .gutter-ratio-badge {
+    position: fixed;
+    padding: 3px 8px;
+    border-radius: 6px;
+    background: var(--ink);
+    color: var(--paper);
+    font-size: 11px;
+    font-weight: 500;
+    pointer-events: none;
+    z-index: 260;
+    display: none;
+    white-space: nowrap;
+  }
+
+  /* =========================================================================
+     Leaf Paper Sheet (Tonal Focus Wash — Borderless Elevation)
+     ========================================================================= */
+  .pane-leaf {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+    overflow: hidden;
+    border-radius: 12px;
+    background: var(--paper-recessed);
+    transition:
+      background 190ms cubic-bezier(0.22, 1, 0.36, 1),
+      box-shadow 190ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-color 190ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-radius 190ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  /* Focused Paper Sheet: rises to pure paper, single elevation rule (shadow on light, hairline on dark) */
+  .pane-leaf.focused {
+    background: var(--paper);
+    box-shadow: var(--sheet-shadow);
+    border: var(--sheet-border-width) solid var(--sheet-border);
+    z-index: 2;
+  }
+
+  /* Subtle top edge sheen on focused paper sheet (elevation stays pure, zero floating dashes) */
+  .pane-focus-cue {
+    display: none;
+  }
+
+  /* Unfocused Recessed Pane Seams (mirrors WorkspaceLayout::leaf_recessed_seams) */
+  .pane-leaf.recessed {
+    border-radius: 8px;
+    box-shadow: none;
+  }
+  .pane-leaf.recessed.seam-left { box-shadow: inset 1px 0 0 var(--border); }
+  .pane-leaf.recessed.seam-right { box-shadow: inset -1px 0 0 var(--border); }
+  .pane-leaf.recessed.seam-top { box-shadow: inset 0 1px 0 var(--border); }
+  .pane-leaf.recessed.seam-bottom { box-shadow: inset 0 -1px 0 var(--border); }
+  /* Combined seam helper via border overrides when recessed */
+  .pane-leaf.recessed {
+    border-style: solid;
+    border-color: transparent;
+    border-width: 0;
+  }
+  .pane-leaf.recessed.seam-left { border-left: 1px solid var(--border); box-shadow: none; }
+  .pane-leaf.recessed.seam-right { border-right: 1px solid var(--border); box-shadow: none; }
+  .pane-leaf.recessed.seam-top { border-top: 1px solid var(--border); box-shadow: none; }
+  .pane-leaf.recessed.seam-bottom { border-bottom: 1px solid var(--border); box-shadow: none; }
+
+  /* =========================================================================
+     Pane Header & Gracefully Degrading FittedTabStrip
+     ========================================================================= */
+  .pane-header {
+    height: 34px;
+    flex-shrink: 0;
+    padding: 0 8px 0 10px;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    position: relative;
+    z-index: 4;
+  }
+
+  .fitted-tab-strip {
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    position: relative;
+  }
+
+  .tab-scroll-wrap {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    height: 100%;
+    position: relative;
+    display: flex;
+    align-items: center;
+    overflow: hidden;
+  }
+
+  .tab-strip-scroll {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    padding: 3px 2px;
+    scroll-behavior: smooth;
+  }
+  .tab-strip-scroll::-webkit-scrollbar {
+    display: none;
+  }
+
+  /* Smooth edge fades when tabs overflow */
+  .tab-scroll-wrap::before,
+  .tab-scroll-wrap::after {
+    content: '';
+    position: absolute;
+    top: 3px;
+    bottom: 3px;
+    width: 22px;
+    pointer-events: none;
+    z-index: 3;
+    opacity: 0;
+    transition: opacity 150ms ease;
+  }
+
+  .tab-scroll-wrap::before {
+    left: 0;
+    background: linear-gradient(to right, var(--paper) 15%, transparent);
+  }
+  .pane-leaf.recessed .tab-scroll-wrap::before {
+    background: linear-gradient(to right, var(--paper-recessed) 15%, transparent);
+  }
+  .tab-scroll-wrap.fade-left::before {
+    opacity: 1;
+  }
+
+  .tab-scroll-wrap::after {
+    right: 0;
+    background: linear-gradient(to left, var(--paper) 15%, transparent);
+  }
+  .pane-leaf.recessed .tab-scroll-wrap::after {
+    background: linear-gradient(to left, var(--paper-recessed) 15%, transparent);
+  }
+  .tab-scroll-wrap.fade-right::after {
+    opacity: 1;
+  }
+
+  /* Individual Tab Pill — Fixed 18px trailing slot guarantees ZERO width shift */
+  .tab-pill {
+    height: 25px;
+    padding: 0 4px 0 9px;
+    border-radius: 6px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+    max-width: 172px;
+    cursor: pointer;
+    position: relative;
+    color: var(--muted-ink);
+    transition: background 130ms ease, color 130ms ease;
+  }
+
+  .tab-pill:hover {
+    background: var(--hover-tint);
+    color: var(--ink);
+  }
+
+  .pane-leaf.focused .tab-pill.active {
+    background: var(--active-tab-bg);
+    color: var(--ink);
+    font-weight: 500;
+  }
+
+  /* Quiet SlidingInkRule-inspired bottom ink mark on focused pane's active tab */
+  .pane-leaf.focused .tab-pill.active::after {
+    content: '';
+    position: absolute;
+    left: 12px;
+    right: 12px;
+    bottom: 0;
+    height: 1.5px;
+    border-radius: 1px;
+    background: var(--accent);
+    opacity: 0.72;
+  }
+
+  .pane-leaf.recessed .tab-pill.active {
+    color: var(--ink);
+    opacity: 0.78;
+    font-weight: 500;
+  }
+
+  .pane-leaf.recessed .tab-pill:not(.active) {
+    opacity: 0.56;
+  }
+
+  .tab-status-mini {
+    width: 5.5px;
+    height: 5.5px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .tab-status-mini.outline { border: 1.3px solid var(--muted-ink); }
+  .tab-status-mini.draft { background: var(--status-draft); }
+  .tab-status-mini.revised { background: var(--status-revised); }
+  .tab-status-mini.final { background: var(--status-final); }
+
+  .tab-title {
+    font-size: 11.8px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* Fixed-width Dirty/Close Slot (18x18px) */
+  .tab-slot-btn {
+    width: 18px;
+    height: 18px;
+    border-radius: 4px;
+    flex-shrink: 0;
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: background 120ms ease;
+  }
+
+  .tab-slot-btn:hover {
+    background: var(--hover-tint-strong);
+  }
+
+  .tab-dirty-dot {
+    position: absolute;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+    opacity: 0;
+    transform: scale(0.6);
+    transition: opacity 130ms ease, transform 130ms ease;
+    pointer-events: none;
+  }
+
+  .tab-pill.is-dirty .tab-dirty-dot {
+    opacity: 1;
+    transform: scale(1);
+  }
+
+  .tab-close-svg {
+    position: absolute;
+    color: var(--muted-ink);
+    opacity: 0;
+    transform: scale(0.75);
+    transition: opacity 130ms ease, transform 130ms ease, color 130ms ease;
+    pointer-events: none;
+  }
+
+  .tab-pill.active .tab-close-svg {
+    opacity: 0.42;
+    transform: scale(1);
+  }
+
+  .tab-pill.is-dirty.active .tab-close-svg {
+    opacity: 0;
+  }
+
+  .tab-pill:hover .tab-dirty-dot,
+  .tab-slot-btn:focus-visible .tab-dirty-dot {
+    opacity: 0;
+    transform: scale(0.5);
+  }
+
+  .tab-pill:hover .tab-close-svg,
+  .tab-slot-btn:focus-visible .tab-close-svg {
+    opacity: 0.9;
+    transform: scale(1);
+  }
+
+  .tab-slot-btn:hover .tab-close-svg {
+    color: var(--ink);
+  }
+
+  /* Overflow Trigger Pill (pinned beside + inside FittedTabStrip) */
+  .tab-overflow-btn {
+    height: 23px;
+    padding: 0 6px;
+    border-radius: 5px;
+    display: none;
+    align-items: center;
+    gap: 3px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--muted-ink);
+    background: var(--hover-tint);
+    flex-shrink: 0;
+    transition: background 130ms ease, color 130ms ease;
+  }
+
+  .tab-overflow-btn.visible {
+    display: inline-flex;
+  }
+
+  .tab-overflow-btn:hover,
+  .tab-overflow-btn.active {
+    background: var(--selection);
+    color: var(--accent);
+  }
+
+  .tab-tail-spacer {
+    flex: 1;
+    min-width: 8px;
+    height: 100%;
+  }
+
+  /* Quiet Pane-Local Actions */
+  .pane-actions {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+    opacity: 0.35;
+    transition: opacity 150ms ease;
+  }
+
+  .pane-leaf.focused .pane-actions,
+  .pane-leaf:hover .pane-actions {
+    opacity: 1;
+  }
+
+  .sync-pill-mini {
+    height: 20px;
+    padding: 0 6px;
+    border-radius: 4px;
+    font-size: 10.5px;
+    font-weight: 500;
+    color: var(--accent);
+    background: var(--selection);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-right: 2px;
+  }
+
+  /* =========================================================================
+     Document Paper Canvas (Editorial Literary Typesetting)
+     ========================================================================= */
+  .pane-body-wrap {
+    flex: 1;
+    min-height: 0;
+    position: relative;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .doc-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 28px 34px 96px;
+    transition: opacity 180ms ease;
+  }
+
+  .pane-leaf.recessed .doc-scroll {
+    opacity: 0.78;
+  }
+
+  .doc-measure {
+    max-width: 64ch;
+    margin: 0 auto;
+    font-family: 'Iowan Old Style', 'Palatino Linotype', 'Book Antiqua', 'Charter', 'Bitstream Charter', Georgia, serif;
+    font-size: 16.5px;
+    line-height: 1.74;
+    color: var(--ink);
+  }
+
+  .doc-chapter-meta {
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+    font-size: 11px;
+    color: var(--muted-ink);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+
+  .doc-h1 {
+    font-size: 1.78rem;
+    font-weight: 600;
+    line-height: 1.24;
+    letter-spacing: -0.02em;
+    margin: 0 0 22px;
+    color: var(--ink);
+    outline: none;
+  }
+
+  .doc-h2 {
+    font-size: 1.2rem;
+    font-weight: 600;
+    line-height: 1.32;
+    letter-spacing: -0.012em;
+    margin: 30px 0 12px;
+    color: var(--ink);
+    outline: none;
+  }
+
+  .doc-p {
+    margin: 0 0 15px;
+    outline: none;
+    border-radius: 4px;
+    transition: background 120ms ease;
+  }
+
+  .doc-p:focus {
+    background: rgba(var(--accent-rgb), 0.032);
+  }
+
+  .doc-quote {
+    margin: 20px 0;
+    padding: 2px 0 2px 18px;
+    border-left: 1px solid var(--border-strong);
+    color: var(--muted-ink);
+    font-style: italic;
+    outline: none;
+  }
+
+  .doc-cite-token {
+    font-family: 'Inter', system-ui, sans-serif;
+    font-size: 12px;
+    color: var(--accent);
+    background: var(--selection);
+    padding: 1px 5px;
+    border-radius: 4px;
+    white-space: nowrap;
+  }
+
+  .doc-spell-wave {
+    text-decoration: underline wavy var(--spell-error);
+    text-underline-offset: 3px;
+  }
+
+  /* Subtle sync-scroll position marker along pane edge */
+  .sync-rail-tick {
+    position: absolute;
+    right: 2px;
+    top: 8px;
+    width: 3px;
+    height: 22px;
+    border-radius: 99px;
+    background: var(--accent);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 160ms ease;
+    z-index: 5;
+  }
+  .pane-leaf.sync-active .sync-rail-tick {
+    opacity: 0.55;
+  }
+
+  /* =========================================================================
+     Spatial Ghost-Sheet Split Drop Overlay
+     ========================================================================= */
+  .drop-overlay {
+    position: absolute;
+    inset: 6px;
+    pointer-events: none;
+    z-index: 30;
+    display: none;
+  }
+
+  .drop-overlay.active {
+    display: block;
+  }
+
+  .drop-ghost-sheet {
+    position: absolute;
+    border-radius: 10px;
+    background: rgba(var(--accent-rgb), 0.13);
+    border: 1.5px dashed var(--accent);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition:
+      top 130ms cubic-bezier(0.22, 1, 0.36, 1),
+      left 130ms cubic-bezier(0.22, 1, 0.36, 1),
+      width 130ms cubic-bezier(0.22, 1, 0.36, 1),
+      height 130ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .drop-ghost-pill {
+    padding: 5px 11px;
+    border-radius: 99px;
+    background: var(--accent);
+    color: var(--on-accent);
+    font-size: 11.5px;
+    font-weight: 600;
+    letter-spacing: -0.005em;
+    box-shadow: 0 4px 12px rgba(var(--accent-rgb), 0.25);
+    white-space: nowrap;
+  }
+
+  /* Floating Drag Ghost & Tab Slot Caret */
+  .drag-ghost-pill {
+    position: fixed;
+    top: 0;
+    left: 0;
+    padding: 5px 11px;
+    border-radius: 7px;
+    background: var(--paper);
+    color: var(--ink);
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--popover-shadow);
+    font-size: 12px;
+    font-weight: 500;
+    display: none;
+    align-items: center;
+    gap: 6px;
+    pointer-events: none;
+    z-index: 300;
+    max-width: 240px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .tab-slot-caret {
+    position: fixed;
+    width: 2.5px;
+    height: 22px;
+    border-radius: 2px;
+    background: var(--accent);
+    pointer-events: none;
+    z-index: 250;
+    display: none;
+  }
+
+  /* =========================================================================
+     Compile Preview Surface (Lives inside Workspace alongside live Binder)
+     ========================================================================= */
+  .compile-sheet {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    border-radius: 12px;
+    background: var(--paper);
+    box-shadow: var(--sheet-shadow);
+    border: var(--sheet-border-width) solid var(--sheet-border);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .compile-toolbar {
+    padding: 9px 16px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    background: var(--paper);
+    flex-shrink: 0;
+  }
+
+  .compile-controls-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .compile-title-label {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+
+  .compile-status-checks {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .status-toggle-chip {
+    height: 23px;
+    padding: 0 7px;
+    border-radius: 5px;
+    border: 1px solid var(--border);
+    font-size: 11px;
+    color: var(--muted-ink);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    transition: background 130ms ease, border-color 130ms ease, color 130ms ease;
+  }
+
+  .status-toggle-chip.checked {
+    background: var(--hover-tint);
+    border-color: var(--border-strong);
+    color: var(--ink);
+    font-weight: 500;
+  }
+
+  .compile-controls-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .compile-stats-pill {
+    font-size: 11.5px;
+    color: var(--muted-ink);
+  }
+
+  .primary-btn {
+    height: 27px;
+    padding: 0 11px;
+    border-radius: 6px;
+    background: var(--accent);
+    color: var(--on-accent);
+    font-size: 11.5px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    transition: filter 130ms ease;
+  }
+  .primary-btn:hover {
+    filter: brightness(1.06);
+  }
+
+  .secondary-btn {
+    height: 27px;
+    padding: 0 10px;
+    border-radius: 6px;
+    background: var(--paper);
+    border: 1px solid var(--border-strong);
+    color: var(--ink);
+    font-size: 11.5px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .secondary-btn:hover {
+    background: var(--code-bg);
+  }
+
+  .compile-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 40px 44px 100px;
+  }
+
+  .compile-book-half-title {
+    max-width: 62ch;
+    margin: 0 auto 48px;
+    padding-bottom: 32px;
+    border-bottom: 1px solid var(--border);
+    text-align: center;
+    font-family: 'Iowan Old Style', 'Palatino Linotype', 'Charter', Georgia, serif;
+  }
+
+  .compile-book-half-title h1 {
+    font-size: 2.1rem;
+    font-weight: 500;
+    letter-spacing: -0.015em;
+    margin: 0 0 8px;
+  }
+
+  .compile-book-half-title p {
+    margin: 0;
+    font-size: 14px;
+    color: var(--muted-ink);
+    font-style: italic;
+  }
+
+  .compile-part-break {
+    max-width: 62ch;
+    margin: 44px auto 24px;
+    text-align: center;
+    font-family: 'Iowan Old Style', 'Palatino Linotype', 'Charter', Georgia, serif;
+  }
+
+  .compile-part-name {
+    font-size: 1.15rem;
+    font-weight: 500;
+    letter-spacing: 0.04em;
+    color: var(--muted-ink);
+  }
+
+  .compile-chapter-block {
+    max-width: 62ch;
+    margin: 0 auto 38px;
+    position: relative;
+  }
+
+  .compile-chapter-block.break-page {
+    padding-top: 34px;
+    border-top: 1px dashed var(--border-strong);
+  }
+
+  .compile-chapter-block.break-ornament::before {
+    content: '✦   ✦   ✦';
+    display: block;
+    text-align: center;
+    font-size: 10px;
+    letter-spacing: 0.4em;
+    color: var(--dimmed-ink);
+    margin: 0 0 28px;
+  }
+
+  .compile-chapter-header-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+
+  .compile-chapter-title {
+    font-family: 'Iowan Old Style', 'Palatino Linotype', 'Charter', Georgia, serif;
+    font-size: 1.55rem;
+    font-weight: 600;
+    margin: 0;
+    color: var(--ink);
+  }
+
+  .compile-chapter-jump {
+    font-size: 11px;
+    color: var(--muted-ink);
+    padding: 2px 7px;
+    border-radius: 5px;
+    opacity: 0;
+    transition: opacity 130ms ease, background 130ms ease, color 130ms ease;
+    white-space: nowrap;
+  }
+
+  .compile-chapter-block:hover .compile-chapter-jump {
+    opacity: 1;
+  }
+
+  .compile-chapter-jump:hover {
+    background: var(--selection);
+    color: var(--accent);
+  }
+
+  .compile-prose {
+    font-family: 'Iowan Old Style', 'Palatino Linotype', 'Charter', Georgia, serif;
+    font-size: 16px;
+    line-height: 1.72;
+    color: var(--ink);
+  }
+
+  .compile-prose p {
+    margin: 0 0 12px;
+  }
+
+  .compile-ellipsis-note {
+    font-family: 'Inter', system-ui, sans-serif;
+    font-size: 11px;
+    color: var(--muted-ink);
+    font-style: italic;
+    margin-top: 8px;
+  }
+
+  /* =========================================================================
+     Floating Popovers (Fixed Position — Escapes Container Overflow!)
+     ========================================================================= */
+  .popover-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 120;
+    display: none;
+  }
+  .popover-backdrop.open {
+    display: block;
+  }
+
+  .popover-card {
+    position: fixed;
+    z-index: 130;
+    background: var(--paper);
+    border: 1px solid var(--border-strong);
+    border-radius: 10px;
+    box-shadow: var(--popover-shadow);
+    padding: 6px;
+    display: none;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 240px;
+    max-width: 310px;
+    animation: popArrive 150ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .popover-card.open {
+    display: flex;
+  }
+
+  @keyframes popArrive {
+    from { opacity: 0; transform: translateY(-4px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  .overflow-search-wrap {
+    padding: 2px 2px 5px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 2px;
+  }
+
+  .overflow-list {
+    max-height: 290px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .overflow-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: background 120ms ease;
+  }
+
+  .overflow-row:hover {
+    background: var(--hover-tint);
+  }
+
+  .overflow-row.active {
+    background: var(--selection);
+  }
+
+  .overflow-row-title {
+    flex: 1;
+    min-width: 0;
+    font-size: 12px;
+    color: var(--ink);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .overflow-row.active .overflow-row-title {
+    color: var(--accent);
+    font-weight: 500;
+  }
+
+  .overflow-row-words {
+    font-size: 10.5px;
+    color: var(--muted-ink);
+  }
+
+  .overflow-footer {
+    border-top: 1px solid var(--border);
+    padding: 6px 6px 2px;
+    margin-top: 2px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--muted-ink);
+  }
+
+  .menu-row {
+    width: 100%;
+    padding: 6px 8px;
+    border-radius: 6px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 12px;
+    color: var(--ink);
+    text-align: left;
+  }
+
+  .menu-row:hover {
+    background: var(--hover-tint);
+  }
+
+  .menu-row-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .menu-shortcut {
+    font-size: 10.5px;
+    color: var(--muted-ink);
+  }
+
+  /* =========================================================================
+     Collapsible Design Rationale Drawer (Right Slide-Over)
+     ========================================================================= */
+  .rationale-drawer {
+    width: 0;
+    flex-shrink: 0;
+    background: var(--paper-recessed);
+    border-left: 0 solid var(--border);
+    overflow: hidden;
+    transition: width 220ms cubic-bezier(0.22, 1, 0.36, 1);
+    display: flex;
+    flex-direction: column;
+    z-index: 15;
+  }
+
+  .rationale-drawer.open {
+    width: 400px;
+    border-left-width: 1px;
+  }
+
+  .rationale-inner {
+    width: 400px;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  .rationale-header {
+    height: 40px;
+    flex-shrink: 0;
+    padding: 0 12px 0 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .rationale-header h2 {
+    margin: 0;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+
+  .rationale-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 14px 16px 28px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  .rationale-section h3 {
+    margin: 0 0 8px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink);
+    letter-spacing: -0.01em;
+  }
+
+  .rationale-section p {
+    margin: 0 0 8px;
+    font-size: 11.8px;
+    line-height: 1.52;
+    color: var(--muted-ink);
+  }
+
+  .tree-inspector-box {
+    background: var(--paper);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 10px 12px;
+  }
+
+  .tree-node-line {
+    font-size: 11px;
+    line-height: 1.6;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--muted-ink);
+    white-space: nowrap;
+  }
+
+  .tree-node-line.focused-leaf {
+    color: var(--ink);
+    font-weight: 600;
+  }
+
+  .tree-pill {
+    font-size: 10px;
+    padding: 0 5px;
+    border-radius: 4px;
+    background: var(--code-bg);
+    color: var(--ink);
+  }
+
+  .tree-pill.accent {
+    background: var(--selection);
+    color: var(--accent);
+  }
+
+  .mapping-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 11.3px;
+  }
+
+  .mapping-table th {
+    text-align: left;
+    font-weight: 600;
+    color: var(--muted-ink);
+    padding: 5px 6px 6px 0;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .mapping-table td {
+    padding: 7px 6px 7px 0;
+    vertical-align: top;
+    border-bottom: 1px solid var(--border);
+    color: var(--muted-ink);
+    line-height: 1.44;
+  }
+
+  .mapping-table td:first-child {
+    color: var(--ink);
+    white-space: nowrap;
+    padding-right: 10px;
+  }
+
+  .mapping-table tr:last-child td {
+    border-bottom: none;
+  }
+
+  .code-inline {
+    font-family: 'iA Writer Mono', 'JetBrains Mono', ui-monospace, monospace;
+    font-size: 10.6px;
+    padding: 1px 4px;
+    border-radius: 4px;
+    background: var(--code-bg);
+    color: var(--ink);
+  }
+
+  /* =========================================================================
+     Bottom Status HUD (Matches titlebar.rs view_status_hud)
+     ========================================================================= */
+  .status-hud {
+    height: 28px;
+    flex-shrink: 0;
+    padding: 0 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 11.2px;
+    color: var(--muted-ink);
+    background: var(--paper-recessed);
+  }
+
+  .status-hud-right {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .status-toast {
+    color: var(--accent);
+    font-weight: 500;
+    transition: opacity 180ms ease;
+  }
+
+  /* Responsive polish for tighter viewports */
+  @media (max-width: 1080px) {
+    .left-drawer { width: 272px; }
+    .drawer-inner { width: 272px; }
+    .doc-scroll { padding: 22px 22px 72px; }
+    .rationale-drawer.open { width: 340px; }
+    .rationale-inner { width: 340px; }
+  }
+</style>
+</head>
+<body>
+<div class="app-viewport">
+  <!-- Exploration Bar: Theme Switcher + Interactive Presets + Design Rationale -->
+  <header class="proto-bar" aria-label="Prototype controls">
+    <div class="proto-group">
+      <span class="proto-brand">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>
+        Folio
+      </span>
+      <span class="proto-sep"></span>
+      <div class="segmented-pill-group" role="radiogroup" aria-label="Paper theme">
+        <button class="seg-btn active" data-theme-set="paper-light" role="radio" aria-checked="true">
+          <span class="theme-swatch" style="background:#fbf9f6"></span>Paper Light
+        </button>
+        <button class="seg-btn" data-theme-set="warm-sepia" role="radio" aria-checked="false">
+          <span class="theme-swatch" style="background:#f6f0e2"></span>Warm Sepia
+        </button>
+        <button class="seg-btn" data-theme-set="dark-ink" role="radio" aria-checked="false">
+          <span class="theme-swatch" style="background:#17181b"></span>Dark Ink
+        </button>
+        <button class="seg-btn" data-theme-set="oled-black" role="radio" aria-checked="false">
+          <span class="theme-swatch" style="background:#000000"></span>OLED Black
+        </button>
+      </div>
+    </div>
+
+    <div class="proto-group">
+      <button class="proto-btn active" id="preset-dual" title="Compare Chapter 4 Draft beside Greenwich Research Notes">Dual Split</button>
+      <button class="proto-btn" id="preset-triple" title="Three-pane workbench: Draft + Research + French Translation">Triple Pane</button>
+      <button class="proto-btn" id="preset-stress" title="Load 11 open tabs in the focused pane to test FittedTabStrip overflow">8+ Tabs Stress</button>
+    </div>
+
+    <div class="proto-group">
+      <button class="proto-btn secondary" id="toggle-rationale-btn" aria-expanded="false">
+        <svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M15 3v18"/></svg>
+        Design Rationale
+      </button>
+    </div>
+  </header>
+
+  <!-- Main Folio Workbench Window -->
+  <div class="folio-shell">
+    <div class="folio-main-row">
+      <!-- Left Workbench Drawer -->
+      <aside class="left-drawer" id="left-drawer" aria-label="Manuscript and document sidebar">
+        <div class="drawer-inner">
+          <div class="drawer-header">
+            <button class="icon-btn active" id="sidebar-collapse-btn" title="Toggle left workbench drawer">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></svg>
+            </button>
+            <span class="drawer-title">Manuscript</span>
+            <button class="icon-btn" id="add-chapter-btn" title="New chapter in active part">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
+            </button>
+          </div>
+
+          <div class="sidebar-tabs-wrap">
+            <div class="sidebar-tabs-row" role="tablist">
+              <button class="sidebar-tab-btn active" data-drawer-tab="binder" role="tab" aria-selected="true">
+                <svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>
+                Binder
+              </button>
+              <button class="sidebar-tab-btn" data-drawer-tab="outline" role="tab" aria-selected="false">
+                <svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+                Outline
+              </button>
+              <button class="sidebar-tab-btn" data-drawer-tab="search" role="tab" aria-selected="false">
+                <svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                Search
+              </button>
+              <button class="sidebar-tab-btn" data-drawer-tab="spelling" role="tab" aria-selected="false">
+                <svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m6 16 6-12 6 12"/><path d="M8 12h8"/><path d="m16 20 2 2 4-4"/></svg>
+                Spell
+                <span class="tab-count-mini spell num" id="spell-badge-count">3</span>
+              </button>
+            </div>
+            <div class="ink-rule-track">
+              <div class="ink-rule-bar" id="left-ink-rule"></div>
+            </div>
+          </div>
+
+          <div class="hairline-h"></div>
+
+          <div class="drawer-body" id="drawer-body"></div>
+        </div>
+      </aside>
+
+      <!-- Center Workspace Column -->
+      <main class="center-col">
+        <div class="folio-titlebar">
+          <button class="icon-btn" id="titlebar-expand-sidebar" style="display:none" title="Show left workbench drawer">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></svg>
+          </button>
+
+          <button class="chrome-btn" id="file-menu-btn" aria-haspopup="true" aria-expanded="false">
+            File
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+
+          <div class="titlebar-spacer"></div>
+
+          <!-- Split Craft Controls -->
+          <div class="workspace-controls-cluster" aria-label="Split pane actions">
+            <button class="chrome-btn muted" id="btn-split-v" title="Split focused pane side by side (Ctrl+\)">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><line x1="12" y1="3" x2="12" y2="21"/></svg>
+              Split Right
+            </button>
+            <button class="chrome-btn muted" id="btn-split-h" title="Split focused pane top and bottom">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><line x1="3" y1="12" x2="21" y2="12"/></svg>
+              Split Down
+            </button>
+            <button class="icon-btn" id="btn-swap-panes" title="Swap split panes">
+              <svg width="14.5" height="14.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="m16 3 4 4-4 4"/><path d="M20 7H4"/><path d="m8 21-4-4 4-4"/><path d="M4 17h16"/></svg>
+            </button>
+            <button class="icon-btn" id="btn-equalize" title="Equalize all split ratios">
+              <svg width="14.5" height="14.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/><line x1="15" y1="3" x2="15" y2="21"/></svg>
+            </button>
+            <button class="chrome-btn muted" id="btn-sync-scroll" title="Toggle synchronized scroll across visible panes">
+              <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+              <span id="sync-btn-label">Sync Scroll</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="workspace-root" id="workspace-root"></div>
+      </main>
+
+      <!-- Collapsible Design Rationale Drawer -->
+      <aside class="rationale-drawer" id="rationale-drawer" aria-label="Design Rationale">
+        <div class="rationale-inner">
+          <div class="rationale-header">
+            <h2>Design Rationale &amp; Tree Map</h2>
+            <button class="icon-btn" id="close-rationale-btn" title="Close Design Rationale">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+            </button>
+          </div>
+          <div class="rationale-scroll">
+            <section class="rationale-section">
+              <h3>Live WorkspaceLayout Tree</h3>
+              <p>Split, drag tabs, swap, or drag gutters to inspect the binary <span class="code-inline">PaneNode</span> tree and recessed <span class="code-inline">PaneEdgeSeams</span> in real time.</p>
+              <div class="tree-inspector-box mono" id="live-tree-inspector"></div>
+            </section>
+
+            <section class="rationale-section">
+              <h3>Folio Architecture Mapping</h3>
+              <table class="mapping-table">
+                <thead>
+                  <tr><th>Rust Symbol</th><th>Design Evolution</th></tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><span class="code-inline">PaneNode::Split</span></td>
+                    <td>Exposes <span class="code-inline">ratio</span> through an 8 px draggable gutter (clamped <span class="code-inline">0.18..0.82</span>, double-click snaps to <span class="code-inline">0.50</span>), plus <span class="code-inline">swap_siblings()</span> and <span class="code-inline">equalize_ratios()</span>.</td>
+                  </tr>
+                  <tr>
+                    <td><span class="code-inline">document_sheet_card_style</span></td>
+                    <td>Active pane lifts to <span class="code-inline">paper</span> with single elevation (shadow on light themes, 1 px hairline on dark/OLED) and a quiet 1.5 px ink underline on its active tab. Inactive panes wash into <span class="code-inline">paper_recessed</span> with <span class="code-inline">leaf_recessed_seams</span>.</td>
+                  </tr>
+                  <tr>
+                    <td><span class="code-inline">DropZone</span></td>
+                    <td>Replaces five rigid overlay boxes with a spatial ghost-sheet preview occupying the exact 50% split half, triggered by dragging tabs or Binder chapters.</td>
+                  </tr>
+                  <tr>
+                    <td><span class="code-inline">FittedTabStrip</span></td>
+                    <td>Fixed 18 px trailing slot swaps dirty dot for close icon with 0 px width shift. Clipped tabs get edge-fade masks and a pinned overflow popover (<span class="code-inline">▾ N</span>) with live filter and bulk close-saved.</td>
+                  </tr>
+                  <tr>
+                    <td><span class="code-inline">SyncScrollGroup</span></td>
+                    <td>Couples visible <span class="code-inline">LiveTabModel.scroll_y</span> proportionally or by heading anchor so authors compare Draft vs. Notes or Original vs. Translation without manual re-alignment.</td>
+                  </tr>
+                  <tr>
+                    <td><span class="code-inline">LeftDrawer::Binder</span></td>
+                    <td>Adds a fourth tab under <span class="code-inline">SlidingInkRule</span>. Uses Folio's embedded utility panel rules (hairlines, zero nested cards), 6.5 px status dots, O(1) word-count rollups from <span class="code-inline">DocumentIndexHub</span>, and live stitched Compile Preview.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </section>
+
+            <section class="rationale-section">
+              <h3>Interaction Craft Details</h3>
+              <p><strong>Alt+Click or quick-split icon</strong> on any Binder chapter splits the focused pane immediately, avoiding a multi-step open-then-drag dance.</p>
+              <p><strong>Research &amp; Notes</strong> sit below a hairline divider and stay excluded from the manuscript progress bar and Compile Preview by default, so reference files never inflate book word counts.</p>
+              <p><strong>Live editing</strong> inside any paragraph updates the shared <span class="code-inline">DocId</span> across split panes, lights up the tab dirty dot, and ticks chapter, part, manuscript, and status-bar counts together.</p>
+            </section>
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <!-- Bottom Status HUD -->
+    <footer class="status-hud" id="status-hud">
+      <div class="num" id="status-metrics">0% · 8,340 words · 9 paragraphs · 34 pages · 37 min read · 142 typed today</div>
+      <div class="status-hud-right">
+        <span class="status-toast" id="status-toast"></span>
+        <span id="status-save-label">Saved</span>
+      </div>
+    </footer>
+  </div>
+</div>
+
+<!-- Floating Fixed-Layer Popovers & Drag Artifacts -->
+<div class="popover-backdrop" id="popover-backdrop"></div>
+<div class="popover-card" id="tab-overflow-popover" role="dialog" aria-label="Open tabs in pane"></div>
+<div class="popover-card" id="file-menu-popover" role="menu" aria-label="File menu"></div>
+<div class="popover-card" id="export-menu-popover" role="menu" aria-label="Export compiled manuscript"></div>
+<div class="drag-ghost-pill" id="drag-ghost"></div>
+<div class="tab-slot-caret" id="tab-slot-caret"></div>
+<div class="binder-drop-line" id="binder-drop-line"></div>
+<div class="gutter-ratio-badge num" id="gutter-ratio-badge"></div>
+
+<script>
+(() => {
+  'use strict';
+
+  /* =========================================================================
+     SVG Icon Library (Consistent 1.6-1.8px stroke, zero Unicode/emoji icons)
+     ========================================================================= */
+  const ICONS = {
+    close: `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>`,
+    plus: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>`,
+    chevronDown: `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>`,
+    splitV: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><line x1="12" y1="3" x2="12" y2="21"/></svg>`,
+    grip: `<svg width="10" height="12" viewBox="0 0 12 16" fill="currentColor"><circle cx="3.5" cy="3.5" r="1.15"/><circle cx="8.5" cy="3.5" r="1.15"/><circle cx="3.5" cy="8" r="1.15"/><circle cx="8.5" cy="8" r="1.15"/><circle cx="3.5" cy="12.5" r="1.15"/><circle cx="8.5" cy="12.5" r="1.15"/></svg>`,
+    note: `<svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>`,
+    link: `<svg width="11.5" height="11.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`,
+    compile: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/></svg>`,
+    search: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>`,
+    save: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7"/><path d="M7 3v4a1 1 0 0 0 1 1h7"/></svg>`,
+    export: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`,
+    check: `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`,
+  };
+
+  /* =========================================================================
+     Manuscript Data: "The Glass Meridian" (100,000-word literary novel)
+     ========================================================================= */
+  const STATUS_CYCLE = ['outline', 'draft', 'revised', 'final'];
+  const STATUS_LABEL = {
+    outline: 'Outline',
+    draft: 'Draft',
+    revised: 'Revised',
+    final: 'Final',
+  };
+
+  function countWordsInBlocks(blocks) {
+    let total = 0;
+    for (const b of blocks) {
+      const m = b.text.trim().match(/\S+/g);
+      if (m) total += m.length;
+    }
+    return total;
+  }
+
+  function makeDoc(id, title, kind, status, targetWords, blocks, dirty = false) {
+    const live = countWordsInBlocks(blocks);
+    return {
+      id,
+      title,
+      kind, // 'chapter' | 'note'
+      status, // 'outline' | 'draft' | 'revised' | 'final' | null
+      baseOffset: Math.max(0, targetWords - live),
+      dirty,
+      blocks,
+    };
+  }
+
+  const DOCUMENTS = {
+    'ch-01': makeDoc('ch-01', 'Brass and Fog', 'chapter', 'final', 7420, [
+      { type: 'h1', text: 'Brass and Fog' },
+      { type: 'p', text: 'Every morning at half past seven, before the coal barges reached Deptford Creek, Clara Halstead checked the mercury column inside the south transit room. The glass stood cool against her knuckles, holding a thin ribbon of winter air that smelled of river silt and lamp oil.' },
+      { type: 'p', text: 'Her uncle had taught her to read an instrument before trusting a witness. A man could misremember a bell or flatter a patron, he liked to say, whereas an escapement wheel kept its grievances strictly to the second.' },
+      { type: 'h2', text: 'The River Gauge' },
+      { type: 'p', text: 'Down at the wharf, the tide clerk chalked forty-one inches below the coping stone and tapped his pipe against the iron bollard. Three cutters lay tilted on the shingle, waiting for noon water and the telegraph signal from Flamsteed House.' },
+      { type: 'p', text: 'She folded the observation slip into her coat pocket and walked uphill through the wet chestnuts, counting the paces between the park wall and the shuttered meridian slit. In six days the delegation from Paris would arrive with their sealed box and their polite skepticism.' },
+      { type: 'p', text: 'By the time the dome shutters groaned open, pale yellow light spilled across the limestone piers. Dust floated like brass filings in the beam, turning the old transit telescope into something half machine and half reliquary.' },
+    ]),
+    'ch-02': makeDoc('ch-02', 'The Transit Circle', 'chapter', 'final', 8180, [
+      { type: 'h1', text: 'The Transit Circle' },
+      { type: 'p', text: 'Airy’s iron wheel did not forgive haste. Even the junior computers walked softly past the stone piers, keeping their cuffs buttoned so no stray thread could brush the spider-line micrometer.' },
+      { type: 'p', text: 'Clara leaned toward the eyepiece and waited for Procyon to cross the fifth vertical wire. One heartbeat, then two; her forefinger pressed the ivory chronograph key with a dry click that echoed softly down the corridor.' },
+      { type: 'h2', text: 'Error of Personal Equation' },
+      { type: 'p', text: 'Every observer lived a fraction of a second behind the sky. Some anticipated the star and pressed early; others hesitated until the bright point had already cleared the filament. The Observatory kept an entire ledger just to measure how differently human nerves met the truth.' },
+      { type: 'p', text: 'Between Clara and the chief assistant lay twelve hundredths of a second—an interval too small for conversation, yet wide enough to put a steamship onto the Goodwin Sands if left uncorrected.' },
+    ]),
+    'ch-03': makeDoc('ch-03', 'Letters from Montsouris', 'chapter', 'revised', 7650, [
+      { type: 'h1', text: 'Letters from Montsouris' },
+      { type: 'p', text: 'The envelope from Paris arrived wrapped in blue linen thread, its wax seal cracked clean across the compass rose. Inside lay three closely ruled sheets in Henri Delambre’s slanted copperplate, smelling faintly of bitter almond glue.' },
+      { type: 'quote', text: '“You will tell your Astronomer Royal that we do not quarrel with Greenwich’s stars. We quarrel only with the vanity of drawing zero through a single garden wall.”' },
+      { type: 'h2', text: 'Two Clocks, One Channel' },
+      { type: 'p', text: 'Delambre proposed a simultaneous telegraphic exchange across the submarine cable at Dover: forty taps from Greenwich answered by forty taps from Parc Montsouris, repeated on three cloudless nights until the wire delay cancelled itself out.' },
+      { type: 'p', text: 'Clara spread the Admiralty channel chart across the oak table and weighted the corners with brass plumb bobs. Somewhere beneath sixty fathoms of chalk and current lay the gutta-percha line carrying two nations’ pride in pulses of copper.' },
+    ], true),
+    'ch-04': makeDoc('ch-04', 'Chronometer No. 17', 'chapter', 'draft', 8340, [
+      { type: 'h1', text: 'Chronometer No. 17' },
+      { type: 'p', text: 'On the seventeenth of November, the Admiralty’s wooden crate reached the chronometer oven three hours behind the packet boat. When Clara lifted the baize cover, Chronometer No. 17 lay bedded in horsehair like a sleeping bird, its gimbal ring locked tight with twin brass screws.' },
+      { type: 'p', text: 'The dial bore a hairline fracture running from the Roman ten toward the power-reserve sector—evidence of a rough crossing off Calais rather than neglect at the bench. Beside the winding square, someone in Cherbourg had scratched two tiny hash marks in pencil.' },
+      { type: 'h2', text: 'The Thermal Trial' },
+      { type: 'p', text: 'Inside the heated chamber, gas jets hissed low beneath trays of damp sand to mimic a Red Sea passage. Forty-two marine timekeepers ticked in uneasy chorus along the slatted cedar shelves, each one racing or dragging by fractions of a second as the brass balance wheels expanded [@vance1894].' },
+      { type: 'p', text: 'Clara wound No. 17 five half-turns until the fusee chain seated softly against the stop-work. She held the mahogany box close to her ear. Beneath the crisp five-beat escapement sat a faint metallic sigh—the unmistakable voice of a hairspring grazing its curb pin.' },
+      { type: 'p', text: '“It lost four seconds between Havre and Dover,” said Thomas Bell from the doorway, wiping chalk dust off his spectacles. “The board will condemn it before noon if you put that figure in the fair ledger.”' },
+      { type: 'h2', text: 'Notes Against the Margin' },
+      { type: 'p', text: 'She did not answer at once. In the margin of the trial sheet she drew a neat bracket around the morning rate and wrote the room temperature in ink: eighty-seven degrees Fahrenheit, barometer falling fast.' },
+      { type: 'p', text: 'If the fault lived in the compensation weights, the piece belonged back at Clerkenwell for a month of filing. If it came only from a jarred stud during the storm off Cape Gris-Nez, a single quarter-turn of the jeweler’s screwdriver would restore the cleanest marine clock in the fleet.' },
+      { type: 'h2', text: 'Before the Noon Drop' },
+      { type: 'p', text: 'At five minutes to twelve, the crimson time-ball rose halfway up the mast above the Octagon Room. Down on the Thames, mates lifted brass spyglasses from the bridge rails of colliers and mail steamers, waiting for the sudden drop that would set their voyages to Greenwich mean time.' },
+      { type: 'p', text: 'Clara set Chronometer No. 17 beside the master regulator and watched the blued-steel seconds hand sweep past fifty-five. Outside, river mist closed over the Isle of Dogs, leaving only the high masts visible like needles pinned into gray wool.' },
+      { type: 'p', text: 'When the ball fell cleanly on the stroke of noon, No. 17 lagged by three-tenths of a beat—steady, rhythmic, and entirely curable. She closed the mahogany lid, latched the brass hook, and underlined its serial number twice in the register.' },
+    ], true),
+    'ch-05': makeDoc('ch-05', 'Salt on the Ledger', 'chapter', 'revised', 7890, [
+      { type: 'h1', text: 'Salt on the Ledger' },
+      { type: 'p', text: 'Captain Maddox arrived at the observatory gate smelling of wet wool and coal smoke, carrying the ship’s log wrapped in oilskin. Three pages near the spine had stiffened with brine from the Biscay gale.' },
+      { type: 'h2', text: 'The Dead Reckoning Gap' },
+      { type: 'p', text: 'For four overcast days his navigator had worked purely by patent log and compass bearing, trusting a chronometer rate copied in Lisbon two winters earlier. By the time the clouds broke near Ushant, the ship stood eleven miles east of her penciled track.' },
+      { type: 'p', text: '“Eleven miles is nothing in mid-Atlantic,” Maddox said, laying his thumb over the jagged soundings on the chart. “Eleven miles in the Channel is a churchyard.”' },
+    ]),
+    'ch-06': makeDoc('ch-06', 'The Subterranean Vault', 'chapter', 'draft', 8610, [
+      { type: 'h1', text: 'The Subterranean Vault' },
+      { type: 'p', text: 'Beneath the courtyard, twenty steps down through arched brickwork, the magnetic cellar kept a constant fifty-four degrees regardless of frost or August heat. No iron nail was permitted anywhere in the framing; even the door hinges had been cast in dull copper.' },
+      { type: 'p', text: 'Clara lowered her brass lantern until the mirrored needle caught the flame and threw a narrow hair of light onto the photographic drum. All night long, earth currents from the new electric tramway at Woolwich had been scribbling restless spikes across the silver-bromide paper.' },
+    ]),
+    'ch-07': makeDoc('ch-07', 'A Measured Silence', 'chapter', 'outline', 2420, [
+      { type: 'h1', text: 'A Measured Silence' },
+      { type: 'p', text: '[Scene Beat] Clara meets Delambre in the quiet reading room at Trinity House after the committee hearing adjourns without consensus.' },
+      { type: 'p', text: '[Scene Beat] Compare the Paris meridian sheets against the Greenwich cable timings; reveal the discrepancy hidden in the Dover repeater relay.' },
+    ]),
+    'ch-08': makeDoc('ch-08', 'Crossing at Dieppe', 'chapter', 'draft', 7940, [
+      { type: 'h1', text: 'Crossing at Dieppe' },
+      { type: 'p', text: 'The night steamer rolled out of Newhaven under a low ceiling of sleet, her deck lamps throwing pale rings over the dark swell. Clara kept the leather chronometer sling across her lap inside the second-class saloon, feeling every piston stroke tremble through the floorboards.' },
+      { type: 'p', text: 'Across the aisle, two customs clerks played piquet by flickering candle-glass, oblivious to the small brass engine keeping London time three feet from their elbows.' },
+    ]),
+    'ch-09': makeDoc('ch-09', 'The Zero Hour', 'chapter', 'outline', 4820, [
+      { type: 'h1', text: 'The Zero Hour' },
+      { type: 'p', text: '[Outline] Night of the joint telegraph test. Clear winter skies over both Dover and Calais. Clara operates the Greenwich tapper while Delambre logs arrivals in Montsouris.' },
+      { type: 'p', text: '[Outline] The cable signal drifts by 0.08s; Clara realizes the repeater coil is heating unevenly and recalculates on the fly.' },
+    ]),
+    'ch-10': makeDoc('ch-10', 'Epilogue: Noon Gun', 'chapter', 'outline', 2180, [
+      { type: 'h1', text: 'Epilogue: Noon Gun' },
+      { type: 'p', text: '[Outline] Spring 1895. The revised longitude tables go to press. Clara returns Chronometer No. 17 to the Admiralty dispatch bench and climbs the hill in quiet sunlight.' },
+    ]),
+    'note-01': makeDoc('note-01', 'Greenwich Field Notes', 'note', null, 1840, [
+      { type: 'h1', text: 'Field Notes · Greenwich 1894' },
+      { type: 'p', text: 'Archival notes gathered from the Royal Observatory annual reports (1892–1895) and Admiralty Hydrographic Office ledgers for grounding Chapter 4 and Chapter 6.' },
+      { type: 'h2', text: 'The Chronometer Oven' },
+      { type: 'p', text: 'In the 1890s, marine chronometers submitted for Admiralty purchase endured a 29-week competitive trial: rooms cooled to winter ambient (~40°F) alternating with gas-heated ovens held near 85–90°F to test bi-metallic balance compensation.' },
+      { type: 'p', text: 'Boxes were mahogany with brass gimbals and locking stays. Before shipping by rail or channel packet, technicians always engaged the gimbal lock so sudden jolts would not chip the jewel bearings or bend the balance staff.' },
+      { type: 'h2', text: 'Daily Rate & Curb Pins' },
+      { type: 'p', text: 'A marine chronometer’s accuracy is judged not by zero error, but by consistency of daily rate. A steady gain of +0.8s per day is safe for navigation; an erratic swing of ±2.0s renders the instrument dangerous.' },
+      { type: 'p', text: 'Check spelling of chronometer terminology: fusee chain, detent escapement, helical hairspring, personal equation, meridian slit. Keep jargon light and tactile—let Clara hear the defect before naming it.' },
+      { type: 'h2', text: 'The Time-Ball Routine' },
+      { type: 'p', text: 'At 12:55 PM the red wooden-and-leather ball was hoisted halfway up the mast atop Flamsteed House; at 12:58 PM it rose to the top; at 1:00 PM sharp (note: verify noon vs 1 PM drop for 1894!) an electric release dropped it down the rod.' },
+      { type: 'p', text: 'TODO for Chapter 4 revision: Confirm whether Clara observes the 1:00 PM Greenwich ball drop or the noon Deal relay signal—historical Greenwich drop was 1:00 PM so harbor masters had time after noon sights.' },
+      { type: 'p', text: 'Visual reference: River mist sitting low over the Isle of Dogs while the tall spar-masts of Thames colliers cut through the fog band. Pair with the clean mechanical click of the master regulator inside the room.' },
+    ]),
+    'note-02': makeDoc('note-02', 'Lettre de Delambre (FR)', 'note', null, 1260, [
+      { type: 'h1', text: 'Lettre de Delambre (Original FR)' },
+      { type: 'p', text: 'Observatoire de Montsouris, le 11 novembre 1894. Mademoiselle, je vous prie d’excuser la hâte de cette dépêche, confiée au courrier du soir avant la fermeture du bureau maritime.' },
+      { type: 'h2', text: 'Sur la question du méridien' },
+      { type: 'p', text: 'Vous direz à votre Astronome Royal que nous ne contestons nullement les étoiles de Greenwich. Nous contestons seulement la vanité de tracer le zéro du monde à travers un seul mur de jardin.' },
+      { type: 'p', text: 'La mer n’appartient pas davantage à la Tamise qu’à la Seine. Si nos horloges doivent s’accorder, qu’elles s’accordent par la preuve du fil télégraphique et non par décret diplomatique.' },
+      { type: 'h2', text: 'Protocole du câble de Douvres' },
+      { type: 'p', text: 'Je propose quarante impulsions franches transmises depuis Greenwich à minuit précis, suivies sans délai de quarante réponses de notre poste de Montsouris. Trois nuits claires suffiront à dissoudre le retard propre du conducteur sous-marin.' },
+      { type: 'p', text: 'Veuillez agréer, Mademoiselle, l’expression de mon estime la plus sincère — et mes vœux de bonne garde pour votre chronomètre récalcitrant.' },
+    ]),
+    'note-03': makeDoc('note-03', 'Character Dossier · E. Vance', 'note', null, 920, [
+      { type: 'h1', text: 'Character Dossier · Clara Halstead & H. Delambre' },
+      { type: 'p', text: 'Clara Halstead (29): Trained by her watchmaker uncle in Clerkenwell before joining the Greenwich computing room as a temporary chronometer assistant. Calm hands, impatient with bureaucratic vanity.' },
+      { type: 'p', text: 'Henri Delambre (41): French geodesist stationed at Parc Montsouris. Dry humor, meticulous correspondent, secretly sympathetic to Clara’s empirical rigor.' },
+    ]),
+    'note-04': makeDoc('note-04', 'Tide Tables & Chronology', 'note', null, 680, [
+      { type: 'h1', text: 'Tide Tables & Chronology (Nov 1894)' },
+      { type: 'p', text: 'Nov 11 — Delambre writes from Montsouris. High tide at London Bridge 11:42 AM.' },
+      { type: 'p', text: 'Nov 17 — Chronometer No. 17 arrives late from Calais; thermal oven trial begins.' },
+      { type: 'p', text: 'Nov 24 — Joint Dover–Calais submarine cable longitude test.' },
+    ]),
+  };
+
+  /* =========================================================================
+     Binder Hierarchy (Parts + Chapters + Research Notes)
+     ========================================================================= */
+  const BINDER = {
+    bookTitle: 'The Glass Meridian',
+    author: 'Eleanor Vance',
+    goalWords: 100000,
+    parts: [
+      { id: 'part-1', title: 'Part I · The Prime Line', collapsed: false, chapters: ['ch-01', 'ch-02', 'ch-03'] },
+      { id: 'part-2', title: 'Part II · The Tidal Archive', collapsed: false, chapters: ['ch-04', 'ch-05', 'ch-06', 'ch-07'] },
+      { id: 'part-3', title: 'Part III · Meridian Return', collapsed: false, chapters: ['ch-08', 'ch-09', 'ch-10'] },
+    ],
+    notesCollapsed: false,
+    notes: ['note-01', 'note-02', 'note-03', 'note-04'],
+  };
+
+  /* =========================================================================
+     App State (Mirrors Folio's WorkspaceLayout + UI State)
+     ========================================================================= */
+  let nextPaneId = 1;
+  let nextTabId = 1;
+  let nextSplitId = 1;
+  let nextNewDocNum = 11;
+
+  function allocPaneId() { return nextPaneId++; }
+  function allocTabId() { return nextTabId++; }
+  function allocSplitId() { return nextSplitId++; }
+
+  const state = {
+    theme: 'paper-light',
+    sidebarOpen: true,
+    leftDrawerTab: 'binder', // 'binder' | 'outline' | 'search' | 'spelling'
+    binderFilter: 'all', // 'all' | 'outline' | 'draft' | 'revised' | 'final'
+    rationaleOpen: false,
+    compileOpen: false,
+    compileStatuses: { final: true, revised: true, draft: true, outline: false },
+    compileBreakStyle: 'ornament', // 'page' | 'ornament' | 'continuous'
+    syncScroll: { enabled: false, mode: 'proportional' }, // 'proportional' | 'section'
+    searchQuery: 'chronometer',
+    searchScope: 'manuscript', // 'active' | 'manuscript'
+    spellingIssues: [
+      { id: 'sp-1', docId: 'ch-04', word: 'Flamsteed', suggestion: 'Flamsteed', note: 'Proper noun — add to manuscript glossary?' },
+      { id: 'sp-2', docId: 'ch-04', word: 'barometer', suggestion: 'barometric', note: 'Repeated twice within 14 lines' },
+      { id: 'sp-3', docId: 'note-01', word: 'escapement', suggestion: 'escapement', note: 'Confirm technical spelling across Parts I–III' },
+    ],
+    wordsTypedToday: 142,
+    toastTimer: null,
+    activePreset: 'dual',
+    workspace: {
+      root: null,
+      focusedPane: 1,
+    },
+    tabScroll: {}, // tabId -> scrollTop
+    openOverflowPaneId: null,
+    overflowFilter: '',
+  };
+
+  /* =========================================================================
+     WorkspaceLayout Binary Tree Operations (Exact mirror of workspace.rs)
+     ========================================================================= */
+  function makeLeaf(docIds, activeTab = 0) {
+    const paneId = allocPaneId();
+    return {
+      type: 'leaf',
+      paneId,
+      tabs: docIds.map(docId => ({ tabId: allocTabId(), docId })),
+      activeTab: Math.min(activeTab, Math.max(0, docIds.length - 1)),
+    };
+  }
+
+  function makeSplit(axis, ratio, first, second) {
+    return {
+      type: 'split',
+      splitId: allocSplitId(),
+      axis, // 'vertical' | 'horizontal'
+      ratio,
+      first,
+      second,
+    };
+  }
+
+  function loadDualPreset() {
+    nextPaneId = 1; nextTabId = 1; nextSplitId = 1;
+    const left = makeLeaf(['ch-04', 'ch-05', 'ch-03'], 0);
+    const right = makeLeaf(['note-01', 'note-02'], 0);
+    state.workspace.root = makeSplit('vertical', 0.56, left, right);
+    state.workspace.focusedPane = left.paneId;
+    state.activePreset = 'dual';
+    state.compileOpen = false;
+  }
+
+  function loadTriplePreset() {
+    nextPaneId = 1; nextTabId = 1; nextSplitId = 1;
+    const left = makeLeaf(['ch-04', 'ch-03'], 0);
+    const topRight = makeLeaf(['note-01'], 0);
+    const bottomRight = makeLeaf(['note-02'], 0);
+    const rightSplit = makeSplit('horizontal', 0.52, topRight, bottomRight);
+    state.workspace.root = makeSplit('vertical', 0.54, left, rightSplit);
+    state.workspace.focusedPane = left.paneId;
+    state.activePreset = 'triple';
+    state.compileOpen = false;
+  }
+
+  function loadStressTabsPreset() {
+    nextPaneId = 1; nextTabId = 1; nextSplitId = 1;
+    const manyDocs = [
+      'ch-01', 'ch-02', 'ch-03', 'ch-04', 'ch-05', 'ch-06',
+      'ch-07', 'ch-08', 'ch-09', 'note-01', 'note-02'
+    ];
+    const left = makeLeaf(manyDocs, 3);
+    const right = makeLeaf(['note-01', 'note-03', 'note-04'], 0);
+    state.workspace.root = makeSplit('vertical', 0.58, left, right);
+    state.workspace.focusedPane = left.paneId;
+    state.activePreset = 'stress';
+    state.compileOpen = false;
+  }
+
+  function findLeaf(node, paneId) {
+    if (!node) return null;
+    if (node.type === 'leaf') return node.paneId === paneId ? node : null;
+    return findLeaf(node.first, paneId) || findLeaf(node.second, paneId);
+  }
+
+  function findSplitById(node, splitId) {
+    if (!node || node.type === 'leaf') return null;
+    if (node.splitId === splitId) return node;
+    return findSplitById(node.first, splitId) || findSplitById(node.second, splitId);
+  }
+
+  function containsPane(node, paneId) {
+    return !!findLeaf(node, paneId);
+  }
+
+  function collectLeaves(node, out = []) {
+    if (!node) return out;
+    if (node.type === 'leaf') {
+      out.push(node);
+    } else {
+      collectLeaves(node.first, out);
+      collectLeaves(node.second, out);
+    }
+    return out;
+  }
+
+  function paneCount() {
+    return collectLeaves(state.workspace.root).length;
+  }
+
+  function focusedLeaf() {
+    return findLeaf(state.workspace.root, state.workspace.focusedPane) || collectLeaves(state.workspace.root)[0];
+  }
+
+  function activeDocOfPane(pane) {
+    if (!pane || !pane.tabs.length) return null;
+    const entry = pane.tabs[Math.min(pane.activeTab, pane.tabs.length - 1)];
+    return entry ? DOCUMENTS[entry.docId] : null;
+  }
+
+  function splitLeafInTree(node, targetPaneId, axis, placeNewFirst, newLeaf) {
+    if (node.type === 'leaf') {
+      if (node.paneId !== targetPaneId) return node;
+      return placeNewFirst
+        ? makeSplit(axis, 0.5, newLeaf, node)
+        : makeSplit(axis, 0.5, node, newLeaf);
+    }
+    if (containsPane(node.first, targetPaneId)) {
+      node.first = splitLeafInTree(node.first, targetPaneId, axis, placeNewFirst, newLeaf);
+    } else {
+      node.second = splitLeafInTree(node.second, targetPaneId, axis, placeNewFirst, newLeaf);
+    }
+    return node;
+  }
+
+  function removePaneFromTree(node, targetPaneId) {
+    if (node.type === 'leaf') return node;
+    if (node.first.type === 'leaf' && node.first.paneId === targetPaneId) return node.second;
+    if (node.second.type === 'leaf' && node.second.paneId === targetPaneId) return node.first;
+    node.first = removePaneFromTree(node.first, targetPaneId);
+    node.second = removePaneFromTree(node.second, targetPaneId);
+    return node;
+  }
+
+  function splitFocusedPane(axis, docIdOverride = null) {
+    const leaf = focusedLeaf();
+    if (!leaf) return;
+    let docId = docIdOverride;
+    if (!docId) {
+      const cur = leaf.tabs[leaf.activeTab]?.docId;
+      docId = cur === 'ch-04' ? 'note-01' : (cur === 'note-01' ? 'note-02' : (cur || 'ch-04'));
+    }
+    const newLeaf = makeLeaf([docId], 0);
+    state.workspace.root = splitLeafInTree(state.workspace.root, leaf.paneId, axis, false, newLeaf);
+    state.workspace.focusedPane = newLeaf.paneId;
+    state.compileOpen = false;
+    showToast(`Split ${axis === 'vertical' ? 'side by side' : 'top and bottom'} · ${DOCUMENTS[docId].title}`);
+    renderAll();
+  }
+
+  function closePane(paneId) {
+    if (paneCount() <= 1) return;
+    state.workspace.root = removePaneFromTree(state.workspace.root, paneId);
+    const leaves = collectLeaves(state.workspace.root);
+    if (!leaves.some(l => l.paneId === state.workspace.focusedPane)) {
+      state.workspace.focusedPane = leaves[0].paneId;
+    }
+    if (paneCount() < 2) state.syncScroll.enabled = false;
+    showToast('Pane closed');
+    renderAll();
+  }
+
+  function closeTab(paneId, tabIdx) {
+    const leaf = findLeaf(state.workspace.root, paneId);
+    if (!leaf) return;
+    if (paneCount() === 1 && leaf.tabs.length <= 1) {
+      showToast('Workspace keeps at least one open sheet');
+      return;
+    }
+    const [removed] = leaf.tabs.splice(tabIdx, 1);
+    if (leaf.tabs.length === 0) {
+      closePane(paneId);
+      return;
+    }
+    leaf.activeTab = Math.min(leaf.activeTab, leaf.tabs.length - 1);
+    showToast(`Closed ${DOCUMENTS[removed.docId]?.title || 'tab'}`);
+    renderAll();
+  }
+
+  function openDocInPane(paneId, docId) {
+    const leaf = findLeaf(state.workspace.root, paneId) || focusedLeaf();
+    if (!leaf) return;
+    const existing = leaf.tabs.findIndex(t => t.docId === docId);
+    if (existing >= 0) {
+      leaf.activeTab = existing;
+    } else {
+      leaf.tabs.push({ tabId: allocTabId(), docId });
+      leaf.activeTab = leaf.tabs.length - 1;
+    }
+    state.workspace.focusedPane = leaf.paneId;
+    state.compileOpen = false;
+    renderAll();
+    scrollActiveTabIntoView(leaf.paneId);
+  }
+
+  function dropTab(fromPaneId, fromTabIdx, toPaneId, zone, slotIdx = null) {
+    const fromLeaf = findLeaf(state.workspace.root, fromPaneId);
+    const toLeaf = findLeaf(state.workspace.root, toPaneId);
+    if (!fromLeaf || !toLeaf || fromTabIdx >= fromLeaf.tabs.length) return false;
+
+    if (fromPaneId === toPaneId) {
+      if (zone === 'center') return false;
+      if (zone === 'slot') {
+        const [item] = fromLeaf.tabs.splice(fromTabIdx, 1);
+        const insertAt = slotIdx > fromTabIdx
+          ? Math.min(slotIdx - 1, fromLeaf.tabs.length)
+          : Math.min(slotIdx, fromLeaf.tabs.length);
+        fromLeaf.tabs.splice(insertAt, 0, item);
+        fromLeaf.activeTab = insertAt;
+        state.workspace.focusedPane = fromPaneId;
+        return true;
+      }
+      if (fromLeaf.tabs.length <= 1) return false;
+    }
+
+    const [dragged] = fromLeaf.tabs.splice(fromTabIdx, 1);
+    if (fromLeaf.tabs.length > 0) {
+      fromLeaf.activeTab = Math.min(fromLeaf.activeTab, fromLeaf.tabs.length - 1);
+    }
+
+    let nextFocus = toPaneId;
+    if (zone === 'center') {
+      toLeaf.tabs.push(dragged);
+      toLeaf.activeTab = toLeaf.tabs.length - 1;
+    } else if (zone === 'slot') {
+      const idx = Math.min(slotIdx ?? toLeaf.tabs.length, toLeaf.tabs.length);
+      toLeaf.tabs.splice(idx, 0, dragged);
+      toLeaf.activeTab = idx;
+    } else {
+      const axis = (zone === 'left' || zone === 'right') ? 'vertical' : 'horizontal';
+      const placeFirst = (zone === 'left' || zone === 'top');
+      const newLeaf = { type: 'leaf', paneId: allocPaneId(), tabs: [dragged], activeTab: 0 };
+      state.workspace.root = splitLeafInTree(state.workspace.root, toPaneId, axis, placeFirst, newLeaf);
+      nextFocus = newLeaf.paneId;
+    }
+
+    if (fromPaneId !== nextFocus && fromLeaf.tabs.length === 0) {
+      state.workspace.root = removePaneFromTree(state.workspace.root, fromPaneId);
+    }
+    state.workspace.focusedPane = nextFocus;
+    return true;
+  }
+
+  function dropDocFromBinder(docId, toPaneId, zone, slotIdx = null) {
+    const toLeaf = findLeaf(state.workspace.root, toPaneId);
+    if (!toLeaf) return;
+    if (zone === 'center') {
+      openDocInPane(toPaneId, docId);
+      showToast(`Opened ${DOCUMENTS[docId].title}`);
+      return;
+    }
+    if (zone === 'slot') {
+      const tab = { tabId: allocTabId(), docId };
+      const idx = Math.min(slotIdx ?? toLeaf.tabs.length, toLeaf.tabs.length);
+      toLeaf.tabs.splice(idx, 0, tab);
+      toLeaf.activeTab = idx;
+      state.workspace.focusedPane = toPaneId;
+      state.compileOpen = false;
+      showToast(`Opened ${DOCUMENTS[docId].title} in tab slot`);
+      renderAll();
+      return;
+    }
+    const axis = (zone === 'left' || zone === 'right') ? 'vertical' : 'horizontal';
+    const placeFirst = (zone === 'left' || zone === 'top');
+    const newLeaf = makeLeaf([docId], 0);
+    state.workspace.root = splitLeafInTree(state.workspace.root, toPaneId, axis, placeFirst, newLeaf);
+    state.workspace.focusedPane = newLeaf.paneId;
+    state.compileOpen = false;
+    showToast(`Split ${zone} · ${DOCUMENTS[docId].title}`);
+    renderAll();
+  }
+
+  function swapFocusedParentSplit() {
+    if (state.workspace.root.type !== 'split') {
+      showToast('Open two or more panes to swap');
+      return;
+    }
+    function findParent(node, targetId) {
+      if (node.type === 'leaf') return null;
+      if ((node.first.type === 'leaf' && node.first.paneId === targetId) ||
+          (node.second.type === 'leaf' && node.second.paneId === targetId)) {
+        return node;
+      }
+      return findParent(node.first, targetId) || findParent(node.second, targetId);
+    }
+    const targetSplit = findParent(state.workspace.root, state.workspace.focusedPane) || state.workspace.root;
+    const tmp = targetSplit.first;
+    targetSplit.first = targetSplit.second;
+    targetSplit.second = tmp;
+    targetSplit.ratio = Number((1 - targetSplit.ratio).toFixed(2));
+    showToast('Swapped split panes');
+    renderAll();
+  }
+
+  function equalizeAllSplits() {
+    if (state.workspace.root.type !== 'split') return;
+    function weight(node, axis) {
+      if (node.type === 'leaf') return 1;
+      return node.axis === axis ? weight(node.first, axis) + weight(node.second, axis) : 1;
+    }
+    function walk(node) {
+      if (node.type === 'leaf') return;
+      const w1 = weight(node.first, node.axis);
+      const w2 = weight(node.second, node.axis);
+      node.ratio = Number((w1 / (w1 + w2)).toFixed(3));
+      walk(node.first);
+      walk(node.second);
+    }
+    walk(state.workspace.root);
+    showToast('Equalized pane proportions');
+    renderAll();
+  }
+
+  /* Mirrors WorkspaceLayout::leaf_recessed_seams exactly */
+  function computeRecessedSeams(root, focusedPaneId, leftOpen) {
+    const out = {};
+    function walk(node, neighbors) {
+      if (node.type === 'leaf') {
+        out[node.paneId] = node.paneId === focusedPaneId
+          ? { left: false, right: false, top: false, bottom: false }
+          : { ...neighbors };
+        return;
+      }
+      const firstHasFocused = containsPane(node.first, focusedPaneId);
+      let a = { ...neighbors };
+      let b = { ...neighbors };
+      if (node.axis === 'vertical') {
+        a.right = false;
+        b.left = false;
+        if (firstHasFocused) a.right = true; else b.left = true;
+      } else {
+        a.bottom = false;
+        b.top = false;
+        if (firstHasFocused) a.bottom = true; else b.top = true;
+      }
+      walk(node.first, a);
+      walk(node.second, b);
+    }
+    walk(root, { left: leftOpen, right: false, top: false, bottom: false });
+    return out;
+  }
+
+  /* =========================================================================
+     Word Count Rollups & Helpers
+     ========================================================================= */
+  function docWordCount(docId) {
+    const d = DOCUMENTS[docId];
+    if (!d) return 0;
+    return d.baseOffset + countWordsInBlocks(d.blocks);
+  }
+
+  function partWordCount(part) {
+    return part.chapters.reduce((sum, id) => sum + docWordCount(id), 0);
+  }
+
+  function manuscriptStats() {
+    const byStatus = { final: 0, revised: 0, draft: 0, outline: 0 };
+    let total = 0;
+    let chapterCount = 0;
+    for (const part of BINDER.parts) {
+      for (const id of part.chapters) {
+        const d = DOCUMENTS[id];
+        const w = docWordCount(id);
+        total += w;
+        chapterCount += 1;
+        if (d.status && byStatus[d.status] !== undefined) byStatus[d.status] += w;
+      }
+    }
+    return { total, chapterCount, byStatus };
+  }
+
+  function formatNum(n) {
+    return n.toLocaleString('en-US');
+  }
+
+  function escapeHtml(str) {
+    return str
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function formatInlineProse(raw) {
+    let html = escapeHtml(raw);
+    html = html.replace(/\[@([a-zA-Z0-9_-]+)\]/g, '<span class="doc-cite-token" contenteditable="false">@$1</span>');
+    return html;
+  }
+
+  function showToast(msg) {
+    const el = document.getElementById('status-toast');
+    el.textContent = msg;
+    el.style.opacity = '1';
+    clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(() => {
+      el.style.opacity = '0';
+    }, 2800);
+  }
+
+  /* =========================================================================
+     Rendering: Left Workbench Drawer (Binder / Outline / Search / Spelling)
+     ========================================================================= */
+  function renderLeftDrawer() {
+    const drawerEl = document.getElementById('left-drawer');
+    const expandBtn = document.getElementById('titlebar-expand-sidebar');
+    drawerEl.classList.toggle('collapsed', !state.sidebarOpen);
+    expandBtn.style.display = state.sidebarOpen ? 'none' : 'inline-flex';
+
+    // Update SlidingInkRule tab bar
+    const tabOrder = ['binder', 'outline', 'search', 'spelling'];
+    const idx = tabOrder.indexOf(state.leftDrawerTab);
+    document.getElementById('left-ink-rule').style.transform = `translateX(${idx * 100}%)`;
+    document.querySelectorAll('.sidebar-tab-btn').forEach(btn => {
+      const isAct = btn.dataset.drawerTab === state.leftDrawerTab;
+      btn.classList.toggle('active', isAct);
+      btn.setAttribute('aria-selected', String(isAct));
+    });
+    document.getElementById('spell-badge-count').textContent = String(state.spellingIssues.length);
+    document.getElementById('spell-badge-count').style.display = state.spellingIssues.length ? 'inline-block' : 'none';
+
+    const body = document.getElementById('drawer-body');
+    if (state.leftDrawerTab === 'binder') {
+      renderBinderBody(body);
+    } else if (state.leftDrawerTab === 'outline') {
+      renderOutlineBody(body);
+    } else if (state.leftDrawerTab === 'search') {
+      renderSearchBody(body);
+    } else {
+      renderSpellingBody(body);
+    }
+  }
+
+  function getOpenPaneIndexByDoc() {
+    const map = {};
+    const leaves = collectLeaves(state.workspace.root);
+    leaves.forEach((leaf, i) => {
+      const active = leaf.tabs[leaf.activeTab];
+      if (active) {
+        if (!map[active.docId]) map[active.docId] = [];
+        map[active.docId].push(i + 1);
+      }
+    });
+    return map;
+  }
+
+  function renderBinderBody(container) {
+    const stats = manuscriptStats();
+    const goal = BINDER.goalWords;
+    const pct = Math.min(100, Math.round((stats.total / goal) * 100));
+    const segW = (w) => Math.min(100, (w / Math.max(goal, stats.total)) * 100).toFixed(2);
+    const activeDocId = activeDocOfPane(focusedLeaf())?.id;
+    const openMap = getOpenPaneIndexByDoc();
+    const multi = paneCount() > 1;
+
+    // Count chapters currently included by compile settings
+    let compiledChapters = 0;
+    let compiledWords = 0;
+    for (const part of BINDER.parts) {
+      for (const id of part.chapters) {
+        const d = DOCUMENTS[id];
+        if (state.compileStatuses[d.status]) {
+          compiledChapters++;
+          compiledWords += docWordCount(id);
+        }
+      }
+    }
+
+    let chapterNum = 0;
+    let partsHtml = '';
+    for (const part of BINDER.parts) {
+      const pWords = partWordCount(part);
+      let rowsHtml = '';
+      for (let ci = 0; ci < part.chapters.length; ci++) {
+        const id = part.chapters[ci];
+        chapterNum++;
+        const doc = DOCUMENTS[id];
+        if (state.binderFilter !== 'all' && doc.status !== state.binderFilter) continue;
+        const isActive = !state.compileOpen && doc.id === activeDocId;
+        const paneNums = openMap[id];
+        rowsHtml += `
+          <div class="binder-row ${isActive ? 'is-active' : ''}"
+               data-binder-doc="${id}"
+               data-part-id="${part.id}"
+               data-chapter-idx="${ci}"
+               title="Click to open · Alt+Click to split · Drag to reorder or split">
+            <span class="binder-grip" aria-hidden="true">${ICONS.grip}</span>
+            <button class="status-dot-btn" data-cycle-status="${id}"
+                    title="Status: ${STATUS_LABEL[doc.status]} (click to cycle)"
+                    aria-label="${doc.title} status: ${STATUS_LABEL[doc.status]}">
+              <span class="status-dot ${doc.status}"></span>
+            </button>
+            <span class="binder-row-title">${chapterNum}. ${escapeHtml(doc.title)}</span>
+            ${doc.dirty ? '<span class="binder-row-dirty" title="Unsaved changes"></span>' : ''}
+            ${multi && paneNums ? `<span class="binder-open-badge num" title="Visible in pane ${paneNums.join(', ')}">P${paneNums.join('·')}</span>` : ''}
+            <span class="binder-row-meta">
+              <span class="binder-row-words num" data-word-for="${id}">${formatNum(docWordCount(id))}</span>
+              <button class="binder-split-quick" data-quick-split="${id}" title="Open in side-by-side split (Alt+Click)">${ICONS.splitV}</button>
+            </span>
+          </div>`;
+      }
+      partsHtml += `
+        <div class="binder-part ${part.collapsed ? 'collapsed' : ''}" data-part-container="${part.id}">
+          <div class="binder-part-header" data-toggle-part="${part.id}">
+            <span class="part-chevron">${ICONS.chevronDown}</span>
+            <span class="part-label">${escapeHtml(part.title)}</span>
+            <span class="part-words num" data-part-words="${part.id}">${formatNum(pWords)}</span>
+          </div>
+          <div class="binder-part-children">${rowsHtml || '<div style="padding:4px 36px;font-size:11px;color:var(--dimmed-ink);">No chapters match filter</div>'}</div>
+        </div>`;
+    }
+
+    let notesHtml = '';
+    for (const id of BINDER.notes) {
+      const doc = DOCUMENTS[id];
+      const isActive = !state.compileOpen && doc.id === activeDocId;
+      const paneNums = openMap[id];
+      notesHtml += `
+        <div class="binder-row ${isActive ? 'is-active' : ''}"
+             data-binder-doc="${id}"
+             data-is-note="true"
+             title="Click to open · Alt+Click to split · Drag onto pane edge to split">
+          <span class="note-doc-icon">${ICONS.note}</span>
+          <span class="binder-row-title">${escapeHtml(doc.title)}</span>
+          ${doc.dirty ? '<span class="binder-row-dirty" title="Unsaved changes"></span>' : ''}
+          ${multi && paneNums ? `<span class="binder-open-badge num">P${paneNums.join('·')}</span>` : ''}
+          <span class="binder-row-meta">
+            <span class="binder-row-words num" data-word-for="${id}">${formatNum(docWordCount(id))}</span>
+            <button class="binder-split-quick" data-quick-split="${id}" title="Open in side-by-side split">${ICONS.splitV}</button>
+          </span>
+        </div>`;
+    }
+
+    const filterBtns = [
+      ['all', 'All', null],
+      ['outline', 'Outline', 'outline'],
+      ['draft', 'Draft', 'draft'],
+      ['revised', 'Revised', 'revised'],
+      ['final', 'Final', 'final'],
+    ].map(([key, label, dot]) => `
+      <button class="filter-chip ${state.binderFilter === key ? 'active' : ''}" data-binder-filter="${key}">
+        ${dot ? `<span class="status-dot ${dot}" style="width:5.5px;height:5.5px"></span>` : ''}
+        ${label}
+      </button>`).join('');
+
+    container.innerHTML = `
+      <div class="binder-summary-band">
+        <div class="binder-book-row">
+          <span class="binder-book-title">${escapeHtml(BINDER.bookTitle)}</span>
+          <span class="num" style="font-size:11px;color:var(--muted-ink)" id="binder-pct-label">${pct}%</span>
+        </div>
+        <div class="binder-stats-row num">
+          <span>
+            <span class="binder-words-total" id="binder-total-words">${formatNum(stats.total)}</span>
+            <span> / </span>
+            <button class="binder-goal-btn" id="binder-goal-btn" title="Click to cycle manuscript target">${formatNum(goal)} words</button>
+          </span>
+          <span>${stats.chapterCount} ch.</span>
+        </div>
+        <div class="progress-rail" id="binder-progress-rail"
+             title="Final: ${formatNum(stats.byStatus.final)} · Revised: ${formatNum(stats.byStatus.revised)} · Draft: ${formatNum(stats.byStatus.draft)} · Outline: ${formatNum(stats.byStatus.outline)}">
+          <div class="progress-seg final" style="width:${segW(stats.byStatus.final)}%"></div>
+          <div class="progress-seg revised" style="width:${segW(stats.byStatus.revised)}%"></div>
+          <div class="progress-seg draft" style="width:${segW(stats.byStatus.draft)}%"></div>
+          <div class="progress-seg outline" style="width:${segW(stats.byStatus.outline)}%"></div>
+        </div>
+        <div class="binder-filter-strip" role="group" aria-label="Filter chapters by status">
+          ${filterBtns}
+        </div>
+      </div>
+
+      <div class="binder-scroll" id="binder-scroll">
+        ${partsHtml}
+        <div class="binder-section-divider"></div>
+        <div class="binder-part ${BINDER.notesCollapsed ? 'collapsed' : ''}">
+          <div class="binder-part-header" data-toggle-notes="true">
+            <span class="part-chevron">${ICONS.chevronDown}</span>
+            <span class="part-label">Research &amp; Notes</span>
+            <span class="part-words">${BINDER.notes.length} files · excluded</span>
+          </div>
+          <div class="binder-part-children">${notesHtml}</div>
+        </div>
+      </div>
+
+      <div class="binder-footer">
+        <button class="compile-trigger-btn ${state.compileOpen ? 'active' : ''}" id="binder-compile-btn">
+          <span class="compile-trigger-left">${ICONS.compile} Compile Preview</span>
+          <span class="compile-meta num">${compiledChapters} ch · ${Math.ceil(compiledWords / 250)} pp</span>
+        </button>
+        <div class="binder-hint">
+          <span>Click dot to cycle status</span>
+          <span>Alt+Click to split</span>
+        </div>
+      </div>`;
+  }
+
+  function renderOutlineBody(container) {
+    const doc = activeDocOfPane(focusedLeaf());
+    if (!doc) {
+      container.innerHTML = `<div class="subdrawer-pad"><span style="color:var(--muted-ink)">No active document</span></div>`;
+      return;
+    }
+    const headings = doc.blocks
+      .map((b, idx) => ({ ...b, idx }))
+      .filter(b => b.type === 'h1' || b.type === 'h2' || b.type === 'h3');
+    const items = headings.map(h => `
+      <button class="outline-item ${h.type}" data-jump-block="${h.idx}">
+        <span>${escapeHtml(h.text)}</span>
+      </button>`).join('');
+    container.innerHTML = `
+      <div class="subdrawer-pad">
+        <div class="outline-doc-caption">Headings in <strong>${escapeHtml(doc.title)}</strong></div>
+        ${items || '<div style="font-size:11.5px;color:var(--muted-ink);padding:8px 4px;">No headings in this document.</div>'}
+      </div>`;
+  }
+
+  function renderSearchBody(container) {
+    const q = state.searchQuery.trim();
+    const activeDoc = activeDocOfPane(focusedLeaf());
+    const docIds = state.searchScope === 'active' && activeDoc
+      ? [activeDoc.id]
+      : [...BINDER.parts.flatMap(p => p.chapters), ...BINDER.notes];
+
+    const matches = [];
+    if (q.length >= 2) {
+      const re = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'ig');
+      for (const id of docIds) {
+        const d = DOCUMENTS[id];
+        d.blocks.forEach((b, bi) => {
+          const m = b.text.match(re);
+          if (m) {
+            const idx = b.text.toLowerCase().indexOf(q.toLowerCase());
+            const start = Math.max(0, idx - 26);
+            const end = Math.min(b.text.length, idx + q.length + 52);
+            const snippet = (start > 0 ? '…' : '') + escapeHtml(b.text.slice(start, end)) + (end < b.text.length ? '…' : '');
+            const hi = snippet.replace(re, s => `<mark>${s}</mark>`);
+            matches.push({ docId: id, title: d.title, blockIdx: bi, html: hi });
+          }
+        });
+      }
+    }
+
+    container.innerHTML = `
+      <div class="subdrawer-pad">
+        <div class="search-input-box">
+          ${ICONS.search}
+          <input id="drawer-search-input" type="text" value="${escapeHtml(state.searchQuery)}" placeholder="Search manuscript…" />
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+          <div class="segmented-pill-group">
+            <button class="seg-btn ${state.searchScope === 'manuscript' ? 'active' : ''}" data-search-scope="manuscript">All files</button>
+            <button class="seg-btn ${state.searchScope === 'active' ? 'active' : ''}" data-search-scope="active">Active sheet</button>
+          </div>
+          <span class="num" style="font-size:11px;color:var(--muted-ink)">${matches.length} matches</span>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:2px;">
+          ${matches.slice(0, 18).map(m => `
+            <button class="search-match-row" data-search-jump-doc="${m.docId}" data-search-jump-block="${m.blockIdx}">
+              <span class="search-match-doc">${escapeHtml(m.title)}</span>
+              <span class="search-match-snip">${m.html}</span>
+            </button>`).join('') || '<div style="font-size:11.5px;color:var(--muted-ink);padding:8px 4px;">Type two or more characters to search.</div>'}
+        </div>
+      </div>`;
+  }
+
+  function renderSpellingBody(container) {
+    const rows = state.spellingIssues.map(issue => {
+      const doc = DOCUMENTS[issue.docId];
+      return `
+        <div class="spell-row">
+          <div style="display:flex;align-items:center;justify-content:space-between;">
+            <span class="spell-token">${escapeHtml(issue.word)}</span>
+            <span style="font-size:10.5px;color:var(--muted-ink)">${escapeHtml(doc ? doc.title : '')}</span>
+          </div>
+          <div style="font-size:11.5px;color:var(--muted-ink)">${escapeHtml(issue.note)}</div>
+          <div class="spell-actions">
+            <button class="chip-accent" data-spell-resolve="${issue.id}" data-spell-action="accept">Add to Glossary</button>
+            <button class="chip-subtle" data-spell-resolve="${issue.id}" data-spell-action="ignore">Ignore</button>
+          </div>
+        </div>`;
+    }).join('');
+    container.innerHTML = `
+      <div class="subdrawer-pad" style="gap:0;">
+        ${rows || '<div style="font-size:12px;color:var(--muted-ink);padding:12px 4px;">No spelling or glossary issues remain.</div>'}
+      </div>`;
+  }
+
+  /* =========================================================================
+     Rendering: Recursive Split Pane Workspace & Compile Preview
+     ========================================================================= */
+  function renderWorkspace() {
+    // Capture live scroll positions before re-render
+    document.querySelectorAll('.doc-scroll[data-tab-id]').forEach(el => {
+      state.tabScroll[el.dataset.tabId] = el.scrollTop;
+    });
+
+    const rootEl = document.getElementById('workspace-root');
+    if (state.compileOpen) {
+      renderCompilePreview(rootEl);
+      updateToolbarStates();
+      return;
+    }
+
+    const totalPanes = paneCount();
+    const seams = computeRecessedSeams(state.workspace.root, state.workspace.focusedPane, state.sidebarOpen);
+
+    function renderNode(node) {
+      if (node.type === 'split') {
+        const pct1 = (node.ratio * 100).toFixed(2);
+        const pct2 = ((1 - node.ratio) * 100).toFixed(2);
+        return `
+          <div class="pane-split ${node.axis}" data-split-id="${node.splitId}">
+            <div class="pane-branch" style="flex: 0 0 calc(${pct1}% - 4px)">${renderNode(node.first)}</div>
+            <div class="split-gutter" data-gutter-split="${node.splitId}" data-gutter-axis="${node.axis}" title="Drag to resize · Double-click to equalize">
+              <div class="split-gutter-handle"></div>
+            </div>
+            <div class="pane-branch" style="flex: 1 1 calc(${pct2}% - 4px)">${renderNode(node.second)}</div>
+          </div>`;
+      }
+
+      const isFocused = node.paneId === state.workspace.focusedPane;
+      const isRecessed = totalPanes > 1 && !isFocused;
+      const s = seams[node.paneId] || {};
+      const seamClasses = isRecessed
+        ? `${s.left ? 'seam-left' : ''} ${s.right ? 'seam-right' : ''} ${s.top ? 'seam-top' : ''} ${s.bottom ? 'seam-bottom' : ''}`
+        : '';
+
+      const tabsHtml = node.tabs.map((entry, idx) => {
+        const doc = DOCUMENTS[entry.docId];
+        const isAct = idx === node.activeTab;
+        const dot = doc.status ? `<span class="tab-status-mini ${doc.status}"></span>` : '';
+        return `
+          <div class="tab-pill ${isAct ? 'active' : ''} ${doc.dirty ? 'is-dirty' : ''}"
+               data-pane-id="${node.paneId}"
+               data-tab-idx="${idx}"
+               data-tab-id="${entry.tabId}"
+               data-doc-id="${entry.docId}"
+               title="${escapeHtml(doc.title)}${doc.dirty ? ' · Unsaved changes' : ''} (drag to reorder or split)">
+            ${dot}
+            <span class="tab-title">${escapeHtml(doc.title)}</span>
+            <button class="tab-slot-btn" data-close-pane="${node.paneId}" data-close-idx="${idx}" aria-label="Close ${escapeHtml(doc.title)}" title="Close tab">
+              <span class="tab-dirty-dot"></span>
+              <span class="tab-close-svg">${ICONS.close}</span>
+            </button>
+          </div>`;
+      }).join('');
+
+      const activeEntry = node.tabs[node.activeTab];
+      const activeDoc = DOCUMENTS[activeEntry.docId];
+      const blocksHtml = activeDoc.blocks.map((b, bi) => {
+        const cls = b.type === 'h1' ? 'doc-h1' : (b.type === 'h2' ? 'doc-h2' : (b.type === 'quote' ? 'doc-quote' : 'doc-p'));
+        const tag = b.type === 'h1' ? 'h1' : (b.type === 'h2' ? 'h2' : (b.type === 'quote' ? 'blockquote' : 'p'));
+        return `<${tag} class="${cls}" contenteditable="true" spellcheck="false" data-edit-doc="${activeDoc.id}" data-edit-block="${bi}">${formatInlineProse(b.text)}</${tag}>`;
+      }).join('');
+
+      const metaLine = activeDoc.kind === 'chapter'
+        ? `<span class="status-dot ${activeDoc.status}" style="display:inline-block"></span>
+           <span>${STATUS_LABEL[activeDoc.status]}</span>
+           <span>·</span>
+           <span class="num" data-sheet-words="${activeDoc.id}">${formatNum(docWordCount(activeDoc.id))} words</span>`
+        : `<span>Research Note · Excluded from compile</span>
+           <span>·</span>
+           <span class="num" data-sheet-words="${activeDoc.id}">${formatNum(docWordCount(activeDoc.id))} words</span>`;
+
+      const syncBadge = state.syncScroll.enabled && totalPanes > 1
+        ? `<button class="sync-pill-mini" data-toggle-sync-mode="true" title="Click to toggle Proportional vs Section Lock sync">${ICONS.link} ${state.syncScroll.mode === 'proportional' ? 'Sync' : 'Section'}</button>`
+        : '';
+
+      return `
+        <section class="pane-leaf ${isFocused ? 'focused' : ''} ${isRecessed ? 'recessed' : ''} ${totalPanes > 1 ? 'multi-pane' : ''} ${state.syncScroll.enabled && totalPanes > 1 ? 'sync-active' : ''} ${seamClasses}"
+                 data-pane-leaf="${node.paneId}">
+          <div class="pane-focus-cue"></div>
+          <div class="pane-header">
+            <div class="fitted-tab-strip" data-tab-strip-pane="${node.paneId}">
+              <div class="tab-scroll-wrap" data-scroll-wrap="${node.paneId}">
+                <div class="tab-strip-scroll" data-tab-scroller="${node.paneId}">
+                  ${tabsHtml}
+                </div>
+              </div>
+              <button class="tab-overflow-btn" data-overflow-pane="${node.paneId}" title="Show all tabs in this pane">
+                ${ICONS.chevronDown}
+                <span class="num" data-overflow-count="${node.paneId}">0</span>
+              </button>
+              <button class="icon-btn-sm" data-new-tab-pane="${node.paneId}" title="New tab in this pane">${ICONS.plus}</button>
+              <div class="tab-tail-spacer" data-tail-pane="${node.paneId}"></div>
+            </div>
+            <div class="pane-actions">
+              ${syncBadge}
+              <button class="icon-btn-sm" data-pane-split-v="${node.paneId}" title="Split pane right">${ICONS.splitV}</button>
+              ${totalPanes > 1 ? `<button class="icon-btn-sm" data-pane-close="${node.paneId}" title="Close pane">${ICONS.close}</button>` : ''}
+            </div>
+          </div>
+
+          <div class="pane-body-wrap" data-pane-body="${node.paneId}">
+            <div class="doc-scroll" data-doc-scroll-pane="${node.paneId}" data-tab-id="${activeEntry.tabId}" data-doc-id="${activeDoc.id}">
+              <article class="doc-measure">
+                <div class="doc-chapter-meta">${metaLine}</div>
+                ${blocksHtml}
+              </article>
+            </div>
+            <div class="sync-rail-tick" data-sync-tick="${node.paneId}"></div>
+            <div class="drop-overlay" data-drop-overlay="${node.paneId}">
+              <div class="drop-ghost-sheet">
+                <span class="drop-ghost-pill"></span>
+              </div>
+            </div>
+          </div>
+        </section>`;
+    }
+
+    rootEl.innerHTML = renderNode(state.workspace.root);
+
+    // Restore scroll positions and attach scroll listeners
+    rootEl.querySelectorAll('.doc-scroll[data-tab-id]').forEach(el => {
+      const saved = state.tabScroll[el.dataset.tabId];
+      if (typeof saved === 'number') el.scrollTop = saved;
+      el.addEventListener('scroll', () => onDocScroll(el));
+    });
+
+    rootEl.querySelectorAll('.tab-strip-scroll').forEach(scroller => {
+      scroller.addEventListener('scroll', () => updateTabStripOverflow(Number(scroller.dataset.tabScroller)));
+    });
+
+    requestAnimationFrame(() => {
+      updateAllTabStrips();
+      updateToolbarStates();
+    });
+  }
+
+  function renderCompilePreview(rootEl) {
+    let includedChapters = [];
+    let totalCompiledWords = 0;
+    let totalAllChapters = 0;
+
+    for (const part of BINDER.parts) {
+      const partChaps = [];
+      for (const id of part.chapters) {
+        totalAllChapters++;
+        const d = DOCUMENTS[id];
+        if (state.compileStatuses[d.status]) {
+          partChaps.push(d);
+          totalCompiledWords += docWordCount(id);
+        }
+      }
+      if (partChaps.length) {
+        includedChapters.push({ part, chapters: partChaps });
+      }
+    }
+
+    const pages = Math.max(1, Math.ceil(totalCompiledWords / 250));
+    const statusChecks = STATUS_CYCLE.slice().reverse().map(st => `
+      <button class="status-toggle-chip ${state.compileStatuses[st] ? 'checked' : ''}" data-compile-status="${st}">
+        <span class="status-dot ${st}"></span>
+        ${STATUS_LABEL[st]}
+      </button>`).join('');
+
+    let seq = 0;
+    let stitchedHtml = '';
+    for (const group of includedChapters) {
+      stitchedHtml += `
+        <div class="compile-part-break">
+          <div class="compile-part-name">${escapeHtml(group.part.title)}</div>
+        </div>`;
+      for (const ch of group.chapters) {
+        seq++;
+        const breakClass = seq === 1 ? '' : (state.compileBreakStyle === 'page' ? 'break-page' : (state.compileBreakStyle === 'ornament' ? 'break-ornament' : ''));
+        const bodyParas = ch.blocks.filter(b => b.type !== 'h1').slice(0, 3).map(b => {
+          if (b.type === 'h2') return `<h3 style="font-size:1.08rem;margin:18px 0 8px;">${escapeHtml(b.text)}</h3>`;
+          if (b.type === 'quote') return `<blockquote class="doc-quote">${escapeHtml(b.text)}</blockquote>`;
+          return `<p>${formatInlineProse(b.text)}</p>`;
+        }).join('');
+        stitchedHtml += `
+          <section class="compile-chapter-block ${breakClass}">
+            <div class="compile-chapter-header-row">
+              <h2 class="compile-chapter-title">Chapter ${seq} · ${escapeHtml(ch.title)}</h2>
+              <button class="compile-chapter-jump" data-compile-jump="${ch.id}">Edit Chapter →</button>
+            </div>
+            <div class="compile-prose">${bodyParas}</div>
+            <div class="compile-ellipsis-note num">${formatNum(docWordCount(ch.id))} words · ${STATUS_LABEL[ch.status]} · Drag chapters in the Binder to renumber live</div>
+          </section>`;
+      }
+    }
+
+    rootEl.innerHTML = `
+      <section class="compile-sheet" aria-label="Compile Manuscript Preview">
+        <div class="compile-toolbar">
+          <div class="compile-controls-left">
+            <span class="compile-title-label">Compile Preview</span>
+            <div class="compile-status-checks" role="group" aria-label="Include chapters by status">
+              ${statusChecks}
+            </div>
+            <div class="segmented-pill-group">
+              <button class="seg-btn ${state.compileBreakStyle === 'page' ? 'active' : ''}" data-compile-break="page">Page Break</button>
+              <button class="seg-btn ${state.compileBreakStyle === 'ornament' ? 'active' : ''}" data-compile-break="ornament">Ornament</button>
+              <button class="seg-btn ${state.compileBreakStyle === 'continuous' ? 'active' : ''}" data-compile-break="continuous">Continuous</button>
+            </div>
+          </div>
+          <div class="compile-controls-right">
+            <span class="compile-stats-pill num">${seq} of ${totalAllChapters} ch · ${formatNum(totalCompiledWords)} words · ${pages} pp</span>
+            <button class="primary-btn" id="compile-export-btn">${ICONS.export} Export…</button>
+            <button class="secondary-btn" id="compile-close-btn">Back to Editor</button>
+          </div>
+        </div>
+        <div class="compile-scroll">
+          <div class="compile-book-half-title">
+            <h1>${escapeHtml(BINDER.bookTitle)}</h1>
+            <p>${escapeHtml(BINDER.author)}</p>
+          </div>
+          ${stitchedHtml || '<div style="text-align:center;color:var(--muted-ink);padding:48px 0;">Select at least one chapter status above to preview the compiled manuscript.</div>'}
+        </div>
+      </section>`;
+  }
+
+  /* =========================================================================
+     FittedTabStrip Overflow Measurement & Edge Fades
+     ========================================================================= */
+  function updateTabStripOverflow(paneId) {
+    const scroller = document.querySelector(`.tab-strip-scroll[data-tab-scroller="${paneId}"]`);
+    const wrap = document.querySelector(`.tab-scroll-wrap[data-scroll-wrap="${paneId}"]`);
+    const overflowBtn = document.querySelector(`.tab-overflow-btn[data-overflow-pane="${paneId}"]`);
+    const countEl = document.querySelector(`[data-overflow-count="${paneId}"]`);
+    if (!scroller || !wrap || !overflowBtn || !countEl) return;
+
+    const overflowPx = scroller.scrollWidth - scroller.clientWidth;
+    const isOverflowing = overflowPx > 4;
+    wrap.classList.toggle('fade-left', isOverflowing && scroller.scrollLeft > 4);
+    wrap.classList.toggle('fade-right', isOverflowing && (scroller.scrollLeft + scroller.clientWidth < scroller.scrollWidth - 4));
+
+    const sRect = scroller.getBoundingClientRect();
+    let hiddenCount = 0;
+    scroller.querySelectorAll('.tab-pill').forEach(pill => {
+      const r = pill.getBoundingClientRect();
+      if (r.left < sRect.left - 3 || r.right > sRect.right + 3) hiddenCount++;
+    });
+
+    const leaf = findLeaf(state.workspace.root, paneId);
+    const showBtn = hiddenCount > 0 || (leaf && leaf.tabs.length >= 6);
+    overflowBtn.classList.toggle('visible', showBtn);
+    countEl.textContent = hiddenCount > 0 ? `+${hiddenCount}` : `${leaf ? leaf.tabs.length : 0}`;
+  }
+
+  function updateAllTabStrips() {
+    collectLeaves(state.workspace.root).forEach(leaf => updateTabStripOverflow(leaf.paneId));
+  }
+
+  function scrollActiveTabIntoView(paneId) {
+    requestAnimationFrame(() => {
+      const activePill = document.querySelector(`.pane-leaf[data-pane-leaf="${paneId}"] .tab-pill.active`);
+      if (activePill) {
+        activePill.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' });
+        setTimeout(() => updateTabStripOverflow(paneId), 240);
+      }
+    });
+  }
+
+  /* =========================================================================
+     Synchronized Scroll Engine (Proportional + Heading Section Lock)
+     ========================================================================= */
+  let syncScrollLock = false;
+
+  function onDocScroll(sourceEl) {
+    const paneId = Number(sourceEl.dataset.docScrollPane);
+    state.tabScroll[sourceEl.dataset.tabId] = sourceEl.scrollTop;
+
+    const maxSrc = Math.max(1, sourceEl.scrollHeight - sourceEl.clientHeight);
+    const ratio = Math.min(1, Math.max(0, sourceEl.scrollTop / maxSrc));
+
+    if (paneId === state.workspace.focusedPane) {
+      updateStatusHud(ratio);
+    }
+
+    // Update subtle edge sync tick
+    const tick = document.querySelector(`.sync-rail-tick[data-sync-tick="${paneId}"]`);
+    if (tick) {
+      const trackH = Math.max(20, sourceEl.clientHeight - 36);
+      tick.style.top = `${8 + ratio * trackH}px`;
+    }
+
+    if (!state.syncScroll.enabled || syncScrollLock || paneCount() < 2) return;
+    syncScrollLock = true;
+
+    const others = Array.from(document.querySelectorAll('.doc-scroll')).filter(el => el !== sourceEl);
+    for (const target of others) {
+      const maxTgt = Math.max(1, target.scrollHeight - target.clientHeight);
+      if (state.syncScroll.mode === 'section') {
+        const srcHeads = Array.from(sourceEl.querySelectorAll('.doc-h1, .doc-h2'));
+        const tgtHeads = Array.from(target.querySelectorAll('.doc-h1, .doc-h2'));
+        if (srcHeads.length > 1 && tgtHeads.length > 1) {
+          let secIdx = 0;
+          let secFrac = 0;
+          for (let i = 0; i < srcHeads.length; i++) {
+            const top = srcHeads[i].offsetTop;
+            const nextTop = i + 1 < srcHeads.length ? srcHeads[i + 1].offsetTop : sourceEl.scrollHeight;
+            if (sourceEl.scrollTop >= top - 24) {
+              secIdx = i;
+              secFrac = Math.min(1, Math.max(0, (sourceEl.scrollTop - top) / Math.max(1, nextTop - top)));
+            }
+          }
+          const mappedIdx = Math.min(tgtHeads.length - 1, Math.round((secIdx / (srcHeads.length - 1)) * (tgtHeads.length - 1)));
+          const tTop = tgtHeads[mappedIdx].offsetTop;
+          const tNext = mappedIdx + 1 < tgtHeads.length ? tgtHeads[mappedIdx + 1].offsetTop : target.scrollHeight;
+          target.scrollTop = Math.min(maxTgt, Math.max(0, tTop + secFrac * (tNext - tTop) - 24));
+        } else {
+          target.scrollTop = ratio * maxTgt;
+        }
+      } else {
+        target.scrollTop = ratio * maxTgt;
+      }
+
+      const tPaneId = Number(target.dataset.docScrollPane);
+      state.tabScroll[target.dataset.tabId] = target.scrollTop;
+      const tTick = document.querySelector(`.sync-rail-tick[data-sync-tick="${tPaneId}"]`);
+      if (tTick) {
+        const tRatio = target.scrollTop / maxTgt;
+        const tTrack = Math.max(20, target.clientHeight - 36);
+        tTick.style.top = `${8 + tRatio * tTrack}px`;
+      }
+    }
+
+    requestAnimationFrame(() => { syncScrollLock = false; });
+  }
+
+  /* =========================================================================
+     Live Design Rationale Tree Inspector & Status HUD
+     ========================================================================= */
+  function renderTreeInspector() {
+    const box = document.getElementById('live-tree-inspector');
+    if (!box) return;
+    const seams = computeRecessedSeams(state.workspace.root, state.workspace.focusedPane, state.sidebarOpen);
+
+    function seamText(s) {
+      const letters = [];
+      if (s.left) letters.push('L');
+      if (s.right) letters.push('R');
+      if (s.top) letters.push('T');
+      if (s.bottom) letters.push('B');
+      return letters.length ? letters.join('|') : 'NONE';
+    }
+
+    function lines(node, depth = 0) {
+      const pad = '&nbsp;'.repeat(depth * 3) + (depth > 0 ? '└─ ' : '');
+      if (node.type === 'split') {
+        const pct = Math.round(node.ratio * 100);
+        return `
+          <div class="tree-node-line">
+            <span>${pad}Split(${node.axis === 'vertical' ? 'V' : 'H'}, <span class="tree-pill">${pct}/${100 - pct}</span>)</span>
+          </div>
+          ${lines(node.first, depth + 1)}
+          ${lines(node.second, depth + 1)}`;
+      }
+      const isFoc = node.paneId === state.workspace.focusedPane;
+      const activeDoc = activeDocOfPane(node);
+      const s = seams[node.paneId] || {};
+      return `
+        <div class="tree-node-line ${isFoc ? 'focused-leaf' : ''}">
+          <span>${pad}Leaf(P${node.paneId})</span>
+          <span class="tree-pill ${isFoc ? 'accent' : ''}">${isFoc ? 'paper' : 'recessed'}</span>
+          <span>${node.tabs.length}t · ${escapeHtml((activeDoc?.title || '').slice(0, 14))}</span>
+          <span style="margin-left:auto;font-size:9.5px;color:var(--dimmed-ink)">seam:${seamText(s)}</span>
+        </div>`;
+    }
+    box.innerHTML = lines(state.workspace.root, 0);
+  }
+
+  function updateStatusHud(scrollRatioOverride = null) {
+    const leaf = focusedLeaf();
+    const doc = activeDocOfPane(leaf);
+    if (!doc) return;
+    const words = docWordCount(doc.id);
+    const paras = doc.blocks.filter(b => b.type === 'p' || b.type === 'quote').length;
+    const pages = Math.max(1, Math.ceil(words / 250));
+    const mins = Math.max(1, Math.ceil(words / 230));
+    let pct = 0;
+    if (scrollRatioOverride !== null) {
+      pct = Math.round(scrollRatioOverride * 100);
+    } else {
+      const scroller = document.querySelector(`.doc-scroll[data-doc-scroll-pane="${leaf.paneId}"]`);
+      if (scroller) {
+        const max = Math.max(1, scroller.scrollHeight - scroller.clientHeight);
+        pct = Math.round((scroller.scrollTop / max) * 100);
+      }
+    }
+    document.getElementById('status-metrics').textContent =
+      `${pct}%  ·  ${formatNum(words)} words  ·  ${paras} paragraphs  ·  ${pages} pages  ·  ${mins} min read  ·  ${formatNum(state.wordsTypedToday)} typed today`;
+    document.getElementById('status-save-label').textContent = doc.dirty ? 'Unsaved changes' : 'Saved';
+  }
+
+  function updateToolbarStates() {
+    const multi = paneCount() > 1 && !state.compileOpen;
+    document.getElementById('btn-swap-panes').disabled = !multi;
+    document.getElementById('btn-equalize').disabled = !multi;
+    const syncBtn = document.getElementById('btn-sync-scroll');
+    syncBtn.disabled = !multi;
+    syncBtn.classList.toggle('active', multi && state.syncScroll.enabled);
+    document.getElementById('sync-btn-label').textContent = state.syncScroll.enabled
+      ? (state.syncScroll.mode === 'proportional' ? 'Synced · Prop' : 'Synced · Sec')
+      : 'Sync Scroll';
+
+    document.getElementById('preset-dual').classList.toggle('active', state.activePreset === 'dual' && !state.compileOpen);
+    document.getElementById('preset-triple').classList.toggle('active', state.activePreset === 'triple' && !state.compileOpen);
+    document.getElementById('preset-stress').classList.toggle('active', state.activePreset === 'stress' && !state.compileOpen);
+  }
+
+  function renderAll() {
+    renderWorkspace();
+    renderLeftDrawer();
+    renderTreeInspector();
+    updateStatusHud();
+    updateToolbarStates();
+  }
+
+  /* =========================================================================
+     Popovers: Tab Overflow, File Menu, Export Menu
+     ========================================================================= */
+  function closeAllPopovers() {
+    document.getElementById('popover-backdrop').classList.remove('open');
+    document.getElementById('tab-overflow-popover').classList.remove('open');
+    document.getElementById('file-menu-popover').classList.remove('open');
+    document.getElementById('export-menu-popover').classList.remove('open');
+    document.getElementById('file-menu-btn').setAttribute('aria-expanded', 'false');
+    document.querySelectorAll('.tab-overflow-btn').forEach(b => b.classList.remove('active'));
+    state.openOverflowPaneId = null;
+    state.overflowFilter = '';
+  }
+
+  function openTabOverflowPopover(paneId, anchorEl) {
+    const leaf = findLeaf(state.workspace.root, paneId);
+    if (!leaf) return;
+    closeAllPopovers();
+    state.openOverflowPaneId = paneId;
+    anchorEl.classList.add('active');
+
+    const pop = document.getElementById('tab-overflow-popover');
+    renderOverflowPopoverContents(pop, leaf);
+    pop.classList.add('open');
+    document.getElementById('popover-backdrop').classList.add('open');
+
+    const r = anchorEl.getBoundingClientRect();
+    const popW = 286;
+    const left = Math.min(window.innerWidth - popW - 12, Math.max(12, r.right - popW));
+    pop.style.left = `${left}px`;
+    pop.style.top = `${r.bottom + 6}px`;
+    pop.style.width = `${popW}px`;
+
+    const input = pop.querySelector('input');
+    if (input) setTimeout(() => input.focus(), 20);
+  }
+
+  function renderOverflowPopoverContents(pop, leaf) {
+    const q = state.overflowFilter.trim().toLowerCase();
+    const dirtyCount = leaf.tabs.filter(t => DOCUMENTS[t.docId]?.dirty).length;
+    const rows = leaf.tabs
+      .map((entry, idx) => ({ entry, idx, doc: DOCUMENTS[entry.docId] }))
+      .filter(({ doc }) => !q || doc.title.toLowerCase().includes(q))
+      .map(({ entry, idx, doc }) => {
+        const isAct = idx === leaf.activeTab;
+        return `
+          <div class="overflow-row ${isAct ? 'active' : ''}" data-ov-select-pane="${leaf.paneId}" data-ov-select-idx="${idx}">
+            ${doc.status ? `<span class="status-dot ${doc.status}"></span>` : `<span style="color:var(--muted-ink);display:inline-flex">${ICONS.note}</span>`}
+            <span class="overflow-row-title">${escapeHtml(doc.title)}</span>
+            ${doc.dirty ? '<span class="binder-row-dirty" title="Unsaved"></span>' : ''}
+            <span class="overflow-row-words num">${formatNum(docWordCount(doc.id))}</span>
+            <button class="icon-btn-sm" data-ov-split-doc="${doc.id}" title="Open in split">${ICONS.splitV}</button>
+            <button class="icon-btn-sm" data-ov-close-pane="${leaf.paneId}" data-ov-close-idx="${idx}" title="Close tab">${ICONS.close}</button>
+          </div>`;
+      }).join('');
+
+    pop.innerHTML = `
+      <div class="overflow-search-wrap">
+        <div class="search-input-box" style="height:27px;">
+          ${ICONS.search}
+          <input type="text" id="overflow-filter-input" value="${escapeHtml(state.overflowFilter)}" placeholder="Filter ${leaf.tabs.length} open tabs…" />
+        </div>
+      </div>
+      <div class="overflow-list">${rows || '<div style="padding:10px;font-size:11.5px;color:var(--muted-ink);">No matching tabs</div>'}</div>
+      <div class="overflow-footer">
+        <span class="num">${leaf.tabs.length} open · ${dirtyCount} unsaved</span>
+        <button class="chip-subtle" data-ov-close-clean="${leaf.paneId}">Close saved</button>
+      </div>`;
+  }
+
+  function openFileMenu(anchorEl) {
+    const pop = document.getElementById('file-menu-popover');
+    if (pop.classList.contains('open')) {
+      closeAllPopovers();
+      return;
+    }
+    closeAllPopovers();
+    pop.innerHTML = `
+      <button class="menu-row" data-file-action="new-chapter"><span class="menu-row-left">${ICONS.plus} New Chapter in Binder</span><span class="menu-shortcut">Ctrl+N</span></button>
+      <button class="menu-row" data-file-action="save-active"><span class="menu-row-left">${ICONS.save} Save Active Sheet</span><span class="menu-shortcut">Ctrl+S</span></button>
+      <button class="menu-row" data-file-action="save-all"><span class="menu-row-left">${ICONS.save} Save All Chapters</span><span class="menu-shortcut">Ctrl+Shift+S</span></button>
+      <div class="hairline-h" style="margin:3px 0"></div>
+      <button class="menu-row" data-file-action="compile"><span class="menu-row-left">${ICONS.compile} Compile Manuscript Preview</span><span class="menu-shortcut">Ctrl+Shift+P</span></button>
+      <button class="menu-row" data-file-action="split-v"><span class="menu-row-left">${ICONS.splitV} Split Pane Right</span><span class="menu-shortcut">Ctrl+\\</span></button>`;
+    const r = anchorEl.getBoundingClientRect();
+    pop.style.left = `${r.left}px`;
+    pop.style.top = `${r.bottom + 4}px`;
+    pop.style.width = '248px';
+    pop.classList.add('open');
+    document.getElementById('popover-backdrop').classList.add('open');
+    anchorEl.setAttribute('aria-expanded', 'true');
+  }
+
+  function openExportMenu(anchorEl) {
+    closeAllPopovers();
+    const pop = document.getElementById('export-menu-popover');
+    pop.innerHTML = `
+      <button class="menu-row" data-export-fmt="Combined Markdown (.md)"><span class="menu-row-left">${ICONS.export} Combined Markdown</span><span class="menu-shortcut">.md</span></button>
+      <button class="menu-row" data-export-fmt="Typeset Book PDF (.pdf)"><span class="menu-row-left">${ICONS.export} Typeset Book PDF</span><span class="menu-shortcut">.pdf</span></button>
+      <button class="menu-row" data-export-fmt="EPUB 3 Manuscript (.epub)"><span class="menu-row-left">${ICONS.export} EPUB 3 Book</span><span class="menu-shortcut">.epub</span></button>
+      <button class="menu-row" data-export-fmt="Standard Manuscript DOCX (.docx)"><span class="menu-row-left">${ICONS.export} Editorial DOCX</span><span class="menu-shortcut">.docx</span></button>`;
+    const r = anchorEl.getBoundingClientRect();
+    pop.style.left = `${Math.min(window.innerWidth - 252, r.left)}px`;
+    pop.style.top = `${r.bottom + 6}px`;
+    pop.style.width = '240px';
+    pop.classList.add('open');
+    document.getElementById('popover-backdrop').classList.add('open');
+  }
+
+  /* =========================================================================
+     Custom Pointer Drag-and-Drop (Tabs, Binder Reorder, Binder-to-Split, Gutters)
+     ========================================================================= */
+  let drag = null;
+  let gutterDrag = null;
+
+  function clearDropVisuals() {
+    document.querySelectorAll('.drop-overlay.active').forEach(el => el.classList.remove('active'));
+    document.getElementById('tab-slot-caret').style.display = 'none';
+    document.getElementById('binder-drop-line').style.display = 'none';
+    document.getElementById('drag-ghost').style.display = 'none';
+    document.querySelectorAll('.is-dragging-source').forEach(el => el.classList.remove('is-dragging-source'));
+  }
+
+  function showPaneGhost(paneId, zone) {
+    document.querySelectorAll('.drop-overlay.active').forEach(el => el.classList.remove('active'));
+    const overlay = document.querySelector(`.drop-overlay[data-drop-overlay="${paneId}"]`);
+    if (!overlay) return;
+    const sheet = overlay.querySelector('.drop-ghost-sheet');
+    const pill = overlay.querySelector('.drop-ghost-pill');
+    overlay.classList.add('active');
+
+    const map = {
+      left:   { top: '0%',  left: '0%',  width: '49%', height: '100%', label: 'Split Left · 50%' },
+      right:  { top: '0%',  left: '51%', width: '49%', height: '100%', label: 'Split Right · 50%' },
+      top:    { top: '0%',  left: '0%',  width: '100%', height: '49%', label: 'Split Top · 50%' },
+      bottom: { top: '51%', left: '0%',  width: '100%', height: '49%', label: 'Split Bottom · 50%' },
+      center: { top: '0%',  left: '0%',  width: '100%', height: '100%', label: drag.kind === 'binder' ? 'Open in Sheet' : 'Move Tab Here' },
+    };
+    const g = map[zone];
+    sheet.style.top = g.top;
+    sheet.style.left = g.left;
+    sheet.style.width = g.width;
+    sheet.style.height = g.height;
+    pill.textContent = g.label;
+  }
+
+  document.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+
+    // 1. Split gutter resize
+    const gutter = e.target.closest('.split-gutter');
+    if (gutter) {
+      e.preventDefault();
+      const splitId = Number(gutter.dataset.gutterSplit);
+      const axis = gutter.dataset.gutterAxis;
+      const splitNode = findSplitById(state.workspace.root, splitId);
+      const splitEl = gutter.parentElement;
+      if (!splitNode || !splitEl) return;
+      gutterDrag = { splitNode, splitEl, gutter, axis };
+      gutter.classList.add('dragging');
+      document.body.classList.add(axis === 'vertical' ? 'is-resizing-v' : 'is-resizing-h');
+      return;
+    }
+
+    // Ignore clicks on nested interactive buttons (close tab, cycle status, quick split)
+    if (e.target.closest('button')) return;
+
+    // 2. Tab drag start
+    const tabPill = e.target.closest('.tab-pill');
+    if (tabPill) {
+      const paneId = Number(tabPill.dataset.paneId);
+      const tabIdx = Number(tabPill.dataset.tabIdx);
+      const docId = tabPill.dataset.docId;
+      drag = {
+        kind: 'tab',
+        active: false,
+        startX: e.clientX,
+        startY: e.clientY,
+        fromPaneId: paneId,
+        fromTabIdx: tabIdx,
+        docId,
+        title: DOCUMENTS[docId].title,
+        sourceEl: tabPill,
+        dropTarget: null,
+      };
+      return;
+    }
+
+    // 3. Binder row drag start (reorder chapters or drag onto workspace to split)
+    const binderRow = e.target.closest('.binder-row');
+    if (binderRow) {
+      const docId = binderRow.dataset.binderDoc;
+      const isNote = binderRow.dataset.isNote === 'true';
+      drag = {
+        kind: 'binder',
+        active: false,
+        startX: e.clientX,
+        startY: e.clientY,
+        docId,
+        isNote,
+        fromPartId: binderRow.dataset.partId || null,
+        fromIdx: binderRow.dataset.chapterIdx !== undefined ? Number(binderRow.dataset.chapterIdx) : -1,
+        title: DOCUMENTS[docId].title,
+        sourceEl: binderRow,
+        dropTarget: null,
+      };
+    }
+  });
+
+  document.addEventListener('pointermove', (e) => {
+    // Handle split gutter drag
+    if (gutterDrag) {
+      const { splitNode, splitEl, axis } = gutterDrag;
+      const rect = splitEl.getBoundingClientRect();
+      const frac = axis === 'vertical'
+        ? (e.clientX - rect.left) / Math.max(1, rect.width)
+        : (e.clientY - rect.top) / Math.max(1, rect.height);
+      const clamped = Math.min(0.82, Math.max(0.18, frac));
+      splitNode.ratio = Number(clamped.toFixed(3));
+
+      const branches = splitEl.querySelectorAll(':scope > .pane-branch');
+      if (branches.length === 2) {
+        const p1 = (clamped * 100).toFixed(2);
+        const p2 = ((1 - clamped) * 100).toFixed(2);
+        branches[0].style.flex = `0 0 calc(${p1}% - 4px)`;
+        branches[1].style.flex = `1 1 calc(${p2}% - 4px)`;
+      }
+      const badge = document.getElementById('gutter-ratio-badge');
+      badge.style.display = 'block';
+      badge.textContent = `${Math.round(clamped * 100)}% · ${100 - Math.round(clamped * 100)}%`;
+      badge.style.left = `${e.clientX + 14}px`;
+      badge.style.top = `${e.clientY - 12}px`;
+      updateAllTabStrips();
+      renderTreeInspector();
+      return;
+    }
+
+    if (!drag) return;
+    const dist = Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY);
+    if (!drag.active) {
+      if (dist < 6) return;
+      drag.active = true;
+      closeAllPopovers();
+      document.body.classList.add('is-dragging');
+      drag.sourceEl.classList.add('is-dragging-source');
+      const ghost = document.getElementById('drag-ghost');
+      const doc = DOCUMENTS[drag.docId];
+      ghost.innerHTML = `${doc.status ? `<span class="status-dot ${doc.status}"></span>` : ICONS.note}<span>${escapeHtml(drag.title)}</span>`;
+      ghost.style.display = 'inline-flex';
+    }
+
+    const ghost = document.getElementById('drag-ghost');
+    ghost.style.transform = `translate3d(${e.clientX + 14}px, ${e.clientY + 12}px, 0)`;
+
+    drag.dropTarget = null;
+    document.querySelectorAll('.drop-overlay.active').forEach(el => el.classList.remove('active'));
+    document.getElementById('tab-slot-caret').style.display = 'none';
+    document.getElementById('binder-drop-line').style.display = 'none';
+
+    // Hit-test Binder reordering when dragging a chapter inside the Binder
+    const binderScroll = document.getElementById('binder-scroll');
+    if (drag.kind === 'binder' && !drag.isNote && binderScroll) {
+      const bRect = binderScroll.getBoundingClientRect();
+      if (e.clientX >= bRect.left && e.clientX <= bRect.right && e.clientY >= bRect.top && e.clientY <= bRect.bottom) {
+        const chapterRows = Array.from(binderScroll.querySelectorAll('.binder-row[data-part-id]'));
+        let best = null;
+        for (const row of chapterRows) {
+          const r = row.getBoundingClientRect();
+          const mid = r.top + r.height / 2;
+          const d = Math.abs(e.clientY - mid);
+          if (!best || d < best.d) {
+            best = { row, d, edge: e.clientY < mid ? 'before' : 'after', r };
+          }
+        }
+        if (best) {
+          const partId = best.row.dataset.partId;
+          const idx = Number(best.row.dataset.chapterIdx);
+          const insertIdx = best.edge === 'before' ? idx : idx + 1;
+          drag.dropTarget = { targetKind: 'binder-reorder', partId, insertIdx };
+          const line = document.getElementById('binder-drop-line');
+          line.style.display = 'block';
+          line.style.left = `${bRect.left + 16}px`;
+          line.style.width = `${bRect.width - 28}px`;
+          line.style.top = `${best.edge === 'before' ? best.r.top : best.r.bottom}px`;
+          return;
+        }
+      }
+    }
+
+    // Hit-test Workspace Panes (tab slot or spatial edge split)
+    if (state.compileOpen) return;
+    const panes = Array.from(document.querySelectorAll('.pane-leaf'));
+    for (const paneEl of panes) {
+      const pRect = paneEl.getBoundingClientRect();
+      if (e.clientX < pRect.left || e.clientX > pRect.right || e.clientY < pRect.top || e.clientY > pRect.bottom) continue;
+      const toPaneId = Number(paneEl.dataset.paneLeaf);
+      const headerEl = paneEl.querySelector('.pane-header');
+      const hRect = headerEl.getBoundingClientRect();
+
+      // Over tab strip -> exact TabSlot insertion
+      if (e.clientY <= hRect.bottom + 4) {
+        const pills = Array.from(paneEl.querySelectorAll('.tab-pill'));
+        let slotIdx = pills.length;
+        let caretX = hRect.left + 14;
+        for (let i = 0; i < pills.length; i++) {
+          const r = pills[i].getBoundingClientRect();
+          if (e.clientX < r.left + r.width / 2) {
+            slotIdx = i;
+            caretX = r.left - 2;
+            break;
+          }
+          caretX = r.right + 2;
+        }
+        drag.dropTarget = { targetKind: 'pane', toPaneId, zone: 'slot', slotIdx };
+        const caret = document.getElementById('tab-slot-caret');
+        caret.style.display = 'block';
+        caret.style.left = `${caretX}px`;
+        caret.style.top = `${hRect.top + 6}px`;
+        return;
+      }
+
+      // Over document body -> ergonomic edge split or center move
+      const bodyEl = paneEl.querySelector('.pane-body-wrap');
+      const bRect = bodyEl.getBoundingClientRect();
+      const nx = (e.clientX - bRect.left) / Math.max(1, bRect.width);
+      const ny = (e.clientY - bRect.top) / Math.max(1, bRect.height);
+
+      let zone = 'center';
+      if (nx < 0.24) zone = 'left';
+      else if (nx > 0.76) zone = 'right';
+      else if (ny < 0.24) zone = 'top';
+      else if (ny > 0.76) zone = 'bottom';
+
+      // Prevent no-op self-drop on single-tab pane or center of same pane
+      if (drag.kind === 'tab' && drag.fromPaneId === toPaneId) {
+        const fromLeaf = findLeaf(state.workspace.root, drag.fromPaneId);
+        if (zone === 'center' || (fromLeaf && fromLeaf.tabs.length <= 1)) {
+          return;
+        }
+      }
+
+      drag.dropTarget = { targetKind: 'pane', toPaneId, zone };
+      showPaneGhost(toPaneId, zone);
+      return;
+    }
+  });
+
+  document.addEventListener('pointerup', () => {
+    if (gutterDrag) {
+      gutterDrag.gutter.classList.remove('dragging');
+      document.body.classList.remove('is-resizing-v', 'is-resizing-h');
+      document.getElementById('gutter-ratio-badge').style.display = 'none';
+      gutterDrag = null;
+      return;
+    }
+
+    if (!drag) return;
+    const wasActive = drag.active;
+    const d = drag;
+    drag = null;
+    document.body.classList.remove('is-dragging');
+    clearDropVisuals();
+
+    if (!wasActive || !d.dropTarget) return;
+
+    if (d.dropTarget.targetKind === 'binder-reorder') {
+      const fromPart = BINDER.parts.find(p => p.id === d.fromPartId);
+      const toPart = BINDER.parts.find(p => p.id === d.dropTarget.partId);
+      if (fromPart && toPart) {
+        const fromPos = fromPart.chapters.indexOf(d.docId);
+        if (fromPos >= 0) {
+          fromPart.chapters.splice(fromPos, 1);
+          let insertAt = d.dropTarget.insertIdx;
+          if (fromPart === toPart && insertAt > fromPos) insertAt--;
+          insertAt = Math.max(0, Math.min(insertAt, toPart.chapters.length));
+          toPart.chapters.splice(insertAt, 0, d.docId);
+          showToast(`Moved "${d.title}" to ${toPart.title.split('·')[0].trim()}`);
+          renderAll();
+        }
+      }
+      return;
+    }
+
+    if (d.dropTarget.targetKind === 'pane') {
+      const { toPaneId, zone, slotIdx } = d.dropTarget;
+      if (d.kind === 'tab') {
+        const ok = dropTab(d.fromPaneId, d.fromTabIdx, toPaneId, zone, slotIdx);
+        if (ok) {
+          showToast(zone === 'slot' ? `Reordered "${d.title}"` : (zone === 'center' ? `Moved "${d.title}"` : `Split ${zone} · ${d.title}`));
+          renderAll();
+          scrollActiveTabIntoView(state.workspace.focusedPane);
+        }
+      } else if (d.kind === 'binder') {
+        dropDocFromBinder(d.docId, toPaneId, zone, slotIdx);
+      }
+    }
+  });
+
+  // Double-click split gutter to equalize that split to 50/50
+  document.addEventListener('dblclick', (e) => {
+    const gutter = e.target.closest('.split-gutter');
+    if (!gutter) return;
+    const splitNode = findSplitById(state.workspace.root, Number(gutter.dataset.gutterSplit));
+    if (splitNode) {
+      splitNode.ratio = 0.5;
+      showToast('Reset split to 50% · 50%');
+      renderAll();
+    }
+  });
+
+  /* =========================================================================
+     Live Document Editing (Shared DocId Updates Across Panes & Binder)
+     ========================================================================= */
+  document.addEventListener('input', (e) => {
+    const editEl = e.target.closest('[data-edit-doc]');
+    if (editEl) {
+      const docId = editEl.dataset.editDoc;
+      const blockIdx = Number(editEl.dataset.editBlock);
+      const doc = DOCUMENTS[docId];
+      if (!doc || !doc.blocks[blockIdx]) return;
+
+      const prevWords = countWordsInBlocks(doc.blocks);
+      doc.blocks[blockIdx].text = editEl.innerText.replace(/\n/g, ' ');
+      const nextWords = countWordsInBlocks(doc.blocks);
+      const delta = nextWords - prevWords;
+      if (delta > 0) state.wordsTypedToday += delta;
+      const wasClean = !doc.dirty;
+      doc.dirty = true;
+
+      // Sync same DocId in any other visible pane without disturbing focused caret
+      document.querySelectorAll(`[data-edit-doc="${docId}"][data-edit-block="${blockIdx}"]`).forEach(other => {
+        if (other !== editEl) other.textContent = doc.blocks[blockIdx].text;
+      });
+
+      // Live update word count badges & tab dirty dots without tearing down DOM focus
+      const liveW = docWordCount(docId);
+      document.querySelectorAll(`[data-word-for="${docId}"]`).forEach(el => { el.textContent = formatNum(liveW); });
+      document.querySelectorAll(`[data-sheet-words="${docId}"]`).forEach(el => { el.textContent = `${formatNum(liveW)} words`; });
+      if (wasClean) {
+        document.querySelectorAll(`.tab-pill[data-doc-id="${docId}"]`).forEach(el => el.classList.add('is-dirty'));
+      }
+      if (doc.kind === 'chapter') {
+        for (const part of BINDER.parts) {
+          const pwEl = document.querySelector(`[data-part-words="${part.id}"]`);
+          if (pwEl) pwEl.textContent = formatNum(partWordCount(part));
+        }
+        const stats = manuscriptStats();
+        const totalEl = document.getElementById('binder-total-words');
+        const pctEl = document.getElementById('binder-pct-label');
+        if (totalEl) totalEl.textContent = formatNum(stats.total);
+        if (pctEl) pctEl.textContent = `${Math.min(100, Math.round((stats.total / BINDER.goalWords) * 100))}%`;
+        const rail = document.getElementById('binder-progress-rail');
+        if (rail) {
+          const denom = Math.max(BINDER.goalWords, stats.total);
+          const segs = rail.children;
+          if (segs.length === 4) {
+            segs[0].style.width = `${(stats.byStatus.final / denom * 100).toFixed(2)}%`;
+            segs[1].style.width = `${(stats.byStatus.revised / denom * 100).toFixed(2)}%`;
+            segs[2].style.width = `${(stats.byStatus.draft / denom * 100).toFixed(2)}%`;
+            segs[3].style.width = `${(stats.byStatus.outline / denom * 100).toFixed(2)}%`;
+          }
+        }
+      }
+      updateStatusHud();
+      return;
+    }
+
+    // Overflow popover search filter
+    if (e.target.id === 'overflow-filter-input') {
+      state.overflowFilter = e.target.value;
+      const leaf = findLeaf(state.workspace.root, state.openOverflowPaneId);
+      if (leaf) {
+        const pop = document.getElementById('tab-overflow-popover');
+        renderOverflowPopoverContents(pop, leaf);
+        const inp = pop.querySelector('#overflow-filter-input');
+        if (inp) {
+          inp.focus();
+          inp.setSelectionRange(inp.value.length, inp.value.length);
+        }
+      }
+      return;
+    }
+
+    // Drawer search input
+    if (e.target.id === 'drawer-search-input') {
+      state.searchQuery = e.target.value;
+      renderSearchBody(document.getElementById('drawer-body'));
+      const inp = document.getElementById('drawer-search-input');
+      if (inp) {
+        inp.focus();
+        inp.setSelectionRange(inp.value.length, inp.value.length);
+      }
+    }
+  });
+
+  /* =========================================================================
+     Delegated Click Handlers
+     ========================================================================= */
+  document.addEventListener('click', (e) => {
+    // Theme Switcher
+    const themeBtn = e.target.closest('[data-theme-set]');
+    if (themeBtn) {
+      const theme = themeBtn.dataset.themeSet;
+      state.theme = theme;
+      document.documentElement.setAttribute('data-theme', theme);
+      document.querySelectorAll('[data-theme-set]').forEach(b => {
+        const on = b.dataset.themeSet === theme;
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-checked', String(on));
+      });
+      showToast(`Theme: ${themeBtn.textContent.trim()}`);
+      return;
+    }
+
+    // Drawer tab selector
+    const drawerTabBtn = e.target.closest('[data-drawer-tab]');
+    if (drawerTabBtn) {
+      state.leftDrawerTab = drawerTabBtn.dataset.drawerTab;
+      renderLeftDrawer();
+      return;
+    }
+
+    // Binder status filter chip
+    const filterChip = e.target.closest('[data-binder-filter]');
+    if (filterChip) {
+      state.binderFilter = filterChip.dataset.binderFilter;
+      renderLeftDrawer();
+      return;
+    }
+
+    // Binder target word goal cycle
+    if (e.target.closest('#binder-goal-btn')) {
+      const goals = [80000, 100000, 120000, 65000];
+      const next = goals[(goals.indexOf(BINDER.goalWords) + 1) % goals.length];
+      BINDER.goalWords = next;
+      showToast(`Manuscript goal set to ${formatNum(next)} words`);
+      renderLeftDrawer();
+      return;
+    }
+
+    // Toggle Part collapse
+    const partToggle = e.target.closest('[data-toggle-part]');
+    if (partToggle) {
+      const part = BINDER.parts.find(p => p.id === partToggle.dataset.togglePart);
+      if (part) {
+        part.collapsed = !part.collapsed;
+        renderLeftDrawer();
+      }
+      return;
+    }
+
+    if (e.target.closest('[data-toggle-notes]')) {
+      BINDER.notesCollapsed = !BINDER.notesCollapsed;
+      renderLeftDrawer();
+      return;
+    }
+
+    // Cycle Chapter Status Dot
+    const statusBtn = e.target.closest('[data-cycle-status]');
+    if (statusBtn) {
+      e.stopPropagation();
+      const docId = statusBtn.dataset.cycleStatus;
+      const doc = DOCUMENTS[docId];
+      if (doc && doc.status) {
+        const idx = STATUS_CYCLE.indexOf(doc.status);
+        doc.status = STATUS_CYCLE[(idx + 1) % STATUS_CYCLE.length];
+        showToast(`${doc.title} → ${STATUS_LABEL[doc.status]}`);
+        renderAll();
+      }
+      return;
+    }
+
+    // Quick split button on Binder row
+    const quickSplit = e.target.closest('[data-quick-split]');
+    if (quickSplit) {
+      e.stopPropagation();
+      splitFocusedPane('vertical', quickSplit.dataset.quickSplit);
+      return;
+    }
+
+    // Click Binder row (Normal = open in focused pane; Alt+Click = open side-by-side split!)
+    const binderRow = e.target.closest('.binder-row[data-binder-doc]');
+    if (binderRow) {
+      const docId = binderRow.dataset.binderDoc;
+      if (e.altKey) {
+        splitFocusedPane('vertical', docId);
+      } else {
+        openDocInPane(state.workspace.focusedPane, docId);
+        showToast(`Opened ${DOCUMENTS[docId].title}`);
+      }
+      return;
+    }
+
+    // Binder Compile Preview trigger
+    if (e.target.closest('#binder-compile-btn')) {
+      state.compileOpen = !state.compileOpen;
+      if (state.compileOpen) showToast('Compile Preview · Drag chapters in Binder to renumber live');
+      renderAll();
+      return;
+    }
+
+    // Compile preview controls
+    const compStatus = e.target.closest('[data-compile-status]');
+    if (compStatus) {
+      const key = compStatus.dataset.compileStatus;
+      state.compileStatuses[key] = !state.compileStatuses[key];
+      renderAll();
+      return;
+    }
+
+    const compBreak = e.target.closest('[data-compile-break]');
+    if (compBreak) {
+      state.compileBreakStyle = compBreak.dataset.compileBreak;
+      renderWorkspace();
+      return;
+    }
+
+    const compJump = e.target.closest('[data-compile-jump]');
+    if (compJump) {
+      state.compileOpen = false;
+      openDocInPane(state.workspace.focusedPane, compJump.dataset.compileJump);
+      return;
+    }
+
+    if (e.target.closest('#compile-close-btn')) {
+      state.compileOpen = false;
+      renderAll();
+      return;
+    }
+
+    if (e.target.closest('#compile-export-btn')) {
+      openExportMenu(e.target.closest('#compile-export-btn'));
+      return;
+    }
+
+    // Export menu item
+    const expItem = e.target.closest('[data-export-fmt]');
+    if (expItem) {
+      closeAllPopovers();
+      showToast(`Exported ${BINDER.bookTitle} as ${expItem.dataset.exportFmt}`);
+      return;
+    }
+
+    // Close tab button
+    const closeTabBtn = e.target.closest('[data-close-pane]');
+    if (closeTabBtn) {
+      e.stopPropagation();
+      closeTab(Number(closeTabBtn.dataset.closePane), Number(closeTabBtn.dataset.closeIdx));
+      return;
+    }
+
+    // Tab overflow button
+    const ovBtn = e.target.closest('[data-overflow-pane]');
+    if (ovBtn) {
+      e.stopPropagation();
+      openTabOverflowPopover(Number(ovBtn.dataset.overflowPane), ovBtn);
+      return;
+    }
+
+    // Inside Tab Overflow Popover
+    const ovSplit = e.target.closest('[data-ov-split-doc]');
+    if (ovSplit) {
+      e.stopPropagation();
+      closeAllPopovers();
+      splitFocusedPane('vertical', ovSplit.dataset.ovSplitDoc);
+      return;
+    }
+
+    const ovClose = e.target.closest('[data-ov-close-pane]');
+    if (ovClose) {
+      e.stopPropagation();
+      const pid = Number(ovClose.dataset.ovClosePane);
+      closeTab(pid, Number(ovClose.dataset.ovCloseIdx));
+      const leaf = findLeaf(state.workspace.root, pid);
+      if (leaf) {
+        renderOverflowPopoverContents(document.getElementById('tab-overflow-popover'), leaf);
+      } else {
+        closeAllPopovers();
+      }
+      return;
+    }
+
+    const ovCloseClean = e.target.closest('[data-ov-close-clean]');
+    if (ovCloseClean) {
+      const pid = Number(ovCloseClean.dataset.ovCloseClean);
+      const leaf = findLeaf(state.workspace.root, pid);
+      if (leaf) {
+        const activeTabId = leaf.tabs[leaf.activeTab]?.tabId;
+        const kept = leaf.tabs.filter(t => t.tabId === activeTabId || DOCUMENTS[t.docId]?.dirty);
+        const closedCount = leaf.tabs.length - kept.length;
+        leaf.tabs = kept;
+        leaf.activeTab = Math.max(0, leaf.tabs.findIndex(t => t.tabId === activeTabId));
+        closeAllPopovers();
+        showToast(closedCount > 0 ? `Closed ${closedCount} saved tabs` : 'No saved inactive tabs to close');
+        renderAll();
+      }
+      return;
+    }
+
+    const ovRow = e.target.closest('[data-ov-select-pane]');
+    if (ovRow) {
+      const pid = Number(ovRow.dataset.ovSelectPane);
+      const idx = Number(ovRow.dataset.ovSelectIdx);
+      const leaf = findLeaf(state.workspace.root, pid);
+      if (leaf) {
+        leaf.activeTab = idx;
+        state.workspace.focusedPane = pid;
+        closeAllPopovers();
+        renderAll();
+        scrollActiveTabIntoView(pid);
+      }
+      return;
+    }
+
+    // Select tab pill
+    const tabPill = e.target.closest('.tab-pill');
+    if (tabPill) {
+      const pid = Number(tabPill.dataset.paneId);
+      const idx = Number(tabPill.dataset.tabIdx);
+      const leaf = findLeaf(state.workspace.root, pid);
+      if (leaf) {
+        leaf.activeTab = idx;
+        state.workspace.focusedPane = pid;
+        renderAll();
+        scrollActiveTabIntoView(pid);
+      }
+      return;
+    }
+
+    // New tab in pane (+)
+    const newTabBtn = e.target.closest('[data-new-tab-pane]');
+    if (newTabBtn) {
+      const pid = Number(newTabBtn.dataset.newTabPane);
+      const leaf = findLeaf(state.workspace.root, pid);
+      const openedIds = new Set(leaf ? leaf.tabs.map(t => t.docId) : []);
+      const allIds = [...BINDER.parts.flatMap(p => p.chapters), ...BINDER.notes];
+      const nextId = allIds.find(id => !openedIds.has(id)) || 'note-04';
+      openDocInPane(pid, nextId);
+      showToast(`Opened ${DOCUMENTS[nextId].title} in new tab`);
+      return;
+    }
+
+    // Pane-local split / close / sync mode toggle
+    const paneSplitV = e.target.closest('[data-pane-split-v]');
+    if (paneSplitV) {
+      state.workspace.focusedPane = Number(paneSplitV.dataset.paneSplitV);
+      splitFocusedPane('vertical');
+      return;
+    }
+
+    const paneClose = e.target.closest('[data-pane-close]');
+    if (paneClose) {
+      closePane(Number(paneClose.dataset.paneClose));
+      return;
+    }
+
+    if (e.target.closest('[data-toggle-sync-mode]')) {
+      state.syncScroll.mode = state.syncScroll.mode === 'proportional' ? 'section' : 'proportional';
+      showToast(`Sync Scroll mode: ${state.syncScroll.mode === 'proportional' ? 'Proportional' : 'Heading Section Lock'}`);
+      renderAll();
+      return;
+    }
+
+    // Click inside any pane focuses that pane smoothly
+    const paneLeaf = e.target.closest('.pane-leaf');
+    if (paneLeaf) {
+      const pid = Number(paneLeaf.dataset.paneLeaf);
+      if (state.workspace.focusedPane !== pid) {
+        state.workspace.focusedPane = pid;
+        renderAll();
+      }
+      return;
+    }
+
+    // Outline jump
+    const outlineJump = e.target.closest('[data-jump-block]');
+    if (outlineJump) {
+      const blockIdx = outlineJump.dataset.jumpBlock;
+      const leaf = focusedLeaf();
+      const target = document.querySelector(`.pane-leaf[data-pane-leaf="${leaf.paneId}"] [data-edit-block="${blockIdx}"]`);
+      if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      return;
+    }
+
+    // Search scope / jump
+    const scopeBtn = e.target.closest('[data-search-scope]');
+    if (scopeBtn) {
+      state.searchScope = scopeBtn.dataset.searchScope;
+      renderLeftDrawer();
+      return;
+    }
+
+    const searchJump = e.target.closest('[data-search-jump-doc]');
+    if (searchJump) {
+      const docId = searchJump.dataset.searchJumpDoc;
+      const blockIdx = searchJump.dataset.searchJumpBlock;
+      openDocInPane(state.workspace.focusedPane, docId);
+      requestAnimationFrame(() => {
+        const leaf = focusedLeaf();
+        const target = document.querySelector(`.pane-leaf[data-pane-leaf="${leaf.paneId}"] [data-edit-block="${blockIdx}"]`);
+        if (target) target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      });
+      return;
+    }
+
+    // Spelling resolve
+    const spellBtn = e.target.closest('[data-spell-resolve]');
+    if (spellBtn) {
+      const id = spellBtn.dataset.spellResolve;
+      const item = state.spellingIssues.find(s => s.id === id);
+      state.spellingIssues = state.spellingIssues.filter(s => s.id !== id);
+      showToast(spellBtn.dataset.spellAction === 'accept' ? `Added "${item?.word}" to glossary` : `Ignored "${item?.word}"`);
+      renderLeftDrawer();
+      return;
+    }
+
+    // File menu actions
+    const fileAct = e.target.closest('[data-file-action]');
+    if (fileAct) {
+      const act = fileAct.dataset.fileAction;
+      closeAllPopovers();
+      if (act === 'new-chapter') addNewChapter();
+      else if (act === 'save-active') {
+        const d = activeDocOfPane(focusedLeaf());
+        if (d) { d.dirty = false; showToast(`Saved ${d.title}`); renderAll(); }
+      } else if (act === 'save-all') {
+        Object.values(DOCUMENTS).forEach(d => { d.dirty = false; });
+        showToast('Saved all manuscript chapters');
+        renderAll();
+      } else if (act === 'compile') {
+        state.compileOpen = true;
+        renderAll();
+      } else if (act === 'split-v') {
+        splitFocusedPane('vertical');
+      }
+      return;
+    }
+  });
+
+  function addNewChapter() {
+    const id = `ch-new-${nextNewDocNum++}`;
+    const title = `Untitled Scene ${nextNewDocNum - 11}`;
+    DOCUMENTS[id] = makeDoc(id, title, 'chapter', 'outline', 420, [
+      { type: 'h1', text: title },
+      { type: 'p', text: 'Begin drafting directly on the paper sheet. Word counts in the Binder, Part rollup, and Manuscript progress bar update as you type.' },
+    ], true);
+    BINDER.parts[1].collapsed = false;
+    BINDER.parts[1].chapters.push(id);
+    openDocInPane(state.workspace.focusedPane, id);
+    showToast(`Created "${title}" in Part II`);
+  }
+
+  /* =========================================================================
+     Top Bar & Static Button Wiring
+     ========================================================================= */
+  document.getElementById('sidebar-collapse-btn').addEventListener('click', () => {
+    state.sidebarOpen = false;
+    renderAll();
+  });
+  document.getElementById('titlebar-expand-sidebar').addEventListener('click', () => {
+    state.sidebarOpen = true;
+    renderAll();
+  });
+  document.getElementById('add-chapter-btn').addEventListener('click', addNewChapter);
+  document.getElementById('file-menu-btn').addEventListener('click', (e) => openFileMenu(e.currentTarget));
+  document.getElementById('popover-backdrop').addEventListener('click', closeAllPopovers);
+
+  document.getElementById('btn-split-v').addEventListener('click', () => splitFocusedPane('vertical'));
+  document.getElementById('btn-split-h').addEventListener('click', () => splitFocusedPane('horizontal'));
+  document.getElementById('btn-swap-panes').addEventListener('click', swapFocusedParentSplit);
+  document.getElementById('btn-equalize').addEventListener('click', equalizeAllSplits);
+
+  function toggleSyncScroll() {
+    if (paneCount() < 2) {
+      splitFocusedPane('vertical', 'note-01');
+    }
+    state.compileOpen = false;
+    state.syncScroll.enabled = !state.syncScroll.enabled;
+    showToast(state.syncScroll.enabled
+      ? 'Synchronized Scroll ON — scroll either sheet to glide together'
+      : 'Synchronized Scroll OFF');
+    renderAll();
+  }
+  document.getElementById('btn-sync-scroll').addEventListener('click', toggleSyncScroll);
+
+  document.getElementById('preset-dual').addEventListener('click', () => {
+    loadDualPreset();
+    showToast('Dual Split · Draft Ch. 4 beside Greenwich Field Notes');
+    renderAll();
+  });
+  document.getElementById('preset-triple').addEventListener('click', () => {
+    loadTriplePreset();
+    showToast('Triple Pane · Draft + Field Notes + French Original');
+    renderAll();
+  });
+  document.getElementById('preset-stress').addEventListener('click', () => {
+    loadStressTabsPreset();
+    showToast('11 tabs loaded · Hover tabs (0 px width shift) or click ▾ overflow');
+    renderAll();
+    scrollActiveTabIntoView(state.workspace.focusedPane);
+  });
+
+  function toggleRationale(force = null) {
+    state.rationaleOpen = force !== null ? force : !state.rationaleOpen;
+    document.getElementById('rationale-drawer').classList.toggle('open', state.rationaleOpen);
+    const btn = document.getElementById('toggle-rationale-btn');
+    btn.classList.toggle('active', state.rationaleOpen);
+    btn.setAttribute('aria-expanded', String(state.rationaleOpen));
+    setTimeout(updateAllTabStrips, 240);
+  }
+  document.getElementById('toggle-rationale-btn').addEventListener('click', () => toggleRationale());
+  document.getElementById('close-rationale-btn').addEventListener('click', () => toggleRationale(false));
+
+  // Keyboard shortcuts
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      closeAllPopovers();
+      if (state.compileOpen) {
+        state.compileOpen = false;
+        renderAll();
+      }
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key === '\\') {
+      e.preventDefault();
+      splitFocusedPane('vertical');
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      const d = activeDocOfPane(focusedLeaf());
+      if (d) {
+        d.dirty = false;
+        showToast(`Saved ${d.title}`);
+        renderAll();
+      }
+    }
+  });
+
+  window.addEventListener('resize', () => {
+    updateAllTabStrips();
+  });
+
+  /* =========================================================================
+     Boot Default Dual-Split Editorial Workbench
+     ========================================================================= */
+  loadDualPreset();
+  renderAll();
+})();
+</script>
+</body>
+</html>

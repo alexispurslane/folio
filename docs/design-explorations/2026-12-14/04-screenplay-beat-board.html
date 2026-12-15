@@ -1,0 +1,4029 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="paper-light" data-view="split">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Folio — Screenplay Beat Board, Index Cards &amp; Pacing Ribbon</title>
+  <style>
+    /* =========================================================================
+       1. FOLIO EXACT THEME PALETTES (crates/folio-ui/src/theme.rs)
+       ========================================================================= */
+    :root,
+    [data-theme="paper-light"] {
+      --paper: #FBF9F6;
+      --paper-recessed: #F4F2EC;
+      --chrome-bg: #F2F0EB;
+      --ink: #1C1917;
+      --muted-ink: #6A645D;
+      --dimmed-ink: #B7B1A8;
+      --accent: #1D4ED8;
+      --on-accent: #FFFFFF;
+      --selection: #E0EBFD;
+      --search-match: #FEEE8A;
+      --search-focus-match: #FCCD41;
+      --search-minimap-pill: rgba(216, 134, 14, 0.96);
+      --code-bg: #EFECE5;
+      --border: #E3DFD7;
+      --border-strong: #CEC8BC;
+      --caret: #1D4ED8;
+      --spell-error: rgba(213, 50, 50, 0.92);
+
+      --flag-todo: #B86D06;
+      --flag-todo-bg: rgba(216, 134, 14, 0.11);
+      --flag-critique: #2563DA;
+      --flag-critique-bg: rgba(37, 99, 218, 0.10);
+      --flag-synopsis: #1B836E;
+      --flag-synopsis-bg: rgba(27, 131, 110, 0.10);
+      --flag-alt: #7E47BF;
+      --flag-omitted: #6A645D;
+
+      /* Subtle time-of-day rhythm tones calibrated to Paper Light */
+      --tod-day-fill: #E7D8B5;
+      --tod-day-fg: #5F420D;
+      --tod-twilight-fill: #DFC7B8;
+      --tod-twilight-fg: #663019;
+      --tod-night-fill: #C6CEDC;
+      --tod-night-fg: #263653;
+      --tod-cont-fill: #D8D6CF;
+      --tod-cont-fg: #44403A;
+
+      --hover-tint: rgba(28, 25, 23, 0.045);
+      --active-tint: rgba(28, 25, 23, 0.08);
+      --card-edge: rgba(28, 25, 23, 0.05);
+      --sheet-shadow: 0 12px 32px rgba(28, 25, 23, 0.12);
+      --drag-shadow: 0 14px 28px rgba(28, 25, 23, 0.14);
+      --scrim: rgba(28, 25, 23, 0.18);
+      --scrollbar-thumb: rgba(106, 100, 93, 0.28);
+      --scrollbar-thumb-hover: rgba(106, 100, 93, 0.48);
+    }
+
+    [data-theme="warm-sepia"] {
+      --paper: #F6F0E2;
+      --paper-recessed: #EFE8D9;
+      --chrome-bg: #EDE5D4;
+      --ink: #2A2017;
+      --muted-ink: #776857;
+      --dimmed-ink: #BCAF9B;
+      --accent: #9A3412;
+      --on-accent: #FDFBF7;
+      --selection: #EBDAC0;
+      --search-match: #FADF85;
+      --search-focus-match: #EEB938;
+      --search-minimap-pill: rgba(195, 116, 14, 0.96);
+      --code-bg: #EBE2CE;
+      --border: #DBD0BA;
+      --border-strong: #C5B69B;
+      --caret: #9A3412;
+      --spell-error: rgba(195, 46, 37, 0.92);
+
+      --flag-todo: #A35E08;
+      --flag-todo-bg: rgba(195, 116, 14, 0.13);
+      --flag-critique: #2555B8;
+      --flag-critique-bg: rgba(37, 85, 184, 0.10);
+      --flag-synopsis: #186F5D;
+      --flag-synopsis-bg: rgba(24, 111, 93, 0.11);
+      --flag-alt: #6E3DA8;
+      --flag-omitted: #776857;
+
+      --tod-day-fill: #E4CFA3;
+      --tod-day-fg: #664611;
+      --tod-twilight-fill: #DFBBA3;
+      --tod-twilight-fg: #7D3318;
+      --tod-night-fill: #C3BFAF;
+      --tod-night-fg: #3A342B;
+      --tod-cont-fill: #D5CBB7;
+      --tod-cont-fg: #54493C;
+
+      --hover-tint: rgba(42, 32, 23, 0.05);
+      --active-tint: rgba(42, 32, 23, 0.09);
+      --card-edge: rgba(42, 32, 23, 0.06);
+      --sheet-shadow: 0 12px 32px rgba(42, 32, 23, 0.15);
+      --drag-shadow: 0 14px 28px rgba(42, 32, 23, 0.17);
+      --scrim: rgba(42, 32, 23, 0.22);
+      --scrollbar-thumb: rgba(119, 104, 87, 0.30);
+      --scrollbar-thumb-hover: rgba(119, 104, 87, 0.50);
+    }
+
+    [data-theme="dark-ink"] {
+      --paper: #17181B;
+      --paper-recessed: #121316;
+      --chrome-bg: #1E2024;
+      --ink: #E9E7E2;
+      --muted-ink: #9A9DA7;
+      --dimmed-ink: #555863;
+      --accent: #6EADFC;
+      --on-accent: #0D1117;
+      --selection: #283955;
+      --search-match: #785D19;
+      --search-focus-match: #B78820;
+      --search-minimap-pill: rgba(241, 183, 53, 0.96);
+      --code-bg: #23252B;
+      --border: #2F323A;
+      --border-strong: #434754;
+      --caret: #6EADFC;
+      --spell-error: rgba(241, 105, 105, 0.95);
+
+      --flag-todo: #F1B735;
+      --flag-todo-bg: rgba(241, 183, 53, 0.14);
+      --flag-critique: #74B4FC;
+      --flag-critique-bg: rgba(116, 180, 252, 0.14);
+      --flag-synopsis: #53C9AD;
+      --flag-synopsis-bg: rgba(83, 201, 173, 0.14);
+      --flag-alt: #B68AF0;
+      --flag-omitted: #9A9DA7;
+
+      --tod-day-fill: #4B4027;
+      --tod-day-fg: #E9CE92;
+      --tod-twilight-fill: #4A332C;
+      --tod-twilight-fg: #E8B5A2;
+      --tod-night-fill: #273142;
+      --tod-night-fg: #AFC4E8;
+      --tod-cont-fill: #2E313A;
+      --tod-cont-fg: #C0C4CE;
+
+      --hover-tint: rgba(233, 231, 226, 0.055);
+      --active-tint: rgba(233, 231, 226, 0.10);
+      --card-edge: rgba(0, 0, 0, 0.35);
+      --sheet-shadow: 0 14px 36px rgba(0, 0, 0, 0.48);
+      --drag-shadow: 0 16px 32px rgba(0, 0, 0, 0.55);
+      --scrim: rgba(0, 0, 0, 0.44);
+      --scrollbar-thumb: rgba(154, 157, 167, 0.26);
+      --scrollbar-thumb-hover: rgba(154, 157, 167, 0.46);
+    }
+
+    [data-theme="oled-black"] {
+      --paper: #000000;
+      --paper-recessed: #060607;
+      --chrome-bg: #0B0B0C;
+      --ink: #EEEEF0;
+      --muted-ink: #9497A1;
+      --dimmed-ink: #4D5059;
+      --accent: #74B4FF;
+      --on-accent: #05070A;
+      --selection: #203353;
+      --search-match: #6B5214;
+      --search-focus-match: #B78820;
+      --search-minimap-pill: rgba(245, 186, 56, 0.96);
+      --code-bg: #111215;
+      --border: #25262A;
+      --border-strong: #393B42;
+      --caret: #74B4FF;
+      --spell-error: rgba(245, 105, 105, 0.95);
+
+      --flag-todo: #F5BA38;
+      --flag-todo-bg: rgba(245, 186, 56, 0.15);
+      --flag-critique: #74B4FF;
+      --flag-critique-bg: rgba(116, 180, 255, 0.15);
+      --flag-synopsis: #53C9AD;
+      --flag-synopsis-bg: rgba(83, 201, 173, 0.15);
+      --flag-alt: #B68AF0;
+      --flag-omitted: #9497A1;
+
+      --tod-day-fill: #3E341D;
+      --tod-day-fg: #EBD198;
+      --tod-twilight-fill: #3D2821;
+      --tod-twilight-fg: #ECB9A6;
+      --tod-night-fill: #1C2638;
+      --tod-night-fg: #B2C8EE;
+      --tod-cont-fill: #202229;
+      --tod-cont-fg: #C1C5CF;
+
+      --hover-tint: rgba(238, 238, 240, 0.065);
+      --active-tint: rgba(238, 238, 240, 0.11);
+      --card-edge: rgba(255, 255, 255, 0.03);
+      --sheet-shadow: 0 14px 40px rgba(0, 0, 0, 0.78);
+      --drag-shadow: 0 16px 36px rgba(0, 0, 0, 0.85);
+      --scrim: rgba(0, 0, 0, 0.60);
+      --scrollbar-thumb: rgba(148, 151, 161, 0.24);
+      --scrollbar-thumb-hover: rgba(148, 151, 161, 0.44);
+    }
+
+    /* =========================================================================
+       2. BASE RESET & THEMED BROWSER SURFACES
+       ========================================================================= */
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    :root {
+      --font-ui: "iA Writer Quattro", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+      --font-script: "Courier Prime", "Courier New", Courier, ui-monospace, monospace;
+      --font-mono: "iA Writer Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      overflow: hidden;
+      background: var(--paper-recessed);
+      color: var(--ink);
+      font-family: var(--font-ui);
+      font-size: 13px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+      caret-color: var(--caret);
+    }
+
+    ::selection {
+      background: var(--selection);
+      color: var(--ink);
+    }
+
+    * {
+      scrollbar-width: thin;
+      scrollbar-color: var(--scrollbar-thumb) transparent;
+    }
+    *::-webkit-scrollbar {
+      width: 7px;
+      height: 7px;
+    }
+    *::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    *::-webkit-scrollbar-thumb {
+      background: var(--scrollbar-thumb);
+      border-radius: 99px;
+    }
+    *::-webkit-scrollbar-thumb:hover {
+      background: var(--scrollbar-thumb-hover);
+    }
+
+    button, input, textarea {
+      font: inherit;
+      color: inherit;
+    }
+
+    button {
+      background: none;
+      border: none;
+      padding: 0;
+      cursor: pointer;
+    }
+
+    button:focus-visible,
+    textarea:focus-visible,
+    [tabindex]:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 1px;
+    }
+
+    .tabular {
+      font-variant-numeric: tabular-nums;
+    }
+
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    /* =========================================================================
+       3. APP SHELL: TITLEBAR, PACING RIBBON, WORKBENCH, STATUS BAR
+       ========================================================================= */
+    .app-shell {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      width: 100vw;
+      background: var(--paper-recessed);
+    }
+
+    /* --- Titlebar (Folio chrome_bg rail) --- */
+    .titlebar {
+      flex: 0 0 auto;
+      min-height: 46px;
+      display: grid;
+      grid-template-columns: 1fr auto 1fr;
+      align-items: center;
+      gap: 12px;
+      padding: 6px 14px;
+      background: var(--chrome-bg);
+      border-bottom: 1px solid var(--border);
+      user-select: none;
+    }
+
+    .titlebar-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .folio-mark {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--muted-ink);
+      font-size: 12.5px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      padding-right: 4px;
+    }
+
+    .tab-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 5px 11px;
+      border-radius: 6px;
+      background: var(--paper);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      line-height: 1.25;
+      font-weight: 500;
+      color: var(--ink);
+      max-width: 240px;
+    }
+
+    .tab-pill-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .tab-dirty-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--accent);
+      flex: 0 0 auto;
+      opacity: 0;
+      transform: scale(0.6);
+      transition: opacity 160ms var(--ease-out), transform 160ms var(--ease-out);
+    }
+
+    .tab-dirty-dot.visible {
+      opacity: 1;
+      transform: scale(1);
+    }
+
+    .step-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+    }
+
+    /* Folio kit::icon_step_button (24x24 bordered step button, 14px SVG) */
+    .icon-step-btn {
+      width: 24px;
+      height: 24px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 5px;
+      background: var(--paper);
+      border: 1px solid var(--border);
+      color: var(--ink);
+      transition: background 140ms ease, border-color 140ms ease, opacity 140ms ease;
+    }
+
+    .icon-step-btn:hover:not(:disabled) {
+      background: var(--hover-tint);
+      border-color: var(--border-strong);
+    }
+
+    .icon-step-btn:disabled {
+      opacity: 0.36;
+      cursor: default;
+    }
+
+    /* Folio kit::segmented_control */
+    .segmented {
+      display: inline-flex;
+      align-items: center;
+      padding: 3px;
+      border-radius: 7px;
+      background: var(--paper-recessed);
+      border: 1px solid var(--border);
+      gap: 2px;
+    }
+
+    .segmented-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 10px;
+      border-radius: 5px;
+      border: 1px solid transparent;
+      font-size: 12px;
+      line-height: 1.2;
+      font-weight: 500;
+      color: var(--muted-ink);
+      transition: background 150ms var(--ease-out), color 150ms var(--ease-out), border-color 150ms var(--ease-out);
+      white-space: nowrap;
+    }
+
+    .segmented-btn:hover {
+      color: var(--ink);
+    }
+
+    .segmented-btn[aria-pressed="true"] {
+      background: var(--paper);
+      color: var(--ink);
+      box-shadow: 0 1px 0 var(--card-edge);
+      border-color: var(--border);
+    }
+
+    .titlebar-right {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+
+    /* Theme switcher */
+    .theme-switcher {
+      display: inline-flex;
+      align-items: center;
+      padding: 3px;
+      border-radius: 7px;
+      background: var(--paper-recessed);
+      border: 1px solid var(--border);
+      gap: 2px;
+    }
+
+    .theme-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 8px;
+      border-radius: 5px;
+      border: 1px solid transparent;
+      font-size: 11.5px;
+      line-height: 1.2;
+      font-weight: 500;
+      color: var(--muted-ink);
+      transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+      white-space: nowrap;
+    }
+
+    .theme-btn:hover {
+      color: var(--ink);
+    }
+
+    .theme-btn[aria-pressed="true"] {
+      background: var(--paper);
+      color: var(--ink);
+      border-color: var(--border);
+    }
+
+    .theme-swatch {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      border: 1px solid var(--border-strong);
+      flex: 0 0 auto;
+    }
+
+    /* Folio kit::secondary_button & subtle_button */
+    .btn-secondary {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 26px;
+      padding: 0 9px;
+      border-radius: 6px;
+      background: var(--paper);
+      border: 1px solid var(--border);
+      color: var(--ink);
+      font-size: 12px;
+      font-weight: 500;
+      white-space: nowrap;
+      transition: background 140ms ease, border-color 140ms ease;
+    }
+
+    .btn-secondary:hover {
+      border-color: var(--border-strong);
+      background: var(--hover-tint);
+    }
+
+    .btn-secondary[aria-expanded="true"] {
+      background: var(--selection);
+      color: var(--accent);
+      border-color: var(--accent);
+    }
+
+    .btn-subtle {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 24px;
+      padding: 0 7px;
+      border-radius: 5px;
+      color: var(--muted-ink);
+      font-size: 11.5px;
+      font-weight: 500;
+      white-space: nowrap;
+      transition: background 140ms ease, color 140ms ease;
+    }
+
+    .btn-subtle:hover {
+      background: var(--hover-tint);
+      color: var(--ink);
+    }
+
+    /* =========================================================================
+       4. QUIET PACING & CHARACTER BALANCE RIBBON (Embedded Utility Band)
+       ========================================================================= */
+    .pacing-ribbon {
+      flex: 0 0 auto;
+      background: var(--chrome-bg);
+      border-bottom: 1px solid var(--border);
+      user-select: none;
+    }
+
+    .ribbon-summary {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      min-height: 36px;
+      padding: 4px 14px;
+    }
+
+    .ribbon-summary-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+      flex-wrap: wrap;
+    }
+
+    .ribbon-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 24px;
+      padding: 0 6px 0 3px;
+      border-radius: 5px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink);
+      letter-spacing: -0.01em;
+      transition: background 140ms ease;
+    }
+
+    .ribbon-toggle:hover {
+      background: var(--hover-tint);
+    }
+
+    .ribbon-chevron {
+      transition: transform 180ms var(--ease-out);
+      color: var(--muted-ink);
+    }
+
+    .pacing-ribbon.collapsed .ribbon-chevron {
+      transform: rotate(-90deg);
+    }
+
+    .summary-metrics {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--muted-ink);
+      flex-wrap: wrap;
+    }
+
+    .metric-item {
+      display: inline-flex;
+      align-items: baseline;
+      gap: 4px;
+    }
+
+    .metric-strong {
+      color: var(--ink);
+      font-weight: 600;
+    }
+
+    .metric-sep {
+      width: 1px;
+      height: 11px;
+      background: var(--border-strong);
+    }
+
+    .ribbon-summary-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    /* Folio kit::accent_chip + match_stepper for active spotlight */
+    .spotlight-bar {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 6px 3px 10px;
+      border-radius: 6px;
+      background: var(--selection);
+      border: 1px solid var(--accent);
+      color: var(--accent);
+      font-size: 11.5px;
+      line-height: 1.25;
+      font-weight: 600;
+    }
+
+    .spotlight-bar[hidden] {
+      display: none;
+    }
+
+    .spotlight-meta {
+      font-weight: 500;
+      color: var(--ink);
+    }
+
+    .spotlight-step {
+      width: 20px;
+      height: 18px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 4px;
+      color: var(--accent);
+    }
+
+    .spotlight-step:hover {
+      background: var(--hover-tint);
+    }
+
+    .spotlight-clear {
+      height: 18px;
+      padding: 0 6px;
+      border-radius: 4px;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--accent);
+    }
+
+    .spotlight-clear:hover {
+      background: var(--hover-tint);
+    }
+
+    .ribbon-deck {
+      border-top: 1px solid var(--border);
+      padding: 8px 14px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+
+    .pacing-ribbon.collapsed .ribbon-deck {
+      display: none;
+    }
+
+    /* Track A: Act proportions + Proportional Scene Rhythm Strip */
+    .rhythm-track {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .act-bar-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .track-label {
+      width: 68px;
+      flex: 0 0 68px;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted-ink);
+      letter-spacing: 0.01em;
+    }
+
+    .act-proportions {
+      flex: 1;
+      display: flex;
+      gap: 3px;
+      height: 18px;
+      min-width: 0;
+    }
+
+    .act-prop-seg {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 0 7px;
+      border-radius: 4px;
+      background: var(--paper);
+      border: 1px solid var(--border);
+      font-size: 11px;
+      color: var(--muted-ink);
+      overflow: hidden;
+      white-space: nowrap;
+      transition: border-color 140ms ease, background 140ms ease;
+    }
+
+    .act-prop-seg:hover {
+      border-color: var(--border-strong);
+      color: var(--ink);
+    }
+
+    .act-prop-name {
+      font-weight: 600;
+      color: var(--ink);
+    }
+
+    .rhythm-strip-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .rhythm-strip {
+      flex: 1;
+      display: flex;
+      align-items: stretch;
+      gap: 2px;
+      height: 20px;
+      min-width: 0;
+      position: relative;
+    }
+
+    .rhythm-seg {
+      position: relative;
+      border-radius: 3px;
+      border: 1px solid transparent;
+      min-width: 8px;
+      transition: opacity 180ms var(--ease-out), transform 140ms var(--ease-out), border-color 140ms ease;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 10px;
+      font-weight: 600;
+      overflow: hidden;
+    }
+
+    .rhythm-seg.tod-day {
+      background: var(--tod-day-fill);
+      color: var(--tod-day-fg);
+    }
+    .rhythm-seg.tod-twilight {
+      background: var(--tod-twilight-fill);
+      color: var(--tod-twilight-fg);
+    }
+    .rhythm-seg.tod-night {
+      background: var(--tod-night-fill);
+      color: var(--tod-night-fg);
+    }
+    .rhythm-seg.tod-cont {
+      background: var(--tod-cont-fill);
+      color: var(--tod-cont-fg);
+    }
+
+    /* Subtle bottom tick distinguishing EXT. from INT. scenes */
+    .rhythm-seg.is-ext::after {
+      content: "";
+      position: absolute;
+      left: 3px;
+      right: 3px;
+      bottom: 2px;
+      height: 2px;
+      border-radius: 1px;
+      background: currentColor;
+      opacity: 0.65;
+    }
+
+    .rhythm-seg:hover {
+      border-color: var(--ink);
+      z-index: 2;
+    }
+
+    .rhythm-seg.active-scene {
+      border-color: var(--accent);
+      box-shadow: inset 0 0 0 1px var(--accent);
+    }
+
+    .rhythm-seg.dimmed {
+      opacity: 0.24;
+    }
+
+    .rhythm-legend {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      flex-shrink: 0;
+      font-size: 11px;
+      color: var(--muted-ink);
+    }
+
+    .legend-key {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .legend-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 2px;
+    }
+
+    .legend-ext {
+      width: 11px;
+      height: 9px;
+      border-radius: 2px;
+      background: var(--paper);
+      border: 1px solid var(--border-strong);
+      position: relative;
+    }
+
+    .legend-ext::after {
+      content: "";
+      position: absolute;
+      left: 2px;
+      right: 2px;
+      bottom: 1px;
+      height: 2px;
+      background: var(--muted-ink);
+    }
+
+    /* Track B: Character & Location Chips */
+    .entity-track {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .entity-cluster {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+
+    .entity-divider {
+      width: 1px;
+      height: 18px;
+      background: var(--border-strong);
+      flex: 0 0 auto;
+    }
+
+    .entity-chip {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 25px;
+      padding: 0 8px;
+      border-radius: 5px;
+      background: var(--paper);
+      border: 1px solid var(--border);
+      font-size: 11.5px;
+      color: var(--ink);
+      overflow: hidden;
+      transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+    }
+
+    .entity-chip:hover {
+      border-color: var(--border-strong);
+      background: var(--hover-tint);
+    }
+
+    .entity-chip[aria-pressed="true"] {
+      background: var(--selection);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    .entity-chip-name {
+      font-weight: 600;
+      letter-spacing: 0.01em;
+    }
+
+    .entity-chip-stat {
+      font-size: 11px;
+      color: var(--muted-ink);
+    }
+
+    .entity-chip[aria-pressed="true"] .entity-chip-stat {
+      color: var(--accent);
+      opacity: 0.9;
+    }
+
+    .entity-chip-meter {
+      position: absolute;
+      left: 0;
+      bottom: 0;
+      height: 2px;
+      background: var(--accent);
+      opacity: 0.45;
+      pointer-events: none;
+    }
+
+    .entity-chip[aria-pressed="true"] .entity-chip-meter {
+      opacity: 0.95;
+    }
+
+    /* =========================================================================
+       5. WORKBENCH LAYOUT (Beat Board, Script Page, Split Pane)
+       ========================================================================= */
+    .workbench {
+      flex: 1 1 auto;
+      min-height: 0;
+      display: flex;
+      position: relative;
+      background: var(--paper-recessed);
+    }
+
+    .pane-board {
+      flex: 1 1 52%;
+      min-width: 0;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--paper-recessed);
+      overflow: hidden;
+    }
+
+    .pane-splitter {
+      flex: 0 0 5px;
+      cursor: col-resize;
+      position: relative;
+      background: transparent;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      z-index: 5;
+    }
+
+    .pane-splitter::before {
+      content: "";
+      width: 1px;
+      height: 100%;
+      background: var(--border);
+      transition: background 140ms ease, width 140ms ease;
+    }
+
+    .pane-splitter:hover::before,
+    .pane-splitter.dragging::before {
+      width: 2px;
+      background: var(--accent);
+    }
+
+    .pane-script {
+      flex: 1 1 48%;
+      min-width: 0;
+      min-height: 0;
+      overflow-y: auto;
+      background: var(--paper-recessed);
+      padding: 18px 20px 64px;
+      scroll-behavior: smooth;
+    }
+
+    [data-view="board"] .pane-script,
+    [data-view="board"] .pane-splitter {
+      display: none;
+    }
+    [data-view="board"] .pane-board {
+      flex: 1 1 100%;
+    }
+
+    [data-view="script"] .pane-board,
+    [data-view="script"] .pane-splitter {
+      display: none;
+    }
+    [data-view="script"] .pane-script {
+      flex: 1 1 100%;
+      padding: 24px 32px 80px;
+    }
+
+    /* --- Beat Board Surface --- */
+    .board-scroll {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow: auto;
+      padding: 16px 18px 40px;
+    }
+
+    /* Full Beat Board: horizontal Act / Sequence columns across desk */
+    [data-view="board"] .board-columns {
+      display: grid;
+      grid-template-columns: repeat(var(--col-count, 3), minmax(290px, 1fr));
+      gap: 16px;
+      align-items: start;
+      max-width: 1520px;
+      margin: 0 auto;
+    }
+
+    /* Split Mode: stacked Act bands with crisp 2-column card grid so zero horizontal scroll */
+    [data-view="split"] .board-columns {
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    .board-group {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .group-header {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 0 2px 7px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .group-title-wrap {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .group-title {
+      margin: 0;
+      font-size: 15.5px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      color: var(--ink);
+    }
+
+    .group-subtitle {
+      font-size: 12px;
+      color: var(--muted-ink);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .group-stats {
+      font-size: 11.5px;
+      color: var(--muted-ink);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    /* Cards container */
+    [data-view="board"] .card-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      min-height: 84px;
+    }
+
+    [data-view="split"] .card-list {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+      gap: 10px;
+      min-height: 76px;
+    }
+
+    /* --- Tactile Index Card (var(--paper) stock on var(--paper-recessed) desk) --- */
+    .scene-card {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      background: var(--paper);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      box-shadow: 0 1px 0 var(--card-edge);
+      transition: border-color 150ms var(--ease-out), opacity 180ms var(--ease-out), transform 160ms var(--ease-out), background 140ms ease;
+      cursor: grab;
+    }
+
+    .scene-card:active {
+      cursor: grabbing;
+    }
+
+    .scene-card:hover {
+      border-color: var(--border-strong);
+    }
+
+    .scene-card.selected:not(.dimmed) {
+      border-color: var(--accent);
+    }
+
+    .scene-card.selected:not(.dimmed) .card-head {
+      background: var(--selection);
+    }
+
+    .scene-card.dimmed {
+      opacity: 0.38;
+    }
+
+    [data-theme="dark-ink"] .scene-card.dimmed,
+    [data-theme="oled-black"] .scene-card.dimmed {
+      opacity: 0.44;
+    }
+
+    .scene-card.dimmed:hover {
+      opacity: 0.72;
+    }
+
+    .scene-card.omitted {
+      border-style: dashed;
+      background: var(--paper-recessed);
+    }
+
+    .scene-card.omitted .card-slugline,
+    .scene-card.omitted .card-synopsis-text {
+      color: var(--muted-ink);
+      text-decoration: line-through;
+      text-decoration-color: var(--dimmed-ink);
+    }
+
+    .scene-card.is-dragging {
+      opacity: 0.42;
+      transform: scale(0.985);
+    }
+
+    /* Drop insertion cues (before / after card, and empty column) */
+    .scene-card.drop-before {
+      box-shadow: 0 -3px 0 0 var(--accent);
+    }
+
+    .scene-card.drop-after {
+      box-shadow: 0 3px 0 0 var(--accent);
+    }
+
+    .group-drop-tail {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      height: 28px;
+      border-radius: 6px;
+      border: 1px dashed transparent;
+      font-size: 11px;
+      color: transparent;
+      transition: border-color 140ms ease, background 140ms ease, color 140ms ease, height 140ms ease;
+    }
+
+    .group-drop-tail.drag-over {
+      height: 36px;
+      border-color: var(--accent);
+      background: var(--selection);
+      color: var(--accent);
+      font-weight: 500;
+    }
+
+    .group-drop-tail.is-empty {
+      height: 68px;
+      border-color: var(--border);
+      color: var(--muted-ink);
+    }
+
+    .group-drop-tail.is-empty.drag-over {
+      border-color: var(--accent);
+      background: var(--selection);
+      color: var(--accent);
+    }
+
+    /* Card top ruled header (classic index-card hairline rule) */
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 10px;
+      border-bottom: 1px solid var(--border);
+      border-radius: 6px 6px 0 0;
+      font-size: 11px;
+      color: var(--muted-ink);
+      transition: background 140ms ease;
+    }
+
+    .card-head-left {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .scene-num {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+
+    .tod-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 1px 6px;
+      border-radius: 4px;
+      font-size: 10.5px;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+    }
+
+    .tod-badge.tod-day { background: var(--tod-day-fill); color: var(--tod-day-fg); }
+    .tod-badge.tod-twilight { background: var(--tod-twilight-fill); color: var(--tod-twilight-fg); }
+    .tod-badge.tod-night { background: var(--tod-night-fill); color: var(--tod-night-fg); }
+    .tod-badge.tod-cont { background: var(--tod-cont-fill); color: var(--tod-cont-fg); }
+
+    .card-head-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      white-space: nowrap;
+      font-size: 11px;
+    }
+
+    .card-eighths {
+      font-weight: 600;
+      color: var(--ink);
+    }
+
+    .card-body {
+      padding: 9px 10px 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      flex: 1;
+    }
+
+    .card-slugline {
+      font-family: var(--font-script);
+      font-size: 12.5px;
+      font-weight: 700;
+      line-height: 1.3;
+      color: var(--ink);
+      text-align: left;
+      padding: 0;
+      letter-spacing: 0.01em;
+    }
+
+    .card-slugline:hover {
+      color: var(--accent);
+    }
+
+    .card-synopsis-wrap {
+      position: relative;
+      min-height: 36px;
+    }
+
+    .group-header.drag-over {
+      border-bottom-color: var(--accent);
+      background: var(--selection);
+      border-radius: 5px 5px 0 0;
+      padding: 4px 6px 7px;
+      margin: -4px -4px 0;
+    }
+
+    .card-synopsis-text {
+      width: 100%;
+      text-align: left;
+      font-size: 12.5px;
+      line-height: 1.44;
+      color: var(--muted-ink);
+      padding: 3px 4px;
+      margin: -3px -4px;
+      border-radius: 4px;
+      cursor: text;
+      transition: background 120ms ease, color 120ms ease;
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .card-synopsis-edit-cue {
+      flex: 0 0 auto;
+      margin-top: 2px;
+      opacity: 0;
+      color: var(--muted-ink);
+      transition: opacity 130ms ease;
+    }
+
+    .card-synopsis-text:hover .card-synopsis-edit-cue,
+    .card-synopsis-text:focus-visible .card-synopsis-edit-cue {
+      opacity: 0.9;
+    }
+
+    .card-synopsis-text:hover {
+      background: var(--hover-tint);
+      color: var(--ink);
+    }
+
+    .card-synopsis-placeholder {
+      color: var(--dimmed-ink);
+      font-style: italic;
+    }
+
+    .card-synopsis-editor {
+      width: 100%;
+      min-height: 52px;
+      padding: 5px 7px;
+      border-radius: 5px;
+      border: 1px solid var(--accent);
+      background: var(--paper);
+      color: var(--ink);
+      font-size: 12.5px;
+      line-height: 1.44;
+      resize: vertical;
+      display: block;
+    }
+
+    .card-edit-hint {
+      font-size: 10.5px;
+      color: var(--muted-ink);
+      margin-top: 3px;
+      display: flex;
+      justify-content: space-between;
+    }
+
+    /* Card footer: cast chips, flags, keyboard reorder actions */
+    .card-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 6px 10px 7px;
+      border-top: 1px solid var(--border);
+      min-height: 32px;
+    }
+
+    .card-meta-tags {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+
+    .cast-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--paper-recessed);
+      border: 1px solid var(--border);
+      font-size: 10.5px;
+      font-weight: 500;
+      color: var(--muted-ink);
+      transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+    }
+
+    .cast-tag:hover {
+      color: var(--ink);
+      border-color: var(--border-strong);
+    }
+
+    .cast-tag.spotlighted {
+      background: var(--selection);
+      border-color: var(--accent);
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    .flag-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      font-size: 10px;
+      font-weight: 600;
+    }
+
+    .flag-pill.todo { background: var(--flag-todo-bg); color: var(--flag-todo); }
+    .flag-pill.critique { background: var(--flag-critique-bg); color: var(--flag-critique); }
+    .flag-pill.omitted { background: var(--hover-tint); color: var(--flag-omitted); border: 1px dashed var(--border-strong); }
+
+    .card-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      opacity: 0.45;
+      transition: opacity 140ms ease;
+      flex-shrink: 0;
+    }
+
+    .scene-card:hover .card-actions,
+    .scene-card:focus-within .card-actions,
+    .scene-card.selected .card-actions {
+      opacity: 1;
+    }
+
+    .card-act-btn {
+      width: 21px;
+      height: 21px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 4px;
+      color: var(--muted-ink);
+      transition: background 120ms ease, color 120ms ease;
+    }
+
+    .card-act-btn:hover:not(:disabled) {
+      background: var(--hover-tint);
+      color: var(--ink);
+    }
+
+    .card-act-btn:disabled {
+      opacity: 0.25;
+      cursor: default;
+    }
+
+    /* =========================================================================
+       6. COURIER PRIME SCRIPT PAGE (Authentic Folio Document Surface)
+       ========================================================================= */
+    .script-sheet {
+      max-width: 700px;
+      margin: 0 auto;
+      background: var(--paper);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 40px 48px 72px;
+      min-height: 100%;
+    }
+
+    /* Singleton inline BlockData::DocumentMetadata card */
+    .metadata-card {
+      padding: 14px 16px;
+      margin-bottom: 28px;
+      border-radius: 6px;
+      background: var(--paper-recessed);
+      border: 1px solid var(--border);
+      font-family: var(--font-ui);
+    }
+
+    .metadata-top {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 4px;
+    }
+
+    .metadata-title {
+      margin: 0;
+      font-family: var(--font-script);
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      color: var(--ink);
+    }
+
+    .metadata-badge {
+      font-size: 11px;
+      color: var(--muted-ink);
+    }
+
+    .metadata-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px 18px;
+      font-size: 12px;
+      color: var(--muted-ink);
+    }
+
+    .metadata-row strong {
+      color: var(--ink);
+      font-weight: 500;
+    }
+
+    /* Script Act Divider (# ACT I heading in BlockSumTree) */
+    .script-act-heading {
+      font-family: var(--font-ui);
+      font-size: 11.5px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--muted-ink);
+      padding: 18px 0 8px;
+      margin: 14px 0 12px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+    }
+
+    .script-act-heading:first-of-type {
+      margin-top: 0;
+      padding-top: 0;
+    }
+
+    /* Screenplay Pagination Hairline Guide (ScreenplayPaginationWorker) */
+    .page-break-guide {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin: 16px -18px;
+      user-select: none;
+    }
+
+    .page-break-line {
+      flex: 1;
+      height: 1px;
+      border-top: 1px dashed var(--border-strong);
+    }
+
+    .page-break-label {
+      font-family: var(--font-script);
+      font-size: 11px;
+      color: var(--muted-ink);
+      padding: 0 4px;
+    }
+
+    /* Script Scene Container */
+    .script-scene {
+      position: relative;
+      padding: 8px 10px;
+      margin: 0 -10px 10px;
+      border-radius: 5px;
+      font-family: var(--font-script);
+      font-size: 13.5px;
+      line-height: 1.35;
+      transition: background 160ms ease, opacity 180ms ease;
+    }
+
+    .script-scene:hover {
+      background: var(--hover-tint);
+    }
+
+    .script-scene.selected:not(.dimmed-scene) {
+      background: var(--selection);
+      background: color-mix(in srgb, var(--selection) 42%, transparent);
+    }
+
+    .script-scene.dimmed-scene {
+      color: var(--dimmed-ink);
+    }
+
+    .script-scene.omitted-scene {
+      opacity: 0.48;
+      border: 1px dashed var(--border-strong);
+      padding: 10px 12px;
+      margin: 8px -12px 14px;
+    }
+
+    .script-omitted-banner {
+      font-family: var(--font-ui);
+      font-size: 10.5px;
+      font-weight: 600;
+      color: var(--muted-ink);
+      margin-bottom: 6px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .script-scene-header-row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      margin-top: 6px;
+      margin-bottom: 10px;
+    }
+
+    .sp-scene-heading {
+      font-weight: 700;
+      text-transform: uppercase;
+      position: relative;
+    }
+
+    .sp-scene-gutter-num {
+      position: absolute;
+      left: -32px;
+      width: 24px;
+      text-align: right;
+      font-size: 11px;
+      font-weight: 400;
+      color: var(--dimmed-ink);
+      user-select: none;
+    }
+
+    .sp-scene-synopsis-pill {
+      font-family: var(--font-ui);
+      font-size: 11px;
+      line-height: 1.3;
+      color: var(--flag-synopsis);
+      background: var(--paper-recessed);
+      border: 1px solid var(--border);
+      padding: 2px 7px;
+      border-radius: 4px;
+      max-width: 44%;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      flex-shrink: 1;
+    }
+
+    /* Authentic US Letter Screenplay Proportions (from folio-typo/src/screenplay.rs)
+       SceneHeading/Action/Shot: 0% left, 0% right
+       Character: 36.7% left
+       Parenthetical: 26.7% left, 31.7% right
+       Dialogue: 16.7% left, 25.0% right
+       Transition: right-aligned
+    */
+    .sp-block {
+      transition: color 180ms var(--ease-out), opacity 180ms var(--ease-out);
+    }
+
+    .sp-block.dimmed-block {
+      color: var(--dimmed-ink);
+    }
+
+    .sp-block.spotlight-turn {
+      color: var(--ink);
+    }
+
+    .sp-action {
+      margin: 0 0 11px 0;
+    }
+
+    .sp-shot {
+      margin: 10px 0 11px 0;
+      text-transform: uppercase;
+    }
+
+    .sp-character {
+      margin: 11px 0 0 36.7%;
+      text-transform: uppercase;
+    }
+
+    .sp-parenthetical {
+      margin: 0 28% 0 26.7%;
+    }
+
+    .sp-dialogue {
+      margin: 0 22% 11px 16.7%;
+    }
+
+    .sp-transition {
+      margin: 10px 0 10px 0;
+      text-align: right;
+      text-transform: uppercase;
+    }
+
+    /* Dual Dialogue (side-by-side two-column layout) */
+    .sp-dual-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 24px;
+      margin: 11px 0;
+    }
+
+    .sp-dual-col .sp-character {
+      margin: 0 0 0 22%;
+    }
+
+    .sp-dual-col .sp-parenthetical {
+      margin: 0 10% 0 12%;
+    }
+
+    .sp-dual-col .sp-dialogue {
+      margin: 0 4% 0 4%;
+    }
+
+    .sp-dual-tag {
+      font-family: var(--font-ui);
+      font-size: 10px;
+      color: var(--muted-ink);
+      margin-left: 6px;
+      font-weight: 500;
+      vertical-align: middle;
+    }
+
+    /* =========================================================================
+       7. FLOATING RHYTHM TOOLTIP
+       ========================================================================= */
+    .rhythm-tooltip {
+      position: fixed;
+      z-index: 60;
+      pointer-events: none;
+      padding: 6px 9px;
+      border-radius: 6px;
+      background: var(--paper);
+      border: 1px solid var(--border-strong);
+      box-shadow: var(--sheet-shadow);
+      font-size: 11.5px;
+      color: var(--ink);
+      max-width: 280px;
+      opacity: 0;
+      transform: translateY(2px);
+      transition: opacity 110ms ease, transform 110ms ease;
+    }
+
+    .rhythm-tooltip.visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    .rhythm-tooltip-slug {
+      font-family: var(--font-script);
+      font-weight: 700;
+      font-size: 11.5px;
+      margin-bottom: 2px;
+    }
+
+    .rhythm-tooltip-meta {
+      color: var(--muted-ink);
+      font-size: 11px;
+    }
+
+    /* =========================================================================
+       8. COLLAPSIBLE DESIGN RATIONALE SHEET
+       ========================================================================= */
+    .rationale-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 80;
+      background: var(--scrim);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 200ms var(--ease-out);
+    }
+
+    .rationale-backdrop.open {
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    .rationale-sheet {
+      position: fixed;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      width: min(560px, 94vw);
+      z-index: 90;
+      background: var(--paper);
+      border-left: 1px solid var(--border);
+      box-shadow: var(--sheet-shadow);
+      display: flex;
+      flex-direction: column;
+      transform: translateX(100%);
+      transition: transform 240ms var(--ease-out);
+    }
+
+    .rationale-sheet.open {
+      transform: translateX(0);
+    }
+
+    .rationale-header {
+      flex: 0 0 auto;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+      background: var(--chrome-bg);
+    }
+
+    .rationale-header h2 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+    }
+
+    .rationale-body {
+      flex: 1 1 auto;
+      overflow-y: auto;
+      padding: 20px 22px 36px;
+      font-size: 13px;
+      line-height: 1.55;
+      color: var(--ink);
+    }
+
+    .rationale-body h3 {
+      margin: 22px 0 8px;
+      font-size: 14px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: var(--ink);
+    }
+
+    .rationale-body h3:first-child {
+      margin-top: 0;
+    }
+
+    .rationale-body p {
+      margin: 0 0 10px;
+      color: var(--muted-ink);
+    }
+
+    .rationale-body code {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--code-bg);
+      color: var(--ink);
+    }
+
+    .arch-diagram {
+      margin: 12px 0 16px;
+      padding: 14px;
+      border-radius: 8px;
+      background: var(--paper-recessed);
+      border: 1px solid var(--border);
+    }
+
+    .arch-diagram svg {
+      width: 100%;
+      height: auto;
+      display: block;
+    }
+
+    .rationale-table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 10px 0 16px;
+      font-size: 12px;
+    }
+
+    .rationale-table th,
+    .rationale-table td {
+      text-align: left;
+      padding: 7px 8px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+
+    .rationale-table th {
+      font-weight: 600;
+      color: var(--ink);
+      background: var(--paper-recessed);
+    }
+
+    .rationale-table td {
+      color: var(--muted-ink);
+    }
+
+    .swatch-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 6px;
+      margin-top: 8px;
+    }
+
+    .swatch-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 8px;
+      border-radius: 5px;
+      background: var(--paper-recessed);
+      border: 1px solid var(--border);
+      font-size: 11.5px;
+    }
+
+    .swatch-chip {
+      width: 16px;
+      height: 16px;
+      border-radius: 4px;
+      border: 1px solid var(--border-strong);
+      flex: 0 0 auto;
+    }
+
+    /* =========================================================================
+       9. BOTTOM STATUS BAR (Folio HUD)
+       ========================================================================= */
+    .statusbar {
+      flex: 0 0 28px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 0 14px;
+      background: var(--chrome-bg);
+      border-top: 1px solid var(--border);
+      font-size: 11.5px;
+      color: var(--muted-ink);
+      user-select: none;
+    }
+
+    .status-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .status-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--flag-synopsis);
+      flex: 0 0 auto;
+    }
+
+    .status-center {
+      color: var(--muted-ink);
+      white-space: nowrap;
+    }
+
+    .status-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      white-space: nowrap;
+      color: var(--ink);
+    }
+
+    /* =========================================================================
+       10. RESPONSIVE BREAKPOINTS
+       ========================================================================= */
+    @media (max-width: 1180px) {
+      .theme-label {
+        display: none;
+      }
+      .status-center {
+        display: none;
+      }
+    }
+
+    @media (max-width: 920px) {
+      .titlebar {
+        grid-template-columns: auto 1fr auto;
+      }
+      .folio-mark span {
+        display: none;
+      }
+      [data-view="split"] .workbench {
+        flex-direction: column;
+      }
+      [data-view="split"] .pane-splitter {
+        display: none;
+      }
+      [data-view="split"] .pane-board {
+        flex: 0 0 48%;
+        border-bottom: 1px solid var(--border);
+      }
+      [data-view="split"] .pane-script {
+        flex: 1 1 52%;
+      }
+      .script-sheet {
+        padding: 28px 24px 56px;
+      }
+      .sp-scene-gutter-num {
+        display: none;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- ==================== TITLEBAR ==================== -->
+    <header class="titlebar" role="banner">
+      <div class="titlebar-left">
+        <div class="folio-mark" aria-label="Folio">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2.5" y="1.75" width="11" height="12.5" rx="1.75" />
+            <path d="M5.5 5.25h5M5.5 8h5M5.5 10.75h3" />
+          </svg>
+          <span>Folio</span>
+        </div>
+
+        <div class="tab-pill" title="The Glass Observatory.folio">
+          <span class="tab-pill-name">The Glass Observatory.folio</span>
+          <span id="dirtyDot" class="tab-dirty-dot" aria-label="Unsaved changes"></span>
+        </div>
+
+        <div class="step-group" role="group" aria-label="History">
+          <button id="undoBtn" class="icon-step-btn" type="button" title="Undo (Ctrl+Z)" aria-label="Undo" disabled>
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4.5 6.5H10a3.5 3.5 0 1 1 0 7H7.5" />
+              <path d="M6.5 4 4 6.5 6.5 9" />
+            </svg>
+          </button>
+          <button id="redoBtn" class="icon-step-btn" type="button" title="Redo (Ctrl+Shift+Z)" aria-label="Redo" disabled>
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M11.5 6.5H6a3.5 3.5 0 1 0 0 7h2.5" />
+              <path d="M9.5 4 12 6.5 9.5 9" />
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- View Projection Toggle -->
+      <nav class="segmented" role="group" aria-label="Screenplay view mode">
+        <button class="segmented-btn" type="button" data-view-btn="script" aria-pressed="false">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="2" width="10" height="12" rx="1.5" />
+            <path d="M5.5 5.5h5M5.5 8h4M5.5 10.5h3" />
+          </svg>
+          <span>Script Page</span>
+        </button>
+        <button class="segmented-btn" type="button" data-view-btn="split" aria-pressed="true">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2" y="2.5" width="12" height="11" rx="1.5" />
+            <path d="M8 2.5v11" />
+          </svg>
+          <span>Split</span>
+        </button>
+        <button class="segmented-btn" type="button" data-view-btn="board" aria-pressed="false">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2" y="2.5" width="3.5" height="5" rx="1" />
+            <rect x="6.25" y="2.5" width="3.5" height="7" rx="1" />
+            <rect x="10.5" y="2.5" width="3.5" height="4.5" rx="1" />
+            <rect x="2" y="9" width="3.5" height="4.5" rx="1" />
+            <rect x="10.5" y="8.5" width="3.5" height="5" rx="1" />
+          </svg>
+          <span>Beat Board</span>
+        </button>
+      </nav>
+
+      <div class="titlebar-right">
+        <!-- 4-Theme Switcher (Exact Folio PaperTheme Presets) -->
+        <div class="theme-switcher" role="group" aria-label="Paper theme">
+          <button class="theme-btn" type="button" data-theme-btn="paper-light" aria-pressed="true" title="Paper Light">
+            <span class="theme-swatch" style="background:#FBF9F6"></span>
+            <span class="theme-label">Paper Light</span>
+          </button>
+          <button class="theme-btn" type="button" data-theme-btn="warm-sepia" aria-pressed="false" title="Warm Sepia">
+            <span class="theme-swatch" style="background:#F6F0E2"></span>
+            <span class="theme-label">Warm Sepia</span>
+          </button>
+          <button class="theme-btn" type="button" data-theme-btn="dark-ink" aria-pressed="false" title="Dark Ink">
+            <span class="theme-swatch" style="background:#17181B"></span>
+            <span class="theme-label">Dark Ink</span>
+          </button>
+          <button class="theme-btn" type="button" data-theme-btn="oled-black" aria-pressed="false" title="OLED Black">
+            <span class="theme-swatch" style="background:#000000"></span>
+            <span class="theme-label">OLED Black</span>
+          </button>
+        </div>
+
+        <button id="rationaleBtn" class="btn-secondary" type="button" aria-expanded="false" aria-controls="rationaleSheet">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="8" cy="8" r="6" />
+            <path d="M8 7.25v3.5M8 5.25h.01" />
+          </svg>
+          <span>Design Rationale</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- ==================== QUIET PACING & CHARACTER BALANCE RIBBON ==================== -->
+    <section id="pacingRibbon" class="pacing-ribbon" aria-label="Pacing and Character Balance">
+      <div class="ribbon-summary">
+        <div class="ribbon-summary-left">
+          <button id="ribbonToggle" class="ribbon-toggle" type="button" aria-expanded="true" aria-controls="ribbonDeck">
+            <svg class="ribbon-chevron" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4.5 6.25 8 9.75l3.5-3.5" />
+            </svg>
+            <span>Pacing Ribbon</span>
+          </button>
+
+          <div id="summaryMetrics" class="summary-metrics tabular"></div>
+        </div>
+
+        <div class="ribbon-summary-right">
+          <!-- Active Spotlight Match Stepper -->
+          <div id="spotlightBar" class="spotlight-bar" hidden>
+            <span id="spotlightLabel"></span>
+            <span id="spotlightMeta" class="spotlight-meta tabular"></span>
+            <button id="spotlightPrev" class="spotlight-step" type="button" title="Previous matching scene" aria-label="Previous matching scene">
+              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 4 6 8l4 4" /></svg>
+            </button>
+            <button id="spotlightNext" class="spotlight-step" type="button" title="Next matching scene" aria-label="Next matching scene">
+              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4" /></svg>
+            </button>
+            <button id="spotlightClear" class="spotlight-clear" type="button">Clear</button>
+          </div>
+
+          <div id="groupModeWrap" class="segmented" role="group" aria-label="Group cards by">
+            <button class="segmented-btn" type="button" data-group-btn="act" aria-pressed="true">Acts</button>
+            <button class="segmented-btn" type="button" data-group-btn="sequence" aria-pressed="false">Sequences</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="ribbonDeck" class="ribbon-deck">
+        <!-- Row 1: Act Pacing & Scene Day/Night + Int/Ext Rhythm Strip -->
+        <div class="rhythm-track">
+          <div class="act-bar-row">
+            <span class="track-label">Structure</span>
+            <div id="actProportions" class="act-proportions tabular"></div>
+          </div>
+          <div class="rhythm-strip-row">
+            <span class="track-label">Rhythm</span>
+            <div id="rhythmStrip" class="rhythm-strip" role="list" aria-label="Scene rhythm timeline"></div>
+            <div class="rhythm-legend" aria-hidden="true">
+              <span class="legend-key"><span class="legend-dot" style="background:var(--tod-day-fill)"></span>Day</span>
+              <span class="legend-key"><span class="legend-dot" style="background:var(--tod-twilight-fill)"></span>Dusk/Dawn</span>
+              <span class="legend-key"><span class="legend-dot" style="background:var(--tod-night-fill)"></span>Night</span>
+              <span class="legend-key"><span class="legend-ext"></span>EXT</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Row 2: Cast Dialogue Balance + Location Chips -->
+        <div class="entity-track">
+          <div class="entity-cluster">
+            <span class="track-label">Cast</span>
+            <div id="castChips" class="entity-cluster" role="group" aria-label="Filter by character"></div>
+          </div>
+          <span class="entity-divider" aria-hidden="true"></span>
+          <div class="entity-cluster">
+            <span class="track-label">Locations</span>
+            <div id="locationChips" class="entity-cluster" role="group" aria-label="Filter by location"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== WORKBENCH (BEAT BOARD + SCRIPT PAGE) ==================== -->
+    <main class="workbench" id="workbench">
+      <!-- Beat Board Pane -->
+      <section id="boardPane" class="pane-board" aria-label="Screenplay Beat Board">
+        <div class="board-scroll" id="boardScroll">
+          <div id="boardColumns" class="board-columns"></div>
+        </div>
+      </section>
+
+      <!-- Draggable Split Divider -->
+      <div id="paneSplitter" class="pane-splitter" role="separator" aria-orientation="vertical" aria-label="Resize split panes" tabindex="0"></div>
+
+      <!-- Courier Prime Script Sheet -->
+      <section id="scriptPane" class="pane-script" aria-label="Courier Prime Script Sheet">
+        <article id="scriptSheet" class="script-sheet"></article>
+      </section>
+    </main>
+
+    <!-- ==================== STATUS BAR ==================== -->
+    <footer class="statusbar" role="contentinfo">
+      <div class="status-left">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span id="statusMessage">Ready — drag scene cards or use arrow controls to reorder BlockSumTree ranges live</span>
+      </div>
+      <div class="status-center">
+        Drag cards or press Alt+Arrows · Click synopsis to edit · Esc clears spotlight
+      </div>
+      <div id="statusCounters" class="status-right tabular"></div>
+    </footer>
+  </div>
+
+  <!-- Floating Rhythm Tooltip -->
+  <div id="rhythmTooltip" class="rhythm-tooltip" role="tooltip" aria-hidden="true"></div>
+
+  <!-- ==================== DESIGN RATIONALE SHEET ==================== -->
+  <div id="rationaleBackdrop" class="rationale-backdrop" aria-hidden="true"></div>
+  <aside id="rationaleSheet" class="rationale-sheet" aria-label="Design Rationale" aria-hidden="true">
+    <div class="rationale-header">
+      <h2>Design Rationale — Screenplay Beat Board &amp; Pacing Ribbon</h2>
+      <button id="rationaleClose" class="btn-subtle" type="button" aria-label="Close Design Rationale">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M4 4l8 8M12 4l-8 8" />
+        </svg>
+        <span>Close</span>
+      </button>
+    </div>
+
+    <div class="rationale-body">
+      <h3>One coherent model, zero parallel stores</h3>
+      <p>
+        Folio keeps screenwriting orthogonal with no document-level profile or screenplay mode. The Beat Board and Pacing Ribbon follow that exact rule: they are read-and-dispatch projections over the live <code>BlockSumTree</code>, appearing automatically when <code>BlockSummary::script_block_count &gt; 0</code>.
+      </p>
+      <p>
+        Each scene card represents a contiguous range from one <code>BlockData::Script { kind: SceneHeading }</code> to the next <code>SceneHeading</code> or Act heading. Reordering a card across Acts commits one atomic <code>DocumentBuffer::move_block_range</code> edit in <code>O(log B)</code>, preserving stable <code>BlockId</code> values and undo history.
+      </p>
+
+      <div class="arch-diagram" aria-label="Data flow from BlockSumTree through background workers to Beat Board and Script Page">
+        <svg viewBox="0 0 490 205" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <marker id="arrowHead" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M1 1.5L6.5 4L1 6.5" stroke="var(--muted-ink)" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+            </marker>
+          </defs>
+
+          <!-- Stock: BlockSumTree -->
+          <rect x="8" y="14" width="150" height="72" rx="6" fill="var(--paper)" stroke="var(--border-strong)" stroke-width="1" />
+          <text x="20" y="34" fill="var(--ink)" font-size="11" font-weight="600" font-family="var(--font-ui)">BlockSumTree</text>
+          <text x="20" y="51" fill="var(--muted-ink)" font-size="9.5" font-family="var(--font-mono)">BlockData::Script</text>
+          <text x="20" y="65" fill="var(--muted-ink)" font-size="9.5" font-family="var(--font-mono)"># Act Headings</text>
+          <text x="20" y="79" fill="var(--muted-ink)" font-size="9.5" font-family="var(--font-mono)">BlockAnnotations</text>
+
+          <!-- Hub -->
+          <rect x="184" y="28" width="108" height="44" rx="6" fill="var(--paper)" stroke="var(--border)" stroke-width="1" />
+          <text x="238" y="47" text-anchor="middle" fill="var(--ink)" font-size="10.5" font-weight="600" font-family="var(--font-ui)">DocumentIndexHub</text>
+          <text x="238" y="62" text-anchor="middle" fill="var(--muted-ink)" font-size="9" font-family="var(--font-mono)">O(1) Arc snapshot</text>
+
+          <!-- Workers -->
+          <rect x="318" y="8" width="164" height="38" rx="6" fill="var(--paper)" stroke="var(--border)" stroke-width="1" />
+          <text x="328" y="24" fill="var(--ink)" font-size="10.5" font-weight="600" font-family="var(--font-ui)">EntityIndexWorker</text>
+          <text x="328" y="38" fill="var(--muted-ink)" font-size="9" font-family="var(--font-mono)">Cast &amp; Location stats</text>
+
+          <rect x="318" y="54" width="164" height="38" rx="6" fill="var(--paper)" stroke="var(--border)" stroke-width="1" />
+          <text x="328" y="70" fill="var(--ink)" font-size="10.5" font-weight="600" font-family="var(--font-ui)">ScreenplayPaginationWorker</text>
+          <text x="328" y="84" fill="var(--muted-ink)" font-size="9" font-family="var(--font-mono)">55-line breaks &amp; 1/8 pp</text>
+
+          <!-- Views -->
+          <rect x="8" y="132" width="148" height="58" rx="6" fill="var(--selection)" stroke="var(--accent)" stroke-width="1" />
+          <text x="20" y="152" fill="var(--ink)" font-size="11" font-weight="600" font-family="var(--font-ui)">Beat Board Pane</text>
+          <text x="20" y="167" fill="var(--muted-ink)" font-size="9.5" font-family="var(--font-ui)">Cards, synopses, DnD</text>
+          <text x="20" y="181" fill="var(--accent)" font-size="9" font-family="var(--font-mono)">move_block_range()</text>
+
+          <rect x="172" y="132" width="148" height="58" rx="6" fill="var(--paper)" stroke="var(--border-strong)" stroke-width="1" />
+          <text x="184" y="152" fill="var(--ink)" font-size="11" font-weight="600" font-family="var(--font-ui)">Pacing Ribbon</text>
+          <text x="184" y="167" fill="var(--muted-ink)" font-size="9.5" font-family="var(--font-ui)">Act ratio, rhythm strip</text>
+          <text x="184" y="181" fill="var(--muted-ink)" font-size="9" font-family="var(--font-mono)">FocusFilter chips</text>
+
+          <rect x="336" y="132" width="146" height="58" rx="6" fill="var(--paper)" stroke="var(--border-strong)" stroke-width="1" />
+          <text x="348" y="152" fill="var(--ink)" font-size="11" font-weight="600" font-family="var(--font-ui)">Script Page (wgpu)</text>
+          <text x="348" y="167" fill="var(--muted-ink)" font-size="9.5" font-family="var(--font-ui)">Courier Prime canvas</text>
+          <text x="348" y="181" fill="var(--muted-ink)" font-size="9" font-family="var(--font-mono)">Page N hairlines</text>
+
+          <!-- Connectors -->
+          <path d="M158 50H182" stroke="var(--muted-ink)" stroke-width="1.2" marker-end="url(#arrowHead)" />
+          <path d="M292 44L316 28" stroke="var(--muted-ink)" stroke-width="1.2" marker-end="url(#arrowHead)" />
+          <path d="M292 56L316 72" stroke="var(--muted-ink)" stroke-width="1.2" marker-end="url(#arrowHead)" />
+
+          <!-- Return write path from Beat Board to BlockSumTree -->
+          <path d="M62 132V88" stroke="var(--accent)" stroke-width="1.2" stroke-dasharray="3 2" marker-end="url(#arrowHead)" />
+
+          <!-- Worker publish down to UI -->
+          <path d="M400 92V112H246V130" stroke="var(--muted-ink)" stroke-width="1.2" marker-end="url(#arrowHead)" />
+          <path d="M400 112H409V130" stroke="var(--muted-ink)" stroke-width="1.2" marker-end="url(#arrowHead)" />
+          <path d="M246 112H106V130" stroke="var(--muted-ink)" stroke-width="1.2" marker-end="url(#arrowHead)" />
+        </svg>
+      </div>
+
+      <h3>Layering onto Folio's existing subsystems</h3>
+      <table class="rationale-table">
+        <thead>
+          <tr>
+            <th>Surface Feature</th>
+            <th>Authoritative Folio Primitive</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Scene Index Cards &amp; Act Columns</td>
+            <td><code>BlockData::Script { kind: SceneHeading }</code> slices grouped under level-1 <code>#</code> Act headings (or level-2 <code>##</code> Sequence headings) in <code>BlockSumTree</code>.</td>
+          </tr>
+          <tr>
+            <td>Card Drag-and-Drop &amp; Keyboard Reorder</td>
+            <td><code>DocumentBuffer::move_block_range(start..end, dest)</code> commits one undoable tree splice and preserves <code>BlockId</code> identity across moves.</td>
+          </tr>
+          <tr>
+            <td>Inline Beat Synopsis</td>
+            <td>Reads and edits the scene heading's <code>BlockFlagKind::Synopsis</code> comment in <code>BlockAnnotations</code> (round-trips as Fountain <code>= synopsis</code> and strips on PDF/FDX export).</td>
+          </tr>
+          <tr>
+            <td>Non-Destructive Scene Omit</td>
+            <td>Toggles <code>BlockFlags::OMITTED</code> across the scene range; <code>BlockSummary::omitted_height_px</code> and <code>ScreenplayPaginationWorker</code> exclude omitted lines from page counts immediately.</td>
+          </tr>
+          <tr>
+            <td>Pacing &amp; 1/8-Page Totals</td>
+            <td>Consumes <code>ScreenplayPageBreakMap</code> from <code>ScreenplayPaginationWorker</code> (55 lines per US Letter page, exact keep-with-next and Dual Dialogue pairing).</td>
+          </tr>
+          <tr>
+            <td>Character &amp; Location Spotlight</td>
+            <td>Reads <code>CharacterStats</code> and <code>LocationStats</code> from <code>EntityIndexWorker</code> (<code>ArcSwap&lt;EntityIndexSnapshot&gt;</code>) and sets the pane's existing <code>FocusFilter</code> to dim non-matching blocks and cards in lockstep.</td>
+          </tr>
+          <tr>
+            <td>Split View &amp; Quiet Chrome</td>
+            <td>Uses Folio's existing <code>WorkspaceLayout</code> split panes, <code>kit::segmented_control</code>, <code>kit::tinted_band_surface</code>, and <code>kit::accent_chip</code> stepper grammar.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h3>Performance &amp; scaling invariants</h3>
+      <p>
+        Prose documents with <code>script_block_count == 0</code> hide the Beat Board switcher and Pacing Ribbon in <code>O(1)</code> and wake neither worker. On 650,000-block manuscripts, the Beat Board virtualizes visible card rows just like <code>UnifiedDocumentMap</code>, while <code>EntityIndexWorker</code> and <code>ScreenplayPaginationWorker</code> recompute off the UI thread over immutable snapshots.
+      </p>
+
+      <h3>Active theme tokens (<code>theme.rs</code>)</h3>
+      <div id="rationaleSwatches" class="swatch-grid"></div>
+    </div>
+  </aside>
+
+  <script>
+    (() => {
+      "use strict";
+
+      /* =======================================================================
+         1. AUTHENTIC ORIGINAL SCREENPLAY DATA ("THE GLASS OBSERVATORY")
+            Models Folio's flat BlockData::Script blocks grouped by # Act & ## Seq
+         ======================================================================= */
+      const ACTS = [
+        { id: "act-1", title: "Act I", subtitle: "The Drift" },
+        { id: "act-2", title: "Act II", subtitle: "The Echo" },
+        { id: "act-3", title: "Act III", subtitle: "Open Sky" }
+      ];
+
+      const SEQUENCES = [
+        { id: "seq-1", title: "Seq 1 · Arrival", subtitle: "Shutting down the ridge" },
+        { id: "seq-2", title: "Seq 2 · Verification", subtitle: "Ruling out interference" },
+        { id: "seq-3", title: "Seq 3 · Blackout", subtitle: "Fighting for the aperture" },
+        { id: "seq-4", title: "Seq 4 · First Light", subtitle: "Answering the pulse" }
+      ];
+
+      const INITIAL_SCENES = [
+        {
+          id: "blk_101",
+          actId: "act-1",
+          seqId: "seq-1",
+          intExt: "EXT",
+          location: "RIDGE ROAD",
+          timeOfDay: "DUSK",
+          synopsis: "Mara drives the snowbound switchbacks toward the silent white domes as Dispatch warns that the storm will cut the ridge off before midnight.",
+          flags: [],
+          omitted: false,
+          blocks: [
+            { type: "action", text: "A single ribbon of asphalt climbs through blue pine fog. Headlights sweep across frozen switchbacks toward three white geodesic domes perched on the granite crest." },
+            { type: "action", text: "Inside an aging station wagon, MARA VANCE (38) grips the wheel with wool-gloved hands. A clipped folder marked DECOMMISSION ORDER slides across the passenger seat." },
+            { type: "character", name: "DISPATCH", ext: "(RADIO)" },
+            { type: "dialogue", text: "Unit Four, barometric pressure just dropped twelve millibars at Timberline. You have maybe forty minutes before the gate drifts shut." },
+            { type: "character", name: "MARA" },
+            { type: "parenthetical", text: "(thumbing the mic)" },
+            { type: "dialogue", text: "Copy, Dispatch. Tell County Roads I only need one signature and the tape reels. I will be back below the treeline by nine." },
+            { type: "character", name: "DISPATCH", ext: "(RADIO)" },
+            { type: "dialogue", text: "Chen stopped answering check-ins at four. If he locked the upper dome again, do not climb the catwalk in this wind." },
+            { type: "action", text: "Mara glances up through the windshield. Through tearing cloud cover, the tallest glass slit in Dome One glows pale amber against the violet dusk." },
+            { type: "transition", text: "CUT TO:" }
+          ]
+        },
+        {
+          id: "blk_114",
+          actId: "act-1",
+          seqId: "seq-1",
+          intExt: "INT",
+          location: "CONTROL ROOM",
+          timeOfDay: "NIGHT",
+          synopsis: "Mara arrives with the closure order, but Chen refuses to power down Receiver Four until he logs one more anomalous pass across the northern horizon.",
+          flags: ["critique"],
+          omitted: false,
+          blocks: [
+            { type: "action", text: "Banks of warm phosphor scopes hum along a curved walnut desk. Paper chart rolls spill across the linoleum floor like unspooled ribbons." },
+            { type: "action", text: "TOMAS CHEN (54), wearing two sweaters under a frayed parka, leans over a thermal pen plotter. The airlock door clanks open. Snow gusts across his boots." },
+            { type: "character", name: "MARA" },
+            { type: "dialogue", text: "The heater in the mudroom is dead, Tomas. Dispatch thought you went down the service trail." },
+            { type: "character", name: "CHEN" },
+            { type: "parenthetical", text: "(without looking up)" },
+            { type: "dialogue", text: "Shut the inner latch. Drafts skew the cold-plate baseline." },
+            { type: "action", text: "Mara drops her satchel onto a vacant console and sets the decommission folder beside his coffee mug. Chen does not touch it." },
+            { type: "character", name: "MARA" },
+            { type: "dialogue", text: "The board voted Tuesday. Funding transfers to the Atacama array at midnight. My job is to pull the hard drives, seal the relays, and get you off this mountain before the storm buries us." },
+            { type: "character", name: "CHEN" },
+            { type: "dialogue", text: "Look at the ink, Mara. Not the memorandum." },
+            { type: "action", text: "He slides a fresh strip of graph paper toward her. Amid flat static noise stand three razor-sharp spikes spaced with surgical regularity." },
+            { type: "character", name: "MARA" },
+            { type: "dialogue", text: "Military relay bounce off the ridge ice. You saw the same ghost in November." },
+            { type: "character", name: "CHEN" },
+            { type: "parenthetical", text: "(quietly)" },
+            { type: "dialogue", text: "November never waited forty-seven seconds and then corrected for Earth's rotation." }
+          ]
+        },
+        {
+          id: "blk_129",
+          actId: "act-1",
+          seqId: "seq-1",
+          intExt: "INT",
+          location: "OBSERVATORY DOME",
+          timeOfDay: "NIGHT",
+          synopsis: "Inside the cavernous glass-slit dome, Mara hears the pulse resonate directly through the steel deck and realizes the signal is repeating on a prime cadence.",
+          flags: [],
+          omitted: false,
+          blocks: [
+            { type: "action", text: "A narrow steel catwalk rings the sixty-foot hemispherical shell. Wind booms against the locked exterior shutter like surf against a hull." },
+            { type: "action", text: "Mara follows Chen up the grating. Near the central receiver mast, a tiny brass speaker crackles with low-frequency snow." },
+            { type: "shot", text: "CLOSE ON THE WALL CHRONOMETER" },
+            { type: "action", text: "The red sweep hand ticks past :45. :46. :47." },
+            { type: "action", text: "A clean, hollow harmonic rings through the chamber—three crisp pulses, a pause, five pulses, another pause, seven. The handrail vibrates under Mara's bare palm." },
+            { type: "character", name: "MARA" },
+            { type: "parenthetical", text: "(barely audible)" },
+            { type: "dialogue", text: "Prime intervals. Three, five, seven. What azimuth is Dish Four parked on?" },
+            { type: "character", name: "CHEN" },
+            { type: "dialogue", text: "Zero-four-two. Straight into the empty wedge where no geostationary bird can hold orbit." },
+            { type: "character", name: "MARA" },
+            { type: "dialogue", text: "Could someone in the valley be spoofing our feed?" },
+            { type: "character", name: "CHEN" },
+            { type: "dialogue", text: "Only if they built a twenty-megawatt transmitter out past Jupiter. Now tell me if you still want to flip the breaker." },
+            { type: "transition", text: "DISSOLVE TO:" }
+          ]
+        },
+        {
+          id: "blk_144",
+          actId: "act-2",
+          seqId: "seq-2",
+          intExt: "EXT",
+          location: "RADIO DISH ARRAY",
+          timeOfDay: "NIGHT",
+          synopsis: "Braving freezing sleet, Mara and Chen chip rime ice off Receiver Four's feed horn and confirm the bearing holds even when they skew the dish manually.",
+          flags: [],
+          omitted: false,
+          blocks: [
+            { type: "action", text: "Six white parabolic dishes loom out of blowing sleet like giant cupped ears. Floodlights carve pale cones into the dark." },
+            { type: "action", text: "Mara braces her shoulder against the steel gantry ladder while Chen uses a wooden mallet to knock crystalline rime off the feed-horn shroud." },
+            { type: "character", name: "MARA" },
+            { type: "parenthetical", text: "(shouting over wind)" },
+            { type: "dialogue", text: "Slewing five degrees east! Watch the sidelobe meter!" },
+            { type: "action", text: "Hydraulics groan. Dish Four inches sideways against the gale. Chen's portable spectrum meter drops cleanly to dead floor static." },
+            { type: "character", name: "CHEN" },
+            { type: "dialogue", text: "Clean null! Zero bleed from the valley repeater!" },
+            { type: "action", text: "Mara reverses the toggle. The dish grinds back to zero-four-two. Instantly, the meter spikes three, five, seven, eleven." },
+            { type: "character", name: "MARA" },
+            { type: "dialogue", text: "Eleven. It added a prime." },
+            { type: "action", text: "A distant thudding rotor sound cuts across the ridge wind. Both of them squint downward—twin landing beacons pierce the storm fog above the helipad." }
+          ]
+        },
+        {
+          id: "blk_160",
+          actId: "act-2",
+          seqId: "seq-2",
+          intExt: "INT",
+          location: "CONTROL ROOM",
+          timeOfDay: "NIGHT",
+          synopsis: "Dr. Elena Solis arrives unannounced ahead of the storm with federal seal orders, locking the telemetry console and forbidding outside transmission.",
+          flags: ["todo"],
+          omitted: false,
+          blocks: [
+            { type: "action", text: "The airlock hisses open. DR. ELENA SOLIS (47), immaculate in an insulated charcoal coat, steps inside carrying an aluminum cryptographic case. Snow melts off her boots onto Chen's graph rolls." },
+            { type: "character", name: "SOLIS" },
+            { type: "dialogue", text: "Your automated alert hit the consortium relay forty minutes ago, Tomas. Next time you flag a Class-A narrowband anomaly, do not leave the county radio patched into the same bus." },
+            { type: "character", name: "MARA" },
+            { type: "dialogue", text: "Dr. Solis—who authorized a flight in whiteout ceilings? The closure order is under my signature." },
+            { type: "character", name: "SOLIS" },
+            { type: "parenthetical", text: "(unlatching her case)" },
+            { type: "dialogue", text: "Your closure order was superseded at seven o'clock. As of tonight, this station is an embargoed collection site. Nobody calls the valley. Nobody transmits." },
+            { type: "character", name: "CHEN" },
+            { type: "dialogue", text: "You cannot embargo an open sky. Anyone in Zurich or Chile with a twelve-meter dish will hear it by sunrise." },
+            { type: "character", name: "SOLIS" },
+            { type: "dialogue", text: "Not if the beam is narrow enough to sweep only this latitude. Which means whatever is out there is pointing directly at us—or directly at your calibration beacon." },
+            { type: "action", text: "Solis inserts a brass hardware key into the central recorder rack. The green telemetry LEDs switch cleanly to amber LOCKED." }
+          ]
+        },
+        {
+          id: "blk_176",
+          actId: "act-2",
+          seqId: "seq-2",
+          intExt: "INT",
+          location: "BUNKHOUSE",
+          timeOfDay: "NIGHT",
+          synopsis: "In a quiet midnight beat, Mara replays her pocket backup cassette and discovers the signal mirrors the exact harmonic signature of Chen's old calibration ping.",
+          flags: [],
+          omitted: false,
+          blocks: [
+            { type: "action", text: "A cedar-paneled dormitory lit by one brass desk lamp. Frost ferns crawl across the small double-glazed window." },
+            { type: "action", text: "Mara sits on the edge of a narrow cot with studio headphones clamped over her ears, rewinding a miniature analog tape deck. She taps a pencil against her knee—counting intervals." },
+            { type: "action", text: "A quiet knock. Chen steps in holding two tin mugs of steaming ginger tea and a dog-eared linen logbook." },
+            { type: "character", name: "CHEN" },
+            { type: "dialogue", text: "Solis thinks I left the transmitter armed by mistake." },
+            { type: "character", name: "MARA" },
+            { type: "parenthetical", text: "(slipping the headphones off)" },
+            { type: "dialogue", text: "You did not leave it armed by mistake. Listen to the decay tail on the seventh pulse." },
+            { type: "action", text: "She passes him the headset and presses PLAY. A faint watery shimmer follows each clear chime." },
+            { type: "character", name: "MARA" },
+            { type: "dialogue", text: "That shimmer is our own quartz clock drift from Tuesday's alignment test. It is not broadcasting into the dark, Tomas. It is answering your test tone." },
+            { type: "character", name: "CHEN" },
+            { type: "parenthetical", text: "(eyes brightening)" },
+            { type: "dialogue", text: "Then if Solis cuts power to the dome before the next pass, the conversation dies in the snow." },
+            { type: "character", name: "MARA" },
+            { type: "dialogue", text: "We only get one clean window before the storm peaks. Show me the manual shutter diagram." }
+          ]
+        },
+        {
+          id: "blk_193",
+          actId: "act-2",
+          seqId: "seq-3",
+          intExt: "INT",
+          location: "CONTROL ROOM",
+          timeOfDay: "CONTINUOUS",
+          synopsis: "Grid Line B blows during the gale; Mara and Chen argue over Solis in overlapping chaos as Solis initiates an emergency wipe of the raw telemetry buffer.",
+          flags: [],
+          omitted: false,
+          blocks: [
+            { type: "action", text: "A blinding blue arc cracks outside the frost-thick glass. Every overhead fluorescent dies. Emergency red wall lamps flicker to life across the consoles." },
+            { type: "action", text: "The backup diesel generator coughs once, twice, then catches with a low subterranean rumble. Solis stands over the recorder bay, finger hovering above the PURGE toggle." },
+            { type: "dual",
+              left: [
+                { type: "character", name: "MARA" },
+                { type: "parenthetical", text: "(lunging for the console)" },
+                { type: "dialogue", text: "Do not touch that buffer, Elena! You wipe the raw phase data and we can never prove the parallax!" }
+              ],
+              right: [
+                { type: "character", name: "CHEN" },
+                { type: "parenthetical", text: "(slamming the bus switch)" },
+                { type: "dialogue", text: "Grid B just took the dome motor offline—if we lose the analog spool now we have nothing left!" }
+              ]
+            },
+            { type: "character", name: "SOLIS" },
+            { type: "dialogue", text: "Protocol Four is non-negotiable! Unverified extraterrestrial telemetry does not leave an unsecured station during a grid collapse!" },
+            { type: "character", name: "MARA" },
+            { type: "dialogue", text: "Look at the phase shift! It already heard our clock drift—hiding the tape will not un-ring the bell!" },
+            { type: "action", text: "Solis hesitates for half a heartbeat. That half-heartbeat is all Mara needs. She snatches the manual crank key from the pegboard and sprints for the dome stairwell." },
+            { type: "transition", text: "SMASH CUT TO:" }
+          ]
+        },
+        {
+          id: "blk_209",
+          actId: "act-2",
+          seqId: "seq-3",
+          intExt: "INT",
+          location: "OBSERVATORY DOME",
+          timeOfDay: "NIGHT",
+          synopsis: "Under crimson emergency lamps, Mara climbs to the frozen upper gantry to hand-crank the shutter open while Solis confronts her at the catwalk rail.",
+          flags: [],
+          omitted: false,
+          blocks: [
+            { type: "action", text: "The dome interior swims in red backup light. Breath plumes in the sub-zero air. Thirty feet up, ice groans against the curved shutter teeth." },
+            { type: "action", text: "Mara reaches the upper catwalk, jams the iron crank into the reduction gearbox, and throws her whole body weight against the handle. Rust shrieks. Nothing budges." },
+            { type: "action", text: "Boots ring up the iron stairs behind her. Solis emerges onto the grating, winded, gripping the frost-rimmed rail." },
+            { type: "character", name: "SOLIS" },
+            { type: "dialogue", text: "You open that slit in eighty-knot gusts and the glass ribs could shear straight through the dish!" },
+            { type: "character", name: "MARA" },
+            { type: "parenthetical", text: "(straining against the wheel)" },
+            { type: "dialogue", text: "The shutter only needs eighteen inches! Enough for the optical tracker to verify the radio bearing!" },
+            { type: "action", text: "A deep metallic CRACK echoes overhead. Ice shears loose from the outer track. Slowly, agonizingly, a knife-thin wedge of starlit black sky opens above the storm cloud deck." },
+            { type: "character", name: "SOLIS" },
+            { type: "parenthetical", text: "(staring upward)" },
+            { type: "dialogue", text: "The storm eye is directly overhead." },
+            { type: "action", text: "From the brass speaker on the mast below: three pulses. Five. Seven. Eleven. Thirteen. Clearer than ever." }
+          ]
+        },
+        {
+          id: "blk_225",
+          actId: "act-3",
+          seqId: "seq-4",
+          intExt: "EXT",
+          location: "RADIO DISH ARRAY",
+          timeOfDay: "DAWN",
+          synopsis: "As pink alpenglow breaks over the cleared ridge, all six dishes pivot smoothly in unison to send a verified handshake while Dispatch hears the spike from the valley.",
+          flags: [],
+          omitted: false,
+          blocks: [
+            { type: "action", text: "The gale has vanished. Fresh powder blankets the ridge in quiet rose-gold alpenglow. Steam curls lazily from the generator exhaust stack." },
+            { type: "action", text: "In smooth, silent choreography, all six white parabolic dishes tilt upward in unison—locking onto the pale morning zenith." },
+            { type: "action", text: "Chen stands beside the perimeter fence with Mara's coat draped over his shoulders, holding the handheld transceiver while Mara monitors the optical array from the platform." },
+            { type: "character", name: "DISPATCH", ext: "(RADIO)" },
+            { type: "dialogue", text: "Unit Four, are you folks seeing this down here? Even our valley weather repeater just picked up a clean harmonic sweep." },
+            { type: "character", name: "MARA" },
+            { type: "parenthetical", text: "(smiling through chapped lips)" },
+            { type: "dialogue", text: "We see it, Dispatch. Log the timestamp at oh-six-fourteen and keep this frequency open." },
+            { type: "character", name: "CHEN" },
+            { type: "dialogue", text: "Sending the clean prime mirror now. Three, five, seven, eleven, thirteen... and seventeen." },
+            { type: "action", text: "A brief, crystalline silence settles over the snowfield. High above the pink horizon, contrails dissolve into spotless blue." }
+          ]
+        },
+        {
+          id: "blk_241",
+          actId: "act-3",
+          seqId: "seq-4",
+          intExt: "INT",
+          location: "OBSERVATORY DOME",
+          timeOfDay: "DAY",
+          synopsis: "Morning sun floods the glass dome as the thermal plotter traces an unmistakable structured reply; Solis yields her lock key and stands beside Mara and Chen.",
+          flags: ["critique"],
+          omitted: false,
+          blocks: [
+            { type: "action", text: "A clean blade of winter sunlight slices down through the open dome aperture, catching drifting dust motes over the central receiver mast." },
+            { type: "action", text: "Mara, Chen, and Solis stand shoulder to shoulder around the portable thermal plotter. Exactly forty-seven seconds after Chen's transmission, the stylus snaps to life." },
+            { type: "shot", text: "CLOSE ON THE GRAPH PAPER" },
+            { type: "action", text: "Not just seventeen—nineteen, twenty-three, and then a symmetrical geometric waveform that folds cleanly across the page grid." },
+            { type: "character", name: "CHEN" },
+            { type: "parenthetical", text: "(whispering)" },
+            { type: "dialogue", text: "It gave us back our own geometry. Corrected for refraction." },
+            { type: "action", text: "Solis watches the paper ribbon curl silently onto the steel grating. Slowly, she reaches into her coat pocket, withdraws the brass console lock key, and sets it in Mara's open palm." },
+            { type: "character", name: "SOLIS" },
+            { type: "dialogue", text: "Archive the raw spools under your name, Mara. Both copies. I will draft the clearance wire from the control room." },
+            { type: "character", name: "MARA" },
+            { type: "dialogue", text: "And the decommission order?" },
+            { type: "character", name: "SOLIS" },
+            { type: "parenthetical", text: "(a faint, tired smile)" },
+            { type: "dialogue", text: "Leave it in the snow." }
+          ]
+        },
+        {
+          id: "blk_257",
+          actId: "act-3",
+          seqId: "seq-4",
+          intExt: "EXT",
+          location: "RIDGE ROAD",
+          timeOfDay: "DAY",
+          synopsis: "Mara pauses at the turnout above the valley; behind her the observatory domes hum alive against the blue sky as she radios Dispatch to cancel the shutdown.",
+          flags: [],
+          omitted: false,
+          blocks: [
+            { type: "action", text: "Bright winter sun glints off fresh snowbanks along the ridge overlook. Mara stands beside her idling station wagon, looking back up the slope." },
+            { type: "action", text: "Above the pines, the glass observatory gleams crisp white against deep cobalt sky, its six dishes poised cleanly toward the zenith." },
+            { type: "action", text: "She reaches through the open window and lifts the county radio handset." },
+            { type: "character", name: "MARA" },
+            { type: "dialogue", text: "Dispatch, Unit Four. Tell County Roads to plow the upper switchbacks priority one. And tear up the shutdown ticket." },
+            { type: "character", name: "DISPATCH", ext: "(RADIO)" },
+            { type: "dialogue", text: "Copy that, Mara. Should I ask what changed?" },
+            { type: "character", name: "MARA" },
+            { type: "dialogue", text: "Just send up more chart paper. And better coffee." },
+            { type: "action", text: "She hangs up the mic, closes the door, and turns back toward the glowing glass domes as we—" },
+            { type: "transition", text: "FADE OUT." }
+          ]
+        },
+        {
+          id: "blk_271",
+          actId: "act-3",
+          seqId: "seq-4",
+          intExt: "INT",
+          location: "BUNKHOUSE",
+          timeOfDay: "DAY",
+          synopsis: "Alternate quiet denouement (boneyard): Chen packs the analog tapes into a lined cedar case while Mara signs the new shift log.",
+          flags: [],
+          omitted: true,
+          blocks: [
+            { type: "action", text: "Morning light slants across the bunkhouse table. Chen wraps three magnetic tape reels in wax paper and nests them inside a felt-lined cedar case." },
+            { type: "character", name: "CHEN" },
+            { type: "dialogue", text: "Digital disks rot in ten years. Magnetic oxide lasts a century if you keep it cool." },
+            { type: "character", name: "MARA" },
+            { type: "dialogue", text: "Good thing this ridge stays frozen nine months of the year." }
+          ]
+        }
+      ];
+
+      /* =======================================================================
+         2. APPLICATION STATE & HISTORY (Single Source of Truth)
+         ======================================================================= */
+      const LINES_PER_PAGE = 55; // Exact US Letter screenplay pagination (folio-typo)
+
+      const state = {
+        theme: "paper-light",
+        view: "split", // 'script' | 'split' | 'board'
+        groupBy: "act", // 'act' | 'sequence'
+        ribbonCollapsed: false,
+        rationaleOpen: false,
+        selectedSceneId: INITIAL_SCENES[0].id,
+        editingSceneId: null,
+        spotlight: null, // { kind: 'character' | 'location', value: string } | null
+        spotlightCursor: 0,
+        dirty: false,
+        scenes: structuredClone(INITIAL_SCENES),
+        undoStack: [],
+        redoStack: [],
+        dragSceneId: null
+      };
+
+      /* =======================================================================
+         3. SCREENPLAY PAGINATION & ENTITY INDEXING ENGINE
+            Mirrors ScreenplayPaginationWorker & EntityIndexWorker over state.scenes
+         ======================================================================= */
+      function wrapLines(text, maxChars) {
+        if (!text || !text.trim()) return 1;
+        const words = text.trim().split(/\s+/);
+        let lines = 1;
+        let len = 0;
+        for (const w of words) {
+          if (len === 0) {
+            len = w.length;
+          } else if (len + 1 + w.length <= maxChars) {
+            len += 1 + w.length;
+          } else {
+            lines += 1;
+            len = w.length;
+          }
+        }
+        return lines;
+      }
+
+      function computeBlockLines(block) {
+        switch (block.type) {
+          case "action": return 1 + wrapLines(block.text, 60);
+          case "shot": return 2 + wrapLines(block.text, 60);
+          case "character": return 2; // 1 blank line + cue
+          case "parenthetical": return wrapLines(block.text, 25);
+          case "dialogue": return wrapLines(block.text, 35);
+          case "transition": return 2;
+          case "dual": {
+            const leftH = block.left.reduce((acc, b) => acc + computeDualSubLines(b), 0);
+            const rightH = block.right.reduce((acc, b) => acc + computeDualSubLines(b), 0);
+            return 1 + Math.max(leftH, rightH);
+          }
+          default: return 1;
+        }
+      }
+
+      function computeDualSubLines(block) {
+        if (block.type === "character") return 1;
+        if (block.type === "parenthetical") return wrapLines(block.text, 18);
+        if (block.type === "dialogue") return wrapLines(block.text, 24);
+        return 1;
+      }
+
+      function formatEighths(lines) {
+        const totalEighths = Math.max(1, Math.round((lines / LINES_PER_PAGE) * 8));
+        const whole = Math.floor(totalEighths / 8);
+        const rem = totalEighths % 8;
+        if (whole === 0) return `${rem}/8`;
+        if (rem === 0) return `${whole}`;
+        return `${whole} ${rem}/8`;
+      }
+
+      function formatSlugline(scene) {
+        return `${scene.intExt}. ${scene.location} - ${scene.timeOfDay}`;
+      }
+
+      function todClass(tod) {
+        const t = tod.toUpperCase();
+        if (t === "DAY" || t === "MORNING") return "tod-day";
+        if (t === "DUSK" || t === "DAWN" || t === "EVENING" || t === "SUNSET") return "tod-twilight";
+        if (t === "CONTINUOUS" || t === "LATER" || t === "MOMENTS LATER") return "tod-cont";
+        return "tod-night";
+      }
+
+      function sceneCharacters(scene) {
+        const counts = new Map();
+        const addTurn = (blocks) => {
+          let currentSpeaker = null;
+          for (const b of blocks) {
+            if (b.type === "character") {
+              currentSpeaker = b.name.toUpperCase();
+              if (!counts.has(currentSpeaker)) {
+                counts.set(currentSpeaker, { lines: 0, words: 0, cues: 0 });
+              }
+              counts.get(currentSpeaker).cues += 1;
+            } else if (b.type === "dialogue" && currentSpeaker) {
+              const st = counts.get(currentSpeaker);
+              st.lines += wrapLines(b.text, 35);
+              st.words += b.text.trim().split(/\s+/).filter(Boolean).length;
+            } else if (b.type === "dual") {
+              addTurn(b.left);
+              addTurn(b.right);
+              currentSpeaker = null;
+            } else if (b.type !== "parenthetical") {
+              currentSpeaker = null;
+            }
+          }
+        };
+        addTurn(scene.blocks);
+        return counts;
+      }
+
+      function largestRemainderPcts(items) {
+        // Guarantees displayed Act / Sequence percentages always sum to 100%
+        const total = items.reduce((s, x) => s + x.value, 0);
+        if (total <= 0) return new Map(items.map(x => [x.id, 0]));
+        const raw = items.map(x => {
+          const exact = (x.value / total) * 100;
+          return { id: x.id, floor: Math.floor(exact), rem: exact - Math.floor(exact) };
+        });
+        let remainder = 100 - raw.reduce((s, r) => s + r.floor, 0);
+        const byRem = [...raw].sort((a, b) => b.rem - a.rem);
+        for (let i = 0; i < remainder; i++) {
+          byRem[i % byRem.length].floor += 1;
+        }
+        return new Map(raw.map(r => [r.id, r.floor]));
+      }
+
+      function computeDocumentMetrics() {
+        let cumulativeLines = 0;
+        let totalWords = 0;
+        let activeSceneCount = 0;
+        let omittedSceneCount = 0;
+        let intCount = 0;
+        let extCount = 0;
+        let dayCount = 0;
+        let nightCount = 0;
+
+        const actLines = new Map(ACTS.map(a => [a.id, { lines: 0, scenes: 0 }]));
+        const seqLines = new Map(SEQUENCES.map(s => [s.id, { lines: 0, scenes: 0 }]));
+        const castTotals = new Map();
+        const locTotals = new Map();
+        const sceneMeta = new Map();
+
+        // Keep scenes in canonical ordered presentation matching their group order
+        let activeNumber = 0;
+        for (const scene of state.scenes) {
+          const charMap = sceneCharacters(scene);
+          const speakers = Array.from(charMap.keys());
+
+          // Count scene lines & words
+          let sceneLines = 3; // SceneHeading + top spacing
+          let sceneWords = formatSlugline(scene).split(/\s+/).length;
+          const blockPageBreaks = new Map(); // blockIndex -> pageNum crossing
+
+          const startLine = cumulativeLines;
+          const startPage = Math.floor(startLine / LINES_PER_PAGE) + 1;
+
+          if (!scene.omitted) {
+            activeNumber += 1;
+            activeSceneCount += 1;
+            if (scene.intExt === "EXT") extCount += 1;
+            else intCount += 1;
+
+            const tc = todClass(scene.timeOfDay);
+            if (tc === "tod-day" || scene.timeOfDay === "DAWN") dayCount += 1;
+            else nightCount += 1;
+
+            // Check if SceneHeading itself starts on a new page after previous scene
+            let running = cumulativeLines;
+            const prevPage = Math.floor(Math.max(0, running - 1) / LINES_PER_PAGE) + 1;
+            const headingEndPage = Math.floor((running + 4) / LINES_PER_PAGE) + 1;
+            if (running > 0 && headingEndPage > prevPage) {
+              // Keep-with-next pushes SceneHeading cleanly to top of new page
+              running = (headingEndPage - 1) * LINES_PER_PAGE;
+              blockPageBreaks.set(-1, headingEndPage);
+            }
+            const realStartLine = running;
+            running += 3;
+
+            scene.blocks.forEach((b, idx) => {
+              const bl = computeBlockLines(b);
+              const beforeP = Math.floor(Math.max(0, running - 1) / LINES_PER_PAGE) + 1;
+              const afterP = Math.floor((running + bl - 1) / LINES_PER_PAGE) + 1;
+              if (afterP > beforeP) {
+                blockPageBreaks.set(idx, afterP);
+              }
+              running += bl;
+              sceneLines += bl;
+
+              if (b.type === "dual") {
+                for (const sub of [...b.left, ...b.right]) {
+                  if (sub.text) sceneWords += sub.text.trim().split(/\s+/).filter(Boolean).length;
+                }
+              } else if (b.text) {
+                sceneWords += b.text.trim().split(/\s+/).filter(Boolean).length;
+              } else if (b.name) {
+                sceneWords += 1;
+              }
+            });
+
+            cumulativeLines = running;
+            totalWords += sceneWords;
+
+            const aStat = actLines.get(scene.actId);
+            if (aStat) { aStat.lines += sceneLines; aStat.scenes += 1; }
+            const sStat = seqLines.get(scene.seqId);
+            if (sStat) { sStat.lines += sceneLines; sStat.scenes += 1; }
+
+            // EntityIndexWorker stats (non-omitted active scenes)
+            for (const [name, st] of charMap.entries()) {
+              if (!castTotals.has(name)) {
+                castTotals.set(name, { name, lines: 0, words: 0, cues: 0, scenes: 0 });
+              }
+              const ct = castTotals.get(name);
+              ct.lines += st.lines;
+              ct.words += st.words;
+              ct.cues += st.cues;
+              ct.scenes += 1;
+            }
+
+            const locKey = scene.location.toUpperCase();
+            if (!locTotals.has(locKey)) {
+              locTotals.set(locKey, { name: locKey, count: 0, intCount: 0, extCount: 0 });
+            }
+            const lt = locTotals.get(locKey);
+            lt.count += 1;
+            if (scene.intExt === "EXT") lt.extCount += 1;
+            else lt.intCount += 1;
+
+            sceneMeta.set(scene.id, {
+              sceneNumber: activeNumber,
+              lines: sceneLines,
+              eighthsLabel: formatEighths(sceneLines),
+              startPage: Math.floor(realStartLine / LINES_PER_PAGE) + 1,
+              speakers,
+              charMap,
+              blockPageBreaks
+            });
+          } else {
+            omittedSceneCount += 1;
+            scene.blocks.forEach((b) => { sceneLines += computeBlockLines(b); });
+            sceneMeta.set(scene.id, {
+              sceneNumber: null,
+              lines: sceneLines,
+              eighthsLabel: "Omitted",
+              startPage,
+              speakers,
+              charMap,
+              blockPageBreaks
+            });
+          }
+        }
+
+        const totalDialogueWords = Array.from(castTotals.values()).reduce((s, c) => s + c.words, 0) || 1;
+        const castList = Array.from(castTotals.values())
+          .map(c => ({ ...c, sharePct: Math.round((c.words / totalDialogueWords) * 100) }))
+          .sort((a, b) => b.words - a.words);
+
+        const locationList = Array.from(locTotals.values())
+          .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+
+        const totalPagesFloat = cumulativeLines / LINES_PER_PAGE;
+        const estMinutes = Math.max(1, Math.round(totalPagesFloat));
+        const totalPagesCount = Math.max(1, Math.floor((Math.max(1, cumulativeLines) - 1) / LINES_PER_PAGE) + 1);
+        const actPcts = largestRemainderPcts(ACTS.map(a => ({ id: a.id, value: actLines.get(a.id).lines })));
+        const seqPcts = largestRemainderPcts(SEQUENCES.map(s => ({ id: s.id, value: seqLines.get(s.id).lines })));
+
+        return {
+          totalLines: Math.max(1, cumulativeLines),
+          totalPagesEighths: formatEighths(Math.max(1, cumulativeLines)),
+          totalPagesCount,
+          estMinutes,
+          totalWords,
+          activeSceneCount,
+          omittedSceneCount,
+          intPct: activeSceneCount ? Math.round((intCount / activeSceneCount) * 100) : 0,
+          extPct: activeSceneCount ? 100 - Math.round((intCount / activeSceneCount) * 100) : 0,
+          dayPct: activeSceneCount ? Math.round((dayCount / activeSceneCount) * 100) : 0,
+          nightPct: activeSceneCount ? 100 - Math.round((dayCount / activeSceneCount) * 100) : 0,
+          actLines,
+          seqLines,
+          actPcts,
+          seqPcts,
+          castList,
+          locationList,
+          sceneMeta
+        };
+      }
+
+      function sceneMatchesSpotlight(scene, meta) {
+        if (!state.spotlight) return true;
+        if (state.spotlight.kind === "character") {
+          return meta.speakers.includes(state.spotlight.value);
+        }
+        if (state.spotlight.kind === "location") {
+          return scene.location.toUpperCase() === state.spotlight.value;
+        }
+        return true;
+      }
+
+      /* =======================================================================
+         4. MUTATIONS & ATOMIC UNDO/REDO (Mirrors DocumentBuffer)
+         ======================================================================= */
+      function pushUndo(label) {
+        state.undoStack.push({
+          label,
+          scenes: structuredClone(state.scenes)
+        });
+        if (state.undoStack.length > 40) state.undoStack.shift();
+        state.redoStack = [];
+        state.dirty = true;
+      }
+
+      function setStatus(msg) {
+        const el = document.getElementById("statusMessage");
+        if (el) el.textContent = msg;
+      }
+
+      function normalizeSceneOrderByGroup() {
+        // Keep state.scenes sorted in canonical Act I -> Act II -> Act III (or Sequence) order
+        // so the Script Page always matches the top-to-bottom / left-to-right Beat Board reading order.
+        const groups = state.groupBy === "act" ? ACTS : SEQUENCES;
+        const key = state.groupBy === "act" ? "actId" : "seqId";
+        const ordered = [];
+        for (const g of groups) {
+          for (const s of state.scenes) {
+            if (s[key] === g.id) ordered.push(s);
+          }
+        }
+        state.scenes = ordered;
+      }
+
+      function moveSceneTo(sceneId, targetGroupId, beforeSceneId = null) {
+        const fromIdx = state.scenes.findIndex(s => s.id === sceneId);
+        if (fromIdx === -1) return;
+        if (beforeSceneId === sceneId) return;
+
+        const key = state.groupBy === "act" ? "actId" : "seqId";
+        const groups = state.groupBy === "act" ? ACTS : SEQUENCES;
+        const targetGroup = groups.find(g => g.id === targetGroupId);
+        if (!targetGroup) return;
+
+        const moving = state.scenes[fromIdx];
+        const prevGroupId = moving[key];
+
+        // Check no-op move
+        const sameGroupScenes = state.scenes.filter(s => s[key] === targetGroupId);
+        if (prevGroupId === targetGroupId) {
+          const curLocalIdx = sameGroupScenes.findIndex(s => s.id === sceneId);
+          const targetLocalIdx = beforeSceneId
+            ? sameGroupScenes.findIndex(s => s.id === beforeSceneId)
+            : sameGroupScenes.length;
+          if (targetLocalIdx === curLocalIdx || targetLocalIdx === curLocalIdx + 1) return;
+        }
+
+        pushUndo(`Move ${formatSlugline(moving)}`);
+
+        const [extracted] = state.scenes.splice(fromIdx, 1);
+        extracted[key] = targetGroupId;
+
+        // If moving across Acts while grouped by Act, align sequence gracefully to target Act
+        if (state.groupBy === "act" && prevGroupId !== targetGroupId) {
+          if (targetGroupId === "act-1") extracted.seqId = "seq-1";
+          else if (targetGroupId === "act-2") extracted.seqId = "seq-2";
+          else if (targetGroupId === "act-3") extracted.seqId = "seq-4";
+        } else if (state.groupBy === "sequence" && prevGroupId !== targetGroupId) {
+          if (targetGroupId === "seq-1") extracted.actId = "act-1";
+          else if (targetGroupId === "seq-2" || targetGroupId === "seq-3") extracted.actId = "act-2";
+          else extracted.actId = "act-3";
+        }
+
+        if (beforeSceneId) {
+          const insertIdx = state.scenes.findIndex(s => s.id === beforeSceneId);
+          if (insertIdx !== -1) {
+            state.scenes.splice(insertIdx, 0, extracted);
+          } else {
+            state.scenes.push(extracted);
+          }
+        } else {
+          // Insert at end of targetGroupId
+          let lastIdx = -1;
+          state.scenes.forEach((s, i) => { if (s[key] === targetGroupId) lastIdx = i; });
+          if (lastIdx !== -1) {
+            state.scenes.splice(lastIdx + 1, 0, extracted);
+          } else {
+            state.scenes.push(extracted);
+          }
+        }
+
+        normalizeSceneOrderByGroup();
+        state.selectedSceneId = sceneId;
+        renderAll();
+        scrollScriptToScene(sceneId);
+        setStatus(`Moved "${formatSlugline(extracted)}" to ${targetGroup.title} via move_block_range — pages & pacing recalculated`);
+      }
+
+      function stepSceneWithinGroup(sceneId, delta) {
+        const key = state.groupBy === "act" ? "actId" : "seqId";
+        const scene = state.scenes.find(s => s.id === sceneId);
+        if (!scene) return;
+        const groupScenes = state.scenes.filter(s => s[key] === scene[key]);
+        const idx = groupScenes.findIndex(s => s.id === sceneId);
+        const targetIdx = idx + delta;
+        if (targetIdx < 0 || targetIdx >= groupScenes.length) return;
+
+        if (delta < 0) {
+          moveSceneTo(sceneId, scene[key], groupScenes[targetIdx].id);
+        } else {
+          const afterTarget = groupScenes[targetIdx + 1];
+          moveSceneTo(sceneId, scene[key], afterTarget ? afterTarget.id : null);
+        }
+      }
+
+      function stepSceneAcrossGroup(sceneId, groupDelta) {
+        const groups = state.groupBy === "act" ? ACTS : SEQUENCES;
+        const key = state.groupBy === "act" ? "actId" : "seqId";
+        const scene = state.scenes.find(s => s.id === sceneId);
+        if (!scene) return;
+        const gIdx = groups.findIndex(g => g.id === scene[key]);
+        const nextGIdx = gIdx + groupDelta;
+        if (nextGIdx < 0 || nextGIdx >= groups.length) return;
+        moveSceneTo(sceneId, groups[nextGIdx].id, null);
+      }
+
+      function toggleOmitScene(sceneId) {
+        const scene = state.scenes.find(s => s.id === sceneId);
+        if (!scene) return;
+        pushUndo(`${scene.omitted ? "Restore" : "Omit"} ${formatSlugline(scene)}`);
+        scene.omitted = !scene.omitted;
+        renderAll();
+        setStatus(
+          scene.omitted
+            ? `Marked "${formatSlugline(scene)}" as Omitted (BlockFlags::OMITTED) — excluded from page count`
+            : `Restored "${formatSlugline(scene)}" into active draft — pagination recalculated`
+        );
+      }
+
+      function commitSynopsis(sceneId, newText) {
+        const scene = state.scenes.find(s => s.id === sceneId);
+        state.editingSceneId = null;
+        if (!scene) { renderAll(); return; }
+        const cleaned = newText.trim();
+        if (cleaned !== scene.synopsis) {
+          pushUndo(`Edit synopsis for ${formatSlugline(scene)}`);
+          scene.synopsis = cleaned;
+          setStatus(`Updated BlockFlagKind::Synopsis for "${formatSlugline(scene)}"`);
+        }
+        renderAll();
+      }
+
+      function undo() {
+        if (!state.undoStack.length) return;
+        const entry = state.undoStack.pop();
+        state.redoStack.push({ label: entry.label, scenes: structuredClone(state.scenes) });
+        state.scenes = entry.scenes;
+        state.editingSceneId = null;
+        if (state.undoStack.length === 0) state.dirty = false;
+        renderAll();
+        setStatus(`Undid: ${entry.label}`);
+      }
+
+      function redo() {
+        if (!state.redoStack.length) return;
+        const entry = state.redoStack.pop();
+        state.undoStack.push({ label: entry.label, scenes: structuredClone(state.scenes) });
+        state.scenes = entry.scenes;
+        state.editingSceneId = null;
+        state.dirty = true;
+        renderAll();
+        setStatus(`Redid: ${entry.label}`);
+      }
+
+      /* =======================================================================
+         5. INLINE SVG HELPERS (Consistent 1.5px Stroke Grammar)
+         ======================================================================= */
+      function todIconSvg(tod) {
+        const tc = todClass(tod);
+        if (tc === "tod-day") {
+          return `<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 2v1.5M8 12.5V14M2 8h1.5M12.5 8H14M3.8 3.8l1.1 1.1M11.1 11.1l1.1 1.1M12.2 3.8l-1.1 1.1M4.9 11.1l-1.1 1.1"/></svg>`;
+        }
+        if (tc === "tod-twilight") {
+          return `<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M2.5 11.5h11M4.5 11.5a3.5 3.5 0 0 1 7 0M8 4v2M4 6.5l1.2 1.2M12 6.5l-1.2 1.2"/></svg>`;
+        }
+        if (tc === "tod-cont") {
+          return `<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h10M9.5 4.5 13 8l-3.5 3.5"/></svg>`;
+        }
+        return `<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.5 9.8A5 5 0 0 1 6.2 3.5a5 5 0 1 0 6.3 6.3Z"/></svg>`;
+      }
+
+      /* =======================================================================
+         6. RENDERERS: RIBBON, BEAT BOARD, SCRIPT PAGE, STATUS, RATIONALE
+         ======================================================================= */
+      function renderAll() {
+        const metrics = computeDocumentMetrics();
+        renderChromeState();
+        renderRibbon(metrics);
+        renderBeatBoard(metrics);
+        renderScriptSheet(metrics);
+        renderStatusCounters(metrics);
+        renderRationaleSwatches();
+      }
+
+      function renderChromeState() {
+        document.documentElement.setAttribute("data-theme", state.theme);
+        document.documentElement.setAttribute("data-view", state.view);
+
+        document.getElementById("dirtyDot").classList.toggle("visible", state.dirty);
+        document.getElementById("undoBtn").disabled = state.undoStack.length === 0;
+        document.getElementById("redoBtn").disabled = state.redoStack.length === 0;
+
+        document.querySelectorAll("[data-view-btn]").forEach(btn => {
+          btn.setAttribute("aria-pressed", String(btn.dataset.viewBtn === state.view));
+        });
+        document.querySelectorAll("[data-theme-btn]").forEach(btn => {
+          btn.setAttribute("aria-pressed", String(btn.dataset.themeBtn === state.theme));
+        });
+        document.querySelectorAll("[data-group-btn]").forEach(btn => {
+          btn.setAttribute("aria-pressed", String(btn.dataset.groupBtn === state.groupBy));
+        });
+
+        document.getElementById("groupModeWrap").style.display = state.view === "script" ? "none" : "inline-flex";
+
+        const ribbon = document.getElementById("pacingRibbon");
+        ribbon.classList.toggle("collapsed", state.ribbonCollapsed);
+        document.getElementById("ribbonToggle").setAttribute("aria-expanded", String(!state.ribbonCollapsed));
+      }
+
+      function renderRibbon(metrics) {
+        // 1. Summary metrics line
+        const summaryEl = document.getElementById("summaryMetrics");
+        summaryEl.innerHTML = `
+          <span class="metric-item"><span class="metric-strong">${metrics.totalPagesEighths} pp</span></span>
+          <span class="metric-sep" aria-hidden="true"></span>
+          <span class="metric-item"><span class="metric-strong">~${metrics.estMinutes} min</span></span>
+          <span class="metric-sep" aria-hidden="true"></span>
+          <span class="metric-item"><span class="metric-strong">${metrics.activeSceneCount}</span> scenes${metrics.omittedSceneCount ? ` (+${metrics.omittedSceneCount} omitted)` : ""}</span>
+          <span class="metric-sep" aria-hidden="true"></span>
+          <span class="metric-item">INT <span class="metric-strong">${metrics.intPct}%</span> / EXT <span class="metric-strong">${metrics.extPct}%</span></span>
+          <span class="metric-sep" aria-hidden="true"></span>
+          <span class="metric-item">DAY <span class="metric-strong">${metrics.dayPct}%</span> / NIGHT <span class="metric-strong">${metrics.nightPct}%</span></span>
+        `;
+
+        // 2. Spotlight stepper bar
+        const spotBar = document.getElementById("spotlightBar");
+        if (state.spotlight) {
+          const matching = state.scenes.filter(s => sceneMatchesSpotlight(s, metrics.sceneMeta.get(s.id)));
+          const activeMatches = matching.filter(s => !s.omitted);
+          let detail = `${activeMatches.length} ${activeMatches.length === 1 ? "scene" : "scenes"}`;
+          if (state.spotlight.kind === "character") {
+            const cStat = metrics.castList.find(c => c.name === state.spotlight.value);
+            if (cStat) detail += ` · ${cStat.lines} lines`;
+          }
+          document.getElementById("spotlightLabel").textContent = state.spotlight.value;
+          document.getElementById("spotlightMeta").textContent = detail;
+          spotBar.hidden = false;
+        } else {
+          spotBar.hidden = true;
+        }
+
+        // 3. Act / Sequence proportional bar
+        const groups = state.groupBy === "act" ? ACTS : SEQUENCES;
+        const mapRef = state.groupBy === "act" ? metrics.actLines : metrics.seqLines;
+        const pctMap = state.groupBy === "act" ? metrics.actPcts : metrics.seqPcts;
+        const actPropEl = document.getElementById("actProportions");
+        actPropEl.innerHTML = "";
+        for (const g of groups) {
+          const info = mapRef.get(g.id) || { lines: 0, scenes: 0 };
+          const pct = pctMap.get(g.id) || 0;
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "act-prop-seg";
+          btn.style.flex = `${Math.max(info.lines, 18)} 1 0`;
+          btn.title = `${g.title} (${g.subtitle}): ${info.scenes} active scenes · ${info.lines ? formatEighths(info.lines) : "0"} pp (${pct}%)`;
+          btn.innerHTML = `<span class="act-prop-name">${g.title}</span><span>${info.lines ? formatEighths(info.lines) + " pp · " : ""}${pct}%</span>`;
+          btn.addEventListener("click", () => scrollToGroup(g.id));
+          actPropEl.appendChild(btn);
+        }
+
+        // 4. Proportional Scene Rhythm Strip
+        const stripEl = document.getElementById("rhythmStrip");
+        stripEl.innerHTML = "";
+        for (const scene of state.scenes) {
+          if (scene.omitted) continue;
+          const meta = metrics.sceneMeta.get(scene.id);
+          const matches = sceneMatchesSpotlight(scene, meta);
+          const seg = document.createElement("button");
+          seg.type = "button";
+          seg.className = [
+            "rhythm-seg",
+            todClass(scene.timeOfDay),
+            scene.intExt === "EXT" ? "is-ext" : "",
+            scene.id === state.selectedSceneId ? "active-scene" : "",
+            !matches ? "dimmed" : ""
+          ].filter(Boolean).join(" ");
+          seg.style.flex = `${meta.lines} 1 0`;
+          seg.setAttribute("aria-label", `Scene ${meta.sceneNumber}: ${formatSlugline(scene)}, ${meta.eighthsLabel} page, page ${meta.startPage}`);
+          if (meta.lines / metrics.totalLines > 0.065) {
+            seg.textContent = String(meta.sceneNumber);
+          }
+
+          seg.addEventListener("mouseenter", (e) => showRhythmTooltip(e, scene, meta));
+          seg.addEventListener("mousemove", (e) => moveRhythmTooltip(e));
+          seg.addEventListener("mouseleave", hideRhythmTooltip);
+          seg.addEventListener("click", () => selectScene(scene.id, true));
+          stripEl.appendChild(seg);
+        }
+
+        // 5. Cast Dialogue Chips
+        const castEl = document.getElementById("castChips");
+        castEl.innerHTML = "";
+        for (const c of metrics.castList) {
+          const active = state.spotlight && state.spotlight.kind === "character" && state.spotlight.value === c.name;
+          const chip = document.createElement("button");
+          chip.type = "button";
+          chip.className = "entity-chip tabular";
+          chip.setAttribute("aria-pressed", String(Boolean(active)));
+          chip.title = `Spotlight ${c.name} (${c.scenes} scenes, ${c.lines} dialogue lines, ${c.sharePct}% of spoken words)`;
+          chip.innerHTML = `
+            <span class="entity-chip-name">${c.name}</span>
+            <span class="entity-chip-stat">${c.sharePct}%</span>
+            <span class="entity-chip-meter" style="width:${Math.max(8, c.sharePct)}%"></span>
+          `;
+          chip.addEventListener("click", () => toggleSpotlight("character", c.name));
+          castEl.appendChild(chip);
+        }
+
+        // 6. Location Chips
+        const locEl = document.getElementById("locationChips");
+        locEl.innerHTML = "";
+        for (const l of metrics.locationList) {
+          const active = state.spotlight && state.spotlight.kind === "location" && state.spotlight.value === l.name;
+          const chip = document.createElement("button");
+          chip.type = "button";
+          chip.className = "entity-chip tabular";
+          chip.setAttribute("aria-pressed", String(Boolean(active)));
+          const ieTag = l.intCount && l.extCount ? "I/E" : l.extCount ? "EXT" : "INT";
+          chip.title = `Spotlight ${l.name} (${l.count} ${l.count === 1 ? "scene" : "scenes"}, ${ieTag})`;
+          chip.innerHTML = `
+            <span class="entity-chip-name">${l.name}</span>
+            <span class="entity-chip-stat">${ieTag} · ${l.count}</span>
+          `;
+          chip.addEventListener("click", () => toggleSpotlight("location", l.name));
+          locEl.appendChild(chip);
+        }
+      }
+
+      function renderBeatBoard(metrics) {
+        const groups = state.groupBy === "act" ? ACTS : SEQUENCES;
+        const key = state.groupBy === "act" ? "actId" : "seqId";
+        const lineMap = state.groupBy === "act" ? metrics.actLines : metrics.seqLines;
+        const pctMap = state.groupBy === "act" ? metrics.actPcts : metrics.seqPcts;
+        const boardEl = document.getElementById("boardColumns");
+        boardEl.style.setProperty("--col-count", String(groups.length));
+        boardEl.innerHTML = "";
+
+        groups.forEach((group, groupIndex) => {
+          const groupScenes = state.scenes.filter(s => s[key] === group.id);
+          const info = lineMap.get(group.id) || { lines: 0, scenes: 0 };
+          const pct = pctMap.get(group.id) || 0;
+
+          const col = document.createElement("section");
+          col.className = "board-group";
+          col.dataset.groupId = group.id;
+          col.setAttribute("aria-label", `${group.title}: ${group.subtitle}`);
+
+          const header = document.createElement("div");
+          header.className = "group-header";
+          header.innerHTML = `
+            <div class="group-title-wrap">
+              <h2 class="group-title">${group.title}</h2>
+              <span class="group-subtitle">${group.subtitle}</span>
+            </div>
+            <span class="group-stats tabular">${info.scenes} ${info.scenes === 1 ? "sc" : "sc"} · ${info.lines ? formatEighths(info.lines) + " pp" : "0 pp"} · ${pct}%</span>
+          `;
+          header.addEventListener("dragover", (e) => {
+            if (!state.dragSceneId) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = "move";
+            clearDropIndicators();
+            header.classList.add("drag-over");
+          });
+          header.addEventListener("dragleave", () => header.classList.remove("drag-over"));
+          header.addEventListener("drop", (e) => {
+            e.preventDefault();
+            const draggedId = state.dragSceneId || e.dataTransfer.getData("text/plain");
+            clearDropIndicators();
+            if (!draggedId) return;
+            const firstScene = groupScenes[0];
+            moveSceneTo(draggedId, group.id, firstScene ? firstScene.id : null);
+          });
+          col.appendChild(header);
+
+          const list = document.createElement("div");
+          list.className = "card-list";
+
+          groupScenes.forEach((scene, localIdx) => {
+            const meta = metrics.sceneMeta.get(scene.id);
+            const matches = sceneMatchesSpotlight(scene, meta);
+            const isEditing = state.editingSceneId === scene.id;
+
+            const card = document.createElement("article");
+            card.className = [
+              "scene-card",
+              scene.id === state.selectedSceneId ? "selected" : "",
+              !matches ? "dimmed" : "",
+              scene.omitted ? "omitted" : ""
+            ].filter(Boolean).join(" ");
+            card.dataset.sceneId = scene.id;
+            card.draggable = !isEditing;
+            card.tabIndex = 0;
+
+            // Drag-and-drop handlers
+            card.addEventListener("dragstart", (e) => {
+              if (state.editingSceneId === scene.id) { e.preventDefault(); return; }
+              state.dragSceneId = scene.id;
+              e.dataTransfer.effectAllowed = "move";
+              e.dataTransfer.setData("text/plain", scene.id);
+              requestAnimationFrame(() => card.classList.add("is-dragging"));
+            });
+            card.addEventListener("dragend", () => {
+              state.dragSceneId = null;
+              clearDropIndicators();
+              card.classList.remove("is-dragging");
+            });
+            card.addEventListener("dragover", (e) => {
+              if (!state.dragSceneId || state.dragSceneId === scene.id) return;
+              e.preventDefault();
+              e.dataTransfer.dropEffect = "move";
+              const rect = card.getBoundingClientRect();
+              const isBefore = e.clientY < rect.top + rect.height * 0.5;
+              clearDropIndicators();
+              card.classList.add(isBefore ? "drop-before" : "drop-after");
+            });
+            card.addEventListener("dragleave", () => {
+              card.classList.remove("drop-before", "drop-after");
+            });
+            card.addEventListener("drop", (e) => {
+              e.preventDefault();
+              const draggedId = state.dragSceneId || e.dataTransfer.getData("text/plain");
+              if (!draggedId || draggedId === scene.id) return;
+              const rect = card.getBoundingClientRect();
+              const isBefore = e.clientY < rect.top + rect.height * 0.5;
+              clearDropIndicators();
+              if (isBefore) {
+                moveSceneTo(draggedId, group.id, scene.id);
+              } else {
+                const nextInGroup = groupScenes[localIdx + 1];
+                moveSceneTo(draggedId, group.id, nextInGroup ? nextInGroup.id : null);
+              }
+            });
+
+            // Keyboard focus & Alt+Arrow card reordering
+            card.addEventListener("keydown", (e) => {
+              if (state.editingSceneId === scene.id) return;
+              if (e.altKey && e.key === "ArrowUp") { e.preventDefault(); stepSceneWithinGroup(scene.id, -1); }
+              else if (e.altKey && e.key === "ArrowDown") { e.preventDefault(); stepSceneWithinGroup(scene.id, 1); }
+              else if (e.altKey && e.key === "ArrowLeft") { e.preventDefault(); stepSceneAcrossGroup(scene.id, -1); }
+              else if (e.altKey && e.key === "ArrowRight") { e.preventDefault(); stepSceneAcrossGroup(scene.id, 1); }
+              else if (e.key === "Enter" && document.activeElement === card) {
+                e.preventDefault();
+                selectScene(scene.id, true);
+              }
+            });
+
+            card.addEventListener("click", (e) => {
+              if (e.target.closest("button, textarea")) return;
+              selectScene(scene.id, true);
+            });
+
+            // Header strip
+            const scNumText = scene.omitted ? "OMIT" : `SC ${String(meta.sceneNumber).padStart(2, "0")}`;
+            const head = document.createElement("div");
+            head.className = "card-head";
+            head.innerHTML = `
+              <div class="card-head-left">
+                <span class="scene-num tabular">${scNumText}</span>
+                <span class="tod-badge ${todClass(scene.timeOfDay)}">${todIconSvg(scene.timeOfDay)}<span>${scene.intExt} · ${scene.timeOfDay}</span></span>
+              </div>
+              <div class="card-head-right tabular">
+                ${scene.omitted
+                  ? `<span>Excluded</span>`
+                  : `<span class="card-eighths">${meta.eighthsLabel} pg</span><span>p. ${meta.startPage}</span>`}
+              </div>
+            `;
+            card.appendChild(head);
+
+            // Body: Slugline + Inline Synopsis
+            const body = document.createElement("div");
+            body.className = "card-body";
+
+            const slugBtn = document.createElement("button");
+            slugBtn.type = "button";
+            slugBtn.className = "card-slugline";
+            slugBtn.textContent = formatSlugline(scene);
+            slugBtn.title = "Focus this scene in Script Page";
+            slugBtn.addEventListener("click", () => selectScene(scene.id, true));
+            body.appendChild(slugBtn);
+
+            const synWrap = document.createElement("div");
+            synWrap.className = "card-synopsis-wrap";
+
+            if (isEditing) {
+              const ta = document.createElement("textarea");
+              ta.className = "card-synopsis-editor";
+              ta.value = scene.synopsis;
+              ta.placeholder = "Write beat synopsis (= synopsis)...";
+              ta.setAttribute("aria-label", `Beat synopsis for ${formatSlugline(scene)}`);
+              ta.addEventListener("keydown", (e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  commitSynopsis(scene.id, ta.value);
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  state.editingSceneId = null;
+                  renderAll();
+                }
+              });
+              ta.addEventListener("blur", () => commitSynopsis(scene.id, ta.value));
+              synWrap.appendChild(ta);
+
+              const hint = document.createElement("div");
+              hint.className = "card-edit-hint";
+              hint.innerHTML = `<span>BlockFlagKind::Synopsis</span><span>Enter saves · Esc cancels</span>`;
+              synWrap.appendChild(hint);
+
+              requestAnimationFrame(() => {
+                ta.focus();
+                ta.setSelectionRange(ta.value.length, ta.value.length);
+              });
+            } else {
+              const synBtn = document.createElement("button");
+              synBtn.type = "button";
+              synBtn.className = "card-synopsis-text";
+              synBtn.title = "Click to edit beat synopsis inline";
+              const editIcon = `<svg class="card-synopsis-edit-cue" width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.2 2.8a1.4 1.4 0 0 1 2 2L5.5 12.5 2.5 13.5l1-3 7.7-7.7Z"/></svg>`;
+              if (scene.synopsis) {
+                synBtn.innerHTML = `<span>${escapeHtml(scene.synopsis)}</span>${editIcon}`;
+              } else {
+                synBtn.innerHTML = `<span class="card-synopsis-placeholder">Add beat synopsis...</span>${editIcon}`;
+              }
+              synBtn.addEventListener("click", () => {
+                state.selectedSceneId = scene.id;
+                state.editingSceneId = scene.id;
+                renderAll();
+              });
+              synWrap.appendChild(synBtn);
+            }
+            body.appendChild(synWrap);
+            card.appendChild(body);
+
+            // Footer: Cast chips, flags, keyboard reorder controls
+            const foot = document.createElement("div");
+            foot.className = "card-foot";
+
+            const tags = document.createElement("div");
+            tags.className = "card-meta-tags";
+
+            for (const sp of meta.speakers) {
+              const isSpotChar = state.spotlight && state.spotlight.kind === "character" && state.spotlight.value === sp;
+              const ct = document.createElement("button");
+              ct.type = "button";
+              ct.className = `cast-tag ${isSpotChar ? "spotlighted" : ""}`;
+              const turnLines = meta.charMap.get(sp)?.lines || 0;
+              ct.textContent = isSpotChar ? `${sp} · ${turnLines}L` : sp;
+              ct.title = `Spotlight ${sp}`;
+              ct.addEventListener("click", () => toggleSpotlight("character", sp));
+              tags.appendChild(ct);
+            }
+
+            if (scene.omitted) {
+              const f = document.createElement("span");
+              f.className = "flag-pill omitted";
+              f.textContent = "Omitted";
+              tags.appendChild(f);
+            } else {
+              for (const fl of scene.flags) {
+                const f = document.createElement("span");
+                f.className = `flag-pill ${fl}`;
+                f.textContent = fl === "todo" ? "Todo" : "Critique";
+                tags.appendChild(f);
+              }
+            }
+
+            foot.appendChild(tags);
+
+            // Accessible keyboard reorder & omit buttons
+            const actions = document.createElement("div");
+            actions.className = "card-actions";
+
+            const mkBtn = (label, title, disabled, svgPath, handler) => {
+              const b = document.createElement("button");
+              b.type = "button";
+              b.className = "card-act-btn";
+              b.title = title;
+              b.setAttribute("aria-label", label);
+              b.disabled = disabled;
+              b.innerHTML = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${svgPath}</svg>`;
+              b.addEventListener("click", handler);
+              return b;
+            };
+
+            actions.appendChild(mkBtn(
+              `Move ${formatSlugline(scene)} earlier`,
+              "Move earlier (Alt+Up)",
+              localIdx === 0,
+              `<path d="M8 12V4M4.5 7.5 8 4l3.5 3.5"/>`,
+              () => stepSceneWithinGroup(scene.id, -1)
+            ));
+            actions.appendChild(mkBtn(
+              `Move ${formatSlugline(scene)} later`,
+              "Move later (Alt+Down)",
+              localIdx === groupScenes.length - 1,
+              `<path d="M8 4v8M4.5 8.5 8 12l3.5-3.5"/>`,
+              () => stepSceneWithinGroup(scene.id, 1)
+            ));
+            actions.appendChild(mkBtn(
+              `Move ${formatSlugline(scene)} to previous group`,
+              `Move to previous ${state.groupBy} (Alt+Left)`,
+              groupIndex === 0,
+              `<path d="M12 8H4M7.5 4.5 4 8l3.5 3.5"/>`,
+              () => stepSceneAcrossGroup(scene.id, -1)
+            ));
+            actions.appendChild(mkBtn(
+              `Move ${formatSlugline(scene)} to next group`,
+              `Move to next ${state.groupBy} (Alt+Right)`,
+              groupIndex === groups.length - 1,
+              `<path d="M4 8h8M8.5 4.5 12 8l-3.5 3.5"/>`,
+              () => stepSceneAcrossGroup(scene.id, 1)
+            ));
+            actions.appendChild(mkBtn(
+              scene.omitted ? `Restore ${formatSlugline(scene)}` : `Omit ${formatSlugline(scene)}`,
+              scene.omitted ? "Restore scene from boneyard" : "Omit scene (BlockFlags::OMITTED)",
+              false,
+              scene.omitted
+                ? `<path d="M3 8a5 5 0 1 1 1.5 3.5M3 12V8h4"/>`
+                : `<path d="M2.5 8s2-4 5.5-4 5.5 4 5.5 4-2 4-5.5 4-5.5-4-5.5-4Z"/><path d="M3 13 13 3"/>`,
+              () => toggleOmitScene(scene.id)
+            ));
+
+            foot.appendChild(actions);
+            card.appendChild(foot);
+            list.appendChild(card);
+          });
+
+          col.appendChild(list);
+
+          // Drop zone at end of group (works for appending and empty columns)
+          const tail = document.createElement("div");
+          tail.className = `group-drop-tail ${groupScenes.length === 0 ? "is-empty" : ""}`;
+          tail.textContent = groupScenes.length === 0 ? `Drop scene into ${group.title}` : `Move to end of ${group.title}`;
+          tail.addEventListener("dragover", (e) => {
+            if (!state.dragSceneId) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = "move";
+            clearDropIndicators();
+            tail.classList.add("drag-over");
+          });
+          tail.addEventListener("dragleave", () => tail.classList.remove("drag-over"));
+          tail.addEventListener("drop", (e) => {
+            e.preventDefault();
+            const draggedId = state.dragSceneId || e.dataTransfer.getData("text/plain");
+            clearDropIndicators();
+            if (draggedId) moveSceneTo(draggedId, group.id, null);
+          });
+          col.appendChild(tail);
+
+          boardEl.appendChild(col);
+        });
+      }
+
+      function renderScriptSheet(metrics) {
+        const sheet = document.getElementById("scriptSheet");
+        sheet.innerHTML = "";
+
+        // 1. Inline DocumentMetadata card (singleton block at index 0)
+        const metaCard = document.createElement("div");
+        metaCard.className = "metadata-card";
+        metaCard.innerHTML = `
+          <div class="metadata-top">
+            <h1 class="metadata-title">THE GLASS OBSERVATORY</h1>
+            <span class="metadata-badge tabular">Courier Prime · ${metrics.totalPagesEighths} pp (${metrics.totalPagesCount} PDF ${metrics.totalPagesCount === 1 ? "page" : "pages"})</span>
+          </div>
+          <div class="metadata-row">
+            <span>Written by <strong>Jade Lin</strong></span>
+            <span>Draft <strong>Second Pass · Dec 2026</strong></span>
+            <span>Contact <strong>jade@observatoryfilm.org</strong></span>
+          </div>
+        `;
+        sheet.appendChild(metaCard);
+
+        // 2. Render scenes grouped by Act headings (# ACT I, # ACT II, # ACT III)
+        let lastActId = null;
+
+        for (const scene of state.scenes) {
+          const meta = metrics.sceneMeta.get(scene.id);
+          const matchesScene = sceneMatchesSpotlight(scene, meta);
+          const isCharSpotlight = state.spotlight && state.spotlight.kind === "character";
+
+          // Act heading landmark
+          if (scene.actId !== lastActId) {
+            lastActId = scene.actId;
+            const act = ACTS.find(a => a.id === scene.actId);
+            const actInfo = metrics.actLines.get(scene.actId) || { lines: 0, scenes: 0 };
+            const actHead = document.createElement("div");
+            actHead.className = "script-act-heading";
+            actHead.dataset.scriptGroupId = scene.actId;
+            actHead.innerHTML = `
+              <span># ${act.title} — ${act.subtitle}</span>
+              <span class="tabular">${actInfo.scenes} scenes · ${actInfo.lines ? formatEighths(actInfo.lines) + " pp" : "0 pp"}</span>
+            `;
+            sheet.appendChild(actHead);
+          }
+
+          // Page break before SceneHeading if keep-with-next wrapped it onto a new page
+          if (meta.blockPageBreaks.has(-1)) {
+            sheet.appendChild(makePageBreakEl(meta.blockPageBreaks.get(-1)));
+          }
+
+          const scEl = document.createElement("section");
+          scEl.className = [
+            "script-scene",
+            scene.id === state.selectedSceneId ? "selected" : "",
+            !matchesScene ? "dimmed-scene" : "",
+            scene.omitted ? "omitted-scene" : ""
+          ].filter(Boolean).join(" ");
+          scEl.dataset.scriptSceneId = scene.id;
+          scEl.addEventListener("click", () => selectScene(scene.id, false));
+
+          if (scene.omitted) {
+            const banner = document.createElement("div");
+            banner.className = "script-omitted-banner";
+            banner.innerHTML = `<span>/* OMITTED SCENE — excluded from PDF export and runtime */</span>`;
+            const restoreBtn = document.createElement("button");
+            restoreBtn.type = "button";
+            restoreBtn.className = "btn-subtle";
+            restoreBtn.textContent = "Restore";
+            restoreBtn.addEventListener("click", (e) => {
+              e.stopPropagation();
+              toggleOmitScene(scene.id);
+            });
+            banner.appendChild(restoreBtn);
+            scEl.appendChild(banner);
+          }
+
+          // Scene Heading + optional margin synopsis preview
+          const headingRow = document.createElement("div");
+          headingRow.className = "script-scene-header-row";
+
+          const slugEl = document.createElement("div");
+          slugEl.className = `sp-scene-heading sp-block ${isCharSpotlight && !matchesScene ? "dimmed-block" : ""}`;
+          slugEl.innerHTML = `${meta.sceneNumber ? `<span class="sp-scene-gutter-num tabular">${meta.sceneNumber}</span>` : ""}${escapeHtml(formatSlugline(scene))}`;
+          headingRow.appendChild(slugEl);
+
+          if (scene.synopsis) {
+            const synPill = document.createElement("span");
+            synPill.className = "sp-scene-synopsis-pill";
+            synPill.textContent = `= ${scene.synopsis}`;
+            synPill.title = scene.synopsis;
+            headingRow.appendChild(synPill);
+          }
+          scEl.appendChild(headingRow);
+
+          // Render blocks with SpeakerFocus dimming & exact page-break hairlines
+          let activeSpeaker = null;
+          scene.blocks.forEach((b, idx) => {
+            if (meta.blockPageBreaks.has(idx)) {
+              scEl.appendChild(makePageBreakEl(meta.blockPageBreaks.get(idx)));
+            }
+
+            if (b.type === "dual") {
+              activeSpeaker = null;
+              const dualRow = document.createElement("div");
+              dualRow.className = "sp-dual-row";
+              for (const colBlocks of [b.left, b.right]) {
+                const colEl = document.createElement("div");
+                colEl.className = "sp-dual-col";
+                let colSpeaker = null;
+                for (const sub of colBlocks) {
+                  if (sub.type === "character") colSpeaker = sub.name.toUpperCase();
+                  const subMatches = !isCharSpotlight || colSpeaker === state.spotlight.value;
+                  const el = renderSingleScriptBlock(sub, isCharSpotlight, subMatches, sub.type === "character" && colBlocks === b.right);
+                  colEl.appendChild(el);
+                }
+                dualRow.appendChild(colEl);
+              }
+              scEl.appendChild(dualRow);
+              return;
+            }
+
+            if (b.type === "character") {
+              activeSpeaker = b.name.toUpperCase();
+            } else if (b.type !== "parenthetical" && b.type !== "dialogue") {
+              activeSpeaker = null;
+            }
+
+            const blockMatchesChar = isCharSpotlight
+              ? (activeSpeaker === state.spotlight.value && (b.type === "character" || b.type === "parenthetical" || b.type === "dialogue"))
+              : matchesScene;
+
+            scEl.appendChild(renderSingleScriptBlock(b, isCharSpotlight, blockMatchesChar, false));
+          });
+
+          sheet.appendChild(scEl);
+        }
+      }
+
+      function renderSingleScriptBlock(b, isCharSpotlight, isHighlighted, showDualTag) {
+        const el = document.createElement("div");
+        const stateCls = isCharSpotlight
+          ? (isHighlighted ? "spotlight-turn" : "dimmed-block")
+          : "";
+        el.className = `sp-block sp-${b.type} ${stateCls}`;
+
+        if (b.type === "character") {
+          const ext = b.ext ? ` ${b.ext}` : "";
+          el.innerHTML = `${escapeHtml(b.name + ext)}${showDualTag ? `<span class="sp-dual-tag">Dual</span>` : ""}`;
+        } else {
+          el.textContent = b.text;
+        }
+        return el;
+      }
+
+      function makePageBreakEl(pageNum) {
+        const guide = document.createElement("div");
+        guide.className = "page-break-guide";
+        guide.setAttribute("aria-label", `Exported PDF page ${pageNum}`);
+        guide.innerHTML = `<span class="page-break-line"></span><span class="page-break-label tabular">Page ${pageNum}</span>`;
+        return guide;
+      }
+
+      function renderStatusCounters(metrics) {
+        document.getElementById("statusCounters").textContent =
+          `${metrics.totalWords.toLocaleString()} words · ${metrics.totalPagesEighths} pp · ~${metrics.estMinutes} min`;
+      }
+
+      function renderRationaleSwatches() {
+        const cs = getComputedStyle(document.documentElement);
+        const tokens = [
+          ["paper", cs.getPropertyValue("--paper").trim()],
+          ["paper_recessed", cs.getPropertyValue("--paper-recessed").trim()],
+          ["chrome_bg", cs.getPropertyValue("--chrome-bg").trim()],
+          ["ink", cs.getPropertyValue("--ink").trim()],
+          ["muted_ink", cs.getPropertyValue("--muted-ink").trim()],
+          ["accent", cs.getPropertyValue("--accent").trim()],
+          ["selection", cs.getPropertyValue("--selection").trim()],
+          ["border", cs.getPropertyValue("--border").trim()]
+        ];
+        const grid = document.getElementById("rationaleSwatches");
+        grid.innerHTML = tokens.map(([name, val]) => `
+          <div class="swatch-row">
+            <span class="swatch-chip" style="background:${val}"></span>
+            <code>${name}</code>
+            <span class="tabular" style="margin-left:auto;color:var(--muted-ink)">${val}</span>
+          </div>
+        `).join("");
+      }
+
+      /* =======================================================================
+         7. INTERACTION HELPERS (Spotlight, Selection, Scroll Sync, Splitter)
+         ======================================================================= */
+      function toggleSpotlight(kind, value) {
+        if (state.spotlight && state.spotlight.kind === kind && state.spotlight.value === value) {
+          state.spotlight = null;
+          setStatus("Cleared spotlight filter — showing full manuscript contrast");
+        } else {
+          state.spotlight = { kind, value };
+          state.spotlightCursor = 0;
+          setStatus(`Spotlighting ${kind === "character" ? "character" : "location"}: ${value} (FocusFilter active)`);
+        }
+        renderAll();
+
+        if (state.spotlight) {
+          stepSpotlightMatch(0);
+        }
+      }
+
+      function stepSpotlightMatch(delta) {
+        if (!state.spotlight) return;
+        const metrics = computeDocumentMetrics();
+        const matches = state.scenes.filter(s => !s.omitted && sceneMatchesSpotlight(s, metrics.sceneMeta.get(s.id)));
+        if (!matches.length) return;
+        state.spotlightCursor = (state.spotlightCursor + delta + matches.length) % matches.length;
+        const target = matches[state.spotlightCursor];
+        selectScene(target.id, true);
+      }
+
+      function selectScene(sceneId, scrollBoth = false) {
+        state.selectedSceneId = sceneId;
+        renderAll();
+        if (scrollBoth || state.view === "split" || state.view === "script") {
+          scrollScriptToScene(sceneId);
+        }
+        if (scrollBoth && (state.view === "split" || state.view === "board")) {
+          scrollBoardToScene(sceneId);
+        }
+      }
+
+      function scrollScriptToScene(sceneId) {
+        const el = document.querySelector(`[data-script-scene-id="${sceneId}"]`);
+        if (el) el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
+
+      function scrollBoardToScene(sceneId) {
+        const el = document.querySelector(`[data-scene-id="${sceneId}"]`);
+        if (el) el.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "nearest" });
+      }
+
+      function scrollToGroup(groupId) {
+        const boardGroup = document.querySelector(`[data-group-id="${groupId}"]`);
+        if (boardGroup) boardGroup.scrollIntoView({ behavior: "smooth", block: "start", inline: "start" });
+        const scriptGroup = document.querySelector(`[data-script-group-id="${groupId}"]`);
+        if (scriptGroup) scriptGroup.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+
+      function clearDropIndicators() {
+        document.querySelectorAll(".drop-before, .drop-after, .drag-over").forEach(el => {
+          el.classList.remove("drop-before", "drop-after", "drag-over");
+        });
+      }
+
+      function showRhythmTooltip(e, scene, meta) {
+        const tip = document.getElementById("rhythmTooltip");
+        tip.innerHTML = `
+          <div class="rhythm-tooltip-slug">SC ${meta.sceneNumber} · ${escapeHtml(formatSlugline(scene))}</div>
+          <div class="rhythm-tooltip-meta tabular">${meta.eighthsLabel} pg · starts p. ${meta.startPage} · ${meta.speakers.join(", ") || "Action only"}</div>
+        `;
+        tip.classList.add("visible");
+        tip.setAttribute("aria-hidden", "false");
+        moveRhythmTooltip(e);
+      }
+
+      function moveRhythmTooltip(e) {
+        const tip = document.getElementById("rhythmTooltip");
+        const pad = 12;
+        const rect = tip.getBoundingClientRect();
+        let left = e.clientX - rect.width * 0.5;
+        left = Math.max(pad, Math.min(window.innerWidth - rect.width - pad, left));
+        const top = Math.min(window.innerHeight - rect.height - pad, e.clientY + 14);
+        tip.style.left = `${left}px`;
+        tip.style.top = `${top}px`;
+      }
+
+      function hideRhythmTooltip() {
+        const tip = document.getElementById("rhythmTooltip");
+        tip.classList.remove("visible");
+        tip.setAttribute("aria-hidden", "true");
+      }
+
+      function setRationaleOpen(open) {
+        state.rationaleOpen = open;
+        document.getElementById("rationaleBtn").setAttribute("aria-expanded", String(open));
+        document.getElementById("rationaleBackdrop").classList.toggle("open", open);
+        document.getElementById("rationaleBackdrop").setAttribute("aria-hidden", String(!open));
+        document.getElementById("rationaleSheet").classList.toggle("open", open);
+        document.getElementById("rationaleSheet").setAttribute("aria-hidden", String(!open));
+      }
+
+      function escapeHtml(str) {
+        return String(str)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
+      }
+
+      /* =======================================================================
+         8. EVENT WIRING & SPLIT PANE RESIZER
+         ======================================================================= */
+      document.querySelectorAll("[data-view-btn]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          state.view = btn.dataset.viewBtn;
+          renderAll();
+          setStatus(`Switched view projection to ${btn.textContent.trim()}`);
+        });
+      });
+
+      document.querySelectorAll("[data-theme-btn]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          state.theme = btn.dataset.themeBtn;
+          renderAll();
+          setStatus(`Theme: ${btn.title}`);
+        });
+      });
+
+      document.querySelectorAll("[data-group-btn]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          state.groupBy = btn.dataset.groupBtn;
+          normalizeSceneOrderByGroup();
+          renderAll();
+          setStatus(`Grouped Beat Board by ${state.groupBy === "act" ? "Act headings (#)" : "Sequence headings (##)"}`);
+        });
+      });
+
+      document.getElementById("ribbonToggle").addEventListener("click", () => {
+        state.ribbonCollapsed = !state.ribbonCollapsed;
+        renderChromeState();
+      });
+
+      document.getElementById("undoBtn").addEventListener("click", undo);
+      document.getElementById("redoBtn").addEventListener("click", redo);
+
+      document.getElementById("spotlightPrev").addEventListener("click", () => stepSpotlightMatch(-1));
+      document.getElementById("spotlightNext").addEventListener("click", () => stepSpotlightMatch(1));
+      document.getElementById("spotlightClear").addEventListener("click", () => {
+        state.spotlight = null;
+        renderAll();
+        setStatus("Cleared spotlight filter");
+      });
+
+      document.getElementById("rationaleBtn").addEventListener("click", () => setRationaleOpen(!state.rationaleOpen));
+      document.getElementById("rationaleClose").addEventListener("click", () => setRationaleOpen(false));
+      document.getElementById("rationaleBackdrop").addEventListener("click", () => setRationaleOpen(false));
+
+      // Draggable Split Pane Divider
+      (function initSplitter() {
+        const splitter = document.getElementById("paneSplitter");
+        const boardPane = document.getElementById("boardPane");
+        const scriptPane = document.getElementById("scriptPane");
+        const workbench = document.getElementById("workbench");
+        let active = false;
+
+        splitter.addEventListener("pointerdown", (e) => {
+          active = true;
+          splitter.classList.add("dragging");
+          splitter.setPointerCapture(e.pointerId);
+          document.body.style.userSelect = "none";
+        });
+
+        splitter.addEventListener("pointermove", (e) => {
+          if (!active) return;
+          const rect = workbench.getBoundingClientRect();
+          const pct = Math.max(30, Math.min(70, ((e.clientX - rect.left) / rect.width) * 100));
+          boardPane.style.flex = `0 0 ${pct}%`;
+          scriptPane.style.flex = `1 1 ${100 - pct}%`;
+        });
+
+        const stop = () => {
+          if (!active) return;
+          active = false;
+          splitter.classList.remove("dragging");
+          document.body.style.userSelect = "";
+        };
+        splitter.addEventListener("pointerup", stop);
+        splitter.addEventListener("pointercancel", stop);
+      })();
+
+      // Global shortcuts (Ctrl+Z, Ctrl+Shift+Z, Escape)
+      window.addEventListener("keydown", (e) => {
+        if (state.editingSceneId) return;
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+          e.preventDefault();
+          if (e.shiftKey) redo();
+          else undo();
+        } else if (e.key === "Escape") {
+          if (state.rationaleOpen) {
+            setRationaleOpen(false);
+          } else if (state.spotlight) {
+            state.spotlight = null;
+            renderAll();
+            setStatus("Cleared spotlight filter");
+          }
+        }
+      });
+
+      // Initial render
+      renderAll();
+    })();
+  </script>
+</body>
+</html>

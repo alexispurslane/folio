@@ -1,0 +1,3812 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="paper-light" data-design="a" data-reduce-motion="false">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Folio: Unified Document Panel Exploration (fol-8h31)</title>
+<style>
+/* =========================================================================
+   1. FOLIO AUTHENTIC THEME TOKENS (exact values from crates/folio-ui/src/theme.rs)
+   ========================================================================= */
+:root {
+  --font-ui: "Inter Variable", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --font-serif: "Newsreader", "Source Serif 4", "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Georgia, serif;
+  --font-mono: "iA Writer Mono", "JetBrains Mono", "SFMono-Regular", ui-monospace, Menlo, monospace;
+
+  --ease-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --dur-fast: 140ms;
+  --dur-med: 180ms;
+  --dur-scroll: 220ms;
+  --dur-pulse: 480ms;
+
+  --sidebar-w: 324px;
+  --titlebar-h: 40px;
+  --status-h: 30px;
+  --lab-h: 42px;
+}
+
+/* Paper Light */
+html[data-theme="paper-light"] {
+  --paper: #fbf9f6;
+  --paper-rgb: 251, 249, 246;
+  --paper-recessed: #f4f2ec;
+  --chrome-bg: #f2f0eb;
+  --ink: #1c1917;
+  --ink-rgb: 28, 25, 23;
+  --muted-ink: #6a645d;
+  --dimmed-ink: #b7b1a8;
+  --accent: #1d4ed8;
+  --accent-rgb: 29, 78, 216;
+  --accent-hover: #1944bd;
+  --on-accent: #ffffff;
+  --selection: #e0ebfd;
+  --search-match: #feee8a;
+  --search-focus-match: #fccd41;
+  --search-focus-ink: #1c1917;
+  --search-pill: rgba(216, 134, 14, 0.96);
+  --search-pill-solid: #b76e05;
+  --code-bg: #efece5;
+  --border: #e3dfd7;
+  --border-strong: #ccc7bc;
+  --control-bg: #fbf9f6;
+  --control-hover: #efece5;
+  --tinted-band: rgba(251, 249, 246, 0.56);
+  --spell-error: rgba(213, 50, 50, 0.92);
+  --spell-text: #b42323;
+  --spell-focus-bg: rgba(254, 224, 224, 0.85);
+  --lint-accent: #9a5b05;
+  --lint-bg: rgba(254, 238, 138, 0.42);
+  --flag-accent: #15705d;
+  --flag-bg: rgba(27, 131, 110, 0.11);
+  --success: #1b7f46;
+  --sheet-shadow: 0 2px 14px rgba(28, 25, 23, 0.075);
+  --sheet-border: transparent;
+  --popover-shadow: 0 8px 28px rgba(28, 25, 23, 0.14);
+  --hover-wash: rgba(28, 25, 23, 0.048);
+  --active-wash: rgba(29, 78, 216, 0.09);
+  --bracket-fill: rgba(29, 78, 216, 0.055);
+  --pill-normal: rgba(106, 100, 93, 0.28);
+  --pill-heading: rgba(28, 25, 23, 0.45);
+}
+
+/* Warm Sepia */
+html[data-theme="warm-sepia"] {
+  --paper: #f6f0e2;
+  --paper-rgb: 246, 240, 226;
+  --paper-recessed: #efe8d9;
+  --chrome-bg: #ede5d4;
+  --ink: #2a2017;
+  --ink-rgb: 42, 32, 23;
+  --muted-ink: #6e5f4e;
+  --dimmed-ink: #bcaf9b;
+  --accent: #9a3412;
+  --accent-rgb: 154, 52, 18;
+  --accent-hover: #842b0e;
+  --on-accent: #ffffff;
+  --selection: #ebdac0;
+  --search-match: #fadf85;
+  --search-focus-match: #eeb938;
+  --search-focus-ink: #2a2017;
+  --search-pill: rgba(195, 116, 14, 0.96);
+  --search-pill-solid: #9d5c09;
+  --code-bg: #ebe2ce;
+  --border: #dbd0ba;
+  --border-strong: #c5b89e;
+  --control-bg: #f6f0e2;
+  --control-hover: #ebe2ce;
+  --tinted-band: rgba(246, 240, 226, 0.56);
+  --spell-error: rgba(195, 46, 37, 0.92);
+  --spell-text: #a5241c;
+  --spell-focus-bg: rgba(244, 214, 201, 0.85);
+  --lint-accent: #8f5306;
+  --lint-bg: rgba(250, 223, 133, 0.45);
+  --flag-accent: #1a6959;
+  --flag-bg: rgba(26, 105, 89, 0.12);
+  --success: #1f7443;
+  --sheet-shadow: 0 2px 14px rgba(42, 32, 23, 0.08);
+  --sheet-border: transparent;
+  --popover-shadow: 0 8px 28px rgba(42, 32, 23, 0.16);
+  --hover-wash: rgba(42, 32, 23, 0.052);
+  --active-wash: rgba(154, 52, 18, 0.10);
+  --bracket-fill: rgba(154, 52, 18, 0.065);
+  --pill-normal: rgba(119, 104, 87, 0.30);
+  --pill-heading: rgba(42, 32, 23, 0.45);
+}
+
+/* Dark Ink */
+html[data-theme="dark-ink"] {
+  --paper: #17181b;
+  --paper-rgb: 23, 24, 27;
+  --paper-recessed: #121316;
+  --chrome-bg: #1e2024;
+  --ink: #e9e7e2;
+  --ink-rgb: 233, 231, 226;
+  --muted-ink: #9a9da7;
+  --dimmed-ink: #555863;
+  --accent: #6eadfc;
+  --accent-rgb: 110, 173, 252;
+  --accent-hover: #87bcff;
+  --on-accent: #17181b;
+  --selection: #283955;
+  --search-match: #785d19;
+  --search-focus-match: #d9a426;
+  --search-focus-ink: #17181b;
+  --search-pill: rgba(241, 183, 53, 0.96);
+  --search-pill-solid: #f1b735;
+  --code-bg: #23252b;
+  --border: #2f323a;
+  --border-strong: #3f434e;
+  --control-bg: #282b32;
+  --control-hover: #323640;
+  --tinted-band: rgba(30, 32, 38, 0.72);
+  --spell-error: rgba(241, 105, 105, 0.95);
+  --spell-text: #f78484;
+  --spell-focus-bg: rgba(93, 42, 46, 0.65);
+  --lint-accent: #f0b94b;
+  --lint-bg: rgba(120, 93, 25, 0.44);
+  --flag-accent: #53c9ad;
+  --flag-bg: rgba(83, 201, 173, 0.14);
+  --success: #46c27b;
+  --sheet-shadow: none;
+  --sheet-border: rgba(47, 50, 58, 0.85);
+  --popover-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  --hover-wash: rgba(233, 231, 226, 0.055);
+  --active-wash: rgba(110, 173, 252, 0.13);
+  --bracket-fill: rgba(110, 173, 252, 0.09);
+  --pill-normal: rgba(154, 157, 167, 0.30);
+  --pill-heading: rgba(233, 231, 226, 0.52);
+}
+
+/* OLED Black */
+html[data-theme="oled-black"] {
+  --paper: #000000;
+  --paper-rgb: 0, 0, 0;
+  --paper-recessed: #060607;
+  --chrome-bg: #0b0b0c;
+  --ink: #eeeef0;
+  --ink-rgb: 238, 238, 240;
+  --muted-ink: #9497a1;
+  --dimmed-ink: #4d5059;
+  --accent: #74b4ff;
+  --accent-rgb: 116, 180, 255;
+  --accent-hover: #90c3ff;
+  --on-accent: #000000;
+  --selection: #203353;
+  --search-match: #6b5214;
+  --search-focus-match: #e0ab2a;
+  --search-focus-ink: #000000;
+  --search-pill: rgba(245, 186, 56, 0.96);
+  --search-pill-solid: #f5ba38;
+  --code-bg: #111215;
+  --border: #25262a;
+  --border-strong: #35373d;
+  --control-bg: #141519;
+  --control-hover: #1e2026;
+  --tinted-band: rgba(17, 18, 22, 0.86);
+  --spell-error: rgba(245, 105, 105, 0.95);
+  --spell-text: #ff8585;
+  --spell-focus-bg: rgba(84, 33, 37, 0.72);
+  --lint-accent: #f5bf4e;
+  --lint-bg: rgba(107, 82, 20, 0.50);
+  --flag-accent: #57d4b6;
+  --flag-bg: rgba(87, 212, 182, 0.14);
+  --success: #4dd085;
+  --sheet-shadow: none;
+  --sheet-border: rgba(37, 38, 42, 0.92);
+  --popover-shadow: 0 12px 36px rgba(0, 0, 0, 0.75);
+  --hover-wash: rgba(238, 238, 240, 0.06);
+  --active-wash: rgba(116, 180, 255, 0.14);
+  --bracket-fill: rgba(116, 180, 255, 0.10);
+  --pill-normal: rgba(148, 151, 161, 0.30);
+  --pill-heading: rgba(238, 238, 240, 0.55);
+}
+
+/* Reduce Motion global override (mirrors MotionClock::reduce_motion) */
+html[data-reduce-motion="true"],
+html[data-reduce-motion="true"] *,
+html[data-reduce-motion="true"] *::before,
+html[data-reduce-motion="true"] *::after {
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+  scroll-behavior: auto !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html:not([data-reduce-motion="false"]) *,
+  html:not([data-reduce-motion="false"]) *::before,
+  html:not([data-reduce-motion="false"]) *::after {
+    animation-duration: 0.001ms !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* =========================================================================
+   2. RESET & BROWSER SURFACES (themed selection, scrollbars, focus rings)
+   ========================================================================= */
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  overflow: hidden;
+  background: var(--paper-recessed);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+::selection {
+  background: var(--selection);
+  color: var(--ink);
+}
+
+button, input {
+  font-family: inherit;
+  color: inherit;
+}
+
+button:focus-visible,
+input:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* Custom restrained scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--muted-ink);
+}
+
+.tabular { font-variant-numeric: tabular-nums; }
+
+/* =========================================================================
+   3. SPRINT HARNESS BAR (quiet exploration switcher above authentic Folio chrome)
+   ========================================================================= */
+.app-root {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  width: 100vw;
+  background: var(--paper-recessed);
+}
+
+.sprint-bar {
+  height: var(--lab-h);
+  flex: 0 0 var(--lab-h);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 14px;
+  background: var(--chrome-bg);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  user-select: none;
+  z-index: 30;
+}
+
+.sprint-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sprint-title {
+  font-weight: 600;
+  color: var(--ink);
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+
+.sprint-ticket {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--muted-ink);
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 1px 6px;
+}
+
+.sprint-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+/* Segmented control matching Folio's kit::segmented_control */
+.segmented {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  gap: 2px;
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+}
+
+.seg-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted-ink);
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 4px 10px;
+  border-radius: 5px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  transition: background var(--dur-fast) var(--ease-expo),
+              color var(--dur-fast) var(--ease-expo),
+              border-color var(--dur-fast) var(--ease-expo);
+}
+
+.seg-btn:hover {
+  color: var(--ink);
+  background: var(--hover-wash);
+}
+
+.seg-btn[aria-pressed="true"] {
+  background: var(--paper);
+  color: var(--ink);
+  border-color: var(--border);
+  font-weight: 600;
+}
+
+.seg-key {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--muted-ink);
+  opacity: 0.78;
+}
+
+/* 4-theme switcher */
+.theme-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+}
+
+.theme-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted-ink);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 3px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  transition: background var(--dur-fast) var(--ease-expo), color var(--dur-fast) var(--ease-expo);
+}
+
+.theme-btn:hover { color: var(--ink); }
+
+.theme-btn[aria-pressed="true"] {
+  background: var(--paper);
+  color: var(--ink);
+  border-color: var(--border);
+  font-weight: 600;
+}
+
+.theme-swatch {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  border: 1px solid rgba(128, 128, 128, 0.45);
+  flex: none;
+}
+
+/* Folio 4-role button grammar (from docs/ui-kit.md) */
+.btn-primary {
+  appearance: none;
+  border: 1px solid transparent;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 11.5px;
+  font-weight: 550;
+  padding: 4px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  transition: background var(--dur-fast) var(--ease-expo);
+}
+.btn-primary:hover { background: var(--accent-hover); }
+
+.btn-secondary {
+  appearance: none;
+  border: 1px solid var(--border-strong);
+  background: var(--control-bg);
+  color: var(--ink);
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 4px 9px;
+  border-radius: 6px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  transition: background var(--dur-fast) var(--ease-expo), border-color var(--dur-fast) var(--ease-expo);
+}
+.btn-secondary:hover { background: var(--control-hover); }
+.btn-secondary[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--selection);
+}
+
+.btn-subtle {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted-ink);
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 4px 7px;
+  border-radius: 6px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  transition: background var(--dur-fast) var(--ease-expo), color var(--dur-fast) var(--ease-expo);
+}
+.btn-subtle:hover {
+  background: var(--hover-wash);
+  color: var(--ink);
+}
+.btn-subtle[aria-pressed="true"] {
+  background: var(--active-wash);
+  color: var(--accent);
+}
+
+.btn-accent-chip {
+  appearance: none;
+  border: 1px solid rgba(var(--accent-rgb), 0.34);
+  background: var(--selection);
+  color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 550;
+  padding: 3px 9px;
+  border-radius: 6px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  transition: background var(--dur-fast) var(--ease-expo), border-color var(--dur-fast) var(--ease-expo);
+}
+.btn-accent-chip:hover {
+  border-color: rgba(var(--accent-rgb), 0.65);
+  background: rgba(var(--accent-rgb), 0.16);
+}
+
+.icon-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted-ink);
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  transition: background var(--dur-fast) var(--ease-expo), color var(--dur-fast) var(--ease-expo);
+}
+.icon-btn:hover { background: var(--hover-wash); color: var(--ink); }
+.icon-btn[aria-pressed="true"] {
+  background: var(--active-wash);
+  color: var(--accent);
+}
+
+.step-btn {
+  appearance: none;
+  border: 1px solid var(--border-strong);
+  background: var(--control-bg);
+  color: var(--ink);
+  width: 24px;
+  height: 24px;
+  border-radius: 5px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background var(--dur-fast) var(--ease-expo);
+}
+.step-btn:hover { background: var(--control-hover); }
+.step-btn:disabled { opacity: 0.42; cursor: default; }
+
+/* =========================================================================
+   4. FOLIO WORKBENCH SHELL (exact layout from titlebar.rs + workspace_view.rs)
+   ========================================================================= */
+.workbench-shell {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--paper-recessed);
+  position: relative;
+  overflow: hidden;
+}
+
+.workbench-main {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+/* Left Recessed Document Sidebar (324px) */
+.left-sidebar {
+  width: var(--sidebar-w);
+  flex: 0 0 var(--sidebar-w);
+  display: flex;
+  flex-direction: column;
+  background: var(--paper-recessed);
+  min-height: 0;
+  transition: width var(--dur-med) var(--ease-expo),
+              flex-basis var(--dur-med) var(--ease-expo),
+              opacity var(--dur-fast) var(--ease-expo);
+  overflow: hidden;
+}
+
+.left-sidebar.is-collapsed {
+  width: 0;
+  flex-basis: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.sidebar-inner {
+  width: var(--sidebar-w);
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.sidebar-header {
+  height: var(--titlebar-h);
+  flex: 0 0 var(--titlebar-h);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+}
+
+.sidebar-title {
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--ink);
+  letter-spacing: -0.01em;
+}
+
+.sidebar-spacer { flex: 1; }
+
+.spell-live-toggle {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted-ink);
+  font-size: 11px;
+  padding: 3px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition: background var(--dur-fast) var(--ease-expo), color var(--dur-fast) var(--ease-expo);
+}
+.spell-live-toggle:hover { background: var(--hover-wash); color: var(--ink); }
+
+.status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--success);
+  flex: none;
+  transition: background var(--dur-fast) var(--ease-expo);
+}
+.spell-live-toggle[data-paused="true"] .status-dot {
+  background: var(--dimmed-ink);
+}
+
+/* Unified Command/Find Input Zone */
+.panel-search-zone {
+  padding: 2px 12px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.search-field-wrap {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 31px;
+  padding: 0 6px 0 9px;
+  background: var(--paper);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  transition: border-color var(--dur-fast) var(--ease-expo);
+}
+
+.search-field-wrap:focus-within {
+  border-color: var(--accent);
+}
+
+.search-field-wrap.has-error {
+  border-color: var(--spell-error);
+}
+
+.search-field-icon {
+  color: var(--muted-ink);
+  display: flex;
+  align-items: center;
+  flex: none;
+}
+
+.search-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  font-size: 12px;
+  color: var(--ink);
+  outline: none;
+  padding: 0;
+}
+.search-input::placeholder {
+  color: var(--muted-ink);
+  opacity: 0.78;
+}
+
+.search-kbd-hint {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--muted-ink);
+  border: 1px solid var(--border);
+  background: var(--chrome-bg);
+  border-radius: 4px;
+  padding: 0 5px;
+  line-height: 17px;
+  pointer-events: none;
+}
+
+.search-flags {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.flag-chip {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted-ink);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 550;
+  height: 21px;
+  min-width: 22px;
+  padding: 0 4px;
+  border-radius: 4px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background var(--dur-fast) var(--ease-expo), color var(--dur-fast) var(--ease-expo);
+}
+.flag-chip:hover {
+  background: var(--hover-wash);
+  color: var(--ink);
+}
+.flag-chip[aria-pressed="true"] {
+  background: var(--selection);
+  color: var(--accent);
+  border-color: rgba(var(--accent-rgb), 0.35);
+}
+
+.search-clear-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--muted-ink);
+  width: 19px;
+  height: 19px;
+  border-radius: 4px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.search-clear-btn:hover { background: var(--hover-wash); color: var(--ink); }
+
+.search-error-msg {
+  font-size: 11px;
+  color: var(--spell-text);
+  padding: 0 2px;
+}
+
+/* Conditional Replace Row */
+.replace-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow: hidden;
+}
+.replace-row[hidden] { display: none; }
+
+.replace-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  background: var(--paper);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--ink);
+  outline: none;
+}
+.replace-input:focus { border-color: var(--accent); }
+.replace-input::placeholder { color: var(--muted-ink); opacity: 0.78; }
+
+/* Unified Lens Filter Bar (replaces 3-tab bar cleanly) */
+.lens-strip {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 10px 9px;
+  border-bottom: 1px solid var(--border);
+}
+
+.lens-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted-ink);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 4px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  transition: background var(--dur-fast) var(--ease-expo),
+              color var(--dur-fast) var(--ease-expo),
+              border-color var(--dur-fast) var(--ease-expo);
+}
+.lens-btn:hover {
+  background: var(--hover-wash);
+  color: var(--ink);
+}
+.lens-btn[aria-pressed="true"] {
+  background: var(--paper);
+  color: var(--ink);
+  border-color: var(--border);
+  font-weight: 600;
+}
+
+.lens-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+}
+.lens-dot--match { background: var(--search-pill-solid); }
+.lens-dot--issue { background: var(--spell-error); }
+.lens-dot--flag { background: var(--flag-accent); }
+.lens-dot--clean { background: var(--success); }
+
+.lens-count {
+  font-size: 10.5px;
+  font-weight: 550;
+  color: var(--muted-ink);
+}
+.lens-btn[aria-pressed="true"] .lens-count {
+  color: var(--ink);
+}
+.lens-count.is-zero { opacity: 0.52; }
+
+/* =========================================================================
+   5. DESIGN A — SECTION-ANCHORED RIVER
+   ========================================================================= */
+.panel-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.river-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px 10px 18px;
+}
+
+.river-section {
+  margin-bottom: 4px;
+}
+
+.river-section.is-muted-section {
+  opacity: 0.44;
+}
+
+.river-heading-row {
+  width: 100%;
+  appearance: none;
+  border: none;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 7px;
+  border-radius: 6px;
+  cursor: pointer;
+  text-align: left;
+  transition: background var(--dur-fast) var(--ease-expo), color var(--dur-fast) var(--ease-expo);
+}
+.river-heading-row:hover {
+  background: var(--hover-wash);
+}
+.river-heading-row.is-active-reading {
+  background: var(--active-wash);
+}
+.river-heading-row.is-kbd-selected {
+  background: var(--selection);
+}
+
+.river-heading-row[data-level="1"] { padding-left: 6px; margin-top: 2px; }
+.river-heading-row[data-level="2"] { padding-left: 12px; margin-top: 9px; }
+.river-heading-row[data-level="3"] { padding-left: 24px; margin-top: 2px; }
+
+.chevron-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--muted-ink);
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  cursor: pointer;
+  transition: transform var(--dur-fast) var(--ease-expo), color var(--dur-fast) var(--ease-expo);
+}
+.chevron-btn:hover { color: var(--ink); background: var(--hover-wash); }
+.chevron-btn.is-collapsed svg { transform: rotate(-90deg); }
+
+.reading-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: none;
+  opacity: 0;
+  transform: scale(0.5);
+  transition: opacity var(--dur-fast) var(--ease-expo), transform var(--dur-fast) var(--ease-expo);
+}
+.river-heading-row.is-active-reading .reading-dot {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.heading-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.river-heading-row[data-level="1"] .heading-label {
+  font-size: 13px;
+  font-weight: 620;
+  color: var(--ink);
+  letter-spacing: -0.012em;
+}
+.river-heading-row[data-level="2"] .heading-label {
+  font-size: 12px;
+  font-weight: 560;
+  color: var(--ink);
+}
+.river-heading-row[data-level="3"] .heading-label {
+  font-size: 11.5px;
+  font-weight: 460;
+  color: var(--muted-ink);
+}
+.river-heading-row.is-active-reading .heading-label {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.section-ledger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  margin-left: 4px;
+}
+
+.ledger-pip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 10.5px;
+  font-weight: 550;
+  color: var(--muted-ink);
+}
+.ledger-pip--match { color: var(--search-pill-solid); }
+.ledger-pip--issue { color: var(--spell-text); }
+.ledger-pip--flag { color: var(--flag-accent); }
+
+/* Anchored inline signals beneath each heading */
+.river-items {
+  margin-left: 20px;
+  padding-left: 10px;
+  border-left: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 2px;
+  margin-bottom: 6px;
+}
+.river-section[data-level="3"] .river-items {
+  margin-left: 32px;
+}
+
+.river-item {
+  border-radius: 6px;
+  padding: 6px 8px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  transition: background var(--dur-fast) var(--ease-expo);
+}
+.river-item:hover { background: var(--hover-wash); }
+.river-item.is-selected { background: var(--tinted-band); }
+
+.river-item-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.token-pill {
+  flex: none;
+  font-size: 11px;
+  font-weight: 560;
+  padding: 1px 6px;
+  border-radius: 4px;
+  white-space: nowrap;
+  max-width: 155px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.token-pill--spell {
+  background: var(--spell-focus-bg);
+  color: var(--spell-text);
+}
+.token-pill--lint {
+  background: var(--lint-bg);
+  color: var(--lint-accent);
+}
+.token-pill--match {
+  background: var(--search-match);
+  color: var(--ink);
+}
+.token-pill--flag {
+  background: var(--flag-bg);
+  color: var(--flag-accent);
+}
+
+.item-snippet {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--muted-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.item-snippet mark {
+  background: var(--search-match);
+  color: var(--ink);
+  border-radius: 2px;
+  padding: 0 2px;
+}
+.river-item.is-selected .item-snippet mark {
+  background: var(--search-focus-match);
+  color: var(--search-focus-ink);
+}
+
+.item-actions-inline {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.item-quiet-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease-expo);
+}
+.river-item:hover .item-quiet-actions,
+.river-item.is-selected .item-quiet-actions,
+.river-item:focus-within .item-quiet-actions {
+  opacity: 1;
+}
+
+.mini-action {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--muted-ink);
+  font-size: 10.5px;
+  font-weight: 500;
+  padding: 2px 5px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.mini-action:hover { background: var(--hover-wash); color: var(--ink); }
+
+.fix-chip {
+  appearance: none;
+  font-size: 11px;
+  font-weight: 550;
+  padding: 2px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-expo), border-color var(--dur-fast) var(--ease-expo);
+}
+.fix-chip--top {
+  background: var(--selection);
+  color: var(--accent);
+  border: 1px solid rgba(var(--accent-rgb), 0.34);
+}
+.fix-chip--top:hover {
+  border-color: rgba(var(--accent-rgb), 0.65);
+}
+.fix-chip--alt {
+  background: var(--control-bg);
+  color: var(--ink);
+  border: 1px solid var(--border-strong);
+}
+.fix-chip--alt:hover {
+  background: var(--control-hover);
+}
+
+/* =========================================================================
+   6. DESIGN B — CONTEXTUAL FILTER LENS + UNIFIED DOCUMENT MAP
+   ========================================================================= */
+.lens-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--border);
+}
+.lens-toolbar[hidden] { display: none; }
+
+.stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.stepper-count {
+  font-size: 11.5px;
+  color: var(--muted-ink);
+  min-width: 44px;
+  text-align: center;
+}
+.stepper-count strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+/* Adaptive Contextual Action Band (Folio's kit::tinted_band_surface — zero nested cards) */
+.action-band {
+  background: var(--tinted-band);
+  border-bottom: 1px solid var(--border);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  animation: bandReveal var(--dur-fast) var(--ease-expo);
+}
+.action-band[hidden] { display: none; }
+
+@keyframes bandReveal {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.action-band-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.action-band-context {
+  font-size: 11.5px;
+  color: var(--muted-ink);
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.action-band-context mark {
+  background: var(--search-focus-match);
+  color: var(--search-focus-ink);
+  border-radius: 2px;
+  padding: 0 2px;
+}
+.action-band-context .ctx-spell {
+  color: var(--spell-text);
+  text-decoration: underline wavy var(--spell-error);
+  text-underline-offset: 2px;
+}
+.action-band-context .ctx-lint {
+  color: var(--lint-accent);
+  text-decoration: underline dotted var(--lint-accent);
+  text-underline-offset: 2px;
+}
+
+.action-band-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.action-band-chips {
+  flex: 1 1 auto;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+}
+
+/* UnifiedDocumentMap visual canvas (authentic miniature silhouette geometry) */
+.docmap-zone {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 8px 12px 10px;
+  gap: 6px;
+}
+
+.docmap-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10.5px;
+  color: var(--muted-ink);
+}
+
+.docmap-frame {
+  flex: 1 1 auto;
+  min-height: 0;
+  position: relative;
+  background: var(--paper);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  overflow: hidden;
+  display: flex;
+}
+
+.docmap-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px 18px 14px 12px;
+  position: relative;
+}
+
+/* Live Viewport Reading Bracket (tracks paper sheet scroll smoothly) */
+.docmap-viewport-shade {
+  position: absolute;
+  left: 4px;
+  right: 12px;
+  background: var(--bracket-fill);
+  border-radius: 4px;
+  pointer-events: none;
+  transition: top var(--dur-fast) var(--ease-expo), height var(--dur-fast) var(--ease-expo);
+  z-index: 1;
+}
+
+.docmap-scrub-rail {
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  right: 3px;
+  width: 10px;
+  cursor: ns-resize;
+  z-index: 4;
+}
+
+.docmap-scrub-thumb {
+  position: absolute;
+  left: 3px;
+  width: 3px;
+  border-radius: 999px;
+  background: var(--accent);
+  opacity: 0.72;
+  transition: top var(--dur-fast) var(--ease-expo), height var(--dur-fast) var(--ease-expo), opacity var(--dur-fast);
+}
+.docmap-scrub-rail:hover .docmap-scrub-thumb {
+  opacity: 1;
+  width: 4px;
+  left: 2.5px;
+}
+
+.docmap-block {
+  position: relative;
+  z-index: 2;
+  margin-bottom: 7px;
+  padding: 2px 4px 2px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: opacity var(--dur-fast) var(--ease-expo), background var(--dur-fast) var(--ease-expo);
+}
+.docmap-block:hover { background: var(--hover-wash); }
+.docmap-block.is-dimmed { opacity: 0.24; }
+
+.docmap-block.has-flag::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 2px;
+  bottom: 2px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--flag-accent);
+}
+
+.docmap-heading {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+  margin-bottom: 5px;
+  padding: 2px 4px;
+  border-radius: 4px;
+  position: relative;
+  z-index: 2;
+  cursor: pointer;
+  transition: opacity var(--dur-fast) var(--ease-expo), background var(--dur-fast) var(--ease-expo);
+}
+.docmap-heading:hover { background: var(--hover-wash); }
+.docmap-heading.is-dimmed { opacity: 0.36; }
+.docmap-heading[data-level="1"] { font-size: 11.5px; font-weight: 650; color: var(--ink); }
+.docmap-heading[data-level="2"] { font-size: 11px; font-weight: 580; color: var(--ink); padding-left: 6px; margin-top: 7px; }
+.docmap-heading[data-level="3"] { font-size: 10.5px; font-weight: 500; color: var(--muted-ink); padding-left: 14px; }
+
+.docmap-heading-title {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Word-pill miniature paragraph silhouettes (exact 3.5px height from doc_map/mod.rs) */
+.docmap-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 2.5px;
+  align-items: center;
+}
+.docmap-block.is-quote .docmap-pills {
+  padding-left: 7px;
+  border-left: 1px solid var(--border-strong);
+}
+
+.map-pill {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--pill-normal);
+  flex: none;
+  position: relative;
+  transition: transform var(--dur-fast) var(--ease-expo), background var(--dur-fast) var(--ease-expo);
+}
+
+.map-pill--match {
+  background: var(--search-pill);
+  height: 5px;
+  cursor: pointer;
+}
+.map-pill--spell {
+  background: var(--spell-error);
+  height: 5px;
+  cursor: pointer;
+}
+.map-pill--lint {
+  background: var(--lint-accent);
+  height: 5px;
+  cursor: pointer;
+}
+.map-pill--flag {
+  background: var(--flag-accent);
+  height: 5px;
+  cursor: pointer;
+}
+
+.map-pill.is-focused {
+  transform: scaleY(1.45);
+  box-shadow: 0 0 0 2px var(--paper), 0 0 0 3.5px var(--accent);
+  z-index: 3;
+}
+
+/* Quiet keyboard hint footer in sidebar */
+.sidebar-footer {
+  flex: 0 0 auto;
+  padding: 7px 12px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10.5px;
+  color: var(--muted-ink);
+}
+
+.kbd-list {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.kbd {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 0 4px;
+  border-radius: 3px;
+  border: 1px solid var(--border);
+  background: var(--chrome-bg);
+  color: var(--ink);
+}
+
+.empty-state {
+  padding: 28px 16px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted-ink);
+}
+.empty-state-title {
+  font-size: 12.5px;
+  font-weight: 560;
+  color: var(--ink);
+}
+.empty-state-desc {
+  font-size: 11.5px;
+  line-height: 1.45;
+  max-width: 230px;
+}
+
+/* =========================================================================
+   7. CENTER WORKSPACE: TITLEBAR + FLOATING PAPER SHEET
+   ========================================================================= */
+.center-col {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.center-titlebar {
+  height: var(--titlebar-h);
+  flex: 0 0 var(--titlebar-h);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px 0 8px;
+  user-select: none;
+}
+
+.doc-title-crumb {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--ink);
+  font-weight: 500;
+  padding: 4px 6px;
+}
+
+.dirty-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease-expo);
+}
+.dirty-dot.is-dirty { opacity: 1; }
+
+.window-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: 4px;
+}
+
+/* Floating paper sheet container (matches workspace_view.rs document_sheet_card_style) */
+.sheet-stage {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 0 12px 8px 4px;
+  display: flex;
+}
+.left-sidebar.is-collapsed + .center-col .sheet-stage {
+  padding-left: 12px;
+}
+
+.paper-sheet {
+  flex: 1 1 auto;
+  min-height: 0;
+  background: var(--paper);
+  border-radius: 12px;
+  border: 1px solid var(--sheet-border);
+  box-shadow: var(--sheet-shadow);
+  overflow-y: auto;
+  position: relative;
+  scroll-behavior: smooth;
+}
+
+.manuscript-column {
+  max-width: 66ch;
+  margin: 0 auto;
+  padding: 52px 44px 120px;
+  font-family: var(--font-serif);
+  font-size: 17.5px;
+  line-height: 1.72;
+  color: var(--ink);
+}
+
+.doc-block {
+  position: relative;
+  margin: 0 0 1.15em;
+  padding: 2px 0;
+  border-radius: 4px;
+}
+
+/* Marginal landing ink pulse (exact 480ms LANDING_PULSE_MS behavior from motion.rs) */
+.doc-block::before {
+  content: "";
+  position: absolute;
+  left: -20px;
+  top: 4px;
+  bottom: 4px;
+  width: 2.5px;
+  border-radius: 2px;
+  background: var(--accent);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.doc-block.is-landing-pulse::before {
+  animation: landingInkPulse var(--dur-pulse) var(--ease-expo);
+}
+
+@keyframes landingInkPulse {
+  0% { opacity: 0; transform: scaleY(0.6); }
+  12% { opacity: 0.95; transform: scaleY(1); }
+  100% { opacity: 0; transform: scaleY(1); }
+}
+
+/* Quiet bookmark margin trigger on each block */
+.block-bookmark-btn {
+  position: absolute;
+  left: -34px;
+  top: 5px;
+  width: 22px;
+  height: 22px;
+  border: none;
+  background: transparent;
+  color: var(--dimmed-ink);
+  border-radius: 5px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease-expo), color var(--dur-fast) var(--ease-expo), background var(--dur-fast);
+}
+.doc-block:hover .block-bookmark-btn,
+.block-bookmark-btn:focus-visible,
+.doc-block.is-bookmarked .block-bookmark-btn {
+  opacity: 1;
+}
+.block-bookmark-btn:hover {
+  background: var(--hover-wash);
+  color: var(--ink);
+}
+.doc-block.is-bookmarked .block-bookmark-btn {
+  color: var(--flag-accent);
+}
+
+.block-flag-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-ui);
+  font-size: 11px;
+  color: var(--flag-accent);
+  background: var(--flag-bg);
+  padding: 2px 8px;
+  border-radius: 999px;
+  margin-top: 6px;
+  cursor: pointer;
+}
+
+/* Literary heading scale (more space above than below) */
+.doc-h1 {
+  font-family: var(--font-serif);
+  font-size: 2.15rem;
+  font-weight: 500;
+  line-height: 1.18;
+  letter-spacing: -0.025em;
+  margin: 0 0 0.7em;
+  color: var(--ink);
+}
+
+.doc-h2 {
+  font-family: var(--font-serif);
+  font-size: 1.42rem;
+  font-weight: 500;
+  line-height: 1.28;
+  letter-spacing: -0.018em;
+  margin: 1.85em 0 0.55em;
+  color: var(--ink);
+}
+
+.doc-h3 {
+  font-family: var(--font-serif);
+  font-size: 1.12rem;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
+  margin: 1.45em 0 0.45em;
+  color: var(--muted-ink);
+}
+
+.doc-quote {
+  margin: 1.35em 0;
+  padding: 2px 0 2px 20px;
+  border-left: 1px solid var(--border-strong);
+  font-style: italic;
+  color: var(--muted-ink);
+}
+
+/* Inline highlights inside the manuscript */
+.search-hit {
+  background: var(--search-match);
+  color: var(--ink);
+  border-radius: 3px;
+  padding: 1px 0;
+  cursor: pointer;
+}
+.search-hit.is-focused {
+  background: var(--search-focus-match);
+  color: var(--search-focus-ink);
+  box-shadow: 0 0 0 1px rgba(var(--ink-rgb), 0.14);
+}
+
+.spell-hit {
+  text-decoration: underline wavy var(--spell-error);
+  text-underline-offset: 4px;
+  text-decoration-thickness: 1.4px;
+  border-radius: 3px;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-expo);
+}
+.spell-hit:hover { background: var(--spell-focus-bg); }
+.spell-hit.is-focused {
+  background: var(--spell-focus-bg);
+}
+
+.lint-hit {
+  text-decoration: underline dotted var(--lint-accent);
+  text-underline-offset: 4px;
+  text-decoration-thickness: 1.6px;
+  border-radius: 3px;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-expo);
+}
+.lint-hit:hover,
+.lint-hit.is-focused {
+  background: var(--lint-bg);
+}
+
+/* Subtle settled flash after applying a fix */
+.fixed-flash {
+  border-radius: 3px;
+  animation: fixSettle 700ms var(--ease-expo);
+}
+@keyframes fixSettle {
+  0% { background: rgba(31, 143, 79, 0.28); }
+  100% { background: transparent; }
+}
+
+/* =========================================================================
+   8. BOTTOM STATUS HUD (30px, matches titlebar.rs view_status_hud)
+   ========================================================================= */
+.status-hud {
+  height: var(--status-h);
+  flex: 0 0 var(--status-h);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 16px;
+  font-size: 11.5px;
+  color: var(--muted-ink);
+  user-select: none;
+}
+
+.status-toast {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--accent);
+}
+
+/* =========================================================================
+   9. COLLAPSIBLE DESIGN RATIONALE SLIDE-OVER DRAWER
+   ========================================================================= */
+.rationale-backdrop {
+  position: fixed;
+  inset: var(--lab-h) 0 0 0;
+  background: rgba(0, 0, 0, 0.24);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur-med) var(--ease-expo);
+  z-index: 40;
+}
+.rationale-backdrop.is-open {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.rationale-drawer {
+  position: fixed;
+  top: var(--lab-h);
+  right: 0;
+  bottom: 0;
+  width: min(520px, 92vw);
+  background: var(--paper);
+  border-left: 1px solid var(--border);
+  box-shadow: var(--popover-shadow);
+  transform: translateX(100%);
+  transition: transform var(--dur-med) var(--ease-expo);
+  z-index: 45;
+  display: flex;
+  flex-direction: column;
+}
+.rationale-drawer.is-open {
+  transform: translateX(0);
+}
+
+.rationale-header {
+  padding: 16px 20px 14px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.rationale-header h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 620;
+  letter-spacing: -0.015em;
+}
+
+.rationale-body {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 18px 20px 28px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--ink);
+}
+
+.rationale-body h3 {
+  font-size: 13px;
+  font-weight: 620;
+  margin: 20px 0 8px;
+  color: var(--ink);
+}
+.rationale-body h3:first-child { margin-top: 0; }
+.rationale-body p {
+  margin: 0 0 10px;
+  color: var(--muted-ink);
+}
+.rationale-body strong { color: var(--ink); font-weight: 600; }
+.rationale-body code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 1px 4px;
+  color: var(--ink);
+}
+
+.compare-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 10px 0 14px;
+  font-size: 11.5px;
+}
+.compare-table th,
+.compare-table td {
+  text-align: left;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+.compare-table th {
+  font-weight: 600;
+  color: var(--ink);
+  background: var(--chrome-bg);
+}
+.compare-table td { color: var(--muted-ink); }
+.compare-table td:first-child {
+  font-weight: 560;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.rationale-list {
+  margin: 6px 0 12px;
+  padding-left: 16px;
+  color: var(--muted-ink);
+}
+.rationale-list li { margin-bottom: 6px; }
+
+/* Responsive tightening for smaller browser panes */
+@media (max-width: 960px) {
+  :root { --sidebar-w: 288px; }
+  .sprint-ticket, .seg-key { display: none; }
+  .manuscript-column { padding: 36px 28px 96px; font-size: 16px; }
+}
+@media (max-width: 720px) {
+  .theme-btn span:not(.theme-swatch) { display: none; }
+}
+</style>
+</head>
+<body>
+<div class="app-root">
+  <!-- ===================================================================
+       QUIET DESIGN SPRINT HARNESS BAR (Theme, Mode A/B, Motion, Rationale)
+       =================================================================== -->
+  <header class="sprint-bar" aria-label="Design exploration controls">
+    <div class="sprint-meta">
+      <span class="sprint-title">Unified Document Panel</span>
+      <span class="sprint-ticket">fol-8h31</span>
+    </div>
+
+    <div class="segmented" role="group" aria-label="Interaction mode comparison">
+      <button class="seg-btn" id="mode-a-btn" type="button" aria-pressed="true" data-mode="a">
+        Design A · Section-Anchored River <span class="seg-key">1</span>
+      </button>
+      <button class="seg-btn" id="mode-b-btn" type="button" aria-pressed="false" data-mode="b">
+        Design B · Filter Lens + Doc Map <span class="seg-key">2</span>
+      </button>
+    </div>
+
+    <div class="sprint-controls">
+      <div class="theme-pills" role="group" aria-label="Folio theme">
+        <button class="theme-btn" type="button" data-theme-pick="paper-light" aria-pressed="true" title="Paper Light">
+          <span class="theme-swatch" style="background:#fbf9f6"></span><span>Paper</span>
+        </button>
+        <button class="theme-btn" type="button" data-theme-pick="warm-sepia" aria-pressed="false" title="Warm Sepia">
+          <span class="theme-swatch" style="background:#f6f0e2"></span><span>Sepia</span>
+        </button>
+        <button class="theme-btn" type="button" data-theme-pick="dark-ink" aria-pressed="false" title="Dark Ink">
+          <span class="theme-swatch" style="background:#17181b"></span><span>Dark</span>
+        </button>
+        <button class="theme-btn" type="button" data-theme-pick="oled-black" aria-pressed="false" title="OLED Black">
+          <span class="theme-swatch" style="background:#000000"></span><span>OLED</span>
+        </button>
+      </div>
+
+      <button class="btn-subtle" id="reduce-motion-btn" type="button" aria-pressed="false" title="Toggle Reduce Motion (mirrors Folio MotionClock)">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9 12h6"/></svg>
+        Reduce Motion
+      </button>
+
+      <button class="btn-secondary" id="rationale-btn" type="button" aria-expanded="false">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>
+        Design Rationale
+      </button>
+    </div>
+  </header>
+
+  <!-- ===================================================================
+       AUTHENTIC FOLIO WORKBENCH SHELL
+       =================================================================== -->
+  <div class="workbench-shell">
+    <div class="workbench-main">
+      <!-- LEFT RECESSED DOCUMENT SIDEBAR (324px, zero tab bar) -->
+      <aside class="left-sidebar" id="left-sidebar" aria-label="Unified Document Panel">
+        <div class="sidebar-inner">
+          <div class="sidebar-header">
+            <button class="icon-btn" id="sidebar-collapse-btn" type="button" aria-pressed="true" title="Toggle Document Panel">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></svg>
+            </button>
+            <span class="sidebar-title">Document</span>
+            <span class="sidebar-spacer"></span>
+            <button class="spell-live-toggle" id="spell-live-btn" type="button" data-paused="false" title="Pause or resume live spell and lint check">
+              <span class="status-dot"></span>
+              <span id="spell-live-label">Check on</span>
+            </button>
+          </div>
+
+          <!-- Persistent Unified Search & Replace Bar -->
+          <div class="panel-search-zone">
+            <div class="search-field-wrap" id="search-field-wrap">
+              <span class="search-field-icon" aria-hidden="true">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+              </span>
+              <input class="search-input" id="search-input" type="text" placeholder="Search manuscript…" autocomplete="off" spellcheck="false" aria-label="Search manuscript" />
+              <span class="search-kbd-hint" id="search-kbd-hint">/</span>
+              <button class="search-clear-btn" id="search-clear-btn" type="button" title="Clear search (Esc)" hidden>
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+              </button>
+              <div class="search-flags">
+                <button class="flag-chip" id="flag-regex" type="button" aria-pressed="false" title="Regular expression">.*</button>
+                <button class="flag-chip" id="flag-case" type="button" aria-pressed="false" title="Exact case">Aa</button>
+                <button class="flag-chip" id="flag-replace" type="button" aria-pressed="false" title="Toggle Replace">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/></svg>
+                </button>
+              </div>
+            </div>
+
+            <div class="search-error-msg" id="search-error-msg" hidden></div>
+
+            <div class="replace-row" id="replace-row" hidden>
+              <input class="replace-input" id="replace-input" type="text" placeholder="Replace with…" autocomplete="off" spellcheck="false" aria-label="Replace text" />
+              <button class="btn-primary" id="replace-one-btn" type="button">Replace</button>
+              <button class="btn-secondary" id="replace-all-btn" type="button">All</button>
+            </div>
+          </div>
+
+          <!-- Unified Filter Lens Strip (All / Matches / Issues / Bookmarked) -->
+          <div class="lens-strip" role="group" aria-label="Document signal lens">
+            <button class="lens-btn" type="button" data-lens="all" aria-pressed="true">
+              All
+            </button>
+            <button class="lens-btn" type="button" data-lens="matches" aria-pressed="false">
+              <span class="lens-dot lens-dot--match"></span>
+              Matches
+              <span class="lens-count tabular" id="count-matches">0</span>
+            </button>
+            <button class="lens-btn" type="button" data-lens="issues" aria-pressed="false">
+              <span class="lens-dot lens-dot--issue" id="dot-issues"></span>
+              Issues
+              <span class="lens-count tabular" id="count-issues">0</span>
+            </button>
+            <button class="lens-btn" type="button" data-lens="bookmarked" aria-pressed="false">
+              <span class="lens-dot lens-dot--flag"></span>
+              Bookmarked
+              <span class="lens-count tabular" id="count-bookmarked">0</span>
+            </button>
+          </div>
+
+          <!-- DYNAMIC PANEL BODY: Switches between Design A and Design B -->
+          <div class="panel-body" id="panel-body"></div>
+
+          <!-- Quiet Keyboard Footer -->
+          <div class="sidebar-footer">
+            <div class="kbd-list">
+              <span><span class="kbd">j</span> <span class="kbd">k</span> step</span>
+              <span><span class="kbd">/</span> find</span>
+              <span><span class="kbd">Tab</span> fix</span>
+              <span><span class="kbd">Esc</span> clear</span>
+            </div>
+            <button class="mini-action" id="footer-bulk-btn" type="button" hidden></button>
+          </div>
+        </div>
+      </aside>
+
+      <!-- CENTER COLUMN: TITLEBAR + FLOATING PAPER SHEET -->
+      <main class="center-col">
+        <div class="center-titlebar">
+          <button class="icon-btn" id="titlebar-open-sidebar" type="button" title="Show Document Panel" hidden>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></svg>
+          </button>
+          <button class="btn-subtle" type="button" id="file-menu-btn">
+            File
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+
+          <div class="doc-title-crumb">
+            <span>the-glass-observatory.md</span>
+            <span class="dirty-dot" id="dirty-dot" title="Unsaved edits"></span>
+          </div>
+
+          <span class="sidebar-spacer"></span>
+
+          <button class="btn-subtle" type="button" aria-pressed="true" id="workbench-toggle-btn" title="Toggle Workbench sidebar">
+            <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/><path d="M15 3v18"/></svg>
+            Workbench
+          </button>
+
+          <button class="icon-btn" type="button" id="reset-demo-btn" title="Reset manuscript edits to original draft">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+          </button>
+
+          <div class="window-dots" aria-hidden="true">
+            <span class="icon-btn" style="cursor:default"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M5 12h14"/></svg></span>
+            <span class="icon-btn" style="cursor:default"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><rect x="4" y="4" width="16" height="16" rx="2"/></svg></span>
+            <span class="icon-btn" style="cursor:default"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></span>
+          </div>
+        </div>
+
+        <div class="sheet-stage">
+          <div class="paper-sheet" id="paper-sheet" tabindex="0" aria-label="Manuscript canvas">
+            <article class="manuscript-column" id="manuscript"></article>
+          </div>
+        </div>
+      </main>
+    </div>
+
+    <!-- AUTHENTIC 30PX STATUS HUD -->
+    <footer class="status-hud">
+      <div class="tabular" id="status-metrics">0% · 0 words · 0 paragraphs · 0 pages · 0 min read</div>
+      <div class="status-toast" id="status-toast"></div>
+    </footer>
+  </div>
+
+  <!-- ===================================================================
+       COLLAPSIBLE DESIGN RATIONALE DRAWER
+       =================================================================== -->
+  <div class="rationale-backdrop" id="rationale-backdrop"></div>
+  <aside class="rationale-drawer" id="rationale-drawer" aria-label="Design Rationale" aria-hidden="true">
+    <div class="rationale-header">
+      <h2>Design rationale &amp; Iced 0.14 mapping</h2>
+      <button class="icon-btn" id="rationale-close-btn" type="button" title="Close (Esc)">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+      </button>
+    </div>
+    <div class="rationale-body">
+      <h3>One mental model, zero tab bar</h3>
+      <p>
+        Folio already renders <code>UnifiedDocumentMap</code> underneath all three left tabs (<code>Outline</code>, <code>Search</code>, and <code>Spelling</code>). Splitting those tabs makes writers swap away from document structure to inspect a match or fix a word, and spends 38 px of vertical space on a redundant tab bar.
+      </p>
+      <p>
+        Both explorations replace the three tabs with one persistent search bar and one four-state lens strip (<code>All</code>, <code>Matches</code>, <code>Issues</code>, <code>Bookmarked</code>). Structure stays anchored at all times. Search, Spelling/Lint, and Bookmarks act as non-destructive lenses on the same document spine.
+      </p>
+
+      <h3>Design A vs. Design B tradeoffs</h3>
+      <table class="compare-table">
+        <thead>
+          <tr>
+            <th>Axis</th>
+            <th>Design A · Section-Anchored River</th>
+            <th>Design B · Filter Lens + Doc Map</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Primary affordance</td>
+            <td>Readable heading stream with match excerpts, inline fix chips, and bookmark notes anchored under each section.</td>
+            <td>Proportional miniature <code>UnifiedDocumentMap</code> with live viewport reading bracket and one adaptive contextual action band.</td>
+          </tr>
+          <tr>
+            <td>Fastest workflow</td>
+            <td>Scanning and batch-fixing issues across a chapter without stepping one-by-one.</td>
+            <td>Seeing where matches or issues cluster across a 100k-word book and scrubbing to them spatially.</td>
+          </tr>
+          <tr>
+            <td>Visual calm at rest</td>
+            <td>Clean outline with quiet right-aligned section counts; inline rows appear when focused, searched, or filtered.</td>
+            <td>Maximum serenity at rest: contextual action band collapses to 0 px until an item is focused.</td>
+          </tr>
+          <tr>
+            <td>Large-file scaling</td>
+            <td>Virtualize visible section slices in <code>O(viewport)</code>; cap expanded inline rows per section with a "Show more" fold.</td>
+            <td>Already virtualized via <code>DocumentMapSource</code> and <code>WordPillLru</code> in <code>doc_map/virtual_map.rs</code>.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h3>Hybrid opportunity</h3>
+      <p>
+        These two models combine cleanly. Folio can use <strong>Design B</strong> at rest (<code>All</code>) so writers keep the spatial Document Map and reading bracket, then switch into <strong>Design A</strong>'s scannable text river when a writer picks a narrow lens (<code>Matches</code>, <code>Issues</code>, or <code>Bookmarked</code>).
+      </p>
+
+      <h3>Iced 0.14 architecture mapping</h3>
+      <ul class="rationale-list">
+        <li>
+          <strong>Remove <code>LeftDrawer</code> tabs:</strong> In <code>crates/folio-ui/src/app/inspector_view.rs</code>, replace <code>LeftDrawer::{Outline, Search, Spelling}</code> and <code>SlidingInkRule</code> with <code>DocumentPanelLens::{All, Matches, Issues, Flagged}</code>, one persistent <code>kit::text_field</code>, and an inline Replace toggle.
+        </li>
+        <li>
+          <strong>One adaptive action band:</strong> Reuse <code>view_focused_spelling_section</code> and <code>view_focused_search_replace_section</code> inside a single <code>kit::tinted_band_surface</code> slot in <code>match_review.rs</code>, animated through <code>MotionClock</code> (150 ms <code>ease_out_expo</code>, 0% idle CPU when settled).
+        </li>
+        <li>
+          <strong>Multi-channel <code>UnifiedDocumentMap</code>:</strong> Pass <code>active_lens</code> into <code>UnifiedDocumentMapView</code> in <code>doc_map/widget.rs</code> to dim non-matching blocks to 0.24 alpha and route pill hits to <code>DocumentMapHit::{SearchMatch, SpellIssue, FlaggedBlock}</code>.
+        </li>
+        <li>
+          <strong>Off-thread section summaries:</strong> Keep the UI thread in <code>O(viewport)</code> by computing per-heading match, issue, and flag counts on <code>BlockEvalPool::global()</code> alongside <code>SearchCache</code> and <code>SpellCache</code> delta splices.
+        </li>
+      </ul>
+    </div>
+  </aside>
+</div>
+
+<script>
+(() => {
+  /* =========================================================================
+     REALISTIC LITERARY MANUSCRIPT DATA (mutable state with Undo support)
+     ========================================================================= */
+  const INITIAL_BLOCKS = [
+    {
+      id: "b-0", type: "h1", sectionId: "b-0", level: 1,
+      text: "The Glass Observatory"
+    },
+    {
+      id: "b-1", type: "p", sectionId: "b-0",
+      text: "In November the headland loses its horizon before four o'clock. Salt mist climbs the granite stair, gathers along the iron mullions of the dome, and settles in beads across the brass meridean circle until every engraved degree blurs into silver."
+    },
+    {
+      id: "b-2", type: "p", sectionId: "b-0",
+      text: "We kept the grinding bench beside the north window where indirect light stayed steady through the afternoon. On calm days you could smell pitch, wet emery, and cedar shavings from the lens cases stacked beneath the ledger table.",
+      bookmark: { kind: "Critique", note: "Tighten opening cadence before the lantern arrives" }
+    },
+    {
+      id: "b-3", type: "h2", sectionId: "b-3", level: 2,
+      text: "I. Notes on Refraction"
+    },
+    {
+      id: "b-4", type: "p", sectionId: "b-3",
+      text: "Crown glass cools slower at its heart than at its rim. If you rush the annealing oven by half an hour, invisible strain stays locked inside the blank, and no amount of polishing will cure the faint ghost refracton along the eastern limb of a bright star."
+    },
+    {
+      id: "b-5", type: "quote", sectionId: "b-3",
+      text: "Every instrument remembers the tremor of the hand that ground its lens, and confesses it only when the night turns clear."
+    },
+    {
+      id: "b-6", type: "p", sectionId: "b-3",
+      text: "When the barometer fell below twenty-nine inches, the the harbor foghorn carried straight up the chimney flue. We logged azimuth readings anyway, trusting dead reckoning and a shaded oil lantern while the shutter chains rattled overhead."
+    },
+    {
+      id: "b-7", type: "h3", sectionId: "b-7", level: 3,
+      text: "The Brass Transit"
+    },
+    {
+      id: "b-8", type: "p", sectionId: "b-7",
+      text: "Each evening began with the same quiet calibraton. First we leveled the granite piers with a spirit vial, then checked the spider-silk reticle against the distant beacon on Gull Rock before uncapping the objective."
+    },
+    {
+      id: "b-9", type: "p", sectionId: "b-7",
+      text: "After coastal gales, salt crust wedged beneath the brass collar of the eyepiece. Two drops of clock oil freed the rack-and-pinion gear without disturbing the focal plane.",
+      bookmark: { kind: "Todo", note: "Verify 1894 Greenwich transit pier collar specs" }
+    },
+    {
+      id: "b-10", type: "h2", sectionId: "b-10", level: 2,
+      text: "II. Winter Logbook"
+    },
+    {
+      id: "b-11", type: "p", sectionId: "b-10",
+      text: "A sharp frost occured on the fourteenth of January after three days of rain. By midnight the dome track had iced shut, leaving only a narrow slit open toward Orion while our breath froze white on the brass housing."
+    },
+    {
+      id: "b-12", type: "p", sectionId: "b-10",
+      text: "Through the salt-streaked glass  while the regulator clock beat seconds against the masonry wall, the harbor light blinked twice, vanished behind a squall, and returned brighter than before."
+    },
+    {
+      id: "b-13", type: "h3", sectionId: "b-13", level: 3,
+      text: "Meridian Drift"
+    },
+    {
+      id: "b-14", type: "p", sectionId: "b-13",
+      text: "Over six consecutive nights the same persistant offset appeared in our transit timings: four tenths of a second eastward, too uniform for observer fatigue and too slow for clockwork error."
+    },
+    {
+      id: "b-15", type: "p", sectionId: "b-13",
+      text: "At dawn we found the answer in the cellar arches. Frost heave had tilted the south pier by the width of a linen thread, turning the entire glass observatory into a slow pendulum leaning toward the tide.",
+      bookmark: { kind: "Synopsis", note: "Turning point: the building itself is drifting" }
+    },
+    {
+      id: "b-16", type: "h2", sectionId: "b-16", level: 2,
+      text: "III. After the Fog Clears"
+    },
+    {
+      id: "b-17", type: "p", sectionId: "b-16",
+      text: "We shimmed the brass baseplate with copper leaf to accomodate the winter lean and penciled a new correction table inside the front cover of the logbook. Nothing built on a headland stays level forever."
+    },
+    {
+      id: "b-18", type: "p", sectionId: "b-16",
+      text: "By nine o'clock the fog lifted in a single sheet. Morning light poured across the bare oak floorboards, turning dust motes into slow constellations long after the night's stars had gone pale.",
+      bookmark: { kind: "Bookmark", note: "Candidate closing line for Part I" }
+    }
+  ];
+
+  // Authentic spelling & editorial lint catalog (dynamically matched in live block text)
+  const ISSUE_CATALOG = [
+    {
+      id: "iss-1", blockId: "b-1", kind: "spell", word: "meridean",
+      suggestions: ["meridian", "median", "meridians"],
+      label: "Spelling"
+    },
+    {
+      id: "iss-2", blockId: "b-4", kind: "spell", word: "refracton",
+      suggestions: ["refraction", "refractor", "refractive"],
+      label: "Spelling"
+    },
+    {
+      id: "iss-3", blockId: "b-6", kind: "lint", word: "the the",
+      suggestions: ["the"],
+      label: "Repeated word"
+    },
+    {
+      id: "iss-4", blockId: "b-8", kind: "spell", word: "calibraton",
+      suggestions: ["calibration", "calibrating", "calibrate"],
+      label: "Spelling"
+    },
+    {
+      id: "iss-5", blockId: "b-11", kind: "spell", word: "occured",
+      suggestions: ["occurred", "occurs", "obscured"],
+      label: "Spelling"
+    },
+    {
+      id: "iss-6", blockId: "b-12", kind: "lint", word: "glass  while",
+      suggestions: ["glass while"],
+      label: "Consecutive spaces"
+    },
+    {
+      id: "iss-7", blockId: "b-14", kind: "spell", word: "persistant",
+      suggestions: ["persistent", "persisted", "insistent"],
+      label: "Spelling"
+    },
+    {
+      id: "iss-8", blockId: "b-17", kind: "spell", word: "accomodate",
+      suggestions: ["accommodate", "accommodated", "accommodates"],
+      label: "Spelling"
+    }
+  ];
+
+  /* =========================================================================
+     APPLICATION STATE
+     ========================================================================= */
+  const state = {
+    mode: "a",              // "a" (Section-Anchored River) | "b" (Filter Lens + Doc Map)
+    theme: "paper-light",
+    reduceMotion: false,
+    sidebarOpen: true,
+    rationaleOpen: false,
+    spellEnabled: true,
+    lens: "all",            // "all" | "matches" | "issues" | "bookmarked"
+    query: "",
+    regexMode: false,
+    exactCase: false,
+    replaceOpen: false,
+    replacement: "",
+    searchError: null,
+    activeSectionId: "b-0",
+    collapsedSections: new Set(),
+    focusedItem: null,      // { kind: "match"|"issue"|"bookmark"|"section", id: string }
+    blocks: structuredClone(INITIAL_BLOCKS),
+    ignoredIssues: new Set(),
+    ignoredWords: new Set(),
+    customDict: new Set(),
+    ignoredMatchKeys: new Set(),
+    undoStack: [],
+    dirty: false,
+    lastFixedBlockId: null,
+    lastFixedToken: null,
+    toastTimer: null,
+    toastText: "",
+    canUndoToast: false,
+    scrollPct: 0
+  };
+
+  /* =========================================================================
+     DOM REFERENCES
+     ========================================================================= */
+  const htmlEl = document.documentElement;
+  const panelBody = document.getElementById("panel-body");
+  const manuscriptEl = document.getElementById("manuscript");
+  const paperSheet = document.getElementById("paper-sheet");
+  const searchInput = document.getElementById("search-input");
+  const searchWrap = document.getElementById("search-field-wrap");
+  const searchKbdHint = document.getElementById("search-kbd-hint");
+  const searchClearBtn = document.getElementById("search-clear-btn");
+  const searchErrorMsg = document.getElementById("search-error-msg");
+  const replaceRow = document.getElementById("replace-row");
+  const replaceInput = document.getElementById("replace-input");
+  const flagRegexBtn = document.getElementById("flag-regex");
+  const flagCaseBtn = document.getElementById("flag-case");
+  const flagReplaceBtn = document.getElementById("flag-replace");
+  const leftSidebar = document.getElementById("left-sidebar");
+  const sidebarCollapseBtn = document.getElementById("sidebar-collapse-btn");
+  const titlebarOpenSidebarBtn = document.getElementById("titlebar-open-sidebar");
+  const workbenchToggleBtn = document.getElementById("workbench-toggle-btn");
+  const spellLiveBtn = document.getElementById("spell-live-btn");
+  const spellLiveLabel = document.getElementById("spell-live-label");
+  const dirtyDot = document.getElementById("dirty-dot");
+  const statusMetrics = document.getElementById("status-metrics");
+  const statusToast = document.getElementById("status-toast");
+  const footerBulkBtn = document.getElementById("footer-bulk-btn");
+  const rationaleBtn = document.getElementById("rationale-btn");
+  const rationaleDrawer = document.getElementById("rationale-drawer");
+  const rationaleBackdrop = document.getElementById("rationale-backdrop");
+  const rationaleCloseBtn = document.getElementById("rationale-close-btn");
+
+  /* =========================================================================
+     SVG ICON HELPERS (consistent 1.75px stroke Lucide icons from icons.rs)
+     ========================================================================= */
+  const ICONS = {
+    chevron: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>`,
+    prev: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6"/></svg>`,
+    next: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>`,
+    bookmark: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/></svg>`,
+    bookmarkFilled: `<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/></svg>`,
+    check: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>`
+  };
+
+  /* =========================================================================
+     DERIVED SIGNALS ENGINE (Matches, Issues, Bookmarks, Sections)
+     ========================================================================= */
+  function escapeHtml(str) {
+    return str
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function escapeRegExp(str) {
+    return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+
+  function buildSearchRegex() {
+    state.searchError = null;
+    if (!state.query) return null;
+    const flags = state.exactCase ? "g" : "gi";
+    try {
+      const pattern = state.regexMode ? state.query : escapeRegExp(state.query);
+      return new RegExp(pattern, flags);
+    } catch (err) {
+      state.searchError = "Invalid regular expression";
+      return null;
+    }
+  }
+
+  function computeDerived() {
+    const regex = buildSearchRegex();
+    const matches = [];
+    const issues = [];
+    const bookmarks = [];
+    const sections = [];
+
+    for (const block of state.blocks) {
+      if (block.type === "h1" || block.type === "h2" || block.type === "h3") {
+        sections.push({
+          id: block.id,
+          level: block.level,
+          title: block.text,
+          matches: [],
+          issues: [],
+          bookmarks: []
+        });
+      }
+    }
+    const sectionById = new Map(sections.map(s => [s.id, s]));
+
+    // 1. Live search matches
+    if (regex) {
+      for (const block of state.blocks) {
+        regex.lastIndex = 0;
+        let m;
+        let occ = 0;
+        while ((m = regex.exec(block.text)) !== null) {
+          if (m[0].length === 0) {
+            regex.lastIndex++;
+            continue;
+          }
+          const start = m.index;
+          const end = start + m[0].length;
+          const matchKey = `${block.id}:${start}:${m[0]}`;
+          if (!state.ignoredMatchKeys.has(matchKey)) {
+            const item = {
+              id: `m-${block.id}-${occ}`,
+              key: matchKey,
+              kind: "match",
+              blockId: block.id,
+              sectionId: block.sectionId,
+              start,
+              end,
+              matchedText: m[0],
+              context: makeSnippet(block.text, start, end)
+            };
+            matches.push(item);
+            sectionById.get(block.sectionId)?.matches.push(item);
+          }
+          occ++;
+          if (matches.length > 300) break;
+        }
+      }
+    }
+
+    // 2. Live spelling & lint issues
+    if (state.spellEnabled) {
+      for (const def of ISSUE_CATALOG) {
+        if (state.ignoredIssues.has(def.id)) continue;
+        if (def.kind === "spell" && (state.ignoredWords.has(def.word) || state.customDict.has(def.word))) continue;
+        const block = state.blocks.find(b => b.id === def.blockId);
+        if (!block) continue;
+        const idx = block.text.indexOf(def.word);
+        if (idx === -1) continue;
+        const item = {
+          id: def.id,
+          kind: "issue",
+          issueKind: def.kind,
+          label: def.label,
+          blockId: block.id,
+          sectionId: block.sectionId,
+          start: idx,
+          end: idx + def.word.length,
+          word: def.word,
+          suggestions: def.suggestions,
+          context: makeSnippet(block.text, idx, idx + def.word.length)
+        };
+        issues.push(item);
+        sectionById.get(block.sectionId)?.issues.push(item);
+      }
+    }
+
+    // 3. Bookmarked / Flagged blocks
+    for (const block of state.blocks) {
+      if (block.bookmark) {
+        const item = {
+          id: `bm-${block.id}`,
+          kind: "bookmark",
+          blockId: block.id,
+          sectionId: block.sectionId,
+          flagKind: block.bookmark.kind,
+          note: block.bookmark.note,
+          excerpt: block.text.slice(0, 82) + (block.text.length > 82 ? "…" : "")
+        };
+        bookmarks.push(item);
+        sectionById.get(block.sectionId)?.bookmarks.push(item);
+      }
+    }
+
+    return { matches, issues, bookmarks, sections, sectionById };
+  }
+
+  function makeSnippet(text, start, end) {
+    const pad = 28;
+    const s = Math.max(0, start - pad);
+    const e = Math.min(text.length, end + pad);
+    return {
+      before: (s > 0 ? "…" : "") + text.slice(s, start),
+      hit: text.slice(start, end),
+      after: text.slice(end, e) + (e < text.length ? "…" : "")
+    };
+  }
+
+  /* =========================================================================
+     MUTATION & UNDO HELPERS
+     ========================================================================= */
+  function pushUndo(label) {
+    state.undoStack.push({
+      label,
+      blocks: structuredClone(state.blocks),
+      ignoredIssues: new Set(state.ignoredIssues),
+      ignoredWords: new Set(state.ignoredWords),
+      customDict: new Set(state.customDict),
+      ignoredMatchKeys: new Set(state.ignoredMatchKeys),
+      dirty: state.dirty
+    });
+    if (state.undoStack.length > 40) state.undoStack.shift();
+  }
+
+  function performUndo() {
+    const prev = state.undoStack.pop();
+    if (!prev) return;
+    state.blocks = prev.blocks;
+    state.ignoredIssues = prev.ignoredIssues;
+    state.ignoredWords = prev.ignoredWords;
+    state.customDict = prev.customDict;
+    state.ignoredMatchKeys = prev.ignoredMatchKeys;
+    state.dirty = prev.dirty;
+    showToast(`Undid: ${prev.label}`, false);
+    renderAll();
+  }
+
+  function showToast(text, withUndo = false) {
+    state.toastText = text;
+    state.canUndoToast = withUndo && state.undoStack.length > 0;
+    renderToast();
+    clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(() => {
+      state.toastText = "";
+      state.canUndoToast = false;
+      renderToast();
+    }, 4600);
+  }
+
+  function renderToast() {
+    if (!state.toastText) {
+      statusToast.innerHTML = "";
+      return;
+    }
+    const undoBtn = state.canUndoToast
+      ? `<button class="mini-action" id="toast-undo-btn" type="button" style="color:var(--accent);font-weight:600">Undo</button>`
+      : "";
+    statusToast.innerHTML = `<span>${escapeHtml(state.toastText)}</span>${undoBtn}`;
+    const btn = document.getElementById("toast-undo-btn");
+    if (btn) btn.addEventListener("click", performUndo);
+  }
+
+  function applyIssueFix(issueId, replacement) {
+    const derived = computeDerived();
+    const idx = derived.issues.findIndex(i => i.id === issueId);
+    if (idx === -1) return;
+    const issue = derived.issues[idx];
+    const block = state.blocks.find(b => b.id === issue.blockId);
+    if (!block) return;
+
+    pushUndo(`Fix "${issue.word}"`);
+    block.text = block.text.slice(0, issue.start) + replacement + block.text.slice(issue.end);
+    state.dirty = true;
+    state.lastFixedBlockId = block.id;
+    state.lastFixedToken = replacement;
+
+    // Advance focus smoothly to the next remaining issue
+    const nextDerived = computeDerived();
+    if (nextDerived.issues.length > 0) {
+      const nextIssue = nextDerived.issues[Math.min(idx, nextDerived.issues.length - 1)];
+      state.focusedItem = { kind: "issue", id: nextIssue.id };
+    } else {
+      state.focusedItem = null;
+    }
+
+    showToast(`Fixed "${issue.word}" → "${replacement}"`, true);
+    renderAll();
+    scrollToBlock(block.id, true);
+  }
+
+  function fixAllIssues() {
+    const derived = computeDerived();
+    if (derived.issues.length === 0) return;
+    pushUndo(`Fix all ${derived.issues.length} issues`);
+    let count = 0;
+    for (const issue of derived.issues) {
+      const rep = issue.suggestions[0];
+      if (!rep) continue;
+      const block = state.blocks.find(b => b.id === issue.blockId);
+      if (!block) continue;
+      const pos = block.text.indexOf(issue.word);
+      if (pos !== -1) {
+        block.text = block.text.slice(0, pos) + rep + block.text.slice(pos + issue.word.length);
+        count++;
+      }
+    }
+    state.dirty = true;
+    state.focusedItem = null;
+    showToast(`Fixed ${count} spelling & lint issues`, true);
+    renderAll();
+  }
+
+  function ignoreIssue(issueId) {
+    const derived = computeDerived();
+    const idx = derived.issues.findIndex(i => i.id === issueId);
+    if (idx === -1) return;
+    const issue = derived.issues[idx];
+    pushUndo(`Ignore "${issue.word}"`);
+    if (issue.issueKind === "spell") state.ignoredWords.add(issue.word);
+    else state.ignoredIssues.add(issue.id);
+
+    const nextDerived = computeDerived();
+    state.focusedItem = nextDerived.issues.length > 0
+      ? { kind: "issue", id: nextDerived.issues[Math.min(idx, nextDerived.issues.length - 1)].id }
+      : null;
+    showToast(`Ignored "${issue.word}" for this session`, true);
+    renderAll();
+  }
+
+  function addWordToDict(issueId) {
+    const derived = computeDerived();
+    const idx = derived.issues.findIndex(i => i.id === issueId);
+    if (idx === -1) return;
+    const issue = derived.issues[idx];
+    pushUndo(`Add "${issue.word}"`);
+    state.customDict.add(issue.word);
+    const nextDerived = computeDerived();
+    state.focusedItem = nextDerived.issues.length > 0
+      ? { kind: "issue", id: nextDerived.issues[Math.min(idx, nextDerived.issues.length - 1)].id }
+      : null;
+    showToast(`Added "${issue.word}" to personal dictionary`, true);
+    renderAll();
+  }
+
+  function replaceFocusedMatch(matchId) {
+    const derived = computeDerived();
+    if (derived.matches.length === 0) return;
+    let idx = derived.matches.findIndex(m => m.id === matchId);
+    if (idx === -1) idx = 0;
+    const m = derived.matches[idx];
+    const block = state.blocks.find(b => b.id === m.blockId);
+    if (!block) return;
+
+    pushUndo(`Replace "${m.matchedText}"`);
+    block.text = block.text.slice(0, m.start) + state.replacement + block.text.slice(m.end);
+    state.dirty = true;
+    state.lastFixedBlockId = block.id;
+    state.lastFixedToken = state.replacement;
+
+    const nextDerived = computeDerived();
+    state.focusedItem = nextDerived.matches.length > 0
+      ? { kind: "match", id: nextDerived.matches[Math.min(idx, nextDerived.matches.length - 1)].id }
+      : null;
+    showToast(`Replaced "${m.matchedText}" → "${state.replacement}"`, true);
+    renderAll();
+    scrollToBlock(block.id, true);
+  }
+
+  function replaceAllMatches() {
+    const derived = computeDerived();
+    if (derived.matches.length === 0) return;
+    const regex = buildSearchRegex();
+    if (!regex) return;
+    pushUndo(`Replace all (${derived.matches.length})`);
+    const count = derived.matches.length;
+    for (const block of state.blocks) {
+      regex.lastIndex = 0;
+      block.text = block.text.replace(regex, state.replacement);
+    }
+    state.dirty = true;
+    state.focusedItem = null;
+    showToast(`Replaced ${count} matches with "${state.replacement}"`, true);
+    renderAll();
+  }
+
+  function ignoreMatch(matchKey) {
+    const derived = computeDerived();
+    const idx = derived.matches.findIndex(m => m.key === matchKey);
+    pushUndo("Ignore search match");
+    state.ignoredMatchKeys.add(matchKey);
+    const nextDerived = computeDerived();
+    state.focusedItem = nextDerived.matches.length > 0
+      ? { kind: "match", id: nextDerived.matches[Math.min(Math.max(0, idx), nextDerived.matches.length - 1)].id }
+      : null;
+    showToast("Ignored match in this search", true);
+    renderAll();
+  }
+
+  function toggleBookmark(blockId) {
+    const block = state.blocks.find(b => b.id === blockId);
+    if (!block) return;
+    pushUndo(block.bookmark ? "Remove bookmark" : "Bookmark passage");
+    if (block.bookmark) {
+      delete block.bookmark;
+      if (state.focusedItem?.id === `bm-${blockId}`) state.focusedItem = null;
+      showToast("Removed bookmarked passage", true);
+    } else {
+      block.bookmark = { kind: "Bookmark", note: "Bookmarked passage for revision" };
+      state.focusedItem = { kind: "bookmark", id: `bm-${blockId}` };
+      showToast("Bookmarked passage in Document panel", true);
+    }
+    state.dirty = true;
+    renderAll();
+  }
+
+  /* =========================================================================
+     MANUSCRIPT RENDERING (Clean boundary-split annotator — zero overlap bugs)
+     ========================================================================= */
+  function renderAnnotatedText(block, derived) {
+    const text = block.text;
+    const spans = [];
+
+    for (const m of derived.matches) {
+      if (m.blockId === block.id) {
+        spans.push({
+          start: m.start, end: m.end, kind: "match", id: m.id,
+          focused: state.focusedItem?.kind === "match" && state.focusedItem.id === m.id
+        });
+      }
+    }
+    for (const iss of derived.issues) {
+      if (iss.blockId === block.id) {
+        spans.push({
+          start: iss.start, end: iss.end, kind: iss.issueKind, id: iss.id,
+          focused: state.focusedItem?.kind === "issue" && state.focusedItem.id === iss.id
+        });
+      }
+    }
+
+    if (spans.length === 0) {
+      if (state.lastFixedBlockId === block.id && state.lastFixedToken) {
+        const i = text.indexOf(state.lastFixedToken);
+        if (i !== -1) {
+          return (
+            escapeHtml(text.slice(0, i)) +
+            `<span class="fixed-flash">${escapeHtml(state.lastFixedToken)}</span>` +
+            escapeHtml(text.slice(i + state.lastFixedToken.length))
+          );
+        }
+      }
+      return escapeHtml(text);
+    }
+
+    const cuts = new Set([0, text.length]);
+    for (const s of spans) {
+      cuts.add(s.start);
+      cuts.add(s.end);
+    }
+    const pts = [...cuts].sort((a, b) => a - b);
+    let html = "";
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i];
+      const b = pts[i + 1];
+      if (a === b) continue;
+      const slice = escapeHtml(text.slice(a, b));
+      const covering = spans.filter(s => s.start <= a && s.end >= b);
+      if (covering.length === 0) {
+        html += slice;
+        continue;
+      }
+      const matchSpan = covering.find(s => s.kind === "match");
+      const issueSpan = covering.find(s => s.kind === "spell" || s.kind === "lint");
+      let out = slice;
+      if (issueSpan) {
+        const cls = (issueSpan.kind === "spell" ? "spell-hit" : "lint-hit") + (issueSpan.focused ? " is-focused" : "");
+        out = `<span class="${cls}" data-click-issue="${issueSpan.id}" title="Click to inspect & fix">${out}</span>`;
+      }
+      if (matchSpan) {
+        const cls = "search-hit" + (matchSpan.focused ? " is-focused" : "");
+        out = `<mark class="${cls}" data-click-match="${matchSpan.id}">${out}</mark>`;
+      }
+      html += out;
+    }
+    return html;
+  }
+
+  function renderManuscript(derived) {
+    const html = state.blocks.map(block => {
+      const isBookmarked = Boolean(block.bookmark);
+      const bmBtn = `<button class="block-bookmark-btn" type="button" data-toggle-bm="${block.id}" title="${isBookmarked ? "Remove saved mark" : "Save passage to Document panel"}" aria-label="Toggle saved passage">${isBookmarked ? ICONS.bookmarkFilled : ICONS.bookmark}</button>`;
+      const inner = renderAnnotatedText(block, derived);
+      const noteChip = isBookmarked
+        ? `<div><span class="block-flag-note" data-click-bm="bm-${block.id}">${ICONS.bookmarkFilled} <strong>${escapeHtml(block.bookmark.kind)}</strong> · ${escapeHtml(block.bookmark.note)}</span></div>`
+        : "";
+
+      const cls = `doc-block${isBookmarked ? " is-bookmarked" : ""}`;
+      if (block.type === "h1") return `<div class="${cls}" id="doc-${block.id}" data-block-id="${block.id}" data-section-id="${block.sectionId}">${bmBtn}<h1 class="doc-h1">${inner}</h1>${noteChip}</div>`;
+      if (block.type === "h2") return `<div class="${cls}" id="doc-${block.id}" data-block-id="${block.id}" data-section-id="${block.sectionId}">${bmBtn}<h2 class="doc-h2">${inner}</h2>${noteChip}</div>`;
+      if (block.type === "h3") return `<div class="${cls}" id="doc-${block.id}" data-block-id="${block.id}" data-section-id="${block.sectionId}">${bmBtn}<h3 class="doc-h3">${inner}</h3>${noteChip}</div>`;
+      if (block.type === "quote") return `<div class="${cls}" id="doc-${block.id}" data-block-id="${block.id}" data-section-id="${block.sectionId}">${bmBtn}<blockquote class="doc-quote">${inner}</blockquote>${noteChip}</div>`;
+      return `<div class="${cls}" id="doc-${block.id}" data-block-id="${block.id}" data-section-id="${block.sectionId}">${bmBtn}<p style="margin:0">${inner}</p>${noteChip}</div>`;
+    }).join("");
+
+    manuscriptEl.innerHTML = html;
+    state.lastFixedBlockId = null;
+    state.lastFixedToken = null;
+  }
+
+  function scrollToBlock(blockId, pulse = true) {
+    const el = document.getElementById(`doc-${blockId}`);
+    if (!el) return;
+    const sheetRect = paperSheet.getBoundingClientRect();
+    const elRect = el.getBoundingClientRect();
+    const targetTop = paperSheet.scrollTop + (elRect.top - sheetRect.top) - Math.min(130, paperSheet.clientHeight * 0.24);
+    paperSheet.scrollTo({
+      top: Math.max(0, targetTop),
+      behavior: state.reduceMotion ? "auto" : "smooth"
+    });
+    if (pulse) {
+      el.classList.remove("is-landing-pulse");
+      void el.offsetWidth;
+      el.classList.add("is-landing-pulse");
+    }
+    const block = state.blocks.find(b => b.id === blockId);
+    if (block) state.activeSectionId = block.sectionId;
+  }
+
+  /* =========================================================================
+     DESIGN A RENDERER — SECTION-ANCHORED RIVER
+     ========================================================================= */
+  function renderDesignA(derived) {
+    const hasQuery = state.query.length > 0 && !state.searchError;
+    const lens = state.lens;
+
+    // Empty-state checks for narrow lenses
+    if (lens === "matches" && !hasQuery) {
+      panelBody.innerHTML = `
+        <div class="empty-state">
+          <div class="empty-state-title">Search across sections</div>
+          <div class="empty-state-desc">Press <span class="kbd">/</span> or type above to anchor matches beneath each heading. Try <strong>glass</strong>, <strong>brass</strong>, or <strong>light</strong>.</div>
+          <div style="display:flex;gap:5px;margin-top:6px">
+            <button class="btn-secondary" type="button" data-quick-query="glass">glass</button>
+            <button class="btn-secondary" type="button" data-quick-query="brass">brass</button>
+            <button class="btn-secondary" type="button" data-quick-query="light">light</button>
+          </div>
+        </div>`;
+      return;
+    }
+    if (lens === "matches" && derived.matches.length === 0) {
+      panelBody.innerHTML = `
+        <div class="empty-state">
+          <div class="empty-state-title">No matches for "${escapeHtml(state.query)}"</div>
+          <div class="empty-state-desc">Check case sensitivity or regular expression syntax, or clear the query with <span class="kbd">Esc</span>.</div>
+        </div>`;
+      return;
+    }
+    if (lens === "issues" && derived.issues.length === 0) {
+      panelBody.innerHTML = `
+        <div class="empty-state">
+          <div style="color:var(--success)">${ICONS.check}</div>
+          <div class="empty-state-title">${state.spellEnabled ? "Manuscript is clean" : "Live check is paused"}</div>
+          <div class="empty-state-desc">${state.spellEnabled ? "Zero spelling or editorial lint issues across all six sections." : "Resume Check on in the Document header to scan the manuscript."}</div>
+        </div>`;
+      return;
+    }
+    if (lens === "bookmarked" && derived.bookmarks.length === 0) {
+      panelBody.innerHTML = `
+        <div class="empty-state">
+          <div class="empty-state-title">No bookmarked passages</div>
+          <div class="empty-state-desc">Hover the left margin of any paragraph in the paper sheet and click the bookmark icon to anchor a revision note here.</div>
+        </div>`;
+      return;
+    }
+
+    let html = `<div class="river-scroll" id="river-scroll">`;
+
+    for (const sec of derived.sections) {
+      const showMatches = (lens === "all" && hasQuery) || lens === "matches";
+      const showIssues = lens === "all" || lens === "issues";
+      const showBookmarks = lens === "all" || lens === "bookmarked";
+
+      const secMatches = showMatches ? sec.matches : [];
+      const secIssues = showIssues ? sec.issues : [];
+      const secBookmarks = showBookmarks ? sec.bookmarks : [];
+      const visibleItems = [
+        ...secMatches,
+        ...secIssues,
+        ...secBookmarks
+      ];
+
+      const isNarrowFilter = lens !== "all" || hasQuery;
+      const isMuted = isNarrowFilter && visibleItems.length === 0;
+      const isCollapsed = state.collapsedSections.has(sec.id);
+      const isActiveReading = state.activeSectionId === sec.id;
+      const isKbdSelected = state.focusedItem?.kind === "section" && state.focusedItem.id === sec.id;
+
+      const ledgerParts = [];
+      if (hasQuery && sec.matches.length > 0) {
+        ledgerParts.push(`<span class="ledger-pip ledger-pip--match tabular" title="${sec.matches.length} matches"><span class="lens-dot lens-dot--match"></span>${sec.matches.length}</span>`);
+      }
+      if (sec.issues.length > 0) {
+        ledgerParts.push(`<span class="ledger-pip ledger-pip--issue tabular" title="${sec.issues.length} spelling/lint issues"><span class="lens-dot lens-dot--issue"></span>${sec.issues.length}</span>`);
+      }
+      if (sec.bookmarks.length > 0) {
+        ledgerParts.push(`<span class="ledger-pip ledger-pip--flag" title="${sec.bookmarks.length} saved passage">${ICONS.bookmarkFilled}</span>`);
+      }
+
+      const hasChildren = visibleItems.length > 0;
+      const chevronHtml = hasChildren
+        ? `<span class="chevron-btn${isCollapsed ? " is-collapsed" : ""}" data-toggle-sec="${sec.id}" title="Collapse section">${ICONS.chevron}</span>`
+        : `<span style="width:16px;flex:none"></span>`;
+
+      html += `
+        <div class="river-section${isMuted ? " is-muted-section" : ""}" data-level="${sec.level}">
+          <div class="river-heading-row${isActiveReading ? " is-active-reading" : ""}${isKbdSelected ? " is-kbd-selected" : ""}" data-level="${sec.level}" data-jump-sec="${sec.id}" role="button" tabindex="0">
+            ${chevronHtml}
+            <span class="reading-dot" aria-hidden="true"></span>
+            <span class="heading-label">${escapeHtml(sec.title)}</span>
+            <span class="section-ledger">${ledgerParts.join("")}</span>
+          </div>`;
+
+      if (hasChildren && !isCollapsed) {
+        html += `<div class="river-items">`;
+        for (const item of visibleItems) {
+          const isSel = state.focusedItem?.kind === item.kind && state.focusedItem.id === item.id;
+          if (item.kind === "match") {
+            html += `
+              <div class="river-item${isSel ? " is-selected" : ""}" data-select-item="match:${item.id}">
+                <div class="river-item-top">
+                  <span class="lens-dot lens-dot--match"></span>
+                  <span class="item-snippet">${escapeHtml(item.context.before)}<mark>${escapeHtml(item.context.hit)}</mark>${escapeHtml(item.context.after)}</span>
+                  <span class="item-quiet-actions">
+                    ${state.replaceOpen ? `<button class="mini-action" type="button" data-replace-match="${item.id}" style="color:var(--accent);font-weight:600">Replace</button>` : ""}
+                    <button class="mini-action" type="button" data-ignore-match="${escapeHtml(item.key)}">Ignore</button>
+                  </span>
+                </div>
+              </div>`;
+          } else if (item.kind === "issue") {
+            const pillCls = item.issueKind === "spell" ? "token-pill--spell" : "token-pill--lint";
+            const tokenText = item.issueKind === "spell" ? item.word : item.label;
+            const chips = item.suggestions.map((s, i) =>
+              `<button class="fix-chip ${i === 0 ? "fix-chip--top" : "fix-chip--alt"}" type="button" data-fix-issue="${item.id}" data-fix-val="${escapeHtml(s)}">${escapeHtml(s)}</button>`
+            ).join("");
+            html += `
+              <div class="river-item${isSel ? " is-selected" : ""}" data-select-item="issue:${item.id}">
+                <div class="river-item-top">
+                  <span class="token-pill ${pillCls}">${escapeHtml(tokenText)}</span>
+                  <span class="item-quiet-actions">
+                    ${item.issueKind === "spell" ? `<button class="mini-action" type="button" data-add-dict="${item.id}">Add</button>` : ""}
+                    <button class="mini-action" type="button" data-ignore-issue="${item.id}">Ignore</button>
+                  </span>
+                </div>
+                <div class="item-actions-inline">${chips}</div>
+              </div>`;
+          } else if (item.kind === "bookmark") {
+            html += `
+              <div class="river-item${isSel ? " is-selected" : ""}" data-select-item="bookmark:${item.id}">
+                <div class="river-item-top">
+                  <span class="token-pill token-pill--flag">${escapeHtml(item.flagKind)}</span>
+                  <span class="item-snippet">${escapeHtml(item.note)}</span>
+                  <span class="item-quiet-actions">
+                    <button class="mini-action" type="button" data-remove-bm="${item.blockId}">Remove</button>
+                  </span>
+                </div>
+              </div>`;
+          }
+        }
+        html += `</div>`;
+      }
+      html += `</div>`;
+    }
+
+    html += `</div>`;
+    panelBody.innerHTML = html;
+  }
+
+  /* =========================================================================
+     DESIGN B RENDERER — CONTEXTUAL FILTER LENS + UNIFIED DOCUMENT MAP
+     ========================================================================= */
+  function getActiveStepList(derived) {
+    const hasQuery = state.query.length > 0 && !state.searchError;
+    if (state.lens === "matches" || (state.lens === "all" && hasQuery && state.focusedItem?.kind !== "issue" && state.focusedItem?.kind !== "bookmark")) {
+      return { kind: "match", items: derived.matches };
+    }
+    if (state.lens === "issues" || state.focusedItem?.kind === "issue") {
+      return { kind: "issue", items: derived.issues };
+    }
+    if (state.lens === "bookmarked" || state.focusedItem?.kind === "bookmark") {
+      return { kind: "bookmark", items: derived.bookmarks };
+    }
+    if (hasQuery && derived.matches.length > 0) {
+      return { kind: "match", items: derived.matches };
+    }
+    return { kind: "none", items: [] };
+  }
+
+  function renderDesignB(derived) {
+    const hasQuery = state.query.length > 0 && !state.searchError;
+    const stepList = getActiveStepList(derived);
+
+    // Resolve focused item inside the active step list when a narrow lens is active
+    let focusedObj = null;
+    let focusedIdx = -1;
+    if (state.focusedItem) {
+      if (state.focusedItem.kind === "match") {
+        focusedIdx = derived.matches.findIndex(m => m.id === state.focusedItem.id);
+        focusedObj = derived.matches[focusedIdx] || null;
+      } else if (state.focusedItem.kind === "issue") {
+        focusedIdx = derived.issues.findIndex(i => i.id === state.focusedItem.id);
+        focusedObj = derived.issues[focusedIdx] || null;
+      } else if (state.focusedItem.kind === "bookmark") {
+        focusedIdx = derived.bookmarks.findIndex(b => b.id === state.focusedItem.id);
+        focusedObj = derived.bookmarks[focusedIdx] || null;
+      }
+    } else if (state.lens !== "all" && stepList.items.length > 0) {
+      focusedIdx = 0;
+      focusedObj = stepList.items[0];
+      state.focusedItem = { kind: focusedObj.kind, id: focusedObj.id };
+    }
+
+    // 1. Compact Stepper & Bulk Bar (hidden at pure browsing rest in "All")
+    const showToolbar = state.lens !== "all" || hasQuery || focusedObj !== null;
+    let toolbarHtml = "";
+    if (showToolbar) {
+      const total = stepList.items.length;
+      const curNum = total > 0 ? (focusedIdx >= 0 ? focusedIdx + 1 : 1) : 0;
+      let statusLeft = "";
+      if (total > 0) {
+        const dotCls = stepList.kind === "match" ? "lens-dot--match" : stepList.kind === "issue" ? "lens-dot--issue" : "lens-dot--flag";
+        statusLeft = `
+          <div class="stepper">
+            <span class="lens-dot ${dotCls}"></span>
+            <button class="step-btn" type="button" data-step="-1" title="Previous (k)">${ICONS.prev}</button>
+            <span class="stepper-count tabular"><strong>${curNum}</strong> / ${total}</span>
+            <button class="step-btn" type="button" data-step="1" title="Next (j)">${ICONS.next}</button>
+          </div>`;
+      } else {
+        const emptyMsg = state.lens === "matches" && !hasQuery
+          ? "Type above to highlight pills"
+          : state.lens === "issues"
+            ? (state.spellEnabled ? "No spelling issues" : "Spellcheck paused")
+            : state.lens === "bookmarked"
+              ? "No bookmarked passages"
+              : "No matches";
+        statusLeft = `<span style="font-size:11.5px;color:var(--muted-ink)">${emptyMsg}</span>`;
+      }
+
+      let bulkRight = "";
+      if (stepList.kind === "issue" && total > 0) {
+        bulkRight = `<button class="btn-secondary" type="button" id="b-fix-all-btn">Fix All</button>`;
+      } else if (stepList.kind === "match" && state.replaceOpen && total > 0) {
+        bulkRight = `<button class="btn-secondary" type="button" id="b-replace-all-btn">Replace All</button>`;
+      } else if (focusedObj) {
+        bulkRight = `<button class="btn-subtle" type="button" id="b-clear-focus-btn">Done</button>`;
+      }
+
+      toolbarHtml = `<div class="lens-toolbar">${statusLeft}<span class="sidebar-spacer"></span>${bulkRight}</div>`;
+    }
+
+    // 2. Adaptive Contextual Action Band (tinted_band_surface, slides in only when an item is focused)
+    let bandHtml = "";
+    if (focusedObj) {
+      if (focusedObj.kind === "issue") {
+        const pillCls = focusedObj.issueKind === "spell" ? "token-pill--spell" : "token-pill--lint";
+        const pillText = focusedObj.issueKind === "spell" ? focusedObj.word : focusedObj.label;
+        const ctxCls = focusedObj.issueKind === "spell" ? "ctx-spell" : "ctx-lint";
+        const chips = focusedObj.suggestions.map((s, i) =>
+          `<button class="fix-chip ${i === 0 ? "fix-chip--top" : "fix-chip--alt"}" type="button" data-fix-issue="${focusedObj.id}" data-fix-val="${escapeHtml(s)}">${escapeHtml(s)}</button>`
+        ).join("");
+        bandHtml = `
+          <div class="action-band">
+            <div class="action-band-top">
+              <span class="token-pill ${pillCls}">${escapeHtml(pillText)}</span>
+              <span class="sidebar-spacer"></span>
+              ${focusedObj.issueKind === "spell" ? `<button class="btn-subtle" type="button" data-add-dict="${focusedObj.id}">Add</button>` : ""}
+              <button class="btn-subtle" type="button" data-ignore-issue="${focusedObj.id}">Ignore</button>
+            </div>
+            <div class="action-band-context">${escapeHtml(focusedObj.context.before)}<span class="${ctxCls}">${escapeHtml(focusedObj.context.hit)}</span>${escapeHtml(focusedObj.context.after)}</div>
+            <div class="action-band-controls">
+              <div class="action-band-chips">${chips}</div>
+              <button class="btn-primary" type="button" data-fix-issue="${focusedObj.id}" data-fix-val="${escapeHtml(focusedObj.suggestions[0] || "")}">Fix</button>
+            </div>
+          </div>`;
+      } else if (focusedObj.kind === "match") {
+        bandHtml = `
+          <div class="action-band">
+            <div class="action-band-top">
+              <span class="token-pill token-pill--match">"${escapeHtml(focusedObj.matchedText)}"</span>
+              <span style="font-size:10.5px;color:var(--muted-ink)">${state.exactCase ? "Exact-case" : "Smart-case"}</span>
+              <span class="sidebar-spacer"></span>
+              <button class="btn-subtle" type="button" data-ignore-match="${escapeHtml(focusedObj.key)}">Ignore</button>
+            </div>
+            <div class="action-band-context">${escapeHtml(focusedObj.context.before)}<mark>${escapeHtml(focusedObj.context.hit)}</mark>${escapeHtml(focusedObj.context.after)}</div>
+            ${state.replaceOpen ? `
+              <div class="action-band-controls">
+                <span style="font-size:11px;color:var(--muted-ink);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">→ ${escapeHtml(state.replacement || "(empty)")}</span>
+                <button class="btn-primary" type="button" data-replace-match="${focusedObj.id}">Replace</button>
+              </div>` : ""}
+          </div>`;
+      } else if (focusedObj.kind === "bookmark") {
+        bandHtml = `
+          <div class="action-band">
+            <div class="action-band-top">
+              <span class="token-pill token-pill--flag">${escapeHtml(focusedObj.flagKind)}</span>
+              <span class="sidebar-spacer"></span>
+              <button class="btn-subtle" type="button" data-remove-bm="${focusedObj.blockId}">Remove</button>
+            </div>
+            <div class="action-band-context" style="color:var(--ink)">${escapeHtml(focusedObj.note)}</div>
+          </div>`;
+      }
+    }
+
+    // 3. Proportional UnifiedDocumentMap
+    const mapHint = stepList.kind === "issue"
+      ? "Click red pill · Tab fixes"
+      : stepList.kind === "match"
+        ? "Click amber pill · F3 steps"
+        : "Drag right rail to scrub";
+
+    let mapItemsHtml = "";
+    for (const block of state.blocks) {
+      const isHeading = block.type === "h1" || block.type === "h2" || block.type === "h3";
+      const sec = derived.sectionById.get(block.sectionId);
+      const secCollapsed = state.collapsedSections.has(block.sectionId);
+
+      if (isHeading) {
+        const secHasSignal =
+          (state.lens === "matches" && sec.matches.length > 0) ||
+          (state.lens === "issues" && sec.issues.length > 0) ||
+          (state.lens === "bookmarked" && sec.bookmarks.length > 0);
+        const dimHeading = state.lens !== "all" && !secHasSignal;
+        const ledger = [];
+        if (secCollapsed && sec.matches.length > 0) ledger.push(`<span class="ledger-pip ledger-pip--match tabular">${sec.matches.length}</span>`);
+        if (secCollapsed && sec.issues.length > 0) ledger.push(`<span class="ledger-pip ledger-pip--issue tabular">${sec.issues.length}</span>`);
+        mapItemsHtml += `
+          <div class="docmap-heading${dimHeading ? " is-dimmed" : ""}" data-level="${block.level}" data-jump-sec="${block.id}" data-map-block="${block.id}">
+            <span class="chevron-btn${secCollapsed ? " is-collapsed" : ""}" data-toggle-sec="${block.id}">${ICONS.chevron}</span>
+            <span class="docmap-heading-title">${escapeHtml(block.text)}</span>
+            ${ledger.join("")}
+          </div>`;
+        continue;
+      }
+
+      if (secCollapsed) continue;
+
+      const blockMatches = derived.matches.filter(m => m.blockId === block.id);
+      const blockIssues = derived.issues.filter(i => i.blockId === block.id);
+      const hasFlag = Boolean(block.bookmark);
+
+      const blockMatchesLens =
+        state.lens === "all" ||
+        (state.lens === "matches" && blockMatches.length > 0) ||
+        (state.lens === "issues" && blockIssues.length > 0) ||
+        (state.lens === "bookmarked" && hasFlag);
+
+      // Tokenize block into miniature word pills with accurate proportional widths
+      const pillsHtml = buildWordPillsHtml(block, blockMatches, blockIssues, focusedObj);
+      const bmAction = hasFlag ? `data-select-item="bookmark:bm-${block.id}"` : "";
+
+      mapItemsHtml += `
+        <div class="docmap-block${block.type === "quote" ? " is-quote" : ""}${hasFlag ? " has-flag" : ""}${!blockMatchesLens ? " is-dimmed" : ""}" data-map-block="${block.id}" ${bmAction}>
+          <div class="docmap-pills">${pillsHtml}</div>
+        </div>`;
+    }
+
+    panelBody.innerHTML = `
+      ${toolbarHtml}
+      ${bandHtml}
+      <div class="docmap-zone">
+        <div class="docmap-header">
+          <span>Document map</span>
+          <span>${mapHint}</span>
+        </div>
+        <div class="docmap-frame" id="docmap-frame">
+          <div class="docmap-scroll" id="docmap-scroll">
+            <div class="docmap-viewport-shade" id="docmap-viewport-shade"></div>
+            ${mapItemsHtml}
+          </div>
+          <div class="docmap-scrub-rail" id="docmap-scrub-rail" title="Drag or click to scrub manuscript">
+            <div class="docmap-scrub-thumb" id="docmap-scrub-thumb"></div>
+          </div>
+        </div>
+      </div>`;
+
+    wireDesignBScrub();
+    syncDocMapViewportBracket();
+  }
+
+  function buildWordPillsHtml(block, blockMatches, blockIssues, focusedObj) {
+    const words = [];
+    const re = /\S+/g;
+    let m;
+    while ((m = re.exec(block.text)) !== null) {
+      words.push({ start: m.index, end: m.index + m[0].length, len: m[0].length });
+    }
+    return words.map(w => {
+      const pw = Math.min(34, Math.max(5.5, w.len * 2.15)).toFixed(1);
+      const matchHit = blockMatches.find(hm => hm.start < w.end && hm.end > w.start);
+      const issueHit = blockIssues.find(hi => hi.start < w.end && hi.end > w.start);
+
+      // Prioritize active lens channel when a word matches both search and spellcheck
+      let cls = "map-pill";
+      let dataAttr = "";
+      let isFocused = false;
+      if (issueHit && (state.lens === "issues" || !matchHit)) {
+        cls += issueHit.issueKind === "spell" ? " map-pill--spell" : " map-pill--lint";
+        dataAttr = `data-select-item="issue:${issueHit.id}" title="${escapeHtml(issueHit.label)}: ${escapeHtml(issueHit.word)}"`;
+        isFocused = focusedObj?.kind === "issue" && focusedObj.id === issueHit.id;
+      } else if (matchHit) {
+        cls += " map-pill--match";
+        dataAttr = `data-select-item="match:${matchHit.id}" title="Match: ${escapeHtml(matchHit.matchedText)}"`;
+        isFocused = focusedObj?.kind === "match" && focusedObj.id === matchHit.id;
+      } else if (state.lens === "bookmarked" && block.bookmark && w === words[0]) {
+        cls += " map-pill--flag";
+        dataAttr = `data-select-item="bookmark:bm-${block.id}" title="${escapeHtml(block.bookmark.note)}"`;
+        isFocused = focusedObj?.kind === "bookmark" && focusedObj.id === `bm-${block.id}`;
+      }
+      if (isFocused) cls += " is-focused";
+      return `<span class="${cls}" style="width:${pw}px" ${dataAttr}></span>`;
+    }).join("");
+  }
+
+  function syncDocMapViewportBracket() {
+    const shade = document.getElementById("docmap-viewport-shade");
+    const thumb = document.getElementById("docmap-scrub-thumb");
+    const mapScroll = document.getElementById("docmap-scroll");
+    const rail = document.getElementById("docmap-scrub-rail");
+    if (!shade || !thumb || !mapScroll || !rail) return;
+
+    const maxScroll = Math.max(1, paperSheet.scrollHeight - paperSheet.clientHeight);
+    const frac = Math.min(1, Math.max(0, paperSheet.scrollTop / maxScroll));
+    const visRatio = Math.min(1, Math.max(0.14, paperSheet.clientHeight / Math.max(1, paperSheet.scrollHeight)));
+
+    const contentH = mapScroll.scrollHeight;
+    const shadeH = Math.max(36, contentH * visRatio);
+    const shadeTop = Math.max(6, frac * Math.max(0, contentH - shadeH));
+    shade.style.top = `${shadeTop}px`;
+    shade.style.height = `${shadeH}px`;
+
+    const railH = rail.clientHeight;
+    const thumbH = Math.max(24, railH * visRatio);
+    const thumbTop = frac * Math.max(0, railH - thumbH);
+    thumb.style.top = `${thumbTop}px`;
+    thumb.style.height = `${thumbH}px`;
+  }
+
+  function wireDesignBScrub() {
+    const rail = document.getElementById("docmap-scrub-rail");
+    if (!rail) return;
+    let dragging = false;
+    const scrubToClientY = (clientY) => {
+      const rect = rail.getBoundingClientRect();
+      const frac = Math.min(1, Math.max(0, (clientY - rect.top) / Math.max(1, rect.height)));
+      const maxScroll = Math.max(0, paperSheet.scrollHeight - paperSheet.clientHeight);
+      paperSheet.scrollTo({ top: frac * maxScroll, behavior: "auto" });
+    };
+    rail.addEventListener("pointerdown", (e) => {
+      dragging = true;
+      rail.setPointerCapture(e.pointerId);
+      scrubToClientY(e.clientY);
+    });
+    rail.addEventListener("pointermove", (e) => {
+      if (dragging) scrubToClientY(e.clientY);
+    });
+    rail.addEventListener("pointerup", (e) => {
+      dragging = false;
+      rail.releasePointerCapture(e.pointerId);
+    });
+  }
+
+  /* =========================================================================
+     UNIFIED RENDER ORCHESTRATOR
+     ========================================================================= */
+  function renderChrome(derived) {
+    htmlEl.dataset.theme = state.theme;
+    htmlEl.dataset.design = state.mode;
+    htmlEl.dataset.reduceMotion = String(state.reduceMotion);
+
+    // Search header sync
+    const hasQuery = state.query.length > 0;
+    searchKbdHint.hidden = hasQuery || document.activeElement === searchInput;
+    searchClearBtn.hidden = !hasQuery;
+    searchWrap.classList.toggle("has-error", Boolean(state.searchError));
+    searchErrorMsg.hidden = !state.searchError;
+    searchErrorMsg.textContent = state.searchError || "";
+    replaceRow.hidden = !state.replaceOpen;
+
+    flagRegexBtn.setAttribute("aria-pressed", String(state.regexMode));
+    flagCaseBtn.setAttribute("aria-pressed", String(state.exactCase));
+    flagReplaceBtn.setAttribute("aria-pressed", String(state.replaceOpen));
+
+    // Lens counts
+    const mCount = document.getElementById("count-matches");
+    const iCount = document.getElementById("count-issues");
+    const bCount = document.getElementById("count-bookmarked");
+    const iDot = document.getElementById("dot-issues");
+
+    mCount.textContent = String(derived.matches.length);
+    mCount.classList.toggle("is-zero", derived.matches.length === 0);
+    iCount.textContent = String(derived.issues.length);
+    iCount.classList.toggle("is-zero", derived.issues.length === 0);
+    iDot.className = `lens-dot ${derived.issues.length === 0 ? "lens-dot--clean" : "lens-dot--issue"}`;
+    bCount.textContent = String(derived.bookmarks.length);
+    bCount.classList.toggle("is-zero", derived.bookmarks.length === 0);
+
+    document.querySelectorAll(".lens-btn").forEach(btn => {
+      btn.setAttribute("aria-pressed", String(btn.dataset.lens === state.lens));
+    });
+
+    // Live check indicator
+    spellLiveBtn.dataset.paused = String(!state.spellEnabled);
+    spellLiveLabel.textContent = state.spellEnabled ? "Check on" : "Paused";
+
+    // Sidebar open/collapse state
+    leftSidebar.classList.toggle("is-collapsed", !state.sidebarOpen);
+    sidebarCollapseBtn.setAttribute("aria-pressed", String(state.sidebarOpen));
+    titlebarOpenSidebarBtn.hidden = state.sidebarOpen;
+    workbenchToggleBtn.setAttribute("aria-pressed", String(state.sidebarOpen));
+
+    dirtyDot.classList.toggle("is-dirty", state.dirty);
+
+    // Footer bulk action in Design A
+    if (state.mode === "a" && derived.issues.length > 0 && (state.lens === "issues" || state.lens === "all")) {
+      footerBulkBtn.hidden = false;
+      footerBulkBtn.textContent = `Fix all (${derived.issues.length})`;
+      footerBulkBtn.style.color = "var(--accent)";
+    } else {
+      footerBulkBtn.hidden = true;
+    }
+
+    // Metrics HUD
+    const words = state.blocks.reduce((sum, b) => sum + (b.text.trim().match(/\S+/g)?.length || 0), 0);
+    const paras = state.blocks.filter(b => b.type === "p" || b.type === "quote").length;
+    const pages = Math.max(1, Math.ceil(words / 250));
+    const readMin = Math.max(1, Math.ceil(words / 230));
+    statusMetrics.textContent = `${state.scrollPct}%  ·  ${words} words  ·  ${paras} paragraphs  ·  ${pages} pages  ·  ${readMin} min read`;
+  }
+
+  function renderAll() {
+    const derived = computeDerived();
+    renderChrome(derived);
+    renderManuscript(derived);
+    if (state.mode === "a") {
+      renderDesignA(derived);
+    } else {
+      renderDesignB(derived);
+    }
+  }
+
+  /* =========================================================================
+     KEYBOARD NAVIGATION (j/k, arrows, /, Esc, Tab, 1/2, F3, F7, Ctrl+Z)
+     ========================================================================= */
+  function buildNavigableItems(derived) {
+    if (state.mode === "b") {
+      const list = getActiveStepList(derived);
+      if (list.items.length > 0) {
+        return list.items.map(it => ({ kind: it.kind, id: it.id, blockId: it.blockId }));
+      }
+      return derived.sections.map(s => ({ kind: "section", id: s.id, blockId: s.id }));
+    }
+
+    // Design A: step through visible items in the active lens, or sections + items in "all"
+    const items = [];
+    const hasQuery = state.query.length > 0 && !state.searchError;
+    for (const sec of derived.sections) {
+      if (state.lens === "all") {
+        items.push({ kind: "section", id: sec.id, blockId: sec.id });
+      }
+      if (!state.collapsedSections.has(sec.id)) {
+        if ((state.lens === "all" && hasQuery) || state.lens === "matches") {
+          for (const m of sec.matches) items.push({ kind: "match", id: m.id, blockId: m.blockId });
+        }
+        if (state.lens === "all" || state.lens === "issues") {
+          for (const iss of sec.issues) items.push({ kind: "issue", id: iss.id, blockId: iss.blockId });
+        }
+        if (state.lens === "all" || state.lens === "bookmarked") {
+          for (const bm of sec.bookmarks) items.push({ kind: "bookmark", id: bm.id, blockId: bm.blockId });
+        }
+      }
+    }
+    return items;
+  }
+
+  function stepSelection(delta) {
+    const derived = computeDerived();
+    const list = buildNavigableItems(derived);
+    if (list.length === 0) return;
+
+    const curIdx = state.focusedItem
+      ? list.findIndex(it => it.kind === state.focusedItem.kind && it.id === state.focusedItem.id)
+      : -1;
+    const nextIdx = curIdx === -1
+      ? (delta > 0 ? 0 : list.length - 1)
+      : (curIdx + delta + list.length) % list.length;
+
+    const chosen = list[nextIdx];
+    state.focusedItem = { kind: chosen.kind, id: chosen.id };
+    renderAll();
+    scrollToBlock(chosen.blockId, true);
+
+    // Ensure selected item is scrolled into view inside sidebar
+    const selEl = panelBody.querySelector(".is-selected, .is-kbd-selected, .map-pill.is-focused");
+    if (selEl) selEl.scrollIntoView({ block: "nearest", behavior: state.reduceMotion ? "auto" : "smooth" });
+  }
+
+  function stepSignalKind(kind, delta) {
+    const derived = computeDerived();
+    const list = kind === "match" ? derived.matches : derived.issues;
+    if (list.length === 0) return;
+    const curIdx = state.focusedItem?.kind === kind
+      ? list.findIndex(it => it.id === state.focusedItem.id)
+      : -1;
+    const nextIdx = curIdx === -1
+      ? (delta > 0 ? 0 : list.length - 1)
+      : (curIdx + delta + list.length) % list.length;
+    const target = list[nextIdx];
+    state.focusedItem = { kind, id: target.id };
+    renderAll();
+    scrollToBlock(target.blockId, true);
+  }
+
+  function setRationaleOpen(open) {
+    state.rationaleOpen = open;
+    rationaleDrawer.classList.toggle("is-open", open);
+    rationaleBackdrop.classList.toggle("is-open", open);
+    rationaleDrawer.setAttribute("aria-hidden", String(!open));
+    rationaleBtn.setAttribute("aria-expanded", String(open));
+  }
+
+  document.addEventListener("keydown", (e) => {
+    const inInput = e.target === searchInput || e.target === replaceInput;
+
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && !inInput) {
+      e.preventDefault();
+      performUndo();
+      return;
+    }
+
+    if (e.key === "F3") {
+      e.preventDefault();
+      stepSignalKind("match", e.shiftKey ? -1 : 1);
+      return;
+    }
+    if (e.key === "F7") {
+      e.preventDefault();
+      stepSignalKind("issue", e.shiftKey ? -1 : 1);
+      return;
+    }
+
+    if (e.key === "Escape") {
+      if (state.rationaleOpen) {
+        setRationaleOpen(false);
+        return;
+      }
+      if (inInput) {
+        if (state.query) {
+          state.query = "";
+          searchInput.value = "";
+          state.focusedItem = null;
+          renderAll();
+        } else {
+          searchInput.blur();
+          replaceInput.blur();
+          renderChrome(computeDerived());
+        }
+        return;
+      }
+      if (state.focusedItem || state.lens !== "all" || state.query) {
+        state.focusedItem = null;
+        state.lens = "all";
+        state.query = "";
+        searchInput.value = "";
+        renderAll();
+      }
+      return;
+    }
+
+    if (inInput) {
+      if (e.key === "Enter" && e.target === searchInput) {
+        e.preventDefault();
+        stepSignalKind("match", e.shiftKey ? -1 : 1);
+      } else if (e.key === "Enter" && e.target === replaceInput) {
+        e.preventDefault();
+        replaceFocusedMatch(state.focusedItem?.id);
+      }
+      return;
+    }
+
+    if (e.key === "/") {
+      e.preventDefault();
+      if (!state.sidebarOpen) {
+        state.sidebarOpen = true;
+        renderChrome(computeDerived());
+      }
+      searchInput.focus();
+      searchInput.select();
+      return;
+    }
+
+    if (e.key === "j" || e.key === "ArrowDown") {
+      e.preventDefault();
+      stepSelection(1);
+    } else if (e.key === "k" || e.key === "ArrowUp") {
+      e.preventDefault();
+      stepSelection(-1);
+    } else if (e.key === "Tab" && state.focusedItem?.kind === "issue") {
+      e.preventDefault();
+      const derived = computeDerived();
+      const iss = derived.issues.find(i => i.id === state.focusedItem.id);
+      if (iss && iss.suggestions[0]) applyIssueFix(iss.id, iss.suggestions[0]);
+    } else if (e.key === "1") {
+      setMode("a");
+    } else if (e.key === "2") {
+      setMode("b");
+    }
+  });
+
+  /* =========================================================================
+     UI EVENT DELEGATION & CONTROLS
+     ========================================================================= */
+  function setMode(mode) {
+    state.mode = mode;
+    document.getElementById("mode-a-btn").setAttribute("aria-pressed", String(mode === "a"));
+    document.getElementById("mode-b-btn").setAttribute("aria-pressed", String(mode === "b"));
+    renderAll();
+  }
+
+  document.getElementById("mode-a-btn").addEventListener("click", () => setMode("a"));
+  document.getElementById("mode-b-btn").addEventListener("click", () => setMode("b"));
+
+  document.querySelectorAll("[data-theme-pick]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      state.theme = btn.dataset.themePick;
+      document.querySelectorAll("[data-theme-pick]").forEach(b =>
+        b.setAttribute("aria-pressed", String(b === btn))
+      );
+      renderChrome(computeDerived());
+    });
+  });
+
+  document.getElementById("reduce-motion-btn").addEventListener("click", (e) => {
+    state.reduceMotion = !state.reduceMotion;
+    e.currentTarget.setAttribute("aria-pressed", String(state.reduceMotion));
+    htmlEl.dataset.reduceMotion = String(state.reduceMotion);
+    showToast(state.reduceMotion ? "Reduce Motion enabled (0 ms transitions)" : "Standard Motion enabled (150–220 ms ease-out)");
+  });
+
+  rationaleBtn.addEventListener("click", () => setRationaleOpen(!state.rationaleOpen));
+  rationaleCloseBtn.addEventListener("click", () => setRationaleOpen(false));
+  rationaleBackdrop.addEventListener("click", () => setRationaleOpen(false));
+
+  const toggleSidebar = () => {
+    state.sidebarOpen = !state.sidebarOpen;
+    renderChrome(computeDerived());
+  };
+  sidebarCollapseBtn.addEventListener("click", toggleSidebar);
+  titlebarOpenSidebarBtn.addEventListener("click", toggleSidebar);
+  workbenchToggleBtn.addEventListener("click", toggleSidebar);
+
+  spellLiveBtn.addEventListener("click", () => {
+    state.spellEnabled = !state.spellEnabled;
+    if (!state.spellEnabled && state.focusedItem?.kind === "issue") state.focusedItem = null;
+    renderAll();
+  });
+
+  // Search & Replace inputs
+  searchInput.addEventListener("input", () => {
+    state.query = searchInput.value;
+    const derived = computeDerived();
+    if (state.query && derived.matches.length > 0) {
+      state.focusedItem = { kind: "match", id: derived.matches[0].id };
+    } else if (!state.query && state.focusedItem?.kind === "match") {
+      state.focusedItem = null;
+    }
+    renderAll();
+    if (state.query && derived.matches.length > 0) {
+      scrollToBlock(derived.matches[0].blockId, false);
+    }
+  });
+  searchInput.addEventListener("focus", () => { searchKbdHint.hidden = true; });
+  searchInput.addEventListener("blur", () => { searchKbdHint.hidden = state.query.length > 0; });
+
+  searchClearBtn.addEventListener("click", () => {
+    state.query = "";
+    searchInput.value = "";
+    if (state.focusedItem?.kind === "match") state.focusedItem = null;
+    renderAll();
+    searchInput.focus();
+  });
+
+  flagRegexBtn.addEventListener("click", () => {
+    state.regexMode = !state.regexMode;
+    renderAll();
+  });
+  flagCaseBtn.addEventListener("click", () => {
+    state.exactCase = !state.exactCase;
+    renderAll();
+  });
+  flagReplaceBtn.addEventListener("click", () => {
+    state.replaceOpen = !state.replaceOpen;
+    renderAll();
+    if (state.replaceOpen) replaceInput.focus();
+  });
+
+  replaceInput.addEventListener("input", () => {
+    state.replacement = replaceInput.value;
+    if (state.mode === "b") renderAll();
+  });
+  document.getElementById("replace-one-btn").addEventListener("click", () => {
+    replaceFocusedMatch(state.focusedItem?.id);
+  });
+  document.getElementById("replace-all-btn").addEventListener("click", replaceAllMatches);
+
+  // Filter lens buttons
+  document.querySelectorAll(".lens-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.lens;
+      state.lens = target;
+      const derived = computeDerived();
+      if (target === "matches") {
+        if (!state.query) searchInput.focus();
+        else if (derived.matches[0]) state.focusedItem = { kind: "match", id: derived.matches[0].id };
+      } else if (target === "issues") {
+        state.focusedItem = derived.issues[0] ? { kind: "issue", id: derived.issues[0].id } : null;
+      } else if (target === "bookmarked") {
+        state.focusedItem = derived.bookmarks[0] ? { kind: "bookmark", id: derived.bookmarks[0].id } : null;
+      } else {
+        state.focusedItem = null;
+      }
+      renderAll();
+    });
+  });
+
+  footerBulkBtn.addEventListener("click", fixAllIssues);
+
+  // Reset demo manuscript
+  document.getElementById("reset-demo-btn").addEventListener("click", () => {
+    state.blocks = structuredClone(INITIAL_BLOCKS);
+    state.ignoredIssues.clear();
+    state.ignoredWords.clear();
+    state.customDict.clear();
+    state.ignoredMatchKeys.clear();
+    state.undoStack = [];
+    state.dirty = false;
+    state.query = "";
+    searchInput.value = "";
+    state.lens = "all";
+    state.focusedItem = null;
+    showToast("Reset manuscript to initial draft", false);
+    renderAll();
+    paperSheet.scrollTo({ top: 0, behavior: state.reduceMotion ? "auto" : "smooth" });
+  });
+
+  // Panel body delegated interactions (covers both Design A and Design B!)
+  panelBody.addEventListener("click", (e) => {
+    const quickQ = e.target.closest("[data-quick-query]");
+    if (quickQ) {
+      state.query = quickQ.dataset.quickQuery;
+      searchInput.value = state.query;
+      const d = computeDerived();
+      if (d.matches[0]) {
+        state.focusedItem = { kind: "match", id: d.matches[0].id };
+        scrollToBlock(d.matches[0].blockId, true);
+      }
+      renderAll();
+      return;
+    }
+
+    const fixBtn = e.target.closest("[data-fix-issue]");
+    if (fixBtn) {
+      e.stopPropagation();
+      applyIssueFix(fixBtn.dataset.fixIssue, fixBtn.dataset.fixVal);
+      return;
+    }
+
+    const ignIss = e.target.closest("[data-ignore-issue]");
+    if (ignIss) {
+      e.stopPropagation();
+      ignoreIssue(ignIss.dataset.ignoreIssue);
+      return;
+    }
+
+    const addDict = e.target.closest("[data-add-dict]");
+    if (addDict) {
+      e.stopPropagation();
+      addWordToDict(addDict.dataset.addDict);
+      return;
+    }
+
+    const repMatch = e.target.closest("[data-replace-match]");
+    if (repMatch) {
+      e.stopPropagation();
+      replaceFocusedMatch(repMatch.dataset.replaceMatch);
+      return;
+    }
+
+    const ignMatch = e.target.closest("[data-ignore-match]");
+    if (ignMatch) {
+      e.stopPropagation();
+      ignoreMatch(ignMatch.dataset.ignoreMatch);
+      return;
+    }
+
+    const remBm = e.target.closest("[data-remove-bm]");
+    if (remBm) {
+      e.stopPropagation();
+      toggleBookmark(remBm.dataset.removeBm);
+      return;
+    }
+
+    const stepBtn = e.target.closest("[data-step]");
+    if (stepBtn) {
+      stepSelection(Number(stepBtn.dataset.step));
+      return;
+    }
+
+    if (e.target.closest("#b-fix-all-btn")) {
+      fixAllIssues();
+      return;
+    }
+    if (e.target.closest("#b-replace-all-btn")) {
+      replaceAllMatches();
+      return;
+    }
+    if (e.target.closest("#b-clear-focus-btn")) {
+      state.focusedItem = null;
+      renderAll();
+      return;
+    }
+
+    const toggleSec = e.target.closest("[data-toggle-sec]");
+    if (toggleSec) {
+      e.stopPropagation();
+      const id = toggleSec.dataset.toggleSec;
+      if (state.collapsedSections.has(id)) state.collapsedSections.delete(id);
+      else state.collapsedSections.add(id);
+      renderAll();
+      return;
+    }
+
+    const selItem = e.target.closest("[data-select-item]");
+    if (selItem) {
+      e.stopPropagation();
+      const [kind, id] = selItem.dataset.selectItem.split(":");
+      const derived = computeDerived();
+      let blockId = null;
+      if (kind === "match") blockId = derived.matches.find(m => m.id === id)?.blockId;
+      if (kind === "issue") blockId = derived.issues.find(i => i.id === id)?.blockId;
+      if (kind === "bookmark") blockId = derived.bookmarks.find(b => b.id === id)?.blockId;
+      state.focusedItem = { kind, id };
+      renderAll();
+      if (blockId) scrollToBlock(blockId, true);
+      return;
+    }
+
+    const jumpSec = e.target.closest("[data-jump-sec]");
+    if (jumpSec) {
+      const secId = jumpSec.dataset.jumpSec;
+      state.activeSectionId = secId;
+      state.focusedItem = { kind: "section", id: secId };
+      renderAll();
+      scrollToBlock(secId, true);
+      return;
+    }
+
+    const mapBlock = e.target.closest("[data-map-block]");
+    if (mapBlock) {
+      scrollToBlock(mapBlock.dataset.mapBlock, true);
+    }
+  });
+
+  // Manuscript delegated clicks (clicking misspelled word, match, or bookmark focuses it in sidebar!)
+  manuscriptEl.addEventListener("click", (e) => {
+    const bmToggle = e.target.closest("[data-toggle-bm]");
+    if (bmToggle) {
+      toggleBookmark(bmToggle.dataset.toggleBm);
+      return;
+    }
+    const clickIssue = e.target.closest("[data-click-issue]");
+    if (clickIssue) {
+      const id = clickIssue.dataset.clickIssue;
+      const derived = computeDerived();
+      const iss = derived.issues.find(i => i.id === id);
+      if (iss) state.collapsedSections.delete(iss.sectionId);
+      state.focusedItem = { kind: "issue", id };
+      if (!state.sidebarOpen) state.sidebarOpen = true;
+      renderAll();
+      const selEl = panelBody.querySelector(".is-selected, .map-pill.is-focused");
+      if (selEl) selEl.scrollIntoView({ block: "nearest", behavior: state.reduceMotion ? "auto" : "smooth" });
+      return;
+    }
+    const clickMatch = e.target.closest("[data-click-match]");
+    if (clickMatch) {
+      const id = clickMatch.dataset.clickMatch;
+      const derived = computeDerived();
+      const m = derived.matches.find(x => x.id === id);
+      if (m) state.collapsedSections.delete(m.sectionId);
+      state.focusedItem = { kind: "match", id };
+      if (!state.sidebarOpen) state.sidebarOpen = true;
+      renderAll();
+      const selEl = panelBody.querySelector(".is-selected, .map-pill.is-focused");
+      if (selEl) selEl.scrollIntoView({ block: "nearest", behavior: state.reduceMotion ? "auto" : "smooth" });
+      return;
+    }
+    const clickBm = e.target.closest("[data-click-bm]");
+    if (clickBm) {
+      const id = clickBm.dataset.clickBm;
+      const derived = computeDerived();
+      const bm = derived.bookmarks.find(x => x.id === id);
+      if (bm) state.collapsedSections.delete(bm.sectionId);
+      state.focusedItem = { kind: "bookmark", id };
+      if (!state.sidebarOpen) state.sidebarOpen = true;
+      renderAll();
+      const selEl = panelBody.querySelector(".is-selected");
+      if (selEl) selEl.scrollIntoView({ block: "nearest", behavior: state.reduceMotion ? "auto" : "smooth" });
+    }
+  });
+
+  // Live manuscript scroll tracking -> active section indicator & Design B viewport bracket
+  let scrollRaf = null;
+  paperSheet.addEventListener("scroll", () => {
+    if (scrollRaf) return;
+    scrollRaf = requestAnimationFrame(() => {
+      scrollRaf = null;
+      const maxScroll = Math.max(1, paperSheet.scrollHeight - paperSheet.clientHeight);
+      state.scrollPct = Math.round((paperSheet.scrollTop / maxScroll) * 100);
+
+      // Find current section heading nearest the upper reading zone
+      const sheetTop = paperSheet.getBoundingClientRect().top + 110;
+      let currentSec = state.blocks[0].id;
+      for (const b of state.blocks) {
+        if (b.type === "h1" || b.type === "h2" || b.type === "h3") {
+          const el = document.getElementById(`doc-${b.id}`);
+          if (el && el.getBoundingClientRect().top <= sheetTop) {
+            currentSec = b.id;
+          }
+        }
+      }
+      if (currentSec !== state.activeSectionId) {
+        state.activeSectionId = currentSec;
+        if (state.mode === "a") {
+          document.querySelectorAll(".river-heading-row").forEach(r =>
+            r.classList.toggle("is-active-reading", r.dataset.jumpSec === currentSec)
+          );
+        }
+      }
+
+      // Update status metrics percentage & Design B live viewport reading bracket
+      const words = state.blocks.reduce((sum, b) => sum + (b.text.trim().match(/\S+/g)?.length || 0), 0);
+      const paras = state.blocks.filter(b => b.type === "p" || b.type === "quote").length;
+      const pages = Math.max(1, Math.ceil(words / 250));
+      const readMin = Math.max(1, Math.ceil(words / 230));
+      statusMetrics.textContent = `${state.scrollPct}%  ·  ${words} words  ·  ${paras} paragraphs  ·  ${pages} pages  ·  ${readMin} min read`;
+
+      if (state.mode === "b") syncDocMapViewportBracket();
+    });
+  });
+
+  window.addEventListener("resize", () => {
+    if (state.mode === "b") syncDocMapViewportBracket();
+  });
+
+  // Initial render
+  renderAll();
+})();
+</script>
+</body>
+</html>

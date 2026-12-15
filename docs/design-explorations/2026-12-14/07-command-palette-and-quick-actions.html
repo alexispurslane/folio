@@ -1,0 +1,4231 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="paper-light" data-font="quattro" data-keymap="cua">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Folio: Keyboard-First Surfaces (Command Palette, Slash Picker, Selection Bar)</title>
+<style>
+  /* =========================================================================
+     FOLIO THEME TOKENS — Exact sRGB values from crates/folio-ui/src/theme.rs
+     ========================================================================= */
+  :root,
+  [data-theme="paper-light"] {
+    --paper: #fbf9f6;
+    --paper-recessed: #f4f2ec;
+    --chrome-bg: #f2f0eb;
+    --ink: #1c1917;
+    --muted-ink: #5c564f;
+    --dimmed-ink: #8f887f;
+    --accent: #1d4ed8;
+    --accent-hover: #1842b8;
+    --on-accent: #ffffff;
+    --selection: #e0ebfd;
+    --search-match: #feee8a;
+    --search-focus: #fccd41;
+    --code-bg: #efece5;
+    --border: #e3dfd7;
+    --border-strong: #cec8bc;
+    --faint-seam: rgba(28, 25, 23, 0.07);
+    --caret: #1d4ed8;
+    --spell-error: rgba(213, 50, 50, 0.92);
+    --danger: #c53030;
+    --scrim: rgba(28, 25, 23, 0.14);
+    --scrim-preview: rgba(28, 25, 23, 0.03);
+    --popover-shadow: 0 0 0 1px rgba(28, 25, 23, 0.09), 0 14px 36px -6px rgba(28, 25, 23, 0.14), 0 4px 10px -2px rgba(28, 25, 23, 0.06);
+    --pill-shadow: 0 0 0 1px rgba(28, 25, 23, 0.10), 0 10px 24px -4px rgba(28, 25, 23, 0.14), 0 2px 6px rgba(28, 25, 23, 0.06);
+    --active-tab-bg: rgba(28, 25, 23, 0.055);
+    --hover-row: rgba(28, 25, 23, 0.045);
+
+    /* Callout tokens from ThemePalette::callout_colors */
+    --callout-note-accent: #2563da;
+    --callout-note-bg: #ebf0f9;
+    --callout-note-border: #bfd0ef;
+    --callout-tip-accent: #1e824e;
+    --callout-tip-bg: #eaf3ee;
+    --callout-tip-border: #bddbc9;
+    --callout-important-accent: #7a41be;
+    --callout-important-bg: #f1ebf8;
+    --callout-important-border: #d4c3ea;
+    --callout-warning-accent: #9a600a;
+    --callout-warning-bg: #f6efe2;
+    --callout-warning-border: #e4cfa9;
+    --callout-caution-accent: #c53030;
+    --callout-caution-bg: #f8ebeb;
+    --callout-caution-border: #e9bebe;
+
+    color-scheme: light;
+  }
+
+  [data-theme="warm-sepia"] {
+    --paper: #f6f0e2;
+    --paper-recessed: #efe8d9;
+    --chrome-bg: #ede5d4;
+    --ink: #2a2017;
+    --muted-ink: #645646;
+    --dimmed-ink: #978774;
+    --accent: #9a3412;
+    --accent-hover: #832b0e;
+    --on-accent: #ffffff;
+    --selection: #ebdac0;
+    --search-match: #fadf85;
+    --search-focus: #eeb938;
+    --code-bg: #ebe2ce;
+    --border: #dbd0ba;
+    --border-strong: #c6b79b;
+    --faint-seam: rgba(42, 32, 23, 0.08);
+    --caret: #9a3412;
+    --spell-error: rgba(195, 46, 37, 0.92);
+    --danger: #b52b22;
+    --scrim: rgba(42, 32, 23, 0.16);
+    --scrim-preview: rgba(42, 32, 23, 0.03);
+    --popover-shadow: 0 0 0 1px rgba(42, 32, 23, 0.11), 0 14px 36px -6px rgba(42, 32, 23, 0.16), 0 4px 10px -2px rgba(42, 32, 23, 0.07);
+    --pill-shadow: 0 0 0 1px rgba(42, 32, 23, 0.12), 0 10px 24px -4px rgba(42, 32, 23, 0.16), 0 2px 6px rgba(42, 32, 23, 0.07);
+    --active-tab-bg: rgba(42, 32, 23, 0.065);
+    --hover-row: rgba(42, 32, 23, 0.05);
+
+    --callout-note-accent: #2563da;
+    --callout-note-bg: #e7e7e2;
+    --callout-note-border: #bcc5d9;
+    --callout-tip-accent: #1e7a49;
+    --callout-tip-bg: #e6ead8;
+    --callout-tip-border: #b8cfb7;
+    --callout-important-accent: #743eb5;
+    --callout-important-bg: #ece3df;
+    --callout-important-border: #d0bed5;
+    --callout-warning-accent: #955d0a;
+    --callout-warning-bg: #f1e6cd;
+    --callout-warning-border: #dec699;
+    --callout-caution-accent: #b82d2d;
+    --callout-caution-bg: #f2e2d6;
+    --callout-caution-border: #e1b8ac;
+
+    color-scheme: light;
+  }
+
+  [data-theme="dark-ink"] {
+    --paper: #17181b;
+    --paper-recessed: #121316;
+    --chrome-bg: #1e2024;
+    --ink: #e9e7e2;
+    --muted-ink: #9ea2ad;
+    --dimmed-ink: #6a6e7c;
+    --accent: #6eadfc;
+    --accent-hover: #87bcff;
+    --on-accent: #111317;
+    --selection: #283955;
+    --search-match: #785d19;
+    --search-focus: #b78820;
+    --code-bg: #23252b;
+    --border: #2f323a;
+    --border-strong: #414551;
+    --faint-seam: rgba(233, 231, 226, 0.07);
+    --caret: #6eadfc;
+    --spell-error: rgba(241, 105, 105, 0.95);
+    --danger: #f46f6f;
+    --scrim: rgba(0, 0, 0, 0.36);
+    --scrim-preview: rgba(0, 0, 0, 0.08);
+    --popover-shadow: 0 0 0 1px #393d47, 0 18px 44px -8px rgba(0, 0, 0, 0.52);
+    --pill-shadow: 0 0 0 1px #3d414d, 0 12px 28px -6px rgba(0, 0, 0, 0.48);
+    --active-tab-bg: rgba(233, 231, 226, 0.085);
+    --hover-row: rgba(233, 231, 226, 0.06);
+
+    --callout-note-accent: #74b4fc;
+    --callout-note-bg: #212934;
+    --callout-note-border: #374e68;
+    --callout-tip-accent: #5ac88b;
+    --callout-tip-bg: #1f2b27;
+    --callout-tip-border: #2f5443;
+    --callout-important-accent: #ba8bf8;
+    --callout-important-bg: #282433;
+    --callout-important-border: #4e3f68;
+    --callout-warning-accent: #eeb041;
+    --callout-warning-bg: #2e281f;
+    --callout-warning-border: #5f4b28;
+    --callout-caution-accent: #f46f6f;
+    --callout-caution-bg: #2f2224;
+    --callout-caution-border: #623538;
+
+    color-scheme: dark;
+  }
+
+  [data-theme="oled-black"] {
+    --paper: #000000;
+    --paper-recessed: #060607;
+    --chrome-bg: #0b0b0c;
+    --ink: #eeeef0;
+    --muted-ink: #989ca6;
+    --dimmed-ink: #646874;
+    --accent: #74b4ff;
+    --accent-hover: #8fc3ff;
+    --on-accent: #000000;
+    --selection: #203353;
+    --search-match: #6b5214;
+    --search-focus: #b78820;
+    --code-bg: #111215;
+    --border: #25262a;
+    --border-strong: #373940;
+    --faint-seam: rgba(238, 238, 240, 0.08);
+    --caret: #74b4ff;
+    --spell-error: rgba(245, 105, 105, 0.95);
+    --danger: #f46f6f;
+    --scrim: rgba(0, 0, 0, 0.56);
+    --scrim-preview: rgba(0, 0, 0, 0.14);
+    --popover-shadow: 0 0 0 1px #363840, 0 16px 40px rgba(0, 0, 0, 0.9);
+    --pill-shadow: 0 0 0 1px #3a3d46, 0 10px 26px rgba(0, 0, 0, 0.9);
+    --active-tab-bg: rgba(238, 238, 240, 0.095);
+    --hover-row: rgba(238, 238, 240, 0.07);
+
+    --callout-note-accent: #74b4ff;
+    --callout-note-bg: #0c141d;
+    --callout-note-border: #273e57;
+    --callout-tip-accent: #5ac88b;
+    --callout-tip-bg: #0a1610;
+    --callout-tip-border: #204531;
+    --callout-important-accent: #ba8bf8;
+    --callout-important-bg: #140f1c;
+    --callout-important-border: #3f2f54;
+    --callout-warning-accent: #eeb041;
+    --callout-warning-bg: #1a1408;
+    --callout-warning-border: #513c16;
+    --callout-caution-accent: #f46f6f;
+    --callout-caution-bg: #1b0c0c;
+    --callout-caution-border: #532626;
+
+    color-scheme: dark;
+  }
+
+  /* =========================================================================
+     FOLIO PROSE FONT STACKS (ArticleFont variants in crates/folio-typo)
+     ========================================================================= */
+  :root {
+    --font-ui: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', sans-serif;
+    --font-mono: 'iA Writer Mono S', 'iA Writer Mono', 'JetBrains Mono', ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+    --font-screenplay: 'Courier Prime', 'Courier New', Courier, monospace;
+    --font-math: 'STIX Two Math', 'STIX Two Text', 'Cambria Math', Georgia, serif;
+    --font-prose: 'iA Writer Quattro S', 'iA Writer Quattro', Georgia, serif;
+    --prose-size: 16.5px;
+    --prose-leading: 1.72;
+    --prose-tracking: -0.005em;
+    --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  [data-font="quattro"] {
+    --font-prose: 'iA Writer Quattro S', 'iA Writer Quattro', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    --prose-size: 16.5px;
+    --prose-leading: 1.72;
+    --prose-tracking: -0.005em;
+  }
+
+  [data-font="duospace"] {
+    --font-prose: 'iA Writer Duospace', 'IBM Plex Mono', ui-monospace, 'Cascadia Mono', monospace;
+    --prose-size: 15.5px;
+    --prose-leading: 1.78;
+    --prose-tracking: -0.015em;
+  }
+
+  [data-font="mono"] {
+    --font-prose: 'iA Writer Mono S', 'iA Writer Mono', ui-monospace, 'SFMono-Regular', Menlo, monospace;
+    --prose-size: 14.5px;
+    --prose-leading: 1.82;
+    --prose-tracking: -0.01em;
+  }
+
+  [data-font="etoile"] {
+    --font-prose: 'Iosevka Etoile', 'Iowan Old Style', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, serif;
+    --prose-size: 17px;
+    --prose-leading: 1.74;
+    --prose-tracking: 0em;
+  }
+
+  [data-font="comfy-duo"] {
+    --font-prose: 'Iosevka Comfy Duo', 'Fira Code', ui-monospace, Menlo, Consolas, monospace;
+    --prose-size: 15px;
+    --prose-leading: 1.76;
+    --prose-tracking: -0.02em;
+  }
+
+  [data-font="courier-prime"] {
+    --font-prose: 'Courier Prime', 'Courier New', Courier, monospace;
+    --prose-size: 15.5px;
+    --prose-leading: 1.68;
+    --prose-tracking: 0em;
+  }
+
+  [data-font="stix-two"] {
+    --font-prose: 'STIX Two Text', 'Charter', 'Iowan Old Style', 'Georgia', 'Times New Roman', serif;
+    --prose-size: 18px;
+    --prose-leading: 1.68;
+    --prose-tracking: 0em;
+  }
+
+  /* =========================================================================
+     RESET & BROWSER SURFACES
+     ========================================================================= */
+  *, *::before, *::after {
+    box-sizing: border-box;
+  }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    overflow: hidden;
+    background: var(--chrome-bg);
+    color: var(--ink);
+    font-family: var(--font-ui);
+    font-size: 14px;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out);
+  }
+
+  ::selection {
+    background: var(--selection);
+    color: var(--ink);
+  }
+
+  mark {
+    background: transparent;
+    color: var(--accent);
+    font-weight: 700;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  button, input, select {
+    font-family: inherit;
+    color: inherit;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  /* Custom subtle scrollbars themed from palette */
+  ::-webkit-scrollbar {
+    width: 9px;
+    height: 9px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--border-strong);
+    border-radius: 99px;
+    border: 2px solid transparent;
+    background-clip: content-box;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--muted-ink);
+    border: 2px solid transparent;
+    background-clip: content-box;
+  }
+
+  /* =========================================================================
+     WORKBENCH CHROME LAYOUT
+     ========================================================================= */
+  .workbench {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    width: 100vw;
+    background: var(--chrome-bg);
+  }
+
+  /* Top Unified Titlebar (42px) */
+  .titlebar {
+    height: 44px;
+    min-height: 44px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 0 12px;
+    background: var(--chrome-bg);
+    border-bottom: 1px solid var(--faint-seam);
+    user-select: none;
+    z-index: 20;
+  }
+
+  .titlebar-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .brand-mark {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 8px 4px 4px;
+    font-size: 12.5px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: var(--ink);
+  }
+
+  .brand-mark svg {
+    color: var(--accent);
+    flex-shrink: 0;
+  }
+
+  .v-seam {
+    width: 1px;
+    height: 16px;
+    background: var(--border);
+    flex-shrink: 0;
+  }
+
+  .tab-strip {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .tab-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 28px;
+    padding: 0 10px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--muted-ink);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+
+  .tab-pill:hover {
+    background: var(--hover-row);
+    color: var(--ink);
+  }
+
+  .tab-pill.active {
+    background: var(--active-tab-bg);
+    color: var(--ink);
+    font-weight: 600;
+  }
+
+  .tab-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--accent);
+    opacity: 0;
+    transition: opacity 120ms ease;
+  }
+
+  .tab-pill.dirty .tab-dot {
+    opacity: 1;
+  }
+
+  .titlebar-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .chrome-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 28px;
+    padding: 0 9px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--ink);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+  }
+
+  .chrome-btn:hover {
+    background: var(--hover-row);
+  }
+
+  .chrome-btn.outlined {
+    background: var(--paper);
+    border-color: var(--border);
+  }
+
+  .chrome-btn.outlined:hover {
+    background: var(--code-bg);
+    border-color: var(--border-strong);
+  }
+
+  .chrome-btn.active {
+    background: var(--selection);
+    color: var(--accent);
+    border-color: transparent;
+  }
+
+  .chrome-btn svg {
+    color: var(--muted-ink);
+    flex-shrink: 0;
+  }
+
+  .chrome-btn.active svg {
+    color: var(--accent);
+  }
+
+  /* Segmented Control (CUA / Emacs) */
+  .segmented {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px;
+    border-radius: 7px;
+    background: var(--paper-recessed);
+    border: 1px solid var(--border);
+    gap: 2px;
+  }
+
+  .seg-btn {
+    padding: 3px 9px;
+    border: none;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--muted-ink);
+    font-size: 11.5px;
+    line-height: 1.25;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+
+  .seg-btn:hover {
+    color: var(--ink);
+  }
+
+  .seg-btn.active {
+    background: var(--paper);
+    color: var(--accent);
+  }
+
+  /* Theme Swatch Strip */
+  .theme-strip {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 2px 4px;
+    border-radius: 7px;
+    background: var(--paper-recessed);
+    border: 1px solid var(--border);
+  }
+
+  .theme-dot-btn {
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border-radius: 5px;
+    border: 1px solid transparent;
+    background: transparent;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background-color 120ms ease, border-color 120ms ease;
+  }
+
+  .theme-dot-btn:hover {
+    background: var(--hover-row);
+  }
+
+  .theme-dot-btn.active {
+    background: var(--selection);
+    border-color: var(--accent);
+  }
+
+  .theme-swatch {
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    border: 1px solid rgba(128, 128, 128, 0.35);
+    display: block;
+  }
+
+  .swatch-paper { background: #fbf9f6; }
+  .swatch-sepia { background: #efe3c8; }
+  .swatch-dark { background: #1c1e24; }
+  .swatch-oled { background: #000000; }
+
+  /* Keycap Pill (shared across Titlebar, Palette, Slash Picker, Status Bar) */
+  .kbd {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 2px 6px;
+    min-height: 20px;
+    border-radius: 4px;
+    background: var(--code-bg);
+    border: 1px solid var(--border);
+    color: var(--muted-ink);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.25;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .kbd.accent {
+    background: var(--selection);
+    border-color: transparent;
+    color: var(--accent);
+  }
+
+  /* =========================================================================
+     MAIN WORKSPACE AREA (Paper Sheet + Optional Rationale Drawer)
+     ========================================================================= */
+  .workspace-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    position: relative;
+    overflow: hidden;
+    background: var(--paper);
+  }
+
+  .editor-scroll {
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    overflow-y: auto;
+    overflow-x: hidden;
+    position: relative;
+    background: var(--paper);
+    transition: background-color 140ms var(--ease-out);
+  }
+
+  .sheet-container {
+    max-width: 72ch;
+    margin: 0 auto;
+    padding: 48px 56px 140px;
+    font-family: var(--font-prose);
+    font-size: var(--prose-size);
+    line-height: var(--prose-leading);
+    letter-spacing: var(--prose-tracking);
+    color: var(--ink);
+    caret-color: var(--caret);
+    position: relative;
+    transition: font-family 120ms ease;
+  }
+
+  /* Interactive guide strip tucked quietly above manuscript */
+  .surface-cue-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 30px;
+    padding: 8px 12px;
+    border-radius: 8px;
+    background: var(--paper-recessed);
+    border: 1px solid var(--border);
+    font-family: var(--font-ui);
+    font-size: 12px;
+    color: var(--muted-ink);
+    user-select: none;
+  }
+
+  .cue-items {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 14px;
+  }
+
+  .cue-trigger {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 6px;
+    margin: -2px -6px;
+    border-radius: 5px;
+    border: none;
+    background: transparent;
+    color: var(--muted-ink);
+    font-size: 12px;
+    cursor: pointer;
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+
+  .cue-trigger:hover {
+    background: var(--hover-row);
+    color: var(--ink);
+  }
+
+  /* Manuscript Blocks */
+  .manuscript {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    position: relative;
+  }
+
+  .doc-block {
+    position: relative;
+    border-radius: 6px;
+    outline: none;
+    transition: background-color 140ms ease;
+  }
+
+  .doc-block.flash-highlight {
+    background: var(--selection);
+  }
+
+  .doc-block:hover > .block-gutter-plus,
+  .doc-block:focus-within > .block-gutter-plus {
+    opacity: 1;
+  }
+
+  .block-gutter-plus {
+    position: absolute;
+    left: -34px;
+    top: 3px;
+    width: 22px;
+    height: 22px;
+    border-radius: 5px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--muted-ink);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease;
+    user-select: none;
+  }
+
+  .block-gutter-plus:hover {
+    opacity: 1;
+    background: var(--code-bg);
+    color: var(--ink);
+  }
+
+  .block-content {
+    outline: none;
+    min-height: 1.4em;
+  }
+
+  .block-content:empty::before {
+    content: attr(data-placeholder);
+    color: var(--muted-ink);
+    opacity: 0.72;
+    pointer-events: none;
+  }
+
+  /* Typography hierarchy inside the manuscript */
+  .doc-block[data-type="heading1"] .block-content {
+    margin: 8px 0 4px;
+    font-size: 1.88em;
+    font-weight: 700;
+    line-height: 1.22;
+    letter-spacing: -0.025em;
+    text-wrap: balance;
+  }
+
+  .doc-block[data-type="heading2"] .block-content {
+    margin: 22px 0 2px;
+    font-size: 1.34em;
+    font-weight: 650;
+    line-height: 1.3;
+    letter-spacing: -0.018em;
+    text-wrap: balance;
+  }
+
+  .doc-block[data-type="heading3"] .block-content {
+    margin: 14px 0 0;
+    font-size: 1.1em;
+    font-weight: 650;
+    line-height: 1.38;
+  }
+
+  .doc-block[data-type="quote"] {
+    padding: 4px 0 4px 16px;
+    border-left: 1px solid var(--border-strong);
+    color: var(--muted-ink);
+    font-style: italic;
+  }
+
+  /* GFM Callouts — 1px border + tinted paper fill, no thick left bar */
+  .doc-callout {
+    padding: 12px 15px;
+    border-radius: 8px;
+    border: 1px solid var(--callout-note-border);
+    background: var(--callout-note-bg);
+  }
+
+  .doc-callout[data-callout="tip"] {
+    border-color: var(--callout-tip-border);
+    background: var(--callout-tip-bg);
+  }
+  .doc-callout[data-callout="important"] {
+    border-color: var(--callout-important-border);
+    background: var(--callout-important-bg);
+  }
+  .doc-callout[data-callout="warning"] {
+    border-color: var(--callout-warning-border);
+    background: var(--callout-warning-bg);
+  }
+  .doc-callout[data-callout="caution"] {
+    border-color: var(--callout-caution-border);
+    background: var(--callout-caution-bg);
+  }
+
+  .callout-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-family: var(--font-ui);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--callout-note-accent);
+    margin-bottom: 5px;
+    user-select: none;
+  }
+
+  .doc-callout[data-callout="tip"] .callout-head { color: var(--callout-tip-accent); }
+  .doc-callout[data-callout="important"] .callout-head { color: var(--callout-important-accent); }
+  .doc-callout[data-callout="warning"] .callout-head { color: var(--callout-warning-accent); }
+  .doc-callout[data-callout="caution"] .callout-head { color: var(--callout-caution-accent); }
+
+  .doc-callout .block-content {
+    font-size: 0.94em;
+    line-height: 1.62;
+  }
+
+  /* Code Block */
+  .doc-code {
+    padding: 12px 15px;
+    border-radius: 8px;
+    background: var(--code-bg);
+    border: 1px solid var(--border);
+    font-family: var(--font-mono);
+    font-size: 13px;
+    line-height: 1.58;
+    overflow-x: auto;
+  }
+
+  .doc-code-lang {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 6px;
+    font-family: var(--font-ui);
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--muted-ink);
+    user-select: none;
+  }
+
+  .doc-code pre {
+    margin: 0;
+    font-family: inherit;
+    white-space: pre-wrap;
+    outline: none;
+  }
+
+  /* LaTeX Display Math Block */
+  .doc-math {
+    padding: 16px 20px;
+    border-radius: 8px;
+    background: var(--paper-recessed);
+    border: 1px solid var(--border);
+    text-align: center;
+  }
+
+  .doc-math-render {
+    font-family: var(--font-math);
+    font-size: 1.24em;
+    letter-spacing: 0.01em;
+    color: var(--ink);
+    outline: none;
+  }
+
+  .doc-math-source {
+    margin-top: 6px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--muted-ink);
+    user-select: none;
+  }
+
+  /* Markdown Table Block */
+  .doc-table-wrap {
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    overflow: hidden;
+    font-family: var(--font-ui);
+    font-size: 13.5px;
+  }
+
+  .doc-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .doc-table th,
+  .doc-table td {
+    padding: 8px 12px;
+    text-align: left;
+    border-bottom: 1px solid var(--border);
+    outline: none;
+  }
+
+  .doc-table th {
+    background: var(--paper-recessed);
+    font-weight: 600;
+    font-size: 12px;
+    color: var(--muted-ink);
+  }
+
+  .doc-table tr:last-child td {
+    border-bottom: none;
+  }
+
+  /* Divider Block */
+  .doc-divider {
+    padding: 10px 0;
+  }
+  .doc-divider hr {
+    border: none;
+    height: 1px;
+    background: var(--border);
+    margin: 0;
+  }
+
+  /* Screenplay Blocks */
+  .doc-screenplay-scene {
+    font-family: var(--font-screenplay);
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+    margin-top: 12px;
+    color: var(--ink);
+  }
+
+  .doc-screenplay-action {
+    font-family: var(--font-screenplay);
+    font-size: 15px;
+    line-height: 1.5;
+  }
+
+  .doc-screenplay-character {
+    font-family: var(--font-screenplay);
+    font-size: 15px;
+    font-weight: 600;
+    text-transform: uppercase;
+    padding-left: 34%;
+    margin-top: 6px;
+    margin-bottom: -10px;
+  }
+
+  .doc-screenplay-parenthetical {
+    font-family: var(--font-screenplay);
+    font-size: 14.5px;
+    color: var(--muted-ink);
+    padding-left: 26%;
+    margin-bottom: -10px;
+  }
+
+  .doc-screenplay-dialogue {
+    font-family: var(--font-screenplay);
+    font-size: 15px;
+    line-height: 1.48;
+    padding-left: 16%;
+    padding-right: 16%;
+  }
+
+  .doc-screenplay-transition {
+    font-family: var(--font-screenplay);
+    font-size: 14.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    text-align: right;
+    color: var(--muted-ink);
+  }
+
+  /* Media Placeholder Block (Image / Video) */
+  .doc-media {
+    padding: 18px 20px;
+    border-radius: 8px;
+    background: var(--paper-recessed);
+    border: 1px dashed var(--border-strong);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    font-family: var(--font-ui);
+    font-size: 13px;
+    color: var(--muted-ink);
+  }
+
+  /* Inline Formatting Elements */
+  .manuscript code.inline-code {
+    font-family: var(--font-mono);
+    font-size: 0.87em;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--code-bg);
+    border: 1px solid var(--border);
+  }
+
+  .manuscript .inline-math {
+    font-family: var(--font-math);
+    font-style: italic;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--paper-recessed);
+    color: var(--ink);
+  }
+
+  .manuscript a.doc-link {
+    color: var(--accent);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+    text-decoration-thickness: 1px;
+  }
+
+  .manuscript .cite-chip {
+    display: inline-flex;
+    align-items: center;
+    padding: 0 6px;
+    margin: 0 1px;
+    border-radius: 4px;
+    background: var(--selection);
+    color: var(--accent);
+    font-family: var(--font-ui);
+    font-size: 0.82em;
+    font-weight: 500;
+    vertical-align: baseline;
+    cursor: default;
+  }
+
+  .manuscript .comment-span {
+    background: var(--search-match);
+    border-bottom: 1px solid var(--search-focus);
+    padding: 0 2px;
+    border-radius: 2px;
+  }
+
+  /* Inline Margin Comment Note Pill pinned cleanly under/beside a block */
+  .margin-comment-list {
+    margin-top: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .margin-comment-card {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 11px;
+    border-radius: 7px;
+    background: var(--paper-recessed);
+    border: 1px solid var(--border);
+    font-family: var(--font-ui);
+    font-size: 12.5px;
+    line-height: 1.45;
+  }
+
+  .margin-comment-meta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--muted-ink);
+    font-size: 11px;
+    margin-bottom: 2px;
+  }
+
+  .margin-comment-quote {
+    color: var(--accent);
+    font-weight: 500;
+  }
+
+  .margin-comment-dismiss {
+    border: none;
+    background: transparent;
+    color: var(--muted-ink);
+    cursor: pointer;
+    padding: 2px 4px;
+    border-radius: 4px;
+    font-size: 11px;
+  }
+
+  .margin-comment-dismiss:hover {
+    background: var(--hover-row);
+    color: var(--ink);
+  }
+
+  /* =========================================================================
+     SURFACE 1: SPOTLIGHT COMMAND PALETTE (Ctrl+K / Cmd+K / M-x)
+     ========================================================================= */
+  .palette-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 100;
+    background: var(--scrim);
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+    padding: 72px 20px 24px;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 140ms var(--ease-out), background-color 180ms var(--ease-out);
+  }
+
+  .palette-backdrop.open {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .palette-backdrop.previewing {
+    background: var(--scrim-preview);
+  }
+
+  .palette-card {
+    width: 100%;
+    max-width: 580px;
+    border-radius: 12px;
+    background: var(--paper);
+    box-shadow: var(--popover-shadow);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    transform: translateY(-8px) scale(0.985);
+    transition: transform 150ms var(--ease-out), background-color 140ms var(--ease-out);
+  }
+
+  .palette-backdrop.open .palette-card {
+    transform: translateY(0) scale(1);
+  }
+
+  .palette-input-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 11px 14px;
+    border-bottom: 1px solid var(--faint-seam);
+  }
+
+  .palette-input-row svg {
+    color: var(--muted-ink);
+    flex-shrink: 0;
+  }
+
+  .palette-input {
+    flex: 1;
+    min-width: 0;
+    border: none;
+    background: transparent;
+    color: var(--ink);
+    font-size: 14.5px;
+    line-height: 1.4;
+    outline: none;
+  }
+
+  .palette-input::placeholder {
+    color: var(--muted-ink);
+  }
+
+  .palette-preview-bar {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 7px 14px;
+    background: var(--selection);
+    border-top: 1px solid var(--faint-seam);
+    color: var(--accent);
+    font-size: 12px;
+    font-weight: 500;
+  }
+
+  .palette-preview-bar.visible {
+    display: flex;
+  }
+
+  .palette-preview-bar-left {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+
+  .preview-live-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent);
+    flex-shrink: 0;
+  }
+
+  .palette-scope-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--faint-seam);
+    background: var(--paper-recessed);
+    overflow-x: auto;
+  }
+
+  .palette-scopes {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+  }
+
+  .scope-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    padding: 0 8px;
+    border: none;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--muted-ink);
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background-color 110ms ease, color 110ms ease;
+  }
+
+  .scope-pill:hover {
+    background: var(--hover-row);
+    color: var(--ink);
+  }
+
+  .scope-pill.active {
+    background: var(--paper);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .scope-prefix {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    opacity: 0.72;
+  }
+
+  .palette-list {
+    max-height: 352px;
+    overflow-y: auto;
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .palette-group-label {
+    padding: 6px 10px 3px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted-ink);
+    user-select: none;
+  }
+
+  .palette-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    width: 100%;
+    padding: 7px 10px;
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--ink);
+    text-align: left;
+    cursor: pointer;
+    transition: background-color 90ms ease;
+  }
+
+  .palette-row:hover {
+    background: var(--hover-row);
+  }
+
+  .palette-row.selected {
+    background: var(--selection);
+  }
+
+  .palette-row.disabled {
+    opacity: 0.56;
+    cursor: not-allowed;
+  }
+
+  .palette-row-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .palette-row-icon {
+    width: 24px;
+    height: 24px;
+    border-radius: 5px;
+    background: var(--paper-recessed);
+    color: var(--muted-ink);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .palette-row.selected .palette-row-icon {
+    background: var(--paper);
+    color: var(--accent);
+  }
+
+  .palette-row-text {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .palette-row-title {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .palette-row.selected .palette-row-title {
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .palette-row-title mark {
+    background: transparent;
+    color: var(--accent);
+    font-weight: 700;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .palette-row-sub {
+    font-size: 11px;
+    color: var(--muted-ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .palette-row-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .active-check {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--accent);
+  }
+
+  .font-specimen {
+    font-size: 12.5px;
+    color: var(--muted-ink);
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: var(--paper-recessed);
+  }
+
+  .palette-empty {
+    padding: 28px 16px;
+    text-align: center;
+    color: var(--muted-ink);
+    font-size: 13px;
+  }
+
+  .overlay-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 7px 12px;
+    border-top: 1px solid var(--faint-seam);
+    background: var(--paper-recessed);
+    font-size: 11px;
+    color: var(--muted-ink);
+    user-select: none;
+  }
+
+  .footer-hints {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .footer-hint {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  /* =========================================================================
+     SURFACE 2: INLINE '/' SLASH BLOCK PICKER (Anchored to Caret)
+     ========================================================================= */
+  .slash-picker {
+    position: fixed;
+    z-index: 90;
+    width: 492px;
+    max-width: calc(100vw - 24px);
+    border-radius: 12px;
+    background: var(--paper);
+    box-shadow: var(--popover-shadow);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(4px) scale(0.985);
+    transition: opacity 130ms var(--ease-out), transform 130ms var(--ease-out);
+  }
+
+  .slash-picker.open {
+    opacity: 1;
+    pointer-events: auto;
+    transform: translateY(0) scale(1);
+  }
+
+  .slash-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--faint-seam);
+  }
+
+  .slash-sigil {
+    width: 22px;
+    height: 22px;
+    border-radius: 5px;
+    background: var(--selection);
+    color: var(--accent);
+    font-family: var(--font-mono);
+    font-size: 13px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .slash-input {
+    flex: 1;
+    min-width: 0;
+    border: none;
+    background: transparent;
+    color: var(--ink);
+    font-size: 13px;
+    outline: none;
+  }
+
+  .slash-input::placeholder {
+    color: var(--muted-ink);
+  }
+
+  .slash-body {
+    display: grid;
+    grid-template-columns: 256px 1fr;
+    min-height: 286px;
+    max-height: 316px;
+  }
+
+  .slash-list {
+    overflow-y: auto;
+    padding: 6px;
+    border-right: 1px solid var(--faint-seam);
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .slash-cat {
+    padding: 6px 8px 3px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted-ink);
+    user-select: none;
+  }
+
+  .slash-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    padding: 6px 8px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--ink);
+    text-align: left;
+    cursor: pointer;
+    font-size: 12.5px;
+    transition: background-color 90ms ease;
+  }
+
+  .slash-row:hover {
+    background: var(--hover-row);
+  }
+
+  .slash-row.selected {
+    background: var(--selection);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .slash-row-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .slash-badge {
+    min-width: 28px;
+    height: 21px;
+    padding: 0 5px;
+    border-radius: 4px;
+    background: var(--code-bg);
+    color: var(--muted-ink);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .slash-row.selected .slash-badge {
+    background: var(--paper);
+    color: var(--accent);
+  }
+
+  .slash-preview-pane {
+    padding: 12px 14px;
+    background: var(--paper-recessed);
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .slash-preview-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--ink);
+    margin-bottom: 2px;
+  }
+
+  .slash-preview-desc {
+    font-size: 11.5px;
+    color: var(--muted-ink);
+    line-height: 1.42;
+  }
+
+  .slash-specimen-stage {
+    padding: 12px;
+    border-radius: 8px;
+    background: var(--paper);
+    border: 1px solid var(--border);
+    font-family: var(--font-prose);
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--ink);
+    min-height: 112px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+  }
+
+  .slash-preview-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11px;
+    color: var(--muted-ink);
+  }
+
+  /* =========================================================================
+     SURFACE 3: FLOATING SELECTION FORMATTING BAR (Quiet Pill + fol-tpzq)
+     ========================================================================= */
+  .selection-toolbar {
+    position: fixed;
+    z-index: 80;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 4px 5px;
+    border-radius: 10px;
+    background: var(--paper);
+    box-shadow: var(--pill-shadow);
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(4px) scale(0.97);
+    transition: opacity 130ms var(--ease-out), transform 130ms var(--ease-out);
+    user-select: none;
+  }
+
+  .selection-toolbar.visible {
+    opacity: 1;
+    pointer-events: auto;
+    transform: translateY(0) scale(1);
+  }
+
+  .selection-toolbar.offscreen {
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(-6px) scale(0.96);
+  }
+
+  .fmt-btn {
+    width: 28px;
+    height: 26px;
+    padding: 0;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--ink);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    font-size: 12.5px;
+    position: relative;
+    transition: background-color 100ms ease, color 100ms ease;
+  }
+
+  .fmt-btn:hover {
+    background: var(--code-bg);
+  }
+
+  .fmt-btn.active {
+    background: var(--selection);
+    color: var(--accent);
+  }
+
+  .fmt-sep {
+    width: 1px;
+    height: 14px;
+    background: var(--border);
+    margin: 0 3px;
+    flex-shrink: 0;
+  }
+
+  .fmt-subform {
+    display: none;
+    align-items: center;
+    gap: 5px;
+    padding: 0 2px;
+  }
+
+  .fmt-subform.active {
+    display: flex;
+  }
+
+  .fmt-inline-input {
+    width: 204px;
+    height: 26px;
+    padding: 0 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--paper-recessed);
+    color: var(--ink);
+    font-size: 12px;
+    outline: none;
+  }
+
+  .fmt-inline-input:focus {
+    border-color: var(--accent);
+    background: var(--paper);
+  }
+
+  .fmt-primary-btn {
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 6px;
+    border: none;
+    background: var(--accent);
+    color: var(--on-accent);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .fmt-primary-btn:hover {
+    background: var(--accent-hover);
+  }
+
+  .fmt-subtle-btn {
+    height: 26px;
+    padding: 0 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--muted-ink);
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .fmt-subtle-btn:hover {
+    background: var(--code-bg);
+    color: var(--ink);
+  }
+
+  .cite-option-btn {
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 5px;
+    border: 1px solid var(--border);
+    background: var(--paper-recessed);
+    color: var(--ink);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .cite-option-btn:hover {
+    background: var(--selection);
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  /* =========================================================================
+     COLLAPSIBLE DESIGN RATIONALE DRAWER (Right Slide-Over Sheet)
+     ========================================================================= */
+  .rationale-drawer {
+    width: 0;
+    min-width: 0;
+    overflow: hidden;
+    background: var(--chrome-bg);
+    border-left: 1px solid transparent;
+    transition: width 150ms var(--ease-out), border-color 150ms var(--ease-out);
+    display: flex;
+    flex-direction: column;
+    flex-shrink: 0;
+  }
+
+  .rationale-drawer.open {
+    width: 400px;
+    border-left-color: var(--border);
+  }
+
+  .rationale-inner {
+    width: 400px;
+    max-width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .rationale-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .rationale-head h2 {
+    margin: 0;
+    font-size: 16.5px;
+    font-weight: 650;
+    letter-spacing: -0.015em;
+    color: var(--ink);
+  }
+
+  .rationale-scroll {
+    flex: 1;
+    overflow-y: auto;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+    font-size: 13px;
+    line-height: 1.56;
+    color: var(--ink);
+  }
+
+  .rationale-section {
+    padding-bottom: 16px;
+    border-bottom: 1px solid var(--faint-seam);
+  }
+
+  .rationale-section:last-child {
+    border-bottom: none;
+    padding-bottom: 4px;
+  }
+
+  .rationale-section h3 {
+    margin: 0 0 6px;
+    font-size: 13px;
+    font-weight: 650;
+    color: var(--ink);
+  }
+
+  .rationale-section p {
+    margin: 0 0 8px;
+    color: var(--muted-ink);
+  }
+
+  .rationale-table {
+    width: 100%;
+    table-layout: fixed;
+    border-collapse: collapse;
+    font-size: 12px;
+    margin-top: 6px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    overflow: hidden;
+  }
+
+  .rationale-table th,
+  .rationale-table td {
+    padding: 6px 8px;
+    text-align: left;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+    overflow-wrap: break-word;
+  }
+
+  .rationale-table th {
+    background: var(--paper-recessed);
+    color: var(--muted-ink);
+    font-weight: 600;
+  }
+
+  .rationale-table td {
+    background: var(--paper);
+  }
+
+  .rationale-table tr:last-child td {
+    border-bottom: none;
+  }
+
+  .code-chip {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding: 1px 4px;
+    border-radius: 4px;
+    background: var(--code-bg);
+    color: var(--ink);
+    overflow-wrap: anywhere;
+  }
+
+  /* =========================================================================
+     BOTTOM STATUS BAR (34px Quiet Telemetry)
+     ========================================================================= */
+  .statusbar {
+    height: 34px;
+    min-height: 34px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 0 14px;
+    background: var(--chrome-bg);
+    border-top: 1px solid var(--faint-seam);
+    font-size: 12px;
+    color: var(--muted-ink);
+    font-variant-numeric: tabular-nums;
+    user-select: none;
+    z-index: 20;
+  }
+
+  .status-group {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+  }
+
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border-radius: 99px;
+    font-size: 11.5px;
+    line-height: 1.2;
+    font-weight: 500;
+    background: var(--paper-recessed);
+    border: 1px solid var(--border);
+    color: var(--muted-ink);
+  }
+
+  .status-pill.ok {
+    background: var(--selection);
+    border-color: transparent;
+    color: var(--accent);
+  }
+
+  .status-pill.hidden-state {
+    background: var(--callout-warning-bg);
+    border-color: var(--callout-warning-border);
+    color: var(--callout-warning-accent);
+  }
+
+  .status-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: currentColor;
+  }
+
+  /* Quiet Action Toast (Bottom Center) */
+  .toast {
+    position: fixed;
+    bottom: 42px;
+    left: 50%;
+    transform: translate(-50%, 8px);
+    padding: 6px 12px;
+    border-radius: 8px;
+    background: var(--paper);
+    box-shadow: var(--pill-shadow);
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--ink);
+    z-index: 120;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 150ms var(--ease-out), transform 150ms var(--ease-out);
+  }
+
+  .toast.show {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+
+  /* Responsive adjustments */
+  @media (max-width: 960px) {
+    .sheet-container {
+      padding: 32px 28px 120px;
+    }
+    .tab-pill:not(.active) {
+      display: none;
+    }
+    .rationale-drawer.open {
+      position: fixed;
+      right: 0;
+      top: 44px;
+      bottom: 29px;
+      z-index: 70;
+      width: min(380px, 92vw);
+    }
+    .rationale-inner {
+      width: 100%;
+    }
+  }
+
+  @media (max-width: 640px) {
+    .slash-body {
+      grid-template-columns: 1fr;
+    }
+    .slash-preview-pane {
+      display: none;
+    }
+    .slash-picker {
+      width: calc(100vw - 24px);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      transition-duration: 0.01ms !important;
+      animation-duration: 0.01ms !important;
+    }
+  }
+</style>
+</head>
+<body>
+<div class="workbench">
+  <!-- =======================================================================
+       TOP WORKBENCH BAR
+       ======================================================================= -->
+  <header class="titlebar" role="banner">
+    <div class="titlebar-left">
+      <div class="brand-mark" title="Folio Workbench">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3.5 2.25h6.75L13 5v8.75a.75.75 0 0 1-.75.75h-8.75a.75.75 0 0 1-.75-.75V3a.75.75 0 0 1 .75-.75Z"/>
+          <path d="M9.75 2.5V5.5h3"/>
+          <path d="M5.5 8.25h5M5.5 10.75h3.5"/>
+        </svg>
+        <span>Folio</span>
+      </div>
+      <div class="v-seam" aria-hidden="true"></div>
+      <nav class="tab-strip" aria-label="Open documents">
+        <button class="tab-pill active dirty" data-tab="editorial" type="button">
+          <span class="tab-dot" aria-hidden="true"></span>
+          <span>04-editorial-draft.md</span>
+        </button>
+        <button class="tab-pill" data-tab="screenplay" type="button">
+          <span class="tab-dot" aria-hidden="true"></span>
+          <span>act-two-observatory.fountain</span>
+        </button>
+        <button class="tab-pill" data-tab="notes" type="button">
+          <span class="tab-dot" aria-hidden="true"></span>
+          <span>notes-typography.md</span>
+        </button>
+      </nav>
+    </div>
+
+    <div class="titlebar-right">
+      <button class="chrome-btn outlined" id="btn-open-palette" type="button" title="Open Spotlight Command Palette">
+        <svg width="13.5" height="13.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="7.25" cy="7.25" r="4.75"/>
+          <path d="m13.5 13.5-2.85-2.85"/>
+        </svg>
+        <span>Commands</span>
+        <span class="kbd" id="titlebar-palette-kbd">Ctrl+K</span>
+      </button>
+
+      <button class="chrome-btn" id="btn-trigger-slash" type="button" title="Open Inline Slash Block Picker">
+        <svg width="13.5" height="13.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M8 3.25v9.5M3.25 8h9.5"/>
+        </svg>
+        <span>Insert</span>
+        <span class="kbd">/</span>
+      </button>
+
+      <button class="chrome-btn" id="btn-demo-selection" type="button" title="Highlight a manuscript phrase to summon the Selection Toolbar">
+        <svg width="13.5" height="13.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 12.5h10"/>
+          <path d="M5.2 9.5 8 3l2.8 6.5"/>
+          <path d="M6.1 7.6h3.8"/>
+        </svg>
+        <span>Demo Selection</span>
+      </button>
+
+      <div class="v-seam" aria-hidden="true"></div>
+
+      <!-- CUA / Emacs Keymap Mode Toggle -->
+      <div class="segmented" role="group" aria-label="Keymap mode">
+        <button class="seg-btn active" data-keymap-set="cua" type="button" aria-pressed="true">CUA</button>
+        <button class="seg-btn" data-keymap-set="emacs" type="button" aria-pressed="false">Emacs</button>
+      </div>
+
+      <!-- 4-Theme Switcher -->
+      <div class="theme-strip" role="group" aria-label="Paper theme">
+        <button class="theme-dot-btn active" data-theme-set="paper-light" type="button" title="Paper Light" aria-label="Paper Light" aria-pressed="true">
+          <span class="theme-swatch swatch-paper"></span>
+        </button>
+        <button class="theme-dot-btn" data-theme-set="warm-sepia" type="button" title="Warm Sepia" aria-label="Warm Sepia" aria-pressed="false">
+          <span class="theme-swatch swatch-sepia"></span>
+        </button>
+        <button class="theme-dot-btn" data-theme-set="dark-ink" type="button" title="Dark Ink" aria-label="Dark Ink" aria-pressed="false">
+          <span class="theme-swatch swatch-dark"></span>
+        </button>
+        <button class="theme-dot-btn" data-theme-set="oled-black" type="button" title="OLED Black" aria-label="OLED Black" aria-pressed="false">
+          <span class="theme-swatch swatch-oled"></span>
+        </button>
+      </div>
+
+      <button class="chrome-btn" id="btn-toggle-rationale" type="button" aria-expanded="false" aria-controls="rationale-drawer">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2" y="2.5" width="12" height="11" rx="1.75"/>
+          <path d="M10 2.5v11"/>
+        </svg>
+        <span>Design Rationale</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- =======================================================================
+       WORKSPACE BODY: SCROLLABLE PAPER SHEET + RATIONALE DRAWER
+       ======================================================================= -->
+  <div class="workspace-body">
+    <main class="editor-scroll" id="editor-scroll" aria-label="Manuscript canvas">
+      <div class="sheet-container">
+        <!-- Quiet quick-try strip so reviewers can trigger all 3 flows right away -->
+        <div class="surface-cue-bar" aria-label="Interactive prototype shortcuts">
+          <div class="cue-items">
+            <button class="cue-trigger" id="cue-palette" type="button">
+              <span class="kbd" id="cue-palette-kbd">Ctrl+K</span>
+              <span>Spotlight (arrow over Themes or Fonts to live-preview)</span>
+            </button>
+            <button class="cue-trigger" id="cue-slash" type="button">
+              <span class="kbd">/</span>
+              <span>Insert block at caret</span>
+            </button>
+            <button class="cue-trigger" id="cue-select" type="button">
+              <span class="kbd">Select text</span>
+              <span>Format bar + scroll to test offscreen hide</span>
+            </button>
+          </div>
+        </div>
+
+        <article class="manuscript" id="manuscript" spellcheck="false"></article>
+      </div>
+    </main>
+
+    <!-- Collapsible Design Rationale Drawer -->
+    <aside class="rationale-drawer" id="rationale-drawer" aria-label="Design Rationale">
+      <div class="rationale-inner">
+        <div class="rationale-head">
+          <h2>Design Rationale: Iced 0.14 Overlay Grammar</h2>
+          <button class="chrome-btn" id="btn-close-rationale" type="button" aria-label="Close Design Rationale">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+              <path d="M4 4l8 8M12 4l-8 8"/>
+            </svg>
+          </button>
+        </div>
+        <div class="rationale-scroll">
+          <section class="rationale-section">
+            <h3>One floating paper grammar across three scales</h3>
+            <p>All three ephemeral surfaces stay inside <span class="code-chip">ActiveOverlay</span> for strict mutual exclusion and share <span class="code-chip">kit::elevated_popover_surface</span>, <span class="code-chip">faint_seam_h</span>, and <span class="code-chip">nav_item_style</span>. Only footprint and anchor mode vary.</p>
+            <table class="rationale-table">
+              <thead>
+                <tr>
+                  <th>Surface</th>
+                  <th>Anchor</th>
+                  <th>Radius / Width</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Spotlight Palette</td>
+                  <td>Top-center (<span class="code-chip">stack!</span>)</td>
+                  <td>12 px / 580 px</td>
+                </tr>
+                <tr>
+                  <td>Slash Block Picker</td>
+                  <td>Caret (<span class="code-chip">UnclampedPin</span>)</td>
+                  <td>12 px / 492 px</td>
+                </tr>
+                <tr>
+                  <td>Selection Bar</td>
+                  <td>Selection (<span class="code-chip">UnclampedPin</span>)</td>
+                  <td>10 px / shrink</td>
+                </tr>
+              </tbody>
+            </table>
+          </section>
+
+          <section class="rationale-section">
+            <h3>1. Spotlight live preview without touching DocumentBuffer</h3>
+            <p>Extend <span class="code-chip">CommandPaletteState</span> with <span class="code-chip">preview: Option&lt;PalettePreviewSnapshot&gt;</span> holding the pre-open <span class="code-chip">PaperTheme</span>, <span class="code-chip">ArticleFont</span>, and active pane <span class="code-chip">scroll_offset_y</span>.</p>
+            <p>When <span class="code-chip">PaletteNavKey::Up/Down</span> lands on a Theme, Font, or Heading row, apply the candidate directly to <span class="code-chip">self.settings</span> (without persisting <span class="code-chip">settings.json</span>) and drop backdrop scrim alpha from <span class="code-chip">0.14</span> to <span class="code-chip">0.03</span> so the canvas stays readable. <span class="code-chip">Submit</span> persists settings; <span class="code-chip">Cancel</span> or backdrop press restores the snapshot in O(viewport).</p>
+          </section>
+
+          <section class="rationale-section">
+            <h3>2. Caret-anchored Slash Block Picker</h3>
+            <p>Trigger <span class="code-chip">ActiveOverlay::SlashPicker</span> when the user types <span class="code-chip">/</span> at offset 0 of a prose block (or after whitespace) and mirror keystrokes into the existing <span class="code-chip">block_picker::rank_block_types</span> (<span class="code-chip">nucleo-matcher</span> + <span class="code-chip">block_type_usage</span> frecency).</p>
+            <p>Anchor via <span class="code-chip">UnclampedPin::clamped</span> against <span class="code-chip">tab.current_caret_rect()</span>, flipping above when remaining bottom space is under 320 px. The right preview column renders lightweight Iced specimen widgets per <span class="code-chip">BlockType</span> using the active <span class="code-chip">ThemePalette</span> and <span class="code-chip">ArticleFont</span>.</p>
+          </section>
+
+          <section class="rationale-section">
+            <h3>3. Selection Toolbar and fol-tpzq offscreen hide</h3>
+            <p>Root cause of <span class="code-chip">fol-tpzq</span>: in <span class="code-chip">selection_toolbar.rs</span>, <span class="code-chip">view_selection_toolbar</span> clamps <span class="code-chip">py</span> with <span class="code-chip">.max(info.min_window_y)</span> even after <span class="code-chip">local_anchor</span> scrolls above 0 or below the pane height.</p>
+            <p>Fix: inside <span class="code-chip">active_selection_for_toolbar</span>, return <span class="code-chip">None</span> whenever <span class="code-chip">local_anchor.y + local_anchor.height &lt;= 4.0</span> or <span class="code-chip">local_anchor.y &gt;= pane_viewport_h - 4.0</span>. Keeping the selection intact in <span class="code-chip">tab.session</span> means scrolling back restores the pill automatically with zero stale coordinates.</p>
+          </section>
+
+          <section class="rationale-section">
+            <h3>4. Stable widget IDs for Layer 2 verification</h3>
+            <p>Assign semantic <span class="code-chip">Id</span> tags (<span class="code-chip">palette-scope-*</span>, <span class="code-chip">slash-picker-row-*</span>, <span class="code-chip">selection-cite-button</span>, <span class="code-chip">selection-comment-button</span>) so Tier 2 Layer 2 <span class="code-chip">iced_test::Simulator</span> tests can verify live preview revert, slash insertion, and offscreen hiding without brittle label lookups.</p>
+          </section>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- =======================================================================
+       BOTTOM STATUS BAR
+       ======================================================================= -->
+  <footer class="statusbar" role="contentinfo">
+    <div class="status-group">
+      <span id="status-theme">Paper Light</span>
+      <span aria-hidden="true">·</span>
+      <span id="status-font">iA Writer Quattro</span>
+      <span aria-hidden="true">·</span>
+      <span id="status-words">0 words</span>
+      <span class="status-pill" id="status-selection-pill" style="display:none;">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span id="status-selection-text">Selection visible</span>
+      </span>
+    </div>
+    <div class="status-group">
+      <span id="status-keymap-hint">CUA · Ctrl+K Palette · / Block · Ctrl+B Bold</span>
+    </div>
+  </footer>
+</div>
+
+<!-- =========================================================================
+     SURFACE 1: SPOTLIGHT COMMAND PALETTE OVERLAY
+     ========================================================================= -->
+<div class="palette-backdrop" id="palette-backdrop" role="dialog" aria-modal="true" aria-label="Spotlight Command Palette" aria-hidden="true">
+  <div class="palette-card" id="palette-card">
+    <div class="palette-input-row">
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="7.25" cy="7.25" r="4.75"/>
+        <path d="m13.5 13.5-2.85-2.85"/>
+      </svg>
+      <input
+        type="text"
+        class="palette-input"
+        id="palette-input"
+        placeholder="Search commands, tabs, #headings, themes, or fonts..."
+        autocomplete="off"
+        spellcheck="false"
+        aria-label="Filter commands, tabs, headings, themes, and fonts"
+      >
+      <div class="segmented" role="group" aria-label="Palette keymap badge mode">
+        <button class="seg-btn active" data-keymap-set="cua" type="button">CUA</button>
+        <button class="seg-btn" data-keymap-set="emacs" type="button">Emacs</button>
+      </div>
+    </div>
+
+    <div class="palette-scope-bar">
+      <div class="palette-scopes" role="tablist" aria-label="Command palette scope">
+        <button class="scope-pill active" data-scope="all" role="tab" aria-selected="true" type="button">All</button>
+        <button class="scope-pill" data-scope="actions" role="tab" aria-selected="false" type="button"><span class="scope-prefix">&gt;</span> Actions</button>
+        <button class="scope-pill" data-scope="tabs" role="tab" aria-selected="false" type="button"><span class="scope-prefix">@</span> Tabs</button>
+        <button class="scope-pill" data-scope="headings" role="tab" aria-selected="false" type="button"><span class="scope-prefix">#</span> Headings</button>
+        <button class="scope-pill" data-scope="themes" role="tab" aria-selected="false" type="button">Themes</button>
+        <button class="scope-pill" data-scope="fonts" role="tab" aria-selected="false" type="button">Fonts</button>
+      </div>
+      <span class="kbd" id="palette-trigger-kbd">Ctrl+K</span>
+    </div>
+
+    <div class="palette-list" id="palette-list" role="listbox" aria-label="Matching results"></div>
+
+    <div class="palette-preview-bar" id="palette-preview-pill" role="status" aria-live="polite">
+      <div class="palette-preview-bar-left">
+        <span class="preview-live-dot" aria-hidden="true"></span>
+        <span id="palette-preview-label">Live preview active</span>
+      </div>
+      <span>Press <strong>Enter</strong> to apply, <strong>Esc</strong> to revert</span>
+    </div>
+
+    <div class="overlay-footer">
+      <div class="footer-hints">
+        <span class="footer-hint"><span class="kbd" id="palette-nav-kbd">↑↓</span> navigate &amp; live preview</span>
+        <span class="footer-hint"><span class="kbd">Tab</span> scope</span>
+        <span class="footer-hint"><span class="kbd">↵</span> apply</span>
+        <span class="footer-hint"><span class="kbd">Esc</span> revert &amp; close</span>
+      </div>
+      <span id="palette-count">0 items</span>
+    </div>
+  </div>
+</div>
+
+<!-- =========================================================================
+     SURFACE 2: INLINE '/' SLASH BLOCK PICKER (Caret-Anchored)
+     ========================================================================= -->
+<div class="slash-picker" id="slash-picker" role="dialog" aria-label="Insert block menu" aria-hidden="true">
+  <div class="slash-header">
+    <span class="slash-sigil" aria-hidden="true">/</span>
+    <input
+      type="text"
+      class="slash-input"
+      id="slash-input"
+      placeholder="Filter blocks (callout, math, code, table, scene)..."
+      autocomplete="off"
+      spellcheck="false"
+      aria-label="Filter block types"
+    >
+    <span class="kbd">Esc</span>
+  </div>
+  <div class="slash-body">
+    <div class="slash-list" id="slash-list" role="listbox" aria-label="Block types"></div>
+    <div class="slash-preview-pane" id="slash-preview-pane">
+      <div>
+        <div class="slash-preview-title" id="slash-preview-title">Callout: Note</div>
+        <div class="slash-preview-desc" id="slash-preview-desc">GFM admonition callout with subtle accent tint.</div>
+      </div>
+      <div class="slash-specimen-stage" id="slash-specimen-stage"></div>
+      <div class="slash-preview-meta">
+        <span id="slash-preview-syntax">Syntax: &gt; [!NOTE]</span>
+        <span class="kbd" id="slash-preview-shortcut">↵ Insert</span>
+      </div>
+    </div>
+  </div>
+  <div class="overlay-footer">
+    <div class="footer-hints">
+      <span class="footer-hint"><span class="kbd">↑↓</span> choose</span>
+      <span class="footer-hint"><span class="kbd">↵</span> insert block</span>
+    </div>
+    <span id="slash-count">0 blocks</span>
+  </div>
+</div>
+
+<!-- =========================================================================
+     SURFACE 3: FLOATING SELECTION FORMATTING BAR
+     ========================================================================= -->
+<div class="selection-toolbar" id="selection-toolbar" role="toolbar" aria-label="Text formatting">
+  <!-- Default Compact Row -->
+  <div id="fmt-default-row" style="display:flex;align-items:center;gap:2px;">
+    <button class="fmt-btn" data-fmt="bold" type="button" title="Bold (Ctrl+B)" aria-label="Bold" aria-pressed="false">
+      <strong style="font-size:13px;">B</strong>
+    </button>
+    <button class="fmt-btn" data-fmt="italic" type="button" title="Italic (Ctrl+I)" aria-label="Italic" aria-pressed="false">
+      <em style="font-family:Georgia,serif;font-size:14px;">I</em>
+    </button>
+    <button class="fmt-btn" data-fmt="code" type="button" title="Inline Code" aria-label="Inline Code" aria-pressed="false">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M5.5 4.5 2 8l3.5 3.5M10.5 4.5 14 8l-3.5 3.5"/>
+      </svg>
+    </button>
+    <button class="fmt-btn" data-fmt="math" type="button" title="Inline LaTeX Math" aria-label="Inline Math" aria-pressed="false">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M12 3.25H4.25L8.75 8l-4.5 4.75H12"/>
+      </svg>
+    </button>
+    <span class="fmt-sep" aria-hidden="true"></span>
+    <button class="fmt-btn" data-fmt="link" type="button" title="Link URL" aria-label="Link" aria-pressed="false">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M6.75 9.25 9.25 6.75"/>
+        <path d="M8.5 11.25 6.8 12.95a2.65 2.65 0 0 1-3.75-3.75l1.7-1.7"/>
+        <path d="M7.5 4.75 9.2 3.05a2.65 2.65 0 1 1 3.75 3.75l-1.7 1.7"/>
+      </svg>
+    </button>
+    <button class="fmt-btn" data-fmt="cite" type="button" title="Insert Citation ([@])" aria-label="Cite" aria-pressed="false">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M6.5 6.5H4.25A1.25 1.25 0 0 0 3 7.75v1.75A1.25 1.25 0 0 0 4.25 10.75h1A1.25 1.25 0 0 0 6.5 9.5V6.5Zm0 0c0-1.6-.8-2.6-2.25-3.25"/>
+        <path d="M13 6.5h-2.25a1.25 1.25 0 0 0-1.25 1.25v1.75a1.25 1.25 0 0 0 1.25 1.25h1A1.25 1.25 0 0 0 13 9.5V6.5Zm0 0c0-1.6-.8-2.6-2.25-3.25"/>
+      </svg>
+    </button>
+    <button class="fmt-btn" data-fmt="comment" type="button" title="Add Margin Comment" aria-label="Comment" aria-pressed="false">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M3 3.75A1.25 1.25 0 0 1 4.25 2.5h7.5A1.25 1.25 0 0 1 13 3.75v6A1.25 1.25 0 0 1 11.75 11H6.5L3.5 13.5V11h-.5a0 0 0 0 1 0 0V3.75Z"/>
+      </svg>
+    </button>
+  </div>
+
+  <!-- Inline Expanding Link Subform -->
+  <div class="fmt-subform" id="fmt-link-form">
+    <input type="url" class="fmt-inline-input" id="fmt-link-input" placeholder="https://example.org" aria-label="Link URL">
+    <button class="fmt-primary-btn" id="fmt-link-apply" type="button">Apply</button>
+    <button class="fmt-subtle-btn" id="fmt-link-unlink" type="button" style="display:none;">Unlink</button>
+    <button class="fmt-subtle-btn" data-subform-cancel type="button">Cancel</button>
+  </div>
+
+  <!-- Inline Expanding Citation Picker -->
+  <div class="fmt-subform" id="fmt-cite-form">
+    <button class="cite-option-btn" data-cite="knuth1981" type="button">[@knuth1981]</button>
+    <button class="cite-option-btn" data-cite="bringhurst2012" type="button">[@bringhurst2012]</button>
+    <button class="cite-option-btn" data-cite="ousterhout2018" type="button">[@ousterhout2018]</button>
+    <button class="fmt-subtle-btn" data-subform-cancel type="button">Cancel</button>
+  </div>
+
+  <!-- Inline Expanding Margin Comment Form -->
+  <div class="fmt-subform" id="fmt-comment-form">
+    <input type="text" class="fmt-inline-input" id="fmt-comment-input" placeholder="Add margin note..." aria-label="Margin comment note">
+    <button class="fmt-primary-btn" id="fmt-comment-apply" type="button">Pin</button>
+    <button class="fmt-subtle-btn" data-subform-cancel type="button">Cancel</button>
+  </div>
+</div>
+
+<!-- Quiet Toast Notification -->
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+(() => {
+  'use strict';
+
+  /* =========================================================================
+     DATA: THEMES, FONTS, DOCUMENTS, REAL FOLIO COMMANDS, BLOCK TYPES
+     ========================================================================= */
+  const THEMES = [
+    { id: 'paper-light', name: 'Paper Light', sub: 'Warm cotton paper, cobalt ink accent', swatch: '#fbf9f6', keywords: 'light white daylight cotton' },
+    { id: 'warm-sepia', name: 'Warm Sepia', sub: 'Book-stock cream, burnt umber accent', swatch: '#efe3c8', keywords: 'sepia cream book warm paper reading' },
+    { id: 'dark-ink', name: 'Dark Ink', sub: 'Deep slate paper, low-glare sky accent', swatch: '#1c1e24', keywords: 'dark night slate dim' },
+    { id: 'oled-black', name: 'OLED Black', sub: 'True black canvas, crisp hairline contrast', swatch: '#000000', keywords: 'oled black pure amoled night' },
+  ];
+
+  const FONTS = [
+    { id: 'quattro', name: 'iA Writer Quattro', sub: 'Variable humanist proportional sans (default)', specimen: 'Ag 14.5', css: "'iA Writer Quattro S', 'iA Writer Quattro', 'Inter', sans-serif", keywords: 'quattro sans default proportional' },
+    { id: 'duospace', name: 'iA Writer Duospace', sub: 'Two-width typewriter rhythm for drafting', specimen: 'Ag 14.5', css: "'iA Writer Duospace', ui-monospace, monospace", keywords: 'duospace typewriter draft' },
+    { id: 'mono', name: 'iA Writer Mono', sub: 'Fixed-pitch manuscript monospace', specimen: 'Ag 14.5', css: "'iA Writer Mono S', 'iA Writer Mono', ui-monospace, monospace", keywords: 'mono fixed code' },
+    { id: 'etoile', name: 'Iosevka Etoile', sub: 'Quasi-proportional slab-serif hybrid', specimen: 'Ag 14.5', css: "'Iosevka Etoile', Georgia, serif", keywords: 'iosevka etoile serif slab' },
+    { id: 'comfy-duo', name: 'Iosevka Comfy Duo', sub: 'Compact narrow duospace for long lines', specimen: 'Ag 14.5', css: "'Iosevka Comfy Duo', ui-monospace, monospace", keywords: 'iosevka comfy duo narrow' },
+    { id: 'courier-prime', name: 'Courier Prime', sub: 'Screenplay 12 pt standard pitch', specimen: 'INT. DAY', css: "'Courier Prime', 'Courier New', monospace", keywords: 'courier prime screenplay script' },
+    { id: 'stix-two', name: 'STIX Two Text', sub: 'Scholarly book serif paired with STIX Math', specimen: 'Ag ∫ dx', css: "'STIX Two Text', Georgia, serif", keywords: 'stix two serif academic book math' },
+  ];
+
+  const TABS = {
+    editorial: {
+      id: 'editorial',
+      filename: '04-editorial-draft.md',
+      path: 'manuscripts/04-editorial-draft.md',
+      blocks: [
+        { id: 'b1', type: 'heading1', html: 'Notes on Quiet Interfaces for Long-Form Writing' },
+        { id: 'b2', type: 'text', html: 'A writing surface works best when its chrome disappears until your hands call for it. When you reach for a command, a block insertion, or an inline format, the tool should rise like a small slip of index paper above the page, answer in one keystroke, and vanish without leaving visual residue behind.' },
+        { id: 'b3', type: 'heading2', html: 'Optimal Line Breaking and Optical Rhythm' },
+        { id: 'b4', type: 'text', html: 'Greedy line breaking judges every line in isolation, which leaves loose gaps near narrow columns. By evaluating total paragraph demerits across the full measure, the <a class="doc-link" href="https://example.org/knuth-plass">Knuth-Plass algorithm</a> balances word spacing and hyphenation globally <span class="cite-chip">[@knuth1981]</span>.' },
+        { id: 'b5', type: 'callout-note', html: 'Try pressing <strong>Ctrl+K</strong> (or <strong>M-x</strong> in Emacs mode) and arrowing down through <strong>Themes</strong> or <strong>Fonts</strong>. The canvas updates live behind the palette, and <strong>Esc</strong> restores your exact prior state.' },
+        { id: 'b6', type: 'math', html: 'D = ∑ (b<sub>i</sub> + p<sub>i</sub>)<sup>2</sup> + α · f<sub>i</sub>', source: 'D = \\sum (b_i + p_i)^2 + \\alpha \\cdot f_i' },
+        { id: 'b7', type: 'text', html: 'Select any phrase in this paragraph to summon the quiet floating formatting bar above the text. Then scroll the sheet down until the highlighted words cross the top edge: the bar tucks away cleanly instead of pinning itself over the titlebar.' },
+        { id: 'b8', type: 'heading2', html: 'Shared Overlay Grammar in Iced 0.14' },
+        { id: 'b9', type: 'code', lang: 'rust', html: 'fn active_selection_for_toolbar(&amp;self, tab: &amp;LiveTabModel) -&gt; Option&lt;ActiveSelectionInfo&gt; {\n    let local = tab.last_selection_rect?;\n    if local.y + local.height &lt;= 4.0 || local.y &gt;= tab.viewport_h - 4.0 {\n        return None; // fol-tpzq: hide cleanly when offscreen\n    }\n    Some(ActiveSelectionInfo::anchored(local))\n}' },
+        { id: 'b10', type: 'table', headers: ['Surface', 'Trigger (CUA / Emacs)', 'Anchor', 'Escape Behavior'], rows: [
+          ['Command Palette', 'Ctrl+K / M-x', 'Top-center modal', 'Revert preview &amp; close'],
+          ['Slash Picker', '/ at caret', 'Caret UnclampedPin', 'Keep text &amp; close'],
+          ['Selection Bar', 'Non-empty range', 'Above selection', 'Collapse subform'],
+        ]},
+        { id: 'b11', type: 'heading2', html: 'Screenplay Passage Inside a Mixed Manuscript' },
+        { id: 'b12', type: 'scene-heading', html: 'INT. LETTERPRESS STUDIO - DUSK' },
+        { id: 'b13', type: 'action', html: 'Amber streetlamp light settles across mahogany type cases. MARA sets a thin brass leading strip between two lines of lead type and steps back.' },
+        { id: 'b14', type: 'character', html: 'MARA' },
+        { id: 'b15', type: 'parenthetical', html: '(checking the galley proof)' },
+        { id: 'b16', type: 'dialogue', html: 'When the spacing is right, nobody notices the spacing. They only hear the voice.' },
+        { id: 'b17', type: 'quote', html: 'Typography exists to honor content. Like a crystal goblet, the finest setting stays transparent to the reader’s thought.' },
+        { id: 'b18', type: 'text', html: '' },
+      ],
+    },
+    screenplay: {
+      id: 'screenplay',
+      filename: 'act-two-observatory.fountain',
+      path: 'scripts/act-two-observatory.fountain',
+      blocks: [
+        { id: 's1', type: 'scene-heading', html: 'EXT. PALOMAR DOME - NIGHT' },
+        { id: 's2', type: 'action', html: 'Wind rakes the dry pines. The silver shutter groans open a narrow slit toward Orion. Inside the control gallery, brass gauges glow softly in Warm Sepia tungsten.' },
+        { id: 's3', type: 'scene-heading', html: 'INT. CONTROL GALLERY - CONTINUOUS' },
+        { id: 's4', type: 'character', html: 'ELENA' },
+        { id: 's5', type: 'dialogue', html: 'Track rate holds steady at fifteen arcseconds. Pull the photographic plate before the ridge fog rolls over the canyon.' },
+        { id: 's6', type: 'character', html: 'TOMAS' },
+        { id: 's7', type: 'parenthetical', html: '(without looking up from the logbook)' },
+        { id: 's8', type: 'dialogue', html: 'Four more minutes. The emulsion is just beginning to catch the outer halo.' },
+        { id: 's9', type: 'transition', html: 'CUT TO:' },
+        { id: 's10', type: 'text', html: '' },
+      ],
+    },
+    notes: {
+      id: 'notes',
+      filename: 'notes-typography.md',
+      path: 'research/notes-typography.md',
+      blocks: [
+        { id: 'n1', type: 'heading1', html: 'Optical Sizing & Variable Weight Calibration' },
+        { id: 'n2', type: 'text', html: 'Folio uses optical weight <code class="inline-code">430</code> on iA Writer Quattro to prevent spindly stems on 1x displays while preserving crisp contrast on HiDPI panels.' },
+        { id: 'n3', type: 'callout-tip', html: 'Switch between <strong>Paper Light</strong>, <strong>Warm Sepia</strong>, <strong>Dark Ink</strong>, and <strong>OLED Black</strong> via the Command Palette to inspect callout border contrast.' },
+        { id: 'n4', type: 'heading2', html: 'Benchmark Targets' },
+        { id: 'n5', type: 'text', html: 'UI frame handlers remain strictly <span class="inline-math">O(viewport)</span> even on 650,000-block manuscripts. All whole-document sweeps run off-thread on <code class="inline-code">BlockEvalPool</code>.' },
+        { id: 'n6', type: 'text', html: '' },
+      ],
+    },
+  };
+
+  /* Real Folio commands from crates/folio-ui/src/command_palette/catalog.rs */
+  const COMMANDS = [
+    { id: 'panel.workbench', label: 'Toggle Workbench (Focus Mode)', keywords: 'focus workbench panels sidebars zen', path: 'Titlebar > Workbench', cua: 'Ctrl+Shift+B', emacs: 'Ctrl+Shift+B', action: () => toast('Toggled Workbench Focus Mode') },
+    { id: 'panel.search', label: 'Search', keywords: 'find regex panel sidebar', path: 'Document > Search', cua: 'Ctrl+Shift+F', emacs: 'C-s', action: () => toast('Opened Document Search panel') },
+    { id: 'panel.replace', label: 'Replace', keywords: 'find substitute regex', path: 'Document > Search > Replace', cua: 'Ctrl+H', emacs: 'M-%', action: () => toast('Opened Search & Replace panel') },
+    { id: 'panel.outline', label: 'Outline (Document Map)', keywords: 'headings map toc navigation sidebar', path: 'Document > Map', cua: null, emacs: 'C-c o', action: () => toast('Toggled Document Outline map') },
+    { id: 'panel.citations', label: 'Document Citations', keywords: 'bibliography references mla chicago sources', path: 'Sources > Citations', cua: null, emacs: 'C-c c', action: () => toast('Opened Document Citations inspector') },
+    { id: 'panel.library', label: 'Library (All Sources)', keywords: 'sources references bookmarks history zotero', path: 'Sources > Library', cua: null, emacs: 'C-c b', action: () => toast('Opened Sources Library') },
+    { id: 'edit.cut', label: 'Cut', keywords: 'kill region clipboard selection', path: null, cua: 'Ctrl+X', emacs: 'C-w', needsSelection: true, action: () => toast('Cut active selection to clipboard') },
+    { id: 'edit.copy', label: 'Copy', keywords: 'copy region clipboard selection', path: null, cua: 'Ctrl+C', emacs: 'M-w', needsSelection: true, action: () => toast('Copied selection to clipboard') },
+    { id: 'edit.kill_ring', label: 'Paste from Kill Ring…', keywords: 'yank pop clipboard history emacs', path: null, cua: null, emacs: 'C-c y', action: () => toast('Opened Emacs Kill Ring browser') },
+    { id: 'workspace.split_right', label: 'Split Pane Right', keywords: 'vertical split side by side window', path: 'Workspace', cua: null, emacs: 'C-x 3', action: () => toast('Split active workspace pane right') },
+    { id: 'workspace.split_below', label: 'Split Pane Below', keywords: 'horizontal split stack window', path: 'Workspace', cua: null, emacs: 'C-x 2', action: () => toast('Split active workspace pane below') },
+    { id: 'view.typewriter_scroll', label: 'Toggle Typewriter Scroll', keywords: 'center active line writing focus', path: 'Settings > Writing', cua: null, emacs: 'C-c t', action: () => toast('Toggled Typewriter Scroll') },
+    { id: 'view.focus_dimming', label: 'Cycle Focus Dimming', keywords: 'paragraph sentence focus mode dim', path: 'Settings > Writing', cua: null, emacs: 'C-c f', action: () => toast('Cycled Focus Dimming: Off → Paragraph → Sentence') },
+    { id: 'file.export_screenplay_pdf', label: 'Export as Screenplay PDF (.pdf)', keywords: 'export screenplay script pdf print courier', path: 'File > Export As > Screenplay PDF', cua: null, emacs: null, action: () => toast('Exported Screenplay PDF (Courier Prime 12 pt)') },
+    { id: 'view.rationale', label: 'Toggle Design Rationale Drawer', keywords: 'rationale iced architecture spec docs', path: 'Prototype > Rationale', cua: null, emacs: null, action: () => toggleRationale() },
+  ];
+
+  /* Real Folio BlockTypes from crates/folio-ui/src/block_picker.rs */
+  const BLOCK_TYPES = [
+    // Prose & Structure
+    {
+      id: 'text', category: 'Prose & Structure', name: 'Text Paragraph', badge: 'P',
+      keywords: 'paragraph body prose plain normal', syntax: 'Plain text', shortcut: null,
+      desc: 'Standard body paragraph with Knuth-Plass justification and smart punctuation.',
+      previewHtml: '<div style="font-size:12.5px;line-height:1.55;">The quiet measure holds 65–72 characters across the sheet, letting the eye sweep cleanly from line to line.</div>',
+      create: () => ({ type: 'text', html: '' }),
+    },
+    {
+      id: 'heading1', category: 'Prose & Structure', name: 'Heading 1', badge: 'H1',
+      keywords: 'h1 title chapter section header', syntax: '# Heading', shortcut: null,
+      desc: 'Primary chapter or article title indexed in the Document Map and # palette.',
+      previewHtml: '<div style="font-size:18px;font-weight:700;letter-spacing:-0.02em;line-height:1.25;">Chapter Four: On Paper Grain</div>',
+      create: () => ({ type: 'heading1', html: 'New Chapter Heading' }),
+    },
+    {
+      id: 'heading2', category: 'Prose & Structure', name: 'Heading 2', badge: 'H2',
+      keywords: 'h2 subtitle section header', syntax: '## Heading', shortcut: null,
+      desc: 'Section heading for structuring essays and research drafts.',
+      previewHtml: '<div style="font-size:15px;font-weight:650;letter-spacing:-0.015em;">Subordinate Rhythm &amp; Leading</div>',
+      create: () => ({ type: 'heading2', html: 'New Section Heading' }),
+    },
+    {
+      id: 'quote', category: 'Prose & Structure', name: 'Block Quote', badge: '>',
+      keywords: 'blockquote citation pullquote >', syntax: '> Quote', shortcut: null,
+      desc: 'Indented literary quotation with a subtle 1 px vertical ink rule.',
+      previewHtml: '<div style="padding-left:10px;border-left:1px solid var(--border-strong);color:var(--muted-ink);font-style:italic;">“Good design is as little design as possible.”</div>',
+      create: () => ({ type: 'quote', html: 'Enter quotation text here…' }),
+    },
+    {
+      id: 'divider', category: 'Prose & Structure', name: 'Horizontal Divider', badge: '---',
+      keywords: 'horizontal rule hr separator line break ---', syntax: '---', shortcut: null,
+      desc: 'Subtle full-measure hairline marking a scene or thematic break.',
+      previewHtml: '<div style="padding:18px 0;"><hr style="border:none;height:1px;background:var(--border-strong);margin:0;"></div>',
+      create: () => ({ type: 'divider', html: '' }),
+    },
+
+    // GFM Callouts
+    {
+      id: 'callout-note', category: 'Callouts', name: 'Callout: Note', badge: 'NOTE',
+      keywords: 'callout admonition alert info note gfm [!note]', syntax: '> [!NOTE]', shortcut: null,
+      desc: 'Soft cobalt-tinted note callout calibrated across all four paper themes.',
+      previewHtml: '<div style="padding:9px 11px;border-radius:7px;background:var(--callout-note-bg);border:1px solid var(--callout-note-border);"><div style="font-family:var(--font-ui);font-size:11px;font-weight:600;color:var(--callout-note-accent);margin-bottom:3px;">Note</div><div style="font-size:11.5px;">Supplementary context stays distinct without visual weight.</div></div>',
+      create: () => ({ type: 'callout-note', html: 'Editorial note: add supporting context or methodology details here.' }),
+    },
+    {
+      id: 'callout-tip', category: 'Callouts', name: 'Callout: Tip', badge: 'TIP',
+      keywords: 'callout admonition alert hint tip idea gfm [!tip]', syntax: '> [!TIP]', shortcut: null,
+      desc: 'Sage-tinted hint callout for practical workflow guidance.',
+      previewHtml: '<div style="padding:9px 11px;border-radius:7px;background:var(--callout-tip-bg);border:1px solid var(--callout-tip-border);"><div style="font-family:var(--font-ui);font-size:11px;font-weight:600;color:var(--callout-tip-accent);margin-bottom:3px;">Tip</div><div style="font-size:11.5px;">Press Tab inside a screenplay slugline to flow directly into Action.</div></div>',
+      create: () => ({ type: 'callout-tip', html: 'Tip: press Ctrl+K or M-x at any time to preview themes without leaving your paragraph.' }),
+    },
+    {
+      id: 'callout-warning', category: 'Callouts', name: 'Callout: Warning', badge: 'WARN',
+      keywords: 'callout admonition alert warning warn gfm [!warning]', syntax: '> [!WARNING]', shortcut: null,
+      desc: 'Ochre-tinted callout highlighting caveats or editorial cautions.',
+      previewHtml: '<div style="padding:9px 11px;border-radius:7px;background:var(--callout-warning-bg);border:1px solid var(--callout-warning-border);"><div style="font-family:var(--font-ui);font-size:11px;font-weight:600;color:var(--callout-warning-accent);margin-bottom:3px;">Warning</div><div style="font-size:11.5px;">Verify citation keys before exporting the final bibliography.</div></div>',
+      create: () => ({ type: 'callout-warning', html: 'Warning: check cross-references before finalizing this chapter.' }),
+    },
+
+    // Technical & Media
+    {
+      id: 'code', category: 'Technical & Media', name: 'Code Block', badge: '{}',
+      keywords: 'fenced source snippet monospace programming ```', syntax: '```rust', shortcut: null,
+      desc: 'Fenced monospace code block rendered in bundled iA Writer Mono.',
+      previewHtml: '<div style="padding:8px 10px;border-radius:6px;background:var(--code-bg);border:1px solid var(--border);font-family:var(--font-mono);font-size:11px;line-height:1.5;">let score = rank(query, usage);<br>assert!(score &gt; 0);</div>',
+      create: () => ({ type: 'code', lang: 'rust', html: 'fn preview_theme(state: &amp;mut FolioApp, candidate: PaperTheme) {\n    state.settings.theme = candidate;\n}' }),
+    },
+    {
+      id: 'math', category: 'Technical & Media', name: 'LaTeX Math', badge: 'Σ',
+      keywords: 'math equation formula tex display $$ latex', syntax: '$$ ... $$', shortcut: null,
+      desc: 'Pure-Rust OpenType MATH layout rendered with STIX Two Math.',
+      previewHtml: '<div style="padding:10px;border-radius:6px;background:var(--paper-recessed);border:1px solid var(--border);text-align:center;font-family:var(--font-math);font-size:15px;">∫<sub>−∞</sub><sup>∞</sup> e<sup>−x²</sup> dx = √π</div>',
+      create: () => ({ type: 'math', html: '∫<sub>−∞</sub><sup>∞</sup> e<sup>−x²</sup> dx = √π', source: '\\int_{-\\infty}^{\\infty} e^{-x^2}\\,dx = \\sqrt{\\pi}' }),
+    },
+    {
+      id: 'table', category: 'Technical & Media', name: 'Table', badge: 'TBL',
+      keywords: 'grid columns rows spreadsheet matrix markdown', syntax: '| A | B |', shortcut: null,
+      desc: 'Editable Markdown grid with tabular numerals and quiet hairline rows.',
+      previewHtml: '<table style="width:100%;border-collapse:collapse;font-family:var(--font-ui);font-size:10.5px;font-variant-numeric:tabular-nums;"><tr><th style="text-align:left;padding:4px 6px;border-bottom:1px solid var(--border);color:var(--muted-ink);">Metric</th><th style="text-align:right;padding:4px 6px;border-bottom:1px solid var(--border);color:var(--muted-ink);">Budget</th></tr><tr><td style="padding:4px 6px;border-bottom:1px solid var(--faint-seam);">Keystroke</td><td style="text-align:right;padding:4px 6px;border-bottom:1px solid var(--faint-seam);">&lt; 1 ms</td></tr><tr><td style="padding:4px 6px;">Idle CPU</td><td style="text-align:right;padding:4px 6px;">0.0 %</td></tr></table>',
+      create: () => ({ type: 'table', headers: ['Column A', 'Column B', 'Notes'], rows: [['Value 1', '12.4 ms', 'Measured on viewport'], ['Value 2', '0.0 %', 'Idle state']] }),
+    },
+    {
+      id: 'image', category: 'Technical & Media', name: 'Image Figure', badge: 'IMG',
+      keywords: 'picture figure photo media graphic img', syntax: '![alt](path)', shortcut: null,
+      desc: 'Lazy-decoded figure block capped to the visible viewport window.',
+      previewHtml: '<div style="padding:12px;border-radius:6px;border:1px dashed var(--border-strong);background:var(--paper-recessed);text-align:center;font-family:var(--font-ui);font-size:11px;color:var(--muted-ink);">Figure 1: Drop image or enter path</div>',
+      create: () => ({ type: 'image', html: 'Figure: Paste image URL or select a local file...' }),
+    },
+
+    // Screenplay Elements
+    {
+      id: 'scene-heading', category: 'Screenplay', name: 'Scene Heading', badge: 'INT.',
+      keywords: 'scene heading slugline int ext screenplay script', syntax: 'INT. LOC - DAY', shortcut: 'Alt+1',
+      desc: 'Auto-uppercased Fountain/FDX slugline indexed for scene jumping.',
+      previewHtml: '<div style="font-family:var(--font-screenplay);font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.03em;">INT. OBSERVATORY - NIGHT</div><div style="font-family:var(--font-screenplay);font-size:11.5px;margin-top:4px;color:var(--muted-ink);">Starlight spills across the brass telescope mount.</div>',
+      create: () => ({ type: 'scene-heading', html: 'INT. ARCHIVE READING ROOM - NIGHT' }),
+    },
+    {
+      id: 'character', category: 'Screenplay', name: 'Character Cue', badge: 'CHR',
+      keywords: 'character speaker cue screenplay script dialogue', syntax: 'CHARACTER', shortcut: 'Alt+3',
+      desc: 'Centered uppercase speaker cue with Tab flow straight into Dialogue.',
+      previewHtml: '<div style="font-family:var(--font-screenplay);font-size:12px;"><div style="text-align:center;font-weight:700;">MARA</div><div style="padding:0 16px;margin-top:3px;">Keep the margins generous.</div></div>',
+      create: () => ({ type: 'character', html: 'SPEAKER NAME' }),
+    },
+    {
+      id: 'dialogue', category: 'Screenplay', name: 'Dialogue', badge: 'DLG',
+      keywords: 'dialogue speech lines screenplay script', syntax: 'Indented speech', shortcut: 'Alt+5',
+      desc: 'Narrow screenplay dialogue column set in Courier Prime.',
+      previewHtml: '<div style="font-family:var(--font-screenplay);font-size:12px;padding:0 16px;line-height:1.45;">Every line counts when the camera stays still.</div>',
+      create: () => ({ type: 'dialogue', html: 'Type spoken dialogue here…' }),
+    },
+  ];
+
+  /* =========================================================================
+     APPLICATION STATE
+     ========================================================================= */
+  const state = {
+    theme: 'paper-light',
+    font: 'quattro',
+    keymap: 'cua',
+    activeTab: 'editorial',
+    rationaleOpen: false,
+    frecency: { 'panel.search': 4, 'theme:warm-sepia': 2, 'font:stix-two': 2 },
+
+    // Command Palette state (with non-destructive preview snapshot)
+    palette: {
+      open: false,
+      query: '',
+      scope: 'all',
+      selected: 0,
+      items: [],
+      snapshot: null, // { theme, font, scrollTop }
+      previewing: null,
+    },
+
+    // Slash Block Picker state
+    slash: {
+      open: false,
+      query: '',
+      selected: 0,
+      items: [],
+      targetBlockEl: null,
+      slashRange: null,
+      anchorRect: null,
+    },
+
+    // Selection Toolbar state
+    selection: {
+      active: false,
+      offscreen: false,
+      range: null,
+      subform: null, // null | 'link' | 'cite' | 'comment'
+    },
+  };
+
+  /* =========================================================================
+     DOM REFERENCES
+     ========================================================================= */
+  const $ = (id) => document.getElementById(id);
+  const elHtml = document.documentElement;
+  const elManuscript = $('manuscript');
+  const elScroll = $('editor-scroll');
+
+  const elPaletteBackdrop = $('palette-backdrop');
+  const elPaletteInput = $('palette-input');
+  const elPaletteList = $('palette-list');
+  const elPaletteCount = $('palette-count');
+  const elPalettePreviewPill = $('palette-preview-pill');
+  const elPalettePreviewLabel = $('palette-preview-label');
+
+  const elSlashPicker = $('slash-picker');
+  const elSlashInput = $('slash-input');
+  const elSlashList = $('slash-list');
+  const elSlashCount = $('slash-count');
+  const elSlashPreviewTitle = $('slash-preview-title');
+  const elSlashPreviewDesc = $('slash-preview-desc');
+  const elSlashSpecimenStage = $('slash-specimen-stage');
+  const elSlashPreviewSyntax = $('slash-preview-syntax');
+  const elSlashPreviewShortcut = $('slash-preview-shortcut');
+
+  const elSelectionToolbar = $('selection-toolbar');
+  const elFmtDefaultRow = $('fmt-default-row');
+  const elFmtLinkForm = $('fmt-link-form');
+  const elFmtLinkInput = $('fmt-link-input');
+  const elFmtLinkUnlink = $('fmt-link-unlink');
+  const elFmtCiteForm = $('fmt-cite-form');
+  const elFmtCommentForm = $('fmt-comment-form');
+  const elFmtCommentInput = $('fmt-comment-input');
+
+  const elStatusTheme = $('status-theme');
+  const elStatusFont = $('status-font');
+  const elStatusWords = $('status-words');
+  const elStatusKeymap = $('status-keymap-hint');
+  const elStatusSelPill = $('status-selection-pill');
+  const elStatusSelText = $('status-selection-text');
+
+  const elRationaleDrawer = $('rationale-drawer');
+  const elToast = $('toast');
+
+  let toastTimer = null;
+  function toast(msg) {
+    elToast.textContent = msg;
+    elToast.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => elToast.classList.remove('show'), 2200);
+  }
+
+  /* =========================================================================
+     FUZZY SCORING (Prefix + Word Boundary + Subsequence Matching)
+     ========================================================================= */
+  function fuzzyMatch(query, text, extra = '') {
+    const q = query.trim().toLowerCase();
+    if (!q) return { score: 1, ranges: [] };
+    const tLower = text.toLowerCase();
+
+    // Direct match on title
+    let score = 0;
+    const ranges = [];
+    if (tLower === q) {
+      return { score: 1200, ranges: [[0, text.length]] };
+    }
+    const idx = tLower.indexOf(q);
+    if (idx !== -1) {
+      const boundaryBonus = idx === 0 || /[\s:>\-\/]/.test(tLower[idx - 1]) ? 320 : 120;
+      return { score: 600 + boundaryBonus - idx * 3, ranges: [[idx, idx + q.length]] };
+    }
+
+    // Subsequence match on title
+    let qi = 0;
+    let consecutive = 0;
+    let subScore = 0;
+    const matched = [];
+    for (let ti = 0; ti < tLower.length && qi < q.length; ti++) {
+      if (tLower[ti] === q[qi]) {
+        matched.push(ti);
+        consecutive += 1;
+        const wordStart = ti === 0 || /[\s:>\-\/]/.test(tLower[ti - 1]);
+        subScore += 18 + consecutive * 14 + (wordStart ? 36 : 0);
+        qi++;
+      } else {
+        consecutive = 0;
+      }
+    }
+    if (qi === q.length) {
+      // Collapse contiguous indices into ranges
+      let start = matched[0];
+      let prev = matched[0];
+      for (let i = 1; i < matched.length; i++) {
+        if (matched[i] === prev + 1) {
+          prev = matched[i];
+        } else {
+          ranges.push([start, prev + 1]);
+          start = matched[i];
+          prev = matched[i];
+        }
+      }
+      ranges.push([start, prev + 1]);
+      return { score: 180 + subScore, ranges };
+    }
+
+    // Fallback check against keywords / path
+    const eLower = extra.toLowerCase();
+    if (eLower.includes(q)) {
+      return { score: 140, ranges: [] };
+    }
+    let eqi = 0;
+    for (let i = 0; i < eLower.length && eqi < q.length; i++) {
+      if (eLower[i] === q[eqi]) eqi++;
+    }
+    if (eqi === q.length) {
+      return { score: 65, ranges: [] };
+    }
+    return null;
+  }
+
+  function highlightText(str, ranges) {
+    if (!ranges || ranges.length === 0) return escapeHtml(str);
+    let out = '';
+    let pos = 0;
+    for (const [s, e] of ranges) {
+      if (s > pos) out += escapeHtml(str.slice(pos, s));
+      out += '<mark>' + escapeHtml(str.slice(s, e)) + '</mark>';
+      pos = e;
+    }
+    if (pos < str.length) out += escapeHtml(str.slice(pos));
+    return out;
+  }
+
+  function escapeHtml(s) {
+    return s.replace(/[&<>"']/g, (ch) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    }[ch]));
+  }
+
+  /* =========================================================================
+     THEME, FONT, AND KEYMAP APPLICATION
+     ========================================================================= */
+  function applyTheme(themeId, isPreview = false) {
+    elHtml.setAttribute('data-theme', themeId);
+    const meta = THEMES.find((t) => t.id === themeId) || THEMES[0];
+    elStatusTheme.textContent = isPreview ? `${meta.name} (preview)` : meta.name;
+    if (!isPreview) {
+      state.theme = themeId;
+      document.querySelectorAll('[data-theme-set]').forEach((btn) => {
+        const active = btn.dataset.themeSet === themeId;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-pressed', String(active));
+      });
+    }
+  }
+
+  function applyFont(fontId, isPreview = false) {
+    elHtml.setAttribute('data-font', fontId);
+    const meta = FONTS.find((f) => f.id === fontId) || FONTS[0];
+    elStatusFont.textContent = isPreview ? `${meta.name} (preview)` : meta.name;
+    if (!isPreview) {
+      state.font = fontId;
+    }
+  }
+
+  function applyKeymap(mode) {
+    state.keymap = mode;
+    elHtml.setAttribute('data-keymap', mode);
+    document.querySelectorAll('[data-keymap-set]').forEach((btn) => {
+      const active = btn.dataset.keymapSet === mode;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+
+    const isEmacs = mode === 'emacs';
+    const palKbd = isEmacs ? 'M-x' : 'Ctrl+K';
+    $('titlebar-palette-kbd').textContent = palKbd;
+    $('cue-palette-kbd').textContent = palKbd;
+    $('palette-trigger-kbd').textContent = palKbd;
+    $('palette-nav-kbd').textContent = isEmacs ? 'C-n/p' : '↑↓';
+    elStatusKeymap.textContent = isEmacs
+      ? 'Emacs · M-x Palette · / Block · C-s Search · C-x 3 Split'
+      : 'CUA · Ctrl+K Palette · / Block · Ctrl+B Bold · Ctrl+Shift+F Search';
+
+    // Update tooltip hints on Selection Toolbar
+    const boldBtn = elSelectionToolbar.querySelector('[data-fmt="bold"]');
+    const italicBtn = elSelectionToolbar.querySelector('[data-fmt="italic"]');
+    if (boldBtn) boldBtn.title = isEmacs ? 'Bold (C-c C-b)' : 'Bold (Ctrl+B)';
+    if (italicBtn) italicBtn.title = isEmacs ? 'Italic (C-c C-i)' : 'Italic (Ctrl+I)';
+
+    if (state.palette.open) {
+      renderPaletteList();
+    }
+  }
+
+  /* =========================================================================
+     MANUSCRIPT RENDERING & LIVE BLOCK CREATION
+     ========================================================================= */
+  let blockIdSeq = 200;
+
+  function renderBlockElement(block) {
+    const wrap = document.createElement('div');
+    wrap.className = 'doc-block';
+    wrap.dataset.blockId = block.id || `b-${++blockIdSeq}`;
+    wrap.dataset.type = block.type;
+
+    // Quiet gutter "+" insert trigger
+    const plusBtn = document.createElement('button');
+    plusBtn.className = 'block-gutter-plus';
+    plusBtn.type = 'button';
+    plusBtn.title = 'Insert block below (or type /)';
+    plusBtn.setAttribute('aria-label', 'Insert block');
+    plusBtn.innerHTML = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M8 3.5v9M3.5 8h9"/></svg>';
+    plusBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openSlashPickerForBlock(wrap, plusBtn.getBoundingClientRect());
+    });
+    wrap.appendChild(plusBtn);
+
+    if (block.type.startsWith('callout-')) {
+      const kind = block.type.replace('callout-', '');
+      const label = kind.charAt(0).toUpperCase() + kind.slice(1);
+      const box = document.createElement('div');
+      box.className = 'doc-callout';
+      box.dataset.callout = kind;
+      box.innerHTML = `<div class="callout-head"><svg width="13.5" height="13.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M8 7.25v3.5M8 5.25h.01"/></svg><span>${label}</span></div>`;
+      const editable = document.createElement('div');
+      editable.className = 'block-content';
+      editable.contentEditable = 'true';
+      editable.innerHTML = block.html;
+      box.appendChild(editable);
+      wrap.appendChild(box);
+    } else if (block.type === 'code') {
+      const box = document.createElement('div');
+      box.className = 'doc-code';
+      box.innerHTML = `<div class="doc-code-lang"><span>${escapeHtml(block.lang || 'rust')}</span><span>iA Writer Mono</span></div>`;
+      const pre = document.createElement('pre');
+      pre.className = 'block-content';
+      pre.contentEditable = 'true';
+      pre.innerHTML = block.html;
+      box.appendChild(pre);
+      wrap.appendChild(box);
+    } else if (block.type === 'math') {
+      const box = document.createElement('div');
+      box.className = 'doc-math';
+      const render = document.createElement('div');
+      render.className = 'doc-math-render block-content';
+      render.contentEditable = 'true';
+      render.innerHTML = block.html;
+      const src = document.createElement('div');
+      src.className = 'doc-math-source';
+      src.textContent = block.source || '$$ ... $$';
+      box.appendChild(render);
+      box.appendChild(src);
+      wrap.appendChild(box);
+    } else if (block.type === 'table') {
+      const box = document.createElement('div');
+      box.className = 'doc-table-wrap';
+      const tbl = document.createElement('table');
+      tbl.className = 'doc-table';
+      const thead = document.createElement('thead');
+      const trH = document.createElement('tr');
+      (block.headers || ['Col 1', 'Col 2']).forEach((h) => {
+        const th = document.createElement('th');
+        th.contentEditable = 'true';
+        th.innerHTML = h;
+        trH.appendChild(th);
+      });
+      thead.appendChild(trH);
+      tbl.appendChild(thead);
+      const tbody = document.createElement('tbody');
+      (block.rows || []).forEach((row) => {
+        const tr = document.createElement('tr');
+        row.forEach((cell) => {
+          const td = document.createElement('td');
+          td.contentEditable = 'true';
+          td.innerHTML = cell;
+          tr.appendChild(td);
+        });
+        tbody.appendChild(tr);
+      });
+      tbl.appendChild(tbody);
+      box.appendChild(tbl);
+      wrap.appendChild(box);
+    } else if (block.type === 'divider') {
+      const box = document.createElement('div');
+      box.className = 'doc-divider';
+      box.innerHTML = '<hr>';
+      wrap.appendChild(box);
+    } else if (block.type === 'image') {
+      const box = document.createElement('div');
+      box.className = 'doc-media';
+      box.innerHTML = '<svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="12" height="10" rx="1.75"/><circle cx="5.75" cy="6.25" r="1"/><path d="m14 10.5-3.2-3.2-4.8 4.8"/></svg>';
+      const cap = document.createElement('div');
+      cap.className = 'block-content';
+      cap.contentEditable = 'true';
+      cap.innerHTML = block.html;
+      box.appendChild(cap);
+      wrap.appendChild(box);
+    } else if (['scene-heading', 'action', 'character', 'parenthetical', 'dialogue', 'transition'].includes(block.type)) {
+      const editable = document.createElement('div');
+      editable.className = `block-content doc-screenplay-${block.type}`;
+      editable.contentEditable = 'true';
+      editable.innerHTML = block.html;
+      wrap.appendChild(editable);
+    } else {
+      const tag = block.type === 'heading1' ? 'h1'
+        : block.type === 'heading2' ? 'h2'
+        : block.type === 'heading3' ? 'h3'
+        : 'div';
+      const editable = document.createElement(tag);
+      editable.className = 'block-content';
+      editable.contentEditable = 'true';
+      if (block.type === 'text') {
+        editable.dataset.placeholder = 'Type / to insert a block, or continue writing...';
+      }
+      editable.innerHTML = block.html;
+      wrap.appendChild(editable);
+    }
+
+    return wrap;
+  }
+
+  function loadTab(tabId) {
+    const tab = TABS[tabId];
+    if (!tab) return;
+    state.activeTab = tabId;
+    elManuscript.innerHTML = '';
+    tab.blocks.forEach((b) => elManuscript.appendChild(renderBlockElement(b)));
+    elScroll.scrollTop = 0;
+
+    document.querySelectorAll('.tab-pill').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.tab === tabId);
+    });
+    hideSelectionToolbar(true);
+    closeSlashPicker();
+    updateWordCount();
+  }
+
+  function updateWordCount() {
+    const text = elManuscript.innerText || '';
+    const words = text.trim().split(/\s+/).filter(Boolean).length;
+    elStatusWords.textContent = `${words.toLocaleString()} words`;
+  }
+
+  function getLiveHeadings() {
+    const out = [];
+    elManuscript.querySelectorAll('.doc-block').forEach((blockEl) => {
+      const type = blockEl.dataset.type;
+      if (['heading1', 'heading2', 'heading3', 'scene-heading'].includes(type)) {
+        const text = (blockEl.querySelector('.block-content')?.textContent || '').trim();
+        if (text) {
+          const tag = type === 'scene-heading' ? 'SCENE' : type.replace('heading', 'H');
+          out.push({ blockEl, tag, text });
+        }
+      }
+    });
+    return out;
+  }
+
+  /* =========================================================================
+     SURFACE 1: SPOTLIGHT COMMAND PALETTE (Live Preview + Revert on Esc)
+     ========================================================================= */
+  function buildPaletteCatalog() {
+    const hasSel = hasLiveManuscriptSelection();
+    const items = [];
+
+    // Actions
+    COMMANDS.forEach((c) => {
+      const disabledReason = c.needsSelection && !hasSel ? 'Requires text selection' : null;
+      items.push({
+        uid: c.id,
+        category: 'actions',
+        group: 'Actions',
+        title: c.label,
+        sub: disabledReason ? `${c.path ? c.path + ' · ' : ''}${disabledReason}` : (c.path || 'Editor action'),
+        keywords: c.keywords + ' ' + (c.path || ''),
+        cua: c.cua,
+        emacs: c.emacs,
+        disabled: Boolean(disabledReason),
+        icon: 'action',
+        onCommit: c.action,
+      });
+    });
+
+    // Open Tabs
+    Object.values(TABS).forEach((t) => {
+      items.push({
+        uid: `tab:${t.id}`,
+        category: 'tabs',
+        group: 'Open Tabs',
+        title: t.filename,
+        sub: t.path,
+        keywords: `tab file open switch ${t.filename} ${t.path}`,
+        active: state.activeTab === t.id,
+        icon: 'file',
+        onCommit: () => {
+          loadTab(t.id);
+          toast(`Switched to ${t.filename}`);
+        },
+      });
+    });
+
+    // Live Headings & Screenplay Scenes
+    getLiveHeadings().forEach((h, idx) => {
+      items.push({
+        uid: `heading:${idx}`,
+        category: 'headings',
+        group: 'Headings & Scenes',
+        title: h.text,
+        sub: `${h.tag} in ${TABS[state.activeTab].filename}`,
+        keywords: `heading section jump outline scene ${h.tag} ${h.text}`,
+        badge: h.tag,
+        icon: 'heading',
+        previewKind: 'heading',
+        onPreview: () => {
+          const top = h.blockEl.offsetTop - 90;
+          elScroll.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
+          elManuscript.querySelectorAll('.flash-highlight').forEach((n) => n.classList.remove('flash-highlight'));
+          h.blockEl.classList.add('flash-highlight');
+        },
+        onCommit: () => {
+          const top = h.blockEl.offsetTop - 90;
+          elScroll.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
+          const editable = h.blockEl.querySelector('.block-content');
+          if (editable) editable.focus();
+          setTimeout(() => h.blockEl.classList.remove('flash-highlight'), 900);
+          toast(`Jumped to “${h.text}”`);
+        },
+      });
+    });
+
+    // Themes (Live Preview!)
+    THEMES.forEach((th) => {
+      items.push({
+        uid: `theme:${th.id}`,
+        category: 'themes',
+        group: 'Paper Themes (Live Preview)',
+        title: `Theme: ${th.name}`,
+        sub: th.sub,
+        keywords: `theme paper color appearance ${th.name} ${th.keywords}`,
+        swatch: th.swatch,
+        active: state.theme === th.id,
+        icon: 'theme',
+        previewKind: 'theme',
+        previewLabel: th.name,
+        onPreview: () => applyTheme(th.id, true),
+        onCommit: () => {
+          applyTheme(th.id, false);
+          toast(`Applied theme: ${th.name}`);
+        },
+      });
+    });
+
+    // Fonts (Live Preview!)
+    FONTS.forEach((fn) => {
+      items.push({
+        uid: `font:${fn.id}`,
+        category: 'fonts',
+        group: 'Prose Fonts (Live Preview)',
+        title: `Font: ${fn.name}`,
+        sub: fn.sub,
+        keywords: `font typography typeface prose ${fn.name} ${fn.keywords}`,
+        specimen: fn.specimen,
+        specimenCss: fn.css,
+        active: state.font === fn.id,
+        icon: 'font',
+        previewKind: 'font',
+        previewLabel: fn.name,
+        onPreview: () => applyFont(fn.id, true),
+        onCommit: () => {
+          applyFont(fn.id, false);
+          toast(`Applied prose font: ${fn.name}`);
+        },
+      });
+    });
+
+    return items;
+  }
+
+  function openPalette(initialQuery = '') {
+    closeSlashPicker();
+    hideSelectionToolbar(false);
+
+    state.palette.open = true;
+    state.palette.query = initialQuery;
+    state.palette.scope = 'all';
+    state.palette.selected = 0;
+    state.palette.snapshot = {
+      theme: state.theme,
+      font: state.font,
+      scrollTop: elScroll.scrollTop,
+    };
+    state.palette.previewing = null;
+
+    elPaletteInput.value = initialQuery;
+    syncScopePills();
+    elPaletteBackdrop.classList.add('open');
+    elPaletteBackdrop.classList.remove('previewing');
+    elPaletteBackdrop.setAttribute('aria-hidden', 'false');
+    elPalettePreviewPill.classList.remove('visible');
+
+    renderPaletteList();
+    requestAnimationFrame(() => {
+      elPaletteInput.focus();
+      elPaletteInput.select();
+    });
+  }
+
+  function revertPalettePreview() {
+    if (!state.palette.snapshot) return;
+    applyTheme(state.palette.snapshot.theme, false);
+    applyFont(state.palette.snapshot.font, false);
+    elScroll.scrollTop = state.palette.snapshot.scrollTop;
+    elManuscript.querySelectorAll('.flash-highlight').forEach((n) => n.classList.remove('flash-highlight'));
+    state.palette.previewing = null;
+    elPaletteBackdrop.classList.remove('previewing');
+    elPalettePreviewPill.classList.remove('visible');
+  }
+
+  function closePalette(revert = true) {
+    if (!state.palette.open) return;
+    const hadPreview = Boolean(state.palette.previewing);
+    if (revert) {
+      revertPalettePreview();
+    } else {
+      elManuscript.querySelectorAll('.flash-highlight').forEach((n) => n.classList.remove('flash-highlight'));
+    }
+    state.palette.open = false;
+    state.palette.snapshot = null;
+    elPaletteBackdrop.classList.remove('open', 'previewing');
+    elPaletteBackdrop.setAttribute('aria-hidden', 'true');
+    if (revert && hadPreview) {
+      toast('Reverted live preview');
+    }
+  }
+
+  function setPaletteScope(scope) {
+    state.palette.scope = scope;
+    state.palette.selected = 0;
+    syncScopePills();
+    renderPaletteList();
+  }
+
+  function syncScopePills() {
+    document.querySelectorAll('.scope-pill').forEach((btn) => {
+      const active = btn.dataset.scope === state.palette.scope;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', String(active));
+    });
+  }
+
+  function filterPaletteItems() {
+    const raw = state.palette.query;
+    let scope = state.palette.scope;
+    let q = raw;
+
+    // Smart prefix recognition (# headings, > actions, @ tabs)
+    if (raw.startsWith('#')) {
+      scope = 'headings';
+      q = raw.slice(1);
+    } else if (raw.startsWith('>')) {
+      scope = 'actions';
+      q = raw.slice(1);
+    } else if (raw.startsWith('@')) {
+      scope = 'tabs';
+      q = raw.slice(1);
+    }
+
+    const catalog = buildPaletteCatalog();
+    const scoped = scope === 'all' ? catalog : catalog.filter((item) => item.category === scope);
+
+    if (!q.trim()) {
+      // Curated balanced default view when scope === 'all' so Themes & Fonts are immediately discoverable
+      if (scope === 'all') {
+        const defaults = [
+          ...scoped.filter((i) => i.category === 'themes'),
+          ...scoped.filter((i) => i.category === 'fonts').slice(0, 4),
+          ...scoped.filter((i) => i.category === 'actions').slice(0, 6),
+          ...scoped.filter((i) => i.category === 'headings').slice(0, 3),
+          ...scoped.filter((i) => i.category === 'tabs'),
+        ];
+        return defaults.map((item) => ({ item, ranges: [] }));
+      }
+      return scoped.map((item) => ({ item, ranges: [] }));
+    }
+
+    const scored = [];
+    for (const item of scoped) {
+      const hit = fuzzyMatch(q, item.title, item.keywords + ' ' + item.sub);
+      if (hit) {
+        const frec = (state.frecency[item.uid] || 0) * 35;
+        scored.push({ item, score: hit.score + frec, ranges: hit.ranges });
+      }
+    }
+    scored.sort((a, b) => b.score - a.score);
+    return scored.slice(0, 14);
+  }
+
+  function paletteIconSvg(item) {
+    if (item.swatch) {
+      return `<span class="theme-swatch" style="background:${item.swatch};width:13px;height:13px;"></span>`;
+    }
+    if (item.icon === 'font') {
+      return '<svg width="13.5" height="13.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 13 7.2 3h1.6L13 13M4.7 9.6h6.6"/></svg>';
+    }
+    if (item.icon === 'heading') {
+      return '<svg width="13.5" height="13.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4 3v10M12 3v10M4 8h8"/></svg>';
+    }
+    if (item.icon === 'file') {
+      return '<svg width="13.5" height="13.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2.5h5.5L12.5 5.5V13.5h-8.5V2.5Z"/><path d="M9.5 2.5v3h3"/></svg>';
+    }
+    return '<svg width="13.5" height="13.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 2.5 4.5 9h3.75L7 13.5 11.5 7H7.75L9 2.5Z"/></svg>';
+  }
+
+  function renderPaletteList() {
+    const hits = filterPaletteItems();
+    state.palette.items = hits;
+    if (state.palette.selected >= hits.length) {
+      state.palette.selected = Math.max(0, hits.length - 1);
+    }
+
+    elPaletteCount.textContent = `${hits.length} ${hits.length === 1 ? 'result' : 'results'}`;
+    elPaletteList.innerHTML = '';
+
+    if (hits.length === 0) {
+      elPaletteList.innerHTML = '<div class="palette-empty">No matching commands, tabs, headings, themes, or fonts.</div>';
+      revertPalettePreview();
+      return;
+    }
+
+    let lastGroup = null;
+    hits.forEach(({ item, ranges }, idx) => {
+      if (item.group !== lastGroup) {
+        const gl = document.createElement('div');
+        gl.className = 'palette-group-label';
+        gl.textContent = item.group;
+        elPaletteList.appendChild(gl);
+        lastGroup = item.group;
+      }
+
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'palette-row' + (idx === state.palette.selected ? ' selected' : '') + (item.disabled ? ' disabled' : '');
+      row.setAttribute('role', 'option');
+      row.setAttribute('aria-selected', String(idx === state.palette.selected));
+      row.dataset.index = String(idx);
+
+      const shortcut = state.keymap === 'emacs' ? item.emacs : item.cua;
+      let rightHtml = '';
+      if (item.specimen) {
+        rightHtml += `<span class="font-specimen" style="font-family:${item.specimenCss}">${item.specimen}</span>`;
+      }
+      if (item.badge) {
+        rightHtml += `<span class="kbd">${item.badge}</span>`;
+      }
+      if (item.active) {
+        rightHtml += '<span class="active-check">Active</span>';
+      }
+      if (shortcut) {
+        rightHtml += `<span class="kbd">${escapeHtml(shortcut)}</span>`;
+      }
+
+      row.innerHTML = `
+        <div class="palette-row-left">
+          <span class="palette-row-icon">${paletteIconSvg(item)}</span>
+          <div class="palette-row-text">
+            <span class="palette-row-title">${highlightText(item.title, ranges)}</span>
+            <span class="palette-row-sub">${escapeHtml(item.sub)}</span>
+          </div>
+        </div>
+        <div class="palette-row-right">${rightHtml}</div>
+      `;
+
+      row.addEventListener('mouseenter', () => {
+        if (state.palette.selected !== idx) {
+          state.palette.selected = idx;
+          updatePaletteSelectionVisuals();
+          triggerPaletteLivePreview();
+        }
+      });
+      row.addEventListener('click', () => commitPaletteSelection(idx));
+      elPaletteList.appendChild(row);
+    });
+
+    // Only auto-preview if the user already moved or typed a theme/font query
+    if (state.palette.query.trim().length > 0 || state.palette.scope === 'themes' || state.palette.scope === 'fonts') {
+      triggerPaletteLivePreview();
+    }
+  }
+
+  function updatePaletteSelectionVisuals() {
+    elPaletteList.querySelectorAll('.palette-row').forEach((row) => {
+      const idx = Number(row.dataset.index);
+      const isSel = idx === state.palette.selected;
+      row.classList.toggle('selected', isSel);
+      row.setAttribute('aria-selected', String(isSel));
+      if (isSel) {
+        row.scrollIntoView({ block: 'nearest' });
+      }
+    });
+  }
+
+  function triggerPaletteLivePreview() {
+    const entry = state.palette.items[state.palette.selected];
+    if (!entry) return;
+    const { item } = entry;
+
+    // First restore baseline snapshot cleanly before applying next preview
+    if (state.palette.snapshot) {
+      applyTheme(state.palette.snapshot.theme, true);
+      applyFont(state.palette.snapshot.font, true);
+      elManuscript.querySelectorAll('.flash-highlight').forEach((n) => n.classList.remove('flash-highlight'));
+    }
+
+    if (item.onPreview) {
+      item.onPreview();
+      state.palette.previewing = item.uid;
+      const isCanvasStylePreview = item.previewKind === 'theme' || item.previewKind === 'font';
+      elPaletteBackdrop.classList.toggle('previewing', isCanvasStylePreview || item.previewKind === 'heading');
+      elPalettePreviewLabel.textContent = item.previewLabel
+        ? `Live preview on canvas: ${item.previewLabel}`
+        : 'Live previewing heading on canvas';
+      elPalettePreviewPill.classList.add('visible');
+    } else {
+      state.palette.previewing = null;
+      elPaletteBackdrop.classList.remove('previewing');
+      elPalettePreviewPill.classList.remove('visible');
+      if (state.palette.snapshot) {
+        applyTheme(state.palette.snapshot.theme, false);
+        applyFont(state.palette.snapshot.font, false);
+      }
+    }
+  }
+
+  function commitPaletteSelection(idx = state.palette.selected) {
+    const entry = state.palette.items[idx];
+    if (!entry) return;
+    if (entry.item.disabled) {
+      toast(entry.item.sub);
+      return;
+    }
+    state.frecency[entry.item.uid] = (state.frecency[entry.item.uid] || 0) + 1;
+    // Restore non-target properties before commit so e.g. committing a Font doesn't leave a previewed Theme
+    if (state.palette.snapshot) {
+      if (entry.item.previewKind !== 'theme') applyTheme(state.palette.snapshot.theme, false);
+      if (entry.item.previewKind !== 'font') applyFont(state.palette.snapshot.font, false);
+    }
+    closePalette(false);
+    entry.item.onCommit();
+  }
+
+  /* =========================================================================
+     SURFACE 2: INLINE '/' SLASH BLOCK PICKER
+     ========================================================================= */
+  function openSlashPickerForBlock(blockEl, anchorRect, slashRange = null) {
+    closePalette(true);
+    hideSelectionToolbar(false);
+
+    state.slash.open = true;
+    state.slash.query = '';
+    state.slash.selected = 0;
+    state.slash.targetBlockEl = blockEl;
+    state.slash.slashRange = slashRange;
+    state.slash.anchorRect = anchorRect;
+
+    elSlashInput.value = '';
+    renderSlashList();
+    positionSlashPicker(anchorRect);
+
+    elSlashPicker.classList.add('open');
+    elSlashPicker.setAttribute('aria-hidden', 'false');
+    requestAnimationFrame(() => elSlashInput.focus());
+  }
+
+  function positionSlashPicker(rect) {
+    const pickerW = Math.min(492, window.innerWidth - 24);
+    const pickerH = elSlashPicker.offsetHeight || 404;
+    let left = rect.left;
+    if (left + pickerW > window.innerWidth - 12) {
+      left = window.innerWidth - pickerW - 12;
+    }
+    left = Math.max(12, left);
+
+    const maxBottom = window.innerHeight - 44;
+    let top = rect.bottom + 8;
+    if (top + pickerH > maxBottom) {
+      top = rect.top - pickerH - 8;
+    }
+    top = Math.max(52, Math.min(top, maxBottom - pickerH));
+
+    elSlashPicker.style.left = `${Math.round(left)}px`;
+    elSlashPicker.style.top = `${Math.round(top)}px`;
+  }
+
+  function closeSlashPicker() {
+    if (!state.slash.open) return;
+    state.slash.open = false;
+    elSlashPicker.classList.remove('open');
+    elSlashPicker.setAttribute('aria-hidden', 'true');
+  }
+
+  function filterBlockTypes(query) {
+    const q = query.trim();
+    if (!q) return BLOCK_TYPES.map((bt) => ({ bt, ranges: [] }));
+    const scored = [];
+    for (const bt of BLOCK_TYPES) {
+      const hit = fuzzyMatch(q, bt.name, `${bt.badge} ${bt.category} ${bt.keywords}`);
+      if (hit) scored.push({ bt, score: hit.score, ranges: hit.ranges });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    return scored;
+  }
+
+  function renderSlashList() {
+    const hits = filterBlockTypes(state.slash.query);
+    state.slash.items = hits;
+    if (state.slash.selected >= hits.length) {
+      state.slash.selected = Math.max(0, hits.length - 1);
+    }
+
+    elSlashCount.textContent = `${hits.length} ${hits.length === 1 ? 'block' : 'blocks'}`;
+    elSlashList.innerHTML = '';
+
+    if (hits.length === 0) {
+      elSlashList.innerHTML = '<div class="palette-empty" style="padding:20px 8px;">No matching block types.</div>';
+      elSlashPreviewTitle.textContent = 'No match';
+      elSlashPreviewDesc.textContent = 'Try “callout”, “math”, “code”, “table”, or “scene”.';
+      elSlashSpecimenStage.innerHTML = '';
+      return;
+    }
+
+    let lastCat = null;
+    hits.forEach(({ bt, ranges }, idx) => {
+      if (!state.slash.query.trim() && bt.category !== lastCat) {
+        const cat = document.createElement('div');
+        cat.className = 'slash-cat';
+        cat.textContent = bt.category;
+        elSlashList.appendChild(cat);
+        lastCat = bt.category;
+      }
+
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'slash-row' + (idx === state.slash.selected ? ' selected' : '');
+      row.setAttribute('role', 'option');
+      row.setAttribute('aria-selected', String(idx === state.slash.selected));
+      row.dataset.index = String(idx);
+      row.innerHTML = `
+        <span class="slash-row-left">
+          <span class="slash-badge">${escapeHtml(bt.badge)}</span>
+          <span>${highlightText(bt.name, ranges)}</span>
+        </span>
+        ${bt.shortcut ? `<span class="kbd">${escapeHtml(bt.shortcut)}</span>` : ''}
+      `;
+
+      row.addEventListener('mouseenter', () => {
+        if (state.slash.selected !== idx) {
+          state.slash.selected = idx;
+          updateSlashSelectionVisuals();
+        }
+      });
+      row.addEventListener('click', () => insertSelectedBlock(idx));
+      elSlashList.appendChild(row);
+    });
+
+    updateSlashPreview();
+  }
+
+  function updateSlashSelectionVisuals() {
+    elSlashList.querySelectorAll('.slash-row').forEach((row) => {
+      const idx = Number(row.dataset.index);
+      const isSel = idx === state.slash.selected;
+      row.classList.toggle('selected', isSel);
+      row.setAttribute('aria-selected', String(isSel));
+      if (isSel) row.scrollIntoView({ block: 'nearest' });
+    });
+    updateSlashPreview();
+  }
+
+  function updateSlashPreview() {
+    const entry = state.slash.items[state.slash.selected];
+    if (!entry) return;
+    const { bt } = entry;
+    elSlashPreviewTitle.textContent = bt.name;
+    elSlashPreviewDesc.textContent = bt.desc;
+    elSlashSpecimenStage.innerHTML = bt.previewHtml;
+    elSlashPreviewSyntax.textContent = `Syntax: ${bt.syntax}`;
+    elSlashPreviewShortcut.textContent = bt.shortcut ? `${bt.shortcut} · ↵` : '↵ Insert';
+  }
+
+  function insertSelectedBlock(idx = state.slash.selected) {
+    const entry = state.slash.items[idx];
+    if (!entry) return;
+    const { bt } = entry;
+    const targetBlock = state.slash.targetBlockEl || elManuscript.lastElementChild;
+
+    // If target block had "/" typed inside it while other text remained, strip only the slash
+    if (state.slash.slashRange) {
+      try {
+        const r = state.slash.slashRange;
+        if (r.startContainer.nodeType === Node.TEXT_NODE && r.startOffset > 0) {
+          const txt = r.startContainer.textContent;
+          if (txt[r.startOffset - 1] === '/') {
+            r.startContainer.textContent = txt.slice(0, r.startOffset - 1) + txt.slice(r.startOffset);
+          }
+        }
+      } catch (_) {}
+    }
+
+    const newBlockData = bt.create();
+    const newEl = renderBlockElement(newBlockData);
+    newEl.classList.add('flash-highlight');
+
+    // If the target block is an empty plain paragraph, replace it cleanly; otherwise insert below
+    const targetEditable = targetBlock?.querySelector('.block-content');
+    const isTargetEmptyText = targetBlock && targetBlock.dataset.type === 'text' && targetEditable && targetEditable.textContent.trim() === '';
+
+    if (isTargetEmptyText) {
+      targetBlock.replaceWith(newEl);
+      // Keep a fresh trailing empty block so you can keep typing "/" anytime
+      const trailing = renderBlockElement({ type: 'text', html: '' });
+      newEl.after(trailing);
+    } else if (targetBlock) {
+      targetBlock.after(newEl);
+    } else {
+      elManuscript.appendChild(newEl);
+    }
+
+    closeSlashPicker();
+    updateWordCount();
+
+    // Focus the inserted block and scroll into view cleanly
+    newEl.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    const focusTarget = newEl.querySelector('.block-content, td');
+    if (focusTarget) {
+      focusTarget.focus();
+      const range = document.createRange();
+      range.selectNodeContents(focusTarget);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
+    setTimeout(() => newEl.classList.remove('flash-highlight'), 750);
+    toast(`Inserted ${bt.name}`);
+  }
+
+  /* =========================================================================
+     SURFACE 3: FLOATING SELECTION TOOLBAR + fol-tpzq OFFSCREEN HIDE
+     ========================================================================= */
+  function hasLiveManuscriptSelection() {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return false;
+    const range = sel.getRangeAt(0);
+    if (!range.toString().trim()) return false;
+    return elManuscript.contains(range.commonAncestorContainer);
+  }
+
+  function showSelectionToolbarForRange(range) {
+    if (state.palette.open || state.slash.open) return;
+    state.selection.active = true;
+    state.selection.range = range.cloneRange();
+    if (!state.selection.subform) {
+      updateFormatActiveButtons(range);
+    }
+    repositionSelectionToolbar();
+  }
+
+  function hideSelectionToolbar(clearState = true) {
+    elSelectionToolbar.classList.remove('visible', 'offscreen');
+    if (clearState) {
+      state.selection.active = false;
+      state.selection.offscreen = false;
+      state.selection.range = null;
+      setToolbarSubform(null);
+      elStatusSelPill.style.display = 'none';
+    }
+  }
+
+  function setToolbarSubform(name) {
+    state.selection.subform = name;
+    elFmtDefaultRow.style.display = name ? 'none' : 'flex';
+    elFmtLinkForm.classList.toggle('active', name === 'link');
+    elFmtCiteForm.classList.toggle('active', name === 'cite');
+    elFmtCommentForm.classList.toggle('active', name === 'comment');
+
+    if (name === 'link') {
+      const existingAnchor = findAncestorTag(state.selection.range, 'A');
+      elFmtLinkInput.value = existingAnchor ? existingAnchor.getAttribute('href') || '' : 'https://';
+      elFmtLinkUnlink.style.display = existingAnchor ? 'inline-block' : 'none';
+      requestAnimationFrame(() => {
+        elFmtLinkInput.focus();
+        elFmtLinkInput.select();
+      });
+    } else if (name === 'comment') {
+      elFmtCommentInput.value = '';
+      requestAnimationFrame(() => elFmtCommentInput.focus());
+    }
+    if (state.selection.active) {
+      requestAnimationFrame(() => repositionSelectionToolbar());
+    }
+  }
+
+  function repositionSelectionToolbar() {
+    if (!state.selection.active || !state.selection.range) return;
+
+    const selRect = state.selection.range.getBoundingClientRect();
+    const viewRect = elScroll.getBoundingClientRect();
+
+    // If range collapsed or detached
+    if (selRect.width === 0 && selRect.height === 0) {
+      hideSelectionToolbar(true);
+      return;
+    }
+
+    // fol-tpzq FIX: check strict intersection with the scrollable manuscript viewport
+    const margin = 6;
+    const isAboveViewport = selRect.bottom <= viewRect.top + margin;
+    const isBelowViewport = selRect.top >= viewRect.bottom - margin;
+
+    elStatusSelPill.style.display = 'inline-flex';
+
+    if (isAboveViewport || isBelowViewport) {
+      state.selection.offscreen = true;
+      elSelectionToolbar.classList.add('offscreen');
+      elSelectionToolbar.classList.remove('visible');
+      elStatusSelPill.className = 'status-pill hidden-state';
+      elStatusSelText.textContent = isAboveViewport
+        ? 'Selection scrolled above viewport · toolbar hidden (fol-tpzq)'
+        : 'Selection scrolled below viewport · toolbar hidden (fol-tpzq)';
+      return;
+    }
+
+    state.selection.offscreen = false;
+    elSelectionToolbar.classList.remove('offscreen');
+    elSelectionToolbar.classList.add('visible');
+
+    const barRect = elSelectionToolbar.getBoundingClientRect();
+    const barW = barRect.width || 226;
+    const barH = barRect.height || 34;
+
+    // Center horizontally over the first visible line rect for wrapped multi-line selections
+    const clientRects = Array.from(state.selection.range.getClientRects()).filter((r) => r.width > 1 && r.height > 1);
+    const anchorLine = clientRects.find((r) => r.bottom > viewRect.top + margin && r.top < viewRect.bottom - margin) || selRect;
+    const centerX = anchorLine.left + anchorLine.width / 2;
+    const left = Math.max(viewRect.left + 10, Math.min(centerX - barW / 2, viewRect.right - barW - 10));
+
+    // Anchor above when room exists inside viewport; flip below near top seam
+    const roomAbove = selRect.top - viewRect.top;
+    let top;
+    let placementLabel;
+    if (roomAbove >= barH + 14) {
+      top = selRect.top - barH - 10;
+      placementLabel = 'Selection visible · toolbar anchored above';
+    } else {
+      top = Math.min(selRect.bottom + 10, viewRect.bottom - barH - 8);
+      placementLabel = 'Selection near top seam · toolbar flipped below';
+    }
+
+    elSelectionToolbar.style.left = `${Math.round(left)}px`;
+    elSelectionToolbar.style.top = `${Math.round(top)}px`;
+    elStatusSelPill.className = 'status-pill ok';
+    elStatusSelText.textContent = placementLabel;
+  }
+
+  function findAncestorTag(range, tagName, className = null) {
+    if (!range) return null;
+    let node = range.commonAncestorContainer;
+    if (node.nodeType === Node.TEXT_NODE) node = node.parentNode;
+    while (node && node !== elManuscript) {
+      if (node.tagName === tagName && (!className || node.classList.contains(className))) {
+        return node;
+      }
+      node = node.parentNode;
+    }
+    return null;
+  }
+
+  function updateFormatActiveButtons(range) {
+    const bold = Boolean(findAncestorTag(range, 'STRONG') || findAncestorTag(range, 'B'));
+    const italic = Boolean(findAncestorTag(range, 'EM') || findAncestorTag(range, 'I'));
+    const code = Boolean(findAncestorTag(range, 'CODE'));
+    const math = Boolean(findAncestorTag(range, 'SPAN', 'inline-math'));
+    const link = Boolean(findAncestorTag(range, 'A'));
+
+    const map = { bold, italic, code, math, link, cite: false, comment: false };
+    elSelectionToolbar.querySelectorAll('.fmt-btn').forEach((btn) => {
+      const active = Boolean(map[btn.dataset.fmt]);
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+  }
+
+  function restoreSavedRange() {
+    if (!state.selection.range) return null;
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(state.selection.range);
+    return sel.getRangeAt(0);
+  }
+
+  function toggleInlineWrapper(tagName, className = null) {
+    const range = restoreSavedRange();
+    if (!range || range.collapsed) return;
+
+    const existing = findAncestorTag(range, tagName.toUpperCase(), className);
+    if (existing) {
+      // Unwrap cleanly while keeping selection
+      const parent = existing.parentNode;
+      const newRange = document.createRange();
+      const first = existing.firstChild;
+      const last = existing.lastChild;
+      while (existing.firstChild) {
+        parent.insertBefore(existing.firstChild, existing);
+      }
+      parent.removeChild(existing);
+      if (first && last) {
+        newRange.setStartBefore(first);
+        newRange.setEndAfter(last);
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(newRange);
+        state.selection.range = newRange.cloneRange();
+      }
+    } else {
+      const wrapper = document.createElement(tagName);
+      if (className) wrapper.className = className;
+      const frag = range.extractContents();
+      wrapper.appendChild(frag);
+      range.insertNode(wrapper);
+      const newRange = document.createRange();
+      newRange.selectNodeContents(wrapper);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(newRange);
+      state.selection.range = newRange.cloneRange();
+    }
+
+    updateFormatActiveButtons(state.selection.range);
+    repositionSelectionToolbar();
+  }
+
+  function applyLinkToSelection(url) {
+    const trimmed = url.trim();
+    const range = restoreSavedRange();
+    if (!range) return;
+
+    const existing = findAncestorTag(range, 'A');
+    if (!trimmed) {
+      if (existing) toggleInlineWrapper('a');
+      setToolbarSubform(null);
+      toast('Removed link');
+      return;
+    }
+
+    if (existing) {
+      existing.setAttribute('href', trimmed);
+    } else {
+      const a = document.createElement('a');
+      a.className = 'doc-link';
+      a.href = trimmed;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.appendChild(range.extractContents());
+      range.insertNode(a);
+      const newRange = document.createRange();
+      newRange.selectNodeContents(a);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(newRange);
+      state.selection.range = newRange.cloneRange();
+    }
+
+    setToolbarSubform(null);
+    updateFormatActiveButtons(state.selection.range);
+    toast(`Linked selection to ${trimmed}`);
+  }
+
+  function insertCitationAtSelection(citeKey) {
+    const range = restoreSavedRange();
+    if (!range) return;
+    const chip = document.createElement('span');
+    chip.className = 'cite-chip';
+    chip.contentEditable = 'false';
+    chip.textContent = `[@${citeKey}]`;
+    const space = document.createTextNode(' ');
+
+    const endRange = range.cloneRange();
+    endRange.collapse(false);
+    endRange.insertNode(chip);
+    endRange.insertNode(space);
+
+    setToolbarSubform(null);
+    hideSelectionToolbar(true);
+    toast(`Inserted citation [@${citeKey}]`);
+  }
+
+  function attachCommentToSelection(noteText) {
+    const note = noteText.trim();
+    if (!note) {
+      setToolbarSubform(null);
+      return;
+    }
+    const range = restoreSavedRange();
+    if (!range) return;
+
+    const quoted = range.toString().trim().slice(0, 46);
+    const blockEl = range.commonAncestorContainer.nodeType === Node.TEXT_NODE
+      ? range.commonAncestorContainer.parentElement.closest('.doc-block')
+      : range.commonAncestorContainer.closest('.doc-block');
+
+    const span = document.createElement('span');
+    span.className = 'comment-span';
+    span.appendChild(range.extractContents());
+    range.insertNode(span);
+
+    if (blockEl) {
+      let list = blockEl.querySelector('.margin-comment-list');
+      if (!list) {
+        list = document.createElement('div');
+        list.className = 'margin-comment-list';
+        blockEl.appendChild(list);
+      }
+      const card = document.createElement('div');
+      card.className = 'margin-comment-card';
+      card.innerHTML = `
+        <div>
+          <div class="margin-comment-meta">
+            <span>Margin Note</span>
+            <span aria-hidden="true">·</span>
+            <span class="margin-comment-quote">“${escapeHtml(quoted)}${quoted.length >= 46 ? '…' : ''}”</span>
+          </div>
+          <div>${escapeHtml(note)}</div>
+        </div>
+        <button class="margin-comment-dismiss" type="button" title="Resolve note">Resolve</button>
+      `;
+      card.querySelector('.margin-comment-dismiss').addEventListener('click', () => {
+        card.remove();
+        if (list.children.length === 0) list.remove();
+        toast('Resolved margin note');
+      });
+      list.appendChild(card);
+    }
+
+    setToolbarSubform(null);
+    hideSelectionToolbar(true);
+    toast('Pinned margin comment');
+  }
+
+  function triggerDemoSelection() {
+    closePalette(true);
+    closeSlashPicker();
+    if (state.activeTab !== 'editorial') {
+      loadTab('editorial');
+    }
+    const targetBlock = elManuscript.querySelector('[data-block-id="b7"] .block-content')
+      || elManuscript.querySelector('[data-type="text"] .block-content');
+    if (!targetBlock) return;
+
+    const blockTop = targetBlock.closest('.doc-block').offsetTop;
+    const desiredScroll = Math.max(0, blockTop - 160);
+    elScroll.scrollTop = desiredScroll;
+
+    const selectTarget = () => {
+      const walker = document.createTreeWalker(targetBlock, NodeFilter.SHOW_TEXT);
+      const firstText = walker.nextNode();
+      if (!firstText) return;
+      const phrase = 'quiet floating formatting bar';
+      const idx = firstText.textContent.indexOf(phrase);
+      const range = document.createRange();
+      if (idx !== -1) {
+        range.setStart(firstText, idx);
+        range.setEnd(firstText, idx + phrase.length);
+      } else {
+        range.setStart(firstText, 0);
+        range.setEnd(firstText, Math.min(28, firstText.textContent.length));
+      }
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      showSelectionToolbarForRange(range);
+      toast('Selected phrase. Format it or scroll down to test offscreen hide.');
+    };
+    selectTarget();
+  }
+
+  /* =========================================================================
+     DESIGN RATIONALE DRAWER
+     ========================================================================= */
+  function toggleRationale(force = null) {
+    state.rationaleOpen = force === null ? !state.rationaleOpen : force;
+    elRationaleDrawer.classList.toggle('open', state.rationaleOpen);
+    const btn = $('btn-toggle-rationale');
+    btn.classList.toggle('active', state.rationaleOpen);
+    btn.setAttribute('aria-expanded', String(state.rationaleOpen));
+    if (state.selection.active) {
+      setTimeout(() => repositionSelectionToolbar(), 220);
+    }
+  }
+
+  /* =========================================================================
+     EVENT WIRING
+     ========================================================================= */
+  // Top bar & cue buttons
+  $('btn-open-palette').addEventListener('click', () => openPalette(''));
+  $('cue-palette').addEventListener('click', () => openPalette(''));
+  $('btn-demo-selection').addEventListener('click', triggerDemoSelection);
+  $('cue-select').addEventListener('click', triggerDemoSelection);
+  $('btn-toggle-rationale').addEventListener('click', () => toggleRationale());
+  $('btn-close-rationale').addEventListener('click', () => toggleRationale(false));
+
+  function openSlashAtBottomBlock() {
+    const lastBlock = elManuscript.lastElementChild;
+    if (!lastBlock) return;
+    lastBlock.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    setTimeout(() => {
+      const rect = lastBlock.getBoundingClientRect();
+      openSlashPickerForBlock(lastBlock, { left: rect.left, top: rect.top, bottom: rect.top + 26, right: rect.right });
+    }, 150);
+  }
+  $('btn-trigger-slash').addEventListener('click', openSlashAtBottomBlock);
+  $('cue-slash').addEventListener('click', openSlashAtBottomBlock);
+
+  // Tab switching
+  document.querySelectorAll('.tab-pill').forEach((btn) => {
+    btn.addEventListener('click', () => loadTab(btn.dataset.tab));
+  });
+
+  // Theme dot switcher
+  document.querySelectorAll('[data-theme-set]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      applyTheme(btn.dataset.themeSet, false);
+      toast(`Theme: ${THEMES.find((t) => t.id === btn.dataset.themeSet)?.name}`);
+    });
+  });
+
+  // Keymap mode switcher (both top bar and inside Spotlight palette)
+  document.querySelectorAll('[data-keymap-set]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      applyKeymap(btn.dataset.keymapSet);
+      toast(`Keymap mode: ${btn.dataset.keymapSet === 'emacs' ? 'Emacs (M-x, C-s, C-x)' : 'CUA (Ctrl+K, Ctrl+B)'}`);
+    });
+  });
+
+  // Palette scope pills
+  document.querySelectorAll('.scope-pill').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      setPaletteScope(btn.dataset.scope);
+      elPaletteInput.focus();
+    });
+  });
+
+  // Palette backdrop click -> revert preview & close
+  elPaletteBackdrop.addEventListener('mousedown', (e) => {
+    if (e.target === elPaletteBackdrop) {
+      closePalette(true);
+    }
+  });
+
+  // Palette input filter & keyboard navigation
+  elPaletteInput.addEventListener('input', (e) => {
+    state.palette.query = e.target.value;
+    state.palette.selected = 0;
+    renderPaletteList();
+  });
+
+  elPaletteInput.addEventListener('keydown', (e) => {
+    const count = state.palette.items.length;
+    const isEmacsNext = state.keymap === 'emacs' && e.ctrlKey && e.key.toLowerCase() === 'n';
+    const isEmacsPrev = state.keymap === 'emacs' && e.ctrlKey && e.key.toLowerCase() === 'p';
+
+    if (e.key === 'ArrowDown' || isEmacsNext) {
+      e.preventDefault();
+      if (count > 0) {
+        state.palette.selected = (state.palette.selected + 1) % count;
+        updatePaletteSelectionVisuals();
+        triggerPaletteLivePreview();
+      }
+    } else if (e.key === 'ArrowUp' || isEmacsPrev) {
+      e.preventDefault();
+      if (count > 0) {
+        state.palette.selected = (state.palette.selected - 1 + count) % count;
+        updatePaletteSelectionVisuals();
+        triggerPaletteLivePreview();
+      }
+    } else if (e.key === 'Tab') {
+      e.preventDefault();
+      const order = ['all', 'actions', 'tabs', 'headings', 'themes', 'fonts'];
+      const nextIdx = (order.indexOf(state.palette.scope) + (e.shiftKey ? order.length - 1 : 1)) % order.length;
+      setPaletteScope(order[nextIdx]);
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      commitPaletteSelection();
+    } else if (e.key === 'Escape' || (state.keymap === 'emacs' && e.ctrlKey && e.key.toLowerCase() === 'g')) {
+      e.preventDefault();
+      closePalette(true);
+    }
+  });
+
+  // Slash Block Picker input & keyboard navigation
+  elSlashInput.addEventListener('input', (e) => {
+    state.slash.query = e.target.value;
+    state.slash.selected = 0;
+    renderSlashList();
+  });
+
+  elSlashInput.addEventListener('keydown', (e) => {
+    const count = state.slash.items.length;
+    if (e.key === 'ArrowDown' || (state.keymap === 'emacs' && e.ctrlKey && e.key.toLowerCase() === 'n')) {
+      e.preventDefault();
+      if (count > 0) {
+        state.slash.selected = (state.slash.selected + 1) % count;
+        updateSlashSelectionVisuals();
+      }
+    } else if (e.key === 'ArrowUp' || (state.keymap === 'emacs' && e.ctrlKey && e.key.toLowerCase() === 'p')) {
+      e.preventDefault();
+      if (count > 0) {
+        state.slash.selected = (state.slash.selected - 1 + count) % count;
+        updateSlashSelectionVisuals();
+      }
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      insertSelectedBlock();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      closeSlashPicker();
+    } else if (e.key === 'Backspace' && elSlashInput.value === '') {
+      closeSlashPicker();
+    }
+  });
+
+  // Detect "/" typed inside manuscript to summon Slash Block Picker at caret
+  elManuscript.addEventListener('keyup', (e) => {
+    updateWordCount();
+    if (e.key === '/' && !state.slash.open && !state.palette.open) {
+      const sel = window.getSelection();
+      if (!sel || sel.rangeCount === 0) return;
+      const range = sel.getRangeAt(0);
+      const blockEl = range.startContainer.nodeType === Node.TEXT_NODE
+        ? range.startContainer.parentElement.closest('.doc-block')
+        : range.startContainer.closest('.doc-block');
+      if (!blockEl || blockEl.dataset.type === 'code') return;
+
+      // Trigger at start of block or after whitespace
+      const textBefore = range.startContainer.nodeType === Node.TEXT_NODE
+        ? range.startContainer.textContent.slice(0, range.startOffset)
+        : '';
+      if (textBefore === '/' || /\s\/$/.test(textBefore)) {
+        const rects = range.getClientRects();
+        const rawRect = rects[0];
+        const caretRect = (rawRect && rawRect.height > 0)
+          ? rawRect
+          : blockEl.getBoundingClientRect();
+        openSlashPickerForBlock(blockEl, caretRect, range.cloneRange());
+      }
+    }
+  });
+
+  // Selection Toolbar buttons (preventDefault on mousedown preserves DOM selection!)
+  elSelectionToolbar.addEventListener('mousedown', (e) => {
+    if (e.target.tagName !== 'INPUT') {
+      e.preventDefault();
+    }
+  });
+
+  elSelectionToolbar.querySelectorAll('.fmt-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const fmt = btn.dataset.fmt;
+      if (fmt === 'bold') toggleInlineWrapper('strong');
+      else if (fmt === 'italic') toggleInlineWrapper('em');
+      else if (fmt === 'code') toggleInlineWrapper('code', 'inline-code');
+      else if (fmt === 'math') toggleInlineWrapper('span', 'inline-math');
+      else if (fmt === 'link') setToolbarSubform('link');
+      else if (fmt === 'cite') setToolbarSubform('cite');
+      else if (fmt === 'comment') setToolbarSubform('comment');
+    });
+  });
+
+  $('fmt-link-apply').addEventListener('click', () => applyLinkToSelection(elFmtLinkInput.value));
+  $('fmt-link-unlink').addEventListener('click', () => applyLinkToSelection(''));
+  elFmtLinkInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      applyLinkToSelection(elFmtLinkInput.value);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      setToolbarSubform(null);
+      restoreSavedRange();
+    }
+  });
+
+  elFmtCiteForm.querySelectorAll('.cite-option-btn').forEach((btn) => {
+    btn.addEventListener('click', () => insertCitationAtSelection(btn.dataset.cite));
+  });
+
+  $('fmt-comment-apply').addEventListener('click', () => attachCommentToSelection(elFmtCommentInput.value));
+  elFmtCommentInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      attachCommentToSelection(elFmtCommentInput.value);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      setToolbarSubform(null);
+      restoreSavedRange();
+    }
+  });
+
+  elSelectionToolbar.querySelectorAll('[data-subform-cancel]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      setToolbarSubform(null);
+      restoreSavedRange();
+    });
+  });
+
+  // Track live text selection inside manuscript
+  function handleSelectionChange() {
+    if (state.palette.open || state.slash.open || state.selection.subform) return;
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      hideSelectionToolbar(true);
+      return;
+    }
+    const range = sel.getRangeAt(0);
+    if (!range.toString().trim() || !elManuscript.contains(range.commonAncestorContainer)) {
+      hideSelectionToolbar(true);
+      return;
+    }
+    showSelectionToolbarForRange(range);
+  }
+
+  document.addEventListener('selectionchange', () => {
+    requestAnimationFrame(handleSelectionChange);
+  });
+
+  // Scroll listener drives live fol-tpzq offscreen hide/show!
+  let scrollRaf = null;
+  elScroll.addEventListener('scroll', () => {
+    if (state.slash.open) {
+      closeSlashPicker();
+    }
+    if (!state.selection.active) return;
+    if (scrollRaf) cancelAnimationFrame(scrollRaf);
+    scrollRaf = requestAnimationFrame(() => repositionSelectionToolbar());
+  }, { passive: true });
+
+  window.addEventListener('resize', () => {
+    if (state.selection.active) repositionSelectionToolbar();
+    if (state.slash.open && state.slash.anchorRect) positionSlashPicker(state.slash.anchorRect);
+  });
+
+  // Dismiss Slash Picker on outside click
+  document.addEventListener('mousedown', (e) => {
+    if (state.slash.open && !elSlashPicker.contains(e.target) && !e.target.closest('.block-gutter-plus')) {
+      closeSlashPicker();
+    }
+    if (state.selection.active && state.selection.subform && !elSelectionToolbar.contains(e.target)) {
+      setToolbarSubform(null);
+    }
+  });
+
+  // Global keyboard shortcuts (Ctrl+K / Cmd+K / Ctrl+Shift+P / M-x / Ctrl+B / Ctrl+I)
+  document.addEventListener('keydown', (e) => {
+    const mod = e.ctrlKey || e.metaKey;
+    const keyLower = e.key.toLowerCase();
+
+    // Spotlight Command Palette hotkeys
+    if ((mod && keyLower === 'k') || (mod && e.shiftKey && keyLower === 'p') || (e.altKey && !mod && keyLower === 'x')) {
+      e.preventDefault();
+      if (state.palette.open) {
+        closePalette(true);
+      } else {
+        openPalette('');
+      }
+      return;
+    }
+
+    if (e.key === 'Escape') {
+      if (state.palette.open) {
+        e.preventDefault();
+        closePalette(true);
+      } else if (state.slash.open) {
+        e.preventDefault();
+        closeSlashPicker();
+      } else if (state.selection.subform) {
+        e.preventDefault();
+        setToolbarSubform(null);
+        restoreSavedRange();
+      }
+      return;
+    }
+
+    // Quick inline formatting hotkeys when selection is active
+    if (state.selection.active && !state.palette.open && !state.slash.open && !state.selection.subform) {
+      if (mod && keyLower === 'b') {
+        e.preventDefault();
+        toggleInlineWrapper('strong');
+      } else if (mod && keyLower === 'i') {
+        e.preventDefault();
+        toggleInlineWrapper('em');
+      }
+    }
+  });
+
+  /* =========================================================================
+     BOOT
+     ========================================================================= */
+  applyTheme('paper-light', false);
+  applyFont('quattro', false);
+  applyKeymap('cua');
+  loadTab('editorial');
+})();
+</script>
+</body>
+</html>
