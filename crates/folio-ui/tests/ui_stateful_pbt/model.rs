@@ -4315,8 +4315,9 @@ fn naive_in_protected_inline_span(prefix: &str) -> bool {
     {
         return true;
     }
-    if let Some(cite_open) = prefix.rfind("[@")
-        && !prefix[cite_open + 2..].contains(']')
+    if let Some(open_bracket) = prefix.rfind('[')
+        && let Some(rest) = prefix[open_bracket..].strip_prefix("[@")
+        && !rest.contains(']')
     {
         return true;
     }

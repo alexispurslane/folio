@@ -7393,6 +7393,71 @@ fn save_as_after_self_transclusion_resolves_just_saved_previous_file_despite_sel
     );
 }
 
+#[test]
+fn emacs_undo_restoring_replaced_transclusion_resolves_pending_slot_via_writeback() {
+    use folio_core::{Key, KeyStroke, Modifiers};
+
+    let dir = TempDir::new().expect("tempdir");
+    let main_path = dir.path().join("main.md");
+    let plain_path = dir.path().join("plain.md");
+    let missing_path = dir.path().join("missing.md");
+    std::fs::write(&main_path, "Opening paragraph.").expect("write main");
+    std::fs::write(&plain_path, "# Plain\n\nTwo blocks.").expect("write plain");
+
+    let (mut app, _task) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: shared_fonts(),
+        spell_dict: Arc::new(folio_spell::SpellDictionary::empty()),
+        personal_dict: folio_spell::PersonalDictionary::load_from_path(
+            &dir.path().join("personal_dict.txt"),
+        ),
+        cli_paths: vec![main_path],
+        settings_path: Some(dir.path().join("settings.json")),
+        citations_db_path: Some(dir.path().join("citations.sqlite")),
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    app.flush_background_workers_sync();
+    let pane_id = app.workspace.focused_pane;
+
+    // 1. Insert missing transclusion at block 0 -> Status(Missing).
+    let target1 = missing_path.clone();
+    app.set_transclusion_picker_override_for_tests(Some(Arc::new(move || Some(target1.clone()))));
+    let _ = app.update(Message::InsertBlockType(pane_id, 0, BlockType::Transclusion));
+    app.set_transclusion_picker_override_for_tests(None);
+    app.flush_background_workers_sync();
+
+    // 2. Replace with plain.md -> expands to 2 materialized blocks.
+    let target2 = plain_path.clone();
+    app.set_transclusion_picker_override_for_tests(Some(Arc::new(move || Some(target2.clone()))));
+    let _ = app.update(Message::ReplaceTransclusionBlock(pane_id, 0));
+    app.set_transclusion_picker_override_for_tests(None);
+    app.flush_background_workers_sync();
+    assert_eq!(app.inspect_ui_state().active_doc_blocks.len(), 3);
+
+    // 3. Emacs Undo (C-x u) via keyboard DocumentMutated path must re-sync subscriptions so
+    //    the restored Pending slot settles to Status(Missing) instead of staying Pending.
+    let _ = app.update(Message::SetKeymap(folio_core::KeymapMode::Emacs));
+    app.dispatch_editor_key_stroke(KeyStroke {
+        key: Key::Char('x'),
+        mods: Modifiers::CTRL,
+    });
+    app.dispatch_editor_key_stroke(KeyStroke {
+        key: Key::Char('u'),
+        mods: Modifiers::NONE,
+    });
+    app.flush_background_workers_sync();
+    assert_eq!(
+        app.inspect_ui_state().active_doc_transclusions,
+        vec![(
+            0,
+            Some(Err(folio_core::TransclusionStatus::Missing {
+                target: "missing.md".to_owned(),
+            }))
+        )],
+        "Emacs Undo restoring a transclusion slot must trigger FileSyncWorker resolution"
+    );
+}
+
 
 
 

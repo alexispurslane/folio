@@ -1066,7 +1066,13 @@ fn execute_edit_or_add_entity(
         .map(|old| {
             (0..doc_snap.block_count())
                 .filter_map(|i| {
-                    let raw = doc_snap.block(i).data.editable_text();
+                    let blk = doc_snap.block(i);
+                    if blk.transclusion_id.is_some()
+                        || !naive_supports_inline(blk.data.block_type())
+                    {
+                        return None;
+                    }
+                    let raw = blk.data.editable_text();
                     let found = folio_core::parse_entity_tags(&raw).into_iter().find(|t| {
                         raw.get(t.target_range.clone())
                             .is_some_and(|tgt| tgt.eq_ignore_ascii_case(old))

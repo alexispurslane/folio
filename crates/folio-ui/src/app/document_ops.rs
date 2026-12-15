@@ -428,6 +428,7 @@ impl FolioApp {
     fn sync_after_document_mutation(&mut self, doc_id: DocId) {
         self.on_document_edited_for_autosave(doc_id);
         self.sync_metadata_editors_for_doc(doc_id);
+        self.sync_doc_subscriptions_if_changed(doc_id);
         if self.active_doc_id() == Some(doc_id) {
             self.cancel_spell_fix_all_internal(None);
             self.cancel_replace_all_internal(None);

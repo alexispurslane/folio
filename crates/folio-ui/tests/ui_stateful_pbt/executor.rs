@@ -2990,7 +2990,8 @@ fn execute_hover_link_action(app: &mut FolioApp, choice: Option<usize>) {
         || app.is_update_popover_open()
         || app.is_substack_wizard_open()
         || app.is_block_export_menu_open()
-        || app.is_context_menu_open();
+        || app.is_context_menu_open()
+        || app.active_autocomplete_snapshot().is_some();
     if blocked {
         assert_eq!(app.hovered_link(), None);
     } else {
