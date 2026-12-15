@@ -18,7 +18,7 @@ use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use folio_core::{
     BlockData, BlockSumTree, DocIndexSubscriber, DocumentEvent, DocumentSnapshot,
     MeasuredHeightEntry, TreeWriteback, WritebackSender, project_block_data,
-    resolve_citation_label,
+    project_block_data_with_offsets, resolve_citation_label_at,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -648,9 +648,13 @@ where
     if let Some((_, existing_laid)) = cache.peek_shaped(key) {
         return measured_prose_block_height(&block.data, &existing_laid, block_typo.font_size_px);
     }
-    let proj = Arc::new(project_block_data(&block.data, None, |items| {
-        resolve_citation_label(items, &job.citation_labels)
-    }));
+    let proj = Arc::new(project_block_data_with_offsets(
+        &block.data,
+        None,
+        |byte_start, items| {
+            resolve_citation_label_at(block_idx, byte_start, items, &job.citation_labels)
+        },
+    ));
     let laid = engine.layout_projection_cached(&proj, block_typo);
     let height_px = measured_prose_block_height(&block.data, &laid, block_typo.font_size_px);
     cache.insert_worker_shaped(key, proj, laid);

@@ -1,11 +1,13 @@
 //! Background `CitationWorker` (`DocIndexSubscriber`) and lock-free sparse `SharedCitationCache`.
 //!
 //! - Subscribes to `DocumentIndexHub` broadcasts with zero manual UI refresh calls.
-//! - Uses `DocumentSnapshot::composed_delta_since` for `<= 256` dirty blocks (`O(k + log C)`),
-//!   falling back to parallel `BlockEvalPool::global()` extraction on cold loads or bulk edits.
-//! - Stores only cited blocks inside `BlockEvalCache` so uncited documents spend zero hash-table
-//!   memory and `block_has_citations` finishes with a single lock-free `ArcSwap` check.
-//! - Runs Hayagriva CSL off-thread only when citation items, style, placement, or library
+//! - Uses `DocumentSnapshot::composed_delta_since` for `<= 256` dirty blocks (`O(k + log C)`) and
+//!   all `DerivedBibliography` echoes, falling back to parallel `BlockEvalPool::global()`
+//!   extraction on cold loads or bulk edits.
+//! - Stores only cited block generations inside `BlockEvalCache` so uncited documents spend zero
+//!   hash-table memory, prunes stale generations periodically and on `CloseDoc`, and keeps
+//!   `block_has_citations` wait-free.
+//! - Runs Hayagriva CSL off-thread only when citation items, style, placement, or cited library
 //!   metadata actually changed, then emits a persistent off-thread `TreeWriteback` for the
 //!   managed bibliography section.
 
@@ -17,12 +19,12 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use folio_core::{
     BlockEvalCache, CitationOccurrence, ComposedBlockDelta, DocIndexSubscriber, DocPos,
     DocumentEvent, DocumentSnapshot, EditOrigin, SharedDocument, WritebackSender,
-    bibliography_matches_snapshot, build_bibliography_writeback, extract_block_citations,
-    extract_snapshot_citations,
+    bibliography_matches_snapshot, build_bibliography_writeback, citation_full_sig,
+    citation_occurrence_label_key, extract_block_citations, extract_snapshot_citations,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 
 /// Upper bound on composed dirty blocks handled via block-local incremental splice before
@@ -31,6 +33,10 @@ const INCREMENTAL_PATCH_MAX_BLOCKS: usize = 256;
 
 /// Minimum capacity floor for the sparse cited-block `BlockEvalCache`.
 const MIN_CITED_BLOCK_CACHE_CAPACITY: usize = 4_096;
+
+/// Maximum stale generations tolerated in `cited_blocks` before atomically rotating to a fresh
+/// table containing only live cited block generations across open documents.
+const CITED_BLOCKS_PRUNE_THRESHOLD: usize = 4_096;
 
 /// Per-document citation formatting settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,8 +88,11 @@ pub struct CitationWorkerHooks {
 /// Lock-free sparse citation cache read wait-freely by rendering, layout shaping, and sidebars.
 pub struct SharedCitationCache {
     has_any_citations: AtomicBool,
-    cited_blocks: Arc<BlockEvalCache<u64, Arc<[CitationOccurrence]>>>,
+    cited_blocks: ArcSwap<BlockEvalCache<u64, ()>>,
     docs: ArcSwap<HashMap<u64, Arc<CitationDocOutput>>>,
+    /// Serializes `docs`, `has_any_citations`, and `cited_blocks` writes/pruning across
+    /// `CitationWorker` and `flush_sync` while keeping all reads completely wait-free.
+    write_state: Mutex<HashMap<u64, Vec<u64>>>,
     empty_output: Arc<CitationDocOutput>,
     empty_labels: Arc<HashMap<String, String>>,
     labels_epoch: Arc<AtomicU64>,
@@ -98,14 +107,22 @@ impl Default for SharedCitationCache {
     }
 }
 
+fn new_cited_blocks_table(expected_entries: usize) -> BlockEvalCache<u64, ()> {
+    let cap = expected_entries.max(MIN_CITED_BLOCK_CACHE_CAPACITY);
+    let table = BlockEvalCache::new(cap);
+    table.prepare_epoch(0u64, cap);
+    table
+}
+
 impl SharedCitationCache {
     pub fn new() -> Self {
-        let cited_blocks = Arc::new(BlockEvalCache::new(MIN_CITED_BLOCK_CACHE_CAPACITY));
-        cited_blocks.prepare_epoch(0u64, MIN_CITED_BLOCK_CACHE_CAPACITY);
         Self {
             has_any_citations: AtomicBool::new(false),
-            cited_blocks,
+            cited_blocks: ArcSwap::from_pointee(new_cited_blocks_table(
+                MIN_CITED_BLOCK_CACHE_CAPACITY,
+            )),
             docs: ArcSwap::from_pointee(HashMap::new()),
+            write_state: Mutex::new(HashMap::new()),
             empty_output: Arc::new(CitationDocOutput::default()),
             empty_labels: Arc::new(HashMap::new()),
             labels_epoch: Arc::new(AtomicU64::new(1)),
@@ -134,14 +151,6 @@ impl SharedCitationCache {
     }
 
     /// Wait-free check for whether `block_gen` in `(doc_id, doc_version)` contains any citations.
-    ///
-    /// - When `CitationWorker` has indexed `doc_version` and found zero citations, returns `false`
-    ///   without probing `BlockEvalCache` or scanning block text.
-    /// - When `CitationWorker` has indexed `doc_version` and found citations, performs one O(1)
-    ///   wait-free probe in the sparse cited-block cache.
-    /// - While a newly loaded file or active keystroke is still in flight, invokes
-    ///   `fallback_contains_start` (`block.data.contains_citation_start()`) so uncited blocks
-    ///   keep hitting `SharedBlockCache` at `labels_epoch = 0`.
     pub fn block_has_citations(
         &self,
         block_gen: u64,
@@ -156,10 +165,10 @@ impl SharedCitationCache {
         if out.doc_version != doc_version {
             return fallback_contains_start();
         }
-        if out.occurrences.is_empty() || !self.has_any_citations.load(Ordering::Acquire) {
+        if out.occurrences.is_empty() {
             return false;
         }
-        self.cited_blocks.get(&0u64, block_gen).is_some()
+        self.cited_blocks.load().get(&0u64, block_gen).is_some()
     }
 
     /// Wait-free check for whether `block_gen` is known to contain citations across any open doc,
@@ -173,8 +182,9 @@ impl SharedCitationCache {
             return fallback_contains_start();
         }
         self.cited_blocks
+            .load()
             .get(&0u64, block_gen)
-            .map_or_else(fallback_contains_start, |_| true)
+            .map_or_else(fallback_contains_start, |()| true)
     }
 
     /// Monotonic epoch bumped only when inline citation display labels actually change.
@@ -202,20 +212,67 @@ impl SharedCitationCache {
         self.incremental_patch_count.load(Ordering::Acquire)
     }
 
-    fn record_cited_block(&self, block_gen: u64, occs: Vec<CitationOccurrence>) {
-        if occs.is_empty() {
-            return;
-        }
-        self.cited_blocks.insert(&0u64, block_gen, Arc::from(occs));
-        self.has_any_citations.store(true, Ordering::Release);
+    /// Number of block generations currently stored in the sparse `cited_blocks` table.
+    pub fn cited_blocks_len(&self) -> usize {
+        self.cited_blocks.load().len()
     }
 
-    fn publish_doc(&self, doc_id: u64, output: Arc<CitationDocOutput>, labels_changed: bool) {
-        let mut next = (**self.docs.load()).clone();
+    fn rebuild_cited_blocks_locked(&self, live_by_doc: &HashMap<u64, Vec<u64>>) {
+        let live_total: usize = live_by_doc.values().map(Vec::len).sum();
+        let fresh = new_cited_blocks_table(live_total);
+        for gens in live_by_doc.values() {
+            for &gen_id in gens {
+                fresh.insert(&0u64, gen_id, ());
+            }
+        }
+        self.cited_blocks.store(Arc::new(fresh));
+    }
+
+    fn publish_doc(
+        &self,
+        doc_id: u64,
+        output: Arc<CitationDocOutput>,
+        live_gens: Vec<u64>,
+        labels_changed: bool,
+    ) {
+        let mut live_by_doc = self
+            .write_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cur_docs = self.docs.load();
+        if let Some(prev) = cur_docs.get(&doc_id)
+            && prev.buffer_id == output.buffer_id
+            && output.doc_version < prev.doc_version
+        {
+            return;
+        }
+
+        if live_gens.is_empty() {
+            live_by_doc.remove(&doc_id);
+        } else {
+            let table = self.cited_blocks.load();
+            for &gen_id in &live_gens {
+                table.insert(&0u64, gen_id, ());
+            }
+            live_by_doc.insert(doc_id, live_gens);
+        }
+
+        let live_total: usize = live_by_doc.values().map(Vec::len).sum();
+        if self.cited_blocks.load().len() > live_total.saturating_add(CITED_BLOCKS_PRUNE_THRESHOLD)
+        {
+            self.rebuild_cited_blocks_locked(&live_by_doc);
+        }
+
+        let mut next = (**cur_docs).clone();
         next.insert(doc_id, output);
         let any_cited = next.values().any(|o| !o.occurrences.is_empty());
-        self.has_any_citations.store(any_cited, Ordering::Release);
-        self.docs.store(Arc::new(next));
+        if any_cited {
+            self.has_any_citations.store(true, Ordering::Release);
+            self.docs.store(Arc::new(next));
+        } else {
+            self.docs.store(Arc::new(next));
+            self.has_any_citations.store(false, Ordering::Release);
+        }
         if labels_changed {
             self.labels_epoch.fetch_add(1, Ordering::AcqRel);
         }
@@ -223,12 +280,21 @@ impl SharedCitationCache {
     }
 
     fn remove_doc(&self, doc_id: u64) {
+        let mut live_by_doc = self
+            .write_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let removed_gens = live_by_doc.remove(&doc_id).is_some();
         let mut next = (**self.docs.load()).clone();
-        if next.remove(&doc_id).is_some() {
+        let removed_doc = next.remove(&doc_id).is_some();
+        if removed_doc {
             let any_cited = next.values().any(|o| !o.occurrences.is_empty());
-            self.has_any_citations.store(any_cited, Ordering::Release);
             self.docs.store(Arc::new(next));
+            self.has_any_citations.store(any_cited, Ordering::Release);
             self.revision.fetch_add(1, Ordering::Release);
+        }
+        if removed_gens {
+            self.rebuild_cited_blocks_locked(&live_by_doc);
         }
     }
 }
@@ -336,8 +402,8 @@ impl CitationWorker {
         self.send_cmd(CitationCmd::SetDefaultConfig(config));
     }
 
-    /// Notifies the worker that citation metadata or bookmarks in `search_index` changed so all
-    /// open documents reformat automatically against their held snapshots.
+    /// Notifies the worker that citation metadata or bookmarks in `search_index` changed so open
+    /// cited documents reformat automatically against their held snapshots.
     pub fn notify_library_updated(&self) {
         self.send_cmd(CitationCmd::LibraryUpdated);
     }
@@ -357,10 +423,6 @@ impl CitationWorker {
     ) -> Arc<CitationDocOutput> {
         let snap = doc.snapshot();
         let occs = extract_snapshot_citations(&snap);
-        for block_occs in group_by_block(&occs) {
-            let block_gen = snap.block(block_occs[0].block_idx).generation;
-            self.cache.record_cited_block(block_gen, block_occs);
-        }
         let lib = self.search_index.load();
         let library_map = lib.collect_by_keys(
             occs.iter()
@@ -375,10 +437,15 @@ impl CitationWorker {
             let _ = doc.apply_writeback(wb);
         }
         let post_snap = doc.snapshot();
+        let live_gens = collect_cited_block_gens(&post_snap, &occs);
         let inline_labels = Arc::new(build_inline_labels_map(&occs, &formatted.inline_labels));
         let cited_authors = Arc::new(collect_author_tokens(&library_map));
         let prev = self.cache.doc_output(doc_id);
-        let labels_changed = *prev.inline_labels != *inline_labels;
+        let (prev_sig, prev_multi) =
+            inline_label_summary(&prev.occurrences, &prev.formatted.inline_labels);
+        let (new_sig, new_multi) = inline_label_summary(&occs, &formatted.inline_labels);
+        let labels_changed =
+            prev_sig != new_sig || ((prev_multi || new_multi) && *prev.inline_labels != *inline_labels);
         let output = Arc::new(CitationDocOutput {
             buffer_id: post_snap.buffer_id(),
             doc_version: post_snap.version,
@@ -388,7 +455,7 @@ impl CitationWorker {
             cited_authors,
         });
         self.cache
-            .publish_doc(doc_id, Arc::clone(&output), labels_changed);
+            .publish_doc(doc_id, Arc::clone(&output), live_gens, labels_changed);
         output
     }
 
@@ -413,6 +480,17 @@ struct TrackedCitationDoc {
     formatted: FormattedDocumentCitations,
     inline_labels: Arc<HashMap<String, String>>,
     cited_authors: Arc<HashSet<String>>,
+    published_sig_labels: HashSet<(String, String)>,
+    published_has_multi_label: bool,
+    last_emitted_usages: Option<Vec<String>>,
+    has_published: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ReformatOptions {
+    publish_if_unchanged: bool,
+    occurrences_changed: bool,
+    emit_active_authors: bool,
 }
 
 struct CitationWorkerLoop {
@@ -448,7 +526,7 @@ impl CitationWorkerLoop {
                     if tracked.config != config {
                         tracked.config = config;
                         let snap = tracked.snapshot.clone();
-                        self.reformat_tracked(doc_id, &snap, true, false);
+                        self.reformat_tracked(doc_id, &snap, ReformatOptions::default());
                     }
                 } else {
                     self.docs.insert(
@@ -462,6 +540,10 @@ impl CitationWorkerLoop {
                             formatted: FormattedDocumentCitations::default(),
                             inline_labels: Arc::new(HashMap::new()),
                             cited_authors: Arc::new(HashSet::new()),
+                            published_sig_labels: HashSet::new(),
+                            published_has_multi_label: false,
+                            last_emitted_usages: None,
+                            has_published: false,
                         },
                     );
                 }
@@ -473,11 +555,11 @@ impl CitationWorkerLoop {
                 let ids: Vec<(u64, DocumentSnapshot)> = self
                     .docs
                     .iter()
-                    .filter(|(_, d)| d.buffer_id != 0)
+                    .filter(|(_, d)| d.buffer_id != 0 && !d.occurrences.is_empty())
                     .map(|(&id, d)| (id, d.snapshot.clone()))
                     .collect();
                 for (doc_id, snap) in ids {
-                    self.reformat_tracked(doc_id, &snap, true, false);
+                    self.reformat_tracked(doc_id, &snap, ReformatOptions::default());
                 }
             }
             CitationCmd::CloseDoc(doc_id) => {
@@ -513,6 +595,7 @@ impl CitationWorkerLoop {
     fn process_doc_event(&mut self, event: DocumentEvent) {
         let doc_id = event.doc_id;
         let emit_active_authors = self.should_emit_active_authors(&event);
+        let origin = event.origin;
         let snap = event.snapshot;
         let default_cfg = self.default_config;
 
@@ -527,13 +610,12 @@ impl CitationWorkerLoop {
                 }
                 match snap.composed_delta_since(prev.doc_version) {
                     Some(None) => (prev.occurrences.clone(), true),
-                    Some(Some(delta)) if delta.new_len <= INCREMENTAL_PATCH_MAX_BLOCKS => {
-                        let patched = patch_occurrences_incrementally(
-                            &prev.occurrences,
-                            &snap,
-                            delta,
-                            &self.cache,
-                        );
+                    Some(Some(delta))
+                        if delta.new_len <= INCREMENTAL_PATCH_MAX_BLOCKS
+                            || origin == EditOrigin::DerivedBibliography =>
+                    {
+                        let patched =
+                            patch_occurrences_incrementally(&prev.occurrences, &snap, delta);
                         self.cache
                             .incremental_patch_count
                             .fetch_add(1, Ordering::Relaxed);
@@ -562,78 +644,104 @@ impl CitationWorkerLoop {
         });
 
         if prev_had_state && items_same && bib_matches {
-            let mut authors_to_emit = None;
-            if let Some(tracked) = self.docs.get_mut(&doc_id) {
-                let occurrences_changed = tracked.occurrences != new_occs;
-                tracked.doc_version = snap.version;
-                tracked.snapshot = snap;
-                tracked.occurrences = new_occs;
-                let out = Arc::new(CitationDocOutput {
-                    buffer_id: tracked.buffer_id,
-                    doc_version: tracked.doc_version,
-                    occurrences: tracked.occurrences.clone(),
-                    formatted: tracked.formatted.clone(),
-                    inline_labels: Arc::clone(&tracked.inline_labels),
-                    cited_authors: Arc::clone(&tracked.cited_authors),
-                });
-                self.cache.publish_doc(doc_id, out, false);
-                if occurrences_changed {
-                    notify_citation_published(&self.on_published, doc_id, false);
-                }
-                if emit_active_authors {
-                    authors_to_emit = Some(Arc::clone(&tracked.cited_authors));
-                }
-            }
-            if let Some(authors) = authors_to_emit {
-                self.emit_cited_authors(doc_id, authors, true);
-            }
+            self.publish_unchanged_items_fast_path(doc_id, snap, new_occs, emit_active_authors);
             return;
         }
 
-        let cfg = self
-            .docs
-            .get(&doc_id)
-            .map_or(default_cfg, |prev| prev.config);
-        self.docs.insert(
+        let occurrences_changed = !prev_had_state
+            || self
+                .docs
+                .get(&doc_id)
+                .is_some_and(|prev| prev.occurrences != new_occs);
+        if prev_had_state && let Some(tracked) = self.docs.get_mut(&doc_id) {
+            tracked.doc_version = snap.version;
+            tracked.snapshot = snap.clone();
+            tracked.occurrences = new_occs;
+        } else {
+            let cfg = self
+                .docs
+                .get(&doc_id)
+                .map_or(default_cfg, |prev| prev.config);
+            self.docs.insert(
+                doc_id,
+                TrackedCitationDoc {
+                    buffer_id: snap.buffer_id(),
+                    doc_version: snap.version,
+                    snapshot: snap.clone(),
+                    config: cfg,
+                    occurrences: new_occs,
+                    formatted: FormattedDocumentCitations::default(),
+                    inline_labels: Arc::new(HashMap::new()),
+                    cited_authors: Arc::new(HashSet::new()),
+                    published_sig_labels: HashSet::new(),
+                    published_has_multi_label: false,
+                    last_emitted_usages: None,
+                    has_published: false,
+                },
+            );
+        }
+        self.reformat_tracked(
             doc_id,
-            TrackedCitationDoc {
-                buffer_id: snap.buffer_id(),
-                doc_version: snap.version,
-                snapshot: snap.clone(),
-                config: cfg,
-                occurrences: new_occs,
-                formatted: FormattedDocumentCitations::default(),
-                inline_labels: self
-                    .docs
-                    .get(&doc_id)
-                    .map(|p| Arc::clone(&p.inline_labels))
-                    .unwrap_or_else(|| Arc::new(HashMap::new())),
-                cited_authors: self
-                    .docs
-                    .get(&doc_id)
-                    .map(|p| Arc::clone(&p.cited_authors))
-                    .unwrap_or_else(|| Arc::new(HashSet::new())),
+            &snap,
+            ReformatOptions {
+                publish_if_unchanged: true,
+                occurrences_changed,
+                emit_active_authors,
             },
         );
-        self.reformat_tracked(doc_id, &snap, false, emit_active_authors);
+    }
+
+    fn publish_unchanged_items_fast_path(
+        &mut self,
+        doc_id: u64,
+        snap: DocumentSnapshot,
+        new_occs: Vec<CitationOccurrence>,
+        emit_active_authors: bool,
+    ) {
+        let mut authors_to_emit = None;
+        if let Some(tracked) = self.docs.get_mut(&doc_id) {
+            let occurrences_changed = tracked.occurrences != new_occs;
+            tracked.doc_version = snap.version;
+            tracked.snapshot = snap;
+            tracked.occurrences = new_occs;
+            if occurrences_changed {
+                tracked.inline_labels = Arc::new(build_inline_labels_map(
+                    &tracked.occurrences,
+                    &tracked.formatted.inline_labels,
+                ));
+            }
+            let live_gens = collect_cited_block_gens(&tracked.snapshot, &tracked.occurrences);
+            let out = Arc::new(CitationDocOutput {
+                buffer_id: tracked.buffer_id,
+                doc_version: tracked.doc_version,
+                occurrences: tracked.occurrences.clone(),
+                formatted: tracked.formatted.clone(),
+                inline_labels: Arc::clone(&tracked.inline_labels),
+                cited_authors: Arc::clone(&tracked.cited_authors),
+            });
+            self.cache.publish_doc(doc_id, out, live_gens, false);
+            if occurrences_changed {
+                notify_citation_published(&self.on_published, doc_id, false);
+            }
+            if emit_active_authors {
+                authors_to_emit = Some(Arc::clone(&tracked.cited_authors));
+            }
+        }
+        if let Some(authors) = authors_to_emit {
+            self.emit_cited_authors(doc_id, authors, true);
+        }
     }
 
     fn full_scan_snapshot(&self, snap: &DocumentSnapshot) -> Vec<CitationOccurrence> {
         self.cache.full_scan_count.fetch_add(1, Ordering::Relaxed);
-        let occs = extract_snapshot_citations(snap);
-        for block_occs in group_by_block(&occs) {
-            let block_gen = snap.block(block_occs[0].block_idx).generation;
-            self.cache.record_cited_block(block_gen, block_occs);
-        }
-        occs
+        extract_snapshot_citations(snap)
     }
 
     fn reformat_tracked(
         &mut self,
         doc_id: u64,
         snap: &DocumentSnapshot,
-        force_emit: bool,
-        emit_active_authors: bool,
+        opts: ReformatOptions,
     ) {
         let Some(tracked) = self.docs.get_mut(&doc_id) else {
             return;
@@ -656,14 +764,45 @@ impl CitationWorkerLoop {
             &formatted.inline_labels,
         ));
         let cited_authors = Arc::new(collect_author_tokens(&library_map));
+        let (new_sig_labels, new_has_multi) =
+            inline_label_summary(&tracked.occurrences, &formatted.inline_labels);
 
-        let labels_changed = force_emit || *tracked.inline_labels != *inline_labels;
+        let formatted_changed = tracked.formatted != formatted;
+        let labels_changed = tracked.published_sig_labels != new_sig_labels
+            || ((tracked.published_has_multi_label || new_has_multi)
+                && *tracked.inline_labels != *inline_labels);
         let authors_changed = *tracked.cited_authors != *cited_authors;
+        let keys: Vec<String> = tracked
+            .occurrences
+            .iter()
+            .flat_map(|o| o.items.iter().map(|i| i.key.clone()))
+            .collect();
+        let mut sorted_keys = keys.clone();
+        sorted_keys.sort();
+        let usages_changed = tracked.last_emitted_usages.as_ref() != Some(&sorted_keys);
+        let first_publish = !tracked.has_published;
+
+        if !opts.publish_if_unchanged
+            && !first_publish
+            && !formatted_changed
+            && !labels_changed
+            && !authors_changed
+            && !usages_changed
+        {
+            return;
+        }
 
         tracked.formatted = formatted.clone();
         tracked.inline_labels = Arc::clone(&inline_labels);
         tracked.cited_authors = Arc::clone(&cited_authors);
+        tracked.published_sig_labels = new_sig_labels;
+        tracked.published_has_multi_label = new_has_multi;
+        tracked.has_published = true;
+        if usages_changed {
+            tracked.last_emitted_usages = Some(sorted_keys);
+        }
 
+        let live_gens = collect_cited_block_gens(snap, &tracked.occurrences);
         let output = Arc::new(CitationDocOutput {
             buffer_id: tracked.buffer_id,
             doc_version: tracked.doc_version,
@@ -672,8 +811,11 @@ impl CitationWorkerLoop {
             inline_labels,
             cited_authors: Arc::clone(&cited_authors),
         });
-        self.cache.publish_doc(doc_id, output, labels_changed);
-        notify_citation_published(&self.on_published, doc_id, labels_changed);
+        self.cache
+            .publish_doc(doc_id, output, live_gens, labels_changed);
+        if first_publish || formatted_changed || labels_changed || opts.occurrences_changed {
+            notify_citation_published(&self.on_published, doc_id, labels_changed);
+        }
 
         let specs = formatted.bibliography_specs();
         if let Some(wb) =
@@ -682,18 +824,17 @@ impl CitationWorkerLoop {
             let _ = self.writeback_tx.send(wb);
         }
 
-        if let Some(ref cb) = self.hooks.on_usages_changed {
-            let keys: Vec<String> = tracked
-                .occurrences
-                .iter()
-                .flat_map(|o| o.items.iter().map(|i| i.key.clone()))
-                .collect();
+        if usages_changed
+            && let Some(ref cb) = self.hooks.on_usages_changed
+        {
             cb(doc_id, keys);
         }
-        if authors_changed || emit_active_authors {
-            self.emit_cited_authors(doc_id, cited_authors, emit_active_authors);
+        if authors_changed || opts.emit_active_authors {
+            self.emit_cited_authors(doc_id, cited_authors, opts.emit_active_authors);
         }
-        if labels_changed && let Some(ref cb) = self.hooks.on_labels_changed {
+        if labels_changed
+            && let Some(ref cb) = self.hooks.on_labels_changed
+        {
             cb(doc_id, self.cache.labels_epoch());
         }
     }
@@ -747,7 +888,6 @@ fn patch_occurrences_incrementally(
     prev: &[CitationOccurrence],
     snap: &DocumentSnapshot,
     delta: ComposedBlockDelta,
-    cache: &SharedCitationCache,
 ) -> Vec<CitationOccurrence> {
     let mut dirty_occs = Vec::new();
     let new_end = delta.new_end().min(snap.block_count());
@@ -763,7 +903,6 @@ fn patch_occurrences_incrementally(
                 ..DocPos::new(block_idx, occ.byte_range.end);
         }
         if !block_occs.is_empty() {
-            cache.record_cited_block(block.generation, block_occs.clone());
             dirty_occs.extend(block_occs);
         }
     }
@@ -786,18 +925,38 @@ fn patch_occurrences_incrementally(
     out
 }
 
-fn group_by_block(occs: &[CitationOccurrence]) -> Vec<Vec<CitationOccurrence>> {
-    let mut groups: Vec<Vec<CitationOccurrence>> = Vec::new();
+fn collect_cited_block_gens(snap: &DocumentSnapshot, occs: &[CitationOccurrence]) -> Vec<u64> {
+    let mut gens = Vec::new();
+    let mut last_block_idx: Option<usize> = None;
     for occ in occs {
-        if let Some(last) = groups.last_mut()
-            && last[0].block_idx == occ.block_idx
-        {
-            last.push(occ.clone());
-        } else {
-            groups.push(vec![occ.clone()]);
+        if last_block_idx == Some(occ.block_idx) || occ.block_idx >= snap.block_count() {
+            continue;
         }
+        last_block_idx = Some(occ.block_idx);
+        gens.push(snap.block(occ.block_idx).generation);
     }
-    groups
+    gens
+}
+
+fn inline_label_summary(
+    occs: &[CitationOccurrence],
+    labels: &[String],
+) -> (HashSet<(String, String)>, bool) {
+    let mut by_sig: HashMap<String, &str> = HashMap::new();
+    let mut pairs = HashSet::with_capacity(occs.len());
+    let mut has_multi = false;
+    for (occ, label) in occs.iter().zip(labels.iter()) {
+        let sig = citation_full_sig(&occ.items);
+        if let Some(&prev) = by_sig.get(&sig) {
+            if prev != label.as_str() {
+                has_multi = true;
+            }
+        } else {
+            by_sig.insert(sig.clone(), label.as_str());
+        }
+        pairs.insert((sig, label.clone()));
+    }
+    (pairs, has_multi)
 }
 
 /// Compares citation lists by referenced items only (ignoring byte offsets and block indices)
@@ -806,24 +965,20 @@ pub fn citation_items_equal(a: &[CitationOccurrence], b: &[CitationOccurrence]) 
     a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.items == y.items)
 }
 
-/// Builds the inline citation display lookup table keyed by both full signature (`key@loc;...`)
-/// and base key signature (`key;...`).
+/// Builds the inline citation display lookup table keyed by per-occurrence span
+/// (`#{block_idx}:{byte_start}:{full_sig}`), locator-qualified fallback (`key@loc;...`),
+/// and bare key fallback (`key;...`).
 pub fn build_inline_labels_map(
     occs: &[CitationOccurrence],
     labels: &[String],
 ) -> HashMap<String, String> {
-    let mut map = HashMap::new();
+    let mut map = HashMap::with_capacity(occs.len().saturating_mul(2));
     for (occ, label) in occs.iter().zip(labels.iter()) {
-        let full_sig: String = occ
-            .items
-            .iter()
-            .map(|i| match &i.locator {
-                Some(loc) => format!("{}@{loc}", i.key),
-                None => i.key.clone(),
-            })
-            .collect::<Vec<_>>()
-            .join(";");
-        map.insert(full_sig, label.clone());
+        let full_sig = citation_full_sig(&occ.items);
+        let occ_key =
+            citation_occurrence_label_key(occ.block_idx, occ.byte_range.start, &full_sig);
+        map.insert(occ_key, label.clone());
+        map.entry(full_sig).or_insert_with(|| label.clone());
         let key_sig: String = occ
             .items
             .iter()

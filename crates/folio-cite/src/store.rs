@@ -14,13 +14,36 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+struct ExistingBookmarkRow {
+    id: i64,
+    enriched: i64,
+    title: String,
+    folder: String,
+    tags_json: String,
+    is_bookmark: i64,
+    source: String,
+    frecency: i64,
+}
+
+struct ExistingHistoryRow {
+    id: i64,
+    enriched: i64,
+    is_bookmark: i64,
+    title: String,
+    visit_count: i64,
+    last_visit_secs: i64,
+    frecency: i64,
+    source: String,
+}
+
 struct SyncBatchContext<'a> {
     tx: rusqlite::Transaction<'a>,
     today: String,
     now_secs: i64,
     ignored_urls: HashSet<String>,
-    ignored_domains: Vec<String>,
-    existing_keys: HashSet<String>,
+    ignored_domains: HashSet<String>,
+    /// Loaded lazily only if this sync batch actually inserts a new citation row.
+    existing_keys: Option<HashSet<String>>,
     stats: SyncStats,
 }
 
@@ -29,10 +52,17 @@ impl SyncBatchContext<'_> {
         CitationStore::is_ignored(url, &self.ignored_urls, &self.ignored_domains)
     }
 
-    fn alloc_cite_key(&mut self, title: &str, url: &str) -> String {
-        let key = generate_unique_cite_key(title, url, &self.existing_keys);
-        self.existing_keys.insert(key.clone());
-        key
+    fn alloc_cite_key(&mut self, title: &str, url: &str) -> Result<String, CiteError> {
+        if self.existing_keys.is_none() {
+            self.existing_keys = Some(CitationStore::load_existing_cite_keys(&self.tx)?);
+        }
+        let keys = self
+            .existing_keys
+            .as_mut()
+            .expect("existing_keys initialized directly above");
+        let key = generate_unique_cite_key(title, url, keys);
+        keys.insert(key.clone());
+        Ok(key)
     }
 
     fn finish(mut self) -> Result<SyncStats, CiteError> {
@@ -163,10 +193,10 @@ impl CitationStore {
 
     fn load_ignore_sets(
         tx: &rusqlite::Transaction<'_>,
-    ) -> Result<(HashSet<String>, Vec<String>), CiteError> {
+    ) -> Result<(HashSet<String>, HashSet<String>), CiteError> {
         let mut ignored_urls = HashSet::new();
-        let mut ignored_domains = Vec::new();
-        let mut stmt = tx.prepare("SELECT kind, pattern FROM ignored_rules")?;
+        let mut ignored_domains = HashSet::new();
+        let mut stmt = tx.prepare_cached("SELECT kind, pattern FROM ignored_rules")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         for row in rows.flatten() {
             match row.0.as_str() {
@@ -174,7 +204,10 @@ impl CitationStore {
                     ignored_urls.insert(row.1);
                 }
                 "domain" => {
-                    ignored_domains.push(row.1);
+                    let dom = normalize_domain(&row.1);
+                    if !dom.is_empty() {
+                        ignored_domains.insert(dom);
+                    }
                 }
                 _ => {}
             }
@@ -182,7 +215,11 @@ impl CitationStore {
         Ok((ignored_urls, ignored_domains))
     }
 
-    fn is_ignored(url: &str, ignored_urls: &HashSet<String>, ignored_domains: &[String]) -> bool {
+    fn is_ignored(
+        url: &str,
+        ignored_urls: &HashSet<String>,
+        ignored_domains: &HashSet<String>,
+    ) -> bool {
         if ignored_urls.contains(url) {
             return true;
         }
@@ -190,14 +227,26 @@ impl CitationStore {
             return false;
         }
         let dom = normalize_domain(url);
-        ignored_domains.iter().any(|ig| domain_matches(&dom, ig))
+        if dom.is_empty() {
+            return false;
+        }
+        let mut tail = dom.as_str();
+        loop {
+            if ignored_domains.contains(tail) {
+                return true;
+            }
+            let Some(dot) = tail.find('.') else {
+                return false;
+            };
+            tail = &tail[dot + 1..];
+        }
     }
 
     fn load_existing_cite_keys(
         tx: &rusqlite::Transaction<'_>,
     ) -> Result<HashSet<String>, CiteError> {
         let mut existing_keys = HashSet::new();
-        let mut stmt = tx.prepare("SELECT cite_key FROM citations")?;
+        let mut stmt = tx.prepare_cached("SELECT cite_key FROM citations")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         for k in rows.flatten() {
             existing_keys.insert(k);
@@ -210,14 +259,13 @@ impl CitationStore {
         let now_secs = Utc::now().timestamp();
         let tx = self.conn.transaction()?;
         let (ignored_urls, ignored_domains) = Self::load_ignore_sets(&tx)?;
-        let existing_keys = Self::load_existing_cite_keys(&tx)?;
         Ok(SyncBatchContext {
             tx,
             today,
             now_secs,
             ignored_urls,
             ignored_domains,
-            existing_keys,
+            existing_keys: None,
             stats: SyncStats {
                 inserted: 0,
                 updated: 0,
@@ -241,66 +289,94 @@ impl CitationStore {
                 continue;
             }
             let tags_json = serde_json::to_string(&item.tags).unwrap_or_else(|_| "[]".into());
-            let existing: Option<(i64, i64, String, i64)> = ctx
-                .tx
-                .query_row(
-                    "SELECT id, enriched, source, frecency FROM citations WHERE url = ?1",
-                    params![item.url],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .optional()?;
+            let existing = {
+                let mut stmt = ctx.tx.prepare_cached(
+                    "SELECT id, enriched, title, folder, firefox_tags_json,
+                            is_bookmark, source, frecency
+                     FROM citations WHERE url = ?1",
+                )?;
+                stmt.query_row(params![item.url], |r| {
+                    Ok(ExistingBookmarkRow {
+                        id: r.get(0)?,
+                        enriched: r.get(1)?,
+                        title: r.get(2)?,
+                        folder: r.get(3)?,
+                        tags_json: r.get(4)?,
+                        is_bookmark: r.get(5)?,
+                        source: r.get(6)?,
+                        frecency: r.get(7)?,
+                    })
+                })
+                .optional()?
+            };
 
-            if let Some((id, enriched, old_source, old_frecency)) = existing {
-                let new_source = if old_source == "history" || old_source == "both" {
+            if let Some(old) = existing {
+                let new_source = if old.source == "history" || old.source == "both" {
                     SourceKind::Both.as_db_str()
                 } else {
                     SourceKind::Bookmark.as_db_str()
                 };
-                let new_frecency = old_frecency.max(250);
-                if enriched == 0 {
-                    ctx.tx.execute(
+                let new_frecency = old.frecency.max(250);
+                let title_changed = old.enriched == 0 && old.title != item.title;
+                let changed = title_changed
+                    || old.folder != item.folder
+                    || old.tags_json != tags_json
+                    || old.is_bookmark != 1
+                    || old.source != new_source
+                    || old.frecency != new_frecency;
+                if !changed {
+                    continue;
+                }
+                if old.enriched == 0 {
+                    let mut stmt = ctx.tx.prepare_cached(
                         "UPDATE citations
                          SET title = ?1, folder = ?2, firefox_tags_json = ?3,
                              is_bookmark = 1, source = ?4, frecency = ?5
                          WHERE id = ?6",
-                        params![
-                            item.title,
-                            item.folder,
-                            tags_json,
-                            new_source,
-                            new_frecency,
-                            id
-                        ],
                     )?;
+                    stmt.execute(params![
+                        item.title,
+                        item.folder,
+                        tags_json,
+                        new_source,
+                        new_frecency,
+                        old.id
+                    ])?;
                 } else {
-                    ctx.tx.execute(
+                    let mut stmt = ctx.tx.prepare_cached(
                         "UPDATE citations
                          SET folder = ?1, firefox_tags_json = ?2,
                              is_bookmark = 1, source = ?3, frecency = ?4
                          WHERE id = ?5",
-                        params![item.folder, tags_json, new_source, new_frecency, id],
                     )?;
+                    stmt.execute(params![
+                        item.folder,
+                        tags_json,
+                        new_source,
+                        new_frecency,
+                        old.id
+                    ])?;
                 }
                 ctx.stats.updated += 1;
             } else {
-                let key = ctx.alloc_cite_key(&item.title, &item.url);
-                let frecency = compute_frecency(1, item.date_added_secs, ctx.now_secs, true);
-                ctx.tx.execute(
+                let key = ctx.alloc_cite_key(&item.title, &item.url)?;
+                let frecency = compute_frecency(1, item.date_added_secs, ctx.now_secs, true).max(250);
+                let mut stmt = ctx.tx.prepare_cached(
                     "INSERT INTO citations
                      (cite_key, title, url, folder, firefox_tags_json, accessed_at,
                       is_bookmark, visit_count, last_visit_secs, frecency, source)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, ?7, ?8, 'bookmark')",
-                    params![
-                        key,
-                        item.title,
-                        item.url,
-                        item.folder,
-                        tags_json,
-                        ctx.today,
-                        item.date_added_secs.max(0),
-                        frecency
-                    ],
                 )?;
+                stmt.execute(params![
+                    key,
+                    item.title,
+                    item.url,
+                    item.folder,
+                    tags_json,
+                    ctx.today,
+                    item.date_added_secs.max(0),
+                    frecency
+                ])?;
                 ctx.stats.inserted += 1;
             }
         }
@@ -421,76 +497,102 @@ impl CitationStore {
             }
 
             let title = item.title.trim();
-            let existing: Option<(i64, i64, i64, i64, i64, i64)> = ctx
-                .tx
-                .query_row(
-                    "SELECT id, enriched, is_bookmark, visit_count, last_visit_secs, frecency
+            let existing = {
+                let mut stmt = ctx.tx.prepare_cached(
+                    "SELECT id, enriched, is_bookmark, title, visit_count,
+                            last_visit_secs, frecency, source
                      FROM citations WHERE url = ?1",
-                    params![item.url],
-                    |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get(3)?,
-                            r.get(4)?,
-                            r.get(5)?,
-                        ))
-                    },
-                )
-                .optional()?;
+                )?;
+                stmt.query_row(params![item.url], |r| {
+                    Ok(ExistingHistoryRow {
+                        id: r.get(0)?,
+                        enriched: r.get(1)?,
+                        is_bookmark: r.get(2)?,
+                        title: r.get(3)?,
+                        visit_count: r.get(4)?,
+                        last_visit_secs: r.get(5)?,
+                        frecency: r.get(6)?,
+                        source: r.get(7)?,
+                    })
+                })
+                .optional()?
+            };
 
-            if let Some((id, enriched, is_bm, old_vc, old_last, old_frec)) = existing {
-                let new_vc = (old_vc.max(0) as u32).max(item.visit_count);
-                let new_last = old_last.max(item.last_visit_secs);
-                let computed_frec = compute_frecency(new_vc, new_last, ctx.now_secs, is_bm != 0);
-                let new_frec = old_frec.max(item.frecency).max(computed_frec);
-                let new_source = if is_bm != 0 {
+            if let Some(old) = existing {
+                let new_vc = (old.visit_count.max(0) as u32).max(item.visit_count);
+                let new_last = old.last_visit_secs.max(item.last_visit_secs);
+                let computed_frec =
+                    compute_frecency(new_vc, new_last, ctx.now_secs, old.is_bookmark != 0);
+                let new_frec = old.frecency.max(item.frecency).max(computed_frec);
+                let new_source = if old.is_bookmark != 0 {
                     SourceKind::Both.as_db_str()
                 } else {
                     SourceKind::History.as_db_str()
                 };
-                if enriched == 0 && is_bm == 0 {
-                    ctx.tx.execute(
+                let title_changed =
+                    old.enriched == 0 && old.is_bookmark == 0 && old.title != title;
+                let changed = title_changed
+                    || i64::from(new_vc) != old.visit_count
+                    || new_last != old.last_visit_secs
+                    || new_frec != old.frecency
+                    || old.source != new_source;
+                if !changed {
+                    continue;
+                }
+                if old.enriched == 0 && old.is_bookmark == 0 {
+                    let mut stmt = ctx.tx.prepare_cached(
                         "UPDATE citations
                          SET title = ?1, visit_count = ?2, last_visit_secs = ?3,
                              frecency = ?4, source = ?5
                          WHERE id = ?6",
-                        params![title, i64::from(new_vc), new_last, new_frec, new_source, id],
                     )?;
+                    stmt.execute(params![
+                        title,
+                        i64::from(new_vc),
+                        new_last,
+                        new_frec,
+                        new_source,
+                        old.id
+                    ])?;
                 } else {
-                    ctx.tx.execute(
+                    let mut stmt = ctx.tx.prepare_cached(
                         "UPDATE citations
                          SET visit_count = ?1, last_visit_secs = ?2,
                              frecency = ?3, source = ?4
                          WHERE id = ?5",
-                        params![i64::from(new_vc), new_last, new_frec, new_source, id],
                     )?;
+                    stmt.execute(params![
+                        i64::from(new_vc),
+                        new_last,
+                        new_frec,
+                        new_source,
+                        old.id
+                    ])?;
                 }
                 ctx.stats.updated += 1;
             } else {
-                let key = ctx.alloc_cite_key(title, &item.url);
+                let key = ctx.alloc_cite_key(title, &item.url)?;
                 let frec = item.frecency.max(compute_frecency(
                     item.visit_count,
                     item.last_visit_secs,
                     ctx.now_secs,
                     false,
                 ));
-                ctx.tx.execute(
+                let mut stmt = ctx.tx.prepare_cached(
                     "INSERT INTO citations
                      (cite_key, title, url, folder, firefox_tags_json, accessed_at,
                       is_bookmark, visit_count, last_visit_secs, frecency, source)
                      VALUES (?1, ?2, ?3, '', '[]', ?4, 0, ?5, ?6, ?7, 'history')",
-                    params![
-                        key,
-                        title,
-                        item.url,
-                        ctx.today,
-                        i64::from(item.visit_count.max(1)),
-                        item.last_visit_secs.max(0),
-                        frec
-                    ],
                 )?;
+                stmt.execute(params![
+                    key,
+                    title,
+                    item.url,
+                    ctx.today,
+                    i64::from(item.visit_count.max(1)),
+                    item.last_visit_secs.max(0),
+                    frec
+                ])?;
                 ctx.stats.inserted += 1;
             }
         }

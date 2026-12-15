@@ -52,7 +52,7 @@ pub struct FormattedBibEntry {
 }
 
 /// Complete formatted citation state for an entire document.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FormattedDocumentCitations {
     /// Inline WYSIWYG display string aligned 1:1 with the input `occurrences` slice.
     pub inline_labels: Vec<String>,

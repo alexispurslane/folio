@@ -21,7 +21,7 @@ pub use link_target::{
 };
 pub use projection::{
     DisplayProjection, EntityTagSpan, InlineObject, ProjectedCitationSpan, ProjectedLinkSpan,
-    RunStyle, StyledRun, project_block, project_block_data,
+    RunStyle, StyledRun, project_block, project_block_data, project_block_data_with_offsets,
 };
 
 use crate::block_eval::BlockEvalPool;
@@ -240,6 +240,39 @@ pub fn parse_block(block_text: &str) -> ParsedBlock {
     }
 }
 
+/// Builds the canonical locator-qualified citation signature (`key@locator;...`).
+pub fn citation_full_sig(items: &[CitationToken]) -> String {
+    items
+        .iter()
+        .map(|i| match &i.locator {
+            Some(loc) => format!("{}@{loc}", i.key),
+            None => i.key.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// Builds the per-occurrence inline citation label map key (`#{block_idx}:{byte_start}:{full_sig}`).
+pub fn citation_occurrence_label_key(block_idx: usize, byte_start: usize, full_sig: &str) -> String {
+    format!("#{block_idx}:{byte_start}:{full_sig}")
+}
+
+/// Resolves a citation span's formatted inline display label for a specific occurrence
+/// `(block_idx, byte_start)`, falling back to locator-qualified and bare key signatures.
+pub fn resolve_citation_label_at(
+    block_idx: usize,
+    byte_start: usize,
+    items: &[CitationToken],
+    labels: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    let full_sig = citation_full_sig(items);
+    let occ_key = citation_occurrence_label_key(block_idx, byte_start, &full_sig);
+    if let Some(label) = labels.get(&occ_key) {
+        return Some(label.clone());
+    }
+    resolve_citation_label(items, labels)
+}
+
 /// Resolves a citation span's formatted inline display label from a precomputed key map,
 /// checking the locator-qualified signature (`key@locator;...`) first and falling back to
 /// bare citation keys (`key;...`).
@@ -247,14 +280,7 @@ pub fn resolve_citation_label(
     items: &[CitationToken],
     labels: &std::collections::HashMap<String, String>,
 ) -> Option<String> {
-    let full_sig: String = items
-        .iter()
-        .map(|i| match &i.locator {
-            Some(loc) => format!("{}@{loc}", i.key),
-            None => i.key.clone(),
-        })
-        .collect::<Vec<_>>()
-        .join(";");
+    let full_sig = citation_full_sig(items);
     if let Some(label) = labels.get(&full_sig) {
         return Some(label.clone());
     }

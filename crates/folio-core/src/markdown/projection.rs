@@ -345,6 +345,20 @@ pub fn project_block<F>(
 where
     F: Fn(&[CitationToken]) -> Option<String>,
 {
+    project_block_with_offsets(block_text, parsed, cursor_in_block, |_byte_start, items| {
+        resolve_citation(items)
+    })
+}
+
+fn project_block_with_offsets<F>(
+    block_text: &str,
+    parsed: &ParsedBlock,
+    cursor_in_block: Option<usize>,
+    resolve_citation: F,
+) -> DisplayProjection
+where
+    F: Fn(usize, &[CitationToken]) -> Option<String>,
+{
     let base_style = match parsed.kind {
         BlockKind::Heading { level, .. } => RunStyle::default()
             .with_heading_level(level)
@@ -374,14 +388,14 @@ where
 }
 
 /// Projects one typed `BlockData` into cursor-contextual WYSIWYG inline display text,
-/// styled runs, and bidirectional raw-to-display byte maps.
-pub fn project_block_data<F>(
+/// passing each citation span's raw byte start offset to `resolve_citation`.
+pub fn project_block_data_with_offsets<F>(
     data: &BlockData,
     cursor_in_block: Option<usize>,
     resolve_citation: F,
 ) -> DisplayProjection
 where
-    F: Fn(&[CitationToken]) -> Option<String>,
+    F: Fn(usize, &[CitationToken]) -> Option<String>,
 {
     match data {
         BlockData::Divider | BlockData::DocumentMetadata(_) => DisplayProjection {
@@ -410,7 +424,7 @@ where
             };
             // Always project bibliography entries cleanly (hiding `*` italic markers) so
             // scholarly titles display in print italics even if clicked.
-            project_block(&text, &parsed, None, resolve_citation)
+            project_block_with_offsets(&text, &parsed, None, resolve_citation)
         }
         BlockData::Heading { level, .. } => {
             let text = data.editable_text();
@@ -421,7 +435,7 @@ where
                 },
                 inlines: parse_inlines(&text, 0),
             };
-            project_block(&text, &parsed, cursor_in_block, resolve_citation)
+            project_block_with_offsets(&text, &parsed, cursor_in_block, resolve_citation)
         }
         BlockData::Text { .. }
         | BlockData::BulletItem { .. }
@@ -434,7 +448,8 @@ where
                 kind: BlockKind::Paragraph,
                 inlines: parse_inlines(&text, 0),
             };
-            let proj = project_block(&text, &parsed, cursor_in_block, resolve_citation);
+            let proj =
+                project_block_with_offsets(&text, &parsed, cursor_in_block, resolve_citation);
             crate::document::script_md::apply_script_projection(
                 data.script_kind(),
                 &text,
@@ -443,6 +458,21 @@ where
             )
         }
     }
+}
+
+/// Projects one typed `BlockData` into cursor-contextual WYSIWYG inline display text,
+/// styled runs, and bidirectional raw-to-display byte maps.
+pub fn project_block_data<F>(
+    data: &BlockData,
+    cursor_in_block: Option<usize>,
+    resolve_citation: F,
+) -> DisplayProjection
+where
+    F: Fn(&[CitationToken]) -> Option<String>,
+{
+    project_block_data_with_offsets(data, cursor_in_block, |_byte_start, items| {
+        resolve_citation(items)
+    })
 }
 
 fn verbatim_projection(text: &str, style: RunStyle) -> DisplayProjection {
@@ -560,7 +590,7 @@ impl<'a> ProjectionBuilder<'a> {
         span: &InlineSpan,
         cursor_in_block: Option<usize>,
         base_style: RunStyle,
-        resolve_citation: &dyn Fn(&[CitationToken]) -> Option<String>,
+        resolve_citation: &dyn Fn(usize, &[CitationToken]) -> Option<String>,
     ) {
         let cursor_inside =
             cursor_in_block.is_some_and(|c| span.raw_range.start <= c && c <= span.raw_range.end);
@@ -621,7 +651,7 @@ impl<'a> ProjectionBuilder<'a> {
                 }
             }
             InlineKind::Citation { items } => {
-                let resolved = resolve_citation(items).unwrap_or_else(|| {
+                let resolved = resolve_citation(span.raw_range.start, items).unwrap_or_else(|| {
                     let keys: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
                     format!("({})", keys.join("; "))
                 });

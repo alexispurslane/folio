@@ -283,7 +283,7 @@ fn reads_chromium_history_bookmarks_and_favicons_safely_while_wal_writer_holds_o
     let fav_path = profile.join("Favicons");
 
     let hist = read_chromium_history_wal_safe(&history_path).expect("read History WAL-safe");
-    assert_eq!(hist.len(), 2);
+    assert_eq!(hist.len(), 1, "hidden history rows must be excluded in SQL");
     let visible = hist
         .iter()
         .find(|h| h.url.contains("phenomenology"))

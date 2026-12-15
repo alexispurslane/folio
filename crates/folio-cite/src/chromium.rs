@@ -3,7 +3,10 @@
 
 use crate::favicon::collect_favicons_from_query;
 use crate::model::{CiteError, RawFirefoxBookmark, RawHistoryEntry};
-use crate::sqlite_snapshot::{open_sqlite_snapshot, table_columns};
+use crate::sqlite_snapshot::{
+    MAX_BROWSER_HISTORY_ROWS, MAX_CHROMIUM_BOOKMARKS_BYTES, build_history_where_clause,
+    open_sqlite_snapshot, read_regular_file_to_string_capped, table_columns,
+};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -182,17 +185,14 @@ pub fn read_chromium_history_wal_safe(
     } else {
         "0"
     };
-    let where_clause = if cols.contains("visit_count") {
-        "WHERE url IS NOT NULL AND COALESCE(visit_count, 0) > 0"
-    } else {
-        "WHERE url IS NOT NULL"
-    };
+    let where_clause = build_history_where_clause(&cols);
 
     let sql = format!(
         "SELECT url, COALESCE(title, ''), {visit_col}, {typed_col}, {last_col}, {hidden_col}
          FROM urls
-         {where_clause}
-         ORDER BY {last_col} DESC"
+         WHERE {where_clause}
+         ORDER BY {last_col} DESC
+         LIMIT {MAX_BROWSER_HISTORY_ROWS}"
     );
 
     let mut stmt = conn.prepare(&sql)?;
@@ -217,9 +217,9 @@ pub fn read_chromium_history_wal_safe(
     Ok(rows.flatten().collect())
 }
 
-/// Parses bookmarks from a Chromium `Bookmarks` JSON file.
+/// Parses bookmarks from a Chromium `Bookmarks` JSON file (rejecting symlinks and oversized files).
 pub fn read_chromium_bookmarks(bookmarks_json: &Path) -> Result<Vec<RawFirefoxBookmark>, CiteError> {
-    let raw = fs::read_to_string(bookmarks_json)?;
+    let raw = read_regular_file_to_string_capped(bookmarks_json, MAX_CHROMIUM_BOOKMARKS_BYTES)?;
     parse_chromium_bookmarks_json(&raw)
 }
 
@@ -333,7 +333,8 @@ fn visit_bookmark_node(
 pub fn read_chromium_favicons_wal_safe(
     favicons_sqlite: &Path,
 ) -> Result<Vec<(String, Vec<u8>)>, CiteError> {
-    if !favicons_sqlite.is_file() {
+    if matches!(fs::symlink_metadata(favicons_sqlite), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
         return Ok(Vec::new());
     }
     let (_tmp, conn) = open_sqlite_snapshot(favicons_sqlite, "Favicons")?;

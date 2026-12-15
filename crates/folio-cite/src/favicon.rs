@@ -83,7 +83,8 @@ pub(crate) fn collect_favicons_from_query(
 pub fn read_firefox_favicons_wal_safe(
     favicons_sqlite: &Path,
 ) -> Result<Vec<(String, Vec<u8>)>, CiteError> {
-    if !favicons_sqlite.is_file() {
+    if matches!(std::fs::symlink_metadata(favicons_sqlite), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
         return Ok(Vec::new());
     }
     let (_tmp, conn) = open_sqlite_snapshot(favicons_sqlite, "favicons.sqlite")?;

@@ -7,8 +7,8 @@ use crate::render_list::{
     citation_popup_rect, right_align_paragraph,
 };
 use folio_core::{
-    BlockData, DocPos, DocumentBuffer, DocumentSnapshot, EditorCommand, project_block_data,
-    resolve_citation_label,
+    BlockData, DocPos, DocumentBuffer, DocumentSnapshot, EditorCommand,
+    project_block_data_with_offsets, resolve_citation_label_at,
 };
 use folio_typo::{
     AlignmentMode, ArticleFont, BlockCacheKey, TypographyConfig, clamped_frame_typography,
@@ -200,16 +200,20 @@ pub(super) fn hit_test_pos_in_tab(
         if let Some(hit) = services.block_cache.lookup_shaped(key) {
             hit
         } else {
-            let p = Arc::new(project_block_data(data, None, |items| {
-                resolve_citation_label(items, &labels)
-            }));
+            let p = Arc::new(project_block_data_with_offsets(
+                data,
+                None,
+                |byte_start, items| resolve_citation_label_at(block_idx, byte_start, items, &labels),
+            ));
             let l = layout_engine.layout_projection_cached(&p, &geom.typo);
             (p, l)
         }
     } else {
-        let p = Arc::new(project_block_data(data, cursor_in_block, |items| {
-            resolve_citation_label(items, &labels)
-        }));
+        let p = Arc::new(project_block_data_with_offsets(
+            data,
+            cursor_in_block,
+            |byte_start, items| resolve_citation_label_at(block_idx, byte_start, items, &labels),
+        ));
         let l = layout_engine.layout_projection_cached(&p, &geom.typo);
         (p, l)
     };
@@ -246,8 +250,8 @@ pub(super) fn move_visual_vertical_in_tab(
     let snap = doc.snapshot();
     let cur_geom = resolve_hit_test_block_geom(&snap, cur.block, &frame_typo, true);
     let cur_data = &snap.block(cur.block).data;
-    let proj = project_block_data(cur_data, Some(cur.offset), |items| {
-        resolve_citation_label(items, &labels)
+    let proj = project_block_data_with_offsets(cur_data, Some(cur.offset), |byte_start, items| {
+        resolve_citation_label_at(cur.block, byte_start, items, &labels)
     });
     let raw_laid = layout_engine.layout_projection_cached(&proj, &cur_geom.typo);
     let laid = match cur_geom.right_align_width {
@@ -279,8 +283,8 @@ pub(super) fn move_visual_vertical_in_tab(
 
     let next_geom = resolve_hit_test_block_geom(&snap, next_block, &frame_typo, true);
     let next_data = &snap.block(next_block).data;
-    let next_proj = project_block_data(next_data, Some(0), |items| {
-        resolve_citation_label(items, &labels)
+    let next_proj = project_block_data_with_offsets(next_data, Some(0), |byte_start, items| {
+        resolve_citation_label_at(next_block, byte_start, items, &labels)
     });
     let next_raw_laid = layout_engine.layout_projection_cached(&next_proj, &next_geom.typo);
     let next_laid = match next_geom.right_align_width {

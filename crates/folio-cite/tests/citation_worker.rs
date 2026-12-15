@@ -409,16 +409,28 @@ fn citation_worker_library_update_buffer_swap_and_close_doc_lifecycle() {
     assert!(!cache.block_has_citations(d2_gen0, 20, d2_ver, || true));
 
     // Update citation metadata where ONLY publisher changes (inline label stays identical) and
-    // notify library updated -> force_emit must still bump labels_epoch and notify hooks!
+    // notify library updated -> formatted bibliography updates and publishes, while labels_epoch
+    // stays unchanged so prose shaping caches are not needlessly invalidated.
     let epoch_before = cache.labels_epoch();
+    let rev_before = cache.revision();
     let mut pub_only = sample_citation("smith2020", "Alice Smith", "Book One");
     pub_only.publisher = Some("University Press Revised".into());
     index.store(Arc::new(CitationSearchIndex::build(vec![pub_only])));
     worker.notify_library_updated();
     wait_idle(&worker);
     assert!(
-        cache.labels_epoch() > epoch_before,
-        "notify_library_updated must force-emit labels_epoch even when inline label text is unchanged"
+        cache.revision() > rev_before
+            && cache
+                .doc_output(10)
+                .formatted
+                .managed_markdown
+                .contains("University Press Revised"),
+        "notify_library_updated must republish updated bibliography when publisher changes"
+    );
+    assert_eq!(
+        cache.labels_epoch(),
+        epoch_before,
+        "publisher-only metadata change must not bump labels_epoch when inline labels did not change"
     );
 
     // Also update author name so cited_authors updates cleanly.

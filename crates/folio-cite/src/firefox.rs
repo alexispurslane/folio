@@ -3,7 +3,9 @@
 
 use crate::local_watcher::{LocalBrowserProfile, LocalBrowserWatcher};
 use crate::model::{CiteError, RawFirefoxBookmark, RawHistoryEntry};
-use crate::sqlite_snapshot::{open_sqlite_snapshot, table_columns};
+use crate::sqlite_snapshot::{
+    MAX_BROWSER_HISTORY_ROWS, build_history_where_clause, open_sqlite_snapshot, table_columns,
+};
 use rusqlite::Connection;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -123,8 +125,9 @@ pub fn read_firefox_places_wal_safe(
     Ok((bookmarks, history))
 }
 
-/// Reads bookmarks from Firefox's `places.sqlite` by copying `places.sqlite`, `-wal`, and `-shm`
-/// to an isolated temporary directory first so a running Firefox instance is never locked.
+/// Reads bookmarks from Firefox's `places.sqlite` by copying `places.sqlite` and its
+/// `-wal`/`-journal` companions to an isolated temporary directory first so a running Firefox
+/// instance is never locked.
 pub fn read_firefox_bookmarks_wal_safe(
     places_sqlite: &Path,
 ) -> Result<Vec<RawFirefoxBookmark>, CiteError> {
@@ -279,17 +282,14 @@ fn query_history(conn: &Connection) -> Result<Vec<RawHistoryEntry>, CiteError> {
     } else {
         "0"
     };
-    let where_clause = if cols.contains("visit_count") {
-        "WHERE url IS NOT NULL AND COALESCE(visit_count, 0) > 0"
-    } else {
-        "WHERE url IS NOT NULL"
-    };
+    let where_clause = build_history_where_clause(&cols);
 
     let sql = format!(
         "SELECT url, COALESCE(title, ''), {visit_col}, {last_col}, {frec_col}, {hidden_col}
          FROM moz_places
-         {where_clause}
-         ORDER BY {frec_col} DESC, {last_col} DESC"
+         WHERE {where_clause}
+         ORDER BY {frec_col} DESC, {last_col} DESC
+         LIMIT {MAX_BROWSER_HISTORY_ROWS}"
     );
 
     let mut stmt = conn.prepare(&sql)?;

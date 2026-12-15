@@ -1,15 +1,33 @@
 //! Lock-free `nucleo-matcher` fuzzy search index over synced Firefox bookmarks and archived
 //! browser history with bookmark, frecency, and cited-in-document ranking boosts.
+//!
+//! Uses an immutable `Arc<CitationIndexBase>` plus a lightweight `Arc<CitationIndexOverlay>` so
+//! incremental mutations (`with_added_entry`, `with_patched_key`, `with_updated_doc_usages`,
+//! `with_removed_url`, `with_removed_domain`) never deep-clone 50,000+ base entries, and runs
+//! fuzzy queries over large archives in parallel on `folio_core::BlockEvalPool::global()` with
+//! thread-local `Matcher` reuse.
 
 use crate::enrich::ManualCitationLink;
 use crate::filter::{domain_matches, normalize_domain};
 use crate::model::{BookmarkCitation, LibraryFilter, MetadataUpdate, SourceKind};
 use crate::store::build_manual_citation_record_with;
 use chrono::Utc;
+use folio_core::BlockEvalPool;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::ops::Range;
+use std::sync::Arc;
+
+/// Minimum base entry count before `search_filtered` fans out across `BlockEvalPool::global()`.
+const PARALLEL_SEARCH_THRESHOLD: usize = 10_000;
+
+thread_local! {
+    static THREAD_MATCHER: RefCell<(Matcher, Vec<char>)> =
+        RefCell::new((Matcher::new(Config::DEFAULT), Vec::with_capacity(256)));
+}
 
 /// One ranked fuzzy autocomplete or library search result.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,21 +46,109 @@ pub struct SearchHit {
     pub score: u32,
 }
 
-/// Immutable in-memory search snapshot suitable for zero-lock swapping via `ArcSwap`.
-#[derive(Debug, Clone, Default)]
-pub struct CitationSearchIndex {
+#[derive(Debug, Clone)]
+struct IndexedEntry {
+    entry: BookmarkCitation,
+    haystack: String,
+    boost: u32,
+}
+
+impl IndexedEntry {
+    fn new(entry: BookmarkCitation, now_secs: i64) -> Self {
+        let haystack = build_haystack(&entry);
+        let boost = compute_entry_boost(&entry, now_secs);
+        Self {
+            entry,
+            haystack,
+            boost,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct CitationIndexBase {
     entries: Vec<BookmarkCitation>,
     /// O(1) lock-free lookup table mapping `cite_key -> index in entries`.
     by_key: HashMap<String, usize>,
     /// O(1) lock-free lookup table mapping trailing-slash-normalized `url -> index in entries`.
     by_url: HashMap<String, usize>,
-    /// Pre-concatenated searchable haystacks (`title + url + authors + container + doi + folder + tags`)
-    /// so queries perform zero string allocations per item.
+    /// Pre-concatenated searchable haystacks (`title + url + authors + container + doi + folder + tags`).
     haystacks: Vec<String>,
     /// Precomputed ranking boost per item (cited + bookmark + frecency/recency).
     boosts: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CitationIndexOverlay {
+    /// Patched or usage-updated base entries keyed by base index.
+    overrides: HashMap<usize, Arc<IndexedEntry>>,
+    /// Base indices hidden by `with_removed_url` or `with_removed_domain`.
+    removed: HashSet<usize>,
+    /// Incrementally added entries appended after `base`.
+    added: Vec<Arc<IndexedEntry>>,
+    added_by_key: HashMap<String, usize>,
+    added_by_url: HashMap<String, usize>,
+    /// Reverse index `doc_tag -> set of cite_keys` so `with_updated_doc_usages` runs in O(K).
+    by_doc_tag: HashMap<String, HashSet<String>>,
     bookmarks_count: usize,
     history_count: usize,
+}
+
+impl CitationIndexOverlay {
+    fn record_doc_tags(&mut self, entry: &BookmarkCitation) {
+        for tag in &entry.used_in_docs {
+            self.by_doc_tag
+                .entry(tag.clone())
+                .or_default()
+                .insert(entry.cite_key.clone());
+        }
+    }
+
+    fn unrecord_doc_tags(&mut self, entry: &BookmarkCitation) {
+        for tag in &entry.used_in_docs {
+            if let Some(set) = self.by_doc_tag.get_mut(tag) {
+                set.remove(&entry.cite_key);
+                if set.is_empty() {
+                    self.by_doc_tag.remove(tag);
+                }
+            }
+        }
+    }
+
+    fn adjust_counts(&mut self, entry: &BookmarkCitation, add: bool) {
+        if entry.is_bookmark {
+            if add {
+                self.bookmarks_count += 1;
+            } else {
+                self.bookmarks_count = self.bookmarks_count.saturating_sub(1);
+            }
+        }
+        if matches!(entry.source, SourceKind::History | SourceKind::Both) {
+            if add {
+                self.history_count += 1;
+            } else {
+                self.history_count = self.history_count.saturating_sub(1);
+            }
+        }
+    }
+
+    fn rebuild_added_maps(&mut self) {
+        self.added_by_key.clear();
+        self.added_by_url.clear();
+        for (idx, item) in self.added.iter().enumerate() {
+            self.added_by_key.insert(item.entry.cite_key.clone(), idx);
+            self.added_by_url
+                .entry(normalize_url_key(&item.entry.url))
+                .or_insert(idx);
+        }
+    }
+}
+
+/// Immutable in-memory search snapshot suitable for zero-lock swapping via `ArcSwap`.
+#[derive(Debug, Clone, Default)]
+pub struct CitationSearchIndex {
+    base: Arc<CitationIndexBase>,
+    overlay: Arc<CitationIndexOverlay>,
 }
 
 impl CitationSearchIndex {
@@ -61,20 +167,15 @@ impl CitationSearchIndex {
                 .then_with(|| b.id.cmp(&a.id))
         });
 
-        let mut bookmarks_count = 0usize;
-        let mut history_count = 0usize;
+        let mut overlay = CitationIndexOverlay::default();
         let mut by_key = HashMap::with_capacity(entries.len());
         let mut by_url = HashMap::with_capacity(entries.len());
         let mut haystacks = Vec::with_capacity(entries.len());
         let mut boosts = Vec::with_capacity(entries.len());
 
         for (idx, e) in entries.iter().enumerate() {
-            if e.is_bookmark {
-                bookmarks_count += 1;
-            }
-            if matches!(e.source, SourceKind::History | SourceKind::Both) {
-                history_count += 1;
-            }
+            overlay.adjust_counts(e, true);
+            overlay.record_doc_tags(e);
             by_key.insert(e.cite_key.clone(), idx);
             by_url.entry(normalize_url_key(&e.url)).or_insert(idx);
             haystacks.push(build_haystack(e));
@@ -82,67 +183,115 @@ impl CitationSearchIndex {
         }
 
         Self {
-            entries,
-            by_key,
-            by_url,
-            haystacks,
-            boosts,
-            bookmarks_count,
-            history_count,
+            base: Arc::new(CitationIndexBase {
+                entries,
+                by_key,
+                by_url,
+                haystacks,
+                boosts,
+            }),
+            overlay: Arc::new(overlay),
+        }
+    }
+
+    fn base_entry(&self, idx: usize) -> Option<&BookmarkCitation> {
+        if self.overlay.removed.contains(&idx) {
+            return None;
+        }
+        self.overlay
+            .overrides
+            .get(&idx)
+            .map(|o| &o.entry)
+            .or_else(|| self.base.entries.get(idx))
+    }
+
+    fn entry_at(&self, index: usize) -> Option<&BookmarkCitation> {
+        if index < self.base.entries.len() {
+            self.base_entry(index)
+        } else {
+            self.overlay
+                .added
+                .get(index - self.base.entries.len())
+                .map(|a| &a.entry)
         }
     }
 
     /// O(1) lock-free citation lookup by `cite_key`.
     pub fn get_by_key(&self, cite_key: &str) -> Option<&BookmarkCitation> {
-        let &idx = self.by_key.get(cite_key)?;
-        self.entries.get(idx)
+        if let Some(&a_idx) = self.overlay.added_by_key.get(cite_key) {
+            return self.overlay.added.get(a_idx).map(|a| &a.entry);
+        }
+        let &idx = self.base.by_key.get(cite_key)?;
+        self.base_entry(idx)
     }
 
     /// O(1) lock-free citation lookup by URL (ignoring leading/trailing whitespace and trailing `/`).
     pub fn get_by_url(&self, url: &str) -> Option<&BookmarkCitation> {
-        let &idx = self.by_url.get(&normalize_url_key(url))?;
-        self.entries.get(idx)
+        let key = normalize_url_key(url);
+        if let Some(&a_idx) = self.overlay.added_by_url.get(&key) {
+            return self.overlay.added.get(a_idx).map(|a| &a.entry);
+        }
+        let &idx = self.base.by_url.get(&key)?;
+        self.base_entry(idx)
     }
 
     /// Returns a `SearchHit` for an exact URL already present in the library, if any.
     pub fn hit_by_url(&self, url: &str) -> Option<SearchHit> {
-        let &idx = self.by_url.get(&normalize_url_key(url))?;
-        let entry = self.entries.get(idx)?;
+        let key = normalize_url_key(url);
+        if let Some(&a_idx) = self.overlay.added_by_url.get(&key) {
+            let item = self.overlay.added.get(a_idx)?;
+            return Some(hit_from_entry(
+                self.base.entries.len() + a_idx,
+                &item.entry,
+                u32::MAX,
+            ));
+        }
+        let &idx = self.base.by_url.get(&key)?;
+        let entry = self.base_entry(idx)?;
         Some(hit_from_entry(idx, entry, u32::MAX))
     }
 
     /// Builds a new `BookmarkCitation` for a manually typed/pasted link with an O(1) collision-free
-    /// `cite_key` probe against `by_key` (zero full-library key set copies on keystrokes).
+    /// `cite_key` probe against the live index (zero full-library key set copies on keystrokes).
     pub fn build_manual_record(&self, link: &ManualCitationLink) -> BookmarkCitation {
-        build_manual_citation_record_with(link, |k| self.by_key.contains_key(k))
+        build_manual_citation_record_with(link, |k| self.get_by_key(k).is_some())
     }
 
     /// Returns all currently indexed `cite_key` values for collision-free key generation.
     pub fn existing_keys(&self) -> HashSet<String> {
-        self.by_key.keys().cloned().collect()
+        let mut keys = HashSet::with_capacity(self.len());
+        for (idx, e) in self.base.entries.iter().enumerate() {
+            if !self.overlay.removed.contains(&idx) {
+                keys.insert(e.cite_key.clone());
+            }
+        }
+        for item in &self.overlay.added {
+            keys.insert(item.entry.cite_key.clone());
+        }
+        keys
     }
 
-    /// Returns a cloned snapshot with `entry` inserted (or untouched if its key/URL already exists).
+    /// Returns a new snapshot sharing `base` with `entry` inserted in the lightweight overlay
+    /// (or untouched if its key or URL already exists).
     pub fn with_added_entry(&self, entry: BookmarkCitation) -> Self {
         let url_key = normalize_url_key(&entry.url);
-        if self.by_key.contains_key(&entry.cite_key) || self.by_url.contains_key(&url_key) {
+        if self.get_by_key(&entry.cite_key).is_some() || self.get_by_url(&entry.url).is_some() {
             return self.clone();
         }
         let now_secs = Utc::now().timestamp();
-        let mut next = self.clone();
-        let idx = next.entries.len();
-        if entry.is_bookmark {
-            next.bookmarks_count += 1;
+        let mut next_overlay = (*self.overlay).clone();
+        let a_idx = next_overlay.added.len();
+        next_overlay.adjust_counts(&entry, true);
+        next_overlay.record_doc_tags(&entry);
+        next_overlay.added_by_key.insert(entry.cite_key.clone(), a_idx);
+        next_overlay.added_by_url.insert(url_key, a_idx);
+        next_overlay
+            .added
+            .push(Arc::new(IndexedEntry::new(entry, now_secs)));
+        Self {
+            base: Arc::clone(&self.base),
+            overlay: Arc::new(next_overlay),
         }
-        if matches!(entry.source, SourceKind::History | SourceKind::Both) {
-            next.history_count += 1;
-        }
-        next.by_key.insert(entry.cite_key.clone(), idx);
-        next.by_url.insert(url_key, idx);
-        next.haystacks.push(build_haystack(&entry));
-        next.boosts.push(compute_entry_boost(&entry, now_secs));
-        next.entries.push(entry);
-        next
     }
 
     /// Builds a map containing only the requested `cite_keys` with zero SQLite access.
@@ -161,76 +310,225 @@ impl CitationSearchIndex {
         out
     }
 
-    /// Returns a cloned snapshot with `patch` applied to one `cite_key` (no SQLite scan needed).
+    /// Returns a new snapshot sharing `base` with `patch` applied to one `cite_key` in O(1).
     pub fn with_patched_key(&self, cite_key: &str, patch: &MetadataUpdate) -> Option<Self> {
-        let &idx = self.by_key.get(cite_key)?;
-        let mut next = self.clone();
-        next.entries[idx].apply_patch(patch);
-        next.haystacks[idx] = build_haystack(&next.entries[idx]);
-        Some(next)
+        let now_secs = Utc::now().timestamp();
+        if let Some(&a_idx) = self.overlay.added_by_key.get(cite_key) {
+            let mut next_overlay = (*self.overlay).clone();
+            let mut entry = next_overlay.added[a_idx].entry.clone();
+            entry.apply_patch(patch);
+            next_overlay.added[a_idx] = Arc::new(IndexedEntry::new(entry, now_secs));
+            return Some(Self {
+                base: Arc::clone(&self.base),
+                overlay: Arc::new(next_overlay),
+            });
+        }
+        let &idx = self.base.by_key.get(cite_key)?;
+        if self.overlay.removed.contains(&idx) {
+            return None;
+        }
+        let mut entry = self.base_entry(idx)?.clone();
+        entry.apply_patch(patch);
+        let mut next_overlay = (*self.overlay).clone();
+        next_overlay
+            .overrides
+            .insert(idx, Arc::new(IndexedEntry::new(entry, now_secs)));
+        Some(Self {
+            base: Arc::clone(&self.base),
+            overlay: Arc::new(next_overlay),
+        })
     }
 
     /// Returns a new index snapshot omitting any entry whose exact URL matches `url`.
     pub fn with_removed_url(&self, url: &str) -> Self {
         let trimmed = url.trim();
-        let kept: Vec<BookmarkCitation> = self
-            .entries
-            .iter()
-            .filter(|e| e.url != trimmed)
-            .cloned()
-            .collect();
-        Self::build(kept)
+        self.with_removed_where(|e| e.url == trimmed)
     }
 
     /// Returns a new index snapshot omitting every entry matching `domain_or_url` (or its subdomains).
     pub fn with_removed_domain(&self, domain_or_url: &str) -> Self {
         let dom = normalize_domain(domain_or_url);
-        let kept: Vec<BookmarkCitation> = self
-            .entries
-            .iter()
-            .filter(|e| !domain_matches(&e.url, &dom))
-            .cloned()
-            .collect();
-        Self::build(kept)
+        if dom.is_empty() {
+            return self.clone();
+        }
+        self.with_removed_where(|e| domain_matches(&e.url, &dom))
     }
 
-    /// Returns a cloned snapshot with `used_in_docs` updated for `doc_tag` (no SQLite scan needed).
-    pub fn with_updated_doc_usages(&self, doc_tag: &str, cited_keys: &HashSet<String>) -> Self {
-        let mut next = self.clone();
-        let now_secs = Utc::now().timestamp();
-        for (idx, e) in next.entries.iter_mut().enumerate() {
-            let should_have = cited_keys.contains(&e.cite_key);
-            let had = e.used_in_docs.iter().any(|d| d == doc_tag);
-            if should_have && !had {
-                e.used_in_docs.push(doc_tag.to_owned());
-                e.used_in_docs.sort();
-                next.boosts[idx] = compute_entry_boost(e, now_secs);
-            } else if !should_have && had {
-                e.used_in_docs.retain(|d| d != doc_tag);
-                next.boosts[idx] = compute_entry_boost(e, now_secs);
+    fn with_removed_where(&self, pred: impl Fn(&BookmarkCitation) -> bool) -> Self {
+        let mut base_to_remove = Vec::new();
+        for idx in 0..self.base.entries.len() {
+            if let Some(e) = self.base_entry(idx)
+                && pred(e)
+            {
+                base_to_remove.push(idx);
             }
         }
-        next
+        let any_added_removed = self.overlay.added.iter().any(|item| pred(&item.entry));
+        if base_to_remove.is_empty() && !any_added_removed {
+            return self.clone();
+        }
+
+        let mut next_overlay = (*self.overlay).clone();
+        for idx in base_to_remove {
+            if let Some(e) = self.base_entry(idx) {
+                next_overlay.adjust_counts(e, false);
+                next_overlay.unrecord_doc_tags(e);
+            }
+            next_overlay.overrides.remove(&idx);
+            next_overlay.removed.insert(idx);
+        }
+        if any_added_removed {
+            let mut kept_added = Vec::with_capacity(next_overlay.added.len());
+            for item in std::mem::take(&mut next_overlay.added) {
+                if pred(&item.entry) {
+                    next_overlay.adjust_counts(&item.entry, false);
+                    next_overlay.unrecord_doc_tags(&item.entry);
+                } else {
+                    kept_added.push(item);
+                }
+            }
+            next_overlay.added = kept_added;
+            next_overlay.rebuild_added_maps();
+        }
+        Self {
+            base: Arc::clone(&self.base),
+            overlay: Arc::new(next_overlay),
+        }
+    }
+
+    /// Returns a new snapshot sharing `base` with `used_in_docs` updated for `doc_tag` in O(K)
+    /// where K is the number of citations added to or removed from `doc_tag`.
+    pub fn with_updated_doc_usages(&self, doc_tag: &str, cited_keys: &HashSet<String>) -> Self {
+        let prev_keys = self.overlay.by_doc_tag.get(doc_tag);
+        let to_add: Vec<&String> = cited_keys
+            .iter()
+            .filter(|k| {
+                !prev_keys.is_some_and(|p| p.contains(*k)) && self.get_by_key(k).is_some()
+            })
+            .collect();
+        let to_remove: Vec<String> = prev_keys
+            .into_iter()
+            .flat_map(|p| p.iter())
+            .filter(|k| !cited_keys.contains(*k))
+            .cloned()
+            .collect();
+
+        if to_add.is_empty() && to_remove.is_empty() {
+            return self.clone();
+        }
+
+        let now_secs = Utc::now().timestamp();
+        let mut next_overlay = (*self.overlay).clone();
+        for key in &to_add {
+            self.mutate_usage_in_overlay(
+                &mut next_overlay,
+                UsageMutation {
+                    cite_key: key,
+                    doc_tag,
+                    add: true,
+                    now_secs,
+                },
+            );
+        }
+        for key in &to_remove {
+            self.mutate_usage_in_overlay(
+                &mut next_overlay,
+                UsageMutation {
+                    cite_key: key,
+                    doc_tag,
+                    add: false,
+                    now_secs,
+                },
+            );
+        }
+
+        let tag_set = next_overlay.by_doc_tag.entry(doc_tag.to_owned()).or_default();
+        for key in &to_add {
+            tag_set.insert((*key).clone());
+        }
+        for key in &to_remove {
+            tag_set.remove(key);
+        }
+        if tag_set.is_empty() {
+            next_overlay.by_doc_tag.remove(doc_tag);
+        }
+
+        Self {
+            base: Arc::clone(&self.base),
+            overlay: Arc::new(next_overlay),
+        }
+    }
+
+    fn mutate_usage_in_overlay(
+        &self,
+        next_overlay: &mut CitationIndexOverlay,
+        req: UsageMutation<'_>,
+    ) {
+        let apply = |entry: &mut BookmarkCitation| {
+            let had = entry.used_in_docs.iter().any(|d| d == req.doc_tag);
+            if req.add && !had {
+                entry.used_in_docs.push(req.doc_tag.to_owned());
+                entry.used_in_docs.sort();
+            } else if !req.add && had {
+                entry.used_in_docs.retain(|d| d != req.doc_tag);
+            }
+        };
+
+        if let Some(&a_idx) = next_overlay.added_by_key.get(req.cite_key) {
+            let mut entry = next_overlay.added[a_idx].entry.clone();
+            apply(&mut entry);
+            next_overlay.added[a_idx] = Arc::new(IndexedEntry::new(entry, req.now_secs));
+            return;
+        }
+        if let Some(&idx) = self.base.by_key.get(req.cite_key)
+            && !next_overlay.removed.contains(&idx)
+            && let Some(cur) = next_overlay
+                .overrides
+                .get(&idx)
+                .map(|o| &o.entry)
+                .or_else(|| self.base.entries.get(idx))
+        {
+            let mut entry = cur.clone();
+            apply(&mut entry);
+            next_overlay
+                .overrides
+                .insert(idx, Arc::new(IndexedEntry::new(entry, req.now_secs)));
+        }
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.base
+            .entries
+            .len()
+            .saturating_sub(self.overlay.removed.len())
+            + self.overlay.added.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len() == 0
     }
 
     pub fn bookmarks_count(&self) -> usize {
-        self.bookmarks_count
+        self.overlay.bookmarks_count
     }
 
     pub fn history_count(&self) -> usize {
-        self.history_count
+        self.overlay.history_count
     }
 
-    pub fn entries(&self) -> &[BookmarkCitation] {
-        &self.entries
+    /// Returns references to all live entries in index order (excluding removed entries, applying
+    /// overrides, and including incrementally added entries).
+    pub fn entries(&self) -> Vec<&BookmarkCitation> {
+        let mut out = Vec::with_capacity(self.len());
+        for idx in 0..self.base.entries.len() {
+            if let Some(e) = self.base_entry(idx) {
+                out.push(e);
+            }
+        }
+        for item in &self.overlay.added {
+            out.push(&item.entry);
+        }
+        out
     }
 
     /// Fuzzy-searches all archived entries (bookmarks + history) with ranking boosts.
@@ -238,61 +536,78 @@ impl CitationSearchIndex {
         self.search_filtered(query, LibraryFilter::All, limit)
     }
 
-    /// Fuzzy-searches entries matching `filter` (`All`, `Bookmarks`, `History`) in O(N) scan
-    /// with a bounded min-heap of size `limit` and zero per-entry heap allocations.
+    /// Fuzzy-searches entries matching `filter` (`All`, `Bookmarks`, `History`) with thread-local
+    /// `Matcher` reuse, bounded min-heap selection, and parallel chunking on large archives.
     pub fn search_filtered(
         &self,
         query: &str,
         filter: LibraryFilter,
         limit: usize,
     ) -> Vec<SearchHit> {
-        if limit == 0 || self.entries.is_empty() {
+        if limit == 0 || self.is_empty() {
             return Vec::new();
         }
-        let matches_filter = |e: &BookmarkCitation| -> bool {
-            match filter {
-                LibraryFilter::All => true,
-                LibraryFilter::Bookmarks => e.is_bookmark,
-                LibraryFilter::History => {
-                    matches!(e.source, SourceKind::History | SourceKind::Both)
-                }
-            }
-        };
 
         let trimmed = query.trim();
         if trimmed.is_empty() {
-            return self
-                .entries
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| matches_filter(e))
-                .take(limit)
-                .map(|(index, e)| hit_from_entry(index, e, u32::MAX - index as u32))
-                .collect();
+            return self.empty_query_hits(filter, limit);
         }
 
-        let mut matcher = Matcher::new(Config::DEFAULT);
         let pattern = Pattern::parse(trimmed, CaseMatching::Ignore, Normalization::Smart);
-        let mut char_buf = Vec::with_capacity(256);
-
-        // Min-heap of size `limit` holding `(Reverse(boosted_score), index)`.
+        let pool = BlockEvalPool::global();
         let mut top: BinaryHeap<(Reverse<u32>, usize)> = BinaryHeap::with_capacity(limit + 1);
 
-        for (idx, hay) in self.haystacks.iter().enumerate() {
-            if !matches_filter(&self.entries[idx]) {
-                continue;
-            }
-            let utf32 = Utf32Str::new(hay, &mut char_buf);
-            if let Some(raw_score) = pattern.score(utf32, &mut matcher) {
-                let score = raw_score.saturating_add(self.boosts[idx]);
-                if top.len() < limit {
-                    top.push((Reverse(score), idx));
-                } else if let Some(&(Reverse(min_score), _)) = top.peek()
-                    && score > min_score
-                {
-                    top.pop();
-                    top.push((Reverse(score), idx));
+        if self.base.entries.len() >= PARALLEL_SEARCH_THRESHOLD && pool.worker_count() > 1 {
+            let ranges =
+                BlockEvalPool::partition_blocks(self.base.entries.len(), pool.worker_count());
+            let base = Arc::clone(&self.base);
+            let overlay = Arc::clone(&self.overlay);
+            let pattern_arc = Arc::new(pattern.clone());
+            let chunk_heaps = pool.map_parallel(ranges, move |range| {
+                score_base_range(
+                    &base,
+                    &overlay,
+                    range,
+                    ScoreQuery {
+                        pattern: &pattern_arc,
+                        filter,
+                        limit,
+                    },
+                )
+            });
+            for chunk in chunk_heaps {
+                for (score, idx) in chunk {
+                    push_top_k(&mut top, limit, score, idx);
                 }
+            }
+        } else {
+            let chunk = score_base_range(
+                &self.base,
+                &self.overlay,
+                0..self.base.entries.len(),
+                ScoreQuery {
+                    pattern: &pattern,
+                    filter,
+                    limit,
+                },
+            );
+            for (score, idx) in chunk {
+                push_top_k(&mut top, limit, score, idx);
+            }
+        }
+
+        if !self.overlay.added.is_empty() {
+            let added_hits = score_added_slice(
+                &self.overlay.added,
+                self.base.entries.len(),
+                ScoreQuery {
+                    pattern: &pattern,
+                    filter,
+                    limit,
+                },
+            );
+            for (score, idx) in added_hits {
+                push_top_k(&mut top, limit, score, idx);
             }
         }
 
@@ -304,9 +619,137 @@ impl CitationSearchIndex {
 
         ranked
             .into_iter()
-            .map(|(score, index)| hit_from_entry(index, &self.entries[index], score))
+            .filter_map(|(score, index)| {
+                self.entry_at(index)
+                    .map(|e| hit_from_entry(index, e, score))
+            })
             .collect()
     }
+
+    fn empty_query_hits(&self, filter: LibraryFilter, limit: usize) -> Vec<SearchHit> {
+        let mut out = Vec::with_capacity(limit.min(self.len()));
+        for idx in 0..self.base.entries.len() {
+            if out.len() >= limit {
+                return out;
+            }
+            if let Some(e) = self.base_entry(idx)
+                && matches_library_filter(e, filter)
+            {
+                out.push(hit_from_entry(idx, e, u32::MAX - idx as u32));
+            }
+        }
+        let base_len = self.base.entries.len();
+        for (a_idx, item) in self.overlay.added.iter().enumerate() {
+            if out.len() >= limit {
+                break;
+            }
+            if matches_library_filter(&item.entry, filter) {
+                let idx = base_len + a_idx;
+                out.push(hit_from_entry(idx, &item.entry, u32::MAX - idx as u32));
+            }
+        }
+        out
+    }
+}
+
+fn matches_library_filter(e: &BookmarkCitation, filter: LibraryFilter) -> bool {
+    match filter {
+        LibraryFilter::All => true,
+        LibraryFilter::Bookmarks => e.is_bookmark,
+        LibraryFilter::History => matches!(e.source, SourceKind::History | SourceKind::Both),
+    }
+}
+
+fn push_top_k(top: &mut BinaryHeap<(Reverse<u32>, usize)>, limit: usize, score: u32, idx: usize) {
+    let candidate = (Reverse(score), idx);
+    if top.len() < limit {
+        top.push(candidate);
+    } else if let Some(&worst) = top.peek()
+        && candidate < worst
+    {
+        top.pop();
+        top.push(candidate);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct UsageMutation<'a> {
+    cite_key: &'a str,
+    doc_tag: &'a str,
+    add: bool,
+    now_secs: i64,
+}
+
+#[derive(Clone, Copy)]
+struct ScoreQuery<'a> {
+    pattern: &'a Pattern,
+    filter: LibraryFilter,
+    limit: usize,
+}
+
+fn score_base_range(
+    base: &CitationIndexBase,
+    overlay: &CitationIndexOverlay,
+    range: Range<usize>,
+    query: ScoreQuery<'_>,
+) -> Vec<(u32, usize)> {
+    let has_removed = !overlay.removed.is_empty();
+    let has_overrides = !overlay.overrides.is_empty();
+    THREAD_MATCHER.with(|cell| {
+        let mut state = cell.borrow_mut();
+        let (matcher, char_buf) = &mut *state;
+        let mut top: BinaryHeap<(Reverse<u32>, usize)> = BinaryHeap::with_capacity(query.limit + 1);
+
+        for idx in range {
+            if has_removed && overlay.removed.contains(&idx) {
+                continue;
+            }
+            let (entry, hay, boost) = if has_overrides
+                && let Some(ov) = overlay.overrides.get(&idx)
+            {
+                (&ov.entry, ov.haystack.as_str(), ov.boost)
+            } else {
+                (&base.entries[idx], base.haystacks[idx].as_str(), base.boosts[idx])
+            };
+            if !matches_library_filter(entry, query.filter) {
+                continue;
+            }
+            let utf32 = Utf32Str::new(hay, char_buf);
+            if let Some(raw_score) = query.pattern.score(utf32, matcher) {
+                let score = raw_score.saturating_add(boost);
+                push_top_k(&mut top, query.limit, score, idx);
+            }
+        }
+        top.into_iter()
+            .map(|(Reverse(score), idx)| (score, idx))
+            .collect()
+    })
+}
+
+fn score_added_slice(
+    added: &[Arc<IndexedEntry>],
+    base_len: usize,
+    query: ScoreQuery<'_>,
+) -> Vec<(u32, usize)> {
+    THREAD_MATCHER.with(|cell| {
+        let mut state = cell.borrow_mut();
+        let (matcher, char_buf) = &mut *state;
+        let mut top: BinaryHeap<(Reverse<u32>, usize)> = BinaryHeap::with_capacity(query.limit + 1);
+
+        for (a_idx, item) in added.iter().enumerate() {
+            if !matches_library_filter(&item.entry, query.filter) {
+                continue;
+            }
+            let utf32 = Utf32Str::new(&item.haystack, char_buf);
+            if let Some(raw_score) = query.pattern.score(utf32, matcher) {
+                let score = raw_score.saturating_add(item.boost);
+                push_top_k(&mut top, query.limit, score, base_len + a_idx);
+            }
+        }
+        top.into_iter()
+            .map(|(Reverse(score), idx)| (score, idx))
+            .collect()
+    })
 }
 
 fn build_haystack(e: &BookmarkCitation) -> String {

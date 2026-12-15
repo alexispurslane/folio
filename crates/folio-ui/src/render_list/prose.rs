@@ -2,7 +2,10 @@
 //! inline code pills, and pixel-accurate range highlights.
 
 use crate::theme::ThemePalette;
-use folio_core::{BlockData, CalloutKind, CitationToken, DisplayProjection, project_block_data};
+use folio_core::{
+    BlockData, CalloutKind, CitationToken, DisplayProjection, project_block_data_with_offsets,
+    resolve_citation_label_at,
+};
 use folio_spell::{GhostKind, SpellSpan};
 use folio_typo::{
     BlockCacheKey, BlockCacheLookup, FullBlockPayload, GlyphAtlas, MathLayoutEngine,
@@ -185,8 +188,7 @@ where
             let (projection, layout) = match other {
                 BlockCacheLookup::Shaped { projection, layout } => (projection, layout),
                 _ => {
-                    let projection =
-                        Arc::new(project_block_data(spec.data, None, &ctx.resolve_citation));
+                    let projection = project_prose_block(ctx, spec, None);
                     let layout = ctx
                         .layout_engine
                         .layout_projection_cached(&projection, spec.typo);
@@ -372,6 +374,27 @@ where
     block_measured_height(spec.data, &laid, spec.typo.font_size_px)
 }
 
+fn project_prose_block<F>(
+    ctx: &FrameContext<'_, F>,
+    spec: &ProseBlockSpec<'_>,
+    cursor_in_block: Option<usize>,
+) -> Arc<DisplayProjection>
+where
+    F: Fn(&[CitationToken]) -> Option<String>,
+{
+    Arc::new(project_block_data_with_offsets(
+        spec.data,
+        cursor_in_block,
+        |byte_start, items| {
+            if let Some(ref labels) = ctx.citation_labels {
+                resolve_citation_label_at(spec.block_idx, byte_start, items, labels)
+            } else {
+                (ctx.resolve_citation)(items)
+            }
+        },
+    ))
+}
+
 fn resolve_live_layout<F>(
     ctx: &mut FrameContext<'_, F>,
     spec: &ProseBlockSpec<'_>,
@@ -384,17 +407,13 @@ where
         if let Some(hit) = ctx.block_cache.lookup_shaped(cache_key) {
             return hit;
         }
-        let p = Arc::new(project_block_data(spec.data, None, &ctx.resolve_citation));
+        let p = project_prose_block(ctx, spec, None);
         let l = ctx.layout_engine.layout_projection_cached(&p, spec.typo);
         ctx.block_cache
             .promote_shaped(cache_key, Arc::clone(&p), Arc::clone(&l));
         (p, l)
     } else {
-        let p = Arc::new(project_block_data(
-            spec.data,
-            spec.cursor_in_block,
-            &ctx.resolve_citation,
-        ));
+        let p = project_prose_block(ctx, spec, spec.cursor_in_block);
         let l = ctx.layout_engine.layout_projection_cached(&p, spec.typo);
         (p, l)
     }
