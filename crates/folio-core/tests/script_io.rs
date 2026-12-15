@@ -2175,6 +2175,23 @@ fn regression_fdx_nested_underline_underscore_boundaries_whitespace_padding_and_
     assert!(import_fdx(&ctrl_xml).is_ok());
 }
 
+#[test]
+fn regression_fol_euff_fdx_nested_inline_whitespace_reaches_one_step_fixed_point() {
+    for sample in ["*_0_ >*", "*A _>_>*", "<u>foo *bar* baz</u>"] {
+        let doc = DocumentBuffer::from_blocks(vec![BlockData::script(
+            ScriptElementKind::SceneHeading,
+            sample,
+        )]);
+        let pass1 = export_fdx(&doc, false);
+        let reimported = import_fdx(&pass1).expect("reimport pass1 FDX");
+        let pass2 = export_fdx(&reimported, false);
+        assert_eq!(
+            pass1, pass2,
+            "FDX export -> import -> export must reach a 1-step fixed point for {sample:?}"
+        );
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: env_pbt_u32("FOLIO_PBT_CASES", 48),

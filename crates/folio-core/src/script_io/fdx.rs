@@ -633,7 +633,31 @@ struct FdxStyleCursors {
 fn parse_inline_style_runs(input: &str) -> Vec<StyledTextRun> {
     let mut runs: Vec<StyledTextRun> = Vec::new();
     parse_styled_segment(input, StyleMask::default(), &mut runs);
-    runs
+    canonicalize_styled_runs(runs)
+}
+
+/// Moves leading and trailing whitespace on styled runs into plain runs, matching
+/// `append_styled_markdown` on import so nested inline markup reaches a 1-step FDX fixed point.
+fn canonicalize_styled_runs(runs: Vec<StyledTextRun>) -> Vec<StyledTextRun> {
+    let mut out: Vec<StyledTextRun> = Vec::with_capacity(runs.len());
+    for run in runs {
+        if run.style.is_empty() {
+            push_styled_run(&mut out, &run.text, StyleMask::default());
+            continue;
+        }
+        let after_lead = run.text.trim_start();
+        let core = after_lead.trim_end();
+        if core.is_empty() {
+            push_styled_run(&mut out, &run.text, StyleMask::default());
+            continue;
+        }
+        let lead_len = run.text.len() - after_lead.len();
+        let trail_start = lead_len + core.len();
+        push_styled_run(&mut out, &run.text[..lead_len], StyleMask::default());
+        push_styled_run(&mut out, core, run.style);
+        push_styled_run(&mut out, &run.text[trail_start..], StyleMask::default());
+    }
+    out
 }
 
 fn parse_styled_segment(input: &str, active: StyleMask, runs: &mut Vec<StyledTextRun>) {
