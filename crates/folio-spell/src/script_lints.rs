@@ -3,10 +3,13 @@
 
 use crate::tokenize::SpellSpan;
 use crate::worker::DocSpellIssue;
-use folio_core::{BlockData, DocumentSnapshot, ScriptElementKind};
+use folio_core::{BlockData, DocumentSnapshot, EvalCancelToken, ScriptElementKind};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
+
+/// Frequency (in blocks) at which `scan_document_script_lints` polls `EvalCancelToken`.
+const SCRIPT_LINT_CANCEL_CHECK_INTERVAL: usize = 256;
 
 /// Category of screenplay hygiene issue detected on a `BlockData::Script` block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -137,7 +140,8 @@ pub fn compute_script_lints_uncached(snapshot: &DocumentSnapshot) -> Vec<DocSpel
     if snapshot.script_block_count() == 0 {
         return Vec::new();
     }
-    let sweep = scan_document_script_lints(snapshot);
+    let sweep = scan_document_script_lints(snapshot, &EvalCancelToken::never())
+        .expect("EvalCancelToken::never() cannot cancel");
     let mut issues = Vec::new();
     for (block_idx, _gen, spans) in sweep.by_block {
         for sp in spans {
@@ -154,14 +158,17 @@ pub fn compute_script_lints_uncached(snapshot: &DocumentSnapshot) -> Vec<DocSpel
 }
 
 /// Runs all four screenplay hygiene lints across `snapshot` in a single pass over blocks
-/// plus an `O(C)` pass over `Character` cues.
-pub(crate) fn scan_document_script_lints(snapshot: &DocumentSnapshot) -> ScriptSweepResult {
+/// plus an `O(C)` pass over `Character` cues, returning `None` if `cancel` trips.
+pub(crate) fn scan_document_script_lints(
+    snapshot: &DocumentSnapshot,
+    cancel: &EvalCancelToken,
+) -> Option<ScriptSweepResult> {
     if snapshot.script_block_count() == 0 {
-        return ScriptSweepResult {
+        return Some(ScriptSweepResult {
             by_block: Vec::new(),
             character_blocks: Vec::new(),
             speaker_canon: Arc::new(SpeakerCanon::default()),
-        };
+        });
     }
 
     let total = snapshot.block_count();
@@ -174,6 +181,9 @@ pub(crate) fn scan_document_script_lints(snapshot: &DocumentSnapshot) -> ScriptS
     let mut pending_char: Option<(usize, u64, String)> = None;
 
     for (block_idx, block) in snapshot.iter_blocks(0..total).enumerate() {
+        if block_idx % SCRIPT_LINT_CANCEL_CHECK_INTERVAL == 0 && cancel.is_cancelled() {
+            return None;
+        }
         let cur_kind = block.data.script_kind();
 
         if let Some((char_idx, char_gen, char_raw)) = pending_char.take()
@@ -218,6 +228,10 @@ pub(crate) fn scan_document_script_lints(snapshot: &DocumentSnapshot) -> ScriptS
         prev_kind = cur_kind;
     }
 
+    if cancel.is_cancelled() {
+        return None;
+    }
+
     if let Some((char_idx, char_gen, char_raw)) = pending_char {
         push_lint(
             &mut lint_map,
@@ -228,7 +242,10 @@ pub(crate) fn scan_document_script_lints(snapshot: &DocumentSnapshot) -> ScriptS
     }
 
     let speaker_canon = Arc::new(canon_builder.finish());
-    for (block_idx, generation, raw) in char_entries {
+    for (idx, (block_idx, generation, raw)) in char_entries.into_iter().enumerate() {
+        if idx % SCRIPT_LINT_CANCEL_CHECK_INTERVAL == 0 && cancel.is_cancelled() {
+            return None;
+        }
         if let Some(span) = speaker_casing_drift_span(&raw, &speaker_canon) {
             push_lint(&mut lint_map, block_idx, generation, span);
         }
@@ -242,11 +259,11 @@ pub(crate) fn scan_document_script_lints(snapshot: &DocumentSnapshot) -> ScriptS
         })
         .collect();
 
-    ScriptSweepResult {
+    Some(ScriptSweepResult {
         by_block,
         character_blocks,
         speaker_canon,
-    }
+    })
 }
 
 /// Evaluates all four screenplay hygiene lints strictly over `range` using an already-valid

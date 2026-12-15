@@ -13,15 +13,16 @@ use crate::screenplay::{
     DualDialoguePair, dual_dialogue_block_tree_height, dual_dialogue_column_typography,
     dual_dialogue_pair_at,
 };
-use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
+use crossbeam_channel::{Receiver, Sender, bounded};
 use folio_core::{
-    BlockData, BlockSumTree, DocIndexSubscriber, DocumentEvent, DocumentSnapshot,
+    BlockData, BlockSumTree, DocIndexSubscriber, DocumentEvent, DocumentSnapshot, EvalCancelToken,
     MeasuredHeightEntry, TreeWriteback, WritebackSender, project_block_data,
     project_block_data_with_offsets, resolve_citation_label_at,
 };
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -134,8 +135,105 @@ struct QueuedConvergenceJob {
     job: ConvergenceJob,
 }
 
+#[derive(Default)]
+struct ConvergenceMailboxInner {
+    pending: Option<QueuedConvergenceJob>,
+    pending_all_blocks_docs: HashSet<(u64, u64)>,
+    closed: bool,
+}
+
+/// Bounded O(1)-memory coalescing mailbox keeping at most one pending `ConvergenceJob` so rapid
+/// edits never accumulate historical `DocumentSnapshot`s.
+struct ConvergenceMailbox {
+    inner: Mutex<ConvergenceMailboxInner>,
+    cvar: Condvar,
+    closed_flag: AtomicBool,
+}
+
+impl ConvergenceMailbox {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(ConvergenceMailboxInner::default()),
+            cvar: Condvar::new(),
+            closed_flag: AtomicBool::new(false),
+        }
+    }
+
+    fn push(&self, mut next: QueuedConvergenceJob, completed_seq: &AtomicU64) {
+        let mut inner = self.inner.lock().expect("convergence mailbox lock");
+        if inner.closed {
+            completed_seq.fetch_max(next.seq, Ordering::AcqRel);
+            return;
+        }
+        if next.job.scope == ConvergenceScope::AllBlocks {
+            inner
+                .pending_all_blocks_docs
+                .insert((next.job.doc_id, next.job.snapshot.buffer_id()));
+        }
+        if let Some(mut prev) = inner.pending.take() {
+            let preserve_all = prev.job.scope == ConvergenceScope::AllBlocks
+                || next.job.scope == ConvergenceScope::AllBlocks;
+            if next.seq > prev.seq {
+                completed_seq.fetch_max(prev.seq, Ordering::AcqRel);
+                if preserve_all {
+                    next.job.scope = ConvergenceScope::AllBlocks;
+                }
+                inner.pending = Some(next);
+            } else {
+                completed_seq.fetch_max(next.seq, Ordering::AcqRel);
+                if preserve_all {
+                    prev.job.scope = ConvergenceScope::AllBlocks;
+                }
+                inner.pending = Some(prev);
+            }
+        } else {
+            inner.pending = Some(next);
+        }
+        self.cvar.notify_one();
+    }
+
+    fn take_next(&self) -> Option<QueuedConvergenceJob> {
+        let mut inner = self.inner.lock().expect("convergence mailbox lock");
+        loop {
+            if inner.closed {
+                return None;
+            }
+            if let Some(mut queued) = inner.pending.take() {
+                let doc_key = (queued.job.doc_id, queued.job.snapshot.buffer_id());
+                if queued.job.scope == ConvergenceScope::AllBlocks {
+                    inner.pending_all_blocks_docs.insert(doc_key);
+                } else if inner.pending_all_blocks_docs.contains(&doc_key) {
+                    queued.job.scope = ConvergenceScope::AllBlocks;
+                }
+                return Some(queued);
+            }
+            inner = self.cvar.wait(inner).expect("convergence mailbox cvar");
+        }
+    }
+
+    fn clear_pending_all_blocks(&self, doc_key: (u64, u64)) {
+        let mut inner = self.inner.lock().expect("convergence mailbox lock");
+        inner.pending_all_blocks_docs.remove(&doc_key);
+    }
+
+    #[inline]
+    fn is_closed(&self) -> bool {
+        self.closed_flag.load(Ordering::Acquire)
+    }
+
+    fn close(&self, completed_seq: &AtomicU64) {
+        let mut inner = self.inner.lock().expect("convergence mailbox lock");
+        inner.closed = true;
+        self.closed_flag.store(true, Ordering::Release);
+        if let Some(dropped) = inner.pending.take() {
+            completed_seq.fetch_max(dropped.seq, Ordering::AcqRel);
+        }
+        self.cvar.notify_all();
+    }
+}
+
 /// Authoritative mutable submission state serialized under one mutex so `config`, `last_doc`,
-/// `layout_epoch`, `submitted_seq`, and `job_tx.send` always advance in one total order.
+/// `layout_epoch`, `submitted_seq`, and mailbox push always advance in one total order.
 struct ConvergenceSubmitState {
     config: TypographyConfig,
     last_doc: Option<(u64, DocumentSnapshot, usize)>,
@@ -143,12 +241,13 @@ struct ConvergenceSubmitState {
 
 /// Handle to the background height convergence worker thread.
 pub struct HeightConvergenceWorker {
-    job_tx: Sender<QueuedConvergenceJob>,
-    result_rx: Receiver<MeasuredBlockHeight>,
+    mailbox: Arc<ConvergenceMailbox>,
+    result_rx: Option<Receiver<MeasuredBlockHeight>>,
     submit_state: Mutex<ConvergenceSubmitState>,
     labels_provider: Option<CitationLabelsProvider>,
+    snapshot_source: Option<WritebackSender>,
     layout_gate: Arc<LayoutEpochGate>,
-    submitted_seq: AtomicU64,
+    submitted_seq: Arc<AtomicU64>,
     completed_seq: Arc<AtomicU64>,
     last_viewport_center: AtomicUsize,
     _handle: Option<JoinHandle<()>>,
@@ -214,12 +313,16 @@ impl HeightConvergenceWorker {
         S: Eq + Copy + Send + Sync + 'static,
         F: Send + Sync + 'static,
     {
-        let (job_tx, job_rx) = unbounded::<QueuedConvergenceJob>();
+        let mailbox = Arc::new(ConvergenceMailbox::new());
+        let mailbox_bg = Arc::clone(&mailbox);
         let (result_tx, result_rx) = bounded::<MeasuredBlockHeight>(4096);
+        let submitted_seq = Arc::new(AtomicU64::new(0));
+        let submitted_bg = Arc::clone(&submitted_seq);
         let completed_seq = Arc::new(AtomicU64::new(0));
         let completed_bg = Arc::clone(&completed_seq);
         let layout_gate = Arc::new(LayoutEpochGate::new());
         let layout_gate_bg = Arc::clone(&layout_gate);
+        let snapshot_source = writeback_tx.clone();
 
         let handle = thread::Builder::new()
             .name("folio-height-convergence".into())
@@ -227,27 +330,28 @@ impl HeightConvergenceWorker {
                 let mut runner = ConvergenceRunner {
                     engine: ParagraphLayoutEngine::new(fonts),
                     cache,
-                    job_rx,
+                    mailbox: mailbox_bg,
                     result_tx,
                     writeback_tx,
                     layout_gate: layout_gate_bg,
+                    submitted_seq: submitted_bg,
                     completed_seq: completed_bg,
-                    pending_all_blocks_docs: HashSet::new(),
                 };
                 runner.run();
             })
             .expect("failed to spawn height convergence worker");
 
         Self {
-            job_tx,
-            result_rx,
+            mailbox,
+            result_rx: Some(result_rx),
             submit_state: Mutex::new(ConvergenceSubmitState {
                 config: initial_config,
                 last_doc: None,
             }),
             labels_provider,
+            snapshot_source,
             layout_gate,
-            submitted_seq: AtomicU64::new(0),
+            submitted_seq,
             completed_seq,
             last_viewport_center: AtomicUsize::new(0),
             _handle: Some(handle),
@@ -258,11 +362,28 @@ impl HeightConvergenceWorker {
         self.last_viewport_center
             .store(job.viewport_center, Ordering::Relaxed);
         let seq = self.submitted_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = self.job_tx.send(QueuedConvergenceJob {
-            seq,
-            layout_epoch,
-            job,
-        });
+        self.mailbox.push(
+            QueuedConvergenceJob {
+                seq,
+                layout_epoch,
+                job,
+            },
+            &self.completed_seq,
+        );
+    }
+
+    fn resolve_fresh_snapshot(&self, doc_id: u64, held: &mut DocumentSnapshot) -> DocumentSnapshot {
+        if let Some(fresh) = self
+            .snapshot_source
+            .as_ref()
+            .and_then(|src| src.latest_active_snapshot(doc_id))
+            && fresh.buffer_id() == held.buffer_id()
+            && fresh.version >= held.version
+        {
+            *held = fresh.clone();
+            return fresh;
+        }
+        held.clone()
     }
 
     /// Submits a full `ConvergenceJob` with citation labels and scan scope, superseding older queued jobs.
@@ -303,19 +424,22 @@ impl HeightConvergenceWorker {
         }
         state.config = config.clone();
         let layout_epoch = self.layout_gate.bump();
-        let Some((doc_id, snap, center)) = state.last_doc.as_ref() else {
+        let Some((doc_id, snap, center)) = state.last_doc.as_mut() else {
             return;
         };
-        let (citation_labels, labels_epoch) = labels_provider(*doc_id);
+        let doc_id = *doc_id;
+        let center = *center;
+        let snapshot = self.resolve_fresh_snapshot(doc_id, snap);
+        let (citation_labels, labels_epoch) = labels_provider(doc_id);
         self.enqueue_locked(
             ConvergenceJob {
-                doc_id: *doc_id,
-                snapshot: snap.clone(),
+                doc_id,
+                snapshot,
                 config,
                 citation_labels,
                 labels_epoch,
                 scope: ConvergenceScope::AllBlocks,
-                viewport_center: *center,
+                viewport_center: center,
             },
             layout_epoch,
         );
@@ -326,27 +450,30 @@ impl HeightConvergenceWorker {
         let Some(ref labels_provider) = self.labels_provider else {
             return;
         };
-        let state = self
+        let mut state = self
             .submit_state
             .lock()
             .expect("height convergence submit_state lock");
-        let Some((held_id, snap, center)) = state.last_doc.as_ref() else {
+        let config = state.config.clone();
+        let Some((held_id, snap, center)) = state.last_doc.as_mut() else {
             return;
         };
         if *held_id != doc_id {
             return;
         }
+        let center = *center;
+        let snapshot = self.resolve_fresh_snapshot(doc_id, snap);
         let layout_epoch = self.layout_gate.bump();
         let (citation_labels, labels_epoch) = labels_provider(doc_id);
         self.enqueue_locked(
             ConvergenceJob {
                 doc_id,
-                snapshot: snap.clone(),
-                config: state.config.clone(),
+                snapshot,
+                config,
                 citation_labels,
                 labels_epoch,
                 scope: ConvergenceScope::AllBlocks,
-                viewport_center: *center,
+                viewport_center: center,
             },
             layout_epoch,
         );
@@ -374,12 +501,13 @@ impl HeightConvergenceWorker {
             return;
         }
         *center = viewport_center;
+        let snapshot = self.resolve_fresh_snapshot(doc_id, snap);
         let layout_epoch = self.layout_gate.current();
         let (citation_labels, labels_epoch) = labels_provider(doc_id);
         self.enqueue_locked(
             ConvergenceJob {
                 doc_id,
-                snapshot: snap.clone(),
+                snapshot,
                 config,
                 citation_labels,
                 labels_epoch,
@@ -412,7 +540,7 @@ impl HeightConvergenceWorker {
     /// results are waiting to be drained, allowing the UI to turn off polling when idle.
     pub fn has_pending_work(&self) -> bool {
         self.completed_seq.load(Ordering::Acquire) < self.submitted_seq.load(Ordering::Acquire)
-            || !self.result_rx.is_empty()
+            || self.result_rx.as_ref().is_some_and(|rx| !rx.is_empty())
     }
 
     /// Non-blocking drain of all ready background height measurements (legacy direct-channel mode).
@@ -422,9 +550,12 @@ impl HeightConvergenceWorker {
 
     /// Non-blocking drain of at most `max_count` ready background height measurements.
     pub fn drain_ready_up_to(&self, max_count: usize) -> Vec<MeasuredBlockHeight> {
+        let Some(ref rx) = self.result_rx else {
+            return Vec::new();
+        };
         let mut out = Vec::with_capacity(max_count.min(256));
         while out.len() < max_count {
-            let Ok(m) = self.result_rx.try_recv() else {
+            let Ok(m) = rx.try_recv() else {
                 break;
             };
             out.push(m);
@@ -434,7 +565,22 @@ impl HeightConvergenceWorker {
 
     /// Blocking receive of one measurement with timeout (used in unit tests).
     pub fn recv_timeout(&self, timeout: Duration) -> Option<MeasuredBlockHeight> {
-        self.result_rx.recv_timeout(timeout).ok()
+        self.result_rx
+            .as_ref()
+            .and_then(|rx| rx.recv_timeout(timeout).ok())
+    }
+}
+
+impl Drop for HeightConvergenceWorker {
+    fn drop(&mut self) {
+        self.layout_gate.bump();
+        self.submitted_seq.fetch_add(1, Ordering::AcqRel);
+        self.mailbox.close(&self.completed_seq);
+        // Drop the legacy bounded-channel receiver before joining so a blocked send never deadlocks.
+        self.result_rx.take();
+        if let Some(handle) = self._handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -476,12 +622,12 @@ where
 {
     engine: ParagraphLayoutEngine,
     cache: Arc<SharedBlockCache<S, F>>,
-    job_rx: Receiver<QueuedConvergenceJob>,
+    mailbox: Arc<ConvergenceMailbox>,
     result_tx: Sender<MeasuredBlockHeight>,
     writeback_tx: Option<WritebackSender>,
     layout_gate: Arc<LayoutEpochGate>,
+    submitted_seq: Arc<AtomicU64>,
     completed_seq: Arc<AtomicU64>,
-    pending_all_blocks_docs: HashSet<(u64, u64)>,
 }
 
 impl<S, F> ConvergenceRunner<S, F>
@@ -490,27 +636,19 @@ where
     F: Send + Sync + 'static,
 {
     fn run(&mut self) {
-        while let Ok(first) = self.job_rx.recv() {
-            let mut queued = coalesce_queued_jobs(
-                &self.job_rx,
-                first,
-                &mut self.pending_all_blocks_docs,
-            );
+        while let Some(queued) = self.mailbox.take_next() {
             let doc_key = (queued.job.doc_id, queued.job.snapshot.buffer_id());
-            if queued.job.scope == ConvergenceScope::AllBlocks {
-                self.pending_all_blocks_docs.insert(doc_key);
-            } else if self.pending_all_blocks_docs.contains(&doc_key) {
-                queued.job.scope = ConvergenceScope::AllBlocks;
-            }
-            match self.process_job(&queued) {
-                Some(true) => {
-                    self.pending_all_blocks_docs.remove(&doc_key);
-                    self.completed_seq.fetch_max(queued.seq, Ordering::AcqRel);
+            let seq = queued.seq;
+            let outcome = catch_unwind(AssertUnwindSafe(|| self.process_job(&queued)));
+            match outcome {
+                Ok(Some(true)) => {
+                    self.mailbox.clear_pending_all_blocks(doc_key);
+                    self.completed_seq.fetch_max(seq, Ordering::AcqRel);
                 }
-                Some(false) => {
-                    self.completed_seq.fetch_max(queued.seq, Ordering::AcqRel);
+                Ok(Some(false)) | Err(_) => {
+                    self.completed_seq.fetch_max(seq, Ordering::AcqRel);
                 }
-                None => return,
+                Ok(None) => return,
             }
         }
     }
@@ -528,9 +666,13 @@ where
         queued: &QueuedConvergenceJob,
         writeback_tx: &WritebackSender,
     ) -> Option<bool> {
+        if self.mailbox.is_closed() {
+            return None;
+        }
         if self.layout_gate.is_stale(queued.layout_epoch) {
             return Some(false);
         }
+        let cancel = EvalCancelToken::when_neq(Arc::clone(&self.submitted_seq), queued.seq);
         let job = &queued.job;
         let total_blocks = job.snapshot.block_count();
         let mut cursor = RadialConvergenceCursor::new(total_blocks, job.viewport_center);
@@ -538,11 +680,15 @@ where
         let mut batch = Vec::with_capacity(HEIGHT_WRITEBACK_BATCH_SIZE);
 
         while let Some(block_idx) = cursor.next_matching(job) {
+            if self.mailbox.is_closed() {
+                batch.clear();
+                return None;
+            }
             if self.layout_gate.is_stale(queued.layout_epoch) {
                 batch.clear();
                 return Some(false);
             }
-            if !self.job_rx.is_empty() {
+            if cancel.is_cancelled() {
                 return match self.flush_height_batch(queued, &mut working_tree, &mut batch, writeback_tx) {
                     FlushStatus::Sent | FlushStatus::Stale => Some(false),
                     FlushStatus::Disconnected => None,
@@ -592,16 +738,23 @@ where
     }
 
     fn process_legacy_job(&mut self, queued: &QueuedConvergenceJob) -> Option<bool> {
+        let cancel = EvalCancelToken::when_neq(Arc::clone(&self.submitted_seq), queued.seq);
         let job = &queued.job;
         let total_blocks = job.snapshot.block_count();
         let mut cursor = RadialConvergenceCursor::new(total_blocks, job.viewport_center);
         while let Some(block_idx) = cursor.next_matching(job) {
-            if self.layout_gate.is_stale(queued.layout_epoch) || !self.job_rx.is_empty() {
+            if self.mailbox.is_closed() {
+                return None;
+            }
+            if self.layout_gate.is_stale(queued.layout_epoch) || cancel.is_cancelled() {
                 return Some(false);
             }
             let block = job.snapshot.block(block_idx);
             let height_px = measure_block_height(&mut self.engine, &self.cache, job, block_idx);
-            if self.layout_gate.is_stale(queued.layout_epoch) {
+            if self.mailbox.is_closed() {
+                return None;
+            }
+            if self.layout_gate.is_stale(queued.layout_epoch) || cancel.is_cancelled() {
                 return Some(false);
             }
             let msg = MeasuredBlockHeight {
@@ -658,31 +811,6 @@ where
         }
         status
     }
-}
-
-/// Drains to the highest-sequence queued job so stale edits are skipped immediately without ever
-/// letting an out-of-order lower sequence overwrite a newer job, preserving `AllBlocks` if any
-/// coalesced job requested a full re-layout.
-fn coalesce_queued_jobs(
-    job_rx: &Receiver<QueuedConvergenceJob>,
-    mut winning: QueuedConvergenceJob,
-    pending_all_blocks_docs: &mut HashSet<(u64, u64)>,
-) -> QueuedConvergenceJob {
-    let mut scope = winning.job.scope;
-    if winning.job.scope == ConvergenceScope::AllBlocks {
-        pending_all_blocks_docs.insert((winning.job.doc_id, winning.job.snapshot.buffer_id()));
-    }
-    while let Ok(newer) = job_rx.try_recv() {
-        if newer.job.scope == ConvergenceScope::AllBlocks {
-            scope = ConvergenceScope::AllBlocks;
-            pending_all_blocks_docs.insert((newer.job.doc_id, newer.job.snapshot.buffer_id()));
-        }
-        if newer.seq > winning.seq {
-            winning = newer;
-        }
-    }
-    winning.job.scope = scope;
-    winning
 }
 
 /// Computes the half-open `[lo, hi)` convergence window and clamped `center` for `total_blocks`.
@@ -865,7 +993,8 @@ mod tests {
 
     #[test]
     fn regression_coalesce_queued_jobs_keeps_highest_seq_on_out_of_order_delivery() {
-        let (tx, rx) = unbounded::<QueuedConvergenceJob>();
+        let mailbox = ConvergenceMailbox::new();
+        let completed = AtomicU64::new(0);
         let snap = DocumentBuffer::from_markdown("Hello world").snapshot();
         let make_job = |seq: u64, doc_id: u64, scope: ConvergenceScope| QueuedConvergenceJob {
             seq,
@@ -881,15 +1010,10 @@ mod tests {
             },
         };
 
-        // Simulate channel-order inversion where newer seq 10 arrives ahead of older seq 5.
-        tx.send(make_job(5, 1, ConvergenceScope::AllBlocks))
-            .expect("send stale job");
-        let mut pending = HashSet::new();
-        let winning = coalesce_queued_jobs(
-            &rx,
-            make_job(10, 2, ConvergenceScope::OnlyUnmeasured),
-            &mut pending,
-        );
+        // Simulate out-of-order submission where newer seq 10 arrives ahead of older seq 5.
+        mailbox.push(make_job(10, 2, ConvergenceScope::OnlyUnmeasured), &completed);
+        mailbox.push(make_job(5, 1, ConvergenceScope::AllBlocks), &completed);
+        let winning = mailbox.take_next().expect("coalesced job");
         assert_eq!(
             winning.seq, 10,
             "coalescing must never replace a higher seq with an older out-of-order seq"
@@ -909,7 +1033,7 @@ mod tests {
     fn regression_layout_epoch_gate_drops_stale_typography_partial_flush() {
         let hub = DocumentIndexHub::new();
         let cache: Arc<SharedBlockCache<(), ()>> = Arc::new(SharedBlockCache::new());
-        let (_job_tx, job_rx) = unbounded::<QueuedConvergenceJob>();
+        let mailbox = Arc::new(ConvergenceMailbox::new());
         let (result_tx, _result_rx) = bounded::<MeasuredBlockHeight>(16);
         let gate = Arc::new(LayoutEpochGate::new());
         let old_epoch = gate.current();
@@ -938,12 +1062,12 @@ mod tests {
         let runner = ConvergenceRunner {
             engine: ParagraphLayoutEngine::new(FontLibrary::load_default()),
             cache,
-            job_rx,
+            mailbox,
             result_tx,
             writeback_tx: Some(hub.writeback_sender()),
             layout_gate: Arc::clone(&gate),
+            submitted_seq: Arc::new(AtomicU64::new(1)),
             completed_seq: Arc::new(AtomicU64::new(0)),
-            pending_all_blocks_docs: HashSet::new(),
         };
 
         // Simulate typography/citation-label change bumping layout_epoch before partial flush.

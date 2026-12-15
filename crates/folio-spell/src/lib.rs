@@ -8,6 +8,7 @@ pub mod personal;
 pub mod script_lints;
 pub mod tokenize;
 pub mod worker;
+mod worker_patch;
 
 pub use builder::{BuildStats, build_dictionary_fst, parse_wiktionary_entry};
 pub use dict::{

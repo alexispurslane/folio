@@ -684,3 +684,42 @@ fn regression_search_worker_does_not_drop_scan_queued_ahead_of_cancelled_replace
         );
     }
 }
+
+#[test]
+fn regression_conc11_search_worker_drop_cancels_and_joins_promptly() {
+    let md = (0..2_000)
+        .map(|i| format!("Paragraph {i} mentions needle and prose."))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let doc = DocumentBuffer::from_markdown(&md);
+    let cache = Arc::new(SharedSearchCache::new());
+    let worker = SearchWorker::spawn(Arc::clone(&cache));
+    let ignores = Arc::new(SearchIgnoreSet::default());
+    worker.submit_search_with_threshold(
+        SearchRequest {
+            doc_id: 1,
+            doc_version: doc.version(),
+            query_epoch: 1,
+            replacement_epoch: 1,
+            snapshot: doc.snapshot(),
+            viewport_blocks: 0..20,
+            query: SearchQuery {
+                pattern: "needle".into(),
+                replacement: "thread".into(),
+                regex_mode: false,
+                exact_case: false,
+                block_kind_mask: BlockKindMask::ALL,
+            },
+            ignores,
+            replace_mode: true,
+        },
+        0,
+    );
+    assert!(Arc::strong_count(&cache) >= 2);
+    drop(worker);
+    assert_eq!(
+        Arc::strong_count(&cache),
+        1,
+        "dropping SearchWorker must cancel and join its background thread before returning"
+    );
+}

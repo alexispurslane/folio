@@ -616,3 +616,84 @@ fn regression_spell_worker_repopulates_all_blocks_after_span_cache_overflow_rese
         assert_eq!(spans[0].word, format!("zzzerr{suffix}"));
     }
 }
+
+#[test]
+fn regression_conc14_minimap_boundary_across_1024_blocks() {
+    let dict = Arc::new(SpellDictionary::from_entries([
+        ("hello", 100),
+        ("world", 100),
+    ]));
+    let cache = Arc::new(SharedSpellCache::new());
+    let worker = Arc::new(SpellWorker::spawn(dict, Arc::clone(&cache)));
+    let hub = DocumentIndexHub::new();
+    hub.register(Arc::clone(&worker) as Arc<dyn DocIndexSubscriber>);
+
+    let md = (0..1_025)
+        .map(|i| format!("hello world {i}"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let shared = SharedDocument::new(31, DocumentBuffer::from_markdown(&md), Arc::clone(&hub));
+    hub.activate_document(31, shared.snapshot(), 0..20);
+    wait_idle(&worker);
+    assert!(
+        cache.minimap().blocks.is_empty(),
+        "1,025-block document exceeds MAX_LEGACY_MINIMAP_BLOCKS so minimap starts empty"
+    );
+
+    // Cross downward from 1,025 -> 1,024 blocks via incremental delete at index 100.
+    shared.edit(EditOrigin::User, |doc| {
+        doc.delete_block(100, DocPos::new(100, 0));
+    });
+    assert_eq!(shared.read(DocumentBuffer::block_count), 1_024);
+    wait_idle(&worker);
+    assert_eq!(
+        cache.minimap().blocks.len(),
+        1_024,
+        "crossing downward into <= 1,024 blocks must rebuild the full 1,024-block minimap"
+    );
+
+    // Cross upward from 1,024 -> 1,025 blocks via incremental insert at index 100.
+    shared.edit(EditOrigin::User, |doc| {
+        doc.insert_block(
+            100,
+            folio_core::BlockData::Text {
+                text: "hello world".into(),
+            },
+            DocPos::new(100, 0),
+        );
+    });
+    assert_eq!(shared.read(DocumentBuffer::block_count), 1_025);
+    wait_idle(&worker);
+    assert!(
+        cache.minimap().blocks.is_empty(),
+        "crossing upward past 1,024 blocks must clear stale minimap"
+    );
+}
+
+#[test]
+fn regression_conc11_spell_worker_drop_cancels_and_joins_promptly() {
+    let dict = Arc::new(SpellDictionary::from_entries([("hello", 100)]));
+    let cache = Arc::new(SharedSpellCache::new());
+    let worker = SpellWorker::spawn(dict, Arc::clone(&cache));
+    let md = (0..2_000)
+        .map(|i| format!("hello zzzmisspelled{i} world"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let doc = DocumentBuffer::from_markdown(&md);
+    worker.submit(folio_spell::SpellJob {
+        snapshot: doc.snapshot(),
+        viewport_blocks: 0..20,
+        dict_epoch: 1,
+        personal: Arc::new(std::collections::HashSet::new()),
+        session_ignore: Arc::new(std::collections::HashSet::new()),
+        cited_authors: Arc::new(std::collections::HashSet::new()),
+        enabled: true,
+    });
+    assert!(Arc::strong_count(&cache) >= 2);
+    drop(worker);
+    assert_eq!(
+        Arc::strong_count(&cache),
+        1,
+        "dropping SpellWorker must cancel and join its background thread before returning"
+    );
+}

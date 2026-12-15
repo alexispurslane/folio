@@ -20,17 +20,19 @@
 //!   `doc_version` before committing one atomic undoable edit on the UI thread.
 
 mod cache;
+mod mailbox;
 pub use cache::*;
+use mailbox::SearchMailbox;
 
-use crossbeam_channel::{Receiver, Sender, unbounded};
 use folio_core::{
     BlockEvalCache, BlockEvalPool, BlockKindMask, CompiledSearchPattern, ComposedBlockDelta,
     DocIndexSubscriber, DocumentEvent, DocumentSnapshot, EvalCancelToken, SearchIgnoreSet,
     SearchIgnoreStore, SearchMatchSpan, SearchQuery,
 };
 use std::ops::Range;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -100,7 +102,6 @@ struct SearchSubscriptionConfig {
     query_epoch: u64,
     replacement_epoch: u64,
     replace_mode: bool,
-    last_event: Option<(u64, DocumentSnapshot, Range<usize>)>,
 }
 
 impl Default for SearchSubscriptionConfig {
@@ -116,7 +117,6 @@ impl Default for SearchSubscriptionConfig {
             query_epoch: 0,
             replacement_epoch: 0,
             replace_mode: false,
-            last_event: None,
         }
     }
 }
@@ -127,7 +127,7 @@ type SearchPublishedCallback = Arc<dyn Fn(u64) + Send + Sync>;
 /// Dedicated background search coordinator (`folio-search`) dispatching `N = ceil(B / M)` block
 /// sweeps across `folio_core::BlockEvalPool::global()` and patching single-block edits inline.
 pub struct SearchWorker {
-    cmd_tx: Sender<WorkerCommand>,
+    mailbox: Arc<SearchMailbox>,
     submit_lock: Mutex<()>,
     cache: Arc<SharedSearchCache>,
     ignores: Arc<SearchIgnoreStore>,
@@ -137,22 +137,26 @@ pub struct SearchWorker {
     next_replace_job_id: AtomicU64,
     submitted_replace_id: AtomicU64,
     completed_replace_id: Arc<AtomicU64>,
+    idle_notify: Arc<(Mutex<()>, Condvar)>,
     on_published: Arc<RwLock<Option<SearchPublishedCallback>>>,
     _handle: Option<JoinHandle<()>>,
 }
 
 impl SearchWorker {
     pub fn spawn(cache: Arc<SharedSearchCache>) -> Self {
-        let (cmd_tx, cmd_rx) = unbounded::<WorkerCommand>();
         let completed_scan_seq = Arc::new(AtomicU64::new(0));
         let completed_replace_id = Arc::new(AtomicU64::new(0));
+        let idle_notify = Arc::new((Mutex::new(()), Condvar::new()));
+        let mailbox = Arc::new(SearchMailbox::new(
+            Arc::clone(&completed_scan_seq),
+            Arc::clone(&completed_replace_id),
+            Arc::clone(&idle_notify),
+        ));
         let on_published: Arc<RwLock<Option<SearchPublishedCallback>>> =
             Arc::new(RwLock::new(None));
         let worker_loop = SearchWorkerLoop {
-            cmd_rx,
+            mailbox: Arc::clone(&mailbox),
             cache: Arc::clone(&cache),
-            completed_scan_seq: Arc::clone(&completed_scan_seq),
-            completed_replace_id: Arc::clone(&completed_replace_id),
             on_published: Arc::clone(&on_published),
         };
         let handle = thread::Builder::new()
@@ -161,7 +165,7 @@ impl SearchWorker {
             .expect("failed to spawn search worker");
 
         Self {
-            cmd_tx,
+            mailbox,
             submit_lock: Mutex::new(()),
             cache,
             ignores: Arc::new(SearchIgnoreStore::new()),
@@ -171,6 +175,7 @@ impl SearchWorker {
             next_replace_job_id: AtomicU64::new(0),
             submitted_replace_id: AtomicU64::new(0),
             completed_replace_id,
+            idle_notify,
             on_published,
             _handle: Some(handle),
         }
@@ -179,14 +184,14 @@ impl SearchWorker {
     fn enqueue_scan_command(&self, seq: u64, cmd: WorkerCommand) {
         let _guard = self.submit_lock.lock().expect("search submit lock");
         self.submitted_scan_seq.fetch_max(seq, Ordering::AcqRel);
-        let _ = self.cmd_tx.send(cmd);
+        self.mailbox.push(cmd);
     }
 
     fn enqueue_replace_command(&self, job_id: u64, cmd: WorkerCommand) {
         let _guard = self.submit_lock.lock().expect("search submit lock");
         self.submitted_replace_id
             .fetch_max(job_id, Ordering::AcqRel);
-        let _ = self.cmd_tx.send(cmd);
+        self.mailbox.push(cmd);
     }
 
     /// Registers a push callback fired with the new `revision` right after `SharedSearchCache`
@@ -674,9 +679,32 @@ impl SearchWorker {
 
     /// Blocks until every queued scan and `Replace All` job completes (used in tests).
     pub fn wait_idle(&self) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while self.has_pending_work() && std::time::Instant::now() < deadline {
-            thread::sleep(std::time::Duration::from_millis(2));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut guard = self.idle_notify.0.lock().expect("search idle lock");
+        while self.has_pending_work() {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (next_guard, res) = self
+                .idle_notify
+                .1
+                .wait_timeout(guard, remaining)
+                .expect("search idle cvar");
+            guard = next_guard;
+            if res.timed_out() {
+                break;
+            }
+        }
+    }
+}
+
+impl Drop for SearchWorker {
+    fn drop(&mut self) {
+        self.cache.latest_search_seq.fetch_add(1, Ordering::AcqRel);
+        self.cache.cancel_replace_all();
+        self.mailbox.close();
+        if let Some(handle) = self._handle.take() {
+            let _ = handle.join();
         }
     }
 }
@@ -691,14 +719,9 @@ impl DocIndexSubscriber for SearchWorker {
             return;
         }
         let req = {
-            let Ok(mut cfg) = self.sub_config.lock() else {
+            let Ok(cfg) = self.sub_config.lock() else {
                 return;
             };
-            cfg.last_event = Some((
-                event.doc_id,
-                event.snapshot.clone(),
-                event.viewport_blocks.clone(),
-            ));
             if cfg.query.pattern.is_empty() {
                 None
             } else {
@@ -737,82 +760,39 @@ impl ScanOrWarm {
 }
 
 struct SearchWorkerLoop {
-    cmd_rx: Receiver<WorkerCommand>,
+    mailbox: Arc<SearchMailbox>,
     cache: Arc<SharedSearchCache>,
-    completed_scan_seq: Arc<AtomicU64>,
-    completed_replace_id: Arc<AtomicU64>,
     on_published: Arc<RwLock<Option<SearchPublishedCallback>>>,
 }
 
 impl SearchWorkerLoop {
     fn run(self) {
-        let mut pending_scan: Option<ScanOrWarm> = None;
-        let mut pending_replace: Option<Box<ReplaceAllWorkerJob>> = None;
-        loop {
-            if pending_scan.is_none() && pending_replace.is_none() {
-                let Ok(first) = self.cmd_rx.recv() else {
-                    break;
-                };
-                self.absorb_command(first, &mut pending_scan, &mut pending_replace);
-            }
-            while let Ok(newer) = self.cmd_rx.try_recv() {
-                self.absorb_command(newer, &mut pending_scan, &mut pending_replace);
-            }
-            // Prefer running pending_scan first so Scan completes (`scanning = false`) before
-            // ReplaceAll executes, letting ReplaceAll reuse the published snapshot and ensuring
-            // a queued or cancelled ReplaceAll never drops a pending Scan or WarmReplacements.
-            if let Some(scan_cmd) = pending_scan.take() {
-                match scan_cmd {
-                    ScanOrWarm::Scan(job) => self.run_scan_job(*job),
-                    ScanOrWarm::WarmReplacements(job) => self.run_warm_replacements(*job),
-                }
-            } else if let Some(replace_job) = pending_replace.take() {
-                self.run_replace_all(*replace_job);
-            }
-        }
-    }
-
-    fn absorb_command(
-        &self,
-        cmd: WorkerCommand,
-        pending_scan: &mut Option<ScanOrWarm>,
-        pending_replace: &mut Option<Box<ReplaceAllWorkerJob>>,
-    ) {
-        match cmd {
-            WorkerCommand::Scan(job) => {
-                self.absorb_scan_or_warm(ScanOrWarm::Scan(job), pending_scan);
-            }
-            WorkerCommand::WarmReplacements(job) => {
-                self.absorb_scan_or_warm(ScanOrWarm::WarmReplacements(job), pending_scan);
-            }
-            WorkerCommand::ReplaceAll(job) => {
-                if let Some(prev) = pending_replace.as_ref() {
-                    if job.job_id <= prev.job_id {
-                        self.completed_replace_id
-                            .fetch_max(job.job_id, Ordering::AcqRel);
-                        return;
+        while let Some(cmd) = self.mailbox.take_next() {
+            match cmd {
+                WorkerCommand::Scan(job) => {
+                    let seq = job.seq;
+                    let outcome = catch_unwind(AssertUnwindSafe(|| self.run_scan_job(*job)));
+                    if outcome.is_err() {
+                        self.mailbox.mark_scan_completed(seq);
                     }
-                    self.completed_replace_id
-                        .fetch_max(prev.job_id, Ordering::AcqRel);
                 }
-                *pending_replace = Some(job);
+                WorkerCommand::WarmReplacements(job) => {
+                    let seq = job.seq;
+                    let outcome =
+                        catch_unwind(AssertUnwindSafe(|| self.run_warm_replacements(*job)));
+                    if outcome.is_err() {
+                        self.mailbox.mark_scan_completed(seq);
+                    }
+                }
+                WorkerCommand::ReplaceAll(job) => {
+                    let job_id = job.job_id;
+                    let outcome = catch_unwind(AssertUnwindSafe(|| self.run_replace_all(*job)));
+                    if outcome.is_err() {
+                        self.mailbox.mark_replace_completed(job_id);
+                    }
+                }
             }
         }
-    }
-
-    fn absorb_scan_or_warm(&self, next: ScanOrWarm, pending_scan: &mut Option<ScanOrWarm>) {
-        let next_seq = next.seq();
-        if let Some(prev) = pending_scan.as_ref() {
-            let prev_seq = prev.seq();
-            if next_seq <= prev_seq {
-                self.completed_scan_seq
-                    .fetch_max(next_seq, Ordering::AcqRel);
-                return;
-            }
-            self.completed_scan_seq
-                .fetch_max(prev_seq, Ordering::AcqRel);
-        }
-        *pending_scan = Some(next);
     }
 
     fn scan_cancel_token(&self, seq: u64) -> EvalCancelToken {
@@ -846,7 +826,7 @@ impl SearchWorkerLoop {
             matcher,
             cancel.clone(),
         ) else {
-            self.completed_scan_seq.fetch_max(job.seq, Ordering::AcqRel);
+            self.mailbox.mark_scan_completed(job.seq);
             return;
         };
 
@@ -890,13 +870,13 @@ impl SearchWorkerLoop {
             };
             self.warm_replacements_and_publish(warm_job);
         }
-        self.completed_scan_seq.fetch_max(job.seq, Ordering::AcqRel);
+        self.mailbox.mark_scan_completed(job.seq);
     }
 
     fn run_warm_replacements(&self, job: WarmReplacementsJob) {
         let seq = job.seq;
         self.warm_replacements_and_publish(job);
-        self.completed_scan_seq.fetch_max(seq, Ordering::AcqRel);
+        self.mailbox.mark_scan_completed(seq);
     }
 
     fn warm_replacements_and_publish(&self, job: WarmReplacementsJob) {
@@ -938,14 +918,12 @@ impl SearchWorkerLoop {
         let cancel =
             EvalCancelToken::when_neq(Arc::clone(&self.cache.replace_cancel_seq), job.cancel_token);
         if cancel.is_cancelled() {
-            self.completed_replace_id
-                .fetch_max(job.job_id, Ordering::AcqRel);
+            self.mailbox.mark_replace_completed(job.job_id);
             return;
         }
 
         let Some((spans, runs)) = self.resolve_spans_for_replace_all(&job, &cancel) else {
-            self.completed_replace_id
-                .fetch_max(job.job_id, Ordering::AcqRel);
+            self.mailbox.mark_replace_completed(job.job_id);
             return;
         };
 
@@ -954,8 +932,7 @@ impl SearchWorkerLoop {
             .cache
             .set_replace_all_progress_if_active(&cancel, 0, total_matches)
         {
-            self.completed_replace_id
-                .fetch_max(job.job_id, Ordering::AcqRel);
+            self.mailbox.mark_replace_completed(job.job_id);
             return;
         }
 
@@ -971,8 +948,7 @@ impl SearchWorkerLoop {
             cancel: cancel.clone(),
         });
         if !warm_ok {
-            self.completed_replace_id
-                .fetch_max(job.job_id, Ordering::AcqRel);
+            self.mailbox.mark_replace_completed(job.job_id);
             return;
         }
 
@@ -998,8 +974,7 @@ impl SearchWorkerLoop {
                 }
             })
         else {
-            self.completed_replace_id
-                .fetch_max(job.job_id, Ordering::AcqRel);
+            self.mailbox.mark_replace_completed(job.job_id);
             return;
         };
 
@@ -1016,8 +991,7 @@ impl SearchWorkerLoop {
         ) {
             notify_search_published(&self.on_published, rev);
         }
-        self.completed_replace_id
-            .fetch_max(job.job_id, Ordering::AcqRel);
+        self.mailbox.mark_replace_completed(job.job_id);
     }
 
     fn resolve_spans_for_replace_all(
@@ -1329,17 +1303,14 @@ mod tests {
 
     #[test]
     fn regression_absorb_command_preserves_scan_and_replace_all_independently() {
-        let (_tx, rx) = unbounded::<WorkerCommand>();
-        let cache = Arc::new(SharedSearchCache::new());
         let completed_scan_seq = Arc::new(AtomicU64::new(0));
         let completed_replace_id = Arc::new(AtomicU64::new(0));
-        let loop_state = SearchWorkerLoop {
-            cmd_rx: rx,
-            cache,
-            completed_scan_seq: Arc::clone(&completed_scan_seq),
-            completed_replace_id: Arc::clone(&completed_replace_id),
-            on_published: Arc::new(RwLock::new(None)),
-        };
+        let idle_notify = Arc::new((Mutex::new(()), Condvar::new()));
+        let mailbox = SearchMailbox::new(
+            Arc::clone(&completed_scan_seq),
+            Arc::clone(&completed_replace_id),
+            idle_notify,
+        );
 
         let doc = DocumentBuffer::from_markdown("cat and cat");
         let query = SearchQuery {
@@ -1352,56 +1323,45 @@ mod tests {
         let pattern = Arc::new(CompiledSearchPattern::compile(&query).unwrap().unwrap());
         let ignores = Arc::new(SearchIgnoreSet::default());
 
-        let mut pending_scan: Option<ScanOrWarm> = None;
-        let mut pending_replace: Option<Box<ReplaceAllWorkerJob>> = None;
+        mailbox.push(WorkerCommand::Scan(Box::new(ScanJob {
+            seq: 3,
+            req: SearchRequest {
+                doc_id: 1,
+                doc_version: doc.version(),
+                query_epoch: 1,
+                replacement_epoch: 1,
+                snapshot: doc.snapshot(),
+                viewport_blocks: 0..1,
+                query: query.clone(),
+                ignores: Arc::clone(&ignores),
+                replace_mode: false,
+            },
+            pattern: Arc::clone(&pattern),
+        })));
+        mailbox.push(WorkerCommand::ReplaceAll(Box::new(ReplaceAllWorkerJob {
+            job_id: 1,
+            cancel_token: 1,
+            req: ReplaceAllRequest {
+                doc_id: 1,
+                doc_version: doc.version(),
+                query_epoch: 1,
+                replacement_epoch: 1,
+                snapshot: doc.snapshot(),
+                query,
+                ignores,
+            },
+            pattern,
+        })));
 
-        loop_state.absorb_command(
-            WorkerCommand::Scan(Box::new(ScanJob {
-                seq: 3,
-                req: SearchRequest {
-                    doc_id: 1,
-                    doc_version: doc.version(),
-                    query_epoch: 1,
-                    replacement_epoch: 1,
-                    snapshot: doc.snapshot(),
-                    viewport_blocks: 0..1,
-                    query: query.clone(),
-                    ignores: Arc::clone(&ignores),
-                    replace_mode: false,
-                },
-                pattern: Arc::clone(&pattern),
-            })),
-            &mut pending_scan,
-            &mut pending_replace,
-        );
-        loop_state.absorb_command(
-            WorkerCommand::ReplaceAll(Box::new(ReplaceAllWorkerJob {
-                job_id: 1,
-                cancel_token: 1,
-                req: ReplaceAllRequest {
-                    doc_id: 1,
-                    doc_version: doc.version(),
-                    query_epoch: 1,
-                    replacement_epoch: 1,
-                    snapshot: doc.snapshot(),
-                    query,
-                    ignores,
-                },
-                pattern,
-            })),
-            &mut pending_scan,
-            &mut pending_replace,
-        );
-
-        assert_eq!(
-            pending_scan.as_ref().map(ScanOrWarm::seq),
-            Some(3),
+        let first = mailbox.take_next().expect("scan command first");
+        assert!(
+            matches!(first, WorkerCommand::Scan(ref job) if job.seq == 3),
             "ReplaceAll must never evict a queued Scan"
         );
-        assert_eq!(
-            pending_replace.as_ref().map(|j| j.job_id),
-            Some(1),
-            "ReplaceAll must remain queued in its own slot"
+        let second = mailbox.take_next().expect("replace command second");
+        assert!(
+            matches!(second, WorkerCommand::ReplaceAll(ref job) if job.job_id == 1),
+            "queued ReplaceAll must remain available after Scan"
         );
         assert_eq!(completed_scan_seq.load(Ordering::Acquire), 0);
         assert_eq!(completed_replace_id.load(Ordering::Acquire), 0);

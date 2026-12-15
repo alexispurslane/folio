@@ -5,6 +5,9 @@ use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SAVE_TMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// User-maintained personal dictionary of custom words persisted across launches.
 #[derive(Debug, Clone, Default)]
@@ -61,12 +64,14 @@ impl PersonalDictionary {
             content.push_str(w);
             content.push('\n');
         }
+        let nonce = SAVE_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(
-            ".{}.tmp.{}",
+            ".{}.tmp.{}.{}",
             path.file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("dictionary.txt"),
-            std::process::id()
+            std::process::id(),
+            nonce
         );
         let tmp_path = path.with_file_name(tmp_name);
         fs::write(&tmp_path, content)?;

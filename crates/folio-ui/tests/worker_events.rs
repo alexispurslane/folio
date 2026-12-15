@@ -1081,3 +1081,61 @@ fn typing_single_character_without_wrap_updates_caret_rect_without_echo_events()
         "steady-state typing draw() must emit zero echo events, got {draw_events:?}"
     );
 }
+
+#[test]
+fn regression_conc11_closed_doc_writebacks_do_not_starve_open_doc_bibliography_or_heights() {
+    use folio_core::{BibliographyEntrySpec, build_bibliography_writeback};
+
+    let (mut app, _dir) = boot_test_app("# Draft\n\nBody citing [@knuth84].\n");
+    app.flush_background_workers_sync();
+    app.flush_store_writer_sync();
+    let _ = app.drain_worker_events_sync();
+
+    let doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
+    let shared_doc = app.documents[&doc_id].doc.clone();
+    let snap = shared_doc.snapshot();
+    let gen1 = snap.block(1).generation;
+    let tx = app.services.index_hub.writeback_sender();
+
+    // Flood 30 stale height writebacks for a closed/unknown doc ahead of the open doc's work.
+    for _ in 0..30 {
+        tx.send(TreeWriteback::heights(999_999, &snap, None, Vec::new()))
+            .expect("send closed-doc height writeback");
+    }
+    tx.send(TreeWriteback::heights(
+        doc_id.0,
+        &snap,
+        None,
+        vec![MeasuredHeightEntry {
+            block_idx: 1,
+            generation: gen1,
+            height_px: 123.0,
+        }],
+    ))
+    .expect("send open-doc height writeback");
+    let wb_bib = build_bibliography_writeback(
+        doc_id.0,
+        &snap,
+        "Works Cited",
+        &[BibliographyEntrySpec {
+            cite_key: "knuth84".into(),
+            formatted_markdown: "Knuth, Donald. 1984. The TeXbook.".into(),
+        }],
+    )
+    .expect("bibliography writeback");
+    tx.send(wb_bib).expect("send bibliography writeback");
+
+    // One drain turn must skip closed-doc writebacks without spending budget and apply both
+    // the open doc's bibliography and height writeback immediately.
+    let _ = app.drain_worker_events_sync();
+    assert_eq!(
+        shared_doc.read(|buf| buf.block(1).height_state),
+        HeightState::Measured(123.0),
+        "closed-doc writebacks must not consume drain budget and starve open-doc heights"
+    );
+    assert_eq!(
+        shared_doc.read(|buf| buf.bibliography_entry_count()),
+        1,
+        "DerivedBibliography must drain ahead of queued heights on the very first turn"
+    );
+}

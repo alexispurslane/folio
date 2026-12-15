@@ -577,3 +577,87 @@ fn regression_cancelled_prepare_epoch_and_eval_sparse_never_roll_back_newer_epoc
     );
     cache.check_invariants();
 }
+
+#[test]
+fn regression_conc12_pool_survives_drop_panic_and_external_caller_never_steals_other_batch() {
+    use std::collections::HashSet;
+    use std::sync::Barrier;
+    use std::time::Duration;
+
+    // 1. A panic inside Drop of a captured value on a pool worker must not kill the worker thread.
+    struct PanicOnWorkerDrop;
+    impl Drop for PanicOnWorkerDrop {
+        fn drop(&mut self) {
+            if std::thread::current()
+                .name()
+                .is_some_and(|n| n.starts_with("folio-eval-"))
+            {
+                panic!("simulated drop panic on pool worker");
+            }
+        }
+    }
+
+    let pool = BlockEvalPool::new(2);
+    for _ in 0..4 {
+        let guard = Arc::new(PanicOnWorkerDrop);
+        let _ = pool.map_parallel(vec![0usize, 1, 2, 3], move |x| {
+            let _keep = Arc::clone(&guard);
+            std::thread::sleep(Duration::from_millis(5));
+            x + 1
+        });
+    }
+    // Give any worker drop a moment, then confirm worker threads are still alive and serving tasks.
+    let worker_hits = Arc::new(AtomicUsize::new(0));
+    let hits_ref = Arc::clone(&worker_hits);
+    let out = pool.map_parallel(vec![0usize, 1, 2, 3], move |x| {
+        if std::thread::current()
+            .name()
+            .is_some_and(|n| n.starts_with("folio-eval-"))
+        {
+            hits_ref.fetch_add(1, Ordering::AcqRel);
+        }
+        std::thread::sleep(Duration::from_millis(15));
+        x
+    });
+    assert_eq!(out, vec![0, 1, 2, 3]);
+    assert!(
+        worker_hits.load(Ordering::Acquire) > 0,
+        "pool worker threads must stay alive after a task Drop panic"
+    );
+
+    // 2. An external caller waiting on its own batch must never steal an unrelated background batch's task.
+    let pool2 = Arc::new(BlockEvalPool::new(2));
+    let bg_started = Arc::new(Barrier::new(3));
+    let bg_started_clone = Arc::clone(&bg_started);
+    let bg_item_threads = Arc::new(std::sync::Mutex::new(HashSet::new()));
+    let bg_threads_clone = Arc::clone(&bg_item_threads);
+    let pool_bg = Arc::clone(&pool2);
+    let bg_handle = std::thread::spawn(move || {
+        // 4 items on 2-worker pool: bg thread takes item 0, 2 workers take items 1 & 2, item 3 stays queued.
+        pool_bg.map_parallel(vec![0usize, 1, 2, 3], move |idx| {
+            if idx < 3 {
+                bg_started_clone.wait();
+                std::thread::sleep(Duration::from_millis(120));
+            } else {
+                bg_threads_clone
+                    .lock()
+                    .unwrap()
+                    .insert(std::thread::current().id());
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            idx
+        })
+    });
+
+    // Wait until bg thread + both workers are inside items 0, 1, 2 (item 3 is queued).
+    std::thread::sleep(Duration::from_millis(20));
+    let ext_thread_id = std::thread::current().id();
+    let res_fast = pool2.map_parallel(vec![10usize, 20], |x| x * 2);
+    assert_eq!(res_fast, vec![20, 40]);
+
+    let _ = bg_handle.join().expect("bg batch");
+    assert!(
+        !bg_item_threads.lock().unwrap().contains(&ext_thread_id),
+        "external caller must never steal an unrelated batch's queued work"
+    );
+}

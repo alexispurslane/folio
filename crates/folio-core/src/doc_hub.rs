@@ -20,11 +20,12 @@
 use crate::document::{BlockContentChange, ComposedBlockDelta, DocumentBuffer, DocumentSnapshot};
 use crate::markdown::BibliographyEntrySpec;
 use crate::sum_tree::{BlockSumTree, MeasuredHeightEntry, TreeRootPin};
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use crossbeam_channel::{Receiver, SendError, Sender, unbounded};
+use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 /// Identifies who caused a document mutation or broadcast event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -132,60 +133,109 @@ pub trait DocIndexSubscriber: Send + Sync {
 /// Optional push notification callback fired immediately after a `TreeWriteback` is enqueued.
 type WritebackCallback = Arc<dyn Fn() + Send + Sync>;
 
-/// Cloneable writeback channel handle that enqueues a `TreeWriteback` and immediately invokes
-/// the registered `DocumentIndexHub` writeback callback (if any).
+/// Cloneable writeback channel handle that routes `DerivedBibliography` ahead of `DerivedLayout`
+/// writebacks and immediately invokes the registered `DocumentIndexHub` writeback callback.
 #[derive(Clone)]
 pub struct WritebackSender {
-    tx: Sender<TreeWriteback>,
+    bib_tx: Sender<TreeWriteback>,
+    height_tx: Sender<TreeWriteback>,
     on_writeback: Arc<RwLock<Option<WritebackCallback>>>,
+    latest_active_snapshot: Arc<ArcSwapOption<(u64, DocumentSnapshot)>>,
 }
 
 impl WritebackSender {
-    /// Sends `wb` on the underlying channel and immediately fires the registered callback on success.
+    /// Sends `wb` on the priority queue for its `EditOrigin` and immediately fires the callback.
     pub fn send(&self, wb: TreeWriteback) -> Result<(), Box<SendError<TreeWriteback>>> {
-        self.tx.send(wb).map_err(Box::new)?;
+        let tx = match wb.origin() {
+            EditOrigin::DerivedBibliography => &self.bib_tx,
+            _ => &self.height_tx,
+        };
+        tx.send(wb).map_err(Box::new)?;
         let cb = self.on_writeback.read().ok().and_then(|g| g.clone());
         if let Some(cb) = cb {
             cb();
         }
         Ok(())
     }
+
+    /// Wait-free read of the latest active `DocumentSnapshot` when `doc_id` is currently active.
+    pub fn latest_active_snapshot(&self, doc_id: u64) -> Option<DocumentSnapshot> {
+        self.latest_active_snapshot
+            .load_full()
+            .filter(|arc| arc.0 == doc_id)
+            .map(|arc| arc.1.clone())
+    }
+}
+
+struct PublishPayload {
+    doc_id: u64,
+    snapshot: DocumentSnapshot,
+    origin: EditOrigin,
+    content_changes: Arc<[BlockContentChange]>,
+}
+
+#[derive(Default)]
+struct PublishState {
+    last_published_version: HashMap<u64, (u64, u64)>,
+}
+
+fn pack_viewport(range: Range<usize>) -> u64 {
+    let start = u32::try_from(range.start).unwrap_or(u32::MAX);
+    let end = u32::try_from(range.end.max(range.start)).unwrap_or(u32::MAX);
+    (u64::from(start) << 32) | u64::from(end)
+}
+
+fn unpack_viewport(packed: u64) -> Range<usize> {
+    let start = (packed >> 32) as usize;
+    let end = (packed as u32) as usize;
+    start..end.max(start)
 }
 
 /// Central document broadcast bus coordinating all registered block-level indexing workers
 /// and collecting persistent `TreeWriteback` payloads from workers that refine `BlockSumTree`.
 pub struct DocumentIndexHub {
-    subscribers: RwLock<Vec<Arc<dyn DocIndexSubscriber>>>,
-    writeback_tx: Sender<TreeWriteback>,
-    writeback_rx: Receiver<TreeWriteback>,
+    subscribers: ArcSwap<Vec<Arc<dyn DocIndexSubscriber>>>,
+    subscribers_lock: Mutex<()>,
+    publish_state: Mutex<PublishState>,
+    bib_tx: Sender<TreeWriteback>,
+    bib_rx: Receiver<TreeWriteback>,
+    height_tx: Sender<TreeWriteback>,
+    height_rx: Receiver<TreeWriteback>,
     on_writeback: Arc<RwLock<Option<WritebackCallback>>>,
     active_doc_id: AtomicU64,
-    active_viewport_start: AtomicUsize,
-    active_viewport_end: AtomicUsize,
-    latest_active_snapshot: ArcSwapOption<(u64, DocumentSnapshot)>,
+    active_viewport: AtomicU64,
+    latest_active_snapshot: Arc<ArcSwapOption<(u64, DocumentSnapshot)>>,
 }
 
 impl DocumentIndexHub {
-    /// Creates a new empty `DocumentIndexHub` with an unbounded non-blocking writeback channel.
+    /// Creates a new empty `DocumentIndexHub` with split bibliography and height writeback queues.
     pub fn new() -> Arc<Self> {
-        let (writeback_tx, writeback_rx) = unbounded();
+        let (bib_tx, bib_rx) = unbounded();
+        let (height_tx, height_rx) = unbounded();
         Arc::new(Self {
-            subscribers: RwLock::new(Vec::new()),
-            writeback_tx,
-            writeback_rx,
+            subscribers: ArcSwap::from_pointee(Vec::new()),
+            subscribers_lock: Mutex::new(()),
+            publish_state: Mutex::new(PublishState::default()),
+            bib_tx,
+            bib_rx,
+            height_tx,
+            height_rx,
             on_writeback: Arc::new(RwLock::new(None)),
             active_doc_id: AtomicU64::new(0),
-            active_viewport_start: AtomicUsize::new(0),
-            active_viewport_end: AtomicUsize::new(32),
-            latest_active_snapshot: ArcSwapOption::empty(),
+            active_viewport: AtomicU64::new(pack_viewport(0..32)),
+            latest_active_snapshot: Arc::new(ArcSwapOption::empty()),
         })
     }
 
     /// Registers a background indexing subscriber to receive all future `DocumentEvent`s.
     pub fn register(&self, subscriber: Arc<dyn DocIndexSubscriber>) {
-        if let Ok(mut guard) = self.subscribers.write() {
-            guard.push(subscriber);
-        }
+        let _guard = self
+            .subscribers_lock
+            .lock()
+            .expect("document hub subscribers lock");
+        let mut next = (**self.subscribers.load()).clone();
+        next.push(subscriber);
+        self.subscribers.store(Arc::new(next));
     }
 
     /// Registers a push callback fired immediately after any worker enqueues a `TreeWriteback`.
@@ -198,40 +248,55 @@ impl DocumentIndexHub {
     /// Returns a cloneable non-blocking channel sender for workers returning `TreeWriteback`s.
     pub fn writeback_sender(&self) -> WritebackSender {
         WritebackSender {
-            tx: self.writeback_tx.clone(),
+            bib_tx: self.bib_tx.clone(),
+            height_tx: self.height_tx.clone(),
             on_writeback: Arc::clone(&self.on_writeback),
+            latest_active_snapshot: Arc::clone(&self.latest_active_snapshot),
         }
     }
 
     /// Returns `true` when at least one `TreeWriteback` is queued for commit.
     pub fn has_pending_writebacks(&self) -> bool {
-        !self.writeback_rx.is_empty()
+        !self.bib_rx.is_empty() || !self.height_rx.is_empty()
     }
 
-    /// Non-blocking drain of up to `max_count` queued `TreeWriteback`s.
+    /// Non-blocking drain of up to `max_count` queued `TreeWriteback`s, draining
+    /// `DerivedBibliography` ahead of `DerivedLayout` height batches.
     pub fn drain_writebacks(&self, max_count: usize) -> Vec<TreeWriteback> {
-        let mut out = Vec::with_capacity(max_count.min(64));
-        while out.len() < max_count {
-            let Ok(wb) = self.writeback_rx.try_recv() else {
-                break;
-            };
-            out.push(wb);
+        self.drain_writebacks_matching(max_count, |_| true)
+    }
+
+    /// Non-blocking drain of up to `max_count` matching `TreeWriteback`s, prioritizing
+    /// `DerivedBibliography` ahead of `DerivedLayout` and skipping rejected entries (such as
+    /// closed documents) without spending `max_count` budget.
+    pub fn drain_writebacks_matching(
+        &self,
+        max_count: usize,
+        mut keep: impl FnMut(&TreeWriteback) -> bool,
+    ) -> Vec<TreeWriteback> {
+        if max_count == 0 {
+            return Vec::new();
         }
+        let mut out = Vec::with_capacity(max_count.min(64));
+        let mut budget = DrainBudget {
+            max_count,
+            max_discard: max_count.saturating_mul(64).max(1_024),
+            discarded: 0,
+        };
+        drain_queue_filtered(&self.bib_rx, &mut budget, &mut out, &mut keep);
+        drain_queue_filtered(&self.height_rx, &mut budget, &mut out, &mut keep);
         out
     }
 
-    /// Updates the wait-free active viewport block range attached to subsequent broadcasts.
+    /// Updates the atomic active viewport block range attached to subsequent broadcasts.
     pub fn set_active_viewport(&self, range: Range<usize>) {
-        self.active_viewport_start
-            .store(range.start, Ordering::Relaxed);
-        self.active_viewport_end.store(range.end, Ordering::Relaxed);
+        self.active_viewport
+            .store(pack_viewport(range), Ordering::Release);
     }
 
-    /// Reads the latest wait-free active viewport block range.
+    /// Reads the latest atomic active viewport block range without tearing.
     pub fn active_viewport(&self) -> Range<usize> {
-        let start = self.active_viewport_start.load(Ordering::Relaxed);
-        let end = self.active_viewport_end.load(Ordering::Relaxed);
-        start..end.max(start)
+        unpack_viewport(self.active_viewport.load(Ordering::Acquire))
     }
 
     /// Returns the currently active `doc_id`, or `0` before the first activation.
@@ -253,8 +318,22 @@ impl DocumentIndexHub {
         snapshot: DocumentSnapshot,
         viewport_blocks: Range<usize>,
     ) {
+        let mut state = self
+            .publish_state
+            .lock()
+            .expect("document hub publish_state lock");
         self.active_doc_id.store(doc_id, Ordering::Release);
         self.set_active_viewport(viewport_blocks.clone());
+        let buf_id = snapshot.buffer_id();
+        let should_record = state
+            .last_published_version
+            .get(&doc_id)
+            .is_none_or(|&(prev_buf, prev_ver)| prev_buf != buf_id || snapshot.version >= prev_ver);
+        if should_record {
+            state
+                .last_published_version
+                .insert(doc_id, (buf_id, snapshot.version));
+        }
         self.latest_active_snapshot
             .store(Some(Arc::new((doc_id, snapshot.clone()))));
         let event = DocumentEvent {
@@ -266,6 +345,7 @@ impl DocumentIndexHub {
             content_changes: Arc::from([]),
         };
         self.broadcast(&event);
+        drop(state);
     }
 
     /// Publishes one document change event to every registered subscriber.
@@ -284,10 +364,51 @@ impl DocumentIndexHub {
         if origin == EditOrigin::DerivedLayout {
             return;
         }
+        let guard = self
+            .publish_state
+            .lock()
+            .expect("document hub publish_state lock");
+        self.publish_with_changes_locked(
+            guard,
+            PublishPayload {
+                doc_id,
+                snapshot,
+                origin,
+                content_changes,
+            },
+        );
+    }
+
+    fn publish_with_changes_locked(
+        &self,
+        mut state: MutexGuard<'_, PublishState>,
+        payload: PublishPayload,
+    ) {
+        let PublishPayload {
+            doc_id,
+            snapshot,
+            origin,
+            content_changes,
+        } = payload;
+        if origin == EditOrigin::DerivedLayout {
+            return;
+        }
+        let buf_id = snapshot.buffer_id();
+        let is_stale_version = state
+            .last_published_version
+            .get(&doc_id)
+            .is_some_and(|&(prev_buf, prev_ver)| prev_buf == buf_id && snapshot.version <= prev_ver);
+        if !is_stale_version {
+            state
+                .last_published_version
+                .insert(doc_id, (buf_id, snapshot.version));
+        }
         let is_active = self.active_doc_id.load(Ordering::Acquire) == doc_id;
         let viewport_blocks = if is_active {
-            self.latest_active_snapshot
-                .store(Some(Arc::new((doc_id, snapshot.clone()))));
+            if !is_stale_version {
+                self.latest_active_snapshot
+                    .store(Some(Arc::new((doc_id, snapshot.clone()))));
+            }
             self.active_viewport()
         } else {
             0..snapshot.block_count().min(32)
@@ -301,14 +422,60 @@ impl DocumentIndexHub {
             content_changes,
         };
         self.broadcast(&event);
+        drop(state);
+    }
+
+    fn refresh_layout_snapshot_locked(
+        &self,
+        _state: MutexGuard<'_, PublishState>,
+        doc_id: u64,
+        snapshot: DocumentSnapshot,
+    ) {
+        if self.active_doc_id.load(Ordering::Acquire) != doc_id {
+            return;
+        }
+        let matches_active = self.latest_active_snapshot.load_full().is_some_and(|cur| {
+            cur.0 == doc_id
+                && cur.1.buffer_id() == snapshot.buffer_id()
+                && cur.1.version == snapshot.version
+        });
+        if matches_active {
+            self.latest_active_snapshot
+                .store(Some(Arc::new((doc_id, snapshot))));
+        }
     }
 
     fn broadcast(&self, event: &DocumentEvent) {
-        let Ok(guard) = self.subscribers.read() else {
-            return;
-        };
-        for subscriber in guard.iter() {
+        let subs = self.subscribers.load();
+        for subscriber in subs.iter() {
             subscriber.on_document_event(event);
+        }
+    }
+}
+
+struct DrainBudget {
+    max_count: usize,
+    max_discard: usize,
+    discarded: usize,
+}
+
+fn drain_queue_filtered(
+    rx: &Receiver<TreeWriteback>,
+    budget: &mut DrainBudget,
+    out: &mut Vec<TreeWriteback>,
+    keep: &mut impl FnMut(&TreeWriteback) -> bool,
+) {
+    while out.len() < budget.max_count {
+        let Ok(wb) = rx.try_recv() else {
+            break;
+        };
+        if keep(&wb) {
+            out.push(wb);
+        } else {
+            budget.discarded += 1;
+            if budget.discarded >= budget.max_discard {
+                break;
+            }
         }
     }
 }
@@ -360,21 +527,32 @@ impl SharedDocument {
         self.read(DocumentBuffer::snapshot)
     }
 
-    /// Executes a mutation on the underlying `DocumentBuffer`, releases the mutex, and
-    /// automatically broadcasts ONE `DocumentEvent` if `version` increased.
+    /// Executes a mutation on the underlying `DocumentBuffer`, acquires `publish_state` in
+    /// lock order `inner -> publish_state` before dropping `inner`, and broadcasts ONE
+    /// `DocumentEvent` if `version` increased.
     pub fn edit<R>(&self, origin: EditOrigin, f: impl FnOnce(&mut DocumentBuffer) -> R) -> R {
-        let (result, maybe_event) = {
-            let mut doc = self.inner.lock().expect("shared document lock");
-            let before = doc.version();
-            let result = f(&mut doc);
-            let changes = doc.take_pending_content_changes();
-            let snap = (doc.version() != before && origin != EditOrigin::DerivedLayout)
-                .then(|| (doc.snapshot(), Arc::<[BlockContentChange]>::from(changes)));
-            (result, snap)
-        };
+        let mut doc = self.inner.lock().expect("shared document lock");
+        let before = doc.version();
+        let result = f(&mut doc);
+        let changes = doc.take_pending_content_changes();
+        let maybe_event = (doc.version() != before && origin != EditOrigin::DerivedLayout)
+            .then(|| (doc.snapshot(), Arc::<[BlockContentChange]>::from(changes)));
         if let Some((snap, changes)) = maybe_event {
-            self.hub
-                .publish_with_changes(self.doc_id, snap, origin, changes);
+            let publish_guard = self
+                .hub
+                .publish_state
+                .lock()
+                .expect("document hub publish_state lock");
+            drop(doc);
+            self.hub.publish_with_changes_locked(
+                publish_guard,
+                PublishPayload {
+                    doc_id: self.doc_id,
+                    snapshot: snap,
+                    origin,
+                    content_changes: changes,
+                },
+            );
         }
         result
     }
@@ -393,25 +571,40 @@ impl SharedDocument {
         before: impl FnOnce(&DocumentBuffer) -> A,
         after: impl FnOnce(&DocumentBuffer, A),
     ) -> WritebackOutcome {
-        let (outcome, maybe_event) = {
-            let mut doc = self.inner.lock().expect("shared document lock");
-            let token = before(&doc);
-            let outcome = doc.apply_tree_writeback(wb);
-            if outcome.changed {
-                after(&doc, token);
-            }
-            let changes = doc.take_pending_content_changes();
-            let snap = (outcome.changed && outcome.origin == EditOrigin::DerivedBibliography)
-                .then(|| (doc.snapshot(), Arc::<[BlockContentChange]>::from(changes)));
-            (outcome, snap)
-        };
-        if let Some((snap, changes)) = maybe_event {
-            self.hub.publish_with_changes(
-                self.doc_id,
-                snap,
-                EditOrigin::DerivedBibliography,
-                changes,
+        let mut doc = self.inner.lock().expect("shared document lock");
+        let token = before(&doc);
+        let outcome = doc.apply_tree_writeback(wb);
+        if outcome.changed {
+            after(&doc, token);
+        }
+        let changes = doc.take_pending_content_changes();
+        if outcome.changed && outcome.origin == EditOrigin::DerivedBibliography {
+            let snap = doc.snapshot();
+            let publish_guard = self
+                .hub
+                .publish_state
+                .lock()
+                .expect("document hub publish_state lock");
+            drop(doc);
+            self.hub.publish_with_changes_locked(
+                publish_guard,
+                PublishPayload {
+                    doc_id: self.doc_id,
+                    snapshot: snap,
+                    origin: EditOrigin::DerivedBibliography,
+                    content_changes: Arc::<[BlockContentChange]>::from(changes),
+                },
             );
+        } else if outcome.changed && outcome.origin == EditOrigin::DerivedLayout {
+            let snap = doc.snapshot();
+            let publish_guard = self
+                .hub
+                .publish_state
+                .lock()
+                .expect("document hub publish_state lock");
+            drop(doc);
+            self.hub
+                .refresh_layout_snapshot_locked(publish_guard, self.doc_id, snap);
         }
         outcome
     }

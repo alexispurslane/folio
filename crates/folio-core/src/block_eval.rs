@@ -16,13 +16,13 @@ use crate::document::{Block, DocumentSnapshot};
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use std::any::Any;
+use std::cell::Cell;
 use std::hash::{BuildHasher, Hasher};
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
 /// Stride (in blocks) between cancellation polls and `papaya` epoch guard re-pins.
 const CANCEL_CHECK_INTERVAL: usize = 256;
@@ -74,25 +74,51 @@ pub struct BlockEvalJob<E> {
 type PoolTask = Box<dyn FnOnce() + Send + 'static>;
 type SlotResult<R> = Mutex<Option<Result<R, Box<dyn Any + Send + 'static>>>>;
 
-struct BatchState<R> {
+thread_local! {
+    static IN_EVAL_POOL_WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+struct BatchState<T, R> {
+    inputs: Vec<Mutex<Option<T>>>,
+    next_idx: AtomicUsize,
     slots: Vec<SlotResult<R>>,
     remaining: AtomicUsize,
     done_lock: Mutex<bool>,
     done_cvar: Condvar,
 }
 
-impl<R> BatchState<R> {
-    fn new(len: usize) -> Self {
+impl<T, R> BatchState<T, R> {
+    fn new(items: Vec<T>) -> Self {
+        let len = items.len();
+        let inputs = items.into_iter().map(|it| Mutex::new(Some(it))).collect();
         let mut slots = Vec::with_capacity(len);
         for _ in 0..len {
             slots.push(Mutex::new(None));
         }
         Self {
+            inputs,
+            next_idx: AtomicUsize::new(0),
             slots,
             remaining: AtomicUsize::new(len),
             done_lock: Mutex::new(false),
             done_cvar: Condvar::new(),
         }
+    }
+
+    fn run_next<F>(&self, func: &F) -> bool
+    where
+        F: Fn(T) -> R,
+    {
+        let idx = self.next_idx.fetch_add(1, Ordering::AcqRel);
+        let Some(slot_in) = self.inputs.get(idx) else {
+            return false;
+        };
+        let Some(item) = slot_in.lock().expect("pool input lock").take() else {
+            return false;
+        };
+        let outcome = catch_unwind(AssertUnwindSafe(|| func(item)));
+        self.complete_slot(idx, outcome);
+        true
     }
 
     fn complete_slot(&self, idx: usize, outcome: Result<R, Box<dyn Any + Send + 'static>>) {
@@ -107,8 +133,9 @@ impl<R> BatchState<R> {
 
 /// Persistent `M`-thread worker pool shared across Folio's whole-document operations.
 ///
-/// Calling threads help execute queued tasks while waiting for a batch to finish,
-/// keeping all `M` cores busy and preventing deadlock even under concurrent or nested calls.
+/// Calling threads help execute unclaimed items from their own batch while waiting for pool
+/// workers to finish the rest, keeping all `M` cores busy without stealing unrelated batches
+/// or busy-polling on a timer.
 pub struct BlockEvalPool {
     tx: Option<Sender<PoolTask>>,
     rx: Receiver<PoolTask>,
@@ -140,8 +167,9 @@ impl BlockEvalPool {
             let handle = thread::Builder::new()
                 .name(format!("folio-eval-{idx}"))
                 .spawn(move || {
+                    IN_EVAL_POOL_WORKER.with(|flag| flag.set(true));
                     while let Ok(task) = worker_rx.recv() {
-                        task();
+                        let _ = catch_unwind(AssertUnwindSafe(task));
                     }
                 })
                 .expect("failed to spawn folio-eval worker thread");
@@ -192,28 +220,24 @@ impl BlockEvalPool {
             return items.into_iter().map(f).collect();
         };
 
-        let len = items.len();
-        let state = Arc::new(BatchState::<R>::new(len));
+        let helper_count = (items.len() - 1).min(self.worker_count);
+        let state = Arc::new(BatchState::<T, R>::new(items));
         let func = Arc::new(f);
-        let mut iter = items.into_iter().enumerate();
-        let first = iter.next();
 
-        for (idx, item) in iter {
+        for _ in 0..helper_count {
             let st = Arc::clone(&state);
             let fn_ref = Arc::clone(&func);
             let _ = tx.send(Box::new(move || {
-                let outcome = catch_unwind(AssertUnwindSafe(|| fn_ref(item)));
-                st.complete_slot(idx, outcome);
+                while st.run_next(fn_ref.as_ref()) {}
             }));
         }
 
-        // Execute the first item directly on the calling thread while workers pick up the rest.
-        if let Some((idx, item)) = first {
-            let outcome = catch_unwind(AssertUnwindSafe(|| func(item)));
-            state.complete_slot(idx, outcome);
-        }
+        // Calling thread helps execute unclaimed items from this batch only (never stealing
+        // unrelated batches from the shared channel).
+        while state.run_next(func.as_ref()) {}
+        drop(func);
 
-        self.wait_while_helping(&state);
+        self.wait_for_batch(&state);
         collect_batch_results(&state)
     }
 
@@ -256,19 +280,19 @@ impl BlockEvalPool {
         Some(merged)
     }
 
-    fn wait_while_helping<R>(&self, state: &BatchState<R>) {
-        while state.remaining.load(Ordering::Acquire) > 0 {
-            if let Ok(task) = self.rx.try_recv() {
-                task();
-                continue;
-            }
-            let guard = state.done_lock.lock().expect("pool done lock");
-            if *guard {
+    fn wait_for_batch<T, R>(&self, state: &BatchState<T, R>) {
+        if IN_EVAL_POOL_WORKER.with(Cell::get) {
+            while state.remaining.load(Ordering::Acquire) > 0 {
+                if let Ok(task) = self.rx.try_recv() {
+                    let _ = catch_unwind(AssertUnwindSafe(task));
+                    continue;
+                }
                 break;
             }
-            let _ = state
-                .done_cvar
-                .wait_timeout(guard, Duration::from_micros(250));
+        }
+        let mut guard = state.done_lock.lock().expect("pool done lock");
+        while !*guard {
+            guard = state.done_cvar.wait(guard).expect("pool done cvar");
         }
     }
 }
@@ -282,7 +306,7 @@ impl Drop for BlockEvalPool {
     }
 }
 
-fn collect_batch_results<R>(state: &BatchState<R>) -> Vec<R> {
+fn collect_batch_results<T, R>(state: &BatchState<T, R>) -> Vec<R> {
     let mut out = Vec::with_capacity(state.slots.len());
     let mut panic_payload: Option<Box<dyn Any + Send + 'static>> = None;
     for slot in &state.slots {

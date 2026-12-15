@@ -319,10 +319,13 @@ impl FolioApp {
 
     fn drain_index_hub_writebacks(&mut self) {
         const WRITEBACK_DRAIN_BUDGET: usize = 16;
+        let open_docs = &self.documents;
         let writebacks = self
             .services
             .index_hub
-            .drain_writebacks(WRITEBACK_DRAIN_BUDGET);
+            .drain_writebacks_matching(WRITEBACK_DRAIN_BUDGET, |wb| {
+                open_docs.contains_key(&DocId(wb.doc_id))
+            });
         for wb in writebacks {
             let doc_id = DocId(wb.doc_id);
             let Some(doc_handle) = self.documents.get(&doc_id).map(|open| open.doc.clone()) else {

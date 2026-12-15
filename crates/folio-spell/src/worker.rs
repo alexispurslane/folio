@@ -4,23 +4,25 @@
 
 use crate::dict::{CheckContext, SpellDictionary};
 use crate::ngram::DocNgramModel;
-use crate::script_lints::{
-    ScriptLintKind, SpeakerCanon, SpellIssueKind, eval_script_lints_range, merge_block_spans,
-    scan_document_script_lints,
-};
+use crate::script_lints::{ScriptLintKind, SpellIssueKind, eval_script_lints_range};
 use crate::tokenize::{
     MiniWord, SpellSpan, check_block_spans_only, check_block_spelling, visit_valid_words,
 };
+use crate::worker_patch::{
+    LastScriptState, OverlayMap, combine_sweep_results, delta_touches_character,
+    merge_sorted_block_spans, record_range_ngrams, shift_character_indices, splice_issues_window,
+    splice_small_doc_minimap, splice_spell_issues, update_script_overlay_window,
+};
 use arc_swap::ArcSwap;
-use crossbeam_channel::{Receiver, Sender, unbounded};
 use folio_core::{
     BlockData, BlockEvalCache, ComposedBlockDelta, DocIndexSubscriber, DocumentEvent,
-    DocumentSnapshot, EvalCancelToken, ScriptElementKind,
+    DocumentSnapshot, EvalCancelToken,
 };
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -101,8 +103,6 @@ pub struct MiniBlock {
 pub struct DocumentMinimap {
     pub blocks: Vec<MiniBlock>,
 }
-
-type OverlayMap = HashMap<u64, Arc<[SpellSpan]>>;
 
 /// Wait-free overlay of merged `(dictionary + script lint)` spans keyed by `block.generation`,
 /// populated strictly for screenplay blocks carrying `>= 1` script lint.
@@ -300,8 +300,97 @@ enum SpellWorkerCommand {
     FixAll(Box<FixAllWorkerJob>),
 }
 
+#[derive(Default)]
+struct SpellMailboxInner {
+    pending_check: Option<(u64, u64, SpellJob)>,
+    pending_fix_all: Option<Box<FixAllWorkerJob>>,
+    closed: bool,
+}
+
+/// Bounded O(1)-memory coalescing mailbox keeping at most one pending `Check` and one pending
+/// `FixAll` job so rapid edits never accumulate historical `DocumentSnapshot`s.
+struct SpellMailbox {
+    inner: Mutex<SpellMailboxInner>,
+    cvar: Condvar,
+}
+
+impl SpellMailbox {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(SpellMailboxInner::default()),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn push_check(&self, seq: u64, doc_id: u64, job: SpellJob, completed_seq: &AtomicU64) {
+        let mut inner = self.inner.lock().expect("spell mailbox lock");
+        if inner.closed {
+            completed_seq.fetch_max(seq, Ordering::AcqRel);
+            return;
+        }
+        if let Some((cur_seq, _, _)) = inner.pending_check.as_ref() {
+            if seq > *cur_seq {
+                completed_seq.fetch_max(*cur_seq, Ordering::AcqRel);
+                inner.pending_check = Some((seq, doc_id, job));
+            } else {
+                completed_seq.fetch_max(seq, Ordering::AcqRel);
+            }
+        } else {
+            inner.pending_check = Some((seq, doc_id, job));
+        }
+        self.cvar.notify_one();
+    }
+
+    fn push_fix_all(&self, job: Box<FixAllWorkerJob>, completed_fix_all_seq: &AtomicU64) {
+        let mut inner = self.inner.lock().expect("spell mailbox lock");
+        if inner.closed {
+            completed_fix_all_seq.fetch_max(job.seq, Ordering::AcqRel);
+            return;
+        }
+        if let Some(old) = inner.pending_fix_all.as_ref() {
+            if job.seq > old.seq {
+                completed_fix_all_seq.fetch_max(old.seq, Ordering::AcqRel);
+                inner.pending_fix_all = Some(job);
+            } else {
+                completed_fix_all_seq.fetch_max(job.seq, Ordering::AcqRel);
+            }
+        } else {
+            inner.pending_fix_all = Some(job);
+        }
+        self.cvar.notify_one();
+    }
+
+    fn take_next(&self) -> Option<SpellWorkerCommand> {
+        let mut inner = self.inner.lock().expect("spell mailbox lock");
+        loop {
+            if inner.closed {
+                return None;
+            }
+            if let Some((seq, doc_id, job)) = inner.pending_check.take() {
+                return Some(SpellWorkerCommand::Check { seq, doc_id, job });
+            }
+            if let Some(job) = inner.pending_fix_all.take() {
+                return Some(SpellWorkerCommand::FixAll(job));
+            }
+            inner = self.cvar.wait(inner).expect("spell mailbox cvar");
+        }
+    }
+
+    fn close(&self, completed_seq: &AtomicU64, completed_fix_all_seq: &AtomicU64) {
+        let mut inner = self.inner.lock().expect("spell mailbox lock");
+        inner.closed = true;
+        if let Some((seq, _, _)) = inner.pending_check.take() {
+            completed_seq.fetch_max(seq, Ordering::AcqRel);
+        }
+        if let Some(job) = inner.pending_fix_all.take() {
+            completed_fix_all_seq.fetch_max(job.seq, Ordering::AcqRel);
+        }
+        self.cvar.notify_all();
+    }
+}
+
 /// Authoritative mutable submission state serialized behind `SpellWorker::submit_state` so
-/// `last_event`, `enabled`, `dict_epoch`, dictionary sets, `submitted_seq`, and `cmd_tx.send`
+/// `last_event`, `enabled`, `dict_epoch`, dictionary sets, `submitted_seq`, and mailbox push
 /// always advance in one total order across the UI and citation worker threads.
 struct SpellSubmitState {
     enabled: bool,
@@ -315,7 +404,7 @@ struct SpellSubmitState {
 /// Dedicated background spellcheck coordinator thread (`folio-spellcheck`) subscribed to
 /// `DocumentIndexHub`.
 pub struct SpellWorker {
-    cmd_tx: Sender<SpellWorkerCommand>,
+    mailbox: Arc<SpellMailbox>,
     submitted_seq: Arc<AtomicU64>,
     completed_seq: Arc<AtomicU64>,
     next_fix_all_id: AtomicU64,
@@ -336,7 +425,7 @@ pub struct SpellWorker {
 impl SpellWorker {
     /// Spawns the background spellcheck coordinator sharing `dict` and `cache`.
     pub fn spawn(dict: Arc<SpellDictionary>, cache: Arc<SharedSpellCache>) -> Self {
-        let (cmd_tx, cmd_rx) = unbounded::<SpellWorkerCommand>();
+        let mailbox = Arc::new(SpellMailbox::new());
         let submitted_seq = Arc::new(AtomicU64::new(0));
         let completed_seq = Arc::new(AtomicU64::new(0));
         let submitted_fix_all_seq = Arc::new(AtomicU64::new(0));
@@ -346,7 +435,7 @@ impl SpellWorker {
             Arc::new(RwLock::new(None));
         let on_fix_all: Arc<RwLock<Option<SpellFixAllCallback>>> = Arc::new(RwLock::new(None));
         let worker_loop = SpellWorkerLoop {
-            cmd_rx,
+            mailbox: Arc::clone(&mailbox),
             dict,
             cache,
             submitted_seq: Arc::clone(&submitted_seq),
@@ -367,7 +456,7 @@ impl SpellWorker {
         let empty_ignore = Arc::new(HashSet::new());
         let empty_authors = Arc::new(HashSet::new());
         Self {
-            cmd_tx,
+            mailbox,
             submitted_seq,
             completed_seq,
             next_fix_all_id: AtomicU64::new(0),
@@ -416,16 +505,17 @@ impl SpellWorker {
         let state = self.submit_state.lock().expect("spell submit_state lock");
         let cancel_token = self.fix_all_cancel_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let seq = self.submitted_fix_all_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = self.cmd_tx.send(SpellWorkerCommand::FixAll(Box::new(
-            FixAllWorkerJob {
+        self.mailbox.push_fix_all(
+            Box::new(FixAllWorkerJob {
                 seq,
                 cancel_token,
                 req,
                 personal: Arc::clone(&state.personal),
                 session_ignore: Arc::clone(&state.session_ignore),
                 cited_authors: Arc::clone(&state.cited_authors),
-            },
-        )));
+            }),
+            &self.completed_fix_all_seq,
+        );
     }
 
     /// Immediately cancels any in-flight or queued background `Fix All` job.
@@ -441,9 +531,8 @@ impl SpellWorker {
 
     fn enqueue_raw_check_locked(&self, doc_id: u64, job: SpellJob) {
         let seq = self.submitted_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = self
-            .cmd_tx
-            .send(SpellWorkerCommand::Check { seq, doc_id, job });
+        self.mailbox
+            .push_check(seq, doc_id, job, &self.completed_seq);
     }
 
     fn enqueue_last_event_locked(&self, state: &SpellSubmitState) {
@@ -579,10 +668,16 @@ impl DocIndexSubscriber for SpellWorker {
     }
 }
 
-struct LastScriptState {
-    character_blocks: Vec<usize>,
-    speaker_canon: Arc<SpeakerCanon>,
-    linted_blocks: Vec<(usize, u64)>,
+impl Drop for SpellWorker {
+    fn drop(&mut self) {
+        self.submitted_seq.fetch_add(1, Ordering::AcqRel);
+        self.fix_all_cancel_seq.fetch_add(1, Ordering::AcqRel);
+        self.mailbox
+            .close(&self.completed_seq, &self.completed_fix_all_seq);
+        if let Some(handle) = self._handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 struct LastSpellState {
@@ -611,7 +706,7 @@ struct IncrementalSpellOutputs {
 }
 
 struct SpellWorkerLoop {
-    cmd_rx: Receiver<SpellWorkerCommand>,
+    mailbox: Arc<SpellMailbox>,
     dict: Arc<SpellDictionary>,
     cache: Arc<SharedSpellCache>,
     submitted_seq: Arc<AtomicU64>,
@@ -625,68 +720,28 @@ struct SpellWorkerLoop {
 
 impl SpellWorkerLoop {
     fn run(mut self) {
-        let mut deferred: Option<SpellWorkerCommand> = None;
-        loop {
-            let first = match deferred.take() {
-                Some(cmd) => cmd,
-                None => match self.cmd_rx.recv() {
-                    Ok(cmd) => cmd,
-                    Err(_) => break,
-                },
-            };
-            let next = self.coalesce_command(first, &mut deferred);
+        while let Some(next) = self.mailbox.take_next() {
             match next {
                 SpellWorkerCommand::Check { seq, doc_id, job } => {
-                    self.process_job(seq, doc_id, job);
+                    let outcome = catch_unwind(AssertUnwindSafe(|| {
+                        self.process_job(seq, doc_id, job);
+                    }));
+                    if outcome.is_err() {
+                        self.last_published = None;
+                        self.completed_seq.fetch_max(seq, Ordering::AcqRel);
+                    }
                 }
                 SpellWorkerCommand::FixAll(job) => {
-                    self.process_fix_all(*job);
+                    let seq = job.seq;
+                    let outcome = catch_unwind(AssertUnwindSafe(|| {
+                        self.process_fix_all(*job);
+                    }));
+                    if outcome.is_err() {
+                        self.completed_fix_all_seq.fetch_max(seq, Ordering::AcqRel);
+                    }
                 }
             }
         }
-    }
-
-    fn coalesce_command(
-        &self,
-        mut current: SpellWorkerCommand,
-        deferred: &mut Option<SpellWorkerCommand>,
-    ) -> SpellWorkerCommand {
-        while let Ok(newer) = self.cmd_rx.try_recv() {
-            match (&current, newer) {
-                (
-                    SpellWorkerCommand::Check { seq: cur_seq, .. },
-                    next @ SpellWorkerCommand::Check { .. },
-                ) => {
-                    let SpellWorkerCommand::Check { seq: next_seq, .. } = &next else {
-                        unreachable!()
-                    };
-                    if *next_seq > *cur_seq {
-                        self.completed_seq.fetch_max(*cur_seq, Ordering::AcqRel);
-                        current = next;
-                    } else {
-                        self.completed_seq.fetch_max(*next_seq, Ordering::AcqRel);
-                    }
-                }
-                (SpellWorkerCommand::FixAll(old), next @ SpellWorkerCommand::FixAll(_)) => {
-                    let SpellWorkerCommand::FixAll(ref next_job) = next else {
-                        unreachable!()
-                    };
-                    if next_job.seq > old.seq {
-                        self.completed_fix_all_seq
-                            .fetch_max(old.seq, Ordering::AcqRel);
-                        current = next;
-                    } else {
-                        self.completed_fix_all_seq
-                            .fetch_max(next_job.seq, Ordering::AcqRel);
-                    }
-                }
-                (_, other) => {
-                    *deferred = Some(other);
-                    break;
-                }
-            }
-        }
-        current
     }
 
     fn is_superseded(&self, seq: u64) -> bool {
@@ -885,7 +940,7 @@ impl SpellWorkerLoop {
 
         let prev_issues = self.cache.doc_issues();
         let patched_issues = splice_spell_issues(&prev_issues, delta, &dirty_matched);
-        let (patched_map, next_ngrams) = self.update_incremental_aux(req, dirty_range);
+        let (patched_map, next_ngrams) = self.update_incremental_aux(req, dirty_range, old_total);
         if self.is_superseded(seq) {
             return true;
         }
@@ -988,7 +1043,7 @@ impl SpellWorkerLoop {
         let populated_dirty_spans = window_issues
             .iter()
             .any(|issue| dirty_range.contains(&issue.block));
-        let (patched_map, next_ngrams) = self.update_incremental_aux(req, dirty_range);
+        let (patched_map, next_ngrams) = self.update_incremental_aux(req, dirty_range, old_total);
         if self.is_superseded(req.seq) {
             return true;
         }
@@ -1016,6 +1071,7 @@ impl SpellWorkerLoop {
         &self,
         req: IncrementalPatchReq<'_>,
         dirty_range: Range<usize>,
+        old_total: usize,
     ) -> (Option<DocumentMinimap>, Option<DocNgramModel>) {
         let total = req.job.snapshot.block_count();
         let next_ngrams = if !dirty_range.is_empty() {
@@ -1031,19 +1087,28 @@ impl SpellWorkerLoop {
         } else {
             None
         };
-        if total <= MAX_LEGACY_MINIMAP_BLOCKS {
-            let prev_map = self.cache.minimap();
-            let patched_map = splice_small_doc_minimap(
-                &prev_map,
-                req.delta,
-                &req.job.snapshot,
-                &self.dict,
-                req.ctx,
-            );
-            (Some(patched_map), next_ngrams)
-        } else {
-            (None, next_ngrams)
-        }
+        let was_small = old_total <= MAX_LEGACY_MINIMAP_BLOCKS;
+        let is_small = total <= MAX_LEGACY_MINIMAP_BLOCKS;
+        let patched_map = match (was_small, is_small) {
+            (true, true) => {
+                let prev_map = self.cache.minimap();
+                if prev_map.blocks.len() == old_total {
+                    Some(splice_small_doc_minimap(
+                        &prev_map,
+                        req.delta,
+                        &req.job.snapshot,
+                        &self.dict,
+                        req.ctx,
+                    ))
+                } else {
+                    self.build_small_doc_minimap(req.seq, req.job, req.ctx, total)
+                }
+            }
+            (false, true) => self.build_small_doc_minimap(req.seq, req.job, req.ctx, total),
+            (true, false) => Some(DocumentMinimap::default()),
+            (false, false) => None,
+        };
+        (patched_map, next_ngrams)
     }
 
     /// Phase 1: Viewport blocks FIRST (< 0.5 ms) so visible red squiggles land immediately.
@@ -1079,8 +1144,12 @@ impl SpellWorkerLoop {
             return;
         }
 
-        let (all_issues, next_overlay, next_script_state) =
-            combine_sweep_results(&job.snapshot, &dict_matched);
+        let cancel = EvalCancelToken::when_neq(Arc::clone(&self.submitted_seq), seq);
+        let Some((all_issues, next_overlay, next_script_state)) =
+            combine_sweep_results(&job.snapshot, &dict_matched, &cancel)
+        else {
+            return;
+        };
         if self.is_superseded(seq) {
             return;
         }
@@ -1209,252 +1278,5 @@ impl SpellWorkerLoop {
         Some(DocumentMinimap {
             blocks: mini_blocks,
         })
-    }
-}
-
-fn splice_spell_issues(
-    prev: &[DocSpellIssue],
-    delta: ComposedBlockDelta,
-    dirty_matched: &[(usize, Arc<[SpellSpan]>)],
-) -> Option<Vec<DocSpellIssue>> {
-    let mut dirty_issues = Vec::new();
-    for (block_idx, spans) in dirty_matched {
-        push_block_issues(&mut dirty_issues, *block_idx, spans);
-    }
-    splice_issues_window(
-        prev,
-        delta.start_block..delta.old_end(),
-        delta.block_shift(),
-        &dirty_issues,
-    )
-}
-
-fn splice_issues_window(
-    prev: &[DocSpellIssue],
-    old_window: Range<usize>,
-    shift: isize,
-    replacement: &[DocSpellIssue],
-) -> Option<Vec<DocSpellIssue>> {
-    let cut_lo = prev.partition_point(|it| it.block < old_window.start);
-    let cut_hi = prev.partition_point(|it| it.block < old_window.end);
-
-    if shift == 0 && prev[cut_lo..cut_hi] == replacement[..] {
-        return None;
-    }
-
-    let mut out = Vec::with_capacity(cut_lo + replacement.len() + (prev.len() - cut_hi));
-    out.extend_from_slice(&prev[..cut_lo]);
-    out.extend_from_slice(replacement);
-    for it in &prev[cut_hi..] {
-        let mut shifted = it.clone();
-        shifted.block = (shifted.block as isize + shift) as usize;
-        out.push(shifted);
-    }
-    Some(out)
-}
-
-type SweepCombineOutput = (
-    Vec<DocSpellIssue>,
-    Option<OverlayMap>,
-    Option<LastScriptState>,
-);
-
-fn combine_sweep_results(
-    snapshot: &DocumentSnapshot,
-    dict_matched: &[(usize, Arc<[SpellSpan]>)],
-) -> SweepCombineOutput {
-    if snapshot.script_block_count() == 0 {
-        let mut all_issues = Vec::new();
-        for (block_idx, spans) in dict_matched {
-            push_block_issues(&mut all_issues, *block_idx, spans);
-        }
-        return (all_issues, None, None);
-    }
-
-    let sweep = scan_document_script_lints(snapshot);
-    let (all_issues, overlay_entries) = merge_sorted_block_spans(dict_matched, &sweep.by_block);
-    let mut merged_by_gen = HashMap::with_capacity(overlay_entries.len());
-    let mut linted_blocks = Vec::with_capacity(overlay_entries.len());
-    for (block_idx, generation, spans) in overlay_entries {
-        merged_by_gen.insert(generation, spans);
-        linted_blocks.push((block_idx, generation));
-    }
-
-    let state = LastScriptState {
-        character_blocks: sweep.character_blocks,
-        speaker_canon: sweep.speaker_canon,
-        linted_blocks,
-    };
-    (all_issues, Some(merged_by_gen), Some(state))
-}
-
-type MergedWindowOutput = (Vec<DocSpellIssue>, Vec<(usize, u64, Arc<[SpellSpan]>)>);
-
-fn merge_sorted_block_spans(
-    dict_matched: &[(usize, Arc<[SpellSpan]>)],
-    script_matched: &[(usize, u64, Vec<SpellSpan>)],
-) -> MergedWindowOutput {
-    let mut issues = Vec::new();
-    let mut overlay_entries = Vec::with_capacity(script_matched.len());
-    let mut di = 0usize;
-    let mut si = 0usize;
-
-    while di < dict_matched.len() || si < script_matched.len() {
-        let next_dict = dict_matched.get(di).map(|(idx, _)| *idx);
-        let next_script = script_matched.get(si).map(|(idx, _, _)| *idx);
-        match (next_dict, next_script) {
-            (Some(d_idx), Some(s_idx)) if d_idx < s_idx => {
-                push_block_issues(&mut issues, d_idx, &dict_matched[di].1);
-                di += 1;
-            }
-            (Some(d_idx), None) => {
-                push_block_issues(&mut issues, d_idx, &dict_matched[di].1);
-                di += 1;
-            }
-            (Some(d_idx), Some(s_idx)) if d_idx == s_idx => {
-                let (_, generation, script_spans) = &script_matched[si];
-                let merged = merge_block_spans(&dict_matched[di].1, script_spans);
-                push_block_issues(&mut issues, s_idx, &merged);
-                overlay_entries.push((s_idx, *generation, Arc::from(merged)));
-                di += 1;
-                si += 1;
-            }
-            (_, Some(s_idx)) => {
-                let (_, generation, script_spans) = &script_matched[si];
-                push_block_issues(&mut issues, s_idx, script_spans);
-                overlay_entries.push((s_idx, *generation, Arc::from(script_spans.as_slice())));
-                si += 1;
-            }
-            (None, None) => break,
-        }
-    }
-    (issues, overlay_entries)
-}
-
-fn delta_touches_character(
-    delta: ComposedBlockDelta,
-    prev_character_blocks: &[usize],
-    snapshot: &DocumentSnapshot,
-) -> bool {
-    let old_lo = prev_character_blocks.partition_point(|&idx| idx < delta.start_block);
-    if prev_character_blocks
-        .get(old_lo)
-        .is_some_and(|&idx| idx < delta.old_end())
-    {
-        return true;
-    }
-    let new_end = delta.new_end().min(snapshot.block_count());
-    snapshot
-        .iter_blocks(delta.start_block..new_end)
-        .any(|block| block.data.script_kind() == Some(ScriptElementKind::Character))
-}
-
-fn update_script_overlay_window(
-    prev_overlay: &OverlayMap,
-    prev_linted: &[(usize, u64)],
-    old_window: Range<usize>,
-    shift: isize,
-    window_overlay: &[(usize, u64, Arc<[SpellSpan]>)],
-) -> (OverlayMap, Vec<(usize, u64)>) {
-    let cut_lo = prev_linted.partition_point(|(idx, _)| *idx < old_window.start);
-    let cut_hi = prev_linted.partition_point(|(idx, _)| *idx < old_window.end);
-
-    let mut next_overlay = prev_overlay.clone();
-    for &(_idx, old_gen) in &prev_linted[cut_lo..cut_hi] {
-        next_overlay.remove(&old_gen);
-    }
-
-    let mut next_linted =
-        Vec::with_capacity(cut_lo + window_overlay.len() + (prev_linted.len() - cut_hi));
-    next_linted.extend_from_slice(&prev_linted[..cut_lo]);
-    for (block_idx, generation, spans) in window_overlay {
-        next_overlay.insert(*generation, Arc::clone(spans));
-        next_linted.push((*block_idx, *generation));
-    }
-    for &(idx, generation) in &prev_linted[cut_hi..] {
-        next_linted.push(((idx as isize + shift) as usize, generation));
-    }
-    (next_overlay, next_linted)
-}
-
-fn shift_character_indices(
-    prev_chars: &[usize],
-    old_end: usize,
-    shift: isize,
-) -> Vec<usize> {
-    if shift == 0 {
-        return prev_chars.to_vec();
-    }
-    prev_chars
-        .iter()
-        .map(|&idx| {
-            if idx >= old_end {
-                (idx as isize + shift) as usize
-            } else {
-                idx
-            }
-        })
-        .collect()
-}
-
-fn splice_small_doc_minimap(
-    prev: &DocumentMinimap,
-    delta: ComposedBlockDelta,
-    snapshot: &DocumentSnapshot,
-    dict: &SpellDictionary,
-    ctx: &CheckContext<'_>,
-) -> DocumentMinimap {
-    let total = snapshot.block_count();
-    let lo = delta.start_block.min(prev.blocks.len());
-    let old_end = delta.old_end().min(prev.blocks.len());
-    let new_end = delta.new_end().min(total);
-    let shift = delta.block_shift();
-
-    let mut blocks = Vec::with_capacity(total);
-    blocks.extend_from_slice(&prev.blocks[..lo]);
-    for (offset, block) in snapshot.iter_blocks(lo..new_end).enumerate() {
-        let (_, mini_words) = check_block_spelling(&block.data, dict, ctx);
-        blocks.push(MiniBlock {
-            block_idx: lo + offset,
-            is_heading: matches!(block.data, BlockData::Heading { .. }),
-            words: Arc::from(mini_words),
-        });
-    }
-    for mb in &prev.blocks[old_end..] {
-        let mut shifted = mb.clone();
-        shifted.block_idx = (shifted.block_idx as isize + shift) as usize;
-        blocks.push(shifted);
-    }
-    DocumentMinimap { blocks }
-}
-
-fn record_range_ngrams(
-    ngrams: &mut DocNgramModel,
-    snapshot: &DocumentSnapshot,
-    range: Range<usize>,
-    dict: &SpellDictionary,
-    ctx: &CheckContext<'_>,
-) {
-    let mut block_tokens: Vec<String> = Vec::new();
-    for block in snapshot.iter_blocks(range) {
-        block_tokens.clear();
-        visit_valid_words(&block.data, dict, ctx, &mut |word| {
-            block_tokens.push(word.to_owned());
-        });
-        if !block_tokens.is_empty() {
-            ngrams.record_tokens(&block_tokens);
-        }
-    }
-}
-
-fn push_block_issues(out: &mut Vec<DocSpellIssue>, block_idx: usize, spans: &[SpellSpan]) {
-    for sp in spans {
-        out.push(DocSpellIssue {
-            block: block_idx,
-            raw_range: sp.raw_range.clone(),
-            word: sp.word.clone(),
-            kind: sp.kind,
-            quick_fix: sp.quick_fix.clone(),
-        });
     }
 }

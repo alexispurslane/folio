@@ -263,3 +263,97 @@ fn regression_height_convergence_stale_typography_never_overwrites_newer_heights
     }
     assert!(saw_ui_wb);
 }
+
+#[test]
+fn regression_conc11_height_worker_drop_cancels_and_joins_without_deadlock() {
+    // 1. Subscribed writeback mode: drop must cancel via EvalCancelToken and join immediately.
+    let hub = DocumentIndexHub::new();
+    let cache: Arc<SharedBlockCache<u64, String>> = Arc::new(SharedBlockCache::new());
+    let labels_provider = Arc::new(|_doc_id: u64| (Arc::new(HashMap::new()), 0u64));
+    let worker = HeightConvergenceWorker::spawn_subscribed(
+        Arc::clone(&cache),
+        FontLibrary::load_default(),
+        hub.writeback_sender(),
+        TypographyConfig::default(),
+        labels_provider,
+    );
+    let md = (0..1_500)
+        .map(|i| format!("Paragraph {i} with typographic prose to shape off-screen."))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let doc = DocumentBuffer::from_markdown(&md);
+    worker.submit(doc.snapshot(), TypographyConfig::default());
+    assert!(Arc::strong_count(&cache) >= 2);
+    drop(worker);
+    assert_eq!(
+        Arc::strong_count(&cache),
+        1,
+        "dropping HeightConvergenceWorker must cancel and join its thread"
+    );
+
+    // 2. Legacy bounded-channel mode: drop must drop result_rx before join so a full channel never deadlocks.
+    let legacy_cache: Arc<SharedBlockCache<u64, String>> = Arc::new(SharedBlockCache::new());
+    let legacy_worker = HeightConvergenceWorker::spawn_with_cache(Arc::clone(&legacy_cache));
+    let big_md = (0..5_000)
+        .map(|i| format!("Line {i}."))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let big_doc = DocumentBuffer::from_markdown(&big_md);
+    legacy_worker.submit(big_doc.snapshot(), TypographyConfig::default());
+    std::thread::sleep(Duration::from_millis(15));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        drop(legacy_worker);
+        let _ = tx.send(());
+    });
+    assert!(
+        rx.recv_timeout(Duration::from_secs(3)).is_ok(),
+        "dropping legacy HeightConvergenceWorker with an undrained result channel must not deadlock"
+    );
+    assert_eq!(Arc::strong_count(&legacy_cache), 1);
+}
+
+#[test]
+fn regression_conc14_recenter_viewport_uses_fresh_post_layout_snapshot() {
+    let hub = DocumentIndexHub::new();
+    let cache: Arc<SharedBlockCache<u64, String>> = Arc::new(SharedBlockCache::new());
+    let labels_provider = Arc::new(|_doc_id: u64| (Arc::new(HashMap::new()), 0u64));
+    let worker = Arc::new(HeightConvergenceWorker::spawn_subscribed(
+        Arc::clone(&cache),
+        FontLibrary::load_default(),
+        hub.writeback_sender(),
+        TypographyConfig::default(),
+        labels_provider,
+    ));
+    hub.register(Arc::clone(&worker) as Arc<dyn DocIndexSubscriber>);
+
+    // 8,500 blocks > DEFAULT_SHAPED_LIMIT (8,192) activates bounded radial convergence.
+    let md = (0..8_500)
+        .map(|i| format!("Block {i} short text."))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let shared = SharedDocument::new(7, DocumentBuffer::from_markdown(&md), Arc::clone(&hub));
+    hub.activate_document(7, shared.snapshot(), 0..20);
+    wait_idle(&worker);
+    for wb in hub.drain_writebacks(256) {
+        let _ = shared.apply_writeback(wb);
+    }
+
+    // Scroll far away to block 6,000, measure that window, and apply writebacks.
+    worker.recenter_viewport(7, 6_000);
+    wait_idle(&worker);
+    for wb in hub.drain_writebacks(256) {
+        let _ = shared.apply_writeback(wb);
+    }
+
+    // Scroll back to block 0 without editing: blocks 0..2,048 are already measured,
+    // so recentering must see the fresh post-layout snapshot and emit zero redundant writebacks.
+    worker.recenter_viewport(7, 0);
+    wait_idle(&worker);
+    let redundant = hub.drain_writebacks(64);
+    assert!(
+        redundant.is_empty(),
+        "recentering back to an already-measured region must use a fresh post-layout snapshot and emit 0 writebacks, got {}",
+        redundant.len()
+    );
+}

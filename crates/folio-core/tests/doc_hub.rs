@@ -799,3 +799,96 @@ fn regression_stale_bibliography_writeback_rebase_cannot_overwrite_newer_bibliog
     assert_eq!(doc_same_ver.block(1).data.editable_text(), "Bibliography");
     doc_same_ver.check_invariants();
 }
+
+#[test]
+fn regression_conc11_bibliography_writebacks_drain_ahead_of_heights() {
+    let hub = DocumentIndexHub::new();
+    let doc = DocumentBuffer::from_markdown("Body citing [@a].");
+    let snap = doc.snapshot();
+    let tx = hub.writeback_sender();
+
+    // Enqueue 20 height writebacks ahead of a bibliography writeback.
+    for _ in 0..20 {
+        tx.send(TreeWriteback::heights(1, &snap, None, Vec::new()))
+            .expect("send height writeback");
+    }
+    let spec_a = BibliographyEntrySpec {
+        cite_key: "a".into(),
+        formatted_markdown: "Author A. 2020.".into(),
+    };
+    let wb_bib = build_bibliography_writeback(1, &snap, "Works Cited", &[spec_a])
+        .expect("bibliography writeback");
+    tx.send(wb_bib).expect("send bibliography writeback");
+
+    let first_batch = hub.drain_writebacks(4);
+    assert_eq!(first_batch.len(), 4);
+    assert_eq!(
+        first_batch[0].origin(),
+        EditOrigin::DerivedBibliography,
+        "DerivedBibliography writebacks must drain ahead of queued height batches"
+    );
+}
+
+#[test]
+fn regression_conc13_out_of_order_publish_never_regresses_latest_active_snapshot() {
+    let hub = DocumentIndexHub::new();
+    let mut doc = DocumentBuffer::from_markdown("Initial.");
+    let snap_v1 = doc.snapshot();
+    hub.activate_document(1, snap_v1, 0..1);
+
+    doc.insert_text(DocPos::new(0, 0), "A ");
+    let snap_v2 = doc.snapshot();
+    doc.insert_text(DocPos::new(0, 0), "B ");
+    let snap_v3 = doc.snapshot();
+    assert!(snap_v3.version > snap_v2.version);
+
+    hub.publish(1, snap_v3.clone(), EditOrigin::User);
+    hub.publish(1, snap_v2, EditOrigin::User);
+
+    let (_, latest) = hub
+        .latest_active_snapshot()
+        .expect("latest active snapshot");
+    assert_eq!(
+        latest.version, snap_v3.version,
+        "out-of-order publish must not regress latest_active_snapshot to an older version"
+    );
+}
+
+#[test]
+fn regression_conc15_register_in_subscriber_callback_does_not_deadlock() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct ReentrantSubscriber {
+        hub: Arc<DocumentIndexHub>,
+        registered: std::sync::atomic::AtomicBool,
+    }
+    impl DocIndexSubscriber for ReentrantSubscriber {
+        fn on_document_event(&self, _event: &DocumentEvent) {
+            if !self
+                .registered
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                self.hub.register(RecordingSubscriber::new());
+            }
+        }
+    }
+
+    let hub = DocumentIndexHub::new();
+    hub.register(Arc::new(ReentrantSubscriber {
+        hub: Arc::clone(&hub),
+        registered: std::sync::atomic::AtomicBool::new(false),
+    }));
+    let doc = DocumentBuffer::from_markdown("Hello.");
+    let snap = doc.snapshot();
+    let (done_tx, done_rx) = mpsc::channel();
+    let hub_bg = Arc::clone(&hub);
+    std::thread::spawn(move || {
+        hub_bg.activate_document(1, snap, 0..1);
+        let _ = done_tx.send(());
+    });
+    assert!(
+        done_rx.recv_timeout(Duration::from_secs(1)).is_ok(),
+        "registering a subscriber inside on_document_event must not deadlock"
+    );
+}
