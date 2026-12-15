@@ -685,10 +685,16 @@ impl FolioApp {
         Task::none()
     }
 
-    fn cancel_replace_all_job(&mut self) -> Task<Message> {
+    pub(super) fn cancel_replace_all_internal(&mut self, toast: Option<&str>) {
+        let was_active = self.search.replace_all_in_flight.take().is_some();
         self.services.search_worker.cancel_replace_all();
-        self.search.replace_all_in_flight = None;
-        self.status_toast = "Replace All cancelled".into();
+        if was_active && let Some(msg) = toast {
+            self.status_toast = msg.to_owned();
+        }
+    }
+
+    fn cancel_replace_all_job(&mut self) -> Task<Message> {
+        self.cancel_replace_all_internal(Some("Replace All cancelled"));
         Task::none()
     }
 

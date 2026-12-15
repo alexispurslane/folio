@@ -3,7 +3,7 @@
 
 use crate::actions::{PALETTE_QUERIES, UiAction};
 use crate::executor::{
-    live_selection_search_seed, live_single_block_selection,
+    live_any_user_selection, live_selection_search_seed,
     sync_model_ignores_after_block_snapshot_transition,
 };
 use crate::model::{ModelBlock, ReferenceUiModel};
@@ -226,8 +226,12 @@ fn prepare_pre_run_guard(
         return None;
     }
     let cut_sel = if cmd == PaletteCommandId::Cut && !is_unavailable {
-        let sel = live_single_block_selection(app, user_len)?;
-        if !model.active_doc().blocks[sel.start.block].is_text_editable() {
+        let sel = live_any_user_selection(app, user_len)?;
+        let blocks = &model.active_doc().blocks;
+        if !blocks[sel.start.block].is_text_editable()
+            || !blocks[sel.end.block].is_text_editable()
+            || !((sel.start.block + 1)..sel.end.block).all(|i| blocks[i].kind == BlockType::Text)
+        {
             return None;
         }
         Some(sel)
@@ -508,15 +512,29 @@ fn apply_edit_or_block_to_model(
         }
         PaletteCommandId::Cut => {
             if let Some(ref sel) = guard.cut_sel {
-                let b = sel.start.block;
-                let range = sel.start.offset..sel.end.offset;
-                if let Some(uid) = model
-                    .active_doc_mut()
-                    .replace_single_block_range(b, range.clone(), "")
-                {
-                    model.search.adjust_ignores_for_block_edit(doc_id, uid, range, 0);
-                    model.sync_search_after_context_change(model.search.focused_idx);
+                if sel.start.block == sel.end.block {
+                    let b = sel.start.block;
+                    let range = sel.start.offset..sel.end.offset;
+                    if let Some(uid) = model
+                        .active_doc_mut()
+                        .replace_single_block_range(b, range.clone(), "")
+                    {
+                        model.search.adjust_ignores_for_block_edit(doc_id, uid, range, 0);
+                    }
+                } else {
+                    let removed_uids: Vec<u64> = model.active_doc().blocks
+                        [sel.start.block..=sel.end.block]
+                        .iter()
+                        .map(|b| b.uid)
+                        .collect();
+                    model
+                        .active_doc_mut()
+                        .replace_selection_no_newlines(sel.clone(), "");
+                    for uid in removed_uids {
+                        model.search.remove_ignores_for_uid(doc_id, uid);
+                    }
                 }
+                model.sync_search_after_context_change(model.search.focused_idx);
             }
         }
         PaletteCommandId::Copy => {}

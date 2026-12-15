@@ -4,8 +4,10 @@
 //! - Interactive spellcheck suggestions, personal dict, session ignore, autocorrect & `Tab` ghost
 //! - Live citations, `[@` autocomplete, `CitationEditor` modal & `ForgetUrl`/`ForgetDomain`
 
-use crate::actions::{ContextOpKind, EmacsChord, KillOpKind, SelectMotionKind, UiAction};
-use crate::executor::{apply_doc_citation_settings, live_single_block_selection};
+use crate::actions::{
+    ContextOpKind, EmacsChord, KillOpKind, RawEditKind, SelectMotionKind, UiAction,
+};
+use crate::executor::{apply_doc_citation_settings, live_any_user_selection};
 use crate::fixtures::{
     AUTOCOMPLETE_QUERIES, CITATION_EDIT_AUTHORS, CITATION_EDIT_TITLES, ENTER_TRIGGER_TEXTS,
     GHOST_PREFIXES, MD_PREFIX_SHORTCUTS, TEXT_SNIPPETS, shared_spell_dict,
@@ -345,18 +347,63 @@ fn execute_kill_line(app: &mut FolioApp, model: &mut ReferenceUiModel, cur: DocP
     model.sync_search_after_context_change(model.search.focused_idx);
 }
 
+fn selection_blocks_are_plain_cut_eligible(
+    model: &ReferenceUiModel,
+    sel: &std::ops::Range<DocPos>,
+) -> bool {
+    let blocks = &model.active_doc().blocks;
+    if sel.start >= sel.end || sel.end.block >= blocks.len() {
+        return false;
+    }
+    if !blocks[sel.start.block].is_text_editable() || !blocks[sel.end.block].is_text_editable() {
+        return false;
+    }
+    ((sel.start.block + 1)..sel.end.block).all(|i| blocks[i].kind == BlockType::Text)
+}
+
+fn apply_selection_cut_to_model(
+    model: &mut ReferenceUiModel,
+    doc_id: usize,
+    sel: &std::ops::Range<DocPos>,
+) {
+    if sel.start.block == sel.end.block {
+        let uid = model.active_doc().blocks[sel.start.block].uid;
+        model.active_doc_mut().replace_single_block_range(
+            sel.start.block,
+            sel.start.offset..sel.end.offset,
+            "",
+        );
+        model.search.adjust_ignores_for_block_edit(
+            doc_id,
+            uid,
+            sel.start.offset..sel.end.offset,
+            0,
+        );
+    } else {
+        let removed_uids: Vec<u64> = model.active_doc().blocks[sel.start.block..=sel.end.block]
+            .iter()
+            .map(|b| b.uid)
+            .collect();
+        model
+            .active_doc_mut()
+            .replace_selection_no_newlines(sel.clone(), "");
+        for uid in removed_uids {
+            model.search.remove_ignores_for_uid(doc_id, uid);
+        }
+    }
+    model.sync_search_after_context_change(model.search.focused_idx);
+}
+
 fn execute_kill_region(app: &mut FolioApp, model: &mut ReferenceUiModel, user_len: usize) {
     let doc_id = model.active_doc_id();
     let is_emacs = model.settings.keymap_mode == KeymapMode::Emacs;
-    let Some(sel) = live_single_block_selection(app, user_len) else {
+    let Some(sel) = live_any_user_selection(app, user_len) else {
         return;
     };
-    if !model.active_doc().blocks[sel.start.block].is_text_editable() {
+    if !selection_blocks_are_plain_cut_eligible(model, &sel) {
         return;
     }
-    let killed = model.active_doc().blocks[sel.start.block].text[sel.start.offset..sel.end.offset]
-        .to_owned();
-    let uid = model.active_doc().blocks[sel.start.block].uid;
+    let killed = model.active_doc().extract_range_text(sel.clone());
     app.set_active_cursor_and_mark(sel.end, Some(sel.start));
     let stroke = if is_emacs {
         KeyStroke::ctrl('w')
@@ -367,26 +414,20 @@ fn execute_kill_region(app: &mut FolioApp, model: &mut ReferenceUiModel, user_le
     assert_eq!(
         app.active_tab_kill_ring().first().map(String::as_str),
         Some(killed.as_str()),
-        "KillRegion must push the killed selection onto the kill ring"
+        "KillRegion must push the killed selection (single or cross-block) onto the kill ring"
     );
-    model.active_doc_mut().replace_single_block_range(
-        sel.start.block,
-        sel.start.offset..sel.end.offset,
-        "",
-    );
-    model
-        .search
-        .adjust_ignores_for_block_edit(doc_id, uid, sel.start.offset..sel.end.offset, 0);
-    model.sync_search_after_context_change(model.search.focused_idx);
+    apply_selection_cut_to_model(model, doc_id, &sel);
 }
 
 fn execute_copy_region(app: &mut FolioApp, model: &mut ReferenceUiModel, user_len: usize) {
     let is_emacs = model.settings.keymap_mode == KeymapMode::Emacs;
-    let Some(sel) = live_single_block_selection(app, user_len) else {
+    let Some(sel) = live_any_user_selection(app, user_len) else {
         return;
     };
-    let copied = model.active_doc().blocks[sel.start.block].text[sel.start.offset..sel.end.offset]
-        .to_owned();
+    if !selection_blocks_are_plain_cut_eligible(model, &sel) {
+        return;
+    }
+    let copied = model.active_doc().extract_range_text(sel.clone());
     app.set_active_cursor_and_mark(sel.end, Some(sel.start));
     let stroke = if is_emacs {
         KeyStroke::alt('w')
@@ -397,7 +438,7 @@ fn execute_copy_region(app: &mut FolioApp, model: &mut ReferenceUiModel, user_le
     assert_eq!(
         app.active_tab_kill_ring().first().map(String::as_str),
         Some(copied.as_str()),
-        "CopyRegion must push the copied selection onto the kill ring"
+        "CopyRegion must push the copied selection (single or cross-block) onto the kill ring"
     );
     model.active_doc_mut().break_undo_chain();
 }
@@ -643,49 +684,36 @@ fn execute_context_menu_op(app: &mut FolioApp, model: &mut ReferenceUiModel, op:
             model.sync_search_after_context_change(model.search.focused_idx);
         }
         ContextOpKind::Cut => {
-            let Some(sel) = live_single_block_selection(app, user_len) else {
+            let Some(sel) = live_any_user_selection(app, user_len) else {
                 return;
             };
-            if !model.active_doc().blocks[sel.start.block].is_text_editable() {
+            if !selection_blocks_are_plain_cut_eligible(model, &sel) {
                 return;
             }
-            let killed = model.active_doc().blocks[sel.start.block].text
-                [sel.start.offset..sel.end.offset]
-                .to_owned();
-            let uid = model.active_doc().blocks[sel.start.block].uid;
+            let killed = model.active_doc().extract_range_text(sel.clone());
             app.set_active_cursor_and_mark(sel.end, Some(sel.start));
             let _ = app.update(Message::ContextCut);
             assert_eq!(
                 app.active_tab_kill_ring().first().map(String::as_str),
                 Some(killed.as_str()),
-                "ContextCut must push cut text onto the kill ring"
+                "ContextCut must push cut text (single or cross-block) onto the kill ring"
             );
-            model.active_doc_mut().replace_single_block_range(
-                sel.start.block,
-                sel.start.offset..sel.end.offset,
-                "",
-            );
-            model.search.adjust_ignores_for_block_edit(
-                doc_id,
-                uid,
-                sel.start.offset..sel.end.offset,
-                0,
-            );
-            model.sync_search_after_context_change(model.search.focused_idx);
+            apply_selection_cut_to_model(model, doc_id, &sel);
         }
         ContextOpKind::Copy => {
-            let Some(sel) = live_single_block_selection(app, user_len) else {
+            let Some(sel) = live_any_user_selection(app, user_len) else {
                 return;
             };
-            let copied = model.active_doc().blocks[sel.start.block].text
-                [sel.start.offset..sel.end.offset]
-                .to_owned();
+            if !selection_blocks_are_plain_cut_eligible(model, &sel) {
+                return;
+            }
+            let copied = model.active_doc().extract_range_text(sel.clone());
             app.set_active_cursor_and_mark(sel.end, Some(sel.start));
             let _ = app.update(Message::ContextCopy);
             assert_eq!(
                 app.active_tab_kill_ring().first().map(String::as_str),
                 Some(copied.as_str()),
-                "ContextCopy must push copied text onto the kill ring"
+                "ContextCopy must push copied text (single or cross-block) onto the kill ring"
             );
             model.active_doc_mut().break_undo_chain();
         }
@@ -815,7 +843,7 @@ pub fn execute_markdown_and_raw_action(
         }
         UiAction::RawEditLifecycle {
             block_slot,
-            is_image,
+            kind,
             edit_idx,
             commit,
         } => execute_raw_edit_lifecycle(
@@ -823,7 +851,7 @@ pub fn execute_markdown_and_raw_action(
             model,
             RawEditParams {
                 block_slot: *block_slot,
-                is_image: *is_image,
+                kind: *kind,
                 edit_idx: *edit_idx,
                 commit: *commit,
             },
@@ -834,7 +862,7 @@ pub fn execute_markdown_and_raw_action(
 
 struct RawEditParams {
     block_slot: usize,
-    is_image: bool,
+    kind: RawEditKind,
     edit_idx: usize,
     commit: bool,
 }
@@ -846,58 +874,81 @@ fn execute_raw_edit_lifecycle(
 ) {
     let RawEditParams {
         block_slot,
-        is_image,
+        kind,
         edit_idx,
         commit,
     } = params;
     let user_len = model.active_doc().blocks.len().max(1);
     let after_idx = block_slot % user_len;
-    if is_image {
-        app.insert_image_block_in_active_pane(after_idx, "Figure", "diagram.png");
-        let img_idx = model
-            .active_doc_mut()
-            .insert_block(after_idx, BlockType::Image, "![Figure](diagram.png)")
-            .block;
-        // Edit inside alt text: `![Figure` -> `![Figure One](diagram.png)` (valid image syntax).
-        let suffix = match edit_idx % 2 {
-            0 => " One",
-            _ => " Two",
-        };
-        app.edit_block_raw_transient(img_idx, 8, suffix);
-        let mut expected = "![Figure](diagram.png)".to_owned();
-        expected.insert_str(8, suffix);
-        let before = model.active_doc().blocks.clone();
-        model.active_doc_mut().blocks[img_idx].text = expected;
-        model.active_doc_mut().record_mutation(before);
-        if commit {
-            app.commit_active_transient_edit(img_idx);
+    match kind {
+        RawEditKind::Image => {
+            app.insert_image_block_in_active_pane(after_idx, "Figure", "diagram.png");
+            let img_idx = model
+                .active_doc_mut()
+                .insert_block(after_idx, BlockType::Image, "![Figure](diagram.png)")
+                .block;
+            let suffix = match edit_idx % 2 {
+                0 => " One",
+                _ => " Two",
+            };
+            app.edit_block_raw_transient(img_idx, 8, suffix);
+            let mut expected = "![Figure](diagram.png)".to_owned();
+            expected.insert_str(8, suffix);
+            let before = model.active_doc().blocks.clone();
+            model.active_doc_mut().blocks[img_idx].text = expected;
+            model.active_doc_mut().record_mutation(before);
+            if commit {
+                app.commit_active_transient_edit(img_idx);
+            }
         }
-    } else {
-        let pane_id = app.workspace.focused_pane;
-        let _ = app.update(Message::InsertBlockType(
-            pane_id,
-            after_idx + 1,
-            BlockType::Table,
-        ));
-        model.record_block_type_usage(BlockType::Table);
-        let default_table = "| Column 1 | Column 2 |\n|  |  |";
-        let tbl_idx = model
-            .active_doc_mut()
-            .insert_block(after_idx, BlockType::Table, default_table)
-            .block;
-        let cell_edit = match edit_idx % 2 {
-            0 => "A",
-            _ => "B",
-        };
-        // Insert into `"Column 1"` -> `"Column 1A"` (valid pipe table preserved across commit!).
-        app.edit_block_raw_transient(tbl_idx, 10, cell_edit);
-        let mut expected = default_table.to_owned();
-        expected.insert_str(10, cell_edit);
-        let before = model.active_doc().blocks.clone();
-        model.active_doc_mut().blocks[tbl_idx].text = expected;
-        model.active_doc_mut().record_mutation(before);
-        if commit {
-            app.commit_active_transient_edit(tbl_idx);
+        RawEditKind::Video => {
+            app.insert_video_block_in_active_pane(after_idx, "Reel", "clip.mp4");
+            let initial = "<video src=\"clip.mp4\" title=\"Reel\" controls></video>";
+            let vid_idx = model
+                .active_doc_mut()
+                .insert_block(after_idx, BlockType::Video, initial)
+                .block;
+            let suffix = match edit_idx % 2 {
+                0 => " Cut",
+                _ => " Take",
+            };
+            let insert_at = initial.find("\" controls").expect("title end");
+            app.edit_block_raw_transient(vid_idx, insert_at, suffix);
+            let mut expected = initial.to_owned();
+            expected.insert_str(insert_at, suffix);
+            let before = model.active_doc().blocks.clone();
+            model.active_doc_mut().blocks[vid_idx].text = expected;
+            model.active_doc_mut().record_mutation(before);
+            if commit {
+                app.commit_active_transient_edit(vid_idx);
+            }
+        }
+        RawEditKind::Table => {
+            let pane_id = app.workspace.focused_pane;
+            let _ = app.update(Message::InsertBlockType(
+                pane_id,
+                after_idx + 1,
+                BlockType::Table,
+            ));
+            model.record_block_type_usage(BlockType::Table);
+            let default_table = "| Column 1 | Column 2 |\n|  |  |";
+            let tbl_idx = model
+                .active_doc_mut()
+                .insert_block(after_idx, BlockType::Table, default_table)
+                .block;
+            let cell_edit = match edit_idx % 2 {
+                0 => "A",
+                _ => "B",
+            };
+            app.edit_block_raw_transient(tbl_idx, 10, cell_edit);
+            let mut expected = default_table.to_owned();
+            expected.insert_str(10, cell_edit);
+            let before = model.active_doc().blocks.clone();
+            model.active_doc_mut().blocks[tbl_idx].text = expected;
+            model.active_doc_mut().record_mutation(before);
+            if commit {
+                app.commit_active_transient_edit(tbl_idx);
+            }
         }
     }
     model.sync_search_after_context_change(model.search.focused_idx);

@@ -1,6 +1,6 @@
 ---
 id: fol-kmw8
-status: open
+status: closed
 deps: []
 links: []
 created: 2026-12-14T21:53:54Z

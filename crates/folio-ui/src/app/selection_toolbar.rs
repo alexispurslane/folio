@@ -15,11 +15,26 @@ use iced::{Alignment, Element, Length, Task};
 /// Iced widget ID for the floating selection formatting toolbar.
 pub const SELECTION_TOOLBAR_ID: &str = "selection-format-toolbar";
 
+/// Iced widget ID for the Bold toggle button inside the floating selection toolbar.
+pub const SELECTION_BOLD_BUTTON_ID: &str = "selection-bold-button";
+
+/// Iced widget ID for the Italic toggle button inside the floating selection toolbar.
+pub const SELECTION_ITALIC_BUTTON_ID: &str = "selection-italic-button";
+
+/// Iced widget ID for the Underline toggle button inside the floating selection toolbar.
+pub const SELECTION_UNDERLINE_BUTTON_ID: &str = "selection-underline-button";
+
+/// Iced widget ID for the Strikethrough toggle button inside the floating selection toolbar.
+pub const SELECTION_STRIKE_BUTTON_ID: &str = "selection-strike-button";
+
 /// Iced widget ID for the Link icon toggle button inside the floating selection toolbar.
 pub const SELECTION_LINK_BUTTON_ID: &str = "selection-link-button";
 
 /// Iced widget ID for the inline Link URL text input when Link is expanded.
 pub const SELECTION_LINK_INPUT_ID: &str = "selection-link-url-input";
+
+/// Iced widget ID for the Unlink button inside the expanded Link editor.
+pub const SELECTION_UNLINK_BUTTON_ID: &str = "selection-unlink-button";
 
 /// User interactions emitted by the floating selection formatting toolbar.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -284,10 +299,13 @@ impl FolioApp {
             .spacing(3)
             .align_y(Alignment::Center);
             let est = if has_link {
-                link_row = link_row.push(kit::subtle_button(
-                    "Unlink",
-                    Message::SelectionFormat(SelectionFormatAction::RemoveLink),
-                    p,
+                link_row = link_row.push(kit::with_id(
+                    SELECTION_UNLINK_BUTTON_ID,
+                    kit::subtle_button(
+                        "Unlink",
+                        Message::SelectionFormat(SelectionFormatAction::RemoveLink),
+                        p,
+                    ),
                 ));
                 380.0_f32
             } else {
@@ -329,66 +347,78 @@ fn view_format_buttons<'a>(
     link_btn: Element<'a, Message>,
     p: crate::theme::ThemePalette,
 ) -> Element<'a, Message> {
-    let bold_btn = format_pill_button(
-        text("B")
-            .size(12.5)
-            .font(kit::ui_font_bold())
-            .color(kit::rgba(if formats.is_bold() { p.accent } else { p.ink })),
-        formats.is_bold(),
-        Message::SelectionFormat(SelectionFormatAction::Toggle(InlineFormatKind::Bold)),
-        p,
+    let bold_btn = kit::with_id(
+        SELECTION_BOLD_BUTTON_ID,
+        format_pill_button(
+            text("B")
+                .size(12.5)
+                .font(kit::ui_font_bold())
+                .color(kit::rgba(if formats.is_bold() { p.accent } else { p.ink })),
+            formats.is_bold(),
+            Message::SelectionFormat(SelectionFormatAction::Toggle(InlineFormatKind::Bold)),
+            p,
+        ),
     );
-    let italic_btn = format_pill_button(
-        text("I")
-            .size(12.5)
-            .font(kit::ui_font_italic())
-            .color(kit::rgba(if formats.is_italic() {
-                p.accent
-            } else {
-                p.ink
-            })),
-        formats.is_italic(),
-        Message::SelectionFormat(SelectionFormatAction::Toggle(InlineFormatKind::Italic)),
-        p,
-    );
-    let is_underlined = formats.is_underline();
-    let underline_btn = format_pill_button(
-        column![
-            text("U").size(12.0).color(kit::rgba(if is_underlined {
-                p.accent
-            } else {
-                p.ink
-            })),
-            container(iced::widget::space::horizontal())
-                .width(Length::Fixed(9.0))
-                .height(Length::Fixed(1.0))
-                .style(move |_| kit::flat_surface(if is_underlined {
+    let italic_btn = kit::with_id(
+        SELECTION_ITALIC_BUTTON_ID,
+        format_pill_button(
+            text("I")
+                .size(12.5)
+                .font(kit::ui_font_italic())
+                .color(kit::rgba(if formats.is_italic() {
                     p.accent
                 } else {
                     p.ink
                 })),
-        ]
-        .align_x(Alignment::Center)
-        .spacing(0),
-        is_underlined,
-        Message::SelectionFormat(SelectionFormatAction::Toggle(
-            InlineFormatKind::Underline,
-        )),
-        p,
+            formats.is_italic(),
+            Message::SelectionFormat(SelectionFormatAction::Toggle(InlineFormatKind::Italic)),
+            p,
+        ),
     );
-    let strike_btn = format_pill_button(
-        text("S").size(12.5).color(kit::rgba(
-            if formats.is_strikethrough() {
-                p.accent
-            } else {
-                p.ink
-            },
-        )),
-        formats.is_strikethrough(),
-        Message::SelectionFormat(SelectionFormatAction::Toggle(
-            InlineFormatKind::Strikethrough,
-        )),
-        p,
+    let is_underlined = formats.is_underline();
+    let underline_btn = kit::with_id(
+        SELECTION_UNDERLINE_BUTTON_ID,
+        format_pill_button(
+            column![
+                text("U").size(12.0).color(kit::rgba(if is_underlined {
+                    p.accent
+                } else {
+                    p.ink
+                })),
+                container(iced::widget::space::horizontal())
+                    .width(Length::Fixed(9.0))
+                    .height(Length::Fixed(1.0))
+                    .style(move |_| kit::flat_surface(if is_underlined {
+                        p.accent
+                    } else {
+                        p.ink
+                    })),
+            ]
+            .align_x(Alignment::Center)
+            .spacing(0),
+            is_underlined,
+            Message::SelectionFormat(SelectionFormatAction::Toggle(
+                InlineFormatKind::Underline,
+            )),
+            p,
+        ),
+    );
+    let strike_btn = kit::with_id(
+        SELECTION_STRIKE_BUTTON_ID,
+        format_pill_button(
+            text("S").size(12.5).color(kit::rgba(
+                if formats.is_strikethrough() {
+                    p.accent
+                } else {
+                    p.ink
+                },
+            )),
+            formats.is_strikethrough(),
+            Message::SelectionFormat(SelectionFormatAction::Toggle(
+                InlineFormatKind::Strikethrough,
+            )),
+            p,
+        ),
     );
     let divider = container(
         container(iced::widget::space::vertical())

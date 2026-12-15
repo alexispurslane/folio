@@ -522,6 +522,56 @@ impl FolioApp {
         self.app_update.phase = UpdatePhase::Available(Box::new(info));
     }
 
+    pub fn app_update_check_seq(&self) -> u64 {
+        self.app_update.check_seq
+    }
+
+    pub fn app_update_install_seq(&self) -> u64 {
+        self.app_update.install_seq
+    }
+
+    pub fn app_update_phase_name(&self) -> &'static str {
+        match self.app_update.phase {
+            UpdatePhase::Idle => "idle",
+            UpdatePhase::Checking => "checking",
+            UpdatePhase::UpToDate => "up_to_date",
+            UpdatePhase::Available(_) => "available",
+            UpdatePhase::Downloading { .. } => "downloading",
+            UpdatePhase::ReadyToRestart(_) => "ready_to_restart",
+            UpdatePhase::Error(_) => "error",
+        }
+    }
+
+    pub fn should_auto_check_updates(&self) -> bool {
+        self.app_update.should_auto_check(&self.settings)
+    }
+
+    /// Transitions an `Available` update into `Downloading` with an incremented `install_seq`
+    /// without spawning a live HTTP download (for deterministic state-machine PBT).
+    pub fn start_update_download_for_tests(&mut self) -> Option<u64> {
+        let _ = self.app_update.config.as_ref()?;
+        let info = match &self.app_update.phase {
+            UpdatePhase::Available(info) => info.clone(),
+            _ => return None,
+        };
+        if !self.app_update.is_dir_writable() {
+            self.app_update.phase = UpdatePhase::Error(
+                "This AppImage sits in a read-only folder. Download the update from GitHub Releases."
+                    .into(),
+            );
+            return None;
+        }
+        self.app_update.cancel_active_download();
+        let seq = self.app_update.install_seq;
+        let total = info.asset_size;
+        self.app_update.phase = UpdatePhase::Downloading {
+            info,
+            downloaded: 0,
+            total,
+        };
+        Some(seq)
+    }
+
     /// Ultra-subtle status-bar icon: muted circle-up-arrow with a very pale yellow dot in its
     /// upper-right corner when a release is available. Renders nothing when up to date.
     pub(super) fn view_status_update_trigger(

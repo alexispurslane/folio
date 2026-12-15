@@ -328,6 +328,56 @@ impl FolioApp {
             .any(VideoPlaybackSession::needs_tick)
     }
 
+    /// Public test helper mirroring `has_active_video_work` for subscription count verification.
+    pub fn has_active_video_work_for_tests(&self) -> bool {
+        self.has_active_video_work()
+    }
+
+    /// Pre-seeds the decoded video poster cache so headless PBT can drive `VideoPlayerAction`
+    /// without invoking `ffprobe` on every trace.
+    pub fn inject_loaded_video_for_tests(&mut self, key: &str, loaded: LoadedVideo) {
+        let _ = self.handle_video_poster_ready(key.trim().to_owned(), Some(Box::new(loaded)));
+    }
+
+    /// Inserts a `BlockData::Video` block after `after_block` in the active pane (mirrors
+    /// `insert_image_block_in_active_pane`).
+    pub fn insert_video_block_in_active_pane(
+        &mut self,
+        after_block: usize,
+        caption: &str,
+        path: &str,
+    ) {
+        let pane_id = self.workspace.focused_pane;
+        let data = BlockData::Video {
+            caption: caption.to_owned(),
+            path: path.to_owned(),
+            raw_edit: None,
+        };
+        let _ = self.edit_pane_doc_and_refresh(pane_id, |tab, doc| {
+            let prev_block = tab.session.cursor.block;
+            if prev_block < doc.block_count() {
+                doc.commit_transient_edit(prev_block);
+            }
+            let cur = tab.session.cursor;
+            let insert_at = (after_block + 1).min(doc.block_count());
+            let out = doc.insert_block(insert_at, data, cur);
+            tab.session.cursor = out.new_cursor;
+            tab.session.clear_selection();
+            tab.selected_blocks.clear();
+        });
+    }
+
+    /// Returns `(is_playing, is_muted, position_secs)` for the active pane's video session at
+    /// `block_idx`, if initialized.
+    pub fn active_video_session_state(&self, block_idx: usize) -> Option<(bool, bool, f64)> {
+        let (doc_id, tab_id) = self.active_tab_ids(self.workspace.focused_pane)?;
+        let block_id = self.documents.get(&doc_id)?.doc.read(|doc| {
+            (block_idx < doc.block_count()).then(|| doc.block(block_idx).id)
+        })?;
+        let sess = self.media.video_players.get(&(tab_id, block_id))?;
+        Some((sess.is_playing(), sess.is_muted(), sess.position_secs()))
+    }
+
     pub(super) fn resolve_video_path(&self, raw_path: &str, base_dir: Option<&Path>) -> PathBuf {
         let candidate = PathBuf::from(raw_path.trim());
         if candidate.is_absolute() {

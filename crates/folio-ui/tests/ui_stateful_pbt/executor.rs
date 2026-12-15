@@ -1,7 +1,10 @@
 //! Executes `UiAction`s identically on `FolioApp` and `ReferenceUiModel` for workspace,
 //! editing, Search & Replace, Document Map, `WorkerEvent` drains, chrome, settings, and relaunch.
 
-use crate::actions::{LinkActionChoice, SimDropZone, TypoMutation, UiAction, UnsavedChoice};
+use crate::actions::{
+    LinkActionChoice, PublishOutcomeKind, SimDropZone, TypoMutation, UiAction, UnsavedChoice,
+};
+use crate::executor_extended::execute_extended_action;
 use crate::executor_interactive::{
     execute_citation_action, execute_keymap_and_kill_action, execute_markdown_and_raw_action,
     execute_spell_action,
@@ -133,6 +136,17 @@ pub fn action_requires_settle(action: &UiAction, async_interleave: bool) -> bool
             | UiAction::InsertEntityTag { .. }
             | UiAction::CreateEntityViaAutocomplete { .. }
             | UiAction::EditOrAddEntity { .. }
+            | UiAction::SelectionFormatOp { .. }
+            | UiAction::BlockExportOp { .. }
+            | UiAction::StartAndCancelReplaceAll { .. }
+            | UiAction::StartAndCancelSpellFixAll { .. }
+            | UiAction::TypeSmartQuoteSnippet { .. }
+            | UiAction::AppUpdateOp(_)
+            | UiAction::SessionTimerOp(_)
+            | UiAction::VideoFixtureOp(_)
+            | UiAction::MotionOp(_)
+            | UiAction::RemoveSubstackPublication(_)
+            | UiAction::SubstackWizardOp(_)
     )
 }
 
@@ -301,6 +315,14 @@ fn execute_step_inner(
         | UiAction::EditOrAddEntity { .. }
         | UiAction::MutateSetting(_) => execute_aux_step(app, model, harness, action),
 
+        action if is_extended_action(action) => {
+            harness
+                .coverage
+                .chrome_relaunch
+                .fetch_add(1, Ordering::Relaxed);
+            execute_extended_action(app, model, harness, action);
+        }
+
         _ => {
             harness
                 .coverage
@@ -309,6 +331,23 @@ fn execute_step_inner(
             execute_chrome_and_relaunch_action(app, model, harness, action);
         }
     }
+}
+
+fn is_extended_action(action: &UiAction) -> bool {
+    matches!(
+        action,
+        UiAction::TypeSmartQuoteSnippet { .. }
+            | UiAction::SelectionFormatOp { .. }
+            | UiAction::BlockExportOp { .. }
+            | UiAction::AppUpdateOp(_)
+            | UiAction::SessionTimerOp(_)
+            | UiAction::VideoFixtureOp(_)
+            | UiAction::MotionOp(_)
+            | UiAction::RemoveSubstackPublication(_)
+            | UiAction::SubstackWizardOp(_)
+            | UiAction::StartAndCancelReplaceAll { .. }
+            | UiAction::StartAndCancelSpellFixAll { .. }
+    )
 }
 
 fn execute_aux_step(
@@ -1393,6 +1432,20 @@ pub fn live_single_block_selection(
     if m < cur { Some(m..cur) } else { Some(cur..m) }
 }
 
+/// Returns any ordered non-empty selection range (single-block OR cross-block) whose endpoints
+/// lie inside user blocks (`0..user_len`).
+pub fn live_any_user_selection(
+    app: &FolioApp,
+    user_len: usize,
+) -> Option<std::ops::Range<DocPos>> {
+    let (cur, mark) = app.active_tab_cursor_and_mark()?;
+    let m = mark?;
+    if cur == m || cur.block >= user_len || m.block >= user_len {
+        return None;
+    }
+    if m < cur { Some(m..cur) } else { Some(cur..m) }
+}
+
 pub fn live_selection_search_seed(app: &FolioApp, model: &ReferenceUiModel) -> Option<String> {
     let sel = live_single_block_selection(app, model.active_doc().blocks.len())?;
     let block = model.active_doc().blocks.get(sel.start.block)?;
@@ -1901,6 +1954,17 @@ fn execute_typo_mutation(
             let _ = app.update(Message::SetReduceMotion(v));
             model.settings.writing.reduce_motion = v;
         }
+        TypoMutation::StepLineHeight(steps) => {
+            let delta = f32::from(steps) * 0.05;
+            let _ = app.update(Message::StepLineHeight(delta));
+            let next = ((model.settings.line_height_mult + delta) * 20.0).round() / 20.0;
+            model.settings.line_height_mult = next.clamp(1.1, 2.4);
+        }
+        TypoMutation::StepMeasure(steps) => {
+            let delta = f32::from(steps) * 40.0;
+            let _ = app.update(Message::StepMeasure(delta));
+            model.settings.measure_px = (model.settings.measure_px + delta).clamp(440.0, 960.0);
+        }
         TypoMutation::AuthorProfileSlot(slot) => {
             let (name, email, affiliation, orcid, website) = match slot % 3 {
                 0 => ("", "", "", "", ""),
@@ -2019,10 +2083,21 @@ fn execute_chrome_and_relaunch_action(
             execute_integrations_action(app, model, harness, action);
         }
         UiAction::AdvanceClockMs(delta_ms) => {
+            let _ = harness
+                .sub_driver
+                .borrow_mut()
+                .take_delivered_session_timer_ticks();
             harness
                 .sub_driver
                 .borrow_mut()
                 .advance_time_and_pump(app, *delta_ms);
+            let ticks = harness
+                .sub_driver
+                .borrow_mut()
+                .take_delivered_session_timer_ticks();
+            for _ in 0..ticks {
+                model.session_timer.tick();
+            }
             model.advance_clock_ms(*delta_ms);
         }
         UiAction::SetAutosaveIoFailure(fail) => {
@@ -2417,6 +2492,7 @@ fn reboot_app_and_model_after_quit(
     harness.sub_driver.borrow_mut().reset();
     let prev_palette_clock = model.palette_clock_secs;
     let prev_next_disk_rev = model.next_disk_rev;
+    let prev_motion_instant = model.motion_instant_mode;
     let cli_vec = cli_path.clone().into_iter().collect();
     *app = boot_headless_app(
         paths.settings_path.clone(),
@@ -2425,6 +2501,9 @@ fn reboot_app_and_model_after_quit(
         cli_vec,
     );
     app.set_palette_clock_secs(Some(prev_palette_clock));
+    if !prev_motion_instant {
+        app.set_motion_instant_mode(false);
+    }
     harness.sub_driver.borrow_mut().sync(app);
     let sink = Arc::clone(harness.opened_external);
     app.set_external_opener(Arc::new(move |target: &str| {
@@ -2459,6 +2538,7 @@ fn reboot_app_and_model_after_quit(
         cli_path,
     });
     model.palette_clock_secs = prev_palette_clock;
+    model.motion_instant_mode = prev_motion_instant;
 }
 
 fn execute_crash_and_relaunch(
@@ -2475,17 +2555,46 @@ fn execute_crash_and_relaunch(
     verify_crash_durability_oracle(app, model, &pre_crash, crash_ms, autosave_enabled);
 }
 
-fn execute_press_escape(app: &mut FolioApp) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EscapeOverlayKind {
+    FileMenu,
+    CitationEditor,
+    EditEntity,
+    SessionTimer,
+    CommandPalette,
+    KillRing,
+    Settings,
+    Publish,
+    UpdatePopover,
+    SubstackWizard,
+    BlockExport,
+    Autocomplete,
+}
+
+fn active_escape_overlay(app: &FolioApp) -> Option<EscapeOverlayKind> {
     let before = app.inspect_ui_state();
-    let had_file = before.overlays.file_menu_open;
-    let had_cite = app.is_citation_editor_open();
-    let had_edit_entity = app.is_edit_entity_modal_open();
-    let had_timer = app.is_session_timer_popover_open();
-    let had_palette = app.is_command_palette_open();
-    let had_kill = app.is_kill_ring_picker_open();
-    let had_settings = before.overlays.settings_open;
-    let had_publish = app.is_publish_dialog_open();
-    let had_auto = app.active_autocomplete_snapshot().is_some();
+    let checks = [
+        (before.overlays.file_menu_open, EscapeOverlayKind::FileMenu),
+        (app.is_citation_editor_open(), EscapeOverlayKind::CitationEditor),
+        (app.is_edit_entity_modal_open(), EscapeOverlayKind::EditEntity),
+        (app.is_session_timer_popover_open(), EscapeOverlayKind::SessionTimer),
+        (app.is_command_palette_open(), EscapeOverlayKind::CommandPalette),
+        (app.is_kill_ring_picker_open(), EscapeOverlayKind::KillRing),
+        (before.overlays.settings_open, EscapeOverlayKind::Settings),
+        (app.is_publish_dialog_open(), EscapeOverlayKind::Publish),
+        (app.is_update_popover_open(), EscapeOverlayKind::UpdatePopover),
+        (app.is_substack_wizard_open(), EscapeOverlayKind::SubstackWizard),
+        (app.is_block_export_menu_open(), EscapeOverlayKind::BlockExport),
+        (
+            app.active_autocomplete_snapshot().is_some(),
+            EscapeOverlayKind::Autocomplete,
+        ),
+    ];
+    checks.into_iter().find_map(|(open, kind)| open.then_some(kind))
+}
+
+fn execute_press_escape(app: &mut FolioApp) {
+    let open_before = active_escape_overlay(app);
     let ev = Event::Keyboard(keyboard::Event::KeyPressed {
         key: keyboard::Key::Named(keyboard::key::Named::Escape),
         modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
@@ -2495,51 +2604,32 @@ fn execute_press_escape(app: &mut FolioApp) {
         text: None,
         repeat: false,
     });
-    let had_any_overlay = had_file
-        || had_cite
-        || had_edit_entity
-        || had_timer
-        || had_palette
-        || had_kill
-        || had_settings
-        || had_publish
-        || had_auto;
     match map_global_shortcut(&ev, app.shortcut_context()) {
         ShortcutDispatch::Intercept(msg) => {
             assert!(
-                had_any_overlay || app.shortcut_context().has_dismissable_overlay(),
+                open_before.is_some() || app.shortcut_context().has_dismissable_overlay(),
                 "Escape should only intercept when an overlay or popup is open"
             );
             let _ = app.update(msg);
         }
         ShortcutDispatch::PassThrough => {
             assert!(
-                !had_any_overlay,
-                "Escape must intercept when an overlay or popup is open"
+                open_before.is_none(),
+                "Escape must intercept when an overlay or popup is open ({open_before:?})"
             );
         }
         other => panic!("unexpected Escape dispatch: {other:?}"),
     }
-    let after = app.inspect_ui_state();
-    if had_file {
-        assert!(!after.overlays.file_menu_open);
-        assert_eq!(after.file_menu_sub, FileMenuSubmenu::None);
-    } else if had_cite {
-        assert!(!app.is_citation_editor_open());
-    } else if had_edit_entity {
-        assert!(!app.is_edit_entity_modal_open());
-    } else if had_timer {
-        assert!(!app.is_session_timer_popover_open());
-    } else if had_palette {
-        assert!(!app.is_command_palette_open());
-    } else if had_kill {
-        assert!(!app.is_kill_ring_picker_open());
-    } else if had_settings {
-        assert!(!after.overlays.settings_open);
-    } else if had_publish {
-        assert!(!app.is_publish_dialog_open());
-    } else if had_auto {
-        assert!(app.active_autocomplete_snapshot().is_none());
+    if let Some(kind) = open_before {
+        let after = app.inspect_ui_state();
+        assert_ne!(
+            active_escape_overlay(app),
+            Some(kind),
+            "Escape must dismiss active overlay {kind:?}"
+        );
+        if kind == EscapeOverlayKind::FileMenu {
+            assert_eq!(after.file_menu_sub, FileMenuSubmenu::None);
+        }
     }
 }
 
@@ -2599,9 +2689,16 @@ fn execute_hover_link_action(app: &mut FolioApp, choice: Option<usize>) {
     let blocked = snap.overlays.settings_open
         || snap.overlays.file_menu_open
         || app.is_citation_editor_open()
+        || app.is_edit_entity_modal_open()
+        || app.is_session_timer_popover_open()
         || app.is_kill_ring_picker_open()
         || app.is_command_palette_open()
+        || app.is_confirm_convert_to_metadata_open()
+        || app.is_unsaved_changes_dialog_open()
         || app.is_publish_dialog_open()
+        || app.is_update_popover_open()
+        || app.is_substack_wizard_open()
+        || app.is_block_export_menu_open()
         || app.is_context_menu_open();
     if blocked {
         assert_eq!(app.hovered_link(), None);
@@ -2808,6 +2905,9 @@ struct PublishWorkflowArgs {
     override_format_slot: Option<u8>,
     submit: bool,
     rkey_seed: u32,
+    outcome_kind: PublishOutcomeKind,
+    edit_title_desc: bool,
+    set_post_url: bool,
 }
 
 fn execute_integrations_action(
@@ -2933,6 +3033,9 @@ fn execute_integrations_action(
             override_format_slot,
             submit,
             rkey_seed,
+            outcome_kind,
+            edit_title_desc,
+            set_post_url,
         } => {
             execute_publish_workflow(
                 app,
@@ -2942,6 +3045,9 @@ fn execute_integrations_action(
                     override_format_slot: *override_format_slot,
                     submit: *submit,
                     rkey_seed: *rkey_seed,
+                    outcome_kind: *outcome_kind,
+                    edit_title_desc: *edit_title_desc,
+                    set_post_url: *set_post_url,
                 },
             );
         }
@@ -2959,6 +3065,9 @@ fn execute_publish_workflow(
         override_format_slot,
         submit,
         rkey_seed,
+        outcome_kind,
+        edit_title_desc,
+        set_post_url,
     } = args;
     let _ = app.update(Message::Integrations(IntegrationsAction::OpenPublishDialog));
     if !model.is_publish_available() {
@@ -2980,6 +3089,22 @@ fn execute_publish_workflow(
         snap.checked_uris, expected_initial,
         "Publish dialog initial checked publications diverged from intersection-or-all rule"
     );
+
+    if edit_title_desc {
+        let custom_title = format!("Edited Publish Title {rkey_seed}");
+        let custom_desc = format!("Edited summary for seed {rkey_seed}.");
+        let _ = app.update(Message::Integrations(
+            IntegrationsAction::PublishTitleChanged(custom_title.clone()),
+        ));
+        let _ = app.update(Message::Integrations(
+            IntegrationsAction::PublishDescriptionChanged(custom_desc.clone()),
+        ));
+        let edited = app
+            .publish_dialog_snapshot()
+            .expect("publish dialog open after title/desc edit");
+        assert_eq!(edited.title, custom_title);
+        assert_eq!(edited.description, custom_desc);
+    }
 
     let atproto_pubs = if model.is_atproto_publish_available() {
         model
@@ -3043,17 +3168,36 @@ fn execute_publish_workflow(
             .collect();
         model.set_default_publish_publications(ordered_checked.clone());
 
-        let (atproto_results, substack_results) = build_mock_unified_publish_results(
+        let (atproto_results, substack_results, err_count) = build_mock_unified_publish_results(
             model,
             &atproto_pubs,
             &substack_pubs,
             &ordered_checked,
-            rkey_seed,
+            MockPublishSpec {
+                rkey_seed,
+                outcome_kind,
+                set_post_url,
+            },
         );
         app.complete_unified_publish_for_tests(atproto_results, substack_results);
+        let done_snap = app
+            .publish_dialog_snapshot()
+            .expect("publish dialog stays open to display outcomes");
+        assert!(!done_snap.in_flight);
+        assert_eq!(
+            done_snap.is_error,
+            err_count > 0,
+            "Publish dialog is_error flag must reflect partial or full failure"
+        );
         let _ = app.update(Message::Integrations(IntegrationsAction::ClosePublishDialog));
         assert!(!app.is_publish_dialog_open());
     }
+}
+
+struct MockPublishSpec {
+    rkey_seed: u32,
+    outcome_kind: PublishOutcomeKind,
+    set_post_url: bool,
 }
 
 fn build_mock_unified_publish_results(
@@ -3061,19 +3205,34 @@ fn build_mock_unified_publish_results(
     atproto_pubs: &[ModelScannedPublication],
     substack_pubs: &[SubstackPublication],
     ordered_checked: &[String],
-    rkey_seed: u32,
-) -> (Vec<PublicationPublishResult>, Vec<SubstackPublishOutcome>) {
+    spec: MockPublishSpec,
+) -> (Vec<PublicationPublishResult>, Vec<SubstackPublishOutcome>, usize) {
     let model_doc_id = model.active_doc_id();
     let mut atproto_results = Vec::new();
     let mut substack_results = Vec::new();
+    let mut err_count = 0usize;
     for (i, target_id) in ordered_checked.iter().enumerate() {
+        let should_fail = match spec.outcome_kind {
+            PublishOutcomeKind::AllOk => false,
+            PublishOutcomeKind::AllErr => true,
+            PublishOutcomeKind::PartialFailure => !i.is_multiple_of(2),
+        };
         if let Some(pub_rec) = atproto_pubs.iter().find(|p| &p.at_uri == target_id) {
+            if should_fail {
+                err_count += 1;
+                atproto_results.push(PublicationPublishResult {
+                    publication_uri: target_id.clone(),
+                    publication_name: pub_rec.name.clone(),
+                    outcome: Err(format!("mock atproto failure for {}", pub_rec.name)),
+                });
+                continue;
+            }
             let eff_fmt = pub_rec.format_override.unwrap_or(pub_rec.detected_format);
             let existing = model.active_doc().published_posts.get(target_id).cloned();
             let rkey = existing
                 .as_ref()
                 .map(|e| e.rkey.clone())
-                .unwrap_or_else(|| format!("3p{:011x}", u64::from(rkey_seed) + i as u64 + 1));
+                .unwrap_or_else(|| format!("3p{:011x}", u64::from(spec.rkey_seed) + i as u64 + 1));
             let path = existing
                 .as_ref()
                 .map(|e| e.path.clone())
@@ -3088,7 +3247,7 @@ fn build_mock_unified_publish_results(
                     .as_ref()
                     .map(|e| e.published_at.clone())
                     .unwrap_or_else(|| "2026-12-13T12:00:00Z".to_owned()),
-                updated_at: format!("2026-12-13T12:01:{:02}Z", rkey_seed % 60),
+                updated_at: format!("2026-12-13T12:01:{:02}Z", spec.rkey_seed % 60),
                 greengale_uri: (eff_fmt == PublicationFormat::GreenGale).then(|| {
                     format!("at://did:plc:folio-pbt/app.greengale.document/{rkey}")
                 }),
@@ -3100,21 +3259,36 @@ fn build_mock_unified_publish_results(
             });
             model.record_published_post(model_doc_id, link);
         } else if let Some(sub_pub) = substack_pubs.iter().find(|p| &p.id == target_id) {
+            if should_fail {
+                err_count += 1;
+                substack_results.push(SubstackPublishOutcome {
+                    target_id: sub_pub.id.clone(),
+                    publication_url: sub_pub.url.clone(),
+                    publication_name: sub_pub.name.clone(),
+                    outcome: Err(format!("mock substack failure for {}", sub_pub.name)),
+                });
+                continue;
+            }
             let existing = model.active_doc().substack_drafts.get(&sub_pub.url).cloned();
             let draft_id = existing
                 .as_ref()
                 .map(|e| e.draft_id.clone())
-                .unwrap_or_else(|| format!("{}", 900_000 + u64::from(rkey_seed) + i as u64));
+                .unwrap_or_else(|| format!("{}", 900_000 + u64::from(spec.rkey_seed) + i as u64));
+            let post_url = if spec.set_post_url {
+                Some(format!("{}/p/post-{draft_id}", sub_pub.url))
+            } else {
+                existing.as_ref().and_then(|e| e.post_url.clone())
+            };
             let link = folio_core::SubstackDraftLink {
                 publication_url: sub_pub.url.clone(),
                 draft_id: draft_id.clone(),
                 draft_url: format!("{}/publish/post/{draft_id}", sub_pub.url),
-                post_url: existing.as_ref().and_then(|e| e.post_url.clone()),
+                post_url,
                 created_at: existing
                     .as_ref()
                     .map(|e| e.created_at.clone())
                     .unwrap_or_else(|| "2026-12-13T12:00:00Z".to_owned()),
-                updated_at: format!("2026-12-13T12:02:{:02}Z", rkey_seed % 60),
+                updated_at: format!("2026-12-13T12:02:{:02}Z", spec.rkey_seed % 60),
             };
             substack_results.push(SubstackPublishOutcome {
                 target_id: sub_pub.id.clone(),
@@ -3125,5 +3299,5 @@ fn build_mock_unified_publish_results(
             model.record_substack_draft(model_doc_id, link);
         }
     }
-    (atproto_results, substack_results)
+    (atproto_results, substack_results, err_count)
 }

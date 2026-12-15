@@ -23,39 +23,41 @@ use folio_typo::AlignmentMode;
 use folio_ui::app::{
     ATPROTO_HANDLE_INPUT_ID, ATPROTO_LEGACY_SUBMIT_ID, ATPROTO_OAUTH_START_ID,
     ATPROTO_PASSWORD_INPUT_ID, ATPROTO_SIGNIN_CANCEL_ID, ATPROTO_TOGGLE_LEGACY_MODE_ID,
-    AUTOCOMPLETE_POPUP_ID, BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID, BLOCK_MENU_EDIT_TODO_NOTE_ID,
-    BLOCK_MENU_FLAG_CRITIQUE_ID, BLOCK_MENU_FLAG_TODO_ID, BLOCK_MENU_TOGGLE_CRITIQUE_ID,
-    BLOCK_MENU_TOGGLE_TODO_ID, BlockFlagAction, EDIT_ENTITY_MODAL_ID, ENTITIES_ADD_BTN_ID,
-    ENTITIES_FILTER_ALL_ID, ENTITIES_FILTER_CHARACTERS_ID, ENTITIES_FILTER_CONCEPTS_ID,
-    ENTITIES_FILTER_LOCATIONS_ID, ENTITIES_FILTER_TERMS_ID, ENTITIES_SCRIPT_TIMING_ID,
-    FOCUS_FILTER_BAR_ID, FOCUS_FILTER_CLEAR_ID, FOCUS_FILTER_NEXT_ID, FileMenuSubmenu, FolioApp,
-    LeftDrawer, MARGIN_COMMENT_AUTHOR_ID, MARGIN_COMMENT_EDITOR_ID, MARGIN_COMMENT_INPUT_ID,
-    METADATA_CARD_ID, METADATA_FIELD_ABSTRACT_ID, METADATA_FIELD_AFFILIATION_ID,
-    METADATA_FIELD_CONTACT_ID, METADATA_FIELD_CREDIT_ID, METADATA_FIELD_DRAFT_ID,
-    METADATA_TOGGLE_SECONDARY_ID, Message, PUBLISH_CANCEL_ID, PUBLISH_CLOSE_ID,
-    PUBLISH_DESCRIPTION_INPUT_ID, PUBLISH_DIALOG_ID, PUBLISH_REFRESH_PUBLICATIONS_ID,
-    PUBLISH_SUBMIT_ID, PUBLISH_SUBSTACK_NOTICE_ID, PUBLISH_TITLE_INPUT_ID, RIGHT_TAB_ENTITIES_ID,
-    RightDrawer, SEARCH_BLOCK_SCOPE_TRIGGER_ID, SELECTION_LINK_BUTTON_ID, SELECTION_LINK_INPUT_ID,
-    SELECTION_TOOLBAR_ID, SESSION_TIMER_POPOVER_ID, SETTINGS_ATPROTO_CHECKBOX_ID,
+    AUTOCOMPLETE_POPUP_ID, BLOCK_EXPORT_DROPDOWN_ID, BLOCK_EXPORT_TRIGGER_ID,
+    BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID, BLOCK_MENU_EDIT_TODO_NOTE_ID, BLOCK_MENU_FLAG_CRITIQUE_ID,
+    BLOCK_MENU_FLAG_TODO_ID, BLOCK_MENU_TOGGLE_CRITIQUE_ID, BLOCK_MENU_TOGGLE_TODO_ID,
+    BlockFlagAction, EDIT_ENTITY_MODAL_ID, ENTITIES_ADD_BTN_ID, ENTITIES_FILTER_ALL_ID,
+    ENTITIES_FILTER_CHARACTERS_ID, ENTITIES_FILTER_CONCEPTS_ID, ENTITIES_FILTER_LOCATIONS_ID,
+    ENTITIES_FILTER_TERMS_ID, ENTITIES_SCRIPT_TIMING_ID, FOCUS_FILTER_BAR_ID,
+    FOCUS_FILTER_CLEAR_ID, FOCUS_FILTER_NEXT_ID, FileMenuSubmenu, FolioApp, LeftDrawer,
+    MARGIN_COMMENT_AUTHOR_ID, MARGIN_COMMENT_EDITOR_ID, MARGIN_COMMENT_INPUT_ID, METADATA_CARD_ID,
+    METADATA_FIELD_ABSTRACT_ID, METADATA_FIELD_AFFILIATION_ID, METADATA_FIELD_CONTACT_ID,
+    METADATA_FIELD_CREDIT_ID, METADATA_FIELD_DRAFT_ID, METADATA_TOGGLE_SECONDARY_ID, Message,
+    PUBLISH_CANCEL_ID, PUBLISH_CLOSE_ID, PUBLISH_DESCRIPTION_INPUT_ID, PUBLISH_DIALOG_ID,
+    PUBLISH_REFRESH_PUBLICATIONS_ID, PUBLISH_SUBMIT_ID, PUBLISH_SUBSTACK_NOTICE_ID,
+    PUBLISH_TITLE_INPUT_ID, RIGHT_TAB_ENTITIES_ID, RightDrawer, SEARCH_BLOCK_SCOPE_TRIGGER_ID,
+    SELECTION_BOLD_BUTTON_ID, SELECTION_ITALIC_BUTTON_ID, SELECTION_LINK_BUTTON_ID,
+    SELECTION_LINK_INPUT_ID, SELECTION_STRIKE_BUTTON_ID, SELECTION_TOOLBAR_ID,
+    SELECTION_UNDERLINE_BUTTON_ID, SELECTION_UNLINK_BUTTON_ID, SESSION_TIMER_POPOVER_ID,
+    SESSION_TIMER_PRESET_25_ID, SESSION_TIMER_RESET_ID, SESSION_TIMER_START_PAUSE_ID,
+    SESSION_TIMER_TARGET_INPUT_ID, SESSION_TIMER_TARGET_WORDS_ID, SETTINGS_ATPROTO_CHECKBOX_ID,
     SETTINGS_ATPROTO_DISCONNECT_ID, SETTINGS_ATPROTO_SIGNIN_ID, SETTINGS_AUTO_UPDATE_CHECKBOX_ID,
     SETTINGS_FIREFOX_DISCONNECT_ID, SETTINGS_FIREFOX_SIGNIN_ID, SETTINGS_FIREFOX_SYNC_CHECKBOX_ID,
     SETTINGS_LOCAL_CHROME_CHECKBOX_ID, SETTINGS_LOCAL_FIREFOX_CHECKBOX_ID,
     SETTINGS_NAV_INTEGRATIONS_ID, SETTINGS_NAV_UPDATES_ID, SETTINGS_REDUCE_MOTION_ID,
-    SETTINGS_SUBSTACK_ADD_ID,
-    SETTINGS_SUBSTACK_CHECKBOX_ID,
-    SETTINGS_SUBSTACK_CONNECT_ID, SETTINGS_SUBSTACK_DISCONNECT_ID, SETTINGS_SUBSTACK_EXTENSION_ID,
-    SETTINGS_UPDATE_CHECK_NOW_ID, STATUS_AUTOSAVE_INDICATOR_ID, STATUS_SESSION_TIMER_TRIGGER_ID,
-    STATUS_UPDATE_TRIGGER_ID, SUBSTACK_ADD_SUBMIT_ID, SUBSTACK_CONNECT_CANCEL_ID,
-    SUBSTACK_DETECT_BROWSER_ID, SUBSTACK_NAME_INPUT_ID, SUBSTACK_URL_INPUT_ID,
-    SUBSTACK_WIZARD_BACK_ID, SUBSTACK_WIZARD_BROWSER_CHROME_ID, SUBSTACK_WIZARD_BROWSER_GECKO_ID,
-    SUBSTACK_WIZARD_CLOSE_ID, SUBSTACK_WIZARD_COPY_PATH_ID, SUBSTACK_WIZARD_DIALOG_ID,
-    SUBSTACK_WIZARD_NEXT_ID, SUBSTACK_WIZARD_OPEN_FOLDER_ID, SUBSTACK_WIZARD_SKIP_ID,
-    SUBSTACK_WIZARD_STEP_CONNECT_ID, SUBSTACK_WIZARD_STEP_INSTALL_ID,
-    SUBSTACK_WIZARD_STEP_OVERVIEW_ID, SettingsTab, SubstackWizardStep, TITLEBAR_PUBLISH_ID,
-    TITLEBAR_WORKBENCH_ID, UNSAVED_CHANGES_DIALOG_ID, UNSAVED_DIALOG_CANCEL_ID, UNSAVED_DIALOG_DISCARD_ID,
-    UNSAVED_DIALOG_SAVE_ID, UPDATE_POPOVER_ID, UPDATE_POPOVER_INSTALL_ID,
-    UPDATE_POPOVER_RESTART_ID, UPDATE_POPOVER_SKIP_ID, UpdateAction, tab_autosaved_dot_id,
-    tab_dirty_dot_id,
+    SETTINGS_SUBSTACK_ADD_ID, SETTINGS_SUBSTACK_CHECKBOX_ID, SETTINGS_SUBSTACK_CONNECT_ID,
+    SETTINGS_SUBSTACK_DISCONNECT_ID, SETTINGS_SUBSTACK_EXTENSION_ID, SETTINGS_UPDATE_CHECK_NOW_ID,
+    STATUS_AUTOSAVE_INDICATOR_ID, STATUS_SESSION_TIMER_TRIGGER_ID, STATUS_UPDATE_TRIGGER_ID,
+    SUBSTACK_ADD_SUBMIT_ID, SUBSTACK_CONNECT_CANCEL_ID, SUBSTACK_DETECT_BROWSER_ID,
+    SUBSTACK_NAME_INPUT_ID, SUBSTACK_URL_INPUT_ID, SUBSTACK_WIZARD_BACK_ID,
+    SUBSTACK_WIZARD_BROWSER_CHROME_ID, SUBSTACK_WIZARD_BROWSER_GECKO_ID, SUBSTACK_WIZARD_CLOSE_ID,
+    SUBSTACK_WIZARD_COPY_PATH_ID, SUBSTACK_WIZARD_DIALOG_ID, SUBSTACK_WIZARD_NEXT_ID,
+    SUBSTACK_WIZARD_OPEN_FOLDER_ID, SUBSTACK_WIZARD_SKIP_ID, SUBSTACK_WIZARD_STEP_CONNECT_ID,
+    SUBSTACK_WIZARD_STEP_INSTALL_ID, SUBSTACK_WIZARD_STEP_OVERVIEW_ID, SessionTarget, SettingsTab,
+    SubstackWizardStep, TITLEBAR_PUBLISH_ID, TITLEBAR_WORKBENCH_ID, UNSAVED_CHANGES_DIALOG_ID,
+    UNSAVED_DIALOG_CANCEL_ID, UNSAVED_DIALOG_DISCARD_ID, UNSAVED_DIALOG_SAVE_ID, UPDATE_POPOVER_ID,
+    UPDATE_POPOVER_INSTALL_ID, UPDATE_POPOVER_LATER_ID, UPDATE_POPOVER_RESTART_ID,
+    UPDATE_POPOVER_SKIP_ID, UpdateAction, tab_autosaved_dot_id, tab_dirty_dot_id,
 };
 use folio_ui::block_picker::BLOCK_PICKER_GROUP_SCRIPT_ID;
 use folio_ui::{DocumentSignal, PaneId, PaneRect, PaperTheme, VisibleBlockRect, VisibleLinkRect};
@@ -134,6 +136,13 @@ enum ViewInteraction {
     ExercisePublishModal {
         dismiss_via_escape: bool,
     },
+    ExerciseUpdatePopover,
+    ExerciseBlockExportMenu {
+        is_bib: bool,
+    },
+    SearchPanelOp {
+        choice: usize,
+    },
     PressEscapeKey,
 }
 
@@ -153,7 +162,7 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
             Just(SettingsTab::Updates),
         ]
         .prop_map(ViewInteraction::OpenSettingsAndClickNav),
-        1 => (0usize..7).prop_map(ViewInteraction::ClickTypographyControl),
+        1 => (0usize..9).prop_map(ViewInteraction::ClickTypographyControl),
         2 => (0usize..7).prop_map(ViewInteraction::ClickWritingControl),
         1 => arb_placement().prop_map(ViewInteraction::ClickCitationsDefaultPlacement),
         3 => (
@@ -236,6 +245,9 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
         1 => any::<bool>().prop_map(|dismiss_via_escape| {
             ViewInteraction::ExercisePublishModal { dismiss_via_escape }
         }),
+        2 => Just(ViewInteraction::ExerciseUpdatePopover),
+        2 => any::<bool>().prop_map(|is_bib| ViewInteraction::ExerciseBlockExportMenu { is_bib }),
+        2 => (0usize..4).prop_map(|choice| ViewInteraction::SearchPanelOp { choice }),
         1 => Just(ViewInteraction::PressEscapeKey),
     ]
 }
@@ -499,15 +511,29 @@ fn select_dropdown_option_through_view(
     );
 }
 
+fn has_any_open_overlay_for_dismiss(app: &FolioApp) -> bool {
+    let snap = app.inspect_ui_state();
+    app.shortcut_context().has_dismissable_overlay()
+        || snap.overlays.settings_open
+        || snap.overlays.file_menu_open
+        || app.is_update_popover_open()
+        || app.is_substack_wizard_open()
+        || app.is_unsaved_changes_dialog_open()
+        || app.is_citation_editor_open()
+        || app.is_kill_ring_picker_open()
+        || app.is_context_menu_open()
+        || app.is_confirm_convert_to_metadata_open()
+        || app.is_block_export_menu_open()
+        || app.active_unicode_picker_snapshot().is_some()
+        || app.active_autocomplete_snapshot().is_some()
+}
+
 fn dismiss_overlays_via_ui(app: &mut FolioApp) {
     if app.inspect_ui_state().overlays.settings_open {
         click_id_through_view(app, "settings-close").expect("click Settings close button");
     }
-    for _ in 0..4 {
-        if !app.shortcut_context().has_dismissable_overlay()
-            && !app.inspect_ui_state().overlays.file_menu_open
-            && app.active_autocomplete_snapshot().is_none()
-        {
+    for _ in 0..6 {
+        if !has_any_open_overlay_for_dismiss(app) {
             break;
         }
         send_key_through_view(
@@ -772,7 +798,43 @@ fn assert_iced_autosave_hud(
                 "step {step}: clean doc must not show autosave status indicator"
             );
         }
-        TabSaveState::Dirty => {}
+        TabSaveState::Dirty => {
+            assert!(
+                sim.find(iced_test::selector::id(STATUS_AUTOSAVE_INDICATOR_ID))
+                    .is_err(),
+                "step {step}: dirty doc must not show stale autosave status indicator"
+            );
+        }
+    }
+}
+
+struct BoundsTextSelector<'a> {
+    label: &'a str,
+    container: Rectangle,
+}
+
+impl iced_test::Selector for BoundsTextSelector<'_> {
+    type Output = Rectangle;
+
+    fn select(&mut self, candidate: iced_test::selector::Candidate<'_>) -> Option<Self::Output> {
+        let iced_test::selector::Candidate::Text {
+            content, bounds, ..
+        } = candidate
+        else {
+            return None;
+        };
+        if content != self.label {
+            return None;
+        }
+        let inside = bounds.x >= self.container.x - 2.0
+            && bounds.y >= self.container.y - 2.0
+            && bounds.x + bounds.width <= self.container.x + self.container.width + 2.0
+            && bounds.y + bounds.height <= self.container.y + self.container.height + 2.0;
+        inside.then_some(bounds)
+    }
+
+    fn description(&self) -> String {
+        format!("text {:?} inside {:?}", self.label, self.container)
     }
 }
 
@@ -840,14 +902,23 @@ fn assert_iced_hud_and_sidebars(
             sim.find(iced_test::selector::id("left-tab-outline"))
                 .is_ok()
         );
-        for (_, heading_title) in &snap.active_doc_headings {
-            if !heading_title.is_empty() {
-                assert!(
-                    sim.find(heading_title.as_str()).is_ok(),
-                    "step {step}: outline/map missing heading {heading_title:?} (left_tab={:?}, headings={:?})",
-                    snap.left_drawer_tab,
-                    snap.active_doc_headings,
-                );
+        if snap.left_drawer_tab == LeftDrawer::Outline {
+            let map_bounds = sim
+                .find(iced_test::selector::id("outline-doc-map"))
+                .expect("outline-doc-map container bounds")
+                .bounds();
+            for (_, heading_title) in &snap.active_doc_headings {
+                if !heading_title.is_empty() {
+                    let sel = BoundsTextSelector {
+                        label: heading_title.as_str(),
+                        container: map_bounds,
+                    };
+                    assert!(
+                        sim.find(sel).is_ok(),
+                        "step {step}: outline/map missing heading {heading_title:?} inside outline-doc-map bounds {map_bounds:?} (headings={:?})",
+                        snap.active_doc_headings,
+                    );
+                }
             }
         }
     } else {
@@ -1106,6 +1177,128 @@ fn assert_settings_integrations_tab(
     );
 }
 
+fn click_stepper_right_through_view(app: &mut FolioApp, stepper_id: &str) {
+    let (before_b, pt, msgs): (Rectangle, Point, Vec<Message>) = {
+        let mut sim = build_sim(app);
+        let b = sim
+            .find(iced_test::selector::id(stepper_id.to_owned()))
+            .unwrap_or_else(|e| panic!("find stepper {stepper_id:?} failed: {e:?}"))
+            .bounds();
+        // Settings modal is 636px tall centered in 800px (`y = 82..718`, bottom padding 16px).
+        // Iced `scrollable::operate` reports un-scrolled content bounds, so scroll to the bottom
+        // and offset the click target by the exact clamped scroll distance when below the fold.
+        let modal_bottom = 717.0_f32;
+        let overflow = (b.y + b.height + 16.0 - modal_bottom).max(0.0);
+        if overflow > 0.0 {
+            let scroll_pt = Point::new(b.center_x(), 400.0);
+            sim.point_at(scroll_pt);
+            let _ = sim.simulate([
+                Event::Mouse(mouse::Event::CursorMoved {
+                    position: scroll_pt,
+                }),
+                Event::Mouse(mouse::Event::WheelScrolled {
+                    delta: mouse::ScrollDelta::Pixels {
+                        x: 0.0,
+                        y: -(overflow + 40.0),
+                    },
+                }),
+            ]);
+        }
+        let pt = Point::new(b.x + b.width - 10.0, b.center_y() - overflow);
+        sim.point_at(pt);
+        let _ = sim.simulate(iced_test::simulator::click());
+        (b, pt, sim.into_messages().collect())
+    };
+    let emitted = apply_messages(app, msgs);
+    assert!(
+        emitted > 0,
+        "clicking '+' on stepper {stepper_id:?} emitted zero Messages! (before={before_b:?}, pt={pt:?})"
+    );
+}
+
+fn run_typography_control_choice(app: &mut FolioApp, step: usize, choice: usize) {
+    open_settings_tab_via_ui(app, SettingsTab::Typography);
+    let before = app.inspect_ui_state().persisted_settings;
+    match choice % 9 {
+        0 => {
+            select_dropdown_option_through_view(
+                app,
+                "settings-theme",
+                "Paper Light",
+                app.settings.theme == PaperTheme::PaperLight,
+            );
+            assert_eq!(app.settings.theme, PaperTheme::PaperLight);
+        }
+        1 => {
+            select_dropdown_option_through_view(
+                app,
+                "settings-theme",
+                "Dark Ink",
+                app.settings.theme == PaperTheme::DarkInk,
+            );
+            assert_eq!(app.settings.theme, PaperTheme::DarkInk);
+        }
+        6 => {
+            select_dropdown_option_through_view(
+                app,
+                "settings-theme",
+                "OLED Black",
+                app.settings.theme == PaperTheme::OledBlack,
+            );
+            assert_eq!(app.settings.theme, PaperTheme::OledBlack);
+        }
+        7 => {
+            let before_lh = app.settings.line_height_mult;
+            click_stepper_right_through_view(app, "settings-line-height-stepper");
+            let expected = (((before_lh + 0.05) * 20.0).round() / 20.0).clamp(1.1, 2.4);
+            assert!(
+                (app.settings.line_height_mult - expected).abs() < 1e-4,
+                "step {step}: line-height stepper did not advance ({before_lh} -> {})",
+                app.settings.line_height_mult
+            );
+        }
+        8 => {
+            let before_m = app.settings.measure_px;
+            click_stepper_right_through_view(app, "settings-measure-stepper");
+            let expected = (before_m + 40.0).clamp(440.0, 960.0);
+            assert!(
+                (app.settings.measure_px - expected).abs() < 1e-2,
+                "step {step}: measure stepper did not advance ({before_m} -> {})",
+                app.settings.measure_px
+            );
+        }
+        2 => {
+            select_dropdown_option_through_view(
+                app,
+                "settings-alignment",
+                "Justified",
+                app.typo.alignment == AlignmentMode::Justified,
+            );
+            assert_eq!(app.typo.alignment, AlignmentMode::Justified);
+        }
+        3 => {
+            select_dropdown_option_through_view(
+                app,
+                "settings-alignment",
+                "Ragged right",
+                app.typo.alignment == AlignmentMode::RaggedRight,
+            );
+            assert_eq!(app.typo.alignment, AlignmentMode::RaggedRight);
+        }
+        4 => {
+            click_text_through_view(app, "Ligatures").unwrap();
+            assert_eq!(app.typo.enable_ligatures, !before.opentype.enable_ligatures);
+        }
+        _ => {
+            click_text_through_view(app, "Hyphenation").unwrap();
+            assert_eq!(
+                app.typo.enable_hyphenation,
+                !before.opentype.enable_hyphenation
+            );
+        }
+    }
+}
+
 fn run_settings_control_interaction(
     app: &mut FolioApp,
     step: usize,
@@ -1113,66 +1306,7 @@ fn run_settings_control_interaction(
 ) {
     match interaction {
         ViewInteraction::ClickTypographyControl(choice) => {
-            open_settings_tab_via_ui(app, SettingsTab::Typography);
-            let before = app.inspect_ui_state().persisted_settings;
-            match choice % 7 {
-                0 => {
-                    select_dropdown_option_through_view(
-                        app,
-                        "settings-theme",
-                        "Paper Light",
-                        app.settings.theme == PaperTheme::PaperLight,
-                    );
-                    assert_eq!(app.settings.theme, PaperTheme::PaperLight);
-                }
-                1 => {
-                    select_dropdown_option_through_view(
-                        app,
-                        "settings-theme",
-                        "Dark Ink",
-                        app.settings.theme == PaperTheme::DarkInk,
-                    );
-                    assert_eq!(app.settings.theme, PaperTheme::DarkInk);
-                }
-                6 => {
-                    select_dropdown_option_through_view(
-                        app,
-                        "settings-theme",
-                        "OLED Black",
-                        app.settings.theme == PaperTheme::OledBlack,
-                    );
-                    assert_eq!(app.settings.theme, PaperTheme::OledBlack);
-                }
-                2 => {
-                    select_dropdown_option_through_view(
-                        app,
-                        "settings-alignment",
-                        "Justified",
-                        app.typo.alignment == AlignmentMode::Justified,
-                    );
-                    assert_eq!(app.typo.alignment, AlignmentMode::Justified);
-                }
-                3 => {
-                    select_dropdown_option_through_view(
-                        app,
-                        "settings-alignment",
-                        "Ragged right",
-                        app.typo.alignment == AlignmentMode::RaggedRight,
-                    );
-                    assert_eq!(app.typo.alignment, AlignmentMode::RaggedRight);
-                }
-                4 => {
-                    click_text_through_view(app, "Ligatures").unwrap();
-                    assert_eq!(app.typo.enable_ligatures, !before.opentype.enable_ligatures);
-                }
-                _ => {
-                    click_text_through_view(app, "Hyphenation").unwrap();
-                    assert_eq!(
-                        app.typo.enable_hyphenation,
-                        !before.opentype.enable_hyphenation
-                    );
-                }
-            }
+            run_typography_control_choice(app, step, *choice);
         }
         ViewInteraction::ClickWritingControl(choice) => {
             open_settings_tab_via_ui(app, SettingsTab::Writing);
@@ -1273,19 +1407,21 @@ fn run_tab_drag_interaction(
         .find(|p| p.tabs.len() >= 2)
         .or_else(|| snap_ready.panes.first())
         .expect("at least one pane");
-    let target_tab_title = source_pane
+    let target_tab_idx = source_pane
         .tabs
-        .last()
-        .map(|(t, _)| t.clone())
+        .len()
+        .checked_sub(1)
         .expect("at least one tab");
+    let target_tab_id = format!("tab-pill-{}-{target_tab_idx}", source_pane.pane_id.0);
 
     let press_msgs: Vec<Message> = {
         let mut sim = build_sim(app);
         let b = sim
-            .find(target_tab_title.as_str())
-            .expect("tab title must exist in view")
+            .find(iced_test::selector::id(target_tab_id.clone()))
+            .unwrap_or_else(|e| panic!("tab pill {target_tab_id:?} must exist in view: {e:?}"))
             .bounds();
-        sim.point_at(b.center());
+        // Click left-of-center inside the pill to avoid hitting its right-side close 'x' button.
+        sim.point_at(Point::new(b.x + (b.width * 0.35).max(4.0), b.center_y()));
         let _ = sim.simulate([Event::Mouse(mouse::Event::ButtonPressed(
             mouse::Button::Left,
         ))]);
@@ -1354,32 +1490,18 @@ fn run_citation_reset_via_ui(app: &mut FolioApp) {
     click_id_through_view(app, "inspector-tab-citations").expect("click Citations tab");
 
     let snap = app.inspect_ui_state();
-    let alt_row_idx: usize = if snap.default_citation_style == CitationStyle::all()[0] {
-        1
+    let alt_style = if snap.default_citation_style == CitationStyle::all()[0] {
+        CitationStyle::all()[1]
     } else {
-        0
+        CitationStyle::all()[0]
     };
-    let pick_msgs: Vec<Message> = {
-        let mut sim = build_sim(app);
-        let bounds = sim
-            .click(iced_test::selector::id("doc-citation-style-dropdown"))
-            .expect("open document citation style dropdown")
-            .bounds();
-        let option_pt = Point::new(
-            bounds.center_x(),
-            bounds.y + bounds.height + bounds.height * (alt_row_idx as f32 + 0.5),
-        );
-        sim.point_at(option_pt);
-        let _ = sim.simulate([
-            Event::Mouse(mouse::Event::CursorMoved {
-                position: option_pt,
-            }),
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-        ]);
-        sim.into_messages().collect()
-    };
-    apply_messages(app, pick_msgs);
+    let already_selected = snap.active_doc_citation_style == Some(alt_style);
+    select_dropdown_option_through_view(
+        app,
+        "doc-citation-style-dropdown",
+        alt_style.display_name(),
+        already_selected,
+    );
     assert!(app.inspect_ui_state().active_doc_has_custom_citations);
 
     click_text_through_view(app, "Reset to default")
@@ -1701,8 +1823,8 @@ fn run_link_view_interaction(
             .expect("focused pane canvas bounds")
             .bounds()
     };
-    let lx = (cb.width * 0.15).clamp(6.0, 32.0);
-    let lw = (cb.width - lx - 6.0).clamp(20.0, 120.0);
+    let lw = (cb.width - 12.0).clamp(20.0, 120.0);
+    let lx = (cb.width * 0.5 - lw * 0.5).clamp(6.0, (cb.width - lw - 6.0).max(6.0));
     let min_ly = if let Ok(card) = build_sim(app).find(iced_test::selector::id(METADATA_CARD_ID)) {
         let mb = card.bounds();
         ((mb.y + mb.height) - cb.y + 8.0).max(8.0)
@@ -1890,6 +2012,32 @@ fn run_selection_link_shift_interaction(app: &mut FolioApp, step: usize) {
         pointer_window_y: 0.0,
     }));
 
+    // Cycle inline formatting pills (Bold, Italic, Underline, Strikethrough) on the selection,
+    // verifying both wrap and unwrap through the floating toolbar.
+    for (btn_id, expected_wrapped) in [
+        (SELECTION_BOLD_BUTTON_ID, "**luminous**"),
+        (SELECTION_ITALIC_BUTTON_ID, "*luminous*"),
+        (SELECTION_UNDERLINE_BUTTON_ID, "<u>luminous</u>"),
+        (SELECTION_STRIKE_BUTTON_ID, "~~luminous~~"),
+    ] {
+        click_id_through_view(app, btn_id).expect("click selection format pill to wrap");
+        assert!(
+            app.inspect_ui_state()
+                .active_doc_blocks
+                .get(b_idx)
+                .is_some_and(|(_, txt)| txt.contains(expected_wrapped)),
+            "step {step}: clicking {btn_id} must wrap selection as {expected_wrapped}"
+        );
+        click_id_through_view(app, btn_id).expect("click selection format pill to unwrap");
+        assert!(
+            app.inspect_ui_state()
+                .active_doc_blocks
+                .get(b_idx)
+                .is_some_and(|(_, txt)| !txt.contains(expected_wrapped)),
+            "step {step}: clicking {btn_id} again must unwrap {expected_wrapped}"
+        );
+    }
+
     click_id_through_view(app, SELECTION_LINK_BUTTON_ID).expect("click selection link icon button");
     assert!(
         !app.is_editor_focused(),
@@ -1943,6 +2091,19 @@ fn run_selection_link_shift_interaction(app: &mut FolioApp, step: usize) {
             .get(b_idx)
             .is_some_and(|(_, txt)| txt.contains("[luminous](https://folio.dev:8443/docs)")),
         "step {step}: applying URL with colon must wrap selection into Markdown link"
+    );
+
+    // Reopen link editor on the linked selection and click Unlink to remove the Markdown link.
+    click_id_through_view(app, SELECTION_LINK_BUTTON_ID)
+        .expect("reopen link editor on linked selection");
+    click_id_through_view(app, SELECTION_UNLINK_BUTTON_ID)
+        .expect("click Unlink button to strip link");
+    assert!(
+        app.inspect_ui_state()
+            .active_doc_blocks
+            .get(b_idx)
+            .is_some_and(|(_, txt)| !txt.contains("https://folio.dev:8443/docs")),
+        "step {step}: clicking Unlink must remove the Markdown link wrapper"
     );
 }
 
@@ -2299,6 +2460,15 @@ fn dispatch_view_interaction(
         ViewInteraction::ExercisePublishModal { dismiss_via_escape } => {
             run_publish_modal_view_interaction(app, step, *dismiss_via_escape);
         }
+        ViewInteraction::ExerciseUpdatePopover => {
+            run_exercise_update_popover(app, ctx.paths, step);
+        }
+        ViewInteraction::ExerciseBlockExportMenu { is_bib } => {
+            run_exercise_block_export_menu(app, ctx.sub_driver, step, *is_bib);
+        }
+        ViewInteraction::SearchPanelOp { choice } => {
+            run_search_panel_op(app, ctx.sub_driver, step, *choice);
+        }
     }
 }
 
@@ -2400,7 +2570,6 @@ fn run_click_unfocused_entity_tag(
     step: usize,
 ) {
     dismiss_overlays_via_ui(app);
-    let pane_id = app.workspace.focused_pane;
     let Some(doc_id) = app.inspect_ui_state().active_doc_id else {
         return;
     };
@@ -2433,29 +2602,47 @@ fn run_click_unfocused_entity_tag(
     });
     app.set_active_cursor_and_mark(folio_core::DocPos::new(other_block, 0), None);
     sub_driver.borrow_mut().settle_workers(app);
-    let Some(frame) = app.render_pane_frame(pane_id, 1000.0, 800.0) else {
+    let (pane_id, cb) = ensure_wide_focused_canvas_for_popup(app);
+    let Some(frame) = app.render_pane_frame(pane_id, cb.width.max(200.0), cb.height.max(80.0))
+    else {
         return;
     };
     let Some(rect) = frame
         .link_rects
         .iter()
-        .find(|r| r.kind == folio_ui::render_list::VisibleLinkKind::Entity)
+        .find(|r| {
+            r.kind == folio_ui::render_list::VisibleLinkKind::Entity
+                && r.x >= 0.0
+                && r.y >= 0.0
+                && r.x + r.width * 0.5 < cb.width
+                && r.y + r.height * 0.5 < cb.height
+        })
         .cloned()
     else {
         return;
     };
     app.set_visible_links_for_tests(frame.link_rects);
-    let click_x = rect.x + rect.width * 0.5;
-    let click_y = rect.y + rect.height * 0.5;
-    let _ = app.update(Message::Document(folio_ui::DocumentSignal::LeftPressed {
+    let _ = app.update(Message::Document(DocumentSignal::HoverChanged {
         pane_id: pane_id.0,
-        local_x: click_x,
-        local_y: click_y,
-        viewport_width: 1000.0,
+        hovered: None,
+        pointer_window_y: 0.0,
     }));
-    let _ = app.update(Message::Document(folio_ui::DocumentSignal::LeftReleased {
-        pane_id: pane_id.0,
-    }));
+    let click_pt = Point::new(cb.x + rect.x + rect.width * 0.5, cb.y + rect.y + rect.height * 0.5);
+    let msgs: Vec<Message> = {
+        let mut sim = build_sim(app);
+        sim.point_at(click_pt);
+        let _ = sim.simulate([
+            Event::Mouse(mouse::Event::CursorMoved { position: click_pt }),
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ]);
+        sim.into_messages().collect()
+    };
+    let emitted = apply_messages(app, msgs);
+    assert!(
+        emitted > 0,
+        "step {step}: clicking unfocused entity tag through Simulator emitted zero Messages"
+    );
     assert!(
         app.inspect_ui_state().panels.right_panel_open,
         "step {step}: clicking unfocused entity tag must open right panel"
@@ -2624,12 +2811,51 @@ fn run_toggle_session_timer_popover(app: &mut FolioApp, step: usize) {
     );
     {
         let mut sim = build_sim(app);
-        assert!(
-            sim.find(iced_test::selector::id(SESSION_TIMER_POPOVER_ID))
-                .is_ok(),
-            "step {step}: {SESSION_TIMER_POPOVER_ID} must render in FolioApp::view()"
-        );
+        for id in [
+            SESSION_TIMER_POPOVER_ID,
+            SESSION_TIMER_START_PAUSE_ID,
+            SESSION_TIMER_PRESET_25_ID,
+            SESSION_TIMER_TARGET_WORDS_ID,
+            SESSION_TIMER_RESET_ID,
+        ] {
+            assert!(
+                sim.find(iced_test::selector::id(id)).is_ok(),
+                "step {step}: {id} must render inside session-timer-popover"
+            );
+        }
     }
+
+    let was_ticking = app.session_timer_is_ticking();
+    click_id_through_view(app, SESSION_TIMER_START_PAUSE_ID)
+        .expect("click session timer start/pause");
+    assert_eq!(
+        app.session_timer_is_ticking(),
+        !was_ticking,
+        "step {step}: clicking Start/Pause must toggle session_timer_is_ticking"
+    );
+
+    click_id_through_view(app, SESSION_TIMER_PRESET_25_ID)
+        .expect("click 25:00 countdown preset");
+    let snap_preset = app.session_timer_snapshot();
+    assert!(snap_preset.is_ticking);
+    assert_eq!(snap_preset.remaining_secs, Some(25 * 60));
+
+    click_id_through_view(app, SESSION_TIMER_TARGET_WORDS_ID)
+        .expect("select Words session target kind");
+    replace_text_in_input_via_ui(app, SESSION_TIMER_TARGET_INPUT_ID, "500");
+    click_text_through_view(app, "Set").expect("click Set target button");
+    assert_eq!(
+        app.session_timer_snapshot().target,
+        Some(SessionTarget::Words(500)),
+        "step {step}: clicking Set must set Words(500) target"
+    );
+
+    click_id_through_view(app, SESSION_TIMER_RESET_ID).expect("click Reset clock");
+    let snap_reset = app.session_timer_snapshot();
+    assert!(!snap_reset.is_ticking);
+    assert_eq!(snap_reset.elapsed_secs, 0);
+    assert_eq!(snap_reset.remaining_secs, None);
+
     send_key_through_view(
         app,
         key_press_named(keyboard::key::Named::Escape, keyboard::Modifiers::empty()),
@@ -2644,6 +2870,280 @@ fn run_toggle_session_timer_popover(app: &mut FolioApp, step: usize) {
             .is_err(),
         "step {step}: {SESSION_TIMER_POPOVER_ID} must disappear after Escape"
     );
+}
+
+fn run_exercise_update_popover(app: &mut FolioApp, paths: &FixturePaths, step: usize) {
+    use folio_integrations::updater::{
+        ReleaseUpdateInfo, SemVer, SignaturePolicy, UpdaterConfig, UpdaterOriginPolicy,
+    };
+
+    dismiss_overlays_via_ui(app);
+    if !app.settings.show_status_bar {
+        open_settings_tab_via_ui(app, SettingsTab::Writing);
+        click_id_through_view(app, "settings-show-status-bar").expect("re-enable status bar");
+        dismiss_overlays_via_ui(app);
+    }
+    if !app.is_appimage_updater_configured() {
+        let fake_appimage = paths
+            .settings_path
+            .parent()
+            .expect("settings parent")
+            .join("Folio-pbt.AppImage");
+        let _ = std::fs::write(&fake_appimage, b"fake");
+        app.set_appimage_updater_for_tests(Some(UpdaterConfig {
+            releases_api_url: "http://127.0.0.1:9/releases/latest".into(),
+            current_version: SemVer {
+                major: 0,
+                minor: 4,
+                patch: 0,
+                prerelease: None,
+            },
+            target_arch: "x86_64".into(),
+            appimage_path: fake_appimage,
+            origin_policy: UpdaterOriginPolicy::LoopbackMock { port: 9 },
+            signature_policy: SignaturePolicy::UnconfiguredFailClosed,
+        }));
+    }
+    let tag = format!("v0.9.{}", step % 7 + 1);
+    let release = ReleaseUpdateInfo {
+        tag_name: tag.clone(),
+        version: SemVer {
+            major: 0,
+            minor: 9,
+            patch: (step % 7 + 1) as u64,
+            prerelease: None,
+        },
+        html_url: format!("https://github.com/alexispurslane/folio/releases/tag/{tag}"),
+        body: "- Layer 2 updater check".into(),
+        asset_name: format!("Folio-{tag}-x86_64.AppImage"),
+        asset_url: format!("http://127.0.0.1:9/Folio-{tag}-x86_64.AppImage"),
+        asset_size: Some(1_048_576),
+        checksums_url: None,
+        signature_url: None,
+    };
+    app.inject_available_update_for_tests(release.clone());
+    if app
+        .settings
+        .integrations
+        .updates
+        .skipped_update_version
+        .as_deref()
+        == Some(tag.as_str())
+    {
+        app.settings.integrations.updates.skipped_update_version = None;
+    }
+
+    click_id_through_view(app, STATUS_UPDATE_TRIGGER_ID)
+        .expect("click status-update-trigger");
+    assert!(
+        app.is_update_popover_open(),
+        "step {step}: clicking status-update-trigger must open update popover"
+    );
+    click_id_through_view(app, UPDATE_POPOVER_SKIP_ID)
+        .expect("click Skip in update popover");
+    assert!(!app.is_update_popover_open());
+    assert_eq!(
+        app.settings
+            .integrations
+            .updates
+            .skipped_update_version
+            .as_deref(),
+        Some(tag.as_str())
+    );
+    assert!(
+        build_sim(app)
+            .find(iced_test::selector::id(STATUS_UPDATE_TRIGGER_ID))
+            .is_err(),
+        "step {step}: skipping available update must hide status-update-trigger"
+    );
+
+    // Transition to ReadyToRestart and verify the Later dismissal button inside update popover.
+    let seq = app.app_update_install_seq();
+    let _ = app.update(Message::Update(UpdateAction::InstallFinished {
+        seq,
+        info: Box::new(release),
+        result: Ok(()),
+    }));
+    assert!(app.is_update_ready_to_restart());
+    click_id_through_view(app, STATUS_UPDATE_TRIGGER_ID)
+        .expect("reopen ready-to-restart update popover");
+    click_id_through_view(app, UPDATE_POPOVER_LATER_ID)
+        .expect("click Later in ready-to-restart update popover");
+    assert!(!app.is_update_popover_open());
+    assert!(
+        app.should_show_status_update_indicator(),
+        "step {step}: Later must keep status-update-trigger visible"
+    );
+
+    open_settings_tab_via_ui(app, SettingsTab::Updates);
+    let before_auto = app.settings.integrations.updates.auto_check_updates;
+    click_id_through_view(app, SETTINGS_AUTO_UPDATE_CHECKBOX_ID)
+        .expect("toggle auto-check updates checkbox");
+    assert_eq!(
+        app.settings.integrations.updates.auto_check_updates,
+        !before_auto
+    );
+    dismiss_overlays_via_ui(app);
+}
+
+fn run_exercise_block_export_menu(
+    app: &mut FolioApp,
+    sub_driver: &RefCell<IcedSubscriptionDriver<'_>>,
+    step: usize,
+    is_bib: bool,
+) {
+    dismiss_overlays_via_ui(app);
+    let (pid, cb) = ensure_wide_focused_canvas_for_popup(app);
+    let target_idx = if is_bib {
+        let existing = app
+            .inspect_ui_state()
+            .active_doc_blocks
+            .iter()
+            .position(|(bt, _)| *bt == BlockType::BibliographyEntry);
+        if let Some(idx) = existing {
+            idx
+        } else {
+            app.append_bibliography_entry_in_active_pane(
+                "kant-critique",
+                "Kant, Immanuel. Critique of Pure Reason.",
+            );
+            sub_driver.borrow_mut().settle_workers(app);
+            let Some(idx) = app
+                .inspect_ui_state()
+                .active_doc_blocks
+                .iter()
+                .position(|(bt, _)| *bt == BlockType::BibliographyEntry)
+            else {
+                return;
+            };
+            idx
+        }
+    } else {
+        let existing = app
+            .inspect_ui_state()
+            .active_doc_blocks
+            .iter()
+            .position(|(bt, _)| *bt == BlockType::Table);
+        if let Some(idx) = existing {
+            idx
+        } else {
+            let _ = app.update(Message::InsertBlockType(pid, 1, BlockType::Table));
+            sub_driver.borrow_mut().settle_workers(app);
+            1
+        }
+    };
+    let bt = if is_bib {
+        BlockType::BibliographyEntry
+    } else {
+        BlockType::Table
+    };
+    let rect_h = 36.0_f32.min((cb.height - 16.0).max(16.0));
+    let rect_w = (cb.width - 32.0).clamp(180.0, 560.0);
+    let rect_x = 16.0_f32.min((cb.width - rect_w).max(0.0));
+    let rect_y = 12.0_f32.min((cb.height - rect_h).max(0.0));
+    let hovered_rect = VisibleBlockRect {
+        block_idx: target_idx,
+        block_type: bt,
+        x: rect_x,
+        y: rect_y,
+        width: rect_w,
+        height: rect_h,
+        grip_y: rect_y + 4.0,
+        content_indent_x: 0.0,
+        content_top_pad_y: 0.0,
+    };
+    app.set_visible_blocks_for_tests(vec![hovered_rect], cb.width, cb.height);
+    let _ = app.update(Message::Document(DocumentSignal::HoverChanged {
+        pane_id: pid.0,
+        hovered: Some(folio_ui::HoveredBlock::bottom(hovered_rect)),
+        pointer_window_y: cb.y + rect_y + 8.0,
+    }));
+
+    click_id_through_view(app, BLOCK_EXPORT_TRIGGER_ID)
+        .expect("click block-export-trigger on hovered Table/Bibliography block");
+    assert!(
+        app.is_block_export_menu_open(),
+        "step {step}: clicking block-export-trigger must open BlockExportMenu"
+    );
+    {
+        let mut sim = build_sim(app);
+        assert!(
+            sim.find(iced_test::selector::id(BLOCK_EXPORT_DROPDOWN_ID))
+                .is_ok(),
+            "step {step}: block-export-dropdown must render"
+        );
+        let expected_ids: &[&str] = if is_bib {
+            &[
+                "block-export-bib",
+                "block-export-json",
+                "block-export-yaml",
+                "block-export-md",
+                "block-export-html",
+                "block-export-txt",
+            ]
+        } else {
+            &["block-export-csv", "block-export-xlsx"]
+        };
+        for id in expected_ids {
+            assert!(
+                sim.find(iced_test::selector::id(*id)).is_ok(),
+                "step {step}: block-export-dropdown missing format row {id}"
+            );
+        }
+    }
+    send_key_through_view(
+        app,
+        key_press_named(keyboard::key::Named::Escape, keyboard::Modifiers::empty()),
+    );
+    assert!(
+        !app.is_block_export_menu_open(),
+        "step {step}: Escape must dismiss BlockExportMenu"
+    );
+}
+
+fn run_search_panel_op(
+    app: &mut FolioApp,
+    sub_driver: &RefCell<IcedSubscriptionDriver<'_>>,
+    step: usize,
+    choice: usize,
+) {
+    dismiss_overlays_via_ui(app);
+    if !app.inspect_ui_state().panels.outline_open {
+        click_id_through_view(app, "titlebar-toggle-outline").expect("open left sidebar");
+    }
+    click_id_through_view(app, "inspector-tab-search").expect("switch to Search drawer");
+    match choice % 4 {
+        0 => {
+            click_id_through_view(app, "search-mode-find").expect("click Find mode");
+            replace_text_in_input_via_ui(app, "search-query-input", "part");
+            sub_driver.borrow_mut().settle_workers(app);
+            assert_eq!(app.search.query, "part");
+        }
+        1 => {
+            let before_regex = app.search.regex_mode;
+            click_id_through_view(app, "search-toggle-regex").expect("toggle regex");
+            sub_driver.borrow_mut().settle_workers(app);
+            assert_eq!(app.search.regex_mode, !before_regex);
+        }
+        2 => {
+            let before_case = app.search.exact_case;
+            click_id_through_view(app, "search-toggle-case").expect("toggle case");
+            sub_driver.borrow_mut().settle_workers(app);
+            assert_eq!(app.search.exact_case, !before_case);
+        }
+        _ => {
+            click_id_through_view(app, "search-mode-replace").expect("click Replace mode");
+            replace_text_in_input_via_ui(app, "search-query-input", "part");
+            replace_text_in_input_via_ui(app, "search-replace-input", "section");
+            sub_driver.borrow_mut().settle_workers(app);
+            assert_eq!(app.search.replacement, "section");
+            assert_eq!(
+                app.search.mode,
+                folio_ui::app::SearchPanelMode::Replace,
+                "step {step}: Replace tab must activate Replace mode"
+            );
+        }
+    }
 }
 
 fn run_script_block_picker_interaction(

@@ -4,6 +4,7 @@
 
 mod actions;
 mod executor;
+mod executor_extended;
 mod executor_interactive;
 mod executor_palette;
 mod executor_screenplay;
@@ -93,6 +94,10 @@ fn run_swarm_trace(
         Some(start_file),
     );
     app.set_palette_clock_secs(Some(model.palette_clock_secs));
+    if profile.uses_live_motion() {
+        app.set_motion_instant_mode(false);
+        model.motion_instant_mode = false;
+    }
     sub_driver.borrow_mut().sync(&app);
     let opened_external = install_opener_recorder(&mut app);
     let harness = StepHarness {
@@ -223,6 +228,11 @@ swarm_profile_test!(
     pbt_l1_autosave_and_durability,
     SwarmProfile::AutosaveAndDurability,
     24
+);
+swarm_profile_test!(
+    pbt_l1_motion_and_live_chrome,
+    SwarmProfile::MotionAndLiveChrome,
+    16
 );
 
 #[test]
@@ -511,5 +521,156 @@ fn iced_subscription_driver_retries_failing_autosave_with_backoff_and_recovers()
     assert_eq!(
         app.earliest_autosave_deadline_ms(),
         Some(1_200 + 100 + AUTOSAVE_FLUSH_DELAY_MS)
+    );
+}
+
+#[test]
+fn regression_p1_async_replace_all_cancel_and_callout_smart_quotes() {
+    use actions::{
+        AppUpdateOp, AsyncCancelMode, BlockOffsetPos, MotionOp, PublishOutcomeKind,
+        SelectionFormatOpKind, SessionTimerOp, TypoMutation, UpdateCheckResultKind,
+        VideoFixtureOp,
+    };
+    use folio_core::BlockType;
+    use folio_ui::app::{BlockExportKind, SessionTargetKind};
+
+    let done = AtomicUsize::new(0);
+    let acts = AtomicUsize::new(0);
+    let cov = ActionCoverage::default();
+    let start = Instant::now();
+
+    // 1. Regression for real bug found by P1 PBT: editing or switching tabs while async
+    //    ReplaceAll is in flight on a >512-block manuscript must clear `replace_all_in_flight`.
+    let async_cancel_trace = vec![
+        UiAction::StartAndCancelReplaceAll {
+            cancel_mode: AsyncCancelMode::InterleavedEdit,
+        },
+        UiAction::StartAndCancelReplaceAll {
+            cancel_mode: AsyncCancelMode::ExplicitCancel,
+        },
+        UiAction::StartAndCancelReplaceAll {
+            cancel_mode: AsyncCancelMode::TabSwitch,
+        },
+    ];
+    run_swarm_trace(
+        SwarmProfile::DocMapAndConcurrencyHeavy,
+        0,
+        &async_cancel_trace,
+        (&done, &acts, &cov, start, 2),
+    );
+
+    // 2. Regression for real bug found by P1 PBT: Callout blocks must apply smart quotes
+    //    and en/em dashes identically to Quote and Text blocks, alongside deterministic checks
+    //    for AppUpdate, SessionTimer, Video, live Motion/FocusVeil, SelectionFormat, BlockExport,
+    //    and PublishWorkflow partial/full failure paths.
+    let p1_lifecycle_trace = vec![
+        UiAction::MutateSetting(TypoMutation::SmartQuotes(true)),
+        UiAction::ConvertBlock {
+            block_slot: 1,
+            target: BlockType::CalloutNote,
+        },
+        UiAction::TypeSmartQuoteSnippet {
+            block_slot: 1,
+            pos_kind: BlockOffsetPos::End,
+            snippet_idx: 1,
+        },
+        UiAction::SelectionFormatOp {
+            block_slot: 1,
+            op: SelectionFormatOpKind::Bold,
+        },
+        UiAction::SelectionFormatOp {
+            block_slot: 1,
+            op: SelectionFormatOpKind::ApplyLink(0),
+        },
+        UiAction::SelectionFormatOp {
+            block_slot: 1,
+            op: SelectionFormatOpKind::RemoveLink,
+        },
+        UiAction::AppUpdateOp(AppUpdateOp::Configure {
+            enabled: true,
+            writable: true,
+        }),
+        UiAction::AppUpdateOp(AppUpdateOp::CheckNow),
+        UiAction::AppUpdateOp(AppUpdateOp::CheckFinished {
+            stale_seq: false,
+            manual: true,
+            outcome: UpdateCheckResultKind::Available(0),
+        }),
+        UiAction::AppUpdateOp(AppUpdateOp::StartInstall),
+        UiAction::AppUpdateOp(AppUpdateOp::InstallProgress {
+            stale_seq: false,
+            pct: 50,
+        }),
+        UiAction::AppUpdateOp(AppUpdateOp::CancelInstall),
+        UiAction::AppUpdateOp(AppUpdateOp::SkipAvailableVersion),
+        UiAction::SessionTimerOp(SessionTimerOp::StartPreset(25)),
+        UiAction::SessionTimerOp(SessionTimerOp::SetTarget {
+            kind: SessionTargetKind::Words,
+            goal: 200,
+        }),
+        UiAction::SessionTimerOp(SessionTimerOp::Tick(3)),
+        UiAction::SessionTimerOp(SessionTimerOp::ResetClock),
+        UiAction::VideoFixtureOp(VideoFixtureOp::InsertVideo {
+            after_slot: 1,
+            clip_idx: 0,
+        }),
+        UiAction::VideoFixtureOp(VideoFixtureOp::TogglePlay { block_slot: 0 }),
+        UiAction::VideoFixtureOp(VideoFixtureOp::ToggleMute { block_slot: 0 }),
+        UiAction::VideoFixtureOp(VideoFixtureOp::Seek {
+            block_slot: 0,
+            tenths: 4,
+        }),
+        UiAction::VideoFixtureOp(VideoFixtureOp::TogglePlay { block_slot: 0 }),
+        UiAction::VideoFixtureOp(VideoFixtureOp::DeleteVideo { block_slot: 0 }),
+        UiAction::ToggleWorkbench,
+        UiAction::MotionOp(MotionOp::StepMs(2)),
+        UiAction::MotionOp(MotionOp::StepToRest),
+        UiAction::ToggleWorkbench,
+        UiAction::MotionOp(MotionOp::StepToRest),
+        UiAction::MotionOp(MotionOp::FocusVeilTimeout),
+        UiAction::MotionOp(MotionOp::FocusVeilWake),
+        UiAction::BlockExportOp {
+            kind: BlockExportKind::Table,
+            format_slot: 0,
+            close_only: false,
+        },
+        UiAction::BlockExportOp {
+            kind: BlockExportKind::Table,
+            format_slot: 1,
+            close_only: false,
+        },
+        UiAction::SetAtprotoSession {
+            signed_in: true,
+            pub_set: 2,
+        },
+        UiAction::SetSubstackPublications { pub_set: 2 },
+        UiAction::PublishWorkflow {
+            toggle_mask: 0,
+            override_format_slot: Some(1),
+            submit: true,
+            rkey_seed: 42,
+            outcome_kind: PublishOutcomeKind::PartialFailure,
+            edit_title_desc: true,
+            set_post_url: true,
+        },
+        UiAction::PublishWorkflow {
+            toggle_mask: 0,
+            override_format_slot: None,
+            submit: true,
+            rkey_seed: 99,
+            outcome_kind: PublishOutcomeKind::AllErr,
+            edit_title_desc: false,
+            set_post_url: false,
+        },
+        UiAction::RemoveSubstackPublication(0),
+        UiAction::StartAndCancelSpellFixAll {
+            cancel_mode: AsyncCancelMode::ExplicitCancel,
+        },
+    ];
+    run_swarm_trace(
+        SwarmProfile::MotionAndLiveChrome,
+        0,
+        &p1_lifecycle_trace,
+        (&done, &acts, &cov, start, 2),
     );
 }

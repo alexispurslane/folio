@@ -3,13 +3,16 @@
 use crate::fixtures::{
     AUTOCOMPLETE_QUERIES, CITATION_EDIT_AUTHORS, CITATION_EDIT_TITLES, EDITABLE_BLOCK_TYPES,
     ENTER_TRIGGER_TEXTS, FIXTURES, GHOST_PREFIXES, MD_PREFIX_SHORTCUTS, SAVE_SLOT_COUNT,
-    TEXT_SNIPPETS,
+    SMART_QUOTE_SNIPPETS, TEXT_SNIPPETS,
 };
 use crate::search_model::{PREVIEW_OVERRIDES, SEARCH_PRESETS};
 use folio_cite::{BibliographyPlacement, CitationStyle, LibraryFilter};
 use folio_core::{BlockType, KeymapMode, ScriptElementKind};
 use folio_typo::{AlignmentMode, ArticleFont, HeadingAlignment, RasterMode};
-use folio_ui::app::{FileMenuSubmenu, LeftDrawer, RightDrawer, SearchPanelMode, SettingsTab};
+use folio_ui::app::{
+    BlockExportKind, FileMenuSubmenu, LeftDrawer, RightDrawer, SearchPanelMode,
+    SessionTargetKind, SettingsTab,
+};
 use folio_ui::{DropZone, FocusDimmingMode, PaletteCommandId, PaletteHotkey, PaperTheme};
 use proptest::prelude::*;
 
@@ -82,7 +85,118 @@ pub enum TypoMutation {
     SmartQuotes(bool),
     Autosave(bool),
     ReduceMotion(bool),
+    StepLineHeight(i8),
+    StepMeasure(i8),
     AuthorProfileSlot(u8),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawEditKind {
+    Image,
+    Table,
+    Video,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateCheckResultKind {
+    UpToDate,
+    Available(u8),
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppUpdateOp {
+    Configure {
+        enabled: bool,
+        writable: bool,
+    },
+    CheckNow,
+    AutoCheckTick,
+    CheckFinished {
+        stale_seq: bool,
+        manual: bool,
+        outcome: UpdateCheckResultKind,
+    },
+    TogglePopover,
+    ClosePopover,
+    SkipAvailableVersion,
+    StartInstall,
+    InstallProgress {
+        stale_seq: bool,
+        pct: u8,
+    },
+    CancelInstall,
+    InstallFinished {
+        stale_seq: bool,
+        ok: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionTimerOp {
+    TogglePopover,
+    ToggleStartPause,
+    StartPreset(u32),
+    StartCustom(u32),
+    SetTarget {
+        kind: SessionTargetKind,
+        goal: u32,
+    },
+    ClearTarget,
+    ResetClock,
+    ResetSessionStats,
+    Tick(u8),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoFixtureOp {
+    InsertVideo { after_slot: usize, clip_idx: usize },
+    EditRawPath { block_slot: usize, clip_idx: usize },
+    TogglePlay { block_slot: usize },
+    Seek { block_slot: usize, tenths: u8 },
+    ToggleMute { block_slot: usize },
+    Tick,
+    DeleteVideo { block_slot: usize },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MotionOp {
+    StepMs(u8),
+    StepToRest,
+    FocusVeilTimeout,
+    FocusVeilWake,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionFormatOpKind {
+    Bold,
+    Italic,
+    Underline,
+    Strikethrough,
+    ApplyLink(usize),
+    RemoveLink,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishOutcomeKind {
+    AllOk,
+    PartialFailure,
+    AllErr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubstackWizardOpKind {
+    Open,
+    SwitchStep(u8),
+    SwitchBrowser(bool),
+    Cancel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AsyncCancelMode {
+    ExplicitCancel,
+    InterleavedEdit,
+    TabSwitch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -422,9 +536,35 @@ pub enum UiAction {
     },
     RawEditLifecycle {
         block_slot: usize,
-        is_image: bool,
+        kind: RawEditKind,
         edit_idx: usize,
         commit: bool,
+    },
+    TypeSmartQuoteSnippet {
+        block_slot: usize,
+        pos_kind: BlockOffsetPos,
+        snippet_idx: usize,
+    },
+    SelectionFormatOp {
+        block_slot: usize,
+        op: SelectionFormatOpKind,
+    },
+    BlockExportOp {
+        kind: BlockExportKind,
+        format_slot: usize,
+        close_only: bool,
+    },
+    AppUpdateOp(AppUpdateOp),
+    SessionTimerOp(SessionTimerOp),
+    VideoFixtureOp(VideoFixtureOp),
+    MotionOp(MotionOp),
+    RemoveSubstackPublication(usize),
+    SubstackWizardOp(SubstackWizardOpKind),
+    StartAndCancelReplaceAll {
+        cancel_mode: AsyncCancelMode,
+    },
+    StartAndCancelSpellFixAll {
+        cancel_mode: AsyncCancelMode,
     },
 
     // --- Action Group 4: Interactive Spellcheck & Word-Ghost ---
@@ -570,6 +710,9 @@ pub enum UiAction {
         override_format_slot: Option<u8>,
         submit: bool,
         rkey_seed: u32,
+        outcome_kind: PublishOutcomeKind,
+        edit_title_desc: bool,
+        set_post_url: bool,
     },
     PaletteHotkey(PaletteHotkey),
     PaletteQueryAndNav {
@@ -602,7 +745,7 @@ pub enum UiAction {
     },
 }
 
-/// Nine targeted swarm distributions exercising both deep single-subsystem chains
+/// Ten targeted swarm distributions exercising both deep single-subsystem chains
 /// and every cross-cluster bridge without generator dilution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SwarmProfile {
@@ -615,6 +758,7 @@ pub enum SwarmProfile {
     ChromeAndRelaunch,
     ScreenplayHeavy,
     AutosaveAndDurability,
+    MotionAndLiveChrome,
 }
 
 impl SwarmProfile {
@@ -629,6 +773,7 @@ impl SwarmProfile {
             Self::ChromeAndRelaunch => "ChromeAndRelaunch",
             Self::ScreenplayHeavy => "ScreenplayHeavy",
             Self::AutosaveAndDurability => "AutosaveAndDurability",
+            Self::MotionAndLiveChrome => "MotionAndLiveChrome",
         }
     }
 
@@ -636,10 +781,17 @@ impl SwarmProfile {
         matches!(self, Self::DocMapAndConcurrencyHeavy)
     }
 
+    pub fn uses_live_motion(self) -> bool {
+        matches!(self, Self::MotionAndLiveChrome)
+    }
+
     pub fn async_interleave_mode(self) -> bool {
         matches!(
             self,
-            Self::DocMapAndConcurrencyHeavy | Self::Balanced | Self::ScreenplayHeavy
+            Self::DocMapAndConcurrencyHeavy
+                | Self::Balanced
+                | Self::ScreenplayHeavy
+                | Self::MotionAndLiveChrome
         )
     }
 }
@@ -731,6 +883,10 @@ fn arb_typo_mutation() -> impl Strategy<Value = TypoMutation> {
         any::<bool>().prop_map(TypoMutation::SmartQuotes),
         any::<bool>().prop_map(TypoMutation::Autosave),
         any::<bool>().prop_map(TypoMutation::ReduceMotion),
+        prop_oneof![Just(-1i8), Just(1i8), Just(2i8), Just(-2i8)]
+            .prop_map(TypoMutation::StepLineHeight),
+        prop_oneof![Just(-1i8), Just(1i8), Just(2i8), Just(-2i8)]
+            .prop_map(TypoMutation::StepMeasure),
         (0u8..3).prop_map(TypoMutation::AuthorProfileSlot),
     ]
 }
@@ -749,9 +905,58 @@ fn arb_search_action() -> impl Strategy<Value = UiAction> {
         1 => Just(UiAction::ResetSearchPreviewOverride),
         4 => Just(UiAction::ReplaceFocusedSearchMatch),
         3 => Just(UiAction::ReplaceAllSearchMatches),
+        2 => arb_async_cancel_mode()
+            .prop_map(|cancel_mode| UiAction::StartAndCancelReplaceAll { cancel_mode }),
         4 => Just(UiAction::IgnoreFocusedSearchMatch),
         2 => Just(UiAction::ClearIgnoredSearchMatches),
     ]
+}
+
+fn arb_async_cancel_mode() -> impl Strategy<Value = AsyncCancelMode> {
+    prop_oneof![
+        Just(AsyncCancelMode::ExplicitCancel),
+        Just(AsyncCancelMode::InterleavedEdit),
+        Just(AsyncCancelMode::TabSwitch),
+    ]
+}
+
+fn arb_publish_outcome_kind() -> impl Strategy<Value = PublishOutcomeKind> {
+    prop_oneof![
+        2 => Just(PublishOutcomeKind::AllOk),
+        2 => Just(PublishOutcomeKind::PartialFailure),
+        1 => Just(PublishOutcomeKind::AllErr),
+    ]
+}
+
+fn arb_publish_workflow_action() -> impl Strategy<Value = UiAction> {
+    (
+        0u8..8u8,
+        prop::option::of(0u8..5u8),
+        prop_oneof![3 => Just(true), 1 => Just(false)],
+        0u32..10_000u32,
+        arb_publish_outcome_kind(),
+        any::<bool>(),
+        any::<bool>(),
+    )
+        .prop_map(
+            |(
+                toggle_mask,
+                override_format_slot,
+                submit,
+                rkey_seed,
+                outcome_kind,
+                edit_title_desc,
+                set_post_url,
+            )| UiAction::PublishWorkflow {
+                toggle_mask,
+                override_format_slot,
+                submit,
+                rkey_seed,
+                outcome_kind,
+                edit_title_desc,
+                set_post_url,
+            },
+        )
 }
 
 fn arb_keymap_and_kill_action() -> impl Strategy<Value = UiAction> {
@@ -841,14 +1046,51 @@ fn arb_markdown_and_raw_action() -> impl Strategy<Value = UiAction> {
             }
         ),
         2 => (0usize..8).prop_map(|block_slot| UiAction::ExitBlockNewline { block_slot }),
-        3 => (0usize..8, any::<bool>(), 0usize..3, any::<bool>()).prop_map(
-            |(block_slot, is_image, edit_idx, commit)| UiAction::RawEditLifecycle {
+        3 => (
+            0usize..8,
+            prop_oneof![
+                Just(RawEditKind::Image),
+                Just(RawEditKind::Table),
+                Just(RawEditKind::Video),
+            ],
+            0usize..3,
+            any::<bool>(),
+        )
+            .prop_map(|(block_slot, kind, edit_idx, commit)| UiAction::RawEditLifecycle {
                 block_slot,
-                is_image,
+                kind,
                 edit_idx,
                 commit,
-            }
+            }),
+        3 => (0usize..8, arb_offset_pos(), 0usize..SMART_QUOTE_SNIPPETS.len()).prop_map(
+            |(block_slot, pos_kind, snippet_idx)| UiAction::TypeSmartQuoteSnippet {
+                block_slot,
+                pos_kind,
+                snippet_idx,
+            },
         ),
+        3 => (
+            0usize..8,
+            prop_oneof![
+                Just(SelectionFormatOpKind::Bold),
+                Just(SelectionFormatOpKind::Italic),
+                Just(SelectionFormatOpKind::Underline),
+                Just(SelectionFormatOpKind::Strikethrough),
+                (0usize..3).prop_map(SelectionFormatOpKind::ApplyLink),
+                Just(SelectionFormatOpKind::RemoveLink),
+            ],
+        )
+            .prop_map(|(block_slot, op)| UiAction::SelectionFormatOp { block_slot, op }),
+        2 => (
+            prop_oneof![Just(BlockExportKind::Table), Just(BlockExportKind::Bibliography)],
+            0usize..6,
+            any::<bool>(),
+        )
+            .prop_map(|(kind, format_slot, close_only)| UiAction::BlockExportOp {
+                kind,
+                format_slot,
+                close_only,
+            }),
     ]
 }
 
@@ -866,6 +1108,8 @@ fn arb_spell_action() -> impl Strategy<Value = UiAction> {
         2 => (0usize..6).prop_map(UiAction::FocusSpellingIssueAt),
         2 => Just(UiAction::AutoCorrectFocusedIssue),
         2 => Just(UiAction::AutoCorrectAllIssues),
+        2 => arb_async_cancel_mode()
+            .prop_map(|cancel_mode| UiAction::StartAndCancelSpellFixAll { cancel_mode }),
         3 => (0usize..8, 0usize..GHOST_PREFIXES.len()).prop_map(|(block_slot, prefix_idx)| {
             UiAction::TypePartialWordAndAcceptGhost {
                 block_slot,
@@ -1118,27 +1362,112 @@ fn arb_chrome_action() -> impl Strategy<Value = UiAction> {
         1 => any::<bool>().prop_map(UiAction::ToggleAtprotoPublishingEnabled),
         4 => prop_oneof![1 => Just(0u8), 2 => Just(1u8), 2 => Just(2u8)]
             .prop_map(|pub_set| UiAction::SetSubstackPublications { pub_set }),
+        1 => (0usize..3).prop_map(UiAction::RemoveSubstackPublication),
+        1 => prop_oneof![
+            Just(SubstackWizardOpKind::Open),
+            (0u8..3).prop_map(SubstackWizardOpKind::SwitchStep),
+            any::<bool>().prop_map(SubstackWizardOpKind::SwitchBrowser),
+            Just(SubstackWizardOpKind::Cancel),
+        ]
+        .prop_map(UiAction::SubstackWizardOp),
         1 => any::<bool>().prop_map(UiAction::ToggleSubstackPublishingEnabled),
-        6 => (
-            0u8..8u8,
-            prop::option::of(0u8..5u8),
-            prop_oneof![3 => Just(true), 1 => Just(false)],
-            0u32..10_000u32,
-        )
-            .prop_map(|(toggle_mask, override_format_slot, submit, rkey_seed)| {
-                UiAction::PublishWorkflow {
-                    toggle_mask,
-                    override_format_slot,
-                    submit,
-                    rkey_seed,
-                }
-            }),
+        6 => arb_publish_workflow_action(),
         2 => prop_oneof![
             Just(None),
             (0usize..3).prop_map(Some),
         ]
         .prop_map(UiAction::HoverLink),
         3 => Just(UiAction::PressEscape),
+    ]
+}
+
+fn arb_app_update_action() -> impl Strategy<Value = UiAction> {
+    prop_oneof![
+        2 => (any::<bool>(), any::<bool>())
+            .prop_map(|(enabled, writable)| AppUpdateOp::Configure { enabled, writable }),
+        2 => Just(AppUpdateOp::CheckNow),
+        1 => Just(AppUpdateOp::AutoCheckTick),
+        3 => (
+            any::<bool>(),
+            any::<bool>(),
+            prop_oneof![
+                Just(UpdateCheckResultKind::UpToDate),
+                (0u8..3).prop_map(UpdateCheckResultKind::Available),
+                Just(UpdateCheckResultKind::Error),
+            ],
+        )
+            .prop_map(|(stale_seq, manual, outcome)| AppUpdateOp::CheckFinished {
+                stale_seq,
+                manual,
+                outcome,
+            }),
+        2 => Just(AppUpdateOp::TogglePopover),
+        1 => Just(AppUpdateOp::ClosePopover),
+        2 => Just(AppUpdateOp::SkipAvailableVersion),
+        2 => Just(AppUpdateOp::StartInstall),
+        2 => (any::<bool>(), 0u8..=100u8)
+            .prop_map(|(stale_seq, pct)| AppUpdateOp::InstallProgress { stale_seq, pct }),
+        2 => Just(AppUpdateOp::CancelInstall),
+        2 => (any::<bool>(), any::<bool>())
+            .prop_map(|(stale_seq, ok)| AppUpdateOp::InstallFinished { stale_seq, ok }),
+    ]
+    .prop_map(UiAction::AppUpdateOp)
+}
+
+fn arb_session_timer_action() -> impl Strategy<Value = UiAction> {
+    prop_oneof![
+        2 => Just(SessionTimerOp::TogglePopover),
+        3 => Just(SessionTimerOp::ToggleStartPause),
+        2 => prop_oneof![Just(25u32), Just(45u32), Just(1u32)]
+            .prop_map(SessionTimerOp::StartPreset),
+        2 => prop_oneof![Just(0u32), Just(1u32), Just(5u32), Just(15u32)]
+            .prop_map(SessionTimerOp::StartCustom),
+        2 => (
+            prop_oneof![Just(SessionTargetKind::Words), Just(SessionTargetKind::Pages)],
+            prop_oneof![Just(0u32), Just(50u32), Just(250u32), Just(2u32)],
+        )
+            .prop_map(|(kind, goal)| SessionTimerOp::SetTarget { kind, goal }),
+        1 => Just(SessionTimerOp::ClearTarget),
+        2 => Just(SessionTimerOp::ResetClock),
+        2 => Just(SessionTimerOp::ResetSessionStats),
+        3 => prop_oneof![Just(1u8), Just(5u8), Just(60u8)].prop_map(SessionTimerOp::Tick),
+    ]
+    .prop_map(UiAction::SessionTimerOp)
+}
+
+fn arb_video_and_motion_action(include_motion: bool) -> impl Strategy<Value = UiAction> {
+    let w_motion = if include_motion { 12 } else { 2 };
+    let video = prop_oneof![
+        2 => (0usize..6, 0usize..2)
+            .prop_map(|(after_slot, clip_idx)| VideoFixtureOp::InsertVideo { after_slot, clip_idx }),
+        2 => (0usize..6, 0usize..2)
+            .prop_map(|(block_slot, clip_idx)| VideoFixtureOp::EditRawPath { block_slot, clip_idx }),
+        2 => (0usize..6).prop_map(|block_slot| VideoFixtureOp::TogglePlay { block_slot }),
+        2 => (0usize..6, 0u8..=12u8)
+            .prop_map(|(block_slot, tenths)| VideoFixtureOp::Seek { block_slot, tenths }),
+        2 => (0usize..6).prop_map(|block_slot| VideoFixtureOp::ToggleMute { block_slot }),
+        2 => Just(VideoFixtureOp::Tick),
+        1 => (0usize..6).prop_map(|block_slot| VideoFixtureOp::DeleteVideo { block_slot }),
+    ]
+    .prop_map(UiAction::VideoFixtureOp);
+    let motion = prop_oneof![
+        4 => (1u8..=4u8).prop_map(MotionOp::StepMs),
+        3 => Just(MotionOp::StepToRest),
+        3 => Just(MotionOp::FocusVeilTimeout),
+        3 => Just(MotionOp::FocusVeilWake),
+    ]
+    .prop_map(UiAction::MotionOp);
+    prop_oneof![
+        6 => video,
+        w_motion => motion,
+    ]
+}
+
+fn arb_live_chrome_action(include_motion: bool) -> impl Strategy<Value = UiAction> {
+    prop_oneof![
+        4 => arb_app_update_action(),
+        4 => arb_session_timer_action(),
+        4 => arb_video_and_motion_action(include_motion),
     ]
 }
 
@@ -1268,6 +1597,7 @@ struct ProfileWeights {
     palette: u32,
     relaunch: u32,
     screenplay: u32,
+    live_chrome: u32,
 }
 
 fn profile_weights(profile: SwarmProfile) -> ProfileWeights {
@@ -1277,7 +1607,7 @@ fn profile_weights(profile: SwarmProfile) -> ProfileWeights {
             edit: 12,
             search: 10,
             keymap_kill: 8,
-            md_raw: 6,
+            md_raw: 7,
             spell: 8,
             cite: 8,
             doc_map: 6,
@@ -1285,7 +1615,8 @@ fn profile_weights(profile: SwarmProfile) -> ProfileWeights {
             chrome: 6,
             palette: 9,
             relaunch: 2,
-            screenplay: 12,
+            screenplay: 11,
+            live_chrome: 6,
         },
         SwarmProfile::SearchHeavy => ProfileWeights {
             workspace: 8,
@@ -1301,13 +1632,14 @@ fn profile_weights(profile: SwarmProfile) -> ProfileWeights {
             palette: 6,
             relaunch: 2,
             screenplay: 8,
+            live_chrome: 2,
         },
         SwarmProfile::EditAndKillRingHeavy => ProfileWeights {
             workspace: 7,
             edit: 20,
             search: 4,
             keymap_kill: 28,
-            md_raw: 16,
+            md_raw: 18,
             spell: 4,
             cite: 2,
             doc_map: 2,
@@ -1316,13 +1648,14 @@ fn profile_weights(profile: SwarmProfile) -> ProfileWeights {
             palette: 5,
             relaunch: 1,
             screenplay: 8,
+            live_chrome: 4,
         },
         SwarmProfile::CiteAndSpellHeavy => ProfileWeights {
             workspace: 7,
             edit: 9,
             search: 5,
             keymap_kill: 4,
-            md_raw: 4,
+            md_raw: 5,
             spell: 24,
             cite: 24,
             doc_map: 2,
@@ -1331,14 +1664,15 @@ fn profile_weights(profile: SwarmProfile) -> ProfileWeights {
             palette: 5,
             relaunch: 2,
             screenplay: 7,
+            live_chrome: 2,
         },
         SwarmProfile::DocMapAndConcurrencyHeavy => ProfileWeights {
             workspace: 7,
             edit: 13,
-            search: 14,
+            search: 16,
             keymap_kill: 4,
             md_raw: 4,
-            spell: 6,
+            spell: 7,
             cite: 5,
             doc_map: 22,
             tick: 10,
@@ -1346,7 +1680,18 @@ fn profile_weights(profile: SwarmProfile) -> ProfileWeights {
             palette: 4,
             relaunch: 1,
             screenplay: 7,
+            live_chrome: 2,
         },
+        SwarmProfile::TilingHeavy
+        | SwarmProfile::ChromeAndRelaunch
+        | SwarmProfile::ScreenplayHeavy
+        | SwarmProfile::AutosaveAndDurability
+        | SwarmProfile::MotionAndLiveChrome => profile_weights_secondary(profile),
+    }
+}
+
+fn profile_weights_secondary(profile: SwarmProfile) -> ProfileWeights {
+    match profile {
         SwarmProfile::TilingHeavy => ProfileWeights {
             workspace: 38,
             edit: 12,
@@ -1361,21 +1706,23 @@ fn profile_weights(profile: SwarmProfile) -> ProfileWeights {
             palette: 6,
             relaunch: 2,
             screenplay: 5,
+            live_chrome: 2,
         },
         SwarmProfile::ChromeAndRelaunch => ProfileWeights {
-            workspace: 11,
+            workspace: 10,
             edit: 8,
             search: 7,
             keymap_kill: 5,
-            md_raw: 4,
+            md_raw: 5,
             spell: 5,
             cite: 5,
             doc_map: 4,
             tick: 3,
             chrome: 14,
-            palette: 18,
+            palette: 16,
             relaunch: 9,
-            screenplay: 7,
+            screenplay: 6,
+            live_chrome: 10,
         },
         SwarmProfile::ScreenplayHeavy => ProfileWeights {
             workspace: 8,
@@ -1391,13 +1738,14 @@ fn profile_weights(profile: SwarmProfile) -> ProfileWeights {
             palette: 5,
             relaunch: 3,
             screenplay: 36,
+            live_chrome: 2,
         },
         SwarmProfile::AutosaveAndDurability => ProfileWeights {
             workspace: 16,
             edit: 24,
             search: 3,
             keymap_kill: 4,
-            md_raw: 2,
+            md_raw: 3,
             spell: 2,
             cite: 2,
             doc_map: 2,
@@ -1406,7 +1754,25 @@ fn profile_weights(profile: SwarmProfile) -> ProfileWeights {
             palette: 3,
             relaunch: 30,
             screenplay: 4,
+            live_chrome: 4,
         },
+        SwarmProfile::MotionAndLiveChrome => ProfileWeights {
+            workspace: 8,
+            edit: 10,
+            search: 6,
+            keymap_kill: 4,
+            md_raw: 8,
+            spell: 5,
+            cite: 4,
+            doc_map: 4,
+            tick: 3,
+            chrome: 14,
+            palette: 6,
+            relaunch: 6,
+            screenplay: 4,
+            live_chrome: 32,
+        },
+        _ => unreachable!(),
     }
 }
 
@@ -1458,20 +1824,7 @@ fn arb_durability_and_relaunch_action(open_choices: usize) -> impl Strategy<Valu
             .prop_map(|(signed_in, pub_set)| UiAction::SetAtprotoSession { signed_in, pub_set }),
         3 => prop_oneof![1 => Just(0u8), 2 => Just(1u8), 2 => Just(2u8)]
             .prop_map(|pub_set| UiAction::SetSubstackPublications { pub_set }),
-        5 => (
-            0u8..8u8,
-            prop::option::of(0u8..5u8),
-            prop_oneof![3 => Just(true), 1 => Just(false)],
-            0u32..10_000u32,
-        )
-            .prop_map(|(toggle_mask, override_format_slot, submit, rkey_seed)| {
-                UiAction::PublishWorkflow {
-                    toggle_mask,
-                    override_format_slot,
-                    submit,
-                    rkey_seed,
-                }
-            }),
+        5 => arb_publish_workflow_action(),
         2 => any::<bool>().prop_map(UiAction::SetAutosaveIoFailure),
     ]
 }
@@ -1493,6 +1846,7 @@ pub fn arb_ui_action(profile: SwarmProfile) -> impl Strategy<Value = UiAction> {
         w.palette => arb_palette_action(),
         w.relaunch => arb_durability_and_relaunch_action(open_choices),
         w.screenplay => arb_screenwriting_action(),
+        w.live_chrome => arb_live_chrome_action(profile.uses_live_motion()),
     ]
 }
 

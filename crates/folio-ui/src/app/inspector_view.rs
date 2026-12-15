@@ -631,6 +631,7 @@ impl FolioApp {
         .into();
 
         container(map_widget)
+            .id(Id::new("outline-doc-map"))
             .padding([10, 14])
             .width(Length::Fill)
             .height(Length::Fill)

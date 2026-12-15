@@ -225,6 +225,7 @@ pub fn assert_app_matches_model(
 
     assert_panes_and_doc_match(&snap, model, &expected_full_blocks, ctx);
     assert_autosave_state_and_timer_oracle(app, &snap, model, ctx);
+    assert_app_update_and_session_timer_oracle(app, model, ctx);
     assert_document_sidecar_oracle(app, model, ctx);
     assert_chrome_and_overlays_match(app, &snap, model, &expected_full_blocks, ctx);
     assert_screenplay_invariants_and_zero_prose_chrome(app, &snap, model, ctx);
@@ -461,13 +462,43 @@ fn assert_autosave_state_and_timer_oracle(
         "step {step_idx} ({action:?}): autosave timer armed state diverged (must be 0% idle CPU when clean/autosaved/disabled)"
     );
     let expected_fx_timer = model.is_firefox_sync_timer_active();
-    let expected_live_subs = 3 + usize::from(expected_armed) + usize::from(expected_fx_timer);
+    let expected_session_timer = model.session_timer.is_ticking();
+    let expected_motion_frame = app.motion_clock().has_active();
+    let expected_focus_veil_timer = app.motion_clock().focus_veil_armed_epoch().is_some();
+    let expected_focus_veil_wake = app.motion_clock().focus_veil_needs_pointer_wake();
+    let expected_video_tick = app.has_active_video_work_for_tests();
+    let expected_update_auto = model.app_update.should_auto_check(&model.settings);
+    let expected_tab_drag = snap.overlays.is_dragging_tab;
+    assert_eq!(
+        app.session_timer_is_ticking(),
+        expected_session_timer,
+        "step {step_idx} ({action:?}): session_timer_is_ticking diverged from model"
+    );
+    assert_eq!(
+        app.should_auto_check_updates(),
+        expected_update_auto,
+        "step {step_idx} ({action:?}): should_auto_check_updates diverged from model"
+    );
+    if model.motion_instant_mode {
+        assert!(
+            !expected_motion_frame && !expected_focus_veil_timer && !expected_focus_veil_wake,
+            "step {step_idx} ({action:?}): instant motion mode must emit 0 animation/veil subscriptions"
+        );
+    }
+    let expected_live_subs = 3
+        + usize::from(expected_armed)
+        + usize::from(expected_fx_timer)
+        + usize::from(expected_session_timer)
+        + usize::from(expected_motion_frame)
+        + usize::from(expected_focus_veil_timer)
+        + usize::from(expected_focus_veil_wake)
+        + usize::from(expected_video_tick)
+        + usize::from(expected_update_auto)
+        + usize::from(expected_tab_drag);
     assert_eq!(
         ctx.sub_driver.borrow().active_subscription_count(),
         expected_live_subs,
-        "step {step_idx} ({action:?}): live Iced subscription count diverged (expected 3 base + {} autosave + {} firefox sync)",
-        usize::from(expected_armed),
-        usize::from(expected_fx_timer)
+        "step {step_idx} ({action:?}): live Iced subscription count diverged (base=3, autosave={expected_armed}, fx={expected_fx_timer}, timer={expected_session_timer}, motion={expected_motion_frame}, veil_timer={expected_focus_veil_timer}, veil_wake={expected_focus_veil_wake}, video={expected_video_tick}, update={expected_update_auto}, tab_drag={expected_tab_drag})"
     );
 
     let autosave_dir = app.autosave_dir();
@@ -502,10 +533,81 @@ fn assert_autosave_state_and_timer_oracle(
 
     if matches!(
         action,
-        UiAction::AdvanceClockMs(_) | UiAction::MutateSetting(TypoMutation::Autosave(_))
+        UiAction::AdvanceClockMs(_)
+            | UiAction::MutateSetting(TypoMutation::Autosave(_))
+            | UiAction::Relaunch { .. }
+            | UiAction::ExternalDiskModify { .. }
     ) {
         assert_autosave_file_contents_match_model(autosave_dir, model, step_idx, action);
     }
+}
+
+fn assert_app_update_and_session_timer_oracle(
+    app: &FolioApp,
+    model: &ReferenceUiModel,
+    ctx: &StepCheckCtx<'_, '_>,
+) {
+    let step_idx = ctx.step_idx;
+    let action = ctx.action;
+    assert_eq!(
+        app.is_appimage_updater_configured(),
+        model.app_update.configured,
+        "step {step_idx} ({action:?}): AppUpdate configured state diverged"
+    );
+    assert_eq!(
+        app.app_update_phase_name(),
+        model.app_update.phase_name(),
+        "step {step_idx} ({action:?}): AppUpdate phase diverged"
+    );
+    assert_eq!(
+        app.should_show_status_update_indicator(),
+        model.app_update.should_show_indicator(&model.settings),
+        "step {step_idx} ({action:?}): AppUpdate status indicator visibility diverged"
+    );
+    assert_eq!(
+        app.is_update_ready_to_restart(),
+        model.app_update.is_ready_to_restart(),
+        "step {step_idx} ({action:?}): AppUpdate ready_to_restart diverged"
+    );
+    assert_eq!(
+        app.app_update_check_seq(),
+        model.app_update.check_seq,
+        "step {step_idx} ({action:?}): AppUpdate check_seq diverged"
+    );
+    assert_eq!(
+        app.app_update_install_seq(),
+        model.app_update.install_seq,
+        "step {step_idx} ({action:?}): AppUpdate install_seq diverged"
+    );
+    assert_eq!(
+        app.settings.integrations.updates.skipped_update_version,
+        model.settings.integrations.updates.skipped_update_version,
+        "step {step_idx} ({action:?}): skipped_update_version diverged"
+    );
+
+    let timer_snap = app.session_timer_snapshot();
+    assert_eq!(
+        timer_snap.elapsed_secs, model.session_timer.elapsed_secs,
+        "step {step_idx} ({action:?}): SessionTimer elapsed_secs diverged"
+    );
+    assert_eq!(
+        timer_snap.remaining_secs,
+        model.session_timer.remaining_secs(),
+        "step {step_idx} ({action:?}): SessionTimer remaining_secs diverged"
+    );
+    assert_eq!(
+        timer_snap.target, model.session_timer.target,
+        "step {step_idx} ({action:?}): SessionTimer target diverged"
+    );
+    assert_eq!(
+        timer_snap.is_ticking,
+        model.session_timer.is_ticking(),
+        "step {step_idx} ({action:?}): SessionTimer is_ticking diverged"
+    );
+    assert_eq!(
+        timer_snap.net_words_added, model.session_timer.net_words_added,
+        "step {step_idx} ({action:?}): SessionTimer net_words_added diverged"
+    );
 }
 
 fn assert_document_sidecar_oracle(
@@ -580,6 +682,55 @@ fn assert_document_sidecar_oracle(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BlockFidelityRow {
+    kind: BlockType,
+    text: String,
+    dual: bool,
+    annotations: folio_core::BlockAnnotations,
+    metadata: Option<folio_core::DocumentMetadata>,
+}
+
+fn extract_user_block_fidelity(parsed: &DocumentBuffer) -> Vec<BlockFidelityRow> {
+    let raw_pairs: Vec<(BlockType, String)> = (0..parsed.block_count())
+        .map(|i| {
+            let b = parsed.block(i);
+            (b.data.block_type(), b.data.editable_text().into_owned())
+        })
+        .collect();
+    let user_len = strip_managed_bibliography_tail(&raw_pairs).len();
+    (0..user_len)
+        .map(|i| {
+            let b = parsed.block(i);
+            let dual = matches!(b.data, BlockData::Script { dual: true, .. });
+            let metadata = match &b.data {
+                BlockData::DocumentMetadata(m) => Some((**m).clone()),
+                _ => None,
+            };
+            BlockFidelityRow {
+                kind: b.data.block_type(),
+                text: b.data.editable_text().into_owned(),
+                dual,
+                annotations: parsed.block_annotations_at(i).clone(),
+                metadata,
+            }
+        })
+        .collect()
+}
+
+fn model_block_fidelity(blocks: &[ModelBlock]) -> Vec<BlockFidelityRow> {
+    blocks
+        .iter()
+        .map(|b| BlockFidelityRow {
+            kind: b.kind,
+            text: b.text.clone(),
+            dual: b.dual && b.kind == BlockType::Character,
+            annotations: b.annotations.clone(),
+            metadata: b.metadata.clone(),
+        })
+        .collect()
+}
+
 fn assert_autosave_file_contents_match_model(
     autosave_dir: &Path,
     model: &ReferenceUiModel,
@@ -598,22 +749,11 @@ fn assert_autosave_file_contents_match_model(
             )
         });
         let parsed = DocumentBuffer::from_markdown(&String::from_utf8_lossy(&bytes));
-        let actual_blocks: Vec<(BlockType, String)> = (0..parsed.block_count())
-            .map(|i| {
-                let b = parsed.block(i);
-                (b.data.block_type(), b.data.editable_text().into_owned())
-            })
-            .collect();
-        let actual_user = strip_managed_bibliography_tail(&actual_blocks);
-        let expected_user: Vec<(BlockType, String)> = entry
-            .blocks
-            .iter()
-            .map(|b| (b.kind, b.text.clone()))
-            .collect();
+        let actual_user = extract_user_block_fidelity(&parsed);
+        let expected_user = model_block_fidelity(&entry.blocks);
         assert_eq!(
-            actual_user,
-            expected_user.as_slice(),
-            "step {step_idx} ({action:?}): flushed autosave file content diverged for {key:?}"
+            actual_user, expected_user,
+            "step {step_idx} ({action:?}): flushed autosave file content/annotations/metadata diverged for {key:?}"
         );
     }
 }
@@ -672,23 +812,16 @@ pub fn verify_crash_durability_oracle(
             )
         });
         let recovered = DocumentBuffer::from_markdown(&String::from_utf8_lossy(&bytes));
-        let recovered_blocks: Vec<(BlockType, String)> = (0..recovered.block_count())
-            .map(|i| {
-                let b = recovered.block(i);
-                (b.data.block_type(), b.data.editable_text().into_owned())
-            })
-            .collect();
-        let recovered_user = strip_managed_bibliography_tail(&recovered_blocks);
+        let recovered_user = extract_user_block_fidelity(&recovered);
 
-        // Must match an atomic committed snapshot at or after `latest_due_idx` (`t >= latest_due_ms`).
-        let valid_match = doc.committed_history[latest_due_idx..].iter().any(|(_, hist)| {
-            let expected: Vec<(BlockType, String)> =
-                hist.iter().map(|b| (b.kind, b.text.clone())).collect();
-            recovered_user == expected.as_slice()
-        });
+        // Must match an atomic committed snapshot (including annotations, dual-dialogue, and
+        // DocumentMetadata) at or after `latest_due_idx` (`t >= latest_due_ms`).
+        let valid_match = doc.committed_history[latest_due_idx..]
+            .iter()
+            .any(|(_, hist)| recovered_user == model_block_fidelity(hist));
         assert!(
             valid_match,
-            "crash durability failure at {crash_ms}ms for {:?}: recovered autosave blocks {:?} do not match any committed snapshot from t >= {}ms",
+            "crash durability failure at {crash_ms}ms for {:?}: recovered autosave blocks/annotations/metadata {:?} do not match any committed snapshot from t >= {}ms",
             doc.key,
             recovered_user,
             doc.committed_history[latest_due_idx].0
@@ -745,10 +878,13 @@ fn assert_chrome_and_overlays_match(
         + usize::from(app.is_command_palette_open())
         + usize::from(app.is_confirm_convert_to_metadata_open())
         + usize::from(app.is_unsaved_changes_dialog_open())
-        + usize::from(app.is_publish_dialog_open());
+        + usize::from(app.is_publish_dialog_open())
+        + usize::from(app.is_update_popover_open())
+        + usize::from(app.is_substack_wizard_open())
+        + usize::from(app.is_block_export_menu_open());
     assert!(
         open_modals <= 1,
-        "step {step_idx} ({action:?}): multiple chrome modals/popovers open simultaneously (settings={}, file_menu={}, citation_editor={}, edit_entity={}, session_timer={}, kill_ring={}, command_palette={}, confirm_convert_metadata={}, publish={})",
+        "step {step_idx} ({action:?}): multiple chrome modals/popovers open simultaneously (settings={}, file_menu={}, citation_editor={}, edit_entity={}, session_timer={}, kill_ring={}, command_palette={}, confirm_convert_metadata={}, unsaved={}, publish={}, update_popover={}, substack_wizard={}, block_export={})",
         snap.overlays.settings_open,
         snap.overlays.file_menu_open,
         app.is_citation_editor_open(),
@@ -757,7 +893,11 @@ fn assert_chrome_and_overlays_match(
         app.is_kill_ring_picker_open(),
         app.is_command_palette_open(),
         app.is_confirm_convert_to_metadata_open(),
+        app.is_unsaved_changes_dialog_open(),
         app.is_publish_dialog_open(),
+        app.is_update_popover_open(),
+        app.is_substack_wizard_open(),
+        app.is_block_export_menu_open(),
     );
     assert_integrations_state_matches_model(app, model, ctx);
     if !snap.overlays.file_menu_open {

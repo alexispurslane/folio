@@ -36,6 +36,7 @@ pub struct IcedSubscriptionDriver<'rt> {
     canceled_count: usize,
     delivered_autosave_ticks: usize,
     delivered_autosave_completions: usize,
+    delivered_session_timer_ticks: usize,
 }
 
 impl<'rt> IcedSubscriptionDriver<'rt> {
@@ -61,7 +62,13 @@ impl<'rt> IcedSubscriptionDriver<'rt> {
             canceled_count: 0,
             delivered_autosave_ticks: 0,
             delivered_autosave_completions: 0,
+            delivered_session_timer_ticks: 0,
         }
+    }
+
+    /// Returns and resets how many `Message::SessionTimerTick` events were delivered since last take.
+    pub fn take_delivered_session_timer_ticks(&mut self) -> usize {
+        std::mem::take(&mut self.delivered_session_timer_ticks)
     }
 
     /// Returns the number of live subscription streams currently tracked by the driver.
@@ -103,6 +110,9 @@ impl<'rt> IcedSubscriptionDriver<'rt> {
             }
             Message::Worker(WorkerEvent::AutosaveCompleted { .. }) => {
                 self.delivered_autosave_completions += 1;
+            }
+            Message::SessionTimerTick => {
+                self.delivered_session_timer_ticks += 1;
             }
             _ => {}
         }

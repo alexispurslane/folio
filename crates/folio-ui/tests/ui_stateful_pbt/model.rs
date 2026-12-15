@@ -19,7 +19,10 @@ use folio_core::{
 use folio_integrations::atproto::PublicationFormat;
 use folio_integrations::substack::SubstackPublication;
 use folio_spell::normalize_word_entry;
-use folio_ui::app::{LeftDrawer, RightDrawer, SearchPanelMode};
+use folio_ui::app::{
+    LeftDrawer, RightDrawer, SearchPanelMode, SessionTarget, SessionTargetKind, TimerMode,
+    TimerRunState,
+};
 use folio_ui::settings::{AppSettings, DocumentCitationSettings};
 use folio_ui::{
     FocusDimmingMode, PaletteCommandId, PaletteUsageEntry, PaneRect, PanelTarget, SplitAxis,
@@ -298,6 +301,7 @@ pub struct ModelDoc {
     pub oldest_unautosaved_ms: Option<u64>,
     pub autosave_always_on_since_dirty: bool,
     pub mutation_seq: u64,
+    pub last_word_count: usize,
     pub committed_history: Vec<(u64, Vec<ModelBlock>)>,
     pub blocks: Vec<ModelBlock>,
     pub next_uid: u64,
@@ -339,6 +343,7 @@ impl ModelDoc {
             b.dual = b.dual && b.kind == BlockType::Character;
             uid += 1;
         }
+        let last_word_count = blocks.iter().map(ModelBlock::word_count).sum();
         Self {
             title,
             path,
@@ -349,6 +354,7 @@ impl ModelDoc {
             oldest_unautosaved_ms: None,
             autosave_always_on_since_dirty: true,
             mutation_seq: 0,
+            last_word_count,
             committed_history: Vec::new(),
             blocks,
             next_uid: uid,
@@ -1851,6 +1857,298 @@ pub struct ReferenceUiModel {
     pub firefox_sync_signed_in: bool,
     pub atproto_session: Option<ModelAtprotoAccount>,
     pub substack_publications: Vec<SubstackPublication>,
+    pub app_update: ModelAppUpdateState,
+    pub session_timer: ModelSessionTimer,
+    pub motion_instant_mode: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ModelUpdatePhase {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available(String),
+    Downloading {
+        tag: String,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    ReadyToRestart(String),
+    Error,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ModelAppUpdateState {
+    pub configured: bool,
+    pub writable: bool,
+    pub phase: ModelUpdatePhase,
+    pub check_seq: u64,
+    pub install_seq: u64,
+}
+
+impl ModelAppUpdateState {
+    pub fn phase_name(&self) -> &'static str {
+        match self.phase {
+            ModelUpdatePhase::Idle => "idle",
+            ModelUpdatePhase::Checking => "checking",
+            ModelUpdatePhase::UpToDate => "up_to_date",
+            ModelUpdatePhase::Available(_) => "available",
+            ModelUpdatePhase::Downloading { .. } => "downloading",
+            ModelUpdatePhase::ReadyToRestart(_) => "ready_to_restart",
+            ModelUpdatePhase::Error => "error",
+        }
+    }
+
+    pub fn should_auto_check(&self, settings: &AppSettings) -> bool {
+        self.configured && settings.integrations.updates.auto_check_updates
+    }
+
+    pub fn should_show_indicator(&self, settings: &AppSettings) -> bool {
+        match &self.phase {
+            ModelUpdatePhase::Available(tag) => {
+                settings
+                    .integrations
+                    .updates
+                    .skipped_update_version
+                    .as_deref()
+                    != Some(tag.as_str())
+            }
+            ModelUpdatePhase::Downloading { .. } | ModelUpdatePhase::ReadyToRestart(_) => true,
+            ModelUpdatePhase::Idle
+            | ModelUpdatePhase::Checking
+            | ModelUpdatePhase::UpToDate
+            | ModelUpdatePhase::Error => false,
+        }
+    }
+
+    pub fn is_ready_to_restart(&self) -> bool {
+        matches!(self.phase, ModelUpdatePhase::ReadyToRestart(_))
+    }
+
+    pub fn configure(&mut self, enabled: bool, writable: bool) {
+        self.configured = enabled;
+        self.writable = enabled && writable;
+        self.phase = ModelUpdatePhase::Idle;
+        self.check_seq = 0;
+        self.install_seq = 0;
+    }
+
+    pub fn start_check(&mut self, manual: bool) -> bool {
+        if !self.configured {
+            return false;
+        }
+        if matches!(
+            self.phase,
+            ModelUpdatePhase::Checking
+                | ModelUpdatePhase::Downloading { .. }
+                | ModelUpdatePhase::ReadyToRestart(_)
+        ) {
+            return false;
+        }
+        self.check_seq = self.check_seq.saturating_add(1);
+        if manual {
+            self.phase = ModelUpdatePhase::Checking;
+        }
+        true
+    }
+
+    pub fn finish_check(
+        &mut self,
+        seq: u64,
+        manual: bool,
+        outcome: Result<Option<String>, ()>,
+        settings: &mut AppSettings,
+    ) {
+        if seq != self.check_seq {
+            return;
+        }
+        match outcome {
+            Ok(None) => {
+                if manual || matches!(self.phase, ModelUpdatePhase::Checking) {
+                    self.phase = ModelUpdatePhase::UpToDate;
+                }
+            }
+            Ok(Some(tag)) => {
+                if manual
+                    && settings
+                        .integrations
+                        .updates
+                        .skipped_update_version
+                        .as_deref()
+                        == Some(tag.as_str())
+                {
+                    settings.integrations.updates.skipped_update_version = None;
+                }
+                self.phase = ModelUpdatePhase::Available(tag);
+            }
+            Err(()) => {
+                if manual {
+                    self.phase = ModelUpdatePhase::Error;
+                }
+            }
+        }
+    }
+
+    pub fn start_install(&mut self, total: Option<u64>) -> Option<u64> {
+        if !self.configured {
+            return None;
+        }
+        let tag = match &self.phase {
+            ModelUpdatePhase::Available(tag) => tag.clone(),
+            _ => return None,
+        };
+        if !self.writable {
+            self.phase = ModelUpdatePhase::Error;
+            return None;
+        }
+        self.install_seq = self.install_seq.saturating_add(1);
+        let seq = self.install_seq;
+        self.phase = ModelUpdatePhase::Downloading {
+            tag,
+            downloaded: 0,
+            total,
+        };
+        Some(seq)
+    }
+
+    pub fn progress_install(&mut self, seq: u64, downloaded: u64, total: Option<u64>) {
+        if seq == self.install_seq
+            && let ModelUpdatePhase::Downloading {
+                downloaded: ref mut cur,
+                total: ref mut tot,
+                ..
+            } = self.phase
+        {
+            *cur = downloaded;
+            *tot = total;
+        }
+    }
+
+    pub fn cancel_install(&mut self) {
+        self.install_seq = self.install_seq.saturating_add(1);
+        let prev = std::mem::take(&mut self.phase);
+        self.phase = match prev {
+            ModelUpdatePhase::Downloading { tag, .. } => ModelUpdatePhase::Available(tag),
+            other => other,
+        };
+    }
+
+    pub fn finish_install(&mut self, seq: u64, tag: String, ok: bool) {
+        if seq != self.install_seq {
+            return;
+        }
+        self.phase = if ok {
+            ModelUpdatePhase::ReadyToRestart(tag)
+        } else {
+            ModelUpdatePhase::Error
+        };
+    }
+
+    pub fn skip_available(&mut self, settings: &mut AppSettings) {
+        if let ModelUpdatePhase::Available(ref tag) = self.phase {
+            settings.integrations.updates.skipped_update_version = Some(tag.clone());
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ModelSessionTimer {
+    pub mode: TimerMode,
+    pub run_state: TimerRunState,
+    pub elapsed_secs: u64,
+    pub net_words_added: i64,
+    pub target: Option<SessionTarget>,
+    pub target_kind: SessionTargetKind,
+    pub target_input: String,
+}
+
+impl ModelSessionTimer {
+    pub fn is_ticking(&self) -> bool {
+        self.run_state == TimerRunState::Running
+    }
+
+    pub fn remaining_secs(&self) -> Option<u64> {
+        match self.mode {
+            TimerMode::Stopwatch => None,
+            TimerMode::Countdown { remaining_secs, .. } => Some(remaining_secs),
+        }
+    }
+
+    pub fn record_word_delta(&mut self, delta: i64) {
+        self.net_words_added = self.net_words_added.saturating_add(delta);
+    }
+
+    pub fn toggle_start_pause(&mut self) {
+        match self.run_state {
+            TimerRunState::Running => self.run_state = TimerRunState::Paused,
+            TimerRunState::Paused => self.run_state = TimerRunState::Running,
+            TimerRunState::Idle => {
+                if let TimerMode::Countdown {
+                    total_secs,
+                    ref mut remaining_secs,
+                } = self.mode
+                    && *remaining_secs == 0
+                {
+                    *remaining_secs = total_secs;
+                }
+                self.run_state = TimerRunState::Running;
+            }
+        }
+    }
+
+    pub fn start_countdown_minutes(&mut self, minutes: u32) {
+        let clamped = minutes.clamp(1, 999);
+        let total = u64::from(clamped) * 60;
+        self.mode = TimerMode::Countdown {
+            total_secs: total,
+            remaining_secs: total,
+        };
+        self.run_state = TimerRunState::Running;
+    }
+
+    pub fn reset_clock(&mut self) {
+        self.run_state = TimerRunState::Idle;
+        self.elapsed_secs = 0;
+        self.mode = TimerMode::Stopwatch;
+    }
+
+    pub fn tick(&mut self) {
+        if self.run_state != TimerRunState::Running {
+            return;
+        }
+        self.elapsed_secs = self.elapsed_secs.saturating_add(1);
+        if let TimerMode::Countdown {
+            ref mut remaining_secs,
+            ..
+        } = self.mode
+        {
+            *remaining_secs = remaining_secs.saturating_sub(1);
+            if *remaining_secs == 0 {
+                self.run_state = TimerRunState::Idle;
+            }
+        }
+    }
+
+    pub fn apply_target(&mut self, kind: SessionTargetKind, goal: u32) {
+        self.target_kind = kind;
+        self.target_input = goal.to_string();
+        if goal > 0 {
+            self.target = Some(match kind {
+                SessionTargetKind::Words => SessionTarget::Words(goal),
+                SessionTargetKind::Pages => SessionTarget::Pages(goal),
+            });
+        }
+    }
+
+    pub fn clear_target(&mut self) {
+        self.target = None;
+        self.target_input.clear();
+    }
+
+    pub fn reset_stats(&mut self) {
+        self.net_words_added = 0;
+    }
 }
 
 /// Bundled persistent state passed into `ReferenceUiModel::boot_with_autosaves`.
@@ -1925,29 +2223,7 @@ impl ReferenceUiModel {
                 .to_owned();
             let disk_entry = disk_files.get(&p);
             let disk_rev = disk_entry.map(|d| d.content_rev);
-            let auto_key = AutosaveModelKey::Path(p.clone());
-            let (blocks, restored) = if let Some(auto) = autosave_files.get(&auto_key).cloned() {
-                if disk_rev.is_none() || auto.base_content_rev == disk_rev {
-                    (auto.blocks, true)
-                } else {
-                    autosave_files.remove(&auto_key);
-                    (
-                        disk_entry.map_or_else(
-                            || vec![ModelBlock::with_uid(1, BlockType::Text, "")],
-                            |c| c.blocks.clone(),
-                        ),
-                        false,
-                    )
-                }
-            } else {
-                (
-                    disk_entry.map_or_else(
-                        || vec![ModelBlock::with_uid(1, BlockType::Text, "")],
-                        |c| c.blocks.clone(),
-                    ),
-                    false,
-                )
-            };
+            let (blocks, restored) = resolve_boot_path_blocks(&p, disk_entry, &mut autosave_files);
             let has_custom = settings.document_citations.contains_key(&p);
             let cite_cfg = settings.citation_settings_for_path(Some(&p));
             settings.record_recent_file(p.clone());
@@ -2045,6 +2321,9 @@ impl ReferenceUiModel {
             firefox_sync_signed_in,
             atproto_session,
             substack_publications,
+            app_update: ModelAppUpdateState::default(),
+            session_timer: ModelSessionTimer::default(),
+            motion_instant_mode: true,
         }
     }
 
@@ -2106,6 +2385,7 @@ impl ReferenceUiModel {
             let still_open = self.tab_docs.values().any(|&d| d == doc_id);
             if !still_open {
                 self.search.remove_doc_ignores(doc_id);
+                self.docs.remove(&doc_id);
             }
         }
     }
@@ -2732,6 +3012,7 @@ impl ReferenceUiModel {
             .collect();
         let now_ms = self.clock_ms;
         let autosave_on = self.settings.writing.autosave_enabled;
+        let mut total_word_delta = 0i64;
         for id in edited_ids {
             let needs_slot = self
                 .docs
@@ -2742,6 +3023,10 @@ impl ReferenceUiModel {
                 if let Some(slot) = allocated {
                     doc.untitled_slot = Some(slot);
                 }
+                let new_words: usize = doc.blocks.iter().map(ModelBlock::word_count).sum();
+                total_word_delta = total_word_delta
+                    .saturating_add(new_words as i64 - doc.last_word_count as i64);
+                doc.last_word_count = new_words;
                 doc.dirty = true;
                 doc.save_state = TabSaveState::Dirty;
                 if doc.oldest_unautosaved_ms.is_none() {
@@ -2753,6 +3038,13 @@ impl ReferenceUiModel {
                 doc.committed_history.push((now_ms, doc.blocks.clone()));
             }
         }
+        if total_word_delta != 0 {
+            self.session_timer.record_word_delta(total_word_delta);
+        }
+    }
+
+    pub fn remove_substack_publication(&mut self, id: &str) {
+        self.substack_publications.retain(|p| p.id != id);
     }
 
     pub fn flush_due_autosaves(&mut self) {
@@ -3364,6 +3656,236 @@ impl ReferenceUiModel {
             self.library_filter = filter;
         }
     }
+}
+
+pub type SmartTypedEdit = (Range<usize>, usize);
+
+impl ModelDoc {
+    /// Extracts text across a single-block or cross-block selection (`start..end`),
+    /// matching `DocumentBuffer::extract_range_text` for editable blocks.
+    pub fn extract_range_text(&self, range: Range<DocPos>) -> String {
+        if range.start >= range.end || range.end.block >= self.blocks.len() {
+            return String::new();
+        }
+        if range.start.block == range.end.block {
+            let text = &self.blocks[range.start.block].text;
+            let s = range.start.offset.min(text.len());
+            let e = range.end.offset.min(text.len());
+            return text[s..e].to_owned();
+        }
+        let mut out = String::new();
+        let first = &self.blocks[range.start.block].text;
+        out.push_str(&first[range.start.offset.min(first.len())..]);
+        for idx in (range.start.block + 1)..range.end.block {
+            out.push_str("\n\n");
+            let b = &self.blocks[idx];
+            out.push_str(&b.text);
+        }
+        out.push_str("\n\n");
+        let last = &self.blocks[range.end.block].text;
+        out.push_str(&last[..range.end.offset.min(last.len())]);
+        out
+    }
+
+    /// Replaces a single-block or cross-block selection with a single-line replacement string
+    /// (empty for cut/delete), preserving `start.block`'s durable `uid` and annotations.
+    pub fn replace_selection_no_newlines(&mut self, range: Range<DocPos>, replacement: &str) {
+        if range.start >= range.end || range.end.block >= self.blocks.len() {
+            return;
+        }
+        if range.start.block == range.end.block {
+            self.replace_single_block_range(
+                range.start.block,
+                range.start.offset..range.end.offset,
+                replacement,
+            );
+            return;
+        }
+        let before = self.blocks.clone();
+        let start_b = range.start.block;
+        let end_b = range.end.block;
+        let head = self.blocks[start_b].text[..range.start.offset.min(self.blocks[start_b].text.len())]
+            .to_owned();
+        let tail = self.blocks[end_b].text[range.end.offset.min(self.blocks[end_b].text.len())..]
+            .to_owned();
+        let mut merged = String::with_capacity(head.len() + replacement.len() + tail.len());
+        merged.push_str(&head);
+        merged.push_str(replacement);
+        merged.push_str(&tail);
+        if self.blocks[start_b].kind == BlockType::Divider {
+            self.blocks[start_b].kind = BlockType::Text;
+        }
+        self.blocks[start_b].text = merged;
+        self.blocks[start_b].canonicalize();
+        for removed in self.blocks.drain((start_b + 1)..=end_b) {
+            self.collapsed_headings.remove(&removed.uid);
+        }
+        self.record_mutation(before);
+    }
+
+    /// Independent naive model of character-by-character typing with optional smart quotes
+    /// and en/em-dash conversion (`"` -> `“`/`”`, `'` -> `‘`/`’`, `--` -> `–`, `–-` -> `—`).
+    /// Returns `(block_uid, per_char_edits)` where each edit is `(replaced_byte_range, new_len)`.
+    pub fn type_smart_snippet(
+        &mut self,
+        block_idx: usize,
+        offset: usize,
+        snippet: &str,
+        smart_quotes: bool,
+    ) -> Option<(u64, Vec<SmartTypedEdit>)> {
+        if block_idx >= self.blocks.len() || !self.blocks[block_idx].is_text_editable() {
+            return None;
+        }
+        let kind = self.blocks[block_idx].kind;
+        let supports_smart = matches!(
+            kind,
+            BlockType::Text
+                | BlockType::Heading1
+                | BlockType::Heading2
+                | BlockType::Heading3
+                | BlockType::Heading4
+                | BlockType::Heading5
+                | BlockType::Heading6
+                | BlockType::Quote
+                | BlockType::CalloutNote
+                | BlockType::CalloutTip
+                | BlockType::CalloutImportant
+                | BlockType::CalloutWarning
+                | BlockType::CalloutCaution
+                | BlockType::BulletItem
+                | BlockType::NumberedItem
+                | BlockType::Table
+                | BlockType::SceneHeading
+                | BlockType::Action
+                | BlockType::Character
+                | BlockType::Parenthetical
+                | BlockType::Dialogue
+                | BlockType::Transition
+                | BlockType::Shot
+        );
+        let auto_upper = matches!(
+            kind,
+            BlockType::SceneHeading
+                | BlockType::Character
+                | BlockType::Transition
+                | BlockType::Shot
+        );
+        let mut cur = offset.min(self.blocks[block_idx].text.len());
+        let mut edits = Vec::new();
+        for ch in snippet.chars() {
+            let before = self.blocks.clone();
+            let in_protected = naive_in_protected_inline_span(&self.blocks[block_idx].text[..cur]);
+            let raw_str = if auto_upper && !in_protected {
+                ch.to_uppercase().to_string()
+            } else {
+                ch.to_string()
+            };
+            let smart_hit = (smart_quotes
+                && supports_smart
+                && !in_protected
+                && matches!(ch, '\'' | '"' | '-'))
+            .then(|| naive_smart_replacement(&self.blocks[block_idx].text[..cur], ch))
+            .flatten();
+            if let Some((back, repl)) = smart_hit {
+                let start = cur.saturating_sub(back);
+                self.blocks[block_idx].text.replace_range(start..cur, repl);
+                edits.push((start..cur, repl.len()));
+                cur = start + repl.len();
+            } else {
+                self.blocks[block_idx].text.insert_str(cur, &raw_str);
+                edits.push((cur..cur, raw_str.len()));
+                cur += raw_str.len();
+            }
+            self.blocks[block_idx].canonicalize();
+            self.record_mutation(before);
+        }
+        let uid = self.blocks[block_idx].uid;
+        Some((uid, edits))
+    }
+}
+
+fn naive_smart_replacement(prefix: &str, ch: char) -> Option<(usize, &'static str)> {
+    let opens = prefix.chars().last().is_none_or(|prev| {
+        prev.is_whitespace()
+            || matches!(
+                prev,
+                '(' | '[' | '{' | '<' | '\u{2018}' | '\u{201c}' | '\u{2013}' | '\u{2014}'
+            )
+    });
+    match ch {
+        '\'' => Some((0, if opens { "\u{2018}" } else { "\u{2019}" })),
+        '"' => Some((0, if opens { "\u{201c}" } else { "\u{201d}" })),
+        '-' => {
+            if prefix.ends_with('\u{2013}') {
+                Some(('\u{2013}'.len_utf8(), "\u{2014}"))
+            } else if prefix.ends_with('-') && !prefix.ends_with("--") {
+                Some((1, "\u{2013}"))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn naive_in_protected_inline_span(prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
+    let mut backslashes = 0usize;
+    for &b in bytes.iter().rev() {
+        if b == b'\\' {
+            backslashes += 1;
+        } else {
+            break;
+        }
+    }
+    if !backslashes.is_multiple_of(2) {
+        return true;
+    }
+    let backticks = prefix.chars().filter(|&c| c == '`').count();
+    if !backticks.is_multiple_of(2) {
+        return true;
+    }
+    let dollars = prefix.chars().filter(|&c| c == '$').count();
+    if !dollars.is_multiple_of(2) {
+        return true;
+    }
+    if let Some(link_open) = prefix.rfind("](")
+        && !prefix[link_open + 2..].contains(')')
+    {
+        return true;
+    }
+    if let Some(cite_open) = prefix.rfind("[@")
+        && !prefix[cite_open + 2..].contains(']')
+    {
+        return true;
+    }
+    if let Some(lt) = prefix.rfind('<')
+        && !prefix[lt + 1..].contains('>')
+        && !prefix[lt + 1..].contains(char::is_whitespace)
+    {
+        return true;
+    }
+    false
+}
+
+fn resolve_boot_path_blocks(
+    path: &std::path::Path,
+    disk_entry: Option<&DiskFileContent>,
+    autosave_files: &mut BTreeMap<AutosaveModelKey, AutosaveModelEntry>,
+) -> (Vec<ModelBlock>, bool) {
+    let disk_rev = disk_entry.map(|d| d.content_rev);
+    let auto_key = AutosaveModelKey::Path(path.to_path_buf());
+    if let Some(auto) = autosave_files.get(&auto_key).cloned() {
+        if disk_rev.is_none() || auto.base_content_rev == disk_rev {
+            return (auto.blocks, true);
+        }
+        autosave_files.remove(&auto_key);
+    }
+    let blocks = disk_entry.map_or_else(
+        || vec![ModelBlock::with_uid(1, BlockType::Text, "")],
+        |c| c.blocks.clone(),
+    );
+    (blocks, false)
 }
 
 fn sorted_recovered_untitled(

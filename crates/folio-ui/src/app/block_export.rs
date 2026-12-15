@@ -150,6 +150,11 @@ pub(crate) struct BlockExportMenuState {
 }
 
 impl FolioApp {
+    /// Returns `true` when the upper-right Table or Bibliography export dropdown is open.
+    pub fn is_block_export_menu_open(&self) -> bool {
+        matches!(self.overlay, ActiveOverlay::BlockExportMenu(_))
+    }
+
     fn doc_id_for_pane(&self, pane_id: PaneId) -> Option<DocId> {
         self.workspace.active_tab_of(pane_id).map(|t| t.doc_id)
     }

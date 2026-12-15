@@ -360,6 +360,7 @@ impl FolioApp {
                         Message::StepLineHeight(0.05),
                         p,
                     ))
+                    .id(Id::new("settings-line-height-stepper"))
                     .height(Length::Fixed(28.0))
                     .align_y(Alignment::Center),
                     p,
@@ -485,6 +486,7 @@ impl FolioApp {
             Message::StepMeasure(40.0),
             p,
         ))
+        .id(Id::new("settings-measure-stepper"))
         .width(Length::Fixed(140.0));
 
         kit::grouped_card(

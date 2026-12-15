@@ -184,6 +184,7 @@ impl FolioApp {
     /// Single-owner transition called whenever user navigation switches the active document.
     pub(super) fn on_active_document_changed(&mut self) {
         self.cancel_spell_fix_all_internal(None);
+        self.cancel_replace_all_internal(None);
         self.dismiss_pane_popups();
         self.clear_entities_inspector_transient();
         for session in self.media.video_players.values_mut() {
@@ -418,6 +419,7 @@ impl FolioApp {
         self.sync_metadata_editors_for_doc(doc_id);
         if self.active_doc_id() == Some(doc_id) {
             self.cancel_spell_fix_all_internal(None);
+            self.cancel_replace_all_internal(None);
             self.refresh_active_focus_filter_cache();
             if self.is_right_drawer_open(RightDrawer::Entities)
                 && self.entities_inspector.selected_entity.is_some()

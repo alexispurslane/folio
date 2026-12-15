@@ -198,6 +198,57 @@ pub const TEXT_SNIPPETS: &[&str] = &[
     "Note: a.b ",
 ];
 
+/// Straight-quote and dash snippets typed char-by-char to exercise `settings.writing.smart_quotes`.
+pub const SMART_QUOTE_SNIPPETS: &[&str] = &[
+    " \"quoted\" ",
+    " don't ",
+    " a--b ",
+    " c---d ",
+    " 'single' ",
+];
+
+/// Cached synthesized tiny MP4 file and pre-probed `LoadedVideo` shared across the test binary.
+pub fn shared_test_video_fixture() -> (&'static Path, &'static folio_ui::video_player::LoadedVideo) {
+    struct SharedVideo {
+        _dir: tempfile::TempDir,
+        path: PathBuf,
+        loaded: folio_ui::video_player::LoadedVideo,
+    }
+    static VIDEO: OnceLock<SharedVideo> = OnceLock::new();
+    let shared = VIDEO.get_or_init(|| {
+        let dir = tempfile::TempDir::new().expect("video fixture tempdir");
+        let path = dir.path().join("pbt-clip.mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=1.0:size=160x90:rate=10",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+            ])
+            .arg(&path)
+            .status()
+            .expect("ffmpeg must be available in PATH for video PBT fixture");
+        assert!(status.success(), "ffmpeg synthetic mp4 generation failed");
+        let loaded = folio_ui::video_player::probe_and_decode_poster(&path)
+            .expect("probe synthetic mp4 poster");
+        SharedVideo {
+            _dir: dir,
+            path,
+            loaded,
+        }
+    });
+    (&shared.path, &shared.loaded)
+}
+
 pub const EDITABLE_BLOCK_TYPES: &[BlockType] = &[
     BlockType::Text,
     BlockType::Heading1,

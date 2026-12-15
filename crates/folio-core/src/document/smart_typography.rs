@@ -77,6 +77,7 @@ fn block_supports_smart_typography(data: &BlockData) -> bool {
         BlockData::Text { .. }
             | BlockData::Heading { .. }
             | BlockData::Quote { .. }
+            | BlockData::Callout { .. }
             | BlockData::BulletItem { .. }
             | BlockData::NumberedItem { .. }
             | BlockData::Table { .. }

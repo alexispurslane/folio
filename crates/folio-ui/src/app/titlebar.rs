@@ -676,7 +676,10 @@ impl FolioApp {
             );
 
             let pad = if is_focused { [4, 9] } else { [2, 6] };
-            let pill = container(pill_content).padding(pad).style(move |_| {
+            let pill = container(pill_content)
+                .id(Id::from(format!("tab-pill-{}-{idx}", pane_id.0)))
+                .padding(pad)
+                .style(move |_| {
                 let bg = if is_drop_hovered {
                     kit::rgba(p.selection)
                 } else if is_active && is_focused {
