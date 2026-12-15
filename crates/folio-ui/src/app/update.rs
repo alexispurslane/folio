@@ -62,6 +62,19 @@ fn restore_doc_scroll_anchors(
     }
 }
 
+fn clear_tab_overlay_caches_for_doc(
+    tab_models: &mut HashMap<TabId, LiveTabModel>,
+    doc_id: DocId,
+) {
+    for tab in tab_models.values_mut() {
+        if tab.doc_id == doc_id.0 {
+            tab.visible_images = Arc::from([]);
+            tab.visible_videos = Arc::from([]);
+            tab.visible_metadata = None;
+        }
+    }
+}
+
 impl FolioApp {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         let was_overlay_open = !matches!(self.overlay, ActiveOverlay::None);
@@ -345,6 +358,7 @@ impl FolioApp {
             );
 
             if outcome.changed && outcome.origin == folio_core::EditOrigin::DerivedLayout {
+                clear_tab_overlay_caches_for_doc(&mut self.tab_models, doc_id);
                 let (h, ver) = doc_handle.read(|buf| {
                     (
                         buf.non_omitted_height_between(0, buf.block_count()),

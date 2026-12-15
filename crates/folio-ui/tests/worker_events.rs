@@ -1139,3 +1139,101 @@ fn regression_conc11_closed_doc_writebacks_do_not_starve_open_doc_bibliography_o
         "DerivedBibliography must drain ahead of queued heights on the very first turn"
     );
 }
+
+#[test]
+fn regression_r02_derived_layout_writeback_syncs_visible_media_and_metadata_without_scroll() {
+    ensure_cpu_simulator_backend();
+    let dir = TempDir::new().expect("tempdir");
+
+    // Create a valid tiny 100x80 PNG next to the markdown file so image_cache loads it.
+    let img_path = dir.path().join("figure.png");
+    let img = image::RgbaImage::from_pixel(100, 80, image::Rgba([180, 180, 180, 255]));
+    img.save(&img_path).expect("write figure.png");
+
+    let md_path = dir.path().join("r02_media.md");
+    std::fs::write(
+        &md_path,
+        "---\ntitle: Chapter One\n---\n\nIntro paragraph above image.\n\n![Figure](figure.png)\n",
+    )
+    .expect("write markdown");
+
+    let (mut app, _task) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: FontLibrary::load_default(),
+        spell_dict: build_mini_spell_dict(),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![md_path],
+        settings_path: Some(dir.path().join("settings.json")),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    app.flush_background_workers_sync();
+    let _ = app.drain_worker_events_sync();
+
+    // Render two headless frames so image probing + FrameGeometryReady populate tab.visible_images
+    // and tab.visible_metadata at pre-convergence coordinates with last_drawn_scroll_y == scroll_y.
+    for _ in 0..2 {
+        {
+            let mut sim = Simulator::with_size(
+                IcedSettings::default(),
+                Size::new(1280.0, 800.0),
+                app.view(),
+            );
+            let _ = sim.snapshot(&iced::Theme::Light);
+        }
+        app.flush_background_workers_sync();
+        let _ = app.drain_worker_events_sync();
+    }
+
+    let doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
+    let tab_id = app.workspace.active_tab_of(app.workspace.focused_pane).unwrap().tab_id;
+    let shared_doc = app.documents[&doc_id].doc.clone();
+    let (before_imgs, _, before_meta) = app.resolved_overlays_for_active_tab();
+    assert_eq!(before_imgs.len(), 1, "image must be loaded and visible");
+    assert!(before_meta.is_some(), "metadata card must be visible");
+    assert!(
+        !app.tab_models[&tab_id].visible_images.is_empty(),
+        "pre-convergence FrameGeometryReady must have cached visible_images"
+    );
+    let old_img_y = before_imgs[0].y;
+
+    // Grow block 1 (between anchor block 0 and image block 2) by +180 px via DerivedLayout writeback.
+    // Anchor block 0 stays at Y=0, so tab.scroll_y changes by 0.0 px (< 0.5 px).
+    let snap = shared_doc.snapshot();
+    let old_b1_h = snap.block(1).height();
+    let delta_h = 180.0_f32;
+    let wb = TreeWriteback::heights(
+        doc_id.0,
+        &snap,
+        None,
+        vec![MeasuredHeightEntry {
+            block_idx: 1,
+            generation: snap.block(1).generation,
+            height_px: old_b1_h + delta_h,
+        }],
+    );
+    app.services
+        .index_hub
+        .writeback_sender()
+        .send(wb)
+        .expect("send DerivedLayout writeback");
+    let _ = app.drain_worker_events_sync();
+
+    // Immediately before any new DocumentWidget::draw runs, cached pre-convergence overlay rects
+    // must be cleared and view()'s overlay resolver must reflect the +180 px post-convergence shift.
+    assert!(
+        app.tab_models[&tab_id].visible_images.is_empty()
+            && app.tab_models[&tab_id].visible_videos.is_empty()
+            && app.tab_models[&tab_id].visible_metadata.is_none(),
+        "DerivedLayout writeback must clear cached visible_images, visible_videos, and visible_metadata"
+    );
+    let (after_imgs, _, after_meta) = app.resolved_overlays_for_active_tab();
+    assert_eq!(after_imgs.len(), 1);
+    assert!(after_meta.is_some());
+    let shift = after_imgs[0].y - old_img_y;
+    assert!(
+        (shift - delta_h).abs() < 2.0,
+        "DerivedLayout writeback must immediately shift visible image overlay by +{delta_h}px without waiting for next draw (old={old_img_y}, new={}, shift={shift})",
+        after_imgs[0].y
+    );
+}

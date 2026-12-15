@@ -54,6 +54,22 @@ impl FolioApp {
         }
     }
 
+    /// Resolves the image, video, and metadata overlay rects that `view()` uses for the active tab.
+    pub fn resolved_overlays_for_active_tab(
+        &self,
+    ) -> (
+        Vec<crate::render_list::VisibleImageRect>,
+        Vec<crate::render_list::VisibleVideoRect>,
+        Option<crate::render_list::VisibleMetadataRect>,
+    ) {
+        let Some(tab) = self.active_tab_model() else {
+            return (Vec::new(), Vec::new(), None);
+        };
+        let (images, videos) = self.visible_media_for_tab(tab);
+        let meta = self.visible_metadata_for_tab(tab).map(|(rect, _)| rect);
+        (images, videos, meta)
+    }
+
     /// Adds a flag-tagged comment directly on `block_idx` of the active document (for tests).
     pub fn add_block_comment_in_active_pane(
         &mut self,

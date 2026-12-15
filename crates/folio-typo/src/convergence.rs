@@ -695,7 +695,11 @@ where
                 };
             }
             let block = job.snapshot.block(block_idx);
-            let height_px = measure_block_height(&mut self.engine, &self.cache, job, block_idx);
+            let Some(height_px) =
+                measure_block_height(&mut self.engine, &self.cache, job, block_idx)
+            else {
+                continue;
+            };
             batch.push(MeasuredHeightEntry {
                 block_idx,
                 generation: block.generation,
@@ -750,7 +754,11 @@ where
                 return Some(false);
             }
             let block = job.snapshot.block(block_idx);
-            let height_px = measure_block_height(&mut self.engine, &self.cache, job, block_idx);
+            let Some(height_px) =
+                measure_block_height(&mut self.engine, &self.cache, job, block_idx)
+            else {
+                continue;
+            };
             if self.mailbox.is_closed() {
                 return None;
             }
@@ -899,32 +907,65 @@ impl RadialConvergenceCursor {
     }
 }
 
+fn code_block_typography(frame_typo: &TypographyConfig) -> TypographyConfig {
+    let mut code_typo = frame_typo.clone();
+    code_typo.article_font = crate::fonts::ArticleFont::IaWriterMono;
+    code_typo.font_size_px = (frame_typo.font_size_px * 0.86).max(12.0);
+    code_typo.alignment = crate::knuth_plass::AlignmentMode::RaggedRight;
+    code_typo.enable_hyphenation = false;
+    code_typo.enable_ligatures = false;
+    code_typo.measure_px = (frame_typo.measure_px - 28.0).max(160.0);
+    code_typo.display_scale = 1.0;
+    code_typo
+}
+
 fn measure_block_height<S, F>(
     engine: &mut ParagraphLayoutEngine,
     cache: &SharedBlockCache<S, F>,
     job: &ConvergenceJob,
     block_idx: usize,
-) -> f32
+) -> Option<f32>
 where
     S: Eq + Copy + Send + Sync + 'static,
     F: Send + Sync + 'static,
 {
     if let Some(pair) = dual_dialogue_pair_at(&job.snapshot, block_idx) {
-        return measure_dual_dialogue_block_height(engine, cache, job, &pair, block_idx);
+        return Some(measure_dual_dialogue_block_height(
+            engine, cache, job, &pair, block_idx,
+        ));
     }
     let block = job.snapshot.block(block_idx);
     if let Some(block_typo) = effective_block_typography(&block.data, &job.config) {
-        return measure_shaped_prose_height(engine, cache, job, block_idx, &block_typo);
+        return Some(measure_shaped_prose_height(
+            engine,
+            cache,
+            job,
+            block_idx,
+            &block_typo,
+        ));
     }
-    if matches!(block.data, BlockData::Divider) {
-        return 28.0;
+    match &block.data {
+        BlockData::Divider => Some(28.0),
+        BlockData::Table { rows, .. } => {
+            let row_h = (job.config.font_size_px * 1.9).max(30.0);
+            Some(row_h + 2.0 + (rows.len() as f32) * row_h + 16.0)
+        }
+        BlockData::Code { .. } => {
+            let code_typo = code_block_typography(&job.config);
+            let proj = project_block_data(&block.data, None, |_| None);
+            let laid = engine.layout_projection_cached(&proj, &code_typo);
+            let content_h =
+                (laid.total_height - laid.paragraph_gap_px).max(code_typo.font_size_px * 1.5);
+            Some(content_h + 28.0 + 14.0)
+        }
+        // Media, metadata cards, and display LaTeX depend on UI-loaded dimensions or dedicated
+        // math layout; leave their Estimated or UI-measured heights untouched offscreen.
+        BlockData::Image { .. }
+        | BlockData::Video { .. }
+        | BlockData::DocumentMetadata(_)
+        | BlockData::Latex { .. } => None,
+        _ => None,
     }
-    if let BlockData::Table { rows, .. } = &block.data {
-        let row_h = (job.config.font_size_px * 1.9).max(30.0);
-        return row_h + 2.0 + (rows.len() as f32) * row_h + 16.0;
-    }
-    let proj = project_block_data(&block.data, None, |_| None);
-    engine.layout_projection(&proj, &job.config).total_height
 }
 
 fn measure_shaped_prose_height<S, F>(

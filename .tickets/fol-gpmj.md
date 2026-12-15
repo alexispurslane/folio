@@ -1,6 +1,6 @@
 ---
 id: fol-gpmj
-status: open
+status: closed
 deps: []
 links: []
 created: 2026-12-10T16:27:01Z

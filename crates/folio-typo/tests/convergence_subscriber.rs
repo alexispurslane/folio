@@ -357,3 +357,108 @@ fn regression_conc14_recenter_viewport_uses_fresh_post_layout_snapshot() {
         redundant.len()
     );
 }
+
+#[test]
+fn regression_r02_height_worker_preserves_media_metadata_latex_and_measures_code_frame() {
+    use folio_core::{BlockData, DocumentMetadata, HeightState, MeasuredHeightEntry, TreeWriteback};
+
+    let hub = DocumentIndexHub::new();
+    let cache: Arc<SharedBlockCache<u64, String>> = Arc::new(SharedBlockCache::new());
+    let labels_provider = Arc::new(|_doc_id: u64| (Arc::new(HashMap::new()), 0u64));
+    let worker = Arc::new(HeightConvergenceWorker::spawn_subscribed(
+        Arc::clone(&cache),
+        FontLibrary::load_default(),
+        hub.writeback_sender(),
+        TypographyConfig::default(),
+        labels_provider,
+    ));
+    hub.register(Arc::clone(&worker) as Arc<dyn DocIndexSubscriber>);
+
+    let buf = DocumentBuffer::from_blocks(vec![
+        BlockData::DocumentMetadata(Box::new(DocumentMetadata {
+            title: "Sample Title".into(),
+            ..DocumentMetadata::default()
+        })),
+        BlockData::Image {
+            alt: "Figure 1".into(),
+            path: "figure1.png".into(),
+            raw_edit: None,
+        },
+        BlockData::Video {
+            caption: "Clip 1".into(),
+            path: "clip1.mp4".into(),
+            raw_edit: None,
+        },
+        BlockData::Latex {
+            tex: r"\int_0^\infty e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2}".into(),
+        },
+        BlockData::Code {
+            language: "rust".into(),
+            code: "fn main() {\n    println!(\"hello\");\n    println!(\"world\");\n}".into(),
+        },
+        BlockData::text("Regular prose paragraph."),
+    ]);
+    let initial_states: Vec<HeightState> = (0..4).map(|i| buf.block(i).height_state).collect();
+    for state in &initial_states {
+        assert!(!state.is_measured());
+    }
+
+    let shared = SharedDocument::new(9, buf, Arc::clone(&hub));
+    hub.activate_document(9, shared.snapshot(), 0..6);
+    wait_idle(&worker);
+    for wb in hub.drain_writebacks(64) {
+        let _ = shared.apply_writeback(wb);
+    }
+
+    // DocumentMetadata, Image, Video, and display Latex must NOT be overwritten with ~30px prose heights.
+    for (idx, expected_state) in initial_states.iter().enumerate() {
+        assert_eq!(
+            shared.read(|d| d.block(idx).height_state),
+            *expected_state,
+            "block {idx} height must stay untouched by offscreen HeightConvergenceWorker"
+        );
+    }
+
+    // Code block must be measured with mono framed typography + frame padding (28.0 + 14.0).
+    let code_state = shared.read(|d| d.block(4).height_state);
+    match code_state {
+        HeightState::Measured(h) => {
+            assert!(
+                h >= 80.0,
+                "4-line Code block with 42px frame padding must measure >= 80px, got {h}"
+            );
+        }
+        other => panic!("Code block must be Measured by HeightConvergenceWorker, got {other:?}"),
+    }
+    assert!(
+        shared.read(|d| d.block(5).height_state.is_measured()),
+        "prose block must still be measured"
+    );
+
+    // Even during an AllBlocks typography rescan, a UI-measured Image height (320px) must not be clobbered.
+    let snap = shared.snapshot();
+    let img_wb = TreeWriteback::heights(
+        9,
+        &snap,
+        None,
+        vec![MeasuredHeightEntry {
+            block_idx: 1,
+            generation: snap.block(1).generation,
+            height_px: 320.0,
+        }],
+    );
+    assert!(shared.apply_writeback(img_wb).changed);
+    worker.set_typography(TypographyConfig {
+        font_size_px: 20.0,
+        ..TypographyConfig::default()
+    });
+    wait_idle(&worker);
+    for wb in hub.drain_writebacks(64) {
+        let _ = shared.apply_writeback(wb);
+    }
+    assert_eq!(
+        shared.read(|d| d.block(1).height_state),
+        HeightState::Measured(320.0),
+        "AllBlocks typography rescan must never overwrite UI-measured Image height"
+    );
+}
