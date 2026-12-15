@@ -3,10 +3,10 @@
 use super::close_confirm_ops::SaveAsPickerOverride;
 use super::citations_ops::StoreWriteOp;
 use super::{
-    CachedImage, CloudSyncState, FileMenuSubmenu, LeftDrawer, RightDrawer, SettingsTab, link_ops,
-    metadata_ops,
+    CachedImage, CloudSyncState, FileMenuSubmenu, LeftDrawer, RightDrawer, SettingsTab,
+    focus_filter, link_ops, metadata_ops,
 };
-use crate::doc_map::DocumentMapSource;
+use crate::doc_map::{DocumentMapMatches, DocumentMapSource};
 use crate::font_preview::FontPreviewKey;
 use crate::render_list::{HoveredBlock, VisibleCitationRect};
 use crate::settings::{AppSettings, PanelSettings};
@@ -145,6 +145,11 @@ impl HoverState {
 pub(crate) struct MediaState {
     pub(super) image_cache: HashMap<String, CachedImage>,
     image_cache_order: VecDeque<String>,
+    pub(super) image_loading: HashSet<String>,
+    pub(super) image_failed: HashSet<String>,
+    image_failed_order: VecDeque<String>,
+    pub(super) file_loading: HashSet<PathBuf>,
+    pub(super) image_aspects: Arc<HashMap<String, u16>>,
     pub(super) last_images_epoch: u64,
     pub(super) video_cache: HashMap<String, LoadedVideo>,
     video_cache_order: VecDeque<String>,
@@ -156,22 +161,41 @@ pub(crate) struct MediaState {
     pub(super) font_preview_cache: Option<(FontPreviewKey, image::Handle, u32)>,
     pub(super) metadata_editors: HashMap<DocId, metadata_ops::MetadataEditorsCache>,
     pub(super) metadata_secondary_expanded: HashMap<DocId, bool>,
+    pub(super) metadata_editor_rebuilds: u64,
+    pub(super) focus_filter_cache: Option<focus_filter::FocusFilterCache>,
+    pub(super) focus_filter_seq: u64,
+    pub(super) focus_filter_in_flight: Option<u64>,
 }
 
 impl MediaState {
     pub(crate) const MAX_CACHED_IMAGES: usize = 256;
+    pub(crate) const MAX_FAILED_IMAGES: usize = 256;
     pub(crate) const MAX_CACHED_VIDEOS: usize = 64;
     pub(crate) const MAX_FAILED_VIDEOS: usize = 256;
 
     /// Inserts a decoded image under the bounded session cap, returning any evicted key.
     pub(super) fn insert_cached_image(&mut self, key: String, img: CachedImage) -> Option<String> {
-        insert_bounded_map(
+        self.image_failed.remove(&key);
+        let (w, h) = (img.width, img.height);
+        let evicted = insert_bounded_map(
             &mut self.image_cache,
             &mut self.image_cache_order,
-            key,
+            key.clone(),
             img,
             Self::MAX_CACHED_IMAGES,
-        )
+        );
+        self.update_image_aspect_entry(key, w, h, evicted.as_deref());
+        evicted
+    }
+
+    /// Records a failed image probe under the bounded session cap.
+    pub(super) fn record_failed_image(&mut self, key: String) {
+        insert_bounded_set(
+            &mut self.image_failed,
+            &mut self.image_failed_order,
+            key,
+            Self::MAX_FAILED_IMAGES,
+        );
     }
 
     /// Inserts a probed video under the bounded session cap, returning any evicted key.
@@ -181,13 +205,34 @@ impl MediaState {
         loaded: LoadedVideo,
     ) -> Option<String> {
         self.video_failed.remove(&key);
-        insert_bounded_map(
+        let (w, h) = (loaded.meta.width, loaded.meta.height);
+        let evicted = insert_bounded_map(
             &mut self.video_cache,
             &mut self.video_cache_order,
-            key,
+            key.clone(),
             loaded,
             Self::MAX_CACHED_VIDEOS,
-        )
+        );
+        self.update_image_aspect_entry(key, w, h, evicted.as_deref());
+        evicted
+    }
+
+    fn update_image_aspect_entry(&mut self, key: String, width: u32, height: u32, evicted: Option<&str>) {
+        if height == 0 && evicted.is_none() {
+            return;
+        }
+        let mut next = (*self.image_aspects).clone();
+        if let Some(old_key) = evicted
+            && !self.image_cache.contains_key(old_key)
+            && !self.video_cache.contains_key(old_key)
+        {
+            next.remove(old_key);
+        }
+        if height > 0 {
+            let ratio = ((u64::from(width) * 100) / u64::from(height)).clamp(50, 300) as u16;
+            next.insert(key, ratio);
+        }
+        self.image_aspects = Arc::new(next);
     }
 
     /// Records a failed video probe under the bounded session cap.
@@ -309,6 +354,7 @@ pub(crate) struct DocMapState {
     pub(super) source: Arc<DocumentMapSource>,
     pub(super) key: Option<(DocId, u64, super::LeftDrawer)>,
     pub(super) match_revision: u64,
+    pub(super) cached_spell_matches: Option<(DocId, u64, Arc<DocumentMapMatches>)>,
 }
 
 impl Default for DocMapState {
@@ -317,6 +363,7 @@ impl Default for DocMapState {
             source: Arc::new(DocumentMapSource::empty()),
             key: None,
             match_revision: 0,
+            cached_spell_matches: None,
         }
     }
 }
@@ -336,6 +383,8 @@ pub(crate) struct SpellingUiState {
     pub(super) focused_issue_idx: Option<usize>,
     pub(super) focused_issue: Option<(usize, std::ops::Range<usize>)>,
     pub(super) fix_all_in_flight: Option<FixAllProgressState>,
+    /// Cached FST suggestions `(word, dict_epoch, suggestions)` so `view()` never runs FST search.
+    pub(super) cached_suggestions: Option<(String, u64, Vec<String>)>,
 }
 
 /// Global keyboard focus, modifier state, and Emacs prefix/isearch prompts.

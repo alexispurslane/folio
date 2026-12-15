@@ -27,8 +27,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::UnboundedSender;
@@ -59,19 +59,80 @@ enum AutosaveCommand {
         mtime: Option<SystemTime>,
         completed_at_ms: u64,
     },
-    Delete {
-        target_path: PathBuf,
-    },
+    Discard { target_path: PathBuf },
     Flush(Sender<()>),
+}
+
+fn handle_autosave_command(
+    cmd: AutosaveCommand,
+    min_valid_bg: &Mutex<HashMap<u64, u64>>,
+    fail_writes_bg: &AtomicBool,
+    events_tx: &tokio::sync::mpsc::UnboundedSender<WorkerEvent>,
+) {
+    match cmd {
+        AutosaveCommand::WriteSnapshot {
+            job_id,
+            doc_id,
+            doc_version,
+            target_path,
+            snapshot,
+            base_sha256,
+            mtime,
+            completed_at_ms,
+        } => {
+            if is_autosave_job_cancelled(min_valid_bg, doc_id, job_id) {
+                return;
+            }
+            let md = snapshot.to_markdown();
+            if is_autosave_job_cancelled(min_valid_bg, doc_id, job_id) {
+                return;
+            }
+            let ok = !fail_writes_bg.load(Ordering::Relaxed)
+                && atomic_write_autosave(
+                    &target_path,
+                    md.as_bytes(),
+                    base_sha256.as_deref(),
+                    mtime,
+                )
+                .is_ok();
+            let _ = events_tx.send(WorkerEvent::AutosaveCompleted {
+                job_id,
+                doc_id,
+                doc_version,
+                ok,
+                completed_at_ms,
+            });
+        }
+        AutosaveCommand::Discard { target_path, .. } => {
+            delete_autosave_if_exists(&target_path);
+        }
+        AutosaveCommand::Flush(ack) => {
+            let _ = ack.send(());
+        }
+    }
+}
+
+fn is_autosave_job_cancelled(
+    min_valid_job: &Mutex<HashMap<u64, u64>>,
+    doc_id: u64,
+    job_id: u64,
+) -> bool {
+    min_valid_job
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&doc_id).copied())
+        .is_some_and(|min_id| job_id < min_id)
 }
 
 /// Single-threaded persistent FIFO autosave writer.
 ///
-/// Serializing every atomic write and delete onto one thread guarantees a late background write
-/// can never race with and resurrect an explicitly deleted autosave after `Save` or `Don't Save`.
+/// Serializing every atomic write and discard onto one thread guarantees a late background write
+/// can never race with and resurrect an explicitly deleted autosave after `Save` or `Don't Save`,
+/// while per-`DocId` job cancellation avoids stalling the UI thread behind other documents' writes.
 pub(crate) struct AutosaveWorker {
     tx: Sender<AutosaveCommand>,
     fail_writes: Arc<AtomicBool>,
+    min_valid_job: Arc<Mutex<HashMap<u64, u64>>>,
 }
 
 impl AutosaveWorker {
@@ -79,56 +140,35 @@ impl AutosaveWorker {
         let (tx, rx) = unbounded::<AutosaveCommand>();
         let fail_writes = Arc::new(AtomicBool::new(false));
         let fail_writes_bg = Arc::clone(&fail_writes);
+        let min_valid_job = Arc::new(Mutex::new(HashMap::new()));
+        let min_valid_bg = Arc::clone(&min_valid_job);
         let _ = thread::Builder::new()
             .name("folio-autosave".into())
             .spawn(move || {
                 while let Ok(cmd) = rx.recv() {
-                    match cmd {
-                        AutosaveCommand::WriteSnapshot {
-                            job_id,
-                            doc_id,
-                            doc_version,
-                            target_path,
-                            snapshot,
-                            base_sha256,
-                            mtime,
-                            completed_at_ms,
-                        } => {
-                            let md = snapshot.to_markdown();
-                            let ok = !fail_writes_bg.load(Ordering::Relaxed)
-                                && atomic_write_autosave(
-                                    &target_path,
-                                    md.as_bytes(),
-                                    base_sha256.as_deref(),
-                                    mtime,
-                                )
-                                .is_ok();
-                            let _ = events_tx.send(WorkerEvent::AutosaveCompleted {
-                                job_id,
-                                doc_id,
-                                doc_version,
-                                ok,
-                                completed_at_ms,
-                            });
-                        }
-                        AutosaveCommand::Delete { target_path } => {
-                            delete_autosave_if_exists(&target_path);
-                        }
-                        AutosaveCommand::Flush(ack) => {
-                            let _ = ack.send(());
-                        }
-                    }
+                    handle_autosave_command(cmd, &min_valid_bg, &fail_writes_bg, &events_tx);
                 }
             });
-        Self { tx, fail_writes }
+        Self {
+            tx,
+            fail_writes,
+            min_valid_job,
+        }
     }
 
     pub(super) fn set_fail_writes(&self, fail: bool) {
         self.fail_writes.store(fail, Ordering::Relaxed);
     }
 
-    pub(super) fn delete(&self, target_path: PathBuf) {
-        let _ = self.tx.send(AutosaveCommand::Delete { target_path });
+    /// Cancels queued writes for `doc_id` older than `min_job_id` and queues an asynchronous
+    /// FIFO deletion of `target_path` without blocking the UI thread on other documents' writes.
+    pub(super) fn discard_doc(&self, doc_id: u64, min_job_id: u64, target_path: PathBuf) {
+        if let Ok(mut map) = self.min_valid_job.lock() {
+            map.entry(doc_id)
+                .and_modify(|cur| *cur = (*cur).max(min_job_id))
+                .or_insert(min_job_id);
+        }
+        let _ = self.tx.send(AutosaveCommand::Discard { target_path });
     }
 
     pub(super) fn flush_sync(&self) {
@@ -1004,14 +1044,18 @@ impl FolioApp {
         saved_bytes: &[u8],
     ) {
         let new_hash = sha256_hex(saved_bytes);
-        let sidecar_to_save = self.documents.get_mut(&doc_id).map(|open| {
-            open.base_sha256 = Some(new_hash);
-            open.untitled_slot = None;
-            open.autosave_state = AutosaveState::Clean;
-            open.autosave_job_id = open.autosave_job_id.wrapping_add(1);
-            open.dirty = false;
-            open.sidecar.clone()
-        });
+        let (sidecar_to_save, next_job_id) = self
+            .documents
+            .get_mut(&doc_id)
+            .map(|open| {
+                open.base_sha256 = Some(new_hash);
+                open.untitled_slot = None;
+                open.autosave_state = AutosaveState::Clean;
+                open.autosave_job_id = open.autosave_job_id.wrapping_add(1);
+                open.dirty = false;
+                (Some(open.sidecar.clone()), open.autosave_job_id)
+            })
+            .unwrap_or((None, 1));
         self.clear_retry_backoff_if_no_overdue_doc();
         let new_key = DocumentKey::for_path(new_path);
         if let Some(ref sidecar) = sidecar_to_save {
@@ -1029,31 +1073,42 @@ impl FolioApp {
             .map(|k| self.autosave_dir.join(k.autosave_filename()))
             && old_path != new_autosave_path
         {
-            self.autosave_worker.delete(old_path);
+            delete_autosave_if_exists(&old_path);
+            self.autosave_worker
+                .discard_doc(doc_id.0, next_job_id, old_path);
         }
-        self.autosave_worker.delete(new_autosave_path);
-        self.autosave_worker.flush_sync();
+        delete_autosave_if_exists(&new_autosave_path);
+        self.autosave_worker
+            .discard_doc(doc_id.0, next_job_id, new_autosave_path);
     }
 
     /// Unconditionally deletes `doc_id`'s autosave file (`.md` + `.meta`, whether newer or older
     /// than the target file, path-backed or untitled), clears and deletes any untitled sidecar
-    /// while preserving path-backed sidecars, and resets its autosave state.
+    /// while preserving path-backed sidecars, and resets its autosave state without blocking on
+    /// other documents' queued autosave writes.
     pub(super) fn discard_document_autosave_sync(&mut self, doc_id: DocId) {
-        if let Some(autosave_path) = self.autosave_path_for_doc(doc_id) {
-            self.autosave_worker.delete(autosave_path);
-            self.autosave_worker.flush_sync();
+        let autosave_path = self.autosave_path_for_doc(doc_id);
+        let (untitled_sidecar_to_delete, next_job_id) = self
+            .documents
+            .get_mut(&doc_id)
+            .map(|open| {
+                open.autosave_state = AutosaveState::Clean;
+                open.autosave_job_id = open.autosave_job_id.wrapping_add(1);
+                open.dirty = false;
+                let key = if open.path.is_none() {
+                    open.sidecar = DocumentSidecar::default();
+                    open.untitled_slot.as_deref().map(DocumentKey::untitled)
+                } else {
+                    None
+                };
+                (key, open.autosave_job_id)
+            })
+            .unwrap_or((None, 1));
+        if let Some(path) = autosave_path {
+            delete_autosave_if_exists(&path);
+            self.autosave_worker
+                .discard_doc(doc_id.0, next_job_id, path);
         }
-        let untitled_sidecar_to_delete = self.documents.get_mut(&doc_id).and_then(|open| {
-            open.autosave_state = AutosaveState::Clean;
-            open.autosave_job_id = open.autosave_job_id.wrapping_add(1);
-            open.dirty = false;
-            if open.path.is_none() {
-                open.sidecar = DocumentSidecar::default();
-                open.untitled_slot.as_deref().map(DocumentKey::untitled)
-            } else {
-                None
-            }
-        });
         if let Some(key) = untitled_sidecar_to_delete {
             delete_document_sidecar_if_exists(&self.sidecar_dir, &key);
         }

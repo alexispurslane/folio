@@ -6392,4 +6392,183 @@ fn lucide_icon_rasterizer_renders_tinted_alpha_pixels_without_svg_fontdb() {
     assert!(transparent_pixels > 200, "expected transparent background pixels");
 }
 
+fn boot_md_app_for_audit_01(content: &str) -> (FolioApp, TempDir) {
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path().join("draft.md");
+    fs::write(&path, content).expect("write draft");
+    let app = boot_test_app(dir.path().join("settings.json"), vec![path]);
+    (app, dir)
+}
+
+#[test]
+fn f04_focus_filter_flags_covers_entire_large_doc_and_steps_without_truncation() {
+    use folio_core::{BlockData, BlockFlags, DocPos, DocumentBuffer, ScriptElementKind};
+    use folio_ui::render_list::FocusFilter;
+    use iced::Size;
+    use iced_test::Simulator;
+
+    let mut blocks = Vec::with_capacity(10_000);
+    for _ in 0..10_000 {
+        blocks.push(BlockData::script(ScriptElementKind::Action, "x"));
+    }
+    let dir = TempDir::new().expect("tempdir");
+    let mut app = boot_test_app(dir.path().join("settings.json"), Vec::new());
+    let pane_id = app.workspace.focused_pane;
+    let tab_id = app.workspace.active_tab_of(pane_id).unwrap().tab_id;
+    let doc_id = app.workspace.active_tab_of(pane_id).unwrap().doc_id;
+    app.documents[&doc_id]
+        .doc
+        .edit(folio_core::EditOrigin::User, |d| {
+            *d = DocumentBuffer::from_blocks(blocks);
+            d.set_block_flag(100, BlockFlags::TODO, DocPos::ZERO);
+            d.set_block_flag(1_000, BlockFlags::TODO, DocPos::ZERO);
+            d.set_block_flag(9_500, BlockFlags::TODO, DocPos::ZERO);
+            d.set_block_flag(9_600, BlockFlags::TODO, DocPos::ZERO);
+        });
+    app.tab_models.get_mut(&tab_id).unwrap().session.cursor = DocPos::new(5_000, 0);
+    let _ = app.update(Message::SetFocusFilter(FocusFilter::Flags(BlockFlags::TODO)));
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(
+            sim.find("Todo (4 blocks)").is_ok(),
+            "F04: FocusFilter::Flags must count all 4 flagged blocks across the entire 10,000-block doc without 8,192-block truncation"
+        );
+    }
+    let _ = app.update(Message::StepFocusFilter(1));
+    assert_eq!(app.tab_models[&tab_id].session.cursor.block, 9_500);
+    let _ = app.update(Message::StepFocusFilter(1));
+    assert_eq!(app.tab_models[&tab_id].session.cursor.block, 9_600);
+    let _ = app.update(Message::StepFocusFilter(1));
+    assert_eq!(app.tab_models[&tab_id].session.cursor.block, 100);
+}
+
+#[test]
+fn f07_metadata_editors_cache_does_not_rebuild_on_motion_frame_or_body_edit() {
+    use folio_core::{DocPos, DocumentMetadataField};
+    use folio_ui::app::MetadataAction;
+
+    let (mut app, _dir) = boot_md_app_for_audit_01("# Draft\n\nBody text.\n");
+    let _ = app.update(Message::OpenOrInsertDocumentMetadata);
+    let pane_id = app.workspace.focused_pane;
+    let doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
+    let block_id = app.documents[&doc_id].doc.read(|d| d.block(0).id);
+    let _ = app.update(Message::Metadata(MetadataAction::FieldChanged {
+        pane_id,
+        block_id,
+        block_idx: 0,
+        field: DocumentMetadataField::Title,
+        value: "My Essay".into(),
+    }));
+    let rebuilds_after_meta = app.metadata_editor_rebuild_count();
+
+    // MotionFrame ticks must NOT rebuild metadata_editors.
+    app.step_motion_ms(16.0);
+    app.step_motion_ms(32.0);
+    assert_eq!(
+        app.metadata_editor_rebuild_count(),
+        rebuilds_after_meta,
+        "F07: MotionFrame must not rebuild MetadataEditorsCache"
+    );
+
+    // Editing a body paragraph bumps doc.version() without changing the metadata block generation;
+    // MetadataEditorsCache must NOT be rebuilt or re-cloned!
+    app.set_active_cursor_and_mark(DocPos::new(2, 0), None);
+    app.insert_text_in_active_pane("More prose ");
+    assert_eq!(
+        app.metadata_editor_rebuild_count(),
+        rebuilds_after_meta,
+        "F07: body text edits must not rebuild MetadataEditorsCache"
+    );
+
+    // Editing the metadata block itself (or undoing it) MUST rebuild MetadataEditorsCache.
+    let _ = app.update(Message::Metadata(MetadataAction::FieldChanged {
+        pane_id,
+        block_id,
+        block_idx: 0,
+        field: DocumentMetadataField::Title,
+        value: "Updated Essay".into(),
+    }));
+    assert!(
+        app.metadata_editor_rebuild_count() > rebuilds_after_meta,
+        "F07: metadata mutation must still refresh MetadataEditorsCache"
+    );
+}
+
+#[test]
+fn f08_doc_map_skips_rebuild_when_outline_closed_ignores_inactive_spell_updated_and_shares_arcs() {
+    use folio_ui::app::WorkerEvent;
+
+    let (mut app, _dir) = boot_md_app_for_audit_01("# Title\n\nThis has a teh typo.\n");
+    assert!(!app.settings.panels.outline_open);
+    app.flush_background_workers_sync();
+    let closed_src = app.active_doc_map_source();
+    assert!(
+        closed_src.secondary_matches.spans.is_empty(),
+        "F08: SpellUpdated while outline_open == false must not populate doc_map secondary_matches"
+    );
+
+    // Open Outline -> doc_map now builds with spelling secondary_matches.
+    let _ = app.update(Message::ToggleOutline);
+    assert!(app.settings.panels.outline_open);
+    let src_open = app.active_doc_map_source();
+    assert!(
+        !src_open.secondary_matches.spans.is_empty(),
+        "opening Outline must populate spelling secondary_matches"
+    );
+
+    // SpellUpdated for an inactive doc_id must be ignored completely.
+    let before_inactive = app.active_doc_map_source();
+    let _ = app.update(Message::Worker(WorkerEvent::SpellUpdated {
+        doc_id: 999_999,
+        revision: 42,
+    }));
+    assert!(
+        Arc::ptr_eq(&before_inactive, &app.active_doc_map_source()),
+        "F08: SpellUpdated for a non-active doc_id must not rebuild doc_map"
+    );
+
+    // Typing a character (before SpellWorker publishes a new revision) refreshes doc_map
+    // while reusing the exact cached spelling Arc and image_aspects Arc.
+    app.insert_text_in_active_pane("x");
+    let after_edit = app.active_doc_map_source();
+    assert!(
+        Arc::ptr_eq(&src_open.secondary_matches, &after_edit.secondary_matches),
+        "F08: keystroke with unchanged spell_cache.revision() must reuse cached spelling DocumentMapMatches Arc"
+    );
+    assert!(
+        Arc::ptr_eq(&src_open.image_aspects, &after_edit.image_aspects),
+        "F08: keystroke must share persistent image_aspects Arc without cloning HashMap"
+    );
+}
+
+#[test]
+fn f11_doc_citations_drawer_caps_rendered_rows_for_large_bibliographies() {
+    use folio_ui::app::RightDrawer;
+    use iced::Size;
+    use iced_test::Simulator;
+
+    let mut md = String::from("# Thesis\n\n");
+    for i in 0..250 {
+        md.push_str(&format!("Point {i} [@cite{i:03}].\n\n"));
+    }
+    let (mut app, _dir) = boot_md_app_for_audit_01(&md);
+    app.flush_background_workers_sync();
+    let _ = app.update(Message::SelectRightDrawer(RightDrawer::DocumentCitations));
+
+    let mut sim = Simulator::with_size(
+        iced::Settings::default(),
+        Size::new(1280.0, 800.0),
+        app.view(),
+    );
+    assert!(
+        sim.find("Showing 200 of 250 citations").is_ok(),
+        "F11: Document Citations drawer must cap unbounded citation lists at 200 rendered rows"
+    );
+}
+
+
 

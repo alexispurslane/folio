@@ -19,6 +19,7 @@ use iced::Task;
 use iced::widget::image;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Stable semantic widget IDs for `Settings > Integrations`.
@@ -90,6 +91,12 @@ pub enum IntegrationsAction {
         result: Result<Vec<DiscoveredSubstackPublication>, String>,
     },
     OpenPublishDialog,
+    PublishDocPrepared {
+        doc_id: DocId,
+        doc_version: u64,
+        common: Arc<folio_integrations::publish::CommonPublishDoc>,
+        substack_notice: Option<String>,
+    },
     ClosePublishDialog,
     PublishTitleChanged(String),
     PublishDescriptionChanged(String),
@@ -594,6 +601,15 @@ impl FolioApp {
                 self.update_substack_action(action)
             }
             IntegrationsAction::OpenPublishDialog => self.open_publish_dialog(),
+            IntegrationsAction::PublishDocPrepared {
+                doc_id,
+                doc_version,
+                common,
+                substack_notice,
+            } => {
+                self.handle_publish_doc_prepared(doc_id, doc_version, common, substack_notice);
+                Task::none()
+            }
             IntegrationsAction::ClosePublishDialog => {
                 if self.overlay.is_publish() {
                     self.dismiss_top_overlay()
@@ -607,12 +623,14 @@ impl FolioApp {
             IntegrationsAction::PublishTitleChanged(title) => {
                 if let Some(d) = self.overlay.as_publish_mut() {
                     d.title = title;
+                    d.edited_fields |= 1;
                 }
                 Task::none()
             }
             IntegrationsAction::PublishDescriptionChanged(desc) => {
                 if let Some(d) = self.overlay.as_publish_mut() {
                     d.description = desc;
+                    d.edited_fields |= 2;
                 }
                 Task::none()
             }

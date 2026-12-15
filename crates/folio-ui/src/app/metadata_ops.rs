@@ -75,10 +75,20 @@ pub enum MetadataAction {
 /// Synchronized metadata snapshot and multiline `text_editor::Content` caches for the inline card.
 pub(super) struct MetadataEditorsCache {
     pub(super) block_id: u64,
-    pub(super) doc_version: u64,
+    pub(super) block_generation: u64,
     pub(super) meta: DocumentMetadata,
     pub(super) abstract_content: text_editor::Content,
     pub(super) contact_content: text_editor::Content,
+}
+
+enum MetadataSyncOutcome {
+    UpToDate,
+    Removed,
+    Updated {
+        block_id: u64,
+        block_generation: u64,
+        meta: Box<DocumentMetadata>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -238,7 +248,7 @@ impl FolioApp {
                     tab.images_layout_epoch = tab.images_layout_epoch.wrapping_add(1);
                 });
             }
-            self.sync_metadata_abstract_editors();
+            self.sync_metadata_editors_for_doc(doc_id);
             return self.focus_popup_input(METADATA_FIELD_TITLE_ID);
         }
 
@@ -262,7 +272,7 @@ impl FolioApp {
         }
         self.mark_document_dirty(doc_id);
         self.refresh_active_doc_map();
-        self.sync_metadata_abstract_editors();
+        self.sync_metadata_editors_for_doc(doc_id);
         self.focus_popup_input(METADATA_FIELD_TITLE_ID)
     }
 
@@ -401,11 +411,70 @@ impl FolioApp {
         self.record_block_type_choice(folio_core::BlockType::DocumentMetadata);
         self.mark_document_dirty(doc_id);
         self.refresh_active_doc_map();
-        self.sync_metadata_abstract_editors();
+        self.sync_metadata_editors_for_doc(doc_id);
         self.focus_popup_input(METADATA_FIELD_TITLE_ID)
     }
 
-    /// Ensures every open document with a `DocumentMetadata` block has version-matched
+    /// Synchronizes `MetadataEditorsCache` for a single document, checking `(block.id, block.generation)`
+    /// inside `open.doc.read(...)` before cloning `DocumentMetadata` or rebuilding editors.
+    pub(super) fn sync_metadata_editors_for_doc(&mut self, doc_id: DocId) {
+        let Some(open) = self.documents.get(&doc_id) else {
+            self.media.metadata_editors.remove(&doc_id);
+            self.media.metadata_secondary_expanded.remove(&doc_id);
+            return;
+        };
+        let cached_key = self
+            .media
+            .metadata_editors
+            .get(&doc_id)
+            .map(|c| (c.block_id, c.block_generation));
+        let outcome = open.doc.read(|doc| {
+            let Some(idx) = doc.metadata_block_index() else {
+                return MetadataSyncOutcome::Removed;
+            };
+            let blk = doc.block(idx);
+            if cached_key == Some((blk.id, blk.generation)) {
+                return MetadataSyncOutcome::UpToDate;
+            }
+            let BlockData::DocumentMetadata(meta) = &blk.data else {
+                return MetadataSyncOutcome::Removed;
+            };
+            MetadataSyncOutcome::Updated {
+                block_id: blk.id,
+                block_generation: blk.generation,
+                meta: Box::new((**meta).clone()),
+            }
+        });
+        match outcome {
+            MetadataSyncOutcome::UpToDate => {}
+            MetadataSyncOutcome::Removed => {
+                self.media.metadata_editors.remove(&doc_id);
+            }
+            MetadataSyncOutcome::Updated {
+                block_id,
+                block_generation,
+                meta,
+            } => {
+                self.media.metadata_editor_rebuilds =
+                    self.media.metadata_editor_rebuilds.saturating_add(1);
+                let meta = *meta;
+                let abstract_text = meta.abstract_text.clone();
+                let contact_text = meta.contact.clone();
+                self.media.metadata_editors.insert(
+                    doc_id,
+                    MetadataEditorsCache {
+                        block_id,
+                        block_generation,
+                        meta,
+                        abstract_content: text_editor::Content::with_text(&abstract_text),
+                        contact_content: text_editor::Content::with_text(&contact_text),
+                    },
+                );
+            }
+        }
+    }
+
+    /// Ensures every open document with a `DocumentMetadata` block has generation-matched
     /// `text_editor::Content` caches for its multi-line `Abstract` and `Contact` boxes.
     pub(super) fn sync_metadata_abstract_editors(&mut self) {
         self.media
@@ -416,40 +485,7 @@ impl FolioApp {
             .retain(|doc_id, _| self.documents.contains_key(doc_id));
         let doc_ids: Vec<DocId> = self.documents.keys().copied().collect();
         for doc_id in doc_ids {
-            let Some(open) = self.documents.get(&doc_id) else {
-                continue;
-            };
-            let state = open.doc.read(|doc| {
-                let idx = doc.metadata_block_index()?;
-                let blk = doc.block(idx);
-                let BlockData::DocumentMetadata(meta) = &blk.data else {
-                    return None;
-                };
-                Some((blk.id, doc.version(), (**meta).clone()))
-            });
-            let Some((block_id, version, meta)) = state else {
-                self.media.metadata_editors.remove(&doc_id);
-                continue;
-            };
-            let up_to_date = self
-                .media
-                .metadata_editors
-                .get(&doc_id)
-                .is_some_and(|c| c.block_id == block_id && c.doc_version == version);
-            if !up_to_date {
-                let abstract_text = meta.abstract_text.clone();
-                let contact_text = meta.contact.clone();
-                self.media.metadata_editors.insert(
-                    doc_id,
-                    MetadataEditorsCache {
-                        block_id,
-                        doc_version: version,
-                        meta,
-                        abstract_content: text_editor::Content::with_text(&abstract_text),
-                        contact_content: text_editor::Content::with_text(&contact_text),
-                    },
-                );
-            }
+            self.sync_metadata_editors_for_doc(doc_id);
         }
     }
 
@@ -606,7 +642,7 @@ impl FolioApp {
         if changed {
             self.mark_document_dirty(doc_id);
             self.refresh_active_doc_map();
-            self.sync_metadata_abstract_editors();
+            self.sync_metadata_editors_for_doc(doc_id);
         }
         changed
     }
@@ -621,7 +657,7 @@ impl FolioApp {
         let Some((doc_id, tab_id)) = self.active_tab_ids(target.pane_id) else {
             return;
         };
-        self.sync_metadata_abstract_editors();
+        self.sync_metadata_editors_for_doc(doc_id);
         let Some(cache) = self.media.metadata_editors.get_mut(&doc_id) else {
             return;
         };
@@ -643,12 +679,12 @@ impl FolioApp {
             return;
         };
         let cur = tab.session.cursor;
-        let (changed, new_version) = doc_handle.edit(EditOrigin::User, |doc| {
+        let (changed, new_gen) = doc_handle.edit(EditOrigin::User, |doc| {
             let Some(idx) = doc.block_index_by_id(target.block_id, Some(target.block_idx)) else {
-                return (false, doc.version());
+                return (false, 0);
             };
             let BlockData::DocumentMetadata(cur_meta) = &doc.block(idx).data else {
-                return (false, doc.version());
+                return (false, 0);
             };
             let mut next = (**cur_meta).clone();
             match kind {
@@ -656,14 +692,17 @@ impl FolioApp {
                 MultilineMetadataKind::Contact => next.contact = next_text.clone(),
             }
             let did = doc.update_document_metadata(idx, next, cur);
-            (did, doc.version())
+            let gen_after = doc.block(idx).generation;
+            (did, gen_after)
         });
         if changed {
             tab.visible_metadata = None;
             tab.images_layout_epoch = tab.images_layout_epoch.wrapping_add(1);
         }
         if let Some(cache) = self.media.metadata_editors.get_mut(&doc_id) {
-            cache.doc_version = new_version;
+            if new_gen != 0 {
+                cache.block_generation = new_gen;
+            }
             match kind {
                 MultilineMetadataKind::Abstract => cache.meta.abstract_text = next_text,
                 MultilineMetadataKind::Contact => cache.meta.contact = next_text,

@@ -27,6 +27,10 @@ impl FolioApp {
                         .spell_worker
                         .set_personal(Arc::new(self.spelling.personal_dict.words().clone()));
                     self.spelling.focused_issue = None;
+                    self.spelling.cached_suggestions = None;
+                    if self.is_left_drawer_open(LeftDrawer::Spelling) {
+                        self.refresh_focused_spell_suggestions();
+                    }
                     self.status_toast = format!("Added \"{word}\" to personal dictionary");
                 }
                 self.focus_editor()
@@ -45,6 +49,10 @@ impl FolioApp {
                         .spell_worker
                         .set_session_ignore(Arc::new(self.spelling.session_ignore_words.clone()));
                     self.spelling.focused_issue = None;
+                    self.spelling.cached_suggestions = None;
+                    if self.is_left_drawer_open(LeftDrawer::Spelling) {
+                        self.refresh_focused_spell_suggestions();
+                    }
                     self.status_toast = format!("Ignoring \"{word}\" for this session");
                 }
                 self.focus_editor()
@@ -92,6 +100,7 @@ impl FolioApp {
             });
         }
         self.spelling.focused_issue = None;
+        self.spelling.cached_suggestions = None;
         if let Some(id) = mutated_doc {
             self.mark_document_dirty(id);
         }

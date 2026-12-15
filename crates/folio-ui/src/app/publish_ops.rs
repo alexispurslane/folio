@@ -6,6 +6,7 @@ use super::substack_ops::{PreparedSubstackSubJob, run_substack_publish_subjob};
 use super::widgets::open_url_in_browser;
 use super::{ActiveOverlay, FolioApp, Message};
 use crate::workspace::DocId;
+use folio_core::{DocumentSnapshot, PublishedPostLink};
 use folio_integrations::atproto::{
     AtprotoAccountSession, AtprotoClient, AtprotoCredentials, PublishRequest, PublicationFormat,
     PublicationPublishResult, ScannedPublication, extract_common_publish_doc,
@@ -17,11 +18,15 @@ use folio_integrations::substack::{
     SubstackPublishOutcome, SubstackPublication, analyze_substack_conversions, substack_target_id,
 };
 use iced::Task;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Maximum blocks extracted synchronously when opening the Publish modal before offloading
+/// `extract_common_publish_doc` to a background task.
+const SYNC_PUBLISH_EXTRACT_MAX_BLOCKS: usize = 2_048;
 
 /// Stable semantic widget IDs for titlebar `Publish` and the `Publish` modal.
 pub const TITLEBAR_PUBLISH_ID: &str = "titlebar-publish";
@@ -49,6 +54,10 @@ pub(crate) struct PublishDialogState {
     pub(crate) doc_id: DocId,
     pub(crate) title: String,
     pub(crate) description: String,
+    /// Bit 0 = title edited by user, bit 1 = description edited by user.
+    pub(crate) edited_fields: u8,
+    /// Extracted `CommonPublishDoc` cached by `(doc_version, doc)` so submit reuses it in O(1).
+    pub(crate) cached_common: Option<(u64, Arc<CommonPublishDoc>)>,
     pub(crate) checked_uris: HashSet<String>,
     pub(crate) pre_existing_uris: HashSet<String>,
     pub(crate) in_flight: bool,
@@ -131,17 +140,29 @@ pub fn resolve_initial_checked_publications(
     resolve_initial_checked_targets(publications.iter().map(|p| p.at_uri.clone()), defaults)
 }
 
+pub(super) enum PublishDocSource {
+    Cached(Arc<CommonPublishDoc>),
+    Deferred {
+        snapshot: DocumentSnapshot,
+        doc_dir: Option<PathBuf>,
+        fallback_title: String,
+    },
+}
+
 pub(super) struct PreparedAtprotoSubJob {
     pub(super) http: reqwest::Client,
     pub(super) endpoint_policy: EndpointPolicy,
     pub(super) session: AtprotoAccountSession,
-    pub(super) request: PublishRequest,
+    pub(super) publications: Vec<ScannedPublication>,
+    pub(super) existing_links: BTreeMap<String, PublishedPostLink>,
 }
 
 pub(super) struct PreparedPublishJob {
     pub(super) seq: u64,
     pub(super) doc_id: DocId,
-    pub(super) common: CommonPublishDoc,
+    pub(super) doc_source: PublishDocSource,
+    pub(super) title_edit: String,
+    pub(super) desc_edit: String,
     pub(super) now_iso8601: String,
     pub(super) atproto: Option<PreparedAtprotoSubJob>,
     pub(super) substack: Option<PreparedSubstackSubJob>,
@@ -155,6 +176,21 @@ pub(super) struct PublishFinishedPayload {
     pub(super) substack_results: Vec<SubstackPublishOutcome>,
 }
 
+fn apply_publish_overrides(
+    mut common: CommonPublishDoc,
+    title_edit: &str,
+    desc_edit: &str,
+) -> CommonPublishDoc {
+    let trimmed_title = title_edit.trim();
+    if !trimmed_title.is_empty() && trimmed_title != common.title {
+        common.title = trimmed_title.to_owned();
+        common.slug = slugify_ascii(trimmed_title);
+    }
+    let trimmed_desc = desc_edit.trim();
+    common.description = (!trimmed_desc.is_empty()).then(|| trimmed_desc.to_owned());
+    common
+}
+
 pub(super) async fn run_unified_publish_job<F>(
     job: PreparedPublishJob,
     open_handoff: F,
@@ -166,18 +202,49 @@ pub(super) async fn run_unified_publish_job<F>(
 where
     F: FnMut(String) + Send + 'static,
 {
+    let raw_common = match job.doc_source {
+        PublishDocSource::Cached(doc) => (*doc).clone(),
+        PublishDocSource::Deferred {
+            snapshot,
+            doc_dir,
+            fallback_title,
+        } => tokio::task::spawn_blocking(move || {
+            extract_common_publish_doc(&snapshot, doc_dir.as_deref(), &fallback_title)
+        })
+        .await
+        .unwrap_or_else(|_| CommonPublishDoc {
+            title: String::new(),
+            slug: String::new(),
+            description: None,
+            tags: Vec::new(),
+            blocks: Vec::new(),
+            text_content: String::new(),
+            markdown: String::new(),
+            local_images: Vec::new(),
+            doc_dir: None,
+        }),
+    };
+    let common = apply_publish_overrides(raw_common, &job.title_edit, &job.desc_edit);
+    let now_iso8601 = job.now_iso8601;
+
     let substack_task = job.substack.map(|sub_job| {
-        let doc = job.common.clone();
-        let now = job.now_iso8601.clone();
+        let doc = common.clone();
+        let now = now_iso8601.clone();
         tokio::task::spawn_blocking(move || {
             run_substack_publish_subjob(&sub_job, &doc, &now, open_handoff)
         })
     });
 
     let (updated_credentials, atproto_results) = if let Some(mut at_job) = job.atproto {
+        let request = PublishRequest {
+            doc: common,
+            publications: at_job.publications,
+            existing_links: at_job.existing_links,
+            now_iso8601,
+        };
         let mut client = AtprotoClient::new(&at_job.http, &mut at_job.session)
             .with_endpoint_policy(at_job.endpoint_policy);
-        let results = Box::pin(publish_to_publications(&mut client, &at_job.request)).await;
+        let results = Box::pin(publish_to_publications(&mut client, &request)).await;
         let dirty = client.take_credentials_dirty();
         let updated = dirty.then(|| Box::new(at_job.session.credentials));
         (updated, results)
@@ -320,10 +387,65 @@ impl FolioApp {
         let Some(open) = self.documents.get(&doc_id) else {
             return Task::none();
         };
-        let snapshot = open.doc.read(|doc| doc.snapshot());
-        let doc_dir = open.path.as_deref().and_then(Path::parent);
-        let common = extract_common_publish_doc(&snapshot, doc_dir, &open.title);
-        let substack_notice = analyze_substack_conversions(&common).summary_label();
+        let snapshot = open.doc.snapshot();
+        let doc_version = snapshot.version;
+        let doc_dir = open.path.as_deref().and_then(Path::parent).map(Path::to_path_buf);
+        let fallback_title = open.title.clone();
+        let (title, description, substack_notice, cached_common, prep_task) =
+            if snapshot.block_count() <= SYNC_PUBLISH_EXTRACT_MAX_BLOCKS {
+                let common =
+                    extract_common_publish_doc(&snapshot, doc_dir.as_deref(), &fallback_title);
+                let notice = analyze_substack_conversions(&common).summary_label();
+                let t = common.title.clone();
+                let desc = common.description.clone().unwrap_or_default();
+                (t, desc, notice, Some((doc_version, Arc::new(common))), Task::none())
+            } else {
+                let (t, desc) = snapshot
+                    .document_metadata()
+                    .map(|m| {
+                        let title = if m.title.trim().is_empty() {
+                            fallback_title.clone()
+                        } else {
+                            m.title.trim().to_owned()
+                        };
+                        let desc = if !m.subtitle.trim().is_empty() {
+                            m.subtitle.trim().to_owned()
+                        } else {
+                            m.abstract_text.trim().to_owned()
+                        };
+                        (title, desc)
+                    })
+                    .unwrap_or_else(|| (fallback_title.clone(), String::new()));
+                let bg_snap = snapshot.clone();
+                let task = Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let common = extract_common_publish_doc(
+                                &bg_snap,
+                                doc_dir.as_deref(),
+                                &fallback_title,
+                            );
+                            let notice = analyze_substack_conversions(&common).summary_label();
+                            (Arc::new(common), notice)
+                        })
+                        .await
+                        .ok()
+                    },
+                    move |ready| match ready {
+                        Some((common, substack_notice)) => {
+                            Message::Integrations(IntegrationsAction::PublishDocPrepared {
+                                doc_id,
+                                doc_version,
+                                common,
+                                substack_notice,
+                            })
+                        }
+                        None => Message::Integrations(IntegrationsAction::ClosePublishDialog),
+                    },
+                );
+                (t, desc, None, None, task)
+            };
+
         let checked_uris = resolve_initial_checked_targets(
             self.active_publish_target_ids(),
             &self.settings.integrations.default_publish_publications,
@@ -337,8 +459,10 @@ impl FolioApp {
         };
         self.open_overlay(ActiveOverlay::Publish(Box::new(PublishDialogState {
             doc_id,
-            title: common.title,
-            description: common.description.unwrap_or_default(),
+            title,
+            description,
+            edited_fields: 0,
+            cached_common,
             checked_uris,
             pre_existing_uris,
             in_flight: same_in_flight,
@@ -348,7 +472,28 @@ impl FolioApp {
             substack_notice,
             substack_results: Vec::new(),
         })));
-        Task::none()
+        prep_task
+    }
+
+    pub(super) fn handle_publish_doc_prepared(
+        &mut self,
+        doc_id: DocId,
+        doc_version: u64,
+        common: Arc<CommonPublishDoc>,
+        substack_notice: Option<String>,
+    ) {
+        if let Some(d) = self.overlay.as_publish_mut()
+            && d.doc_id == doc_id
+        {
+            if d.edited_fields & 1 == 0 {
+                d.title = common.title.clone();
+            }
+            if d.edited_fields & 2 == 0 {
+                d.description = common.description.clone().unwrap_or_default();
+            }
+            d.substack_notice = substack_notice;
+            d.cached_common = Some((doc_version, common));
+        }
     }
 
     pub(super) fn set_publication_format_override(&mut self, uri: &str, format: PublicationFormat) {
@@ -361,7 +506,7 @@ impl FolioApp {
     }
 
     pub(super) fn prepare_publish_job(&mut self) -> Option<PreparedPublishJob> {
-        let (doc_id, title_edit, desc_edit, checked_uris) = {
+        let (doc_id, title_edit, desc_edit, checked_uris, cached_common) = {
             let d = self.overlay.as_publish()?;
             if d.in_flight || d.checked_uris.is_empty() {
                 return None;
@@ -371,6 +516,7 @@ impl FolioApp {
                 d.title.clone(),
                 d.description.clone(),
                 d.checked_uris.clone(),
+                d.cached_common.clone(),
             )
         };
 
@@ -412,16 +558,19 @@ impl FolioApp {
         self.persist_settings();
 
         let open = self.documents.get(&doc_id)?;
-        let snapshot = open.doc.read(|doc| doc.snapshot());
-        let doc_dir = open.path.as_deref().and_then(Path::parent);
-        let mut common = extract_common_publish_doc(&snapshot, doc_dir, &open.title);
-        let trimmed_title = title_edit.trim();
-        if !trimmed_title.is_empty() && trimmed_title != common.title {
-            common.title = trimmed_title.to_owned();
-            common.slug = slugify_ascii(trimmed_title);
-        }
-        let trimmed_desc = desc_edit.trim();
-        common.description = (!trimmed_desc.is_empty()).then(|| trimmed_desc.to_owned());
+        let snapshot = open.doc.snapshot();
+        let doc_source = match cached_common {
+            Some((ver, doc)) if ver == snapshot.version => PublishDocSource::Cached(doc),
+            _ => PublishDocSource::Deferred {
+                snapshot,
+                doc_dir: open
+                    .path
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf),
+                fallback_title: open.title.clone(),
+            },
+        };
         let existing_links = open.sidecar.published_posts.clone();
         let existing_drafts = open.sidecar.substack_drafts.clone();
 
@@ -460,12 +609,8 @@ impl FolioApp {
                 ),
                 endpoint_policy,
                 session,
-                request: PublishRequest {
-                    doc: common.clone(),
-                    publications: selected_atproto,
-                    existing_links,
-                    now_iso8601: now_iso8601.clone(),
-                },
+                publications: selected_atproto,
+                existing_links,
             })
         } else {
             None
@@ -485,7 +630,9 @@ impl FolioApp {
         Some(PreparedPublishJob {
             seq,
             doc_id,
-            common,
+            doc_source,
+            title_edit,
+            desc_edit,
             now_iso8601,
             atproto,
             substack,

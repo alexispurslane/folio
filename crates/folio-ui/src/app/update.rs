@@ -70,7 +70,6 @@ impl FolioApp {
             Message::MotionFrame(_) | Message::FocusVeilTimeout | Message::FocusVeilWake
         );
         let task = self.dispatch_update(message);
-        self.sync_metadata_abstract_editors();
         if !is_motion_tick {
             self.sync_motion_targets(was_overlay_open);
         }
@@ -394,30 +393,14 @@ impl FolioApp {
                 }
                 Task::none()
             }
-            WorkerEvent::CitationIndexUpdated(patch) => {
-                let is_replace = matches!(patch, CitationIndexPatch::Replace(_));
-                match patch {
-                    CitationIndexPatch::Replace(fresh) => {
-                        self.citations_ui.search_index.store(fresh);
-                    }
-                    CitationIndexPatch::DocUsages(batches) => {
-                        self.citations_ui.search_index.rcu(|current| {
-                            super::citations_ops::apply_doc_usage_batches(current, &batches)
-                        });
-                    }
+            WorkerEvent::CitationIndexUpdated(patch) => self.handle_citation_index_updated(patch),
+            WorkerEvent::SpellUpdated { doc_id, .. } => {
+                if self.active_doc_id() != Some(DocId(doc_id)) {
+                    return Task::none();
                 }
-                if is_replace {
-                    self.services.citation_worker.notify_library_updated();
-                }
-                if self.is_right_drawer_open(RightDrawer::AllBookmarks) {
-                    return self.refresh_bookmarks_drawer_cache();
-                }
-                Task::none()
-            }
-            WorkerEvent::SpellUpdated { .. } => {
-                self.refresh_active_doc_map();
                 self.reconcile_focused_spell_issue();
                 if self.settings.panels.outline_open {
+                    self.refresh_active_doc_map();
                     self.refresh_active_outline();
                 }
                 Task::none()
@@ -435,6 +418,12 @@ impl FolioApp {
             } => self.handle_spell_fix_all_ready(job_id, doc_id, doc_version, replacements),
             WorkerEvent::EntityIndexUpdated { doc_id, .. } => {
                 self.refresh_open_script_autocomplete(doc_id);
+                if self.active_doc_id() == Some(DocId(doc_id)) {
+                    if self.is_right_drawer_open(RightDrawer::Entities) {
+                        self.refresh_entity_occurrences_cache();
+                    }
+                    self.refresh_active_focus_filter_cache();
+                }
                 Task::none()
             }
             WorkerEvent::ScreenplayPageBreaksUpdated {
@@ -465,26 +454,31 @@ impl FolioApp {
                     .insert_favicon_handle(domain, image::Handle::from_bytes(bytes));
                 Task::none()
             }
+            WorkerEvent::ImageLoaded { key, loaded } => self.handle_image_loaded(key, loaded),
             WorkerEvent::VideoPosterReady { key, loaded } => {
                 self.handle_video_poster_ready(key, loaded)
             }
-            WorkerEvent::FrameGeometryReady(geom) => {
-                let tab_id = TabId(geom.tab_id);
-                let new_epoch = self
-                    .tab_models
-                    .get_mut(&tab_id)
-                    .and_then(|tab| tab.apply_frame_geometry(*geom).then_some(tab.images_layout_epoch));
-                self.sync_height_worker_typography_if_active_tab(tab_id);
-                if let Some(epoch) = new_epoch
-                    && epoch != self.media.last_images_epoch
-                {
-                    self.media.last_images_epoch = epoch;
-                    if self.settings.panels.outline_open {
-                        self.refresh_active_doc_map();
-                    }
-                }
-                Task::none()
-            }
+            WorkerEvent::FocusFilterTurnsReady {
+                seq,
+                doc_id,
+                doc_version,
+                mask_bits,
+                turns,
+            } => self.handle_focus_filter_turns_ready(
+                super::focus_filter::FocusFilterTurnsReadyPayload {
+                    seq,
+                    doc_id,
+                    doc_version,
+                    mask_bits,
+                    turns,
+                },
+            ),
+            WorkerEvent::DocumentLoaded {
+                pane_id,
+                path,
+                payload,
+            } => self.handle_document_loaded(crate::workspace::PaneId(pane_id), path, payload),
+            WorkerEvent::FrameGeometryReady(geom) => self.handle_frame_geometry_ready(*geom),
             WorkerEvent::PaneViewportSized {
                 tab_id,
                 width,
@@ -518,6 +512,48 @@ impl FolioApp {
                 Task::none()
             }
         }
+    }
+
+    fn handle_citation_index_updated(&mut self, patch: CitationIndexPatch) -> Task<Message> {
+        let is_replace = matches!(patch, CitationIndexPatch::Replace(_));
+        match patch {
+            CitationIndexPatch::Replace(fresh) => {
+                self.citations_ui.search_index.store(fresh);
+            }
+            CitationIndexPatch::DocUsages(batches) => {
+                self.citations_ui.search_index.rcu(|current| {
+                    super::citations_ops::apply_doc_usage_batches(current, &batches)
+                });
+            }
+        }
+        if is_replace {
+            self.services.citation_worker.notify_library_updated();
+        }
+        if self.is_right_drawer_open(RightDrawer::AllBookmarks) {
+            return self.refresh_bookmarks_drawer_cache();
+        }
+        Task::none()
+    }
+
+    fn handle_frame_geometry_ready(
+        &mut self,
+        geom: crate::doc_widget::FrameGeometryUpdate,
+    ) -> Task<Message> {
+        let tab_id = TabId(geom.tab_id);
+        let new_epoch = self
+            .tab_models
+            .get_mut(&tab_id)
+            .and_then(|tab| tab.apply_frame_geometry(geom).then_some(tab.images_layout_epoch));
+        self.sync_height_worker_typography_if_active_tab(tab_id);
+        if let Some(epoch) = new_epoch
+            && epoch != self.media.last_images_epoch
+        {
+            self.media.last_images_epoch = epoch;
+            if self.settings.panels.outline_open {
+                self.refresh_active_doc_map();
+            }
+        }
+        Task::none()
     }
 
     fn update_workspace(&mut self, message: Message) -> Task<Message> {
@@ -1171,6 +1207,7 @@ impl FolioApp {
             self.cancel_spell_fix_all_internal(None);
             self.spelling.focused_issue_idx = None;
             self.spelling.focused_issue = None;
+            self.spelling.cached_suggestions = None;
             for tab in self.tab_models.values_mut() {
                 tab.active_word_ghost = None;
             }
@@ -1178,6 +1215,9 @@ impl FolioApp {
         self.services
             .spell_worker
             .set_enabled(self.settings.spellcheck_enabled);
+        if self.settings.spellcheck_enabled && self.is_left_drawer_open(LeftDrawer::Spelling) {
+            self.refresh_focused_spell_suggestions();
+        }
         self.refresh_active_doc_map();
         self.status_toast = if self.settings.spellcheck_enabled {
             "Spellcheck enabled".into()
@@ -1227,6 +1267,7 @@ impl FolioApp {
                 if self.settings.panels.outline_open {
                     return self.on_left_drawer_activated(self.settings.left_drawer_tab);
                 }
+                self.doc_map.key = None;
                 self.focus_editor()
             }
             Message::SelectLeftDrawer(drawer) => {

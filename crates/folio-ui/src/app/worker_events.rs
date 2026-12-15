@@ -35,6 +35,24 @@ impl PartialEq for CitationIndexPatch {
 
 impl Eq for CitationIndexPatch {}
 
+/// Wrapper carrying a single-use off-thread loaded document payload across `WorkerEvent`.
+#[derive(Clone)]
+pub struct LoadedFilePayload(
+    pub(super) Arc<Mutex<Option<Result<super::document_ops::AsyncLoadedDocument, String>>>>,
+);
+
+impl std::fmt::Debug for LoadedFilePayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedFilePayload").finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for LoadedFilePayload {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// Typed push notification emitted by background workers and render hooks to wake `FolioApp::update`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WorkerEvent {
@@ -62,9 +80,25 @@ pub enum WorkerEvent {
     },
     SearchUpdated { revision: u64 },
     FaviconReady { domain: String, bytes: Vec<u8> },
+    ImageLoaded {
+        key: String,
+        loaded: Option<(std::path::PathBuf, u32, u32)>,
+    },
     VideoPosterReady {
         key: String,
         loaded: Option<Box<crate::video_player::LoadedVideo>>,
+    },
+    FocusFilterTurnsReady {
+        seq: u64,
+        doc_id: u64,
+        doc_version: u64,
+        mask_bits: u32,
+        turns: Arc<[usize]>,
+    },
+    DocumentLoaded {
+        pane_id: u64,
+        path: std::path::PathBuf,
+        payload: LoadedFilePayload,
     },
     FrameGeometryReady(Box<FrameGeometryUpdate>),
     PaneViewportSized { tab_id: u64, width: f32, height: f32 },
@@ -175,7 +209,9 @@ struct CoalesceSlots {
     script_pages_idx: HashMap<u64, usize>,
     cite_idx: HashMap<u64, usize>,
     favicon_idx: HashMap<String, usize>,
+    image_idx: HashMap<String, usize>,
     video_poster_idx: HashMap<String, usize>,
+    focus_filter_idx: Option<usize>,
     cite_index_replace_idx: Option<usize>,
     cite_index_usages_idx: Option<usize>,
     system_fonts_idx: Option<usize>,
@@ -329,7 +365,10 @@ impl CoalesceSlots {
                 }
             }
             ev @ (WorkerEvent::FaviconReady { .. }
+            | WorkerEvent::ImageLoaded { .. }
             | WorkerEvent::VideoPosterReady { .. }
+            | WorkerEvent::FocusFilterTurnsReady { .. }
+            | WorkerEvent::DocumentLoaded { .. }
             | WorkerEvent::FrameGeometryReady(_)
             | WorkerEvent::PaneViewportSized { .. }
             | WorkerEvent::AutosaveCompleted { .. }) => self.push_media_or_frame(ev),
@@ -347,6 +386,15 @@ impl CoalesceSlots {
                     WorkerEvent::FaviconReady { domain, bytes },
                 );
             }
+            WorkerEvent::ImageLoaded { key, loaded } => {
+                let map_key = key.clone();
+                coalesce_keyed_event(
+                    &mut self.out,
+                    &mut self.image_idx,
+                    map_key,
+                    WorkerEvent::ImageLoaded { key, loaded },
+                );
+            }
             WorkerEvent::VideoPosterReady { key, loaded } => {
                 let map_key = key.clone();
                 coalesce_keyed_event(
@@ -355,6 +403,27 @@ impl CoalesceSlots {
                     map_key,
                     WorkerEvent::VideoPosterReady { key, loaded },
                 );
+            }
+            WorkerEvent::FocusFilterTurnsReady {
+                seq,
+                doc_id,
+                doc_version,
+                mask_bits,
+                turns,
+            } => {
+                let ev = WorkerEvent::FocusFilterTurnsReady {
+                    seq,
+                    doc_id,
+                    doc_version,
+                    mask_bits,
+                    turns,
+                };
+                if let Some(idx) = self.focus_filter_idx {
+                    self.out[idx] = Some(ev);
+                } else {
+                    self.focus_filter_idx = Some(self.out.len());
+                    self.out.push(Some(ev));
+                }
             }
             WorkerEvent::FrameGeometryReady(geom) => {
                 let tab_id = geom.tab_id;

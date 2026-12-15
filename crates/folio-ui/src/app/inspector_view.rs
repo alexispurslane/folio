@@ -23,6 +23,10 @@ pub(super) const LEFT_SIDEBAR_WIDTH: f32 = 324.0;
 /// Fixed logical width of the right Sources sidebar (`Citations`, `Library`).
 pub(super) const RIGHT_SIDEBAR_WIDTH: f32 = 340.0;
 
+/// Upper cap on rendered rows in the Right Inspector `Citations` drawer so thesis-scale
+/// bibliographies stay `O(viewport)`-fast on every `view()` frame.
+const MAX_RENDERED_DOC_CITATION_ROWS: usize = 200;
+
 struct SidebarTabSpec<'a> {
     id_str: &'static str,
     icon_bytes: &'static [u8],
@@ -376,18 +380,15 @@ impl FolioApp {
                     .color(kit::rgba(p.muted_ink)),
             );
         } else {
+            let total_entries = cite_out.formatted.entries.len();
+            let shown_entries = total_entries.min(MAX_RENDERED_DOC_CITATION_ROWS);
             let mut entries_col = column![].spacing(10);
-            for entry in &cite_out.formatted.entries {
-                let first_block = cite_out
-                    .occurrences
-                    .iter()
-                    .find(|o| o.items.iter().any(|t| t.key == entry.cite_key))
-                    .map_or(0, |o| o.block_idx);
-                let occ_count = cite_out
-                    .occurrences
-                    .iter()
-                    .filter(|o| o.items.iter().any(|t| t.key == entry.cite_key))
-                    .count();
+            for entry in cite_out.formatted.entries.iter().take(shown_entries) {
+                let (first_block, occ_count) = cite_out
+                    .key_stats
+                    .get(&entry.cite_key)
+                    .copied()
+                    .unwrap_or((0, 0));
 
                 let item = column![
                     row![
@@ -425,6 +426,13 @@ impl FolioApp {
                     left: 0.0,
                 });
                 entries_col = entries_col.push(item);
+            }
+            if total_entries > shown_entries {
+                entries_col = entries_col.push(
+                    text(format!("Showing {shown_entries} of {total_entries} citations"))
+                        .size(11.0)
+                        .color(kit::rgba(p.muted_ink)),
+                );
             }
             col = col.push(scrollable(entries_col).height(Length::Fill));
         }
@@ -685,7 +693,13 @@ impl FolioApp {
             .into();
         }
 
-        let suggestions = self.suggest_for_word(&focused.word, 3);
+        let epoch = self.services.spell_worker.dict_epoch();
+        let suggestions: &[String] = self
+            .spelling
+            .cached_suggestions
+            .as_ref()
+            .filter(|(w, e, _)| w == &focused.word && *e == epoch)
+            .map_or(&[], |(_, _, list)| list.as_slice());
         let has_suggestions = !suggestions.is_empty();
 
         let top_row = row![
@@ -707,13 +721,13 @@ impl FolioApp {
 
         let chips_el: Element<'a, Message> = if has_suggestions {
             let mut sugg_row = row![].spacing(5).align_y(Alignment::Center);
-            for (idx, s) in suggestions.into_iter().enumerate() {
-                let s_label = truncate(&s, 18);
+            for (idx, s) in suggestions.iter().enumerate() {
+                let s_label = truncate(s, 18);
                 let msg = Message::ApplySpellSuggestion {
                     block: focused.block,
                     raw_range: focused.raw_range.clone(),
                     word: focused.word.clone(),
-                    replacement: s,
+                    replacement: s.clone(),
                 };
                 let chip = if idx == 0 {
                     kit::accent_chip(s_label, msg, p)

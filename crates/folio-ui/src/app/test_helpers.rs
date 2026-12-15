@@ -379,7 +379,10 @@ impl FolioApp {
                     || self.services.entity_worker.has_pending_work()
                     || self.services.screenplay_pagination_worker.has_pending_work()
                     || self.services.height_worker.has_pending_work()
-                    || !self.media.video_loading.is_empty();
+                    || !self.media.image_loading.is_empty()
+                    || !self.media.video_loading.is_empty()
+                    || !self.media.file_loading.is_empty()
+                    || self.media.focus_filter_in_flight.is_some();
                 if !busy {
                     break;
                 }
@@ -389,7 +392,11 @@ impl FolioApp {
                 } else {
                     thread::sleep(std::time::Duration::from_millis(1));
                 }
-                if !self.media.video_loading.is_empty() {
+                if !self.media.image_loading.is_empty()
+                    || !self.media.video_loading.is_empty()
+                    || !self.media.file_loading.is_empty()
+                    || self.media.focus_filter_in_flight.is_some()
+                {
                     let _ = self.drain_worker_events_sync();
                 }
             }
@@ -402,7 +409,10 @@ impl FolioApp {
                 && !self.services.entity_worker.has_pending_work()
                 && !self.services.screenplay_pagination_worker.has_pending_work()
                 && !self.services.height_worker.has_pending_work()
+                && self.media.image_loading.is_empty()
                 && self.media.video_loading.is_empty()
+                && self.media.file_loading.is_empty()
+                && self.media.focus_filter_in_flight.is_none()
                 && !pending_writebacks
                 && !pending_events
             {
@@ -755,6 +765,11 @@ impl FolioApp {
     /// Returns the latest `DocumentMapSource` published for the active document.
     pub fn active_doc_map_source(&self) -> Arc<DocumentMapSource> {
         Arc::clone(&self.doc_map.source)
+    }
+
+    /// Returns how many times `MetadataEditorsCache` was reconstructed for metadata cards.
+    pub fn metadata_editor_rebuild_count(&self) -> u64 {
+        self.media.metadata_editor_rebuilds
     }
 
     /// Returns the active pane's authoritative `DocumentMapCamera`.

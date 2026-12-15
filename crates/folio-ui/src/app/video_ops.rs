@@ -1,13 +1,15 @@
 //! Inline playable Video block lifecycle, poster loading, playback actions, and control bar view.
 
-use super::{FolioApp, Message, WorkerEvent};
+use super::{CachedImage, FolioApp, Message, WorkerEvent};
+use crate::doc_map::VIRTUAL_WINDOW_BLOCK_THRESHOLD;
+use crate::doc_widget::LiveTabModel;
 use crate::icons;
 use crate::kit;
-use crate::render_list::VisibleVideoRect;
+use crate::render_list::{VisibleImageRect, VisibleVideoRect, compute_image_display_rect};
 use crate::video_player::{
     LoadedVideo, VideoPlaybackSession, format_video_time, probe_and_decode_poster,
 };
-use crate::workspace::{PaneId, TabId};
+use crate::workspace::{DocId, PaneId, TabId};
 use folio_core::BlockData;
 use iced::widget::{
     Id, button, column, container, image, mouse_area, opaque, row, slider, space, stack, text,
@@ -59,7 +61,257 @@ fn locate_live_video_block_idx(
     })
 }
 
+fn probe_image_dimensions_on_disk(
+    key: &str,
+    base_dir: Option<&Path>,
+) -> Option<(PathBuf, u32, u32)> {
+    let direct = PathBuf::from(key);
+    let resolved = if direct.is_file() {
+        direct
+    } else {
+        let joined = base_dir?.join(key);
+        if joined.is_file() {
+            joined
+        } else {
+            return None;
+        }
+    };
+    let (w, h) = ::image::image_dimensions(&resolved).ok()?;
+    (w > 0 && h > 0).then_some((resolved, w, h))
+}
+
 impl FolioApp {
+    /// Schedules off-thread image dimension probing so scrolling or opening a document never
+    /// blocks the UI thread on disk I/O or image header decoding.
+    pub(super) fn ensure_image_loaded(&mut self, raw_path: &str, base_dir: Option<&Path>) {
+        let key = raw_path.trim();
+        if key.is_empty()
+            || self.media.image_cache.contains_key(key)
+            || self.media.image_loading.contains(key)
+            || self.media.image_failed.contains(key)
+        {
+            return;
+        }
+        self.spawn_image_probe_batch(vec![key.to_owned()], base_dir.map(Path::to_path_buf));
+    }
+
+    fn spawn_image_probe_batch(&mut self, keys: Vec<String>, base_dir: Option<PathBuf>) {
+        let mut to_load = Vec::with_capacity(keys.len());
+        for key in keys {
+            if self.media.image_loading.insert(key.clone()) {
+                to_load.push(key);
+            }
+        }
+        if to_load.is_empty() {
+            return;
+        }
+        let tx = self.worker_events_tx.clone();
+        if std::thread::Builder::new()
+            .name("folio-image-probe".into())
+            .spawn(move || {
+                for key in to_load {
+                    let loaded = probe_image_dimensions_on_disk(&key, base_dir.as_deref());
+                    let _ = tx.send(WorkerEvent::ImageLoaded { key, loaded });
+                }
+            })
+            .is_err()
+        {
+            let pending: Vec<String> = self.media.image_loading.iter().cloned().collect();
+            for key in pending {
+                self.media.image_loading.remove(&key);
+            }
+        }
+    }
+
+    pub(super) fn handle_image_loaded(
+        &mut self,
+        key: String,
+        loaded: Option<(PathBuf, u32, u32)>,
+    ) -> Task<Message> {
+        self.media.image_loading.remove(&key);
+        let Some((resolved, w, h)) = loaded else {
+            self.media.record_failed_image(key);
+            return Task::none();
+        };
+        let handle = image::Handle::from_path(resolved);
+        let evicted = self.media.insert_cached_image(
+            key.clone(),
+            CachedImage {
+                handle,
+                width: w,
+                height: h,
+            },
+        );
+        let mut next_dims = (**self.services.image_dimensions.load()).clone();
+        if let Some(old_key) = evicted
+            && !self.media.video_cache.contains_key(&old_key)
+        {
+            next_dims.remove(&old_key);
+        }
+        next_dims.insert(key, (w, h));
+        self.services.image_dimensions.store(Arc::new(next_dims));
+        for tab in self.tab_models.values_mut() {
+            tab.images_layout_epoch = tab.images_layout_epoch.saturating_add(1);
+        }
+        if self.settings.panels.outline_open {
+            self.refresh_active_doc_map();
+        }
+        Task::none()
+    }
+
+    pub(super) fn ensure_document_images_loaded(&mut self, doc_id: DocId) {
+        self.ensure_images_loaded_in_range(doc_id, None);
+    }
+
+    /// Lazily loads image dimensions and handles for images in or near the active viewport.
+    pub(super) fn ensure_visible_images_loaded(&mut self) {
+        let Some(doc_id) = self.active_doc_id() else {
+            return;
+        };
+        let Some(vp) = self.active_viewport_blocks() else {
+            return;
+        };
+        self.ensure_images_loaded_in_range(
+            doc_id,
+            Some(vp.start.saturating_sub(64)..(vp.end + 96)),
+        );
+    }
+
+    fn ensure_images_loaded_in_range(
+        &mut self,
+        doc_id: DocId,
+        explicit_range: Option<std::ops::Range<usize>>,
+    ) {
+        let Some(open) = self.documents.get(&doc_id) else {
+            return;
+        };
+        let base_dir = open
+            .path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+        let mut image_paths = Vec::new();
+        let mut seen_images = HashSet::new();
+        let mut video_paths = Vec::new();
+        let mut seen_videos = HashSet::new();
+        open.doc.read(|buf| {
+            let total = buf.block_count();
+            let range = match explicit_range {
+                Some(r) => r.start.min(total)..r.end.min(total),
+                None if total <= VIRTUAL_WINDOW_BLOCK_THRESHOLD => 0..total,
+                None => 0..160.min(total),
+            };
+            for block in buf.iter_blocks(range) {
+                let (trimmed, is_video) = match &block.data {
+                    BlockData::Image { path, .. } => (path.trim(), false),
+                    BlockData::Video { path, .. } => (path.trim(), true),
+                    _ => continue,
+                };
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if is_video
+                    && !self.media.video_cache.contains_key(trimmed)
+                    && !self.media.video_loading.contains(trimmed)
+                    && !self.media.video_failed.contains(trimmed)
+                    && seen_videos.insert(trimmed.to_owned())
+                {
+                    video_paths.push(trimmed.to_owned());
+                } else if !is_video
+                    && !self.media.image_cache.contains_key(trimmed)
+                    && !self.media.image_loading.contains(trimmed)
+                    && !self.media.image_failed.contains(trimmed)
+                    && seen_images.insert(trimmed.to_owned())
+                {
+                    image_paths.push(trimmed.to_owned());
+                }
+            }
+        });
+        if !image_paths.is_empty() {
+            self.spawn_image_probe_batch(image_paths, base_dir.clone());
+        }
+        for p in video_paths {
+            self.ensure_video_loaded(&p, base_dir.as_deref());
+        }
+    }
+
+    fn media_dims_for_block<'a>(&self, data: &'a BlockData) -> Option<(&'a str, (u32, u32), bool)> {
+        match data {
+            BlockData::Image { path, .. } => {
+                let k = path.trim();
+                self.media
+                    .image_cache
+                    .get(k)
+                    .map(|c| (k, (c.width, c.height), false))
+            }
+            BlockData::Video { path, .. } => {
+                let k = path.trim();
+                self.media
+                    .video_cache
+                    .get(k)
+                    .map(|v| (k, (v.meta.width, v.meta.height), true))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn visible_media_for_tab(
+        &self,
+        tab: &LiveTabModel,
+    ) -> (Vec<VisibleImageRect>, Vec<VisibleVideoRect>) {
+        if self.media.image_cache.is_empty() && self.media.video_cache.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        if (tab.last_drawn_scroll_y - tab.scroll_y).abs() < 0.5
+            && (!tab.visible_images.is_empty() || !tab.visible_videos.is_empty())
+        {
+            return (tab.visible_images.to_vec(), tab.visible_videos.to_vec());
+        }
+        let vp_w = tab.last_viewport_width.max(320.0);
+        let vp_h = tab.last_viewport_height.max(240.0);
+        let measure = self.typo.measure_px.min((vp_w - 96.0).max(240.0));
+        let margin_x = ((vp_w - measure) * 0.5).max(48.0);
+        let top_pad = f64::from(crate::render_list::DOCUMENT_TOP_PADDING_PX);
+        tab.doc.read(|doc| {
+            let max_scroll = (doc.total_height() - f64::from(vp_h) + 200.0).max(0.0);
+            let scroll_y = tab.scroll_y.clamp(0.0, max_scroll);
+            let doc_top = (scroll_y - top_pad).max(0.0);
+            let vis = doc.visible_blocks(doc_top, f64::from(vp_h) + 180.0);
+            let mut images = Vec::new();
+            let mut videos = Vec::new();
+            for idx in vis {
+                let Some((key, dims, is_video)) = self.media_dims_for_block(&doc.block(idx).data)
+                else {
+                    continue;
+                };
+                let block_y = (doc.block_y_offset(idx) + top_pad - scroll_y) as f32;
+                let (x, y, width, height) =
+                    compute_image_display_rect(margin_x, measure, block_y, dims.0, dims.1);
+                if is_video {
+                    videos.push(VisibleVideoRect {
+                        block_idx: idx,
+                        block_id: doc.block(idx).id,
+                        path: key.to_owned(),
+                        x,
+                        y,
+                        width,
+                        height,
+                    });
+                } else {
+                    images.push(VisibleImageRect {
+                        block_idx: idx,
+                        path: key.to_owned(),
+                        x,
+                        y,
+                        width,
+                        height,
+                    });
+                }
+            }
+            (images, videos)
+        })
+    }
+
     /// Returns `true` when at least one embedded Video block is actively playing.
     pub fn has_playing_video(&self) -> bool {
         self.media
@@ -139,6 +391,9 @@ impl FolioApp {
         self.services.image_dimensions.store(Arc::new(next_dims));
         for tab in self.tab_models.values_mut() {
             tab.images_layout_epoch = tab.images_layout_epoch.saturating_add(1);
+        }
+        if self.settings.panels.outline_open {
+            self.refresh_active_doc_map();
         }
         Task::none()
     }

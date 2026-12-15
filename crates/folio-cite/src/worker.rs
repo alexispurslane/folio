@@ -63,6 +63,8 @@ pub struct CitationDocOutput {
     pub formatted: FormattedDocumentCitations,
     pub inline_labels: Arc<HashMap<String, String>>,
     pub cited_authors: Arc<HashSet<String>>,
+    /// Precomputed per-cite-key `(first_block_idx, occurrence_count)` so UI drawers read in O(1).
+    pub key_stats: Arc<HashMap<String, (usize, usize)>>,
 }
 
 /// Callback notified when a document's set of cited author tokens changes.
@@ -440,6 +442,7 @@ impl CitationWorker {
         let live_gens = collect_cited_block_gens(&post_snap, &occs);
         let inline_labels = Arc::new(build_inline_labels_map(&occs, &formatted.inline_labels));
         let cited_authors = Arc::new(collect_author_tokens(&library_map));
+        let key_stats = Arc::new(build_citation_key_stats(&occs));
         let prev = self.cache.doc_output(doc_id);
         let (prev_sig, prev_multi) =
             inline_label_summary(&prev.occurrences, &prev.formatted.inline_labels);
@@ -453,6 +456,7 @@ impl CitationWorker {
             formatted,
             inline_labels,
             cited_authors,
+            key_stats,
         });
         self.cache
             .publish_doc(doc_id, Arc::clone(&output), live_gens, labels_changed);
@@ -480,10 +484,35 @@ struct TrackedCitationDoc {
     formatted: FormattedDocumentCitations,
     inline_labels: Arc<HashMap<String, String>>,
     cited_authors: Arc<HashSet<String>>,
+    key_stats: Arc<HashMap<String, (usize, usize)>>,
     published_sig_labels: HashSet<(String, String)>,
     published_has_multi_label: bool,
     last_emitted_usages: Option<Vec<String>>,
     has_published: bool,
+}
+
+impl TrackedCitationDoc {
+    fn new(
+        snapshot: DocumentSnapshot,
+        config: CitationDocConfig,
+        occurrences: Vec<CitationOccurrence>,
+    ) -> Self {
+        Self {
+            buffer_id: snapshot.buffer_id(),
+            doc_version: snapshot.version,
+            snapshot,
+            config,
+            occurrences,
+            formatted: FormattedDocumentCitations::default(),
+            inline_labels: Arc::new(HashMap::new()),
+            cited_authors: Arc::new(HashSet::new()),
+            key_stats: Arc::new(HashMap::new()),
+            published_sig_labels: HashSet::new(),
+            published_has_multi_label: false,
+            last_emitted_usages: None,
+            has_published: false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -529,23 +558,14 @@ impl CitationWorkerLoop {
                         self.reformat_tracked(doc_id, &snap, ReformatOptions::default());
                     }
                 } else {
-                    self.docs.insert(
-                        doc_id,
-                        TrackedCitationDoc {
-                            buffer_id: 0,
-                            doc_version: 0,
-                            snapshot: folio_core::DocumentBuffer::from_markdown("").snapshot(),
-                            config,
-                            occurrences: Vec::new(),
-                            formatted: FormattedDocumentCitations::default(),
-                            inline_labels: Arc::new(HashMap::new()),
-                            cited_authors: Arc::new(HashSet::new()),
-                            published_sig_labels: HashSet::new(),
-                            published_has_multi_label: false,
-                            last_emitted_usages: None,
-                            has_published: false,
-                        },
+                    let mut tracked = TrackedCitationDoc::new(
+                        folio_core::DocumentBuffer::from_markdown("").snapshot(),
+                        config,
+                        Vec::new(),
                     );
+                    tracked.buffer_id = 0;
+                    tracked.doc_version = 0;
+                    self.docs.insert(doc_id, tracked);
                 }
             }
             CitationCmd::SetDefaultConfig(cfg) => {
@@ -662,23 +682,8 @@ impl CitationWorkerLoop {
                 .docs
                 .get(&doc_id)
                 .map_or(default_cfg, |prev| prev.config);
-            self.docs.insert(
-                doc_id,
-                TrackedCitationDoc {
-                    buffer_id: snap.buffer_id(),
-                    doc_version: snap.version,
-                    snapshot: snap.clone(),
-                    config: cfg,
-                    occurrences: new_occs,
-                    formatted: FormattedDocumentCitations::default(),
-                    inline_labels: Arc::new(HashMap::new()),
-                    cited_authors: Arc::new(HashSet::new()),
-                    published_sig_labels: HashSet::new(),
-                    published_has_multi_label: false,
-                    last_emitted_usages: None,
-                    has_published: false,
-                },
-            );
+            self.docs
+                .insert(doc_id, TrackedCitationDoc::new(snap.clone(), cfg, new_occs));
         }
         self.reformat_tracked(
             doc_id,
@@ -709,6 +714,7 @@ impl CitationWorkerLoop {
                     &tracked.occurrences,
                     &tracked.formatted.inline_labels,
                 ));
+                tracked.key_stats = Arc::new(build_citation_key_stats(&tracked.occurrences));
             }
             let live_gens = collect_cited_block_gens(&tracked.snapshot, &tracked.occurrences);
             let out = Arc::new(CitationDocOutput {
@@ -718,6 +724,7 @@ impl CitationWorkerLoop {
                 formatted: tracked.formatted.clone(),
                 inline_labels: Arc::clone(&tracked.inline_labels),
                 cited_authors: Arc::clone(&tracked.cited_authors),
+                key_stats: Arc::clone(&tracked.key_stats),
             });
             self.cache.publish_doc(doc_id, out, live_gens, false);
             if occurrences_changed {
@@ -766,6 +773,7 @@ impl CitationWorkerLoop {
         let cited_authors = Arc::new(collect_author_tokens(&library_map));
         let (new_sig_labels, new_has_multi) =
             inline_label_summary(&tracked.occurrences, &formatted.inline_labels);
+        let key_stats = Arc::new(build_citation_key_stats(&tracked.occurrences));
 
         let formatted_changed = tracked.formatted != formatted;
         let labels_changed = tracked.published_sig_labels != new_sig_labels
@@ -795,6 +803,7 @@ impl CitationWorkerLoop {
         tracked.formatted = formatted.clone();
         tracked.inline_labels = Arc::clone(&inline_labels);
         tracked.cited_authors = Arc::clone(&cited_authors);
+        tracked.key_stats = Arc::clone(&key_stats);
         tracked.published_sig_labels = new_sig_labels;
         tracked.published_has_multi_label = new_has_multi;
         tracked.has_published = true;
@@ -810,6 +819,7 @@ impl CitationWorkerLoop {
             formatted: formatted.clone(),
             inline_labels,
             cited_authors: Arc::clone(&cited_authors),
+            key_stats,
         });
         self.cache
             .publish_doc(doc_id, output, live_gens, labels_changed);
@@ -990,6 +1000,28 @@ pub fn build_inline_labels_map(
     map
 }
 
+/// Precomputes `(first_block_idx, occurrence_count)` per cite key in a single `O(O)` pass
+/// (deduplicating repeated keys within the same inline citation bracket).
+pub fn build_citation_key_stats(
+    occurrences: &[CitationOccurrence],
+) -> HashMap<String, (usize, usize)> {
+    let mut stats: HashMap<String, (usize, usize)> = HashMap::new();
+    for occ in occurrences {
+        let mut seen_in_occ: Vec<&str> = Vec::with_capacity(occ.items.len());
+        for tok in &occ.items {
+            if seen_in_occ.contains(&tok.key.as_str()) {
+                continue;
+            }
+            seen_in_occ.push(tok.key.as_str());
+            stats
+                .entry(tok.key.clone())
+                .and_modify(|(_, count)| *count += 1)
+                .or_insert((occ.block_idx, 1));
+        }
+    }
+    stats
+}
+
 /// Extracts lowercase surname/name tokens from all cited sources for spellcheck suppression.
 pub fn collect_author_tokens(cited_map: &HashMap<String, BookmarkCitation>) -> HashSet<String> {
     let mut authors = HashSet::new();
@@ -1004,4 +1036,33 @@ pub fn collect_author_tokens(cited_map: &HashMap<String, BookmarkCitation>) -> H
         }
     }
     authors
+}
+
+#[cfg(test)]
+mod key_stats_tests {
+    use super::*;
+    use folio_core::{DocumentBuffer, DocumentIndexHub};
+
+    #[test]
+    fn citation_doc_output_precomputes_first_block_and_occurrence_counts_deduped_per_bracket() {
+        let hub = DocumentIndexHub::new();
+        let buf = DocumentBuffer::from_markdown(
+            "Intro.\n\nFirst [@alpha; @alpha] and [@beta].\n\nLater [@alpha].\n",
+        );
+        let shared = SharedDocument::new(1, buf, Arc::clone(&hub));
+        let cache = Arc::new(SharedCitationCache::new());
+        let search_index = Arc::new(ArcSwap::from_pointee(CitationSearchIndex::build(
+            Vec::new(),
+        )));
+        let worker = CitationWorker::spawn(
+            Arc::clone(&cache),
+            search_index,
+            hub.writeback_sender(),
+            CitationDocConfig::default(),
+            CitationWorkerHooks::default(),
+        );
+        let out = worker.flush_sync(1, &shared, CitationDocConfig::default());
+        assert_eq!(out.key_stats.get("alpha").copied(), Some((1, 2)));
+        assert_eq!(out.key_stats.get("beta").copied(), Some((1, 1)));
+    }
 }

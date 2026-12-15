@@ -202,67 +202,69 @@ impl FolioApp {
         let cite_out = self.services.citation_cache.doc_output(doc_id.0);
         let mut formatted = cite_out.formatted.clone();
 
-        let fallback_entries: Vec<(String, String)> = open.doc.read(|doc| {
-            doc.iter_blocks(0..doc.block_count())
-                .filter_map(|b| match &b.data {
-                    BlockData::BibliographyEntry { cite_key, text } => {
-                        Some((cite_key.clone(), text.to_string()))
-                    }
-                    _ => None,
-                })
-                .collect()
-        });
-
-        if formatted.entries.is_empty() && !fallback_entries.is_empty() {
-            formatted = FormattedDocumentCitations {
-                placement: BibliographyPlacement::Bibliography,
-                heading_title: "Works Cited".to_owned(),
-                managed_markdown: String::new(),
-                inline_labels: Vec::new(),
-                inline_markdown_labels: Vec::new(),
-                entries: fallback_entries
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, (cite_key, line))| FormattedBibEntry {
-                        cite_key: cite_key.clone(),
-                        number: idx + 1,
-                        formatted_text: line.clone(),
-                        formatted_markdown: line.clone(),
+        if formatted.entries.is_empty() || records.is_empty() {
+            let fallback_entries: Vec<(String, String)> = open.doc.read(|doc| {
+                doc.iter_blocks(0..doc.block_count())
+                    .filter_map(|b| match &b.data {
+                        BlockData::BibliographyEntry { cite_key, text } => {
+                            Some((cite_key.clone(), text.to_string()))
+                        }
+                        _ => None,
                     })
-                    .collect(),
-            };
-        }
+                    .collect()
+            });
 
-        if records.is_empty() && !fallback_entries.is_empty() {
-            records = fallback_entries
-                .into_iter()
-                .enumerate()
-                .map(|(idx, (cite_key, line))| BookmarkCitation {
-                    id: (idx + 1) as i64,
-                    cite_key,
-                    title: line,
-                    url: String::new(),
-                    folder: String::new(),
-                    firefox_tags: Vec::new(),
-                    authors: Vec::new(),
-                    date: None,
-                    publisher: None,
-                    doi: None,
-                    entry_type: CitationKind::Webpage,
-                    container_title: None,
-                    volume: None,
-                    issue: None,
-                    pages: None,
-                    accessed_at: String::new(),
-                    enriched: false,
-                    used_in_docs: Vec::new(),
-                    is_bookmark: false,
-                    visit_count: 0,
-                    last_visit_secs: 0,
-                    frecency: 0,
-                    source: SourceKind::Bookmark,
-                })
-                .collect();
+            if formatted.entries.is_empty() && !fallback_entries.is_empty() {
+                formatted = FormattedDocumentCitations {
+                    placement: BibliographyPlacement::Bibliography,
+                    heading_title: "Works Cited".to_owned(),
+                    managed_markdown: String::new(),
+                    inline_labels: Vec::new(),
+                    inline_markdown_labels: Vec::new(),
+                    entries: fallback_entries
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, (cite_key, line))| FormattedBibEntry {
+                            cite_key: cite_key.clone(),
+                            number: idx + 1,
+                            formatted_text: line.clone(),
+                            formatted_markdown: line.clone(),
+                        })
+                        .collect(),
+                };
+            }
+
+            if records.is_empty() && !fallback_entries.is_empty() {
+                records = fallback_entries
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, (cite_key, line))| BookmarkCitation {
+                        id: (idx + 1) as i64,
+                        cite_key,
+                        title: line,
+                        url: String::new(),
+                        folder: String::new(),
+                        firefox_tags: Vec::new(),
+                        authors: Vec::new(),
+                        date: None,
+                        publisher: None,
+                        doi: None,
+                        entry_type: CitationKind::Webpage,
+                        container_title: None,
+                        volume: None,
+                        issue: None,
+                        pages: None,
+                        accessed_at: String::new(),
+                        enriched: false,
+                        used_in_docs: Vec::new(),
+                        is_bookmark: false,
+                        visit_count: 0,
+                        last_visit_secs: 0,
+                        frecency: 0,
+                        source: SourceKind::Bookmark,
+                    })
+                    .collect();
+            }
         }
 
         let heading = if formatted.heading_title.is_empty() {
@@ -341,6 +343,9 @@ impl FolioApp {
             }
             BlockExportAction::ExportBibliography { pane_id, format } => {
                 self.overlay.close_block_export_menu();
+                if let Some(doc_id) = self.doc_id_for_pane(pane_id) {
+                    self.ensure_citations_formatted_sync(doc_id);
+                }
                 let default_name = format!("bibliography.{}", format.ext());
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter(format.filter_name(), &[format.ext()])

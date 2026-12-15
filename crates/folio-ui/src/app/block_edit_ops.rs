@@ -141,6 +141,7 @@ impl FolioApp {
             .and_then(|s| s.to_str())
             .unwrap_or("Image")
             .to_owned();
+        self.media.image_failed.remove(path_str.trim());
         self.ensure_image_loaded(&path_str, None);
         Some((path_str, alt))
     }

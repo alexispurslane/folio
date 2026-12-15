@@ -1,18 +1,17 @@
 //! Document lifecycle operations, image caching, and context commands.
 
+use super::autosave_ops::LoadedPathDocument;
 use super::citations_ops::StoreWriteOp;
 use super::doc_export::strip_document_extension;
 use super::{
-    ActiveOverlay, CachedImage, ExportFormat, FolioApp, KillRingPickerState, LeftDrawer, Message,
-    OpenDocument, RightDrawer,
+    ActiveOverlay, ExportFormat, FolioApp, KillRingPickerState, LeftDrawer, Message, OpenDocument,
+    RightDrawer, WorkerEvent,
 };
 use crate::doc_map::{
     DocumentMapCamera, DocumentMapMatches, DocumentMapSource, VIRTUAL_WINDOW_BLOCK_THRESHOLD,
 };
 use crate::doc_widget::{DocumentWidget, LiveTabModel};
-use crate::render_list::{
-    VisibleImageRect, VisibleMetadataRect, VisibleVideoRect, compute_image_display_rect,
-};
+use crate::render_list::VisibleMetadataRect;
 use crate::settings::DocumentCitationSettings;
 use crate::workspace::{DocId, PaneId, SplitAxis, TabId};
 use folio_cite::BookmarkCitation;
@@ -23,12 +22,22 @@ use folio_core::{
 use folio_typo::clamped_frame_typography;
 use iced::Task;
 use iced::clipboard;
-use iced::widget::{Id, image, operation};
+use iced::widget::{Id, operation};
 use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+/// File size threshold above which `open_path_in_pane` runs `fs::read`, SHA-256, and Markdown
+/// parsing on a background thread instead of blocking the UI thread.
+const ASYNC_OPEN_FILE_BYTES: u64 = 512 * 1024;
+
+/// Off-thread loaded document plus sidecar delivered through `WorkerEvent::DocumentLoaded`.
+pub(super) struct AsyncLoadedDocument {
+    pub(super) loaded: LoadedPathDocument,
+    pub(super) sidecar: folio_core::DocumentSidecar,
+}
 
 pub(super) fn pick_open_document_path() -> Option<PathBuf> {
     rfd::FileDialog::new()
@@ -62,6 +71,20 @@ struct OpenDocumentSpec {
     sidecar: folio_core::DocumentSidecar,
 }
 
+fn attach_loaded_sidecar(
+    loaded: LoadedPathDocument,
+    sidecar_dir: &std::path::Path,
+) -> AsyncLoadedDocument {
+    let sidecar = loaded
+        .path
+        .as_deref()
+        .map(|p| {
+            folio_core::load_document_sidecar(sidecar_dir, &folio_core::DocumentKey::for_path(p))
+        })
+        .unwrap_or_default();
+    AsyncLoadedDocument { loaded, sidecar }
+}
+
 impl FolioApp {
     /// Broadcasts one `ActiveSwitch` event on `DocumentIndexHub` so every subscribed worker
     /// (Spelling, Search, Citations, Height Convergence) updates cleanly for the active document.
@@ -90,8 +113,19 @@ impl FolioApp {
     pub(super) fn sync_active_document_views(&mut self) {
         self.spelling.focused_issue_idx = None;
         self.spelling.focused_issue = None;
+        self.spelling.cached_suggestions = None;
         self.ensure_visible_images_loaded();
         self.activate_active_document_on_hub();
+        if let Some(doc_id) = self.active_doc_id() {
+            self.sync_metadata_editors_for_doc(doc_id);
+        }
+        self.refresh_active_focus_filter_cache();
+        if self.is_right_drawer_open(RightDrawer::Entities) {
+            self.refresh_entity_occurrences_cache();
+        }
+        if self.is_left_drawer_open(LeftDrawer::Spelling) {
+            self.refresh_focused_spell_suggestions();
+        }
         if self.settings.panels.outline_open {
             self.refresh_active_outline();
             self.refresh_active_doc_map();
@@ -217,6 +251,22 @@ impl FolioApp {
                 self.doc_map.key = None;
                 self.doc_map.source = Arc::new(DocumentMapSource::empty());
             }
+            if self
+                .doc_map
+                .cached_spell_matches
+                .as_ref()
+                .is_some_and(|(id, _, _)| *id == doc_id)
+            {
+                self.doc_map.cached_spell_matches = None;
+            }
+            if self
+                .media
+                .focus_filter_cache
+                .as_ref()
+                .is_some_and(|c| c.doc_id == doc_id)
+            {
+                self.media.focus_filter_cache = None;
+            }
         }
     }
 
@@ -224,198 +274,6 @@ impl FolioApp {
         if let Some(tab) = self.active_tab_model_mut() {
             tab.selected_blocks.clear();
         }
-    }
-
-    pub(super) fn ensure_image_loaded(
-        &mut self,
-        raw_path: &str,
-        base_dir: Option<&Path>,
-    ) -> Option<(u32, u32)> {
-        let key = raw_path.trim();
-        if key.is_empty() {
-            return None;
-        }
-        if let Some(cached) = self.media.image_cache.get(key) {
-            return Some((cached.width, cached.height));
-        }
-        let direct = PathBuf::from(key);
-        let resolved = if direct.is_file() {
-            direct
-        } else {
-            let dir = base_dir?;
-            let joined = dir.join(key);
-            if joined.is_file() {
-                joined
-            } else {
-                return None;
-            }
-        };
-        let (w, h) = ::image::image_dimensions(&resolved).ok()?;
-        if w == 0 || h == 0 {
-            return None;
-        }
-        let handle = image::Handle::from_path(resolved);
-        let evicted = self.media.insert_cached_image(
-            key.to_owned(),
-            CachedImage {
-                handle,
-                width: w,
-                height: h,
-            },
-        );
-        let mut next_dims = (**self.services.image_dimensions.load()).clone();
-        if let Some(old_key) = evicted
-            && !self.media.video_cache.contains_key(&old_key)
-        {
-            next_dims.remove(&old_key);
-        }
-        next_dims.insert(key.to_owned(), (w, h));
-        self.services.image_dimensions.store(Arc::new(next_dims));
-        Some((w, h))
-    }
-
-    pub(super) fn ensure_document_images_loaded(&mut self, doc_id: DocId) {
-        self.ensure_images_loaded_in_range(doc_id, None);
-    }
-
-    /// Lazily loads image dimensions and handles for images in or near the active viewport.
-    pub(super) fn ensure_visible_images_loaded(&mut self) {
-        let Some(doc_id) = self.active_doc_id() else {
-            return;
-        };
-        let Some(vp) = self.active_viewport_blocks() else {
-            return;
-        };
-        self.ensure_images_loaded_in_range(
-            doc_id,
-            Some(vp.start.saturating_sub(64)..(vp.end + 96)),
-        );
-    }
-
-    fn ensure_images_loaded_in_range(
-        &mut self,
-        doc_id: DocId,
-        explicit_range: Option<std::ops::Range<usize>>,
-    ) {
-        let Some(open) = self.documents.get(&doc_id) else {
-            return;
-        };
-        let base_dir = open
-            .path
-            .as_deref()
-            .and_then(Path::parent)
-            .map(Path::to_path_buf);
-        let mut image_paths = Vec::new();
-        let mut seen_images = HashSet::new();
-        let mut video_paths = Vec::new();
-        let mut seen_videos = HashSet::new();
-        open.doc.read(|buf| {
-            let total = buf.block_count();
-            let range = match explicit_range {
-                Some(r) => r.start.min(total)..r.end.min(total),
-                None if total <= VIRTUAL_WINDOW_BLOCK_THRESHOLD => 0..total,
-                None => 0..160.min(total),
-            };
-            for block in buf.iter_blocks(range) {
-                let (trimmed, is_video) = match &block.data {
-                    BlockData::Image { path, .. } => (path.trim(), false),
-                    BlockData::Video { path, .. } => (path.trim(), true),
-                    _ => continue,
-                };
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if is_video
-                    && !self.media.video_cache.contains_key(trimmed)
-                    && seen_videos.insert(trimmed.to_owned())
-                {
-                    video_paths.push(trimmed.to_owned());
-                } else if !is_video
-                    && !self.media.image_cache.contains_key(trimmed)
-                    && seen_images.insert(trimmed.to_owned())
-                {
-                    image_paths.push(trimmed.to_owned());
-                }
-            }
-        });
-        for p in image_paths {
-            self.ensure_image_loaded(&p, base_dir.as_deref());
-        }
-        for p in video_paths {
-            self.ensure_video_loaded(&p, base_dir.as_deref());
-        }
-    }
-
-    fn media_dims_for_block<'a>(&self, data: &'a BlockData) -> Option<(&'a str, (u32, u32), bool)> {
-        match data {
-            BlockData::Image { path, .. } => {
-                let k = path.trim();
-                self.media.image_cache
-                    .get(k)
-                    .map(|c| (k, (c.width, c.height), false))
-            }
-            BlockData::Video { path, .. } => {
-                let k = path.trim();
-                self.media.video_cache
-                    .get(k)
-                    .map(|v| (k, (v.meta.width, v.meta.height), true))
-            }
-            _ => None,
-        }
-    }
-
-    pub(super) fn visible_media_for_tab(
-        &self,
-        tab: &LiveTabModel,
-    ) -> (Vec<VisibleImageRect>, Vec<VisibleVideoRect>) {
-        if (tab.last_drawn_scroll_y - tab.scroll_y).abs() < 0.5
-            && (!tab.visible_images.is_empty() || !tab.visible_videos.is_empty())
-        {
-            return (tab.visible_images.to_vec(), tab.visible_videos.to_vec());
-        }
-        let vp_w = tab.last_viewport_width.max(320.0);
-        let vp_h = tab.last_viewport_height.max(240.0);
-        let measure = self.typo.measure_px.min((vp_w - 96.0).max(240.0));
-        let margin_x = ((vp_w - measure) * 0.5).max(48.0);
-        let top_pad = f64::from(crate::render_list::DOCUMENT_TOP_PADDING_PX);
-        tab.doc.read(|doc| {
-            let max_scroll = (doc.total_height() - f64::from(vp_h) + 200.0).max(0.0);
-            let scroll_y = tab.scroll_y.clamp(0.0, max_scroll);
-            let doc_top = (scroll_y - top_pad).max(0.0);
-            let vis = doc.visible_blocks(doc_top, f64::from(vp_h) + 180.0);
-            let mut images = Vec::new();
-            let mut videos = Vec::new();
-            for idx in vis {
-                let Some((key, dims, is_video)) = self.media_dims_for_block(&doc.block(idx).data)
-                else {
-                    continue;
-                };
-                let block_y = (doc.block_y_offset(idx) + top_pad - scroll_y) as f32;
-                let (x, y, width, height) =
-                    compute_image_display_rect(margin_x, measure, block_y, dims.0, dims.1);
-                if is_video {
-                    videos.push(VisibleVideoRect {
-                        block_idx: idx,
-                        block_id: doc.block(idx).id,
-                        path: key.to_owned(),
-                        x,
-                        y,
-                        width,
-                        height,
-                    });
-                } else {
-                    images.push(VisibleImageRect {
-                        block_idx: idx,
-                        path: key.to_owned(),
-                        x,
-                        y,
-                        width,
-                        height,
-                    });
-                }
-            }
-            (images, videos)
-        })
     }
 
     /// Resolves the visible `DocumentMetadata` block rect and current payload for `tab`,
@@ -551,9 +409,21 @@ impl FolioApp {
         self.clamp_tab_models_for_doc(id, total_blocks);
         self.record_session_word_delta(old_words, word_count);
         self.record_typed_words(delta_words as u64);
-        self.on_document_edited_for_autosave(id);
-        if self.active_doc_id() == Some(id) {
+        self.sync_after_document_mutation(id);
+        Task::none()
+    }
+
+    fn sync_after_document_mutation(&mut self, doc_id: DocId) {
+        self.on_document_edited_for_autosave(doc_id);
+        self.sync_metadata_editors_for_doc(doc_id);
+        if self.active_doc_id() == Some(doc_id) {
             self.cancel_spell_fix_all_internal(None);
+            self.refresh_active_focus_filter_cache();
+            if self.is_right_drawer_open(RightDrawer::Entities)
+                && self.entities_inspector.selected_entity.is_some()
+            {
+                self.refresh_entity_occurrences_cache();
+            }
             if self.reset_script_only_search_scope_if_prose() {
                 self.recompute_active_search();
             } else {
@@ -563,7 +433,6 @@ impl FolioApp {
                 self.refresh_active_outline();
             }
         }
-        Task::none()
     }
 
     pub(super) fn handle_app_command(&mut self, pid: PaneId, command: EditorCommand) -> Task<Message> {
@@ -678,6 +547,7 @@ impl FolioApp {
         );
         self.register_doc_citation_meta(spec.id);
         self.record_doc_script_baseline(spec.id);
+        self.sync_metadata_editors_for_doc(spec.id);
         shared_doc
     }
 
@@ -717,6 +587,43 @@ impl FolioApp {
             return self.focus_editor();
         }
         let now_ms = self.now_ms();
+        if fs::metadata(&path).is_ok_and(|m| m.len() > ASYNC_OPEN_FILE_BYTES) {
+            if !self.media.file_loading.insert(path.clone()) {
+                return Task::none();
+            }
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file")
+                .to_owned();
+            self.status_toast = format!("Opening {name}…");
+            let autosave_dir = self.autosave_dir.clone();
+            let sidecar_dir = self.sidecar_dir.clone();
+            let bg_path = path.clone();
+            let tx = self.worker_events_tx.clone();
+            if std::thread::Builder::new()
+                .name("folio-file-open".into())
+                .spawn(move || {
+                    let result = super::autosave_ops::load_path_with_autosave_recovery(
+                        &bg_path,
+                        &autosave_dir,
+                        now_ms,
+                    )
+                    .map(|loaded| attach_loaded_sidecar(loaded, &sidecar_dir));
+                    let _ = tx.send(WorkerEvent::DocumentLoaded {
+                        pane_id: pane_id.0,
+                        path: bg_path,
+                        payload: super::worker_events::LoadedFilePayload(Arc::new(Mutex::new(
+                            Some(result),
+                        ))),
+                    });
+                })
+                .is_err()
+            {
+                self.media.file_loading.remove(&path);
+            }
+            return Task::none();
+        }
         let loaded = match super::autosave_ops::load_path_with_autosave_recovery(
             &path,
             &self.autosave_dir,
@@ -728,6 +635,52 @@ impl FolioApp {
                 return Task::none();
             }
         };
+        let sidecar = loaded
+            .path
+            .as_deref()
+            .map(|p| {
+                folio_core::load_document_sidecar(
+                    &self.sidecar_dir,
+                    &folio_core::DocumentKey::for_path(p),
+                )
+            })
+            .unwrap_or_default();
+        self.finish_open_loaded_document(pane_id, path, loaded, sidecar)
+    }
+
+    pub(super) fn handle_document_loaded(
+        &mut self,
+        pane_id: PaneId,
+        path: PathBuf,
+        payload: super::worker_events::LoadedFilePayload,
+    ) -> Task<Message> {
+        self.media.file_loading.remove(&path);
+        let Some(result) = payload.0.lock().ok().and_then(|mut g| g.take()) else {
+            return Task::none();
+        };
+        let target_pane = if self.workspace.tabs_of(pane_id).is_some() {
+            pane_id
+        } else {
+            self.workspace.focused_pane
+        };
+        match result {
+            Ok(AsyncLoadedDocument { loaded, sidecar }) => {
+                self.finish_open_loaded_document(target_pane, path, loaded, sidecar)
+            }
+            Err(err) => {
+                self.status_toast = err;
+                Task::none()
+            }
+        }
+    }
+
+    fn finish_open_loaded_document(
+        &mut self,
+        pane_id: PaneId,
+        path: PathBuf,
+        loaded: LoadedPathDocument,
+        sidecar: folio_core::DocumentSidecar,
+    ) -> Task<Message> {
         let title = loaded.title;
         let open_path = loaded.path;
         let save_state = loaded.autosave_state.tab_save_state();
@@ -743,15 +696,6 @@ impl FolioApp {
                 citation_style: self.settings.citation_style,
                 placement: self.settings.placement,
             });
-        let sidecar = open_path
-            .as_deref()
-            .map(|p| {
-                folio_core::load_document_sidecar(
-                    &self.sidecar_dir,
-                    &folio_core::DocumentKey::for_path(p),
-                )
-            })
-            .unwrap_or_default();
         let shared_doc = self.insert_open_document(OpenDocumentSpec {
             id,
             path: open_path,
@@ -801,6 +745,7 @@ impl FolioApp {
             }
             LeftDrawer::Spelling => {
                 self.refresh_active_doc_map();
+                self.refresh_focused_spell_suggestions();
                 self.focus_editor()
             }
         }
@@ -813,13 +758,36 @@ impl FolioApp {
                 let fav_task = self.refresh_bookmarks_drawer_cache();
                 Task::batch([focus_task, fav_task])
             }
-            RightDrawer::DocumentCitations | RightDrawer::Entities => self.focus_editor(),
+            RightDrawer::DocumentCitations => self.focus_editor(),
+            RightDrawer::Entities => {
+                self.refresh_entity_occurrences_cache();
+                self.focus_editor()
+            }
         }
     }
 
+    fn cached_spell_doc_map_matches(&mut self, doc_id: DocId) -> Arc<DocumentMapMatches> {
+        let rev = self.services.spell_cache.revision().max(1);
+        if let Some((cached_doc, cached_rev, cached)) = &self.doc_map.cached_spell_matches
+            && *cached_doc == doc_id
+            && *cached_rev == rev
+        {
+            return Arc::clone(cached);
+        }
+        let issues = self.services.spell_cache.doc_issues();
+        let built = Arc::new(DocumentMapMatches::from_spell_issues(&issues, rev));
+        self.doc_map.cached_spell_matches = Some((doc_id, rev, Arc::clone(&built)));
+        built
+    }
+
     /// Refreshes the zero-copy SumTree-backed [`DocumentMapSource`] for the active document
-    /// and active [`LeftDrawer`] mode in O(1) (Outline / Search) or O(misspelled issues) (Spelling).
+    /// and active [`LeftDrawer`] mode in O(1) when the left sidebar is open (reusing cached
+    /// spelling `Arc<DocumentMapMatches>` and persistent `Arc<HashMap>` `image_aspects`).
     pub(super) fn refresh_active_doc_map(&mut self) {
+        if !self.settings.panels.outline_open {
+            self.doc_map.key = None;
+            return;
+        }
         let Some((doc_id, doc_handle)) = self
             .active_doc_id()
             .and_then(|id| self.documents.get(&id).map(|open| (id, open.doc.clone())))
@@ -831,73 +799,49 @@ impl FolioApp {
         let snapshot = doc_handle.snapshot();
         let ver = snapshot.version;
 
-        let mut aspects =
-            std::collections::HashMap::with_capacity(self.media.image_cache.len() + self.media.video_cache.len());
-        for (path, cached) in &self.media.image_cache {
-            if cached.height > 0 {
-                let ratio = ((u64::from(cached.width) * 100) / u64::from(cached.height))
-                    .clamp(50, 300) as u16;
-                aspects.insert(path.clone(), ratio);
-            }
-        }
-        for (path, loaded) in &self.media.video_cache {
-            if loaded.meta.height > 0 {
-                let ratio = ((u64::from(loaded.meta.width) * 100) / u64::from(loaded.meta.height))
-                    .clamp(50, 300) as u16;
-                aspects.insert(path.clone(), ratio);
-            }
-        }
         self.doc_map.match_revision = self.doc_map.match_revision.saturating_add(1);
         let rev = self.doc_map.match_revision;
         let spell_active = self.settings.spellcheck_enabled && !self.services.spell_dict.is_empty();
         let (matches, secondary_matches) = match self.settings.left_drawer_tab {
             LeftDrawer::Outline => {
                 let primary = if self.search.matches.is_empty() {
-                    DocumentMapMatches::default()
+                    Arc::new(DocumentMapMatches::default())
                 } else {
-                    DocumentMapMatches::from_search(
+                    Arc::new(DocumentMapMatches::from_search(
                         Arc::clone(&self.search.matches),
                         Arc::clone(&self.search.block_runs),
                         rev,
-                    )
+                    ))
                 };
                 let secondary = if spell_active {
-                    let issues = self.services.spell_cache.doc_issues();
-                    DocumentMapMatches::from_spell_issues(
-                        &issues,
-                        self.services.spell_cache.revision().max(1),
-                    )
+                    self.cached_spell_doc_map_matches(doc_id)
                 } else {
-                    DocumentMapMatches::default()
+                    Arc::new(DocumentMapMatches::default())
                 };
                 (primary, secondary)
             }
             LeftDrawer::Search => (
-                DocumentMapMatches::from_search(
+                Arc::new(DocumentMapMatches::from_search(
                     Arc::clone(&self.search.matches),
                     Arc::clone(&self.search.block_runs),
                     rev,
-                ),
-                DocumentMapMatches::default(),
+                )),
+                Arc::new(DocumentMapMatches::default()),
             ),
             LeftDrawer::Spelling => {
                 let primary = if self.settings.spellcheck_enabled {
-                    let issues = self.services.spell_cache.doc_issues();
-                    DocumentMapMatches::from_spell_issues(
-                        &issues,
-                        self.services.spell_cache.revision().max(1),
-                    )
+                    self.cached_spell_doc_map_matches(doc_id)
                 } else {
-                    DocumentMapMatches::default()
+                    Arc::new(DocumentMapMatches::default())
                 };
-                (primary, DocumentMapMatches::default())
+                (primary, Arc::new(DocumentMapMatches::default()))
             }
         };
         self.doc_map.source = Arc::new(DocumentMapSource {
             snapshot,
-            matches: Arc::new(matches),
-            secondary_matches: Arc::new(secondary_matches),
-            image_aspects: Arc::new(aspects),
+            matches,
+            secondary_matches,
+            image_aspects: Arc::clone(&self.media.image_aspects),
             doc_id: doc_id.0,
             doc_version: ver,
             script_page_body_height_px: f64::from(
@@ -1195,18 +1139,7 @@ impl FolioApp {
         self.prune_stale_video_sessions();
         self.record_session_word_delta(old_words, new_words);
         self.record_typed_words(delta as u64);
-        self.on_document_edited_for_autosave(doc_id);
-        if self.active_doc_id() == Some(doc_id) {
-            self.cancel_spell_fix_all_internal(None);
-            if self.reset_script_only_search_scope_if_prose() {
-                self.recompute_active_search();
-            } else {
-                self.pull_search_cache_after_context_change();
-            }
-            if self.settings.panels.outline_open {
-                self.refresh_active_outline();
-            }
-        }
+        self.sync_after_document_mutation(doc_id);
     }
 
     pub(super) fn record_typed_words(&mut self, delta: u64) {

@@ -13,7 +13,8 @@ mod script;
 pub use matcher::{EntityFocusMatcher, ProseHitRaw, speaker_turn_canonical_name};
 pub use rename::{
     EntityRenameMatch, EntityRenamePlan, TextReplacement, find_entity_prose_mentions,
-    plan_entity_rename, rename_entity_in_metadata, upsert_entity_in_metadata,
+    plan_entity_rename, plan_entity_rename_from_index, prose_mentions_from_entity_stats,
+    rename_entity_in_metadata, upsert_entity_in_metadata,
 };
 pub use script::{
     CharacterStats, LocationStats, ScriptBlockFact, canonical_character_name, parse_scene_heading,
@@ -97,6 +98,8 @@ pub struct EntityStats {
     pub is_explicit: bool,
     pub declared_occurrences: Vec<EntityOccurrence>,
     pub prose_hits: Vec<EntityProseHit>,
+    /// Precomputed sorted, deduplicated union of declared and prose block indices.
+    pub turn_blocks: Arc<[usize]>,
     pub script_character: Option<CharacterStats>,
     pub script_location: Option<LocationStats>,
 }
@@ -112,6 +115,7 @@ impl EntityStats {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct EntityIndexSnapshot {
     pub doc_id: u64,
+    pub doc_version: u64,
     pub revision: u64,
     pub dictionary_fingerprint: u64,
     pub entities: Vec<EntityStats>,
@@ -320,6 +324,7 @@ impl RegistryBuilder {
             is_explicit: true,
             declared_occurrences: Vec::new(),
             prose_hits: Vec::new(),
+            turn_blocks: Arc::from([]),
             script_character: None,
             script_location: None,
         });
@@ -346,6 +351,7 @@ impl RegistryBuilder {
             is_explicit: false,
             declared_occurrences: Vec::new(),
             prose_hits: Vec::new(),
+            turn_blocks: Arc::from([]),
             script_character: None,
             script_location: None,
         });
@@ -361,10 +367,44 @@ struct PassAFold {
     dictionary: Arc<EntityDictionary>,
 }
 
+fn merge_sorted_turn_blocks(
+    declared: &[EntityOccurrence],
+    prose: &[EntityProseHit],
+) -> Arc<[usize]> {
+    let mut out = Vec::with_capacity(declared.len() + prose.len());
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < declared.len() && j < prose.len() {
+        let a = declared[i].block_idx;
+        let b = prose[j].block_idx;
+        let next = if a <= b {
+            i += 1;
+            a
+        } else {
+            j += 1;
+            b
+        };
+        if out.last().copied() != Some(next) {
+            out.push(next);
+        }
+    }
+    for occ in &declared[i..] {
+        if out.last().copied() != Some(occ.block_idx) {
+            out.push(occ.block_idx);
+        }
+    }
+    for hit in &prose[j..] {
+        if out.last().copied() != Some(hit.block_idx) {
+            out.push(hit.block_idx);
+        }
+    }
+    Arc::from(out)
+}
+
 impl PassAFold {
     fn into_snapshot(
         mut self,
         doc_id: u64,
+        doc_version: u64,
         revision: u64,
         pass_b_hits: &[(usize, Vec<ProseHitRaw>)],
     ) -> EntityIndexSnapshot {
@@ -378,8 +418,13 @@ impl PassAFold {
                 }
             }
         }
+        for entity in &mut self.entities {
+            entity.turn_blocks =
+                merge_sorted_turn_blocks(&entity.declared_occurrences, &entity.prose_hits);
+        }
         EntityIndexSnapshot {
             doc_id,
+            doc_version,
             revision,
             dictionary_fingerprint: self.dictionary.fingerprint(),
             entities: self.entities,
@@ -618,6 +663,7 @@ pub fn compute_entity_index_uncached(
     if has_no_entity_sources(snapshot) {
         return EntityIndexSnapshot {
             doc_id,
+            doc_version: snapshot.version(),
             ..EntityIndexSnapshot::default()
         };
     }
@@ -643,7 +689,7 @@ pub fn compute_entity_index_uncached(
             }
         }
     }
-    fold.into_snapshot(doc_id, 0, &pass_b)
+    fold.into_snapshot(doc_id, snapshot.version(), 0, &pass_b)
 }
 
 /// Lock-free readable entity index cache shared between `EntityIndexWorker` and UI readers.
@@ -803,6 +849,7 @@ impl EntityWorkerLoop {
         if has_no_entity_sources(&event.snapshot) {
             let empty = EntityIndexSnapshot {
                 doc_id: event.doc_id,
+                doc_version: event.snapshot.version(),
                 ..EntityIndexSnapshot::default()
             };
             let rev = self.cache.store_snapshot(empty);
@@ -855,7 +902,7 @@ impl EntityWorkerLoop {
                 .fetch_add(1, Ordering::Release);
         }
 
-        let snap = fold.into_snapshot(event.doc_id, 0, &pass_b_hits);
+        let snap = fold.into_snapshot(event.doc_id, event.snapshot.version(), 0, &pass_b_hits);
         let rev = self.cache.store_snapshot(snap);
         self.state = Some(WorkerDocState {
             doc_id: event.doc_id,

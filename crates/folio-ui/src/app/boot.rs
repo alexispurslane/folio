@@ -441,6 +441,7 @@ impl FolioApp {
                 focused_issue_idx: None,
                 focused_issue: None,
                 fix_all_in_flight: None,
+                cached_suggestions: None,
             },
             doc_map: DocMapState::default(),
             media: MediaState::default(),
@@ -503,6 +504,9 @@ impl FolioApp {
         }
         self.refresh_active_doc_map();
         self.sync_metadata_abstract_editors();
+        if self.is_left_drawer_open(super::LeftDrawer::Spelling) {
+            self.refresh_focused_spell_suggestions();
+        }
         if auto_sync_on_boot
             && self.citations_ui.cloud_sync.creds.is_some()
             && self.settings.integrations.firefox_sync_enabled

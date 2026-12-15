@@ -77,6 +77,7 @@ pub use entity_index::{
     LocationStats, PassAFact, PassATag, ProseHitRaw, ScriptBlockFact, SharedEntityIndexCache,
     TextReplacement, canonical_character_name, compute_entity_index_uncached,
     find_entity_prose_mentions, parse_scene_heading, plan_entity_rename,
+    plan_entity_rename_from_index, prose_mentions_from_entity_stats,
     rename_entity_in_metadata, speaker_turn_canonical_name, upsert_entity_in_metadata,
 };
 pub use script_io::{

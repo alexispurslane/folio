@@ -780,11 +780,47 @@ impl FolioApp {
         })
     }
 
+    /// Precomputes and caches up to 3 FST suggestions for the currently focused spelling issue
+    /// keyed by `(word, dict_epoch)` so `view_focused_spelling_section` never runs FST search.
+    pub(super) fn refresh_focused_spell_suggestions(&mut self) {
+        if !self.settings.spellcheck_enabled {
+            self.spelling.cached_suggestions = None;
+            return;
+        }
+        let issues = self.services.spell_cache.doc_issues();
+        if issues.is_empty() {
+            self.spelling.cached_suggestions = None;
+            return;
+        }
+        let idx = self
+            .spelling
+            .focused_issue_idx
+            .filter(|&i| i < issues.len())
+            .unwrap_or(0);
+        let focused = &issues[idx];
+        if focused.kind != SpellIssueKind::Spelling {
+            self.spelling.cached_suggestions = None;
+            return;
+        }
+        let epoch = self.services.spell_worker.dict_epoch();
+        if self
+            .spelling
+            .cached_suggestions
+            .as_ref()
+            .is_some_and(|(w, e, _)| w == &focused.word && *e == epoch)
+        {
+            return;
+        }
+        let suggestions = self.suggest_for_word(&focused.word, 3);
+        self.spelling.cached_suggestions = Some((focused.word.clone(), epoch, suggestions));
+    }
+
     pub(super) fn reconcile_focused_spell_issue(&mut self) {
         let issues = self.services.spell_cache.doc_issues();
         if issues.is_empty() {
             self.spelling.focused_issue_idx = None;
             self.spelling.focused_issue = None;
+            self.spelling.cached_suggestions = None;
             return;
         }
         if let Some(idx) = self.spelling.focused_issue_idx {
@@ -794,6 +830,9 @@ impl FolioApp {
                 let it = &issues[clamped];
                 self.spelling.focused_issue = Some((it.block, it.raw_range.clone()));
             }
+        }
+        if self.is_left_drawer_open(super::LeftDrawer::Spelling) {
+            self.refresh_focused_spell_suggestions();
         }
     }
 
@@ -806,6 +845,7 @@ impl FolioApp {
         self.dismiss_pane_popups();
         self.spelling.focused_issue_idx = Some(idx);
         self.spelling.focused_issue = Some((issue.block, issue.raw_range.clone()));
+        self.refresh_focused_spell_suggestions();
 
         self.navigate_active_tab_to_block(issue.block, issue.raw_range.end, true, |doc, blk, vh| {
             (blk < doc.block_count()).then(|| doc.block_y_offset(blk) - vh * 0.28)

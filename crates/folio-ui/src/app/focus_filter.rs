@@ -1,16 +1,17 @@
 //! Ephemeral per-pane Focus Filter (Entity Focus Pass and Block Flag focus),
 //! caret entity/speaker detection, turn-by-turn stepping, and quiet canvas stepper bar.
 
-use super::{FolioApp, Message};
+use super::{FolioApp, Message, WorkerEvent};
 use crate::kit;
 use crate::render_list::FocusFilter;
-use crate::workspace::PaneId;
+use crate::workspace::{DocId, PaneId};
 use folio_core::{
-    BlockData, BlockFlags, DocPos, DocumentBuffer, EntityFocusMatcher, EntityOccurrenceKind,
-    ScriptElementKind, parse_entity_tags, parse_scene_heading,
+    BlockData, BlockFlags, DocPos, DocumentBuffer, DocumentSnapshot, EntityFocusMatcher,
+    EntityOccurrenceKind, EntityStats, ScriptElementKind, parse_entity_tags, parse_scene_heading,
 };
 use iced::widget::{Id, container, opaque, row, text};
 use iced::{Alignment, Element, Length, Task};
+use std::sync::Arc;
 
 /// Stable semantic widget ID for the floating canvas Focus Filter stepper bar.
 pub const FOCUS_FILTER_BAR_ID: &str = "focus-filter-bar";
@@ -21,21 +22,36 @@ pub const FOCUS_FILTER_NEXT_ID: &str = "focus-filter-next";
 /// Stable semantic widget ID for clearing the active Focus Filter.
 pub const FOCUS_FILTER_CLEAR_ID: &str = "focus-filter-clear";
 
-/// Maximum blocks scanned around the cursor when computing live stepper badge counts in `view()`.
-const VIEW_SCAN_WINDOW_BLOCKS: usize = 8_192;
+/// Maximum blocks scanned synchronously when warming a cold entity fallback cache.
+const COLD_ENTITY_FALLBACK_WINDOW_BLOCKS: usize = 8_192;
+
+/// Maximum blocks scanned synchronously for `FocusFilter::Flags` before offloading off-thread.
+const SYNC_FLAG_SCAN_MAX_BLOCKS: usize = 16_384;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FocusTurn {
+pub(super) struct FocusTurn {
     start: usize,
     end: usize,
     jump_block: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BarUnit {
+pub(super) enum BarUnit {
     Lines,
     Mentions,
     Blocks,
+}
+
+/// Precomputed sorted turns cached for the active pane's `FocusFilter` so `view()` and stepping
+/// never scan the document on every frame.
+#[derive(Debug, Clone)]
+pub(crate) struct FocusFilterCache {
+    pub(super) doc_id: DocId,
+    pub(super) doc_version: u64,
+    pub(super) filter: FocusFilter,
+    pub(super) turns: Arc<[FocusTurn]>,
+    pub(super) count: usize,
+    pub(super) unit: BarUnit,
 }
 
 /// Returns the canonical uppercase speaker name for the dialogue turn containing `block_idx`
@@ -44,24 +60,7 @@ pub(crate) fn speaker_at_block(doc: &DocumentBuffer, block_idx: usize) -> Option
     crate::render_list::speaker_turn_canonical_name(&doc.snapshot(), block_idx)
 }
 
-fn collect_turns_in_range(
-    doc: &DocumentBuffer,
-    range: std::ops::Range<usize>,
-    filter: &FocusFilter,
-) -> (Vec<FocusTurn>, usize, BarUnit) {
-    match filter {
-        FocusFilter::None => (Vec::new(), 0, BarUnit::Blocks),
-        FocusFilter::Entity { canonical_name } => {
-            collect_entity_turns(doc, range, canonical_name)
-        }
-        FocusFilter::Flags(mask) => {
-            let (turns, count) = collect_flag_turns(doc, range, *mask);
-            (turns, count, BarUnit::Blocks)
-        }
-    }
-}
-
-fn collect_entity_turns(
+fn collect_entity_turns_sequential(
     doc: &DocumentBuffer,
     range: std::ops::Range<usize>,
     canonical_name: &str,
@@ -141,30 +140,31 @@ fn collect_entity_turns(
     }
 }
 
-fn collect_flag_turns(
-    doc: &DocumentBuffer,
-    range: std::ops::Range<usize>,
-    mask: BlockFlags,
-) -> (Vec<FocusTurn>, usize) {
-    let total = doc.block_count();
-    let end = range.end.min(total);
-    let mut turns = Vec::new();
-    for i in range.start.min(end)..end {
-        let blk = doc.block(i);
-        let mut flags = doc.block_flags(blk.id);
+fn collect_flag_block_indices(snap: &DocumentSnapshot, mask: BlockFlags) -> Vec<usize> {
+    let mut indices = Vec::new();
+    for (i, blk) in snap.iter_blocks(0..snap.block_count()).enumerate() {
+        let mut flags = snap.block_flags(blk.id);
         if blk.omitted {
             flags = flags.with(BlockFlags::OMITTED);
         }
         if flags.intersects(mask) {
-            turns.push(FocusTurn {
+            indices.push(i);
+        }
+    }
+    indices
+}
+
+fn flag_indices_to_turns(indices: &[usize]) -> Arc<[FocusTurn]> {
+    Arc::from(
+        indices
+            .iter()
+            .map(|&i| FocusTurn {
                 start: i,
                 end: i + 1,
                 jump_block: i,
-            });
-        }
-    }
-    let count = turns.len();
-    (turns, count)
+            })
+            .collect::<Vec<_>>(),
+    )
 }
 
 fn format_flag_filter_label(mask: BlockFlags) -> &'static str {
@@ -195,9 +195,9 @@ fn format_unit_label(count: usize, unit: BarUnit) -> &'static str {
 }
 
 fn current_turn_index(turns: &[FocusTurn], cursor_block: usize) -> Option<usize> {
-    turns
-        .iter()
-        .position(|t| t.start <= cursor_block && cursor_block < t.end)
+    let pos = turns.partition_point(|t| t.start <= cursor_block);
+    let idx = pos.checked_sub(1)?;
+    (cursor_block < turns[idx].end).then_some(idx)
 }
 
 fn next_turn_target(turns: &[FocusTurn], cursor_block: usize, delta: isize) -> Option<usize> {
@@ -213,17 +213,107 @@ fn next_turn_target(turns: &[FocusTurn], cursor_block: usize, delta: isize) -> O
             cur - 1
         }
     } else if delta >= 0 {
-        turns
-            .iter()
-            .position(|t| t.start > cursor_block)
-            .unwrap_or(0)
+        let next = turns.partition_point(|t| t.start <= cursor_block);
+        if next < turns.len() { next } else { 0 }
     } else {
-        turns
-            .iter()
-            .rposition(|t| t.end <= cursor_block)
-            .unwrap_or(turns.len() - 1)
+        let prev = turns.partition_point(|t| t.end <= cursor_block);
+        prev.checked_sub(1).unwrap_or(turns.len() - 1)
     };
     Some(turns[idx].jump_block)
+}
+
+fn turn_jump_block_for_start(doc: &DocumentBuffer, start: usize) -> usize {
+    let total = doc.block_count();
+    if start >= total {
+        return total.saturating_sub(1);
+    }
+    if !matches!(
+        doc.block(start).data,
+        BlockData::Script {
+            kind: ScriptElementKind::Character,
+            ..
+        }
+    ) {
+        return start;
+    }
+    for (offset, blk) in doc.iter_blocks((start + 1)..total).enumerate() {
+        match blk.data {
+            BlockData::Script {
+                kind: ScriptElementKind::Dialogue,
+                ..
+            } => return start + 1 + offset,
+            BlockData::Script {
+                kind: ScriptElementKind::Parenthetical,
+                ..
+            } => continue,
+            _ => break,
+        }
+    }
+    start
+}
+
+fn is_pure_script_speaker(entity: &EntityStats) -> bool {
+    entity.script_character.is_some()
+        && entity.prose_hits.is_empty()
+        && entity
+            .declared_occurrences
+            .iter()
+            .all(|o| o.kind == EntityOccurrenceKind::ScriptCharacter)
+}
+
+fn current_entity_turn_idx(
+    doc: &DocumentBuffer,
+    entity: &EntityStats,
+    turn_starts: &[usize],
+    cur_block: usize,
+) -> Option<usize> {
+    if let Ok(idx) = turn_starts.binary_search(&cur_block) {
+        return Some(idx);
+    }
+    if let Some(ch) = &entity.script_character
+        && speaker_at_block(doc, cur_block).as_deref() == Some(ch.canonical_name.as_str())
+    {
+        return turn_starts
+            .partition_point(|&b| b <= cur_block)
+            .checked_sub(1);
+    }
+    None
+}
+
+fn next_entity_turn_jump(
+    doc: &DocumentBuffer,
+    entity: &EntityStats,
+    cur_block: usize,
+    delta: isize,
+) -> Option<usize> {
+    let turn_starts: &[usize] = if is_pure_script_speaker(entity)
+        && let Some(ch) = &entity.script_character
+    {
+        &ch.character_block_indices
+    } else {
+        &entity.turn_blocks
+    };
+    if turn_starts.is_empty() {
+        return None;
+    }
+    let len = turn_starts.len();
+    let target_idx = if let Some(cur) = current_entity_turn_idx(doc, entity, turn_starts, cur_block)
+    {
+        if delta >= 0 {
+            (cur + 1) % len
+        } else if cur == 0 {
+            len - 1
+        } else {
+            cur - 1
+        }
+    } else if delta >= 0 {
+        let pos = turn_starts.partition_point(|&b| b <= cur_block);
+        if pos < len { pos } else { 0 }
+    } else {
+        let pos = turn_starts.partition_point(|&b| b < cur_block);
+        pos.checked_sub(1).unwrap_or(len - 1)
+    };
+    Some(turn_jump_block_for_start(doc, turn_starts[target_idx]))
 }
 
 impl FolioApp {
@@ -279,18 +369,158 @@ impl FolioApp {
             return self.resolve_entity_focus_name(doc_id, &name);
         }
         let snap = self.services.entity_cache.snapshot();
-        if snap.doc_id == doc_id {
-            for entity in &snap.entities {
-                if entity.prose_hits.iter().any(|h| {
-                    h.block_idx == cur_block
-                        && cur_offset >= h.range.start
-                        && cur_offset <= h.range.end
+        if snap.doc_id != doc_id {
+            return None;
+        }
+        snap.entities.iter().find_map(|entity| {
+            let start = entity.prose_hits.partition_point(|h| h.block_idx < cur_block);
+            entity.prose_hits[start..]
+                .iter()
+                .take_while(|h| h.block_idx == cur_block)
+                .any(|h| cur_offset >= h.range.start && cur_offset <= h.range.end)
+                .then(|| entity.canonical_name.clone())
+        })
+    }
+
+    /// Recomputes or dispatches off-thread turn extraction for the active tab's `FocusFilter`
+    /// whenever the filter or document changes, so `view()` never scans document blocks.
+    pub(super) fn refresh_active_focus_filter_cache(&mut self) {
+        let Some((doc_id, doc_handle, filter, cur_block)) = self.active_tab_model().map(|tab| {
+            (
+                DocId(tab.doc_id),
+                tab.doc.clone(),
+                tab.focus_filter.clone(),
+                tab.session.cursor.block,
+            )
+        }) else {
+            self.media.focus_filter_cache = None;
+            self.media.focus_filter_in_flight = None;
+            return;
+        };
+
+        match &filter {
+            FocusFilter::None => {
+                self.media.focus_filter_cache = None;
+                self.media.focus_filter_in_flight = None;
+            }
+            FocusFilter::Entity { canonical_name } => {
+                let snap = self.services.entity_cache.snapshot();
+                if snap.doc_id == doc_id.0 && self.services.entity_cache.revision() > 0 {
+                    self.media.focus_filter_cache = None;
+                    self.media.focus_filter_in_flight = None;
+                    return;
+                }
+                let doc_version = doc_handle.read(DocumentBuffer::version);
+                if self.media.focus_filter_cache.as_ref().is_some_and(|c| {
+                    c.doc_id == doc_id && c.doc_version == doc_version && c.filter == filter
                 }) {
-                    return Some(entity.canonical_name.clone());
+                    return;
+                }
+                let (turns, count, unit) = doc_handle.read(|doc| {
+                    let total = doc.block_count();
+                    let range = if total <= COLD_ENTITY_FALLBACK_WINDOW_BLOCKS {
+                        0..total
+                    } else {
+                        let half = COLD_ENTITY_FALLBACK_WINDOW_BLOCKS / 2;
+                        let lo = cur_block.saturating_sub(half);
+                        lo..(lo + COLD_ENTITY_FALLBACK_WINDOW_BLOCKS).min(total)
+                    };
+                    collect_entity_turns_sequential(doc, range, canonical_name)
+                });
+                self.media.focus_filter_cache = Some(FocusFilterCache {
+                    doc_id,
+                    doc_version,
+                    filter,
+                    turns: Arc::from(turns),
+                    count,
+                    unit,
+                });
+            }
+            FocusFilter::Flags(mask) => {
+                let snap = doc_handle.snapshot();
+                let doc_version = snap.version;
+                if self.media.focus_filter_cache.as_ref().is_some_and(|c| {
+                    c.doc_id == doc_id && c.doc_version == doc_version && c.filter == filter
+                }) {
+                    return;
+                }
+                if snap.block_count() <= SYNC_FLAG_SCAN_MAX_BLOCKS {
+                    let indices = collect_flag_block_indices(&snap, *mask);
+                    let count = indices.len();
+                    self.media.focus_filter_in_flight = None;
+                    self.media.focus_filter_cache = Some(FocusFilterCache {
+                        doc_id,
+                        doc_version,
+                        filter,
+                        turns: flag_indices_to_turns(&indices),
+                        count,
+                        unit: BarUnit::Blocks,
+                    });
+                    return;
+                }
+                self.media.focus_filter_seq = self.media.focus_filter_seq.wrapping_add(1).max(1);
+                let seq = self.media.focus_filter_seq;
+                self.media.focus_filter_in_flight = Some(seq);
+                let mask_val = *mask;
+                let tx = self.worker_events_tx.clone();
+                if std::thread::Builder::new()
+                    .name("folio-flag-focus".into())
+                    .spawn(move || {
+                        let indices = collect_flag_block_indices(&snap, mask_val);
+                        let _ = tx.send(WorkerEvent::FocusFilterTurnsReady {
+                            seq,
+                            doc_id: doc_id.0,
+                            doc_version,
+                            mask_bits: mask_val.bits(),
+                            turns: Arc::from(indices),
+                        });
+                    })
+                    .is_err()
+                {
+                    self.media.focus_filter_in_flight = None;
                 }
             }
         }
-        None
+    }
+}
+
+pub(super) struct FocusFilterTurnsReadyPayload {
+    pub(super) seq: u64,
+    pub(super) doc_id: u64,
+    pub(super) doc_version: u64,
+    pub(super) mask_bits: u32,
+    pub(super) turns: Arc<[usize]>,
+}
+
+impl FolioApp {
+    pub(super) fn handle_focus_filter_turns_ready(
+        &mut self,
+        payload: FocusFilterTurnsReadyPayload,
+    ) -> Task<Message> {
+        let FocusFilterTurnsReadyPayload {
+            seq,
+            doc_id,
+            doc_version,
+            mask_bits,
+            turns,
+        } = payload;
+        if self.media.focus_filter_in_flight == Some(seq) {
+            self.media.focus_filter_in_flight = None;
+        }
+        if seq != self.media.focus_filter_seq {
+            return Task::none();
+        }
+        let filter = FocusFilter::Flags(BlockFlags::from_bits(mask_bits));
+        let count = turns.len();
+        self.media.focus_filter_cache = Some(FocusFilterCache {
+            doc_id: DocId(doc_id),
+            doc_version,
+            filter,
+            turns: flag_indices_to_turns(&turns),
+            count,
+            unit: BarUnit::Blocks,
+        });
+        Task::none()
     }
 
     pub(super) fn update_focus_filter(&mut self, message: Message) -> Task<Message> {
@@ -312,6 +542,7 @@ impl FolioApp {
                 if let Some(tab) = self.active_tab_model_mut() {
                     tab.focus_filter = normalized.clone();
                 }
+                self.refresh_active_focus_filter_cache();
                 if let FocusFilter::Entity { canonical_name } = normalized {
                     self.status_toast = format!("Focusing {canonical_name}");
                 }
@@ -321,6 +552,8 @@ impl FolioApp {
                 if let Some(tab) = self.active_tab_model_mut() {
                     tab.focus_filter = FocusFilter::None;
                 }
+                self.media.focus_filter_cache = None;
+                self.media.focus_filter_in_flight = None;
                 self.status_toast = "Cleared focus filter".into();
                 self.focus_editor()
             }
@@ -336,6 +569,7 @@ impl FolioApp {
                         canonical_name: canonical_name.clone(),
                     };
                 }
+                self.refresh_active_focus_filter_cache();
                 self.status_toast = format!("Focusing {canonical_name}");
                 self.focus_editor()
             }
@@ -348,30 +582,66 @@ impl FolioApp {
     }
 
     fn step_active_focus_filter(&mut self, delta: isize) {
-        let Some(tab) = self.active_tab_model_mut() else {
+        let Some((doc_id, filter, cur_block, doc_handle, last_vp_h)) =
+            self.active_tab_model().map(|tab| {
+                (
+                    tab.doc_id,
+                    tab.focus_filter.clone(),
+                    tab.session.cursor.block,
+                    tab.doc.clone(),
+                    tab.last_viewport_height,
+                )
+            })
+        else {
             return;
         };
-        if tab.focus_filter.is_none() {
+        if filter.is_none() {
             return;
         }
-        let filter = tab.focus_filter.clone();
-        let cur_block = tab.session.cursor.block;
-        let doc_handle = tab.doc.clone();
+        let jump_block = match &filter {
+            FocusFilter::None => None,
+            FocusFilter::Entity { canonical_name } => {
+                let snap = self.services.entity_cache.snapshot();
+                if snap.doc_id == doc_id && self.services.entity_cache.revision() > 0 {
+                    snap.find_entity(canonical_name).and_then(|entity| {
+                        doc_handle.read(|doc| next_entity_turn_jump(doc, entity, cur_block, delta))
+                    })
+                } else {
+                    self.refresh_active_focus_filter_cache();
+                    self.media
+                        .focus_filter_cache
+                        .as_ref()
+                        .filter(|c| c.doc_id == DocId(doc_id) && c.filter == filter)
+                        .and_then(|c| next_turn_target(&c.turns, cur_block, delta))
+                }
+            }
+            FocusFilter::Flags(_) => {
+                self.refresh_active_focus_filter_cache();
+                self.media
+                    .focus_filter_cache
+                    .as_ref()
+                    .filter(|c| c.doc_id == DocId(doc_id) && c.filter == filter)
+                    .and_then(|c| next_turn_target(&c.turns, cur_block, delta))
+            }
+        };
+        let Some(jump) = jump_block else {
+            return;
+        };
         let target = doc_handle.read(|doc| {
-            let (turns, _, _) = collect_turns_in_range(doc, 0..doc.block_count(), &filter);
-            let jump = next_turn_target(&turns, cur_block, delta)?;
-            let vh = f64::from(tab.last_viewport_height.max(160.0));
+            let vh = f64::from(last_vp_h.max(160.0));
             let max_scroll = (doc.total_height() - vh + 200.0).max(0.0);
             let target_y = (doc.block_y_offset(jump) - vh * 0.28).clamp(0.0, max_scroll);
-            Some((doc.clamp_pos(DocPos::new(jump, 0)), target_y))
+            (doc.clamp_pos(DocPos::new(jump, 0)), target_y)
         });
-        if let Some((pos, scroll_y)) = target {
-            tab.session.cursor = pos;
+        if let Some(tab) = self.active_tab_model_mut() {
+            tab.session.cursor = target.0;
             tab.session.clear_selection();
             tab.session.reset_kill_yank_chain();
             tab.active_word_ghost = None;
-            tab.scroll_y = scroll_y;
+            tab.scroll_y = target.1;
         }
+        self.ensure_visible_images_loaded();
+        self.recenter_convergence_for_viewport();
     }
 
     /// Quiet floating top-center stepper bar mounted over the focused pane only while a
@@ -453,22 +723,15 @@ impl FolioApp {
         cur_block: usize,
     ) -> Option<(usize, usize, usize, BarUnit)> {
         let snap = self.services.entity_cache.snapshot();
-        if snap.doc_id != tab.doc_id
-            || self.services.entity_worker.has_pending_work()
-            || self.services.entity_cache.revision() == 0
-        {
+        if snap.doc_id != tab.doc_id || self.services.entity_cache.revision() == 0 {
             return None;
         }
         let Some(entity) = snap.find_entity(canonical_name) else {
             return Some((0, 0, 0, BarUnit::Mentions));
         };
-        let pure_script_speaker = entity.script_character.is_some()
-            && entity.prose_hits.is_empty()
-            && entity
-                .declared_occurrences
-                .iter()
-                .all(|o| o.kind == EntityOccurrenceKind::ScriptCharacter);
-        if pure_script_speaker && let Some(ch) = &entity.script_character {
+        if is_pure_script_speaker(entity)
+            && let Some(ch) = &entity.script_character
+        {
             let turns = ch.character_block_indices.len();
             let count = if ch.line_count > 0 {
                 ch.line_count
@@ -491,21 +754,15 @@ impl FolioApp {
             return Some((turns, cur_1based, count, BarUnit::Lines));
         }
 
-        let mut turn_blocks: Vec<usize> = entity
-            .declared_occurrences
-            .iter()
-            .map(|o| o.block_idx)
-            .chain(entity.prose_hits.iter().map(|h| h.block_idx))
-            .collect();
-        turn_blocks.sort_unstable();
-        turn_blocks.dedup();
+        let turn_blocks = &entity.turn_blocks;
         let turns = turn_blocks.len();
-        let count = (entity.declared_occurrences.len() + entity.prose_hits.len()).max(turns);
+        let count = entity.total_mentions().max(turns);
         if turns == 0 {
             return Some((0, 0, 0, BarUnit::Mentions));
         }
-        let cur_1based = turn_blocks
-            .binary_search(&cur_block)
+        let cur_1based = tab
+            .doc
+            .read(|doc| current_entity_turn_idx(doc, entity, turn_blocks, cur_block))
             .map_or(1, |idx| idx + 1);
         Some((turns, cur_1based, count, BarUnit::Mentions))
     }
@@ -521,23 +778,24 @@ impl FolioApp {
         {
             return cached;
         }
-        let (turns, count, unit) = tab.doc.read(|doc| {
-            let total = doc.block_count();
-            let range = if total <= VIEW_SCAN_WINDOW_BLOCKS {
-                0..total
+        if let Some(cache) = self
+            .media
+            .focus_filter_cache
+            .as_ref()
+            .filter(|c| c.doc_id == DocId(tab.doc_id) && &c.filter == filter)
+        {
+            let total_turns = cache.turns.len();
+            let current_1based = if total_turns == 0 {
+                0
             } else {
-                let half = VIEW_SCAN_WINDOW_BLOCKS / 2;
-                let lo = cur_block.saturating_sub(half);
-                lo..(lo + VIEW_SCAN_WINDOW_BLOCKS).min(total)
+                current_turn_index(&cache.turns, cur_block).map_or(1, |idx| idx + 1)
             };
-            collect_turns_in_range(doc, range, filter)
-        });
-        let total_turns = turns.len();
-        let current_1based = if total_turns == 0 {
-            0
-        } else {
-            current_turn_index(&turns, cur_block).map_or(1, |idx| idx + 1)
+            return (total_turns, current_1based, cache.count, cache.unit);
+        }
+        let unit = match filter {
+            FocusFilter::Entity { .. } => BarUnit::Mentions,
+            FocusFilter::Flags(_) | FocusFilter::None => BarUnit::Blocks,
         };
-        (total_turns, current_1based, count, unit)
+        (0, 0, 0, unit)
     }
 }

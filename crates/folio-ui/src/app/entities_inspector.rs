@@ -10,9 +10,10 @@ use crate::kit::{self, SegmentOption};
 use crate::render_list::FocusFilter;
 use crate::workspace::{DocId, PaneId};
 use folio_core::{
-    DocumentMetadata, EditOrigin, EntityCategory, EntityEntry, EntityOccurrenceKind,
-    EntityRenameMatch, EntityStats, canonical_character_name, find_entity_prose_mentions,
-    plan_entity_rename, upsert_entity_in_metadata,
+    DocumentBuffer, DocumentMetadata, EditOrigin, EntityCategory, EntityEntry,
+    EntityOccurrenceKind, EntityRenameMatch, EntityStats, canonical_character_name,
+    find_entity_prose_mentions, plan_entity_rename, plan_entity_rename_from_index,
+    prose_mentions_from_entity_stats, upsert_entity_in_metadata,
 };
 use folio_typo::screenplay_page_body_height_px;
 use iced::widget::{Id, button, column, container, row, scrollable, space, text};
@@ -75,6 +76,20 @@ impl EntityFilter {
     }
 }
 
+/// Maximum blocks scanned synchronously when `entity_cache` is cold or stale during Edit/Rename.
+const SYNC_COLD_ENTITY_SCAN_MAX_BLOCKS: usize = 4_096;
+
+/// Payload returned when off-thread Semantic Rename planning finishes for a huge document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AsyncRenamePlanPayload {
+    pub(super) doc_id: DocId,
+    pub(super) expected_version: u64,
+    pub(super) old_canonical: String,
+    pub(super) new_name: String,
+    pub(super) entry: EntityEntry,
+    pub(super) replacements: Vec<folio_core::TextReplacement>,
+}
+
 /// Typed actions routed to the Entities Inspector and EditEntity modal owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EntitiesInspectorAction {
@@ -92,14 +107,30 @@ pub enum EntitiesInspectorAction {
     ClearProseMentions,
     SaveEntity,
     CancelEdit,
+    ProseMentionsLoaded {
+        doc_id: DocId,
+        canonical: String,
+        rows: Vec<ProseMentionRow>,
+    },
+    RenamePlanReady(Box<AsyncRenamePlanPayload>),
 }
 
 /// One deduplicated plain-prose (or screenplay `Action`) block row in the opt-in rename review list.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ProseMentionRow {
+pub struct ProseMentionRow {
     pub(super) block_idx: usize,
     pub(super) match_count: usize,
     pub(super) snippet: String,
+}
+
+/// Pre-merged top-`MAX_RENDERED_OCCURRENCE_ROWS` occurrence previews cached for the selected entity.
+#[derive(Debug, Clone)]
+pub(super) struct CachedEntityOccurrences {
+    pub(super) doc_id: DocId,
+    pub(super) entity_key: String,
+    pub(super) entity_revision: u64,
+    pub(super) doc_version: u64,
+    pub(super) rows: Vec<(usize, &'static str, String)>,
 }
 
 /// Ephemeral modal state while centered `ActiveOverlay::EditEntity` is open.
@@ -122,6 +153,7 @@ pub struct EditEntityModalState {
 pub(crate) struct EntitiesInspectorState {
     pub(super) filter: EntityFilter,
     pub(super) selected_entity: Option<String>,
+    pub(super) cached_occurrences: Option<CachedEntityOccurrences>,
 }
 
 fn group_prose_mentions_by_block(matches: Vec<EntityRenameMatch>) -> Vec<ProseMentionRow> {
@@ -212,6 +244,80 @@ fn category_button_id(cat: EntityCategory) -> &'static str {
     }
 }
 
+fn declared_occurrence_label(kind: &EntityOccurrenceKind) -> &'static str {
+    match kind {
+        EntityOccurrenceKind::EntityTag { .. } => "Tag",
+        EntityOccurrenceKind::ScriptCharacter => "Cue",
+        EntityOccurrenceKind::ScriptSceneHeading => "Scene",
+    }
+}
+
+/// Merges sorted `declared_occurrences` and `prose_hits` in `O(limit)` without sorting all hits.
+fn collect_top_entity_occurrences(
+    entity: &EntityStats,
+    limit: usize,
+) -> Vec<(usize, &'static str)> {
+    let declared = &entity.declared_occurrences;
+    let prose = &entity.prose_hits;
+    let mut out: Vec<(usize, &'static str)> = Vec::with_capacity(limit.min(declared.len() + prose.len()));
+    let (mut i, mut j) = (0usize, 0usize);
+    while out.len() < limit && (i < declared.len() || j < prose.len()) {
+        let take_declared = match (declared.get(i), prose.get(j)) {
+            (Some(d), Some(p)) => d.block_idx <= p.block_idx,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        let item = if take_declared {
+            let occ = &declared[i];
+            i += 1;
+            (occ.block_idx, declared_occurrence_label(&occ.kind))
+        } else {
+            let hit = &prose[j];
+            j += 1;
+            (hit.block_idx, "Prose")
+        };
+        if out.last().copied() != Some(item) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn spawn_async_rename_plan(
+    doc_id: DocId,
+    snap: folio_core::DocumentSnapshot,
+    old_canonical: String,
+    new_name: String,
+    extras: (EntityEntry, std::collections::HashSet<usize>),
+) -> Task<Message> {
+    let (entry, selected_prose) = extras;
+    let expected_version = snap.version;
+    let old_bg = old_canonical.clone();
+    let new_bg = new_name.clone();
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                plan_entity_rename(&snap, &old_bg, &new_bg, &selected_prose).text_replacements
+            })
+            .await
+            .unwrap_or_default()
+        },
+        move |replacements| {
+            Message::EntitiesInspector(EntitiesInspectorAction::RenamePlanReady(Box::new(
+                AsyncRenamePlanPayload {
+                    doc_id,
+                    expected_version,
+                    old_canonical: old_canonical.clone(),
+                    new_name: new_name.clone(),
+                    entry: entry.clone(),
+                    replacements,
+                },
+            )))
+        },
+    )
+}
+
 fn detect_caret_tag_or_speaker(
     doc: &folio_core::DocumentBuffer,
     cur_block: usize,
@@ -241,17 +347,65 @@ impl FolioApp {
         matches!(self.overlay, ActiveOverlay::EditEntity(_))
     }
 
-    fn occurrence_block_preview(&self, block_idx: usize) -> String {
-        let Some(open) = self.active_document() else {
-            return String::new();
+    /// Refreshes the cached top-80 occurrence preview rows for the currently selected entity
+    /// under a single `open.doc.read(...)` lock so `view_entity_occurrences` never sorts or locks.
+    pub(super) fn refresh_entity_occurrences_cache(&mut self) {
+        let Some(doc_id) = self.active_doc_id() else {
+            self.entities_inspector.cached_occurrences = None;
+            return;
         };
-        open.doc.read(|doc| {
-            if block_idx < doc.block_count() {
-                truncate(doc.block_text(block_idx).trim(), 30)
-            } else {
-                String::new()
-            }
-        })
+        let Some(selected) = self.entities_inspector.selected_entity.clone() else {
+            self.entities_inspector.cached_occurrences = None;
+            return;
+        };
+        let Some(open) = self.documents.get(&doc_id) else {
+            self.entities_inspector.cached_occurrences = None;
+            return;
+        };
+        let snap = self.services.entity_cache.snapshot();
+        if snap.doc_id != doc_id.0 {
+            self.entities_inspector.cached_occurrences = None;
+            return;
+        }
+        let rev = self.services.entity_cache.revision();
+        let doc_version = open.doc.read(DocumentBuffer::version);
+        if self.entities_inspector.cached_occurrences.as_ref().is_some_and(|c| {
+            c.doc_id == doc_id
+                && c.entity_revision == rev
+                && c.doc_version == doc_version
+                && c.entity_key.eq_ignore_ascii_case(&selected)
+        }) {
+            return;
+        }
+        let Some(entity) = snap.find_entity(&selected).or_else(|| {
+            snap.entities
+                .iter()
+                .find(|e| e.canonical_name.eq_ignore_ascii_case(&selected))
+        }) else {
+            self.entities_inspector.cached_occurrences = None;
+            return;
+        };
+        let top = collect_top_entity_occurrences(entity, MAX_RENDERED_OCCURRENCE_ROWS);
+        let rows = open.doc.read(|doc| {
+            let total = doc.block_count();
+            top.into_iter()
+                .map(|(block_idx, kind_label)| {
+                    let preview = if block_idx < total {
+                        truncate(doc.block_text(block_idx).trim(), 30)
+                    } else {
+                        String::new()
+                    };
+                    (block_idx, kind_label, preview)
+                })
+                .collect()
+        });
+        self.entities_inspector.cached_occurrences = Some(CachedEntityOccurrences {
+            doc_id,
+            entity_key: entity.canonical_name.clone(),
+            entity_revision: rev,
+            doc_version,
+            rows,
+        });
     }
 
     /// Returns `true` in `O(1)` when the active document contains at least one screenplay block.
@@ -262,6 +416,7 @@ impl FolioApp {
 
     pub(super) fn clear_entities_inspector_transient(&mut self) {
         self.overlay.close_edit_entity();
+        self.entities_inspector.cached_occurrences = None;
     }
 
     /// Selects `entity_name` and opens the Right Inspector `Entities` tab when the user clicks
@@ -294,6 +449,7 @@ impl FolioApp {
         self.entities_inspector.selected_entity = Some(resolved);
         self.settings.panels.right_panel_open = true;
         self.settings.right_drawer_tab = RightDrawer::Entities;
+        self.refresh_entity_occurrences_cache();
         self.persist_settings();
         Task::none()
     }
@@ -322,6 +478,7 @@ impl FolioApp {
                 } else {
                     self.entities_inspector.selected_entity = name;
                 }
+                self.refresh_entity_occurrences_cache();
                 Task::none()
             }
             EntitiesInspectorAction::OpenAdd => self.open_add_entity_modal(),
@@ -376,6 +533,22 @@ impl FolioApp {
             EntitiesInspectorAction::CancelEdit => {
                 self.overlay.close_edit_entity();
                 self.focus_editor()
+            }
+            EntitiesInspectorAction::ProseMentionsLoaded {
+                doc_id,
+                canonical,
+                rows,
+            } => {
+                if let Some(ed) = self.overlay.as_edit_entity_mut()
+                    && ed.doc_id == doc_id
+                    && ed.old_canonical.as_deref() == Some(canonical.as_str())
+                {
+                    ed.prose_rows = rows;
+                }
+                Task::none()
+            }
+            EntitiesInspectorAction::RenamePlanReady(payload) => {
+                self.apply_async_entity_rename_plan(*payload)
             }
         }
     }
@@ -470,21 +643,153 @@ impl FolioApp {
             .unwrap_or_else(|| found.is_some_and(|e| e.case_sensitive));
         let declared_count = found.map_or(0, |e| e.declared_occurrences.len());
 
-        let mentions = find_entity_prose_mentions(&doc_snap, &canonical);
-        let prose_rows = group_prose_mentions_by_block(mentions);
+        let index_ready = idx_snap.doc_id == doc_id.0 && self.services.entity_cache.revision() > 0;
+        let (prose_rows, bg_task) = if index_ready {
+            let mentions = found
+                .map(|entity| prose_mentions_from_entity_stats(&doc_snap, entity))
+                .unwrap_or_default();
+            (group_prose_mentions_by_block(mentions), Task::none())
+        } else if doc_snap.block_count() <= SYNC_COLD_ENTITY_SCAN_MAX_BLOCKS {
+            let mentions = find_entity_prose_mentions(&doc_snap, &canonical);
+            (group_prose_mentions_by_block(mentions), Task::none())
+        } else {
+            let bg_snap = doc_snap.clone();
+            let bg_canon = canonical.clone();
+            let task = Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        group_prose_mentions_by_block(find_entity_prose_mentions(
+                            &bg_snap, &bg_canon,
+                        ))
+                    })
+                    .await
+                    .unwrap_or_default()
+                },
+                move |rows| {
+                    Message::EntitiesInspector(EntitiesInspectorAction::ProseMentionsLoaded {
+                        doc_id,
+                        canonical: canonical.clone(),
+                        rows,
+                    })
+                },
+            );
+            (Vec::new(), task)
+        };
+
+        let name_for_modal = found
+            .map(|e| e.canonical_name.clone())
+            .or_else(|| meta_entry.map(|e| e.canonical_name.clone()))
+            .unwrap_or_else(|| trimmed.to_owned());
 
         self.open_overlay(ActiveOverlay::EditEntity(Box::new(EditEntityModalState {
             doc_id,
-            old_canonical: Some(canonical.clone()),
+            old_canonical: Some(name_for_modal.clone()),
             declared_count,
-            name_input: canonical,
+            name_input: name_for_modal,
             category,
             aliases_input,
             case_sensitive,
             prose_rows,
             selected_prose_blocks: HashSet::new(),
         })));
-        self.focus_chrome_input(EDIT_ENTITY_NAME_INPUT_ID)
+        Task::batch([self.focus_chrome_input(EDIT_ENTITY_NAME_INPUT_ID), bg_task])
+    }
+
+    fn commit_entity_save(
+        &mut self,
+        doc_id: DocId,
+        old_canonical: Option<&str>,
+        entry: EntityEntry,
+        replacements: (&[folio_core::TextReplacement], Option<u64>),
+    ) -> bool {
+        let (replacements, expected_version) = replacements;
+        let Some(tab) = self.active_tab_model_mut() else {
+            return false;
+        };
+        if DocId(tab.doc_id) != doc_id {
+            return false;
+        }
+        let doc_handle = tab.doc.clone();
+        let snap = doc_handle.snapshot();
+        if expected_version.is_some_and(|ver| snap.version != ver) {
+            self.status_toast = "Document changed during rename; try again".into();
+            return false;
+        }
+        let new_name = entry.canonical_name.clone();
+        let is_rename = old_canonical.is_some_and(|old| old != new_name);
+        let existing_meta = snap.document_metadata();
+        let had_meta_entry = existing_meta.is_some_and(|m| {
+            old_canonical.is_some_and(|old| {
+                m.entities
+                    .iter()
+                    .any(|e| e.canonical_name.eq_ignore_ascii_case(old))
+            })
+        });
+        let needs_metadata = old_canonical.is_none()
+            || had_meta_entry
+            || entry.category != EntityCategory::Character
+            || !entry.aliases.is_empty()
+            || entry.case_sensitive;
+        let next_meta = if needs_metadata {
+            let mut meta = existing_meta
+                .cloned()
+                .unwrap_or_else(DocumentMetadata::default);
+            let _ = upsert_entity_in_metadata(&mut meta, old_canonical, entry);
+            Some(meta)
+        } else {
+            None
+        };
+
+        let edit_count = replacements.len();
+        if !replacements.is_empty() || next_meta.is_some() {
+            doc_handle.edit(EditOrigin::User, |doc| {
+                let out = doc.apply_text_replacements_and_upsert_metadata(
+                    replacements,
+                    next_meta,
+                    tab.session.cursor,
+                );
+                tab.session.cursor = out.new_cursor;
+                tab.session.clear_selection();
+                tab.session.reset_kill_yank_chain();
+                tab.active_word_ghost = None;
+            });
+        }
+
+        if let Some(old_name) = old_canonical
+            && is_rename
+            && let Some(tab) = self.active_tab_model_mut()
+            && let FocusFilter::Entity {
+                ref mut canonical_name,
+            } = tab.focus_filter
+            && (canonical_name.eq_ignore_ascii_case(old_name)
+                || canonical_character_name(canonical_name).0
+                    == canonical_character_name(old_name).0)
+        {
+            *canonical_name = new_name.clone();
+        }
+
+        self.entities_inspector.selected_entity = Some(new_name.clone());
+        self.sync_metadata_editors_for_doc(doc_id);
+        self.mark_document_dirty(doc_id);
+        self.refresh_entity_occurrences_cache();
+        self.status_toast = if let Some(old) = old_canonical
+            && is_rename
+        {
+            format!("Renamed {old} to {new_name} ({edit_count} edits)")
+        } else {
+            format!("Saved entity {new_name}")
+        };
+        true
+    }
+
+    fn apply_async_entity_rename_plan(&mut self, payload: AsyncRenamePlanPayload) -> Task<Message> {
+        let _ = self.commit_entity_save(
+            payload.doc_id,
+            Some(&payload.old_canonical),
+            payload.entry,
+            (&payload.replacements, Some(payload.expected_version)),
+        );
+        self.focus_editor()
     }
 
     fn save_edit_entity(&mut self) -> Task<Message> {
@@ -517,12 +822,9 @@ impl FolioApp {
             case_sensitive: ed.case_sensitive,
         };
 
-        let Some(tab) = self.active_tab_model_mut() else {
+        let Some(snap) = self.active_tab_model().map(|tab| tab.doc.snapshot()) else {
             return Task::none();
         };
-        let doc_handle = tab.doc.clone();
-        let snap = doc_handle.snapshot();
-
         let is_rename = ed
             .old_canonical
             .as_deref()
@@ -530,74 +832,44 @@ impl FolioApp {
         let replacements = if let Some(ref old_name) = ed.old_canonical
             && is_rename
         {
-            plan_entity_rename(&snap, old_name, &new_name, &ed.selected_prose_blocks)
+            let idx_snap = self.services.entity_cache.snapshot();
+            if idx_snap.doc_id == doc_id.0
+                && idx_snap.doc_version == snap.version
+                && self.services.entity_cache.revision() > 0
+            {
+                plan_entity_rename_from_index(
+                    &snap,
+                    &idx_snap,
+                    old_name,
+                    &new_name,
+                    &ed.selected_prose_blocks,
+                )
                 .text_replacements
+            } else if snap.block_count() <= SYNC_COLD_ENTITY_SCAN_MAX_BLOCKS {
+                plan_entity_rename(&snap, old_name, &new_name, &ed.selected_prose_blocks)
+                    .text_replacements
+            } else {
+                let old_owned = old_name.clone();
+                self.status_toast = format!("Planning rename for {old_owned}…");
+                let bg_task = spawn_async_rename_plan(
+                    doc_id,
+                    snap,
+                    old_owned,
+                    new_name,
+                    (entry, ed.selected_prose_blocks),
+                );
+                return Task::batch([self.focus_editor(), bg_task]);
+            }
         } else {
             Vec::new()
         };
 
-        let existing_meta = snap.document_metadata();
-        let had_meta_entry = existing_meta.is_some_and(|m| {
-            ed.old_canonical.as_deref().is_some_and(|old| {
-                m.entities
-                    .iter()
-                    .any(|e| e.canonical_name.eq_ignore_ascii_case(old))
-            })
-        });
-        let needs_metadata = ed.old_canonical.is_none()
-            || had_meta_entry
-            || entry.category != EntityCategory::Character
-            || !entry.aliases.is_empty()
-            || entry.case_sensitive;
-        let next_meta = if needs_metadata {
-            let mut meta = existing_meta
-                .cloned()
-                .unwrap_or_else(DocumentMetadata::default);
-            let _ = upsert_entity_in_metadata(&mut meta, ed.old_canonical.as_deref(), entry);
-            Some(meta)
-        } else {
-            None
-        };
-
-        let edit_count = replacements.len();
-        if !replacements.is_empty() || next_meta.is_some() {
-            doc_handle.edit(EditOrigin::User, |doc| {
-                let out = doc.apply_text_replacements_and_upsert_metadata(
-                    &replacements,
-                    next_meta,
-                    tab.session.cursor,
-                );
-                tab.session.cursor = out.new_cursor;
-                tab.session.clear_selection();
-                tab.session.reset_kill_yank_chain();
-                tab.active_word_ghost = None;
-            });
-        }
-
-        // Keep Entity Focus Pass synchronized when the focused entity was renamed.
-        if let Some(ref old_name) = ed.old_canonical
-            && is_rename
-            && let Some(tab) = self.active_tab_model_mut()
-            && let FocusFilter::Entity {
-                ref mut canonical_name,
-            } = tab.focus_filter
-            && (canonical_name.eq_ignore_ascii_case(old_name)
-                || canonical_character_name(canonical_name).0
-                    == canonical_character_name(old_name).0)
-        {
-            *canonical_name = new_name.clone();
-        }
-
-        self.entities_inspector.selected_entity = Some(new_name.clone());
-        self.sync_metadata_abstract_editors();
-        self.mark_document_dirty(doc_id);
-        self.status_toast = if let Some(old) = ed.old_canonical
-            && is_rename
-        {
-            format!("Renamed {old} to {new_name} ({edit_count} edits)")
-        } else {
-            format!("Saved entity {new_name}")
-        };
+        let _ = self.commit_entity_save(
+            doc_id,
+            ed.old_canonical.as_deref(),
+            entry,
+            (&replacements, None),
+        );
         self.focus_editor()
     }
 
@@ -827,22 +1099,19 @@ impl FolioApp {
 
     fn view_entity_occurrences(&self, entity: &EntityStats) -> Element<'_, Message> {
         let p = self.settings.theme.palette();
-        let mut jumps: Vec<(usize, &'static str)> = Vec::new();
-        for occ in &entity.declared_occurrences {
-            let label = match occ.kind {
-                EntityOccurrenceKind::EntityTag { .. } => "Tag",
-                EntityOccurrenceKind::ScriptCharacter => "Cue",
-                EntityOccurrenceKind::ScriptSceneHeading => "Scene",
-            };
-            jumps.push((occ.block_idx, label));
-        }
-        for hit in &entity.prose_hits {
-            jumps.push((hit.block_idx, "Prose"));
-        }
-        jumps.sort_by_key(|(b, _)| *b);
-        jumps.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        let active_doc = self.active_doc_id();
+        let cached_rows = self
+            .entities_inspector
+            .cached_occurrences
+            .as_ref()
+            .filter(|c| {
+                active_doc == Some(c.doc_id)
+                    && c.entity_key.eq_ignore_ascii_case(&entity.canonical_name)
+            })
+            .map(|c| c.rows.as_slice())
+            .unwrap_or(&[]);
 
-        if jumps.is_empty() {
+        if cached_rows.is_empty() {
             return container(
                 text("No occurrences in document yet.")
                     .size(10.5)
@@ -853,14 +1122,15 @@ impl FolioApp {
         }
 
         let mut col = column![].spacing(2);
-        for (idx, (block_idx, kind_label)) in jumps.into_iter().take(MAX_RENDERED_OCCURRENCE_ROWS).enumerate() {
-            let preview = self.occurrence_block_preview(block_idx);
+        for (idx, (block_idx, kind_label, preview)) in cached_rows.iter().enumerate() {
             let row_btn = button(
                 row![
                     text(format!("B{} · {kind_label}", block_idx + 1))
                         .size(10.0)
                         .color(kit::rgba(p.accent)),
-                    text(preview).size(10.5).color(kit::rgba(p.muted_ink)),
+                    text(preview.as_str())
+                        .size(10.5)
+                        .color(kit::rgba(p.muted_ink)),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
@@ -868,7 +1138,7 @@ impl FolioApp {
             .width(Length::Fill)
             .padding([3, 6])
             .style(move |_, status| kit::nav_item_style(false, status, p))
-            .on_press(Message::JumpToBlock(block_idx));
+            .on_press(Message::JumpToBlock(*block_idx));
 
             col = col.push(
                 container(row_btn)
