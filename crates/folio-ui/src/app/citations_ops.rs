@@ -185,18 +185,15 @@ pub(super) fn open_citation_backend(
             CitationStore::open_in_memory().expect("in-memory SQLite store must initialize")
         });
     let initial_entries = store.list_all_with_usage().unwrap_or_default();
-    let initial_favicons = store.load_all_favicons().unwrap_or_default();
     let words_typed_today = store.words_typed_today().unwrap_or(0);
     let citation_store = Arc::new(Mutex::new(store));
     let search_index = Arc::new(ArcSwap::from_pointee(CitationSearchIndex::build(
         initial_entries,
     )));
     let store_writer = spawn_store_writer(Arc::clone(&citation_store), worker_events_tx.clone());
-    let favicon_handles: HashMap<String, image::Handle> = initial_favicons
-        .into_iter()
-        .take(super::CitationsUiState::MAX_FAVICON_HANDLES)
-        .map(|(dom, bytes)| (dom, image::Handle::from_bytes(bytes)))
-        .collect();
+    // Favicons are loaded lazily from SQLite in `queue_missing_favicons` strictly for domains
+    // surfaced in the Library drawer, autocomplete popup, or citation hover card.
+    let favicon_handles: HashMap<String, image::Handle> = HashMap::new();
     let firefox_watcher = spawn_local_browser_watcher(
         enable_firefox_watcher,
         enable_chrome_watcher,
@@ -304,15 +301,36 @@ pub(super) fn spawn_store_writer(
     tx
 }
 
+async fn load_or_fetch_favicon(
+    client: reqwest::Client,
+    store: Option<Arc<Mutex<CitationStore>>>,
+    dom: String,
+) -> (String, Option<Vec<u8>>) {
+    if let Some(store) = store {
+        let dom_for_db = dom.clone();
+        let cached = tokio::task::spawn_blocking(move || {
+            store
+                .lock()
+                .ok()
+                .and_then(|g| g.load_favicons_for_domains(&[dom_for_db]).ok())
+                .and_then(|map| map.into_values().next())
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(png) = cached {
+            return (dom, Some(png));
+        }
+    }
+    let png = fetch_domain_favicon(&client, &dom).await.ok().flatten();
+    (dom, png)
+}
+
 pub(super) fn apply_doc_usage_batches(
     current: &CitationSearchIndex,
     batches: &[(String, HashSet<String>)],
 ) -> CitationSearchIndex {
-    let mut snap = current.clone();
-    for (doc_tag, key_set) in batches {
-        snap = snap.with_updated_doc_usages(doc_tag, key_set);
-    }
-    snap
+    current.with_updated_doc_usages_batch(batches)
 }
 
 fn collect_autocomplete_hits(
@@ -527,26 +545,53 @@ impl FolioApp {
     }
 
     pub(super) fn queue_missing_favicons(&mut self, domains: Vec<String>) -> Task<Message> {
-        let mut tasks = Vec::new();
+        let mut candidates = Vec::new();
+        let mut seen = HashSet::new();
         for raw_dom in domains {
-            if tasks.len() >= 12 {
-                break;
-            }
             let dom = normalize_domain(&raw_dom);
             if dom.is_empty()
                 || self.citations_ui.favicon_handles.contains_key(&dom)
                 || self.citations_ui.favicon_fetching.contains(&dom)
                 || self.citations_ui.favicon_missing.contains(&dom)
+                || !seen.insert(dom.clone())
             {
+                continue;
+            }
+            candidates.push(dom);
+        }
+        if candidates.is_empty() {
+            return Task::none();
+        }
+
+        // Fast non-blocking SQLite lookup for surfaced domains: if SQLite is uncontended, warm
+        // cached handles immediately with zero network traffic; if busy, fall back off-thread.
+        let cached_from_db = self
+            .citations_ui
+            .store
+            .try_lock()
+            .ok()
+            .map(|guard| guard.load_favicons_for_domains(&candidates).unwrap_or_default());
+        let checked_sqlite = cached_from_db.is_some();
+        if let Some(cached) = cached_from_db {
+            for (dom, bytes) in cached {
+                self.citations_ui
+                    .insert_favicon_handle(dom, image::Handle::from_bytes(bytes));
+            }
+        }
+
+        let mut tasks = Vec::new();
+        for dom in candidates {
+            if tasks.len() >= 12 {
+                break;
+            }
+            if self.citations_ui.favicon_handles.contains_key(&dom) {
                 continue;
             }
             self.citations_ui.favicon_fetching.insert(dom.clone());
             let client = self.citations_ui.favicon_client.clone();
+            let store = (!checked_sqlite).then(|| Arc::clone(&self.citations_ui.store));
             tasks.push(Task::perform(
-                async move {
-                    let png = fetch_domain_favicon(&client, &dom).await.ok().flatten();
-                    (dom, png)
-                },
+                load_or_fetch_favicon(client, store, dom),
                 |(dom, png)| Message::FaviconFetched(dom, png),
             ));
         }

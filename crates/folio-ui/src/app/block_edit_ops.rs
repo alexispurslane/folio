@@ -90,7 +90,7 @@ impl FolioApp {
                     .map_or((self.workspace.focused_pane, 0), |m| {
                         (m.pane_id, m.block_idx)
                     });
-                self.update(Message::BlockMenuDelete(pane_id, fallback_idx))
+                self.dispatch_update(Message::BlockMenuDelete(pane_id, fallback_idx))
             }
             Message::BlockMenuConvert(pane_id, block_idx, target_type) => {
                 if target_type == BlockType::DocumentMetadata {
@@ -303,7 +303,7 @@ impl FolioApp {
             let query = menu.query.clone();
             return match self.resolve_block_picker_submit(pane_id, false, &query, selected) {
                 Some(BlockPickerGridEntry::Single(bt)) => {
-                    self.update(Message::BlockMenuConvert(pane_id, block_idx, bt))
+                    self.dispatch_update(Message::BlockMenuConvert(pane_id, block_idx, bt))
                 }
                 Some(BlockPickerGridEntry::Group(group)) => {
                     open_popover_dropdown(Id::new(group_trigger_id(group)))

@@ -439,12 +439,14 @@ impl FolioApp {
                     cite_key: cite_key.clone(),
                     patch: Box::new(patch),
                 });
-                if self.is_right_drawer_open(RightDrawer::AllBookmarks) {
-                    let _ = self.refresh_bookmarks_drawer_cache();
-                }
+                let fav_task = if self.is_right_drawer_open(RightDrawer::AllBookmarks) {
+                    self.refresh_bookmarks_drawer_cache()
+                } else {
+                    Task::none()
+                };
                 self.status_toast = format!("Enriched scholarly metadata for @{cite_key}");
                 self.services.citation_worker.notify_library_updated();
-                Task::none()
+                fav_task
             }
             Err(err) => {
                 self.status_toast = format!("Offline fallback for @{cite_key}: {err}");
@@ -516,13 +518,15 @@ impl FolioApp {
             cite_key: ed.cite_key.clone(),
             patch: Box::new(patch),
         });
-        if self.is_right_drawer_open(RightDrawer::AllBookmarks) {
-            let _ = self.refresh_bookmarks_drawer_cache();
-        }
+        let fav_task = if self.is_right_drawer_open(RightDrawer::AllBookmarks) {
+            self.refresh_bookmarks_drawer_cache()
+        } else {
+            Task::none()
+        };
         let focus_task = self.focus_editor();
         self.status_toast = format!("Saved citation metadata for @{}", ed.cite_key);
         self.services.citation_worker.notify_library_updated();
-        focus_task
+        Task::batch([focus_task, fav_task])
     }
 
     pub(super) fn update_kill_ring(&mut self, message: Message) -> Task<Message> {

@@ -49,7 +49,7 @@ impl FolioApp {
                 entity_name,
             } => self.inspect_entity_from_canvas(PaneId(pane_id), &entity_name),
             DocumentSignal::BlockDragMoved { window_y, .. } => {
-                self.update(Message::BlockDragMove(window_y))
+                self.dispatch_update(Message::BlockDragMove(window_y))
             }
             DocumentSignal::BlockSelectionMenuRequested {
                 pane_id,
@@ -486,7 +486,7 @@ impl FolioApp {
 
     fn handle_left_released_signal(&mut self, pane_id: PaneId) -> Task<Message> {
         if self.drag.as_block().is_some() {
-            return self.update(Message::BlockDragRelease);
+            return self.dispatch_update(Message::BlockDragRelease);
         }
         let Some(tab) = self.pane_active_tab_mut(pane_id) else {
             return Task::none();

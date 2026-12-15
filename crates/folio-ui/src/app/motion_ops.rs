@@ -4,7 +4,7 @@
 use super::{ActiveOverlay, FolioApp, LeftDrawer, Message, RightDrawer};
 use crate::motion::{FOCUS_VEIL_IDLE_MS, MotionClock, MotionClockInit};
 use crate::settings::AppSettings;
-use crate::workspace::{PaneId, WorkspaceLayout};
+use crate::workspace::{PaneId, PaneNode, WorkspaceLayout};
 use iced::Task;
 use iced::futures::{Stream, stream};
 use std::time::{Duration, Instant};
@@ -65,13 +65,35 @@ pub(super) fn initial_motion_clock(
     })
 }
 
-struct JumpMotionSpec {
+struct JumpVisualSpec {
     pane_id: PaneId,
-    tab_id: u64,
-    from_scroll_y: f64,
-    target_scroll_y: f64,
     prev_block: usize,
     target_block: usize,
+}
+
+fn collect_pane_ids_into(
+    node: &PaneNode,
+    stack: &mut [u64; 16],
+    len: &mut usize,
+    overflow: &mut Vec<u64>,
+) {
+    match node {
+        PaneNode::Leaf { pane_id, .. } => {
+            if overflow.is_empty() && *len < stack.len() {
+                stack[*len] = pane_id.0;
+                *len += 1;
+            } else {
+                if overflow.is_empty() {
+                    overflow.extend_from_slice(&stack[..*len]);
+                }
+                overflow.push(pane_id.0);
+            }
+        }
+        PaneNode::Split { first, second, .. } => {
+            collect_pane_ids_into(first, stack, len, overflow);
+            collect_pane_ids_into(second, stack, len, overflow);
+        }
+    }
 }
 
 impl FolioApp {
@@ -177,14 +199,22 @@ impl FolioApp {
         self.motion
             .set_right_tab_index(right_drawer_slot(self.settings.right_drawer_tab));
 
-        let live_panes: Vec<u64> = self
-            .workspace
-            .pane_ids()
-            .into_iter()
-            .map(|p| p.0)
-            .collect();
-        self.motion
-            .sync_pane_focus(self.workspace.focused_pane.0, &live_panes);
+        if let PaneNode::Leaf { pane_id, .. } = &self.workspace.root {
+            self.motion
+                .sync_pane_focus(self.workspace.focused_pane.0, &[pane_id.0]);
+        } else {
+            let mut stack = [0u64; 16];
+            let mut len = 0usize;
+            let mut overflow = Vec::new();
+            collect_pane_ids_into(&self.workspace.root, &mut stack, &mut len, &mut overflow);
+            let live_panes: &[u64] = if overflow.is_empty() {
+                &stack[..len]
+            } else {
+                &overflow
+            };
+            self.motion
+                .sync_pane_focus(self.workspace.focused_pane.0, live_panes);
+        }
 
         let now_overlay_open = !matches!(self.overlay, ActiveOverlay::None);
         if !was_overlay_open && now_overlay_open {
@@ -254,6 +284,36 @@ impl FolioApp {
         }
     }
 
+    /// Single-owner programmatic jump scroll helper for `tab_id`.
+    ///
+    /// When `animated` is true and motion is enabled, starts a smooth `ScrollGlide` whose completion
+    /// (`apply_scroll_glide_position`) loads newly visible images and re-centers height convergence.
+    /// When non-animated (or when motion snaps immediately), updates `tab.scroll_y` and calls
+    /// `ensure_visible_images_loaded()` and `recenter_convergence_for_viewport()` immediately.
+    pub(super) fn jump_active_pane_to_scroll(
+        &mut self,
+        tab_id: crate::workspace::TabId,
+        target_y: f64,
+        animated: bool,
+    ) {
+        let Some(from_y) = self.tab_models.get(&tab_id).map(|t| t.scroll_y) else {
+            return;
+        };
+        let immediate_y = if animated {
+            self.motion.start_scroll_glide(tab_id.0, from_y, target_y)
+        } else {
+            self.motion.cancel_scroll_glide(Some(tab_id.0));
+            target_y
+        };
+        if let Some(tab) = self.tab_models.get_mut(&tab_id) {
+            tab.scroll_y = immediate_y;
+        }
+        if self.motion.active_scroll_glide().is_none() {
+            self.ensure_visible_images_loaded();
+            self.recenter_convergence_for_viewport();
+        }
+    }
+
     /// Moves the focused pane's cursor to `(block_idx, char_offset)` (clamped if `clamp_block`),
     /// starts smooth glide scrolling toward the target Y returned by `compute_target_y`, and
     /// triggers the marginal landing ink tick + optional reading-lamp fade.
@@ -275,7 +335,6 @@ impl FolioApp {
         };
         let doc_handle = tab.doc.clone();
         let prev_block = tab.session.cursor.block;
-        let from_scroll = tab.scroll_y;
         let mut resolved: Option<(usize, f64)> = None;
         doc_handle.read(|doc| {
             let vh = f64::from(tab.last_viewport_height.max(160.0));
@@ -295,21 +354,16 @@ impl FolioApp {
         let Some((target_block, target_scroll)) = resolved else {
             return;
         };
-        let immediate_y = self.start_jump_motion(JumpMotionSpec {
+        self.trigger_jump_visuals(JumpVisualSpec {
             pane_id,
-            tab_id: tab_id.0,
-            from_scroll_y: from_scroll,
-            target_scroll_y: target_scroll,
             prev_block,
             target_block,
         });
-        if let Some(tab) = self.tab_models.get_mut(&tab_id) {
-            tab.scroll_y = immediate_y;
-        }
+        self.jump_active_pane_to_scroll(tab_id, target_scroll, true);
     }
 
-    /// Triggers smooth glide scrolling + marginal landing ink tick when jumping to `target_block`.
-    fn start_jump_motion(&mut self, spec: JumpMotionSpec) -> f64 {
+    /// Triggers marginal landing ink tick + optional reading-lamp fade when jumping to `target_block`.
+    fn trigger_jump_visuals(&mut self, spec: JumpVisualSpec) {
         self.motion
             .trigger_landing_pulse(spec.pane_id.0, spec.target_block);
         if self.settings.focus_dimming != crate::render_list::FocusDimmingMode::Off
@@ -318,7 +372,5 @@ impl FolioApp {
             self.motion
                 .trigger_focus_lamp(spec.pane_id.0, spec.prev_block, spec.target_block);
         }
-        self.motion
-            .start_scroll_glide(spec.tab_id, spec.from_scroll_y, spec.target_scroll_y)
     }
 }

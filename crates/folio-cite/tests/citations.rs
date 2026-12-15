@@ -864,3 +864,168 @@ fn citation_store_and_search_index_upsert_manual_url_deduplicate_and_unignore() 
     assert_eq!(readded.url, rec.url);
     assert_eq!(store.list_all_with_usage().unwrap().len(), 1);
 }
+
+#[test]
+fn f17_load_favicons_for_domains_returns_only_requested_normalized_domains() {
+    let mut store = CitationStore::open_in_memory().unwrap();
+    store
+        .upsert_domain_favicons(&[
+            ("example.com".into(), vec![1, 2, 3, 4]),
+            ("beta.org".into(), vec![5, 6, 7]),
+            ("unused.net".into(), vec![8, 9]),
+        ])
+        .unwrap();
+
+    let loaded = store
+        .load_favicons_for_domains(&[
+            "https://Example.COM/path".into(),
+            "beta.org".into(),
+            "missing.io".into(),
+            "example.com".into(),
+        ])
+        .unwrap();
+    assert_eq!(loaded.len(), 2);
+    assert_eq!(loaded.get("example.com"), Some(&vec![1, 2, 3, 4]));
+    assert_eq!(loaded.get("beta.org"), Some(&vec![5, 6, 7]));
+    assert!(!loaded.contains_key("unused.net"));
+    assert!(store.load_favicons_for_domains(&[]).unwrap().is_empty());
+}
+
+#[test]
+fn f17_with_updated_doc_usages_batch_matches_sequential_updates() {
+    use std::collections::HashSet;
+
+    let make_entry = |id: i64, key: &str, url: &str| BookmarkCitation {
+        id,
+        cite_key: key.into(),
+        title: format!("Title {key}"),
+        url: url.into(),
+        folder: "Notes".into(),
+        firefox_tags: vec![],
+        authors: vec![],
+        date: None,
+        publisher: None,
+        doi: None,
+        entry_type: CitationKind::Webpage,
+        container_title: None,
+        volume: None,
+        issue: None,
+        pages: None,
+        accessed_at: "2026-12-14".into(),
+        enriched: false,
+        used_in_docs: vec![],
+        is_bookmark: true,
+        visit_count: 1,
+        last_visit_secs: 100,
+        frecency: 100,
+        source: SourceKind::Bookmark,
+    };
+
+    let base = CitationSearchIndex::build(vec![
+        make_entry(1, "alpha", "https://alpha.example"),
+        make_entry(2, "beta", "https://beta.example"),
+        make_entry(3, "gamma", "https://gamma.example"),
+    ]);
+
+    let batches = vec![
+        (
+            "doc-a.md".to_owned(),
+            HashSet::from(["alpha".to_owned(), "beta".to_owned(), "unknown".to_owned()]),
+        ),
+        (
+            "doc-b.md".to_owned(),
+            HashSet::from(["beta".to_owned(), "gamma".to_owned()]),
+        ),
+        ("doc-a.md".to_owned(), HashSet::from(["gamma".to_owned()])),
+    ];
+
+    let batched = base.with_updated_doc_usages_batch(&batches);
+    let mut seq = base.clone();
+    for (doc_tag, keys) in &batches {
+        seq = seq.with_updated_doc_usages(doc_tag, keys);
+    }
+
+    for key in ["alpha", "beta", "gamma"] {
+        assert_eq!(
+            batched.get_by_key(key).map(|e| &e.used_in_docs),
+            seq.get_by_key(key).map(|e| &e.used_in_docs),
+            "mismatch for cite_key {key}"
+        );
+    }
+    assert!(batched.get_by_key("alpha").unwrap().used_in_docs.is_empty());
+    assert_eq!(batched.get_by_key("beta").unwrap().used_in_docs, vec!["doc-b.md"]);
+    assert_eq!(
+        batched.get_by_key("gamma").unwrap().used_in_docs,
+        vec!["doc-a.md", "doc-b.md"]
+    );
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn prop_f17_with_updated_doc_usages_batch_matches_sequential_oracle(
+        batches in proptest::collection::vec(
+            (
+                proptest::sample::select(vec!["d0.md", "d1.md", "d2.md"]),
+                proptest::collection::hash_set(
+                    proptest::sample::select(vec!["k0", "k1", "k2", "k3", "unknown"]),
+                    0..=4,
+                ),
+            ),
+            0..=6,
+        ),
+    ) {
+        let entries: Vec<BookmarkCitation> = (0..4)
+            .map(|i| BookmarkCitation {
+                id: i as i64 + 1,
+                cite_key: format!("k{i}"),
+                title: format!("Title {i}"),
+                url: format!("https://site{i}.example"),
+                folder: "Archive".into(),
+                firefox_tags: vec![],
+                authors: vec![],
+                date: None,
+                publisher: None,
+                doi: None,
+                entry_type: CitationKind::Webpage,
+                container_title: None,
+                volume: None,
+                issue: None,
+                pages: None,
+                accessed_at: "2026-12-14".into(),
+                enriched: false,
+                used_in_docs: vec![],
+                is_bookmark: true,
+                visit_count: 1,
+                last_visit_secs: 100,
+                frecency: 100,
+                source: SourceKind::Bookmark,
+            })
+            .collect();
+        let base = CitationSearchIndex::build(entries);
+        let owned_batches: Vec<(String, std::collections::HashSet<String>)> = batches
+            .into_iter()
+            .map(|(doc, keys)| {
+                (
+                    doc.to_owned(),
+                    keys.into_iter().map(str::to_owned).collect(),
+                )
+            })
+            .collect();
+
+        let batched = base.with_updated_doc_usages_batch(&owned_batches);
+        let mut seq = base.clone();
+        for (doc, keys) in &owned_batches {
+            seq = seq.with_updated_doc_usages(doc, keys);
+        }
+
+        for i in 0..4 {
+            let key = format!("k{i}");
+            proptest::prop_assert_eq!(
+                batched.get_by_key(&key).map(|e| &e.used_in_docs),
+                seq.get_by_key(&key).map(|e| &e.used_in_docs)
+            );
+        }
+    }
+}

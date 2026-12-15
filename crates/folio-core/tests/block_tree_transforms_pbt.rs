@@ -343,6 +343,10 @@ fn assert_sum_tree_aggregates_match_vec(tree: &BlockSumTree, expected: &[Arc<Blo
         .iter()
         .filter(|b| b.data.contains_entity_tag_start())
         .count() as u32;
+    let exp_media: usize = expected
+        .iter()
+        .filter(|b| matches!(b.data, BlockData::Image { .. } | BlockData::Video { .. }))
+        .count();
     let exp_omitted_h: f64 = expected
         .iter()
         .filter(|b| b.omitted)
@@ -358,6 +362,7 @@ fn assert_sum_tree_aggregates_match_vec(tree: &BlockSumTree, expected: &[Arc<Blo
     assert_eq!(tree.script_block_count(), exp_scripts);
     assert_eq!(tree.scene_heading_count(), exp_scenes);
     assert_eq!(tree.entity_tag_block_count(), exp_entity_tags);
+    assert_eq!(tree.media_block_count(), exp_media);
     assert!((tree.omitted_height_px() - exp_omitted_h).abs() < 1e-3);
 }
 
@@ -1978,4 +1983,53 @@ proptest! {
             &mut next_id,
         );
     }
+}
+
+#[test]
+fn f15_document_buffer_and_snapshot_track_media_block_count_across_edits_and_undo() {
+    let mut doc = DocumentBuffer::from_markdown("# Essay\n\nPure prose paragraph.\n");
+    assert_eq!(doc.media_block_count(), 0);
+    assert_eq!(doc.snapshot().media_block_count(), 0);
+
+    // Insert an image block and a video block.
+    let _ = doc.insert_block(
+        1,
+        BlockData::Image {
+            alt: "Fig 1".into(),
+            path: "fig1.png".into(),
+            raw_edit: None,
+        },
+        DocPos::new(1, 0),
+    );
+    let snap_one = doc.snapshot();
+    assert_eq!(doc.media_block_count(), 1);
+    assert_eq!(snap_one.media_block_count(), 1);
+
+    let _ = doc.insert_block(
+        2,
+        BlockData::Video {
+            caption: "Demo".into(),
+            path: "demo.mp4".into(),
+            raw_edit: None,
+        },
+        DocPos::new(2, 0),
+    );
+    assert_eq!(doc.media_block_count(), 2);
+    assert_eq!(doc.snapshot().media_block_count(), 2);
+    assert_eq!(snap_one.media_block_count(), 1);
+    doc.check_invariants();
+
+    // Convert image block to Text -> count drops to 1; delete video -> drops to 0.
+    let _ = doc.convert_block_type(1, BlockType::Text, DocPos::new(1, 0));
+    assert_eq!(doc.media_block_count(), 1);
+    let _ = doc.delete_block(2, DocPos::new(2, 0));
+    assert_eq!(doc.media_block_count(), 0);
+    doc.check_invariants();
+
+    // Undo restores video (1) and image (2).
+    assert!(doc.undo().is_some());
+    assert_eq!(doc.media_block_count(), 1);
+    assert!(doc.undo().is_some());
+    assert_eq!(doc.media_block_count(), 2);
+    doc.check_invariants();
 }

@@ -71,6 +71,14 @@ struct OpenDocumentSpec {
     sidecar: folio_core::DocumentSidecar,
 }
 
+pub(super) fn initial_headings_for_buf(buf: &DocumentBuffer) -> Vec<folio_core::HeadingEntry> {
+    if buf.block_count() <= VIRTUAL_WINDOW_BLOCK_THRESHOLD {
+        extract_headings(buf)
+    } else {
+        Vec::new()
+    }
+}
+
 fn attach_loaded_sidecar(
     loaded: LoadedPathDocument,
     sidecar_dir: &std::path::Path,
@@ -183,6 +191,7 @@ impl FolioApp {
 
     /// Single-owner transition called whenever user navigation switches the active document.
     pub(super) fn on_active_document_changed(&mut self) {
+        self.motion.cancel_document_transient_motion();
         self.cancel_spell_fix_all_internal(None);
         self.cancel_replace_all_internal(None);
         self.dismiss_pane_popups();
@@ -446,7 +455,7 @@ impl FolioApp {
                     return self.open_path_in_pane(pid, path);
                 }
             }
-            EditorCommand::NewTab => return self.update(Message::NewTabInPane(pid)),
+            EditorCommand::NewTab => return self.dispatch_update(Message::NewTabInPane(pid)),
             EditorCommand::SplitPaneBelow => {
                 self.split_pane_sharing_active_doc(pid, SplitAxis::Horizontal);
             }
@@ -473,18 +482,18 @@ impl FolioApp {
                     && let Some(active) = self.workspace.active_tab_of(pid).cloned()
                     && let Some(idx) = tabs.iter().position(|t| t.tab_id == active.tab_id)
                 {
-                    return self.update(Message::CloseTab(pid, idx));
+                    return self.dispatch_update(Message::CloseTab(pid, idx));
                 }
             }
             EditorCommand::ToggleCitationsDrawer => {
-                return self.update(Message::ToggleDrawer(RightDrawer::DocumentCitations));
+                return self.dispatch_update(Message::ToggleDrawer(RightDrawer::DocumentCitations));
             }
             EditorCommand::ToggleBookmarksDrawer => {
-                return self.update(Message::ToggleDrawer(RightDrawer::AllBookmarks));
+                return self.dispatch_update(Message::ToggleDrawer(RightDrawer::AllBookmarks));
             }
-            EditorCommand::ToggleOutlineDrawer => return self.update(Message::ToggleOutline),
-            EditorCommand::ToggleFocusDimming => return self.update(Message::CycleFocusDimming),
-            EditorCommand::ToggleTypewriterScroll => return self.update(Message::ToggleTypewriter),
+            EditorCommand::ToggleOutlineDrawer => return self.dispatch_update(Message::ToggleOutline),
+            EditorCommand::ToggleFocusDimming => return self.dispatch_update(Message::CycleFocusDimming),
+            EditorCommand::ToggleTypewriterScroll => return self.dispatch_update(Message::ToggleTypewriter),
             EditorCommand::BrowseKillRing => {
                 self.open_overlay(ActiveOverlay::KillRingPicker(KillRingPickerState {
                     pane_id: pid,
@@ -493,17 +502,17 @@ impl FolioApp {
                 return self.focus_chrome_input("kill-ring-search");
             }
             EditorCommand::OpenFindPanel => {
-                return self.update(Message::OpenSearchPanel { replace: false });
+                return self.dispatch_update(Message::OpenSearchPanel { replace: false });
             }
             EditorCommand::OpenReplacePanel => {
-                return self.update(Message::OpenSearchPanel { replace: true });
+                return self.dispatch_update(Message::OpenSearchPanel { replace: true });
             }
             EditorCommand::OpenCommandPalette => {
                 // Handled globally by `GlobalShortcutLayer` (`map_global_shortcut`) as the single
                 // root hotkey owner so Command Palette toggles cleanly from any focus state.
             }
             EditorCommand::OpenUnicodePicker => {
-                return self.update(Message::UnicodePicker(
+                return self.dispatch_update(Message::UnicodePicker(
                     crate::unicode_picker::UnicodePickerAction::Open,
                 ));
             }
@@ -515,11 +524,7 @@ impl FolioApp {
     fn insert_open_document(&mut self, spec: OpenDocumentSpec) -> SharedDocument {
         let word_count = spec.buf.total_words();
         let paragraph_count = spec.buf.non_empty_block_count();
-        let headings = if spec.buf.block_count() <= VIRTUAL_WINDOW_BLOCK_THRESHOLD {
-            extract_headings(&spec.buf)
-        } else {
-            Vec::new()
-        };
+        let headings = initial_headings_for_buf(&spec.buf);
         let outline_version = spec.buf.version();
         let shared_doc =
             SharedDocument::new(spec.id.0, spec.buf, Arc::clone(&self.services.index_hub));

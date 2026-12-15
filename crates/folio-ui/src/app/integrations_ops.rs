@@ -535,11 +535,11 @@ impl FolioApp {
             IntegrationsAction::SetAtprotoPublishingEnabled(enabled) => {
                 self.settings.integrations.publishing.atproto_publishing_enabled = enabled;
                 self.persist_settings();
-                if !enabled {
-                    if self.publish_runtime.is_in_flight() {
-                        self.publish_runtime.cancel_active();
-                    }
+                if !enabled && !self.is_publish_available() {
+                    self.publish_runtime.cancel_active();
                     self.overlay.close_publish();
+                } else if !enabled {
+                    self.reconcile_publish_dialog_checked_after_scan();
                 }
                 Task::none()
             }

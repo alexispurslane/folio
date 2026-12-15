@@ -297,6 +297,74 @@ fn landing_pulse_and_focus_lamp_fade_complete_within_duration() {
 }
 
 #[test]
+fn f14_cancel_document_transient_motion_clears_all_transient_animations_and_last_frame() {
+    let mut clock = live_clock(false, false);
+    clock.trigger_landing_pulse(1, 4);
+    clock.trigger_focus_lamp(1, 0, 4);
+    clock.begin_caret_glide(
+        1,
+        Rect {
+            x: 80.0,
+            y: 40.0,
+            width: 2.0,
+            height: 22.0,
+        },
+    );
+    let _ = clock.start_scroll_glide(1, 0.0, 640.0);
+    // Advance once via wall clock so `last_frame` is populated.
+    let _ = clock.advance(std::time::Instant::now());
+    assert!(clock.has_active());
+
+    clock.cancel_document_transient_motion();
+    assert!(clock.active_landing_pulse().is_none());
+    assert!(clock.active_focus_lamp().is_none());
+    assert!(clock.active_caret_glide().is_none());
+    assert!(clock.active_scroll_glide().is_none());
+    assert!(!clock.has_active());
+    clock.check_invariants();
+}
+
+#[test]
+fn f14_focus_veil_skips_rearm_while_veiled_and_stops_pointer_wake_immediately_on_wake() {
+    let mut clock = live_clock(false, false);
+    clock.arm_focus_veil();
+    assert!(clock.focus_veil_armed_epoch().is_some());
+
+    // Firing timeout dims the focus veil toward FOCUS_VEIL_DIM_ALPHA.
+    clock.on_focus_veil_timeout(true);
+    assert!(clock.focus_veil_armed_epoch().is_none());
+    assert!(clock.focus_veil_needs_pointer_wake());
+
+    // Continuing to type while already dimming/veiled must NOT respawn a new deadline epoch.
+    clock.arm_focus_veil();
+    assert!(
+        clock.focus_veil_armed_epoch().is_none(),
+        "F14: typing while already dimming/veiled must not arm a fresh 1,100 ms timer"
+    );
+
+    // Let dim animation settle, then verify arm_focus_veil still does not respawn.
+    let mut elapsed = 0.0;
+    while elapsed < FOCUS_VEIL_DIM_MS + 32.0 {
+        let _ = clock.advance_dt_ms(20.0);
+        elapsed += 20.0;
+    }
+    clock.arm_focus_veil();
+    assert!(
+        clock.focus_veil_armed_epoch().is_none(),
+        "F14: typing while fully veiled must not respawn a timer"
+    );
+
+    // Waking the veil sets target -> 1.0; pointer wake subscription must stop IMMEDIATELY
+    // even while the 140 ms wake animation is still in progress.
+    clock.disarm_and_wake_focus_veil();
+    assert!(clock.has_active());
+    assert!(
+        !clock.focus_veil_needs_pointer_wake(),
+        "F14: focus_veil_needs_pointer_wake must turn false immediately once waking toward 1.0"
+    );
+}
+
+#[test]
 fn canvas_motion_params_emits_landing_tick_and_interpolated_caret_without_shifting_layout_caret() {
     let mut doc = DocumentBuffer::from_markdown("# Heading\n\nSecond paragraph for motion test.\n");
     let session = EditorSession::new();

@@ -89,7 +89,7 @@ impl FolioApp {
         task
     }
 
-    fn dispatch_update(&mut self, message: Message) -> Task<Message> {
+    pub(super) fn dispatch_update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Worker(event) => self.update_worker_event(event),
             Message::Document(sig) => self.handle_document_signal(sig),
@@ -565,6 +565,7 @@ impl FolioApp {
             .get_mut(&tab_id)
             .and_then(|tab| tab.apply_frame_geometry(geom).then_some(tab.images_layout_epoch));
         self.sync_height_worker_typography_if_active_tab(tab_id);
+        self.sync_selection_toolbar_on_change();
         if let Some(epoch) = new_epoch
             && epoch != self.media.last_images_epoch
         {
@@ -731,18 +732,22 @@ impl FolioApp {
                 let mut tasks = Vec::new();
                 match scene.as_str() {
                     "sidebars" => {
-                        tasks.push(self.update(Message::ToggleOutline));
-                        tasks.push(self.update(Message::SelectLeftDrawer(LeftDrawer::Spelling)));
-                        tasks.push(self.update(Message::ToggleRightPanel));
+                        tasks.push(self.dispatch_update(Message::ToggleOutline));
+                        tasks.push(
+                            self.dispatch_update(Message::SelectLeftDrawer(LeftDrawer::Spelling)),
+                        );
+                        tasks.push(self.dispatch_update(Message::ToggleRightPanel));
                     }
                     "settings_dark" => {
                         tasks.push(
-                            self.update(Message::SelectTheme(ThemeChoice(PaperTheme::DarkInk))),
+                            self.dispatch_update(Message::SelectTheme(ThemeChoice(
+                                PaperTheme::DarkInk,
+                            ))),
                         );
-                        tasks.push(self.update(Message::SelectArticleFont(FontChoice(
+                        tasks.push(self.dispatch_update(Message::SelectArticleFont(FontChoice(
                             ArticleFont::StixTwoText,
                         ))));
-                        tasks.push(self.update(Message::ToggleSettings));
+                        tasks.push(self.dispatch_update(Message::ToggleSettings));
                     }
                     "split" => {
                         let pane_id = self.workspace.focused_pane;
@@ -752,12 +757,14 @@ impl FolioApp {
                             .map(|tabs| tabs.len())
                             .unwrap_or(0);
                         if tab_count >= 2 {
-                            tasks.push(self.update(Message::TabDragStart(
+                            tasks.push(self.dispatch_update(Message::TabDragStart(
                                 pane_id,
                                 tab_count - 1,
                                 String::from("split"),
                             )));
-                            tasks.push(self.update(Message::TabDropOn(pane_id, DropZone::Right)));
+                            tasks.push(
+                                self.dispatch_update(Message::TabDropOn(pane_id, DropZone::Right)),
+                            );
                         }
                     }
                     _ => {}
@@ -1086,9 +1093,7 @@ impl FolioApp {
             }
             Message::StepMeasure(delta) => {
                 self.settings.measure_px = (self.settings.measure_px + delta).clamp(440.0, 960.0);
-                self.sync_typography_from_settings();
-                self.persist_settings();
-                self.notify_typography_changed();
+                self.apply_typography_change();
                 Task::none()
             }
             _ => Task::none(),
@@ -1388,8 +1393,6 @@ impl FolioApp {
                 block_y + top_pad + block_h * 0.5 - vh * 0.5
             })
         });
-        self.ensure_visible_images_loaded();
-        self.recenter_convergence_for_viewport();
         focus_task
     }
 }

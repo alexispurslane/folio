@@ -605,3 +605,71 @@ fn regression_selection_toolbar_hides_when_scrolled_offscreen_closes_link_editor
         );
     }
 }
+
+#[test]
+fn frame_geometry_ready_hiding_selection_closes_open_selection_link_editor() {
+    use folio_ui::app::WorkerEvent;
+    use folio_ui::doc_widget::FrameGeometryUpdate;
+    use folio_ui::render_list::VisibleBlockRect;
+
+    let mut md = String::from("Hello luminous world.\n\n");
+    for i in 1..=25 {
+        md.push_str(&format!("Paragraph {i} filler prose.\n\n"));
+    }
+    let (_dir, mut app) = boot_app_with_text(&md);
+    let pane = app.workspace.focused_pane;
+    let tab_id = app.workspace.active_tab_of(pane).unwrap().tab_id;
+    app.set_active_cursor_and_mark(DocPos::new(0, 14), Some(DocPos::new(0, 6)));
+
+    // Render initial frame so selection toolbar + link editor open cleanly.
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 500.0),
+            app.view(),
+        );
+        assert!(sim.find(selector::id(SELECTION_TOOLBAR_ID)).is_ok());
+    }
+    app.drain_worker_events_sync();
+
+    let _ = app.update(Message::SelectionFormat(
+        SelectionFormatAction::OpenLinkEditor,
+    ));
+    assert!(app.shortcut_context().has_dismissable_overlay());
+
+    // Deliver a FrameGeometryReady where block 0 is offscreen and last_selection_rect is None.
+    let _ = app.update(Message::Worker(WorkerEvent::FrameGeometryReady(Box::new(
+        FrameGeometryUpdate {
+            tab_id: tab_id.0,
+            viewport_width: 1100.0,
+            viewport_height: 500.0,
+            canvas_origin_x: 0.0,
+            canvas_origin_y: 38.0,
+            last_selection_rect: None,
+            visible_blocks: Arc::from([VisibleBlockRect {
+                block_idx: 12,
+                block_type: folio_core::BlockType::Text,
+                x: 48.0,
+                y: 40.0,
+                width: 600.0,
+                height: 28.0,
+                content_indent_x: 0.0,
+                content_top_pad_y: 0.0,
+                grip_y: 44.0,
+            }]),
+            visible_images: Arc::from([]),
+            visible_videos: Arc::from([]),
+            visible_metadata: None,
+            visible_citations: Arc::from([]),
+            visible_links: Arc::from([]),
+            comment_anchors_sig: 0,
+            drawn_scroll_y: 900.0,
+            typewriter_target_scroll_y: None,
+        },
+    ))));
+
+    assert!(
+        !app.shortcut_context().has_dismissable_overlay(),
+        "FrameGeometryReady hiding an offscreen selection must close SelectionLinkEditor"
+    );
+}

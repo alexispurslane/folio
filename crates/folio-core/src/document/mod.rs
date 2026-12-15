@@ -289,6 +289,11 @@ macro_rules! delegate_sum_tree_queries {
             self.tree.entity_tag_block_count()
         }
 
+        /// O(1) count of `Image` and `Video` blocks across the entire document.
+        pub fn media_block_count(&self) -> usize {
+            self.tree.media_block_count()
+        }
+
         pub fn omitted_height_px(&self) -> f64 {
             self.tree.omitted_height_px()
         }
@@ -1183,6 +1188,7 @@ impl DocumentBuffer {
         self.tree.check_invariants();
 
         let mut word_sum = 0usize;
+        let mut media_sum = 0usize;
         let mut seen_ids = HashSet::with_capacity(self.block_count());
         for (i, b) in self.iter_blocks(0..self.block_count()).enumerate() {
             assert!(b.id != 0, "block {i} has zero id");
@@ -1210,6 +1216,10 @@ impl DocumentBuffer {
                 b.word_count
             );
             word_sum += actual_words;
+            media_sum += usize::from(matches!(
+                b.data,
+                BlockData::Image { .. } | BlockData::Video { .. }
+            ));
         }
         for (&id, ann) in self.annotations.iter() {
             assert!(
@@ -1227,6 +1237,12 @@ impl DocumentBuffer {
             word_sum,
             "root total_words {} != exact sum {word_sum}",
             self.total_words()
+        );
+        assert_eq!(
+            self.media_block_count(),
+            media_sum,
+            "root media_block_count {} != exact sum {media_sum}",
+            self.media_block_count()
         );
     }
 

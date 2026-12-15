@@ -458,9 +458,9 @@ impl FolioApp {
         if self.settings.panels.right_panel_open
             && self.settings.right_drawer_tab == RightDrawer::Entities
         {
-            return self.update(Message::ToggleRightPanel);
+            return self.dispatch_update(Message::ToggleRightPanel);
         }
-        self.update(Message::SelectRightDrawer(RightDrawer::Entities))
+        self.dispatch_update(Message::SelectRightDrawer(RightDrawer::Entities))
     }
 
     pub(super) fn update_entities_inspector(

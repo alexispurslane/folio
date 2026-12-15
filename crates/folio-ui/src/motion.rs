@@ -555,6 +555,16 @@ impl MotionClock {
         self.scroll_glide
     }
 
+    pub fn cancel_document_transient_motion(&mut self) {
+        self.landing_pulse = None;
+        self.caret_glide = None;
+        self.focus_lamp = None;
+        self.scroll_glide = None;
+        if !self.has_active() {
+            self.last_frame = None;
+        }
+    }
+
     pub fn begin_caret_glide(&mut self, pane_id: u64, from: Rect) {
         if self.spatial_instant() {
             self.caret_glide = None;
@@ -641,7 +651,7 @@ impl MotionClock {
     }
 
     pub fn arm_focus_veil(&mut self) {
-        if self.instant_mode {
+        if self.instant_mode || self.focus_veil.target() <= FOCUS_VEIL_DIM_ALPHA + 0.005 {
             return;
         }
         self.focus_veil_armed_epoch = self.focus_veil_armed_epoch.wrapping_add(1).max(1);
@@ -669,7 +679,7 @@ impl MotionClock {
     }
 
     pub fn focus_veil_needs_pointer_wake(&self) -> bool {
-        self.focus_veil.value() < 0.995 || self.focus_veil.target() < 0.995
+        self.focus_veil.target() < 0.995
     }
 
     pub fn canvas_motion_for_pane(

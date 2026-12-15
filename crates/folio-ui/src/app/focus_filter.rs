@@ -667,15 +667,20 @@ impl FolioApp {
             let target_y = (doc.block_y_offset(jump) - vh * 0.28).clamp(0.0, max_scroll);
             (doc.clamp_pos(DocPos::new(jump, 0)), target_y)
         });
-        if let Some(tab) = self.active_tab_model_mut() {
+        let Some(tab_id) = self
+            .workspace
+            .active_tab_of(self.workspace.focused_pane)
+            .map(|t| t.tab_id)
+        else {
+            return;
+        };
+        if let Some(tab) = self.tab_models.get_mut(&tab_id) {
             tab.session.cursor = target.0;
             tab.session.clear_selection();
             tab.session.reset_kill_yank_chain();
             tab.active_word_ghost = None;
-            tab.scroll_y = target.1;
         }
-        self.ensure_visible_images_loaded();
-        self.recenter_convergence_for_viewport();
+        self.jump_active_pane_to_scroll(tab_id, target.1, false);
     }
 
     /// Quiet floating stepper bar mounted over the focused pane while a `FocusFilter` (`Entity`

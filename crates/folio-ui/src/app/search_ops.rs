@@ -560,8 +560,16 @@ impl FolioApp {
         let Some(&span) = self.search.matches.get(idx) else {
             return Task::none();
         };
+        let Some(tab_id) = self
+            .workspace
+            .active_tab_of(self.workspace.focused_pane)
+            .map(|t| t.tab_id)
+        else {
+            return Task::none();
+        };
         self.dismiss_pane_popups();
-        if let Some(tab) = self.active_tab_model_mut() {
+        let mut target_y = None;
+        if let Some(tab) = self.tab_models.get_mut(&tab_id) {
             let doc_handle = tab.doc.clone();
             doc_handle.read(|doc| {
                 let target =
@@ -570,7 +578,11 @@ impl FolioApp {
                 tab.session.clear_selection();
                 tab.session.reset_kill_yank_chain();
                 tab.scroll_caret_into_view(doc);
+                target_y = Some(tab.scroll_y);
             });
+        }
+        if let Some(y) = target_y {
+            self.jump_active_pane_to_scroll(tab_id, y, false);
         }
         Task::none()
     }
@@ -603,9 +615,9 @@ impl FolioApp {
 
         self.search.focused_idx = Some(idx);
         self.recompute_active_search();
-        let scroll_task = self.scroll_to_focused_search_match();
         let cite_task = self.finalize_search_mutation(doc_id, "Replaced 1 match".to_owned());
-        Task::batch([scroll_task, cite_task])
+        let scroll_task = self.scroll_to_focused_search_match();
+        Task::batch([cite_task, scroll_task])
     }
 
     fn apply_single_search_replace(
@@ -785,20 +797,12 @@ impl FolioApp {
     }
 
     fn finalize_search_mutation(&mut self, doc_id: DocId, toast: String) -> Task<Message> {
-        let total_blocks = self
-            .documents
-            .get(&doc_id)
-            .map_or(0, |open| open.doc.read(DocumentBuffer::block_count));
         for tab in self.tab_models.values_mut() {
             if tab.doc_id == doc_id.0 {
                 tab.session.reset_kill_yank_chain();
             }
         }
-        self.clamp_tab_models_for_doc(doc_id, total_blocks);
-        self.on_document_edited_for_autosave(doc_id);
-        if self.settings.panels.outline_open {
-            self.refresh_active_outline();
-        }
+        self.mark_document_dirty(doc_id);
         self.status_toast = toast;
         Task::none()
     }

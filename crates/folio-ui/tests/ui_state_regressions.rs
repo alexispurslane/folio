@@ -6899,6 +6899,210 @@ fn r15_unclamped_pin_clips_pointer_clicks_outside_pane_bounds() {
 }
 
 #[test]
+fn f14_tab_switch_cancels_transient_document_motion_on_live_clock() {
+    let tmp = TempDir::new().expect("tempdir");
+    let mut long_md = String::from("# Doc A\n\n");
+    for i in 0..40 {
+        long_md.push_str(&format!("Paragraph {i} with enough text to scroll.\n\n"));
+    }
+    let a = tmp.path().join("a.md");
+    let b = tmp.path().join("b.md");
+    fs::write(&a, &long_md).expect("write a");
+    fs::write(&b, "# Doc B\n\nShort second document.\n").expect("write b");
+
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![a, b]);
+    let p0 = app.workspace.focused_pane;
+    let _ = app.update(Message::SelectTab(p0, 0));
+    app.set_motion_instant_mode(false);
+
+    // Jump to block 30 in Doc A -> starts LandingPulse and ScrollGlide on the live clock.
+    let _ = app.update(Message::JumpToBlock(30));
+    assert!(
+        app.motion_clock().active_landing_pulse().is_some(),
+        "JumpToBlock must trigger LandingPulse on live clock"
+    );
+    assert!(
+        app.motion_clock().active_scroll_glide().is_some(),
+        "JumpToBlock must trigger ScrollGlide on live clock"
+    );
+
+    // Switching tabs must cancel all transient document animations immediately.
+    let _ = app.update(Message::SelectTab(p0, 1));
+    assert!(
+        app.motion_clock().active_landing_pulse().is_none(),
+        "F14: switching tabs must cancel LandingPulse"
+    );
+    assert!(
+        app.motion_clock().active_scroll_glide().is_none(),
+        "F14: switching tabs must cancel ScrollGlide"
+    );
+    assert!(app.motion_clock().active_caret_glide().is_none());
+    assert!(app.motion_clock().active_focus_lamp().is_none());
+    app.motion_clock().check_invariants();
+}
+
+#[test]
+fn f16_step_measure_refreshes_doc_map_when_outline_is_open() {
+    let (mut app, _dir) = boot_md_app_for_audit_01("# Chapter 1\n\nSome prose text.\n");
+    let _ = app.update(Message::ToggleOutline);
+    assert!(app.settings.panels.outline_open);
+    let before = app.active_doc_map_source();
+
+    let _ = app.update(Message::StepMeasure(40.0));
+    let after = app.active_doc_map_source();
+    assert!(
+        !Arc::ptr_eq(&before, &after),
+        "F16: StepMeasure must route through apply_typography_change and refresh active doc_map"
+    );
+}
+
+#[test]
+fn f16_disabling_one_publish_provider_keeps_publish_modal_open_when_other_enabled() {
+    use folio_integrations::atproto::{
+        AtprotoAccountSession, AtprotoCredentials, LegacySessionCredentials, PathPattern,
+        PublicationFormat, ScannedPublication,
+    };
+    use folio_integrations::substack::{SubstackAccountConfig, SubstackPublication};
+    use folio_ui::app::IntegrationsAction;
+
+    let (mut app, _dir) = boot_md_app_for_audit_01("# Essay\n\nReady to publish.\n");
+    app.set_atproto_session_for_tests(Some(AtprotoAccountSession {
+        did: "did:plc:dual".into(),
+        handle: "dual.bsky.social".into(),
+        pds_url: "https://pds.example".into(),
+        credentials: AtprotoCredentials::Legacy(LegacySessionCredentials {
+            access_jwt: "acc".into(),
+            refresh_jwt: "ref".into(),
+        }),
+        publications: vec![ScannedPublication {
+            at_uri: "at://did:plc:dual/site.standard.publication/main".into(),
+            rkey: "main".into(),
+            name: "Main Journal".into(),
+            url: "https://dual.leaflet.pub".into(),
+            description: None,
+            detected_format: PublicationFormat::Leaflet,
+            format_inferred_by_fallback: false,
+            path_pattern: PathPattern::RkeyOnly,
+            icon_bytes: None,
+            format_override: None,
+        }],
+    }));
+    let sub_pub = SubstackPublication::from_url("dual.substack.com", Some("Dual")).expect("pub");
+    app.set_substack_config_for_tests(SubstackAccountConfig {
+        publications: vec![sub_pub],
+    });
+    assert!(app.is_atproto_publish_available());
+    assert!(app.is_substack_publish_available());
+
+    let _ = app.update(Message::Integrations(IntegrationsAction::OpenPublishDialog));
+    assert!(app.is_publish_dialog_open());
+
+    // Disabling ATProto while Substack is still enabled must keep the Publish modal open.
+    let _ = app.update(Message::Integrations(
+        IntegrationsAction::SetAtprotoPublishingEnabled(false),
+    ));
+    assert!(
+        app.is_publish_dialog_open(),
+        "F16: disabling ATProto while Substack is still available must NOT close Publish modal"
+    );
+
+    // Re-enable ATProto, then disable Substack -> Publish modal must still stay open.
+    let _ = app.update(Message::Integrations(
+        IntegrationsAction::SetAtprotoPublishingEnabled(true),
+    ));
+    let _ = app.update(Message::Integrations(
+        IntegrationsAction::SetSubstackPublishingEnabled(false),
+    ));
+    assert!(
+        app.is_publish_dialog_open(),
+        "F16: disabling Substack while ATProto is still available must NOT close Publish modal"
+    );
+
+    // Disabling the last remaining provider must close the Publish modal.
+    let _ = app.update(Message::Integrations(
+        IntegrationsAction::SetAtprotoPublishingEnabled(false),
+    ));
+    assert!(
+        !app.is_publish_dialog_open(),
+        "F16: disabling the final enabled publish provider must close Publish modal"
+    );
+    app.check_internal_invariants();
+}
+
+#[test]
+fn f17_startup_skips_eager_favicon_load_and_loads_lazily_when_library_surfaces_domains() {
+    use folio_cite::{CitationStore, RawFirefoxBookmark};
+    use folio_ui::app::RightDrawer;
+
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("citations.db");
+    {
+        let mut store = CitationStore::open(&db_path).expect("open sqlite");
+        store
+            .upsert_firefox_bookmarks(&[
+                RawFirefoxBookmark {
+                    title: "Alpha Essay".into(),
+                    url: "https://alpha.example/post".into(),
+                    folder: "Reading".into(),
+                    tags: vec![],
+                    date_added_secs: 1_700_000_000,
+                },
+                RawFirefoxBookmark {
+                    title: "Beta Essay".into(),
+                    url: "https://beta.example/post".into(),
+                    folder: "Reading".into(),
+                    tags: vec![],
+                    date_added_secs: 1_700_000_010,
+                },
+            ])
+            .expect("upsert bookmarks");
+        store
+            .upsert_domain_favicons(&[
+                ("alpha.example".into(), vec![1u8, 2, 3, 4]),
+                ("beta.example".into(), vec![5u8, 6, 7, 8]),
+                ("unused.example".into(), vec![9u8, 10, 11, 12]),
+            ])
+            .expect("upsert favicons");
+    }
+
+    let doc_path = dir.path().join("draft.md");
+    fs::write(&doc_path, "# Draft\n\nProse.").expect("write draft");
+    let (mut app, _boot_task) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: shared_fonts(),
+        spell_dict: shared_spell_dict(),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![doc_path],
+        settings_path: Some(dir.path().join("settings.json")),
+        citations_db_path: Some(db_path),
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+
+    // At startup with Library drawer closed, zero favicons should be eagerly loaded from SQLite.
+    assert!(
+        !app.has_favicon_handle("alpha.example")
+            && !app.has_favicon_handle("beta.example")
+            && !app.has_favicon_handle("unused.example"),
+        "F17: startup must not eagerly call load_all_favicons() while Library drawer is closed"
+    );
+
+    // Opening Library drawer surfaces alpha.example & beta.example -> lazy SQLite load populates ONLY those.
+    let _ = app.update(Message::SelectRightDrawer(RightDrawer::AllBookmarks));
+    assert!(
+        app.has_favicon_handle("alpha.example"),
+        "F17: opening Library drawer must lazily load cached favicon for surfaced alpha.example"
+    );
+    assert!(
+        app.has_favicon_handle("beta.example"),
+        "F17: opening Library drawer must lazily load cached favicon for surfaced beta.example"
+    );
+    assert!(
+        !app.has_favicon_handle("unused.example"),
+        "F17: non-surfaced domain unused.example must stay unloaded"
+    );
+}
+
+#[test]
 fn r16_cached_entity_focus_matcher_reuses_arc_and_invalidates_on_metadata_edit() {
     use folio_core::{EntityCategory, EntityEntry};
 
@@ -6945,6 +7149,56 @@ fn r16_cached_entity_focus_matcher_reuses_arc_and_invalidates_on_metadata_edit()
     assert!(
         m3.matches_block(&snap2, 2),
         "rebuilt EntityFocusMatcher must match new alias 'Captain'"
+    );
+}
+
+#[test]
+fn f18_view_base_shell_keeps_fixed_three_slot_main_row_across_sidebar_toggles() {
+    use iced::advanced::widget::Tree;
+
+    let (mut app, _dir) = boot_md_app_for_audit_01("# Doc\n\nHello world.\n");
+
+    // GlobalShortcutLayer (delegates to Stack) -> Container(root_col, delegates to Column) -> main_row
+    let main_row_shape = |app: &FolioApp| -> (usize, usize) {
+        let elem = app.view();
+        let tree = Tree::new(&elem);
+        let root_col = &tree.children[0];
+        let main_row = &root_col.children[0];
+        // `center_col` is always at index 1 and owns 2 children: [titlebar, workspace-root].
+        let center_col_kids = main_row
+            .children
+            .get(1)
+            .map_or(0, |center| center.children.len());
+        (main_row.children.len(), center_col_kids)
+    };
+
+    assert!(!app.settings.panels.outline_open);
+    assert!(!app.settings.panels.right_panel_open);
+    assert_eq!(
+        main_row_shape(&app),
+        (3, 2),
+        "F18: main_row must keep 3 fixed slots with center_col at index 1 when both sidebars closed"
+    );
+
+    let _ = app.update(Message::ToggleOutline);
+    assert_eq!(
+        main_row_shape(&app),
+        (3, 2),
+        "F18: main_row must keep 3 fixed slots with center_col at index 1 when left sidebar opens"
+    );
+
+    let _ = app.update(Message::ToggleRightPanel);
+    assert_eq!(
+        main_row_shape(&app),
+        (3, 2),
+        "F18: main_row must keep 3 fixed slots with center_col at index 1 when both sidebars open"
+    );
+
+    let _ = app.update(Message::ToggleOutline);
+    assert_eq!(
+        main_row_shape(&app),
+        (3, 2),
+        "F18: main_row must keep 3 fixed slots with center_col at index 1 when only right sidebar open"
     );
 }
 

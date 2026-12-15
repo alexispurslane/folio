@@ -134,6 +134,7 @@ fn assert_summary_eq(actual: BlockSummary, expected: BlockSummary, height_tol: f
         actual.entity_tag_block_count,
         expected.entity_tag_block_count
     );
+    assert_eq!(actual.media_block_count, expected.media_block_count);
     assert!(
         (actual.total_height_px - expected.total_height_px).abs() < height_tol,
         "{label} height summary drift: {} vs {}",

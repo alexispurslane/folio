@@ -387,11 +387,14 @@ impl CitationSearchIndex {
         }
     }
 
-    /// Returns a new snapshot sharing `base` with `used_in_docs` updated for `doc_tag` in O(K)
-    /// where K is the number of citations added to or removed from `doc_tag`.
-    pub fn with_updated_doc_usages(&self, doc_tag: &str, cited_keys: &HashSet<String>) -> Self {
-        let prev_keys = self.overlay.by_doc_tag.get(doc_tag);
-        let to_add: Vec<&String> = cited_keys
+    fn compute_doc_usage_diff<'a>(
+        &self,
+        overlay: &CitationIndexOverlay,
+        doc_tag: &str,
+        cited_keys: &'a HashSet<String>,
+    ) -> (Vec<&'a String>, Vec<String>) {
+        let prev_keys = overlay.by_doc_tag.get(doc_tag);
+        let to_add: Vec<&'a String> = cited_keys
             .iter()
             .filter(|k| {
                 !prev_keys.is_some_and(|p| p.contains(*k)) && self.get_by_key(k).is_some()
@@ -403,16 +406,20 @@ impl CitationSearchIndex {
             .filter(|k| !cited_keys.contains(*k))
             .cloned()
             .collect();
+        (to_add, to_remove)
+    }
 
-        if to_add.is_empty() && to_remove.is_empty() {
-            return self.clone();
-        }
-
-        let now_secs = Utc::now().timestamp();
-        let mut next_overlay = (*self.overlay).clone();
-        for key in &to_add {
+    fn apply_doc_usage_diff(
+        &self,
+        next_overlay: &mut CitationIndexOverlay,
+        doc_tag: &str,
+        diff: (&[&String], &[String]),
+        now_secs: i64,
+    ) {
+        let (to_add, to_remove) = diff;
+        for key in to_add {
             self.mutate_usage_in_overlay(
-                &mut next_overlay,
+                next_overlay,
                 UsageMutation {
                     cite_key: key,
                     doc_tag,
@@ -421,9 +428,9 @@ impl CitationSearchIndex {
                 },
             );
         }
-        for key in &to_remove {
+        for key in to_remove {
             self.mutate_usage_in_overlay(
-                &mut next_overlay,
+                next_overlay,
                 UsageMutation {
                     cite_key: key,
                     doc_tag,
@@ -433,20 +440,65 @@ impl CitationSearchIndex {
             );
         }
 
-        let tag_set = next_overlay.by_doc_tag.entry(doc_tag.to_owned()).or_default();
-        for key in &to_add {
+        let tag_set = next_overlay
+            .by_doc_tag
+            .entry(doc_tag.to_owned())
+            .or_default();
+        for key in to_add {
             tag_set.insert((*key).clone());
         }
-        for key in &to_remove {
+        for key in to_remove {
             tag_set.remove(key);
         }
         if tag_set.is_empty() {
             next_overlay.by_doc_tag.remove(doc_tag);
         }
+    }
 
+    /// Returns a new snapshot sharing `base` with `used_in_docs` updated for `doc_tag` in O(K)
+    /// where K is the number of citations added to or removed from `doc_tag`.
+    pub fn with_updated_doc_usages(&self, doc_tag: &str, cited_keys: &HashSet<String>) -> Self {
+        let (to_add, to_remove) = self.compute_doc_usage_diff(&self.overlay, doc_tag, cited_keys);
+        if to_add.is_empty() && to_remove.is_empty() {
+            return self.clone();
+        }
+        let now_secs = Utc::now().timestamp();
+        let mut next_overlay = (*self.overlay).clone();
+        self.apply_doc_usage_diff(
+            &mut next_overlay,
+            doc_tag,
+            (&to_add, &to_remove),
+            now_secs,
+        );
         Self {
             base: Arc::clone(&self.base),
             overlay: Arc::new(next_overlay),
+        }
+    }
+
+    /// Applies multiple `(doc_tag, cited_keys)` usage updates in at most one overlay clone.
+    pub fn with_updated_doc_usages_batch(&self, batches: &[(String, HashSet<String>)]) -> Self {
+        if batches.is_empty() {
+            return self.clone();
+        }
+        let now_secs = Utc::now().timestamp();
+        let mut next_overlay: Option<CitationIndexOverlay> = None;
+        for (doc_tag, cited_keys) in batches {
+            let current_overlay = next_overlay.as_ref().unwrap_or(self.overlay.as_ref());
+            let (to_add, to_remove) =
+                self.compute_doc_usage_diff(current_overlay, doc_tag, cited_keys);
+            if to_add.is_empty() && to_remove.is_empty() {
+                continue;
+            }
+            let ov = next_overlay.get_or_insert_with(|| (*self.overlay).clone());
+            self.apply_doc_usage_diff(ov, doc_tag, (&to_add, &to_remove), now_secs);
+        }
+        match next_overlay {
+            Some(ov) => Self {
+                base: Arc::clone(&self.base),
+                overlay: Arc::new(ov),
+            },
+            None => self.clone(),
         }
     }
 

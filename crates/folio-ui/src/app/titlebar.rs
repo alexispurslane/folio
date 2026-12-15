@@ -174,27 +174,42 @@ impl FolioApp {
         .width(Length::Fill)
         .height(Length::Fill);
 
-        let mut main_row = row![].height(Length::Fill).width(Length::Fill);
-
-        if show_left {
-            main_row = main_row.push(UnclampedPin::clipped_drawer(
+        // Keep left_slot, center_col, and right_slot in fixed positional slots so toggling
+        // either sidebar never shifts `center_col`'s Iced widget-tree index and resets focus/state.
+        // Iced 0.14's `Row::push` omits children with `size_hint().is_void()` (either axis
+        // `Length::Fixed(0.0)`), so the collapsed placeholder uses `Length::Shrink` on both axes
+        // (resolving to 0x0 px in layout while staying mounted in `Row.children`).
+        let empty_side_slot = || -> Element<'_, Message> {
+            space::horizontal()
+                .width(Length::Shrink)
+                .height(Length::Shrink)
+                .into()
+        };
+        let left_slot: Element<'_, Message> = if show_left {
+            UnclampedPin::clipped_drawer(
                 self.view_outline_sidebar(),
                 LEFT_SIDEBAR_WIDTH,
                 left_w,
                 false,
-            ));
-        }
-
-        main_row = main_row.push(center_col);
-
-        if show_right {
-            main_row = main_row.push(UnclampedPin::clipped_drawer(
+            )
+            .into()
+        } else {
+            empty_side_slot()
+        };
+        let right_slot: Element<'_, Message> = if show_right {
+            UnclampedPin::clipped_drawer(
                 self.view_right_inspector(self.settings.right_drawer_tab),
                 RIGHT_SIDEBAR_WIDTH,
                 right_w,
                 true,
-            ));
-        }
+            )
+            .into()
+        } else {
+            empty_side_slot()
+        };
+        let main_row = row![left_slot, center_col, right_slot]
+            .height(Length::Fill)
+            .width(Length::Fill);
 
         let mut root_col = column![main_row];
         if self.settings.show_status_bar {

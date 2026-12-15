@@ -6,7 +6,6 @@ use super::widgets::{
     load_document_from_bytes_checked,
 };
 use super::{FolioApp, Message, OpenDocument, SaveAsPickerOverride, WorkerEvent};
-use crate::doc_map::VIRTUAL_WINDOW_BLOCK_THRESHOLD;
 use crate::doc_widget::LiveTabModel;
 use crate::settings::AppSettings;
 use crate::workspace::{DocId, PaneId, TabId, WorkspaceLayout};
@@ -15,7 +14,7 @@ use folio_core::{
     AutosaveOpenDecision, AutosaveState, DocumentBuffer, DocumentIndexHub, DocumentKey,
     DocumentSidecar, DocumentSnapshot, PublishedPostLink, SharedDocument, SubstackDraftLink,
     TabSaveState, atomic_write_autosave, autosave_filename_for_path, decide_autosave_on_open,
-    delete_autosave_if_exists, delete_document_sidecar_if_exists, extract_headings,
+    delete_autosave_if_exists, delete_document_sidecar_if_exists,
     list_untitled_autosaves, load_document_sidecar, next_free_untitled_slot_across,
     normalize_path_for_document_key, save_document_sidecar, sha256_hex,
     untitled_autosave_filename,
@@ -506,11 +505,7 @@ pub(super) fn build_initial_documents_with_recovery(
         next_doc_id += 1;
         let words = entry.buf.total_words();
         let paragraphs = entry.buf.non_empty_block_count();
-        let headings = if entry.buf.block_count() <= VIRTUAL_WINDOW_BLOCK_THRESHOLD {
-            extract_headings(&entry.buf)
-        } else {
-            Vec::new()
-        };
+        let headings = super::document_ops::initial_headings_for_buf(&entry.buf);
         let version = entry.buf.version();
         let sidecar = load_initial_entry_sidecar(sidecar_dir, &entry);
         let shared_doc = SharedDocument::new(doc_id.0, entry.buf, Arc::clone(index_hub));

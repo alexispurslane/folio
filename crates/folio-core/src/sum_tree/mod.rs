@@ -64,6 +64,7 @@ pub struct BlockSummary {
     pub scene_heading_count: usize,
     /// Number of inline-markdown-capable blocks in this subtree whose text contains `"[["`.
     pub entity_tag_block_count: u32,
+    pub media_block_count: usize,
     pub omitted_height_px: f64,
 }
 
@@ -103,6 +104,10 @@ impl BlockSummary {
             script_block_count,
             scene_heading_count,
             entity_tag_block_count,
+            media_block_count: usize::from(matches!(
+                block.data,
+                BlockData::Image { .. } | BlockData::Video { .. }
+            )),
             omitted_height_px: if block.omitted { h } else { 0.0 },
         }
     }
@@ -121,6 +126,7 @@ impl BlockSummary {
         self.entity_tag_block_count = self
             .entity_tag_block_count
             .saturating_add(other.entity_tag_block_count);
+        self.media_block_count += other.media_block_count;
         self.omitted_height_px += other.omitted_height_px;
         if other.min_heading_level != 0 {
             self.min_heading_level = if self.min_heading_level == 0 {
@@ -730,6 +736,11 @@ impl BlockSumTree {
     /// O(1) count of inline-markdown-capable blocks containing `"[["`.
     pub fn entity_tag_block_count(&self) -> u32 {
         self.summary().entity_tag_block_count
+    }
+
+    /// O(1) total count of `Image` and `Video` blocks across the entire document.
+    pub fn media_block_count(&self) -> usize {
+        self.summary().media_block_count
     }
 
     /// O(1) total logical pixel height of all blocks flagged `Omitted`.

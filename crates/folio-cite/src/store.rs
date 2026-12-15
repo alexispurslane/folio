@@ -769,6 +769,39 @@ impl CitationStore {
         Ok(out)
     }
 
+    /// Loads cached favicons (`domain -> PNG bytes`) strictly for the requested domains.
+    pub fn load_favicons_for_domains(
+        &self,
+        domains: &[String],
+    ) -> Result<HashMap<String, Vec<u8>>, CiteError> {
+        let mut unique = Vec::new();
+        let mut seen = HashSet::new();
+        for raw in domains {
+            let dom = normalize_domain(raw);
+            if !dom.is_empty() && seen.insert(dom.clone()) {
+                unique.push(dom);
+            }
+        }
+        if unique.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT png_bytes FROM domain_favicons WHERE domain = ?1")?;
+        let mut out = HashMap::with_capacity(unique.len());
+        for dom in unique {
+            let bytes: Option<Vec<u8>> = stmt
+                .query_row(params![dom], |r| r.get::<_, Vec<u8>>(0))
+                .optional()?;
+            if let Some(png) = bytes
+                && !png.is_empty()
+            {
+                out.insert(dom, png);
+            }
+        }
+        Ok(out)
+    }
+
     /// Lists all active `(kind, pattern)` ignore rules (`("url", ...)` or `("domain", ...)`).
     pub fn list_ignored_rules(&self) -> Result<Vec<(String, String)>, CiteError> {
         let mut stmt = self
