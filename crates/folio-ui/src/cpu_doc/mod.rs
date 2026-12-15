@@ -98,6 +98,11 @@ impl CpuDocumentCache {
     pub fn retain_panes(&mut self, mut keep: impl FnMut(u64) -> bool) {
         self.panes.retain(|&id, _| keep(id));
     }
+
+    /// Returns `true` when every cached pane ID satisfies `pred`.
+    pub fn all_panes_satisfy(&self, mut pred: impl FnMut(u64) -> bool) -> bool {
+        self.panes.keys().all(|&id| pred(id))
+    }
 }
 
 /// Lock-free O(1) snapshot of [`GlyphAtlas`] pixels, dimensions, and epoch.

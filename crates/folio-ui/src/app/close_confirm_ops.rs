@@ -102,22 +102,8 @@ impl FolioApp {
     }
 
     fn finish_close_tab(&mut self, pane_id: PaneId, idx: usize) -> Task<Message> {
-        if let Some(removed) = self.workspace.close_tab(pane_id, idx) {
-            self.tab_models.remove(&removed.tab_id);
-            let still_open = self
-                .tab_models
-                .values()
-                .any(|tab| tab.doc_id == removed.doc_id.0);
-            if !still_open {
-                self.services.citation_worker.close_doc(removed.doc_id.0);
-                self.services
-                    .search_worker
-                    .remove_doc_ignores(removed.doc_id.0);
-                self.session_timer.remove_doc_baseline(removed.doc_id);
-                self.media
-                    .metadata_secondary_expanded
-                    .remove(&removed.doc_id);
-            }
+        if self.workspace.close_tab(pane_id, idx).is_some() {
+            self.reconcile_closed_tabs_and_docs();
         }
         self.status_toast.clear();
         self.on_active_document_changed();

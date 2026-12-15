@@ -4225,6 +4225,130 @@ fn block_hover_sync_clears_tab_state_suppresses_during_overlay_or_drag_and_track
     assert_eq!(app.tab_models[&tab_id].hovered_block, None);
 }
 
+#[test]
+fn closing_tabs_panes_and_dragging_last_tab_prunes_documents_usage_tags_and_cpu_cache() {
+    use folio_ui::workspace::DropZone;
+    use iced::Size;
+    use iced_test::Simulator;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let alpha = tmp.path().join("alpha.md");
+    let beta = tmp.path().join("beta.md");
+    let gamma = tmp.path().join("gamma.md");
+    fs::write(&alpha, "---\ntitle: Alpha\nabstract: A\n---\n\nAlpha prose.").expect("write alpha");
+    fs::write(&beta, "---\ntitle: Beta\nabstract: B\n---\n\nBeta prose.").expect("write beta");
+    fs::write(&gamma, "---\ntitle: Gamma\nabstract: C\n---\n\nGamma prose.").expect("write gamma");
+
+    let mut app = boot_test_app(
+        tmp.path().join("settings.json"),
+        vec![alpha.clone(), beta.clone(), gamma.clone()],
+    );
+    app.flush_background_workers_sync();
+    app.check_internal_invariants();
+    let p0 = app.workspace.focused_pane;
+    assert_eq!(app.documents.len(), 3);
+
+    // 1. Select tab 2 (gamma), warm doc_map then close outline, and close tab 2 via CloseTab:
+    // must prune gamma from app.documents, doc_usage_tags, and doc_map.key/source.
+    let gamma_id = app.workspace.tabs_of(p0).unwrap()[2].doc_id;
+    let _ = app.update(Message::SelectTab(p0, 2));
+    if !app.settings.panels.outline_open {
+        let _ = app.update(Message::ToggleOutline);
+    }
+    let _ = app.update(Message::ToggleOutline);
+    let _ = app.update(Message::CloseTab(p0, 2));
+    assert!(
+        !app.documents.contains_key(&gamma_id),
+        "CloseTab must remove closed document from app.documents"
+    );
+    app.check_internal_invariants();
+
+    // 2. Split right with beta, render CPU strips for both panes, then drag sole tab out of p1
+    // back onto p0 via TabDropOn (collapsing p1): must prune p1 from cpu_doc_cache.
+    let _ = app.update(Message::SelectTab(p0, 1));
+    let beta_id = app.workspace.active_tab_of(p0).unwrap().doc_id;
+    let _ = app.update(Message::TabDragStart(p0, 1, "beta".into()));
+    let _ = app.update(Message::TabDropOn(p0, DropZone::Right));
+    let p1 = app.workspace.focused_pane;
+    assert_ne!(p1, p0);
+    // Render one CPU frame so cpu_doc_cache populates strip caches for both p0 and p1.
+    let sim = Simulator::with_size(iced::Settings::default(), Size::new(1280.0, 800.0), app.view());
+    let _ = sim.into_messages();
+
+    // Drag p1's sole tab back onto p0's center so p1 collapses.
+    let _ = app.update(Message::TabDragStart(p1, 0, "beta".into()));
+    let _ = app.update(Message::TabDropOn(p0, DropZone::Center));
+    assert_eq!(app.workspace.pane_ids().len(), 1);
+    app.check_internal_invariants();
+
+    // 3. Split beta into its own pane again, then ClosePane (C-x 0): must prune beta from documents.
+    let _ = app.update(Message::TabDragStart(p0, 1, "beta".into()));
+    let _ = app.update(Message::TabDropOn(p0, DropZone::Right));
+    let p_beta = app.workspace.focused_pane;
+    let _ = app.update(Message::Document(DocumentSignal::AppCommand {
+        pane_id: p_beta.0,
+        command: EditorCommand::ClosePane,
+    }));
+    assert!(
+        !app.documents.contains_key(&beta_id),
+        "ClosePane must remove closed document from app.documents"
+    );
+    app.check_internal_invariants();
+
+    // 4. Open gamma in a second split pane, focus p0, then KeepOnlyPane (C-x 1): must prune gamma.
+    let _ = app.update(Message::FileDropped(gamma));
+    let _ = app.update(Message::TabDragStart(p0, 1, "gamma".into()));
+    let _ = app.update(Message::TabDropOn(p0, DropZone::Bottom));
+    let gamma_id2 = app.inspect_ui_state().active_doc_id.expect("gamma doc");
+    let _ = app.update(Message::Document(DocumentSignal::AppCommand {
+        pane_id: p0.0,
+        command: EditorCommand::KeepOnlyPane,
+    }));
+    assert!(
+        !app.documents.contains_key(&gamma_id2),
+        "KeepOnlyPane must remove closed document from app.documents"
+    );
+    assert_eq!(app.documents.len(), 1);
+    app.check_internal_invariants();
+}
+
+#[test]
+fn session_favicon_caches_stay_bounded_under_churn() {
+    let tmp = TempDir::new().expect("tempdir");
+    let alpha = tmp.path().join("alpha.md");
+    fs::write(&alpha, "# Alpha\n\nBody.").expect("write alpha");
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![alpha]);
+
+    let tiny_png = vec![0u8; 8];
+    for i in 0..600 {
+        let _ = app.update(Message::FaviconFetched(
+            format!("ok-{i}.example"),
+            Some(tiny_png.clone()),
+        ));
+    }
+    assert!(app.has_favicon_handle("ok-599.example"));
+    assert!(app.has_favicon_handle("ok-598.example"));
+    assert!(app.has_favicon_handle("ok-88.example"));
+    assert!(!app.has_favicon_handle("ok-0.example"));
+
+    for i in 0..1200 {
+        let _ = app.update(Message::FaviconFetched(format!("miss-{i}.example"), None));
+    }
+    assert!(app.is_favicon_missing("miss-1199.example"));
+    assert!(app.is_favicon_missing("miss-1198.example"));
+    assert!(app.is_favicon_missing("miss-176.example"));
+    assert!(!app.is_favicon_missing("miss-0.example"));
+
+    // A later successful fetch clears the domain from the missing set and stores its handle.
+    let _ = app.update(Message::FaviconFetched(
+        "miss-1199.example".into(),
+        Some(tiny_png),
+    ));
+    assert!(app.has_favicon_handle("miss-1199.example"));
+    assert!(!app.is_favicon_missing("miss-1199.example"));
+    app.check_internal_invariants();
+}
+
 mod mock_pds_e2e {
     use super::*;
     use folio_integrations::atproto::{

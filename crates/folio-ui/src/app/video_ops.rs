@@ -124,14 +124,19 @@ impl FolioApp {
     ) -> Task<Message> {
         self.media.video_loading.remove(&key);
         let Some(loaded) = loaded else {
-            self.media.video_failed.insert(key);
+            self.media.record_failed_video(key);
             return Task::none();
         };
-        self.media.video_failed.remove(&key);
+        let dims = (loaded.meta.width, loaded.meta.height);
+        let evicted = self.media.insert_cached_video(key.clone(), *loaded);
         let mut next_dims = (**self.services.image_dimensions.load()).clone();
-        next_dims.insert(key.clone(), (loaded.meta.width, loaded.meta.height));
+        if let Some(old_key) = evicted
+            && !self.media.image_cache.contains_key(&old_key)
+        {
+            next_dims.remove(&old_key);
+        }
+        next_dims.insert(key, dims);
         self.services.image_dimensions.store(Arc::new(next_dims));
-        self.media.video_cache.insert(key, *loaded);
         for tab in self.tab_models.values_mut() {
             tab.images_layout_epoch = tab.images_layout_epoch.saturating_add(1);
         }

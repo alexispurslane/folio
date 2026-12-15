@@ -142,45 +142,59 @@ impl FolioApp {
         self.sync_active_document_views();
     }
 
-    /// Drops any `LiveTabModel` whose `TabId` is no longer present in `self.workspace`,
-    /// releasing worker and CPU strip cache state for closed panes and documents.
-    pub(super) fn prune_orphaned_tab_models(&mut self) {
+    /// Single-owner cleanup transition reconciling `self.tab_models`, `self.documents`, worker
+    /// per-document state, CPU pane strip caches, and per-tab/per-doc UI stores with the live
+    /// workspace tree after any tab or pane closes or collapses.
+    pub(super) fn reconcile_closed_tabs_and_docs(&mut self) {
         let live_panes: HashSet<PaneId> = self.workspace.pane_ids().into_iter().collect();
         if let Ok(mut cpu_cache) = self.services.cpu_doc_cache.lock() {
             cpu_cache.retain_panes(|pid| live_panes.contains(&PaneId(pid)));
         }
-        let live: HashSet<TabId> = live_panes
-            .iter()
-            .flat_map(|&pid| {
-                self.workspace
-                    .tabs_of(pid)
-                    .unwrap_or(&[])
-                    .iter()
-                    .map(|t| t.tab_id)
-            })
-            .collect();
-        let mut removed_docs: HashSet<u64> = HashSet::new();
-        self.tab_models.retain(|tab_id, tab| {
-            if live.contains(tab_id) {
-                return true;
+        let mut live_tabs = HashSet::new();
+        let mut live_docs = HashSet::new();
+        for &pid in &live_panes {
+            for tab in self.workspace.tabs_of(pid).unwrap_or(&[]) {
+                live_tabs.insert(tab.tab_id);
+                live_docs.insert(tab.doc_id);
             }
-            removed_docs.insert(tab.doc_id);
-            false
-        });
+        }
+        self.tab_models
+            .retain(|tab_id, _| live_tabs.contains(tab_id));
         self.media
             .video_players
-            .retain(|(tab_id, _), _| live.contains(tab_id));
+            .retain(|(tab_id, _), _| live_tabs.contains(tab_id));
         self.media
             .video_block_hints
-            .retain(|(tab_id, _), _| live.contains(tab_id));
-        for doc_id in removed_docs {
-            let still_open = self.tab_models.values().any(|tab| tab.doc_id == doc_id);
-            if !still_open {
-                self.services.citation_worker.close_doc(doc_id);
-                self.services.search_worker.remove_doc_ignores(doc_id);
-                self.services.screenplay_pagination_worker.forget_doc(doc_id);
-                self.session_timer.remove_doc_baseline(DocId(doc_id));
-                self.media.metadata_secondary_expanded.remove(&DocId(doc_id));
+            .retain(|(tab_id, _), _| live_tabs.contains(tab_id));
+
+        let mut closed_docs = Vec::new();
+        self.documents.retain(|&doc_id, _| {
+            if live_docs.contains(&doc_id) {
+                return true;
+            }
+            closed_docs.push(doc_id);
+            false
+        });
+        if closed_docs.is_empty() {
+            return;
+        }
+        if let Ok(mut tags) = self.services.doc_usage_tags.write() {
+            for &doc_id in &closed_docs {
+                tags.remove(&doc_id.0);
+            }
+        }
+        for doc_id in closed_docs {
+            self.services.citation_worker.close_doc(doc_id.0);
+            self.services.search_worker.remove_doc_ignores(doc_id.0);
+            self.services
+                .screenplay_pagination_worker
+                .forget_doc(doc_id.0);
+            self.session_timer.remove_doc_baseline(doc_id);
+            self.media.metadata_secondary_expanded.remove(&doc_id);
+            self.media.metadata_editors.remove(&doc_id);
+            if self.doc_map.key.is_some_and(|(id, _, _)| id == doc_id) {
+                self.doc_map.key = None;
+                self.doc_map.source = Arc::new(DocumentMapSource::empty());
             }
         }
     }
@@ -220,7 +234,7 @@ impl FolioApp {
             return None;
         }
         let handle = image::Handle::from_path(resolved);
-        self.media.image_cache.insert(
+        let evicted = self.media.insert_cached_image(
             key.to_owned(),
             CachedImage {
                 handle,
@@ -229,6 +243,11 @@ impl FolioApp {
             },
         );
         let mut next_dims = (**self.services.image_dimensions.load()).clone();
+        if let Some(old_key) = evicted
+            && !self.media.video_cache.contains_key(&old_key)
+        {
+            next_dims.remove(&old_key);
+        }
         next_dims.insert(key.to_owned(), (w, h));
         self.services.image_dimensions.store(Arc::new(next_dims));
         Some((w, h))
@@ -544,13 +563,13 @@ impl FolioApp {
             }
             EditorCommand::ClosePane => {
                 if self.workspace.close_pane(pid) {
-                    self.prune_orphaned_tab_models();
+                    self.reconcile_closed_tabs_and_docs();
                     self.on_active_document_changed();
                 }
             }
             EditorCommand::KeepOnlyPane => {
                 self.workspace.keep_only_pane(pid);
-                self.prune_orphaned_tab_models();
+                self.reconcile_closed_tabs_and_docs();
                 self.on_active_document_changed();
             }
             EditorCommand::FocusNextPane => {

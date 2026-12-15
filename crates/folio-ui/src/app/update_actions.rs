@@ -138,7 +138,7 @@ impl FolioApp {
 
     pub(super) fn forget_domain_async(&mut self, url_or_domain: String) -> Task<Message> {
         let dom = normalize_domain(&url_or_domain);
-        self.citations_ui.favicon_handles.remove(&dom);
+        self.citations_ui.remove_favicon_handle(&dom);
         let store = Arc::clone(&self.citations_ui.store);
         Task::perform(
             async move {
@@ -207,11 +207,10 @@ impl FolioApp {
                         domain: domain.clone(),
                         png_bytes: png.clone(),
                     });
-                    self.citations_ui.favicon_missing.remove(&domain);
-                    self.citations_ui.favicon_handles
-                        .insert(domain, image::Handle::from_bytes(png));
+                    self.citations_ui
+                        .insert_favicon_handle(domain, image::Handle::from_bytes(png));
                 } else {
-                    self.citations_ui.favicon_missing.insert(domain);
+                    self.citations_ui.record_favicon_missing(domain);
                 }
                 Task::none()
             }

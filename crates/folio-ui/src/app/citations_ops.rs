@@ -202,6 +202,7 @@ pub(super) fn open_citation_backend(
     let store_writer = spawn_store_writer(Arc::clone(&citation_store), worker_events_tx.clone());
     let favicon_handles: HashMap<String, image::Handle> = initial_favicons
         .into_iter()
+        .take(super::CitationsUiState::MAX_FAVICON_HANDLES)
         .map(|(dom, bytes)| (dom, image::Handle::from_bytes(bytes)))
         .collect();
     let firefox_watcher = spawn_local_browser_watcher(

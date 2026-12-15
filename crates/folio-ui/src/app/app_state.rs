@@ -22,7 +22,7 @@ use folio_core::{BlockType, KeyPrefix, TabSaveState};
 use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::FontLibrary;
 use iced::widget::image;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
@@ -144,15 +144,61 @@ impl HoverState {
 #[derive(Default)]
 pub(crate) struct MediaState {
     pub(super) image_cache: HashMap<String, CachedImage>,
+    image_cache_order: VecDeque<String>,
     pub(super) last_images_epoch: u64,
     pub(super) video_cache: HashMap<String, LoadedVideo>,
+    video_cache_order: VecDeque<String>,
     pub(super) video_loading: HashSet<String>,
     pub(super) video_failed: HashSet<String>,
+    video_failed_order: VecDeque<String>,
     pub(super) video_players: HashMap<(TabId, u64), VideoPlaybackSession>,
     pub(super) video_block_hints: HashMap<(TabId, u64), usize>,
     pub(super) font_preview_cache: Option<(FontPreviewKey, image::Handle, u32)>,
     pub(super) metadata_editors: HashMap<DocId, metadata_ops::MetadataEditorsCache>,
     pub(super) metadata_secondary_expanded: HashMap<DocId, bool>,
+}
+
+impl MediaState {
+    pub(crate) const MAX_CACHED_IMAGES: usize = 256;
+    pub(crate) const MAX_CACHED_VIDEOS: usize = 64;
+    pub(crate) const MAX_FAILED_VIDEOS: usize = 256;
+
+    /// Inserts a decoded image under the bounded session cap, returning any evicted key.
+    pub(super) fn insert_cached_image(&mut self, key: String, img: CachedImage) -> Option<String> {
+        insert_bounded_map(
+            &mut self.image_cache,
+            &mut self.image_cache_order,
+            key,
+            img,
+            Self::MAX_CACHED_IMAGES,
+        )
+    }
+
+    /// Inserts a probed video under the bounded session cap, returning any evicted key.
+    pub(super) fn insert_cached_video(
+        &mut self,
+        key: String,
+        loaded: LoadedVideo,
+    ) -> Option<String> {
+        self.video_failed.remove(&key);
+        insert_bounded_map(
+            &mut self.video_cache,
+            &mut self.video_cache_order,
+            key,
+            loaded,
+            Self::MAX_CACHED_VIDEOS,
+        )
+    }
+
+    /// Records a failed video probe under the bounded session cap.
+    pub(super) fn record_failed_video(&mut self, key: String) {
+        insert_bounded_set(
+            &mut self.video_failed,
+            &mut self.video_failed_order,
+            key,
+            Self::MAX_FAILED_VIDEOS,
+        );
+    }
 }
 
 /// Citation library store, search index, Firefox Sync state, favicons, and drawer browser state.
@@ -166,12 +212,97 @@ pub struct CitationsUiState {
     pub(super) favicon_client: reqwest::Client,
     pub(super) cloud_sync: CloudSyncState,
     pub(super) favicon_handles: HashMap<String, image::Handle>,
+    pub(super) favicon_handles_order: VecDeque<String>,
     pub(super) favicon_fetching: HashSet<String>,
     pub(super) favicon_missing: HashSet<String>,
+    pub(super) favicon_missing_order: VecDeque<String>,
     pub(super) library_filter: LibraryFilter,
     pub(super) bookmarks_query: String,
     pub(super) bookmarks_page: usize,
     pub(super) bookmarks_page_hits: Vec<SearchHit>,
+}
+
+impl CitationsUiState {
+    pub(crate) const MAX_FAVICON_HANDLES: usize = 512;
+    pub(crate) const MAX_FAVICON_MISSING: usize = 1024;
+
+    /// Caches a decoded favicon handle under the bounded session cap.
+    pub(super) fn insert_favicon_handle(&mut self, domain: String, handle: image::Handle) {
+        self.favicon_missing.remove(&domain);
+        let _ = insert_bounded_map(
+            &mut self.favicon_handles,
+            &mut self.favicon_handles_order,
+            domain,
+            handle,
+            Self::MAX_FAVICON_HANDLES,
+        );
+    }
+
+    /// Removes one cached favicon handle (eviction queue skips absent entries lazily).
+    pub(super) fn remove_favicon_handle(&mut self, domain: &str) {
+        self.favicon_handles.remove(domain);
+    }
+
+    /// Records a domain with no available favicon under the bounded session cap.
+    pub(super) fn record_favicon_missing(&mut self, domain: String) {
+        insert_bounded_set(
+            &mut self.favicon_missing,
+            &mut self.favicon_missing_order,
+            domain,
+            Self::MAX_FAVICON_MISSING,
+        );
+    }
+}
+
+fn insert_bounded_map<V>(
+    map: &mut HashMap<String, V>,
+    order: &mut VecDeque<String>,
+    key: String,
+    val: V,
+    cap: usize,
+) -> Option<String> {
+    if let Some(slot) = map.get_mut(&key) {
+        *slot = val;
+        return None;
+    }
+    let mut last_evicted = None;
+    while map.len() >= cap {
+        let Some(oldest) = order.pop_front() else {
+            if let Some(any_key) = map.keys().next().cloned() {
+                map.remove(&any_key);
+                last_evicted = Some(any_key);
+            }
+            break;
+        };
+        if map.remove(&oldest).is_some() {
+            last_evicted = Some(oldest);
+        }
+    }
+    order.push_back(key.clone());
+    map.insert(key, val);
+    last_evicted
+}
+
+fn insert_bounded_set(
+    set: &mut HashSet<String>,
+    order: &mut VecDeque<String>,
+    key: String,
+    cap: usize,
+) {
+    if set.contains(&key) {
+        return;
+    }
+    while set.len() >= cap {
+        let Some(oldest) = order.pop_front() else {
+            if let Some(any_key) = set.iter().next().cloned() {
+                set.remove(&any_key);
+            }
+            break;
+        };
+        set.remove(&oldest);
+    }
+    order.push_back(key.clone());
+    set.insert(key);
 }
 
 /// Cached document-map backing source and cache invalidation keys for the left Document panel.

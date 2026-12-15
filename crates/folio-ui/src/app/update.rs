@@ -460,10 +460,8 @@ impl FolioApp {
                 task
             }
             WorkerEvent::FaviconReady { domain, bytes } => {
-                self.citations_ui.favicon_missing.remove(&domain);
                 self.citations_ui
-                    .favicon_handles
-                    .insert(domain, image::Handle::from_bytes(bytes));
+                    .insert_favicon_handle(domain, image::Handle::from_bytes(bytes));
                 Task::none()
             }
             WorkerEvent::VideoPosterReady { key, loaded } => {
@@ -592,6 +590,7 @@ impl FolioApp {
                         .workspace
                         .drop_tab(drag.from_pane, drag.from_tab_idx, to_pane, zone)
                 {
+                    self.reconcile_closed_tabs_and_docs();
                     self.on_active_document_changed();
                 }
                 self.hover.drop = None;

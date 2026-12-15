@@ -23,7 +23,7 @@ use folio_core::{
 use iced::futures::stream::{self, Stream};
 use iced::widget::{Id, container, space};
 use iced::{Background, Border, Element, Task};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -637,12 +637,9 @@ impl FolioApp {
 
     /// Returns `true` when any live open document has a background autosave write in flight.
     pub fn has_autosave_in_flight(&self) -> bool {
-        let open_docs = self.live_open_doc_ids();
-        open_docs.iter().any(|id| {
-            self.documents
-                .get(id)
-                .is_some_and(|d| matches!(d.autosave_state, AutosaveState::Autosaving { .. }))
-        })
+        self.documents
+            .values()
+            .any(|d| matches!(d.autosave_state, AutosaveState::Autosaving { .. }))
     }
 
     /// Blocks until `AutosaveWorker`'s OS thread finishes queued file writes and pushes their
@@ -685,10 +682,10 @@ impl FolioApp {
         if !self.settings.writing.autosave_enabled {
             return None;
         }
-        let open_docs = self.live_open_doc_ids();
-        let min_deadline = open_docs
-            .iter()
-            .filter_map(|id| self.documents.get(id)?.autosave_state.deadline_ms())
+        let min_deadline = self
+            .documents
+            .values()
+            .filter_map(|d| d.autosave_state.deadline_ms())
             .min()?;
         Some(match self.chrome.autosave_retry_after_ms {
             Some(retry_ms) => min_deadline.max(retry_ms),
@@ -732,13 +729,6 @@ impl FolioApp {
         let _ = self.drain_worker_events_sync();
     }
 
-    pub(super) fn live_open_doc_ids(&self) -> BTreeSet<DocId> {
-        self.tab_models
-            .values()
-            .map(|tab| DocId(tab.doc_id))
-            .collect()
-    }
-
     /// Preserves the one-open-document-per-path invariant when `saving_doc_id` saves over a
     /// target path that another live open document already claims, detaching the other document
     /// and migrating any existing autosave backup and durable sidecar to its own `untitled-{slot}`.
@@ -748,18 +738,19 @@ impl FolioApp {
         target_path: &Path,
     ) {
         let target_norm = normalize_path_for_document_key(target_path);
-        let conflicting: Vec<DocId> = self
-            .live_open_doc_ids()
-            .into_iter()
-            .filter(|&id| {
-                id != saving_doc_id
-                    && self
-                        .documents
-                        .get(&id)
-                        .and_then(|d| d.path.as_deref())
-                        .is_some_and(|p| normalize_path_for_document_key(p) == target_norm)
+        let mut conflicting: Vec<DocId> = self
+            .documents
+            .iter()
+            .filter_map(|(&id, doc)| {
+                (id != saving_doc_id
+                    && doc
+                        .path
+                        .as_deref()
+                        .is_some_and(|p| normalize_path_for_document_key(p) == target_norm))
+                .then_some(id)
             })
             .collect();
+        conflicting.sort_unstable();
         if conflicting.is_empty() {
             return;
         }
@@ -855,7 +846,8 @@ impl FolioApp {
         let now_ms = self.now_ms();
         self.chrome.autosave_retry_after_ms = None;
         let mtime = self.mtime_override();
-        let open_ids: Vec<DocId> = self.live_open_doc_ids().into_iter().collect();
+        let mut open_ids: Vec<DocId> = self.documents.keys().copied().collect();
+        open_ids.sort_unstable();
 
         for doc_id in open_ids {
             let due = self
@@ -910,11 +902,10 @@ impl FolioApp {
 
     fn clear_retry_backoff_if_no_overdue_doc(&mut self) {
         let now_ms = self.now_ms();
-        let any_overdue = self.live_open_doc_ids().into_iter().any(|id| {
-            self.documents
-                .get(&id)
-                .is_some_and(|d| d.autosave_state.is_flush_due(now_ms, true))
-        });
+        let any_overdue = self
+            .documents
+            .values()
+            .any(|d| d.autosave_state.is_flush_due(now_ms, true));
         if !any_overdue {
             self.chrome.autosave_retry_after_ms = None;
         }

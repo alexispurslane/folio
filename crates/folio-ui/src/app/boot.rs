@@ -31,7 +31,7 @@ use folio_typo::{
 };
 use iced::{Color, Event, Font, Subscription, Task, Theme, event, mouse, time, window};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex, RwLock};
@@ -265,6 +265,47 @@ pub(super) struct InitialDocumentBundle {
     pub(super) next_doc_id: u64,
 }
 
+fn build_citations_ui_state(
+    bg: citations_ops::BackgroundBootServices,
+    allow_firefox_watcher: bool,
+    creds_path: Option<PathBuf>,
+) -> (CitationsUiState, u64) {
+    let citations_ops::BackgroundBootServices {
+        cite,
+        sync_creds,
+        http_client,
+        favicon_client,
+        ..
+    } = bg;
+    let favicon_handles_order: VecDeque<String> = cite.favicon_handles.keys().cloned().collect();
+    let state = CitationsUiState {
+        store: cite.citation_store,
+        store_writer: cite.store_writer,
+        search_index: cite.search_index,
+        firefox_watcher: cite.firefox_watcher,
+        allow_firefox_watcher,
+        http_client,
+        favicon_client,
+        cloud_sync: CloudSyncState {
+            creds_path,
+            creds: sync_creds,
+            pending_fxa: None,
+            fxa_redirect_input: String::new(),
+            in_flight: false,
+        },
+        favicon_handles: cite.favicon_handles,
+        favicon_handles_order,
+        favicon_fetching: HashSet::new(),
+        favicon_missing: HashSet::new(),
+        favicon_missing_order: VecDeque::new(),
+        library_filter: LibraryFilter::All,
+        bookmarks_query: String::new(),
+        bookmarks_page: 0,
+        bookmarks_page_hits: Vec::new(),
+    };
+    (state, cite.words_typed_today)
+}
+
 impl FolioApp {
     fn boot(
         fonts: FontLibrary,
@@ -358,18 +399,6 @@ impl FolioApp {
             );
             (init, bg.join().expect("boot background services"))
         });
-        let citations_ops::BackgroundBootServices {
-            cite,
-            sync_creds,
-            atproto_session,
-            substack_config,
-            http_client,
-            favicon_client,
-        } = bg;
-        let firefox_sync_path = boot_int.firefox_sync_path;
-        let atproto_account_path = boot_int.atproto_account_path;
-        let substack_config_path = boot_int.substack_config_path;
-
         let services = build_render_services(RenderServicesInit {
             index_hub,
             fonts,
@@ -377,10 +406,14 @@ impl FolioApp {
             personal_dict: &personal_dict,
             settings: &settings,
             initial_typo: &initial_typo,
-            search_index: Arc::clone(&cite.search_index),
-            store_writer: cite.store_writer.clone(),
+            search_index: Arc::clone(&bg.cite.search_index),
+            store_writer: bg.cite.store_writer.clone(),
             worker_events_tx: worker_events_tx.clone(),
         });
+        let atproto_session = bg.atproto_session.clone();
+        let substack_config = bg.substack_config.clone();
+        let (citations_ui, words_typed_today) =
+            build_citations_ui_state(bg, enable_firefox_watcher, boot_int.firefox_sync_path);
 
         let initial_focused_pane = init.workspace.focused_pane.0;
         let search_ignores = services.search_worker.ignore_store();
@@ -413,31 +446,9 @@ impl FolioApp {
             },
             doc_map: DocMapState::default(),
             media: MediaState::default(),
-            citations_ui: CitationsUiState {
-                store: cite.citation_store,
-                store_writer: cite.store_writer,
-                search_index: cite.search_index,
-                firefox_watcher: cite.firefox_watcher,
-                allow_firefox_watcher: enable_firefox_watcher,
-                http_client,
-                favicon_client,
-                cloud_sync: CloudSyncState {
-                    creds_path: firefox_sync_path,
-                    creds: sync_creds,
-                    pending_fxa: None,
-                    fxa_redirect_input: String::new(),
-                    in_flight: false,
-                },
-                favicon_handles: cite.favicon_handles,
-                favicon_fetching: HashSet::new(),
-                favicon_missing: HashSet::new(),
-                library_filter: LibraryFilter::All,
-                bookmarks_query: String::new(),
-                bookmarks_page: 0,
-                bookmarks_page_hits: Vec::new(),
-            },
-            atproto_ui: AtprotoUiState::new(atproto_account_path, atproto_session),
-            substack_ui: SubstackUiState::new(substack_config_path, substack_config),
+            citations_ui,
+            atproto_ui: AtprotoUiState::new(boot_int.atproto_account_path, atproto_session),
+            substack_ui: SubstackUiState::new(boot_int.substack_config_path, substack_config),
             publish_runtime: PublishRuntimeState::default(),
             app_update: AppUpdateUiState::from_boot(load_sync_creds),
             entities_inspector: entities_inspector::EntitiesInspectorState::default(),
@@ -450,7 +461,7 @@ impl FolioApp {
             },
             motion: initial_motion,
             test_hooks: TestHooks::default(),
-            words_typed_today: cite.words_typed_today,
+            words_typed_today,
             status_toast: init.initial_toast,
             worker_events_tx,
             worker_events_stream,

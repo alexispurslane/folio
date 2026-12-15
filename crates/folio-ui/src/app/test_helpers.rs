@@ -341,6 +341,11 @@ impl FolioApp {
         self.citations_ui.favicon_handles.contains_key(domain)
     }
 
+    /// Returns `true` if `domain` is cached as having no available favicon.
+    pub fn is_favicon_missing(&self, domain: &str) -> bool {
+        self.citations_ui.favicon_missing.contains(domain)
+    }
+
     /// Returns the last `images_layout_epoch` observed by `FolioApp`.
     pub fn last_images_epoch(&self) -> u64 {
         self.media.last_images_epoch
@@ -946,85 +951,15 @@ impl FolioApp {
     }
 
     /// Verifies `EditorSession::check_invariants` on every live `LiveTabModel` across all panes.
-    /// Runs `WorkspaceLayout::check_invariants()`, verifies `tab_models` matches live workspace
-    /// tabs 1-to-1, and checks every open `DocumentBuffer`'s and `UiBlockCache`'s invariants.
+    /// Runs `WorkspaceLayout::check_invariants()`, verifies `tab_models` and `documents` match
+    /// live workspace tabs 1-to-1, and checks per-doc/per-pane stores and cache caps.
     pub fn check_internal_invariants(&self) {
         self.workspace.check_invariants();
         self.motion.check_invariants();
         self.check_integrations_invariants();
-        let live_tabs: std::collections::HashSet<crate::workspace::TabId> = self
-            .workspace
-            .pane_ids()
-            .into_iter()
-            .flat_map(|pid| {
-                self.workspace
-                    .tabs_of(pid)
-                    .unwrap_or(&[])
-                    .iter()
-                    .map(|t| t.tab_id)
-            })
-            .collect();
-        assert_eq!(
-            self.tab_models.len(),
-            live_tabs.len(),
-            "tab_models map leaked or missed tabs relative to workspace"
-        );
-        for tid in &live_tabs {
-            assert!(
-                self.tab_models.contains_key(tid),
-                "workspace tab {tid:?} missing LiveTabModel"
-            );
-        }
-        for open in self.documents.values() {
-            open.doc.read(DocumentBuffer::check_invariants);
-            assert_eq!(
-                open.dirty,
-                open.autosave_state.is_dirty(),
-                "OpenDocument {:?} dirty flag out of sync with autosave_state {:?}",
-                open.id,
-                open.autosave_state
-            );
-        }
-        let mut live_paths = std::collections::HashSet::new();
-        let mut live_untitled_slots = std::collections::HashSet::new();
-        for doc_id in self.live_open_doc_ids() {
-            if let Some(open) = self.documents.get(&doc_id) {
-                if let Some(ref p) = open.path {
-                    let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-                    assert!(
-                        live_paths.insert(canon.clone()),
-                        "duplicate live OpenDocument for canonical path {}",
-                        canon.display()
-                    );
-                }
-                if let Some(ref slot) = open.untitled_slot {
-                    assert!(
-                        live_untitled_slots.insert(slot.clone()),
-                        "duplicate live OpenDocument for untitled slot {slot}"
-                    );
-                }
-                assert!(
-                    open.sidecar.is_empty()
-                        || open.path.is_some()
-                        || open.untitled_slot.is_some(),
-                    "live OpenDocument {:?} has non-empty sidecar without path or untitled_slot",
-                    open.id
-                );
-            }
-        }
-        for pid in self.workspace.pane_ids() {
-            for tab in self.workspace.tabs_of(pid).unwrap_or(&[]) {
-                if let Some(open) = self.documents.get(&tab.doc_id) {
-                    assert_eq!(
-                        tab.save_state,
-                        open.autosave_state.tab_save_state(),
-                        "TabEntry {:?} save_state out of sync with OpenDocument {:?}",
-                        tab.tab_id,
-                        open.id
-                    );
-                }
-            }
-        }
+        self.check_workspace_doc_bijection_invariants();
+        self.check_document_durability_invariants();
+        self.check_media_and_cache_invariants();
         if let Some(palette) = self.overlay.as_command_palette() {
             let count = crate::command_palette::rank_palette_commands(
                 &palette.query,
@@ -1055,6 +990,162 @@ impl FolioApp {
             }
         }
         self.services.check_invariants();
+    }
+
+    fn check_workspace_doc_bijection_invariants(&self) {
+        let live_panes: std::collections::HashSet<PaneId> =
+            self.workspace.pane_ids().into_iter().collect();
+        let mut live_tabs = std::collections::HashSet::new();
+        let mut live_docs = std::collections::HashSet::new();
+        for &pid in &live_panes {
+            for tab in self.workspace.tabs_of(pid).unwrap_or(&[]) {
+                live_tabs.insert(tab.tab_id);
+                live_docs.insert(tab.doc_id);
+            }
+        }
+        assert_eq!(
+            self.tab_models.len(),
+            live_tabs.len(),
+            "tab_models map leaked or missed tabs relative to workspace"
+        );
+        for tid in &live_tabs {
+            assert!(
+                self.tab_models.contains_key(tid),
+                "workspace tab {tid:?} missing LiveTabModel"
+            );
+        }
+        assert_eq!(
+            self.documents.len(),
+            live_docs.len(),
+            "documents map leaked or missed documents relative to live workspace tabs"
+        );
+        for doc_id in &live_docs {
+            assert!(
+                self.documents.contains_key(doc_id),
+                "live workspace doc {doc_id:?} missing OpenDocument"
+            );
+        }
+        if let Ok(tags) = self.services.doc_usage_tags.read() {
+            for &raw_id in tags.keys() {
+                assert!(
+                    live_docs.contains(&crate::workspace::DocId(raw_id)),
+                    "doc_usage_tags leaked closed doc {raw_id}"
+                );
+            }
+        }
+        for &doc_id in self.media.metadata_editors.keys() {
+            assert!(
+                live_docs.contains(&doc_id),
+                "metadata_editors leaked closed doc {doc_id:?}"
+            );
+        }
+        for &doc_id in self.media.metadata_secondary_expanded.keys() {
+            assert!(
+                live_docs.contains(&doc_id),
+                "metadata_secondary_expanded leaked closed doc {doc_id:?}"
+            );
+        }
+        for &(tab_id, _) in self.media.video_players.keys() {
+            assert!(
+                live_tabs.contains(&tab_id),
+                "video_players leaked closed tab {tab_id:?}"
+            );
+        }
+        for &(tab_id, _) in self.media.video_block_hints.keys() {
+            assert!(
+                live_tabs.contains(&tab_id),
+                "video_block_hints leaked closed tab {tab_id:?}"
+            );
+        }
+        if let Some((doc_id, _, _)) = self.doc_map.key {
+            assert!(
+                live_docs.contains(&doc_id),
+                "doc_map.key leaked closed doc {doc_id:?}"
+            );
+        }
+        if let Ok(cpu_cache) = self.services.cpu_doc_cache.lock() {
+            assert!(
+                cpu_cache.all_panes_satisfy(|pid| live_panes.contains(&PaneId(pid))),
+                "cpu_doc_cache leaked closed pane strip cache"
+            );
+        }
+    }
+
+    fn check_document_durability_invariants(&self) {
+        let mut live_paths = std::collections::HashSet::new();
+        let mut live_untitled_slots = std::collections::HashSet::new();
+        for open in self.documents.values() {
+            open.doc.read(DocumentBuffer::check_invariants);
+            assert_eq!(
+                open.dirty,
+                open.autosave_state.is_dirty(),
+                "OpenDocument {:?} dirty flag out of sync with autosave_state {:?}",
+                open.id,
+                open.autosave_state
+            );
+            if let Some(ref p) = open.path {
+                let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+                assert!(
+                    live_paths.insert(canon.clone()),
+                    "duplicate live OpenDocument for canonical path {}",
+                    canon.display()
+                );
+            }
+            if let Some(ref slot) = open.untitled_slot {
+                assert!(
+                    live_untitled_slots.insert(slot.clone()),
+                    "duplicate live OpenDocument for untitled slot {slot}"
+                );
+            }
+            assert!(
+                open.sidecar.is_empty()
+                    || open.path.is_some()
+                    || open.untitled_slot.is_some(),
+                "live OpenDocument {:?} has non-empty sidecar without path or untitled_slot",
+                open.id
+            );
+        }
+        for pid in self.workspace.pane_ids() {
+            for tab in self.workspace.tabs_of(pid).unwrap_or(&[]) {
+                if let Some(open) = self.documents.get(&tab.doc_id) {
+                    assert_eq!(
+                        tab.save_state,
+                        open.autosave_state.tab_save_state(),
+                        "TabEntry {:?} save_state out of sync with OpenDocument {:?}",
+                        tab.tab_id,
+                        open.id
+                    );
+                }
+            }
+        }
+    }
+
+    fn check_media_and_cache_invariants(&self) {
+        assert!(
+            self.media.image_cache.len() <= super::MediaState::MAX_CACHED_IMAGES,
+            "image_cache exceeded cap ({})",
+            self.media.image_cache.len()
+        );
+        assert!(
+            self.media.video_cache.len() <= super::MediaState::MAX_CACHED_VIDEOS,
+            "video_cache exceeded cap ({})",
+            self.media.video_cache.len()
+        );
+        assert!(
+            self.media.video_failed.len() <= super::MediaState::MAX_FAILED_VIDEOS,
+            "video_failed exceeded cap ({})",
+            self.media.video_failed.len()
+        );
+        assert!(
+            self.citations_ui.favicon_handles.len() <= super::CitationsUiState::MAX_FAVICON_HANDLES,
+            "favicon_handles exceeded cap ({})",
+            self.citations_ui.favicon_handles.len()
+        );
+        assert!(
+            self.citations_ui.favicon_missing.len() <= super::CitationsUiState::MAX_FAVICON_MISSING,
+            "favicon_missing exceeded cap ({})",
+            self.citations_ui.favicon_missing.len()
+        );
     }
 
     pub fn check_all_tab_session_invariants(&self) {
