@@ -4,7 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/alexispurslane/folio)](https://github.com/alexispurslane/folio/releases/latest)
 [![License: 0BSD](https://img.shields.io/badge/license-0BSD-blue.svg)](LICENSE)
 
-Folio is a native Markdown focus writer in Rust for essays, academic manuscripts, and screenplays. It combines whole-paragraph typography, live document transclusion, automatic citations, multi-browser archiving, direct publishing, and offline spellcheck in one desktop app. Folio renders on the GPU (`wgpu`) or on the CPU (`tiny-skia`).
+Folio is a native Markdown focus writer in Rust for long-form fiction, nonfiction, and screenplays. It combines whole-paragraph typography, live document transclusion, automatic citations, multi-browser archiving, direct publishing, and offline spellcheck in one desktop app. Folio renders on the GPU (`wgpu`) or on the CPU (`tiny-skia`).
 
 ![Folio Workbench workspace in Paper Light showing the Unified Document Map, GPU typeset prose with centered italic blockquote, display LaTeX equation, editorial comment marker, and Citations inspector](docs/screenshots/hero.png)
 
