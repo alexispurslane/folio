@@ -5,7 +5,7 @@
 use super::ttf_subset::{subset_prefix_tag, subset_truetype_preserve_gids};
 use super::{
     CHAR_WIDTH_PT, DrawCmd, FONT_SIZE_PT, LEFT_MARGIN_PT, PageLayoutSpec, STYLE_BOLD, STYLE_ITALIC,
-    STYLE_UNDERLINE,
+    STYLE_STRIKETHROUGH, STYLE_UNDERLINE,
 };
 use crate::fonts::CourierPrimePdfFonts;
 use flate2::{Compression, write::ZlibEncoder};
@@ -222,6 +222,7 @@ fn render_page_stream(
     for cmd in cmds {
         let mut cursor_x = cmd.x;
         let mut underlines: Vec<(f32, f32)> = Vec::new();
+        let mut strikethroughs: Vec<(f32, f32)> = Vec::new();
         let has_text = cmd.segments.iter().any(|s| !s.text.is_empty());
         if !has_text {
             continue;
@@ -240,14 +241,21 @@ fn render_page_stream(
             if seg.style & STYLE_UNDERLINE != 0 {
                 underlines.push((cursor_x, cursor_x + seg_w));
             }
+            if seg.style & STYLE_STRIKETHROUGH != 0 {
+                strikethroughs.push((cursor_x, cursor_x + seg_w));
+            }
             cursor_x += seg_w;
         }
         stream.push_str("ET\n");
-        if !underlines.is_empty() {
-            let uy = cmd.y - 1.8;
+        if !underlines.is_empty() || !strikethroughs.is_empty() {
             stream.push_str("0.6 w\n");
+            let uy = cmd.y - 1.8;
             for (x1, x2) in underlines {
                 let _ = writeln!(stream, "{x1:.2} {uy:.2} m {x2:.2} {uy:.2} l S");
+            }
+            let sy = cmd.y + FONT_SIZE_PT * 0.30;
+            for (x1, x2) in strikethroughs {
+                let _ = writeln!(stream, "{x1:.2} {sy:.2} m {x2:.2} {sy:.2} l S");
             }
         }
     }
@@ -565,8 +573,14 @@ pub(super) fn encode_pdf_1_4(
     title_page: Option<&[DrawCmd]>,
     body_pages: &[Vec<DrawCmd>],
     fonts: Option<&CourierPrimePdfFonts>,
+    show_first_page_number: bool,
 ) -> Vec<u8> {
-    let used_styles = collect_used_styles(title_page, body_pages, !body_pages.is_empty());
+    let has_any_header = if show_first_page_number {
+        !body_pages.is_empty()
+    } else {
+        body_pages.len() > 1
+    };
+    let used_styles = collect_used_styles(title_page, body_pages, has_any_header);
     let (mut font_plans, slot_to_plan, first_page_stream_id) = plan_font_slots(used_styles, fonts);
 
     let mut rendered_streams: Vec<String> =
@@ -581,10 +595,12 @@ pub(super) fn encode_pdf_1_4(
         ));
     }
     for (body_idx, cmds) in body_pages.iter().enumerate() {
+        let page_num = body_idx + 1;
+        let header = (page_num > 1 || show_first_page_number).then_some(page_num);
         rendered_streams.push(render_page_stream(
             spec,
             cmds,
-            Some(body_idx + 1),
+            header,
             &mut font_plans,
             &slot_to_plan,
         ));

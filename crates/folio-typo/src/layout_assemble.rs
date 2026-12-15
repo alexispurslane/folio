@@ -329,15 +329,10 @@ pub(crate) fn position_broken_line(
     } else {
         line_indent
     };
-    let line_width = if is_centered {
-        content_w
-    } else {
-        assembler.x + left_hang
-    };
 
     assembler.finish(
         bl,
         ctx.hard_line_start,
-        (x_origin, left_hang, line_width),
+        (x_origin, left_hang, content_w),
     )
 }

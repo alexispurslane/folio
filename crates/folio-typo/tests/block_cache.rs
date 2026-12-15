@@ -913,3 +913,181 @@ fn convergence_worker_prioritizes_viewport_center_and_bounds_large_docs() {
         "distant block 0 must not be measured when viewport_center is 5000"
     );
 }
+
+#[test]
+fn typo13_promote_full_with_zero_full_limit_updates_ui_touched_and_recency() {
+    let mut engine = ParagraphLayoutEngine::new(FontLibrary::load_default());
+    let cfg = TypographyConfig::default();
+    let (proj, laid) = sample_shaped(&mut engine, "Zero full limit block.", &cfg);
+
+    // 1. Worker inserts 4 blocks; UI calls promote_full on the oldest (k0) when full_limit == 0.
+    //    k0 must become ui_touched so a 5th worker insert evicts worker-only k1, not k0.
+    let cache: SharedBlockCache<u64, usize> = SharedBlockCache::with_limits(4, 0);
+    let keys: Vec<BlockCacheKey> = (0..5u64).map(|g| BlockCacheKey::new(g, 0, &cfg)).collect();
+    for &k in &keys[..4] {
+        cache.insert_worker_shaped(k, Arc::clone(&proj), Arc::clone(&laid));
+    }
+    cache.promote_full(
+        keys[0],
+        FullBlockPayload {
+            style_key: 1,
+            projection: Arc::clone(&proj),
+            layout: Arc::clone(&laid),
+            full: Arc::new(0),
+        },
+    );
+    cache.insert_worker_shaped(keys[4], Arc::clone(&proj), Arc::clone(&laid));
+    assert_eq!(
+        cache.stage(keys[0], None),
+        BlockCacheStage::Shaped,
+        "promote_full with full_limit==0 must mark existing entry ui_touched"
+    );
+    assert_eq!(
+        cache.stage(keys[1], None),
+        BlockCacheStage::NotCached,
+        "oldest worker-only entry k1 should be evicted instead of UI-promoted k0"
+    );
+    cache.check_invariants();
+
+    // 2. When all 4 entries are UI-touched, promote_full on k0 must also refresh its last_used
+    //    timestamp so a 5th UI insert evicts k1 (oldest), not k0.
+    let cache_ui: SharedBlockCache<u64, usize> = SharedBlockCache::with_limits(4, 0);
+    for &k in &keys[..4] {
+        cache_ui.promote_shaped(k, Arc::clone(&proj), Arc::clone(&laid));
+    }
+    cache_ui.promote_full(
+        keys[0],
+        FullBlockPayload {
+            style_key: 1,
+            projection: Arc::clone(&proj),
+            layout: Arc::clone(&laid),
+            full: Arc::new(0),
+        },
+    );
+    cache_ui.promote_shaped(keys[4], Arc::clone(&proj), Arc::clone(&laid));
+    assert_eq!(
+        cache_ui.stage(keys[0], None),
+        BlockCacheStage::Shaped,
+        "promote_full with full_limit==0 must refresh last_used on existing UI-touched entry"
+    );
+    assert_eq!(
+        cache_ui.stage(keys[1], None),
+        BlockCacheStage::NotCached,
+        "oldest UI-touched entry k1 should be evicted instead of refreshed k0"
+    );
+    cache_ui.check_invariants();
+}
+
+#[test]
+fn typo13_poisoned_write_lock_resets_cache_invariants_cleanly() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct PanicOnceDrop {
+        armed: Arc<AtomicBool>,
+    }
+
+    impl Drop for PanicOnceDrop {
+        fn drop(&mut self) {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                panic!("simulated panic during Full demotion drop");
+            }
+        }
+    }
+
+    let mut engine = ParagraphLayoutEngine::new(FontLibrary::load_default());
+    let cfg = TypographyConfig::default();
+    let (proj, laid) = sample_shaped(&mut engine, "Poison recovery block.", &cfg);
+
+    let cache: SharedBlockCache<u64, PanicOnceDrop> = SharedBlockCache::with_limits(4, 1);
+    let armed = Arc::new(AtomicBool::new(true));
+    let k0 = BlockCacheKey::new(1, 0, &cfg);
+    let k1 = BlockCacheKey::new(2, 0, &cfg);
+    let k2 = BlockCacheKey::new(3, 0, &cfg);
+
+    cache.promote_full(
+        k0,
+        FullBlockPayload {
+            style_key: 1,
+            projection: Arc::clone(&proj),
+            layout: Arc::clone(&laid),
+            full: Arc::new(PanicOnceDrop {
+                armed: Arc::clone(&armed),
+            }),
+        },
+    );
+
+    // Trigger demotion of k0 while holding the exclusive write lock, poisoning the RwLock
+    // right between `entry.full.take()` and `inner.full_count -= 1`.
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        cache.promote_full(
+            k1,
+            FullBlockPayload {
+                style_key: 1,
+                projection: Arc::clone(&proj),
+                layout: Arc::clone(&laid),
+                full: Arc::new(PanicOnceDrop {
+                    armed: Arc::new(AtomicBool::new(false)),
+                }),
+            },
+        );
+    }));
+    assert!(res.is_err(), "expected simulated panic to poison write lock");
+
+    // Cache must NOT silently continue with drifted full_count; invariants must be restored clean.
+    cache.check_invariants();
+    let stats = cache.stats();
+    assert_eq!(stats.shaped_entries, 0);
+    assert_eq!(stats.full_entries, 0);
+
+    // Subsequent promotions work cleanly after recovery.
+    cache.promote_full(
+        k2,
+        FullBlockPayload {
+            style_key: 1,
+            projection: proj,
+            layout: laid,
+            full: Arc::new(PanicOnceDrop {
+                armed: Arc::new(AtomicBool::new(false)),
+            }),
+        },
+    );
+    assert_eq!(cache.stage(k2, Some(1)), BlockCacheStage::Full);
+    cache.check_invariants();
+}
+
+#[test]
+fn typo13_full_of_full_worker_inserts_short_circuit_without_eviction_spin() {
+    let mut engine = ParagraphLayoutEngine::new(FontLibrary::load_default());
+    let cfg = TypographyConfig::default();
+    let (proj, laid) = sample_shaped(&mut engine, "Full-of-Full fast path.", &cfg);
+
+    let cap = 2_048usize;
+    let cache: SharedBlockCache<u64, usize> = SharedBlockCache::with_limits(cap, cap);
+    for i in 0..cap {
+        let k = BlockCacheKey::new(i as u64, 0, &cfg);
+        cache.promote_full(
+            k,
+            FullBlockPayload {
+                style_key: 1,
+                projection: Arc::clone(&proj),
+                layout: Arc::clone(&laid),
+                full: Arc::new(i),
+            },
+        );
+    }
+    assert_eq!(cache.stats().full_entries, cap);
+
+    let start = Instant::now();
+    for i in 0..5_000u64 {
+        let k = BlockCacheKey::new(100_000 + i, 0, &cfg);
+        cache.insert_worker_shaped(k, Arc::clone(&proj), Arc::clone(&laid));
+    }
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "5,000 worker inserts into full-of-Full cache took {elapsed:?} (expected O(1) short-circuit)"
+    );
+    assert_eq!(cache.stats().full_entries, cap);
+    assert_eq!(cache.stats().shaped_entries, cap);
+    cache.check_invariants();
+}

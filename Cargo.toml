@@ -76,7 +76,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"
 unicode-normalization = "0.1.26"
 unicode-segmentation = "1.13"
 url = "2"
-zeno = "0.3"
+zeno = "=0.3.3"
 
 # Optimize dependencies in dev/test builds so typography, SQLite, and 200k-word
 # tests run at high speed while workspace crates recompile incrementally.

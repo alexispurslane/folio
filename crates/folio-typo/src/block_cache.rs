@@ -19,7 +19,7 @@ use folio_core::{BlockData, DisplayProjection};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// Default maximum number of blocks kept in `Shaped` (or `Full`) state.
 /// Covers an entire 200,000+ word manuscript (~2,700 blocks) with headroom.
@@ -278,10 +278,33 @@ where
         self.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
     }
 
+    fn write_inner(&self) -> RwLockWriteGuard<'_, CacheInner<S, F>> {
+        match self.inner.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                guard.full_count = 0;
+                guard.entries.clear();
+                self.inner.clear_poison();
+                guard
+            }
+        }
+    }
+
+    fn read_inner(&self) -> RwLockReadGuard<'_, CacheInner<S, F>> {
+        loop {
+            match self.inner.read() {
+                Ok(guard) => return guard,
+                Err(poisoned) => drop(poisoned),
+            }
+            drop(self.write_inner());
+        }
+    }
+
     /// Reports the current stage (`NotCached`, `Shaped`, or `Full`) for `key`.
     /// When `style_key` is `Some(s)`, returns `Full` only if the stored `Full` payload matches `s`.
     pub fn stage(&self, key: BlockCacheKey, style_key: Option<S>) -> BlockCacheStage {
-        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let guard = self.read_inner();
         match guard.entries.get(&key) {
             None => BlockCacheStage::NotCached,
             Some(entry) => match (&entry.full, style_key) {
@@ -298,7 +321,7 @@ where
         &self,
         key: BlockCacheKey,
     ) -> Option<(Arc<DisplayProjection>, Arc<PositionedParagraph>)> {
-        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let guard = self.read_inner();
         guard
             .entries
             .get(&key)
@@ -311,7 +334,7 @@ where
         &self,
         key: BlockCacheKey,
     ) -> Option<(Arc<DisplayProjection>, Arc<PositionedParagraph>)> {
-        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let guard = self.read_inner();
         let entry = guard.entries.get(&key)?;
         let tick = self.next_tick();
         entry.last_used.store(tick, Ordering::Relaxed);
@@ -322,7 +345,7 @@ where
     /// UI read-lock lookup for `(key, style_key)`, returning `Full`, `Shaped`, or `NotCached`.
     /// Acquires only a shared read lock and marks any hit UI-touched.
     pub fn lookup(&self, key: BlockCacheKey, style_key: S) -> BlockCacheLookup<F> {
-        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let guard = self.read_inner();
         let Some(entry) = guard.entries.get(&key) else {
             return BlockCacheLookup::NotCached;
         };
@@ -357,11 +380,13 @@ where
         layout: Arc<PositionedParagraph>,
     ) {
         let tick = self.next_tick();
-        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.write_inner();
         if inner.entries.contains_key(&key) {
             return;
         }
-        if inner.entries.len() >= self.shaped_limit && !self.evict_shaped_quarter(&mut inner, false)
+        if inner.entries.len() >= self.shaped_limit
+            && (inner.full_count >= self.shaped_limit
+                || !self.evict_shaped_quarter(&mut inner, false))
         {
             return;
         }
@@ -388,7 +413,7 @@ where
         layout: Arc<PositionedParagraph>,
     ) {
         let tick = self.next_tick();
-        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.write_inner();
         if let Some(existing) = inner.entries.get(&key) {
             existing.last_used.store(tick, Ordering::Relaxed);
             existing.ui_touched.store(true, Ordering::Relaxed);
@@ -423,7 +448,7 @@ where
             full,
         } = payload;
         let tick = self.next_tick();
-        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.write_inner();
 
         let already_present = inner.entries.contains_key(&key);
         let already_full = inner.entries.get(&key).is_some_and(|e| e.full.is_some());
@@ -433,14 +458,22 @@ where
         }
 
         if self.full_limit == 0 {
-            inner.entries.entry(key).or_insert_with(|| CacheEntry {
-                projection,
-                layout,
-                full: None,
-                last_used: AtomicU64::new(tick),
-                full_last_used: AtomicU64::new(0),
-                ui_touched: AtomicBool::new(true),
-            });
+            if let Some(existing) = inner.entries.get(&key) {
+                existing.last_used.store(tick, Ordering::Relaxed);
+                existing.ui_touched.store(true, Ordering::Relaxed);
+            } else {
+                inner.entries.insert(
+                    key,
+                    CacheEntry {
+                        projection,
+                        layout,
+                        full: None,
+                        last_used: AtomicU64::new(tick),
+                        full_last_used: AtomicU64::new(0),
+                        ui_touched: AtomicBool::new(true),
+                    },
+                );
+            }
             self.debug_assert_postconditions(&inner);
             return;
         }
@@ -486,7 +519,7 @@ where
 
     /// Clears all cached `Shaped` and `Full` entries while preserving cache limits.
     pub fn clear(&self) {
-        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.write_inner();
         inner.entries.clear();
         inner.full_count = 0;
         self.debug_assert_postconditions(&inner);
@@ -494,7 +527,7 @@ where
 
     /// Returns occupancy counts and limits for telemetry and tests.
     pub fn stats(&self) -> BlockCacheStats {
-        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let guard = self.read_inner();
         BlockCacheStats {
             shaped_entries: guard.entries.len(),
             full_entries: guard.full_count,
@@ -507,7 +540,7 @@ where
     // Equivalent mutant note: replacing this invariant checker with `()` is unobservable on any
     // bug-free execution because valid cache transitions never violate these assertions.
     pub fn check_invariants(&self) {
-        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let inner = self.read_inner();
         assert!(
             self.full_limit <= self.shaped_limit,
             "full_limit {} exceeded shaped_limit {}",

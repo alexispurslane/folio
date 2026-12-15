@@ -1215,4 +1215,73 @@ proptest::proptest! {
             proptest::prop_assert!(line.right_hang_px.is_finite());
         }
     }
+
+    #[test]
+    fn prop_typo19_positioned_line_width_never_double_counts_hanging_indent(
+        hanging_indent in 8.0f32..80.0f32,
+        measure in 260.0f32..540.0f32,
+        align_idx in 0usize..3,
+    ) {
+        let alignment = match align_idx {
+            0 => AlignmentMode::RaggedRight,
+            1 => AlignmentMode::Justified,
+            _ => AlignmentMode::Centered,
+        };
+        let fonts = FontLibrary::load_default();
+        let mut engine = ParagraphLayoutEngine::new(fonts);
+        let text = "Bringhurst, Robert. The Elements of Typographic Style: Twentieth Anniversary Edition, Hartley & Marks Publishers, 2012.";
+        let cfg = TypographyConfig {
+            measure_px: measure,
+            hanging_indent_px: hanging_indent,
+            alignment,
+            ..TypographyConfig::default()
+        };
+        let laid = engine.layout_plain(text, &cfg);
+        proptest::prop_assert!(laid.lines.len() >= 2);
+        for (idx, line) in laid.lines.iter().enumerate() {
+            if let Some(last_glyph) = line.glyphs.last() {
+                let visual_right = last_glyph.x + last_glyph.advance;
+                let computed_right = line.x_origin - line.left_hang_px + line.width;
+                proptest::prop_assert!(
+                    (computed_right - visual_right).abs() < 3.0,
+                    "line {idx} ({alignment:?}, indent={hanging_indent}): x_origin({}) - left_hang({}) + width({}) = {computed_right}, actual visual_right = {visual_right}",
+                    line.x_origin,
+                    line.left_hang_px,
+                    line.width
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn typo19_hanging_indent_line_width_equals_content_width_uniformly() {
+    let fonts = FontLibrary::load_default();
+    let mut engine = ParagraphLayoutEngine::new(fonts);
+    let entry = "Bringhurst, Robert. The Elements of Typographic Style: Version 4.0, Twentieth Anniversary Edition. Hartley & Marks Publishers, 2012.";
+    for alignment in [
+        AlignmentMode::RaggedRight,
+        AlignmentMode::Justified,
+        AlignmentMode::Centered,
+    ] {
+        let cfg = TypographyConfig {
+            measure_px: 420.0,
+            hanging_indent_px: 28.0,
+            alignment,
+            ..TypographyConfig::default()
+        };
+        let laid = engine.layout_plain(entry, &cfg);
+        assert!(laid.lines.len() >= 2);
+        let cont = &laid.lines[1];
+        let last_glyph = cont.glyphs.last().expect("continuation glyphs");
+        let actual_right = last_glyph.x + last_glyph.advance;
+        let reported_right = cont.x_origin - cont.left_hang_px + cont.width;
+        assert!(
+            (reported_right - actual_right).abs() < 2.0,
+            "{alignment:?}: x_origin({}) - left_hang({}) + width({}) = {reported_right} != actual_right {actual_right}",
+            cont.x_origin,
+            cont.left_hang_px,
+            cont.width
+        );
+    }
 }

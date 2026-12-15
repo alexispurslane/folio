@@ -5,12 +5,12 @@
 use super::{
     BOTTOM_MARGIN_PT, CHAR_WIDTH_PT, CHARACTER_X_PT, DIALOGUE_X_PT, DrawCmd, LEFT_MARGIN_PT,
     LINE_HEIGHT_PT, LineSource, PARENTHETICAL_X_PT, PageBreakAnchor, PageLayoutSpec, STYLE_BOLD,
-    STYLE_ITALIC, STYLE_UNDERLINE, StyledSegment, WrappedLine,
+    STYLE_ITALIC, STYLE_STRIKETHROUGH, STYLE_UNDERLINE, StyledSegment, WrappedLine,
 };
-use crate::screenplay::script_display_text;
+use crate::screenplay::{script_display_text, script_vertical_spacing_lines};
 use folio_core::{
     Block, BlockData, BlockFlags, DocumentBuffer, DocumentMetadata, DocumentSnapshot,
-    EvalCancelToken, ScriptElementKind,
+    EvalCancelToken, InlineKind, InlineSpan, ScriptElementKind, parse_inlines,
 };
 use std::ops::Range;
 
@@ -454,11 +454,7 @@ fn min_keep_lines(units: &[PaginationUnit], start_idx: usize, max_lines: usize) 
         let tr_after = following_transition_rows(units, idx, max_lines);
         let add = match unit {
             PaginationUnit::HeadingLike { kind, lines } => {
-                let gap = if *kind == ScriptElementKind::SceneHeading {
-                    2
-                } else {
-                    1
-                };
+                let gap = script_vertical_spacing_lines(*kind).0 as usize;
                 total = total.saturating_add(gap + lines.len());
                 if total >= max_lines {
                     return max_lines;
@@ -698,10 +694,8 @@ impl PdfPaginator {
     ) {
         let lead = if self.row == 0 {
             0
-        } else if kind == ScriptElementKind::SceneHeading {
-            2
         } else {
-            1
+            script_vertical_spacing_lines(kind).0 as usize
         };
         let required = lead + lines.len() + keep_after;
         if self.row > 0 && self.row + required > self.spec.lines_per_page {
@@ -1058,9 +1052,60 @@ fn choose_forced_dialogue_split(slice: &[TurnLine], avail: usize) -> usize {
     take
 }
 
+fn wrap_title_footer_lines(
+    raw_fields: &[&str],
+    col_chars: usize,
+    max_lines: usize,
+) -> Vec<WrappedLine> {
+    let mut out = Vec::new();
+    for &field in raw_fields {
+        let trimmed_field = field.trim();
+        if trimmed_field.is_empty() {
+            continue;
+        }
+        for raw_line in trimmed_field.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                out.push(WrappedLine::plain(String::new(), 0));
+            } else {
+                let segs = [StyledSegment {
+                    text: trimmed.to_owned(),
+                    style: 0,
+                }];
+                out.extend(wrap_styled_segments(&segs, col_chars));
+            }
+        }
+    }
+    out.truncate(max_lines);
+    out
+}
+
 pub(super) fn build_title_page(spec: PageLayoutSpec, meta: &DocumentMetadata) -> Vec<DrawCmd> {
     let mut cmds = Vec::new();
-    let mut y = spec.height_pt * 0.62;
+    let footer_col_chars = (spec.body_chars / 2).saturating_sub(2).max(1);
+    let max_footer_lines = (spec.lines_per_page / 2).max(1);
+
+    let left_lines = meta
+        .effective_contact()
+        .map(|c| wrap_title_footer_lines(&[c.as_str()], footer_col_chars, max_footer_lines))
+        .unwrap_or_default();
+    let right_lines = wrap_title_footer_lines(
+        &[meta.draft.as_str(), meta.date.as_str()],
+        footer_col_chars,
+        max_footer_lines,
+    );
+
+    let footer_line_count = left_lines.len().max(right_lines.len());
+    let min_centered_bottom_y = if footer_line_count > 0 {
+        let footer_top_y =
+            BOTTOM_MARGIN_PT + (footer_line_count.saturating_sub(1) as f32) * LINE_HEIGHT_PT;
+        footer_top_y + 2.0 * LINE_HEIGHT_PT
+    } else {
+        BOTTOM_MARGIN_PT
+    };
+
+    let mut centered: Vec<(usize, WrappedLine)> = Vec::new();
+    let mut row_offset = 0usize;
     let centered_fields: [(&str, u8, bool); 4] = [
         (&meta.title, STYLE_BOLD | STYLE_UNDERLINE, true),
         (&meta.subtitle, 0, false),
@@ -1072,6 +1117,9 @@ pub(super) fn build_title_page(spec: PageLayoutSpec, meta: &DocumentMetadata) ->
         if raw.is_empty() {
             continue;
         }
+        if !centered.is_empty() && idx > 0 {
+            row_offset += 1;
+        }
         let owned;
         let text = if uppercase {
             owned = raw.to_uppercase();
@@ -1081,57 +1129,53 @@ pub(super) fn build_title_page(spec: PageLayoutSpec, meta: &DocumentMetadata) ->
         };
         let segs = parse_pdf_inlines(text, style);
         for line in wrap_styled_segments(&segs, spec.body_chars) {
-            let x = ((spec.width_pt - (line.char_count as f32) * CHAR_WIDTH_PT) * 0.5)
-                .max(LEFT_MARGIN_PT);
-            cmds.push(DrawCmd {
-                x,
-                y,
-                segments: line.segments,
-            });
-            y -= LINE_HEIGHT_PT;
-        }
-        if idx < 3 {
-            y -= LINE_HEIGHT_PT;
+            centered.push((row_offset, line));
+            row_offset += 1;
         }
     }
 
-    if let Some(contact) = meta.effective_contact() {
-        let lines: Vec<&str> = contact.lines().collect();
-        let mut cy = BOTTOM_MARGIN_PT + (lines.len().saturating_sub(1) as f32) * LINE_HEIGHT_PT;
-        for line in lines {
-            let normalized = normalize_pdf_whitespace(line.trim());
+    let last_offset = centered.last().map_or(0, |(off, _)| *off);
+    let needed_start_y = min_centered_bottom_y + (last_offset as f32) * LINE_HEIGHT_PT;
+    let start_y = (spec.height_pt * 0.62)
+        .max(needed_start_y)
+        .min(spec.row_y(0));
+    for (off, line) in centered {
+        let y = start_y - (off as f32) * LINE_HEIGHT_PT;
+        if y < min_centered_bottom_y - 0.1 {
+            break;
+        }
+        let x = ((spec.width_pt - (line.char_count as f32) * CHAR_WIDTH_PT) * 0.5)
+            .max(LEFT_MARGIN_PT);
+        cmds.push(DrawCmd {
+            x,
+            y,
+            segments: line.segments,
+        });
+    }
+
+    if !left_lines.is_empty() {
+        let mut cy =
+            BOTTOM_MARGIN_PT + (left_lines.len().saturating_sub(1) as f32) * LINE_HEIGHT_PT;
+        for line in left_lines {
             cmds.push(DrawCmd {
                 x: LEFT_MARGIN_PT,
                 y: cy,
-                segments: vec![StyledSegment {
-                    text: normalized,
-                    style: 0,
-                }],
+                segments: line.segments,
             });
             cy -= LINE_HEIGHT_PT;
         }
     }
 
-    let mut right_meta: Vec<String> = Vec::new();
-    if !meta.draft.trim().is_empty() {
-        right_meta.push(normalize_pdf_whitespace(meta.draft.trim()));
-    }
-    if !meta.date.trim().is_empty() {
-        right_meta.push(normalize_pdf_whitespace(meta.date.trim()));
-    }
-    if !right_meta.is_empty() {
+    if !right_lines.is_empty() {
         let mut ry =
-            BOTTOM_MARGIN_PT + (right_meta.len().saturating_sub(1) as f32) * LINE_HEIGHT_PT;
-        for line in right_meta {
-            let chars = line.chars().count();
-            let rx = (spec.right_edge_x - (chars as f32) * CHAR_WIDTH_PT).max(LEFT_MARGIN_PT);
+            BOTTOM_MARGIN_PT + (right_lines.len().saturating_sub(1) as f32) * LINE_HEIGHT_PT;
+        for line in right_lines {
+            let rx = (spec.right_edge_x - (line.char_count as f32) * CHAR_WIDTH_PT)
+                .max(LEFT_MARGIN_PT);
             cmds.push(DrawCmd {
                 x: rx,
                 y: ry,
-                segments: vec![StyledSegment {
-                    text: line,
-                    style: 0,
-                }],
+                segments: line.segments,
             });
             ry -= LINE_HEIGHT_PT;
         }
@@ -1140,12 +1184,14 @@ pub(super) fn build_title_page(spec: PageLayoutSpec, meta: &DocumentMetadata) ->
     cmds
 }
 
+const MAX_INLINE_NESTING_DEPTH: usize = 12;
+
 /// Parses inline Markdown/Fountain spans (`***bold italic***`, `**bold**`, `*italic*`,
-/// `_underline_`, `<u>underline</u>`, `~~strike~~`, `[label](url)`) into styled plain-text
-/// segments with raw Markdown markers stripped.
+/// `_underline_`, `<u>underline</u>`, `~~strike~~`, `[label](url)`) using `folio_core::parse_inlines`
+/// into styled plain-text segments with raw Markdown markers stripped.
 fn parse_pdf_inlines(text: &str, base_style: u8) -> Vec<StyledSegment> {
     let mut out = Vec::new();
-    parse_inlines_into(text, base_style, &mut out);
+    parse_inlines_into(text, base_style, 0, &mut out);
     if out.is_empty() {
         out.push(StyledSegment {
             text: String::new(),
@@ -1171,102 +1217,97 @@ fn push_styled_slice(out: &mut Vec<StyledSegment>, s: &str, style: u8) {
     });
 }
 
-fn find_delimited_span(text: &str, i: usize, marker: &str) -> Option<(usize, usize)> {
-    let content_start = i + marker.len();
-    let rest = text.get(content_start..)?;
-    let bytes = rest.as_bytes();
-    if bytes.is_empty() || bytes[0].is_ascii_whitespace() {
-        return None;
+fn is_intraword_underscore(text: &str, range: &Range<usize>) -> bool {
+    if text.as_bytes().get(range.start) != Some(&b'_') {
+        return false;
     }
-    let rel = rest.find(marker)?;
-    if rel == 0 || bytes[rel - 1].is_ascii_whitespace() {
-        return None;
-    }
-    Some((content_start, content_start + rel))
+    let prev_alnum = text[..range.start]
+        .chars()
+        .next_back()
+        .is_some_and(char::is_alphanumeric);
+    let next_alnum = text[range.end..]
+        .chars()
+        .next()
+        .is_some_and(char::is_alphanumeric);
+    prev_alnum || next_alnum
 }
 
-fn find_html_underline(text: &str, i: usize) -> Option<(usize, usize, usize)> {
-    let open = text.get(i..i + 3)?;
-    if !open.eq_ignore_ascii_case("<u>") {
-        return None;
-    }
-    let content_start = i + 3;
-    let rest = text.get(content_start..)?;
-    for j in 0..=rest.len().saturating_sub(4) {
-        if rest
-            .get(j..j + 4)
-            .is_some_and(|s| s.eq_ignore_ascii_case("</u>"))
+fn emit_inline_span(
+    text: &str,
+    span: &InlineSpan,
+    style: u8,
+    depth: usize,
+    out: &mut Vec<StyledSegment>,
+) {
+    let content = &text[span.content_range.clone()];
+    let is_underscore = text.as_bytes().get(span.raw_range.start) == Some(&b'_');
+    match &span.kind {
+        InlineKind::Strong | InlineKind::Emphasis | InlineKind::StrongEmphasis
+            if is_intraword_underscore(text, &span.raw_range) =>
         {
-            return (j > 0).then_some((content_start, content_start + j, content_start + j + 4));
+            push_styled_slice(out, &text[span.raw_range.clone()], style);
         }
-    }
-    None
-}
-
-fn find_markdown_link(text: &str, i: usize) -> Option<(usize, usize, usize)> {
-    let rest = text.get(i + 1..)?;
-    let close_bracket = rest.find(']')?;
-    let label_start = i + 1;
-    let label_end = label_start + close_bracket;
-    if text.as_bytes().get(label_end + 1) != Some(&b'(') {
-        return None;
-    }
-    let url_start = label_end + 2;
-    let close_paren = text.get(url_start..)?.find(')')?;
-    Some((label_start, label_end, url_start + close_paren + 1))
-}
-
-fn match_inline_at(text: &str, i: usize) -> Option<(usize, usize, usize, u8)> {
-    let bytes = text.as_bytes();
-    match bytes[i] {
-        b'*' => {
-            let run = bytes[i..].iter().take_while(|&&b| b == b'*').count().min(3);
-            let (marker, add) = match run {
-                3 => ("***", STYLE_BOLD | STYLE_ITALIC),
-                2 => ("**", STYLE_BOLD),
-                _ => ("*", STYLE_ITALIC),
+        InlineKind::Strong => {
+            parse_inlines_into(content, style | STYLE_BOLD, depth + 1, out);
+        }
+        InlineKind::Emphasis => {
+            let add = if is_underscore {
+                STYLE_UNDERLINE
+            } else {
+                STYLE_ITALIC
             };
-            let (cs, ce) = find_delimited_span(text, i, marker)?;
-            Some((cs, ce, ce + marker.len(), add))
+            parse_inlines_into(content, style | add, depth + 1, out);
         }
-        b'_' => {
-            let (cs, ce) = find_delimited_span(text, i, "_")?;
-            Some((cs, ce, ce + 1, STYLE_UNDERLINE))
+        InlineKind::StrongEmphasis => {
+            parse_inlines_into(content, style | STYLE_BOLD | STYLE_ITALIC, depth + 1, out);
         }
-        b'<' => {
-            let (cs, ce, end) = find_html_underline(text, i)?;
-            Some((cs, ce, end, STYLE_UNDERLINE))
+        InlineKind::Underline => {
+            parse_inlines_into(content, style | STYLE_UNDERLINE, depth + 1, out);
         }
-        b'~' if bytes.get(i + 1) == Some(&b'~') => {
-            let (cs, ce) = find_delimited_span(text, i, "~~")?;
-            Some((cs, ce, ce + 2, 0))
+        InlineKind::Strikethrough => {
+            parse_inlines_into(content, style | STYLE_STRIKETHROUGH, depth + 1, out);
         }
-        b'[' => {
-            let (ls, le, end) = find_markdown_link(text, i)?;
-            Some((ls, le, end, 0))
+        InlineKind::Link { .. } if text.as_bytes().get(span.raw_range.start) == Some(&b'[') => {
+            parse_inlines_into(content, style, depth + 1, out);
         }
-        _ => None,
+        InlineKind::Link { .. }
+        | InlineKind::Code
+        | InlineKind::EntityTag { .. }
+        | InlineKind::Image { .. } => {
+            push_styled_slice(out, content, style);
+        }
+        InlineKind::Citation { .. }
+        | InlineKind::FootnoteRef { .. }
+        | InlineKind::InlineMath { .. } => {
+            push_styled_slice(out, &text[span.raw_range.clone()], style);
+        }
     }
 }
 
-fn parse_inlines_into(text: &str, style: u8, out: &mut Vec<StyledSegment>) {
-    let len = text.len();
-    let mut i = 0usize;
-    let mut lit_start = 0usize;
-
-    while i < len {
-        if let Some((cs, ce, end, add_style)) = match_inline_at(text, i) {
-            push_styled_slice(out, &text[lit_start..i], style);
-            parse_inlines_into(&text[cs..ce], style | add_style, out);
-            lit_start = end;
-            i = end;
-        } else {
-            i += text[i..].chars().next().map_or(1, char::len_utf8);
-        }
+fn parse_inlines_into(text: &str, style: u8, depth: usize, out: &mut Vec<StyledSegment>) {
+    if text.is_empty() {
+        return;
     }
-
-    if lit_start < len {
-        push_styled_slice(out, &text[lit_start..], style);
+    if depth >= MAX_INLINE_NESTING_DEPTH {
+        push_styled_slice(out, text, style);
+        return;
+    }
+    let spans = parse_inlines(text, 0);
+    if spans.is_empty() {
+        push_styled_slice(out, text, style);
+        return;
+    }
+    let mut cursor = 0usize;
+    for span in &spans {
+        if span.raw_range.start < cursor || span.raw_range.end > text.len() {
+            continue;
+        }
+        push_styled_slice(out, &text[cursor..span.raw_range.start], style);
+        emit_inline_span(text, span, style, depth, out);
+        cursor = span.raw_range.end;
+    }
+    if cursor < text.len() {
+        push_styled_slice(out, &text[cursor..], style);
     }
 }
 
@@ -1289,18 +1330,6 @@ fn wrap_styled_segments_with_source(
         }
     }
     lines
-}
-
-fn normalize_pdf_whitespace(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\r' => {}
-            '\t' => out.push_str("    "),
-            _ => out.push(ch),
-        }
-    }
-    out
 }
 
 /// Word-wraps styled segments into fixed-column monospace lines (`<= max_chars` characters).

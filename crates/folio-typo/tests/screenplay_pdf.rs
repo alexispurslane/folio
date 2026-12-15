@@ -3150,3 +3150,353 @@ fn typo17_worker_late_callback_and_paper_size_change_publish_cleanly() {
         )
     );
 }
+
+/// Extracts horizontal stroke segments `(x1, y, x2)` from PDF `x1 y m x2 y l S` commands.
+fn extract_horizontal_strokes(stream: &str) -> Vec<(f32, f32, f32)> {
+    let mut out = Vec::new();
+    for line in stream.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() == 7
+            && parts[2] == "m"
+            && parts[5] == "l"
+            && parts[6] == "S"
+            && let (Ok(x1), Ok(y1), Ok(x2), Ok(y2)) = (
+                parts[0].parse::<f32>(),
+                parts[1].parse::<f32>(),
+                parts[3].parse::<f32>(),
+                parts[4].parse::<f32>(),
+            )
+            && (y1 - y2).abs() < 0.05
+        {
+            out.push((x1, y1, x2));
+        }
+    }
+    out
+}
+
+#[test]
+fn typo18_inline_parser_preserves_intraword_underscores_renders_strikethrough_and_caps_nesting() {
+    let doc = DocumentBuffer::from_blocks(vec![
+        BlockData::script(
+            ScriptElementKind::SceneHeading,
+            "INT. FILE_NAME_HERE - NIGHT",
+        ),
+        BlockData::script(
+            ScriptElementKind::Action,
+            "Check raw_var_name beside _underlined_ and <u>html</u> and ~~struck~~ text.",
+        ),
+        BlockData::script(
+            ScriptElementKind::Action,
+            format!(
+                "{}core{}",
+                "[".repeat(120),
+                "](https://example.com)".repeat(120)
+            ),
+        ),
+        BlockData::script(
+            ScriptElementKind::Action,
+            format!(
+                "Unmatched {} {} {} {}",
+                "* ".repeat(400),
+                "_ ".repeat(400),
+                "< ".repeat(400),
+                "[ ".repeat(400),
+            ),
+        ),
+    ]);
+
+    let start = Instant::now();
+    let out = export_screenplay_pdf(&doc, &ScreenplayPdfOptions::default());
+    assert!(
+        start.elapsed() < Duration::from_millis(500),
+        "inline parsing with unmatched markers and deep nesting took {:?}",
+        start.elapsed()
+    );
+    let parsed = verify_and_parse_pdf(&out.bytes);
+    let all_text: String = parsed
+        .page_streams
+        .iter()
+        .map(|s| page_joined_text(s))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    // 1. Intraword underscores preserved verbatim without stripping or underlining.
+    assert!(
+        all_text.contains("INT. FILE_NAME_HERE - NIGHT"),
+        "intraword underscores must be preserved in SceneHeading, got:\n{all_text}"
+    );
+    assert!(
+        all_text.contains("raw_var_name"),
+        "intraword underscores must be preserved in Action, got:\n{all_text}"
+    );
+    // 2. Real underline and strikethrough delimiters are stripped.
+    assert!(all_text.contains("underlined"));
+    assert!(!all_text.contains("_underlined_"));
+    assert!(all_text.contains("html"));
+    assert!(!all_text.contains("<u>"));
+    assert!(all_text.contains("struck"));
+    assert!(!all_text.contains("~~"));
+
+    // 3. Strikethrough emits a horizontal stroke ABOVE the baseline (y > baseline),
+    //    distinct from underline strokes BELOW the baseline (y < baseline).
+    let page0 = &parsed.page_streams[0];
+    let items = extract_positioned_text(page0);
+    let (_, struck_y, _) = items
+        .iter()
+        .find(|(_, _, t)| t.contains("struck"))
+        .expect("must find 'struck' segment");
+    let (_, under_y, _) = items
+        .iter()
+        .find(|(_, _, t)| t.contains("underlined"))
+        .expect("must find 'underlined' segment");
+    let strokes = extract_horizontal_strokes(page0);
+    assert!(
+        strokes
+            .iter()
+            .any(|&(_, sy, _)| sy > *struck_y + 1.0 && sy < *struck_y + 7.0),
+        "strikethrough must draw a horizontal stroke above baseline {struck_y}; strokes={strokes:?}"
+    );
+    assert!(
+        strokes
+            .iter()
+            .any(|&(_, uy, _)| uy < *under_y - 0.5 && uy > *under_y - 4.0),
+        "underline must draw a horizontal stroke below baseline {under_y}; strokes={strokes:?}"
+    );
+}
+
+fn assert_title_page_geometry_clean(
+    paper: PaperSize,
+    stream: &str,
+    expected_title_substr: &str,
+) {
+    let (width_pt, height_pt) = paper.dimensions_pt();
+    let left_margin = 108.0_f32;
+    let right_edge = width_pt - 72.0;
+    let top_row_y = height_pt - 72.0;
+    let bottom_margin = 72.0_f32;
+    let char_w = 7.2_f32;
+
+    let items = extract_positioned_text(stream);
+    assert!(!items.is_empty(), "title page must emit text items");
+
+    // 1. Every item stays within page margins horizontally and vertically.
+    for &(x, y, ref txt) in &items {
+        let w = (txt.chars().count() as f32) * char_w;
+        assert!(
+            x >= left_margin - 0.5,
+            "title page item '{txt}' overflows left margin: x={x} < {left_margin}"
+        );
+        assert!(
+            x + w <= right_edge + 0.5,
+            "title page item '{txt}' overflows right margin: right={} > {right_edge}",
+            x + w
+        );
+        assert!(
+            y >= bottom_margin - 0.5 && y <= top_row_y + 0.5,
+            "title page item '{txt}' outside vertical margins: y={y}"
+        );
+    }
+
+    // 2. No two items on the same baseline overlap horizontally.
+    for (i, &(x1, y1, ref t1)) in items.iter().enumerate() {
+        let r1 = x1 + (t1.chars().count() as f32) * char_w;
+        for &(x2, y2, ref t2) in &items[i + 1..] {
+            if (y1 - y2).abs() < 4.0 {
+                let r2 = x2 + (t2.chars().count() as f32) * char_w;
+                assert!(
+                    r1 <= x2 + 0.5 || r2 <= x1 + 0.5,
+                    "title page horizontal overlap at y={y1}: '{t1}' [{x1:.1}..{r1:.1}] vs '{t2}' [{x2:.1}..{r2:.1}]"
+                );
+            }
+        }
+    }
+
+    if !expected_title_substr.is_empty() {
+        let joined = page_joined_text(stream);
+        assert!(joined.contains(expected_title_substr));
+    }
+}
+
+#[test]
+fn typo18_title_page_wraps_footers_to_half_columns_and_clamps_centered_stack_above_footer() {
+    let meta = DocumentMetadata {
+        title: "A Very Long Feature Screenplay Title About Unbounded Horizons".into(),
+        subtitle: (0..18)
+            .map(|i| format!("Subtitle clause {i} describing the dramatic arc across acts."))
+            .collect::<Vec<_>>()
+            .join(" "),
+        credit: "Written by".into(),
+        author: "Alexis Example and Collaborators".into(),
+        contact: "Represented by Literary Agency International, 1234 Wilshire Boulevard Suite 9000, Los Angeles CA 90017\ncontact-very-long-address@agency-example.org".into(),
+        draft: "Fourth Revised Production Shooting Draft Blue Pages".into(),
+        date: "December Fourteenth, Twenty Twenty-Six Revision".into(),
+        ..DocumentMetadata::default()
+    };
+    let doc = DocumentBuffer::from_blocks(vec![
+        BlockData::document_metadata(meta),
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. STUDIO - DAY"),
+    ]);
+
+    for paper in [PaperSize::UsLetter, PaperSize::A4] {
+        let out = export_screenplay_pdf(
+            &doc,
+            &ScreenplayPdfOptions {
+                paper,
+                ..ScreenplayPdfOptions::default()
+            },
+        );
+        assert!(out.has_title_page);
+        let parsed = verify_and_parse_pdf(&out.bytes);
+        assert_title_page_geometry_clean(paper, &parsed.page_streams[0], "A VERY LONG");
+    }
+}
+
+#[test]
+fn typo19_show_first_page_number_false_omits_page_1_header_and_numbers_from_page_2() {
+    let mut blocks = vec![
+        BlockData::document_metadata(DocumentMetadata {
+            title: "WGA Convention Test".into(),
+            author: "Writer".into(),
+            ..DocumentMetadata::default()
+        }),
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. OFFICE - DAY"),
+    ];
+    for i in 0..40 {
+        blocks.push(BlockData::script(
+            ScriptElementKind::Action,
+            format!("Beat {i}: Long descriptive action sentence that wraps cleanly across body pages."),
+        ));
+    }
+    let doc = DocumentBuffer::from_blocks(blocks);
+
+    for (paper, include_title_page) in [
+        (PaperSize::UsLetter, true),
+        (PaperSize::UsLetter, false),
+        (PaperSize::A4, false),
+    ] {
+        let out = export_screenplay_pdf(
+            &doc,
+            &ScreenplayPdfOptions {
+                paper,
+                include_title_page,
+                show_first_page_number: false,
+                ..ScreenplayPdfOptions::default()
+            },
+        );
+        let parsed = verify_and_parse_pdf(&out.bytes);
+        let body_start = usize::from(include_title_page);
+        let body_pages = &parsed.page_streams[body_start..];
+        assert!(body_pages.len() >= 2, "expected >= 2 body pages");
+
+        let header_threshold = paper.dimensions_pt().1 - 60.0;
+        let p1_headers: Vec<_> = extract_positioned_text(&body_pages[0])
+            .into_iter()
+            .filter(|(_, y, _)| *y > header_threshold)
+            .collect();
+        assert!(
+            p1_headers.is_empty(),
+            "body page 1 must omit page number header when show_first_page_number=false, got {p1_headers:?}"
+        );
+
+        for (idx, stream) in body_pages.iter().enumerate().skip(1) {
+            let expected = format!("{}.", idx + 1);
+            let items = extract_positioned_text(stream);
+            assert!(
+                items
+                    .iter()
+                    .any(|(_, y, t)| *y > header_threshold && t.trim() == expected),
+                "body page {} must render '{expected}' header",
+                idx + 1
+            );
+        }
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(48))]
+
+    #[test]
+    fn prop_typo18_inline_markdown_pdf_preserves_intraword_underscores_and_never_overflows(
+        tokens in proptest::collection::vec(
+            proptest::prop_oneof![
+                proptest::prelude::Just("word"),
+                proptest::prelude::Just("ALPHA_BETA_GAMMA"),
+                proptest::prelude::Just("**bold**"),
+                proptest::prelude::Just("*ital*"),
+                proptest::prelude::Just("_under_"),
+                proptest::prelude::Just("<u>html</u>"),
+                proptest::prelude::Just("~~strike~~"),
+                proptest::prelude::Just("[link](https://example.com)"),
+                proptest::prelude::Just("*"),
+                proptest::prelude::Just("_"),
+                proptest::prelude::Just("["),
+                proptest::prelude::Just("~~"),
+            ],
+            1..18,
+        ),
+    ) {
+        let line = format!("{} ALPHA_BETA_GAMMA", tokens.join(" "));
+        let doc = DocumentBuffer::from_blocks(vec![
+            BlockData::script(ScriptElementKind::Action, line),
+        ]);
+        let out = export_screenplay_pdf(&doc, &ScreenplayPdfOptions::default());
+        let parsed = verify_and_parse_pdf(&out.bytes);
+        let joined = parsed
+            .page_streams
+            .iter()
+            .map(|s| page_joined_text(s))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let collapsed = joined.replace('\n', " ");
+        proptest::prop_assert!(
+            collapsed.contains("ALPHA_BETA_GAMMA"),
+            "intraword token corrupted in PDF text: {collapsed:?}"
+        );
+    }
+
+    #[test]
+    fn prop_typo18_title_page_never_overlaps_or_overflows_margins(
+        title_words in 1usize..16,
+        subtitle_words in 0usize..80,
+        contact_lines in 1usize..8,
+        contact_len in 5usize..70,
+        draft_len in 0usize..65,
+        date_len in 0usize..65,
+        is_a4 in proptest::prelude::any::<bool>(),
+    ) {
+        let paper = if is_a4 { PaperSize::A4 } else { PaperSize::UsLetter };
+        let make_phrase = |n: usize, word: &str| {
+            std::iter::repeat_n(word, n).collect::<Vec<_>>().join(" ")
+        };
+        let make_chars = |n: usize, ch: char| {
+            (0..n).map(|i| if i % 9 == 8 { ' ' } else { ch }).collect::<String>()
+        };
+        let contact = (0..contact_lines)
+            .map(|i| format!("L{i} {}", make_chars(contact_len, 'c')))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let meta = DocumentMetadata {
+            title: make_phrase(title_words, "TITLE"),
+            subtitle: make_phrase(subtitle_words, "subword"),
+            credit: "Written by".into(),
+            author: "Jane Doe".into(),
+            contact,
+            draft: make_chars(draft_len, 'd'),
+            date: make_chars(date_len, 't'),
+            ..DocumentMetadata::default()
+        };
+        let doc = DocumentBuffer::from_blocks(vec![
+            BlockData::document_metadata(meta),
+            BlockData::script(ScriptElementKind::Action, "Fade in."),
+        ]);
+        let out = export_screenplay_pdf(
+            &doc,
+            &ScreenplayPdfOptions {
+                paper,
+                ..ScreenplayPdfOptions::default()
+            },
+        );
+        let parsed = verify_and_parse_pdf(&out.bytes);
+        assert_title_page_geometry_clean(paper, &parsed.page_streams[0], "");
+    }
+}

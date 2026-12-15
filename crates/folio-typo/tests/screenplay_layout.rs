@@ -49,7 +49,7 @@ fn script_block_typography_sets_courier_prime_and_exact_indent_ratios() {
             true,
             true,
             2.0 * line_h,
-            1.0 * line_h,
+            0.0,
         ),
         (
             ScriptElementKind::Action,
@@ -331,7 +331,7 @@ fn dual_dialogue_column_typography_computes_clamped_gap_and_scaled_insets() {
 
     let (_, scene_m) = dual_dialogue_column_typography(&frame, ScriptElementKind::SceneHeading);
     assert!((scene_m.top_spacing_px - 2.0 * expected_line_h).abs() < 1e-3);
-    assert!((scene_m.bottom_spacing_px - expected_line_h).abs() < 1e-3);
+    assert!((scene_m.bottom_spacing_px - 0.0).abs() < 1e-3);
 
     let (paren_typo, paren_m) =
         dual_dialogue_column_typography(&frame, ScriptElementKind::Parenthetical);
@@ -399,9 +399,10 @@ fn screenplay_page_body_height_and_eighths_formatting() {
     laid.total_height = 50.0;
     laid.paragraph_gap_px = 10.0;
     let line_h = 16.0_f32 * 1.2; // 19.2
-    // SceneHeading: top=2*line_h + content=(50-10)=40 + bottom=1*line_h = 40 + 57.6 = 97.6
+    // SceneHeading: top=2*line_h + content=(50-10)=40 + bottom=0 = 40 + 38.4 = 78.4
+    // (following Action supplies its 1-line top spacing, yielding 1 blank line matching PDF)
     assert!(
-        (script_block_height(ScriptElementKind::SceneHeading, &laid, 16.0) - (40.0 + 3.0 * line_h))
+        (script_block_height(ScriptElementKind::SceneHeading, &laid, 16.0) - (40.0 + 2.0 * line_h))
             .abs()
             < 1e-3
     );
@@ -648,4 +649,21 @@ fn dual_dialogue_enter_continuation_preserves_height_attribution_parity() {
             snap.block(i).height()
         );
     }
+}
+
+#[test]
+fn typo18_scene_heading_to_action_vertical_gap_matches_one_blank_line_like_pdf() {
+    let frame = TypographyConfig {
+        font_size_px: 16.0,
+        measure_px: 600.0,
+        ..TypographyConfig::default()
+    };
+    let line_h = frame.font_size_px * SCREENPLAY_LINE_HEIGHT_MULT;
+    let (_, sh_metrics) = script_block_typography(&frame, ScriptElementKind::SceneHeading);
+    let (_, act_metrics) = script_block_typography(&frame, ScriptElementKind::Action);
+    let gap_between = sh_metrics.bottom_spacing_px + act_metrics.top_spacing_px;
+    assert!(
+        (gap_between - line_h).abs() < 1e-3,
+        "SceneHeading -> Action gap must equal 1 blank line ({line_h}px) matching PDF, got {gap_between}px"
+    );
 }

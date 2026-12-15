@@ -195,7 +195,7 @@ impl GlyphAtlas {
         self.epoch
     }
 
-    /// Sets stem darkening factor in `[0.0, 1.0]` (default `0.18`).
+    /// Sets stem darkening factor in `[0.0, 1.0]` (default `0.26`).
     pub fn set_stem_darkening(&mut self, amount: f32) {
         self.stem_darkening = amount.clamp(0.0, 1.0);
     }

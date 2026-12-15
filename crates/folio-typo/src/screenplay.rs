@@ -94,7 +94,7 @@ pub type DualDialoguePair = DualDialogueSpan;
 #[inline]
 pub const fn script_vertical_spacing_lines(kind: ScriptElementKind) -> (f32, f32) {
     match kind {
-        ScriptElementKind::SceneHeading => (2.0, 1.0),
+        ScriptElementKind::SceneHeading => (2.0, 0.0),
         ScriptElementKind::Action
         | ScriptElementKind::Shot
         | ScriptElementKind::Character
@@ -245,7 +245,16 @@ pub fn script_display_text(kind: ScriptElementKind, raw: &str) -> Cow<'_, str> {
     Cow::Owned(uppercase_preserving_inlines(raw))
 }
 
+const MAX_INLINE_UPPERCASE_DEPTH: usize = 16;
+
 fn uppercase_preserving_inlines(raw: &str) -> String {
+    uppercase_preserving_inlines_depth(raw, 0)
+}
+
+fn uppercase_preserving_inlines_depth(raw: &str, depth: usize) -> String {
+    if depth >= MAX_INLINE_UPPERCASE_DEPTH {
+        return raw.to_uppercase();
+    }
     let spans = parse_inlines(raw, 0);
     if spans.is_empty() {
         return raw.to_uppercase();
@@ -261,7 +270,7 @@ fn uppercase_preserving_inlines(raw: &str) -> String {
         if cursor < span.raw_range.start {
             out.push_str(&raw[cursor..span.raw_range.start].to_uppercase());
         }
-        append_uppercased_span(raw, span, &mut out);
+        append_uppercased_span(raw, span, depth, &mut out);
         cursor = span.raw_range.end;
     }
 
@@ -271,7 +280,12 @@ fn uppercase_preserving_inlines(raw: &str) -> String {
     out
 }
 
-fn append_uppercased_span(raw: &str, span: &folio_core::InlineSpan, out: &mut String) {
+fn append_uppercased_span(
+    raw: &str,
+    span: &folio_core::InlineSpan,
+    depth: usize,
+    out: &mut String,
+) {
     match &span.kind {
         InlineKind::Citation { .. }
         | InlineKind::FootnoteRef { .. }
@@ -282,7 +296,10 @@ fn append_uppercased_span(raw: &str, span: &folio_core::InlineSpan, out: &mut St
             // Standard `[label](url)` uppercases label only; autolinks preserve URL verbatim.
             if raw.as_bytes().get(span.raw_range.start) == Some(&b'[') {
                 out.push_str(&raw[span.raw_range.start..span.content_range.start]);
-                out.push_str(&uppercase_preserving_inlines(&raw[span.content_range.clone()]));
+                out.push_str(&uppercase_preserving_inlines_depth(
+                    &raw[span.content_range.clone()],
+                    depth + 1,
+                ));
                 out.push_str(&raw[span.content_range.end..span.raw_range.end]);
             } else {
                 out.push_str(&raw[span.raw_range.clone()]);
@@ -297,7 +314,10 @@ fn append_uppercased_span(raw: &str, span: &folio_core::InlineSpan, out: &mut St
         | InlineKind::Strikethrough
         | InlineKind::Code => {
             out.push_str(&raw[span.raw_range.start..span.content_range.start]);
-            out.push_str(&uppercase_preserving_inlines(&raw[span.content_range.clone()]));
+            out.push_str(&uppercase_preserving_inlines_depth(
+                &raw[span.content_range.clone()],
+                depth + 1,
+            ));
             out.push_str(&raw[span.content_range.end..span.raw_range.end]);
         }
     }

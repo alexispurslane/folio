@@ -34,6 +34,7 @@ pub(crate) const DUAL_GAP_PT: f32 = 14.4;
 pub(crate) const STYLE_BOLD: u8 = 1 << 0;
 pub(crate) const STYLE_ITALIC: u8 = 1 << 1;
 pub(crate) const STYLE_UNDERLINE: u8 = 1 << 2;
+pub(crate) const STYLE_STRIKETHROUGH: u8 = 1 << 3;
 
 /// Target physical paper size for paginated screenplay PDF output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -61,6 +62,9 @@ pub struct ScreenplayPdfOptions {
     pub paper: PaperSize,
     pub include_title_page: bool,
     pub auto_contd: bool,
+    /// Whether to print `"1."` in the top-right header of body page 1.
+    /// Set to `false` for WGA/Nicholl/Fountain convention (numbering starts at `"2."`).
+    pub show_first_page_number: bool,
 }
 
 impl Default for ScreenplayPdfOptions {
@@ -69,6 +73,7 @@ impl Default for ScreenplayPdfOptions {
             paper: PaperSize::UsLetter,
             include_title_page: true,
             auto_contd: true,
+            show_first_page_number: true,
         }
     }
 }
@@ -253,7 +258,13 @@ pub fn export_screenplay_pdf_with_fonts(
 
     let has_title_page = title_page_cmds.is_some();
     let page_count = usize::from(has_title_page) + body_pages.len();
-    let bytes = pdf_encode::encode_pdf_1_4(spec, title_page_cmds.as_deref(), &body_pages, fonts);
+    let bytes = pdf_encode::encode_pdf_1_4(
+        spec,
+        title_page_cmds.as_deref(),
+        &body_pages,
+        fonts,
+        opts.show_first_page_number,
+    );
 
     ScreenplayPdfOutput {
         bytes,
