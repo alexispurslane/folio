@@ -1,6 +1,6 @@
 //! Cohesive state sub-structs owned by `FolioApp`.
 
-use super::autosave_ops::SaveAsPickerOverride;
+use super::close_confirm_ops::SaveAsPickerOverride;
 use super::citations_ops::StoreWriteOp;
 use super::{
     CachedImage, CloudSyncState, FileMenuSubmenu, LeftDrawer, RightDrawer, SettingsTab, link_ops,

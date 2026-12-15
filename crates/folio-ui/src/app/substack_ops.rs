@@ -1,9 +1,8 @@
 //! Substack publication configuration, browser-extension discovery, CPU block PNG rasterization,
 //! and one-shot loopback bridge publishing for `FolioApp`.
 
-use super::integrations_ops::{
-    IntegrationsAction, PublishFinishedPayload, is_isolated_settings_path, run_unified_publish_job,
-};
+use super::integrations_ops::{IntegrationsAction, is_isolated_settings_path};
+use super::publish_ops::{PublishFinishedPayload, run_unified_publish_job};
 use super::widgets::{open_path_in_file_manager, open_url_in_browser};
 use super::{ActiveOverlay, FolioApp, Message};
 use folio_core::{DisplayProjection, RunStyle, StyledRun, SubstackDraftLink};
@@ -495,10 +494,13 @@ impl FolioApp {
     }
 
     fn close_substack_wizard_overlay(&mut self) -> Task<Message> {
-        let return_to_settings = self
-            .overlay
-            .take_substack_wizard()
-            .is_some_and(|w| w.return_to_settings);
+        let return_to_settings = match std::mem::take(&mut self.overlay) {
+            ActiveOverlay::SubstackWizard(w) => w.return_to_settings,
+            other => {
+                self.overlay = other;
+                false
+            }
+        };
         if return_to_settings {
             self.chrome.settings_tab = super::SettingsTab::Integrations;
             self.open_overlay(ActiveOverlay::Settings);

@@ -393,8 +393,12 @@ impl FolioApp {
     }
 
     pub(super) fn accept_autocomplete(&mut self, item_idx: usize) -> Task<Message> {
-        let Some(ac) = self.overlay.take_autocomplete() else {
-            return Task::none();
+        let ac = match std::mem::take(&mut self.overlay) {
+            ActiveOverlay::Autocomplete(ac) => *ac,
+            other => {
+                self.overlay = other;
+                return Task::none();
+            }
         };
         if matches!(ac.payload, AutocompletePayload::Script { .. }) {
             return self.accept_script_autocomplete(ac, item_idx);

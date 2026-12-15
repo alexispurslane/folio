@@ -64,7 +64,7 @@ impl FolioApp {
     pub(super) fn update_unicode_picker(&mut self, action: UnicodePickerAction) -> Task<Message> {
         match action {
             UnicodePickerAction::Toggle => {
-                if self.overlay.is_unicode_picker() {
+                if matches!(self.overlay, ActiveOverlay::UnicodePicker(_)) {
                     self.close_unicode_picker()
                 } else {
                     self.open_unicode_picker()

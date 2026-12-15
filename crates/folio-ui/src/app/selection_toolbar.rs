@@ -184,13 +184,19 @@ impl FolioApp {
                 self.focus_popup_input(SELECTION_LINK_INPUT_ID)
             }
             SelectionFormatAction::LinkUrlChanged(url) => {
-                if let Some(current) = self.overlay.selection_link_url_mut() {
+                if let ActiveOverlay::SelectionLinkEditor { url: current } = &mut self.overlay {
                     *current = url;
                 }
                 Task::none()
             }
             SelectionFormatAction::ApplyLink => {
-                let url = self.overlay.take_selection_link_url().unwrap_or_default();
+                let url = match std::mem::take(&mut self.overlay) {
+                    ActiveOverlay::SelectionLinkEditor { url } => url,
+                    other => {
+                        self.overlay = other;
+                        String::new()
+                    }
+                };
                 let focus_task = self.focus_editor();
                 let edit_task = self.edit_pane_doc_and_refresh(pane_id, |tab, doc| {
                     let Some(sel) = tab.session.selection() else {
@@ -230,7 +236,10 @@ impl FolioApp {
     ) -> Element<'a, Message> {
         let p = self.settings.theme.palette();
         let has_link = info.formats.link_url.is_some();
-        let link_url = self.overlay.selection_link_url();
+        let link_url = match &self.overlay {
+            ActiveOverlay::SelectionLinkEditor { url } => Some(url.as_str()),
+            _ => None,
+        };
         let link_open = link_url.is_some();
         let link_active = has_link || link_open;
         let link_btn = kit::with_id(

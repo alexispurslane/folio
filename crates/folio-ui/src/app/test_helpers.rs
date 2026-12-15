@@ -766,7 +766,7 @@ impl FolioApp {
 
     /// Returns `true` when the Citation Editor modal is open.
     pub fn is_citation_editor_open(&self) -> bool {
-        self.overlay.is_citation_editor()
+        matches!(self.overlay, super::ActiveOverlay::CitationEditor(_))
     }
 
     /// Returns `true` when the Session Timer popover is open.
@@ -794,7 +794,7 @@ impl FolioApp {
 
     /// Returns `true` when the Kill-Ring Picker modal is open.
     pub fn is_kill_ring_picker_open(&self) -> bool {
-        self.overlay.is_kill_ring_picker()
+        matches!(self.overlay, super::ActiveOverlay::KillRingPicker(_))
     }
 
     /// Returns `(query, selected_index, result_count)` while the Unicode/Emoji picker is open.
@@ -816,7 +816,7 @@ impl FolioApp {
 
     /// Returns `true` when the editor right-click context menu is open.
     pub fn is_context_menu_open(&self) -> bool {
-        self.overlay.is_context_menu()
+        matches!(self.overlay, super::ActiveOverlay::ContextMenu(_))
     }
 
     /// Returns the pane and target URL of the currently hovered unfocused link, if any.

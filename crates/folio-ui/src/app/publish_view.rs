@@ -2,9 +2,10 @@
 //! `standard.site` publications (Leaflet, Offprint, Pckt, GreenGale, Markdown) and Substack
 //! publications in one checklist.
 
-use super::integrations_ops::{
-    IntegrationsAction, PUBLISH_CANCEL_ID, PUBLISH_CLOSE_ID, PUBLISH_DESCRIPTION_INPUT_ID,
-    PUBLISH_DIALOG_ID, PUBLISH_REFRESH_PUBLICATIONS_ID, PUBLISH_SUBMIT_ID, PUBLISH_TITLE_INPUT_ID,
+use super::integrations_ops::IntegrationsAction;
+use super::publish_ops::{
+    PUBLISH_CANCEL_ID, PUBLISH_CLOSE_ID, PUBLISH_DESCRIPTION_INPUT_ID, PUBLISH_DIALOG_ID,
+    PUBLISH_REFRESH_PUBLICATIONS_ID, PUBLISH_SUBMIT_ID, PUBLISH_TITLE_INPUT_ID,
     PublicationFormatChoice, PublishDialogState,
 };
 use super::substack_ops::PUBLISH_SUBSTACK_NOTICE_ID;

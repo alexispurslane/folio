@@ -332,7 +332,7 @@ impl FolioApp {
     }
 
     pub(super) fn toggle_convert_to_metadata_choice(&mut self) -> Task<Message> {
-        if let Some(state) = self.overlay.as_confirm_convert_to_metadata_mut() {
+        if let super::ActiveOverlay::ConfirmConvertToMetadata(state) = &mut self.overlay {
             state.selected_yes = !state.selected_yes;
         }
         Task::none()

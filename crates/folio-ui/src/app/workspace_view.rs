@@ -644,16 +644,17 @@ impl FolioApp {
 
         let block_menu_slot = self.view_window_block_menu_slot();
 
-        let block_export_slot = if let Some(menu) = self.overlay.as_block_export_menu() {
-            let (_, _, origin_x, origin_y, _, _) = pane_context(menu.pane_id);
-            stack![
-                dismiss_backdrop(),
-                self.view_block_export_dropdown(menu, origin_x, origin_y),
-            ]
-            .into()
-        } else {
-            empty_stack_slot()
-        };
+        let block_export_slot =
+            if let super::ActiveOverlay::BlockExportMenu(menu) = self.overlay {
+                let (_, _, origin_x, origin_y, _, _) = pane_context(menu.pane_id);
+                stack![
+                    dismiss_backdrop(),
+                    self.view_block_export_dropdown(menu, origin_x, origin_y),
+                ]
+                .into()
+            } else {
+                empty_stack_slot()
+            };
 
         let comment_editor_slot = if let Some(ed) = self.overlay.as_comment_editor() {
             let (_, active_tab, origin_x, origin_y, vp_w, vp_h) = pane_context(ed.pane_id);

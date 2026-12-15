@@ -1,7 +1,8 @@
 //! Root `FolioApp::view`, custom window chrome, titlebar, tab pills, File menu, and status HUD.
 
 use super::inspector_view::{LEFT_SIDEBAR_WIDTH, RIGHT_SIDEBAR_WIDTH};
-use super::integrations_ops::{IntegrationsAction, TITLEBAR_PUBLISH_ID};
+use super::integrations_ops::IntegrationsAction;
+use super::publish_ops::TITLEBAR_PUBLISH_ID;
 use super::motion_ops::TITLEBAR_WORKBENCH_ID;
 use super::widgets::{GlobalShortcutLayer, InlineOverlayShortcutMode, truncate};
 use super::{FileMenuSubmenu, FolioApp, Message};
@@ -42,7 +43,7 @@ impl FolioApp {
                 empty_slot()
             },
             self.view_window_pane_popups(),
-            if let Some(cm) = self.overlay.as_context_menu() {
+            if let super::ActiveOverlay::ContextMenu(cm) = &self.overlay {
                 self.view_context_menu_overlay(cm)
             } else {
                 empty_slot()
@@ -57,12 +58,12 @@ impl FolioApp {
             } else {
                 empty_slot()
             },
-            if let Some(ed) = self.overlay.as_citation_editor() {
+            if let super::ActiveOverlay::CitationEditor(ed) = &self.overlay {
                 self.view_citation_editor_modal(ed)
             } else {
                 empty_slot()
             },
-            if let Some(picker) = self.overlay.as_kill_ring_picker() {
+            if let super::ActiveOverlay::KillRingPicker(picker) = &self.overlay {
                 self.view_kill_ring_picker(picker)
             } else {
                 empty_slot()

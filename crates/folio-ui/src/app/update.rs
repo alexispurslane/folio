@@ -580,7 +580,14 @@ impl FolioApp {
                 Task::none()
             }
             Message::TabDropOn(to_pane, zone) => {
-                if let Some(drag) = self.drag.take_tab()
+                let dragged = match std::mem::take(&mut self.drag) {
+                    ActiveDrag::Tab(drag) => Some(drag),
+                    other => {
+                        self.drag = other;
+                        None
+                    }
+                };
+                if let Some(drag) = dragged
                     && self
                         .workspace
                         .drop_tab(drag.from_pane, drag.from_tab_idx, to_pane, zone)

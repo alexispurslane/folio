@@ -238,7 +238,7 @@ impl FolioApp {
 
     /// Returns `true` when the centered Edit Entity modal is open.
     pub fn is_edit_entity_modal_open(&self) -> bool {
-        self.overlay.is_edit_entity()
+        matches!(self.overlay, ActiveOverlay::EditEntity(_))
     }
 
     fn occurrence_block_preview(&self, block_idx: usize) -> String {
@@ -491,8 +491,12 @@ impl FolioApp {
             self.status_toast = "Enter an entity name".into();
             return Task::none();
         }
-        let Some(ed) = self.overlay.take_edit_entity() else {
-            return Task::none();
+        let ed = match std::mem::take(&mut self.overlay) {
+            ActiveOverlay::EditEntity(ed) => *ed,
+            other => {
+                self.overlay = other;
+                return Task::none();
+            }
         };
         let Some(doc_id) = self.active_doc_id() else {
             return Task::none();
