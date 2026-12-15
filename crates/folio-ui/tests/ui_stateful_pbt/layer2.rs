@@ -2588,21 +2588,20 @@ fn run_click_unfocused_entity_tag(
         b
     } else {
         doc_handle.edit(folio_core::EditOrigin::User, |doc| {
+            let insert_idx = usize::from(doc.has_metadata_block());
             doc.insert_block(
-                0,
+                insert_idx,
                 folio_core::BlockData::text("Meet [[Captain Mara|Mara]] at dawn."),
                 folio_core::DocPos::ZERO,
             );
-        });
-        0
+            insert_idx
+        })
     };
     // Place cursor away from the entity block so the `[[...]]` tag renders unfocused.
     let other_block = doc_handle.read(|doc| {
-        if doc.block_count() > 1 {
-            usize::from(target_block == 0)
-        } else {
-            target_block
-        }
+        (0..doc.block_count())
+            .find(|&i| i != target_block)
+            .unwrap_or(target_block)
     });
     app.set_active_cursor_and_mark(folio_core::DocPos::new(other_block, 0), None);
     sub_driver.borrow_mut().settle_workers(app);
@@ -2611,6 +2610,22 @@ fn run_click_unfocused_entity_tag(
     else {
         return;
     };
+    // Sync the prepared frame's scroll and overlay geometry onto the active tab (matching
+    // DocumentWidget::draw -> FrameGeometryReady) so Typewriter Scroll and the inline
+    // DocumentMetadata card share the exact coordinate space as `frame.link_rects`.
+    if let Some(active_entry) = app.workspace.active_tab_of(pane_id)
+        && let Some(tab) = app.tab_models.get_mut(&active_entry.tab_id)
+    {
+        tab.scroll_y = frame.target_scroll_y;
+        tab.last_drawn_scroll_y = frame.target_scroll_y;
+        tab.last_viewport_width = cb.width.max(200.0);
+        tab.last_viewport_height = cb.height.max(80.0);
+        tab.visible_blocks = Arc::from(frame.block_rects);
+        tab.visible_images = Arc::from(frame.image_rects);
+        tab.visible_videos = Arc::from(frame.video_rects);
+        tab.visible_metadata = frame.metadata_rect;
+        tab.visible_links = Arc::from(frame.link_rects.clone());
+    }
     let Some(rect) = frame
         .link_rects
         .iter()
@@ -2625,7 +2640,6 @@ fn run_click_unfocused_entity_tag(
     else {
         return;
     };
-    app.set_visible_links_for_tests(frame.link_rects);
     let _ = app.update(Message::Document(DocumentSignal::HoverChanged {
         pane_id: pane_id.0,
         hovered: None,
@@ -3809,6 +3823,19 @@ fn hovering_unfocused_link_below_active_selection_toolbar_publishes_preview() {
     let interactions = vec![
         ViewInteraction::EditSelectionLinkWithShiftAndColon,
         ViewInteraction::HoverAndActivateUnfocusedLink(0),
+    ];
+    replay_layer2_interactions(&interactions);
+}
+
+#[test]
+fn layer2_click_unfocused_entity_tag_with_metadata_card_and_typewriter_scroll() {
+    let interactions = vec![
+        ViewInteraction::ClickWritingControl(2),
+        ViewInteraction::VerifyAdaptiveMetadataCard,
+        ViewInteraction::ToggleSessionTimerPopover,
+        ViewInteraction::OpenUnicodePickerAndPick { query_slot: 0 },
+        ViewInteraction::OpenUnicodePickerAndPick { query_slot: 0 },
+        ViewInteraction::ClickUnfocusedEntityTag,
     ];
     replay_layer2_interactions(&interactions);
 }

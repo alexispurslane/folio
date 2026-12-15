@@ -299,6 +299,8 @@ pub struct ModelDoc {
     pub base_content_rev: Option<u64>,
     pub untitled_slot: Option<String>,
     pub oldest_unautosaved_ms: Option<u64>,
+    pub autosave_retry_after_ms: Option<u64>,
+    pub autosave_consecutive_failures: u32,
     pub autosave_always_on_since_dirty: bool,
     pub mutation_seq: u64,
     pub last_word_count: usize,
@@ -352,6 +354,8 @@ impl ModelDoc {
             base_content_rev: None,
             untitled_slot: None,
             oldest_unautosaved_ms: None,
+            autosave_retry_after_ms: None,
+            autosave_consecutive_failures: 0,
             autosave_always_on_since_dirty: true,
             mutation_seq: 0,
             last_word_count,
@@ -368,6 +372,19 @@ impl ModelDoc {
             published_posts: BTreeMap::new(),
             substack_drafts: BTreeMap::new(),
         }
+    }
+
+    pub fn autosave_deadline_ms(&self) -> Option<u64> {
+        if self.save_state != TabSaveState::Dirty {
+            return None;
+        }
+        let base = self
+            .oldest_unautosaved_ms?
+            .saturating_add(AUTOSAVE_FLUSH_DELAY_MS);
+        Some(match self.autosave_retry_after_ms {
+            Some(retry_ms) => base.max(retry_ms),
+            None => base,
+        })
     }
 
     pub fn has_script_blocks(&self) -> bool {
@@ -2900,6 +2917,8 @@ impl ReferenceUiModel {
             doc.save_state = TabSaveState::Clean;
             doc.base_content_rev = Some(new_rev);
             doc.oldest_unautosaved_ms = None;
+            doc.autosave_retry_after_ms = None;
+            doc.autosave_consecutive_failures = 0;
             doc.autosave_always_on_since_dirty = true;
             doc.committed_history.clear();
             let cfg = doc
@@ -3061,6 +3080,8 @@ impl ReferenceUiModel {
                 doc.save_state = TabSaveState::Dirty;
                 if doc.oldest_unautosaved_ms.is_none() {
                     doc.oldest_unautosaved_ms = Some(now_ms);
+                    doc.autosave_retry_after_ms = None;
+                    doc.autosave_consecutive_failures = 0;
                     doc.autosave_always_on_since_dirty = autosave_on;
                 } else if !autosave_on {
                     doc.autosave_always_on_since_dirty = false;
@@ -3087,10 +3108,7 @@ impl ReferenceUiModel {
         let mut to_flush = Vec::new();
         for &doc_id in &open_doc_ids {
             if let Some(doc) = self.docs.get(&doc_id)
-                && doc.save_state == TabSaveState::Dirty
-                && doc
-                    .oldest_unautosaved_ms
-                    .is_some_and(|t| now_ms >= t.saturating_add(AUTOSAVE_FLUSH_DELAY_MS))
+                && doc.autosave_deadline_ms().is_some_and(|dl| now_ms >= dl)
             {
                 to_flush.push(doc_id);
             }
@@ -3108,6 +3126,13 @@ impl ReferenceUiModel {
                 }
                 if self.autosave_io_failing {
                     doc.autosave_always_on_since_dirty = false;
+                    doc.autosave_consecutive_failures =
+                        doc.autosave_consecutive_failures.saturating_add(1);
+                    let shift = doc.autosave_consecutive_failures.saturating_sub(1).min(30);
+                    let backoff = AUTOSAVE_IO_BUDGET_MS
+                        .saturating_mul(1u64 << shift)
+                        .min(30_000);
+                    doc.autosave_retry_after_ms = Some(now_ms.saturating_add(backoff));
                     any_failed = true;
                     continue;
                 }
@@ -3127,6 +3152,8 @@ impl ReferenceUiModel {
                 );
                 doc.save_state = TabSaveState::Autosaved;
                 doc.oldest_unautosaved_ms = None;
+                doc.autosave_retry_after_ms = None;
+                doc.autosave_consecutive_failures = 0;
                 doc.autosave_always_on_since_dirty = true;
             }
         }
@@ -3155,11 +3182,9 @@ impl ReferenceUiModel {
         let now_ms = self.clock_ms;
         let open_doc_ids: BTreeSet<usize> = self.tab_docs.values().copied().collect();
         let any_overdue = open_doc_ids.iter().any(|id| {
-            self.docs.get(id).is_some_and(|d| {
-                d.save_state == TabSaveState::Dirty
-                    && d.oldest_unautosaved_ms
-                        .is_some_and(|t| now_ms >= t.saturating_add(AUTOSAVE_FLUSH_DELAY_MS))
-            })
+            self.docs
+                .get(id)
+                .is_some_and(|d| d.autosave_deadline_ms().is_some_and(|dl| now_ms >= dl))
         });
         if !any_overdue {
             self.autosave_retry_after_ms = None;
@@ -3283,6 +3308,8 @@ impl ReferenceUiModel {
             doc.dirty = false;
             doc.save_state = TabSaveState::Clean;
             doc.oldest_unautosaved_ms = None;
+            doc.autosave_retry_after_ms = None;
+            doc.autosave_consecutive_failures = 0;
             doc.committed_history.clear();
         }
         self.clear_retry_backoff_if_no_overdue_doc();
@@ -3295,12 +3322,7 @@ impl ReferenceUiModel {
         let open_doc_ids: BTreeSet<usize> = self.tab_docs.values().copied().collect();
         let min_deadline = open_doc_ids
             .iter()
-            .filter_map(|id| {
-                let d = self.docs.get(id)?;
-                (d.save_state == TabSaveState::Dirty)
-                    .then_some(d.oldest_unautosaved_ms?)
-                    .map(|t| t.saturating_add(AUTOSAVE_FLUSH_DELAY_MS))
-            })
+            .filter_map(|id| self.docs.get(id)?.autosave_deadline_ms())
             .min()?;
         Some(match self.autosave_retry_after_ms {
             Some(retry_ms) => min_deadline.max(retry_ms),
