@@ -13,6 +13,7 @@ pub mod firefox_sync;
 pub mod http_guard;
 pub mod oauth;
 pub mod publish;
+pub mod release_sig;
 pub mod substack;
 pub mod updater;
 

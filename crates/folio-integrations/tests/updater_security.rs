@@ -1,13 +1,14 @@
-use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
-use folio_core::sha256_hex;
+use folio_integrations::release_sig::{
+    HybridArtifactSignature, HybridReleaseKeyPair, HybridReleasePublicKey, verify_artifact_bytes,
+};
 use folio_integrations::updater::{
     DEFAULT_GITHUB_RELEASES_API_URL, GitHubRelease, GitHubReleaseAsset, ReleaseUpdateInfo,
     SignaturePolicy, UpdaterConfig, UpdaterOriginPolicy, build_updater_http_client,
     check_for_appimage_update, download_verify_and_install_appimage, expected_appimage_asset_name,
-    is_appimage_dir_writable, parse_semver, resolve_appimage_target_with_base,
-    resolve_env_api_url, select_release_update, select_release_update_with_policy,
-    validate_release_html_url, validate_updater_api_url, validate_updater_download_url,
-    verify_sha256sums_signature,
+    expected_appimage_sig_name, is_appimage_dir_writable, parse_semver,
+    resolve_appimage_target_with_base, resolve_env_api_url, select_release_update,
+    select_release_update_with_policy, validate_release_html_url, validate_updater_api_url,
+    validate_updater_download_url,
 };
 use proptest::prelude::*;
 use std::collections::HashMap;
@@ -110,14 +111,17 @@ async fn spawn_mock_server(
     (addr.port(), format!("http://{addr}"), handle)
 }
 
-fn generate_test_ed25519() -> (Ed25519KeyPair, [u8; 32]) {
-    let key = Ed25519KeyPair::generate().expect("generate ed25519 test keypair");
-    let pub_bytes: [u8; 32] = key
-        .public_key()
-        .as_ref()
-        .try_into()
-        .expect("32-byte ed25519 public key");
-    (key, pub_bytes)
+fn generate_test_hybrid_keypair() -> (HybridReleaseKeyPair, HybridReleasePublicKey) {
+    let (_key, secret_text) =
+        HybridReleaseKeyPair::generate_with_secret_text().expect("generate hybrid keypair");
+    let reloaded = HybridReleaseKeyPair::from_secret_text(&secret_text)
+        .expect("round-trip secret key text");
+    let pubkey = reloaded.public_key().expect("extract hybrid public key");
+    let pub_text = pubkey.to_text();
+    let parsed_pub = HybridReleasePublicKey::from_text(&pub_text)
+        .expect("round-trip hybrid public key text");
+    assert_eq!(parsed_pub, pubkey);
+    (reloaded, parsed_pub)
 }
 
 #[test]
@@ -236,11 +240,11 @@ async fn regression_updater_blocks_cross_origin_redirects_and_oversized_chunked_
         },
     );
     routes.insert(
-        "/huge-sums".into(),
+        "/huge-sig".into(),
         MockRoute {
             status: 200,
             headers: Vec::new(),
-            body: vec![b'a'; 512 * 1024], // 512 KiB > 256 KiB cap, chunked
+            body: vec![b'a'; 64 * 1024], // 64 KiB > 16 KiB cap, chunked
             chunked_without_length: true,
         },
     );
@@ -279,9 +283,9 @@ async fn regression_updater_blocks_cross_origin_redirects_and_oversized_chunked_
         "oversized chunked release JSON must fail before unbounded buffering"
     );
 
-    let (_key, pubkey) = generate_test_ed25519();
-    let huge_sums_cfg = UpdaterConfig {
-        signature_policy: SignaturePolicy::RequireEd25519(pubkey),
+    let (_key, pubkey) = generate_test_hybrid_keypair();
+    let huge_sig_cfg = UpdaterConfig {
+        signature_policy: SignaturePolicy::RequireHybridPq(Box::new(pubkey)),
         ..redirect_cfg
     };
     let asset_name = expected_appimage_asset_name("v0.5.0", "x86_64");
@@ -293,20 +297,20 @@ async fn regression_updater_blocks_cross_origin_redirects_and_oversized_chunked_
         asset_name: asset_name.clone(),
         asset_url: format!("{base}/{asset_name}"),
         asset_size: None,
-        checksums_url: Some(format!("{base}/huge-sums")),
-        signature_url: Some(format!("{base}/SHA256SUMS.txt.sig")),
+        checksums_url: None,
+        signature_url: Some(format!("{base}/huge-sig")),
     };
     assert!(
         download_verify_and_install_appimage(
             &client,
-            &huge_sums_cfg,
+            &huge_sig_cfg,
             &info,
             Arc::new(AtomicBool::new(false)),
             |_, _| {},
         )
         .await
         .is_err(),
-        "oversized chunked SHA256SUMS.txt must fail bounded streaming read"
+        "oversized chunked .AppImage.sig must fail bounded streaming read"
     );
 
     server.abort();
@@ -314,35 +318,45 @@ async fn regression_updater_blocks_cross_origin_redirects_and_oversized_chunked_
 }
 
 #[tokio::test]
-async fn regression_ed25519_signature_verification_and_fail_closed_policy() {
+async fn regression_hybrid_pq_direct_artifact_signature_and_fail_closed_policy() {
     let tmp = tempdir().expect("tempdir");
     let appimage_path = tmp.path().join("Folio.AppImage");
     let original = b"\x7fELF-original-0.4.0".to_vec();
     fs::write(&appimage_path, &original).expect("write original");
 
-    let (good_key, good_pub) = generate_test_ed25519();
-    let (wrong_key, _wrong_pub) = generate_test_ed25519();
+    let (good_key, good_pub) = generate_test_hybrid_keypair();
+    let (wrong_key, _wrong_pub) = generate_test_hybrid_keypair();
 
-    let new_bytes = b"\x7fELF\x02\x01\x01\x00signed-payload".to_vec();
-    let digest = sha256_hex(&new_bytes);
+    let new_bytes = b"\x7fELF\x02\x01\x01\x00signed-hybrid-pq-payload".to_vec();
     let asset_name = expected_appimage_asset_name("v0.5.0", "x86_64");
-    let sums_bytes = format!("{digest}  {asset_name}\n").into_bytes();
-    let good_sig_raw = good_key.sign(&sums_bytes).as_ref().to_vec();
-    let good_sig_hex = hex::encode(&good_sig_raw).into_bytes();
-    let wrong_sig_raw = wrong_key.sign(&sums_bytes).as_ref().to_vec();
+    let wrong_arch_asset = expected_appimage_asset_name("v0.5.0", "aarch64");
+    let good_sig = good_key
+        .sign_artifact_bytes(&asset_name, &new_bytes)
+        .expect("sign good artifact");
+    let good_sig_bytes = good_sig.to_text().into_bytes();
+    let wrong_key_sig_bytes = wrong_key
+        .sign_artifact_bytes(&asset_name, &new_bytes)
+        .expect("sign wrong key")
+        .to_text()
+        .into_bytes();
+    let wrong_asset_sig_bytes = good_key
+        .sign_artifact_bytes(&wrong_arch_asset, &new_bytes)
+        .expect("sign wrong arch asset")
+        .to_text()
+        .into_bytes();
 
-    // Unit-level signature verification accepts raw 64-byte and hex-encoded valid signatures,
-    // and rejects tampered data or wrong keys.
-    assert!(verify_sha256sums_signature(&sums_bytes, &good_sig_raw, &good_pub).is_ok());
-    assert!(verify_sha256sums_signature(&sums_bytes, &good_sig_hex, &good_pub).is_ok());
-    assert!(verify_sha256sums_signature(b"tampered", &good_sig_raw, &good_pub).is_err());
-    assert!(verify_sha256sums_signature(&sums_bytes, &wrong_sig_raw, &good_pub).is_err());
+    // Unit-level hybrid verification accepts exact artifact + sig and rejects tampered bytes,
+    // wrong key, or swapped asset filename.
+    assert!(verify_artifact_bytes(&asset_name, &new_bytes, &good_sig_bytes, &good_pub).is_ok());
+    assert!(verify_artifact_bytes(&asset_name, b"tampered", &good_sig_bytes, &good_pub).is_err());
+    assert!(verify_artifact_bytes(&asset_name, &new_bytes, &wrong_key_sig_bytes, &good_pub).is_err());
+    assert!(verify_artifact_bytes(&asset_name, &new_bytes, &wrong_asset_sig_bytes, &good_pub).is_err());
 
     let mut routes = HashMap::new();
     routes.insert(format!("/{asset_name}"), MockRoute::ok(new_bytes.clone()));
-    routes.insert("/SHA256SUMS.txt".into(), MockRoute::ok(sums_bytes));
-    routes.insert("/good.sig".into(), MockRoute::ok(good_sig_raw));
-    routes.insert("/wrong.sig".into(), MockRoute::ok(wrong_sig_raw));
+    routes.insert("/good.sig".into(), MockRoute::ok(good_sig_bytes));
+    routes.insert("/wrong-key.sig".into(), MockRoute::ok(wrong_key_sig_bytes));
+    routes.insert("/wrong-asset.sig".into(), MockRoute::ok(wrong_asset_sig_bytes));
     let (port, base, server) = spawn_mock_server(routes).await;
     let policy = UpdaterOriginPolicy::LoopbackMock { port };
     let client = build_updater_http_client(Duration::from_secs(5), policy.clone());
@@ -355,7 +369,7 @@ async fn regression_ed25519_signature_verification_and_fail_closed_policy() {
         asset_name,
         asset_url: format!("{base}/Folio-v0.5.0-x86_64.AppImage"),
         asset_size: Some(new_bytes.len() as u64),
-        checksums_url: Some(format!("{base}/SHA256SUMS.txt")),
+        checksums_url: None,
         signature_url: Some(format!("{base}/good.sig")),
     };
 
@@ -382,47 +396,36 @@ async fn regression_ed25519_signature_verification_and_fail_closed_policy() {
     );
     assert_eq!(fs::read(&appimage_path).expect("intact"), original);
 
-    // 2. RequireEd25519 rejects missing signature_url and wrong-key signature.
+    // 2. RequireHybridPq rejects missing signature_url, wrong-key signature, and cross-arch replay.
     let pinned_cfg = UpdaterConfig {
-        signature_policy: SignaturePolicy::RequireEd25519(good_pub),
+        signature_policy: SignaturePolicy::RequireHybridPq(Box::new(good_pub)),
         ..unconfigured_cfg
     };
-    let missing_sig_info = ReleaseUpdateInfo {
-        signature_url: None,
-        ..base_info.clone()
-    };
-    assert!(
-        download_verify_and_install_appimage(
-            &client,
-            &pinned_cfg,
-            &missing_sig_info,
-            Arc::new(AtomicBool::new(false)),
-            |_, _| {},
-        )
-        .await
-        .is_err(),
-        "missing SHA256SUMS.txt.sig must fail"
-    );
+    for (label, sig_url) in [
+        ("missing .AppImage.sig", None),
+        ("wrong key .AppImage.sig", Some(format!("{base}/wrong-key.sig"))),
+        ("cross-arch .AppImage.sig", Some(format!("{base}/wrong-asset.sig"))),
+    ] {
+        let bad_info = ReleaseUpdateInfo {
+            signature_url: sig_url,
+            ..base_info.clone()
+        };
+        assert!(
+            download_verify_and_install_appimage(
+                &client,
+                &pinned_cfg,
+                &bad_info,
+                Arc::new(AtomicBool::new(false)),
+                |_, _| {},
+            )
+            .await
+            .is_err(),
+            "{label} must fail"
+        );
+        assert_eq!(fs::read(&appimage_path).expect("intact"), original);
+    }
 
-    let wrong_sig_info = ReleaseUpdateInfo {
-        signature_url: Some(format!("{base}/wrong.sig")),
-        ..base_info.clone()
-    };
-    assert!(
-        download_verify_and_install_appimage(
-            &client,
-            &pinned_cfg,
-            &wrong_sig_info,
-            Arc::new(AtomicBool::new(false)),
-            |_, _| {},
-        )
-        .await
-        .is_err(),
-        "wrong Ed25519 signature must fail"
-    );
-    assert_eq!(fs::read(&appimage_path).expect("intact"), original);
-
-    // 3. Valid Ed25519 signature installs cleanly.
+    // 3. Valid direct hybrid Ed25519 + ML-DSA-65 signature installs cleanly without SHA256SUMS.txt.
     download_verify_and_install_appimage(
         &client,
         &pinned_cfg,
@@ -431,7 +434,7 @@ async fn regression_ed25519_signature_verification_and_fail_closed_policy() {
         |_, _| {},
     )
     .await
-    .expect("valid Ed25519 signed update must succeed");
+    .expect("valid hybrid PQ signed update must succeed");
     assert_eq!(fs::read(&appimage_path).expect("updated"), new_bytes);
 
     server.abort();
@@ -469,16 +472,19 @@ async fn regression_int07_preserves_0700_mode_follows_safe_symlink_resolves_rela
     }
     assert!(is_appimage_dir_writable(&link_path));
 
-    let (key, pubkey) = generate_test_ed25519();
+    let (key, pubkey) = generate_test_hybrid_keypair();
     let new_bytes = b"\x7fELF\x02\x01\x01\x00updated-via-symlink".to_vec();
     let asset_name = expected_appimage_asset_name("v0.6.0", "x86_64");
-    let sums = format!("{}  {asset_name}\n", sha256_hex(&new_bytes)).into_bytes();
-    let sig = key.sign(&sums).as_ref().to_vec();
+    let sig_name = expected_appimage_sig_name("v0.6.0", "x86_64");
+    let sig = key
+        .sign_artifact_bytes(&asset_name, &new_bytes)
+        .expect("sign symlink update")
+        .to_text()
+        .into_bytes();
 
     let mut routes = HashMap::new();
     routes.insert(format!("/{asset_name}"), MockRoute::ok(new_bytes.clone()));
-    routes.insert("/SHA256SUMS.txt".into(), MockRoute::ok(sums));
-    routes.insert("/SHA256SUMS.txt.sig".into(), MockRoute::ok(sig));
+    routes.insert(format!("/{sig_name}"), MockRoute::ok(sig));
     let (port, base, server) = spawn_mock_server(routes).await;
     let policy = UpdaterOriginPolicy::LoopbackMock { port };
     let client = build_updater_http_client(Duration::from_secs(5), policy.clone());
@@ -489,7 +495,7 @@ async fn regression_int07_preserves_0700_mode_follows_safe_symlink_resolves_rela
         target_arch: "x86_64".into(),
         appimage_path: link_path.clone(),
         origin_policy: policy.clone(),
-        signature_policy: SignaturePolicy::RequireEd25519(pubkey),
+        signature_policy: SignaturePolicy::RequireHybridPq(Box::new(pubkey)),
     };
     let info = ReleaseUpdateInfo {
         tag_name: "v0.6.0".into(),
@@ -499,8 +505,8 @@ async fn regression_int07_preserves_0700_mode_follows_safe_symlink_resolves_rela
         asset_name: asset_name.clone(),
         asset_url: format!("{base}/{asset_name}"),
         asset_size: Some(new_bytes.len() as u64),
-        checksums_url: Some(format!("{base}/SHA256SUMS.txt")),
-        signature_url: Some(format!("{base}/SHA256SUMS.txt.sig")),
+        checksums_url: None,
+        signature_url: Some(format!("{base}/{sig_name}")),
     };
 
     download_verify_and_install_appimage(
@@ -534,8 +540,32 @@ async fn regression_int07_preserves_0700_mode_follows_safe_symlink_resolves_rela
         );
     }
     assert_eq!(fs::read(&real_target).expect("read target"), new_bytes);
+    assert_prerelease_and_exact_asset_selection_guards();
 
-    // 3. Prerelease tag is rejected on stable channel even when GitHub's `prerelease` flag is false.
+    // 5. Downgrade guard inside download_verify_and_install_appimage rejects stale/equal/older version.
+    let downgrade_info = ReleaseUpdateInfo {
+        tag_name: "v0.4.0".into(),
+        version: parse_semver("0.4.0").expect("0.4.0"),
+        asset_name: expected_appimage_asset_name("v0.4.0", "x86_64"),
+        ..info
+    };
+    assert!(
+        download_verify_and_install_appimage(
+            &client,
+            &cfg,
+            &downgrade_info,
+            Arc::new(AtomicBool::new(false)),
+            |_, _| {},
+        )
+        .await
+        .is_err(),
+        "download_verify_and_install_appimage must refuse downgrade or equal version"
+    );
+
+    server.abort();
+}
+
+fn assert_prerelease_and_exact_asset_selection_guards() {
     let misflagged_pre = GitHubRelease {
         tag_name: "v0.7.0-rc.1".into(),
         html_url: "https://github.com/alexispurslane/folio/releases/tag/v0.7.0-rc.1".into(),
@@ -557,7 +587,6 @@ async fn regression_int07_preserves_0700_mode_follows_safe_symlink_resolves_rela
         "stable users must not receive prerelease SemVer tags even when release.prerelease is false"
     );
 
-    // 4. Wildcard asset fallback is gone: older-version asset in a newer release tag is NOT picked.
     let mismatched_asset_release = GitHubRelease {
         tag_name: "v0.7.0".into(),
         html_url: "https://github.com/alexispurslane/folio/releases/tag/v0.7.0".into(),
@@ -583,28 +612,72 @@ async fn regression_int07_preserves_0700_mode_follows_safe_symlink_resolves_rela
         None,
         "release must match exact expected tag+arch asset filename"
     );
+}
 
-    // 5. Downgrade guard inside download_verify_and_install_appimage rejects stale/equal/older version.
-    let downgrade_info = ReleaseUpdateInfo {
-        tag_name: "v0.4.0".into(),
-        version: parse_semver("0.4.0").expect("0.4.0"),
-        asset_name: expected_appimage_asset_name("v0.4.0", "x86_64"),
-        ..info
-    };
-    assert!(
-        download_verify_and_install_appimage(
-            &client,
-            &cfg,
-            &downgrade_info,
-            Arc::new(AtomicBool::new(false)),
-            |_, _| {},
-        )
-        .await
-        .is_err(),
-        "download_verify_and_install_appimage must refuse downgrade or equal version"
-    );
+#[test]
+fn bdd_pinned_compile_time_hybrid_release_pubkey_loads_cleanly() {
+    let pubkey = folio_integrations::updater::compile_time_release_pubkey()
+        .expect("pinned hybrid Ed25519 + ML-DSA-65 release public key must be embedded");
+    assert_eq!(pubkey.ed25519_bytes().len(), 32);
+    assert_eq!(pubkey.ml_dsa_65_bytes().len(), 1952);
+    assert_eq!(pubkey.fingerprint_hex().len(), 32);
+}
 
-    server.abort();
+#[test]
+fn bdd_folio_sign_cli_roundtrip_signs_verifies_and_rejects_tampered_file() {
+    let tmp = tempdir().expect("tempdir");
+    let seckey = tmp.path().join("keys/release-signing.key");
+    let pubkey = tmp.path().join("release-signing.pub");
+    let artifact = tmp.path().join("Folio-v0.6.0-x86_64.AppImage");
+    let sig_path = tmp.path().join("Folio-v0.6.0-x86_64.AppImage.sig");
+    fs::write(&artifact, b"\x7fELF-sample-appimage-payload").expect("write artifact");
+
+    let bin = env!("CARGO_BIN_EXE_folio-sign");
+    let gen_out = std::process::Command::new(bin)
+        .args(["keygen"])
+        .arg(&seckey)
+        .arg(&pubkey)
+        .output()
+        .expect("run folio-sign keygen");
+    assert!(gen_out.status.success(), "keygen failed: {:?}", gen_out);
+
+    // Second keygen must refuse to clobber an existing secret key.
+    let clobber = std::process::Command::new(bin)
+        .args(["keygen"])
+        .arg(&seckey)
+        .arg(&pubkey)
+        .output()
+        .expect("run second keygen");
+    assert!(!clobber.status.success(), "keygen must refuse to overwrite existing key");
+
+    let sign_out = std::process::Command::new(bin)
+        .args(["sign"])
+        .arg(&seckey)
+        .arg(&artifact)
+        .arg(&sig_path)
+        .output()
+        .expect("run folio-sign sign");
+    assert!(sign_out.status.success(), "sign failed: {:?}", sign_out);
+
+    let verify_ok = std::process::Command::new(bin)
+        .args(["verify"])
+        .arg(&pubkey)
+        .arg(&artifact)
+        .arg(&sig_path)
+        .output()
+        .expect("run folio-sign verify");
+    assert!(verify_ok.status.success(), "verify failed: {:?}", verify_ok);
+
+    // Tampering with one byte of the artifact must fail verification.
+    fs::write(&artifact, b"\x7fELF-sample-appimage-payloae").expect("tamper artifact");
+    let verify_bad = std::process::Command::new(bin)
+        .args(["verify"])
+        .arg(&pubkey)
+        .arg(&artifact)
+        .arg(&sig_path)
+        .output()
+        .expect("run verify on tampered artifact");
+    assert!(!verify_bad.status.success(), "verify must reject tampered artifact");
 }
 
 proptest! {
@@ -615,29 +688,52 @@ proptest! {
     })]
 
     #[test]
-    fn pbt_ed25519_signature_roundtrip_accepts_exact_and_rejects_any_single_bit_flip(
+    fn pbt_hybrid_pq_signature_roundtrip_accepts_exact_and_rejects_any_single_bit_flip(
         payload in prop::collection::vec(any::<u8>(), 1..1024),
+        tag_patch in 0u8..50,
         flip_idx in any::<prop::sample::Index>(),
         flip_bit in 0u8..8,
-        use_hex in any::<bool>(),
     ) {
-        let (key, pubkey) = generate_test_ed25519();
-        let raw_sig = key.sign(&payload).as_ref().to_vec();
-        let encoded = if use_hex {
-            hex::encode(&raw_sig).into_bytes()
-        } else {
-            raw_sig.clone()
-        };
-        prop_assert!(verify_sha256sums_signature(&payload, &encoded, &pubkey).is_ok());
+        static SHARED_KEY: std::sync::LazyLock<(HybridReleaseKeyPair, HybridReleasePublicKey)> =
+            std::sync::LazyLock::new(generate_test_hybrid_keypair);
+        let (key, pubkey) = &*SHARED_KEY;
+        let asset_name = format!("Folio-v0.6.{tag_patch}-x86_64.AppImage");
+        let sig = key
+            .sign_artifact_bytes(&asset_name, &payload)
+            .expect("sign hybrid artifact");
+        let encoded = sig.to_text().into_bytes();
+        prop_assert!(verify_artifact_bytes(&asset_name, &payload, &encoded, pubkey).is_ok());
 
+        // 1. Any single bit flip in the artifact bytes must fail.
         let mut tampered_payload = payload.clone();
         let i = flip_idx.index(tampered_payload.len());
         tampered_payload[i] ^= 1u8 << flip_bit;
-        prop_assert!(verify_sha256sums_signature(&tampered_payload, &encoded, &pubkey).is_err());
+        prop_assert!(
+            verify_artifact_bytes(&asset_name, &tampered_payload, &encoded, pubkey).is_err()
+        );
 
-        let mut tampered_sig = raw_sig;
-        let si = flip_idx.index(tampered_sig.len());
-        tampered_sig[si] ^= 1u8 << flip_bit;
-        prop_assert!(verify_sha256sums_signature(&payload, &tampered_sig, &pubkey).is_err());
+        // 2. Any single bit flip in the Ed25519 signature alone must fail.
+        let mut bad_ed = sig.clone();
+        let ei = flip_idx.index(bad_ed.ed25519_sig.len());
+        bad_ed.ed25519_sig[ei] ^= 1u8 << flip_bit;
+        prop_assert!(
+            verify_artifact_bytes(&asset_name, &payload, bad_ed.to_text().as_bytes(), pubkey)
+                .is_err()
+        );
+
+        // 3. Any single bit flip in the ML-DSA-65 signature alone must fail.
+        let mut bad_pq = sig.clone();
+        let pi = flip_idx.index(bad_pq.ml_dsa_65_sig.len());
+        bad_pq.ml_dsa_65_sig[pi] ^= 1u8 << flip_bit;
+        prop_assert!(
+            verify_artifact_bytes(&asset_name, &payload, bad_pq.to_text().as_bytes(), pubkey)
+                .is_err()
+        );
+
+        // 4. Replaying a valid signature under a different asset filename must fail.
+        let other_asset = format!("Folio-v0.6.{tag_patch}-aarch64.AppImage");
+        let reparsed = HybridArtifactSignature::from_bytes(&encoded).expect("reparse sig");
+        prop_assert_eq!(reparsed, sig);
+        prop_assert!(verify_artifact_bytes(&other_asset, &payload, &encoded, pubkey).is_err());
     }
 }

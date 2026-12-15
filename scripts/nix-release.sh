@@ -237,15 +237,31 @@ cmd_check() {
 publish_artifacts_to_release() {
   local tag="$1"
   local sha="$2"
-  local notes_file="$3"
-  local workdir="$4"
-  shift 4
+  local flake_ref="$3"
+  local notes_file="$4"
+  local workdir="$5"
+  shift 5
   local systems=("$@")
 
   local dist="${workdir}/dist"
   mkdir -p "$dist"
 
+  local signing_key="${FOLIO_RELEASE_SIGNING_KEY:-$HOME/.config/folio/release-signing.key}"
+  local pubkey_file="crates/folio-integrations/release-signing.pub"
+  local folio_sign_bin=""
+  if [ "${FOLIO_ALLOW_UNSIGNED_RELEASE:-0}" != "1" ]; then
+    [ -f "$signing_key" ] || die "hybrid PQ release signing key not found: ${signing_key} (set FOLIO_RELEASE_SIGNING_KEY or generate via folio-sign keygen)"
+    [ -f "$pubkey_file" ] || die "pinned hybrid PQ public key not found: ${pubkey_file}"
+    local host_sys folio_pkg_out
+    host_sys="$(host_linux_system)"
+    [ -n "$host_sys" ] || host_sys="$(nix eval --impure --raw --expr 'builtins.currentSystem')"
+    folio_pkg_out="$(nix build --no-link --print-out-paths "${flake_ref}#packages.${host_sys}.folio")"
+    folio_sign_bin="${folio_pkg_out}/bin/folio-sign"
+    [ -x "$folio_sign_bin" ] || die "folio-sign binary not found at ${folio_sign_bin}"
+  fi
+
   local staged_files=()
+  local sig_files=()
   local sys out artifact
   for sys in "${systems[@]}"; do
     out="$(cat "${workdir}/${sys}.out")"
@@ -257,6 +273,12 @@ publish_artifacts_to_release() {
     esac
     (cd "$dist" && sha256sum "$artifact" > "${artifact}.sha256")
     staged_files+=("${dist}/${artifact}")
+    if [ -n "$folio_sign_bin" ]; then
+      "$folio_sign_bin" sign "$signing_key" "${dist}/${artifact}" "${dist}/${artifact}.sig"
+      "$folio_sign_bin" verify "$pubkey_file" "${dist}/${artifact}" "${dist}/${artifact}.sig"
+      chmod 0644 "${dist}/${artifact}.sig"
+      sig_files+=("${dist}/${artifact}.sig")
+    fi
   done
 
   local merged="${dist}/SHA256SUMS.txt"
@@ -282,15 +304,9 @@ publish_artifacts_to_release() {
   done
   sort -k2 "$merged" -o "$merged"
 
-  local upload_files=("${staged_files[@]}" "$merged")
-  if [ -n "${FOLIO_RELEASE_SIGNING_KEY:-}" ]; then
-    [ -f "$FOLIO_RELEASE_SIGNING_KEY" ] || die "FOLIO_RELEASE_SIGNING_KEY not found: ${FOLIO_RELEASE_SIGNING_KEY}"
-    openssl pkeyutl -sign -inkey "$FOLIO_RELEASE_SIGNING_KEY" -rawin -in "$merged" -out "${merged}.sig"
-    chmod 0644 "${merged}.sig"
-    upload_files+=("${merged}.sig")
-  fi
+  local upload_files=("${staged_files[@]}" "${sig_files[@]}" "$merged")
 
-  say "staged release artifacts and SHA256SUMS.txt:"
+  say "staged release artifacts, hybrid PQ signatures, and SHA256SUMS.txt:"
   ls -lh "${upload_files[@]}" >&2
   cat "$merged" >&2
 
@@ -374,12 +390,19 @@ cmd_release() {
     tag_exists=1
   fi
 
+  local signing_key="${FOLIO_RELEASE_SIGNING_KEY:-$HOME/.config/folio/release-signing.key}"
+  if [ "${FOLIO_ALLOW_UNSIGNED_RELEASE:-0}" != "1" ]; then
+    [ -f "$signing_key" ] || die "hybrid PQ release signing key not found: ${signing_key}"
+    [ -f "crates/folio-integrations/release-signing.pub" ] || die "pinned hybrid PQ public key not found: crates/folio-integrations/release-signing.pub"
+  fi
+
   local workdir
   workdir="$(mktemp -d)"
   # shellcheck disable=SC2064
   trap "rm -rf -- '${workdir}'" EXIT
 
-  build_systems_parallel "git+file://${PWD}?rev=${head_sha}" "$head_sha" 0 "$workdir" "${TARGET_SYSTEMS[@]}"
+  local flake_ref="git+file://${PWD}?rev=${head_sha}"
+  build_systems_parallel "$flake_ref" "$head_sha" 0 "$workdir" "${TARGET_SYSTEMS[@]}"
 
   if [ "$tag_exists" -eq 1 ]; then
     say "reusing existing tag ${TAG} on ${head_sha:0:7}"
@@ -392,7 +415,7 @@ cmd_release() {
   git push origin HEAD
   git push origin "$TAG"
 
-  publish_artifacts_to_release "$TAG" "$head_sha" "$NOTES_FILE" "$workdir" "${TARGET_SYSTEMS[@]}"
+  publish_artifacts_to_release "$TAG" "$head_sha" "$flake_ref" "$NOTES_FILE" "$workdir" "${TARGET_SYSTEMS[@]}"
 }
 
 cmd_release_tag() {
@@ -401,6 +424,12 @@ cmd_release_tag() {
   shift
   parse_release_args "$@"
   resolve_systems "$group"
+
+  local signing_key="${FOLIO_RELEASE_SIGNING_KEY:-$HOME/.config/folio/release-signing.key}"
+  if [ "${FOLIO_ALLOW_UNSIGNED_RELEASE:-0}" != "1" ]; then
+    [ -f "$signing_key" ] || die "hybrid PQ release signing key not found: ${signing_key}"
+    [ -f "crates/folio-integrations/release-signing.pub" ] || die "pinned hybrid PQ public key not found: crates/folio-integrations/release-signing.pub"
+  fi
 
   local sha
   sha="$(git rev-parse --verify "${TAG}^{commit}")"
@@ -411,8 +440,9 @@ cmd_release_tag() {
   # shellcheck disable=SC2064
   trap "rm -rf -- '${workdir}'" EXIT
 
-  build_systems_parallel "git+file://${PWD}?rev=${sha}" "$sha" 1 "$workdir" "${TARGET_SYSTEMS[@]}"
-  publish_artifacts_to_release "$TAG" "$sha" "$NOTES_FILE" "$workdir" "${TARGET_SYSTEMS[@]}"
+  local flake_ref="git+file://${PWD}?rev=${sha}"
+  build_systems_parallel "$flake_ref" "$sha" 1 "$workdir" "${TARGET_SYSTEMS[@]}"
+  publish_artifacts_to_release "$TAG" "$sha" "$flake_ref" "$NOTES_FILE" "$workdir" "${TARGET_SYSTEMS[@]}"
 }
 
 subcmd="${1:-}"

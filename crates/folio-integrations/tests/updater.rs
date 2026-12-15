@@ -1,10 +1,9 @@
-use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
-use folio_core::sha256_hex;
+use folio_integrations::release_sig::{HybridReleaseKeyPair, HybridReleasePublicKey};
 use folio_integrations::updater::{
     GitHubRelease, GitHubReleaseAsset, SemVer, SignaturePolicy, UpdateCheckOutcome, UpdaterConfig,
     UpdaterOriginPolicy, build_updater_http_client, check_for_appimage_update,
-    download_verify_and_install_appimage, expected_appimage_asset_name, is_appimage_dir_writable,
-    parse_semver, parse_sha256sums, select_release_update_with_policy,
+    download_verify_and_install_appimage, expected_appimage_asset_name, expected_appimage_sig_name,
+    is_appimage_dir_writable, parse_semver, parse_sha256sums, select_release_update_with_policy,
 };
 use proptest::prelude::*;
 use std::collections::HashMap;
@@ -91,13 +90,10 @@ async fn spawn_mock_release_server(
     (addr.port(), format!("http://{addr}"), handle)
 }
 
-fn test_ed25519_keypair() -> (Ed25519KeyPair, [u8; 32]) {
-    let key = Ed25519KeyPair::generate().expect("generate test ed25519 keypair");
-    let pubkey: [u8; 32] = key
-        .public_key()
-        .as_ref()
-        .try_into()
-        .expect("32-byte ed25519 public key");
+fn test_hybrid_keypair() -> (HybridReleaseKeyPair, HybridReleasePublicKey) {
+    let (key, _secret_text) =
+        HybridReleaseKeyPair::generate_with_secret_text().expect("generate test hybrid keypair");
+    let pubkey = key.public_key().expect("extract hybrid pubkey");
     (key, pubkey)
 }
 
@@ -160,9 +156,9 @@ async fn check_for_update_detects_newer_release_honors_etag_304_and_skips_draft_
                 "size": 128
             },
             {
-                "name": "SHA256SUMS.txt.sig",
-                "browser_download_url": format!("{base}/SHA256SUMS.txt.sig"),
-                "size": 64
+                "name": "Folio-v0.5.0-x86_64.AppImage.sig",
+                "browser_download_url": format!("{base}/Folio-v0.5.0-x86_64.AppImage.sig"),
+                "size": 4700
             }
         ]
     });
@@ -243,14 +239,18 @@ async fn download_verify_and_install_atomically_replaces_appimage_with_0755_and_
     }
     assert!(is_appimage_dir_writable(&appimage_path));
 
-    let (signing_key, pubkey) = test_ed25519_keypair();
+    let (signing_key, pubkey) = test_hybrid_keypair();
     let mut new_bytes = b"\x7fELF\x02\x01\x01\x00".to_vec();
     new_bytes.extend_from_slice(&vec![0x5a; 32 * 1024]);
-    let digest = sha256_hex(&new_bytes);
     let asset_name = expected_appimage_asset_name("v0.5.0", "x86_64");
-    let sums_body = format!("{digest}  {asset_name}\n").into_bytes();
-    let sig_body = signing_key.sign(&sums_body).as_ref().to_vec();
+    let sig_name = expected_appimage_sig_name("v0.5.0", "x86_64");
+    let sig_body = signing_key
+        .sign_artifact_bytes(&asset_name, &new_bytes)
+        .expect("sign appimage")
+        .to_text()
+        .into_bytes();
 
+    // Note: no SHA256SUMS.txt route at all — direct hybrid PQ artifact signature verifies the AppImage itself.
     let mut routes = HashMap::new();
     routes.insert(
         format!("/{asset_name}"),
@@ -261,15 +261,7 @@ async fn download_verify_and_install_atomically_replaces_appimage_with_0755_and_
         },
     );
     routes.insert(
-        "/SHA256SUMS.txt".into(),
-        MockRoute {
-            status: 200,
-            etag: None,
-            body: sums_body,
-        },
-    );
-    routes.insert(
-        "/SHA256SUMS.txt.sig".into(),
+        format!("/{sig_name}"),
         MockRoute {
             status: 200,
             etag: None,
@@ -292,14 +284,9 @@ async fn download_verify_and_install_atomically_replaces_appimage_with_0755_and_
                 size: Some(new_bytes.len() as u64),
             },
             GitHubReleaseAsset {
-                name: "SHA256SUMS.txt".into(),
-                browser_download_url: format!("{base}/SHA256SUMS.txt"),
-                size: Some(100),
-            },
-            GitHubReleaseAsset {
-                name: "SHA256SUMS.txt.sig".into(),
-                browser_download_url: format!("{base}/SHA256SUMS.txt.sig"),
-                size: Some(64),
+                name: sig_name.clone(),
+                browser_download_url: format!("{base}/{sig_name}"),
+                size: Some(4700),
             },
         ],
     };
@@ -307,13 +294,14 @@ async fn download_verify_and_install_atomically_replaces_appimage_with_0755_and_
     let info = select_release_update_with_policy(&release, &current, "x86_64", &policy)
         .expect("select")
         .expect("available");
+    assert!(info.checksums_url.is_none());
     let cfg = UpdaterConfig {
         releases_api_url: format!("{base}/releases/latest"),
         current_version: current,
         target_arch: "x86_64".into(),
         appimage_path: appimage_path.clone(),
         origin_policy: policy.clone(),
-        signature_policy: SignaturePolicy::RequireEd25519(pubkey),
+        signature_policy: SignaturePolicy::RequireHybridPq(Box::new(pubkey)),
     };
     let client = build_updater_http_client(Duration::from_secs(5), policy);
 
@@ -360,32 +348,34 @@ async fn download_verify_and_install_atomically_replaces_appimage_with_0755_and_
 }
 
 #[tokio::test]
-async fn download_rejects_mismatched_sha256_or_non_elf_payload_and_preserves_existing_appimage() {
+async fn download_rejects_mismatched_sha512_or_non_elf_payload_and_preserves_existing_appimage() {
     let tmp = tempdir().expect("tempdir");
     let appimage_path = tmp.path().join("Folio.AppImage");
     let original = b"\x7fELF-intact-original".to_vec();
     fs::write(&appimage_path, &original).expect("write original");
 
-    let (signing_key, pubkey) = test_ed25519_keypair();
+    let (signing_key, pubkey) = test_hybrid_keypair();
     let bad_html = b"<html>502 Bad Gateway</html>".to_vec();
-    let bad_html_sha = sha256_hex(&bad_html);
     let elf_payload = b"\x7fELF-tampered-payload".to_vec();
-    let wrong_sha = "0".repeat(64);
 
     let asset_name = expected_appimage_asset_name("v0.5.0", "x86_64");
-    let wrong_sums = format!("{wrong_sha}  {asset_name}\n").into_bytes();
-    let wrong_sums_sig = signing_key.sign(&wrong_sums).as_ref().to_vec();
-    let non_elf_sums = format!("{bad_html_sha}  {asset_name}\n").into_bytes();
-    let non_elf_sums_sig = signing_key.sign(&non_elf_sums).as_ref().to_vec();
+    let wrong_sig = signing_key
+        .sign_artifact_bytes(&asset_name, b"\x7fELF-different-expected-bytes")
+        .expect("sign different bytes")
+        .to_text()
+        .into_bytes();
+    let non_elf_sig = signing_key
+        .sign_artifact_bytes(&asset_name, &bad_html)
+        .expect("sign non-elf")
+        .to_text()
+        .into_bytes();
 
     let mut routes = HashMap::new();
     for (path, body) in [
         ("/bad-sha.AppImage", elf_payload),
-        ("/wrong-sums.txt", wrong_sums),
-        ("/wrong-sums.txt.sig", wrong_sums_sig),
+        ("/wrong.AppImage.sig", wrong_sig),
         ("/non-elf.AppImage", bad_html),
-        ("/non-elf-sums.txt", non_elf_sums),
-        ("/non-elf-sums.txt.sig", non_elf_sums_sig),
+        ("/non-elf.AppImage.sig", non_elf_sig),
     ] {
         routes.insert(
             path.into(),
@@ -405,11 +395,11 @@ async fn download_rejects_mismatched_sha256_or_non_elf_payload_and_preserves_exi
         target_arch: "x86_64".into(),
         appimage_path: appimage_path.clone(),
         origin_policy: policy.clone(),
-        signature_policy: SignaturePolicy::RequireEd25519(pubkey),
+        signature_policy: SignaturePolicy::RequireHybridPq(Box::new(pubkey)),
     };
     let client = build_updater_http_client(Duration::from_secs(5), policy);
 
-    // Case 1: SHA-256 mismatch
+    // Case 1: SHA-512 digest mismatch against validly signed .sig
     let bad_sha_info = folio_integrations::updater::ReleaseUpdateInfo {
         tag_name: "v0.5.0".into(),
         version: parse_semver("0.5.0").expect("0.5.0"),
@@ -418,8 +408,8 @@ async fn download_rejects_mismatched_sha256_or_non_elf_payload_and_preserves_exi
         asset_name: asset_name.clone(),
         asset_url: format!("{base}/bad-sha.AppImage"),
         asset_size: None,
-        checksums_url: Some(format!("{base}/wrong-sums.txt")),
-        signature_url: Some(format!("{base}/wrong-sums.txt.sig")),
+        checksums_url: None,
+        signature_url: Some(format!("{base}/wrong.AppImage.sig")),
     };
     let err1 = download_verify_and_install_appimage(
         &client,
@@ -429,15 +419,17 @@ async fn download_rejects_mismatched_sha256_or_non_elf_payload_and_preserves_exi
         |_, _| {},
     )
     .await
-    .expect_err("SHA-256 mismatch must fail");
-    assert!(err1.to_ascii_lowercase().contains("sha-256") || err1.to_ascii_lowercase().contains("checksum"));
+    .expect_err("SHA-512 mismatch must fail");
+    assert!(
+        err1.to_ascii_lowercase().contains("sha-512")
+            || err1.to_ascii_lowercase().contains("digest")
+    );
     assert_eq!(fs::read(&appimage_path).expect("original intact"), original);
 
-    // Case 2: Non-ELF payload even if checksum matches
+    // Case 2: Non-ELF payload even if validly signed
     let non_elf_info = folio_integrations::updater::ReleaseUpdateInfo {
         asset_url: format!("{base}/non-elf.AppImage"),
-        checksums_url: Some(format!("{base}/non-elf-sums.txt")),
-        signature_url: Some(format!("{base}/non-elf-sums.txt.sig")),
+        signature_url: Some(format!("{base}/non-elf.AppImage.sig")),
         ..bad_sha_info.clone()
     };
     let err2 = download_verify_and_install_appimage(
@@ -452,22 +444,22 @@ async fn download_rejects_mismatched_sha256_or_non_elf_payload_and_preserves_exi
     assert!(err2.to_ascii_lowercase().contains("elf") || err2.to_ascii_lowercase().contains("appimage"));
     assert_eq!(fs::read(&appimage_path).expect("original intact"), original);
 
-    // Case 3: Missing SHA256SUMS.txt or canceled token
-    let no_sums_info = folio_integrations::updater::ReleaseUpdateInfo {
-        checksums_url: None,
+    // Case 3: Missing .AppImage.sig or canceled token
+    let no_sig_info = folio_integrations::updater::ReleaseUpdateInfo {
+        signature_url: None,
         ..bad_sha_info.clone()
     };
     assert!(
         download_verify_and_install_appimage(
             &client,
             &cfg,
-            &no_sums_info,
+            &no_sig_info,
             Arc::new(AtomicBool::new(false)),
             |_, _| {},
         )
         .await
         .is_err(),
-        "missing SHA256SUMS.txt must refuse unverified install"
+        "missing .AppImage.sig must refuse unverified install"
     );
 
     assert!(

@@ -1,13 +1,15 @@
 //! Self-contained Linux AppImage auto-updater watching GitHub Releases with `ETag` caching,
 //! HTTPS host allowlisting across initial requests and redirects, DNS public-IP enforcement,
-//! detached Ed25519 signature verification over `SHA256SUMS.txt`, ELF header validation,
-//! `fchmod` permission preservation, and atomic same-directory replacement.
+//! direct hybrid classical + post-quantum (`Ed25519` + FIPS 204 `ML-DSA-65`) artifact signature
+//! verification over `Folio-<tag>-<arch>.AppImage.sig`, ELF header validation, `fchmod`
+//! permission preservation, and atomic same-directory replacement.
 
-use aws_lc_rs::digest::{Context, SHA256};
+use crate::release_sig::{
+    HybridArtifactSignature, HybridReleasePublicKey, SHA512_DIGEST_LEN, verify_artifact_digest,
+    verify_artifact_signature_header,
+};
+use aws_lc_rs::digest::{Context, SHA512};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
-use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
-use base64::Engine;
-use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, STANDARD_NO_PAD};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect::Policy;
 use serde::Deserialize;
@@ -22,7 +24,6 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::Duration;
-use subtle::ConstantTimeEq;
 use url::{Host, Url};
 
 /// Default GitHub Releases API endpoint for Folio.
@@ -37,10 +38,10 @@ pub const DEFAULT_GITHUB_RELEASES_HTML_URL: &str =
 const MAX_APPIMAGE_BYTES: u64 = 512 * 1024 * 1024;
 /// Hard upper bound on GitHub Releases API JSON payload (1 MiB).
 const MAX_RELEASE_JSON_BYTES: usize = 1024 * 1024;
-/// Hard upper bound on `SHA256SUMS.txt` response size (256 KiB).
-const MAX_CHECKSUMS_BYTES: usize = 256 * 1024;
-/// Hard upper bound on `SHA256SUMS.txt.sig` response size (4 KiB).
-const MAX_SIGNATURE_BYTES: usize = 4 * 1024;
+/// Hard upper bound on direct hybrid `Ed25519` + `ML-DSA-65` `.AppImage.sig` sidecar (16 KiB).
+const MAX_SIGNATURE_BYTES: usize = 16 * 1024;
+/// Checked-in pinned release hybrid public key (`Ed25519` + `ML-DSA-65`).
+const PINNED_RELEASE_PUBKEY_TEXT: &str = include_str!("../release-signing.pub");
 /// Maximum HTTP redirect hops followed by the updater client.
 const MAX_UPDATER_REDIRECTS: usize = 5;
 /// ELF file header magic shared by every Linux AppImage Type 2 runtime.
@@ -156,15 +157,17 @@ pub enum UpdaterOriginPolicy {
     LoopbackMock { port: u16 },
 }
 
-/// Cryptographic authenticity policy for verifying `SHA256SUMS.txt` before replacing the AppImage.
+/// Cryptographic authenticity policy for verifying `<asset>.sig` directly against the AppImage
+/// binary before replacing the installed file.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum SignaturePolicy {
-    /// Fail-closed default when no pinned release signing key was embedded at compile time.
+    /// Fail-closed default when no pinned hybrid release signing key was embedded at compile time.
     #[default]
     UnconfiguredFailClosed,
-    /// Require a detached Ed25519 signature (`SHA256SUMS.txt.sig`) over `SHA256SUMS.txt`,
-    /// verified against this 32-byte pinned public key.
-    RequireEd25519([u8; 32]),
+    /// Require a detached hybrid `Ed25519` + FIPS 204 `ML-DSA-65` signature
+    /// (`Folio-<tag>-<arch>.AppImage.sig`) directly binding the asset filename and `SHA-512`
+    /// digest of the AppImage binary against this pinned public key.
+    RequireHybridPq(Box<HybridReleasePublicKey>),
 }
 
 /// Metadata for a newer AppImage release available for download.
@@ -204,13 +207,20 @@ pub struct UpdaterConfig {
     pub signature_policy: SignaturePolicy,
 }
 
-/// Decodes an optional compile-time pinned release Ed25519 public key from
-/// `FOLIO_RELEASE_ED25519_PUBKEY_HEX` (64 lowercase/uppercase hex characters).
+/// Loads the compile-time pinned hybrid `Ed25519` + `ML-DSA-65` release public key from
+/// `FOLIO_RELEASE_HYBRID_PUBKEY` (if overridden at build time) or the checked-in
+/// `crates/folio-integrations/release-signing.pub`. Returns `None` when unconfigured.
 #[must_use]
-pub fn compile_time_release_pubkey() -> Option<[u8; 32]> {
-    let raw = option_env!("FOLIO_RELEASE_ED25519_PUBKEY_HEX")?.trim();
-    let decoded = hex::decode(raw).ok()?;
-    decoded.try_into().ok()
+pub fn compile_time_release_pubkey() -> Option<HybridReleasePublicKey> {
+    let raw = option_env!("FOLIO_RELEASE_HYBRID_PUBKEY").unwrap_or(PINNED_RELEASE_PUBKEY_TEXT);
+    let has_content = raw
+        .lines()
+        .map(str::trim)
+        .any(|line| !line.is_empty() && !line.starts_with('#'));
+    if !has_content {
+        return None;
+    }
+    HybridReleasePublicKey::from_text(raw).ok()
 }
 
 /// Resolves the updater API URL and origin policy from an optional `FOLIO_UPDATE_API_URL` value.
@@ -275,7 +285,7 @@ impl UpdaterConfig {
             let (releases_api_url, origin_policy) =
                 resolve_env_api_url(env_override.as_deref(), allow_debug_override).ok()?;
             let signature_policy = match compile_time_release_pubkey() {
-                Some(pubkey) => SignaturePolicy::RequireEd25519(pubkey),
+                Some(pubkey) => SignaturePolicy::RequireHybridPq(Box::new(pubkey)),
                 None => SignaturePolicy::UnconfiguredFailClosed,
             };
             let target_arch = match std::env::consts::ARCH {
@@ -329,6 +339,12 @@ pub fn parse_semver(raw: &str) -> Option<SemVer> {
 #[must_use]
 pub fn expected_appimage_asset_name(tag_name: &str, arch: &str) -> String {
     format!("Folio-{tag_name}-{arch}.AppImage")
+}
+
+/// Returns the expected detached hybrid PQ signature sidecar filename for `tag_name` and CPU `arch`.
+#[must_use]
+pub fn expected_appimage_sig_name(tag_name: &str, arch: &str) -> String {
+    format!("{}.sig", expected_appimage_asset_name(tag_name, arch))
 }
 
 /// Extracts the expected 64-character lowercase SHA-256 hex digest for `expected_filename`
@@ -478,49 +494,6 @@ pub fn build_updater_http_client(timeout: Duration, policy: UpdaterOriginPolicy)
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
-fn decode_ed25519_signature(sig_bytes: &[u8]) -> Result<[u8; 64], String> {
-    if sig_bytes.len() == 64 {
-        let mut out = [0u8; 64];
-        out.copy_from_slice(sig_bytes);
-        return Ok(out);
-    }
-    let text = std::str::from_utf8(sig_bytes)
-        .map_err(|_| "SHA256SUMS.txt.sig is not a valid 64-byte raw, hex, or base64 Ed25519 signature".to_owned())?
-        .trim();
-    if text.len() == 128
-        && text.bytes().all(|b| b.is_ascii_hexdigit())
-        && let Ok(decoded) = hex::decode(text)
-        && decoded.len() == 64
-    {
-        let mut out = [0u8; 64];
-        out.copy_from_slice(&decoded);
-        return Ok(out);
-    }
-    if let Ok(decoded) = BASE64_STANDARD
-        .decode(text)
-        .or_else(|_| STANDARD_NO_PAD.decode(text))
-        && decoded.len() == 64
-    {
-        let mut out = [0u8; 64];
-        out.copy_from_slice(&decoded);
-        return Ok(out);
-    }
-    Err("SHA256SUMS.txt.sig is not a valid 64-byte Ed25519 signature".into())
-}
-
-/// Verifies a detached Ed25519 signature (`SHA256SUMS.txt.sig`, raw 64 bytes or hex/base64 text)
-/// over the exact bytes of `SHA256SUMS.txt` against the pinned 32-byte Ed25519 public key.
-pub fn verify_sha256sums_signature(
-    sums_bytes: &[u8],
-    sig_bytes: &[u8],
-    pubkey: &[u8; 32],
-) -> Result<(), String> {
-    let raw_sig = decode_ed25519_signature(sig_bytes)?;
-    UnparsedPublicKey::new(&ED25519, pubkey)
-        .verify(sums_bytes, &raw_sig)
-        .map_err(|_| "Ed25519 signature verification failed for SHA256SUMS.txt".to_owned())
-}
-
 /// Selects an applicable newer AppImage update from a parsed GitHub Release payload under the
 /// production [`UpdaterOriginPolicy::GitHubReleases`] policy.
 pub fn select_release_update(
@@ -570,11 +543,8 @@ pub fn select_release_update_with_policy(
         None => None,
     };
 
-    let signature_url = match release
-        .assets
-        .iter()
-        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt.sig"))
-    {
+    let exact_sig_name = expected_appimage_sig_name(&release.tag_name, arch);
+    let signature_url = match release.assets.iter().find(|a| a.name == exact_sig_name) {
         Some(a) => Some(validate_updater_download_url(&a.browser_download_url, policy)?.into()),
         None => None,
     };
@@ -789,63 +759,39 @@ impl Drop for TempFileGuard {
     }
 }
 
-async fn fetch_verified_sha256(
+async fn fetch_verified_artifact_signature(
     client: &reqwest::Client,
     cfg: &UpdaterConfig,
     info: &ReleaseUpdateInfo,
-    pubkey: &[u8; 32],
-) -> Result<String, String> {
-    let Some(ref sums_raw) = info.checksums_url else {
-        return Err("release is missing SHA256SUMS.txt; refusing unverified AppImage install".into());
-    };
+    pubkey: &HybridReleasePublicKey,
+) -> Result<HybridArtifactSignature, String> {
     let Some(ref sig_raw) = info.signature_url else {
-        return Err(
-            "release is missing SHA256SUMS.txt.sig; refusing unsigned AppImage install".into(),
-        );
-    };
-    let sums_url = validate_updater_download_url(sums_raw, &cfg.origin_policy)?;
-    let sig_url = validate_updater_download_url(sig_raw, &cfg.origin_policy)?;
-
-    let sums_resp = client
-        .get(sums_url)
-        .header("User-Agent", format!("Folio/{}", cfg.current_version))
-        .send()
-        .await
-        .map_err(|e| format!("failed to download SHA256SUMS.txt: {e}"))?;
-    validate_updater_download_url(sums_resp.url().as_str(), &cfg.origin_policy)?;
-    if !sums_resp.status().is_success() {
         return Err(format!(
-            "SHA256SUMS.txt download returned HTTP {}",
-            sums_resp.status().as_u16()
+            "release is missing {}.sig; refusing unsigned AppImage install",
+            info.asset_name
         ));
-    }
-    let sums_bytes = read_bounded_bytes(sums_resp, MAX_CHECKSUMS_BYTES, "SHA256SUMS.txt").await?;
+    };
+    let sig_url = validate_updater_download_url(sig_raw, &cfg.origin_policy)?;
 
     let sig_resp = client
         .get(sig_url)
         .header("User-Agent", format!("Folio/{}", cfg.current_version))
         .send()
         .await
-        .map_err(|e| format!("failed to download SHA256SUMS.txt.sig: {e}"))?;
+        .map_err(|e| format!("failed to download {}.sig: {e}", info.asset_name))?;
     validate_updater_download_url(sig_resp.url().as_str(), &cfg.origin_policy)?;
     if !sig_resp.status().is_success() {
         return Err(format!(
-            "SHA256SUMS.txt.sig download returned HTTP {}",
+            "{}.sig download returned HTTP {}",
+            info.asset_name,
             sig_resp.status().as_u16()
         ));
     }
-    let sig_bytes =
-        read_bounded_bytes(sig_resp, MAX_SIGNATURE_BYTES, "SHA256SUMS.txt.sig").await?;
-
-    verify_sha256sums_signature(&sums_bytes, &sig_bytes, pubkey)?;
-
-    let text = String::from_utf8_lossy(&sums_bytes);
-    parse_sha256sums(&text, &info.asset_name).ok_or_else(|| {
-        format!(
-            "SHA256SUMS.txt does not contain a checksum for {}",
-            info.asset_name
-        )
-    })
+    let sig_label = format!("{}.sig", info.asset_name);
+    let sig_bytes = read_bounded_bytes(sig_resp, MAX_SIGNATURE_BYTES, &sig_label).await?;
+    let sig = HybridArtifactSignature::from_bytes(&sig_bytes)?;
+    verify_artifact_signature_header(&sig, &info.asset_name, pubkey)?;
+    Ok(sig)
 }
 
 fn create_staging_path(resolved_target: &Path, tag_name: &str) -> Result<PathBuf, String> {
@@ -873,7 +819,7 @@ async fn stream_and_hash_appimage<F>(
     total_hint: Option<u64>,
     cancel: &AtomicBool,
     mut on_progress: F,
-) -> Result<(String, [u8; 4], u64), String>
+) -> Result<([u8; SHA512_DIGEST_LEN], [u8; 4], u64), String>
 where
     F: FnMut(u64, Option<u64>) + Send,
 {
@@ -883,7 +829,7 @@ where
         return Err("AppImage Content-Length exceeds 512 MiB safety limit".into());
     }
     let total = resp.content_length().or(total_hint);
-    let mut hasher = Context::new(&SHA256);
+    let mut hasher = Context::new(&SHA512);
     let mut downloaded = 0u64;
     let mut magic = [0u8; 4];
     let mut magic_len = 0usize;
@@ -914,14 +860,18 @@ where
     if magic_len < 4 {
         return Err("downloaded AppImage is truncated (missing ELF header)".into());
     }
-    let digest_hex = hex::encode(hasher.finish().as_ref());
-    Ok((digest_hex, magic, downloaded))
+    let digest = hasher.finish();
+    let sha512: [u8; SHA512_DIGEST_LEN] = digest
+        .as_ref()
+        .try_into()
+        .map_err(|_| "unexpected SHA-512 digest length".to_owned())?;
+    Ok((sha512, magic, downloaded))
 }
 
-fn validate_upgrade_preconditions(
-    cfg: &UpdaterConfig,
+fn validate_upgrade_preconditions<'a>(
+    cfg: &'a UpdaterConfig,
     info: &ReleaseUpdateInfo,
-) -> Result<[u8; 32], String> {
+) -> Result<&'a HybridReleasePublicKey, String> {
     if parse_semver(&info.tag_name).as_ref() != Some(&info.version) {
         return Err(format!(
             "release tag `{}` does not match version {}",
@@ -947,10 +897,10 @@ fn validate_upgrade_preconditions(
             info.asset_name
         ));
     }
-    match cfg.signature_policy {
-        SignaturePolicy::RequireEd25519(pubkey) => Ok(pubkey),
+    match &cfg.signature_policy {
+        SignaturePolicy::RequireHybridPq(pubkey) => Ok(pubkey.as_ref()),
         SignaturePolicy::UnconfiguredFailClosed => Err(
-            "automatic AppImage install is disabled because no pinned release signing key is configured; download the update manually from GitHub Releases"
+            "automatic AppImage install is disabled because no pinned hybrid release signing key is configured; download the update manually from GitHub Releases"
                 .into(),
         ),
     }
@@ -969,9 +919,9 @@ fn preserved_executable_mode(resolved_target: &Path) -> u32 {
 }
 
 /// Downloads the target AppImage into a `0600` CSPRNG sibling temp file next to the resolved
-/// AppImage target, verifies `SHA256SUMS.txt.sig` with Ed25519, verifies the binary's SHA-256
-/// digest and ELF header, applies preserved executable permissions via `fchmod` before closing,
-/// and atomically replaces the resolved target.
+/// AppImage target, verifies its direct hybrid `Ed25519` + FIPS 204 `ML-DSA-65` signature
+/// (`<asset>.sig`) and streaming `SHA-512` digest plus ELF header, applies preserved executable
+/// permissions via `fchmod` before closing, and atomically replaces the resolved target.
 pub async fn download_verify_and_install_appimage<F>(
     client: &reqwest::Client,
     cfg: &UpdaterConfig,
@@ -989,7 +939,7 @@ where
     let asset_url = validate_updater_download_url(&info.asset_url, &cfg.origin_policy)?;
     let resolved_target = resolve_appimage_target(&cfg.appimage_path)?;
 
-    let expected_sha256 = fetch_verified_sha256(client, cfg, info, &pubkey).await?;
+    let verified_sig = fetch_verified_artifact_signature(client, cfg, info, pubkey).await?;
     if cancel.load(AtomicOrdering::Acquire) {
         return Err("Update download canceled".into());
     }
@@ -1013,18 +963,13 @@ where
         ));
     }
 
-    let (actual_sha256, magic, _bytes) =
+    let (actual_sha512, magic, _bytes) =
         stream_and_hash_appimage(resp, &mut file, info.asset_size, &cancel, on_progress).await?;
 
     if magic != ELF_MAGIC {
         return Err("downloaded file is not a valid Linux ELF AppImage".into());
     }
-    if !bool::from(actual_sha256.as_bytes().ct_eq(expected_sha256.as_bytes())) {
-        return Err(format!(
-            "SHA-256 checksum mismatch for {} (expected {expected_sha256}, got {actual_sha256})",
-            info.asset_name
-        ));
-    }
+    verify_artifact_digest(&verified_sig, &actual_sha512)?;
 
     file.sync_all()
         .map_err(|e| format!("failed to sync staged AppImage: {e}"))?;
