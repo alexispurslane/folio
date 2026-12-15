@@ -6635,14 +6635,14 @@ fn r13_vertical_caret_preserves_viewport_x_across_indented_blocks() {
     let pane_id = app.workspace.focused_pane;
     let tab_id = app.workspace.active_tab_of(pane_id).unwrap().tab_id;
     let doc_id = app.inspect_ui_state().active_doc_id.unwrap();
-    let sample = "The quick brown fox jumps over the lazy dog in the afternoon sun.";
+    let sample = "The quick brown fox jumps over the lazy dog today.";
     app.documents[&doc_id]
         .doc
         .edit(folio_core::EditOrigin::User, |d| {
             *d = DocumentBuffer::from_blocks(vec![
                 BlockData::text(sample),
-                BlockData::Quote { text: sample.into() },
                 BlockData::BulletItem { text: sample.into() },
+                BlockData::Quote { text: sample.into() },
                 BlockData::text(sample),
             ]);
         });
@@ -6657,28 +6657,28 @@ fn r13_vertical_caret_preserves_viewport_x_across_indented_blocks() {
         }));
     };
 
-    // Move down: Text (indent 0) -> Quote (indent +18 px). Keeping viewport X must land at an earlier byte offset.
-    send_down(&mut app);
-    let quote_pos = app.tab_models[&tab_id].session.cursor;
-    assert_eq!(quote_pos.block, 1);
-    assert!(
-        quote_pos.offset < 20,
-        "R-13: crossing from Text (offset 20) into +18px indented Quote must land left of offset 20 to preserve viewport X, got {}",
-        quote_pos.offset
-    );
-
-    // Move down: Quote (+18 px) -> BulletItem (+22 px). Offset stays <= Quote offset.
+    // Move down: Text (indent 0) -> BulletItem (indent +22 px). Keeping viewport X must land at an earlier byte offset.
     send_down(&mut app);
     let bullet_pos = app.tab_models[&tab_id].session.cursor;
-    assert_eq!(bullet_pos.block, 2);
+    assert_eq!(bullet_pos.block, 1);
     assert!(
-        bullet_pos.offset <= quote_pos.offset,
-        "R-13: BulletItem (+22px indent) offset ({}) must be <= Quote (+18px) offset ({})",
-        bullet_pos.offset,
-        quote_pos.offset
+        bullet_pos.offset < 20,
+        "R-13: crossing from Text (offset 20) into +22px indented BulletItem must land left of offset 20 to preserve viewport X, got {}",
+        bullet_pos.offset
     );
 
-    // Move down: BulletItem -> Text (indent 0). Sticky viewport X returns caret to original column ~20.
+    // Move down: BulletItem (+22 px) -> Quote (+36 px symmetric indent, italic). Offset stays <= BulletItem offset.
+    send_down(&mut app);
+    let quote_pos = app.tab_models[&tab_id].session.cursor;
+    assert_eq!(quote_pos.block, 2);
+    assert!(
+        quote_pos.offset <= bullet_pos.offset,
+        "R-13: Quote (+36px indent) offset ({}) must be <= BulletItem (+22px) offset ({})",
+        quote_pos.offset,
+        bullet_pos.offset
+    );
+
+    // Move down: Quote -> Text (indent 0). Sticky viewport X returns caret to original column ~20.
     send_down(&mut app);
     let back_text_pos = app.tab_models[&tab_id].session.cursor;
     assert_eq!(back_text_pos.block, 3);
