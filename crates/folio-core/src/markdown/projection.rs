@@ -609,7 +609,15 @@ fn reconcile_segment_kinds_after_script_projection(
     proj: &mut DisplayProjection,
     replacement_raw_ranges: &[Range<usize>],
 ) {
-    if proj.segment_kinds.len() == proj.segments.len() {
+    let already_consistent = proj.segment_kinds.len() == proj.segments.len()
+        && proj
+            .segments
+            .iter()
+            .zip(proj.segment_kinds.iter())
+            .all(|((raw_r, disp_r), kind)| {
+                *kind != SegmentKind::Verbatim || (!disp_r.is_empty() && raw_r.len() == disp_r.len())
+            });
+    if already_consistent {
         return;
     }
     proj.segment_kinds = proj

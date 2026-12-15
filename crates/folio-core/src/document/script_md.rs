@@ -228,6 +228,7 @@ pub(crate) fn apply_script_projection(
 
     let old_segments = std::mem::take(&mut proj.segments);
     proj.segments = rebuild_uppercased_segments(raw, &old_display, &old_segments, &old_to_new);
+    proj.segment_kinds.clear();
     proj.display_text = new_display;
     proj
 }

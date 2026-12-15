@@ -284,7 +284,8 @@ fn execute_toggle_dual_dialogue(
     };
 
     let doc_id = model.active_doc_id();
-    let _ = app.update(Message::ToggleDualDialogue(b_idx));
+    let tree_idx = model.logical_to_tree_block_idx(b_idx);
+    let _ = app.update(Message::ToggleDualDialogue(tree_idx));
     if let Some(char_idx) = model.active_doc_mut().toggle_dual_dialogue(b_idx) {
         let char_uid = model.active_doc().blocks[char_idx].uid;
         model.search.remove_ignores_for_uid(doc_id, char_uid);

@@ -1722,3 +1722,12 @@ fn dual_dialogue_span_boundaries_auto_transition_edges_and_left_empty_cursor() {
     assert!(!is_auto_transition("a\u{1F600}"));
     assert!(!is_auto_transition("to:"));
 }
+
+#[test]
+fn script_projection_single_ligature_reconciles_verbatim_segment_kind() {
+    let raw = " *ﬁ* [ref](https://ex.io/a) [@key1] ";
+    let block = BlockData::script(ScriptElementKind::SceneHeading, raw);
+    let proj = folio_core::project_block_data(&block, None, |_| Some("(Author, 2024)".to_owned()));
+    proj.check_invariants();
+    assert!(proj.display_text.contains("FI"));
+}
