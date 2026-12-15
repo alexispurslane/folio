@@ -4,7 +4,13 @@
 [![Release](https://img.shields.io/github/v/release/alexispurslane/folio)](https://github.com/alexispurslane/folio/releases/latest)
 [![License: 0BSD](https://img.shields.io/badge/license-0BSD-blue.svg)](LICENSE)
 
-Folio is a native Markdown focus writer in Rust for long-form fiction, nonfiction, and screenplays. It combines whole-paragraph typography, live document transclusion, automatic citations, multi-browser archiving, direct publishing, and offline spellcheck in one desktop app. Folio renders on the GPU (`wgpu`) or on the CPU (`tiny-skia`).
+Folio is a native Markdown focus writer in Rust designed for long-form fiction, nonfiction, and screenplays. 
+
+It combines elegant whole-paragraph typography, live document transclusion, automatic citations powered by your browser history, direct publishing to Substack and [standard.site](https://standard.site), powerful editing tools for spellcheck and find/replace, entity tracking, industry-standard screenwriting format support, structural editing, live document overviews, and multimedia support in one desktop app.
+
+All of these features are unified by an editing model centered on orthogonal, composable typed blocks, keeping features from clashing with each other, and an interface that switches seamlessly between a dense yet clear workbench mode and a clean, distraction-free focus mode.
+
+Folio renders on the GPU (`wgpu`) or on the CPU (`tiny-skia`).
 
 ![Folio Workbench workspace in Paper Light showing the Unified Document Map, GPU typeset prose with centered italic blockquote, display LaTeX equation, editorial comment marker, and Citations inspector](docs/screenshots/hero.png)
 
@@ -14,10 +20,10 @@ Folio is a native Markdown focus writer in Rust for long-form fiction, nonfictio
 
 Folio formats each paragraph as a whole rather than breaking lines one word at a time. Whole-paragraph justification (Knuth-Plass) pairs with English hyphenation so lines keep even spacing without wide rivers. Optical hanging punctuation nudges commas, periods, and quotes slightly into the margins so column edges look straight. Block quotations render as symmetrically indented italic prose in softer ink without a left bar. Nested emphasis inside a quote switches back to upright roman.
 
-- Bundled typefaces: Folio ships seven article fonts (iA Writer Quattro, iA Writer Duospace, iA Writer Mono, Iosevka Etoile, Iosevka Comfy Duo, Courier Prime, and STIX Two Text), STIX Two Math, and Inter for UI chrome. Pure-Rust font discovery loads them with no external font setup.
+- Bundled typefaces: Folio ships seven recommended article fonts (iA Writer Quattro, iA Writer Duospace, iA Writer Mono, Iosevka Etoile, Iosevka Comfy Duo, Courier Prime, and STIX Two Text), STIX Two Math, and Inter for UI chrome. Pure-Rust font discovery loads them with no external font setup.
 - Four WCAG AA themes: switch between Paper Light, Warm Sepia, Dark Ink, and pure-black OLED Black. Borderless Workbench sheet chrome, Tonal Focus Wash on split panes and drawers, and zero-idle motion keep visual noise low.
 - Built-in LaTeX math and global scripts: write inline math like `$E = mc^2$` or centered display equations directly on the page. Folio supports CJK spaceless wrapping, RTL logical line layout, and COLR/CPAL and BGRA color emoji. Smart quotes and dashes revert on one Backspace, and a cursor-anchored picker inserts Unicode symbols and emoji.
-- Dual rendering engines: Folio draws documents on the GPU with a custom `wgpu` WGSL shader. In VMs or software environments, it falls back to a compiled-WGSL pure-CPU `tiny-skia` renderer with 32 px strip caching and Naga-baked glyph ramps.
+- Dual rendering engines: Folio draws documents on the GPU with a custom `wgpu` WGSL shader. In VMs or unsupported environments, it falls back to a compiled-WGSL pure-CPU `tiny-skia` renderer that's been custom patched for maximum performance even on ancient hardware.
 - Live typography controls: adjust font family, font size, line height, column width, body alignment, heading alignment, and grayscale or RGB subpixel rasterization. Toggle OpenType ligatures, hyphenation, and hanging punctuation while watching the live preview update.
 
 ![Folio Settings Typography page in Dark Ink showing all six Settings tabs, live STIX Two Text preview, and unified dropdown controls](docs/screenshots/typography.png)
@@ -26,11 +32,13 @@ Folio formats each paragraph as a whole rather than breaking lines one word at a
 
 Folio stores every document as canonical lossless Markdown (`.md`). Supported block types include paragraphs, headings (H1 through H6), bullet and numbered lists, blockquotes, GFM callouts (`Note`, `Tip`, `Important`, `Warning`, `Caution`), fenced code, display LaTeX, images, playable videos (`ffmpeg`), tables, a singleton YAML Document Metadata card, dividers, managed bibliographies, screenplay elements, and document transclusions. Raw Markdown markers appear only inside the span where your cursor sits.
 
-- Direct block controls and floating toolbar: drag any block by its left handle to reorder it. Click or Shift-select handles to convert, duplicate, or delete multiple blocks at once, or open the fuzzy frecency picker to insert anywhere. Selecting prose opens a floating formatting bar (`B`, `I`, `U`, `S`, and an inline Link URL editor), and unfocused links open on click.
-- Editorial flags and margin comment decks: mark any block with Todo, Critique, Synopsis, Omitted, or Alt flags. Attach multi-line threaded comments in the right margin, pre-filled from Author Settings and saved losslessly in the Markdown file.
-- Nested split-pane workspaces and safe autosave: drag any tab onto a pane edge to build nested splits distinguished by Tonal Focus Wash. Bounded 1-second atomic autosave tracks crash-window hashes, tab dirty dots, and Save prompts so edits never vanish.
+- Direct block controls and floating toolbar: drag any block by its left handle to reorder it. Click or Shift-select handles to convert, duplicate, or delete multiple blocks at once, or open the fuzzy frecency picker to insert anywhere. Selecting prose opens a floating formatting bar (`B`, `I`, `U`, `S`, and an inline Link URL editor), and unfocused links open on click, preserving fast hypertext navigation.
+- Editorial flags and margin comment decks: mark any block with Todo, Critique, Synopsis, Omitted, or Alt flags. Attach multi-line threaded comments in the right margin, saved losslessly in the Markdown file.
+- Nested split-pane workspaces: drag any tab onto a pane edge to build nested splits distinguished by Tonal Focus Wash.
+- Autosave you can rely on: Bounded 1-second atomic autosave tracks crash-window hashes, tab dirty dots, and Save prompts so edits never vanish. Model checking ensures that as long as your disk itself hasn't failed, you won't lose more than 1 second of edits.
 - Hybrid CUA and Emacs keymaps: the default preset pairs standard CUA shortcuts with Emacs line motion (`Ctrl+a`, `Ctrl+e`, `Ctrl+f`, `Ctrl+b`, `Ctrl+k`). A full Emacs preset adds a kill ring, fuzzy yank search, incremental search, `Ctrl+Shift+Up/Down` block selection, and branching undo.
-- Offline academic spellcheck and hover exports: Folio bundles an 886,841-word FST dictionary that knows scholarly terms (`Heidegger`, `Merleau-Ponty`, `Dasein`, `hylomorphism`, `différance`) and skips code, math, URLs, and citations. Typos show wavy underlines, right-click fixes, `Tab` ghost completions, off-thread `Fix All` with cancel, and red markers in the Unified Document Map. Tables export to CSV or XLSX and bibliographies export to six formats from their hover menus.
+- Offline academic spellcheck: Folio bundles an 886,841-word FST dictionary that knows scholarly terms (`Heidegger`, `Merleau-Ponty`, `Dasein`, `hylomorphism`, `différance`) and skips code, math, URLs, and citations. Typos show wavy underlines, right-click fixes, `Tab` ghost completions, off-thread `Fix All` with cancel, and red markers in the Unified Document Map. 
+- Tables export to CSV or XLSX and bibliographies export to six formats from their hover menus.
 
 ![Two-pane Tonal Focus Wash split in Paper Light showing the Spelling drawer, Document Metadata card, GFM Note callout, Markdown table, floating selection toolbar, academic spellcheck underlines, and Todo margin indicator](docs/screenshots/block-editing.png)
 
