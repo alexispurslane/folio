@@ -321,6 +321,7 @@ impl FolioApp {
         }
         self.ensure_visible_images_loaded();
         self.recenter_convergence_for_viewport();
+        self.sync_selection_toolbar_on_change();
         Task::none()
     }
 
@@ -350,6 +351,7 @@ impl FolioApp {
         if outcome.scrolled {
             self.ensure_visible_images_loaded();
             self.recenter_convergence_for_viewport();
+            self.sync_selection_toolbar_on_change();
         }
         Task::none()
     }

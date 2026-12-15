@@ -415,6 +415,11 @@ impl LiveTabModel {
         if let Some(ref mut meta) = self.visible_metadata {
             meta.y -= applied_dy;
         }
+        if let Some(ref mut sel_rect) = self.last_selection_rect {
+            sel_rect.y -= applied_dy;
+        } else {
+            self.last_selection_rect_for = None;
+        }
         self.visible_blocks = self
             .visible_blocks
             .iter()

@@ -401,3 +401,207 @@ fn selection_toolbar_link_input_preserves_widget_tree_state_across_shift_and_hov
         before_ptrs.len()
     );
 }
+
+#[test]
+fn regression_selection_rect_ignores_lines_outside_viewport_bounds() {
+    use folio_core::{DocumentBuffer, EditorSession};
+
+    let fonts = shared_fonts();
+    let mut layout = ParagraphLayoutEngine::new(fonts);
+    let mut atlas = GlyphAtlas::new(512, 512);
+    let cache = UiBlockCache::default();
+
+    let blocks: Vec<BlockData> = (0..25)
+        .map(|i| BlockData::text(format!("Paragraph {i} contains luminous prose for testing.")))
+        .collect();
+    let mut doc = DocumentBuffer::from_blocks(blocks);
+
+    let make_params = |scroll_y: f64, viewport_height: f32| DocumentFrameParams {
+        viewport_width: 900.0,
+        viewport_height,
+        scroll_y,
+        scale_factor: 1.0,
+        theme: PaperTheme::PaperLight,
+        surface: PaneSurface::Paper,
+        typo: TypographyConfig::default(),
+        raster_mode: RasterMode::Grayscale,
+        focus_dimming: FocusDimmingMode::Off,
+        show_caret: false,
+        typewriter_scroll: false,
+        focus_filter: folio_ui::FocusFilter::None,
+        show_page_breaks: false,
+        selected_blocks: Default::default(),
+        dragging_block: None,
+        drop_indicator_y: None,
+        ime_preedit: None,
+        image_dimensions: Default::default(),
+        labels_epoch: 0,
+        spell: Default::default(),
+        search_highlights: None,
+        metadata_card_height_px: 0.0,
+        screenplay_page_breaks: None,
+        motion: Default::default(),
+    };
+
+    // 1. Measure block 0 and select inside it at scroll_y = 0 -> visible.
+    let mut session = EditorSession::new();
+    session.mark = Some(DocPos::new(0, 0));
+    session.cursor = DocPos::new(0, 9);
+    let visible_frame = build_document_frame(
+        &mut doc,
+        &session,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
+        &make_params(0.0, 220.0),
+        |_| None,
+    );
+    assert!(
+        visible_frame.selection_viewport_rect.is_some(),
+        "selection inside visible block 0 must record selection_viewport_rect"
+    );
+
+    // 2. Find a block rendered inside the +180 px overscan below viewport_height = 220.0.
+    let overscan_block = visible_frame
+        .block_rects
+        .iter()
+        .find(|br| br.y >= 220.0)
+        .expect("expected at least one block in bottom +180px overscan");
+    session.mark = Some(DocPos::new(overscan_block.block_idx, 0));
+    session.cursor = DocPos::new(overscan_block.block_idx, 9);
+    let overscan_frame = build_document_frame(
+        &mut doc,
+        &session,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
+        &make_params(0.0, 220.0),
+        |_| None,
+    );
+    assert_eq!(
+        overscan_frame.selection_viewport_rect, None,
+        "selection rendered only inside bottom +180px overscan must NOT record selection_viewport_rect"
+    );
+
+    // 3. Scroll far past block 0 so block 0 is offscreen above the viewport.
+    session.mark = Some(DocPos::new(0, 0));
+    session.cursor = DocPos::new(0, 9);
+    let offscreen_top_frame = build_document_frame(
+        &mut doc,
+        &session,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
+        &make_params(900.0, 220.0),
+        |_| None,
+    );
+    assert_eq!(
+        offscreen_top_frame.selection_viewport_rect, None,
+        "selection scrolled above viewport must record selection_viewport_rect = None"
+    );
+}
+
+#[test]
+fn regression_selection_toolbar_hides_when_scrolled_offscreen_closes_link_editor_and_reappears() {
+    use folio_ui::DocumentSignal;
+    use iced::mouse::ScrollDelta;
+
+    let mut md = String::from("Hello luminous world.\n\n");
+    for i in 1..=35 {
+        md.push_str(&format!(
+            "Filler paragraph {i} with enough prose to create a tall scrollable document.\n\n"
+        ));
+    }
+    let (_dir, mut app) = boot_app_with_text(&md);
+    let pane = app.workspace.focused_pane;
+    app.set_active_cursor_and_mark(DocPos::new(0, 14), Some(DocPos::new(0, 6)));
+
+    // 1. Draw initial frame and apply FrameGeometryReady so visible_blocks + last_selection_rect are populated.
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 500.0),
+            app.view(),
+        );
+        assert!(sim.find(selector::id(SELECTION_TOOLBAR_ID)).is_ok());
+    }
+    app.drain_worker_events_sync();
+
+    // Open the inline Link editor so we also verify scrolling offscreen closes it cleanly.
+    let _ = app.update(Message::SelectionFormat(
+        SelectionFormatAction::OpenLinkEditor,
+    ));
+    assert!(app.shortcut_context().has_dismissable_overlay());
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 500.0),
+            app.view(),
+        );
+        assert!(sim.find(selector::id(SELECTION_LINK_INPUT_ID)).is_ok());
+    }
+
+    // 2. Wheel-scroll far down so block 0 scrolls completely offscreen above the viewport.
+    let _ = app.update(Message::Document(DocumentSignal::WheelScrolled {
+        pane_id: pane.0,
+        delta: ScrollDelta::Pixels { x: 0.0, y: -900.0 },
+        viewport_height: 500.0,
+    }));
+    assert!(
+        !app.shortcut_context().has_dismissable_overlay(),
+        "scrolling selected text offscreen must close an open SelectionLinkEditor"
+    );
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 500.0),
+            app.view(),
+        );
+        assert!(
+            sim.find(selector::id(SELECTION_TOOLBAR_ID)).is_err(),
+            "floating selection toolbar must hide immediately when scrolled offscreen"
+        );
+    }
+
+    // 3. Apply the offscreen FrameGeometryReady (which has last_selection_rect = None and dummy caret rect y=20).
+    //    The toolbar must STAY hidden and never fall back to the dummy y=20 caret rect.
+    app.drain_worker_events_sync();
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 500.0),
+            app.view(),
+        );
+        assert!(
+            sim.find(selector::id(SELECTION_TOOLBAR_ID)).is_err(),
+            "floating selection toolbar must stay hidden after offscreen FrameGeometryReady"
+        );
+    }
+
+    // 4. Scroll back to the top so the selected text re-enters the viewport -> toolbar reappears.
+    let _ = app.update(Message::Document(DocumentSignal::WheelScrolled {
+        pane_id: pane.0,
+        delta: ScrollDelta::Pixels { x: 0.0, y: 900.0 },
+        viewport_height: 500.0,
+    }));
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 500.0),
+            app.view(),
+        );
+        assert!(
+            sim.find(selector::id(SELECTION_TOOLBAR_ID)).is_ok(),
+            "floating selection toolbar must reappear when selected text scrolls back into view"
+        );
+    }
+}

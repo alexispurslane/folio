@@ -178,6 +178,9 @@ pub(super) struct BlockDisplayHighlights {
 
 impl<F> FrameContext<'_, F> {
     pub(super) fn record_selection_rect(&mut self, rect: Rect) {
+        if rect.y + rect.height <= 0.0 || rect.y >= self.params.viewport_height {
+            return;
+        }
         self.selection_viewport_rect = Some(match self.selection_viewport_rect {
             Some(prev) => {
                 let min_x = prev.x.min(rect.x);

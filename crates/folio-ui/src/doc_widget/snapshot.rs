@@ -180,6 +180,7 @@ impl LiveTabModel {
             self.last_selection_rect = geom.last_selection_rect;
             self.images_layout_epoch = self.images_layout_epoch.wrapping_add(1);
         }
+        self.last_selection_rect_for = self.session.selection();
         self.visible_blocks = geom.visible_blocks;
         self.visible_citations = geom.visible_citations;
         self.visible_links = geom.visible_links;

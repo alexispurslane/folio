@@ -231,6 +231,8 @@ pub struct LiveTabModel {
     pub ime_preedit: Option<String>,
     pub shared_caret_rect: Arc<Mutex<Rect>>,
     pub last_selection_rect: Option<Rect>,
+    /// Exact selection range that `last_selection_rect` was measured for on the last drawn frame.
+    pub(crate) last_selection_rect_for: Option<Range<DocPos>>,
     pub visible_blocks: Arc<[VisibleBlockRect]>,
     pub visible_images: Arc<[VisibleImageRect]>,
     pub visible_videos: Arc<[VisibleVideoRect]>,
@@ -278,6 +280,7 @@ impl LiveTabModel {
             ime_preedit: None,
             shared_caret_rect: Arc::new(Mutex::new(initial_caret)),
             last_selection_rect: None,
+            last_selection_rect_for: None,
             visible_blocks: Arc::from([]),
             visible_images: Arc::from([]),
             visible_videos: Arc::from([]),

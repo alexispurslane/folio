@@ -74,16 +74,32 @@ impl FolioApp {
         if sel.start.block != sel.end.block || sel.start.offset >= sel.end.offset {
             return None;
         }
-        let formats = tab.doc.read(|doc| {
-            let b_idx = sel.start.block;
+        let b_idx = sel.start.block;
+        let (formats, block_y_span) = tab.doc.read(|doc| {
             if b_idx >= doc.block_count() || !doc.block(b_idx).data.supports_inline_markdown() {
                 return None;
             }
-            Some(doc.active_inline_formats(sel.clone()))
+            let top = (doc.block_y_offset(b_idx)
+                + f64::from(crate::render_list::DOCUMENT_TOP_PADDING_PX)
+                - tab.scroll_y) as f32;
+            let height = doc.block(b_idx).height().max(1.0);
+            Some((doc.active_inline_formats(sel.clone()), (top, top + height)))
         })?;
-        let local_anchor = tab
-            .last_selection_rect
-            .unwrap_or_else(|| tab.current_caret_rect());
+        let local_anchor = if tab.last_selection_rect_for.as_ref() == Some(&sel) {
+            let rect = tab.last_selection_rect?;
+            let vh = tab.last_viewport_height.max(1.0);
+            if rect.y + rect.height <= 0.0 || rect.y >= vh {
+                return None;
+            }
+            rect
+        } else {
+            let vh = tab.last_viewport_height.max(120.0);
+            let (block_top, block_bot) = block_y_span;
+            if block_bot <= 0.0 || block_top >= vh {
+                return None;
+            }
+            tab.current_caret_rect()
+        };
         let (origin_x, origin_y, left_w, top_h) = self.pane_canvas_window_origin(pane_id);
         let anchor_rect = Rect {
             x: origin_x + local_anchor.x,
