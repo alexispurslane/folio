@@ -2,7 +2,7 @@
 //! table), display LaTeX equations, image blocks (loaded and placeholder), and GFM tables.
 
 use folio_core::{BlockData, CitationToken, project_block_data};
-use folio_typo::{AlignmentMode, Rect, TypographyConfig};
+use folio_typo::{AlignmentMode, ArticleFont, Rect, TypographyConfig};
 
 use super::decorations::GlyphDrawStyle;
 use super::prose::{GlyphBgInputs, emit_inline_code_pills, emit_range_highlight, resolve_glyph_bg};
@@ -746,5 +746,141 @@ fn emit_table_cell_glyphs<F>(
             .with_dim(if fg == ctx.palette.dimmed_ink { 1.0 } else { 0.0 });
         ctx.sink
             .emit_positioned_glyph(g, origin, draw_style, ctx.atlas);
+    }
+}
+
+impl<F> FrameContext<'_, F> {
+    pub(super) fn emit_drop_indicator(&mut self) {
+        let Some(ind) = self.params.drop_indicator else {
+            return;
+        };
+        let drop_y = ind.y;
+        if ind.invalid {
+            let mut err = self.palette.spell_error;
+            err[3] = 0.65;
+            let start_x = self.margin_x - 6.0;
+            let end_x = start_x + self.frame_typo.measure_px + 12.0;
+            let mut x = start_x;
+            while x < end_x {
+                let seg_w = (end_x - x).min(10.0);
+                self.sink.push_rect(
+                    Rect {
+                        x,
+                        y: drop_y - 1.0,
+                        width: seg_w,
+                        height: 2.0,
+                    },
+                    err,
+                    self.scale,
+                );
+                x += 16.0;
+            }
+            return;
+        }
+        self.sink.push_rect(
+            Rect {
+                x: self.margin_x - 6.0,
+                y: drop_y - 1.5,
+                width: self.frame_typo.measure_px + 12.0,
+                height: 3.0,
+            },
+            self.palette.accent,
+            self.scale,
+        );
+        self.sink.push_rect(
+            Rect {
+                x: self.margin_x - 10.0,
+                y: drop_y - 3.5,
+                width: 7.0,
+                height: 7.0,
+            },
+            self.palette.accent,
+            self.scale,
+        );
+    }
+
+    pub(super) fn emit_caret_and_preedit(&mut self, caret_visible: bool) {
+        let caret_in_viewport = caret_visible
+            && self.caret_viewport_rect.y + self.caret_viewport_rect.height > 0.0
+            && self.caret_viewport_rect.y < self.params.viewport_height;
+        if !(self.params.show_caret && caret_in_viewport && self.params.selected_blocks.is_empty())
+        {
+            return;
+        }
+
+        let draw_rect = match self.params.motion.caret_glide {
+            Some((from, progress)) => {
+                crate::motion::resolve_caret_glide_rect(from, self.caret_viewport_rect, progress)
+            }
+            None => self.caret_viewport_rect,
+        };
+
+        if let Some(ref preedit) = self.params.ime_preedit
+            && !preedit.is_empty()
+        {
+            let preedit_w =
+                (preedit.chars().count() as f32 * self.frame_typo.font_size_px * 0.55).max(16.0);
+            self.sink.push_rect(
+                Rect {
+                    x: draw_rect.x,
+                    y: draw_rect.y + draw_rect.height - 2.0,
+                    width: preedit_w,
+                    height: 2.0,
+                },
+                self.palette.accent,
+                self.scale,
+            );
+        }
+        self.sink.push_rect(
+            Rect {
+                x: draw_rect.x,
+                y: draw_rect.y + 2.0,
+                width: 2.0,
+                height: (draw_rect.height - 4.0).max(14.0),
+            },
+            self.palette.caret,
+            self.scale,
+        );
+    }
+}
+
+pub(super) fn mono_framed_typography(
+    frame_typo: &TypographyConfig,
+    size_mult: f32,
+) -> TypographyConfig {
+    let mut code_typo = frame_typo.clone();
+    code_typo.article_font = ArticleFont::IaWriterMono;
+    code_typo.font_size_px = (frame_typo.font_size_px * size_mult).max(12.0);
+    code_typo.alignment = AlignmentMode::RaggedRight;
+    code_typo.enable_hyphenation = false;
+    code_typo.enable_ligatures = false;
+    code_typo.measure_px = (frame_typo.measure_px - 28.0).max(160.0);
+    code_typo
+}
+
+pub(super) fn block_grip_y(data: &BlockData, frame_typo: &TypographyConfig, block_y: f32) -> f32 {
+    match data {
+        BlockData::Heading { level, .. } => {
+            let scale_h = match *level {
+                1 => 1.72,
+                2 => 1.42,
+                3 => 1.22,
+                _ => 1.08,
+            };
+            let lh = frame_typo.font_size_px * scale_h * frame_typo.line_height_mult;
+            block_y + (lh * 0.5 - 12.0).max(2.0)
+        }
+        BlockData::Code { .. }
+        | BlockData::Latex { .. }
+        | BlockData::Table { .. }
+        | BlockData::Image { .. }
+        | BlockData::Video { .. }
+        | BlockData::Transclusion { .. }
+        | BlockData::DocumentMetadata(_) => block_y + 6.0,
+        BlockData::Divider => block_y + 2.0,
+        BlockData::Script { kind, .. } => {
+            block_y + super::screenplay::script_block_insets(frame_typo, *kind).1 + 2.0
+        }
+        _ => block_y + 2.0,
     }
 }

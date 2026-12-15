@@ -486,16 +486,18 @@ where
     F: Fn(usize, &[CitationToken]) -> Option<String>,
 {
     match data {
-        BlockData::Divider | BlockData::DocumentMetadata(_) => DisplayProjection {
-            display_text: String::new(),
-            runs: Vec::new(),
-            citations: Vec::new(),
-            links: Vec::new(),
-            entity_tags: Vec::new(),
-            raw_len: 0,
-            segments: Vec::new(),
-            segment_kinds: Vec::new(),
-        },
+        BlockData::Divider | BlockData::DocumentMetadata(_) | BlockData::Transclusion { .. } => {
+            DisplayProjection {
+                display_text: String::new(),
+                runs: Vec::new(),
+                citations: Vec::new(),
+                links: Vec::new(),
+                entity_tags: Vec::new(),
+                raw_len: 0,
+                segments: Vec::new(),
+                segment_kinds: Vec::new(),
+            }
+        }
         BlockData::Code { .. }
         | BlockData::Latex { .. }
         | BlockData::Image { .. }

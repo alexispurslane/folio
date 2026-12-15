@@ -337,6 +337,17 @@ impl FolioApp {
 
         let snap = self.services.search_cache.snapshot();
         let meta = snap.meta;
+        let current_doc = self.active_doc_id().and_then(|id| {
+            self.documents
+                .get(&id)
+                .map(|open| (id.0, open.doc.read(folio_core::DocumentBuffer::version)))
+        });
+        let snapshot_is_stale = !self.search.query.is_empty()
+            && current_doc.is_some_and(|(doc_id, doc_ver)| {
+                meta.doc_id != doc_id
+                    || meta.doc_version != doc_ver
+                    || meta.query_epoch != self.search.query_epoch
+            });
 
         self.search.scanning = meta.scanning;
         self.search.doc_version = meta.doc_version;
@@ -351,9 +362,10 @@ impl FolioApp {
             self.search.error = None;
             self.search.matches = Arc::clone(&snap.matches);
             self.search.block_runs = Arc::clone(&snap.block_runs);
-            let next_focus = if meta.scanning {
-                // Phase 1 viewport preview holds only a subset of document matches; preserve the
-                // target match index until Phase 2 publishes the full document match list.
+            let next_focus = if meta.scanning || snapshot_is_stale {
+                // Phase 1 viewport preview or a stale pre-edit snapshot holds matches from an
+                // older document/query state; preserve the target match index until the matching
+                // full-document sweep arrives.
                 self.search.focused_idx
             } else if self.search.matches.is_empty() {
                 None

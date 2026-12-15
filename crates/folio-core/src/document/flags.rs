@@ -8,10 +8,15 @@
 //! - Every `BlockComment` carries a non-empty `flags` bitset.
 //! - Every `BlockComment`'s `flags` bitset is a subset of its owning block's `flags` bitset.
 
-use super::block::BlockData;
+use super::block::{BlockData, DocPos};
 use super::block_text::BlockText;
+use super::md_escape::collapse_line_breaks_to_space;
+use super::undo::{BlockUndoOp, UndoRecord};
+use super::DocumentBuffer;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::borrow::Cow;
 use std::fmt;
+use std::sync::Arc;
 
 /// Named flag kinds mapped onto stable bit positions inside [`BlockFlags`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -756,4 +761,240 @@ fn try_consume_folio_comment(lines: &[&str], i: &mut usize) -> Option<BlockComme
         author.as_deref(),
         unescape_folio_comment_body(&joined),
     ))
+}
+
+impl DocumentBuffer {
+    /// Applies an undoable mutation to `block_idx`'s [`BlockAnnotations`], returning `true`
+    /// if the annotations changed.
+    pub fn mutate_block_annotations(
+        &mut self,
+        block_idx: usize,
+        cursor_before: DocPos,
+        mutate: impl FnOnce(&mut BlockAnnotations),
+    ) -> bool {
+        if block_idx >= self.block_count() {
+            return false;
+        }
+        let blk = self.block(block_idx);
+        let block_id = blk.transclusion_id.unwrap_or(blk.id);
+        let hint = if blk.transclusion_id.is_some() {
+            None
+        } else {
+            Some(block_idx)
+        };
+        self.mutate_block_annotations_by_id(block_id, hint, cursor_before, mutate)
+    }
+
+    /// Applies an undoable mutation to durable `block_id`'s [`BlockAnnotations`] without
+    /// rebuilding `BlockSumTree` nodes or bumping layout `generation`. Returns `true` if
+    /// the annotations changed.
+    pub fn mutate_block_annotations_by_id(
+        &mut self,
+        block_id: u64,
+        hint_idx: Option<usize>,
+        cursor_before: DocPos,
+        mutate: impl FnOnce(&mut BlockAnnotations),
+    ) -> bool {
+        let Some(block_idx) = self.block_index_by_id(block_id, hint_idx) else {
+            return false;
+        };
+        let (block_id, block_idx) = if let Some(tid) = self.block(block_idx).transclusion_id
+            && tid != block_id
+        {
+            let Some(head_idx) = self.block_index_by_id(tid, None) else {
+                return false;
+            };
+            (tid, head_idx)
+        } else {
+            (block_id, block_idx)
+        };
+        let before = self.block_annotations_or_empty(block_id).clone();
+        let mut after = before.clone();
+        mutate(&mut after);
+        if after == before {
+            return false;
+        }
+        after.check_invariants();
+        let cursor_before = self.clamp_pos(cursor_before);
+        self.undo_cursor = None;
+        self.redo_indices.clear();
+        let prev_omitted = before.flags().contains(BlockFlags::OMITTED);
+        let next_omitted = after.flags().contains(BlockFlags::OMITTED);
+        self.set_stored_annotations(block_id, after);
+        let is_materialized_child = self.block(block_idx).transclusion_id.is_some()
+            && !matches!(self.block(block_idx).data, BlockData::Transclusion { .. });
+        if prev_omitted != next_omitted && !is_materialized_child {
+            self.sync_block_omitted_mirror(block_idx, next_omitted);
+        }
+        self.record_mutation(block_idx, 1, 1);
+        self.undo_log.push(UndoRecord {
+            op: BlockUndoOp::UpdateBlockAnnotations { block_id, before },
+            cursor_before,
+            cursor_after: cursor_before,
+        });
+        true
+    }
+
+    /// Sets `flag` bit(s) on `block_idx` as one undoable step. Returns `true` if state changed.
+    pub fn set_block_flag(
+        &mut self,
+        block_idx: usize,
+        flag: BlockFlags,
+        cursor_before: DocPos,
+    ) -> bool {
+        self.mutate_block_annotations(block_idx, cursor_before, |ann| ann.set_flag(flag))
+    }
+
+    /// Clears `flag` bit(s) on `block_idx` (and strips/prunes matching comments) as one undoable step.
+    pub fn clear_block_flag(
+        &mut self,
+        block_idx: usize,
+        flag: BlockFlags,
+        cursor_before: DocPos,
+    ) -> bool {
+        self.mutate_block_annotations(block_idx, cursor_before, |ann| ann.clear_flag(flag))
+    }
+
+    /// Toggles `flag` on `block_idx` as one undoable step, returning `true` if `flag` is now set.
+    pub fn toggle_block_flag(
+        &mut self,
+        block_idx: usize,
+        flag: BlockFlags,
+        cursor_before: DocPos,
+    ) -> bool {
+        let mut now_set = false;
+        let _ = self.mutate_block_annotations(block_idx, cursor_before, |ann| {
+            now_set = ann.toggle_flag(flag);
+        });
+        now_set
+    }
+
+    /// Inserts or updates the comment tagged with `flags` on `block_idx` as one undoable step.
+    pub fn upsert_block_comment(
+        &mut self,
+        block_idx: usize,
+        flags: BlockFlags,
+        text: impl Into<BlockText>,
+        cursor_before: DocPos,
+    ) -> bool {
+        let body = text.into();
+        self.mutate_block_annotations(block_idx, cursor_before, |ann| {
+            ann.upsert_comment(flags, body);
+        })
+    }
+
+    /// Appends a flag-tagged comment on `block_idx` as one undoable step.
+    pub fn add_block_comment(
+        &mut self,
+        block_idx: usize,
+        flags: BlockFlags,
+        text: impl Into<BlockText>,
+        cursor_before: DocPos,
+    ) -> bool {
+        self.push_block_comment(block_idx, BlockComment::new(flags, text), cursor_before)
+    }
+
+    /// Appends a full [`BlockComment`] turn (including optional author) on `block_idx` as
+    /// one undoable step. Ignores empty/whitespace-only text without mutating the document.
+    pub fn push_block_comment(
+        &mut self,
+        block_idx: usize,
+        mut comment: BlockComment,
+        cursor_before: DocPos,
+    ) -> bool {
+        if comment.flags.is_empty() || !comment.text.has_non_whitespace() {
+            return false;
+        }
+        if block_idx < self.block_count()
+            && comment.flags.contains(BlockFlags::ALT)
+            && !self.block(block_idx).data.allows_internal_newlines()
+        {
+            let raw = comment.text.as_cow();
+            if let Cow::Owned(clean) = collapse_line_breaks_to_space(&raw) {
+                comment.text = BlockText::from(clean);
+            }
+        }
+        self.mutate_block_annotations(block_idx, cursor_before, |ann| {
+            ann.push_comment(comment);
+        })
+    }
+
+    /// Updates comment `comment_idx`'s text on `block_idx` as one undoable step.
+    pub fn update_block_comment(
+        &mut self,
+        block_idx: usize,
+        comment_idx: usize,
+        text: impl Into<BlockText>,
+        cursor_before: DocPos,
+    ) -> bool {
+        let mut body = text.into();
+        if block_idx < self.block_count()
+            && !self.block(block_idx).data.allows_internal_newlines()
+            && self
+                .block_annotations_at(block_idx)
+                .comments()
+                .get(comment_idx)
+                .is_some_and(|c| c.flags.contains(BlockFlags::ALT))
+        {
+            let raw = body.as_cow();
+            if let Cow::Owned(clean) = collapse_line_breaks_to_space(&raw) {
+                body = BlockText::from(clean);
+            }
+        }
+        self.mutate_block_annotations(block_idx, cursor_before, |ann| {
+            let _ = ann.update_comment_text(comment_idx, body);
+        })
+    }
+
+    /// Updates both author and text of comment `comment_idx` on `block_idx` from `updated`
+    /// as one undoable step (removing the turn when `updated.text` has only whitespace).
+    pub fn replace_block_comment(
+        &mut self,
+        block_idx: usize,
+        comment_idx: usize,
+        mut updated: BlockComment,
+        cursor_before: DocPos,
+    ) -> bool {
+        let is_alt = updated.flags.contains(BlockFlags::ALT)
+            || (block_idx < self.block_count()
+                && self
+                    .block_annotations_at(block_idx)
+                    .comments()
+                    .get(comment_idx)
+                    .is_some_and(|c| c.flags.contains(BlockFlags::ALT)));
+        if block_idx < self.block_count()
+            && is_alt
+            && !self.block(block_idx).data.allows_internal_newlines()
+        {
+            let raw = updated.text.as_cow();
+            if let Cow::Owned(clean) = collapse_line_breaks_to_space(&raw) {
+                updated.text = BlockText::from(clean);
+            }
+        }
+        self.mutate_block_annotations(block_idx, cursor_before, |ann| {
+            let _ = ann.update_comment(comment_idx, updated.author.as_deref(), updated.text);
+        })
+    }
+
+    /// Removes comment `comment_idx` from `block_idx` as one undoable step.
+    pub fn remove_block_comment(
+        &mut self,
+        block_idx: usize,
+        comment_idx: usize,
+        cursor_before: DocPos,
+    ) -> bool {
+        self.mutate_block_annotations(block_idx, cursor_before, |ann| {
+            let _ = ann.remove_comment(comment_idx);
+        })
+    }
+
+    pub(super) fn set_stored_annotations(&mut self, block_id: u64, next: BlockAnnotations) {
+        if next.is_empty() {
+            if self.annotations.contains_key(&block_id) {
+                Arc::make_mut(&mut self.annotations).remove(&block_id);
+            }
+        } else {
+            Arc::make_mut(&mut self.annotations).insert(block_id, next);
+        }
+    }
 }

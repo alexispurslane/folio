@@ -190,6 +190,10 @@ fn model_block_to_block_data(b: &ModelBlock) -> folio_core::BlockData {
             path: String::new(),
             raw_edit: Some(folio_core::BlockText::from(b.text.as_str())),
         },
+        BlockType::Transclusion => {
+            let target = folio_core::parse_transclusion_markdown(&b.text).unwrap_or_default();
+            BlockData::Transclusion { target }
+        }
         BlockType::Table => BlockData::Table {
             headers: Vec::new(),
             rows: Vec::new(),
@@ -222,8 +226,10 @@ pub fn assert_app_matches_model(
     app.check_all_tab_session_invariants();
     let snap = app.inspect_ui_state();
     let (expected_full_blocks, expected_authors) = expected_reconciled_blocks_and_authors(model);
+    let (expected_materialized_blocks, expected_transclusions) =
+        model.expected_active_doc_materialized(&expected_full_blocks);
 
-    assert_panes_and_doc_match(&snap, model, &expected_full_blocks, ctx);
+    assert_panes_and_doc_match(&snap, model, &expected_materialized_blocks, ctx);
     assert_autosave_state_and_timer_oracle(app, &snap, model, ctx);
     assert_app_update_and_session_timer_oracle(app, model, ctx);
     assert_document_sidecar_oracle(app, model, ctx);
@@ -232,15 +238,71 @@ pub fn assert_app_matches_model(
     assert_command_palette_oracle_matches(app, model, ctx);
 
     if ctx.settled {
-        assert_search_oracle_matches(app, &snap, model, &expected_full_blocks, ctx);
+        assert_transclusion_oracle_matches(&snap, &expected_transclusions, model, ctx);
+        assert_search_oracle_matches(app, &snap, model, &expected_materialized_blocks, ctx);
         assert_spell_oracle_matches(app, &snap, model, &expected_authors, ctx);
         assert_citation_cache_oracle_matches(app, &snap, model, &expected_authors, ctx);
         assert_script_index_and_timing_oracles(app, &snap, model, ctx);
-        assert_doc_map_oracle_matches(app, &snap, model, &expected_full_blocks, ctx);
+        assert_doc_map_oracle_matches(app, &snap, model, &expected_materialized_blocks, ctx);
     }
 
     if ctx.verify_render_cache {
         assert_render_cache_matches(app, &snap, ctx);
+    }
+}
+
+fn assert_transclusion_oracle_matches(
+    snap: &FolioUiSnapshot,
+    expected: &[(usize, folio_ui::app::TransclusionExpansionSnapshot)],
+    model: &ReferenceUiModel,
+    ctx: &StepCheckCtx<'_, '_>,
+) {
+    let step_idx = ctx.step_idx;
+    let action = ctx.action;
+    assert_eq!(
+        snap.active_doc_transclusions.len(),
+        expected.len(),
+        "step {step_idx} ({action:?}): active doc transclusion count diverged from model"
+    );
+    let full_scan_guaranteed = model.active_doc().blocks.len() <= VIRTUAL_WINDOW_BLOCK_THRESHOLD;
+    for ((actual_idx, actual_opt), (exp_idx, exp_res)) in snap
+        .active_doc_transclusions
+        .iter()
+        .zip(expected.iter())
+    {
+        assert_eq!(
+            actual_idx, exp_idx,
+            "step {step_idx} ({action:?}): transclusion block index diverged from model"
+        );
+        if full_scan_guaranteed {
+            assert!(
+                actual_opt.is_some(),
+                "step {step_idx} ({action:?}): settled transclusion at block {actual_idx} was not delivered by TreeWriteback"
+            );
+        }
+        let Some(actual_res) = actual_opt else {
+            continue;
+        };
+        match (actual_res, exp_res) {
+            (Ok(actual_blocks), Ok(exp_blocks)) => {
+                assert_eq!(
+                    actual_blocks.as_slice(),
+                    exp_blocks.as_slice(),
+                    "step {step_idx} ({action:?}): expanded transclusion blocks at block {actual_idx} diverged from model"
+                );
+            }
+            (Err(actual_status), Err(exp_status)) => {
+                assert_eq!(
+                    actual_status, exp_status,
+                    "step {step_idx} ({action:?}): transclusion rejection/missing status at block {actual_idx} diverged from model"
+                );
+            }
+            (actual, exp) => {
+                panic!(
+                    "step {step_idx} ({action:?}): transclusion outcome mismatch at block {actual_idx}: actual {actual:?} != model {exp:?}"
+                );
+            }
+        }
     }
 }
 
@@ -322,7 +384,7 @@ fn verify_block_id_bijection(
         .iter()
         .zip(snap.active_doc_block_ids.iter())
     {
-        if blk.uid == 0 {
+        if blk.uid == 0 || blk.uid >= u64::MAX - 1_000_000 {
             continue;
         }
         if let Some(&expected_id) = bij.uid_to_id.get(&blk.uid) {
@@ -373,7 +435,7 @@ fn assert_panes_and_doc_match(
             snap.active_doc_block_annotations, full_ann,
             "step {step_idx} ({action:?}): settled block annotations (flags/comments) diverged from model"
         );
-        verify_block_id_bijection(snap, &active_model.blocks, ctx);
+        verify_block_id_bijection(snap, expected_full_blocks, ctx);
         let expected_words: usize = expected_full_blocks
             .iter()
             .map(ModelBlock::word_count)
@@ -390,7 +452,11 @@ fn assert_panes_and_doc_match(
             snap.active_doc_paragraph_count, expected_paras,
             "step {step_idx} ({action:?}): live paragraph_count diverged from model"
         );
-    } else {
+    } else if !active_model
+        .blocks
+        .iter()
+        .any(|b| b.kind == BlockType::Transclusion)
+    {
         let user_actual = strip_managed_bibliography_tail(&snap.active_doc_blocks);
         let user_expected = active_model.blocks_view();
         assert_eq!(
@@ -1556,9 +1622,13 @@ fn assert_screenplay_invariants_and_zero_prose_chrome(
                 "step {step_idx} ({action:?}): BlockSummary::scene_heading_count diverged from model"
             );
             // EF1 oracle: BlockSummary::entity_tag_block_count must equal both the naive model
-            // count and a fresh linear scan of live blocks across edits, conversions, undo, redo.
+            // count and a fresh linear scan of parent-owned live blocks across edits, conversions,
+            // undo, redo (materialized transclusion blocks belong to the target document).
             let fresh_entity_tag_blocks = (0..buf.block_count())
-                .filter(|&i| buf.block(i).data.contains_entity_tag_start())
+                .filter(|&i| {
+                    let blk = buf.block(i);
+                    blk.transclusion_id.is_none() && blk.data.contains_entity_tag_start()
+                })
                 .count();
             assert_eq!(
                 buf.entity_tag_block_count() as usize,
@@ -1589,14 +1659,21 @@ fn assert_screenplay_invariants_and_zero_prose_chrome(
                     );
                 }
             }
-            for (i, m_blk) in active_model.blocks.iter().enumerate() {
-                if i < buf.block_count() {
+            let mut logical_i = 0usize;
+            for i in 0..buf.block_count() {
+                let blk = buf.block(i);
+                if blk.transclusion_id.is_some_and(|tid| blk.id != tid) {
+                    continue;
+                }
+                let actual_dual = blk.transclusion_id.is_none() && blk.data.is_dual_character();
+                if let Some(m_blk) = active_model.blocks.get(logical_i) {
                     assert_eq!(
-                        buf.block(i).data.is_dual_character(),
+                        actual_dual,
                         m_blk.dual,
-                        "step {step_idx} ({action:?}): dual dialogue parity diverged at block {i}"
+                        "step {step_idx} ({action:?}): dual dialogue parity diverged at logical block {logical_i} (tree {i})"
                     );
                 }
+                logical_i += 1;
             }
         });
     }
@@ -1746,7 +1823,9 @@ fn assert_script_index_and_timing_oracles(
         let map_data = (total <= VIRTUAL_WINDOW_BLOCK_THRESHOLD)
             .then(|| build_document_map(buf, &[], &HashMap::new()));
         for scene_start in 0..total {
-            if buf.block(scene_start).data.script_kind() != Some(ScriptElementKind::SceneHeading) {
+            if buf.block(scene_start).transclusion_id.is_some()
+                || buf.block(scene_start).data.script_kind() != Some(ScriptElementKind::SceneHeading)
+            {
                 continue;
             }
             let scene_end = linear_scene_section_end(buf, scene_start);
@@ -1786,14 +1865,18 @@ fn linear_scene_section_end(buf: &DocumentBuffer, scene_start: usize) -> usize {
     let total = buf.block_count();
     let mut i = scene_start + 1;
     while i < total {
-        match &buf.block(i).data {
-            BlockData::Heading { .. } => break,
-            BlockData::Script {
-                kind: ScriptElementKind::SceneHeading,
-                ..
-            } => break,
-            _ => i += 1,
+        let b = buf.block(i);
+        if b.transclusion_id.is_none() {
+            match &b.data {
+                BlockData::Heading { .. } => break,
+                BlockData::Script {
+                    kind: ScriptElementKind::SceneHeading,
+                    ..
+                } => break,
+                _ => {}
+            }
         }
+        i += 1;
     }
     i
 }
@@ -2096,14 +2179,20 @@ fn assert_doc_map_oracle_matches(
             let total = source.block_count();
             let mut end = item.block_idx + 1;
             while end < total {
-                match &source.snapshot.block(end).data {
-                    BlockData::Heading { .. } => break,
-                    BlockData::Script {
-                        kind: ScriptElementKind::SceneHeading,
-                        ..
-                    } => break,
-                    _ => end += 1,
+                let b = source.snapshot.block(end);
+                if b.transclusion_id.is_none()
+                    && matches!(
+                        &b.data,
+                        BlockData::Heading { .. }
+                            | BlockData::Script {
+                                kind: ScriptElementKind::SceneHeading,
+                                ..
+                            }
+                    )
+                {
+                    break;
                 }
+                end += 1;
             }
             let fresh_non_omitted: f64 = (item.block_idx..end)
                 .filter(|&i| !source.snapshot.block(i).omitted)

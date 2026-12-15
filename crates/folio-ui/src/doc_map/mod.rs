@@ -79,6 +79,7 @@ pub enum DocumentMapBlockKind {
     Table { rows: u8, cols: u8 },
     Image { aspect_x100: u16 },
     Video { aspect_x100: u16 },
+    Transclusion,
     Divider,
     DocumentMetadata,
     BibliographyEntry,
@@ -228,6 +229,11 @@ pub enum DocumentMapItemVisual {
         height: f32,
     },
     Video {
+        x: f32,
+        width: f32,
+        height: f32,
+    },
+    Transclusion {
         x: f32,
         width: f32,
         height: f32,
@@ -444,6 +450,7 @@ pub(super) fn classify_block_kind(
                 aspect_x100: aspect,
             }
         }
+        BlockData::Transclusion { .. } => DocumentMapBlockKind::Transclusion,
         BlockData::Divider => DocumentMapBlockKind::Divider,
         BlockData::DocumentMetadata(_) => DocumentMapBlockKind::DocumentMetadata,
         BlockData::BibliographyEntry { .. } => DocumentMapBlockKind::BibliographyEntry,
@@ -975,6 +982,18 @@ fn layout_non_prose_map_item(
             Some((
                 y_top + h,
                 DocumentMapItemVisual::Video {
+                    x: block_x,
+                    width: w,
+                    height: h,
+                },
+            ))
+        }
+        DocumentMapBlockKind::Transclusion => {
+            let w = (avail_w * 0.84).clamp(52.0, 160.0);
+            let h = 22.0;
+            Some((
+                y_top + h,
+                DocumentMapItemVisual::Transclusion {
                     x: block_x,
                     width: w,
                     height: h,

@@ -530,6 +530,9 @@ impl FolioApp {
     }
 
     fn handle_accept_word_ghost_signal(&mut self, pane_id: PaneId) -> Task<Message> {
+        if let Some(task) = self.try_route_word_ghost_to_transclusion(pane_id) {
+            return task;
+        }
         let services = Arc::clone(&self.services);
         let typewriter = self.settings.typewriter_scroll;
         let Some(tab) = self.pane_active_tab_mut(pane_id) else {
@@ -543,6 +546,11 @@ impl FolioApp {
     }
 
     fn handle_ime_signal(&mut self, pane_id: PaneId, event: DocumentImeEvent) -> Task<Message> {
+        if let DocumentImeEvent::Commit(ref text) = event
+            && let Some(task) = self.try_route_ime_commit_to_transclusion(pane_id, text)
+        {
+            return task;
+        }
         let ac_open = self
             .overlay
             .as_autocomplete()
@@ -591,6 +599,13 @@ impl FolioApp {
         let Some(tab_id) = self.workspace.active_tab_of(pane_id).map(|t| t.tab_id) else {
             return Task::none();
         };
+        if let Some(task) = self.try_route_keystroke_to_transclusion(
+            pane_id,
+            stroke,
+            external_clipboard.clone(),
+        ) {
+            return task;
+        }
         let ac_open = self
             .overlay
             .as_autocomplete()

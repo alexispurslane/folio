@@ -168,6 +168,11 @@ impl<'a> DocExtractor<'a> {
             BlockData::Divider => self.blocks.push(CommonBlock::HorizontalRule),
             BlockData::Image { alt, path, .. } => self.push_image(alt, path),
             BlockData::Video { caption, path, .. } => self.push_video_fallback(caption, path),
+            BlockData::Transclusion { target } => {
+                if !target.trim().is_empty() {
+                    self.push_blockquote(&format!("Included document: {target}"));
+                }
+            }
             BlockData::Table { headers, rows, .. } => self.push_table(headers, rows),
         }
     }

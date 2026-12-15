@@ -195,8 +195,9 @@ fn execute_insert_script_block(
     let pane_id = app.workspace.focused_pane;
     let b_count = model.active_doc().blocks.len();
     let insert_at = text_seed % (b_count + 1);
+    let tree_insert_at = model.logical_to_tree_gap_idx(insert_at);
     let bt = kind.block_type();
-    let _ = app.update(Message::InsertBlockType(pane_id, insert_at, bt));
+    let _ = app.update(Message::InsertBlockType(pane_id, tree_insert_at, bt));
     model.record_block_type_usage(bt);
     let new_idx = model
         .active_doc_mut()
@@ -206,7 +207,8 @@ fn execute_insert_script_block(
     let text = script_text_for(kind, text_seed);
     if !text.is_empty() {
         let doc_id = model.active_doc_id();
-        app.type_in_block_at(new_idx, 0, text);
+        let tree_new_idx = model.logical_to_tree_block_idx(new_idx);
+        app.type_in_block_at(tree_new_idx, 0, text);
         if let Some((uid, range)) = model.active_doc_mut().type_in_block(new_idx, 0, text) {
             model
                 .search
@@ -227,7 +229,9 @@ fn is_smart_tab_eligible(blk: &ModelBlock) -> bool {
 fn execute_smart_tab(app: &mut FolioApp, model: &mut ReferenceUiModel) {
     let doc_id = model.active_doc_id();
     let blocks = &model.active_doc().blocks;
-    let cur_block = app.active_tab_cursor_and_mark().map(|(c, _)| c.block);
+    let cur_block = app
+        .active_tab_cursor_and_mark()
+        .and_then(|(c, _)| model.tree_to_logical_block_idx(c.block));
 
     let target_idx = cur_block
         .filter(|&i| blocks.get(i).is_some_and(is_smart_tab_eligible))
@@ -239,7 +243,8 @@ fn execute_smart_tab(app: &mut FolioApp, model: &mut ReferenceUiModel) {
 
     // Position caret inside the target screenplay block (closes any open autocomplete so Tab
     // reaches `DocumentBuffer::smart_tab` rather than accepting a stale popup).
-    app.set_active_cursor_and_mark(DocPos::new(b_idx, 0), None);
+    let tree_idx = model.logical_to_tree_block_idx(b_idx);
+    app.set_active_cursor_and_mark(DocPos::new(tree_idx, 0), None);
     let orig_uid = model.active_doc().blocks[b_idx].uid;
     app.dispatch_editor_key_stroke(KeyStroke::new(Key::Tab, Modifiers::NONE));
 
@@ -329,8 +334,9 @@ fn execute_alt_line_cycle(
         .iter()
         .any(|c| c.flags.contains(BlockFlags::ALT));
 
+    let tree_idx = model.logical_to_tree_block_idx(b_idx);
     if !has_alt || text_seed.is_multiple_of(3) {
-        let _ = app.update(Message::AddAltLine(b_idx));
+        let _ = app.update(Message::AddAltLine(tree_idx));
         assert!(
             model.active_doc_mut().add_alt(b_idx),
             "AddAltLine must succeed on text-bearing block {b_idx}"
@@ -338,7 +344,7 @@ fn execute_alt_line_cycle(
         if text_seed.is_multiple_of(2) {
             let suffix = ALT_SUFFIXES[text_seed % ALT_SUFFIXES.len()];
             let cur_len = model.active_doc().blocks[b_idx].text.len();
-            app.type_in_block_at(b_idx, cur_len, suffix);
+            app.type_in_block_at(tree_idx, cur_len, suffix);
             if let Some((uid, range)) = model.active_doc_mut().type_in_block(b_idx, cur_len, suffix)
             {
                 model
@@ -351,7 +357,7 @@ fn execute_alt_line_cycle(
     let before_multiset = alt_text_multiset(&model.active_doc().blocks[b_idx]);
     let before_blocks = model.active_doc().blocks.clone();
     let _ = app.update(Message::CycleAltLine {
-        block_idx: b_idx,
+        block_idx: tree_idx,
         forward,
     });
     assert!(
@@ -460,8 +466,9 @@ fn execute_rename_character(
     ));
     if include_actions {
         for &blk_idx in &action_blocks {
+            let tree_idx = model.logical_to_tree_block_idx(blk_idx);
             let _ = app.update(Message::EntitiesInspector(
-                EntitiesInspectorAction::ToggleProseMention(blk_idx),
+                EntitiesInspectorAction::ToggleProseMention(tree_idx),
             ));
         }
     }
@@ -471,10 +478,18 @@ fn execute_rename_character(
         "SaveEntity must close the centered EditEntity modal"
     );
 
+    apply_logical_replacements_to_model(model, replacements, next_meta);
+}
+
+fn apply_logical_replacements_to_model(
+    model: &mut ReferenceUiModel,
+    logical_repls: Vec<(usize, std::ops::Range<usize>, String)>,
+    next_meta: Option<DocumentMetadata>,
+) {
     let doc_id = model.active_doc_id();
     let applied = model
         .active_doc_mut()
-        .apply_text_replacements_and_upsert_metadata(&replacements, next_meta);
+        .apply_text_replacements_and_upsert_metadata(&logical_repls, next_meta);
     for (uid, range, new_len) in applied {
         model
             .search
@@ -508,9 +523,12 @@ fn execute_drag_outline_section(
         return;
     };
     let target_gap = target_seed % (blocks.len() + 1);
+    let tree_start = model.logical_to_tree_gap_idx(range.start);
+    let tree_end = model.logical_to_tree_gap_idx(range.end);
+    let tree_gap = model.logical_to_tree_gap_idx(target_gap);
     let _ = app.update(Message::MoveDocumentMapBlocks {
-        range: range.clone(),
-        target_gap,
+        range: tree_start..tree_end,
+        target_gap: tree_gap,
     });
     assert!(app.active_autocomplete_snapshot().is_none());
     if model
@@ -654,7 +672,8 @@ fn execute_toggle_speaker_focus(
         block_seed % blocks.len()
     };
 
-    app.set_active_cursor_and_mark(DocPos::new(b_idx, 0), None);
+    let tree_idx = model.logical_to_tree_block_idx(b_idx);
+    app.set_active_cursor_and_mark(DocPos::new(tree_idx, 0), None);
     let expected = expected_speaker_at_model_block(blocks, b_idx);
     sub_driver.borrow_mut().settle_workers(app);
     let _ = app.update(Message::FocusEntityAtCaret);
@@ -840,7 +859,8 @@ fn execute_insert_entity_tag(
     let meta_before = app.active_doc_metadata_snapshot().map(|(_, _, m)| m);
     let pane_id = app.workspace.focused_pane.0;
     let _ = app.update(Message::Document(DocumentSignal::Focused { pane_id }));
-    app.set_active_cursor_and_mark(DocPos::new(b_idx, end_off), None);
+    let tree_idx = model.logical_to_tree_block_idx(b_idx);
+    app.set_active_cursor_and_mark(DocPos::new(tree_idx, end_off), None);
     let _ = app.update(Message::Document(DocumentSignal::Ime {
         pane_id,
         event: DocumentImeEvent::Commit(snippet.clone()),
@@ -902,7 +922,8 @@ fn execute_create_entity_via_autocomplete(
 
     let pane_id = app.workspace.focused_pane.0;
     let _ = app.update(Message::Document(DocumentSignal::Focused { pane_id }));
-    app.set_active_cursor_and_mark(DocPos::new(b_idx, end_off), None);
+    let tree_idx = model.logical_to_tree_block_idx(b_idx);
+    app.set_active_cursor_and_mark(DocPos::new(tree_idx, end_off), None);
     let _ = app.update(Message::Document(DocumentSignal::Ime {
         pane_id,
         event: DocumentImeEvent::Commit(prefix.clone()),
@@ -921,7 +942,7 @@ fn execute_create_entity_via_autocomplete(
     let _ = app.update(Message::Document(DocumentSignal::CitationTriggerChanged {
         pane_id,
         trigger: Some(AutocompleteTrigger::Entity {
-            block_idx: b_idx,
+            block_idx: tree_idx,
             raw_range: raw_range.clone(),
             query: name.clone(),
         }),
@@ -1079,8 +1100,9 @@ fn execute_edit_or_add_entity(
     ));
     if spec.include_prose {
         for &blk_idx in &prose_blocks {
+            let tree_idx = model.logical_to_tree_block_idx(blk_idx);
             let _ = app.update(Message::EntitiesInspector(
-                EntitiesInspectorAction::ToggleProseMention(blk_idx),
+                EntitiesInspectorAction::ToggleProseMention(tree_idx),
             ));
         }
     }
@@ -1132,16 +1154,7 @@ fn execute_edit_or_add_entity(
         }
     }
 
-    let doc_id = model.active_doc_id();
-    let applied = model
-        .active_doc_mut()
-        .apply_text_replacements_and_upsert_metadata(&replacements, next_meta);
-    for (u, range, new_len) in applied {
-        model
-            .search
-            .adjust_ignores_for_block_edit(doc_id, u, range, new_len);
-    }
-    model.sync_search_after_context_change(model.search.focused_idx);
+    apply_logical_replacements_to_model(model, replacements, next_meta);
 }
 
 #[derive(Clone)]

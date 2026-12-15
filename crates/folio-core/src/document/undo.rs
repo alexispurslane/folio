@@ -4,7 +4,9 @@
 use super::block::{Block, BlockData, DocPos, HeightState};
 use super::block_text::BlockText;
 use super::flags::{AnnotatedBlock, BlockAnnotations, BlockFlags};
+use super::transclusion::{TransclusionSlot, TransclusionSlotState, TransclusionStatus};
 use super::{BlockContentChange, DocumentBuffer, EditOutcome, alloc_block_generation};
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -16,6 +18,20 @@ pub(super) struct TextEditUndo {
     pub inserted: String,
 }
 
+fn initial_transclusion_slot(id: u64, target: &str) -> TransclusionSlot {
+    let state = if target.trim().is_empty() {
+        TransclusionSlotState::Status(TransclusionStatus::Unconfigured)
+    } else {
+        TransclusionSlotState::Pending
+    };
+    TransclusionSlot {
+        id,
+        target: target.to_owned(),
+        state,
+        dirty_from_parent: false,
+    }
+}
+
 /// Concrete block snapshot stored inside [`BlockUndoOp::SpliceBlocks`] so undo and redo
 /// restore exact durable `BlockId`s alongside their `BlockData` and `BlockAnnotations`.
 #[derive(Debug, Clone)]
@@ -23,6 +39,19 @@ pub(super) struct RecordedBlock {
     pub id: u64,
     pub data: BlockData,
     pub annotations: BlockAnnotations,
+    pub transclusion_id: Option<u64>,
+    pub transclusion_slot: Option<TransclusionSlot>,
+}
+
+/// Pending undo or redo entry on a parent document that delegates execution to a transcluded
+/// target document while keeping the parent's chronological undo timeline unified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransclusionUndoStep {
+    pub tid: u64,
+    pub target: String,
+    /// `true` when the owning target document must execute `undo()`;
+    /// `false` when it must execute `redo()`.
+    pub run_target_undo: bool,
 }
 
 /// One reversible operation recorded on the append-only lossless Emacs undo log.
@@ -66,6 +95,11 @@ pub(super) enum BlockUndoOp {
     PermuteSpan {
         start: usize,
         from_offsets: Vec<usize>,
+    },
+    TransclusionDelegate {
+        tid: u64,
+        target: String,
+        is_forward: bool,
     },
     Compound(Vec<BlockUndoOp>),
 }
@@ -156,6 +190,71 @@ impl DocumentBuffer {
     /// Number of redo steps currently available in the active undo chain.
     pub fn redo_depth(&self) -> usize {
         self.redo_indices.len()
+    }
+
+    /// Appends a delegated undo entry onto this parent document's chronological undo log after an
+    /// inline edit succeeded on transclusion `tid`'s owning target document.
+    pub fn record_transclusion_edit_undo(
+        &mut self,
+        tid: u64,
+        target: String,
+        cursor_before: DocPos,
+        cursor_after: DocPos,
+    ) {
+        self.undo_cursor = None;
+        self.redo_indices.clear();
+        self.undo_log.push(UndoRecord {
+            op: BlockUndoOp::TransclusionDelegate {
+                tid,
+                target,
+                is_forward: true,
+            },
+            cursor_before: self.clamp_pos(cursor_before),
+            cursor_after: self.clamp_pos(cursor_after),
+        });
+    }
+
+    /// Returns the delegated target step if the next `undo()` on this document reverses an edit
+    /// made through a transclusion.
+    pub fn peek_next_undo_transclusion(&self) -> Option<TransclusionUndoStep> {
+        if self.undo_log.is_empty() {
+            return None;
+        }
+        let idx = match self.undo_cursor {
+            Some(0) => return None,
+            Some(c) => c - 1,
+            None => self.undo_log.len() - 1,
+        };
+        match &self.undo_log[idx].op {
+            BlockUndoOp::TransclusionDelegate {
+                tid,
+                target,
+                is_forward,
+            } => Some(TransclusionUndoStep {
+                tid: *tid,
+                target: target.clone(),
+                run_target_undo: *is_forward,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Returns the delegated target step if the next `redo()` on this document reapplies an edit
+    /// made through a transclusion.
+    pub fn peek_next_redo_transclusion(&self) -> Option<TransclusionUndoStep> {
+        let inv_idx = *self.redo_indices.last()?;
+        match &self.undo_log.get(inv_idx)?.op {
+            BlockUndoOp::TransclusionDelegate {
+                tid,
+                target,
+                is_forward,
+            } => Some(TransclusionUndoStep {
+                tid: *tid,
+                target: target.clone(),
+                run_target_undo: *is_forward,
+            }),
+            _ => None,
+        }
     }
 
     /// Lossless Emacs undo: applies the inverse of `undo_log[idx]` and appends that inverse
@@ -323,6 +422,8 @@ impl DocumentBuffer {
                     id,
                     data: BlockData::DocumentMetadata(Box::new(meta)),
                     annotations: BlockAnnotations::default(),
+                    transclusion_id: None,
+                    transclusion_slot: None,
                 }];
                 let dirty = self.apply_recorded_splice(0, 0, &inserted);
                 min_b = min_b.min(dirty.start);
@@ -528,44 +629,66 @@ impl DocumentBuffer {
         }
     }
 
+    fn snapshot_recorded_blocks(&self, range: Range<usize>) -> Vec<RecordedBlock> {
+        self.iter_blocks(range)
+            .map(|b| RecordedBlock {
+                id: b.id,
+                data: b.data.clone(),
+                annotations: self.block_annotations_or_empty(b.id).clone(),
+                transclusion_id: b.transclusion_id,
+                transclusion_slot: b
+                    .transclusion_id
+                    .and_then(|tid| self.transclusions.get(&tid).cloned()),
+            })
+            .collect()
+    }
+
     pub(super) fn splice_blocks_with_undo(&mut self, spec: SpliceBlocksOp) -> EditOutcome {
         let cursor_before = self.clamp_pos(spec.cursor_before);
         self.undo_cursor = None;
         self.redo_indices.clear();
 
         let end = (spec.start + spec.remove_count).min(self.block_count());
-        let removed: Vec<RecordedBlock> = self
-            .iter_blocks(spec.start..end)
-            .map(|b| RecordedBlock {
-                id: b.id,
-                data: b.data.clone(),
-                annotations: self.block_annotations_or_empty(b.id).clone(),
-            })
-            .collect();
+        let removed = self.snapshot_recorded_blocks(spec.start..end);
 
         let inserted: Vec<RecordedBlock> = spec
             .inserted
             .into_iter()
             .map(|entry| {
-                let (id, annotations) = match entry.reuse_id {
+                let (id, annotations, existing_tid) = match entry.reuse_id {
                     Some(existing_id) => {
                         let ann = entry.annotations_override.unwrap_or_else(|| {
                             self.block_annotations_or_empty(existing_id).clone()
                         });
-                        (existing_id, ann)
+                        let prev_tid = removed
+                            .iter()
+                            .find(|r| r.id == existing_id)
+                            .and_then(|r| r.transclusion_id);
+                        (existing_id, ann, prev_tid)
                     }
                     None => {
                         let id = self.next_id;
                         self.next_id += 1;
-                        (id, entry.annotations_override.unwrap_or_default())
+                        (id, entry.annotations_override.unwrap_or_default(), None)
                     }
                 };
                 let mut data = entry.data;
                 data.canonicalize();
+                let (transclusion_id, transclusion_slot) =
+                    if let BlockData::Transclusion { ref target } = data {
+                        let tid = existing_tid.unwrap_or(id);
+                        (Some(tid), Some(initial_transclusion_slot(tid, target)))
+                    } else if let Some(tid) = existing_tid {
+                        (Some(tid), self.transclusions.get(&tid).cloned())
+                    } else {
+                        (None, None)
+                    };
                 RecordedBlock {
                     id,
                     data,
                     annotations,
+                    transclusion_id,
+                    transclusion_slot,
                 }
             })
             .collect();
@@ -594,18 +717,53 @@ impl DocumentBuffer {
         let word_count = new_data.count_words();
         let est = new_data.estimate_height_px();
         let next_gen = alloc_block_generation();
-        let (block_id, changed, old_data) = self
+        let new_trans_target = match &new_data {
+            BlockData::Transclusion { target } => Some(target.clone()),
+            _ => None,
+        };
+        let cur_id = self.block(block_idx).id;
+        let slot_omitted = self
+            .block_annotations_or_empty(cur_id)
+            .flags()
+            .contains(BlockFlags::OMITTED);
+        let (block_id, changed, old_data, old_tid) = self
             .tree
             .update_at(block_idx, |b| {
                 let id = b.id;
+                let prev_tid = b.transclusion_id;
+                let was_placeholder = matches!(b.data, BlockData::Transclusion { .. });
                 let changed = b.data != new_data;
                 let prev = std::mem::replace(&mut b.data, new_data);
                 b.word_count = word_count;
                 b.height_state = HeightState::Estimated(est);
                 b.generation = next_gen;
-                (id, changed, prev)
+                if new_trans_target.is_some() {
+                    b.transclusion_id = Some(id);
+                    b.omitted = slot_omitted;
+                } else if was_placeholder {
+                    b.transclusion_id = None;
+                }
+                (id, changed, prev, if was_placeholder { prev_tid } else { None })
             })
             .expect("block index in bounds");
+        if let Some(target) = new_trans_target {
+            let state = if target.trim().is_empty() {
+                TransclusionSlotState::Status(TransclusionStatus::Unconfigured)
+            } else {
+                TransclusionSlotState::Pending
+            };
+            Arc::make_mut(&mut self.transclusions).insert(
+                block_id,
+                TransclusionSlot {
+                    id: block_id,
+                    target,
+                    state,
+                    dirty_from_parent: false,
+                },
+            );
+        } else if let Some(tid) = old_tid {
+            Arc::make_mut(&mut self.transclusions).remove(&tid);
+        }
         if changed {
             self.pending_content_changes
                 .push(BlockContentChange::BlockRemoved { block_id });
@@ -671,6 +829,10 @@ impl DocumentBuffer {
         let old_total = self.block_count();
         let end = (start + remove_count).min(old_total);
         let actual_old_len = end - start;
+        let removed_tids: HashSet<u64> = self
+            .iter_blocks(start..end)
+            .filter_map(|b| b.transclusion_id)
+            .collect();
         let removed_ids = self.record_splice_removals(start..end, inserted);
         if !removed_ids.is_empty()
             && !self.annotations.is_empty()
@@ -682,6 +844,7 @@ impl DocumentBuffer {
             }
         }
 
+        let mut inserted_tids: HashSet<u64> = HashSet::new();
         let mut new_nodes = Vec::with_capacity(inserted.len());
         for entry in inserted {
             let mut data = entry.data.clone();
@@ -695,6 +858,24 @@ impl DocumentBuffer {
                 Arc::make_mut(&mut self.annotations)
                     .insert(entry.id, entry.annotations.clone());
             }
+            let transclusion_id = if let Some(tid) = entry.transclusion_id {
+                inserted_tids.insert(tid);
+                if let Some(ref slot) = entry.transclusion_slot {
+                    Arc::make_mut(&mut self.transclusions).insert(tid, slot.clone());
+                } else if let BlockData::Transclusion { ref target } = data {
+                    Arc::make_mut(&mut self.transclusions)
+                        .insert(tid, initial_transclusion_slot(tid, target));
+                }
+                Some(tid)
+            } else if let BlockData::Transclusion { ref target } = data {
+                let tid = entry.id;
+                inserted_tids.insert(tid);
+                Arc::make_mut(&mut self.transclusions)
+                    .insert(tid, initial_transclusion_slot(tid, target));
+                Some(tid)
+            } else {
+                None
+            };
             new_nodes.push(Arc::new(Block {
                 id: entry.id,
                 data,
@@ -702,10 +883,19 @@ impl DocumentBuffer {
                 height_state: HeightState::Estimated(est),
                 generation,
                 omitted,
+                transclusion_id,
             }));
         }
 
         self.tree.splice(start..end, new_nodes);
+
+        if !removed_tids.is_empty() {
+            for tid in removed_tids {
+                if !inserted_tids.contains(&tid) {
+                    Arc::make_mut(&mut self.transclusions).remove(&tid);
+                }
+            }
+        }
 
         if self.tree.is_empty() {
             let data = BlockData::Text {
@@ -724,6 +914,7 @@ impl DocumentBuffer {
                     height_state: HeightState::Estimated(est),
                     generation,
                     omitted: false,
+                    transclusion_id: None,
                 }),
             );
         }
@@ -764,6 +955,37 @@ impl DocumentBuffer {
             }
         }
         removed_ids
+    }
+
+    fn compute_recorded_splice_remove_end(
+        &self,
+        start: usize,
+        inserted: &[RecordedBlock],
+    ) -> usize {
+        let total = self.block_count();
+        let mut cur = start.min(total);
+        let mut seen_tids: HashSet<u64> = HashSet::new();
+        for rec in inserted {
+            let Some(tid) = rec.transclusion_id else {
+                cur = (cur + 1).min(total);
+                continue;
+            };
+            if !seen_tids.insert(tid) {
+                continue;
+            }
+            cur = self
+                .transclusion_span(tid)
+                .map_or((cur + 1).min(total), |span| cur.max(span.end));
+        }
+        if cur > start
+            && cur < total
+            && let Some(prev_tid) = self.block(cur - 1).transclusion_id
+            && self.block(cur).transclusion_id == Some(prev_tid)
+            && let Some(span) = self.transclusion_span(prev_tid)
+        {
+            cur = cur.max(span.end);
+        }
+        cur.min(total)
     }
 
     fn apply_inverse_edit_text_batch(&mut self, edits: &[TextEditUndo]) -> (BlockUndoOp, Range<usize>) {
@@ -858,15 +1080,8 @@ impl DocumentBuffer {
                 inserted,
             } => {
                 let s = (*start).min(self.block_count());
-                let remove_end = (s + inserted.len()).min(self.block_count());
-                let actually_removed: Vec<RecordedBlock> = self
-                    .iter_blocks(s..remove_end)
-                    .map(|b| RecordedBlock {
-                        id: b.id,
-                        data: b.data.clone(),
-                        annotations: self.block_annotations_or_empty(b.id).clone(),
-                    })
-                    .collect();
+                let remove_end = self.compute_recorded_splice_remove_end(s, inserted);
+                let actually_removed = self.snapshot_recorded_blocks(s..remove_end);
                 let dirty = self.apply_recorded_splice(s, actually_removed.len(), removed);
                 (
                     BlockUndoOp::SpliceBlocks {
@@ -882,8 +1097,10 @@ impl DocumentBuffer {
                 let dirty = if let Some(b_idx) = self.block_index_by_id(*block_id, None) {
                     let prev_omitted = cur.flags().contains(BlockFlags::OMITTED);
                     let next_omitted = before.flags().contains(BlockFlags::OMITTED);
+                    let is_materialized_child = self.block(b_idx).transclusion_id.is_some()
+                        && !matches!(self.block(b_idx).data, BlockData::Transclusion { .. });
                     self.set_stored_annotations(*block_id, before.clone());
-                    if prev_omitted != next_omitted {
+                    if prev_omitted != next_omitted && !is_materialized_child {
                         self.sync_block_omitted_mirror(b_idx, next_omitted);
                     }
                     self.record_mutation(b_idx, 1, 1);
@@ -902,6 +1119,18 @@ impl DocumentBuffer {
             BlockUndoOp::MoveBlock { .. }
             | BlockUndoOp::MoveBlockRange { .. }
             | BlockUndoOp::PermuteSpan { .. } => self.apply_inverse_reorder(op),
+            BlockUndoOp::TransclusionDelegate {
+                tid,
+                target,
+                is_forward,
+            } => (
+                BlockUndoOp::TransclusionDelegate {
+                    tid: *tid,
+                    target: target.clone(),
+                    is_forward: !*is_forward,
+                },
+                0..0,
+            ),
             BlockUndoOp::Compound(ops) => {
                 let mut inv_ops = Vec::with_capacity(ops.len());
                 let mut min_d = usize::MAX;
@@ -925,7 +1154,37 @@ impl DocumentBuffer {
             BlockUndoOp::MoveBlock { from, to } => {
                 let len = self.block_count();
                 let cur_from = (*to).min(len.saturating_sub(1));
-                let cur_to = (*from).min(len.saturating_sub(1));
+                if let Some((_, span)) = self.transclusion_span_at(cur_from)
+                    && span.len() > 1
+                {
+                    let span_len = span.len();
+                    let max_start = len.saturating_sub(span_len);
+                    let cur_to = self
+                        .clamp_gap_outside_transclusions((*from).min(max_start))
+                        .min(max_start);
+                    let lo = span.start.min(cur_to);
+                    let hi = (span.start.max(cur_to) + span_len).min(len);
+                    self.tree.move_block_range(span.start, span_len, cur_to);
+                    self.record_mutation(lo, hi - lo, hi - lo);
+                    return (
+                        BlockUndoOp::MoveBlockRange {
+                            from_start: span.start,
+                            to_start: cur_to,
+                            len: span_len,
+                        },
+                        lo..hi,
+                    );
+                }
+                let mut cur_to = (*from).min(len.saturating_sub(1));
+                if let Some((_, span)) = self.transclusion_span_at(cur_to)
+                    && cur_to > span.start
+                {
+                    cur_to = if cur_from < span.start {
+                        span.end.saturating_sub(1).min(len.saturating_sub(1))
+                    } else {
+                        span.start
+                    };
+                }
                 let lo = cur_from.min(cur_to);
                 let hi = (cur_from.max(cur_to) + 1).min(len);
                 self.tree.move_block(cur_from, cur_to);
@@ -1034,10 +1293,16 @@ fn rebase_undo_op(op: &mut BlockUndoOp, start: usize, old_len: usize, new_len: u
                 edit.block_idx = rebase_block_index(edit.block_idx, start, old_len, new_len);
             }
         }
-        BlockUndoOp::SpliceBlocks { start: op_start, .. }
-        | BlockUndoOp::PermuteSpan {
-            start: op_start, ..
+        BlockUndoOp::SpliceBlocks { start: op_start, .. } => {
+            *op_start = rebase_block_index(*op_start, start, old_len, new_len);
+        }
+        BlockUndoOp::PermuteSpan {
+            start: op_start,
+            from_offsets,
         } => {
+            if rebase_permute_span_in_place(*op_start, from_offsets, start, old_len, new_len) {
+                return;
+            }
             *op_start = rebase_block_index(*op_start, start, old_len, new_len);
         }
         BlockUndoOp::MoveBlock { from, to } => {
@@ -1047,16 +1312,51 @@ fn rebase_undo_op(op: &mut BlockUndoOp, start: usize, old_len: usize, new_len: u
         BlockUndoOp::MoveBlockRange {
             from_start,
             to_start,
-            ..
+            len,
         } => {
+            let inside_dest = start >= *to_start && start + old_len <= *to_start + *len;
             *from_start = rebase_block_index(*from_start, start, old_len, new_len);
             *to_start = rebase_block_index(*to_start, start, old_len, new_len);
+            if inside_dest {
+                let shift = new_len as isize - old_len as isize;
+                *len = (*len as isize + shift).max(1) as usize;
+            }
         }
-        BlockUndoOp::UpdateBlockAnnotations { .. } => {}
+        BlockUndoOp::UpdateBlockAnnotations { .. }
+        | BlockUndoOp::TransclusionDelegate { .. } => {}
         BlockUndoOp::Compound(ops) => {
             for sub in ops {
                 rebase_undo_op(sub, start, old_len, new_len);
             }
         }
     }
+}
+
+fn rebase_permute_span_in_place(
+    op_start: usize,
+    from_offsets: &mut Vec<usize>,
+    splice_start: usize,
+    old_len: usize,
+    new_len: usize,
+) -> bool {
+    if old_len == 0 || splice_start < op_start || splice_start + old_len > op_start + from_offsets.len() {
+        return false;
+    }
+    let rel = splice_start - op_start;
+    let src_start = from_offsets[rel];
+    let contiguous = from_offsets[rel..rel + old_len]
+        .iter()
+        .enumerate()
+        .all(|(k, &v)| v == src_start + k);
+    if !contiguous {
+        return false;
+    }
+    let shift = new_len as isize - old_len as isize;
+    for v in from_offsets.iter_mut() {
+        if *v >= src_start + old_len {
+            *v = (*v as isize + shift).max(0) as usize;
+        }
+    }
+    from_offsets.splice(rel..rel + old_len, src_start..src_start + new_len);
+    true
 }

@@ -68,6 +68,7 @@ fn arb_block_type() -> impl Strategy<Value = BlockType> {
         Just(BlockType::Latex),
         Just(BlockType::Image),
         Just(BlockType::Video),
+        Just(BlockType::Transclusion),
         Just(BlockType::Table),
         Just(BlockType::Divider),
         Just(BlockType::DocumentMetadata),
@@ -119,6 +120,7 @@ fn arb_non_meta_block_data() -> impl Strategy<Value = BlockData> {
             path: "clip.mp4".to_owned(),
             raw_edit: None,
         }),
+        1 => Just(BlockData::transclusion("notes/chapter.md")),
         1 => Just(BlockData::Table {
             headers: vec!["A".to_owned(), "B".to_owned()],
             rows: vec![vec!["1".to_owned(), "2".to_owned()]],
@@ -182,6 +184,7 @@ fn make_arc_block(
         height_state,
         generation,
         omitted,
+        transclusion_id: None,
     })
 }
 
@@ -1127,7 +1130,12 @@ fn check_single_duplicate(
 ) -> bool {
     let len = before_state.len();
     let _ = buf.duplicate_block(idx, cursor);
-    if idx >= len || matches!(before_state[idx].data, BlockData::DocumentMetadata(_)) {
+    if idx >= len
+        || matches!(
+            before_state[idx].data,
+            BlockData::DocumentMetadata(_) | BlockData::Transclusion { .. }
+        )
+    {
         assert_eq!(capture_doc_state(buf), before_state);
         return false;
     }
@@ -1198,7 +1206,10 @@ fn run_single_block_transform_check(buf: &mut DocumentBuffer, op: &SingleBlockTr
             let _ = buf.convert_block_type(*idx, *target, cursor);
             if *idx >= len
                 || *target == BlockType::DocumentMetadata
-                || matches!(before_state[*idx].data, BlockData::DocumentMetadata(_))
+                || matches!(
+                    before_state[*idx].data,
+                    BlockData::DocumentMetadata(_) | BlockData::Transclusion { .. }
+                )
             {
                 assert_eq!(capture_doc_state(buf), before_state);
                 false
@@ -1378,6 +1389,7 @@ fn check_multi_convert_blocks(
     if has_meta {
         sorted.retain(|&i| i != 0);
     }
+    sorted.retain(|&i| !matches!(before_meta[i].data, BlockData::Transclusion { .. }));
     if sorted.is_empty() || target == BlockType::DocumentMetadata {
         assert_eq!(capture_full_meta(buf), before_meta);
         return false;
@@ -1423,7 +1435,11 @@ fn check_multi_duplicate_blocks(
         .iter()
         .filter_map(|&i| {
             let d = &before_state[i].data;
-            (!matches!(d, BlockData::DocumentMetadata(_))).then(|| d.clone())
+            (!matches!(
+                d,
+                BlockData::DocumentMetadata(_) | BlockData::Transclusion { .. }
+            ))
+            .then(|| d.clone())
         })
         .collect();
     if sorted.is_empty() || copies.is_empty() {

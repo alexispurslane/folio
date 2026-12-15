@@ -169,7 +169,10 @@ fn insert_text_at_cursor_inner(
         // Derived bibliography entries are read-only; edits happen in prose citations.
     } else if matches!(
         doc.block(cur.block).data,
-        BlockData::Image { .. } | BlockData::Video { .. } | BlockData::DocumentMetadata(_)
+        BlockData::Image { .. }
+            | BlockData::Video { .. }
+            | BlockData::Transclusion { .. }
+            | BlockData::DocumentMetadata(_)
     ) {
         // Typing while an Image block is focused creates a Text block right below
         // instead of corrupting the image path.

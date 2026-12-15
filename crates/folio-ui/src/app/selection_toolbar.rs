@@ -193,17 +193,11 @@ impl FolioApp {
         match action {
             SelectionFormatAction::Toggle(kind) => {
                 self.overlay.close_selection_link_editor();
-                let focus_task = self.focus_editor();
-                let edit_task = self.edit_pane_doc_and_refresh(pane_id, |tab, doc| {
-                    let Some(sel) = tab.session.selection() else {
-                        return;
-                    };
-                    let cursor = tab.session.cursor;
-                    let (_, new_sel) = doc.toggle_inline_format(sel, kind, cursor);
-                    tab.session.mark = Some(new_sel.start);
-                    tab.session.cursor = new_sel.end;
-                });
-                Task::batch([focus_task, edit_task])
+                self.run_selection_format_edit(
+                    pane_id,
+                    SelectionFormatAction::Toggle(kind),
+                    None,
+                )
             }
             SelectionFormatAction::OpenLinkEditor => {
                 let existing = self
@@ -228,37 +222,52 @@ impl FolioApp {
                         String::new()
                     }
                 };
-                let focus_task = self.focus_editor();
-                let edit_task = self.edit_pane_doc_and_refresh(pane_id, |tab, doc| {
-                    let Some(sel) = tab.session.selection() else {
-                        return;
-                    };
-                    let cursor = tab.session.cursor;
-                    let (_, new_sel) = doc.apply_inline_link(sel, &url, cursor);
-                    tab.session.mark = Some(new_sel.start);
-                    tab.session.cursor = new_sel.end;
-                });
-                Task::batch([focus_task, edit_task])
+                self.run_selection_format_edit(
+                    pane_id,
+                    SelectionFormatAction::ApplyLink,
+                    Some(&url),
+                )
             }
             SelectionFormatAction::RemoveLink => {
                 self.overlay.close_selection_link_editor();
-                let focus_task = self.focus_editor();
-                let edit_task = self.edit_pane_doc_and_refresh(pane_id, |tab, doc| {
-                    let Some(sel) = tab.session.selection() else {
-                        return;
-                    };
-                    let cursor = tab.session.cursor;
-                    let (_, new_sel) = doc.apply_inline_link(sel, "", cursor);
-                    tab.session.mark = Some(new_sel.start);
-                    tab.session.cursor = new_sel.end;
-                });
-                Task::batch([focus_task, edit_task])
+                self.run_selection_format_edit(pane_id, SelectionFormatAction::RemoveLink, None)
             }
             SelectionFormatAction::CloseLinkEditor => {
                 self.overlay.close_selection_link_editor();
                 self.focus_editor()
             }
         }
+    }
+
+    fn run_selection_format_edit(
+        &mut self,
+        pane_id: PaneId,
+        action: SelectionFormatAction,
+        link_url: Option<&str>,
+    ) -> Task<Message> {
+        let focus_task = self.focus_editor();
+        if let Some(edit_task) =
+            self.try_route_selection_format_to_transclusion(pane_id, &action, link_url)
+        {
+            return Task::batch([focus_task, edit_task]);
+        }
+        let edit_task = self.edit_pane_doc_and_refresh(pane_id, |tab, doc| {
+            let Some(sel) = tab.session.selection() else {
+                return;
+            };
+            let cursor = tab.session.cursor;
+            let (_, new_sel) = match &action {
+                SelectionFormatAction::Toggle(kind) => doc.toggle_inline_format(sel, *kind, cursor),
+                SelectionFormatAction::ApplyLink => {
+                    doc.apply_inline_link(sel, link_url.unwrap_or(""), cursor)
+                }
+                SelectionFormatAction::RemoveLink => doc.apply_inline_link(sel, "", cursor),
+                _ => return,
+            };
+            tab.session.mark = Some(new_sel.start);
+            tab.session.cursor = new_sel.end;
+        });
+        Task::batch([focus_task, edit_task])
     }
 
     pub(super) fn view_selection_toolbar<'a>(

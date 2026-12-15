@@ -337,6 +337,55 @@ impl ThemePalette {
             mix_rgb(self.paper, self.accent, underline_w),
         )
     }
+
+    /// Returns a subtly attenuated palette for inline transcluded document blocks so they read
+    /// naturally as part of the current document with only a whisper-faint dimming across all themes.
+    pub fn transcluded_palette(self) -> Self {
+        let dark = (0.2126 * self.paper[0] + 0.7152 * self.paper[1] + 0.0722 * self.paper[2]) < 0.4;
+        let ink_fade = if dark { 0.08 } else { 0.09 };
+        let surface_fade = if dark { 0.10 } else { 0.12 };
+        Self {
+            ink: mix_rgb(self.ink, self.paper, ink_fade),
+            muted_ink: mix_rgb(self.muted_ink, self.paper, ink_fade),
+            dimmed_ink: mix_rgb(self.dimmed_ink, self.paper, ink_fade * 0.5),
+            accent: mix_rgb(self.accent, self.paper, ink_fade),
+            code_bg: mix_rgb(self.code_bg, self.paper, surface_fade),
+            border: mix_rgb(self.border, self.paper, surface_fade),
+            ..self
+        }
+    }
+
+    /// Returns `(border_color, fill_color)` for the restrained rounded box around a transclusion
+    /// block when hovered, active, or unconfigured/broken.
+    pub fn transclusion_box_colors(self, active: bool, placeholder: bool) -> ([f32; 4], [f32; 4]) {
+        let dark = (0.2126 * self.paper[0] + 0.7152 * self.paper[1] + 0.0722 * self.paper[2]) < 0.4;
+        if placeholder {
+            let mut border = if active {
+                mix_rgb(self.paper, self.accent, if dark { 0.50 } else { 0.40 })
+            } else {
+                mix_rgb(self.paper, self.border, if dark { 0.88 } else { 0.80 })
+            };
+            border[3] = 0.90;
+            let mut fill = mix_rgb(self.paper, self.code_bg, if dark { 0.55 } else { 0.48 });
+            fill[3] = 0.85;
+            return (border, fill);
+        }
+        let mut border = if active {
+            mix_rgb(self.border, self.accent, if dark { 0.28 } else { 0.24 })
+        } else {
+            mix_rgb(self.paper, self.border, if dark { 0.72 } else { 0.65 })
+        };
+        border[3] = if active {
+            if dark { 0.46 } else { 0.40 }
+        } else if dark {
+            0.34
+        } else {
+            0.30
+        };
+        let mut fill = self.ink;
+        fill[3] = if dark { 0.014 } else { 0.009 };
+        (border, fill)
+    }
 }
 
 /// sRGB floating-point `[r, g, b, a]` colors shared by the wgpu renderer and Iced chrome.

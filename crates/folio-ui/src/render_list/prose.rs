@@ -114,18 +114,23 @@ where
         .selection
         .as_ref()
         .is_some_and(|r| r.start.block <= spec.block_idx && spec.block_idx <= r.end.block);
-    let has_search_overlap = ctx
-        .search_match
-        .as_ref()
-        .is_some_and(|r| r.start.block <= spec.block_idx && spec.block_idx <= r.end.block)
-        || ctx.has_panel_search_spans(spec.block_idx);
-    let focused_spell_range = ctx
-        .params
-        .spell
-        .focused_issue
-        .as_ref()
-        .and_then(|(b, r)| (*b == spec.block_idx).then_some(r.clone()));
-    let spell_spans: Option<Arc<[SpellSpan]>> = if ctx.params.spell.enabled {
+    let has_search_overlap = !ctx.in_transclusion
+        && (ctx
+            .search_match
+            .as_ref()
+            .is_some_and(|r| r.start.block <= spec.block_idx && spec.block_idx <= r.end.block)
+            || ctx.has_panel_search_spans(spec.block_idx));
+    let focused_spell_range = (!ctx.in_transclusion)
+        .then(|| {
+            ctx.params
+                .spell
+                .focused_issue
+                .as_ref()
+                .and_then(|(b, r)| (*b == spec.block_idx).then_some(r.clone()))
+        })
+        .flatten();
+    let spell_spans: Option<Arc<[SpellSpan]>> = if !ctx.in_transclusion && ctx.params.spell.enabled
+    {
         ctx.params
             .spell
             .cache
@@ -136,7 +141,9 @@ where
     };
     let spell_slice: &[SpellSpan] = spell_spans.as_deref().unwrap_or(&[]);
 
-    let lamp_dim_blend = focus_lamp_dim_blend(ctx.params, spec.block_idx);
+    let lamp_dim_blend = (!ctx.in_transclusion)
+        .then(|| focus_lamp_dim_blend(ctx.params, spec.block_idx))
+        .flatten();
 
     if (spec.bg_override.is_none() || matches!(spec.data, BlockData::Callout { .. }))
         && spec.cursor_in_block.is_none()
@@ -187,6 +194,11 @@ where
         has_math_engine: ctx.math_engine.is_some(),
         spell_state_hash: hash_spell_spans(spell_slice),
         callout_kind,
+        tone: if ctx.in_transclusion {
+            super::BlockRenderTone::Transcluded
+        } else {
+            super::BlockRenderTone::Normal
+        },
     };
 
     let (laid, full) = match ctx.block_cache.lookup(cache_key, style_key) {

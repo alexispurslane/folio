@@ -268,6 +268,9 @@ impl FolioApp {
             .as_unicode_picker()
             .map_or(self.workspace.focused_pane, |p| p.pane_id);
         self.overlay.close_unicode_picker();
+        if let Some(task) = self.try_route_literal_insert_to_transclusion(pane_id, glyph) {
+            return Task::batch([self.focus_editor(), task]);
+        }
 
         let Some(entry) = self.workspace.active_tab_of(pane_id).cloned() else {
             return self.focus_editor();

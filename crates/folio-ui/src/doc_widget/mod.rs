@@ -29,9 +29,9 @@ use crate::app::AutocompleteTrigger;
 use crate::render_list::{
     CanvasMotionParams, CitationFrameCtx, DOCUMENT_TOP_PADDING_PX, DocumentFrameParams,
     FocusDimmingMode, FocusFilter, FrameRenderResources, FrameSharedOverrides, PaneSurface,
-    SearchHighlightOverlay, SpellFrameParams, UiBlockCache, VisibleBlockRect, VisibleCitationRect,
-    VisibleImageRect, VisibleLinkRect, VisibleMetadataRect, VisibleVideoRect,
-    build_document_frame_from_snapshot_shared,
+    SearchHighlightOverlay, SpellFrameParams, TransclusionFrameParams, UiBlockCache,
+    VisibleBlockRect, VisibleCitationRect, VisibleImageRect, VisibleLinkRect, VisibleMetadataRect,
+    VisibleTransclusionRect, VisibleVideoRect, build_document_frame_from_snapshot_shared,
 };
 use crate::cpu_doc::{AtlasSnapshot, CpuDocumentCache, CpuDrawParams, draw_document_cpu};
 use crate::search_worker::{SearchWorker, SharedSearchCache};
@@ -237,6 +237,7 @@ pub struct LiveTabModel {
     pub visible_blocks: Arc<[VisibleBlockRect]>,
     pub visible_images: Arc<[VisibleImageRect]>,
     pub visible_videos: Arc<[VisibleVideoRect]>,
+    pub visible_transclusions: Arc<[VisibleTransclusionRect]>,
     pub visible_metadata: Option<VisibleMetadataRect>,
     pub visible_citations: Arc<[VisibleCitationRect]>,
     pub visible_links: Arc<[VisibleLinkRect]>,
@@ -286,6 +287,7 @@ impl LiveTabModel {
             visible_blocks: Arc::from([]),
             visible_images: Arc::from([]),
             visible_videos: Arc::from([]),
+            visible_transclusions: Arc::from([]),
             visible_metadata: None,
             visible_citations: Arc::from([]),
             visible_links: Arc::from([]),
@@ -435,6 +437,7 @@ pub struct SharedRenderServices {
     pub height_worker: Arc<HeightConvergenceWorker>,
     pub doc_usage_tags: Arc<RwLock<HashMap<u64, String>>>,
     pub image_dimensions: ArcSwap<HashMap<String, (u32, u32)>>,
+    pub transclusion_worker: Arc<crate::transclusion_worker::TransclusionWorker>,
     pub observed_scale: Arc<AtomicU32>,
     pub spell_dict: Arc<SpellDictionary>,
     pub spell_cache: Arc<SharedSpellCache>,
@@ -649,7 +652,7 @@ pub struct DocumentWidget<Message> {
     pub flags: DocumentWidgetFlags,
     pub focused_editor_pane: Arc<AtomicU64>,
     pub block_drag_active: Option<usize>,
-    pub drop_indicator_y: Option<f32>,
+    pub drop_indicator: Option<crate::render_list::DropIndicator>,
     pub focused_spell_issue: Option<(usize, Range<usize>)>,
     pub view: DocumentViewSnapshot,
     pub services: Arc<SharedRenderServices>,
@@ -832,6 +835,9 @@ impl<Message, Theme> Widget<Message, Theme, iced::Renderer> for DocumentWidget<M
         _renderer: &iced::Renderer,
     ) -> mouse::Interaction {
         if self.block_drag_active.is_some() {
+            if self.drop_indicator.is_some_and(|d| d.invalid) {
+                return mouse::Interaction::NotAllowed;
+            }
             return mouse::Interaction::Grabbing;
         }
         if let Some(pos) = cursor.position_in(layout.bounds()) {
@@ -907,7 +913,7 @@ impl<Message, Theme> Widget<Message, Theme, iced::Renderer> for DocumentWidget<M
             show_page_breaks: self.flags.is_show_page_breaks(),
             ime_preedit: self.view.ime_preedit.clone(),
             show_caret: self.is_keyboard_focused(),
-            drop_indicator_y: self.drop_indicator_y,
+            drop_indicator: self.drop_indicator,
             dragging_block: self.block_drag_active,
             selected_blocks: self.view.selected_blocks.clone(),
             image_dimensions: HashMap::new(),
@@ -927,6 +933,10 @@ impl<Message, Theme> Widget<Message, Theme, iced::Renderer> for DocumentWidget<M
             metadata_card_height_px: self.metadata_card_height_px,
             screenplay_page_breaks: self.screenplay_page_breaks.clone(),
             motion: self.motion,
+            transclusion: TransclusionFrameParams {
+                doc_id,
+                hovered_block: self.view.hover.block.map(|(idx, _)| idx),
+            },
         };
 
         let entity_focus_matcher = match &self.view.focus_filter {
@@ -1024,6 +1034,7 @@ impl<Message> DocumentWidget<Message> {
             || self.view.visible_blocks.as_ref() != prepared.block_rects.as_slice()
             || self.view.media.images.as_ref() != prepared.image_rects.as_slice()
             || self.view.media.videos.as_ref() != prepared.video_rects.as_slice()
+            || self.view.media.transclusions.as_ref() != prepared.transclusion_rects.as_slice()
             || self.view.media.metadata != prepared.metadata_rect
             || self.view.visible_citations.as_ref() != prepared.citation_rects.as_slice()
             || self.view.visible_links.as_ref() != prepared.link_rects.as_slice()
@@ -1056,6 +1067,7 @@ impl<Message> DocumentWidget<Message> {
                         visible_blocks: Arc::from(prepared.block_rects),
                         visible_images: Arc::from(prepared.image_rects),
                         visible_videos: Arc::from(prepared.video_rects),
+                        visible_transclusions: Arc::from(prepared.transclusion_rects),
                         visible_metadata: prepared.metadata_rect,
                         visible_citations: Arc::from(prepared.citation_rects),
                         visible_links: Arc::from(prepared.link_rects),

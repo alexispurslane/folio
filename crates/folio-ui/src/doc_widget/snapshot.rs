@@ -4,7 +4,7 @@
 use super::LiveTabModel;
 use crate::render_list::{
     FocusFilter, FrameCursorState, VisibleBlockRect, VisibleCitationRect, VisibleImageRect,
-    VisibleLinkRect, VisibleMetadataRect, VisibleVideoRect,
+    VisibleLinkRect, VisibleMetadataRect, VisibleTransclusionRect, VisibleVideoRect,
 };
 use folio_core::SharedDocument;
 use folio_spell::ActiveWordGhost;
@@ -40,6 +40,7 @@ pub struct ViewportViewSnapshot {
 pub struct VisibleMediaSnapshot {
     pub images: Arc<[VisibleImageRect]>,
     pub videos: Arc<[VisibleVideoRect]>,
+    pub transclusions: Arc<[VisibleTransclusionRect]>,
     pub metadata: Option<VisibleMetadataRect>,
 }
 
@@ -86,6 +87,7 @@ pub struct FrameGeometryUpdate {
     pub visible_blocks: Arc<[VisibleBlockRect]>,
     pub visible_images: Arc<[VisibleImageRect]>,
     pub visible_videos: Arc<[VisibleVideoRect]>,
+    pub visible_transclusions: Arc<[VisibleTransclusionRect]>,
     pub visible_metadata: Option<VisibleMetadataRect>,
     pub visible_citations: Arc<[VisibleCitationRect]>,
     pub visible_links: Arc<[VisibleLinkRect]>,
@@ -148,6 +150,7 @@ impl LiveTabModel {
             media: VisibleMediaSnapshot {
                 images: Arc::clone(&self.visible_images),
                 videos: Arc::clone(&self.visible_videos),
+                transclusions: Arc::clone(&self.visible_transclusions),
                 metadata: self.visible_metadata,
             },
             ime_preedit: self.ime_preedit.clone(),
@@ -186,11 +189,13 @@ impl LiveTabModel {
         self.visible_links = geom.visible_links;
         if self.visible_images != geom.visible_images
             || self.visible_videos != geom.visible_videos
+            || self.visible_transclusions != geom.visible_transclusions
             || self.visible_metadata != geom.visible_metadata
             || self.last_comment_anchors_sig != geom.comment_anchors_sig
         {
             self.visible_images = geom.visible_images;
             self.visible_videos = geom.visible_videos;
+            self.visible_transclusions = geom.visible_transclusions;
             self.visible_metadata = geom.visible_metadata;
             self.last_comment_anchors_sig = geom.comment_anchors_sig;
             self.images_layout_epoch = self.images_layout_epoch.wrapping_add(1);

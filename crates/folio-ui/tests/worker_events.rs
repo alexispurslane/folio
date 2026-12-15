@@ -54,6 +54,7 @@ fn sample_frame_geometry(tab_id: u64, viewport_width: f32) -> FrameGeometryUpdat
         }]),
         visible_images: Arc::from([]),
         visible_videos: Arc::from([]),
+        visible_transclusions: Arc::from([]),
         visible_metadata: None,
         visible_citations: Arc::from([]),
         visible_links: Arc::from([]),

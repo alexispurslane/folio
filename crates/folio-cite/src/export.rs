@@ -573,6 +573,15 @@ where
                 ));
             }
         }
+        BlockData::Transclusion { target } => {
+            if !target.trim().is_empty() {
+                body.push_str(&format!(
+                    "<div class=\"transclusion\" data-target=\"{}\"><p><em>Included document: {}</em></p></div>\n",
+                    escape_html(target),
+                    escape_html(target)
+                ));
+            }
+        }
         BlockData::Table { headers, rows, .. } => {
             body.push_str("<table><thead><tr>");
             for h in headers {

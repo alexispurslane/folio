@@ -627,6 +627,15 @@ pub const PALETTE_COMMANDS: &[PaletteCommandSpec] = &[
         58,
     ),
     cmd!(
+        PaletteCommandId::InsertTransclusion,
+        "block.insert_transclusion",
+        "Insert Transclusion…",
+        "transclude transclusion include embed document link markdown subdoc ![[",
+        Some("Insert Block"),
+        (None, None),
+        59,
+    ),
+    cmd!(
         PaletteCommandId::InsertDocumentMetadata,
         "block.insert_metadata",
         "Insert Document Metadata",

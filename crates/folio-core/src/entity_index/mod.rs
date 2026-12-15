@@ -247,7 +247,7 @@ fn has_no_entity_sources(snapshot: &DocumentSnapshot) -> bool {
 }
 
 fn eval_pass_a_block(block: &Block) -> Option<PassAFact> {
-    if !block.data.supports_inline_markdown() {
+    if block.transclusion_id.is_some() || !block.data.supports_inline_markdown() {
         return None;
     }
     let script = eval_script_block(block);

@@ -1,6 +1,7 @@
 //! Recursive split-pane tree rendering, leaf document surfaces, block hover chrome, and drag overlays.
 
 use super::block_export::BlockExportKind;
+use super::transclusion_ops::transclusion_change_button_id;
 use super::video_ops::VideoPlayerAction;
 use super::margin_comments::{
     MarginViewportSlice, VisibleCommentAnchor, collect_visible_comment_anchors,
@@ -11,8 +12,8 @@ use crate::icons;
 use crate::kit;
 use crate::render_list::{
     BLOCK_INSERT_BOTTOM_BUTTON_ID, BLOCK_INSERT_TOP_BUTTON_ID, BlockInsertEdge, HoveredBlock,
-    PANE_HEADER_SLOT_HEIGHT_PX, VisibleImageRect, VisibleVideoRect, citation_popup_rect,
-    resolve_gripper_target,
+    PANE_HEADER_SLOT_HEIGHT_PX, VisibleImageRect, VisibleTransclusionRect, VisibleVideoRect,
+    citation_popup_rect, resolve_gripper_target,
 };
 use crate::workspace::{DropZone, PaneId, PaneNode, SplitAxis, TabEntry};
 use folio_core::BlockType;
@@ -194,6 +195,9 @@ impl FolioApp {
         if let Some(gripper) = self.view_pane_drag_gripper(pane_id, active_tab_model) {
             hover_stack = hover_stack.push(gripper);
         }
+        for trans_btn in self.view_pane_transclusion_buttons(pane_id, active_tab_model) {
+            hover_stack = hover_stack.push(trans_btn);
+        }
 
         let margin_comments_layer = self.view_pane_margin_comments(pane_id, active_tab_model);
         let clipped_overlays = self.view_pane_clipped_overlays(pane_id, active_tab_model);
@@ -337,7 +341,7 @@ impl FolioApp {
                 .with_height_authority(is_height_authority),
             focused_editor_pane: Arc::clone(&self.input.focused_editor_pane),
             block_drag_active: drag_for_pane.filter(|d| d.moved).map(|d| d.from_block),
-            drop_indicator_y: drag_for_pane.and_then(|d| d.drop_indicator_y),
+            drop_indicator: drag_for_pane.and_then(|d| d.drop_indicator),
             focused_spell_issue: is_focused
                 .then(|| self.spelling.focused_issue.clone())
                 .flatten(),
@@ -484,6 +488,117 @@ impl FolioApp {
         })
         .on_press(on_press);
         pin(opaque(replace_btn)).x(btn_x).y(btn_y).into()
+    }
+
+    fn view_pane_transclusion_buttons<'a>(
+        &'a self,
+        pane_id: PaneId,
+        active_tab: Option<&'a LiveTabModel>,
+    ) -> Vec<Element<'a, Message>> {
+        let mut out = Vec::new();
+        if self.drag.is_active() || self.overlay.blocks_hover_chrome() {
+            return out;
+        }
+        let Some(tab) = active_tab else {
+            return out;
+        };
+        let hovered_idx = self
+            .hover
+            .block
+            .and_then(|(hp, hb)| (hp == pane_id).then_some(hb.rect.block_idx));
+        let active_idx = tab.session.cursor.block;
+        let vp_h = tab.last_viewport_height.max(120.0);
+        let vp_w = tab.last_viewport_width.max(200.0);
+        for tr in self.visible_transclusions_for_tab(tab) {
+            if tr.y + tr.height <= 12.0 || tr.y >= vp_h - 8.0 {
+                continue;
+            }
+            let in_span = |idx: usize| idx >= tr.block_idx && idx < tr.span_end.max(tr.block_idx + 1);
+            let show = tr.needs_attention
+                || hovered_idx.is_some_and(in_span)
+                || in_span(active_idx)
+                || tab.selected_blocks.iter().copied().any(in_span);
+            if !show {
+                continue;
+            }
+            out.push(self.view_transclusion_change_button(pane_id, &tr, (vp_w, vp_h)));
+        }
+        out
+    }
+
+    fn view_transclusion_change_button<'a>(
+        &'a self,
+        pane_id: PaneId,
+        tr: &VisibleTransclusionRect,
+        viewport: (f32, f32),
+    ) -> Element<'a, Message> {
+        let (vp_w, vp_h) = viewport;
+        let p = self.settings.theme.palette();
+        let label = if tr.target.trim().is_empty() {
+            "Choose document…"
+        } else {
+            "Change…"
+        };
+        let approx_w = if tr.target.trim().is_empty() {
+            142.0
+        } else {
+            78.0
+        };
+        let max_x = (vp_w - approx_w - 8.0).max(8.0);
+        let btn_x = (tr.x + tr.width - approx_w - 8.0)
+            .max(tr.x + 8.0)
+            .clamp(8.0, max_x);
+        let btn_y = (tr.y + 6.0).clamp(8.0, (vp_h - 36.0).max(8.0));
+        let needs_attention = tr.needs_attention;
+        let btn = container(
+            button(
+                row![
+                    icons::icon_svg(
+                        icons::FILE_TEXT_SVG,
+                        if needs_attention { 12.0 } else { 11.0 },
+                        kit::rgba(p.muted_ink),
+                    ),
+                    text(label)
+                        .size(if needs_attention { 11.5 } else { 10.5 })
+                        .wrapping(text::Wrapping::None)
+                        .color(kit::rgba(if needs_attention { p.ink } else { p.muted_ink })),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .padding(if needs_attention { [4, 9] } else { [2, 7] })
+            .style(move |_, status| {
+                if needs_attention {
+                    return button::Style {
+                        shadow: Shadow {
+                            color: Color::from_rgba(0.0, 0.0, 0.0, 0.14),
+                            offset: Vector::new(0.0, 2.0),
+                            blur_radius: 6.0,
+                        },
+                        ..kit::secondary_button_style(status, p)
+                    };
+                }
+                let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                let mut bg = p.paper;
+                bg[3] = if hovered { 0.96 } else { 0.78 };
+                let mut brd = p.border;
+                brd[3] = if hovered { 0.70 } else { 0.32 };
+                button::Style {
+                    background: Some(Background::Color(kit::rgba(bg))),
+                    text_color: kit::rgba(if hovered { p.ink } else { p.muted_ink }),
+                    border: Border {
+                        color: kit::rgba(brd),
+                        width: 1.0,
+                        radius: 5.0.into(),
+                    },
+                    shadow: Shadow::default(),
+                    snap: true,
+                }
+            })
+            .on_press(Message::ReplaceTransclusionBlock(pane_id, tr.block_idx)),
+        )
+        .id(Id::from(transclusion_change_button_id(tr.block_idx)));
+        pin(opaque(btn)).x(btn_x).y(btn_y).into()
     }
 
     fn view_block_insert_bar<'a>(

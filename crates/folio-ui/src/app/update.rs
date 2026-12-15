@@ -215,6 +215,8 @@ impl FolioApp {
             | Message::BlockPickerGridStep(_)
             | Message::BlockPickerSubmit
             | Message::ReplaceImageBlock(_, _)
+            | Message::ReplaceTransclusionBlock(_, _)
+            | Message::RefreshTransclusions
             | Message::BlockGripperPress(_, _, _, _)
             | Message::BlockDragMove(_)
             | Message::BlockDragRelease
@@ -368,7 +370,13 @@ impl FolioApp {
                 self.session_timer.sync_unmodified_baseline(doc_id, h, ver);
             }
 
-            if outcome.changed && outcome.origin == folio_core::EditOrigin::DerivedBibliography {
+            if outcome.changed
+                && matches!(
+                    outcome.origin,
+                    folio_core::EditOrigin::DerivedBibliography
+                        | folio_core::EditOrigin::DerivedTransclusion
+                )
+            {
                 let (words, paragraphs, block_count) = doc_handle.read(|buf| {
                     (
                         buf.total_words(),
@@ -381,6 +389,9 @@ impl FolioApp {
                     open.paragraph_count = paragraphs;
                 }
                 self.clamp_tab_models_for_doc(doc_id, block_count);
+                if outcome.origin == folio_core::EditOrigin::DerivedTransclusion {
+                    self.bump_doc_layout_epochs(doc_id);
+                }
                 if self.settings.panels.outline_open && self.active_doc_id() == Some(doc_id) {
                     self.refresh_active_outline();
                 }
@@ -390,6 +401,12 @@ impl FolioApp {
         // remaining writebacks drain on the next update turn without polling timers.
         if self.services.index_hub.has_pending_writebacks() {
             let _ = self.worker_events_tx.send(WorkerEvent::WritebackReady);
+        }
+    }
+
+    fn bump_doc_layout_epochs(&mut self, doc_id: DocId) {
+        for tab in self.tab_models.values_mut().filter(|t| t.doc_id == doc_id.0) {
+            tab.images_layout_epoch = tab.images_layout_epoch.wrapping_add(1);
         }
     }
 
@@ -566,6 +583,7 @@ impl FolioApp {
             .and_then(|tab| tab.apply_frame_geometry(geom).then_some(tab.images_layout_epoch));
         self.sync_height_worker_typography_if_active_tab(tab_id);
         self.sync_selection_toolbar_on_change();
+        self.refresh_unresolved_visible_transclusions(tab_id);
         if let Some(epoch) = new_epoch
             && epoch != self.media.last_images_epoch
         {

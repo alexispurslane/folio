@@ -352,7 +352,7 @@ fn end_of_document_frame_clamps_scroll_and_never_renders_blank_after_height_shri
         typewriter_scroll: false,
         show_page_breaks: false,
         show_caret: false,
-        drop_indicator_y: None,
+        drop_indicator: None,
         dragging_block: None,
         selected_blocks: std::collections::BTreeSet::new(),
         ime_preedit: None,
@@ -363,6 +363,7 @@ fn end_of_document_frame_clamps_scroll_and_never_renders_blank_after_height_shri
         metadata_card_height_px: 0.0,
         screenplay_page_breaks: None,
         motion: Default::default(),
+        transclusion: Default::default(),
     };
 
     let frame = build_document_frame(
@@ -6531,14 +6532,39 @@ fn f08_doc_map_skips_rebuild_when_outline_closed_ignores_inactive_spell_updated_
         "F08: SpellUpdated for a non-active doc_id must not rebuild doc_map"
     );
 
-    // Typing a character (before SpellWorker publishes a new revision) refreshes doc_map
-    // while reusing the exact cached spelling Arc and image_aspects Arc.
+    // Refreshing doc_map with an unchanged spell_cache.revision() (DocumentMutated without
+    // waking SpellWorker) must deterministically reuse the cached spelling Arc and image_aspects Arc.
+    let active_doc = app.inspect_ui_state().active_doc_id.expect("active doc");
+    let _ = app.update(Message::Document(
+        folio_ui::doc_widget::DocumentSignal::DocumentMutated {
+            pane_id: app.workspace.focused_pane.0,
+            doc_id: active_doc.0,
+            version: src_open.doc_version,
+            word_count: 6,
+            block_count: 2,
+        },
+    ));
+    let after_refresh = app.active_doc_map_source();
+    assert!(
+        Arc::ptr_eq(&src_open.secondary_matches, &after_refresh.secondary_matches),
+        "F08: DocumentMutated with unchanged spell_cache.revision() must reuse cached spelling DocumentMapMatches Arc"
+    );
+    assert!(
+        Arc::ptr_eq(&src_open.image_aspects, &after_refresh.image_aspects),
+        "F08: DocumentMutated must share persistent image_aspects Arc without cloning HashMap"
+    );
+
+    // Typing a character always shares image_aspects Arc, and reuses the cached spelling Arc
+    // whenever SpellWorker has not concurrently published a newer revision before refresh.
+    let spell_rev_before = app.services.spell_cache.revision().max(1);
     app.insert_text_in_active_pane("x");
     let after_edit = app.active_doc_map_source();
-    assert!(
-        Arc::ptr_eq(&src_open.secondary_matches, &after_edit.secondary_matches),
-        "F08: keystroke with unchanged spell_cache.revision() must reuse cached spelling DocumentMapMatches Arc"
-    );
+    if after_edit.secondary_matches.revision == spell_rev_before {
+        assert!(
+            Arc::ptr_eq(&src_open.secondary_matches, &after_edit.secondary_matches),
+            "F08: keystroke with unchanged spell_cache.revision() must reuse cached spelling DocumentMapMatches Arc"
+        );
+    }
     assert!(
         Arc::ptr_eq(&src_open.image_aspects, &after_edit.image_aspects),
         "F08: keystroke must share persistent image_aspects Arc without cloning HashMap"

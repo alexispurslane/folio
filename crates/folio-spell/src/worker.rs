@@ -930,6 +930,9 @@ impl SpellWorkerLoop {
             dirty_range.clone(),
             &job.dict_epoch,
             |block| {
+                if block.transclusion_id.is_some() {
+                    return None;
+                }
                 let spans = check_block_spans_only(&block.data, &self.dict, ctx);
                 (!spans.is_empty()).then(|| Arc::from(spans))
             },
@@ -1009,6 +1012,9 @@ impl SpellWorkerLoop {
             win_start..new_win_end,
             &req.job.dict_epoch,
             |block| {
+                if block.transclusion_id.is_some() {
+                    return None;
+                }
                 let spans = check_block_spans_only(&block.data, &self.dict, req.ctx);
                 (!spans.is_empty()).then(|| Arc::from(spans))
             },
@@ -1122,6 +1128,9 @@ impl SpellWorkerLoop {
             job.viewport_blocks.clone(),
             &job.dict_epoch,
             |block| {
+                if block.transclusion_id.is_some() {
+                    return None;
+                }
                 let spans = check_block_spans_only(&block.data, &self.dict, ctx);
                 (!spans.is_empty()).then(|| Arc::from(spans))
             },
@@ -1213,6 +1222,9 @@ impl SpellWorkerLoop {
                     session_ignore: &session_ignore,
                     cited_authors: &cited_authors,
                 };
+                if block.transclusion_id.is_some() {
+                    return None;
+                }
                 let spans = check_block_spans_only(&block.data, &dict, &ctx);
                 (!spans.is_empty()).then(|| Arc::from(spans))
             },

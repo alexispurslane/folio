@@ -85,6 +85,14 @@ impl DocumentBuffer {
         };
         let cursor_before = self.clamp_pos(cursor_before);
 
+        if self.range_violates_transclusion_boundary(start, end) {
+            return EditOutcome {
+                version: self.version,
+                dirty_blocks: 0..0,
+                new_cursor: cursor_before,
+            };
+        }
+
         self.undo_cursor = None;
         self.redo_indices.clear();
 
@@ -114,13 +122,20 @@ impl DocumentBuffer {
         // Structural path: single-block divider replacement, multi-line paste, or cross-block replace.
         let remove_count = end.block - start.block + 1;
         let start_id = self.block(start.block).id;
+        let start_is_transcluded = self.block(start.block).transclusion_id.is_some();
         let start_data = self.block(start.block).data.clone();
-        let head_text = start_data.editable_block_text().byte_slice(0..start.offset);
-        let tail_text = {
+        let head_text = if start_is_transcluded {
+            BlockText::new()
+        } else {
+            start_data.editable_block_text().byte_slice(0..start.offset)
+        };
+        let tail_text = if self.block(end.block).transclusion_id.is_some() {
+            BlockText::new()
+        } else {
             let end_bt = self.block(end.block).data.editable_block_text();
             end_bt.byte_slice(end.offset..end_bt.len_bytes())
         };
-        let start_type = if matches!(start_data, BlockData::Divider) {
+        let start_type = if start_is_transcluded || matches!(start_data, BlockData::Divider) {
             BlockType::Text
         } else {
             start_data.block_type()
@@ -139,7 +154,7 @@ impl DocumentBuffer {
                 .last()
                 .map_or(0, |b| b.data.editable_len());
             for (i, blk) in parsed.into_iter().enumerate() {
-                if i == 0 {
+                if i == 0 && !start_is_transcluded {
                     inserted_entries.push(SpliceEntry::preserve_with_annotations(
                         start_id,
                         blk.data,
@@ -155,21 +170,27 @@ impl DocumentBuffer {
             merged.push_str(replacement);
             let caret_off = merged.len_bytes();
             let merged = BlockText::concat(&merged, &tail_text);
-            let first = if matches!(start_data, BlockData::Divider) {
+            let first = if start_is_transcluded || matches!(start_data, BlockData::Divider) {
                 BlockData::Text { text: merged }
             } else {
                 make_block_with_text(start_type, &start_data, merged)
             };
-            inserted_entries.push(SpliceEntry::preserve(start_id, first));
+            if start_is_transcluded {
+                inserted_entries.push(SpliceEntry::fresh(first));
+            } else {
+                inserted_entries.push(SpliceEntry::preserve(start_id, first));
+            }
             DocPos::new(start.block, caret_off)
         } else {
             let lines: Vec<&str> = replacement.split('\n').collect();
             let mut first_text = head_text;
             first_text.push_str(lines[0]);
-            inserted_entries.push(SpliceEntry::preserve(
-                start_id,
-                make_block_with_text(start_type, &start_data, first_text),
-            ));
+            let first_block = make_block_with_text(start_type, &start_data, first_text);
+            if start_is_transcluded {
+                inserted_entries.push(SpliceEntry::fresh(first_block));
+            } else {
+                inserted_entries.push(SpliceEntry::preserve(start_id, first_block));
+            }
 
             for &mid in &lines[1..lines.len() - 1] {
                 if mid.trim().is_empty() {
@@ -277,6 +298,15 @@ impl DocumentBuffer {
         };
 
         let block_idx = pos.block;
+        if self.block(block_idx).transclusion_id.is_some()
+            && !matches!(self.block(block_idx).data, BlockData::Transclusion { .. })
+        {
+            return EditOutcome {
+                version: self.version,
+                dirty_blocks: 0..0,
+                new_cursor: pos,
+            };
+        }
         let data = self.block(block_idx).data.clone();
 
         if data.allows_internal_newlines() {
@@ -315,6 +345,7 @@ impl DocumentBuffer {
                 | BlockData::DocumentMetadata(_)
                 | BlockData::Image { .. }
                 | BlockData::Video { .. }
+                | BlockData::Transclusion { .. }
                 | BlockData::BibliographyEntry { .. }
         ) {
             return self.insert_new_blocks_with_undo(
@@ -469,6 +500,37 @@ impl DocumentBuffer {
         )
     }
 
+    fn downgrade_non_empty_code_or_latex(
+        &mut self,
+        b_idx: usize,
+        data: &BlockData,
+        pos: DocPos,
+    ) -> EditOutcome {
+        let id = self.block(b_idx).id;
+        let raw = data.editable_text().into_owned();
+        let text_entries: Vec<SpliceEntry> = raw
+            .split('\n')
+            .enumerate()
+            .map(|(i, line)| {
+                let blk = BlockData::Text {
+                    text: BlockText::from_str_slice(line),
+                };
+                if i == 0 {
+                    SpliceEntry::preserve(id, blk)
+                } else {
+                    SpliceEntry::fresh(blk)
+                }
+            })
+            .collect();
+        self.splice_blocks_with_undo(SpliceBlocksOp {
+            start: b_idx,
+            remove_count: 1,
+            inserted: text_entries,
+            cursor_before: pos,
+            cursor_after: DocPos::new(b_idx, 0),
+        })
+    }
+
     /// Notion-style smart `Backspace` in O(log B + log N_block).
     pub fn smart_backspace(
         &mut self,
@@ -516,29 +578,7 @@ impl DocumentBuffer {
         if matches!(data, BlockData::Code { ref code, .. } if code.len_bytes() > 0)
             || matches!(data, BlockData::Latex { ref tex } if tex.len_bytes() > 0)
         {
-            let id = self.block(b_idx).id;
-            let raw = data.editable_text().into_owned();
-            let text_entries: Vec<SpliceEntry> = raw
-                .split('\n')
-                .enumerate()
-                .map(|(i, line)| {
-                    let blk = BlockData::Text {
-                        text: BlockText::from_str_slice(line),
-                    };
-                    if i == 0 {
-                        SpliceEntry::preserve(id, blk)
-                    } else {
-                        SpliceEntry::fresh(blk)
-                    }
-                })
-                .collect();
-            return self.splice_blocks_with_undo(SpliceBlocksOp {
-                start: b_idx,
-                remove_count: 1,
-                inserted: text_entries,
-                cursor_before: pos,
-                cursor_after: DocPos::new(b_idx, 0),
-            });
+            return self.downgrade_non_empty_code_or_latex(b_idx, &data, pos);
         }
 
         if matches!(
@@ -547,6 +587,7 @@ impl DocumentBuffer {
                 | BlockData::DocumentMetadata(_)
                 | BlockData::Image { .. }
                 | BlockData::Video { .. }
+                | BlockData::Transclusion { .. }
         )
             || matches!(data, BlockData::Code { ref code, .. } if code.len_bytes() == 0)
             || matches!(data, BlockData::Latex { ref tex } if tex.len_bytes() == 0)
@@ -580,6 +621,26 @@ impl DocumentBuffer {
             return EditOutcome {
                 version: self.version,
                 dirty_blocks: 0..0,
+                new_cursor: pos,
+            };
+        }
+
+        let prev_tid = self.block(b_idx - 1).transclusion_id;
+        let cur_tid = self.block(b_idx).transclusion_id;
+        if prev_tid != cur_tid {
+            if cur_tid.is_none() && data.editable_block_text().len_bytes() == 0 {
+                let prev_end = self.block(b_idx - 1).data.editable_len();
+                return self.splice_blocks_with_undo(SpliceBlocksOp {
+                    start: b_idx,
+                    remove_count: 1,
+                    inserted: Vec::new(),
+                    cursor_before: pos,
+                    cursor_after: DocPos::new(b_idx - 1, prev_end),
+                });
+            }
+            return EditOutcome {
+                version: self.version,
+                dirty_blocks: b_idx..b_idx,
                 new_cursor: pos,
             };
         }
@@ -656,6 +717,7 @@ impl DocumentBuffer {
                 | BlockData::DocumentMetadata(_)
                 | BlockData::Image { .. }
                 | BlockData::Video { .. }
+                | BlockData::Transclusion { .. }
         ) {
             return self.delete_block(b_idx, pos);
         }
@@ -671,6 +733,16 @@ impl DocumentBuffer {
         }
 
         if b_idx + 1 >= self.block_count() {
+            return EditOutcome {
+                version: self.version,
+                dirty_blocks: b_idx..b_idx,
+                new_cursor: pos,
+            };
+        }
+
+        let cur_tid = self.block(b_idx).transclusion_id;
+        let next_tid = self.block(b_idx + 1).transclusion_id;
+        if cur_tid != next_tid {
             return EditOutcome {
                 version: self.version,
                 dirty_blocks: b_idx..b_idx,
@@ -727,7 +799,7 @@ impl DocumentBuffer {
     /// in `Text`) immediately after typing a space.
     pub fn try_markdown_prefix_shortcut(&mut self, pos: DocPos) -> Option<EditOutcome> {
         let pos = self.clamp_pos(pos);
-        if pos.offset > 16 {
+        if pos.offset > 16 || self.block(pos.block).transclusion_id.is_some() {
             return None;
         }
         if let Some(outcome) = self.try_scene_heading_prefix_shortcut(pos) {
@@ -790,9 +862,83 @@ impl DocumentBuffer {
             return self.insert_new_blocks_with_undo(0, vec![data], cursor_before, DocPos::ZERO);
         }
         let min_idx = usize::from(self.has_metadata_block());
-        let idx = insert_idx.clamp(min_idx, self.block_count());
+        let idx = self.clamp_gap_outside_transclusions(insert_idx.clamp(min_idx, self.block_count()));
         let cursor_before = self.clamp_pos(cursor_before);
         self.insert_new_blocks_with_undo(idx, vec![data], cursor_before, DocPos::new(idx, 0))
+    }
+
+    /// Returns `true` when replacing `start..end` directly on this parent buffer would mutate an
+    /// interior transcluded block or split a materialized transclusion span across a boundary.
+    ///
+    /// Replacing a full transclusion span (`start <= span.start` at offset 0 through
+    /// `end >= span.end - 1` at end-of-block, such as `Select All` + delete) is allowed and
+    /// cleanly removes the whole transclusion slot from the parent document.
+    fn range_violates_transclusion_boundary(&self, start: DocPos, end: DocPos) -> bool {
+        if self.transclusions.is_empty() {
+            return false;
+        }
+        if start.block == end.block {
+            return self.block(start.block).transclusion_id.is_some();
+        }
+        if let Some((_, span)) = self.transclusion_span_at(start.block) {
+            let covers_head = start.block == span.start && start.offset == 0;
+            let last_in_span = span.end.saturating_sub(1);
+            let covers_tail = end.block > last_in_span
+                || (end.block == last_in_span && end.offset >= self.block_text_len(last_in_span));
+            if !(covers_head && covers_tail) {
+                return true;
+            }
+        }
+        if let Some((_, span)) = self.transclusion_span_at(end.block) {
+            let covers_head = start.block < span.start
+                || (start.block == span.start && start.offset == 0);
+            let last_in_span = span.end.saturating_sub(1);
+            let covers_tail =
+                end.block == last_in_span && end.offset >= self.block_text_len(last_in_span);
+            if !(covers_head && covers_tail) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Clamps a block insertion or drop gap so it never lands strictly inside a contiguous
+    /// materialized transclusion span.
+    pub(super) fn clamp_gap_outside_transclusions(&self, gap: usize) -> usize {
+        if gap == 0 || gap >= self.block_count() || self.transclusions.is_empty() {
+            return gap;
+        }
+        let prev_tid = self.block(gap - 1).transclusion_id;
+        let next_tid = self.block(gap).transclusion_id;
+        if prev_tid.is_some()
+            && prev_tid == next_tid
+            && let Some((_, span)) = self.transclusion_span_at(gap)
+        {
+            return span.end;
+        }
+        gap
+    }
+
+    /// Expands any index belonging to a transclusion slot to include that slot's entire
+    /// contiguous span so moves and deletes preserve contiguity.
+    pub(super) fn expand_indices_for_whole_transclusions(&self, sorted: Vec<usize>) -> Vec<usize> {
+        if self.transclusions.is_empty() || sorted.is_empty() {
+            return sorted;
+        }
+        let mut expanded = Vec::with_capacity(sorted.len());
+        let mut seen_tids: HashSet<u64> = HashSet::new();
+        for idx in sorted {
+            if let Some((tid, span)) = self.transclusion_span_at(idx) {
+                if seen_tids.insert(tid) {
+                    expanded.extend(span);
+                }
+            } else {
+                expanded.push(idx);
+            }
+        }
+        expanded.sort_unstable();
+        expanded.dedup();
+        expanded
     }
 
     /// Replaces the payload of an existing `BlockData::DocumentMetadata` block in place,
@@ -829,6 +975,12 @@ impl DocumentBuffer {
                 new_cursor: self.clamp_pos(cursor_before),
             };
         }
+        if let Some((_, span)) = self.transclusion_span_at(block_idx)
+            && span.len() > 1
+        {
+            let indices: Vec<usize> = span.collect();
+            return self.delete_blocks(&indices, cursor_before);
+        }
         let cursor_before = self.clamp_pos(cursor_before);
         if self.block_count() == 1 {
             return self.splice_blocks_with_undo(SpliceBlocksOp {
@@ -854,6 +1006,7 @@ impl DocumentBuffer {
     pub fn duplicate_block(&mut self, block_idx: usize, cursor_before: DocPos) -> EditOutcome {
         if block_idx >= self.block_count()
             || matches!(self.block(block_idx).data, BlockData::DocumentMetadata(_))
+            || self.block(block_idx).transclusion_id.is_some()
         {
             return EditOutcome {
                 version: self.version,
@@ -874,6 +1027,7 @@ impl DocumentBuffer {
         if block_idx >= self.block_count()
             || target == BlockType::DocumentMetadata
             || matches!(self.block(block_idx).data, BlockData::DocumentMetadata(_))
+            || self.block(block_idx).transclusion_id.is_some()
         {
             return EditOutcome {
                 version: self.version,
@@ -903,7 +1057,29 @@ impl DocumentBuffer {
                 new_cursor: self.clamp_pos(cursor_before),
             };
         }
-        let target = to.clamp(usize::from(has_meta), len - 1);
+        if let Some((_, span)) = self.transclusion_span_at(from)
+            && span.len() > 1
+        {
+            let gap = if to > from { (to + 1).min(len) } else { to };
+            return self.move_block_range(span, gap, cursor_before);
+        }
+        let mut target = to.clamp(usize::from(has_meta), len - 1);
+        if let Some((_, span)) = self.transclusion_span_at(target)
+            && span.len() > 1
+        {
+            let inside = if from < span.start {
+                target < span.end - 1
+            } else {
+                target > span.start
+            };
+            if inside {
+                target = if from < span.start {
+                    span.end - 1
+                } else {
+                    span.start
+                };
+            }
+        }
         if from == target {
             return EditOutcome {
                 version: self.version,
@@ -947,7 +1123,7 @@ impl DocumentBuffer {
         let start = range.start.min(count);
         let end = range.end.min(count).max(start);
         let span = end - start;
-        let gap = target_gap.clamp(usize::from(has_meta), count);
+        let gap = self.clamp_gap_outside_transclusions(target_gap.clamp(usize::from(has_meta), count));
         if span == 0 || (has_meta && start == 0) || (gap >= start && gap <= end) {
             return EditOutcome {
                 version: self.version,
@@ -1019,6 +1195,30 @@ impl DocumentBuffer {
         )
     }
 
+    /// Updates an existing `Transclusion` block (or any block inside its materialized span)
+    /// to point at `target` as one undoable step, preserving the slot's durable `BlockId`.
+    pub fn set_transclusion_block(
+        &mut self,
+        block_idx: usize,
+        target: String,
+        cursor_before: DocPos,
+    ) -> EditOutcome {
+        let mut data = BlockData::Transclusion { target };
+        data.canonicalize();
+        if let Some((tid, span)) = self.transclusion_span_at(block_idx)
+            && span.len() > 1
+        {
+            return self.splice_blocks_with_undo(SpliceBlocksOp {
+                start: span.start,
+                remove_count: span.len(),
+                inserted: vec![SpliceEntry::preserve(tid, data)],
+                cursor_before: self.clamp_pos(cursor_before),
+                cursor_after: DocPos::new(span.start, 0),
+            });
+        }
+        self.replace_single_block(block_idx, data, cursor_before)
+    }
+
     fn replace_single_block(
         &mut self,
         block_idx: usize,
@@ -1033,297 +1233,6 @@ impl DocumentBuffer {
         )
     }
 
-    /// Converts all blocks in `indices` (contiguous or non-contiguous) to `target` in ONE
-    /// atomic undoable operation while preserving every block's durable `BlockId` and annotations.
-    pub fn convert_blocks_type(
-        &mut self,
-        indices: &[usize],
-        target: BlockType,
-        cursor_before: DocPos,
-    ) -> EditOutcome {
-        let mut sorted = self.normalize_block_indices(indices);
-        if self.has_metadata_block() {
-            sorted.retain(|&i| i != 0);
-        }
-        if sorted.is_empty() || target == BlockType::DocumentMetadata {
-            return EditOutcome {
-                version: self.version,
-                dirty_blocks: 0..0,
-                new_cursor: self.clamp_pos(cursor_before),
-            };
-        }
-        let first = sorted[0];
-        let last = sorted[sorted.len() - 1];
-        let selected: HashSet<usize> = sorted.iter().copied().collect();
-        let replacement: Vec<SpliceEntry> = (first..=last)
-            .map(|i| {
-                let b = self.block(i);
-                let data = if selected.contains(&i)
-                    && !matches!(b.data, BlockData::DocumentMetadata(_))
-                {
-                    b.data.converted_to(target)
-                } else {
-                    b.data.clone()
-                };
-                SpliceEntry::preserve(b.id, data)
-            })
-            .collect();
-        self.splice_blocks_with_undo(SpliceBlocksOp {
-            start: first,
-            remove_count: last - first + 1,
-            inserted: replacement,
-            cursor_before: self.clamp_pos(cursor_before),
-            cursor_after: DocPos::new(first, 0),
-        })
-    }
-
-    /// Destructively replaces all targeted `block_indices` (single or multi-block, contiguous or
-    /// non-contiguous) with a single empty `BlockData::DocumentMetadata` block locked at index `0`
-    /// in ONE undoable `SpliceBlocksOp`, preserving any untouched blocks and their durable
-    /// `BlockId`s and annotations.
-    ///
-    /// Enforces the singleton invariant: returns a no-op outcome when `self.has_metadata_block()`
-    /// is already `true` or `block_indices` contains no valid block index.
-    pub fn replace_blocks_with_metadata(
-        &mut self,
-        block_indices: &[usize],
-        cursor_before: DocPos,
-    ) -> EditOutcome {
-        let sorted = self.normalize_block_indices(block_indices);
-        if sorted.is_empty() || self.has_metadata_block() {
-            return EditOutcome {
-                version: self.version,
-                dirty_blocks: 0..0,
-                new_cursor: self.clamp_pos(cursor_before),
-            };
-        }
-        let last = sorted[sorted.len() - 1];
-        let selected: HashSet<usize> = sorted.into_iter().collect();
-        let mut inserted = Vec::with_capacity(last + 2);
-        inserted.push(SpliceEntry::fresh(BlockData::DocumentMetadata(
-            Box::default(),
-        )));
-        for i in 0..=last {
-            if !selected.contains(&i) {
-                let b = self.block(i);
-                inserted.push(SpliceEntry::preserve(b.id, b.data.clone()));
-            }
-        }
-        self.splice_blocks_with_undo(SpliceBlocksOp {
-            start: 0,
-            remove_count: last + 1,
-            inserted,
-            cursor_before: self.clamp_pos(cursor_before),
-            cursor_after: DocPos::ZERO,
-        })
-    }
-
-    /// Deletes all blocks in `indices` (contiguous or non-contiguous) in ONE atomic undoable step.
-    pub fn delete_blocks(&mut self, indices: &[usize], cursor_before: DocPos) -> EditOutcome {
-        let sorted = self.normalize_block_indices(indices);
-        if sorted.is_empty() {
-            return EditOutcome {
-                version: self.version,
-                dirty_blocks: 0..0,
-                new_cursor: self.clamp_pos(cursor_before),
-            };
-        }
-        let cursor_before = self.clamp_pos(cursor_before);
-        if sorted.len() >= self.block_count() {
-            return self.splice_blocks_with_undo(SpliceBlocksOp {
-                start: 0,
-                remove_count: self.block_count(),
-                inserted: vec![SpliceEntry::fresh(BlockData::Text {
-                    text: BlockText::new(),
-                })],
-                cursor_before,
-                cursor_after: DocPos::ZERO,
-            });
-        }
-        let first = sorted[0];
-        let last = sorted[sorted.len() - 1];
-        let selected: HashSet<usize> = sorted.iter().copied().collect();
-        let user_end = self.managed_bibliography_tail_start();
-        let leaves_no_user_blocks = user_end > 0 && (0..user_end).all(|i| selected.contains(&i));
-        let mut kept: Vec<SpliceEntry> =
-            Vec::with_capacity((last - first + 1) + usize::from(leaves_no_user_blocks));
-        if leaves_no_user_blocks {
-            kept.push(SpliceEntry::fresh(BlockData::Text {
-                text: BlockText::new(),
-            }));
-        }
-        kept.extend((first..=last).filter(|i| !selected.contains(i)).map(|i| {
-            let b = self.block(i);
-            SpliceEntry::preserve(b.id, b.data.clone())
-        }));
-        let next_count = self.block_count() - sorted.len() + usize::from(leaves_no_user_blocks);
-        let next_b = if leaves_no_user_blocks {
-            0
-        } else {
-            first.min(next_count.saturating_sub(1))
-        };
-        self.splice_blocks_with_undo(SpliceBlocksOp {
-            start: first,
-            remove_count: last - first + 1,
-            inserted: kept,
-            cursor_before,
-            cursor_after: DocPos::new(next_b, 0),
-        })
-    }
-
-    fn managed_bibliography_tail_start(&self) -> usize {
-        let mut end = self.block_count();
-        while end > 0
-            && matches!(
-                self.block(end - 1).data,
-                BlockData::BibliographyEntry { .. }
-            )
-        {
-            end -= 1;
-        }
-        if end < self.block_count()
-            && end > 0
-            && crate::markdown::is_managed_bibliography_heading(self, end - 1)
-        {
-            end -= 1;
-        }
-        end
-    }
-
-    /// Duplicates all blocks in `indices`, inserting the copies right after the last selected
-    /// block in ONE atomic undoable step.
-    pub fn duplicate_blocks(&mut self, indices: &[usize], cursor_before: DocPos) -> EditOutcome {
-        let sorted = self.normalize_block_indices(indices);
-        if sorted.is_empty() {
-            return EditOutcome {
-                version: self.version,
-                dirty_blocks: 0..0,
-                new_cursor: self.clamp_pos(cursor_before),
-            };
-        }
-        let insert_at = sorted[sorted.len() - 1] + 1;
-        let copies: Vec<BlockData> = sorted
-            .iter()
-            .filter_map(|&i| {
-                let data = &self.block(i).data;
-                (!matches!(data, BlockData::DocumentMetadata(_))).then(|| data.clone())
-            })
-            .collect();
-        if copies.is_empty() {
-            return EditOutcome {
-                version: self.version,
-                dirty_blocks: 0..0,
-                new_cursor: self.clamp_pos(cursor_before),
-            };
-        }
-        self.insert_new_blocks_with_undo(
-            insert_at,
-            copies,
-            self.clamp_pos(cursor_before),
-            DocPos::new(insert_at, 0),
-        )
-    }
-
-    /// Moves a group of selected blocks `indices` to gap index `target_gap` (`0..=block_count()`)
-    /// preserving their relative order, durable `BlockId`s, generations, heights, and stored
-    /// annotations in ONE atomic undoable step.
-    pub fn move_blocks(
-        &mut self,
-        indices: &[usize],
-        target_gap: usize,
-        cursor_before: DocPos,
-    ) -> EditOutcome {
-        let has_meta = self.has_metadata_block();
-        let mut sorted = self.normalize_block_indices(indices);
-        if has_meta {
-            sorted.retain(|&i| i != 0);
-        }
-        let len = self.block_count();
-        if sorted.is_empty() || len <= 1 {
-            return EditOutcome {
-                version: self.version,
-                dirty_blocks: 0..0,
-                new_cursor: self.clamp_pos(cursor_before),
-            };
-        }
-        let gap = target_gap.clamp(usize::from(has_meta), len);
-        if sorted.len() == 1 {
-            let from = sorted[0];
-            if gap == from || gap == from + 1 {
-                return EditOutcome {
-                    version: self.version,
-                    dirty_blocks: 0..0,
-                    new_cursor: self.clamp_pos(cursor_before),
-                };
-            }
-            let target = if gap > from + 1 { gap - 1 } else { gap };
-            return self.move_block(from, target, cursor_before);
-        }
-
-        let selected: HashSet<usize> = sorted.iter().copied().collect();
-        let min_span = sorted[0].min(gap);
-        let max_span_excl = (sorted[sorted.len() - 1] + 1).max(gap).min(len);
-        if min_span >= max_span_excl {
-            return EditOutcome {
-                version: self.version,
-                dirty_blocks: 0..0,
-                new_cursor: self.clamp_pos(cursor_before),
-            };
-        }
-
-        let mut moved_offsets = Vec::with_capacity(sorted.len());
-        let mut before_gap = Vec::new();
-        let mut after_gap = Vec::new();
-        for i in min_span..max_span_excl {
-            let rel = i - min_span;
-            if selected.contains(&i) {
-                moved_offsets.push(rel);
-            } else if i < gap {
-                before_gap.push(rel);
-            } else {
-                after_gap.push(rel);
-            }
-        }
-        let new_first = min_span + before_gap.len();
-        let mut from_offsets = Vec::with_capacity(max_span_excl - min_span);
-        from_offsets.extend(before_gap);
-        from_offsets.extend(moved_offsets);
-        from_offsets.extend(after_gap);
-
-        if from_offsets.iter().enumerate().all(|(dst, &src)| dst == src) {
-            return EditOutcome {
-                version: self.version,
-                dirty_blocks: 0..0,
-                new_cursor: self.clamp_pos(cursor_before),
-            };
-        }
-
-        self.permute_span_with_undo(
-            min_span,
-            from_offsets,
-            self.clamp_pos(cursor_before),
-            DocPos::new(new_first, 0),
-        )
-    }
-
-    /// Applies a batch of non-overlapping intra-block text replacements in ONE atomic undoable
-    /// step. Callers must pass `(block_idx, byte_range, replacement)` tuples ordered in reverse
-    /// `(block_idx, byte_range.start)` order so earlier byte offsets stay valid as edits run.
-    pub fn apply_text_replacements(
-        &mut self,
-        replacements: &[(usize, Range<usize>, String)],
-        cursor_before: DocPos,
-    ) -> EditOutcome {
-        self.apply_text_replacements_and_upsert_metadata(replacements, None, cursor_before)
-    }
-
-    fn normalize_block_indices(&self, indices: &[usize]) -> Vec<usize> {
-        let len = self.block_count();
-        let mut sorted: Vec<usize> = indices.iter().copied().filter(|&i| i < len).collect();
-        sorted.sort_unstable();
-        sorted.dedup();
-        sorted
-    }
 }
 
 fn match_text_prefix_shortcut(prefix: &str) -> Option<(BlockType, usize)> {

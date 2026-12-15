@@ -166,6 +166,7 @@ pub(super) fn hit_test_pos_in_tab(
             | BlockData::DocumentMetadata(_)
             | BlockData::Image { .. }
             | BlockData::Video { .. }
+            | BlockData::Transclusion { .. }
             | BlockData::BibliographyEntry { .. }
     ) {
         return DocPos::new(block_idx, 0);
@@ -670,6 +671,7 @@ mod tests {
             media: VisibleMediaSnapshot {
                 images: Arc::from([]),
                 videos: Arc::from([]),
+                transclusions: Arc::from([]),
                 metadata: None,
             },
             ime_preedit: None,

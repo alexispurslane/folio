@@ -127,7 +127,8 @@ pub fn effective_block_typography(
         | BlockData::Latex { .. }
         | BlockData::Table { .. }
         | BlockData::Image { .. }
-        | BlockData::Video { .. } => None,
+        | BlockData::Video { .. }
+        | BlockData::Transclusion { .. } => None,
     }
 }
 

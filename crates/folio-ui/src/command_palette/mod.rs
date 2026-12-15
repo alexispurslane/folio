@@ -145,6 +145,7 @@ pub enum PaletteCommandId {
     InsertHorizontalRule,
     InsertImage,
     InsertVideo,
+    InsertTransclusion,
     InsertDocumentMetadata,
     OpenUnicodePicker,
 
@@ -629,6 +630,9 @@ fn block_or_file_message(id: PaletteCommandId, ctx: &PaletteContext) -> Option<M
         }
         PaletteCommandId::InsertImage => Message::InsertBlockType(p, b + 1, BlockType::Image),
         PaletteCommandId::InsertVideo => Message::InsertBlockType(p, b + 1, BlockType::Video),
+        PaletteCommandId::InsertTransclusion => {
+            Message::InsertBlockType(p, b + 1, BlockType::Transclusion)
+        }
         PaletteCommandId::InsertDocumentMetadata => Message::OpenOrInsertDocumentMetadata,
         PaletteCommandId::OpenUnicodePicker => Message::UnicodePicker(
             crate::unicode_picker::UnicodePickerAction::Open,

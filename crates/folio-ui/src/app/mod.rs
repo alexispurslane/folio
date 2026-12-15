@@ -40,6 +40,8 @@ mod substack_wizard_view;
 mod test_helpers;
 mod test_oracles;
 mod titlebar;
+mod transclusion_edit;
+mod transclusion_ops;
 mod unicode_picker_ops;
 mod update;
 mod update_actions;
@@ -51,7 +53,7 @@ mod workspace_view;
 
 pub use app_state::{
     CitationsUiState, FixAllProgressState, FolioBootConfig, FolioUiSnapshot, HoverState,
-    OverlaySnapshot, PaneSnapshot,
+    OverlaySnapshot, PaneSnapshot, TransclusionExpansionSnapshot,
 };
 pub use autosave_ops::{
     STATUS_AUTOSAVE_INDICATOR_ID, autosave_deadline_stream_with, remaining_autosave_wait_ms,
@@ -167,6 +169,7 @@ pub use settings_view::{
     AlignmentChoice, FocusDimmingChoice, FontChoice, HeadingAlignmentChoice, KeymapChoice,
     PlacementChoice, RasterChoice, StyleChoice, ThemeChoice,
 };
+pub use transclusion_ops::{TransclusionPickerOverride, transclusion_change_button_id};
 pub use video_ops::VideoPlayerAction;
 pub use widgets::{ShortcutContext, ShortcutDispatch, ShortcutOverlayState, map_global_shortcut};
 pub use worker_events::{
@@ -295,7 +298,7 @@ pub(super) struct BlockDragState {
     pub(super) start_window_y: f32,
     pub(super) moved: bool,
     pub(super) drop_idx: usize,
-    pub(super) drop_indicator_y: Option<f32>,
+    pub(super) drop_indicator: Option<crate::render_list::DropIndicator>,
 }
 
 /// Floating block-type inserter popover opened from a hover `+` bar (`insert_at` in `0..=block_count`).
@@ -442,6 +445,7 @@ pub struct FolioApp {
     pub(super) media: MediaState,
     pub(super) font_preview_lru: FontPreviewCache,
     pub(super) block_picker_ranked_cache: Vec<folio_core::BlockType>,
+    pub(super) transclusion_targets: HashMap<PathBuf, app_state::BackgroundTransclusionTarget>,
     pub citations_ui: CitationsUiState,
     pub(super) atproto_ui: AtprotoUiState,
     pub(super) substack_ui: SubstackUiState,

@@ -72,7 +72,7 @@ pub fn execute_extended_action(
             block_slot,
             pos_kind,
             snippet_idx,
-        } => execute_smart_quote_typing(app, model, *block_slot, *pos_kind, *snippet_idx),
+        } => execute_smart_quote_typing(app, model, harness, (*block_slot, *pos_kind, *snippet_idx)),
         UiAction::CorruptSidecarOnDisk { fixture_slot } => {
             execute_corrupt_sidecar_on_disk(app, model, harness, *fixture_slot);
         }
@@ -391,7 +391,11 @@ fn execute_video_fixture_action(
             } else {
                 format!("<video src=\"{clip_str}\" title=\"{caption}\" controls></video>")
             };
-            app.insert_video_block_in_active_pane(after_idx, caption, &clip_str);
+            let tree_after = model
+                .logical_to_tree_block_span(after_idx)
+                .end
+                .saturating_sub(1);
+            app.insert_video_block_in_active_pane(tree_after, caption, &clip_str);
             let _ = model
                 .active_doc_mut()
                 .insert_block(after_idx, BlockType::Video, &expected_md);
@@ -415,8 +419,9 @@ fn execute_video_fixture_action(
             } else {
                 " title=\"Take B\""
             };
-            app.edit_block_raw_transient(vid_idx, insert_at, suffix);
-            app.commit_active_transient_edit(vid_idx);
+            let tree_vid = model.logical_to_tree_block_idx(vid_idx);
+            app.edit_block_raw_transient(tree_vid, insert_at, suffix);
+            app.commit_active_transient_edit(tree_vid);
             let mut updated = cur_text;
             updated.insert_str(insert_at, suffix);
             let before = model.active_doc().blocks.clone();
@@ -428,15 +433,16 @@ fn execute_video_fixture_action(
             let Some(vid_idx) = find_video_block_index(model, block_slot) else {
                 return;
             };
+            let tree_vid = model.logical_to_tree_block_idx(vid_idx);
             app.inject_loaded_video_for_tests(&clip_str, loaded.clone());
             let before_playing = app
-                .active_video_session_state(vid_idx)
+                .active_video_session_state(tree_vid)
                 .is_some_and(|(p, _, _)| p);
             let _ = app.update(Message::VideoPlayer(VideoPlayerAction::TogglePlay {
                 pane_id,
-                block_idx: vid_idx,
+                block_idx: tree_vid,
             }));
-            if let Some((after_playing, _, _)) = app.active_video_session_state(vid_idx) {
+            if let Some((after_playing, _, _)) = app.active_video_session_state(tree_vid) {
                 assert_eq!(
                     after_playing, !before_playing,
                     "TogglePlay must flip video playback state"
@@ -453,14 +459,15 @@ fn execute_video_fixture_action(
             let Some(vid_idx) = find_video_block_index(model, block_slot) else {
                 return;
             };
+            let tree_vid = model.logical_to_tree_block_idx(vid_idx);
             app.inject_loaded_video_for_tests(&clip_str, loaded.clone());
             let target_secs = f64::from(tenths) * 0.1;
             let _ = app.update(Message::VideoPlayer(VideoPlayerAction::Seek {
                 pane_id,
-                block_idx: vid_idx,
+                block_idx: tree_vid,
                 position_secs: target_secs,
             }));
-            if let Some((_, _, pos)) = app.active_video_session_state(vid_idx) {
+            if let Some((_, _, pos)) = app.active_video_session_state(tree_vid) {
                 assert!(
                     (0.0..=loaded.meta.duration_secs + 0.05).contains(&pos),
                     "seek position {pos} out of bounds [0.0, {}]",
@@ -472,15 +479,16 @@ fn execute_video_fixture_action(
             let Some(vid_idx) = find_video_block_index(model, block_slot) else {
                 return;
             };
+            let tree_vid = model.logical_to_tree_block_idx(vid_idx);
             app.inject_loaded_video_for_tests(&clip_str, loaded.clone());
             let before_muted = app
-                .active_video_session_state(vid_idx)
+                .active_video_session_state(tree_vid)
                 .is_some_and(|(_, m, _)| m);
             let _ = app.update(Message::VideoPlayer(VideoPlayerAction::ToggleMute {
                 pane_id,
-                block_idx: vid_idx,
+                block_idx: tree_vid,
             }));
-            if let Some((_, after_muted, _)) = app.active_video_session_state(vid_idx) {
+            if let Some((_, after_muted, _)) = app.active_video_session_state(tree_vid) {
                 assert_eq!(
                     after_muted, !before_muted,
                     "ToggleMute must flip video mute state"
@@ -494,7 +502,8 @@ fn execute_video_fixture_action(
             let Some(vid_idx) = find_video_block_index(model, block_slot) else {
                 return;
             };
-            let _ = app.update(Message::BlockMenuDelete(pane_id, vid_idx));
+            let tree_vid = model.logical_to_tree_block_idx(vid_idx);
+            let _ = app.update(Message::BlockMenuDelete(pane_id, tree_vid));
             let _ = model.active_doc_mut().delete_blocks(&[vid_idx]);
             model.sync_search_after_context_change(model.search.focused_idx);
         }
@@ -638,6 +647,7 @@ fn execute_selection_format_action(
     let doc_id = model.active_doc_id();
     let uid = block.uid;
     let text = block.text.clone();
+    let tree_idx = model.logical_to_tree_block_idx(b_idx);
 
     match op {
         SelectionFormatOpKind::Bold
@@ -655,8 +665,8 @@ fn execute_selection_format_action(
             };
             if let Some((in_s, in_e)) = find_wrapped_word(&text, open, close) {
                 app.set_active_cursor_and_mark(
-                    DocPos::new(b_idx, in_e),
-                    Some(DocPos::new(b_idx, in_s)),
+                    DocPos::new(tree_idx, in_e),
+                    Some(DocPos::new(tree_idx, in_s)),
                 );
                 let _ = app.update(Message::SelectionFormat(SelectionFormatAction::Toggle(
                     kind,
@@ -669,8 +679,8 @@ fn execute_selection_format_action(
                     .replace_single_block_range(b_idx, outer_s..outer_e, &inner);
             } else if let Some((w_s, w_e)) = find_clean_ascii_word(&text) {
                 app.set_active_cursor_and_mark(
-                    DocPos::new(b_idx, w_e),
-                    Some(DocPos::new(b_idx, w_s)),
+                    DocPos::new(tree_idx, w_e),
+                    Some(DocPos::new(tree_idx, w_s)),
                 );
                 let _ = app.update(Message::SelectionFormat(SelectionFormatAction::Toggle(
                     kind,
@@ -689,8 +699,8 @@ fn execute_selection_format_action(
             };
             let url = FORMAT_LINK_URLS[url_slot % FORMAT_LINK_URLS.len()];
             app.set_active_cursor_and_mark(
-                DocPos::new(b_idx, w_e),
-                Some(DocPos::new(b_idx, w_s)),
+                DocPos::new(tree_idx, w_e),
+                Some(DocPos::new(tree_idx, w_s)),
             );
             let _ = app.update(Message::SelectionFormat(
                 SelectionFormatAction::OpenLinkEditor,
@@ -709,8 +719,8 @@ fn execute_selection_format_action(
                 return;
             };
             app.set_active_cursor_and_mark(
-                DocPos::new(b_idx, l_e),
-                Some(DocPos::new(b_idx, l_s)),
+                DocPos::new(tree_idx, l_e),
+                Some(DocPos::new(tree_idx, l_s)),
             );
             let _ = app.update(Message::SelectionFormat(SelectionFormatAction::RemoveLink));
             let label = text[l_s..l_e].to_owned();
@@ -749,20 +759,22 @@ fn execute_block_export_action(
                 .iter()
                 .position(|b| b.kind == BlockType::Table)
             {
-                idx
+                model.logical_to_tree_block_idx(idx)
             } else {
                 let insert_at = model.active_doc().blocks.len();
+                let tree_insert_at = model.logical_to_tree_gap_idx(insert_at);
                 let _ = app.update(Message::InsertBlockType(
                     pane_id,
-                    insert_at,
+                    tree_insert_at,
                     BlockType::Table,
                 ));
                 model.record_block_type_usage(BlockType::Table);
                 let after = insert_at.saturating_sub(1);
-                model
+                let logical_idx = model
                     .active_doc_mut()
                     .insert_block(after, BlockType::Table, "| Column 1 | Column 2 |\n|  |  |")
-                    .block
+                    .block;
+                model.logical_to_tree_block_idx(logical_idx)
             }
         }
         BlockExportKind::Bibliography => {
@@ -947,7 +959,8 @@ fn execute_start_and_cancel_replace_all(
         AsyncCancelMode::InterleavedEdit => {
             if model.active_doc().blocks[0].is_text_editable() {
                 let doc_id = model.active_doc_id();
-                app.type_in_block_at(0, 0, "z");
+                let tree_idx = model.logical_to_tree_block_idx(0);
+                app.type_in_block_at(tree_idx, 0, "z");
                 if let Some((uid, range)) = model.active_doc_mut().type_in_block(0, 0, "z") {
                     model
                         .search
@@ -1002,7 +1015,8 @@ fn execute_start_and_cancel_spell_fix_all(
                 .position(|b| b.is_text_editable())
             {
                 let doc_id = model.active_doc_id();
-                app.type_in_block_at(b_idx, 0, "q");
+                let tree_idx = model.logical_to_tree_block_idx(b_idx);
+                app.type_in_block_at(tree_idx, 0, "q");
                 if let Some((uid, range)) = model.active_doc_mut().type_in_block(b_idx, 0, "q") {
                     model
                         .search
@@ -1029,10 +1043,10 @@ fn execute_start_and_cancel_spell_fix_all(
 fn execute_smart_quote_typing(
     app: &mut FolioApp,
     model: &mut ReferenceUiModel,
-    block_slot: usize,
-    pos_kind: BlockOffsetPos,
-    snippet_idx: usize,
+    harness: &StepHarness<'_, '_>,
+    target: (usize, BlockOffsetPos, usize),
 ) {
+    let (block_slot, pos_kind, snippet_idx) = target;
     let user_len = model.active_doc().blocks.len();
     if user_len == 0 {
         return;
@@ -1042,10 +1056,28 @@ fn execute_smart_quote_typing(
     if !block.is_text_editable() {
         return;
     }
-    let offset = pos_kind.byte_offset(&block.text);
+    let mut cur_offset = pos_kind.byte_offset(&block.text);
     let snippet = SMART_QUOTE_SNIPPETS[snippet_idx % SMART_QUOTE_SNIPPETS.len()];
+    if block.kind == BlockType::Text && snippet.starts_with(' ') {
+        let prefix = &block.text[..cur_offset];
+        let triggers_block_shortcut = matches!(
+            prefix,
+            "-" | "*" | "+" | ">" | "#" | "##" | "###" | "####" | "#####" | "######"
+        ) || (prefix.len() >= 2
+            && prefix.ends_with('.')
+            && prefix[..prefix.len() - 1]
+                .bytes()
+                .all(|b| b.is_ascii_digit()));
+        if triggers_block_shortcut {
+            cur_offset = 0;
+        }
+    }
     let smart_quotes = model.settings.writing.smart_quotes;
-    app.set_active_cursor_and_mark(DocPos::new(b_idx, offset), None);
+    let tree_idx = model.logical_to_tree_block_idx(b_idx);
+    app.set_active_cursor_and_mark(DocPos::new(tree_idx, cur_offset), None);
+    let doc_id = model.active_doc_id();
+    let sync_per_char = !model.search.pattern.is_empty();
+    let mut ch_buf = [0u8; 4];
     for ch in snippet.chars() {
         let stroke = if ch == ' ' {
             KeyStroke::new(Key::Space, Modifiers::NONE)
@@ -1053,12 +1085,29 @@ fn execute_smart_quote_typing(
             KeyStroke::plain(ch)
         };
         app.dispatch_editor_key_stroke(stroke);
+        if sync_per_char {
+            harness.sub_driver.borrow_mut().settle_workers(app);
+            let ch_str = ch.encode_utf8(&mut ch_buf);
+            if let Some((uid, edits)) =
+                model
+                    .active_doc_mut()
+                    .type_smart_snippet(b_idx, cur_offset, ch_str, smart_quotes)
+            {
+                for (range, new_len) in edits {
+                    cur_offset = range.start + new_len;
+                    model
+                        .search
+                        .adjust_ignores_for_block_edit(doc_id, uid, range, new_len);
+                }
+                model.sync_search_after_context_change(model.search.focused_idx);
+            }
+        }
     }
-    let doc_id = model.active_doc_id();
-    if let Some((uid, edits)) =
-        model
-            .active_doc_mut()
-            .type_smart_snippet(b_idx, offset, snippet, smart_quotes)
+    if !sync_per_char
+        && let Some((uid, edits)) =
+            model
+                .active_doc_mut()
+                .type_smart_snippet(b_idx, cur_offset, snippet, smart_quotes)
     {
         for (range, new_len) in edits {
             model
@@ -1142,7 +1191,8 @@ fn execute_concurrent_edit_before_writeback_drain(
     let offset = model.active_doc().blocks[b_idx].text.len();
 
     // 1. First edit kicks background height/citation workers without draining writebacks.
-    app.type_in_block_at(b_idx, offset, snippet);
+    let tree_idx = model.logical_to_tree_block_idx(b_idx);
+    app.type_in_block_at(tree_idx, offset, snippet);
     let doc_id = model.active_doc_id();
     if let Some((uid, range)) = model
         .active_doc_mut()

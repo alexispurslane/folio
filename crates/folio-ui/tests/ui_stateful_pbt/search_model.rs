@@ -175,6 +175,7 @@ impl ModelSearchState {
             | BlockType::DocumentMetadata
             | BlockType::Image
             | BlockType::Video
+            | BlockType::Transclusion
             | BlockType::BibliographyEntry => return false,
         };
         (mask.bits() & bit) != 0
@@ -207,6 +208,7 @@ impl ModelSearchState {
                 | BlockType::DocumentMetadata
                 | BlockType::Image
                 | BlockType::Video
+                | BlockType::Transclusion
                 | BlockType::BibliographyEntry
         )
     }
@@ -237,7 +239,8 @@ impl ModelSearchState {
 
         let mut out = Vec::new();
         for (block_idx, block) in blocks.iter().enumerate() {
-            if !Self::is_searchable_kind(block.kind)
+            if block.transcluded
+                || !Self::is_searchable_kind(block.kind)
                 || !Self::mask_matches_block_type(self.block_kind_mask, block.kind)
             {
                 continue;

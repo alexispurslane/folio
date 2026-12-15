@@ -388,7 +388,7 @@ fn canvas_motion_params_emits_landing_tick_and_interpolated_caret_without_shifti
         show_page_breaks: false,
         ime_preedit: None,
         show_caret: true,
-        drop_indicator_y: None,
+        drop_indicator: None,
         dragging_block: None,
         selected_blocks: BTreeSet::new(),
         image_dimensions: HashMap::new(),
@@ -398,6 +398,7 @@ fn canvas_motion_params_emits_landing_tick_and_interpolated_caret_without_shifti
         metadata_card_height_px: 0.0,
         screenplay_page_breaks: None,
         motion: CanvasMotionParams::default(),
+        transclusion: Default::default(),
     };
     let baseline = build_document_frame(
         &mut doc,

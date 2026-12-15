@@ -87,6 +87,8 @@ pub struct ModelBlock {
     pub dual: bool,
     pub annotations: BlockAnnotations,
     pub metadata: Option<DocumentMetadata>,
+    /// True when this block was materialized from a resolved transclusion target.
+    pub transcluded: bool,
 }
 
 fn canonicalize_model_latex(tex: &str) -> String {
@@ -112,6 +114,7 @@ impl ModelBlock {
             dual: false,
             annotations: BlockAnnotations::default(),
             metadata: (kind == BlockType::DocumentMetadata).then(DocumentMetadata::default),
+            transcluded: false,
         };
         blk.canonicalize();
         blk
@@ -139,6 +142,7 @@ impl ModelBlock {
             }
             BlockType::Image
             | BlockType::Video
+            | BlockType::Transclusion
             | BlockType::Table
             | BlockType::DocumentMetadata => {}
             _ => {
@@ -157,6 +161,7 @@ impl ModelBlock {
             dual: false,
             annotations: BlockAnnotations::default(),
             metadata: Some(meta),
+            transcluded: false,
         }
     }
 
@@ -182,6 +187,7 @@ impl ModelBlock {
                 | BlockType::Table
                 | BlockType::Image
                 | BlockType::Video
+                | BlockType::Transclusion
         )
     }
 
@@ -243,6 +249,7 @@ impl ModelBlock {
                 | BlockType::Table
                 | BlockType::Image
                 | BlockType::Video
+                | BlockType::Transclusion
                 | BlockType::BibliographyEntry
         )
     }
@@ -260,8 +267,11 @@ impl ModelBlock {
     }
 
     pub fn word_count(&self) -> usize {
+        if self.transcluded {
+            return 0;
+        }
         match self.kind {
-            BlockType::Divider | BlockType::DocumentMetadata => 0,
+            BlockType::Divider | BlockType::DocumentMetadata | BlockType::Transclusion => 0,
             BlockType::Table => self
                 .text
                 .lines()
@@ -273,8 +283,14 @@ impl ModelBlock {
     }
 
     pub fn is_non_empty(&self) -> bool {
+        if self.transcluded {
+            return false;
+        }
         match self.kind {
-            BlockType::Divider | BlockType::DocumentMetadata | BlockType::Table => true,
+            BlockType::Divider
+            | BlockType::DocumentMetadata
+            | BlockType::Table
+            | BlockType::Transclusion => true,
             BlockType::Image => {
                 // Image editable text is `![alt](path)`.
                 self.text != "![]()"
@@ -572,6 +588,25 @@ impl ModelDoc {
         self.redo_indices.clear();
     }
 
+    /// Updates an existing `Transclusion` block's target path while preserving its `uid` and annotations.
+    pub fn set_transclusion_target(&mut self, block_idx: usize, target: &str) -> bool {
+        if block_idx >= self.blocks.len() {
+            return false;
+        }
+        let before = self.blocks.clone();
+        let uid = self.blocks[block_idx].uid;
+        let ann = self.blocks[block_idx].annotations.clone();
+        let clean = target
+            .replace("\r\n", " ")
+            .replace(['\r', '\n'], " ")
+            .replace("]]", "");
+        let formatted = format!("![[{}]]", clean.trim());
+        self.blocks[block_idx] =
+            ModelBlock::with_uid(uid, BlockType::Transclusion, formatted).with_annotations(ann);
+        self.record_mutation(before);
+        true
+    }
+
     pub fn type_in_block(
         &mut self,
         block_idx: usize,
@@ -649,6 +684,7 @@ impl ModelDoc {
                 | BlockType::DocumentMetadata
                 | BlockType::Image
                 | BlockType::Video
+                | BlockType::Transclusion
                 | BlockType::BibliographyEntry
         ) {
             let empty = self.empty_text_block();
@@ -940,6 +976,7 @@ impl ModelDoc {
                 | BlockType::DocumentMetadata
                 | BlockType::Image
                 | BlockType::Video
+                | BlockType::Transclusion
         )
             || (matches!(cur.kind, BlockType::Code | BlockType::Latex) && cur.text.is_empty())
         {
@@ -2214,6 +2251,29 @@ pub struct ModelBootState {
     pub cli_path: Option<PathBuf>,
 }
 
+fn push_materialized_transclusion_blocks(
+    mat_blocks: &mut Vec<ModelBlock>,
+    blk: &ModelBlock,
+    children: &[(BlockType, String)],
+) {
+    if children.is_empty() {
+        let mut empty = ModelBlock::with_uid(blk.uid, BlockType::Text, "");
+        empty.transcluded = true;
+        empty.annotations = blk.annotations.clone();
+        mat_blocks.push(empty);
+        return;
+    }
+    for (i, (ck, ct)) in children.iter().enumerate() {
+        let uid = if i == 0 { blk.uid } else { 0 };
+        let mut mb = ModelBlock::with_uid(uid, *ck, ct.clone());
+        mb.transcluded = true;
+        if i == 0 {
+            mb.annotations = blk.annotations.clone();
+        }
+        mat_blocks.push(mb);
+    }
+}
+
 impl ReferenceUiModel {
     pub fn boot(
         initial_settings: AppSettings,
@@ -2406,6 +2466,168 @@ impl ReferenceUiModel {
     pub fn active_doc_mut(&mut self) -> &mut ModelDoc {
         let id = self.active_doc_id();
         self.docs.get_mut(&id).expect("active model doc exists")
+    }
+
+    /// Returns all `doc_id`s currently open in at least one live workspace tab.
+    pub fn live_open_doc_ids(&self) -> BTreeSet<usize> {
+        self.layout
+            .panes()
+            .into_iter()
+            .flat_map(|p| p.tabs)
+            .filter_map(|tab_id| self.tab_docs.get(&tab_id).copied())
+            .collect()
+    }
+
+    /// Updates a disk file's modeled content after an external file mutation.
+    pub fn update_disk_file(&mut self, path: PathBuf, blocks: Vec<ModelBlock>) {
+        let rev = self.next_disk_rev;
+        self.next_disk_rev += 1;
+        self.disk_files.insert(
+            path,
+            DiskFileContent {
+                blocks,
+                content_rev: rev,
+            },
+        );
+    }
+
+    /// Independent naive single-level transclusion oracle for the active document.
+    ///
+    /// Resolves each `BlockType::Transclusion` block against saved `self.disk_files` (never
+    /// unsaved edits in another tab), rejecting any target that contains a `BlockType::Transclusion`
+    /// block with `TransclusionStatus::NestedTransclusion`.
+    pub fn expected_active_doc_materialized(
+        &self,
+        expected_full_blocks: &[ModelBlock],
+    ) -> (
+        Vec<ModelBlock>,
+        Vec<(usize, folio_ui::app::TransclusionExpansionSnapshot)>,
+    ) {
+        let active = self.active_doc();
+        let base_dir = active.path.as_deref().and_then(std::path::Path::parent);
+        let mut mat_blocks = Vec::with_capacity(expected_full_blocks.len());
+        let mut transclusions = Vec::new();
+        for blk in expected_full_blocks {
+            if blk.kind != BlockType::Transclusion {
+                mat_blocks.push(blk.clone());
+                continue;
+            }
+            let span_start = mat_blocks.len();
+            let target =
+                folio_core::parse_transclusion_markdown(blk.text.trim()).unwrap_or_default();
+            let resolved = self.resolve_model_transclusion_target(&target, base_dir);
+            match &resolved {
+                Ok(children) => push_materialized_transclusion_blocks(&mut mat_blocks, blk, children),
+                Err(_) => mat_blocks.push(blk.clone()),
+            }
+            transclusions.push((span_start, resolved));
+        }
+        (mat_blocks, transclusions)
+    }
+
+    /// Maps a logical parent block index in `self.active_doc().blocks` to its materialized
+    /// `BlockSumTree` index in `DocumentBuffer`.
+    pub fn logical_to_tree_block_idx(&self, logical_idx: usize) -> usize {
+        let active = self.active_doc();
+        let base_dir = active.path.as_deref().and_then(std::path::Path::parent);
+        let mut tree_idx = 0usize;
+        for blk in active.blocks.iter().take(logical_idx) {
+            if blk.kind == BlockType::Transclusion {
+                let target =
+                    folio_core::parse_transclusion_markdown(blk.text.trim()).unwrap_or_default();
+                let span_len = match self.resolve_model_transclusion_target(&target, base_dir) {
+                    Ok(children) => children.len().max(1),
+                    Err(_) => 1,
+                };
+                tree_idx += span_len;
+            } else {
+                tree_idx += 1;
+            }
+        }
+        tree_idx
+    }
+
+    /// Maps a logical insertion/drag gap (`0..=active_doc().blocks.len()`) to its materialized
+    /// `BlockSumTree` gap index.
+    pub fn logical_to_tree_gap_idx(&self, logical_gap: usize) -> usize {
+        self.logical_to_tree_block_idx(logical_gap)
+    }
+
+    /// Maps a logical parent block index in `self.active_doc().blocks` to its full materialized
+    /// `BlockSumTree` span (`start..end`). Non-transclusion blocks have length `1`.
+    pub fn logical_to_tree_block_span(&self, logical_idx: usize) -> std::ops::Range<usize> {
+        let start = self.logical_to_tree_block_idx(logical_idx);
+        let end = self.logical_to_tree_block_idx(logical_idx + 1);
+        start..end.max(start + 1)
+    }
+
+    /// Maps a materialized `BlockSumTree` index back to its logical index in
+    /// `self.active_doc().blocks`, returning `None` for interior materialized transclusion blocks.
+    pub fn tree_to_logical_block_idx(&self, tree_idx: usize) -> Option<usize> {
+        let active = self.active_doc();
+        let base_dir = active.path.as_deref().and_then(std::path::Path::parent);
+        let mut cur = 0usize;
+        for (logical_idx, blk) in active.blocks.iter().enumerate() {
+            if blk.kind == BlockType::Transclusion {
+                let target =
+                    folio_core::parse_transclusion_markdown(blk.text.trim()).unwrap_or_default();
+                let span_len = match self.resolve_model_transclusion_target(&target, base_dir) {
+                    Ok(children) => children.len().max(1),
+                    Err(_) => 1,
+                };
+                if tree_idx >= cur && tree_idx < cur + span_len {
+                    return None;
+                }
+                cur += span_len;
+            } else {
+                if tree_idx == cur {
+                    return Some(logical_idx);
+                }
+                cur += 1;
+            }
+        }
+        None
+    }
+
+    fn resolve_model_transclusion_target(
+        &self,
+        target: &str,
+        base_dir: Option<&std::path::Path>,
+    ) -> Result<Vec<(BlockType, String)>, folio_core::TransclusionStatus> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return Err(folio_core::TransclusionStatus::Unconfigured);
+        }
+        let Some(resolved_path) = folio_core::resolve_transclusion_path(trimmed, base_dir) else {
+            return Err(folio_core::TransclusionStatus::Missing {
+                target: trimmed.to_owned(),
+            });
+        };
+        let target_key = AutosaveModelKey::for_normalized_path(&resolved_path);
+
+        let target_blocks: Option<&[ModelBlock]> = self
+            .disk_files
+            .iter()
+            .find(|(p, _)| AutosaveModelKey::for_normalized_path(p) == target_key)
+            .map(|(_, content)| content.blocks.as_slice());
+
+        let Some(blocks) = target_blocks else {
+            return Err(folio_core::TransclusionStatus::Missing {
+                target: trimmed.to_owned(),
+            });
+        };
+        if blocks.iter().any(|b| b.kind == BlockType::Transclusion) {
+            return Err(folio_core::TransclusionStatus::NestedTransclusion {
+                target: trimmed.to_owned(),
+            });
+        }
+        let expanded = blocks
+            .iter()
+            .filter(|b| b.kind != BlockType::DocumentMetadata)
+            .take(folio_core::DEFAULT_MAX_TRANSCLUSION_BLOCKS)
+            .map(|b| (b.kind, b.text.clone()))
+            .collect();
+        Ok(expanded)
     }
 
     pub fn pane_id_at_dfs(&self, dfs_idx: usize) -> Option<usize> {

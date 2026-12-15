@@ -414,6 +414,12 @@ fn arb_any_block_data(include_bib: bool) -> impl Strategy<Value = BlockData> {
             path,
             raw_edit: None,
         }),
+        1 => prop_oneof![
+            Just(String::new()),
+            "[a-z0-9_\\-/]{1,18}\\.md",
+            Just("chapters/part 1 - intro.md".to_owned()),
+        ]
+        .prop_map(BlockData::transclusion),
         1 => arb_table_block(),
         4 => arb_script_block_data(),
     ];
@@ -639,6 +645,13 @@ fn assert_markdown_fully_visible(doc: &DocumentBuffer, export_md: &str) {
                 assert!(
                     visible.contains("<video ") && visible.contains(path),
                     "Video block {i} was hidden in Markdown:\n{export_md}"
+                );
+            }
+            BlockData::Transclusion { target } => {
+                let needle = format!("![[{target}]]");
+                assert!(
+                    visible.contains(&needle),
+                    "Transclusion block {i} ({needle:?}) was hidden in Markdown:\n{export_md}"
                 );
             }
             BlockData::Divider | BlockData::DocumentMetadata(_) => {}

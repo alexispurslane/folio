@@ -144,7 +144,7 @@ fn unfocused_entity_tag_renders_dotted_underline_subtle_tint_and_visible_entity_
             show_page_breaks: false,
             ime_preedit: None,
             show_caret: false,
-            drop_indicator_y: None,
+            drop_indicator: None,
             dragging_block: None,
             selected_blocks: BTreeSet::new(),
             image_dimensions: HashMap::new(),
@@ -154,6 +154,7 @@ fn unfocused_entity_tag_renders_dotted_underline_subtle_tint_and_visible_entity_
             metadata_card_height_px: 0.0,
             screenplay_page_breaks: None,
             motion: Default::default(),
+            transclusion: Default::default(),
         };
         let res = FrameRenderResources {
             layout_engine: &mut layout,

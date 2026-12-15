@@ -57,6 +57,7 @@ pub struct BlockSummary {
     pub unmeasured_count: usize,
     pub bibliography_entry_count: usize,
     pub metadata_block_count: usize,
+    pub transclusion_count: usize,
     pub heading_count: usize,
     /// Shallowest heading level (`1..=6`) inside this subtree, or `0` when `heading_count == 0`.
     pub min_heading_level: u8,
@@ -72,6 +73,30 @@ impl BlockSummary {
     pub fn from_block(block: &Block) -> Self {
         let h = f64::from(block.height());
         debug_assert!(h.is_finite() && h >= 0.0, "invalid block height {h}");
+        let is_placeholder = matches!(block.data, BlockData::Transclusion { .. });
+        if let Some(tid) = block.transclusion_id {
+            let is_slot_head = block.id == tid;
+            return Self {
+                block_count: 1,
+                total_height_px: h,
+                total_words: 0,
+                non_empty_blocks: usize::from(is_placeholder),
+                unmeasured_count: usize::from(!block.height_state.is_measured()),
+                bibliography_entry_count: 0,
+                metadata_block_count: 0,
+                transclusion_count: usize::from(is_slot_head),
+                heading_count: 0,
+                min_heading_level: 0,
+                script_block_count: 0,
+                scene_heading_count: 0,
+                entity_tag_block_count: 0,
+                media_block_count: usize::from(matches!(
+                    block.data,
+                    BlockData::Image { .. } | BlockData::Video { .. }
+                )),
+                omitted_height_px: if block.omitted { h } else { 0.0 },
+            };
+        }
         let (heading_count, min_heading_level) = match block.data {
             BlockData::Heading { level, .. } => (1, level.clamp(1, 6)),
             _ => (0, 0),
@@ -99,6 +124,7 @@ impl BlockSummary {
                 block.data,
                 BlockData::DocumentMetadata(_)
             )),
+            transclusion_count: usize::from(is_placeholder),
             heading_count,
             min_heading_level,
             script_block_count,
@@ -120,6 +146,7 @@ impl BlockSummary {
         self.unmeasured_count += other.unmeasured_count;
         self.bibliography_entry_count += other.bibliography_entry_count;
         self.metadata_block_count += other.metadata_block_count;
+        self.transclusion_count += other.transclusion_count;
         self.heading_count += other.heading_count;
         self.script_block_count += other.script_block_count;
         self.scene_heading_count += other.scene_heading_count;
@@ -663,6 +690,11 @@ impl BlockSumTree {
     /// O(1) count of `DocumentMetadata` blocks across the document (invariant: `0` or `1`).
     pub fn metadata_block_count(&self) -> usize {
         self.summary().metadata_block_count
+    }
+
+    /// O(1) count of `Transclusion` blocks across the document.
+    pub fn transclusion_count(&self) -> usize {
+        self.summary().transclusion_count
     }
 
     /// Finds the block index of the singleton `DocumentMetadata` block in O(log B) time

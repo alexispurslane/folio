@@ -265,6 +265,8 @@ fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServic
         Arc::clone(&screenplay_pagination_worker) as Arc<dyn DocIndexSubscriber>,
     );
 
+    let transclusion_worker =
+        worker_events::spawn_transclusion_worker(init.index_hub.writeback_sender());
     let widget_event_tx = init.worker_events_tx;
     let on_widget_event = RwLock::new(Some(Arc::new(move |ev| {
         let worker_ev = match ev {
@@ -298,6 +300,7 @@ fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServic
         height_worker,
         doc_usage_tags,
         image_dimensions: ArcSwap::from_pointee(HashMap::new()),
+        transclusion_worker,
         observed_scale: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
         spell_dict: init.spell_dict,
         spell_cache,
@@ -505,6 +508,7 @@ impl FolioApp {
             media: MediaState::default(),
             font_preview_lru: crate::font_preview::FontPreviewCache::new(),
             block_picker_ranked_cache: Vec::new(),
+            transclusion_targets: HashMap::new(),
             citations_ui,
             atproto_ui: AtprotoUiState::new(boot_int.atproto_account_path, atproto_session),
             substack_ui: SubstackUiState::new(boot_int.substack_config_path, substack_config),
@@ -663,6 +667,7 @@ impl FolioApp {
         // Accept OS file drops and observe window open / DPI scale-factor changes for GPU and CPU.
         subs.push(event::listen_with(|ev, _status, id| match ev {
             Event::Window(window::Event::FileDropped(path)) => Some(Message::FileDropped(path)),
+            Event::Window(window::Event::Focused) => Some(Message::RefreshTransclusions),
             Event::Window(window::Event::Opened { .. }) => Some(Message::WindowOpened(id)),
             Event::Window(window::Event::Rescaled(scale)) => {
                 Some(Message::WindowScaleFactorObserved(scale))

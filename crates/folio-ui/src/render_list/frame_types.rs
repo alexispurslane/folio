@@ -193,6 +193,41 @@ pub struct VisibleVideoRect {
     pub height: f32,
 }
 
+/// Viewport geometry for one visible transclusion block used by the upper-right document chooser button.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VisibleTransclusionRect {
+    pub block_idx: usize,
+    pub span_end: usize,
+    pub target: String,
+    pub needs_attention: bool,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Horizontal drop-target indicator shown during gripper block drag.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DropIndicator {
+    pub y: f32,
+    pub invalid: bool,
+}
+
+/// Per-frame transclusion hover inputs passed into `build_document_frame`.
+#[derive(Debug, Clone, Default)]
+pub struct TransclusionFrameParams {
+    pub doc_id: u64,
+    pub hovered_block: Option<usize>,
+}
+
+/// Visual tone distinguishing normal prose quads from faintly dimmed transcluded quads in `UiBlockCache`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BlockRenderTone {
+    #[default]
+    Normal,
+    Transcluded,
+}
+
 /// Viewport geometry for the singleton visible Document Metadata interactive form block.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VisibleMetadataRect {
@@ -420,8 +455,8 @@ pub struct DocumentFrameParams {
     pub show_page_breaks: bool,
     pub ime_preedit: Option<String>,
     pub show_caret: bool,
-    /// Optional viewport Y coordinate for a horizontal blue drop line during gripper block drag.
-    pub drop_indicator_y: Option<f32>,
+    /// Optional horizontal drop indicator during gripper block drag (`invalid` marks disallowed gaps).
+    pub drop_indicator: Option<DropIndicator>,
     /// Index of the block currently being dragged via the left gripper (dimmed slightly in place).
     pub dragging_block: Option<usize>,
     /// Whole blocks selected via Shift-clicking left drag handles or cross-block drag promotion.
@@ -444,6 +479,8 @@ pub struct DocumentFrameParams {
     pub screenplay_page_breaks: Option<Arc<folio_typo::ScreenplayPageBreakMap>>,
     /// Optional per-frame optical motion parameters (gliding caret, landing tick, lamp fade, wash).
     pub motion: CanvasMotionParams,
+    /// Optional lock-free transclusion catalog and hover target for inline document transclusions.
+    pub transclusion: TransclusionFrameParams,
 }
 
 /// Output of `build_document_frame`, ready to submit to `wgpu` and inspect in tests.
@@ -454,6 +491,7 @@ pub struct PreparedDocumentFrame {
     pub block_rects: Vec<VisibleBlockRect>,
     pub image_rects: Vec<VisibleImageRect>,
     pub video_rects: Vec<VisibleVideoRect>,
+    pub transclusion_rects: Vec<VisibleTransclusionRect>,
     pub metadata_rect: Option<VisibleMetadataRect>,
     pub citation_rects: Vec<VisibleCitationRect>,
     pub link_rects: Vec<VisibleLinkRect>,
@@ -485,6 +523,8 @@ pub struct BlockQuadStyleKey {
     pub spell_state_hash: u64,
     /// Optional GFM callout variant so inactive `BlockData::Callout` blocks use `Full` quad caching.
     pub callout_kind: Option<folio_core::CalloutKind>,
+    /// Visual tone distinguishing normal prose from faintly dimmed transcluded blocks.
+    pub tone: BlockRenderTone,
 }
 
 /// Zero-clone per-frame borrowed/shared cache overrides supplied by `DocumentWidget::draw()`.

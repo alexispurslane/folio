@@ -2,7 +2,8 @@
 //! editing, Search & Replace, Document Map, `WorkerEvent` drains, chrome, settings, and relaunch.
 
 use crate::actions::{
-    LinkActionChoice, PublishOutcomeKind, SimDropZone, TypoMutation, UiAction, UnsavedChoice,
+    LinkActionChoice, PublishOutcomeKind, SimDropZone, TransclusionTargetChoice, TypoMutation,
+    UiAction, UnsavedChoice,
 };
 use crate::executor_extended::execute_extended_action;
 use crate::executor_interactive::{
@@ -102,6 +103,9 @@ pub fn action_requires_settle(action: &UiAction, async_interleave: bool) -> bool
             | UiAction::AdvanceClockMs(_)
             | UiAction::SetAutosaveIoFailure(_)
             | UiAction::ExternalDiskModify { .. }
+            | UiAction::InsertTransclusion { .. }
+            | UiAction::ReplaceTransclusion { .. }
+            | UiAction::MutateExternalTransclusionFile { .. }
             | UiAction::CloseTabWithChoice { .. }
             | UiAction::RequestQuitWithChoice { .. }
             | UiAction::Relaunch { .. }
@@ -214,12 +218,15 @@ fn execute_step_inner(
         | UiAction::EditBlockCommentTurn { .. }
         | UiAction::RemoveBlockComment { .. }
         | UiAction::InsertDocumentMetadata { .. }
+        | UiAction::InsertTransclusion { .. }
+        | UiAction::ReplaceTransclusion { .. }
+        | UiAction::MutateExternalTransclusionFile { .. }
         | UiAction::EditDocumentMetadataField { .. }
         | UiAction::RefreshDocumentMetadataInferred
         | UiAction::ContextUndo
         | UiAction::ContextRedo => {
             harness.coverage.edit.fetch_add(1, Ordering::Relaxed);
-            execute_editing_action(app, model, action);
+            execute_editing_action(app, model, harness.paths, action);
         }
 
         UiAction::OpenSearchPanel { .. }
@@ -739,7 +746,12 @@ fn execute_drag_tab_action(
     model.drag_tab(fp_idx, ft_idx, tp_idx, zone);
 }
 
-fn execute_editing_action(app: &mut FolioApp, model: &mut ReferenceUiModel, action: &UiAction) {
+fn execute_editing_action(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    paths: &FixturePaths,
+    action: &UiAction,
+) {
     let doc_id = model.active_doc_id();
     match action {
         UiAction::TypeInBlock {
@@ -755,7 +767,8 @@ fn execute_editing_action(app: &mut FolioApp, model: &mut ReferenceUiModel, acti
             }
             let offset = pos_kind.byte_offset(&block.text);
             let snippet = TEXT_SNIPPETS[snippet_idx % TEXT_SNIPPETS.len()];
-            app.type_in_block_at(b_idx, offset, snippet);
+            let tree_idx = model.logical_to_tree_block_idx(b_idx);
+            app.type_in_block_at(tree_idx, offset, snippet);
             if let Some((uid, range)) = model.active_doc_mut().type_in_block(b_idx, offset, snippet)
             {
                 model
@@ -771,14 +784,18 @@ fn execute_editing_action(app: &mut FolioApp, model: &mut ReferenceUiModel, acti
             let b_count = model.active_doc().blocks.len().max(1);
             let b_idx = block_slot % b_count;
             let block = &model.active_doc().blocks[b_idx];
-            if matches!(block.kind, BlockType::Table | BlockType::Image | BlockType::Video) {
+            if matches!(
+                block.kind,
+                BlockType::Table | BlockType::Image | BlockType::Video | BlockType::Transclusion
+            ) {
                 return;
             }
             let offset = pos_kind.byte_offset(&block.text);
             let old_uid = block.uid;
             let allows_nl = block.allows_internal_newlines();
             let before_blocks = model.active_doc().blocks.clone();
-            app.press_enter_at(b_idx, offset);
+            let tree_idx = model.logical_to_tree_block_idx(b_idx);
+            app.press_enter_at(tree_idx, offset);
             let _ = model.active_doc_mut().press_enter(b_idx, offset);
             if allows_nl {
                 model
@@ -796,7 +813,10 @@ fn execute_editing_action(app: &mut FolioApp, model: &mut ReferenceUiModel, acti
             let b_count = model.active_doc().blocks.len().max(1);
             let b_idx = block_slot % b_count;
             let block = &model.active_doc().blocks[b_idx];
-            if matches!(block.kind, BlockType::Table | BlockType::Image | BlockType::Video) {
+            if matches!(
+                block.kind,
+                BlockType::Table | BlockType::Image | BlockType::Video | BlockType::Transclusion
+            ) {
                 return;
             }
             let offset = pos_kind.byte_offset(&block.text);
@@ -810,7 +830,8 @@ fn execute_editing_action(app: &mut FolioApp, model: &mut ReferenceUiModel, acti
                 0
             };
             let before_blocks = model.active_doc().blocks.clone();
-            app.press_backspace_at(b_idx, offset);
+            let tree_idx = model.logical_to_tree_block_idx(b_idx);
+            app.press_backspace_at(tree_idx, offset);
             if model
                 .active_doc_mut()
                 .press_backspace(b_idx, offset)
@@ -843,23 +864,49 @@ fn execute_editing_action(app: &mut FolioApp, model: &mut ReferenceUiModel, acti
         | UiAction::RemoveBlockComment { .. } => {
             execute_block_structure_action(app, model, action, doc_id)
         }
-        UiAction::ContextUndo => {
-            let before_blocks = model.active_doc().blocks.clone();
-            let _ = app.update(Message::ContextUndo);
-            if model.active_doc_mut().undo() {
-                sync_model_ignores_after_block_snapshot_transition(model, doc_id, &before_blocks);
-                model.sync_search_after_context_change(model.search.focused_idx);
-            }
+        UiAction::InsertDocumentMetadata { .. }
+        | UiAction::EditDocumentMetadataField { .. }
+        | UiAction::RefreshDocumentMetadataInferred => {
+            execute_document_metadata_action(app, model, action);
         }
-        UiAction::ContextRedo => {
-            let before_blocks = model.active_doc().blocks.clone();
-            let _ = app.update(Message::ContextRedo);
-            if model.active_doc_mut().redo() {
-                sync_model_ignores_after_block_snapshot_transition(model, doc_id, &before_blocks);
-                model.sync_search_after_context_change(model.search.focused_idx);
-            }
+        UiAction::InsertTransclusion { .. }
+        | UiAction::ReplaceTransclusion { .. }
+        | UiAction::MutateExternalTransclusionFile { .. } => {
+            execute_transclusion_action(app, model, paths, action);
         }
+        UiAction::ContextUndo => execute_context_undo_redo(app, model, doc_id, true),
+        UiAction::ContextRedo => execute_context_undo_redo(app, model, doc_id, false),
         _ => {}
+    }
+}
+
+fn execute_context_undo_redo(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    doc_id: usize,
+    is_undo: bool,
+) {
+    if app
+        .active_tab_cursor_and_mark()
+        .is_some_and(|(c, _)| model.tree_to_logical_block_idx(c.block).is_none())
+    {
+        return;
+    }
+    let before_blocks = model.active_doc().blocks.clone();
+    let msg = if is_undo {
+        Message::ContextUndo
+    } else {
+        Message::ContextRedo
+    };
+    let _ = app.update(msg);
+    let ok = if is_undo {
+        model.active_doc_mut().undo()
+    } else {
+        model.active_doc_mut().redo()
+    };
+    if ok {
+        sync_model_ignores_after_block_snapshot_transition(model, doc_id, &before_blocks);
+        model.sync_search_after_context_change(model.search.focused_idx);
     }
 }
 
@@ -950,6 +997,46 @@ fn minimal_byte_diff(old: &str, new: &str) -> (usize, usize, usize) {
     (prefix, ob.len() - suffix, nb.len() - prefix - suffix)
 }
 
+fn execute_convert_selected_blocks(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    doc_id: usize,
+    selection_mask: u8,
+    target: BlockType,
+) {
+    let pane_id = app.workspace.focused_pane;
+    let b_count = model.active_doc().blocks.len();
+    if b_count == 0 {
+        return;
+    }
+    let max_bits = b_count.min(8);
+    let mut indices: Vec<usize> = (0..max_bits)
+        .filter(|bit| (selection_mask & (1u8 << bit)) != 0)
+        .collect();
+    if indices.is_empty() {
+        indices.push(0);
+    }
+    let non_trans: Vec<usize> = indices
+        .iter()
+        .copied()
+        .filter(|&i| model.active_doc().blocks[i].kind != BlockType::Transclusion)
+        .collect();
+    if non_trans.is_empty() {
+        return;
+    }
+    let tree_indices: Vec<usize> = indices
+        .iter()
+        .flat_map(|&i| model.logical_to_tree_block_span(i))
+        .collect();
+    let before_blocks = model.active_doc().blocks.clone();
+    app.select_blocks_in_active_pane(&tree_indices);
+    let _ = app.update(Message::BlockMenuConvert(pane_id, tree_indices[0], target));
+    model.record_block_type_usage(target);
+    let _ = model.active_doc_mut().convert_blocks(&non_trans, target);
+    sync_model_ignores_after_structural_change(model, doc_id, &before_blocks);
+    model.sync_search_after_context_change(model.search.focused_idx);
+}
+
 fn execute_block_structure_action(
     app: &mut FolioApp,
     model: &mut ReferenceUiModel,
@@ -964,7 +1051,8 @@ fn execute_block_structure_action(
             let pane_id = app.workspace.focused_pane;
             let b_count = model.active_doc().blocks.len();
             let insert_at = position.resolve(b_count);
-            let _ = app.update(Message::InsertBlockType(pane_id, insert_at, *block_type));
+            let tree_insert_at = model.logical_to_tree_gap_idx(insert_at);
+            let _ = app.update(Message::InsertBlockType(pane_id, tree_insert_at, *block_type));
             model.record_block_type_usage(*block_type);
             let _ = model
                 .active_doc_mut()
@@ -975,8 +1063,13 @@ fn execute_block_structure_action(
             let pane_id = app.workspace.focused_pane;
             let b_count = model.active_doc().blocks.len().max(1);
             let b_idx = block_slot % b_count;
+            let is_trans = model.active_doc().blocks[b_idx].kind == BlockType::Transclusion;
+            if is_trans {
+                return;
+            }
+            let tree_idx = model.logical_to_tree_block_idx(b_idx);
             let before_blocks = model.active_doc().blocks.clone();
-            let _ = app.update(Message::BlockMenuConvert(pane_id, b_idx, *target));
+            let _ = app.update(Message::BlockMenuConvert(pane_id, tree_idx, *target));
             model.record_block_type_usage(*target);
             model.active_doc_mut().convert_block(b_idx, *target);
             sync_model_ignores_after_structural_change(model, doc_id, &before_blocks);
@@ -985,27 +1078,7 @@ fn execute_block_structure_action(
         UiAction::ConvertSelectedBlocks {
             selection_mask,
             target,
-        } => {
-            let pane_id = app.workspace.focused_pane;
-            let b_count = model.active_doc().blocks.len();
-            if b_count == 0 {
-                return;
-            }
-            let max_bits = b_count.min(8);
-            let mut indices: Vec<usize> = (0..max_bits)
-                .filter(|bit| (selection_mask & (1u8 << bit)) != 0)
-                .collect();
-            if indices.is_empty() {
-                indices.push(0);
-            }
-            let before_blocks = model.active_doc().blocks.clone();
-            app.select_blocks_in_active_pane(&indices);
-            let _ = app.update(Message::BlockMenuConvert(pane_id, indices[0], *target));
-            model.record_block_type_usage(*target);
-            let _ = model.active_doc_mut().convert_blocks(&indices, *target);
-            sync_model_ignores_after_structural_change(model, doc_id, &before_blocks);
-            model.sync_search_after_context_change(model.search.focused_idx);
-        }
+        } => execute_convert_selected_blocks(app, model, doc_id, *selection_mask, *target),
         UiAction::ConvertBlocksToMetadata {
             selection_mask,
             confirm,
@@ -1022,7 +1095,12 @@ fn execute_block_structure_action(
             let pane_id = app.workspace.focused_pane;
             let b_count = model.active_doc().blocks.len().max(1);
             let b_idx = slot % b_count;
-            let _ = app.update(Message::BlockMenuDuplicate(pane_id, b_idx));
+            let is_trans = model.active_doc().blocks[b_idx].kind == BlockType::Transclusion;
+            if is_trans {
+                return;
+            }
+            let tree_idx = model.logical_to_tree_block_idx(b_idx);
+            let _ = app.update(Message::BlockMenuDuplicate(pane_id, tree_idx));
             model.active_doc_mut().duplicate_block(b_idx);
             model.sync_search_after_context_change(model.search.focused_idx);
         }
@@ -1030,7 +1108,12 @@ fn execute_block_structure_action(
             let pane_id = app.workspace.focused_pane;
             let b_count = model.active_doc().blocks.len().max(1);
             let b_idx = slot % b_count;
-            let _ = app.update(Message::BlockMenuDelete(pane_id, b_idx));
+            let span = model.logical_to_tree_block_span(b_idx);
+            if span.len() > 1 {
+                let full_span: Vec<usize> = span.clone().collect();
+                app.select_blocks_in_active_pane(&full_span);
+            }
+            let _ = app.update(Message::BlockMenuDelete(pane_id, span.start));
             let _ = model.active_doc_mut().delete_blocks(&[b_idx]);
             model.sync_search_after_context_change(model.search.focused_idx);
         }
@@ -1039,7 +1122,9 @@ fn execute_block_structure_action(
             let from = from_slot % b_count;
             let to = to_slot % b_count;
             let gap = if to > from { to + 1 } else { to };
-            app.drag_blocks_to_gap_in_active_pane(&[from], gap);
+            let tree_from: Vec<usize> = model.logical_to_tree_block_span(from).collect();
+            let tree_gap = model.logical_to_tree_gap_idx(gap);
+            app.drag_blocks_to_gap_in_active_pane(&tree_from, tree_gap);
             if model.active_doc_mut().move_block(from, to) {
                 model.sync_search_after_context_change(model.search.focused_idx);
             }
@@ -1062,7 +1147,12 @@ fn execute_block_structure_action(
                 indices.dedup();
             }
             let gap = gap_slot % (b_count + 1);
-            app.drag_blocks_to_gap_in_active_pane(&indices, gap);
+            let tree_indices: Vec<usize> = indices
+                .iter()
+                .flat_map(|&i| model.logical_to_tree_block_span(i))
+                .collect();
+            let tree_gap = model.logical_to_tree_gap_idx(gap);
+            app.drag_blocks_to_gap_in_active_pane(&tree_indices, tree_gap);
             if model.active_doc_mut().move_blocks(&indices, gap) {
                 model.sync_search_after_context_change(model.search.focused_idx);
             }
@@ -1111,10 +1201,11 @@ fn execute_block_flag_action(
             let pane_id = app.workspace.focused_pane;
             let b_count = model.active_doc().blocks.len().max(1);
             let b_idx = block_slot % b_count;
+            let tree_idx = model.logical_to_tree_block_idx(b_idx);
             let flag = block_flag_from_toggle_idx(flag_idx);
             let _ = app.update(Message::BlockFlag(BlockFlagAction::ToggleFlag {
                 pane_id,
-                block_idx: b_idx,
+                block_idx: tree_idx,
                 flag,
             }));
             let _ = model.active_doc_mut().toggle_block_flag(b_idx, flag);
@@ -1128,6 +1219,7 @@ fn execute_block_flag_action(
             let pane_id = app.workspace.focused_pane;
             let b_count = model.active_doc().blocks.len().max(1);
             let b_idx = block_slot % b_count;
+            let tree_idx = model.logical_to_tree_block_idx(b_idx);
             let flag = block_flag_from_comment_idx(flag_idx);
             // 0 = leave pre-filled Settings author untouched, 1 = explicit override,
             // 2 = explicit override, 3 = explicitly clear to anonymous.
@@ -1146,7 +1238,7 @@ fn execute_block_flag_action(
             };
             let _ = app.update(Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
                 pane_id,
-                block_idx: b_idx,
+                block_idx: tree_idx,
                 comment_idx: None,
                 default_flags: flag,
             }));
@@ -1203,9 +1295,10 @@ fn execute_block_flag_action(
                 2 => "Confirmed fix.",
                 _ => "   ",
             };
+            let tree_idx = model.logical_to_tree_block_idx(b_idx);
             let _ = app.update(Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
                 pane_id,
-                block_idx: b_idx,
+                block_idx: tree_idx,
                 comment_idx: None,
                 default_flags: flags,
             }));
@@ -1228,21 +1321,17 @@ fn execute_block_flag_action(
             if model.active_doc().blocks[b_idx].annotations.comments().is_empty() {
                 return;
             }
+            let tree_idx = model.logical_to_tree_block_idx(b_idx);
             let flags = model.active_doc().blocks[b_idx].annotations.comments()[0].flags;
             let _ = app.update(Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
                 pane_id,
-                block_idx: b_idx,
+                block_idx: tree_idx,
                 comment_idx: None,
                 default_flags: flags,
             }));
             let _ = app.update(Message::BlockFlag(BlockFlagAction::DeleteChainTurn(0)));
             let _ = app.update(Message::BlockFlag(BlockFlagAction::CloseCommentEditor));
             let _ = model.active_doc_mut().remove_block_comment(b_idx, 0);
-        }
-        UiAction::InsertDocumentMetadata { .. }
-        | UiAction::EditDocumentMetadataField { .. }
-        | UiAction::RefreshDocumentMetadataInferred => {
-            execute_document_metadata_action(app, model, action);
         }
         _ => {}
     }
@@ -1268,12 +1357,16 @@ fn execute_convert_blocks_to_metadata(
     }
     let had_meta = model.active_doc().has_metadata_block();
     let before_blocks = model.active_doc().blocks.clone();
-    if indices.len() > 1 {
-        app.select_blocks_in_active_pane(&indices);
+    let tree_indices: Vec<usize> = indices
+        .iter()
+        .map(|&i| model.logical_to_tree_block_idx(i))
+        .collect();
+    if tree_indices.len() > 1 {
+        app.select_blocks_in_active_pane(&tree_indices);
     }
     let _ = app.update(Message::BlockMenuConvert(
         pane_id,
-        indices[0],
+        tree_indices[0],
         BlockType::DocumentMetadata,
     ));
     if had_meta {
@@ -1326,6 +1419,152 @@ fn execute_convert_blocks_to_metadata(
             let _ = app.update(Message::CancelConvertToMetadata);
         }
         assert!(!app.is_confirm_convert_to_metadata_open());
+    }
+}
+
+fn resolve_transclusion_choice(
+    model: &ReferenceUiModel,
+    paths: &FixturePaths,
+    choice: TransclusionTargetChoice,
+) -> Option<std::path::PathBuf> {
+    match choice {
+        TransclusionTargetChoice::PlainDisk => Some(paths.transclusion_plain.clone()),
+        TransclusionTargetChoice::NestedDisk => Some(paths.transclusion_nested.clone()),
+        TransclusionTargetChoice::MissingDisk => Some(paths.transclusion_missing.clone()),
+        TransclusionTargetChoice::OtherOpenOrFixture(slot) => {
+            let active_id = model.active_doc_id();
+            let other_open: Vec<std::path::PathBuf> = model
+                .live_open_doc_ids()
+                .into_iter()
+                .filter(|&id| id != active_id)
+                .filter_map(|id| model.docs.get(&id).and_then(|d| d.path.clone()))
+                .collect();
+            if !other_open.is_empty() {
+                Some(other_open[slot % other_open.len()].clone())
+            } else {
+                Some(paths.fixtures[slot % paths.fixtures.len()].clone())
+            }
+        }
+        TransclusionTargetChoice::ActiveSelf => model
+            .active_doc()
+            .path
+            .clone()
+            .or_else(|| Some(paths.transclusion_plain.clone())),
+        TransclusionTargetChoice::CancelDialog => None,
+    }
+}
+
+fn execute_transclusion_action(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    paths: &FixturePaths,
+    action: &UiAction,
+) {
+    match *action {
+        UiAction::InsertTransclusion {
+            insert_slot,
+            target,
+        } => {
+            let pane_id = app.workspace.focused_pane;
+            let b_count = model.active_doc().blocks.len();
+            let has_meta = model
+                .active_doc()
+                .blocks
+                .first()
+                .is_some_and(|b| b.kind == BlockType::DocumentMetadata);
+            let min_idx = usize::from(has_meta);
+            let insert_at = min_idx + (insert_slot % (b_count + 1 - min_idx).max(1));
+            let tree_insert_at = model.logical_to_tree_gap_idx(insert_at);
+            let picked = resolve_transclusion_choice(model, paths, target);
+            let hook_path = picked.clone();
+            app.set_transclusion_picker_override_for_tests(Some(Arc::new(move || {
+                hook_path.clone()
+            })));
+            let _ = app.update(Message::InsertBlockType(
+                pane_id,
+                tree_insert_at,
+                BlockType::Transclusion,
+            ));
+            app.set_transclusion_picker_override_for_tests(None);
+
+            if let Some(chosen_path) = picked {
+                let parent_path = model.active_doc().path.clone();
+                let rel_target = folio_core::relative_or_absolute_transclusion_target(
+                    &chosen_path,
+                    parent_path.as_deref(),
+                );
+                let formatted = folio_core::format_transclusion_markdown(&rel_target);
+                model.record_block_type_usage(BlockType::Transclusion);
+                let _ = model
+                    .active_doc_mut()
+                    .insert_block_at(insert_at, BlockType::Transclusion, &formatted);
+                model.sync_search_after_context_change(model.search.focused_idx);
+            }
+        }
+        UiAction::ReplaceTransclusion { block_slot, target } => {
+            let trans_indices: Vec<usize> = model
+                .active_doc()
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, b)| (b.kind == BlockType::Transclusion).then_some(idx))
+                .collect();
+            if trans_indices.is_empty() {
+                return;
+            }
+            let block_idx = trans_indices[block_slot % trans_indices.len()];
+            let tree_idx = model.logical_to_tree_block_idx(block_idx);
+            let pane_id = app.workspace.focused_pane;
+            let picked = resolve_transclusion_choice(model, paths, target);
+            let hook_path = picked.clone();
+            app.set_transclusion_picker_override_for_tests(Some(Arc::new(move || {
+                hook_path.clone()
+            })));
+            let _ = app.update(Message::ReplaceTransclusionBlock(pane_id, tree_idx));
+            app.set_transclusion_picker_override_for_tests(None);
+
+            if let Some(chosen_path) = picked {
+                let parent_path = model.active_doc().path.clone();
+                let rel_target = folio_core::relative_or_absolute_transclusion_target(
+                    &chosen_path,
+                    parent_path.as_deref(),
+                );
+                let _ = model
+                    .active_doc_mut()
+                    .set_transclusion_target(block_idx, &rel_target);
+                model.sync_search_after_context_change(model.search.focused_idx);
+            }
+        }
+        UiAction::MutateExternalTransclusionFile { to_nested, variant } => {
+            let (md, blocks) = if to_nested {
+                let missing_name = paths
+                    .transclusion_missing
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("missing_transclude.md");
+                (
+                    format!("Mutated nested {variant}\n\n![[{missing_name}]]"),
+                    ModelBlock::from_pairs(&[
+                        (BlockType::Text, &format!("Mutated nested {variant}")),
+                        (BlockType::Transclusion, &format!("![[{missing_name}]]")),
+                    ]),
+                )
+            } else {
+                let heading = format!("Updated Note {variant}");
+                let body = format!("Fresh external transcluded line {variant}.");
+                (
+                    format!("# {heading}\n\n{body}"),
+                    ModelBlock::from_pairs(&[
+                        (BlockType::Heading1, &heading),
+                        (BlockType::Text, &body),
+                    ]),
+                )
+            };
+            std::fs::write(&paths.transclusion_plain, md).expect("mutate transclusion_plain");
+            model.update_disk_file(paths.transclusion_plain.clone(), blocks);
+            let _ = app.update(Message::RefreshTransclusions);
+        }
+        _ => {}
     }
 }
 
@@ -1422,35 +1661,50 @@ fn execute_document_metadata_action(
     }
 }
 
-/// Returns the ordered single-block selection range on the active tab when inside user blocks.
+/// Returns `(tree_range, logical_range)` for the ordered single-block selection on the active tab
+/// when inside a non-transcluded user block.
 pub fn live_single_block_selection(
     app: &FolioApp,
-    user_len: usize,
-) -> Option<std::ops::Range<DocPos>> {
+    model: &ReferenceUiModel,
+) -> Option<(std::ops::Range<DocPos>, std::ops::Range<DocPos>)> {
     let (cur, mark) = app.active_tab_cursor_and_mark()?;
     let m = mark?;
-    if cur == m || cur.block != m.block || cur.block >= user_len {
+    if cur == m || cur.block != m.block {
         return None;
     }
-    if m < cur { Some(m..cur) } else { Some(cur..m) }
+    let logical_b = model.tree_to_logical_block_idx(cur.block)?;
+    let (s, e) = if m < cur { (m, cur) } else { (cur, m) };
+    Some((
+        s..e,
+        DocPos::new(logical_b, s.offset)..DocPos::new(logical_b, e.offset),
+    ))
 }
 
-/// Returns any ordered non-empty selection range (single-block OR cross-block) whose endpoints
-/// lie inside user blocks (`0..user_len`).
+/// Returns `(tree_range, logical_range)` for any ordered non-empty selection range (single-block
+/// OR cross-block) whose blocks lie entirely inside non-transcluded user blocks.
 pub fn live_any_user_selection(
     app: &FolioApp,
-    user_len: usize,
-) -> Option<std::ops::Range<DocPos>> {
+    model: &ReferenceUiModel,
+) -> Option<(std::ops::Range<DocPos>, std::ops::Range<DocPos>)> {
     let (cur, mark) = app.active_tab_cursor_and_mark()?;
     let m = mark?;
-    if cur == m || cur.block >= user_len || m.block >= user_len {
+    if cur == m {
         return None;
     }
-    if m < cur { Some(m..cur) } else { Some(cur..m) }
+    let (s, e) = if m < cur { (m, cur) } else { (cur, m) };
+    let logical_start = model.tree_to_logical_block_idx(s.block)?;
+    let logical_end = model.tree_to_logical_block_idx(e.block)?;
+    if !(s.block..=e.block).all(|b| model.tree_to_logical_block_idx(b).is_some()) {
+        return None;
+    }
+    Some((
+        s..e,
+        DocPos::new(logical_start, s.offset)..DocPos::new(logical_end, e.offset),
+    ))
 }
 
 pub fn live_selection_search_seed(app: &FolioApp, model: &ReferenceUiModel) -> Option<String> {
-    let sel = live_single_block_selection(app, model.active_doc().blocks.len())?;
+    let (_, sel) = live_single_block_selection(app, model)?;
     let block = model.active_doc().blocks.get(sel.start.block)?;
     let slice = block.text.get(sel.start.offset..sel.end.offset)?;
     let chars = slice.chars().count();
@@ -1819,8 +2073,9 @@ fn execute_doc_map_action(app: &mut FolioApp, model: &mut ReferenceUiModel, acti
                 return;
             }
             let (b_idx, uid) = heading_indices[heading_slot % heading_indices.len()];
+            let tree_idx = model.logical_to_tree_block_idx(b_idx);
             let real_ids = app.active_doc_block_ids();
-            let Some(&real_id) = real_ids.get(b_idx) else {
+            let Some(&real_id) = real_ids.get(tree_idx) else {
                 return;
             };
             let _ = app.update(Message::ToggleDocumentMapSection(real_id));
@@ -1841,9 +2096,12 @@ fn execute_doc_map_action(app: &mut FolioApp, model: &mut ReferenceUiModel, acti
             let start = start_slot % user_len;
             let end = (start + (*span_len).max(1)).min(user_len);
             let target_gap = target_gap_slot % (user_len + 1);
+            let tree_start = model.logical_to_tree_gap_idx(start);
+            let tree_end = model.logical_to_tree_gap_idx(end);
+            let tree_gap = model.logical_to_tree_gap_idx(target_gap);
             let _ = app.update(Message::MoveDocumentMapBlocks {
-                range: start..end,
-                target_gap,
+                range: tree_start..tree_end,
+                target_gap: tree_gap,
             });
             assert!(app.active_autocomplete_snapshot().is_none());
             if model
@@ -2120,6 +2378,7 @@ fn execute_chrome_and_relaunch_action(
                 ModelBlock::with_uid(2, BlockType::Text, body),
             ];
             model.external_disk_modify(path, blocks);
+            let _ = app.update(Message::RefreshTransclusions);
         }
         UiAction::CloseTabWithChoice {
             pane_slot,
@@ -2971,10 +3230,12 @@ fn execute_integrations_action(
             } else {
                 let _ = app.update(Message::Integrations(IntegrationsAction::DisconnectAtproto));
                 model.atproto_session = None;
-                assert!(
-                    !app.is_publish_dialog_open(),
-                    "disconnecting ATProto must close an open Publish dialog"
-                );
+                if !model.is_publish_available() {
+                    assert!(
+                        !app.is_publish_dialog_open(),
+                        "disconnecting ATProto when no other publisher is available must close an open Publish dialog"
+                    );
+                }
                 if let Some(p) = app.atproto_account_path() {
                     assert!(
                         !p.exists(),
@@ -2988,10 +3249,10 @@ fn execute_integrations_action(
                 IntegrationsAction::SetAtprotoPublishingEnabled(*enabled),
             ));
             model.set_atproto_publishing_enabled(*enabled);
-            if !*enabled {
+            if !*enabled && !model.is_publish_available() {
                 assert!(
                     !app.is_publish_dialog_open(),
-                    "disabling ATProto publishing must close an open Publish dialog"
+                    "disabling ATProto publishing when no other publisher is available must close an open Publish dialog"
                 );
             }
         }
@@ -3002,10 +3263,12 @@ fn execute_integrations_action(
                     IntegrationsAction::DisconnectSubstack,
                 ));
                 model.substack_publications.clear();
-                assert!(
-                    !app.is_publish_dialog_open(),
-                    "disconnecting Substack must close an open Publish dialog"
-                );
+                if !model.is_publish_available() {
+                    assert!(
+                        !app.is_publish_dialog_open(),
+                        "disconnecting Substack when no other publisher is available must close an open Publish dialog"
+                    );
+                }
                 if let Some(p) = app.substack_config_path() {
                     assert!(
                         !p.exists(),

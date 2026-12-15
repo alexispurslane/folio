@@ -95,6 +95,7 @@ impl BlockKindMask {
             | BlockData::DocumentMetadata(_)
             | BlockData::Image { .. }
             | BlockData::Video { .. }
+            | BlockData::Transclusion { .. }
             | BlockData::BibliographyEntry { .. } => return false,
         };
         (self.0 & bit) != 0
@@ -243,7 +244,9 @@ impl CompiledSearchPattern {
 
     /// Scans a single block using fast `find_iter` (no capture allocations) and filters ignored hits.
     pub fn find_block_spans(&self, block: &Block, ignores: &SearchIgnoreSet) -> Vec<(u32, u32)> {
-        if !self.query_key.block_kind_mask.matches_block(&block.data) {
+        if block.transclusion_id.is_some()
+            || !self.query_key.block_kind_mask.matches_block(&block.data)
+        {
             return Vec::new();
         }
         let text = block.data.editable_text();
@@ -267,7 +270,10 @@ impl CompiledSearchPattern {
         spans: &[(u32, u32)],
         replacement_template: &str,
     ) -> Vec<String> {
-        if spans.is_empty() || !self.query_key.block_kind_mask.matches_block(&block.data) {
+        if block.transclusion_id.is_some()
+            || spans.is_empty()
+            || !self.query_key.block_kind_mask.matches_block(&block.data)
+        {
             return Vec::new();
         }
         let text = block.data.editable_text();
@@ -848,7 +854,9 @@ pub fn find_document_matches(
     let key = query.key();
     let mut matches = Vec::new();
     for (block_idx, block) in doc.iter_blocks(0..doc.block_count()).enumerate() {
-        if !query.block_kind_mask.matches_block(&block.data) {
+        if block.transclusion_id.is_some()
+            || !query.block_kind_mask.matches_block(&block.data)
+        {
             continue;
         }
         let text = block.data.editable_text();

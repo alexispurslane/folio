@@ -153,7 +153,7 @@ fn collect_declared_replacements_in_block(
     spec: &RenameBlockSpec<'_>,
     replacements: &mut Vec<TextReplacement>,
 ) {
-    if !block.data.supports_inline_markdown() {
+    if block.transclusion_id.is_some() || !block.data.supports_inline_markdown() {
         return;
     }
     if let BlockData::Script { kind, text, .. } = &block.data {
@@ -291,7 +291,11 @@ pub fn plan_entity_rename_from_index(
             if !included_prose_blocks.contains(&hit.block_idx) || hit.block_idx >= total {
                 continue;
             }
-            let cow = snapshot.block(hit.block_idx).data.editable_text();
+            let block = snapshot.block(hit.block_idx);
+            if block.transclusion_id.is_some() {
+                continue;
+            }
+            let cow = block.data.editable_text();
             if hit.range.end > cow.len()
                 || !cow.is_char_boundary(hit.range.start)
                 || !cow.is_char_boundary(hit.range.end)

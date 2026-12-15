@@ -179,6 +179,8 @@ pub enum Message {
     BlockPickerGridStep(isize),
     BlockPickerSubmit,
     ReplaceImageBlock(PaneId, usize),
+    ReplaceTransclusionBlock(PaneId, usize),
+    RefreshTransclusions,
     BlockGripperPress(PaneId, usize, f32, f32),
     BlockDragMove(f32),
     BlockDragRelease,

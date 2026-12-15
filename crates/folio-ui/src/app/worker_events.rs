@@ -6,6 +6,7 @@
 
 use super::Message;
 use crate::doc_widget::FrameGeometryUpdate;
+use crate::transclusion_worker::TransclusionWorker;
 use folio_cite::CitationSearchIndex;
 use iced::futures::stream::{self, Stream};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -506,6 +507,12 @@ pub(super) fn spawn_screenplay_pagination_worker(
         });
     }));
     worker
+}
+
+pub(super) fn spawn_transclusion_worker(
+    writeback_tx: folio_core::WritebackSender,
+) -> Arc<TransclusionWorker> {
+    Arc::new(TransclusionWorker::spawn(writeback_tx))
 }
 
 pub(super) fn spawn_spell_worker(

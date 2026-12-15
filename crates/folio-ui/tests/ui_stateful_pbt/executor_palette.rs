@@ -221,12 +221,15 @@ fn prepare_pre_run_guard(
     ctx: &PaletteContext,
     is_unavailable: bool,
 ) -> Option<PreRunGuard> {
-    let user_len = model.active_doc().blocks.len();
-    if is_block_structure_cmd(cmd) && ctx.active_block >= user_len {
+    let logical_active = model.tree_to_logical_block_idx(ctx.active_block);
+    if (is_block_structure_cmd(cmd)
+        || matches!(cmd, PaletteCommandId::Undo | PaletteCommandId::Redo))
+        && logical_active.is_none()
+    {
         return None;
     }
     let cut_sel = if cmd == PaletteCommandId::Cut && !is_unavailable {
-        let sel = live_any_user_selection(app, user_len)?;
+        let (_, sel) = live_any_user_selection(app, model)?;
         let blocks = &model.active_doc().blocks;
         if !blocks[sel.start.block].is_text_editable()
             || !blocks[sel.end.block].is_text_editable()
@@ -247,7 +250,7 @@ fn prepare_pre_run_guard(
         None
     };
     Some(PreRunGuard {
-        active_block: ctx.active_block,
+        active_block: logical_active.unwrap_or(ctx.active_block),
         before_blocks: model.active_doc().blocks.clone(),
         cut_sel,
         search_seed,

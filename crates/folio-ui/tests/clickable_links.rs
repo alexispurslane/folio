@@ -78,7 +78,7 @@ fn unfocused_markdown_and_autolinks_emit_visible_link_rects_and_omit_focused_lin
         show_page_breaks: false,
         ime_preedit: None,
         show_caret: true,
-        drop_indicator_y: None,
+        drop_indicator: None,
         dragging_block: None,
         selected_blocks: BTreeSet::new(),
         image_dimensions: HashMap::new(),
@@ -88,6 +88,7 @@ fn unfocused_markdown_and_autolinks_emit_visible_link_rects_and_omit_focused_lin
         metadata_card_height_px: 0.0,
         screenplay_page_breaks: None,
         motion: Default::default(),
+        transclusion: Default::default(),
     };
 
     // Cold pass + warm cached pass must emit identical visible link rects for all 3 links.

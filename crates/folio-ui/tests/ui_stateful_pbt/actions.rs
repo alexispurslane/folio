@@ -366,6 +366,28 @@ fn arb_insert_position() -> impl Strategy<Value = InsertPosition> {
     ]
 }
 
+/// Target file choice returned by the OS file manager hook for transclusion PBT actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransclusionTargetChoice {
+    PlainDisk,
+    NestedDisk,
+    MissingDisk,
+    OtherOpenOrFixture(usize),
+    ActiveSelf,
+    CancelDialog,
+}
+
+fn arb_transclusion_target_choice() -> impl Strategy<Value = TransclusionTargetChoice> {
+    prop_oneof![
+        3 => Just(TransclusionTargetChoice::PlainDisk),
+        2 => Just(TransclusionTargetChoice::NestedDisk),
+        1 => Just(TransclusionTargetChoice::MissingDisk),
+        3 => (0usize..4).prop_map(TransclusionTargetChoice::OtherOpenOrFixture),
+        1 => Just(TransclusionTargetChoice::ActiveSelf),
+        1 => Just(TransclusionTargetChoice::CancelDialog),
+    ]
+}
+
 #[derive(Debug, Clone)]
 pub enum UiAction {
     // --- Workspace, tabs, splits & persistence ---
@@ -470,6 +492,18 @@ pub enum UiAction {
     },
     InsertDocumentMetadata {
         insert_slot: usize,
+    },
+    InsertTransclusion {
+        insert_slot: usize,
+        target: TransclusionTargetChoice,
+    },
+    ReplaceTransclusion {
+        block_slot: usize,
+        target: TransclusionTargetChoice,
+    },
+    MutateExternalTransclusionFile {
+        to_nested: bool,
+        variant: usize,
     },
     EditDocumentMetadataField {
         field_idx: usize,
@@ -1260,6 +1294,18 @@ fn arb_core_edit_action() -> impl Strategy<Value = UiAction> {
         ),
         2 => (0usize..8).prop_map(|block_slot| UiAction::RemoveBlockComment { block_slot }),
         2 => (0usize..8).prop_map(|insert_slot| UiAction::InsertDocumentMetadata { insert_slot }),
+        3 => (0usize..8, arb_transclusion_target_choice()).prop_map(|(insert_slot, target)| {
+            UiAction::InsertTransclusion {
+                insert_slot,
+                target,
+            }
+        }),
+        2 => (0usize..8, arb_transclusion_target_choice()).prop_map(|(block_slot, target)| {
+            UiAction::ReplaceTransclusion { block_slot, target }
+        }),
+        2 => (any::<bool>(), 0usize..4).prop_map(|(to_nested, variant)| {
+            UiAction::MutateExternalTransclusionFile { to_nested, variant }
+        }),
         2 => (0usize..13, 0usize..4).prop_map(|(field_idx, value_idx)| {
             UiAction::EditDocumentMetadataField {
                 field_idx,

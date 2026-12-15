@@ -2,6 +2,7 @@
 
 use super::close_confirm_ops::SaveAsPickerOverride;
 use super::citations_ops::StoreWriteOp;
+use super::transclusion_ops::TransclusionPickerOverride;
 use super::{
     CachedImage, CloudSyncState, FileMenuSubmenu, LeftDrawer, RightDrawer, SettingsTab,
     focus_filter, link_ops, metadata_ops,
@@ -59,6 +60,10 @@ pub struct OverlaySnapshot {
     pub is_dragging_tab: bool,
 }
 
+/// Observable single-level transclusion expansion snapshot for one `BlockData::Transclusion` block.
+pub type TransclusionExpansionSnapshot =
+    Result<Vec<(BlockType, String)>, folio_core::TransclusionStatus>;
+
 /// Read-only snapshot of observable `FolioApp` UI state for headless model-checking oracles.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FolioUiSnapshot {
@@ -73,6 +78,7 @@ pub struct FolioUiSnapshot {
     pub active_doc_blocks: Vec<(BlockType, String)>,
     pub active_doc_block_ids: Vec<u64>,
     pub active_doc_block_annotations: Vec<folio_core::BlockAnnotations>,
+    pub active_doc_transclusions: Vec<(usize, Option<TransclusionExpansionSnapshot>)>,
     pub active_doc_word_count: usize,
     pub active_doc_paragraph_count: usize,
     pub active_scroll_percent: u8,
@@ -396,12 +402,23 @@ pub(crate) struct InputState {
     pub(super) active_isearch: Option<String>,
 }
 
+/// Background live buffer for a disk-only transclusion target edited through a parent document.
+///
+/// Owns the target's undo/redo history and dirty flag while the target is not open in any tab.
+/// Promoted directly into a tab if the user later opens the file, and saved when the parent saves.
+pub(crate) struct BackgroundTransclusionTarget {
+    pub(super) path: PathBuf,
+    pub(super) doc: folio_core::SharedDocument,
+    pub(super) dirty: bool,
+}
+
 /// Deterministic clock, date, and external-link overrides for headless tests and PBT.
 #[derive(Default)]
 pub(crate) struct TestHooks {
     pub(super) palette_clock_override: Option<u64>,
     pub(super) autosave_clock_ms: Option<u64>,
     pub(super) save_as_picker: Option<SaveAsPickerOverride>,
+    pub(super) transclusion_picker: Option<TransclusionPickerOverride>,
     pub(super) today_ymd_override: Option<String>,
     pub(super) external_opener: Option<link_ops::ExternalOpener>,
 }

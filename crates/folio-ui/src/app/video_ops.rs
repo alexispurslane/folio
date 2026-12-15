@@ -233,6 +233,7 @@ impl FolioApp {
         for p in video_paths {
             self.ensure_video_loaded(&p, base_dir.as_deref());
         }
+        self.schedule_transclusion_sync_for_doc(doc_id);
     }
 
     fn media_dims_for_block<'a>(&self, data: &'a BlockData) -> Option<(&'a str, (u32, u32), bool)> {

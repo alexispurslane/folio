@@ -17,6 +17,7 @@ pub mod render_list;
 pub mod search_worker;
 pub mod settings;
 pub mod theme;
+pub mod transclusion_worker;
 pub mod unicode_picker;
 pub mod video_player;
 pub mod wgpu_doc;
@@ -70,8 +71,9 @@ pub use render_list::{
     DocumentFrameParams, FocusDimmingMode, FocusFilter, FrameCursorState, FrameRenderResources,
     GpuQuad, HoveredBlock, LocalCitationRect, LocalLinkRect, PANE_HEADER_SLOT_HEIGHT_PX,
     PaneSurface, PreparedDocumentFrame, SearchHighlightOverlay, SearchHighlightSpan,
-    SpellFrameParams, UiBlockCache, VisibleBlockRect, VisibleCitationRect, VisibleImageRect,
-    VisibleLinkKind, VisibleLinkRect, VisibleMetadataRect, VisibleVideoRect,
+    SpellFrameParams, TransclusionFrameParams,
+    UiBlockCache, VisibleBlockRect, VisibleCitationRect, VisibleImageRect, VisibleLinkKind,
+    VisibleLinkRect, VisibleMetadataRect, VisibleTransclusionRect, VisibleVideoRect,
     block_matches_focus_filter, build_document_frame, build_document_frame_from_snapshot,
     build_document_frame_with_citations, citation_popup_rect, compute_image_display_rect,
     resolve_gripper_target,
@@ -81,6 +83,9 @@ pub use search_worker::{
     SearchRequest, SearchSnapshot, SearchSnapshotMeta, SearchWorker, SharedSearchCache,
 };
 pub use theme::{PaperTheme, ThemePalette};
+pub use transclusion_worker::{
+    TransclusionJob, TransclusionParentJob, TransclusionWorker,
+};
 pub use unicode_picker::{
     UNICODE_PICKER_GRID_COLS, UNICODE_PICKER_POPUP_ID, UNICODE_PICKER_SEARCH_ID, UnicodeCategory,
     UnicodeEntry, UnicodeMatch, UnicodePickerAction, parse_hex_codepoint, rank_unicode_entries,

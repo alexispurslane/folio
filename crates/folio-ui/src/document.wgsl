@@ -68,6 +68,27 @@ fn shade_color_glyph(rgb: vec3<f32>, fg_alpha: f32, alpha: f32) -> vec4<f32> {
     return vec4<f32>(rgb, alpha);
 }
 
+fn shade_rounded_rect(uv: vec2<f32>, fg: vec4<f32>, params: vec4<f32>) -> vec4<f32> {
+    let w = max(params.x, 2.0);
+    let h = max(params.y, 2.0);
+    let half_w = w * 0.5;
+    let half_h = h * 0.5;
+    let max_r = -max(-half_w, -half_h);
+    let radius = clamp(params.z, 0.0, max_r);
+    let px = abs(uv.x - half_w) - (half_w - radius);
+    let py = abs(uv.y - half_h) - (half_h - radius);
+    let ox = max(px, 0.0);
+    let oy = max(py, 0.0);
+    let inner_d = -max(-max(px, py), 0.0);
+    let outer_dist = sqrt(ox * ox + oy * oy) + inner_d - radius;
+    let outer_cov = 1.0 - smoothstep(-0.6, 0.6, outer_dist);
+    let stroke = params.w;
+    let inner_cov = 1.0 - smoothstep(-0.6, 0.6, outer_dist + max(stroke, 0.0));
+    let stroke_cov = clamp(outer_cov - inner_cov, 0.0, 1.0);
+    let cov = select(outer_cov, stroke_cov, stroke > 0.0);
+    return vec4<f32>(fg.rgb, cov * fg.a);
+}
+
 @vertex
 fn vs_main(v: VertexIn) -> VertexOut {
     var corners = array<vec2<f32>, 6>(
@@ -140,6 +161,14 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             discard;
         }
         return shade_color_glyph(tex.rgb, in.fg_color.a, alpha);
+    }
+
+    if (in.kind == 5u) {
+        let out_col = shade_rounded_rect(in.uv, in.fg_color, in.bg_color);
+        if (out_col.a <= 0.004) {
+            discard;
+        }
+        return out_col;
     }
 
     let sample_cov = textureSample(atlas_tex, atlas_samp, in.uv);

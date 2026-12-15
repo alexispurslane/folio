@@ -478,6 +478,9 @@ pub struct FixturePaths {
     pub fixtures: Vec<PathBuf>,
     pub large_fixture: Option<PathBuf>,
     pub pdf_fixture: PathBuf,
+    pub transclusion_plain: PathBuf,
+    pub transclusion_nested: PathBuf,
+    pub transclusion_missing: PathBuf,
     pub save_paths: Vec<PathBuf>,
     pub settings_path: PathBuf,
     pub personal_dict_path: PathBuf,
@@ -528,6 +531,39 @@ pub fn setup_fixtures(
     };
     let pdf_fixture = dir.join("spec.pdf");
     fs::write(&pdf_fixture, b"%PDF-1.7\n\x00binary-fixture").expect("write binary pdf fixture");
+    let transclusion_plain = dir.join("transclude_plain.md");
+    fs::write(
+        &transclusion_plain,
+        "# Transcluded Note\n\nIncluded body prose.",
+    )
+    .expect("write transclusion_plain");
+    disk.insert(
+        transclusion_plain.clone(),
+        DiskFileContent {
+            blocks: ModelBlock::from_pairs(&[
+                (BlockType::Heading1, "Transcluded Note"),
+                (BlockType::Text, "Included body prose."),
+            ]),
+            content_rev: 1,
+        },
+    );
+    let transclusion_nested = dir.join("transclude_nested.md");
+    fs::write(
+        &transclusion_nested,
+        "Outer nested note\n\n![[transclude_plain.md]]",
+    )
+    .expect("write transclusion_nested");
+    disk.insert(
+        transclusion_nested.clone(),
+        DiskFileContent {
+            blocks: ModelBlock::from_pairs(&[
+                (BlockType::Text, "Outer nested note"),
+                (BlockType::Transclusion, "![[transclude_plain.md]]"),
+            ]),
+            content_rev: 1,
+        },
+    );
+    let transclusion_missing = dir.join("missing_transclude.md");
     let save_paths = (0..SAVE_SLOT_COUNT)
         .map(|slot| dir.join(format!("saved-{slot}.md")))
         .collect();
@@ -540,6 +576,9 @@ pub fn setup_fixtures(
             fixtures: fixture_paths,
             large_fixture,
             pdf_fixture,
+            transclusion_plain,
+            transclusion_nested,
+            transclusion_missing,
             save_paths,
             settings_path,
             personal_dict_path,

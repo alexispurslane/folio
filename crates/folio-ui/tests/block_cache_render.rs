@@ -28,7 +28,7 @@ fn base_params(scroll_y: f64, labels_epoch: u64) -> DocumentFrameParams {
         show_page_breaks: false,
         ime_preedit: None,
         show_caret: true,
-        drop_indicator_y: None,
+        drop_indicator: None,
         dragging_block: None,
         selected_blocks: BTreeSet::new(),
         image_dimensions: HashMap::new(),
@@ -38,6 +38,7 @@ fn base_params(scroll_y: f64, labels_epoch: u64) -> DocumentFrameParams {
         metadata_card_height_px: 0.0,
         screenplay_page_breaks: None,
         motion: Default::default(),
+        transclusion: Default::default(),
     }
 }
 

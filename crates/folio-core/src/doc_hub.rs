@@ -17,7 +17,10 @@
 //!   and never broadcast; `DerivedBibliography` writebacks broadcast so spelling, search, and
 //!   heights cover the bibliography while `CitationWorker` ignores `BibliographyEntry` blocks.
 
-use crate::document::{BlockContentChange, ComposedBlockDelta, DocumentBuffer, DocumentSnapshot};
+use crate::document::{
+    Block, BlockContentChange, ComposedBlockDelta, DocumentBuffer, DocumentSnapshot,
+    TransclusionSlotState,
+};
 use crate::markdown::BibliographyEntrySpec;
 use crate::sum_tree::{BlockSumTree, MeasuredHeightEntry, TreeRootPin};
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -37,6 +40,9 @@ pub enum EditOrigin {
     /// Derived bibliography reconciliation from `CitationWorker`. Broadcasts to indexers so
     /// search, spelling, and heights cover the bibliography without looping citations.
     DerivedBibliography,
+    /// Derived transclusion synchronization from `TransclusionWorker` (triggered on open or target
+    /// save). Updates materialized transclusion spans without dirtying the parent or pushing undo.
+    DerivedTransclusion,
     /// Active tab or focused pane switched to another open document (content unchanged).
     ActiveSwitch,
 }
@@ -61,6 +67,15 @@ pub enum TreePatch {
     ReconcileBibliography {
         heading_title: String,
         entries: Vec<BibliographyEntrySpec>,
+    },
+    SyncTransclusion {
+        transclusion_id: u64,
+        target: String,
+        state: TransclusionSlotState,
+        blocks: Vec<Block>,
+        /// When `true`, overwrites even a slot currently marked `dirty_from_parent` (used when
+        /// the target document itself was explicitly saved to disk).
+        force_if_dirty: bool,
     },
 }
 
@@ -109,6 +124,7 @@ impl TreeWriteback {
         match self.patch {
             TreePatch::SetHeights { .. } => EditOrigin::DerivedLayout,
             TreePatch::ReconcileBibliography { .. } => EditOrigin::DerivedBibliography,
+            TreePatch::SyncTransclusion { .. } => EditOrigin::DerivedTransclusion,
         }
     }
 }
@@ -578,7 +594,12 @@ impl SharedDocument {
             after(&doc, token);
         }
         let changes = doc.take_pending_content_changes();
-        if outcome.changed && outcome.origin == EditOrigin::DerivedBibliography {
+        if outcome.changed
+            && matches!(
+                outcome.origin,
+                EditOrigin::DerivedBibliography | EditOrigin::DerivedTransclusion
+            )
+        {
             let snap = doc.snapshot();
             let publish_guard = self
                 .hub
@@ -591,7 +612,7 @@ impl SharedDocument {
                 PublishPayload {
                     doc_id: self.doc_id,
                     snapshot: snap,
-                    origin: EditOrigin::DerivedBibliography,
+                    origin: outcome.origin,
                     content_changes: Arc::<[BlockContentChange]>::from(changes),
                 },
             );

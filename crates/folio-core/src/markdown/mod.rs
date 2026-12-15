@@ -363,7 +363,10 @@ pub fn extract_snapshot_citations(snapshot: &DocumentSnapshot) -> Vec<CitationOc
     let slices: Vec<Vec<CitationOccurrence>> = pool.map_parallel(ranges, move |range| {
         let mut local = Vec::new();
         for (rel, block) in snap.iter_blocks(range.clone()).enumerate() {
-            if !block.data.supports_inline_markdown() || !block.data.contains_citation_start() {
+            if block.transclusion_id.is_some()
+                || !block.data.supports_inline_markdown()
+                || !block.data.contains_citation_start()
+            {
                 continue;
             }
             let block_idx = range.start + rel;
@@ -468,7 +471,7 @@ pub fn is_managed_bibliography_heading(doc: &DocumentBuffer, idx: usize) -> bool
     first_entry == idx + 1 && is_standard_bib_heading_block(&doc.block(idx).data)
 }
 
-fn is_standard_bib_heading_block(data: &BlockData) -> bool {
+pub(crate) fn is_standard_bib_heading_block(data: &BlockData) -> bool {
     matches!(
         data,
         BlockData::Heading { level: 2, text }
@@ -658,6 +661,7 @@ pub fn build_bibliography_writeback(
                     height_state: HeightState::Estimated(est),
                     generation: alloc_block_generation(),
                     omitted: false,
+                    transclusion_id: None,
                 }));
             }
             let mut candidate = snap.tree().clone();
@@ -678,6 +682,7 @@ pub fn build_bibliography_writeback(
                         height_state: HeightState::Estimated(est),
                         generation: alloc_block_generation(),
                         omitted: false,
+                        transclusion_id: None,
                     }),
                 );
             }

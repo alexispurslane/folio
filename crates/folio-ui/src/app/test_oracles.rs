@@ -1,10 +1,19 @@
 //! Snapshot inspection and independent differential recomputation oracles for `FolioApp` tests.
 
+use super::app_state::TransclusionExpansionSnapshot;
 use super::{FolioApp, FolioUiSnapshot, OverlaySnapshot, PaneSnapshot};
 use crate::settings::PanelSettings;
-use folio_core::extract_headings;
+use folio_core::{TransclusionSlotState, extract_headings};
 use folio_spell::CheckContext;
 use std::collections::HashMap;
+
+#[derive(Default)]
+struct ActiveDocBlocksSnapshot {
+    blocks: Vec<(folio_core::BlockType, String)>,
+    ids: Vec<u64>,
+    annotations: Vec<folio_core::BlockAnnotations>,
+    transclusions: Vec<(usize, Option<TransclusionExpansionSnapshot>)>,
+}
 
 impl FolioApp {
     /// Captures a read-only snapshot of observable UI state for stateful model-checking tests.
@@ -34,21 +43,13 @@ impl FolioApp {
             })
             .collect();
         let active_doc = self.active_document();
-        let (active_doc_blocks, active_doc_block_ids, active_doc_block_annotations) = active_doc
-            .map(|d| {
-                d.doc.read(|buf| {
-                    let mut blocks = Vec::with_capacity(buf.block_count());
-                    let mut ids = Vec::with_capacity(buf.block_count());
-                    let mut annotations = Vec::with_capacity(buf.block_count());
-                    for i in 0..buf.block_count() {
-                        let b = buf.block(i);
-                        blocks.push((b.data.block_type(), b.data.editable_text().into_owned()));
-                        ids.push(b.id);
-                        annotations.push(buf.block_annotations_or_empty(b.id).clone());
-                    }
-                    (blocks, ids, annotations)
-                })
-            })
+        let ActiveDocBlocksSnapshot {
+            blocks: active_doc_blocks,
+            ids: active_doc_block_ids,
+            annotations: active_doc_block_annotations,
+            transclusions: active_doc_transclusions,
+        } = active_doc
+            .map(|d| self.snapshot_active_doc_blocks(d))
             .unwrap_or_default();
         FolioUiSnapshot {
             panes,
@@ -65,6 +66,7 @@ impl FolioApp {
             active_doc_blocks,
             active_doc_block_ids,
             active_doc_block_annotations,
+            active_doc_transclusions,
             active_doc_word_count: active_doc.map_or(0, |d| d.word_count),
             active_doc_paragraph_count: active_doc.map_or(0, |d| d.paragraph_count),
             active_scroll_percent: self
@@ -120,6 +122,43 @@ impl FolioApp {
         }
     }
 
+    fn snapshot_active_doc_blocks(&self, d: &super::OpenDocument) -> ActiveDocBlocksSnapshot {
+        d.doc.read(|buf| {
+            let mut blocks = Vec::with_capacity(buf.block_count());
+            let mut ids = Vec::with_capacity(buf.block_count());
+            let mut annotations = Vec::with_capacity(buf.block_count());
+            for i in 0..buf.block_count() {
+                let b = buf.block(i);
+                blocks.push((b.data.block_type(), b.data.editable_text().into_owned()));
+                ids.push(b.id);
+                annotations.push(buf.block_annotations_or_empty(b.id).clone());
+            }
+            let mut transclusions: Vec<(usize, Option<TransclusionExpansionSnapshot>)> = buf
+                .transclusions()
+                .values()
+                .filter_map(|slot| {
+                    let span = buf.transclusion_span(slot.id)?;
+                    let state = match &slot.state {
+                        TransclusionSlotState::Pending => None,
+                        TransclusionSlotState::Status(status) => Some(Err(status.clone())),
+                        TransclusionSlotState::Resolved { .. } => Some(Ok(buf
+                            .iter_blocks(span.clone())
+                            .map(|cb| (cb.data.block_type(), cb.data.editable_text().into_owned()))
+                            .collect())),
+                    };
+                    Some((span.start, state))
+                })
+                .collect();
+            transclusions.sort_by_key(|(start, _)| *start);
+            ActiveDocBlocksSnapshot {
+                blocks,
+                ids,
+                annotations,
+                transclusions,
+            }
+        })
+    }
+
     /// Returns the fresh independent headings extracted directly from the active document buffer.
     pub fn recompute_active_headings(&self) -> Vec<(u8, String)> {
         self.active_document()
@@ -164,6 +203,9 @@ impl FolioApp {
             }
             let mut out = Vec::new();
             for idx in 0..buf.block_count() {
+                if buf.block(idx).transclusion_id.is_some() {
+                    continue;
+                }
                 let dict_spans = if dict_empty {
                     Vec::new()
                 } else {

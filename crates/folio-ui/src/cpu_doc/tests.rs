@@ -899,6 +899,80 @@ fn parallel_strip_dispatch_matches_uncached_rasterization_bit_for_bit() {
 }
 
 #[test]
+fn rounded_rect_kind_5_renders_fill_and_hairline_border_across_strip_seams() {
+    let atlas = GlyphAtlas::new(32, 32);
+    let atlas_snap = AtlasSnapshot::from_atlas(&atlas);
+    let w = 160u32;
+    let h = 96u32;
+    let paper = [0.98, 0.97, 0.95, 1.0];
+    let fill = [0.20, 0.45, 0.85, 0.50];
+    let border = [0.10, 0.20, 0.35, 0.90];
+    let box_rect = [20.0_f32, 16.0, 100.0, 56.0]; // straddles y=32 and y=64 strip seams
+
+    let quads = vec![
+        solid_quad(0.0, 0.0, w as f32, h as f32, paper),
+        // kind 5 fill (stroke == 0.0; bg_color packs [w, h, radius, stroke])
+        GpuQuad {
+            pos_size: box_rect,
+            uv_rect: [0.0, 0.0, box_rect[2], box_rect[3]],
+            fg_color: fill,
+            bg_color: [box_rect[2], box_rect[3], 10.0, 0.0],
+            kind: 5,
+            _pad: [0; 3],
+        },
+        // kind 5 hairline border (stroke == 1.0)
+        GpuQuad {
+            pos_size: box_rect,
+            uv_rect: [0.0, 0.0, box_rect[2], box_rect[3]],
+            fg_color: border,
+            bg_color: [box_rect[2], box_rect[3], 10.0, 1.0],
+            kind: 5,
+            _pad: [0; 3],
+        },
+    ];
+
+    let mut cache = CpuDocumentCache::default();
+    let (bg, strips) = collect_cpu_frame(
+        &mut cache,
+        CpuDrawParams {
+            pane_id: 505,
+            bounds: Rectangle::new(Point::ORIGIN, Size::new(w as f32, h as f32)),
+            scale_factor: 1.0,
+            scroll_y: 0.0,
+            quads: &quads,
+            atlas: &atlas_snap,
+        },
+    );
+    assert_eq!(strips.len(), 3, "box spanning y=16..64 touches strips 0, 1, and 2");
+    let composed = compose_bgra_strips_to_rgba(bg.unwrap(), &strips, w, h);
+    let reference = rasterize_quads_rgba(&quads, &atlas, w, h);
+    assert_eq!(
+        composed, reference,
+        "kind == 5 rounded box drifted across 32 px strip seams"
+    );
+
+    let paper_px = pixel_at(&composed, w, 4, 4);
+    // Corner pixel just inside bounding box (20, 16) is outside the 10 px rounded corner -> paper.
+    assert_eq!(
+        pixel_at(&composed, w, 20, 16),
+        paper_px,
+        "rounded corner must clip outside corner pixel"
+    );
+    // Interior center pixel (70, 40) gets translucent blue fill blended over paper.
+    let center_px = pixel_at(&composed, w, 70, 40);
+    assert!(
+        center_px[2] > center_px[0].saturating_add(30),
+        "expected blue-tinted rounded fill at center, got {center_px:?}"
+    );
+    // Top border midpoint (70, 16) gets darker border hairline than center fill.
+    let top_edge_px = pixel_at(&composed, w, 70, 16);
+    assert!(
+        top_edge_px[0] < center_px[0] && top_edge_px[1] < center_px[1],
+        "expected darker hairline border on top edge ({top_edge_px:?}) vs fill ({center_px:?})"
+    );
+}
+
+#[test]
 fn cache_handles_atlas_epoch_invalidation_strip_eviction_empty_quads_and_evict_pane() {
     let mut atlas = GlyphAtlas::new(32, 32);
     let mut cache = CpuDocumentCache::default();

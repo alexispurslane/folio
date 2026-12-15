@@ -71,6 +71,13 @@ impl FolioApp {
             Message::ReplaceImageBlock(pane_id, block_idx) => {
                 self.replace_image_block(pane_id, block_idx)
             }
+            Message::ReplaceTransclusionBlock(pane_id, block_idx) => {
+                self.replace_transclusion_block(pane_id, block_idx)
+            }
+            Message::RefreshTransclusions => {
+                self.schedule_transclusion_refresh();
+                Task::none()
+            }
             Message::ShiftHeldChanged(held) => {
                 self.input.shift_held = held;
                 Task::none()
@@ -99,15 +106,18 @@ impl FolioApp {
                 self.overlay.close_block_menu();
                 self.record_block_type_choice(target_type);
                 let focus_task = self.focus_editor();
-                let op_task = self.apply_block_menu_op(pane_id, block_idx, |doc, targets, cur| {
-                    match (targets, target_type.script_kind()) {
-                        (&[idx], Some(kind)) => doc
-                            .convert_script_kind(idx, kind, cur)
-                            .map_or(cur, |out| out.new_cursor),
-                        (&[idx], None) => doc.convert_block_type(idx, target_type, cur).new_cursor,
-                        (many, _) => doc.convert_blocks_type(many, target_type, cur).new_cursor,
-                    }
-                });
+                let op_task =
+                    self.apply_block_menu_op(pane_id, block_idx, false, |doc, targets, cur| {
+                        match (targets, target_type.script_kind()) {
+                            (&[idx], Some(kind)) => doc
+                                .convert_script_kind(idx, kind, cur)
+                                .map_or(cur, |out| out.new_cursor),
+                            (&[idx], None) => {
+                                doc.convert_block_type(idx, target_type, cur).new_cursor
+                            }
+                            (many, _) => doc.convert_blocks_type(many, target_type, cur).new_cursor,
+                        }
+                    });
                 Task::batch([focus_task, op_task])
             }
             Message::ConfirmConvertToMetadata => self.confirm_convert_to_metadata(),
@@ -118,18 +128,20 @@ impl FolioApp {
             Message::BlockMenuDuplicate(pane_id, block_idx) => {
                 self.overlay.close_block_menu();
                 let focus_task = self.focus_editor();
-                let op_task = self.apply_block_menu_op(pane_id, block_idx, |doc, targets, cur| {
-                    doc.duplicate_blocks(targets, cur).new_cursor
-                });
+                let op_task =
+                    self.apply_block_menu_op(pane_id, block_idx, false, |doc, targets, cur| {
+                        doc.duplicate_blocks(targets, cur).new_cursor
+                    });
                 Task::batch([focus_task, op_task])
             }
             Message::BlockMenuDelete(pane_id, block_idx) => {
                 self.overlay.close_block_menu();
                 self.clear_block_hover();
                 let focus_task = self.focus_editor();
-                let op_task = self.apply_block_menu_op(pane_id, block_idx, |doc, targets, cur| {
-                    doc.delete_blocks(targets, cur).new_cursor
-                });
+                let op_task =
+                    self.apply_block_menu_op(pane_id, block_idx, true, |doc, targets, cur| {
+                        doc.delete_blocks(targets, cur).new_cursor
+                    });
                 Task::batch([focus_task, op_task])
             }
             _ => Task::none(),
@@ -325,7 +337,6 @@ impl FolioApp {
             self.status_toast = "This document already has a Metadata block".into();
             return self.focus_editor();
         }
-        self.record_block_type_choice(block_type);
         let focus_task = self.focus_editor();
         let block_data = if block_type == BlockType::DocumentMetadata {
             let seeded = self
@@ -365,9 +376,17 @@ impl FolioApp {
                 path,
                 raw_edit: None,
             }
+        } else if block_type == BlockType::Transclusion {
+            let Some(target) =
+                self.pick_transclusion_target(pane_id, "Choose document to transclude")
+            else {
+                return focus_task;
+            };
+            BlockData::transclusion(target)
         } else {
             block_type.default_data()
         };
+        self.record_block_type_choice(block_type);
 
         let edit_task = self.edit_pane_doc_and_refresh(pane_id, |tab, doc| {
             let prev_block = tab.session.cursor.block;
@@ -447,7 +466,7 @@ impl FolioApp {
             start_window_y: start_wy,
             moved: false,
             drop_idx: block_idx,
-            drop_indicator_y: None,
+            drop_indicator: None,
         });
         self.hover.drop = None;
         Task::none()
@@ -517,10 +536,17 @@ impl FolioApp {
             && let Some(tab) = self.tab_models.get(&tab_entry.tab_id)
         {
             let local_y = window_y - tab.canvas_origin_y;
+            let drag_indices = block_drag_indices(tab, drag.from_block);
             let total_blocks = tab.doc.read(DocumentBuffer::block_count);
             let (drop_idx, drop_y) = tab.compute_block_drop_target(local_y, total_blocks);
+            let invalid = tab.doc.read(|buf| {
+                super::transclusion_ops::is_drop_gap_invalid_for_drag(buf, &drag_indices, drop_idx)
+            });
             drag.drop_idx = drop_idx;
-            drag.drop_indicator_y = Some(drop_y);
+            drag.drop_indicator = Some(crate::render_list::DropIndicator {
+                y: drop_y,
+                invalid,
+            });
         }
     }
 
@@ -557,11 +583,31 @@ impl FolioApp {
         let Some(tab_entry) = self.workspace.active_tab_of(drag.pane_id).cloned() else {
             return Task::none();
         };
+        self.clear_block_hover();
+        if drag.drop_indicator.is_some_and(|ind| ind.invalid) {
+            if let Some(tab) = self.tab_models.get_mut(&tab_entry.tab_id) {
+                tab.selected_blocks.clear();
+            }
+            return self.focus_editor();
+        }
+        let drag_indices = self
+            .tab_models
+            .get(&tab_entry.tab_id)
+            .map(|tab| block_drag_indices(tab, drag.from_block))
+            .unwrap_or_default();
+        if self
+            .try_route_block_drag_to_transclusion(drag.pane_id, &drag_indices, drag.drop_idx)
+            .is_some()
+        {
+            if let Some(tab) = self.tab_models.get_mut(&tab_entry.tab_id) {
+                tab.selected_blocks.clear();
+            }
+            return self.focus_editor();
+        }
         let moved_any = self
             .tab_models
             .get_mut(&tab_entry.tab_id)
             .is_some_and(|tab| commit_block_drag_move(tab, &drag));
-        self.clear_block_hover();
         let focus_task = self.focus_editor();
         if moved_any {
             self.mark_document_dirty(tab_entry.doc_id);
@@ -569,17 +615,45 @@ impl FolioApp {
         focus_task
     }
 
-    fn apply_block_menu_op<F>(&mut self, pane_id: PaneId, block_idx: usize, op: F) -> Task<Message>
+    fn apply_block_menu_op<F>(
+        &mut self,
+        pane_id: PaneId,
+        block_idx: usize,
+        allow_full_span_parent: bool,
+        op: F,
+    ) -> Task<Message>
     where
         F: FnOnce(&mut DocumentBuffer, &[usize], DocPos) -> DocPos,
     {
+        let targets: Vec<usize> = self
+            .workspace
+            .active_tab_of(pane_id)
+            .and_then(|e| self.tab_models.get(&e.tab_id))
+            .map_or_else(
+                || vec![block_idx],
+                |tab| {
+                    if tab.selected_blocks.is_empty() {
+                        vec![block_idx]
+                    } else {
+                        tab.selected_blocks.iter().copied().collect()
+                    }
+                },
+            );
+        let mut op_slot = Some(op);
+        let routed = self.try_route_block_menu_op_to_transclusion(
+            pane_id,
+            &targets,
+            allow_full_span_parent,
+            |doc, t_targets, cur| op_slot.take().map_or(cur, |f| f(doc, t_targets, cur)),
+        );
+        if routed {
+            return Task::none();
+        }
+        let Some(op) = op_slot.take() else {
+            return Task::none();
+        };
         self.edit_pane_doc_and_refresh(pane_id, |tab, doc| {
             let cur = tab.session.cursor;
-            let targets: Vec<usize> = if tab.selected_blocks.is_empty() {
-                vec![block_idx]
-            } else {
-                tab.selected_blocks.iter().copied().collect()
-            };
             let new_cursor = op(doc, &targets, cur);
             tab.session.cursor = new_cursor;
             tab.session.clear_selection();
@@ -619,7 +693,9 @@ impl FolioApp {
 
     pub(super) fn update_context_menu(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::ContextCut => self.run_context_command(EditorCommand::KillRegion, true),
+            Message::ContextCut => self
+                .try_route_context_command_to_transclusion(EditorCommand::KillRegion)
+                .unwrap_or_else(|| self.run_context_command(EditorCommand::KillRegion, true)),
             Message::ContextCopy => self.run_context_command(EditorCommand::CopyRegion, false),
             Message::ContextPaste => {
                 self.overlay.close_context_menu();
@@ -632,8 +708,12 @@ impl FolioApp {
             Message::ContextSelectAll => {
                 self.run_context_command(EditorCommand::MarkWholeBuffer, false)
             }
-            Message::ContextUndo => self.run_context_command(EditorCommand::Undo, true),
-            Message::ContextRedo => self.run_context_command(EditorCommand::Redo, true),
+            Message::ContextUndo => self
+                .try_route_context_command_to_transclusion(EditorCommand::Undo)
+                .unwrap_or_else(|| self.run_context_command(EditorCommand::Undo, true)),
+            Message::ContextRedo => self
+                .try_route_context_command_to_transclusion(EditorCommand::Redo)
+                .unwrap_or_else(|| self.run_context_command(EditorCommand::Redo, true)),
             Message::ContextInsertCitation => self.insert_citation_trigger_in_focused_pane(),
             Message::ContextOpenLink(pane_id, target) => {
                 self.overlay.close_context_menu();
@@ -644,6 +724,9 @@ impl FolioApp {
     }
 
     fn paste_clipboard_into_focused_pane(&mut self, clip: Option<String>) -> Task<Message> {
+        if let Some(task) = self.try_route_paste_to_transclusion(clip.clone()) {
+            return task;
+        }
         let pane = self.workspace.focused_pane;
         let Some(tab_entry) = self.workspace.active_tab_of(pane).cloned() else {
             return Task::none();
@@ -692,6 +775,14 @@ impl FolioApp {
             return self.open_or_update_unified_autocomplete(pane, trig, caret_rect);
         }
         Task::none()
+    }
+}
+
+fn block_drag_indices(tab: &crate::doc_widget::LiveTabModel, from_block: usize) -> Vec<usize> {
+    if tab.selected_blocks.len() > 1 && tab.selected_blocks.contains(&from_block) {
+        tab.selected_blocks.iter().copied().collect()
+    } else {
+        vec![from_block]
     }
 }
 

@@ -33,6 +33,7 @@ macro_rules! match_primary_block_text {
             Self::Latex { tex } => Some(tex),
             Self::Image { .. }
             | Self::Video { .. }
+            | Self::Transclusion { .. }
             | Self::Table { .. }
             | Self::Divider
             | Self::DocumentMetadata(_) => None,
@@ -130,6 +131,7 @@ pub enum BlockType {
     Latex,
     Image,
     Video,
+    Transclusion,
     Table,
     Divider,
     DocumentMetadata,
@@ -188,6 +190,7 @@ impl BlockType {
             Self::Table,
             Self::Image,
             Self::Video,
+            Self::Transclusion,
             Self::Divider,
             Self::DocumentMetadata,
             Self::CalloutNote,
@@ -258,6 +261,7 @@ impl BlockType {
             Self::Latex => "LaTeX Math",
             Self::Image => "Image",
             Self::Video => "Video",
+            Self::Transclusion => "Transclusion",
             Self::Table => "Table",
             Self::Divider => "Divider",
             Self::DocumentMetadata => "Metadata",
@@ -293,6 +297,7 @@ impl BlockType {
             Self::Latex => "∑",
             Self::Image => "IMG",
             Self::Video => "VID",
+            Self::Transclusion => "DOC",
             Self::Table => "TBL",
             Self::Divider => "—",
             Self::DocumentMetadata => "META",
@@ -383,6 +388,9 @@ impl BlockType {
                 path: "video.mp4".to_owned(),
                 raw_edit: None,
             },
+            Self::Transclusion => BlockData::Transclusion {
+                target: String::new(),
+            },
             Self::Table => BlockData::Table {
                 headers: vec!["Column 1".to_owned(), "Column 2".to_owned()],
                 rows: vec![vec![String::new(), String::new()]],
@@ -461,6 +469,10 @@ pub enum BlockData {
         #[serde(skip)]
         raw_edit: Option<BlockText>,
     },
+    Transclusion {
+        #[serde(default)]
+        target: String,
+    },
     Table {
         headers: Vec<String>,
         rows: Vec<Vec<String>>,
@@ -532,6 +544,12 @@ impl BlockData {
     pub fn latex(s: impl AsRef<str>) -> Self {
         Self::Latex {
             tex: BlockText::from_str_slice(s.as_ref()),
+        }
+    }
+
+    pub fn transclusion(target: impl Into<String>) -> Self {
+        Self::Transclusion {
+            target: target.into(),
         }
     }
 
@@ -623,6 +641,7 @@ impl BlockData {
             Self::Latex { .. } => BlockType::Latex,
             Self::Image { .. } => BlockType::Image,
             Self::Video { .. } => BlockType::Video,
+            Self::Transclusion { .. } => BlockType::Transclusion,
             Self::Table { .. } => BlockType::Table,
             Self::Divider => BlockType::Divider,
             Self::DocumentMetadata(_) => BlockType::DocumentMetadata,
@@ -662,7 +681,7 @@ impl BlockData {
     /// Returns whether this block counts as a non-empty content block for status-bar stats.
     pub fn is_non_empty(&self) -> bool {
         match self {
-            Self::Divider | Self::DocumentMetadata(_) => true,
+            Self::Divider | Self::DocumentMetadata(_) | Self::Transclusion { .. } => true,
             Self::Table { headers, rows, .. } => !headers.is_empty() || !rows.is_empty(),
             Self::Image { path, alt, .. } => !path.is_empty() || !alt.is_empty(),
             Self::Video { path, caption, .. } => !path.is_empty() || !caption.is_empty(),
@@ -696,6 +715,9 @@ impl BlockData {
                 ))),
                 Cow::Borrowed,
             ),
+            Self::Transclusion { target } => Cow::Owned(BlockText::from(
+                super::transclusion::format_transclusion_markdown(target),
+            )),
             Self::Table {
                 headers,
                 rows,
@@ -734,6 +756,9 @@ impl BlockData {
                 },
                 BlockText::to_rope_cow,
             ),
+            Self::Transclusion { target } => Cow::Owned(Rope::from_str(
+                &super::transclusion::format_transclusion_markdown(target),
+            )),
             Self::Table {
                 headers,
                 rows,
@@ -768,6 +793,9 @@ impl BlockData {
                 || Cow::Owned(super::video_md::format_video_markdown(caption, path)),
                 BlockText::as_cow,
             ),
+            Self::Transclusion { target } => Cow::Owned(
+                super::transclusion::format_transclusion_markdown(target),
+            ),
             Self::Table {
                 headers,
                 rows,
@@ -787,6 +815,9 @@ impl BlockData {
 
     /// Zero-allocation check for whether this block's editable text contains `"[@"`.
     pub fn contains_citation_start(&self) -> bool {
+        if matches!(self, Self::Transclusion { .. }) {
+            return false;
+        }
         if let Some(bt) = self.primary_block_text() {
             return bt.contains_citation_start();
         }
@@ -824,6 +855,7 @@ impl BlockData {
                 || super::video_md::format_video_markdown(caption, path).len(),
                 BlockText::len_bytes,
             ),
+            Self::Transclusion { target } => target.len() + 5,
             Self::Table {
                 headers,
                 rows,
@@ -956,7 +988,7 @@ impl BlockData {
 
     pub fn count_words(&self) -> usize {
         match self {
-            Self::Divider | Self::DocumentMetadata(_) => 0,
+            Self::Divider | Self::DocumentMetadata(_) | Self::Transclusion { .. } => 0,
             Self::Table { headers, rows, .. } => {
                 let h: usize = headers.iter().map(|c| count_words_str(c)).sum();
                 let r: usize = rows
@@ -1064,6 +1096,9 @@ impl BlockData {
             Self::Video { caption, path, .. } => {
                 out.push_str(&super::video_md::format_video_markdown(caption, path));
             }
+            Self::Transclusion { target } => {
+                out.push_str(&super::transclusion::format_transclusion_markdown(target));
+            }
             Self::Table { headers, rows, .. } => write_table_markdown(headers, rows, out),
             Self::Divider => out.push_str("---"),
             Self::DocumentMetadata(meta) => write_yaml_frontmatter(meta, out),
@@ -1089,6 +1124,7 @@ impl BlockData {
             }
             Self::Image { .. } => 140.0,
             Self::Video { .. } => 220.0,
+            Self::Transclusion { .. } => 80.0,
             Self::Table { rows, .. } => ((rows.len() + 1) as f32) * 34.0 + 24.0,
             Self::Code { code, .. } => {
                 let lines = code.len_lines().max(1) as f32;
@@ -1156,6 +1192,9 @@ pub struct Block {
     pub height_state: HeightState,
     pub generation: u64,
     pub omitted: bool,
+    /// When `Some(tid)`, this block belongs to the materialized transclusion slot `tid`.
+    /// `None` means a normal block owned directly by this document.
+    pub transclusion_id: Option<u64>,
 }
 
 impl Block {
@@ -1251,6 +1290,11 @@ pub(super) fn make_block_with_text(
                     raw_edit: None,
                 }
             }
+        }
+        BlockType::Transclusion => {
+            let s = text.to_string();
+            let target = super::transclusion::parse_transclusion_markdown(&s).unwrap_or(s);
+            BlockData::Transclusion { target }
         }
         BlockType::Table => {
             let s = text.to_string();

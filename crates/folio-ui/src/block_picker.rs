@@ -223,6 +223,7 @@ pub const fn block_type_stable_key(bt: BlockType) -> &'static str {
         BlockType::Latex => "latex",
         BlockType::Image => "image",
         BlockType::Video => "video",
+        BlockType::Transclusion => "transclusion",
         BlockType::Table => "table",
         BlockType::Divider => "divider",
         BlockType::DocumentMetadata => "document_metadata",
@@ -259,6 +260,7 @@ pub const fn block_type_keywords(bt: BlockType) -> &'static str {
         BlockType::Latex => "math equation formula tex display $$",
         BlockType::Image => "picture figure photo media graphic img",
         BlockType::Video => "video movie clip mp4 webm player media film",
+        BlockType::Transclusion => "transclude transclusion include embed document link markdown subdoc ![[",
         BlockType::Table => "grid columns rows spreadsheet matrix markdown",
         BlockType::Divider => "horizontal rule hr separator line break ---",
         BlockType::DocumentMetadata => {

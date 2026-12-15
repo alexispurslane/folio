@@ -12,6 +12,7 @@ use super::markdown_blocks::{
     strip_heading_prefix,
 };
 use super::script::ScriptElementKind;
+use super::transclusion::parse_transclusion_markdown;
 use super::video_md::{is_video_path, parse_video_markdown};
 use std::borrow::Cow;
 
@@ -142,6 +143,7 @@ fn starts_with_text_char_sigil(lead_trimmed: &str) -> bool {
         || is_thematic_break(trimmed)
         || strip_heading_prefix(lead_trimmed).is_some()
         || strip_bullet_prefix(lead_trimmed).is_some()
+        || parse_transclusion_markdown(trimmed).is_some()
         || parse_video_markdown(trimmed).is_some()
         || parse_escaped_image_markdown(trimmed).is_some()
         || starts_with_escaped_html_comment(trimmed)
@@ -247,6 +249,7 @@ fn starts_with_folio_directive(lead_trimmed: &str) -> bool {
     trimmed.starts_with("<!--")
         || parse_fence_open(trimmed).is_some()
         || trimmed == "$$"
+        || parse_transclusion_markdown(trimmed).is_some()
         || parse_video_markdown(trimmed).is_some()
         || parse_escaped_image_markdown(trimmed).is_some()
 }
@@ -550,6 +553,9 @@ pub(super) fn canonicalize_block_data(data: &mut BlockData) {
                 *data = BlockData::Text { text };
             }
         }
+        BlockData::Transclusion { target } => {
+            super::transclusion::canonicalize_transclusion_target(target);
+        }
         BlockData::Divider => {}
         BlockData::DocumentMetadata(meta) => {
             super::metadata::canonicalize_document_metadata(meta);
@@ -656,6 +662,18 @@ pub(super) fn check_block_data_invariants(data: &BlockData) {
             assert!(
                 !path.trim().is_empty(),
                 "Video block must hold a non-empty source path"
+            );
+        }
+        BlockData::Transclusion { target } => {
+            assert_no_line_breaks("Transclusion target", target);
+            assert_eq!(
+                target.trim(),
+                target.as_str(),
+                "untrimmed Transclusion target: {target:?}"
+            );
+            assert!(
+                !target.contains("]]"),
+                "Transclusion target must not contain closing `]]`: {target:?}"
             );
         }
         BlockData::Divider => {}

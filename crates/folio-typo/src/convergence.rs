@@ -962,6 +962,7 @@ where
         // math layout; leave their Estimated or UI-measured heights untouched offscreen.
         BlockData::Image { .. }
         | BlockData::Video { .. }
+        | BlockData::Transclusion { .. }
         | BlockData::DocumentMetadata(_)
         | BlockData::Latex { .. } => None,
         _ => None,

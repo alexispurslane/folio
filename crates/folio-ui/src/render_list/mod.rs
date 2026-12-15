@@ -8,6 +8,7 @@ mod frame_types;
 mod icons_vec;
 mod prose;
 mod screenplay;
+mod transclusion;
 
 pub use frame_types::*;
 pub use screenplay::block_matches_focus_filter;
@@ -19,7 +20,7 @@ use folio_core::{
     DocumentSnapshot, EditorSession, MeasuredHeightEntry,
 };
 use folio_typo::{
-    AlignmentMode, ArticleFont, BULLET_INDENT_PX, CALLOUT_BLOCK_GAP_PX, CALLOUT_BOTTOM_PAD_PX,
+    AlignmentMode, BULLET_INDENT_PX, CALLOUT_BLOCK_GAP_PX, CALLOUT_BOTTOM_PAD_PX,
     CALLOUT_HEADER_H_PX, CALLOUT_PAD_X_PX, GlyphAtlas, MathLayoutEngine, NUMBERED_INDENT_PX,
     ParagraphLayoutEngine, QUOTE_INDENT_PX, Rect, TypographyConfig, clamped_frame_typography,
     effective_block_typography,
@@ -29,8 +30,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use self::blocks::{
-    FramedBlockSpec, MediaBlockKind, MediaBlockSpec, render_framed_editable_block,
-    render_gfm_table, render_latex_display, render_media_block,
+    FramedBlockSpec, MediaBlockKind, MediaBlockSpec, block_grip_y, mono_framed_typography,
+    render_framed_editable_block, render_gfm_table, render_latex_display, render_media_block,
 };
 use self::decorations::{GlyphDrawStyle, QuadSink, VectorIconDraw};
 use self::prose::{ProseBlockSpec, render_prose_block};
@@ -162,6 +163,7 @@ struct FrameContext<'a, F> {
     sink: QuadSink,
     image_rects: Vec<VisibleImageRect>,
     video_rects: Vec<VisibleVideoRect>,
+    transclusion_rects: Vec<VisibleTransclusionRect>,
     metadata_rect: Option<VisibleMetadataRect>,
     citation_rects: Vec<VisibleCitationRect>,
     link_rects: Vec<VisibleLinkRect>,
@@ -171,6 +173,7 @@ struct FrameContext<'a, F> {
     image_dimensions: &'a HashMap<String, (u32, u32)>,
     entity_focus_matcher: Option<Arc<folio_core::EntityFocusMatcher>>,
     current_numbered_ordinal: Option<usize>,
+    in_transclusion: bool,
 }
 
 pub(super) struct BlockDisplayHighlights {
@@ -395,6 +398,7 @@ where
         sink: QuadSink::with_capacity(2048),
         image_rects: Vec::new(),
         video_rects: Vec::new(),
+        transclusion_rects: Vec::new(),
         metadata_rect: None,
         citation_rects: Vec::new(),
         link_rects: Vec::new(),
@@ -414,6 +418,7 @@ where
             _ => None,
         }),
         current_numbered_ordinal: None,
+        in_transclusion: false,
     };
 
     // 1. Paper background fill (cover the full rounded physical pane at fractional DPI).
@@ -466,6 +471,7 @@ where
         block_rects,
         image_rects: ctx.image_rects,
         video_rects: ctx.video_rects,
+        transclusion_rects: ctx.transclusion_rects,
         metadata_rect: ctx.metadata_rect,
         citation_rects: ctx.citation_rects,
         link_rects: ctx.link_rects,
@@ -540,6 +546,7 @@ where
         let mut block_rects: Vec<VisibleBlockRect> = Vec::with_capacity(visible_seed.len() + 4);
         let mut caret_visible = false;
         let mut block_idx = visible_start;
+        let mut trans_tracker = transclusion::TransclusionSpanTracker::default();
 
         self.current_numbered_ordinal = None;
         while block_idx < total_blocks
@@ -547,6 +554,7 @@ where
                 || running_y < f64::from(self.params.viewport_height) + 80.0)
         {
             let block_y_f32 = running_y as f32;
+            trans_tracker.before_block(self, doc, (block_idx, block_y_f32, active_pos.block));
             if let Some(pair) = folio_typo::dual_dialogue_pair_at(doc, block_idx)
                 && block_idx == pair.left_range.start
             {
@@ -564,6 +572,7 @@ where
                     &mut block_rects,
                     &mut measured_heights,
                 );
+                trans_tracker.after_block(block_y_f32, out.pair_height);
                 if out.caret_visible {
                     caret_visible = true;
                 }
@@ -604,6 +613,7 @@ where
                     &mut block_rects,
                     &mut measured_heights,
                 );
+            trans_tracker.after_block(block_y_f32, measured_height);
             if block_caret_visible {
                 caret_visible = true;
             }
@@ -640,6 +650,7 @@ where
             running_y += f64::from(measured_height);
             block_idx += 1;
         }
+        trans_tracker.finish(self);
 
         (
             visible_start..block_idx,
@@ -684,6 +695,7 @@ where
                 data,
                 BlockData::Image { .. }
                     | BlockData::Video { .. }
+                    | BlockData::Transclusion { .. }
                     | BlockData::DocumentMetadata(_)
                     | BlockData::BibliographyEntry { .. }
             );
@@ -698,7 +710,17 @@ where
             is_dimmed,
             is_selected,
         };
+        let is_materialized_transclusion = block_arc.transclusion_id.is_some()
+            && !matches!(data, BlockData::Transclusion { .. });
+        let saved_palette = self.palette;
+        let saved_in_transclusion = self.in_transclusion;
+        if is_materialized_transclusion {
+            self.palette = saved_palette.transcluded_palette();
+            self.in_transclusion = true;
+        }
         let measured_height = self.render_block_by_type(doc, &block_arc, &state);
+        self.palette = saved_palette;
+        self.in_transclusion = saved_in_transclusion;
         self.finalize_selected_bg(selected_bg_slot, block_y_f32, measured_height);
         if !block_flags.is_empty() {
             let flag_col = self.palette.primary_flag_accent(block_flags);
@@ -827,7 +849,7 @@ where
         );
     }
 
-    fn render_block_by_type(
+    pub(super) fn render_block_by_type(
         &mut self,
         doc: &DocumentSnapshot,
         block: &folio_core::Block,
@@ -874,6 +896,9 @@ where
             }
             BlockData::Video { caption, path, .. } => {
                 self.render_media_variant(MediaBlockKind::Video, caption, path, state)
+            }
+            BlockData::Transclusion { target } => {
+                transclusion::render_transclusion_block(self, doc, block.id, target, state)
             }
             BlockData::Quote { .. } => self.render_quote_block(block, state),
             BlockData::Callout { kind, .. } => self.render_callout_block(block, *kind, state),
@@ -1378,112 +1403,5 @@ where
             color,
             self.scale,
         );
-    }
-
-    fn emit_drop_indicator(&mut self) {
-        let Some(drop_y) = self.params.drop_indicator_y else {
-            return;
-        };
-        self.sink.push_rect(
-            Rect {
-                x: self.margin_x - 6.0,
-                y: drop_y - 1.5,
-                width: self.frame_typo.measure_px + 12.0,
-                height: 3.0,
-            },
-            self.palette.accent,
-            self.scale,
-        );
-        self.sink.push_rect(
-            Rect {
-                x: self.margin_x - 10.0,
-                y: drop_y - 3.5,
-                width: 7.0,
-                height: 7.0,
-            },
-            self.palette.accent,
-            self.scale,
-        );
-    }
-
-    fn emit_caret_and_preedit(&mut self, caret_visible: bool) {
-        let caret_in_viewport = caret_visible
-            && self.caret_viewport_rect.y + self.caret_viewport_rect.height > 0.0
-            && self.caret_viewport_rect.y < self.params.viewport_height;
-        if !(self.params.show_caret && caret_in_viewport && self.params.selected_blocks.is_empty())
-        {
-            return;
-        }
-
-        let draw_rect = match self.params.motion.caret_glide {
-            Some((from, progress)) => {
-                crate::motion::resolve_caret_glide_rect(from, self.caret_viewport_rect, progress)
-            }
-            None => self.caret_viewport_rect,
-        };
-
-        if let Some(ref preedit) = self.params.ime_preedit
-            && !preedit.is_empty()
-        {
-            let preedit_w =
-                (preedit.chars().count() as f32 * self.frame_typo.font_size_px * 0.55).max(16.0);
-            self.sink.push_rect(
-                Rect {
-                    x: draw_rect.x,
-                    y: draw_rect.y + draw_rect.height - 2.0,
-                    width: preedit_w,
-                    height: 2.0,
-                },
-                self.palette.accent,
-                self.scale,
-            );
-        }
-        self.sink.push_rect(
-            Rect {
-                x: draw_rect.x,
-                y: draw_rect.y + 2.0,
-                width: 2.0,
-                height: (draw_rect.height - 4.0).max(14.0),
-            },
-            self.palette.caret,
-            self.scale,
-        );
-    }
-}
-
-fn mono_framed_typography(frame_typo: &TypographyConfig, size_mult: f32) -> TypographyConfig {
-    let mut code_typo = frame_typo.clone();
-    code_typo.article_font = ArticleFont::IaWriterMono;
-    code_typo.font_size_px = (frame_typo.font_size_px * size_mult).max(12.0);
-    code_typo.alignment = AlignmentMode::RaggedRight;
-    code_typo.enable_hyphenation = false;
-    code_typo.enable_ligatures = false;
-    code_typo.measure_px = (frame_typo.measure_px - 28.0).max(160.0);
-    code_typo
-}
-
-fn block_grip_y(data: &BlockData, frame_typo: &TypographyConfig, block_y: f32) -> f32 {
-    match data {
-        BlockData::Heading { level, .. } => {
-            let scale_h = match *level {
-                1 => 1.72,
-                2 => 1.42,
-                3 => 1.22,
-                _ => 1.08,
-            };
-            let lh = frame_typo.font_size_px * scale_h * frame_typo.line_height_mult;
-            block_y + (lh * 0.5 - 12.0).max(2.0)
-        }
-        BlockData::Code { .. }
-        | BlockData::Latex { .. }
-        | BlockData::Table { .. }
-        | BlockData::Image { .. }
-        | BlockData::Video { .. }
-        | BlockData::DocumentMetadata(_) => block_y + 6.0,
-        BlockData::Divider => block_y + 2.0,
-        BlockData::Script { kind, .. } => {
-            block_y + screenplay::script_block_insets(frame_typo, *kind).1 + 2.0
-        }
-        _ => block_y + 2.0,
     }
 }

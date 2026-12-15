@@ -25,7 +25,7 @@ use iced::clipboard;
 use iced::widget::{Id, operation};
 use std::collections::HashSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
@@ -278,6 +278,7 @@ impl FolioApp {
                 self.media.focus_filter_cache = None;
             }
         }
+        self.prune_unused_transclusion_targets();
     }
 
     pub(super) fn clear_active_block_selection(&mut self) {
@@ -690,7 +691,6 @@ impl FolioApp {
     ) -> Task<Message> {
         let title = loaded.title;
         let open_path = loaded.path;
-        let save_state = loaded.autosave_state.tab_save_state();
         let id = DocId(self.next_doc_id);
         self.next_doc_id += 1;
         let has_custom_citation_settings = open_path
@@ -703,13 +703,23 @@ impl FolioApp {
                 citation_style: self.settings.citation_style,
                 placement: self.settings.placement,
             });
+        let now_ms = self.now_ms();
+        let mut buf = loaded.buf;
+        let mut autosave_state = loaded.autosave_state;
+        if let Some(bg) = self.take_background_transclusion_target(&path)
+            && bg.dirty
+        {
+            buf = bg.doc.read(Clone::clone);
+            autosave_state = autosave_state.on_edit(now_ms, buf.version());
+        }
+        let save_state = autosave_state.tab_save_state();
         let shared_doc = self.insert_open_document(OpenDocumentSpec {
             id,
             path: open_path,
             base_sha256: loaded.base_sha256,
-            autosave_state: loaded.autosave_state,
+            autosave_state,
             title: title.clone(),
-            buf: loaded.buf,
+            buf,
             cite_cfg,
             has_custom_citation_settings,
             sidecar,
@@ -1058,15 +1068,15 @@ impl FolioApp {
             .get(&doc_id)
             .map(|open| open.doc.read(DocumentBuffer::to_markdown))
             .unwrap_or_default();
+        let old_parent_dir = self
+            .documents
+            .get(&doc_id)
+            .and_then(|open| open.path.as_deref())
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
         let old_key = self.document_key_for_doc(doc_id);
         let mtime = self.mtime_override();
-        let write_result = fs::write(&path, content.as_bytes()).inspect(|()| {
-            if let Some(stamp) = mtime
-                && let Ok(f) = fs::OpenOptions::new().write(true).open(&path)
-            {
-                let _ = f.set_modified(stamp);
-            }
-        });
+        let write_result = folio_core::atomic_write_bytes(&path, content.as_bytes(), mtime);
         match write_result {
             Ok(()) => {
                 self.detach_other_open_docs_at_path(doc_id, &path);
@@ -1100,6 +1110,14 @@ impl FolioApp {
                     folio_core::TabSaveState::Clean,
                 );
                 self.record_recent_file(path.clone());
+                self.save_dirty_transclusions_for_parent(doc_id);
+                self.schedule_transclusion_sync_for_saved_target(&path);
+                let new_parent_dir = path.parent().map(Path::to_path_buf);
+                if old_parent_dir != new_parent_dir {
+                    self.schedule_transclusion_sync_for_doc(doc_id);
+                } else {
+                    self.schedule_pending_transclusions_for_doc(doc_id);
+                }
                 self.status_toast = format!("Saved {}", path.display());
                 Ok(())
             }
@@ -1146,6 +1164,7 @@ impl FolioApp {
         }
         self.clamp_tab_models_for_doc(doc_id, total_blocks);
         self.prune_stale_video_sessions();
+        self.schedule_pending_transclusions_for_doc(doc_id);
         self.record_session_word_delta(old_words, new_words);
         self.record_typed_words(delta as u64);
         self.sync_after_document_mutation(doc_id);

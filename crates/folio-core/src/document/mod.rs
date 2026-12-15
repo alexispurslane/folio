@@ -20,18 +20,24 @@ mod inline_format;
 mod markdown_blocks;
 mod md_escape;
 mod metadata;
+mod multi_block_edits;
 mod script;
 mod script_edits;
 pub(crate) mod script_md;
 mod serialization;
 mod smart_typography;
 mod text_utils;
+mod transclusion;
 mod undo;
 mod video_md;
 
 use undo::{BlockUndoOp, RecordedBlock, SpliceBlocksOp, SpliceEntry, UndoRecord};
 
-type BuiltBlockChunk = (Vec<Arc<Block>>, BTreeMap<u64, BlockAnnotations>);
+type BuiltBlockChunk = (
+    Vec<Arc<Block>>,
+    BTreeMap<u64, BlockAnnotations>,
+    BTreeMap<u64, TransclusionSlot>,
+);
 
 pub use block::{Block, BlockData, BlockType, CalloutKind, DocPos, HeightState};
 pub use block_text::{BLOCK_TEXT_ROPE_THRESHOLD, BlockText};
@@ -56,6 +62,15 @@ pub use script::{
 };
 pub(crate) use smart_typography::in_open_code_or_math_span;
 pub use smart_typography::{SmartReplacement, compute_smart_typography, in_citation_or_link_url};
+pub use transclusion::{
+    DEFAULT_MAX_TRANSCLUSION_BLOCKS, TransclusionExpansion, TransclusionSlot,
+    TransclusionSlotState, TransclusionStatus, build_transclusion_writeback,
+    canonical_transclusion_key, expand_single_level_transclusion,
+    expand_single_level_transclusion_with_limit, format_transclusion_markdown,
+    normalize_lexical_path, parse_transclusion_markdown, relative_or_absolute_transclusion_target,
+    resolve_transclusion_path, resolve_transclusion_snapshot,
+};
+pub use undo::TransclusionUndoStep;
 pub use video_md::{format_video_markdown, is_video_path, parse_video_markdown};
 pub use text_utils::{
     count_words_rope, count_words_str, estimate_block_height_px, floor_char_boundary,
@@ -281,6 +296,10 @@ macro_rules! delegate_sum_tree_queries {
             self.tree.script_block_count()
         }
 
+        pub fn transclusion_count(&self) -> usize {
+            self.tree.transclusion_count()
+        }
+
         pub fn scene_heading_count(&self) -> usize {
             self.tree.scene_heading_count()
         }
@@ -403,6 +422,60 @@ macro_rules! delegate_sum_tree_queries {
             DocPos::new(b, off)
         }
 
+        /// Returns the map of transclusion slots keyed by stable `TransclusionId`.
+        pub fn transclusions(&self) -> &BTreeMap<u64, TransclusionSlot> {
+            &self.transclusions
+        }
+
+        /// Returns the `TransclusionSlot` metadata for `tid`, if present.
+        pub fn transclusion_slot(&self, tid: u64) -> Option<&TransclusionSlot> {
+            self.transclusions.get(&tid)
+        }
+
+        /// Returns the contiguous block index range `start..end` belonging to `tid`.
+        pub fn transclusion_span(&self, tid: u64) -> Option<Range<usize>> {
+            if !self.transclusions.contains_key(&tid) || self.tree.transclusion_count() == 0 {
+                return None;
+            }
+            let total = self.block_count();
+            let mut start = None;
+            let mut end = 0usize;
+            for (idx, blk) in self.iter_blocks(0..total).enumerate() {
+                if blk.transclusion_id == Some(tid) {
+                    if start.is_none() {
+                        start = Some(idx);
+                    }
+                    end = idx + 1;
+                } else if start.is_some() {
+                    break;
+                }
+            }
+            start.map(|s| s..end)
+        }
+
+        /// Returns `(tid, start..end)` when `block_idx` belongs to a transclusion slot.
+        pub fn transclusion_span_at(&self, block_idx: usize) -> Option<(u64, Range<usize>)> {
+            if block_idx >= self.block_count() || self.transclusions.is_empty() {
+                return None;
+            }
+            let tid = self.block(block_idx).transclusion_id?;
+            let mut start = block_idx;
+            while start > 0 && self.block(start - 1).transclusion_id == Some(tid) {
+                start -= 1;
+            }
+            let total = self.block_count();
+            let mut end = block_idx + 1;
+            while end < total && self.block(end).transclusion_id == Some(tid) {
+                end += 1;
+            }
+            Some((tid, start..end))
+        }
+
+        /// Returns `true` when any transclusion slot was modified through this parent document.
+        pub fn has_dirty_transclusions(&self) -> bool {
+            self.transclusions.values().any(|s| s.dirty_from_parent)
+        }
+
         /// Detects whether `block_idx` belongs to a valid Dual Dialogue pair, returning both the
         /// left (`Character { dual: false }` + body) and right (`Character { dual: true }` + body)
         /// ranges. Returns `None` for unpaired `Character { dual: true }` blocks.
@@ -421,6 +494,7 @@ pub struct DocumentSnapshot {
     next_id: u64,
     tree: BlockSumTree,
     annotations: Arc<BTreeMap<u64, BlockAnnotations>>,
+    transclusions: Arc<BTreeMap<u64, TransclusionSlot>>,
     recent_deltas: Arc<Vec<BlockDelta>>,
 }
 
@@ -504,6 +578,7 @@ pub struct DocumentBuffer {
     buffer_id: u64,
     tree: BlockSumTree,
     annotations: Arc<BTreeMap<u64, BlockAnnotations>>,
+    transclusions: Arc<BTreeMap<u64, TransclusionSlot>>,
     version: u64,
     next_id: u64,
     undo_log: Vec<UndoRecord>,
@@ -521,12 +596,14 @@ impl DocumentBuffer {
     pub(super) fn from_tree(
         tree: BlockSumTree,
         annotations: BTreeMap<u64, BlockAnnotations>,
+        transclusions: BTreeMap<u64, TransclusionSlot>,
         next_id: u64,
     ) -> Self {
         Self {
             buffer_id: alloc_buffer_id(),
             tree,
             annotations: Arc::new(annotations),
+            transclusions: Arc::new(transclusions),
             version: 1,
             next_id,
             undo_log: Vec::new(),
@@ -580,10 +657,12 @@ impl DocumentBuffer {
 
         if total < 4_096 || workers <= 1 {
             let base_gen = alloc_block_generation_batch(total as u64);
-            let (nodes, annotations) = build_block_arcs_and_annotations(list, 1, base_gen);
+            let (nodes, annotations, transclusions) =
+                build_block_arcs_and_annotations(list, 1, base_gen);
             return Self::from_tree(
                 BlockSumTree::from_blocks(nodes),
                 annotations,
+                transclusions,
                 total as u64 + 1,
             );
         }
@@ -609,13 +688,16 @@ impl DocumentBuffer {
     fn from_parallel_built_chunks(built: Vec<BuiltBlockChunk>, total: usize) -> Self {
         let mut block_chunks = Vec::with_capacity(built.len());
         let mut annotations = BTreeMap::new();
-        for (nodes, ann_map) in built {
+        let mut transclusions = BTreeMap::new();
+        for (nodes, ann_map, trans_map) in built {
             block_chunks.push(nodes);
             annotations.extend(ann_map);
+            transclusions.extend(trans_map);
         }
         Self::from_tree(
             BlockSumTree::from_block_chunks(block_chunks),
             annotations,
+            transclusions,
             total as u64 + 1,
         )
     }
@@ -714,6 +796,8 @@ impl DocumentBuffer {
                     id,
                     data: data.clone(),
                     annotations: BlockAnnotations::default(),
+                    transclusion_id: None,
+                    transclusion_slot: None,
                 }
             })
             .collect();
@@ -722,222 +806,6 @@ impl DocumentBuffer {
         let actual_new_len =
             (new_total as isize - old_total as isize + actual_old_len as isize).max(0) as usize;
         self.rebase_undo_log_for_derived_splice(actual_start, actual_old_len, actual_new_len);
-    }
-
-    /// Applies an undoable mutation to `block_idx`'s [`BlockAnnotations`], returning `true`
-    /// if the annotations changed.
-    pub fn mutate_block_annotations(
-        &mut self,
-        block_idx: usize,
-        cursor_before: DocPos,
-        mutate: impl FnOnce(&mut BlockAnnotations),
-    ) -> bool {
-        if block_idx >= self.block_count() {
-            return false;
-        }
-        let block_id = self.block(block_idx).id;
-        self.mutate_block_annotations_by_id(block_id, Some(block_idx), cursor_before, mutate)
-    }
-
-    /// Applies an undoable mutation to durable `block_id`'s [`BlockAnnotations`] without
-    /// rebuilding `BlockSumTree` nodes or bumping layout `generation`. Returns `true` if
-    /// the annotations changed.
-    pub fn mutate_block_annotations_by_id(
-        &mut self,
-        block_id: u64,
-        hint_idx: Option<usize>,
-        cursor_before: DocPos,
-        mutate: impl FnOnce(&mut BlockAnnotations),
-    ) -> bool {
-        let Some(block_idx) = self.block_index_by_id(block_id, hint_idx) else {
-            return false;
-        };
-        let before = self.block_annotations_or_empty(block_id).clone();
-        let mut after = before.clone();
-        mutate(&mut after);
-        if after == before {
-            return false;
-        }
-        after.check_invariants();
-        let cursor_before = self.clamp_pos(cursor_before);
-        self.undo_cursor = None;
-        self.redo_indices.clear();
-        let prev_omitted = before.flags().contains(BlockFlags::OMITTED);
-        let next_omitted = after.flags().contains(BlockFlags::OMITTED);
-        self.set_stored_annotations(block_id, after);
-        if prev_omitted != next_omitted {
-            self.sync_block_omitted_mirror(block_idx, next_omitted);
-        }
-        self.record_mutation(block_idx, 1, 1);
-        self.undo_log.push(UndoRecord {
-            op: BlockUndoOp::UpdateBlockAnnotations { block_id, before },
-            cursor_before,
-            cursor_after: cursor_before,
-        });
-        true
-    }
-
-    /// Sets `flag` bit(s) on `block_idx` as one undoable step. Returns `true` if state changed.
-    pub fn set_block_flag(
-        &mut self,
-        block_idx: usize,
-        flag: BlockFlags,
-        cursor_before: DocPos,
-    ) -> bool {
-        self.mutate_block_annotations(block_idx, cursor_before, |ann| ann.set_flag(flag))
-    }
-
-    /// Clears `flag` bit(s) on `block_idx` (and strips/prunes matching comments) as one undoable step.
-    pub fn clear_block_flag(
-        &mut self,
-        block_idx: usize,
-        flag: BlockFlags,
-        cursor_before: DocPos,
-    ) -> bool {
-        self.mutate_block_annotations(block_idx, cursor_before, |ann| ann.clear_flag(flag))
-    }
-
-    /// Toggles `flag` on `block_idx` as one undoable step, returning `true` if `flag` is now set.
-    pub fn toggle_block_flag(
-        &mut self,
-        block_idx: usize,
-        flag: BlockFlags,
-        cursor_before: DocPos,
-    ) -> bool {
-        let mut now_set = false;
-        let _ = self.mutate_block_annotations(block_idx, cursor_before, |ann| {
-            now_set = ann.toggle_flag(flag);
-        });
-        now_set
-    }
-
-    /// Inserts or updates the comment tagged with `flags` on `block_idx` as one undoable step.
-    pub fn upsert_block_comment(
-        &mut self,
-        block_idx: usize,
-        flags: BlockFlags,
-        text: impl Into<BlockText>,
-        cursor_before: DocPos,
-    ) -> bool {
-        let body = text.into();
-        self.mutate_block_annotations(block_idx, cursor_before, |ann| {
-            ann.upsert_comment(flags, body);
-        })
-    }
-
-    /// Appends a flag-tagged comment on `block_idx` as one undoable step.
-    pub fn add_block_comment(
-        &mut self,
-        block_idx: usize,
-        flags: BlockFlags,
-        text: impl Into<BlockText>,
-        cursor_before: DocPos,
-    ) -> bool {
-        self.push_block_comment(block_idx, BlockComment::new(flags, text), cursor_before)
-    }
-
-    /// Appends a full [`BlockComment`] turn (including optional author) on `block_idx` as
-    /// one undoable step. Ignores empty/whitespace-only text without mutating the document.
-    pub fn push_block_comment(
-        &mut self,
-        block_idx: usize,
-        mut comment: BlockComment,
-        cursor_before: DocPos,
-    ) -> bool {
-        if comment.flags.is_empty() || !comment.text.has_non_whitespace() {
-            return false;
-        }
-        if block_idx < self.block_count()
-            && comment.flags.contains(BlockFlags::ALT)
-            && !self.block(block_idx).data.allows_internal_newlines()
-        {
-            let raw = comment.text.as_cow();
-            if let Cow::Owned(clean) = collapse_line_breaks_to_space(&raw) {
-                comment.text = BlockText::from(clean);
-            }
-        }
-        self.mutate_block_annotations(block_idx, cursor_before, |ann| {
-            ann.push_comment(comment);
-        })
-    }
-
-    /// Updates comment `comment_idx`'s text on `block_idx` as one undoable step.
-    pub fn update_block_comment(
-        &mut self,
-        block_idx: usize,
-        comment_idx: usize,
-        text: impl Into<BlockText>,
-        cursor_before: DocPos,
-    ) -> bool {
-        let mut body = text.into();
-        if block_idx < self.block_count()
-            && !self.block(block_idx).data.allows_internal_newlines()
-            && self
-                .block_annotations_at(block_idx)
-                .comments()
-                .get(comment_idx)
-                .is_some_and(|c| c.flags.contains(BlockFlags::ALT))
-        {
-            let raw = body.as_cow();
-            if let Cow::Owned(clean) = collapse_line_breaks_to_space(&raw) {
-                body = BlockText::from(clean);
-            }
-        }
-        self.mutate_block_annotations(block_idx, cursor_before, |ann| {
-            let _ = ann.update_comment_text(comment_idx, body);
-        })
-    }
-
-    /// Updates both author and text of comment `comment_idx` on `block_idx` from `updated`
-    /// as one undoable step (removing the turn when `updated.text` has only whitespace).
-    pub fn replace_block_comment(
-        &mut self,
-        block_idx: usize,
-        comment_idx: usize,
-        mut updated: BlockComment,
-        cursor_before: DocPos,
-    ) -> bool {
-        let is_alt = updated.flags.contains(BlockFlags::ALT)
-            || (block_idx < self.block_count()
-                && self
-                    .block_annotations_at(block_idx)
-                    .comments()
-                    .get(comment_idx)
-                    .is_some_and(|c| c.flags.contains(BlockFlags::ALT)));
-        if block_idx < self.block_count()
-            && is_alt
-            && !self.block(block_idx).data.allows_internal_newlines()
-        {
-            let raw = updated.text.as_cow();
-            if let Cow::Owned(clean) = collapse_line_breaks_to_space(&raw) {
-                updated.text = BlockText::from(clean);
-            }
-        }
-        self.mutate_block_annotations(block_idx, cursor_before, |ann| {
-            let _ = ann.update_comment(comment_idx, updated.author.as_deref(), updated.text);
-        })
-    }
-
-    /// Removes comment `comment_idx` from `block_idx` as one undoable step.
-    pub fn remove_block_comment(
-        &mut self,
-        block_idx: usize,
-        comment_idx: usize,
-        cursor_before: DocPos,
-    ) -> bool {
-        self.mutate_block_annotations(block_idx, cursor_before, |ann| {
-            let _ = ann.remove_comment(comment_idx);
-        })
-    }
-
-    pub(super) fn set_stored_annotations(&mut self, block_id: u64, next: BlockAnnotations) {
-        if next.is_empty() {
-            if self.annotations.contains_key(&block_id) {
-                Arc::make_mut(&mut self.annotations).remove(&block_id);
-            }
-        } else {
-            Arc::make_mut(&mut self.annotations).insert(block_id, next);
-        }
     }
 
     pub fn block_rope(&self, block_idx: usize) -> Cow<'_, Rope> {
@@ -999,6 +867,7 @@ impl DocumentBuffer {
             next_id: self.next_id,
             tree: self.tree.clone(),
             annotations: Arc::clone(&self.annotations),
+            transclusions: Arc::clone(&self.transclusions),
             recent_deltas: Arc::clone(&self.recent_deltas),
         }
     }
@@ -1055,7 +924,28 @@ impl DocumentBuffer {
         }
         if let Some(candidate) = wb.candidate_tree
             && self.tree.matches_root_pin(&wb.base_root)
+            && (origin != EditOrigin::DerivedTransclusion || self.version == wb.base_version)
         {
+            if let TreePatch::SyncTransclusion {
+                transclusion_id,
+                ref target,
+                ref state,
+                force_if_dirty,
+                ..
+            } = wb.patch
+            {
+                let changed = self.apply_transclusion_fast_swap(
+                    candidate,
+                    wb.candidate_delta,
+                    wb.candidate_next_id,
+                    (transclusion_id, target, state, force_if_dirty),
+                );
+                return WritebackOutcome {
+                    changed,
+                    swapped_root: changed,
+                    origin,
+                };
+            }
             if origin == EditOrigin::DerivedBibliography
                 && let Some(delta) = wb.candidate_delta
             {
@@ -1101,6 +991,25 @@ impl DocumentBuffer {
                     changed,
                     swapped_root: false,
                     origin: EditOrigin::DerivedBibliography,
+                }
+            }
+            TreePatch::SyncTransclusion {
+                transclusion_id,
+                target,
+                state,
+                blocks,
+                force_if_dirty,
+            } => {
+                let changed = self.rebase_transclusion_sync(
+                    (transclusion_id, &target),
+                    state,
+                    blocks,
+                    force_if_dirty,
+                );
+                WritebackOutcome {
+                    changed,
+                    swapped_root: false,
+                    origin: EditOrigin::DerivedTransclusion,
                 }
             }
         }
@@ -1199,15 +1108,19 @@ impl DocumentBuffer {
                 self.next_id
             );
             assert!(seen_ids.insert(b.id), "duplicate block id {} at {i}", b.id);
-            let expected_omitted = self
-                .block_annotations_or_empty(b.id)
-                .flags()
-                .contains(BlockFlags::OMITTED);
-            assert_eq!(
-                b.omitted, expected_omitted,
-                "omitted mirror mismatch at block {i} (id {}): stored {}, expected {expected_omitted}",
-                b.id, b.omitted
-            );
+            let is_materialized_child = b.transclusion_id.is_some()
+                && !matches!(b.data, BlockData::Transclusion { .. });
+            if !is_materialized_child {
+                let expected_omitted = self
+                    .block_annotations_or_empty(b.id)
+                    .flags()
+                    .contains(BlockFlags::OMITTED);
+                assert_eq!(
+                    b.omitted, expected_omitted,
+                    "omitted mirror mismatch at block {i} (id {}): stored {}, expected {expected_omitted}",
+                    b.id, b.omitted
+                );
+            }
             b.data.check_invariants();
             let actual_words = b.data.count_words();
             assert_eq!(
@@ -1215,12 +1128,15 @@ impl DocumentBuffer {
                 "word_count mismatch at block {i}: stored {}, actual {actual_words}",
                 b.word_count
             );
-            word_sum += actual_words;
+            if b.transclusion_id.is_none() {
+                word_sum += actual_words;
+            }
             media_sum += usize::from(matches!(
                 b.data,
                 BlockData::Image { .. } | BlockData::Video { .. }
             ));
         }
+        self.verify_transclusion_invariants();
         for (&id, ann) in self.annotations.iter() {
             assert!(
                 !ann.is_empty(),
@@ -1367,8 +1283,9 @@ fn wrap_prepared_blocks(
     chunk: Vec<PreparedBlock>,
     base_id: u64,
     base_gen: u64,
-) -> (Vec<Arc<Block>>, BTreeMap<u64, BlockAnnotations>) {
+) -> BuiltBlockChunk {
     let mut annotations = BTreeMap::new();
+    let mut transclusions = BTreeMap::new();
     let nodes = chunk
         .into_iter()
         .enumerate()
@@ -1378,6 +1295,25 @@ fn wrap_prepared_blocks(
             if !p.annotations.is_empty() {
                 annotations.insert(id, p.annotations);
             }
+            let transclusion_id = if let BlockData::Transclusion { ref target } = p.data {
+                let state = if target.trim().is_empty() {
+                    TransclusionSlotState::Status(TransclusionStatus::Unconfigured)
+                } else {
+                    TransclusionSlotState::Pending
+                };
+                transclusions.insert(
+                    id,
+                    TransclusionSlot {
+                        id,
+                        target: target.clone(),
+                        state,
+                        dirty_from_parent: false,
+                    },
+                );
+                Some(id)
+            } else {
+                None
+            };
             Arc::new(Block {
                 id,
                 data: p.data,
@@ -1385,17 +1321,18 @@ fn wrap_prepared_blocks(
                 height_state: HeightState::Estimated(p.est_height),
                 generation: base_gen + i as u64,
                 omitted,
+                transclusion_id,
             })
         })
         .collect();
-    (nodes, annotations)
+    (nodes, annotations, transclusions)
 }
 
 fn build_block_arcs_and_annotations(
     blocks: Vec<AnnotatedBlock>,
     base_id: u64,
     base_gen: u64,
-) -> (Vec<Arc<Block>>, BTreeMap<u64, BlockAnnotations>) {
+) -> BuiltBlockChunk {
     let prepared: Vec<PreparedBlock> = blocks.into_iter().map(prepare_block).collect();
     wrap_prepared_blocks(prepared, base_id, base_gen)
 }

@@ -422,6 +422,15 @@ impl LiveTabModel {
                 next
             })
             .collect();
+        self.visible_transclusions = self
+            .visible_transclusions
+            .iter()
+            .map(|tr| {
+                let mut next = tr.clone();
+                next.y -= applied_dy;
+                next
+            })
+            .collect();
         if let Some(ref mut meta) = self.visible_metadata {
             meta.y -= applied_dy;
         }

@@ -366,7 +366,7 @@ fn document_frame_renders_search_match_and_focused_match_highlight_quads() {
         show_page_breaks: false,
         ime_preedit: None,
         show_caret: false,
-        drop_indicator_y: None,
+        drop_indicator: None,
         dragging_block: None,
         selected_blocks: BTreeSet::new(),
         image_dimensions: HashMap::new(),
@@ -376,6 +376,7 @@ fn document_frame_renders_search_match_and_focused_match_highlight_quads() {
         metadata_card_height_px: 0.0,
         screenplay_page_breaks: None,
         motion: Default::default(),
+        transclusion: Default::default(),
     };
 
     let frame = build_document_frame(
@@ -990,7 +991,7 @@ fn test_frame_params(
         show_page_breaks: false,
         ime_preedit: None,
         show_caret: false,
-        drop_indicator_y: None,
+        drop_indicator: None,
         dragging_block: None,
         selected_blocks: BTreeSet::new(),
         image_dimensions: HashMap::new(),
@@ -1000,6 +1001,7 @@ fn test_frame_params(
         metadata_card_height_px: 0.0,
         screenplay_page_breaks: None,
         motion: Default::default(),
+        transclusion: Default::default(),
     }
 }
 

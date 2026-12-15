@@ -903,13 +903,12 @@ fn draw_item<Renderer>(
                 0.5,
             );
         }
-        DocumentMapItemVisual::DocumentMetadata { x, width, height } => {
-            let rect = Rectangle::new(
-                Point::new(bounds.x + x, bounds.y + item.y_top),
-                Size::new(width, height),
-            );
-            draw_metadata_item(renderer, rect, dp);
-        }
+        DocumentMapItemVisual::DocumentMetadata { x, width, height }
+        | DocumentMapItemVisual::Transclusion { x, width, height } => draw_metadata_item(
+            renderer,
+            Rectangle::new(Point::new(bounds.x + x, bounds.y + item.y_top), Size::new(width, height)),
+            dp,
+        ),
     }
     if !item.flags.is_empty() {
         let col = dp.palette.primary_flag_accent(item.flags);

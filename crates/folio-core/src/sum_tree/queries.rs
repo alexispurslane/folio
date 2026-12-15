@@ -29,7 +29,9 @@ pub(super) fn collect_bib_indices_node(node: &Node, base_idx: usize, out: &mut V
     match node {
         Node::Leaf { items, .. } => {
             for (offset, b) in items.iter().enumerate() {
-                if matches!(b.data, BlockData::BibliographyEntry { .. }) {
+                if b.transclusion_id.is_none()
+                    && matches!(b.data, BlockData::BibliographyEntry { .. })
+                {
                     out.push(base_idx + offset);
                 }
             }
@@ -121,6 +123,7 @@ fn assert_summary_eq(actual: BlockSummary, expected: BlockSummary, height_tol: f
     assert_eq!(actual.total_words, expected.total_words);
     assert_eq!(actual.non_empty_blocks, expected.non_empty_blocks);
     assert_eq!(actual.metadata_block_count, expected.metadata_block_count);
+    assert_eq!(actual.transclusion_count, expected.transclusion_count);
     assert_eq!(actual.unmeasured_count, expected.unmeasured_count);
     assert_eq!(
         actual.bibliography_entry_count,
@@ -227,7 +230,8 @@ pub(super) fn find_next_heading_le(
         Node::Leaf { items, .. } => {
             let local_start = start_idx.saturating_sub(base_idx);
             for (i, b) in items.iter().enumerate().skip(local_start) {
-                if let BlockData::Heading { level, .. } = b.data
+                if b.transclusion_id.is_none()
+                    && let BlockData::Heading { level, .. } = b.data
                     && level.clamp(1, 6) <= max_level
                 {
                     return Some(base_idx + i);
@@ -269,7 +273,9 @@ pub(super) fn find_prev_heading_before(
         Node::Leaf { items, .. } => {
             let local_end = (limit_idx - base_idx).min(items.len());
             for i in (0..local_end).rev() {
-                if let BlockData::Heading { level, .. } = items[i].data {
+                if items[i].transclusion_id.is_none()
+                    && let BlockData::Heading { level, .. } = items[i].data
+                {
                     return Some((base_idx + i, level.clamp(1, 6)));
                 }
             }
@@ -307,7 +313,9 @@ pub(super) fn collect_heading_locs_node(
     match node {
         Node::Leaf { items, .. } => {
             for (i, b) in items.iter().enumerate() {
-                if let BlockData::Heading { level, .. } = b.data {
+                if b.transclusion_id.is_none()
+                    && let BlockData::Heading { level, .. } = b.data
+                {
                     out.push((base_idx + i, b.id, level.clamp(1, 6)));
                 }
             }
@@ -468,6 +476,9 @@ pub(super) fn collect_outline_landmark_locs_node(
     match node {
         Node::Leaf { items, .. } => {
             for (i, b) in items.iter().enumerate() {
+                if b.transclusion_id.is_some() {
+                    continue;
+                }
                 match b.data {
                     BlockData::Heading { level, .. } => {
                         out.push((base_idx + i, b.id, level.clamp(1, 6)));

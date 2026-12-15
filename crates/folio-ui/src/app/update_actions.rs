@@ -557,6 +557,11 @@ impl FolioApp {
                 return focus_task;
             }
         };
+        if let Some(task) =
+            self.try_route_kill_ring_pick_to_transclusion(picker.pane_id, ring_index)
+        {
+            return Task::batch([focus_task, task]);
+        }
         let Some(tab_entry) = self.workspace.active_tab_of(picker.pane_id).cloned() else {
             return focus_task;
         };

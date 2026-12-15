@@ -122,6 +122,70 @@ impl QuadSink {
         self.rect_count += 1;
     }
 
+    /// Emits an analytical anti-aliased rounded rectangle (`stroke > 0.0` for hairline border,
+    /// `stroke <= 0.0` for solid fill).
+    pub(super) fn push_rounded_rect(
+        &mut self,
+        rect: Rect,
+        radius_stroke: (f32, f32),
+        color: [f32; 4],
+        scale: f32,
+    ) -> usize {
+        let slot = self.quads.len();
+        let (pos_size, uv_rect, bg_color) =
+            rounded_rect_quad_geom(rect, radius_stroke.0, radius_stroke.1, scale);
+        self.quads.push(GpuQuad {
+            pos_size,
+            uv_rect,
+            fg_color: color,
+            bg_color,
+            kind: 5,
+            _pad: [0; 3],
+        });
+        self.rect_count += 1;
+        slot
+    }
+
+    pub(super) fn update_rounded_rect_bounds(
+        &mut self,
+        slot: usize,
+        rect: Rect,
+        radius_stroke: (f32, f32),
+        scale: f32,
+    ) {
+        let (pos_size, uv_rect, bg_color) =
+            rounded_rect_quad_geom(rect, radius_stroke.0, radius_stroke.1, scale);
+        self.quads[slot].pos_size = pos_size;
+        self.quads[slot].uv_rect = uv_rect;
+        self.quads[slot].bg_color = bg_color;
+    }
+}
+
+fn rounded_rect_quad_geom(
+    rect: Rect,
+    radius: f32,
+    stroke: f32,
+    scale: f32,
+) -> ([f32; 4], [f32; 4], [f32; 4]) {
+    let x_phys = (rect.x * scale).round();
+    let y_phys = (rect.y * scale).round();
+    let w_phys = (rect.width * scale).round().max(2.0);
+    let h_phys = (rect.height * scale).round().max(2.0);
+    let r_phys = (radius * scale).max(0.0);
+    let s_phys = if stroke > 0.0 {
+        (stroke * scale).max(1.0)
+    } else {
+        0.0
+    };
+    (
+        [x_phys, y_phys, w_phys, h_phys],
+        [0.0, 0.0, w_phys, h_phys],
+        [w_phys, h_phys, r_phys, s_phys],
+    )
+}
+
+impl QuadSink {
+
     pub(super) fn emit_positioned_glyph(
         &mut self,
         g: &PositionedGlyph,

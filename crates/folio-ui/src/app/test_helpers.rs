@@ -205,6 +205,16 @@ impl FolioApp {
     /// Inserts `snippet` at `(block_idx, byte_offset)` inside the active document and routes
     /// `DocumentSignal::DocumentMutated` identically to live typing.
     pub fn type_in_block_at(&mut self, block_idx: usize, byte_offset: usize, snippet: &str) {
+        let pane_id = self.workspace.focused_pane;
+        if matches!(
+            self.route_transclusion_edit_at(pane_id, block_idx, byte_offset, |tbuf, tpos| {
+                let out = tbuf.replace_range(tpos..tpos, snippet, tpos);
+                Some((out.new_cursor, None))
+            }),
+            super::transclusion_ops::TransclusionRouteOutcome::Handled { .. }
+        ) {
+            return;
+        }
         self.apply_active_pane_edit(true, false, |buf, _| {
             if block_idx >= buf.block_count()
                 || matches!(
@@ -212,6 +222,8 @@ impl FolioApp {
                     BlockData::Divider
                         | BlockData::Table { .. }
                         | BlockData::Image { .. }
+                        | BlockData::Video { .. }
+                        | BlockData::Transclusion { .. }
                         | BlockData::BibliographyEntry { .. }
                 )
             {
@@ -225,6 +237,16 @@ impl FolioApp {
     /// Invokes `DocumentBuffer::smart_enter` at `(block_idx, byte_offset)` in the active document
     /// and routes `DocumentSignal::DocumentMutated` identically to pressing Enter in the editor.
     pub fn press_enter_at(&mut self, block_idx: usize, byte_offset: usize) {
+        let pane_id = self.workspace.focused_pane;
+        if matches!(
+            self.route_transclusion_edit_at(pane_id, block_idx, byte_offset, |tbuf, tpos| {
+                let out = tbuf.smart_enter(tpos, None);
+                Some((out.new_cursor, None))
+            }),
+            super::transclusion_ops::TransclusionRouteOutcome::Handled { .. }
+        ) {
+            return;
+        }
         self.apply_active_pane_edit(true, false, |buf, _| {
             let pos = buf.clamp_pos(DocPos::new(block_idx, byte_offset));
             Some(buf.smart_enter(pos, None))
@@ -234,6 +256,16 @@ impl FolioApp {
     /// Invokes `DocumentBuffer::smart_backspace` at `(block_idx, byte_offset)` in the active
     /// document and routes `DocumentSignal::DocumentMutated` identically to pressing Backspace.
     pub fn press_backspace_at(&mut self, block_idx: usize, byte_offset: usize) {
+        let pane_id = self.workspace.focused_pane;
+        if matches!(
+            self.route_transclusion_edit_at(pane_id, block_idx, byte_offset, |tbuf, tpos| {
+                let out = tbuf.smart_backspace(tpos, None);
+                Some((out.new_cursor, None))
+            }),
+            super::transclusion_ops::TransclusionRouteOutcome::Handled { .. }
+        ) {
+            return;
+        }
         self.apply_active_pane_edit(true, true, |buf, _| {
             let pos = buf.clamp_pos(DocPos::new(block_idx, byte_offset));
             Some(buf.smart_backspace(pos, None))
@@ -241,9 +273,9 @@ impl FolioApp {
     }
 
     /// Reorders `indices` (single or multi-block, contiguous or non-contiguous) to `target_gap`
-    /// (`0..=block_count`) through the real UI drag state machine:
-    /// `BlockGripperPress` -> `BlockDragMove` -> `BlockDragRelease` -> `commit_block_drag_move`.
-    pub fn drag_blocks_to_gap_in_active_pane(&mut self, indices: &[usize], target_gap: usize) {
+    /// Starts and hovers a block drag over `target_gap` (`0..=block_count`) without releasing,
+    /// so tests can inspect active drag state (such as invalid drop indicators).
+    pub fn hover_block_drag_at_gap_in_active_pane(&mut self, indices: &[usize], target_gap: usize) {
         let pane_id = self.workspace.focused_pane;
         let Some(tab_entry) = self.workspace.active_tab_of(pane_id).cloned() else {
             return;
@@ -260,8 +292,10 @@ impl FolioApp {
                 return;
             }
             tab.selected_blocks.clear();
-            for &idx in &sorted {
-                tab.selected_blocks.insert(idx);
+            if sorted.len() > 1 {
+                for &idx in &sorted {
+                    tab.selected_blocks.insert(idx);
+                }
             }
             // Synthesize deterministic non-overlapping block rects covering `0..total` when
             // running headless so `compute_block_drop_target` maps `target_gap` cleanly.
@@ -299,7 +333,23 @@ impl FolioApp {
         // every drag gesture commits as a drag rather than opening the Block Menu.
         let _ = self.update(Message::BlockDragMove(start_y + 24.0));
         let _ = self.update(Message::BlockDragMove(target_y));
-        let _ = self.update(Message::BlockDragRelease);
+    }
+
+    /// Returns whether the currently active block drag is hovering over an invalid drop gap.
+    pub fn active_block_drag_drop_invalid_for_tests(&self) -> Option<bool> {
+        self.drag
+            .as_block()
+            .map(|d| d.drop_indicator.is_some_and(|ind| ind.invalid))
+    }
+
+    /// Drags one or more blocks (`indices`) in the focused pane's active document to `target_gap`
+    /// (`0..=block_count`) through the real UI drag state machine:
+    /// `BlockGripperPress` -> `BlockDragMove` -> `BlockDragRelease` -> `commit_block_drag_move`.
+    pub fn drag_blocks_to_gap_in_active_pane(&mut self, indices: &[usize], target_gap: usize) {
+        self.hover_block_drag_at_gap_in_active_pane(indices, target_gap);
+        if self.drag.as_block().is_some() {
+            let _ = self.update(Message::BlockDragRelease);
+        }
     }
 
     /// Reorders block `from` to index `to` in the active document through the same path as
@@ -374,6 +424,7 @@ impl FolioApp {
             || self.services.citation_worker.has_pending_work()
             || self.services.entity_worker.has_pending_work()
             || self.services.screenplay_pagination_worker.has_pending_work()
+            || self.services.transclusion_worker.has_pending_work()
             || self.services.height_worker.has_pending_work()
     }
 
@@ -401,6 +452,7 @@ impl FolioApp {
                     || self.services.citation_worker.has_pending_work()
                     || self.services.entity_worker.has_pending_work()
                     || self.services.screenplay_pagination_worker.has_pending_work()
+                    || self.services.transclusion_worker.has_pending_work()
                     || self.services.height_worker.has_pending_work()
                     || !self.media.image_loading.is_empty()
                     || !self.media.video_loading.is_empty()
@@ -431,6 +483,7 @@ impl FolioApp {
                 && !self.services.citation_worker.has_pending_work()
                 && !self.services.entity_worker.has_pending_work()
                 && !self.services.screenplay_pagination_worker.has_pending_work()
+                && !self.services.transclusion_worker.has_pending_work()
                 && !self.services.height_worker.has_pending_work()
                 && self.media.image_loading.is_empty()
                 && self.media.video_loading.is_empty()
@@ -1225,7 +1278,7 @@ impl FolioApp {
             ime_preedit: None,
             show_caret: is_focused
                 && self.input.focused_editor_pane.load(Ordering::Acquire) == pane_id.0,
-            drop_indicator_y: None,
+            drop_indicator: None,
             dragging_block: None,
             selected_blocks: tab.selected_blocks.clone(),
             image_dimensions: HashMap::new(),
@@ -1249,6 +1302,10 @@ impl FolioApp {
             screenplay_page_breaks: self
                 .screenplay_page_breaks_for_doc(crate::workspace::DocId(tab.doc_id)),
             motion: crate::render_list::CanvasMotionParams::default(),
+            transclusion: crate::render_list::TransclusionFrameParams {
+                doc_id: tab.doc_id,
+                hovered_block: tab.hovered_block.map(|(idx, _)| idx),
+            },
         }
     }
 

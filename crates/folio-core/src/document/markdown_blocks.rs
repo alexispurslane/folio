@@ -12,6 +12,7 @@ use super::script_md::{
     BlockDirective, is_folio_block_line, parse_bib_block_body, parse_folio_block_line,
     parse_script_block_body, parse_text_block_body,
 };
+use super::transclusion::parse_transclusion_markdown;
 use super::video_md::parse_video_markdown;
 use crate::block_eval::BlockEvalPool;
 
@@ -64,6 +65,9 @@ pub(super) fn parse_single_line_or_text(line: &str) -> BlockData {
             return BlockData::callout(kind, rest);
         }
         return BlockData::quote(body);
+    }
+    if let Some(target) = parse_transclusion_markdown(trimmed) {
+        return BlockData::Transclusion { target };
     }
     if let Some((caption, path)) = parse_video_markdown(trimmed) {
         return BlockData::Video {
@@ -418,6 +422,10 @@ fn parse_next_block(lines: &[&str], i: &mut usize) -> Option<BlockData> {
     }
     if *i + 1 < lines.len() && raw.contains('|') && is_gfm_separator_row(lines[*i + 1]) {
         return Some(parse_table_block(lines, i));
+    }
+    if let Some(target) = parse_transclusion_markdown(trimmed) {
+        *i += 1;
+        return Some(BlockData::Transclusion { target });
     }
     if let Some((caption, path)) = parse_video_markdown(trimmed) {
         *i += 1;

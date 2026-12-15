@@ -235,7 +235,7 @@ fn underline_emits_underline_rule_and_frame_records_selection_viewport_rect() {
         show_page_breaks: false,
         selected_blocks: Default::default(),
         dragging_block: None,
-        drop_indicator_y: None,
+        drop_indicator: None,
         ime_preedit: None,
         image_dimensions: Default::default(),
         labels_epoch: 0,
@@ -244,6 +244,7 @@ fn underline_emits_underline_rule_and_frame_records_selection_viewport_rect() {
         metadata_card_height_px: 0.0,
         screenplay_page_breaks: None,
         motion: Default::default(),
+        transclusion: Default::default(),
     };
 
     let frame = build_document_frame(
@@ -432,7 +433,7 @@ fn regression_selection_rect_ignores_lines_outside_viewport_bounds() {
         show_page_breaks: false,
         selected_blocks: Default::default(),
         dragging_block: None,
-        drop_indicator_y: None,
+        drop_indicator: None,
         ime_preedit: None,
         image_dimensions: Default::default(),
         labels_epoch: 0,
@@ -441,6 +442,7 @@ fn regression_selection_rect_ignores_lines_outside_viewport_bounds() {
         metadata_card_height_px: 0.0,
         screenplay_page_breaks: None,
         motion: Default::default(),
+        transclusion: Default::default(),
     };
 
     // 1. Measure block 0 and select inside it at scroll_y = 0 -> visible.
@@ -659,6 +661,7 @@ fn frame_geometry_ready_hiding_selection_closes_open_selection_link_editor() {
             }]),
             visible_images: Arc::from([]),
             visible_videos: Arc::from([]),
+            visible_transclusions: Arc::from([]),
             visible_metadata: None,
             visible_citations: Arc::from([]),
             visible_links: Arc::from([]),

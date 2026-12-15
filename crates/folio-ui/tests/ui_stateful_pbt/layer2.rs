@@ -58,6 +58,7 @@ use folio_ui::app::{
     UNSAVED_DIALOG_CANCEL_ID, UNSAVED_DIALOG_DISCARD_ID, UNSAVED_DIALOG_SAVE_ID, UPDATE_POPOVER_ID,
     UPDATE_POPOVER_INSTALL_ID, UPDATE_POPOVER_LATER_ID, UPDATE_POPOVER_RESTART_ID,
     UPDATE_POPOVER_SKIP_ID, UpdateAction, tab_autosaved_dot_id, tab_dirty_dot_id,
+    transclusion_change_button_id,
 };
 use folio_ui::block_picker::BLOCK_PICKER_GROUP_SCRIPT_ID;
 use folio_ui::{DocumentSignal, PaneId, PaneRect, PaperTheme, VisibleBlockRect, VisibleLinkRect};
@@ -143,6 +144,7 @@ enum ViewInteraction {
     SearchPanelOp {
         choice: usize,
     },
+    InsertAndReplaceTransclusion,
     PressEscapeKey,
 }
 
@@ -248,6 +250,7 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
         2 => Just(ViewInteraction::ExerciseUpdatePopover),
         2 => any::<bool>().prop_map(|is_bib| ViewInteraction::ExerciseBlockExportMenu { is_bib }),
         2 => (0usize..4).prop_map(|choice| ViewInteraction::SearchPanelOp { choice }),
+        2 => Just(ViewInteraction::InsertAndReplaceTransclusion),
         1 => Just(ViewInteraction::PressEscapeKey),
     ]
 }
@@ -586,8 +589,17 @@ fn click_focused_editor_canvas(app: &mut FolioApp, step: usize) {
             .ok()
             .map(|t| t.bounds())
             .filter(|b| b.intersection(&bounds).is_some());
-        let left_pad = 56.0_f32.min(bounds.width * 0.25);
-        let max_x_span = ((bounds.width * 0.45).min(220.0) - left_pad).max(1.0) as usize;
+        let gripper_bounds = sim
+            .find(iced_test::selector::id("block-drag-gripper"))
+            .ok()
+            .map(|t| t.bounds())
+            .filter(|b| b.intersection(&bounds).is_some());
+        let gripper_clear_pad =
+            gripper_bounds.map_or(0.0, |gb| (gb.x + gb.width + 8.0) - bounds.x);
+        let left_pad = 56.0_f32
+            .max(gripper_clear_pad)
+            .min(bounds.width * 0.40);
+        let max_x_span = ((bounds.width * 0.55).min(260.0) - left_pad).max(1.0) as usize;
         let mut min_y = card_bounds
             .map_or(bounds.y + 16.0, |mb| (mb.y + mb.height + 12.0).max(bounds.y + 16.0));
         if let Some(cb_comment) = comment_bounds {
@@ -1532,22 +1544,21 @@ fn run_edit_active_doc_and_verify_view(app: &mut FolioApp, step: usize, choice: 
     dismiss_overlays_via_ui(app);
     click_focused_editor_canvas(app, step);
     let before_blocks = app.inspect_ui_state().active_doc_blocks;
-    let on_metadata_block = app
+    let is_non_editable =
+        |bt: BlockType| matches!(bt, BlockType::DocumentMetadata | BlockType::Transclusion);
+    let on_non_editable = app
         .active_tab_cursor_and_mark()
         .and_then(|(cur, _)| before_blocks.get(cur.block))
-        .is_some_and(|(bt, _)| *bt == BlockType::DocumentMetadata);
-    if on_metadata_block && before_blocks.len() > 1 {
-        send_key_through_view(
-            app,
-            key_press_named(keyboard::key::Named::ArrowDown, keyboard::Modifiers::empty()),
-        );
-    }
-    if before_blocks.len() <= 1
-        && before_blocks
-            .first()
-            .is_some_and(|(bt, _)| *bt == BlockType::DocumentMetadata)
-    {
-        return;
+        .is_some_and(|(bt, _)| is_non_editable(*bt));
+    if on_non_editable {
+        if let Some(editable_idx) = before_blocks
+            .iter()
+            .position(|(bt, _)| !is_non_editable(*bt))
+        {
+            app.set_active_cursor_and_mark(folio_core::DocPos::new(editable_idx, 0), None);
+        } else {
+            return;
+        }
     }
     let type_msgs: Vec<Message> = {
         let mut sim = build_sim(app);
@@ -2472,6 +2483,9 @@ fn dispatch_view_interaction(
         }
         ViewInteraction::SearchPanelOp { choice } => {
             run_search_panel_op(app, ctx.sub_driver, step, *choice);
+        }
+        ViewInteraction::InsertAndReplaceTransclusion => {
+            run_transclusion_view_interaction(app, ctx.sub_driver, step);
         }
     }
 }
@@ -4931,6 +4945,159 @@ fn layer2_chrome_archive_and_appimage_update_flow_work_through_live_view() {
             .find(iced_test::selector::id(UPDATE_POPOVER_RESTART_ID))
             .is_ok(),
         "ready-to-restart update popover must expose Restart now"
+    );
+}
+
+fn run_transclusion_view_interaction(
+    app: &mut FolioApp,
+    sub_driver: &RefCell<IcedSubscriptionDriver<'_>>,
+    step: usize,
+) {
+    dismiss_overlays_via_ui(app);
+    let (pane_id, cb) = ensure_wide_focused_canvas_for_popup(app);
+    if cb.width < 220.0 || cb.height < 140.0 {
+        return;
+    }
+    let before_blocks = app.inspect_ui_state().active_doc_blocks;
+    let insert_at = before_blocks.len();
+    let dir = TempDir::new().expect("transclusion layer2 tempdir");
+    let plain_path = dir.path().join("layer2_plain.md");
+    let nested_path = dir.path().join("layer2_nested.md");
+    std::fs::write(&plain_path, "# Layer Two\n\nExpanded inline body.").expect("write plain");
+    std::fs::write(&nested_path, "Outer\n\n![[layer2_plain.md]]").expect("write nested");
+
+    let p1 = plain_path.clone();
+    app.set_transclusion_picker_override_for_tests(Some(Arc::new(move || Some(p1.clone()))));
+    let _ = app.update(Message::InsertBlockType(
+        pane_id,
+        insert_at,
+        BlockType::Transclusion,
+    ));
+    app.set_transclusion_picker_override_for_tests(None);
+
+    sub_driver.borrow_mut().settle_workers(app);
+    let snap = app.inspect_ui_state();
+    assert_eq!(
+        snap.active_doc_blocks.get(insert_at..insert_at + 2),
+        Some(
+            [
+                (BlockType::Heading1, "Layer Two".to_owned()),
+                (BlockType::Text, "Expanded inline body.".to_owned()),
+            ]
+            .as_slice()
+        ),
+        "step {step}: plain target must materialize inline inside parent DocumentBuffer"
+    );
+    let expanded = snap
+        .active_doc_transclusions
+        .iter()
+        .find(|(idx, _)| *idx == insert_at)
+        .and_then(|(_, res)| res.as_ref())
+        .expect("step: transclusion must settle via Iced WorkerEvent::WritebackReady");
+    assert_eq!(
+        expanded,
+        &Ok(vec![
+            (BlockType::Heading1, "Layer Two".to_owned()),
+            (BlockType::Text, "Expanded inline body.".to_owned()),
+        ]),
+        "step {step}: plain target must expand inline via subscription"
+    );
+
+    // Edit directly inside the materialized transcluded paragraph!
+    app.type_in_block_at(insert_at + 1, "Expanded inline body.".len(), " Edited.");
+    sub_driver.borrow_mut().settle_workers(app);
+    let snap_edited = app.inspect_ui_state();
+    assert!(
+        snap_edited.active_doc_dirty,
+        "step {step}: editing inside transclusion must dirty parent"
+    );
+    assert_eq!(
+        snap_edited.active_doc_blocks.get(insert_at + 1),
+        Some(&(BlockType::Text, "Expanded inline body. Edited.".to_owned())),
+        "step {step}: inline edit inside materialized transclusion must update block text"
+    );
+
+    // Drag a single transcluded block outside the transclusion span -> invalid drop, no-op!
+    let invalid_gap = if insert_at > 0 { 0 } else { insert_at + 3 };
+    if invalid_gap <= snap_edited.active_doc_blocks.len() {
+        app.hover_block_drag_at_gap_in_active_pane(&[insert_at], invalid_gap);
+        assert_eq!(
+            app.active_block_drag_drop_invalid_for_tests(),
+            Some(true),
+            "step {step}: dragging a transcluded block outside its span must show invalid drop"
+        );
+        let _ = app.update(Message::BlockDragRelease);
+    }
+
+    // Drag the first transcluded block to the end of the transclusion span -> reorders in target!
+    app.drag_blocks_to_gap_in_active_pane(&[insert_at], insert_at + 2);
+    sub_driver.borrow_mut().settle_workers(app);
+    assert_eq!(
+        app.inspect_ui_state()
+            .active_doc_blocks
+            .get(insert_at..insert_at + 2),
+        Some(
+            [
+                (BlockType::Text, "Expanded inline body. Edited.".to_owned()),
+                (BlockType::Heading1, "Layer Two".to_owned()),
+            ]
+            .as_slice()
+        ),
+        "step {step}: dragging inside transclusion span must reorder blocks in target"
+    );
+
+    // Delete one block inside the 2-block transclusion -> deletes only that target block!
+    app.select_blocks_in_active_pane(&[insert_at + 1]);
+    let _ = app.update(Message::DeleteSelectedBlocks);
+    sub_driver.borrow_mut().settle_workers(app);
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks.get(insert_at),
+        Some(&(BlockType::Text, "Expanded inline body. Edited.".to_owned())),
+        "step {step}: deleting a subset of blocks in transclusion must keep remaining target blocks"
+    );
+
+    // Move cursor outside transclusion (when possible) and run parent Undo -> restores deleted target block!
+    if insert_at > 0 {
+        app.set_active_cursor_and_mark(DocPos::ZERO, None);
+    }
+    let _ = app.update(Message::ContextUndo);
+    sub_driver.borrow_mut().settle_workers(app);
+    assert_eq!(
+        app.inspect_ui_state()
+            .active_doc_blocks
+            .get(insert_at..insert_at + 2),
+        Some(
+            [
+                (BlockType::Text, "Expanded inline body. Edited.".to_owned()),
+                (BlockType::Heading1, "Layer Two".to_owned()),
+            ]
+            .as_slice()
+        ),
+        "step {step}: parent Undo must restore deleted transcluded block even when cursor moved outside"
+    );
+
+    let _ = app.render_pane_frame_for_tests(pane_id, cb.width, cb.height);
+    let p2 = nested_path.clone();
+    app.set_transclusion_picker_override_for_tests(Some(Arc::new(move || Some(p2.clone()))));
+    let change_btn_id = transclusion_change_button_id(insert_at);
+    click_id_through_view(app, &change_btn_id)
+        .expect("step: clicking upper-right transclusion change button");
+    app.set_transclusion_picker_override_for_tests(None);
+
+    sub_driver.borrow_mut().settle_workers(app);
+    let snap2 = app.inspect_ui_state();
+    let rejected = snap2
+        .active_doc_transclusions
+        .iter()
+        .find(|(idx, _)| *idx == insert_at)
+        .and_then(|(_, res)| res.as_ref())
+        .expect("step: replaced transclusion must settle via Iced WorkerEvent::WritebackReady");
+    assert!(
+        matches!(
+            rejected,
+            Err(folio_core::TransclusionStatus::NestedTransclusion { .. })
+        ),
+        "step {step}: target containing a transclusion must be rejected as NestedTransclusion, got {rejected:?}"
     );
 }
 

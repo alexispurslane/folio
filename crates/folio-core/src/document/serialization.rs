@@ -122,7 +122,31 @@ fn format_markdown_snapshot_range(
     let mut numbered_ordinal = initial_ordinal;
     let mut emitted = 0usize;
     let total_blocks = snapshot.block_count();
+    let mut last_emitted_tid = if range.start > 0 {
+        snapshot.block(range.start - 1).transclusion_id
+    } else {
+        None
+    };
     for b in snapshot.iter_blocks(range) {
+        if let Some(tid) = b.transclusion_id {
+            numbered_ordinal = 0;
+            if last_emitted_tid == Some(tid) {
+                continue;
+            }
+            last_emitted_tid = Some(tid);
+            if emitted > 0 {
+                out.push_str("\n\n");
+            }
+            emitted += 1;
+            let ann = snapshot.block_annotations_or_empty(tid);
+            write_block_annotations_markdown(ann, &mut out);
+            let target = snapshot
+                .transclusion_slot(tid)
+                .map_or("", |s| s.target.as_str());
+            out.push_str(&super::format_transclusion_markdown(target));
+            continue;
+        }
+        last_emitted_tid = None;
         if skip_metadata && matches!(b.data, BlockData::DocumentMetadata(_)) {
             numbered_ordinal = 0;
             continue;

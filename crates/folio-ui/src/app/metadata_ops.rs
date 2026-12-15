@@ -163,6 +163,9 @@ fn infer_document_title(doc: &DocumentBuffer, path: Option<&Path>) -> String {
         0
     };
     for (idx, block) in doc.iter_blocks(0..scan_end).enumerate() {
+        if block.transclusion_id.is_some() {
+            continue;
+        }
         let BlockData::Heading { level, text } = &block.data else {
             continue;
         };

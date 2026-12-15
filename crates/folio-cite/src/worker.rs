@@ -913,7 +913,10 @@ fn patch_occurrences_incrementally(
     let mut dirty_occs = Vec::new();
     let new_end = delta.new_end().min(snap.block_count());
     for (rel, block) in snap.iter_blocks(delta.start_block..new_end).enumerate() {
-        if !block.data.supports_inline_markdown() || !block.data.contains_citation_start() {
+        if block.transclusion_id.is_some()
+            || !block.data.supports_inline_markdown()
+            || !block.data.contains_citation_start()
+        {
             continue;
         }
         let block_idx = delta.start_block + rel;

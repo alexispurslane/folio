@@ -253,7 +253,8 @@ fn execute_position_and_select(
         return;
     }
     let start_off = pos_kind.byte_offset(&blk.text);
-    let anchor = DocPos::new(b_idx, start_off);
+    let tree_b_idx = model.logical_to_tree_block_idx(b_idx);
+    let anchor = DocPos::new(tree_b_idx, start_off);
     app.set_active_cursor_and_mark(anchor, None);
 
     match motion {
@@ -279,7 +280,8 @@ fn execute_position_and_select(
             let end_b = (b_idx + 1).min(user_len - 1);
             let end_off = model.active_doc().blocks[end_b].text.len();
             if model.active_doc().blocks[end_b].is_text_editable() {
-                app.set_active_cursor_and_mark(DocPos::new(end_b, end_off), Some(anchor));
+                let tree_end_b = model.logical_to_tree_block_idx(end_b);
+                app.set_active_cursor_and_mark(DocPos::new(tree_end_b, end_off), Some(anchor));
             }
         }
         SelectMotionKind::SetMarkForwardWord => {
@@ -301,23 +303,31 @@ fn execute_position_and_select(
 }
 
 fn execute_editor_kill_op(app: &mut FolioApp, model: &mut ReferenceUiModel, op: KillOpKind) {
-    let Some((cur, _)) = app.active_tab_cursor_and_mark() else {
+    let Some((tree_cur, _)) = app.active_tab_cursor_and_mark() else {
         return;
     };
-    let user_len = model.active_doc().blocks.len();
-    if cur.block >= user_len || !model.active_doc().blocks[cur.block].is_text_editable() {
+    let Some(logical_b) = model.tree_to_logical_block_idx(tree_cur.block) else {
+        return;
+    };
+    if !model.active_doc().blocks[logical_b].is_text_editable() {
         return;
     }
+    let logical_cur = DocPos::new(logical_b, tree_cur.offset);
     match op {
-        KillOpKind::KillLine => execute_kill_line(app, model, cur),
-        KillOpKind::KillRegion => execute_kill_region(app, model, user_len),
-        KillOpKind::CopyRegion => execute_copy_region(app, model, user_len),
-        KillOpKind::Yank => execute_yank(app, model, cur),
-        KillOpKind::YankPop => execute_yank_pop(app, model, cur),
+        KillOpKind::KillLine => execute_kill_line(app, model, tree_cur, logical_cur),
+        KillOpKind::KillRegion => execute_kill_region(app, model),
+        KillOpKind::CopyRegion => execute_copy_region(app, model),
+        KillOpKind::Yank => execute_yank(app, model, tree_cur, logical_cur),
+        KillOpKind::YankPop => execute_yank_pop(app, model, tree_cur, logical_cur),
     }
 }
 
-fn execute_kill_line(app: &mut FolioApp, model: &mut ReferenceUiModel, cur: DocPos) {
+fn execute_kill_line(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    tree_cur: DocPos,
+    cur: DocPos,
+) {
     let doc_id = model.active_doc_id();
     let blk = &model.active_doc().blocks[cur.block];
     let text_len = blk.text.len();
@@ -326,8 +336,8 @@ fn execute_kill_line(app: &mut FolioApp, model: &mut ReferenceUiModel, cur: DocP
     }
     let killed = blk.text[cur.offset..text_len].to_owned();
     let uid = blk.uid;
-    if app.active_tab_cursor_and_mark() != Some((cur, None)) {
-        app.set_active_cursor_and_mark(cur, None);
+    if app.active_tab_cursor_and_mark() != Some((tree_cur, None)) {
+        app.set_active_cursor_and_mark(tree_cur, None);
     }
     app.dispatch_editor_key_stroke(KeyStroke::ctrl('k'));
     assert!(
@@ -394,17 +404,17 @@ fn apply_selection_cut_to_model(
     model.sync_search_after_context_change(model.search.focused_idx);
 }
 
-fn execute_kill_region(app: &mut FolioApp, model: &mut ReferenceUiModel, user_len: usize) {
+fn execute_kill_region(app: &mut FolioApp, model: &mut ReferenceUiModel) {
     let doc_id = model.active_doc_id();
     let is_emacs = model.settings.keymap_mode == KeymapMode::Emacs;
-    let Some(sel) = live_any_user_selection(app, user_len) else {
+    let Some((tree_sel, sel)) = live_any_user_selection(app, model) else {
         return;
     };
     if !selection_blocks_are_plain_cut_eligible(model, &sel) {
         return;
     }
     let killed = model.active_doc().extract_range_text(sel.clone());
-    app.set_active_cursor_and_mark(sel.end, Some(sel.start));
+    app.set_active_cursor_and_mark(tree_sel.end, Some(tree_sel.start));
     let stroke = if is_emacs {
         KeyStroke::ctrl('w')
     } else {
@@ -419,16 +429,16 @@ fn execute_kill_region(app: &mut FolioApp, model: &mut ReferenceUiModel, user_le
     apply_selection_cut_to_model(model, doc_id, &sel);
 }
 
-fn execute_copy_region(app: &mut FolioApp, model: &mut ReferenceUiModel, user_len: usize) {
+fn execute_copy_region(app: &mut FolioApp, model: &mut ReferenceUiModel) {
     let is_emacs = model.settings.keymap_mode == KeymapMode::Emacs;
-    let Some(sel) = live_any_user_selection(app, user_len) else {
+    let Some((tree_sel, sel)) = live_any_user_selection(app, model) else {
         return;
     };
     if !selection_blocks_are_plain_cut_eligible(model, &sel) {
         return;
     }
     let copied = model.active_doc().extract_range_text(sel.clone());
-    app.set_active_cursor_and_mark(sel.end, Some(sel.start));
+    app.set_active_cursor_and_mark(tree_sel.end, Some(tree_sel.start));
     let stroke = if is_emacs {
         KeyStroke::alt('w')
     } else {
@@ -443,7 +453,7 @@ fn execute_copy_region(app: &mut FolioApp, model: &mut ReferenceUiModel, user_le
     model.active_doc_mut().break_undo_chain();
 }
 
-fn execute_yank(app: &mut FolioApp, model: &mut ReferenceUiModel, cur: DocPos) {
+fn execute_yank(app: &mut FolioApp, model: &mut ReferenceUiModel, tree_cur: DocPos, cur: DocPos) {
     let doc_id = model.active_doc_id();
     let is_emacs = model.settings.keymap_mode == KeymapMode::Emacs;
     let Some(text) = app.active_tab_kill_ring().into_iter().next() else {
@@ -452,7 +462,7 @@ fn execute_yank(app: &mut FolioApp, model: &mut ReferenceUiModel, cur: DocPos) {
     if text.contains('\n') {
         return;
     }
-    app.set_active_cursor_and_mark(cur, None);
+    app.set_active_cursor_and_mark(tree_cur, None);
     let stroke = if is_emacs {
         KeyStroke::ctrl('y')
     } else {
@@ -469,7 +479,12 @@ fn execute_yank(app: &mut FolioApp, model: &mut ReferenceUiModel, cur: DocPos) {
     model.sync_search_after_context_change(model.search.focused_idx);
 }
 
-fn execute_yank_pop(app: &mut FolioApp, model: &mut ReferenceUiModel, cur: DocPos) {
+fn execute_yank_pop(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    tree_cur: DocPos,
+    cur: DocPos,
+) {
     if model.settings.keymap_mode != KeymapMode::Emacs {
         return;
     }
@@ -497,8 +512,8 @@ fn execute_yank_pop(app: &mut FolioApp, model: &mut ReferenceUiModel, cur: DocPo
         return;
     }
 
-    let before_text = &before_blocks[cur.block].1;
-    let after_text = &after_blocks[cur.block].1;
+    let before_text = &before_blocks[tree_cur.block].1;
+    let after_text = &after_blocks[tree_cur.block].1;
     if before_text == after_text || cur.offset > before_text.len() {
         model.active_doc_mut().break_undo_chain();
         return;
@@ -542,13 +557,16 @@ fn execute_kill_ring_picker(
     accept: bool,
 ) {
     let queries = ["", "part", "prose"];
-    let Some((cur, _)) = app.active_tab_cursor_and_mark() else {
+    let Some((tree_cur, _)) = app.active_tab_cursor_and_mark() else {
         return;
     };
-    let user_len = model.active_doc().blocks.len();
-    if cur.block >= user_len || !model.active_doc().blocks[cur.block].is_text_editable() {
+    let Some(logical_b) = model.tree_to_logical_block_idx(tree_cur.block) else {
+        return;
+    };
+    if !model.active_doc().blocks[logical_b].is_text_editable() {
         return;
     }
+    let cur = DocPos::new(logical_b, tree_cur.offset);
     if !app.is_kill_ring_picker_open() {
         execute_emacs_chord(app, model, EmacsChord::BrowseKillRing);
     }
@@ -561,7 +579,7 @@ fn execute_kill_ring_picker(
         let idx = pick_slot % ring.len();
         let picked = ring[idx].clone();
         if !picked.contains('\n') {
-            app.set_active_cursor_and_mark(cur, None);
+            app.set_active_cursor_and_mark(tree_cur, None);
             let _ = app.update(Message::KillRingPick(idx));
             assert!(!app.is_kill_ring_picker_open());
             let doc_id = model.active_doc_id();
@@ -593,14 +611,17 @@ fn execute_unicode_picker(
     use folio_ui::{UnicodePickerAction, rank_unicode_entries};
 
     const QUERIES: &[&str] = &["fire", "em dash", "U+2192", "lambda"];
-    let user_len = model.active_doc().blocks.len();
-    let Some((cur, _)) = app.active_tab_cursor_and_mark() else {
+    let Some((tree_cur, _)) = app.active_tab_cursor_and_mark() else {
         return;
     };
-    if cur.block >= user_len || !model.active_doc().blocks[cur.block].is_text_editable() {
+    let Some(logical_b) = model.tree_to_logical_block_idx(tree_cur.block) else {
+        return;
+    };
+    if !model.active_doc().blocks[logical_b].is_text_editable() {
         return;
     }
-    app.set_active_cursor_and_mark(cur, None);
+    let cur = DocPos::new(logical_b, tree_cur.offset);
+    app.set_active_cursor_and_mark(tree_cur, None);
 
     let _ = app.update(Message::UnicodePicker(UnicodePickerAction::Open));
     assert!(
@@ -655,21 +676,24 @@ fn execute_unicode_picker(
 
 fn execute_context_menu_op(app: &mut FolioApp, model: &mut ReferenceUiModel, op: ContextOpKind) {
     let doc_id = model.active_doc_id();
-    let user_len = model.active_doc().blocks.len();
     match op {
         ContextOpKind::SelectAll => {
             let _ = app.update(Message::ContextSelectAll);
             model.active_doc_mut().break_undo_chain();
         }
         ContextOpKind::Paste(snip_idx) => {
-            let Some((cur, _)) = app.active_tab_cursor_and_mark() else {
+            let Some((tree_cur, _)) = app.active_tab_cursor_and_mark() else {
                 return;
             };
-            if cur.block >= user_len || !model.active_doc().blocks[cur.block].is_text_editable() {
+            let Some(logical_b) = model.tree_to_logical_block_idx(tree_cur.block) else {
+                return;
+            };
+            if !model.active_doc().blocks[logical_b].is_text_editable() {
                 return;
             }
+            let cur = DocPos::new(logical_b, tree_cur.offset);
             let text = TEXT_SNIPPETS[snip_idx % TEXT_SNIPPETS.len()];
-            app.set_active_cursor_and_mark(cur, None);
+            app.set_active_cursor_and_mark(tree_cur, None);
             let _ = app.update(Message::ContextPasteReady(Some(text.to_owned())));
             let uid = model.active_doc().blocks[cur.block].uid;
             model
@@ -684,14 +708,14 @@ fn execute_context_menu_op(app: &mut FolioApp, model: &mut ReferenceUiModel, op:
             model.sync_search_after_context_change(model.search.focused_idx);
         }
         ContextOpKind::Cut => {
-            let Some(sel) = live_any_user_selection(app, user_len) else {
+            let Some((tree_sel, sel)) = live_any_user_selection(app, model) else {
                 return;
             };
             if !selection_blocks_are_plain_cut_eligible(model, &sel) {
                 return;
             }
             let killed = model.active_doc().extract_range_text(sel.clone());
-            app.set_active_cursor_and_mark(sel.end, Some(sel.start));
+            app.set_active_cursor_and_mark(tree_sel.end, Some(tree_sel.start));
             let _ = app.update(Message::ContextCut);
             assert_eq!(
                 app.active_tab_kill_ring().first().map(String::as_str),
@@ -701,14 +725,14 @@ fn execute_context_menu_op(app: &mut FolioApp, model: &mut ReferenceUiModel, op:
             apply_selection_cut_to_model(model, doc_id, &sel);
         }
         ContextOpKind::Copy => {
-            let Some(sel) = live_any_user_selection(app, user_len) else {
+            let Some((tree_sel, sel)) = live_any_user_selection(app, model) else {
                 return;
             };
             if !selection_blocks_are_plain_cut_eligible(model, &sel) {
                 return;
             }
             let copied = model.active_doc().extract_range_text(sel.clone());
-            app.set_active_cursor_and_mark(sel.end, Some(sel.start));
+            app.set_active_cursor_and_mark(tree_sel.end, Some(tree_sel.start));
             let _ = app.update(Message::ContextCopy);
             assert_eq!(
                 app.active_tab_kill_ring().first().map(String::as_str),
@@ -733,7 +757,11 @@ fn execute_delete_selected_blocks(
     let start = start_slot % user_len;
     let end = (start + count.max(1)).min(user_len);
     let indices: Vec<usize> = (start..end).collect();
-    app.select_blocks_in_active_pane(&indices);
+    let tree_indices: Vec<usize> = indices
+        .iter()
+        .flat_map(|&i| model.logical_to_tree_block_span(i))
+        .collect();
+    app.select_blocks_in_active_pane(&tree_indices);
     let _ = app.update(Message::DeleteSelectedBlocks);
     let _ = model.active_doc_mut().delete_blocks(&indices);
     model.sync_search_after_context_change(model.search.focused_idx);
@@ -763,7 +791,8 @@ pub fn execute_markdown_and_raw_action(
             }
             let (prefix, target_kind) =
                 MD_PREFIX_SHORTCUTS[shortcut_idx % MD_PREFIX_SHORTCUTS.len()];
-            app.set_active_cursor_and_mark(DocPos::new(b_idx, 0), None);
+            let tree_idx = model.logical_to_tree_block_idx(b_idx);
+            app.set_active_cursor_and_mark(DocPos::new(tree_idx, 0), None);
             for ch in prefix.chars() {
                 let stroke = if ch == ' ' {
                     KeyStroke::new(Key::Space, Modifiers::NONE)
@@ -803,10 +832,11 @@ pub fn execute_markdown_and_raw_action(
             let user_len = model.active_doc().blocks.len().max(1);
             let after_idx = block_slot % user_len;
             let trigger_str = ENTER_TRIGGER_TEXTS[trigger_idx % ENTER_TRIGGER_TEXTS.len()];
+            let tree_insert_at = model.logical_to_tree_gap_idx(after_idx + 1);
             // Insert a fresh empty Text block, type trigger text, then press Enter.
             let _ = app.update(Message::InsertBlockType(
                 pane_id,
-                after_idx + 1,
+                tree_insert_at,
                 BlockType::Text,
             ));
             model.record_block_type_usage(BlockType::Text);
@@ -814,11 +844,12 @@ pub fn execute_markdown_and_raw_action(
                 .active_doc_mut()
                 .insert_block(after_idx, BlockType::Text, "")
                 .block;
-            app.type_in_block_at(new_idx, 0, trigger_str);
+            let tree_new_idx = model.logical_to_tree_block_idx(new_idx);
+            app.type_in_block_at(tree_new_idx, 0, trigger_str);
             model
                 .active_doc_mut()
                 .type_in_block(new_idx, 0, trigger_str);
-            app.set_active_cursor_and_mark(DocPos::new(new_idx, trigger_str.len()), None);
+            app.set_active_cursor_and_mark(DocPos::new(tree_new_idx, trigger_str.len()), None);
             app.dispatch_editor_key_stroke(KeyStroke::new(Key::Enter, Modifiers::NONE));
             let _ = model
                 .active_doc_mut()
@@ -834,7 +865,11 @@ pub fn execute_markdown_and_raw_action(
                 return;
             }
             let b_idx = block_slot % user_len;
-            app.set_active_cursor_and_mark(DocPos::new(b_idx, 0), None);
+            if model.active_doc().blocks[b_idx].kind == BlockType::Transclusion {
+                return;
+            }
+            let tree_idx = model.logical_to_tree_block_idx(b_idx);
+            app.set_active_cursor_and_mark(DocPos::new(tree_idx, 0), None);
             app.dispatch_editor_key_stroke(KeyStroke::new(Key::Enter, Modifiers::CTRL));
             let _ = model
                 .active_doc_mut()
@@ -880,54 +915,65 @@ fn execute_raw_edit_lifecycle(
     } = params;
     let user_len = model.active_doc().blocks.len().max(1);
     let after_idx = block_slot % user_len;
+    let tree_insert_at = model.logical_to_tree_gap_idx(after_idx + 1);
     match kind {
         RawEditKind::Image => {
-            app.insert_image_block_in_active_pane(after_idx, "Figure", "diagram.png");
+            app.insert_image_block_in_active_pane(
+                tree_insert_at.saturating_sub(1),
+                "Figure",
+                "diagram.png",
+            );
             let img_idx = model
                 .active_doc_mut()
                 .insert_block(after_idx, BlockType::Image, "![Figure](diagram.png)")
                 .block;
+            let tree_img_idx = model.logical_to_tree_block_idx(img_idx);
             let suffix = match edit_idx % 2 {
                 0 => " One",
                 _ => " Two",
             };
-            app.edit_block_raw_transient(img_idx, 8, suffix);
+            app.edit_block_raw_transient(tree_img_idx, 8, suffix);
             let mut expected = "![Figure](diagram.png)".to_owned();
             expected.insert_str(8, suffix);
             let before = model.active_doc().blocks.clone();
             model.active_doc_mut().blocks[img_idx].text = expected;
             model.active_doc_mut().record_mutation(before);
             if commit {
-                app.commit_active_transient_edit(img_idx);
+                app.commit_active_transient_edit(tree_img_idx);
             }
         }
         RawEditKind::Video => {
-            app.insert_video_block_in_active_pane(after_idx, "Reel", "clip.mp4");
+            app.insert_video_block_in_active_pane(
+                tree_insert_at.saturating_sub(1),
+                "Reel",
+                "clip.mp4",
+            );
             let initial = "<video src=\"clip.mp4\" title=\"Reel\" controls></video>";
             let vid_idx = model
                 .active_doc_mut()
                 .insert_block(after_idx, BlockType::Video, initial)
                 .block;
+            let tree_vid_idx = model.logical_to_tree_block_idx(vid_idx);
             let suffix = match edit_idx % 2 {
                 0 => " Cut",
                 _ => " Take",
             };
             let insert_at = initial.find("\" controls").expect("title end");
-            app.edit_block_raw_transient(vid_idx, insert_at, suffix);
+            app.edit_block_raw_transient(tree_vid_idx, insert_at, suffix);
             let mut expected = initial.to_owned();
             expected.insert_str(insert_at, suffix);
             let before = model.active_doc().blocks.clone();
             model.active_doc_mut().blocks[vid_idx].text = expected;
             model.active_doc_mut().record_mutation(before);
             if commit {
-                app.commit_active_transient_edit(vid_idx);
+                app.commit_active_transient_edit(tree_vid_idx);
             }
         }
         RawEditKind::Table => {
             let pane_id = app.workspace.focused_pane;
             let _ = app.update(Message::InsertBlockType(
                 pane_id,
-                after_idx + 1,
+                tree_insert_at,
                 BlockType::Table,
             ));
             model.record_block_type_usage(BlockType::Table);
@@ -936,18 +982,19 @@ fn execute_raw_edit_lifecycle(
                 .active_doc_mut()
                 .insert_block(after_idx, BlockType::Table, default_table)
                 .block;
+            let tree_tbl_idx = model.logical_to_tree_block_idx(tbl_idx);
             let cell_edit = match edit_idx % 2 {
                 0 => "A",
                 _ => "B",
             };
-            app.edit_block_raw_transient(tbl_idx, 10, cell_edit);
+            app.edit_block_raw_transient(tree_tbl_idx, 10, cell_edit);
             let mut expected = default_table.to_owned();
             expected.insert_str(10, cell_edit);
             let before = model.active_doc().blocks.clone();
             model.active_doc_mut().blocks[tbl_idx].text = expected;
             model.active_doc_mut().record_mutation(before);
             if commit {
-                app.commit_active_transient_edit(tbl_idx);
+                app.commit_active_transient_edit(tree_tbl_idx);
             }
         }
     }
@@ -1000,11 +1047,13 @@ pub fn execute_spell_action(
                 word,
                 replacement: replacement.clone(),
             });
-            if let Some(uid) = model.active_doc_mut().replace_single_block_range(
-                block,
-                raw_range.clone(),
-                &replacement,
-            ) {
+            if let Some(logical_block) = model.tree_to_logical_block_idx(block)
+                && let Some(uid) = model.active_doc_mut().replace_single_block_range(
+                    logical_block,
+                    raw_range.clone(),
+                    &replacement,
+                )
+            {
                 model.search.adjust_ignores_for_block_edit(
                     doc_id,
                     uid,
@@ -1093,11 +1142,12 @@ fn execute_autocorrect_focused(
     let planned = live_issues
         .get(target_idx)
         .and_then(|issue| {
-            let block = model.active_doc().blocks.get(issue.block)?;
+            let logical_b = model.tree_to_logical_block_idx(issue.block)?;
+            let block = model.active_doc().blocks.get(logical_b)?;
             (block.text.get(issue.raw_range.clone()) == Some(issue.word.as_str()))
                 .then(|| planned_spell_fix_from_model(model, issue))
                 .flatten()
-                .map(|repl| (issue.block, issue.raw_range.clone(), repl))
+                .map(|repl| (logical_b, issue.raw_range.clone(), repl))
         })
         .into_iter()
         .collect::<Vec<_>>();
@@ -1120,11 +1170,12 @@ fn execute_autocorrect_all(
         .iter()
         .rev()
         .filter_map(|issue| {
-            let block = model.active_doc().blocks.get(issue.block)?;
+            let logical_b = model.tree_to_logical_block_idx(issue.block)?;
+            let block = model.active_doc().blocks.get(logical_b)?;
             (block.text.get(issue.raw_range.clone()) == Some(issue.word.as_str()))
                 .then(|| planned_spell_fix_with_authors(model, &expected_authors, issue))
                 .flatten()
-                .map(|repl| (issue.block, issue.raw_range.clone(), repl))
+                .map(|repl| (logical_b, issue.raw_range.clone(), repl))
         })
         .collect();
     let _ = app.update(Message::AutoCorrectAllIssues);
@@ -1255,7 +1306,8 @@ fn execute_type_and_accept_ghost(
     }
     let prefix = GHOST_PREFIXES[prefix_idx % GHOST_PREFIXES.len()];
     let end_off = model.active_doc().blocks[b_idx].text.len();
-    app.set_active_cursor_and_mark(DocPos::new(b_idx, end_off), None);
+    let tree_idx = model.logical_to_tree_block_idx(b_idx);
+    app.set_active_cursor_and_mark(DocPos::new(tree_idx, end_off), None);
     for ch in prefix.chars() {
         let stroke = if ch == ' ' {
             KeyStroke::new(Key::Space, Modifiers::NONE)
@@ -1289,8 +1341,9 @@ fn execute_type_and_accept_ghost(
 
     if let Some(ghost) = app.active_tab_word_ghost() {
         app.dispatch_editor_key_stroke(KeyStroke::new(Key::Tab, Modifiers::NONE));
+        let logical_ghost_b = model.tree_to_logical_block_idx(ghost.block).unwrap_or(b_idx);
         model.active_doc_mut().replace_single_block_range(
-            ghost.block,
+            logical_ghost_b,
             ghost.word_raw_range.clone(),
             &ghost.replacement,
         );
@@ -1337,8 +1390,10 @@ pub fn execute_citation_action(
             let Some((cur, _)) = app.active_tab_cursor_and_mark() else {
                 return;
             };
-            let user_len = model.active_doc().blocks.len();
-            if cur.block >= user_len || !model.active_doc().blocks[cur.block].is_text_editable() {
+            let Some(logical_block) = model.tree_to_logical_block_idx(cur.block) else {
+                return;
+            };
+            if !model.active_doc().blocks[logical_block].is_text_editable() {
                 return;
             }
             let key = keys[slot % keys.len()].clone();
@@ -1346,10 +1401,10 @@ pub fn execute_citation_action(
             app.set_active_cursor_and_mark(cur, None);
             let _ = app.update(Message::CiteBookmarkKey(key));
             let doc_id = model.active_doc_id();
-            let uid = model.active_doc().blocks[cur.block].uid;
+            let uid = model.active_doc().blocks[logical_block].uid;
             model
                 .active_doc_mut()
-                .type_in_block(cur.block, cur.offset, &insertion);
+                .type_in_block(logical_block, cur.offset, &insertion);
             model.search.adjust_ignores_for_block_edit(
                 doc_id,
                 uid,
@@ -1467,7 +1522,8 @@ fn execute_citation_autocomplete(
     let doc_id = model.active_doc_id();
     let uid = model.active_doc().blocks[b_idx].uid;
 
-    app.set_active_cursor_and_mark(DocPos::new(b_idx, start_off), None);
+    let tree_idx = model.logical_to_tree_block_idx(b_idx);
+    app.set_active_cursor_and_mark(DocPos::new(tree_idx, start_off), None);
     let mut off = start_off;
     for ch in raw_trigger.chars() {
         let stroke = if ch == ' ' {
