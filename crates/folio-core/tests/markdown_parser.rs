@@ -685,3 +685,140 @@ fn regression_multi_image_and_trailing_paren_paragraphs_stay_text() {
         );
     }
 }
+
+#[test]
+fn regression_same_length_and_varying_length_replacement_projection_ranges() {
+    use folio_core::{ScriptElementKind, project_block_data};
+
+    // Given a paragraph containing a Pandoc citation whose resolved display text has the exact
+    // same byte length as the raw citation ("[@phenomenology]" = 16 bytes -> "(Phenomenology!)" = 16 bytes).
+    let raw = "See [@phenomenology] and **phenomenology** today.";
+    let parsed = parse_block(raw);
+    let cite_start = raw.find("[@phenomenology]").unwrap();
+    let cite_end = cite_start + "[@phenomenology]".len();
+    let inner_word_start = cite_start + 2; // 'p' inside `[@phenomenology]`
+    let inner_word_end = cite_end - 1; // right before ']'
+
+    let same_len_label = "(Phenomenology!)";
+    assert_eq!(same_len_label.len(), "[@phenomenology]".len());
+
+    let proj = project_block(raw, &parsed, None, |_| Some(same_len_label.to_owned()));
+    proj.check_invariants();
+    let label_disp_start = proj.display_text.find(same_len_label).unwrap();
+    let label_disp_end = label_disp_start + same_len_label.len();
+
+    // When mapping an interior raw offset of a same-length replacement segment, raw_to_display
+    // must snap to the replacement start rather than offsetting linearly (+1 byte into the label).
+    assert_eq!(proj.raw_to_display(inner_word_start), label_disp_start);
+    assert_eq!(proj.raw_to_display(inner_word_end), label_disp_start);
+    assert_eq!(proj.raw_to_display(cite_end), label_disp_end);
+
+    // When mapping a search/spell raw range overlapping the replacement, raw_range_to_display_range
+    // must cover the entire replacement label instead of shifting rightward by +1 byte.
+    assert_eq!(
+        proj.raw_range_to_display_range(inner_word_start..inner_word_end),
+        label_disp_start..label_disp_end
+    );
+
+    // Different-length replacement ("(Smith 2020)") must also highlight the full resolved label
+    // instead of collapsing to a zero-width display range.
+    let short_label = "(Smith 2020)";
+    let proj_short = project_block(raw, &parsed, None, |_| Some(short_label.to_owned()));
+    proj_short.check_invariants();
+    let short_start = proj_short.display_text.find(short_label).unwrap();
+    let short_end = short_start + short_label.len();
+    assert_eq!(
+        proj_short.raw_range_to_display_range(inner_word_start..inner_word_end),
+        short_start..short_end
+    );
+
+    // Verbatim formatted word "**phenomenology**" still maps to exact display bytes.
+    let bold_start = raw.rfind("phenomenology").unwrap();
+    let bold_end = bold_start + "phenomenology".len();
+    let bold_disp = proj.raw_range_to_display_range(bold_start..bold_end);
+    assert_eq!(&proj.display_text[bold_disp], "phenomenology");
+
+    // Same-length replacement inside an uppercase screenplay SceneHeading keeps Replacement kind.
+    let script_block = BlockData::script(
+        ScriptElementKind::SceneHeading,
+        "int. hall [@phenomenology] - night",
+    );
+    let script_proj =
+        project_block_data(&script_block, None, |_| Some(same_len_label.to_owned()));
+    script_proj.check_invariants();
+    let s_cite_start = script_block
+        .editable_text()
+        .find("[@phenomenology]")
+        .unwrap();
+    let s_disp_start = script_proj.display_text.find(same_len_label).unwrap();
+    assert_eq!(
+        script_proj.raw_range_to_display_range((s_cite_start + 2)..(s_cite_start + 15)),
+        s_disp_start..(s_disp_start + same_len_label.len())
+    );
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn pbt_raw_range_to_display_range_respects_boundaries_and_replacements(
+        prefix in "[a-zA-Z0-9 ,.;:]{0,16}",
+        bold_word in "[a-zA-Z]{1,10}",
+        cite_key in "[a-z]{3,12}",
+        cite_label_kind in 0u8..4,
+        suffix in "[a-zA-Z0-9 .]{0,16}",
+    ) {
+        let raw_cite = format!("[@{cite_key}]");
+        let label = match cite_label_kind {
+            // Exact same byte length as `[@{cite_key}]`, starting with `(` instead of `[@`.
+            0 => format!("({cite_key}!)"),
+            // Multi-byte UTF-8 label with exact same byte length when possible (em-dash = 3 bytes).
+            1 => {
+                let target = raw_cite.len();
+                let mut s = "(\u{2014}".to_owned();
+                while s.len() + 1 < target {
+                    s.push('x');
+                }
+                s.push(')');
+                s
+            }
+            // Shorter replacement.
+            2 => "(Ref)".to_owned(),
+            // Longer replacement.
+            _ => format!("(Author {cite_key}, 2026)"),
+        };
+        let raw = format!("{prefix} **{bold_word}** {raw_cite} {suffix}");
+        let parsed = parse_block(&raw);
+        let proj = project_block(&raw, &parsed, None, |_| Some(label.clone()));
+        proj.check_invariants();
+
+        // Check every valid raw char-boundary subrange of the citation maps to the full label.
+        let cite_start = raw.find(&raw_cite).unwrap();
+        let cite_end = cite_start + raw_cite.len();
+        let disp_cite_start = proj.display_text.find(&label).unwrap();
+        let disp_cite_end = disp_cite_start + label.len();
+
+        let inner_key_start = cite_start + 2;
+        let inner_key_end = cite_end - 1;
+        let mapped_cite = proj.raw_range_to_display_range(inner_key_start..inner_key_end);
+        proptest::prop_assert_eq!(mapped_cite, disp_cite_start..disp_cite_end);
+
+        // Check verbatim bold word maps identically to `bold_word`.
+        let bold_start = raw.find(&bold_word).unwrap();
+        let bold_end = bold_start + bold_word.len();
+        let mapped_bold = proj.raw_range_to_display_range(bold_start..bold_end);
+        proptest::prop_assert_eq!(&proj.display_text[mapped_bold], bold_word.as_str());
+
+        // Check arbitrary char-boundary ranges produce valid char-boundary display ranges.
+        let bounds: Vec<usize> = raw.char_indices().map(|(i, _)| i).chain(std::iter::once(raw.len())).collect();
+        for &a in &bounds {
+            for &b in bounds.iter().filter(|&&x| x >= a) {
+                let dr = proj.raw_range_to_display_range(a..b);
+                proptest::prop_assert!(dr.start <= dr.end);
+                proptest::prop_assert!(dr.end <= proj.display_text.len());
+                proptest::prop_assert!(proj.display_text.is_char_boundary(dr.start));
+                proptest::prop_assert!(proj.display_text.is_char_boundary(dr.end));
+            }
+        }
+    }
+}

@@ -5,10 +5,11 @@ use folio_core::{BlockData, CitationToken, project_block_data};
 use folio_typo::{AlignmentMode, Rect, TypographyConfig};
 
 use super::decorations::GlyphDrawStyle;
-use super::prose::{emit_inline_code_pills, emit_range_highlight};
+use super::prose::{GlyphBgInputs, emit_inline_code_pills, emit_range_highlight, resolve_glyph_bg};
 use super::{
     FrameContext, VisibleImageRect, VisibleVideoRect, compute_image_display_rect,
 };
+use std::ops::Range;
 
 /// Spec for rendering a framed editable source block (code, active LaTeX, active table).
 pub(super) struct FramedBlockSpec<'a> {
@@ -88,12 +89,7 @@ where
     } else {
         ctx.palette.ink
     };
-    let draw_style = GlyphDrawStyle {
-        fg,
-        bg: ctx.palette.code_bg,
-        scale: ctx.scale,
-        raster_mode: ctx.params.raster_mode,
-    };
+    let whole_block_selected = ctx.params.selected_blocks.contains(&spec.block_idx);
     let text_origin = (origin_x + pad, origin_y + pad);
 
     for line in &laid.lines {
@@ -126,6 +122,24 @@ where
             }
         }
         for g in &line.glyphs {
+            let bg = resolve_glyph_bg(
+                &GlyphBgInputs {
+                    glyph_range: &g.display_byte_range,
+                    panel_search: &panel_search_disp,
+                    isearch: search_disp.as_ref(),
+                    selection: sel_disp.as_ref(),
+                    spell_focus: None,
+                    whole_block_selected,
+                    base_bg: ctx.palette.code_bg,
+                },
+                &ctx.palette,
+            );
+            let draw_style = GlyphDrawStyle {
+                fg,
+                bg,
+                scale: ctx.scale,
+                raster_mode: ctx.params.raster_mode,
+            };
             ctx.sink
                 .emit_positioned_glyph(g, text_origin, draw_style, ctx.atlas);
         }
@@ -460,12 +474,12 @@ pub(super) fn render_gfm_table<F>(
     ctx: &mut FrameContext<'_, F>,
     headers: &[String],
     rows: &[Vec<String>],
-    origin_y: f32,
-    is_dimmed: bool,
+    pass: (usize, f32, bool),
 ) -> f32
 where
     F: Fn(&[CitationToken]) -> Option<String>,
 {
+    let (block_idx, origin_y, is_dimmed) = pass;
     let measure = ctx.frame_typo.measure_px;
     let cols = headers.len().max(1);
     let col_w = measure / cols as f32;
@@ -481,12 +495,29 @@ where
     } else {
         ctx.palette.ink
     };
+    let raw_search_spans = collect_table_raw_search_spans(ctx, block_idx);
 
-    render_table_header_row(ctx, headers, &cell_typo, (origin_y, col_w, row_h), fg);
+    let mut row_raw_pos = 0usize;
+    render_table_header_row(
+        ctx,
+        headers,
+        &cell_typo,
+        (origin_y, col_w, row_h, row_raw_pos),
+        (fg, &raw_search_spans),
+    );
+    row_raw_pos += pipe_row_byte_len(headers);
 
     let mut y = origin_y + row_h + 2.0;
     for row in rows {
-        render_table_body_row(ctx, row, &cell_typo, (y, col_w, cols), fg);
+        row_raw_pos += 1; // '\n'
+        render_table_body_row(
+            ctx,
+            row,
+            &cell_typo,
+            (y, col_w, cols, row_raw_pos),
+            (fg, &raw_search_spans),
+        );
+        row_raw_pos += pipe_row_byte_len(row);
         y += row_h;
         ctx.sink.push_rect(
             Rect {
@@ -503,16 +534,77 @@ where
     (y - origin_y) + 16.0
 }
 
+fn collect_table_raw_search_spans<F>(
+    ctx: &FrameContext<'_, F>,
+    block_idx: usize,
+) -> Vec<(Range<usize>, bool)> {
+    let mut spans = Vec::new();
+    if let Some(ov) = ctx.active_search_highlights() {
+        let (slice, base) = ov.spans_for_block(block_idx);
+        for (i, s) in slice.iter().enumerate() {
+            spans.push((
+                (s.start as usize)..(s.end as usize),
+                ov.focused_idx == Some(base + i),
+            ));
+        }
+    }
+    spans
+}
+
+fn escaped_table_cell_byte_len(cell: &str) -> usize {
+    cell.len() + cell.bytes().filter(|&b| b == b'|').count()
+}
+
+fn pipe_row_byte_len(cells: &[String]) -> usize {
+    let mut len = 2; // "| "
+    for (idx, cell) in cells.iter().enumerate() {
+        if idx > 0 {
+            len += 3; // " | "
+        }
+        len += escaped_table_cell_byte_len(cell);
+    }
+    len + 2 // " |"
+}
+
+fn cell_search_display_ranges(
+    raw_spans: &[(Range<usize>, bool)],
+    cell_raw_start: usize,
+    cell_raw_len: usize,
+    proj: &folio_core::DisplayProjection,
+    raw_bias: isize,
+) -> Vec<(Range<usize>, bool)> {
+    if raw_spans.is_empty() {
+        return Vec::new();
+    }
+    let cell_raw_end = cell_raw_start + cell_raw_len;
+    let mut out = Vec::new();
+    for (r, is_focused) in raw_spans {
+        if r.end <= cell_raw_start || r.start >= cell_raw_end {
+            continue;
+        }
+        let lo = r.start.saturating_sub(cell_raw_start);
+        let hi = r.end.min(cell_raw_end) - cell_raw_start;
+        let mapped_lo = (lo as isize + raw_bias).max(0) as usize;
+        let mapped_hi = (hi as isize + raw_bias).max(0) as usize;
+        let disp = proj.raw_range_to_display_range(mapped_lo..mapped_hi);
+        if disp.start < disp.end {
+            out.push((disp, *is_focused));
+        }
+    }
+    out
+}
+
 fn render_table_header_row<F>(
     ctx: &mut FrameContext<'_, F>,
     headers: &[String],
     cell_typo: &TypographyConfig,
-    geom: (f32, f32, f32),
-    fg: [f32; 4],
+    geom: (f32, f32, f32, usize),
+    style_and_spans: ([f32; 4], &[(Range<usize>, bool)]),
 ) where
     F: Fn(&[CitationToken]) -> Option<String>,
 {
-    let (origin_y, col_w, row_h) = geom;
+    let (origin_y, col_w, row_h, row_raw_start) = geom;
+    let (fg, raw_spans) = style_and_spans;
     let measure = ctx.frame_typo.measure_px;
     ctx.sink.push_rect(
         Rect {
@@ -525,28 +617,62 @@ fn render_table_header_row<F>(
         ctx.scale,
     );
 
-    let draw_style = GlyphDrawStyle {
-        fg,
-        bg: ctx.palette.chrome_bg,
-        scale: ctx.scale,
-        raster_mode: ctx.params.raster_mode,
-    };
-
+    let mut cell_raw_pos = row_raw_start + 2; // "| "
     for (c_idx, h_text) in headers.iter().enumerate() {
+        if c_idx > 0 {
+            cell_raw_pos += 3; // " | "
+        }
+        let cell_raw_len = escaped_table_cell_byte_len(h_text);
         let cell_x = ctx.margin_x + c_idx as f32 * col_w + 10.0;
-        let bold_md = format!("**{}**", h_text.trim());
+        let trimmed = h_text.trim();
+        let lead_trim = h_text.len().saturating_sub(h_text.trim_start().len());
+        let bold_md = format!("**{trimmed}**");
         let data = BlockData::text(bold_md);
         let proj_h = project_block_data(&data, None, |_| None);
         let laid = ctx
             .layout_engine
             .layout_projection_cached(&proj_h, cell_typo);
-        let Some(first_line) = laid.lines.first() else {
-            continue;
-        };
-        for g in &first_line.glyphs {
-            ctx.sink
-                .emit_positioned_glyph(g, (cell_x, origin_y + 4.0), draw_style, ctx.atlas);
+        if let Some(first_line) = laid.lines.first() {
+            let cell_hl = cell_search_display_ranges(
+                raw_spans,
+                cell_raw_pos,
+                cell_raw_len,
+                &proj_h,
+                2 - lead_trim as isize,
+            );
+            let origin = (cell_x, origin_y + 4.0);
+            for (mr, is_focused) in &cell_hl {
+                let col = if *is_focused {
+                    ctx.palette.search_focus_match
+                } else {
+                    ctx.palette.search_match
+                };
+                emit_range_highlight(first_line, mr, origin, (col, ctx.scale), &mut ctx.sink);
+            }
+            for g in &first_line.glyphs {
+                let bg = resolve_glyph_bg(
+                    &GlyphBgInputs {
+                        glyph_range: &g.display_byte_range,
+                        panel_search: &cell_hl,
+                        isearch: None,
+                        selection: None,
+                        spell_focus: None,
+                        whole_block_selected: false,
+                        base_bg: ctx.palette.chrome_bg,
+                    },
+                    &ctx.palette,
+                );
+                let draw_style = GlyphDrawStyle {
+                    fg,
+                    bg,
+                    scale: ctx.scale,
+                    raster_mode: ctx.params.raster_mode,
+                };
+                ctx.sink
+                    .emit_positioned_glyph(g, origin, draw_style, ctx.atlas);
+            }
         }
+        cell_raw_pos += cell_raw_len;
     }
 
     ctx.sink.push_rect(
@@ -565,29 +691,46 @@ fn render_table_body_row<F>(
     ctx: &mut FrameContext<'_, F>,
     row: &[String],
     cell_typo: &TypographyConfig,
-    geom: (f32, f32, usize),
-    fg: [f32; 4],
+    geom: (f32, f32, usize, usize),
+    style_and_spans: ([f32; 4], &[(Range<usize>, bool)]),
 ) where
     F: Fn(&[CitationToken]) -> Option<String>,
 {
-    let (y, col_w, cols) = geom;
+    let (y, col_w, cols, row_raw_start) = geom;
+    let (fg, raw_spans) = style_and_spans;
+    let mut cell_raw_pos = row_raw_start + 2; // "| "
     for (c_idx, cell_text) in row.iter().enumerate().take(cols) {
+        if c_idx > 0 {
+            cell_raw_pos += 3; // " | "
+        }
+        let cell_raw_len = escaped_table_cell_byte_len(cell_text);
         let cell_x = ctx.margin_x + c_idx as f32 * col_w + 10.0;
         let data = BlockData::text(cell_text);
         let proj_c = project_block_data(&data, None, |_| None);
         let laid = ctx
             .layout_engine
             .layout_projection_cached(&proj_c, cell_typo);
-        let Some(first_line) = laid.lines.first() else {
-            continue;
-        };
-        emit_inline_code_pills(
-            first_line,
-            (cell_x, y + 4.0),
-            (ctx.palette.code_bg, ctx.scale),
-            &mut ctx.sink,
-        );
-        emit_table_cell_glyphs(ctx, first_line, (cell_x, y + 4.0), fg);
+        if let Some(first_line) = laid.lines.first() {
+            let origin = (cell_x, y + 4.0);
+            let cell_hl =
+                cell_search_display_ranges(raw_spans, cell_raw_pos, cell_raw_len, &proj_c, 0);
+            emit_inline_code_pills(
+                first_line,
+                origin,
+                (ctx.palette.code_bg, ctx.scale),
+                &mut ctx.sink,
+            );
+            for (mr, is_focused) in &cell_hl {
+                let col = if *is_focused {
+                    ctx.palette.search_focus_match
+                } else {
+                    ctx.palette.search_match
+                };
+                emit_range_highlight(first_line, mr, origin, (col, ctx.scale), &mut ctx.sink);
+            }
+            emit_table_cell_glyphs(ctx, first_line, origin, fg, &cell_hl);
+        }
+        cell_raw_pos += cell_raw_len;
     }
 }
 
@@ -596,15 +739,28 @@ fn emit_table_cell_glyphs<F>(
     line: &folio_typo::PositionedLine,
     origin: (f32, f32),
     fg: [f32; 4],
+    cell_hl: &[(Range<usize>, bool)],
 ) where
     F: Fn(&[CitationToken]) -> Option<String>,
 {
     for g in &line.glyphs {
-        let bg = if g.style.is_code() {
+        let base_bg = if g.style.is_code() {
             ctx.palette.code_bg
         } else {
             ctx.palette.paper
         };
+        let bg = resolve_glyph_bg(
+            &GlyphBgInputs {
+                glyph_range: &g.display_byte_range,
+                panel_search: cell_hl,
+                isearch: None,
+                selection: None,
+                spell_focus: None,
+                whole_block_selected: false,
+                base_bg,
+            },
+            &ctx.palette,
+        );
         let draw_style = GlyphDrawStyle {
             fg,
             bg,

@@ -292,6 +292,7 @@ pub struct SearchHighlightSpan {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SearchHighlightOverlay {
     pub doc_id: u64,
+    pub doc_version: u64,
     pub matches: Arc<Vec<SearchMatchSpan>>,
     pub focused_idx: Option<usize>,
 }
@@ -299,6 +300,15 @@ pub struct SearchHighlightOverlay {
 impl SearchHighlightOverlay {
     /// Builds an overlay from explicit `SearchHighlightSpan` test fixtures.
     pub fn from_spans(doc_id: u64, spans: Vec<SearchHighlightSpan>) -> Self {
+        Self::from_spans_at_version(doc_id, 0, spans)
+    }
+
+    /// Builds a version-pinned overlay from explicit `SearchHighlightSpan` test fixtures.
+    pub fn from_spans_at_version(
+        doc_id: u64,
+        doc_version: u64,
+        spans: Vec<SearchHighlightSpan>,
+    ) -> Self {
         let focused_idx = spans.iter().position(|s| s.is_focused);
         let matches = spans
             .into_iter()
@@ -312,9 +322,15 @@ impl SearchHighlightOverlay {
             .collect();
         Self {
             doc_id,
+            doc_version,
             matches: Arc::new(matches),
             focused_idx,
         }
+    }
+
+    /// Returns `true` when this overlay is non-empty and matches `(doc_id, doc_version)`.
+    pub fn matches_snapshot(&self, doc_id: u64, doc_version: u64) -> bool {
+        self.doc_id == doc_id && self.doc_version == doc_version && !self.is_empty()
     }
 
     pub fn len(&self) -> usize {

@@ -849,9 +849,11 @@ impl<Message, Theme> Widget<Message, Theme, iced::Renderer> for DocumentWidget<M
             _ => f32::from_bits(self.services.observed_scale.load(Ordering::Relaxed))
                 .clamp(0.5, 4.0),
         };
+        let snap = self.view.doc.snapshot();
         let search_ov = self.services.search_highlights.load_full();
-        let search_highlights =
-            (search_ov.doc_id == doc_id && !search_ov.is_empty()).then_some(search_ov);
+        let search_highlights = search_ov
+            .matches_snapshot(doc_id, snap.version)
+            .then_some(search_ov);
         let viewport_width = bounds.width.max(1.0);
         let viewport_height = bounds.height.max(1.0);
         let params = DocumentFrameParams {
@@ -895,7 +897,6 @@ impl<Message, Theme> Widget<Message, Theme, iced::Renderer> for DocumentWidget<M
             motion: self.motion,
         };
 
-        let snap = self.view.doc.snapshot();
         let mut prepared = build_document_frame_from_snapshot(
             &snap,
             &self.view.cursor_state,

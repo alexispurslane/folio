@@ -347,22 +347,20 @@ pub(super) fn emit_spell_underlines(params: &SpellUnderlineParams<'_>, sink: &mu
             // autocorrect replacement ghost (`→ correction`) or is explicitly focused.
             continue;
         }
-        let disp_start = params.proj.raw_to_display(sp.raw_range.start);
-        let disp_end = params.proj.raw_to_display(sp.raw_range.end);
-        if disp_start >= disp_end {
+        let disp_range = params.proj.raw_range_to_display_range(sp.raw_range.clone());
+        if disp_range.start >= disp_range.end {
             continue;
         }
         let color = match sp.kind {
             SpellIssueKind::Spelling => params.color,
             SpellIssueKind::ScriptLint(_) => params.warning_color,
         };
-        emit_span_wavy_lines(params, disp_start..disp_end, color, sink);
+        emit_span_wavy_lines(params, disp_range, color, sink);
     }
     if !emitted_autocorrect && let Some(ar) = params.autocorrect_range {
-        let disp_start = params.proj.raw_to_display(ar.start);
-        let disp_end = params.proj.raw_to_display(ar.end);
-        if disp_start < disp_end {
-            emit_span_wavy_lines(params, disp_start..disp_end, params.color, sink);
+        let disp_range = params.proj.raw_range_to_display_range(ar.clone());
+        if disp_range.start < disp_range.end {
+            emit_span_wavy_lines(params, disp_range, params.color, sink);
         }
     }
 }
@@ -705,9 +703,8 @@ pub(super) fn intersect_docpos_to_display(
     if raw_start >= raw_end {
         return None;
     }
-    let ds = proj.raw_to_display(raw_start);
-    let de = proj.raw_to_display(raw_end);
-    (ds < de).then_some(ds..de)
+    let disp = proj.raw_range_to_display_range(raw_start..raw_end);
+    (disp.start < disp.end).then_some(disp)
 }
 
 pub(super) fn sentence_range_around(text: &str, byte_pos: usize) -> Range<usize> {

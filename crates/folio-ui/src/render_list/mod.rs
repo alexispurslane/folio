@@ -195,10 +195,13 @@ impl<F> FrameContext<'_, F> {
         });
     }
 
+    pub(super) fn active_search_highlights(&self) -> Option<&SearchHighlightOverlay> {
+        let ov = self.params.search_highlights.as_deref()?;
+        (ov.doc_version == 0 || ov.doc_version == self.doc_version).then_some(ov)
+    }
+
     pub(super) fn has_panel_search_spans(&self, block_idx: usize) -> bool {
-        self.params
-            .search_highlights
-            .as_deref()
+        self.active_search_highlights()
             .is_some_and(|ov| !ov.spans_for_block(block_idx).0.is_empty())
     }
 
@@ -217,18 +220,19 @@ impl<F> FrameContext<'_, F> {
             .as_ref()
             .and_then(|r| decorations::intersect_docpos_to_display(r, block_idx, raw_len, proj));
         let panel_search = self
-            .params
-            .search_highlights
-            .as_deref()
+            .active_search_highlights()
             .map(|ov| {
                 let (slice, base) = ov.spans_for_block(block_idx);
                 slice
                     .iter()
                     .enumerate()
                     .map(|(i, s)| {
-                        let start = proj.raw_to_display((s.start as usize).min(raw_len));
-                        let end = proj.raw_to_display((s.end as usize).min(raw_len));
-                        (start..end, ov.focused_idx == Some(base + i))
+                        let start = (s.start as usize).min(raw_len);
+                        let end = (s.end as usize).min(raw_len);
+                        (
+                            proj.raw_range_to_display_range(start..end),
+                            ov.focused_idx == Some(base + i),
+                        )
                     })
                     .collect()
             })
@@ -957,7 +961,12 @@ where
         state: &BlockPassState,
     ) -> f32 {
         if !state.is_active {
-            return render_gfm_table(self, headers, rows, state.block_y, state.is_dimmed);
+            return render_gfm_table(
+                self,
+                headers,
+                rows,
+                (state.block_idx, state.block_y, state.is_dimmed),
+            );
         }
         let code_typo = mono_framed_typography(&self.frame_typo, 0.84);
         render_framed_editable_block(

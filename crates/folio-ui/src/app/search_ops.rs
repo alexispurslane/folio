@@ -37,6 +37,7 @@ pub struct SearchPanelState {
     pub scanning: bool,
     pub query_epoch: u64,
     pub replacement_epoch: u64,
+    pub doc_version: u64,
     pub matches: Arc<Vec<SearchMatchSpan>>,
     pub block_runs: Arc<Vec<BlockMatchRun>>,
     pub focused_idx: Option<usize>,
@@ -67,6 +68,7 @@ impl SearchPanelState {
             scanning: false,
             query_epoch: 1,
             replacement_epoch: 1,
+            doc_version: 0,
             matches: Arc::new(Vec::new()),
             block_runs: Arc::new(Vec::new()),
             focused_idx: None,
@@ -315,6 +317,7 @@ impl FolioApp {
     }
 
     fn clear_local_search_matches(&mut self) {
+        self.search.doc_version = 0;
         self.search.matches = Arc::new(Vec::new());
         self.search.block_runs = Arc::new(Vec::new());
         self.search.focused_idx = None;
@@ -336,6 +339,7 @@ impl FolioApp {
         let meta = snap.meta;
 
         self.search.scanning = meta.scanning;
+        self.search.doc_version = meta.doc_version;
         if let Some(ref msg) = snap.error {
             self.search.error = Some(msg.clone());
             self.search.matches = Arc::new(Vec::new());
@@ -485,6 +489,7 @@ impl FolioApp {
             .search_highlights
             .store(Arc::new(SearchHighlightOverlay {
                 doc_id: doc_id.0,
+                doc_version: self.search.doc_version,
                 matches: Arc::clone(&self.search.matches),
                 focused_idx: self.search.focused_idx,
             }));

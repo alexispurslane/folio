@@ -279,11 +279,8 @@ where
             .then(|| g.word_raw_range.clone())
     });
     let highlight_spell_range = focused_spell_range.or(active_autocorrect_range.as_ref());
-    let spell_focus_disp = highlight_spell_range.map(|r| {
-        let s = proj.raw_to_display(r.start.min(raw_len));
-        let e = proj.raw_to_display(r.end.min(raw_len));
-        s..e
-    });
+    let spell_focus_disp = highlight_spell_range
+        .map(|r| proj.raw_range_to_display_range(r.start.min(raw_len)..r.end.min(raw_len)));
     let sel_covers_whole_empty = ctx.selection.as_ref().is_some_and(|r| {
         raw_len == 0 && r.start.block <= spec.block_idx && r.end.block > spec.block_idx
     });
@@ -419,6 +416,46 @@ where
     }
 }
 
+/// Inputs for resolving the exact opaque background behind one rasterized glyph so
+/// subpixel/grayscale glyph compositing never overwrites search, selection, or spell highlights.
+pub(super) struct GlyphBgInputs<'a> {
+    pub(super) glyph_range: &'a Range<usize>,
+    pub(super) panel_search: &'a [(Range<usize>, bool)],
+    pub(super) isearch: Option<&'a Range<usize>>,
+    pub(super) selection: Option<&'a Range<usize>>,
+    pub(super) spell_focus: Option<&'a Range<usize>>,
+    pub(super) whole_block_selected: bool,
+    pub(super) base_bg: [f32; 4],
+}
+
+/// Resolves glyph background color in exact top-to-bottom paint priority:
+/// focused panel search -> normal panel search -> incremental search -> selection ->
+/// focused spell highlight -> base background (inline code / block override / paper).
+pub(super) fn resolve_glyph_bg(inputs: &GlyphBgInputs<'_>, palette: &ThemePalette) -> [f32; 4] {
+    let overlaps = |r: &Range<usize>| {
+        r.start < r.end && inputs.glyph_range.start < r.end && inputs.glyph_range.end > r.start
+    };
+    let mut in_panel_search = false;
+    for (mr, is_focused) in inputs.panel_search {
+        if overlaps(mr) {
+            if *is_focused {
+                return palette.search_focus_match;
+            }
+            in_panel_search = true;
+        }
+    }
+    if in_panel_search || inputs.isearch.is_some_and(overlaps) {
+        return palette.search_match;
+    }
+    if inputs.whole_block_selected || inputs.selection.is_some_and(overlaps) {
+        return palette.selection;
+    }
+    if inputs.spell_focus.is_some_and(overlaps) {
+        return palette.spell_focus_bg;
+    }
+    inputs.base_bg
+}
+
 fn emit_live_prose_line<F>(
     ctx: &mut FrameContext<'_, F>,
     spec: &ProseBlockSpec<'_>,
@@ -427,6 +464,13 @@ fn emit_live_prose_line<F>(
 ) where
     F: Fn(&[CitationToken]) -> Option<String>,
 {
+    emit_inline_code_pills(
+        line,
+        spec.origin,
+        (ctx.palette.code_bg, ctx.scale),
+        &mut ctx.sink,
+    );
+
     if let Some(sfr) = highlights.spell_focus_disp {
         emit_range_highlight(
             line,
@@ -476,27 +520,27 @@ fn emit_live_prose_line<F>(
         }
     }
 
-    emit_inline_code_pills(
-        line,
-        spec.origin,
-        (ctx.palette.code_bg, ctx.scale),
-        &mut ctx.sink,
-    );
-
     for g in &line.glyphs {
         let dimmed_sentence = highlights.active_sentence_disp.as_ref().is_some_and(|sr| {
             g.display_byte_range.end <= sr.start || g.display_byte_range.start >= sr.end
         });
-        let in_sel = highlights.sel_disp.as_ref().is_some_and(|sr| {
-            g.display_byte_range.start < sr.end && g.display_byte_range.end > sr.start
-        });
-        let bg = if in_sel || spec.is_selected {
-            ctx.palette.selection
-        } else if g.style.is_code() {
+        let base_bg = if g.style.is_code() {
             ctx.palette.code_bg
         } else {
             spec.bg_override.unwrap_or(ctx.palette.paper)
         };
+        let bg = resolve_glyph_bg(
+            &GlyphBgInputs {
+                glyph_range: &g.display_byte_range,
+                panel_search: highlights.panel_search_disp,
+                isearch: highlights.search_disp.as_ref(),
+                selection: highlights.sel_disp.as_ref(),
+                spell_focus: highlights.spell_focus_disp.as_ref(),
+                whole_block_selected: spec.is_selected,
+                base_bg,
+            },
+            &ctx.palette,
+        );
         let fg = if let Some(blend) = focus_lamp_dim_blend(ctx.params, spec.block_idx)
             && !dimmed_sentence
         {

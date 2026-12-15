@@ -211,6 +211,14 @@ pub struct EntityTagSpan {
     pub target_name: String,
 }
 
+/// Whether a mapping segment copies raw bytes 1:1 into `display_text` or replaces a raw span
+/// with synthesized/elided display text (citations, footnotes, inline math/images, hidden markers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SegmentKind {
+    Verbatim,
+    Replacement,
+}
+
 /// Cursor-contextual live-preview output for one Markdown block.
 #[derive(Debug, Clone)]
 pub struct DisplayProjection {
@@ -222,6 +230,8 @@ pub struct DisplayProjection {
     pub(crate) raw_len: usize,
     /// Monotonic mapping segments `(raw_range, display_range)`.
     pub(crate) segments: Vec<(Range<usize>, Range<usize>)>,
+    /// Parallel tag distinguishing 1:1 verbatim segments from synthesized/elided replacements.
+    pub(crate) segment_kinds: Vec<SegmentKind>,
 }
 
 impl DisplayProjection {
@@ -230,10 +240,10 @@ impl DisplayProjection {
     #[must_use]
     pub fn from_styled_runs(display_text: String, runs: Vec<StyledRun>) -> Self {
         let len = display_text.len();
-        let segments = if len == 0 {
-            Vec::new()
+        let (segments, segment_kinds) = if len == 0 {
+            (Vec::new(), Vec::new())
         } else {
-            vec![(0..len, 0..len)]
+            (vec![(0..len, 0..len)], vec![SegmentKind::Verbatim])
         };
         Self {
             display_text,
@@ -243,20 +253,30 @@ impl DisplayProjection {
             entity_tags: Vec::new(),
             raw_len: len,
             segments,
+            segment_kinds,
         }
+    }
+
+    fn segment_kind_at(&self, idx: usize, raw_r: &Range<usize>, disp_r: &Range<usize>) -> SegmentKind {
+        self.segment_kinds.get(idx).copied().unwrap_or_else(|| {
+            if !disp_r.is_empty() && raw_r.len() == disp_r.len() {
+                SegmentKind::Verbatim
+            } else {
+                SegmentKind::Replacement
+            }
+        })
     }
 
     /// Maps a byte offset inside the raw block to the corresponding byte offset in `display_text`.
     pub fn raw_to_display(&self, raw_byte: usize) -> usize {
         let clamped = raw_byte.min(self.raw_len);
-        for (raw_r, disp_r) in &self.segments {
+        for (idx, (raw_r, disp_r)) in self.segments.iter().enumerate() {
             if clamped < raw_r.start {
                 return disp_r.start;
             }
             if clamped <= raw_r.end {
-                let raw_span = raw_r.len();
-                let disp_span = disp_r.len();
-                if raw_span == disp_span {
+                let kind = self.segment_kind_at(idx, raw_r, disp_r);
+                if kind == SegmentKind::Verbatim && raw_r.len() == disp_r.len() {
                     return disp_r.start + (clamped - raw_r.start);
                 }
                 if clamped == raw_r.end {
@@ -268,13 +288,59 @@ impl DisplayProjection {
         self.display_text.len()
     }
 
+    /// Maps a raw UTF-8 byte range to its corresponding display range in `display_text`.
+    ///
+    /// Any non-empty overlap with a [`SegmentKind::Replacement`] segment expands to cover that
+    /// segment's full display range so search and spell highlights never shift inside or collapse
+    /// across replaced citations, footnotes, or inline objects.
+    pub fn raw_range_to_display_range(&self, raw: Range<usize>) -> Range<usize> {
+        let r_start = raw.start.min(self.raw_len);
+        let r_end = raw.end.min(self.raw_len);
+        if r_start >= r_end {
+            let d = self.raw_to_display(r_start);
+            return d..d;
+        }
+        let mut out_start: Option<usize> = None;
+        let mut out_end: usize = 0;
+        for (idx, (raw_r, disp_r)) in self.segments.iter().enumerate() {
+            if raw_r.end <= r_start {
+                continue;
+            }
+            if raw_r.start >= r_end {
+                break;
+            }
+            if disp_r.is_empty() {
+                continue;
+            }
+            let kind = self.segment_kind_at(idx, raw_r, disp_r);
+            let (seg_d_start, seg_d_end) =
+                if kind == SegmentKind::Verbatim && raw_r.len() == disp_r.len() {
+                    let lo = r_start.max(raw_r.start) - raw_r.start;
+                    let hi = r_end.min(raw_r.end) - raw_r.start;
+                    (disp_r.start + lo, disp_r.start + hi)
+                } else {
+                    (disp_r.start, disp_r.end)
+                };
+            if seg_d_start < seg_d_end {
+                out_start = Some(out_start.map_or(seg_d_start, |prev| prev.min(seg_d_start)));
+                out_end = out_end.max(seg_d_end);
+            }
+        }
+        if let Some(s) = out_start {
+            s..out_end
+        } else {
+            let d = self.raw_to_display(r_start);
+            d..d
+        }
+    }
+
     /// Maps a byte offset inside `display_text` back to the corresponding byte offset in the raw block.
     pub fn display_to_raw(&self, display_byte: usize) -> usize {
         let clamped = display_byte.min(self.display_text.len());
         if clamped == self.display_text.len() {
             return self.raw_len;
         }
-        for (raw_r, disp_r) in &self.segments {
+        for (idx, (raw_r, disp_r)) in self.segments.iter().enumerate() {
             if disp_r.is_empty() {
                 continue;
             }
@@ -282,9 +348,8 @@ impl DisplayProjection {
                 return raw_r.start;
             }
             if clamped < disp_r.end {
-                let raw_span = raw_r.len();
-                let disp_span = disp_r.len();
-                if raw_span == disp_span {
+                let kind = self.segment_kind_at(idx, raw_r, disp_r);
+                if kind == SegmentKind::Verbatim && raw_r.len() == disp_r.len() {
                     return raw_r.start + (clamped - disp_r.start);
                 }
                 return raw_r.start;
@@ -293,10 +358,33 @@ impl DisplayProjection {
         self.raw_len
     }
 
-    /// Verifies run bounds, entity-tag bounds, UTF-8 char boundaries, and monotonicity of
-    /// coordinate mappings.
+    fn check_segment_invariants(&self) {
+        let disp_len = self.display_text.len();
+        assert_eq!(
+            self.segments.len(),
+            self.segment_kinds.len(),
+            "segment_kinds length must match segments length"
+        );
+        for (idx, (raw_r, disp_r)) in self.segments.iter().enumerate() {
+            assert!(raw_r.start <= raw_r.end && raw_r.end <= self.raw_len);
+            assert!(disp_r.start <= disp_r.end && disp_r.end <= disp_len);
+            assert!(self.display_text.is_char_boundary(disp_r.start));
+            assert!(self.display_text.is_char_boundary(disp_r.end));
+            if self.segment_kinds[idx] == SegmentKind::Verbatim {
+                assert_eq!(
+                    raw_r.len(),
+                    disp_r.len(),
+                    "verbatim segment {idx} must have equal raw and display byte lengths"
+                );
+            }
+        }
+    }
+
+    /// Verifies run bounds, entity-tag bounds, segment metadata, UTF-8 char boundaries, and
+    /// monotonicity of coordinate mappings.
     pub fn check_invariants(&self) {
         let disp_len = self.display_text.len();
+        self.check_segment_invariants();
         for run in &self.runs {
             assert!(run.display_range.start <= run.display_range.end);
             assert!(run.display_range.end <= disp_len);
@@ -406,6 +494,7 @@ where
             entity_tags: Vec::new(),
             raw_len: 0,
             segments: Vec::new(),
+            segment_kinds: Vec::new(),
         },
         BlockData::Code { .. }
         | BlockData::Latex { .. }
@@ -450,12 +539,23 @@ where
             };
             let proj =
                 project_block_with_offsets(&text, &parsed, cursor_in_block, resolve_citation);
-            crate::document::script_md::apply_script_projection(
+            let replacement_raw_ranges: Vec<Range<usize>> = proj
+                .segments
+                .iter()
+                .zip(proj.segment_kinds.iter())
+                .filter_map(|((raw_r, _), kind)| {
+                    (*kind == SegmentKind::Replacement && !raw_r.is_empty())
+                        .then_some(raw_r.clone())
+                })
+                .collect();
+            let mut proj = crate::document::script_md::apply_script_projection(
                 data.script_kind(),
                 &text,
                 &parsed.inlines,
                 proj,
-            )
+            );
+            reconcile_segment_kinds_after_script_projection(&mut proj, &replacement_raw_ranges);
+            proj
         }
     }
 }
@@ -486,10 +586,10 @@ fn verbatim_projection(text: &str, style: RunStyle) -> DisplayProjection {
     } else {
         Vec::new()
     };
-    let segments = if len > 0 {
-        vec![(0..len, 0..len)]
+    let (segments, segment_kinds) = if len > 0 {
+        (vec![(0..len, 0..len)], vec![SegmentKind::Verbatim])
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
     DisplayProjection {
         display_text: text.to_owned(),
@@ -499,7 +599,31 @@ fn verbatim_projection(text: &str, style: RunStyle) -> DisplayProjection {
         entity_tags: Vec::new(),
         raw_len: len,
         segments,
+        segment_kinds,
     }
+}
+
+fn reconcile_segment_kinds_after_script_projection(
+    proj: &mut DisplayProjection,
+    replacement_raw_ranges: &[Range<usize>],
+) {
+    if proj.segment_kinds.len() == proj.segments.len() {
+        return;
+    }
+    proj.segment_kinds = proj
+        .segments
+        .iter()
+        .map(|(raw_r, disp_r)| {
+            let overlaps_replacement = replacement_raw_ranges
+                .iter()
+                .any(|rr| rr.start < raw_r.end && rr.end > raw_r.start);
+            if !overlaps_replacement && !disp_r.is_empty() && raw_r.len() == disp_r.len() {
+                SegmentKind::Verbatim
+            } else {
+                SegmentKind::Replacement
+            }
+        })
+        .collect();
 }
 
 struct ProjectionBuilder<'a> {
@@ -510,6 +634,7 @@ struct ProjectionBuilder<'a> {
     links: Vec<ProjectedLinkSpan>,
     entity_tags: Vec<EntityTagSpan>,
     segments: Vec<(Range<usize>, Range<usize>)>,
+    segment_kinds: Vec<SegmentKind>,
 }
 
 impl<'a> ProjectionBuilder<'a> {
@@ -522,7 +647,13 @@ impl<'a> ProjectionBuilder<'a> {
             links: Vec::new(),
             entity_tags: Vec::new(),
             segments: Vec::new(),
+            segment_kinds: Vec::new(),
         }
+    }
+
+    fn push_segment(&mut self, raw_range: Range<usize>, disp_range: Range<usize>, kind: SegmentKind) {
+        self.segments.push((raw_range, disp_range));
+        self.segment_kinds.push(kind);
     }
 
     fn push_verbatim(&mut self, raw_range: Range<usize>, style: RunStyle) {
@@ -533,7 +664,7 @@ impl<'a> ProjectionBuilder<'a> {
         self.display_text
             .push_str(&self.block_text[raw_range.clone()]);
         let d_end = self.display_text.len();
-        self.segments.push((raw_range, d_start..d_end));
+        self.push_segment(raw_range, d_start..d_end, SegmentKind::Verbatim);
         self.runs.push(StyledRun {
             display_range: d_start..d_end,
             style,
@@ -551,7 +682,7 @@ impl<'a> ProjectionBuilder<'a> {
         let d_start = self.display_text.len();
         self.display_text.push_str(replacement);
         let d_end = self.display_text.len();
-        self.segments.push((raw_range, d_start..d_end));
+        self.push_segment(raw_range, d_start..d_end, SegmentKind::Replacement);
         self.runs.push(StyledRun {
             display_range: d_start..d_end,
             style,
@@ -580,7 +711,7 @@ impl<'a> ProjectionBuilder<'a> {
         if cursor_in_block.is_some_and(|c| c <= prefix_bytes) {
             self.push_verbatim(0..prefix_bytes, base_style.with_syntax_marker(true));
         } else {
-            self.segments.push((0..prefix_bytes, 0..0));
+            self.push_segment(0..prefix_bytes, 0..0, SegmentKind::Replacement);
         }
         prefix_bytes
     }
@@ -623,14 +754,20 @@ impl<'a> ProjectionBuilder<'a> {
             | InlineKind::EntityTag { .. } => {
                 let cur_d = self.display_text.len();
                 if span.raw_range.start < span.content_range.start {
-                    self.segments
-                        .push((span.raw_range.start..span.content_range.start, cur_d..cur_d));
+                    self.push_segment(
+                        span.raw_range.start..span.content_range.start,
+                        cur_d..cur_d,
+                        SegmentKind::Replacement,
+                    );
                 }
                 self.push_verbatim(span.content_range.clone(), semantic_style);
                 let after_d = self.display_text.len();
                 if span.content_range.end < span.raw_range.end {
-                    self.segments
-                        .push((span.content_range.end..span.raw_range.end, after_d..after_d));
+                    self.push_segment(
+                        span.content_range.end..span.raw_range.end,
+                        after_d..after_d,
+                        SegmentKind::Replacement,
+                    );
                 }
                 match &span.kind {
                     InlineKind::Link { url } if cur_d < after_d && !url.trim().is_empty() => {
@@ -696,6 +833,7 @@ impl<'a> ProjectionBuilder<'a> {
             entity_tags: self.entity_tags,
             raw_len: self.block_text.len(),
             segments: self.segments,
+            segment_kinds: self.segment_kinds,
         }
     }
 }

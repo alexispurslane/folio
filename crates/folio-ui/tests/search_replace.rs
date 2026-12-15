@@ -997,3 +997,247 @@ fn match_minimap_exact_pill_beats_neighbor_apron_widens_block_window_and_handles
         "sparse minimap block_idx >= blocks.len() must not lose its issue match_idx"
     );
 }
+
+fn test_frame_params(
+    typo: TypographyConfig,
+    overlay: Option<Arc<SearchHighlightOverlay>>,
+) -> DocumentFrameParams {
+    DocumentFrameParams {
+        viewport_width: 960.0,
+        viewport_height: 700.0,
+        scroll_y: 0.0,
+        scale_factor: 1.0,
+        theme: PaperTheme::PaperLight,
+        surface: folio_ui::PaneSurface::Paper,
+        typo,
+        raster_mode: RasterMode::Grayscale,
+        focus_dimming: FocusDimmingMode::Off,
+        focus_filter: folio_ui::FocusFilter::None,
+        typewriter_scroll: false,
+        show_page_breaks: false,
+        ime_preedit: None,
+        show_caret: false,
+        drop_indicator_y: None,
+        dragging_block: None,
+        selected_blocks: BTreeSet::new(),
+        image_dimensions: HashMap::new(),
+        labels_epoch: 0,
+        spell: SpellFrameParams::default(),
+        search_highlights: overlay,
+        metadata_card_height_px: 0.0,
+        screenplay_page_breaks: None,
+        motion: Default::default(),
+    }
+}
+
+fn glyph_quads_inside<'a>(
+    quads: &'a [folio_ui::GpuQuad],
+    rect: &folio_ui::GpuQuad,
+) -> Vec<&'a folio_ui::GpuQuad> {
+    quads
+        .iter()
+        .filter(|q| {
+            let cx = q.pos_size[0] + q.pos_size[2] * 0.5;
+            let cy = q.pos_size[1] + q.pos_size[3] * 0.5;
+            q.kind != 0
+                && cx >= rect.pos_size[0]
+                && cx <= rect.pos_size[0] + rect.pos_size[2]
+                && cy >= rect.pos_size[1]
+                && cy <= rect.pos_size[1] + rect.pos_size[3]
+        })
+        .collect()
+}
+
+#[test]
+fn regression_focused_search_highlight_aligns_to_glyphs_and_sets_glyph_bg() {
+    use folio_core::project_block_data;
+
+    let para = "\u{201C}Start\u{201D} \u{2014} *note* `code` [@smith2020] phenomenology plus [@phenomenology].";
+    let md = format!(
+        "{para}\n\n```rust\nlet phenomenology = 1;\n```\n\n| Term | Note |\n| --- | --- |\n| phenomenology | cell |\n"
+    );
+    let mut doc = DocumentBuffer::from_markdown(&md);
+    let session = EditorSession::new();
+    let mut layout = ParagraphLayoutEngine::new(FontLibrary::load_default());
+    let mut atlas = GlyphAtlas::new(1024, 1024);
+    let block_cache = UiBlockCache::new();
+    let typo = TypographyConfig::default();
+
+    let target_start = para.find(" phenomenology").unwrap() + 1;
+    let target_end = target_start + "phenomenology".len();
+    let cite_start = para.find("[@phenomenology]").unwrap();
+    let code_text = doc.block(1).data.editable_text().into_owned();
+    let code_start = code_text.find("phenomenology").unwrap();
+    let table_text = doc.block(2).data.editable_text().into_owned();
+    let table_start = table_text.find("phenomenology").unwrap();
+
+    let overlay = Arc::new(SearchHighlightOverlay::from_spans_at_version(
+        1,
+        doc.version(),
+        vec![
+            SearchHighlightSpan {
+                block_idx: 0,
+                raw_range: target_start..target_end,
+                is_focused: true,
+            },
+            SearchHighlightSpan {
+                block_idx: 0,
+                raw_range: (cite_start + 2)..(cite_start + "[@phenomenology]".len() - 1),
+                is_focused: false,
+            },
+            SearchHighlightSpan {
+                block_idx: 1,
+                raw_range: code_start..(code_start + "phenomenology".len()),
+                is_focused: false,
+            },
+            SearchHighlightSpan {
+                block_idx: 2,
+                raw_range: table_start..(table_start + "phenomenology".len()),
+                is_focused: false,
+            },
+        ],
+    ));
+    let params = test_frame_params(typo.clone(), Some(overlay));
+    let resolve_cite = |items: &[folio_core::CitationToken]| {
+        if items.first().is_some_and(|i| i.key == "phenomenology") {
+            Some("(Phenomenology!)".to_owned())
+        } else {
+            Some("(Smith 2020)".to_owned())
+        }
+    };
+
+    let frame = build_document_frame(
+        &mut doc,
+        &session,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &block_cache,
+        },
+        &params,
+        resolve_cite,
+    );
+
+    let p = PaperTheme::PaperLight.palette();
+    let block0_rect = frame.block_rects[0];
+    let proj0 = project_block_data(&doc.block(0).data, None, resolve_cite);
+    let laid0 = layout.layout_projection(&proj0, &typo);
+    let disp_target = proj0.raw_range_to_display_range(target_start..target_end);
+    assert_eq!(&proj0.display_text[disp_target.clone()], "phenomenology");
+
+    let target_glyphs: Vec<_> = laid0
+        .lines
+        .iter()
+        .flat_map(|l| l.glyphs.iter())
+        .filter(|g| {
+            g.display_byte_range.start < disp_target.end
+                && g.display_byte_range.end > disp_target.start
+        })
+        .collect();
+    assert_eq!(target_glyphs.len(), "phenomenology".len());
+    let expected_x0 = block0_rect.x + target_glyphs.first().unwrap().x;
+    let expected_x1 =
+        block0_rect.x + target_glyphs.last().unwrap().x + target_glyphs.last().unwrap().advance;
+
+    let focus_quads: Vec<_> = frame
+        .quads
+        .iter()
+        .filter(|q| q.kind == 0 && q.fg_color == p.search_focus_match)
+        .collect();
+    assert_eq!(focus_quads.len(), 1);
+    let fq = focus_quads[0];
+    assert!((fq.pos_size[0] - expected_x0).abs() <= 0.5);
+    assert!(((fq.pos_size[0] + fq.pos_size[2]) - expected_x1).abs() <= 0.5);
+
+    let focused_glyphs = glyph_quads_inside(&frame.quads, fq);
+    assert!(focused_glyphs.len() >= 10);
+    for gq in focused_glyphs {
+        assert_eq!(gq.bg_color, p.search_focus_match);
+    }
+
+    // Fenced code block and inactive GFM table matches both emit search_match rects + glyph bg.
+    for block_idx in [1usize, 2usize] {
+        let br = frame.block_rects[block_idx];
+        let match_quad = frame
+            .quads
+            .iter()
+            .find(|q| {
+                q.kind == 0
+                    && q.fg_color == p.search_match
+                    && q.pos_size[1] >= br.y
+                    && q.pos_size[1] < br.y + br.height
+            })
+            .expect("expected search_match quad in block");
+        let glyphs = glyph_quads_inside(&frame.quads, match_quad);
+        assert!(!glyphs.is_empty());
+        for gq in glyphs {
+            assert_eq!(gq.bg_color, p.search_match);
+        }
+    }
+}
+
+#[test]
+fn regression_search_highlight_overlay_guards_stale_doc_version() {
+    let mut doc = DocumentBuffer::from_markdown("The phenomenology of perception.");
+    let session = EditorSession::new();
+    let mut layout = ParagraphLayoutEngine::new(FontLibrary::load_default());
+    let mut atlas = GlyphAtlas::new(1024, 1024);
+    let block_cache = UiBlockCache::new();
+    let v1 = doc.version();
+    let overlay = Arc::new(SearchHighlightOverlay::from_spans_at_version(
+        1,
+        v1,
+        vec![SearchHighlightSpan {
+            block_idx: 0,
+            raw_range: 4..17,
+            is_focused: true,
+        }],
+    ));
+    assert!(overlay.matches_snapshot(1, v1));
+
+    doc.replace_range(
+        folio_core::DocPos::new(0, 0)..folio_core::DocPos::new(0, 4),
+        "",
+        folio_core::DocPos::new(0, 0),
+    );
+    let v2 = doc.version();
+    assert_ne!(v1, v2);
+    assert!(!overlay.matches_snapshot(1, v2));
+
+    let params = test_frame_params(TypographyConfig::default(), Some(overlay));
+    let stale_frame = build_document_frame(
+        &mut doc,
+        &session,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &block_cache,
+        },
+        &params,
+        |_| None,
+    );
+    let p = PaperTheme::PaperLight.palette();
+    assert_eq!(
+        stale_frame
+            .quads
+            .iter()
+            .filter(|q| q.kind == 0
+                && (q.fg_color == p.search_focus_match || q.fg_color == p.search_match))
+            .count(),
+        0,
+        "stale search highlight overlay from an older doc_version must emit zero highlight quads"
+    );
+
+    let (mut app, _dir) = boot_test_app("The phenomenology of perception.");
+    let _ = app.update(Message::OpenSearchPanel { replace: false });
+    let _ = app.update(Message::SearchQueryChanged("phenomenology".into()));
+    let active_id = app.inspect_ui_state().active_doc_id.unwrap();
+    let expected_ver = app.services.search_cache.snapshot().meta.doc_version;
+    assert!(expected_ver > 0);
+    let published = app.services.search_highlights.load_full();
+    assert_eq!(published.doc_id, active_id.0);
+    assert_eq!(published.doc_version, expected_ver);
+    assert!(published.matches_snapshot(active_id.0, expected_ver));
+}

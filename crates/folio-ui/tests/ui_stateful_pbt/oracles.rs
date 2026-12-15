@@ -1430,6 +1430,11 @@ fn assert_search_oracle_matches(
             snap.active_doc_id.map(|d| d.0),
             "step {step_idx} ({action:?}): highlight overlay doc_id must match active doc"
         );
+        let search_meta = app.services.search_cache.snapshot().meta;
+        assert_eq!(
+            overlay.doc_version, search_meta.doc_version,
+            "step {step_idx} ({action:?}): highlight overlay doc_version must match SearchSnapshotMeta::doc_version"
+        );
         assert_eq!(overlay.len(), app.search.matches.len());
         assert_eq!(overlay.focused_idx, app.search.focused_idx);
     }
