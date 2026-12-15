@@ -117,6 +117,11 @@ pub const FIXTURES: &[FixtureSpec] = &[
             ),
         ],
     },
+    FixtureSpec {
+        filename: "empty.md",
+        markdown: "",
+        initial_blocks: &[(BlockType::Text, "")],
+    },
 ];
 
 /// Fixture slot index for the 1,600-block manuscript crossing both

@@ -16,14 +16,15 @@ pub mod popover_dropdown;
 pub mod render_list;
 pub mod search_worker;
 pub mod settings;
-pub mod spell_minimap;
 pub mod theme;
 pub mod unicode_picker;
 pub mod video_player;
 pub mod wgpu_doc;
 pub mod workspace;
 
-pub use app::{FolioApp, LeftDrawer, RightDrawer, WorkerEvent, run};
+pub use app::{
+    CliAction, FolioApp, LeftDrawer, RightDrawer, WorkerEvent, parse_cli_args, run, run_with_paths,
+};
 pub use command_palette::{
     PALETTE_MAX_RESULTS, PaletteCommandId, PaletteCommandSpec, PaletteContext, PaletteHotkey,
     PaletteMatch, PaletteMessage, PaletteNavKey, PaletteUsageEntry, PanelTarget,
@@ -41,15 +42,12 @@ pub use doc_map::{
     viewport_handle_drag_to_fraction, viewport_handle_hit_rect,
 };
 pub use font_preview::{
-    FontPreviewKey, FontPreviewViewport, RenderedFontPreview, render_font_preview_handle,
+    FontPreviewCache, FontPreviewKey, FontPreviewViewport, RenderedFontPreview,
     render_font_preview_rgba,
 };
 pub use match_review::{
-    DocumentMatchMinimap, MatchAnchor, MatchMinimapBlock, MatchMinimapBlockSpan, MatchMinimapData,
-    MatchMinimapHit, MatchMinimapLayout, MatchMinimapPill, MatchMinimapView, MatchMinimapWord,
-    MatchReviewColors, MatchReviewPanelSpec, build_match_minimap_from_doc,
-    build_match_minimap_from_spell, compute_match_minimap_layout, focused_match_minimap_y,
-    hit_test_match_minimap, view_match_review_panel,
+    MatchAnchor, MatchMinimapWord, MatchReviewColors, MatchReviewPanelSpec,
+    view_match_review_panel,
 };
 pub use popover_dropdown::{
     PopoverDropdown, PopoverOption, PopoverTriggerConfig, PopoverTriggerStyle, clamp_popover_rect,
@@ -57,12 +55,8 @@ pub use popover_dropdown::{
 };
 pub use settings::{
     AppSettings, CanvasGuideSettings, IntegrationSettings, MAX_RECENT_FILES, OpenTypeSettings,
-    PublishIntegrationSettings, UpdateSettings,
-    PanelSettings, SETTINGS_SCHEMA_VERSION, WritingBehaviorSettings, default_settings_path,
-};
-pub use spell_minimap::{
-    MinimapBlockSpan, MinimapHit, MinimapLayout, MinimapPill, MinimapSnapshot, SpellingMinimap,
-    compute_minimap_layout, focused_issue_minimap_y, hit_test_minimap,
+    PanelSettings, PublishIntegrationSettings, SETTINGS_SCHEMA_VERSION, UpdateSettings,
+    WritingBehaviorSettings, default_settings_path,
 };
 
 pub use doc_widget::{

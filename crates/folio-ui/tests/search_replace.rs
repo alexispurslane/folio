@@ -6,10 +6,10 @@ use folio_ui::app::{
     ShortcutOverlayState, map_global_shortcut,
 };
 use folio_ui::{
-    DocumentFrameParams, FocusDimmingMode, FolioApp, FrameRenderResources, MatchAnchor,
-    MatchMinimapHit, PaperTheme, SearchHighlightOverlay, SearchHighlightSpan, SpellFrameParams,
-    UiBlockCache, build_document_frame, build_match_minimap_from_doc, compute_match_minimap_layout,
-    hit_test_match_minimap,
+    DocumentFrameParams, DocumentMapHit, FocusDimmingMode, FolioApp, FrameRenderResources,
+    MatchAnchor, PaperTheme, SearchHighlightOverlay, SearchHighlightSpan, SpellFrameParams,
+    UiBlockCache, build_document_frame, build_document_map, compute_document_map_layout,
+    hit_test_document_map,
 };
 use iced::Size;
 use iced::keyboard::{self, key::Named};
@@ -413,7 +413,7 @@ fn document_frame_renders_search_match_and_focused_match_highlight_quads() {
 }
 
 #[test]
-fn match_minimap_builds_and_hit_tests_multi_word_and_zero_length_matches_without_spellcheck() {
+fn document_map_builds_and_hit_tests_multi_word_and_zero_length_matches_without_spellcheck() {
     let doc = DocumentBuffer::from_markdown("# Title Heading\n\nBeing and Time explores ontology.");
     let anchors = vec![
         // Multi-word phrase "Being and Time" across 3 words in block 1.
@@ -430,8 +430,8 @@ fn match_minimap_builds_and_hit_tests_multi_word_and_zero_length_matches_without
     let mut sorted_anchors = anchors;
     sorted_anchors.sort_by_key(|a| (a.block_idx, a.raw_range.start));
 
-    let data = build_match_minimap_from_doc(&doc, &sorted_anchors);
-    let layout = compute_match_minimap_layout(&data, 320.0);
+    let data = build_document_map(&doc, &sorted_anchors, &HashMap::new());
+    let layout = compute_document_map_layout(&data, &BTreeSet::new(), 320.0);
     let match1_pills: Vec<_> = layout
         .pills
         .iter()
@@ -445,8 +445,8 @@ fn match_minimap_builds_and_hit_tests_multi_word_and_zero_length_matches_without
 
     let p = match1_pills[1];
     assert_eq!(
-        hit_test_match_minimap(&layout, p.x + p.width * 0.5, p.y + p.height * 0.5),
-        Some(MatchMinimapHit::Match(1))
+        hit_test_document_map(&layout, p.x + p.width * 0.5, p.y + p.height * 0.5, true),
+        Some(DocumentMapHit::Match(1))
     );
 }
 
@@ -916,13 +916,8 @@ fn document_widget_native_focusable_handles_same_frame_right_sidebar_split_panes
 }
 
 #[test]
-fn match_minimap_exact_pill_beats_neighbor_apron_widens_block_window_and_handles_sparse_spell_blocks()
-{
+fn document_map_exact_pill_beats_neighbor_apron_and_widens_block_window() {
     use folio_core::BlockData;
-    use folio_spell::{DocSpellIssue, DocumentMinimap, MiniBlock, MiniWord};
-    use folio_ui::{
-        MatchMinimapHit, build_match_minimap_from_spell, hit_test_match_minimap,
-    };
 
     // 1. Two adjacent highlighted words ("alpha" and "beta") sit 2.5 px apart, so Pill 0's +3.0 px
     // apron extends 0.5 px into Pill 1. Clicking 0.2 px inside Pill 1 MUST select Match(1), not Match(0).
@@ -944,8 +939,8 @@ fn match_minimap_exact_pill_beats_neighbor_apron_widens_block_window_and_handles
             raw_range: 0..5,
         },
     ];
-    let data = build_match_minimap_from_doc(&doc, &anchors);
-    let layout = compute_match_minimap_layout(&data, 320.0);
+    let data = build_document_map(&doc, &anchors, &HashMap::new());
+    let layout = compute_document_map_layout(&data, &BTreeSet::new(), 320.0);
     let p0 = layout.pills[0];
     let p1 = layout.pills[1];
     assert_eq!(p0.match_idx, Some(0));
@@ -955,46 +950,24 @@ fn match_minimap_exact_pill_beats_neighbor_apron_widens_block_window_and_handles
         "test requires Pill 0's +3px apron to overlap Pill 1's left edge"
     );
     assert_eq!(
-        hit_test_match_minimap(&layout, p1.x + 0.2, p1.y + p1.height * 0.5),
-        Some(MatchMinimapHit::Match(1)),
+        hit_test_document_map(&layout, p1.x + 0.2, p1.y + p1.height * 0.5, true),
+        Some(DocumentMapHit::Match(1)),
         "clicking inside Pill 1's left edge must select Match(1), not be stolen by Pill 0's apron"
     );
 
-    // 2. Clicking at `b0.y_bot + 3.5` lies inside b1's 3.0 px top apron while `b0.y_bot + 4.0 >= local_y`:
-    // the block search window must include block k+1 rather than returning None.
-    let b0 = &layout.blocks[0];
-    let b1 = &layout.blocks[1];
-    let click_y = b0.y_bot + 3.5;
-    assert!(
-        click_y >= b1.y_top - 3.0 && click_y <= b0.y_bot + 4.0,
-        "expected b0.y_bot+3.5 ({click_y}) inside b1 top apron (b1.y_top={})",
-        b1.y_top
+    // 2. Clicking inside block 1's vertical span selects Match(2) when highlights are shown,
+    // and Block(1) in monochrome Outline mode (show_highlights = false).
+    let b1 = &layout.items[1];
+    let click_y = b1.y_top + 1.0;
+    assert_eq!(
+        hit_test_document_map(&layout, 200.0, click_y, true),
+        Some(DocumentMapHit::Match(2)),
+        "click inside matched block 1 with highlights shown must jump to Match(2)"
     );
     assert_eq!(
-        hit_test_match_minimap(&layout, 200.0, click_y),
-        Some(MatchMinimapHit::Block(1)),
-        "click inside block 1's top apron must hit Block(1), not return None"
-    );
-
-    // 3. Sparse DocumentMinimap where block_idx >= minimap.blocks.len() must keep its spell issue clickable.
-    let sparse_minimap = DocumentMinimap {
-        blocks: vec![MiniBlock {
-            block_idx: 4,
-            is_heading: false,
-            words: vec![MiniWord {
-                len: 6,
-                is_error: true,
-                error_idx: 0,
-            }]
-            .into(),
-        }],
-    };
-    let issues = vec![DocSpellIssue::spelling(4, 0..6, "tehxxx".into())];
-    let mapped = build_match_minimap_from_spell(&sparse_minimap, &issues);
-    assert_eq!(
-        mapped.blocks[0].words[0].match_idx,
-        Some(0),
-        "sparse minimap block_idx >= blocks.len() must not lose its issue match_idx"
+        hit_test_document_map(&layout, 200.0, click_y, false),
+        Some(DocumentMapHit::Block(1)),
+        "click inside block 1 with highlights hidden must hit Block(1)"
     );
 }
 

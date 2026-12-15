@@ -1,19 +1,19 @@
+use folio_ui::{CliAction, parse_cli_args};
+
 fn main() -> iced::Result {
-    for arg in std::env::args().skip(1) {
-        match arg.as_str() {
-            "-V" | "--version" => {
-                println!("folio {}", env!("CARGO_PKG_VERSION"));
-                return Ok(());
-            }
-            "-h" | "--help" => {
-                println!(
-                    "folio {} - native WYSIWYG Markdown focus writer\n\nUsage: folio [FILES...]\n\nOptions:\n  -h, --help     Show this help message\n  -V, --version  Show version information",
-                    env!("CARGO_PKG_VERSION")
-                );
-                return Ok(());
-            }
-            _ => {}
+    match parse_cli_args(std::env::args().skip(1)) {
+        Ok(CliAction::PrintVersion) => {
+            println!("folio {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Ok(CliAction::PrintHelp) => {
+            println!("{}", folio_ui::app::cli_usage());
+            Ok(())
+        }
+        Ok(CliAction::Run(paths)) => folio_ui::run_with_paths(paths),
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(2);
         }
     }
-    folio_ui::run()
 }

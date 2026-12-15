@@ -73,6 +73,20 @@ pub fn execute_extended_action(
             pos_kind,
             snippet_idx,
         } => execute_smart_quote_typing(app, model, *block_slot, *pos_kind, *snippet_idx),
+        UiAction::CorruptSidecarOnDisk { fixture_slot } => {
+            execute_corrupt_sidecar_on_disk(app, model, harness, *fixture_slot);
+        }
+        UiAction::ConcurrentEditBeforeWritebackDrain {
+            block_slot,
+            snippet_idx,
+        } => {
+            execute_concurrent_edit_before_writeback_drain(
+                app,
+                model,
+                *block_slot,
+                *snippet_idx,
+            );
+        }
         _ => {}
     }
 }
@@ -1053,4 +1067,104 @@ fn execute_smart_quote_typing(
         }
         model.sync_search_after_context_change(model.search.focused_idx);
     }
+}
+
+fn execute_corrupt_sidecar_on_disk(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    harness: &StepHarness<'_, '_>,
+    fixture_slot: usize,
+) {
+    let fixtures = &harness.paths.fixtures;
+    if fixtures.is_empty() {
+        return;
+    }
+    // Prefer a fixture not already open so opening it exercises `load_document_sidecar`.
+    let start = fixture_slot % fixtures.len();
+    let Some(path) = (0..fixtures.len())
+        .map(|offset| &fixtures[(start + offset) % fixtures.len()])
+        .find(|cand| {
+            let norm = crate::model::AutosaveModelKey::for_normalized_path(cand);
+            !model.docs.values().any(|d| {
+                d.path
+                    .as_ref()
+                    .is_some_and(|p| crate::model::AutosaveModelKey::for_normalized_path(p) == norm)
+            })
+        })
+        .cloned()
+    else {
+        return;
+    };
+
+    let sidecar_dir = app.sidecar_dir();
+    let _ = std::fs::create_dir_all(sidecar_dir);
+    let doc_key = folio_core::DocumentKey::for_path(&path);
+    let sidecar_file = sidecar_dir.join(doc_key.sidecar_filename());
+    std::fs::write(&sidecar_file, b"{corrupt-sidecar-json").expect("write corrupt sidecar");
+
+    // Opening the document must quarantine the corrupt sidecar to `.corrupt` and load cleanly.
+    let _ = app.open_file_in_focused_pane(path.clone());
+    assert!(
+        !sidecar_file.exists(),
+        "corrupt sidecar {} must be quarantined on open",
+        sidecar_file.display()
+    );
+    let mut corrupt_os = sidecar_file.as_os_str().to_os_string();
+    corrupt_os.push(".corrupt");
+    let corrupt_path = std::path::PathBuf::from(corrupt_os);
+    assert!(
+        corrupt_path.exists(),
+        "quarantined sidecar {} must exist after opening corrupt JSON",
+        corrupt_path.display()
+    );
+    let _ = std::fs::remove_file(&corrupt_path);
+
+    let model_key = crate::model::AutosaveModelKey::for_normalized_path(&path);
+    model.sidecar_files.remove(&model_key);
+    model.open_file(path);
+}
+
+fn execute_concurrent_edit_before_writeback_drain(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    block_slot: usize,
+    snippet_idx: usize,
+) {
+    let user_len = model.active_doc().blocks.len();
+    if user_len == 0 {
+        return;
+    }
+    let b_idx = block_slot % user_len;
+    if !model.active_doc().blocks[b_idx].is_text_editable() {
+        return;
+    }
+    let snippet = crate::fixtures::TEXT_SNIPPETS[snippet_idx % crate::fixtures::TEXT_SNIPPETS.len()];
+    let offset = model.active_doc().blocks[b_idx].text.len();
+
+    // 1. First edit kicks background height/citation workers without draining writebacks.
+    app.type_in_block_at(b_idx, offset, snippet);
+    let doc_id = model.active_doc_id();
+    if let Some((uid, range)) = model
+        .active_doc_mut()
+        .type_in_block(b_idx, offset, snippet)
+    {
+        model
+            .search
+            .adjust_ignores_for_block_edit(doc_id, uid, range, snippet.len());
+    }
+
+    // Give background worker a brief window to enqueue a writeback against the pre-shift root.
+    for _ in 0..32 {
+        if app.has_pending_writebacks() {
+            break;
+        }
+        std::thread::yield_now();
+    }
+
+    // 2. Concurrent structural edit at index 0 shifts block indices before queued writebacks drain.
+    let pane_id = app.workspace.focused_pane;
+    let _ = app.update(Message::InsertBlockType(pane_id, 0, BlockType::Text));
+    model.record_block_type_usage(BlockType::Text);
+    let _ = model.active_doc_mut().insert_block_at(0, BlockType::Text, "");
+    model.sync_search_after_context_change(model.search.focused_idx);
 }

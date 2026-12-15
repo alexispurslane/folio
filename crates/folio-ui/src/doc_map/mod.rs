@@ -379,14 +379,6 @@ pub(crate) fn tokenize_words_for_block_with_secondary(
     words
 }
 
-pub(crate) fn tokenize_words_for_block(
-    text: &str,
-    block_matches: &[MatchAnchor],
-    base_match_idx: usize,
-) -> Vec<MatchMinimapWord> {
-    tokenize_words_for_block_with_secondary(text, block_matches, base_match_idx, &[])
-}
-
 pub(super) fn classify_block_kind(
     snapshot: &DocumentSnapshot,
     block_idx: usize,

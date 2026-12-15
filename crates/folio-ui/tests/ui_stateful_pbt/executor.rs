@@ -147,6 +147,7 @@ pub fn action_requires_settle(action: &UiAction, async_interleave: bool) -> bool
             | UiAction::MotionOp(_)
             | UiAction::RemoveSubstackPublication(_)
             | UiAction::SubstackWizardOp(_)
+            | UiAction::CorruptSidecarOnDisk { .. }
     )
 }
 
@@ -347,6 +348,8 @@ fn is_extended_action(action: &UiAction) -> bool {
             | UiAction::SubstackWizardOp(_)
             | UiAction::StartAndCancelReplaceAll { .. }
             | UiAction::StartAndCancelSpellFixAll { .. }
+            | UiAction::CorruptSidecarOnDisk { .. }
+            | UiAction::ConcurrentEditBeforeWritebackDrain { .. }
     )
 }
 

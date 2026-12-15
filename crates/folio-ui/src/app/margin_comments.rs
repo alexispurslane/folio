@@ -29,7 +29,7 @@ use iced::keyboard;
 use iced::widget::{
     Id, button, column, container, mouse_area, opaque, row, scrollable, space, text, text_editor,
 };
-use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Size, Task, Vector};
+use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Size, Task};
 
 /// Minimum right-margin gutter width (logical pixels) before collapsing to a compact pill.
 pub const MARGIN_GUTTER_MIN_WIDE_PX: f32 = 160.0;
@@ -292,23 +292,16 @@ pub fn resting_comment_card_style(p: ThemePalette) -> container::Style {
     }
 }
 
-/// Hovered / active margin card container style: Folio paper fill, drop shadow, no 1 px outline.
+/// Hovered / active margin card container style: derived from [`kit::elevated_popover_surface`]
+/// (paper fill and theme-aware drop shadow) while dropping the 1 px outline.
 pub fn elevated_comment_card_style(p: ThemePalette) -> container::Style {
-    let shadow_alpha = if kit::is_dark_palette(p) { 0.42 } else { 0.14 };
-    container::Style {
-        background: Some(Background::Color(kit::rgba(p.paper))),
-        border: Border {
-            color: Color::TRANSPARENT,
-            width: 0.0,
-            radius: 8.0.into(),
-        },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, shadow_alpha),
-            offset: Vector::new(0.0, 6.0),
-            blur_radius: 18.0,
-        },
-        ..container::Style::default()
-    }
+    let mut style = kit::elevated_popover_surface(p);
+    style.border = Border {
+        color: Color::TRANSPARENT,
+        width: 0.0,
+        radius: 8.0.into(),
+    };
+    style
 }
 
 fn flag_dot<'a>(color: Color) -> Element<'a, Message> {

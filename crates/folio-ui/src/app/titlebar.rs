@@ -8,7 +8,7 @@ use super::widgets::{GlobalShortcutLayer, InlineOverlayShortcutMode, truncate};
 use super::{FileMenuSubmenu, FolioApp, Message};
 use crate::doc_widget::UnclampedPin;
 use crate::motion::lerp_rgba;
-use crate::motion_widgets::{FittedTabStrip, rgba_scaled};
+use crate::motion_widgets::FittedTabStrip;
 use crate::workspace::{DropZone, PaneId};
 use crate::{icons, kit};
 use folio_core::{KeyPrefix, KeymapMode};
@@ -336,7 +336,7 @@ impl FolioApp {
     pub(super) fn view_window_controls(&self) -> Element<'_, Message> {
         let p = self.settings.theme.palette();
         let veil = self.motion.focus_veil.value();
-        let icon_col = rgba_scaled(p.muted_ink, veil);
+        let icon_col = kit::rgba_alpha(p.muted_ink, veil);
         let max_icon = if self.chrome.window_maximized {
             icons::WIN_RESTORE_SVG
         } else {
@@ -346,7 +346,7 @@ impl FolioApp {
             .padding([6, 7])
             .style(move |_, status| kit::chrome_toggle_style(false, status, p))
             .on_press(Message::WindowMinimize);
-        let max_btn = button(icons::icon_svg(max_icon, 13.5, icon_col))
+        let max_btn = button(icons::icon_svg(max_icon, 14.0, icon_col))
             .padding([6, 7])
             .style(move |_, status| kit::chrome_toggle_style(false, status, p))
             .on_press(Message::WindowToggleMaximize);
@@ -395,7 +395,7 @@ impl FolioApp {
                 button(icons::icon_svg(
                     icons::PANEL_LEFT_SVG,
                     16.0,
-                    rgba_scaled(p.muted_ink, veil),
+                    kit::rgba_alpha(p.muted_ink, veil),
                 ))
                 .padding([6, 7])
                 .style(move |_, status| kit::chrome_toggle_style(false, status, p))
@@ -403,7 +403,7 @@ impl FolioApp {
             ));
         }
 
-        let file_fg = rgba_scaled(if file_menu_open { p.accent } else { p.ink }, veil);
+        let file_fg = kit::rgba_alpha(if file_menu_open { p.accent } else { p.ink }, veil);
         let file_btn = button(
             row![
                 text("File").size(12.5).color(file_fg),
@@ -430,7 +430,7 @@ impl FolioApp {
                     text(entry.title.clone())
                         .size(12.5)
                         .wrapping(text::Wrapping::None)
-                        .color(rgba_scaled(p.ink, veil)),
+                        .color(kit::rgba_alpha(p.ink, veil)),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center);
@@ -517,10 +517,10 @@ impl FolioApp {
 
         let workbench_active =
             self.settings.panels.outline_open || self.settings.panels.right_panel_open;
-        let wb_fg = rgba_scaled(if workbench_active { p.accent } else { p.muted_ink }, veil);
+        let wb_fg = kit::rgba_alpha(if workbench_active { p.accent } else { p.muted_ink }, veil);
         let workbench_btn = button(
             row![
-                icons::icon_svg(icons::WORKBENCH_SVG, 13.5, wb_fg),
+                icons::icon_svg(icons::WORKBENCH_SVG, 14.0, wb_fg),
                 text("Workbench")
                     .size(12.0)
                     .wrapping(text::Wrapping::None)
@@ -540,7 +540,7 @@ impl FolioApp {
             button(icons::icon_svg(
                 icons::SETTINGS_SVG,
                 16.0,
-                rgba_scaled(if settings_active { p.accent } else { p.muted_ink }, veil),
+                kit::rgba_alpha(if settings_active { p.accent } else { p.muted_ink }, veil),
             ))
             .padding([6, 7])
             .style(move |_, status| kit::chrome_toggle_style(settings_active, status, p))
@@ -554,7 +554,7 @@ impl FolioApp {
                     button(icons::icon_svg(
                         icons::PANEL_RIGHT_SVG,
                         16.0,
-                        rgba_scaled(p.muted_ink, veil),
+                        kit::rgba_alpha(p.muted_ink, veil),
                     ))
                     .padding([6, 7])
                     .style(move |_, status| kit::chrome_toggle_style(false, status, p))
@@ -612,7 +612,7 @@ impl FolioApp {
         let plus_btn = button(icons::icon_svg(
             icons::PLUS_SVG,
             14.0,
-            rgba_scaled(p.muted_ink, veil),
+            kit::rgba_alpha(p.muted_ink, veil),
         ))
         .padding([6, 7])
         .style(move |_, status| kit::chrome_toggle_style(false, status, p))
@@ -643,9 +643,9 @@ impl FolioApp {
             let is_drop_hovered = self.hover.drop == Some((pane_id, DropZone::TabSlot(idx)));
             let text_col = if is_focused {
                 if is_active {
-                    rgba_scaled(p.ink, veil)
+                    kit::rgba_alpha(p.ink, veil)
                 } else {
-                    rgba_scaled(p.muted_ink, veil)
+                    kit::rgba_alpha(p.muted_ink, veil)
                 }
             } else if is_active {
                 kit::rgba(p.muted_ink)
@@ -655,7 +655,7 @@ impl FolioApp {
             let close_icon = icons::icon_svg(
                 icons::CLOSE_SVG,
                 10.5,
-                rgba_scaled(p.muted_ink, if is_focused { 0.85 * veil } else { 0.55 }),
+                kit::rgba_alpha(p.muted_ink, if is_focused { 0.85 * veil } else { 0.55 }),
             );
             let mut pill_content = row![
                 text(entry.title.clone())
@@ -882,7 +882,7 @@ impl FolioApp {
             sub_col = sub_col.push(kit::hairline_h(p.border)).push(
                 button(
                     row![
-                        icons::icon_svg(icons::TRASH_SVG, 13.0, kit::rgba(p.muted_ink)),
+                        icons::icon_svg(icons::TRASH_SVG, 14.0, kit::rgba(p.muted_ink)),
                         text("Clear Recent")
                             .size(11.5)
                             .color(kit::rgba(p.muted_ink)),
@@ -925,7 +925,7 @@ impl FolioApp {
         let p = self.settings.theme.palette();
         button(
             row![
-                icons::icon_svg(icons::FILE_TEXT_SVG, 13.5, kit::rgba(p.muted_ink)),
+                icons::icon_svg(icons::FILE_TEXT_SVG, 14.0, kit::rgba(p.muted_ink)),
                 text(label).size(12.0).color(kit::rgba(p.ink)),
                 space::horizontal(),
                 text(ext).size(10.5).color(kit::rgba(p.muted_ink)),
@@ -1122,7 +1122,7 @@ impl FolioApp {
                 text(transient)
                     .size(11.5)
                     .wrapping(text::Wrapping::None)
-                    .color(rgba_scaled(if is_accent { p.accent } else { p.muted_ink }, veil)),
+                    .color(kit::rgba_alpha(if is_accent { p.accent } else { p.muted_ink }, veil)),
             );
         }
 
@@ -1135,7 +1135,7 @@ impl FolioApp {
                     text(autosave_label)
                         .size(11.5)
                         .wrapping(text::Wrapping::None)
-                        .color(rgba_scaled(p.muted_ink, veil)),
+                        .color(kit::rgba_alpha(p.muted_ink, veil)),
                 )
                 .id(Id::new(super::STATUS_AUTOSAVE_INDICATOR_ID)),
             );

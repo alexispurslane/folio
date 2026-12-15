@@ -38,17 +38,66 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 
-/// Launches the Folio native desktop application.
-pub fn run() -> iced::Result {
+/// Parsed command-line action for the `folio` desktop binary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliAction {
+    Run(Vec<PathBuf>),
+    PrintHelp,
+    PrintVersion,
+}
+
+/// Formats the CLI usage banner shared by `--help` and invalid-flag error output.
+#[must_use]
+pub fn cli_usage() -> String {
+    format!(
+        "folio {} - native WYSIWYG Markdown focus writer\n\nUsage: folio [OPTIONS] [--] [FILES...]\n\nOptions:\n  -h, --help     Show this help message\n  -V, --version  Show version information",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+/// Parses raw CLI arguments (excluding `argv[0]`), stopping flag interpretation at `--` and
+/// rejecting unknown `-*` flags before `--` with a usage error message.
+pub fn parse_cli_args<I, S>(args: I) -> Result<CliAction, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut paths = Vec::new();
+    let mut positional_only = false;
+    for raw in args {
+        let arg = raw.as_ref();
+        if !positional_only {
+            match arg {
+                "--" => {
+                    positional_only = true;
+                    continue;
+                }
+                "-V" | "--version" => return Ok(CliAction::PrintVersion),
+                "-h" | "--help" => return Ok(CliAction::PrintHelp),
+                flag if flag.starts_with('-') && flag.len() > 1 => {
+                    return Err(format!("folio: unknown option '{flag}'\n\n{}", cli_usage()));
+                }
+                _ => {}
+            }
+        }
+        paths.push(PathBuf::from(arg));
+    }
+    Ok(CliAction::Run(paths))
+}
+
+/// Launches the Folio native desktop application with explicit initial file paths.
+pub fn run_with_paths(cli_paths: Vec<PathBuf>) -> iced::Result {
     let (fonts, needs_bg_linux_fonts) = FontLibrary::load_default_for_app();
     let ui_font_faces = fonts.ui_font_faces();
     let code_font_faces = fonts.code_font_faces();
     let ui_family_static: &'static str = Box::leak(fonts.ui_family.clone().into_boxed_str());
     let code_family_static: &'static str = Box::leak(fonts.code_family.clone().into_boxed_str());
-    let cli_paths: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
 
-    if !ui_font_faces.is_empty() && !code_font_faces.is_empty() {
-        crate::kit::register_ui_fonts(ui_family_static, code_family_static);
+    if !ui_font_faces.is_empty() {
+        crate::kit::register_ui_font(ui_family_static);
+    }
+    if !code_font_faces.is_empty() {
+        crate::kit::register_code_font(code_family_static);
     }
 
     let mut app = iced::application(
@@ -79,6 +128,15 @@ pub fn run() -> iced::Result {
     }
 
     app.run()
+}
+
+/// Launches the Folio native desktop application using the process's positional CLI paths.
+pub fn run() -> iced::Result {
+    let paths = match parse_cli_args(std::env::args().skip(1)) {
+        Ok(CliAction::Run(paths)) => paths,
+        _ => Vec::new(),
+    };
+    run_with_paths(paths)
 }
 
 struct RenderServicesInit<'a> {
@@ -445,6 +503,8 @@ impl FolioApp {
             },
             doc_map: DocMapState::default(),
             media: MediaState::default(),
+            font_preview_lru: crate::font_preview::FontPreviewCache::new(),
+            block_picker_ranked_cache: Vec::new(),
             citations_ui,
             atproto_ui: AtprotoUiState::new(boot_int.atproto_account_path, atproto_session),
             substack_ui: SubstackUiState::new(boot_int.substack_config_path, substack_config),

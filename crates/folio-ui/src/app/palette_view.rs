@@ -191,29 +191,18 @@ impl FolioApp {
                 crate::unicode_picker::UnicodePickerAction::Step { dx: 0, dy },
             );
         }
-        let now = self.palette_now_secs();
-        let Some((pane_id, is_insert, query_empty, query)) = (match &self.overlay {
-            ActiveOverlay::InsertPicker(p) => {
-                Some((p.pane_id, true, p.query.trim().is_empty(), p.query.clone()))
-            }
-            ActiveOverlay::BlockMenu(m) => {
-                Some((m.pane_id, false, m.query.trim().is_empty(), m.query.clone()))
-            }
+        let Some((pane_id, is_insert, query_empty)) = (match &self.overlay {
+            ActiveOverlay::InsertPicker(p) => Some((p.pane_id, true, p.query.trim().is_empty())),
+            ActiveOverlay::BlockMenu(m) => Some((m.pane_id, false, m.query.trim().is_empty())),
             _ => None,
         }) else {
             return Task::none();
         };
-        let candidates = self.active_block_picker_candidates(pane_id, is_insert);
         let count = if query_empty {
+            let candidates = self.active_block_picker_candidates(pane_id, is_insert);
             crate::block_picker::build_default_picker_grid(&candidates).len()
         } else {
-            crate::block_picker::rank_block_types(
-                &candidates,
-                &query,
-                &self.settings.block_type_usage,
-                now,
-            )
-            .len()
+            self.block_picker_ranked_cache.len()
         };
         if count == 0 {
             return Task::none();
@@ -380,7 +369,7 @@ impl FolioApp {
             .on_submit(Message::Palette(PaletteMessage::Submit));
 
         let header = row![
-            icons::icon_svg(icons::SEARCH_SVG, 15.5, kit::rgba(p.muted_ink)),
+            icons::icon_svg(icons::SEARCH_SVG, 16.0, kit::rgba(p.muted_ink)),
             search_input,
             view_shortcut_pill(shortcut_badge, p, false),
         ]

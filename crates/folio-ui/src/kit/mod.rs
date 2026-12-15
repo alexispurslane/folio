@@ -1,0 +1,219 @@
+//! Folio UI widget kit: thin, consistent Iced wrappers enforcing one shared visual
+//! grammar across sidebars, toolbars, settings, popovers, and modals.
+//!
+//! All controls derive their surfaces, borders, hover states, and WCAG-checked text
+//! contrast directly from [`ThemePalette`] so views express semantic role (primary,
+//! secondary, subtle, segmented control, match stepper) instead of hand-styling raw
+//! Iced widgets.
+//!
+//! ## Two-surface layout mindset
+//!
+//! Every surface in Folio uses one of two explicit layout archetypes:
+//!
+//! 1. **Embedded utility panel** (Right Inspector drawers, Left Outline, Titlebar,
+//!    floating menus): dense, embedded, utilitarian chrome for ONE coherent workflow
+//!    alongside the manuscript. Separate zones with edge-to-edge [`hairline_h`] dividers
+//!    and [`tinted_band_surface`] rather than topic headings or nested grouped cards.
+//! 2. **Multi-topic page or form** (Settings tabs, Citation Editor, multi-section dialogs):
+//!    standalone pages containing several distinct topics or attribute groups. Split
+//!    topics with [`topic_section`] (13 px semibold heading) and group related rows
+//!    inside [`grouped_card`] with [`labeled_row`] or [`labeled_field`].
+//!
+//! See `docs/ui-kit.md` for the full component catalog and decision rules.
+
+mod buttons;
+mod forms;
+mod surfaces;
+
+pub use buttons::{
+    MenuActionRowSpec, MenuSubmenuRowSpec, accent_chip, chrome_toggle_style,
+    danger_primary_button, ghost_button_style, icon_button, icon_label_button, icon_step_button,
+    menu_action_row, menu_row_style, menu_submenu_row, nav_item_style, primary_button,
+    primary_button_style, secondary_button, secondary_button_style, subtle_button,
+    subtle_button_focused, tab_toggle_style,
+};
+pub use forms::{
+    SegmentOption, checkbox_option, checkbox_style, dropdown, dropdown_trigger_style,
+    match_stepper, match_stepper_with_ids, segmented_control, text_editor_style, text_field,
+    text_input_style, toggle_chip_group, value_stepper,
+};
+pub use surfaces::{
+    active_tab_pill_bg, bordered_card_surface, count_badge, elevated_popover_surface,
+    faint_seam_h, flat_surface, format_compact_badge_count, grouped_card, hairline_h, hairline_v,
+    labeled_field, labeled_row, modal_scrim_surface, picker_badge_box, progress_bar,
+    rounded_surface, section_title, status_dot, tinted_band_surface, token_badge, topic_section,
+};
+
+use crate::theme::ThemePalette;
+use iced::widget::{Id, container};
+use iced::{Color, Element, Font};
+use std::sync::OnceLock;
+
+/// Shared logical width (px) for the Settings Font Preview specimen viewport.
+pub const FONT_PREVIEW_WIDTH_PX: u32 = 505;
+/// Shared minimum logical height (px) for the Settings Font Preview specimen viewport.
+pub const FONT_PREVIEW_HEIGHT_PX: u32 = 136;
+/// Shared minimum viewport edge margin (px) for floating popovers and menus.
+pub const POPOVER_MARGIN_PX: f32 = 8.0;
+/// Shared maximum logical width (px) for the Insert Block / Turn Into picker card.
+pub const BLOCK_PICKER_MAX_WIDTH_PX: f32 = 316.0;
+
+static UI_FONT_FAMILY: OnceLock<&'static str> = OnceLock::new();
+static CODE_FONT_FAMILY: OnceLock<&'static str> = OnceLock::new();
+
+/// Registers Folio's bundled UI sans-serif family (`Inter Variable`) independently.
+pub fn register_ui_font(ui_family: &'static str) {
+    let _ = UI_FONT_FAMILY.set(ui_family);
+}
+
+/// Registers Folio's bundled UI monospace family (`iA Writer Mono`) independently.
+pub fn register_code_font(code_family: &'static str) {
+    let _ = CODE_FONT_FAMILY.set(code_family);
+}
+
+/// Registers both Folio's bundled UI sans-serif and monospace family names at startup.
+pub fn register_ui_fonts(ui_family: &'static str, code_family: &'static str) {
+    register_ui_font(ui_family);
+    register_code_font(code_family);
+}
+
+/// Primary bundled UI sans-serif font (`Inter Variable`), falling back to `Font::DEFAULT`.
+#[must_use]
+pub fn ui_font() -> Font {
+    UI_FONT_FAMILY
+        .get()
+        .copied()
+        .map(Font::with_name)
+        .unwrap_or(Font::DEFAULT)
+}
+
+/// Semibold bundled UI sans-serif font.
+#[must_use]
+pub fn ui_font_semibold() -> Font {
+    Font {
+        weight: iced::font::Weight::Semibold,
+        ..ui_font()
+    }
+}
+
+/// Bold bundled UI sans-serif font.
+#[must_use]
+pub fn ui_font_bold() -> Font {
+    Font {
+        weight: iced::font::Weight::Bold,
+        ..ui_font()
+    }
+}
+
+/// Italic bundled UI sans-serif font.
+#[must_use]
+pub fn ui_font_italic() -> Font {
+    Font {
+        style: iced::font::Style::Italic,
+        ..ui_font()
+    }
+}
+
+/// Bundled upright UI monospace font (`iA Writer Mono`), falling back to `Font::MONOSPACE`.
+#[must_use]
+pub fn ui_font_mono() -> Font {
+    CODE_FONT_FAMILY
+        .get()
+        .copied()
+        .map(Font::with_name)
+        .unwrap_or(Font::MONOSPACE)
+}
+
+// =========================================================================
+// Color & contrast helpers
+// =========================================================================
+
+/// Converts an sRGB `[r, g, b, a]` palette color into an Iced [`Color`].
+pub fn rgba(c: [f32; 4]) -> Color {
+    Color::from_rgba(c[0], c[1], c[2], c[3])
+}
+
+/// Converts an sRGB `[r, g, b, a]` palette color with its alpha scaled by `alpha` and
+/// clamped to `[0.0, 1.0]`.
+pub fn rgba_alpha(c: [f32; 4], alpha: f32) -> Color {
+    Color::from_rgba(c[0], c[1], c[2], (c[3] * alpha).clamp(0.0, 1.0))
+}
+
+/// Returns `true` when the active theme uses a dark paper surface (such as Dark Ink or OLED Black).
+pub fn is_dark_palette(p: ThemePalette) -> bool {
+    p.is_dark()
+}
+
+/// Returns a high-contrast foreground color suitable for text drawn over `p.accent`.
+///
+/// Guarantees readable primary buttons across Paper Light, Warm Sepia, Dark Ink, and OLED Black.
+pub fn on_accent_color(p: ThemePalette) -> Color {
+    rgba(p.contrasting_ink(p.accent))
+}
+
+/// Returns the background tint for an inline misspelled-word token pill with
+/// readable contrast against `p.spell_error` across all themes.
+pub fn spell_badge_bg(p: ThemePalette) -> Color {
+    let alpha = if is_dark_palette(p) { 0.40 } else { 0.65 };
+    rgba_alpha(p.spell_focus_bg, alpha)
+}
+
+/// Returns a subtle hover/pressed variant of a solid fill color.
+pub(super) fn solid_hover_color(base: [f32; 4], p: ThemePalette) -> Color {
+    let scale = if is_dark_palette(p) { 1.12 } else { 0.88 };
+    Color::from_rgba(
+        (base[0] * scale).clamp(0.0, 1.0),
+        (base[1] * scale).clamp(0.0, 1.0),
+        (base[2] * scale).clamp(0.0, 1.0),
+        base[3],
+    )
+}
+
+/// Returns a subtle hover/pressed variant of `p.accent`.
+pub(super) fn accent_hover_color(p: ThemePalette) -> Color {
+    solid_hover_color(p.accent, p)
+}
+
+/// Interactive button/dropdown surface that lifts cleanly off `p.chrome_bg` across all themes.
+pub(super) fn control_button_bg(p: ThemePalette, hovered: bool) -> Color {
+    if is_dark_palette(p) {
+        let lift = if hovered { 0.054 } else { 0.022 };
+        Color::from_rgba(
+            (p.code_bg[0] + lift).clamp(0.0, 1.0),
+            (p.code_bg[1] + lift).clamp(0.0, 1.0),
+            (p.code_bg[2] + lift * 1.1).clamp(0.0, 1.0),
+            1.0,
+        )
+    } else if hovered {
+        rgba(p.code_bg)
+    } else {
+        rgba(p.paper)
+    }
+}
+
+/// Crisp physical outline for secondary buttons and dropdown triggers meeting SC 1.4.11 (`>= 3.0:1`).
+pub(super) fn control_button_border(p: ThemePalette) -> Color {
+    rgba(p.control_border())
+}
+
+/// Readable chevron affordance color for dropdown triggers.
+pub fn dropdown_handle_color_for(p: ThemePalette, active: bool) -> Color {
+    if active {
+        return rgba(p.accent);
+    }
+    let t = 0.55_f32;
+    Color::from_rgba(
+        p.muted_ink[0] + (p.ink[0] - p.muted_ink[0]) * t,
+        p.muted_ink[1] + (p.ink[1] - p.muted_ink[1]) * t,
+        p.muted_ink[2] + (p.ink[2] - p.muted_ink[2]) * t,
+        1.0,
+    )
+}
+
+/// Wraps any element in a container tagged with a stable widget [`Id`].
+pub fn with_id<'a, Message: 'a>(
+    id: &'static str,
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    container(content).id(Id::new(id)).into()
+}

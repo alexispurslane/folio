@@ -231,7 +231,7 @@ fn view_step_overview<'a>(p: ThemePalette) -> Element<'a, Message> {
     let mut points = column![].spacing(12);
     for (svg_bytes, title, desc) in items {
         let item = row![
-            container(icons::icon_svg(svg_bytes, 15.0, kit::rgba(p.accent))).padding([2, 0]),
+            container(icons::icon_svg(svg_bytes, 16.0, kit::rgba(p.accent))).padding([2, 0]),
             column![
                 text(title)
                     .size(12.0)

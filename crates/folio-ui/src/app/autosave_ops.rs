@@ -1142,7 +1142,7 @@ impl FolioApp {
             TabSaveState::Dirty => (tab_dirty_dot_id(tab_id), p.accent),
             TabSaveState::Autosaved => (tab_autosaved_dot_id(tab_id), p.muted_ink),
         };
-        let fill = crate::motion_widgets::rgba_scaled(dot_color, veil);
+        let fill = crate::kit::rgba_alpha(dot_color, veil);
         Some(
             container(space::horizontal().width(7.0).height(7.0))
                 .id(Id::from(dot_id))

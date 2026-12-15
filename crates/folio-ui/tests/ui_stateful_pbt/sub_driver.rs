@@ -252,7 +252,14 @@ impl<'rt> IcedSubscriptionDriver<'rt> {
     /// through the live `worker_event_stream` subscription without advancing virtual time.
     pub fn settle_workers(&mut self, app: &mut FolioApp) {
         self.sync(app);
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let timeout_secs = if std::env::var("FOLIO_PBT_SHRINK_ITERS").as_deref() == Ok("0")
+            || std::env::var("FOLIO_MUTATION_TESTING").as_deref() == Ok("1")
+        {
+            3
+        } else {
+            30
+        };
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
         while Instant::now() < deadline {
             let mut spins = 0u32;
             while Instant::now() < deadline {
@@ -281,7 +288,7 @@ impl<'rt> IcedSubscriptionDriver<'rt> {
                 thread::yield_now();
             }
         }
-        panic!("IcedSubscriptionDriver::settle_workers timed out after 30s");
+        panic!("IcedSubscriptionDriver::settle_workers timed out after {timeout_secs}s");
     }
 }
 

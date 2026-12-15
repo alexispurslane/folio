@@ -12,9 +12,15 @@ use folio_typo::{
     ParagraphLayoutEngine, RasterMode, TypographyConfig, effective_block_typography,
 };
 use iced::widget::image;
+use std::collections::VecDeque;
+use std::sync::OnceLock;
 
 const PREVIEW_HEADING: &str = "Print Typography";
 const PREVIEW_BODY: &str = "The *quick* brown fox jumps over **fine** ligatures (fi, fl, ffi) across balanced, optical lines.";
+const PREVIEW_ATLAS_W: u32 = 512;
+const PREVIEW_ATLAS_H: u32 = 256;
+const FONT_PREVIEW_LRU_LIMIT: usize = 16;
+const LINEAR_TO_SRGB_LUT_STEPS: usize = 4096;
 
 /// Cache key identifying a unique rendered font specimen bitmap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -111,9 +117,9 @@ fn blit_atlas_glyph(
             let (cov, fg_r, fg_g, fg_b) = if ag.is_color {
                 (
                     f32::from(atlas_px[src_idx + 3]) / 255.0,
-                    srgb_to_linear(f32::from(atlas_px[src_idx]) / 255.0),
-                    srgb_to_linear(f32::from(atlas_px[src_idx + 1]) / 255.0),
-                    srgb_to_linear(f32::from(atlas_px[src_idx + 2]) / 255.0),
+                    srgb_u8_to_linear(atlas_px[src_idx]),
+                    srgb_u8_to_linear(atlas_px[src_idx + 1]),
+                    srgb_u8_to_linear(atlas_px[src_idx + 2]),
                 )
             } else {
                 (
@@ -128,16 +134,13 @@ fn blit_atlas_glyph(
             }
             // Linear-light blend over the existing pixel so overlapping glyph boxes
             // composite cleanly without haloing.
-            let cur_r = srgb_to_linear(f32::from(target.rgba[dst_idx]) / 255.0);
-            let cur_g = srgb_to_linear(f32::from(target.rgba[dst_idx + 1]) / 255.0);
-            let cur_b = srgb_to_linear(f32::from(target.rgba[dst_idx + 2]) / 255.0);
+            let cur_r = srgb_u8_to_linear(target.rgba[dst_idx]);
+            let cur_g = srgb_u8_to_linear(target.rgba[dst_idx + 1]);
+            let cur_b = srgb_u8_to_linear(target.rgba[dst_idx + 2]);
             let inv = 1.0 - cov;
-            let out_r = linear_to_srgb(cur_r * inv + fg_r * cov);
-            let out_g = linear_to_srgb(cur_g * inv + fg_g * cov);
-            let out_b = linear_to_srgb(cur_b * inv + fg_b * cov);
-            target.rgba[dst_idx] = (out_r.clamp(0.0, 1.0) * 255.0).round() as u8;
-            target.rgba[dst_idx + 1] = (out_g.clamp(0.0, 1.0) * 255.0).round() as u8;
-            target.rgba[dst_idx + 2] = (out_b.clamp(0.0, 1.0) * 255.0).round() as u8;
+            target.rgba[dst_idx] = linear_to_srgb_u8(cur_r * inv + fg_r * cov);
+            target.rgba[dst_idx + 1] = linear_to_srgb_u8(cur_g * inv + fg_g * cov);
+            target.rgba[dst_idx + 2] = linear_to_srgb_u8(cur_b * inv + fg_b * cov);
             target.rgba[dst_idx + 3] = 255;
         }
     }
@@ -192,12 +195,24 @@ fn blit_preview_block(
                 phys_x,
                 RasterMode::Grayscale,
             );
-            let Some(ag) = atlas.get_or_rasterize_with_coords(
+            let ag = match atlas.get_or_rasterize_with_coords(
                 g.font_data.data(),
                 key,
                 g.normalized_coords.as_slice(),
-            ) else {
-                continue;
+            ) {
+                Some(ag) => ag,
+                None if atlas.cached_count() > 0 => {
+                    atlas.clear();
+                    let Some(ag) = atlas.get_or_rasterize_with_coords(
+                        g.font_data.data(),
+                        key,
+                        g.normalized_coords.as_slice(),
+                    ) else {
+                        continue;
+                    };
+                    ag
+                }
+                None => continue,
             };
             if ag.width == 0 || ag.height == 0 {
                 continue;
@@ -217,6 +232,17 @@ fn blit_preview_block(
 /// every line renders unclipped and unscaled.
 pub fn render_font_preview_rgba(
     layout_engine: &mut ParagraphLayoutEngine,
+    typo: &TypographyConfig,
+    theme: PaperTheme,
+    viewport: FontPreviewViewport,
+) -> RenderedFontPreview {
+    let mut atlas = GlyphAtlas::new(PREVIEW_ATLAS_W, PREVIEW_ATLAS_H);
+    render_font_preview_rgba_with_atlas(layout_engine, &mut atlas, typo, theme, viewport)
+}
+
+fn render_font_preview_rgba_with_atlas(
+    layout_engine: &mut ParagraphLayoutEngine,
+    atlas: &mut GlyphAtlas,
     typo: &TypographyConfig,
     theme: PaperTheme,
     viewport: FontPreviewViewport,
@@ -273,12 +299,12 @@ pub fn render_font_preview_rgba(
         (palette.paper[2].clamp(0.0, 1.0) * 255.0).round() as u8,
         255u8,
     ];
-    let mut rgba = Vec::with_capacity((phys_w as usize) * (phys_h as usize) * 4);
-    for _ in 0..(phys_w as usize * phys_h as usize) {
-        rgba.extend_from_slice(&bg_u8);
+    let pixel_count = (phys_w as usize) * (phys_h as usize);
+    let mut rgba = vec![0u8; pixel_count * 4];
+    for px in rgba.as_chunks_mut::<4>().0 {
+        *px = bg_u8;
     }
 
-    let mut atlas = GlyphAtlas::new(1024, 1024);
     let mut cursor_y = pad_y;
     let mut target = GlyphBlitTarget {
         rgba: &mut rgba,
@@ -291,7 +317,7 @@ pub fn render_font_preview_rgba(
         if idx > 0 {
             cursor_y += block_gap;
         }
-        blit_preview_block(&mut target, &mut atlas, laid, (pad_x, cursor_y, scale));
+        blit_preview_block(&mut target, atlas, laid, (pad_x, cursor_y, scale));
         cursor_y += laid.used_h;
     }
 
@@ -303,15 +329,104 @@ pub fn render_font_preview_rgba(
     }
 }
 
-/// Convenience helper returning a ready-to-render Iced `image::Handle`.
-pub fn render_font_preview_handle(
-    layout_engine: &mut ParagraphLayoutEngine,
-    typo: &TypographyConfig,
-    theme: PaperTheme,
-    viewport: FontPreviewViewport,
-) -> image::Handle {
-    let rendered = render_font_preview_rgba(layout_engine, typo, theme, viewport);
-    image::Handle::from_rgba(rendered.width, rendered.height, rendered.rgba)
+/// Bounded 16-entry LRU cache of rendered font specimens sharing one compact 512x256 `GlyphAtlas`.
+pub struct FontPreviewCache {
+    atlas: GlyphAtlas,
+    entries: VecDeque<(FontPreviewKey, image::Handle, u32)>,
+}
+
+impl Default for FontPreviewCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FontPreviewCache {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            atlas: GlyphAtlas::new(PREVIEW_ATLAS_W, PREVIEW_ATLAS_H),
+            entries: VecDeque::with_capacity(FONT_PREVIEW_LRU_LIMIT),
+        }
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Looks up `key` in the bounded LRU cache, promoting a hit to most-recently-used.
+    pub fn get(&mut self, key: &FontPreviewKey) -> Option<(image::Handle, u32)> {
+        let pos = self.entries.iter().position(|(k, _, _)| k == key)?;
+        let entry = self.entries.remove(pos)?;
+        let out = (entry.1.clone(), entry.2);
+        self.entries.push_back(entry);
+        Some(out)
+    }
+
+    /// Returns `(key, handle, logical_height, cache_hit)` for the requested specimen,
+    /// reusing the compact persistent `GlyphAtlas` on cache misses.
+    pub fn get_or_render(
+        &mut self,
+        layout_engine: &mut ParagraphLayoutEngine,
+        typo: &TypographyConfig,
+        theme: PaperTheme,
+        viewport: FontPreviewViewport,
+    ) -> (FontPreviewKey, image::Handle, u32, bool) {
+        let key = FontPreviewKey::from_state(
+            typo,
+            theme,
+            viewport.width_logical,
+            viewport.height_logical,
+            viewport.scale_factor,
+        );
+        if let Some((handle, logical_h)) = self.get(&key) {
+            return (key, handle, logical_h, true);
+        }
+        let rendered = render_font_preview_rgba_with_atlas(
+            layout_engine,
+            &mut self.atlas,
+            typo,
+            theme,
+            viewport,
+        );
+        let handle = image::Handle::from_rgba(rendered.width, rendered.height, rendered.rgba);
+        let logical_h = rendered.logical_height;
+        if self.entries.len() >= FONT_PREVIEW_LRU_LIMIT {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, handle.clone(), logical_h));
+        (key, handle, logical_h, false)
+    }
+}
+
+/// Converts an 8-bit sRGB channel `[0..=255]` to linear light via a 256-entry LUT.
+#[inline]
+pub fn srgb_u8_to_linear(v: u8) -> f32 {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    let table = LUT.get_or_init(|| {
+        std::array::from_fn(|i| srgb_to_linear(i as f32 / 255.0))
+    });
+    table[usize::from(v)]
+}
+
+/// Converts a linear light value in `[0.0, 1.0]` to an 8-bit sRGB channel via a 4,097-entry LUT.
+#[inline]
+pub fn linear_to_srgb_u8(c: f32) -> u8 {
+    static LUT: OnceLock<[u8; LINEAR_TO_SRGB_LUT_STEPS + 1]> = OnceLock::new();
+    let table = LUT.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let lin = i as f32 / LINEAR_TO_SRGB_LUT_STEPS as f32;
+            (linear_to_srgb(lin).clamp(0.0, 1.0) * 255.0).round() as u8
+        })
+    });
+    let idx = (c.clamp(0.0, 1.0) * LINEAR_TO_SRGB_LUT_STEPS as f32).round() as usize;
+    table[idx.min(LINEAR_TO_SRGB_LUT_STEPS)]
 }
 
 #[inline]

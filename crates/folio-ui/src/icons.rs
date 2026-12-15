@@ -8,33 +8,68 @@
 use iced::widget::image;
 use iced::{Color, Length};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 const ICON_SUPERSAMPLE: f32 = 2.0;
 const ICON_HANDLE_CACHE_LIMIT: usize = 512;
 
 type IconTreeCache = Mutex<HashMap<usize, Arc<resvg::usvg::Tree>>>;
-type IconHandleCache = Mutex<HashMap<(usize, u32, u32), image::Handle>>;
+
+struct IconHandleCacheState {
+    entries: HashMap<(usize, u32, u32), (image::Handle, u64)>,
+    tick: u64,
+}
+
+impl IconHandleCacheState {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            tick: 0,
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn evict_oldest_half(&mut self) {
+        let keep = ICON_HANDLE_CACHE_LIMIT / 2;
+        if self.entries.len() <= keep {
+            return;
+        }
+        let mut stamps: Vec<u64> = self.entries.values().map(|(_, t)| *t).collect();
+        let pivot = stamps.len().saturating_sub(keep);
+        let (_, &mut cutoff, _) = stamps.select_nth_unstable(pivot);
+        self.entries.retain(|_, (_, t)| *t >= cutoff);
+        if self.entries.len() >= ICON_HANDLE_CACHE_LIMIT {
+            self.entries.retain(|_, (_, t)| *t > cutoff);
+        }
+    }
+}
+
+type IconHandleCache = Mutex<IconHandleCacheState>;
 
 fn cached_svg_tree(bytes: &'static [u8]) -> Option<Arc<resvg::usvg::Tree>> {
     static TREES: OnceLock<IconTreeCache> = OnceLock::new();
     let key = bytes.as_ptr() as usize;
     let map = TREES.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = map.lock()
-        && let Some(existing) = guard.get(&key)
     {
-        return Some(Arc::clone(existing));
+        let guard = map.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = guard.get(&key) {
+            return Some(Arc::clone(existing));
+        }
     }
     let opts = resvg::usvg::Options::default();
     let tree = Arc::new(resvg::usvg::Tree::from_data(bytes, &opts).ok()?);
-    if let Ok(mut guard) = map.lock() {
-        guard.insert(key, Arc::clone(&tree));
-    }
+    let mut guard = map.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.insert(key, Arc::clone(&tree));
     Some(tree)
 }
 
 /// Rasterizes a static monochrome `currentColor` SVG icon at 2x HiDPI resolution into
-/// un-premultiplied RGBA bytes tinted to `color`'s RGB channels without loading system fonts.
+/// un-premultiplied RGBA bytes tinted to `color`'s RGB channels and scaled by `color.a`
+/// without loading system fonts.
 #[must_use]
 pub fn rasterize_icon_rgba(bytes: &'static [u8], size: f32, color: Color) -> (u32, u32, Vec<u8>) {
     let px = (size * ICON_SUPERSAMPLE).round().max(1.0) as u32;
@@ -55,22 +90,27 @@ pub fn rasterize_icon_rgba(bytes: &'static [u8], size: f32, color: Color) -> (u3
     } else {
         1.0
     };
+    let scale = sx.min(sy);
+    let tx = (px as f32 - src.width() * scale) * 0.5;
+    let ty = (px as f32 - src.height() * scale) * 0.5;
     resvg::render(
         &tree,
-        resvg::tiny_skia::Transform::from_scale(sx, sy),
+        resvg::tiny_skia::Transform::from_scale(scale, scale).post_translate(tx, ty),
         &mut pixmap.as_mut(),
     );
     let r = (color.r.clamp(0.0, 1.0) * 255.0).round() as u8;
     let g = (color.g.clamp(0.0, 1.0) * 255.0).round() as u8;
     let b = (color.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let alpha_scale = color.a.clamp(0.0, 1.0);
     let mut rgba = pixmap.take();
-    // Monochrome `currentColor` icons render black into `pixmap`, so each pixel's alpha channel
-    // holds the exact anti-aliased coverage; replace RGB with the target tint color directly.
+    // Fill (r, g, b) unconditionally for every pixel (including chunk[3] == 0) so GPU
+    // bilinear filtering never pulls bright dark-theme strokes toward (0, 0, 0) black.
     for chunk in rgba.as_chunks_mut::<4>().0 {
-        if chunk[3] != 0 {
-            chunk[0] = r;
-            chunk[1] = g;
-            chunk[2] = b;
+        chunk[0] = r;
+        chunk[1] = g;
+        chunk[2] = b;
+        if alpha_scale < 1.0 && chunk[3] != 0 {
+            chunk[3] = (f32::from(chunk[3]) * alpha_scale).round() as u8;
         }
     }
     (px, px, rgba)
@@ -85,20 +125,24 @@ fn cached_icon_handle(bytes: &'static [u8], size: f32, color: Color) -> image::H
     let rgb_key = (r << 16) | (g << 8) | b;
     let key = (bytes.as_ptr() as usize, px, rgb_key);
 
-    let map = HANDLES.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = map.lock()
-        && let Some(existing) = guard.get(&key)
+    let cache = HANDLES.get_or_init(|| Mutex::new(IconHandleCacheState::new()));
     {
-        return existing.clone();
-    }
-    let (w, h, rgba) = rasterize_icon_rgba(bytes, size, color);
-    let handle = image::Handle::from_rgba(w, h, rgba);
-    if let Ok(mut guard) = map.lock() {
-        if guard.len() >= ICON_HANDLE_CACHE_LIMIT {
-            guard.clear();
+        let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        let stamp = guard.next_tick();
+        if let Some((existing, last_used)) = guard.entries.get_mut(&key) {
+            *last_used = stamp;
+            return existing.clone();
         }
-        guard.insert(key, handle.clone());
     }
+    let opaque_color = Color { a: 1.0, ..color };
+    let (w, h, rgba) = rasterize_icon_rgba(bytes, size, opaque_color);
+    let handle = image::Handle::from_rgba(w, h, rgba);
+    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if guard.entries.len() >= ICON_HANDLE_CACHE_LIMIT {
+        guard.evict_oldest_half();
+    }
+    let stamp = guard.next_tick();
+    guard.entries.insert(key, (handle.clone(), stamp));
     handle
 }
 
@@ -123,17 +167,17 @@ pub const WORKBENCH_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" wid
 
 pub const SETTINGS_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>"#;
 
-pub const PLUS_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="M12 5v14"/></svg>"#;
+pub const PLUS_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="M12 5v14"/></svg>"#;
 
-pub const MINUS_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/></svg>"#;
+pub const MINUS_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/></svg>"#;
 
-pub const CLOSE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>"#;
+pub const CLOSE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>"#;
 
-pub const CHEVRON_UP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6"/></svg>"#;
+pub const CHEVRON_UP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6"/></svg>"#;
 
-pub const CHEVRON_DOWN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>"#;
+pub const CHEVRON_DOWN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>"#;
 
-pub const CHEVRON_RIGHT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>"#;
+pub const CHEVRON_RIGHT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>"#;
 
 pub const WIN_MINIMIZE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M5 12h14"/></svg>"#;
 
@@ -196,11 +240,11 @@ pub const PLAY_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="2
 
 pub const PAUSE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" stroke="none"><rect x="6" y="4" width="4.5" height="16" rx="1"/><rect x="13.5" y="4" width="4.5" height="16" rx="1"/></svg>"#;
 
-pub const VOLUME_ON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>"#;
+pub const VOLUME_ON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>"#;
 
-pub const VOLUME_MUTE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" x2="16" y1="9" y2="15"/><line x1="16" x2="22" y1="9" y2="15"/></svg>"#;
+pub const VOLUME_MUTE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" x2="16" y1="9" y2="15"/><line x1="16" x2="22" y1="9" y2="15"/></svg>"#;
 
-pub const LINK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>"#;
+pub const LINK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>"#;
 
 pub const CLAPPERBOARD_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20.2 6 3 11l-.9-2.4c-.3-1.1.3-2.2 1.3-2.5l13.5-4c1.1-.3 2.2.3 2.5 1.3Z"/><path d="m6.2 5.3 3.1 3.9"/><path d="m12.4 3.4 3.1 4"/><path d="M3 11h18v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>"#;
 

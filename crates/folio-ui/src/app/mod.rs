@@ -61,7 +61,7 @@ pub use block_export::{
     BLOCK_EXPORT_DROPDOWN_ID, BLOCK_EXPORT_TRIGGER_ID, BibExportFormat, BlockExportAction,
     BlockExportKind, TableExportFormat,
 };
-pub use boot::run;
+pub use boot::{CliAction, cli_usage, parse_cli_args, run, run_with_paths};
 pub use close_confirm_ops::{
     PendingCloseAction, SaveAsPickerOverride, UNSAVED_CHANGES_DIALOG_ID, UNSAVED_DIALOG_CANCEL_ID,
     UNSAVED_DIALOG_DISCARD_ID, UNSAVED_DIALOG_SAVE_ID, UnsavedChangesDialogState,
@@ -176,7 +176,8 @@ pub use worker_events::{
 
 use crate::doc_map::VIRTUAL_WINDOW_BLOCK_THRESHOLD;
 use crate::doc_widget::{LiveTabModel, SharedRenderServices};
-use crate::font_preview::{FontPreviewKey, FontPreviewViewport, render_font_preview_rgba};
+use crate::font_preview::{FontPreviewCache, FontPreviewKey, FontPreviewViewport};
+use crate::kit;
 use crate::settings::AppSettings;
 use crate::workspace::{DocId, PaneId, TabId, WorkspaceLayout};
 use app_state::{ChromeState, DocMapState, InputState, MediaState, SpellingUiState, TestHooks};
@@ -439,6 +440,8 @@ pub struct FolioApp {
     pub(super) spelling: SpellingUiState,
     pub(super) doc_map: DocMapState,
     pub(super) media: MediaState,
+    pub(super) font_preview_lru: FontPreviewCache,
+    pub(super) block_picker_ranked_cache: Vec<folio_core::BlockType>,
     pub citations_ui: CitationsUiState,
     pub(super) atproto_ui: AtprotoUiState,
     pub(super) substack_ui: SubstackUiState,
@@ -534,15 +537,23 @@ impl FolioApp {
     }
 
     pub(super) fn ensure_font_preview_fresh(&mut self) {
-        const PREVIEW_W: u32 = 505;
-        const PREVIEW_MIN_H: u32 = 136;
-        const PREVIEW_SCALE: f32 = 2.0;
+        let scale = f32::from_bits(
+            self.services
+                .observed_scale
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+        .clamp(1.0, 3.0);
+        let viewport = FontPreviewViewport {
+            width_logical: kit::FONT_PREVIEW_WIDTH_PX,
+            height_logical: kit::FONT_PREVIEW_HEIGHT_PX,
+            scale_factor: scale,
+        };
         let key = FontPreviewKey::from_state(
             &self.typo,
             self.settings.theme,
-            PREVIEW_W,
-            PREVIEW_MIN_H,
-            PREVIEW_SCALE,
+            viewport.width_logical,
+            viewport.height_logical,
+            viewport.scale_factor,
         );
         if self
             .media
@@ -552,19 +563,18 @@ impl FolioApp {
         {
             return;
         }
+        if let Some((handle, logical_h)) = self.font_preview_lru.get(&key) {
+            self.media.font_preview_cache = Some((key, handle, logical_h));
+            return;
+        }
         if let Ok(mut layout) = self.services.layout.lock() {
-            let rendered = render_font_preview_rgba(
+            let (cached_key, handle, logical_h, _) = self.font_preview_lru.get_or_render(
                 &mut layout,
                 &self.typo,
                 self.settings.theme,
-                FontPreviewViewport {
-                    width_logical: PREVIEW_W,
-                    height_logical: PREVIEW_MIN_H,
-                    scale_factor: PREVIEW_SCALE,
-                },
+                viewport,
             );
-            let handle = image::Handle::from_rgba(rendered.width, rendered.height, rendered.rgba);
-            self.media.font_preview_cache = Some((key, handle, rendered.logical_height));
+            self.media.font_preview_cache = Some((cached_key, handle, logical_h));
         }
     }
 

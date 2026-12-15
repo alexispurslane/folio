@@ -17,7 +17,7 @@ use super::{
 use crate::block_picker::{
     BLOCK_MENU_SEARCH_ID, BlockPickerGridEntry, BlockPickerGroup, INSERT_PICKER_SEARCH_ID,
     build_default_picker_grid, group_badge, group_contains, group_label, group_member_label,
-    group_members, group_trigger_id, rank_block_types,
+    group_members, group_trigger_id,
 };
 use crate::doc_widget::UnclampedPin;
 use crate::kit;
@@ -54,16 +54,7 @@ fn view_block_picker_button<'a>(
     on_press: Message,
     p: crate::theme::ThemePalette,
 ) -> Element<'a, Message> {
-    let badge_bg = if highlighted { p.selection } else { p.chrome_bg };
-    let badge = container(
-        text(bt.short_badge())
-            .size(10.0)
-            .color(kit::rgba(if highlighted { p.accent } else { p.muted_ink })),
-    )
-    .width(Length::Fixed(36.0))
-    .center_x(Length::Fixed(36.0))
-    .padding([2, 3])
-    .style(move |_| kit::rounded_surface(badge_bg, 4.0.into()));
+    let badge = kit::picker_badge_box(bt.short_badge(), highlighted, None, p);
     button(
         row![
             badge,
@@ -516,13 +507,13 @@ impl FolioApp {
         if spec.query.trim().is_empty() {
             content = push_grouped_block_grid(content, &spec, p);
         } else {
-            let ranked = rank_block_types(
-                spec.candidates,
-                spec.query,
-                &self.settings.block_type_usage,
-                self.palette_now_secs(),
+            content = push_ranked_block_rows(
+                content,
+                &self.block_picker_ranked_cache,
+                spec.selected,
+                spec.on_pick,
+                p,
             );
-            content = push_ranked_block_rows(content, &ranked, spec.selected, spec.on_pick, p);
         }
         content.into()
     }
@@ -621,7 +612,7 @@ impl FolioApp {
             .style(move |_| kit::elevated_popover_surface(p));
 
         let est_w = 340.0_f32;
-        let px = (state.anchor_x - est_w * 0.5).max(8.0);
+        let px = (state.anchor_x - est_w * 0.5).max(kit::POPOVER_MARGIN_PX);
         let py = state.anchor_y + 10.0;
 
         let dismiss_layer = mouse_area(
@@ -633,7 +624,7 @@ impl FolioApp {
 
         stack![
             dismiss_layer,
-            UnclampedPin::clamped(opaque(card), px, py, 8.0),
+            UnclampedPin::clamped(opaque(card), px, py, kit::POPOVER_MARGIN_PX),
         ]
         .into()
     }
@@ -935,7 +926,12 @@ impl FolioApp {
                 .height(Length::Fill),
         )
         .on_press(Message::DismissOverlay);
-        let menu = UnclampedPin::clamped(opaque(self.view_context_menu(cm)), cm.x, cm.y, 12.0);
+        let menu = UnclampedPin::clamped(
+            opaque(self.view_context_menu(cm)),
+            cm.x,
+            cm.y,
+            kit::POPOVER_MARGIN_PX,
+        );
         stack![backdrop, menu]
             .width(Length::Fill)
             .height(Length::Fill)

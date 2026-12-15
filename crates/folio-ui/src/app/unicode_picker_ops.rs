@@ -5,34 +5,57 @@ use crate::doc_widget::{UnclampedPin, insert_literal_text_at_cursor};
 use crate::kit;
 use crate::unicode_picker::{
     UNICODE_PICKER_GRID_COLS, UNICODE_PICKER_MAX_RESULTS, UNICODE_PICKER_POPUP_ID,
-    UNICODE_PICKER_SEARCH_ID, UnicodeCategory, UnicodePickerAction, rank_unicode_entries,
-    step_unicode_grid,
+    UNICODE_PICKER_SEARCH_ID, UnicodeCategory, UnicodeMatch, UnicodePickerAction,
+    rank_unicode_entries, step_unicode_grid,
 };
 use crate::workspace::PaneId;
 use folio_core::EditOrigin;
-use folio_typo::Rect;
+use folio_typo::{FontLibrary, Rect};
 use iced::widget::{
     Id, button, column, container, mouse_area, opaque, row, scrollable, space, stack, text,
     text_input,
 };
 use iced::{Alignment, Element, Font, Length, Task};
+use std::sync::OnceLock;
 
-fn unicode_glyph_font(category: UnicodeCategory) -> Font {
+/// Resolves the best available system emoji family name from `FontLibrary` once per process,
+/// falling back to `kit::ui_font()` when no emoji font is installed.
+fn resolve_emoji_family_from_library(fonts: &mut FontLibrary) -> Option<&'static str> {
+    const PREFERRED: &[&str] = &[
+        #[cfg(target_os = "macos")]
+        "Apple Color Emoji",
+        #[cfg(target_os = "windows")]
+        "Segoe UI Emoji",
+        "Noto Color Emoji",
+        "Twemoji Mozilla",
+        "EmojiOne Color",
+        "JoyPixels",
+        "OpenMoji",
+        "Symbola",
+    ];
+    let mut fallback_emoji: Option<String> = None;
+    let mut best_rank: Option<(usize, String)> = None;
+    for name in fonts.font_cx.collection.family_names() {
+        if let Some(rank) = PREFERRED
+            .iter()
+            .position(|pref| name.eq_ignore_ascii_case(pref))
+        {
+            if best_rank.as_ref().is_none_or(|(best, _)| rank < *best) {
+                best_rank = Some((rank, name.to_owned()));
+            }
+        } else if fallback_emoji.is_none() && name.to_ascii_lowercase().contains("emoji") {
+            fallback_emoji = Some(name.to_owned());
+        }
+    }
+    let chosen = best_rank.map(|(_, n)| n).or(fallback_emoji)?;
+    Some(Box::leak(chosen.into_boxed_str()))
+}
+
+fn unicode_glyph_font(category: UnicodeCategory, emoji_family: Option<&'static str>) -> Font {
     if category != UnicodeCategory::Emoji {
         return kit::ui_font();
     }
-    #[cfg(target_os = "macos")]
-    {
-        Font::with_name("Apple Color Emoji")
-    }
-    #[cfg(target_os = "windows")]
-    {
-        Font::with_name("Segoe UI Emoji")
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        Font::with_name("Noto Color Emoji")
-    }
+    emoji_family.map(Font::with_name).unwrap_or_else(kit::ui_font)
 }
 
 const UNICODE_PICKER_SCROLL_ID: &str = "unicode-picker-scroll";
@@ -41,12 +64,8 @@ const TILE_ROW_GAP: f32 = 4.0;
 const TILE_ROW_STRIDE: f32 = TILE_ROW_H + TILE_ROW_GAP;
 const GRID_VIEWPORT_H: f32 = 204.0;
 
-fn quantize_scroll_y(y_px: f32) -> f32 {
-    (y_px.max(0.0) / TILE_ROW_STRIDE).floor() * TILE_ROW_STRIDE
-}
-
 fn scroll_y_first_row(scroll_y: f32) -> usize {
-    ((scroll_y / TILE_ROW_STRIDE).floor().max(0.0) as usize).saturating_sub(1)
+    ((scroll_y.max(0.0) / TILE_ROW_STRIDE).floor() as usize).saturating_sub(1)
 }
 
 /// Ephemeral UI state for the cursor-anchored Unicode and Emoji picker popup.
@@ -58,6 +77,14 @@ pub(crate) struct UnicodePickerState {
     pub(crate) selected: usize,
     pub(crate) category: Option<UnicodeCategory>,
     pub(crate) scroll_y: f32,
+    pub(crate) cached_matches: Vec<UnicodeMatch>,
+}
+
+impl UnicodePickerState {
+    fn refresh_matches(&mut self) {
+        self.cached_matches =
+            rank_unicode_entries(&self.query, self.category, UNICODE_PICKER_MAX_RESULTS);
+    }
 }
 
 impl FolioApp {
@@ -77,6 +104,7 @@ impl FolioApp {
                     picker.query = query;
                     picker.selected = 0;
                     picker.scroll_y = 0.0;
+                    picker.refresh_matches();
                 }
                 iced::widget::operation::scroll_to(
                     Id::new(UNICODE_PICKER_SCROLL_ID),
@@ -88,6 +116,7 @@ impl FolioApp {
                     picker.category = cat;
                     picker.selected = 0;
                     picker.scroll_y = 0.0;
+                    picker.refresh_matches();
                 }
                 iced::widget::operation::scroll_to(
                     Id::new(UNICODE_PICKER_SCROLL_ID),
@@ -109,6 +138,7 @@ impl FolioApp {
                     };
                     picker.selected = 0;
                     picker.scroll_y = 0.0;
+                    picker.refresh_matches();
                 }
                 iced::widget::operation::scroll_to(
                     Id::new(UNICODE_PICKER_SCROLL_ID),
@@ -117,22 +147,14 @@ impl FolioApp {
             }
             UnicodePickerAction::ScrollY(y_px) => {
                 if let Some(picker) = self.overlay.as_unicode_picker_mut() {
-                    let quantized = quantize_scroll_y(y_px as f32);
-                    if scroll_y_first_row(quantized) != scroll_y_first_row(picker.scroll_y) {
-                        picker.scroll_y = quantized;
-                    }
+                    picker.scroll_y = (y_px as f32).max(0.0);
                 }
                 Task::none()
             }
             UnicodePickerAction::Step { dx, dy } => {
                 let mut scroll_target = None;
                 if let Some(picker) = self.overlay.as_unicode_picker_mut() {
-                    let count = rank_unicode_entries(
-                        &picker.query,
-                        picker.category,
-                        UNICODE_PICKER_MAX_RESULTS,
-                    )
-                    .len();
+                    let count = picker.cached_matches.len();
                     picker.selected = step_unicode_grid(
                         picker.selected,
                         count,
@@ -162,11 +184,7 @@ impl FolioApp {
             }
             UnicodePickerAction::Submit => {
                 let picked = self.overlay.as_unicode_picker().and_then(|picker| {
-                    let matches = rank_unicode_entries(
-                        &picker.query,
-                        picker.category,
-                        UNICODE_PICKER_MAX_RESULTS,
-                    );
+                    let matches = &picker.cached_matches;
                     matches
                         .get(picker.selected.min(matches.len().saturating_sub(1)))
                         .map(|m| m.glyph.clone())
@@ -226,6 +244,7 @@ impl FolioApp {
                 }
             },
         );
+        let cached_matches = rank_unicode_entries("", None, UNICODE_PICKER_MAX_RESULTS);
         self.open_overlay(ActiveOverlay::UnicodePicker(UnicodePickerState {
             pane_id,
             caret_rect,
@@ -233,6 +252,7 @@ impl FolioApp {
             selected: 0,
             category: None,
             scroll_y: 0.0,
+            cached_matches,
         }));
         self.focus_popup_input(UNICODE_PICKER_SEARCH_ID)
     }
@@ -290,15 +310,33 @@ impl FolioApp {
         let est_window_w = origin_x + vp_w + right_w;
         let popup_w = (est_window_w - 16.0).clamp(220.0, 404.0);
         let card = self.view_unicode_picker(picker, popup_w);
-        let px = picker.caret_rect.x.max(8.0);
-        let py = (picker.caret_rect.y + picker.caret_rect.height + 6.0).max(8.0);
+        let px = picker.caret_rect.x.max(kit::POPOVER_MARGIN_PX);
+        let py = (picker.caret_rect.y + picker.caret_rect.height + 6.0).max(kit::POPOVER_MARGIN_PX);
         let dismiss = mouse_area(
             container(space::horizontal())
                 .width(Length::Fill)
                 .height(Length::Fill),
         )
         .on_press(Message::DismissOverlay);
-        stack![dismiss, UnclampedPin::clamped(opaque(card), px, py, 8.0)].into()
+        stack![
+            dismiss,
+            UnclampedPin::clamped(opaque(card), px, py, kit::POPOVER_MARGIN_PX)
+        ]
+        .into()
+    }
+
+    fn resolved_emoji_family(&self) -> Option<&'static str> {
+        static EMOJI_FAMILY: OnceLock<Option<&'static str>> = OnceLock::new();
+        *EMOJI_FAMILY.get_or_init(|| {
+            self.services
+                .layout
+                .lock()
+                .ok()
+                .and_then(|layout| {
+                    let mut fonts = layout.fonts().clone();
+                    resolve_emoji_family_from_library(&mut fonts)
+                })
+        })
     }
 
     pub(super) fn view_unicode_picker<'a>(
@@ -307,11 +345,8 @@ impl FolioApp {
         popup_w: f32,
     ) -> Element<'a, Message> {
         let p = self.settings.theme.palette();
-        let matches = rank_unicode_entries(
-            &picker.query,
-            picker.category,
-            UNICODE_PICKER_MAX_RESULTS,
-        );
+        let emoji_family = self.resolved_emoji_family();
+        let matches = &picker.cached_matches;
         let sel = if matches.is_empty() {
             0
         } else {
@@ -364,7 +399,12 @@ impl FolioApp {
                 let mut r = row![].spacing(TILE_ROW_GAP).align_y(Alignment::Center);
                 for (col_idx, item) in chunk.iter().enumerate() {
                     let idx = start + col_idx;
-                    r = r.push(self.view_unicode_tile(&item.glyph, item.category, idx == sel));
+                    r = r.push(self.view_unicode_tile(
+                        &item.glyph,
+                        item.category,
+                        idx == sel,
+                        emoji_family,
+                    ));
                 }
                 for _ in chunk.len()..UNICODE_PICKER_GRID_COLS {
                     r = r.push(container(text("")).width(Length::Fill));
@@ -381,7 +421,7 @@ impl FolioApp {
                 .height(Length::Fixed(GRID_VIEWPORT_H))
                 .width(Length::Fill)
                 .on_scroll(|vp| {
-                    let y = quantize_scroll_y(vp.absolute_offset().y) as u32;
+                    let y = vp.absolute_offset().y.max(0.0).round() as u32;
                     Message::UnicodePicker(UnicodePickerAction::ScrollY(y))
                 })
                 .into()
@@ -391,7 +431,7 @@ impl FolioApp {
             row![
                 text(active.glyph.clone())
                     .size(16.0)
-                    .font(unicode_glyph_font(active.category))
+                    .font(unicode_glyph_font(active.category, emoji_family))
                     .color(kit::rgba(p.ink)),
                 text(active.name.clone())
                     .size(11.5)
@@ -435,6 +475,7 @@ impl FolioApp {
         glyph: &str,
         category: UnicodeCategory,
         selected: bool,
+        emoji_family: Option<&'static str>,
     ) -> Element<'a, Message> {
         let p = self.settings.theme.palette();
         let owned = glyph.to_owned();
@@ -442,7 +483,7 @@ impl FolioApp {
             container(
                 text(owned.clone())
                     .size(17.0)
-                    .font(unicode_glyph_font(category))
+                    .font(unicode_glyph_font(category, emoji_family))
                     .color(kit::rgba(p.ink)),
             )
             .width(Length::Fill)

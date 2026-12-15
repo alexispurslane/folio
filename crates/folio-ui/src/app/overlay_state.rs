@@ -605,6 +605,7 @@ impl FolioApp {
     /// cleanup, clearing editor focus when `next` blocks editor keyboard input, and clearing
     /// transient hover targets and in-flight drags.
     pub(super) fn open_overlay(&mut self, next: ActiveOverlay) {
+        self.block_picker_ranked_cache.clear();
         let prev = std::mem::replace(&mut self.overlay, next);
         self.on_overlay_exited(prev);
         if self.overlay.blocks_editor_keyboard() {

@@ -33,14 +33,20 @@ impl FolioApp {
                 self.focus_popup_input(INSERT_PICKER_SEARCH_ID)
             }
             Message::BlockPickerQueryChanged(query) => {
-                if let ActiveOverlay::InsertPicker(picker) = &mut self.overlay {
-                    picker.query = query;
-                    picker.selected = 0;
+                if let Some(pane_id) = self.overlay.as_insert_picker().map(|p| p.pane_id) {
+                    let ranked = self.compute_block_picker_ranked(pane_id, true, &query);
+                    self.block_picker_ranked_cache = ranked;
+                    if let ActiveOverlay::InsertPicker(picker) = &mut self.overlay {
+                        picker.query = query;
+                        picker.selected = 0;
+                    }
                 } else if let Some((pane_id, block_idx)) = self
                     .overlay
                     .as_block_menu()
                     .map(|m| (m.pane_id, m.block_idx))
                 {
+                    let ranked = self.compute_block_picker_ranked(pane_id, false, &query);
+                    self.block_picker_ranked_cache = ranked;
                     let reset_selected = if query.trim().is_empty() {
                         self.initial_block_menu_selected(pane_id, block_idx)
                     } else {
@@ -240,6 +246,25 @@ impl FolioApp {
         }
     }
 
+    /// Recomputes cached ranked block types when the picker search query changes.
+    pub(super) fn compute_block_picker_ranked(
+        &self,
+        pane_id: PaneId,
+        is_insert: bool,
+        query: &str,
+    ) -> Vec<BlockType> {
+        if query.trim().is_empty() {
+            return Vec::new();
+        }
+        let candidates = self.active_block_picker_candidates(pane_id, is_insert);
+        rank_block_types(
+            &candidates,
+            query,
+            &self.settings.block_type_usage,
+            self.palette_now_secs(),
+        )
+    }
+
     fn resolve_block_picker_submit(
         &self,
         pane_id: PaneId,
@@ -247,18 +272,13 @@ impl FolioApp {
         query: &str,
         selected: usize,
     ) -> Option<BlockPickerGridEntry> {
-        let candidates = self.active_block_picker_candidates(pane_id, is_insert);
         if query.trim().is_empty() {
+            let candidates = self.active_block_picker_candidates(pane_id, is_insert);
             let entries = build_default_picker_grid(&candidates);
             let idx = selected.min(entries.len().saturating_sub(1));
             entries.get(idx).copied()
         } else {
-            let ranked = rank_block_types(
-                &candidates,
-                query,
-                &self.settings.block_type_usage,
-                self.palette_now_secs(),
-            );
+            let ranked = &self.block_picker_ranked_cache;
             let idx = selected.min(ranked.len().saturating_sub(1));
             ranked.get(idx).copied().map(BlockPickerGridEntry::Single)
         }

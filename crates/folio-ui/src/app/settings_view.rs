@@ -189,7 +189,7 @@ impl FolioApp {
             container(
                 button(
                     row![
-                        icons::icon_svg(icon_bytes, 15.0, icon_col),
+                        icons::icon_svg(icon_bytes, 16.0, icon_col),
                         text(label).size(12.5).color(text_col),
                     ]
                     .spacing(9)
@@ -310,7 +310,7 @@ impl FolioApp {
         let preview_content: Element<'_, Message> =
             if let Some((_, ref handle, logical_h)) = self.media.font_preview_cache {
                 image(handle.clone())
-                    .width(Length::Fixed(505.0))
+                    .width(Length::Fixed(kit::FONT_PREVIEW_WIDTH_PX as f32))
                     .height(Length::Fixed(logical_h as f32))
                     .content_fit(iced::ContentFit::Fill)
                     .into()
@@ -320,7 +320,7 @@ impl FolioApp {
                         .size(13.0)
                         .color(kit::rgba(p.muted_ink)),
                 )
-                .height(Length::Fixed(136.0))
+                .height(Length::Fixed(kit::FONT_PREVIEW_HEIGHT_PX as f32))
                 .center_x(Length::Fill)
                 .center_y(Length::Fill)
                 .into()

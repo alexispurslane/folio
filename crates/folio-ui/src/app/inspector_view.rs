@@ -44,7 +44,7 @@ fn view_sidebar_tab<'a>(
     let fg = kit::rgba(if spec.active { p.ink } else { p.muted_ink });
     let icon_fg = kit::rgba(if spec.active { p.accent } else { p.muted_ink });
     let mut inner = row![
-        icons::icon_svg(spec.icon_bytes, 13.0, icon_fg),
+        icons::icon_svg(spec.icon_bytes, 14.0, icon_fg),
         text(spec.label)
             .size(11.5)
             .wrapping(text::Wrapping::None)

@@ -211,7 +211,7 @@ swarm_profile_test!(
 swarm_profile_test!(
     pbt_l1_doc_map_and_concurrency_heavy,
     SwarmProfile::DocMapAndConcurrencyHeavy,
-    12
+    24
 );
 swarm_profile_test!(pbt_l1_tiling_heavy, SwarmProfile::TilingHeavy, 24);
 swarm_profile_test!(

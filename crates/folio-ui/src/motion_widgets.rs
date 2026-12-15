@@ -138,11 +138,6 @@ pub fn modal_dialog_animated<'a, Message: Clone + 'a>(
     stack![backdrop, centered].into()
 }
 
-/// Returns a palette color with its alpha scaled by `mult` (used for Focus Veil foreground dimming).
-pub fn rgba_scaled(col: [f32; 4], mult: f32) -> Color {
-    Color::from_rgba(col[0], col[1], col[2], (col[3] * mult).clamp(0.0, 1.0))
-}
-
 /// Borderless horizontal sidebar tab button style (calm hover tint, zero rectangular active box;
 /// the gliding [`SlidingInkRule`] carries the active indicator underneath).
 pub fn sidebar_ink_tab_style(

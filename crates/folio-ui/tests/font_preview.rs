@@ -257,3 +257,74 @@ fn font_preview_renders_true_unclamped_leading_through_maximum_multiplier() {
         "vertical ink span must grow monotonically with leading: {span_140}, {span_185}, {span_240}"
     );
 }
+
+#[test]
+fn font_preview_lut_matches_exact_srgb_and_lru_cache_hits_and_evicts_cleanly() {
+    use folio_ui::font_preview::{FontPreviewCache, linear_to_srgb_u8, srgb_u8_to_linear};
+
+    // 1. LUT accuracy across all 256 8-bit sRGB levels and linear round-trip.
+    for v in 0u8..=255 {
+        let c = f32::from(v) / 255.0;
+        let exact_lin = if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        };
+        let lut_lin = srgb_u8_to_linear(v);
+        assert!(
+            (lut_lin - exact_lin).abs() < 1e-6,
+            "srgb_u8_to_linear({v}) diverged: lut={lut_lin}, exact={exact_lin}"
+        );
+        let round_trip = linear_to_srgb_u8(lut_lin);
+        assert!(
+            round_trip.abs_diff(v) <= 1,
+            "linear_to_srgb_u8 round-trip for {v} diverged: got {round_trip}"
+        );
+    }
+
+    // 2. Bounded 16-entry LRU cache hits on revisit and evicts the least-recently-used entry.
+    let mut layout = ParagraphLayoutEngine::new(FontLibrary::load_default());
+    let mut cache = FontPreviewCache::new();
+    let viewport = FontPreviewViewport {
+        width_logical: 505,
+        height_logical: 136,
+        scale_factor: 1.0,
+    };
+
+    let mut keys = Vec::new();
+    for i in 0..16u32 {
+        let typo = TypographyConfig {
+            article_font: ArticleFont::IaWriterQuattro,
+            font_size_px: 12.0 + (i as f32),
+            ..TypographyConfig::default()
+        };
+        let (key, _handle, _h, hit) =
+            cache.get_or_render(&mut layout, &typo, PaperTheme::PaperLight, viewport);
+        assert!(!hit, "initial insert #{i} must be a cache miss");
+        keys.push(key);
+    }
+    assert_eq!(cache.len(), 16, "cache must retain all 16 distinct specimens");
+
+    // Re-access key[0] to promote it to MRU so key[1] becomes the LRU victim.
+    let typo0 = TypographyConfig {
+        article_font: ArticleFont::IaWriterQuattro,
+        font_size_px: 12.0,
+        ..TypographyConfig::default()
+    };
+    let (_, _, _, hit0) =
+        cache.get_or_render(&mut layout, &typo0, PaperTheme::PaperLight, viewport);
+    assert!(hit0, "revisiting key[0] must hit LRU cache without re-rendering");
+
+    // Insert a 17th specimen: cache stays capped at 16, key[0] survives, key[1] is evicted.
+    let typo16 = TypographyConfig {
+        article_font: ArticleFont::StixTwoText,
+        font_size_px: 18.0,
+        ..TypographyConfig::default()
+    };
+    let (_, _, _, hit16) =
+        cache.get_or_render(&mut layout, &typo16, PaperTheme::DarkInk, viewport);
+    assert!(!hit16, "17th distinct specimen must be a cache miss");
+    assert_eq!(cache.len(), 16, "LRU cache must remain capped at 16 entries");
+    assert!(cache.get(&keys[0]).is_some(), "recently accessed key[0] must survive eviction");
+    assert!(cache.get(&keys[1]).is_none(), "least-recently-used key[1] must be evicted");
+}

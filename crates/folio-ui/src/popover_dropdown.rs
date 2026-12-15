@@ -20,7 +20,7 @@ use iced::{
 };
 use std::any::Any;
 
-const POPOVER_MARGIN_PX: f32 = 8.0;
+use crate::kit::POPOVER_MARGIN_PX;
 const DEFAULT_MAX_MENU_HEIGHT_PX: f32 = 300.0;
 const ROW_MARKER_ID: &str = "__folio_popover_option_row__";
 
@@ -291,27 +291,6 @@ fn merge_shell_flags<Message>(dst: &mut Shell<'_, Message>, src: Shell<'_, MenuA
     dst.request_redraw_at(src.redraw_request());
 }
 
-fn build_badge_box<'a>(
-    badge: &str,
-    highlighted: bool,
-    badge_color: Option<[f32; 4]>,
-    p: ThemePalette,
-) -> Element<'a, MenuAction> {
-    let badge_bg = if highlighted { p.selection } else { p.chrome_bg };
-    let fg = badge_color.unwrap_or(if highlighted { p.accent } else { p.muted_ink });
-    container(
-        text(badge.to_owned())
-            .size(10.0)
-            .wrapping(text::Wrapping::None)
-            .color(kit::rgba(fg)),
-    )
-    .width(Length::Fixed(36.0))
-    .center_x(Length::Fixed(36.0))
-    .padding([2, 3])
-    .style(move |_| kit::rounded_surface(badge_bg, 4.0.into()))
-    .into()
-}
-
 fn clipped_label<'a>(label: String, color: [f32; 4]) -> Element<'a, MenuAction> {
     container(
         text(label)
@@ -335,7 +314,7 @@ fn build_trigger_element<'a>(
 
     let mut inner = row![].spacing(7).align_y(Alignment::Center);
     if let Some(ref badge) = cfg.badge {
-        inner = inner.push(build_badge_box(badge, active, cfg.badge_color, p));
+        inner = inner.push(kit::picker_badge_box(badge, active, cfg.badge_color, p));
     }
     inner = inner
         .push(clipped_label(cfg.label.clone(), label_col))
@@ -373,7 +352,7 @@ fn build_option_row<'a, T>(
     let label_col = if selected { p.accent } else { p.ink };
     let mut r = row![].spacing(7).align_y(Alignment::Center);
     if let Some(ref badge) = opt.badge {
-        r = r.push(build_badge_box(badge, selected, opt.badge_color, p));
+        r = r.push(kit::picker_badge_box(badge, selected, opt.badge_color, p));
     }
     r = r.push(clipped_label(opt.label.clone(), label_col));
     if selected {
@@ -423,7 +402,7 @@ fn build_menu_element<'a, T>(
 ) -> Element<'a, MenuAction> {
     let mut header_row = row![].spacing(7).align_y(Alignment::Center);
     if let Some(ref badge) = cfg.badge {
-        header_row = header_row.push(build_badge_box(badge, true, cfg.badge_color, p));
+        header_row = header_row.push(kit::picker_badge_box(badge, true, cfg.badge_color, p));
     }
     header_row = header_row
         .push(clipped_label(cfg.label.clone(), p.accent))
@@ -458,7 +437,7 @@ fn build_menu_element<'a, T>(
     container(card_col)
         .width(Length::Fill)
         .padding(4)
-        .style(move |_| kit::popover_card_style(p))
+        .style(move |_| kit::elevated_popover_surface(p))
         .into()
 }
 

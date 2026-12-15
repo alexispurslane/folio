@@ -366,3 +366,38 @@ fn regression_unicode_picker_clamps_width_and_wraps_categories_in_narrow_window(
         );
     }
 }
+
+#[test]
+fn unicode_picker_scroll_y_preserves_exact_viewport_offset_without_quantization_drift() {
+    let dir = tempdir().expect("tempdir");
+    let doc_path = dir.path().join("unicode_scroll.md");
+    fs::write(&doc_path, "Start ").expect("write md");
+    let (mut app, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: FontLibrary::load_default(),
+        spell_dict: Arc::new(SpellDictionary::empty()),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![doc_path],
+        settings_path: Some(dir.path().join("settings.json")),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+
+    let _ = app.update(Message::UnicodePicker(UnicodePickerAction::Open));
+    assert_eq!(app.active_unicode_picker_scroll_y(), Some(0.0));
+
+    // Sub-row scroll deltas (< 36 px row stride) must be stored verbatim without quantization drift.
+    let _ = app.update(Message::UnicodePicker(UnicodePickerAction::ScrollY(18)));
+    assert_eq!(
+        app.active_unicode_picker_scroll_y(),
+        Some(18.0),
+        "ScrollY(18) must preserve exact pixel offset instead of quantizing back to 0.0"
+    );
+
+    let _ = app.update(Message::UnicodePicker(UnicodePickerAction::ScrollY(53)));
+    assert_eq!(
+        app.active_unicode_picker_scroll_y(),
+        Some(53.0),
+        "ScrollY(53) must preserve exact pixel offset instead of quantizing to 36.0"
+    );
+}

@@ -152,23 +152,32 @@ pub fn infer_document_metadata(
     }
 }
 
+const TITLE_SCAN_BLOCK_CAP: usize = 4_096;
+
 fn infer_document_title(doc: &DocumentBuffer, path: Option<&Path>) -> String {
     let mut first_any_heading: Option<String> = None;
-    for (idx, _id, level) in doc.collect_heading_locs() {
-        if folio_core::is_managed_bibliography_heading(doc, idx) {
+    let mut remaining_headings = doc.heading_count();
+    let scan_end = if remaining_headings > 0 {
+        doc.block_count().min(TITLE_SCAN_BLOCK_CAP)
+    } else {
+        0
+    };
+    for (idx, block) in doc.iter_blocks(0..scan_end).enumerate() {
+        let BlockData::Heading { level, text } = &block.data else {
             continue;
-        }
-        if let BlockData::Heading { text, .. } = &doc.block(idx).data {
+        };
+        remaining_headings = remaining_headings.saturating_sub(1);
+        if !folio_core::is_managed_bibliography_heading(doc, idx) {
             let trimmed = text.to_string().trim().to_owned();
-            if trimmed.is_empty() {
-                continue;
+            if !trimmed.is_empty() {
+                if *level == 1 {
+                    return trimmed;
+                }
+                first_any_heading.get_or_insert(trimmed);
             }
-            if level == 1 {
-                return trimmed;
-            }
-            if first_any_heading.is_none() {
-                first_any_heading = Some(trimmed);
-            }
+        }
+        if remaining_headings == 0 {
+            break;
         }
     }
     if let Some(h) = first_any_heading {

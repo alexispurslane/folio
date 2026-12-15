@@ -743,6 +743,13 @@ pub enum UiAction {
     Relaunch {
         cli_slot: Option<usize>,
     },
+    CorruptSidecarOnDisk {
+        fixture_slot: usize,
+    },
+    ConcurrentEditBeforeWritebackDrain {
+        block_slot: usize,
+        snippet_idx: usize,
+    },
 }
 
 /// Ten targeted swarm distributions exercising both deep single-subsystem chains
@@ -1176,6 +1183,14 @@ fn arb_doc_map_action(allow_large_open: bool) -> impl Strategy<Value = UiAction>
         3 => (0u8..=100).prop_map(UiAction::ScrubActivePaneFromMap),
         3 => (0usize..16).prop_map(UiAction::JumpToBlock),
         w_open_large => Just(UiAction::OpenLargeFixture),
+        2 => (0usize..FIXTURES.len())
+            .prop_map(|fixture_slot| UiAction::CorruptSidecarOnDisk { fixture_slot }),
+        3 => (0usize..8, 0usize..TEXT_SNIPPETS.len()).prop_map(|(block_slot, snippet_idx)| {
+            UiAction::ConcurrentEditBeforeWritebackDrain {
+                block_slot,
+                snippet_idx,
+            }
+        }),
     ]
 }
 

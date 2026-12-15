@@ -899,3 +899,51 @@ fn popover_dropdown_focusable_keyboard_reopen_and_closes_on_parent_scroll() {
         "scrolling parent scrollable so trigger leaves viewport must close the floating popover"
     );
 }
+
+#[test]
+fn block_picker_filtered_nav_respects_singleton_metadata_candidates_and_cached_ranking() {
+    use folio_core::BlockType;
+    use folio_ui::{PaletteMessage, PaletteNavKey};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let mut app = boot_test_app(&tmp);
+    let pane = app.workspace.focused_pane;
+
+    // Insert a singleton DocumentMetadata block first.
+    let _ = app.update(Message::InsertBlockType(pane, 0, BlockType::DocumentMetadata));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].0,
+        BlockType::DocumentMetadata
+    );
+
+    // Open InsertPicker and filter for "metadata": since DocumentMetadata already exists,
+    // filtered candidates must be empty, Down must not panic or overshoot, and Submit is a no-op.
+    let _ = app.update(Message::OpenInsertPicker(pane, 1, 100.0, 120.0));
+    let _ = app.update(Message::BlockPickerQueryChanged("metadata".to_owned()));
+    let _ = app.update(Message::Palette(PaletteMessage::Nav(PaletteNavKey::Down)));
+    let _ = app.update(Message::BlockPickerSubmit);
+    let meta_count = app
+        .inspect_ui_state()
+        .active_doc_blocks
+        .iter()
+        .filter(|(bt, _)| *bt == BlockType::DocumentMetadata)
+        .count();
+    assert_eq!(meta_count, 1, "singleton DocumentMetadata must not be duplicated");
+
+    // Filtering for "heading", stepping Down twice, and submitting inserts the 3rd ranked heading.
+    let _ = app.update(Message::BlockPickerQueryChanged("heading".to_owned()));
+    let before_len = app.inspect_ui_state().active_doc_blocks.len();
+    let _ = app.update(Message::Palette(PaletteMessage::Nav(PaletteNavKey::Down)));
+    let _ = app.update(Message::Palette(PaletteMessage::Nav(PaletteNavKey::Down)));
+    let _ = app.update(Message::BlockPickerSubmit);
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks.len(),
+        before_len + 1,
+        "submitting cached filtered heading selection must insert exactly one block"
+    );
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[1].0,
+        BlockType::Heading3,
+        "stepping Down twice on 'heading' filter must select Heading 3"
+    );
+}

@@ -292,14 +292,12 @@ impl ThemePalette {
     pub fn flag_accent_color(self, kind: folio_core::BlockFlagKind) -> [f32; 4] {
         let dark = self.is_dark();
         match (kind, dark) {
-            (folio_core::BlockFlagKind::Todo, false) => self.search_minimap_pill,
-            (folio_core::BlockFlagKind::Todo, true) => self.search_minimap_pill,
+            (folio_core::BlockFlagKind::Todo, _) => self.search_minimap_pill,
             (folio_core::BlockFlagKind::Critique, false) => [0.145, 0.388, 0.855, 1.0],
             (folio_core::BlockFlagKind::Critique, true) => [0.455, 0.706, 0.988, 1.0],
             (folio_core::BlockFlagKind::Synopsis, false) => [0.106, 0.514, 0.431, 1.0],
             (folio_core::BlockFlagKind::Synopsis, true) => [0.325, 0.788, 0.678, 1.0],
-            (folio_core::BlockFlagKind::Omitted, false) => self.muted_ink,
-            (folio_core::BlockFlagKind::Omitted, true) => self.muted_ink,
+            (folio_core::BlockFlagKind::Omitted, _) => self.muted_ink,
             (folio_core::BlockFlagKind::Alt, false) => [0.494, 0.278, 0.749, 1.0],
             (folio_core::BlockFlagKind::Alt, true) => [0.714, 0.541, 0.941, 1.0],
         }

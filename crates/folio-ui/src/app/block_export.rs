@@ -519,7 +519,7 @@ impl FolioApp {
             .id(Id::new(BLOCK_EXPORT_DROPDOWN_ID))
             .width(Length::Fixed(menu_w))
             .padding([4, 4])
-            .style(move |_| kit::popover_card_style(p));
+            .style(move |_| kit::elevated_popover_surface(p));
 
         let win_x = origin_x + menu.right_x - menu_w;
         let win_y = origin_y + menu.top_y;

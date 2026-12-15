@@ -385,7 +385,14 @@ impl FolioApp {
     /// Deterministically waits for active spellcheck, search, citation, and queued writeback
     /// passes to finish and routes every queued `WorkerEvent` through `Message::Worker`.
     pub fn flush_background_workers_sync(&mut self) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let timeout_secs = if std::env::var("FOLIO_PBT_SHRINK_ITERS").as_deref() == Ok("0")
+            || std::env::var("FOLIO_MUTATION_TESTING").as_deref() == Ok("1")
+        {
+            3
+        } else {
+            30
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
         while std::time::Instant::now() < deadline {
             let mut spins = 0u32;
             while std::time::Instant::now() < deadline {
@@ -836,13 +843,16 @@ impl FolioApp {
     /// Returns `(query, selected_index, result_count)` while the Unicode/Emoji picker is open.
     pub fn active_unicode_picker_snapshot(&self) -> Option<(String, usize, usize)> {
         let picker = self.overlay.as_unicode_picker()?;
-        let count = crate::unicode_picker::rank_unicode_entries(
-            &picker.query,
-            picker.category,
-            crate::unicode_picker::UNICODE_PICKER_MAX_RESULTS,
-        )
-        .len();
-        Some((picker.query.clone(), picker.selected, count))
+        Some((
+            picker.query.clone(),
+            picker.selected,
+            picker.cached_matches.len(),
+        ))
+    }
+
+    /// Returns the stored viewport `scroll_y` offset of the open Unicode/Emoji picker, if any.
+    pub fn active_unicode_picker_scroll_y(&self) -> Option<f32> {
+        self.overlay.as_unicode_picker().map(|p| p.scroll_y)
     }
 
     /// Returns `true` when the Spotlight Command Palette overlay is open.

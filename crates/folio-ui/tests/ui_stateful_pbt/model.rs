@@ -431,13 +431,29 @@ impl ModelDoc {
         author: Option<&str>,
         text: &str,
     ) -> bool {
-        if block_idx >= self.blocks.len() || flags.is_empty() || !text.chars().any(|c| !c.is_whitespace()) {
+        if block_idx >= self.blocks.len()
+            || flags.is_empty()
+            || !text.chars().any(|c| !c.is_whitespace())
+        {
             return false;
         }
+        let allows_newlines = matches!(
+            self.blocks[block_idx].kind,
+            BlockType::Code | BlockType::Latex | BlockType::Table
+        );
+        let normalized = if flags.contains(BlockFlags::ALT) && !allows_newlines {
+            text.replace("\r\n", " ").replace(['\n', '\r'], " ")
+        } else {
+            text.to_owned()
+        };
         let before = self.blocks.clone();
         self.blocks[block_idx]
             .annotations
-            .push_comment(folio_core::BlockComment::with_author(flags, author, text));
+            .push_comment(folio_core::BlockComment::with_author(
+                flags,
+                author,
+                normalized,
+            ));
         if self.blocks[block_idx].annotations == before[block_idx].annotations {
             return false;
         }
@@ -455,10 +471,24 @@ impl ModelDoc {
         if block_idx >= self.blocks.len() {
             return false;
         }
+        let is_alt = self.blocks[block_idx]
+            .annotations
+            .comments()
+            .get(comment_idx)
+            .is_some_and(|c| c.flags.contains(BlockFlags::ALT));
+        let allows_newlines = matches!(
+            self.blocks[block_idx].kind,
+            BlockType::Code | BlockType::Latex | BlockType::Table
+        );
+        let normalized = if is_alt && !allows_newlines {
+            text.replace("\r\n", " ").replace(['\n', '\r'], " ")
+        } else {
+            text.to_owned()
+        };
         let before = self.blocks.clone();
         if !self.blocks[block_idx]
             .annotations
-            .update_comment(comment_idx, author, text)
+            .update_comment(comment_idx, author, normalized)
         {
             return false;
         }

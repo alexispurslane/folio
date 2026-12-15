@@ -750,7 +750,7 @@ pub(super) fn view_status_timer_trigger<'a>(
     let mut inner = row![
         text(metrics)
             .size(11.5)
-            .color(crate::motion_widgets::rgba_scaled(
+            .color(kit::rgba_alpha(
                 if active { p.accent } else { p.muted_ink },
                 veil,
             )),

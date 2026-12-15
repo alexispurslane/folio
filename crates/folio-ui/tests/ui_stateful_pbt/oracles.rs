@@ -2134,29 +2134,46 @@ fn assert_doc_map_oracle_matches(
         );
     }
 
-    // Check collapsed-heading bijection with model on active doc.
-    let expected_collapsed_count = model
-        .active_doc()
-        .blocks
-        .iter()
-        .filter(|b| {
-            b.heading_level().is_some() && model.active_doc().collapsed_headings.contains(&b.uid)
+    // Check exact collapsed-heading BlockId set equality with model on active doc.
+    let active_doc_id = snap.active_doc_id.expect("active doc id");
+    let expected_collapsed_ids: BTreeSet<u64> = ctx
+        .block_id_oracle
+        .get(&active_doc_id)
+        .map(|bij| {
+            model
+                .active_doc()
+                .blocks
+                .iter()
+                .filter(|b| {
+                    b.heading_level().is_some()
+                        && model.active_doc().collapsed_headings.contains(&b.uid)
+                })
+                .map(|b| {
+                    *bij.uid_to_id.get(&b.uid).unwrap_or_else(|| {
+                        panic!(
+                            "step {step_idx} ({action:?}): collapsed heading uid {} missing from block_id_oracle",
+                            b.uid
+                        )
+                    })
+                })
+                .collect()
         })
-        .count();
+        .unwrap_or_default();
     let active_ids = app.active_doc_block_ids();
-    let live_collapsed_count = active_ids
+    let live_collapsed_ids: BTreeSet<u64> = active_ids
         .iter()
         .enumerate()
-        .filter(|&(i, id)| {
-            expected_full_blocks
+        .filter_map(|(i, id)| {
+            (expected_full_blocks
                 .get(i)
                 .is_some_and(|b| b.heading_level().is_some())
-                && collapsed_ids.contains(id)
+                && collapsed_ids.contains(id))
+            .then_some(*id)
         })
-        .count();
+        .collect();
     assert_eq!(
-        live_collapsed_count, expected_collapsed_count,
-        "step {step_idx} ({action:?}): active collapsed heading count diverged from model"
+        live_collapsed_ids, expected_collapsed_ids,
+        "step {step_idx} ({action:?}): active collapsed heading BlockId set diverged from model"
     );
 }
 

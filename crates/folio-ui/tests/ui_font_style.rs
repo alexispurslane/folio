@@ -135,3 +135,109 @@ fn iced_renders_bundled_inter_ui_font_upright_for_normal_and_slanted_for_italic(
         "kit::ui_font_mono() must render visible upright monospace ink, got {mono_shear:.2} px"
     );
 }
+
+#[test]
+fn icon_rasterization_fills_transparent_rgb_applies_alpha_and_normalizes_stroke_width() {
+    use folio_ui::icons;
+
+    let tint = Color::from_rgba(0.92, 0.91, 0.89, 0.5);
+    let expected_r = (tint.r * 255.0).round() as u8;
+    let expected_g = (tint.g * 255.0).round() as u8;
+    let expected_b = (tint.b * 255.0).round() as u8;
+
+    let (w, h, rgba) = icons::rasterize_icon_rgba(icons::CLOSE_SVG, 14.0, tint);
+    assert_eq!(w, 28);
+    assert_eq!(h, 28);
+
+    let mut saw_transparent = false;
+    let mut max_alpha = 0u8;
+    for chunk in rgba.as_chunks::<4>().0 {
+        if chunk[3] == 0 {
+            saw_transparent = true;
+        }
+        max_alpha = max_alpha.max(chunk[3]);
+        assert_eq!(
+            (chunk[0], chunk[1], chunk[2]),
+            (expected_r, expected_g, expected_b),
+            "every pixel (including alpha == 0) must carry tint RGB to prevent dark-theme bilinear fringing"
+        );
+    }
+    assert!(saw_transparent, "icon bitmap must include transparent background pixels");
+    assert!(
+        max_alpha > 0 && max_alpha <= 128,
+        "color.a = 0.5 must scale pixel alpha (got max_alpha = {max_alpha})"
+    );
+
+    let lucide_strokes: &[(&str, &[u8])] = &[
+        ("PLUS_SVG", icons::PLUS_SVG),
+        ("MINUS_SVG", icons::MINUS_SVG),
+        ("CLOSE_SVG", icons::CLOSE_SVG),
+        ("CHEVRON_UP_SVG", icons::CHEVRON_UP_SVG),
+        ("CHEVRON_DOWN_SVG", icons::CHEVRON_DOWN_SVG),
+        ("CHEVRON_RIGHT_SVG", icons::CHEVRON_RIGHT_SVG),
+        ("VOLUME_ON_SVG", icons::VOLUME_ON_SVG),
+        ("VOLUME_MUTE_SVG", icons::VOLUME_MUTE_SVG),
+        ("LINK_SVG", icons::LINK_SVG),
+    ];
+    for (name, bytes) in lucide_strokes {
+        let svg = std::str::from_utf8(bytes).expect("utf8 svg");
+        assert!(
+            svg.contains("stroke-width=\"1.75\""),
+            "{name} must normalize stroke-width to 1.75, got: {svg}"
+        );
+    }
+}
+
+#[test]
+fn kit_rgba_alpha_clamps_and_elevated_popover_surface_scales_shadow_for_dark_themes() {
+    use folio_ui::{PaperTheme, kit};
+
+    assert!(
+        kit::rgba_alpha([1.0, 0.5, 0.25, 0.8], 2.0).a <= 1.0,
+        "rgba_alpha must clamp alpha <= 1.0"
+    );
+    assert!(
+        kit::rgba_alpha([1.0, 0.5, 0.25, 0.8], -1.0).a >= 0.0,
+        "rgba_alpha must clamp alpha >= 0.0"
+    );
+
+    let light_shadow = kit::elevated_popover_surface(PaperTheme::PaperLight.palette()).shadow.color.a;
+    let sepia_shadow = kit::elevated_popover_surface(PaperTheme::WarmSepia.palette()).shadow.color.a;
+    let dark_shadow = kit::elevated_popover_surface(PaperTheme::DarkInk.palette()).shadow.color.a;
+    let oled_shadow = kit::elevated_popover_surface(PaperTheme::OledBlack.palette()).shadow.color.a;
+    assert!(
+        dark_shadow > light_shadow && oled_shadow > sepia_shadow,
+        "dark themes must use stronger popover shadow alpha (light={light_shadow}, dark={dark_shadow}, oled={oled_shadow})"
+    );
+}
+
+#[test]
+fn cli_arg_parser_stops_at_double_dash_and_rejects_unknown_flags() {
+    use folio_ui::{CliAction, parse_cli_args};
+    use std::path::PathBuf;
+
+    assert_eq!(parse_cli_args(["-V"]), Ok(CliAction::PrintVersion));
+    assert_eq!(parse_cli_args(["--version"]), Ok(CliAction::PrintVersion));
+    assert_eq!(parse_cli_args(["-h"]), Ok(CliAction::PrintHelp));
+    assert_eq!(parse_cli_args(["--help"]), Ok(CliAction::PrintHelp));
+    assert_eq!(
+        parse_cli_args(["a.md", "b.md"]),
+        Ok(CliAction::Run(vec![PathBuf::from("a.md"), PathBuf::from("b.md")]))
+    );
+    assert_eq!(
+        parse_cli_args(["--", "-h", "--unknown"]),
+        Ok(CliAction::Run(vec![
+            PathBuf::from("-h"),
+            PathBuf::from("--unknown"),
+        ]))
+    );
+    let err = parse_cli_args(["--unknown"]).expect_err("unknown flag before -- must fail");
+    assert!(
+        err.contains("--unknown") && err.contains("Usage"),
+        "error must name the unknown flag and print usage: {err}"
+    );
+    assert!(
+        parse_cli_args(["-v"]).is_err(),
+        "unrecognized short flag -v must fail with usage error"
+    );
+}

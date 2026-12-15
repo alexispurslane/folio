@@ -344,59 +344,71 @@ fn autocorrect_ghost_reveals_wavy_underline_and_highlight_while_completion_suppr
 }
 
 #[test]
-fn spelling_minimap_lays_out_word_pills_and_hit_tests_red_error_pills_and_blocks() {
-    use folio_ui::{MinimapHit, compute_minimap_layout, focused_issue_minimap_y, hit_test_minimap};
+fn spelling_document_map_lays_out_word_pills_and_hit_tests_red_error_pills_and_blocks() {
+    use folio_ui::{
+        DocumentMapHit, MatchAnchor, build_document_map, compute_document_map_layout,
+        focused_document_map_y, hit_test_document_map,
+    };
 
     let doc = DocumentBuffer::from_markdown(
         "# Philosophy\n\nThe philosohy of the world and hylomoprhism.\n\nThe phenomenology of the world.",
     );
     let cache = run_spell_worker(&doc);
-    let minimap = cache.minimap();
     let issues = cache.doc_issues();
     assert_eq!(issues.len(), 2, "expected philosohy and hylomoprhism");
 
-    let layout = compute_minimap_layout(&minimap, &issues, 320.0);
-    assert_eq!(layout.blocks.len(), 3);
+    let anchors: Vec<MatchAnchor> = issues
+        .iter()
+        .map(|i| MatchAnchor {
+            block_idx: i.block,
+            raw_range: i.raw_range.clone(),
+        })
+        .collect();
+    let data = build_document_map(&doc, &anchors, &HashMap::new());
+    let collapsed = BTreeSet::new();
+    let layout = compute_document_map_layout(&data, &collapsed, 320.0);
+    assert_eq!(layout.items.len(), 3);
     assert!(layout.total_height > 40.0);
 
-    let err_pills: Vec<_> = layout.pills.iter().filter(|p| p.is_error).collect();
+    let err_pills: Vec<_> = layout
+        .pills
+        .iter()
+        .filter(|p| p.match_idx.is_some())
+        .collect();
     assert_eq!(err_pills.len(), 2);
-    assert_eq!(err_pills[0].global_issue_idx, Some(0));
-    assert_eq!(err_pills[1].global_issue_idx, Some(1));
+    assert_eq!(err_pills[0].match_idx, Some(0));
+    assert_eq!(err_pills[1].match_idx, Some(1));
 
-    // Clicking center of the second red pill resolves directly to Issue(1).
+    // Clicking center of the second red pill resolves directly to Match(1).
     let p1 = err_pills[1];
     assert_eq!(
-        hit_test_minimap(&layout, p1.x + p1.width * 0.5, p1.y + p1.height * 0.5),
-        Some(MinimapHit::Issue(1))
+        hit_test_document_map(&layout, p1.x + p1.width * 0.5, p1.y + p1.height * 0.5, true),
+        Some(DocumentMapHit::Match(1))
     );
 
     // Clicking a clean word pill in block 2 resolves to Block(2).
-    let blk2 = layout.blocks[2];
+    let blk2 = &layout.items[2];
     let clean_pill = layout.pills[blk2.pill_start];
-    assert!(!clean_pill.is_error);
+    assert!(clean_pill.match_idx.is_none());
     assert_eq!(
-        hit_test_minimap(
+        hit_test_document_map(
             &layout,
             clean_pill.x + clean_pill.width * 0.5,
-            clean_pill.y + clean_pill.height * 0.5
+            clean_pill.y + clean_pill.height * 0.5,
+            true
         ),
-        Some(MinimapHit::Block(2))
+        Some(DocumentMapHit::Block(2))
     );
 
     assert_eq!(
-        focused_issue_minimap_y(&minimap, &issues, 1, 320.0),
+        focused_document_map_y(&data, &collapsed, 1, 320.0),
         Some(p1.y)
     );
-    assert_eq!(focused_issue_minimap_y(&minimap, &issues, 99, 320.0), None);
+    assert_eq!(focused_document_map_y(&data, &collapsed, 99, 320.0), None);
 
-    // Empty minimap and out-of-bounds clicks return None safely.
-    let empty_layout = compute_minimap_layout(&folio_spell::DocumentMinimap::default(), &[], 320.0);
-    assert!(empty_layout.blocks.is_empty());
-    assert!(empty_layout.total_height >= 96.0);
-    assert_eq!(hit_test_minimap(&empty_layout, 10.0, 10.0), None);
+    // Out-of-bounds clicks return None safely.
     assert_eq!(
-        hit_test_minimap(&layout, 10.0, layout.total_height + 200.0),
+        hit_test_document_map(&layout, 10.0, layout.total_height + 200.0, true),
         None
     );
 }
