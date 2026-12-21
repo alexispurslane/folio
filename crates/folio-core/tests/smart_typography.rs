@@ -80,15 +80,13 @@ fn enter_right_after_typing_three_hyphens_makes_a_divider_despite_the_smart_em_d
 }
 
 #[test]
-fn an_em_dash_paragraph_typed_as_hyphens_but_not_followed_by_enter_stays_prose() {
-    // Given `---` typed and then a word, so the em dash opens a line of dialogue
+fn an_em_dash_followed_by_text_or_after_moving_away_stays_prose() {
+    // Given `---` typed and immediately followed by a word (no space, e.g. Spanish dialogue)
     let mut doc = DocumentBuffer::from_blocks(vec![BlockData::text("")]);
     let mut session = EditorSession::new();
-    type_chars(&mut session, &mut doc, "--- Hola", true);
-    // When the user presses Enter at the end
+    type_chars(&mut session, &mut doc, "---Hola", true);
     let _ = session.execute(&mut doc, EditorCommand::InsertNewline);
-    // Then the paragraph keeps its em dash and splits normally
-    assert_eq!(doc.block_text(0), "\u{2014} Hola");
+    assert_eq!(doc.block_text(0), "\u{2014}Hola");
     assert!(matches!(doc.block(0).data, BlockData::Text { .. }));
 
     // Given a lone em dash whose smart replacement is no longer live (the caret moved away)
@@ -97,10 +95,9 @@ fn an_em_dash_paragraph_typed_as_hyphens_but_not_followed_by_enter_stays_prose()
     type_chars(&mut session2, &mut doc2, "---", true);
     let _ = session2.execute(&mut doc2, EditorCommand::BackwardChar);
     let _ = session2.execute(&mut doc2, EditorCommand::ForwardChar);
-    // When the user presses Enter
-    let _ = session2.execute(&mut doc2, EditorCommand::InsertNewline);
-    // Then the em dash is kept as prose
-    assert_eq!(doc2.block_text(0), "\u{2014}");
+    // When the user presses Space or Enter, the em dash stays prose
+    session2.insert_typed_text(&mut doc2, " ", true);
+    assert_eq!(doc2.block_text(0), "\u{2014} ");
     assert!(matches!(doc2.block(0).data, BlockData::Text { .. }));
 }
 
@@ -267,4 +264,53 @@ proptest! {
 
         prop_assert_eq!(doc_typed.block_text(0), doc_raw.block_text(0));
     }
+}
+
+#[test]
+fn standalone_emdash_from_three_dashes_plus_space_becomes_a_divider_immediately() {
+    for smart_quotes in [true, false] {
+        // Given an empty Text block
+        let mut doc = DocumentBuffer::from_blocks(vec![BlockData::text("")]);
+        let mut session = EditorSession::new();
+        let orig_id = doc.block(0).id;
+
+        // When the user types `---` followed by Space
+        type_chars(&mut session, &mut doc, "--- ", smart_quotes);
+
+        // Then block 0 becomes a Divider (preserving its durable BlockId) and the caret sits in a
+        // fresh empty Text block right below it, without waiting for Enter.
+        assert_eq!(
+            doc.block(0).data,
+            BlockData::Divider,
+            "typing `--- ` (smart_quotes={smart_quotes}) must create a Divider immediately"
+        );
+        assert_eq!(doc.block(0).id, orig_id);
+        assert_eq!(doc.block_count(), 2);
+        assert_eq!(doc.block(1).data, BlockData::text(""));
+        assert_eq!(session.cursor, DocPos::new(1, 0));
+        doc.check_invariants();
+    }
+}
+
+#[test]
+fn literal_pasted_or_non_standalone_emdash_plus_space_stays_prose() {
+    // 1. Pasted/literal Unicode em-dash at byte 0 + Space (dialogue dash) stays prose.
+    let mut doc = DocumentBuffer::from_blocks(vec![BlockData::text("\u{2014}")]);
+    let mut session = EditorSession::new();
+    session.cursor = DocPos::new(0, "\u{2014}".len());
+    session.insert_typed_text(&mut doc, " ", true);
+    assert_eq!(doc.block(0).data, BlockData::text("\u{2014} "));
+
+    // 2. Three dashes after other words + Space stays an em-dash in prose.
+    let mut mid_doc = DocumentBuffer::from_blocks(vec![BlockData::text("")]);
+    let mut mid_session = EditorSession::new();
+    type_chars(&mut mid_session, &mut mid_doc, "Wait--- ", true);
+    assert_eq!(mid_doc.block(0).data, BlockData::text("Wait\u{2014} "));
+
+    // 3. Three dashes at byte 0 when trailing text already follows in the block stays prose.
+    let mut tail_doc = DocumentBuffer::from_blocks(vec![BlockData::text("hello")]);
+    let mut tail_session = EditorSession::new();
+    tail_session.cursor = DocPos::new(0, 0);
+    type_chars(&mut tail_session, &mut tail_doc, "--- ", true);
+    assert_eq!(tail_doc.block(0).data, BlockData::text("\u{2014} hello"));
 }

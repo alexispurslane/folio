@@ -424,21 +424,7 @@ impl DocumentBuffer {
         let owned = data.editable_text();
         let shortcut = classify_enter_shortcut(data, &owned)?;
         Some(match shortcut {
-            EnterShortcut::Divider => {
-                let id = self.block(block_idx).id;
-                self.splice_blocks_with_undo(SpliceBlocksOp {
-                    start: block_idx,
-                    remove_count: 1,
-                    inserted: vec![
-                        SpliceEntry::preserve(id, BlockData::Divider),
-                        SpliceEntry::fresh(BlockData::Text {
-                            text: BlockText::new(),
-                        }),
-                    ],
-                    cursor_before: pos,
-                    cursor_after: DocPos::new(block_idx + 1, 0),
-                })
-            }
+            EnterShortcut::Divider => self.convert_block_to_divider_with_next_text(block_idx, pos),
             EnterShortcut::Latex => self.replace_block_data_with_undo(
                 block_idx,
                 BlockData::Latex {
@@ -772,13 +758,54 @@ impl DocumentBuffer {
         }
     }
 
+    fn convert_block_to_divider_with_next_text(
+        &mut self,
+        block_idx: usize,
+        pos: DocPos,
+    ) -> EditOutcome {
+        let id = self.block(block_idx).id;
+        self.splice_blocks_with_undo(SpliceBlocksOp {
+            start: block_idx,
+            remove_count: 1,
+            inserted: vec![
+                SpliceEntry::preserve(id, BlockData::Divider),
+                SpliceEntry::fresh(BlockData::Text {
+                    text: BlockText::new(),
+                }),
+            ],
+            cursor_before: pos,
+            cursor_after: DocPos::new(block_idx + 1, 0),
+        })
+    }
+
     /// Auto-converts Markdown block prefixes (`# `..`###### `, `- `, `* `, `+ `, `1. `, `> `,
-    /// GFM callout markers `[!NOTE] `..`[!CAUTION] ` inside `Quote`, and `> [!NOTE] ` / `!note `
-    /// in `Text`) immediately after typing a space.
+    /// `--- `, GFM callout markers `[!NOTE] `..`[!CAUTION] ` inside `Quote`, and `> [!NOTE] ` /
+    /// `!note ` in `Text`) immediately after typing a space.
     pub fn try_markdown_prefix_shortcut(&mut self, pos: DocPos) -> Option<EditOutcome> {
+        self.try_markdown_prefix_shortcut_with_emdash_divider(pos, false)
+    }
+
+    /// Same as [`Self::try_markdown_prefix_shortcut`], additionally converting a standalone
+    /// `\u{2014} ` in a `Text` block into a `Divider` when `emdash_from_three_dashes` is `true`
+    /// (the em-dash came from typing `---` alone at byte 0).
+    pub fn try_markdown_prefix_shortcut_with_emdash_divider(
+        &mut self,
+        pos: DocPos,
+        emdash_from_three_dashes: bool,
+    ) -> Option<EditOutcome> {
         let pos = self.clamp_pos(pos);
         if pos.offset > 16 || self.block(pos.block).transclusion_id.is_some() {
             return None;
+        }
+        if let BlockData::Text { text } = &self.block(pos.block).data
+            && pos.offset == text.len_bytes()
+        {
+            let full = text.as_cow();
+            let is_divider = full.as_ref() == "--- "
+                || (emdash_from_three_dashes && full.as_ref() == "\u{2014} ");
+            if is_divider {
+                return Some(self.convert_block_to_divider_with_next_text(pos.block, pos));
+            }
         }
         if let Some(outcome) = self.try_scene_heading_prefix_shortcut(pos) {
             return Some(outcome);

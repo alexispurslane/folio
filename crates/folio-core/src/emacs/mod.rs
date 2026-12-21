@@ -264,8 +264,17 @@ impl EditorSession {
     }
 
     /// Inserts UTF-8 text at the cursor, replacing any active selection and running Markdown
-    /// block-prefix shortcuts (`# `, `- `, `1. `, `> `) when typing a space in a `Text` block.
+    /// block-prefix shortcuts (`# `, `- `, `1. `, `> `, `--- `) when typing a space in a `Text` block.
     pub fn insert_text(&mut self, doc: &mut DocumentBuffer, text: &str) {
+        let emdash_from_three_dashes = if text == " " {
+            self.take_live_smart_replacement(doc).is_some_and(|sr| {
+                sr.revert_to == "---"
+                    && sr.range.start == 0
+                    && sr.range.end == doc.block_text_len(sr.block)
+            })
+        } else {
+            false
+        };
         self.isearch = None;
         self.last_was_kill = false;
         self.last_yank_range = None;
@@ -278,7 +287,10 @@ impl EditorSession {
         self.clear_selection();
 
         if text == " "
-            && let Some(conv) = doc.try_markdown_prefix_shortcut(self.cursor)
+            && let Some(conv) = doc.try_markdown_prefix_shortcut_with_emdash_divider(
+                self.cursor,
+                emdash_from_three_dashes,
+            )
         {
             self.cursor = conv.new_cursor;
         } else if text == "("

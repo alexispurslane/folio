@@ -321,21 +321,33 @@ fn execute_position_and_select(
             }
         }
         SelectMotionKind::MetaShiftWordForward => {
-            app.dispatch_editor_key_stroke(KeyStroke::new(
-                Key::ArrowRight,
-                Modifiers::CTRL | Modifiers::SHIFT,
-            ));
-            let via_ctrl_right = app.active_tab_cursor_and_mark();
-            app.set_active_cursor_and_mark(anchor, None);
-            app.dispatch_editor_key_stroke(KeyStroke::new(
-                Key::Char('F'),
-                Modifiers::ALT | Modifiers::SHIFT,
-            ));
-            assert_eq!(
-                app.active_tab_cursor_and_mark(),
-                via_ctrl_right,
-                "Alt+Shift+F must select exactly what Ctrl+Shift+Right selects"
-            );
+            if model.settings.keymap_mode == KeymapMode::Emacs {
+                app.dispatch_editor_key_stroke(KeyStroke::new(
+                    Key::ArrowRight,
+                    Modifiers::CTRL | Modifiers::SHIFT,
+                ));
+                let via_ctrl_right = app.active_tab_cursor_and_mark();
+                app.set_active_cursor_and_mark(anchor, None);
+                app.dispatch_editor_key_stroke(KeyStroke::new(
+                    Key::Char('F'),
+                    Modifiers::ALT | Modifiers::SHIFT,
+                ));
+                assert_eq!(
+                    app.active_tab_cursor_and_mark(),
+                    via_ctrl_right,
+                    "Alt+Shift+F must select exactly what Ctrl+Shift+Right selects in Emacs mode"
+                );
+            } else {
+                app.dispatch_editor_key_stroke(KeyStroke::new(
+                    Key::Char('F'),
+                    Modifiers::ALT | Modifiers::SHIFT,
+                ));
+                assert_eq!(
+                    app.active_tab_cursor_and_mark(),
+                    Some((anchor, None)),
+                    "Alt+Shift+F must be unhandled in pure CUA mode"
+                );
+            }
         }
         SelectMotionKind::SetMarkForwardWord => {
             if model.settings.keymap_mode == KeymapMode::Emacs {
@@ -381,6 +393,9 @@ fn execute_kill_line(
     tree_cur: DocPos,
     cur: DocPos,
 ) {
+    if model.settings.keymap_mode != KeymapMode::Emacs {
+        return;
+    }
     let doc_id = model.active_doc_id();
     let blk = &model.active_doc().blocks[cur.block];
     let text_len = blk.text.len();
@@ -900,22 +915,26 @@ pub fn execute_markdown_and_raw_action(
                 .block;
             let tree_new_idx = model.logical_to_tree_block_idx(new_idx);
             if *via_keys {
-                // The typed ASCII source decides the Enter shortcut even when smart dashes
-                // rewrote `---` into an em dash on screen.
+                // Typing `---` + Space converts immediately into a Divider even when smart dashes
+                // rewrote `---` into an em-dash; other Enter triggers fire on Enter.
                 app.set_active_cursor_and_mark(DocPos::new(tree_new_idx, 0), None);
                 for ch in trigger_str.chars() {
                     app.dispatch_editor_key_stroke(KeyStroke::plain(ch));
                 }
+                let final_key = if trigger_str == "---" {
+                    Key::Space
+                } else {
+                    Key::Enter
+                };
+                app.dispatch_editor_key_stroke(KeyStroke::new(final_key, Modifiers::NONE));
             } else {
                 app.type_in_block_at(tree_new_idx, 0, trigger_str);
+                app.set_active_cursor_and_mark(DocPos::new(tree_new_idx, trigger_str.len()), None);
+                app.dispatch_editor_key_stroke(KeyStroke::new(Key::Enter, Modifiers::NONE));
             }
             model
                 .active_doc_mut()
                 .type_in_block(new_idx, 0, trigger_str);
-            if !*via_keys {
-                app.set_active_cursor_and_mark(DocPos::new(tree_new_idx, trigger_str.len()), None);
-            }
-            app.dispatch_editor_key_stroke(KeyStroke::new(Key::Enter, Modifiers::NONE));
             let _ = model
                 .active_doc_mut()
                 .press_enter(new_idx, trigger_str.len());
