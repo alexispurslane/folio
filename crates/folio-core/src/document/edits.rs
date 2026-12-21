@@ -408,83 +408,61 @@ impl DocumentBuffer {
         })
     }
 
+    /// Returns `true` when pressing `Enter` in block `block_idx` would fire a Markdown block
+    /// shortcut if the block's text were `text` (for example `---` becoming a Divider).
+    pub fn enter_shortcut_matches_text(&self, block_idx: usize, text: &str) -> bool {
+        block_idx < self.block_count()
+            && classify_enter_shortcut(&self.block(block_idx).data, text).is_some()
+    }
+
     fn try_enter_block_shortcut(
         &mut self,
         block_idx: usize,
         data: &BlockData,
         pos: DocPos,
     ) -> Option<EditOutcome> {
-        match data {
-            BlockData::Text { text } if text.len_bytes() <= 64 => {
-                let owned = text.to_string();
-                let trimmed = owned.trim();
-                if trimmed == "---" || trimmed == "***" || trimmed == "___" {
-                    let id = self.block(block_idx).id;
-                    return Some(self.splice_blocks_with_undo(SpliceBlocksOp {
-                        start: block_idx,
-                        remove_count: 1,
-                        inserted: vec![
-                            SpliceEntry::preserve(id, BlockData::Divider),
-                            SpliceEntry::fresh(BlockData::Text {
-                                text: BlockText::new(),
-                            }),
-                        ],
-                        cursor_before: pos,
-                        cursor_after: DocPos::new(block_idx + 1, 0),
-                    }));
-                }
-                if trimmed == "$$" {
-                    return Some(self.replace_block_data_with_undo(
-                        block_idx,
-                        BlockData::Latex {
-                            tex: BlockText::new(),
-                        },
-                        pos,
-                        DocPos::new(block_idx, 0),
-                    ));
-                }
-                if let Some(rest) = trimmed.strip_prefix("```")
-                    && !rest.contains('`')
-                {
-                    return Some(self.replace_block_data_with_undo(
-                        block_idx,
-                        BlockData::Code {
-                            language: rest.trim().to_owned(),
-                            code: BlockText::new(),
-                        },
-                        pos,
-                        DocPos::new(block_idx, 0),
-                    ));
-                }
-                if let Some(after_gt) = trimmed.strip_prefix('>')
-                    && let Some((kind, rest)) = parse_gfm_callout_marker(after_gt)
-                {
-                    return Some(self.replace_block_data_with_undo(
-                        block_idx,
-                        BlockData::callout(kind, rest),
-                        pos,
-                        DocPos::new(block_idx, rest.len()),
-                    ));
-                }
-                None
+        let owned = data.editable_text();
+        let shortcut = classify_enter_shortcut(data, &owned)?;
+        Some(match shortcut {
+            EnterShortcut::Divider => {
+                let id = self.block(block_idx).id;
+                self.splice_blocks_with_undo(SpliceBlocksOp {
+                    start: block_idx,
+                    remove_count: 1,
+                    inserted: vec![
+                        SpliceEntry::preserve(id, BlockData::Divider),
+                        SpliceEntry::fresh(BlockData::Text {
+                            text: BlockText::new(),
+                        }),
+                    ],
+                    cursor_before: pos,
+                    cursor_after: DocPos::new(block_idx + 1, 0),
+                })
             }
-            BlockData::Quote { text } if text.len_bytes() <= 32 => {
-                let owned = text.to_string();
-                let trimmed = owned.trim();
-                if let Some((kind, rest)) = parse_gfm_callout_marker(trimmed)
-                    && rest.is_empty()
-                {
-                    return Some(self.replace_block_data_with_undo(
-                        block_idx,
-                        BlockData::callout(kind, ""),
-                        pos,
-                        DocPos::new(block_idx, 0),
-                    ));
-                }
-                None
-            }
-            _ => None,
-        }
+            EnterShortcut::Latex => self.replace_block_data_with_undo(
+                block_idx,
+                BlockData::Latex {
+                    tex: BlockText::new(),
+                },
+                pos,
+                DocPos::new(block_idx, 0),
+            ),
+            EnterShortcut::Code { language } => self.replace_block_data_with_undo(
+                block_idx,
+                BlockData::Code {
+                    language: language.to_owned(),
+                    code: BlockText::new(),
+                },
+                pos,
+                DocPos::new(block_idx, 0),
+            ),
+            EnterShortcut::Callout { kind, rest } => self.replace_block_data_with_undo(
+                block_idx,
+                BlockData::callout(kind, rest),
+                pos,
+                DocPos::new(block_idx, rest.len()),
+            ),
+        })
     }
 
     pub fn exit_block_below(&mut self, pos: DocPos) -> EditOutcome {
@@ -1259,5 +1237,44 @@ fn match_text_prefix_shortcut(prefix: &str) -> Option<(BlockType, usize)> {
             }
             None
         }
+    }
+}
+
+/// The block that a Markdown `Enter` shortcut turns a short `Text` or `Quote` block into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnterShortcut<'a> {
+    Divider,
+    Latex,
+    Code { language: &'a str },
+    Callout { kind: CalloutKind, rest: &'a str },
+}
+
+/// Classifies which `Enter` shortcut a block of kind `data` with text `text` fires, if any.
+/// Pure, so callers can ask about a hypothetical text (the ASCII source of a smart dash).
+fn classify_enter_shortcut<'a>(data: &BlockData, text: &'a str) -> Option<EnterShortcut<'a>> {
+    let trimmed = text.trim();
+    match data {
+        BlockData::Text { .. } if text.len() <= 64 => {
+            if matches!(trimmed, "---" | "***" | "___") {
+                return Some(EnterShortcut::Divider);
+            }
+            if trimmed == "$$" {
+                return Some(EnterShortcut::Latex);
+            }
+            if let Some(rest) = trimmed.strip_prefix("```")
+                && !rest.contains('`')
+            {
+                return Some(EnterShortcut::Code {
+                    language: rest.trim(),
+                });
+            }
+            let (kind, rest) = parse_gfm_callout_marker(trimmed.strip_prefix('>')?)?;
+            Some(EnterShortcut::Callout { kind, rest })
+        }
+        BlockData::Quote { .. } if text.len() <= 32 => {
+            let (kind, rest) = parse_gfm_callout_marker(trimmed)?;
+            rest.is_empty().then_some(EnterShortcut::Callout { kind, rest })
+        }
+        _ => None,
     }
 }

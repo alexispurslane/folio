@@ -7462,3 +7462,59 @@ fn emacs_undo_restoring_replaced_transclusion_resolves_pending_slot_via_writebac
 
 
 
+
+#[test]
+fn emacs_mode_lets_ctrl_shift_f_and_b_reach_the_editor_as_shift_select_motions() {
+    use folio_core::KeymapMode;
+    use folio_ui::app::{
+        ShortcutContext, ShortcutDispatch, ShortcutOverlayState, map_global_shortcut,
+    };
+    use iced::keyboard::key::{Code, Physical};
+    use iced::{Event, keyboard};
+
+    let press = |c: &str, code: Code, modifiers: keyboard::Modifiers| {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character(c.into()),
+            modified_key: keyboard::Key::Character(c.into()),
+            physical_key: Physical::Code(code),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        })
+    };
+    let ctx = |keymap_mode| ShortcutContext {
+        keymap_mode,
+        overlay: ShortcutOverlayState::None,
+    };
+    let ctrl_shift = keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT;
+    let ctrl_shift_f = press("f", Code::KeyF, ctrl_shift);
+    let ctrl_shift_b = press("b", Code::KeyB, ctrl_shift);
+
+    // Emacs: both chords pass through to the keymap (shift-select forward/backward-char).
+    for ev in [&ctrl_shift_f, &ctrl_shift_b] {
+        assert!(
+            matches!(map_global_shortcut(ev, ctx(KeymapMode::Emacs)), ShortcutDispatch::PassThrough),
+            "Emacs mode must not intercept {ev:?}"
+        );
+    }
+    // Hybrid CUA: the chords keep Find and the workbench toggle.
+    assert!(matches!(
+        map_global_shortcut(&ctrl_shift_f, ctx(KeymapMode::Cua)),
+        ShortcutDispatch::Intercept(Message::OpenSearchPanel { replace: false })
+    ));
+    assert!(matches!(
+        map_global_shortcut(&ctrl_shift_b, ctx(KeymapMode::Cua)),
+        ShortcutDispatch::Intercept(Message::ToggleWorkbench)
+    ));
+    // Super/Cmd+Shift+B still toggles the workbench in Emacs mode.
+    let super_shift_b = press(
+        "b",
+        Code::KeyB,
+        keyboard::Modifiers::LOGO | keyboard::Modifiers::SHIFT,
+    );
+    assert!(matches!(
+        map_global_shortcut(&super_shift_b, ctx(KeymapMode::Emacs)),
+        ShortcutDispatch::Intercept(Message::ToggleWorkbench)
+    ));
+}

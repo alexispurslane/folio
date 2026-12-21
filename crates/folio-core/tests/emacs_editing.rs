@@ -180,6 +180,164 @@ fn cua_mode_supports_copy_paste_undo_redo_and_shift_word_select() {
     session.check_invariants(&doc);
 }
 
+fn selected_text(session: &EditorSession, doc: &DocumentBuffer) -> Option<String> {
+    session.selection().map(|sel| doc.extract_range_text(sel))
+}
+
+#[test]
+fn emacs_ctrl_shift_and_meta_shift_motions_extend_a_transient_selection() {
+    // Given an Emacs-mode session at the start of a two-block document
+    let mut doc = DocumentBuffer::from_markdown("Alpha beta gamma\n\nSecond block");
+    let mut session = EditorSession::new();
+    let mut km = KeymapDispatcher::new(KeymapMode::Emacs);
+    let cs = |c: char| KeyStroke::new(Key::Char(c), Modifiers::CTRL | Modifiers::SHIFT);
+    let ms = |c: char| KeyStroke::new(Key::Char(c), Modifiers::ALT | Modifiers::SHIFT);
+
+    // When C-S-f moves forward three times, Then the moved-over text is selected
+    for _ in 0..3 {
+        run_key(&mut km, &mut session, &mut doc, cs('f'));
+    }
+    assert_eq!(selected_text(&session, &doc).as_deref(), Some("Alp"));
+
+    // C-S-b shrinks the same selection from the moving end
+    run_key(&mut km, &mut session, &mut doc, cs('b'));
+    assert_eq!(selected_text(&session, &doc).as_deref(), Some("Al"));
+
+    // C-S-e extends to the end of the line, C-S-a back to its start (empty selection)
+    run_key(&mut km, &mut session, &mut doc, cs('e'));
+    assert_eq!(
+        selected_text(&session, &doc).as_deref(),
+        Some("Alpha beta gamma")
+    );
+    run_key(&mut km, &mut session, &mut doc, cs('a'));
+    assert_eq!(session.cursor, DocPos::new(0, 0));
+    assert!(session.selection().is_none());
+
+    // M-S-f extends by words, M-S-b retracts by words
+    run_key(&mut km, &mut session, &mut doc, ms('f'));
+    run_key(&mut km, &mut session, &mut doc, ms('f'));
+    assert_eq!(selected_text(&session, &doc).as_deref(), Some("Alpha beta"));
+    run_key(&mut km, &mut session, &mut doc, ms('b'));
+    assert_eq!(selected_text(&session, &doc).as_deref(), Some("Alpha "));
+
+    // C-S-n extends the selection into the next block
+    run_key(&mut km, &mut session, &mut doc, cs('n'));
+    assert_eq!(session.cursor.block, 1);
+    assert_eq!(session.mark, Some(DocPos::new(0, 0)));
+    // C-S-p brings the moving end back into the first block, keeping the anchor
+    run_key(&mut km, &mut session, &mut doc, cs('p'));
+    assert_eq!(session.cursor.block, 0);
+    assert_eq!(session.mark, Some(DocPos::new(0, 0)));
+
+    // The selection is transient: an unshifted motion collapses it
+    run_key(&mut km, &mut session, &mut doc, KeyStroke::ctrl('f'));
+    assert!(session.selection().is_none());
+    session.check_invariants(&doc);
+}
+
+#[test]
+fn emacs_ctrl_shift_motions_extend_an_explicit_mark_without_dropping_it() {
+    // Given an explicit C-SPC mark
+    let mut doc = DocumentBuffer::from_markdown("Alpha beta");
+    let mut session = EditorSession::new();
+    let mut km = KeymapDispatcher::new(KeymapMode::Emacs);
+    session.cursor = DocPos::new(0, 6);
+    run_key(&mut km, &mut session, &mut doc, KeyStroke::new(Key::Space, Modifiers::CTRL));
+    // When the user extends with C-S-e
+    run_key(
+        &mut km,
+        &mut session,
+        &mut doc,
+        KeyStroke::new(Key::Char('e'), Modifiers::CTRL | Modifiers::SHIFT),
+    );
+    // Then the region runs from the explicit mark to the line end
+    assert_eq!(selected_text(&session, &doc).as_deref(), Some("beta"));
+    session.check_invariants(&doc);
+}
+
+#[test]
+fn hybrid_cua_ctrl_shift_emacs_motions_select_where_no_cua_shortcut_claims_the_chord() {
+    let mut doc = DocumentBuffer::from_markdown("Alpha beta gamma\n\nSecond block");
+    let mut session = EditorSession::new();
+    let mut km = KeymapDispatcher::new(KeymapMode::Cua);
+    let cs = |c: char| KeyStroke::new(Key::Char(c), Modifiers::CTRL | Modifiers::SHIFT);
+
+    session.cursor = DocPos::new(0, 6);
+    run_key(&mut km, &mut session, &mut doc, cs('e'));
+    assert_eq!(selected_text(&session, &doc).as_deref(), Some("beta gamma"));
+
+    run_key(&mut km, &mut session, &mut doc, cs('n'));
+    assert_eq!(session.cursor.block, 1);
+    assert_eq!(session.mark, Some(DocPos::new(0, 6)));
+
+    session.clear_selection();
+    session.cursor = DocPos::new(0, 0);
+    run_key(
+        &mut km,
+        &mut session,
+        &mut doc,
+        KeyStroke::new(Key::Char('f'), Modifiers::ALT | Modifiers::SHIFT),
+    );
+    assert_eq!(selected_text(&session, &doc).as_deref(), Some("Alpha"));
+
+    // CUA shortcuts keep their chords.
+    assert_eq!(
+        km.dispatch(cs('f')),
+        KeyOutcome::Command(folio_core::EditorCommand::OpenFindPanel)
+    );
+    assert_eq!(
+        km.dispatch(cs('p')),
+        KeyOutcome::Command(folio_core::EditorCommand::OpenCommandPalette)
+    );
+    assert_eq!(
+        km.dispatch(cs('a')),
+        KeyOutcome::Command(folio_core::EditorCommand::MarkWholeBuffer)
+    );
+    // Ctrl+Shift+B is the global workbench toggle in Hybrid CUA, so the keymap never selects.
+    assert_ne!(
+        km.dispatch(cs('b')),
+        KeyOutcome::Command(folio_core::EditorCommand::SelectBackwardChar)
+    );
+    session.check_invariants(&doc);
+}
+
+#[test]
+fn emacs_c_c_w_toggles_the_workbench_since_ctrl_shift_b_now_selects() {
+    let mut em = KeymapDispatcher::new(KeymapMode::Emacs);
+    assert_eq!(
+        em.dispatch(KeyStroke::ctrl('c')),
+        KeyOutcome::PendingPrefix(folio_core::KeyPrefix::CtrlC)
+    );
+    assert_eq!(
+        em.dispatch(KeyStroke::plain('w')),
+        KeyOutcome::Command(folio_core::EditorCommand::ToggleWorkbench)
+    );
+    assert_eq!(
+        em.dispatch(KeyStroke::new(Key::Char('B'), Modifiers::CTRL | Modifiers::SHIFT)),
+        KeyOutcome::Command(folio_core::EditorCommand::SelectBackwardChar)
+    );
+}
+
+#[test]
+fn ctrl_shift_k_opens_the_link_editor_in_both_keymaps_and_ctrl_k_still_kills() {
+    for mode in [KeymapMode::Cua, KeymapMode::Emacs] {
+        let mut km = KeymapDispatcher::new(mode);
+        assert_eq!(
+            km.dispatch(KeyStroke::new(
+                Key::Char('K'),
+                Modifiers::CTRL | Modifiers::SHIFT
+            )),
+            KeyOutcome::Command(folio_core::EditorCommand::OpenLinkEditor),
+            "Ctrl+Shift+K must open the link editor in {mode:?}"
+        );
+        assert_eq!(
+            km.dispatch(KeyStroke::ctrl('k')),
+            KeyOutcome::Command(folio_core::EditorCommand::KillLine),
+            "Ctrl+K must stay KillLine in {mode:?}"
+        );
+    }
+}
+
 #[test]
 fn cua_mode_supports_emacs_basic_line_motion_and_killing() {
     let mut doc = DocumentBuffer::from_markdown("Alpha beta\n\nGamma delta");
@@ -339,8 +497,8 @@ fn command_palette_binds_ctrl_shift_p_in_cua_and_alt_x_in_emacs() {
     );
     assert_eq!(
         em.dispatch(KeyStroke::new(Key::Char('p'), ctrl_shift)),
-        KeyOutcome::Command(folio_core::EditorCommand::PreviousLine),
-        "Ctrl+Shift+P must stay PreviousLine in Emacs mode"
+        KeyOutcome::Command(folio_core::EditorCommand::SelectPreviousLine),
+        "Ctrl+Shift+P must be shift-select previous-line (not the palette) in Emacs mode"
     );
 }
 

@@ -7,7 +7,7 @@ use crate::doc_widget::{LiveTabModel, UnclampedPin};
 use crate::icons;
 use crate::kit;
 use crate::workspace::PaneId;
-use folio_core::{ActiveInlineFormats, InlineFormatKind};
+use folio_core::{ActiveInlineFormats, DocPos, InlineFormatKind, word_range_at};
 use folio_typo::Rect;
 use iced::widget::{Id, button, column, container, opaque, row, text};
 use iced::{Alignment, Element, Length, Task};
@@ -169,6 +169,47 @@ impl FolioApp {
             left_w,
             top_h,
         )
+    }
+
+    /// `Ctrl+Shift+K`: opens the link editor on the current prose selection. With no selection,
+    /// first selects the word at the caret; with no word there, does nothing.
+    pub(super) fn open_link_editor_from_shortcut(&mut self, pane_id: PaneId) -> Task<Message> {
+        if pane_id != self.workspace.focused_pane {
+            return Task::none();
+        }
+        if let Some(tab) = self.active_tab_model_mut()
+            && tab.session.selection().is_none()
+        {
+            let cursor = tab.session.cursor;
+            let word = tab.doc.read(|doc| {
+                if cursor.block >= doc.block_count()
+                    || !doc.block(cursor.block).data.supports_inline_markdown()
+                {
+                    return None;
+                }
+                let text = doc.block_text(cursor.block);
+                let range = word_range_at(&text, cursor.offset);
+                let is_word = text[range.clone()]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_');
+                is_word.then_some(range)
+            });
+            let Some(range) = word else {
+                return Task::none();
+            };
+            tab.session.mark = Some(DocPos::new(cursor.block, range.start));
+            tab.session.mark_from_shift = true;
+            tab.session.cursor = DocPos::new(cursor.block, range.end);
+        }
+        let eligible = self
+            .active_tab_model()
+            .and_then(|tab| self.active_selection_for_toolbar(pane_id, tab))
+            .is_some();
+        if !eligible {
+            return Task::none();
+        }
+        self.update_selection_format(SelectionFormatAction::OpenLinkEditor)
     }
 
     pub(super) fn sync_selection_toolbar_on_change(&mut self) {

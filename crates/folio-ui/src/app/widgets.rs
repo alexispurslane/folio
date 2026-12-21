@@ -483,7 +483,7 @@ fn classify_key_press(press: &KeyPressView<'_>, ctx: ShortcutContext) -> Shortcu
     if let Some(dispatch) = map_global_unicode_shortcut(press) {
         return dispatch;
     }
-    if let Some(dispatch) = map_global_workbench_shortcut(press) {
+    if let Some(dispatch) = map_global_workbench_shortcut(press, ctx.keymap_mode) {
         return dispatch;
     }
     map_global_search_shortcut(press, ctx.keymap_mode).unwrap_or(ShortcutDispatch::PassThrough)
@@ -774,8 +774,13 @@ fn matches_ascii_letter(press: &KeyPressView<'_>, target: char, code: keyboard::
         && matches!(press.physical_key, keyboard::key::Physical::Code(c) if c == code)
 }
 
-fn map_global_workbench_shortcut(press: &KeyPressView<'_>) -> Option<ShortcutDispatch> {
-    if (press.modifiers.control() || press.modifiers.logo())
+/// `Ctrl+Shift+B` (or `Cmd+Shift+B`) toggles the workbench. Emacs mode keeps `Ctrl+Shift+B` for
+/// shift-select backward-char and toggles the workbench with `Super+Shift+B` or `C-c w`.
+fn map_global_workbench_shortcut(
+    press: &KeyPressView<'_>,
+    keymap_mode: KeymapMode,
+) -> Option<ShortcutDispatch> {
+    if ((press.modifiers.control() && keymap_mode == KeymapMode::Cua) || press.modifiers.logo())
         && press.modifiers.shift()
         && !press.modifiers.alt()
         && matches_ascii_letter(press, 'b', keyboard::key::Code::KeyB)
@@ -961,7 +966,9 @@ fn map_global_search_shortcut(
     if !(press.modifiers.control() || press.modifiers.logo()) || press.modifiers.alt() {
         return None;
     }
+    // Emacs mode keeps Ctrl+Shift+F for shift-select forward-char; Cmd+Shift+F still finds.
     let replace = if press.modifiers.shift()
+        && (keymap_mode == KeymapMode::Cua || press.modifiers.logo())
         && matches_ascii_letter(press, 'f', keyboard::key::Code::KeyF)
     {
         false

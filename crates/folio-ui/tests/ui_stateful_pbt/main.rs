@@ -264,6 +264,7 @@ fn regression_press_enter_at_start_and_palette_turn_into_keep_search_ignore_orac
         UiAction::TriggerEnterBlockShortcut {
             block_slot: 1,
             trigger_idx: 1,
+            via_keys: false,
         },
         UiAction::PressEnter {
             block_slot: 3,

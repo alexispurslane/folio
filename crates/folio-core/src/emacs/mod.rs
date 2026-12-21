@@ -391,7 +391,10 @@ impl EditorSession {
         if !is_yank_cmd {
             self.last_yank_range = None;
         }
-        if cmd != EditorCommand::DeleteBackwardChar {
+        if !matches!(
+            cmd,
+            EditorCommand::DeleteBackwardChar | EditorCommand::InsertNewline
+        ) {
             self.last_smart_replacement = None;
         }
         if !is_isearch_cmd {
@@ -407,6 +410,47 @@ impl EditorSession {
         if self.mark_from_shift {
             self.clear_selection();
         }
+    }
+
+    /// Takes the last smart replacement if it is still live: no selection, the caret sits right
+    /// after it, and the document still holds the replaced text.
+    fn take_live_smart_replacement(
+        &mut self,
+        doc: &DocumentBuffer,
+    ) -> Option<LastSmartReplacement> {
+        let sr = self.last_smart_replacement.take()?;
+        let live = self.selection().is_none()
+            && self.cursor == DocPos::new(sr.block, sr.range.end)
+            && sr.block < doc.block_count()
+            && doc.block_text(sr.block).get(sr.range.clone()) == Some(sr.inserted);
+        live.then_some(sr)
+    }
+
+    /// A live smart replacement stands for the ASCII the user typed (`\u{2014}` for `---`).
+    /// When that typed source, and not the replacement, makes `Enter` fire a block shortcut,
+    /// restore the source first so the shortcut sees what the user typed.
+    fn restore_typed_source_for_enter_shortcut(&mut self, doc: &mut DocumentBuffer) {
+        let Some(sr) = self.take_live_smart_replacement(doc) else {
+            return;
+        };
+        let shown = doc.block_text(sr.block).into_owned();
+        let typed = format!(
+            "{}{}{}",
+            &shown[..sr.range.start],
+            sr.revert_to,
+            &shown[sr.range.end..]
+        );
+        if doc.enter_shortcut_matches_text(sr.block, &shown)
+            || !doc.enter_shortcut_matches_text(sr.block, &typed)
+        {
+            return;
+        }
+        let out = doc.replace_range(
+            DocPos::new(sr.block, sr.range.start)..DocPos::new(sr.block, sr.range.end),
+            sr.revert_to,
+            self.cursor,
+        );
+        self.cursor = out.new_cursor;
     }
 
     fn execute_motion_command(
@@ -578,12 +622,7 @@ impl EditorSession {
                 CommandEffect::Handled
             }
             EditorCommand::DeleteBackwardChar => {
-                if self.selection().is_none()
-                    && let Some(sr) = self.last_smart_replacement.take()
-                    && self.cursor == DocPos::new(sr.block, sr.range.end)
-                    && sr.block < doc.block_count()
-                    && doc.block_text(sr.block).get(sr.range.clone()) == Some(sr.inserted)
-                {
+                if let Some(sr) = self.take_live_smart_replacement(doc) {
                     let out = doc.replace_range(
                         DocPos::new(sr.block, sr.range.start)..DocPos::new(sr.block, sr.range.end),
                         sr.revert_to,
@@ -623,6 +662,7 @@ impl EditorSession {
             EditorCommand::Yank => self.execute_yank(doc),
             EditorCommand::YankPop => self.execute_yank_pop(doc),
             EditorCommand::InsertNewline => {
+                self.restore_typed_source_for_enter_shortcut(doc);
                 let out = doc.smart_enter(self.cursor, self.selection());
                 self.cursor = out.new_cursor;
                 self.clear_selection();

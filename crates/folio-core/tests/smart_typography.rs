@@ -62,6 +62,49 @@ fn smart_dashes_convert_en_and_em_dashes_and_backspace_reverts_to_ascii_and_divi
 }
 
 #[test]
+fn enter_right_after_typing_three_hyphens_makes_a_divider_despite_the_smart_em_dash() {
+    // Given an empty paragraph where `---` was just typed and shown as an em dash
+    let mut doc = DocumentBuffer::from_blocks(vec![BlockData::text("")]);
+    let mut session = EditorSession::new();
+    type_chars(&mut session, &mut doc, "---", true);
+    assert_eq!(doc.block_text(0), "\u{2014}");
+
+    // When the user presses Enter immediately
+    let _ = session.execute(&mut doc, EditorCommand::InsertNewline);
+
+    // Then the typed source `---` decides the shortcut: a Divider plus an empty paragraph
+    assert!(matches!(doc.block(0).data, BlockData::Divider));
+    assert_eq!(doc.block_count(), 2);
+    assert_eq!(doc.block_text(1), "");
+    assert_eq!(session.cursor, DocPos::new(1, 0));
+}
+
+#[test]
+fn an_em_dash_paragraph_typed_as_hyphens_but_not_followed_by_enter_stays_prose() {
+    // Given `---` typed and then a word, so the em dash opens a line of dialogue
+    let mut doc = DocumentBuffer::from_blocks(vec![BlockData::text("")]);
+    let mut session = EditorSession::new();
+    type_chars(&mut session, &mut doc, "--- Hola", true);
+    // When the user presses Enter at the end
+    let _ = session.execute(&mut doc, EditorCommand::InsertNewline);
+    // Then the paragraph keeps its em dash and splits normally
+    assert_eq!(doc.block_text(0), "\u{2014} Hola");
+    assert!(matches!(doc.block(0).data, BlockData::Text { .. }));
+
+    // Given a lone em dash whose smart replacement is no longer live (the caret moved away)
+    let mut doc2 = DocumentBuffer::from_blocks(vec![BlockData::text("")]);
+    let mut session2 = EditorSession::new();
+    type_chars(&mut session2, &mut doc2, "---", true);
+    let _ = session2.execute(&mut doc2, EditorCommand::BackwardChar);
+    let _ = session2.execute(&mut doc2, EditorCommand::ForwardChar);
+    // When the user presses Enter
+    let _ = session2.execute(&mut doc2, EditorCommand::InsertNewline);
+    // Then the em dash is kept as prose
+    assert_eq!(doc2.block_text(0), "\u{2014}");
+    assert!(matches!(doc2.block(0).data, BlockData::Text { .. }));
+}
+
+#[test]
 fn smart_quotes_and_dashes_skip_code_latex_inline_syntax_and_escaped_punctuation() {
     // Code and LaTeX blocks never convert quotes or dashes.
     for data in [

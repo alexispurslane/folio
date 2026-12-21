@@ -174,6 +174,8 @@ pub enum SelectionFormatOpKind {
     Underline,
     Strikethrough,
     ApplyLink(usize),
+    /// Caret inside a word with no selection, then Ctrl+Shift+K and a URL.
+    ApplyLinkViaShortcut(usize),
     RemoveLink,
 }
 
@@ -311,6 +313,14 @@ pub enum SelectMotionKind {
     WordBackward,
     CrossBlockForward,
     SetMarkForwardWord,
+    /// Ctrl+Shift+B in Emacs (shift-select backward-char); Shift+Left in Hybrid CUA, where
+    /// Ctrl+Shift+B toggles the workbench.
+    ChordCharBackward,
+    /// Ctrl+Shift+F in Emacs (shift-select forward-char); Shift+Right in Hybrid CUA, where
+    /// Ctrl+Shift+F stays Find.
+    ChordCharForward,
+    /// Alt+Shift+F, checked against Ctrl+Shift+Right from the same anchor.
+    MetaShiftWordForward,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -564,6 +574,9 @@ pub enum UiAction {
     TriggerEnterBlockShortcut {
         block_slot: usize,
         trigger_idx: usize,
+        /// Type the trigger through real keystrokes (smart typography applies when enabled)
+        /// instead of raw insertion.
+        via_keys: bool,
     },
     ExitBlockNewline {
         block_slot: usize,
@@ -1031,6 +1044,9 @@ fn arb_keymap_and_kill_action() -> impl Strategy<Value = UiAction> {
         Just(SelectMotionKind::WordBackward),
         Just(SelectMotionKind::CrossBlockForward),
         Just(SelectMotionKind::SetMarkForwardWord),
+        Just(SelectMotionKind::ChordCharBackward),
+        Just(SelectMotionKind::ChordCharForward),
+        Just(SelectMotionKind::MetaShiftWordForward),
     ];
     let kills = prop_oneof![
         Just(KillOpKind::KillLine),
@@ -1084,10 +1100,11 @@ fn arb_markdown_and_raw_action() -> impl Strategy<Value = UiAction> {
                 shortcut_idx,
             }
         ),
-        2 => (0usize..8, 0usize..ENTER_TRIGGER_TEXTS.len()).prop_map(
-            |(block_slot, trigger_idx)| UiAction::TriggerEnterBlockShortcut {
+        2 => (0usize..8, 0usize..ENTER_TRIGGER_TEXTS.len(), any::<bool>()).prop_map(
+            |(block_slot, trigger_idx, via_keys)| UiAction::TriggerEnterBlockShortcut {
                 block_slot,
                 trigger_idx,
+                via_keys,
             }
         ),
         2 => (0usize..8).prop_map(|block_slot| UiAction::ExitBlockNewline { block_slot }),
@@ -1122,6 +1139,7 @@ fn arb_markdown_and_raw_action() -> impl Strategy<Value = UiAction> {
                 Just(SelectionFormatOpKind::Underline),
                 Just(SelectionFormatOpKind::Strikethrough),
                 (0usize..3).prop_map(SelectionFormatOpKind::ApplyLink),
+                (0usize..3).prop_map(SelectionFormatOpKind::ApplyLinkViaShortcut),
                 Just(SelectionFormatOpKind::RemoveLink),
             ],
         )

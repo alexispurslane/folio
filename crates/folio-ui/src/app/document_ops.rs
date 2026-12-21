@@ -497,6 +497,7 @@ impl FolioApp {
             EditorCommand::ToggleOutlineDrawer => return self.dispatch_update(Message::ToggleOutline),
             EditorCommand::ToggleFocusDimming => return self.dispatch_update(Message::CycleFocusDimming),
             EditorCommand::ToggleTypewriterScroll => return self.dispatch_update(Message::ToggleTypewriter),
+            EditorCommand::ToggleWorkbench => return self.dispatch_update(Message::ToggleWorkbench),
             EditorCommand::BrowseKillRing => {
                 self.open_overlay(ActiveOverlay::KillRingPicker(KillRingPickerState {
                     pane_id: pid,
@@ -519,6 +520,7 @@ impl FolioApp {
                     crate::unicode_picker::UnicodePickerAction::Open,
                 ));
             }
+            EditorCommand::OpenLinkEditor => return self.open_link_editor_from_shortcut(pid),
             _ => {}
         }
         Task::none()

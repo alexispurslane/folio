@@ -690,3 +690,83 @@ fn frame_geometry_ready_hiding_selection_closes_open_selection_link_editor() {
         "FrameGeometryReady hiding an offscreen selection must close SelectionLinkEditor"
     );
 }
+
+fn link_input_is_rendered(app: &FolioApp) -> bool {
+    let mut sim = Simulator::with_size(
+        iced::Settings::default(),
+        Size::new(1100.0, 760.0),
+        app.view(),
+    );
+    sim.find(selector::id(SELECTION_LINK_INPUT_ID)).is_ok()
+}
+
+fn ctrl_shift_k() -> folio_core::KeyStroke {
+    folio_core::KeyStroke::new(
+        folio_core::Key::Char('K'),
+        folio_core::Modifiers::CTRL | folio_core::Modifiers::SHIFT,
+    )
+}
+
+#[test]
+fn ctrl_shift_k_opens_the_link_editor_on_the_selection_in_both_keymaps() {
+    for mode in [folio_core::KeymapMode::Cua, folio_core::KeymapMode::Emacs] {
+        // Given a prose selection over "luminous"
+        let (_dir, mut app) = boot_app_with_text("Hello luminous world.");
+        let _ = app.update(Message::SetKeymap(mode));
+        app.set_active_cursor_and_mark(DocPos::new(0, 14), Some(DocPos::new(0, 6)));
+
+        // When the user presses Ctrl+Shift+K
+        app.dispatch_editor_key_stroke(ctrl_shift_k());
+
+        // Then the inline link editor opens, the text is untouched, and applying links it
+        assert!(link_input_is_rendered(&app), "link editor must open in {mode:?}");
+        assert_eq!(
+            app.inspect_ui_state().active_doc_blocks[0].1,
+            "Hello luminous world.",
+            "Ctrl+Shift+K must not kill the line in {mode:?}"
+        );
+        let _ = app.update(Message::SelectionFormat(
+            SelectionFormatAction::LinkUrlChanged("https://folio.dev".into()),
+        ));
+        let _ = app.update(Message::SelectionFormat(SelectionFormatAction::ApplyLink));
+        assert_eq!(
+            app.inspect_ui_state().active_doc_blocks[0].1,
+            "Hello [luminous](https://folio.dev) world."
+        );
+    }
+}
+
+#[test]
+fn ctrl_shift_k_without_a_selection_links_the_word_at_the_caret() {
+    // Given a caret inside "luminous" and no selection
+    let (_dir, mut app) = boot_app_with_text("Hello luminous world.");
+    app.set_active_cursor_and_mark(DocPos::new(0, 9), None);
+
+    // When the user presses Ctrl+Shift+K and applies a URL
+    app.dispatch_editor_key_stroke(ctrl_shift_k());
+    assert!(link_input_is_rendered(&app), "link editor must open on the caret word");
+    let _ = app.update(Message::SelectionFormat(
+        SelectionFormatAction::LinkUrlChanged("https://folio.dev".into()),
+    ));
+    let _ = app.update(Message::SelectionFormat(SelectionFormatAction::ApplyLink));
+
+    // Then the word under the caret becomes the link text
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].1,
+        "Hello [luminous](https://folio.dev) world."
+    );
+}
+
+#[test]
+fn ctrl_shift_k_with_the_caret_in_whitespace_does_nothing() {
+    // Given a caret between two spaces with no word under it
+    let (_dir, mut app) = boot_app_with_text("Hello  world.");
+    app.set_active_cursor_and_mark(DocPos::new(0, 6), None);
+
+    // When the user presses Ctrl+Shift+K
+    app.dispatch_editor_key_stroke(ctrl_shift_k());
+
+    // Then no link editor opens and the text is unchanged
+    assert!(!link_input_is_rendered(&app));
+    assert_eq!(app.inspect_ui_state().active_doc_blocks[0].1, "Hello  world.");
+}

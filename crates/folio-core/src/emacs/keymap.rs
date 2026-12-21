@@ -204,11 +204,14 @@ pub enum EditorCommand {
     ToggleOutlineDrawer,
     ToggleFocusDimming,
     ToggleTypewriterScroll,
+    ToggleWorkbench,
     BrowseKillRing,
     OpenFindPanel,
     OpenReplacePanel,
     OpenCommandPalette,
     OpenUnicodePicker,
+    /// Opens the inline link editor on the selection (or the word at the caret).
+    OpenLinkEditor,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -268,19 +271,28 @@ impl KeymapDispatcher {
             match stroke.key {
                 Key::Space => return KeyOutcome::Command(EditorCommand::SetMark),
                 Key::Char(c) => match c.to_ascii_lowercase() {
-                    'f' if m.shift() => return KeyOutcome::Command(EditorCommand::OpenFindPanel),
+                    'f' if m.shift() => return KeyOutcome::Command(EditorCommand::SelectForwardChar),
                     'f' => return KeyOutcome::Command(EditorCommand::ForwardChar),
                     'h' if m.shift() => {
                         return KeyOutcome::Command(EditorCommand::OpenReplacePanel);
                     }
+                    'b' if m.shift() => return KeyOutcome::Command(EditorCommand::SelectBackwardChar),
                     'b' => return KeyOutcome::Command(EditorCommand::BackwardChar),
+                    'n' if m.shift() => return KeyOutcome::Command(EditorCommand::SelectNextLine),
                     'n' => return KeyOutcome::Command(EditorCommand::NextLine),
+                    'p' if m.shift() => {
+                        return KeyOutcome::Command(EditorCommand::SelectPreviousLine);
+                    }
                     'p' => return KeyOutcome::Command(EditorCommand::PreviousLine),
+                    'a' if m.shift() => return KeyOutcome::Command(EditorCommand::SelectLineStart),
                     'a' => return KeyOutcome::Command(EditorCommand::LineStart),
+                    'e' if m.shift() => return KeyOutcome::Command(EditorCommand::SelectLineEnd),
                     'e' => return KeyOutcome::Command(EditorCommand::LineEnd),
+                    'v' if m.shift() => return KeyOutcome::Command(EditorCommand::SelectPageDown),
                     'v' => return KeyOutcome::Command(EditorCommand::PageDown),
                     'd' if m.shift() => return KeyOutcome::Command(EditorCommand::ToggleDualDialogue),
                     'd' => return KeyOutcome::Command(EditorCommand::DeleteForwardChar),
+                    'k' if m.shift() => return KeyOutcome::Command(EditorCommand::OpenLinkEditor),
                     'k' => return KeyOutcome::Command(EditorCommand::KillLine),
                     'w' => return KeyOutcome::Command(EditorCommand::KillRegion),
                     'y' => return KeyOutcome::Command(EditorCommand::Yank),
@@ -311,6 +323,7 @@ impl KeymapDispatcher {
                 return match c.to_ascii_lowercase() {
                     'w' => KeyOutcome::Command(EditorCommand::CopyRegion),
                     'y' => KeyOutcome::Command(EditorCommand::YankPop),
+                    'v' if m.shift() => KeyOutcome::Command(EditorCommand::SelectPageUp),
                     'v' => KeyOutcome::Command(EditorCommand::PageUp),
                     '%' => KeyOutcome::Command(EditorCommand::OpenReplacePanel),
                     'x' => KeyOutcome::Command(EditorCommand::OpenCommandPalette),
@@ -364,6 +377,7 @@ fn dispatch_after_prefix(prefix: KeyPrefix, stroke: KeyStroke) -> KeyOutcome {
             Key::Char('f' | 'F') => KeyOutcome::Command(EditorCommand::ToggleFocusDimming),
             Key::Char('t' | 'T') => KeyOutcome::Command(EditorCommand::ToggleTypewriterScroll),
             Key::Char('y' | 'Y') => KeyOutcome::Command(EditorCommand::BrowseKillRing),
+            Key::Char('w' | 'W') => KeyOutcome::Command(EditorCommand::ToggleWorkbench),
             _ => KeyOutcome::Unhandled,
         },
     }
@@ -392,7 +406,9 @@ fn dispatch_common_alt(stroke: KeyStroke) -> Option<EditorCommand> {
     match stroke.key {
         Key::Backspace => Some(EditorCommand::KillBackwardWord),
         Key::Char(c) => match c.to_ascii_lowercase() {
+            'f' if stroke.mods.shift() => Some(EditorCommand::SelectForwardWord),
             'f' => Some(EditorCommand::ForwardWord),
+            'b' if stroke.mods.shift() => Some(EditorCommand::SelectBackwardWord),
             'b' => Some(EditorCommand::BackwardWord),
             'd' => Some(EditorCommand::KillForwardWord),
             '<' => Some(EditorCommand::BufferStart),
@@ -444,16 +460,21 @@ fn dispatch_cua(stroke: KeyStroke) -> KeyOutcome {
                 'v' => KeyOutcome::Command(EditorCommand::Yank),
                 'a' if stroke.mods.shift() => KeyOutcome::Command(EditorCommand::MarkWholeBuffer),
                 'a' => KeyOutcome::Command(EditorCommand::LineStart),
+                'e' if stroke.mods.shift() => KeyOutcome::Command(EditorCommand::SelectLineEnd),
                 'e' => KeyOutcome::Command(EditorCommand::LineEnd),
                 'f' if stroke.mods.shift() => KeyOutcome::Command(EditorCommand::OpenFindPanel),
                 'f' => KeyOutcome::Command(EditorCommand::ForwardChar),
                 'h' => KeyOutcome::Command(EditorCommand::OpenReplacePanel),
+                // Emacs shift-select motions, only on chords that no CUA shortcut claims
+                // (Ctrl+Shift+F/P/A/B stay Find, Command Palette, Select All and Workbench).
                 'b' => KeyOutcome::Command(EditorCommand::BackwardChar),
+                'n' if stroke.mods.shift() => KeyOutcome::Command(EditorCommand::SelectNextLine),
                 'n' => KeyOutcome::Command(EditorCommand::NextLine),
                 'p' if stroke.mods.shift() => {
                     KeyOutcome::Command(EditorCommand::OpenCommandPalette)
                 }
                 'p' => KeyOutcome::Command(EditorCommand::PreviousLine),
+                'k' if stroke.mods.shift() => KeyOutcome::Command(EditorCommand::OpenLinkEditor),
                 'k' => KeyOutcome::Command(EditorCommand::KillLine),
                 'd' if stroke.mods.shift() => KeyOutcome::Command(EditorCommand::ToggleDualDialogue),
                 'd' => KeyOutcome::Command(EditorCommand::DeleteForwardChar),

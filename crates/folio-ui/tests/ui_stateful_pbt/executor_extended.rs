@@ -693,18 +693,36 @@ fn execute_selection_format_action(
                 return;
             }
         }
-        SelectionFormatOpKind::ApplyLink(url_slot) => {
+        SelectionFormatOpKind::ApplyLink(url_slot)
+        | SelectionFormatOpKind::ApplyLinkViaShortcut(url_slot) => {
             let Some((w_s, w_e)) = find_clean_ascii_word(&text) else {
                 return;
             };
             let url = FORMAT_LINK_URLS[url_slot % FORMAT_LINK_URLS.len()];
-            app.set_active_cursor_and_mark(
-                DocPos::new(tree_idx, w_e),
-                Some(DocPos::new(tree_idx, w_s)),
-            );
-            let _ = app.update(Message::SelectionFormat(
-                SelectionFormatAction::OpenLinkEditor,
-            ));
+            if matches!(op, SelectionFormatOpKind::ApplyLinkViaShortcut(_)) {
+                // No selection: the caret sits inside the word and Ctrl+Shift+K links it.
+                app.set_active_cursor_and_mark(DocPos::new(tree_idx, w_s + 1), None);
+                app.dispatch_editor_key_stroke(KeyStroke::new(
+                    Key::Char('K'),
+                    Modifiers::CTRL | Modifiers::SHIFT,
+                ));
+                assert_eq!(
+                    app.active_tab_cursor_and_mark(),
+                    Some((
+                        DocPos::new(tree_idx, w_e),
+                        Some(DocPos::new(tree_idx, w_s))
+                    )),
+                    "Ctrl+Shift+K with no selection must select exactly the caret word"
+                );
+            } else {
+                app.set_active_cursor_and_mark(
+                    DocPos::new(tree_idx, w_e),
+                    Some(DocPos::new(tree_idx, w_s)),
+                );
+                let _ = app.update(Message::SelectionFormat(
+                    SelectionFormatAction::OpenLinkEditor,
+                ));
+            }
             let _ = app.update(Message::SelectionFormat(
                 SelectionFormatAction::LinkUrlChanged(url.to_owned()),
             ));

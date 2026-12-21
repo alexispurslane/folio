@@ -284,6 +284,56 @@ fn execute_position_and_select(
                 app.set_active_cursor_and_mark(DocPos::new(tree_end_b, end_off), Some(anchor));
             }
         }
+        SelectMotionKind::ChordCharBackward | SelectMotionKind::ChordCharForward => {
+            let text = &model.active_doc().blocks[b_idx].text;
+            let forward = matches!(motion, SelectMotionKind::ChordCharForward);
+            let expected_off = if forward {
+                text[start_off..]
+                    .chars()
+                    .next()
+                    .map(|c| start_off + c.len_utf8())
+            } else {
+                text[..start_off]
+                    .chars()
+                    .next_back()
+                    .map(|c| start_off - c.len_utf8())
+            };
+            let stroke = match (forward, model.settings.keymap_mode) {
+                (true, KeymapMode::Emacs) => {
+                    KeyStroke::new(Key::Char('F'), Modifiers::CTRL | Modifiers::SHIFT)
+                }
+                (true, KeymapMode::Cua) => KeyStroke::new(Key::ArrowRight, Modifiers::SHIFT),
+                (false, KeymapMode::Emacs) => {
+                    KeyStroke::new(Key::Char('B'), Modifiers::CTRL | Modifiers::SHIFT)
+                }
+                (false, KeymapMode::Cua) => KeyStroke::new(Key::ArrowLeft, Modifiers::SHIFT),
+            };
+            app.dispatch_editor_key_stroke(stroke);
+            if let Some(off) = expected_off {
+                assert_eq!(
+                    app.active_tab_cursor_and_mark(),
+                    Some((DocPos::new(tree_b_idx, off), Some(anchor))),
+                    "{stroke:?} must move the caret one character and keep the shift anchor"
+                );
+            }
+        }
+        SelectMotionKind::MetaShiftWordForward => {
+            app.dispatch_editor_key_stroke(KeyStroke::new(
+                Key::ArrowRight,
+                Modifiers::CTRL | Modifiers::SHIFT,
+            ));
+            let via_ctrl_right = app.active_tab_cursor_and_mark();
+            app.set_active_cursor_and_mark(anchor, None);
+            app.dispatch_editor_key_stroke(KeyStroke::new(
+                Key::Char('F'),
+                Modifiers::ALT | Modifiers::SHIFT,
+            ));
+            assert_eq!(
+                app.active_tab_cursor_and_mark(),
+                via_ctrl_right,
+                "Alt+Shift+F must select exactly what Ctrl+Shift+Right selects"
+            );
+        }
         SelectMotionKind::SetMarkForwardWord => {
             if model.settings.keymap_mode == KeymapMode::Emacs {
                 app.dispatch_editor_key_stroke(KeyStroke::new(Key::Space, Modifiers::CTRL));
@@ -824,6 +874,7 @@ pub fn execute_markdown_and_raw_action(
         UiAction::TriggerEnterBlockShortcut {
             block_slot,
             trigger_idx,
+            via_keys,
         } => {
             if app.active_autocomplete_snapshot().is_some() {
                 return;
@@ -845,11 +896,22 @@ pub fn execute_markdown_and_raw_action(
                 .insert_block(after_idx, BlockType::Text, "")
                 .block;
             let tree_new_idx = model.logical_to_tree_block_idx(new_idx);
-            app.type_in_block_at(tree_new_idx, 0, trigger_str);
+            if *via_keys {
+                // The typed ASCII source decides the Enter shortcut even when smart dashes
+                // rewrote `---` into an em dash on screen.
+                app.set_active_cursor_and_mark(DocPos::new(tree_new_idx, 0), None);
+                for ch in trigger_str.chars() {
+                    app.dispatch_editor_key_stroke(KeyStroke::plain(ch));
+                }
+            } else {
+                app.type_in_block_at(tree_new_idx, 0, trigger_str);
+            }
             model
                 .active_doc_mut()
                 .type_in_block(new_idx, 0, trigger_str);
-            app.set_active_cursor_and_mark(DocPos::new(tree_new_idx, trigger_str.len()), None);
+            if !*via_keys {
+                app.set_active_cursor_and_mark(DocPos::new(tree_new_idx, trigger_str.len()), None);
+            }
             app.dispatch_editor_key_stroke(KeyStroke::new(Key::Enter, Modifiers::NONE));
             let _ = model
                 .active_doc_mut()
