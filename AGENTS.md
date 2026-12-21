@@ -2,6 +2,16 @@
 
 Folio is a native WYSIWYG Markdown focus writer in Rust using Iced 0.14 for application chrome and a direct `wgpu` `Primitive` canvas for the document surface. Read `docs/plans/2026-12-08-folio-architecture.md` for the performance budgets and crate boundaries.
 
+## Project management with GitHub
+
+Track all Folio issues, features, bugs, and refactors on GitHub (`alexispurslane/folio`) through the `gh` CLI instead of local `.tickets/` files.
+
+- Label bugs with `bug`.
+- Label features with `story`.
+- Track large features and refactors as parent issues labeled `epic` with GitHub sub-issues for the constituent tasks.
+- List every issue that a commit resolves in the commit message pushed to `main` (for example `Fixes #12`).
+- When an issue is complete, close it with `gh issue close <number> --comment "..."` and explain in the comment what was changed and how it resolves the issue.
+
 ## Architecture and separation of concerns
 
 Keep business logic strictly separate from Iced view and widget code.
