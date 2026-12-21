@@ -296,6 +296,7 @@ fn execute_step_inner(
         UiAction::ToggleDocumentMapSection(_)
         | UiAction::MoveDocumentMapBlocks { .. }
         | UiAction::ScrollActivePaneFromMap(_)
+        | UiAction::WheelScrollActivePane(_)
         | UiAction::ScrubActivePaneFromMap(_)
         | UiAction::JumpToBlock(_) => {
             harness.coverage.doc_map.fetch_add(1, Ordering::Relaxed);
@@ -2115,13 +2116,30 @@ fn execute_doc_map_action(app: &mut FolioApp, model: &mut ReferenceUiModel, acti
             }
         }
         UiAction::ScrollActivePaneFromMap(delta_y) => {
+            let before = app.active_tab_scroll_and_viewport();
             let _ = app.update(Message::ScrollActivePaneFromMap {
                 delta_y: f64::from(*delta_y),
             });
+            assert_user_scroll_suspends_typewriter(app, before);
+        }
+        UiAction::WheelScrollActivePane(pixels_y) => {
+            let before = app.active_tab_scroll_and_viewport();
+            let pane_id = app.workspace.focused_pane.0;
+            let _ = app.update(Message::Document(folio_ui::DocumentSignal::WheelScrolled {
+                pane_id,
+                delta: iced::mouse::ScrollDelta::Pixels {
+                    x: 0.0,
+                    y: f32::from(*pixels_y),
+                },
+                viewport_height: before.map_or(600.0, |(_, vh)| vh),
+            }));
+            assert_user_scroll_suspends_typewriter(app, before);
         }
         UiAction::ScrubActivePaneFromMap(pct) => {
+            let before = app.active_tab_scroll_and_viewport();
             let frac = f64::from(*pct) / 100.0;
             let _ = app.update(Message::ScrubActivePaneFromMap(frac));
+            assert_user_scroll_suspends_typewriter(app, before);
         }
         UiAction::JumpToBlock(slot) => {
             let len = model.active_doc().blocks.len().max(1);
@@ -2134,6 +2152,24 @@ fn execute_doc_map_action(app: &mut FolioApp, model: &mut ReferenceUiModel, acti
             );
         }
         _ => {}
+    }
+}
+
+/// Single-step check for every user scroll action: with the typewriter preference on, a scroll
+/// that moved the active tab's `scroll_y` (by more than 0.01 px) must leave that tab suspended.
+/// `before` is `(scroll_y, viewport_height)` of the active tab before the action.
+fn assert_user_scroll_suspends_typewriter(app: &FolioApp, before: Option<(f64, f32)>) {
+    let (Some((scroll_before, _)), Some((scroll_after, _))) =
+        (before, app.active_tab_scroll_and_viewport())
+    else {
+        return;
+    };
+    let moved = (scroll_after - scroll_before).abs() > 0.01;
+    if app.settings.typewriter_scroll && moved {
+        assert!(
+            app.active_tab_typewriter_suspended(),
+            "a user scroll that moved the view must suspend typewriter on the scrolled tab"
+        );
     }
 }
 

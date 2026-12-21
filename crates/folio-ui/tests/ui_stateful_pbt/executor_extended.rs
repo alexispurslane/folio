@@ -1118,6 +1118,10 @@ fn execute_smart_quote_typing(
             KeyStroke::plain(ch)
         };
         app.dispatch_editor_key_stroke(stroke);
+        assert!(
+            !app.active_tab_typewriter_suspended(),
+            "a keyboard stroke must resume typewriter on the tab that received it"
+        );
         if sync_per_char {
             harness.sub_driver.borrow_mut().settle_workers(app);
             let ch_str = ch.encode_utf8(&mut ch_buf);

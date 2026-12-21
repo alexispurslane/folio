@@ -669,6 +669,7 @@ impl FolioApp {
             let Some(tab) = self.active_tab_model_mut() else {
                 return;
             };
+            tab.resume_typewriter();
             let doc_handle = tab.doc.clone();
             doc_handle.edit(EditOrigin::User, |doc| {
                 let prev_ver = doc.version();
@@ -766,10 +767,12 @@ impl FolioApp {
 
     fn try_accept_active_ghost_headless(&mut self, pane_id: PaneId) -> bool {
         let services = Arc::clone(&self.services);
-        let typewriter_scroll = self.settings.typewriter_scroll;
+        let preference_on = self.settings.typewriter_scroll;
         let Some(tab) = self.active_tab_model_mut() else {
             return false;
         };
+        tab.resume_typewriter();
+        let typewriter_scroll = tab.typewriter_engaged(preference_on);
         let mutation = accept_active_word_ghost_in_tab(tab, &services, typewriter_scroll);
         if let Some(m) = mutation {
             let _ = self.update(Message::Document(DocumentSignal::DocumentMutated {
@@ -807,6 +810,11 @@ impl FolioApp {
     pub fn active_tab_word_ghost(&self) -> Option<ActiveWordGhost> {
         self.active_tab_model()
             .and_then(|t| t.active_word_ghost.clone())
+    }
+
+    /// Returns whether the focused pane's active tab is typewriter-suspended.
+    pub fn active_tab_typewriter_suspended(&self) -> bool {
+        self.active_tab_model().is_some_and(|t| t.typewriter_suspended)
     }
 
     /// Returns `(scroll_y, viewport_height)` of the focused pane's active tab.
@@ -1267,7 +1275,7 @@ impl FolioApp {
             raster_mode: self.settings.raster_mode,
             focus_dimming: self.settings.focus_dimming,
             focus_filter: tab.focus_filter.clone(),
-            typewriter_scroll: self.settings.typewriter_scroll,
+            typewriter_scroll: tab.typewriter_engaged(self.settings.typewriter_scroll),
             show_page_breaks: self.settings.canvas_guides.show_page_breaks,
             ime_preedit: None,
             show_caret: is_focused
@@ -1363,6 +1371,24 @@ impl FolioApp {
                 )
             },
         )
+    }
+
+    /// Draws one frame of the focused pane and applies its geometry to the active tab the way
+    /// `DocumentWidget::draw` does: `scroll_y` follows the typewriter target only while
+    /// typewriter centering is engaged for that tab. Returns the frame's drawn `scroll_y`.
+    pub fn pump_focused_pane_frame(&mut self, viewport_w: f32, viewport_h: f32) -> Option<f64> {
+        let pane_id = self.workspace.focused_pane;
+        let frame = self.render_pane_frame(pane_id, viewport_w, viewport_h)?;
+        let tab_id = self.workspace.active_tab_of(pane_id)?.tab_id;
+        let preference_on = self.settings.typewriter_scroll;
+        let tab = self.tab_models.get_mut(&tab_id)?;
+        tab.last_viewport_width = viewport_w;
+        tab.last_viewport_height = viewport_h;
+        if tab.typewriter_engaged(preference_on) {
+            tab.scroll_y = frame.target_scroll_y;
+        }
+        tab.last_drawn_scroll_y = frame.target_scroll_y;
+        Some(frame.target_scroll_y)
     }
 
     /// Renders `pane_id` twice on identical copies of its `DocumentBuffer`: once through the real

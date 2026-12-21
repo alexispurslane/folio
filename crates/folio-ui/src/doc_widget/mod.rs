@@ -259,6 +259,10 @@ pub struct LiveTabModel {
     pub(crate) current_modifiers: keyboard::Modifiers,
     pub(super) preferred_visual_x: Option<f32>,
     pub(crate) block_selection_anchor: Option<usize>,
+    /// Ephemeral: `true` after the user scrolled this tab by hand while the typewriter
+    /// preference was on. While `true`, this tab behaves as if typewriter scroll were off.
+    /// The next keyboard editor stroke dispatched to this tab clears it.
+    pub typewriter_suspended: bool,
 }
 
 impl LiveTabModel {
@@ -309,7 +313,19 @@ impl LiveTabModel {
             current_modifiers: keyboard::Modifiers::empty(),
             preferred_visual_x: None,
             block_selection_anchor: None,
+            typewriter_suspended: false,
         }
+    }
+
+    /// Single owner of the question "does typewriter centering apply to this tab right now?".
+    /// `preference_on` is the persisted `AppSettings.typewriter_scroll` value.
+    pub(crate) const fn typewriter_engaged(&self, preference_on: bool) -> bool {
+        preference_on && !self.typewriter_suspended
+    }
+
+    /// Ends a typewriter suspension so the next frame re-centers on the caret.
+    pub(crate) fn resume_typewriter(&mut self) {
+        self.typewriter_suspended = false;
     }
 
     pub fn is_drag_selecting(&self) -> bool {

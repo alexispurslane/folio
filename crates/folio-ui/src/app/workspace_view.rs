@@ -324,7 +324,7 @@ impl FolioApp {
                 .with_block_menu_open(self.overlay.is_block_menu())
                 .with_block_drag_pending(drag_for_pane.is_some())
                 .with_spellcheck_enabled(self.settings.spellcheck_enabled)
-                .with_typewriter_scroll(self.settings.typewriter_scroll)
+                .with_typewriter_scroll(tab.typewriter_engaged(self.settings.typewriter_scroll))
                 .with_recessed_surface(is_recessed)
                 .with_show_page_breaks(self.settings.canvas_guides.show_page_breaks)
                 .with_height_authority(is_height_authority),

@@ -7590,3 +7590,172 @@ fn status_hud_is_hidden_by_default_in_focus_mode_and_returns_outside_it() {
     assert!(!app2.settings.focus_chrome.hide_status_bar_in_focus);
     assert!(status_hud_rendered(&app2));
 }
+
+// --- Typewriter mode suspends when the user scrolls (issue #6) ---------------------------------
+
+const TW_VIEWPORT_W: f32 = 900.0;
+const TW_VIEWPORT_H: f32 = 600.0;
+
+/// Boots an app on a long document with the caret in the middle block, then draws two frames so
+/// layout heights settle.
+fn boot_long_doc_app(typewriter: bool) -> (FolioApp, TempDir) {
+    let tmp = TempDir::new().expect("tempdir");
+    let path = tmp.path().join("long.md");
+    let body: String = (0..240)
+        .map(|i| format!("Paragraph number {i} has some prose to fill a line or two of text.\n\n"))
+        .collect();
+    fs::write(&path, body).expect("write long doc");
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![path]);
+    let _ = app.update(Message::SetTypewriter(typewriter));
+    app.set_active_cursor_and_mark(folio_core::DocPos::new(120, 0), None);
+    app.pump_focused_pane_frame(TW_VIEWPORT_W, TW_VIEWPORT_H);
+    app.pump_focused_pane_frame(TW_VIEWPORT_W, TW_VIEWPORT_H);
+    (app, tmp)
+}
+
+fn tw_scroll_y(app: &FolioApp) -> f64 {
+    app.active_tab_scroll_and_viewport().expect("active tab").0
+}
+
+fn tw_suspended(app: &FolioApp) -> bool {
+    app.tab_models.values().any(|t| t.typewriter_suspended)
+}
+
+fn tw_wheel(app: &mut FolioApp, pixels_y: f32) {
+    let pane_id = app.workspace.focused_pane.0;
+    let _ = app.update(Message::Document(DocumentSignal::WheelScrolled {
+        pane_id,
+        delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: pixels_y },
+        viewport_height: TW_VIEWPORT_H,
+    }));
+}
+
+#[test]
+fn typewriter_wheel_scroll_moves_view_and_it_stays_after_frames() {
+    let (mut app, _tmp) = boot_long_doc_app(true);
+    let centered = tw_scroll_y(&app);
+    assert!(centered > 1000.0, "typewriter must center the caret deep in the document");
+
+    tw_wheel(&mut app, -300.0);
+    assert!((tw_scroll_y(&app) - (centered + 300.0)).abs() < 0.5);
+    assert!(tw_suspended(&app));
+    assert!(app.active_tab_typewriter_suspended());
+
+    app.pump_focused_pane_frame(TW_VIEWPORT_W, TW_VIEWPORT_H);
+    app.pump_focused_pane_frame(TW_VIEWPORT_W, TW_VIEWPORT_H);
+    assert!(
+        (tw_scroll_y(&app) - (centered + 300.0)).abs() < 0.5,
+        "frames must not snap the view back to the caret after a user wheel scroll"
+    );
+    app.check_internal_invariants();
+}
+
+#[test]
+fn typewriter_map_scroll_and_scrub_suspend_centering() {
+    let (mut app, _tmp) = boot_long_doc_app(true);
+    let centered = tw_scroll_y(&app);
+    let _ = app.update(Message::ScrollActivePaneFromMap { delta_y: 240.0 });
+    assert!(tw_suspended(&app));
+    app.pump_focused_pane_frame(TW_VIEWPORT_W, TW_VIEWPORT_H);
+    assert!((tw_scroll_y(&app) - (centered + 240.0)).abs() < 0.5);
+
+    let (mut app, _tmp) = boot_long_doc_app(true);
+    let _ = app.update(Message::ScrubActivePaneFromMap(0.1));
+    assert!(tw_suspended(&app));
+    let scrubbed = tw_scroll_y(&app);
+    app.pump_focused_pane_frame(TW_VIEWPORT_W, TW_VIEWPORT_H);
+    assert!((tw_scroll_y(&app) - scrubbed).abs() < 0.5);
+}
+
+#[test]
+fn typewriter_scroll_that_does_not_move_does_not_suspend() {
+    let (mut app, _tmp) = boot_long_doc_app(true);
+    app.set_active_cursor_and_mark(folio_core::DocPos::new(0, 0), None);
+    app.pump_focused_pane_frame(TW_VIEWPORT_W, TW_VIEWPORT_H);
+    assert!(tw_scroll_y(&app).abs() < 0.5, "caret in the first block centers at the top");
+    let _ = app.update(Message::ScrollActivePaneFromMap { delta_y: -50.0 });
+    tw_wheel(&mut app, 50.0);
+    assert!(!tw_suspended(&app), "a scroll that does not move the view must not suspend");
+}
+
+#[test]
+fn typewriter_typed_key_resumes_and_recenters_caret() {
+    use folio_core::KeyStroke;
+    let (mut app, _tmp) = boot_long_doc_app(true);
+    let centered = tw_scroll_y(&app);
+    tw_wheel(&mut app, -400.0);
+    assert!(tw_suspended(&app));
+
+    app.dispatch_editor_key_stroke(KeyStroke::plain('x'));
+    assert!(!tw_suspended(&app), "a keyboard stroke resumes typewriter");
+    app.pump_focused_pane_frame(TW_VIEWPORT_W, TW_VIEWPORT_H);
+    assert!(
+        (tw_scroll_y(&app) - centered).abs() < 40.0,
+        "the view must return to the typewriter target around the caret"
+    );
+}
+
+#[test]
+fn typewriter_click_does_not_resume() {
+    let (mut app, _tmp) = boot_long_doc_app(true);
+    tw_wheel(&mut app, -300.0);
+    let scrolled = tw_scroll_y(&app);
+    let pane_id = app.workspace.focused_pane.0;
+    let _ = app.update(Message::Document(DocumentSignal::LeftPressed {
+        pane_id,
+        local_x: 200.0,
+        local_y: 200.0,
+        viewport_width: TW_VIEWPORT_W,
+    }));
+    assert!(tw_suspended(&app), "a mouse click that places the caret must not resume");
+    app.pump_focused_pane_frame(TW_VIEWPORT_W, TW_VIEWPORT_H);
+    assert!((tw_scroll_y(&app) - scrolled).abs() < 0.5, "the view must not jump under the pointer");
+}
+
+#[test]
+fn typewriter_off_scroll_is_plain_and_suspends_nothing() {
+    let (mut app, _tmp) = boot_long_doc_app(false);
+    let before = tw_scroll_y(&app);
+    tw_wheel(&mut app, -300.0);
+    let _ = app.update(Message::ScrollActivePaneFromMap { delta_y: 100.0 });
+    let _ = app.update(Message::ScrubActivePaneFromMap(0.5));
+    assert!(!tw_suspended(&app));
+    assert!(tw_scroll_y(&app) != before);
+    app.pump_focused_pane_frame(TW_VIEWPORT_W, TW_VIEWPORT_H);
+    app.check_internal_invariants();
+}
+
+#[test]
+fn typewriter_preference_change_clears_suspension_on_every_tab() {
+    let (mut app, _tmp) = boot_long_doc_app(true);
+    tw_wheel(&mut app, -300.0);
+    assert!(tw_suspended(&app));
+    let _ = app.update(Message::ToggleTypewriter);
+    assert!(!tw_suspended(&app), "turning typewriter off clears suspension");
+    let _ = app.update(Message::ToggleTypewriter);
+    assert!(!tw_suspended(&app));
+
+    tw_wheel(&mut app, -300.0);
+    assert!(tw_suspended(&app));
+    let _ = app.update(Message::SetTypewriter(true));
+    assert!(!tw_suspended(&app), "setting the preference again also resumes");
+}
+
+#[test]
+fn scrub_rail_maps_fraction_to_proportional_scroll_position() {
+    let (mut app, _tmp) = boot_long_doc_app(false);
+    let _ = app.update(Message::ScrubActivePaneFromMap(1.0));
+    let max_scroll = tw_scroll_y(&app);
+    assert!(max_scroll > 1000.0);
+    tw_wheel(&mut app, -5000.0);
+    assert!(
+        (tw_scroll_y(&app) - max_scroll).abs() < 0.5,
+        "a full scrub must land on the scroll clamp"
+    );
+    let _ = app.update(Message::ScrubActivePaneFromMap(0.5));
+    assert!((tw_scroll_y(&app) - max_scroll * 0.5).abs() < 0.5);
+    let _ = app.update(Message::ScrubActivePaneFromMap(0.25));
+    assert!((tw_scroll_y(&app) - max_scroll * 0.25).abs() < 0.5);
+    let _ = app.update(Message::ScrubActivePaneFromMap(0.0));
+    assert!(tw_scroll_y(&app).abs() < 0.5);
+}

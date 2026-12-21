@@ -1235,6 +1235,9 @@ impl FolioApp {
             self.settings.typewriter_scroll = enabled;
             self.persist_settings();
         }
+        for tab in self.tab_models.values_mut() {
+            tab.resume_typewriter();
+        }
         Task::none()
     }
 

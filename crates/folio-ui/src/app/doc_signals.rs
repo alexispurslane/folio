@@ -9,7 +9,7 @@ use crate::doc_widget::{
     apply_ime_event, apply_left_press, apply_right_press, apply_wheel_scroll, execute_key_stroke,
     finish_drag_selection,
 };
-use crate::workspace::{DocId, PaneId};
+use crate::workspace::{DocId, PaneId, TabId};
 use folio_cite::BookmarkCitation;
 use folio_core::{DocPos, KeyStroke};
 use iced::Task;
@@ -348,12 +348,25 @@ impl FolioApp {
         if outcome.cleared.link {
             self.handle_link_hover_changed(pane_id, None);
         }
+        self.suspend_typewriter_on_user_scroll(tab_id, outcome.scrolled);
         if outcome.scrolled {
             self.ensure_visible_images_loaded();
             self.recenter_convergence_for_viewport();
             self.sync_selection_toolbar_on_change();
         }
         Task::none()
+    }
+
+    /// Single owner of typewriter suspension: marks `tab_id` as scrolled away by the user when
+    /// the typewriter preference is on and the scroll really moved (`moved`). Programmatic
+    /// scrolls never call this.
+    pub(super) fn suspend_typewriter_on_user_scroll(&mut self, tab_id: TabId, moved: bool) {
+        if moved
+            && self.settings.typewriter_scroll
+            && let Some(tab) = self.tab_models.get_mut(&tab_id)
+        {
+            tab.typewriter_suspended = true;
+        }
     }
 
     fn focus_pane_on_press(&mut self, pane_id: PaneId, dismiss_popups: bool) -> Task<Message> {
@@ -390,12 +403,16 @@ impl FolioApp {
             .overlay
             .as_autocomplete()
             .is_some_and(|a| a.pane_id == pane_id);
+        let typewriter_scroll = self
+            .tab_models
+            .get(&tab_id)?
+            .typewriter_engaged(self.settings.typewriter_scroll);
         let env = PointerEnv {
             services: &self.services,
             typo: &self.typo,
             spellcheck_enabled: self.settings.spellcheck_enabled,
             autocomplete_open,
-            typewriter_scroll: self.settings.typewriter_scroll,
+            typewriter_scroll,
         };
         let tab = self.tab_models.get_mut(&tab_id)?;
         Some(f(tab, &env))
@@ -534,10 +551,12 @@ impl FolioApp {
             return task;
         }
         let services = Arc::clone(&self.services);
-        let typewriter = self.settings.typewriter_scroll;
+        let preference_on = self.settings.typewriter_scroll;
         let Some(tab) = self.pane_active_tab_mut(pane_id) else {
             return Task::none();
         };
+        tab.resume_typewriter();
+        let typewriter = tab.typewriter_engaged(preference_on);
         let mutation = accept_active_word_ghost_in_tab(tab, &services, typewriter);
         if let Some(m) = mutation {
             return self.handle_document_mutated(DocId(m.doc_id), m.word_count, m.block_count);
@@ -610,9 +629,11 @@ impl FolioApp {
             .overlay
             .as_autocomplete()
             .is_some_and(|a| a.pane_id == pane_id);
+        let preference_on = self.settings.typewriter_scroll;
         let Some(tab) = self.tab_models.get_mut(&tab_id) else {
             return Task::none();
         };
+        tab.resume_typewriter();
         let prev_caret = tab.current_caret_rect();
         let prev_block = tab.session.cursor.block;
         let mut env = KeyStrokeEnv {
@@ -621,7 +642,7 @@ impl FolioApp {
             viewport_width: tab.last_viewport_width,
             autocomplete_open: ac_open,
             spellcheck_enabled: self.settings.spellcheck_enabled,
-            typewriter_scroll: self.settings.typewriter_scroll,
+            typewriter_scroll: tab.typewriter_engaged(preference_on),
             writing: self.settings.writing,
             external_clipboard,
             clipboard_write: None,

@@ -966,42 +966,47 @@ impl FolioApp {
     /// Scrolls the active editor pane from a wheel event on the document map.
     /// The document map derives its rendered rows and viewport highlight directly from `scroll_y`.
     pub(super) fn scroll_active_pane_from_map(&mut self, delta_y: f64) -> Task<Message> {
-        let services = Arc::clone(&self.services);
-        if let Some(tab) = self.active_tab_model_mut() {
-            let doc_handle = tab.doc.clone();
-            doc_handle.read(|doc| {
-                let vh = tab.last_viewport_height.max(180.0);
-                tab.apply_scroll_delta(doc, delta_y, vh);
-                let vis = tab.visible_block_range(doc);
-                if services.index_hub.active_doc_id() == tab.doc_id {
-                    services.index_hub.set_active_viewport(vis);
-                }
-            });
-        }
-        self.ensure_visible_images_loaded();
-        self.recenter_convergence_for_viewport();
-        self.sync_selection_toolbar_on_change();
-        Task::none()
+        self.scroll_active_pane_by_map_gesture(|_, _, _| delta_y)
     }
 
     /// Scrubs the active editor pane to a global progress fraction in `[0.0, 1.0]` from the
     /// document map's slim right-edge global scrub rail.
     pub(super) fn scrub_active_pane_from_map(&mut self, fraction: f64) -> Task<Message> {
         let t = fraction.clamp(0.0, 1.0);
+        self.scroll_active_pane_by_map_gesture(move |doc, scroll_y, vh| {
+            let max_scroll = (doc.total_height() - f64::from(vh) + 200.0).max(0.0);
+            t * max_scroll - scroll_y
+        })
+    }
+
+    /// Single owner of document-map scrolling. `delta_for(doc, scroll_y, viewport_height)`
+    /// returns the vertical scroll delta in pixels. A move that really changes `scroll_y`
+    /// suspends typewriter centering on the scrolled tab.
+    fn scroll_active_pane_by_map_gesture(
+        &mut self,
+        delta_for: impl FnOnce(&DocumentBuffer, f64, f32) -> f64,
+    ) -> Task<Message> {
         let services = Arc::clone(&self.services);
+        let tab_id = self
+            .workspace
+            .active_tab_of(self.workspace.focused_pane)
+            .map(|t| t.tab_id);
+        let mut moved = false;
         if let Some(tab) = self.active_tab_model_mut() {
             let doc_handle = tab.doc.clone();
-            doc_handle.read(|doc| {
+            moved = doc_handle.read(|doc| {
                 let vh = tab.last_viewport_height.max(180.0);
-                let max_scroll = (doc.total_height() - f64::from(vh) + 200.0).max(0.0);
-                let target_y = t * max_scroll;
-                let dy = target_y - tab.scroll_y;
-                tab.apply_scroll_delta(doc, dy, vh);
+                let dy = delta_for(doc, tab.scroll_y, vh);
+                let moved = tab.apply_scroll_delta(doc, dy, vh);
                 let vis = tab.visible_block_range(doc);
                 if services.index_hub.active_doc_id() == tab.doc_id {
                     services.index_hub.set_active_viewport(vis);
                 }
+                moved
             });
+        }
+        if let Some(tab_id) = tab_id {
+            self.suspend_typewriter_on_user_scroll(tab_id, moved);
         }
         self.ensure_visible_images_loaded();
         self.recenter_convergence_for_viewport();

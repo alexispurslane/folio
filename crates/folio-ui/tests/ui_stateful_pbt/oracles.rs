@@ -237,6 +237,7 @@ pub fn assert_app_matches_model(
     assert_chrome_and_overlays_match(app, &snap, model, &expected_full_blocks, ctx);
     assert_screenplay_invariants_and_zero_prose_chrome(app, &snap, model, ctx);
     assert_command_palette_oracle_matches(app, model, ctx);
+    assert_typewriter_suspension_invariant(app, ctx);
 
     if ctx.settled {
         assert_transclusion_oracle_matches(&snap, &expected_transclusions, model, ctx);
@@ -250,6 +251,19 @@ pub fn assert_app_matches_model(
 
     if ctx.verify_render_cache {
         assert_render_cache_matches(app, &snap, ctx);
+    }
+}
+
+/// Typewriter suspension is ephemeral UI state, so it lives outside `ReferenceUiModel`. Its
+/// only safety rule: no tab stays suspended while the typewriter preference is off.
+fn assert_typewriter_suspension_invariant(app: &FolioApp, ctx: &StepCheckCtx<'_, '_>) {
+    if !app.settings.typewriter_scroll {
+        assert!(
+            app.tab_models.values().all(|t| !t.typewriter_suspended),
+            "step {} ({:?}): a tab is typewriter_suspended while settings.typewriter_scroll is false",
+            ctx.step_idx,
+            ctx.action
+        );
     }
 }
 

@@ -663,6 +663,8 @@ pub enum UiAction {
         target_gap_slot: usize,
     },
     ScrollActivePaneFromMap(i16),
+    /// A pixel-wheel scroll on the document canvas (`DocumentSignal::WheelScrolled`).
+    WheelScrollActivePane(i16),
     ScrubActivePaneFromMap(u8),
     JumpToBlock(usize),
 
@@ -1238,6 +1240,7 @@ fn arb_doc_map_action(allow_large_open: bool) -> impl Strategy<Value = UiAction>
             }
         ),
         3 => (-600i16..=600).prop_map(UiAction::ScrollActivePaneFromMap),
+        3 => (-600i16..=600).prop_map(UiAction::WheelScrollActivePane),
         3 => (0u8..=100).prop_map(UiAction::ScrubActivePaneFromMap),
         3 => (0usize..16).prop_map(UiAction::JumpToBlock),
         w_open_large => Just(UiAction::OpenLargeFixture),
