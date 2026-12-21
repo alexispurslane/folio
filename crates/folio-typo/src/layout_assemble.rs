@@ -1,9 +1,11 @@
 //! Positioned visual line assembly from Knuth-Plass broken lines and shaped atom scratch buffers.
 
+use crate::good_rag::{RAG_TRACKING_LIMIT_EM, RAG_WORD_SPACE_LIMIT};
 use crate::knuth_plass::{AlignmentMode, BrokenLine, KpItem};
 use crate::layout::{
     BoxPayload, CaretSpan, HyphenMetricsCache, InlineObjPlacement, PositionedGlyph,
     PositionedInlineObject, PositionedLine, RawGlyph, Rect, RunFont, ShapedAtom, TypographyConfig,
+    uses_good_rag,
 };
 use folio_core::RunStyle;
 use std::ops::Range;
@@ -81,13 +83,13 @@ impl LineAssembler {
         }
     }
 
-    fn emit_box(&mut self, payload: BoxPayload, ctx: &HardLineContext<'_>) {
+    fn emit_box(&mut self, payload: BoxPayload, ctx: &HardLineContext<'_>, rag_tracking_px: f32) {
         for atom in &ctx.atoms[payload.atom_start as usize..payload.atom_end as usize] {
-            self.emit_atom(atom, ctx);
+            self.emit_atom(atom, ctx, rag_tracking_px);
         }
     }
 
-    fn emit_atom(&mut self, atom: &ShapedAtom, ctx: &HardLineContext<'_>) {
+    fn emit_atom(&mut self, atom: &ShapedAtom, ctx: &HardLineContext<'_>, rag_tracking_px: f32) {
         self.byte_start = Some(
             self.byte_start
                 .map_or(atom.byte_range.start, |cur| cur.min(atom.byte_range.start)),
@@ -120,7 +122,7 @@ impl LineAssembler {
 
         let rf = &ctx.run_fonts[atom.run_font_idx as usize];
         if atom.is_space {
-            let space_w = atom.advance.max(rf.font_size * 0.25);
+            let space_w = (atom.advance.max(rf.font_size * 0.25) + rag_tracking_px).max(0.0);
             self.caret_spans.push(CaretSpan {
                 x_start: self.x,
                 x_end: self.x + space_w,
@@ -154,14 +156,15 @@ impl LineAssembler {
         } else {
             (gx - self.x).max(0.0)
         };
+        let tracked_span_w = (span_w + rag_tracking_px).max(0.0);
         self.caret_spans.push(CaretSpan {
             x_start: self.x,
-            x_end: self.x + span_w,
+            x_end: self.x + tracked_span_w,
             display_byte_range: atom.byte_range.clone(),
             is_rtl: false,
         });
         self.last_glyph_atom = Some((atom.run_font_idx, atom.style));
-        self.x += atom.advance;
+        self.x += (atom.advance + rag_tracking_px).max(0.0);
     }
 
     fn emit_glue(&mut self, width: f32, range: Option<&Range<usize>>) {
@@ -283,16 +286,25 @@ pub(crate) fn position_broken_line(
         && line_idx < last_line_idx
         && bl.adjustment_ratio.is_finite())
     .then_some(bl.adjustment_ratio);
+    let rag_u = (uses_good_rag(ctx.config)
+        && bl.adjustment_ratio.is_finite()
+        && bl.adjustment_ratio != 0.0)
+        .then_some(bl.adjustment_ratio);
+    let rag_tracking_px = rag_u.map_or(0.0, |u| u * RAG_TRACKING_LIMIT_EM * ctx.config.font_size_px);
 
     for item_idx in bl.item_range.clone() {
         match &ctx.kp_items[item_idx] {
-            KpItem::Box { payload, .. } => assembler.emit_box(*payload, ctx),
+            KpItem::Box { payload, .. } => assembler.emit_box(*payload, ctx, rag_tracking_px),
             KpItem::Glue {
                 width,
                 stretch,
                 shrink,
             } => {
-                let w = adjusted_glue_width(*width, *stretch, *shrink, justified_ratio);
+                let w = if let Some(u) = rag_u {
+                    (*width * (1.0 + u * RAG_WORD_SPACE_LIMIT) + rag_tracking_px).max(*width * 0.5)
+                } else {
+                    adjusted_glue_width(*width, *stretch, *shrink, justified_ratio)
+                };
                 assembler.emit_glue(w, ctx.glue_ranges[item_idx].as_ref());
             }
             KpItem::Penalty { .. } => {}

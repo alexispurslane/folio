@@ -402,13 +402,18 @@ fn centered_and_left_headings_never_justify_and_center_glyphs_caret_and_hit_test
         left_long_laid.lines[0].width,
         justified_laid.lines[0].width
     );
-    // Centered multi-line heading keeps the same natural line widths and centers each line.
+    // Centered multi-line heading keeps natural unstretched line widths and centers each line.
     let mut centered_long_cfg = left_long_cfg;
     centered_long_cfg.alignment = AlignmentMode::Centered;
     let centered_long_laid = engine.layout_projection(&long_proj, &centered_long_cfg);
-    assert_eq!(centered_long_laid.lines.len(), left_long_laid.lines.len());
-    for (cl, ll) in centered_long_laid.lines.iter().zip(&left_long_laid.lines) {
-        assert!((cl.width - ll.width).abs() < 1.0);
+    assert!(centered_long_laid.lines.len() >= 2);
+    assert!(
+        centered_long_laid.lines[0].width + 20.0 < justified_laid.lines[0].width,
+        "centered heading line 0 width {} must stay natural, never stretched to justified width {}",
+        centered_long_laid.lines[0].width,
+        justified_laid.lines[0].width
+    );
+    for cl in &centered_long_laid.lines {
         let expected_x = (360.0 - cl.width) * 0.5;
         assert!(
             (cl.x_origin - expected_x).abs() < 1.5,

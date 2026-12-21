@@ -9,6 +9,7 @@ pub mod block_raster;
 mod colr;
 pub mod convergence;
 pub mod fonts;
+pub mod good_rag;
 pub mod knuth_plass;
 pub mod layout;
 mod layout_assemble;
@@ -39,6 +40,10 @@ pub use convergence::{
     HEIGHT_WRITEBACK_BATCH_SIZE, HeightConvergenceWorker, MeasuredBlockHeight,
 };
 pub use fonts::{ArticleFont, CourierPrimePdfFonts, FontBytes, FontLibrary, LoadedFontFace};
+pub use good_rag::{
+    RAG_TRACKING_LIMIT_EM, RAG_WORD_SPACE_LIMIT, RagInputs, RagParagraph, break_lines_good_rag,
+    rag_break_cost,
+};
 #[cfg(target_os = "linux")]
 pub use linux_fonts::{
     FallbackCandidate, FontDiscoveryEnv, LinuxFallbackCacheOutcome, ParsedLinuxFontConfig,

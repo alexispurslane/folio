@@ -6,13 +6,13 @@ use std::ops::Range;
 use std::sync::OnceLock;
 
 const INFINITY_PENALTY: f32 = 10_000.0;
-const FORCED_BREAK_PENALTY: f32 = -10_000.0;
+pub(crate) const FORCED_BREAK_PENALTY: f32 = -10_000.0;
 const FLAGGED_DEMERITS: f32 = 3_000.0;
 const FITNESS_DEMERITS: f32 = 3_000.0;
 const LINE_PENALTY: f32 = 10.0;
 const MAX_FINITE_MEASURE: f32 = 1_000_000.0;
 
-fn sanitize_line_width(w: f32) -> f32 {
+pub(crate) fn sanitize_line_width(w: f32) -> f32 {
     if w.is_finite() {
         w.clamp(40.0, MAX_FINITE_MEASURE)
     } else if w.is_infinite() && w.is_sign_positive() {
@@ -22,7 +22,7 @@ fn sanitize_line_width(w: f32) -> f32 {
     }
 }
 
-fn sanitize_hanging_indent(h: f32, target_w: f32) -> f32 {
+pub(crate) fn sanitize_hanging_indent(h: f32, target_w: f32) -> f32 {
     if h.is_finite() {
         h.clamp(0.0, (target_w - 40.0).max(0.0))
     } else {
@@ -30,7 +30,7 @@ fn sanitize_hanging_indent(h: f32, target_w: f32) -> f32 {
     }
 }
 
-fn sanitize_dim(v: f32) -> f32 {
+pub(crate) fn sanitize_dim(v: f32) -> f32 {
     if v.is_finite() {
         v.clamp(0.0, MAX_FINITE_MEASURE)
     } else {
@@ -352,7 +352,7 @@ struct KpProblem<'a, T> {
     forced_always_feasible: bool,
 }
 
-fn is_legal_break<T>(items: &[KpItem<T>], i: usize) -> bool {
+pub(crate) fn is_legal_break<T>(items: &[KpItem<T>], i: usize) -> bool {
     match items[i] {
         KpItem::Glue { .. } => i > 0 && matches!(items[i - 1], KpItem::Box { .. }),
         KpItem::Penalty { penalty, .. } => sanitize_penalty(penalty) < INFINITY_PENALTY,
@@ -361,7 +361,7 @@ fn is_legal_break<T>(items: &[KpItem<T>], i: usize) -> bool {
 }
 
 /// The longest prefix of `forced` that is strictly ascending and made of legal breakpoints.
-fn valid_forced_prefix<'f, T>(items: &[KpItem<T>], forced: &'f [usize]) -> &'f [usize] {
+pub(crate) fn valid_forced_prefix<'f, T>(items: &[KpItem<T>], forced: &'f [usize]) -> &'f [usize] {
     let mut prev = None;
     let len = forced
         .iter()
@@ -374,7 +374,11 @@ fn valid_forced_prefix<'f, T>(items: &[KpItem<T>], forced: &'f [usize]) -> &'f [
     &forced[..len]
 }
 
-fn end_penalty_info<T>(items: &[KpItem<T>], end_pos: usize, is_final_end: bool) -> (f32, f32, bool, f32) {
+pub(crate) fn end_penalty_info<T>(
+    items: &[KpItem<T>],
+    end_pos: usize,
+    is_final_end: bool,
+) -> (f32, f32, bool, f32) {
     if is_final_end {
         return (0.0, FORCED_BREAK_PENALTY, false, 0.0);
     }
@@ -719,7 +723,7 @@ pub fn break_lines_greedy<T>(items: &[KpItem<T>], line_width: f32) -> Vec<Broken
     lines
 }
 
-fn skip_leading_discardables<T>(items: &[KpItem<T>], mut idx: usize, end: usize) -> usize {
+pub(crate) fn skip_leading_discardables<T>(items: &[KpItem<T>], mut idx: usize, end: usize) -> usize {
     if idx > 0 && idx < end && matches!(items[idx], KpItem::Glue { .. } | KpItem::Penalty { .. }) {
         idx += 1;
     }
@@ -729,7 +733,7 @@ fn skip_leading_discardables<T>(items: &[KpItem<T>], mut idx: usize, end: usize)
     idx
 }
 
-fn first_box_left_protrusion<T>(items: &[KpItem<T>], start: usize, end: usize) -> f32 {
+pub(crate) fn first_box_left_protrusion<T>(items: &[KpItem<T>], start: usize, end: usize) -> f32 {
     for item in &items[start..end] {
         if let KpItem::Box {
             left_protrusion, ..
@@ -741,7 +745,7 @@ fn first_box_left_protrusion<T>(items: &[KpItem<T>], start: usize, end: usize) -
     0.0
 }
 
-fn last_box_right_protrusion<T>(items: &[KpItem<T>], start: usize, end: usize) -> f32 {
+pub(crate) fn last_box_right_protrusion<T>(items: &[KpItem<T>], start: usize, end: usize) -> f32 {
     for item in items[start..end].iter().rev() {
         if let KpItem::Box {
             right_protrusion, ..

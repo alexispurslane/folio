@@ -6,6 +6,7 @@ mod edit_stable;
 use crate::atlas::blob_font_id;
 use crate::block_cache::hash_typography_config;
 use crate::fonts::{ArticleFont, FontLibrary};
+use crate::good_rag::{RagInputs, RagParagraph, break_lines_good_rag, rag_break_cost};
 use crate::knuth_plass::{
     AlignmentMode, HeadingAlignment, KpColumn, KpItem, KpScratch,
     break_lines_knuth_plass_with_indent_scratch, hyphenate_word_en_us,
@@ -366,6 +367,8 @@ struct LayoutScratch {
     word_splits: Vec<(usize, f32)>,
     kp_scratch: KpScratch,
     forced_items: Vec<usize>,
+    rag_break_cost: Vec<f32>,
+    rag_track_units: Vec<f32>,
 }
 
 struct CachedParagraph {
@@ -617,16 +620,7 @@ impl ParagraphLayoutEngine {
                 hard_line_end,
                 &mut self.scratch.forced_items,
             );
-            let broken = break_lines_knuth_plass_with_indent_scratch(
-                &self.scratch.kp_items,
-                KpColumn {
-                    line_width: config.measure_px,
-                    hanging_indent_px: config.hanging_indent_px,
-                    alignment: config.alignment,
-                },
-                &self.scratch.forced_items,
-                &mut self.scratch.kp_scratch,
-            );
+            let broken = break_hard_line_items(full_text, config, &mut self.scratch);
             let last_line_idx = broken.len().saturating_sub(1);
             let ctx = HardLineContext {
                 kp_items: &self.scratch.kp_items,
@@ -972,6 +966,135 @@ fn build_kp_items(
             (optical_cache, hyphen_cache),
         );
         scratch.glue_ranges.resize(scratch.kp_items.len(), None);
+    }
+}
+
+/// Returns `true` when `config` breaks ragged-right proportional prose with Good Rag.
+/// Monospace fonts (`IaWriterMono`, `CourierPrime`) keep rigid fixed-pitch character grids.
+pub(crate) const fn uses_good_rag(config: &TypographyConfig) -> bool {
+    matches!(config.alignment, AlignmentMode::RaggedRight) && !config.article_font.is_monospace()
+}
+
+/// Breaks the prepared `kp_items` of one hard line using Good Rag for proportional ragged-right
+/// prose and Knuth-Plass for justified, centered, or monospace layouts.
+fn break_hard_line_items(
+    full_text: &str,
+    config: &TypographyConfig,
+    scratch: &mut LayoutScratch,
+) -> Vec<crate::knuth_plass::BrokenLine> {
+    if uses_good_rag(config) {
+        populate_rag_inputs(full_text, scratch);
+        break_lines_good_rag(&RagParagraph {
+            items: &scratch.kp_items,
+            line_width: config.measure_px,
+            hanging_indent_px: config.hanging_indent_px,
+            inputs: RagInputs {
+                break_cost: &scratch.rag_break_cost,
+                track_units: &scratch.rag_track_units,
+                em_px: config.font_size_px,
+            },
+            forced: &scratch.forced_items,
+        })
+    } else {
+        break_lines_knuth_plass_with_indent_scratch(
+            &scratch.kp_items,
+            KpColumn {
+                line_width: config.measure_px,
+                hanging_indent_px: config.hanging_indent_px,
+                alignment: config.alignment,
+            },
+            &scratch.forced_items,
+            &mut scratch.kp_scratch,
+        )
+    }
+}
+
+/// Fills `scratch.rag_break_cost` and `scratch.rag_track_units` parallel to `scratch.kp_items`.
+fn populate_rag_inputs(text: &str, scratch: &mut LayoutScratch) {
+    let items = &scratch.kp_items;
+    let atoms = &scratch.atoms;
+    scratch.rag_break_cost.clear();
+    scratch.rag_track_units.clear();
+    scratch.rag_break_cost.resize(items.len(), 0.0);
+    scratch.rag_track_units.resize(items.len(), 0.0);
+
+    for (i, item) in items.iter().enumerate() {
+        match *item {
+            KpItem::Box { payload, .. } => {
+                let slice = &atoms[payload.atom_start as usize..payload.atom_end as usize];
+                let track = slice
+                    .iter()
+                    .filter(|a| a.inline_obj_idx.is_none())
+                    .count() as f32;
+                scratch.rag_track_units[i] = track;
+            }
+            KpItem::Glue { .. } => {
+                scratch.rag_track_units[i] = 1.0;
+                let prev = word_slice_adjacent_to_glue(text, items, atoms, i, false);
+                let next = word_slice_adjacent_to_glue(text, items, atoms, i, true);
+                if !prev.is_empty() && !next.is_empty() {
+                    scratch.rag_break_cost[i] = rag_break_cost(prev, next);
+                }
+            }
+            KpItem::Penalty {
+                penalty,
+                flagged: false,
+                ..
+            } if penalty > 0.0 => {
+                scratch.rag_break_cost[i] = penalty;
+            }
+            KpItem::Penalty { .. } => {}
+        }
+    }
+}
+
+/// Extracts the full word immediately before (`forward == false`) or after (`forward == true`)
+/// the glue at `glue_idx`, spanning across any hyphenation or mid-word split penalties.
+fn word_slice_adjacent_to_glue<'a>(
+    text: &'a str,
+    items: &[KpItem<BoxPayload>],
+    atoms: &[ShapedAtom],
+    glue_idx: usize,
+    forward: bool,
+) -> &'a str {
+    let mut byte_start = usize::MAX;
+    let mut byte_end = 0usize;
+    let slice: &[KpItem<BoxPayload>] = if forward {
+        &items[glue_idx + 1..]
+    } else {
+        &items[..glue_idx]
+    };
+    let mut collect = |item: &KpItem<BoxPayload>| -> bool {
+        match *item {
+            KpItem::Glue { .. } => return false,
+            KpItem::Box { payload, .. } => {
+                let s = &atoms[payload.atom_start as usize..payload.atom_end as usize];
+                if let (Some(first), Some(last)) = (s.first(), s.last()) {
+                    byte_start = byte_start.min(first.byte_range.start);
+                    byte_end = byte_end.max(last.byte_range.end);
+                }
+            }
+            KpItem::Penalty { .. } => {}
+        }
+        true
+    };
+    if forward {
+        for item in slice {
+            if !collect(item) {
+                break;
+            }
+        }
+    } else {
+        for item in slice.iter().rev() {
+            if !collect(item) {
+                break;
+            }
+        }
+    }
+    if byte_start < byte_end {
+        text.get(byte_start..byte_end).unwrap_or("")
+    } else {
+        ""
     }
 }
 

@@ -51,6 +51,11 @@ impl ArticleFont {
             Self::StixTwoText,
         ]
     }
+
+    /// Returns `true` for fixed-pitch monospace fonts whose character grid must stay rigid.
+    pub const fn is_monospace(self) -> bool {
+        matches!(self, Self::IaWriterMono | Self::CourierPrime)
+    }
 }
 
 /// Immutable font file bytes backed by a zero-copy OS memory mapping (`Mmap`) only when proven to
