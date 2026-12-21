@@ -201,21 +201,36 @@ pub fn break_lines_knuth_plass_with_indent<T>(
     let mut scratch = KpScratch::default();
     break_lines_knuth_plass_with_indent_scratch(
         items,
-        line_width,
-        hanging_indent_px,
-        alignment,
+        KpColumn {
+            line_width,
+            hanging_indent_px,
+            alignment,
+        },
+        &[],
         &mut scratch,
     )
 }
 
 /// Same as [`break_lines_knuth_plass_with_indent`], reusing caller-owned DP scratch buffers.
+/// Column geometry for one paragraph: line 0 width, continuation-line indent and alignment.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct KpColumn {
+    pub(crate) line_width: f32,
+    pub(crate) hanging_indent_px: f32,
+    pub(crate) alignment: AlignmentMode,
+}
+
 pub(crate) fn break_lines_knuth_plass_with_indent_scratch<T>(
     items: &[KpItem<T>],
-    line_width: f32,
-    hanging_indent_px: f32,
-    alignment: AlignmentMode,
+    column: KpColumn,
+    forced: &[usize],
     scratch: &mut KpScratch,
 ) -> Vec<BrokenLine> {
+    let KpColumn {
+        line_width,
+        hanging_indent_px,
+        alignment,
+    } = column;
     if items.is_empty() {
         return Vec::new();
     }
@@ -250,15 +265,17 @@ pub(crate) fn break_lines_knuth_plass_with_indent_scratch<T>(
     }
 
     // Collect legal break positions: glue preceded by a box, non-infinite penalties, and end `n`.
+    // Before the last forced break only the forced breaks themselves stay legal.
+    let forced = valid_forced_prefix(items, forced);
+    let last_forced = forced.last().copied();
     scratch.breakpoints.clear();
     scratch.breakpoints.push(0usize);
-    for (i, item) in items.iter().enumerate() {
-        let is_legal = match *item {
-            KpItem::Glue { .. } => i > 0 && matches!(items[i - 1], KpItem::Box { .. }),
-            KpItem::Penalty { penalty, .. } => sanitize_penalty(penalty) < INFINITY_PENALTY,
-            KpItem::Box { .. } => false,
+    for i in 0..n {
+        let allowed = match last_forced {
+            Some(last) if i <= last => forced.binary_search(&i).is_ok(),
+            _ => is_legal_break(items, i),
         };
-        if is_legal {
+        if allowed {
             scratch.breakpoints.push(i);
         }
     }
@@ -273,6 +290,8 @@ pub(crate) fn break_lines_knuth_plass_with_indent_scratch<T>(
         target_w,
         hanging_indent_px: hang,
         alignment,
+        frozen_bp: forced.len(),
+        forced_always_feasible: false,
     };
 
     // Try standard tolerance first, then relax smoothly (TeX emergency stretch) so
@@ -284,6 +303,18 @@ pub(crate) fn break_lines_knuth_plass_with_indent_scratch<T>(
             emergency_stretch,
             &mut scratch.dp_best,
         ) {
+            return lines;
+        }
+    }
+
+    // Forced breaks that no tolerance pass can honor (they did not come from an earlier layout
+    // of this text) are still honored before giving up on them.
+    if !forced.is_empty() {
+        let lenient = KpProblem {
+            forced_always_feasible: true,
+            ..problem
+        };
+        if let Some(lines) = solve_kp_dp(&lenient, 50.0, 120.0, &mut scratch.dp_best) {
             return lines;
         }
     }
@@ -304,6 +335,7 @@ struct DpNode {
     line_demerits: f32,
 }
 
+#[derive(Clone, Copy)]
 struct KpProblem<'a, T> {
     items: &'a [KpItem<T>],
     breakpoints: &'a [usize],
@@ -313,6 +345,33 @@ struct KpProblem<'a, T> {
     target_w: f32,
     hanging_indent_px: f32,
     alignment: AlignmentMode,
+    /// Index in `breakpoints` of the last forced break (0 when nothing is forced). Breakpoints
+    /// `1..=frozen_bp` are the forced breaks, each reachable only from the one before it.
+    frozen_bp: usize,
+    /// Accept forced lines however tight or loose they are (last-resort pass).
+    forced_always_feasible: bool,
+}
+
+fn is_legal_break<T>(items: &[KpItem<T>], i: usize) -> bool {
+    match items[i] {
+        KpItem::Glue { .. } => i > 0 && matches!(items[i - 1], KpItem::Box { .. }),
+        KpItem::Penalty { penalty, .. } => sanitize_penalty(penalty) < INFINITY_PENALTY,
+        KpItem::Box { .. } => false,
+    }
+}
+
+/// The longest prefix of `forced` that is strictly ascending and made of legal breakpoints.
+fn valid_forced_prefix<'f, T>(items: &[KpItem<T>], forced: &'f [usize]) -> &'f [usize] {
+    let mut prev = None;
+    let len = forced
+        .iter()
+        .take_while(|&&f| {
+            let ok = f < items.len() && prev.is_none_or(|p| f > p) && is_legal_break(items, f);
+            prev = Some(f);
+            ok
+        })
+        .count();
+    &forced[..len]
 }
 
 fn end_penalty_info<T>(items: &[KpItem<T>], end_pos: usize, is_final_end: bool) -> (f32, f32, bool, f32) {
@@ -350,6 +409,8 @@ fn solve_kp_dp<T>(
         target_w,
         hanging_indent_px,
         alignment,
+        frozen_bp,
+        forced_always_feasible,
     } = *problem;
     let m = breakpoints.len();
     best.clear();
@@ -375,8 +436,13 @@ fn solve_kp_dp<T>(
 
         let mut best_for_end: Option<DpNode> = None;
 
+        // A forced line runs from the previous forced break; a free line starts at or after the
+        // last forced break.
+        let forced_line = b_idx <= frozen_bp;
+        let min_a = if forced_line { b_idx - 1 } else { frozen_bp };
+        let lenient = forced_line && forced_always_feasible;
         let mut a_idx = b_idx;
-        while a_idx > 0 {
+        while a_idx > min_a {
             a_idx -= 1;
             let Some(prev) = best[a_idx] else {
                 continue;
@@ -417,14 +483,14 @@ fn solve_kp_dp<T>(
             // If this line is already overfull past shrink tolerance, earlier continuation starts
             // are even longer; when `hanging_indent_px > 0`, still test `a_idx == 0` because line 0
             // has the wider unindented `target_w`.
-            if ratio < -1.0 && count_boxes(items, start_pos, end_pos) > 1 {
-                if a_idx > 0 && hanging_indent_px > 0.0 {
+            if !lenient && ratio < -1.0 && count_boxes(items, start_pos, end_pos) > 1 {
+                if a_idx > 0 && hanging_indent_px > 0.0 && min_a == 0 {
                     a_idx = 1;
                     continue;
                 }
                 break;
             }
-            if ratio > max_ratio && !is_forced_last {
+            if !lenient && ratio > max_ratio && !is_forced_last {
                 continue;
             }
 
@@ -739,4 +805,26 @@ fn fitness_class(ratio: f32) -> u8 {
     } else {
         3
     }
+}
+
+/// Breaks like [`break_lines_knuth_plass_with_indent`], but the first lines end exactly at the
+/// item indices in `forced` (ascending legal breakpoints); only the rest is optimized.
+pub fn break_lines_knuth_plass_frozen_prefix<T>(
+    items: &[KpItem<T>],
+    line_width: f32,
+    hanging_indent_px: f32,
+    alignment: AlignmentMode,
+    forced: &[usize],
+) -> Vec<BrokenLine> {
+    let mut scratch = KpScratch::default();
+    break_lines_knuth_plass_with_indent_scratch(
+        items,
+        KpColumn {
+            line_width,
+            hanging_indent_px,
+            alignment,
+        },
+        forced,
+        &mut scratch,
+    )
 }

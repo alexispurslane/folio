@@ -1,11 +1,13 @@
 //! Paragraph shaping and layout engine combining Parley, HarfRust, Knuth-Plass,
 //! Liang hyphenation, and optical hanging punctuation.
 
+mod edit_stable;
+
 use crate::atlas::blob_font_id;
 use crate::block_cache::hash_typography_config;
 use crate::fonts::{ArticleFont, FontLibrary};
 use crate::knuth_plass::{
-    AlignmentMode, HeadingAlignment, KpItem, KpScratch,
+    AlignmentMode, HeadingAlignment, KpColumn, KpItem, KpScratch,
     break_lines_knuth_plass_with_indent_scratch, hyphenate_word_en_us,
 };
 use crate::layout_assemble::{HardLineContext, position_broken_line};
@@ -363,6 +365,7 @@ struct LayoutScratch {
     glue_ranges: Vec<Option<Range<usize>>>,
     word_splits: Vec<(usize, f32)>,
     kp_scratch: KpScratch,
+    forced_items: Vec<usize>,
 }
 
 struct CachedParagraph {
@@ -393,6 +396,8 @@ pub struct ParagraphLayoutEngine {
     cache_clock: u64,
     /// Last observed `FontLibrary::font_epoch()`; mismatches automatically clear cached layouts.
     seen_font_epoch: u64,
+    /// Per-document previous layout of the block being edited, for edit-stable reflow.
+    stable_slots: Vec<edit_stable::StableSlot>,
 }
 
 impl ParagraphLayoutEngine {
@@ -412,6 +417,7 @@ impl ParagraphLayoutEngine {
             para_cache: HashMap::new(),
             cache_clock: 0,
             seen_font_epoch,
+            stable_slots: Vec::new(),
         }
     }
 
@@ -425,6 +431,7 @@ impl ParagraphLayoutEngine {
         self.para_cache.clear();
         self.optical_cache = OpticalMarginCache::new();
         self.hyphen_cache.clear();
+        self.stable_slots.clear();
         self.seen_font_epoch = self.fonts.font_epoch();
     }
 
@@ -465,7 +472,7 @@ impl ParagraphLayoutEngine {
             return Arc::clone(&entry.layout);
         }
 
-        let laid = Arc::new(self.layout_projection_uncached(projection, config));
+        let laid = Arc::new(self.layout_projection_frozen(projection, config, &[]));
         if self.para_cache.len() >= PARA_CACHE_LIMIT {
             evict_oldest_quarter(&mut self.para_cache, |v| v.last_used);
         }
@@ -491,11 +498,15 @@ impl ParagraphLayoutEngine {
         (*self.layout_projection_cached(projection, config)).clone()
     }
 
-    fn layout_projection_uncached(
+    /// Shapes and line-breaks `projection`. Every display byte in `frozen_line_starts` (ascending)
+    /// that still begins a breakable line keeps beginning one; the longest such prefix is kept.
+    fn layout_projection_frozen(
         &mut self,
         projection: &DisplayProjection,
         config: &TypographyConfig,
+        frozen_line_starts: &[usize],
     ) -> PositionedParagraph {
+        let mut frozen_rest = frozen_line_starts;
         let full_text = projection.display_text.as_str();
         let base_line_height = (config.font_size_px * config.line_height_mult).max(12.0);
         let (heading_top_pad, paragraph_gap_px) = paragraph_vertical_padding(projection, config);
@@ -599,11 +610,21 @@ impl ParagraphLayoutEngine {
                 &mut self.optical_cache,
                 &mut self.hyphen_cache,
             );
+            frozen_rest = edit_stable::forced_break_items(
+                &self.scratch.kp_items,
+                &self.scratch.atoms,
+                frozen_rest,
+                hard_line_end,
+                &mut self.scratch.forced_items,
+            );
             let broken = break_lines_knuth_plass_with_indent_scratch(
                 &self.scratch.kp_items,
-                config.measure_px,
-                config.hanging_indent_px,
-                config.alignment,
+                KpColumn {
+                    line_width: config.measure_px,
+                    hanging_indent_px: config.hanging_indent_px,
+                    alignment: config.alignment,
+                },
+                &self.scratch.forced_items,
                 &mut self.scratch.kp_scratch,
             );
             let last_line_idx = broken.len().saturating_sub(1);

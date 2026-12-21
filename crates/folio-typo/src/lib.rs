@@ -47,7 +47,8 @@ pub use linux_fonts::{
 };
 pub use knuth_plass::{
     AlignmentMode, BrokenLine, HeadingAlignment, KpItem, break_lines_greedy,
-    break_lines_knuth_plass, hyphenate_word_en_us, optical_protrusion_factors,
+    break_lines_knuth_plass, break_lines_knuth_plass_frozen_prefix,
+    break_lines_knuth_plass_with_indent, hyphenate_word_en_us, optical_protrusion_factors,
 };
 pub use layout::{
     BaseFontSlant, CaretSpan, ParagraphLayoutEngine, PositionedGlyph, PositionedInlineObject,

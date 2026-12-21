@@ -31,6 +31,8 @@ pub(super) struct ProseBlockSpec<'a> {
     pub(super) generation: u64,
     pub(super) effective_labels_epoch: u64,
     pub(super) block_idx: usize,
+    /// Stable identity `(doc_id, Block::id)` for edit-stable reflow while the caret is in the block.
+    pub(super) lineage: (u64, u64),
     pub(super) cursor_in_block: Option<usize>,
     pub(super) origin: (f32, f32),
     pub(super) is_dimmed: bool,
@@ -434,7 +436,9 @@ where
         (p, l)
     } else {
         let p = project_prose_block(ctx, spec, spec.cursor_in_block);
-        let l = ctx.layout_engine.layout_projection_cached(&p, spec.typo);
+        let l = ctx
+            .layout_engine
+            .layout_projection_edit_stable(&p, spec.typo, spec.lineage);
         (p, l)
     }
 }

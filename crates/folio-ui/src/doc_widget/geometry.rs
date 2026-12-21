@@ -215,7 +215,11 @@ pub(super) fn hit_test_pos_in_tab(
             cursor_in_block,
             |byte_start, items| resolve_citation_label_at(block_idx, byte_start, items, &labels),
         ));
-        let l = layout_engine.layout_projection_cached(&p, &geom.typo);
+        let l = layout_engine.layout_projection_edit_stable(
+            &p,
+            &geom.typo,
+            (tab.doc_id, doc.block(block_idx).id),
+        );
         (p, l)
     };
     let laid = match geom.right_align_width {
@@ -256,7 +260,11 @@ pub(super) fn move_visual_vertical_in_tab(
     let proj = project_block_data_with_offsets(cur_data, Some(cur.offset), |byte_start, items| {
         resolve_citation_label_at(cur.block, byte_start, items, &labels)
     });
-    let raw_laid = layout_engine.layout_projection_cached(&proj, &cur_geom.typo);
+    let raw_laid = layout_engine.layout_projection_edit_stable(
+        &proj,
+        &cur_geom.typo,
+        (tab.doc_id, snap.block(cur.block).id),
+    );
     let laid = match cur_geom.right_align_width {
         Some(w) => Arc::new(right_align_paragraph(&raw_laid, w)),
         None => raw_laid,

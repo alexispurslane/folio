@@ -1358,6 +1358,7 @@ where
                 generation: block.generation,
                 effective_labels_epoch,
                 block_idx: state.block_idx,
+                lineage: (self.params.transclusion.doc_id, block.id),
                 cursor_in_block: placement.cursor_in_block,
                 origin: placement.origin,
                 is_dimmed: state.is_dimmed,
