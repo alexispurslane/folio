@@ -130,6 +130,13 @@ impl FolioApp {
             || !self.workspace.is_single_pane()
     }
 
+    /// Single owner of whether the bottom status HUD takes layout space: it needs
+    /// `show_status_bar`, and in pure Focus mode it also needs `hide_status_bar_in_focus` off.
+    pub(super) fn status_hud_visible(&self) -> bool {
+        self.settings.show_status_bar
+            && !(self.settings.focus_chrome.hide_status_bar_in_focus && !self.is_workbench_sheet_active())
+    }
+
     /// Returns `true` when pure Focus mode allows the Focus Veil to recede quiet titlebar/HUD chrome.
     pub(super) fn is_eligible_for_focus_veil(&self) -> bool {
         !self.is_workbench_sheet_active()

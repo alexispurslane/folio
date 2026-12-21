@@ -1238,6 +1238,10 @@ fn assert_palette_and_settings_context(
         "step {step_idx} ({action:?}): show_status_bar diverged from model"
     );
     assert_eq!(
+        app.settings.focus_chrome.hide_status_bar_in_focus, model.settings.focus_chrome.hide_status_bar_in_focus,
+        "step {step_idx} ({action:?}): hide_status_bar_in_focus diverged from model"
+    );
+    assert_eq!(
         app.settings.writing, model.settings.writing,
         "step {step_idx} ({action:?}): writing settings diverged from model"
     );

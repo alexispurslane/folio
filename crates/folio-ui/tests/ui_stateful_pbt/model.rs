@@ -3904,6 +3904,10 @@ impl ReferenceUiModel {
         self.library_filter = filter;
     }
 
+    pub fn set_hide_status_bar_in_focus(&mut self, enabled: bool) {
+        self.settings.focus_chrome.hide_status_bar_in_focus = enabled;
+    }
+
     pub fn set_show_status_bar(&mut self, enabled: bool) {
         self.settings.show_status_bar = enabled;
     }

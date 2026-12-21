@@ -151,6 +151,24 @@ impl Default for OpenTypeSettings {
     }
 }
 
+/// Focus mode chrome toggles persisted as flat keys in `settings.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FocusChromeSettings {
+    /// Whether the bottom status bar stays hidden while the workspace is in pure Focus mode
+    /// (no sidebar open and a single pane). Only matters while `show_status_bar` is on.
+    #[serde(default = "default_true")]
+    pub hide_status_bar_in_focus: bool,
+}
+
+impl Default for FocusChromeSettings {
+    fn default() -> Self {
+        Self {
+            hide_status_bar_in_focus: true,
+        }
+    }
+}
+
 /// Optional canvas guide toggles persisted as flat keys in `settings.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -329,6 +347,8 @@ pub struct AppSettings {
     /// Whether the bottom status bar displaying writing metrics is visible.
     #[serde(default = "default_true")]
     pub show_status_bar: bool,
+    #[serde(flatten)]
+    pub focus_chrome: FocusChromeSettings,
     pub keymap_mode: KeymapMode,
     /// Default citation style applied to newly created documents and files without overrides.
     pub citation_style: CitationStyle,
@@ -399,6 +419,7 @@ impl Default for AppSettings {
             focus_dimming: FocusDimmingMode::default(),
             typewriter_scroll: false,
             show_status_bar: true,
+            focus_chrome: FocusChromeSettings::default(),
             keymap_mode: KeymapMode::default(),
             citation_style: CitationStyle::default(),
             placement: BibliographyPlacement::default(),

@@ -2188,6 +2188,10 @@ fn execute_typo_mutation(
             let _ = app.update(Message::SetShowStatusBar(v));
             model.set_show_status_bar(v);
         }
+        TypoMutation::HideStatusBarInFocus(v) => {
+            let _ = app.update(Message::SetHideStatusBarInFocus(v));
+            model.set_hide_status_bar_in_focus(v);
+        }
         TypoMutation::ShowPageBreaks(v) => {
             let _ = app.update(Message::SetShowPageBreaks(v));
             model.set_show_page_breaks(v);

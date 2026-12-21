@@ -209,6 +209,7 @@ Another beacon signal here.
 #[test]
 fn session_timer_popover_toggles_dismisses_and_ticks_with_zero_idle_cpu() {
     let (mut app, _dir, _) = boot_app_with_files(&[("draft.md", "# Draft\n\nInitial words here.\n")]);
+    let _ = app.update(Message::SetHideStatusBarInFocus(false));
 
     // Idle by default: zero ticking subscription.
     assert!(

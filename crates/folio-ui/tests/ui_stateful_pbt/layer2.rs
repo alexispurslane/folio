@@ -857,6 +857,37 @@ impl iced_test::Selector for BoundsTextSelector<'_> {
     }
 }
 
+/// Whether the status HUD must render: `show_status_bar`, and outside pure Focus mode
+/// (no sidebar open, single pane) also `hide_status_bar_in_focus` off.
+fn status_hud_expected(app: &FolioApp) -> bool {
+    let snap = app.inspect_ui_state();
+    let s = &snap.persisted_settings;
+    let workbench_sheet =
+        snap.panels.outline_open || snap.panels.right_panel_open || !snap.is_single_pane;
+    s.show_status_bar && !(s.focus_chrome.hide_status_bar_in_focus && !workbench_sheet)
+}
+
+/// Drives the Writing settings checkboxes until the status HUD renders in the current layout.
+fn ensure_status_hud_visible(app: &mut FolioApp) {
+    dismiss_overlays_via_ui(app);
+    if status_hud_expected(app) {
+        return;
+    }
+    open_settings_tab_via_ui(app, SettingsTab::Writing);
+    if !app.settings.show_status_bar {
+        click_id_through_view(app, "settings-show-status-bar").expect("show status bar");
+    }
+    if !status_hud_expected(app) {
+        click_id_through_view(app, "settings-hide-status-bar-in-focus")
+            .expect("stop hiding status bar in Focus mode");
+    }
+    dismiss_overlays_via_ui(app);
+    assert!(
+        status_hud_expected(app),
+        "status HUD must be expected visible after re-enabling"
+    );
+}
+
 fn expected_status_hud_pages(app: &FolioApp, words: usize) -> usize {
     if app.active_doc_script_block_count() == 0 {
         return if words == 0 { 0 } else { words.div_ceil(250) };
@@ -893,7 +924,7 @@ fn assert_iced_hud_and_sidebars(
     };
     let pages = expected_status_hud_pages(app, words);
     let page_label = if pages == 1 { "page" } else { "pages" };
-    if snap.persisted_settings.show_status_bar {
+    if status_hud_expected(app) {
         let expected_stats = format!(
             "{}%  ·  {words} {word_label}  ·  {paragraphs} {para_label}  ·  {pages} {page_label}  ·  {read_mins} min read  ·  {} typed today",
             snap.active_scroll_percent, snap.words_typed_today
@@ -912,7 +943,7 @@ fn assert_iced_hud_and_sidebars(
     } else {
         assert!(
             sim.find(iced_test::selector::id("status-hud")).is_err(),
-            "step {step}: status HUD must be hidden when show_status_bar is false"
+            "step {step}: status HUD must be hidden when show_status_bar is false or Focus mode hides it"
         );
     }
 
@@ -1330,7 +1361,7 @@ fn run_settings_control_interaction(
         ViewInteraction::ClickWritingControl(choice) => {
             open_settings_tab_via_ui(app, SettingsTab::Writing);
             let before = app.inspect_ui_state().persisted_settings;
-            match choice % 7 {
+            match choice % 8 {
                 0 => {
                     select_dropdown_option_through_view(
                         app,
@@ -1357,6 +1388,13 @@ fn run_settings_control_interaction(
                 3 => {
                     click_id_through_view(app, "settings-show-status-bar").unwrap();
                     assert_eq!(app.settings.show_status_bar, !before.show_status_bar);
+                }
+                6 => {
+                    click_id_through_view(app, "settings-hide-status-bar-in-focus").unwrap();
+                    assert_eq!(
+                        app.settings.focus_chrome.hide_status_bar_in_focus,
+                        !before.focus_chrome.hide_status_bar_in_focus
+                    );
                 }
                 4 => {
                     click_id_through_view(app, "settings-smart-quotes").unwrap();
@@ -1884,7 +1922,7 @@ fn run_link_view_interaction(
                 Some((pid, url)),
                 "step {step}: hovering an unfocused link must publish status HUD preview"
             );
-            if app.inspect_ui_state().persisted_settings.show_status_bar {
+            if status_hud_expected(app) {
                 let mut sim = build_sim(app);
                 assert!(
                     sim.find(url).is_ok(),
@@ -2840,11 +2878,7 @@ fn run_drive_speaker_focus_pass(
 
 fn run_toggle_session_timer_popover(app: &mut FolioApp, step: usize) {
     dismiss_overlays_via_ui(app);
-    if !app.settings.show_status_bar {
-        open_settings_tab_via_ui(app, SettingsTab::Writing);
-        click_id_through_view(app, "settings-show-status-bar").expect("re-enable status bar");
-        dismiss_overlays_via_ui(app);
-    }
+    ensure_status_hud_visible(app);
     click_id_through_view(app, STATUS_SESSION_TIMER_TRIGGER_ID)
         .expect("click status-session-timer-trigger");
     assert!(
@@ -2920,11 +2954,7 @@ fn run_exercise_update_popover(app: &mut FolioApp, paths: &FixturePaths, step: u
     };
 
     dismiss_overlays_via_ui(app);
-    if !app.settings.show_status_bar {
-        open_settings_tab_via_ui(app, SettingsTab::Writing);
-        click_id_through_view(app, "settings-show-status-bar").expect("re-enable status bar");
-        dismiss_overlays_via_ui(app);
-    }
+    ensure_status_hud_visible(app);
     if !app.is_appimage_updater_configured() {
         let fake_appimage = paths
             .settings_path
@@ -4154,11 +4184,7 @@ fn run_autosave_and_unsaved_dialog_view_interaction(
         click_id_through_view(app, "settings-autosave").expect("re-enable autosave");
         dismiss_overlays_via_ui(app);
     }
-    if !app.settings.show_status_bar {
-        open_settings_tab_via_ui(app, SettingsTab::Writing);
-        click_id_through_view(app, "settings-show-status-bar").expect("show status bar");
-        dismiss_overlays_via_ui(app);
-    }
+    ensure_status_hud_visible(app);
     app.insert_text_in_active_pane(" autosave-l2");
     assert_eq!(app.active_doc_save_state(), TabSaveState::Dirty);
     assert_iced_view_reflects_app_state(app, step);
@@ -4886,6 +4912,7 @@ fn layer2_chrome_archive_and_appimage_update_flow_work_through_live_view() {
         signature_url: Some("http://127.0.0.1:9/SHA256SUMS.txt.sig".into()),
     };
     app.inject_available_update_for_tests(release.clone());
+    ensure_status_hud_visible(&mut app);
     assert!(app.should_show_status_update_indicator());
     assert!(
         build_sim(&app)

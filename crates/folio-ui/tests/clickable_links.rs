@@ -377,6 +377,7 @@ fn simulator_hover_click_and_drag_on_visible_link_rect_distinguish_navigation_fr
     .expect("write index");
     let opened_external = Arc::new(Mutex::new(Vec::<String>::new()));
     let mut app = boot_with_file(&dir, index_path, Arc::clone(&opened_external));
+    let _ = app.update(Message::SetHideStatusBarInFocus(false));
     let pane_id = app.inspect_ui_state().focused_pane;
 
     // Seed a concrete visible link rect in the active tab as `DocumentWidget::draw` produces.

@@ -162,6 +162,7 @@ impl FolioApp {
             | Message::TogglePageBreaks
             | Message::SetShowScriptPageBreaks(_)
             | Message::SetShowStatusBar(_)
+            | Message::SetHideStatusBarInFocus(_)
             | Message::SetKeymap(_)
             | Message::SetSpellcheck(_)
             | Message::SetSmartQuotes(_)
@@ -1101,6 +1102,9 @@ impl FolioApp {
                 Task::none()
             }
             Message::SetShowStatusBar(enabled) => self.set_show_status_bar(enabled),
+            Message::SetHideStatusBarInFocus(enabled) => {
+                self.set_hide_status_bar_in_focus(enabled)
+            }
             Message::SetKeymap(mode) => self.apply_keymap_mode(mode),
             Message::SetSpellcheck(enabled) => self.apply_spellcheck_enabled(enabled),
             Message::SetSmartQuotes(enabled) => {
@@ -1237,6 +1241,14 @@ impl FolioApp {
     fn set_show_status_bar(&mut self, enabled: bool) -> Task<Message> {
         if self.settings.show_status_bar != enabled {
             self.settings.show_status_bar = enabled;
+            self.persist_settings();
+        }
+        Task::none()
+    }
+
+    fn set_hide_status_bar_in_focus(&mut self, enabled: bool) -> Task<Message> {
+        if self.settings.focus_chrome.hide_status_bar_in_focus != enabled {
+            self.settings.focus_chrome.hide_status_bar_in_focus = enabled;
             self.persist_settings();
         }
         Task::none()

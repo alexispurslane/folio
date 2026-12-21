@@ -43,6 +43,7 @@ fn settings_default_to_cua_keymap_and_spellcheck_enabled() {
     assert_eq!(s.focus_dimming, FocusDimmingMode::Off);
     assert!(!s.typewriter_scroll);
     assert!(s.show_status_bar);
+    assert!(s.focus_chrome.hide_status_bar_in_focus);
     assert_eq!(s.citation_style, CitationStyle::Mla);
     assert_eq!(s.placement, BibliographyPlacement::Bibliography);
     assert!(!s.panels.outline_open);
@@ -77,6 +78,9 @@ fn settings_round_trip_every_field_through_json_file_atomically() {
         focus_dimming: FocusDimmingMode::Sentence,
         typewriter_scroll: true,
         show_status_bar: false,
+        focus_chrome: folio_ui::FocusChromeSettings {
+            hide_status_bar_in_focus: false,
+        },
         keymap_mode: KeymapMode::Emacs,
         citation_style: CitationStyle::ChicagoAuthorDate,
         placement: BibliographyPlacement::Footnote,
@@ -1391,4 +1395,17 @@ mod integration_settings_pbt {
             prop_assert_eq!(checked, expected);
         }
     }
+}
+
+#[test]
+fn settings_files_without_hide_status_bar_in_focus_key_default_to_hiding_it() {
+    let dir = tempdir().expect("tempdir");
+    let old = dir.path().join("old.json");
+    fs::write(&old, r#"{"show_status_bar":true}"#).expect("write");
+    let loaded = AppSettings::load_from_path(&old);
+    assert!(loaded.focus_chrome.hide_status_bar_in_focus);
+
+    let explicit = dir.path().join("explicit.json");
+    fs::write(&explicit, r#"{"hide_status_bar_in_focus":false}"#).expect("write");
+    assert!(!AppSettings::load_from_path(&explicit).focus_chrome.hide_status_bar_in_focus);
 }

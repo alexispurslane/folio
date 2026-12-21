@@ -97,6 +97,7 @@ fn bounded_one_second_autosave_flushes_during_continuous_typing_and_updates_dot_
     write_stamped(&doc_path, "# Essay\n\nOriginal paragraph.", BASE_CLOCK_MS);
 
     let mut app = boot_app(&tmp, vec![doc_path.clone()], BASE_CLOCK_MS);
+    let _ = app.update(Message::SetHideStatusBarInFocus(false));
     let tab_id = app.inspect_ui_state().panes[0].tab_save_states[0].0;
     assert_eq!(app.active_doc_save_state(), TabSaveState::Clean);
     assert!(!app.has_autosave_timer_armed());

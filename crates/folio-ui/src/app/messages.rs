@@ -115,6 +115,7 @@ pub enum Message {
     ClearFocusFilter,
     FocusEntityAtCaret,
     SetShowStatusBar(bool),
+    SetHideStatusBarInFocus(bool),
     SetKeymap(KeymapMode),
     SetSpellcheck(bool),
     SetSmartQuotes(bool),

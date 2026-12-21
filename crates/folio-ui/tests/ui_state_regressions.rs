@@ -1562,6 +1562,8 @@ fn status_bar_checkbox_hides_and_restores_bottom_metrics_hud_and_persists() {
 
     let mut app = boot_test_app(settings_path.clone(), vec![doc_path.clone()]);
     assert!(app.settings.show_status_bar, "status bar must be enabled by default");
+    // Focus mode hides the HUD by default; stop hiding it so the checkbox itself is under test.
+    let _ = app.update(Message::SetHideStatusBarInFocus(false));
     {
         let mut sim = Simulator::with_size(
             iced::Settings::default(),
@@ -7517,4 +7519,74 @@ fn emacs_mode_lets_ctrl_shift_f_and_b_reach_the_editor_as_shift_select_motions()
         map_global_shortcut(&super_shift_b, ctx(KeymapMode::Emacs)),
         ShortcutDispatch::Intercept(Message::ToggleWorkbench)
     ));
+}
+
+fn status_hud_rendered(app: &FolioApp) -> bool {
+    use iced::Size;
+    use iced_test::{Simulator, selector};
+
+    let mut sim = Simulator::with_size(
+        iced::Settings::default(),
+        Size::new(1280.0, 800.0),
+        app.view(),
+    );
+    sim.find(selector::id("status-hud")).is_ok()
+}
+
+#[test]
+fn status_hud_is_hidden_by_default_in_focus_mode_and_returns_outside_it() {
+    use iced::Size;
+    use iced_test::{Simulator, selector};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let settings_path = tmp.path().join("settings.json");
+    let doc_path = tmp.path().join("draft.md");
+    fs::write(&doc_path, "# Title\n\nAlpha beta gamma delta.").expect("write doc");
+
+    let mut app = boot_test_app(settings_path.clone(), vec![doc_path.clone()]);
+    assert!(app.settings.show_status_bar);
+    assert!(app.settings.focus_chrome.hide_status_bar_in_focus);
+    assert!(!app.settings.panels.outline_open);
+    assert!(!app.settings.panels.right_panel_open);
+    assert!(
+        !status_hud_rendered(&app),
+        "pure Focus mode must hide the status HUD by default"
+    );
+
+    // Leaving Focus mode (outline open) brings the HUD back; closing it hides it again.
+    let _ = app.update(Message::ToggleOutline);
+    assert!(status_hud_rendered(&app), "outline open must show the HUD");
+    let _ = app.update(Message::ToggleOutline);
+    assert!(!status_hud_rendered(&app));
+
+    // Unchecking "Hide status bar in Focus mode" shows the HUD in Focus mode.
+    let _ = app.update(Message::ToggleSettings);
+    let _ = app.update(Message::SelectSettingsTab(
+        folio_ui::app::SettingsTab::Writing,
+    ));
+    let msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        let _ = sim
+            .click(selector::id("settings-hide-status-bar-in-focus"))
+            .expect("hide-in-focus checkbox must exist in Writing settings");
+        sim.into_messages().collect()
+    };
+    for m in msgs {
+        let _ = app.update(m);
+    }
+    assert!(!app.settings.focus_chrome.hide_status_bar_in_focus);
+    let _ = app.update(Message::ToggleSettings);
+    assert!(
+        status_hud_rendered(&app),
+        "HUD must render in Focus mode once unhidden"
+    );
+
+    // The choice persists across relaunch.
+    let app2 = boot_test_app(settings_path, vec![doc_path]);
+    assert!(!app2.settings.focus_chrome.hide_status_bar_in_focus);
+    assert!(status_hud_rendered(&app2));
 }

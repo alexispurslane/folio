@@ -60,9 +60,9 @@ pub use popover_dropdown::{
     open_popover_dropdown, step_dropdown_index,
 };
 pub use settings::{
-    AppSettings, CanvasGuideSettings, IntegrationSettings, MAX_RECENT_FILES, OpenTypeSettings,
-    PanelSettings, PublishIntegrationSettings, SETTINGS_SCHEMA_VERSION, UpdateSettings,
-    WritingBehaviorSettings, default_settings_path,
+    AppSettings, CanvasGuideSettings, FocusChromeSettings, IntegrationSettings, MAX_RECENT_FILES,
+    OpenTypeSettings, PanelSettings, PublishIntegrationSettings, SETTINGS_SCHEMA_VERSION,
+    UpdateSettings, WritingBehaviorSettings, default_settings_path,
 };
 
 pub use doc_widget::{

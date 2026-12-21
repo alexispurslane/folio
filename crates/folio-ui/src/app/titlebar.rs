@@ -154,7 +154,7 @@ impl FolioApp {
 
         let left_pad = if show_left { 4.0 } else { 12.0 } * sheet_t;
         let right_pad = if show_right { 4.0 } else { 12.0 } * sheet_t;
-        let bottom_pad = if self.settings.show_status_bar { 8.0 } else { 12.0 } * sheet_t;
+        let bottom_pad = if self.status_hud_visible() { 8.0 } else { 12.0 } * sheet_t;
 
         let workspace_view = self.view_pane_node(&self.workspace.root);
         let center_col = column![
@@ -212,7 +212,7 @@ impl FolioApp {
             .width(Length::Fill);
 
         let mut root_col = column![main_row];
-        if self.settings.show_status_bar {
+        if self.status_hud_visible() {
             root_col = root_col.push(self.view_status_hud(desk_bg));
         }
         let outer_radius = self.window_outer_radius();

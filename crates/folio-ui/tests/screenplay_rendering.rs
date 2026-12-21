@@ -1285,6 +1285,7 @@ fn qa_fixes_dual_dialogue_margin_anchor_page_break_snap_and_status_pages() {
         });
     app.flush_background_workers_sync();
     let _ = app.update(Message::SetShowPageBreaks(true));
+    let _ = app.update(Message::SetHideStatusBarInFocus(false));
 
     // 1. Left-column Dual Dialogue Alt comment must anchor at the full document right edge,
     // strictly to the right of the right-column Dual Dialogue block.

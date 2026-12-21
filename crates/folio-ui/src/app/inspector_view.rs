@@ -202,7 +202,7 @@ impl FolioApp {
                     top_left: inner_r,
                     top_right: 0.0,
                     bottom_right: 0.0,
-                    bottom_left: if self.settings.show_status_bar { 0.0 } else { inner_r },
+                    bottom_left: if self.status_hud_visible() { 0.0 } else { inner_r },
                 },
             },
             p,
@@ -306,7 +306,7 @@ impl FolioApp {
                 radius: iced::border::Radius {
                     top_left: 0.0,
                     top_right: inner_r,
-                    bottom_right: if self.settings.show_status_bar { 0.0 } else { inner_r },
+                    bottom_right: if self.status_hud_visible() { 0.0 } else { inner_r },
                     bottom_left: 0.0,
                 },
             },

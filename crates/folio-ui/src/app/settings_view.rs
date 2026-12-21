@@ -538,6 +538,15 @@ impl FolioApp {
                     ),
                 ),
                 kit::with_id(
+                    "settings-hide-status-bar-in-focus",
+                    kit::checkbox_option(
+                        self.settings.focus_chrome.hide_status_bar_in_focus,
+                        "Hide status bar in Focus mode",
+                        Message::SetHideStatusBarInFocus,
+                        p,
+                    ),
+                ),
+                kit::with_id(
                     "settings-show-page-breaks",
                     kit::checkbox_option(
                         self.settings.canvas_guides.show_page_breaks,
