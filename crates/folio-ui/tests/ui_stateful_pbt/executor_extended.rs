@@ -702,6 +702,21 @@ fn execute_selection_format_action(
             if matches!(op, SelectionFormatOpKind::ApplyLinkViaShortcut(_)) {
                 // No selection: the caret sits inside the word and Ctrl+Shift+K links it.
                 app.set_active_cursor_and_mark(DocPos::new(tree_idx, w_s + 1), None);
+                if !app.is_editor_focused() {
+                    // A blocking overlay (such as FileMenu or Settings) is open: Ctrl+Shift+K
+                    // must not mutate the selection or open the link editor.
+                    let before = app.active_tab_cursor_and_mark();
+                    app.dispatch_editor_key_stroke(KeyStroke::new(
+                        Key::Char('K'),
+                        Modifiers::CTRL | Modifiers::SHIFT,
+                    ));
+                    assert_eq!(
+                        app.active_tab_cursor_and_mark(),
+                        before,
+                        "Ctrl+Shift+K while a blocking overlay is open must not mutate selection"
+                    );
+                    return;
+                }
                 app.dispatch_editor_key_stroke(KeyStroke::new(
                     Key::Char('K'),
                     Modifiers::CTRL | Modifiers::SHIFT,

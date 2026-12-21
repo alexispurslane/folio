@@ -174,7 +174,10 @@ impl FolioApp {
     /// `Ctrl+Shift+K`: opens the link editor on the current prose selection. With no selection,
     /// first selects the word at the caret; with no word there, does nothing.
     pub(super) fn open_link_editor_from_shortcut(&mut self, pane_id: PaneId) -> Task<Message> {
-        if pane_id != self.workspace.focused_pane {
+        if pane_id != self.workspace.focused_pane
+            || self.drag.is_active()
+            || self.overlay.blocks_selection_toolbar()
+        {
             return Task::none();
         }
         if let Some(tab) = self.active_tab_model_mut()
@@ -202,13 +205,26 @@ impl FolioApp {
             tab.session.mark_from_shift = true;
             tab.session.cursor = DocPos::new(cursor.block, range.end);
         }
-        let eligible = self
-            .active_tab_model()
-            .and_then(|tab| self.active_selection_for_toolbar(pane_id, tab))
-            .is_some();
-        if !eligible {
+        // The selection must be linkable: inside one prose block. The caret is then scrolled into
+        // view so the toolbar (and its URL input) has an on-screen anchor.
+        let Some(tab) = self.active_tab_model_mut() else {
+            return Task::none();
+        };
+        let linkable = tab.selected_blocks.is_empty()
+            && !tab.is_drag_selecting()
+            && tab.session.selection().is_some_and(|sel| {
+                sel.start.block == sel.end.block
+                    && sel.start.offset < sel.end.offset
+                    && tab.doc.read(|doc| {
+                        sel.start.block < doc.block_count()
+                            && doc.block(sel.start.block).data.supports_inline_markdown()
+                    })
+            });
+        if !linkable {
             return Task::none();
         }
+        let doc = tab.doc.clone();
+        doc.read(|d| tab.scroll_caret_into_view(d));
         self.update_selection_format(SelectionFormatAction::OpenLinkEditor)
     }
 

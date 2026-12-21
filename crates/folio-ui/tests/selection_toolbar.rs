@@ -770,3 +770,48 @@ fn ctrl_shift_k_with_the_caret_in_whitespace_does_nothing() {
     assert!(!link_input_is_rendered(&app));
     assert_eq!(app.inspect_ui_state().active_doc_blocks[0].1, "Hello  world.");
 }
+
+#[test]
+fn regression_ctrl_shift_k_links_the_caret_word_even_when_its_block_is_scrolled_out_of_view() {
+    // Given a long document whose last paragraph is far below the viewport, with the caret
+    // placed inside a word there without scrolling (found by the Layer 1 model checker)
+    let mut md = String::new();
+    for i in 0..80 {
+        md.push_str(&format!("Filler paragraph number {i} with several words.\n\n"));
+    }
+    md.push_str("Final luminous paragraph.");
+    let (_dir, mut app) = boot_app_with_text(&md);
+    let last = app.inspect_ui_state().active_doc_blocks.len() - 1;
+    app.set_active_cursor_and_mark(DocPos::new(last, 8), None);
+
+    // When the user presses Ctrl+Shift+K and applies a URL
+    app.dispatch_editor_key_stroke(ctrl_shift_k());
+    let _ = app.update(Message::SelectionFormat(
+        SelectionFormatAction::LinkUrlChanged("https://folio.dev".into()),
+    ));
+    let _ = app.update(Message::SelectionFormat(SelectionFormatAction::ApplyLink));
+
+    // Then the caret word is linked
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[last].1,
+        "Final [luminous](https://folio.dev) paragraph."
+    );
+}
+
+#[test]
+fn regression_ctrl_shift_k_while_file_menu_is_open_does_not_mutate_selection() {
+    // Given a prose paragraph with the caret inside a word and the File menu open
+    let (_dir, mut app) = boot_app_with_text("Hello luminous world.");
+    let start_pos = DocPos::new(0, 8);
+    app.set_active_cursor_and_mark(start_pos, None);
+    let _ = app.update(Message::ToggleFileMenu);
+    assert!(app.inspect_ui_state().overlays.file_menu_open);
+
+    // When Ctrl+Shift+K is dispatched while the File menu blocks editor overlays
+    app.dispatch_editor_key_stroke(ctrl_shift_k());
+
+    // Then the cursor and selection stay unchanged and the link editor stays closed
+    assert_eq!(app.active_tab_cursor_and_mark(), Some((start_pos, None)));
+    assert!(app.inspect_ui_state().overlays.file_menu_open);
+    assert!(!link_input_is_rendered(&app));
+}
