@@ -1,6 +1,6 @@
 //! Keystroke types, Emacs/CUA keymap modes, prefix chords, and command dispatch.
 
-use crate::document::ScriptElementKind;
+use crate::document::{InlineFormatKind, ScriptElementKind};
 
 /// Compact bitmask of keyboard modifier keys held during a `KeyStroke`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
@@ -212,6 +212,8 @@ pub enum EditorCommand {
     OpenUnicodePicker,
     /// Opens the inline link editor on the selection (or the word at the caret).
     OpenLinkEditor,
+    /// Toggles inline Markdown formatting (CUA `Ctrl+B/I/U`, `Ctrl+Shift+X`).
+    ToggleInlineFormat(InlineFormatKind),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -321,6 +323,13 @@ impl KeymapDispatcher {
             }
             if let Key::Char(c) = stroke.key {
                 return match c.to_ascii_lowercase() {
+                    'f' if m.shift() => KeyOutcome::Command(EditorCommand::SelectForwardWord),
+                    'f' => KeyOutcome::Command(EditorCommand::ForwardWord),
+                    'b' if m.shift() => KeyOutcome::Command(EditorCommand::SelectBackwardWord),
+                    'b' => KeyOutcome::Command(EditorCommand::BackwardWord),
+                    'd' => KeyOutcome::Command(EditorCommand::KillForwardWord),
+                    '<' => KeyOutcome::Command(EditorCommand::BufferStart),
+                    '>' => KeyOutcome::Command(EditorCommand::BufferEnd),
                     'w' => KeyOutcome::Command(EditorCommand::CopyRegion),
                     'y' => KeyOutcome::Command(EditorCommand::YankPop),
                     'v' if m.shift() => KeyOutcome::Command(EditorCommand::SelectPageUp),
@@ -405,35 +414,16 @@ fn dispatch_common_primary_nav(stroke: KeyStroke) -> Option<EditorCommand> {
 fn dispatch_common_alt(stroke: KeyStroke) -> Option<EditorCommand> {
     match stroke.key {
         Key::Backspace => Some(EditorCommand::KillBackwardWord),
-        Key::Char(c) => match c.to_ascii_lowercase() {
-            'f' if stroke.mods.shift() => Some(EditorCommand::SelectForwardWord),
-            'f' => Some(EditorCommand::ForwardWord),
-            'b' if stroke.mods.shift() => Some(EditorCommand::SelectBackwardWord),
-            'b' => Some(EditorCommand::BackwardWord),
-            'd' => Some(EditorCommand::KillForwardWord),
-            '<' => Some(EditorCommand::BufferStart),
-            '>' => Some(EditorCommand::BufferEnd),
-            '1' if !stroke.mods.shift() => {
-                Some(EditorCommand::ConvertScriptKind(ScriptElementKind::SceneHeading))
-            }
-            '2' if !stroke.mods.shift() => {
-                Some(EditorCommand::ConvertScriptKind(ScriptElementKind::Action))
-            }
-            '3' if !stroke.mods.shift() => {
-                Some(EditorCommand::ConvertScriptKind(ScriptElementKind::Character))
-            }
-            '4' if !stroke.mods.shift() => Some(EditorCommand::ConvertScriptKind(
+        Key::Char(c) if !stroke.mods.shift() => match c {
+            '1' => Some(EditorCommand::ConvertScriptKind(ScriptElementKind::SceneHeading)),
+            '2' => Some(EditorCommand::ConvertScriptKind(ScriptElementKind::Action)),
+            '3' => Some(EditorCommand::ConvertScriptKind(ScriptElementKind::Character)),
+            '4' => Some(EditorCommand::ConvertScriptKind(
                 ScriptElementKind::Parenthetical,
             )),
-            '5' if !stroke.mods.shift() => {
-                Some(EditorCommand::ConvertScriptKind(ScriptElementKind::Dialogue))
-            }
-            '6' if !stroke.mods.shift() => {
-                Some(EditorCommand::ConvertScriptKind(ScriptElementKind::Transition))
-            }
-            '7' if !stroke.mods.shift() => {
-                Some(EditorCommand::ConvertScriptKind(ScriptElementKind::Shot))
-            }
+            '5' => Some(EditorCommand::ConvertScriptKind(ScriptElementKind::Dialogue)),
+            '6' => Some(EditorCommand::ConvertScriptKind(ScriptElementKind::Transition)),
+            '7' => Some(EditorCommand::ConvertScriptKind(ScriptElementKind::Shot)),
             _ => None,
         },
         _ => None,
@@ -452,34 +442,35 @@ fn dispatch_cua(stroke: KeyStroke) -> KeyOutcome {
                 's' => KeyOutcome::Command(EditorCommand::SaveFile),
                 'o' => KeyOutcome::Command(EditorCommand::OpenFile),
                 't' => KeyOutcome::Command(EditorCommand::NewTab),
+                'w' if !stroke.mods.shift() => KeyOutcome::Command(EditorCommand::CloseTab),
                 'z' if stroke.mods.shift() => KeyOutcome::Command(EditorCommand::Redo),
                 'z' => KeyOutcome::Command(EditorCommand::Undo),
                 'y' => KeyOutcome::Command(EditorCommand::Redo),
                 'c' => KeyOutcome::Command(EditorCommand::CopyRegion),
+                'x' if stroke.mods.shift() => {
+                    KeyOutcome::Command(EditorCommand::ToggleInlineFormat(
+                        InlineFormatKind::Strikethrough,
+                    ))
+                }
                 'x' => KeyOutcome::Command(EditorCommand::KillRegion),
                 'v' => KeyOutcome::Command(EditorCommand::Yank),
-                'a' if stroke.mods.shift() => KeyOutcome::Command(EditorCommand::MarkWholeBuffer),
-                'a' => KeyOutcome::Command(EditorCommand::LineStart),
-                'e' if stroke.mods.shift() => KeyOutcome::Command(EditorCommand::SelectLineEnd),
-                'e' => KeyOutcome::Command(EditorCommand::LineEnd),
-                'f' if stroke.mods.shift() => KeyOutcome::Command(EditorCommand::OpenFindPanel),
-                'f' => KeyOutcome::Command(EditorCommand::ForwardChar),
+                'a' => KeyOutcome::Command(EditorCommand::MarkWholeBuffer),
+                'f' => KeyOutcome::Command(EditorCommand::OpenFindPanel),
                 'h' => KeyOutcome::Command(EditorCommand::OpenReplacePanel),
-                // Emacs shift-select motions, only on chords that no CUA shortcut claims
-                // (Ctrl+Shift+F/P/A/B stay Find, Command Palette, Select All and Workbench).
-                'b' => KeyOutcome::Command(EditorCommand::BackwardChar),
-                'n' if stroke.mods.shift() => KeyOutcome::Command(EditorCommand::SelectNextLine),
-                'n' => KeyOutcome::Command(EditorCommand::NextLine),
                 'p' if stroke.mods.shift() => {
                     KeyOutcome::Command(EditorCommand::OpenCommandPalette)
                 }
-                'p' => KeyOutcome::Command(EditorCommand::PreviousLine),
-                'k' if stroke.mods.shift() => KeyOutcome::Command(EditorCommand::OpenLinkEditor),
-                'k' => KeyOutcome::Command(EditorCommand::KillLine),
+                'b' if !stroke.mods.shift() => KeyOutcome::Command(
+                    EditorCommand::ToggleInlineFormat(InlineFormatKind::Bold),
+                ),
+                'i' if !stroke.mods.shift() => KeyOutcome::Command(
+                    EditorCommand::ToggleInlineFormat(InlineFormatKind::Italic),
+                ),
+                'u' if !stroke.mods.shift() => KeyOutcome::Command(
+                    EditorCommand::ToggleInlineFormat(InlineFormatKind::Underline),
+                ),
+                'k' => KeyOutcome::Command(EditorCommand::OpenLinkEditor),
                 'd' if stroke.mods.shift() => KeyOutcome::Command(EditorCommand::ToggleDualDialogue),
-                'd' => KeyOutcome::Command(EditorCommand::DeleteForwardChar),
-                'g' => KeyOutcome::Command(EditorCommand::KeyboardQuit),
-                'w' => KeyOutcome::Command(EditorCommand::CloseTab),
                 _ => KeyOutcome::Unhandled,
             };
         }

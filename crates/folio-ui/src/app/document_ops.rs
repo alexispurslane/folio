@@ -521,6 +521,9 @@ impl FolioApp {
                 ));
             }
             EditorCommand::OpenLinkEditor => return self.open_link_editor_from_shortcut(pid),
+            EditorCommand::ToggleInlineFormat(kind) => {
+                return self.toggle_inline_format_from_shortcut(pid, kind);
+            }
             _ => {}
         }
         Task::none()

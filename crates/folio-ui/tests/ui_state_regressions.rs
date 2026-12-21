@@ -7490,17 +7490,23 @@ fn emacs_mode_lets_ctrl_shift_f_and_b_reach_the_editor_as_shift_select_motions()
         overlay: ShortcutOverlayState::None,
     };
     let ctrl_shift = keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT;
+    let ctrl_f = press("f", Code::KeyF, keyboard::Modifiers::CTRL);
     let ctrl_shift_f = press("f", Code::KeyF, ctrl_shift);
     let ctrl_shift_b = press("b", Code::KeyB, ctrl_shift);
+    let ctrl_shift_a = press("a", Code::KeyA, ctrl_shift);
 
-    // Emacs: both chords pass through to the keymap (shift-select forward/backward-char).
-    for ev in [&ctrl_shift_f, &ctrl_shift_b] {
+    // Emacs: all shifted motion chords and Ctrl+F pass through to the keymap.
+    for ev in [&ctrl_f, &ctrl_shift_f, &ctrl_shift_b, &ctrl_shift_a] {
         assert!(
             matches!(map_global_shortcut(ev, ctx(KeymapMode::Emacs)), ShortcutDispatch::PassThrough),
             "Emacs mode must not intercept {ev:?}"
         );
     }
-    // Hybrid CUA: the chords keep Find and the workbench toggle.
+    // Pure CUA: Ctrl+F and Ctrl+Shift+F open Find, and Ctrl+Shift+B toggles the workbench.
+    assert!(matches!(
+        map_global_shortcut(&ctrl_f, ctx(KeymapMode::Cua)),
+        ShortcutDispatch::Intercept(Message::OpenSearchPanel { replace: false })
+    ));
     assert!(matches!(
         map_global_shortcut(&ctrl_shift_f, ctx(KeymapMode::Cua)),
         ShortcutDispatch::Intercept(Message::OpenSearchPanel { replace: false })

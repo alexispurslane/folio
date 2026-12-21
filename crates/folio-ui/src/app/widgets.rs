@@ -966,15 +966,15 @@ fn map_global_search_shortcut(
     if !(press.modifiers.control() || press.modifiers.logo()) || press.modifiers.alt() {
         return None;
     }
-    // Emacs mode keeps Ctrl+Shift+F for shift-select forward-char; Cmd+Shift+F still finds.
-    let replace = if press.modifiers.shift()
-        && (keymap_mode == KeymapMode::Cua || press.modifiers.logo())
-        && matches_ascii_letter(press, 'f', keyboard::key::Code::KeyF)
+    // Pure CUA: Ctrl+F and Ctrl+Shift+F open Find; Ctrl+H opens Replace.
+    // Pure Emacs: Ctrl+F / Ctrl+Shift+F stay forward-char / shift-select; Cmd+Shift+F still finds.
+    let is_f = matches_ascii_letter(press, 'f', keyboard::key::Code::KeyF);
+    let is_h = matches_ascii_letter(press, 'h', keyboard::key::Code::KeyH);
+    let replace = if is_f
+        && (keymap_mode == KeymapMode::Cua || (press.modifiers.logo() && press.modifiers.shift()))
     {
         false
-    } else if (keymap_mode == KeymapMode::Cua || press.modifiers.logo())
-        && matches_ascii_letter(press, 'h', keyboard::key::Code::KeyH)
-    {
+    } else if is_h && (keymap_mode == KeymapMode::Cua || press.modifiers.logo()) {
         true
     } else {
         return None;

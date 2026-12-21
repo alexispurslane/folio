@@ -26,7 +26,7 @@ pub const PALETTE_COMMANDS: &[PaletteCommandSpec] = &[
         "Toggle Workbench (Focus Mode)",
         "focus workbench panels sidebars zen distraction free",
         Some("Titlebar > Workbench"),
-        (Some("Ctrl+Shift+B"), Some("Ctrl+Shift+B")),
+        (Some("Ctrl+Shift+B"), Some("C-c w")),
         10,
     ),
     cmd!(
@@ -35,7 +35,7 @@ pub const PALETTE_COMMANDS: &[PaletteCommandSpec] = &[
         "Search",
         "find regex panel sidebar",
         Some("Document > Search"),
-        (Some("Ctrl+Shift+F"), Some("Ctrl+Shift+F")),
+        (Some("Ctrl+F"), Some("C-s")),
         1,
     ),
     cmd!(
@@ -162,7 +162,7 @@ pub const PALETTE_COMMANDS: &[PaletteCommandSpec] = &[
         "Select All",
         "mark whole buffer document",
         None,
-        (Some("Ctrl+Shift+A"), Some("C-x h")),
+        (Some("Ctrl+A"), Some("C-x h")),
         24,
     ),
     cmd!(

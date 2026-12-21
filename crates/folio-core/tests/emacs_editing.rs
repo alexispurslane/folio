@@ -256,53 +256,102 @@ fn emacs_ctrl_shift_motions_extend_an_explicit_mark_without_dropping_it() {
 }
 
 #[test]
-fn hybrid_cua_ctrl_shift_emacs_motions_select_where_no_cua_shortcut_claims_the_chord() {
+fn pure_cua_mode_removes_emacs_chords_and_binds_standard_cua_navigation_and_formatting() {
+    use folio_core::InlineFormatKind;
+
     let mut doc = DocumentBuffer::from_markdown("Alpha beta gamma\n\nSecond block");
     let mut session = EditorSession::new();
     let mut km = KeymapDispatcher::new(KeymapMode::Cua);
     let cs = |c: char| KeyStroke::new(Key::Char(c), Modifiers::CTRL | Modifiers::SHIFT);
 
-    session.cursor = DocPos::new(0, 6);
-    run_key(&mut km, &mut session, &mut doc, cs('e'));
-    assert_eq!(selected_text(&session, &doc).as_deref(), Some("beta gamma"));
-
-    run_key(&mut km, &mut session, &mut doc, cs('n'));
-    assert_eq!(session.cursor.block, 1);
-    assert_eq!(session.mark, Some(DocPos::new(0, 6)));
-
-    session.clear_selection();
-    session.cursor = DocPos::new(0, 0);
-    run_key(
-        &mut km,
-        &mut session,
-        &mut doc,
-        KeyStroke::new(Key::Char('f'), Modifiers::ALT | Modifiers::SHIFT),
+    // Pure CUA formatting shortcuts.
+    assert_eq!(
+        km.dispatch(KeyStroke::ctrl('b')),
+        KeyOutcome::Command(folio_core::EditorCommand::ToggleInlineFormat(
+            InlineFormatKind::Bold
+        ))
     );
-    assert_eq!(selected_text(&session, &doc).as_deref(), Some("Alpha"));
+    assert_eq!(
+        km.dispatch(KeyStroke::ctrl('i')),
+        KeyOutcome::Command(folio_core::EditorCommand::ToggleInlineFormat(
+            InlineFormatKind::Italic
+        ))
+    );
+    assert_eq!(
+        km.dispatch(KeyStroke::ctrl('u')),
+        KeyOutcome::Command(folio_core::EditorCommand::ToggleInlineFormat(
+            InlineFormatKind::Underline
+        ))
+    );
+    assert_eq!(
+        km.dispatch(cs('x')),
+        KeyOutcome::Command(folio_core::EditorCommand::ToggleInlineFormat(
+            InlineFormatKind::Strikethrough
+        ))
+    );
 
-    // CUA shortcuts keep their chords.
+    // Pure CUA Find, Select All, Command Palette, Close Tab, Link.
+    assert_eq!(
+        km.dispatch(KeyStroke::ctrl('f')),
+        KeyOutcome::Command(folio_core::EditorCommand::OpenFindPanel)
+    );
     assert_eq!(
         km.dispatch(cs('f')),
         KeyOutcome::Command(folio_core::EditorCommand::OpenFindPanel)
+    );
+    assert_eq!(
+        km.dispatch(KeyStroke::ctrl('a')),
+        KeyOutcome::Command(folio_core::EditorCommand::MarkWholeBuffer)
     );
     assert_eq!(
         km.dispatch(cs('p')),
         KeyOutcome::Command(folio_core::EditorCommand::OpenCommandPalette)
     );
     assert_eq!(
-        km.dispatch(cs('a')),
-        KeyOutcome::Command(folio_core::EditorCommand::MarkWholeBuffer)
+        km.dispatch(KeyStroke::ctrl('w')),
+        KeyOutcome::Command(folio_core::EditorCommand::CloseTab)
     );
-    // Ctrl+Shift+B is the global workbench toggle in Hybrid CUA, so the keymap never selects.
-    assert_ne!(
-        km.dispatch(cs('b')),
-        KeyOutcome::Command(folio_core::EditorCommand::SelectBackwardChar)
+    assert_eq!(
+        km.dispatch(KeyStroke::ctrl('k')),
+        KeyOutcome::Command(folio_core::EditorCommand::OpenLinkEditor)
     );
+    assert_eq!(
+        km.dispatch(cs('k')),
+        KeyOutcome::Command(folio_core::EditorCommand::OpenLinkEditor)
+    );
+
+    // Emacs control and Alt motions are not active in pure CUA mode.
+    for stroke in [
+        KeyStroke::ctrl('e'),
+        cs('e'),
+        KeyStroke::ctrl('n'),
+        cs('n'),
+        KeyStroke::ctrl('p'),
+        KeyStroke::ctrl('d'),
+        KeyStroke::ctrl('g'),
+        KeyStroke::alt('f'),
+        KeyStroke::alt('b'),
+        KeyStroke::alt('d'),
+        KeyStroke::new(Key::Char('f'), Modifiers::ALT | Modifiers::SHIFT),
+        KeyStroke::new(Key::Char('b'), Modifiers::ALT | Modifiers::SHIFT),
+    ] {
+        assert_eq!(
+            km.dispatch(stroke),
+            KeyOutcome::Unhandled,
+            "Emacs chord {stroke:?} must not trigger in pure CUA mode"
+        );
+    }
+
+    // Standard CUA Ctrl+A selects the whole buffer.
+    session.cursor = DocPos::new(0, 6);
+    run_key(&mut km, &mut session, &mut doc, KeyStroke::ctrl('a'));
+    let sel = session.selection().expect("Ctrl+A must select all in CUA");
+    assert_eq!(doc.extract_range_text(sel), "Alpha beta gamma\n\nSecond block");
     session.check_invariants(&doc);
 }
 
 #[test]
-fn emacs_c_c_w_toggles_the_workbench_since_ctrl_shift_b_now_selects() {
+fn emacs_c_c_w_toggles_the_workbench_and_ctrl_shift_a_selects_to_line_start() {
     let mut em = KeymapDispatcher::new(KeymapMode::Emacs);
     assert_eq!(
         em.dispatch(KeyStroke::ctrl('c')),
@@ -316,113 +365,83 @@ fn emacs_c_c_w_toggles_the_workbench_since_ctrl_shift_b_now_selects() {
         em.dispatch(KeyStroke::new(Key::Char('B'), Modifiers::CTRL | Modifiers::SHIFT)),
         KeyOutcome::Command(folio_core::EditorCommand::SelectBackwardChar)
     );
+    assert_eq!(
+        em.dispatch(KeyStroke::new(Key::Char('A'), Modifiers::CTRL | Modifiers::SHIFT)),
+        KeyOutcome::Command(folio_core::EditorCommand::SelectLineStart)
+    );
+    assert_eq!(
+        em.dispatch(KeyStroke::ctrl('w')),
+        KeyOutcome::Command(folio_core::EditorCommand::KillRegion)
+    );
+    // Emacs mode does not bind Ctrl+I or Ctrl+U to inline formatting.
+    assert_eq!(em.dispatch(KeyStroke::ctrl('i')), KeyOutcome::Unhandled);
+    assert_eq!(em.dispatch(KeyStroke::ctrl('u')), KeyOutcome::Unhandled);
 }
 
 #[test]
-fn ctrl_shift_k_opens_the_link_editor_in_both_keymaps_and_ctrl_k_still_kills() {
-    for mode in [KeymapMode::Cua, KeymapMode::Emacs] {
-        let mut km = KeymapDispatcher::new(mode);
-        assert_eq!(
-            km.dispatch(KeyStroke::new(
-                Key::Char('K'),
-                Modifiers::CTRL | Modifiers::SHIFT
-            )),
-            KeyOutcome::Command(folio_core::EditorCommand::OpenLinkEditor),
-            "Ctrl+Shift+K must open the link editor in {mode:?}"
-        );
-        assert_eq!(
-            km.dispatch(KeyStroke::ctrl('k')),
-            KeyOutcome::Command(folio_core::EditorCommand::KillLine),
-            "Ctrl+K must stay KillLine in {mode:?}"
-        );
-    }
+fn link_and_kill_line_shortcuts_follow_pure_cua_and_emacs_modes() {
+    let mut cua = KeymapDispatcher::new(KeymapMode::Cua);
+    let mut em = KeymapDispatcher::new(KeymapMode::Emacs);
+    let ctrl_shift_k = KeyStroke::new(Key::Char('K'), Modifiers::CTRL | Modifiers::SHIFT);
+
+    assert_eq!(
+        cua.dispatch(ctrl_shift_k),
+        KeyOutcome::Command(folio_core::EditorCommand::OpenLinkEditor)
+    );
+    assert_eq!(
+        cua.dispatch(KeyStroke::ctrl('k')),
+        KeyOutcome::Command(folio_core::EditorCommand::OpenLinkEditor),
+        "Ctrl+K opens link editor in pure CUA mode"
+    );
+    assert_eq!(
+        em.dispatch(ctrl_shift_k),
+        KeyOutcome::Command(folio_core::EditorCommand::OpenLinkEditor)
+    );
+    assert_eq!(
+        em.dispatch(KeyStroke::ctrl('k')),
+        KeyOutcome::Command(folio_core::EditorCommand::KillLine),
+        "Ctrl+K stays KillLine in pure Emacs mode"
+    );
 }
 
 #[test]
-fn cua_mode_supports_emacs_basic_line_motion_and_killing() {
-    let mut doc = DocumentBuffer::from_markdown("Alpha beta\n\nGamma delta");
-    let mut session = EditorSession::new();
-    let mut km = KeymapDispatcher::new(KeymapMode::Cua);
-
-    // Ctrl+E jumps to end of block; Ctrl+A returns to start of block (not Select All).
-    run_key(&mut km, &mut session, &mut doc, KeyStroke::ctrl('e'));
-    assert_eq!(session.cursor, DocPos::new(0, 10));
-    assert!(session.selection().is_none());
-
-    run_key(&mut km, &mut session, &mut doc, KeyStroke::ctrl('a'));
-    assert_eq!(session.cursor, DocPos::new(0, 0));
-    assert!(session.selection().is_none());
-
-    // Ctrl+F / Ctrl+B move forward and backward by one character.
-    run_key(&mut km, &mut session, &mut doc, KeyStroke::ctrl('f'));
-    run_key(&mut km, &mut session, &mut doc, KeyStroke::ctrl('f'));
-    assert_eq!(session.cursor, DocPos::new(0, 2));
-    run_key(&mut km, &mut session, &mut doc, KeyStroke::ctrl('b'));
-    assert_eq!(session.cursor, DocPos::new(0, 1));
-
-    // Ctrl+N / Ctrl+P move between lines/blocks.
-    run_key(&mut km, &mut session, &mut doc, KeyStroke::ctrl('n'));
-    assert_eq!(session.cursor.block, 1);
-    run_key(&mut km, &mut session, &mut doc, KeyStroke::ctrl('p'));
-    assert_eq!(session.cursor.block, 0);
-
-    // Ctrl+D deletes forward character; Ctrl+K kills to end of line.
-    run_key(&mut km, &mut session, &mut doc, KeyStroke::ctrl('a'));
-    run_key(&mut km, &mut session, &mut doc, KeyStroke::ctrl('d'));
-    assert_eq!(doc.block_text(0), "lpha beta");
-
-    run_key(&mut km, &mut session, &mut doc, KeyStroke::alt('f'));
-    let eff = run_key(&mut km, &mut session, &mut doc, KeyStroke::ctrl('k'));
-    assert_eq!(eff, Some(CommandEffect::CopiedToClipboard(" beta".into())));
-    assert_eq!(doc.block_text(0), "lpha");
-
-    // Ctrl+Z still undoes and Ctrl+V still pastes.
-    run_key(&mut km, &mut session, &mut doc, KeyStroke::ctrl('z'));
-    assert_eq!(doc.block_text(0), "lpha beta");
-    session.check_invariants(&doc);
-}
-
-#[test]
-fn cua_mode_binds_ctrl_shift_a_to_select_all_and_ctrl_shift_f_to_find() {
+fn pure_cua_and_emacs_find_replace_and_select_all_bindings_stay_distinct() {
     let mut doc = DocumentBuffer::from_markdown("First alpha\n\nSecond beta");
     let mut session = EditorSession::new();
     let mut km = KeymapDispatcher::new(KeymapMode::Cua);
-
     let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
-    run_key(
-        &mut km,
-        &mut session,
-        &mut doc,
-        KeyStroke::new(Key::Char('a'), ctrl_shift),
-    );
-    let sel = session
-        .selection()
-        .expect("Ctrl+Shift+A selects entire buffer");
+
+    run_key(&mut km, &mut session, &mut doc, KeyStroke::ctrl('a'));
+    let sel = session.selection().expect("Ctrl+A selects entire buffer in CUA");
     assert_eq!(doc.extract_range_text(sel), "First alpha\n\nSecond beta");
 
     assert_eq!(
-        km.dispatch(KeyStroke::new(Key::Char('f'), ctrl_shift)),
+        km.dispatch(KeyStroke::ctrl('f')),
         KeyOutcome::Command(folio_core::EditorCommand::OpenFindPanel),
-        "Ctrl+Shift+F opens the Find panel in Hybrid CUA"
+        "Ctrl+F opens the Find panel in CUA"
     );
     assert_eq!(
-        km.dispatch(KeyStroke::ctrl('f')),
-        KeyOutcome::Command(folio_core::EditorCommand::ForwardChar),
-        "Ctrl+F stays Emacs forward-char in Hybrid CUA"
+        km.dispatch(KeyStroke::new(Key::Char('f'), ctrl_shift)),
+        KeyOutcome::Command(folio_core::EditorCommand::OpenFindPanel),
+        "Ctrl+Shift+F also opens the Find panel in CUA"
     );
     assert_eq!(
         km.dispatch(KeyStroke::ctrl('h')),
         KeyOutcome::Command(folio_core::EditorCommand::OpenReplacePanel),
-        "Ctrl+H opens Find & Replace in Hybrid CUA"
+        "Ctrl+H opens Find & Replace in CUA"
     );
     assert_eq!(
         km.dispatch(KeyStroke::new(Key::Char('h'), ctrl_shift)),
         KeyOutcome::Command(folio_core::EditorCommand::OpenReplacePanel),
-        "Ctrl+Shift+H opens Find & Replace in Hybrid CUA"
+        "Ctrl+Shift+H opens Find & Replace in CUA"
     );
 
-    // Emacs mode keeps C-s/C-r inline I-search and binds Alt+% to Find & Replace.
+    // Emacs mode keeps C-s/C-r inline I-search, Ctrl+F forward-char, and Alt+% Find & Replace.
     let mut em = KeymapDispatcher::new(KeymapMode::Emacs);
+    assert_eq!(
+        em.dispatch(KeyStroke::ctrl('f')),
+        KeyOutcome::Command(folio_core::EditorCommand::ForwardChar)
+    );
     assert_eq!(
         em.dispatch(KeyStroke::alt('%')),
         KeyOutcome::Command(folio_core::EditorCommand::OpenReplacePanel)
@@ -475,8 +494,8 @@ fn command_palette_binds_ctrl_shift_p_in_cua_and_alt_x_in_emacs() {
     );
     assert_eq!(
         cua.dispatch(KeyStroke::ctrl('k')),
-        KeyOutcome::Command(folio_core::EditorCommand::KillLine),
-        "Ctrl+K must stay KillLine in CUA mode"
+        KeyOutcome::Command(folio_core::EditorCommand::OpenLinkEditor),
+        "Ctrl+K must open the link editor in CUA mode"
     );
     assert_eq!(
         cua.dispatch(KeyStroke::alt('x')),

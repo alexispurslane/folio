@@ -1380,7 +1380,7 @@ fn run_settings_control_interaction(
                     select_dropdown_option_through_view(
                         app,
                         "settings-keymap",
-                        "Hybrid CUA",
+                        "CUA",
                         app.settings.keymap_mode == KeymapMode::Cua,
                     );
                     assert_eq!(app.settings.keymap_mode, KeymapMode::Cua);

@@ -663,14 +663,33 @@ fn execute_selection_format_action(
                 }
                 _ => unreachable!(),
             };
+            let trigger_toggle = |app: &mut FolioApp| {
+                if model.settings.keymap_mode == folio_core::KeymapMode::Cua
+                    && app.is_editor_focused()
+                    && block_slot % 2 == 1
+                {
+                    let stroke = match kind {
+                        InlineFormatKind::Bold => KeyStroke::ctrl('b'),
+                        InlineFormatKind::Italic => KeyStroke::ctrl('i'),
+                        InlineFormatKind::Underline => KeyStroke::ctrl('u'),
+                        InlineFormatKind::Strikethrough => KeyStroke::new(
+                            Key::Char('X'),
+                            Modifiers::CTRL | Modifiers::SHIFT,
+                        ),
+                    };
+                    app.dispatch_editor_key_stroke(stroke);
+                } else {
+                    let _ = app.update(Message::SelectionFormat(SelectionFormatAction::Toggle(
+                        kind,
+                    )));
+                }
+            };
             if let Some((in_s, in_e)) = find_wrapped_word(&text, open, close) {
                 app.set_active_cursor_and_mark(
                     DocPos::new(tree_idx, in_e),
                     Some(DocPos::new(tree_idx, in_s)),
                 );
-                let _ = app.update(Message::SelectionFormat(SelectionFormatAction::Toggle(
-                    kind,
-                )));
+                trigger_toggle(app);
                 let outer_s = in_s - open.len();
                 let outer_e = in_e + close.len();
                 let inner = text[in_s..in_e].to_owned();
@@ -682,9 +701,7 @@ fn execute_selection_format_action(
                     DocPos::new(tree_idx, w_e),
                     Some(DocPos::new(tree_idx, w_s)),
                 );
-                let _ = app.update(Message::SelectionFormat(SelectionFormatAction::Toggle(
-                    kind,
-                )));
+                trigger_toggle(app);
                 let wrapped = format!("{open}{}{close}", &text[w_s..w_e]);
                 model
                     .active_doc_mut()

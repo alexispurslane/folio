@@ -171,8 +171,42 @@ impl FolioApp {
         )
     }
 
-    /// `Ctrl+Shift+K`: opens the link editor on the current prose selection. With no selection,
-    /// first selects the word at the caret; with no word there, does nothing.
+    /// Selects the alphanumeric/`_` word at the caret when no selection is active inside a prose
+    /// block. Returns `true` if a word was selected.
+    fn select_caret_word_if_unselected(&mut self) -> bool {
+        let Some(tab) = self.active_tab_model_mut() else {
+            return false;
+        };
+        if tab.session.selection().is_some() {
+            return false;
+        }
+        let cursor = tab.session.cursor;
+        let word = tab.doc.read(|doc| {
+            if cursor.block >= doc.block_count()
+                || !doc.block(cursor.block).data.supports_inline_markdown()
+            {
+                return None;
+            }
+            let text = doc.block_text(cursor.block);
+            let range = word_range_at(&text, cursor.offset);
+            let is_word = text[range.clone()]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            is_word.then_some(range)
+        });
+        let Some(range) = word else {
+            return false;
+        };
+        tab.session.mark = Some(DocPos::new(cursor.block, range.start));
+        tab.session.mark_from_shift = true;
+        tab.session.cursor = DocPos::new(cursor.block, range.end);
+        true
+    }
+
+    /// `Ctrl+K` (CUA) / `Ctrl+Shift+K` (both keymaps): opens the link editor on the current prose
+    /// selection. With no selection, first selects the word at the caret; with no word there, does
+    /// nothing.
     pub(super) fn open_link_editor_from_shortcut(&mut self, pane_id: PaneId) -> Task<Message> {
         if pane_id != self.workspace.focused_pane
             || self.drag.is_active()
@@ -180,30 +214,12 @@ impl FolioApp {
         {
             return Task::none();
         }
-        if let Some(tab) = self.active_tab_model_mut()
-            && tab.session.selection().is_none()
+        if self
+            .active_tab_model()
+            .is_some_and(|tab| tab.session.selection().is_none())
+            && !self.select_caret_word_if_unselected()
         {
-            let cursor = tab.session.cursor;
-            let word = tab.doc.read(|doc| {
-                if cursor.block >= doc.block_count()
-                    || !doc.block(cursor.block).data.supports_inline_markdown()
-                {
-                    return None;
-                }
-                let text = doc.block_text(cursor.block);
-                let range = word_range_at(&text, cursor.offset);
-                let is_word = text[range.clone()]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_alphanumeric() || c == '_');
-                is_word.then_some(range)
-            });
-            let Some(range) = word else {
-                return Task::none();
-            };
-            tab.session.mark = Some(DocPos::new(cursor.block, range.start));
-            tab.session.mark_from_shift = true;
-            tab.session.cursor = DocPos::new(cursor.block, range.end);
+            return Task::none();
         }
         // The selection must be linkable: inside one prose block. The caret is then scrolled into
         // view so the toolbar (and its URL input) has an on-screen anchor.
@@ -226,6 +242,56 @@ impl FolioApp {
         let doc = tab.doc.clone();
         doc.read(|d| tab.scroll_caret_into_view(d));
         self.update_selection_format(SelectionFormatAction::OpenLinkEditor)
+    }
+
+    /// CUA `Ctrl+B` / `Ctrl+I` / `Ctrl+U` / `Ctrl+Shift+X`: toggles `kind` on the active prose
+    /// selection, on the word at the caret when unselected, or inserts/removes an empty delimiter
+    /// pair around the caret on empty space.
+    pub(super) fn toggle_inline_format_from_shortcut(
+        &mut self,
+        pane_id: PaneId,
+        kind: InlineFormatKind,
+    ) -> Task<Message> {
+        if pane_id != self.workspace.focused_pane
+            || self.drag.is_active()
+            || self.overlay.blocks_selection_toolbar()
+        {
+            return Task::none();
+        }
+        let has_selection = self
+            .active_tab_model()
+            .is_some_and(|tab| tab.session.selection().is_some());
+        if has_selection || self.select_caret_word_if_unselected() {
+            return self.update_selection_format(SelectionFormatAction::Toggle(kind));
+        }
+        let (open, close) = kind.delimiters();
+        self.edit_pane_doc_and_refresh(pane_id, |tab, doc| {
+            let cur = doc.clamp_pos(tab.session.cursor);
+            if !tab.selected_blocks.is_empty()
+                || cur.block >= doc.block_count()
+                || !doc.block(cur.block).data.supports_inline_markdown()
+            {
+                return;
+            }
+            let text = doc.block_text(cur.block).into_owned();
+            let before = text.get(..cur.offset).unwrap_or("");
+            let after = text.get(cur.offset..).unwrap_or("");
+            if before.ends_with(open) && after.starts_with(close) {
+                let start = cur.offset - open.len();
+                let end = cur.offset + close.len();
+                let out = doc.replace_range(
+                    DocPos::new(cur.block, start)..DocPos::new(cur.block, end),
+                    "",
+                    cur,
+                );
+                tab.session.cursor = out.new_cursor;
+            } else {
+                let pair = format!("{open}{close}");
+                let _ = doc.replace_range(cur..cur, &pair, cur);
+                tab.session.cursor = DocPos::new(cur.block, cur.offset + open.len());
+            }
+            tab.session.clear_selection();
+        })
     }
 
     pub(super) fn sync_selection_toolbar_on_change(&mut self) {

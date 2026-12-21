@@ -789,7 +789,7 @@ fn settings_keymap_dropdown_switches_mode_updates_description_and_persists() {
         }
     }
 
-    let cua_desc = "Ctrl+C/X/V/Z/Y clipboard and undo, Ctrl+Shift+A select all, Ctrl+Shift+F find, Ctrl+H replace, plus Emacs Ctrl+A/E/F/B/P/N/K/D.";
+    let cua_desc = "Standard CUA bindings: Ctrl+C/X/V/Z/Y clipboard and undo, Ctrl+A select all, Ctrl+F find, Ctrl+H replace, and Ctrl+B/I/U/K formatting.";
     let emacs_desc = "Full Emacs bindings: C-x/C-c chords, kill ring C-k/C-w/M-w/C-y/M-y, Alt+% replace, and lossless C-/ undo.";
 
     {
@@ -804,7 +804,7 @@ fn settings_keymap_dropdown_switches_mode_updates_description_and_persists() {
 
         sim.click(iced_test::selector::id("settings-keymap"))
             .expect("keymap dropdown trigger must exist");
-        assert!(sim.find("Hybrid CUA").is_ok());
+        assert!(sim.find("CUA").is_ok());
         assert!(sim.find("Emacs").is_ok());
         sim.click("Emacs").expect("Emacs option must exist");
         let msgs: Vec<Message> = sim.into_messages().collect();

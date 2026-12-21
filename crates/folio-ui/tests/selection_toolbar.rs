@@ -815,3 +815,106 @@ fn regression_ctrl_shift_k_while_file_menu_is_open_does_not_mutate_selection() {
     assert!(app.inspect_ui_state().overlays.file_menu_open);
     assert!(!link_input_is_rendered(&app));
 }
+
+#[test]
+fn cua_mode_formatting_shortcuts_toggle_bold_italic_underline_strikethrough_and_link() {
+    use folio_core::{Key, KeyStroke, Modifiers};
+    // Given a prose paragraph in pure CUA mode with "luminous" selected
+    let (_dir, mut app) = boot_app_with_text("Hello luminous world.");
+    let _ = app.update(Message::SetKeymap(folio_core::KeymapMode::Cua));
+    app.set_active_cursor_and_mark(DocPos::new(0, 14), Some(DocPos::new(0, 6)));
+
+    // When pressing Ctrl+B, Ctrl+I, Ctrl+U, Ctrl+Shift+X
+    app.dispatch_editor_key_stroke(KeyStroke::ctrl('b'));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].1,
+        "Hello **luminous** world."
+    );
+    app.dispatch_editor_key_stroke(KeyStroke::ctrl('b'));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].1,
+        "Hello luminous world."
+    );
+
+    app.dispatch_editor_key_stroke(KeyStroke::ctrl('i'));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].1,
+        "Hello *luminous* world."
+    );
+    app.dispatch_editor_key_stroke(KeyStroke::ctrl('i'));
+
+    app.dispatch_editor_key_stroke(KeyStroke::ctrl('u'));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].1,
+        "Hello <u>luminous</u> world."
+    );
+    app.dispatch_editor_key_stroke(KeyStroke::ctrl('u'));
+
+    app.dispatch_editor_key_stroke(KeyStroke::new(
+        Key::Char('X'),
+        Modifiers::CTRL | Modifiers::SHIFT,
+    ));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].1,
+        "Hello ~~luminous~~ world."
+    );
+    app.dispatch_editor_key_stroke(KeyStroke::new(
+        Key::Char('X'),
+        Modifiers::CTRL | Modifiers::SHIFT,
+    ));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].1,
+        "Hello luminous world."
+    );
+
+    // And Ctrl+K opens the inline link editor in pure CUA mode
+    app.dispatch_editor_key_stroke(KeyStroke::ctrl('k'));
+    assert!(link_input_is_rendered(&app), "Ctrl+K must open link editor in CUA");
+}
+
+#[test]
+fn cua_mode_ctrl_b_with_no_selection_formats_caret_word_or_inserts_empty_delimiters() {
+    use folio_core::KeyStroke;
+    // Caret inside a word -> toggles bold on that word.
+    let (_dir, mut app) = boot_app_with_text("Hello luminous world.");
+    let _ = app.update(Message::SetKeymap(folio_core::KeymapMode::Cua));
+    app.set_active_cursor_and_mark(DocPos::new(0, 9), None);
+    app.dispatch_editor_key_stroke(KeyStroke::ctrl('b'));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].1,
+        "Hello **luminous** world."
+    );
+
+    // Caret on empty prose -> inserts `****` with caret in the middle; pressing again removes it.
+    let (_dir2, mut empty_app) = boot_app_with_text("");
+    let _ = empty_app.update(Message::SetKeymap(folio_core::KeymapMode::Cua));
+    empty_app.set_active_cursor_and_mark(DocPos::new(0, 0), None);
+    empty_app.dispatch_editor_key_stroke(KeyStroke::ctrl('b'));
+    assert_eq!(empty_app.inspect_ui_state().active_doc_blocks[0].1, "****");
+    assert_eq!(
+        empty_app.active_tab_cursor_and_mark(),
+        Some((DocPos::new(0, 2), None))
+    );
+    empty_app.dispatch_editor_key_stroke(KeyStroke::ctrl('b'));
+    assert_eq!(empty_app.inspect_ui_state().active_doc_blocks[0].1, "");
+    assert_eq!(
+        empty_app.active_tab_cursor_and_mark(),
+        Some((DocPos::new(0, 0), None))
+    );
+}
+
+#[test]
+fn emacs_mode_does_not_apply_cua_formatting_shortcuts() {
+    use folio_core::KeyStroke;
+    let (_dir, mut app) = boot_app_with_text("Hello luminous world.");
+    let _ = app.update(Message::SetKeymap(folio_core::KeymapMode::Emacs));
+    app.set_active_cursor_and_mark(DocPos::new(0, 14), Some(DocPos::new(0, 6)));
+
+    app.dispatch_editor_key_stroke(KeyStroke::ctrl('i'));
+    app.dispatch_editor_key_stroke(KeyStroke::ctrl('u'));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].1,
+        "Hello luminous world.",
+        "Emacs mode must not bind Ctrl+I or Ctrl+U to inline formatting"
+    );
+}

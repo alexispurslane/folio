@@ -95,7 +95,7 @@ pub struct KeymapChoice(pub KeymapMode);
 impl fmt::Display for KeymapChoice {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.0 {
-            KeymapMode::Cua => f.write_str("Hybrid CUA"),
+            KeymapMode::Cua => f.write_str("CUA"),
             KeymapMode::Emacs => f.write_str("Emacs"),
         }
     }
@@ -601,7 +601,7 @@ impl FolioApp {
         ];
         let keymap_description = match self.settings.keymap_mode {
             KeymapMode::Cua => {
-                "Ctrl+C/X/V/Z/Y clipboard and undo, Ctrl+Shift+A select all, Ctrl+Shift+F find, Ctrl+H replace, plus Emacs Ctrl+A/E/F/B/P/N/K/D."
+                "Standard CUA bindings: Ctrl+C/X/V/Z/Y clipboard and undo, Ctrl+A select all, Ctrl+F find, Ctrl+H replace, and Ctrl+B/I/U/K formatting."
             }
             KeymapMode::Emacs => {
                 "Full Emacs bindings: C-x/C-c chords, kill ring C-k/C-w/M-w/C-y/M-y, Alt+% replace, and lossless C-/ undo."
