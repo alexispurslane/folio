@@ -3,7 +3,7 @@
 use crate::fixtures::{
     AUTOCOMPLETE_QUERIES, CITATION_EDIT_AUTHORS, CITATION_EDIT_TITLES, EDITABLE_BLOCK_TYPES,
     ENTER_TRIGGER_TEXTS, FIXTURES, GHOST_PREFIXES, MD_PREFIX_SHORTCUTS, SAVE_SLOT_COUNT,
-    SMART_QUOTE_SNIPPETS, TEXT_SNIPPETS,
+    SLASH_QUERIES, SMART_QUOTE_SNIPPETS, TEXT_SNIPPETS,
 };
 use crate::search_model::{PREVIEW_OVERRIDES, SEARCH_PRESETS};
 use folio_cite::{BibliographyPlacement, CitationStyle, LibraryFilter};
@@ -645,6 +645,12 @@ pub enum UiAction {
         move_delta: isize,
         accept: bool,
     },
+    /// Types `/query` at offset 0 of a block, then accepts the popup (Enter) or dismisses it (Escape).
+    SlashConvert {
+        block_slot: usize,
+        query_idx: usize,
+        accept: bool,
+    },
     CiteBookmarkKey(usize),
     EditCitationModal {
         key_slot: usize,
@@ -1189,6 +1195,13 @@ fn arb_spell_action() -> impl Strategy<Value = UiAction> {
 
 fn arb_citation_action() -> impl Strategy<Value = UiAction> {
     prop_oneof![
+        3 => (0usize..8, 0usize..SLASH_QUERIES.len(), any::<bool>()).prop_map(
+            |(block_slot, query_idx, accept)| UiAction::SlashConvert {
+                block_slot,
+                query_idx,
+                accept,
+            },
+        ),
         4 => (
             0usize..8,
             0usize..AUTOCOMPLETE_QUERIES.len(),

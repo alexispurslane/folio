@@ -414,6 +414,9 @@ impl FolioApp {
         if matches!(ac.payload, AutocompletePayload::Script { .. }) {
             return self.accept_script_autocomplete(ac, item_idx);
         }
+        if matches!(ac.payload, AutocompletePayload::BlockTypes { .. }) {
+            return self.accept_slash_autocomplete(ac, item_idx);
+        }
         let AutocompletePayload::Citation {
             manual_link,
             hits,

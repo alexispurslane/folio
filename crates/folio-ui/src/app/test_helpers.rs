@@ -727,7 +727,7 @@ impl FolioApp {
                 isearch_query: None,
             }));
         }
-        if trigger_evaluated && (trigger.is_some() || self.overlay.is_autocomplete()) {
+        if trigger_evaluated {
             let _ = self.update(Message::Document(DocumentSignal::CitationTriggerChanged {
                 pane_id: pane_id.0,
                 trigger,
@@ -860,6 +860,22 @@ impl FolioApp {
         self.overlay
             .as_autocomplete()
             .map(|ac| (ac.selected, ac.snapshot_keys()))
+    }
+
+    /// Returns `(block_text, raw_range)` when the open popup is a slash-command popup, where
+    /// `block_text` is the full text of the trigger's block and `raw_range` is the byte range of
+    /// its `/query` text.
+    pub fn active_slash_trigger_text(&self) -> Option<(String, std::ops::Range<usize>)> {
+        let ac = self.overlay.as_autocomplete()?;
+        if !matches!(ac.trigger, super::AutocompleteTrigger::Slash { .. }) {
+            return None;
+        }
+        let tab = self.active_tab_model()?;
+        let block_idx = ac.trigger.block_idx();
+        let text = tab.doc.read(|doc| {
+            (block_idx < doc.block_count()).then(|| doc.block_text(block_idx).to_string())
+        })?;
+        Some((text, ac.trigger.raw_range()))
     }
 
     /// Returns `true` when the Citation Editor modal is open.
@@ -1021,8 +1037,8 @@ impl FolioApp {
         self.input.focused_editor_pane.load(Ordering::Acquire) != 0
     }
 
-    /// Returns `true` when the focused pane's live cursor currently sits on an active `[@` citation trigger.
-    pub fn active_cursor_has_valid_citation_trigger(&self) -> bool {
+    /// Returns `true` when the focused pane's live cursor currently sits on any active autocomplete trigger (citation, entity, screenplay or slash).
+    pub fn active_cursor_has_valid_autocomplete_trigger(&self) -> bool {
         let Some(tab) = self.active_tab_model() else {
             return false;
         };

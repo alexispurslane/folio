@@ -7,10 +7,13 @@
 use crate::actions::{
     ContextOpKind, EmacsChord, KillOpKind, RawEditKind, SelectMotionKind, UiAction,
 };
-use crate::executor::{apply_doc_citation_settings, live_any_user_selection};
+use crate::executor::{
+    apply_doc_citation_settings, live_any_user_selection,
+    sync_model_ignores_after_structural_change,
+};
 use crate::fixtures::{
     AUTOCOMPLETE_QUERIES, CITATION_EDIT_AUTHORS, CITATION_EDIT_TITLES, ENTER_TRIGGER_TEXTS,
-    GHOST_PREFIXES, MD_PREFIX_SHORTCUTS, TEXT_SNIPPETS, shared_spell_dict,
+    GHOST_PREFIXES, MD_PREFIX_SHORTCUTS, SLASH_QUERIES, TEXT_SNIPPETS, shared_spell_dict,
 };
 use crate::model::{ModelBlock, ReferenceUiModel};
 use crate::sub_driver::IcedSubscriptionDriver;
@@ -1429,6 +1432,11 @@ pub fn execute_citation_action(
     action: &UiAction,
 ) {
     match action {
+        UiAction::SlashConvert {
+            block_slot,
+            query_idx,
+            accept,
+        } => execute_slash_convert(app, model, *block_slot, *query_idx, *accept),
         UiAction::TriggerCitationAutocomplete {
             block_slot,
             query_idx,
@@ -1700,4 +1708,125 @@ fn execute_citation_editor(
         let _ = app.update(Message::CloseCitationEditor);
         assert!(!app.is_citation_editor_open());
     }
+}
+
+/// Block kinds whose text supports inline Markdown and that `Turn into` can convert: the only
+/// kinds where a leading `/query` may open the slash-command popup.
+fn slash_source_kind(kind: BlockType) -> bool {
+    matches!(
+        kind,
+        BlockType::Text
+            | BlockType::Heading1
+            | BlockType::Heading2
+            | BlockType::Heading3
+            | BlockType::Heading4
+            | BlockType::Heading5
+            | BlockType::Heading6
+            | BlockType::BulletItem
+            | BlockType::NumberedItem
+            | BlockType::Quote
+            | BlockType::CalloutNote
+            | BlockType::CalloutTip
+            | BlockType::CalloutImportant
+            | BlockType::CalloutWarning
+            | BlockType::CalloutCaution
+            | BlockType::SceneHeading
+            | BlockType::Action
+            | BlockType::Character
+            | BlockType::Parenthetical
+            | BlockType::Dialogue
+            | BlockType::Transition
+            | BlockType::Shot
+    )
+}
+
+/// Types `/query` at offset 0 of block `block_slot`, then accepts the popup with Enter (the block
+/// takes the query's block type and the `/query` text disappears) or dismisses it with Escape
+/// (the block keeps its type and the typed text stays).
+fn execute_slash_convert(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    block_slot: usize,
+    query_idx: usize,
+    accept: bool,
+) {
+    let user_len = model.active_doc().blocks.len();
+    if user_len == 0 {
+        return;
+    }
+    let b_idx = block_slot % user_len;
+    let (query, expected, expected_key) = SLASH_QUERIES[query_idx % SLASH_QUERIES.len()];
+    let block = &model.active_doc().blocks[b_idx];
+    if !app.is_editor_focused()
+        || !slash_source_kind(block.kind)
+        || block.kind == expected
+        || block.text.starts_with('/')
+    {
+        return;
+    }
+    let doc_id = model.active_doc_id();
+    let uid = block.uid;
+    let upper_script = block
+        .kind
+        .script_kind()
+        .is_some_and(folio_core::ScriptElementKind::is_uppercase);
+    let before_blocks = model.active_doc().blocks.clone();
+
+    let tree_idx = model.logical_to_tree_block_idx(b_idx);
+    app.set_active_cursor_and_mark(DocPos::new(tree_idx, 0), None);
+    let mut off = 0;
+    for ch in format!("/{query}").chars() {
+        let stroke = if ch == ' ' {
+            KeyStroke::new(Key::Space, Modifiers::NONE)
+        } else {
+            KeyStroke::plain(ch)
+        };
+        app.dispatch_editor_key_stroke(stroke);
+        let mut s = [0u8; 4];
+        let raw_piece = ch.encode_utf8(&mut s);
+        let piece = if upper_script {
+            raw_piece.to_uppercase()
+        } else {
+            raw_piece.to_owned()
+        };
+        model.active_doc_mut().type_in_block(b_idx, off, &piece);
+        model
+            .search
+            .adjust_ignores_for_block_edit(doc_id, uid, off..off, piece.len());
+        off += piece.len();
+    }
+
+    let (selected, keys) = app
+        .active_autocomplete_snapshot()
+        .expect("typing /query at the start of a convertible block must open the popup");
+    assert_eq!(selected, 0, "a fresh query selects its top candidate");
+    assert_eq!(
+        keys.first().map(String::as_str),
+        Some(expected_key),
+        "/{query} must rank {expected:?} first"
+    );
+
+    if accept {
+        app.dispatch_editor_key_stroke(KeyStroke::new(Key::Enter, Modifiers::NONE));
+        assert!(
+            app.active_autocomplete_snapshot().is_none(),
+            "accepting the slash popup with Enter must close it"
+        );
+        model
+            .active_doc_mut()
+            .replace_single_block_range(b_idx, 0..off, "");
+        model
+            .search
+            .adjust_ignores_for_block_edit(doc_id, uid, 0..off, 0);
+        model.record_block_type_usage(expected);
+        model.active_doc_mut().convert_block(b_idx, expected);
+        sync_model_ignores_after_structural_change(model, doc_id, &before_blocks);
+    } else {
+        app.dispatch_editor_key_stroke(KeyStroke::new(Key::Escape, Modifiers::NONE));
+        assert!(
+            app.active_autocomplete_snapshot().is_none(),
+            "dismissing the slash popup with Escape must close it"
+        );
+    }
+    model.sync_search_after_context_change(model.search.focused_idx);
 }

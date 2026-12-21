@@ -70,7 +70,7 @@ pub use markdown::{
     ProjectedCitationSpan, ProjectedLinkSpan, ResolvedLinkTarget, RunStyle, StyledRun, TableAlign,
     bibliography_matches_snapshot, build_bibliography_writeback, citation_full_sig,
     citation_occurrence_label_key, detect_active_citation_trigger,
-    detect_active_entity_trigger, extract_block_citations, extract_document_citations,
+    detect_active_entity_trigger, detect_active_slash_trigger, extract_block_citations, extract_document_citations,
     extract_headings, extract_snapshot_citations, is_managed_bibliography_heading, parse_block,
     parse_entity_tags, parse_inlines, project_block, project_block_data,
     project_block_data_with_offsets, reconcile_bibliography, replace_inline_citations,

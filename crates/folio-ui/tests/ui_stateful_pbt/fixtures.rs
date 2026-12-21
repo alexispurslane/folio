@@ -286,6 +286,18 @@ pub const GHOST_PREFIXES: &[&str] = &[" philos", " epistmol", " phenom", " recie
 /// Queries typed immediately after `[@` to exercise fuzzy citation autocomplete.
 pub const AUTOCOMPLETE_QUERIES: &[&str] = &["", "zyl", "kant", "heidegger", "aristotle"];
 
+/// Slash-command queries paired with the block type that must rank first for them and that
+/// type's persisted stable key. Each query is the exact display name of its type, so no ranking
+/// history can outrank it.
+pub const SLASH_QUERIES: &[(&str, BlockType, &str)] = &[
+    ("quote", BlockType::Quote, "quote"),
+    ("bullet list", BlockType::BulletItem, "bullet_item"),
+    ("numbered list", BlockType::NumberedItem, "numbered_item"),
+    ("heading 2", BlockType::Heading2, "heading2"),
+    ("note callout", BlockType::CalloutNote, "callout_note"),
+    ("code block", BlockType::Code, "code"),
+];
+
 /// Curated citation edit values for `CitationEditor` modal round-trips.
 pub const CITATION_EDIT_TITLES: &[&str] = &[
     "Revised Perception Study",

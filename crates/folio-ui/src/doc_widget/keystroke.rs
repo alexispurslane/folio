@@ -270,8 +270,7 @@ pub(crate) fn execute_key_stroke(
         let trigger = trigger_evaluated
             .then(|| check_trigger(doc, tab.session.cursor))
             .flatten();
-        let trigger_update =
-            (trigger_evaluated && (trigger.is_some() || env.autocomplete_open)).then_some(trigger);
+        let trigger_update = trigger_evaluated.then_some(trigger);
         tab.active_word_ghost = env.services.predict_active_ghost(
             doc,
             &tab.session,

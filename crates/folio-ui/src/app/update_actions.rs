@@ -328,7 +328,7 @@ impl FolioApp {
         match message {
             Message::AcceptAutocompleteIndex(idx) => self.accept_autocomplete(idx),
             Message::CloseAutocomplete => {
-                self.overlay.close_autocomplete();
+                self.dismiss_autocomplete();
                 Task::none()
             }
             Message::TriggerEnrich(cite_key) => self.spawn_enrichment(&cite_key, None),

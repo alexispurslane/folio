@@ -35,6 +35,7 @@ mod selection_toolbar;
 pub mod session_timer;
 mod settings_integrations_view;
 mod settings_view;
+mod slash_autocomplete;
 mod spell_ops;
 mod substack_ops;
 mod substack_wizard_view;

@@ -10,6 +10,7 @@ mod entity_tags;
 pub(crate) mod inlines;
 mod link_target;
 mod projection;
+mod slash_trigger;
 
 pub use entity_tags::{
     EntityTagRange, EntityTrigger, detect_active_entity_trigger, parse_entity_tags,
@@ -24,6 +25,7 @@ pub use projection::{
     DisplayProjection, EntityTagSpan, InlineObject, ProjectedCitationSpan, ProjectedLinkSpan,
     RunStyle, StyledRun, project_block, project_block_data, project_block_data_with_offsets,
 };
+pub use slash_trigger::detect_active_slash_trigger;
 
 use crate::block_eval::BlockEvalPool;
 use crate::doc_hub::{TreePatch, TreeWriteback};

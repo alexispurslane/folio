@@ -280,6 +280,7 @@ fn execute_step_inner(
         }
 
         UiAction::TriggerCitationAutocomplete { .. }
+        | UiAction::SlashConvert { .. }
         | UiAction::CiteBookmarkKey(_)
         | UiAction::EditCitationModal { .. }
         | UiAction::ForgetCitationUrl(_)
@@ -303,27 +304,7 @@ fn execute_step_inner(
             execute_doc_map_action(app, model, action);
         }
 
-        UiAction::DrainWorkerEvents
-        | UiAction::PaletteHotkey(_)
-        | UiAction::PaletteQueryAndNav { .. }
-        | UiAction::PaletteRunCommand { .. }
-        | UiAction::AdvancePaletteClockHours(_)
-        | UiAction::HoverLink(_)
-        | UiAction::ActivateLink(_)
-        | UiAction::InsertScriptBlock { .. }
-        | UiAction::SmartTab
-        | UiAction::ToggleDualDialogue { .. }
-        | UiAction::AltLineCycle { .. }
-        | UiAction::RenameCharacter { .. }
-        | UiAction::DragOutlineSection { .. }
-        | UiAction::SetSearchBlockScope { .. }
-        | UiAction::TogglePageBreaks
-        | UiAction::ToggleSpeakerFocus { .. }
-        | UiAction::EditTitlePage { .. }
-        | UiAction::InsertEntityTag { .. }
-        | UiAction::CreateEntityViaAutocomplete { .. }
-        | UiAction::EditOrAddEntity { .. }
-        | UiAction::MutateSetting(_) => execute_aux_step(app, model, harness, action),
+        action if is_aux_action(action) => execute_aux_step(app, model, harness, action),
 
         action if is_extended_action(action) => {
             harness
@@ -341,6 +322,33 @@ fn execute_step_inner(
             execute_chrome_and_relaunch_action(app, model, harness, action);
         }
     }
+}
+
+fn is_aux_action(action: &UiAction) -> bool {
+    matches!(
+        action,
+        UiAction::DrainWorkerEvents
+            | UiAction::PaletteHotkey(_)
+            | UiAction::PaletteQueryAndNav { .. }
+            | UiAction::PaletteRunCommand { .. }
+            | UiAction::AdvancePaletteClockHours(_)
+            | UiAction::HoverLink(_)
+            | UiAction::ActivateLink(_)
+            | UiAction::InsertScriptBlock { .. }
+            | UiAction::SmartTab
+            | UiAction::ToggleDualDialogue { .. }
+            | UiAction::AltLineCycle { .. }
+            | UiAction::RenameCharacter { .. }
+            | UiAction::DragOutlineSection { .. }
+            | UiAction::SetSearchBlockScope { .. }
+            | UiAction::TogglePageBreaks
+            | UiAction::ToggleSpeakerFocus { .. }
+            | UiAction::EditTitlePage { .. }
+            | UiAction::InsertEntityTag { .. }
+            | UiAction::CreateEntityViaAutocomplete { .. }
+            | UiAction::EditOrAddEntity { .. }
+            | UiAction::MutateSetting(_)
+    )
 }
 
 fn is_extended_action(action: &UiAction) -> bool {

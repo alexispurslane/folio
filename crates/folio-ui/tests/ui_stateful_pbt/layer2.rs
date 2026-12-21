@@ -120,6 +120,10 @@ enum ViewInteraction {
     TriggerScriptAutocomplete {
         mode_slot: usize,
     },
+    /// Types `/` into a fresh empty paragraph, then clicks the first popup row or presses Escape.
+    SlashPopup {
+        click_row: bool,
+    },
     VerifyAdaptiveMetadataCard,
     InsertBlockViaEdgeBar {
         top_edge: bool,
@@ -241,6 +245,7 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
         2 => (0usize..2).prop_map(|mode_slot| ViewInteraction::TriggerScriptAutocomplete {
             mode_slot,
         }),
+        2 => any::<bool>().prop_map(|click_row| ViewInteraction::SlashPopup { click_row }),
         2 => (0usize..3).prop_map(|query_slot| ViewInteraction::OpenUnicodePickerAndPick {
             query_slot,
         }),
@@ -2491,6 +2496,7 @@ fn dispatch_view_interaction(
         ViewInteraction::TriggerScriptAutocomplete { mode_slot } => {
             run_trigger_script_autocomplete(app, ctx.sub_driver, step, *mode_slot);
         }
+        ViewInteraction::SlashPopup { click_row } => run_slash_popup(app, step, *click_row),
         ViewInteraction::VerifyAdaptiveMetadataCard => {
             run_verify_adaptive_metadata_card(app, step);
         }
@@ -5341,4 +5347,71 @@ fn workbench_toggle_borderless_sheet_and_live_motion_lifecycle() {
         !app.motion_clock().has_active(),
         "Reduce motion must snap spatial Workbench transitions without subscribing frames"
     );
+}
+
+/// Types `/` into a fresh empty paragraph and checks the rendered "Turn into" popup: clicking its
+/// first row converts the block (keeping its durable `BlockId`), and Escape closes the popup while
+/// the typed `/` stays in the block.
+fn run_slash_popup(app: &mut FolioApp, step: usize, click_row: bool) {
+    dismiss_overlays_via_ui(app);
+    let pid = app.workspace.focused_pane;
+    let target = app.inspect_ui_state().active_doc_blocks.len();
+    let _ = app.update(Message::InsertBlockType(pid, target, BlockType::Text));
+    app.set_active_cursor_and_mark(DocPos::new(target, 0), None);
+    let id_before = app.inspect_ui_state().active_doc_block_ids[target];
+    app.dispatch_editor_key_stroke(KeyStroke::plain('/'));
+
+    assert!(
+        app.active_autocomplete_snapshot().is_some(),
+        "step {step}: typing `/` into an empty paragraph must open the slash popup"
+    );
+    {
+        let mut sim = build_sim(app);
+        assert!(
+            sim.find(iced_test::selector::id(AUTOCOMPLETE_POPUP_ID))
+                .is_ok(),
+            "step {step}: {AUTOCOMPLETE_POPUP_ID} must render the slash popup"
+        );
+    }
+    if click_row {
+        let msgs: Vec<Message> = {
+            let mut sim = build_sim(app);
+            let _ = sim
+                .click(iced_test::selector::id("autocomplete-row-0"))
+                .unwrap_or_else(|e| panic!("step {step}: first slash row not clickable: {e:?}"));
+            sim.into_messages().collect()
+        };
+        apply_messages(app, msgs);
+        let after = app.inspect_ui_state();
+        assert_eq!(
+            after.active_doc_blocks[target],
+            (BlockType::Heading1, String::new()),
+            "step {step}: clicking the first slash row must turn the paragraph into Heading 1"
+        );
+        assert_eq!(
+            after.active_doc_block_ids[target], id_before,
+            "step {step}: slash conversion must preserve the durable BlockId"
+        );
+        assert!(app.active_autocomplete_snapshot().is_none());
+    } else {
+        send_key_through_view(
+            app,
+            key_press_named(keyboard::key::Named::Escape, keyboard::Modifiers::empty()),
+        );
+        assert!(
+            app.active_autocomplete_snapshot().is_none(),
+            "step {step}: Escape must close the slash popup"
+        );
+        assert!(
+            build_sim(app)
+                .find(iced_test::selector::id(AUTOCOMPLETE_POPUP_ID))
+                .is_err(),
+            "step {step}: {AUTOCOMPLETE_POPUP_ID} must disappear after Escape"
+        );
+        assert_eq!(
+            app.inspect_ui_state().active_doc_blocks[target],
+            (BlockType::Text, "/".to_owned()),
+            "step {step}: Escape leaves the typed `/` in the paragraph"
+        );
+    }
 }

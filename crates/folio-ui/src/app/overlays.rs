@@ -48,7 +48,7 @@ fn format_fallback_citation_text(r: &BookmarkCitation) -> String {
     parts.join(". ")
 }
 
-fn view_block_picker_button<'a>(
+pub(super) fn view_block_picker_button<'a>(
     bt: BlockType,
     highlighted: bool,
     on_press: Message,
@@ -1034,7 +1034,7 @@ impl FolioApp {
             let super::script_autocomplete::AutocompletePayload::Script { ref candidates } =
                 ac.payload
             else {
-                return space::horizontal().into();
+                return self.view_block_type_autocomplete(ac);
             };
             return self.view_script_autocomplete(ac, candidates);
         };

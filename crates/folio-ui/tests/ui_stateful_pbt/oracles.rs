@@ -1029,8 +1029,17 @@ fn assert_chrome_and_overlays_match(
     }
     if app.active_autocomplete_snapshot().is_some() {
         assert!(
-            app.active_cursor_has_valid_citation_trigger(),
-            "step {step_idx} ({action:?}): citation autocomplete is open without a valid [@ trigger at cursor"
+            app.active_cursor_has_valid_autocomplete_trigger(),
+            "step {step_idx} ({action:?}): autocomplete is open without a valid trigger at cursor"
+        );
+    }
+    if let Some((block_text, range)) = app.active_slash_trigger_text() {
+        assert!(
+            range.start == 0
+                && block_text
+                    .get(range.clone())
+                    .is_some_and(|t| t.starts_with('/')),
+            "step {step_idx} ({action:?}): slash popup is open but {range:?} of {block_text:?} is not a leading /query"
         );
     }
     assert_eq!(

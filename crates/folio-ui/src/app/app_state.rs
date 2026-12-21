@@ -400,6 +400,8 @@ pub(crate) struct InputState {
     pub(super) shift_held: bool,
     pub(super) active_prefix: Option<KeyPrefix>,
     pub(super) active_isearch: Option<String>,
+    /// Slash popup the user closed with Escape, kept closed while the same `/query` run continues.
+    pub(super) slash_dismissal: Option<super::slash_autocomplete::SlashDismissal>,
 }
 
 /// Background live buffer for a disk-only transclusion target edited through a parent document.

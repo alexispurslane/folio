@@ -2,13 +2,15 @@
 //! acceptance, and popup UI shared seamlessly with `[@` citation autocomplete.
 
 use super::{ActiveOverlay, FolioApp, ManualAutocompleteEntry, Message};
+use crate::block_picker::block_type_stable_key;
 use crate::kit;
 use crate::workspace::PaneId;
 use folio_cite::SearchHit;
 use folio_core::{
-    BlockData, CitationTrigger, DocPos, DocumentBuffer, DocumentMetadata, EditOrigin,
+    BlockData, BlockType, CitationTrigger, DocPos, DocumentBuffer, DocumentMetadata, EditOrigin,
     EntityCategory, EntityEntry, EntityIndexSnapshot, EntityTrigger, ScriptElementKind,
-    detect_active_citation_trigger, detect_active_entity_trigger, upsert_entity_in_metadata,
+    detect_active_citation_trigger, detect_active_entity_trigger, detect_active_slash_trigger,
+    upsert_entity_in_metadata,
 };
 use folio_typo::Rect;
 use iced::widget::{Id, button, column, container, row, space, text};
@@ -94,6 +96,12 @@ pub enum AutocompleteTrigger {
         raw_range: Range<usize>,
         prefix: String,
     },
+    /// `/query` slash command at the start of a block that converts the block type.
+    Slash {
+        block_idx: usize,
+        raw_range: Range<usize>,
+        query: String,
+    },
 }
 
 impl AutocompleteTrigger {
@@ -121,7 +129,8 @@ impl AutocompleteTrigger {
             | Self::SceneLocation { block_idx, .. }
             | Self::SceneTime { block_idx, .. }
             | Self::CharacterName { block_idx, .. }
-            | Self::CharacterExtension { block_idx, .. } => *block_idx,
+            | Self::CharacterExtension { block_idx, .. }
+            | Self::Slash { block_idx, .. } => *block_idx,
         }
     }
 
@@ -133,7 +142,8 @@ impl AutocompleteTrigger {
             | Self::SceneLocation { raw_range, .. }
             | Self::SceneTime { raw_range, .. }
             | Self::CharacterName { raw_range, .. }
-            | Self::CharacterExtension { raw_range, .. } => raw_range.clone(),
+            | Self::CharacterExtension { raw_range, .. }
+            | Self::Slash { raw_range, .. } => raw_range.clone(),
         }
     }
 
@@ -146,6 +156,7 @@ impl AutocompleteTrigger {
             Self::SceneTime { .. } => "Time of day",
             Self::CharacterName { .. } => "Character",
             Self::CharacterExtension { .. } => "Extension",
+            Self::Slash { .. } => "Turn into",
         }
     }
 }
@@ -173,6 +184,8 @@ pub(super) enum AutocompletePayload {
     Script {
         candidates: Vec<ScriptAutocompleteCandidate>,
     },
+    /// Block types offered by the `/query` slash command, best match first.
+    BlockTypes { candidates: Vec<BlockType> },
 }
 
 /// Active unified caret-anchored autocomplete popup state (serving citations and screenplay blocks).
@@ -192,6 +205,7 @@ impl AutocompleteState {
                 manual_link, hits, ..
             } => usize::from(manual_link.is_some()) + hits.len(),
             AutocompletePayload::Script { candidates } => candidates.len(),
+            AutocompletePayload::BlockTypes { candidates } => candidates.len(),
         }
     }
 
@@ -210,6 +224,10 @@ impl AutocompleteState {
             AutocompletePayload::Script { candidates } => {
                 candidates.iter().map(|c| c.insert_text.clone()).collect()
             }
+            AutocompletePayload::BlockTypes { candidates } => candidates
+                .iter()
+                .map(|&bt| block_type_stable_key(bt).to_owned())
+                .collect(),
         }
     }
 }
@@ -322,6 +340,15 @@ pub fn detect_active_autocomplete_trigger(
         trig.block_idx = pos.block;
         return Some(AutocompleteTrigger::from_entity(trig));
     }
+    if BlockType::convertible_all().contains(&data.block_type())
+        && let Some((raw_range, query)) = detect_active_slash_trigger(&slice, pos.offset)
+    {
+        return Some(AutocompleteTrigger::Slash {
+            block_idx: pos.block,
+            raw_range,
+            query: query.to_owned(),
+        });
+    }
     match data {
         BlockData::Script {
             kind: ScriptElementKind::SceneHeading,
@@ -381,7 +408,7 @@ pub fn build_script_candidates(
     snapshot: &EntityIndexSnapshot,
 ) -> Vec<ScriptAutocompleteCandidate> {
     match trigger {
-        AutocompleteTrigger::Citation { .. } => Vec::new(),
+        AutocompleteTrigger::Citation { .. } | AutocompleteTrigger::Slash { .. } => Vec::new(),
         AutocompleteTrigger::Entity { query, .. } => build_entity_candidates(query, snapshot),
         AutocompleteTrigger::SceneIntro { prefix, .. } => {
             let needle = prefix.trim_start().to_uppercase();
@@ -575,6 +602,9 @@ impl FolioApp {
             self.overlay.close_autocomplete();
             return Task::none();
         }
+        if matches!(trigger, AutocompleteTrigger::Slash { .. }) {
+            return self.open_or_update_slash_autocomplete(pane_id, trigger, caret_rect);
+        }
         if matches!(trigger, AutocompleteTrigger::Citation { .. }) {
             return self.open_or_update_citation_autocomplete(pane_id, trigger, caret_rect);
         }
@@ -695,22 +725,7 @@ impl FolioApp {
         candidates: &'a [ScriptAutocompleteCandidate],
     ) -> Element<'a, Message> {
         let p = self.settings.theme.palette();
-        let mut list = column![
-            row![
-                text(ac.trigger.header_label())
-                    .size(11.0)
-                    .color(kit::rgba(p.muted_ink)),
-                space::horizontal(),
-                text("Tab / Enter")
-                    .size(10.0)
-                    .wrapping(text::Wrapping::None)
-                    .color(kit::rgba(p.muted_ink)),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-            kit::hairline_h(p.border),
-        ]
-        .spacing(4);
+        let mut list = autocomplete_header(ac, p);
 
         for (idx, cand) in candidates.iter().enumerate() {
             let selected = idx == ac.selected;
@@ -745,11 +760,42 @@ impl FolioApp {
             );
         }
 
-        container(list)
-            .id(Id::new(AUTOCOMPLETE_POPUP_ID))
-            .width(Length::Fixed(300.0))
-            .padding(8)
-            .style(move |_| kit::elevated_popover_surface(p))
-            .into()
+        autocomplete_shell(list, p)
     }
+}
+
+/// Builds the popup header (trigger label plus key hint) and its hairline.
+pub(super) fn autocomplete_header<'a>(
+    ac: &AutocompleteState,
+    p: crate::theme::ThemePalette,
+) -> iced::widget::Column<'a, Message> {
+    column![
+        row![
+            text(ac.trigger.header_label())
+                .size(11.0)
+                .color(kit::rgba(p.muted_ink)),
+            space::horizontal(),
+            text("Tab / Enter")
+                .size(10.0)
+                .wrapping(text::Wrapping::None)
+                .color(kit::rgba(p.muted_ink)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+        kit::hairline_h(p.border),
+    ]
+    .spacing(4)
+}
+
+/// Wraps popup rows in the shared elevated surface with the stable popup widget id.
+pub(super) fn autocomplete_shell<'a>(
+    list: iced::widget::Column<'a, Message>,
+    p: crate::theme::ThemePalette,
+) -> Element<'a, Message> {
+    container(list)
+        .id(Id::new(AUTOCOMPLETE_POPUP_ID))
+        .width(Length::Fixed(300.0))
+        .padding(8)
+        .style(move |_| kit::elevated_popover_surface(p))
+        .into()
 }

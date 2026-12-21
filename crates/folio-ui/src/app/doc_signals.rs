@@ -73,7 +73,7 @@ impl FolioApp {
                 click_pos,
             ),
             DocumentSignal::CloseAutocomplete { .. } => {
-                self.overlay.close_autocomplete();
+                self.dismiss_autocomplete();
                 Task::none()
             }
             DocumentSignal::StatusChanged {
@@ -257,6 +257,7 @@ impl FolioApp {
         if let Some(trig) = trigger {
             return self.open_or_update_unified_autocomplete(pane_id, trig, caret_rect);
         }
+        self.clear_slash_dismissal();
         self.overlay.close_autocomplete();
         Task::none()
     }
@@ -697,6 +698,7 @@ impl FolioApp {
                             summary.caret_rect,
                         ));
                     } else {
+                        self.clear_slash_dismissal();
                         self.overlay.close_autocomplete();
                     }
                 }

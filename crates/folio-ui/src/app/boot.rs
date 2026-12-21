@@ -529,6 +529,7 @@ impl FolioApp {
             session_timer: session_timer::SessionTimerState::default(),
             input: InputState {
                 focused_editor_pane: Arc::new(AtomicU64::new(initial_focused_pane)),
+                slash_dismissal: None,
                 shift_held: false,
                 active_prefix: None,
                 active_isearch: None,
