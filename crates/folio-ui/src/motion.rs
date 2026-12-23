@@ -4,7 +4,8 @@
 //! `iced::window::frames()` only during active motion so resting CPU usage stays `0.0%`.
 
 use crate::render_list::{
-    CanvasMotionParams, CanvasRangeFlash, FlashKind, FlashScope, MAX_CANVAS_RANGE_FLASHES,
+    BlockPartingMotion, CanvasMotionParams, CanvasRangeFlash, DragGhostFrameParams, EasingBlockGap,
+    FlashKind, FlashScope, MAX_CANVAS_RANGE_FLASHES, MAX_PARTING_GAPS,
 };
 use crate::theme::ThemePalette;
 use folio_core::DocPos;
@@ -41,6 +42,10 @@ pub const MOTION_DELTA_FLASH_MS: f32 = 220.0;
 pub const SELECTION_DELTA_FLASH_MS: f32 = 280.0;
 /// Completed action yellow area flash duration in milliseconds.
 pub const ACTION_CHANGE_FLASH_MS: f32 = 320.0;
+/// Drag-and-drop pocket opening / closing ease duration in milliseconds.
+pub const DRAG_PARTING_MS: f32 = 150.0;
+/// Translucent opacity of dragged block ghost preview inside the open drop pocket.
+pub const DRAG_GHOST_OPACITY: f32 = 0.58;
 /// Marginal landing ink-tick highlight duration in milliseconds after outline/search/citation jumps.
 pub const LANDING_PULSE_MS: f32 = 480.0;
 /// Reading-lamp focus dimming cross-fade duration in milliseconds.
@@ -541,6 +546,103 @@ pub struct MotionClockInit {
     pub instant_mode: bool,
 }
 
+#[derive(Debug, Clone)]
+struct ActiveDragParting {
+    pane_id: u64,
+    /// Merged source block runs `(run_end_plus_one, run_height_px)` collapsed during drag.
+    source_spans: Vec<(usize, f32)>,
+    source_collapse: Tween,
+    /// Easing insertion pocket(s) `(drop_idx, open_tween)` (at most 2: opening + closing).
+    target_gaps: Vec<(usize, Tween)>,
+    /// Currently hovered valid `(drop_idx, rest_drop_y)`.
+    active_drop: Option<(usize, f32)>,
+    total_ghost_height_px: f32,
+}
+
+impl ActiveDragParting {
+    fn is_animating(&self) -> bool {
+        self.source_collapse.is_active() || self.target_gaps.iter().any(|(_, tw)| tw.is_active())
+    }
+
+    fn advance_ms(&mut self, step: f32) {
+        self.source_collapse.advance_ms(step);
+        for (_, tw) in &mut self.target_gaps {
+            tw.advance_ms(step);
+        }
+        self.target_gaps
+            .retain(|(_, tw)| tw.is_active() || tw.value() > 0.005);
+    }
+
+    fn snap_spatial(&mut self) {
+        self.source_collapse.snap(self.source_collapse.target());
+        for (_, tw) in &mut self.target_gaps {
+            tw.snap(tw.target());
+        }
+        self.target_gaps.retain(|(_, tw)| tw.value() > 0.005);
+    }
+
+    fn to_block_parting(&self) -> BlockPartingMotion {
+        let mut gaps = [None; MAX_PARTING_GAPS];
+        let mut slot = 0usize;
+        let c = self.source_collapse.value().clamp(0.0, 1.0);
+        if c > 0.005 {
+            for &(before_block, height_px) in &self.source_spans {
+                if slot >= MAX_PARTING_GAPS {
+                    break;
+                }
+                gaps[slot] = Some(EasingBlockGap {
+                    before_block,
+                    delta_px: -(height_px * c),
+                });
+                slot += 1;
+            }
+        }
+        for &(drop_idx, tw) in &self.target_gaps {
+            if slot >= MAX_PARTING_GAPS {
+                break;
+            }
+            let open = tw.value().clamp(0.0, 1.0);
+            if open > 0.005 {
+                gaps[slot] = Some(EasingBlockGap {
+                    before_block: drop_idx,
+                    delta_px: self.total_ghost_height_px * open,
+                });
+                slot += 1;
+            }
+        }
+        BlockPartingMotion {
+            gaps,
+            drag_source_collapse: c,
+            ..BlockPartingMotion::default()
+        }
+    }
+
+    fn to_drag_ghost(&self, parting: &BlockPartingMotion) -> Option<DragGhostFrameParams> {
+        let (drop_idx, rest_drop_y) = self.active_drop?;
+        let open_progress = self
+            .target_gaps
+            .iter()
+            .find_map(|&(idx, tw)| (idx == drop_idx).then_some(tw.value().clamp(0.0, 1.0)))
+            .unwrap_or(1.0);
+        Some(DragGhostFrameParams {
+            drop_idx,
+            drop_y: rest_drop_y + parting.y_offset_for_gap_top(drop_idx),
+            total_height_px: self.total_ghost_height_px,
+            opacity: DRAG_GHOST_OPACITY,
+            open_progress,
+        })
+    }
+
+    fn check_invariants(&self) {
+        self.source_collapse.check_invariants();
+        assert!(self.total_ghost_height_px.is_finite() && self.total_ghost_height_px >= 0.0);
+        for (_, tw) in &self.target_gaps {
+            tw.check_invariants();
+            assert!((0.0..=1.0).contains(&tw.value()));
+        }
+    }
+}
+
 /// Single-owner UI and canvas motion clock guaranteeing `0.0%` idle CPU when settled.
 #[derive(Debug, Clone)]
 pub struct MotionClock {
@@ -560,6 +662,7 @@ pub struct MotionClock {
     landing_pulse: Option<LandingPulse>,
     focus_lamp: Option<FocusLampFade>,
     range_flashes: Vec<ActiveRangeFlash>,
+    drag_parting: Option<ActiveDragParting>,
     pane_focus: HashMap<u64, Tween>,
 }
 
@@ -582,6 +685,7 @@ impl MotionClock {
             landing_pulse: None,
             focus_lamp: None,
             range_flashes: Vec::new(),
+            drag_parting: None,
             pane_focus: HashMap::new(),
         }
     }
@@ -625,6 +729,7 @@ impl MotionClock {
             || self.landing_pulse.is_some()
             || self.focus_lamp.is_some()
             || !self.range_flashes.is_empty()
+            || self.drag_parting.as_ref().is_some_and(ActiveDragParting::is_animating)
             || self.pane_focus.values().any(Tween::is_active)
     }
 
@@ -637,6 +742,9 @@ impl MotionClock {
         self.modal_appear.snap(1.0);
         self.scroll_glide = None;
         self.caret_glide = None;
+        if let Some(ref mut dp) = self.drag_parting {
+            dp.snap_spatial();
+        }
         for tw in self.pane_focus.values_mut() {
             tw.snap(tw.target());
         }
@@ -705,6 +813,10 @@ impl MotionClock {
             rf.elapsed_ms += step;
             rf.elapsed_ms < rf.duration_ms
         });
+
+        if let Some(ref mut dp) = self.drag_parting {
+            dp.advance_ms(step);
+        }
 
         if !self.has_active() {
             self.last_frame = None;
@@ -815,6 +927,7 @@ impl MotionClock {
         self.focus_lamp = None;
         self.scroll_glide = None;
         self.range_flashes.clear();
+        self.drag_parting = None;
         if !self.has_active() {
             self.last_frame = None;
         }
@@ -1022,6 +1135,8 @@ impl MotionClock {
             .caret_glide
             .is_some_and(|cg| cg.pane_id == pane_id && cg.macro_glide);
         let range_flashes = self.active_range_flashes(pane_id);
+        let block_parting = self.active_block_parting(pane_id);
+        let drag_ghost = self.active_drag_ghost(pane_id);
         CanvasMotionParams {
             caret_glide,
             caret_glide_macro,
@@ -1029,7 +1144,80 @@ impl MotionClock {
             focus_lamp,
             surface_bg_override,
             range_flashes,
+            block_parting,
+            drag_ghost,
         }
+    }
+
+    /// Updates eased drag-and-drop block parting and ghost state for `pane_id`.
+    pub fn sync_block_drag_parting(
+        &mut self,
+        pane_id: u64,
+        source_spans: &[(usize, f32)],
+        drop_target: Option<(usize, f32)>,
+        total_ghost_height_px: f32,
+    ) {
+        let instant = self.spatial_instant();
+        let dp = match self.drag_parting {
+            Some(ref mut existing) if existing.pane_id == pane_id => existing,
+            _ => {
+                let mut collapse = Tween::settled(0.0);
+                collapse.set_target(1.0, DRAG_PARTING_MS, instant);
+                self.drag_parting = Some(ActiveDragParting {
+                    pane_id,
+                    source_spans: source_spans.to_vec(),
+                    source_collapse: collapse,
+                    target_gaps: Vec::new(),
+                    active_drop: None,
+                    total_ghost_height_px: total_ghost_height_px.max(1.0),
+                });
+                self.drag_parting.as_mut().expect("just inserted")
+            }
+        };
+        dp.source_spans.clear();
+        dp.source_spans.extend_from_slice(source_spans);
+        dp.total_ghost_height_px = total_ghost_height_px.max(1.0);
+        dp.active_drop = drop_target;
+
+        let active_idx = drop_target.map(|(idx, _)| idx);
+        for (idx, tw) in &mut dp.target_gaps {
+            if Some(*idx) == active_idx {
+                tw.set_target(1.0, DRAG_PARTING_MS, instant);
+            } else {
+                tw.set_target(0.0, DRAG_PARTING_MS, instant);
+            }
+        }
+        if let Some(idx) = active_idx
+            && !dp.target_gaps.iter().any(|(i, _)| *i == idx)
+        {
+            if dp.target_gaps.len() >= 2 {
+                dp.target_gaps.remove(0);
+            }
+            let mut tw = Tween::settled(0.0);
+            tw.set_target(1.0, DRAG_PARTING_MS, instant);
+            dp.target_gaps.push((idx, tw));
+        }
+    }
+
+    /// Clears any active drag-and-drop parting/ghost immediately (on drop commit or cancel).
+    pub fn clear_block_drag_parting(&mut self) {
+        self.drag_parting = None;
+        if !self.has_active() {
+            self.last_frame = None;
+        }
+    }
+
+    /// Returns the active [`BlockPartingMotion`] for `pane_id`, if any.
+    pub fn active_block_parting(&self, pane_id: u64) -> Option<BlockPartingMotion> {
+        let dp = self.drag_parting.as_ref().filter(|d| d.pane_id == pane_id)?;
+        Some(dp.to_block_parting())
+    }
+
+    /// Returns the active [`DragGhostFrameParams`] for `pane_id`, if any.
+    pub fn active_drag_ghost(&self, pane_id: u64) -> Option<DragGhostFrameParams> {
+        let dp = self.drag_parting.as_ref().filter(|d| d.pane_id == pane_id)?;
+        let parting = dp.to_block_parting();
+        dp.to_drag_ghost(&parting)
     }
 
     pub fn check_invariants(&self) {
@@ -1055,6 +1243,9 @@ impl MotionClock {
             assert!(rf.duration_ms.is_finite() && rf.duration_ms > 0.0);
             let p = rf.progress();
             assert!(p.is_finite() && (0.0..=1.0).contains(&p));
+        }
+        if let Some(ref dp) = self.drag_parting {
+            dp.check_invariants();
         }
         if !self.has_active() {
             assert!(

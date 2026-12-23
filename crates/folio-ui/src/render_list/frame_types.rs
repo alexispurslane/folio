@@ -447,6 +447,110 @@ pub enum PaneSurface {
 /// Maximum concurrent optical range flashes tracked per document pane (`O(1)`, zero-alloc).
 pub const MAX_CANVAS_RANGE_FLASHES: usize = 4;
 
+/// Maximum concurrent smoothly easing vertical parting gaps tracked per document pane.
+pub const MAX_PARTING_GAPS: usize = 4;
+
+/// One smoothly easing vertical shift applied to all blocks `>= before_block`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct EasingBlockGap {
+    pub before_block: usize,
+    /// Signed pixel offset (`> 0.0` opens a pocket, `< 0.0` closes a vacated source slot).
+    pub delta_px: f32,
+}
+
+/// Unified `O(viewport)` optical vertical parting offsets serving both command-rail pockets
+/// and drag-and-drop block insertion pockets without mutating `DocumentBuffer` heights.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct BlockPartingMotion {
+    pub frame_first_block: usize,
+    pub frame_last_block: usize,
+    /// Upward shift in logical pixels (`>= 0.0`) applied to blocks `< frame_first_block`.
+    pub above_px: f32,
+    /// Downward shift in logical pixels (`>= 0.0`) applied to blocks `> frame_last_block`.
+    pub below_px: f32,
+    /// Signed vertical offset applied to blocks in `frame_first_block..=frame_last_block`.
+    pub focus_offset_y: f32,
+    /// Easing insertion/collapse gaps applied to blocks `>= gap.before_block`.
+    pub gaps: [Option<EasingBlockGap>; MAX_PARTING_GAPS],
+    /// Collapse progress (`0.0` = visible in place, `1.0` = hidden/collapsed) of dragged source blocks.
+    pub drag_source_collapse: f32,
+}
+
+impl BlockPartingMotion {
+    /// Returns the total signed optical Y offset (logical pixels) applied to `block_idx`.
+    #[must_use]
+    pub fn y_offset_for(&self, block_idx: usize) -> f32 {
+        let mut offset = if self.above_px > 0.0 && block_idx < self.frame_first_block {
+            -self.above_px
+        } else if self.below_px > 0.0 && block_idx > self.frame_last_block {
+            self.below_px
+        } else if (self.above_px > 0.0 || self.below_px > 0.0 || self.focus_offset_y.abs() > 0.001)
+            && block_idx >= self.frame_first_block
+            && block_idx <= self.frame_last_block
+        {
+            self.focus_offset_y
+        } else {
+            0.0
+        };
+        for gap in self.gaps.iter().flatten() {
+            if block_idx >= gap.before_block {
+                offset += gap.delta_px;
+            }
+        }
+        offset
+    }
+
+    /// Returns the signed optical Y offset applied to the top edge of insertion gap `drop_idx`
+    /// (accounting for collapsed source slots strictly above `drop_idx`, excluding the pocket itself).
+    #[must_use]
+    pub fn y_offset_for_gap_top(&self, drop_idx: usize) -> f32 {
+        let mut offset = 0.0_f32;
+        for gap in self.gaps.iter().flatten() {
+            if gap.before_block < drop_idx || (gap.before_block == drop_idx && gap.delta_px < 0.0) {
+                offset += gap.delta_px;
+            }
+        }
+        offset
+    }
+
+    /// Maximum upward expansion needed by the visible-block lookahead window.
+    #[must_use]
+    pub fn extra_top_px(&self) -> f32 {
+        let gap_up: f32 = self
+            .gaps
+            .iter()
+            .flatten()
+            .filter(|g| g.delta_px < 0.0)
+            .map(|g| -g.delta_px)
+            .sum();
+        self.above_px.max(0.0) + gap_up
+    }
+
+    /// Maximum downward expansion needed by the visible-block lookahead window.
+    #[must_use]
+    pub fn extra_bottom_px(&self) -> f32 {
+        let gap_down: f32 = self
+            .gaps
+            .iter()
+            .flatten()
+            .filter(|g| g.delta_px > 0.0)
+            .map(|g| g.delta_px)
+            .sum();
+        self.below_px.max(0.0) + gap_down
+    }
+}
+
+/// Optional translucent full-height ghost preview of dragged block(s) rendered directly below
+/// the blue `drop_indicator` line inside an eased drag pocket.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DragGhostFrameParams {
+    pub drop_idx: usize,
+    pub drop_y: f32,
+    pub total_height_px: f32,
+    pub opacity: f32,
+    pub open_progress: f32,
+}
+
 /// Target span of an optical canvas highlight flash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlashScope {
@@ -498,6 +602,10 @@ pub struct CanvasMotionParams {
     pub surface_bg_override: Option<[f32; 4]>,
     /// Up to 4 active optical highlight flashes (motion delta, selection crossfade, action change).
     pub range_flashes: [Option<CanvasRangeFlash>; MAX_CANVAS_RANGE_FLASHES],
+    /// Optional eased vertical block parting (shared by command rails and drag-and-drop pockets).
+    pub block_parting: Option<BlockPartingMotion>,
+    /// Optional full-height translucent ghost preview of dragged block(s) below `drop_indicator`.
+    pub drag_ghost: Option<DragGhostFrameParams>,
 }
 
 /// Parameters controlling how one document viewport frame is rendered.

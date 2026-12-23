@@ -614,6 +614,7 @@ impl FolioApp {
                 .store(0, std::sync::atomic::Ordering::Release);
         }
         self.drag = ActiveDrag::None;
+        self.motion.clear_block_drag_parting();
         self.hover.drop = None;
         self.clear_hover_targets();
     }
@@ -625,6 +626,7 @@ impl FolioApp {
             self.on_overlay_exited(prev);
         }
         self.drag.clear_block();
+        self.motion.clear_block_drag_parting();
         self.clear_hover_targets();
     }
 
@@ -634,6 +636,7 @@ impl FolioApp {
         let prev = std::mem::take(&mut self.overlay);
         self.on_overlay_exited(prev);
         self.drag.clear_block();
+        self.motion.clear_block_drag_parting();
         self.clear_hover_targets();
     }
 

@@ -461,8 +461,9 @@ where
     // 3. Draw accent marginal landing ink tick after outline/search/citation jumps.
     ctx.emit_landing_pulse(&block_rects);
 
-    // 4. Draw horizontal drop-target indicator line when reordering blocks via the left gripper.
+    // 4. Draw horizontal drop-target indicator line and optional translucent drag ghost.
     ctx.emit_drop_indicator();
+    motion_effects::emit_drag_ghost(&mut ctx, doc);
 
     // 5. Draw IME preedit underline and crisp vertical caret when visible.
     ctx.emit_caret_and_preedit(caret_visible);
@@ -518,9 +519,19 @@ where
         Vec<MeasuredHeightEntry>,
         bool,
     ) {
-        let doc_top = (effective_scroll - f64::from(top_pad)).max(0.0);
-        let visible_seed =
-            doc.visible_blocks(doc_top, f64::from(self.params.viewport_height) + 180.0);
+        let parting = self.params.motion.block_parting;
+        let extra_top = parting.map_or(0.0, |p| p.extra_top_px());
+        let extra_bot = parting.map_or(0.0, |p| p.extra_bottom_px())
+            + self
+                .params
+                .motion
+                .drag_ghost
+                .map_or(0.0, |g| g.total_height_px.max(0.0));
+        let doc_top = (effective_scroll - f64::from(top_pad) - f64::from(extra_top)).max(0.0);
+        let visible_seed = doc.visible_blocks(
+            doc_top,
+            f64::from(self.params.viewport_height + extra_top + extra_bot) + 180.0,
+        );
         let mut visible_start = visible_seed.start;
         let total_blocks = doc.block_count();
         if visible_start < total_blocks
@@ -553,9 +564,10 @@ where
         self.current_numbered_ordinal = None;
         while block_idx < total_blocks
             && (block_idx < visible_seed.end
-                || running_y < f64::from(self.params.viewport_height) + 80.0)
+                || running_y < f64::from(self.params.viewport_height + extra_bot) + 80.0)
         {
-            let block_y_f32 = running_y as f32;
+            let rest_y_f32 = running_y as f32;
+            let block_y_f32 = rest_y_f32 + parting.map_or(0.0, |p| p.y_offset_for(block_idx));
             trans_tracker.before_block(self, doc, (block_idx, block_y_f32, active_pos.block));
             if let Some(pair) = folio_typo::dual_dialogue_pair_at(doc, block_idx)
                 && block_idx == pair.left_range.start
@@ -611,7 +623,7 @@ where
             let (measured_height, top_gap_px, is_omitted, block_caret_visible) = self
                 .render_single_visible_block(
                     doc,
-                    (block_idx, block_y_f32, active_pos, dragging_multi),
+                    (block_idx, block_y_f32, rest_y_f32, active_pos, dragging_multi),
                     &mut block_rects,
                     &mut measured_heights,
                 );
@@ -665,17 +677,38 @@ where
     fn render_single_visible_block(
         &mut self,
         doc: &DocumentSnapshot,
-        pos_state: (usize, f32, DocPos, bool),
+        pos_state: (usize, f32, f32, DocPos, bool),
         block_rects: &mut Vec<VisibleBlockRect>,
         measured_heights: &mut Vec<MeasuredHeightEntry>,
     ) -> (f32, f32, bool, bool) {
-        let (block_idx, block_y_f32, active_pos, dragging_multi) = pos_state;
+        let (block_idx, block_y_f32, rest_y_f32, active_pos, dragging_multi) = pos_state;
         let block_arc = doc.block(block_idx).clone();
         let data = &block_arc.data;
         let is_active = block_idx == active_pos.block;
         let is_selected = self.params.selected_blocks.contains(&block_idx);
         let is_dragged =
             self.params.dragging_block == Some(block_idx) || (dragging_multi && is_selected);
+        let drag_collapse = self
+            .params
+            .motion
+            .block_parting
+            .map_or(0.0, |p| p.drag_source_collapse);
+        let record_y = if drag_collapse > 0.005 { rest_y_f32 } else { block_y_f32 };
+        if is_dragged && drag_collapse >= 0.95 {
+            let h = block_arc.height().max(16.0);
+            block_rects.push(VisibleBlockRect {
+                block_idx,
+                block_type: data.block_type(),
+                x: self.margin_x,
+                y: record_y,
+                width: self.frame_typo.measure_px,
+                height: h,
+                content_indent_x: 0.0,
+                content_top_pad_y: 0.0,
+                grip_y: block_grip_y(data, &self.frame_typo, record_y),
+            });
+            return (h, 0.0, block_arc.omitted, false);
+        }
         let mut block_flags = doc.block_flags(block_arc.id);
         if block_arc.omitted {
             block_flags = block_flags.with(BlockFlags::OMITTED);
@@ -725,7 +758,14 @@ where
             self.palette = saved_palette.transcluded_palette();
             self.in_transclusion = true;
         }
+        let quad_start_for_drag = self.sink.quads.len();
         let measured_height = self.render_block_by_type(doc, &block_arc, &state);
+        if is_dragged && drag_collapse > 0.05 {
+            let keep_alpha = (1.0 - drag_collapse).clamp(0.0, 1.0);
+            for q in &mut self.sink.quads[quad_start_for_drag..] {
+                q.fg_color[3] *= keep_alpha;
+            }
+        }
         self.palette = saved_palette;
         self.in_transclusion = saved_in_transclusion;
         self.finalize_selected_bg(selected_bg_slot, block_y_f32, measured_height);
@@ -756,12 +796,12 @@ where
             block_idx,
             block_type: data.block_type(),
             x: self.margin_x,
-            y: block_y_f32,
+            y: record_y,
             width: self.frame_typo.measure_px,
             height: measured_height,
             content_indent_x: indent_x,
             content_top_pad_y: top_inner_y,
-            grip_y: block_grip_y(data, &self.frame_typo, block_y_f32),
+            grip_y: block_grip_y(data, &self.frame_typo, record_y),
         });
 
         if measured_height.is_finite()

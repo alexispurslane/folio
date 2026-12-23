@@ -11,9 +11,10 @@ use folio_ui::motion::{
     classify_optical_transition, ease_out_expo,
 };
 use folio_ui::{
-    CanvasMotionParams, CanvasRangeFlash, DocumentFrameParams, FlashKind, FlashScope,
-    FocusDimmingMode, FocusFilter, FrameRenderResources, PaneSurface, PaperTheme,
-    SpellFrameParams, UiBlockCache, build_document_frame, flash_yellow_color, resolve_flash_bg,
+    BlockPartingMotion, CanvasMotionParams, CanvasRangeFlash, DocumentFrameParams,
+    DragGhostFrameParams, EasingBlockGap, FlashKind, FlashScope, FocusDimmingMode, FocusFilter,
+    FrameRenderResources, PaneSurface, PaperTheme, SpellFrameParams, UiBlockCache,
+    build_document_frame, flash_yellow_color, resolve_flash_bg,
 };
 use proptest::prelude::*;
 use std::collections::{BTreeSet, HashMap};
@@ -671,6 +672,66 @@ proptest! {
             prop_assert!(ch.is_finite() && (0.0..=1.0).contains(&ch));
         }
     }
+
+    #[test]
+    fn prop_drag_parting_preserves_total_span_and_exact_pocket_height(
+        heights in prop::collection::vec(24.0f32..96.0, 3..10),
+        src_slot in 0usize..10,
+        drop_slot in 0usize..11,
+    ) {
+        let n = heights.len();
+        let src = src_slot % n;
+        let drop_idx = drop_slot % (n + 1);
+        let h_src = heights[src];
+        let mut rest_y = Vec::with_capacity(n + 1);
+        let mut acc = 24.0_f32;
+        for &h in &heights {
+            rest_y.push(acc);
+            acc += h;
+        }
+        rest_y.push(acc);
+
+        let parting = BlockPartingMotion {
+            gaps: [
+                Some(EasingBlockGap {
+                    before_block: src + 1,
+                    delta_px: -h_src,
+                }),
+                Some(EasingBlockGap {
+                    before_block: drop_idx,
+                    delta_px: h_src,
+                }),
+                None,
+                None,
+            ],
+            drag_source_collapse: 1.0,
+            ..BlockPartingMotion::default()
+        };
+
+        // Blocks outside [min(src, drop), max(src, drop)] must stay stationary (zero net drift)
+        let lo = src.min(drop_idx);
+        let hi = (src + 1).max(drop_idx);
+        for i in 0..n {
+            if i < lo || i >= hi {
+                prop_assert!(
+                    parting.y_offset_for(i).abs() < 1e-4,
+                    "block {i} outside [{lo}, {hi}) drifted by {}",
+                    parting.y_offset_for(i)
+                );
+            }
+        }
+
+        // Visual pocket at drop_idx has exact height h_src between previous visible block and drop_idx
+        let pocket_top = rest_y[drop_idx] + parting.y_offset_for_gap_top(drop_idx);
+        if drop_idx < n && drop_idx != src {
+            let below_y = rest_y[drop_idx] + parting.y_offset_for(drop_idx);
+            prop_assert!(
+                ((below_y - pocket_top) - h_src).abs() < 1e-3,
+                "pocket height {} != dragged height {h_src} (src={src}, drop={drop_idx})",
+                below_y - pocket_top
+            );
+        }
+    }
 }
 
 #[test]
@@ -877,5 +938,176 @@ fn folio_app_live_motion_triggers_delta_crossfade_and_action_flash() {
             .flatten()
             .any(|f| f.kind == FlashKind::ActionChange),
         "inline formatting action must emit FlashKind::ActionChange, got {act_flashes:?}"
+    );
+}
+
+#[test]
+fn block_drag_renders_full_height_ghost_below_blue_indicator_and_flashes_on_drop() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let config = folio_ui::app::FolioBootConfig {
+        fonts: shared_fonts(),
+        spell_dict: std::sync::Arc::new(folio_spell::SpellDictionary::empty()),
+        personal_dict: folio_spell::PersonalDictionary::default(),
+        cli_paths: Vec::new(),
+        settings_path: Some(dir.path().join("settings.json")),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    };
+    let (mut app, _) = folio_ui::FolioApp::boot_with_config(config);
+    app.set_motion_instant_mode(false);
+    let pane = app.inspect_ui_state().focused_pane;
+    app.type_in_block_at(0, 0, "Block zero");
+    let _ = app.update(folio_ui::app::Message::InsertBlockType(pane, 1, folio_core::BlockType::Text));
+    app.type_in_block_at(1, 0, "Block one");
+    let _ = app.update(folio_ui::app::Message::InsertBlockType(pane, 2, folio_core::BlockType::Text));
+    app.type_in_block_at(2, 0, "Block two");
+    let _ = app.update(folio_ui::app::Message::InsertBlockType(pane, 3, folio_core::BlockType::Text));
+    app.type_in_block_at(3, 0, "Block three");
+    let _ = app.step_motion_ms(500.0);
+
+    let ids_before = app.inspect_ui_state().active_doc_block_ids;
+    // Start a multi-block drag of blocks [0, 1] down to gap 4
+    app.hover_block_drag_at_gap_in_active_pane(&[0, 1], 4);
+    let _ = app.step_motion_ms(80.0);
+
+    let ghost = app
+        .motion_clock()
+        .active_drag_ghost(pane.0)
+        .expect("active multi-block drag must populate DragGhostFrameParams");
+    assert!(
+        ghost.total_height_px > 50.0,
+        "multi-block drag ghost must use full combined height of both dragged blocks, got {}",
+        ghost.total_height_px
+    );
+    let parting = app
+        .motion_clock()
+        .active_block_parting(pane.0)
+        .expect("active drag must populate BlockPartingMotion");
+    assert!(
+        parting.drag_source_collapse > 0.0,
+        "drag source slot must begin collapsing smoothly"
+    );
+
+    // Releasing the drag commits move_blocks, clears drag parting, preserves BlockIds, and flashes yellow
+    let _ = app.update(folio_ui::app::Message::BlockDragRelease);
+    assert!(app.motion_clock().active_drag_ghost(pane.0).is_none());
+    let ids_after = app.inspect_ui_state().active_doc_block_ids;
+    assert_eq!(ids_after[2], ids_before[0]);
+    assert_eq!(ids_after[3], ids_before[1]);
+    assert!(
+        app.motion_clock()
+            .active_range_flashes(pane.0)
+            .iter()
+            .flatten()
+            .any(|f| f.kind == FlashKind::ActionChange),
+        "releasing a block drag must trigger a yellow ActionChange flash on the landed block(s)"
+    );
+}
+
+#[test]
+fn drag_ghost_frame_keeps_rest_block_rects_and_renders_translucent_ghost_below_drop_line() {
+    let mut doc = DocumentBuffer::from_markdown("Alpha.\n\nBeta.\n\nGamma.\n\nDelta.");
+    let session = EditorSession::new();
+    let fonts = shared_fonts();
+    let mut layout = ParagraphLayoutEngine::new(fonts);
+    let mut atlas = GlyphAtlas::new(1024, 1024);
+    let block_cache = UiBlockCache::new();
+    let base_params = DocumentFrameParams {
+        viewport_width: 900.0,
+        viewport_height: 700.0,
+        scroll_y: 0.0,
+        scale_factor: 1.0,
+        theme: PaperTheme::PaperLight,
+        surface: PaneSurface::Paper,
+        typo: TypographyConfig::default(),
+        raster_mode: RasterMode::Grayscale,
+        focus_dimming: FocusDimmingMode::Off,
+        focus_filter: FocusFilter::None,
+        typewriter_scroll: false,
+        show_page_breaks: false,
+        ime_preedit: None,
+        show_caret: false,
+        drop_indicator: None,
+        dragging_block: None,
+        selected_blocks: BTreeSet::new(),
+        image_dimensions: HashMap::new(),
+        labels_epoch: 0,
+        spell: SpellFrameParams::default(),
+        search_highlights: None,
+        metadata_card_height_px: 0.0,
+        screenplay_page_breaks: None,
+        motion: CanvasMotionParams::default(),
+        transclusion: Default::default(),
+    };
+    let rest_frame = build_document_frame(
+        &mut doc,
+        &session,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &block_cache,
+        },
+        &base_params,
+        |_| None,
+    );
+    let h0 = rest_frame.block_rects[0].height;
+    let drop_y = rest_frame.block_rects[2].y;
+    let mut drag_params = base_params;
+    drag_params.dragging_block = Some(0);
+    drag_params.drop_indicator = Some(folio_ui::render_list::DropIndicator {
+        y: drop_y,
+        invalid: false,
+    });
+    drag_params.motion.block_parting = Some(BlockPartingMotion {
+        gaps: [
+            Some(EasingBlockGap {
+                before_block: 1,
+                delta_px: -h0,
+            }),
+            Some(EasingBlockGap {
+                before_block: 2,
+                delta_px: h0,
+            }),
+            None,
+            None,
+        ],
+        drag_source_collapse: 1.0,
+        ..BlockPartingMotion::default()
+    });
+    drag_params.motion.drag_ghost = Some(DragGhostFrameParams {
+        drop_idx: 2,
+        drop_y: drop_y - h0,
+        total_height_px: h0,
+        opacity: 0.58,
+        open_progress: 1.0,
+    });
+    let drag_frame = build_document_frame(
+        &mut doc,
+        &session,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &block_cache,
+        },
+        &drag_params,
+        |_| None,
+    );
+    assert!(
+        (drag_frame.block_rects[2].y - rest_frame.block_rects[2].y).abs() < 0.01,
+        "block_rects must preserve unparted rest Y for anti-oscillation hit-testing"
+    );
+    let visual_drop_y = drop_y - h0;
+    let has_ghost_glyphs = drag_frame.quads.iter().any(|q| {
+        (q.kind == 1 || q.kind == 2)
+            && q.pos_size[1] >= visual_drop_y
+            && q.fg_color[3] > 0.1
+            && q.fg_color[3] < 0.75
+    });
+    assert!(
+        has_ghost_glyphs,
+        "drag ghost must emit translucent glyph quads below visual_drop_y={visual_drop_y}"
     );
 }

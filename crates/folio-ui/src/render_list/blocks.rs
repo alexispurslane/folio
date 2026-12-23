@@ -760,7 +760,13 @@ impl<F> FrameContext<'_, F> {
         let Some(ind) = self.params.drop_indicator else {
             return;
         };
-        let drop_y = ind.y;
+        let drop_y = if !ind.invalid
+            && let Some(ghost) = self.params.motion.drag_ghost
+        {
+            ghost.drop_y
+        } else {
+            ind.y
+        };
         if ind.invalid {
             let mut err = self.palette.spell_error;
             err[3] = 0.65;

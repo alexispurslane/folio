@@ -593,32 +593,57 @@ impl FolioApp {
     }
 
     fn handle_block_drag_move(&mut self, window_y: f32) {
-        let ActiveDrag::Block(drag) = &mut self.drag else {
-            return;
-        };
-        if (window_y - drag.start_window_y).abs() > 6.0 {
-            drag.moved = true;
-        }
-        if drag.moved
-            && let Some(tab_entry) = self.workspace.active_tab_of(drag.pane_id)
-            && let Some(tab) = self.tab_models.get(&tab_entry.tab_id)
-        {
+        let drag_snapshot = {
+            let ActiveDrag::Block(drag) = &mut self.drag else {
+                return;
+            };
+            if (window_y - drag.start_window_y).abs() > 6.0 {
+                drag.moved = true;
+            }
+            if !drag.moved {
+                return;
+            }
+            let Some(tab_entry) = self.workspace.active_tab_of(drag.pane_id) else {
+                return;
+            };
+            let Some(tab) = self.tab_models.get(&tab_entry.tab_id) else {
+                return;
+            };
             let local_y = window_y - tab.canvas_origin_y;
             let drag_indices = block_drag_indices(tab, drag.from_block);
             let total_blocks = tab.doc.read(DocumentBuffer::block_count);
             let (drop_idx, drop_y) = tab.compute_block_drop_target(local_y, total_blocks);
-            let invalid = tab.doc.read(|buf| {
-                super::transclusion_ops::is_drop_gap_invalid_for_drag(buf, &drag_indices, drop_idx)
+            let (invalid, source_spans, total_ghost_h) = tab.doc.read(|buf| {
+                let invalid = super::transclusion_ops::is_drop_gap_invalid_for_drag(
+                    buf,
+                    &drag_indices,
+                    drop_idx,
+                );
+                let (spans, total_h) = compute_drag_source_spans(buf, &drag_indices);
+                (invalid, spans, total_h)
             });
             drag.drop_idx = drop_idx;
             drag.drop_indicator = Some(crate::render_list::DropIndicator {
                 y: drop_y,
                 invalid,
             });
-        }
+            (
+                drag.pane_id.0,
+                source_spans,
+                (!invalid).then_some((drop_idx, drop_y)),
+                total_ghost_h,
+            )
+        };
+        self.motion.sync_block_drag_parting(
+            drag_snapshot.0,
+            &drag_snapshot.1,
+            drag_snapshot.2,
+            drag_snapshot.3,
+        );
     }
 
     fn handle_block_drag_release(&mut self) -> Task<Message> {
+        self.motion.clear_block_drag_parting();
         let drag = match std::mem::take(&mut self.drag) {
             ActiveDrag::Block(drag) => drag,
             other => {
@@ -672,12 +697,20 @@ impl FolioApp {
             }
             return self.focus_editor();
         }
-        let moved_any = self
+        let landed_range = self
             .tab_models
             .get_mut(&tab_entry.tab_id)
-            .is_some_and(|tab| commit_block_drag_move(tab, &drag));
+            .and_then(|tab| commit_block_drag_move(tab, &drag));
         let focus_task = self.focus_editor();
-        if moved_any {
+        if let Some((first_block, last_block)) = landed_range {
+            self.motion.trigger_range_flash(
+                drag.pane_id.0,
+                crate::render_list::FlashScope::WholeBlocks {
+                    first_block,
+                    last_block,
+                },
+                crate::render_list::FlashKind::ActionChange,
+            );
             self.mark_document_dirty(tab_entry.doc_id);
         }
         focus_task
@@ -880,41 +913,75 @@ fn block_drag_indices(tab: &crate::doc_widget::LiveTabModel, from_block: usize) 
     }
 }
 
+fn compute_drag_source_spans(
+    doc: &DocumentBuffer,
+    drag_indices: &[usize],
+) -> (Vec<(usize, f32)>, f32) {
+    let mut sorted: Vec<usize> = drag_indices
+        .iter()
+        .copied()
+        .filter(|&i| i < doc.block_count())
+        .collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut spans: Vec<(usize, f32)> = Vec::new();
+    let mut total_h = 0.0_f32;
+    let mut i = 0usize;
+    while i < sorted.len() {
+        let mut end = sorted[i];
+        let mut run_h = doc.block(end).height().max(24.0);
+        while i + 1 < sorted.len() && sorted[i + 1] == end + 1 {
+            i += 1;
+            end = sorted[i];
+            run_h += doc.block(end).height().max(24.0);
+        }
+        total_h += run_h;
+        spans.push((end + 1, run_h));
+        i += 1;
+    }
+    (spans, total_h)
+}
+
 fn commit_block_drag_move(
     tab: &mut crate::doc_widget::LiveTabModel,
     drag: &BlockDragState,
-) -> bool {
+) -> Option<(usize, usize)> {
     let doc_handle = tab.doc.clone();
     let cur = tab.session.cursor;
-    let moved_any = doc_handle.edit(EditOrigin::User, |doc| {
+    let landed = doc_handle.edit(EditOrigin::User, |doc| {
         if tab.selected_blocks.len() > 1 && tab.selected_blocks.contains(&drag.from_block) {
             let indices: Vec<usize> = tab.selected_blocks.iter().copied().collect();
+            let count = indices.len();
+            let before_count = indices.iter().filter(|&&i| i < drag.drop_idx).count();
             let prev_ver = doc.version();
             let out = doc.move_blocks(&indices, drag.drop_idx, cur);
             if doc.version() == prev_ver {
-                return false;
+                return None;
             }
             tab.session.cursor = out.new_cursor;
             tab.session.clear_selection();
-            return true;
+            let first = drag.drop_idx.saturating_sub(before_count);
+            let last = (first + count.saturating_sub(1)).min(doc.block_count().saturating_sub(1));
+            return Some((first.min(last), last));
         }
         let from = drag.from_block;
         let gap = drag.drop_idx;
         if gap == from || gap == from + 1 {
-            return false;
+            return None;
         }
         let target = gap.saturating_sub(usize::from(gap > from + 1));
         let prev_ver = doc.version();
         let out = doc.move_block(from, target, cur);
         if doc.version() == prev_ver {
-            return false;
+            return None;
         }
         tab.session.cursor = out.new_cursor;
         tab.session.clear_selection();
-        true
+        let clamped = target.min(doc.block_count().saturating_sub(1));
+        Some((clamped, clamped))
     });
     tab.selected_blocks.clear();
-    moved_any
+    landed
 }
 
 fn apply_paste_to_tab(
