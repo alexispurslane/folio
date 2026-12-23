@@ -150,7 +150,7 @@ Download the artifact for your platform from [GitHub Releases](https://github.co
 - Every release also ships `SHA256SUMS.txt` for manual checksum checks and upgrades from older releases. You can check any artifact locally with the bundled `folio-sign` CLI:
 
 ```bash
-folio-sign verify crates/folio-integrations/release-signing.pub Folio-v0.6.1-x86_64.AppImage Folio-v0.6.1-x86_64.AppImage.sig
+folio-sign verify crates/folio-integrations/release-signing.pub Folio-v0.7.0-x86_64.AppImage Folio-v0.7.0-x86_64.AppImage.sig
 ```
 
 ### Run or build with Nix
