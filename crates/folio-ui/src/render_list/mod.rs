@@ -6,11 +6,13 @@ mod blocks;
 mod decorations;
 mod frame_types;
 mod icons_vec;
+pub mod motion_effects;
 mod prose;
 mod screenplay;
 mod transclusion;
 
 pub use frame_types::*;
+pub use motion_effects::{flash_yellow_color, resolve_flash_bg};
 pub use screenplay::block_matches_focus_filter;
 pub(crate) use screenplay::{right_align_paragraph, speaker_turn_canonical_name};
 
@@ -682,7 +684,12 @@ where
         let is_dimmed =
             self.compute_block_dimmed(doc, block_idx, is_active, is_dragged || is_omitted);
 
-        let selected_bg_slot = self.push_selected_bg_placeholder(is_selected, block_y_f32);
+        let whole_flash = motion_effects::active_whole_block_flash(
+            &self.params.motion.range_flashes,
+            block_idx,
+        );
+        let selected_bg_slot =
+            self.push_block_bg_placeholder(is_selected, whole_flash, block_y_f32);
         let (indent_x, top_inner_y) = match data {
             BlockData::Script { kind, .. } => {
                 screenplay::script_block_insets(&self.frame_typo, *kind)
@@ -833,8 +840,37 @@ where
         ];
     }
 
-    fn push_selected_bg_placeholder(&mut self, is_selected: bool, block_y: f32) -> Option<usize> {
-        self.push_selected_bg_rect(is_selected, self.margin_x, block_y, self.frame_typo.measure_px)
+    fn push_block_bg_placeholder(
+        &mut self,
+        is_selected: bool,
+        whole_flash: Option<CanvasRangeFlash>,
+        block_y: f32,
+    ) -> Option<usize> {
+        let color = if let Some(wf) = whole_flash {
+            motion_effects::resolve_flash_bg(
+                self.palette.paper,
+                is_selected,
+                wf.kind,
+                wf.progress,
+                &self.palette,
+            )
+        } else if is_selected {
+            self.palette.selection
+        } else {
+            return None;
+        };
+        let slot = self.sink.quads.len();
+        self.sink.push_rect(
+            Rect {
+                x: self.margin_x - 8.0,
+                y: block_y - 3.0,
+                width: self.frame_typo.measure_px + 16.0,
+                height: 0.0,
+            },
+            color,
+            self.scale,
+        );
+        Some(slot)
     }
 
     fn finalize_selected_bg(&mut self, slot: Option<usize>, block_y: f32, measured_height: f32) {

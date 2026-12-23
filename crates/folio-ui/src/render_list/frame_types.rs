@@ -444,17 +444,60 @@ pub enum PaneSurface {
     Recessed,
 }
 
+/// Maximum concurrent optical range flashes tracked per document pane (`O(1)`, zero-alloc).
+pub const MAX_CANVAS_RANGE_FLASHES: usize = 4;
+
+/// Target span of an optical canvas highlight flash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlashScope {
+    /// Raw byte range `start_byte..end_byte` inside one block.
+    InlineRange {
+        block_idx: usize,
+        start_byte: usize,
+        end_byte: usize,
+    },
+    /// Inclusive range of whole blocks `first_block..=last_block`.
+    WholeBlocks {
+        first_block: usize,
+        last_block: usize,
+    },
+}
+
+/// Semantic style of an optical canvas highlight flash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlashKind {
+    /// Faint yellow wash over a traversed >1-char motion delta that fades to transparent.
+    MotionDelta,
+    /// Bright yellow highlight over a newly added >1-char selection delta that crossfades into `palette.selection`.
+    SelectionDeltaCrossfade,
+    /// Warm yellow confirmation wash over mutated selection or whole block(s) that fades to resting surface.
+    ActionChange,
+}
+
+/// One active time-bounded optical highlight flash rendered on the document canvas.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CanvasRangeFlash {
+    pub scope: FlashScope,
+    pub kind: FlashKind,
+    /// Remaining intensity in `[0.0, 1.0]` (`1.0` at trigger, easing smoothly to `0.0`).
+    pub progress: f32,
+}
+
 /// Optional per-frame optical motion parameters applied identically by `wgpu` and `cpu_doc`.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct CanvasMotionParams {
     /// Optional active caret glide `(from_rect, eased_progress)` snapped automatically on jumps.
     pub caret_glide: Option<(Rect, f32)>,
+    /// True when `caret_glide` is an exaggerated `> 1 char` macro glide (wider snap threshold + motion ribbon).
+    pub caret_glide_macro: bool,
     /// Optional accent marginal landing ink tick `(block_idx, alpha)` after jump navigation.
     pub landing_pulse: Option<(usize, f32)>,
     /// Optional Focus Dimming reading-lamp cross-fade `(outgoing_block, incoming_block, progress)`.
     pub focus_lamp: Option<(usize, usize, f32)>,
     /// Optional interpolated paper surface background during split-pane Tonal Focus Wash transitions.
     pub surface_bg_override: Option<[f32; 4]>,
+    /// Up to 4 active optical highlight flashes (motion delta, selection crossfade, action change).
+    pub range_flashes: [Option<CanvasRangeFlash>; MAX_CANVAS_RANGE_FLASHES],
 }
 
 /// Parameters controlling how one document viewport frame is rendered.

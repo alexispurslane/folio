@@ -130,6 +130,8 @@ where
                     selection: sel_disp.as_ref(),
                     spell_focus: None,
                     whole_block_selected,
+                    inline_flashes: &[],
+                    whole_block_flash: None,
                     base_bg: ctx.palette.code_bg,
                 },
                 &ctx.palette,
@@ -643,6 +645,8 @@ fn render_table_header_row<F>(
                         selection: None,
                         spell_focus: None,
                         whole_block_selected: false,
+                        inline_flashes: &[],
+                        whole_block_flash: None,
                         base_bg: ctx.palette.chrome_bg,
                     },
                     &ctx.palette,
@@ -738,6 +742,8 @@ fn emit_table_cell_glyphs<F>(
                 selection: None,
                 spell_focus: None,
                 whole_block_selected: false,
+                inline_flashes: &[],
+                whole_block_flash: None,
                 base_bg,
             },
             &ctx.palette,
@@ -810,7 +816,34 @@ impl<F> FrameContext<'_, F> {
 
         let draw_rect = match self.params.motion.caret_glide {
             Some((from, progress)) => {
-                crate::motion::resolve_caret_glide_rect(from, self.caret_viewport_rect, progress)
+                let is_macro = self.params.motion.caret_glide_macro;
+                let current = crate::motion::resolve_caret_glide_rect_with_snap(
+                    from,
+                    self.caret_viewport_rect,
+                    progress,
+                    is_macro,
+                );
+                let tail_alpha = 0.24 * (1.0 - progress.clamp(0.0, 1.0));
+                let x0 = from.x.min(current.x);
+                let x1 = from.x.max(current.x);
+                if is_macro
+                    && tail_alpha > 0.01
+                    && (from.y - current.y).abs() < current.height * 0.6
+                    && x1 - x0 > 4.0
+                {
+                    let c = self.palette.caret;
+                    self.sink.push_rect(
+                        Rect {
+                            x: x0,
+                            y: current.y + 4.0,
+                            width: x1 - x0,
+                            height: (current.height - 8.0).max(8.0),
+                        },
+                        [c[0], c[1], c[2], tail_alpha],
+                        self.scale,
+                    );
+                }
+                current
             }
             None => self.caret_viewport_rect,
         };

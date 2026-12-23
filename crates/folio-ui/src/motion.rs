@@ -3,10 +3,14 @@
 //! All transitions run strictly while [`MotionClock::has_active`] is `true`, driving
 //! `iced::window::frames()` only during active motion so resting CPU usage stays `0.0%`.
 
-use crate::render_list::CanvasMotionParams;
+use crate::render_list::{
+    CanvasMotionParams, CanvasRangeFlash, FlashKind, FlashScope, MAX_CANVAS_RANGE_FLASHES,
+};
 use crate::theme::ThemePalette;
+use folio_core::DocPos;
 use folio_typo::Rect;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::ops::Range;
 use std::time::Instant;
 
 /// Sidebar slide-open duration in milliseconds.
@@ -23,10 +27,20 @@ pub const TAB_RULE_MS: f32 = 150.0;
 pub const MODAL_APPEAR_MS: f32 = 140.0;
 /// Smooth jump-scroll ease-out duration in milliseconds.
 pub const SCROLL_GLIDE_MS: f32 = 220.0;
-/// Live typing caret glide chase duration in milliseconds.
+/// Live typing caret glide chase duration in milliseconds (single-character motion).
 pub const CARET_GLIDE_MS: f32 = 65.0;
-/// Euclidean caret distance threshold (logical pixels) beyond which the caret snaps instead of streaking.
+/// Exaggerated caret glide duration in milliseconds for `> 1 char` motions and selections.
+pub const CARET_GLIDE_MACRO_MS: f32 = 145.0;
+/// Euclidean caret distance threshold (logical pixels) beyond which micro glides snap.
 pub const CARET_SNAP_DIST_PX: f32 = 260.0;
+/// Euclidean caret distance threshold (logical pixels) beyond which macro glides snap.
+pub const CARET_SNAP_DIST_MACRO_PX: f32 = 640.0;
+/// Motion-delta faint yellow highlight fade duration in milliseconds.
+pub const MOTION_DELTA_FLASH_MS: f32 = 220.0;
+/// Selection-delta yellow-to-blue crossfade duration in milliseconds.
+pub const SELECTION_DELTA_FLASH_MS: f32 = 280.0;
+/// Completed action yellow area flash duration in milliseconds.
+pub const ACTION_CHANGE_FLASH_MS: f32 = 320.0;
 /// Marginal landing ink-tick highlight duration in milliseconds after outline/search/citation jumps.
 pub const LANDING_PULSE_MS: f32 = 480.0;
 /// Reading-lamp focus dimming cross-fade duration in milliseconds.
@@ -203,11 +217,207 @@ impl ScrollGlide {
     }
 }
 
-/// Short 65 ms gliding caret chase between consecutive cursor positions.
+/// Minimal snapshot of cursor, selection, whole-block selection, and doc version for optical
+/// delta classification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorOpticalSnapshot {
+    pub cursor: DocPos,
+    pub selection: Option<Range<DocPos>>,
+    pub selected_blocks: BTreeSet<usize>,
+    pub doc_version: u64,
+}
+
+/// Pure optical feedback output derived from a `(before, after)` cursor/selection transition.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OpticalTransition {
+    pub macro_glide: bool,
+    pub flashes: Vec<(FlashScope, FlashKind)>,
+}
+
+fn count_chars_in_slice(text: &str, lo: usize, hi: usize) -> usize {
+    let len = text.len();
+    let mut a = lo.min(len);
+    let mut b = hi.min(len);
+    while a > 0 && !text.is_char_boundary(a) {
+        a -= 1;
+    }
+    while b < len && !text.is_char_boundary(b) {
+        b += 1;
+    }
+    if a >= b {
+        0
+    } else {
+        text[a..b].chars().count()
+    }
+}
+
+fn push_inline_diff_flashes(
+    start: DocPos,
+    end: DocPos,
+    kind: FlashKind,
+    block_text_for: &impl Fn(usize) -> String,
+    out: &mut Vec<(FlashScope, FlashKind)>,
+) -> usize {
+    if start >= end {
+        return 0;
+    }
+    if start.block == end.block {
+        let text = block_text_for(start.block);
+        let chars = count_chars_in_slice(&text, start.offset, end.offset);
+        if start.offset < end.offset {
+            out.push((
+                FlashScope::InlineRange {
+                    block_idx: start.block,
+                    start_byte: start.offset,
+                    end_byte: end.offset,
+                },
+                kind,
+            ));
+        }
+        return chars;
+    }
+    let first_text = block_text_for(start.block);
+    if start.offset < first_text.len() {
+        out.push((
+            FlashScope::InlineRange {
+                block_idx: start.block,
+                start_byte: start.offset,
+                end_byte: first_text.len(),
+            },
+            kind,
+        ));
+    }
+    if end.block > start.block + 1 {
+        out.push((
+            FlashScope::WholeBlocks {
+                first_block: start.block + 1,
+                last_block: end.block - 1,
+            },
+            kind,
+        ));
+    }
+    if end.offset > 0 {
+        out.push((
+            FlashScope::InlineRange {
+                block_idx: end.block,
+                start_byte: 0,
+                end_byte: end.offset,
+            },
+            kind,
+        ));
+    }
+    2
+}
+
+fn classify_selection_addition(
+    before: &CursorOpticalSnapshot,
+    after: &CursorOpticalSnapshot,
+    block_text_for: &impl Fn(usize) -> String,
+    visual_line_changed: bool,
+) -> OpticalTransition {
+    let mut out = OpticalTransition::default();
+
+    let added_blocks: Vec<usize> = after
+        .selected_blocks
+        .difference(&before.selected_blocks)
+        .copied()
+        .collect();
+    if let (Some(&first_block), Some(&last_block)) = (added_blocks.first(), added_blocks.last()) {
+        out.macro_glide = true;
+        out.flashes.push((
+            FlashScope::WholeBlocks {
+                first_block,
+                last_block,
+            },
+            FlashKind::SelectionDeltaCrossfade,
+        ));
+        return out;
+    }
+
+    let Some(ref a) = after.selection else {
+        return out;
+    };
+    if a.start >= a.end {
+        return out;
+    }
+    let delta: Option<(DocPos, DocPos)> = match &before.selection {
+        None => Some((a.start, a.end)),
+        Some(b) => {
+            if a.start >= b.start && a.end <= b.end {
+                None
+            } else if a.start == b.start && a.end > b.end {
+                Some((b.end, a.end))
+            } else if a.end == b.end && a.start < b.start {
+                Some((a.start, b.start))
+            } else {
+                Some((a.start, a.end))
+            }
+        }
+    };
+    let Some((d_start, d_end)) = delta else {
+        return out;
+    };
+    let mut candidate_flashes = Vec::new();
+    let chars = push_inline_diff_flashes(
+        d_start,
+        d_end,
+        FlashKind::SelectionDeltaCrossfade,
+        block_text_for,
+        &mut candidate_flashes,
+    );
+    if chars > 1 || visual_line_changed || d_start.block != d_end.block {
+        out.macro_glide = true;
+        out.flashes = candidate_flashes;
+    }
+    out
+}
+
+/// Pure, deterministic classifier mapping `(before, after)` cursor/selection state to macro
+/// caret glide intensity and canvas highlight flashes.
+pub fn classify_optical_transition(
+    before: &CursorOpticalSnapshot,
+    after: &CursorOpticalSnapshot,
+    block_text_for: impl Fn(usize) -> String,
+    visual_line_changed: bool,
+) -> OpticalTransition {
+    if before.doc_version != after.doc_version {
+        return OpticalTransition::default();
+    }
+    if after.selection.is_some() || !after.selected_blocks.is_empty() {
+        return classify_selection_addition(before, after, &block_text_for, visual_line_changed);
+    }
+    if before.cursor == after.cursor {
+        return OpticalTransition::default();
+    }
+    let (lo, hi) = if before.cursor <= after.cursor {
+        (before.cursor, after.cursor)
+    } else {
+        (after.cursor, before.cursor)
+    };
+    let mut candidate_flashes = Vec::new();
+    let chars = push_inline_diff_flashes(
+        lo,
+        hi,
+        FlashKind::MotionDelta,
+        &block_text_for,
+        &mut candidate_flashes,
+    );
+    if chars > 1 || visual_line_changed || lo.block != hi.block {
+        OpticalTransition {
+            macro_glide: true,
+            flashes: candidate_flashes,
+        }
+    } else {
+        OpticalTransition::default()
+    }
+}
+
+/// Short gliding caret chase between consecutive cursor positions.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CaretGlide {
     pub pane_id: u64,
     pub from: Rect,
+    pub macro_glide: bool,
     elapsed_ms: f32,
     duration_ms: f32,
 }
@@ -221,15 +431,31 @@ impl CaretGlide {
     }
 
     pub fn resolve_draw_rect(&self, target: Rect) -> Rect {
-        resolve_caret_glide_rect(self.from, target, self.progress())
+        resolve_caret_glide_rect_with_snap(self.from, target, self.progress(), self.macro_glide)
     }
 }
 
 /// Resolves the drawn caret rectangle for a glide from `from` to `target` at eased progress `t`,
 /// snapping immediately to `target` when Euclidean distance exceeds [`CARET_SNAP_DIST_PX`].
 pub fn resolve_caret_glide_rect(from: Rect, target: Rect, t: f32) -> Rect {
+    resolve_caret_glide_rect_with_snap(from, target, t, false)
+}
+
+/// Resolves the drawn caret rectangle using [`CARET_SNAP_DIST_MACRO_PX`] for `> 1 char` macro
+/// glides and [`CARET_SNAP_DIST_PX`] for single-character glides.
+pub fn resolve_caret_glide_rect_with_snap(
+    from: Rect,
+    target: Rect,
+    t: f32,
+    macro_glide: bool,
+) -> Rect {
+    let snap_px = if macro_glide {
+        CARET_SNAP_DIST_MACRO_PX
+    } else {
+        CARET_SNAP_DIST_PX
+    };
     let dist = (target.x - from.x).hypot(target.y - from.y);
-    if !dist.is_finite() || dist > CARET_SNAP_DIST_PX || t >= 1.0 {
+    if !dist.is_finite() || dist > snap_px || t >= 1.0 {
         return target;
     }
     let u = t.clamp(0.0, 1.0);
@@ -238,6 +464,25 @@ pub fn resolve_caret_glide_rect(from: Rect, target: Rect, t: f32) -> Rect {
         y: from.y + (target.y - from.y) * u,
         width: target.width,
         height: from.height + (target.height - from.height) * u,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ActiveRangeFlash {
+    pane_id: u64,
+    scope: FlashScope,
+    kind: FlashKind,
+    elapsed_ms: f32,
+    duration_ms: f32,
+}
+
+impl ActiveRangeFlash {
+    fn progress(&self) -> f32 {
+        if self.duration_ms <= 0.0 || self.elapsed_ms >= self.duration_ms {
+            return 0.0;
+        }
+        let u = (self.elapsed_ms / self.duration_ms).clamp(0.0, 1.0);
+        (1.0 - ease_out_expo(u)).clamp(0.0, 1.0)
     }
 }
 
@@ -314,6 +559,7 @@ pub struct MotionClock {
     caret_glide: Option<CaretGlide>,
     landing_pulse: Option<LandingPulse>,
     focus_lamp: Option<FocusLampFade>,
+    range_flashes: Vec<ActiveRangeFlash>,
     pane_focus: HashMap<u64, Tween>,
 }
 
@@ -335,6 +581,7 @@ impl MotionClock {
             caret_glide: None,
             landing_pulse: None,
             focus_lamp: None,
+            range_flashes: Vec::new(),
             pane_focus: HashMap::new(),
         }
     }
@@ -377,6 +624,7 @@ impl MotionClock {
             || self.caret_glide.is_some()
             || self.landing_pulse.is_some()
             || self.focus_lamp.is_some()
+            || !self.range_flashes.is_empty()
             || self.pane_focus.values().any(Tween::is_active)
     }
 
@@ -403,6 +651,7 @@ impl MotionClock {
         self.focus_veil_armed_epoch = 0;
         self.landing_pulse = None;
         self.focus_lamp = None;
+        self.range_flashes.clear();
         self.last_frame = None;
     }
 
@@ -451,6 +700,11 @@ impl MotionClock {
                 self.focus_lamp = None;
             }
         }
+
+        self.range_flashes.retain_mut(|rf| {
+            rf.elapsed_ms += step;
+            rf.elapsed_ms < rf.duration_ms
+        });
 
         if !self.has_active() {
             self.last_frame = None;
@@ -560,12 +814,17 @@ impl MotionClock {
         self.caret_glide = None;
         self.focus_lamp = None;
         self.scroll_glide = None;
+        self.range_flashes.clear();
         if !self.has_active() {
             self.last_frame = None;
         }
     }
 
     pub fn begin_caret_glide(&mut self, pane_id: u64, from: Rect) {
+        self.begin_caret_glide_with_style(pane_id, from, false);
+    }
+
+    pub fn begin_caret_glide_with_style(&mut self, pane_id: u64, from: Rect, macro_glide: bool) {
         if self.spatial_instant() {
             self.caret_glide = None;
             return;
@@ -577,9 +836,60 @@ impl MotionClock {
         self.caret_glide = Some(CaretGlide {
             pane_id,
             from: start_from,
+            macro_glide,
             elapsed_ms: 0.0,
-            duration_ms: CARET_GLIDE_MS,
+            duration_ms: if macro_glide {
+                CARET_GLIDE_MACRO_MS
+            } else {
+                CARET_GLIDE_MS
+            },
         });
+    }
+
+    pub fn trigger_range_flash(&mut self, pane_id: u64, scope: FlashScope, kind: FlashKind) {
+        if self.instant_mode {
+            return;
+        }
+        let duration_ms = match kind {
+            FlashKind::MotionDelta => MOTION_DELTA_FLASH_MS,
+            FlashKind::SelectionDeltaCrossfade => SELECTION_DELTA_FLASH_MS,
+            FlashKind::ActionChange => ACTION_CHANGE_FLASH_MS,
+        };
+        self.range_flashes
+            .retain(|f| !(f.pane_id == pane_id && f.scope == scope && f.kind == kind));
+        if self.range_flashes.len() >= MAX_CANVAS_RANGE_FLASHES {
+            self.range_flashes.remove(0);
+        }
+        self.range_flashes.push(ActiveRangeFlash {
+            pane_id,
+            scope,
+            kind,
+            elapsed_ms: 0.0,
+            duration_ms,
+        });
+    }
+
+    pub fn active_range_flashes(
+        &self,
+        pane_id: u64,
+    ) -> [Option<CanvasRangeFlash>; MAX_CANVAS_RANGE_FLASHES] {
+        let mut out = [None; MAX_CANVAS_RANGE_FLASHES];
+        let mut slot = 0;
+        for rf in &self.range_flashes {
+            if rf.pane_id != pane_id || slot >= MAX_CANVAS_RANGE_FLASHES {
+                continue;
+            }
+            let progress = rf.progress();
+            if progress > 0.005 {
+                out[slot] = Some(CanvasRangeFlash {
+                    scope: rf.scope,
+                    kind: rf.kind,
+                    progress,
+                });
+                slot += 1;
+            }
+        }
+        out
     }
 
     pub fn active_caret_glide(&self) -> Option<CaretGlide> {
@@ -708,11 +1018,17 @@ impl MotionClock {
             let t = self.pane_focus_value(pane_id, is_focused);
             (t > 0.005 && t < 0.995).then(|| lerp_rgba(palette.paper_recessed, palette.paper, t))
         };
+        let caret_glide_macro = self
+            .caret_glide
+            .is_some_and(|cg| cg.pane_id == pane_id && cg.macro_glide);
+        let range_flashes = self.active_range_flashes(pane_id);
         CanvasMotionParams {
             caret_glide,
+            caret_glide_macro,
             landing_pulse,
             focus_lamp,
             surface_bg_override,
+            range_flashes,
         }
     }
 
@@ -732,6 +1048,13 @@ impl MotionClock {
         for tw in self.pane_focus.values() {
             tw.check_invariants();
             assert!((0.0..=1.0).contains(&tw.value()));
+        }
+        assert!(self.range_flashes.len() <= MAX_CANVAS_RANGE_FLASHES);
+        for rf in &self.range_flashes {
+            assert!(rf.elapsed_ms.is_finite() && rf.elapsed_ms >= 0.0);
+            assert!(rf.duration_ms.is_finite() && rf.duration_ms > 0.0);
+            let p = rf.progress();
+            assert!(p.is_finite() && (0.0..=1.0).contains(&p));
         }
         if !self.has_active() {
             assert!(

@@ -19,10 +19,14 @@ use super::decorations::{
     append_shifted_cached_quads, choose_glyph_color, emit_active_word_ghost,
     emit_entity_tag_underlines, emit_spell_underlines, hash_spell_spans, sentence_range_around,
 };
+use super::motion_effects::{
+    DisplayInlineFlash, active_whole_block_flash, block_has_active_flash, inline_flashes_for_block,
+    resolve_flash_bg,
+};
 use super::screenplay::right_align_paragraph;
 use super::{
-    BlockQuadStyleKey, CachedBlockQuads, FocusDimmingMode, FrameContext, LocalCitationRect,
-    LocalLinkRect, VisibleCitationRect, VisibleLinkKind, VisibleLinkRect,
+    BlockQuadStyleKey, CachedBlockQuads, CanvasRangeFlash, FocusDimmingMode, FrameContext,
+    LocalCitationRect, LocalLinkRect, VisibleCitationRect, VisibleLinkKind, VisibleLinkRect,
 };
 
 /// Per-block metadata passed into prose rendering.
@@ -79,6 +83,8 @@ struct LiveLineHighlights<'a> {
     search_disp: &'a Option<Range<usize>>,
     panel_search_disp: &'a [(Range<usize>, bool)],
     spell_focus_disp: &'a Option<Range<usize>>,
+    inline_flashes: &'a [DisplayInlineFlash],
+    whole_block_flash: Option<CanvasRangeFlash>,
     sel_covers_whole_empty: bool,
 }
 
@@ -149,10 +155,14 @@ where
         .then(|| focus_lamp_dim_blend(ctx.params, spec.block_idx))
         .flatten();
 
+    let has_flash_overlap = !ctx.in_transclusion
+        && block_has_active_flash(&ctx.params.motion.range_flashes, spec.block_idx);
+
     if (spec.bg_override.is_none() || matches!(spec.data, BlockData::Callout { .. }))
         && spec.cursor_in_block.is_none()
         && !has_selection_overlap
         && !has_search_overlap
+        && !has_flash_overlap
         && focused_spell_range.is_none()
         && lamp_dim_blend.is_none()
         && ctx.params.motion.surface_bg_override.is_none()
@@ -310,12 +320,30 @@ where
         raw_len == 0 && r.start.block <= spec.block_idx && r.end.block > spec.block_idx
     });
 
+    let inline_flashes = if ctx.in_transclusion {
+        Vec::new()
+    } else {
+        inline_flashes_for_block(
+            &ctx.params.motion.range_flashes,
+            spec.block_idx,
+            raw_len,
+            &proj,
+        )
+    };
+    let whole_block_flash = if ctx.in_transclusion {
+        None
+    } else {
+        active_whole_block_flash(&ctx.params.motion.range_flashes, spec.block_idx)
+    };
+
     let highlights = LiveLineHighlights {
         active_sentence_disp: &active_sentence_disp,
         sel_disp: &sel_disp,
         search_disp: &search_disp,
         panel_search_disp: &panel_search_disp,
         spell_focus_disp: &spell_focus_disp,
+        inline_flashes: &inline_flashes,
+        whole_block_flash,
         sel_covers_whole_empty,
     };
 
@@ -452,12 +480,14 @@ pub(super) struct GlyphBgInputs<'a> {
     pub(super) selection: Option<&'a Range<usize>>,
     pub(super) spell_focus: Option<&'a Range<usize>>,
     pub(super) whole_block_selected: bool,
+    pub(super) inline_flashes: &'a [DisplayInlineFlash],
+    pub(super) whole_block_flash: Option<CanvasRangeFlash>,
     pub(super) base_bg: [f32; 4],
 }
 
 /// Resolves glyph background color in exact top-to-bottom paint priority:
-/// focused panel search -> normal panel search -> incremental search -> selection ->
-/// focused spell highlight -> base background (inline code / block override / paper).
+/// focused panel search -> normal panel search -> incremental search -> inline flash ->
+/// selection -> whole-block flash -> focused spell highlight -> base background.
 pub(super) fn resolve_glyph_bg(inputs: &GlyphBgInputs<'_>, palette: &ThemePalette) -> [f32; 4] {
     let overlaps = |r: &Range<usize>| {
         r.start < r.end && inputs.glyph_range.start < r.end && inputs.glyph_range.end > r.start
@@ -474,7 +504,19 @@ pub(super) fn resolve_glyph_bg(inputs: &GlyphBgInputs<'_>, palette: &ThemePalett
     if in_panel_search || inputs.isearch.is_some_and(overlaps) {
         return palette.search_match;
     }
-    if inputs.whole_block_selected || inputs.selection.is_some_and(overlaps) {
+    let in_selection = inputs.whole_block_selected || inputs.selection.is_some_and(overlaps);
+    if let Some(fl) = inputs
+        .inline_flashes
+        .iter()
+        .rev()
+        .find(|f| overlaps(&f.display_range))
+    {
+        return resolve_flash_bg(inputs.base_bg, in_selection, fl.kind, fl.progress, palette);
+    }
+    if let Some(wf) = inputs.whole_block_flash {
+        return resolve_flash_bg(inputs.base_bg, in_selection, wf.kind, wf.progress, palette);
+    }
+    if in_selection {
         return palette.selection;
     }
     if inputs.spell_focus.is_some_and(overlaps) {
@@ -527,6 +569,21 @@ fn emit_live_prose_line<F>(
         ctx.sink.push_rect(rect, ctx.palette.selection, ctx.scale);
         ctx.record_selection_rect(rect);
     }
+    let block_base_bg = spec.bg_override.unwrap_or(ctx.palette.paper);
+    for fl in highlights.inline_flashes {
+        let in_sel = spec.is_selected
+            || highlights.sel_disp.as_ref().is_some_and(|sr| {
+                fl.display_range.start < sr.end && fl.display_range.end > sr.start
+            });
+        let col = resolve_flash_bg(block_base_bg, in_sel, fl.kind, fl.progress, &ctx.palette);
+        emit_range_highlight(
+            line,
+            &fl.display_range,
+            spec.origin,
+            (col, ctx.scale),
+            &mut ctx.sink,
+        );
+    }
     if let Some(mr) = highlights.search_disp {
         emit_range_highlight(
             line,
@@ -564,6 +621,8 @@ fn emit_live_prose_line<F>(
                 selection: highlights.sel_disp.as_ref(),
                 spell_focus: highlights.spell_focus_disp.as_ref(),
                 whole_block_selected: spec.is_selected,
+                inline_flashes: highlights.inline_flashes,
+                whole_block_flash: highlights.whole_block_flash,
                 base_bg,
             },
             &ctx.palette,

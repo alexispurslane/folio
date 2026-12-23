@@ -720,13 +720,39 @@ impl FolioApp {
         let Some(op) = op_slot.take() else {
             return Task::none();
         };
-        self.edit_pane_doc_and_refresh(pane_id, |tab, doc| {
+        let mut flash_blocks: Option<(usize, usize)> = None;
+        let edit_task = self.edit_pane_doc_and_refresh(pane_id, |tab, doc| {
             let cur = tab.session.cursor;
             let new_cursor = op(doc, &targets, cur);
             tab.session.cursor = new_cursor;
             tab.session.clear_selection();
             tab.selected_blocks.clear();
-        })
+            if doc.block_count() > 0 {
+                let first = targets
+                    .first()
+                    .copied()
+                    .unwrap_or(new_cursor.block)
+                    .min(doc.block_count() - 1);
+                let last = targets
+                    .last()
+                    .copied()
+                    .unwrap_or(new_cursor.block)
+                    .max(new_cursor.block)
+                    .min(doc.block_count() - 1);
+                flash_blocks = Some((first.min(last), first.max(last)));
+            }
+        });
+        if let Some((first_block, last_block)) = flash_blocks {
+            self.motion.trigger_range_flash(
+                pane_id.0,
+                crate::render_list::FlashScope::WholeBlocks {
+                    first_block,
+                    last_block,
+                },
+                crate::render_list::FlashKind::ActionChange,
+            );
+        }
+        edit_task
     }
 
     fn handle_toggle_dual_dialogue(&mut self, block_idx: usize) -> Task<Message> {

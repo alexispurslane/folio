@@ -72,16 +72,16 @@ pub use doc_widget::{
 };
 pub use render_list::{
     BLOCK_INSERT_BOTTOM_BUTTON_ID, BLOCK_INSERT_TOP_BUTTON_ID, BlockInsertEdge, BlockQuadStyleKey,
-    CachedBlockQuads, CanvasMotionParams, CitationFrameCtx, DOCUMENT_TOP_PADDING_PX,
-    DocumentFrameParams, FocusDimmingMode, FocusFilter, FrameCursorState, FrameRenderResources,
-    GpuQuad, HoveredBlock, LocalCitationRect, LocalLinkRect, PANE_HEADER_SLOT_HEIGHT_PX,
-    PaneSurface, PreparedDocumentFrame, SearchHighlightOverlay, SearchHighlightSpan,
-    SpellFrameParams, TransclusionFrameParams,
-    UiBlockCache, VisibleBlockRect, VisibleCitationRect, VisibleImageRect, VisibleLinkKind,
-    VisibleLinkRect, VisibleMetadataRect, VisibleTransclusionRect, VisibleVideoRect,
-    block_matches_focus_filter, build_document_frame, build_document_frame_from_snapshot,
-    build_document_frame_with_citations, citation_popup_rect, compute_image_display_rect,
-    resolve_gripper_target,
+    CachedBlockQuads, CanvasMotionParams, CanvasRangeFlash, CitationFrameCtx,
+    DOCUMENT_TOP_PADDING_PX, DocumentFrameParams, FlashKind, FlashScope, FocusDimmingMode,
+    FocusFilter, FrameCursorState, FrameRenderResources, GpuQuad, HoveredBlock, LocalCitationRect,
+    LocalLinkRect, MAX_CANVAS_RANGE_FLASHES, PANE_HEADER_SLOT_HEIGHT_PX, PaneSurface,
+    PreparedDocumentFrame, SearchHighlightOverlay, SearchHighlightSpan, SpellFrameParams,
+    TransclusionFrameParams, UiBlockCache, VisibleBlockRect, VisibleCitationRect, VisibleImageRect,
+    VisibleLinkKind, VisibleLinkRect, VisibleMetadataRect, VisibleTransclusionRect,
+    VisibleVideoRect, block_matches_focus_filter, build_document_frame,
+    build_document_frame_from_snapshot, build_document_frame_with_citations, citation_popup_rect,
+    compute_image_display_rect, flash_yellow_color, resolve_flash_bg, resolve_gripper_target,
 };
 pub use search_worker::{
     BlockMatchRun, ReadyReplaceAllBatch, ReplaceAllRequest, SYNC_SEARCH_BLOCK_THRESHOLD,

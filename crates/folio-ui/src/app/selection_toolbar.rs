@@ -374,6 +374,7 @@ impl FolioApp {
         {
             return Task::batch([focus_task, edit_task]);
         }
+        let mut flash_scope = None;
         let edit_task = self.edit_pane_doc_and_refresh(pane_id, |tab, doc| {
             let Some(sel) = tab.session.selection() else {
                 return;
@@ -389,7 +390,27 @@ impl FolioApp {
             };
             tab.session.mark = Some(new_sel.start);
             tab.session.cursor = new_sel.end;
+            if new_sel.start.block == new_sel.end.block && new_sel.start.offset < new_sel.end.offset
+            {
+                flash_scope = Some(crate::render_list::FlashScope::InlineRange {
+                    block_idx: new_sel.start.block,
+                    start_byte: new_sel.start.offset,
+                    end_byte: new_sel.end.offset,
+                });
+            } else if new_sel.start < new_sel.end {
+                flash_scope = Some(crate::render_list::FlashScope::WholeBlocks {
+                    first_block: new_sel.start.block,
+                    last_block: new_sel.end.block,
+                });
+            }
         });
+        if let Some(scope) = flash_scope {
+            self.motion.trigger_range_flash(
+                pane_id.0,
+                scope,
+                crate::render_list::FlashKind::ActionChange,
+            );
+        }
         Task::batch([focus_task, edit_task])
     }
 

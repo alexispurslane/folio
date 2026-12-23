@@ -4,13 +4,16 @@
 use folio_core::{DocumentBuffer, EditorSession};
 use folio_typo::{FontLibrary, GlyphAtlas, ParagraphLayoutEngine, RasterMode, Rect, TypographyConfig};
 use folio_ui::motion::{
-    CARET_GLIDE_MS, CARET_SNAP_DIST_PX, FOCUS_LAMP_MS, FOCUS_VEIL_DIM_ALPHA, FOCUS_VEIL_DIM_MS,
-    FOCUS_VEIL_WAKE_MS, LANDING_PULSE_MS, MotionClock, MotionClockInit, SIDEBAR_CLOSE_MS,
-    SIDEBAR_OPEN_MS, Tween, ease_out_expo,
+    ACTION_CHANGE_FLASH_MS, CARET_GLIDE_MACRO_MS, CARET_GLIDE_MS, CARET_SNAP_DIST_PX,
+    CursorOpticalSnapshot, FOCUS_LAMP_MS, FOCUS_VEIL_DIM_ALPHA, FOCUS_VEIL_DIM_MS,
+    FOCUS_VEIL_WAKE_MS, LANDING_PULSE_MS, MOTION_DELTA_FLASH_MS, MotionClock, MotionClockInit,
+    SELECTION_DELTA_FLASH_MS, SIDEBAR_CLOSE_MS, SIDEBAR_OPEN_MS, Tween,
+    classify_optical_transition, ease_out_expo,
 };
 use folio_ui::{
-    CanvasMotionParams, DocumentFrameParams, FocusDimmingMode, FocusFilter, FrameRenderResources,
-    PaneSurface, PaperTheme, SpellFrameParams, UiBlockCache, build_document_frame,
+    CanvasMotionParams, CanvasRangeFlash, DocumentFrameParams, FlashKind, FlashScope,
+    FocusDimmingMode, FocusFilter, FrameRenderResources, PaneSurface, PaperTheme,
+    SpellFrameParams, UiBlockCache, build_document_frame, flash_yellow_color, resolve_flash_bg,
 };
 use proptest::prelude::*;
 use std::collections::{BTreeSet, HashMap};
@@ -425,8 +428,7 @@ fn canvas_motion_params_emits_landing_tick_and_interpolated_caret_without_shifti
     motion_params.motion = CanvasMotionParams {
         caret_glide: Some((from_caret, 0.5)),
         landing_pulse: Some((1, 0.85)),
-        focus_lamp: None,
-        surface_bg_override: None,
+        ..CanvasMotionParams::default()
     };
 
     let animated = build_document_frame(
@@ -546,4 +548,334 @@ proptest! {
             prop_assert!(drawn.y >= min_y && drawn.y <= max_y);
         }
     }
+
+    #[test]
+    fn prop_optical_transition_classifies_motions_and_selection_deltas(
+        from_off in 0usize..=24,
+        to_off in 0usize..=24,
+        anchor_off in 0usize..=24,
+        has_sel_before in any::<bool>(),
+        has_sel_after in any::<bool>(),
+        line_changed in any::<bool>(),
+    ) {
+        let sample = "alpha beta gamma delta!!";
+        let make_sel = |a: usize, b: usize| {
+            let lo = a.min(b);
+            let hi = a.max(b);
+            (lo < hi).then(|| folio_core::DocPos::new(0, lo)..folio_core::DocPos::new(0, hi))
+        };
+        let before_sel = if has_sel_before { make_sel(anchor_off, from_off) } else { None };
+        let after_sel = if has_sel_after { make_sel(anchor_off, to_off) } else { None };
+
+        let before = CursorOpticalSnapshot {
+            cursor: folio_core::DocPos::new(0, from_off),
+            selection: before_sel.clone(),
+            selected_blocks: BTreeSet::new(),
+            doc_version: 1,
+        };
+        let after = CursorOpticalSnapshot {
+            cursor: folio_core::DocPos::new(0, to_off),
+            selection: after_sel.clone(),
+            selected_blocks: BTreeSet::new(),
+            doc_version: 1,
+        };
+
+        let out = classify_optical_transition(&before, &after, |_| sample.to_owned(), line_changed);
+        if after_sel.is_none() {
+            let lo = from_off.min(to_off);
+            let hi = from_off.max(to_off);
+            let chars = sample[lo..hi].chars().count();
+            if from_off == to_off {
+                prop_assert!(!out.macro_glide);
+                prop_assert!(out.flashes.is_empty());
+            } else if chars > 1 || line_changed {
+                prop_assert!(out.macro_glide);
+                prop_assert_eq!(
+                    out.flashes,
+                    vec![(
+                        FlashScope::InlineRange { block_idx: 0, start_byte: lo, end_byte: hi },
+                        FlashKind::MotionDelta
+                    )]
+                );
+            } else {
+                prop_assert!(!out.macro_glide);
+                prop_assert!(out.flashes.is_empty());
+            }
+        } else {
+            let a = after_sel.unwrap();
+            let added_range = match before_sel {
+                None => Some((a.start.offset, a.end.offset)),
+                Some(b) => {
+                    if a.start.offset >= b.start.offset && a.end.offset <= b.end.offset {
+                        None
+                    } else if a.start.offset == b.start.offset && a.end.offset > b.end.offset {
+                        Some((b.end.offset, a.end.offset))
+                    } else if a.end.offset == b.end.offset && a.start.offset < b.start.offset {
+                        Some((a.start.offset, b.start.offset))
+                    } else {
+                        Some((a.start.offset, a.end.offset))
+                    }
+                }
+            };
+            match added_range {
+                None => {
+                    prop_assert!(
+                        out.flashes.is_empty(),
+                        "shrinking or unchanged selection must not flash yellow"
+                    );
+                }
+                Some((lo, hi)) => {
+                    let chars = sample[lo..hi].chars().count();
+                    if chars > 1 || line_changed {
+                        prop_assert!(out.macro_glide);
+                        prop_assert_eq!(
+                            out.flashes,
+                            vec![(
+                                FlashScope::InlineRange { block_idx: 0, start_byte: lo, end_byte: hi },
+                                FlashKind::SelectionDeltaCrossfade
+                            )]
+                        );
+                    } else {
+                        prop_assert!(!out.macro_glide);
+                        prop_assert!(out.flashes.is_empty());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prop_flash_bg_crossfade_endpoints_and_bounds(
+        theme_idx in 0usize..4,
+        progress in 0.0f32..=1.0,
+        in_sel in any::<bool>(),
+    ) {
+        let theme = PaperTheme::all()[theme_idx];
+        let p = theme.palette();
+        let yellow = flash_yellow_color(&p);
+        let at_zero_sel = resolve_flash_bg(p.paper, true, FlashKind::SelectionDeltaCrossfade, 0.0, &p);
+        for (a, b) in at_zero_sel.iter().zip(p.selection.iter()) {
+            prop_assert!((a - b).abs() < 1e-4);
+        }
+        let at_one_sel = resolve_flash_bg(p.paper, true, FlashKind::SelectionDeltaCrossfade, 1.0, &p);
+        let dist_to_yellow = (0..3).map(|c| (at_one_sel[c] - yellow[c]).abs()).sum::<f32>();
+        let sel_to_yellow = (0..3).map(|c| (p.selection[c] - yellow[c]).abs()).sum::<f32>();
+        prop_assert!(dist_to_yellow < sel_to_yellow * 0.35);
+
+        let at_zero_motion = resolve_flash_bg(p.paper, false, FlashKind::MotionDelta, 0.0, &p);
+        for (a, b) in at_zero_motion.iter().zip(p.paper.iter()) {
+            prop_assert!((a - b).abs() < 1e-4);
+        }
+        let mid = resolve_flash_bg(p.paper, in_sel, FlashKind::ActionChange, progress, &p);
+        for ch in mid {
+            prop_assert!(ch.is_finite() && (0.0..=1.0).contains(&ch));
+        }
+    }
+}
+
+#[test]
+fn range_flashes_and_macro_glide_render_on_canvas_and_settle_to_zero_idle() {
+    let mut clock = live_clock(false, false);
+    let from = Rect { x: 40.0, y: 120.0, width: 2.0, height: 24.0 };
+    clock.begin_caret_glide_with_style(1, from, true);
+    clock.trigger_range_flash(
+        1,
+        FlashScope::InlineRange { block_idx: 0, start_byte: 0, end_byte: 12 },
+        FlashKind::SelectionDeltaCrossfade,
+    );
+    clock.trigger_range_flash(
+        1,
+        FlashScope::WholeBlocks { first_block: 1, last_block: 1 },
+        FlashKind::ActionChange,
+    );
+    assert!(clock.has_active());
+    let params = clock.canvas_motion_for_pane(1, true, true, PaperTheme::PaperLight.palette());
+    assert!(params.caret_glide_macro);
+    assert_eq!(params.range_flashes.iter().filter(|f| f.is_some()).count(), 2);
+
+    let mut doc = DocumentBuffer::from_markdown("First paragraph selected here.\n\nSecond paragraph changed.");
+    let mut session = EditorSession::new();
+    session.mark = Some(folio_core::DocPos::new(0, 0));
+    session.cursor = folio_core::DocPos::new(0, 12);
+    let fonts = shared_fonts();
+    let mut layout = ParagraphLayoutEngine::new(fonts);
+    let mut atlas = GlyphAtlas::new(1024, 1024);
+    let block_cache = UiBlockCache::new();
+    let palette = PaperTheme::PaperLight.palette();
+    let expected_sel_flash = resolve_flash_bg(
+        palette.paper,
+        true,
+        FlashKind::SelectionDeltaCrossfade,
+        1.0,
+        &palette,
+    );
+    let frame = build_document_frame(
+        &mut doc,
+        &session,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &block_cache,
+        },
+        &DocumentFrameParams {
+            viewport_width: 900.0,
+            viewport_height: 600.0,
+            scroll_y: 0.0,
+            scale_factor: 1.0,
+            theme: PaperTheme::PaperLight,
+            surface: PaneSurface::Paper,
+            typo: TypographyConfig::default(),
+            raster_mode: RasterMode::Grayscale,
+            focus_dimming: FocusDimmingMode::Off,
+            focus_filter: FocusFilter::None,
+            typewriter_scroll: false,
+            show_page_breaks: false,
+            ime_preedit: None,
+            show_caret: true,
+            drop_indicator: None,
+            dragging_block: None,
+            selected_blocks: BTreeSet::new(),
+            image_dimensions: HashMap::new(),
+            labels_epoch: 0,
+            spell: SpellFrameParams::default(),
+            search_highlights: None,
+            metadata_card_height_px: 0.0,
+            screenplay_page_breaks: None,
+            motion: CanvasMotionParams {
+                range_flashes: [
+                    Some(CanvasRangeFlash {
+                        scope: FlashScope::InlineRange { block_idx: 0, start_byte: 0, end_byte: 12 },
+                        kind: FlashKind::SelectionDeltaCrossfade,
+                        progress: 1.0,
+                    }),
+                    Some(CanvasRangeFlash {
+                        scope: FlashScope::WholeBlocks { first_block: 1, last_block: 1 },
+                        kind: FlashKind::ActionChange,
+                        progress: 1.0,
+                    }),
+                    None,
+                    None,
+                ],
+                ..CanvasMotionParams::default()
+            },
+            transclusion: Default::default(),
+        },
+        |_| None,
+    );
+    let has_sel_flash_quad = frame.quads.iter().any(|q| {
+        q.kind == 0 && (0..3).all(|c| (q.fg_color[c] - expected_sel_flash[c]).abs() < 0.02)
+    });
+    assert!(has_sel_flash_quad, "SelectionDeltaCrossfade must emit a yellow-blended highlight quad");
+    let has_matching_glyph_bg = frame.quads.iter().any(|q| {
+        (q.kind == 1 || q.kind == 2)
+            && (0..3).all(|c| (q.bg_color[c] - expected_sel_flash[c]).abs() < 0.02)
+    });
+    assert!(
+        has_matching_glyph_bg,
+        "glyphs inside SelectionDeltaCrossfade must composite against the exact crossfaded bg_color"
+    );
+
+    let max_dur = CARET_GLIDE_MACRO_MS
+        .max(MOTION_DELTA_FLASH_MS)
+        .max(SELECTION_DELTA_FLASH_MS)
+        .max(ACTION_CHANGE_FLASH_MS);
+    let steps = (max_dur / 16.0).ceil() as usize + 2;
+    for _ in 0..steps {
+        let _ = clock.advance_dt_ms(16.0);
+        clock.check_invariants();
+    }
+    assert!(!clock.has_active());
+    assert!(clock.active_range_flashes(1).iter().all(Option::is_none));
+}
+
+#[test]
+fn folio_app_live_motion_triggers_delta_crossfade_and_action_flash() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let config = folio_ui::app::FolioBootConfig {
+        fonts: shared_fonts(),
+        spell_dict: std::sync::Arc::new(folio_spell::SpellDictionary::empty()),
+        personal_dict: folio_spell::PersonalDictionary::default(),
+        cli_paths: Vec::new(),
+        settings_path: Some(dir.path().join("settings.json")),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    };
+    let (mut app, _) = folio_ui::FolioApp::boot_with_config(config);
+    app.set_motion_instant_mode(false);
+    let pane = app.inspect_ui_state().focused_pane;
+    app.type_in_block_at(0, 0, "alpha beta gamma");
+    app.set_active_cursor_and_mark(folio_core::DocPos::new(0, 0), None);
+    let _ = app.step_motion_ms(500.0);
+
+    // 1. Single-char move (ArrowRight): micro glide only, zero flashes
+    let _ = app.update(folio_ui::app::Message::Document(
+        folio_ui::DocumentSignal::KeyStroke {
+            pane_id: pane.0,
+            stroke: folio_core::KeyStroke::new(
+                folio_core::Key::ArrowRight,
+                folio_core::Modifiers::NONE,
+            ),
+            external_clipboard: None,
+        },
+    ));
+    assert!(
+        app.motion_clock().active_range_flashes(pane.0).iter().all(Option::is_none),
+        "1-char motion must not emit a range flash"
+    );
+
+    // 2. Multi-char word motion (Ctrl+ArrowRight in CUA): macro glide + MotionDelta flash
+    let _ = app.update(folio_ui::app::Message::Document(
+        folio_ui::DocumentSignal::KeyStroke {
+            pane_id: pane.0,
+            stroke: folio_core::KeyStroke::new(
+                folio_core::Key::ArrowRight,
+                folio_core::Modifiers::CTRL,
+            ),
+            external_clipboard: None,
+        },
+    ));
+    let motion_flashes = app.motion_clock().active_range_flashes(pane.0);
+    assert!(
+        motion_flashes.iter().flatten().any(|f| f.kind == FlashKind::MotionDelta),
+        "word motion (>1 char) must emit FlashKind::MotionDelta, got {motion_flashes:?}"
+    );
+    assert!(
+        app.motion_clock().active_caret_glide().is_some_and(|g| g.macro_glide),
+        "word motion (>1 char) must use macro_glide"
+    );
+
+    // 3. Multi-char word selection (Ctrl+Shift+ArrowRight): macro glide + SelectionDeltaCrossfade
+    let _ = app.update(folio_ui::app::Message::Document(
+        folio_ui::DocumentSignal::KeyStroke {
+            pane_id: pane.0,
+            stroke: folio_core::KeyStroke::new(
+                folio_core::Key::ArrowRight,
+                folio_core::Modifiers::CTRL | folio_core::Modifiers::SHIFT,
+            ),
+            external_clipboard: None,
+        },
+    ));
+    let sel_flashes = app.motion_clock().active_range_flashes(pane.0);
+    assert!(
+        sel_flashes
+            .iter()
+            .flatten()
+            .any(|f| f.kind == FlashKind::SelectionDeltaCrossfade),
+        "word selection (>1 char) must emit FlashKind::SelectionDeltaCrossfade, got {sel_flashes:?}"
+    );
+
+    // 4. Inline formatting action (Bold): ActionChange flash over the formatted selection
+    let _ = app.update(folio_ui::app::Message::SelectionFormat(
+        folio_ui::app::SelectionFormatAction::Toggle(folio_core::InlineFormatKind::Bold),
+    ));
+    let act_flashes = app.motion_clock().active_range_flashes(pane.0);
+    assert!(
+        act_flashes
+            .iter()
+            .flatten()
+            .any(|f| f.kind == FlashKind::ActionChange),
+        "inline formatting action must emit FlashKind::ActionChange, got {act_flashes:?}"
+    );
 }

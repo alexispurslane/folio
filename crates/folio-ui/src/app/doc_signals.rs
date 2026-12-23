@@ -18,11 +18,11 @@ use iced::mouse;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-#[derive(Clone, Copy)]
 struct CursorMotionAnchor {
     tab_id: crate::workspace::TabId,
     block: usize,
     caret: folio_typo::Rect,
+    optical: crate::motion::CursorOpticalSnapshot,
 }
 
 impl FolioApp {
@@ -428,6 +428,40 @@ impl FolioApp {
         self.tab_models.get_mut(&tab_id)
     }
 
+    fn classify_tab_optical_transition(
+        tab: &crate::doc_widget::LiveTabModel,
+        anchor: &CursorMotionAnchor,
+    ) -> crate::motion::OpticalTransition {
+        let after = Self::tab_optical_snapshot(tab);
+        let line_changed = (tab.current_caret_rect().y - anchor.caret.y).abs() > 2.0;
+        tab.doc.read(|doc| {
+            crate::motion::classify_optical_transition(
+                &anchor.optical,
+                &after,
+                |idx| {
+                    if idx < doc.block_count() {
+                        doc.block_text(idx).into_owned()
+                    } else {
+                        String::new()
+                    }
+                },
+                line_changed,
+            )
+        })
+    }
+
+    fn tab_optical_snapshot(
+        tab: &crate::doc_widget::LiveTabModel,
+    ) -> crate::motion::CursorOpticalSnapshot {
+        let doc_version = tab.doc.read(folio_core::DocumentBuffer::version);
+        crate::motion::CursorOpticalSnapshot {
+            cursor: tab.session.cursor,
+            selection: tab.session.selection(),
+            selected_blocks: tab.selected_blocks.clone(),
+            doc_version,
+        }
+    }
+
     fn active_pane_cursor_anchor(&self, pane_id: PaneId) -> Option<CursorMotionAnchor> {
         let tab_id = self.workspace.active_tab_of(pane_id)?.tab_id;
         let tab = self.tab_models.get(&tab_id)?;
@@ -435,6 +469,7 @@ impl FolioApp {
             tab_id,
             block: tab.session.cursor.block,
             caret: tab.current_caret_rect(),
+            optical: Self::tab_optical_snapshot(tab),
         })
     }
 
@@ -445,7 +480,16 @@ impl FolioApp {
         next_block: usize,
     ) {
         self.motion.cancel_scroll_glide(Some(anchor.tab_id.0));
-        self.motion.begin_caret_glide(pane_id.0, anchor.caret);
+        let transition = self
+            .tab_models
+            .get(&anchor.tab_id)
+            .map(|tab| Self::classify_tab_optical_transition(tab, &anchor))
+            .unwrap_or_default();
+        self.motion
+            .begin_caret_glide_with_style(pane_id.0, anchor.caret, transition.macro_glide);
+        for (scope, kind) in transition.flashes {
+            self.motion.trigger_range_flash(pane_id.0, scope, kind);
+        }
         if self.settings.focus_dimming != crate::render_list::FocusDimmingMode::Off
             && anchor.block != next_block
         {
@@ -641,6 +685,7 @@ impl FolioApp {
         tab.resume_typewriter();
         let prev_caret = tab.current_caret_rect();
         let prev_block = tab.session.cursor.block;
+        let prev_optical = Self::tab_optical_snapshot(tab);
         let mut env = KeyStrokeEnv {
             services: &self.services,
             typo: &self.typo,
@@ -660,6 +705,7 @@ impl FolioApp {
                 tab_id,
                 block: prev_block,
                 caret: prev_caret,
+                optical: prev_optical,
             },
             next_block,
         );
