@@ -366,7 +366,10 @@ fn execute_position_and_select(
         }
     }
 
-    if !matches!(motion, SelectMotionKind::CrossBlockForward) {
+    let dispatched_cmd = !matches!(motion, SelectMotionKind::CrossBlockForward)
+        && !(matches!(motion, SelectMotionKind::MetaShiftWordForward)
+            && model.settings.keymap_mode != KeymapMode::Emacs);
+    if dispatched_cmd {
         model.active_doc_mut().break_undo_chain();
     }
 }

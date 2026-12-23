@@ -2108,13 +2108,30 @@ fn run_selection_link_shift_interaction(app: &mut FolioApp, step: usize) {
     }));
 
     // Cycle inline formatting pills (Bold, Italic, Underline, Strikethrough) on the selection,
-    // verifying both wrap and unwrap through the floating toolbar.
-    for (btn_id, expected_wrapped) in [
-        (SELECTION_BOLD_BUTTON_ID, "**luminous**"),
-        (SELECTION_ITALIC_BUTTON_ID, "*luminous*"),
-        (SELECTION_UNDERLINE_BUTTON_ID, "<u>luminous</u>"),
-        (SELECTION_STRIKE_BUTTON_ID, "~~luminous~~"),
-    ] {
+    // verifying both wrap and unwrap through the floating toolbar (CUA/Emacs) or the always-on
+    // Blue Selection Verbs rail (WordStar).
+    let is_wordstar = app.settings.keymap_mode == KeymapMode::WordStar;
+    let format_pills = if is_wordstar {
+        [
+            (folio_ui::WORDSTAR_SLOT_BOLD_ID, "**luminous**"),
+            (folio_ui::WORDSTAR_SLOT_ITALIC_ID, "*luminous*"),
+            (folio_ui::WORDSTAR_SLOT_UNDERLINE_ID, "<u>luminous</u>"),
+            (folio_ui::WORDSTAR_SLOT_STRIKE_ID, "~~luminous~~"),
+        ]
+    } else {
+        [
+            (SELECTION_BOLD_BUTTON_ID, "**luminous**"),
+            (SELECTION_ITALIC_BUTTON_ID, "*luminous*"),
+            (SELECTION_UNDERLINE_BUTTON_ID, "<u>luminous</u>"),
+            (SELECTION_STRIKE_BUTTON_ID, "~~luminous~~"),
+        ]
+    };
+    let link_trigger_id = if is_wordstar {
+        folio_ui::WORDSTAR_SLOT_LINK_ID
+    } else {
+        SELECTION_LINK_BUTTON_ID
+    };
+    for (btn_id, expected_wrapped) in format_pills {
         click_id_through_view(app, btn_id).expect("click selection format pill to wrap");
         assert!(
             app.inspect_ui_state()
@@ -2133,7 +2150,7 @@ fn run_selection_link_shift_interaction(app: &mut FolioApp, step: usize) {
         );
     }
 
-    click_id_through_view(app, SELECTION_LINK_BUTTON_ID).expect("click selection link icon button");
+    click_id_through_view(app, link_trigger_id).expect("click selection link icon button");
     assert!(
         !app.is_editor_focused(),
         "step {step}: opening link input must blur editor"
@@ -2189,7 +2206,7 @@ fn run_selection_link_shift_interaction(app: &mut FolioApp, step: usize) {
     );
 
     // Reopen link editor on the linked selection and click Unlink to remove the Markdown link.
-    click_id_through_view(app, SELECTION_LINK_BUTTON_ID)
+    click_id_through_view(app, link_trigger_id)
         .expect("reopen link editor on linked selection");
     click_id_through_view(app, SELECTION_UNLINK_BUTTON_ID)
         .expect("click Unlink button to strip link");
@@ -4242,20 +4259,25 @@ fn run_autosave_and_unsaved_dialog_view_interaction(
     assert_eq!(app.active_doc_save_state(), TabSaveState::Autosaved);
     assert_iced_view_reflects_app_state(app, step);
 
-    // Press Ctrl+Q through the live view to open the unified Save? dialog.
-    let ctrl_q = Event::Keyboard(keyboard::Event::KeyPressed {
+    // Press Quit hotkey (`Alt+Q` in WordStar, `Ctrl+Q` in CUA/Emacs) through the live view.
+    let quit_mod = if app.settings.keymap_mode == KeymapMode::WordStar {
+        keyboard::Modifiers::ALT
+    } else {
+        keyboard::Modifiers::CTRL
+    };
+    let quit_key = Event::Keyboard(keyboard::Event::KeyPressed {
         key: keyboard::Key::Character("q".into()),
         modified_key: keyboard::Key::Character("q".into()),
         physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyQ),
         location: keyboard::Location::Standard,
-        modifiers: keyboard::Modifiers::CTRL,
+        modifiers: quit_mod,
         text: None,
         repeat: false,
     });
-    send_key_through_view(app, ctrl_q);
+    send_key_through_view(app, quit_key);
     assert!(
         app.is_unsaved_changes_dialog_open(),
-        "step {step}: Ctrl+Q with autosaved edits must open Save? dialog"
+        "step {step}: Quit hotkey ({quit_mod:?}+Q) with autosaved edits must open Save? dialog"
     );
     {
         let mut sim = build_sim(app);
