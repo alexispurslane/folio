@@ -7114,6 +7114,10 @@ fn f17_startup_skips_eager_favicon_load_and_loads_lazily_when_library_surfaces_d
         "F17: startup must not eagerly call load_all_favicons() while Library drawer is closed"
     );
 
+    // Drain startup CitationWorker + store_writer so SQLite mutex is uncontended before opening Library.
+    app.flush_background_workers_sync();
+    app.flush_store_writer_sync();
+
     // Opening Library drawer surfaces alpha.example & beta.example -> lazy SQLite load populates ONLY those.
     let _ = app.update(Message::SelectRightDrawer(RightDrawer::AllBookmarks));
     assert!(
