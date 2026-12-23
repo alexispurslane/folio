@@ -1474,6 +1474,7 @@ fn execute_type_and_accept_ghost(
 pub fn execute_citation_action(
     app: &mut FolioApp,
     model: &mut ReferenceUiModel,
+    sub_driver: &std::cell::RefCell<crate::sub_driver::IcedSubscriptionDriver<'_>>,
     action: &UiAction,
 ) {
     match action {
@@ -1481,7 +1482,16 @@ pub fn execute_citation_action(
             block_slot,
             query_idx,
             accept,
-        } => execute_slash_convert(app, model, *block_slot, *query_idx, *accept),
+        } => execute_slash_convert(
+            app,
+            model,
+            sub_driver,
+            SlashConvertParams {
+                block_slot: *block_slot,
+                query_idx: *query_idx,
+                accept: *accept,
+            },
+        ),
         UiAction::CtrlSlashConvert {
             block_slot,
             query_idx,
@@ -1793,13 +1803,23 @@ fn slash_source_kind(kind: BlockType) -> bool {
 /// Types `/query` at offset 0 of block `block_slot`, then accepts the popup with Enter (the block
 /// takes the query's block type and the `/query` text disappears) or dismisses it with Escape
 /// (the block keeps its type and the typed text stays).
-fn execute_slash_convert(
-    app: &mut FolioApp,
-    model: &mut ReferenceUiModel,
+struct SlashConvertParams {
     block_slot: usize,
     query_idx: usize,
     accept: bool,
+}
+
+fn execute_slash_convert(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    sub_driver: &std::cell::RefCell<crate::sub_driver::IcedSubscriptionDriver<'_>>,
+    params: SlashConvertParams,
 ) {
+    let SlashConvertParams {
+        block_slot,
+        query_idx,
+        accept,
+    } = params;
     let user_len = model.active_doc().blocks.len();
     if user_len == 0 {
         return;
@@ -1855,6 +1875,11 @@ fn execute_slash_convert(
         Some(expected_key),
         "/{query} must rank {expected:?} first"
     );
+
+    // Settle background search after typing `/{query}` so both app and model observe the same
+    // deterministic intermediate match count before accepting or dismissing the slash popup.
+    sub_driver.borrow_mut().settle_workers(app);
+    model.sync_search_after_context_change(model.search.focused_idx);
 
     if accept {
         app.dispatch_editor_key_stroke(KeyStroke::new(Key::Enter, Modifiers::NONE));

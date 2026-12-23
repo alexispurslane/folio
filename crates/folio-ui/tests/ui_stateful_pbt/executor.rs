@@ -292,7 +292,7 @@ fn execute_step_inner(
         | UiAction::SetDefaultCitationStyle(_)
         | UiAction::SetDefaultPlacement(_) => {
             harness.coverage.cite.fetch_add(1, Ordering::Relaxed);
-            execute_citation_action(app, model, action);
+            execute_citation_action(app, model, harness.sub_driver, action);
         }
 
         UiAction::ToggleDocumentMapSection(_)
