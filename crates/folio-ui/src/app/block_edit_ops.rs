@@ -2,8 +2,8 @@
 //! menu edit handlers for `FolioApp`.
 
 use super::{
-    ActiveDrag, ActiveOverlay, BlockDragState, BlockMenuState, FolioApp, InsertPickerState,
-    Message,
+    ActiveDrag, ActiveOverlay, BlockDragState, BlockMenuState, BlockPickerMode, FolioApp,
+    InsertPickerState, Message,
 };
 use crate::block_picker::{
     BLOCK_MENU_SEARCH_ID, BlockPickerGridEntry, INSERT_PICKER_SEARCH_ID, build_default_picker_grid,
@@ -24,7 +24,7 @@ impl FolioApp {
                 self.focus_pane_and_sync(pane_id);
                 self.open_overlay(ActiveOverlay::InsertPicker(InsertPickerState {
                     pane_id,
-                    insert_at,
+                    mode: BlockPickerMode::Insert { insert_at },
                     x,
                     y,
                     query: String::new(),
@@ -32,13 +32,25 @@ impl FolioApp {
                 }));
                 self.focus_popup_input(INSERT_PICKER_SEARCH_ID)
             }
+            Message::OpenConvertPickerFocused => self.open_convert_picker_for_focused_pane(),
             Message::BlockPickerQueryChanged(query) => {
-                if let Some(pane_id) = self.overlay.as_insert_picker().map(|p| p.pane_id) {
-                    let ranked = self.compute_block_picker_ranked(pane_id, true, &query);
+                if let Some((pane_id, mode)) = self
+                    .overlay
+                    .as_insert_picker()
+                    .map(|p| (p.pane_id, p.mode))
+                {
+                    let is_insert = matches!(mode, BlockPickerMode::Insert { .. });
+                    let ranked = self.compute_block_picker_ranked(pane_id, is_insert, &query);
                     self.block_picker_ranked_cache = ranked;
+                    let reset_selected = match mode {
+                        BlockPickerMode::Convert { block_idx } if query.trim().is_empty() => {
+                            self.initial_block_menu_selected(pane_id, block_idx)
+                        }
+                        _ => 0,
+                    };
                     if let ActiveOverlay::InsertPicker(picker) = &mut self.overlay {
                         picker.query = query;
-                        picker.selected = 0;
+                        picker.selected = reset_selected;
                     }
                 } else if let Some((pane_id, block_idx)) = self
                     .overlay
@@ -104,6 +116,7 @@ impl FolioApp {
                     return self.open_convert_to_metadata_confirm(pane_id, block_idx);
                 }
                 self.overlay.close_block_menu();
+                self.overlay.close_insert_picker();
                 self.record_block_type_choice(target_type);
                 let focus_task = self.focus_editor();
                 let op_task =
@@ -234,9 +247,58 @@ impl FolioApp {
             .is_some_and(|open| open.doc.read(|doc| doc.has_metadata_block()))
     }
 
+    fn open_convert_picker_for_focused_pane(&mut self) -> Task<Message> {
+        let pane_id = self.workspace.focused_pane;
+        let Some(entry) = self.workspace.active_tab_of(pane_id).cloned() else {
+            return Task::none();
+        };
+        let Some(tab) = self.tab_models.get(&entry.tab_id) else {
+            return Task::none();
+        };
+        let (block_idx, can_convert, x, y) = tab.doc.read(|doc| {
+            if doc.block_count() == 0 {
+                return (0, false, 48.0, 48.0);
+            }
+            let targets: Vec<usize> = if tab.selected_blocks.is_empty() {
+                vec![tab.session.cursor.block.min(doc.block_count() - 1)]
+            } else {
+                tab.selected_blocks
+                    .iter()
+                    .copied()
+                    .filter(|&i| i < doc.block_count())
+                    .collect()
+            };
+            let Some(&first) = targets.first() else {
+                return (0, false, 48.0, 48.0);
+            };
+            let is_sole_meta = targets.len() == 1
+                && doc.block(first).data.block_type() == BlockType::DocumentMetadata;
+            let any_transcluded = targets.iter().any(|&i| doc.block(i).transclusion_id.is_some());
+            let caret = tab.current_caret_rect();
+            let ax = caret.x.max(24.0);
+            let ay = (caret.y + caret.height + 6.0).max(24.0);
+            (first, !is_sole_meta && !any_transcluded, ax, ay)
+        });
+        if !can_convert {
+            return Task::none();
+        }
+        let selected = self.initial_block_menu_selected(pane_id, block_idx);
+        self.open_overlay(ActiveOverlay::InsertPicker(InsertPickerState {
+            pane_id,
+            mode: BlockPickerMode::Convert { block_idx },
+            x,
+            y,
+            query: String::new(),
+            selected,
+        }));
+        self.focus_popup_input(INSERT_PICKER_SEARCH_ID)
+    }
+
     fn step_block_picker_grid_horizontal(&mut self, dx: isize) {
         let Some((pane_id, is_insert)) = (match &self.overlay {
-            ActiveOverlay::InsertPicker(p) if p.query.trim().is_empty() => Some((p.pane_id, true)),
+            ActiveOverlay::InsertPicker(p) if p.query.trim().is_empty() => {
+                Some((p.pane_id, p.is_insert()))
+            }
             ActiveOverlay::BlockMenu(m) if m.query.trim().is_empty() => Some((m.pane_id, false)),
             _ => None,
         }) else {
@@ -298,12 +360,18 @@ impl FolioApp {
 
     fn submit_block_picker(&mut self) -> Task<Message> {
         if let Some(picker) = self.overlay.as_insert_picker() {
-            let (pane_id, insert_at, selected) = (picker.pane_id, picker.insert_at, picker.selected);
+            let (pane_id, mode, selected) = (picker.pane_id, picker.mode, picker.selected);
+            let is_insert = picker.is_insert();
             let query = picker.query.clone();
-            return match self.resolve_block_picker_submit(pane_id, true, &query, selected) {
-                Some(BlockPickerGridEntry::Single(bt)) => {
-                    self.insert_block_type(pane_id, insert_at, bt)
-                }
+            return match self.resolve_block_picker_submit(pane_id, is_insert, &query, selected) {
+                Some(BlockPickerGridEntry::Single(bt)) => match mode {
+                    BlockPickerMode::Insert { insert_at } => {
+                        self.insert_block_type(pane_id, insert_at, bt)
+                    }
+                    BlockPickerMode::Convert { block_idx } => {
+                        self.dispatch_update(Message::BlockMenuConvert(pane_id, block_idx, bt))
+                    }
+                },
                 Some(BlockPickerGridEntry::Group(group)) => {
                     open_popover_dropdown(Id::new(group_trigger_id(group)))
                 }

@@ -327,6 +327,7 @@ impl FolioApp {
     pub(super) fn update_citations(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::AcceptAutocompleteIndex(idx) => self.accept_autocomplete(idx),
+            Message::AcceptSlashBlockType(bt) => self.accept_slash_block_type(bt),
             Message::CloseAutocomplete => {
                 self.dismiss_autocomplete();
                 Task::none()

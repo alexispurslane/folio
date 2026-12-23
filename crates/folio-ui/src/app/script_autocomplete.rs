@@ -199,13 +199,29 @@ pub(crate) struct AutocompleteState {
 }
 
 impl AutocompleteState {
+    pub(super) fn is_slash_empty_grid(&self) -> bool {
+        matches!(
+            (&self.trigger, &self.payload),
+            (
+                AutocompleteTrigger::Slash { query, .. },
+                AutocompletePayload::BlockTypes { .. }
+            ) if query.trim().is_empty()
+        )
+    }
+
     pub(super) fn total_items(&self) -> usize {
         match &self.payload {
             AutocompletePayload::Citation {
                 manual_link, hits, ..
             } => usize::from(manual_link.is_some()) + hits.len(),
             AutocompletePayload::Script { candidates } => candidates.len(),
-            AutocompletePayload::BlockTypes { candidates } => candidates.len(),
+            AutocompletePayload::BlockTypes { candidates } => {
+                if self.is_slash_empty_grid() {
+                    crate::block_picker::build_default_picker_grid(candidates).len()
+                } else {
+                    candidates.len()
+                }
+            }
         }
     }
 

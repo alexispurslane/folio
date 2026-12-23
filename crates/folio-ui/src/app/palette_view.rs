@@ -192,7 +192,9 @@ impl FolioApp {
             );
         }
         let Some((pane_id, is_insert, query_empty)) = (match &self.overlay {
-            ActiveOverlay::InsertPicker(p) => Some((p.pane_id, true, p.query.trim().is_empty())),
+            ActiveOverlay::InsertPicker(p) => {
+                Some((p.pane_id, p.is_insert(), p.query.trim().is_empty()))
+            }
             ActiveOverlay::BlockMenu(m) => Some((m.pane_id, false, m.query.trim().is_empty())),
             _ => None,
         }) else {

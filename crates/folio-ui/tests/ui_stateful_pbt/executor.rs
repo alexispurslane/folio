@@ -281,6 +281,7 @@ fn execute_step_inner(
 
         UiAction::TriggerCitationAutocomplete { .. }
         | UiAction::SlashConvert { .. }
+        | UiAction::CtrlSlashConvert { .. }
         | UiAction::CiteBookmarkKey(_)
         | UiAction::EditCitationModal { .. }
         | UiAction::ForgetCitationUrl(_)

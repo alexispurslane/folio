@@ -120,9 +120,15 @@ enum ViewInteraction {
     TriggerScriptAutocomplete {
         mode_slot: usize,
     },
-    /// Types `/` into a fresh empty paragraph, then clicks the first popup row or presses Escape.
+    /// Types `/` into a fresh empty paragraph, verifies the unified 2-column grid + dropdowns,
+    /// then picks Heading 1 via the Heading dropdown or presses Escape.
     SlashPopup {
         click_row: bool,
+    },
+    /// Presses `Ctrl+/` in CUA mode to open the unified non-fullscreen Turn-into picker, checks
+    /// the 2-column grid + dropdowns, then fuzzy-converts or dismisses.
+    ConvertPickerPopup {
+        accept: bool,
     },
     VerifyAdaptiveMetadataCard,
     InsertBlockViaEdgeBar {
@@ -246,6 +252,7 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
             mode_slot,
         }),
         2 => any::<bool>().prop_map(|click_row| ViewInteraction::SlashPopup { click_row }),
+        2 => any::<bool>().prop_map(|accept| ViewInteraction::ConvertPickerPopup { accept }),
         2 => (0usize..3).prop_map(|query_slot| ViewInteraction::OpenUnicodePickerAndPick {
             query_slot,
         }),
@@ -2497,6 +2504,9 @@ fn dispatch_view_interaction(
             run_trigger_script_autocomplete(app, ctx.sub_driver, step, *mode_slot);
         }
         ViewInteraction::SlashPopup { click_row } => run_slash_popup(app, step, *click_row),
+        ViewInteraction::ConvertPickerPopup { accept } => {
+            run_convert_picker_popup(app, step, *accept)
+        }
         ViewInteraction::VerifyAdaptiveMetadataCard => {
             run_verify_adaptive_metadata_card(app, step);
         }
@@ -5349,9 +5359,10 @@ fn workbench_toggle_borderless_sheet_and_live_motion_lifecycle() {
     );
 }
 
-/// Types `/` into a fresh empty paragraph and checks the rendered "Turn into" popup: clicking its
-/// first row converts the block (keeping its durable `BlockId`), and Escape closes the popup while
-/// the typed `/` stays in the block.
+/// Types `/` into a fresh empty paragraph and checks the unified non-fullscreen "Turn into"
+/// popup: bare `/` shows the shared 2-column grid with `Heading ▾`, `Alert ▾`, and `Script ▾`
+/// dropdowns; picking `Heading 1` from the Heading dropdown converts the block (keeping its
+/// durable `BlockId`); Escape closes the popup while leaving `/` in the paragraph.
 fn run_slash_popup(app: &mut FolioApp, step: usize, click_row: bool) {
     dismiss_overlays_via_ui(app);
     let pid = app.workspace.focused_pane;
@@ -5372,13 +5383,33 @@ fn run_slash_popup(app: &mut FolioApp, step: usize, click_row: bool) {
                 .is_ok(),
             "step {step}: {AUTOCOMPLETE_POPUP_ID} must render the slash popup"
         );
+        assert!(
+            sim.find(iced_test::selector::id("block-picker-group-heading"))
+                .is_ok(),
+            "step {step}: bare `/` popup must show the unified Heading dropdown tile"
+        );
+        assert!(
+            sim.find(iced_test::selector::id("block-picker-group-alert"))
+                .is_ok(),
+            "step {step}: bare `/` popup must show the unified Alert dropdown tile"
+        );
+        assert!(
+            sim.find(iced_test::selector::id("block-picker-group-script"))
+                .is_ok(),
+            "step {step}: bare `/` popup must show the unified Script dropdown tile"
+        );
     }
     if click_row {
         let msgs: Vec<Message> = {
             let mut sim = build_sim(app);
             let _ = sim
-                .click(iced_test::selector::id("autocomplete-row-0"))
-                .unwrap_or_else(|e| panic!("step {step}: first slash row not clickable: {e:?}"));
+                .click(iced_test::selector::id("block-picker-group-heading"))
+                .unwrap_or_else(|e| {
+                    panic!("step {step}: Heading dropdown tile not clickable in slash popup: {e:?}")
+                });
+            let _ = sim
+                .click("Heading 1")
+                .unwrap_or_else(|e| panic!("step {step}: Heading 1 option not clickable: {e:?}"));
             sim.into_messages().collect()
         };
         apply_messages(app, msgs);
@@ -5386,7 +5417,7 @@ fn run_slash_popup(app: &mut FolioApp, step: usize, click_row: bool) {
         assert_eq!(
             after.active_doc_blocks[target],
             (BlockType::Heading1, String::new()),
-            "step {step}: clicking the first slash row must turn the paragraph into Heading 1"
+            "step {step}: picking Heading 1 from the unified slash popup must turn the paragraph into Heading 1"
         );
         assert_eq!(
             after.active_doc_block_ids[target], id_before,
@@ -5412,6 +5443,77 @@ fn run_slash_popup(app: &mut FolioApp, step: usize, click_row: bool) {
             app.inspect_ui_state().active_doc_blocks[target],
             (BlockType::Text, "/".to_owned()),
             "step {step}: Escape leaves the typed `/` in the paragraph"
+        );
+    }
+}
+
+/// Sends `Ctrl+/` in CUA mode through the live view, verifying the unified non-fullscreen
+/// Turn-into picker renders the 2-column grid + dropdowns and fuzzy-converts or dismisses cleanly.
+fn run_convert_picker_popup(app: &mut FolioApp, step: usize, accept: bool) {
+    dismiss_overlays_via_ui(app);
+    if app.settings.keymap_mode != KeymapMode::Cua {
+        return;
+    }
+    let pid = app.workspace.focused_pane;
+    let target = app.inspect_ui_state().active_doc_blocks.len();
+    let _ = app.update(Message::InsertBlockType(pid, target, BlockType::Text));
+    app.set_active_cursor_and_mark(DocPos::new(target, 0), None);
+    let id_before = app.inspect_ui_state().active_doc_block_ids[target];
+
+    let ctrl_slash = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+        key: keyboard::Key::Character("/".into()),
+        modified_key: keyboard::Key::Character("/".into()),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Slash),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::CTRL,
+        text: None,
+        repeat: false,
+    });
+    send_key_through_view(app, ctrl_slash);
+    {
+        let mut sim = build_sim(app);
+        assert!(
+            sim.find("Turn into").is_ok(),
+            "step {step}: Ctrl+/ must open the non-fullscreen Turn into picker"
+        );
+        assert!(
+            sim.find(iced_test::selector::id("block-picker-group-heading"))
+                .is_ok(),
+            "step {step}: Ctrl+/ picker must render the unified Heading dropdown tile"
+        );
+        assert!(
+            sim.find(iced_test::selector::id("block-picker-group-alert"))
+                .is_ok(),
+            "step {step}: Ctrl+/ picker must render the unified Alert dropdown tile"
+        );
+        assert!(
+            sim.find(iced_test::selector::id("block-picker-group-script"))
+                .is_ok(),
+            "step {step}: Ctrl+/ picker must render the unified Script dropdown tile"
+        );
+    }
+    if accept {
+        let _ = app.update(Message::BlockPickerQueryChanged("quote".into()));
+        let _ = app.update(Message::BlockPickerSubmit);
+        let after = app.inspect_ui_state();
+        assert_eq!(
+            after.active_doc_blocks[target].0,
+            BlockType::Quote,
+            "step {step}: fuzzy-searching 'quote' in Ctrl+/ picker must convert block to Quote"
+        );
+        assert_eq!(
+            after.active_doc_block_ids[target], id_before,
+            "step {step}: Ctrl+/ conversion must preserve durable BlockId"
+        );
+    } else {
+        send_key_through_view(
+            app,
+            key_press_named(keyboard::key::Named::Escape, keyboard::Modifiers::empty()),
+        );
+        assert_eq!(
+            app.inspect_ui_state().active_doc_blocks[target].0,
+            BlockType::Text,
+            "step {step}: Escape must close Ctrl+/ picker without changing block type"
         );
     }
 }

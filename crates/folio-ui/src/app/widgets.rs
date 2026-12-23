@@ -486,6 +486,9 @@ fn classify_key_press(press: &KeyPressView<'_>, ctx: ShortcutContext) -> Shortcu
     if let Some(dispatch) = map_global_workbench_shortcut(press, ctx.keymap_mode) {
         return dispatch;
     }
+    if let Some(dispatch) = map_global_convert_picker_shortcut(press, ctx.keymap_mode) {
+        return dispatch;
+    }
     map_global_search_shortcut(press, ctx.keymap_mode).unwrap_or(ShortcutDispatch::PassThrough)
 }
 
@@ -791,6 +794,38 @@ fn map_global_workbench_shortcut(
         return Some(ShortcutDispatch::Intercept(Message::ToggleWorkbench));
     }
     None
+}
+
+/// `Ctrl+/` in CUA mode opens the unified non-fullscreen Turn-into block picker.
+/// Emacs mode keeps `C-/` for Undo.
+fn map_global_convert_picker_shortcut(
+    press: &KeyPressView<'_>,
+    keymap_mode: KeymapMode,
+) -> Option<ShortcutDispatch> {
+    if keymap_mode != KeymapMode::Cua {
+        return None;
+    }
+    if !(press.modifiers.control() || press.modifiers.logo())
+        || press.modifiers.alt()
+        || press.modifiers.shift()
+    {
+        return None;
+    }
+    let is_slash = matches!(press.key, keyboard::Key::Character(c) if c.as_str() == "/")
+        || matches!(press.modified_key, keyboard::Key::Character(c) if c.as_str() == "/")
+        || matches!(
+            press.physical_key,
+            keyboard::key::Physical::Code(keyboard::key::Code::Slash)
+        );
+    if !is_slash {
+        return None;
+    }
+    if press.repeat {
+        return Some(ShortcutDispatch::Suppress);
+    }
+    Some(ShortcutDispatch::Intercept(
+        Message::OpenConvertPickerFocused,
+    ))
 }
 
 fn map_global_function_key(press: &KeyPressView<'_>) -> Option<Message> {

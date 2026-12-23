@@ -11,8 +11,9 @@ use super::margin_comments::{
 };
 use super::widgets::truncate;
 use super::{
-    AutocompleteRowSpec, AutocompleteState, BlockMenuState, CitationEditorState, ContextMenuState,
-    ConvertToMetadataConfirmState, FolioApp, InsertPickerState, KillRingPickerState, Message,
+    AutocompleteRowSpec, AutocompleteState, BlockMenuState, BlockPickerMode, CitationEditorState,
+    ContextMenuState, ConvertToMetadataConfirmState, FolioApp, InsertPickerState,
+    KillRingPickerState, Message,
 };
 use crate::block_picker::{
     BLOCK_MENU_SEARCH_ID, BlockPickerGridEntry, BlockPickerGroup, INSERT_PICKER_SEARCH_ID,
@@ -23,7 +24,7 @@ use crate::doc_widget::UnclampedPin;
 use crate::kit;
 use crate::popover_dropdown::{PopoverDropdown, PopoverOption, PopoverTriggerConfig};
 use crate::render_list::VisibleCitationRect;
-use crate::workspace::DocId;
+use crate::workspace::{DocId, PaneId};
 use folio_cite::{BookmarkCitation, CitationKind};
 use folio_core::{BlockFlagKind, BlockFlags, BlockType, CalloutKind, KeymapMode};
 use folio_spell::{ScriptLintKind, SpellIssueKind};
@@ -122,9 +123,16 @@ fn view_block_picker_group<'a>(
         .into()
 }
 
-fn push_grouped_block_grid<'a, F>(
+pub(super) struct BlockGridSpec<'b, F> {
+    pub selected: usize,
+    pub candidates: &'b [BlockType],
+    pub uniform_type: Option<BlockType>,
+    pub on_pick: F,
+}
+
+pub(super) fn push_grouped_block_grid<'a, F>(
     mut col: iced::widget::Column<'a, Message>,
-    spec: &BlockSelectorSpec<'a, '_, F>,
+    spec: &BlockGridSpec<'_, F>,
     p: crate::theme::ThemePalette,
 ) -> iced::widget::Column<'a, Message>
 where
@@ -505,7 +513,16 @@ impl FolioApp {
         .spacing(6);
 
         if spec.query.trim().is_empty() {
-            content = push_grouped_block_grid(content, &spec, p);
+            content = push_grouped_block_grid(
+                content,
+                &BlockGridSpec {
+                    selected: spec.selected,
+                    candidates: spec.candidates,
+                    uniform_type: spec.uniform_type,
+                    on_pick: spec.on_pick,
+                },
+                p,
+            );
         } else {
             content = push_ranked_block_rows(
                 content,
@@ -525,17 +542,38 @@ impl FolioApp {
     ) -> Element<'a, Message> {
         let p = self.settings.theme.palette();
         let pane_id = picker.pane_id;
-        let insert_at = picker.insert_at;
-        let candidates = self.active_block_picker_candidates(pane_id, true);
+        let is_insert = picker.is_insert();
+        let candidates = self.active_block_picker_candidates(pane_id, is_insert);
+        let (header_owned, uniform_type): (std::borrow::Cow<'static, str>, Option<BlockType>) =
+            match picker.mode {
+                BlockPickerMode::Insert { .. } => (std::borrow::Cow::Borrowed("Insert block"), None),
+                BlockPickerMode::Convert { block_idx } => {
+                    let (count, uniform) = self.convert_picker_selection_info(pane_id, block_idx);
+                    let label = if count > 1 {
+                        std::borrow::Cow::Owned(format!("Turn {count} blocks into"))
+                    } else {
+                        std::borrow::Cow::Borrowed("Turn into")
+                    };
+                    (label, uniform)
+                }
+            };
+        let mode = picker.mode;
         let selector = self.view_block_selector(BlockSelectorSpec {
-            header_label: "Insert block",
+            header_label: header_owned,
             placeholder: "Filter block types…",
             search_id: INSERT_PICKER_SEARCH_ID,
             query: &picker.query,
             selected: picker.selected,
             candidates: &candidates,
-            uniform_type: None,
-            on_pick: move |bt| Message::InsertBlockType(pane_id, insert_at, bt),
+            uniform_type,
+            on_pick: move |bt| match mode {
+                BlockPickerMode::Insert { insert_at } => {
+                    Message::InsertBlockType(pane_id, insert_at, bt)
+                }
+                BlockPickerMode::Convert { block_idx } => {
+                    Message::BlockMenuConvert(pane_id, block_idx, bt)
+                }
+            },
         });
 
         container(selector)
@@ -545,10 +583,38 @@ impl FolioApp {
             .style(move |_| kit::elevated_popover_surface(p))
             .into()
     }
+
+    fn convert_picker_selection_info(
+        &self,
+        pane_id: PaneId,
+        block_idx: usize,
+    ) -> (usize, Option<BlockType>) {
+        self.workspace
+            .active_tab_of(pane_id)
+            .and_then(|e| self.tab_models.get(&e.tab_id))
+            .map_or((1, None), |tab| {
+                tab.doc.read(|doc| {
+                    let targets: Vec<usize> = if tab.selected_blocks.is_empty() {
+                        vec![block_idx]
+                    } else {
+                        tab.selected_blocks.iter().copied().collect()
+                    };
+                    let first_bt = targets.first().and_then(|&i| {
+                        (i < doc.block_count()).then(|| doc.block(i).data.block_type())
+                    });
+                    let uniform = first_bt.filter(|&bt| {
+                        targets
+                            .iter()
+                            .all(|&i| i < doc.block_count() && doc.block(i).data.block_type() == bt)
+                    });
+                    (targets.len().max(1), uniform)
+                })
+            })
+    }
 }
 
 pub(super) struct BlockSelectorSpec<'a, 'b, F> {
-    pub header_label: &'a str,
+    pub header_label: std::borrow::Cow<'a, str>,
     pub placeholder: &'a str,
     pub search_id: &'static str,
     pub query: &'a str,
@@ -801,7 +867,7 @@ impl FolioApp {
         if !is_sole_metadata {
             let candidates = self.active_block_picker_candidates(pane_id, false);
             let selector = mouse_area(self.view_block_selector(BlockSelectorSpec {
-                header_label: "Turn into",
+                header_label: std::borrow::Cow::Borrowed("Turn into"),
                 placeholder: "Filter block types…",
                 search_id: BLOCK_MENU_SEARCH_ID,
                 query: &menu.query,

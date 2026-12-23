@@ -211,6 +211,7 @@ impl FolioApp {
             | Message::FaviconFetched(_, _) => self.update_firefox_sync(message),
 
             Message::OpenInsertPicker(_, _, _, _)
+            | Message::OpenConvertPickerFocused
             | Message::InsertBlockType(_, _, _)
             | Message::BlockPickerQueryChanged(_)
             | Message::BlockPickerGridStep(_)
@@ -279,6 +280,7 @@ impl FolioApp {
             Message::UnsavedDialog(action) => self.handle_unsaved_dialog_action(action),
 
             Message::AcceptAutocompleteIndex(_)
+            | Message::AcceptSlashBlockType(_)
             | Message::CloseAutocomplete
             | Message::TriggerEnrich(_)
             | Message::EnrichmentFinished { .. }

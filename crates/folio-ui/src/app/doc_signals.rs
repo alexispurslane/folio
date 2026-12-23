@@ -266,8 +266,12 @@ impl FolioApp {
         if let Some(ac) = self.overlay.as_autocomplete_mut() {
             let total = ac.total_items();
             if total > 0 {
-                let len = total as isize;
-                ac.selected = (ac.selected as isize + delta).rem_euclid(len) as usize;
+                if ac.is_slash_empty_grid() {
+                    ac.selected = crate::block_picker::step_picker_grid(ac.selected, total, 0, delta);
+                } else {
+                    let len = total as isize;
+                    ac.selected = (ac.selected as isize + delta).rem_euclid(len) as usize;
+                }
             }
         }
         Task::none()

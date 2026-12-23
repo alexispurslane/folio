@@ -175,6 +175,7 @@ pub enum Message {
 
     // Notion-style hover block inserter, left drag gripper, block selection, and image blocks
     OpenInsertPicker(PaneId, usize, f32, f32),
+    OpenConvertPickerFocused,
     InsertBlockType(PaneId, usize, BlockType),
     BlockPickerQueryChanged(String),
     BlockPickerGridStep(isize),
@@ -222,6 +223,7 @@ pub enum Message {
 
     // Autocomplete & enrichment
     AcceptAutocompleteIndex(usize),
+    AcceptSlashBlockType(BlockType),
     CloseAutocomplete,
     TriggerEnrich(String),
     EnrichmentFinished {

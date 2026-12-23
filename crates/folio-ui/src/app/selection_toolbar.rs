@@ -9,7 +9,7 @@ use crate::kit;
 use crate::workspace::PaneId;
 use folio_core::{ActiveInlineFormats, DocPos, InlineFormatKind, word_range_at};
 use folio_typo::Rect;
-use iced::widget::{Id, button, column, container, opaque, row, text};
+use iced::widget::{Id, button, container, opaque, row};
 use iced::{Alignment, Element, Length, Task};
 
 /// Iced widget ID for the floating selection formatting toolbar.
@@ -495,13 +495,11 @@ fn view_format_buttons<'a>(
     link_btn: Element<'a, Message>,
     p: crate::theme::ThemePalette,
 ) -> Element<'a, Message> {
+    let icon_color = |active: bool| if active { p.accent } else { p.ink };
     let bold_btn = kit::with_id(
         SELECTION_BOLD_BUTTON_ID,
         format_pill_button(
-            text("B")
-                .size(12.5)
-                .font(kit::ui_font_bold())
-                .color(kit::rgba(if formats.is_bold() { p.accent } else { p.ink })),
+            kit::inline_format_icon(InlineFormatKind::Bold, icon_color(formats.is_bold())),
             formats.is_bold(),
             Message::SelectionFormat(SelectionFormatAction::Toggle(InlineFormatKind::Bold)),
             p,
@@ -510,14 +508,7 @@ fn view_format_buttons<'a>(
     let italic_btn = kit::with_id(
         SELECTION_ITALIC_BUTTON_ID,
         format_pill_button(
-            text("I")
-                .size(12.5)
-                .font(kit::ui_font_italic())
-                .color(kit::rgba(if formats.is_italic() {
-                    p.accent
-                } else {
-                    p.ink
-                })),
+            kit::inline_format_icon(InlineFormatKind::Italic, icon_color(formats.is_italic())),
             formats.is_italic(),
             Message::SelectionFormat(SelectionFormatAction::Toggle(InlineFormatKind::Italic)),
             p,
@@ -527,23 +518,7 @@ fn view_format_buttons<'a>(
     let underline_btn = kit::with_id(
         SELECTION_UNDERLINE_BUTTON_ID,
         format_pill_button(
-            column![
-                text("U").size(12.0).color(kit::rgba(if is_underlined {
-                    p.accent
-                } else {
-                    p.ink
-                })),
-                container(iced::widget::space::horizontal())
-                    .width(Length::Fixed(9.0))
-                    .height(Length::Fixed(1.0))
-                    .style(move |_| kit::flat_surface(if is_underlined {
-                        p.accent
-                    } else {
-                        p.ink
-                    })),
-            ]
-            .align_x(Alignment::Center)
-            .spacing(0),
+            kit::inline_format_icon(InlineFormatKind::Underline, icon_color(is_underlined)),
             is_underlined,
             Message::SelectionFormat(SelectionFormatAction::Toggle(
                 InlineFormatKind::Underline,
@@ -554,13 +529,10 @@ fn view_format_buttons<'a>(
     let strike_btn = kit::with_id(
         SELECTION_STRIKE_BUTTON_ID,
         format_pill_button(
-            text("S").size(12.5).color(kit::rgba(
-                if formats.is_strikethrough() {
-                    p.accent
-                } else {
-                    p.ink
-                },
-            )),
+            kit::inline_format_icon(
+                InlineFormatKind::Strikethrough,
+                icon_color(formats.is_strikethrough()),
+            ),
             formats.is_strikethrough(),
             Message::SelectionFormat(SelectionFormatAction::Toggle(
                 InlineFormatKind::Strikethrough,

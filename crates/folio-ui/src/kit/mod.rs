@@ -217,3 +217,54 @@ pub fn with_id<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     container(content).id(Id::new(id)).into()
 }
+
+/// Shared crisp typographic icon for Bold, Italic, Underline, and Strikethrough used by both
+/// the floating selection toolbar and the WordStar Action Deck.
+pub fn inline_format_icon<'a, Message: 'a>(
+    kind: folio_core::InlineFormatKind,
+    color: [f32; 4],
+) -> Element<'a, Message> {
+    use iced::widget::{column, space, stack, text};
+    use iced::{Alignment, Length};
+
+    match kind {
+        folio_core::InlineFormatKind::Bold => text("B")
+            .size(12.5)
+            .font(ui_font_bold())
+            .color(rgba(color))
+            .into(),
+        folio_core::InlineFormatKind::Italic => text("I")
+            .size(12.5)
+            .font(ui_font_italic())
+            .color(rgba(color))
+            .into(),
+        folio_core::InlineFormatKind::Underline => column![
+            text("U").size(12.0).color(rgba(color)),
+            container(space::horizontal())
+                .width(Length::Fixed(9.0))
+                .height(Length::Fixed(1.0))
+                .style(move |_| flat_surface(color)),
+        ]
+        .align_x(Alignment::Center)
+        .spacing(0)
+        .into(),
+        folio_core::InlineFormatKind::Strikethrough => stack![
+            container(text("S").size(12.5).color(rgba(color)))
+                .width(Length::Fixed(12.0))
+                .height(Length::Fixed(16.0))
+                .center_x(Length::Fixed(12.0))
+                .center_y(Length::Fixed(16.0)),
+            container(
+                container(space::horizontal())
+                    .width(Length::Fixed(10.0))
+                    .height(Length::Fixed(1.2))
+                    .style(move |_| flat_surface(color)),
+            )
+            .width(Length::Fixed(12.0))
+            .height(Length::Fixed(16.0))
+            .center_x(Length::Fixed(12.0))
+            .center_y(Length::Fixed(16.0)),
+        ]
+        .into(),
+    }
+}

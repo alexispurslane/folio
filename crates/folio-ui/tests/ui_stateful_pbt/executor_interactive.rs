@@ -1456,6 +1456,11 @@ pub fn execute_citation_action(
             query_idx,
             accept,
         } => execute_slash_convert(app, model, *block_slot, *query_idx, *accept),
+        UiAction::CtrlSlashConvert {
+            block_slot,
+            query_idx,
+            accept,
+        } => execute_ctrl_slash_convert(app, model, *block_slot, *query_idx, *accept),
         UiAction::TriggerCitationAutocomplete {
             block_slot,
             query_idx,
@@ -1845,6 +1850,55 @@ fn execute_slash_convert(
         assert!(
             app.active_autocomplete_snapshot().is_none(),
             "dismissing the slash popup with Escape must close it"
+        );
+    }
+    model.sync_search_after_context_change(model.search.focused_idx);
+}
+
+/// Opens the non-fullscreen `Ctrl+/` Turn-into picker on `block_slot`, filters by `SLASH_QUERIES`,
+/// and either submits (converting the block while preserving `BlockId`) or dismisses with Escape.
+fn execute_ctrl_slash_convert(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    block_slot: usize,
+    query_idx: usize,
+    accept: bool,
+) {
+    let user_len = model.active_doc().blocks.len();
+    if user_len == 0 || !app.is_editor_focused() {
+        return;
+    }
+    let b_idx = block_slot % user_len;
+    let (query, expected, _) = SLASH_QUERIES[query_idx % SLASH_QUERIES.len()];
+    let block = &model.active_doc().blocks[b_idx];
+    if !slash_source_kind(block.kind) {
+        return;
+    }
+    let doc_id = model.active_doc_id();
+    let before_blocks = model.active_doc().blocks.clone();
+    let tree_idx = model.logical_to_tree_block_idx(b_idx);
+    app.set_active_cursor_and_mark(DocPos::new(tree_idx, 0), None);
+
+    let _ = app.update(Message::OpenConvertPickerFocused);
+    assert!(
+        !app.is_editor_focused(),
+        "OpenConvertPickerFocused must open the convert block picker and move focus to its search box"
+    );
+    let _ = app.update(Message::BlockPickerQueryChanged(query.to_owned()));
+    if accept {
+        let _ = app.update(Message::BlockPickerSubmit);
+        assert!(
+            app.is_editor_focused(),
+            "submitting the Ctrl+/ convert picker must close it and refocus the editor"
+        );
+        model.record_block_type_usage(expected);
+        model.active_doc_mut().convert_block(b_idx, expected);
+        sync_model_ignores_after_structural_change(model, doc_id, &before_blocks);
+    } else {
+        let _ = app.update(Message::DismissOverlay);
+        assert!(
+            app.is_editor_focused(),
+            "dismissing the Ctrl+/ convert picker must refocus the editor"
         );
     }
     model.sync_search_after_context_change(model.search.focused_idx);

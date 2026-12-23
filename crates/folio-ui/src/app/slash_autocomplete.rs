@@ -6,12 +6,18 @@
 //! rendering. This module owns what is specific to slash commands: the ranked candidates, the
 //! accept path and the memo that keeps a dismissed popup closed.
 
+use super::overlays::{BlockGridSpec, push_grouped_block_grid};
 use super::script_autocomplete::{
-    AutocompletePayload, AutocompleteState, AutocompleteTrigger, autocomplete_header,
-    autocomplete_shell, replace_autocomplete_trigger_text,
+    AUTOCOMPLETE_POPUP_ID, AutocompletePayload, AutocompleteState, AutocompleteTrigger,
+    autocomplete_header, autocomplete_shell, replace_autocomplete_trigger_text,
 };
 use super::{ActiveOverlay, FolioApp, Message};
-use crate::block_picker::{BLOCK_PICKER_MAX_RESULTS, rank_block_types};
+use crate::block_picker::{
+    BLOCK_PICKER_MAX_RESULTS, BlockPickerGridEntry, build_default_picker_grid, group_trigger_id,
+    rank_block_types,
+};
+use crate::kit;
+use crate::popover_dropdown::open_popover_dropdown;
 use crate::workspace::PaneId;
 use folio_core::BlockType;
 use folio_typo::Rect;
@@ -60,6 +66,9 @@ impl FolioApp {
             .into_iter()
             .filter(|&bt| bt != current)
             .collect();
+        if query.trim().is_empty() {
+            return candidates;
+        }
         let mut ranked = rank_block_types(
             &candidates,
             query,
@@ -100,6 +109,15 @@ impl FolioApp {
             self.overlay.close_autocomplete();
             return Task::none();
         }
+        let item_count = if query.trim().is_empty() {
+            build_default_picker_grid(&candidates).len()
+        } else {
+            candidates.len()
+        };
+        if item_count == 0 {
+            self.overlay.close_autocomplete();
+            return Task::none();
+        }
         let selected = self
             .overlay
             .as_autocomplete()
@@ -107,7 +125,7 @@ impl FolioApp {
                 matches!(&prev.trigger, AutocompleteTrigger::Slash { block_idx: b, query: q, .. }
                     if *b == block_idx && *q == query)
             })
-            .map_or(0, |prev| prev.selected.min(candidates.len() - 1));
+            .map_or(0, |prev| prev.selected.min(item_count - 1));
         self.open_overlay(ActiveOverlay::Autocomplete(Box::new(AutocompleteState {
             pane_id,
             trigger,
@@ -153,9 +171,49 @@ impl FolioApp {
         let AutocompletePayload::BlockTypes { candidates } = &ac.payload else {
             return Task::none();
         };
+        let query_empty = matches!(
+            &ac.trigger,
+            AutocompleteTrigger::Slash { query, .. } if query.trim().is_empty()
+        );
+        if query_empty {
+            let entries = build_default_picker_grid(candidates);
+            let Some(&entry) = entries.get(item_idx) else {
+                return Task::none();
+            };
+            return match entry {
+                BlockPickerGridEntry::Single(bt) => self.apply_slash_block_type(ac, bt),
+                BlockPickerGridEntry::Group(group) => {
+                    self.overlay = ActiveOverlay::Autocomplete(Box::new(ac));
+                    open_popover_dropdown(Id::new(group_trigger_id(group)))
+                }
+            };
+        }
         let Some(&target) = candidates.get(item_idx) else {
             return Task::none();
         };
+        self.apply_slash_block_type(ac, target)
+    }
+
+    pub(super) fn accept_slash_block_type(&mut self, target: BlockType) -> Task<Message> {
+        let ac = match std::mem::take(&mut self.overlay) {
+            ActiveOverlay::Autocomplete(ac)
+                if matches!(ac.trigger, AutocompleteTrigger::Slash { .. }) =>
+            {
+                *ac
+            }
+            other => {
+                self.overlay = other;
+                return Task::none();
+            }
+        };
+        self.apply_slash_block_type(ac, target)
+    }
+
+    fn apply_slash_block_type(
+        &mut self,
+        ac: AutocompleteState,
+        target: BlockType,
+    ) -> Task<Message> {
         let (pane_id, block_idx, trigger) = (ac.pane_id, ac.trigger.block_idx(), &ac.trigger);
         let to_metadata = target == BlockType::DocumentMetadata;
         let edit_task = self.edit_pane_doc_and_refresh(pane_id, |tab, doc| {
@@ -189,7 +247,26 @@ impl FolioApp {
             return iced::widget::space::horizontal().into();
         };
         let p = self.settings.theme.palette();
+        let query_empty = matches!(
+            &ac.trigger,
+            AutocompleteTrigger::Slash { query, .. } if query.trim().is_empty()
+        );
         let mut list = autocomplete_header(ac, p);
+        if query_empty {
+            let spec = BlockGridSpec {
+                selected: ac.selected,
+                candidates,
+                uniform_type: None,
+                on_pick: Message::AcceptSlashBlockType,
+            };
+            list = push_grouped_block_grid(list, &spec, p);
+            return container(list)
+                .id(Id::new(AUTOCOMPLETE_POPUP_ID))
+                .width(Length::Fixed(kit::BLOCK_PICKER_MAX_WIDTH_PX))
+                .padding(8)
+                .style(move |_| kit::elevated_popover_surface(p))
+                .into();
+        }
         for (idx, &bt) in candidates.iter().enumerate() {
             let row = super::overlays::view_block_picker_button(
                 bt,

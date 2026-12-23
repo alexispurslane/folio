@@ -308,15 +308,28 @@ pub(super) struct BlockDragState {
     pub(super) drop_indicator: Option<crate::render_list::DropIndicator>,
 }
 
-/// Floating block-type inserter popover opened from a hover `+` bar (`insert_at` in `0..=block_count`).
+/// Target action mode for the unified non-fullscreen block-type popover (`+` Insert or `Ctrl+/` Convert).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BlockPickerMode {
+    Insert { insert_at: usize },
+    Convert { block_idx: usize },
+}
+
+/// Floating block-type popover opened from a hover `+` bar (`Insert`) or `Ctrl+/` (`Convert`).
 #[derive(Debug, Clone)]
 pub(super) struct InsertPickerState {
     pub(super) pane_id: PaneId,
-    pub(super) insert_at: usize,
+    pub(super) mode: BlockPickerMode,
     pub(super) x: f32,
     pub(super) y: f32,
     pub(super) query: String,
     pub(super) selected: usize,
+}
+
+impl InsertPickerState {
+    pub(super) const fn is_insert(&self) -> bool {
+        matches!(self.mode, BlockPickerMode::Insert { .. })
+    }
 }
 
 /// Floating block action menu opened by clicking (without dragging) a block's left gripper.

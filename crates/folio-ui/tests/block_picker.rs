@@ -1267,3 +1267,120 @@ fn block_picker_empty_query_grid_nav_and_metadata_candidate_parity() {
         "submitting a grouped tile (Heading) must open its dropdown instead of inserting a block"
     );
 }
+
+#[test]
+fn inline_slash_uses_unified_grid_dropdowns_and_fuzzy_list() {
+    let (_dir, mut app) = boot_test_app();
+    let pane = app.inspect_ui_state().focused_pane;
+    let target = app.inspect_ui_state().active_doc_blocks.len();
+    let _ = app.update(Message::InsertBlockType(pane, target, BlockType::Text));
+    app.set_active_cursor_and_mark(folio_core::DocPos::new(target, 0), None);
+    let id_before = app.inspect_ui_state().active_doc_block_ids[target];
+
+    // Given an empty paragraph, When the user types bare `/`,
+    // Then the inline popup renders the shared 2-column grid with Heading/Alert/Script dropdowns.
+    app.dispatch_editor_key_stroke(folio_core::KeyStroke::plain('/'));
+    let msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 760.0),
+            app.view(),
+        );
+        assert!(sim.find(iced_test::selector::id("block-picker-group-heading")).is_ok());
+        assert!(sim.find(iced_test::selector::id("block-picker-group-alert")).is_ok());
+        assert!(sim.find(iced_test::selector::id("block-picker-group-script")).is_ok());
+        let _ = sim
+            .click(iced_test::selector::id("block-picker-group-alert"))
+            .expect("Alert dropdown tile must open in inline slash popup");
+        let _ = sim
+            .click("Tip")
+            .expect("Tip option inside Alert dropdown must be clickable");
+        sim.into_messages().collect()
+    };
+    for msg in msgs {
+        let _ = app.update(msg);
+    }
+    let after = app.inspect_ui_state();
+    assert_eq!(
+        after.active_doc_blocks[target],
+        (BlockType::CalloutTip, String::new()),
+        "picking Alert -> Tip from bare `/` must remove `/` and convert to CalloutTip"
+    );
+    assert_eq!(
+        after.active_doc_block_ids[target], id_before,
+        "inline slash conversion must preserve durable BlockId"
+    );
+
+    // Given a fresh empty paragraph, When the user types `/quo`,
+    // Then the popup switches from the grouped grid to the fuzzy-ranked row list.
+    let target2 = after.active_doc_blocks.len();
+    let _ = app.update(Message::InsertBlockType(pane, target2, BlockType::Text));
+    app.set_active_cursor_and_mark(folio_core::DocPos::new(target2, 0), None);
+    for ch in "/quo".chars() {
+        app.dispatch_editor_key_stroke(folio_core::KeyStroke::plain(ch));
+    }
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 760.0),
+            app.view(),
+        );
+        assert!(sim.find(iced_test::selector::id("autocomplete-row-0")).is_ok());
+        assert!(sim.find("Quote").is_ok());
+        assert!(
+            sim.find(iced_test::selector::id("block-picker-group-heading")).is_err(),
+            "non-empty /query must show the fuzzy list instead of the grouped grid"
+        );
+    }
+}
+
+#[test]
+fn ctrl_slash_opens_unified_convert_picker_in_cua_and_preserves_emacs_undo() {
+    let (_dir, mut app) = boot_test_app();
+    let ctrl_slash = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+        key: Key::Character("/".into()),
+        modified_key: Key::Character("/".into()),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Slash),
+        location: keyboard::Location::Standard,
+        modifiers: Modifiers::CTRL,
+        text: None,
+        repeat: false,
+    });
+
+    // Given CUA mode (default), When Ctrl+/ is pressed, Then GlobalShortcutLayer opens Convert picker.
+    assert!(matches!(
+        map_global_shortcut(&ctrl_slash, app.shortcut_context()),
+        ShortcutDispatch::Intercept(Message::OpenConvertPickerFocused)
+    ));
+
+    let id0 = app.inspect_ui_state().active_doc_block_ids[0];
+    app.set_active_cursor_and_mark(folio_core::DocPos::new(0, 0), None);
+    let _ = app.update(Message::OpenConvertPickerFocused);
+    assert!(
+        !app.is_editor_focused(),
+        "OpenConvertPickerFocused must focus the convert picker search box"
+    );
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 760.0),
+            app.view(),
+        );
+        assert!(sim.find("Turn into").is_ok());
+        assert!(sim.find(iced_test::selector::id("block-picker-group-heading")).is_ok());
+        assert!(sim.find(iced_test::selector::id("block-picker-group-alert")).is_ok());
+        assert!(sim.find(iced_test::selector::id("block-picker-group-script")).is_ok());
+    }
+    let _ = app.update(Message::BlockPickerQueryChanged("quote".into()));
+    let _ = app.update(Message::BlockPickerSubmit);
+    let after = app.inspect_ui_state();
+    assert_eq!(after.active_doc_blocks[0].0, BlockType::Quote);
+    assert_eq!(after.active_doc_block_ids[0], id0);
+
+    // Given Emacs mode, When Ctrl+/ is pressed, Then GlobalShortcutLayer passes through so C-/ stays Undo.
+    let _ = app.update(Message::SetKeymap(folio_core::KeymapMode::Emacs));
+    assert!(matches!(
+        map_global_shortcut(&ctrl_slash, app.shortcut_context()),
+        ShortcutDispatch::PassThrough
+    ));
+}
