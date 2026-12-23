@@ -364,7 +364,7 @@ impl FolioApp {
         let chrome_blocked = self.drag.is_active()
             || self.overlay.blocks_hover_chrome()
             || self.input.shift_held
-            || self.is_wordstar_hud_visible();
+            || self.is_wordstar_selection_deck_visible();
         if chrome_blocked {
             return out;
         }

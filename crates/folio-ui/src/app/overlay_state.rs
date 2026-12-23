@@ -647,6 +647,7 @@ impl FolioApp {
         let refocus = self.overlay.descriptor().refocuses_editor_on_dismiss;
         let prev = std::mem::take(&mut self.overlay);
         self.on_overlay_exited(prev);
+        self.sync_wordstar_rail_motion();
         if refocus {
             self.focus_editor()
         } else {

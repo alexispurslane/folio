@@ -668,7 +668,9 @@ impl ActiveRailParting {
     }
 
     fn is_visible(&self) -> bool {
-        self.reveal.value() > 0.005 || self.block_slide.value().abs() > 0.2
+        self.reveal.value() > 0.005
+            || self.sel_row.value() > 0.005
+            || self.block_slide.value().abs() > 0.2
     }
 
     fn advance_ms(&mut self, step: f32) {
@@ -687,9 +689,10 @@ impl ActiveRailParting {
         let rev = self.reveal.value().clamp(0.0, 1.0);
         let sel = self.sel_row.value().clamp(0.0, 1.0);
         let above_px = crate::wordstar_grammar::WORDSTAR_PARTING_ABOVE_PX * rev;
-        let below_px = (crate::wordstar_grammar::WORDSTAR_PARTING_BELOW_BASE_PX
-            + crate::wordstar_grammar::WORDSTAR_PARTING_BELOW_SEL_EXTRA_PX * sel)
-            * rev;
+        let below_sel_only = crate::wordstar_grammar::WORDSTAR_PARTING_BELOW_SEL_ONLY_PX * sel;
+        let below_full = crate::wordstar_grammar::WORDSTAR_PARTING_BELOW_BASE_PX
+            + crate::wordstar_grammar::WORDSTAR_PARTING_BELOW_SEL_EXTRA_PX * sel;
+        let below_px = below_sel_only + (below_full - below_sel_only) * rev;
         BlockPartingMotion {
             frame_first_block: self.frame_range.0,
             frame_last_block: self.frame_range.1,
@@ -1286,22 +1289,23 @@ impl MotionClock {
         }
     }
 
-    /// Synchronizes WordStar command-rail parting and Selection Verbs row reveal for `pane_id`.
+    /// Synchronizes WordStar command-rail parting and independent Selection Verbs deck reveal.
     pub fn sync_wordstar_rail_parting(
         &mut self,
         pane_id: u64,
-        visible: bool,
-        has_selection: bool,
+        full_visible: bool,
+        sel_visible: bool,
         frame_range: (usize, usize),
     ) {
         let instant = self.spatial_instant();
-        if !visible && self.rail_parting.is_none() {
+        let any_visible = full_visible || sel_visible;
+        if !any_visible && self.rail_parting.is_none() {
             return;
         }
         let rp = match self.rail_parting {
             Some(ref mut existing) if existing.pane_id == pane_id => existing,
             _ => {
-                if !visible {
+                if !any_visible {
                     self.rail_parting = None;
                     return;
                 }
@@ -1309,18 +1313,18 @@ impl MotionClock {
                     pane_id,
                     frame_range,
                     reveal: Tween::settled(0.0),
-                    sel_row: Tween::settled(if has_selection { 1.0 } else { 0.0 }),
+                    sel_row: Tween::settled(0.0),
                     block_slide: Tween::settled(0.0),
                 });
                 self.rail_parting.as_mut().expect("just inserted")
             }
         };
-        if visible {
+        if any_visible {
             rp.frame_range = frame_range;
         }
         rp.reveal.set_target(
-            if visible { 1.0 } else { 0.0 },
-            if visible {
+            if full_visible { 1.0 } else { 0.0 },
+            if full_visible {
                 WORDSTAR_RAIL_IN_MS
             } else {
                 WORDSTAR_RAIL_OUT_MS
@@ -1328,8 +1332,8 @@ impl MotionClock {
             instant,
         );
         rp.sel_row.set_target(
-            if has_selection { 1.0 } else { 0.0 },
-            if has_selection {
+            if sel_visible { 1.0 } else { 0.0 },
+            if sel_visible {
                 WORDSTAR_SEL_ROW_IN_MS
             } else {
                 WORDSTAR_SEL_ROW_OUT_MS
@@ -1371,6 +1375,15 @@ impl MotionClock {
             .as_ref()
             .filter(|r| r.pane_id == pane_id)
             .map_or(0.0, |r| r.reveal.value().clamp(0.0, 1.0))
+    }
+
+    /// Current WordStar Blue selection-verbs deck reveal progress in `[0.0, 1.0]` for `pane_id`.
+    #[must_use]
+    pub fn wordstar_sel_deck_progress(&self, pane_id: u64) -> f32 {
+        self.rail_parting
+            .as_ref()
+            .filter(|r| r.pane_id == pane_id)
+            .map_or(0.0, |r| r.sel_row.value().clamp(0.0, 1.0))
     }
 
     /// Returns the active [`BlockPartingMotion`] for `pane_id`, preferring drag parting when active.

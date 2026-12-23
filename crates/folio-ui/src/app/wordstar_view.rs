@@ -14,7 +14,7 @@ use crate::wordstar_grammar::{
     WordStarRingMode, WordStarSlot,
 };
 use folio_core::{ActiveInlineFormats, InlineFormatKind, KeymapMode};
-use iced::widget::{Id, button, column, container, opaque, row, space, stack, text};
+use iced::widget::{Id, Stack, button, column, container, opaque, row, space, stack, text};
 use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Vector};
 
 struct HudRenderContext {
@@ -29,8 +29,11 @@ struct HudRenderContext {
 }
 
 impl FolioApp {
-    /// Renders the WordStar perimeter-rail HUD and subtle paper veil directly over the focused
-    /// pane when `Ctrl` has dwelled past `180 ms` in `KeymapMode::WordStar`.
+    /// Renders the two-stage WordStar HUD over the focused pane:
+    /// - Selection active (without `Ctrl`): parts blocks below and renders only the Blue
+    ///   Selection Verbs rail between blocks (replacing the floating CUA selection toolbar).
+    /// - `Ctrl` held past `180 ms`: smoothly fills in the light paper veil, active block border,
+    ///   four Yellow/Blue motion rails, and Teal always-on Action Deck around the Blue rail.
     pub(super) fn view_wordstar_hud_overlay(&self) -> Element<'_, Message> {
         if self.settings.keymap_mode != KeymapMode::WordStar
             || self.overlay.is_open()
@@ -39,17 +42,6 @@ impl FolioApp {
             return space::horizontal().width(0).height(0).into();
         }
         let pane_id = self.workspace.focused_pane;
-        let reveal = self.motion.wordstar_reveal_progress(pane_id.0);
-        let visible = self.input.wordstar_hud.is_visible() || reveal > 0.01;
-        if !visible {
-            return space::horizontal().width(0).height(0).into();
-        }
-        let alpha = if self.motion.is_instant_mode() {
-            1.0
-        } else {
-            reveal.clamp(0.05, 1.0)
-        };
-
         let Some(entry) = self.workspace.active_tab_of(pane_id) else {
             return space::horizontal().width(0).height(0).into();
         };
@@ -57,10 +49,30 @@ impl FolioApp {
             return space::horizontal().width(0).height(0).into();
         };
 
+        let (has_selection, frame_range) = self.active_wordstar_selection_and_frame(pane_id);
+        let sel_eligible = has_selection && !tab.is_drag_selecting();
+        let (full_alpha, sel_alpha) = if self.motion.is_instant_mode() {
+            (
+                if self.input.wordstar_hud.is_visible() {
+                    1.0
+                } else {
+                    0.0
+                },
+                if sel_eligible { 1.0 } else { 0.0 },
+            )
+        } else {
+            (
+                self.motion.wordstar_reveal_progress(pane_id.0),
+                self.motion.wordstar_sel_deck_progress(pane_id.0),
+            )
+        };
+        if full_alpha <= 0.01 && sel_alpha <= 0.01 {
+            return space::horizontal().width(0).height(0).into();
+        }
+
         let (origin_x, origin_y, _, top_h) = self.pane_canvas_window_origin(pane_id);
         let vp_w = tab.last_viewport_width.max(480.0);
         let vp_h = tab.last_viewport_height.max(320.0);
-        let (has_selection, frame_range) = self.active_wordstar_selection_and_frame(pane_id);
         let formats = tab
             .session
             .selection()
@@ -69,56 +81,95 @@ impl FolioApp {
 
         let (frame_x, frame_y, frame_w, frame_h) =
             compute_active_block_frame(tab, frame_range, (origin_x, origin_y), (vp_w, vp_h));
+        let rail_x = frame_x.max(origin_x + 8.0);
+        let lower_base_y = (frame_y + frame_h + 8.0).min(origin_y + vp_h - 110.0);
 
-        let ctx = HudRenderContext {
-            palette: self.settings.theme.palette(),
-            select_mode: self.input.shift_held,
-            has_selection,
-            selected_block_count: tab.selected_blocks.len(),
-            ring: self.settings.wordstar_ring,
-            formats,
-            last_fired: self.input.wordstar_hud.last_fired,
-            reveal: alpha,
-        };
+        let mut layers: Vec<Element<'_, Message>> = Vec::with_capacity(7);
 
-        let veil_layer = view_light_paper_veil(
-            ctx.palette,
-            ctx.select_mode || ctx.has_selection,
-            (origin_x, origin_y, vp_w, vp_h),
-            (frame_x, frame_y, frame_w, frame_h),
-            alpha,
-        );
+        if full_alpha > 0.01 {
+            let full_ctx = HudRenderContext {
+                palette: self.settings.theme.palette(),
+                select_mode: self.input.shift_held,
+                has_selection: sel_eligible,
+                selected_block_count: tab.selected_blocks.len(),
+                ring: self.settings.wordstar_ring,
+                formats: formats.clone(),
+                last_fired: self.input.wordstar_hud.last_fired,
+                reveal: full_alpha.clamp(0.05, 1.0),
+            };
+            let inv = 1.0 - full_alpha;
+            layers.push(view_light_paper_veil(
+                full_ctx.palette,
+                full_ctx.select_mode || full_ctx.has_selection,
+                (origin_x, origin_y, vp_w, vp_h),
+                (frame_x, frame_y, frame_w, frame_h),
+                full_ctx.reveal,
+            ));
 
-        let top_rail = container(opaque(view_top_motion_rail(&ctx)))
-            .width(Length::Fixed(frame_w))
-            .center_x(Length::Fixed(frame_w));
-        let left_rail = view_side_motion_rail(&ctx, true);
-        let right_rail = view_side_motion_rail(&ctx, false);
-        let bottom_rail = container(opaque(view_bottom_rail_and_action_deck(&ctx)))
-            .width(Length::Fixed(frame_w))
-            .center_x(Length::Fixed(frame_w));
+            let top_rail = center_rail(view_top_motion_rail(&full_ctx), frame_w);
+            let top_y = (frame_y - 36.0).max(top_h + 4.0) - 6.0 * inv;
+            let side_y =
+                (frame_y + frame_h * 0.5 - 32.0).clamp(origin_y + 46.0, origin_y + vp_h - 140.0);
+            let left_x = (frame_x - 86.0 - 8.0 * inv).max(origin_x + 6.0);
+            let right_x = (frame_x + frame_w + 10.0 + 8.0 * inv).min(origin_x + vp_w - 80.0);
 
-        let top_x = frame_x.max(origin_x + 8.0);
-        let top_y = (frame_y - 36.0).max(top_h + 4.0);
-        let side_y = (frame_y + frame_h * 0.5 - 32.0).clamp(origin_y + 46.0, origin_y + vp_h - 140.0);
-        let left_x = (frame_x - 86.0).max(origin_x + 6.0);
-        let right_x = (frame_x + frame_w + 10.0).min(origin_x + vp_w - 80.0);
-        let bot_x = frame_x.max(origin_x + 8.0);
-        let bot_h_est = if ctx.has_selection { 108.0 } else { 70.0 };
-        let bot_y = (frame_y + frame_h + 10.0).min(origin_y + vp_h - bot_h_est - 8.0);
+            let lower_motion = center_rail(view_lower_motion_rail(&full_ctx), frame_w);
+            let teal_deck = center_rail(view_always_on_action_deck(&full_ctx), frame_w);
+            let teal_y = (lower_base_y + 34.0 + 34.0 * sel_alpha + 6.0 * inv)
+                .min(origin_y + vp_h - 38.0);
 
-        container(stack![
-            veil_layer,
-            UnclampedPin::clamped(top_rail, top_x, top_y, 6.0),
-            UnclampedPin::clamped(opaque(left_rail), left_x, side_y, 6.0),
-            UnclampedPin::clamped(opaque(right_rail), right_x, side_y, 6.0),
-            UnclampedPin::clamped(bottom_rail, bot_x, bot_y, 6.0),
-        ])
-        .id(Id::new(WORDSTAR_HUD_RAILS_ID))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+            layers.push(UnclampedPin::clamped(top_rail, rail_x, top_y, 6.0).into());
+            layers.push(
+                UnclampedPin::clamped(
+                    opaque(view_side_motion_rail(&full_ctx, true)),
+                    left_x,
+                    side_y,
+                    6.0,
+                )
+                .into(),
+            );
+            layers.push(
+                UnclampedPin::clamped(
+                    opaque(view_side_motion_rail(&full_ctx, false)),
+                    right_x,
+                    side_y,
+                    6.0,
+                )
+                .into(),
+            );
+            layers.push(UnclampedPin::clamped(lower_motion, rail_x, lower_base_y, 6.0).into());
+            layers.push(UnclampedPin::clamped(teal_deck, rail_x, teal_y, 6.0).into());
+        }
+
+        if sel_alpha > 0.01 && sel_eligible {
+            let sel_ctx = HudRenderContext {
+                palette: self.settings.theme.palette(),
+                select_mode: self.input.shift_held,
+                has_selection: true,
+                selected_block_count: tab.selected_blocks.len(),
+                ring: self.settings.wordstar_ring,
+                formats,
+                last_fired: self.input.wordstar_hud.last_fired,
+                reveal: sel_alpha.clamp(0.05, 1.0),
+            };
+            let sel_rail = center_rail(view_selection_verbs_rail(&sel_ctx), frame_w);
+            let sel_y = (frame_y + frame_h + 8.0 + 34.0 * full_alpha).min(origin_y + vp_h - 44.0);
+            layers.push(UnclampedPin::clamped(sel_rail, rail_x, sel_y, 6.0).into());
+        }
+
+        container(Stack::with_children(layers))
+            .id(Id::new(WORDSTAR_HUD_RAILS_ID))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
     }
+}
+
+fn center_rail<'a>(content: Element<'a, Message>, frame_w: f32) -> Element<'a, Message> {
+    container(opaque(content))
+        .width(Length::Fixed(frame_w))
+        .center_x(Length::Fixed(frame_w))
+        .into()
 }
 
 fn compute_active_block_frame(
@@ -419,7 +470,7 @@ fn view_side_motion_rail<'a>(ctx: &HudRenderContext, left: bool) -> Element<'a, 
     rail_shell(c, accent, ctx.palette, ctx.reveal)
 }
 
-fn view_bottom_rail_and_action_deck<'a>(ctx: &HudRenderContext) -> Element<'a, Message> {
+fn view_lower_motion_rail<'a>(ctx: &HudRenderContext) -> Element<'a, Message> {
     let motion_accent = if ctx.select_mode {
         ctx.palette.accent
     } else {
@@ -433,57 +484,51 @@ fn view_bottom_rail_and_action_deck<'a>(ctx: &HudRenderContext) -> Element<'a, M
     if ctx.ring == WordStarRingMode::Extended {
         lower_motion = lower_motion.push(motion_pill(WordStarSlot::BlockDown, ctx));
     }
+    rail_shell(lower_motion, motion_accent, ctx.palette, ctx.reveal)
+}
 
-    let mut deck = column![rail_shell(
-        lower_motion,
-        motion_accent,
-        ctx.palette,
-        ctx.reveal
-    )]
-    .spacing(4)
-    .align_x(Alignment::Center);
+fn view_selection_verbs_rail<'a>(ctx: &HudRenderContext) -> Element<'a, Message> {
+    let sel_accent = ctx.palette.accent;
+    let sel_row = row![
+        format_icon_pill(
+            WordStarSlot::SelBold,
+            Some(InlineFormatKind::Bold),
+            ctx.formats.is_bold(),
+            ctx,
+        ),
+        format_icon_pill(
+            WordStarSlot::SelItalic,
+            Some(InlineFormatKind::Italic),
+            ctx.formats.is_italic(),
+            ctx,
+        ),
+        format_icon_pill(
+            WordStarSlot::SelUnderline,
+            Some(InlineFormatKind::Underline),
+            ctx.formats.is_underline(),
+            ctx,
+        ),
+        format_icon_pill(
+            WordStarSlot::SelStrikethrough,
+            Some(InlineFormatKind::Strikethrough),
+            ctx.formats.is_strikethrough(),
+            ctx,
+        ),
+        format_icon_pill(
+            WordStarSlot::SelLink,
+            None,
+            ctx.formats.link_url.is_some(),
+            ctx,
+        ),
+        action_text_pill(WordStarSlot::SelCopy, sel_accent, ctx),
+        action_text_pill(WordStarSlot::SelCut, sel_accent, ctx),
+    ]
+    .spacing(3)
+    .align_y(Alignment::Center);
+    rail_shell(sel_row, sel_accent, ctx.palette, ctx.reveal)
+}
 
-    if ctx.has_selection {
-        let sel_accent = ctx.palette.accent;
-        let sel_row = row![
-            format_icon_pill(
-                WordStarSlot::SelBold,
-                Some(InlineFormatKind::Bold),
-                ctx.formats.is_bold(),
-                ctx,
-            ),
-            format_icon_pill(
-                WordStarSlot::SelItalic,
-                Some(InlineFormatKind::Italic),
-                ctx.formats.is_italic(),
-                ctx,
-            ),
-            format_icon_pill(
-                WordStarSlot::SelUnderline,
-                Some(InlineFormatKind::Underline),
-                ctx.formats.is_underline(),
-                ctx,
-            ),
-            format_icon_pill(
-                WordStarSlot::SelStrikethrough,
-                Some(InlineFormatKind::Strikethrough),
-                ctx.formats.is_strikethrough(),
-                ctx,
-            ),
-            format_icon_pill(
-                WordStarSlot::SelLink,
-                None,
-                ctx.formats.link_url.is_some(),
-                ctx,
-            ),
-            action_text_pill(WordStarSlot::SelCopy, sel_accent, ctx),
-            action_text_pill(WordStarSlot::SelCut, sel_accent, ctx),
-        ]
-        .spacing(3)
-        .align_y(Alignment::Center);
-        deck = deck.push(rail_shell(sel_row, sel_accent, ctx.palette, ctx.reveal));
-    }
-
+fn view_always_on_action_deck<'a>(ctx: &HudRenderContext) -> Element<'a, Message> {
     let teal = teal_structural(ctx.palette);
     let divider_color = ctx.palette.border;
     let always_on = row![
@@ -501,7 +546,5 @@ fn view_bottom_rail_and_action_deck<'a>(ctx: &HudRenderContext) -> Element<'a, M
     ]
     .spacing(3)
     .align_y(Alignment::Center);
-    deck = deck.push(rail_shell(always_on, teal, ctx.palette, ctx.reveal));
-
-    deck.into()
+    rail_shell(always_on, teal, ctx.palette, ctx.reveal)
 }

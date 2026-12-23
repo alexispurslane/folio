@@ -1133,7 +1133,25 @@ fn drag_and_wordstar_rail_parting_emit_exact_gaps_pockets_and_slide_offsets() {
     );
     clock.clear_block_drag_parting();
 
-    // 2. ActiveRailParting parts blocks above/below frame range and slides moved blocks
+    // 2. ActiveRailParting: selection-only stage opens only the lower pocket between blocks
+    clock.sync_wordstar_rail_parting(7, false, true, (2, 2));
+    for _ in 0..20 {
+        let _ = clock.advance_dt_ms(16.0);
+    }
+    let sel_only = clock
+        .active_block_parting(7)
+        .expect("selection-only WordStar deck must part blocks below the active block");
+    assert!(
+        sel_only.above_px.abs() < 0.1,
+        "selection-only WordStar deck must not part blocks above the active block"
+    );
+    assert!(
+        sel_only.below_px > 30.0 && sel_only.below_px < 60.0,
+        "selection-only WordStar deck must open a single-row pocket below (got {})",
+        sel_only.below_px
+    );
+
+    // 3. Holding Ctrl fills in upper + full lower parting and slides moved blocks
     clock.sync_wordstar_rail_parting(7, true, true, (2, 4));
     for _ in 0..20 {
         let _ = clock.advance_dt_ms(16.0);

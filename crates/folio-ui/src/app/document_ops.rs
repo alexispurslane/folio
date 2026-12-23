@@ -199,6 +199,7 @@ impl FolioApp {
         for session in self.media.video_players.values_mut() {
             session.pause();
         }
+        self.sync_wordstar_rail_motion();
         self.clear_block_hover();
         self.hover.link = None;
         if !self.overlay.blocks_editor_keyboard() {

@@ -316,6 +316,92 @@ fn wordstar_whole_block_promotion_and_mouse_clickable_action_deck() {
 }
 
 #[test]
+fn wordstar_selection_shows_blue_verbs_between_blocks_and_ctrl_fills_in_rest() {
+    let (_dir, mut app) = boot_wordstar_app();
+    let pane = app.inspect_ui_state().focused_pane;
+    app.type_in_block_at(0, 0, "Alpha beta gamma");
+    let _ = app.update(Message::InsertBlockType(pane, 1, BlockType::Text));
+    app.type_in_block_at(1, 0, "Second paragraph");
+
+    // Select a word via shift-motion without holding Ctrl
+    app.set_active_cursor_and_mark(DocPos::new(0, 5), Some(DocPos::new(0, 0)));
+    let _ = app.update(Message::WordStarCtrlChanged(false));
+
+    // Stage 1 (selection active, Ctrl NOT held): CUA toolbar absent, Blue verbs visible & clickable,
+    // Teal Action Deck hidden until Ctrl fills it in.
+    let click_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 760.0),
+            app.view(),
+        );
+        assert!(
+            sim.find(iced_test::selector::id(
+                folio_ui::app::SELECTION_LINK_BUTTON_ID
+            ))
+            .is_err(),
+            "floating CUA selection toolbar must never appear in WordStar mode"
+        );
+        assert!(sim.find(iced_test::selector::id(WORDSTAR_HUD_RAILS_ID)).is_ok());
+        assert!(sim.find(iced_test::selector::id(WORDSTAR_SLOT_BOLD_ID)).is_ok());
+        assert!(sim.find(iced_test::selector::id(WORDSTAR_SLOT_STRIKE_ID)).is_ok());
+        assert!(
+            sim.find(iced_test::selector::id(folio_ui::WORDSTAR_SLOT_PASTE_ID))
+                .is_err(),
+            "Teal Action Deck must stay hidden until Ctrl fills in the full HUD"
+        );
+        let _ = sim
+            .click(iced_test::selector::id(WORDSTAR_SLOT_BOLD_ID))
+            .expect("always-on Blue Bold pill must be clickable without holding Ctrl");
+        sim.into_messages().collect()
+    };
+    for msg in click_msgs {
+        let _ = app.update(msg);
+    }
+    assert!(
+        app.inspect_ui_state().active_doc_blocks[0]
+            .1
+            .contains("**Alpha**"),
+        "clicking Blue Bold pill without Ctrl must bold the selected word"
+    );
+
+    // Stage 2 (holding Ctrl past 180 ms dwell): fills in the rest (Teal Action Deck + motion rails)
+    let _ = app.update(Message::WordStarCtrlChanged(true));
+    let ep = app.wordstar_dwell_epoch();
+    let _ = app.update(Message::WordStarDwellTimeout(ep));
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 760.0),
+            app.view(),
+        );
+        assert!(sim.find(iced_test::selector::id(WORDSTAR_SLOT_BOLD_ID)).is_ok());
+        assert!(
+            sim.find(iced_test::selector::id(folio_ui::WORDSTAR_SLOT_PASTE_ID))
+                .is_ok(),
+            "holding Ctrl must fill in the Teal Action Deck alongside the Blue selection verbs"
+        );
+        assert!(sim.find(iced_test::selector::id(WORDSTAR_SLOT_MOVE_DOWN_ID)).is_ok());
+    }
+
+    // Stage 3 (releasing Ctrl while keeping selection): Teal deck hides, Blue selection verbs stay
+    let _ = app.update(Message::WordStarCtrlChanged(false));
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 760.0),
+            app.view(),
+        );
+        assert!(sim.find(iced_test::selector::id(WORDSTAR_SLOT_BOLD_ID)).is_ok());
+        assert!(
+            sim.find(iced_test::selector::id(folio_ui::WORDSTAR_SLOT_PASTE_ID))
+                .is_err(),
+            "releasing Ctrl must retract the full HUD while keeping Blue selection verbs"
+        );
+    }
+}
+
+#[test]
 fn wordstar_chord_table_and_slot_classification_contracts() {
     // Exhaustive chord-to-slot + ring + selection-gate + slot-partition contract
     let all_cases: &[(Key, WordStarSlot, bool, bool)] = &[

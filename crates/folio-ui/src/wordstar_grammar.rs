@@ -9,6 +9,8 @@ use std::collections::BTreeSet;
 pub const WORDSTAR_DWELL_MS: u64 = 180;
 /// Upward neighbor parting pocket height (logical px) while perimeter rails are revealed.
 pub const WORDSTAR_PARTING_ABOVE_PX: f32 = 48.0;
+/// Downward neighbor parting height (logical px) when only the Blue selection verbs rail is shown.
+pub const WORDSTAR_PARTING_BELOW_SEL_ONLY_PX: f32 = 44.0;
 /// Base downward neighbor parting pocket height (logical px) for the lower rail + always-on deck.
 pub const WORDSTAR_PARTING_BELOW_BASE_PX: f32 = 94.0;
 /// Extra downward parting height (logical px) when the blue Selection Verbs row is open.

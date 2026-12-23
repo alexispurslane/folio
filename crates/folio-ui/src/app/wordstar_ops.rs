@@ -35,8 +35,8 @@ pub(super) fn wordstar_dwell_deadline_stream(
 }
 
 impl FolioApp {
-    /// Returns `true` while the WordStar perimeter-rail HUD owns the active block's perimeter
-    /// chrome (suppressing the floating selection toolbar, left drag gripper, and `+` insert bar).
+    /// Returns `true` while the full WordStar perimeter-rail HUD owns the active block's perimeter
+    /// chrome (suppressing the left drag gripper and `+` insert bar).
     #[must_use]
     pub(super) fn is_wordstar_hud_visible(&self) -> bool {
         self.settings.keymap_mode == KeymapMode::WordStar
@@ -47,6 +47,29 @@ impl FolioApp {
                     .motion
                     .wordstar_reveal_progress(self.workspace.focused_pane.0)
                     > 0.01)
+    }
+
+    /// Returns `true` while either the full WordStar HUD or the always-on Blue selection verbs
+    /// rail occupies the parted gap below the active block (suppressing the bottom `+` bar).
+    #[must_use]
+    pub(super) fn is_wordstar_selection_deck_visible(&self) -> bool {
+        if self.is_wordstar_hud_visible() {
+            return true;
+        }
+        if self.settings.keymap_mode != KeymapMode::WordStar
+            || self.overlay.is_open()
+            || self.drag.is_active()
+        {
+            return false;
+        }
+        let pane_id = self.workspace.focused_pane;
+        let (has_sel, _) = self.active_wordstar_selection_and_frame(pane_id);
+        let drag_selecting = self
+            .workspace
+            .active_tab_of(pane_id)
+            .and_then(|e| self.tab_models.get(&e.tab_id))
+            .is_some_and(crate::doc_widget::LiveTabModel::is_drag_selecting);
+        (has_sel && !drag_selecting) || self.motion.wordstar_sel_deck_progress(pane_id.0) > 0.01
     }
 
     /// Returns the current monotonic WordStar dwell epoch (used by headless tests and subscriptions).
@@ -91,16 +114,22 @@ impl FolioApp {
         Task::none()
     }
 
-    /// Reconciles `MotionClock` command-rail parting with live `WordStarHudState` and active block range.
+    /// Reconciles `MotionClock` command-rail parting with live `WordStarHudState` and active selection.
     pub(super) fn sync_wordstar_rail_motion(&mut self) {
         let pane_id = self.workspace.focused_pane;
-        let visible = self.settings.keymap_mode == KeymapMode::WordStar
-            && self.input.wordstar_hud.is_visible()
+        let eligible = self.settings.keymap_mode == KeymapMode::WordStar
             && !self.overlay.is_open()
             && !self.drag.is_active();
+        let full_visible = eligible && self.input.wordstar_hud.is_visible();
         let (has_sel, range) = self.active_wordstar_selection_and_frame(pane_id);
+        let drag_selecting = self
+            .workspace
+            .active_tab_of(pane_id)
+            .and_then(|e| self.tab_models.get(&e.tab_id))
+            .is_some_and(crate::doc_widget::LiveTabModel::is_drag_selecting);
+        let sel_visible = eligible && has_sel && !drag_selecting;
         self.motion
-            .sync_wordstar_rail_parting(pane_id.0, visible, has_sel, range);
+            .sync_wordstar_rail_parting(pane_id.0, full_visible, sel_visible, range);
     }
 
     /// Returns `(has_selection, (first_block, last_block))` for the active tab in `pane_id`.

@@ -116,7 +116,9 @@ impl FolioApp {
     }
 
     pub(super) fn active_window_selection_for_toolbar(&self) -> Option<ActiveSelectionInfo> {
-        if self.is_wordstar_hud_visible() {
+        if self.settings.keymap_mode == folio_core::KeymapMode::WordStar
+            && !self.overlay.is_selection_link_editor()
+        {
             return None;
         }
         let pane_id = self.workspace.focused_pane;
@@ -298,6 +300,7 @@ impl FolioApp {
     }
 
     pub(super) fn sync_selection_toolbar_on_change(&mut self) {
+        self.sync_wordstar_rail_motion();
         if !self.overlay.is_selection_link_editor() {
             return;
         }

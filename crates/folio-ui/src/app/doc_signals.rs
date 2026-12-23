@@ -530,6 +530,7 @@ impl FolioApp {
         if self.spelling.focused_issue.is_some() {
             self.spelling.focused_issue = None;
         }
+        self.sync_wordstar_rail_motion();
         focus_task
     }
 

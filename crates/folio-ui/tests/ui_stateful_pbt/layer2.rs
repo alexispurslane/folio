@@ -5560,17 +5560,29 @@ fn run_wordstar_hud_and_mouse_action(app: &mut FolioApp, step: usize) {
     let _ = app.update(Message::InsertBlockType(pid, target, BlockType::Text));
     app.type_in_block_at(target, 0, "WordStar click test");
     app.set_active_cursor_and_mark(DocPos::new(target, 8), Some(DocPos::new(target, 0)));
+    let _ = app.update(Message::WordStarCtrlChanged(false));
     let id_before = app.inspect_ui_state().active_doc_block_ids[target];
 
-    let _ = app.update(Message::WordStarCtrlChanged(true));
-    let epoch = app.wordstar_dwell_epoch();
-    let _ = app.update(Message::WordStarDwellTimeout(epoch));
+    // Stage 1: selection alone reveals the Blue selection verbs rail between blocks (no CUA bar,
+    // no Teal deck yet) and clicking Bold works immediately.
     let msgs: Vec<Message> = {
         let mut sim = build_sim(app);
         assert!(
+            sim.find(iced_test::selector::id(
+                folio_ui::app::SELECTION_LINK_BUTTON_ID
+            ))
+            .is_err(),
+            "step {step}: WordStar mode must not show the floating CUA selection toolbar"
+        );
+        assert!(
             sim.find(iced_test::selector::id(folio_ui::WORDSTAR_HUD_RAILS_ID))
                 .is_ok(),
-            "step {step}: WordStar dwell must reveal perimeter rails"
+            "step {step}: active selection in WordStar mode must reveal the Blue selection rail"
+        );
+        assert!(
+            sim.find(iced_test::selector::id(folio_ui::WORDSTAR_SLOT_PASTE_ID))
+                .is_err(),
+            "step {step}: Teal Action Deck must wait until Ctrl dwell fills in the full HUD"
         );
         let _ = sim
             .click(iced_test::selector::id(folio_ui::WORDSTAR_SLOT_BOLD_ID))
@@ -5581,12 +5593,25 @@ fn run_wordstar_hud_and_mouse_action(app: &mut FolioApp, step: usize) {
     let after = app.inspect_ui_state();
     assert!(
         after.active_doc_blocks[target].1.contains("**WordStar**"),
-        "step {step}: clicking Bold on WordStar Action Deck must bold selected text"
+        "step {step}: clicking Bold on WordStar selection rail must bold selected text"
     );
     assert_eq!(
         after.active_doc_block_ids[target], id_before,
-        "step {step}: WordStar Action Deck format must preserve BlockId"
+        "step {step}: WordStar selection rail format must preserve BlockId"
     );
+
+    // Stage 2: holding Ctrl past dwell fills in the remaining rails & Teal Action Deck.
+    let _ = app.update(Message::WordStarCtrlChanged(true));
+    let epoch = app.wordstar_dwell_epoch();
+    let _ = app.update(Message::WordStarDwellTimeout(epoch));
+    {
+        let mut sim = build_sim(app);
+        assert!(
+            sim.find(iced_test::selector::id(folio_ui::WORDSTAR_SLOT_PASTE_ID))
+                .is_ok(),
+            "step {step}: Ctrl dwell must fill in the Teal Action Deck"
+        );
+    }
     let _ = app.update(Message::WordStarCtrlChanged(false));
     let _ = app.update(Message::SetKeymap(prev_mode));
 }
