@@ -82,6 +82,7 @@ fn settings_round_trip_every_field_through_json_file_atomically() {
             hide_status_bar_in_focus: false,
         },
         keymap_mode: KeymapMode::Emacs,
+        wordstar_ring: folio_ui::WordStarRingMode::Minimal,
         citation_style: CitationStyle::ChicagoAuthorDate,
         placement: BibliographyPlacement::Footnote,
         spellcheck_enabled: false,

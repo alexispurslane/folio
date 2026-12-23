@@ -186,6 +186,11 @@ where
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        if self.ctx.keymap_mode == KeymapMode::WordStar
+            && let Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) = event
+        {
+            shell.publish(Message::WordStarCtrlChanged(mods.control()));
+        }
         match map_global_shortcut(event, self.ctx) {
             ShortcutDispatch::Intercept(msg) => {
                 shell.publish(msg);
@@ -318,6 +323,11 @@ where
                 return;
             }
         }
+        if self.ctx.keymap_mode == KeymapMode::WordStar
+            && let Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) = event
+        {
+            shell.publish(Message::WordStarCtrlChanged(mods.control()));
+        }
         match map_global_shortcut(event, self.ctx) {
             ShortcutDispatch::Intercept(msg) => {
                 // Dismiss any open widget overlay before opening another global surface.
@@ -407,6 +417,23 @@ pub fn map_global_shortcut(ev: &Event, ctx: ShortcutContext) -> ShortcutDispatch
             ..
         }) => ShortcutDispatch::Observe(Message::ShiftHeldChanged(false)),
         Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Control),
+            ..
+        }) if ctx.keymap_mode == KeymapMode::WordStar => {
+            ShortcutDispatch::Observe(Message::WordStarCtrlChanged(true))
+        }
+        Event::Keyboard(keyboard::Event::KeyReleased {
+            key: keyboard::Key::Named(keyboard::key::Named::Control),
+            ..
+        }) if ctx.keymap_mode == KeymapMode::WordStar => {
+            ShortcutDispatch::Observe(Message::WordStarCtrlChanged(false))
+        }
+        Event::Window(iced::window::Event::Unfocused)
+            if ctx.keymap_mode == KeymapMode::WordStar =>
+        {
+            ShortcutDispatch::Observe(Message::WordStarCtrlChanged(false))
+        }
+        Event::Keyboard(keyboard::Event::KeyPressed {
             key,
             modified_key,
             physical_key,
@@ -477,10 +504,10 @@ fn classify_key_press(press: &KeyPressView<'_>, ctx: ShortcutContext) -> Shortcu
     if let Some(dispatch) = map_global_save_shortcut(press, ctx.keymap_mode) {
         return dispatch;
     }
-    if let Some(dispatch) = map_global_quit_shortcut(press) {
+    if let Some(dispatch) = map_global_quit_shortcut(press, ctx.keymap_mode) {
         return dispatch;
     }
-    if let Some(dispatch) = map_global_unicode_shortcut(press) {
+    if let Some(dispatch) = map_global_unicode_shortcut(press, ctx.keymap_mode) {
         return dispatch;
     }
     if let Some(dispatch) = map_global_workbench_shortcut(press, ctx.keymap_mode) {
@@ -489,7 +516,10 @@ fn classify_key_press(press: &KeyPressView<'_>, ctx: ShortcutContext) -> Shortcu
     if let Some(dispatch) = map_global_convert_picker_shortcut(press, ctx.keymap_mode) {
         return dispatch;
     }
-    map_global_search_shortcut(press, ctx.keymap_mode).unwrap_or(ShortcutDispatch::PassThrough)
+    if let Some(dispatch) = map_global_search_shortcut(press, ctx.keymap_mode) {
+        return dispatch;
+    }
+    map_global_wordstar_chord(press, ctx).unwrap_or(ShortcutDispatch::PassThrough)
 }
 
 fn intercept_inline_overlay_key(
@@ -777,17 +807,29 @@ fn matches_ascii_letter(press: &KeyPressView<'_>, target: char, code: keyboard::
         && matches!(press.physical_key, keyboard::key::Physical::Code(c) if c == code)
 }
 
-/// `Ctrl+Shift+B` (or `Cmd+Shift+B`) toggles the workbench. Emacs mode keeps `Ctrl+Shift+B` for
-/// shift-select backward-char and toggles the workbench with `Super+Shift+B` or `C-c w`.
+/// Toggles the workbench sidebar: `Ctrl+Shift+B` (or `Cmd+Shift+B`) in CUA, `Super+Shift+B`
+/// in Emacs, and `Alt+Shift+B` in WordStar (never claiming `Super` or `Ctrl`).
 fn map_global_workbench_shortcut(
     press: &KeyPressView<'_>,
     keymap_mode: KeymapMode,
 ) -> Option<ShortcutDispatch> {
-    if ((press.modifiers.control() && keymap_mode == KeymapMode::Cua) || press.modifiers.logo())
-        && press.modifiers.shift()
-        && !press.modifiers.alt()
-        && matches_ascii_letter(press, 'b', keyboard::key::Code::KeyB)
-    {
+    let mods_match = match keymap_mode {
+        KeymapMode::Cua => {
+            (press.modifiers.control() || press.modifiers.logo())
+                && press.modifiers.shift()
+                && !press.modifiers.alt()
+        }
+        KeymapMode::Emacs => {
+            press.modifiers.logo() && press.modifiers.shift() && !press.modifiers.alt()
+        }
+        KeymapMode::WordStar => {
+            press.modifiers.alt()
+                && press.modifiers.shift()
+                && !press.modifiers.control()
+                && !press.modifiers.logo()
+        }
+    };
+    if mods_match && matches_ascii_letter(press, 'b', keyboard::key::Code::KeyB) {
         if press.repeat {
             return Some(ShortcutDispatch::Suppress);
         }
@@ -889,6 +931,17 @@ fn map_global_palette_hotkey(
         {
             PaletteHotkey::AltX
         }
+        KeymapMode::WordStar
+            if press.modifiers.alt()
+                && !press.modifiers.control()
+                && !press.modifiers.logo()
+                && ((press.modifiers.shift()
+                    && matches_ascii_letter(press, 'p', keyboard::key::Code::KeyP))
+                    || (!press.modifiers.shift()
+                        && matches_ascii_letter(press, 'x', keyboard::key::Code::KeyX))) =>
+        {
+            PaletteHotkey::AltX
+        }
         _ => return None,
     };
     if press.repeat {
@@ -935,18 +988,39 @@ fn map_global_save_shortcut(
     press: &KeyPressView<'_>,
     keymap_mode: KeymapMode,
 ) -> Option<ShortcutDispatch> {
-    if !(press.modifiers.control() || press.modifiers.logo()) || press.modifiers.alt() {
-        return None;
-    }
     if !matches_ascii_letter(press, 's', keyboard::key::Code::KeyS) {
         return None;
     }
-    let msg = if press.modifiers.shift() {
-        Message::SaveAsActiveDocument
-    } else if keymap_mode == KeymapMode::Cua {
-        Message::SaveActiveDocument
-    } else {
-        return None;
+    let msg = match keymap_mode {
+        KeymapMode::WordStar => {
+            if !press.modifiers.alt() || press.modifiers.control() || press.modifiers.logo() {
+                return None;
+            }
+            if press.modifiers.shift() {
+                Message::SaveAsActiveDocument
+            } else {
+                Message::SaveActiveDocument
+            }
+        }
+        KeymapMode::Cua => {
+            if !(press.modifiers.control() || press.modifiers.logo()) || press.modifiers.alt() {
+                return None;
+            }
+            if press.modifiers.shift() {
+                Message::SaveAsActiveDocument
+            } else {
+                Message::SaveActiveDocument
+            }
+        }
+        KeymapMode::Emacs => {
+            if !(press.modifiers.control() || press.modifiers.logo())
+                || press.modifiers.alt()
+                || !press.modifiers.shift()
+            {
+                return None;
+            }
+            Message::SaveAsActiveDocument
+        }
     };
     if press.repeat {
         return Some(ShortcutDispatch::Suppress);
@@ -954,14 +1028,22 @@ fn map_global_save_shortcut(
     Some(ShortcutDispatch::Intercept(msg))
 }
 
-fn map_global_quit_shortcut(press: &KeyPressView<'_>) -> Option<ShortcutDispatch> {
-    if !(press.modifiers.control() || press.modifiers.logo())
-        || press.modifiers.alt()
-        || press.modifiers.shift()
-    {
-        return None;
+fn is_app_primary_unshifted(mods: keyboard::Modifiers, keymap_mode: KeymapMode) -> bool {
+    match keymap_mode {
+        KeymapMode::WordStar => mods.alt() && !mods.control() && !mods.logo() && !mods.shift(),
+        KeymapMode::Cua | KeymapMode::Emacs => {
+            (mods.control() || mods.logo()) && !mods.alt() && !mods.shift()
+        }
     }
-    if !matches_ascii_letter(press, 'q', keyboard::key::Code::KeyQ) {
+}
+
+fn map_global_quit_shortcut(
+    press: &KeyPressView<'_>,
+    keymap_mode: KeymapMode,
+) -> Option<ShortcutDispatch> {
+    if !is_app_primary_unshifted(press.modifiers, keymap_mode)
+        || !matches_ascii_letter(press, 'q', keyboard::key::Code::KeyQ)
+    {
         return None;
     }
     if press.repeat {
@@ -970,11 +1052,11 @@ fn map_global_quit_shortcut(press: &KeyPressView<'_>) -> Option<ShortcutDispatch
     Some(ShortcutDispatch::Intercept(Message::RequestQuit))
 }
 
-fn map_global_unicode_shortcut(press: &KeyPressView<'_>) -> Option<ShortcutDispatch> {
-    if !(press.modifiers.control() || press.modifiers.logo())
-        || press.modifiers.alt()
-        || press.modifiers.shift()
-    {
+fn map_global_unicode_shortcut(
+    press: &KeyPressView<'_>,
+    keymap_mode: KeymapMode,
+) -> Option<ShortcutDispatch> {
+    if !is_app_primary_unshifted(press.modifiers, keymap_mode) {
         return None;
     }
     let is_period = matches!(press.key, keyboard::Key::Character(c) if c.as_str() == ".")
@@ -998,27 +1080,108 @@ fn map_global_search_shortcut(
     press: &KeyPressView<'_>,
     keymap_mode: KeymapMode,
 ) -> Option<ShortcutDispatch> {
-    if !(press.modifiers.control() || press.modifiers.logo()) || press.modifiers.alt() {
-        return None;
-    }
-    // Pure CUA: Ctrl+F and Ctrl+Shift+F open Find; Ctrl+H opens Replace.
-    // Pure Emacs: Ctrl+F / Ctrl+Shift+F stay forward-char / shift-select; Cmd+Shift+F still finds.
     let is_f = matches_ascii_letter(press, 'f', keyboard::key::Code::KeyF);
     let is_h = matches_ascii_letter(press, 'h', keyboard::key::Code::KeyH);
-    let replace = if is_f
-        && (keymap_mode == KeymapMode::Cua || (press.modifiers.logo() && press.modifiers.shift()))
-    {
-        false
-    } else if is_h && (keymap_mode == KeymapMode::Cua || press.modifiers.logo()) {
-        true
-    } else {
-        return None;
+    let replace = match keymap_mode {
+        KeymapMode::WordStar => {
+            if !press.modifiers.alt() || press.modifiers.control() || press.modifiers.logo() {
+                return None;
+            }
+            if is_f {
+                false
+            } else if is_h {
+                true
+            } else {
+                return None;
+            }
+        }
+        KeymapMode::Cua | KeymapMode::Emacs => {
+            if !(press.modifiers.control() || press.modifiers.logo()) || press.modifiers.alt() {
+                return None;
+            }
+            if is_f
+                && (keymap_mode == KeymapMode::Cua
+                    || (press.modifiers.logo() && press.modifiers.shift()))
+            {
+                false
+            } else if is_h && (keymap_mode == KeymapMode::Cua || press.modifiers.logo()) {
+                true
+            } else {
+                return None;
+            }
+        }
     };
     if press.repeat {
         return Some(ShortcutDispatch::Suppress);
     }
     Some(ShortcutDispatch::Intercept(Message::OpenSearchPanel {
         replace,
+    }))
+}
+
+fn extract_wordstar_core_key(press: &KeyPressView<'_>) -> Option<folio_core::Key> {
+    if matches!(
+        press.key,
+        keyboard::Key::Named(keyboard::key::Named::Backspace)
+    ) || matches!(
+        press.modified_key,
+        keyboard::Key::Named(keyboard::key::Named::Backspace)
+    ) {
+        return Some(folio_core::Key::Backspace);
+    }
+    if let keyboard::Key::Character(c) = press.key
+        && c.len() == 1
+    {
+        return c.chars().next().map(folio_core::Key::Char);
+    }
+    if let keyboard::Key::Character(c) = press.modified_key
+        && c.len() == 1
+    {
+        return c.chars().next().map(folio_core::Key::Char);
+    }
+    if let Some(ch) = press.key.to_latin(press.physical_key) {
+        return Some(folio_core::Key::Char(ch));
+    }
+    match press.physical_key {
+        keyboard::key::Physical::Code(keyboard::key::Code::Comma) => Some(folio_core::Key::Char(',')),
+        keyboard::key::Physical::Code(keyboard::key::Code::Period) => Some(folio_core::Key::Char('.')),
+        keyboard::key::Physical::Code(keyboard::key::Code::Slash) => Some(folio_core::Key::Char('/')),
+        _ => None,
+    }
+}
+
+fn map_global_wordstar_chord(
+    press: &KeyPressView<'_>,
+    ctx: ShortcutContext,
+) -> Option<ShortcutDispatch> {
+    if ctx.keymap_mode != KeymapMode::WordStar || ctx.overlay != ShortcutOverlayState::None {
+        return None;
+    }
+    if !press.modifiers.control() || press.modifiers.alt() || press.modifiers.logo() {
+        return None;
+    }
+    let core_key = extract_wordstar_core_key(press)?;
+    let slot = crate::wordstar_grammar::map_wordstar_chord(
+        crate::wordstar_grammar::WordStarRingMode::Extended,
+        true,
+        &core_key,
+    )?;
+    if !slot.is_motion() && press.modifiers.shift() {
+        return None;
+    }
+    if press.repeat
+        && matches!(
+            slot,
+            crate::wordstar_grammar::WordStarSlot::SelLink
+                | crate::wordstar_grammar::WordStarSlot::BlockTurnInto
+        )
+    {
+        return Some(ShortcutDispatch::Suppress);
+    }
+    Some(ShortcutDispatch::Intercept(Message::WordStarSlot {
+        slot,
+        select: press.modifiers.shift(),
+        from_mouse: false,
     }))
 }
 

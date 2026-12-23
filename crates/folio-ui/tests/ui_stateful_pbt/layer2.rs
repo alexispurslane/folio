@@ -130,6 +130,8 @@ enum ViewInteraction {
     ConvertPickerPopup {
         accept: bool,
     },
+    /// Switches to WordStar keymap via Settings, reveals perimeter rails, and clicks an Action Deck verb.
+    WordStarHudAndMouseAction,
     VerifyAdaptiveMetadataCard,
     InsertBlockViaEdgeBar {
         top_edge: bool,
@@ -179,7 +181,7 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
         ]
         .prop_map(ViewInteraction::OpenSettingsAndClickNav),
         1 => (0usize..9).prop_map(ViewInteraction::ClickTypographyControl),
-        2 => (0usize..7).prop_map(ViewInteraction::ClickWritingControl),
+        2 => (0usize..9).prop_map(ViewInteraction::ClickWritingControl),
         1 => arb_placement().prop_map(ViewInteraction::ClickCitationsDefaultPlacement),
         3 => (
             0usize..4,
@@ -253,6 +255,7 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
         }),
         2 => any::<bool>().prop_map(|click_row| ViewInteraction::SlashPopup { click_row }),
         2 => any::<bool>().prop_map(|accept| ViewInteraction::ConvertPickerPopup { accept }),
+        2 => Just(ViewInteraction::WordStarHudAndMouseAction),
         2 => (0usize..3).prop_map(|query_slot| ViewInteraction::OpenUnicodePickerAndPick {
             query_slot,
         }),
@@ -1373,7 +1376,7 @@ fn run_settings_control_interaction(
         ViewInteraction::ClickWritingControl(choice) => {
             open_settings_tab_via_ui(app, SettingsTab::Writing);
             let before = app.inspect_ui_state().persisted_settings;
-            match choice % 8 {
+            match choice % 9 {
                 0 => {
                     select_dropdown_option_through_view(
                         app,
@@ -1391,6 +1394,17 @@ fn run_settings_control_interaction(
                         app.settings.keymap_mode == KeymapMode::Cua,
                     );
                     assert_eq!(app.settings.keymap_mode, KeymapMode::Cua);
+                }
+                8 => {
+                    select_dropdown_option_through_view(
+                        app,
+                        "settings-keymap",
+                        "WordStar",
+                        app.settings.keymap_mode == KeymapMode::WordStar,
+                    );
+                    assert_eq!(app.settings.keymap_mode, KeymapMode::WordStar);
+                    click_id_through_view(app, "settings-wordstar-ring").unwrap();
+                    assert_ne!(app.settings.wordstar_ring, before.wordstar_ring);
                 }
                 2 => {
                     click_text_through_view(app, "Typewriter scroll (keep active line centered)")
@@ -1766,6 +1780,15 @@ fn palette_hotkey_press(mode: KeymapMode, repeat: bool) -> Event {
             location: keyboard::Location::Standard,
             modifiers: keyboard::Modifiers::ALT,
             text: Some("x".into()),
+            repeat,
+        }),
+        KeymapMode::WordStar => Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character("p".into()),
+            modified_key: keyboard::Key::Character("P".into()),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyP),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::ALT | keyboard::Modifiers::SHIFT,
+            text: None,
             repeat,
         }),
     }
@@ -2506,6 +2529,9 @@ fn dispatch_view_interaction(
         ViewInteraction::SlashPopup { click_row } => run_slash_popup(app, step, *click_row),
         ViewInteraction::ConvertPickerPopup { accept } => {
             run_convert_picker_popup(app, step, *accept)
+        }
+        ViewInteraction::WordStarHudAndMouseAction => {
+            run_wordstar_hud_and_mouse_action(app, step)
         }
         ViewInteraction::VerifyAdaptiveMetadataCard => {
             run_verify_adaptive_metadata_card(app, step);
@@ -5516,4 +5542,46 @@ fn run_convert_picker_popup(app: &mut FolioApp, step: usize, accept: bool) {
             "step {step}: Escape must close Ctrl+/ picker without changing block type"
         );
     }
+}
+
+/// Switches keymap to WordStar via Settings -> Writing, holds Ctrl past the 180 ms dwell, verifies
+/// the perimeter rails render, and clicks the Bold Action Deck button directly through the view.
+fn run_wordstar_hud_and_mouse_action(app: &mut FolioApp, step: usize) {
+    dismiss_overlays_via_ui(app);
+    let prev_mode = app.settings.keymap_mode;
+    let _ = app.update(Message::SetKeymap(KeymapMode::WordStar));
+    let pid = app.workspace.focused_pane;
+    let target = app.inspect_ui_state().active_doc_blocks.len();
+    let _ = app.update(Message::InsertBlockType(pid, target, BlockType::Text));
+    app.type_in_block_at(target, 0, "WordStar click test");
+    app.set_active_cursor_and_mark(DocPos::new(target, 8), Some(DocPos::new(target, 0)));
+    let id_before = app.inspect_ui_state().active_doc_block_ids[target];
+
+    let _ = app.update(Message::WordStarCtrlChanged(true));
+    let epoch = app.wordstar_dwell_epoch();
+    let _ = app.update(Message::WordStarDwellTimeout(epoch));
+    let msgs: Vec<Message> = {
+        let mut sim = build_sim(app);
+        assert!(
+            sim.find(iced_test::selector::id(folio_ui::WORDSTAR_HUD_RAILS_ID))
+                .is_ok(),
+            "step {step}: WordStar dwell must reveal perimeter rails"
+        );
+        let _ = sim
+            .click(iced_test::selector::id(folio_ui::WORDSTAR_SLOT_BOLD_ID))
+            .unwrap_or_else(|e| panic!("step {step}: Bold Action Deck button not clickable: {e:?}"));
+        sim.into_messages().collect()
+    };
+    apply_messages(app, msgs);
+    let after = app.inspect_ui_state();
+    assert!(
+        after.active_doc_blocks[target].1.contains("**WordStar**"),
+        "step {step}: clicking Bold on WordStar Action Deck must bold selected text"
+    );
+    assert_eq!(
+        after.active_doc_block_ids[target], id_before,
+        "step {step}: WordStar Action Deck format must preserve BlockId"
+    );
+    let _ = app.update(Message::WordStarCtrlChanged(false));
+    let _ = app.update(Message::SetKeymap(prev_mode));
 }

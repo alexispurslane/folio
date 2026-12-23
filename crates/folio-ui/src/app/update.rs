@@ -164,6 +164,10 @@ impl FolioApp {
             | Message::SetShowStatusBar(_)
             | Message::SetHideStatusBarInFocus(_)
             | Message::SetKeymap(_)
+            | Message::SetWordStarRing(_)
+            | Message::WordStarCtrlChanged(_)
+            | Message::WordStarDwellTimeout(_)
+            | Message::WordStarSlot { .. }
             | Message::SetSpellcheck(_)
             | Message::SetSmartQuotes(_)
             | Message::SetAutosave(_)
@@ -1108,6 +1112,14 @@ impl FolioApp {
                 self.set_hide_status_bar_in_focus(enabled)
             }
             Message::SetKeymap(mode) => self.apply_keymap_mode(mode),
+            Message::SetWordStarRing(ring) => self.set_wordstar_ring(ring),
+            Message::WordStarCtrlChanged(held) => self.handle_wordstar_ctrl_changed(held),
+            Message::WordStarDwellTimeout(epoch) => self.handle_wordstar_dwell_timeout(epoch),
+            Message::WordStarSlot {
+                slot,
+                select,
+                from_mouse,
+            } => self.handle_wordstar_slot(slot, select, from_mouse),
             Message::SetSpellcheck(enabled) => self.apply_spellcheck_enabled(enabled),
             Message::SetSmartQuotes(enabled) => {
                 self.settings.writing.smart_quotes = enabled;
@@ -1262,6 +1274,8 @@ impl FolioApp {
     fn apply_keymap_mode(&mut self, mode: KeymapMode) -> Task<Message> {
         if self.settings.keymap_mode != mode {
             self.settings.keymap_mode = mode;
+            self.input.wordstar_hud.dismiss();
+            self.sync_wordstar_rail_motion();
             for tab in self.tab_models.values_mut() {
                 tab.keymap.set_mode(self.settings.keymap_mode);
             }
@@ -1269,6 +1283,7 @@ impl FolioApp {
             self.status_toast = match self.settings.keymap_mode {
                 KeymapMode::Emacs => "Switched to Emacs keybindings".into(),
                 KeymapMode::Cua => "Switched to CUA keybindings".into(),
+                KeymapMode::WordStar => "Switched to WordStar grammar keybindings".into(),
             };
         }
         Task::none()

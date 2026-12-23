@@ -305,11 +305,15 @@ fn execute_position_and_select(
                 (true, KeymapMode::Emacs) => {
                     KeyStroke::new(Key::Char('F'), Modifiers::CTRL | Modifiers::SHIFT)
                 }
-                (true, KeymapMode::Cua) => KeyStroke::new(Key::ArrowRight, Modifiers::SHIFT),
+                (true, KeymapMode::Cua | KeymapMode::WordStar) => {
+                    KeyStroke::new(Key::ArrowRight, Modifiers::SHIFT)
+                }
                 (false, KeymapMode::Emacs) => {
                     KeyStroke::new(Key::Char('B'), Modifiers::CTRL | Modifiers::SHIFT)
                 }
-                (false, KeymapMode::Cua) => KeyStroke::new(Key::ArrowLeft, Modifiers::SHIFT),
+                (false, KeymapMode::Cua | KeymapMode::WordStar) => {
+                    KeyStroke::new(Key::ArrowLeft, Modifiers::SHIFT)
+                }
             };
             app.dispatch_editor_key_stroke(stroke);
             if let Some(off) = expected_off {
@@ -927,17 +931,36 @@ pub fn execute_markdown_and_raw_action(
                     Key::Enter
                 };
                 app.dispatch_editor_key_stroke(KeyStroke::new(final_key, Modifiers::NONE));
+                // Mirror exact per-keystroke undo history in the naive model.
+                let steps: Vec<&str> = if trigger_str == "---" {
+                    if model.settings.writing.smart_quotes {
+                        vec!["-", "\u{2013}", "\u{2014}", "\u{2014} "]
+                    } else {
+                        vec!["-", "--", "---", "--- "]
+                    }
+                } else {
+                    (1..=trigger_str.len())
+                        .map(|n| &trigger_str[..n])
+                        .collect()
+                };
+                for text_step in steps {
+                    let before = model.active_doc().blocks.clone();
+                    model.active_doc_mut().blocks[new_idx].text = text_step.to_owned();
+                    model.active_doc_mut().record_mutation(before);
+                }
+                let final_len = model.active_doc().blocks[new_idx].text.len();
+                let _ = model.active_doc_mut().press_enter(new_idx, final_len);
             } else {
                 app.type_in_block_at(tree_new_idx, 0, trigger_str);
                 app.set_active_cursor_and_mark(DocPos::new(tree_new_idx, trigger_str.len()), None);
                 app.dispatch_editor_key_stroke(KeyStroke::new(Key::Enter, Modifiers::NONE));
+                model
+                    .active_doc_mut()
+                    .type_in_block(new_idx, 0, trigger_str);
+                let _ = model
+                    .active_doc_mut()
+                    .press_enter(new_idx, trigger_str.len());
             }
-            model
-                .active_doc_mut()
-                .type_in_block(new_idx, 0, trigger_str);
-            let _ = model
-                .active_doc_mut()
-                .press_enter(new_idx, trigger_str.len());
             model.sync_search_after_context_change(model.search.focused_idx);
         }
         UiAction::ExitBlockNewline { block_slot } => {

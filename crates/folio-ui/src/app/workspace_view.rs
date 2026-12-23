@@ -798,8 +798,11 @@ impl FolioApp {
             empty_stack_slot()
         };
 
+        let wordstar_slot = self.view_wordstar_hud_overlay();
+
         stack![
             citation_slot,
+            wordstar_slot,
             autocomplete_slot,
             insert_picker_slot,
             block_menu_slot,

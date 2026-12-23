@@ -246,6 +246,16 @@ impl FolioApp {
             ));
         }
 
+        // One-shot 180 ms WordStar dwell deadline timer (0% idle CPU when Ctrl is not held).
+        if self.settings.keymap_mode == folio_core::KeymapMode::WordStar
+            && let Some(epoch) = self.input.wordstar_hud.armed_dwell_epoch()
+        {
+            subs.push(iced::Subscription::run_with(
+                super::wordstar_ops::WordStarDwellDeadlineKey { epoch },
+                super::wordstar_ops::wordstar_dwell_deadline_stream,
+            ));
+        }
+
         // Wake the Focus Veil immediately on pointer movement strictly while chrome is veiled.
         if self.motion.focus_veil_needs_pointer_wake() {
             subs.push(iced::event::listen_with(|ev, _status, _id| match ev {

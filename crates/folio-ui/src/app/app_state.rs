@@ -402,6 +402,8 @@ pub(crate) struct InputState {
     pub(super) active_isearch: Option<String>,
     /// Slash popup the user closed with Escape, kept closed while the same `/query` run continues.
     pub(super) slash_dismissal: Option<super::slash_autocomplete::SlashDismissal>,
+    /// Ephemeral WordStar perimeter-rail HUD microstate (Ctrl hold + 180 ms dwell).
+    pub(super) wordstar_hud: crate::wordstar_grammar::WordStarHudState,
 }
 
 /// Background live buffer for a disk-only transclusion target edited through a parent document.

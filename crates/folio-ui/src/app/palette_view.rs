@@ -140,7 +140,8 @@ impl FolioApp {
     fn handle_palette_hotkey(&mut self, hotkey: PaletteHotkey) -> Task<Message> {
         let matches_mode = matches!(
             (hotkey, self.settings.keymap_mode),
-            (PaletteHotkey::CtrlShiftP, KeymapMode::Cua) | (PaletteHotkey::AltX, KeymapMode::Emacs)
+            (PaletteHotkey::CtrlShiftP, KeymapMode::Cua)
+                | (PaletteHotkey::AltX, KeymapMode::Emacs | KeymapMode::WordStar)
         );
         if !matches_mode {
             return Task::none();
@@ -353,6 +354,7 @@ impl FolioApp {
         let shortcut_badge = match self.settings.keymap_mode {
             KeymapMode::Cua => "Ctrl+Shift+P",
             KeymapMode::Emacs => "M-x",
+            KeymapMode::WordStar => "Alt+Shift+P",
         };
         let search_input = text_input("Type a command…", &palette.query)
             .id(Id::new("command-palette-input"))

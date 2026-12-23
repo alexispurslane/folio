@@ -50,6 +50,8 @@ mod update_actions;
 mod update_ops;
 mod video_ops;
 mod widgets;
+mod wordstar_ops;
+mod wordstar_view;
 pub mod worker_events;
 mod workspace_view;
 

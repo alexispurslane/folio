@@ -1024,7 +1024,7 @@ impl FolioApp {
             )
         };
 
-        let is_emacs = self.settings.keymap_mode == KeymapMode::Emacs;
+        let mode = self.settings.keymap_mode;
         let mut items = column![].spacing(2);
 
         if let Some(ref target) = cm.link_target {
@@ -1044,33 +1044,57 @@ impl FolioApp {
         items = items
             .push(menu_item(
                 "Cut",
-                if is_emacs { "C-w" } else { "Ctrl+X" },
+                match mode {
+                    KeymapMode::Emacs => "C-w",
+                    KeymapMode::Cua => "Ctrl+X",
+                    KeymapMode::WordStar => "Ctrl+⌫",
+                },
                 cm.has_selection.then_some(Message::ContextCut),
             ))
             .push(menu_item(
                 "Copy",
-                if is_emacs { "M-w" } else { "Ctrl+C" },
+                match mode {
+                    KeymapMode::Emacs => "M-w",
+                    KeymapMode::Cua => "Ctrl+C",
+                    KeymapMode::WordStar => "Ctrl+Y",
+                },
                 cm.has_selection.then_some(Message::ContextCopy),
             ))
             .push(menu_item(
                 "Paste",
-                if is_emacs { "C-y" } else { "Ctrl+V" },
+                match mode {
+                    KeymapMode::Emacs => "C-y",
+                    KeymapMode::Cua => "Ctrl+V",
+                    KeymapMode::WordStar => "Ctrl+P",
+                },
                 Some(Message::ContextPaste),
             ))
             .push(menu_item(
                 "Select All",
-                if is_emacs { "C-x h" } else { "Ctrl+Shift+A" },
+                match mode {
+                    KeymapMode::Emacs => "C-x h",
+                    KeymapMode::Cua => "Ctrl+A",
+                    KeymapMode::WordStar => "",
+                },
                 Some(Message::ContextSelectAll),
             ))
             .push(kit::hairline_h(p.border))
             .push(menu_item(
                 "Undo",
-                if is_emacs { "C-/" } else { "Ctrl+Z" },
+                match mode {
+                    KeymapMode::Emacs => "C-/",
+                    KeymapMode::Cua => "Ctrl+Z",
+                    KeymapMode::WordStar => "Ctrl+,",
+                },
                 Some(Message::ContextUndo),
             ))
             .push(menu_item(
                 "Redo",
-                if is_emacs { "C-g C-/" } else { "Ctrl+Y" },
+                match mode {
+                    KeymapMode::Emacs => "C-g C-/",
+                    KeymapMode::Cua => "Ctrl+Y",
+                    KeymapMode::WordStar => "Ctrl+.",
+                },
                 Some(Message::ContextRedo),
             ))
             .push(kit::hairline_h(p.border))

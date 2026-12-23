@@ -952,7 +952,12 @@ fn arb_typo_mutation() -> impl Strategy<Value = TypoMutation> {
         any::<bool>().prop_map(TypoMutation::HideStatusBarInFocus),
         any::<bool>().prop_map(TypoMutation::ShowPageBreaks),
         any::<bool>().prop_map(TypoMutation::ShowScriptPageBreaks),
-        prop_oneof![Just(KeymapMode::Cua), Just(KeymapMode::Emacs)].prop_map(TypoMutation::Keymap),
+        prop_oneof![
+            Just(KeymapMode::Cua),
+            Just(KeymapMode::Emacs),
+            Just(KeymapMode::WordStar),
+        ]
+        .prop_map(TypoMutation::Keymap),
         any::<bool>().prop_map(TypoMutation::Spellcheck),
         any::<bool>().prop_map(TypoMutation::SmartQuotes),
         any::<bool>().prop_map(TypoMutation::Autosave),

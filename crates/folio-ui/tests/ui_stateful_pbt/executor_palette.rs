@@ -72,7 +72,8 @@ fn execute_palette_hotkey(
     let was_open = app.is_command_palette_open();
     let active_for_mode = matches!(
         (hotkey, model.settings.keymap_mode),
-        (PaletteHotkey::CtrlShiftP, KeymapMode::Cua) | (PaletteHotkey::AltX, KeymapMode::Emacs)
+        (PaletteHotkey::CtrlShiftP, KeymapMode::Cua)
+            | (PaletteHotkey::AltX, KeymapMode::Emacs | KeymapMode::WordStar)
     );
     let ctx = app.shortcut_context();
     let repeat_ev = palette_hotkey_event(hotkey, true);

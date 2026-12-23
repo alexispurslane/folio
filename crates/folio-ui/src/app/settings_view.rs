@@ -97,6 +97,7 @@ impl fmt::Display for KeymapChoice {
         match self.0 {
             KeymapMode::Cua => f.write_str("CUA"),
             KeymapMode::Emacs => f.write_str("Emacs"),
+            KeymapMode::WordStar => f.write_str("WordStar"),
         }
     }
 }
@@ -595,9 +596,21 @@ impl FolioApp {
             p,
         );
 
+        column![
+            kit::topic_section("Focus", focus_group, p),
+            kit::topic_section("Keybindings", self.view_settings_keymap_group(), p),
+            kit::topic_section("Spellcheck", self.view_settings_spellcheck_group(), p),
+        ]
+        .spacing(16)
+        .into()
+    }
+
+    fn view_settings_keymap_group(&self) -> Element<'_, Message> {
+        let p = self.settings.theme.palette();
         let keymaps = [
             KeymapChoice(KeymapMode::Cua),
             KeymapChoice(KeymapMode::Emacs),
+            KeymapChoice(KeymapMode::WordStar),
         ];
         let keymap_description = match self.settings.keymap_mode {
             KeymapMode::Cua => {
@@ -606,41 +619,50 @@ impl FolioApp {
             KeymapMode::Emacs => {
                 "Full Emacs bindings: C-x/C-c chords, kill ring C-k/C-w/M-w/C-y/M-y, Alt+% replace, and lossless C-/ undo."
             }
+            KeymapMode::WordStar => {
+                "Two-handed WordStar grammar: Ctrl owns text motion/selection/verbs (pause 180 ms for perimeter rails), Alt owns app shortcuts, Super stays free for your window manager."
+            }
         };
-        let keymap_group = kit::grouped_card(
-            vec![
-                column![
-                    kit::labeled_row(
-                        "Keymap",
-                        kit::with_id(
-                            "settings-keymap",
-                            kit::dropdown(
-                                keymaps,
-                                Some(KeymapChoice(self.settings.keymap_mode)),
-                                |KeymapChoice(mode)| Message::SetKeymap(mode),
-                                p,
-                            )
-                            .width(Length::Fixed(184.0)),
-                        ),
+        let mut keymap_col = column![
+            kit::labeled_row(
+                "Keymap",
+                kit::with_id(
+                    "settings-keymap",
+                    kit::dropdown(
+                        keymaps,
+                        Some(KeymapChoice(self.settings.keymap_mode)),
+                        |KeymapChoice(mode)| Message::SetKeymap(mode),
                         p,
-                    ),
-                    text(keymap_description)
-                        .size(11.0)
-                        .color(kit::rgba(p.muted_ink)),
-                ]
-                .spacing(6)
-                .into(),
-            ],
-            p,
-        );
-
-        column![
-            kit::topic_section("Focus", focus_group, p),
-            kit::topic_section("Keybindings", keymap_group, p),
-            kit::topic_section("Spellcheck", self.view_settings_spellcheck_group(), p),
+                    )
+                    .width(Length::Fixed(184.0)),
+                ),
+                p,
+            ),
+            text(keymap_description)
+                .size(11.0)
+                .color(kit::rgba(p.muted_ink)),
         ]
-        .spacing(16)
-        .into()
+        .spacing(6);
+        if self.settings.keymap_mode == KeymapMode::WordStar {
+            let extended = self.settings.wordstar_ring
+                == crate::wordstar_grammar::WordStarRingMode::Extended;
+            keymap_col = keymap_col.push(kit::with_id(
+                "settings-wordstar-ring",
+                kit::checkbox_option(
+                    extended,
+                    "Extended diamond (words A/F, sentences W/Z, blocks R/C)",
+                    |on| {
+                        Message::SetWordStarRing(if on {
+                            crate::wordstar_grammar::WordStarRingMode::Extended
+                        } else {
+                            crate::wordstar_grammar::WordStarRingMode::Minimal
+                        })
+                    },
+                    p,
+                ),
+            ));
+        }
+        kit::grouped_card(vec![keymap_col.into()], p)
     }
 
     fn view_settings_spellcheck_group(&self) -> Element<'_, Message> {

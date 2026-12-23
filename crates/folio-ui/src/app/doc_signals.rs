@@ -18,11 +18,11 @@ use iced::mouse;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-struct CursorMotionAnchor {
-    tab_id: crate::workspace::TabId,
-    block: usize,
-    caret: folio_typo::Rect,
-    optical: crate::motion::CursorOpticalSnapshot,
+pub(super) struct CursorMotionAnchor {
+    pub(super) tab_id: crate::workspace::TabId,
+    pub(super) block: usize,
+    pub(super) caret: folio_typo::Rect,
+    pub(super) optical: crate::motion::CursorOpticalSnapshot,
 }
 
 impl FolioApp {
@@ -462,7 +462,7 @@ impl FolioApp {
         }
     }
 
-    fn active_pane_cursor_anchor(&self, pane_id: PaneId) -> Option<CursorMotionAnchor> {
+    pub(super) fn active_pane_cursor_anchor(&self, pane_id: PaneId) -> Option<CursorMotionAnchor> {
         let tab_id = self.workspace.active_tab_of(pane_id)?.tab_id;
         let tab = self.tab_models.get(&tab_id)?;
         Some(CursorMotionAnchor {
@@ -473,7 +473,7 @@ impl FolioApp {
         })
     }
 
-    fn apply_cursor_motion_delta(
+    pub(super) fn apply_cursor_motion_delta(
         &mut self,
         pane_id: PaneId,
         anchor: CursorMotionAnchor,

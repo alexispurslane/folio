@@ -740,7 +740,7 @@ impl FolioApp {
 
     fn view_file_menu(&self) -> Element<'_, Message> {
         let p = self.settings.theme.palette();
-        let is_emacs = self.settings.keymap_mode == KeymapMode::Emacs;
+        let mode = self.settings.keymap_mode;
         let focused_pane = self.workspace.focused_pane;
         let left_w = (LEFT_SIDEBAR_WIDTH * self.motion.left_sidebar.value()).round();
         let menu_x = if left_w > 0.5 {
@@ -794,13 +794,20 @@ impl FolioApp {
             file_action(
                 icons::FILE_PLUS_SVG,
                 "New Tab",
-                if is_emacs { "" } else { "Ctrl+T" },
+                match mode {
+                    KeymapMode::Cua => "Ctrl+T",
+                    KeymapMode::Emacs | KeymapMode::WordStar => "",
+                },
                 Message::NewTabInPane(focused_pane),
             ),
             file_action(
                 icons::FOLDER_OPEN_SVG,
                 "Open…",
-                if is_emacs { "C-x C-f" } else { "Ctrl+O" },
+                match mode {
+                    KeymapMode::Emacs => "C-x C-f",
+                    KeymapMode::Cua => "Ctrl+O",
+                    KeymapMode::WordStar => "",
+                },
                 Message::OpenFileDialog,
             ),
             file_submenu(icons::CLOCK_SVG, "Open Recent", FileMenuSubmenu::Recent),
@@ -808,13 +815,21 @@ impl FolioApp {
             file_action(
                 icons::SAVE_SVG,
                 "Save",
-                if is_emacs { "C-x C-s" } else { "Ctrl+S" },
+                match mode {
+                    KeymapMode::Emacs => "C-x C-s",
+                    KeymapMode::Cua => "Ctrl+S",
+                    KeymapMode::WordStar => "Alt+S",
+                },
                 Message::SaveActiveDocument,
             ),
             file_action(
                 icons::SAVE_ALL_SVG,
                 "Save As…",
-                if is_emacs { "C-x C-w" } else { "Ctrl+Shift+S" },
+                match mode {
+                    KeymapMode::Emacs => "C-x C-w",
+                    KeymapMode::Cua => "Ctrl+Shift+S",
+                    KeymapMode::WordStar => "Alt+Shift+S",
+                },
                 Message::SaveAsActiveDocument,
             ),
             kit::hairline_h(p.border),

@@ -350,6 +350,8 @@ pub struct AppSettings {
     #[serde(flatten)]
     pub focus_chrome: FocusChromeSettings,
     pub keymap_mode: KeymapMode,
+    #[serde(default)]
+    pub wordstar_ring: crate::wordstar_grammar::WordStarRingMode,
     /// Default citation style applied to newly created documents and files without overrides.
     pub citation_style: CitationStyle,
     /// Default bibliography placement applied to newly created documents and files without overrides.
@@ -421,6 +423,7 @@ impl Default for AppSettings {
             show_status_bar: true,
             focus_chrome: FocusChromeSettings::default(),
             keymap_mode: KeymapMode::default(),
+            wordstar_ring: crate::wordstar_grammar::WordStarRingMode::default(),
             citation_style: CitationStyle::default(),
             placement: BibliographyPlacement::default(),
             spellcheck_enabled: true,

@@ -221,6 +221,21 @@ impl PaletteCommandSpec {
         match mode {
             KeymapMode::Cua => self.cua_shortcut,
             KeymapMode::Emacs => self.emacs_shortcut,
+            KeymapMode::WordStar => match self.id {
+                PaletteCommandId::ToggleWorkbench => Some("Alt+Shift+B"),
+                PaletteCommandId::ToggleSearch => Some("Alt+F"),
+                PaletteCommandId::ToggleReplace => Some("Alt+H"),
+                PaletteCommandId::OpenUnicodePicker => Some("Alt+."),
+                PaletteCommandId::SaveFile => Some("Alt+S"),
+                PaletteCommandId::SaveFileAs => Some("Alt+Shift+S"),
+                PaletteCommandId::Copy => Some("Ctrl+Y"),
+                PaletteCommandId::Cut => Some("Ctrl+⌫"),
+                PaletteCommandId::Paste => Some("Ctrl+P"),
+                PaletteCommandId::Undo => Some("Ctrl+,"),
+                PaletteCommandId::Redo => Some("Ctrl+."),
+                PaletteCommandId::DuplicateBlock => Some("Ctrl+J"),
+                _ => None,
+            },
         }
     }
 }

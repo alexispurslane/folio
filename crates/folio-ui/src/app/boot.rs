@@ -533,6 +533,7 @@ impl FolioApp {
                 shift_held: false,
                 active_prefix: None,
                 active_isearch: None,
+                wordstar_hud: crate::wordstar_grammar::WordStarHudState::default(),
             },
             motion: initial_motion,
             test_hooks: TestHooks::default(),

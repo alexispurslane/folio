@@ -613,6 +613,8 @@ impl FolioApp {
                 .focused_editor_pane
                 .store(0, std::sync::atomic::Ordering::Release);
         }
+        self.input.wordstar_hud.dismiss();
+        self.sync_wordstar_rail_motion();
         self.drag = ActiveDrag::None;
         self.motion.clear_block_drag_parting();
         self.hover.drop = None;

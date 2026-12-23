@@ -899,7 +899,7 @@ impl ModelDoc {
             return None;
         }
         let trimmed = cur.text.trim();
-        if matches!(trimmed, "---" | "***" | "___") {
+        if matches!(trimmed, "---" | "***" | "___" | "\u{2014}") {
             let u2 = self.alloc_uid();
             self.blocks.splice(
                 block_idx..=block_idx,

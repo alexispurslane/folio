@@ -22,6 +22,7 @@ pub mod transclusion_worker;
 pub mod unicode_picker;
 pub mod video_player;
 pub mod wgpu_doc;
+pub mod wordstar_grammar;
 pub mod workspace;
 
 pub use app::{
@@ -99,6 +100,17 @@ pub use unicode_picker::{
     step_unicode_grid,
 };
 pub use wgpu_doc::{DOCUMENT_SHADER_WGSL, DocumentPipeline, DocumentPrimitive, SharedGlyphAtlas};
+pub use wordstar_grammar::{
+    WORDSTAR_DWELL_MS, WORDSTAR_HUD_RAILS_ID, WORDSTAR_PAPER_VEIL_ALPHA_DARK,
+    WORDSTAR_PAPER_VEIL_ALPHA_LIGHT, WORDSTAR_PARTING_ABOVE_PX, WORDSTAR_PARTING_BELOW_BASE_PX,
+    WORDSTAR_PARTING_BELOW_SEL_EXTRA_PX, WORDSTAR_SLOT_BOLD_ID, WORDSTAR_SLOT_COPY_ID,
+    WORDSTAR_SLOT_CUT_ID, WORDSTAR_SLOT_DUPLICATE_ID, WORDSTAR_SLOT_ITALIC_ID,
+    WORDSTAR_SLOT_LINK_ID, WORDSTAR_SLOT_MOVE_DOWN_ID, WORDSTAR_SLOT_MOVE_UP_ID,
+    WORDSTAR_SLOT_PASTE_ID, WORDSTAR_SLOT_REDO_ID, WORDSTAR_SLOT_STRIKE_ID,
+    WORDSTAR_SLOT_TURN_INTO_ID, WORDSTAR_SLOT_UNDERLINE_ID, WORDSTAR_SLOT_UNDO_ID,
+    SentenceStepOutcome, WordStarHudState, WordStarRingMode, WordStarSlot, map_wordstar_chord,
+    step_sentence_offset, sync_whole_block_selection_promotion,
+};
 pub use workspace::{
     DocId, DropZone, PaneEdgeSeams, PaneId, PaneNode, PaneRect, SplitAxis, TabEntry, TabId,
     WorkspaceLayout,

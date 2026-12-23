@@ -120,6 +120,7 @@ pub enum KeymapMode {
     Emacs,
     #[default]
     Cua,
+    WordStar,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,6 +262,7 @@ impl KeymapDispatcher {
         match self.mode {
             KeymapMode::Emacs => self.dispatch_emacs(stroke),
             KeymapMode::Cua => dispatch_cua(stroke),
+            KeymapMode::WordStar => dispatch_wordstar(stroke),
         }
     }
 
@@ -478,6 +480,43 @@ fn dispatch_cua(stroke: KeyStroke) -> KeyOutcome {
     }
     if stroke.mods.alt() && !stroke.mods.ctrl() && !stroke.mods.meta() {
         return dispatch_common_alt(stroke).map_or(KeyOutcome::Unhandled, KeyOutcome::Command);
+    }
+    dispatch_common_unmodified(stroke)
+}
+
+fn dispatch_wordstar(stroke: KeyStroke) -> KeyOutcome {
+    // Super/Meta is strictly reserved for the window manager in WordStar mode.
+    if stroke.mods.meta() {
+        return KeyOutcome::Unhandled;
+    }
+    // Alt owns all application-level shortcuts in WordStar mode.
+    if stroke.mods.alt() && !stroke.mods.ctrl() {
+        if let Key::Char(c) = stroke.key {
+            let app_cmd = match c.to_ascii_lowercase() {
+                's' if stroke.mods.shift() => Some(EditorCommand::SaveFileAs),
+                's' => Some(EditorCommand::SaveFile),
+                'o' => Some(EditorCommand::OpenFile),
+                't' => Some(EditorCommand::NewTab),
+                'w' if !stroke.mods.shift() => Some(EditorCommand::CloseTab),
+                'f' => Some(EditorCommand::OpenFindPanel),
+                'h' => Some(EditorCommand::OpenReplacePanel),
+                'p' if stroke.mods.shift() => Some(EditorCommand::OpenCommandPalette),
+                'x' if !stroke.mods.shift() => Some(EditorCommand::OpenCommandPalette),
+                'd' if stroke.mods.shift() => Some(EditorCommand::ToggleDualDialogue),
+                _ => None,
+            };
+            if let Some(cmd) = app_cmd {
+                return KeyOutcome::Command(cmd);
+            }
+        }
+        return dispatch_common_alt(stroke).map_or(KeyOutcome::Unhandled, KeyOutcome::Command);
+    }
+    // Ctrl owns all text-editing grammar chords (handled by WordStarGrammar; arrow nav still works).
+    if stroke.mods.ctrl() && !stroke.mods.alt() {
+        if let Some(cmd) = dispatch_common_primary_nav(stroke) {
+            return KeyOutcome::Command(cmd);
+        }
+        return KeyOutcome::Unhandled;
     }
     dispatch_common_unmodified(stroke)
 }

@@ -46,6 +46,16 @@ pub const ACTION_CHANGE_FLASH_MS: f32 = 320.0;
 pub const DRAG_PARTING_MS: f32 = 150.0;
 /// Translucent opacity of dragged block ghost preview inside the open drop pocket.
 pub const DRAG_GHOST_OPACITY: f32 = 0.58;
+/// WordStar perimeter-rail reveal open duration in milliseconds.
+pub const WORDSTAR_RAIL_IN_MS: f32 = 210.0;
+/// WordStar perimeter-rail hide duration in milliseconds.
+pub const WORDSTAR_RAIL_OUT_MS: f32 = 150.0;
+/// WordStar Selection Verbs strip open duration in milliseconds.
+pub const WORDSTAR_SEL_ROW_IN_MS: f32 = 180.0;
+/// WordStar Selection Verbs strip close duration in milliseconds.
+pub const WORDSTAR_SEL_ROW_OUT_MS: f32 = 135.0;
+/// Block-move vertical slide duration in milliseconds (`Ctrl+O` / `Ctrl+L`).
+pub const WORDSTAR_BLOCK_SLIDE_MS: f32 = 155.0;
 /// Marginal landing ink-tick highlight duration in milliseconds after outline/search/citation jumps.
 pub const LANDING_PULSE_MS: f32 = 480.0;
 /// Reading-lamp focus dimming cross-fade duration in milliseconds.
@@ -643,6 +653,62 @@ impl ActiveDragParting {
     }
 }
 
+#[derive(Debug, Clone)]
+struct ActiveRailParting {
+    pane_id: u64,
+    frame_range: (usize, usize),
+    reveal: Tween,
+    sel_row: Tween,
+    block_slide: Tween,
+}
+
+impl ActiveRailParting {
+    fn is_animating(&self) -> bool {
+        self.reveal.is_active() || self.sel_row.is_active() || self.block_slide.is_active()
+    }
+
+    fn is_visible(&self) -> bool {
+        self.reveal.value() > 0.005 || self.block_slide.value().abs() > 0.2
+    }
+
+    fn advance_ms(&mut self, step: f32) {
+        self.reveal.advance_ms(step);
+        self.sel_row.advance_ms(step);
+        self.block_slide.advance_ms(step);
+    }
+
+    fn snap_spatial(&mut self) {
+        self.reveal.snap(self.reveal.target());
+        self.sel_row.snap(self.sel_row.target());
+        self.block_slide.snap(0.0);
+    }
+
+    fn to_block_parting(&self) -> BlockPartingMotion {
+        let rev = self.reveal.value().clamp(0.0, 1.0);
+        let sel = self.sel_row.value().clamp(0.0, 1.0);
+        let above_px = crate::wordstar_grammar::WORDSTAR_PARTING_ABOVE_PX * rev;
+        let below_px = (crate::wordstar_grammar::WORDSTAR_PARTING_BELOW_BASE_PX
+            + crate::wordstar_grammar::WORDSTAR_PARTING_BELOW_SEL_EXTRA_PX * sel)
+            * rev;
+        BlockPartingMotion {
+            frame_first_block: self.frame_range.0,
+            frame_last_block: self.frame_range.1,
+            above_px,
+            below_px,
+            focus_offset_y: self.block_slide.value(),
+            ..BlockPartingMotion::default()
+        }
+    }
+
+    fn check_invariants(&self) {
+        self.reveal.check_invariants();
+        self.sel_row.check_invariants();
+        self.block_slide.check_invariants();
+        assert!((0.0..=1.0).contains(&self.reveal.value()));
+        assert!((0.0..=1.0).contains(&self.sel_row.value()));
+    }
+}
+
 /// Single-owner UI and canvas motion clock guaranteeing `0.0%` idle CPU when settled.
 #[derive(Debug, Clone)]
 pub struct MotionClock {
@@ -663,6 +729,7 @@ pub struct MotionClock {
     focus_lamp: Option<FocusLampFade>,
     range_flashes: Vec<ActiveRangeFlash>,
     drag_parting: Option<ActiveDragParting>,
+    rail_parting: Option<ActiveRailParting>,
     pane_focus: HashMap<u64, Tween>,
 }
 
@@ -686,6 +753,7 @@ impl MotionClock {
             focus_lamp: None,
             range_flashes: Vec::new(),
             drag_parting: None,
+            rail_parting: None,
             pane_focus: HashMap::new(),
         }
     }
@@ -730,6 +798,7 @@ impl MotionClock {
             || self.focus_lamp.is_some()
             || !self.range_flashes.is_empty()
             || self.drag_parting.as_ref().is_some_and(ActiveDragParting::is_animating)
+            || self.rail_parting.as_ref().is_some_and(ActiveRailParting::is_animating)
             || self.pane_focus.values().any(Tween::is_active)
     }
 
@@ -744,6 +813,9 @@ impl MotionClock {
         self.caret_glide = None;
         if let Some(ref mut dp) = self.drag_parting {
             dp.snap_spatial();
+        }
+        if let Some(ref mut rp) = self.rail_parting {
+            rp.snap_spatial();
         }
         for tw in self.pane_focus.values_mut() {
             tw.snap(tw.target());
@@ -816,6 +888,12 @@ impl MotionClock {
 
         if let Some(ref mut dp) = self.drag_parting {
             dp.advance_ms(step);
+        }
+        if let Some(ref mut rp) = self.rail_parting {
+            rp.advance_ms(step);
+            if !rp.is_animating() && !rp.is_visible() {
+                self.rail_parting = None;
+            }
         }
 
         if !self.has_active() {
@@ -928,6 +1006,7 @@ impl MotionClock {
         self.scroll_glide = None;
         self.range_flashes.clear();
         self.drag_parting = None;
+        self.rail_parting = None;
         if !self.has_active() {
             self.last_frame = None;
         }
@@ -1207,10 +1286,102 @@ impl MotionClock {
         }
     }
 
-    /// Returns the active [`BlockPartingMotion`] for `pane_id`, if any.
+    /// Synchronizes WordStar command-rail parting and Selection Verbs row reveal for `pane_id`.
+    pub fn sync_wordstar_rail_parting(
+        &mut self,
+        pane_id: u64,
+        visible: bool,
+        has_selection: bool,
+        frame_range: (usize, usize),
+    ) {
+        let instant = self.spatial_instant();
+        if !visible && self.rail_parting.is_none() {
+            return;
+        }
+        let rp = match self.rail_parting {
+            Some(ref mut existing) if existing.pane_id == pane_id => existing,
+            _ => {
+                if !visible {
+                    self.rail_parting = None;
+                    return;
+                }
+                self.rail_parting = Some(ActiveRailParting {
+                    pane_id,
+                    frame_range,
+                    reveal: Tween::settled(0.0),
+                    sel_row: Tween::settled(if has_selection { 1.0 } else { 0.0 }),
+                    block_slide: Tween::settled(0.0),
+                });
+                self.rail_parting.as_mut().expect("just inserted")
+            }
+        };
+        if visible {
+            rp.frame_range = frame_range;
+        }
+        rp.reveal.set_target(
+            if visible { 1.0 } else { 0.0 },
+            if visible {
+                WORDSTAR_RAIL_IN_MS
+            } else {
+                WORDSTAR_RAIL_OUT_MS
+            },
+            instant,
+        );
+        rp.sel_row.set_target(
+            if has_selection { 1.0 } else { 0.0 },
+            if has_selection {
+                WORDSTAR_SEL_ROW_IN_MS
+            } else {
+                WORDSTAR_SEL_ROW_OUT_MS
+            },
+            instant,
+        );
+        if !rp.is_animating() && !rp.is_visible() {
+            self.rail_parting = None;
+        }
+    }
+
+    /// Triggers an eased vertical slide on the active framed block(s) after `Ctrl+O` / `Ctrl+L`.
+    pub fn trigger_wordstar_block_slide(
+        &mut self,
+        pane_id: u64,
+        frame_range: (usize, usize),
+        from_delta_y: f32,
+    ) {
+        if self.spatial_instant() || from_delta_y.abs() < 1.0 {
+            return;
+        }
+        let rp = self.rail_parting.get_or_insert_with(|| ActiveRailParting {
+            pane_id,
+            frame_range,
+            reveal: Tween::settled(0.0),
+            sel_row: Tween::settled(0.0),
+            block_slide: Tween::settled(0.0),
+        });
+        rp.pane_id = pane_id;
+        rp.frame_range = frame_range;
+        rp.block_slide
+            .restart_from(from_delta_y, 0.0, WORDSTAR_BLOCK_SLIDE_MS, false);
+    }
+
+    /// Current WordStar perimeter-rail reveal progress in `[0.0, 1.0]` for `pane_id`.
+    #[must_use]
+    pub fn wordstar_reveal_progress(&self, pane_id: u64) -> f32 {
+        self.rail_parting
+            .as_ref()
+            .filter(|r| r.pane_id == pane_id)
+            .map_or(0.0, |r| r.reveal.value().clamp(0.0, 1.0))
+    }
+
+    /// Returns the active [`BlockPartingMotion`] for `pane_id`, preferring drag parting when active.
     pub fn active_block_parting(&self, pane_id: u64) -> Option<BlockPartingMotion> {
-        let dp = self.drag_parting.as_ref().filter(|d| d.pane_id == pane_id)?;
-        Some(dp.to_block_parting())
+        if let Some(dp) = self.drag_parting.as_ref().filter(|d| d.pane_id == pane_id) {
+            return Some(dp.to_block_parting());
+        }
+        self.rail_parting
+            .as_ref()
+            .filter(|r| r.pane_id == pane_id && r.is_visible())
+            .map(ActiveRailParting::to_block_parting)
     }
 
     /// Returns the active [`DragGhostFrameParams`] for `pane_id`, if any.
@@ -1246,6 +1417,9 @@ impl MotionClock {
         }
         if let Some(ref dp) = self.drag_parting {
             dp.check_invariants();
+        }
+        if let Some(ref rp) = self.rail_parting {
+            rp.check_invariants();
         }
         if !self.has_active() {
             assert!(
