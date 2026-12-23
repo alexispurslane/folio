@@ -35,6 +35,20 @@ pub(super) fn wordstar_dwell_deadline_stream(
 }
 
 impl FolioApp {
+    /// Returns `true` while the WordStar perimeter-rail HUD owns the active block's perimeter
+    /// chrome (suppressing the floating selection toolbar, left drag gripper, and `+` insert bar).
+    #[must_use]
+    pub(super) fn is_wordstar_hud_visible(&self) -> bool {
+        self.settings.keymap_mode == KeymapMode::WordStar
+            && !self.overlay.is_open()
+            && !self.drag.is_active()
+            && (self.input.wordstar_hud.is_visible()
+                || self
+                    .motion
+                    .wordstar_reveal_progress(self.workspace.focused_pane.0)
+                    > 0.01)
+    }
+
     /// Returns the current monotonic WordStar dwell epoch (used by headless tests and subscriptions).
     #[must_use]
     pub fn wordstar_dwell_epoch(&self) -> u64 {

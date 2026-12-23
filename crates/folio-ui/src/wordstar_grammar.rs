@@ -420,7 +420,7 @@ pub fn sync_whole_block_selection_promotion(
         return;
     };
     let count = doc.block_count();
-    if count == 0 || sel.start.block >= count || sel.end.block >= count {
+    if sel.end.block >= count {
         selected_blocks.clear();
         return;
     }
@@ -478,7 +478,7 @@ impl WordStarHudState {
 
     #[must_use]
     pub fn armed_dwell_epoch(&self) -> Option<u64> {
-        (self.ctrl_held && !self.revealed && self.dwell_epoch > 0).then_some(self.dwell_epoch)
+        (self.ctrl_held && !self.revealed).then_some(self.dwell_epoch)
     }
 
     #[must_use]

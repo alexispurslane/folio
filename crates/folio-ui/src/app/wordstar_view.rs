@@ -57,7 +57,7 @@ impl FolioApp {
             return space::horizontal().width(0).height(0).into();
         };
 
-        let (origin_x, origin_y, _, _) = self.pane_canvas_window_origin(pane_id);
+        let (origin_x, origin_y, _, top_h) = self.pane_canvas_window_origin(pane_id);
         let vp_w = tab.last_viewport_width.max(480.0);
         let vp_h = tab.last_viewport_height.max(320.0);
         let (has_selection, frame_range) = self.active_wordstar_selection_and_frame(pane_id);
@@ -89,26 +89,30 @@ impl FolioApp {
             alpha,
         );
 
-        let top_rail = view_top_motion_rail(&ctx);
+        let top_rail = container(opaque(view_top_motion_rail(&ctx)))
+            .width(Length::Fixed(frame_w))
+            .center_x(Length::Fixed(frame_w));
         let left_rail = view_side_motion_rail(&ctx, true);
         let right_rail = view_side_motion_rail(&ctx, false);
-        let bottom_rail = view_bottom_rail_and_action_deck(&ctx);
+        let bottom_rail = container(opaque(view_bottom_rail_and_action_deck(&ctx)))
+            .width(Length::Fixed(frame_w))
+            .center_x(Length::Fixed(frame_w));
 
-        let top_x = (frame_x + frame_w * 0.5 - 150.0).max(origin_x + 8.0);
-        let top_y = (frame_y - 38.0).max(origin_y + 8.0);
+        let top_x = frame_x.max(origin_x + 8.0);
+        let top_y = (frame_y - 36.0).max(top_h + 4.0);
         let side_y = (frame_y + frame_h * 0.5 - 32.0).clamp(origin_y + 46.0, origin_y + vp_h - 140.0);
-        let left_x = (frame_x - 82.0).max(origin_x + 6.0);
+        let left_x = (frame_x - 86.0).max(origin_x + 6.0);
         let right_x = (frame_x + frame_w + 10.0).min(origin_x + vp_w - 80.0);
-        let bot_x = (frame_x + frame_w * 0.5 - 260.0).max(origin_x + 8.0);
+        let bot_x = frame_x.max(origin_x + 8.0);
         let bot_h_est = if ctx.has_selection { 108.0 } else { 70.0 };
         let bot_y = (frame_y + frame_h + 10.0).min(origin_y + vp_h - bot_h_est - 8.0);
 
         container(stack![
             veil_layer,
-            UnclampedPin::clamped(opaque(top_rail), top_x, top_y, 6.0),
+            UnclampedPin::clamped(top_rail, top_x, top_y, 6.0),
             UnclampedPin::clamped(opaque(left_rail), left_x, side_y, 6.0),
             UnclampedPin::clamped(opaque(right_rail), right_x, side_y, 6.0),
-            UnclampedPin::clamped(opaque(bottom_rail), bot_x, bot_y, 6.0),
+            UnclampedPin::clamped(bottom_rail, bot_x, bot_y, 6.0),
         ])
         .id(Id::new(WORDSTAR_HUD_RAILS_ID))
         .width(Length::Fill)
@@ -139,7 +143,7 @@ fn compute_active_block_frame(
     }
     if min_x < max_x && min_y < max_y {
         let fx = (ox + min_x - 8.0).max(ox + 8.0);
-        let fy = (oy + min_y - 4.0).clamp(oy + 44.0, oy + vp_h - 140.0);
+        let fy = (oy + min_y - 6.0).clamp(oy + 4.0, oy + vp_h - 140.0);
         let fw = (max_x - min_x + 16.0).min(vp_w - 16.0);
         let fh = (max_y - min_y + 8.0).clamp(32.0, (vp_h - 160.0).max(48.0));
         (fx, fy, fw, fh)

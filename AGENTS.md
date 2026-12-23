@@ -55,7 +55,7 @@ The sections below are Folio-specific supplements to those skills and match the 
 | Tier 1 | Core unit tests, contracts, and widget unit tests | Domain contracts, edge cases, `check_invariants()`, and focused Iced control checks | Required (`cargo-mutants` + targeted mutants) | `cargo test` in `folio-core`, `folio-typo`, `folio-cite`, `folio-spell`, `folio-ui` pure modules, and focused `iced_test::Simulator` tests |
 | Tier 2 | Layer 1: State model checker and differential oracles | Proves `FolioApp` matches one unified naive `ReferenceUiModel` (`App State = Ideal Model`) and recomputation oracles | Required (`cargo-mutants` + targeted state/cache/identity mutants) | `crates/folio-ui/tests/ui_stateful_pbt/` (`actions.rs`, `model.rs`, `search_model.rs`, `executor.rs`, `executor_interactive.rs`, `oracles.rs`) and `ui_state_regressions.rs` |
 | Tier 2 | Layer 2: Live UI widget-tree simulator | Drives unmodified `FolioApp::view()` with real clicks, drags, typing, and dismissal (`Rendered UI = App State`) | Required (`cargo-mutants` + targeted UI/view mutants) | `crates/folio-ui/tests/ui_stateful_pbt/layer2.rs` (`iced_test::Simulator` on `tiny-skia` at `1280x800`) |
-| Tier 3 | Qualitative visual and UX QA | Catches typography, layout, border, contrast, and usability issues that state checks cannot judge | Not applicable | 1 or 2 `gemini-4-hydrogen` (`medium`) subagents under headless Sway using only mouse, keyboard, and screenshots |
+| Tier 3 | Qualitative visual and UX QA | Catches typography, layout, border, contrast, and usability issues that state checks cannot judge | Not applicable | 1 or 2 `gemini-helium` (`medium`) subagents under headless Sway using only mouse, keyboard, and screenshots |
 
 ### Folio RED-stage supplements (Tier 1 and Tier 2)
 
@@ -89,7 +89,7 @@ Follow `test-hardening` for mutation testing across Tier 1, Tier 2 Layer 1, and 
 
 Run headless Sway QA strictly after Tier 1 and Tier 2 (including mutation verification) are green.
 
-- Launch 1 or at most 2 `gemini-4-hydrogen` (`medium`) subagents when a change affects layout, typography, icons, borders, colors, popovers, shaders, or Wayland CSD behavior. Skip Sway QA for pure logic, worker, or backend changes that do not alter pixels.
+- Launch 1 or at most 2 `gemini-helium` (`medium`) subagents when a change affects layout, typography, icons, borders, colors, popovers, shaders, or Wayland CSD behavior. Skip Sway QA for pure logic, worker, or backend changes that do not alter pixels.
 - Operate Folio only through real mouse and keyboard input under headless Sway and inspect screenshots like a demanding human user. Do not spend Sway QA re-verifying state-machine logic, persistence, or cache coherency that Tiers 1 and 2 already prove.
 - Fail the QA run on visual or UX defects:
   - Text clipping, missing or uneven borders, misaligned hairlines, cramped padding, overlapping widgets, or broken focus rings.

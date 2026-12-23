@@ -1111,3 +1111,53 @@ fn drag_ghost_frame_keeps_rest_block_rects_and_renders_translucent_ghost_below_d
         "drag ghost must emit translucent glyph quads below visual_drop_y={visual_drop_y}"
     );
 }
+
+#[test]
+fn drag_and_wordstar_rail_parting_emit_exact_gaps_pockets_and_slide_offsets() {
+    // 1. ActiveDragParting emits both source collapse gap and opened target pocket gap
+    let mut clock = live_clock(false, false);
+    clock.sync_block_drag_parting(7, &[(1, 40.0)], Some((3, 180.0)), 40.0);
+    for _ in 0..20 {
+        let _ = clock.advance_dt_ms(16.0);
+    }
+    let drag_parting = clock
+        .active_block_parting(7)
+        .expect("drag parting must stay active while hovering drop gap");
+    assert!(
+        (drag_parting.y_offset_for(1) + 40.0).abs() < 0.5,
+        "source gap collapse must pull block 1 up by 40 px"
+    );
+    assert!(
+        (drag_parting.y_offset_for(3)).abs() < 0.5,
+        "target pocket (+40) cancels source collapse (-40) below drop gap 3"
+    );
+    clock.clear_block_drag_parting();
+
+    // 2. ActiveRailParting parts blocks above/below frame range and slides moved blocks
+    clock.sync_wordstar_rail_parting(7, true, true, (2, 4));
+    for _ in 0..20 {
+        let _ = clock.advance_dt_ms(16.0);
+    }
+    clock.trigger_wordstar_block_slide(7, (2, 4), -36.0);
+    let _ = clock.advance_dt_ms(16.0);
+    let rail_parting = clock
+        .active_block_parting(7)
+        .expect("WordStar rail parting must be active while revealed");
+    assert_eq!(rail_parting.frame_first_block, 2);
+    assert_eq!(rail_parting.frame_last_block, 4);
+    assert!(
+        rail_parting.above_px > 20.0,
+        "revealed WordStar rails must part blocks above the active frame"
+    );
+    assert!(
+        rail_parting.below_px > 100.0,
+        "revealed WordStar rails with selection must open lower deck + selection pocket"
+    );
+    assert!(
+        rail_parting.focus_offset_y < -1.0,
+        "WordStar block move must emit a live focus_offset_y slide"
+    );
+    assert!(rail_parting.y_offset_for(1) < -20.0);
+    assert!(rail_parting.y_offset_for(5) > 100.0);
+    assert!((rail_parting.y_offset_for(3) - rail_parting.focus_offset_y).abs() < 0.01);
+}

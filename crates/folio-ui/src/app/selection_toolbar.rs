@@ -116,6 +116,9 @@ impl FolioApp {
     }
 
     pub(super) fn active_window_selection_for_toolbar(&self) -> Option<ActiveSelectionInfo> {
+        if self.is_wordstar_hud_visible() {
+            return None;
+        }
         let pane_id = self.workspace.focused_pane;
         let tab = self.active_tab_model()?;
         self.active_selection_for_toolbar(pane_id, tab)

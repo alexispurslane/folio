@@ -4135,20 +4135,25 @@ fn run_unicode_picker_view_interaction(app: &mut FolioApp, step: usize, query_sl
     let end_off = blocks[target_idx].1.len();
     app.set_active_cursor_and_mark(DocPos::new(target_idx, end_off), None);
 
-    // Open via real Ctrl+. keypress through FolioApp::view().
-    let ctrl_dot = Event::Keyboard(keyboard::Event::KeyPressed {
+    // Open via real Unicode picker hotkey (`Alt+.` in WordStar, `Ctrl+.` in CUA/Emacs).
+    let unicode_mod = if app.settings.keymap_mode == KeymapMode::WordStar {
+        keyboard::Modifiers::ALT
+    } else {
+        keyboard::Modifiers::CTRL
+    };
+    let unicode_hotkey = Event::Keyboard(keyboard::Event::KeyPressed {
         key: keyboard::Key::Character(".".into()),
         modified_key: keyboard::Key::Character(".".into()),
         physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Period),
         location: keyboard::Location::Standard,
-        modifiers: keyboard::Modifiers::CTRL,
+        modifiers: unicode_mod,
         text: None,
         repeat: false,
     });
-    send_key_through_view(app, ctrl_dot);
+    send_key_through_view(app, unicode_hotkey);
     assert!(
         app.active_unicode_picker_snapshot().is_some(),
-        "step {step}: Ctrl+. must open the Unicode picker"
+        "step {step}: Unicode picker hotkey ({unicode_mod:?}+.) must open the Unicode picker"
     );
 
     let (query, expected_glyph) = QUERIES[query_slot % QUERIES.len()];

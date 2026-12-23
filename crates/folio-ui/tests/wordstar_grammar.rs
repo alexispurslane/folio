@@ -259,7 +259,8 @@ fn wordstar_whole_block_promotion_and_mouse_clickable_action_deck() {
     app.set_active_cursor_and_mark(DocPos::new(0, 5), Some(DocPos::new(0, 0)));
     let id0_before = app.inspect_ui_state().active_doc_block_ids[0];
 
-    // Hold Ctrl -> dwell timeout reveals perimeter rails
+    // Hold Ctrl -> dwell timeout reveals perimeter rails and suppresses the CUA floating toolbar
+    // so the top Yellow rail never collides with it.
     let _ = app.update(Message::WordStarCtrlChanged(true));
     let _ = app.update(Message::WordStarDwellTimeout(1));
     let bold_msgs: Vec<Message> = {
@@ -269,6 +270,13 @@ fn wordstar_whole_block_promotion_and_mouse_clickable_action_deck() {
             app.view(),
         );
         assert!(sim.find(iced_test::selector::id(WORDSTAR_HUD_RAILS_ID)).is_ok());
+        assert!(
+            sim.find(iced_test::selector::id(
+                folio_ui::app::SELECTION_LINK_BUTTON_ID
+            ))
+            .is_err(),
+            "floating CUA selection toolbar must stay hidden while WordStar HUD owns perimeter chrome"
+        );
         assert!(sim.find(iced_test::selector::id(WORDSTAR_SLOT_STRIKE_ID)).is_ok());
         assert!(sim.find(iced_test::selector::id(WORDSTAR_SLOT_DUPLICATE_ID)).is_ok());
         assert!(sim.find(iced_test::selector::id(WORDSTAR_SLOT_TURN_INTO_ID)).is_ok());
@@ -305,4 +313,158 @@ fn wordstar_whole_block_promotion_and_mouse_clickable_action_deck() {
     }
     let after = app.inspect_ui_state();
     assert_eq!(after.active_doc_block_ids[1], id0_before);
+}
+
+#[test]
+fn wordstar_chord_table_and_slot_classification_contracts() {
+    // Exhaustive chord-to-slot + ring + selection-gate + slot-partition contract
+    let all_cases: &[(Key, WordStarSlot, bool, bool)] = &[
+        // (key, expected_slot, requires_extended, requires_selection)
+        (Key::Char('e'), WordStarSlot::LineUp, false, false),
+        (Key::Char('x'), WordStarSlot::LineDown, false, false),
+        (Key::Char('s'), WordStarSlot::CharLeft, false, false),
+        (Key::Char('d'), WordStarSlot::CharRight, false, false),
+        (Key::Char('a'), WordStarSlot::WordLeft, true, false),
+        (Key::Char('f'), WordStarSlot::WordRight, true, false),
+        (Key::Char('w'), WordStarSlot::SentencePrev, true, false),
+        (Key::Char('z'), WordStarSlot::SentenceNext, true, false),
+        (Key::Char('r'), WordStarSlot::BlockUp, true, false),
+        (Key::Char('c'), WordStarSlot::BlockDown, true, false),
+        (Key::Char('b'), WordStarSlot::SelBold, false, true),
+        (Key::Char('i'), WordStarSlot::SelItalic, false, true),
+        (Key::Char('u'), WordStarSlot::SelUnderline, false, true),
+        (Key::Char('h'), WordStarSlot::SelStrikethrough, false, true),
+        (Key::Char('k'), WordStarSlot::SelLink, false, true),
+        (Key::Char('y'), WordStarSlot::SelCopy, false, true),
+        (Key::Backspace, WordStarSlot::SelCut, false, true),
+        (Key::Char('p'), WordStarSlot::EditPaste, false, false),
+        (Key::Char(','), WordStarSlot::EditUndo, false, false),
+        (Key::Char('<'), WordStarSlot::EditUndo, false, false),
+        (Key::Char('.'), WordStarSlot::EditRedo, false, false),
+        (Key::Char('>'), WordStarSlot::EditRedo, false, false),
+        (Key::Char('o'), WordStarSlot::BlockMoveUp, false, false),
+        (Key::Char('l'), WordStarSlot::BlockMoveDown, false, false),
+        (Key::Char('j'), WordStarSlot::BlockDuplicate, false, false),
+        (Key::Char('/'), WordStarSlot::BlockTurnInto, false, false),
+        (Key::Char('?'), WordStarSlot::BlockTurnInto, false, false),
+    ];
+
+    for (key, expected_slot, req_ext, req_sel) in all_cases {
+        for ring in [WordStarRingMode::Minimal, WordStarRingMode::Extended] {
+            for has_sel in [false, true] {
+                let allowed = (!*req_ext || ring == WordStarRingMode::Extended)
+                    && (!*req_sel || has_sel);
+                let expected = allowed.then_some(*expected_slot);
+                assert_eq!(
+                    map_wordstar_chord(ring, has_sel, key),
+                    expected,
+                    "chord mismatch for key={key:?} ring={ring:?} has_sel={has_sel}"
+                );
+            }
+        }
+        let expect_motion = matches!(
+            expected_slot,
+            WordStarSlot::LineUp
+                | WordStarSlot::LineDown
+                | WordStarSlot::CharLeft
+                | WordStarSlot::CharRight
+                | WordStarSlot::WordLeft
+                | WordStarSlot::WordRight
+                | WordStarSlot::SentencePrev
+                | WordStarSlot::SentenceNext
+                | WordStarSlot::BlockUp
+                | WordStarSlot::BlockDown
+        );
+        assert_eq!(expected_slot.is_motion(), expect_motion);
+        assert_eq!(expected_slot.is_extended_motion(), *req_ext);
+        assert_eq!(expected_slot.is_selection_verb(), *req_sel);
+    }
+
+    for unmapped in [Key::Char('q'), Key::Char('t'), Key::Char('g'), Key::Char('v'), Key::Tab] {
+        assert_eq!(map_wordstar_chord(WordStarRingMode::Extended, true, &unmapped), None);
+    }
+}
+
+#[test]
+fn wordstar_hud_dwell_state_and_block_promotion_contracts() {
+    use folio_ui::WordStarHudState;
+
+    // 1. WordStarHudState dwell epoch, idempotence, reveal, and dismiss contracts
+    let mut hud = WordStarHudState::default();
+    assert!(!hud.is_visible());
+    assert_eq!(hud.armed_dwell_epoch(), None);
+    assert_eq!(hud.on_ctrl_changed(false), None);
+
+    let ep1 = hud.on_ctrl_changed(true).expect("first Ctrl hold must arm epoch 1");
+    assert_eq!(ep1, 1);
+    assert_eq!(hud.armed_dwell_epoch(), Some(1));
+    assert!(!hud.is_visible());
+    assert_eq!(hud.on_ctrl_changed(true), None, "repeated Ctrl=true must be idempotent");
+
+    hud.on_dwell_timeout(ep1 + 1);
+    assert!(!hud.is_visible(), "stale or mismatched dwell epoch must not reveal HUD");
+    hud.on_dwell_timeout(ep1);
+    assert!(hud.is_visible(), "matching dwell epoch while Ctrl held must reveal HUD");
+    assert_eq!(hud.armed_dwell_epoch(), None, "revealed HUD must not keep dwell timer armed");
+
+    hud.last_fired = Some(WordStarSlot::LineUp);
+    assert_eq!(hud.on_ctrl_changed(false), None);
+    assert!(!hud.is_visible());
+    assert_eq!(hud.last_fired, None);
+
+    let ep2 = hud.on_ctrl_changed(true).expect("second Ctrl hold must advance epoch");
+    assert_eq!(ep2, 2);
+    hud.on_dwell_timeout(ep2);
+    assert!(hud.is_visible());
+    hud.last_fired = Some(WordStarSlot::BlockMoveDown);
+    hud.dismiss();
+    assert!(!hud.is_visible());
+    assert!(!hud.ctrl_held);
+    assert_eq!(hud.last_fired, None);
+    assert_eq!(hud.armed_dwell_epoch(), None);
+
+    // 3. Multi-block promotion, no-selection stability, and partial-tail demotion contracts
+    let doc = DocumentBuffer::from_markdown("First block\n\nSecond block");
+    let mut session = EditorSession::new();
+    let mut selected_blocks = BTreeSet::from([0]);
+    sync_whole_block_selection_promotion(&doc, &session, &mut selected_blocks);
+    assert_eq!(
+        selected_blocks,
+        BTreeSet::from([0]),
+        "no inline selection leaves existing block selection untouched"
+    );
+
+    session.mark = Some(DocPos::new(0, 0));
+    session.cursor = DocPos::new(1, "Second block".len());
+    sync_whole_block_selection_promotion(&doc, &session, &mut selected_blocks);
+    assert_eq!(
+        selected_blocks,
+        BTreeSet::from([0, 1]),
+        "full multi-block span must promote every covered block"
+    );
+
+    session.cursor = DocPos::new(1, 3);
+    sync_whole_block_selection_promotion(&doc, &session, &mut selected_blocks);
+    assert!(
+        selected_blocks.is_empty(),
+        "shrinking end inside second block must demote multi-block selection"
+    );
+
+    session.mark = Some(DocPos::new(0, 2));
+    session.cursor = DocPos::new(1, "Second block".len());
+    sync_whole_block_selection_promotion(&doc, &session, &mut selected_blocks);
+    assert!(
+        selected_blocks.is_empty(),
+        "non-zero start offset must not promote to whole-block selection"
+    );
+
+    // Out-of-bounds selection (e.g. stale cursor after block delete) must clear safely without panic
+    selected_blocks.insert(0);
+    session.mark = Some(DocPos::new(0, 0));
+    session.cursor = DocPos::new(99, 0);
+    sync_whole_block_selection_promotion(&doc, &session, &mut selected_blocks);
+    assert!(
+        selected_blocks.is_empty(),
+        "out-of-bounds selection must clear selected_blocks without panicking"
+    );
 }

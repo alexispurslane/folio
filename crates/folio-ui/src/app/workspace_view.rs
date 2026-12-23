@@ -361,8 +361,10 @@ impl FolioApp {
         visible_videos: &[VisibleVideoRect],
     ) -> Vec<Element<'a, Message>> {
         let mut out = Vec::new();
-        let chrome_blocked =
-            self.drag.is_active() || self.overlay.blocks_hover_chrome() || self.input.shift_held;
+        let chrome_blocked = self.drag.is_active()
+            || self.overlay.blocks_hover_chrome()
+            || self.input.shift_held
+            || self.is_wordstar_hud_visible();
         if chrome_blocked {
             return out;
         }
@@ -869,7 +871,10 @@ impl FolioApp {
         pane_id: PaneId,
         active_tab: Option<&'a LiveTabModel>,
     ) -> Option<Element<'a, Message>> {
-        if self.drag.is_active() || self.overlay.blocks_drag_gripper() {
+        if self.drag.is_active()
+            || self.overlay.blocks_drag_gripper()
+            || self.is_wordstar_hud_visible()
+        {
             return None;
         }
         let (hp, cached_hb) = self.hover.block?;

@@ -1278,8 +1278,22 @@ fn inline_slash_uses_unified_grid_dropdowns_and_fuzzy_list() {
     let id_before = app.inspect_ui_state().active_doc_block_ids[target];
 
     // Given an empty paragraph, When the user types bare `/`,
-    // Then the inline popup renders the shared 2-column grid with Heading/Alert/Script dropdowns.
+    // Then the inline popup renders the shared 2-column grid with Heading/Alert/Script dropdowns
+    // and Down-arrow steps by one full 2-column grid row (0 -> 2).
     app.dispatch_editor_key_stroke(folio_core::KeyStroke::plain('/'));
+    assert_eq!(
+        app.active_autocomplete_snapshot().map(|s| s.0),
+        Some(0)
+    );
+    let _ = app.update(Message::Document(folio_ui::DocumentSignal::AutocompleteMove {
+        pane_id: pane.0,
+        delta: 1,
+    }));
+    assert_eq!(
+        app.active_autocomplete_snapshot().map(|s| s.0),
+        Some(2),
+        "Down arrow on empty inline `/` grid must step by one 2-column row (0 -> 2)"
+    );
     let msgs: Vec<Message> = {
         let mut sim = Simulator::with_size(
             iced::Settings::default(),
