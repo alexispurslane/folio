@@ -116,6 +116,10 @@ pub enum WorkerEvent {
     PlatformSurroundingEditsReady,
     PlatformBackPressed,
     PlatformSafeInsetsChanged(crate::platform::SafeInsets),
+    PlatformClipboardMetaChanged {
+        has_text: bool,
+        external_changed: bool,
+    },
     ExternalBytesOpened { name: String, bytes: Vec<u8> },
 }
 
@@ -226,6 +230,7 @@ struct CoalesceSlots {
     surrounding_edits_idx: Option<usize>,
     platform_back_idx: Option<usize>,
     safe_insets_idx: Option<usize>,
+    clipboard_meta_idx: Option<usize>,
 }
 
 impl CoalesceSlots {
@@ -266,20 +271,27 @@ impl CoalesceSlots {
         }
     }
 
-    fn push(&mut self, ev: WorkerEvent) {
+    fn push_clipboard_meta(&mut self, has_text: bool, external_changed: bool) {
+        if let Some(idx) = self.clipboard_meta_idx {
+            if let Some(WorkerEvent::PlatformClipboardMetaChanged {
+                has_text: existing_has,
+                external_changed: existing_ext,
+            }) = &mut self.out[idx]
+            {
+                *existing_has = has_text;
+                *existing_ext = external_changed || (has_text && *existing_ext);
+            }
+            return;
+        }
+        self.clipboard_meta_idx = Some(self.out.len());
+        self.out.push(Some(WorkerEvent::PlatformClipboardMetaChanged {
+            has_text,
+            external_changed,
+        }));
+    }
+
+    fn push_platform_event(&mut self, ev: WorkerEvent) {
         match ev {
-            WorkerEvent::WritebackReady => {
-                if self.writeback_idx.is_none() {
-                    self.writeback_idx = Some(self.out.len());
-                    self.out.push(Some(WorkerEvent::WritebackReady));
-                }
-            }
-            WorkerEvent::SystemFontsReady => {
-                if self.system_fonts_idx.is_none() {
-                    self.system_fonts_idx = Some(self.out.len());
-                    self.out.push(Some(WorkerEvent::SystemFontsReady));
-                }
-            }
             WorkerEvent::PlatformSurroundingEditsReady => {
                 if self.surrounding_edits_idx.is_none() {
                     self.surrounding_edits_idx = Some(self.out.len());
@@ -302,6 +314,32 @@ impl CoalesceSlots {
                         .push(Some(WorkerEvent::PlatformSafeInsetsChanged(insets)));
                 }
             }
+            WorkerEvent::PlatformClipboardMetaChanged {
+                has_text,
+                external_changed,
+            } => self.push_clipboard_meta(has_text, external_changed),
+            other => self.out.push(Some(other)),
+        }
+    }
+
+    fn push(&mut self, ev: WorkerEvent) {
+        match ev {
+            WorkerEvent::WritebackReady => {
+                if self.writeback_idx.is_none() {
+                    self.writeback_idx = Some(self.out.len());
+                    self.out.push(Some(WorkerEvent::WritebackReady));
+                }
+            }
+            WorkerEvent::SystemFontsReady => {
+                if self.system_fonts_idx.is_none() {
+                    self.system_fonts_idx = Some(self.out.len());
+                    self.out.push(Some(WorkerEvent::SystemFontsReady));
+                }
+            }
+            ev @ (WorkerEvent::PlatformSurroundingEditsReady
+            | WorkerEvent::PlatformBackPressed
+            | WorkerEvent::PlatformSafeInsetsChanged(_)
+            | WorkerEvent::PlatformClipboardMetaChanged { .. }) => self.push_platform_event(ev),
             WorkerEvent::CitationsUpdated {
                 doc_id,
                 labels_changed,

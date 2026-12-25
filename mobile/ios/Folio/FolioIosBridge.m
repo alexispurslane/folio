@@ -1013,6 +1013,11 @@ static UIViewController * _Nullable folio_top_presenter(UIWindow * _Nullable win
 
 @end
 
+#pragma mark - Clipboard metadata tracking (zero iOS 16+ paste banners)
+
+static NSInteger gLastWrittenChangeCount = -1;
+static BOOL gHasWrittenClipboard = NO;
+
 #pragma mark - FolioIosBridgeController
 
 typedef NS_ENUM(NSInteger, FolioPickerMode) {
@@ -1026,6 +1031,7 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
 - (void)installObservers;
 - (void)handleSceneConnected:(UIWindowScene *)windowScene delegate:(id<UIWindowSceneDelegate>)delegate;
 - (void)handleSceneDidBecomeActive:(UIWindowScene *)windowScene;
+- (void)notifyClipboardMeta;
 - (void)deliverExternalFileURL:(NSURL *)url;
 - (void)handleImeEnabled:(BOOL)enabled purpose:(int32_t)purpose rect:(CGRect)rect;
 - (void)handleSurroundingActive:(BOOL)active
@@ -1189,7 +1195,20 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
     [self adoptWinitWindowIntoActiveScene];
     [self attachToHostWindowIfNeeded];
     [self pushSafeInsetsForce:NO];
+    [self notifyClipboardMeta];
     [self triggerRedraw];
+}
+
+- (void)notifyClipboardMeta {
+    UIPasteboard *pb = [UIPasteboard generalPasteboard];
+    BOOL hasStrings = pb.hasStrings;
+    NSInteger cc = pb.changeCount;
+    BOOL externalChanged = !gHasWrittenClipboard || (cc != gLastWrittenChangeCount);
+    if (!hasStrings || externalChanged) {
+        gHasWrittenClipboard = NO;
+        gLastWrittenChangeCount = -1;
+    }
+    folio_ios_on_clipboard_meta_changed(hasStrings ? true : false, externalChanged ? true : false);
 }
 
 - (BOOL)attachToHostWindowIfNeeded {
@@ -1236,6 +1255,7 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
     }
 
     [self pushSafeInsetsForce:YES];
+    [self notifyClipboardMeta];
     [self triggerRedraw];
 
     if (_desiredImeEnabled) {
@@ -1281,6 +1301,7 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
     (void)note;
     [self attachToHostWindowIfNeeded];
     [self pushSafeInsetsForce:NO];
+    [self notifyClipboardMeta];
     [self triggerRedraw];
 }
 
@@ -1713,7 +1734,10 @@ static void host_clipboard_write(const char *utf8_text) {
         text = @"";
     }
     folio_run_on_main(^{
-        [UIPasteboard generalPasteboard].string = text;
+        UIPasteboard *pb = [UIPasteboard generalPasteboard];
+        pb.string = text;
+        gLastWrittenChangeCount = pb.changeCount;
+        gHasWrittenClipboard = (text.length > 0);
     });
 }
 

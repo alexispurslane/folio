@@ -6,7 +6,7 @@ use folio_core::{DocPos, DocumentBuffer, DocumentIndexHub, KeymapMode, SharedDoc
 use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::{FontLibrary, Rect};
 use folio_ui::app::{
-    FolioBootConfig, LeftDrawer, MULTI_BLOCK_GRIPPER_ID, MULTI_BLOCK_MENU_BUTTON_ID,
+    ClipboardKind, FolioBootConfig, LeftDrawer, MULTI_BLOCK_GRIPPER_ID, MULTI_BLOCK_MENU_BUTTON_ID,
     MULTI_BLOCK_SELECTION_PILL_ID, Message, SELECTION_BOLD_BUTTON_ID, SELECTION_COPY_BUTTON_ID,
     SELECTION_CUT_BUTTON_ID, SELECTION_LINK_BUTTON_ID, SELECTION_PASTE_BUTTON_ID,
     SELECTION_TOOLBAR_ID,
@@ -1339,8 +1339,9 @@ fn touch_selection_crosses_blocks_partially_with_handles_and_clipboard_toolbar()
     assert_eq!(sel.end.block, 1);
     assert!(sel.end.offset > 0 && sel.end.offset < "Beta three four".len());
 
-    // 2. Both teardrop handles render, SelectionToolbar offers Copy/Cut/Paste without Bold/Link,
-    // and tapping Copy copies the cross-block text cleanly.
+    // 2. Both teardrop handles render, SelectionToolbar offers Copy/Cut without Bold/Link (and
+    //    hides Paste while clipboard is Empty), then tapping Copy copies the cross-block text and
+    //    reveals the Paste button cleanly.
     let frame_cross = app.render_pane_frame(pid, vp_w, vp_h).expect("frame_cross");
     assert!(frame_cross.selection_handles.is_some());
     {
@@ -1348,7 +1349,10 @@ fn touch_selection_crosses_blocks_partially_with_handles_and_clipboard_toolbar()
         assert!(sim.find(selector::id(SELECTION_TOOLBAR_ID)).is_ok());
         assert!(sim.find(selector::id(SELECTION_COPY_BUTTON_ID)).is_ok());
         assert!(sim.find(selector::id(SELECTION_CUT_BUTTON_ID)).is_ok());
-        assert!(sim.find(selector::id(SELECTION_PASTE_BUTTON_ID)).is_ok());
+        assert!(
+            sim.find(selector::id(SELECTION_PASTE_BUTTON_ID)).is_err(),
+            "Paste button must be hidden while clipboard is Empty"
+        );
         assert!(sim.find(selector::id(SELECTION_BOLD_BUTTON_ID)).is_err());
         assert!(sim.find(selector::id(SELECTION_LINK_BUTTON_ID)).is_err());
     }
@@ -1360,6 +1364,16 @@ fn touch_selection_crosses_blocks_partially_with_handles_and_clipboard_toolbar()
         copied.starts_with("one two\n") && copied.contains('B'),
         "copying partial cross-block selection must preserve both blocks' selected text, got {copied:?}"
     );
+    assert_eq!(app.clipboard_kind(), ClipboardKind::Text);
+    app.set_active_cursor_and_mark(sel.end, Some(sel.start));
+    let _ = app.render_pane_frame(pid, vp_w, vp_h);
+    {
+        let mut sim = Simulator::with_size(IcedSettings::default(), Size::new(vp_w, vp_h), app.view());
+        assert!(
+            sim.find(selector::id(SELECTION_PASTE_BUTTON_ID)).is_ok(),
+            "Paste button must appear once text is copied to clipboard"
+        );
+    }
 
     // 3. Cross-block selection ending at offset 0 of Block 1 must still emit both touch handles.
     app.set_active_cursor_and_mark(DocPos::new(1, 0), Some(DocPos::new(0, 6)));
@@ -1477,9 +1491,10 @@ fn touch_selection_promotes_only_when_every_intersecting_block_is_fully_selected
         assert!(sim.find("Delete").is_ok());
     }
     let _ = app.update(Message::BlockMenuCopy(pid, 2));
-    assert_eq!(
-        app.active_tab_kill_ring().first().map(String::as_str),
-        Some("Alpha one two\n\nBeta three four\n\nGamma five six")
+    assert_eq!(app.clipboard_kind(), ClipboardKind::Blocks { count: 3 });
+    assert!(
+        app.active_tab_kill_ring().is_empty(),
+        "whole-block BlockMenuCopy must not pollute the inline kill ring"
     );
 
     // 5. Dragging Start handle upward from the end of Block 1 promotes to {0, 1} at offset 0 of

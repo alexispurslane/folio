@@ -587,7 +587,7 @@ impl FolioApp {
             media: MediaState::default(),
             font_preview_lru: crate::font_preview::FontPreviewCache::new(),
             block_picker_ranked_cache: Vec::new(),
-            copied_blocks: None,
+            clipboard: super::ClipboardTracker::new(),
             transclusion_targets: HashMap::new(),
             external_disk_conflicts: HashMap::new(),
             dismissed_disk_conflicts: HashMap::new(),
@@ -754,12 +754,13 @@ impl FolioApp {
             );
         }
 
-        // Accept OS file drops and observe window open, resize, and DPI scale-factor changes.
+        // Accept OS file drops and observe window open, focus, resize, and DPI scale-factor changes.
         subs.push(event::listen_with(|ev, _status, id| match ev {
             Event::Window(window::Event::FileDropped(path)) => Some(Message::FileDropped(path)),
             Event::Window(window::Event::Opened { size, .. }) => {
                 Some(Message::WindowOpened(id, size))
             }
+            Event::Window(window::Event::Focused) => Some(Message::WindowFocused),
             Event::Window(window::Event::Resized(size)) => Some(Message::WindowResized(size)),
             Event::Window(window::Event::Rescaled(scale)) => {
                 Some(Message::WindowScaleFactorObserved(scale))

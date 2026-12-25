@@ -369,7 +369,7 @@ impl FolioApp {
         {
             col = col
                 .push(block_sheet_icon_action(
-                    icons::CLIPBOARD_PASTE_SVG,
+                    icons::PASTE_BLOCKS_BELOW_SVG,
                     kit::MenuActionRowSpec {
                         id: Some(INSERT_PICKER_PASTE_BUTTON_ID),
                         leading: None,
@@ -537,6 +537,7 @@ impl FolioApp {
 
 pub const BLOCK_MENU_COPY_ID: &str = "block-menu-copy";
 pub const BLOCK_MENU_CUT_ID: &str = "block-menu-cut";
+pub const BLOCK_MENU_PASTE_BELOW_ID: &str = "block-menu-paste-below";
 pub const BLOCK_MENU_DUPLICATE_ID: &str = "block-menu-duplicate";
 pub const BLOCK_MENU_DELETE_ID: &str = "block-menu-delete";
 pub const BLOCK_MENU_DUAL_DIALOGUE_TOGGLE_ID: &str = "block-menu-dual-dialogue-toggle";
@@ -761,7 +762,7 @@ impl FolioApp {
         let push_action = |col: iced::widget::Column<'a, Message>,
                            icon_bytes: &'static [u8],
                            id: Option<&'static str>,
-                           label: &'static str,
+                           label: &str,
                            text_color: Option<[f32; 4]>,
                            msg: Message| {
             col.push(block_sheet_icon_action(
@@ -795,6 +796,25 @@ impl FolioApp {
                 None,
                 Message::BlockMenuCut(menu.pane_id, menu.block_idx),
             );
+        }
+        if let super::ClipboardKind::Blocks { count } = self.clipboard.kind() {
+            let last_target = self
+                .workspace
+                .active_tab_of(menu.pane_id)
+                .and_then(|e| self.tab_models.get(&e.tab_id))
+                .and_then(|t| t.selected_blocks.last().copied())
+                .unwrap_or(menu.block_idx);
+            let label = super::clipboard_state::block_action_below_label("Paste", count);
+            actions_col = push_action(
+                actions_col,
+                icons::PASTE_BLOCKS_BELOW_SVG,
+                Some(BLOCK_MENU_PASTE_BELOW_ID),
+                &label,
+                None,
+                Message::PasteBlocksBelow(menu.pane_id, last_target + 1),
+            );
+        }
+        if !is_sole_metadata {
             actions_col = push_action(
                 actions_col,
                 icons::COPY_PLUS_SVG,
@@ -936,10 +956,15 @@ impl FolioApp {
         let (_, _, _, _, row_offset_y) = flag_menu_meta(sub_kind);
         let dual_shift = if summary.show_dual_dialogue { 28.0 } else { 0.0 };
         let multi_shift = if summary.selected_count > 1 { 28.0 } else { 0.0 };
+        let paste_shift = if self.clipboard.kind().shows_paste_blocks_below() {
+            28.0
+        } else {
+            0.0
+        };
         let top_pad = if self.responsive_metrics().is_short_height() {
             0.0
         } else {
-            row_offset_y + dual_shift + multi_shift
+            row_offset_y + dual_shift + multi_shift + paste_shift
         };
         let sub_col = self.build_block_menu_flag_actions(menu, sub_kind, &summary);
         container(crate::motion_widgets::touch_opaque(
@@ -1043,7 +1068,10 @@ impl FolioApp {
                     KeymapMode::Cua => "Ctrl+V",
                     KeymapMode::WordStar => "Ctrl+P",
                 },
-                Some(Message::ContextPaste),
+                self.clipboard
+                    .kind()
+                    .shows_inline_paste()
+                    .then_some(Message::ContextPaste),
             ))
             .push(menu_item(
                 "Select All",

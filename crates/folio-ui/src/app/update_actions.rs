@@ -189,9 +189,16 @@ impl FolioApp {
                 Task::none()
             }
             Message::CopyFirefoxAuthUrl => {
-                if let Some(ref pending) = self.citations_ui.cloud_sync.pending_fxa {
+                if let Some(auth_url) = self
+                    .citations_ui
+                    .cloud_sync
+                    .pending_fxa
+                    .as_ref()
+                    .map(|p| p.auth_url.clone())
+                {
                     self.status_toast = "Copied Mozilla Accounts sign-in URL".into();
-                    return clipboard::write(pending.auth_url.clone());
+                    self.clipboard.record_text_copy(&auth_url);
+                    return clipboard::write(auth_url);
                 }
                 Task::none()
             }

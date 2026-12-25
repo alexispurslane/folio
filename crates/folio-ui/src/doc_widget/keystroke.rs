@@ -2,7 +2,6 @@
 
 use super::geometry::{
     VerticalMove, check_trigger, is_buffer_mutating_command, move_visual_vertical_in_tab,
-    selected_blocks_to_markdown,
 };
 use super::{LiveTabModel, SharedRenderServices};
 use crate::app::AutocompleteTrigger;
@@ -30,6 +29,15 @@ impl DocumentMutationInfo {
     }
 }
 
+pub(crate) enum KeyStrokeClipboard {
+    None,
+    Text(String),
+    Blocks {
+        blocks: Vec<BlockData>,
+        markdown: String,
+    },
+}
+
 pub(crate) struct KeyStrokeEnv<'a> {
     pub(crate) services: &'a SharedRenderServices,
     pub(crate) typo: &'a TypographyConfig,
@@ -39,12 +47,16 @@ pub(crate) struct KeyStrokeEnv<'a> {
     pub(crate) typewriter_scroll: bool,
     pub(crate) writing: crate::settings::WritingBehaviorSettings,
     pub(crate) external_clipboard: Option<String>,
-    pub(crate) clipboard_write: Option<String>,
+    pub(crate) clipboard_write: KeyStrokeClipboard,
 }
 
 impl KeyStrokeEnv<'_> {
-    fn write_clipboard(&mut self, text: String) {
-        self.clipboard_write = Some(text);
+    fn write_text_clipboard(&mut self, text: String) {
+        self.clipboard_write = KeyStrokeClipboard::Text(text);
+    }
+
+    fn write_blocks_clipboard(&mut self, blocks: Vec<BlockData>, markdown: String) {
+        self.clipboard_write = KeyStrokeClipboard::Blocks { blocks, markdown };
     }
 }
 
@@ -60,7 +72,7 @@ pub(crate) struct KeyStrokeMutationSummary {
     pub(crate) trigger_update: Option<Option<AutocompleteTrigger>>,
     pub(crate) caret_rect: Rect,
     pub(crate) selection_changed: bool,
-    pub(crate) clipboard_write: Option<String>,
+    pub(crate) clipboard_write: KeyStrokeClipboard,
 }
 
 pub(crate) enum KeyStrokeResult {
@@ -301,7 +313,7 @@ pub(crate) fn execute_key_stroke(
             trigger_update,
             caret_rect: tab.current_caret_rect(),
             selection_changed: tab.session.selection() != prev_selection,
-            clipboard_write: env.clipboard_write.take(),
+            clipboard_write: std::mem::replace(&mut env.clipboard_write, KeyStrokeClipboard::None),
         })
     })
 }
@@ -532,15 +544,13 @@ fn handle_block_selection_outcome(
             true
         }
         KeyOutcome::Command(EditorCommand::CopyRegion) => {
-            let md = selected_blocks_to_markdown(doc, &indices);
-            tab.session.kill_ring.push(md.clone(), false, false);
-            env.write_clipboard(md);
+            let (blocks, md) = crate::app::capture_blocks_from_doc(doc, &indices);
+            env.write_blocks_clipboard(blocks, md);
             false
         }
         KeyOutcome::Command(EditorCommand::KillRegion) => {
-            let md = selected_blocks_to_markdown(doc, &indices);
-            tab.session.kill_ring.push(md.clone(), false, false);
-            env.write_clipboard(md);
+            let (blocks, md) = crate::app::capture_blocks_from_doc(doc, &indices);
+            env.write_blocks_clipboard(blocks, md);
             let cur = tab.session.cursor;
             let out = doc.delete_blocks(&indices, cur);
             tab.session.cursor = out.new_cursor;
@@ -571,7 +581,7 @@ fn execute_editor_command(
     match tab.session.execute(doc, cmd) {
         CommandEffect::Handled => None,
         CommandEffect::CopiedToClipboard(copied) => {
-            env.write_clipboard(copied);
+            env.write_text_clipboard(copied);
             None
         }
         CommandEffect::AppAction(action) => Some(action),

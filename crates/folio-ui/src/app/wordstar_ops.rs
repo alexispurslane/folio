@@ -12,7 +12,7 @@ use folio_core::{
     DocPos, EditOrigin, EditorCommand, InlineFormatKind, Key, KeyStroke, KeymapMode, Modifiers,
 };
 use iced::futures::{Stream, stream};
-use iced::{Task, clipboard};
+use iced::Task;
 use crate::platform::{Duration, sleep};
 
 /// Subscription identity key for the one-shot 180 ms WordStar dwell deadline timer.
@@ -290,7 +290,7 @@ impl FolioApp {
             }
             WordStarSlot::SelCopy => self.run_wordstar_copy(pane_id),
             WordStarSlot::SelCut => self.run_wordstar_cut(pane_id),
-            WordStarSlot::EditPaste => self.dispatch_update(Message::ContextPaste),
+            WordStarSlot::EditPaste => self.run_wordstar_paste(pane_id),
             WordStarSlot::EditUndo => self.dispatch_update(Message::ContextUndo),
             WordStarSlot::EditRedo => self.dispatch_update(Message::ContextRedo),
             WordStarSlot::BlockMoveUp => self.run_wordstar_block_move(pane_id, false),
@@ -422,18 +422,8 @@ impl FolioApp {
         else {
             return Task::none();
         };
-        if !tab.selected_blocks.is_empty() {
-            let indices: Vec<usize> = tab.selected_blocks.iter().copied().collect();
-            let md = tab.doc.read(|doc| {
-                indices
-                    .iter()
-                    .filter(|&&i| i < doc.block_count())
-                    .map(|&i| doc.block_text(i).into_owned())
-                    .collect::<Vec<_>>()
-                    .join("\n\n")
-            });
-            let first = *indices.first().unwrap_or(&0);
-            let last = *indices.last().unwrap_or(&first);
+        if let (Some(&first), Some(&last)) = (tab.selected_blocks.first(), tab.selected_blocks.last())
+        {
             self.motion.trigger_range_flash(
                 pane_id.0,
                 crate::render_list::FlashScope::WholeBlocks {
@@ -442,11 +432,7 @@ impl FolioApp {
                 },
                 crate::render_list::FlashKind::ActionChange,
             );
-            return if md.is_empty() {
-                Task::none()
-            } else {
-                clipboard::write(md)
-            };
+            return self.dispatch_update(Message::BlockMenuCopy(pane_id, first));
         }
         if let Some(sel) = tab.session.selection() {
             let scope = if sel.start.block == sel.end.block {
@@ -478,9 +464,27 @@ impl FolioApp {
             .and_then(|e| self.tab_models.get(&e.tab_id))
             .and_then(|tab| tab.selected_blocks.first().copied());
         if let Some(first_blk) = block_idx {
-            return self.dispatch_update(Message::BlockMenuDelete(pane_id, first_blk));
+            return self.dispatch_update(Message::BlockMenuCut(pane_id, first_blk));
         }
         self.dispatch_update(Message::ContextCut)
+    }
+
+    fn run_wordstar_paste(&mut self, pane_id: PaneId) -> Task<Message> {
+        if let Some(payload) = self.clipboard.resolve_paste_blocks_only() {
+            let insert_at = self
+                .workspace
+                .active_tab_of(pane_id)
+                .and_then(|e| self.tab_models.get(&e.tab_id))
+                .map_or(0, |tab| {
+                    tab.selected_blocks
+                        .last()
+                        .copied()
+                        .unwrap_or(tab.session.cursor.block)
+                        + 1
+                });
+            return self.commit_paste_blocks_payload(pane_id, insert_at, payload, true);
+        }
+        self.dispatch_update(Message::ContextPaste)
     }
 
     fn run_wordstar_block_move(&mut self, pane_id: PaneId, down: bool) -> Task<Message> {

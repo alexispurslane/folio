@@ -5,11 +5,11 @@
 use crate::app::run_mobile_app;
 use crate::platform::{
     MobileAppDirs, NativeImeUiSnapshot, PlatformHostCallbacks, SafeInsets, deliver_back_pressed,
-    deliver_external_bytes, deliver_picked_file, deliver_safe_insets, load_mobile_services,
-    push_ime_commit, push_ime_preedit, push_surrounding_insert_paragraph_break,
-    push_surrounding_merge_prev, push_surrounding_replace, set_host_callbacks,
-    set_mobile_app_dirs, surrounding_snapshot_json, update_native_ime_enabled,
-    update_native_ime_rect,
+    deliver_clipboard_meta_changed, deliver_external_bytes, deliver_picked_file,
+    deliver_safe_insets, load_mobile_services, push_ime_commit, push_ime_preedit,
+    push_surrounding_insert_paragraph_break, push_surrounding_merge_prev,
+    push_surrounding_replace, set_host_callbacks, set_mobile_app_dirs, surrounding_snapshot_json,
+    update_native_ime_enabled, update_native_ime_rect,
 };
 use iced_winit::clipboard::{HostClipboardBackend, set_host_clipboard_backend};
 use iced_winit::core::input_method::Purpose;
@@ -473,6 +473,19 @@ pub extern "system" fn Java_dev_alexispurslane_folio_MainActivity_nativeGetSurro
             JString::from_str(env, surrounding_snapshot_json())
         })
         .resolve::<LogErrorAndDefault>()
+}
+
+/// Delivers privacy-safe Android clipboard presence/change metadata without reading clip text.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_alexispurslane_folio_MainActivity_nativeOnClipboardMetaChanged<
+    'local,
+>(
+    _unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    has_text: jboolean,
+    external_changed: jboolean,
+) {
+    deliver_clipboard_meta_changed(has_text, external_changed);
 }
 
 /// Handles Android hardware/gesture Back press, returning `true` when Folio consumed the event.

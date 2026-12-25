@@ -55,6 +55,7 @@ void folio_ios_on_safe_insets(
     double left,
     double ime_bottom
 );
+void folio_ios_on_clipboard_meta_changed(bool has_text, bool external_changed);
 void folio_ios_on_surrounding_replace(
     uintptr_t delete_before_chars,
     uintptr_t delete_after_chars,

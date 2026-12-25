@@ -8,14 +8,15 @@ use folio_core::{BlockType, DocPos};
 use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::FontLibrary;
 use folio_ui::app::{
-    FolioBootConfig, LeftDrawer, Message, RightDrawer, SETTINGS_FIREFOX_STATUS_ID, SettingsTab,
-    ThemeChoice, WorkerEvent,
+    ClipboardKind as FolioClipboardKind, FolioBootConfig, INSERT_PICKER_PASTE_BUTTON_ID,
+    LeftDrawer, Message, RightDrawer, SETTINGS_FIREFOX_STATUS_ID, SettingsTab, ThemeChoice,
+    WorkerEvent,
 };
 use folio_ui::platform::{
     MobileAppDirs, PlatformHostCallbacks, SafeInsets, clear_host_callbacks, clear_mobile_app_dirs,
     default_cache_dir, default_config_dir, default_data_dir, default_documents_dir,
-    set_host_callbacks, set_mobile_app_dirs, surrounding_snapshot_json, uses_host_file_picker,
-    uses_virtual_ime,
+    deliver_clipboard_meta_changed, set_host_callbacks, set_mobile_app_dirs,
+    surrounding_snapshot_json, uses_host_file_picker, uses_virtual_ime,
 };
 use folio_ui::{FolioApp, PaperTheme};
 use iced::Size;
@@ -1041,4 +1042,47 @@ fn regression_non_redraw_event_batch_never_disables_focused_text_input_ime() {
         *backend.enabled_calls.lock().unwrap(),
         vec![(true, input_method::Purpose::Normal)]
     );
+}
+
+#[test]
+fn platform_clipboard_meta_hooks_drive_clipboard_kind_without_eager_reads() {
+    let _lock = lock_global_platform_hooks();
+    let _guard = HookCleanupGuard;
+
+    let (_dir, mut app) = boot_app_with_text("# Heading\n\nBody paragraph.");
+    let pane = app.workspace.focused_pane;
+    assert_eq!(app.clipboard_kind(), FolioClipboardKind::Empty);
+
+    // 1. Mobile/web external clipboard change sets ExternalUnknown (inline Paste shown, Paste
+    //    blocks below hidden) without reading OS clipboard text.
+    deliver_clipboard_meta_changed(true, true);
+    let _ = app.update(Message::Worker(WorkerEvent::PlatformClipboardMetaChanged {
+        has_text: true,
+        external_changed: true,
+    }));
+    assert_eq!(app.clipboard_kind(), FolioClipboardKind::ExternalUnknown);
+    assert!(app.clipboard_kind().shows_inline_paste());
+    assert!(!app.clipboard_kind().shows_paste_blocks_below());
+
+    // InsertPicker offers deferred "Paste clipboard as blocks" when ExternalUnknown.
+    let _ = app.update(Message::OpenInsertPicker(pane, 2, 120.0, 200.0));
+    assert!(sim_has_id(&app, Size::new(390.0, 844.0), INSERT_PICKER_PASTE_BUTTON_ID));
+    assert!(sim_has_text(&app, Size::new(390.0, 844.0), "Paste clipboard as blocks"));
+    let _ = app.update(Message::DismissOverlay);
+
+    // 2. Copying a block sets Blocks { count: 1 }; unchanged platform meta (true, false) preserves it!
+    let _ = app.update(Message::BlockMenuCopy(pane, 0));
+    assert_eq!(app.clipboard_kind(), FolioClipboardKind::Blocks { count: 1 });
+    let _ = app.update(Message::Worker(WorkerEvent::PlatformClipboardMetaChanged {
+        has_text: true,
+        external_changed: false,
+    }));
+    assert_eq!(app.clipboard_kind(), FolioClipboardKind::Blocks { count: 1 });
+
+    // 3. Clearing clipboard externally (false, true) resets to Empty.
+    let _ = app.update(Message::Worker(WorkerEvent::PlatformClipboardMetaChanged {
+        has_text: false,
+        external_changed: true,
+    }));
+    assert_eq!(app.clipboard_kind(), FolioClipboardKind::Empty);
 }

@@ -37,8 +37,8 @@ pub(crate) use geometry::{
     HitTestPoint, check_trigger, is_buffer_mutating_command, selected_blocks_to_markdown,
 };
 pub(crate) use keystroke::{
-    KeyStrokeEnv, KeyStrokeResult, accept_active_word_ghost_in_tab, execute_key_stroke,
-    insert_literal_text_at_cursor, insert_typed_text_at_cursor,
+    KeyStrokeClipboard, KeyStrokeEnv, KeyStrokeResult, accept_active_word_ghost_in_tab,
+    execute_key_stroke, insert_literal_text_at_cursor, insert_typed_text_at_cursor,
 };
 pub(crate) use pointer::{
     LeftReleaseOutcome, PointerDragEvent, PointerEnv, TouchHandleDragEndOutcome, apply_drag_move,

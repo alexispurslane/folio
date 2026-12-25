@@ -10,6 +10,7 @@ mod block_export;
 mod boot;
 mod citation_editor_view;
 mod citations_ops;
+mod clipboard_state;
 mod close_confirm_ops;
 mod doc_export;
 mod doc_signals;
@@ -76,6 +77,8 @@ pub use boot::run_web_app;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub use boot::run_mobile_app;
 pub use boot::{CliAction, cli_usage, parse_cli_args, run, run_with_paths};
+pub use clipboard_state::{ClipboardKind, ClipboardTracker, block_type_accepts_inline_paste};
+pub(crate) use clipboard_state::capture_blocks_from_doc;
 pub use close_confirm_ops::{
     PendingCloseAction, SaveAsPickerOverride, UNSAVED_CHANGES_DIALOG_ID, UNSAVED_DIALOG_CANCEL_ID,
     UNSAVED_DIALOG_DISCARD_ID, UNSAVED_DIALOG_SAVE_ID, UnsavedChangesDialogState,
@@ -146,9 +149,9 @@ pub use margin_comments::{
 };
 pub use overlays::{
     BLOCK_MENU_COPY_ID, BLOCK_MENU_CUT_ID, BLOCK_MENU_DELETE_ID,
-    BLOCK_MENU_DUAL_DIALOGUE_TOGGLE_ID, BLOCK_MENU_DUPLICATE_ID, CONVERT_METADATA_CONFIRM_NO_ID,
-    CONVERT_METADATA_CONFIRM_POPUP_ID, CONVERT_METADATA_CONFIRM_YES_ID,
-    INSERT_PICKER_PASTE_BUTTON_ID,
+    BLOCK_MENU_DUAL_DIALOGUE_TOGGLE_ID, BLOCK_MENU_DUPLICATE_ID, BLOCK_MENU_PASTE_BELOW_ID,
+    CONVERT_METADATA_CONFIRM_NO_ID, CONVERT_METADATA_CONFIRM_POPUP_ID,
+    CONVERT_METADATA_CONFIRM_YES_ID, INSERT_PICKER_PASTE_BUTTON_ID,
 };
 pub use crate::render_list::{
     MetadataCardSections, document_metadata_card_height_px, resolve_metadata_card_sections,
@@ -344,13 +347,6 @@ pub(super) enum BlockPickerMode {
     Convert { block_idx: usize },
 }
 
-/// Structured blocks and Markdown captured by `BlockMenu` Copy or Cut for lossless pasting.
-#[derive(Debug, Clone)]
-pub(super) struct CopiedBlocksClipboard {
-    pub(super) blocks: Vec<folio_core::BlockData>,
-    pub(super) markdown: String,
-}
-
 /// Floating block-type popover opened from a hover `+` bar (`Insert`) or `Ctrl+/` (`Convert`).
 #[derive(Debug, Clone)]
 pub(super) struct InsertPickerState {
@@ -502,7 +498,7 @@ pub struct FolioApp {
     pub(super) media: MediaState,
     pub(super) font_preview_lru: FontPreviewCache,
     pub(super) block_picker_ranked_cache: Vec<folio_core::BlockType>,
-    pub(super) copied_blocks: Option<CopiedBlocksClipboard>,
+    pub(super) clipboard: ClipboardTracker,
     pub(super) transclusion_targets: HashMap<PathBuf, app_state::BackgroundTransclusionTarget>,
     pub(super) external_disk_conflicts: HashMap<PathBuf, file_sync_ops::ExternalDiskConflict>,
     pub(super) dismissed_disk_conflicts: HashMap<PathBuf, String>,
@@ -536,6 +532,13 @@ impl FolioApp {
     pub fn check_state_invariants(&self) {
         debug_assert_eq!(self.typo, self.settings.to_typography_config());
         debug_assert!(self.chrome.safe_insets.is_valid());
+        self.clipboard.check_invariants();
+    }
+
+    /// Returns the authoritative semantic kind of Folio's clipboard.
+    #[must_use]
+    pub fn clipboard_kind(&self) -> ClipboardKind {
+        self.clipboard.kind()
     }
 
     /// Returns the active background spell `Fix All` progress state, if any.

@@ -677,7 +677,8 @@ impl FolioApp {
                 let had_prefix = tab.keymap.pending_prefix();
                 let outcome = tab.keymap.dispatch(stroke);
                 let now_prefix = tab.keymap.pending_prefix();
-                let app_cmd = apply_headless_key_outcome(doc, tab, &outcome, smart_quotes);
+                let (app_cmd, copied_text) =
+                    apply_headless_key_outcome(doc, tab, &outcome, smart_quotes);
                 let mutated = doc.version() != prev_ver;
                 let cursor_moved = tab.session.cursor != prev_cursor;
                 let trigger_evaluated = app_cmd.is_none() && (mutated || cursor_moved);
@@ -687,33 +688,20 @@ impl FolioApp {
                 tab.active_word_ghost =
                     services.predict_active_ghost(doc, &tab.session, spell_on && trigger.is_none());
                 (
-                    mutated,
-                    tab.doc_id,
-                    doc.version(),
-                    doc.total_words(),
-                    doc.non_empty_block_count(),
-                    app_cmd,
-                    had_prefix != now_prefix,
-                    now_prefix,
-                    trigger_evaluated,
-                    trigger,
-                    tab.current_caret_rect(),
+                    mutated, tab.doc_id, doc.version(), doc.total_words(),
+                    doc.non_empty_block_count(), app_cmd, copied_text,
+                    had_prefix != now_prefix, now_prefix, trigger_evaluated,
+                    trigger, tab.current_caret_rect(),
                 )
             })
         };
         let (
-            mutated,
-            doc_id,
-            version,
-            word_count,
-            block_count,
-            app_cmd,
-            prefix_changed,
-            now_prefix,
-            trigger_evaluated,
-            trigger,
-            caret_rect,
+            mutated, doc_id, version, word_count, block_count, app_cmd,
+            copied_text, prefix_changed, now_prefix, trigger_evaluated, trigger, caret_rect,
         ) = summary;
+        if let Some(text) = copied_text {
+            self.clipboard.record_text_copy(&text);
+        }
         if let Some(command) = app_cmd {
             let _ = self.update(Message::Document(DocumentSignal::AppCommand {
                 pane_id: pane_id.0,
@@ -1473,26 +1461,25 @@ fn apply_headless_key_outcome(
     tab: &mut crate::doc_widget::LiveTabModel,
     outcome: &KeyOutcome,
     smart_quotes: bool,
-) -> Option<EditorCommand> {
+) -> (Option<EditorCommand>, Option<String>) {
     match outcome {
         KeyOutcome::InsertText(s) => {
             insert_typed_text_at_cursor(doc, tab, s, smart_quotes);
-            None
+            (None, None)
         }
         KeyOutcome::Command(cmd) => {
             let cur = doc.clamp_pos(tab.session.cursor);
-            if matches!(
-                doc.block(cur.block).data,
-                BlockData::BibliographyEntry { .. }
-            ) && is_buffer_mutating_command(*cmd)
+            if matches!(doc.block(cur.block).data, BlockData::BibliographyEntry { .. })
+                && is_buffer_mutating_command(*cmd)
             {
-                return None;
+                return (None, None);
             }
             match tab.session.execute(doc, *cmd) {
-                CommandEffect::AppAction(app_cmd) => Some(app_cmd),
-                CommandEffect::Handled | CommandEffect::CopiedToClipboard(_) => None,
+                CommandEffect::AppAction(app_cmd) => (Some(app_cmd), None),
+                CommandEffect::CopiedToClipboard(s) => (None, Some(s)),
+                CommandEffect::Handled => (None, None),
             }
         }
-        KeyOutcome::PendingPrefix(_) | KeyOutcome::Unhandled => None,
+        KeyOutcome::PendingPrefix(_) | KeyOutcome::Unhandled => (None, None),
     }
 }

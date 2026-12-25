@@ -251,6 +251,15 @@ pub fn deliver_safe_insets(insets: SafeInsets) {
     dispatch_host_worker_event(WorkerEvent::PlatformSafeInsetsChanged(clean));
 }
 
+/// Delivers privacy-safe clipboard presence/change metadata from Android/iOS/Web into `FolioApp`
+/// without reading clipboard text.
+pub fn deliver_clipboard_meta_changed(has_text: bool, external_changed: bool) {
+    dispatch_host_worker_event(WorkerEvent::PlatformClipboardMetaChanged {
+        has_text,
+        external_changed,
+    });
+}
+
 /// Delivers a hardware/system Back press from Android into `FolioApp`, returning `true` when
 /// Folio owns a dismissible overlay or sidebar drawer.
 #[must_use]
@@ -326,6 +335,17 @@ pub fn uses_host_file_picker() -> bool {
 /// Returns `true` when local desktop browser bookmark SQLite profile watchers are supported.
 #[must_use]
 pub const fn supports_local_desktop_browser_watcher() -> bool {
+    cfg!(not(any(
+        target_arch = "wasm32",
+        target_os = "android",
+        target_os = "ios"
+    )))
+}
+
+/// Returns `true` when background OS clipboard reads (on window focus or opening `InsertPicker`)
+/// are safe without triggering OS paste-access privacy banners.
+#[must_use]
+pub const fn supports_silent_clipboard_probe() -> bool {
     cfg!(not(any(
         target_arch = "wasm32",
         target_os = "android",

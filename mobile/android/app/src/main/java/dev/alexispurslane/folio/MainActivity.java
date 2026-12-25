@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.NativeActivity;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
+import android.content.ClipDescription;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
@@ -81,6 +82,9 @@ public final class MainActivity extends NativeActivity {
     private FolioImeView imeView;
     private ClipboardManager clipboardManager;
     private ClipboardManager.OnPrimaryClipChangedListener clipChangedListener;
+    private volatile boolean ignoreNextClipChanged = false;
+    private boolean hasOwnClip = false;
+    private long lastOwnClipTimestamp = -1L;
     private OnBackInvokedCallback backCallback;
     private boolean backCallbackRegistered = false;
     private long pendingOpenRequestId = 0L;
@@ -98,6 +102,9 @@ public final class MainActivity extends NativeActivity {
 
     private static native void nativeOnSafeInsets(
             float top, float right, float bottom, float left, float imeBottom);
+
+    private static native void nativeOnClipboardMetaChanged(
+            boolean hasText, boolean externalChanged);
 
     private static native void nativeOnSurroundingReplace(
             int deleteBeforeChars, int deleteAfterChars, String text);
@@ -289,7 +296,7 @@ public final class MainActivity extends NativeActivity {
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
-            refreshClipboardMirrorOnUiThread();
+            notifyClipboardMetaOnUiThread(false);
         }
     }
 
@@ -614,15 +621,15 @@ public final class MainActivity extends NativeActivity {
     }
 
     // -------------------------------------------------------------------------
-    // Clipboard mirror
+    // Clipboard metadata watcher & explicit read/write bridge
     // -------------------------------------------------------------------------
 
     private void setupClipboardWatcher() {
         clipboardManager = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
         if (clipboardManager != null) {
-            clipChangedListener = this::refreshClipboardMirrorOnUiThread;
+            clipChangedListener = () -> notifyClipboardMetaOnUiThread(true);
             clipboardManager.addPrimaryClipChangedListener(clipChangedListener);
-            refreshClipboardMirrorOnUiThread();
+            notifyClipboardMetaOnUiThread(false);
         }
     }
 
@@ -630,7 +637,57 @@ public final class MainActivity extends NativeActivity {
         String safeText = text != null ? text : "";
         clipboardMirror = safeText;
         if (clipboardManager != null) {
+            ignoreNextClipChanged = true;
             clipboardManager.setPrimaryClip(ClipData.newPlainText("Folio", safeText));
+            hasOwnClip = !safeText.isEmpty();
+            if (Build.VERSION.SDK_INT >= 26) {
+                ClipDescription desc = clipboardManager.getPrimaryClipDescription();
+                lastOwnClipTimestamp = (desc != null) ? desc.getTimestamp() : -1L;
+            }
+        }
+    }
+
+    /**
+     * Reports clipboard text presence and external-change status using only metadata APIs
+     * ({@code hasPrimaryClip()} + {@code getPrimaryClipDescription()}) so Android 12+ never
+     * shows spurious "Folio pasted from ..." toasts on focus or background clip changes.
+     */
+    private void notifyClipboardMetaOnUiThread(boolean fromClipChangedListener) {
+        if (clipboardManager == null) {
+            return;
+        }
+        try {
+            boolean hasPrimary = clipboardManager.hasPrimaryClip();
+            ClipDescription desc = hasPrimary ? clipboardManager.getPrimaryClipDescription() : null;
+            boolean hasText = desc != null
+                    && (desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN)
+                            || desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_HTML)
+                            || desc.hasMimeType("text/*"));
+            boolean externalChanged;
+            if (!hasText) {
+                hasOwnClip = false;
+                lastOwnClipTimestamp = -1L;
+                ignoreNextClipChanged = false;
+                externalChanged = true;
+            } else if (fromClipChangedListener && ignoreNextClipChanged) {
+                ignoreNextClipChanged = false;
+                if (Build.VERSION.SDK_INT >= 26) {
+                    lastOwnClipTimestamp = desc.getTimestamp();
+                }
+                externalChanged = false;
+            } else if (Build.VERSION.SDK_INT >= 26 && hasOwnClip && lastOwnClipTimestamp > 0L) {
+                externalChanged = desc.getTimestamp() != lastOwnClipTimestamp;
+                if (externalChanged) {
+                    hasOwnClip = false;
+                }
+            } else {
+                externalChanged = !hasOwnClip || fromClipChangedListener;
+                if (externalChanged) {
+                    hasOwnClip = false;
+                }
+            }
+            nativeOnClipboardMetaChanged(hasText, externalChanged);
+        } catch (SecurityException ignored) {
         }
     }
 

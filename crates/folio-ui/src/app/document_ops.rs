@@ -416,6 +416,7 @@ impl FolioApp {
         }
         self.sync_selection_toolbar_on_change();
         if let Some(s) = copied_text {
+            self.clipboard.record_text_copy(&s);
             return clipboard::write(s);
         }
         Task::none()

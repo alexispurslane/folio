@@ -1864,47 +1864,8 @@ fn run_touch_controls_and_canvas_interaction(app: &mut FolioApp, step: usize) {
         apply_messages(app, msgs);
     }
 
-    // 2. SelectionToolbar exposes touchable Copy / Cut / Paste buttons inside viewport bounds.
-    let had_editable = app
-        .inspect_ui_state()
-        .active_doc_blocks
-        .iter()
-        .enumerate()
-        .find_map(|(i, (k, t))| {
-            matches!(k, BlockType::Text)
-                .then(|| t.char_indices().nth(5).map(|(end, _)| (i, end)))
-                .flatten()
-        });
-    if let Some((b_idx, sel_end)) = had_editable
-        && app.settings.keymap_mode != KeymapMode::WordStar
-    {
-        let _ = app.update(Message::JumpToBlock(b_idx));
-        let _ = app.pump_focused_pane_frame(SIM_VIEWPORT.width, SIM_VIEWPORT.height);
-        app.set_active_cursor_and_mark(DocPos::new(b_idx, sel_end), Some(DocPos::new(b_idx, 0)));
-        let _ = app.pump_focused_pane_frame(SIM_VIEWPORT.width, SIM_VIEWPORT.height);
-        for id in [
-            SELECTION_COPY_BUTTON_ID,
-            SELECTION_CUT_BUTTON_ID,
-            SELECTION_PASTE_BUTTON_ID,
-        ] {
-            let bounds = {
-                let mut sim = build_sim(app);
-                sim.find(iced_test::selector::id(id.to_owned()))
-                    .unwrap_or_else(|e| panic!("step {step}: missing {id}: {e:?}"))
-                    .bounds()
-            };
-            assert!(
-                bounds.x >= 0.0
-                    && bounds.y >= 0.0
-                    && bounds.x + bounds.width <= SIM_VIEWPORT.width + 1.0
-                    && bounds.y + bounds.height <= SIM_VIEWPORT.height + 1.0,
-                "step {step}: selection toolbar button {id} must stay within viewport: {bounds:?}"
-            );
-        }
-        touch_tap_id_through_view(app, SELECTION_COPY_BUTTON_ID)
-            .expect("touch Copy button on SelectionToolbar");
-        app.set_active_cursor_and_mark(DocPos::new(b_idx, 0), None);
-    }
+    // 2. SelectionToolbar exposes touchable Copy / Cut / conditional Paste inside viewport bounds.
+    verify_touch_selection_toolbar_buttons(app, step);
 
     // 3. PopoverDropdown opens and dismisses cleanly via outside touch tap.
     let _ = app.update(Message::ToggleOutline);
@@ -1952,6 +1913,78 @@ fn run_touch_controls_and_canvas_interaction(app: &mut FolioApp, step: usize) {
             position: map_pt,
         }),
     ]);
+}
+
+fn verify_touch_selection_toolbar_buttons(app: &mut FolioApp, step: usize) {
+    let had_editable = app
+        .inspect_ui_state()
+        .active_doc_blocks
+        .iter()
+        .enumerate()
+        .find_map(|(i, (k, t))| {
+            matches!(k, BlockType::Text)
+                .then(|| t.char_indices().nth(5).map(|(end, _)| (i, end)))
+                .flatten()
+        });
+    let Some((b_idx, sel_end)) = had_editable else {
+        return;
+    };
+    if app.settings.keymap_mode == KeymapMode::WordStar {
+        return;
+    }
+    let _ = app.update(Message::JumpToBlock(b_idx));
+    let _ = app.pump_focused_pane_frame(SIM_VIEWPORT.width, SIM_VIEWPORT.height);
+    app.set_active_cursor_and_mark(DocPos::new(b_idx, sel_end), Some(DocPos::new(b_idx, 0)));
+    let _ = app.pump_focused_pane_frame(SIM_VIEWPORT.width, SIM_VIEWPORT.height);
+    for id in [SELECTION_COPY_BUTTON_ID, SELECTION_CUT_BUTTON_ID] {
+        let bounds = {
+            let mut sim = build_sim(app);
+            sim.find(iced_test::selector::id(id.to_owned()))
+                .unwrap_or_else(|e| panic!("step {step}: missing {id}: {e:?}"))
+                .bounds()
+        };
+        assert!(
+            bounds.x >= 0.0
+                && bounds.y >= 0.0
+                && bounds.x + bounds.width <= SIM_VIEWPORT.width + 1.0
+                && bounds.y + bounds.height <= SIM_VIEWPORT.height + 1.0,
+            "step {step}: selection toolbar button {id} must stay within viewport: {bounds:?}"
+        );
+    }
+    {
+        let mut sim = build_sim(app);
+        let paste_found = sim
+            .find(iced_test::selector::id(SELECTION_PASTE_BUTTON_ID.to_owned()))
+            .is_ok();
+        assert_eq!(
+            paste_found,
+            app.clipboard_kind().shows_inline_paste(),
+            "step {step}: SELECTION_PASTE_BUTTON_ID visibility must match clipboard_kind().shows_inline_paste()"
+        );
+    }
+    touch_tap_id_through_view(app, SELECTION_COPY_BUTTON_ID)
+        .expect("touch Copy button on SelectionToolbar");
+    assert!(
+        app.clipboard_kind().shows_inline_paste(),
+        "step {step}: tapping Copy on SelectionToolbar must set inline text clipboard"
+    );
+    app.set_active_cursor_and_mark(DocPos::new(b_idx, sel_end), Some(DocPos::new(b_idx, 0)));
+    let _ = app.pump_focused_pane_frame(SIM_VIEWPORT.width, SIM_VIEWPORT.height);
+    {
+        let mut sim = build_sim(app);
+        let bounds = sim
+            .find(iced_test::selector::id(SELECTION_PASTE_BUTTON_ID.to_owned()))
+            .unwrap_or_else(|e| panic!("step {step}: missing paste button after Copy: {e:?}"))
+            .bounds();
+        assert!(
+            bounds.x >= 0.0
+                && bounds.y >= 0.0
+                && bounds.x + bounds.width <= SIM_VIEWPORT.width + 1.0
+                && bounds.y + bounds.height <= SIM_VIEWPORT.height + 1.0,
+            "step {step}: selection toolbar paste button must stay within viewport: {bounds:?}"
+        );
+    }
+    app.set_active_cursor_and_mark(DocPos::new(b_idx, 0), None);
 }
 
 fn palette_hotkey_press(mode: KeymapMode, repeat: bool) -> Event {

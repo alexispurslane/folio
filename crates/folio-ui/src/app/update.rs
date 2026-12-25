@@ -111,6 +111,8 @@ impl FolioApp {
             | Message::WindowMaximizedQueried(_, _)
             | Message::WindowOpened(_, _)
             | Message::WindowResized(_)
+            | Message::WindowFocused
+            | Message::ClipboardFocusProbeReady(_, _)
             | Message::PlatformSafeInsetsChanged(_)
             | Message::WindowScaleFactorObserved(_)
             | Message::WindowSystemMenu | Message::WindowClose => self.update_window(message),
@@ -591,14 +593,14 @@ impl FolioApp {
                 }
                 Task::none()
             }
-            WorkerEvent::ExternalDiskConflict(conflict) => {
-                self.handle_external_disk_conflict(*conflict)
-            }
+            WorkerEvent::ExternalDiskConflict(c) => self.handle_external_disk_conflict(*c),
             WorkerEvent::PlatformSurroundingEditsReady => self.drain_platform_surrounding_edits(),
             WorkerEvent::PlatformBackPressed => self.handle_platform_back_request_task().1,
-            WorkerEvent::PlatformSafeInsetsChanged(insets) => {
-                self.handle_safe_insets_changed(insets)
-            }
+            WorkerEvent::PlatformSafeInsetsChanged(i) => self.handle_safe_insets_changed(i),
+            WorkerEvent::PlatformClipboardMetaChanged {
+                has_text,
+                external_changed,
+            } => self.handle_platform_clipboard_meta_changed(has_text, external_changed),
             WorkerEvent::ExternalBytesOpened { name, bytes } => {
                 self.handle_external_bytes_opened(&name, &bytes)
             }
@@ -783,10 +785,15 @@ impl FolioApp {
             }
             Message::WindowOpened(id, size) => Task::batch([
                 self.handle_window_resized(size),
+                self.handle_window_focused(),
                 window::scale_factor(id).map(Message::WindowScaleFactorObserved),
                 window::size(id).map(Message::WindowResized),
             ]),
             Message::WindowResized(size) => self.handle_window_resized(size),
+            Message::WindowFocused => self.handle_window_focused(),
+            Message::ClipboardFocusProbeReady(seq, text) => {
+                self.handle_clipboard_focus_probe_ready(seq, text)
+            }
             Message::PlatformSafeInsetsChanged(insets) => self.handle_safe_insets_changed(insets),
             Message::WindowScaleFactorObserved(scale) => {
                 if scale.is_finite() && scale > 0.0 {

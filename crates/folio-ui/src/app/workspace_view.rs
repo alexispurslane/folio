@@ -997,8 +997,32 @@ impl FolioApp {
             return None;
         }
 
-        let is_sole_metadata = br.block_type == BlockType::DocumentMetadata;
-        let pill_size = kit::block_action_bubble_size(!is_sole_metadata, None);
+        let insert_at = br.block_idx + 1;
+        let clip_kind = self.clipboard.kind();
+        let (paste_footprint, paste_action) = if clip_kind.shows_paste_blocks_below() {
+            (
+                kit::BlockBubblePasteFootprint::BlocksBelow,
+                kit::BlockBubblePasteAction::BlocksBelow(Message::PasteBlocksBelow(
+                    pane_id, insert_at,
+                )),
+            )
+        } else if clip_kind.shows_inline_paste()
+            && super::block_type_accepts_inline_paste(br.block_type)
+        {
+            (
+                kit::BlockBubblePasteFootprint::InlineText,
+                kit::BlockBubblePasteAction::InlineText(Message::ContextPaste),
+            )
+        } else {
+            (
+                kit::BlockBubblePasteFootprint::None,
+                kit::BlockBubblePasteAction::None,
+            )
+        };
+        let pill_size = kit::block_action_bubble_size(kit::BlockBubbleFootprint {
+            selection: kit::BlockBubbleSelectionFootprint::FocusedSingle,
+            paste: paste_footprint,
+        });
         let mut pill_pos =
             super::compute_active_block_handle_pos(br, iced::Size::new(vp_w, vp_h), pill_size);
         let has_narrow_comment_pill = pill_pos.y + pill_size.height > br.y
@@ -1019,7 +1043,6 @@ impl FolioApp {
         let p = self.settings.theme.palette();
         let menu_x = pill_pos.x;
         let menu_y = pill_pos.y + pill_size.height + 6.0;
-        let insert_at = br.block_idx + 1;
 
         let bubble = kit::block_action_bubble(
             kit::BlockActionBubbleSpec {
@@ -1034,13 +1057,8 @@ impl FolioApp {
                     menu_y,
                 ),
                 on_gripper_release: Message::BlockDragRelease,
-                copy_cut_duplicate: (!is_sole_metadata).then_some((
-                    Message::BlockMenuCopy(pane_id, br.block_idx),
-                    Message::BlockMenuCut(pane_id, br.block_idx),
-                    Message::BlockMenuDuplicate(pane_id, br.block_idx),
-                )),
-                on_paste_below: Message::PasteBlocksBelow(pane_id, insert_at),
-                on_delete: Message::BlockMenuDelete(pane_id, br.block_idx),
+                selection_actions: None,
+                paste_action,
                 on_insert_below: Message::OpenInsertPicker(pane_id, insert_at, menu_x, menu_y),
             },
             p,

@@ -679,6 +679,7 @@ impl FolioApp {
         if let Some(wiz) = self.overlay.as_substack_wizard_mut() {
             wiz.action_feedback = Some("Copied path to clipboard".into());
         }
+        self.clipboard.record_text_copy(&path_str);
         iced::clipboard::write(path_str)
     }
 

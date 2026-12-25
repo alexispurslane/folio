@@ -343,14 +343,32 @@ impl FolioApp {
         matches!(outcome, TransclusionRouteOutcome::Handled { .. })
     }
 
-    fn copy_selected_blocks_to_kill_ring(
+    fn capture_transcluded_blocks_for_clipboard(
         &mut self,
         tab_id: TabId,
         indices: &[usize],
     ) -> Option<String> {
-        let tab = self.tab_models.get_mut(&tab_id)?;
-        let md = tab.doc.read(|doc| blocks_indices_to_markdown(doc, indices));
-        tab.session.kill_ring.push(md.clone(), false, false);
+        let (blocks, md) = self.tab_models.get(&tab_id)?.doc.read(|doc| {
+            let captured: Vec<_> = indices
+                .iter()
+                .copied()
+                .filter(|&i| i < doc.block_count())
+                .map(|i| &doc.block(i).data)
+                .filter(|data| {
+                    !matches!(
+                        data,
+                        folio_core::BlockData::DocumentMetadata(_)
+                            | folio_core::BlockData::BibliographyEntry { .. }
+                            | folio_core::BlockData::Transclusion { .. }
+                    )
+                })
+                .cloned()
+                .collect();
+            (captured, blocks_indices_to_markdown(doc, indices))
+        });
+        if !blocks.is_empty() {
+            self.clipboard.record_blocks_copy(blocks, md.clone());
+        }
         Some(md)
     }
 
@@ -375,7 +393,7 @@ impl FolioApp {
             (indices, span)
         };
         let cut_md = is_cut
-            .then(|| self.copy_selected_blocks_to_kill_ring(tab_id, &indices))
+            .then(|| self.capture_transcluded_blocks_for_clipboard(tab_id, &indices))
             .flatten();
         let first = *indices.first()?;
         let route = self.route_transclusion_edit_at(pane_id, first, 0, |tbuf, tpos| {
@@ -556,6 +574,7 @@ impl FolioApp {
                 self.arm_focus_veil_if_eligible();
                 if let Some(text) = clipboard_write {
                     self.push_text_to_pane_kill_ring(pane_id, &text);
+                    self.clipboard.record_text_copy(&text);
                     Some(iced::clipboard::write(text))
                 } else {
                     Some(Task::none())
@@ -636,6 +655,7 @@ impl FolioApp {
                     TransclusionRouteOutcome::Handled { clipboard_write } => {
                         if let Some(text) = clipboard_write {
                             self.push_text_to_pane_kill_ring(pane_id, &text);
+                            self.clipboard.record_text_copy(&text);
                             Some(iced::clipboard::write(text))
                         } else {
                             Some(Task::none())

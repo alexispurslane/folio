@@ -3,9 +3,10 @@
 
 use crate::app::run_mobile_app;
 use crate::platform::{
-    MobileAppDirs, NativeImeUiSnapshot, PlatformHostCallbacks, SafeInsets, deliver_external_bytes,
-    deliver_picked_file, deliver_safe_insets, load_mobile_services, push_ime_commit,
-    push_ime_preedit, push_surrounding_insert_paragraph_break, push_surrounding_merge_prev,
+    MobileAppDirs, NativeImeUiSnapshot, PlatformHostCallbacks, SafeInsets,
+    deliver_clipboard_meta_changed, deliver_external_bytes, deliver_picked_file,
+    deliver_safe_insets, load_mobile_services, push_ime_commit, push_ime_preedit,
+    push_surrounding_insert_paragraph_break, push_surrounding_merge_prev,
     push_surrounding_replace, set_host_callbacks, set_mobile_app_dirs, surrounding_snapshot_json,
     update_native_ime_enabled, update_native_ime_rect,
 };
@@ -298,6 +299,13 @@ pub extern "C" fn folio_ios_on_safe_insets(
         left: left as f32,
         ime_bottom: ime_bottom as f32,
     });
+}
+
+/// Delivers privacy-safe iOS `UIPasteboard` metadata (`hasStrings` + `changeCount` diff) to Folio
+/// without reading `UIPasteboard.string` or triggering iOS 16+ paste banners.
+#[unsafe(no_mangle)]
+pub extern "C" fn folio_ios_on_clipboard_meta_changed(has_text: bool, external_changed: bool) {
+    deliver_clipboard_meta_changed(has_text, external_changed);
 }
 
 /// Queues a `SurroundingEdit::Replace` mutation from iOS `FolioTextInputView`.

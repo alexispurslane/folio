@@ -4,12 +4,12 @@ use super::{
     ActiveOverlay, BlockMenuState, ContextMenuState, FolioApp, Message,
 };
 use crate::doc_widget::{
-    DocumentImeEvent, DocumentSignal, KeyStrokeEnv, KeyStrokeResult, LeftReleaseOutcome,
-    PointerDragEvent, PointerEnv, SelectionHandleKind, TouchHandleDragEndOutcome,
-    accept_active_word_ghost_in_tab, apply_drag_move, apply_ime_event, apply_left_press,
-    apply_right_press, apply_touch_handle_drag_move, apply_touch_handle_drag_start,
-    apply_touch_long_press, apply_touch_tap, apply_wheel_scroll, execute_key_stroke,
-    finish_drag_selection, finish_touch_handle_drag,
+    DocumentImeEvent, DocumentSignal, KeyStrokeClipboard, KeyStrokeEnv, KeyStrokeResult,
+    LeftReleaseOutcome, PointerDragEvent, PointerEnv, SelectionHandleKind,
+    TouchHandleDragEndOutcome, accept_active_word_ghost_in_tab, apply_drag_move, apply_ime_event,
+    apply_left_press, apply_right_press, apply_touch_handle_drag_move,
+    apply_touch_handle_drag_start, apply_touch_long_press, apply_touch_tap, apply_wheel_scroll,
+    execute_key_stroke, finish_drag_selection, finish_touch_handle_drag,
 };
 use crate::workspace::{DocId, PaneId, TabId};
 use folio_cite::BookmarkCitation;
@@ -763,6 +763,44 @@ impl FolioApp {
         Task::batch(tasks)
     }
 
+    fn try_smart_block_paste_on_keystroke(
+        &mut self,
+        pane_id: PaneId,
+        tab_id: TabId,
+        stroke: KeyStroke,
+        external_clipboard: Option<&str>,
+    ) -> Option<Task<Message>> {
+        let is_yank = self.tab_models.get(&tab_id).is_some_and(|tab| {
+            if tab.session.isearch.is_some() {
+                return false;
+            }
+            let mut probe = tab.keymap.clone();
+            matches!(
+                probe.dispatch(stroke),
+                folio_core::KeyOutcome::Command(folio_core::EditorCommand::Yank)
+            )
+        });
+        if !is_yank {
+            return None;
+        }
+        if let Some(ext) = external_clipboard {
+            self.clipboard.reconcile_external_read(Some(ext));
+        }
+        let payload = self.clipboard.resolve_paste_blocks_only()?;
+        let insert_at = {
+            let tab = self.tab_models.get_mut(&tab_id)?;
+            let _ = tab.keymap.dispatch(stroke);
+            tab.selected_blocks
+                .last()
+                .copied()
+                .unwrap_or(tab.session.cursor.block)
+                + 1
+        };
+        self.input.active_prefix = None;
+        self.overlay.close_autocomplete();
+        Some(self.commit_paste_blocks_payload(pane_id, insert_at, payload, true))
+    }
+
     fn handle_key_stroke_signal(
         &mut self,
         pane_id: PaneId,
@@ -772,6 +810,14 @@ impl FolioApp {
         let Some(tab_id) = self.workspace.active_tab_of(pane_id).map(|t| t.tab_id) else {
             return Task::none();
         };
+        if let Some(task) = self.try_smart_block_paste_on_keystroke(
+            pane_id,
+            tab_id,
+            stroke,
+            external_clipboard.as_deref(),
+        ) {
+            return task;
+        }
         if let Some(task) = self.try_route_keystroke_to_transclusion(
             pane_id,
             stroke,
@@ -800,7 +846,7 @@ impl FolioApp {
             typewriter_scroll: tab.typewriter_engaged(preference_on),
             writing: self.settings.writing,
             external_clipboard,
-            clipboard_write: None,
+            clipboard_write: KeyStrokeClipboard::None,
         };
         let result = execute_key_stroke(tab, stroke, &mut env);
         let next_block = tab.session.cursor.block;
@@ -868,8 +914,18 @@ impl FolioApp {
                 } else if let Some(doc_id) = summary.mutated_doc_id {
                     self.on_document_edited_for_autosave(DocId(doc_id));
                 }
-                if let Some(clip_text) = summary.clipboard_write {
-                    tasks.push(iced::clipboard::write(clip_text));
+                match summary.clipboard_write {
+                    KeyStrokeClipboard::None => {}
+                    KeyStrokeClipboard::Text(clip_text) => {
+                        self.clipboard.record_text_copy(&clip_text);
+                        tasks.push(iced::clipboard::write(clip_text));
+                    }
+                    KeyStrokeClipboard::Blocks { blocks, markdown } => {
+                        self.clipboard.record_blocks_copy(blocks, markdown.clone());
+                        if !markdown.is_empty() {
+                            tasks.push(iced::clipboard::write(markdown));
+                        }
+                    }
                 }
                 Task::batch(tasks)
             }
