@@ -1,32 +1,25 @@
 package dev.alexispurslane.folio;
 
-import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.app.NativeActivity;
+import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Insets;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
-import android.util.Base64;
-import android.util.Log;
+import android.os.Looper;
+import android.provider.OpenableColumns;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
-import android.view.inputmethod.InputMethodManager;
-import android.webkit.ConsoleMessage;
-import android.webkit.JavascriptInterface;
-import android.webkit.ValueCallback;
-import android.webkit.WebChromeClient;
-import android.webkit.WebResourceRequest;
-import android.webkit.WebResourceResponse;
-import android.webkit.WebSettings;
-import android.webkit.WebView;
-import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 
@@ -34,112 +27,383 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.util.HashMap;
-import java.util.Locale;
-import java.util.Map;
+import java.lang.ref.WeakReference;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /**
- * Lightweight native Android wrapper hosting Folio's full Rust WebAssembly + WebGPU/WebGL2
- * application bundle over a virtual HTTPS asset origin with native Storage Access Framework
- * file open/save, clipboard, system bar theming, and IME/safe-area inset bridging.
+ * Native Android host activity for Folio.
+ *
+ * <p>Subclasses {@link NativeActivity} so {@code libfolio_ui.so} renders directly to the OS
+ * hardware window surface via {@code winit}/{@code wgpu} (with OpenGL ES 3.0 and CPU fallback),
+ * while attaching a transparent focusable {@link FolioImeView} for native Android IME editing,
+ * bridging {@code WindowInsets}, Predictive Back, Storage Access Framework open/save,
+ * {@code ACTION_VIEW} file imports, clipboard access, external URLs, and system bar appearance.
  */
-public final class MainActivity extends Activity {
-    private static final String VIRTUAL_HOST = "appassets.folio.local";
-    private static final String START_URL = "https://" + VIRTUAL_HOST + "/index.html";
+public final class MainActivity extends NativeActivity {
+    static {
+        System.loadLibrary("folio_ui");
+    }
+
     private static final int REQ_OPEN_FILE = 1001;
     private static final int REQ_SAVE_FILE = 1002;
+    private static final long CLIPBOARD_READ_TIMEOUT_MS = 100L;
 
-    private WebView webView;
-    private ValueCallback<Uri[]> pendingFileChooser;
-    private byte[] pendingSaveBytes;
+    private static final class PendingHostState {
+        boolean hasTheme = false;
+        String themeHex = "#FAF9F6";
+        boolean themeDark = false;
+
+        boolean backTarget = false;
+
+        boolean hasIme = false;
+        boolean imeEnabled = false;
+        int imePurpose = 0;
+        float imeX = 0f;
+        float imeY = 0f;
+        float imeW = 2f;
+        float imeH = 20f;
+
+        boolean hasSurrounding = false;
+        boolean surActive = false;
+        String surText = "";
+        int surCursorUtf16 = 0;
+        int surAnchorUtf16 = 0;
+        boolean surHasPrevBlock = false;
+    }
+
+    private static final Object HOST_STATE_LOCK = new Object();
+    private static final PendingHostState HOST_STATE = new PendingHostState();
+
+    private static volatile WeakReference<MainActivity> currentActivity = new WeakReference<>(null);
+    private static volatile String clipboardMirror = "";
+
+    private FolioImeView imeView;
+    private ClipboardManager clipboardManager;
+    private ClipboardManager.OnPrimaryClipChangedListener clipChangedListener;
     private OnBackInvokedCallback backCallback;
-    private volatile String latestInsetsJson = "{\"top\":0,\"right\":0,\"bottom\":0,\"left\":0,\"imeBottom\":0}";
-    private final Runnable pendingShowImeRunnable = () -> {
-        if (webView != null) {
-            webView.requestFocus();
-            InputMethodManager imm =
-                    (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
-            if (imm != null) {
-                imm.showSoftInput(webView, 0);
+    private boolean backCallbackRegistered = false;
+    private long pendingOpenRequestId = 0L;
+    private byte[] pendingSaveBytes = null;
+
+    // -------------------------------------------------------------------------
+    // Native JNI entry points implemented in crates/folio-ui/src/android_shell.rs
+    // -------------------------------------------------------------------------
+
+    private static native void nativeOnSafeInsets(
+            float top, float right, float bottom, float left, float imeBottom);
+
+    private static native void nativeOnSurroundingReplace(
+            int deleteBeforeChars, int deleteAfterChars, String text);
+
+    private static native void nativeOnSurroundingMergePrev();
+
+    private static native void nativeOnSurroundingInsertParagraphBreak();
+
+    private static native void nativeOnImePreedit(
+            String text, int cursorStartUtf8, int cursorEndUtf8);
+
+    private static native void nativeOnImeCommit(String text);
+
+    private static native String nativeGetSurroundingSnapshotJson();
+
+    private static native boolean nativeOnBackPressed();
+
+    private static native void nativeOnFilePicked(long requestId, String name, byte[] data);
+
+    private static native void nativeOnExternalBytes(String name, byte[] data);
+
+    // -------------------------------------------------------------------------
+    // Static JNI callbacks invoked by AndroidJniHost in crates/folio-ui/src/android_shell.rs
+    // -------------------------------------------------------------------------
+
+    public static void onRustImeState(
+            boolean enabled, int purpose, float x, float y, float w, float h) {
+        synchronized (HOST_STATE_LOCK) {
+            HOST_STATE.hasIme = true;
+            HOST_STATE.imeEnabled = enabled;
+            HOST_STATE.imePurpose = purpose;
+            HOST_STATE.imeX = x;
+            HOST_STATE.imeY = y;
+            HOST_STATE.imeW = w;
+            HOST_STATE.imeH = h;
+        }
+        MainActivity activity = currentActivity.get();
+        if (activity != null) {
+            activity.runOnUiThread(activity::applyLatestImeOnUiThread);
+        }
+    }
+
+    public static void onRustSurroundingChanged(
+            boolean active, String text, int cursorUtf16, int anchorUtf16, boolean hasPrevBlock) {
+        synchronized (HOST_STATE_LOCK) {
+            HOST_STATE.hasSurrounding = true;
+            HOST_STATE.surActive = active;
+            HOST_STATE.surText = text != null ? text : "";
+            HOST_STATE.surCursorUtf16 = cursorUtf16;
+            HOST_STATE.surAnchorUtf16 = anchorUtf16;
+            HOST_STATE.surHasPrevBlock = hasPrevBlock;
+        }
+        MainActivity activity = currentActivity.get();
+        if (activity != null) {
+            activity.runOnUiThread(activity::applyLatestSurroundingOnUiThread);
+        }
+    }
+
+    public static void onRustClipboardWrite(String text) {
+        String safeText = text != null ? text : "";
+        clipboardMirror = safeText;
+        MainActivity activity = currentActivity.get();
+        if (activity != null) {
+            activity.runOnUiThread(() -> activity.writeClipboardOnUiThread(safeText));
+        }
+    }
+
+    public static String onRustClipboardRead() {
+        MainActivity activity = currentActivity.get();
+        if (activity == null) {
+            String cached = clipboardMirror;
+            return cached.isEmpty() ? null : cached;
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            String live = activity.refreshClipboardMirrorOnUiThread();
+            return live.isEmpty() ? null : live;
+        }
+        if (!activity.isFinishing() && !activity.isDestroyed()) {
+            CountDownLatch latch = new CountDownLatch(1);
+            activity.runOnUiThread(() -> {
+                try {
+                    activity.refreshClipboardMirrorOnUiThread();
+                } finally {
+                    latch.countDown();
+                }
+            });
+            try {
+                latch.await(CLIPBOARD_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
             }
         }
-    };
+        String cached = clipboardMirror;
+        return cached.isEmpty() ? null : cached;
+    }
 
-    @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
+    public static void onRustOpenFilePicker(long requestId, String accept) {
+        MainActivity activity = currentActivity.get();
+        if (activity != null) {
+            activity.runOnUiThread(() -> activity.openFilePickerOnUiThread(requestId, accept));
+        }
+    }
+
+    public static void onRustSaveFileBytes(String suggestedName, String mimeType, byte[] data) {
+        if (data == null) {
+            return;
+        }
+        byte[] copy = data.clone();
+        MainActivity activity = currentActivity.get();
+        if (activity != null) {
+            activity.runOnUiThread(
+                    () -> activity.saveFileBytesOnUiThread(suggestedName, mimeType, copy));
+        }
+    }
+
+    public static void onRustSetTheme(String hexBg, boolean isDark) {
+        synchronized (HOST_STATE_LOCK) {
+            HOST_STATE.hasTheme = true;
+            HOST_STATE.themeHex = (hexBg != null && !hexBg.isEmpty()) ? hexBg : "#FAF9F6";
+            HOST_STATE.themeDark = isDark;
+        }
+        MainActivity activity = currentActivity.get();
+        if (activity != null) {
+            activity.runOnUiThread(activity::applyLatestThemeOnUiThread);
+        }
+    }
+
+    public static void onRustSetBackTarget(boolean hasTarget) {
+        synchronized (HOST_STATE_LOCK) {
+            HOST_STATE.backTarget = hasTarget;
+        }
+        MainActivity activity = currentActivity.get();
+        if (activity != null) {
+            activity.runOnUiThread(activity::applyLatestBackTargetOnUiThread);
+        }
+    }
+
+    public static void onRustOpenUrl(String url) {
+        if (url == null || url.isEmpty()) {
+            return;
+        }
+        MainActivity activity = currentActivity.get();
+        if (activity != null) {
+            activity.runOnUiThread(() -> activity.openUrlOnUiThread(url));
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Activity lifecycle
+    // -------------------------------------------------------------------------
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        currentActivity = new WeakReference<>(this);
         super.onCreate(savedInstanceState);
 
-        Window window = getWindow();
-        if (Build.VERSION.SDK_INT >= 30) {
-            window.setDecorFitsSystemWindows(false);
+        configureEdgeToEdge();
+        setupClipboardWatcher();
+        attachImeView();
+        installInsetsBridge();
+        initPredictiveBackCallback();
+
+        replayPendingHostStateOnUiThread();
+        handleIncomingIntentIfPresent(getIntent());
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        currentActivity = new WeakReference<>(this);
+        View decor = getWindow().getDecorView();
+        if (decor != null) {
+            decor.requestApplyInsets();
         }
+    }
 
-        webView = new WebView(this);
-        webView.setBackgroundColor(Color.parseColor("#FAF9F6"));
-        webView.setFocusable(true);
-        webView.setFocusableInTouchMode(true);
-        webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
-        webView.setHorizontalScrollBarEnabled(false);
-        webView.setVerticalScrollBarEnabled(false);
-
-        WebSettings settings = webView.getSettings();
-        settings.setJavaScriptEnabled(true);
-        settings.setDomStorageEnabled(true);
-        settings.setDatabaseEnabled(true);
-        settings.setMediaPlaybackRequiresUserGesture(false);
-        settings.setAllowFileAccess(false);
-        settings.setAllowContentAccess(true);
-        settings.setSupportZoom(false);
-        settings.setBuiltInZoomControls(false);
-        settings.setDisplayZoomControls(false);
-
-        webView.addJavascriptInterface(new FolioAndroidHost(), "FolioAndroidHost");
-        webView.setWebViewClient(new AssetWebViewClient());
-        webView.setWebChromeClient(new FolioChromeClient());
-
-        installInsetsBridge(webView);
-        installBackBridge();
-
-        setContentView(webView);
-        webView.requestFocus();
-        applyBarAppearance("#FAF9F6", false);
-        webView.loadUrl(START_URL);
-        handleViewIntentIfPresent(getIntent());
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            refreshClipboardMirrorOnUiThread();
+        }
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        handleViewIntentIfPresent(intent);
+        handleIncomingIntentIfPresent(intent);
     }
 
-    private void handleViewIntentIfPresent(Intent intent) {
-        if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction())) {
-            return;
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        if (!nativeOnBackPressed()) {
+            super.onBackPressed();
         }
-        Uri uri = intent.getData();
-        if (uri == null) {
-            return;
-        }
-        try (InputStream in = getContentResolver().openInputStream(uri)) {
-            if (in == null) {
-                return;
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_OPEN_FILE) {
+            long reqId = pendingOpenRequestId;
+            pendingOpenRequestId = 0L;
+            if (resultCode == Activity.RESULT_OK && data != null && data.getData() != null) {
+                Uri uri = data.getData();
+                readUriAsync(uri, (name, bytes) -> nativeOnFilePicked(reqId, name, bytes));
             }
-            byte[] data = readAllBytes(in);
-            String b64 = Base64.encodeToString(data, Base64.NO_WRAP);
-            String seg = uri.getLastPathSegment();
-            final String name = (seg != null && !seg.isEmpty()) ? seg : "Document.md";
-            final String js = "if (window.__folioOpenExternalBytes) { window.__folioOpenExternalBytes("
-                    + quoteJs(name) + ", " + quoteJs(b64) + "); }";
-            webView.postDelayed(() -> webView.evaluateJavascript(js, null), 600);
-        } catch (IOException ignored) {
+        } else if (requestCode == REQ_SAVE_FILE) {
+            byte[] bytes = pendingSaveBytes;
+            pendingSaveBytes = null;
+            if (resultCode == Activity.RESULT_OK
+                    && data != null
+                    && data.getData() != null
+                    && bytes != null) {
+                Uri uri = data.getData();
+                writeUriAsync(uri, bytes);
+            }
         }
     }
 
-    private void installInsetsBridge(View target) {
-        target.setOnApplyWindowInsetsListener((v, windowInsets) -> {
+    @Override
+    protected void onDestroy() {
+        if (Build.VERSION.SDK_INT >= 33 && backCallbackRegistered && backCallback != null) {
+            getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);
+            backCallbackRegistered = false;
+        }
+        if (clipboardManager != null && clipChangedListener != null) {
+            clipboardManager.removePrimaryClipChangedListener(clipChangedListener);
+            clipChangedListener = null;
+        }
+        if (currentActivity.get() == this) {
+            currentActivity = new WeakReference<>(null);
+        }
+        super.onDestroy();
+    }
+
+    // -------------------------------------------------------------------------
+    // Window chrome, insets, predictive back, IME host setup
+    // -------------------------------------------------------------------------
+
+    @SuppressWarnings("deprecation")
+    private void configureEdgeToEdge() {
+        Window window = getWindow();
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(false);
+        } else {
+            View decor = window.getDecorView();
+            if (decor != null) {
+                int flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                        | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
+                decor.setSystemUiVisibility(flags);
+            }
+        }
+    }
+
+    private void attachImeView() {
+        imeView = new FolioImeView(this, new FolioImeView.ImeBridge() {
+            @Override
+            public void onSurroundingReplace(
+                    int deleteBeforeChars, int deleteAfterChars, String text) {
+                nativeOnSurroundingReplace(deleteBeforeChars, deleteAfterChars, text);
+            }
+
+            @Override
+            public void onSurroundingMergePrev() {
+                nativeOnSurroundingMergePrev();
+            }
+
+            @Override
+            public void onSurroundingInsertParagraphBreak() {
+                nativeOnSurroundingInsertParagraphBreak();
+            }
+
+            @Override
+            public void onImePreedit(String text, int cursorStartUtf8, int cursorEndUtf8) {
+                nativeOnImePreedit(text, cursorStartUtf8, cursorEndUtf8);
+            }
+
+            @Override
+            public void onImeCommit(String text) {
+                nativeOnImeCommit(text);
+            }
+
+            @Override
+            public String getSurroundingSnapshotJson() {
+                return nativeGetSurroundingSnapshotJson();
+            }
+
+            @Override
+            public void writeClipboard(String text) {
+                writeClipboardOnUiThread(text);
+            }
+
+            @Override
+            public String readClipboardOnUiThread() {
+                return refreshClipboardMirrorOnUiThread();
+            }
+        });
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                1, 1);
+        addContentView(imeView, params);
+    }
+
+    private void installInsetsBridge() {
+        View decor = getWindow().getDecorView();
+        if (decor == null) {
+            return;
+        }
+        decor.setOnApplyWindowInsetsListener((v, windowInsets) -> {
             float density = Math.max(getResources().getDisplayMetrics().density, 1.0f);
             int topPx;
             int rightPx;
@@ -165,116 +429,308 @@ public final class MainActivity extends Activity {
                 int b = windowInsets.getSystemWindowInsetBottom();
                 @SuppressWarnings("deprecation")
                 int l = windowInsets.getSystemWindowInsetLeft();
+                @SuppressWarnings("deprecation")
+                int stableB = windowInsets.getStableInsetBottom();
                 topPx = t;
                 rightPx = r;
-                bottomPx = 0;
+                bottomPx = stableB;
                 leftPx = l;
-                imeBottomPx = b;
+                imeBottomPx = (b > stableB) ? b : 0;
             }
 
-            final String json = String.format(
-                    Locale.US,
-                    "{\"top\":%.1f,\"right\":%.1f,\"bottom\":%.1f,\"left\":%.1f,\"imeBottom\":%.1f}",
+            nativeOnSafeInsets(
                     topPx / density,
                     rightPx / density,
                     bottomPx / density,
                     leftPx / density,
                     imeBottomPx / density);
-            latestInsetsJson = json;
-            final String js = "if (window.__folioSetNativeInsets) { window.__folioSetNativeInsets(" + json + "); }";
-            webView.post(() -> webView.evaluateJavascript(js, null));
             return windowInsets;
         });
+        decor.post(decor::requestApplyInsets);
     }
 
-    private void installBackBridge() {
+    private void initPredictiveBackCallback() {
         if (Build.VERSION.SDK_INT >= 33) {
-            backCallback = this::dispatchBackToFolio;
-            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
-                    OnBackInvokedDispatcher.PRIORITY_DEFAULT,
-                    backCallback);
+            backCallback = () -> {
+                if (!nativeOnBackPressed()) {
+                    finish();
+                }
+            };
         }
     }
 
-    @Override
-    @SuppressWarnings("deprecation")
-    public void onBackPressed() {
-        dispatchBackToFolio();
+    private void replayPendingHostStateOnUiThread() {
+        applyLatestThemeOnUiThread();
+        applyLatestBackTargetOnUiThread();
+        applyLatestSurroundingOnUiThread();
+        applyLatestImeOnUiThread();
     }
 
-    private void dispatchBackToFolio() {
-        if (webView == null) {
-            finish();
+    private void applyLatestThemeOnUiThread() {
+        String hex;
+        boolean isDark;
+        synchronized (HOST_STATE_LOCK) {
+            hex = HOST_STATE.hasTheme ? HOST_STATE.themeHex : "#FAF9F6";
+            isDark = HOST_STATE.hasTheme && HOST_STATE.themeDark;
+        }
+        applyBarAppearance(hex, isDark);
+    }
+
+    private void applyLatestBackTargetOnUiThread() {
+        boolean hasTarget;
+        synchronized (HOST_STATE_LOCK) {
+            hasTarget = HOST_STATE.backTarget;
+        }
+        if (Build.VERSION.SDK_INT >= 33 && backCallback != null) {
+            if (hasTarget && !backCallbackRegistered) {
+                getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                        OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback);
+                backCallbackRegistered = true;
+            } else if (!hasTarget && backCallbackRegistered) {
+                getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);
+                backCallbackRegistered = false;
+            }
+        }
+    }
+
+    private void applyLatestSurroundingOnUiThread() {
+        if (imeView == null) {
             return;
         }
-        webView.evaluateJavascript(
-                "(function(){ return Boolean(window.__folioBackPressed && window.__folioBackPressed()); })()",
-                result -> {
-                    if (!"true".equals(result)) {
-                        finish();
-                    }
-                });
-    }
-
-    @Override
-    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-        super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == REQ_OPEN_FILE) {
-            ValueCallback<Uri[]> cb = pendingFileChooser;
-            pendingFileChooser = null;
-            if (cb == null) {
-                return;
-            }
-            if (resultCode == Activity.RESULT_OK && data != null && data.getData() != null) {
-                cb.onReceiveValue(new Uri[]{data.getData()});
-            } else {
-                cb.onReceiveValue(null);
-            }
-        } else if (requestCode == REQ_SAVE_FILE) {
-            byte[] bytes = pendingSaveBytes;
-            pendingSaveBytes = null;
-            if (resultCode == Activity.RESULT_OK && data != null && data.getData() != null && bytes != null) {
-                try (OutputStream out = getContentResolver().openOutputStream(data.getData(), "wt")) {
-                    if (out != null) {
-                        out.write(bytes);
-                        out.flush();
-                    }
-                } catch (IOException ignored) {
-                }
-            }
+        boolean hasSur;
+        boolean active;
+        String text;
+        int cursor;
+        int anchor;
+        boolean hasPrev;
+        synchronized (HOST_STATE_LOCK) {
+            hasSur = HOST_STATE.hasSurrounding;
+            active = HOST_STATE.surActive;
+            text = HOST_STATE.surText;
+            cursor = HOST_STATE.surCursorUtf16;
+            anchor = HOST_STATE.surAnchorUtf16;
+            hasPrev = HOST_STATE.surHasPrevBlock;
+        }
+        if (hasSur) {
+            imeView.applySurroundingState(active, text, cursor, anchor, hasPrev);
         }
     }
 
-    @Override
-    protected void onDestroy() {
-        if (Build.VERSION.SDK_INT >= 33 && backCallback != null) {
-            getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);
-            backCallback = null;
+    private void applyLatestImeOnUiThread() {
+        if (imeView == null) {
+            return;
         }
-        if (webView != null) {
-            webView.destroy();
-            webView = null;
+        boolean hasIme;
+        boolean enabled;
+        int purpose;
+        float x;
+        float y;
+        float w;
+        float h;
+        synchronized (HOST_STATE_LOCK) {
+            hasIme = HOST_STATE.hasIme;
+            enabled = HOST_STATE.imeEnabled;
+            purpose = HOST_STATE.imePurpose;
+            x = HOST_STATE.imeX;
+            y = HOST_STATE.imeY;
+            w = HOST_STATE.imeW;
+            h = HOST_STATE.imeH;
         }
-        super.onDestroy();
+        if (hasIme) {
+            imeView.applyImeState(enabled, purpose, x, y, w, h);
+        }
     }
 
+    @SuppressWarnings("deprecation")
     private void applyBarAppearance(String hexColor, boolean isDark) {
         try {
             int color = Color.parseColor(hexColor);
-            Window w = getWindow();
-            w.setStatusBarColor(color);
-            w.setNavigationBarColor(color);
+            Window window = getWindow();
+            View decor = window.getDecorView();
+            if (decor != null) {
+                decor.setBackgroundColor(color);
+            }
+            if (Build.VERSION.SDK_INT < 35) {
+                window.setStatusBarColor(color);
+                window.setNavigationBarColor(color);
+            }
             if (Build.VERSION.SDK_INT >= 30) {
-                View decor = w.getDecorView();
                 WindowInsetsController ctl = decor != null ? decor.getWindowInsetsController() : null;
                 if (ctl != null) {
                     int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
                             | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
                     ctl.setSystemBarsAppearance(isDark ? 0 : mask, mask);
                 }
+            } else if (decor != null) {
+                int flags = decor.getSystemUiVisibility();
+                int lightMask = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                        | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                if (isDark) {
+                    flags &= ~lightMask;
+                } else {
+                    flags |= lightMask;
+                }
+                decor.setSystemUiVisibility(flags);
             }
         } catch (IllegalArgumentException ignored) {
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Clipboard mirror
+    // -------------------------------------------------------------------------
+
+    private void setupClipboardWatcher() {
+        clipboardManager = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (clipboardManager != null) {
+            clipChangedListener = this::refreshClipboardMirrorOnUiThread;
+            clipboardManager.addPrimaryClipChangedListener(clipChangedListener);
+            refreshClipboardMirrorOnUiThread();
+        }
+    }
+
+    private void writeClipboardOnUiThread(String text) {
+        String safeText = text != null ? text : "";
+        clipboardMirror = safeText;
+        if (clipboardManager != null) {
+            clipboardManager.setPrimaryClip(ClipData.newPlainText("Folio", safeText));
+        }
+    }
+
+    private String refreshClipboardMirrorOnUiThread() {
+        if (clipboardManager == null) {
+            return clipboardMirror;
+        }
+        try {
+            if (!clipboardManager.hasPrimaryClip()) {
+                if (hasWindowFocus()) {
+                    clipboardMirror = "";
+                }
+                return clipboardMirror;
+            }
+            ClipData clip = clipboardManager.getPrimaryClip();
+            if (clip == null || clip.getItemCount() == 0) {
+                return clipboardMirror;
+            }
+            CharSequence seq = clip.getItemAt(0).coerceToText(this);
+            String value = seq != null ? seq.toString() : "";
+            clipboardMirror = value;
+            return value;
+        } catch (SecurityException ignored) {
+            return clipboardMirror;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Storage Access Framework, ACTION_VIEW, and external URLs
+    // -------------------------------------------------------------------------
+
+    private void openFilePickerOnUiThread(long requestId, String accept) {
+        pendingOpenRequestId = requestId;
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        try {
+            startActivityForResult(Intent.createChooser(intent, "Open document"), REQ_OPEN_FILE);
+        } catch (ActivityNotFoundException ignored) {
+            pendingOpenRequestId = 0L;
+        }
+    }
+
+    private void saveFileBytesOnUiThread(String suggestedName, String mimeType, byte[] data) {
+        pendingSaveBytes = data;
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        String cleanMime = (mimeType != null && mimeType.contains(";"))
+                ? mimeType.substring(0, mimeType.indexOf(';')).trim()
+                : (mimeType != null && !mimeType.isEmpty() ? mimeType : "text/markdown");
+        intent.setType(cleanMime);
+        intent.putExtra(
+                Intent.EXTRA_TITLE,
+                (suggestedName != null && !suggestedName.isEmpty()) ? suggestedName : "Untitled.md");
+        try {
+            startActivityForResult(intent, REQ_SAVE_FILE);
+        } catch (ActivityNotFoundException ignored) {
+            pendingSaveBytes = null;
+        }
+    }
+
+    private void openUrlOnUiThread(String url) {
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            startActivity(intent);
+        } catch (ActivityNotFoundException | SecurityException ignored) {
+        }
+    }
+
+    private void handleIncomingIntentIfPresent(Intent intent) {
+        if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction())) {
+            return;
+        }
+        Uri uri = intent.getData();
+        if (uri == null) {
+            return;
+        }
+        readUriAsync(uri, MainActivity::nativeOnExternalBytes);
+    }
+
+    private interface BytesCallback {
+        void onBytes(String displayName, byte[] data);
+    }
+
+    private void readUriAsync(Uri uri, BytesCallback callback) {
+        final String displayName = resolveDisplayName(uri);
+        Thread worker = new Thread(() -> {
+            try (InputStream in = getContentResolver().openInputStream(uri)) {
+                if (in == null) {
+                    return;
+                }
+                byte[] bytes = readAllBytes(in);
+                callback.onBytes(displayName, bytes);
+            } catch (IOException | SecurityException ignored) {
+            }
+        }, "folio-android-saf-read");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    private void writeUriAsync(Uri uri, byte[] bytes) {
+        Thread worker = new Thread(() -> {
+            try (OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
+                if (out != null) {
+                    out.write(bytes);
+                    out.flush();
+                }
+            } catch (IOException | SecurityException ignored) {
+            }
+        }, "folio-android-saf-write");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    private String resolveDisplayName(Uri uri) {
+        try (Cursor cursor = getContentResolver().query(
+                uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                int col = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (col >= 0) {
+                    String name = cursor.getString(col);
+                    if (name != null && !name.isEmpty()) {
+                        return name;
+                    }
+                }
+            }
+        } catch (RuntimeException ignored) {
+        }
+        String seg = uri.getLastPathSegment();
+        if (seg != null && !seg.isEmpty()) {
+            int slash = Math.max(seg.lastIndexOf('/'), seg.lastIndexOf(':'));
+            String leaf = slash >= 0 ? seg.substring(slash + 1) : seg;
+            if (!leaf.isEmpty()) {
+                return leaf;
+            }
+        }
+        return "Document.md";
     }
 
     private static byte[] readAllBytes(InputStream in) throws IOException {
@@ -285,196 +741,5 @@ public final class MainActivity extends Activity {
             buffer.write(chunk, 0, read);
         }
         return buffer.toByteArray();
-    }
-
-    private static String quoteJs(String raw) {
-        String escaped = raw
-                .replace("\\", "\\\\")
-                .replace("\"", "\\\"")
-                .replace("\n", "\\n")
-                .replace("\r", "\\r");
-        return "\"" + escaped + "\"";
-    }
-
-    private static String mimeTypeForPath(String path) {
-        String lower = path.toLowerCase(Locale.US);
-        if (lower.endsWith(".html")) return "text/html";
-        if (lower.endsWith(".js") || lower.endsWith(".mjs")) return "text/javascript";
-        if (lower.endsWith(".wasm")) return "application/wasm";
-        if (lower.endsWith(".css")) return "text/css";
-        if (lower.endsWith(".json") || lower.endsWith(".webmanifest")) return "application/json";
-        if (lower.endsWith(".svg")) return "image/svg+xml";
-        if (lower.endsWith(".png")) return "image/png";
-        if (lower.endsWith(".ttf")) return "font/ttf";
-        if (lower.endsWith(".otf")) return "font/otf";
-        if (lower.endsWith(".ttc")) return "font/collection";
-        if (lower.endsWith(".woff2")) return "font/woff2";
-        return "application/octet-stream";
-    }
-
-    private final class AssetWebViewClient extends WebViewClient {
-        @Override
-        public void onPageFinished(WebView view, String url) {
-            super.onPageFinished(view, url);
-            view.requestApplyInsets();
-            final String json = latestInsetsJson;
-            view.evaluateJavascript(
-                    "if (window.__folioSetNativeInsets) { window.__folioSetNativeInsets(" + json + "); }",
-                    null);
-        }
-
-        @Override
-        public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
-            Uri uri = request.getUrl();
-            if (uri == null || !"https".equalsIgnoreCase(uri.getScheme())
-                    || !VIRTUAL_HOST.equalsIgnoreCase(uri.getHost())) {
-                return super.shouldInterceptRequest(view, request);
-            }
-            String rawPath = uri.getPath();
-            if (rawPath == null || rawPath.isEmpty() || "/".equals(rawPath)) {
-                rawPath = "/index.html";
-            }
-            String rel = rawPath.startsWith("/") ? rawPath.substring(1) : rawPath;
-            if (rel.contains("..")) {
-                return new WebResourceResponse("text/plain", "utf-8", 403, "Forbidden", null, null);
-            }
-            String assetPath = "web/" + rel;
-            try {
-                InputStream stream = getAssets().open(assetPath);
-                String mime = mimeTypeForPath(rel);
-                Map<String, String> headers = new HashMap<>();
-                headers.put("Cross-Origin-Opener-Policy", "same-origin");
-                headers.put("Cross-Origin-Embedder-Policy", "require-corp");
-                headers.put("Cache-Control", "no-cache");
-                String encoding = mime.startsWith("text/") || "application/json".equals(mime) ? "utf-8" : null;
-                return new WebResourceResponse(mime, encoding, 200, "OK", headers, stream);
-            } catch (IOException e) {
-                return new WebResourceResponse("text/plain", "utf-8", 404, "Not Found", null, null);
-            }
-        }
-    }
-
-    private final class FolioChromeClient extends WebChromeClient {
-        @Override
-        public boolean onConsoleMessage(ConsoleMessage consoleMessage) {
-            if (consoleMessage != null) {
-                String msg = consoleMessage.message()
-                        + " (" + consoleMessage.sourceId() + ":" + consoleMessage.lineNumber() + ")";
-                ConsoleMessage.MessageLevel level = consoleMessage.messageLevel();
-                if (level == ConsoleMessage.MessageLevel.ERROR) {
-                    Log.e("FolioWeb", msg);
-                } else if (level == ConsoleMessage.MessageLevel.WARNING) {
-                    Log.w("FolioWeb", msg);
-                } else {
-                    Log.i("FolioWeb", msg);
-                }
-            }
-            return true;
-        }
-
-        @Override
-        public boolean onShowFileChooser(
-                WebView view,
-                ValueCallback<Uri[]> filePathCallback,
-                FileChooserParams fileChooserParams) {
-            if (pendingFileChooser != null) {
-                pendingFileChooser.onReceiveValue(null);
-            }
-            pendingFileChooser = filePathCallback;
-            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-            intent.addCategory(Intent.CATEGORY_OPENABLE);
-            intent.setType("*/*");
-            startActivityForResult(Intent.createChooser(intent, "Open document"), REQ_OPEN_FILE);
-            return true;
-        }
-    }
-
-    public final class FolioAndroidHost {
-        @JavascriptInterface
-        public void saveDocumentBase64(String suggestedName, String mimeType, String base64Bytes) {
-            if (base64Bytes == null) {
-                return;
-            }
-            pendingSaveBytes = Base64.decode(base64Bytes, Base64.DEFAULT);
-            runOnUiThread(() -> {
-                Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
-                intent.addCategory(Intent.CATEGORY_OPENABLE);
-                String cleanMime = (mimeType != null && mimeType.contains(";"))
-                        ? mimeType.substring(0, mimeType.indexOf(';')).trim()
-                        : (mimeType != null && !mimeType.isEmpty() ? mimeType : "text/markdown");
-                intent.setType(cleanMime);
-                intent.putExtra(Intent.EXTRA_TITLE,
-                        (suggestedName != null && !suggestedName.isEmpty()) ? suggestedName : "Untitled.md");
-                startActivityForResult(intent, REQ_SAVE_FILE);
-            });
-        }
-
-        @JavascriptInterface
-        public void writeClipboard(String text) {
-            runOnUiThread(() -> {
-                ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-                if (cm != null) {
-                    cm.setPrimaryClip(ClipData.newPlainText("Folio", text != null ? text : ""));
-                }
-            });
-        }
-
-        @JavascriptInterface
-        public String readClipboard() {
-            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-            if (cm == null || !cm.hasPrimaryClip()) {
-                return "";
-            }
-            ClipData clip = cm.getPrimaryClip();
-            if (clip == null || clip.getItemCount() == 0) {
-                return "";
-            }
-            CharSequence seq = clip.getItemAt(0).coerceToText(MainActivity.this);
-            return seq != null ? seq.toString() : "";
-        }
-
-        @JavascriptInterface
-        public String getNativeInsetsJson() {
-            return latestInsetsJson;
-        }
-
-        @JavascriptInterface
-        public void showSoftKeyboard() {
-            runOnUiThread(() -> {
-                if (webView != null) {
-                    webView.removeCallbacks(pendingShowImeRunnable);
-                    // Wait 45 ms for Blink's Mojo TextInputStateChanged (inputType 0x2c0a1)
-                    // to reach WebView's ImeAdapterImpl before requesting showSoftInput.
-                    webView.postDelayed(pendingShowImeRunnable, 45);
-                }
-            });
-        }
-
-        @JavascriptInterface
-        public void hideSoftKeyboard() {
-            runOnUiThread(() -> {
-                if (webView != null) {
-                    webView.removeCallbacks(pendingShowImeRunnable);
-                    InputMethodManager imm =
-                            (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
-                    if (imm != null) {
-                        imm.hideSoftInputFromWindow(webView.getWindowToken(), 0);
-                    }
-                }
-            });
-        }
-
-        @JavascriptInterface
-        public void setStatusBarAppearance(String hexColor, boolean isDark) {
-            runOnUiThread(() -> {
-                applyBarAppearance(hexColor, isDark);
-                if (webView != null) {
-                    try {
-                        webView.setBackgroundColor(Color.parseColor(hexColor));
-                    } catch (IllegalArgumentException ignored) {
-                    }
-                }
-            });
-        }
     }
 }

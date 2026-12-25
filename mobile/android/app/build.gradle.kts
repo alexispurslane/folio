@@ -8,7 +8,7 @@ android {
 
     defaultConfig {
         applicationId = "dev.alexispurslane.folio"
-        minSdk = 28
+        minSdk = 29
         targetSdk = 36
         versionCode = 700
         versionName = "0.7.0"
