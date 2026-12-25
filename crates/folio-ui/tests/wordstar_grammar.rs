@@ -686,3 +686,152 @@ fn wordstar_rails_fit_inside_unchanged_parting_pockets_without_overlap() {
         "multi-block deck rail {deck_multi:?} must fit inside 1100 px window"
     );
 }
+
+#[test]
+fn wordstar_hud_frame_and_parting_glide_in_lockstep_with_caret() {
+    use folio_typo::Rect;
+    use folio_ui::motion::{CARET_GLIDE_MACRO_MS, MotionClock, MotionClockInit, WordStarRailSync};
+    use folio_ui::{WORDSTAR_PARTING_ABOVE_PX, WORDSTAR_PARTING_BELOW_BASE_PX};
+
+    let mut clock = MotionClock::new(MotionClockInit {
+        panels: folio_ui::PanelSettings::default(),
+        workbench_framed: false,
+        left_tab_idx: 0,
+        right_tab_idx: 0,
+        reduce_motion: false,
+        instant_mode: false,
+    });
+    let pane_id = 1u64;
+    let origin = (0.0_f32, 48.0_f32);
+
+    // Reveal the full HUD on block 0 and let reveal settle completely.
+    clock.sync_wordstar_rail_parting(WordStarRailSync {
+        pane_id,
+        full_visible: true,
+        sel_visible: false,
+        frame_range: (0, 0),
+        from_doc_frame: None,
+    });
+    for _ in 0..8 {
+        let _ = clock.advance_dt_ms(40.0);
+    }
+    clock.check_invariants();
+    assert!(!clock.has_active(), "settled HUD reveal must reach 0% idle CPU");
+
+    // Move from block 0 (y=100, h=50) to block 1 (y=160, h=70) alongside a macro CaretGlide.
+    let from_caret = Rect {
+        x: 260.0,
+        y: 100.0,
+        width: 2.0,
+        height: 22.0,
+    };
+    let target_caret = Rect {
+        x: 260.0,
+        y: 160.0,
+        width: 2.0,
+        height: 22.0,
+    };
+    let block0_frame = (250.0, 148.0, 680.0, 58.0);
+    let block1_frame = (250.0, 208.0, 680.0, 78.0);
+    let from_doc_frame = (
+        block0_frame.0 - origin.0,
+        block0_frame.1 - origin.1,
+        block0_frame.2,
+        block0_frame.3,
+    );
+
+    clock.begin_caret_glide_with_style(pane_id, from_caret, true);
+    clock.sync_wordstar_rail_parting(WordStarRailSync {
+        pane_id,
+        full_visible: true,
+        sel_visible: false,
+        frame_range: (1, 1),
+        from_doc_frame: Some(from_doc_frame),
+    });
+    assert!(clock.has_active(), "block switch must animate HUD frame and parting");
+
+    // Frame 0 (elapsed = 0): zero teleport on HUD frame and block parting.
+    let f0 = clock.resolve_wordstar_hud_frame(pane_id, block1_frame, origin, 0.0);
+    assert!((f0.1 - block0_frame.1).abs() < 0.01, "HUD frame must start at old block Y");
+    assert!((f0.3 - block0_frame.3).abs() < 0.01, "HUD frame must start at old block height");
+    let p0 = clock.active_block_parting(pane_id).expect("parting active");
+    assert!(p0.y_offset_for(0).abs() < 0.01, "block 0 must start unshifted at frame 0");
+    assert!(
+        (p0.y_offset_for(1) - WORDSTAR_PARTING_BELOW_BASE_PX).abs() < 0.05,
+        "block 1 must start at its old parted offset at frame 0"
+    );
+
+    // Mid-flight (40 ms): HUD frame, block parting, and caret all share exact ease_out_expo pace.
+    let _ = clock.advance_dt_ms(40.0);
+    clock.check_invariants();
+    let caret_u = clock
+        .active_caret_glide()
+        .expect("caret glide active")
+        .progress();
+    let f_mid = clock.resolve_wordstar_hud_frame(pane_id, block1_frame, origin, 0.0);
+    let expected_mid_y = block0_frame.1 + (block1_frame.1 - block0_frame.1) * caret_u;
+    let expected_mid_h = block0_frame.3 + (block1_frame.3 - block0_frame.3) * caret_u;
+    assert!(
+        (f_mid.1 - expected_mid_y).abs() < 0.05,
+        "HUD Y {f_mid:?} must match caret ease_out_expo pace (expected {expected_mid_y})"
+    );
+    assert!(
+        (f_mid.3 - expected_mid_h).abs() < 0.05,
+        "HUD height {f_mid:?} must match caret ease_out_expo pace (expected {expected_mid_h})"
+    );
+    let p_mid = clock.active_block_parting(pane_id).expect("parting active");
+    assert!(
+        (p_mid.y_offset_for(0) - (-WORDSTAR_PARTING_ABOVE_PX * caret_u)).abs() < 0.05,
+        "block 0 must glide smoothly up toward -WORDSTAR_PARTING_ABOVE_PX"
+    );
+    assert!(
+        (p_mid.y_offset_for(1) - WORDSTAR_PARTING_BELOW_BASE_PX * (1.0 - caret_u)).abs() < 0.05,
+        "block 1 must glide smoothly up toward 0"
+    );
+    let caret_mid = clock
+        .active_caret_glide()
+        .expect("caret glide active")
+        .resolve_draw_rect(target_caret);
+    assert!(caret_mid.y > from_caret.y && caret_mid.y < target_caret.y);
+
+    // Chaining a second move mid-glide (1 -> 2) from the live interpolated frame must not jump back.
+    let live_doc_mid = (f_mid.0 - origin.0, f_mid.1 - origin.1, f_mid.2, f_mid.3);
+    let block2_frame = (250.0, 290.0, 680.0, 64.0);
+    clock.begin_caret_glide_with_style(pane_id, caret_mid, true);
+    clock.sync_wordstar_rail_parting(WordStarRailSync {
+        pane_id,
+        full_visible: true,
+        sel_visible: false,
+        frame_range: (2, 2),
+        from_doc_frame: Some(live_doc_mid),
+    });
+    let f_chain0 = clock.resolve_wordstar_hud_frame(pane_id, block2_frame, origin, 0.0);
+    assert!(
+        (f_chain0.1 - f_mid.1).abs() < 0.05,
+        "chained block switch must continue from live interpolated Y without jumping backward"
+    );
+
+    // After CARET_GLIDE_MACRO_MS, both caret and HUD frame settle cleanly with 0% idle CPU.
+    for _ in 0..4 {
+        let _ = clock.advance_dt_ms(CARET_GLIDE_MACRO_MS / 3.0);
+    }
+    clock.check_invariants();
+    assert!(!clock.has_active(), "HUD frame glide must settle to 0% idle CPU");
+    let f_end = clock.resolve_wordstar_hud_frame(pane_id, block2_frame, origin, 0.0);
+    assert!((f_end.1 - block2_frame.1).abs() < 0.01);
+    assert!((f_end.3 - block2_frame.3).abs() < 0.01);
+
+    // Reduce motion must snap immediately without activating frame glide.
+    clock.set_reduce_motion(true);
+    clock.sync_wordstar_rail_parting(WordStarRailSync {
+        pane_id,
+        full_visible: true,
+        sel_visible: false,
+        frame_range: (3, 3),
+        from_doc_frame: Some((250.0, 242.0, 680.0, 64.0)),
+    });
+    assert!(
+        !clock.has_active(),
+        "reduce_motion must snap HUD frame immediately without starting a glide"
+    );
+}

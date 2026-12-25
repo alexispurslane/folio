@@ -727,6 +727,8 @@ impl FolioApp {
                 }
                 if summary.selection_changed {
                     self.sync_selection_toolbar_on_change();
+                } else if prev_block != next_block {
+                    self.sync_wordstar_rail_motion();
                 }
                 if let Some(command) = summary.app_cmd {
                     tasks.push(self.handle_app_command(pane_id, command));

@@ -237,6 +237,9 @@ pub struct LiveTabModel {
     /// Exact selection range that `last_selection_rect` was measured for on the last drawn frame.
     pub(crate) last_selection_rect_for: Option<Range<DocPos>>,
     pub visible_blocks: Arc<[VisibleBlockRect]>,
+    /// Exact [`BlockPartingMotion`] applied when `visible_blocks` was last drawn (used to
+    /// recover unparted rest Y coordinates for smooth HUD frame glides).
+    pub last_applied_parting: Option<crate::render_list::BlockPartingMotion>,
     pub visible_images: Arc<[VisibleImageRect]>,
     pub visible_videos: Arc<[VisibleVideoRect]>,
     pub visible_transclusions: Arc<[VisibleTransclusionRect]>,
@@ -291,6 +294,7 @@ impl LiveTabModel {
             last_selection_rect: None,
             last_selection_rect_for: None,
             visible_blocks: Arc::from([]),
+            last_applied_parting: None,
             visible_images: Arc::from([]),
             visible_videos: Arc::from([]),
             visible_transclusions: Arc::from([]),
@@ -1084,6 +1088,7 @@ impl<Message> DocumentWidget<Message> {
                         canvas_origin_y: bounds.y,
                         last_selection_rect: prepared.selection_viewport_rect,
                         visible_blocks: Arc::from(prepared.block_rects),
+                        applied_parting: self.motion.block_parting,
                         visible_images: Arc::from(prepared.image_rects),
                         visible_videos: Arc::from(prepared.video_rects),
                         visible_transclusions: Arc::from(prepared.transclusion_rects),

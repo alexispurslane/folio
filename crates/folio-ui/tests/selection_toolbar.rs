@@ -4,8 +4,8 @@ use folio_typo::{
     FontLibrary, GlyphAtlas, ParagraphLayoutEngine, RasterMode, TypographyConfig,
 };
 use folio_ui::app::{
-    FolioBootConfig, Message, SELECTION_LINK_BUTTON_ID, SELECTION_LINK_INPUT_ID,
-    SELECTION_TOOLBAR_ID, SelectionFormatAction,
+    FolioBootConfig, Message, SELECTION_ITALIC_BUTTON_ID, SELECTION_LINK_BUTTON_ID,
+    SELECTION_LINK_INPUT_ID, SELECTION_TOOLBAR_ID, SelectionFormatAction,
 };
 use folio_ui::{
     DocumentFrameParams, FocusDimmingMode, FolioApp, FrameRenderResources, PaneSurface,
@@ -72,7 +72,7 @@ fn selection_toolbar_appears_on_highlight_formats_text_and_expands_link_url_inpu
             .expect("selection toolbar")
             .bounds();
         assert!(sim.find("B").is_ok());
-        assert!(sim.find("I").is_ok());
+        assert!(sim.find(selector::id(SELECTION_ITALIC_BUTTON_ID)).is_ok());
         assert!(sim.find("U").is_ok());
         assert!(sim.find("S").is_ok());
         let link_btn_bounds = sim
@@ -673,6 +673,7 @@ fn frame_geometry_ready_hiding_selection_closes_open_selection_link_editor() {
                 content_top_pad_y: 0.0,
                 grip_y: 44.0,
             }]),
+            applied_parting: None,
             visible_images: Arc::from([]),
             visible_videos: Arc::from([]),
             visible_transclusions: Arc::from([]),

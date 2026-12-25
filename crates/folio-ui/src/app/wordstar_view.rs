@@ -105,8 +105,20 @@ impl FolioApp {
             .map(|sel| tab.doc.read(|doc| doc.active_inline_formats(sel)))
             .unwrap_or_default();
 
-        let frame =
-            compute_active_block_frame(tab, frame_range, (origin_x, origin_y), (vp_w, vp_h));
+        let focus_offset_y = self.motion.wordstar_focus_offset_y(pane_id.0);
+        let target_frame = compute_active_block_frame(
+            tab,
+            frame_range,
+            focus_offset_y,
+            (origin_x, origin_y),
+            (vp_w, vp_h),
+        );
+        let frame = self.motion.resolve_wordstar_hud_frame(
+            pane_id.0,
+            target_frame,
+            (origin_x, origin_y),
+            tab.last_drawn_scroll_y as f32,
+        );
         let full_below_needed =
             RAIL_HEIGHT_PX + 6.0 + RAIL_ROW_STRIDE_PX * (1.0 + sel_alpha);
         let lower_base_y = (frame.1 + frame.3 + 2.5)
@@ -263,24 +275,28 @@ fn push_full_hud_layers<'a>(
     );
 }
 
-fn compute_active_block_frame(
+pub(super) fn compute_active_block_frame(
     tab: &crate::doc_widget::LiveTabModel,
     frame_range: (usize, usize),
+    focus_offset_y: f32,
     pane_origin: (f32, f32),
     vp_size: (f32, f32),
 ) -> (f32, f32, f32, f32) {
     let (ox, oy) = pane_origin;
     let (vp_w, vp_h) = vp_size;
+    let applied_parting = tab.last_applied_parting;
     let mut min_x = f32::MAX;
     let mut min_y = f32::MAX;
     let mut max_x = f32::MIN;
     let mut max_y = f32::MIN;
     for br in tab.visible_blocks.iter() {
         if br.block_idx >= frame_range.0 && br.block_idx <= frame_range.1 {
+            let rest_y = br.y - applied_parting.map_or(0.0, |p| p.y_offset_for(br.block_idx));
+            let y = rest_y + focus_offset_y;
             min_x = min_x.min(br.x);
-            min_y = min_y.min(br.y);
+            min_y = min_y.min(y);
             max_x = max_x.max(br.x + br.width);
-            max_y = max_y.max(br.y + br.height);
+            max_y = max_y.max(y + br.height);
         }
     }
     if min_x < max_x && min_y < max_y {
@@ -293,7 +309,7 @@ fn compute_active_block_frame(
         let caret = tab.current_caret_rect();
         let fw = (vp_w * 0.68).clamp(320.0, 680.0);
         let fx = ox + (vp_w - fw) * 0.5;
-        let fy = (oy + caret.y - 8.0).clamp(oy + 56.0, oy + vp_h - 170.0);
+        let fy = (oy + caret.y + focus_offset_y - 8.0).clamp(oy + 56.0, oy + vp_h - 170.0);
         (fx, fy, fw, 56.0)
     }
 }

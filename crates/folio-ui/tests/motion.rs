@@ -1134,7 +1134,13 @@ fn drag_and_wordstar_rail_parting_emit_exact_gaps_pockets_and_slide_offsets() {
     clock.clear_block_drag_parting();
 
     // 2. ActiveRailParting: selection-only stage opens only the lower pocket between blocks
-    clock.sync_wordstar_rail_parting(7, false, true, (2, 2));
+    clock.sync_wordstar_rail_parting(folio_ui::motion::WordStarRailSync {
+        pane_id: 7,
+        full_visible: false,
+        sel_visible: true,
+        frame_range: (2, 2),
+        from_doc_frame: None,
+    });
     for _ in 0..20 {
         let _ = clock.advance_dt_ms(16.0);
     }
@@ -1152,7 +1158,13 @@ fn drag_and_wordstar_rail_parting_emit_exact_gaps_pockets_and_slide_offsets() {
     );
 
     // 3. Holding Ctrl fills in upper + full lower parting and slides moved blocks
-    clock.sync_wordstar_rail_parting(7, true, true, (2, 4));
+    clock.sync_wordstar_rail_parting(folio_ui::motion::WordStarRailSync {
+        pane_id: 7,
+        full_visible: true,
+        sel_visible: true,
+        frame_range: (2, 4),
+        from_doc_frame: None,
+    });
     for _ in 0..20 {
         let _ = clock.advance_dt_ms(16.0);
     }

@@ -3,10 +3,15 @@
 //! All transitions run strictly while [`MotionClock::has_active`] is `true`, driving
 //! `iced::window::frames()` only during active motion so resting CPU usage stays `0.0%`.
 
+mod parting;
+
+pub use parting::WordStarRailSync;
+
 use crate::render_list::{
-    BlockPartingMotion, CanvasMotionParams, CanvasRangeFlash, DragGhostFrameParams, EasingBlockGap,
-    FlashKind, FlashScope, MAX_CANVAS_RANGE_FLASHES, MAX_PARTING_GAPS,
+    BlockPartingMotion, CanvasMotionParams, CanvasRangeFlash, DragGhostFrameParams, FlashKind,
+    FlashScope, MAX_CANVAS_RANGE_FLASHES,
 };
+use parting::{ActiveDragParting, ActiveRailParting, ActiveWordStarFrameGlide};
 use crate::theme::ThemePalette;
 use folio_core::DocPos;
 use folio_typo::Rect;
@@ -554,162 +559,6 @@ pub struct MotionClockInit {
     pub right_tab_idx: usize,
     pub reduce_motion: bool,
     pub instant_mode: bool,
-}
-
-#[derive(Debug, Clone)]
-struct ActiveDragParting {
-    pane_id: u64,
-    /// Merged source block runs `(run_end_plus_one, run_height_px)` collapsed during drag.
-    source_spans: Vec<(usize, f32)>,
-    source_collapse: Tween,
-    /// Easing insertion pocket(s) `(drop_idx, open_tween)` (at most 2: opening + closing).
-    target_gaps: Vec<(usize, Tween)>,
-    /// Currently hovered valid `(drop_idx, rest_drop_y)`.
-    active_drop: Option<(usize, f32)>,
-    total_ghost_height_px: f32,
-}
-
-impl ActiveDragParting {
-    fn is_animating(&self) -> bool {
-        self.source_collapse.is_active() || self.target_gaps.iter().any(|(_, tw)| tw.is_active())
-    }
-
-    fn advance_ms(&mut self, step: f32) {
-        self.source_collapse.advance_ms(step);
-        for (_, tw) in &mut self.target_gaps {
-            tw.advance_ms(step);
-        }
-        self.target_gaps
-            .retain(|(_, tw)| tw.is_active() || tw.value() > 0.005);
-    }
-
-    fn snap_spatial(&mut self) {
-        self.source_collapse.snap(self.source_collapse.target());
-        for (_, tw) in &mut self.target_gaps {
-            tw.snap(tw.target());
-        }
-        self.target_gaps.retain(|(_, tw)| tw.value() > 0.005);
-    }
-
-    fn to_block_parting(&self) -> BlockPartingMotion {
-        let mut gaps = [None; MAX_PARTING_GAPS];
-        let mut slot = 0usize;
-        let c = self.source_collapse.value().clamp(0.0, 1.0);
-        if c > 0.005 {
-            for &(before_block, height_px) in &self.source_spans {
-                if slot >= MAX_PARTING_GAPS {
-                    break;
-                }
-                gaps[slot] = Some(EasingBlockGap {
-                    before_block,
-                    delta_px: -(height_px * c),
-                });
-                slot += 1;
-            }
-        }
-        for &(drop_idx, tw) in &self.target_gaps {
-            if slot >= MAX_PARTING_GAPS {
-                break;
-            }
-            let open = tw.value().clamp(0.0, 1.0);
-            if open > 0.005 {
-                gaps[slot] = Some(EasingBlockGap {
-                    before_block: drop_idx,
-                    delta_px: self.total_ghost_height_px * open,
-                });
-                slot += 1;
-            }
-        }
-        BlockPartingMotion {
-            gaps,
-            drag_source_collapse: c,
-            ..BlockPartingMotion::default()
-        }
-    }
-
-    fn to_drag_ghost(&self, parting: &BlockPartingMotion) -> Option<DragGhostFrameParams> {
-        let (drop_idx, rest_drop_y) = self.active_drop?;
-        let open_progress = self
-            .target_gaps
-            .iter()
-            .find_map(|&(idx, tw)| (idx == drop_idx).then_some(tw.value().clamp(0.0, 1.0)))
-            .unwrap_or(1.0);
-        Some(DragGhostFrameParams {
-            drop_idx,
-            drop_y: rest_drop_y + parting.y_offset_for_gap_top(drop_idx),
-            total_height_px: self.total_ghost_height_px,
-            opacity: DRAG_GHOST_OPACITY,
-            open_progress,
-        })
-    }
-
-    fn check_invariants(&self) {
-        self.source_collapse.check_invariants();
-        assert!(self.total_ghost_height_px.is_finite() && self.total_ghost_height_px >= 0.0);
-        for (_, tw) in &self.target_gaps {
-            tw.check_invariants();
-            assert!((0.0..=1.0).contains(&tw.value()));
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct ActiveRailParting {
-    pane_id: u64,
-    frame_range: (usize, usize),
-    reveal: Tween,
-    sel_row: Tween,
-    block_slide: Tween,
-}
-
-impl ActiveRailParting {
-    fn is_animating(&self) -> bool {
-        self.reveal.is_active() || self.sel_row.is_active() || self.block_slide.is_active()
-    }
-
-    fn is_visible(&self) -> bool {
-        self.reveal.value() > 0.005
-            || self.sel_row.value() > 0.005
-            || self.block_slide.value().abs() > 0.2
-    }
-
-    fn advance_ms(&mut self, step: f32) {
-        self.reveal.advance_ms(step);
-        self.sel_row.advance_ms(step);
-        self.block_slide.advance_ms(step);
-    }
-
-    fn snap_spatial(&mut self) {
-        self.reveal.snap(self.reveal.target());
-        self.sel_row.snap(self.sel_row.target());
-        self.block_slide.snap(0.0);
-    }
-
-    fn to_block_parting(&self) -> BlockPartingMotion {
-        let rev = self.reveal.value().clamp(0.0, 1.0);
-        let sel = self.sel_row.value().clamp(0.0, 1.0);
-        let above_px = crate::wordstar_grammar::WORDSTAR_PARTING_ABOVE_PX * rev;
-        let below_sel_only = crate::wordstar_grammar::WORDSTAR_PARTING_BELOW_SEL_ONLY_PX * sel;
-        let below_full = crate::wordstar_grammar::WORDSTAR_PARTING_BELOW_BASE_PX
-            + crate::wordstar_grammar::WORDSTAR_PARTING_BELOW_SEL_EXTRA_PX * sel;
-        let below_px = below_sel_only + (below_full - below_sel_only) * rev;
-        BlockPartingMotion {
-            frame_first_block: self.frame_range.0,
-            frame_last_block: self.frame_range.1,
-            above_px,
-            below_px,
-            focus_offset_y: self.block_slide.value(),
-            ..BlockPartingMotion::default()
-        }
-    }
-
-    fn check_invariants(&self) {
-        self.reveal.check_invariants();
-        self.sel_row.check_invariants();
-        self.block_slide.check_invariants();
-        assert!((0.0..=1.0).contains(&self.reveal.value()));
-        assert!((0.0..=1.0).contains(&self.sel_row.value()));
-    }
 }
 
 /// Single-owner UI and canvas motion clock guaranteeing `0.0%` idle CPU when settled.
@@ -1289,42 +1138,58 @@ impl MotionClock {
         }
     }
 
-    /// Synchronizes WordStar command-rail parting and independent Selection Verbs deck reveal.
-    pub fn sync_wordstar_rail_parting(
-        &mut self,
-        pane_id: u64,
-        full_visible: bool,
-        sel_visible: bool,
-        frame_range: (usize, usize),
-    ) {
+    /// Synchronizes WordStar command-rail parting, independent Selection Verbs deck reveal, and
+    /// cursor-paced block-to-block HUD frame gliding.
+    pub fn sync_wordstar_rail_parting(&mut self, sync: WordStarRailSync) {
         let instant = self.spatial_instant();
-        let any_visible = full_visible || sel_visible;
+        let any_visible = sync.full_visible || sync.sel_visible;
         if !any_visible && self.rail_parting.is_none() {
             return;
         }
+        let glide_duration_ms = self
+            .caret_glide
+            .filter(|cg| cg.pane_id == sync.pane_id)
+            .map_or(CARET_GLIDE_MACRO_MS, |cg| cg.duration_ms);
         let rp = match self.rail_parting {
-            Some(ref mut existing) if existing.pane_id == pane_id => existing,
+            Some(ref mut existing) if existing.pane_id == sync.pane_id => existing,
             _ => {
                 if !any_visible {
                     self.rail_parting = None;
                     return;
                 }
                 self.rail_parting = Some(ActiveRailParting {
-                    pane_id,
-                    frame_range,
+                    pane_id: sync.pane_id,
+                    frame_range: sync.frame_range,
                     reveal: Tween::settled(0.0),
                     sel_row: Tween::settled(0.0),
                     block_slide: Tween::settled(0.0),
+                    frame_glide: None,
                 });
                 self.rail_parting.as_mut().expect("just inserted")
             }
         };
         if any_visible {
-            rp.frame_range = frame_range;
+            let prev_range = rp.frame_range;
+            if prev_range != sync.frame_range {
+                if !instant
+                    && rp.is_visible()
+                    && let Some(from_doc_frame) = sync.from_doc_frame
+                {
+                    rp.frame_glide = Some(ActiveWordStarFrameGlide {
+                        prev_range,
+                        from_doc_frame,
+                        elapsed_ms: 0.0,
+                        duration_ms: glide_duration_ms.max(1.0),
+                    });
+                } else {
+                    rp.frame_glide = None;
+                }
+                rp.frame_range = sync.frame_range;
+            }
         }
         rp.reveal.set_target(
-            if full_visible { 1.0 } else { 0.0 },
-            if full_visible {
+            if sync.full_visible { 1.0 } else { 0.0 },
+            if sync.full_visible {
                 WORDSTAR_RAIL_IN_MS
             } else {
                 WORDSTAR_RAIL_OUT_MS
@@ -1332,8 +1197,8 @@ impl MotionClock {
             instant,
         );
         rp.sel_row.set_target(
-            if sel_visible { 1.0 } else { 0.0 },
-            if sel_visible {
+            if sync.sel_visible { 1.0 } else { 0.0 },
+            if sync.sel_visible {
                 WORDSTAR_SEL_ROW_IN_MS
             } else {
                 WORDSTAR_SEL_ROW_OUT_MS
@@ -1361,11 +1226,69 @@ impl MotionClock {
             reveal: Tween::settled(0.0),
             sel_row: Tween::settled(0.0),
             block_slide: Tween::settled(0.0),
+            frame_glide: None,
         });
         rp.pane_id = pane_id;
         rp.frame_range = frame_range;
+        rp.frame_glide = None;
         rp.block_slide
             .restart_from(from_delta_y, 0.0, WORDSTAR_BLOCK_SLIDE_MS, false);
+    }
+
+    /// Returns the currently tracked WordStar framed block range for `pane_id` while visible.
+    #[must_use]
+    pub fn wordstar_frame_range(&self, pane_id: u64) -> Option<(usize, usize)> {
+        self.rail_parting
+            .as_ref()
+            .filter(|r| r.pane_id == pane_id && r.is_visible())
+            .map(|r| r.frame_range)
+    }
+
+    /// Current eased vertical slide offset (logical px) on the framed block(s) during `Ctrl+O`/`Ctrl+L`.
+    #[must_use]
+    pub fn wordstar_focus_offset_y(&self, pane_id: u64) -> f32 {
+        self.rail_parting
+            .as_ref()
+            .filter(|r| r.pane_id == pane_id)
+            .map_or(0.0, |r| r.block_slide.value())
+    }
+
+    /// Resolves the live WordStar HUD frame rectangle `(x, y, width, height)` in window coordinates,
+    /// gliding smoothly from the previous block's frame at the same `ease_out_expo` pace as
+    /// [`CaretGlide`] while a block-to-block transition is active.
+    #[must_use]
+    pub fn resolve_wordstar_hud_frame(
+        &self,
+        pane_id: u64,
+        target_frame: (f32, f32, f32, f32),
+        pane_origin: (f32, f32),
+        scroll_y: f32,
+    ) -> (f32, f32, f32, f32) {
+        let Some(fg) = self
+            .rail_parting
+            .as_ref()
+            .filter(|r| r.pane_id == pane_id)
+            .and_then(|r| r.frame_glide)
+        else {
+            return target_frame;
+        };
+        let u = fg.progress();
+        if u >= 1.0 {
+            return target_frame;
+        }
+        let from_x = pane_origin.0 + fg.from_doc_frame.0;
+        let from_y = pane_origin.1 + (fg.from_doc_frame.1 - scroll_y);
+        let from_w = fg.from_doc_frame.2;
+        let from_h = fg.from_doc_frame.3;
+        if (target_frame.1 - from_y).abs() > CARET_SNAP_DIST_MACRO_PX {
+            return target_frame;
+        }
+        (
+            from_x + (target_frame.0 - from_x) * u,
+            from_y + (target_frame.1 - from_y) * u,
+            from_w + (target_frame.2 - from_w) * u,
+            from_h + (target_frame.3 - from_h) * u,
+        )
     }
 
     /// Current WordStar perimeter-rail reveal progress in `[0.0, 1.0]` for `pane_id`.

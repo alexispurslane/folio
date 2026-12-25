@@ -128,8 +128,50 @@ impl FolioApp {
             .and_then(|e| self.tab_models.get(&e.tab_id))
             .is_some_and(crate::doc_widget::LiveTabModel::is_drag_selecting);
         let sel_visible = eligible && has_sel && !drag_selecting;
+        let from_doc_frame = if (full_visible || sel_visible)
+            && let Some(prev_range) = self.motion.wordstar_frame_range(pane_id.0)
+            && prev_range != range
+        {
+            self.live_wordstar_doc_frame(pane_id, prev_range)
+        } else {
+            None
+        };
         self.motion
-            .sync_wordstar_rail_parting(pane_id.0, full_visible, sel_visible, range);
+            .sync_wordstar_rail_parting(crate::motion::WordStarRailSync {
+                pane_id: pane_id.0,
+                full_visible,
+                sel_visible,
+                frame_range: range,
+                from_doc_frame,
+            });
+    }
+
+    fn live_wordstar_doc_frame(
+        &self,
+        pane_id: PaneId,
+        prev_range: (usize, usize),
+    ) -> Option<(f32, f32, f32, f32)> {
+        let entry = self.workspace.active_tab_of(pane_id)?;
+        let tab = self.tab_models.get(&entry.tab_id)?;
+        let (origin_x, origin_y, _, _) = self.pane_canvas_window_origin(pane_id);
+        let vp_w = tab.last_viewport_width.max(480.0);
+        let vp_h = tab.last_viewport_height.max(320.0);
+        let focus_offset_y = self.motion.wordstar_focus_offset_y(pane_id.0);
+        let target_prev = super::wordstar_view::compute_active_block_frame(
+            tab,
+            prev_range,
+            focus_offset_y,
+            (origin_x, origin_y),
+            (vp_w, vp_h),
+        );
+        let scroll_y = tab.last_drawn_scroll_y as f32;
+        let live = self.motion.resolve_wordstar_hud_frame(
+            pane_id.0,
+            target_prev,
+            (origin_x, origin_y),
+            scroll_y,
+        );
+        Some((live.0 - origin_x, (live.1 - origin_y) + scroll_y, live.2, live.3))
     }
 
     /// Returns `(has_selection, (first_block, last_block))` for the active tab in `pane_id`.

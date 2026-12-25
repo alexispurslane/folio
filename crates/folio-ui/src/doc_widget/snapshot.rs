@@ -3,8 +3,9 @@
 
 use super::LiveTabModel;
 use crate::render_list::{
-    FocusFilter, FrameCursorState, VisibleBlockRect, VisibleCitationRect, VisibleImageRect,
-    VisibleLinkRect, VisibleMetadataRect, VisibleTransclusionRect, VisibleVideoRect,
+    BlockPartingMotion, FocusFilter, FrameCursorState, VisibleBlockRect, VisibleCitationRect,
+    VisibleImageRect, VisibleLinkRect, VisibleMetadataRect, VisibleTransclusionRect,
+    VisibleVideoRect,
 };
 use folio_core::SharedDocument;
 use folio_spell::ActiveWordGhost;
@@ -85,6 +86,7 @@ pub struct FrameGeometryUpdate {
     pub canvas_origin_y: f32,
     pub last_selection_rect: Option<Rect>,
     pub visible_blocks: Arc<[VisibleBlockRect]>,
+    pub applied_parting: Option<BlockPartingMotion>,
     pub visible_images: Arc<[VisibleImageRect]>,
     pub visible_videos: Arc<[VisibleVideoRect]>,
     pub visible_transclusions: Arc<[VisibleTransclusionRect]>,
@@ -185,6 +187,7 @@ impl LiveTabModel {
         }
         self.last_selection_rect_for = self.session.selection();
         self.visible_blocks = geom.visible_blocks;
+        self.last_applied_parting = geom.applied_parting;
         self.visible_citations = geom.visible_citations;
         self.visible_links = geom.visible_links;
         if self.visible_images != geom.visible_images

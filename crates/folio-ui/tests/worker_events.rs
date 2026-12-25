@@ -52,6 +52,7 @@ fn sample_frame_geometry(tab_id: u64, viewport_width: f32) -> FrameGeometryUpdat
             content_top_pad_y: 0.0,
             grip_y: 20.0,
         }]),
+        applied_parting: None,
         visible_images: Arc::from([]),
         visible_videos: Arc::from([]),
         visible_transclusions: Arc::from([]),

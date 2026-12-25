@@ -464,6 +464,10 @@ pub struct EasingBlockGap {
 pub struct BlockPartingMotion {
     pub frame_first_block: usize,
     pub frame_last_block: usize,
+    /// Previous framed block range while cross-parting smoothly between blocks.
+    pub prev_frame_range: Option<(usize, usize)>,
+    /// Eased cross-parting progress in `[0.0, 1.0]` (`1.0` = settled on `frame_first_block..=frame_last_block`).
+    pub frame_blend: f32,
     /// Upward shift in logical pixels (`>= 0.0`) applied to blocks `< frame_first_block`.
     pub above_px: f32,
     /// Downward shift in logical pixels (`>= 0.0`) applied to blocks `> frame_last_block`.
@@ -476,21 +480,45 @@ pub struct BlockPartingMotion {
     pub drag_source_collapse: f32,
 }
 
+fn range_parting_offset(
+    block_idx: usize,
+    range: (usize, usize),
+    above_px: f32,
+    below_px: f32,
+    focus_offset_y: f32,
+) -> f32 {
+    if above_px > 0.0 && block_idx < range.0 {
+        -above_px
+    } else if below_px > 0.0 && block_idx > range.1 {
+        below_px
+    } else if (above_px > 0.0 || below_px > 0.0 || focus_offset_y.abs() > 0.001)
+        && block_idx >= range.0
+        && block_idx <= range.1
+    {
+        focus_offset_y
+    } else {
+        0.0
+    }
+}
+
 impl BlockPartingMotion {
     /// Returns the total signed optical Y offset (logical pixels) applied to `block_idx`.
     #[must_use]
     pub fn y_offset_for(&self, block_idx: usize) -> f32 {
-        let mut offset = if self.above_px > 0.0 && block_idx < self.frame_first_block {
-            -self.above_px
-        } else if self.below_px > 0.0 && block_idx > self.frame_last_block {
-            self.below_px
-        } else if (self.above_px > 0.0 || self.below_px > 0.0 || self.focus_offset_y.abs() > 0.001)
-            && block_idx >= self.frame_first_block
-            && block_idx <= self.frame_last_block
-        {
-            self.focus_offset_y
-        } else {
-            0.0
+        let target = range_parting_offset(
+            block_idx,
+            (self.frame_first_block, self.frame_last_block),
+            self.above_px,
+            self.below_px,
+            self.focus_offset_y,
+        );
+        let mut offset = match self.prev_frame_range {
+            Some(prev_range) if self.frame_blend < 1.0 => {
+                let prev = range_parting_offset(block_idx, prev_range, self.above_px, self.below_px, 0.0);
+                let u = self.frame_blend.clamp(0.0, 1.0);
+                prev + (target - prev) * u
+            }
+            _ => target,
         };
         for gap in self.gaps.iter().flatten() {
             if block_idx >= gap.before_block {
