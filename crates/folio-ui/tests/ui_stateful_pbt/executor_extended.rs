@@ -1116,6 +1116,73 @@ fn execute_start_and_cancel_spell_fix_all(
     );
 }
 
+fn is_gfm_callout_tag_prefix(s: &str) -> bool {
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "note" | "tip" | "important" | "warning" | "caution"
+    )
+}
+
+fn is_bracketed_gfm_callout_marker(s: &str) -> bool {
+    s.strip_prefix("[!")
+        .and_then(|rest| rest.strip_suffix(']'))
+        .is_some_and(is_gfm_callout_tag_prefix)
+}
+
+/// Returns `true` when typing `' '` at `cur_offset` inside `(kind, block_text)` would fire
+/// `DocumentBuffer::try_markdown_prefix_shortcut_with_emdash_divider` (converting the block type
+/// instead of inserting literal intra-block smart-quote text).
+fn space_at_offset_triggers_block_shortcut(
+    kind: BlockType,
+    block_text: &str,
+    cur_offset: usize,
+) -> bool {
+    if cur_offset == 0 || cur_offset > 15 {
+        return false;
+    }
+    let prefix = &block_text[..cur_offset];
+    match kind {
+        BlockType::Quote => is_bracketed_gfm_callout_marker(prefix),
+        BlockType::Text => {
+            if cur_offset == block_text.len() && prefix == "---" {
+                return true;
+            }
+            if matches!(
+                prefix,
+                "-" | "*" | "+" | ">" | "#" | "##" | "###" | "####" | "#####" | "######"
+            ) {
+                return true;
+            }
+            if matches!(
+                prefix.to_ascii_lowercase().as_str(),
+                "int." | "ext." | "int./ext." | "i/e."
+            ) {
+                return true;
+            }
+            if prefix.len() >= 2
+                && prefix.ends_with('.')
+                && prefix[..prefix.len() - 1]
+                    .bytes()
+                    .all(|b| b.is_ascii_digit())
+            {
+                return true;
+            }
+            if let Some(tag) = prefix.strip_prefix('!')
+                && is_gfm_callout_tag_prefix(tag)
+            {
+                return true;
+            }
+            if let Some(after_gt) = prefix.strip_prefix('>')
+                && is_bracketed_gfm_callout_marker(after_gt.trim_start())
+            {
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 fn execute_smart_quote_typing(
     app: &mut FolioApp,
     model: &mut ReferenceUiModel,
@@ -1134,19 +1201,10 @@ fn execute_smart_quote_typing(
     }
     let mut cur_offset = pos_kind.byte_offset(&block.text);
     let snippet = SMART_QUOTE_SNIPPETS[snippet_idx % SMART_QUOTE_SNIPPETS.len()];
-    if block.kind == BlockType::Text && snippet.starts_with(' ') {
-        let prefix = &block.text[..cur_offset];
-        let triggers_block_shortcut = matches!(
-            prefix,
-            "-" | "*" | "+" | ">" | "#" | "##" | "###" | "####" | "#####" | "######"
-        ) || (prefix.len() >= 2
-            && prefix.ends_with('.')
-            && prefix[..prefix.len() - 1]
-                .bytes()
-                .all(|b| b.is_ascii_digit()));
-        if triggers_block_shortcut {
-            cur_offset = 0;
-        }
+    if snippet.starts_with(' ')
+        && space_at_offset_triggers_block_shortcut(block.kind, &block.text, cur_offset)
+    {
+        cur_offset = 0;
     }
     let smart_quotes = model.settings.writing.smart_quotes;
     let tree_idx = model.logical_to_tree_block_idx(b_idx);

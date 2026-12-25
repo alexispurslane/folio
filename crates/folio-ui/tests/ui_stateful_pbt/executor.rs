@@ -264,7 +264,7 @@ fn execute_step_inner(
         | UiAction::ExitBlockNewline { .. }
         | UiAction::RawEditLifecycle { .. } => {
             harness.coverage.md_raw.fetch_add(1, Ordering::Relaxed);
-            execute_markdown_and_raw_action(app, model, action);
+            execute_markdown_and_raw_action(app, model, harness.sub_driver, action);
         }
 
         UiAction::ApplySpellSuggestion { .. }

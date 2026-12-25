@@ -249,6 +249,23 @@ proptest! {
         prop_assert!((200..=505).contains(&preview_w));
         prop_assert!((preview_w as f32) <= width);
 
+        let docked_left = if left_open && m.left_sidebar_placement == SidebarPlacement::Docked {
+            folio_ui::responsive::DOCKED_LEFT_SIDEBAR_WIDTH_PX
+        } else {
+            0.0
+        };
+        let docked_right = if right_open && m.right_sidebar_placement == SidebarPlacement::Docked {
+            folio_ui::responsive::DOCKED_RIGHT_SIDEBAR_WIDTH_PX
+        } else {
+            0.0
+        };
+        if width >= 360.0 {
+            prop_assert!(
+                width - docked_left - docked_right >= 360.0,
+                "docked sidebars must never leave less than 360 px of real horizontal row space at width={width}"
+            );
+        }
+
         if width >= 1040.0 && height >= 700.0 {
             prop_assert_eq!(m.clamp_modal_size(740.0, 636.0), (740.0, 636.0));
             prop_assert_eq!(m.left_sidebar_placement, SidebarPlacement::Docked);
@@ -358,6 +375,34 @@ fn overlay_drawers_project_over_editor_on_narrow_viewports_and_dismiss_via_scrim
     assert!(
         tablet_ws.width >= 420.0 && tablet_ws.width < VP_TABLET.width - 200.0,
         "tablet single sidebar should dock beside editor: {tablet_ws:?}"
+    );
+
+    // Tablet width with both panels open keeps left sidebar docked while projecting right
+    // sidebar as an overlay sheet so workspace-root keeps readable prose width (>= 420 px),
+    // and tapping the scrim dismisses only the overlay right drawer.
+    let _ = app.update(Message::SelectRightDrawer(RightDrawer::DocumentCitations));
+    let tablet_dual_ws = find_id_bounds(&app, VP_TABLET, "workspace-root");
+    assert!(
+        tablet_dual_ws.width >= 420.0,
+        "tablet dual-open must keep readable center editor width instead of docking both sidebars: {tablet_dual_ws:?}"
+    );
+    let tablet_right_overlay = find_id_bounds(&app, VP_TABLET, RIGHT_OVERLAY_DRAWER_ID);
+    assert_bounds_inside_viewport(RIGHT_OVERLAY_DRAWER_ID, tablet_right_overlay, VP_TABLET);
+    let tablet_scrim = find_id_bounds(&app, VP_TABLET, OVERLAY_SIDEBAR_SCRIM_ID);
+    let tablet_tap_x = (tablet_right_overlay.x * 0.5).max(tablet_scrim.x + 8.0);
+    let msgs = click_point_at(
+        &mut app,
+        VP_TABLET,
+        Point::new(tablet_tap_x, VP_TABLET.height * 0.5),
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| matches!(m, Message::DismissOverlaySidebars)),
+        "tapping tablet dual-open scrim must emit Message::DismissOverlaySidebars"
+    );
+    assert!(
+        app.settings.panels.outline_open && !app.settings.panels.right_panel_open,
+        "tapping tablet scrim must dismiss only the overlay right drawer while preserving the docked left sidebar"
     );
 }
 

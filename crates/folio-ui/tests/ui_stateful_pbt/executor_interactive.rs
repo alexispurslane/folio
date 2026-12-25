@@ -849,123 +849,29 @@ fn execute_delete_selected_blocks(
 pub fn execute_markdown_and_raw_action(
     app: &mut FolioApp,
     model: &mut ReferenceUiModel,
+    sub_driver: &RefCell<IcedSubscriptionDriver<'_>>,
     action: &UiAction,
 ) {
     match action {
         UiAction::TypeMarkdownPrefixShortcut {
             block_slot,
             shortcut_idx,
-        } => {
-            let user_len = model.active_doc().blocks.len();
-            if user_len == 0 {
-                return;
-            }
-            let b_idx = block_slot % user_len;
-            if model.active_doc().blocks[b_idx].kind != BlockType::Text {
-                return;
-            }
-            let (prefix, target_kind) =
-                MD_PREFIX_SHORTCUTS[shortcut_idx % MD_PREFIX_SHORTCUTS.len()];
-            let tree_idx = model.logical_to_tree_block_idx(b_idx);
-            app.set_active_cursor_and_mark(DocPos::new(tree_idx, 0), None);
-            for ch in prefix.chars() {
-                let stroke = if ch == ' ' {
-                    KeyStroke::new(Key::Space, Modifiers::NONE)
-                } else {
-                    KeyStroke::plain(ch)
-                };
-                app.dispatch_editor_key_stroke(stroke);
-            }
-            // Typing the chars inserts `prefix` (one undo step per char) then the final space converts
-            // the Text block into `target_kind` and strips `prefix` (one more splice undo step).
-            let orig_text = model.active_doc().blocks[b_idx].text.clone();
-            let mut running = orig_text.clone();
-            for (i, ch) in prefix.char_indices() {
-                let before = model.active_doc().blocks.clone();
-                running.insert(i, ch);
-                model.active_doc_mut().blocks[b_idx].text = running.clone();
-                model.active_doc_mut().record_mutation(before);
-            }
-            let before_conv = model.active_doc().blocks.clone();
-            let orig_uid = model.active_doc().blocks[b_idx].uid;
-            let orig_ann = model.active_doc().blocks[b_idx].annotations.clone();
-            model.active_doc_mut().blocks[b_idx] =
-                ModelBlock::with_uid(orig_uid, target_kind, orig_text).with_annotations(orig_ann);
-            model.active_doc_mut().record_mutation(before_conv);
-            let doc_id = model.active_doc_id();
-            model.search.remove_ignores_for_uid(doc_id, orig_uid);
-            model.sync_search_after_context_change(model.search.focused_idx);
-        }
+        } => execute_type_markdown_prefix_shortcut(
+            app,
+            model,
+            sub_driver,
+            (*block_slot, *shortcut_idx),
+        ),
         UiAction::TriggerEnterBlockShortcut {
             block_slot,
             trigger_idx,
             via_keys,
-        } => {
-            if app.active_autocomplete_snapshot().is_some() {
-                return;
-            }
-            let pane_id = app.workspace.focused_pane;
-            let user_len = model.active_doc().blocks.len().max(1);
-            let after_idx = block_slot % user_len;
-            let trigger_str = ENTER_TRIGGER_TEXTS[trigger_idx % ENTER_TRIGGER_TEXTS.len()];
-            let tree_insert_at = model.logical_to_tree_gap_idx(after_idx + 1);
-            // Insert a fresh empty Text block, type trigger text, then press Enter.
-            let _ = app.update(Message::InsertBlockType(
-                pane_id,
-                tree_insert_at,
-                BlockType::Text,
-            ));
-            model.record_block_type_usage(BlockType::Text);
-            let new_idx = model
-                .active_doc_mut()
-                .insert_block(after_idx, BlockType::Text, "")
-                .block;
-            let tree_new_idx = model.logical_to_tree_block_idx(new_idx);
-            if *via_keys {
-                // Typing `---` + Space converts immediately into a Divider even when smart dashes
-                // rewrote `---` into an em-dash; other Enter triggers fire on Enter.
-                app.set_active_cursor_and_mark(DocPos::new(tree_new_idx, 0), None);
-                for ch in trigger_str.chars() {
-                    app.dispatch_editor_key_stroke(KeyStroke::plain(ch));
-                }
-                let final_key = if trigger_str == "---" {
-                    Key::Space
-                } else {
-                    Key::Enter
-                };
-                app.dispatch_editor_key_stroke(KeyStroke::new(final_key, Modifiers::NONE));
-                // Mirror exact per-keystroke undo history in the naive model.
-                let steps: Vec<&str> = if trigger_str == "---" {
-                    if model.settings.writing.smart_quotes {
-                        vec!["-", "\u{2013}", "\u{2014}", "\u{2014} "]
-                    } else {
-                        vec!["-", "--", "---", "--- "]
-                    }
-                } else {
-                    (1..=trigger_str.len())
-                        .map(|n| &trigger_str[..n])
-                        .collect()
-                };
-                for text_step in steps {
-                    let before = model.active_doc().blocks.clone();
-                    model.active_doc_mut().blocks[new_idx].text = text_step.to_owned();
-                    model.active_doc_mut().record_mutation(before);
-                }
-                let final_len = model.active_doc().blocks[new_idx].text.len();
-                let _ = model.active_doc_mut().press_enter(new_idx, final_len);
-            } else {
-                app.type_in_block_at(tree_new_idx, 0, trigger_str);
-                app.set_active_cursor_and_mark(DocPos::new(tree_new_idx, trigger_str.len()), None);
-                app.dispatch_editor_key_stroke(KeyStroke::new(Key::Enter, Modifiers::NONE));
-                model
-                    .active_doc_mut()
-                    .type_in_block(new_idx, 0, trigger_str);
-                let _ = model
-                    .active_doc_mut()
-                    .press_enter(new_idx, trigger_str.len());
-            }
-            model.sync_search_after_context_change(model.search.focused_idx);
-        }
+        } => execute_trigger_enter_block_shortcut(
+            app,
+            model,
+            sub_driver,
+            (*block_slot, *trigger_idx, *via_keys),
+        ),
         UiAction::ExitBlockNewline { block_slot } => {
             if app.active_autocomplete_snapshot().is_some() {
                 return;
@@ -1003,6 +909,167 @@ pub fn execute_markdown_and_raw_action(
         ),
         _ => {}
     }
+}
+
+fn execute_type_markdown_prefix_shortcut(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    sub_driver: &RefCell<IcedSubscriptionDriver<'_>>,
+    target: (usize, usize),
+) {
+    let (block_slot, shortcut_idx) = target;
+    let user_len = model.active_doc().blocks.len();
+    if user_len == 0 {
+        return;
+    }
+    let b_idx = block_slot % user_len;
+    if model.active_doc().blocks[b_idx].kind != BlockType::Text {
+        return;
+    }
+    let (prefix, target_kind) = MD_PREFIX_SHORTCUTS[shortcut_idx % MD_PREFIX_SHORTCUTS.len()];
+    let tree_idx = model.logical_to_tree_block_idx(b_idx);
+    app.set_active_cursor_and_mark(DocPos::new(tree_idx, 0), None);
+
+    // Typing each character mutates `DocumentBuffer` in its own `SharedDocument::edit` transaction;
+    // the final space inserts `' '` and converts the `Text` block into `target_kind` in one transaction.
+    let doc_id = model.active_doc_id();
+    let orig_uid = model.active_doc().blocks[b_idx].uid;
+    let orig_ann = model.active_doc().blocks[b_idx].annotations.clone();
+    let orig_text = model.active_doc().blocks[b_idx].text.clone();
+    let sync_per_char = !model.search.pattern.is_empty();
+    let mut running = orig_text.clone();
+
+    for (i, ch) in prefix.char_indices() {
+        let is_last = i + ch.len_utf8() == prefix.len();
+        let stroke = if ch == ' ' {
+            KeyStroke::new(Key::Space, Modifiers::NONE)
+        } else {
+            KeyStroke::plain(ch)
+        };
+        app.dispatch_editor_key_stroke(stroke);
+
+        let before = model.active_doc().blocks.clone();
+        running.insert(i, ch);
+        model.active_doc_mut().blocks[b_idx].text = running.clone();
+        model.active_doc_mut().record_mutation(before);
+
+        if is_last {
+            let before_conv = model.active_doc().blocks.clone();
+            model.active_doc_mut().blocks[b_idx] =
+                ModelBlock::with_uid(orig_uid, target_kind, orig_text.clone())
+                    .with_annotations(orig_ann.clone());
+            model.active_doc_mut().record_mutation(before_conv);
+            model.search.remove_ignores_for_uid(doc_id, orig_uid);
+        } else {
+            model
+                .search
+                .adjust_ignores_for_block_edit(doc_id, orig_uid, i..i, ch.len_utf8());
+        }
+
+        if sync_per_char {
+            sub_driver.borrow_mut().settle_workers(app);
+            model.sync_search_after_context_change(model.search.focused_idx);
+        }
+    }
+    if !sync_per_char {
+        model.sync_search_after_context_change(model.search.focused_idx);
+    }
+}
+
+fn execute_trigger_enter_block_shortcut(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    sub_driver: &RefCell<IcedSubscriptionDriver<'_>>,
+    target: (usize, usize, bool),
+) {
+    let (block_slot, trigger_idx, via_keys) = target;
+    if app.active_autocomplete_snapshot().is_some() {
+        return;
+    }
+    let pane_id = app.workspace.focused_pane;
+    let user_len = model.active_doc().blocks.len().max(1);
+    let after_idx = block_slot % user_len;
+    let trigger_str = ENTER_TRIGGER_TEXTS[trigger_idx % ENTER_TRIGGER_TEXTS.len()];
+    let tree_insert_at = model.logical_to_tree_gap_idx(after_idx + 1);
+    let sync_per_char = !model.search.pattern.is_empty();
+
+    let _ = app.update(Message::InsertBlockType(
+        pane_id,
+        tree_insert_at,
+        BlockType::Text,
+    ));
+    model.record_block_type_usage(BlockType::Text);
+    let new_idx = model
+        .active_doc_mut()
+        .insert_block(after_idx, BlockType::Text, "")
+        .block;
+    if sync_per_char {
+        sub_driver.borrow_mut().settle_workers(app);
+        model.sync_search_after_context_change(model.search.focused_idx);
+    }
+    let tree_new_idx = model.logical_to_tree_block_idx(new_idx);
+    if via_keys {
+        // Typing `---` + Space converts immediately into a Divider even when smart dashes
+        // rewrote `---` into an em-dash; other Enter triggers fire on Enter.
+        app.set_active_cursor_and_mark(DocPos::new(tree_new_idx, 0), None);
+        let typed_steps: Vec<&str> = if trigger_str == "---" {
+            if model.settings.writing.smart_quotes {
+                vec!["-", "\u{2013}", "\u{2014}"]
+            } else {
+                vec!["-", "--", "---"]
+            }
+        } else {
+            (1..=trigger_str.len())
+                .map(|n| &trigger_str[..n])
+                .collect()
+        };
+        for (ch, text_step) in trigger_str.chars().zip(typed_steps) {
+            app.dispatch_editor_key_stroke(KeyStroke::plain(ch));
+            let before = model.active_doc().blocks.clone();
+            model.active_doc_mut().blocks[new_idx].text = text_step.to_owned();
+            model.active_doc_mut().record_mutation(before);
+            if sync_per_char {
+                sub_driver.borrow_mut().settle_workers(app);
+                model.sync_search_after_context_change(model.search.focused_idx);
+            }
+        }
+        let final_key = if trigger_str == "---" {
+            Key::Space
+        } else {
+            Key::Enter
+        };
+        app.dispatch_editor_key_stroke(KeyStroke::new(final_key, Modifiers::NONE));
+        if trigger_str == "---" {
+            let final_space_step = if model.settings.writing.smart_quotes {
+                "\u{2014} "
+            } else {
+                "--- "
+            };
+            let before = model.active_doc().blocks.clone();
+            model.active_doc_mut().blocks[new_idx].text = final_space_step.to_owned();
+            model.active_doc_mut().record_mutation(before);
+        }
+        let final_len = model.active_doc().blocks[new_idx].text.len();
+        let _ = model.active_doc_mut().press_enter(new_idx, final_len);
+    } else {
+        app.type_in_block_at(tree_new_idx, 0, trigger_str);
+        model
+            .active_doc_mut()
+            .type_in_block(new_idx, 0, trigger_str);
+        if sync_per_char {
+            sub_driver.borrow_mut().settle_workers(app);
+            model.sync_search_after_context_change(model.search.focused_idx);
+        }
+        app.set_active_cursor_and_mark(DocPos::new(tree_new_idx, trigger_str.len()), None);
+        app.dispatch_editor_key_stroke(KeyStroke::new(Key::Enter, Modifiers::NONE));
+        let _ = model
+            .active_doc_mut()
+            .press_enter(new_idx, trigger_str.len());
+    }
+    if sync_per_char {
+        sub_driver.borrow_mut().settle_workers(app);
+    }
+    model.sync_search_after_context_change(model.search.focused_idx);
 }
 
 struct RawEditParams {
@@ -1222,7 +1289,7 @@ pub fn execute_spell_action(
         UiAction::TypePartialWordAndAcceptGhost {
             block_slot,
             prefix_idx,
-        } => execute_type_and_accept_ghost(app, model, *block_slot, *prefix_idx),
+        } => execute_type_and_accept_ghost(app, model, sub_driver, (*block_slot, *prefix_idx)),
         UiAction::StepGhostMinChars(delta) => {
             let _ = app.update(Message::StepGhostMinChars(*delta));
             let next = (i16::from(model.settings.ghost_min_chars) + i16::from(*delta)).clamp(
@@ -1400,9 +1467,10 @@ fn in_citation_or_link_url(prefix: &str) -> bool {
 fn execute_type_and_accept_ghost(
     app: &mut FolioApp,
     model: &mut ReferenceUiModel,
-    block_slot: usize,
-    prefix_idx: usize,
+    sub_driver: &RefCell<IcedSubscriptionDriver<'_>>,
+    target: (usize, usize),
 ) {
+    let (block_slot, prefix_idx) = target;
     if !model.settings.spellcheck_enabled || app.active_autocomplete_snapshot().is_some() {
         return;
     }
@@ -1418,6 +1486,14 @@ fn execute_type_and_accept_ghost(
     let end_off = model.active_doc().blocks[b_idx].text.len();
     let tree_idx = model.logical_to_tree_block_idx(b_idx);
     app.set_active_cursor_and_mark(DocPos::new(tree_idx, end_off), None);
+    let doc_id = model.active_doc_id();
+    let uid = model.active_doc().blocks[b_idx].uid;
+    let upper_script = model.active_doc().blocks[b_idx]
+        .kind
+        .script_kind()
+        .is_some_and(folio_core::ScriptElementKind::is_uppercase);
+    let sync_per_char = !model.search.pattern.is_empty();
+    let mut off = end_off;
     for ch in prefix.chars() {
         let stroke = if ch == ' ' {
             KeyStroke::new(Key::Space, Modifiers::NONE)
@@ -1425,15 +1501,6 @@ fn execute_type_and_accept_ghost(
             KeyStroke::plain(ch)
         };
         app.dispatch_editor_key_stroke(stroke);
-    }
-    let doc_id = model.active_doc_id();
-    let uid = model.active_doc().blocks[b_idx].uid;
-    let upper_script = model.active_doc().blocks[b_idx]
-        .kind
-        .script_kind()
-        .is_some_and(folio_core::ScriptElementKind::is_uppercase);
-    let mut off = end_off;
-    for ch in prefix.chars() {
         let mut s = [0u8; 4];
         let raw_piece = ch.encode_utf8(&mut s);
         let exempt = in_citation_or_link_url(&model.active_doc().blocks[b_idx].text[..off]);
@@ -1447,6 +1514,10 @@ fn execute_type_and_accept_ghost(
             .search
             .adjust_ignores_for_block_edit(doc_id, uid, off..off, owned.len());
         off += owned.len();
+        if sync_per_char {
+            sub_driver.borrow_mut().settle_workers(app);
+            model.sync_search_after_context_change(model.search.focused_idx);
+        }
     }
 
     if let Some(ghost) = app.active_tab_word_ghost() {
@@ -1463,6 +1534,9 @@ fn execute_type_and_accept_ghost(
             ghost.word_raw_range.clone(),
             ghost.replacement.len(),
         );
+        if sync_per_char {
+            sub_driver.borrow_mut().settle_workers(app);
+        }
     }
     model.sync_search_after_context_change(model.search.focused_idx);
 }
@@ -1510,6 +1584,7 @@ pub fn execute_citation_action(
         } => execute_citation_autocomplete(
             app,
             model,
+            sub_driver,
             AutocompleteParams {
                 block_slot: *block_slot,
                 query_idx: *query_idx,
@@ -1635,6 +1710,7 @@ struct AutocompleteParams {
 fn execute_citation_autocomplete(
     app: &mut FolioApp,
     model: &mut ReferenceUiModel,
+    sub_driver: &RefCell<IcedSubscriptionDriver<'_>>,
     params: AutocompleteParams,
 ) {
     let AutocompleteParams {
@@ -1656,6 +1732,7 @@ fn execute_citation_autocomplete(
     let start_off = model.active_doc().blocks[b_idx].text.len();
     let doc_id = model.active_doc_id();
     let uid = model.active_doc().blocks[b_idx].uid;
+    let sync_per_char = !model.search.pattern.is_empty();
 
     let tree_idx = model.logical_to_tree_block_idx(b_idx);
     app.set_active_cursor_and_mark(DocPos::new(tree_idx, start_off), None);
@@ -1674,6 +1751,10 @@ fn execute_citation_autocomplete(
             .search
             .adjust_ignores_for_block_edit(doc_id, uid, off..off, piece.len());
         off += piece.len();
+        if sync_per_char {
+            sub_driver.borrow_mut().settle_workers(app);
+            model.sync_search_after_context_change(model.search.focused_idx);
+        }
     }
 
     if let Some((_sel, keys)) = app.active_autocomplete_snapshot() {
@@ -1849,6 +1930,7 @@ fn execute_slash_convert(
 
     let tree_idx = model.logical_to_tree_block_idx(b_idx);
     app.set_active_cursor_and_mark(DocPos::new(tree_idx, 0), None);
+    let sync_per_char = !model.search.pattern.is_empty();
     let mut off = 0;
     for ch in format!("/{query}").chars() {
         let stroke = if ch == ' ' {
@@ -1869,6 +1951,10 @@ fn execute_slash_convert(
             .search
             .adjust_ignores_for_block_edit(doc_id, uid, off..off, piece.len());
         off += piece.len();
+        if sync_per_char {
+            sub_driver.borrow_mut().settle_workers(app);
+            model.sync_search_after_context_change(model.search.focused_idx);
+        }
     }
 
     let (selected, keys) = app

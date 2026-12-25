@@ -684,3 +684,69 @@ fn regression_p1_async_replace_all_cancel_and_callout_smart_quotes() {
         (&done, &acts, &cov, start, 2),
     );
 }
+
+#[test]
+fn regression_shrunk_512_stress_smart_quote_divider_and_prefix_shortcut_search_focus() {
+    use actions::{BlockOffsetPos, EmacsChord, SubstackWizardOpKind};
+
+    let done = AtomicUsize::new(0);
+    let acts = AtomicUsize::new(0);
+    let cov = ActionCoverage::default();
+    let start = Instant::now();
+
+    // 1. Shrunk 512-case counterexample from pbt_l1_edit_and_kill_ring_heavy:
+    //    TriggerEnterBlockShortcut("---") + ContextUndo leaves a Text block containing "---";
+    //    TypeSmartQuoteSnippet starting with ' ' at End must avoid firing the "--- " divider shortcut.
+    let smart_quote_after_divider_undo_trace = vec![
+        UiAction::TriggerEnterBlockShortcut {
+            block_slot: 0,
+            trigger_idx: 0,
+            via_keys: false,
+        },
+        UiAction::ContextUndo,
+        UiAction::SelectTab {
+            pane_slot: 0,
+            tab_slot: 0,
+        },
+        UiAction::InsertEntityTag {
+            name_seed: 2,
+            display_seed: None,
+        },
+        UiAction::TypeSmartQuoteSnippet {
+            block_slot: 1,
+            pos_kind: BlockOffsetPos::End,
+            snippet_idx: 0,
+        },
+    ];
+    run_swarm_trace(
+        SwarmProfile::EditAndKillRingHeavy,
+        2,
+        &smart_quote_after_divider_undo_trace,
+        (&done, &acts, &cov, start, 2),
+    );
+
+    // 2. Shrunk 512-case counterexample from pbt_l1_search_heavy:
+    //    Typing "1. " at offset 0 of a Text block starting with "Part" temporarily breaks the
+    //    `\bpart\b` word boundary on keystroke '1', clamping focused_idx from the last match
+    //    before '.' and ' ' restore the match and convert the block to NumberedItem.
+    let prefix_shortcut_search_focus_trace = vec![
+        UiAction::OpenSearchPanel { replace: false },
+        UiAction::ApplySearchPreset(0),
+        UiAction::EmacsPrefixChord(EmacsChord::SplitBelow),
+        UiAction::StepSearchMatch { forward: false },
+        UiAction::IgnoreWordInSession { issue_slot: 1 },
+        UiAction::SubstackWizardOp(SubstackWizardOpKind::SwitchBrowser(false)),
+        UiAction::TypeMarkdownPrefixShortcut {
+            block_slot: 1,
+            shortcut_idx: 5,
+        },
+    ];
+    for fixture_idx in 0..FIXTURES.len() {
+        run_swarm_trace(
+            SwarmProfile::SearchHeavy,
+            fixture_idx,
+            &prefix_shortcut_search_focus_trace,
+            (&done, &acts, &cov, start, (FIXTURES.len() + 2) as u32),
+        );
+    }
+}
