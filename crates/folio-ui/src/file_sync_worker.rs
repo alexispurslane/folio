@@ -14,8 +14,8 @@
 use folio_core::{
     DEFAULT_MAX_TRANSCLUSION_BLOCKS, DocumentBuffer, DocumentSnapshot, DocumentSnapshotHandle,
     TransclusionExpansion, TransclusionSlotState, TransclusionStatus, TransclusionSyncPolicy,
-    TreeWriteback, WritebackSender, build_transclusion_writeback_with_policy,
-    canonical_transclusion_key, resolve_transclusion_snapshot, sha256_hex,
+    TransclusionWritebackTracker, TreeWriteback, WritebackSender, canonical_transclusion_key,
+    resolve_transclusion_snapshot, sha256_hex,
 };
 #[cfg(target_arch = "wasm32")]
 use folio_core::{DocumentSnapshotHandle, WritebackSender, canonical_transclusion_key};
@@ -406,6 +406,7 @@ struct WorkerState {
     disk_cache: HashMap<PathBuf, CachedDiskFile>,
     access_clock: u64,
     pending_debounce: HashMap<PathBuf, Instant>,
+    wb_tracker: TransclusionWritebackTracker,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -430,6 +431,7 @@ impl WorkerState {
             disk_cache: HashMap::new(),
             access_clock: 0,
             pending_debounce: HashMap::new(),
+            wb_tracker: TransclusionWritebackTracker::default(),
         };
         if enable_os_watcher {
             state.set_os_watcher_enabled(true);
@@ -640,22 +642,14 @@ impl WorkerState {
     }
 
     fn remove_subscription(&mut self, doc_id: u64) {
+        self.wb_tracker.forget_doc(doc_id);
         let Some(removed) = self.subs_by_doc.remove(&doc_id) else {
             return;
         };
-        let removed_self = removed.self_canon_path.clone();
         for p in collect_sub_paths(&removed) {
             self.detach_doc_from_path(doc_id, &p);
         }
         self.sync_watched_dir_metric();
-
-        // If a closed open-target tab is still transcluded by open parent(s), re-sync them from disk.
-        if let Some(canon) = removed_self
-            && !self.has_open_self_doc(&canon)
-            && self.path_to_docs.contains_key(&canon)
-        {
-            self.evaluate_disk_path(&canon, EvalTrigger::ExplicitSync);
-        }
     }
 
     fn attach_doc_to_path(&mut self, doc_id: u64, canon: &Path) {
@@ -874,7 +868,7 @@ impl WorkerState {
     }
 
     fn emit_closed_transclusion_syncs(
-        &self,
+        &mut self,
         canon: &Path,
         targets: &[(u64, u64)],
         target_snap: Option<&DocumentSnapshot>,
@@ -885,10 +879,18 @@ impl WorkerState {
             by_parent.entry(doc_id).or_default().push(tid);
         }
         for (parent_doc_id, slot_ids) in by_parent {
-            let Some(sub) = self.subs_by_doc.get(&parent_doc_id) else {
-                continue;
-            };
-            let Some(parent_snap) = sub.doc.snapshot() else {
+            let Some((parent_snap, slot_targets)) =
+                self.subs_by_doc.get(&parent_doc_id).and_then(|sub| {
+                    let snap = sub.doc.snapshot()?;
+                    let map: HashMap<u64, String> = sub
+                        .transclusions
+                        .iter()
+                        .filter(|t| t.canon_path == canon)
+                        .map(|t| (t.slot_id, t.target.clone()))
+                        .collect();
+                    Some((snap, map))
+                })
+            else {
                 continue;
             };
             let mut emitted_any = false;
@@ -896,11 +898,10 @@ impl WorkerState {
                 let Some(slot) = parent_snap.transclusion_slot(tid) else {
                     continue;
                 };
-                let target_str = sub
-                    .transclusions
-                    .iter()
-                    .find(|t| t.slot_id == tid && t.canon_path == canon)
-                    .map_or_else(|| slot.target.clone(), |t| t.target.clone());
+                let target_str = slot_targets
+                    .get(&tid)
+                    .cloned()
+                    .unwrap_or_else(|| slot.target.clone());
                 let trimmed = target_str.trim();
                 let expansion = match target_snap {
                     Some(snap) => {
@@ -910,9 +911,8 @@ impl WorkerState {
                         target: trimmed.to_owned(),
                     }),
                 };
-                let Some(mut wb) = build_transclusion_writeback_with_policy(
-                    parent_doc_id,
-                    &parent_snap,
+                let Some(mut wb) = self.wb_tracker.build_writeback(
+                    (parent_doc_id, &parent_snap),
                     (tid, slot.target.clone()),
                     expansion,
                     policy,

@@ -65,6 +65,7 @@ pub use smart_typography::{SmartReplacement, compute_smart_typography, in_citati
 pub use transclusion::{
     DEFAULT_MAX_TRANSCLUSION_BLOCKS, TransclusionExpansion, TransclusionSlot,
     TransclusionSlotState, TransclusionStatus, TransclusionSyncPolicy,
+    TransclusionWritebackTracker, build_transclusion_rebase_writeback_with_policy,
     build_transclusion_writeback, build_transclusion_writeback_with_policy,
     canonical_transclusion_key, expand_single_level_transclusion,
     expand_single_level_transclusion_with_limit, format_transclusion_markdown,

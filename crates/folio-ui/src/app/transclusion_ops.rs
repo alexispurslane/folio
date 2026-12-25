@@ -293,26 +293,46 @@ impl FolioApp {
         true
     }
 
-    /// Drops cached background transclusion targets no longer referenced by any live open document,
-    /// preventing discarded inline transclusion edits from resurrecting when the target is opened later.
+    /// Drops cached background transclusion targets no longer backed by an active referencing
+    /// open document, reverting any surviving clean sibling parents to disk when the last dirty
+    /// parent tab closes without saving.
     pub(super) fn prune_unused_transclusion_targets(&mut self) {
         if self.transclusion_targets.is_empty() {
             return;
         }
-        let mut referenced: HashSet<PathBuf> = HashSet::new();
+        let mut referenced_any: HashSet<PathBuf> = HashSet::new();
+        let mut referenced_dirty: HashSet<PathBuf> = HashSet::new();
         for open in self.documents.values() {
-            collect_referenced_transclusion_paths(open, &mut referenced);
+            collect_referenced_transclusion_paths(
+                open,
+                &mut referenced_any,
+                &mut referenced_dirty,
+            );
         }
-        let mut removed_ids = Vec::new();
+        let mut unregister_only = Vec::new();
+        let mut revert_to_vfs = Vec::new();
         self.transclusion_targets.retain(|canon, bg| {
-            let keep = referenced.contains(canon);
+            let keep = if bg.dirty {
+                referenced_dirty.contains(canon)
+            } else {
+                referenced_any.contains(canon)
+            };
             if !keep {
-                removed_ids.push(bg.doc.doc_id());
+                if bg.dirty && referenced_any.contains(canon) {
+                    revert_to_vfs.push(bg.doc.doc_id());
+                } else {
+                    unregister_only.push(bg.doc.doc_id());
+                }
             }
             keep
         });
-        for bg_id in removed_ids {
+        for bg_id in unregister_only {
             self.services.transclusion_worker.unregister_doc(bg_id);
+        }
+        for bg_id in revert_to_vfs {
+            self.services
+                .transclusion_worker
+                .close_doc_and_revert_dependents(bg_id);
         }
     }
 
@@ -586,7 +606,8 @@ impl FolioApp {
 
 fn collect_referenced_transclusion_paths(
     open: &super::OpenDocument,
-    out: &mut HashSet<PathBuf>,
+    out_any: &mut HashSet<PathBuf>,
+    out_dirty: &mut HashSet<PathBuf>,
 ) {
     let base_dir = open
         .path
@@ -600,7 +621,11 @@ fn collect_referenced_transclusion_paths(
                 continue;
             }
             if let Some(resolved) = resolve_transclusion_path(trimmed, base_dir.as_deref()) {
-                out.insert(canonical_transclusion_key(&resolved));
+                let canon = canonical_transclusion_key(&resolved);
+                if slot.dirty_from_parent {
+                    out_dirty.insert(canon.clone());
+                }
+                out_any.insert(canon);
             }
         }
     });

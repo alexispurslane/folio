@@ -7974,3 +7974,118 @@ fn saving_unchanged_entity_in_edit_modal_does_not_mark_clean_or_autosaved_docume
         "saving an unchanged DocumentMetadata entity in EditEntity must not mark the document Dirty"
     );
 }
+
+#[test]
+fn closing_dirty_transcluded_tab_with_dont_save_or_undoing_before_writeback_drain_reverts_parent() {
+    use folio_core::{BlockType, EditorCommand};
+    use folio_ui::DocumentSignal;
+    use folio_ui::app::UnsavedDialogAction;
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let child_path = tmp.path().join("child.md");
+    let parent_a_path = tmp.path().join("parent_a.md");
+    let parent_b_path = tmp.path().join("parent_b.md");
+    fs::write(&child_path, "# Second Study\n\nSaved disk body.\n").expect("write child");
+    fs::write(&parent_a_path, "# Gamma Draft\n\n![[child.md]]\n").expect("write parent_a");
+    fs::write(&parent_b_path, "# Delta Draft\n\n![[child.md]]\n").expect("write parent_b");
+
+    let wait_for_queued_writeback = |app: &FolioApp| {
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < deadline {
+            if app.has_pending_writebacks() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+
+    let mut app = boot_test_app(
+        tmp.path().join("settings.json"),
+        vec![
+            parent_a_path.clone(),
+            parent_b_path.clone(),
+            child_path.clone(),
+        ],
+    );
+    app.flush_background_workers_sync();
+    let pane_id = app.workspace.focused_pane;
+
+    // 1. ABA writeback elision (`A -> B -> A` before UI drains `WritebackReady`):
+    //    Edit `child.md` in Tab 2, wait for `TransclusionSyncWorker` to enqueue `wb([B])`
+    //    while `parent_a.md` still holds `[A]`, then Undo in Tab 2 (`[B] -> [A]`) BEFORE
+    //    draining `WritebackReady`, and verify `parent_a.md` converges to `[A]`.
+    let _ = app.update(Message::SelectTab(pane_id, 2));
+    app.type_in_block_at(0, "Second Study".len(), " DRAFT");
+    wait_for_queued_writeback(&app);
+    let _ = app.update(Message::ContextUndo);
+    app.flush_background_workers_sync();
+
+    let _ = app.update(Message::SelectTab(pane_id, 0));
+    app.flush_background_workers_sync();
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks,
+        vec![
+            (BlockType::Heading1, "Gamma Draft".to_owned()),
+            (BlockType::Heading1, "Second Study".to_owned()),
+            (BlockType::Text, "Saved disk body.".to_owned()),
+        ],
+        "A -> B -> A target Undo before WritebackReady drain must not leave parent stuck on [B]"
+    );
+
+    // 2. Closing a dirty transcluded child tab with "Don't Save" BEFORE `WritebackReady` drains:
+    //    Insert a block in Tab 2 (`child.md`), let `wb([B])` enqueue, immediately close Tab 2
+    //    with `UnsavedDialogAction::Discard`, then settle and verify `parent_a.md` reverts to disk.
+    let _ = app.update(Message::SelectTab(pane_id, 2));
+    app.type_in_block_at(0, 0, "UNSAVED ");
+    wait_for_queued_writeback(&app);
+    let _ = app.update(Message::Document(DocumentSignal::AppCommand {
+        pane_id: pane_id.0,
+        command: EditorCommand::CloseTab,
+    }));
+    assert!(app.is_unsaved_changes_dialog_open());
+    let _ = app.update(Message::UnsavedDialog(UnsavedDialogAction::Discard));
+    app.flush_background_workers_sync();
+
+    let _ = app.update(Message::SelectTab(pane_id, 0));
+    app.flush_background_workers_sync();
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks,
+        vec![
+            (BlockType::Heading1, "Gamma Draft".to_owned()),
+            (BlockType::Heading1, "Second Study".to_owned()),
+            (BlockType::Text, "Saved disk body.".to_owned()),
+        ],
+        "closing dirty transcluded child tab with Don't Save must revert parent to saved disk file"
+    );
+
+    // 3. Inline-editing closed `child.md` inside `parent_a.md` and then closing `parent_a.md`
+    //    with "Don't Save" must revert surviving clean `parent_b.md` back to saved disk contents.
+    app.type_in_block_at(1, "Second Study".len(), " INLINE");
+    app.flush_background_workers_sync();
+    let _ = app.update(Message::SelectTab(pane_id, 1));
+    app.flush_background_workers_sync();
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[1].1,
+        "Second Study INLINE",
+        "live background transclusion target streams inline edit to sibling parent_b"
+    );
+    let _ = app.update(Message::SelectTab(pane_id, 0));
+    let _ = app.update(Message::Document(DocumentSignal::AppCommand {
+        pane_id: pane_id.0,
+        command: EditorCommand::CloseTab,
+    }));
+    assert!(app.is_unsaved_changes_dialog_open());
+    let _ = app.update(Message::UnsavedDialog(UnsavedDialogAction::Discard));
+    app.flush_background_workers_sync();
+
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks,
+        vec![
+            (BlockType::Heading1, "Delta Draft".to_owned()),
+            (BlockType::Heading1, "Second Study".to_owned()),
+            (BlockType::Text, "Saved disk body.".to_owned()),
+        ],
+        "discarding the only dirty parent holding inline transclusion edits must revert surviving clean parent to disk"
+    );
+}

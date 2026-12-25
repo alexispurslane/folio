@@ -940,3 +940,35 @@ fn regression_shrunk_512_stress_screenplay_entity_autocomplete_and_noop_save() {
         (&done, &acts, &cov, start, 5),
     );
 }
+
+#[test]
+fn regression_closing_dirty_transcluded_child_tab_with_dont_save_reverts_parent() {
+    let done = AtomicUsize::new(0);
+    let acts = AtomicUsize::new(0);
+    let cov = ActionCoverage::default();
+    let start = Instant::now();
+
+    // Shrunk counterexample from pbt_l1_balanced (async_interleave = true):
+    // Editing an open transcluded target tab and immediately closing it with "Don't Save"
+    // before the UI thread drains `WorkerEvent::WritebackReady` must revert referencing open
+    // parents back to the saved disk file instead of leaving the discarded in-memory blocks.
+    let closing_dirty_transcluded_child_tab_with_dont_save_trace = vec![
+        UiAction::InsertTransclusion {
+            insert_slot: 0,
+            target: actions::TransclusionTargetChoice::OtherOpenOrFixture(1),
+        },
+        UiAction::OpenFixtureOrSaved(6),
+        UiAction::InsertScriptBlock {
+            kind: folio_core::ScriptElementKind::SceneHeading,
+            text_seed: 0,
+        },
+        UiAction::CloseTabKeyboard,
+        UiAction::OpenSearchPanel { replace: false },
+    ];
+    run_swarm_trace(
+        SwarmProfile::Balanced,
+        2,
+        &closing_dirty_transcluded_child_tab_with_dont_save_trace,
+        (&done, &acts, &cov, start, 1),
+    );
+}

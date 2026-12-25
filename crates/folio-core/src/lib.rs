@@ -52,6 +52,7 @@ pub use document::{
     DocumentSnapshot, DualDialogueSpan, EditOutcome, EntityCategory, EntityEntry, HeightState,
     InlineFormatKind, ScriptElementKind, SmartReplacement, TransclusionExpansion, TransclusionSlot,
     TransclusionSlotState, TransclusionStatus, TransclusionSyncPolicy, TransclusionUndoStep,
+    TransclusionWritebackTracker, build_transclusion_rebase_writeback_with_policy,
     build_transclusion_writeback, build_transclusion_writeback_with_policy,
     canonical_transclusion_key, compose_block_deltas, compute_smart_typography,
     detect_dual_dialogue_pair, escape_folio_comment_body, expand_single_level_transclusion,

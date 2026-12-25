@@ -986,3 +986,64 @@ fn undo_redo_replace_transclusion_collapses_expanded_span_and_preserves_slot_inv
     assert_eq!(parent.block(0).data, BlockData::text("Intro."));
     assert!(parent.block(0).transclusion_id.is_none());
 }
+
+#[test]
+fn writeback_tracker_preserves_a_b_a_reversion_before_drain_and_stabilizes_after_drain() {
+    use folio_core::{TransclusionSyncPolicy, TransclusionWritebackTracker};
+
+    let mut parent = DocumentBuffer::from_markdown("Header.\n\n![[child.md]]\n");
+    let tid = *parent.transclusions().keys().next().expect("slot id");
+    let child_a = DocumentBuffer::from_markdown("Saved version A.\n");
+    let child_b = DocumentBuffer::from_markdown("Unsaved version B.\n");
+    let exp_a = folio_core::resolve_transclusion_snapshot("child.md", &child_a.snapshot(), 512);
+    let exp_b = folio_core::resolve_transclusion_snapshot("child.md", &child_b.snapshot(), 512);
+
+    let mut tracker = TransclusionWritebackTracker::default();
+    let wb_init = tracker
+        .build_writeback(
+            (1, &parent.snapshot()),
+            (tid, "child.md".into()),
+            exp_a.clone(),
+            TransclusionSyncPolicy::LiveInMemoryPreserveDirty,
+        )
+        .expect("initial resolve to A");
+    assert!(parent.apply_tree_writeback(wb_init).changed);
+
+    // Worker captures `base_snap` while parent holds `[A]`, emits `wb_b`, and BEFORE parent
+    // drains `wb_b`, target reverts back to `[A]`.
+    let base_snap = parent.snapshot();
+    let wb_b = tracker
+        .build_writeback(
+            (1, &base_snap),
+            (tid, "child.md".into()),
+            exp_b,
+            TransclusionSyncPolicy::LiveInMemoryPreserveDirty,
+        )
+        .expect("A -> B writeback");
+    let wb_revert_a = tracker
+        .build_writeback(
+            (1, &base_snap),
+            (tid, "child.md".into()),
+            exp_a.clone(),
+            TransclusionSyncPolicy::ForceClearDirty,
+        )
+        .expect("B -> A reversion against unapplied base_snap must not be dropped");
+
+    assert!(parent.apply_tree_writeback(wb_b).changed);
+    assert_eq!(parent.block_text(1), "Unsaved version B.");
+    assert!(parent.apply_tree_writeback(wb_revert_a).changed);
+    assert_eq!(parent.block_text(1), "Saved version A.");
+    parent.check_invariants();
+
+    // Once parent's root has advanced past `base_snap`, repeating `[A]` hits a zero-work fixed point.
+    assert!(
+        tracker
+            .build_writeback(
+                (1, &parent.snapshot()),
+                (tid, "child.md".into()),
+                exp_a,
+                TransclusionSyncPolicy::ForceClearDirty,
+            )
+            .is_none()
+    );
+}

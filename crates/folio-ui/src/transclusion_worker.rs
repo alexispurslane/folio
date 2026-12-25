@@ -10,9 +10,9 @@
 //!   `on_document_event` returns in one atomic load with zero wakeups.
 
 use folio_core::{
-    DEFAULT_MAX_TRANSCLUSION_BLOCKS, DocIndexSubscriber, DocumentEvent, DocumentSnapshot,
-    DocumentSnapshotHandle, EditOrigin, TransclusionExpansion, TransclusionStatus,
-    TransclusionSyncPolicy, WritebackSender, build_transclusion_writeback_with_policy,
+    DEFAULT_MAX_TRANSCLUSION_BLOCKS, DocIndexSubscriber, DocumentBuffer, DocumentEvent,
+    DocumentSnapshot, DocumentSnapshotHandle, EditOrigin, TransclusionExpansion,
+    TransclusionStatus, TransclusionSyncPolicy, TransclusionWritebackTracker, WritebackSender,
     canonical_transclusion_key, resolve_transclusion_snapshot,
 };
 use std::collections::{HashMap, VecDeque};
@@ -50,6 +50,7 @@ pub struct TransclusionDocRegistration {
 enum ControlCmd {
     RegisterOrUpdate(Box<TransclusionDocRegistration>),
     Unregister(u64),
+    CloseDocAndRevertDependents(u64),
     NotifyTargetSaved(PathBuf),
 }
 
@@ -74,6 +75,17 @@ enum WorkItem {
 }
 
 impl Mailbox {
+    fn push_control(&mut self, seq: u64, cmd: ControlCmd) -> bool {
+        if self.closed {
+            return false;
+        }
+        if let ControlCmd::Unregister(id) | ControlCmd::CloseDocAndRevertDependents(id) = &cmd {
+            self.doc_events.remove(id);
+        }
+        self.controls.push_back((seq, cmd));
+        true
+    }
+
     fn pop_next(&mut self) -> Option<WorkItem> {
         if let Some((seq, cmd)) = self.controls.pop_front() {
             return Some(WorkItem::Control(seq, cmd));
@@ -185,25 +197,20 @@ impl TransclusionSyncWorker {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let (lock, cvar) = &*self.mailbox;
-            if let Ok(mut guard) = lock.lock() {
-                if guard.closed {
-                    self.completed_seq.store(seq, Ordering::Release);
-                } else {
-                    guard.controls.push_back((seq, cmd));
-                    cvar.notify_one();
-                }
+            let enqueued = lock.lock().is_ok_and(|mut g| g.push_control(seq, cmd));
+            if enqueued {
+                cvar.notify_one();
+            } else {
+                self.completed_seq.store(seq, Ordering::Release);
             }
         }
         #[cfg(target_arch = "wasm32")]
         {
-            if let Ok(mut guard) = self.mailbox.lock() {
-                if guard.closed {
-                    self.completed_seq.store(seq, Ordering::Release);
-                } else {
-                    guard.controls.push_back((seq, cmd));
-                    drop(guard);
-                    self.schedule_wasm_pump();
-                }
+            let enqueued = self.mailbox.lock().is_ok_and(|mut g| g.push_control(seq, cmd));
+            if enqueued {
+                self.schedule_wasm_pump();
+            } else {
+                self.completed_seq.store(seq, Ordering::Release);
             }
         }
         seq
@@ -215,9 +222,15 @@ impl TransclusionSyncWorker {
         let _ = self.enqueue_control(ControlCmd::RegisterOrUpdate(Box::new(reg)));
     }
 
-    /// Unregisters a closed document or pruned background target.
+    /// Unregisters a detached or promoted background target without reverting referencing parents.
     pub fn unregister_doc(&self, doc_id: u64) {
         let _ = self.enqueue_control(ControlCmd::Unregister(doc_id));
+    }
+
+    /// Unregisters a closed document (or discarded background target) and reverts any surviving
+    /// referencing open parent slots back to the authoritative saved file on disk or `WasmVfs`.
+    pub fn close_doc_and_revert_dependents(&self, doc_id: u64) {
+        let _ = self.enqueue_control(ControlCmd::CloseDocAndRevertDependents(doc_id));
     }
 
     /// Clears `dirty_from_parent` on any open parent referencing `canon_path` after a save.
@@ -372,12 +385,22 @@ struct RegisteredDoc {
     slots: Vec<ParentTransclusionSlot>,
 }
 
+fn load_vfs_transclusion_snapshot(canon: &std::path::Path) -> Option<DocumentSnapshot> {
+    let len = crate::platform::file_byte_len(canon)?;
+    if len > MAX_TRANSCLUSION_FILE_BYTES {
+        return None;
+    }
+    let md = folio_core::vfs::read_to_string(canon).ok()?;
+    Some(DocumentBuffer::from_markdown(&md).snapshot())
+}
+
 struct SyncLoopState {
     writeback_tx: WritebackSender,
     active_parent_count: Arc<AtomicUsize>,
     docs: HashMap<u64, RegisteredDoc>,
     path_to_doc: HashMap<PathBuf, u64>,
     reverse_deps: HashMap<PathBuf, Vec<(u64, u64)>>,
+    wb_tracker: TransclusionWritebackTracker,
 }
 
 impl SyncLoopState {
@@ -388,6 +411,7 @@ impl SyncLoopState {
             docs: HashMap::new(),
             path_to_doc: HashMap::new(),
             reverse_deps: HashMap::new(),
+            wb_tracker: TransclusionWritebackTracker::default(),
         }
     }
 
@@ -426,13 +450,16 @@ impl SyncLoopState {
         match cmd {
             ControlCmd::RegisterOrUpdate(reg) => self.register_or_update(*reg),
             ControlCmd::Unregister(doc_id) => self.unregister(doc_id),
+            ControlCmd::CloseDocAndRevertDependents(doc_id) => {
+                self.close_doc_and_revert_dependents(doc_id);
+            }
             ControlCmd::NotifyTargetSaved(canon) => {
                 if let Some(&target_doc_id) = self.path_to_doc.get(&canon)
                     && let Some(snap) = self.docs.get(&target_doc_id).and_then(|d| d.doc.snapshot())
                 {
                     self.propagate_target_to_parents(
                         &canon,
-                        &snap,
+                        Some(&snap),
                         TransclusionSyncPolicy::ForceClearDirty,
                     );
                 }
@@ -440,7 +467,7 @@ impl SyncLoopState {
         }
     }
 
-    fn handle_doc_event(&self, doc_id: u64, snapshot: &DocumentSnapshot, origin: EditOrigin) {
+    fn handle_doc_event(&mut self, doc_id: u64, snapshot: &DocumentSnapshot, origin: EditOrigin) {
         let Some(canon) = self.docs.get(&doc_id).and_then(|d| d.canon_path.clone()) else {
             return;
         };
@@ -449,7 +476,7 @@ impl SyncLoopState {
         } else {
             TransclusionSyncPolicy::LiveInMemoryPreserveDirty
         };
-        self.propagate_target_to_parents(&canon, snapshot, policy);
+        self.propagate_target_to_parents(&canon, Some(snapshot), policy);
     }
 
     fn register_or_update(&mut self, reg: TransclusionDocRegistration) {
@@ -490,15 +517,35 @@ impl SyncLoopState {
         {
             self.propagate_target_to_parents(
                 &canon,
-                &snap,
+                Some(&snap),
                 TransclusionSyncPolicy::LiveInMemoryPreserveDirty,
             );
         }
     }
 
     fn unregister(&mut self, doc_id: u64) {
+        self.wb_tracker.forget_doc(doc_id);
         self.remove_doc_indices(doc_id);
         self.sync_active_parent_count();
+    }
+
+    fn close_doc_and_revert_dependents(&mut self, doc_id: u64) {
+        let closed_canon = self.docs.get(&doc_id).and_then(|d| d.canon_path.clone());
+        self.wb_tracker.forget_doc(doc_id);
+        self.remove_doc_indices(doc_id);
+        self.sync_active_parent_count();
+
+        if let Some(canon) = closed_canon
+            && !self.path_to_doc.contains_key(&canon)
+            && self.reverse_deps.contains_key(&canon)
+        {
+            let disk_snap = load_vfs_transclusion_snapshot(&canon);
+            self.propagate_target_to_parents(
+                &canon,
+                disk_snap.as_ref(),
+                TransclusionSyncPolicy::ForceClearDirty,
+            );
+        }
     }
 
     fn remove_doc_indices(&mut self, doc_id: u64) {
@@ -530,36 +577,51 @@ impl SyncLoopState {
         self.active_parent_count.store(count, Ordering::Release);
     }
 
-    fn sync_parent_open_slots(&self, parent_doc_id: u64) {
-        let Some(parent_entry) = self.docs.get(&parent_doc_id) else {
-            return;
-        };
-        if parent_entry.slots.is_empty() {
-            return;
-        }
-        let Some(parent_snap) = parent_entry.doc.snapshot() else {
+    fn sync_parent_open_slots(&mut self, parent_doc_id: u64) {
+        let Some((parent_snap, slots)) = self
+            .docs
+            .get(&parent_doc_id)
+            .filter(|e| !e.slots.is_empty())
+            .and_then(|e| Some((e.doc.snapshot()?, e.slots.clone())))
+        else {
             return;
         };
         let mut emitted_any = false;
-        for slot in &parent_entry.slots {
-            let expansion = if slot.target.trim().is_empty() {
+        for slot in &slots {
+            let trimmed = slot.target.trim();
+            let expansion = if trimmed.is_empty() {
                 TransclusionExpansion::Status(TransclusionStatus::Unconfigured)
             } else if let Some(ref target_canon) = slot.canon_path
                 && let Some(&target_doc_id) = self.path_to_doc.get(target_canon)
                 && let Some(target_snap) = self.docs.get(&target_doc_id).and_then(|d| d.doc.snapshot())
             {
                 resolve_transclusion_snapshot(
-                    slot.target.trim(),
+                    trimmed,
                     &target_snap,
                     DEFAULT_MAX_TRANSCLUSION_BLOCKS,
                 )
             } else {
-                continue;
+                #[cfg(target_arch = "wasm32")]
+                {
+                    match slot.canon_path.as_deref().and_then(load_vfs_transclusion_snapshot) {
+                        Some(snap) => resolve_transclusion_snapshot(
+                            trimmed,
+                            &snap,
+                            DEFAULT_MAX_TRANSCLUSION_BLOCKS,
+                        ),
+                        None => TransclusionExpansion::Status(TransclusionStatus::Missing {
+                            target: trimmed.to_owned(),
+                        }),
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    continue;
+                }
             };
 
-            let Some(mut wb) = build_transclusion_writeback_with_policy(
-                parent_doc_id,
-                &parent_snap,
+            let Some(mut wb) = self.wb_tracker.build_writeback(
+                (parent_doc_id, &parent_snap),
                 (slot.slot_id, slot.target.clone()),
                 expansion,
                 TransclusionSyncPolicy::LiveInMemoryPreserveDirty,
@@ -576,9 +638,9 @@ impl SyncLoopState {
     }
 
     fn propagate_target_to_parents(
-        &self,
+        &mut self,
         target_canon: &PathBuf,
-        target_snap: &DocumentSnapshot,
+        target_snap: Option<&DocumentSnapshot>,
         policy: TransclusionSyncPolicy,
     ) {
         let Some(dependents) = self.reverse_deps.get(target_canon) else {
@@ -598,14 +660,19 @@ impl SyncLoopState {
                 let Some(slot) = parent_snap.transclusion_slot(slot_id) else {
                     continue;
                 };
-                let expansion = resolve_transclusion_snapshot(
-                    slot.target.trim(),
-                    target_snap,
-                    DEFAULT_MAX_TRANSCLUSION_BLOCKS,
-                );
-                let Some(mut wb) = build_transclusion_writeback_with_policy(
-                    parent_doc_id,
-                    &parent_snap,
+                let trimmed = slot.target.trim();
+                let expansion = match target_snap {
+                    Some(snap) => resolve_transclusion_snapshot(
+                        trimmed,
+                        snap,
+                        DEFAULT_MAX_TRANSCLUSION_BLOCKS,
+                    ),
+                    None => TransclusionExpansion::Status(TransclusionStatus::Missing {
+                        target: trimmed.to_owned(),
+                    }),
+                };
+                let Some(mut wb) = self.wb_tracker.build_writeback(
+                    (parent_doc_id, &parent_snap),
                     (slot_id, slot.target.clone()),
                     expansion,
                     policy,

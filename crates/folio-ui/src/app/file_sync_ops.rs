@@ -152,10 +152,13 @@ impl FolioApp {
         self.prune_stale_external_disk_conflicts();
     }
 
-    /// Unregisters a closed document from both workers and prunes orphaned conflict banners.
+    /// Unregisters a closed document from both workers, reverts any surviving open parents that
+    /// were streaming its unsaved buffer back to the saved file, and prunes orphaned conflicts.
     pub(super) fn unregister_closed_doc_sync(&mut self, doc_id: DocId) {
         self.doc_sync_sigs.remove(&doc_id);
-        self.services.transclusion_worker.unregister_doc(doc_id.0);
+        self.services
+            .transclusion_worker
+            .close_doc_and_revert_dependents(doc_id.0);
         self.services.file_sync_worker.remove_subscription(doc_id.0);
         self.prune_stale_external_disk_conflicts();
     }

@@ -10,9 +10,9 @@ use super::block_text::BlockText;
 use super::md_escape::collapse_line_breaks_to_space;
 use super::{ComposedBlockDelta, DocumentBuffer, DocumentSnapshot, alloc_block_generation};
 use crate::doc_hub::{TreePatch, TreeWriteback};
-use crate::sum_tree::BlockSumTree;
+use crate::sum_tree::{BlockSumTree, TreeRootPin};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -166,24 +166,13 @@ pub fn build_transclusion_writeback(
     build_transclusion_writeback_with_policy(doc_id, snap, slot_target, expansion, policy)
 }
 
-/// Builds a persistent off-thread `TreeWriteback` using an explicit [`TransclusionSyncPolicy`].
-pub fn build_transclusion_writeback_with_policy(
-    doc_id: u64,
+fn desired_transclusion_state_and_blocks(
     snap: &DocumentSnapshot,
-    slot_target: (u64, String),
+    tid: u64,
+    target: &str,
     expansion: TransclusionExpansion,
-    policy: TransclusionSyncPolicy,
-) -> Option<TreeWriteback> {
-    let (tid, target) = slot_target;
-    let slot = snap.transclusion_slot(tid)?;
-    if slot.target != target {
-        return None;
-    }
-    if slot.dirty_from_parent && policy == TransclusionSyncPolicy::SkipParentDirty {
-        return None;
-    }
-    let span = snap.transclusion_span(tid)?;
-    let (new_state, desired_blocks) = match expansion {
+) -> (TransclusionSlotState, Vec<Block>) {
+    match expansion {
         TransclusionExpansion::Resolved {
             mut blocks,
             truncated_blocks,
@@ -213,7 +202,7 @@ pub fn build_transclusion_writeback_with_policy(
                 .contains(super::BlockFlags::OMITTED);
             let placeholder = Block {
                 id: tid,
-                data: BlockData::transclusion(target.clone()),
+                data: BlockData::transclusion(target.to_owned()),
                 word_count: 0,
                 height_state: HeightState::Estimated(64.0),
                 generation: 0,
@@ -222,18 +211,69 @@ pub fn build_transclusion_writeback_with_policy(
             };
             (TransclusionSlotState::Status(status), vec![placeholder])
         }
-    };
+    }
+}
 
-    let existing: Vec<Block> = snap.iter_blocks(span.clone()).cloned().collect();
-    let state_changed = slot.state != new_state;
-    let dirty_needs_clear =
-        slot.dirty_from_parent && policy == TransclusionSyncPolicy::ForceClearDirty;
+struct PreparedTransclusionPatch {
+    span: std::ops::Range<usize>,
+    slot_state_changed: bool,
+    slot_dirty: bool,
+    patch: TreePatch,
+}
+
+fn prepare_transclusion_patch(
+    snap: &DocumentSnapshot,
+    slot_target: (u64, String),
+    expansion: TransclusionExpansion,
+    policy: TransclusionSyncPolicy,
+) -> Option<PreparedTransclusionPatch> {
+    let (tid, target) = slot_target;
+    let slot = snap.transclusion_slot(tid)?;
+    if slot.target != target {
+        return None;
+    }
+    if slot.dirty_from_parent && policy == TransclusionSyncPolicy::SkipParentDirty {
+        return None;
+    }
+    let span = snap.transclusion_span(tid)?;
+    let (new_state, desired_blocks) =
+        desired_transclusion_state_and_blocks(snap, tid, &target, expansion);
+    let slot_state_changed = slot.state != new_state;
+    Some(PreparedTransclusionPatch {
+        span,
+        slot_state_changed,
+        slot_dirty: slot.dirty_from_parent,
+        patch: TreePatch::SyncTransclusion {
+            transclusion_id: tid,
+            target,
+            state: new_state,
+            blocks: desired_blocks,
+            policy,
+        },
+    })
+}
+
+/// Builds a persistent off-thread `TreeWriteback` using an explicit [`TransclusionSyncPolicy`].
+pub fn build_transclusion_writeback_with_policy(
+    doc_id: u64,
+    snap: &DocumentSnapshot,
+    slot_target: (u64, String),
+    expansion: TransclusionExpansion,
+    policy: TransclusionSyncPolicy,
+) -> Option<TreeWriteback> {
+    let tid = slot_target.0;
+    let prep = prepare_transclusion_patch(snap, slot_target, expansion, policy)?;
+    let TreePatch::SyncTransclusion { ref blocks, .. } = prep.patch else {
+        return None;
+    };
+    let existing: Vec<Block> = snap.iter_blocks(prep.span.clone()).cloned().collect();
+    let dirty_needs_clear = prep.slot_dirty && policy == TransclusionSyncPolicy::ForceClearDirty;
     let unchanged = !dirty_needs_clear
-        && !state_changed
-        && existing.len() == desired_blocks.len()
+        && !prep.slot_state_changed
+        && existing.len() == blocks.len()
         && existing
             .iter()
-            .zip(desired_blocks.iter())
+            .zip(blocks.iter())
             .all(|(a, b)| a.data == b.data && a.omitted == b.omitted);
     if unchanged {
         return None;
@@ -243,14 +283,14 @@ pub fn build_transclusion_writeback_with_policy(
     let new_nodes = materialize_transclusion_nodes(
         tid,
         &existing,
-        &desired_blocks,
+        blocks,
         &mut next_id,
-        state_changed,
+        prep.slot_state_changed,
     );
-    let old_len = span.len();
+    let old_len = prep.span.len();
     let new_len = new_nodes.len();
     let mut candidate = snap.tree().clone();
-    candidate.splice(span.clone(), new_nodes);
+    candidate.splice(prep.span.clone(), new_nodes);
 
     Some(TreeWriteback {
         doc_id,
@@ -259,19 +299,89 @@ pub fn build_transclusion_writeback_with_policy(
         base_version: snap.version,
         candidate_tree: Some(candidate),
         candidate_delta: Some(ComposedBlockDelta {
-            start_block: span.start,
+            start_block: prep.span.start,
             old_len,
             new_len,
         }),
         candidate_next_id: next_id,
-        patch: TreePatch::SyncTransclusion {
-            transclusion_id: tid,
-            target,
-            state: new_state,
-            blocks: desired_blocks,
-            policy,
-        },
+        patch: prep.patch,
     })
+}
+
+/// Builds a rebase-only `SyncTransclusion` writeback (`candidate_tree: None`) without
+/// short-circuiting when `snap` matches `expansion`, so an `A -> B -> A` target reversion
+/// queued behind an unapplied `[A -> B]` writeback still reconciles against the live buffer.
+pub fn build_transclusion_rebase_writeback_with_policy(
+    doc_id: u64,
+    snap: &DocumentSnapshot,
+    slot_target: (u64, String),
+    expansion: TransclusionExpansion,
+    policy: TransclusionSyncPolicy,
+) -> Option<TreeWriteback> {
+    let prep = prepare_transclusion_patch(snap, slot_target, expansion, policy)?;
+    Some(TreeWriteback {
+        doc_id,
+        base_buffer_id: snap.buffer_id(),
+        base_root: snap.root_pin(),
+        base_version: snap.version,
+        candidate_tree: None,
+        candidate_delta: None,
+        candidate_next_id: snap.next_id(),
+        patch: prep.patch,
+    })
+}
+
+/// Tracks the `TreeRootPin` against which a worker most recently emitted an unapplied
+/// `SyncTransclusion` writeback per `(parent_doc_id, slot_id)`, preventing `A -> B -> A`
+/// writeback drops when a target reverts before the UI thread drains `WritebackReady`.
+#[derive(Debug, Default)]
+pub struct TransclusionWritebackTracker {
+    in_flight_roots: HashMap<(u64, u64), TreeRootPin>,
+}
+
+impl TransclusionWritebackTracker {
+    /// Builds a `TreeWriteback` for `(doc_id, slot_target.0)`, falling back to a rebase-only
+    /// patch when `snap` still holds the exact `TreeRootPin` of an unapplied writeback.
+    pub fn build_writeback(
+        &mut self,
+        doc_snap: (u64, &DocumentSnapshot),
+        slot_target: (u64, String),
+        expansion: TransclusionExpansion,
+        policy: TransclusionSyncPolicy,
+    ) -> Option<TreeWriteback> {
+        let (doc_id, snap) = doc_snap;
+        let key = (doc_id, slot_target.0);
+        if let Some(wb) = build_transclusion_writeback_with_policy(
+            doc_id,
+            snap,
+            slot_target.clone(),
+            expansion.clone(),
+            policy,
+        ) {
+            self.in_flight_roots.insert(key, snap.root_pin());
+            return Some(wb);
+        }
+        let same_unapplied_root = self
+            .in_flight_roots
+            .get(&key)
+            .is_some_and(|pin| snap.tree().matches_root_pin(pin));
+        if same_unapplied_root {
+            return build_transclusion_rebase_writeback_with_policy(
+                doc_id,
+                snap,
+                slot_target,
+                expansion,
+                policy,
+            );
+        }
+        self.in_flight_roots.remove(&key);
+        None
+    }
+
+    /// Drops any tracked root pins belonging to a closed parent document.
+    pub fn forget_doc(&mut self, doc_id: u64) {
+        self.in_flight_roots.retain(|&(pid, _), _| pid != doc_id);
+    }
 }
 
 /// Formats `target` as standalone transclusion Markdown (`![[path/to/doc.md]]` or `![[]]`).
