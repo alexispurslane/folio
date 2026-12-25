@@ -29,50 +29,16 @@ impl FolioApp {
                     y,
                     query: String::new(),
                     selected: 0,
+                    clipboard_text: None,
                 }));
-                self.focus_popup_input_for_pointer(INSERT_PICKER_SEARCH_ID)
+                Task::batch([
+                    self.focus_popup_input_for_pointer(INSERT_PICKER_SEARCH_ID),
+                    clipboard::read().map(Message::InsertPickerClipboardLoaded),
+                ])
             }
             Message::OpenInsertBelowPickerFocused => self.open_insert_below_picker_for_focused_pane(),
             Message::OpenConvertPickerFocused => self.open_convert_picker_for_focused_pane(),
-            Message::BlockPickerQueryChanged(query) => {
-                if let Some((pane_id, mode)) = self
-                    .overlay
-                    .as_insert_picker()
-                    .map(|p| (p.pane_id, p.mode))
-                {
-                    let is_insert = matches!(mode, BlockPickerMode::Insert { .. });
-                    let ranked = self.compute_block_picker_ranked(pane_id, is_insert, &query);
-                    self.block_picker_ranked_cache = ranked;
-                    let reset_selected = match mode {
-                        BlockPickerMode::Convert { block_idx } if query.trim().is_empty() => {
-                            self.initial_block_menu_selected(pane_id, block_idx)
-                        }
-                        _ => 0,
-                    };
-                    if let ActiveOverlay::InsertPicker(picker) = &mut self.overlay {
-                        picker.query = query;
-                        picker.selected = reset_selected;
-                    }
-                } else if let Some((pane_id, block_idx)) = self
-                    .overlay
-                    .as_block_menu()
-                    .map(|m| (m.pane_id, m.block_idx))
-                {
-                    let ranked = self.compute_block_picker_ranked(pane_id, false, &query);
-                    self.block_picker_ranked_cache = ranked;
-                    let reset_selected = if query.trim().is_empty() {
-                        self.initial_block_menu_selected(pane_id, block_idx)
-                    } else {
-                        0
-                    };
-                    if let Some(menu) = self.overlay.as_block_menu_mut() {
-                        menu.query = query;
-                        menu.selected = reset_selected;
-                        menu.open_submenu = None;
-                    }
-                }
-                Task::none()
-            }
+            Message::BlockPickerQueryChanged(query) => self.handle_block_picker_query_changed(query),
             Message::BlockPickerGridStep(dx) => {
                 self.step_block_picker_grid_horizontal(dx);
                 Task::none()
@@ -147,6 +113,13 @@ impl FolioApp {
             Message::SubmitConvertToMetadataChoice => self.submit_convert_to_metadata_choice(),
             Message::ToggleDualDialogue(block_idx) => self.handle_toggle_dual_dialogue(block_idx),
             Message::BlockMenuCopy(pane_id, block_idx) => self.handle_block_menu_copy(pane_id, block_idx),
+            Message::BlockMenuCut(pane_id, block_idx) => self.handle_block_menu_cut(pane_id, block_idx),
+            Message::InsertPickerClipboardLoaded(text) => {
+                self.handle_insert_picker_clipboard_loaded(text)
+            }
+            Message::InsertPickerPasteBlocks(pane_id, insert_at) => {
+                self.handle_insert_picker_paste_blocks(pane_id, insert_at)
+            }
             Message::BlockMenuDuplicate(pane_id, block_idx) => {
                 self.overlay.close_block_menu();
                 let focus_task = self.focus_editor();
@@ -267,6 +240,46 @@ impl FolioApp {
             .is_some_and(|open| open.doc.read(|doc| doc.has_metadata_block()))
     }
 
+    fn handle_block_picker_query_changed(&mut self, query: String) -> Task<Message> {
+        if let Some((pane_id, mode)) = self
+            .overlay
+            .as_insert_picker()
+            .map(|p| (p.pane_id, p.mode))
+        {
+            let is_insert = matches!(mode, BlockPickerMode::Insert { .. });
+            self.block_picker_ranked_cache =
+                self.compute_block_picker_ranked(pane_id, is_insert, &query);
+            let reset_selected = match mode {
+                BlockPickerMode::Convert { block_idx } if query.trim().is_empty() => {
+                    self.initial_block_menu_selected(pane_id, block_idx)
+                }
+                _ => 0,
+            };
+            if let ActiveOverlay::InsertPicker(picker) = &mut self.overlay {
+                picker.query = query;
+                picker.selected = reset_selected;
+            }
+        } else if let Some((pane_id, block_idx)) = self
+            .overlay
+            .as_block_menu()
+            .map(|m| (m.pane_id, m.block_idx))
+        {
+            self.block_picker_ranked_cache =
+                self.compute_block_picker_ranked(pane_id, false, &query);
+            let reset_selected = if query.trim().is_empty() {
+                self.initial_block_menu_selected(pane_id, block_idx)
+            } else {
+                0
+            };
+            if let Some(menu) = self.overlay.as_block_menu_mut() {
+                menu.query = query;
+                menu.selected = reset_selected;
+                menu.open_submenu = None;
+            }
+        }
+        Task::none()
+    }
+
     fn open_block_picker_overlay(
         &mut self,
         pane_id: PaneId,
@@ -274,6 +287,7 @@ impl FolioApp {
         anchor: (f32, f32),
         selected: usize,
     ) -> Task<Message> {
+        let is_insert = matches!(mode, BlockPickerMode::Insert { .. });
         self.open_overlay(ActiveOverlay::InsertPicker(InsertPickerState {
             pane_id,
             mode,
@@ -281,8 +295,14 @@ impl FolioApp {
             y: anchor.1,
             query: String::new(),
             selected,
+            clipboard_text: None,
         }));
-        self.focus_popup_input(INSERT_PICKER_SEARCH_ID)
+        let focus = self.focus_popup_input(INSERT_PICKER_SEARCH_ID);
+        if is_insert {
+            Task::batch([focus, clipboard::read().map(Message::InsertPickerClipboardLoaded)])
+        } else {
+            focus
+        }
     }
 
     fn focused_pane_and_tab(&self) -> Option<(PaneId, &crate::doc_widget::LiveTabModel)> {
@@ -451,7 +471,17 @@ impl FolioApp {
                 Some(BlockPickerGridEntry::Group(group)) => {
                     open_popover_dropdown(Id::new(group_trigger_id(group)))
                 }
-                None => Task::none(),
+                None => {
+                    if let Some((insert_at, _)) = self
+                        .overlay
+                        .as_insert_picker()
+                        .and_then(|p| self.resolve_visible_insert_picker_paste(p))
+                    {
+                        self.handle_insert_picker_paste_blocks(pane_id, insert_at)
+                    } else {
+                        Task::none()
+                    }
+                }
             };
         }
         if let Some(menu) = self.overlay.as_block_menu() {
@@ -542,7 +572,7 @@ impl FolioApp {
             let out = doc.insert_block(idx, block_data, cur);
             tab.session.cursor = out.new_cursor;
             tab.session.clear_selection();
-            tab.selected_blocks.clear();
+            tab.clear_block_selection();
             if block_type == BlockType::DocumentMetadata {
                 tab.visible_metadata = None;
                 tab.images_layout_epoch = tab.images_layout_epoch.wrapping_add(1);
@@ -805,7 +835,7 @@ impl FolioApp {
                 && let Some(tab) = self.tab_models.get_mut(&tab_id)
             {
                 if !tab.selected_blocks.contains(&drag.from_block) {
-                    tab.selected_blocks.clear();
+                    tab.clear_block_selection();
                     tab.selected_blocks.insert(drag.from_block);
                 }
                 tab.session.clear_selection();
@@ -865,38 +895,197 @@ impl FolioApp {
         focus_task
     }
 
-    fn handle_block_menu_copy(&mut self, pane_id: PaneId, block_idx: usize) -> Task<Message> {
-        self.overlay.close_block_menu();
+    fn handle_insert_picker_clipboard_loaded(&mut self, text: Option<String>) -> Task<Message> {
+        if let ActiveOverlay::InsertPicker(picker) = &mut self.overlay
+            && picker.is_insert()
+        {
+            picker.clipboard_text = text.filter(|s| !s.trim().is_empty());
+        }
+        Task::none()
+    }
+
+    /// Single authority resolving whether `InsertPicker` offers pasting structured blocks from
+    /// an in-app Copy/Cut or Markdown parsed from external clipboard text.
+    pub(super) fn resolve_insert_picker_paste(
+        &self,
+        picker: &InsertPickerState,
+    ) -> Option<InsertPastePayload> {
+        if !picker.is_insert() {
+            return None;
+        }
+        let external_clip = picker
+            .clipboard_text
+            .as_deref()
+            .filter(|s| !s.trim().is_empty());
+        if let Some(copied) = self.copied_blocks.as_ref()
+            && !copied.blocks.is_empty()
+            && external_clip.is_none_or(|clip| clip.trim() == copied.markdown.trim())
+        {
+            let label = paste_blocks_label(copied.blocks.len());
+            return Some(InsertPastePayload::StructuredBlocks {
+                blocks: copied.blocks.clone(),
+                label,
+            });
+        }
+        let clip = external_clip?;
+        let parsed = folio_core::parse_markdown_to_blocks(clip);
+        if parsed.is_empty() {
+            return None;
+        }
+        let label = paste_blocks_label(parsed.len());
+        Some(InsertPastePayload::ClipboardMarkdown {
+            text: clip.to_owned(),
+            label,
+        })
+    }
+
+    pub(super) fn resolve_visible_insert_picker_paste(
+        &self,
+        picker: &InsertPickerState,
+    ) -> Option<(usize, InsertPastePayload)> {
+        let BlockPickerMode::Insert { insert_at } = picker.mode else {
+            return None;
+        };
+        let payload = self.resolve_insert_picker_paste(picker)?;
+        let q = picker.query.trim().to_ascii_lowercase();
+        let visible = q.is_empty()
+            || "paste blocks".contains(&q)
+            || payload.label().to_ascii_lowercase().contains(&q);
+        visible.then_some((insert_at, payload))
+    }
+
+    fn handle_insert_picker_paste_blocks(
+        &mut self,
+        pane_id: PaneId,
+        insert_at: usize,
+    ) -> Task<Message> {
+        let payload = match self.overlay.as_insert_picker() {
+            Some(picker) => self.resolve_insert_picker_paste(picker),
+            None => self
+                .copied_blocks
+                .as_ref()
+                .filter(|c| !c.blocks.is_empty())
+                .map(|c| InsertPastePayload::StructuredBlocks {
+                    label: paste_blocks_label(c.blocks.len()),
+                    blocks: c.blocks.clone(),
+                }),
+        };
+        self.overlay.close_insert_picker();
         let focus_task = self.focus_editor();
-        let Some(tab_id) = self.workspace.active_tab_of(pane_id).map(|e| e.tab_id) else {
+        let Some(payload) = payload else {
             return focus_task;
         };
-        let copied = self.tab_models.get_mut(&tab_id).and_then(|tab| {
+        let blocks = payload.into_blocks();
+        if blocks.is_empty() {
+            return focus_task;
+        }
+        let mut inserted_range: Option<(usize, usize)> = None;
+        let mut inserted_meta = false;
+        let edit_task = self.edit_pane_doc_and_refresh(pane_id, |tab, doc| {
+            let prev_block = tab.session.cursor.block;
+            if prev_block < doc.block_count() {
+                doc.commit_transient_edit(prev_block);
+            }
+            let before_count = doc.block_count();
+            let out = doc.insert_blocks(insert_at, blocks, tab.session.cursor);
+            let added = doc.block_count().saturating_sub(before_count);
+            if added > 0 {
+                let first = out.dirty_blocks.start;
+                let last = (first + added - 1).min(doc.block_count().saturating_sub(1));
+                inserted_range = Some((first, last));
+                inserted_meta = first == 0 && doc.has_metadata_block();
+                tab.session.cursor = out.new_cursor;
+                tab.session.clear_selection();
+                tab.clear_block_selection();
+                if inserted_meta {
+                    tab.visible_metadata = None;
+                    tab.images_layout_epoch = tab.images_layout_epoch.wrapping_add(1);
+                }
+                tab.scroll_caret_into_view(doc);
+            }
+        });
+        if let Some((first_block, last_block)) = inserted_range {
+            if inserted_meta {
+                self.sync_metadata_abstract_editors();
+            }
+            self.motion.trigger_range_flash(
+                pane_id.0,
+                crate::render_list::FlashScope::WholeBlocks {
+                    first_block,
+                    last_block,
+                },
+                crate::render_list::FlashKind::ActionChange,
+            );
+            let count = last_block - first_block + 1;
+            self.status_toast = block_action_toast("Pasted", count);
+        }
+        Task::batch([focus_task, edit_task])
+    }
+
+    /// Captures selected blocks (or `block_idx`) as structured `BlockData` plus Markdown without
+    /// clearing `tab.selected_blocks`, so `Cut` can reuse the intact selection for deletion.
+    fn capture_blocks_for_clipboard(
+        &mut self,
+        pane_id: PaneId,
+        block_idx: usize,
+    ) -> Option<(Vec<BlockData>, String, usize)> {
+        let tab_id = self.workspace.active_tab_of(pane_id).map(|e| e.tab_id)?;
+        let (blocks, markdown, count) = self.tab_models.get_mut(&tab_id).and_then(|tab| {
             let targets: Vec<usize> = if tab.selected_blocks.is_empty() {
                 vec![block_idx]
             } else {
                 tab.selected_blocks.iter().copied().collect()
             };
-            let md = tab
-                .doc
-                .read(|doc| crate::doc_widget::selected_blocks_to_markdown(doc, &targets));
-            tab.clear_block_selection();
-            if md.is_empty() {
-                None
-            } else {
-                tab.session.kill_ring.push(md.clone(), false, false);
-                Some((md, targets.len()))
+            let (blocks, md) = tab.doc.read(|doc| capture_blocks_from_doc(doc, &targets));
+            if blocks.is_empty() && md.is_empty() {
+                return None;
             }
-        });
-        if let Some((md, count)) = copied {
-            self.status_toast = if count == 1 {
-                "Copied block".into()
+            if !md.is_empty() {
+                tab.session.kill_ring.push(md.clone(), false, false);
+            }
+            let count = if !blocks.is_empty() {
+                blocks.len()
             } else {
-                format!("Copied {count} blocks")
+                targets.len()
             };
+            Some((blocks, md, count))
+        })?;
+        self.copied_blocks = (!blocks.is_empty()).then(|| super::CopiedBlocksClipboard {
+            blocks: blocks.clone(),
+            markdown: markdown.clone(),
+        });
+        Some((blocks, markdown, count))
+    }
+
+    fn handle_block_menu_copy(&mut self, pane_id: PaneId, block_idx: usize) -> Task<Message> {
+        self.overlay.close_block_menu();
+        let focus_task = self.focus_editor();
+        let captured = self.capture_blocks_for_clipboard(pane_id, block_idx);
+        if let Some(tab_id) = self.workspace.active_tab_of(pane_id).map(|e| e.tab_id)
+            && let Some(tab) = self.tab_models.get_mut(&tab_id)
+        {
+            tab.clear_block_selection();
+        }
+        if let Some((_, md, count)) = captured {
+            self.status_toast = block_action_toast("Copied", count);
             return Task::batch([focus_task, clipboard::write(md)]);
         }
         focus_task
+    }
+
+    fn handle_block_menu_cut(&mut self, pane_id: PaneId, block_idx: usize) -> Task<Message> {
+        self.overlay.close_block_menu();
+        self.clear_block_hover();
+        let captured = self.capture_blocks_for_clipboard(pane_id, block_idx);
+        let focus_task = self.focus_editor();
+        let delete_task = self.apply_block_menu_op(pane_id, block_idx, true, |doc, targets, cur| {
+            doc.delete_blocks(targets, cur).new_cursor
+        });
+        if let Some((_, md, count)) = captured {
+            self.status_toast = block_action_toast("Cut", count);
+            return Task::batch([focus_task, delete_task, clipboard::write(md)]);
+        }
+        Task::batch([focus_task, delete_task])
     }
 
     fn apply_block_menu_op<F>(
@@ -942,7 +1131,7 @@ impl FolioApp {
             let new_cursor = op(doc, &targets, cur);
             tab.session.cursor = new_cursor;
             tab.session.clear_selection();
-            tab.selected_blocks.clear();
+            tab.clear_block_selection();
             if doc.block_count() > 0 {
                 let first = targets
                     .first()
@@ -987,7 +1176,7 @@ impl FolioApp {
             {
                 tab.session.cursor = next_cursor;
                 tab.session.reset_kill_yank_chain();
-                tab.selected_blocks.clear();
+                tab.clear_block_selection();
             }
             self.status_toast = if now_dual {
                 "Enabled dual dialogue".into()
@@ -1085,6 +1274,63 @@ impl FolioApp {
             return self.open_or_update_unified_autocomplete(pane, trig, caret_rect);
         }
         Task::none()
+    }
+}
+
+pub(super) enum InsertPastePayload {
+    StructuredBlocks {
+        blocks: Vec<BlockData>,
+        label: String,
+    },
+    ClipboardMarkdown {
+        text: String,
+        label: String,
+    },
+}
+
+impl InsertPastePayload {
+    pub(super) fn label(&self) -> &str {
+        match self {
+            Self::StructuredBlocks { label, .. } | Self::ClipboardMarkdown { label, .. } => label,
+        }
+    }
+
+    fn into_blocks(self) -> Vec<BlockData> {
+        match self {
+            Self::StructuredBlocks { blocks, .. } => blocks,
+            Self::ClipboardMarkdown { text, .. } => folio_core::parse_markdown_to_blocks(&text),
+        }
+    }
+}
+
+fn paste_blocks_label(count: usize) -> String {
+    if count == 1 {
+        "Paste block".to_owned()
+    } else {
+        format!("Paste {count} blocks")
+    }
+}
+
+fn capture_blocks_from_doc(doc: &DocumentBuffer, targets: &[usize]) -> (Vec<BlockData>, String) {
+    let mut captured = Vec::with_capacity(targets.len());
+    for &i in targets {
+        if i >= doc.block_count() {
+            continue;
+        }
+        let blk = doc.block(i);
+        if blk.transclusion_id.is_none() && !matches!(blk.data, BlockData::DocumentMetadata(_)) {
+            captured.push(blk.data.clone());
+        }
+    }
+    let md = crate::doc_widget::selected_blocks_to_markdown(doc, targets);
+    (captured, md)
+}
+
+fn block_action_toast(verb: &str, count: usize) -> String {
+    if count == 1 {
+        format!("{verb} block")
+    } else {
+        format!("{verb} {count} blocks")
     }
 }
 

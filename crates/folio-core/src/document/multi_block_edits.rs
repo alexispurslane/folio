@@ -290,6 +290,51 @@ impl DocumentBuffer {
         )
     }
 
+    /// Inserts `blocks` at gap `insert_at` (`0..=block_count()`) in ONE atomic undoable step
+    /// while preserving every existing block's durable `BlockId`, generation, height, and
+    /// annotations.
+    ///
+    /// Clamps `insert_at` to `usize::from(self.has_metadata_block())..=self.block_count()` and
+    /// outside materialized transclusion spans via [`Self::clamp_gap_outside_transclusions`].
+    /// Enforces the singleton-at-index-0 `DocumentMetadata` invariant: keeps an incoming
+    /// `BlockData::DocumentMetadata` only when the document has no metadata block,
+    /// `clamped_at == 0`, and it is the first kept block; all other `DocumentMetadata` blocks are
+    /// stripped. Returns a no-op [`EditOutcome`] if no blocks remain.
+    pub fn insert_blocks(
+        &mut self,
+        insert_at: usize,
+        blocks: Vec<BlockData>,
+        cursor_before: DocPos,
+    ) -> EditOutcome {
+        let has_meta = self.has_metadata_block();
+        let min_idx = usize::from(has_meta);
+        let clamped_at =
+            self.clamp_gap_outside_transclusions(insert_at.clamp(min_idx, self.block_count()));
+        let mut filtered = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            if matches!(block, BlockData::DocumentMetadata(_)) {
+                if !has_meta && clamped_at == 0 && filtered.is_empty() {
+                    filtered.push(block);
+                }
+                continue;
+            }
+            filtered.push(block);
+        }
+        if filtered.is_empty() {
+            return EditOutcome {
+                version: self.version,
+                dirty_blocks: 0..0,
+                new_cursor: self.clamp_pos(cursor_before),
+            };
+        }
+        self.insert_new_blocks_with_undo(
+            clamped_at,
+            filtered,
+            self.clamp_pos(cursor_before),
+            DocPos::new(clamped_at, 0),
+        )
+    }
+
     /// Applies a batch of non-overlapping intra-block text replacements in ONE atomic undoable
     /// step. Callers must pass `(block_idx, byte_range, replacement)` tuples ordered in reverse
     /// `(block_idx, byte_range.start)` order so earlier byte offsets stay valid as edits run.

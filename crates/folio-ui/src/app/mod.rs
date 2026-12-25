@@ -145,8 +145,9 @@ pub use margin_comments::{
     elevated_comment_card_style, margin_comment_key_binding, resting_comment_card_style,
 };
 pub use overlays::{
-    BLOCK_MENU_DUAL_DIALOGUE_TOGGLE_ID, CONVERT_METADATA_CONFIRM_NO_ID,
-    CONVERT_METADATA_CONFIRM_POPUP_ID, CONVERT_METADATA_CONFIRM_YES_ID,
+    BLOCK_MENU_COPY_ID, BLOCK_MENU_CUT_ID, BLOCK_MENU_DUAL_DIALOGUE_TOGGLE_ID,
+    CONVERT_METADATA_CONFIRM_NO_ID, CONVERT_METADATA_CONFIRM_POPUP_ID,
+    CONVERT_METADATA_CONFIRM_YES_ID, INSERT_PICKER_PASTE_BUTTON_ID,
 };
 pub use crate::render_list::{
     MetadataCardSections, document_metadata_card_height_px, resolve_metadata_card_sections,
@@ -342,6 +343,13 @@ pub(super) enum BlockPickerMode {
     Convert { block_idx: usize },
 }
 
+/// Structured blocks and Markdown captured by `BlockMenu` Copy or Cut for lossless pasting.
+#[derive(Debug, Clone)]
+pub(super) struct CopiedBlocksClipboard {
+    pub(super) blocks: Vec<folio_core::BlockData>,
+    pub(super) markdown: String,
+}
+
 /// Floating block-type popover opened from a hover `+` bar (`Insert`) or `Ctrl+/` (`Convert`).
 #[derive(Debug, Clone)]
 pub(super) struct InsertPickerState {
@@ -351,6 +359,7 @@ pub(super) struct InsertPickerState {
     pub(super) y: f32,
     pub(super) query: String,
     pub(super) selected: usize,
+    pub(super) clipboard_text: Option<String>,
 }
 
 impl InsertPickerState {
@@ -492,6 +501,7 @@ pub struct FolioApp {
     pub(super) media: MediaState,
     pub(super) font_preview_lru: FontPreviewCache,
     pub(super) block_picker_ranked_cache: Vec<folio_core::BlockType>,
+    pub(super) copied_blocks: Option<CopiedBlocksClipboard>,
     pub(super) transclusion_targets: HashMap<PathBuf, app_state::BackgroundTransclusionTarget>,
     pub(super) external_disk_conflicts: HashMap<PathBuf, file_sync_ops::ExternalDiskConflict>,
     pub(super) dismissed_disk_conflicts: HashMap<PathBuf, String>,

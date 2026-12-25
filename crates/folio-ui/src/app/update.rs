@@ -221,7 +221,7 @@ impl FolioApp {
             Message::OpenInsertPicker(_, _, _, _)
             | Message::OpenInsertBelowPickerFocused
             | Message::OpenConvertPickerFocused
-            | Message::InsertBlockType(_, _, _)
+            | Message::InsertBlockType(_, _, _) | Message::InsertPickerClipboardLoaded(_) | Message::InsertPickerPasteBlocks(_, _)
             | Message::BlockPickerQueryChanged(_)
             | Message::BlockPickerGridStep(_)
             | Message::BlockPickerSubmit
@@ -238,7 +238,7 @@ impl FolioApp {
             | Message::CancelConvertToMetadata
             | Message::ToggleConvertToMetadataChoice
             | Message::SubmitConvertToMetadataChoice
-            | Message::BlockMenuCopy(_, _)
+            | Message::BlockMenuCopy(_, _) | Message::BlockMenuCut(_, _)
             | Message::BlockMenuDuplicate(_, _)
             | Message::BlockMenuDelete(_, _)
             | Message::ToggleDualDialogue(_) => self.update_block_actions(message),

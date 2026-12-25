@@ -587,6 +587,7 @@ impl FolioApp {
             media: MediaState::default(),
             font_preview_lru: crate::font_preview::FontPreviewCache::new(),
             block_picker_ranked_cache: Vec::new(),
+            copied_blocks: None,
             transclusion_targets: HashMap::new(),
             external_disk_conflicts: HashMap::new(),
             dismissed_disk_conflicts: HashMap::new(),

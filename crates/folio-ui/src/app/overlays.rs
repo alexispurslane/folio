@@ -20,6 +20,7 @@ use crate::block_picker::{
     group_members, group_trigger_id,
 };
 use crate::doc_widget::UnclampedPin;
+use crate::icons;
 use crate::kit;
 use crate::popover_dropdown::{PopoverDropdown, PopoverOption, PopoverTriggerConfig};
 use crate::render_list::VisibleCitationRect;
@@ -313,6 +314,9 @@ impl FolioApp {
             search,
         ]
         .spacing(6);
+        if let Some(top_action) = spec.top_action {
+            content = content.push(top_action);
+        }
 
         if spec.query.trim().is_empty() {
             content = push_grouped_block_grid(
@@ -360,6 +364,30 @@ impl FolioApp {
                 }
             };
         let mode = picker.mode;
+        let top_action = self
+            .resolve_visible_insert_picker_paste(picker)
+            .map(|(insert_at, paste)| {
+                column![
+                    kit::menu_action_row(
+                        kit::MenuActionRowSpec {
+                            id: Some(INSERT_PICKER_PASTE_BUTTON_ID),
+                            leading: Some(
+                                icons::icon_svg(icons::CLIPBOARD_PASTE_SVG, 13.5, kit::rgba(p.accent))
+                                    .into(),
+                            ),
+                            label: paste.label(),
+                            trailing: "",
+                            text_color: None,
+                            on_press: Some(Message::InsertPickerPasteBlocks(pane_id, insert_at)),
+                            on_hover: None,
+                        },
+                        p,
+                    ),
+                    kit::hairline_h(p.border),
+                ]
+                .spacing(6)
+                .into()
+            });
         let selector = self.view_block_selector(BlockSelectorSpec {
             header_label: header_owned,
             placeholder: "Filter block types…",
@@ -368,6 +396,7 @@ impl FolioApp {
             selected: picker.selected,
             candidates: &candidates,
             uniform_type,
+            top_action,
             on_pick: move |bt| match mode {
                 BlockPickerMode::Insert { insert_at } => {
                     Message::InsertBlockType(pane_id, insert_at, bt)
@@ -426,6 +455,7 @@ pub(super) struct BlockSelectorSpec<'a, 'b, F> {
     pub selected: usize,
     pub candidates: &'b [BlockType],
     pub uniform_type: Option<BlockType>,
+    pub top_action: Option<Element<'a, Message>>,
     pub on_pick: F,
 }
 
@@ -517,7 +547,10 @@ impl FolioApp {
     }
 }
 
+pub const BLOCK_MENU_COPY_ID: &str = "block-menu-copy";
+pub const BLOCK_MENU_CUT_ID: &str = "block-menu-cut";
 pub const BLOCK_MENU_DUAL_DIALOGUE_TOGGLE_ID: &str = "block-menu-dual-dialogue-toggle";
+pub const INSERT_PICKER_PASTE_BUTTON_ID: &str = "insert-picker-paste-blocks";
 
 pub(super) const BLOCK_MENU_SUBMENU_W: f32 = 148.0;
 pub(super) const BLOCK_MENU_SUBMENU_GAP: f32 = 4.0;
@@ -547,35 +580,35 @@ fn flag_menu_meta(kind: BlockFlagKind) -> (usize, &'static str, &'static str, &'
             BLOCK_MENU_FLAG_TODO_ID,
             BLOCK_MENU_TOGGLE_TODO_ID,
             BLOCK_MENU_EDIT_TODO_NOTE_ID,
-            64.0,
+            92.0,
         ),
         BlockFlagKind::Critique => (
             1,
             BLOCK_MENU_FLAG_CRITIQUE_ID,
             BLOCK_MENU_TOGGLE_CRITIQUE_ID,
             BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID,
-            92.0,
+            120.0,
         ),
         BlockFlagKind::Synopsis => (
             2,
             BLOCK_MENU_FLAG_SYNOPSIS_ID,
             BLOCK_MENU_TOGGLE_SYNOPSIS_ID,
             BLOCK_MENU_EDIT_SYNOPSIS_NOTE_ID,
-            120.0,
+            148.0,
         ),
         BlockFlagKind::Omitted => (
             3,
             BLOCK_MENU_FLAG_OMITTED_ID,
             BLOCK_MENU_TOGGLE_OMITTED_ID,
             BLOCK_MENU_EDIT_OMITTED_NOTE_ID,
-            148.0,
+            176.0,
         ),
         BlockFlagKind::Alt => (
             4,
             BLOCK_MENU_FLAG_ALT_ID,
             BLOCK_MENU_TOGGLE_ALT_ID,
             BLOCK_MENU_EDIT_ALT_NOTE_ID,
-            176.0,
+            204.0,
         ),
     }
 }
@@ -644,6 +677,7 @@ impl FolioApp {
                 selected: menu.selected,
                 candidates: &candidates,
                 uniform_type,
+                top_action: None,
                 on_pick: move |bt| Message::BlockMenuConvert(pane_id, block_idx, bt),
             });
             let selector_el: Element<'_, Message> = if inline_sub {
@@ -707,46 +741,55 @@ impl FolioApp {
         let flags = summary.flags;
         let clear_hover = (!inline_sub).then_some(Message::HoverBlockMenuSubmenu(None));
         let mut actions_col = column![].spacing(2);
-        if !is_sole_metadata {
-            actions_col = actions_col.push(kit::menu_action_row(
+        let push_action = |col: iced::widget::Column<'a, Message>,
+                           id: Option<&'static str>,
+                           label: &'static str,
+                           text_color: Option<[f32; 4]>,
+                           msg: Message| {
+            col.push(kit::menu_action_row(
                 kit::MenuActionRowSpec {
-                    id: None,
+                    id,
                     leading: None,
-                    label: "Copy",
+                    label,
                     trailing: "",
-                    text_color: None,
-                    on_press: Some(Message::BlockMenuCopy(menu.pane_id, menu.block_idx)),
-                    on_hover: clear_hover.clone(),
-                },
-                p,
-            ));
-            actions_col = actions_col.push(kit::menu_action_row(
-                kit::MenuActionRowSpec {
-                    id: None,
-                    leading: None,
-                    label: "Duplicate",
-                    trailing: "",
-                    text_color: None,
-                    on_press: Some(Message::BlockMenuDuplicate(menu.pane_id, menu.block_idx)),
-                    on_hover: clear_hover.clone(),
-                },
-                p,
-            ));
-        }
-        actions_col = actions_col
-            .push(kit::menu_action_row(
-                kit::MenuActionRowSpec {
-                    id: None,
-                    leading: None,
-                    label: "Delete",
-                    trailing: "",
-                    text_color: Some(p.spell_error),
-                    on_press: Some(Message::BlockMenuDelete(menu.pane_id, menu.block_idx)),
+                    text_color,
+                    on_press: Some(msg),
                     on_hover: clear_hover.clone(),
                 },
                 p,
             ))
-            .push(kit::hairline_h(p.border));
+        };
+        if !is_sole_metadata {
+            actions_col = push_action(
+                actions_col,
+                Some(BLOCK_MENU_COPY_ID),
+                "Copy",
+                None,
+                Message::BlockMenuCopy(menu.pane_id, menu.block_idx),
+            );
+            actions_col = push_action(
+                actions_col,
+                Some(BLOCK_MENU_CUT_ID),
+                "Cut",
+                None,
+                Message::BlockMenuCut(menu.pane_id, menu.block_idx),
+            );
+            actions_col = push_action(
+                actions_col,
+                None,
+                "Duplicate",
+                None,
+                Message::BlockMenuDuplicate(menu.pane_id, menu.block_idx),
+            );
+        }
+        actions_col = push_action(
+            actions_col,
+            None,
+            "Delete",
+            Some(p.spell_error),
+            Message::BlockMenuDelete(menu.pane_id, menu.block_idx),
+        )
+        .push(kit::hairline_h(p.border));
         if summary.show_dual_dialogue {
             actions_col = actions_col.push(kit::menu_action_row(
                 kit::MenuActionRowSpec {
