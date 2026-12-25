@@ -7,15 +7,20 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		A10000012B00000100000001 /* FolioApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000022B00000100000001 /* FolioApp.swift */; };
-		A10000032B00000100000001 /* web in Resources */ = {isa = PBXBuildFile; fileRef = A10000042B00000100000001 /* web */; };
+		A10000012B00000100000001 /* main.m in Sources */ = {isa = PBXBuildFile; fileRef = A10000022B00000100000001 /* main.m */; };
+		A10000032B00000100000001 /* fonts in Resources */ = {isa = PBXBuildFile; fileRef = A10000042B00000100000001 /* fonts */; };
+		A10000152B00000100000001 /* FolioIosBridge.m in Sources */ = {isa = PBXBuildFile; fileRef = A10000162B00000100000001 /* FolioIosBridge.m */; };
+		A10000182B00000100000001 /* en.fst in Resources */ = {isa = PBXBuildFile; fileRef = A10000192B00000100000001 /* en.fst */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
-		A10000022B00000100000001 /* FolioApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FolioApp.swift; sourceTree = "<group>"; };
-		A10000042B00000100000001 /* web */ = {isa = PBXFileReference; lastKnownFileType = folder; path = web; sourceTree = "<group>"; };
+		A10000022B00000100000001 /* main.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = main.m; sourceTree = "<group>"; };
+		A10000042B00000100000001 /* fonts */ = {isa = PBXFileReference; lastKnownFileType = folder; path = fonts; sourceTree = "<group>"; };
 		A10000052B00000100000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		A10000062B00000100000001 /* Folio.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Folio.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A10000162B00000100000001 /* FolioIosBridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = FolioIosBridge.m; sourceTree = "<group>"; };
+		A10000172B00000100000001 /* FolioIosBridge.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = FolioIosBridge.h; sourceTree = "<group>"; };
+		A10000192B00000100000001 /* en.fst */ = {isa = PBXFileReference; lastKnownFileType = file; path = en.fst; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -40,9 +45,12 @@
 		A10000092B00000100000001 /* Folio */ = {
 			isa = PBXGroup;
 			children = (
-				A10000022B00000100000001 /* FolioApp.swift */,
+				A10000022B00000100000001 /* main.m */,
+				A10000172B00000100000001 /* FolioIosBridge.h */,
+				A10000162B00000100000001 /* FolioIosBridge.m */,
 				A10000052B00000100000001 /* Info.plist */,
-				A10000042B00000100000001 /* web */,
+				A10000042B00000100000001 /* fonts */,
+				A10000192B00000100000001 /* en.fst */,
 			);
 			path = Folio;
 			sourceTree = "<group>";
@@ -82,7 +90,6 @@
 			isa = PBXProject;
 			attributes = {
 				BuildIndependentTargetsInParallel = 1;
-				LastSwiftUpdateCheck = 1600;
 				LastUpgradeCheck = 1600;
 			};
 			buildConfigurationList = A10000102B00000100000001 /* Build configuration list for PBXProject "Folio" */;
@@ -108,7 +115,8 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				A10000032B00000100000001 /* web in Resources */,
+				A10000032B00000100000001 /* fonts in Resources */,
+				A10000182B00000100000001 /* en.fst in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -119,7 +127,8 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				A10000012B00000100000001 /* FolioApp.swift in Sources */,
+				A10000012B00000100000001 /* main.m in Sources */,
+				A10000152B00000100000001 /* FolioIosBridge.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -134,8 +143,6 @@
 				CLANG_ENABLE_OBJC_ARC = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				SDKROOT = iphoneos;
-				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
-				SWIFT_VERSION = 5.0;
 			};
 			name = Debug;
 		};
@@ -147,17 +154,18 @@
 				CLANG_ENABLE_OBJC_ARC = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				SDKROOT = iphoneos;
-				SWIFT_COMPILATION_MODE = wholemodule;
-				SWIFT_OPTIMIZATION_LEVEL = "-O";
-				SWIFT_VERSION = 5.0;
 			};
 			name = Release;
 		};
 		A10000132B00000100000001 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ARCHS = arm64;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 700;
+				DEAD_CODE_STRIPPING = YES;
+				ENABLE_BITCODE = NO;
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
 				INFOPLIST_FILE = Folio/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -165,11 +173,31 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 0.7.0;
+				OTHER_LDFLAGS = (
+					"$(PROJECT_DIR)/Folio/libfolio_ui.a",
+					"-lc++",
+					"-lresolv",
+					"-framework",
+					"Metal",
+					"-framework",
+					"QuartzCore",
+					"-framework",
+					"UIKit",
+					"-framework",
+					"Foundation",
+					"-framework",
+					"CoreGraphics",
+					"-framework",
+					"CoreText",
+					"-framework",
+					"Security",
+					"-framework",
+					"UniformTypeIdentifiers",
+				);
 				PRODUCT_BUNDLE_IDENTIFIER = dev.alexispurslane.folio;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SUPPORTS_MACCATALYST = NO;
-				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Debug;
@@ -177,8 +205,12 @@
 		A10000142B00000100000001 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ARCHS = arm64;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 700;
+				DEAD_CODE_STRIPPING = YES;
+				ENABLE_BITCODE = NO;
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
 				INFOPLIST_FILE = Folio/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -186,11 +218,31 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 0.7.0;
+				OTHER_LDFLAGS = (
+					"$(PROJECT_DIR)/Folio/libfolio_ui.a",
+					"-lc++",
+					"-lresolv",
+					"-framework",
+					"Metal",
+					"-framework",
+					"QuartzCore",
+					"-framework",
+					"UIKit",
+					"-framework",
+					"Foundation",
+					"-framework",
+					"CoreGraphics",
+					"-framework",
+					"CoreText",
+					"-framework",
+					"Security",
+					"-framework",
+					"UniformTypeIdentifiers",
+				);
 				PRODUCT_BUNDLE_IDENTIFIER = dev.alexispurslane.folio;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SUPPORTS_MACCATALYST = NO;
-				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Release;
