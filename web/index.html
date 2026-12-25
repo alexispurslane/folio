@@ -82,10 +82,11 @@
     }
 
     #folio-canvas-host,
-    #folio-viewport-root > canvas {
+    #folio-viewport-root > canvas,
+    #folio-canvas-host > canvas {
       display: block;
-      width: 100% !important;
-      height: 100% !important;
+      width: 100%;
+      height: 100%;
       outline: none;
       touch-action: none;
     }
@@ -94,7 +95,7 @@
        so mobile soft keyboards, autocorrect, swipe-to-type, voice dictation, and CJK
        composition work directly against Folio's WebGPU/WebGL2 canvas. */
     #folio-iced-ime {
-      position: fixed;
+      position: absolute;
       left: 0;
       top: 0;
       width: 4px;
@@ -163,16 +164,16 @@
 <body>
   <div id="folio-viewport-root">
     <div id="folio-canvas-host"></div>
+    <textarea
+      id="folio-iced-ime"
+      aria-label="Document editor input"
+      autocapitalize="sentences"
+      autocomplete="on"
+      autocorrect="on"
+      spellcheck="true"
+      tabindex="-1"
+    ></textarea>
   </div>
-  <textarea
-    id="folio-iced-ime"
-    aria-label="Document editor input"
-    autocapitalize="sentences"
-    autocomplete="on"
-    autocorrect="on"
-    spellcheck="true"
-    tabindex="-1"
-  ></textarea>
   <input id="folio-file-picker" type="file">
 
   <div id="folio-splash" role="status" aria-live="polite">
@@ -233,26 +234,46 @@
       const winW = window.innerWidth || document.documentElement.clientWidth || 1280;
       const winH = window.innerHeight || document.documentElement.clientHeight || 800;
 
+      let top = 0;
+      let left = 0;
+      let right = 0;
+      let bottom = 0;
+
       if (nativeInsets.active) {
-        const top = Math.max(0, nativeInsets.top);
-        const left = Math.max(0, nativeInsets.left);
-        const right = Math.max(0, nativeInsets.right);
-        const bottom = Math.max(nativeInsets.bottom, nativeInsets.imeBottom);
-        rootEl.style.top = `${top}px`;
-        rootEl.style.left = `${left}px`;
-        rootEl.style.right = `${right}px`;
-        rootEl.style.bottom = `${bottom}px`;
-        rootEl.style.width = "auto";
-        rootEl.style.height = "auto";
+        top = Math.max(0, Math.round(nativeInsets.top));
+        left = Math.max(0, Math.round(nativeInsets.left));
+        right = Math.max(0, Math.round(nativeInsets.right));
+        bottom = Math.max(0, Math.round(Math.max(nativeInsets.bottom, nativeInsets.imeBottom)));
         statusObj.imeBottomInset = nativeInsets.imeBottom;
       } else if (vv) {
         const kbInset = Math.max(0, Math.round(winH - (vv.offsetTop + vv.height)));
         statusObj.imeBottomInset = kbInset;
         if (kbInset > 4) {
-          rootEl.style.bottom = `${kbInset}px`;
-        } else {
-          rootEl.style.bottom = "var(--safe-bottom)";
+          bottom = kbInset;
         }
+      }
+
+      if (nativeInsets.active || bottom > 0) {
+        const availW = Math.max(240, Math.round(winW - left - right));
+        const availH = Math.max(180, Math.round(winH - top - bottom));
+        rootEl.style.top = `${top}px`;
+        rootEl.style.left = `${left}px`;
+        rootEl.style.right = "auto";
+        rootEl.style.bottom = "auto";
+        rootEl.style.width = `${availW}px`;
+        rootEl.style.height = `${availH}px`;
+        const canvasEl = rootEl.querySelector("canvas");
+        if (canvasEl) {
+          canvasEl.style.width = `${availW}px`;
+          canvasEl.style.height = `${availH}px`;
+        }
+      } else {
+        rootEl.style.top = "var(--safe-top)";
+        rootEl.style.left = "var(--safe-left)";
+        rootEl.style.right = "var(--safe-right)";
+        rootEl.style.bottom = "var(--safe-bottom)";
+        rootEl.style.width = "auto";
+        rootEl.style.height = "auto";
       }
 
       const rect = rootEl.getBoundingClientRect();
@@ -262,6 +283,8 @@
 
     window.__folioSetNativeInsets = function (insets) {
       if (!insets || typeof insets !== "object") return;
+      const prevW = statusObj.viewportWidth;
+      const prevH = statusObj.viewportHeight;
       nativeInsets.active = true;
       nativeInsets.top = Number(insets.top) || 0;
       nativeInsets.right = Number(insets.right) || 0;
@@ -269,6 +292,9 @@
       nativeInsets.left = Number(insets.left) || 0;
       nativeInsets.imeBottom = Number(insets.imeBottom) || 0;
       syncViewportBounds();
+      if (statusObj.viewportWidth !== prevW || statusObj.viewportHeight !== prevH) {
+        window.dispatchEvent(new Event("resize"));
+      }
     };
 
     if (window.visualViewport) {
@@ -277,6 +303,16 @@
     }
     window.addEventListener("resize", syncViewportBounds);
     window.addEventListener("orientationchange", () => setTimeout(syncViewportBounds, 60));
+    if (window.FolioAndroidHost && typeof window.FolioAndroidHost.getNativeInsetsJson === "function") {
+      try {
+        window.__folioSetNativeInsets(JSON.parse(window.FolioAndroidHost.getNativeInsetsJson()));
+      } catch (_) {}
+    }
+    if (window.webkit?.messageHandlers?.folioNative) {
+      try {
+        window.webkit.messageHandlers.folioNative.postMessage({ action: "requestInsets" });
+      } catch (_) {}
+    }
     syncViewportBounds();
 
     // --- IndexedDB Virtual Filesystem (folio_vfs_v1) with localStorage fallback ---
@@ -566,6 +602,52 @@
       },
     };
 
+    // Ensure Android WebView and iOS WKWebView open and dismiss the soft keyboard cleanly
+    // with `#folio-iced-ime`.
+    const imeEl = document.getElementById("folio-iced-ime");
+    if (imeEl) {
+      const requestNativeKeyboardShow = () => {
+        if (window.FolioAndroidHost && typeof window.FolioAndroidHost.showSoftKeyboard === "function") {
+          window.FolioAndroidHost.showSoftKeyboard();
+        }
+      };
+      const requestNativeKeyboardHide = () => {
+        if (window.FolioAndroidHost && typeof window.FolioAndroidHost.hideSoftKeyboard === "function") {
+          window.FolioAndroidHost.hideSoftKeyboard();
+        }
+        if (window.webkit?.messageHandlers?.folioNative) {
+          try {
+            window.webkit.messageHandlers.folioNative.postMessage({ action: "hideKeyboard" });
+          } catch (_) {}
+        }
+      };
+      imeEl.addEventListener("focus", requestNativeKeyboardShow);
+      imeEl.addEventListener("blur", requestNativeKeyboardHide);
+      const syncImeAfterTap = () => {
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            if (imeEl.getAttribute("data-ime-enabled") === "true") {
+              if (document.activeElement !== imeEl) {
+                try {
+                  imeEl.focus({ preventScroll: true });
+                } catch (_) {
+                  imeEl.focus();
+                }
+              }
+              requestNativeKeyboardShow();
+            } else {
+              if (document.activeElement === imeEl) {
+                imeEl.blur();
+              }
+              requestNativeKeyboardHide();
+            }
+          });
+        });
+      };
+      rootEl.addEventListener("pointerup", syncImeAfterTap);
+      rootEl.addEventListener("click", syncImeAfterTap);
+    }
+
     // Hardware Back handler for Android wrapper: dismiss open Folio overlay/drawer first.
     window.__folioBackPressed = function () {
       if (typeof window.__folioHandleBackInRust === "function") {
@@ -574,11 +656,24 @@
       return false;
     };
 
-    // Register offline PWA service worker on HTTP(S) origins.
-    if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost" || location.hostname === "127.0.0.1")) {
-      window.addEventListener("load", () => {
-        navigator.serviceWorker.register("./sw.js").catch(() => {});
-      });
+    // Register offline PWA service worker on HTTP(S) web origins only (never inside
+    // wrapped Android `appassets.folio.local` or iOS `folio-app://`, whose assets are
+    // already served locally from the native app bundle).
+    if ("serviceWorker" in navigator) {
+      const isWrappedNative = Boolean(
+        window.FolioAndroidHost
+        || window.webkit?.messageHandlers?.folioNative
+        || location.hostname === "appassets.folio.local"
+      );
+      if (isWrappedNative) {
+        navigator.serviceWorker.getRegistrations().then((regs) => {
+          for (const r of regs) r.unregister();
+        }).catch(() => {});
+      } else if (location.protocol === "https:" || location.hostname === "localhost" || location.hostname === "127.0.0.1") {
+        window.addEventListener("load", () => {
+          navigator.serviceWorker.register("./sw.js").catch(() => {});
+        });
+      }
     }
 
     // --- Boot Folio WASM ---

@@ -16,6 +16,7 @@ import android.view.View;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
+import android.view.inputmethod.InputMethodManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -50,6 +51,17 @@ public final class MainActivity extends Activity {
     private ValueCallback<Uri[]> pendingFileChooser;
     private byte[] pendingSaveBytes;
     private OnBackInvokedCallback backCallback;
+    private volatile String latestInsetsJson = "{\"top\":0,\"right\":0,\"bottom\":0,\"left\":0,\"imeBottom\":0}";
+    private final Runnable pendingShowImeRunnable = () -> {
+        if (webView != null) {
+            webView.requestFocus();
+            InputMethodManager imm =
+                    (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null) {
+                imm.showSoftInput(webView, 0);
+            }
+        }
+    };
 
     @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
     @Override
@@ -60,10 +72,11 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 30) {
             window.setDecorFitsSystemWindows(false);
         }
-        applyBarAppearance("#FAF9F6", false);
 
         webView = new WebView(this);
         webView.setBackgroundColor(Color.parseColor("#FAF9F6"));
+        webView.setFocusable(true);
+        webView.setFocusableInTouchMode(true);
         webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
         webView.setHorizontalScrollBarEnabled(false);
         webView.setVerticalScrollBarEnabled(false);
@@ -87,6 +100,8 @@ public final class MainActivity extends Activity {
         installBackBridge();
 
         setContentView(webView);
+        webView.requestFocus();
+        applyBarAppearance("#FAF9F6", false);
         webView.loadUrl(START_URL);
         handleViewIntentIfPresent(getIntent());
     }
@@ -155,14 +170,16 @@ public final class MainActivity extends Activity {
                 imeBottomPx = b;
             }
 
-            final String js = String.format(
+            final String json = String.format(
                     Locale.US,
-                    "if (window.__folioSetNativeInsets) { window.__folioSetNativeInsets({top:%.1f,right:%.1f,bottom:%.1f,left:%.1f,imeBottom:%.1f}); }",
+                    "{\"top\":%.1f,\"right\":%.1f,\"bottom\":%.1f,\"left\":%.1f,\"imeBottom\":%.1f}",
                     topPx / density,
                     rightPx / density,
                     bottomPx / density,
                     leftPx / density,
                     imeBottomPx / density);
+            latestInsetsJson = json;
+            final String js = "if (window.__folioSetNativeInsets) { window.__folioSetNativeInsets(" + json + "); }";
             webView.post(() -> webView.evaluateJavascript(js, null));
             return windowInsets;
         });
@@ -246,7 +263,8 @@ public final class MainActivity extends Activity {
             w.setStatusBarColor(color);
             w.setNavigationBarColor(color);
             if (Build.VERSION.SDK_INT >= 30) {
-                WindowInsetsController ctl = w.getInsetsController();
+                View decor = w.getDecorView();
+                WindowInsetsController ctl = decor != null ? decor.getWindowInsetsController() : null;
                 if (ctl != null) {
                     int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
                             | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
@@ -293,6 +311,16 @@ public final class MainActivity extends Activity {
     }
 
     private final class AssetWebViewClient extends WebViewClient {
+        @Override
+        public void onPageFinished(WebView view, String url) {
+            super.onPageFinished(view, url);
+            view.requestApplyInsets();
+            final String json = latestInsetsJson;
+            view.evaluateJavascript(
+                    "if (window.__folioSetNativeInsets) { window.__folioSetNativeInsets(" + json + "); }",
+                    null);
+        }
+
         @Override
         public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
             Uri uri = request.getUrl();
@@ -384,6 +412,37 @@ public final class MainActivity extends Activity {
             }
             CharSequence seq = clip.getItemAt(0).coerceToText(MainActivity.this);
             return seq != null ? seq.toString() : "";
+        }
+
+        @JavascriptInterface
+        public String getNativeInsetsJson() {
+            return latestInsetsJson;
+        }
+
+        @JavascriptInterface
+        public void showSoftKeyboard() {
+            runOnUiThread(() -> {
+                if (webView != null) {
+                    webView.removeCallbacks(pendingShowImeRunnable);
+                    // Wait 45 ms for Blink's Mojo TextInputStateChanged (inputType 0x2c0a1)
+                    // to reach WebView's ImeAdapterImpl before requesting showSoftInput.
+                    webView.postDelayed(pendingShowImeRunnable, 45);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void hideSoftKeyboard() {
+            runOnUiThread(() -> {
+                if (webView != null) {
+                    webView.removeCallbacks(pendingShowImeRunnable);
+                    InputMethodManager imm =
+                            (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+                    if (imm != null) {
+                        imm.hideSoftInputFromWindow(webView.getWindowToken(), 0);
+                    }
+                }
+            });
         }
 
         @JavascriptInterface

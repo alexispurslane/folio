@@ -573,7 +573,7 @@ fn package_android_apk(root: &Path, web_dir: &Path, out_apk: &Path) -> Result<()
         "zipalign",
     )?;
 
-    let keystore = ensure_debug_keystore(&work)?;
+    let keystore = ensure_debug_keystore(&root.join("target").join("android"))?;
     run_checked(
         Command::new(build_tools.join("apksigner"))
             .arg("sign")

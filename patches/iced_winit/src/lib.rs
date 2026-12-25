@@ -1681,6 +1681,10 @@ fn run_action<'a, P, C>(
             }
             window::Action::GainFocus(id) => {
                 if let Some(window) = window_manager.get_mut(id) {
+                    #[cfg(target_arch = "wasm32")]
+                    if crate::platform_ime::wasm::focus_if_enabled() {
+                        return;
+                    }
                     window.raw.focus_window();
                 }
             }

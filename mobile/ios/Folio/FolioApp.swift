@@ -85,7 +85,7 @@ final class FolioBundleSchemeHandler: NSObject, WKURLSchemeHandler {
 /// Root iOS and iPadOS view controller hosting Folio's WASM + WebGPU/WebGL2 surface with
 /// native `UIDocumentPickerViewController` file open/export, `UIPasteboard` clipboard sync,
 /// status bar styling, and Dynamic Island / Home Indicator / QuickType keyboard inset sync.
-final class FolioWebViewController: UIViewController, WKScriptMessageHandler, UIDocumentPickerDelegate {
+final class FolioWebViewController: UIViewController, WKScriptMessageHandler, WKNavigationDelegate, UIDocumentPickerDelegate {
     private var webView: WKWebView!
     private var isDarkTheme = false
     private var keyboardBottomInset: CGFloat = 0
@@ -118,6 +118,7 @@ final class FolioWebViewController: UIViewController, WKScriptMessageHandler, UI
         webView.scrollView.bounces = false
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.allowsBackForwardNavigationGestures = false
+        webView.navigationDelegate = self
         if #available(iOS 16.4, *) {
             webView.isInspectable = true
         }
@@ -182,6 +183,10 @@ final class FolioWebViewController: UIViewController, WKScriptMessageHandler, UI
         webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        pushNativeInsetsToWeb()
+    }
+
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.name == "folioNative",
               let body = message.body as? [String: Any],
@@ -190,6 +195,10 @@ final class FolioWebViewController: UIViewController, WKScriptMessageHandler, UI
         }
 
         switch action {
+        case "requestInsets":
+            pushNativeInsetsToWeb()
+        case "hideKeyboard":
+            webView.endEditing(true)
         case "openFile":
             presentOpenPicker()
         case "saveFile":
@@ -278,6 +287,25 @@ final class FolioWebViewController: UIViewController, WKScriptMessageHandler, UI
         }
     }
 
+    func openExternalFileURL(_ url: URL) {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessed {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+        guard let data = try? Data(contentsOf: url) else { return }
+        let name = url.lastPathComponent.isEmpty ? "Document.md" : url.lastPathComponent
+        let escapedName = name
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let b64 = data.base64EncodedString()
+        let js = "if (window.__folioOpenExternalBytes) { window.__folioOpenExternalBytes(\"\(escapedName)\", \"\(b64)\"); }"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            self?.webView?.evaluateJavaScript(js, completionHandler: nil)
+        }
+    }
+
     private func cleanupTempExport() {
         if let url = pendingExportTempURL {
             try? FileManager.default.removeItem(at: url)
@@ -300,18 +328,53 @@ final class FolioWebViewController: UIViewController, WKScriptMessageHandler, UI
     }
 }
 
-@main
-final class FolioIosAppDelegate: UIResponder, UIApplicationDelegate {
+final class FolioSceneDelegate: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
 
+    func scene(
+        _ scene: UIScene,
+        willConnectTo session: UISceneSession,
+        options connectionOptions: UIScene.ConnectionOptions
+    ) {
+        guard let windowScene = scene as? UIWindowScene else { return }
+        let win = UIWindow(windowScene: windowScene)
+        let controller = FolioWebViewController()
+        win.rootViewController = controller
+        win.makeKeyAndVisible()
+        self.window = win
+        if let urlContext = connectionOptions.urlContexts.first {
+            controller.openExternalFileURL(urlContext.url)
+        }
+    }
+
+    func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
+        guard let url = URLContexts.first?.url,
+              let controller = window?.rootViewController as? FolioWebViewController else {
+            return
+        }
+        controller.openExternalFileURL(url)
+    }
+}
+
+@main
+final class FolioIosAppDelegate: UIResponder, UIApplicationDelegate {
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
-        let win = UIWindow(frame: UIScreen.main.bounds)
-        win.rootViewController = FolioWebViewController()
-        win.makeKeyAndVisible()
-        self.window = win
-        return true
+        true
+    }
+
+    func application(
+        _ application: UIApplication,
+        configurationForConnecting connectingSceneSession: UISceneSession,
+        options: UIScene.ConnectionOptions
+    ) -> UISceneConfiguration {
+        let config = UISceneConfiguration(
+            name: "Default Configuration",
+            sessionRole: connectingSceneSession.role
+        )
+        config.delegateClass = FolioSceneDelegate.self
+        return config
     }
 }

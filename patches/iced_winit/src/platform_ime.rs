@@ -234,7 +234,10 @@ pub(crate) mod wasm {
             }
             match surrounding {
                 Some(sur) => {
+                    st.ime_enabled = true;
                     st.surrounding_mode = true;
+                    let _ = ta.set_attribute("data-ime-enabled", "true");
+                    sync_canvas_tabindex(true);
                     st.has_leading_sentinel = sur.has_previous_block;
                     let prefix_utf16 = usize::from(sur.has_previous_block);
                     let full = if sur.has_previous_block {
@@ -260,9 +263,16 @@ pub(crate) mod wasm {
                     }
                 }
                 None => {
+                    let was_surrounding = st.surrounding_mode;
                     st.surrounding_mode = false;
                     st.has_leading_sentinel = true;
                     reset_fallback_sentinel(&mut st, &ta);
+                    if was_surrounding {
+                        st.ime_enabled = false;
+                        let _ = ta.set_attribute("data-ime-enabled", "false");
+                        sync_canvas_tabindex(false);
+                        let _ = ta.blur();
+                    }
                 }
             }
         });
@@ -278,6 +288,34 @@ pub(crate) mod wasm {
         let _ = ta.set_selection_range(1, 1);
     }
 
+    pub(crate) fn focus_if_enabled() -> bool {
+        let should_focus = BRIDGE.with(|c| c.borrow().ime_enabled);
+        if !should_focus {
+            return false;
+        }
+        if let Some(ta) = ensure_textarea() {
+            let html_ta: &web_sys::HtmlElement = ta.unchecked_ref();
+            focus_without_scroll(html_ta);
+            return true;
+        }
+        false
+    }
+
+    fn sync_canvas_tabindex(ime_owns_focus: bool) {
+        let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+            return;
+        };
+        let Ok(Some(canvas_el)) = doc.query_selector("#folio-viewport-root canvas, body > canvas")
+        else {
+            return;
+        };
+        if ime_owns_focus {
+            let _ = canvas_el.remove_attribute("tabindex");
+        } else if canvas_el.get_attribute("tabindex").is_none() {
+            let _ = canvas_el.set_attribute("tabindex", "0");
+        }
+    }
+
     pub(crate) fn update_ime_request(
         enabled: bool,
         cursor: Option<(Rectangle, Purpose)>,
@@ -287,7 +325,14 @@ pub(crate) mod wasm {
         };
         BRIDGE.with(|cell| {
             let mut st = cell.borrow_mut();
-            st.ime_enabled = enabled;
+            // When `st.surrounding_mode` is `true`, `FolioApp` is the single authority
+            // declaring that the active editor owns surrounding-text IME focus, even on
+            // frames where `iced::widget::Stack::update` short-circuits on a captured
+            // pointer/overlay event before visiting `DocumentWidget`.
+            let active = (enabled && cursor.is_some()) || st.surrounding_mode;
+            st.ime_enabled = active;
+            let _ = ta.set_attribute("data-ime-enabled", if active { "true" } else { "false" });
+            sync_canvas_tabindex(active);
             if let Some((rect, purpose)) = cursor {
                 st.cursor_rect = rect;
                 st.purpose = purpose;
@@ -310,7 +355,7 @@ pub(crate) mod wasm {
                         let _ = ta.set_attribute("spellcheck", "true");
                     }
                 }
-            } else if is_ime_element_active() {
+            } else if !active && is_ime_element_active() {
                 let _ = ta.blur();
                 if let Some(doc) = web_sys::window().and_then(|w| w.document())
                     && let Ok(Some(canvas_el)) = doc.query_selector("#folio-viewport-root canvas, body > canvas")
@@ -409,13 +454,18 @@ pub(crate) mod wasm {
             let ta_for_touchend = ta.clone();
             let on_touch_end = Closure::<dyn FnMut(web_sys::TouchEvent)>::new(
                 move |_ev: web_sys::TouchEvent| {
-                    let should_focus = BRIDGE.with(|c| {
+                    let (ime_enabled, slop) = BRIDGE.with(|c| {
                         let b = c.borrow();
-                        b.ime_enabled && !b.pointer_exceeded_slop
+                        (b.ime_enabled, b.pointer_exceeded_slop)
                     });
-                    if should_focus {
+                    if slop {
+                        return;
+                    }
+                    if ime_enabled {
                         let html_ta: &web_sys::HtmlElement = ta_for_touchend.unchecked_ref();
                         focus_without_scroll(html_ta);
+                    } else {
+                        let _ = ta_for_touchend.blur();
                     }
                 },
             );
@@ -424,6 +474,42 @@ pub(crate) mod wasm {
                 on_touch_end.as_ref().unchecked_ref(),
             );
             st.listeners.push(Box::new(on_touch_end));
+
+            // Prevent HTML default `mousedown` focus clearing on `<canvas>` after `touchend`
+            // while `#folio-iced-ime` owns focus (HTML §6.5.3 blurs active inputs on `mousedown`
+            // over non-focusable elements unless `preventDefault()` is called).
+            let on_mouse_down = Closure::<dyn FnMut(web_sys::MouseEvent)>::new(
+                move |ev: web_sys::MouseEvent| {
+                    let should_keep_ime = BRIDGE.with(|c| c.borrow().ime_enabled);
+                    if should_keep_ime && is_ime_element_active() {
+                        ev.prevent_default();
+                    }
+                },
+            );
+            let _ = canvas.add_event_listener_with_callback(
+                "mousedown",
+                on_mouse_down.as_ref().unchecked_ref(),
+            );
+            st.listeners.push(Box::new(on_mouse_down));
+
+            // Blink / Android WebView synthesizes `mousedown -> focus(canvas) -> mouseup -> click`
+            // after `touchend` on `<canvas tabindex="0">`, stealing focus back from `#folio-iced-ime`.
+            // Re-focusing inside the trusted `click` user gesture restores `#folio-iced-ime` focus.
+            let ta_for_click = ta.clone();
+            let on_click = Closure::<dyn FnMut(web_sys::MouseEvent)>::new(
+                move |_ev: web_sys::MouseEvent| {
+                    let should_focus = BRIDGE.with(|c| c.borrow().ime_enabled);
+                    if should_focus {
+                        let html_ta: &web_sys::HtmlElement = ta_for_click.unchecked_ref();
+                        focus_without_scroll(html_ta);
+                    }
+                },
+            );
+            let _ = canvas.add_event_listener_with_callback(
+                "click",
+                on_click.as_ref().unchecked_ref(),
+            );
+            st.listeners.push(Box::new(on_click));
 
             // 2. IME composition lifecycle (`compositionstart`, `compositionupdate`, `compositionend`).
             let on_comp_start = Closure::<dyn FnMut(web_sys::CompositionEvent)>::new(
