@@ -1105,17 +1105,20 @@ fn active_block_floating_pill_appears_on_compact_and_touch_tablets_opens_insert_
         BlockType::Quote
     );
 
-    // 5. Bubble A exposes direct Duplicate on the floating bubble, and touch-tapping `⋮⋮`
-    //    opens BlockMenu with Flags + Turn into (without duplicating bubble actions).
+    // 5. Bubble A omits Duplicate and exposes homologous Copy/Cut/Delete/+, and touch-tapping `⋮⋮`
+    //    opens BlockMenu with Flags + Turn into (without duplicating bubble actions or Duplicate).
     app.set_active_cursor_and_mark(DocPos::new(1, 0), None);
     let _ = app.pump_focused_pane_frame(VP_PHONE.width, VP_PHONE.height);
-    let before_dup = app.inspect_ui_state().active_doc_blocks.len();
-    let _ = click_id_at(&mut app, VP_PHONE, folio_ui::kit::BLOCK_BUBBLE_DUPLICATE_ID);
-    assert_eq!(
-        app.inspect_ui_state().active_doc_blocks.len(),
-        before_dup + 1,
-        "tapping Duplicate on the floating Bubble A must duplicate the active block"
-    );
+    {
+        let mut sim = sim_at(&app, VP_PHONE);
+        assert!(
+            sim.find(selector::id("block-bubble-duplicate")).is_err(),
+            "Bubble A must not expose the removed Duplicate button"
+        );
+        assert!(sim.find(selector::id(folio_ui::kit::BLOCK_BUBBLE_COPY_ID)).is_ok());
+        assert!(sim.find(selector::id(folio_ui::kit::BLOCK_BUBBLE_CUT_ID)).is_ok());
+        assert!(sim.find(selector::id(folio_ui::kit::BLOCK_BUBBLE_DELETE_ID)).is_ok());
+    }
 
     let _ = app.pump_focused_pane_frame(VP_PHONE.width, VP_PHONE.height);
     let grip_pt = find_id_bounds(&app, VP_PHONE, "block-drag-gripper").center();
@@ -1141,8 +1144,12 @@ fn active_block_floating_pill_appears_on_compact_and_touch_tablets_opens_insert_
         let mut sim = sim_at(&app, VP_PHONE);
         assert!(sim.find("Turn into").is_ok());
         assert!(
-            sim.find(selector::id(folio_ui::app::BLOCK_MENU_DUPLICATE_ID))
-                .is_err(),
+            sim.find(selector::id("block-menu-duplicate")).is_err()
+                && sim.find("Duplicate").is_err(),
+            "BlockMenu opened from Bubble A must not expose Duplicate"
+        );
+        assert!(
+            sim.find(selector::id(folio_ui::app::BLOCK_MENU_COPY_ID)).is_err(),
             "BlockMenu opened from Bubble A must not duplicate bubble actions"
         );
     }

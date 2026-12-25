@@ -615,14 +615,16 @@ fn block_menu_flag_submenus_open_on_hover_with_mark_and_comment() {
     let _ = app.update(Message::BlockGripperPress(pane, 0, 80.0, 140.0));
     let _ = app.update(Message::BlockDragRelease);
 
-    // Block Menu renders Duplicate, Delete, Todo, Critique in menu-row style (no flat Flag Todo buttons).
+    // Block Menu renders Copy, Cut, Delete, Todo, Critique in menu-row style (no Duplicate, no flat Flag Todo buttons).
     let hover_todo_msgs: Vec<Message> = {
         let mut sim = Simulator::with_size(
             iced::Settings::default(),
             Size::new(1100.0, 760.0),
             app.view(),
         );
-        assert!(sim.find("Duplicate").is_ok());
+        assert!(sim.find("Copy").is_ok());
+        assert!(sim.find("Cut").is_ok());
+        assert!(sim.find("Duplicate").is_err(), "Duplicate row must be removed from BlockMenu");
         assert!(sim.find("Delete").is_ok());
         assert!(sim.find("Flag Todo").is_err(), "old flat Flag Todo button must be replaced by submenu");
         assert!(sim.find("Mark").is_err(), "submenu must stay closed until hovered or clicked");
@@ -685,22 +687,22 @@ fn block_menu_flag_submenus_open_on_hover_with_mark_and_comment() {
         let _ = app.update(m);
     }
 
-    // Hovering a non-submenu row (Duplicate) closes the flag submenu cleanly.
-    let hover_dup_msgs: Vec<Message> = {
+    // Hovering a non-submenu row (Copy) closes the flag submenu cleanly.
+    let hover_copy_msgs: Vec<Message> = {
         let mut sim = Simulator::with_size(
             iced::Settings::default(),
             Size::new(1100.0, 760.0),
             app.view(),
         );
         assert!(sim.find("Comment").is_ok(), "Critique submenu must be open");
-        let dup_center = sim.find("Duplicate").expect("Duplicate row").bounds().center();
-        sim.point_at(dup_center);
+        let copy_center = sim.find("Copy").expect("Copy row").bounds().center();
+        sim.point_at(copy_center);
         let _ = sim.simulate([iced::Event::Mouse(iced::mouse::Event::CursorMoved {
-            position: dup_center,
+            position: copy_center,
         })]);
         sim.into_messages().collect()
     };
-    for m in hover_dup_msgs {
+    for m in hover_copy_msgs {
         let _ = app.update(m);
     }
     {
@@ -711,7 +713,7 @@ fn block_menu_flag_submenus_open_on_hover_with_mark_and_comment() {
         );
         assert!(
             sim.find("Comment").is_err(),
-            "hovering Duplicate must close the open flag submenu"
+            "hovering Copy must close the open flag submenu"
         );
     }
 }

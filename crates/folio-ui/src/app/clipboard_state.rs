@@ -89,6 +89,38 @@ pub const fn block_type_accepts_inline_paste(block_type: BlockType) -> bool {
     )
 }
 
+/// Resolves the mutually exclusive paste slot (`BlocksBelow`, `InlineText`, or `None`) shared
+/// by Bubble A (focused single block) and Bubble B (whole-block selection).
+pub(super) fn resolve_block_bubble_paste(
+    clip_kind: ClipboardKind,
+    inline_paste_allowed: bool,
+    pane_id: PaneId,
+    insert_at: usize,
+) -> (
+    crate::kit::BlockBubblePasteFootprint,
+    crate::kit::BlockBubblePasteAction<Message>,
+) {
+    if let ClipboardKind::Blocks { count } = clip_kind {
+        (
+            crate::kit::BlockBubblePasteFootprint::BlocksBelow { count },
+            crate::kit::BlockBubblePasteAction::BlocksBelow {
+                count,
+                on_press: Message::PasteBlocksBelow(pane_id, insert_at),
+            },
+        )
+    } else if clip_kind.shows_inline_paste() && inline_paste_allowed {
+        (
+            crate::kit::BlockBubblePasteFootprint::InlineText,
+            crate::kit::BlockBubblePasteAction::InlineText(Message::ContextPaste),
+        )
+    } else {
+        (
+            crate::kit::BlockBubblePasteFootprint::None,
+            crate::kit::BlockBubblePasteAction::None,
+        )
+    }
+}
+
 /// Formats `"Copied block"` / `"Copied N blocks"` (and `"Cut"`, `"Paste"`, `"Pasted"`).
 #[must_use]
 pub(super) fn block_action_toast(verb: &str, count: usize) -> String {
@@ -373,7 +405,7 @@ impl FolioApp {
     }
 
     /// Returns `true` when the floating block action bubble (`Bubble A` or `Bubble B`)
-    /// already exposes Copy, Cut, Duplicate, Delete, and Paste-blocks-below for `pane_id`,
+    /// already exposes Copy, Cut, Delete, and Paste-blocks-below for `pane_id`,
     /// so popup sheets (`BlockMenu`, `InsertPicker`) must omit those duplicate buttons.
     pub(super) fn block_bubble_exposes_actions(&self, pane_id: PaneId) -> bool {
         if self.uses_active_block_handle() {

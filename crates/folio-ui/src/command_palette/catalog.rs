@@ -297,7 +297,7 @@ pub const PALETTE_COMMANDS: &[PaletteCommandSpec] = &[
         "block.duplicate",
         "Duplicate Current Block",
         "clone copy paragraph block",
-        Some("Block Menu > Duplicate"),
+        None,
         (None, None),
         42,
     ),

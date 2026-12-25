@@ -6,7 +6,7 @@ use folio_core::{DocPos, DocumentBuffer, DocumentIndexHub, KeymapMode, SharedDoc
 use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::{FontLibrary, Rect};
 use folio_ui::app::{
-    BLOCK_MENU_COPY_ID, BLOCK_MENU_CUT_ID, BLOCK_MENU_DELETE_ID, BLOCK_MENU_DUPLICATE_ID,
+    BLOCK_MENU_COPY_ID, BLOCK_MENU_CUT_ID, BLOCK_MENU_DELETE_ID,
     BLOCK_MENU_FLAG_TODO_ID, BLOCK_MENU_PASTE_BELOW_ID, ClipboardKind, FolioBootConfig, LeftDrawer,
     MULTI_BLOCK_GRIPPER_ID, MULTI_BLOCK_SELECTION_PILL_ID, Message, SELECTION_BOLD_BUTTON_ID,
     SELECTION_COPY_BUTTON_ID, SELECTION_CUT_BUTTON_ID, SELECTION_LINK_BUTTON_ID,
@@ -1485,24 +1485,7 @@ fn touch_selection_promotes_only_when_every_intersecting_block_is_fully_selected
         sim.into_messages().collect::<Vec<_>>()
     };
     let _ = apply_msgs(&mut app, menu_msgs);
-    {
-        let mut sim = Simulator::with_size(IcedSettings::default(), Size::new(vp.0, vp.1), app.view());
-        assert!(sim.find("3 blocks selected").is_ok());
-        assert!(sim.find(selector::id(BLOCK_MENU_FLAG_TODO_ID)).is_ok());
-        assert!(sim.find("Turn into").is_ok());
-        for dup in [
-            BLOCK_MENU_COPY_ID,
-            BLOCK_MENU_CUT_ID,
-            BLOCK_MENU_DUPLICATE_ID,
-            BLOCK_MENU_DELETE_ID,
-            BLOCK_MENU_PASTE_BELOW_ID,
-        ] {
-            assert!(
-                sim.find(selector::id(dup)).is_err(),
-                "BlockMenu opened from Bubble B must omit duplicate action {dup:?}"
-            );
-        }
-    }
+    assert_bubble_b_block_menu_dedup(&app, vp);
     let _ = app.update(Message::BlockMenuCopy(pid, 2));
     assert_eq!(app.clipboard_kind(), ClipboardKind::Blocks { count: 3 });
     assert!(
@@ -1525,6 +1508,26 @@ fn touch_selection_promotes_only_when_every_intersecting_block_is_fully_selected
     assert!(app.has_platform_back_target());
     assert!(app.handle_platform_back_request());
     assert_eq!(app.active_selected_block_count(), 0);
+}
+
+fn assert_bubble_b_block_menu_dedup(app: &FolioApp, vp: (f32, f32)) {
+    let mut sim = Simulator::with_size(IcedSettings::default(), Size::new(vp.0, vp.1), app.view());
+    assert!(sim.find("3 blocks selected").is_ok());
+    assert!(sim.find(selector::id(BLOCK_MENU_FLAG_TODO_ID)).is_ok());
+    assert!(sim.find("Turn into").is_ok());
+    for dup in [
+        BLOCK_MENU_COPY_ID,
+        BLOCK_MENU_CUT_ID,
+        "block-menu-duplicate",
+        BLOCK_MENU_DELETE_ID,
+        BLOCK_MENU_PASTE_BELOW_ID,
+    ] {
+        assert!(
+            sim.find(selector::id(dup)).is_err(),
+            "BlockMenu opened from Bubble B must omit duplicate action {dup:?}"
+        );
+    }
+    assert!(sim.find("Duplicate").is_err());
 }
 
 #[test]

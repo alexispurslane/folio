@@ -1263,22 +1263,33 @@ fn apply_paste_to_tab(
     };
     let doc_handle = tab.doc.clone();
     doc_handle.edit(EditOrigin::User, |doc| {
-        if let Some(text) = clip.filter(|s| !s.is_empty()) {
-            if tab.session.kill_ring.current() != Some(text.as_str()) {
-                tab.session.kill_ring.push(text, false, false);
-            }
-            let _ = tab.session.execute(doc, EditorCommand::Yank);
-            tab.scroll_caret_into_view(doc);
-            pasted = true;
-        } else if tab.session.kill_ring.current().is_some() {
-            let _ = tab.session.execute(doc, EditorCommand::Yank);
-            tab.scroll_caret_into_view(doc);
-            pasted = true;
+        let non_empty_clip = clip.filter(|s| !s.is_empty());
+        let has_payload = non_empty_clip.is_some() || tab.session.kill_ring.current().is_some();
+        if !has_payload {
+            return;
         }
-        if pasted {
-            trigger_out = super::detect_active_autocomplete_trigger(doc, tab.session.cursor);
-            caret_rect = tab.current_caret_rect();
+        if tab.session.selection().is_none()
+            && let (Some(&first), Some(&last)) =
+                (tab.selected_blocks.first(), tab.selected_blocks.last())
+            && last < doc.block_count()
+            && last - first + 1 == tab.selected_blocks.len()
+        {
+            tab.session.mark = Some(DocPos::new(first, 0));
+            tab.session.cursor = DocPos::new(last, doc.block_text_len(last));
         }
+        if let Some(text) = non_empty_clip
+            && tab.session.kill_ring.current() != Some(text.as_str())
+        {
+            tab.session.kill_ring.push(text, false, false);
+        }
+        let _ = tab.session.execute(doc, EditorCommand::Yank);
+        tab.scroll_caret_into_view(doc);
+        pasted = true;
+        trigger_out = super::detect_active_autocomplete_trigger(doc, tab.session.cursor);
+        caret_rect = tab.current_caret_rect();
     });
+    if pasted {
+        tab.clear_block_selection();
+    }
     (pasted, trigger_out, caret_rect)
 }

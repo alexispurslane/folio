@@ -5,9 +5,11 @@ use folio_typo::{
 };
 use folio_ui::app::{
     FolioBootConfig, MULTI_BLOCK_GRIPPER_ID, MULTI_BLOCK_SELECTION_PILL_ID, Message,
+    SELECTION_BOLD_BUTTON_ID, SELECTION_COPY_BUTTON_ID, SELECTION_CUT_BUTTON_ID,
     SELECTION_ITALIC_BUTTON_ID, SELECTION_LINK_BUTTON_ID, SELECTION_LINK_INPUT_ID,
-    SELECTION_TOOLBAR_ID, SelectionFormatAction,
+    SELECTION_PASTE_BUTTON_ID, SELECTION_TOOLBAR_ID, SelectionFormatAction,
 };
+use folio_ui::kit::BLOCK_BUBBLE_PASTE_BELOW_ID;
 use folio_ui::{
     DocumentFrameParams, FocusDimmingMode, FolioApp, FrameRenderResources, PaneSurface,
     PaperTheme, UiBlockCache, build_document_frame,
@@ -1128,6 +1130,60 @@ fn desktop_mouse_drag_follows_same_all_blocks_full_promotion_rule_as_mobile() {
         assert!(
             sim.find("3 blocks selected").is_ok(),
             "clicking the multi-block bubble gripper must open BlockMenu for all 3 blocks"
+        );
+    }
+}
+
+#[test]
+fn selection_toolbar_keeps_homologous_clipboard_order_for_inline_and_block_paste() {
+    let vp = Size::new(1100.0, 760.0);
+    let (_dir, mut app) = boot_app_with_text("Hello luminous world.\n\nSecond paragraph.");
+    let pane = app.workspace.focused_pane;
+    let _ = app.pump_focused_pane_frame(vp.width, vp.height);
+
+    // 1. Copy inline text -> Bubble C puts inline Paste right after Cut and before Bold.
+    app.set_active_cursor_and_mark(DocPos::new(0, 14), Some(DocPos::new(0, 6)));
+    let _ = app.update(Message::SelectionFormat(SelectionFormatAction::Copy));
+    app.set_active_cursor_and_mark(DocPos::new(0, 14), Some(DocPos::new(0, 6)));
+    let _ = app.pump_focused_pane_frame(vp.width, vp.height);
+    {
+        let mut sim = Simulator::with_size(iced::Settings::default(), vp, app.view());
+        let copy = sim.find(selector::id(SELECTION_COPY_BUTTON_ID)).expect("Copy").bounds();
+        let cut = sim.find(selector::id(SELECTION_CUT_BUTTON_ID)).expect("Cut").bounds();
+        let paste = sim.find(selector::id(SELECTION_PASTE_BUTTON_ID)).expect("Inline paste").bounds();
+        let bold = sim.find(selector::id(SELECTION_BOLD_BUTTON_ID)).expect("Bold").bounds();
+        let link = sim.find(selector::id(SELECTION_LINK_BUTTON_ID)).expect("Link").bounds();
+        let bar = sim.find(selector::id(SELECTION_TOOLBAR_ID)).expect("toolbar").bounds();
+        assert!(copy.x < cut.x && cut.x < paste.x && paste.x < bold.x && bold.x < link.x);
+        assert!(sim.find(selector::id(BLOCK_BUBBLE_PASTE_BELOW_ID)).is_err());
+        assert!(
+            (bar.x + bar.width) - (link.x + link.width) <= 10.0,
+            "Bubble C with inline Paste must hug buttons tightly"
+        );
+    }
+
+    // 2. Copy a whole block -> Bubble C swaps the 3rd clipboard slot to badged Paste blocks below
+    //    in the exact same slot (Copy < Cut < PasteBlocks < Bold) and stays tightly clamped!
+    let _ = app.update(Message::BlockMenuCopy(pane, 1));
+    app.set_active_cursor_and_mark(DocPos::new(0, 14), Some(DocPos::new(0, 6)));
+    let _ = app.pump_focused_pane_frame(vp.width, vp.height);
+    {
+        let mut sim = Simulator::with_size(iced::Settings::default(), vp, app.view());
+        let copy = sim.find(selector::id(SELECTION_COPY_BUTTON_ID)).expect("Copy").bounds();
+        let cut = sim.find(selector::id(SELECTION_CUT_BUTTON_ID)).expect("Cut").bounds();
+        let paste_blocks = sim
+            .find(selector::id(BLOCK_BUBBLE_PASTE_BELOW_ID))
+            .expect("Paste blocks below on Bubble C")
+            .bounds();
+        let bold = sim.find(selector::id(SELECTION_BOLD_BUTTON_ID)).expect("Bold").bounds();
+        let link = sim.find(selector::id(SELECTION_LINK_BUTTON_ID)).expect("Link").bounds();
+        let bar = sim.find(selector::id(SELECTION_TOOLBAR_ID)).expect("toolbar").bounds();
+        assert!(copy.x < cut.x && cut.x < paste_blocks.x && paste_blocks.x < bold.x && bold.x < link.x);
+        assert!(sim.find(selector::id(SELECTION_PASTE_BUTTON_ID)).is_err());
+        assert!(sim.find("1").is_ok());
+        assert!(
+            (bar.x + bar.width) - (link.x + link.width) <= 10.0,
+            "Bubble C with badged Paste blocks below must hug buttons tightly (bar={bar:?}, link={link:?})"
         );
     }
 }

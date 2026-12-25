@@ -151,7 +151,7 @@ pub use margin_comments::{
 };
 pub use overlays::{
     BLOCK_MENU_COPY_ID, BLOCK_MENU_CUT_ID, BLOCK_MENU_DELETE_ID,
-    BLOCK_MENU_DUAL_DIALOGUE_TOGGLE_ID, BLOCK_MENU_DUPLICATE_ID, BLOCK_MENU_PASTE_BELOW_ID,
+    BLOCK_MENU_DUAL_DIALOGUE_TOGGLE_ID, BLOCK_MENU_PASTE_BELOW_ID,
     CONVERT_METADATA_CONFIRM_NO_ID, CONVERT_METADATA_CONFIRM_POPUP_ID,
     CONVERT_METADATA_CONFIRM_YES_ID, INSERT_PICKER_PASTE_BUTTON_ID,
 };
@@ -378,7 +378,7 @@ pub(super) struct BlockMenuState {
     pub(super) selected: usize,
     pub(super) open_submenu: Option<folio_core::BlockFlagKind>,
     /// `true` when `BlockMenu` opened while a floating block action bubble (`Bubble A` or
-    /// `Bubble B`) already exposed Copy/Cut/Duplicate/Delete/Paste-below for this pane.
+    /// `Bubble B`) already exposed Copy/Cut/Delete/Paste-below for this pane.
     pub(super) opened_from_bubble: bool,
 }
 

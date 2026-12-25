@@ -67,6 +67,8 @@ pub enum SelectionFormatAction {
 
 /// Resolved active text selection eligible for the floating selection toolbar.
 pub(super) struct ActiveSelectionInfo {
+    pub(super) pane_id: PaneId,
+    pub(super) end_block: usize,
     pub(super) formats: ActiveInlineFormats,
     /// `true` for single-block prose supporting inline Markdown formatting and links; `false`
     /// for cross-block partial selections or non-prose editable blocks (clipboard actions only).
@@ -85,6 +87,9 @@ pub(super) struct MultiBlockPillInfo {
     pub(super) anchor_block: usize,
     pub(super) last_block: usize,
     pub(super) is_sole_metadata: bool,
+    /// `true` when the selected blocks form a contiguous span starting on an inline-pasteable
+    /// block type with no read-only (`BibliographyEntry` / `DocumentMetadata`) blocks included.
+    pub(super) inline_paste_allowed: bool,
     /// Pane-local anchor rectangle of the first visible selected block.
     pub(super) local_anchor: Rect,
     pub(super) origin_x: f32,
@@ -158,17 +163,30 @@ impl FolioApp {
                     })
                 })
             })?;
-        let is_sole_metadata = selected_count == 1
-            && tab.doc.read(|doc| {
-                first_block < doc.block_count()
-                    && doc.block(first_block).data.block_type() == BlockType::DocumentMetadata
-            });
+        let contiguous = last_block.saturating_sub(first_block) + 1 == selected_count;
+        let (is_sole_metadata, inline_paste_allowed) = tab.doc.read(|doc| {
+            let count = doc.block_count();
+            let first_bt = (first_block < count).then(|| doc.block(first_block).data.block_type());
+            let is_sole_meta =
+                selected_count == 1 && first_bt == Some(BlockType::DocumentMetadata);
+            let inline_ok = contiguous
+                && last_block < count
+                && first_bt.is_some_and(super::block_type_accepts_inline_paste)
+                && (first_block..=last_block).all(|idx| {
+                    !matches!(
+                        doc.block(idx).data.block_type(),
+                        BlockType::BibliographyEntry | BlockType::DocumentMetadata
+                    )
+                });
+            (is_sole_meta, inline_ok)
+        });
         let (origin_x, origin_y, left_w, top_h) = self.pane_canvas_window_origin(pane_id);
         Some(MultiBlockPillInfo {
             pane_id,
             anchor_block: first_block,
             last_block,
             is_sole_metadata,
+            inline_paste_allowed,
             local_anchor,
             origin_x,
             origin_y,
@@ -183,23 +201,14 @@ impl FolioApp {
     ) -> Element<'a, Message> {
         let p = self.settings.theme.palette();
         let insert_at = info.last_block + 1;
-        let (paste_footprint, paste_action) =
-            if let super::ClipboardKind::Blocks { count } = self.clipboard.kind() {
-                (
-                    kit::BlockBubblePasteFootprint::BlocksBelow { count },
-                    kit::BlockBubblePasteAction::BlocksBelow {
-                        count,
-                        on_press: Message::PasteBlocksBelow(info.pane_id, insert_at),
-                    },
-                )
-            } else {
-                (
-                    kit::BlockBubblePasteFootprint::None,
-                    kit::BlockBubblePasteAction::None,
-                )
-            };
+        let (paste_footprint, paste_action) = super::clipboard_state::resolve_block_bubble_paste(
+            self.clipboard.kind(),
+            info.inline_paste_allowed,
+            info.pane_id,
+            insert_at,
+        );
         let bubble_sz = kit::block_action_bubble_size(kit::BlockBubbleFootprint {
-            has_copy_cut_duplicate: !info.is_sole_metadata,
+            has_copy_cut: !info.is_sole_metadata,
             paste: paste_footprint,
         });
 
@@ -225,10 +234,9 @@ impl FolioApp {
                 ),
                 on_gripper_release: Message::BlockDragRelease,
                 selection_actions: kit::BlockBubbleSelectionActions {
-                    copy_cut_duplicate: (!info.is_sole_metadata).then_some((
+                    copy_cut: (!info.is_sole_metadata).then_some((
                         Message::BlockMenuCopy(info.pane_id, info.anchor_block),
                         Message::BlockMenuCut(info.pane_id, info.anchor_block),
-                        Message::BlockMenuDuplicate(info.pane_id, info.anchor_block),
                     )),
                     on_delete: Message::RequestDeleteBlocks(info.pane_id, info.anchor_block),
                 },
@@ -321,6 +329,8 @@ impl FolioApp {
             height: local_anchor.height,
         };
         Some(ActiveSelectionInfo {
+            pane_id,
+            end_block: sel.end.block,
             formats,
             inline_formatting_allowed,
             read_only,
@@ -766,29 +776,8 @@ impl FolioApp {
             };
             (link_row.into(), Length::Fill, resp.clamp_popover_width(ideal_w))
         } else {
-            let show_cut = !info.read_only;
-            let show_paste = !info.read_only && self.clipboard.kind().shows_inline_paste();
-            let show_formatting = info.inline_formatting_allowed && !info.read_only;
-            let clip_icons = 1 + usize::from(show_cut) + usize::from(show_paste);
-            let (fmt_icons, divider_count) = if show_formatting { (5usize, 2usize) } else { (0, 0) };
-            let icon_count = clip_icons + fmt_icons;
-            let item_count = icon_count + divider_count;
-            let gaps = item_count.saturating_sub(1) as f32 * 2.0;
-            let ideal_w = (icon_count as f32 * kit::BUBBLE_ICON_BTN_W_PX
-                + divider_count as f32 * 7.0
-                + gaps
-                + 12.0)
-                .ceil();
-            let opts = SelectionToolbarControls {
-                show_cut,
-                show_paste,
-                show_formatting,
-            };
-            (
-                view_selection_toolbar_buttons(&info.formats, link_btn, opts, p),
-                Length::Shrink,
-                resp.clamp_popover_width(ideal_w),
-            )
+            let (body, ideal_w) = self.view_selection_toolbar_action_body(info, link_btn, p);
+            (body, Length::Shrink, resp.clamp_popover_width(ideal_w))
         };
 
         let bubble = kit::floating_action_bubble(
@@ -810,51 +799,87 @@ impl FolioApp {
 
         UnclampedPin::clamped(bubble, px, py, 8.0).into()
     }
-}
 
-struct SelectionToolbarControls {
-    show_cut: bool,
-    show_paste: bool,
-    show_formatting: bool,
+    fn view_selection_toolbar_action_body<'a>(
+        &'a self,
+        info: &ActiveSelectionInfo,
+        link_btn: Element<'a, Message>,
+        p: crate::theme::ThemePalette,
+    ) -> (Element<'a, Message>, f32) {
+        let show_cut = !info.read_only;
+        let clip_kind = self.clipboard.kind();
+        let (paste_items, paste_w, paste) = if info.read_only {
+            (0usize, 0.0_f32, kit::BubbleClipboardPaste::None)
+        } else if clip_kind.shows_inline_paste() {
+            (
+                1,
+                kit::BUBBLE_ICON_BTN_W_PX,
+                kit::BubbleClipboardPaste::InlineText {
+                    id: SELECTION_PASTE_BUTTON_ID,
+                    on_press: Message::SelectionFormat(SelectionFormatAction::Paste),
+                },
+            )
+        } else if let super::ClipboardKind::Blocks { count } = clip_kind {
+            (
+                1,
+                kit::paste_blocks_button_width(count),
+                kit::BubbleClipboardPaste::BlocksBelow {
+                    count,
+                    on_press: Message::PasteBlocksBelow(info.pane_id, info.end_block + 1),
+                },
+            )
+        } else {
+            (0, 0.0, kit::BubbleClipboardPaste::None)
+        };
+        let show_formatting = info.inline_formatting_allowed && !info.read_only;
+        let fixed_clip_icons = 1 + usize::from(show_cut);
+        let (fmt_icons, divider_count) = if show_formatting { (5usize, 2usize) } else { (0, 0) };
+        let fixed_icons = fixed_clip_icons + fmt_icons;
+        let item_count = fixed_icons + paste_items + divider_count;
+        let gaps = item_count.saturating_sub(1) as f32 * 2.0;
+        let ideal_w = (fixed_icons as f32 * kit::BUBBLE_ICON_BTN_W_PX
+            + paste_w
+            + divider_count as f32 * 7.0
+            + gaps
+            + 12.0)
+            .ceil();
+        let clipboard = kit::BubbleClipboardGroup {
+            copy: Some((
+                SELECTION_COPY_BUTTON_ID,
+                Message::SelectionFormat(SelectionFormatAction::Copy),
+            )),
+            cut: show_cut.then_some((
+                SELECTION_CUT_BUTTON_ID,
+                Message::SelectionFormat(SelectionFormatAction::Cut),
+            )),
+            paste,
+        };
+        (
+            view_selection_toolbar_buttons(
+                clipboard,
+                show_formatting.then_some(&info.formats),
+                link_btn,
+                p,
+            ),
+            ideal_w,
+        )
+    }
 }
 
 fn view_selection_toolbar_buttons<'a>(
-    formats: &ActiveInlineFormats,
+    clipboard: kit::BubbleClipboardGroup<Message>,
+    formats: Option<&ActiveInlineFormats>,
     link_btn: Element<'a, Message>,
-    controls: SelectionToolbarControls,
     p: crate::theme::ThemePalette,
 ) -> Element<'a, Message> {
-    let mut strip = row![kit::bubble_svg_button(
-        SELECTION_COPY_BUTTON_ID,
-        icons::COPY_SVG,
-        p.ink,
-        Message::SelectionFormat(SelectionFormatAction::Copy),
+    let strip = kit::push_bubble_clipboard_buttons(
+        row![].spacing(2).align_y(Alignment::Center),
+        clipboard,
         p,
-    )]
-    .spacing(2)
-    .align_y(Alignment::Center);
-
-    if controls.show_cut {
-        strip = strip.push(kit::bubble_svg_button(
-            SELECTION_CUT_BUTTON_ID,
-            icons::SCISSORS_SVG,
-            p.ink,
-            Message::SelectionFormat(SelectionFormatAction::Cut),
-            p,
-        ));
-    }
-    if controls.show_paste {
-        strip = strip.push(kit::bubble_svg_button(
-            SELECTION_PASTE_BUTTON_ID,
-            icons::CLIPBOARD_PASTE_SVG,
-            p.ink,
-            Message::SelectionFormat(SelectionFormatAction::Paste),
-            p,
-        ));
-    }
-    if !controls.show_formatting {
+    );
+    let Some(formats) = formats else {
         return strip.into();
-    }
+    };
 
     let icon_color = |active: bool| if active { p.accent } else { p.ink };
     let bold_btn = kit::bubble_icon_button(

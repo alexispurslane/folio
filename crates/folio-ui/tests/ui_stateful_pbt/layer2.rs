@@ -24,7 +24,7 @@ use folio_ui::app::{
     ATPROTO_HANDLE_INPUT_ID, ATPROTO_LEGACY_SUBMIT_ID, ATPROTO_OAUTH_START_ID,
     ATPROTO_PASSWORD_INPUT_ID, ATPROTO_SIGNIN_CANCEL_ID, ATPROTO_TOGGLE_LEGACY_MODE_ID,
     AUTOCOMPLETE_POPUP_ID, BLOCK_EXPORT_DROPDOWN_ID, BLOCK_EXPORT_TRIGGER_ID, BLOCK_MENU_COPY_ID,
-    BLOCK_MENU_CUT_ID, BLOCK_MENU_DELETE_ID, BLOCK_MENU_DUPLICATE_ID,
+    BLOCK_MENU_CUT_ID, BLOCK_MENU_DELETE_ID,
     BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID, BLOCK_MENU_EDIT_TODO_NOTE_ID, BLOCK_MENU_FLAG_CRITIQUE_ID,
     BLOCK_MENU_FLAG_TODO_ID, BLOCK_MENU_PASTE_BELOW_ID, BLOCK_MENU_TOGGLE_CRITIQUE_ID,
     BLOCK_MENU_TOGGLE_TODO_ID, BlockFlagAction, CONFIRM_DELETE_BLOCKS_CANCEL_ID,
@@ -68,8 +68,8 @@ use folio_ui::app::{
 };
 use folio_ui::block_picker::BLOCK_PICKER_GROUP_SCRIPT_ID;
 use folio_ui::kit::{
-    BLOCK_BUBBLE_COPY_ID, BLOCK_BUBBLE_CUT_ID, BLOCK_BUBBLE_DELETE_ID, BLOCK_BUBBLE_DUPLICATE_ID,
-    BLOCK_BUBBLE_PASTE_BELOW_ID,
+    BLOCK_BUBBLE_COPY_ID, BLOCK_BUBBLE_CUT_ID, BLOCK_BUBBLE_DELETE_ID,
+    BLOCK_BUBBLE_PASTE_BELOW_ID, BLOCK_BUBBLE_PASTE_INLINE_ID,
 };
 use folio_ui::{
     BLOCK_INSERT_BOTTOM_BUTTON_ID, DocumentSignal, PaneId, PaneRect, PaperTheme, VisibleBlockRect,
@@ -1993,14 +1993,36 @@ fn verify_touch_selection_toolbar_buttons(app: &mut FolioApp, step: usize) {
     }
     {
         let mut sim = build_sim(app);
-        let paste_found = sim
+        let inline_paste_found = sim
             .find(iced_test::selector::id(SELECTION_PASTE_BUTTON_ID.to_owned()))
             .is_ok();
+        let blocks_paste_found = sim
+            .find(iced_test::selector::id(BLOCK_BUBBLE_PASTE_BELOW_ID.to_owned()))
+            .is_ok();
         assert_eq!(
-            paste_found,
+            inline_paste_found,
             app.clipboard_kind().shows_inline_paste(),
             "step {step}: SELECTION_PASTE_BUTTON_ID visibility must match clipboard_kind().shows_inline_paste()"
         );
+        assert_eq!(
+            blocks_paste_found,
+            app.clipboard_kind().shows_paste_blocks_below(),
+            "step {step}: Bubble C must show BLOCK_BUBBLE_PASTE_BELOW_ID iff clipboard holds Blocks"
+        );
+        assert!(
+            !(inline_paste_found && blocks_paste_found),
+            "step {step}: Bubble C must never show both inline Paste and Paste blocks below"
+        );
+        if blocks_paste_found {
+            let copy = sim.find(iced_test::selector::id(SELECTION_COPY_BUTTON_ID.to_owned())).expect("Copy").bounds();
+            let cut = sim.find(iced_test::selector::id(SELECTION_CUT_BUTTON_ID.to_owned())).expect("Cut").bounds();
+            let paste = sim.find(iced_test::selector::id(BLOCK_BUBBLE_PASTE_BELOW_ID.to_owned())).expect("Paste blocks below").bounds();
+            let bold = sim.find(iced_test::selector::id(SELECTION_BOLD_BUTTON_ID.to_owned())).expect("Bold").bounds();
+            assert!(
+                copy.x < cut.x && cut.x < paste.x && paste.x < bold.x,
+                "step {step}: Bubble C homologous slot order Copy < Cut < PasteBlocks < Bold violated"
+            );
+        }
     }
     touch_tap_id_through_view(app, SELECTION_COPY_BUTTON_ID)
         .expect("touch Copy button on SelectionToolbar");
@@ -2012,16 +2034,27 @@ fn verify_touch_selection_toolbar_buttons(app: &mut FolioApp, step: usize) {
     let _ = app.pump_focused_pane_frame(SIM_VIEWPORT.width, SIM_VIEWPORT.height);
     {
         let mut sim = build_sim(app);
-        let bounds = sim
+        let copy = sim.find(iced_test::selector::id(SELECTION_COPY_BUTTON_ID.to_owned())).expect("Copy").bounds();
+        let cut = sim.find(iced_test::selector::id(SELECTION_CUT_BUTTON_ID.to_owned())).expect("Cut").bounds();
+        let paste = sim
             .find(iced_test::selector::id(SELECTION_PASTE_BUTTON_ID.to_owned()))
             .unwrap_or_else(|e| panic!("step {step}: missing paste button after Copy: {e:?}"))
             .bounds();
+        let bold = sim.find(iced_test::selector::id(SELECTION_BOLD_BUTTON_ID.to_owned())).expect("Bold").bounds();
         assert!(
-            bounds.x >= 0.0
-                && bounds.y >= 0.0
-                && bounds.x + bounds.width <= SIM_VIEWPORT.width + 1.0
-                && bounds.y + bounds.height <= SIM_VIEWPORT.height + 1.0,
-            "step {step}: selection toolbar paste button must stay within viewport: {bounds:?}"
+            paste.x >= 0.0
+                && paste.y >= 0.0
+                && paste.x + paste.width <= SIM_VIEWPORT.width + 1.0
+                && paste.y + paste.height <= SIM_VIEWPORT.height + 1.0,
+            "step {step}: selection toolbar paste button must stay within viewport: {paste:?}"
+        );
+        assert!(
+            copy.x < cut.x && cut.x < paste.x && paste.x < bold.x,
+            "step {step}: Bubble C homologous slot order Copy < Cut < PasteInline < Bold violated"
+        );
+        assert!(
+            sim.find(iced_test::selector::id(BLOCK_BUBBLE_PASTE_BELOW_ID.to_owned())).is_err(),
+            "step {step}: Bubble C must hide Paste blocks below when clipboard holds inline Text"
         );
     }
     app.set_active_cursor_and_mark(DocPos::new(b_idx, 0), None);
@@ -6064,21 +6097,101 @@ fn verify_bubble_b_controls_and_menu_dedup(
             MULTI_BLOCK_GRIPPER_ID,
             BLOCK_BUBBLE_COPY_ID,
             BLOCK_BUBBLE_CUT_ID,
-            BLOCK_BUBBLE_DUPLICATE_ID,
             BLOCK_BUBBLE_DELETE_ID,
             BLOCK_INSERT_BOTTOM_BUTTON_ID,
         ],
     );
-    assert!(
-        build_sim(app).find("1 block").is_err(),
-        "step {step}: Bubble B must not render the removed '1 block' badge"
-    );
+    {
+        let mut sim = build_sim(app);
+        assert!(
+            sim.find("1 block").is_err(),
+            "step {step}: Bubble B must not render the removed '1 block' badge"
+        );
+        assert!(
+            sim.find(iced_test::selector::id("block-bubble-duplicate")).is_err(),
+            "step {step}: Bubble B must not render the removed Duplicate button"
+        );
+        let grip = sim.find(iced_test::selector::id(MULTI_BLOCK_GRIPPER_ID)).expect("grip").bounds();
+        let copy = sim.find(iced_test::selector::id(BLOCK_BUBBLE_COPY_ID)).expect("copy").bounds();
+        let cut = sim.find(iced_test::selector::id(BLOCK_BUBBLE_CUT_ID)).expect("cut").bounds();
+        let del = sim.find(iced_test::selector::id(BLOCK_BUBBLE_DELETE_ID)).expect("del").bounds();
+        let ins = sim.find(iced_test::selector::id(BLOCK_INSERT_BOTTOM_BUTTON_ID)).expect("insert").bounds();
+        assert!(
+            grip.x < copy.x && copy.x < cut.x && cut.x < del.x && del.x < ins.x,
+            "step {step}: Bubble B homologous slot order grip < copy < cut < delete < insert violated"
+        );
+        if app.clipboard_kind().shows_inline_paste() {
+            let paste = sim
+                .find(iced_test::selector::id(BLOCK_BUBBLE_PASTE_INLINE_ID))
+                .expect("Bubble B inline paste when clipboard holds Text")
+                .bounds();
+            assert!(
+                cut.x < paste.x && paste.x < del.x,
+                "step {step}: Bubble B inline paste must sit between Cut and Delete"
+            );
+        }
+    }
 
-    click_id_through_view(app, BLOCK_BUBBLE_COPY_ID).expect("click Bubble B Copy");
+    // Inline text Copy -> Bubble B surfaces inline Paste in the 3rd clipboard slot (between Cut and Delete).
+    app.set_active_cursor_and_mark(DocPos::new(insert_idx, 7), Some(DocPos::new(insert_idx, 0)));
+    let _ = app.pump_focused_pane_frame(vp.width, vp.height);
+    click_id_through_view(app, SELECTION_COPY_BUTTON_ID).expect("click Bubble C Copy");
     drag_select_single_visible_block_in_layer2(app, pid, vp, insert_idx);
     {
         let mut sim = build_sim(app);
-        assert!(sim.find(iced_test::selector::id(BLOCK_BUBBLE_PASTE_BELOW_ID)).is_ok());
+        let cut = sim.find(iced_test::selector::id(BLOCK_BUBBLE_CUT_ID)).expect("cut").bounds();
+        let paste = sim
+            .find(iced_test::selector::id(BLOCK_BUBBLE_PASTE_INLINE_ID))
+            .expect("Bubble B inline paste with Text clipboard")
+            .bounds();
+        let del = sim.find(iced_test::selector::id(BLOCK_BUBBLE_DELETE_ID)).expect("del").bounds();
+        assert!(
+            cut.x < paste.x && paste.x < del.x,
+            "step {step}: Bubble B inline paste must sit strictly between Cut and Delete"
+        );
+        assert!(
+            sim.find(iced_test::selector::id(BLOCK_BUBBLE_PASTE_BELOW_ID)).is_err(),
+            "step {step}: Bubble B must not show Paste blocks below when clipboard holds Text"
+        );
+    }
+
+    // Whole-block Copy -> Bubble B surfaces badged Paste blocks below in the 3rd clipboard slot
+    // (between Cut and Delete), and Bubble C also surfaces Paste blocks below between Cut and Bold.
+    click_id_through_view(app, BLOCK_BUBBLE_COPY_ID).expect("click Bubble B Copy");
+    app.set_active_cursor_and_mark(DocPos::new(insert_idx, 7), Some(DocPos::new(insert_idx, 0)));
+    let _ = app.pump_focused_pane_frame(vp.width, vp.height);
+    {
+        let mut sim = build_sim(app);
+        let copy = sim.find(iced_test::selector::id(SELECTION_COPY_BUTTON_ID)).expect("Bubble C copy").bounds();
+        let cut = sim.find(iced_test::selector::id(SELECTION_CUT_BUTTON_ID)).expect("Bubble C cut").bounds();
+        let paste = sim
+            .find(iced_test::selector::id(BLOCK_BUBBLE_PASTE_BELOW_ID))
+            .expect("Bubble C Paste blocks below with Blocks clipboard")
+            .bounds();
+        let bold = sim.find(iced_test::selector::id(SELECTION_BOLD_BUTTON_ID)).expect("Bubble C bold").bounds();
+        assert!(
+            copy.x < cut.x && cut.x < paste.x && paste.x < bold.x,
+            "step {step}: Bubble C homologous slot order Copy < Cut < PasteBlocks < Bold violated"
+        );
+        assert!(
+            sim.find(iced_test::selector::id(SELECTION_PASTE_BUTTON_ID)).is_err(),
+            "step {step}: Bubble C must hide inline Paste when clipboard holds Blocks"
+        );
+    }
+
+    drag_select_single_visible_block_in_layer2(app, pid, vp, insert_idx);
+    {
+        let mut sim = build_sim(app);
+        let cut = sim.find(iced_test::selector::id(BLOCK_BUBBLE_CUT_ID)).expect("cut").bounds();
+        let paste = sim
+            .find(iced_test::selector::id(BLOCK_BUBBLE_PASTE_BELOW_ID))
+            .expect("Bubble B Paste blocks below")
+            .bounds();
+        let del = sim.find(iced_test::selector::id(BLOCK_BUBBLE_DELETE_ID)).expect("del").bounds();
+        assert!(
+            cut.x < paste.x && paste.x < del.x,
+            "step {step}: Bubble B Paste blocks below must sit strictly between Cut and Delete"
+        );
         assert!(sim.find("1").is_ok(), "step {step}: Paste blocks below must show badge '1'");
     }
     let grip_pt = build_sim(app)
@@ -6097,10 +6210,14 @@ fn verify_bubble_b_controls_and_menu_dedup(
         let mut sim = build_sim(app);
         assert!(sim.find(iced_test::selector::id(BLOCK_MENU_FLAG_TODO_ID)).is_ok());
         assert!(sim.find("Turn into").is_ok());
+        assert!(
+            sim.find("Duplicate").is_err(),
+            "step {step}: BlockMenu must never render Duplicate"
+        );
         for dup in [
             BLOCK_MENU_COPY_ID,
             BLOCK_MENU_CUT_ID,
-            BLOCK_MENU_DUPLICATE_ID,
+            "block-menu-duplicate",
             BLOCK_MENU_DELETE_ID,
             BLOCK_MENU_PASTE_BELOW_ID,
         ] {

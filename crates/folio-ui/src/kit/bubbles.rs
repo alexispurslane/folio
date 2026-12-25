@@ -31,22 +31,52 @@ pub const BLOCK_BUBBLE_COPY_ID: &str = "block-bubble-copy";
 pub const BLOCK_BUBBLE_CUT_ID: &str = "block-bubble-cut";
 
 /// Semantic Iced widget ID for the top-level inline-text Paste icon button inside
-/// [`block_action_bubble`] (shown on Bubble A when the clipboard holds text).
+/// [`block_action_bubble`] (shown on Bubble A and Bubble B when the clipboard holds text).
 pub const BLOCK_BUBBLE_PASTE_INLINE_ID: &str = "block-bubble-paste-inline";
 
-/// Semantic Iced widget ID for the top-level Paste-below icon button inside [`block_action_bubble`].
+/// Semantic Iced widget ID for the top-level Paste-below icon button shared by all floating
+/// action bubbles when the clipboard holds whole blocks.
 pub const BLOCK_BUBBLE_PASTE_BELOW_ID: &str = "block-bubble-paste-below";
-
-/// Semantic Iced widget ID for the top-level Duplicate icon button inside [`block_action_bubble`].
-pub const BLOCK_BUBBLE_DUPLICATE_ID: &str = "block-bubble-duplicate";
 
 /// Semantic Iced widget ID for the top-level Delete icon button inside [`block_action_bubble`].
 pub const BLOCK_BUBBLE_DELETE_ID: &str = "block-bubble-delete";
 
-/// Whole-block action group (`Copy`, `Cut`, `Duplicate`, `Delete`) shown consistently on both
+/// Optional paste control rendered in the 3rd clipboard slot of any floating action bubble
+/// (`[Copy?] [Cut?] [Paste?]`).
+pub enum BubbleClipboardPaste<Message> {
+    None,
+    InlineText {
+        id: &'static str,
+        on_press: Message,
+    },
+    BlocksBelow {
+        count: usize,
+        on_press: Message,
+    },
+}
+
+/// Shared clipboard action group (`[Copy?] [Cut?] [Paste?]`) rendered in one identical slot
+/// order across all three floating action bubbles (Bubble A, Bubble B, and Bubble C).
+pub struct BubbleClipboardGroup<Message> {
+    pub copy: Option<(&'static str, Message)>,
+    pub cut: Option<(&'static str, Message)>,
+    pub paste: BubbleClipboardPaste<Message>,
+}
+
+impl<Message> BubbleClipboardGroup<Message> {
+    /// Returns `true` when this clipboard group renders no buttons.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.copy.is_none()
+            && self.cut.is_none()
+            && matches!(self.paste, BubbleClipboardPaste::None)
+    }
+}
+
+/// Whole-block action group (`Copy`, `Cut`, `Delete`) shown consistently on both
 /// the focused single-block bubble (Bubble A) and the whole-block selection bubble (Bubble B).
 pub struct BlockBubbleSelectionActions<Message> {
-    pub copy_cut_duplicate: Option<(Message, Message, Message)>,
+    pub copy_cut: Option<(Message, Message)>,
     pub on_delete: Message,
 }
 
@@ -68,7 +98,7 @@ pub enum BlockBubblePasteFootprint {
 /// Exact structural footprint of one [`block_action_bubble`] for pixel-exact clamping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockBubbleFootprint {
-    pub has_copy_cut_duplicate: bool,
+    pub has_copy_cut: bool,
     pub paste: BlockBubblePasteFootprint,
 }
 
@@ -97,9 +127,10 @@ pub fn paste_blocks_badge_label(count: usize) -> String {
     }
 }
 
-/// Deterministic width (px) of the badged `Paste blocks below` button inside [`block_action_bubble`].
+/// Deterministic width (px) of the badged `Paste blocks below` button shared by all three
+/// floating action bubbles.
 #[must_use]
-fn paste_blocks_button_width(count: usize) -> f32 {
+pub fn paste_blocks_button_width(count: usize) -> f32 {
     let n = count.max(1);
     if n > 99 {
         52.0
@@ -111,17 +142,19 @@ fn paste_blocks_button_width(count: usize) -> f32 {
 }
 
 /// Computes the deterministic `(width, height)` footprint in logical pixels for a floating
-/// [`block_action_bubble`] from its active action and paste groups.
+/// [`block_action_bubble`] from its active clipboard and paste groups:
+/// `[ ⋮⋮ ] | ([Copy] [Cut] [Paste?] |)? [Delete] | [+]`.
 #[must_use]
 pub fn block_action_bubble_size(footprint: BlockBubbleFootprint) -> Size {
-    let sel_icons = if footprint.has_copy_cut_duplicate { 4 } else { 1 };
-    let icon_count = 1 + sel_icons + 1;
+    let copy_cut_icons = if footprint.has_copy_cut { 2usize } else { 0 };
     let (paste_items, paste_w) = match footprint.paste {
         BlockBubblePasteFootprint::None => (0usize, 0.0_f32),
         BlockBubblePasteFootprint::InlineText => (1, BUBBLE_ICON_BTN_W_PX),
         BlockBubblePasteFootprint::BlocksBelow { count } => (1, paste_blocks_button_width(count)),
     };
-    let divider_count = 2usize;
+    let has_clipboard = footprint.has_copy_cut || paste_items > 0;
+    let icon_count = 1 + copy_cut_icons + 1 + 1;
+    let divider_count = if has_clipboard { 3usize } else { 2usize };
     let item_count = icon_count + paste_items + divider_count;
     let gaps = item_count.saturating_sub(1) as f32 * 2.0;
     let dividers = divider_count as f32 * 7.0;
@@ -210,8 +243,8 @@ pub fn bubble_divider<'a, Message: 'a>(p: ThemePalette) -> Element<'a, Message> 
 }
 
 /// Badged `Paste blocks below` button displaying the downward paste icon beside a compact
-/// rounded count chip (`1`, `2`, ..., `99+`).
-fn bubble_paste_blocks_button<'a, Message: Clone + 'a>(
+/// rounded count chip (`1`, `2`, ..., `99+`). Shared across Bubble A, Bubble B, and Bubble C.
+pub fn bubble_paste_blocks_button<'a, Message: Clone + 'a>(
     count: usize,
     on_press: Message,
     p: ThemePalette,
@@ -261,10 +294,56 @@ fn bubble_paste_blocks_button<'a, Message: Clone + 'a>(
     )
 }
 
+/// Appends the shared homologous clipboard group (`[Copy?] [Cut?] [Paste?]`) onto a floating
+/// bubble row so Bubble A, Bubble B, and Bubble C always place homologous buttons in the exact
+/// same left-to-right slot order.
+pub fn push_bubble_clipboard_buttons<'a, Message: Clone + 'a>(
+    mut strip: iced::widget::Row<'a, Message>,
+    group: BubbleClipboardGroup<Message>,
+    p: ThemePalette,
+) -> iced::widget::Row<'a, Message> {
+    if let Some((copy_id, on_copy)) = group.copy {
+        strip = strip.push(bubble_svg_button(
+            copy_id,
+            icons::COPY_SVG,
+            p.ink,
+            on_copy,
+            p,
+        ));
+    }
+    if let Some((cut_id, on_cut)) = group.cut {
+        strip = strip.push(bubble_svg_button(
+            cut_id,
+            icons::SCISSORS_SVG,
+            p.ink,
+            on_cut,
+            p,
+        ));
+    }
+    match group.paste {
+        BubbleClipboardPaste::None => {}
+        BubbleClipboardPaste::InlineText { id, on_press } => {
+            strip = strip.push(bubble_svg_button(
+                id,
+                icons::CLIPBOARD_PASTE_SVG,
+                p.ink,
+                on_press,
+                p,
+            ));
+        }
+        BubbleClipboardPaste::BlocksBelow { count, on_press } => {
+            strip = strip.push(bubble_paste_blocks_button(count, on_press, p));
+        }
+    }
+    strip
+}
+
 /// Unified floating block-action bubble nested inside [`floating_action_bubble`], combining:
 /// - the drag handle (`⋮⋮`, drag to reorder, tap to open single- or multi-block `BlockMenu`),
-/// - pure-icon block actions (`Copy`, `Cut`, `Duplicate`, `Delete`), and
-/// - optional paste (`Paste inline` on Bubble A or numeric-badged `Paste blocks below`) + `+`.
+/// - the shared homologous clipboard group (`[Copy] [Cut] [Paste?]`, omitted with no double
+///   divider when empty),
+/// - `Delete`, and
+/// - `+` (Insert block below).
 pub fn block_action_bubble<'a, Message: Clone + 'a>(
     spec: BlockActionBubbleSpec<Message>,
     p: ThemePalette,
@@ -284,35 +363,35 @@ pub fn block_action_bubble<'a, Message: Clone + 'a>(
         .on_press(spec.on_gripper_press)
         .on_release(spec.on_gripper_release);
 
+    let (copy, cut) = match spec.selection_actions.copy_cut {
+        Some((on_copy, on_cut)) => (
+            Some((BLOCK_BUBBLE_COPY_ID, on_copy)),
+            Some((BLOCK_BUBBLE_CUT_ID, on_cut)),
+        ),
+        None => (None, None),
+    };
+    let paste = match spec.paste_action {
+        BlockBubblePasteAction::None => BubbleClipboardPaste::None,
+        BlockBubblePasteAction::InlineText(on_press) => BubbleClipboardPaste::InlineText {
+            id: BLOCK_BUBBLE_PASTE_INLINE_ID,
+            on_press,
+        },
+        BlockBubblePasteAction::BlocksBelow { count, on_press } => {
+            BubbleClipboardPaste::BlocksBelow { count, on_press }
+        }
+    };
+    let clipboard_group = BubbleClipboardGroup { copy, cut, paste };
+    let has_clipboard = !clipboard_group.is_empty();
+
     let mut strip = row![grip_btn]
         .spacing(2)
         .align_y(Alignment::Center)
         .push(bubble_divider(p));
 
-    if let Some((on_copy, on_cut, on_duplicate)) = spec.selection_actions.copy_cut_duplicate {
-        strip = strip
-            .push(bubble_svg_button(
-                BLOCK_BUBBLE_COPY_ID,
-                icons::COPY_SVG,
-                p.ink,
-                on_copy,
-                p,
-            ))
-            .push(bubble_svg_button(
-                BLOCK_BUBBLE_CUT_ID,
-                icons::SCISSORS_SVG,
-                p.ink,
-                on_cut,
-                p,
-            ))
-            .push(bubble_svg_button(
-                BLOCK_BUBBLE_DUPLICATE_ID,
-                icons::COPY_PLUS_SVG,
-                p.ink,
-                on_duplicate,
-                p,
-            ));
+    if has_clipboard {
+        strip = push_bubble_clipboard_buttons(strip, clipboard_group, p).push(bubble_divider(p));
     }
+
     strip = strip
         .push(bubble_svg_button(
             BLOCK_BUBBLE_DELETE_ID,
@@ -321,31 +400,14 @@ pub fn block_action_bubble<'a, Message: Clone + 'a>(
             spec.selection_actions.on_delete,
             p,
         ))
-        .push(bubble_divider(p));
-
-    match spec.paste_action {
-        BlockBubblePasteAction::None => {}
-        BlockBubblePasteAction::InlineText(on_paste_inline) => {
-            strip = strip.push(bubble_svg_button(
-                BLOCK_BUBBLE_PASTE_INLINE_ID,
-                icons::CLIPBOARD_PASTE_SVG,
-                p.ink,
-                on_paste_inline,
-                p,
-            ));
-        }
-        BlockBubblePasteAction::BlocksBelow { count, on_press } => {
-            strip = strip.push(bubble_paste_blocks_button(count, on_press, p));
-        }
-    }
-
-    strip = strip.push(bubble_svg_button(
-        spec.insert_id,
-        icons::PLUS_SVG,
-        p.ink,
-        spec.on_insert_below,
-        p,
-    ));
+        .push(bubble_divider(p))
+        .push(bubble_svg_button(
+            spec.insert_id,
+            icons::PLUS_SVG,
+            p.ink,
+            spec.on_insert_below,
+            p,
+        ));
 
     floating_action_bubble(spec.bubble_id, strip, Length::Shrink, None, p)
 }

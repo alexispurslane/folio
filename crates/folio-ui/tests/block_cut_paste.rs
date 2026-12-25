@@ -6,7 +6,7 @@ use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::FontLibrary;
 use folio_ui::app::{
     ACTIVE_BLOCK_HANDLE_PILL_ID, BLOCK_MENU_COPY_ID, BLOCK_MENU_CUT_ID, BLOCK_MENU_DELETE_ID,
-    BLOCK_MENU_DUPLICATE_ID, BLOCK_MENU_FLAG_TODO_ID, BLOCK_MENU_PASTE_BELOW_ID,
+    BLOCK_MENU_FLAG_TODO_ID, BLOCK_MENU_PASTE_BELOW_ID,
     CONFIRM_DELETE_BLOCKS_CANCEL_ID, CONFIRM_DELETE_BLOCKS_CONFIRM_ID,
     CONFIRM_DELETE_BLOCKS_DONT_ASK_ID, CONFIRM_DELETE_BLOCKS_MODAL_ID, ClipboardKind,
     ClipboardTracker, FolioBootConfig, INSERT_PICKER_PASTE_BUTTON_ID, MULTI_BLOCK_GRIPPER_ID,
@@ -19,7 +19,7 @@ use folio_ui::app::{
 use folio_ui::block_picker::{BLOCK_MENU_SEARCH_ID, INSERT_PICKER_SEARCH_ID};
 use folio_ui::doc_widget::DocumentSignal;
 use folio_ui::kit::{
-    BLOCK_BUBBLE_COPY_ID, BLOCK_BUBBLE_CUT_ID, BLOCK_BUBBLE_DELETE_ID, BLOCK_BUBBLE_DUPLICATE_ID,
+    BLOCK_BUBBLE_COPY_ID, BLOCK_BUBBLE_CUT_ID, BLOCK_BUBBLE_DELETE_ID,
     BLOCK_BUBBLE_PASTE_BELOW_ID, BLOCK_BUBBLE_PASTE_INLINE_ID, BlockBubbleFootprint,
     BlockBubblePasteFootprint, FLOATING_BUBBLE_HEIGHT_PX, block_action_bubble_size,
     paste_blocks_badge_label,
@@ -389,10 +389,11 @@ fn block_dialogs_place_icon_actions_at_top_above_consistent_selector_group() {
         );
         let copy_row = sim.find(selector::id(BLOCK_MENU_COPY_ID)).expect("Copy row").bounds();
         let cut_row = sim.find(selector::id(BLOCK_MENU_CUT_ID)).expect("Cut row").bounds();
-        let dup_row = sim
-            .find(selector::id(BLOCK_MENU_DUPLICATE_ID))
-            .expect("Duplicate row")
-            .bounds();
+        assert!(
+            sim.find(selector::id("block-menu-duplicate")).is_err()
+                && sim.find("Duplicate").is_err(),
+            "BlockMenu must not expose the removed Duplicate row"
+        );
         let del_row = sim
             .find(selector::id(BLOCK_MENU_DELETE_ID))
             .expect("Delete row")
@@ -408,7 +409,7 @@ fn block_dialogs_place_icon_actions_at_top_above_consistent_selector_group() {
             .bounds();
         let para = sim.find("Text").expect("Text tile").bounds();
 
-        assert!(copy_row.y < cut_row.y && cut_row.y < dup_row.y && dup_row.y < del_row.y);
+        assert!(copy_row.y < cut_row.y && cut_row.y < del_row.y);
         assert!(del_row.y + del_row.height <= todo_row.y + 1.0);
         assert!(
             todo_row.y + todo_row.height <= title.y + 1.0,
@@ -428,7 +429,6 @@ fn block_dialogs_place_icon_actions_at_top_above_consistent_selector_group() {
         for (label, row_rect) in [
             ("Copy", copy_row),
             ("Cut", cut_row),
-            ("Duplicate", dup_row),
             ("Delete", del_row),
             ("Todo", todo_row),
         ] {
@@ -739,7 +739,7 @@ proptest! {
 
     #[test]
     fn pbt_block_action_bubble_size_is_consistent_monotonic_and_fits_narrow_phone(
-        has_copy_cut_dup in any::<bool>(),
+        has_copy_cut in any::<bool>(),
         paste_mode in 0u8..3,
         block_count in prop_oneof![
             Just(0usize),
@@ -760,17 +760,57 @@ proptest! {
             _ => BlockBubblePasteFootprint::BlocksBelow { count: block_count },
         };
         let sz = block_action_bubble_size(BlockBubbleFootprint {
-            has_copy_cut_duplicate: has_copy_cut_dup,
+            has_copy_cut,
             paste,
         });
         prop_assert_eq!(sz.height, FLOATING_BUBBLE_HEIGHT_PX);
         prop_assert!(sz.width > 0.0 && sz.width.is_finite());
-        // Every bubble configuration (including full actions + "99+" badge) must fit inside a
-        // 320 px narrow phone viewport with 8 px horizontal margins on both sides (304 px max).
+
+        // Independent exact-footprint oracle:
+        // - Leading `[ ⋮⋮ ]` (1) + optional `[Copy] [Cut]` (2) + `[Delete]` (1) + `[+]` (1)
+        // - Optional paste slot inside the clipboard group (`26 px` inline or `42 / 47 / 52 px` blocks)
+        // - 2 dividers when clipboard group is empty (`[ ⋮⋮ ] | [Delete] | [+]`),
+        //   3 dividers when non-empty (`[ ⋮⋮ ] | [clipboard...] | [Delete] | [+]`).
+        let expected_paste_w = match paste {
+            BlockBubblePasteFootprint::None => 0.0_f32,
+            BlockBubblePasteFootprint::InlineText => 26.0,
+            BlockBubblePasteFootprint::BlocksBelow { count } => {
+                let n = count.max(1);
+                if n > 99 {
+                    52.0
+                } else if n >= 10 {
+                    47.0
+                } else {
+                    42.0
+                }
+            }
+        };
+        let expected_paste_items = usize::from(!matches!(paste, BlockBubblePasteFootprint::None));
+        let has_clipboard_group = has_copy_cut || expected_paste_items > 0;
+        let expected_icons = 3usize + if has_copy_cut { 2 } else { 0 };
+        let expected_dividers = if has_clipboard_group { 3usize } else { 2usize };
+        let expected_items = expected_icons + expected_paste_items + expected_dividers;
+        let expected_w = (expected_icons as f32 * 26.0
+            + expected_paste_w
+            + expected_dividers as f32 * 7.0
+            + expected_items.saturating_sub(1) as f32 * 2.0
+            + 12.0)
+            .ceil();
+        prop_assert_eq!(
+            sz.width,
+            expected_w,
+            "bubble width must match 2-or-3-divider no-Duplicate layout (has_copy_cut={}, paste={:?})",
+            has_copy_cut,
+            paste
+        );
+        // Every bubble configuration (including Copy/Cut + "99+" badge + Delete + Insert) must fit
+        // inside a 320 px narrow phone viewport with 8 px horizontal margins on both sides (304 px max).
         prop_assert!(
             sz.width <= 304.0,
-            "bubble width {} must fit inside 320 px phone viewport (has_ccd={has_copy_cut_dup}, paste={paste:?})",
-            sz.width
+            "bubble width {} must fit inside 320 px phone viewport (has_copy_cut={}, paste={:?})",
+            sz.width,
+            has_copy_cut,
+            paste
         );
 
         let badge = paste_blocks_badge_label(block_count);
@@ -782,27 +822,27 @@ proptest! {
         prop_assert_eq!(badge, expected_badge);
 
         let w_none = block_action_bubble_size(BlockBubbleFootprint {
-            has_copy_cut_duplicate: has_copy_cut_dup,
+            has_copy_cut,
             paste: BlockBubblePasteFootprint::None,
         })
         .width;
         let w_inline = block_action_bubble_size(BlockBubbleFootprint {
-            has_copy_cut_duplicate: has_copy_cut_dup,
+            has_copy_cut,
             paste: BlockBubblePasteFootprint::InlineText,
         })
         .width;
         let w_blocks_1 = block_action_bubble_size(BlockBubbleFootprint {
-            has_copy_cut_duplicate: has_copy_cut_dup,
+            has_copy_cut,
             paste: BlockBubblePasteFootprint::BlocksBelow { count: 1 },
         })
         .width;
         let w_blocks_15 = block_action_bubble_size(BlockBubbleFootprint {
-            has_copy_cut_duplicate: has_copy_cut_dup,
+            has_copy_cut,
             paste: BlockBubblePasteFootprint::BlocksBelow { count: 15 },
         })
         .width;
         let w_blocks_120 = block_action_bubble_size(BlockBubbleFootprint {
-            has_copy_cut_duplicate: has_copy_cut_dup,
+            has_copy_cut,
             paste: BlockBubblePasteFootprint::BlocksBelow { count: 120 },
         })
         .width;
@@ -837,7 +877,7 @@ fn focused_single_block_bubble_adapts_strictly_to_clipboard_kind_and_block_type(
     app.set_active_cursor_and_mark(DocPos::new(2, 0), None);
     let _ = app.pump_focused_pane_frame(phone.width, phone.height);
 
-    // 1. Empty clipboard on Bubble A: `[ ⋮⋮ | Copy Cut Duplicate Delete | + ]` (identical to Bubble B).
+    // 1. Empty clipboard on Bubble A: `[ ⋮⋮ | Copy Cut | Delete | + ]` (no Duplicate, identical to Bubble B).
     {
         let mut sim = Simulator::with_size(iced::Settings::default(), phone, app.view());
         let bubble = sim
@@ -851,15 +891,18 @@ fn focused_single_block_bubble_adapts_strictly_to_clipboard_kind_and_block_type(
         let grip = sim.find(selector::id("block-drag-gripper")).expect("gripper").bounds();
         let copy = sim.find(selector::id(BLOCK_BUBBLE_COPY_ID)).expect("Copy").bounds();
         let cut = sim.find(selector::id(BLOCK_BUBBLE_CUT_ID)).expect("Cut").bounds();
-        let dup = sim.find(selector::id(BLOCK_BUBBLE_DUPLICATE_ID)).expect("Duplicate").bounds();
         let del = sim.find(selector::id(BLOCK_BUBBLE_DELETE_ID)).expect("Delete").bounds();
         let plus = sim
             .find(selector::id(BLOCK_INSERT_BOTTOM_BUTTON_ID))
             .expect("+ button")
             .bounds();
         assert!(grip.x + grip.width < copy.x);
-        assert!(copy.x < cut.x && cut.x < dup.x && dup.x < del.x && del.x + del.width < plus.x);
-        for forbidden in [BLOCK_BUBBLE_PASTE_INLINE_ID, BLOCK_BUBBLE_PASTE_BELOW_ID] {
+        assert!(copy.x < cut.x && cut.x + cut.width < del.x && del.x + del.width < plus.x);
+        for forbidden in [
+            "block-bubble-duplicate",
+            BLOCK_BUBBLE_PASTE_INLINE_ID,
+            BLOCK_BUBBLE_PASTE_BELOW_ID,
+        ] {
             assert!(
                 sim.find(selector::id(forbidden)).is_err(),
                 "Bubble A on empty clipboard must not expose {forbidden:?}"
@@ -867,7 +910,7 @@ fn focused_single_block_bubble_adapts_strictly_to_clipboard_kind_and_block_type(
         }
     }
 
-    // 2. Inline text copy -> Bubble A shows `[ ⋮⋮ | Copy Cut Dup Del | 📋→ + ]`, and tapping 📋→ pastes inline!
+    // 2. Inline text copy -> Bubble A shows `[ ⋮⋮ | Copy Cut 📋→ | Delete | + ]`, and tapping 📋→ pastes inline!
     app.set_active_cursor_and_mark(DocPos::new(2, 4), Some(DocPos::new(2, 0)));
     let _ = app.update(Message::ContextCopy);
     assert_eq!(app.clipboard_kind(), ClipboardKind::Text);
@@ -875,24 +918,34 @@ fn focused_single_block_bubble_adapts_strictly_to_clipboard_kind_and_block_type(
     let _ = app.pump_focused_pane_frame(phone.width, phone.height);
     {
         let mut sim = Simulator::with_size(iced::Settings::default(), phone, app.view());
-        let del = sim.find(selector::id(BLOCK_BUBBLE_DELETE_ID)).expect("Delete").bounds();
+        let grip = sim.find(selector::id("block-drag-gripper")).expect("gripper").bounds();
+        let copy = sim.find(selector::id(BLOCK_BUBBLE_COPY_ID)).expect("Copy").bounds();
+        let cut = sim.find(selector::id(BLOCK_BUBBLE_CUT_ID)).expect("Cut").bounds();
         let paste_inline = sim
             .find(selector::id(BLOCK_BUBBLE_PASTE_INLINE_ID))
             .expect("inline paste button on Bubble A")
             .bounds();
+        let del = sim.find(selector::id(BLOCK_BUBBLE_DELETE_ID)).expect("Delete").bounds();
         let plus = sim
             .find(selector::id(BLOCK_INSERT_BOTTOM_BUTTON_ID))
             .expect("+ button")
             .bounds();
-        assert!(del.x + del.width < paste_inline.x && paste_inline.x + paste_inline.width <= plus.x + 1.0);
+        assert!(
+            grip.x < copy.x
+                && copy.x < cut.x
+                && cut.x < paste_inline.x
+                && paste_inline.x + paste_inline.width < del.x
+                && del.x + del.width < plus.x,
+            "Bubble A homologous order grip < copy < cut < paste_inline < delete < insert violated"
+        );
         assert!(sim.find(selector::id(BLOCK_BUBBLE_PASTE_BELOW_ID)).is_err());
-        assert!(sim.find(selector::id(BLOCK_BUBBLE_COPY_ID)).is_ok());
+        assert!(sim.find(selector::id("block-bubble-duplicate")).is_err());
     }
     click_id_at_size(&mut app, phone, BLOCK_BUBBLE_PASTE_INLINE_ID);
     let _ = app.update(Message::ContextPasteReady(Some("Beta".into())));
     assert_eq!(app.inspect_ui_state().active_doc_blocks[3].1, "GammaBeta");
 
-    // 3. On a non-text Divider block with Text clipboard, inline paste is NEVER shown (Copy/Cut/Dup/Del stay).
+    // 3. On a non-text Divider block with Text clipboard, inline paste is NEVER shown (Copy/Cut/Delete stay).
     app.set_active_cursor_and_mark(DocPos::new(1, 0), None);
     let _ = app.pump_focused_pane_frame(phone.width, phone.height);
     {
@@ -904,7 +957,7 @@ fn focused_single_block_bubble_adapts_strictly_to_clipboard_kind_and_block_type(
         assert!(sim.find(selector::id(BLOCK_INSERT_BOTTOM_BUTTON_ID)).is_ok());
     }
 
-    // 4. Whole-block copy -> Bubble A shows `[ ⋮⋮ | Copy Cut Dup Del | 📋↓1 + ]`, NEVER inline paste;
+    // 4. Whole-block copy -> Bubble A shows `[ ⋮⋮ | Copy Cut 📋↓1 | Delete | + ]`, NEVER inline paste;
     //    tapping 📋↓1 pastes copied blocks below synchronously!
     let _ = app.update(Message::BlockMenuCopy(pane, 2));
     assert_eq!(app.clipboard_kind(), ClipboardKind::Blocks { count: 1 });
@@ -912,19 +965,29 @@ fn focused_single_block_bubble_adapts_strictly_to_clipboard_kind_and_block_type(
     let _ = app.pump_focused_pane_frame(phone.width, phone.height);
     {
         let mut sim = Simulator::with_size(iced::Settings::default(), phone, app.view());
-        let del = sim.find(selector::id(BLOCK_BUBBLE_DELETE_ID)).expect("Delete").bounds();
+        let grip = sim.find(selector::id("block-drag-gripper")).expect("gripper").bounds();
+        let copy = sim.find(selector::id(BLOCK_BUBBLE_COPY_ID)).expect("Copy").bounds();
+        let cut = sim.find(selector::id(BLOCK_BUBBLE_CUT_ID)).expect("Cut").bounds();
         let paste_below = sim
             .find(selector::id(BLOCK_BUBBLE_PASTE_BELOW_ID))
             .expect("paste blocks below on Bubble A")
             .bounds();
+        let del = sim.find(selector::id(BLOCK_BUBBLE_DELETE_ID)).expect("Delete").bounds();
         let plus = sim
             .find(selector::id(BLOCK_INSERT_BOTTOM_BUTTON_ID))
             .expect("+ button")
             .bounds();
-        assert!(del.x + del.width < paste_below.x && paste_below.x + paste_below.width <= plus.x + 1.0);
+        assert!(
+            grip.x < copy.x
+                && copy.x < cut.x
+                && cut.x < paste_below.x
+                && paste_below.x + paste_below.width < del.x
+                && del.x + del.width < plus.x,
+            "Bubble A homologous order grip < copy < cut < paste_below < delete < insert violated"
+        );
         assert!(sim.find("1").is_ok(), "Bubble A Paste blocks below must show numeric count badge '1'");
         assert!(sim.find(selector::id(BLOCK_BUBBLE_PASTE_INLINE_ID)).is_err());
-        assert!(sim.find(selector::id(BLOCK_BUBBLE_COPY_ID)).is_ok());
+        assert!(sim.find(selector::id("block-bubble-duplicate")).is_err());
     }
     click_id_at_size(&mut app, phone, BLOCK_BUBBLE_PASTE_BELOW_ID);
     assert_eq!(
@@ -986,6 +1049,61 @@ fn drag_select_full_blocks(app: &mut FolioApp, vp: Size, first: usize, last: usi
     let _ = app.pump_focused_pane_frame(vp.width, vp.height);
 }
 
+fn assert_bubble_b_homologous_order(
+    app: &FolioApp,
+    vp: Size,
+    expected_paste_id: &'static str,
+    forbidden_paste_id: &'static str,
+    expected_badge: Option<&str>,
+) {
+    let mut sim = Simulator::with_size(iced::Settings::default(), vp, app.view());
+    let grip = sim.find(selector::id(MULTI_BLOCK_GRIPPER_ID)).expect("grip").bounds();
+    let copy = sim.find(selector::id(BLOCK_BUBBLE_COPY_ID)).expect("copy").bounds();
+    let cut = sim.find(selector::id(BLOCK_BUBBLE_CUT_ID)).expect("cut").bounds();
+    let paste = sim
+        .find(selector::id(expected_paste_id))
+        .unwrap_or_else(|e| panic!("Bubble B must show {expected_paste_id:?}: {e:?}"))
+        .bounds();
+    let del = sim.find(selector::id(BLOCK_BUBBLE_DELETE_ID)).expect("del").bounds();
+    let ins = sim.find(selector::id(BLOCK_INSERT_BOTTOM_BUTTON_ID)).expect("ins").bounds();
+    assert!(
+        grip.x < copy.x
+            && copy.x < cut.x
+            && cut.x < paste.x
+            && paste.x + paste.width < del.x
+            && del.x + del.width < ins.x,
+        "Bubble B homologous order grip < copy < cut < paste < delete < insert violated"
+    );
+    assert!(sim.find(selector::id(forbidden_paste_id)).is_err());
+    assert!(sim.find(selector::id("block-bubble-duplicate")).is_err());
+    if let Some(badge) = expected_badge {
+        assert!(sim.find(badge).is_ok(), "Bubble B Paste blocks below must show badge {badge:?}");
+    }
+}
+
+fn assert_bib_selection_copy_only(app: &mut FolioApp, vp: Size, bib_idx: usize) {
+    app.set_active_cursor_and_mark(DocPos::new(bib_idx, 10), Some(DocPos::new(bib_idx, 0)));
+    let _ = app.pump_focused_pane_frame(vp.width, vp.height);
+    let mut sim = Simulator::with_size(iced::Settings::default(), vp, app.view());
+    assert!(sim.find(selector::id(SELECTION_TOOLBAR_ID)).is_ok());
+    assert!(sim.find(selector::id(SELECTION_COPY_BUTTON_ID)).is_ok());
+    for forbidden in [
+        SELECTION_CUT_BUTTON_ID,
+        SELECTION_PASTE_BUTTON_ID,
+        BLOCK_BUBBLE_PASTE_BELOW_ID,
+        SELECTION_BOLD_BUTTON_ID,
+        SELECTION_ITALIC_BUTTON_ID,
+        SELECTION_UNDERLINE_BUTTON_ID,
+        SELECTION_STRIKE_BUTTON_ID,
+        SELECTION_LINK_BUTTON_ID,
+    ] {
+        assert!(
+            sim.find(selector::id(forbidden)).is_err(),
+            "read-only BibliographyEntry selection must not expose {forbidden:?}"
+        );
+    }
+}
+
 #[test]
 fn multi_block_and_text_selection_bubbles_share_kit_component_and_block_actions() {
     let vp = Size::new(1100.0, 760.0);
@@ -1026,7 +1144,6 @@ fn multi_block_and_text_selection_bubbles_share_kit_component_and_block_actions(
             MULTI_BLOCK_GRIPPER_ID,
             BLOCK_BUBBLE_COPY_ID,
             BLOCK_BUBBLE_CUT_ID,
-            BLOCK_BUBBLE_DUPLICATE_ID,
             BLOCK_BUBBLE_DELETE_ID,
             BLOCK_INSERT_BOTTOM_BUTTON_ID,
         ] {
@@ -1035,6 +1152,10 @@ fn multi_block_and_text_selection_bubbles_share_kit_component_and_block_actions(
                 "multi-block floating bubble must include control {id:?}"
             );
         }
+        assert!(
+            sim.find(selector::id("block-bubble-duplicate")).is_err(),
+            "Bubble B must omit the removed Duplicate button"
+        );
         assert!(
             sim.find("2 blocks").is_err(),
             "Bubble B must omit the removed '2 blocks' badge"
@@ -1045,20 +1166,22 @@ fn multi_block_and_text_selection_bubbles_share_kit_component_and_block_actions(
         );
         assert!(
             sim.find(selector::id(BLOCK_BUBBLE_PASTE_INLINE_ID)).is_err(),
-            "Bubble B must never show inline text Paste"
+            "Bubble B must hide inline text Paste when clipboard is Empty"
         );
     }
 
-    // Text clipboard still hides Paste blocks below on Bubble B.
+    // Text clipboard shows inline Paste in the 3rd clipboard slot (between Cut and Delete) on Bubble B!
     app.set_active_cursor_and_mark(DocPos::new(0, 5), Some(DocPos::new(0, 0)));
     let _ = app.update(Message::ContextCopy);
     assert_eq!(app.clipboard_kind(), ClipboardKind::Text);
     drag_select_full_blocks(&mut app, vp, 0, 1);
-    {
-        let mut sim = Simulator::with_size(iced::Settings::default(), vp, app.view());
-        assert!(sim.find(selector::id(BLOCK_BUBBLE_PASTE_BELOW_ID)).is_err());
-        assert!(sim.find(selector::id(BLOCK_BUBBLE_PASTE_INLINE_ID)).is_err());
-    }
+    assert_bubble_b_homologous_order(
+        &app,
+        vp,
+        BLOCK_BUBBLE_PASTE_INLINE_ID,
+        BLOCK_BUBBLE_PASTE_BELOW_ID,
+        None,
+    );
 
     // Tapping the drag handle without dragging opens BlockMenu for all selected blocks.
     tap_id_touch(&mut app, vp, MULTI_BLOCK_GRIPPER_ID);
@@ -1074,21 +1197,13 @@ fn multi_block_and_text_selection_bubbles_share_kit_component_and_block_actions(
     assert_eq!(app.inspect_ui_state().status_toast, "Copied 2 blocks");
 
     drag_select_full_blocks(&mut app, vp, 0, 1);
-    {
-        let mut sim = Simulator::with_size(iced::Settings::default(), vp, app.view());
-        assert!(
-            sim.find(selector::id(BLOCK_BUBBLE_PASTE_BELOW_ID)).is_ok(),
-            "Bubble B must show Paste blocks below once blocks are copied"
-        );
-        assert!(
-            sim.find("2").is_ok(),
-            "Bubble B Paste blocks below must show numeric count badge '2'"
-        );
-        assert!(
-            sim.find(selector::id(BLOCK_BUBBLE_PASTE_INLINE_ID)).is_err(),
-            "Bubble B must never show inline text Paste"
-        );
-    }
+    assert_bubble_b_homologous_order(
+        &app,
+        vp,
+        BLOCK_BUBBLE_PASTE_BELOW_ID,
+        BLOCK_BUBBLE_PASTE_INLINE_ID,
+        Some("2"),
+    );
     let paste_msgs = click_id_at_size(&mut app, vp, BLOCK_BUBBLE_PASTE_BELOW_ID);
     let emitted_insert_at = paste_msgs
         .iter()
@@ -1176,27 +1291,68 @@ fn text_selection_bubble_hides_paste_for_empty_and_blocks_and_is_copy_only_on_bi
         assert!(sim.find(selector::id(SELECTION_LINK_BUTTON_ID)).is_ok());
     }
 
-    // 2. After inline text Copy -> Paste button APPEARS on Bubble C.
+    // 2. After inline text Copy -> inline Paste button APPEARS in 3rd clipboard slot (Copy < Cut < Paste < Bold).
     let _ = app.update(Message::SelectionFormat(SelectionFormatAction::Copy));
     assert_eq!(app.clipboard_kind(), ClipboardKind::Text);
     app.set_active_cursor_and_mark(DocPos::new(0, 14), Some(DocPos::new(0, 6)));
     let _ = app.pump_focused_pane_frame(vp.width, vp.height);
     {
         let mut sim = Simulator::with_size(iced::Settings::default(), vp, app.view());
-        assert!(sim.find(selector::id(SELECTION_PASTE_BUTTON_ID)).is_ok());
+        let copy = sim.find(selector::id(SELECTION_COPY_BUTTON_ID)).expect("Copy").bounds();
+        let cut = sim.find(selector::id(SELECTION_CUT_BUTTON_ID)).expect("Cut").bounds();
+        let paste = sim.find(selector::id(SELECTION_PASTE_BUTTON_ID)).expect("Paste").bounds();
+        let bold = sim.find(selector::id(SELECTION_BOLD_BUTTON_ID)).expect("Bold").bounds();
+        assert!(copy.x < cut.x && cut.x < paste.x && paste.x < bold.x);
+        assert!(sim.find(selector::id(BLOCK_BUBBLE_PASTE_BELOW_ID)).is_err());
     }
 
-    // 3. After whole-block Copy -> Paste button HIDES on Bubble C.
+    // 3. After whole-block Copy -> Bubble C shows badged Paste blocks below in 3rd clipboard slot
+    //    (Copy < Cut < PasteBlocks < Bold), hides inline Paste, and clicking it pastes right below
+    //    sel.end.block and clears the text selection!
     let _ = app.update(Message::BlockMenuCopy(pane, 1));
     assert_eq!(app.clipboard_kind(), ClipboardKind::Blocks { count: 1 });
     app.set_active_cursor_and_mark(DocPos::new(0, 14), Some(DocPos::new(0, 6)));
     let _ = app.pump_focused_pane_frame(vp.width, vp.height);
     {
         let mut sim = Simulator::with_size(iced::Settings::default(), vp, app.view());
+        let copy = sim.find(selector::id(SELECTION_COPY_BUTTON_ID)).expect("Copy").bounds();
+        let cut = sim.find(selector::id(SELECTION_CUT_BUTTON_ID)).expect("Cut").bounds();
+        let paste_below = sim
+            .find(selector::id(BLOCK_BUBBLE_PASTE_BELOW_ID))
+            .expect("Bubble C must show badged Paste blocks below when clipboard holds Blocks")
+            .bounds();
+        let bold = sim.find(selector::id(SELECTION_BOLD_BUTTON_ID)).expect("Bold").bounds();
+        assert!(
+            copy.x < cut.x && cut.x < paste_below.x && paste_below.x < bold.x,
+            "Bubble C homologous order Copy < Cut < PasteBlocks < Bold violated"
+        );
+        assert!(sim.find("1").is_ok(), "Bubble C Paste blocks below must display badge '1'");
         assert!(sim.find(selector::id(SELECTION_PASTE_BUTTON_ID)).is_err());
     }
+    click_id_at_size(&mut app, vp, BLOCK_BUBBLE_PASTE_BELOW_ID);
+    assert!(
+        app.active_tab_cursor_and_mark().is_some_and(|(_, m)| m.is_none()),
+        "clicking Paste blocks below on Bubble C must clear the inline text selection"
+    );
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[1],
+        (BlockType::Text, "Second paragraph.".to_owned()),
+        "Bubble C Paste blocks below must insert copied block right below sel.end.block (index 1)"
+    );
+    assert_eq!(app.inspect_ui_state().active_doc_blocks.len(), 4);
 
-    // 4. After ExternalUnknown metadata -> Paste button APPEARS on Bubble C.
+    // 4. Read-only BibliographyEntry selection with Blocks clipboard STILL shows Copy ONLY!
+    let bib_idx = app
+        .inspect_ui_state()
+        .active_doc_blocks
+        .iter()
+        .position(|(bt, _)| *bt == BlockType::BibliographyEntry)
+        .expect("bibliography entry block");
+    assert_bib_selection_copy_only(&mut app, vp, bib_idx);
+
+    // 5. After ExternalUnknown metadata -> inline Paste button APPEARS on Bubble C.
+    app.set_active_cursor_and_mark(DocPos::new(0, 14), Some(DocPos::new(0, 6)));
+    let _ = app.pump_focused_pane_frame(vp.width, vp.height);
     let _ = app.update(Message::Worker(WorkerEvent::PlatformClipboardMetaChanged {
         has_text: true,
         external_changed: true,
@@ -1205,38 +1361,13 @@ fn text_selection_bubble_hides_paste_for_empty_and_blocks_and_is_copy_only_on_bi
     {
         let mut sim = Simulator::with_size(iced::Settings::default(), vp, app.view());
         assert!(sim.find(selector::id(SELECTION_PASTE_BUTTON_ID)).is_ok());
+        assert!(sim.find(selector::id(BLOCK_BUBBLE_PASTE_BELOW_ID)).is_err());
     }
 
-    // 5. Selection inside read-only BibliographyEntry (even with Text clipboard) -> Copy ONLY!
+    // 6. Selection inside read-only BibliographyEntry (even with Text clipboard) -> Copy ONLY!
     let _ = app.update(Message::SelectionFormat(SelectionFormatAction::Copy));
     assert_eq!(app.clipboard_kind(), ClipboardKind::Text);
-    let bib_idx = app
-        .inspect_ui_state()
-        .active_doc_blocks
-        .iter()
-        .position(|(bt, _)| *bt == BlockType::BibliographyEntry)
-        .expect("bibliography entry block");
-    app.set_active_cursor_and_mark(DocPos::new(bib_idx, 10), Some(DocPos::new(bib_idx, 0)));
-    let _ = app.pump_focused_pane_frame(vp.width, vp.height);
-    {
-        let mut sim = Simulator::with_size(iced::Settings::default(), vp, app.view());
-        assert!(sim.find(selector::id(SELECTION_TOOLBAR_ID)).is_ok());
-        assert!(sim.find(selector::id(SELECTION_COPY_BUTTON_ID)).is_ok());
-        for forbidden in [
-            SELECTION_CUT_BUTTON_ID,
-            SELECTION_PASTE_BUTTON_ID,
-            SELECTION_BOLD_BUTTON_ID,
-            SELECTION_ITALIC_BUTTON_ID,
-            SELECTION_UNDERLINE_BUTTON_ID,
-            SELECTION_STRIKE_BUTTON_ID,
-            SELECTION_LINK_BUTTON_ID,
-        ] {
-            assert!(
-                sim.find(selector::id(forbidden)).is_err(),
-                "read-only BibliographyEntry selection must not expose {forbidden:?}"
-            );
-        }
-    }
+    assert_bib_selection_copy_only(&mut app, vp, bib_idx);
 }
 
 #[test]
@@ -1725,7 +1856,7 @@ fn no_duplicate_buttons_in_block_menu_and_insert_picker_when_bubble_exposes_acti
         for dup in [
             BLOCK_MENU_COPY_ID,
             BLOCK_MENU_CUT_ID,
-            BLOCK_MENU_DUPLICATE_ID,
+            "block-menu-duplicate",
             BLOCK_MENU_DELETE_ID,
             BLOCK_MENU_PASTE_BELOW_ID,
         ] {
@@ -1734,6 +1865,7 @@ fn no_duplicate_buttons_in_block_menu_and_insert_picker_when_bubble_exposes_acti
                 "BlockMenu opened from Bubble A on phone must omit duplicate button {dup:?}"
             );
         }
+        assert!(sim.find("Duplicate").is_err());
     }
     let _ = app.update(Message::DismissOverlay);
 
@@ -1790,18 +1922,22 @@ fn no_duplicate_buttons_in_block_menu_and_insert_picker_when_bubble_exposes_acti
     open_block_menu(&mut app, 0);
     {
         let mut sim = Simulator::with_size(iced::Settings::default(), desktop, app.view());
-        for expected in [
-            BLOCK_MENU_COPY_ID,
-            BLOCK_MENU_CUT_ID,
-            BLOCK_MENU_PASTE_BELOW_ID,
-            BLOCK_MENU_DUPLICATE_ID,
-            BLOCK_MENU_DELETE_ID,
-        ] {
-            assert!(
-                sim.find(selector::id(expected)).is_ok(),
-                "wide desktop bare-gutter BlockMenu must expose {expected:?}"
-            );
-        }
+        let copy = sim.find(selector::id(BLOCK_MENU_COPY_ID)).expect("Copy").bounds();
+        let cut = sim.find(selector::id(BLOCK_MENU_CUT_ID)).expect("Cut").bounds();
+        let paste = sim
+            .find(selector::id(BLOCK_MENU_PASTE_BELOW_ID))
+            .expect("Paste blocks below")
+            .bounds();
+        let del = sim.find(selector::id(BLOCK_MENU_DELETE_ID)).expect("Delete").bounds();
+        assert!(
+            copy.y < cut.y && cut.y < paste.y && paste.y < del.y,
+            "wide desktop bare-gutter BlockMenu must order Copy < Cut < Paste blocks below < Delete"
+        );
+        assert!(
+            sim.find(selector::id("block-menu-duplicate")).is_err()
+                && sim.find("Duplicate").is_err(),
+            "wide desktop bare-gutter BlockMenu must not expose the removed Duplicate row"
+        );
     }
     let _ = app.update(Message::DismissOverlay);
 
@@ -1812,5 +1948,227 @@ fn no_duplicate_buttons_in_block_menu_and_insert_picker_when_bubble_exposes_acti
             sim.find(selector::id(INSERT_PICKER_PASTE_BUTTON_ID)).is_ok(),
             "wide desktop bare-gutter InsertPicker must expose Paste blocks row"
         );
+    }
+}
+
+#[test]
+fn bubble_b_inline_paste_replaces_selected_blocks_and_clears_selection_while_guarding_non_contiguous() {
+    let vp = Size::new(1100.0, 760.0);
+    let (_dir, mut app) = boot_app_with_markdown("# Alpha\n\n> Beta\n\nGamma\n\n---\n\nDelta");
+    let pane = app.inspect_ui_state().focused_pane;
+    let _ = app.pump_focused_pane_frame(vp.width, vp.height);
+
+    // Copy inline text "Replaced" so clipboard holds ClipboardKind::Text.
+    app.set_active_cursor_and_mark(DocPos::new(2, 5), Some(DocPos::new(2, 0)));
+    let _ = app.update(Message::ContextCopy);
+    assert_eq!(app.clipboard_kind(), ClipboardKind::Text);
+
+    // 1. Select 1 normal block -> Bubble B shows inline Paste between Cut and Delete; clicking it
+    //    replaces that block's text inline and clears selected_blocks.
+    drag_select_full_blocks(&mut app, vp, 2, 2);
+    assert_eq!(app.active_selected_block_count(), 1);
+    {
+        let mut sim = Simulator::with_size(iced::Settings::default(), vp, app.view());
+        let cut = sim.find(selector::id(BLOCK_BUBBLE_CUT_ID)).expect("Cut").bounds();
+        let paste = sim
+            .find(selector::id(BLOCK_BUBBLE_PASTE_INLINE_ID))
+            .expect("Bubble B inline Paste for 1 selected block")
+            .bounds();
+        let del = sim.find(selector::id(BLOCK_BUBBLE_DELETE_ID)).expect("Delete").bounds();
+        assert!(cut.x < paste.x && paste.x < del.x);
+    }
+    click_id_at_size(&mut app, vp, BLOCK_BUBBLE_PASTE_INLINE_ID);
+    let _ = app.update(Message::ContextPasteReady(Some("Replaced single".into())));
+    assert_eq!(
+        app.active_selected_block_count(),
+        0,
+        "Bubble B inline Paste must clear selected_blocks"
+    );
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[2],
+        (BlockType::Text, "Replaced single".to_owned())
+    );
+
+    // 2. Select 2 contiguous blocks (0..=1) -> clicking Bubble B inline Paste replaces BOTH blocks
+    //    inline (collapsing into block 0's type) and clears selected_blocks.
+    drag_select_full_blocks(&mut app, vp, 0, 1);
+    assert_eq!(app.active_selected_block_count(), 2);
+    click_id_at_size(&mut app, vp, BLOCK_BUBBLE_PASTE_INLINE_ID);
+    let _ = app.update(Message::ContextPasteReady(Some("Merged heading".into())));
+    assert_eq!(
+        app.active_selected_block_count(),
+        0,
+        "Bubble B multi-block inline Paste must clear selected_blocks"
+    );
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks,
+        vec![
+            (BlockType::Heading1, "Merged heading".to_owned()),
+            (BlockType::Text, "Replaced single".to_owned()),
+            (BlockType::Divider, String::new()),
+            (BlockType::Text, "Delta".to_owned()),
+        ]
+    );
+
+    // 3. Non-contiguous selected blocks ({0, 3}) hide inline Paste on Bubble B!
+    app.select_blocks_in_active_pane(&[0, 3]);
+    let _ = app.pump_focused_pane_frame(vp.width, vp.height);
+    {
+        let mut sim = Simulator::with_size(iced::Settings::default(), vp, app.view());
+        assert!(sim.find(selector::id(MULTI_BLOCK_SELECTION_PILL_ID)).is_ok());
+        assert!(
+            sim.find(selector::id(BLOCK_BUBBLE_PASTE_INLINE_ID)).is_err(),
+            "non-contiguous Shift-clicked blocks must hide inline Paste on Bubble B"
+        );
+    }
+
+    // 4. Sole Divider selected hides inline Paste on Bubble B!
+    app.select_blocks_in_active_pane(&[2]);
+    let _ = app.pump_focused_pane_frame(vp.width, vp.height);
+    {
+        let mut sim = Simulator::with_size(iced::Settings::default(), vp, app.view());
+        assert!(sim.find(selector::id(MULTI_BLOCK_SELECTION_PILL_ID)).is_ok());
+        assert!(
+            sim.find(selector::id(BLOCK_BUBBLE_PASTE_INLINE_ID)).is_err(),
+            "sole Divider selection must hide inline Paste on Bubble B"
+        );
+    }
+
+    // 5. Message::BlockMenuDuplicate still duplicates blocks even though Duplicate was removed
+    //    from floating bubbles and BlockMenu.
+    let before_dup = app.inspect_ui_state().active_doc_blocks.len();
+    let _ = app.update(Message::BlockMenuDuplicate(pane, 0));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks.len(),
+        before_dup + 1,
+        "Message::BlockMenuDuplicate must stay intact and working"
+    );
+}
+
+#[test]
+fn bubble_c_cross_block_selection_pastes_blocks_below_end_block_and_clears_selection() {
+    let vp = Size::new(1100.0, 760.0);
+    let (_dir, mut app) = boot_app_with_markdown("Alpha one two\n\nBeta three four\n\nGamma five six");
+    let pane = app.inspect_ui_state().focused_pane;
+    let _ = app.pump_focused_pane_frame(vp.width, vp.height);
+
+    // Copy 2 blocks (0..=1) so clipboard holds Blocks { count: 2 }.
+    app.select_blocks_in_active_pane(&[0, 1]);
+    let _ = app.update(Message::BlockMenuCopy(pane, 0));
+    assert_eq!(app.clipboard_kind(), ClipboardKind::Blocks { count: 2 });
+
+    // Create a partial cross-block inline selection from block 0 to block 1 (sel.end.block = 1).
+    app.set_active_cursor_and_mark(DocPos::new(1, 4), Some(DocPos::new(0, 6)));
+    let _ = app.pump_focused_pane_frame(vp.width, vp.height);
+    {
+        let mut sim = Simulator::with_size(iced::Settings::default(), vp, app.view());
+        let copy = sim.find(selector::id(SELECTION_COPY_BUTTON_ID)).expect("Copy").bounds();
+        let cut = sim.find(selector::id(SELECTION_CUT_BUTTON_ID)).expect("Cut").bounds();
+        let paste_below = sim
+            .find(selector::id(BLOCK_BUBBLE_PASTE_BELOW_ID))
+            .expect("Paste blocks below on cross-block Bubble C")
+            .bounds();
+        assert!(copy.x < cut.x && cut.x < paste_below.x);
+        assert!(sim.find("2").is_ok());
+        assert!(sim.find(selector::id(SELECTION_PASTE_BUTTON_ID)).is_err());
+    }
+
+    // Clicking Paste blocks below inserts both copied blocks right below sel.end.block (index 2)
+    // and clears the text selection.
+    click_id_at_size(&mut app, vp, BLOCK_BUBBLE_PASTE_BELOW_ID);
+    assert!(app.active_tab_cursor_and_mark().is_some_and(|(_, m)| m.is_none()));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks,
+        vec![
+            (BlockType::Text, "Alpha one two".to_owned()),
+            (BlockType::Text, "Beta three four".to_owned()),
+            (BlockType::Text, "Alpha one two".to_owned()),
+            (BlockType::Text, "Beta three four".to_owned()),
+            (BlockType::Text, "Gamma five six".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn sole_metadata_bubble_omits_copy_cut_and_shows_only_paste_blocks_when_blocks_copied() {
+    let phone = Size::new(375.0, 812.0);
+    let (_dir, mut app) = boot_app_with_markdown("---\ntitle: Doc\n---\n\nBody paragraph.");
+    let pane = app.inspect_ui_state().focused_pane;
+    let _ = app.update(Message::WindowResized(phone));
+    app.set_active_cursor_and_mark(DocPos::new(0, 0), None);
+    let _ = app.pump_focused_pane_frame(phone.width, phone.height);
+
+    // 1. Empty clipboard on sole DocumentMetadata (Bubble A): `[ ⋮⋮ | Delete | + ]` with no Copy/Cut/Paste
+    //    and width matching the 2-divider footprint (no double divider).
+    {
+        let mut sim = Simulator::with_size(iced::Settings::default(), phone, app.view());
+        let pill = sim
+            .find(selector::id(ACTIVE_BLOCK_HANDLE_PILL_ID))
+            .expect("Bubble A on sole DocumentMetadata")
+            .bounds();
+        let expected_w = block_action_bubble_size(BlockBubbleFootprint {
+            has_copy_cut: false,
+            paste: BlockBubblePasteFootprint::None,
+        })
+        .width;
+        assert!(
+            (pill.width - expected_w).abs() <= 2.0,
+            "sole metadata Bubble A width ({}) must match 2-divider footprint ({expected_w}) with no double divider",
+            pill.width
+        );
+        for forbidden in [
+            BLOCK_BUBBLE_COPY_ID,
+            BLOCK_BUBBLE_CUT_ID,
+            "block-bubble-duplicate",
+            BLOCK_BUBBLE_PASTE_INLINE_ID,
+            BLOCK_BUBBLE_PASTE_BELOW_ID,
+        ] {
+            assert!(sim.find(selector::id(forbidden)).is_err());
+        }
+        let grip = sim.find(selector::id("block-drag-gripper")).expect("grip").bounds();
+        let del = sim.find(selector::id(BLOCK_BUBBLE_DELETE_ID)).expect("del").bounds();
+        let ins = sim.find(selector::id(BLOCK_INSERT_BOTTOM_BUTTON_ID)).expect("ins").bounds();
+        assert!(grip.x < del.x && del.x < ins.x);
+    }
+
+    // 2. Blocks clipboard on sole DocumentMetadata (Bubble A + Bubble B): `[ ⋮⋮ | 📋↓1 | Delete | + ]`.
+    let _ = app.update(Message::BlockMenuCopy(pane, 1));
+    assert_eq!(app.clipboard_kind(), ClipboardKind::Blocks { count: 1 });
+    app.set_active_cursor_and_mark(DocPos::new(0, 0), None);
+    let _ = app.pump_focused_pane_frame(phone.width, phone.height);
+    {
+        let mut sim = Simulator::with_size(iced::Settings::default(), phone, app.view());
+        let grip = sim.find(selector::id("block-drag-gripper")).expect("grip").bounds();
+        let paste_below = sim
+            .find(selector::id(BLOCK_BUBBLE_PASTE_BELOW_ID))
+            .expect("Paste blocks below on sole metadata Bubble A")
+            .bounds();
+        let del = sim.find(selector::id(BLOCK_BUBBLE_DELETE_ID)).expect("del").bounds();
+        let ins = sim.find(selector::id(BLOCK_INSERT_BOTTOM_BUTTON_ID)).expect("ins").bounds();
+        assert!(
+            grip.x < paste_below.x && paste_below.x + paste_below.width < del.x && del.x < ins.x,
+            "sole metadata Bubble A with Blocks clipboard must order grip < paste_below < delete < insert"
+        );
+        assert!(sim.find(selector::id(BLOCK_BUBBLE_COPY_ID)).is_err());
+        assert!(sim.find(selector::id(BLOCK_BUBBLE_CUT_ID)).is_err());
+    }
+
+    app.select_blocks_in_active_pane(&[0]);
+    let _ = app.pump_focused_pane_frame(phone.width, phone.height);
+    {
+        let mut sim = Simulator::with_size(iced::Settings::default(), phone, app.view());
+        let grip = sim.find(selector::id(MULTI_BLOCK_GRIPPER_ID)).expect("grip").bounds();
+        let paste_below = sim
+            .find(selector::id(BLOCK_BUBBLE_PASTE_BELOW_ID))
+            .expect("Paste blocks below on sole metadata Bubble B")
+            .bounds();
+        let del = sim.find(selector::id(BLOCK_BUBBLE_DELETE_ID)).expect("del").bounds();
+        let ins = sim.find(selector::id(BLOCK_INSERT_BOTTOM_BUTTON_ID)).expect("ins").bounds();
+        assert!(
+            grip.x < paste_below.x && paste_below.x + paste_below.width < del.x && del.x < ins.x,
+            "sole metadata Bubble B with Blocks clipboard must order grip < paste_below < delete < insert"
+        );
+        assert!(sim.find(selector::id(BLOCK_BUBBLE_COPY_ID)).is_err());
+        assert!(sim.find(selector::id(BLOCK_BUBBLE_CUT_ID)).is_err());
     }
 }

@@ -538,7 +538,6 @@ impl FolioApp {
 pub const BLOCK_MENU_COPY_ID: &str = "block-menu-copy";
 pub const BLOCK_MENU_CUT_ID: &str = "block-menu-cut";
 pub const BLOCK_MENU_PASTE_BELOW_ID: &str = "block-menu-paste-below";
-pub const BLOCK_MENU_DUPLICATE_ID: &str = "block-menu-duplicate";
 pub const BLOCK_MENU_DELETE_ID: &str = "block-menu-delete";
 pub const BLOCK_MENU_DUAL_DIALOGUE_TOGGLE_ID: &str = "block-menu-dual-dialogue-toggle";
 pub const INSERT_PICKER_PASTE_BUTTON_ID: &str = "insert-picker-paste-blocks";
@@ -786,16 +785,6 @@ impl FolioApp {
                     Message::PasteBlocksBelow(menu.pane_id, last_target + 1),
                 );
             }
-            if !is_sole_metadata {
-                actions_col = push_action(
-                    actions_col,
-                    icons::COPY_PLUS_SVG,
-                    Some(BLOCK_MENU_DUPLICATE_ID),
-                    "Duplicate",
-                    None,
-                    Message::BlockMenuDuplicate(menu.pane_id, menu.block_idx),
-                );
-            }
             actions_col = push_action(
                 actions_col,
                 icons::TRASH_SVG,
@@ -933,7 +922,7 @@ impl FolioApp {
         let top_actions_shift = if bubble_has_actions {
             0.0
         } else {
-            let base_rows = if is_sole_metadata { 1 } else { 4 };
+            let base_rows = if is_sole_metadata { 1 } else { 3 };
             let paste_row = usize::from(self.clipboard.kind().shows_paste_blocks_below());
             (base_rows + paste_row) as f32 * 28.0 + 8.0
         };
