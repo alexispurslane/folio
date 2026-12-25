@@ -17,6 +17,12 @@ pub const UNSAVED_DIALOG_SAVE_ID: &str = "unsaved-dialog-save";
 pub const UNSAVED_DIALOG_DISCARD_ID: &str = "unsaved-dialog-discard";
 pub const UNSAVED_DIALOG_CANCEL_ID: &str = "unsaved-dialog-cancel";
 
+/// Stable semantic widget IDs for the block-deletion confirmation dialog.
+pub const CONFIRM_DELETE_BLOCKS_MODAL_ID: &str = "confirm-delete-blocks-modal";
+pub const CONFIRM_DELETE_BLOCKS_DONT_ASK_ID: &str = "confirm-delete-blocks-dont-ask";
+pub const CONFIRM_DELETE_BLOCKS_CONFIRM_ID: &str = "confirm-delete-blocks-confirm";
+pub const CONFIRM_DELETE_BLOCKS_CANCEL_ID: &str = "confirm-delete-blocks-cancel";
+
 /// Injectable Save As file picker for deterministic headless tests of `Save?` on untitled drafts.
 pub type SaveAsPickerOverride = Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>;
 
@@ -45,6 +51,15 @@ pub struct UnsavedChangesDialogState {
     pub docs: Vec<UnsavedDocSummary>,
 }
 
+/// Modal state for the block-deletion confirmation dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeleteBlocksConfirmState {
+    pub(super) pane_id: PaneId,
+    pub(super) block_idx: usize,
+    pub(super) count: usize,
+    pub(super) dont_ask_again: bool,
+}
+
 /// User action inside the unified `Save?` confirmation dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnsavedDialogAction {
@@ -54,6 +69,145 @@ pub enum UnsavedDialogAction {
 }
 
 impl FolioApp {
+    /// Returns `true` while the block-deletion confirmation modal is open.
+    #[must_use]
+    pub fn is_delete_blocks_confirm_open(&self) -> bool {
+        self.overlay.is_confirm_delete_blocks()
+    }
+
+    pub(super) fn set_confirm_block_delete(&mut self, enabled: bool) -> Task<Message> {
+        if self.settings.confirmations.confirm_block_delete != enabled {
+            self.settings.confirmations.confirm_block_delete = enabled;
+            self.persist_settings();
+        }
+        Task::none()
+    }
+
+    pub(super) fn handle_request_delete_blocks(
+        &mut self,
+        pane_id: PaneId,
+        block_idx: usize,
+    ) -> Task<Message> {
+        if !self.settings.confirmations.confirm_block_delete {
+            return self.execute_block_menu_delete(pane_id, block_idx);
+        }
+        let count = self
+            .workspace
+            .active_tab_of(pane_id)
+            .and_then(|e| self.tab_models.get(&e.tab_id))
+            .map_or(1, |t| {
+                if t.selected_blocks.is_empty() {
+                    1
+                } else {
+                    t.selected_blocks.len()
+                }
+            });
+        self.open_overlay(ActiveOverlay::ConfirmDeleteBlocks(
+            DeleteBlocksConfirmState {
+                pane_id,
+                block_idx,
+                count,
+                dont_ask_again: false,
+            },
+        ));
+        Task::none()
+    }
+
+    pub(super) fn handle_toggle_delete_blocks_dont_ask_again(
+        &mut self,
+        checked: bool,
+    ) -> Task<Message> {
+        if let Some(state) = self.overlay.as_confirm_delete_blocks_mut() {
+            state.dont_ask_again = checked;
+        }
+        Task::none()
+    }
+
+    pub(super) fn handle_confirm_delete_blocks(&mut self) -> Task<Message> {
+        let Some(state) = self.overlay.take_confirm_delete_blocks() else {
+            return Task::none();
+        };
+        self.sync_wordstar_rail_motion();
+        if state.dont_ask_again {
+            self.settings.confirmations.confirm_block_delete = false;
+            self.persist_settings();
+        }
+        self.execute_block_menu_delete(state.pane_id, state.block_idx)
+    }
+
+    pub(super) fn handle_cancel_delete_blocks(&mut self) -> Task<Message> {
+        if self.overlay.take_confirm_delete_blocks().is_some() {
+            self.sync_wordstar_rail_motion();
+            return self.focus_editor();
+        }
+        Task::none()
+    }
+
+    /// Renders the centered block-deletion confirmation dialog with a persisted
+    /// "Don't ask again" checkbox.
+    pub(super) fn view_delete_blocks_confirm_dialog<'a>(
+        &'a self,
+        state: &'a DeleteBlocksConfirmState,
+    ) -> Element<'a, Message> {
+        let p = self.settings.theme.palette();
+        let heading = if state.count <= 1 {
+            "Delete block?".to_owned()
+        } else {
+            format!("Delete {} blocks?", state.count)
+        };
+        let subtitle = "You can undo this deletion at any time.";
+        let dont_ask = kit::with_id(
+            CONFIRM_DELETE_BLOCKS_DONT_ASK_ID,
+            kit::checkbox_option(
+                state.dont_ask_again,
+                "Don't ask again",
+                Message::ToggleDeleteBlocksDontAskAgain,
+                p,
+            ),
+        );
+        let actions = row![
+            space::horizontal(),
+            kit::with_id(
+                CONFIRM_DELETE_BLOCKS_CANCEL_ID,
+                kit::subtle_button("Cancel", Message::CancelDeleteBlocks, p),
+            ),
+            kit::with_id(
+                CONFIRM_DELETE_BLOCKS_CONFIRM_ID,
+                kit::danger_primary_button("Delete", Message::ConfirmDeleteBlocks, true, p),
+            ),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let resp = self.responsive_metrics();
+        let card_w = resp.clamp_popover_width(360.0);
+        let pad = resp.modal_padding();
+        let body = column![
+            text(heading)
+                .size(15.0)
+                .font(kit::ui_font_semibold())
+                .color(kit::rgba(p.ink)),
+            text(subtitle).size(12.0).color(kit::rgba(p.muted_ink)),
+            dont_ask,
+            actions,
+        ]
+        .spacing(if resp.is_short_height() { 8 } else { 12 });
+
+        let card = container(body)
+            .id(Id::new(CONFIRM_DELETE_BLOCKS_MODAL_ID))
+            .width(Length::Fixed(card_w))
+            .padding(pad)
+            .style(move |_| kit::elevated_popover_surface(p));
+
+        crate::motion_widgets::modal_dialog_animated(
+            card,
+            self.window_outer_radius(),
+            0.28,
+            self.motion.modal_appear.value(),
+            Message::CancelDeleteBlocks,
+        )
+    }
+
     /// Returns `true` while the unified `Save?` confirmation dialog is open.
     pub fn is_unsaved_changes_dialog_open(&self) -> bool {
         matches!(self.overlay, ActiveOverlay::UnsavedChangesConfirm(_))

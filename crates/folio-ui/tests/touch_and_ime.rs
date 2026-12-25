@@ -6,14 +6,15 @@ use folio_core::{DocPos, DocumentBuffer, DocumentIndexHub, KeymapMode, SharedDoc
 use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::{FontLibrary, Rect};
 use folio_ui::app::{
-    ClipboardKind, FolioBootConfig, LeftDrawer, MULTI_BLOCK_GRIPPER_ID, MULTI_BLOCK_MENU_BUTTON_ID,
-    MULTI_BLOCK_SELECTION_PILL_ID, Message, SELECTION_BOLD_BUTTON_ID, SELECTION_COPY_BUTTON_ID,
-    SELECTION_CUT_BUTTON_ID, SELECTION_LINK_BUTTON_ID, SELECTION_PASTE_BUTTON_ID,
-    SELECTION_TOOLBAR_ID,
+    BLOCK_MENU_COPY_ID, BLOCK_MENU_CUT_ID, BLOCK_MENU_DELETE_ID, BLOCK_MENU_DUPLICATE_ID,
+    BLOCK_MENU_FLAG_TODO_ID, BLOCK_MENU_PASTE_BELOW_ID, ClipboardKind, FolioBootConfig, LeftDrawer,
+    MULTI_BLOCK_GRIPPER_ID, MULTI_BLOCK_SELECTION_PILL_ID, Message, SELECTION_BOLD_BUTTON_ID,
+    SELECTION_COPY_BUTTON_ID, SELECTION_CUT_BUTTON_ID, SELECTION_LINK_BUTTON_ID,
+    SELECTION_PASTE_BUTTON_ID, SELECTION_TOOLBAR_ID,
 };
 use folio_ui::doc_widget::{
-    BlockPromotionScope, DocumentSignal, LiveTabModel, SelectionHandleKind, SelectionRangeOutcome,
-    SurroundingSnapshot, SurroundingTextDelta, SurroundingTextareaEvent, classify_selection_range,
+    DocumentSignal, LiveTabModel, SelectionHandleKind, SelectionRangeOutcome, SurroundingSnapshot,
+    SurroundingTextDelta, SurroundingTextareaEvent, classify_selection_range,
     compute_surrounding_text_delta, diff_textarea_surrounding, hit_test_selection_handle,
     selection_handle_hit_rect, utf8_byte_to_utf16_offset, utf16_offset_to_utf8_byte,
 };
@@ -378,10 +379,19 @@ fn touch_double_tap_selects_word_and_triple_tap_selects_whole_block() {
         viewport_width: 1100.0,
         tap_streak: 3,
     }));
-    let (cur3, mark3) = app.active_tab_cursor_and_mark().expect("tab");
-    let mark3 = mark3.expect("triple-tap must select block");
-    let sel3 = mark3.min(cur3)..mark3.max(cur3);
-    assert_eq!(sel3, DocPos::new(0, 0)..DocPos::new(0, "Hello luminous world today.".len()));
+    assert_eq!(
+        app.active_selected_block_count(),
+        1,
+        "triple-tap selecting all text in one block must promote to whole-block selection"
+    );
+    let frame3 = app.render_pane_frame(pid, 1100.0, 640.0).expect("frame3");
+    assert!(
+        frame3.selection_handles.is_some(),
+        "triple-tap promoted whole-block selection must keep teardrop handles live"
+    );
+    let mut sim = Simulator::with_size(IcedSettings::default(), Size::new(1100.0, 640.0), app.view());
+    assert!(sim.find(selector::id(MULTI_BLOCK_SELECTION_PILL_ID)).is_ok());
+    assert!(sim.find("1 block").is_err(), "Bubble B must omit the removed '1 block' badge");
 }
 
 #[test]
@@ -1232,73 +1242,64 @@ proptest! {
         let anchor = DocPos::new(a_blk, a_off_raw.min(lens[a_blk]));
         let target = DocPos::new(t_blk, t_off_raw.min(lens[t_blk]));
 
-        for scope in [
-            BlockPromotionScope::MultiBlockOnly,
-            BlockPromotionScope::SingleOrMultiBlock,
-        ] {
-            let outcome = classify_selection_range(anchor, target, scope, |b| lens[b]);
-            let swapped = classify_selection_range(target, anchor, scope, |b| lens[b]);
+        let outcome = classify_selection_range(anchor, target, |b| lens[b]);
+        let swapped = classify_selection_range(target, anchor, |b| lens[b]);
 
-            if anchor == target {
-                prop_assert_eq!(outcome, SelectionRangeOutcome::Collapsed(anchor));
-                prop_assert_eq!(swapped, SelectionRangeOutcome::Collapsed(anchor));
-                continue;
-            }
+        if anchor == target {
+            prop_assert_eq!(outcome, SelectionRangeOutcome::Collapsed(anchor));
+            prop_assert_eq!(swapped, SelectionRangeOutcome::Collapsed(anchor));
+            return Ok(());
+        }
 
-            let (lo, hi) = if anchor <= target {
-                (anchor, target)
-            } else {
-                (target, anchor)
-            };
-            // Independent spec check: EVERY block intersecting lo..hi must have [0, lens[b]]
-            // selected. If ANY intersecting block is partial, even if others are full, stay Inline.
-            let all_intersecting_full = (lo.block..=hi.block).all(|b| {
-                let s = if b == lo.block { lo.offset } else { 0 };
-                let e = if b == hi.block { hi.offset } else { lens[b] };
-                s == 0 && e == lens[b]
-            });
-            let meets_block_count = match scope {
-                BlockPromotionScope::MultiBlockOnly => lo.block < hi.block,
-                BlockPromotionScope::SingleOrMultiBlock => true,
-            };
+        let (lo, hi) = if anchor <= target {
+            (anchor, target)
+        } else {
+            (target, anchor)
+        };
+        // Independent spec check: EVERY block intersecting lo..hi (including a single non-empty
+        // block) must have [0, lens[b]] selected. If ANY intersecting block is partial, stay Inline.
+        let all_intersecting_full = (lo.block..=hi.block).all(|b| {
+            let s = if b == lo.block { lo.offset } else { 0 };
+            let e = if b == hi.block { hi.offset } else { lens[b] };
+            s == 0 && e == lens[b]
+        });
 
-            if all_intersecting_full && meets_block_count {
-                prop_assert_eq!(
-                    outcome,
-                    SelectionRangeOutcome::WholeBlocks {
-                        first: lo.block,
-                        last: hi.block,
-                        anchor,
-                        cursor: target,
-                    }
-                );
-                prop_assert_eq!(
-                    swapped,
-                    SelectionRangeOutcome::WholeBlocks {
-                        first: lo.block,
-                        last: hi.block,
-                        anchor: target,
-                        cursor: anchor,
-                    }
-                );
-            } else {
-                prop_assert_eq!(
-                    outcome,
-                    SelectionRangeOutcome::Inline {
-                        anchor,
-                        cursor: target,
-                        range: lo..hi,
-                    }
-                );
-                prop_assert_eq!(
-                    swapped,
-                    SelectionRangeOutcome::Inline {
-                        anchor: target,
-                        cursor: anchor,
-                        range: lo..hi,
-                    }
-                );
-            }
+        if all_intersecting_full {
+            prop_assert_eq!(
+                outcome,
+                SelectionRangeOutcome::WholeBlocks {
+                    first: lo.block,
+                    last: hi.block,
+                    anchor,
+                    cursor: target,
+                }
+            );
+            prop_assert_eq!(
+                swapped,
+                SelectionRangeOutcome::WholeBlocks {
+                    first: lo.block,
+                    last: hi.block,
+                    anchor: target,
+                    cursor: anchor,
+                }
+            );
+        } else {
+            prop_assert_eq!(
+                outcome,
+                SelectionRangeOutcome::Inline {
+                    anchor,
+                    cursor: target,
+                    range: lo..hi,
+                }
+            );
+            prop_assert_eq!(
+                swapped,
+                SelectionRangeOutcome::Inline {
+                    anchor: target,
+                    cursor: anchor,
+                    range: lo..hi,
+                }
+            );
         }
     }
 }
@@ -1454,7 +1455,7 @@ fn touch_selection_promotes_only_when_every_intersecting_block_is_fully_selected
     {
         let mut sim = Simulator::with_size(IcedSettings::default(), Size::new(vp.0, vp.1), app.view());
         assert!(sim.find(selector::id(MULTI_BLOCK_SELECTION_PILL_ID)).is_ok());
-        assert!(sim.find("2 blocks").is_ok());
+        assert!(sim.find("2 blocks").is_err(), "Bubble B must omit the removed '2 blocks' badge");
         assert!(sim.find("2 blocks selected").is_err(), "lifting a promoted touch selection must NOT auto-open BlockMenu");
     }
 
@@ -1471,10 +1472,11 @@ fn touch_selection_promotes_only_when_every_intersecting_block_is_fully_selected
     let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragEnded { pane_id: pid.0 }));
     assert_eq!(app.active_selected_block_count(), 3);
 
-    // 4. Tapping the `3 blocks` menu button on the floating pill opens BlockMenu on demand.
+    // 4. Tapping the drag gripper on the floating bubble opens BlockMenu on demand without
+    //    duplicating Copy/Cut/Duplicate/Delete/Paste-below (already on Bubble B).
     let menu_msgs = {
         let mut sim = Simulator::with_size(IcedSettings::default(), Size::new(vp.0, vp.1), app.view());
-        let btn = sim.find(selector::id(MULTI_BLOCK_MENU_BUTTON_ID)).expect("multi-block menu button").bounds().center();
+        let btn = sim.find(selector::id(MULTI_BLOCK_GRIPPER_ID)).expect("multi-block gripper").bounds().center();
         sim.point_at(btn);
         let _ = sim.simulate([
             Event::Touch(touch::Event::FingerPressed { id: touch::Finger(7), position: btn }),
@@ -1486,9 +1488,20 @@ fn touch_selection_promotes_only_when_every_intersecting_block_is_fully_selected
     {
         let mut sim = Simulator::with_size(IcedSettings::default(), Size::new(vp.0, vp.1), app.view());
         assert!(sim.find("3 blocks selected").is_ok());
-        assert!(sim.find("Copy").is_ok());
-        assert!(sim.find("Duplicate").is_ok());
-        assert!(sim.find("Delete").is_ok());
+        assert!(sim.find(selector::id(BLOCK_MENU_FLAG_TODO_ID)).is_ok());
+        assert!(sim.find("Turn into").is_ok());
+        for dup in [
+            BLOCK_MENU_COPY_ID,
+            BLOCK_MENU_CUT_ID,
+            BLOCK_MENU_DUPLICATE_ID,
+            BLOCK_MENU_DELETE_ID,
+            BLOCK_MENU_PASTE_BELOW_ID,
+        ] {
+            assert!(
+                sim.find(selector::id(dup)).is_err(),
+                "BlockMenu opened from Bubble B must omit duplicate action {dup:?}"
+            );
+        }
     }
     let _ = app.update(Message::BlockMenuCopy(pid, 2));
     assert_eq!(app.clipboard_kind(), ClipboardKind::Blocks { count: 3 });
@@ -1607,4 +1620,73 @@ fn multi_block_pill_gripper_drag_reorders_selected_blocks_and_start_handle_exten
         "dragging multi-block pill gripper must move all 3 selected blocks together"
     );
     assert_eq!(app.active_selected_block_count(), 0);
+}
+
+#[test]
+fn single_block_full_touch_selection_promotes_keeps_live_handles_extends_and_unpromotes() {
+    let (_dir, mut app) = boot_app_with_text("Alpha one two\n\nBeta three four\n\nSolo");
+    let pid = app.workspace.focused_pane;
+    let vp = (390.0, 844.0);
+    let _ = app.update(Message::WindowResized(Size::new(vp.0, vp.1)));
+    let frame0 = app.render_pane_frame(pid, vp.0, vp.1).expect("frame0");
+    let (b0, b1, b2) = (frame0.block_rects[0], frame0.block_rects[1], frame0.block_rects[2]);
+
+    // 1. Selecting all text in Block 0 via touch End handle drag promotes to selected_blocks = { 0 }.
+    app.set_active_cursor_and_mark(DocPos::new(0, 5), Some(DocPos::new(0, 0)));
+    let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragStarted {
+        pane_id: pid.0,
+        which: SelectionHandleKind::End,
+    }));
+    drag_touch_handle(&mut app, pid.0, SelectionHandleKind::End, (b0.x + b0.width - 2.0, b0.y + b0.height - 2.0), vp);
+    assert_eq!(
+        app.active_selected_block_count(),
+        1,
+        "selecting all text in one block via touch handle must promote to 1 selected block"
+    );
+    let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragEnded { pane_id: pid.0 }));
+    assert_eq!(app.active_selected_block_count(), 1);
+    let frame1 = app.render_pane_frame(pid, vp.0, vp.1).expect("frame1");
+    assert!(
+        frame1.selection_handles.is_some(),
+        "promoted single-block touch selection must keep live teardrop handles"
+    );
+    {
+        let mut sim = Simulator::with_size(IcedSettings::default(), Size::new(vp.0, vp.1), app.view());
+        assert!(sim.find(selector::id(MULTI_BLOCK_SELECTION_PILL_ID)).is_ok());
+        assert!(sim.find("1 block").is_err());
+    }
+
+    // 2. Dragging live End handle down extends smoothly to partial Block 1 (inline), then full Block 1 (2 blocks).
+    let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragStarted {
+        pane_id: pid.0,
+        which: SelectionHandleKind::End,
+    }));
+    drag_touch_handle(&mut app, pid.0, SelectionHandleKind::End, (b1.x + 22.0, b1.y + 10.0), vp);
+    assert_eq!(app.active_selected_block_count(), 0);
+    drag_touch_handle(&mut app, pid.0, SelectionHandleKind::End, (b1.x + b1.width - 2.0, b1.y + b1.height - 2.0), vp);
+    assert_eq!(app.active_selected_block_count(), 2);
+
+    // 3. Dragging End handle inward back inside Block 0 unpromotes cleanly to inline text selection.
+    drag_touch_handle(&mut app, pid.0, SelectionHandleKind::End, (b0.x + 42.0, b0.y + 10.0), vp);
+    assert_eq!(app.active_selected_block_count(), 0);
+    let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragEnded { pane_id: pid.0 }));
+    let (cur, mark) = app.active_tab_cursor_and_mark().expect("tab");
+    let mark = mark.expect("retreating inward must yield inline text selection");
+    assert_eq!(mark.min(cur), DocPos::new(0, 0));
+    assert_eq!(mark.max(cur).block, 0);
+    assert!(mark.max(cur).offset < "Alpha one two".len());
+
+    // 4. Double-tapping a 1-word block ("Solo") selects its full text and promotes to 1 whole block.
+    let _ = app.update(Message::Document(DocumentSignal::TouchTapped {
+        pane_id: pid.0,
+        local_x: b2.x + 10.0,
+        local_y: b2.y + 10.0,
+        viewport_width: vp.0,
+        tap_streak: 2,
+    }));
+    assert_eq!(
+        app.active_selected_block_count(),
+        1,
+        "double-tapping a 1-word block must obey unified promotion rule"
+    );
 }

@@ -93,6 +93,7 @@ pub(super) enum InlineOverlayShortcutMode {
     None,
     SelectionLink,
     ConfirmConvertMetadata,
+    ConfirmDeleteBlocks,
     BlockPickerGrid,
     UnicodePicker {
         query_empty: bool,
@@ -473,6 +474,9 @@ fn intercept_inline_overlay_key(
         InlineOverlayShortcutMode::None => None,
         InlineOverlayShortcutMode::ConfirmConvertMetadata => {
             map_confirm_convert_metadata_key(event)
+        }
+        InlineOverlayShortcutMode::ConfirmDeleteBlocks => {
+            is_plain_enter_event(event).then_some(Message::ConfirmDeleteBlocks)
         }
         InlineOverlayShortcutMode::SelectionLink => is_plain_enter_event(event)
             .then_some(Message::SelectionFormat(SelectionFormatAction::ApplyLink)),

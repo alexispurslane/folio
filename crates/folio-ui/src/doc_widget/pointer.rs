@@ -25,25 +25,13 @@ pub(crate) struct PointerEnv<'a> {
     pub(crate) typewriter_scroll: bool,
 }
 
-/// Controls whether a single-block full-text selection promotes to whole-block mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BlockPromotionScope {
-    /// Desktop mouse drag, desktop Shift+click, and mobile touch handles: promotes only when
-    /// two or more blocks intersect the selection and every intersecting block has all of its
-    /// text selected.
-    MultiBlockOnly,
-    /// WordStar keyboard selection: promotes whenever one or more intersecting blocks all have
-    /// all of their text selected.
-    SingleOrMultiBlock,
-}
-
 /// Unified classification of a character selection span `(anchor, target)` across desktop and mobile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectionRangeOutcome {
     /// Collapsed cursor (`anchor == target`).
     Collapsed(DocPos),
     /// Inline character range (single-block or cross-block) where at least one intersecting block
-    /// has only partial text selected, or only one block is selected under `MultiBlockOnly`.
+    /// has only partial text selected.
     Inline {
         anchor: DocPos,
         cursor: DocPos,
@@ -70,17 +58,14 @@ pub(crate) enum TouchHandleDragEndOutcome {
     WholeBlocksSelected,
 }
 
-/// Classifies `(anchor, target)` using one shared rule across desktop and mobile:
-/// a selection turns into whole-block selection (`WholeBlocks`) if and only if every block
-/// intersecting `lo..hi` has all of its text selected (`lo.offset == 0` and
-/// `hi.offset >= block_text_len(hi.block)`), subject to `scope` (`MultiBlockOnly` requires
-/// `lo.block < hi.block`). If any intersecting block has only partial text selected, even when
-/// other covered blocks are completely selected, the selection stays `Inline`.
+/// Classifies `(anchor, target)` using one shared rule across desktop, mobile, and WordStar:
+/// a non-collapsed selection turns into whole-block selection (`WholeBlocks`) if and only if every
+/// block intersecting `lo..hi` has all of its text selected (`lo.offset == 0` and
+/// `hi.offset >= block_text_len(hi.block)`), including a single non-empty block.
 #[must_use]
 pub fn classify_selection_range(
     anchor: DocPos,
     target: DocPos,
-    scope: BlockPromotionScope,
     block_text_len: impl Fn(usize) -> usize,
 ) -> SelectionRangeOutcome {
     if anchor == target {
@@ -91,12 +76,8 @@ pub fn classify_selection_range(
     } else {
         (target, anchor)
     };
-    let meets_block_count = match scope {
-        BlockPromotionScope::MultiBlockOnly => lo.block < hi.block,
-        BlockPromotionScope::SingleOrMultiBlock => true,
-    };
     let all_intersecting_full = lo.offset == 0 && hi.offset >= block_text_len(hi.block);
-    if meets_block_count && all_intersecting_full {
+    if all_intersecting_full {
         SelectionRangeOutcome::WholeBlocks {
             first: lo.block,
             last: hi.block,
@@ -265,9 +246,12 @@ fn apply_left_press_hit(
                 2 => {
                     let text = doc.block_text(pos.block).into_owned();
                     let wr = word_range_at(&text, pos.offset);
-                    tab.session.mark = Some(DocPos::new(pos.block, wr.start));
-                    tab.session.mark_from_shift = true;
-                    tab.session.cursor = DocPos::new(pos.block, wr.end);
+                    let _ = apply_classified_selection_in_tab(
+                        tab,
+                        doc,
+                        DocPos::new(pos.block, wr.start),
+                        DocPos::new(pos.block, wr.end),
+                    );
                     tab.drag_selection = Some(SelectionDragMode::Word {
                         block: pos.block,
                         anchor: wr,
@@ -275,9 +259,12 @@ fn apply_left_press_hit(
                 }
                 3 => {
                     let len = doc.block_text_len(pos.block);
-                    tab.session.mark = Some(DocPos::new(pos.block, 0));
-                    tab.session.mark_from_shift = true;
-                    tab.session.cursor = DocPos::new(pos.block, len);
+                    let _ = apply_classified_selection_in_tab(
+                        tab,
+                        doc,
+                        DocPos::new(pos.block, 0),
+                        DocPos::new(pos.block, len),
+                    );
                     tab.drag_selection = Some(SelectionDragMode::Block {
                         anchor_block: pos.block,
                     });
@@ -648,17 +635,23 @@ pub(crate) fn apply_touch_tap(
             2 => {
                 let text = doc.block_text(doc_pos.block).into_owned();
                 let wr = word_range_at(&text, doc_pos.offset);
-                tab.session.mark = Some(DocPos::new(doc_pos.block, wr.start));
-                tab.session.mark_from_shift = true;
-                tab.session.cursor = DocPos::new(doc_pos.block, wr.end);
-                tab.touch_selection_active = wr.start < wr.end;
+                let outcome = apply_classified_selection_in_tab(
+                    tab,
+                    doc,
+                    DocPos::new(doc_pos.block, wr.start),
+                    DocPos::new(doc_pos.block, wr.end),
+                );
+                tab.touch_selection_active = !matches!(outcome, SelectionRangeOutcome::Collapsed(_));
             }
             3 => {
                 let len = doc.block_text_len(doc_pos.block);
-                tab.session.mark = Some(DocPos::new(doc_pos.block, 0));
-                tab.session.mark_from_shift = true;
-                tab.session.cursor = DocPos::new(doc_pos.block, len);
-                tab.touch_selection_active = len > 0;
+                let outcome = apply_classified_selection_in_tab(
+                    tab,
+                    doc,
+                    DocPos::new(doc_pos.block, 0),
+                    DocPos::new(doc_pos.block, len),
+                );
+                tab.touch_selection_active = !matches!(outcome, SelectionRangeOutcome::Collapsed(_));
             }
             _ => {
                 tab.session.cursor = doc_pos;
@@ -730,9 +723,12 @@ pub(crate) fn apply_touch_long_press(
         let text = doc.block_text(pos.block).into_owned();
         let wr = word_range_at(&text, pos.offset);
         if wr.start < wr.end {
-            tab.session.mark = Some(DocPos::new(pos.block, wr.start));
-            tab.session.mark_from_shift = true;
-            tab.session.cursor = DocPos::new(pos.block, wr.end);
+            let _ = apply_classified_selection_in_tab(
+                tab,
+                doc,
+                DocPos::new(pos.block, wr.start),
+                DocPos::new(pos.block, wr.end),
+            );
             tab.touch_selection_active = true;
             tab.last_selection_handles = compute_selection_handle_endpoints_in_tab(
                 env.services,
@@ -969,12 +965,7 @@ fn apply_classified_selection_in_tab(
     anchor: DocPos,
     target: DocPos,
 ) -> SelectionRangeOutcome {
-    let outcome = classify_selection_range(
-        anchor,
-        target,
-        BlockPromotionScope::MultiBlockOnly,
-        |b| doc.block_text_len(b),
-    );
+    let outcome = classify_selection_range(anchor, target, |b| doc.block_text_len(b));
     match outcome {
         SelectionRangeOutcome::Collapsed(pos) => {
             tab.selected_blocks.clear();

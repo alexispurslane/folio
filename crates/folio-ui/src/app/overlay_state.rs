@@ -4,6 +4,7 @@
 //! and both active pointer drags in one `ActiveDrag` enum makes simultaneous overlays and
 //! simultaneous drags unrepresentable by construction.
 
+use super::close_confirm_ops::DeleteBlocksConfirmState;
 use super::{
     AutocompleteState, BlockDragState, BlockMenuState, CitationEditorState, ContextMenuState,
     ConvertToMetadataConfirmState, DraggedTab, EditEntityModalState, FileMenuSubmenu, FolioApp,
@@ -69,6 +70,7 @@ pub(crate) enum ActiveOverlay {
     UnicodePicker(super::unicode_picker_ops::UnicodePickerState),
     CommentEditor(Box<margin_comments::CommentEditorState>),
     ConfirmConvertToMetadata(ConvertToMetadataConfirmState),
+    ConfirmDeleteBlocks(DeleteBlocksConfirmState),
     UnsavedChangesConfirm(UnsavedChangesDialogState),
     SelectionLinkEditor {
         url: String,
@@ -119,6 +121,7 @@ impl ActiveOverlay {
             | Self::UpdatePopover
             | Self::KillRingPicker(_)
             | Self::ConfirmConvertToMetadata(_)
+            | Self::ConfirmDeleteBlocks(_)
             | Self::UnsavedChangesConfirm(_)
             | Self::Publish(_)
             | Self::SubstackWizard(_) => OverlayDescriptor {
@@ -146,6 +149,7 @@ impl ActiveOverlay {
             | Self::EditEntity(_)
             | Self::KillRingPicker(_)
             | Self::ConfirmConvertToMetadata(_)
+            | Self::ConfirmDeleteBlocks(_)
             | Self::UnsavedChangesConfirm(_)
             | Self::Publish(_)
             | Self::SubstackWizard(_) => super::ShortcutOverlayState::BlockingModal,
@@ -242,6 +246,10 @@ impl ActiveOverlay {
 
     pub(super) fn is_confirm_convert_to_metadata(&self) -> bool {
         matches!(self, Self::ConfirmConvertToMetadata(_))
+    }
+
+    pub(super) fn is_confirm_delete_blocks(&self) -> bool {
+        matches!(self, Self::ConfirmDeleteBlocks(_))
     }
 
     pub(super) fn is_publish(&self) -> bool {
@@ -359,6 +367,31 @@ impl ActiveOverlay {
         if self.is_confirm_convert_to_metadata() {
             match std::mem::take(self) {
                 Self::ConfirmConvertToMetadata(s) => Some(s),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn as_confirm_delete_blocks(&self) -> Option<&DeleteBlocksConfirmState> {
+        match self {
+            Self::ConfirmDeleteBlocks(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(super) fn as_confirm_delete_blocks_mut(&mut self) -> Option<&mut DeleteBlocksConfirmState> {
+        match self {
+            Self::ConfirmDeleteBlocks(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(super) fn take_confirm_delete_blocks(&mut self) -> Option<DeleteBlocksConfirmState> {
+        if self.is_confirm_delete_blocks() {
+            match std::mem::take(self) {
+                Self::ConfirmDeleteBlocks(s) => Some(s),
                 _ => None,
             }
         } else {
@@ -612,7 +645,9 @@ impl FolioApp {
             ActiveOverlay::BlockMenu(_)
                 if !matches!(
                     self.overlay,
-                    ActiveOverlay::BlockMenu(_) | ActiveOverlay::ConfirmConvertToMetadata(_)
+                    ActiveOverlay::BlockMenu(_)
+                        | ActiveOverlay::ConfirmConvertToMetadata(_)
+                        | ActiveOverlay::ConfirmDeleteBlocks(_)
                 ) =>
             {
                 self.clear_active_block_selection();

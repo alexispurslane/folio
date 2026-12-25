@@ -1105,9 +1105,18 @@ fn active_block_floating_pill_appears_on_compact_and_touch_tablets_opens_insert_
         BlockType::Quote
     );
 
-    // 5. Touch-tapping `⋮⋮` (`FingerPressed` + `FingerLifted` with no drag) opens BlockMenu
-    // and allows Duplicate / Turn into / Delete!
+    // 5. Bubble A exposes direct Duplicate on the floating bubble, and touch-tapping `⋮⋮`
+    //    opens BlockMenu with Flags + Turn into (without duplicating bubble actions).
     app.set_active_cursor_and_mark(DocPos::new(1, 0), None);
+    let _ = app.pump_focused_pane_frame(VP_PHONE.width, VP_PHONE.height);
+    let before_dup = app.inspect_ui_state().active_doc_blocks.len();
+    let _ = click_id_at(&mut app, VP_PHONE, folio_ui::kit::BLOCK_BUBBLE_DUPLICATE_ID);
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks.len(),
+        before_dup + 1,
+        "tapping Duplicate on the floating Bubble A must duplicate the active block"
+    );
+
     let _ = app.pump_focused_pane_frame(VP_PHONE.width, VP_PHONE.height);
     let grip_pt = find_id_bounds(&app, VP_PHONE, "block-drag-gripper").center();
     let tap_msgs = {
@@ -1128,13 +1137,16 @@ fn active_block_floating_pill_appears_on_compact_and_touch_tablets_opens_insert_
     let _ = apply_msgs(&mut app, tap_msgs);
     let bm_search = find_id_bounds(&app, VP_PHONE, "block-menu-search");
     assert_bounds_inside_viewport("block-menu-search", bm_search, VP_PHONE);
-    let before_dup = app.inspect_ui_state().active_doc_blocks.len();
-    let _ = click_text_at(&mut app, VP_PHONE, "Duplicate");
-    assert_eq!(
-        app.inspect_ui_state().active_doc_blocks.len(),
-        before_dup + 1,
-        "tapping Duplicate in BlockMenu opened from floating pill must duplicate the active block"
-    );
+    {
+        let mut sim = sim_at(&app, VP_PHONE);
+        assert!(sim.find("Turn into").is_ok());
+        assert!(
+            sim.find(selector::id(folio_ui::app::BLOCK_MENU_DUPLICATE_ID))
+                .is_err(),
+            "BlockMenu opened from Bubble A must not duplicate bubble actions"
+        );
+    }
+    let _ = app.update(Message::DismissOverlay);
 
     // 6. Active inline text selection hides the floating pill so SelectionToolbar stays uncluttered.
     app.set_active_cursor_and_mark(DocPos::new(0, 5), Some(DocPos::new(0, 0)));

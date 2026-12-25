@@ -593,43 +593,13 @@ pub(super) struct BlockMenuViewSummary {
     pub submenu_placement: BlockMenuSubmenuPlacement,
 }
 
-fn flag_menu_meta(kind: BlockFlagKind) -> (usize, &'static str, &'static str, &'static str, f32) {
+fn flag_menu_meta(kind: BlockFlagKind) -> (usize, &'static str, &'static str, &'static str) {
     match kind {
-        BlockFlagKind::Todo => (
-            0,
-            BLOCK_MENU_FLAG_TODO_ID,
-            BLOCK_MENU_TOGGLE_TODO_ID,
-            BLOCK_MENU_EDIT_TODO_NOTE_ID,
-            94.0,
-        ),
-        BlockFlagKind::Critique => (
-            1,
-            BLOCK_MENU_FLAG_CRITIQUE_ID,
-            BLOCK_MENU_TOGGLE_CRITIQUE_ID,
-            BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID,
-            122.0,
-        ),
-        BlockFlagKind::Synopsis => (
-            2,
-            BLOCK_MENU_FLAG_SYNOPSIS_ID,
-            BLOCK_MENU_TOGGLE_SYNOPSIS_ID,
-            BLOCK_MENU_EDIT_SYNOPSIS_NOTE_ID,
-            150.0,
-        ),
-        BlockFlagKind::Omitted => (
-            3,
-            BLOCK_MENU_FLAG_OMITTED_ID,
-            BLOCK_MENU_TOGGLE_OMITTED_ID,
-            BLOCK_MENU_EDIT_OMITTED_NOTE_ID,
-            178.0,
-        ),
-        BlockFlagKind::Alt => (
-            4,
-            BLOCK_MENU_FLAG_ALT_ID,
-            BLOCK_MENU_TOGGLE_ALT_ID,
-            BLOCK_MENU_EDIT_ALT_NOTE_ID,
-            206.0,
-        ),
+        BlockFlagKind::Todo => (0, BLOCK_MENU_FLAG_TODO_ID, BLOCK_MENU_TOGGLE_TODO_ID, BLOCK_MENU_EDIT_TODO_NOTE_ID),
+        BlockFlagKind::Critique => (1, BLOCK_MENU_FLAG_CRITIQUE_ID, BLOCK_MENU_TOGGLE_CRITIQUE_ID, BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID),
+        BlockFlagKind::Synopsis => (2, BLOCK_MENU_FLAG_SYNOPSIS_ID, BLOCK_MENU_TOGGLE_SYNOPSIS_ID, BLOCK_MENU_EDIT_SYNOPSIS_NOTE_ID),
+        BlockFlagKind::Omitted => (3, BLOCK_MENU_FLAG_OMITTED_ID, BLOCK_MENU_TOGGLE_OMITTED_ID, BLOCK_MENU_EDIT_OMITTED_NOTE_ID),
+        BlockFlagKind::Alt => (4, BLOCK_MENU_FLAG_ALT_ID, BLOCK_MENU_TOGGLE_ALT_ID, BLOCK_MENU_EDIT_ALT_NOTE_ID),
     }
 }
 
@@ -779,60 +749,63 @@ impl FolioApp {
                 p,
             ))
         };
-        if !is_sole_metadata {
+        let bubble_has_actions = self.uses_active_block_handle() || menu.opened_from_bubble;
+        if !bubble_has_actions {
+            if !is_sole_metadata {
+                actions_col = push_action(
+                    actions_col,
+                    icons::COPY_SVG,
+                    Some(BLOCK_MENU_COPY_ID),
+                    "Copy",
+                    None,
+                    Message::BlockMenuCopy(menu.pane_id, menu.block_idx),
+                );
+                actions_col = push_action(
+                    actions_col,
+                    icons::SCISSORS_SVG,
+                    Some(BLOCK_MENU_CUT_ID),
+                    "Cut",
+                    None,
+                    Message::BlockMenuCut(menu.pane_id, menu.block_idx),
+                );
+            }
+            if let super::ClipboardKind::Blocks { count } = self.clipboard.kind() {
+                let last_target = self
+                    .workspace
+                    .active_tab_of(menu.pane_id)
+                    .and_then(|e| self.tab_models.get(&e.tab_id))
+                    .and_then(|t| t.selected_blocks.last().copied())
+                    .unwrap_or(menu.block_idx);
+                let label = super::clipboard_state::block_action_below_label("Paste", count);
+                actions_col = push_action(
+                    actions_col,
+                    icons::PASTE_BLOCKS_BELOW_SVG,
+                    Some(BLOCK_MENU_PASTE_BELOW_ID),
+                    &label,
+                    None,
+                    Message::PasteBlocksBelow(menu.pane_id, last_target + 1),
+                );
+            }
+            if !is_sole_metadata {
+                actions_col = push_action(
+                    actions_col,
+                    icons::COPY_PLUS_SVG,
+                    Some(BLOCK_MENU_DUPLICATE_ID),
+                    "Duplicate",
+                    None,
+                    Message::BlockMenuDuplicate(menu.pane_id, menu.block_idx),
+                );
+            }
             actions_col = push_action(
                 actions_col,
-                icons::COPY_SVG,
-                Some(BLOCK_MENU_COPY_ID),
-                "Copy",
-                None,
-                Message::BlockMenuCopy(menu.pane_id, menu.block_idx),
-            );
-            actions_col = push_action(
-                actions_col,
-                icons::SCISSORS_SVG,
-                Some(BLOCK_MENU_CUT_ID),
-                "Cut",
-                None,
-                Message::BlockMenuCut(menu.pane_id, menu.block_idx),
-            );
+                icons::TRASH_SVG,
+                Some(BLOCK_MENU_DELETE_ID),
+                "Delete",
+                Some(p.spell_error),
+                Message::RequestDeleteBlocks(menu.pane_id, menu.block_idx),
+            )
+            .push(kit::hairline_h(p.border));
         }
-        if let super::ClipboardKind::Blocks { count } = self.clipboard.kind() {
-            let last_target = self
-                .workspace
-                .active_tab_of(menu.pane_id)
-                .and_then(|e| self.tab_models.get(&e.tab_id))
-                .and_then(|t| t.selected_blocks.last().copied())
-                .unwrap_or(menu.block_idx);
-            let label = super::clipboard_state::block_action_below_label("Paste", count);
-            actions_col = push_action(
-                actions_col,
-                icons::PASTE_BLOCKS_BELOW_SVG,
-                Some(BLOCK_MENU_PASTE_BELOW_ID),
-                &label,
-                None,
-                Message::PasteBlocksBelow(menu.pane_id, last_target + 1),
-            );
-        }
-        if !is_sole_metadata {
-            actions_col = push_action(
-                actions_col,
-                icons::COPY_PLUS_SVG,
-                Some(BLOCK_MENU_DUPLICATE_ID),
-                "Duplicate",
-                None,
-                Message::BlockMenuDuplicate(menu.pane_id, menu.block_idx),
-            );
-        }
-        actions_col = push_action(
-            actions_col,
-            icons::TRASH_SVG,
-            Some(BLOCK_MENU_DELETE_ID),
-            "Delete",
-            Some(p.spell_error),
-            Message::BlockMenuDelete(menu.pane_id, menu.block_idx),
-        )
-        .push(kit::hairline_h(p.border));
         if summary.show_dual_dialogue {
             actions_col = actions_col.push(block_sheet_icon_action(
                 icons::COLUMNS_2_SVG,
@@ -849,7 +822,7 @@ impl FolioApp {
             ));
         }
         for kind in BlockFlagKind::ALL {
-            let (_, trigger_id, _, _, _) = flag_menu_meta(kind);
+            let (_, trigger_id, _, _) = flag_menu_meta(kind);
             let flag = BlockFlags::from_kind(kind);
             let is_open = menu.open_submenu == Some(kind);
             actions_col = actions_col.push(kit::menu_submenu_row(
@@ -898,7 +871,7 @@ impl FolioApp {
         let pane_id = menu.pane_id;
         let block_idx = menu.block_idx;
         let flag = BlockFlags::from_kind(sub_kind);
-        let (slot, _, toggle_id, note_id, _) = flag_menu_meta(sub_kind);
+        let (slot, _, toggle_id, note_id) = flag_menu_meta(sub_kind);
         let note_count = summary.comment_counts[slot];
         let count_label = if note_count > 0 {
             note_count.to_string()
@@ -953,18 +926,23 @@ impl FolioApp {
         summary: BlockMenuViewSummary,
     ) -> Element<'a, Message> {
         let p = self.settings.theme.palette();
-        let (_, _, _, _, row_offset_y) = flag_menu_meta(sub_kind);
+        let (slot, _, _, _) = flag_menu_meta(sub_kind);
+        let bubble_has_actions = self.uses_active_block_handle() || menu.opened_from_bubble;
+        let is_sole_metadata =
+            summary.selected_count == 1 && summary.uniform_type == Some(BlockType::DocumentMetadata);
+        let top_actions_shift = if bubble_has_actions {
+            0.0
+        } else {
+            let base_rows = if is_sole_metadata { 1 } else { 4 };
+            let paste_row = usize::from(self.clipboard.kind().shows_paste_blocks_below());
+            (base_rows + paste_row) as f32 * 28.0 + 8.0
+        };
         let dual_shift = if summary.show_dual_dialogue { 28.0 } else { 0.0 };
         let multi_shift = if summary.selected_count > 1 { 28.0 } else { 0.0 };
-        let paste_shift = if self.clipboard.kind().shows_paste_blocks_below() {
-            28.0
-        } else {
-            0.0
-        };
         let top_pad = if self.responsive_metrics().is_short_height() {
             0.0
         } else {
-            row_offset_y + dual_shift + multi_shift + paste_shift
+            (slot as f32) * 28.0 + top_actions_shift + dual_shift + multi_shift
         };
         let sub_col = self.build_block_menu_flag_actions(menu, sub_kind, &summary);
         container(crate::motion_widgets::touch_opaque(

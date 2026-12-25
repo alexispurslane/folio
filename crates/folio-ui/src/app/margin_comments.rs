@@ -891,6 +891,7 @@ impl FolioApp {
             return Task::none();
         };
         let cur = tab.session.cursor;
+        tab.clear_block_selection();
         let doc_handle = tab.doc.clone();
         let (now_set, changed) = doc_handle.edit(EditOrigin::User, |doc| {
             let ver_before = doc.version();

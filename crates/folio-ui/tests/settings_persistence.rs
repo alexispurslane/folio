@@ -49,6 +49,7 @@ fn settings_default_to_cua_keymap_and_spellcheck_enabled() {
     assert!(!s.panels.outline_open);
     assert!(!s.panels.right_panel_open);
     assert!(!s.writing.reduce_motion);
+    assert!(s.confirmations.confirm_block_delete);
     assert_eq!(s.right_drawer_tab, RightDrawer::DocumentCitations);
     assert!(s.recent_files.is_empty());
     assert!(s.document_citations.is_empty());
@@ -99,6 +100,9 @@ fn settings_round_trip_every_field_through_json_file_atomically() {
             smart_quotes: false,
             autosave_enabled: false,
             reduce_motion: true,
+        },
+        confirmations: folio_ui::ConfirmationSettings {
+            confirm_block_delete: false,
         },
         integrations: IntegrationSettings {
             local_firefox_archive_enabled: true,

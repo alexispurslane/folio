@@ -1043,6 +1043,7 @@ fn assert_chrome_and_overlays_match(
         + usize::from(app.is_kill_ring_picker_open())
         + usize::from(app.is_command_palette_open())
         + usize::from(app.is_confirm_convert_to_metadata_open())
+        + usize::from(app.is_delete_blocks_confirm_open())
         + usize::from(app.is_unsaved_changes_dialog_open())
         + usize::from(app.is_publish_dialog_open())
         + usize::from(app.is_update_popover_open())
@@ -1050,7 +1051,7 @@ fn assert_chrome_and_overlays_match(
         + usize::from(app.is_block_export_menu_open());
     assert!(
         open_modals <= 1,
-        "step {step_idx} ({action:?}): multiple chrome modals/popovers open simultaneously (settings={}, file_menu={}, citation_editor={}, edit_entity={}, session_timer={}, kill_ring={}, command_palette={}, confirm_convert_metadata={}, unsaved={}, publish={}, update_popover={}, substack_wizard={}, block_export={})",
+        "step {step_idx} ({action:?}): multiple chrome modals/popovers open simultaneously (settings={}, file_menu={}, citation_editor={}, edit_entity={}, session_timer={}, kill_ring={}, command_palette={}, confirm_convert_metadata={}, confirm_delete_blocks={}, unsaved={}, publish={}, update_popover={}, substack_wizard={}, block_export={})",
         snap.overlays.settings_open,
         snap.overlays.file_menu_open,
         app.is_citation_editor_open(),
@@ -1059,6 +1060,7 @@ fn assert_chrome_and_overlays_match(
         app.is_kill_ring_picker_open(),
         app.is_command_palette_open(),
         app.is_confirm_convert_to_metadata_open(),
+        app.is_delete_blocks_confirm_open(),
         app.is_unsaved_changes_dialog_open(),
         app.is_publish_dialog_open(),
         app.is_update_popover_open(),
@@ -1105,18 +1107,7 @@ fn assert_chrome_and_overlays_match(
         None,
         "step {step_idx} ({action:?}): stale pending Emacs key prefix left after completed action"
     );
-    assert!(
-        !app.is_citation_editor_open(),
-        "step {step_idx} ({action:?}): CitationEditor modal leaked open across actions"
-    );
-    assert!(
-        !app.is_edit_entity_modal_open(),
-        "step {step_idx} ({action:?}): EditEntity modal leaked open across actions"
-    );
-    assert!(
-        !app.is_confirm_convert_to_metadata_open(),
-        "step {step_idx} ({action:?}): ConfirmConvertToMetadata popup leaked open across actions"
-    );
+    assert_no_leaked_ephemeral_modals(app, step_idx, action);
     assert_eq!(
         snap.recent_files, model.settings.recent_files,
         "step {step_idx} ({action:?}): recent_files"
@@ -1136,6 +1127,25 @@ fn assert_chrome_and_overlays_match(
     }
 
     assert_heading_and_metadata_match(app, model, ctx);
+}
+
+fn assert_no_leaked_ephemeral_modals(app: &FolioApp, step_idx: usize, action: &UiAction) {
+    assert!(
+        !app.is_citation_editor_open(),
+        "step {step_idx} ({action:?}): CitationEditor modal leaked open across actions"
+    );
+    assert!(
+        !app.is_edit_entity_modal_open(),
+        "step {step_idx} ({action:?}): EditEntity modal leaked open across actions"
+    );
+    assert!(
+        !app.is_confirm_convert_to_metadata_open(),
+        "step {step_idx} ({action:?}): ConfirmConvertToMetadata popup leaked open across actions"
+    );
+    assert!(
+        !app.is_delete_blocks_confirm_open(),
+        "step {step_idx} ({action:?}): ConfirmDeleteBlocks modal leaked open across actions"
+    );
 }
 
 fn assert_outline_headings_match(

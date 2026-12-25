@@ -31,9 +31,8 @@ pub use bubbles::{
     BLOCK_BUBBLE_PASTE_BELOW_ID, BLOCK_BUBBLE_PASTE_INLINE_ID, BUBBLE_ICON_BTN_H_PX,
     BUBBLE_ICON_BTN_W_PX, BUBBLE_ICON_SIZE_PX, BlockActionBubbleSpec, BlockBubbleFootprint,
     BlockBubblePasteAction, BlockBubblePasteFootprint, BlockBubbleSelectionActions,
-    BlockBubbleSelectionBadge, BlockBubbleSelectionFootprint, FLOATING_BUBBLE_HEIGHT_PX,
-    block_action_bubble, block_action_bubble_size, bubble_divider, bubble_icon_button,
-    bubble_svg_button, floating_action_bubble,
+    FLOATING_BUBBLE_HEIGHT_PX, block_action_bubble, block_action_bubble_size, bubble_divider,
+    bubble_icon_button, bubble_svg_button, floating_action_bubble, paste_blocks_badge_label,
 };
 
 pub use buttons::{

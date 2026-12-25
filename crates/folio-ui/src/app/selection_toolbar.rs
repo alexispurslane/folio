@@ -3,7 +3,7 @@
 
 use super::{ActiveOverlay, FolioApp, Message};
 use crate::PANE_HEADER_SLOT_HEIGHT_PX;
-use crate::doc_widget::{DocumentSignal, LiveTabModel, UnclampedPin};
+use crate::doc_widget::{LiveTabModel, UnclampedPin};
 use crate::icons;
 use crate::kit;
 use crate::workspace::PaneId;
@@ -20,9 +20,6 @@ pub const MULTI_BLOCK_SELECTION_PILL_ID: &str = "multi-block-selection-pill";
 
 /// Iced widget ID for the drag gripper (`⋮⋮`) inside the compact multi-block selection pill.
 pub const MULTI_BLOCK_GRIPPER_ID: &str = "multi-block-drag-gripper";
-
-/// Iced widget ID for the `N blocks ▾` button that opens `BlockMenu` from the multi-block pill.
-pub const MULTI_BLOCK_MENU_BUTTON_ID: &str = "multi-block-menu-button";
 
 /// Iced widget ID for the Copy button inside the floating selection toolbar.
 pub const SELECTION_COPY_BUTTON_ID: &str = "selection-copy-button";
@@ -87,7 +84,6 @@ pub(super) struct MultiBlockPillInfo {
     pub(super) pane_id: PaneId,
     pub(super) anchor_block: usize,
     pub(super) last_block: usize,
-    pub(super) selected_count: usize,
     pub(super) is_sole_metadata: bool,
     /// Pane-local anchor rectangle of the first visible selected block.
     pub(super) local_anchor: Rect,
@@ -172,7 +168,6 @@ impl FolioApp {
             pane_id,
             anchor_block: first_block,
             last_block,
-            selected_count,
             is_sole_metadata,
             local_anchor,
             origin_x,
@@ -187,32 +182,24 @@ impl FolioApp {
         info: &MultiBlockPillInfo,
     ) -> Element<'a, Message> {
         let p = self.settings.theme.palette();
-        let label = if info.selected_count == 1 {
-            "1 block".to_owned()
-        } else {
-            format!("{} blocks", info.selected_count)
-        };
         let insert_at = info.last_block + 1;
-        let show_paste_blocks = self.clipboard.kind().shows_paste_blocks_below();
-        let (paste_footprint, paste_action) = if show_paste_blocks {
-            (
-                kit::BlockBubblePasteFootprint::BlocksBelow,
-                kit::BlockBubblePasteAction::BlocksBelow(Message::PasteBlocksBelow(
-                    info.pane_id,
-                    insert_at,
-                )),
-            )
-        } else {
-            (
-                kit::BlockBubblePasteFootprint::None,
-                kit::BlockBubblePasteAction::None,
-            )
-        };
+        let (paste_footprint, paste_action) =
+            if let super::ClipboardKind::Blocks { count } = self.clipboard.kind() {
+                (
+                    kit::BlockBubblePasteFootprint::BlocksBelow { count },
+                    kit::BlockBubblePasteAction::BlocksBelow {
+                        count,
+                        on_press: Message::PasteBlocksBelow(info.pane_id, insert_at),
+                    },
+                )
+            } else {
+                (
+                    kit::BlockBubblePasteFootprint::None,
+                    kit::BlockBubblePasteAction::None,
+                )
+            };
         let bubble_sz = kit::block_action_bubble_size(kit::BlockBubbleFootprint {
-            selection: kit::BlockBubbleSelectionFootprint::WholeBlockSelection {
-                badge_chars: label.len(),
-                has_copy_cut_duplicate: !info.is_sole_metadata,
-            },
+            has_copy_cut_duplicate: !info.is_sole_metadata,
             paste: paste_footprint,
         });
 
@@ -230,14 +217,6 @@ impl FolioApp {
                 bubble_id: MULTI_BLOCK_SELECTION_PILL_ID,
                 gripper_id: MULTI_BLOCK_GRIPPER_ID,
                 insert_id: crate::BLOCK_INSERT_BOTTOM_BUTTON_ID,
-                selection_badge: Some(kit::BlockBubbleSelectionBadge {
-                    id: MULTI_BLOCK_MENU_BUTTON_ID,
-                    label,
-                    on_press: Message::Document(DocumentSignal::BlockSelectionMenuRequested {
-                        pane_id: info.pane_id.0,
-                        anchor_block: info.anchor_block,
-                    }),
-                }),
                 on_gripper_press: Message::BlockGripperPress(
                     info.pane_id,
                     info.anchor_block,
@@ -245,14 +224,14 @@ impl FolioApp {
                     local_menu_y,
                 ),
                 on_gripper_release: Message::BlockDragRelease,
-                selection_actions: Some(kit::BlockBubbleSelectionActions {
+                selection_actions: kit::BlockBubbleSelectionActions {
                     copy_cut_duplicate: (!info.is_sole_metadata).then_some((
                         Message::BlockMenuCopy(info.pane_id, info.anchor_block),
                         Message::BlockMenuCut(info.pane_id, info.anchor_block),
                         Message::BlockMenuDuplicate(info.pane_id, info.anchor_block),
                     )),
-                    on_delete: Message::BlockMenuDelete(info.pane_id, info.anchor_block),
-                }),
+                    on_delete: Message::RequestDeleteBlocks(info.pane_id, info.anchor_block),
+                },
                 paste_action,
                 on_insert_below: Message::OpenInsertPicker(
                     info.pane_id,
@@ -426,7 +405,7 @@ impl FolioApp {
         let Some(tab) = self.active_tab_model_mut() else {
             return false;
         };
-        if tab.session.selection().is_some() {
+        if tab.session.selection().is_some() || !tab.selected_blocks.is_empty() {
             return false;
         }
         let cursor = tab.session.cursor;
@@ -512,6 +491,41 @@ impl FolioApp {
             .is_some_and(|tab| tab.session.selection().is_some());
         if has_selection || self.select_caret_word_if_unselected() {
             return self.update_selection_format(SelectionFormatAction::Toggle(kind));
+        }
+        let sole_selected_block = self.active_tab_model().and_then(|tab| {
+            (tab.selected_blocks.len() == 1)
+                .then(|| tab.selected_blocks.iter().next().copied())
+                .flatten()
+        });
+        if let Some(block_idx) = sole_selected_block {
+            let mut flashed = false;
+            let edit_task = self.edit_pane_doc_and_refresh(pane_id, |tab, doc| {
+                if block_idx >= doc.block_count()
+                    || !doc.block(block_idx).data.supports_inline_markdown()
+                {
+                    return;
+                }
+                let len = doc.block_text_len(block_idx);
+                if len == 0 {
+                    return;
+                }
+                let sel = DocPos::new(block_idx, 0)..DocPos::new(block_idx, len);
+                let (_, new_sel) = doc.toggle_inline_format(sel, kind, tab.session.cursor);
+                tab.session.clear_selection();
+                tab.session.cursor = new_sel.end;
+                flashed = true;
+            });
+            if flashed {
+                self.motion.trigger_range_flash(
+                    pane_id.0,
+                    crate::render_list::FlashScope::WholeBlocks {
+                        first_block: block_idx,
+                        last_block: block_idx,
+                    },
+                    crate::render_list::FlashKind::ActionChange,
+                );
+            }
+            return edit_task;
         }
         let (open, close) = kind.delimiters();
         self.edit_pane_doc_and_refresh(pane_id, |tab, doc| {

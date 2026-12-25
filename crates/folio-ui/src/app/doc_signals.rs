@@ -983,6 +983,7 @@ impl FolioApp {
             .map(|br| ((br.x - 4.0).max(44.0), br.grip_y.max(16.0)))
             .unwrap_or((120.0, 120.0));
         let selected = self.initial_block_menu_selected(pid, anchor_block);
+        let opened_from_bubble = self.block_bubble_exposes_actions(pid);
         self.open_overlay(ActiveOverlay::BlockMenu(BlockMenuState {
             pane_id: pid,
             block_idx: anchor_block,
@@ -991,6 +992,7 @@ impl FolioApp {
             query: String::new(),
             selected,
             open_submenu: None,
+            opened_from_bubble,
         }));
         self.focus_popup_input_for_pointer(crate::block_picker::BLOCK_MENU_SEARCH_ID)
     }

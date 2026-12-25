@@ -132,6 +132,7 @@ pub enum Message {
     SetSpellcheck(bool),
     SetSmartQuotes(bool),
     SetAutosave(bool),
+    SetConfirmBlockDelete(bool),
     SetReduceMotion(bool),
     AutosaveTick,
     RequestQuit,
@@ -221,6 +222,10 @@ pub enum Message {
     BlockMenuCut(PaneId, usize),
     BlockMenuDuplicate(PaneId, usize),
     BlockMenuDelete(PaneId, usize),
+    RequestDeleteBlocks(PaneId, usize),
+    ToggleDeleteBlocksDontAskAgain(bool),
+    ConfirmDeleteBlocks,
+    CancelDeleteBlocks,
     ToggleDualDialogue(usize),
     AddAltLine(usize),
     CycleAltLine {

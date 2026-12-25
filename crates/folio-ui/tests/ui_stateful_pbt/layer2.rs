@@ -23,17 +23,21 @@ use folio_typo::AlignmentMode;
 use folio_ui::app::{
     ATPROTO_HANDLE_INPUT_ID, ATPROTO_LEGACY_SUBMIT_ID, ATPROTO_OAUTH_START_ID,
     ATPROTO_PASSWORD_INPUT_ID, ATPROTO_SIGNIN_CANCEL_ID, ATPROTO_TOGGLE_LEGACY_MODE_ID,
-    AUTOCOMPLETE_POPUP_ID, BLOCK_EXPORT_DROPDOWN_ID, BLOCK_EXPORT_TRIGGER_ID,
+    AUTOCOMPLETE_POPUP_ID, BLOCK_EXPORT_DROPDOWN_ID, BLOCK_EXPORT_TRIGGER_ID, BLOCK_MENU_COPY_ID,
+    BLOCK_MENU_CUT_ID, BLOCK_MENU_DELETE_ID, BLOCK_MENU_DUPLICATE_ID,
     BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID, BLOCK_MENU_EDIT_TODO_NOTE_ID, BLOCK_MENU_FLAG_CRITIQUE_ID,
-    BLOCK_MENU_FLAG_TODO_ID, BLOCK_MENU_TOGGLE_CRITIQUE_ID, BLOCK_MENU_TOGGLE_TODO_ID,
-    BlockFlagAction, EDIT_ENTITY_MODAL_ID, ENTITIES_ADD_BTN_ID, ENTITIES_FILTER_ALL_ID,
+    BLOCK_MENU_FLAG_TODO_ID, BLOCK_MENU_PASTE_BELOW_ID, BLOCK_MENU_TOGGLE_CRITIQUE_ID,
+    BLOCK_MENU_TOGGLE_TODO_ID, BlockFlagAction, CONFIRM_DELETE_BLOCKS_CANCEL_ID,
+    CONFIRM_DELETE_BLOCKS_CONFIRM_ID, CONFIRM_DELETE_BLOCKS_DONT_ASK_ID,
+    CONFIRM_DELETE_BLOCKS_MODAL_ID, EDIT_ENTITY_MODAL_ID, ENTITIES_ADD_BTN_ID, ENTITIES_FILTER_ALL_ID,
     ENTITIES_FILTER_CHARACTERS_ID, ENTITIES_FILTER_CONCEPTS_ID, ENTITIES_FILTER_LOCATIONS_ID,
     ENTITIES_FILTER_TERMS_ID, ENTITIES_SCRIPT_TIMING_ID, EXTERNAL_DISK_CONFLICT_BANNER_ID,
     EXTERNAL_DISK_CONFLICT_KEEP_ID, EXTERNAL_DISK_CONFLICT_RELOAD_ID, FOCUS_FILTER_BAR_ID,
     FOCUS_FILTER_CLEAR_ID, FOCUS_FILTER_NEXT_ID, FileMenuSubmenu, FolioApp, LeftDrawer,
     MARGIN_COMMENT_AUTHOR_ID, MARGIN_COMMENT_EDITOR_ID, MARGIN_COMMENT_INPUT_ID, METADATA_CARD_ID,
     METADATA_FIELD_ABSTRACT_ID, METADATA_FIELD_AFFILIATION_ID, METADATA_FIELD_CONTACT_ID,
-    METADATA_FIELD_CREDIT_ID, METADATA_FIELD_DRAFT_ID, METADATA_TOGGLE_SECONDARY_ID, Message,
+    METADATA_FIELD_CREDIT_ID, METADATA_FIELD_DRAFT_ID, METADATA_TOGGLE_SECONDARY_ID,
+    MULTI_BLOCK_GRIPPER_ID, MULTI_BLOCK_SELECTION_PILL_ID, Message,
     PUBLISH_CANCEL_ID, PUBLISH_CLOSE_ID, PUBLISH_DESCRIPTION_INPUT_ID, PUBLISH_DIALOG_ID,
     PUBLISH_REFRESH_PUBLICATIONS_ID, PUBLISH_SUBMIT_ID, PUBLISH_SUBSTACK_NOTICE_ID,
     PUBLISH_TITLE_INPUT_ID, RIGHT_TAB_ENTITIES_ID, RightDrawer, SEARCH_BLOCK_SCOPE_TRIGGER_ID,
@@ -44,7 +48,7 @@ use folio_ui::app::{
     SESSION_TIMER_PRESET_25_ID, SESSION_TIMER_RESET_ID, SESSION_TIMER_START_PAUSE_ID,
     SESSION_TIMER_TARGET_INPUT_ID, SESSION_TIMER_TARGET_WORDS_ID, SETTINGS_ATPROTO_CHECKBOX_ID,
     SETTINGS_ATPROTO_DISCONNECT_ID, SETTINGS_ATPROTO_SIGNIN_ID, SETTINGS_AUTO_UPDATE_CHECKBOX_ID,
-    SETTINGS_FIREFOX_DISCONNECT_ID, SETTINGS_FIREFOX_SIGNIN_ID, SETTINGS_FIREFOX_SYNC_CHECKBOX_ID,
+    SETTINGS_CONFIRM_BLOCK_DELETE_ID, SETTINGS_FIREFOX_DISCONNECT_ID, SETTINGS_FIREFOX_SIGNIN_ID, SETTINGS_FIREFOX_SYNC_CHECKBOX_ID,
     SETTINGS_LOCAL_CHROME_CHECKBOX_ID, SETTINGS_LOCAL_FIREFOX_CHECKBOX_ID,
     SETTINGS_NAV_INTEGRATIONS_ID, SETTINGS_NAV_UPDATES_ID, SETTINGS_REDUCE_MOTION_ID,
     SETTINGS_SUBSTACK_ADD_ID, SETTINGS_SUBSTACK_CHECKBOX_ID, SETTINGS_SUBSTACK_CONNECT_ID,
@@ -63,7 +67,14 @@ use folio_ui::app::{
     transclusion_change_button_id,
 };
 use folio_ui::block_picker::BLOCK_PICKER_GROUP_SCRIPT_ID;
-use folio_ui::{DocumentSignal, PaneId, PaneRect, PaperTheme, VisibleBlockRect, VisibleLinkRect};
+use folio_ui::kit::{
+    BLOCK_BUBBLE_COPY_ID, BLOCK_BUBBLE_CUT_ID, BLOCK_BUBBLE_DELETE_ID, BLOCK_BUBBLE_DUPLICATE_ID,
+    BLOCK_BUBBLE_PASTE_BELOW_ID,
+};
+use folio_ui::{
+    BLOCK_INSERT_BOTTOM_BUTTON_ID, DocumentSignal, PaneId, PaneRect, PaperTheme, VisibleBlockRect,
+    VisibleLinkRect,
+};
 use iced::{Event, Point, Rectangle, Settings as IcedSettings, Size, keyboard, mouse};
 use iced_test::Simulator;
 use proptest::prelude::*;
@@ -163,6 +174,10 @@ enum ViewInteraction {
         reload: bool,
     },
     TouchControlsAndCanvas,
+    UnifiedBlockBubbleAndDeleteConfirm {
+        confirm_delete: bool,
+        dont_ask_again: bool,
+    },
     PressEscapeKey,
 }
 
@@ -183,7 +198,7 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
         ]
         .prop_map(ViewInteraction::OpenSettingsAndClickNav),
         1 => (0usize..9).prop_map(ViewInteraction::ClickTypographyControl),
-        2 => (0usize..9).prop_map(ViewInteraction::ClickWritingControl),
+        2 => (0usize..10).prop_map(ViewInteraction::ClickWritingControl),
         1 => arb_placement().prop_map(ViewInteraction::ClickCitationsDefaultPlacement),
         3 => (
             0usize..4,
@@ -276,6 +291,12 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
             ViewInteraction::ExerciseExternalDiskConflictBanner { reload }
         }),
         2 => Just(ViewInteraction::TouchControlsAndCanvas),
+        2 => (any::<bool>(), any::<bool>()).prop_map(|(confirm_delete, dont_ask_again)| {
+            ViewInteraction::UnifiedBlockBubbleAndDeleteConfirm {
+                confirm_delete,
+                dont_ask_again,
+            }
+        }),
         1 => Just(ViewInteraction::PressEscapeKey),
     ]
 }
@@ -557,6 +578,7 @@ fn has_any_open_overlay_for_dismiss(app: &FolioApp) -> bool {
         || app.is_kill_ring_picker_open()
         || app.is_context_menu_open()
         || app.is_confirm_convert_to_metadata_open()
+        || app.is_delete_blocks_confirm_open()
         || app.is_block_export_menu_open()
         || app.active_unicode_picker_snapshot().is_some()
         || app.active_autocomplete_snapshot().is_some()
@@ -1396,7 +1418,7 @@ fn run_settings_control_interaction(
         ViewInteraction::ClickWritingControl(choice) => {
             open_settings_tab_via_ui(app, SettingsTab::Writing);
             let before = app.inspect_ui_state().persisted_settings;
-            match choice % 9 {
+            match choice % 10 {
                 0 => {
                     select_dropdown_option_through_view(
                         app,
@@ -1454,6 +1476,13 @@ fn run_settings_control_interaction(
                     assert_eq!(
                         app.settings.writing.autosave_enabled,
                         !before.writing.autosave_enabled
+                    );
+                }
+                9 => {
+                    click_id_through_view(app, SETTINGS_CONFIRM_BLOCK_DELETE_ID).unwrap();
+                    assert_eq!(
+                        app.settings.confirmations.confirm_block_delete,
+                        !before.confirmations.confirm_block_delete
                     );
                 }
                 _ => {
@@ -1763,6 +1792,17 @@ fn run_sidebar_and_editor_interaction(
         }
         ViewInteraction::TouchControlsAndCanvas => {
             run_touch_controls_and_canvas_interaction(app, step);
+        }
+        ViewInteraction::UnifiedBlockBubbleAndDeleteConfirm {
+            confirm_delete,
+            dont_ask_again,
+        } => {
+            run_unified_block_bubble_and_delete_confirm(
+                app,
+                step,
+                *confirm_delete,
+                *dont_ask_again,
+            );
         }
         ViewInteraction::PressEscapeKey => {
             let had_file_menu = app.inspect_ui_state().overlays.file_menu_open;
@@ -2734,6 +2774,7 @@ fn dispatch_view_interaction(
         | ViewInteraction::OpenCommandPaletteAndRun { .. }
         | ViewInteraction::EditActiveDocAndVerifyView(_)
         | ViewInteraction::TouchControlsAndCanvas
+        | ViewInteraction::UnifiedBlockBubbleAndDeleteConfirm { .. }
         | ViewInteraction::PressEscapeKey => {
             run_sidebar_and_editor_interaction(app, step, interaction);
         }
@@ -5938,6 +5979,239 @@ fn layer2_touch_controls_and_canvas_works_in_three_way_stacked_split() {
             zone: SimDropZone::Bottom,
         },
         ViewInteraction::TouchControlsAndCanvas,
+    ];
+    replay_layer2_interactions(&interactions);
+}
+
+fn drag_select_single_visible_block_in_layer2(
+    app: &mut FolioApp,
+    pid: PaneId,
+    vp: Size,
+    block_idx: usize,
+) {
+    let _ = app.update(Message::JumpToBlock(block_idx));
+    // First pump converges newly inserted / transcluded block heights in DocumentBuffer;
+    // second render reads exact post-convergence block_rects matching hit_test_pos_in_tab.
+    let _ = app.pump_focused_pane_frame(vp.width, vp.height);
+    let _ = app.update(Message::JumpToBlock(block_idx));
+    let _ = app.pump_focused_pane_frame(vp.width, vp.height);
+    let frame = app
+        .render_pane_frame(pid, vp.width, vp.height)
+        .expect("render pane frame for single-block drag");
+    let br = frame
+        .block_rects
+        .iter()
+        .copied()
+        .find(|r| r.block_idx == block_idx)
+        .unwrap_or_else(|| panic!("expected visible block {block_idx} after JumpToBlock"));
+    let start_y = (br.y + 4.0).clamp(18.0, (vp.height - 18.0).max(18.0));
+    let end_y = (br.y + br.height - 4.0).clamp(start_y, (vp.height - 18.0).max(start_y));
+    let _ = app.update(Message::Document(DocumentSignal::LeftPressed {
+        pane_id: pid.0,
+        local_x: br.x,
+        local_y: start_y,
+        viewport_width: vp.width,
+    }));
+    let _ = app.update(Message::Document(DocumentSignal::PointerDragged {
+        pane_id: pid.0,
+        local_x: br.x + br.width - 2.0,
+        local_y: end_y,
+        viewport_width: vp.width,
+        viewport_height: vp.height,
+        window_pos: Point::new(br.x + br.width - 2.0, end_y + 40.0),
+    }));
+    let _ = app.update(Message::Document(DocumentSignal::LeftReleased {
+        pane_id: pid.0,
+    }));
+    let _ = app.pump_focused_pane_frame(vp.width, vp.height);
+}
+
+fn assert_ids_in_viewport(app: &FolioApp, step: usize, ids: &[&'static str]) {
+    let mut sim = build_sim(app);
+    for &id in ids {
+        let bounds = sim
+            .find(iced_test::selector::id(id))
+            .unwrap_or_else(|e| panic!("step {step}: missing {id:?}: {e:?}"))
+            .bounds();
+        assert!(
+            bounds.x >= 0.0
+                && bounds.y >= 0.0
+                && bounds.x + bounds.width <= SIM_VIEWPORT.width + 1.0
+                && bounds.y + bounds.height <= SIM_VIEWPORT.height + 1.0,
+            "step {step}: control {id:?} clipped outside viewport: {bounds:?}"
+        );
+    }
+}
+
+fn verify_bubble_b_controls_and_menu_dedup(
+    app: &mut FolioApp,
+    step: usize,
+    pid: PaneId,
+    vp: Size,
+    insert_idx: usize,
+) {
+    drag_select_single_visible_block_in_layer2(app, pid, vp, insert_idx);
+    assert_eq!(
+        app.active_selected_block_count(),
+        1,
+        "step {step}: full text drag of 1 block must promote to whole-block selection"
+    );
+    assert_ids_in_viewport(
+        app,
+        step,
+        &[
+            MULTI_BLOCK_SELECTION_PILL_ID,
+            MULTI_BLOCK_GRIPPER_ID,
+            BLOCK_BUBBLE_COPY_ID,
+            BLOCK_BUBBLE_CUT_ID,
+            BLOCK_BUBBLE_DUPLICATE_ID,
+            BLOCK_BUBBLE_DELETE_ID,
+            BLOCK_INSERT_BOTTOM_BUTTON_ID,
+        ],
+    );
+    assert!(
+        build_sim(app).find("1 block").is_err(),
+        "step {step}: Bubble B must not render the removed '1 block' badge"
+    );
+
+    click_id_through_view(app, BLOCK_BUBBLE_COPY_ID).expect("click Bubble B Copy");
+    drag_select_single_visible_block_in_layer2(app, pid, vp, insert_idx);
+    {
+        let mut sim = build_sim(app);
+        assert!(sim.find(iced_test::selector::id(BLOCK_BUBBLE_PASTE_BELOW_ID)).is_ok());
+        assert!(sim.find("1").is_ok(), "step {step}: Paste blocks below must show badge '1'");
+    }
+    let grip_pt = build_sim(app)
+        .find(iced_test::selector::id(MULTI_BLOCK_GRIPPER_ID))
+        .expect("Bubble B gripper")
+        .bounds()
+        .center();
+    let grip_msgs: Vec<Message> = {
+        let mut sim = build_sim(app);
+        sim.point_at(grip_pt);
+        let _ = sim.simulate(iced_test::simulator::click());
+        sim.into_messages().collect()
+    };
+    apply_messages(app, grip_msgs);
+    {
+        let mut sim = build_sim(app);
+        assert!(sim.find(iced_test::selector::id(BLOCK_MENU_FLAG_TODO_ID)).is_ok());
+        assert!(sim.find("Turn into").is_ok());
+        for dup in [
+            BLOCK_MENU_COPY_ID,
+            BLOCK_MENU_CUT_ID,
+            BLOCK_MENU_DUPLICATE_ID,
+            BLOCK_MENU_DELETE_ID,
+            BLOCK_MENU_PASTE_BELOW_ID,
+        ] {
+            assert!(
+                sim.find(iced_test::selector::id(dup)).is_err(),
+                "step {step}: BlockMenu opened from Bubble B must omit duplicate button {dup:?}"
+            );
+        }
+    }
+    dismiss_overlays_via_ui(app);
+}
+
+fn exercise_delete_confirm_flow(
+    app: &mut FolioApp,
+    step: usize,
+    count_before_delete: usize,
+    confirm_delete: bool,
+    dont_ask_again: bool,
+) {
+    let confirm_enabled = app.settings.confirmations.confirm_block_delete;
+    click_id_through_view(app, BLOCK_BUBBLE_DELETE_ID).expect("click Bubble B Delete");
+    if !confirm_enabled {
+        assert!(!app.is_delete_blocks_confirm_open());
+        assert_eq!(app.inspect_ui_state().active_doc_blocks.len(), count_before_delete - 1);
+        return;
+    }
+    assert!(app.is_delete_blocks_confirm_open());
+    assert!(build_sim(app).find("Delete block?").is_ok());
+    assert_ids_in_viewport(
+        app,
+        step,
+        &[
+            CONFIRM_DELETE_BLOCKS_MODAL_ID,
+            CONFIRM_DELETE_BLOCKS_DONT_ASK_ID,
+            CONFIRM_DELETE_BLOCKS_CANCEL_ID,
+            CONFIRM_DELETE_BLOCKS_CONFIRM_ID,
+        ],
+    );
+    if dont_ask_again {
+        click_id_through_view(app, CONFIRM_DELETE_BLOCKS_DONT_ASK_ID)
+            .expect("check Don't ask again");
+    }
+    if confirm_delete {
+        click_id_through_view(app, CONFIRM_DELETE_BLOCKS_CONFIRM_ID)
+            .expect("confirm block delete");
+        assert!(!app.is_delete_blocks_confirm_open());
+        assert_eq!(app.inspect_ui_state().active_doc_blocks.len(), count_before_delete - 1);
+        assert_eq!(app.settings.confirmations.confirm_block_delete, !dont_ask_again);
+    } else {
+        click_id_through_view(app, CONFIRM_DELETE_BLOCKS_CANCEL_ID).expect("cancel block delete");
+        assert!(!app.is_delete_blocks_confirm_open());
+        assert_eq!(app.inspect_ui_state().active_doc_blocks.len(), count_before_delete);
+        assert_eq!(app.active_selected_block_count(), 1);
+        assert!(app.settings.confirmations.confirm_block_delete);
+    }
+}
+
+fn run_unified_block_bubble_and_delete_confirm(
+    app: &mut FolioApp,
+    step: usize,
+    confirm_delete: bool,
+    dont_ask_again: bool,
+) {
+    dismiss_overlays_via_ui(app);
+    let (pid, cb) = ensure_wide_focused_canvas_for_popup(app);
+    if cb.width < 260.0 || cb.height < 120.0 {
+        return;
+    }
+    let vp = Size::new(cb.width, cb.height);
+    let prev_keymap = app.settings.keymap_mode;
+    if prev_keymap == KeymapMode::WordStar {
+        let _ = app.update(Message::SetKeymap(KeymapMode::Cua));
+    }
+
+    let insert_at = app.inspect_ui_state().active_doc_blocks.len();
+    let _ = app.update(Message::InsertBlockType(pid, insert_at, BlockType::Text));
+    let insert_idx = app
+        .active_tab_cursor_and_mark()
+        .map_or(insert_at, |(c, _)| c.block);
+    app.type_in_block_at(insert_idx, 0, "Unified bubble target block");
+    let count_before_delete = app.inspect_ui_state().active_doc_blocks.len();
+
+    verify_bubble_b_controls_and_menu_dedup(app, step, pid, vp, insert_idx);
+    drag_select_single_visible_block_in_layer2(app, pid, vp, insert_idx);
+    exercise_delete_confirm_flow(app, step, count_before_delete, confirm_delete, dont_ask_again);
+
+    if prev_keymap == KeymapMode::WordStar {
+        let _ = app.update(Message::SetKeymap(KeymapMode::WordStar));
+    }
+}
+
+#[test]
+fn layer2_unified_block_bubble_and_delete_confirm_flows() {
+    let interactions = vec![
+        ViewInteraction::UnifiedBlockBubbleAndDeleteConfirm {
+            confirm_delete: false,
+            dont_ask_again: false,
+        },
+        ViewInteraction::UnifiedBlockBubbleAndDeleteConfirm {
+            confirm_delete: true,
+            dont_ask_again: true,
+        },
+        ViewInteraction::UnifiedBlockBubbleAndDeleteConfirm {
+            confirm_delete: true,
+            dont_ask_again: false,
+        },
+        ViewInteraction::ClickWritingControl(9),
+        ViewInteraction::UnifiedBlockBubbleAndDeleteConfirm {
+            confirm_delete: true,
+            dont_ask_again: false,
+        },
     ];
     replay_layer2_interactions(&interactions);
 }

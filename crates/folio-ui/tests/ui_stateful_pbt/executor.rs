@@ -2319,6 +2319,10 @@ fn execute_typo_mutation(
             sub_driver.borrow_mut().sync_and_settle_autosave(app);
             model.set_autosave_enabled(v);
         }
+        TypoMutation::ConfirmBlockDelete(v) => {
+            let _ = app.update(Message::SetConfirmBlockDelete(v));
+            model.settings.confirmations.confirm_block_delete = v;
+        }
         TypoMutation::ReduceMotion(v) => {
             let _ = app.update(Message::SetReduceMotion(v));
             model.settings.writing.reduce_motion = v;
@@ -3235,6 +3239,7 @@ fn execute_hover_link_action(app: &mut FolioApp, choice: Option<usize>) {
         || app.is_kill_ring_picker_open()
         || app.is_command_palette_open()
         || app.is_confirm_convert_to_metadata_open()
+        || app.is_delete_blocks_confirm_open()
         || app.is_unsaved_changes_dialog_open()
         || app.is_publish_dialog_open()
         || app.is_update_popover_open()

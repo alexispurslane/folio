@@ -439,12 +439,8 @@ pub fn sync_whole_block_selection_promotion(
         selected_blocks.clear();
         return;
     }
-    match crate::doc_widget::classify_selection_range(
-        sel.start,
-        sel.end,
-        crate::doc_widget::BlockPromotionScope::SingleOrMultiBlock,
-        |b| doc.block_text_len(b),
-    ) {
+    match crate::doc_widget::classify_selection_range(sel.start, sel.end, |b| doc.block_text_len(b))
+    {
         crate::doc_widget::SelectionRangeOutcome::WholeBlocks { first, last, .. } => {
             selected_blocks.clear();
             for idx in first..=last {

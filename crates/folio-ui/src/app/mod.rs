@@ -80,7 +80,9 @@ pub use boot::{CliAction, cli_usage, parse_cli_args, run, run_with_paths};
 pub use clipboard_state::{ClipboardKind, ClipboardTracker, block_type_accepts_inline_paste};
 pub(crate) use clipboard_state::capture_blocks_from_doc;
 pub use close_confirm_ops::{
-    PendingCloseAction, SaveAsPickerOverride, UNSAVED_CHANGES_DIALOG_ID, UNSAVED_DIALOG_CANCEL_ID,
+    CONFIRM_DELETE_BLOCKS_CANCEL_ID, CONFIRM_DELETE_BLOCKS_CONFIRM_ID,
+    CONFIRM_DELETE_BLOCKS_DONT_ASK_ID, CONFIRM_DELETE_BLOCKS_MODAL_ID, PendingCloseAction,
+    SaveAsPickerOverride, UNSAVED_CHANGES_DIALOG_ID, UNSAVED_DIALOG_CANCEL_ID,
     UNSAVED_DIALOG_DISCARD_ID, UNSAVED_DIALOG_SAVE_ID, UnsavedChangesDialogState,
     UnsavedDialogAction, UnsavedDocSummary,
 };
@@ -182,11 +184,11 @@ pub use entities_inspector::{
 pub use search_ops::{SearchPanelMode, SearchPanelState};
 pub use search_view::{SEARCH_BLOCK_SCOPE_TRIGGER_ID, SearchScopeChoice};
 pub use selection_toolbar::{
-    MULTI_BLOCK_GRIPPER_ID, MULTI_BLOCK_MENU_BUTTON_ID, MULTI_BLOCK_SELECTION_PILL_ID,
-    SELECTION_BOLD_BUTTON_ID, SELECTION_COPY_BUTTON_ID, SELECTION_CUT_BUTTON_ID,
-    SELECTION_ITALIC_BUTTON_ID, SELECTION_LINK_BUTTON_ID, SELECTION_LINK_INPUT_ID,
-    SELECTION_PASTE_BUTTON_ID, SELECTION_STRIKE_BUTTON_ID, SELECTION_TOOLBAR_ID,
-    SELECTION_UNDERLINE_BUTTON_ID, SELECTION_UNLINK_BUTTON_ID, SelectionFormatAction,
+    MULTI_BLOCK_GRIPPER_ID, MULTI_BLOCK_SELECTION_PILL_ID, SELECTION_BOLD_BUTTON_ID,
+    SELECTION_COPY_BUTTON_ID, SELECTION_CUT_BUTTON_ID, SELECTION_ITALIC_BUTTON_ID,
+    SELECTION_LINK_BUTTON_ID, SELECTION_LINK_INPUT_ID, SELECTION_PASTE_BUTTON_ID,
+    SELECTION_STRIKE_BUTTON_ID, SELECTION_TOOLBAR_ID, SELECTION_UNDERLINE_BUTTON_ID,
+    SELECTION_UNLINK_BUTTON_ID, SelectionFormatAction,
 };
 pub use session_timer::{
     SESSION_TIMER_CUSTOM_APPLY_ID, SESSION_TIMER_CUSTOM_INPUT_ID, SESSION_TIMER_POPOVER_ID,
@@ -199,7 +201,7 @@ pub use session_timer::{
 pub use settings_integrations_view::SETTINGS_FIREFOX_STATUS_ID;
 pub use settings_view::{
     AlignmentChoice, FocusDimmingChoice, FontChoice, HeadingAlignmentChoice, KeymapChoice,
-    PlacementChoice, RasterChoice, StyleChoice, ThemeChoice,
+    PlacementChoice, RasterChoice, SETTINGS_CONFIRM_BLOCK_DELETE_ID, StyleChoice, ThemeChoice,
 };
 pub use transclusion_ops::{TransclusionPickerOverride, transclusion_change_button_id};
 pub use video_ops::VideoPlayerAction;
@@ -375,6 +377,9 @@ pub(super) struct BlockMenuState {
     pub(super) query: String,
     pub(super) selected: usize,
     pub(super) open_submenu: Option<folio_core::BlockFlagKind>,
+    /// `true` when `BlockMenu` opened while a floating block action bubble (`Bubble A` or
+    /// `Bubble B`) already exposed Copy/Cut/Duplicate/Delete/Paste-below for this pane.
+    pub(super) opened_from_bubble: bool,
 }
 
 /// Cursor-anchored destructive confirmation popup before erasing targeted block(s) into a

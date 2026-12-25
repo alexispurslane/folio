@@ -140,16 +140,32 @@ impl FolioApp {
                 Task::batch([focus_task, op_task])
             }
             Message::BlockMenuDelete(pane_id, block_idx) => {
-                self.overlay.close_block_menu();
-                self.clear_block_hover();
-                let focus_task = self.focus_editor();
-                let op_task = self.apply_block_menu_op(pane_id, block_idx, true, |doc, targets, cur| {
-                    doc.delete_blocks(targets, cur).new_cursor
-                });
-                Task::batch([focus_task, op_task])
+                self.execute_block_menu_delete(pane_id, block_idx)
             }
+            Message::RequestDeleteBlocks(pane_id, block_idx) => {
+                self.handle_request_delete_blocks(pane_id, block_idx)
+            }
+            Message::ToggleDeleteBlocksDontAskAgain(checked) => {
+                self.handle_toggle_delete_blocks_dont_ask_again(checked)
+            }
+            Message::ConfirmDeleteBlocks => self.handle_confirm_delete_blocks(),
+            Message::CancelDeleteBlocks => self.handle_cancel_delete_blocks(),
             _ => Task::none(),
         }
+    }
+
+    pub(super) fn execute_block_menu_delete(
+        &mut self,
+        pane_id: PaneId,
+        block_idx: usize,
+    ) -> Task<Message> {
+        self.overlay.close_block_menu();
+        self.clear_block_hover();
+        let focus_task = self.focus_editor();
+        let op_task = self.apply_block_menu_op(pane_id, block_idx, true, |doc, targets, cur| {
+            doc.delete_blocks(targets, cur).new_cursor
+        });
+        Task::batch([focus_task, op_task])
     }
 
     fn pick_and_load_image(&mut self, title: &str) -> Option<(String, String)> {
@@ -680,6 +696,10 @@ impl FolioApp {
         anchor_x: f32,
         anchor_y: f32,
     ) {
+        let opened_from_bubble = self
+            .overlay
+            .as_block_menu()
+            .map_or_else(|| self.block_bubble_exposes_actions(pane_id), |m| m.opened_from_bubble);
         let next_menu = {
             let Some(tab_id) = self.workspace.active_tab_of(pane_id).map(|e| e.tab_id) else {
                 return;
@@ -714,6 +734,7 @@ impl FolioApp {
                     query: String::new(),
                     selected: 0,
                     open_submenu: None,
+                    opened_from_bubble,
                 }
             })
         };
@@ -842,6 +863,7 @@ impl FolioApp {
             }
         };
         if !drag.moved {
+            let opened_from_bubble = self.block_bubble_exposes_actions(drag.pane_id);
             if let Some(tab_id) = self.workspace.active_tab_of(drag.pane_id).map(|e| e.tab_id)
                 && let Some(tab) = self.tab_models.get_mut(&tab_id)
             {
@@ -860,6 +882,7 @@ impl FolioApp {
                 query: String::new(),
                 selected,
                 open_submenu: None,
+                opened_from_bubble,
             }));
             return self.focus_popup_input_for_pointer(BLOCK_MENU_SEARCH_ID);
         }

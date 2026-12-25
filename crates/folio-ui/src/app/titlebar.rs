@@ -101,6 +101,11 @@ impl FolioApp {
             } else {
                 empty_slot()
             },
+            if let Some(confirm) = self.overlay.as_confirm_delete_blocks() {
+                self.view_delete_blocks_confirm_dialog(confirm)
+            } else {
+                empty_slot()
+            },
             if let Some(unsaved) = self.overlay.as_unsaved_changes_confirm() {
                 self.view_unsaved_changes_dialog(unsaved)
             } else {
@@ -123,27 +128,7 @@ impl FolioApp {
             },
         ];
 
-        let inline_mode = if self.overlay.is_confirm_convert_to_metadata() {
-            InlineOverlayShortcutMode::ConfirmConvertMetadata
-        } else if self.overlay.is_selection_link_editor() {
-            InlineOverlayShortcutMode::SelectionLink
-        } else if self
-            .overlay
-            .as_insert_picker()
-            .is_some_and(|p| p.query.trim().is_empty())
-            || self
-                .overlay
-                .as_block_menu()
-                .is_some_and(|m| m.query.trim().is_empty())
-        {
-            InlineOverlayShortcutMode::BlockPickerGrid
-        } else if let Some(picker) = self.overlay.as_unicode_picker() {
-            InlineOverlayShortcutMode::UnicodePicker {
-                query_empty: picker.query.is_empty(),
-            }
-        } else {
-            InlineOverlayShortcutMode::None
-        };
+        let inline_mode = self.active_inline_overlay_shortcut_mode();
 
         let safe = self.chrome.safe_insets;
         let has_insets = safe != crate::platform::SafeInsets::default();
@@ -173,6 +158,32 @@ impl FolioApp {
         GlobalShortcutLayer::new(self.shortcut_context(), padded_root)
             .with_inline_mode(inline_mode)
             .into()
+    }
+
+    fn active_inline_overlay_shortcut_mode(&self) -> InlineOverlayShortcutMode {
+        if self.overlay.is_confirm_convert_to_metadata() {
+            InlineOverlayShortcutMode::ConfirmConvertMetadata
+        } else if self.overlay.is_confirm_delete_blocks() {
+            InlineOverlayShortcutMode::ConfirmDeleteBlocks
+        } else if self.overlay.is_selection_link_editor() {
+            InlineOverlayShortcutMode::SelectionLink
+        } else if self
+            .overlay
+            .as_insert_picker()
+            .is_some_and(|p| p.query.trim().is_empty())
+            || self
+                .overlay
+                .as_block_menu()
+                .is_some_and(|m| m.query.trim().is_empty())
+        {
+            InlineOverlayShortcutMode::BlockPickerGrid
+        } else if let Some(picker) = self.overlay.as_unicode_picker() {
+            InlineOverlayShortcutMode::UnicodePicker {
+                query_empty: picker.query.is_empty(),
+            }
+        } else {
+            InlineOverlayShortcutMode::None
+        }
     }
 
     fn view_base_shell(&self) -> Element<'_, Message> {

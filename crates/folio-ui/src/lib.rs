@@ -74,17 +74,17 @@ pub use popover_dropdown::{
 };
 pub use responsive::{ChromeTier, OverlayDrawerSide, ResponsiveMetrics, SidebarPlacement};
 pub use settings::{
-    AppSettings, CanvasGuideSettings, FocusChromeSettings, IntegrationSettings, MAX_RECENT_FILES,
-    OpenTypeSettings, PanelSettings, PublishIntegrationSettings, SETTINGS_SCHEMA_VERSION,
-    UpdateSettings, WritingBehaviorSettings, default_settings_path,
+    AppSettings, CanvasGuideSettings, ConfirmationSettings, FocusChromeSettings,
+    IntegrationSettings, MAX_RECENT_FILES, OpenTypeSettings, PanelSettings,
+    PublishIntegrationSettings, SETTINGS_SCHEMA_VERSION, UpdateSettings, WritingBehaviorSettings,
+    default_settings_path,
 };
 
 pub use doc_widget::{
-    BlockPromotionScope, DocumentImeEvent, DocumentSignal, DocumentViewSnapshot, DocumentWidget,
-    DocumentWidgetEvent, DocumentWidgetFlags, FrameGeometryUpdate, LiveTabModel,
-    SelectionHandleKind, SelectionRangeOutcome, SharedRenderServices, SurroundingSnapshot,
-    SurroundingTextDelta, SurroundingTextareaEvent, UnclampedPin, WidgetEventCallback,
-    classify_selection_range,
+    DocumentImeEvent, DocumentSignal, DocumentViewSnapshot, DocumentWidget, DocumentWidgetEvent,
+    DocumentWidgetFlags, FrameGeometryUpdate, LiveTabModel, SelectionHandleKind,
+    SelectionRangeOutcome, SharedRenderServices, SurroundingSnapshot, SurroundingTextDelta,
+    SurroundingTextareaEvent, UnclampedPin, WidgetEventCallback, classify_selection_range,
 };
 pub use render_list::{
     BLOCK_INSERT_BOTTOM_BUTTON_ID, BLOCK_INSERT_TOP_BUTTON_ID, BlockInsertEdge, BlockPartingMotion,

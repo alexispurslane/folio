@@ -4,7 +4,7 @@ use folio_typo::{
     FontLibrary, GlyphAtlas, ParagraphLayoutEngine, RasterMode, TypographyConfig,
 };
 use folio_ui::app::{
-    FolioBootConfig, MULTI_BLOCK_MENU_BUTTON_ID, MULTI_BLOCK_SELECTION_PILL_ID, Message,
+    FolioBootConfig, MULTI_BLOCK_GRIPPER_ID, MULTI_BLOCK_SELECTION_PILL_ID, Message,
     SELECTION_ITALIC_BUTTON_ID, SELECTION_LINK_BUTTON_ID, SELECTION_LINK_INPUT_ID,
     SELECTION_TOOLBAR_ID, SelectionFormatAction,
 };
@@ -1030,15 +1030,28 @@ fn desktop_mouse_drag_follows_same_all_blocks_full_promotion_rule_as_mobile() {
         assert!(sim.find(selector::id(SELECTION_LINK_BUTTON_ID)).is_err());
     }
 
-    // 2. Desktop mouse drag from start of Block 0 (offset 0) to end of Block 1 covers ALL text of
-    // both intersecting blocks -> promotes to 2 selected blocks, un-promotes if dragged back into
-    // partial Block 1, and opens BlockMenu when released while fully covering Blocks 0..=1!
+    // 2. Desktop mouse drag covering ALL text of Block 0 alone promotes to 1 selected block,
+    //    un-promotes if dragged inward or into partial Block 1, and promotes to {0, 1} at the end
+    //    of Block 1.
     let _ = app.update(Message::Document(DocumentSignal::LeftPressed {
         pane_id: pid.0,
         local_x: b0.x,
         local_y: b0.y + 10.0,
         viewport_width: vp_w,
     }));
+    let _ = app.update(Message::Document(DocumentSignal::PointerDragged {
+        pane_id: pid.0,
+        local_x: b0.x + b0.width - 2.0,
+        local_y: b0.y + 10.0,
+        viewport_width: vp_w,
+        viewport_height: vp_h,
+        window_pos: Point::new(b0.x + b0.width - 2.0, b0.y + 50.0),
+    }));
+    assert_eq!(
+        app.active_selected_block_count(),
+        1,
+        "desktop drag covering all text of Block 0 alone must promote to 1 selected block"
+    );
     let _ = app.update(Message::Document(DocumentSignal::PointerDragged {
         pane_id: pid.0,
         local_x: b1.x + 24.0,
@@ -1069,22 +1082,25 @@ fn desktop_mouse_drag_follows_same_all_blocks_full_promotion_rule_as_mobile() {
         pane_id: pid.0,
     }));
     assert_eq!(app.active_selected_block_count(), 2);
-    // Desktop release shows the same compact multi-block pill instead of auto-opening BlockMenu.
+    // Desktop release shows the unified floating block bubble (no "2 blocks" badge) without auto-opening BlockMenu.
     {
         let mut sim = Simulator::with_size(iced::Settings::default(), Size::new(vp_w, vp_h), app.view());
         assert!(
             sim.find(selector::id(MULTI_BLOCK_SELECTION_PILL_ID)).is_ok(),
-            "desktop mouse release on whole blocks must surface compact multi-block pill"
+            "desktop mouse release on whole blocks must surface floating block bubble"
         );
-        assert!(sim.find("2 blocks").is_ok());
+        assert!(
+            sim.find("2 blocks").is_err(),
+            "Bubble B must omit the removed '2 blocks' badge"
+        );
         assert!(
             sim.find("2 blocks selected").is_err(),
             "desktop mouse release must NOT auto-open BlockMenu"
         );
     }
 
-    // Shift+clicking the end of Block 2 extends the selection to 3 blocks, and clicking the pill
-    // button opens BlockMenu on demand.
+    // Shift+clicking the end of Block 2 extends the selection to 3 blocks, and clicking the bubble
+    // drag handle (without dragging) opens BlockMenu on demand.
     let _ = app.update(Message::Document(DocumentSignal::ModifiersChanged {
         pane_id: pid.0,
         modifiers: iced::keyboard::Modifiers::SHIFT,
@@ -1101,7 +1117,7 @@ fn desktop_mouse_drag_follows_same_all_blocks_full_promotion_rule_as_mobile() {
     assert_eq!(app.active_selected_block_count(), 3);
     let click_msgs = {
         let mut sim = Simulator::with_size(iced::Settings::default(), Size::new(vp_w, vp_h), app.view());
-        let _ = sim.click(selector::id(MULTI_BLOCK_MENU_BUTTON_ID));
+        let _ = sim.click(selector::id(MULTI_BLOCK_GRIPPER_ID));
         sim.into_messages().collect::<Vec<_>>()
     };
     for m in click_msgs {
@@ -1111,7 +1127,7 @@ fn desktop_mouse_drag_follows_same_all_blocks_full_promotion_rule_as_mobile() {
         let mut sim = Simulator::with_size(iced::Settings::default(), Size::new(vp_w, vp_h), app.view());
         assert!(
             sim.find("3 blocks selected").is_ok(),
-            "clicking the multi-block pill button must open BlockMenu for all 3 blocks"
+            "clicking the multi-block bubble gripper must open BlockMenu for all 3 blocks"
         );
     }
 }

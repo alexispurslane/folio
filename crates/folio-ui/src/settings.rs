@@ -205,6 +205,23 @@ pub struct PanelSettings {
     pub right_panel_open: bool,
 }
 
+/// Destructive action confirmation toggles persisted as flat keys in `settings.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConfirmationSettings {
+    /// Whether tapping a UI block Delete button opens a confirmation dialog before deleting.
+    #[serde(default = "default_true")]
+    pub confirm_block_delete: bool,
+}
+
+impl Default for ConfirmationSettings {
+    fn default() -> Self {
+        Self {
+            confirm_block_delete: true,
+        }
+    }
+}
+
 /// Writing behavior toggles persisted as flat keys in `settings.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -369,6 +386,8 @@ pub struct AppSettings {
     #[serde(flatten)]
     pub writing: WritingBehaviorSettings,
     #[serde(flatten)]
+    pub confirmations: ConfirmationSettings,
+    #[serde(flatten)]
     pub integrations: IntegrationSettings,
     /// Last active tab inside the left Document sidebar (`Outline`, `Search`, `Spelling`).
     #[serde(default = "default_left_drawer")]
@@ -435,6 +454,7 @@ impl Default for AppSettings {
             },
             canvas_guides: CanvasGuideSettings::default(),
             writing: WritingBehaviorSettings::default(),
+            confirmations: ConfirmationSettings::default(),
             integrations: IntegrationSettings::default(),
             left_drawer_tab: LeftDrawer::Outline,
             right_drawer_tab: RightDrawer::DocumentCitations,

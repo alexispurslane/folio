@@ -372,19 +372,35 @@ impl FolioApp {
         Task::none()
     }
 
+    /// Returns `true` when the floating block action bubble (`Bubble A` or `Bubble B`)
+    /// already exposes Copy, Cut, Duplicate, Delete, and Paste-blocks-below for `pane_id`,
+    /// so popup sheets (`BlockMenu`, `InsertPicker`) must omit those duplicate buttons.
+    pub(super) fn block_bubble_exposes_actions(&self, pane_id: PaneId) -> bool {
+        if self.uses_active_block_handle() {
+            return true;
+        }
+        self.workspace
+            .active_tab_of(pane_id)
+            .and_then(|e| self.tab_models.get(&e.tab_id))
+            .is_some_and(|t| !t.selected_blocks.is_empty())
+    }
+
     /// Single authority resolving whether `InsertPicker` offers pasting structured blocks from
     /// an in-app Copy/Cut, Markdown parsed from external clipboard text, or a deferred mobile read.
     pub(super) fn resolve_insert_picker_paste(
         &self,
         picker: &InsertPickerState,
     ) -> Option<InsertPastePayload> {
-        picker
-            .is_insert()
-            .then(|| {
-                self.clipboard
-                    .resolve_insert_picker_paste(picker.clipboard_text.as_deref())
-            })
-            .flatten()
+        if !picker.is_insert() {
+            return None;
+        }
+        if self.block_bubble_exposes_actions(picker.pane_id)
+            && self.clipboard.kind().shows_paste_blocks_below()
+        {
+            return None;
+        }
+        self.clipboard
+            .resolve_insert_picker_paste(picker.clipboard_text.as_deref())
     }
 
     pub(super) fn resolve_insert_picker_paste_for_submit(
@@ -409,6 +425,11 @@ impl FolioApp {
     ) -> Task<Message> {
         self.overlay.close_block_menu();
         let Some(payload) = self.clipboard.resolve_paste_blocks_only() else {
+            if let Some(tab_id) = self.workspace.active_tab_of(pane_id).map(|e| e.tab_id)
+                && let Some(tab) = self.tab_models.get_mut(&tab_id)
+            {
+                tab.clear_block_selection();
+            }
             return self.focus_editor();
         };
         self.commit_paste_blocks_payload(pane_id, insert_at, payload, true)

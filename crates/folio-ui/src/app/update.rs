@@ -174,7 +174,7 @@ impl FolioApp {
             | Message::WordStarSlot { .. }
             | Message::SetSpellcheck(_)
             | Message::SetSmartQuotes(_)
-            | Message::SetAutosave(_)
+            | Message::SetAutosave(_) | Message::SetConfirmBlockDelete(_)
             | Message::SetReduceMotion(_)
             | Message::StepGhostMinChars(_)
             | Message::SetAuthorField(_, _)
@@ -242,7 +242,8 @@ impl FolioApp {
             | Message::SubmitConvertToMetadataChoice
             | Message::BlockMenuCopy(_, _) | Message::BlockMenuCut(_, _)
             | Message::BlockMenuDuplicate(_, _)
-            | Message::BlockMenuDelete(_, _)
+            | Message::BlockMenuDelete(_, _) | Message::RequestDeleteBlocks(_, _)
+            | Message::ToggleDeleteBlocksDontAskAgain(_) | Message::ConfirmDeleteBlocks | Message::CancelDeleteBlocks
             | Message::ToggleDualDialogue(_) => self.update_block_actions(message),
 
             other => self.update_editing_and_tools(other),
@@ -1144,6 +1145,7 @@ impl FolioApp {
                 Task::none()
             }
             Message::SetAutosave(enabled) => self.set_autosave_enabled(enabled),
+            Message::SetConfirmBlockDelete(enabled) => self.set_confirm_block_delete(enabled),
             Message::SetReduceMotion(enabled) => self.set_reduce_motion(enabled),
             Message::SetAuthorField(field, value) => {
                 self.settings.author.set_field(field, value);

@@ -15,6 +15,9 @@ use iced::widget::{Id, button, column, container, image, row, space, text};
 use iced::{Alignment, Element, Length, Padding, Task};
 use std::fmt;
 
+/// Stable semantic widget ID for the "Confirm before deleting blocks" Settings checkbox.
+pub const SETTINGS_CONFIRM_BLOCK_DELETE_ID: &str = "settings-confirm-block-delete";
+
 /// Wrapper types implementing `Display` cleanly for Folio dropdown controls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FontChoice(pub ArticleFont);
@@ -876,6 +879,15 @@ impl FolioApp {
                         self.settings.writing.autosave_enabled,
                         "Autosave backups every second (crash recovery)",
                         Message::SetAutosave,
+                        p,
+                    ),
+                ),
+                kit::with_id(
+                    SETTINGS_CONFIRM_BLOCK_DELETE_ID,
+                    kit::checkbox_option(
+                        self.settings.confirmations.confirm_block_delete,
+                        "Confirm before deleting blocks",
+                        Message::SetConfirmBlockDelete,
                         p,
                     ),
                 ),

@@ -999,28 +999,30 @@ impl FolioApp {
 
         let insert_at = br.block_idx + 1;
         let clip_kind = self.clipboard.kind();
-        let (paste_footprint, paste_action) = if clip_kind.shows_paste_blocks_below() {
-            (
-                kit::BlockBubblePasteFootprint::BlocksBelow,
-                kit::BlockBubblePasteAction::BlocksBelow(Message::PasteBlocksBelow(
-                    pane_id, insert_at,
-                )),
-            )
-        } else if clip_kind.shows_inline_paste()
-            && super::block_type_accepts_inline_paste(br.block_type)
-        {
-            (
-                kit::BlockBubblePasteFootprint::InlineText,
-                kit::BlockBubblePasteAction::InlineText(Message::ContextPaste),
-            )
-        } else {
-            (
-                kit::BlockBubblePasteFootprint::None,
-                kit::BlockBubblePasteAction::None,
-            )
-        };
+        let (paste_footprint, paste_action) =
+            if let super::ClipboardKind::Blocks { count } = clip_kind {
+                (
+                    kit::BlockBubblePasteFootprint::BlocksBelow { count },
+                    kit::BlockBubblePasteAction::BlocksBelow {
+                        count,
+                        on_press: Message::PasteBlocksBelow(pane_id, insert_at),
+                    },
+                )
+            } else if clip_kind.shows_inline_paste()
+                && super::block_type_accepts_inline_paste(br.block_type)
+            {
+                (
+                    kit::BlockBubblePasteFootprint::InlineText,
+                    kit::BlockBubblePasteAction::InlineText(Message::ContextPaste),
+                )
+            } else {
+                (
+                    kit::BlockBubblePasteFootprint::None,
+                    kit::BlockBubblePasteAction::None,
+                )
+            };
         let pill_size = kit::block_action_bubble_size(kit::BlockBubbleFootprint {
-            selection: kit::BlockBubbleSelectionFootprint::FocusedSingle,
+            has_copy_cut_duplicate: br.block_type != BlockType::DocumentMetadata,
             paste: paste_footprint,
         });
         let mut pill_pos =
@@ -1044,12 +1046,12 @@ impl FolioApp {
         let menu_x = pill_pos.x;
         let menu_y = pill_pos.y + pill_size.height + 6.0;
 
+        let is_sole_metadata = br.block_type == BlockType::DocumentMetadata;
         let bubble = kit::block_action_bubble(
             kit::BlockActionBubbleSpec {
                 bubble_id: super::ACTIVE_BLOCK_HANDLE_PILL_ID,
                 gripper_id: "block-drag-gripper",
                 insert_id: BLOCK_INSERT_BOTTOM_BUTTON_ID,
-                selection_badge: None,
                 on_gripper_press: Message::BlockGripperPress(
                     pane_id,
                     br.block_idx,
@@ -1057,7 +1059,14 @@ impl FolioApp {
                     menu_y,
                 ),
                 on_gripper_release: Message::BlockDragRelease,
-                selection_actions: None,
+                selection_actions: kit::BlockBubbleSelectionActions {
+                    copy_cut_duplicate: (!is_sole_metadata).then_some((
+                        Message::BlockMenuCopy(pane_id, br.block_idx),
+                        Message::BlockMenuCut(pane_id, br.block_idx),
+                        Message::BlockMenuDuplicate(pane_id, br.block_idx),
+                    )),
+                    on_delete: Message::RequestDeleteBlocks(pane_id, br.block_idx),
+                },
                 paste_action,
                 on_insert_below: Message::OpenInsertPicker(pane_id, insert_at, menu_x, menu_y),
             },

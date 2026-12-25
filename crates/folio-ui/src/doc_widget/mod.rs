@@ -21,7 +21,7 @@ pub use ime_diff::{
     compute_surrounding_text_delta, diff_textarea_surrounding, utf8_byte_to_utf16_offset,
     utf16_offset_to_utf8_byte,
 };
-pub use pointer::{BlockPromotionScope, SelectionRangeOutcome, classify_selection_range};
+pub use pointer::{SelectionRangeOutcome, classify_selection_range};
 pub use snapshot::{
     DocumentViewSnapshot, DocumentWidgetEvent, FrameGeometryUpdate, WidgetEventCallback,
 };

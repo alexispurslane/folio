@@ -85,6 +85,7 @@ pub enum TypoMutation {
     Spellcheck(bool),
     SmartQuotes(bool),
     Autosave(bool),
+    ConfirmBlockDelete(bool),
     ReduceMotion(bool),
     StepLineHeight(i8),
     StepMeasure(i8),
@@ -977,6 +978,7 @@ fn arb_typo_mutation() -> impl Strategy<Value = TypoMutation> {
         any::<bool>().prop_map(TypoMutation::Spellcheck),
         any::<bool>().prop_map(TypoMutation::SmartQuotes),
         any::<bool>().prop_map(TypoMutation::Autosave),
+        any::<bool>().prop_map(TypoMutation::ConfirmBlockDelete),
         any::<bool>().prop_map(TypoMutation::ReduceMotion),
         prop_oneof![Just(-1i8), Just(1i8), Just(2i8), Just(-2i8)]
             .prop_map(TypoMutation::StepLineHeight),

@@ -2,13 +2,14 @@
 //! the single focused-block action bubble, and the multi-block selection bubble.
 
 use super::{
-    elevated_popover_surface, flat_surface, menu_row_style, rgba, tab_toggle_style, with_id,
+    elevated_popover_surface, flat_surface, menu_row_style, rgba, rgba_alpha, tab_toggle_style,
+    ui_font_semibold, with_id,
 };
 use crate::icons;
 use crate::motion_widgets::touch_opaque;
 use crate::theme::ThemePalette;
 use iced::widget::{Id, button, container, mouse_area, row, space, text};
-use iced::{Alignment, Element, Length, Size, mouse};
+use iced::{Alignment, Background, Border, Element, Length, Size, mouse};
 
 /// Shared logical height (px) of every floating action bubble across text selection,
 /// focused single block, and multi-block selection.
@@ -42,16 +43,8 @@ pub const BLOCK_BUBBLE_DUPLICATE_ID: &str = "block-bubble-duplicate";
 /// Semantic Iced widget ID for the top-level Delete icon button inside [`block_action_bubble`].
 pub const BLOCK_BUBBLE_DELETE_ID: &str = "block-bubble-delete";
 
-/// Optional multi-block selection badge shown beside the drag handle inside
-/// [`block_action_bubble`], tapping which opens the block selection menu.
-pub struct BlockBubbleSelectionBadge<Message> {
-    pub id: &'static str,
-    pub label: String,
-    pub on_press: Message,
-}
-
-/// Optional whole-block selection action group (`Copy`, `Cut`, `Duplicate`, `Delete`) shown only
-/// on the whole-block selection bubble (Bubble B), never on the focused single-block bubble.
+/// Whole-block action group (`Copy`, `Cut`, `Duplicate`, `Delete`) shown consistently on both
+/// the focused single-block bubble (Bubble A) and the whole-block selection bubble (Bubble B).
 pub struct BlockBubbleSelectionActions<Message> {
     pub copy_cut_duplicate: Option<(Message, Message, Message)>,
     pub on_delete: Message,
@@ -61,17 +54,7 @@ pub struct BlockBubbleSelectionActions<Message> {
 pub enum BlockBubblePasteAction<Message> {
     None,
     InlineText(Message),
-    BlocksBelow(Message),
-}
-
-/// Selection layout mode for deterministic [`block_action_bubble_size`] measurement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BlockBubbleSelectionFootprint {
-    FocusedSingle,
-    WholeBlockSelection {
-        badge_chars: usize,
-        has_copy_cut_duplicate: bool,
-    },
+    BlocksBelow { count: usize, on_press: Message },
 }
 
 /// Paste-control layout mode for deterministic [`block_action_bubble_size`] measurement.
@@ -79,13 +62,13 @@ pub enum BlockBubbleSelectionFootprint {
 pub enum BlockBubblePasteFootprint {
     None,
     InlineText,
-    BlocksBelow,
+    BlocksBelow { count: usize },
 }
 
 /// Exact structural footprint of one [`block_action_bubble`] for pixel-exact clamping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockBubbleFootprint {
-    pub selection: BlockBubbleSelectionFootprint,
+    pub has_copy_cut_duplicate: bool,
     pub paste: BlockBubblePasteFootprint,
 }
 
@@ -95,44 +78,56 @@ pub struct BlockActionBubbleSpec<Message> {
     pub bubble_id: &'static str,
     pub gripper_id: &'static str,
     pub insert_id: &'static str,
-    pub selection_badge: Option<BlockBubbleSelectionBadge<Message>>,
     pub on_gripper_press: Message,
     pub on_gripper_release: Message,
-    /// Present only on Bubble B (whole-block selection); `None` on Bubble A (focused single block).
-    pub selection_actions: Option<BlockBubbleSelectionActions<Message>>,
+    pub selection_actions: BlockBubbleSelectionActions<Message>,
     pub paste_action: BlockBubblePasteAction<Message>,
     pub on_insert_below: Message,
 }
 
+/// Formats the compact numeric badge shown on the `Paste blocks below` button (`"1"`..`"99"`,
+/// or `"99+"` for counts above 99).
+#[must_use]
+pub fn paste_blocks_badge_label(count: usize) -> String {
+    let n = count.max(1);
+    if n > 99 {
+        "99+".to_owned()
+    } else {
+        n.to_string()
+    }
+}
+
+/// Deterministic width (px) of the badged `Paste blocks below` button inside [`block_action_bubble`].
+#[must_use]
+fn paste_blocks_button_width(count: usize) -> f32 {
+    let n = count.max(1);
+    if n > 99 {
+        52.0
+    } else if n >= 10 {
+        47.0
+    } else {
+        42.0
+    }
+}
+
 /// Computes the deterministic `(width, height)` footprint in logical pixels for a floating
-/// [`block_action_bubble`] from its active selection and paste groups.
+/// [`block_action_bubble`] from its active action and paste groups.
 #[must_use]
 pub fn block_action_bubble_size(footprint: BlockBubbleFootprint) -> Size {
-    let (icon_count, divider_count, badge_w, badge_items) = match footprint.selection {
-        BlockBubbleSelectionFootprint::FocusedSingle => match footprint.paste {
-            BlockBubblePasteFootprint::None => (2usize, 1usize, 0.0_f32, 0usize),
-            BlockBubblePasteFootprint::InlineText => (3, 2, 0.0, 0),
-            BlockBubblePasteFootprint::BlocksBelow => (3, 1, 0.0, 0),
-        },
-        BlockBubbleSelectionFootprint::WholeBlockSelection {
-            badge_chars,
-            has_copy_cut_duplicate,
-        } => {
-            let sel_icons = if has_copy_cut_duplicate { 4 } else { 1 };
-            let paste_icons = usize::from(matches!(
-                footprint.paste,
-                BlockBubblePasteFootprint::BlocksBelow
-            ));
-            let bw = (badge_chars as f32 * 6.2 + 22.0).max(52.0);
-            (1 + sel_icons + paste_icons + 1, 2, bw, 1)
-        }
+    let sel_icons = if footprint.has_copy_cut_duplicate { 4 } else { 1 };
+    let icon_count = 1 + sel_icons + 1;
+    let (paste_items, paste_w) = match footprint.paste {
+        BlockBubblePasteFootprint::None => (0usize, 0.0_f32),
+        BlockBubblePasteFootprint::InlineText => (1, BUBBLE_ICON_BTN_W_PX),
+        BlockBubblePasteFootprint::BlocksBelow { count } => (1, paste_blocks_button_width(count)),
     };
-    let item_count = icon_count + divider_count + badge_items;
+    let divider_count = 2usize;
+    let item_count = icon_count + paste_items + divider_count;
     let gaps = item_count.saturating_sub(1) as f32 * 2.0;
     let dividers = divider_count as f32 * 7.0;
     let chrome = 12.0;
-    let width = (icon_count as f32 * BUBBLE_ICON_BTN_W_PX + badge_w + gaps + dividers + chrome)
-        .ceil();
+    let width =
+        (icon_count as f32 * BUBBLE_ICON_BTN_W_PX + paste_w + gaps + dividers + chrome).ceil();
     Size::new(width, FLOATING_BUBBLE_HEIGHT_PX)
 }
 
@@ -214,11 +209,62 @@ pub fn bubble_divider<'a, Message: 'a>(p: ThemePalette) -> Element<'a, Message> 
     .into()
 }
 
+/// Badged `Paste blocks below` button displaying the downward paste icon beside a compact
+/// rounded count chip (`1`, `2`, ..., `99+`).
+fn bubble_paste_blocks_button<'a, Message: Clone + 'a>(
+    count: usize,
+    on_press: Message,
+    p: ThemePalette,
+) -> Element<'a, Message> {
+    let badge = paste_blocks_badge_label(count);
+    let btn_w = paste_blocks_button_width(count);
+    let chip = container(
+        text(badge)
+            .size(9.5)
+            .line_height(1.0)
+            .font(ui_font_semibold())
+            .wrapping(text::Wrapping::None)
+            .color(rgba(p.accent)),
+    )
+    .padding([1, 4])
+    .style(move |_| container::Style {
+        background: Some(Background::Color(rgba_alpha(p.accent, 0.14))),
+        border: Border {
+            radius: 6.0.into(),
+            ..Border::default()
+        },
+        ..container::Style::default()
+    });
+    with_id(
+        BLOCK_BUBBLE_PASTE_BELOW_ID,
+        button(
+            container(
+                row![
+                    icons::icon_svg(
+                        icons::PASTE_BLOCKS_BELOW_SVG,
+                        BUBBLE_ICON_SIZE_PX,
+                        rgba(p.ink),
+                    ),
+                    chip,
+                ]
+                .spacing(2)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fixed(btn_w))
+            .height(Length::Fixed(BUBBLE_ICON_BTN_H_PX))
+            .center_x(Length::Fixed(btn_w))
+            .center_y(Length::Fixed(BUBBLE_ICON_BTN_H_PX)),
+        )
+        .padding(0)
+        .style(move |_, status| menu_row_style(status, p))
+        .on_press(on_press),
+    )
+}
+
 /// Unified floating block-action bubble nested inside [`floating_action_bubble`], combining:
 /// - the drag handle (`⋮⋮`, drag to reorder, tap to open single- or multi-block `BlockMenu`),
-/// - an optional multi-block selection count badge (`N blocks ▾`),
-/// - pure-icon block actions (`Copy`, `Cut`, `Paste below`, `Duplicate`, `Delete`), and
-/// - the `+` button to open the block insertion sheet below the active or selected block(s).
+/// - pure-icon block actions (`Copy`, `Cut`, `Duplicate`, `Delete`), and
+/// - optional paste (`Paste inline` on Bubble A or numeric-badged `Paste blocks below`) + `+`.
 pub fn block_action_bubble<'a, Message: Clone + 'a>(
     spec: BlockActionBubbleSpec<Message>,
     p: ThemePalette,
@@ -238,99 +284,58 @@ pub fn block_action_bubble<'a, Message: Clone + 'a>(
         .on_press(spec.on_gripper_press)
         .on_release(spec.on_gripper_release);
 
-    let mut strip = row![grip_btn].spacing(2).align_y(Alignment::Center);
+    let mut strip = row![grip_btn]
+        .spacing(2)
+        .align_y(Alignment::Center)
+        .push(bubble_divider(p));
 
-    if let Some(badge) = spec.selection_badge {
-        let badge_btn = with_id(
-            badge.id,
-            button(
-                container(
-                    row![
-                        text(badge.label).size(11.5).color(rgba(p.ink)),
-                        icons::icon_svg(icons::CHEVRON_DOWN_SVG, 10.5, rgba(p.muted_ink)),
-                    ]
-                    .spacing(4)
-                    .align_y(Alignment::Center),
-                )
-                .height(Length::Fill)
-                .center_y(Length::Fill),
-            )
-            .padding([0, 6])
-            .height(Length::Fixed(BUBBLE_ICON_BTN_H_PX))
-            .style(move |_, status| menu_row_style(status, p))
-            .on_press(badge.on_press),
-        );
-        strip = strip.push(badge_btn);
-    }
-
-    strip = strip.push(bubble_divider(p));
-
-    if let Some(actions) = spec.selection_actions {
-        if let Some((on_copy, on_cut, on_duplicate)) = actions.copy_cut_duplicate {
-            strip = strip
-                .push(bubble_svg_button(
-                    BLOCK_BUBBLE_COPY_ID,
-                    icons::COPY_SVG,
-                    p.ink,
-                    on_copy,
-                    p,
-                ))
-                .push(bubble_svg_button(
-                    BLOCK_BUBBLE_CUT_ID,
-                    icons::SCISSORS_SVG,
-                    p.ink,
-                    on_cut,
-                    p,
-                ))
-                .push(bubble_svg_button(
-                    BLOCK_BUBBLE_DUPLICATE_ID,
-                    icons::COPY_PLUS_SVG,
-                    p.ink,
-                    on_duplicate,
-                    p,
-                ));
-        }
+    if let Some((on_copy, on_cut, on_duplicate)) = spec.selection_actions.copy_cut_duplicate {
         strip = strip
             .push(bubble_svg_button(
-                BLOCK_BUBBLE_DELETE_ID,
-                icons::TRASH_SVG,
-                p.spell_error,
-                actions.on_delete,
+                BLOCK_BUBBLE_COPY_ID,
+                icons::COPY_SVG,
+                p.ink,
+                on_copy,
                 p,
             ))
-            .push(bubble_divider(p));
-        if let BlockBubblePasteAction::BlocksBelow(on_paste_below) = spec.paste_action {
-            strip = strip.push(bubble_svg_button(
-                BLOCK_BUBBLE_PASTE_BELOW_ID,
-                icons::PASTE_BLOCKS_BELOW_SVG,
+            .push(bubble_svg_button(
+                BLOCK_BUBBLE_CUT_ID,
+                icons::SCISSORS_SVG,
                 p.ink,
-                on_paste_below,
+                on_cut,
+                p,
+            ))
+            .push(bubble_svg_button(
+                BLOCK_BUBBLE_DUPLICATE_ID,
+                icons::COPY_PLUS_SVG,
+                p.ink,
+                on_duplicate,
+                p,
+            ));
+    }
+    strip = strip
+        .push(bubble_svg_button(
+            BLOCK_BUBBLE_DELETE_ID,
+            icons::TRASH_SVG,
+            p.spell_error,
+            spec.selection_actions.on_delete,
+            p,
+        ))
+        .push(bubble_divider(p));
+
+    match spec.paste_action {
+        BlockBubblePasteAction::None => {}
+        BlockBubblePasteAction::InlineText(on_paste_inline) => {
+            strip = strip.push(bubble_svg_button(
+                BLOCK_BUBBLE_PASTE_INLINE_ID,
+                icons::CLIPBOARD_PASTE_SVG,
+                p.ink,
+                on_paste_inline,
                 p,
             ));
         }
-    } else {
-        match spec.paste_action {
-            BlockBubblePasteAction::None => {}
-            BlockBubblePasteAction::InlineText(on_paste_inline) => {
-                strip = strip
-                    .push(bubble_svg_button(
-                        BLOCK_BUBBLE_PASTE_INLINE_ID,
-                        icons::CLIPBOARD_PASTE_SVG,
-                        p.ink,
-                        on_paste_inline,
-                        p,
-                    ))
-                    .push(bubble_divider(p));
-            }
-            BlockBubblePasteAction::BlocksBelow(on_paste_below) => {
-                strip = strip.push(bubble_svg_button(
-                    BLOCK_BUBBLE_PASTE_BELOW_ID,
-                    icons::PASTE_BLOCKS_BELOW_SVG,
-                    p.ink,
-                    on_paste_below,
-                    p,
-                ));
-            }
+        BlockBubblePasteAction::BlocksBelow { count, on_press } => {
+            strip = strip.push(bubble_paste_blocks_button(count, on_press, p));
         }
     }
 
