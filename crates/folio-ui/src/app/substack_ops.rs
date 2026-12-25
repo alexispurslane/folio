@@ -506,7 +506,9 @@ impl FolioApp {
         };
         if return_to_settings {
             self.chrome.settings_tab = super::SettingsTab::Integrations;
-            self.open_overlay(ActiveOverlay::Settings);
+            self.open_overlay(ActiveOverlay::Settings {
+                compact_detail_open: true,
+            });
             Task::none()
         } else {
             self.focus_editor()

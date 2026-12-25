@@ -601,6 +601,7 @@ impl FolioApp {
                 focused_editor_pane: Arc::new(AtomicU64::new(initial_focused_pane)),
                 slash_dismissal: None,
                 shift_held: false,
+                last_input_was_touch: false,
                 active_prefix: None,
                 active_isearch: None,
                 wordstar_hud: crate::wordstar_grammar::WordStarHudState::default(),
@@ -773,6 +774,30 @@ impl FolioApp {
                     | iced::touch::Event::FingerLost { .. },
                 ) => Some(Message::TabDragCancel),
                 _ => None,
+            }));
+        }
+
+        // Keep active block drags tracking and releasing cleanly even if the finger or pointer
+        // slides over the titlebar, status HUD, or outside the document canvas bounds.
+        if self.drag.is_block() {
+            subs.push(event::listen_with(|ev, status, _id| {
+                if status == event::Status::Captured {
+                    return None;
+                }
+                match ev {
+                    Event::Touch(iced::touch::Event::FingerMoved { position, .. }) => {
+                        Some(Message::TouchBlockDragMove(position.y))
+                    }
+                    Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                        Some(Message::BlockDragMove(position.y))
+                    }
+                    Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+                    | Event::Touch(
+                        iced::touch::Event::FingerLifted { .. }
+                        | iced::touch::Event::FingerLost { .. },
+                    ) => Some(Message::BlockDragRelease),
+                    _ => None,
+                }
             }));
         }
 

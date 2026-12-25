@@ -229,7 +229,7 @@ impl FolioApp {
             | Message::ReplaceTransclusionBlock(_, _)
             | Message::RefreshTransclusions
             | Message::BlockGripperPress(_, _, _, _)
-            | Message::BlockDragMove(_)
+            | Message::BlockDragMove(_) | Message::TouchBlockDragMove(_)
             | Message::BlockDragRelease
             | Message::ShiftHeldChanged(_)
             | Message::DeleteSelectedBlocks

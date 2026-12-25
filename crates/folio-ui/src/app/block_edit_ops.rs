@@ -30,7 +30,7 @@ impl FolioApp {
                     query: String::new(),
                     selected: 0,
                 }));
-                self.focus_popup_input(INSERT_PICKER_SEARCH_ID)
+                self.focus_popup_input_for_pointer(INSERT_PICKER_SEARCH_ID)
             }
             Message::OpenInsertBelowPickerFocused => self.open_insert_below_picker_for_focused_pane(),
             Message::OpenConvertPickerFocused => self.open_convert_picker_for_focused_pane(),
@@ -102,7 +102,11 @@ impl FolioApp {
                 self.handle_block_gripper_press(pane_id, block_idx, anchor_x, anchor_y)
             }
             Message::BlockDragMove(window_y) => {
-                self.handle_block_drag_move(window_y);
+                self.handle_block_drag_move(window_y, false);
+                Task::none()
+            }
+            Message::TouchBlockDragMove(window_y) => {
+                self.handle_block_drag_move(window_y, true);
                 Task::none()
             }
             Message::BlockDragRelease => self.handle_block_drag_release(),
@@ -570,6 +574,16 @@ impl FolioApp {
         Task::batch([focus_task, edit_task])
     }
 
+    /// Focuses a popover filter input on desktop pointers, while leaving it unfocused on touch
+    /// screens so the soft keyboard does not jump over newly opened block menus or pickers.
+    fn focus_popup_input_for_pointer(&mut self, id: &'static str) -> Task<Message> {
+        if self.input.last_input_was_touch {
+            Task::none()
+        } else {
+            self.focus_popup_input(id)
+        }
+    }
+
     fn handle_block_gripper_press(
         &mut self,
         pane_id: PaneId,
@@ -581,24 +595,29 @@ impl FolioApp {
         if self.input.shift_held {
             self.toggle_shift_block_selection(pane_id, block_idx, anchor_x, anchor_y);
             return if self.overlay.is_block_menu() {
-                self.focus_popup_input(BLOCK_MENU_SEARCH_ID)
+                self.focus_popup_input_for_pointer(BLOCK_MENU_SEARCH_ID)
             } else {
                 Task::none()
             };
         }
         self.dismiss_pane_popups();
-        let start_wy = self
-            .workspace
-            .active_tab_of(pane_id)
-            .and_then(|e| self.tab_models.get(&e.tab_id))
-            .map(|t| {
-                if t.last_pointer_window_y > 0.0 {
-                    t.last_pointer_window_y
-                } else {
-                    t.canvas_origin_y + anchor_y + 12.0
-                }
-            })
-            .unwrap_or(anchor_y + 48.0);
+        let start_wy = if self.input.last_input_was_touch {
+            None
+        } else {
+            Some(
+                self.workspace
+                    .active_tab_of(pane_id)
+                    .and_then(|e| self.tab_models.get(&e.tab_id))
+                    .map(|t| {
+                        if t.last_pointer_window_y > 0.0 {
+                            t.last_pointer_window_y
+                        } else {
+                            t.canvas_origin_y + anchor_y + 12.0
+                        }
+                    })
+                    .unwrap_or(anchor_y + 48.0),
+            )
+        };
         self.drag = ActiveDrag::Block(BlockDragState {
             pane_id,
             from_block: block_idx,
@@ -665,12 +684,26 @@ impl FolioApp {
         }
     }
 
-    fn handle_block_drag_move(&mut self, window_y: f32) {
+    fn handle_block_drag_move(&mut self, window_y: f32, from_touch: bool) {
+        if from_touch && !self.input.last_input_was_touch {
+            self.input.last_input_was_touch = true;
+            if let ActiveDrag::Block(drag) = &mut self.drag
+                && !drag.moved
+            {
+                drag.start_window_y = Some(window_y);
+            }
+        }
+        let threshold = if from_touch || self.input.last_input_was_touch {
+            8.0
+        } else {
+            6.0
+        };
         let drag_snapshot = {
             let ActiveDrag::Block(drag) = &mut self.drag else {
                 return;
             };
-            if (window_y - drag.start_window_y).abs() > 6.0 {
+            let start_y = *drag.start_window_y.get_or_insert(window_y);
+            if (window_y - start_y).abs() > threshold {
                 drag.moved = true;
             }
             if !drag.moved {
@@ -679,22 +712,38 @@ impl FolioApp {
             let Some(tab_entry) = self.workspace.active_tab_of(drag.pane_id) else {
                 return;
             };
-            let Some(tab) = self.tab_models.get(&tab_entry.tab_id) else {
+            let Some(tab) = self.tab_models.get_mut(&tab_entry.tab_id) else {
                 return;
             };
             let local_y = window_y - tab.canvas_origin_y;
+            let vp_h = tab.last_viewport_height.max(120.0);
             let drag_indices = block_drag_indices(tab, drag.from_block);
-            let total_blocks = tab.doc.read(DocumentBuffer::block_count);
-            let (drop_idx, drop_y) = tab.compute_block_drop_target(local_y, total_blocks);
-            let (invalid, source_spans, total_ghost_h) = tab.doc.read(|buf| {
-                let invalid = super::transclusion_ops::is_drop_gap_invalid_for_drag(
-                    buf,
-                    &drag_indices,
-                    drop_idx,
-                );
-                let (spans, total_h) = compute_drag_source_spans(buf, &drag_indices);
-                (invalid, spans, total_h)
-            });
+            let (total_blocks, max_scroll, invalid, source_spans, total_ghost_h, drop_idx, drop_y) = {
+                let total_blocks = tab.doc.read(DocumentBuffer::block_count);
+                let (drop_idx, drop_y) = tab.compute_block_drop_target(local_y, total_blocks);
+                let (max_scroll, invalid, spans, total_h) = tab.doc.read(|buf| {
+                    let max_s = (buf.total_height() - f64::from(vp_h) + 200.0).max(0.0);
+                    let invalid = super::transclusion_ops::is_drop_gap_invalid_for_drag(
+                        buf,
+                        &drag_indices,
+                        drop_idx,
+                    );
+                    let (spans, total_h) = compute_drag_source_spans(buf, &drag_indices);
+                    (max_s, invalid, spans, total_h)
+                });
+                (total_blocks, max_scroll, invalid, spans, total_h, drop_idx, drop_y)
+            };
+            let _ = total_blocks;
+            const EDGE_BAND: f32 = 44.0;
+            if max_scroll > 0.0 {
+                if local_y < EDGE_BAND && tab.scroll_y > 0.0 {
+                    let t = ((EDGE_BAND - local_y) / EDGE_BAND).clamp(0.15, 1.0);
+                    tab.scroll_y = (tab.scroll_y - f64::from(14.0 * t)).max(0.0);
+                } else if local_y > vp_h - EDGE_BAND && tab.scroll_y < max_scroll {
+                    let t = ((local_y - (vp_h - EDGE_BAND)) / EDGE_BAND).clamp(0.15, 1.0);
+                    tab.scroll_y = (tab.scroll_y + f64::from(14.0 * t)).min(max_scroll);
+                }
+            }
             drag.drop_idx = drop_idx;
             drag.drop_indicator = Some(crate::render_list::DropIndicator {
                 y: drop_y,
@@ -744,7 +793,7 @@ impl FolioApp {
                 selected,
                 open_submenu: None,
             }));
-            return self.focus_popup_input(BLOCK_MENU_SEARCH_ID);
+            return self.focus_popup_input_for_pointer(BLOCK_MENU_SEARCH_ID);
         }
         let Some(tab_entry) = self.workspace.active_tab_of(drag.pane_id).cloned() else {
             return Task::none();

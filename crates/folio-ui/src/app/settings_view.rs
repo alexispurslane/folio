@@ -169,17 +169,17 @@ impl FolioApp {
             Message::ToggleChrome | Message::ToggleSettings => {
                 if self.overlay.is_settings() {
                     self.overlay.close_settings();
-                    self.chrome.settings_compact_detail_open = false;
                     return self.focus_editor();
                 }
-                self.chrome.settings_compact_detail_open = false;
-                self.open_overlay(ActiveOverlay::Settings);
+                self.open_overlay(ActiveOverlay::Settings {
+                    compact_detail_open: false,
+                });
                 self.ensure_font_preview_fresh();
                 Task::none()
             }
             Message::SelectSettingsTab(tab) => {
                 self.chrome.settings_tab = tab;
-                self.chrome.settings_compact_detail_open = true;
+                self.overlay.set_settings_compact_detail_open(true);
                 if tab == SettingsTab::Typography {
                     self.ensure_font_preview_fresh();
                 }
@@ -187,20 +187,20 @@ impl FolioApp {
             }
             Message::OpenSettingsTab(tab) => {
                 self.chrome.settings_tab = tab;
-                self.chrome.settings_compact_detail_open = true;
-                self.open_overlay(ActiveOverlay::Settings);
+                self.open_overlay(ActiveOverlay::Settings {
+                    compact_detail_open: true,
+                });
                 if tab == SettingsTab::Typography {
                     self.ensure_font_preview_fresh();
                 }
                 Task::none()
             }
             Message::SettingsNavigateBack => {
-                self.chrome.settings_compact_detail_open = false;
+                self.overlay.set_settings_compact_detail_open(false);
                 Task::none()
             }
             Message::CloseSettings => {
                 self.overlay.close_settings();
-                self.chrome.settings_compact_detail_open = false;
                 self.focus_editor()
             }
             _ => Task::none(),
@@ -326,7 +326,7 @@ impl FolioApp {
             kit::icon_button(icons::CLOSE_SVG, 16.0, false, Message::CloseSettings, p),
         );
 
-        let screen: Element<'_, Message> = if self.chrome.settings_compact_detail_open {
+        let screen: Element<'_, Message> = if self.overlay.is_settings_compact_detail_open() {
             let page_title = Self::settings_tab_title(self.chrome.settings_tab);
             let back_btn = container(
                 button(

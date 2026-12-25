@@ -37,6 +37,74 @@ pub const SETTINGS_MODAL_CARD_ID: &str = "settings-modal-card";
 /// Stable semantic Iced widget ID for the compact Settings detail Back button.
 pub const SETTINGS_BACK_BUTTON_ID: &str = "settings-back";
 
+/// Stable semantic Iced widget ID for the hover-free active-block floating handle pill (`⋮⋮ | +`).
+pub const ACTIVE_BLOCK_HANDLE_PILL_ID: &str = "active-block-handle-pill";
+
+/// Logical dimensions `(width, height)` of the floating active-block handle pill (`⋮⋮ | +`).
+pub(super) const ACTIVE_BLOCK_HANDLE_PILL_SIZE: Size = Size::new(68.0, 30.0);
+
+/// Computes pane-local `(x, y)` for the hover-free active-block floating handle pill.
+///
+/// Prefers floating directly above the active block (`br.y - pill.height - 4 px`) when room
+/// exists above it, tucks neatly below top-edge blocks when space exists beneath them, and falls
+/// back to the active block's top-right corner for tall blocks spanning the viewport. Always
+/// clamps to finite coordinates keeping the entire pill inside `[0..viewport.width, 0..viewport.height]`.
+#[must_use]
+pub fn compute_active_block_handle_pos(
+    br: crate::render_list::VisibleBlockRect,
+    viewport: Size,
+    pill_size: Size,
+) -> iced::Point {
+    const GAP: f32 = 4.0;
+    let vp_w = if viewport.width.is_finite() {
+        viewport.width.max(0.0)
+    } else {
+        0.0
+    };
+    let vp_h = if viewport.height.is_finite() {
+        viewport.height.max(0.0)
+    } else {
+        0.0
+    };
+    let pw = if pill_size.width.is_finite() {
+        pill_size.width.max(0.0)
+    } else {
+        0.0
+    };
+    let ph = if pill_size.height.is_finite() {
+        pill_size.height.max(0.0)
+    } else {
+        0.0
+    };
+    let max_x = (vp_w - pw).max(0.0);
+    let max_y = (vp_h - ph).max(0.0);
+    let min_x = GAP.min(max_x);
+    let max_x_in = (max_x - GAP).max(min_x);
+
+    let br_x = if br.x.is_finite() { br.x } else { min_x };
+    let br_y = if br.y.is_finite() { br.y } else { 0.0 };
+    let br_w = if br.width.is_finite() {
+        br.width.max(0.0)
+    } else {
+        0.0
+    };
+    let br_h = if br.height.is_finite() {
+        br.height.max(0.0)
+    } else {
+        0.0
+    };
+
+    let (raw_x, raw_y) = if br_y >= ph + GAP && br_y <= vp_h - GAP {
+        (br_x, br_y - ph - GAP)
+    } else if br_y + br_h + GAP + ph <= vp_h {
+        (br_x, (br_y + br_h + GAP).max(GAP))
+    } else {
+        (br_x + br_w - pw, GAP.min(max_y))
+    };
+
+    iced::Point::new(raw_x.clamp(min_x, max_x_in), raw_y.clamp(0.0, max_y))
+}
+
 /// Stable semantic Iced widget ID for the Citation Editor modal card container.
 pub const CITATION_EDITOR_MODAL_ID: &str = "citation-editor-modal";
 
@@ -54,6 +122,16 @@ impl FolioApp {
     #[must_use]
     pub fn safe_insets(&self) -> crate::platform::SafeInsets {
         self.chrome.safe_insets
+    }
+
+    /// Single authority deciding whether the active pane renders the hover-free floating
+    /// active-block handle pill (`⋮⋮ | +`) instead of desktop hover-only margin handles.
+    ///
+    /// Enabled on compact widths (`< 680 px`, including resized narrow desktop windows) and on
+    /// wider screens once touch input occurs (tablets / iPads).
+    #[must_use]
+    pub(super) fn uses_active_block_handle(&self) -> bool {
+        self.responsive_metrics().is_compact_width() || self.input.last_input_was_touch
     }
 
     /// Computes the pure view-time responsive layout projection for the current window size

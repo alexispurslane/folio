@@ -202,6 +202,7 @@ pub enum Message {
     },
     BlockGripperPress(PaneId, usize, f32, f32),
     BlockDragMove(f32),
+    TouchBlockDragMove(f32),
     BlockDragRelease,
     ShiftHeldChanged(bool),
     DeleteSelectedBlocks,

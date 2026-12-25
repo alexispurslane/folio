@@ -378,9 +378,12 @@ impl FolioApp {
             },
         });
 
-        container(selector)
+        let resp = self.responsive_metrics();
+        let max_picker_h = resp.clamp_popover_height(560.0, 24.0);
+        container(crate::kinetic_scrollable::kinetic_scrollable(selector).height(Length::Shrink))
             .width(Length::Fill)
             .max_width(picker_w)
+            .max_height(max_picker_h)
             .padding(10)
             .style(move |_| kit::elevated_popover_surface(p))
             .into()
@@ -651,7 +654,10 @@ impl FolioApp {
             col = col.push(kit::hairline_h(p.border)).push(selector_el);
         }
 
-        if selected_count == 1 && menu.query.trim().is_empty() {
+        if selected_count == 1
+            && menu.query.trim().is_empty()
+            && !self.uses_active_block_handle()
+        {
             col = col.push(kit::hairline_h(p.border)).push(
                 text("Hold Shift + click handles to select more")
                     .size(10.0)
@@ -660,8 +666,8 @@ impl FolioApp {
         }
 
         let max_menu_h = resp.clamp_popover_height(620.0, 24.0);
-        let primary_card: Element<'a, Message> = opaque(
-            container(scrollable(col).height(Length::Shrink))
+        let primary_card: Element<'a, Message> = crate::motion_widgets::touch_opaque(
+            container(crate::kinetic_scrollable::kinetic_scrollable(col).height(Length::Shrink))
                 .width(Length::Fixed(menu_w))
                 .max_height(max_menu_h)
                 .padding(8)
@@ -853,7 +859,7 @@ impl FolioApp {
             row_offset_y + dual_shift + multi_shift
         };
         let sub_col = self.build_block_menu_flag_actions(menu, sub_kind, &summary);
-        container(opaque(
+        container(crate::motion_widgets::touch_opaque(
             container(sub_col)
                 .width(Length::Fixed(BLOCK_MENU_SUBMENU_W))
                 .padding(6)

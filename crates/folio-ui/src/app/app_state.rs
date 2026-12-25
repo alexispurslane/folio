@@ -108,9 +108,6 @@ pub(crate) struct ChromeState {
     pub(super) safe_insets: crate::platform::SafeInsets,
     pub(super) last_overlay_drawer_side: crate::responsive::OverlayDrawerSide,
     pub(super) settings_tab: SettingsTab,
-    /// When `true` on compact viewports (`settings_compact_nav`), Settings displays the selected
-    /// category detail screen with a Back header instead of the root vertical category list.
-    pub(super) settings_compact_detail_open: bool,
     pub(super) quit_committed: bool,
     pub(super) autosave_retry_after_ms: Option<u64>,
     /// Last non-empty `(outline_open, right_panel_open)` pair remembered by `ToggleWorkbench`.
@@ -125,7 +122,6 @@ impl Default for ChromeState {
             safe_insets: crate::platform::SafeInsets::default(),
             last_overlay_drawer_side: crate::responsive::OverlayDrawerSide::Left,
             settings_tab: SettingsTab::default(),
-            settings_compact_detail_open: false,
             quit_committed: false,
             autosave_retry_after_ms: None,
             saved_workbench_panels: (true, true),
@@ -420,6 +416,9 @@ pub(crate) struct InputState {
     /// Active editor `PaneId` holding Iced keyboard focus (`0` when blurred or a chrome input is focused).
     pub(super) focused_editor_pane: Arc<AtomicU64>,
     pub(super) shift_held: bool,
+    /// `true` once the user interacts via touch on the canvas, enabling hover-free active-block
+    /// handles even on tablet-sized screens (`>= 680 px`). Cleared on desktop mouse hover/click.
+    pub(super) last_input_was_touch: bool,
     pub(super) active_prefix: Option<KeyPrefix>,
     pub(super) active_isearch: Option<String>,
     /// Slash popup the user closed with Escape, kept closed while the same `/query` run continues.

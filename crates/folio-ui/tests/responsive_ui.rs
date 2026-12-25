@@ -10,15 +10,16 @@ use folio_integrations::atproto::{
 use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::FontLibrary;
 use folio_ui::app::{
-    CITATION_EDITOR_MODAL_ID, EDIT_ENTITY_CANCEL_ID, EDIT_ENTITY_MODAL_ID,
-    EDIT_ENTITY_NAME_INPUT_ID, EDIT_ENTITY_SAVE_ID, EntitiesInspectorAction, FileMenuSubmenu,
-    FolioBootConfig, IntegrationsAction, KILL_RING_MODAL_ID, LEFT_OVERLAY_DRAWER_ID, LeftDrawer,
-    MARGIN_COMMENT_EDITOR_ID, Message, OVERLAY_SIDEBAR_SCRIM_ID, PUBLISH_CANCEL_ID,
-    PUBLISH_DIALOG_ID, PUBLISH_SUBMIT_ID, RIGHT_OVERLAY_DRAWER_ID, RIGHT_TAB_ENTITIES_ID,
-    RightDrawer, SESSION_TIMER_POPOVER_ID, SESSION_TIMER_START_PAUSE_ID, SETTINGS_BACK_BUTTON_ID,
-    SETTINGS_MODAL_CARD_ID, SETTINGS_NAV_INTEGRATIONS_ID, SETTINGS_NAV_UPDATES_ID,
-    SessionTimerAction, SettingsTab, TITLEBAR_COMMAND_PALETTE_ID, TITLEBAR_FILE_MENU_ID,
-    UNSAVED_CHANGES_DIALOG_ID, UNSAVED_DIALOG_CANCEL_ID, UNSAVED_DIALOG_SAVE_ID,
+    ACTIVE_BLOCK_HANDLE_PILL_ID, CITATION_EDITOR_MODAL_ID, EDIT_ENTITY_CANCEL_ID,
+    EDIT_ENTITY_MODAL_ID, EDIT_ENTITY_NAME_INPUT_ID, EDIT_ENTITY_SAVE_ID, EntitiesInspectorAction,
+    FileMenuSubmenu, FolioBootConfig, IntegrationsAction, KILL_RING_MODAL_ID,
+    LEFT_OVERLAY_DRAWER_ID, LeftDrawer, MARGIN_COMMENT_EDITOR_ID, Message,
+    OVERLAY_SIDEBAR_SCRIM_ID, PUBLISH_CANCEL_ID, PUBLISH_DIALOG_ID, PUBLISH_SUBMIT_ID,
+    RIGHT_OVERLAY_DRAWER_ID, RIGHT_TAB_ENTITIES_ID, RightDrawer, SESSION_TIMER_POPOVER_ID,
+    SESSION_TIMER_START_PAUSE_ID, SETTINGS_BACK_BUTTON_ID, SETTINGS_MODAL_CARD_ID,
+    SETTINGS_NAV_INTEGRATIONS_ID, SETTINGS_NAV_UPDATES_ID, SessionTimerAction, SettingsTab,
+    TITLEBAR_COMMAND_PALETTE_ID, TITLEBAR_FILE_MENU_ID, UNSAVED_CHANGES_DIALOG_ID,
+    UNSAVED_DIALOG_CANCEL_ID, UNSAVED_DIALOG_SAVE_ID, compute_active_block_handle_pos,
 };
 use folio_ui::command_palette::PaletteMessage;
 use folio_ui::{
@@ -983,4 +984,229 @@ fn sway_qa_regressions_docked_tablet_titlebar_and_narrow_hud_toast_do_not_clip()
         unclamped_w <= inner_avail_w + 0.5,
         "rendered title {rendered_title:?} has unclamped glyph width {unclamped_w:.1} px > inner title box width {inner_avail_w:.1} px (hard-clips mid-glyph!)"
     );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 128,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn active_block_handle_pos_stays_inside_viewport_and_prefers_above_block(
+        vp_w in 280.0f32..=1600.0,
+        vp_h in 220.0f32..=1200.0,
+        br_x in 8.0f32..=200.0,
+        br_y in -20.0f32..=1000.0,
+        br_h in 20.0f32..=900.0,
+    ) {
+        let br_w = (vp_w - br_x - 12.0).max(80.0);
+        let br = folio_ui::VisibleBlockRect {
+            block_idx: 0,
+            block_type: folio_core::BlockType::Text,
+            x: br_x.min(vp_w - 90.0).max(8.0),
+            y: br_y.min(vp_h - 10.0),
+            width: br_w,
+            height: br_h,
+            grip_y: br_y.max(4.0),
+            content_indent_x: 0.0,
+            content_top_pad_y: 0.0,
+        };
+        let pill = Size::new(68.0, 30.0);
+        let pos = compute_active_block_handle_pos(br, Size::new(vp_w, vp_h), pill);
+        prop_assert!(pos.x.is_finite() && pos.y.is_finite());
+        prop_assert!(pos.x >= 0.0 && pos.x + pill.width <= vp_w + 0.5);
+        prop_assert!(pos.y >= 0.0 && pos.y + pill.height <= vp_h + 0.5);
+        if br.y >= pill.height + 4.0 && br.y <= vp_h - 4.0 {
+            prop_assert!(
+                pos.y + pill.height <= br.y + 0.5,
+                "when room exists above the active block (br.y={}), pill must sit above it (pos.y={})",
+                br.y,
+                pos.y
+            );
+        }
+    }
+}
+
+#[test]
+fn active_block_floating_pill_appears_on_compact_and_touch_tablets_opens_insert_and_block_menu_and_hides_on_selection() {
+    use folio_core::{BlockType, DocPos};
+    use folio_ui::BLOCK_INSERT_BOTTOM_BUTTON_ID;
+    use folio_ui::doc_widget::DocumentSignal;
+    use iced::{Event, touch};
+
+    let (_dir, mut app) = boot_app_with_text("Alpha block.\n\nBeta block.\n\nGamma block.");
+    let pid = app.workspace.focused_pane;
+
+    // 1. Desktop wide with no touch input: active-block floating pill stays hidden (desktop uses hover).
+    resize_app(&mut app, VP_DESKTOP);
+    let _ = app.pump_focused_pane_frame(VP_DESKTOP.width, VP_DESKTOP.height);
+    {
+        let mut sim = sim_at(&app, VP_DESKTOP);
+        assert!(
+            sim.find(selector::id(ACTIVE_BLOCK_HANDLE_PILL_ID)).is_err(),
+            "wide desktop without touch input must not render active-block floating pill"
+        );
+    }
+
+    // 2. Touch tap on a tablet (768x1024) activates the hover-free active-block floating pill!
+    resize_app(&mut app, VP_TABLET);
+    let _ = app.pump_focused_pane_frame(VP_TABLET.width, VP_TABLET.height);
+    let _ = app.update(Message::Document(DocumentSignal::TouchTapped {
+        pane_id: pid.0,
+        local_x: 120.0,
+        local_y: 80.0,
+        viewport_width: VP_TABLET.width,
+        tap_streak: 1,
+    }));
+    let tablet_pill = find_id_bounds(&app, VP_TABLET, ACTIVE_BLOCK_HANDLE_PILL_ID);
+    assert_bounds_inside_viewport(ACTIVE_BLOCK_HANDLE_PILL_ID, tablet_pill, VP_TABLET);
+
+    // 3. Phone width (375x812): floating pill appears immediately with grip + insert buttons.
+    resize_app(&mut app, VP_PHONE);
+    let _ = app.pump_focused_pane_frame(VP_PHONE.width, VP_PHONE.height);
+    app.set_active_cursor_and_mark(DocPos::new(1, 2), None);
+    let _ = app.pump_focused_pane_frame(VP_PHONE.width, VP_PHONE.height);
+
+    let phone_pill = find_id_bounds(&app, VP_PHONE, ACTIVE_BLOCK_HANDLE_PILL_ID);
+    assert_bounds_inside_viewport(ACTIVE_BLOCK_HANDLE_PILL_ID, phone_pill, VP_PHONE);
+    let grip_bounds = find_id_bounds(&app, VP_PHONE, "block-drag-gripper");
+    let plus_bounds = find_id_bounds(&app, VP_PHONE, BLOCK_INSERT_BOTTOM_BUTTON_ID);
+    assert_bounds_inside_viewport("block-drag-gripper", grip_bounds, VP_PHONE);
+    assert_bounds_inside_viewport(BLOCK_INSERT_BOTTOM_BUTTON_ID, plus_bounds, VP_PHONE);
+
+    // 4. Tapping `+` opens InsertPicker inside viewport and inserts a new block after active block.
+    let _ = click_id_at(&mut app, VP_PHONE, BLOCK_INSERT_BOTTOM_BUTTON_ID);
+    let picker_input = find_id_bounds(&app, VP_PHONE, "insert-picker-search");
+    assert_bounds_inside_viewport("insert-picker-search", picker_input, VP_PHONE);
+    let before_blocks = app.inspect_ui_state().active_doc_blocks.len();
+    let _ = app.update(Message::InsertBlockType(pid, 2, BlockType::Quote));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks.len(),
+        before_blocks + 1
+    );
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[2].0,
+        BlockType::Quote
+    );
+
+    // 5. Touch-tapping `⋮⋮` (`FingerPressed` + `FingerLifted` with no drag) opens BlockMenu
+    // and allows Duplicate / Turn into / Delete!
+    app.set_active_cursor_and_mark(DocPos::new(1, 0), None);
+    let _ = app.pump_focused_pane_frame(VP_PHONE.width, VP_PHONE.height);
+    let grip_pt = find_id_bounds(&app, VP_PHONE, "block-drag-gripper").center();
+    let tap_msgs = {
+        let mut sim = sim_at(&app, VP_PHONE);
+        sim.point_at(grip_pt);
+        let _ = sim.simulate([
+            Event::Touch(touch::Event::FingerPressed {
+                id: touch::Finger(1),
+                position: grip_pt,
+            }),
+            Event::Touch(touch::Event::FingerLifted {
+                id: touch::Finger(1),
+                position: grip_pt,
+            }),
+        ]);
+        sim.into_messages().collect::<Vec<_>>()
+    };
+    let _ = apply_msgs(&mut app, tap_msgs);
+    let bm_search = find_id_bounds(&app, VP_PHONE, "block-menu-search");
+    assert_bounds_inside_viewport("block-menu-search", bm_search, VP_PHONE);
+    let before_dup = app.inspect_ui_state().active_doc_blocks.len();
+    let _ = click_text_at(&mut app, VP_PHONE, "Duplicate");
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks.len(),
+        before_dup + 1,
+        "tapping Duplicate in BlockMenu opened from floating pill must duplicate the active block"
+    );
+
+    // 6. Active inline text selection hides the floating pill so SelectionToolbar stays uncluttered.
+    app.set_active_cursor_and_mark(DocPos::new(0, 5), Some(DocPos::new(0, 0)));
+    let _ = app.pump_focused_pane_frame(VP_PHONE.width, VP_PHONE.height);
+    {
+        let mut sim = sim_at(&app, VP_PHONE);
+        assert!(
+            sim.find(selector::id(ACTIVE_BLOCK_HANDLE_PILL_ID)).is_err(),
+            "floating block handle pill must hide while text range selection is active"
+        );
+    }
+}
+
+#[test]
+fn touch_drag_on_active_block_gripper_reorders_blocks_across_canvas_without_opening_block_menu() {
+    use folio_core::DocPos;
+    use iced::{Event, touch};
+
+    let (_dir, mut app) = boot_app_with_text("Alpha block.\n\nBeta block.\n\nGamma block.");
+    resize_app(&mut app, VP_PHONE);
+    app.set_active_cursor_and_mark(DocPos::new(0, 0), None);
+    let _ = app.pump_focused_pane_frame(VP_PHONE.width, VP_PHONE.height);
+
+    let grip_pt = find_id_bounds(&app, VP_PHONE, "block-drag-gripper").center();
+
+    // Step 1: Finger presses directly on the floating `⋮⋮` drag gripper.
+    let press_msgs = {
+        let mut sim = sim_at(&app, VP_PHONE);
+        sim.point_at(grip_pt);
+        let _ = sim.simulate([Event::Touch(touch::Event::FingerPressed {
+            id: touch::Finger(9),
+            position: grip_pt,
+        })]);
+        sim.into_messages().collect::<Vec<_>>()
+    };
+    let _ = apply_msgs(&mut app, press_msgs);
+    assert!(
+        app.active_block_drag_drop_invalid_for_tests().is_none() || app.inspect_ui_state().active_doc_blocks.len() == 3
+    );
+
+    // Step 2: Finger drags vertically down across the canvas past block 2 ("Gamma block.") and lifts.
+    let drag_points = [
+        Point::new(grip_pt.x, grip_pt.y + 4.0),
+        Point::new(grip_pt.x, grip_pt.y + 60.0),
+        Point::new(grip_pt.x, grip_pt.y + 180.0),
+        Point::new(grip_pt.x, grip_pt.y + 320.0),
+    ];
+    for pt in drag_points {
+        let move_msgs = {
+            let mut sim = sim_at(&app, VP_PHONE);
+            sim.point_at(pt);
+            let _ = sim.simulate([Event::Touch(touch::Event::FingerMoved {
+                id: touch::Finger(9),
+                position: pt,
+            })]);
+            sim.into_messages().collect::<Vec<_>>()
+        };
+        let _ = apply_msgs(&mut app, move_msgs);
+    }
+
+    let lift_pt = drag_points[drag_points.len() - 1];
+    let lift_msgs = {
+        let mut sim = sim_at(&app, VP_PHONE);
+        sim.point_at(lift_pt);
+        let _ = sim.simulate([Event::Touch(touch::Event::FingerLifted {
+            id: touch::Finger(9),
+            position: lift_pt,
+        })]);
+        sim.into_messages().collect::<Vec<_>>()
+    };
+    let _ = apply_msgs(&mut app, lift_msgs);
+
+    let texts: Vec<String> = app
+        .inspect_ui_state()
+        .active_doc_blocks
+        .into_iter()
+        .map(|(_, t)| t)
+        .collect();
+    assert_eq!(
+        texts,
+        vec![
+            "Beta block.".to_owned(),
+            "Gamma block.".to_owned(),
+            "Alpha block.".to_owned(),
+        ],
+        "touch dragging block 0 down past block 2 must reorder Alpha to the end"
+    );
+    app.check_internal_invariants();
 }

@@ -202,6 +202,9 @@ impl FolioApp {
         if let Some(gripper) = self.view_pane_drag_gripper(pane_id, active_tab_model) {
             hover_stack = hover_stack.push(gripper);
         }
+        if let Some(pill) = self.view_pane_active_block_handle(pane_id, active_tab_model) {
+            hover_stack = hover_stack.push(pill);
+        }
         for trans_btn in self.view_pane_transclusion_buttons(pane_id, active_tab_model) {
             hover_stack = hover_stack.push(trans_btn);
         }
@@ -450,10 +453,11 @@ impl FolioApp {
             ));
         }
         let hovered = HoveredBlock::new(br, cached_hb.insert_edge);
-        let insert_bar_visible = match hovered.insert_edge {
-            BlockInsertEdge::Top => br.y >= 0.0,
-            BlockInsertEdge::Bottom => br.y + br.height >= 24.0,
-        };
+        let insert_bar_visible = !self.uses_active_block_handle()
+            && match hovered.insert_edge {
+                BlockInsertEdge::Top => br.y >= 0.0,
+                BlockInsertEdge::Bottom => br.y + br.height >= 24.0,
+            };
         if insert_bar_visible {
             out.push(self.view_block_insert_bar(pane_id, hovered));
         }
@@ -756,7 +760,7 @@ impl FolioApp {
             stack![
                 dismiss_backdrop(),
                 UnclampedPin::clamped(
-                    opaque(self.view_insert_picker(picker, picker_w)),
+                    crate::motion_widgets::touch_opaque(self.view_insert_picker(picker, picker_w)),
                     origin_x + picker.x,
                     origin_y + picker.y,
                     8.0,
@@ -886,7 +890,8 @@ impl FolioApp {
         pane_id: PaneId,
         active_tab: Option<&'a LiveTabModel>,
     ) -> Option<Element<'a, Message>> {
-        if self.drag.is_active()
+        if self.uses_active_block_handle()
+            || self.drag.is_active()
             || self.overlay.blocks_drag_gripper()
             || self.is_wordstar_hud_visible()
         {
@@ -946,6 +951,147 @@ impl FolioApp {
             ))
             .on_release(Message::BlockDragRelease);
         Some(pin(opaque(grip_btn)).x(grip_x).y(grip_y).into())
+    }
+
+    /// Hover-free floating handle pill (`⋮⋮ | +`) anchored to the active block on compact
+    /// viewports (`< 680 px`) and touchscreens. Tapping `⋮⋮` opens `BlockMenu`; dragging `⋮⋮`
+    /// reorders blocks live on canvas; tapping `+` opens `InsertPicker` below the active block.
+    fn view_pane_active_block_handle<'a>(
+        &'a self,
+        pane_id: PaneId,
+        active_tab: Option<&'a LiveTabModel>,
+    ) -> Option<Element<'a, Message>> {
+        if pane_id != self.workspace.focused_pane
+            || !self.uses_active_block_handle()
+            || self.drag.is_active()
+            || self.overlay.is_open()
+            || self.is_wordstar_hud_visible()
+        {
+            return None;
+        }
+        let tab = active_tab?;
+        if tab.session.selection().is_some() || !tab.selected_blocks.is_empty() {
+            return None;
+        }
+        let active_idx = tab.session.cursor.block;
+        let br = tab
+            .visible_blocks
+            .iter()
+            .copied()
+            .find(|r| r.block_idx == active_idx)?;
+        if br.block_type == BlockType::BibliographyEntry {
+            return None;
+        }
+        let fallback = self.pane_effective_viewport_size(pane_id);
+        let vp_w = if tab.last_viewport_width > 1.0 {
+            tab.last_viewport_width
+        } else {
+            fallback.width
+        };
+        let vp_h = if tab.last_viewport_height > 1.0 {
+            tab.last_viewport_height
+        } else {
+            fallback.height
+        };
+        if br.y + br.height <= 12.0 || br.y >= vp_h - 8.0 {
+            return None;
+        }
+
+        let pill_size = super::responsive_ops::ACTIVE_BLOCK_HANDLE_PILL_SIZE;
+        let pill_pos = super::compute_active_block_handle_pos(br, iced::Size::new(vp_w, vp_h), pill_size);
+        let p = self.settings.theme.palette();
+        let dark = kit::is_dark_palette(p);
+        let menu_x = pill_pos.x;
+        let menu_y = pill_pos.y + pill_size.height + 6.0;
+
+        let grip_cell = container(icons::icon_svg(icons::GRIP_SVG, 14.0, kit::rgba(p.muted_ink)))
+            .id(Id::new("block-drag-gripper"))
+            .width(Length::Fixed(33.0))
+            .height(Length::Fixed(pill_size.height))
+            .center_x(Length::Fixed(33.0))
+            .center_y(Length::Fixed(pill_size.height));
+        let grip_btn = mouse_area(grip_cell)
+            .interaction(mouse::Interaction::Grab)
+            .on_press(Message::BlockGripperPress(
+                pane_id,
+                br.block_idx,
+                menu_x,
+                menu_y,
+            ))
+            .on_release(Message::BlockDragRelease);
+
+        let divider = container(space::horizontal())
+            .width(Length::Fixed(1.0))
+            .height(Length::Fixed(16.0))
+            .style(move |_| kit::flat_surface(p.border));
+
+        let plus_btn = button(
+            container(icons::icon_svg(icons::PLUS_SVG, 14.0, kit::rgba(p.muted_ink)))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill),
+        )
+        .padding(0)
+        .width(Length::Fixed(33.0))
+        .height(Length::Fixed(pill_size.height))
+        .style(move |_, status| {
+            let active = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: active.then(|| Background::Color(kit::rgba(p.selection))),
+                text_color: kit::rgba(if active { p.accent } else { p.muted_ink }),
+                border: Border {
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: iced::border::Radius {
+                        top_left: 0.0,
+                        top_right: 7.0,
+                        bottom_right: 7.0,
+                        bottom_left: 0.0,
+                    },
+                },
+                ..button::Style::default()
+            }
+        })
+        .on_press(Message::OpenInsertPicker(
+            pane_id,
+            br.block_idx + 1,
+            menu_x,
+            menu_y,
+        ));
+
+        let pill = container(
+            row![
+                grip_btn,
+                divider,
+                kit::with_id(BLOCK_INSERT_BOTTOM_BUTTON_ID, plus_btn),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .id(Id::new(super::ACTIVE_BLOCK_HANDLE_PILL_ID))
+        .width(Length::Fixed(pill_size.width))
+        .height(Length::Fixed(pill_size.height))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(kit::rgba(p.paper))),
+            border: Border {
+                color: kit::rgba(p.border),
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            shadow: Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, if dark { 0.36 } else { 0.11 }),
+                offset: Vector::new(0.0, 2.0),
+                blur_radius: 8.0,
+            },
+            ..container::Style::default()
+        });
+
+        Some(
+            pin(crate::motion_widgets::touch_opaque(pill))
+                .x(pill_pos.x)
+                .y(pill_pos.y)
+                .into(),
+        )
     }
 
     fn view_split_drop_overlay(&self, pane_id: PaneId, visible: bool) -> Element<'_, Message> {

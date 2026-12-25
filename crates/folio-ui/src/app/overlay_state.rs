@@ -49,7 +49,11 @@ pub(crate) enum ActiveOverlay {
     #[default]
     None,
     /// Settings modal (active tab persists on `ChromeState::settings_tab`).
-    Settings,
+    /// `compact_detail_open` lives inside this variant so closing Settings through any path
+    /// makes stale compact detail state unrepresentable by construction.
+    Settings {
+        compact_detail_open: bool,
+    },
     FileMenu(FileMenuSubmenu),
     CommandPalette(palette_view::CommandPaletteState),
     CitationEditor(Box<CitationEditorState>),
@@ -107,7 +111,7 @@ impl ActiveOverlay {
                 refocuses_editor_on_dismiss: true,
             },
             Self::CommandPalette(_)
-            | Self::Settings
+            | Self::Settings { .. }
             | Self::FileMenu(_)
             | Self::CitationEditor(_)
             | Self::EditEntity(_)
@@ -137,7 +141,7 @@ impl ActiveOverlay {
             Self::BlockMenu(menu) => super::ShortcutOverlayState::PaletteLike {
                 empty_block_menu: menu.query.is_empty(),
             },
-            Self::Settings => super::ShortcutOverlayState::SettingsModal,
+            Self::Settings { .. } => super::ShortcutOverlayState::SettingsModal,
             Self::CitationEditor(_)
             | Self::EditEntity(_)
             | Self::KillRingPicker(_)
@@ -200,7 +204,25 @@ impl ActiveOverlay {
     }
 
     pub(super) fn is_settings(&self) -> bool {
-        matches!(self, Self::Settings)
+        matches!(self, Self::Settings { .. })
+    }
+
+    pub(super) fn is_settings_compact_detail_open(&self) -> bool {
+        matches!(
+            self,
+            Self::Settings {
+                compact_detail_open: true
+            }
+        )
+    }
+
+    pub(super) fn set_settings_compact_detail_open(&mut self, open: bool) {
+        if let Self::Settings {
+            compact_detail_open,
+        } = self
+        {
+            *compact_detail_open = open;
+        }
     }
 
     pub(super) fn is_file_menu(&self) -> bool {
@@ -467,7 +489,7 @@ impl ActiveOverlay {
     }
 
     pub(super) fn close_chrome_overlay(&mut self) {
-        if matches!(self, Self::Settings | Self::FileMenu(_)) {
+        if matches!(self, Self::Settings { .. } | Self::FileMenu(_)) {
             *self = Self::None;
         }
     }
@@ -539,6 +561,10 @@ impl ActiveDrag {
         matches!(self, Self::Tab(_))
     }
 
+    pub(super) fn is_block(&self) -> bool {
+        matches!(self, Self::Block(_))
+    }
+
     pub(super) fn as_tab(&self) -> Option<&DraggedTab> {
         match self {
             Self::Tab(drag) => Some(drag),
@@ -597,9 +623,6 @@ impl FolioApp {
             ActiveOverlay::Publish(_) if !self.overlay.is_publish() => {
                 self.publish_runtime.cancel_active();
             }
-            ActiveOverlay::Settings if !self.overlay.is_settings() => {
-                self.chrome.settings_compact_detail_open = false;
-            }
             _ => {}
         }
     }
@@ -649,11 +672,10 @@ impl FolioApp {
     /// per-overlay cleanup. On compact viewports inside a Settings category detail screen, the
     /// first dismiss pops back to the Settings category list without closing Settings.
     pub(super) fn dismiss_top_overlay(&mut self) -> Task<Message> {
-        if self.overlay.is_settings()
-            && self.responsive_metrics().settings_compact_nav()
-            && self.chrome.settings_compact_detail_open
+        if self.responsive_metrics().settings_compact_nav()
+            && self.overlay.is_settings_compact_detail_open()
         {
-            self.chrome.settings_compact_detail_open = false;
+            self.overlay.set_settings_compact_detail_open(false);
             return Task::none();
         }
         let refocus = self.overlay.descriptor().refocuses_editor_on_dismiss;

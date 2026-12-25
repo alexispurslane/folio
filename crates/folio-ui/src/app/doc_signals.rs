@@ -50,8 +50,16 @@ impl FolioApp {
                 pane_id,
                 entity_name,
             } => self.inspect_entity_from_canvas(PaneId(pane_id), &entity_name),
-            DocumentSignal::BlockDragMoved { window_y, .. } => {
-                self.dispatch_update(Message::BlockDragMove(window_y))
+            DocumentSignal::BlockDragMoved {
+                window_y,
+                from_touch,
+                ..
+            } => {
+                if from_touch {
+                    self.dispatch_update(Message::TouchBlockDragMove(window_y))
+                } else {
+                    self.dispatch_update(Message::BlockDragMove(window_y))
+                }
             }
             DocumentSignal::BlockSelectionMenuRequested {
                 pane_id,
@@ -267,6 +275,9 @@ impl FolioApp {
         hovered: Option<crate::render_list::HoveredBlock>,
         pointer_window_y: f32,
     ) -> Task<Message> {
+        if hovered.is_some() {
+            self.input.last_input_was_touch = false;
+        }
         let normalized = hovered.map(|hb| crate::render_list::HoveredBlock::new(hb.rect, hb.insert_edge));
         let suppress = self.drag.is_active() || self.overlay.blocks_drag_gripper();
         if let Some(tab_id) = self.workspace.active_tab_of(pid).map(|t| t.tab_id)
@@ -582,6 +593,7 @@ impl FolioApp {
         local_y: f32,
         viewport_width: f32,
     ) -> Task<Message> {
+        self.input.last_input_was_touch = false;
         let focus_task = self.focus_pane_on_press(pane_id, true);
         let prev_anchor = self.active_pane_cursor_anchor(pane_id);
 
@@ -661,6 +673,7 @@ impl FolioApp {
         window_pos: (f32, f32),
         viewport_width: f32,
     ) -> Task<Message> {
+        self.input.last_input_was_touch = false;
         let focus_task = self.focus_pane_on_press(pane_id, false);
 
         let Some((has_selection, click_pos)) = self.with_pane_pointer_env(pane_id, |tab, env| {
@@ -953,6 +966,7 @@ impl FolioApp {
         &mut self,
         hold: super::app_state::PendingTouchHold,
     ) -> Task<Message> {
+        self.input.last_input_was_touch = true;
         let focus_task = self.focus_pane_on_press(hold.pane_id, true);
         if let Some(tab_id) = self.workspace.active_tab_of(hold.pane_id).map(|t| t.tab_id) {
             self.motion
@@ -1000,6 +1014,7 @@ impl FolioApp {
         viewport_width: f32,
         tap_streak: u8,
     ) -> Task<Message> {
+        self.input.last_input_was_touch = true;
         let focus_task = self.focus_pane_on_press(pane_id, true);
         let prev_anchor = self.active_pane_cursor_anchor(pane_id);
         let point = crate::doc_widget::HitTestPoint {
@@ -1045,6 +1060,7 @@ impl FolioApp {
         velocity_px_per_sec: f32,
         viewport_height: f32,
     ) -> Task<Message> {
+        self.input.last_input_was_touch = true;
         let Some(tab_id) = self.workspace.active_tab_of(pane_id).map(|t| t.tab_id) else {
             return Task::none();
         };
@@ -1068,6 +1084,7 @@ impl FolioApp {
         pane_id: PaneId,
         which: SelectionHandleKind,
     ) -> Task<Message> {
+        self.input.last_input_was_touch = true;
         if let Some(tab) = self.pane_active_tab_mut(pane_id) {
             apply_touch_handle_drag_start(tab, which);
         }

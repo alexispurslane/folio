@@ -136,6 +136,7 @@ pub enum DocumentSignal {
     BlockDragMoved {
         pane_id: u64,
         window_y: f32,
+        from_touch: bool,
     },
     BlockSelectionMenuRequested {
         pane_id: u64,

@@ -107,10 +107,11 @@ pub use publish_ops::{
     resolve_initial_checked_publications,
 };
 pub use responsive_ops::{
-    CITATION_EDITOR_MODAL_ID, KILL_RING_MODAL_ID, LEFT_OVERLAY_DRAWER_CLOSE_ID,
-    LEFT_OVERLAY_DRAWER_ID, OVERLAY_SIDEBAR_SCRIM_ID, RIGHT_OVERLAY_DRAWER_CLOSE_ID,
-    RIGHT_OVERLAY_DRAWER_ID, SETTINGS_BACK_BUTTON_ID, SETTINGS_MODAL_CARD_ID,
-    TITLEBAR_COMMAND_PALETTE_ID, TITLEBAR_FILE_MENU_ID,
+    ACTIVE_BLOCK_HANDLE_PILL_ID, CITATION_EDITOR_MODAL_ID, KILL_RING_MODAL_ID,
+    LEFT_OVERLAY_DRAWER_CLOSE_ID, LEFT_OVERLAY_DRAWER_ID, OVERLAY_SIDEBAR_SCRIM_ID,
+    RIGHT_OVERLAY_DRAWER_CLOSE_ID, RIGHT_OVERLAY_DRAWER_ID, SETTINGS_BACK_BUTTON_ID,
+    SETTINGS_MODAL_CARD_ID, TITLEBAR_COMMAND_PALETTE_ID, TITLEBAR_FILE_MENU_ID,
+    compute_active_block_handle_pos,
 };
 pub use update_ops::{
     AppUpdateUiState, SETTINGS_AUTO_UPDATE_CHECKBOX_ID, SETTINGS_NAV_UPDATES_ID,
@@ -319,7 +320,9 @@ pub(super) struct BlockDragState {
     pub(super) from_block: usize,
     pub(super) anchor_x: f32,
     pub(super) anchor_y: f32,
-    pub(super) start_window_y: f32,
+    /// Initial pointer window Y used to distinguish a tap (`BlockMenu`) from a drag reorder.
+    /// `None` on touch until the first `FingerMoved` sample anchors the finger position.
+    pub(super) start_window_y: Option<f32>,
     pub(super) moved: bool,
     pub(super) drop_idx: usize,
     pub(super) drop_indicator: Option<crate::render_list::DropIndicator>,

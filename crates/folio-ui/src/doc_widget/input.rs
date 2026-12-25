@@ -94,6 +94,32 @@ impl<Message> DocumentWidget<Message> {
                 self.handle_right_button_pressed(ctx);
             }
             Event::Touch(touch_ev) => {
+                if self.flags.is_block_drag_pending() {
+                    match *touch_ev {
+                        iced::touch::Event::FingerMoved { position, .. } => {
+                            ctx.shell.publish((self.on_signal)(
+                                DocumentSignal::BlockDragMoved {
+                                    pane_id: self.pane_id,
+                                    window_y: position.y,
+                                    from_touch: true,
+                                },
+                            ));
+                            ctx.shell.request_redraw();
+                            ctx.shell.capture_event();
+                        }
+                        iced::touch::Event::FingerLifted { .. }
+                        | iced::touch::Event::FingerLost { .. } => {
+                            ctx.shell
+                                .publish((self.on_signal)(DocumentSignal::LeftReleased {
+                                    pane_id: self.pane_id,
+                                }));
+                            ctx.shell.request_redraw();
+                            ctx.shell.capture_event();
+                        }
+                        iced::touch::Event::FingerPressed { .. } => {}
+                    }
+                    return;
+                }
                 if matches!(touch_ev, iced::touch::Event::FingerPressed { .. })
                     && matches!(ctx.cursor, mouse::Cursor::Levitating(_))
                 {
@@ -219,6 +245,7 @@ impl<Message> DocumentWidget<Message> {
                 .publish((self.on_signal)(DocumentSignal::BlockDragMoved {
                     pane_id: self.pane_id,
                     window_y: position.y,
+                    from_touch: false,
                 }));
             ctx.shell.request_redraw();
             ctx.shell.capture_event();

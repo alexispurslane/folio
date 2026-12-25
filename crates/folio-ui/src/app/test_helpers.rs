@@ -1076,8 +1076,8 @@ impl FolioApp {
             "keyboard-blocking overlay must clear focused_editor_pane"
         );
         assert!(
-            self.overlay.is_settings() || !self.chrome.settings_compact_detail_open,
-            "settings_compact_detail_open must stay cleared whenever Settings is closed"
+            self.overlay.is_settings() || !self.overlay.is_settings_compact_detail_open(),
+            "settings compact detail state must stay unrepresentable when Settings is closed"
         );
         if let Some(palette) = self.overlay.as_command_palette() {
             let count = crate::command_palette::rank_palette_commands(
@@ -1400,6 +1400,7 @@ impl FolioApp {
         let tab = self.tab_models.get_mut(&tab_id)?;
         tab.last_viewport_width = viewport_w;
         tab.last_viewport_height = viewport_h;
+        tab.visible_blocks = Arc::from(frame.block_rects);
         if tab.typewriter_engaged(preference_on) {
             tab.scroll_y = frame.target_scroll_y;
         }

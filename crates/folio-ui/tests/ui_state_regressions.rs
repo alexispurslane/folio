@@ -8089,3 +8089,29 @@ fn closing_dirty_transcluded_tab_with_dont_save_or_undoing_before_writeback_drai
         "discarding the only dirty parent holding inline transclusion edits must revert surviving clean parent to disk"
     );
 }
+
+#[test]
+fn regression_closing_settings_via_pane_focus_clears_compact_detail_state() {
+    use folio_ui::app::SettingsTab;
+    use folio_ui::doc_widget::DocumentSignal;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![]);
+    let pane = app.workspace.focused_pane;
+
+    // Shrunk from `pbt_l1_tiling_heavy`: opening Settings directly to a tab (e.g. from the
+    // Command Palette) and then clicking the document pane closes Settings via `close_settings()`.
+    // Storing `compact_detail_open` inside `ActiveOverlay::Settings` makes stale detail state
+    // unrepresentable after any close path.
+    let _ = app.update(Message::OpenSettingsTab(SettingsTab::Typography));
+    assert!(app.inspect_ui_state().overlays.settings_open);
+
+    let _ = app.update(Message::Document(DocumentSignal::LeftPressed {
+        pane_id: pane.0,
+        local_x: 40.0,
+        local_y: 40.0,
+        viewport_width: 375.0,
+    }));
+    assert!(!app.inspect_ui_state().overlays.settings_open);
+    app.check_internal_invariants();
+}
