@@ -965,3 +965,111 @@ fn regression_selection_toolbar_subtracts_safe_insets_from_canvas_origin_so_it_n
         safe.top + 44.0
     );
 }
+
+#[test]
+fn desktop_mouse_drag_follows_same_all_blocks_full_promotion_rule_as_mobile() {
+    use folio_ui::DocumentSignal;
+    use iced::Point;
+
+    let (_dir, mut app) =
+        boot_app_with_text("Alpha one two\n\nBeta three four\n\nGamma five six");
+    let pid = app.workspace.focused_pane;
+    let (vp_w, vp_h) = (1100.0, 760.0);
+    let _ = app.update(Message::WindowResized(Size::new(vp_w, vp_h)));
+    let frame = app.render_pane_frame(pid, vp_w, vp_h).expect("frame");
+    let b0 = frame.block_rects[0];
+    let b1 = frame.block_rects[1];
+    let b2 = frame.block_rects[2];
+
+    // 1. Desktop mouse drag from mid-Block 0 through end of Block 1 or mid-Block 2 stays precise
+    // cross-block inline text selection (never hijacks into whole-block selection).
+    let _ = app.update(Message::Document(DocumentSignal::LeftPressed {
+        pane_id: pid.0,
+        local_x: b0.x + 48.0,
+        local_y: b0.y + 10.0,
+        viewport_width: vp_w,
+    }));
+    let _ = app.update(Message::Document(DocumentSignal::PointerDragged {
+        pane_id: pid.0,
+        local_x: b1.x + b1.width - 2.0,
+        local_y: b1.y + 10.0,
+        viewport_width: vp_w,
+        viewport_height: vp_h,
+        window_pos: Point::new(b1.x + b1.width - 2.0, b1.y + 50.0),
+    }));
+    assert_eq!(
+        app.active_selected_block_count(),
+        0,
+        "desktop drag with partial Block 0 + full Block 1 must stay inline"
+    );
+    let _ = app.update(Message::Document(DocumentSignal::PointerDragged {
+        pane_id: pid.0,
+        local_x: b2.x + 28.0,
+        local_y: b2.y + 10.0,
+        viewport_width: vp_w,
+        viewport_height: vp_h,
+        window_pos: Point::new(b2.x + 28.0, b2.y + 50.0),
+    }));
+    assert_eq!(
+        app.active_selected_block_count(),
+        0,
+        "desktop drag with partial Block 0 + full Block 1 + partial Block 2 must stay inline"
+    );
+    let _ = app.update(Message::Document(DocumentSignal::LeftReleased {
+        pane_id: pid.0,
+    }));
+    let (cur, mark) = app.active_tab_cursor_and_mark().expect("tab");
+    let mark = mark.expect("inline cross-block desktop selection must preserve mark");
+    assert_eq!(mark.min(cur).block, 0);
+    assert!(mark.min(cur).offset > 0);
+    assert_eq!(mark.max(cur).block, 2);
+    {
+        let mut sim = Simulator::with_size(iced::Settings::default(), Size::new(vp_w, vp_h), app.view());
+        assert!(sim.find(selector::id(SELECTION_TOOLBAR_ID)).is_ok());
+        assert!(sim.find(selector::id(SELECTION_LINK_BUTTON_ID)).is_err());
+    }
+
+    // 2. Desktop mouse drag from start of Block 0 (offset 0) to end of Block 1 covers ALL text of
+    // both intersecting blocks -> promotes to 2 selected blocks, un-promotes if dragged back into
+    // partial Block 1, and opens BlockMenu when released while fully covering Blocks 0..=1!
+    let _ = app.update(Message::Document(DocumentSignal::LeftPressed {
+        pane_id: pid.0,
+        local_x: b0.x,
+        local_y: b0.y + 10.0,
+        viewport_width: vp_w,
+    }));
+    let _ = app.update(Message::Document(DocumentSignal::PointerDragged {
+        pane_id: pid.0,
+        local_x: b1.x + 24.0,
+        local_y: b1.y + 10.0,
+        viewport_width: vp_w,
+        viewport_height: vp_h,
+        window_pos: Point::new(b1.x + 24.0, b1.y + 50.0),
+    }));
+    assert_eq!(
+        app.active_selected_block_count(),
+        0,
+        "desktop drag with full Block 0 + partial Block 1 must stay inline"
+    );
+    let _ = app.update(Message::Document(DocumentSignal::PointerDragged {
+        pane_id: pid.0,
+        local_x: b1.x + b1.width - 2.0,
+        local_y: b1.y + 10.0,
+        viewport_width: vp_w,
+        viewport_height: vp_h,
+        window_pos: Point::new(b1.x + b1.width - 2.0, b1.y + 50.0),
+    }));
+    assert_eq!(
+        app.active_selected_block_count(),
+        2,
+        "desktop drag covering all text of Block 0 and Block 1 must promote to 2 blocks"
+    );
+    let _ = app.update(Message::Document(DocumentSignal::LeftReleased {
+        pane_id: pid.0,
+    }));
+    assert_eq!(app.active_selected_block_count(), 2);
+    {
+        let mut sim = Simulator::with_size(iced::Settings::default(), Size::new(vp_w, vp_h), app.view());
+        assert!(sim.find("2 blocks selected").is_ok());
+    }
+}

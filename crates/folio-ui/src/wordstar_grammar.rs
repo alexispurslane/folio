@@ -423,8 +423,9 @@ pub fn step_sentence_offset(
     }
 }
 
-/// Synchronizes `selected_blocks` with `session.selection()`: promotes full-block selections
-/// automatically and demotes back to inline selection when shrunk inside a block.
+/// Synchronizes `selected_blocks` with `session.selection()` via the shared
+/// [`crate::doc_widget::classify_selection_range`] authority: promotes when every intersecting
+/// block has all of its text selected and demotes back to inline when any block is partial.
 pub fn sync_whole_block_selection_promotion(
     doc: &DocumentBuffer,
     session: &EditorSession,
@@ -438,15 +439,22 @@ pub fn sync_whole_block_selection_promotion(
         selected_blocks.clear();
         return;
     }
-    let end_len = doc.block_text_len(sel.end.block);
-    let covers_full_blocks = sel.start.offset == 0 && sel.end.offset == end_len;
-    if covers_full_blocks {
-        selected_blocks.clear();
-        for idx in sel.start.block..=sel.end.block {
-            selected_blocks.insert(idx);
+    match crate::doc_widget::classify_selection_range(
+        sel.start,
+        sel.end,
+        crate::doc_widget::BlockPromotionScope::SingleOrMultiBlock,
+        |b| doc.block_text_len(b),
+    ) {
+        crate::doc_widget::SelectionRangeOutcome::WholeBlocks { first, last, .. } => {
+            selected_blocks.clear();
+            for idx in first..=last {
+                selected_blocks.insert(idx);
+            }
         }
-    } else {
-        selected_blocks.clear();
+        crate::doc_widget::SelectionRangeOutcome::Collapsed(_)
+        | crate::doc_widget::SelectionRangeOutcome::Inline { .. } => {
+            selected_blocks.clear();
+        }
     }
 }
 

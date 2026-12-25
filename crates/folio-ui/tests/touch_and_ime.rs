@@ -11,8 +11,8 @@ use folio_ui::app::{
     SELECTION_TOOLBAR_ID,
 };
 use folio_ui::doc_widget::{
-    DocumentSignal, LiveTabModel, SelectionHandleKind, SurroundingSnapshot, SurroundingTextDelta,
-    SurroundingTextareaEvent, TouchSelectionOutcome, classify_touch_selection_range,
+    BlockPromotionScope, DocumentSignal, LiveTabModel, SelectionHandleKind, SelectionRangeOutcome,
+    SurroundingSnapshot, SurroundingTextDelta, SurroundingTextareaEvent, classify_selection_range,
     compute_surrounding_text_delta, diff_textarea_surrounding, hit_test_selection_handle,
     selection_handle_hit_rect, utf8_byte_to_utf16_offset, utf16_offset_to_utf8_byte,
 };
@@ -1219,7 +1219,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
 
     #[test]
-    fn pbt_classify_touch_selection_range_promotes_iff_cross_block_covers_at_least_one_full_block(
+    fn pbt_classify_selection_range_promotes_iff_every_intersecting_block_has_all_text_selected(
         lens in prop::collection::vec(0usize..=40, 1..=6),
         a_blk_raw in 0usize..6,
         a_off_raw in 0usize..=40,
@@ -1230,72 +1230,73 @@ proptest! {
         let t_blk = t_blk_raw % lens.len();
         let anchor = DocPos::new(a_blk, a_off_raw.min(lens[a_blk]));
         let target = DocPos::new(t_blk, t_off_raw.min(lens[t_blk]));
-        let outcome = classify_touch_selection_range(anchor, target, |b| lens[b]);
-        let swapped = classify_touch_selection_range(target, anchor, |b| lens[b]);
 
-        if anchor == target {
-            prop_assert_eq!(outcome, TouchSelectionOutcome::Collapsed(anchor));
-            prop_assert_eq!(swapped, TouchSelectionOutcome::Collapsed(anchor));
-        } else {
+        for scope in [
+            BlockPromotionScope::MultiBlockOnly,
+            BlockPromotionScope::SingleOrMultiBlock,
+        ] {
+            let outcome = classify_selection_range(anchor, target, scope, |b| lens[b]);
+            let swapped = classify_selection_range(target, anchor, scope, |b| lens[b]);
+
+            if anchor == target {
+                prop_assert_eq!(outcome, SelectionRangeOutcome::Collapsed(anchor));
+                prop_assert_eq!(swapped, SelectionRangeOutcome::Collapsed(anchor));
+                continue;
+            }
+
             let (lo, hi) = if anchor <= target {
                 (anchor, target)
             } else {
                 (target, anchor)
             };
-            if lo.block == hi.block {
+            // Independent spec check: EVERY block intersecting lo..hi must have [0, lens[b]]
+            // selected. If ANY intersecting block is partial, even if others are full, stay Inline.
+            let all_intersecting_full = (lo.block..=hi.block).all(|b| {
+                let s = if b == lo.block { lo.offset } else { 0 };
+                let e = if b == hi.block { hi.offset } else { lens[b] };
+                s == 0 && e == lens[b]
+            });
+            let meets_block_count = match scope {
+                BlockPromotionScope::MultiBlockOnly => lo.block < hi.block,
+                BlockPromotionScope::SingleOrMultiBlock => true,
+            };
+
+            if all_intersecting_full && meets_block_count {
                 prop_assert_eq!(
                     outcome,
-                    TouchSelectionOutcome::Inline {
+                    SelectionRangeOutcome::WholeBlocks {
+                        first: lo.block,
+                        last: hi.block,
+                        anchor,
+                        cursor: target,
+                    }
+                );
+                prop_assert_eq!(
+                    swapped,
+                    SelectionRangeOutcome::WholeBlocks {
+                        first: lo.block,
+                        last: hi.block,
+                        anchor: target,
+                        cursor: anchor,
+                    }
+                );
+            } else {
+                prop_assert_eq!(
+                    outcome,
+                    SelectionRangeOutcome::Inline {
                         anchor,
                         cursor: target,
                         range: lo..hi,
-                    },
-                    "single-block touch selections must stay inline (never promote to multi-block)"
+                    }
                 );
-            } else {
-                // Independent spec check: does lo..hi cover all bytes [0, lens[b]] of any block b?
-                let any_full_block = (lo.block..=hi.block).any(|b| {
-                    let s = if b == lo.block { lo.offset } else { 0 };
-                    let e = if b == hi.block { hi.offset } else { lens[b] };
-                    s == 0 && e == lens[b]
-                });
-                if any_full_block {
-                    prop_assert_eq!(
-                        outcome,
-                        TouchSelectionOutcome::PromotedBlocks {
-                            first: lo.block,
-                            last: hi.block,
-                            anchor,
-                            cursor: target,
-                        }
-                    );
-                    prop_assert_eq!(
-                        swapped,
-                        TouchSelectionOutcome::PromotedBlocks {
-                            first: lo.block,
-                            last: hi.block,
-                            anchor: target,
-                            cursor: anchor,
-                        }
-                    );
-                } else {
-                    prop_assert_eq!(
-                        outcome,
-                        TouchSelectionOutcome::Inline {
-                            anchor,
-                            cursor: target,
-                            range: lo..hi,
-                        }
-                    );
-                    prop_assert_eq!(
-                        swapped,
-                        TouchSelectionOutcome::Inline {
-                            anchor: target,
-                            cursor: anchor,
-                            range: lo..hi,
-                        }
-                    );
-                }
+                prop_assert_eq!(
+                    swapped,
+                    SelectionRangeOutcome::Inline {
+                        anchor: target,
+                        cursor: anchor,
+                        range: lo..hi,
+                    }
+                );
             }
         }
     }
@@ -1376,7 +1377,7 @@ fn touch_selection_crosses_blocks_partially_with_handles_and_clipboard_toolbar()
 }
 
 #[test]
-fn touch_selection_promotes_to_multi_block_menu_when_full_block_covered_and_unpromotes_on_retreat() {
+fn touch_selection_promotes_only_when_every_intersecting_block_is_fully_selected_and_unpromotes_on_retreat() {
     let (_dir, mut app) =
         boot_app_with_text("Alpha one two\n\nBeta three four\n\nGamma five six");
     let pid = app.workspace.focused_pane;
@@ -1387,9 +1388,9 @@ fn touch_selection_promotes_to_multi_block_menu_when_full_block_covered_and_unpr
     let b1 = frame0.block_rects[1];
     let b2 = frame0.block_rects[2];
 
-    // 1. Dragging End to the end of Block 1 covers all of Block 1 -> promotes to 2 blocks;
-    // sliding back to partial Block 1 before lifting un-promotes cleanly back to inline.
-    app.set_active_cursor_and_mark(DocPos::new(1, 4), Some(DocPos::new(0, 6)));
+    // 1. Starting mid-Block 0 (offset 6) and dragging through the end of Block 1 OR into mid-Block 2
+    // leaves Block 0 (and Block 2) partial, so selection MUST stay inline even though Block 1 is full!
+    app.set_active_cursor_and_mark(DocPos::new(0, 9), Some(DocPos::new(0, 6)));
     let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragStarted {
         pane_id: pid.0,
         which: SelectionHandleKind::End,
@@ -1402,7 +1403,36 @@ fn touch_selection_promotes_to_multi_block_menu_when_full_block_covered_and_unpr
         viewport_width: vp_w,
         viewport_height: vp_h,
     }));
-    assert_eq!(app.active_selected_block_count(), 2);
+    assert_eq!(
+        app.active_selected_block_count(),
+        0,
+        "partial Block 0 + full Block 1 must stay inline text selection"
+    );
+    let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragged {
+        pane_id: pid.0,
+        which: SelectionHandleKind::End,
+        local_x: b2.x + 28.0,
+        local_y: b2.y + 10.0,
+        viewport_width: vp_w,
+        viewport_height: vp_h,
+    }));
+    assert_eq!(
+        app.active_selected_block_count(),
+        0,
+        "partial Block 0 + full Block 1 + partial Block 2 must stay inline text selection"
+    );
+    let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragEnded {
+        pane_id: pid.0,
+    }));
+
+    // 2. Starting at offset 0 of Block 0: dragging into partial Block 1 stays inline, dragging to
+    // the end of Block 1 promotes to {0, 1}, retreating to partial Block 1 un-promotes, and
+    // dragging to the end of Block 2 promotes to {0, 1, 2} and opens BlockMenu with Copy!
+    app.set_active_cursor_and_mark(DocPos::new(0, 5), Some(DocPos::new(0, 0)));
+    let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragStarted {
+        pane_id: pid.0,
+        which: SelectionHandleKind::End,
+    }));
     let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragged {
         pane_id: pid.0,
         which: SelectionHandleKind::End,
@@ -1411,15 +1441,42 @@ fn touch_selection_promotes_to_multi_block_menu_when_full_block_covered_and_unpr
         viewport_width: vp_w,
         viewport_height: vp_h,
     }));
-    assert_eq!(app.active_selected_block_count(), 0);
-
-    // 2. Dragging down into Block 2 covers all of interior Block 1 -> promotes to 3 blocks;
-    // lifting opens BlockMenu ("3 blocks selected") with Copy, Duplicate, and Delete.
+    assert_eq!(
+        app.active_selected_block_count(),
+        0,
+        "full Block 0 + partial Block 1 must stay inline text selection"
+    );
     let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragged {
         pane_id: pid.0,
         which: SelectionHandleKind::End,
-        local_x: b2.x + 28.0,
-        local_y: b2.y + 10.0,
+        local_x: b1.x + b1.width - 2.0,
+        local_y: b1.y + b1.height - 2.0,
+        viewport_width: vp_w,
+        viewport_height: vp_h,
+    }));
+    assert_eq!(
+        app.active_selected_block_count(),
+        2,
+        "full Block 0 + full Block 1 must live-promote to 2 selected blocks"
+    );
+    let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragged {
+        pane_id: pid.0,
+        which: SelectionHandleKind::End,
+        local_x: b1.x + 22.0,
+        local_y: b1.y + 10.0,
+        viewport_width: vp_w,
+        viewport_height: vp_h,
+    }));
+    assert_eq!(
+        app.active_selected_block_count(),
+        0,
+        "retreating End handle into partial Block 1 must un-promote back to inline"
+    );
+    let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragged {
+        pane_id: pid.0,
+        which: SelectionHandleKind::End,
+        local_x: b2.x + b2.width - 2.0,
+        local_y: b2.y + b2.height - 2.0,
         viewport_width: vp_w,
         viewport_height: vp_h,
     }));
@@ -1441,9 +1498,12 @@ fn touch_selection_promotes_to_multi_block_menu_when_full_block_covered_and_unpr
         Some("Alpha one two\n\nBeta three four\n\nGamma five six")
     );
 
-    // 3. Dragging Start upward from Block 1 into Block 0 stays partial inline while lo.offset > 0,
-    // and promotes to 2 blocks once dragged to offset 0 of Block 0.
-    app.set_active_cursor_and_mark(DocPos::new(1, 10), Some(DocPos::new(1, 5)));
+    // 3. Dragging Start handle upward from the end of Block 1 stays inline while Block 0 is
+    // partial, and promotes to {0, 1} once dragged to offset 0 of Block 0.
+    app.set_active_cursor_and_mark(
+        DocPos::new(1, "Beta three four".len()),
+        Some(DocPos::new(1, 5)),
+    );
     let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragStarted {
         pane_id: pid.0,
         which: SelectionHandleKind::Start,

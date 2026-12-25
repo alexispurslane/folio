@@ -25,20 +25,33 @@ pub(crate) struct PointerEnv<'a> {
     pub(crate) typewriter_scroll: bool,
 }
 
-/// Result of classifying a touch selection drag range `(anchor, target)` across blocks.
+/// Controls whether a single-block full-text selection promotes to whole-block mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockPromotionScope {
+    /// Desktop mouse drag, desktop Shift+click, and mobile touch handles: promotes only when
+    /// two or more blocks intersect the selection and every intersecting block has all of its
+    /// text selected.
+    MultiBlockOnly,
+    /// WordStar keyboard selection: promotes whenever one or more intersecting blocks all have
+    /// all of their text selected.
+    SingleOrMultiBlock,
+}
+
+/// Unified classification of a character selection span `(anchor, target)` across desktop and mobile.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TouchSelectionOutcome {
+pub enum SelectionRangeOutcome {
     /// Collapsed cursor (`anchor == target`).
     Collapsed(DocPos),
-    /// Inline character range (single-block or partial cross-block).
+    /// Inline character range (single-block or cross-block) where at least one intersecting block
+    /// has only partial text selected, or only one block is selected under `MultiBlockOnly`.
     Inline {
         anchor: DocPos,
         cursor: DocPos,
         range: Range<DocPos>,
     },
-    /// Promoted multi-block selection covering `first..=last` (inclusive) once a cross-block
-    /// touch selection covers all text of at least one block.
-    PromotedBlocks {
+    /// Whole-block selection covering `first..=last` (inclusive) because every block intersecting
+    /// the selection has all of its text selected.
+    WholeBlocks {
         first: usize,
         last: usize,
         anchor: DocPos,
@@ -57,47 +70,41 @@ pub(crate) enum TouchHandleDragEndOutcome {
     PromotedBlocks { anchor_block: usize },
 }
 
-/// Classifies a touch selection range `(anchor, target)` as collapsed, inline, or promoted
-/// multi-block selection using each block's editable UTF-8 byte length.
-///
-/// Single-block selections always stay inline (preserving word/paragraph formatting and
-/// triple-tap). Cross-block selections stay inline while every touched block is only partially
-/// covered, and auto-promote to whole-block selection `lo.block..=hi.block` once all text of
-/// at least one block is covered (`hi.block - lo.block >= 2`, `lo.offset == 0`, or
-/// `hi.offset >= block_text_len(hi.block)`).
+/// Classifies `(anchor, target)` using one shared rule across desktop and mobile:
+/// a selection turns into whole-block selection (`WholeBlocks`) if and only if every block
+/// intersecting `lo..hi` has all of its text selected (`lo.offset == 0` and
+/// `hi.offset >= block_text_len(hi.block)`), subject to `scope` (`MultiBlockOnly` requires
+/// `lo.block < hi.block`). If any intersecting block has only partial text selected, even when
+/// other covered blocks are completely selected, the selection stays `Inline`.
 #[must_use]
-pub fn classify_touch_selection_range(
+pub fn classify_selection_range(
     anchor: DocPos,
     target: DocPos,
+    scope: BlockPromotionScope,
     block_text_len: impl Fn(usize) -> usize,
-) -> TouchSelectionOutcome {
+) -> SelectionRangeOutcome {
     if anchor == target {
-        return TouchSelectionOutcome::Collapsed(anchor);
+        return SelectionRangeOutcome::Collapsed(anchor);
     }
     let (lo, hi) = if anchor <= target {
         (anchor, target)
     } else {
         (target, anchor)
     };
-    if lo.block == hi.block {
-        return TouchSelectionOutcome::Inline {
-            anchor,
-            cursor: target,
-            range: lo..hi,
-        };
-    }
-    let covers_full_block = (hi.block - lo.block >= 2)
-        || lo.offset == 0
-        || hi.offset >= block_text_len(hi.block);
-    if covers_full_block {
-        TouchSelectionOutcome::PromotedBlocks {
+    let meets_block_count = match scope {
+        BlockPromotionScope::MultiBlockOnly => lo.block < hi.block,
+        BlockPromotionScope::SingleOrMultiBlock => true,
+    };
+    let all_intersecting_full = lo.offset == 0 && hi.offset >= block_text_len(hi.block);
+    if meets_block_count && all_intersecting_full {
+        SelectionRangeOutcome::WholeBlocks {
             first: lo.block,
             last: hi.block,
             anchor,
             cursor: target,
         }
     } else {
-        TouchSelectionOutcome::Inline {
+        SelectionRangeOutcome::Inline {
             anchor,
             cursor: target,
             range: lo..hi,
@@ -241,18 +248,17 @@ fn apply_left_press_hit(
 
         if tab.current_modifiers.shift() {
             let anchor = if let Some(anchor_block) = tab.block_selection_anchor {
-                DocPos::new(anchor_block.min(doc.block_count().saturating_sub(1)), 0)
+                let clamped = anchor_block.min(doc.block_count().saturating_sub(1));
+                if pos.block < clamped {
+                    DocPos::new(clamped, doc.block_text_len(clamped))
+                } else {
+                    DocPos::new(clamped, 0)
+                }
             } else {
                 tab.session.ensure_shift_mark();
                 tab.session.mark.unwrap_or(tab.session.cursor)
             };
-            if pos.block != anchor.block {
-                tab.block_selection_anchor = Some(anchor.block);
-                select_block_range(tab, anchor.block, pos.block);
-            } else {
-                tab.block_selection_anchor = None;
-                tab.session.cursor = pos;
-            }
+            let _ = apply_classified_selection_in_tab(tab, doc, anchor, pos);
             tab.drag_selection = Some(SelectionDragMode::Char(anchor));
         } else {
             tab.block_selection_anchor = None;
@@ -807,21 +813,12 @@ pub(crate) fn apply_touch_handle_drag_move(
                 viewport_width: point.viewport_width,
             },
         );
-        match classify_touch_selection_range(anchor, target, |b| doc.block_text_len(b)) {
-            TouchSelectionOutcome::Collapsed(pos) => {
-                tab.selected_blocks.clear();
-                tab.block_selection_anchor = None;
-                tab.session.cursor = pos;
-                tab.session.clear_selection();
+        match apply_classified_selection_in_tab(tab, doc, anchor, target) {
+            SelectionRangeOutcome::Collapsed(_) => {
                 tab.touch_selection_active = false;
                 tab.last_selection_handles = None;
             }
-            TouchSelectionOutcome::Inline { anchor, cursor, .. } => {
-                tab.selected_blocks.clear();
-                tab.block_selection_anchor = None;
-                tab.session.mark = Some(anchor);
-                tab.session.mark_from_shift = true;
-                tab.session.cursor = cursor;
+            SelectionRangeOutcome::Inline { .. } => {
                 tab.touch_selection_active = true;
                 tab.last_selection_handles = compute_selection_handle_endpoints_in_tab(
                     env.services,
@@ -831,16 +828,7 @@ pub(crate) fn apply_touch_handle_drag_move(
                     point.viewport_width,
                 );
             }
-            TouchSelectionOutcome::PromotedBlocks {
-                first,
-                last,
-                anchor,
-                cursor,
-            } => {
-                tab.block_selection_anchor = Some(anchor.block);
-                tab.selected_blocks = (first..=last).collect();
-                tab.session.clear_selection();
-                tab.session.cursor = cursor;
+            SelectionRangeOutcome::WholeBlocks { .. } => {
                 tab.touch_selection_active = true;
                 tab.last_selection_handles = None;
             }
@@ -959,12 +947,45 @@ impl LiveTabModel {
     }
 }
 
-fn select_block_range(tab: &mut LiveTabModel, anchor_block: usize, target_block: usize) {
-    let lo = anchor_block.min(target_block);
-    let hi = anchor_block.max(target_block);
-    tab.selected_blocks = (lo..=hi).collect();
-    tab.session.clear_selection();
-    tab.session.cursor = DocPos::new(target_block, 0);
+fn apply_classified_selection_in_tab(
+    tab: &mut LiveTabModel,
+    doc: &DocumentBuffer,
+    anchor: DocPos,
+    target: DocPos,
+) -> SelectionRangeOutcome {
+    let outcome = classify_selection_range(
+        anchor,
+        target,
+        BlockPromotionScope::MultiBlockOnly,
+        |b| doc.block_text_len(b),
+    );
+    match outcome {
+        SelectionRangeOutcome::Collapsed(pos) => {
+            tab.selected_blocks.clear();
+            tab.block_selection_anchor = None;
+            tab.session.cursor = pos;
+            tab.session.clear_selection();
+        }
+        SelectionRangeOutcome::Inline { anchor, cursor, .. } => {
+            tab.selected_blocks.clear();
+            tab.block_selection_anchor = None;
+            tab.session.mark = Some(anchor);
+            tab.session.mark_from_shift = true;
+            tab.session.cursor = cursor;
+        }
+        SelectionRangeOutcome::WholeBlocks {
+            first,
+            last,
+            anchor,
+            cursor,
+        } => {
+            tab.block_selection_anchor = Some(anchor.block);
+            tab.selected_blocks = (first..=last).collect();
+            tab.session.clear_selection();
+            tab.session.cursor = cursor;
+        }
+    }
+    outcome
 }
 
 fn apply_selection_drag_mode(
@@ -975,59 +996,38 @@ fn apply_selection_drag_mode(
 ) {
     match mode {
         SelectionDragMode::Char(anchor) => {
-            if pos.block != anchor.block {
-                // Dragging across block boundaries promotes cleanly to whole-block selection
-                // so releasing opens the Block Action Menu just like Shift-clicking handles.
-                tab.block_selection_anchor = Some(anchor.block);
-                select_block_range(tab, anchor.block, pos.block);
-                return;
-            }
-            tab.selected_blocks.clear();
-            tab.block_selection_anchor = None;
-            if pos != anchor {
-                tab.session.mark = Some(anchor);
-                tab.session.mark_from_shift = true;
-                tab.session.cursor = pos;
-            } else {
-                tab.session.cursor = pos;
-                tab.session.clear_selection();
-            }
+            let _ = apply_classified_selection_in_tab(tab, doc, anchor, pos);
         }
         SelectionDragMode::Word { block, anchor } => {
-            if pos.block != block {
-                tab.block_selection_anchor = Some(block);
-                select_block_range(tab, block, pos.block);
-                return;
-            }
-            tab.selected_blocks.clear();
-            tab.block_selection_anchor = None;
             let text = doc.block_text(pos.block).into_owned();
             let cur_wr = word_range_at(&text, pos.offset);
             let anchor_start = DocPos::new(block, anchor.start);
             let anchor_end = DocPos::new(block, anchor.end);
             let cur_start = DocPos::new(pos.block, cur_wr.start);
             let cur_end = DocPos::new(pos.block, cur_wr.end);
-            if cur_end >= anchor_end {
-                tab.session.mark = Some(anchor_start);
-                tab.session.cursor = cur_end;
+            let (eff_anchor, eff_target) = if cur_end >= anchor_end {
+                (anchor_start, cur_end)
             } else {
-                tab.session.mark = Some(anchor_end);
-                tab.session.cursor = cur_start;
-            }
-            tab.session.mark_from_shift = true;
+                (anchor_end, cur_start)
+            };
+            let _ = apply_classified_selection_in_tab(tab, doc, eff_anchor, eff_target);
         }
         SelectionDragMode::Block { anchor_block } => {
-            if pos.block != anchor_block {
-                tab.block_selection_anchor = Some(anchor_block);
-                select_block_range(tab, anchor_block, pos.block);
-                return;
-            }
-            tab.selected_blocks.clear();
-            tab.block_selection_anchor = None;
-            let hi_len = doc.block_text_len(anchor_block);
-            tab.session.mark = Some(DocPos::new(anchor_block, 0));
-            tab.session.cursor = DocPos::new(anchor_block, hi_len);
-            tab.session.mark_from_shift = true;
+            let anchor_len = doc.block_text_len(anchor_block);
+            let (eff_anchor, eff_target) = if pos.block < anchor_block {
+                (DocPos::new(anchor_block, anchor_len), DocPos::new(pos.block, 0))
+            } else if pos.block > anchor_block {
+                (
+                    DocPos::new(anchor_block, 0),
+                    DocPos::new(pos.block, doc.block_text_len(pos.block)),
+                )
+            } else {
+                (
+                    DocPos::new(anchor_block, 0),
+                    DocPos::new(anchor_block, anchor_len),
+                )
+            };
+            let _ = apply_classified_selection_in_tab(tab, doc, eff_anchor, eff_target);
         }
     }
 }

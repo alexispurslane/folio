@@ -6784,10 +6784,23 @@ fn r13_repeated_shift_clicks_preserve_original_block_selection_anchor() {
         modifiers: keyboard::Modifiers::SHIFT,
     }));
 
-    // 1st Shift+click on block 3 -> selects {1, 2, 3}.
+    // Shift+clicking mid-way through block 3 leaves block 3 partially selected -> stays inline.
     let _ = app.update(Message::Document(DocumentSignal::LeftPressed {
         pane_id: pane_id.0,
-        local_x: 150.0,
+        local_x: 130.0,
+        local_y: 20.0 + 3.0 * 50.0 + 10.0,
+        viewport_width: 1000.0,
+    }));
+    let _ = app.update(Message::Document(DocumentSignal::LeftReleased { pane_id: pane_id.0 }));
+    assert!(
+        app.tab_models[&tab_id].selected_blocks.is_empty(),
+        "Shift+click ending mid-block must stay inline text selection"
+    );
+
+    // 1st full-coverage Shift+click at end of block 3 -> selects {1, 2, 3}.
+    let _ = app.update(Message::Document(DocumentSignal::LeftPressed {
+        pane_id: pane_id.0,
+        local_x: 500.0,
         local_y: 20.0 + 3.0 * 50.0 + 10.0,
         viewport_width: 1000.0,
     }));
@@ -6797,10 +6810,10 @@ fn r13_repeated_shift_clicks_preserve_original_block_selection_anchor() {
         vec![1, 2, 3]
     );
 
-    // 2nd Shift+click on block 5 -> must keep original anchor (block 1) and select {1, 2, 3, 4, 5}.
+    // 2nd Shift+click at end of block 5 -> must keep original anchor (block 1) and select {1, 2, 3, 4, 5}.
     let _ = app.update(Message::Document(DocumentSignal::LeftPressed {
         pane_id: pane_id.0,
-        local_x: 150.0,
+        local_x: 500.0,
         local_y: 20.0 + 5.0 * 50.0 + 10.0,
         viewport_width: 1000.0,
     }));
@@ -6811,10 +6824,10 @@ fn r13_repeated_shift_clicks_preserve_original_block_selection_anchor() {
         "R-13: second Shift+click must preserve original anchor block 1 instead of re-anchoring on block 3"
     );
 
-    // 3rd Shift+click above anchor on block 0 -> must select {0, 1}.
+    // 3rd Shift+click above anchor at start of block 0 -> must select {0, 1}.
     let _ = app.update(Message::Document(DocumentSignal::LeftPressed {
         pane_id: pane_id.0,
-        local_x: 150.0,
+        local_x: 100.0,
         local_y: 20.0 + 10.0,
         viewport_width: 1000.0,
     }));
@@ -6825,28 +6838,28 @@ fn r13_repeated_shift_clicks_preserve_original_block_selection_anchor() {
         "R-13: third Shift+click above anchor must select 0..=1 around original anchor block 1"
     );
 
-    // Release Shift and plain-click block 4 -> clears block selection anchor.
+    // Release Shift and plain-click start of block 4 -> clears block selection anchor.
     let _ = app.update(Message::Document(DocumentSignal::ModifiersChanged {
         pane_id: pane_id.0,
         modifiers: keyboard::Modifiers::empty(),
     }));
     let _ = app.update(Message::Document(DocumentSignal::LeftPressed {
         pane_id: pane_id.0,
-        local_x: 150.0,
+        local_x: 100.0,
         local_y: 20.0 + 4.0 * 50.0 + 10.0,
         viewport_width: 1000.0,
     }));
     let _ = app.update(Message::Document(DocumentSignal::LeftReleased { pane_id: pane_id.0 }));
     assert!(app.tab_models[&tab_id].selected_blocks.is_empty());
 
-    // Shift+click block 5 now anchors on block 4 -> {4, 5}.
+    // Shift+click end of block 5 now anchors on block 4 -> {4, 5}.
     let _ = app.update(Message::Document(DocumentSignal::ModifiersChanged {
         pane_id: pane_id.0,
         modifiers: keyboard::Modifiers::SHIFT,
     }));
     let _ = app.update(Message::Document(DocumentSignal::LeftPressed {
         pane_id: pane_id.0,
-        local_x: 150.0,
+        local_x: 500.0,
         local_y: 20.0 + 5.0 * 50.0 + 10.0,
         viewport_width: 1000.0,
     }));
