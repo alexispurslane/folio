@@ -303,6 +303,7 @@ impl FolioApp {
                 return Task::none();
             }
         };
+        self.sync_wordstar_rail_motion();
         match action {
             UnsavedDialogAction::Cancel => self.focus_editor(),
             UnsavedDialogAction::Discard => {

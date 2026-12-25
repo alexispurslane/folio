@@ -557,6 +557,7 @@ impl FolioApp {
                     services.predict_active_ghost(doc, &tab.session, spell_enabled);
             });
         }
+        self.sync_selection_toolbar_on_change();
     }
 
     /// Sets whole-block selection indices on the active pane (mirrors Shift-clicking grippers).

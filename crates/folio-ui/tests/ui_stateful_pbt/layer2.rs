@@ -577,6 +577,17 @@ fn dismiss_overlays_via_ui(app: &mut FolioApp) {
     }
 }
 
+/// Collapses any active prose selection and transient WordStar HUD dwell before testing pane
+/// hover chrome (`+` insert bar, block export pill, or transclusion replace button), which
+/// `FolioApp::view_pane_hover_chrome` intentionally suppresses while the WordStar Blue Selection
+/// Verbs rail or WordStar HUD occupies the parted gap.
+fn collapse_selection_for_hover_chrome(app: &mut FolioApp) {
+    let _ = app.update(Message::WordStarCtrlChanged(false));
+    if let Some((cur, Some(_))) = app.active_tab_cursor_and_mark() {
+        app.set_active_cursor_and_mark(cur, None);
+    }
+}
+
 fn open_settings_tab_via_ui(app: &mut FolioApp, tab: SettingsTab) {
     if app.inspect_ui_state().overlays.file_menu_open {
         send_key_through_view(
@@ -3300,6 +3311,7 @@ fn run_exercise_block_export_menu(
     is_bib: bool,
 ) {
     dismiss_overlays_via_ui(app);
+    collapse_selection_for_hover_chrome(app);
     let (pid, cb) = ensure_wide_focused_canvas_for_popup(app);
     let target_idx = if is_bib {
         let existing = app
@@ -3713,6 +3725,7 @@ fn edge_bar_block0_geometry(
 
 fn run_insert_block_via_edge_bar(app: &mut FolioApp, step: usize, top_edge: bool) {
     dismiss_overlays_via_ui(app);
+    collapse_selection_for_hover_chrome(app);
     let (_pid, cb) = ensure_wide_focused_canvas_for_popup(app);
     if cb.width < 280.0 || cb.height < 80.0 {
         return;
@@ -5358,6 +5371,7 @@ fn run_transclusion_view_interaction(
         "step {step}: parent Undo must restore deleted transcluded block even when cursor moved outside"
     );
 
+    collapse_selection_for_hover_chrome(app);
     let _ = app.render_pane_frame_for_tests(pane_id, cb.width, cb.height);
     let p2 = nested_path.clone();
     app.set_transclusion_picker_override_for_tests(Some(Arc::new(move || Some(p2.clone()))));
@@ -5857,4 +5871,17 @@ fn run_wordstar_hud_and_mouse_action(app: &mut FolioApp, step: usize) {
     );
     let _ = app.update(Message::WordStarCtrlChanged(false));
     let _ = app.update(Message::SetKeymap(prev_mode));
+}
+
+#[test]
+fn layer2_wordstar_selection_unsaved_cancel_then_hover_insert_bar_stays_clickable() {
+    let interactions = vec![
+        ViewInteraction::ClickWritingControl(8),
+        ViewInteraction::EditSelectionLinkWithShiftAndColon,
+        ViewInteraction::AutosaveAndUnsavedDialog {
+            cancel_via_escape: false,
+        },
+        ViewInteraction::InsertBlockViaEdgeBar { top_edge: false },
+    ];
+    replay_layer2_interactions(&interactions);
 }

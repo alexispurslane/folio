@@ -1048,9 +1048,13 @@ fn execute_trigger_enter_block_shortcut(
             let before = model.active_doc().blocks.clone();
             model.active_doc_mut().blocks[new_idx].text = final_space_step.to_owned();
             model.active_doc_mut().record_mutation(before);
+            let _ = model
+                .active_doc_mut()
+                .convert_block_to_divider_with_next_text(new_idx);
+        } else {
+            let final_len = model.active_doc().blocks[new_idx].text.len();
+            let _ = model.active_doc_mut().press_enter(new_idx, final_len);
         }
-        let final_len = model.active_doc().blocks[new_idx].text.len();
-        let _ = model.active_doc_mut().press_enter(new_idx, final_len);
     } else {
         app.type_in_block_at(tree_new_idx, 0, trigger_str);
         model

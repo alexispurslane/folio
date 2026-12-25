@@ -746,7 +746,34 @@ fn regression_shrunk_512_stress_smart_quote_divider_and_prefix_shortcut_search_f
             SwarmProfile::SearchHeavy,
             fixture_idx,
             &prefix_shortcut_search_focus_trace,
-            (&done, &acts, &cov, start, (FIXTURES.len() + 2) as u32),
+            (&done, &acts, &cov, start, (FIXTURES.len() + 3) as u32),
         );
     }
+
+    // 3. Shrunk 512-case counterexample from pbt_l1_tiling_heavy:
+    //    Inserting an em-dash via the Unicode Picker does not carry a live "---" smart-dash
+    //    replacement, so pressing Enter on `(Text, "—")` splits/inserts a paragraph instead of
+    //    converting the block into a Divider.
+    let unicode_emdash_enter_trace = vec![
+        UiAction::OpenUnicodePickerAndInsert {
+            query_slot: 1,
+            step_right: 0,
+            accept: true,
+        },
+        UiAction::VideoFixtureOp(actions::VideoFixtureOp::InsertVideo {
+            after_slot: 0,
+            clip_idx: 0,
+        }),
+        UiAction::DuplicateBlock(0),
+        UiAction::PressEnter {
+            block_slot: 0,
+            pos_kind: BlockOffsetPos::Start,
+        },
+    ];
+    run_swarm_trace(
+        SwarmProfile::TilingHeavy,
+        4,
+        &unicode_emdash_enter_trace,
+        (&done, &acts, &cov, start, (FIXTURES.len() + 3) as u32),
+    );
 }

@@ -935,6 +935,25 @@ impl ModelDoc {
         DocPos::new(block_idx + 1, 0)
     }
 
+    pub fn convert_block_to_divider_with_next_text(&mut self, block_idx: usize) -> DocPos {
+        if block_idx >= self.blocks.len() {
+            return self.clamp_pos(DocPos::new(block_idx, 0));
+        }
+        let before = self.blocks.clone();
+        let cur = self.blocks[block_idx].clone();
+        let u2 = self.alloc_uid();
+        self.blocks.splice(
+            block_idx..=block_idx,
+            [
+                ModelBlock::with_uid(cur.uid, BlockType::Divider, "")
+                    .with_annotations(cur.annotations),
+                ModelBlock::with_uid(u2, BlockType::Text, ""),
+            ],
+        );
+        self.record_mutation(before);
+        DocPos::new(block_idx + 1, 0)
+    }
+
     fn try_enter_markdown_trigger(
         &mut self,
         block_idx: usize,
@@ -945,7 +964,7 @@ impl ModelDoc {
             return None;
         }
         let trimmed = cur.text.trim();
-        if matches!(trimmed, "---" | "***" | "___" | "\u{2014}") {
+        if matches!(trimmed, "---" | "***" | "___") {
             let u2 = self.alloc_uid();
             self.blocks.splice(
                 block_idx..=block_idx,

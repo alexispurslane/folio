@@ -23,6 +23,10 @@ use std::sync::atomic::Ordering;
 impl FolioApp {
     /// Returns `true` when the active document editor owns keyboard focus and no overlay blocks
     /// direct editor text input (inline `[@` / `/` autocomplete keeps editor keyboard active).
+    ///
+    /// NOTE: `!self.overlay.blocks_editor_keyboard()` is defense-in-depth over the invariant
+    /// enforced by `open_overlay` and `mark_editor_focused` (`blocks_editor_keyboard() ==>
+    /// focused_editor_pane == 0`, checked by `check_internal_invariants()`).
     #[must_use]
     fn is_editor_surrounding_active(&self) -> bool {
         !self.overlay.blocks_editor_keyboard()
