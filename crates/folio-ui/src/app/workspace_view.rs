@@ -760,7 +760,7 @@ impl FolioApp {
             stack![
                 dismiss_backdrop(),
                 UnclampedPin::clamped(
-                    crate::motion_widgets::touch_opaque(self.view_insert_picker(picker, picker_w)),
+                    self.view_insert_picker(picker, picker_w),
                     origin_x + picker.x,
                     origin_y + picker.y,
                     8.0,

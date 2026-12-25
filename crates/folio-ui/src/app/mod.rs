@@ -145,9 +145,10 @@ pub use margin_comments::{
     elevated_comment_card_style, margin_comment_key_binding, resting_comment_card_style,
 };
 pub use overlays::{
-    BLOCK_MENU_COPY_ID, BLOCK_MENU_CUT_ID, BLOCK_MENU_DUAL_DIALOGUE_TOGGLE_ID,
-    CONVERT_METADATA_CONFIRM_NO_ID, CONVERT_METADATA_CONFIRM_POPUP_ID,
-    CONVERT_METADATA_CONFIRM_YES_ID, INSERT_PICKER_PASTE_BUTTON_ID,
+    BLOCK_MENU_COPY_ID, BLOCK_MENU_CUT_ID, BLOCK_MENU_DELETE_ID,
+    BLOCK_MENU_DUAL_DIALOGUE_TOGGLE_ID, BLOCK_MENU_DUPLICATE_ID, CONVERT_METADATA_CONFIRM_NO_ID,
+    CONVERT_METADATA_CONFIRM_POPUP_ID, CONVERT_METADATA_CONFIRM_YES_ID,
+    INSERT_PICKER_PASTE_BUTTON_ID,
 };
 pub use crate::render_list::{
     MetadataCardSections, document_metadata_card_height_px, resolve_metadata_card_sections,

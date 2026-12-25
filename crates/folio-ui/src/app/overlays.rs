@@ -289,7 +289,9 @@ impl FolioApp {
             .into()
     }
 
-    /// Unified block-type selector section shared by both `Insert block` and `Turn into`.
+    /// Unified atomic block-type selector shared by Insert, Convert, and BlockMenu sheets:
+    /// gray section title, fuzzy search text input, and 2-column grouped block grid (or ranked
+    /// rows while filtering). Sheet-level actions always belong above this unit, never inside it.
     pub(super) fn view_block_selector<'a, 'b, F>(
         &'a self,
         spec: BlockSelectorSpec<'a, 'b, F>,
@@ -314,9 +316,6 @@ impl FolioApp {
             search,
         ]
         .spacing(6);
-        if let Some(top_action) = spec.top_action {
-            content = content.push(top_action);
-        }
 
         if spec.query.trim().is_empty() {
             content = push_grouped_block_grid(
@@ -364,30 +363,27 @@ impl FolioApp {
                 }
             };
         let mode = picker.mode;
-        let top_action = self
-            .resolve_visible_insert_picker_paste(picker)
-            .map(|(insert_at, paste)| {
-                column![
-                    kit::menu_action_row(
-                        kit::MenuActionRowSpec {
-                            id: Some(INSERT_PICKER_PASTE_BUTTON_ID),
-                            leading: Some(
-                                icons::icon_svg(icons::CLIPBOARD_PASTE_SVG, 13.5, kit::rgba(p.accent))
-                                    .into(),
-                            ),
-                            label: paste.label(),
-                            trailing: "",
-                            text_color: None,
-                            on_press: Some(Message::InsertPickerPasteBlocks(pane_id, insert_at)),
-                            on_hover: None,
-                        },
-                        p,
-                    ),
-                    kit::hairline_h(p.border),
-                ]
-                .spacing(6)
-                .into()
-            });
+        let mut col = column![].spacing(6);
+        if let BlockPickerMode::Insert { insert_at } = mode
+            && let Some(paste) = self.resolve_insert_picker_paste(picker)
+        {
+            col = col
+                .push(block_sheet_icon_action(
+                    icons::CLIPBOARD_PASTE_SVG,
+                    kit::MenuActionRowSpec {
+                        id: Some(INSERT_PICKER_PASTE_BUTTON_ID),
+                        leading: None,
+                        label: paste.label(),
+                        trailing: "",
+                        text_color: None,
+                        on_press: Some(Message::InsertPickerPasteBlocks(pane_id, insert_at)),
+                        on_hover: None,
+                    },
+                    p,
+                ))
+                .push(kit::hairline_h(p.border));
+        }
+
         let selector = self.view_block_selector(BlockSelectorSpec {
             header_label: header_owned,
             placeholder: "Filter block types…",
@@ -396,7 +392,6 @@ impl FolioApp {
             selected: picker.selected,
             candidates: &candidates,
             uniform_type,
-            top_action,
             on_pick: move |bt| match mode {
                 BlockPickerMode::Insert { insert_at } => {
                     Message::InsertBlockType(pane_id, insert_at, bt)
@@ -406,16 +401,10 @@ impl FolioApp {
                 }
             },
         });
+        col = col.push(selector);
 
-        let resp = self.responsive_metrics();
-        let max_picker_h = resp.clamp_popover_height(560.0, 24.0);
-        container(crate::kinetic_scrollable::kinetic_scrollable(selector).height(Length::Shrink))
-            .width(Length::Fill)
-            .max_width(picker_w)
-            .max_height(max_picker_h)
-            .padding(10)
-            .style(move |_| kit::elevated_popover_surface(p))
-            .into()
+        let max_sheet_h = self.responsive_metrics().clamp_popover_height(620.0, 24.0);
+        view_block_sheet_card(col.into(), picker_w, max_sheet_h, p)
     }
 
     fn convert_picker_selection_info(
@@ -455,7 +444,6 @@ pub(super) struct BlockSelectorSpec<'a, 'b, F> {
     pub selected: usize,
     pub candidates: &'b [BlockType],
     pub uniform_type: Option<BlockType>,
-    pub top_action: Option<Element<'a, Message>>,
     pub on_pick: F,
 }
 
@@ -549,11 +537,42 @@ impl FolioApp {
 
 pub const BLOCK_MENU_COPY_ID: &str = "block-menu-copy";
 pub const BLOCK_MENU_CUT_ID: &str = "block-menu-cut";
+pub const BLOCK_MENU_DUPLICATE_ID: &str = "block-menu-duplicate";
+pub const BLOCK_MENU_DELETE_ID: &str = "block-menu-delete";
 pub const BLOCK_MENU_DUAL_DIALOGUE_TOGGLE_ID: &str = "block-menu-dual-dialogue-toggle";
 pub const INSERT_PICKER_PASTE_BUTTON_ID: &str = "insert-picker-paste-blocks";
 
 pub(super) const BLOCK_MENU_SUBMENU_W: f32 = 148.0;
 pub(super) const BLOCK_MENU_SUBMENU_GAP: f32 = 4.0;
+const BLOCK_SHEET_ICON_SIZE_PX: f32 = 14.0;
+const BLOCK_SHEET_PADDING_PX: u16 = 10;
+
+/// Single shared elevated card wrapper for Insert, Convert, and BlockMenu sheets.
+fn view_block_sheet_card<'a>(
+    content: Element<'a, Message>,
+    sheet_w: f32,
+    max_h: f32,
+    p: crate::theme::ThemePalette,
+) -> Element<'a, Message> {
+    crate::motion_widgets::touch_opaque(
+        container(crate::kinetic_scrollable::kinetic_scrollable(content).height(Length::Shrink))
+            .width(Length::Fixed(sheet_w))
+            .max_height(max_h)
+            .padding(BLOCK_SHEET_PADDING_PX)
+            .style(move |_| kit::elevated_popover_surface(p)),
+    )
+}
+
+/// Shared icon-bearing action row for every top-level action in Insert and BlockMenu sheets.
+fn block_sheet_icon_action<'a, 'b>(
+    icon_bytes: &'static [u8],
+    mut spec: kit::MenuActionRowSpec<'a, 'b, Message>,
+    p: crate::theme::ThemePalette,
+) -> Element<'a, Message> {
+    let icon_col = spec.text_color.unwrap_or(p.muted_ink);
+    spec.leading = Some(icons::icon_svg(icon_bytes, BLOCK_SHEET_ICON_SIZE_PX, kit::rgba(icon_col)).into());
+    kit::menu_action_row(spec, p)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum BlockMenuSubmenuPlacement {
@@ -580,44 +599,49 @@ fn flag_menu_meta(kind: BlockFlagKind) -> (usize, &'static str, &'static str, &'
             BLOCK_MENU_FLAG_TODO_ID,
             BLOCK_MENU_TOGGLE_TODO_ID,
             BLOCK_MENU_EDIT_TODO_NOTE_ID,
-            92.0,
+            94.0,
         ),
         BlockFlagKind::Critique => (
             1,
             BLOCK_MENU_FLAG_CRITIQUE_ID,
             BLOCK_MENU_TOGGLE_CRITIQUE_ID,
             BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID,
-            120.0,
+            122.0,
         ),
         BlockFlagKind::Synopsis => (
             2,
             BLOCK_MENU_FLAG_SYNOPSIS_ID,
             BLOCK_MENU_TOGGLE_SYNOPSIS_ID,
             BLOCK_MENU_EDIT_SYNOPSIS_NOTE_ID,
-            148.0,
+            150.0,
         ),
         BlockFlagKind::Omitted => (
             3,
             BLOCK_MENU_FLAG_OMITTED_ID,
             BLOCK_MENU_TOGGLE_OMITTED_ID,
             BLOCK_MENU_EDIT_OMITTED_NOTE_ID,
-            176.0,
+            178.0,
         ),
         BlockFlagKind::Alt => (
             4,
             BLOCK_MENU_FLAG_ALT_ID,
             BLOCK_MENU_TOGGLE_ALT_ID,
             BLOCK_MENU_EDIT_ALT_NOTE_ID,
-            204.0,
+            206.0,
         ),
     }
 }
 
 fn flag_dot<'a>(color: [f32; 4]) -> Element<'a, Message> {
-    container(space::horizontal())
+    let dot = container(space::horizontal())
         .width(Length::Fixed(7.0))
         .height(Length::Fixed(7.0))
-        .style(move |_| kit::rounded_surface(color, 99.0.into()))
+        .style(move |_| kit::rounded_surface(color, 99.0.into()));
+    container(dot)
+        .width(Length::Fixed(BLOCK_SHEET_ICON_SIZE_PX))
+        .height(Length::Fixed(BLOCK_SHEET_ICON_SIZE_PX))
+        .center_x(Length::Fixed(BLOCK_SHEET_ICON_SIZE_PX))
+        .center_y(Length::Fixed(BLOCK_SHEET_ICON_SIZE_PX))
         .into()
 }
 
@@ -677,7 +701,6 @@ impl FolioApp {
                 selected: menu.selected,
                 candidates: &candidates,
                 uniform_type,
-                top_action: None,
                 on_pick: move |bt| Message::BlockMenuConvert(pane_id, block_idx, bt),
             });
             let selector_el: Element<'_, Message> = if inline_sub {
@@ -702,13 +725,7 @@ impl FolioApp {
         }
 
         let max_menu_h = resp.clamp_popover_height(620.0, 24.0);
-        let primary_card: Element<'a, Message> = crate::motion_widgets::touch_opaque(
-            container(crate::kinetic_scrollable::kinetic_scrollable(col).height(Length::Shrink))
-                .width(Length::Fixed(menu_w))
-                .max_height(max_menu_h)
-                .padding(8)
-                .style(move |_| kit::elevated_popover_surface(p)),
-        );
+        let primary_card = view_block_sheet_card(col.into(), menu_w, max_menu_h, p);
 
         let Some(sub_kind) = menu.open_submenu else {
             return primary_card;
@@ -742,11 +759,13 @@ impl FolioApp {
         let clear_hover = (!inline_sub).then_some(Message::HoverBlockMenuSubmenu(None));
         let mut actions_col = column![].spacing(2);
         let push_action = |col: iced::widget::Column<'a, Message>,
+                           icon_bytes: &'static [u8],
                            id: Option<&'static str>,
                            label: &'static str,
                            text_color: Option<[f32; 4]>,
                            msg: Message| {
-            col.push(kit::menu_action_row(
+            col.push(block_sheet_icon_action(
+                icon_bytes,
                 kit::MenuActionRowSpec {
                     id,
                     leading: None,
@@ -762,6 +781,7 @@ impl FolioApp {
         if !is_sole_metadata {
             actions_col = push_action(
                 actions_col,
+                icons::COPY_SVG,
                 Some(BLOCK_MENU_COPY_ID),
                 "Copy",
                 None,
@@ -769,6 +789,7 @@ impl FolioApp {
             );
             actions_col = push_action(
                 actions_col,
+                icons::SCISSORS_SVG,
                 Some(BLOCK_MENU_CUT_ID),
                 "Cut",
                 None,
@@ -776,7 +797,8 @@ impl FolioApp {
             );
             actions_col = push_action(
                 actions_col,
-                None,
+                icons::COPY_PLUS_SVG,
+                Some(BLOCK_MENU_DUPLICATE_ID),
                 "Duplicate",
                 None,
                 Message::BlockMenuDuplicate(menu.pane_id, menu.block_idx),
@@ -784,14 +806,16 @@ impl FolioApp {
         }
         actions_col = push_action(
             actions_col,
-            None,
+            icons::TRASH_SVG,
+            Some(BLOCK_MENU_DELETE_ID),
             "Delete",
             Some(p.spell_error),
             Message::BlockMenuDelete(menu.pane_id, menu.block_idx),
         )
         .push(kit::hairline_h(p.border));
         if summary.show_dual_dialogue {
-            actions_col = actions_col.push(kit::menu_action_row(
+            actions_col = actions_col.push(block_sheet_icon_action(
+                icons::COLUMNS_2_SVG,
                 kit::MenuActionRowSpec {
                     id: Some(BLOCK_MENU_DUAL_DIALOGUE_TOGGLE_ID),
                     leading: None,
@@ -862,7 +886,8 @@ impl FolioApp {
             String::new()
         };
         column![
-            kit::menu_action_row(
+            block_sheet_icon_action(
+                icons::FLAG_SVG,
                 kit::MenuActionRowSpec {
                     id: Some(toggle_id),
                     leading: None,
@@ -878,7 +903,8 @@ impl FolioApp {
                 },
                 p,
             ),
-            kit::menu_action_row(
+            block_sheet_icon_action(
+                icons::MESSAGE_SQUARE_SVG,
                 kit::MenuActionRowSpec {
                     id: Some(note_id),
                     leading: None,

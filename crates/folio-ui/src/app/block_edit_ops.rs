@@ -475,7 +475,7 @@ impl FolioApp {
                     if let Some((insert_at, _)) = self
                         .overlay
                         .as_insert_picker()
-                        .and_then(|p| self.resolve_visible_insert_picker_paste(p))
+                        .and_then(|p| self.resolve_insert_picker_paste_for_submit(p))
                     {
                         self.handle_insert_picker_paste_blocks(pane_id, insert_at)
                     } else {
@@ -939,7 +939,7 @@ impl FolioApp {
         })
     }
 
-    pub(super) fn resolve_visible_insert_picker_paste(
+    pub(super) fn resolve_insert_picker_paste_for_submit(
         &self,
         picker: &InsertPickerState,
     ) -> Option<(usize, InsertPastePayload)> {
@@ -948,10 +948,10 @@ impl FolioApp {
         };
         let payload = self.resolve_insert_picker_paste(picker)?;
         let q = picker.query.trim().to_ascii_lowercase();
-        let visible = q.is_empty()
-            || "paste blocks".contains(&q)
-            || payload.label().to_ascii_lowercase().contains(&q);
-        visible.then_some((insert_at, payload))
+        let matched = !q.is_empty()
+            && ("paste blocks".contains(&q)
+                || payload.label().to_ascii_lowercase().contains(&q));
+        matched.then_some((insert_at, payload))
     }
 
     fn handle_insert_picker_paste_blocks(

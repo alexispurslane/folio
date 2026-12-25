@@ -5,8 +5,10 @@ use folio_core::BlockType;
 use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::FontLibrary;
 use folio_ui::app::{
-    BLOCK_MENU_COPY_ID, BLOCK_MENU_CUT_ID, FolioBootConfig, INSERT_PICKER_PASTE_BUTTON_ID, Message,
+    BLOCK_MENU_COPY_ID, BLOCK_MENU_CUT_ID, BLOCK_MENU_DELETE_ID, BLOCK_MENU_DUPLICATE_ID,
+    BLOCK_MENU_FLAG_TODO_ID, FolioBootConfig, INSERT_PICKER_PASTE_BUTTON_ID, Message,
 };
+use folio_ui::block_picker::{BLOCK_MENU_SEARCH_ID, INSERT_PICKER_SEARCH_ID};
 use folio_ui::FolioApp;
 use iced::Size;
 use iced_test::{Simulator, selector};
@@ -282,7 +284,9 @@ fn external_clipboard_markdown_offers_paste_and_overrides_stale_copied_blocks() 
             Size::new(1100.0, 760.0),
             app.view(),
         );
-        assert!(sim.find(selector::id(INSERT_PICKER_PASTE_BUTTON_ID)).is_err());
+        // Paste sits in the top actions section above the block-type filter, so filtering block
+        // types keeps the top Paste row visible and prevents vertical layout jump.
+        assert!(sim.find(selector::id(INSERT_PICKER_PASTE_BUTTON_ID)).is_ok());
     }
     let _ = app.update(Message::BlockPickerQueryChanged("paste".into()));
     {
@@ -350,4 +354,166 @@ fn convert_mode_never_shows_paste_blocks_row() {
     );
     assert!(sim.find("Turn into").is_ok());
     assert!(sim.find(selector::id(INSERT_PICKER_PASTE_BUTTON_ID)).is_err());
+}
+
+#[test]
+fn block_dialogs_place_icon_actions_at_top_above_consistent_selector_group() {
+    let (_dir, mut app) = boot_app_with_markdown("# Heading\n\nBody paragraph");
+    let pane = app.inspect_ui_state().focused_pane;
+
+    // 1. Block selection menu (`BlockMenu`): actions at top with aligned 14 px icon rail,
+    //    followed by gray "Turn into" title, search box, and 2-column grid.
+    open_block_menu(&mut app, 0);
+    let block_menu_row_w = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 760.0),
+            app.view(),
+        );
+        let copy_row = sim.find(selector::id(BLOCK_MENU_COPY_ID)).expect("Copy row").bounds();
+        let cut_row = sim.find(selector::id(BLOCK_MENU_CUT_ID)).expect("Cut row").bounds();
+        let dup_row = sim
+            .find(selector::id(BLOCK_MENU_DUPLICATE_ID))
+            .expect("Duplicate row")
+            .bounds();
+        let del_row = sim
+            .find(selector::id(BLOCK_MENU_DELETE_ID))
+            .expect("Delete row")
+            .bounds();
+        let todo_row = sim
+            .find(selector::id(BLOCK_MENU_FLAG_TODO_ID))
+            .expect("Todo flag row")
+            .bounds();
+        let title = sim.find("Turn into").expect("Turn into title").bounds();
+        let search = sim
+            .find(selector::id(BLOCK_MENU_SEARCH_ID))
+            .expect("BlockMenu search input")
+            .bounds();
+        let para = sim.find("Text").expect("Text tile").bounds();
+
+        assert!(copy_row.y < cut_row.y && cut_row.y < dup_row.y && dup_row.y < del_row.y);
+        assert!(del_row.y + del_row.height <= todo_row.y + 1.0);
+        assert!(
+            todo_row.y + todo_row.height <= title.y + 1.0,
+            "actions must sit above Turn into header: todo={todo_row:?}, title={title:?}"
+        );
+        assert!(
+            title.y + title.height <= search.y + 1.0,
+            "gray title must sit directly above fuzzy search input: title={title:?}, search={search:?}"
+        );
+        assert!(
+            search.y + search.height <= para.y + 1.0,
+            "fuzzy search input must sit directly above 2-column block grid: search={search:?}, para={para:?}"
+        );
+
+        // Every action row must reserve a 14 px leading icon slot (+ 8 px gap + 10 px left pad = 32 px)
+        // so all action labels and flag labels align cleanly on one vertical rail.
+        for (label, row_rect) in [
+            ("Copy", copy_row),
+            ("Cut", cut_row),
+            ("Duplicate", dup_row),
+            ("Delete", del_row),
+            ("Todo", todo_row),
+        ] {
+            let lbl = sim
+                .find(label)
+                .unwrap_or_else(|e| panic!("expected label {label:?}: {e:?}"))
+                .bounds();
+            let inset_x = lbl.x - row_rect.x;
+            assert!(
+                (inset_x - 32.0).abs() <= 2.0,
+                "{label:?} label must align on the 32 px icon rail (10 pad + 14 icon + 8 gap), got inset {inset_x} (row={row_rect:?}, lbl={lbl:?})"
+            );
+        }
+        copy_row.width
+    };
+
+    // Copy the block so InsertPicker shows its Paste block action.
+    click_id(&mut app, BLOCK_MENU_COPY_ID);
+
+    // 2. Block insertion (`InsertPicker` in Insert mode): Paste action with icon sits at the TOP
+    //    above the grouped "Insert block" title, search box, and 2-column grid, and stays steady
+    //    when typing into "Filter block types…".
+    let _ = app.update(Message::OpenInsertPicker(pane, 2, 120.0, 200.0));
+    let search_y_before_filter = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 760.0),
+            app.view(),
+        );
+        let paste_row = sim
+            .find(selector::id(INSERT_PICKER_PASTE_BUTTON_ID))
+            .expect("Paste block row")
+            .bounds();
+        let paste_lbl = sim.find("Paste block").expect("Paste block label").bounds();
+        let title = sim.find("Insert block").expect("Insert block title").bounds();
+        let search = sim
+            .find(selector::id(INSERT_PICKER_SEARCH_ID))
+            .expect("InsertPicker search input")
+            .bounds();
+        let para = sim.find("Text").expect("Text tile").bounds();
+
+        assert!(
+            paste_row.y + paste_row.height <= title.y + 1.0,
+            "Paste block action must sit at the top ABOVE Insert block title: paste={paste_row:?}, title={title:?}"
+        );
+        assert!(
+            title.y + title.height <= search.y + 1.0,
+            "Insert block title must sit above fuzzy search input: title={title:?}, search={search:?}"
+        );
+        assert!(
+            search.y + search.height <= para.y + 1.0,
+            "fuzzy search input must sit directly above 2-column block grid: search={search:?}, para={para:?}"
+        );
+        let paste_inset_x = paste_lbl.x - paste_row.x;
+        assert!(
+            (paste_inset_x - 32.0).abs() <= 2.0,
+            "Paste block label must align on the same 32 px icon rail as BlockMenu actions, got {paste_inset_x}"
+        );
+        assert!(
+            (paste_row.width - block_menu_row_w).abs() <= 1.0,
+            "InsertPicker and BlockMenu sheets must use identical card width and padding: insert={}, block_menu={block_menu_row_w}",
+            paste_row.width
+        );
+        search.y
+    };
+
+    let _ = app.update(Message::BlockPickerQueryChanged("callout".into()));
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 760.0),
+            app.view(),
+        );
+        assert!(sim.find(selector::id(INSERT_PICKER_PASTE_BUTTON_ID)).is_ok());
+        let search_after = sim
+            .find(selector::id(INSERT_PICKER_SEARCH_ID))
+            .expect("search input after filtering")
+            .bounds();
+        assert!(
+            (search_after.y - search_y_before_filter).abs() <= 1.0,
+            "typing into Filter block types must not shift the search input vertically: before={search_y_before_filter}, after={}",
+            search_after.y
+        );
+    }
+
+    // 3. Block transmutation (`InsertPicker` in Convert mode): no top actions, same selector group
+    //    order (gray "Turn into" title -> search input -> 2-column block grid).
+    let _ = app.update(Message::OpenConvertPickerFocused);
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 760.0),
+            app.view(),
+        );
+        assert!(sim.find(selector::id(INSERT_PICKER_PASTE_BUTTON_ID)).is_err());
+        let title = sim.find("Turn into").expect("Turn into title").bounds();
+        let search = sim
+            .find(selector::id(INSERT_PICKER_SEARCH_ID))
+            .expect("Convert search input")
+            .bounds();
+        let para = sim.find("Text").expect("Text tile").bounds();
+        assert!(title.y + title.height <= search.y + 1.0);
+        assert!(search.y + search.height <= para.y + 1.0);
+    }
 }
