@@ -126,7 +126,10 @@ impl FolioApp {
             if block_bot <= 0.0 || block_top >= vh {
                 return None;
             }
-            tab.current_caret_rect()
+            tab.last_selection_handles
+                .map(|h| h.start_caret)
+                .filter(|r| r.y + r.height > 0.0 && r.y < vh)
+                .unwrap_or_else(|| tab.current_caret_rect())
         };
         let (origin_x, origin_y, left_w, top_h) = self.pane_canvas_window_origin(pane_id);
         let anchor_rect = Rect {
@@ -173,6 +176,7 @@ impl FolioApp {
             } else {
                 0.0
             };
+        let safe = self.chrome.safe_insets;
         let tab = self
             .workspace
             .active_tab_of(pane_id)
@@ -181,8 +185,8 @@ impl FolioApp {
             && (tab.canvas_origin_x > 0.0 || tab.canvas_origin_y > 0.0)
         {
             return (
-                tab.canvas_origin_x.max(left_w),
-                tab.canvas_origin_y.max(top_h),
+                (tab.canvas_origin_x - safe.left).max(left_w),
+                (tab.canvas_origin_y - safe.top).max(top_h),
                 left_w,
                 top_h,
             );

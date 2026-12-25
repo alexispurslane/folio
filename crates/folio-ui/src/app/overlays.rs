@@ -898,10 +898,11 @@ impl FolioApp {
                 .height(Length::Fill),
         )
         .on_press(Message::DismissOverlay);
+        let safe = self.chrome.safe_insets;
         let menu = UnclampedPin::clamped(
             opaque(self.view_context_menu(cm)),
-            cm.x,
-            cm.y,
+            (cm.x - safe.left).max(0.0),
+            (cm.y - safe.top).max(0.0),
             kit::POPOVER_MARGIN_PX,
         );
         stack![backdrop, menu]

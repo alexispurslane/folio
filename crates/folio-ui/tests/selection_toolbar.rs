@@ -921,3 +921,47 @@ fn emacs_mode_does_not_apply_cua_formatting_shortcuts() {
         "Emacs mode must not bind Ctrl+I or Ctrl+U to inline formatting"
     );
 }
+
+#[test]
+fn regression_selection_toolbar_subtracts_safe_insets_from_canvas_origin_so_it_never_covers_selected_text() {
+    let (_dir, mut app) = boot_app_with_text("# Welcome to Folio\n\nSecond paragraph.");
+    let vp = Size::new(402.0, 874.0);
+    let safe = folio_ui::SafeInsets {
+        top: 62.0,
+        bottom: 34.0,
+        left: 0.0,
+        right: 0.0,
+        ime_bottom: 0.0,
+    };
+    let _ = app.update(Message::WindowResized(vp));
+    let _ = app.update(Message::PlatformSafeInsetsChanged(safe));
+    app.set_active_cursor_and_mark(DocPos::new(0, 10), Some(DocPos::new(0, 8))); // "to"
+
+    // Draw once through Simulator so DocumentWidget::draw records window-space canvas_origin_y
+    // (which includes safe.top + titlebar_height) and last_selection_rect.
+    {
+        let mut sim = Simulator::with_size(iced::Settings::default(), vp, app.view());
+        let _ = sim.snapshot(&iced::Theme::Light);
+    }
+    app.drain_worker_events_sync();
+
+    let pid = app.workspace.focused_pane;
+    let frame = app
+        .render_pane_frame(pid, vp.width, vp.height - safe.top - safe.bottom - 44.0)
+        .expect("frame");
+    let local_sel_y = frame
+        .selection_viewport_rect
+        .expect("selection rect")
+        .y;
+    let sel_window_y = safe.top + 44.0 + folio_ui::PANE_HEADER_SLOT_HEIGHT_PX + local_sel_y;
+    let mut sim = Simulator::with_size(iced::Settings::default(), vp, app.view());
+    let tb = sim
+        .find(selector::id(SELECTION_TOOLBAR_ID))
+        .expect("selection toolbar must render with active safe insets")
+        .bounds();
+    assert!(
+        tb.y >= safe.top + 44.0 && tb.y + tb.height <= sel_window_y - 4.0,
+        "selection toolbar must sit between titlebar ({}) and Block 0 text ({sel_window_y}) without double-counting safe_insets.top; got {tb:?}",
+        safe.top + 44.0
+    );
+}
