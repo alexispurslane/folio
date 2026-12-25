@@ -127,7 +127,7 @@ Folio uses three complementary layers of verification (documented in [AGENTS.md]
 
 ![Three-tier verification architecture and captured v0.6.0 test, PBT, and multi-platform signed Nix release telemetry](docs/screenshots/high-assurance.png)
 
-1. Tier 1 (specs, contracts, stateless PBTs, and mutation testing): `1,265` tests across all six workspace crates lock in core invariants and behaviors. That suite includes `37` stateless property-based test targets covering 1-step lossless Markdown bijection, Fountain/FDX/Fade In fixed points, 6-driver publish non-loss, autosave durability, SSRF and HTML security, and hybrid PQ signature bit-flip rejection. Mutation testing (`cargo mutate` plus targeted semantic fault injections) proves tests kill real logic regressions.
+1. Tier 1 (specs, contracts, stateless PBTs, and targeted semantic mutations): `1,265` tests across all six workspace crates lock in core invariants and behaviors. That suite includes `37` stateless property-based test targets covering 1-step lossless Markdown bijection, Fountain/FDX/Fade In fixed points, 6-driver publish non-loss, autosave durability, SSRF and HTML security, and hybrid PQ signature bit-flip rejection. Targeted semantic fault checks run by autonomous subagents verify that tests catch real logic regressions.
 2. Tier 2 (transitive two-layer stateful model checking): Layer 1 runs `10` randomized swarm profiles against both Folio's cached application state and one naive `ReferenceUiModel` across editing, search, citations, splits, screenwriting, entities, transclusion, autosave, and motion. Layer 2 drives real clicks, drags, keystrokes, and dismissals against live `FolioApp::view()` with headless `iced_test::Simulator`, proving rendered UI state matches application state and the ideal model.
 3. Tier 3 (headless visual and UX QA critics): autonomous `gemini-helium` subagents operate Folio under headless Wayland (`sway`) with real mouse and keyboard input. Critics inspect 2x HiDPI screenshots across all four themes to catch contrast, clipping, spacing, and alignment flaws that state checks cannot judge.
 
@@ -171,12 +171,11 @@ nix develop --command bash -c 'cargo test --workspace --no-fail-fast'
 nix develop --command bash -c 'cargo run --release --bin folio'
 ```
 
-Run workspace property-based test suites or scoped mutation testing through `xtask`:
+Run workspace property-based test suites through `xtask`:
 
 ```bash
 nix develop --command bash -c 'cargo pbt'          # quick pass across all 41 PBT targets
 nix develop --command bash -c 'cargo pbt --stress' # deep mutants-profile stress run (L1=512, L2=128)
-nix develop --command bash -c 'cargo mutate --diff HEAD~1 --iterate'
 ```
 
 ## Architecture

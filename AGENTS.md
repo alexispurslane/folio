@@ -44,22 +44,22 @@ Folio targets manuscripts up to 14,000,000 words and 650,000+ blocks with sub-mi
 
 ## Three-tier testing protocol
 
-Folio follows the `test-driven-development` skill (including `model-first-tdd.md`) for the RED and GREEN cycle, `test-hardening` for post-green coverage and mutation testing, and `proptest-praxis` for broad bug-discovery campaigns. Because Folio is a durable stateful application with persistent trees, caches, and background workers, it operates at Level 3 of the cumulative testing ladder (BDD unit tests and shrunk regressions, plus PBT and differential recalculation oracles, plus state classification, RIPR audits, and naive reference model updates in RED before writing production code).
+Folio follows the `spec-driven-development` skill (including `model-first-specs.md`) for the RED and GREEN cycle, `test-hardening.md` for post-green coverage and targeted semantic mutation checks, and `proptest-praxis` for broad bug-discovery campaigns. Because Folio is a durable stateful application with persistent trees, caches, and background workers, it operates at Level 3 of the cumulative testing ladder (BDD unit tests and shrunk regressions, plus PBT and differential recalculation oracles, plus state classification, RIPR audits, and naive reference model updates in RED before writing production code).
 
 The sections below are Folio-specific supplements to those skills and match the high-assurance section of `README.md`.
 
 ### Folio verification map
 
-| Tier | Sub-layer | Role in Folio | Mutation testing | Primary tools and files |
+| Tier | Sub-layer | Role in Folio | Targeted semantic mutations | Primary tools and files |
 |---|---|---|---|---|
-| Tier 1 | Core unit tests, contracts, and widget unit tests | Domain contracts, edge cases, `check_invariants()`, and focused Iced control checks | Required (`cargo-mutants` + targeted mutants) | `cargo test` in `folio-core`, `folio-typo`, `folio-cite`, `folio-spell`, `folio-ui` pure modules, and focused `iced_test::Simulator` tests |
-| Tier 2 | Layer 1: State model checker and differential oracles | Proves `FolioApp` matches one unified naive `ReferenceUiModel` (`App State = Ideal Model`) and recomputation oracles | Required (`cargo-mutants` + targeted state/cache/identity mutants) | `crates/folio-ui/tests/ui_stateful_pbt/` (`actions.rs`, `model.rs`, `search_model.rs`, `executor.rs`, `executor_interactive.rs`, `oracles.rs`) and `ui_state_regressions.rs` |
-| Tier 2 | Layer 2: Live UI widget-tree simulator | Drives unmodified `FolioApp::view()` with real clicks, drags, typing, and dismissal (`Rendered UI = App State`) | Required (`cargo-mutants` + targeted UI/view mutants) | `crates/folio-ui/tests/ui_stateful_pbt/layer2.rs` (`iced_test::Simulator` on `tiny-skia` at `1280x800`) |
+| Tier 1 | Core unit tests, contracts, and widget unit tests | Domain contracts, edge cases, `check_invariants()`, and focused Iced control checks | `gemini-helium` (`medium`) subagents where necessary | `cargo test` in `folio-core`, `folio-typo`, `folio-cite`, `folio-spell`, `folio-ui` pure modules, and focused `iced_test::Simulator` tests |
+| Tier 2 | Layer 1: State model checker and differential oracles | Proves `FolioApp` matches one unified naive `ReferenceUiModel` (`App State = Ideal Model`) and recomputation oracles | `gemini-helium` (`medium`) subagents where necessary (state, cache, and identity faults) | `crates/folio-ui/tests/ui_stateful_pbt/` (`actions.rs`, `model.rs`, `search_model.rs`, `executor.rs`, `executor_interactive.rs`, `oracles.rs`) and `ui_state_regressions.rs` |
+| Tier 2 | Layer 2: Live UI widget-tree simulator | Drives unmodified `FolioApp::view()` with real clicks, drags, typing, and dismissal (`Rendered UI = App State`) | `gemini-helium` (`medium`) subagents where necessary (UI state and wiring faults) | `crates/folio-ui/tests/ui_stateful_pbt/layer2.rs` (`iced_test::Simulator` on `tiny-skia` at `1280x800`) |
 | Tier 3 | Qualitative visual and UX QA | Catches typography, layout, border, contrast, and usability issues that state checks cannot judge | Not applicable | 1 or 2 `gemini-helium` (`medium`) subagents under headless Sway using only mouse, keyboard, and screenshots |
 
 ### Folio RED-stage supplements (Tier 1 and Tier 2)
 
-Apply the state classification and RIPR audit from `model-first-tdd.md` to Folio's concrete modules during RED, before writing production code:
+Apply the state classification and RIPR audit from `model-first-specs.md` to Folio's concrete modules during RED, before writing production code:
 
 | State category | Folio examples | Folio files to update in RED |
 |---|---|---|
@@ -75,19 +75,19 @@ Additional Folio-specific Tier 1 and Tier 2 rules:
 4. **Regression extraction:** Reduce any Tier 2 shrunk counterexample to a minimal deterministic test in `crates/folio-ui/tests/ui_state_regressions.rs` and commit the fix with that test.
 5. **Fast defaults vs stress runs:** Keep default PBT case counts fast for `cargo test --workspace` and the Nix sandbox (`64` Layer 1 traces, `24` Layer 2 traces). Use `FOLIO_PBT_L1_CASES` and `FOLIO_PBT_L2_CASES` (for example `512` and `128`) for deep stress runs.
 
-### Folio mutation testing and mandatory reporting
+### Folio targeted semantic mutations and mandatory reporting
 
-Follow `test-hardening` for mutation testing across Tier 1, Tier 2 Layer 1, and Tier 2 Layer 2 (never Tier 3):
+Follow `test-hardening.md` across Tier 1, Tier 2 Layer 1, and Tier 2 Layer 2 (never Tier 3):
 
-- **Fast, OOM-safe runner setup:** Use `cargo mutate` (zero-dep workspace runner in `xtask/`, wired through `.cargo/config.toml`) instead of hand-rolling `cargo mutants` flags. `.cargo/mutants.toml` sets `profile = "mutants"` (release optimization with `lto = "off"`, `codegen-units = 16`, `debug = 0`, also used by Nix `checkPhase` and all `cargo pbt` presets), `test_tool = "nextest"` (fail-fast), `copy_target = false`, and `cap_lints = true`. `cargo mutate` runs a fast `--list --json` pre-flight, infers `-p` and sets `--test-workspace=false`, automatically picks `--in-place` when `<= 25` mutants match or bounded `-j max(1, min(nproc/2, ceil(M/25)))` plus `--jobserver-tasks max(1, nproc/2)` plus `CARGO_INCREMENTAL=0` (with host `build.rustc-wrapper` / `sccache`) when `> 25` mutants match, excludes 50k/200k-block and soak torture tests by default (`--include-slow` restores them), sets `FOLIO_PBT_SHRINK_ITERS=0`, wraps runs in `systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0` plus `nice -n 15` on Linux, and writes outputs to `target/mutants-out/<key>` (`--iterate` skips previously caught mutants). Use `cargo pbt` for zero-maintenance PBT discovery and execution (`--stateless`, `--stateful`, `--layer1`, `--layer2`, `--quick`, `--stress`, `--soak`, `--minutes N`).
-- **Targeted semantic fault calibration:** Supplement `cargo-mutants` with targeted semantic faults whenever syntactic mutants cannot represent a real failure mode (skipping cache invalidation, minting a fresh `BlockId` during a reorder, dropping dirty dots or Outline headings in Layer 2, miswiring a modal close handler, or leaking stale active-tab state).
+- **No manual mutation and no automated syntactic mutators:** Do not edit files manually in-thread to test mutants, and do not run `cargo mutate` or `cargo-mutants`. Use `cargo pbt` for zero-maintenance PBT discovery and execution (`--stateless`, `--stateful`, `--layer1`, `--layer2`, `--quick`, `--stress`, `--soak`, `--minutes N`).
+- **Delegated targeted semantic mutations (where necessary):** For non-trivial business logic, core app state, core UI logic, or Layer 1 and Layer 2 harness calibration, spawn one or a few `gemini-helium` (`thought_level: "medium"`, provider `antigravity` via T3 Code `delegate_task`, `isolation: "worktree"`) subagents from a clean commit. Have each subagent inject targeted semantic faults representing real failure modes (skipping cache invalidation, minting a fresh `BlockId` during a reorder, dropping dirty dots or Outline headings in Layer 2, miswiring a modal close handler, flipping a keymap or state guard, or leaking stale active-tab state), run the focused test suite against each fault, revert its worktree edits, and report every result. Never run mutation checks on UI layout, rendering, widget positioning, or visual styling.
 - **Mandatory reporting after test or model changes:** After every change to the testing setup, Tier 1 contracts, or Tier 2 Layer 1 and Layer 2 models or checks, include both of these items in your reply to the user:
-  1. Exact mutation results proving the updated tests detect broken logic: each `cargo-mutants` summary and each targeted semantic mutant tested, its outcome (killed or equivalent), and confirmation of zero unexplained survivors.
+  1. When targeted semantic mutations were run, the exact results from each `gemini-helium` (`medium`) subagent: each semantic fault tested, its outcome (`killed`, `equivalent`, or `judgment call`), the failing test name, and confirmation of zero unexplained survivors.
   2. Concise verbatim code snippets showing the exact changes made to Layer 1 and Layer 2 models and checks (elisions marked with `...` only), each followed by a `where` list defining every variable and function.
 
 ### Tier 3: Qualitative visual and UX QA subagents
 
-Run headless Sway QA strictly after Tier 1 and Tier 2 (including mutation verification) are green.
+Run headless Sway QA strictly after Tier 1 and Tier 2 (including any targeted semantic mutation checks) are green.
 
 - Launch 1 or at most 2 `gemini-helium` (`medium`) subagents when a change affects layout, typography, icons, borders, colors, popovers, shaders, or Wayland CSD behavior. Skip Sway QA for pure logic, worker, or backend changes that do not alter pixels.
 - Operate Folio only through real mouse and keyboard input under headless Sway and inspect screenshots like a demanding human user. Do not spend Sway QA re-verifying state-machine logic, persistence, or cache coherency that Tiers 1 and 2 already prove.
@@ -122,14 +122,6 @@ nix develop --command bash -c 'cargo pbt --stateless'                       # co
 nix develop --command bash -c 'cargo pbt --stress'                          # mutants-profile stress pass (cases=256, L1=512, L2=128)
 nix develop --command bash -c 'cargo pbt --layer1 --filter screenplay --l1-cases 512'
 nix develop --command bash -c 'cargo pbt --soak --minutes 15'               # continuous mutants-profile soak
-```
-
-Run bounded, hardware-scaled mutation testing (auto-selects `--in-place` for `<= 25` mutants or bounded `-j` plus `sccache` for `> 25`, enforces `--test-workspace=false`, skips 50k/200k-block torture tests, and saves outputs under `target/mutants-out/<key>`):
-
-```bash
-nix develop --command bash -c 'cargo mutate -f crates/folio-ui/src/workspace.rs --test ui_stateful_pbt'
-nix develop --command bash -c 'cargo mutate --diff HEAD~1 --iterate'
-nix develop --command bash -c 'cargo mutate -f crates/folio-core/src/script_index.rs --test script_index --dry-run'
 ```
 
 Build the Nix package and platform release artifacts (on `aleph`, Nix dispatches `aarch64-linux` to `nix-rosetta` and `aarch64-darwin` to `Alexiss-Mac-Studio` automatically):
