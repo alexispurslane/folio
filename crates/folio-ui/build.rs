@@ -5,6 +5,7 @@
 //!    when an identical non-trivial Rust token sequence reaches `MIN_CLONE_TOKENS`.
 
 mod quality_gate;
+mod webgl2_glsl_gate;
 mod wgsl_to_rust;
 
 use quality_gate::{
@@ -18,6 +19,7 @@ fn main() {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
     wgsl_to_rust::generate_document_shader_cpu(&manifest_dir, &out_dir);
+    webgl2_glsl_gate::verify_webgl2_mali_glsl_es_safety(&manifest_dir);
 
     let Some(crates_dir) = manifest_dir.parent() else {
         return;

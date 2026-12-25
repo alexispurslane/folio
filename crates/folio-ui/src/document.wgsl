@@ -91,15 +91,13 @@ fn shade_rounded_rect(uv: vec2<f32>, fg: vec4<f32>, params: vec4<f32>) -> vec4<f
 
 @vertex
 fn vs_main(v: VertexIn) -> VertexOut {
-    var corners = array<vec2<f32>, 6>(
-        vec2<f32>(0.0, 0.0),
-        vec2<f32>(1.0, 0.0),
-        vec2<f32>(0.0, 1.0),
-        vec2<f32>(1.0, 0.0),
-        vec2<f32>(1.0, 1.0),
-        vec2<f32>(0.0, 1.0),
+    // Compute normalized quad corner coordinates directly without a WGSL `array<vec2<f32>, 6>`
+    // constructor so Naga never emits GLSL ES 3.00 anonymous array constructors (`vec2[6](...)`),
+    // per OpenGL ES Shading Language 3.00 Section 4.5.4.
+    let corner = vec2<f32>(
+        select(0.0, 1.0, v.vid == 1u || v.vid == 3u || v.vid == 4u),
+        select(0.0, 1.0, v.vid == 2u || v.vid == 4u || v.vid == 5u),
     );
-    let corner = corners[v.vid];
     let px = v.pos_size.xy + corner * v.pos_size.zw;
     let ndc_x = (px.x / max(u.viewport_px.x, 1.0)) * 2.0 - 1.0;
     let ndc_y = 1.0 - (px.y / max(u.viewport_px.y, 1.0)) * 2.0;

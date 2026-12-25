@@ -123,4 +123,5 @@ large_stack_arrays = "deny"
 
 [patch.crates-io]
 iced_tiny_skia = { path = "patches/iced_tiny_skia" }
+iced_wgpu = { path = "patches/iced_wgpu" }
 iced_winit = { path = "patches/iced_winit" }

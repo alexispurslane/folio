@@ -1,6 +1,12 @@
 # Vendored patches
 
-This directory holds Folio's vendored patches for `iced_tiny_skia 0.14.1` and `iced_winit 0.14.1`, wired through `[patch.crates-io]` in the workspace `Cargo.toml`.
+This directory holds Folio's vendored patches for `iced_tiny_skia 0.14.1`, `iced_wgpu 0.14.0`, and `iced_winit 0.14.1`, wired through `[patch.crates-io]` in the workspace `Cargo.toml`.
+
+## Why `iced_wgpu 0.14.0` is patched
+
+On WebGL2 (`#version 300 es`) under Chromium's ANGLE translator (including GrapheneOS Vanadium `WebView` and Chrome on Android devices with ARM Mali GPUs such as the Pixel 8's Mali-G715), ANGLE strips global `precision highp float` directives from fragment shaders and qualifies declarations individually. Upstream `iced_wgpu 0.14.0` uses fixed-size WGSL float and vector arrays (`array<vec4<f32>, 8>`, `array<f32, 8>`, `array<vec2<f32>, 6>`, `array<vec2<f32>, 4>`), which Naga lowers to anonymous GLSL ES 3.00 array constructor expressions (`vec4[8](...)`, `float[8](...)`). ARM Mali's shader compiler rejects unqualified float array constructor expressions in fragment shaders under OpenGL ES Shading Language 3.00 Section 4.5.4 (`S0032: no default precision defined for variable 'vec4[8]'`), causing `wgpu` pipeline creation to panic before the first frame draws.
+
+`patches/iced_wgpu` replaces all WGSL float and vector array constructors in `src/shader/triangle/gradient.wgsl`, `src/shader/quad/gradient.wgsl`, `src/shader/blit.wgsl`, and `src/shader/image.wgsl` with direct `switch` and `vec2`/`vec4` expressions, enforced at compile time by `crates/folio-ui/webgl2_glsl_gate.rs`.
 
 ## Why `iced_winit 0.14.1` is patched
 

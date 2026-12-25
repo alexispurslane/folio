@@ -12,11 +12,13 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.util.Base64;
+import android.util.Log;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.inputmethod.InputMethodManager;
+import android.webkit.ConsoleMessage;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -353,6 +355,23 @@ public final class MainActivity extends Activity {
     }
 
     private final class FolioChromeClient extends WebChromeClient {
+        @Override
+        public boolean onConsoleMessage(ConsoleMessage consoleMessage) {
+            if (consoleMessage != null) {
+                String msg = consoleMessage.message()
+                        + " (" + consoleMessage.sourceId() + ":" + consoleMessage.lineNumber() + ")";
+                ConsoleMessage.MessageLevel level = consoleMessage.messageLevel();
+                if (level == ConsoleMessage.MessageLevel.ERROR) {
+                    Log.e("FolioWeb", msg);
+                } else if (level == ConsoleMessage.MessageLevel.WARNING) {
+                    Log.w("FolioWeb", msg);
+                } else {
+                    Log.i("FolioWeb", msg);
+                }
+            }
+            return true;
+        }
+
         @Override
         public boolean onShowFileChooser(
                 WebView view,
