@@ -914,6 +914,29 @@ fn regression_shrunk_512_stress_screenplay_entity_autocomplete_and_noop_save() {
         SwarmProfile::EditAndKillRingHeavy,
         3,
         &wordstar_kill_ring_yank_trace,
-        (&done, &acts, &cov, start, 4),
+        (&done, &acts, &cov, start, 5),
+    );
+
+    // 4. Shrunk 512-case counterexample from pbt_l1_screenplay_heavy:
+    //    Dispatching Ctrl+Shift+K while a keyboard-blocking overlay (CommandPalette) is open must
+    //    never reach EditorSession::execute or wipe redo availability via break_undo_chain().
+    let blocked_overlay_link_shortcut_preserves_redo_trace = vec![
+        UiAction::EmacsPrefixChord(EmacsChord::NextTab),
+        UiAction::PaletteHotkey(folio_ui::PaletteHotkey::AltX),
+        UiAction::InsertBlock {
+            position: actions::InsertPosition::Slot(1),
+            block_type: folio_core::BlockType::Heading3,
+        },
+        UiAction::ContextUndo,
+        UiAction::SelectionFormatOp {
+            block_slot: 1,
+            op: actions::SelectionFormatOpKind::ApplyLinkViaShortcut(2),
+        },
+    ];
+    run_swarm_trace(
+        SwarmProfile::ScreenplayHeavy,
+        0,
+        &blocked_overlay_link_shortcut_preserves_redo_trace,
+        (&done, &acts, &cov, start, 5),
     );
 }

@@ -645,6 +645,9 @@ impl FolioApp {
     /// `EditorSession`, word-ghost acceptance, `[@` citation trigger detection, and
     /// `DocumentSignal` pipeline without requiring an Iced window.
     pub fn dispatch_editor_key_stroke(&mut self, stroke: KeyStroke) {
+        if self.overlay.blocks_editor_keyboard() {
+            return;
+        }
         let pane_id = self.workspace.focused_pane;
         let has_pending_prefix = self.active_tab_pending_prefix().is_some();
         if !has_pending_prefix
