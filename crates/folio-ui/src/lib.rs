@@ -68,8 +68,9 @@ pub use settings::{
 
 pub use doc_widget::{
     DocumentImeEvent, DocumentSignal, DocumentViewSnapshot, DocumentWidget, DocumentWidgetEvent,
-    DocumentWidgetFlags, FrameGeometryUpdate, LiveTabModel, SharedRenderServices, UnclampedPin,
-    WidgetEventCallback,
+    DocumentWidgetFlags, FrameGeometryUpdate, LiveTabModel, SelectionHandleKind,
+    SharedRenderServices, SurroundingSnapshot, SurroundingTextDelta, SurroundingTextareaEvent,
+    UnclampedPin, WidgetEventCallback,
 };
 pub use render_list::{
     BLOCK_INSERT_BOTTOM_BUTTON_ID, BLOCK_INSERT_TOP_BUTTON_ID, BlockInsertEdge, BlockPartingMotion,
@@ -78,7 +79,8 @@ pub use render_list::{
     FlashScope, FocusDimmingMode, FocusFilter, FrameCursorState, FrameRenderResources, GpuQuad,
     HoveredBlock, LocalCitationRect, LocalLinkRect, MAX_CANVAS_RANGE_FLASHES, MAX_PARTING_GAPS,
     PANE_HEADER_SLOT_HEIGHT_PX, PaneSurface, PreparedDocumentFrame, SearchHighlightOverlay,
-    SearchHighlightSpan, SpellFrameParams, TransclusionFrameParams, UiBlockCache,
+    SearchHighlightSpan, SelectionHandleEndpoints, SpellFrameParams, TransclusionFrameParams,
+    UiBlockCache,
     VisibleBlockRect, VisibleCitationRect, VisibleImageRect, VisibleLinkKind, VisibleLinkRect,
     VisibleMetadataRect, VisibleTransclusionRect, VisibleVideoRect, block_matches_focus_filter,
     build_document_frame, build_document_frame_from_snapshot, build_document_frame_with_citations,

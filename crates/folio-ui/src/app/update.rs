@@ -281,6 +281,9 @@ impl FolioApp {
             Message::MotionFrame(now) => self.handle_motion_frame(now),
             Message::FocusVeilTimeout => self.handle_focus_veil_timeout(),
             Message::FocusVeilWake => self.handle_focus_veil_wake(),
+            Message::TouchLongPressTick { pane_id, seq } => {
+                self.handle_touch_long_press_tick(pane_id, seq)
+            }
             Message::RequestQuit => self.handle_request_quit(),
             Message::UnsavedDialog(action) => self.handle_unsaved_dialog_action(action),
 

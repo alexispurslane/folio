@@ -21,6 +21,27 @@ pub(super) struct FocusVeilDeadlineKey {
     pub(super) epoch: u64,
 }
 
+/// Subscription identity key for the one-shot 500 ms touch long-press timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct TouchLongPressDeadlineKey {
+    pub(super) pane_id: PaneId,
+    pub(super) seq: u64,
+}
+
+/// One-shot Iced subscription stream that sleeps once for `TOUCH_LONG_PRESS_MS` and emits
+/// a single [`Message::TouchLongPressTick`] before terminating cleanly (0% idle CPU).
+pub(super) fn touch_long_press_deadline_stream(
+    key: &TouchLongPressDeadlineKey,
+) -> impl Stream<Item = Message> + use<> {
+    let pane_id = key.pane_id;
+    let seq = key.seq;
+    stream::unfold(Some(()), move |state| async move {
+        let () = state?;
+        tokio::time::sleep(Duration::from_millis(crate::doc_widget::TOUCH_LONG_PRESS_MS)).await;
+        Some((Message::TouchLongPressTick { pane_id, seq }, None))
+    })
+}
+
 /// One-shot Iced subscription stream that sleeps once for [`FOCUS_VEIL_IDLE_MS`] and emits
 /// a single [`Message::FocusVeilTimeout`] before terminating cleanly (0% idle CPU).
 pub(super) fn focus_veil_deadline_stream(
@@ -256,10 +277,24 @@ impl FolioApp {
             ));
         }
 
-        // Wake the Focus Veil immediately on pointer movement strictly while chrome is veiled.
+        // One-shot 500 ms touch long-press timer (0% idle CPU when no touch hold is pending).
+        if let Some(hold) = self.input.pending_touch_hold
+            && !hold.fired
+        {
+            subs.push(iced::Subscription::run_with(
+                TouchLongPressDeadlineKey {
+                    pane_id: hold.pane_id,
+                    seq: hold.seq,
+                },
+                touch_long_press_deadline_stream,
+            ));
+        }
+
+        // Wake the Focus Veil immediately on pointer or touch activity strictly while chrome is veiled.
         if self.motion.focus_veil_needs_pointer_wake() {
             subs.push(iced::event::listen_with(|ev, _status, _id| match ev {
-                iced::Event::Mouse(iced::mouse::Event::CursorMoved { .. }) => {
+                iced::Event::Mouse(iced::mouse::Event::CursorMoved { .. })
+                | iced::Event::Touch(iced::touch::Event::FingerPressed { .. }) => {
                     Some(Message::FocusVeilWake)
                 }
                 _ => None,
@@ -276,11 +311,21 @@ impl FolioApp {
 
     fn apply_scroll_glide_position(&mut self, tab_id: u64, new_scroll_y: f64) {
         if let Some(tab) = self.tab_models.get_mut(&crate::workspace::TabId(tab_id)) {
-            tab.scroll_y = new_scroll_y;
+            let doc_handle = tab.doc.clone();
+            let vh = tab.last_viewport_height;
+            let dy = new_scroll_y - tab.scroll_y;
+            if dy.abs() > 0.01 {
+                doc_handle.read(|doc| {
+                    let _ = tab.apply_scroll_delta(doc, dy, vh);
+                });
+            }
         }
-        if self.motion.active_scroll_glide().is_none() {
+        if self.motion.active_scroll_glide().is_none()
+            && self.motion.active_kinetic_scroll().is_none()
+        {
             self.ensure_visible_images_loaded();
             self.recenter_convergence_for_viewport();
+            self.sync_selection_toolbar_on_change();
         }
     }
 

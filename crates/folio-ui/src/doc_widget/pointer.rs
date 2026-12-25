@@ -1,12 +1,17 @@
 //! Pointer, wheel-scroll, and IME mutation helpers executed exclusively from `FolioApp::update`.
 
-use super::geometry::{HitTestPoint, check_trigger, find_hovered_link, hit_test_pos_in_tab};
+use super::geometry::{
+    HitTestPoint, check_trigger, compute_selection_handle_endpoints_in_tab, find_hovered_link,
+    hit_test_pos_in_tab,
+};
 use super::keystroke::DocumentMutationInfo;
+use super::touch::SelectionHandleKind;
 use super::{DocumentImeEvent, LiveTabModel, SelectionDragMode, SharedRenderServices};
 use crate::app::AutocompleteTrigger;
 use folio_core::{BlockData, DocPos, DocumentBuffer, EditOrigin, word_range_at};
 use folio_typo::{Rect, TypographyConfig};
 use iced::mouse;
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 /// Read-only application context passed when applying pointer or IME events to a `LiveTabModel`.
@@ -68,6 +73,8 @@ pub(crate) fn apply_left_press(
     viewport_width: f32,
     env: &PointerEnv<'_>,
 ) -> LeftPressOutcome {
+    tab.touch_selection_active = false;
+    tab.touch_handle_anchor = None;
     let pos = iced::Point::new(local_x, local_y);
     let cleared_citation_hover = tab.hovered_citation.take().is_some();
     let link_hit = (!tab.current_modifiers.shift())
@@ -278,6 +285,8 @@ pub(crate) fn apply_right_press(
     viewport_width: f32,
     env: &PointerEnv<'_>,
 ) -> (bool, DocPos) {
+    tab.touch_selection_active = false;
+    tab.touch_handle_anchor = None;
     let doc_handle = tab.doc.clone();
     doc_handle.read(|doc| {
         let pos = hit_test_pos_in_tab(
@@ -336,6 +345,87 @@ pub(crate) fn apply_wheel_scroll(
     }
 }
 
+/// Computes the exact UTF-8 byte range deleted by deleting `delete_before_chars` Unicode scalars
+/// before `base.start` and `delete_after_chars` Unicode scalars after `base.end` within the
+/// owning editable block(s). Returns `None` when the base block is not text-editable.
+pub(crate) fn compute_surrounding_delete_range(
+    doc: &DocumentBuffer,
+    base: Range<DocPos>,
+    delete_before_chars: usize,
+    delete_after_chars: usize,
+) -> Option<Range<DocPos>> {
+    let start_pos = doc.clamp_pos(base.start);
+    let end_pos = doc.clamp_pos(base.end);
+    let (start_pos, end_pos) = if start_pos <= end_pos {
+        (start_pos, end_pos)
+    } else {
+        (end_pos, start_pos)
+    };
+    let is_non_editable = |block: usize| {
+        matches!(
+            doc.block(block).data,
+            BlockData::BibliographyEntry { .. }
+                | BlockData::Divider
+                | BlockData::DocumentMetadata(_)
+                | BlockData::Image { .. }
+                | BlockData::Video { .. }
+                | BlockData::Transclusion { .. }
+                | BlockData::Table { .. }
+        )
+    };
+    if is_non_editable(start_pos.block) || is_non_editable(end_pos.block) {
+        return None;
+    }
+
+    let start_text = doc.block_text(start_pos.block);
+    let start_base = start_pos.offset.min(start_text.len());
+    let del_start_off = if delete_before_chars == 0 {
+        start_base
+    } else {
+        start_text[..start_base]
+            .char_indices()
+            .rev()
+            .nth(delete_before_chars - 1)
+            .map_or(0, |(i, _)| i)
+    };
+
+    let end_text = doc.block_text(end_pos.block);
+    let end_base = end_pos.offset.min(end_text.len());
+    let del_end_off = if delete_after_chars == 0 {
+        end_base
+    } else {
+        end_text[end_base..]
+            .char_indices()
+            .nth(delete_after_chars)
+            .map_or(end_text.len(), |(rel, _)| end_base + rel)
+    };
+
+    Some(DocPos::new(start_pos.block, del_start_off)..DocPos::new(end_pos.block, del_end_off))
+}
+
+fn finish_ime_mutation(
+    doc: &mut DocumentBuffer,
+    tab: &mut LiveTabModel,
+    env: &PointerEnv<'_>,
+) -> ImeCommitOutcome {
+    if !env.typewriter_scroll {
+        tab.scroll_caret_into_view(doc);
+    }
+    let trigger = check_trigger(doc, tab.session.cursor);
+    tab.active_word_ghost = env.services.predict_active_ghost(
+        doc,
+        &tab.session,
+        env.spellcheck_enabled && trigger.is_none(),
+    );
+    let vis = tab.visible_block_range(doc);
+    env.services.index_hub.set_active_viewport(vis);
+    ImeCommitOutcome {
+        trigger,
+        mutation: DocumentMutationInfo::from_edit(tab, doc),
+        caret_rect: tab.current_caret_rect(),
+    }
+}
+
 pub(crate) fn apply_ime_event(
     tab: &mut LiveTabModel,
     event: DocumentImeEvent,
@@ -350,6 +440,38 @@ pub(crate) fn apply_ime_event(
             tab.ime_preedit = None;
             None
         }
+        DocumentImeEvent::ReplaceSurrounding {
+            delete_before_chars,
+            delete_after_chars,
+            text,
+        } => {
+            tab.ime_preedit = None;
+            tab.preferred_visual_x = None;
+            tab.block_selection_anchor = None;
+            tab.selected_blocks.clear();
+            tab.touch_selection_active = false;
+            tab.touch_handle_anchor = None;
+            tab.session.isearch = None;
+            tab.session.reset_kill_yank_chain();
+            let doc_handle = tab.doc.clone();
+            doc_handle.edit(EditOrigin::User, |doc| {
+                let cur = doc.clamp_pos(tab.session.cursor);
+                let base = tab.session.selection().unwrap_or(cur..cur);
+                let del_range = compute_surrounding_delete_range(
+                    doc,
+                    base,
+                    delete_before_chars,
+                    delete_after_chars,
+                )?;
+                if del_range.start == del_range.end && text.is_empty() {
+                    return None;
+                }
+                let out = doc.replace_range(del_range, &text, cur);
+                tab.session.cursor = out.new_cursor;
+                tab.session.clear_selection();
+                Some(finish_ime_mutation(doc, tab, env))
+            })
+        }
         DocumentImeEvent::Commit(text) => {
             if text.is_empty() {
                 return None;
@@ -357,6 +479,8 @@ pub(crate) fn apply_ime_event(
             tab.ime_preedit = None;
             tab.preferred_visual_x = None;
             tab.block_selection_anchor = None;
+            tab.touch_selection_active = false;
+            tab.touch_handle_anchor = None;
             let doc_handle = tab.doc.clone();
             doc_handle.edit(EditOrigin::User, |doc| {
                 let cur = doc.clamp_pos(tab.session.cursor);
@@ -367,24 +491,245 @@ pub(crate) fn apply_ime_event(
                     return None;
                 }
                 super::keystroke::insert_text_at_cursor(doc, tab, &text);
-                if !env.typewriter_scroll {
-                    tab.scroll_caret_into_view(doc);
-                }
-                let trigger = check_trigger(doc, tab.session.cursor);
-                tab.active_word_ghost = env.services.predict_active_ghost(
-                    doc,
-                    &tab.session,
-                    env.spellcheck_enabled && trigger.is_none(),
-                );
-                let vis = tab.visible_block_range(doc);
-                env.services.index_hub.set_active_viewport(vis);
-                Some(ImeCommitOutcome {
-                    trigger,
-                    mutation: DocumentMutationInfo::from_edit(tab, doc),
-                    caret_rect: tab.current_caret_rect(),
-                })
+                Some(finish_ime_mutation(doc, tab, env))
             })
         }
+    }
+}
+
+pub(crate) fn apply_touch_tap(
+    tab: &mut LiveTabModel,
+    point: HitTestPoint,
+    tap_streak: u8,
+    env: &PointerEnv<'_>,
+) -> LeftReleaseOutcome {
+    let pos = iced::Point::new(point.local_x, point.local_y);
+    if tap_streak == 1
+        && let Some(rect) = find_hovered_link(&tab.visible_links, pos)
+    {
+        tab.selected_blocks.clear();
+        tab.block_selection_anchor = None;
+        tab.touch_selection_active = false;
+        return match rect.kind {
+            crate::render_list::VisibleLinkKind::Link => {
+                LeftReleaseOutcome::LinkActivated(rect.target)
+            }
+            crate::render_list::VisibleLinkKind::Entity => {
+                LeftReleaseOutcome::EntityActivated(rect.target)
+            }
+        };
+    }
+
+    let doc_handle = tab.doc.clone();
+    doc_handle.edit(EditOrigin::User, |doc| {
+        tab.selected_blocks.clear();
+        tab.block_selection_anchor = None;
+        tab.touch_handle_anchor = None;
+        let prev_block = tab.session.cursor.block;
+        tab.session.reset_kill_yank_chain();
+        let doc_pos = hit_test_pos_in_tab(env.services, env.typo, doc, tab, point);
+        tab.preferred_visual_x = None;
+
+        match tap_streak {
+            2 => {
+                let text = doc.block_text(doc_pos.block).into_owned();
+                let wr = word_range_at(&text, doc_pos.offset);
+                tab.session.mark = Some(DocPos::new(doc_pos.block, wr.start));
+                tab.session.mark_from_shift = true;
+                tab.session.cursor = DocPos::new(doc_pos.block, wr.end);
+                tab.touch_selection_active = wr.start < wr.end;
+            }
+            3 => {
+                let len = doc.block_text_len(doc_pos.block);
+                tab.session.mark = Some(DocPos::new(doc_pos.block, 0));
+                tab.session.mark_from_shift = true;
+                tab.session.cursor = DocPos::new(doc_pos.block, len);
+                tab.touch_selection_active = len > 0;
+            }
+            _ => {
+                tab.session.cursor = doc_pos;
+                tab.session.clear_selection();
+                tab.touch_selection_active = false;
+            }
+        }
+        if tab.session.cursor.block != prev_block && prev_block < doc.block_count() {
+            doc.commit_transient_edit(prev_block);
+        }
+        tab.last_selection_handles =
+            tab.touch_selection_active.then(|| {
+                compute_selection_handle_endpoints_in_tab(
+                    env.services,
+                    env.typo,
+                    doc,
+                    tab,
+                    point.viewport_width,
+                )
+            }).flatten();
+        tab.active_word_ghost = env.services.predict_active_ghost(
+            doc,
+            &tab.session,
+            env.spellcheck_enabled && !env.autocomplete_open,
+        );
+    });
+    LeftReleaseOutcome::SelectionChanged
+}
+
+pub(crate) fn apply_touch_long_press(
+    tab: &mut LiveTabModel,
+    point: HitTestPoint,
+    seq: u64,
+    env: &PointerEnv<'_>,
+) -> Option<(bool, DocPos)> {
+    tab.touch_long_press_fired_seq = Some(seq);
+    let doc_handle = tab.doc.clone();
+    doc_handle.read(|doc| {
+        let pos = hit_test_pos_in_tab(env.services, env.typo, doc, tab, point);
+        let is_non_prose = matches!(
+            doc.block(pos.block).data,
+            BlockData::Divider
+                | BlockData::DocumentMetadata(_)
+                | BlockData::Image { .. }
+                | BlockData::Video { .. }
+                | BlockData::Transclusion { .. }
+                | BlockData::BibliographyEntry { .. }
+        );
+        let on_misspelled = env.spellcheck_enabled
+            && env
+                .services
+                .spell_cache
+                .block_spans(doc.block(pos.block).generation, env.services.spell_worker.dict_epoch())
+                .is_some_and(|spans| {
+                    spans
+                        .iter()
+                        .any(|s| s.raw_range.start <= pos.offset && pos.offset <= s.raw_range.end)
+                });
+        tab.selected_blocks.clear();
+        tab.block_selection_anchor = None;
+        tab.preferred_visual_x = None;
+        if is_non_prose || on_misspelled {
+            tab.session.cursor = pos;
+            tab.session.clear_selection();
+            tab.touch_selection_active = false;
+            tab.last_selection_handles = None;
+            return Some((false, pos));
+        }
+        let text = doc.block_text(pos.block).into_owned();
+        let wr = word_range_at(&text, pos.offset);
+        if wr.start < wr.end {
+            tab.session.mark = Some(DocPos::new(pos.block, wr.start));
+            tab.session.mark_from_shift = true;
+            tab.session.cursor = DocPos::new(pos.block, wr.end);
+            tab.touch_selection_active = true;
+            tab.last_selection_handles = compute_selection_handle_endpoints_in_tab(
+                env.services,
+                env.typo,
+                doc,
+                tab,
+                point.viewport_width,
+            );
+            None
+        } else {
+            tab.session.cursor = pos;
+            tab.session.clear_selection();
+            tab.touch_selection_active = false;
+            tab.last_selection_handles = None;
+            Some((false, pos))
+        }
+    })
+}
+
+pub(crate) fn apply_touch_handle_drag_start(
+    tab: &mut LiveTabModel,
+    which: SelectionHandleKind,
+) {
+    let Some(sel) = tab.session.selection() else {
+        tab.touch_handle_anchor = None;
+        return;
+    };
+    tab.touch_handle_anchor = Some(match which {
+        SelectionHandleKind::Start => sel.end,
+        SelectionHandleKind::End => sel.start,
+    });
+    tab.touch_selection_active = true;
+}
+
+pub(crate) fn apply_touch_handle_drag_move(
+    tab: &mut LiveTabModel,
+    which: SelectionHandleKind,
+    point: HitTestPoint,
+    viewport_height: f32,
+    env: &PointerEnv<'_>,
+) -> bool {
+    let anchor = tab.touch_handle_anchor.or_else(|| {
+        tab.session.selection().map(|sel| match which {
+            SelectionHandleKind::Start => sel.end,
+            SelectionHandleKind::End => sel.start,
+        })
+    });
+    let Some(anchor) = anchor else {
+        return false;
+    };
+    tab.touch_handle_anchor = Some(anchor);
+    let mut scrolled = false;
+    let doc_handle = tab.doc.clone();
+    doc_handle.read(|doc| {
+        let scroll_dy = if point.local_y < 16.0 {
+            -24.0
+        } else if point.local_y > viewport_height - 16.0 {
+            24.0
+        } else {
+            0.0
+        };
+        if scroll_dy != 0.0 {
+            scrolled = tab.apply_scroll_delta(doc, scroll_dy, viewport_height);
+        }
+        let target = hit_test_pos_in_tab(
+            env.services,
+            env.typo,
+            doc,
+            tab,
+            HitTestPoint {
+                local_x: point.local_x,
+                local_y: point.local_y.clamp(0.0, viewport_height),
+                viewport_width: point.viewport_width,
+            },
+        );
+        let same_block_target = if target.block == anchor.block {
+            target
+        } else {
+            DocPos::new(
+                anchor.block,
+                if target.block < anchor.block {
+                    0
+                } else {
+                    doc.block_text_len(anchor.block)
+                },
+            )
+        };
+        tab.session.mark = Some(anchor);
+        tab.session.mark_from_shift = true;
+        tab.session.cursor = same_block_target;
+        tab.touch_selection_active = tab.session.selection().is_some();
+        tab.last_selection_handles = tab.touch_selection_active.then(|| {
+            compute_selection_handle_endpoints_in_tab(
+                env.services,
+                env.typo,
+                doc,
+                tab,
+                point.viewport_width,
+            )
+        }).flatten();
+    });
+    scrolled
+}
+
+pub(crate) fn finish_touch_handle_drag(tab: &mut LiveTabModel) {
+    tab.touch_handle_anchor = None;
+    tab.touch_long_press_fired_seq = None;
+    if tab.session.mark == Some(tab.session.cursor) {
+        tab.session.clear_selection();
+        tab.touch_selection_active = false;
+        tab.last_selection_handles = None;
     }
 }
 
@@ -438,6 +783,10 @@ impl LiveTabModel {
             sel_rect.y -= applied_dy;
         } else {
             self.last_selection_rect_for = None;
+        }
+        if let Some(ref mut handles) = self.last_selection_handles {
+            handles.start_caret.y -= applied_dy;
+            handles.end_caret.y -= applied_dy;
         }
         self.visible_blocks = self
             .visible_blocks

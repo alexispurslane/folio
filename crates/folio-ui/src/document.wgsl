@@ -179,9 +179,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
     // Exact linear-light (gamma-correct) compositing with subtle dark-on-light optical
     // stem compensation (CoreText / FreeType style) so dark ink on paper keeps crisp print weight.
+    // Clamp the lower bound above zero so WebGL2 / GLSL ES 3.00 never emits NaN from pow(0.0, y).
     var adj_cov = cov;
     if (in.bg_color.a > 0.5) {
-        adj_cov = pow(clamp(cov, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(0.76));
+        adj_cov = pow(clamp(cov, vec3<f32>(0.000001), vec3<f32>(1.0)), vec3<f32>(0.76));
     }
     let blended_lin = mix(in.bg_color.rgb, in.fg_color.rgb, adj_cov);
     if (u.target_is_srgb != 0u) {

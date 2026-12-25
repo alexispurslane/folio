@@ -9,6 +9,7 @@ mod draw_blocks;
 mod script_outline;
 mod virtual_map;
 mod widget;
+mod widget_touch;
 
 pub use virtual_map::{
     DocumentMapBacking, DocumentMapCamera, DocumentMapFrame, DocumentMapMatches, DocumentMapSource,

@@ -393,6 +393,19 @@ pub(crate) struct SpellingUiState {
     pub(super) cached_suggestions: Option<(String, u64, Vec<String>)>,
 }
 
+/// Armed 500 ms one-shot touch long-press state tracked on `FolioApp`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct PendingTouchHold {
+    pub(super) pane_id: PaneId,
+    pub(super) seq: u64,
+    pub(super) local_x: f32,
+    pub(super) local_y: f32,
+    pub(super) window_x: f32,
+    pub(super) window_y: f32,
+    pub(super) viewport_width: f32,
+    pub(super) fired: bool,
+}
+
 /// Global keyboard focus, modifier state, and Emacs prefix/isearch prompts.
 pub(crate) struct InputState {
     /// Active editor `PaneId` holding Iced keyboard focus (`0` when blurred or a chrome input is focused).
@@ -404,6 +417,8 @@ pub(crate) struct InputState {
     pub(super) slash_dismissal: Option<super::slash_autocomplete::SlashDismissal>,
     /// Ephemeral WordStar perimeter-rail HUD microstate (Ctrl hold + 180 ms dwell).
     pub(super) wordstar_hud: crate::wordstar_grammar::WordStarHudState,
+    /// Ephemeral one-shot touch long-press hold timer state.
+    pub(super) pending_touch_hold: Option<PendingTouchHold>,
 }
 
 /// Background live buffer for a disk-only transclusion target edited through a parent document.

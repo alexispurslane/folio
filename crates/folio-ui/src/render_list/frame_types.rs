@@ -11,6 +11,13 @@ use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
 
+/// Viewport-local start and end caret rects for rendering and hit-testing touch selection handles.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SelectionHandleEndpoints {
+    pub start_caret: Rect,
+    pub end_caret: Rect,
+}
+
 /// Compact cursor, selection, and incremental-search state read by the document frame builder
 /// without cloning `EditorSession` or its kill ring.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +25,7 @@ pub struct FrameCursorState {
     pub cursor: DocPos,
     pub selection: Option<Range<DocPos>>,
     pub isearch_match: Option<Range<DocPos>>,
+    pub show_touch_handles: bool,
 }
 
 impl FrameCursorState {
@@ -29,7 +37,14 @@ impl FrameCursorState {
                 .isearch
                 .as_ref()
                 .and_then(|s| s.matched_range.clone()),
+            show_touch_handles: false,
         }
+    }
+
+    /// Enables or disables rendering of touch teardrop selection drag handles for this frame.
+    pub const fn with_touch_handles(mut self, show: bool) -> Self {
+        self.show_touch_handles = show;
+        self
     }
 }
 
@@ -694,6 +709,7 @@ pub struct PreparedDocumentFrame {
     pub citation_rects: Vec<VisibleCitationRect>,
     pub link_rects: Vec<VisibleLinkRect>,
     pub selection_viewport_rect: Option<Rect>,
+    pub selection_handles: Option<SelectionHandleEndpoints>,
     pub caret_viewport_rect: Rect,
     pub target_scroll_y: f64,
     pub glyph_count: usize,

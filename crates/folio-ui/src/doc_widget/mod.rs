@@ -5,6 +5,9 @@
 //! drag gripper & bottom `+` inserter, right-click context menus, external OS clipboard sync,
 //! auto-scroll, and IME input on the hot path without rebuilding Iced's view tree per keystroke.
 
+pub mod ime_diff;
+pub mod touch;
+
 mod geometry;
 mod input;
 mod keystroke;
@@ -12,19 +15,32 @@ mod pointer;
 mod snapshot;
 mod unclamped_pin;
 
+pub use ime_diff::{
+    SurroundingSnapshot, SurroundingTextDelta, SurroundingTextareaEvent,
+    compute_surrounding_text_delta, diff_textarea_surrounding, utf8_byte_to_utf16_offset,
+    utf16_offset_to_utf8_byte,
+};
 pub use snapshot::{
     DocumentViewSnapshot, DocumentWidgetEvent, FrameGeometryUpdate, WidgetEventCallback,
 };
+pub use touch::{
+    SelectionHandleKind, TOUCH_FLING_MAX_VELOCITY_PX_PER_SEC, TOUCH_FLING_MIN_VELOCITY_PX_PER_SEC,
+    TOUCH_HANDLE_HIT_SIZE_PX, TOUCH_HANDLE_KNOB_DIAMETER_PX, TOUCH_HANDLE_STEM_DROP_PX,
+    TOUCH_LONG_PRESS_MS, TOUCH_MULTI_TAP_MS, TOUCH_MULTI_TAP_RADIUS_PX, TOUCH_SLOP_PX,
+    hit_test_selection_handle, selection_handle_hit_rect, selection_handle_knob_center,
+};
 pub use unclamped_pin::UnclampedPin;
 
-pub(crate) use geometry::{check_trigger, is_buffer_mutating_command};
+pub(crate) use geometry::{HitTestPoint, check_trigger, is_buffer_mutating_command};
 pub(crate) use keystroke::{
     KeyStrokeEnv, KeyStrokeResult, accept_active_word_ghost_in_tab, execute_key_stroke,
     insert_literal_text_at_cursor, insert_typed_text_at_cursor,
 };
 pub(crate) use pointer::{
     LeftReleaseOutcome, PointerDragEvent, PointerEnv, apply_drag_move, apply_ime_event,
-    apply_left_press, apply_right_press, apply_wheel_scroll, finish_drag_selection,
+    apply_left_press, apply_right_press, apply_touch_handle_drag_move,
+    apply_touch_handle_drag_start, apply_touch_long_press, apply_touch_tap, apply_wheel_scroll,
+    compute_surrounding_delete_range, finish_drag_selection, finish_touch_handle_drag,
 };
 
 use crate::app::AutocompleteTrigger;
@@ -75,6 +91,11 @@ use std::time::Instant;
 pub enum DocumentImeEvent {
     Preedit(Option<String>),
     Commit(String),
+    ReplaceSurrounding {
+        delete_before_chars: usize,
+        delete_after_chars: usize,
+        text: String,
+    },
     Closed,
 }
 
@@ -209,6 +230,46 @@ pub enum DocumentSignal {
         window_y: f32,
         viewport_width: f32,
     },
+    TouchHoldStarted {
+        pane_id: u64,
+        seq: u64,
+        local_x: f32,
+        local_y: f32,
+        window_x: f32,
+        window_y: f32,
+        viewport_width: f32,
+    },
+    TouchHoldCancelled {
+        pane_id: u64,
+        seq: u64,
+    },
+    TouchTapped {
+        pane_id: u64,
+        local_x: f32,
+        local_y: f32,
+        viewport_width: f32,
+        tap_streak: u8,
+    },
+    TouchFlingStarted {
+        pane_id: u64,
+        velocity_px_per_sec: f32,
+        viewport_height: f32,
+    },
+    TouchHandleDragStarted {
+        pane_id: u64,
+        which: SelectionHandleKind,
+    },
+    TouchHandleDragged {
+        pane_id: u64,
+        which: SelectionHandleKind,
+        local_x: f32,
+        local_y: f32,
+        viewport_width: f32,
+        viewport_height: f32,
+    },
+    TouchHandleDragEnded {
+        pane_id: u64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -236,6 +297,10 @@ pub struct LiveTabModel {
     pub last_selection_rect: Option<Rect>,
     /// Exact selection range that `last_selection_rect` was measured for on the last drawn frame.
     pub(crate) last_selection_rect_for: Option<Range<DocPos>>,
+    pub last_selection_handles: Option<crate::render_list::SelectionHandleEndpoints>,
+    pub touch_selection_active: bool,
+    pub(super) touch_handle_anchor: Option<DocPos>,
+    pub(super) touch_long_press_fired_seq: Option<u64>,
     pub visible_blocks: Arc<[VisibleBlockRect]>,
     /// Exact [`BlockPartingMotion`] applied when `visible_blocks` was last drawn (used to
     /// recover unparted rest Y coordinates for smooth HUD frame glides).
@@ -293,6 +358,10 @@ impl LiveTabModel {
             shared_caret_rect: Arc::new(Mutex::new(initial_caret)),
             last_selection_rect: None,
             last_selection_rect_for: None,
+            last_selection_handles: None,
+            touch_selection_active: false,
+            touch_handle_anchor: None,
+            touch_long_press_fired_seq: None,
             visible_blocks: Arc::from([]),
             last_applied_parting: None,
             visible_images: Arc::from([]),
@@ -332,6 +401,38 @@ impl LiveTabModel {
     /// Ends a typewriter suspension so the next frame re-centers on the caret.
     pub(crate) fn resume_typewriter(&mut self) {
         self.typewriter_suspended = false;
+    }
+
+    /// Returns the active editable block's text and UTF-8/UTF-16 selection offsets for
+    /// soft-keyboard surrounding-text IME synchronization.
+    pub fn surrounding_snapshot(&self) -> SurroundingSnapshot {
+        self.doc.read(|doc| {
+            let cur = doc.clamp_pos(self.session.cursor);
+            let block_text = doc.block_text(cur.block).into_owned();
+            let clamp = |raw: usize| {
+                let mut b = raw.min(block_text.len());
+                while b > 0 && !block_text.is_char_boundary(b) {
+                    b -= 1;
+                }
+                b
+            };
+            let (sel_start, sel_end) = match self.session.selection() {
+                Some(sel) if sel.start.block == cur.block && sel.end.block == cur.block => {
+                    (clamp(sel.start.offset), clamp(sel.end.offset))
+                }
+                _ => {
+                    let c = clamp(cur.offset);
+                    (c, c)
+                }
+            };
+            SurroundingSnapshot {
+                selection_utf16: utf8_byte_to_utf16_offset(&block_text, sel_start)
+                    ..utf8_byte_to_utf16_offset(&block_text, sel_end),
+                selection_utf8: sel_start..sel_end,
+                block_text,
+                has_prev_block: cur.block > 0,
+            }
+        })
     }
 
     pub fn is_drag_selecting(&self) -> bool {
@@ -720,6 +821,7 @@ pub(super) struct DocWidgetState {
     pub(super) pending_focus: PendingFocus,
     pub(super) pending_modifiers: Option<keyboard::Modifiers>,
     pub(super) last_reported_viewport: Option<(f32, f32)>,
+    pub(in crate::doc_widget) touch: touch::TouchGestureState,
 }
 
 impl Focusable for DocWidgetState {
@@ -758,6 +860,7 @@ impl<Message, Theme> Widget<Message, Theme, iced::Renderer> for DocumentWidget<M
             pending_focus: PendingFocus::None,
             pending_modifiers: None,
             last_reported_viewport: None,
+            touch: touch::TouchGestureState::default(),
         })
     }
 
@@ -1054,6 +1157,7 @@ impl<Message> DocumentWidget<Message> {
             || (self.view.viewport.origin_x - bounds.x).abs() > 0.01
             || (self.view.viewport.origin_y - bounds.y).abs() > 0.01
             || self.view.last_selection_rect != prepared.selection_viewport_rect
+            || self.view.last_selection_handles != prepared.selection_handles
             || self.view.visible_blocks.as_ref() != prepared.block_rects.as_slice()
             || self.view.media.images.as_ref() != prepared.image_rects.as_slice()
             || self.view.media.videos.as_ref() != prepared.video_rects.as_slice()
@@ -1087,6 +1191,7 @@ impl<Message> DocumentWidget<Message> {
                         canvas_origin_x: bounds.x,
                         canvas_origin_y: bounds.y,
                         last_selection_rect: prepared.selection_viewport_rect,
+                        last_selection_handles: prepared.selection_handles,
                         visible_blocks: Arc::from(prepared.block_rects),
                         applied_parting: self.motion.block_parting,
                         visible_images: Arc::from(prepared.image_rects),

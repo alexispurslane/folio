@@ -63,6 +63,7 @@ pub struct DocumentViewSnapshot {
     pub ime_preedit: Option<String>,
     pub shared_caret_rect: Arc<Mutex<Rect>>,
     pub last_selection_rect: Option<Rect>,
+    pub last_selection_handles: Option<crate::render_list::SelectionHandleEndpoints>,
     pub visible_blocks: Arc<[VisibleBlockRect]>,
     pub visible_citations: Arc<[VisibleCitationRect]>,
     pub visible_links: Arc<[VisibleLinkRect]>,
@@ -70,6 +71,8 @@ pub struct DocumentViewSnapshot {
     pub active_word_ghost: Option<ActiveWordGhost>,
     pub focus_filter: FocusFilter,
     pub is_drag_selecting: bool,
+    pub touch_selection_active: bool,
+    pub touch_long_press_fired_seq: Option<u64>,
     pub pending_link_press_pos: Option<iced::Point>,
     pub current_modifiers: keyboard::Modifiers,
     pub has_pending_prefix: bool,
@@ -85,6 +88,7 @@ pub struct FrameGeometryUpdate {
     pub canvas_origin_x: f32,
     pub canvas_origin_y: f32,
     pub last_selection_rect: Option<Rect>,
+    pub last_selection_handles: Option<crate::render_list::SelectionHandleEndpoints>,
     pub visible_blocks: Arc<[VisibleBlockRect]>,
     pub applied_parting: Option<BlockPartingMotion>,
     pub visible_images: Arc<[VisibleImageRect]>,
@@ -132,7 +136,8 @@ impl LiveTabModel {
             tab_id,
             doc_id: self.doc_id,
             doc: self.doc.clone(),
-            cursor_state: FrameCursorState::from_session(&self.session),
+            cursor_state: FrameCursorState::from_session(&self.session)
+                .with_touch_handles(self.touch_selection_active),
             viewport: ViewportViewSnapshot {
                 scroll_y: self.scroll_y,
                 last_drawn_scroll_y: self.last_drawn_scroll_y,
@@ -158,6 +163,7 @@ impl LiveTabModel {
             ime_preedit: self.ime_preedit.clone(),
             shared_caret_rect: Arc::clone(&self.shared_caret_rect),
             last_selection_rect: self.last_selection_rect,
+            last_selection_handles: self.last_selection_handles,
             visible_blocks: Arc::clone(&self.visible_blocks),
             visible_citations: Arc::clone(&self.visible_citations),
             visible_links: Arc::clone(&self.visible_links),
@@ -165,6 +171,8 @@ impl LiveTabModel {
             active_word_ghost: self.active_word_ghost.clone(),
             focus_filter: self.focus_filter.clone(),
             is_drag_selecting: self.drag_selection.is_some(),
+            touch_selection_active: self.touch_selection_active,
+            touch_long_press_fired_seq: self.touch_long_press_fired_seq,
             pending_link_press_pos: self.pending_link_click.as_ref().map(|(_, p)| *p),
             current_modifiers: self.current_modifiers,
             has_pending_prefix: self.keymap.pending_prefix().is_some(),
@@ -185,6 +193,7 @@ impl LiveTabModel {
             self.last_selection_rect = geom.last_selection_rect;
             self.images_layout_epoch = self.images_layout_epoch.wrapping_add(1);
         }
+        self.last_selection_handles = geom.last_selection_handles;
         self.last_selection_rect_for = self.session.selection();
         self.visible_blocks = geom.visible_blocks;
         self.last_applied_parting = geom.applied_parting;

@@ -41,6 +41,7 @@ fn sample_frame_geometry(tab_id: u64, viewport_width: f32) -> FrameGeometryUpdat
         canvas_origin_x: 0.0,
         canvas_origin_y: 48.0,
         last_selection_rect: None,
+        last_selection_handles: None,
         visible_blocks: Arc::from([VisibleBlockRect {
             block_idx: 0,
             block_type: BlockType::Heading1,

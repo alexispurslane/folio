@@ -11,6 +11,7 @@ use folio_typo::{
     BlockCacheKey, BlockCacheLookup, FullBlockPayload, GlyphAtlas, MathLayoutEngine,
     PositionedLine, PositionedParagraph, RasterMode, Rect, TypographyConfig,
 };
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -347,6 +348,9 @@ where
         sel_covers_whole_empty,
     };
 
+    if let Some(sr) = highlights.sel_disp {
+        ctx.record_selection_endpoint_carets(spec.block_idx, sr, &laid, spec.origin);
+    }
     for line in &laid.lines {
         emit_live_prose_line(ctx, spec, line, &highlights);
     }
@@ -424,6 +428,40 @@ where
     block_measured_height(spec.data, &laid, spec.typo.font_size_px)
 }
 
+/// Computes a per-block citation cache epoch incorporating both global `labels_epoch`
+/// and this block's resolved occurrence labels so reordering blocks with duplicate
+/// footnote citations invalidates stale `UiBlockCache` entries without churning uncited blocks.
+pub(crate) fn block_citation_cache_epoch(
+    labels_epoch: u64,
+    doc_out: Option<&folio_cite::CitationDocOutput>,
+    block_idx: usize,
+) -> u64 {
+    let Some(out) = doc_out else {
+        return labels_epoch;
+    };
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    labels_epoch.hash(&mut h);
+    let start = out.occurrences.partition_point(|o| o.block_idx < block_idx);
+    let mut idx = start;
+    let mut found = false;
+    while let Some(occ) = out.occurrences.get(idx) {
+        if occ.block_idx != block_idx {
+            break;
+        }
+        found = true;
+        occ.byte_range.start.hash(&mut h);
+        for tok in &occ.items {
+            tok.key.hash(&mut h);
+            tok.locator.hash(&mut h);
+        }
+        out.formatted.inline_labels.get(idx).hash(&mut h);
+        idx += 1;
+    }
+    found.hash(&mut h);
+    let fp = h.finish();
+    if fp == 0 { 1 } else { fp }
+}
+
 fn project_prose_block<F>(
     ctx: &FrameContext<'_, F>,
     spec: &ProseBlockSpec<'_>,
@@ -436,8 +474,8 @@ where
         spec.data,
         cursor_in_block,
         |byte_start, items| {
-            if let Some(ref labels) = ctx.citation_labels {
-                resolve_citation_label_at(spec.block_idx, byte_start, items, labels)
+            if let Some(ref out) = ctx.citation_output {
+                resolve_citation_label_at(spec.block_idx, byte_start, items, &out.inline_labels)
             } else {
                 (ctx.resolve_citation)(items)
             }

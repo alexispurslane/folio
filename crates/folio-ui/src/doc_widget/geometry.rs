@@ -19,10 +19,10 @@ use iced::Rectangle;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct HitTestPoint {
-    pub(super) local_x: f32,
-    pub(super) local_y: f32,
-    pub(super) viewport_width: f32,
+pub(crate) struct HitTestPoint {
+    pub(crate) local_x: f32,
+    pub(crate) local_y: f32,
+    pub(crate) viewport_width: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -137,7 +137,8 @@ pub(super) fn hit_test_pos_in_tab(
     let Ok(mut layout_engine) = services.layout.lock() else {
         return tab.session.cursor;
     };
-    let labels = services.citation_labels_for_doc(tab.doc_id);
+    let doc_out = services.citation_cache.doc_output(tab.doc_id);
+    let labels = &doc_out.inline_labels;
     let frame_typo = clamped_frame_typography(base_typo, point.viewport_width);
     let total_blocks = doc.block_count();
 
@@ -193,7 +194,11 @@ pub(super) fn hit_test_pos_in_tab(
             || block_ref.data.contains_citation_start(),
         );
         let eff_epoch = if has_cites {
-            services.citation_cache.labels_epoch()
+            crate::render_list::prose::block_citation_cache_epoch(
+                services.citation_cache.labels_epoch(),
+                Some(&doc_out),
+                block_idx,
+            )
         } else {
             0
         };
@@ -204,7 +209,7 @@ pub(super) fn hit_test_pos_in_tab(
             let p = Arc::new(project_block_data_with_offsets(
                 data,
                 None,
-                |byte_start, items| resolve_citation_label_at(block_idx, byte_start, items, &labels),
+                |byte_start, items| resolve_citation_label_at(block_idx, byte_start, items, labels),
             ));
             let l = layout_engine.layout_projection_cached(&p, &geom.typo);
             (p, l)
@@ -213,7 +218,7 @@ pub(super) fn hit_test_pos_in_tab(
         let p = Arc::new(project_block_data_with_offsets(
             data,
             cursor_in_block,
-            |byte_start, items| resolve_citation_label_at(block_idx, byte_start, items, &labels),
+            |byte_start, items| resolve_citation_label_at(block_idx, byte_start, items, labels),
         ));
         let l = layout_engine.layout_projection_edit_stable(
             &p,
@@ -231,6 +236,100 @@ pub(super) fn hit_test_pos_in_tab(
     doc.clamp_pos(DocPos::new(block_idx, raw_in_block))
 }
 
+/// Resolves the viewport-local caret rectangle for `pos` using the exact same layout path as
+/// hit-testing, returning `None` if `pos`'s block is not visible or non-textual.
+fn caret_rect_for_pos_in_tab(
+    services: &SharedRenderServices,
+    base_typo: &TypographyConfig,
+    doc: &DocumentBuffer,
+    tab: &LiveTabModel,
+    target: (DocPos, f32),
+) -> Option<folio_typo::Rect> {
+    let (pos, viewport_width) = target;
+    let clamped = doc.clamp_pos(pos);
+    let data = &doc.block(clamped.block).data;
+    if matches!(
+        data,
+        BlockData::Divider
+            | BlockData::DocumentMetadata(_)
+            | BlockData::Image { .. }
+            | BlockData::Video { .. }
+            | BlockData::Transclusion { .. }
+            | BlockData::BibliographyEntry { .. }
+    ) {
+        return None;
+    }
+    let Ok(mut layout_engine) = services.layout.lock() else {
+        return None;
+    };
+    let doc_out = services.citation_cache.doc_output(tab.doc_id);
+    let labels = &doc_out.inline_labels;
+    let frame_typo = clamped_frame_typography(base_typo, viewport_width);
+    let top_pad = f64::from(crate::render_list::DOCUMENT_TOP_PADDING_PX);
+    let (block_origin_x, block_origin_y, rect_insets) = tab
+        .visible_blocks
+        .iter()
+        .find(|br| br.block_idx == clamped.block)
+        .map_or_else(
+            || {
+                let top = (doc.block_y_offset(clamped.block) + top_pad - tab.scroll_y) as f32;
+                let mx = ((viewport_width - frame_typo.measure_px) * 0.5).max(48.0);
+                (mx, top, None)
+            },
+            |br| (br.x, br.y, Some((br.content_indent_x, br.content_top_pad_y))),
+        );
+    let is_active = clamped.block == tab.session.cursor.block;
+    let snap = doc.snapshot();
+    let geom = resolve_hit_test_block_geom(&snap, clamped.block, &frame_typo, is_active);
+    let (indent_x, top_inner_y) = rect_insets.unwrap_or((geom.indent_x, geom.top_inner_y));
+    let proj = Arc::new(project_block_data_with_offsets(
+        data,
+        is_active.then_some(tab.session.cursor.offset),
+        |byte_start, items| resolve_citation_label_at(clamped.block, byte_start, items, labels),
+    ));
+    let raw_laid = if is_active {
+        layout_engine.layout_projection_edit_stable(
+            &proj,
+            &geom.typo,
+            (tab.doc_id, doc.block(clamped.block).id),
+        )
+    } else {
+        layout_engine.layout_projection_cached(&proj, &geom.typo)
+    };
+    let laid = match geom.right_align_width {
+        Some(w) => Arc::new(right_align_paragraph(&raw_laid, w)),
+        None => raw_laid,
+    };
+    let local = laid.caret_rect_for_display_byte(proj.raw_to_display(clamped.offset));
+    Some(folio_typo::Rect {
+        x: block_origin_x + indent_x + local.x,
+        y: block_origin_y + top_inner_y + local.y,
+        width: local.width,
+        height: local.height,
+    })
+}
+
+/// Computes fresh viewport-local start/end caret rects for an active selection immediately after
+/// a touch gesture updates selection without waiting for a draw round-trip.
+pub(super) fn compute_selection_handle_endpoints_in_tab(
+    services: &SharedRenderServices,
+    base_typo: &TypographyConfig,
+    doc: &DocumentBuffer,
+    tab: &LiveTabModel,
+    viewport_width: f32,
+) -> Option<crate::render_list::SelectionHandleEndpoints> {
+    let sel = tab.session.selection()?;
+    if sel.start >= sel.end {
+        return None;
+    }
+    let start_caret = caret_rect_for_pos_in_tab(services, base_typo, doc, tab, (sel.start, viewport_width))?;
+    let end_caret = caret_rect_for_pos_in_tab(services, base_typo, doc, tab, (sel.end, viewport_width))?;
+    Some(crate::render_list::SelectionHandleEndpoints {
+        start_caret,
+        end_caret,
+    })
+}
+
 pub(super) fn move_visual_vertical_in_tab(
     services: &super::SharedRenderServices,
     base_typo: &TypographyConfig,
@@ -241,7 +340,8 @@ pub(super) fn move_visual_vertical_in_tab(
     let Ok(mut layout_engine) = services.layout.lock() else {
         return;
     };
-    let labels = services.citation_labels_for_doc(tab.doc_id);
+    let doc_out = services.citation_cache.doc_output(tab.doc_id);
+    let labels = &doc_out.inline_labels;
 
     if mv.extend_selection {
         tab.session.ensure_shift_mark();
@@ -258,7 +358,7 @@ pub(super) fn move_visual_vertical_in_tab(
     let cur_origin_x = block_text_origin_x(&snap, cur.block, &frame_typo, margin_x, &cur_geom);
     let cur_data = &snap.block(cur.block).data;
     let proj = project_block_data_with_offsets(cur_data, Some(cur.offset), |byte_start, items| {
-        resolve_citation_label_at(cur.block, byte_start, items, &labels)
+        resolve_citation_label_at(cur.block, byte_start, items, labels)
     });
     let raw_laid = layout_engine.layout_projection_edit_stable(
         &proj,
@@ -299,7 +399,7 @@ pub(super) fn move_visual_vertical_in_tab(
     let next_origin_x = block_text_origin_x(&snap, next_block, &frame_typo, margin_x, &next_geom);
     let next_data = &snap.block(next_block).data;
     let next_proj = project_block_data_with_offsets(next_data, Some(0), |byte_start, items| {
-        resolve_citation_label_at(next_block, byte_start, items, &labels)
+        resolve_citation_label_at(next_block, byte_start, items, labels)
     });
     let next_raw_laid = layout_engine.layout_projection_cached(&next_proj, &next_geom.typo);
     let next_laid = match next_geom.right_align_width {
@@ -659,6 +759,7 @@ mod tests {
                 cursor: DocPos::ZERO,
                 selection: None,
                 isearch_match: None,
+                show_touch_handles: false,
             },
             viewport: ViewportViewSnapshot {
                 scroll_y: 0.0,
@@ -690,6 +791,7 @@ mod tests {
                 height: 18.0,
             })),
             last_selection_rect: None,
+            last_selection_handles: None,
             visible_blocks: Arc::from(blocks),
             visible_citations: Arc::from([]),
             visible_links: Arc::from([VisibleLinkRect {
@@ -706,6 +808,8 @@ mod tests {
             active_word_ghost: None,
             focus_filter: FocusFilter::default(),
             is_drag_selecting: false,
+            touch_selection_active: false,
+            touch_long_press_fired_seq: None,
             pending_link_press_pos: None,
             current_modifiers: keyboard::Modifiers::empty(),
             has_pending_prefix: false,

@@ -534,6 +534,7 @@ impl FolioApp {
                 active_prefix: None,
                 active_isearch: None,
                 wordstar_hud: crate::wordstar_grammar::WordStarHudState::default(),
+                pending_touch_hold: None,
             },
             motion: initial_motion,
             test_hooks: TestHooks::default(),
@@ -688,12 +689,14 @@ impl FolioApp {
             _ => None,
         }));
 
-        // Clear drag state if the mouse button is released outside a valid drop target.
+        // Clear drag state if the mouse button or touch finger is released outside a valid drop target.
         if self.drag.is_tab() {
             subs.push(event::listen_with(|ev, _status, _id| match ev {
-                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                    Some(Message::TabDragCancel)
-                }
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+                | Event::Touch(
+                    iced::touch::Event::FingerLifted { .. }
+                    | iced::touch::Event::FingerLost { .. },
+                ) => Some(Message::TabDragCancel),
                 _ => None,
             }));
         }
