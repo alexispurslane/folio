@@ -455,6 +455,11 @@ pub enum UiAction {
         block_slot: usize,
         pos_kind: BlockOffsetPos,
     },
+    ImeReplaceSurrounding {
+        delete_before_chars: usize,
+        delete_after_chars: usize,
+        text: String,
+    },
     InsertBlock {
         position: InsertPosition,
         block_type: BlockType,
@@ -1299,6 +1304,18 @@ fn arb_doc_map_action(allow_large_open: bool) -> impl Strategy<Value = UiAction>
     ]
 }
 
+const IME_REPLACEMENT_SNIPPETS: &[&str] = &[
+    "",
+    "the ",
+    "hello",
+    "café",
+    "日本語",
+    "👨‍👩‍👧‍👦",
+    "world ",
+    "rust",
+    "—",
+];
+
 fn arb_core_edit_action() -> impl Strategy<Value = UiAction> {
     prop_oneof![
         4 => (0usize..8, arb_offset_pos(), 0usize..TEXT_SNIPPETS.len()).prop_map(
@@ -1306,6 +1323,15 @@ fn arb_core_edit_action() -> impl Strategy<Value = UiAction> {
                 block_slot,
                 pos_kind,
                 snippet_idx,
+            }
+        ),
+        4 => (0usize..=8, 0usize..=6, 0usize..IME_REPLACEMENT_SNIPPETS.len()).prop_map(
+            |(delete_before_chars, delete_after_chars, snippet_idx)| {
+                UiAction::ImeReplaceSurrounding {
+                    delete_before_chars,
+                    delete_after_chars,
+                    text: IME_REPLACEMENT_SNIPPETS[snippet_idx].to_owned(),
+                }
             }
         ),
         3 => (0usize..8, arb_offset_pos())

@@ -399,6 +399,7 @@ impl FolioApp {
         if mark_dirty && mutated {
             self.mark_document_dirty(doc_id);
         }
+        self.sync_selection_toolbar_on_change();
         if let Some(s) = copied_text {
             return clipboard::write(s);
         }

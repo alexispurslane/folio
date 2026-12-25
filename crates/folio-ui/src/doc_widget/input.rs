@@ -58,6 +58,7 @@ impl<Message> DocumentWidget<Message> {
             Event::Window(iced::window::Event::Unfocused) => {
                 ctx.state.left_button_down = false;
                 ctx.state.left_press_local = None;
+                ctx.state.touch.reset();
                 let cur = ctx
                     .state
                     .pending_modifiers
@@ -91,6 +92,31 @@ impl<Message> DocumentWidget<Message> {
             }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
                 self.handle_right_button_pressed(ctx);
+            }
+            Event::Touch(touch_ev) => {
+                let out = ctx.state.touch.handle_event(
+                    *touch_ev,
+                    super::touch::TouchInputCtx {
+                        pane_id: self.pane_id,
+                        bounds: ctx.bounds,
+                        view: &self.view,
+                        is_focused: self.is_effectively_focused(ctx.state),
+                        now: std::time::Instant::now(),
+                    },
+                );
+                if let Some(focus) = out.pending_focus {
+                    ctx.state.pending_focus = focus;
+                    self.request_ime_if_needed(ctx.state, ctx.bounds, ctx.shell);
+                }
+                for sig in out.signals {
+                    ctx.shell.publish((self.on_signal)(sig));
+                }
+                if out.redraw {
+                    ctx.shell.request_redraw();
+                }
+                if out.capture {
+                    ctx.shell.capture_event();
+                }
             }
             Event::InputMethod(ime_ev)
                 if self.is_effectively_focused(ctx.state) && !ctx.shell.is_event_captured() =>
@@ -418,6 +444,27 @@ impl<Message> DocumentWidget<Message> {
             ctx.shell.request_redraw();
             ctx.shell.capture_event();
             return;
+        }
+
+        if !has_pending_prefix
+            && !modifiers.control()
+            && !modifiers.alt()
+            && !modifiers.logo()
+            && let Some(t) = text
+        {
+            let filtered: String = t.chars().filter(|c| !c.is_control()).collect();
+            if filtered.chars().count() > 1
+                || (matches!(key, keyboard::Key::Unidentified) && !filtered.is_empty())
+            {
+                ctx.shell
+                    .publish((self.on_signal)(DocumentSignal::Ime {
+                        pane_id: self.pane_id,
+                        event: DocumentImeEvent::Commit(filtered),
+                    }));
+                ctx.shell.request_redraw();
+                ctx.shell.capture_event();
+                return;
+            }
         }
 
         let Some(stroke) = translate_iced_key(key, modifiers, text) else {

@@ -325,6 +325,10 @@ pub enum Message {
     MotionFrame(std::time::Instant),
     FocusVeilTimeout,
     FocusVeilWake,
+    TouchLongPressTick {
+        pane_id: PaneId,
+        seq: u64,
+    },
 
     // Headless GPU screenshot verification (`FOLIO_SCREENSHOT_OUT`)
     DiagnosticCaptureStage(u8),

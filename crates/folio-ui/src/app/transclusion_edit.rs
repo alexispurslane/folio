@@ -702,6 +702,49 @@ impl FolioApp {
         self.try_route_literal_insert_to_transclusion(pane_id, &text)
     }
 
+    /// Routes IME surrounding-text replacement into the owning target when the cursor or
+    /// intra-block selection sits inside a resolved transclusion.
+    pub(super) fn try_route_ime_replace_surrounding_to_transclusion(
+        &mut self,
+        pane_id: PaneId,
+        delete_before_chars: usize,
+        delete_after_chars: usize,
+        text: &str,
+    ) -> Option<Task<Message>> {
+        let (tab_id, cur, sel, scope) = self.active_inline_edit_scope(pane_id)?;
+        let span = match scope {
+            InlineEditScope::Parent => return None,
+            InlineEditScope::CrossBoundary => {
+                self.status_toast = CROSS_BOUNDARY_TOAST.into();
+                return Some(Task::none());
+            }
+            InlineEditScope::InsideSpan(span) => span,
+        };
+        if let Some(tab) = self.tab_models.get_mut(&tab_id) {
+            tab.ime_preedit = None;
+            tab.touch_selection_active = false;
+        }
+        let route = self.route_transclusion_edit_at(pane_id, cur.block, cur.offset, |tbuf, tpos| {
+            let block_range = map_parent_range_to_target(tbuf, &span, sel.as_ref())
+                .unwrap_or(tpos..tpos);
+            let del_range = crate::doc_widget::compute_surrounding_delete_range(
+                tbuf,
+                block_range,
+                delete_before_chars,
+                delete_after_chars,
+            )?;
+            if del_range.start == del_range.end && text.is_empty() {
+                return Some((tpos, None));
+            }
+            let out = tbuf.replace_range(del_range, text, tpos);
+            Some((out.new_cursor, None))
+        });
+        match route {
+            TransclusionRouteOutcome::NotTranscluded => None,
+            TransclusionRouteOutcome::Handled { .. } => Some(Task::none()),
+        }
+    }
+
     /// Routes IME commit text into the owning target when the cursor sits inside a resolved
     /// transclusion, clearing any active preedit string on the parent tab.
     pub(super) fn try_route_ime_commit_to_transclusion(

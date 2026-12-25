@@ -662,6 +662,7 @@ fn frame_geometry_ready_hiding_selection_closes_open_selection_link_editor() {
             canvas_origin_x: 0.0,
             canvas_origin_y: 38.0,
             last_selection_rect: None,
+            last_selection_handles: None,
             visible_blocks: Arc::from([VisibleBlockRect {
                 block_idx: 12,
                 block_type: folio_core::BlockType::Text,

@@ -7,7 +7,7 @@ mod decorations;
 mod frame_types;
 mod icons_vec;
 pub mod motion_effects;
-mod prose;
+pub(crate) mod prose;
 mod screenplay;
 mod transclusion;
 
@@ -152,7 +152,7 @@ struct FrameContext<'a, F> {
     atlas: &'a mut GlyphAtlas,
     block_cache: &'a UiBlockCache,
     citation_cache: Option<(u64, &'a folio_cite::SharedCitationCache)>,
-    citation_labels: Option<std::sync::Arc<std::collections::HashMap<String, String>>>,
+    citation_output: Option<std::sync::Arc<folio_cite::CitationDocOutput>>,
     doc_version: u64,
     params: &'a DocumentFrameParams,
     palette: ThemePalette,
@@ -170,6 +170,8 @@ struct FrameContext<'a, F> {
     citation_rects: Vec<VisibleCitationRect>,
     link_rects: Vec<VisibleLinkRect>,
     selection_viewport_rect: Option<Rect>,
+    selection_start_caret: Option<Rect>,
+    selection_end_caret: Option<Rect>,
     caret_viewport_rect: Rect,
     page_breaks: Vec<(usize, f32)>,
     image_dimensions: &'a HashMap<String, (u32, u32)>,
@@ -387,7 +389,7 @@ where
         atlas: resources.atlas,
         block_cache: resources.block_cache,
         citation_cache: citations.cache.map(|c| (citations.doc_id, c)),
-        citation_labels: citations.cache.map(|c| c.inline_labels_for_doc(citations.doc_id)),
+        citation_output: citations.cache.map(|c| c.doc_output(citations.doc_id)),
         doc_version: doc.version(),
         params,
         palette,
@@ -405,6 +407,8 @@ where
         citation_rects: Vec::new(),
         link_rects: Vec::new(),
         selection_viewport_rect: None,
+        selection_start_caret: None,
+        selection_end_caret: None,
         caret_viewport_rect: Rect {
             x: margin_x,
             y: top_pad,
@@ -453,6 +457,8 @@ where
         ctx.citation_rects.clear();
         ctx.link_rects.clear();
         ctx.selection_viewport_rect = None;
+        ctx.selection_start_caret = None;
+        ctx.selection_end_caret = None;
         ctx.page_breaks.clear();
         (visible, block_rects, measured_heights, caret_visible) =
             ctx.render_visible_blocks(doc, active_pos, effective_scroll, top_pad);
@@ -468,6 +474,20 @@ where
     // 5. Draw IME preedit underline and crisp vertical caret when visible.
     ctx.emit_caret_and_preedit(caret_visible);
 
+    // 6. Draw touch teardrop selection drag handles when touch initiated the active selection.
+    let selection_handles = ctx.selection_start_caret.zip(ctx.selection_end_caret).map(
+        |(start_caret, end_caret)| SelectionHandleEndpoints {
+            start_caret,
+            end_caret,
+        },
+    );
+    if cursor_state.show_touch_handles
+        && params.selected_blocks.is_empty()
+        && let Some(handles) = selection_handles
+    {
+        ctx.emit_touch_selection_handles(handles);
+    }
+
     PreparedDocumentFrame {
         quads: ctx.sink.quads,
         visible_blocks: visible,
@@ -479,6 +499,7 @@ where
         citation_rects: ctx.citation_rects,
         link_rects: ctx.link_rects,
         selection_viewport_rect: ctx.selection_viewport_rect,
+        selection_handles: cursor_state.show_touch_handles.then_some(selection_handles).flatten(),
         caret_viewport_rect: ctx.caret_viewport_rect,
         target_scroll_y: effective_scroll,
         glyph_count: ctx.sink.glyph_count,
@@ -1423,7 +1444,7 @@ where
             block.data.contains_citation_start()
         };
         let effective_labels_epoch = if has_citations {
-            self.params.labels_epoch
+            prose::block_citation_cache_epoch(self.params.labels_epoch, self.citation_output.as_deref(), state.block_idx)
         } else {
             0
         };

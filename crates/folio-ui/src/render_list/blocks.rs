@@ -92,6 +92,9 @@ where
     let whole_block_selected = ctx.params.selected_blocks.contains(&spec.block_idx);
     let text_origin = (origin_x + pad, origin_y + pad);
 
+    if let Some(ref sr) = sel_disp {
+        ctx.record_selection_endpoint_carets(spec.block_idx, sr, &laid, text_origin);
+    }
     for line in &laid.lines {
         if let Some(ref sr) = sel_disp {
             emit_range_highlight(
@@ -880,6 +883,90 @@ impl<F> FrameContext<'_, F> {
             self.palette.caret,
             self.scale,
         );
+    }
+
+    pub(super) fn record_selection_endpoint_carets(
+        &mut self,
+        block_idx: usize,
+        sel_disp: &Range<usize>,
+        laid: &folio_typo::PositionedParagraph,
+        origin: (f32, f32),
+    ) {
+        let Some(ref sel) = self.selection else {
+            return;
+        };
+        if block_idx == sel.start.block {
+            let local = laid.caret_rect_for_display_byte(sel_disp.start);
+            self.selection_start_caret = Some(Rect {
+                x: origin.0 + local.x,
+                y: origin.1 + local.y,
+                width: local.width,
+                height: local.height,
+            });
+        }
+        if block_idx == sel.end.block {
+            let local = laid.caret_rect_for_display_byte(sel_disp.end);
+            self.selection_end_caret = Some(Rect {
+                x: origin.0 + local.x,
+                y: origin.1 + local.y,
+                width: local.width,
+                height: local.height,
+            });
+        }
+    }
+
+    pub(super) fn emit_touch_selection_handles(
+        &mut self,
+        handles: super::SelectionHandleEndpoints,
+    ) {
+        use crate::doc_widget::{
+            SelectionHandleKind, TOUCH_HANDLE_KNOB_DIAMETER_PX, selection_handle_knob_center,
+        };
+        let d = TOUCH_HANDLE_KNOB_DIAMETER_PX;
+        let r = d * 0.5;
+        let halo_d = d + 3.0;
+        let halo_r = halo_d * 0.5;
+        for (caret, which) in [
+            (handles.start_caret, SelectionHandleKind::Start),
+            (handles.end_caret, SelectionHandleKind::End),
+        ] {
+            if caret.y + caret.height + d + 12.0 <= 0.0 || caret.y >= self.params.viewport_height {
+                continue;
+            }
+            let (cx, cy) = selection_handle_knob_center(caret, which);
+            self.sink.push_rect(
+                Rect {
+                    x: caret.x,
+                    y: caret.y,
+                    width: 2.0,
+                    height: caret.height.max(14.0),
+                },
+                self.palette.accent,
+                self.scale,
+            );
+            self.sink.push_rounded_rect(
+                Rect {
+                    x: cx - halo_r,
+                    y: cy - halo_r,
+                    width: halo_d,
+                    height: halo_d,
+                },
+                (halo_r, 0.0),
+                self.palette.paper,
+                self.scale,
+            );
+            self.sink.push_rounded_rect(
+                Rect {
+                    x: cx - r,
+                    y: cy - r,
+                    width: d,
+                    height: d,
+                },
+                (r, 0.0),
+                self.palette.accent,
+                self.scale,
+            );
+        }
     }
 }
 

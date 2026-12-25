@@ -649,7 +649,7 @@ fn execute_selection_format_action(
     let text = block.text.clone();
     let tree_idx = model.logical_to_tree_block_idx(b_idx);
 
-    match op {
+    let (edit_range, new_len) = match op {
         SelectionFormatOpKind::Bold
         | SelectionFormatOpKind::Italic
         | SelectionFormatOpKind::Underline
@@ -693,9 +693,11 @@ fn execute_selection_format_action(
                 let outer_s = in_s - open.len();
                 let outer_e = in_e + close.len();
                 let inner = text[in_s..in_e].to_owned();
+                let new_len = inner.len();
                 model
                     .active_doc_mut()
                     .replace_single_block_range(b_idx, outer_s..outer_e, &inner);
+                (outer_s..outer_e, new_len)
             } else if let Some((w_s, w_e)) = find_clean_ascii_word(&text) {
                 app.set_active_cursor_and_mark(
                     DocPos::new(tree_idx, w_e),
@@ -703,66 +705,24 @@ fn execute_selection_format_action(
                 );
                 trigger_toggle(app);
                 let wrapped = format!("{open}{}{close}", &text[w_s..w_e]);
+                let new_len = wrapped.len();
                 model
                     .active_doc_mut()
                     .replace_single_block_range(b_idx, w_s..w_e, &wrapped);
+                (w_s..w_e, new_len)
             } else {
                 return;
             }
         }
         SelectionFormatOpKind::ApplyLink(url_slot)
         | SelectionFormatOpKind::ApplyLinkViaShortcut(url_slot) => {
-            let Some((w_s, w_e)) = find_clean_ascii_word(&text) else {
+            let via_shortcut = matches!(op, SelectionFormatOpKind::ApplyLinkViaShortcut(_));
+            let Some(edit) =
+                execute_apply_link_format(app, model, (b_idx, tree_idx), &text, (url_slot, via_shortcut))
+            else {
                 return;
             };
-            let url = FORMAT_LINK_URLS[url_slot % FORMAT_LINK_URLS.len()];
-            if matches!(op, SelectionFormatOpKind::ApplyLinkViaShortcut(_)) {
-                // No selection: the caret sits inside the word and Ctrl+Shift+K links it.
-                app.set_active_cursor_and_mark(DocPos::new(tree_idx, w_s + 1), None);
-                if !app.is_editor_focused() {
-                    // A blocking overlay (such as FileMenu or Settings) is open: Ctrl+Shift+K
-                    // must not mutate the selection or open the link editor.
-                    let before = app.active_tab_cursor_and_mark();
-                    app.dispatch_editor_key_stroke(KeyStroke::new(
-                        Key::Char('K'),
-                        Modifiers::CTRL | Modifiers::SHIFT,
-                    ));
-                    assert_eq!(
-                        app.active_tab_cursor_and_mark(),
-                        before,
-                        "Ctrl+Shift+K while a blocking overlay is open must not mutate selection"
-                    );
-                    return;
-                }
-                app.dispatch_editor_key_stroke(KeyStroke::new(
-                    Key::Char('K'),
-                    Modifiers::CTRL | Modifiers::SHIFT,
-                ));
-                assert_eq!(
-                    app.active_tab_cursor_and_mark(),
-                    Some((
-                        DocPos::new(tree_idx, w_e),
-                        Some(DocPos::new(tree_idx, w_s))
-                    )),
-                    "Ctrl+Shift+K with no selection must select exactly the caret word"
-                );
-            } else {
-                app.set_active_cursor_and_mark(
-                    DocPos::new(tree_idx, w_e),
-                    Some(DocPos::new(tree_idx, w_s)),
-                );
-                let _ = app.update(Message::SelectionFormat(
-                    SelectionFormatAction::OpenLinkEditor,
-                ));
-            }
-            let _ = app.update(Message::SelectionFormat(
-                SelectionFormatAction::LinkUrlChanged(url.to_owned()),
-            ));
-            let _ = app.update(Message::SelectionFormat(SelectionFormatAction::ApplyLink));
-            let wrapped = format!("[{}]({url})", &text[w_s..w_e]);
-            model
-                .active_doc_mut()
-                .replace_single_block_range(b_idx, w_s..w_e, &wrapped);
+            edit
         }
         SelectionFormatOpKind::RemoveLink => {
             let Some((open_b, l_s, l_e, close_e)) = find_markdown_link_span(&text) else {
@@ -774,13 +734,79 @@ fn execute_selection_format_action(
             );
             let _ = app.update(Message::SelectionFormat(SelectionFormatAction::RemoveLink));
             let label = text[l_s..l_e].to_owned();
+            let new_len = label.len();
             model
                 .active_doc_mut()
                 .replace_single_block_range(b_idx, open_b..close_e, &label);
+            (open_b..close_e, new_len)
         }
-    }
-    model.search.remove_ignores_for_uid(doc_id, uid);
+    };
+    model
+        .search
+        .adjust_ignores_for_block_edit(doc_id, uid, edit_range, new_len);
     model.sync_search_after_context_change(model.search.focused_idx);
+}
+
+fn execute_apply_link_format(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    block_pos: (usize, usize),
+    text: &str,
+    link_spec: (usize, bool),
+) -> Option<(std::ops::Range<usize>, usize)> {
+    let (b_idx, tree_idx) = block_pos;
+    let (url_slot, via_shortcut) = link_spec;
+    let (w_s, w_e) = find_clean_ascii_word(text)?;
+    let url = FORMAT_LINK_URLS[url_slot % FORMAT_LINK_URLS.len()];
+    if via_shortcut {
+        // No selection: the caret sits inside the word and Ctrl+Shift+K links it.
+        app.set_active_cursor_and_mark(DocPos::new(tree_idx, w_s + 1), None);
+        if !app.is_editor_focused() {
+            // A blocking overlay (such as FileMenu or Settings) is open: Ctrl+Shift+K
+            // must not mutate the selection or open the link editor.
+            let before = app.active_tab_cursor_and_mark();
+            app.dispatch_editor_key_stroke(KeyStroke::new(
+                Key::Char('K'),
+                Modifiers::CTRL | Modifiers::SHIFT,
+            ));
+            assert_eq!(
+                app.active_tab_cursor_and_mark(),
+                before,
+                "Ctrl+Shift+K while a blocking overlay is open must not mutate selection"
+            );
+            return None;
+        }
+        app.dispatch_editor_key_stroke(KeyStroke::new(
+            Key::Char('K'),
+            Modifiers::CTRL | Modifiers::SHIFT,
+        ));
+        assert_eq!(
+            app.active_tab_cursor_and_mark(),
+            Some((
+                DocPos::new(tree_idx, w_e),
+                Some(DocPos::new(tree_idx, w_s))
+            )),
+            "Ctrl+Shift+K with no selection must select exactly the caret word"
+        );
+    } else {
+        app.set_active_cursor_and_mark(
+            DocPos::new(tree_idx, w_e),
+            Some(DocPos::new(tree_idx, w_s)),
+        );
+        let _ = app.update(Message::SelectionFormat(
+            SelectionFormatAction::OpenLinkEditor,
+        ));
+    }
+    let _ = app.update(Message::SelectionFormat(
+        SelectionFormatAction::LinkUrlChanged(url.to_owned()),
+    ));
+    let _ = app.update(Message::SelectionFormat(SelectionFormatAction::ApplyLink));
+    let wrapped = format!("[{}]({url})", &text[w_s..w_e]);
+    let new_len = wrapped.len();
+    model
+        .active_doc_mut()
+        .replace_single_block_range(b_idx, w_s..w_e, &wrapped);
+    Some((w_s..w_e, new_len))
 }
 
 struct BlockExportSpec {

@@ -3,8 +3,10 @@
 //! All transitions run strictly while [`MotionClock::has_active`] is `true`, driving
 //! `iced::window::frames()` only during active motion so resting CPU usage stays `0.0%`.
 
+mod kinetic;
 mod parting;
 
+pub use kinetic::{KineticScroll, TOUCH_FLING_FRICTION_PER_SEC};
 pub use parting::WordStarRailSync;
 
 use crate::render_list::{
@@ -576,6 +578,7 @@ pub struct MotionClock {
     pub focus_veil: Tween,
     focus_veil_armed_epoch: u64,
     scroll_glide: Option<ScrollGlide>,
+    kinetic_scroll: Option<KineticScroll>,
     caret_glide: Option<CaretGlide>,
     landing_pulse: Option<LandingPulse>,
     focus_lamp: Option<FocusLampFade>,
@@ -600,6 +603,7 @@ impl MotionClock {
             focus_veil: Tween::settled(1.0),
             focus_veil_armed_epoch: 0,
             scroll_glide: None,
+            kinetic_scroll: None,
             caret_glide: None,
             landing_pulse: None,
             focus_lamp: None,
@@ -645,6 +649,7 @@ impl MotionClock {
             || self.modal_appear.is_active()
             || self.focus_veil.is_active()
             || self.scroll_glide.is_some()
+            || self.kinetic_scroll.is_some()
             || self.caret_glide.is_some()
             || self.landing_pulse.is_some()
             || self.focus_lamp.is_some()
@@ -662,6 +667,7 @@ impl MotionClock {
         self.right_tab_rule.snap(self.right_tab_rule.target());
         self.modal_appear.snap(1.0);
         self.scroll_glide = None;
+        self.kinetic_scroll = None;
         self.caret_glide = None;
         if let Some(ref mut dp) = self.drag_parting {
             dp.snap_spatial();
@@ -706,6 +712,13 @@ impl MotionClock {
             let tab_id = sg.tab_id;
             if !sg.is_active() {
                 self.scroll_glide = None;
+            }
+            Some((tab_id, y))
+        } else if let Some(ref mut ks) = self.kinetic_scroll {
+            let tab_id = ks.tab_id;
+            let (y, still_active) = ks.advance_ms(step);
+            if !still_active {
+                self.kinetic_scroll = None;
             }
             Some((tab_id, y))
         } else {
@@ -819,6 +832,7 @@ impl MotionClock {
     }
 
     pub fn start_scroll_glide(&mut self, tab_id: u64, from_y: f64, target_y: f64) -> f64 {
+        self.kinetic_scroll = None;
         if self.spatial_instant() || (target_y - from_y).abs() < 4.0 {
             self.scroll_glide = None;
             return target_y;
@@ -833,17 +847,49 @@ impl MotionClock {
         from_y
     }
 
+    pub fn start_kinetic_scroll(
+        &mut self,
+        tab_id: u64,
+        scroll_y: f64,
+        max_scroll_y: f64,
+        velocity_px_per_sec: f32,
+    ) {
+        self.scroll_glide = None;
+        if self.spatial_instant() || !velocity_px_per_sec.is_finite() || max_scroll_y <= 0.0 {
+            self.kinetic_scroll = None;
+            return;
+        }
+        self.kinetic_scroll = Some(KineticScroll {
+            tab_id,
+            scroll_y: scroll_y.clamp(0.0, max_scroll_y),
+            max_scroll_y,
+            velocity_px_per_sec,
+        });
+    }
+
+    pub fn active_kinetic_scroll(&self) -> Option<KineticScroll> {
+        self.kinetic_scroll
+    }
+
     pub fn cancel_scroll_glide(&mut self, tab_id: Option<u64>) {
-        let matches = match (self.scroll_glide, tab_id) {
+        let glide_matches = match (self.scroll_glide, tab_id) {
             (Some(sg), Some(id)) => sg.tab_id == id,
             (Some(_), None) => true,
             _ => false,
         };
-        if matches {
+        let kinetic_matches = match (self.kinetic_scroll, tab_id) {
+            (Some(ks), Some(id)) => ks.tab_id == id,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if glide_matches {
             self.scroll_glide = None;
-            if !self.has_active() {
-                self.last_frame = None;
-            }
+        }
+        if kinetic_matches {
+            self.kinetic_scroll = None;
+        }
+        if (glide_matches || kinetic_matches) && !self.has_active() {
+            self.last_frame = None;
         }
     }
 
@@ -856,6 +902,7 @@ impl MotionClock {
         self.caret_glide = None;
         self.focus_lamp = None;
         self.scroll_glide = None;
+        self.kinetic_scroll = None;
         self.range_flashes.clear();
         self.drag_parting = None;
         self.rail_parting = None;
@@ -1374,6 +1421,9 @@ impl MotionClock {
             assert!(rf.duration_ms.is_finite() && rf.duration_ms > 0.0);
             let p = rf.progress();
             assert!(p.is_finite() && (0.0..=1.0).contains(&p));
+        }
+        if let Some(ref ks) = self.kinetic_scroll {
+            ks.check_invariants();
         }
         if let Some(ref dp) = self.drag_parting {
             dp.check_invariants();

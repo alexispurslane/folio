@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex};
 
 const DRAG_THRESHOLD_PX: f32 = 5.0;
 /// Map-scale wheel multiplier (~4x main editor speed, roughly 1 outline row per wheel notch).
-const MAP_WHEEL_SPEED_MULTIPLIER: f64 = 4.0;
+pub(super) const MAP_WHEEL_SPEED_MULTIPLIER: f64 = 4.0;
 
 struct DocMapPress {
     start_pos: Point,
@@ -44,14 +44,14 @@ struct DocMapPress {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct ScrubDragState {
-    start_y: f32,
-    start_fraction: f32,
-    handle_h: f32,
+pub(super) struct ScrubDragState {
+    pub(super) start_y: f32,
+    pub(super) start_fraction: f32,
+    pub(super) handle_h: f32,
 }
 
 #[derive(Default)]
-struct WidgetLayoutCache {
+pub(super) struct WidgetLayoutCache {
     cached_virtual: Option<Arc<DocumentMapSource>>,
     cached_materialized: Option<Arc<DocumentMapData>>,
     cached_collapsed: Option<Arc<BTreeSet<u64>>>,
@@ -60,7 +60,7 @@ struct WidgetLayoutCache {
     cached_height_q: u32,
     cached_scroll_q: i64,
     cached_ed_vh_q: u32,
-    frame: DocumentMapFrame,
+    pub(super) frame: DocumentMapFrame,
     pill_lru: WordPillLru,
 }
 
@@ -102,7 +102,7 @@ impl WidgetLayoutCache {
         self.cached_collapsed = Some(Arc::clone(collapsed));
     }
 
-    fn ensure_frame(
+    pub(super) fn ensure_frame(
         &mut self,
         backing: &DocumentMapBacking,
         collapsed: &Arc<BTreeSet<u64>>,
@@ -163,10 +163,11 @@ impl WidgetLayoutCache {
 }
 
 #[derive(Default)]
-struct DocMapWidgetState {
-    cache: Mutex<WidgetLayoutCache>,
+pub(super) struct DocMapWidgetState {
+    pub(super) cache: Mutex<WidgetLayoutCache>,
     press: Option<DocMapPress>,
-    scrubbing: Option<ScrubDragState>,
+    pub(super) scrubbing: Option<ScrubDragState>,
+    pub(super) touch: super::widget_touch::DocMapTouchState,
     hovered_item: Option<usize>,
     handle_hovered: bool,
 }
@@ -207,8 +208,8 @@ pub struct UnifiedDocumentMapHandlers<Message> {
 
 /// Virtualized unified interactive document map widget shared by Outline, Search, and Spelling.
 pub struct UnifiedDocumentMap<Message> {
-    view: UnifiedDocumentMapView,
-    handlers: UnifiedDocumentMapHandlers<Message>,
+    pub(super) view: UnifiedDocumentMapView,
+    pub(super) handlers: UnifiedDocumentMapHandlers<Message>,
 }
 
 impl<Message> UnifiedDocumentMap<Message> {
@@ -915,7 +916,7 @@ fn draw_item<Renderer>(
 }
 
 impl<Message> UnifiedDocumentMap<Message> {
-    fn dispatch_click_hit(&self, hit: DocumentMapHit, shell: &mut Shell<'_, Message>) {
+    pub(super) fn dispatch_click_hit(&self, hit: DocumentMapHit, shell: &mut Shell<'_, Message>) {
         match hit {
             DocumentMapHit::ToggleCollapse(block_id) => {
                 if let Some(ref on_toggle) = self.handlers.on_toggle_collapse {
@@ -931,7 +932,7 @@ impl<Message> UnifiedDocumentMap<Message> {
         }
     }
 
-    fn viewport_spec(&self, bounds: Rectangle) -> DocumentMapViewport {
+    pub(super) fn viewport_spec(&self, bounds: Rectangle) -> DocumentMapViewport {
         DocumentMapViewport {
             width: bounds.width,
             height: bounds.height,
@@ -965,7 +966,7 @@ impl<Message> UnifiedDocumentMap<Message> {
         shell.capture_event();
     }
 
-    fn hit_test_viewport_handle(&self, frame: &DocumentMapFrame, pos: Point) -> Option<f32> {
+    pub(super) fn hit_test_viewport_handle(&self, frame: &DocumentMapFrame, pos: Point) -> Option<f32> {
         if !frame.scrollable || self.handlers.on_scrub_fraction.is_none() {
             return None;
         }
@@ -1030,7 +1031,7 @@ impl<Message> UnifiedDocumentMap<Message> {
         }
     }
 
-    fn handle_cursor_moved_event(
+    pub(super) fn handle_cursor_moved_event(
         &self,
         state: &mut DocMapWidgetState,
         bounds: Rectangle,
@@ -1257,6 +1258,14 @@ where
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                 self.handle_release_event(state, shell);
+            }
+            Event::Touch(touch_ev) => {
+                self.handle_touch_event(
+                    state,
+                    *touch_ev,
+                    super::widget_touch::TouchContext { bounds, visible },
+                    shell,
+                );
             }
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(keyboard::key::Named::Escape),

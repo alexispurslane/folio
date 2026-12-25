@@ -1369,22 +1369,19 @@ impl FolioApp {
             viewport_w,
             viewport_h,
             |doc, tab, layout_engine, atlas, params, resolve| {
-                build_document_frame_with_citations(
-                    doc,
-                    &tab.session,
-                    FrameRenderResources {
-                        layout_engine,
-                        math_engine: self.services.math.as_ref(),
-                        atlas,
-                        block_cache: &self.services.block_cache,
-                    },
+                let snap = doc.snapshot();
+                let cs = crate::render_list::FrameCursorState::from_session(&tab.session)
+                    .with_touch_handles(tab.touch_selection_active);
+                let frame = crate::render_list::build_document_frame_from_snapshot(
+                    &snap, &cs,
+                    FrameRenderResources { layout_engine, math_engine: self.services.math.as_ref(), atlas, block_cache: &self.services.block_cache },
                     params,
-                    CitationFrameCtx {
-                        doc_id: tab.doc_id,
-                        cache: Some(&self.services.citation_cache),
-                        resolve,
-                    },
-                )
+                    CitationFrameCtx { doc_id: tab.doc_id, cache: Some(&self.services.citation_cache), resolve },
+                );
+                if !frame.measured_heights.is_empty() {
+                    doc.apply_measured_heights(&frame.measured_heights);
+                }
+                frame
             },
         )
     }

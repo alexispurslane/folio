@@ -278,6 +278,25 @@ pub fn step_dropdown_index(current: Option<usize>, len: usize, delta: isize) -> 
     Some((idx as isize + delta).rem_euclid(len as isize) as usize)
 }
 
+fn touch_event_cursor(event: &Event) -> Option<mouse::Cursor> {
+    match event {
+        Event::Touch(
+            iced::touch::Event::FingerPressed { position, .. }
+            | iced::touch::Event::FingerMoved { position, .. }
+            | iced::touch::Event::FingerLifted { position, .. },
+        ) => Some(mouse::Cursor::Available(*position)),
+        _ => None,
+    }
+}
+
+fn is_press_event(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Mouse(mouse::Event::ButtonPressed(_))
+            | Event::Touch(iced::touch::Event::FingerPressed { .. })
+    )
+}
+
 fn merge_shell_flags<Message>(dst: &mut Shell<'_, Message>, src: Shell<'_, MenuAction>) {
     if src.is_event_captured() {
         dst.capture_event();
@@ -599,8 +618,9 @@ where
         if state.is_open() {
             return;
         }
-        if matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_)))
-            && !cursor.is_over(layout.bounds())
+        let effective_cursor = touch_event_cursor(event).unwrap_or(cursor);
+        if is_press_event(event)
+            && !effective_cursor.is_over(layout.bounds())
             && state.is_focused
         {
             state.is_focused = false;
@@ -633,7 +653,7 @@ where
             &mut tree.children[0],
             event,
             layout,
-            cursor,
+            effective_cursor,
             renderer,
             clipboard,
             &mut local_shell,
@@ -1088,12 +1108,14 @@ where
             return;
         }
         let bounds = layout.bounds();
-        if matches!(event, Event::Mouse(mouse::Event::CursorMoved { .. })) && cursor.is_over(bounds)
+        let effective_cursor = touch_event_cursor(event).unwrap_or(cursor);
+        if (matches!(event, Event::Mouse(mouse::Event::CursorMoved { .. }))
+            || matches!(event, Event::Touch(iced::touch::Event::FingerPressed { .. })))
+            && effective_cursor.is_over(bounds)
         {
             self.state.clear_keyboard_nav();
         }
-        if matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_))) && !cursor.is_over(bounds)
-        {
+        if is_press_event(event) && !effective_cursor.is_over(bounds) {
             self.close(shell);
             return;
         }
@@ -1104,7 +1126,7 @@ where
             self.menu_tree,
             event,
             layout,
-            cursor,
+            effective_cursor,
             renderer,
             clipboard,
             &mut local_shell,
@@ -1136,13 +1158,17 @@ where
             self.sync_scroll_and_focus_ring(layout, renderer, false);
         }
 
-        if cursor.is_over(bounds)
+        if effective_cursor.is_over(bounds)
             && matches!(
                 event,
                 Event::Mouse(
                     mouse::Event::ButtonPressed(_)
                         | mouse::Event::ButtonReleased(_)
                         | mouse::Event::WheelScrolled { .. }
+                ) | Event::Touch(
+                    iced::touch::Event::FingerPressed { .. }
+                        | iced::touch::Event::FingerMoved { .. }
+                        | iced::touch::Event::FingerLifted { .. }
                 )
             )
         {

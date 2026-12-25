@@ -15,6 +15,15 @@ use iced::{Alignment, Element, Length, Task};
 /// Iced widget ID for the floating selection formatting toolbar.
 pub const SELECTION_TOOLBAR_ID: &str = "selection-format-toolbar";
 
+/// Iced widget ID for the Copy button inside the floating selection toolbar.
+pub const SELECTION_COPY_BUTTON_ID: &str = "selection-copy-button";
+
+/// Iced widget ID for the Cut button inside the floating selection toolbar.
+pub const SELECTION_CUT_BUTTON_ID: &str = "selection-cut-button";
+
+/// Iced widget ID for the Paste button inside the floating selection toolbar.
+pub const SELECTION_PASTE_BUTTON_ID: &str = "selection-paste-button";
+
 /// Iced widget ID for the Bold toggle button inside the floating selection toolbar.
 pub const SELECTION_BOLD_BUTTON_ID: &str = "selection-bold-button";
 
@@ -39,6 +48,9 @@ pub const SELECTION_UNLINK_BUTTON_ID: &str = "selection-unlink-button";
 /// User interactions emitted by the floating selection formatting toolbar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectionFormatAction {
+    Copy,
+    Cut,
+    Paste,
     Toggle(InlineFormatKind),
     OpenLinkEditor,
     LinkUrlChanged(String),
@@ -301,10 +313,17 @@ impl FolioApp {
 
     pub(super) fn sync_selection_toolbar_on_change(&mut self) {
         self.sync_wordstar_rail_motion();
+        let pane_id = self.workspace.focused_pane;
+        if let Some(tab_id) = self.workspace.active_tab_of(pane_id).map(|t| t.tab_id)
+            && let Some(tab) = self.tab_models.get_mut(&tab_id)
+            && tab.session.selection().is_none()
+        {
+            tab.touch_selection_active = false;
+            tab.last_selection_handles = None;
+        }
         if !self.overlay.is_selection_link_editor() {
             return;
         }
-        let pane_id = self.workspace.focused_pane;
         let still_selected = self
             .active_tab_model()
             .and_then(|tab| self.active_selection_for_toolbar(pane_id, tab))
@@ -320,6 +339,18 @@ impl FolioApp {
     ) -> Task<Message> {
         let pane_id = self.workspace.focused_pane;
         match action {
+            SelectionFormatAction::Copy => {
+                self.overlay.close_selection_link_editor();
+                self.update_context_menu(Message::ContextCopy)
+            }
+            SelectionFormatAction::Cut => {
+                self.overlay.close_selection_link_editor();
+                self.update_context_menu(Message::ContextCut)
+            }
+            SelectionFormatAction::Paste => {
+                self.overlay.close_selection_link_editor();
+                self.update_context_menu(Message::ContextPaste)
+            }
             SelectionFormatAction::Toggle(kind) => {
                 self.overlay.close_selection_link_editor();
                 self.run_selection_format_edit(
@@ -491,7 +522,7 @@ impl FolioApp {
             (
                 view_format_buttons(&info.formats, link_btn, p),
                 Length::Shrink,
-                156.0_f32,
+                250.0_f32,
             )
         };
 
@@ -523,6 +554,33 @@ fn view_format_buttons<'a>(
     p: crate::theme::ThemePalette,
 ) -> Element<'a, Message> {
     let icon_color = |active: bool| if active { p.accent } else { p.ink };
+    let copy_btn = kit::with_id(
+        SELECTION_COPY_BUTTON_ID,
+        format_pill_button(
+            icons::icon_svg(icons::COPY_SVG, 13.0, kit::rgba(p.ink)),
+            false,
+            Message::SelectionFormat(SelectionFormatAction::Copy),
+            p,
+        ),
+    );
+    let cut_btn = kit::with_id(
+        SELECTION_CUT_BUTTON_ID,
+        format_pill_button(
+            icons::icon_svg(icons::SCISSORS_SVG, 13.0, kit::rgba(p.ink)),
+            false,
+            Message::SelectionFormat(SelectionFormatAction::Cut),
+            p,
+        ),
+    );
+    let paste_btn = kit::with_id(
+        SELECTION_PASTE_BUTTON_ID,
+        format_pill_button(
+            icons::icon_svg(icons::CLIPBOARD_PASTE_SVG, 13.0, kit::rgba(p.ink)),
+            false,
+            Message::SelectionFormat(SelectionFormatAction::Paste),
+            p,
+        ),
+    );
     let bold_btn = kit::with_id(
         SELECTION_BOLD_BUTTON_ID,
         format_pill_button(
@@ -567,17 +625,30 @@ fn view_format_buttons<'a>(
             p,
         ),
     );
-    let divider = container(
-        container(iced::widget::space::vertical())
-            .width(Length::Fixed(1.0))
-            .height(Length::Fixed(14.0))
-            .style(move |_| kit::flat_surface(p.border)),
-    )
-    .padding([0, 3]);
-    row![bold_btn, italic_btn, underline_btn, strike_btn, divider, link_btn]
-        .spacing(2)
-        .align_y(Alignment::Center)
-        .into()
+    let mk_divider = || {
+        container(
+            container(iced::widget::space::vertical())
+                .width(Length::Fixed(1.0))
+                .height(Length::Fixed(14.0))
+                .style(move |_| kit::flat_surface(p.border)),
+        )
+        .padding([0, 3])
+    };
+    row![
+        copy_btn,
+        cut_btn,
+        paste_btn,
+        mk_divider(),
+        bold_btn,
+        italic_btn,
+        underline_btn,
+        strike_btn,
+        mk_divider(),
+        link_btn,
+    ]
+    .spacing(2)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 fn format_pill_button<'a>(

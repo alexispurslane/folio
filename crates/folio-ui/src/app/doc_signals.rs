@@ -5,9 +5,11 @@ use super::{
 };
 use crate::doc_widget::{
     DocumentImeEvent, DocumentSignal, KeyStrokeEnv, KeyStrokeResult, LeftReleaseOutcome,
-    PointerDragEvent, PointerEnv, accept_active_word_ghost_in_tab, apply_drag_move,
-    apply_ime_event, apply_left_press, apply_right_press, apply_wheel_scroll, execute_key_stroke,
-    finish_drag_selection,
+    PointerDragEvent, PointerEnv, SelectionHandleKind, accept_active_word_ghost_in_tab,
+    apply_drag_move, apply_ime_event, apply_left_press, apply_right_press,
+    apply_touch_handle_drag_move, apply_touch_handle_drag_start, apply_touch_long_press,
+    apply_touch_tap, apply_wheel_scroll, execute_key_stroke, finish_drag_selection,
+    finish_touch_handle_drag,
 };
 use crate::workspace::{DocId, PaneId, TabId};
 use folio_cite::BookmarkCitation;
@@ -161,6 +163,81 @@ impl FolioApp {
                 (window_x, window_y),
                 viewport_width,
             ),
+            touch_sig => self.handle_touch_signal(touch_sig),
+        }
+    }
+
+    fn handle_touch_signal(&mut self, sig: DocumentSignal) -> Task<Message> {
+        match sig {
+            DocumentSignal::TouchHoldStarted {
+                pane_id,
+                seq,
+                local_x,
+                local_y,
+                window_x,
+                window_y,
+                viewport_width,
+            } => self.handle_touch_hold_started(super::app_state::PendingTouchHold {
+                pane_id: PaneId(pane_id),
+                seq,
+                local_x,
+                local_y,
+                window_x,
+                window_y,
+                viewport_width,
+                fired: false,
+            }),
+            DocumentSignal::TouchHoldCancelled { pane_id, seq } => {
+                if self
+                    .input
+                    .pending_touch_hold
+                    .is_some_and(|h| h.pane_id == PaneId(pane_id) && h.seq == seq)
+                {
+                    self.input.pending_touch_hold = None;
+                }
+                Task::none()
+            }
+            DocumentSignal::TouchTapped {
+                pane_id,
+                local_x,
+                local_y,
+                viewport_width,
+                tap_streak,
+            } => self.handle_touch_tapped(
+                PaneId(pane_id),
+                iced::Point::new(local_x, local_y),
+                viewport_width,
+                tap_streak,
+            ),
+            DocumentSignal::TouchFlingStarted {
+                pane_id,
+                velocity_px_per_sec,
+                viewport_height,
+            } => self.handle_touch_fling_started(
+                PaneId(pane_id),
+                velocity_px_per_sec,
+                viewport_height,
+            ),
+            DocumentSignal::TouchHandleDragStarted { pane_id, which } => {
+                self.handle_touch_handle_drag_started(PaneId(pane_id), which)
+            }
+            DocumentSignal::TouchHandleDragged {
+                pane_id,
+                which,
+                local_x,
+                local_y,
+                viewport_width,
+                viewport_height,
+            } => self.handle_touch_handle_dragged(
+                PaneId(pane_id),
+                which,
+                iced::Point::new(local_x, local_y),
+                iced::Size::new(viewport_width, viewport_height),
+            ),
+            DocumentSignal::TouchHandleDragEnded { pane_id } => {
+                self.handle_touch_handle_drag_ended(PaneId(pane_id))
+            }
+            _ => Task::none(),
         }
     }
 
@@ -615,9 +692,24 @@ impl FolioApp {
     }
 
     fn handle_ime_signal(&mut self, pane_id: PaneId, event: DocumentImeEvent) -> Task<Message> {
-        if let DocumentImeEvent::Commit(ref text) = event
-            && let Some(task) = self.try_route_ime_commit_to_transclusion(pane_id, text)
-        {
+        let routed_task = match &event {
+            DocumentImeEvent::Commit(text) => {
+                self.try_route_ime_commit_to_transclusion(pane_id, text)
+            }
+            DocumentImeEvent::ReplaceSurrounding {
+                delete_before_chars,
+                delete_after_chars,
+                text,
+            } => self.try_route_ime_replace_surrounding_to_transclusion(
+                pane_id,
+                *delete_before_chars,
+                *delete_after_chars,
+                text,
+            ),
+            DocumentImeEvent::Preedit(_) | DocumentImeEvent::Closed => None,
+        };
+        if let Some(task) = routed_task {
+            self.sync_selection_toolbar_on_change();
             return task;
         }
         let ac_open = self
@@ -630,6 +722,7 @@ impl FolioApp {
         else {
             return Task::none();
         };
+        self.sync_selection_toolbar_on_change();
         if let Some(anchor) = prev_anchor
             && let Some(next_block) = self
                 .tab_models
@@ -853,6 +946,163 @@ impl FolioApp {
             spell_hit,
             link_target,
         })));
+        Task::none()
+    }
+
+    fn handle_touch_hold_started(
+        &mut self,
+        hold: super::app_state::PendingTouchHold,
+    ) -> Task<Message> {
+        let focus_task = self.focus_pane_on_press(hold.pane_id, true);
+        self.motion.cancel_scroll_glide(
+            self.workspace
+                .active_tab_of(hold.pane_id)
+                .map(|t| t.tab_id.0),
+        );
+        self.input.pending_touch_hold = Some(hold);
+        focus_task
+    }
+
+    pub(super) fn handle_touch_long_press_tick(&mut self, pane_id: PaneId, seq: u64) -> Task<Message> {
+        let Some(mut hold) = self.input.pending_touch_hold else {
+            return Task::none();
+        };
+        if hold.pane_id != pane_id || hold.seq != seq || hold.fired {
+            return Task::none();
+        }
+        hold.fired = true;
+        self.input.pending_touch_hold = Some(hold);
+        let point = crate::doc_widget::HitTestPoint {
+            local_x: hold.local_x,
+            local_y: hold.local_y,
+            viewport_width: hold.viewport_width,
+        };
+        let Some(menu_req) = self.with_pane_pointer_env(pane_id, |tab, env| {
+            apply_touch_long_press(tab, point, seq, env)
+        }) else {
+            return Task::none();
+        };
+        if let Some((has_selection, click_pos)) = menu_req {
+            return self.handle_context_menu_requested(
+                pane_id,
+                (hold.window_x, hold.window_y),
+                has_selection,
+                click_pos,
+            );
+        }
+        self.sync_selection_toolbar_on_change();
+        Task::none()
+    }
+
+    fn handle_touch_tapped(
+        &mut self,
+        pane_id: PaneId,
+        local: iced::Point,
+        viewport_width: f32,
+        tap_streak: u8,
+    ) -> Task<Message> {
+        let focus_task = self.focus_pane_on_press(pane_id, true);
+        let prev_anchor = self.active_pane_cursor_anchor(pane_id);
+        let point = crate::doc_widget::HitTestPoint {
+            local_x: local.x,
+            local_y: local.y,
+            viewport_width,
+        };
+        let Some(outcome) = self.with_pane_pointer_env(pane_id, |tab, env| {
+            apply_touch_tap(tab, point, tap_streak, env)
+        }) else {
+            return focus_task;
+        };
+        if let Some(anchor) = prev_anchor
+            && let Some(next_block) = self
+                .tab_models
+                .get(&anchor.tab_id)
+                .map(|t| t.session.cursor.block)
+        {
+            self.apply_cursor_motion_delta(pane_id, anchor, next_block);
+        }
+        if self.spelling.focused_issue.is_some() {
+            self.spelling.focused_issue = None;
+        }
+        self.sync_selection_toolbar_on_change();
+        let extra = match outcome {
+            LeftReleaseOutcome::LinkActivated(target) => {
+                self.handle_link_activated(pane_id, &target)
+            }
+            LeftReleaseOutcome::EntityActivated(name) => {
+                self.inspect_entity_from_canvas(pane_id, &name)
+            }
+            _ => Task::none(),
+        };
+        Task::batch([focus_task, extra])
+    }
+
+    fn handle_touch_fling_started(
+        &mut self,
+        pane_id: PaneId,
+        velocity_px_per_sec: f32,
+        viewport_height: f32,
+    ) -> Task<Message> {
+        let Some(tab_id) = self.workspace.active_tab_of(pane_id).map(|t| t.tab_id) else {
+            return Task::none();
+        };
+        let Some(tab) = self.tab_models.get(&tab_id) else {
+            return Task::none();
+        };
+        let scroll_y = tab.scroll_y;
+        let max_scroll_y = tab.doc.read(|doc| {
+            (doc.total_height() - f64::from(viewport_height) + 200.0).max(0.0)
+        });
+        if max_scroll_y <= 0.0 {
+            return Task::none();
+        }
+        self.motion
+            .start_kinetic_scroll(tab_id.0, scroll_y, max_scroll_y, velocity_px_per_sec);
+        Task::none()
+    }
+
+    fn handle_touch_handle_drag_started(
+        &mut self,
+        pane_id: PaneId,
+        which: SelectionHandleKind,
+    ) -> Task<Message> {
+        if let Some(tab) = self.pane_active_tab_mut(pane_id) {
+            apply_touch_handle_drag_start(tab, which);
+        }
+        Task::none()
+    }
+
+    fn handle_touch_handle_dragged(
+        &mut self,
+        pane_id: PaneId,
+        which: SelectionHandleKind,
+        local: iced::Point,
+        viewport: iced::Size,
+    ) -> Task<Message> {
+        let point = crate::doc_widget::HitTestPoint {
+            local_x: local.x,
+            local_y: local.y,
+            viewport_width: viewport.width,
+        };
+        let Some(scrolled) = self.with_pane_pointer_env(pane_id, |tab, env| {
+            apply_touch_handle_drag_move(tab, which, point, viewport.height, env)
+        }) else {
+            return Task::none();
+        };
+        if scrolled {
+            self.ensure_visible_images_loaded();
+            self.recenter_convergence_for_viewport();
+        }
+        self.sync_selection_toolbar_on_change();
+        Task::none()
+    }
+
+    fn handle_touch_handle_drag_ended(&mut self, pane_id: PaneId) -> Task<Message> {
+        self.input.pending_touch_hold = None;
+        if let Some(tab) = self.pane_active_tab_mut(pane_id) {
+            finish_touch_handle_drag(tab);
+        }
+        self.sync_selection_toolbar_on_change();
         Task::none()
     }
 }

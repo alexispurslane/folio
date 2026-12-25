@@ -206,6 +206,7 @@ fn execute_step_inner(
         UiAction::TypeInBlock { .. }
         | UiAction::PressEnter { .. }
         | UiAction::PressBackspace { .. }
+        | UiAction::ImeReplaceSurrounding { .. }
         | UiAction::InsertBlock { .. }
         | UiAction::ConvertBlock { .. }
         | UiAction::DuplicateBlock(_)
@@ -862,6 +863,17 @@ fn execute_editing_action(
                 model.sync_search_after_context_change(model.search.focused_idx);
             }
         }
+        UiAction::ImeReplaceSurrounding {
+            delete_before_chars,
+            delete_after_chars,
+            text,
+        } => execute_ime_replace_surrounding(
+            app,
+            model,
+            doc_id,
+            (*delete_before_chars, *delete_after_chars),
+            text,
+        ),
         UiAction::InsertBlock { .. }
         | UiAction::ConvertBlock { .. }
         | UiAction::DuplicateBlock(_)
@@ -889,6 +901,50 @@ fn execute_editing_action(
         UiAction::ContextUndo => execute_context_undo_redo(app, model, doc_id, true),
         UiAction::ContextRedo => execute_context_undo_redo(app, model, doc_id, false),
         _ => {}
+    }
+}
+
+fn execute_ime_replace_surrounding(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    doc_id: usize,
+    delete_chars: (usize, usize),
+    text: &str,
+) {
+    let (delete_before_chars, delete_after_chars) = delete_chars;
+    let Some((tree_cursor, tree_mark)) = app.active_tab_cursor_and_mark() else {
+        return;
+    };
+    let Some(logical_block) = model.tree_to_logical_block_idx(tree_cursor.block) else {
+        return;
+    };
+    if tree_mark.is_some_and(|m| m.block != tree_cursor.block) {
+        return;
+    }
+    let sel_range = match tree_mark {
+        Some(m) => {
+            let lo = m.offset.min(tree_cursor.offset);
+            let hi = m.offset.max(tree_cursor.offset);
+            lo..hi
+        }
+        None => tree_cursor.offset..tree_cursor.offset,
+    };
+    let _ = app.update(Message::Document(DocumentSignal::Ime {
+        pane_id: app.workspace.focused_pane.0,
+        event: folio_ui::doc_widget::DocumentImeEvent::ReplaceSurrounding {
+            delete_before_chars,
+            delete_after_chars,
+            text: text.to_owned(),
+        },
+    }));
+    if let Some((uid, replaced_range, inserted_len)) = model
+        .active_doc_mut()
+        .ime_replace_surrounding(logical_block, sel_range, delete_chars, text)
+    {
+        model
+            .search
+            .adjust_ignores_for_block_edit(doc_id, uid, replaced_range, inserted_len);
+        model.sync_search_after_context_change(model.search.focused_idx);
     }
 }
 

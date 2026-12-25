@@ -7769,3 +7769,52 @@ fn scrub_rail_maps_fraction_to_proportional_scroll_position() {
     let _ = app.update(Message::ScrubActivePaneFromMap(0.0));
     assert!(tw_scroll_y(&app).abs() < 0.5);
 }
+
+#[test]
+fn reordering_duplicate_footnote_citations_invalidates_block_cache() {
+    use folio_cite::BibliographyPlacement;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let doc_path = tmp.path().join("footnotes.md");
+    fs::write(
+        &doc_path,
+        "First claim [@kant-critique].\n\nSecond claim [@kant-critique].\n\nTail prose.",
+    )
+    .expect("write doc");
+
+    let mut app = boot_test_app_with_citation(&tmp, vec![doc_path], "kant-critique");
+    let _ = app.update(Message::SelectDefaultPlacement(
+        BibliographyPlacement::Footnote,
+    ));
+    app.flush_background_workers_sync();
+
+    let pane_id = app.workspace.focused_pane;
+    // Warm UiBlockCache with the initial block order (block 0 -> "1", block 1 -> "2").
+    let (cached_before, uncached_before) = app
+        .render_pane_cached_vs_uncached(pane_id, 1280.0, 760.0)
+        .expect("render initial footnote pane");
+    assert_eq!(cached_before.quads.len(), uncached_before.quads.len());
+
+    // Reorder block 1 above block 0 (block.generation stays unchanged while footnote labels swap).
+    let _ = app.update(Message::MoveDocumentMapBlocks {
+        range: 1..2,
+        target_gap: 0,
+    });
+    app.flush_background_workers_sync();
+
+    let (cached, uncached) = app
+        .render_pane_cached_vs_uncached(pane_id, 1280.0, 760.0)
+        .expect("render reordered footnote pane");
+    assert_eq!(cached.quads.len(), uncached.quads.len());
+    for (q_idx, (cq, uq)) in cached.quads.iter().zip(uncached.quads.iter()).enumerate() {
+        assert_eq!(cq.kind, uq.kind, "quad {q_idx} kind diverged");
+        for axis in 0..4 {
+            assert!(
+                (cq.pos_size[axis] - uq.pos_size[axis]).abs() <= 0.01,
+                "quad {q_idx} pos_size[{axis}] diverged ({:?} != {:?})",
+                cq.pos_size,
+                uq.pos_size
+            );
+        }
+    }
+}

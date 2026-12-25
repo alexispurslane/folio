@@ -37,8 +37,9 @@ use folio_ui::app::{
     PUBLISH_CANCEL_ID, PUBLISH_CLOSE_ID, PUBLISH_DESCRIPTION_INPUT_ID, PUBLISH_DIALOG_ID,
     PUBLISH_REFRESH_PUBLICATIONS_ID, PUBLISH_SUBMIT_ID, PUBLISH_SUBSTACK_NOTICE_ID,
     PUBLISH_TITLE_INPUT_ID, RIGHT_TAB_ENTITIES_ID, RightDrawer, SEARCH_BLOCK_SCOPE_TRIGGER_ID,
-    SELECTION_BOLD_BUTTON_ID, SELECTION_ITALIC_BUTTON_ID, SELECTION_LINK_BUTTON_ID,
-    SELECTION_LINK_INPUT_ID, SELECTION_STRIKE_BUTTON_ID, SELECTION_TOOLBAR_ID,
+    SELECTION_BOLD_BUTTON_ID, SELECTION_COPY_BUTTON_ID, SELECTION_CUT_BUTTON_ID,
+    SELECTION_ITALIC_BUTTON_ID, SELECTION_LINK_BUTTON_ID, SELECTION_LINK_INPUT_ID,
+    SELECTION_PASTE_BUTTON_ID, SELECTION_STRIKE_BUTTON_ID, SELECTION_TOOLBAR_ID,
     SELECTION_UNDERLINE_BUTTON_ID, SELECTION_UNLINK_BUTTON_ID, SESSION_TIMER_POPOVER_ID,
     SESSION_TIMER_PRESET_25_ID, SESSION_TIMER_RESET_ID, SESSION_TIMER_START_PAUSE_ID,
     SESSION_TIMER_TARGET_INPUT_ID, SESSION_TIMER_TARGET_WORDS_ID, SETTINGS_ATPROTO_CHECKBOX_ID,
@@ -161,6 +162,7 @@ enum ViewInteraction {
     ExerciseExternalDiskConflictBanner {
         reload: bool,
     },
+    TouchControlsAndCanvas,
     PressEscapeKey,
 }
 
@@ -273,6 +275,7 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
         2 => any::<bool>().prop_map(|reload| {
             ViewInteraction::ExerciseExternalDiskConflictBanner { reload }
         }),
+        2 => Just(ViewInteraction::TouchControlsAndCanvas),
         1 => Just(ViewInteraction::PressEscapeKey),
     ]
 }
@@ -1741,6 +1744,9 @@ fn run_sidebar_and_editor_interaction(
         ViewInteraction::EditActiveDocAndVerifyView(choice) => {
             run_edit_active_doc_and_verify_view(app, step, *choice);
         }
+        ViewInteraction::TouchControlsAndCanvas => {
+            run_touch_controls_and_canvas_interaction(app, step);
+        }
         ViewInteraction::PressEscapeKey => {
             let had_file_menu = app.inspect_ui_state().overlays.file_menu_open;
             let had_settings = app.inspect_ui_state().overlays.settings_open;
@@ -1760,6 +1766,168 @@ fn run_sidebar_and_editor_interaction(
             "sidebar/editor handler only accepts variants routed by dispatch_view_interaction: {other:?}"
         ),
     }
+}
+
+fn touch_tap_id_through_view(app: &mut FolioApp, id: &str) -> Result<Rectangle, String> {
+    let (msgs, bounds) = {
+        let mut sim = build_sim(app);
+        let found = sim
+            .find(iced_test::selector::id(id.to_owned()))
+            .map_err(|e| format!("touch find {id:?}: {e:?}"))?;
+        let bounds = found.bounds();
+        let pt = bounds.center();
+        sim.point_at(pt);
+        let _ = sim.simulate([
+            Event::Touch(iced::touch::Event::FingerPressed {
+                id: iced::touch::Finger(1),
+                position: pt,
+            }),
+            Event::Touch(iced::touch::Event::FingerLifted {
+                id: iced::touch::Finger(1),
+                position: pt,
+            }),
+        ]);
+        (sim.into_messages().collect::<Vec<_>>(), bounds)
+    };
+    apply_messages(app, msgs);
+    Ok(bounds)
+}
+
+fn run_touch_controls_and_canvas_interaction(app: &mut FolioApp, step: usize) {
+    dismiss_overlays_via_ui(app);
+    let pid = app.workspace.focused_pane;
+    let canvas_id = format!("workspace-pane-canvas-{}", pid.0);
+
+    // 1. Touch tap + vertical pan on DocumentWidget canvas scrolls without accidental selection.
+    let canvas_bounds = {
+        let mut sim = build_sim(app);
+        sim.find(iced_test::selector::id(canvas_id))
+            .expect("focused document canvas")
+            .bounds()
+    };
+    let start = Point::new(canvas_bounds.center_x(), canvas_bounds.y + 180.0);
+    let msgs = {
+        let mut sim = build_sim(app);
+        let _ = sim.simulate([
+            Event::Touch(iced::touch::Event::FingerPressed {
+                id: iced::touch::Finger(7),
+                position: start,
+            }),
+            Event::Touch(iced::touch::Event::FingerMoved {
+                id: iced::touch::Finger(7),
+                position: Point::new(start.x, start.y - 60.0),
+            }),
+            Event::Touch(iced::touch::Event::FingerLifted {
+                id: iced::touch::Finger(7),
+                position: Point::new(start.x, start.y - 60.0),
+            }),
+        ]);
+        sim.into_messages().collect::<Vec<_>>()
+    };
+    let had_touch_signal = msgs.iter().any(|m| {
+        matches!(
+            m,
+            Message::Document(
+                DocumentSignal::WheelScrolled { .. }
+                    | DocumentSignal::TouchHoldStarted { .. }
+                    | DocumentSignal::TouchTapped { .. }
+            )
+        )
+    });
+    assert!(
+        had_touch_signal,
+        "step {step}: DocumentWidget must translate Event::Touch into touch/scroll signals"
+    );
+    apply_messages(app, msgs);
+
+    // 2. SelectionToolbar exposes touchable Copy / Cut / Paste buttons inside viewport bounds.
+    let had_editable = app
+        .inspect_ui_state()
+        .active_doc_blocks
+        .iter()
+        .enumerate()
+        .find_map(|(i, (k, t))| {
+            matches!(k, BlockType::Text)
+                .then(|| t.char_indices().nth(5).map(|(end, _)| (i, end)))
+                .flatten()
+        });
+    if let Some((b_idx, sel_end)) = had_editable
+        && app.settings.keymap_mode != KeymapMode::WordStar
+    {
+        let _ = app.update(Message::JumpToBlock(b_idx));
+        let _ = app.pump_focused_pane_frame(SIM_VIEWPORT.width, SIM_VIEWPORT.height);
+        app.set_active_cursor_and_mark(DocPos::new(b_idx, sel_end), Some(DocPos::new(b_idx, 0)));
+        let _ = app.pump_focused_pane_frame(SIM_VIEWPORT.width, SIM_VIEWPORT.height);
+        for id in [
+            SELECTION_COPY_BUTTON_ID,
+            SELECTION_CUT_BUTTON_ID,
+            SELECTION_PASTE_BUTTON_ID,
+        ] {
+            let bounds = {
+                let mut sim = build_sim(app);
+                sim.find(iced_test::selector::id(id.to_owned()))
+                    .unwrap_or_else(|e| panic!("step {step}: missing {id}: {e:?}"))
+                    .bounds()
+            };
+            assert!(
+                bounds.x >= 0.0
+                    && bounds.y >= 0.0
+                    && bounds.x + bounds.width <= SIM_VIEWPORT.width + 1.0
+                    && bounds.y + bounds.height <= SIM_VIEWPORT.height + 1.0,
+                "step {step}: selection toolbar button {id} must stay within viewport: {bounds:?}"
+            );
+        }
+        touch_tap_id_through_view(app, SELECTION_COPY_BUTTON_ID)
+            .expect("touch Copy button on SelectionToolbar");
+        app.set_active_cursor_and_mark(DocPos::new(b_idx, 0), None);
+    }
+
+    // 3. PopoverDropdown opens and dismisses cleanly via outside touch tap.
+    let _ = app.update(Message::ToggleOutline);
+    let _ = app.update(Message::SelectLeftDrawer(LeftDrawer::Search));
+    if let Ok(trigger_bounds) = touch_tap_id_through_view(app, SEARCH_BLOCK_SCOPE_TRIGGER_ID) {
+        let outside = Point::new(
+            (trigger_bounds.x + trigger_bounds.width + 180.0).min(SIM_VIEWPORT.width - 12.0),
+            (trigger_bounds.y + 8.0).min(SIM_VIEWPORT.height - 12.0),
+        );
+        let mut sim = build_sim(app);
+        sim.point_at(trigger_bounds.center());
+        let _ = sim.simulate([
+            Event::Touch(iced::touch::Event::FingerPressed {
+                id: iced::touch::Finger(2),
+                position: trigger_bounds.center(),
+            }),
+            Event::Touch(iced::touch::Event::FingerLifted {
+                id: iced::touch::Finger(2),
+                position: trigger_bounds.center(),
+            }),
+        ]);
+        let statuses = sim.simulate([Event::Touch(iced::touch::Event::FingerPressed {
+            id: iced::touch::Finger(3),
+            position: outside,
+        })]);
+        assert!(
+            statuses
+                .first()
+                .is_some_and(|s| *s == iced::event::Status::Captured),
+            "step {step}: outside touch tap must dismiss open PopoverDropdown and capture the event"
+        );
+    }
+
+    // 4. UnifiedDocumentMap accepts touch tap without panicking.
+    let _ = app.update(Message::SelectLeftDrawer(LeftDrawer::Outline));
+    let mut sim = build_sim(app);
+    let map_pt = Point::new(80.0, 220.0);
+    let _ = sim.simulate([
+        Event::Touch(iced::touch::Event::FingerPressed {
+            id: iced::touch::Finger(4),
+            position: map_pt,
+        }),
+        Event::Touch(iced::touch::Event::FingerLifted {
+            id: iced::touch::Finger(4),
+            position: map_pt,
+        }),
+    ]);
 }
 
 fn palette_hotkey_press(mode: KeymapMode, repeat: bool) -> Event {
@@ -1915,7 +2083,8 @@ fn run_link_view_interaction(
             .bounds()
     };
     let lw = (cb.width - 12.0).clamp(20.0, 120.0);
-    let lx = (cb.width * 0.5 - lw * 0.5).clamp(6.0, (cb.width - lw - 6.0).max(6.0));
+    // Keep the synthetic link off the pane center where the hovered block `+` insert pill sits.
+    let lx = (cb.width * 0.25 - lw * 0.5).clamp(6.0, (cb.width - lw - 6.0).max(6.0));
     let min_ly = if let Ok(card) = build_sim(app).find(iced_test::selector::id(METADATA_CARD_ID)) {
         let mb = card.bounds();
         ((mb.y + mb.height) - cb.y + 8.0).max(8.0)
@@ -2507,6 +2676,7 @@ fn dispatch_view_interaction(
         | ViewInteraction::ToggleWorkbenchButton
         | ViewInteraction::OpenCommandPaletteAndRun { .. }
         | ViewInteraction::EditActiveDocAndVerifyView(_)
+        | ViewInteraction::TouchControlsAndCanvas
         | ViewInteraction::PressEscapeKey => {
             run_sidebar_and_editor_interaction(app, step, interaction);
         }

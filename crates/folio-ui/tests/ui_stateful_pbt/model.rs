@@ -680,6 +680,52 @@ impl ModelDoc {
         Some(uid)
     }
 
+    pub fn ime_replace_surrounding(
+        &mut self,
+        block_idx: usize,
+        sel_range: Range<usize>,
+        delete_chars: (usize, usize),
+        text: &str,
+    ) -> Option<(u64, Range<usize>, usize)> {
+        let (delete_before_chars, delete_after_chars) = delete_chars;
+        if block_idx >= self.blocks.len() || !self.blocks[block_idx].is_text_editable() {
+            return None;
+        }
+        let cur_text = &self.blocks[block_idx].text;
+        let clamp_boundary = |raw: usize| {
+            let mut b = raw.min(cur_text.len());
+            while b > 0 && !cur_text.is_char_boundary(b) {
+                b -= 1;
+            }
+            b
+        };
+        let lo = clamp_boundary(sel_range.start.min(sel_range.end));
+        let hi = clamp_boundary(sel_range.start.max(sel_range.end));
+
+        let before_chars: Vec<char> = cur_text[..lo].chars().collect();
+        let after_chars: Vec<char> = cur_text[hi..].chars().collect();
+        let keep_before = before_chars.len().saturating_sub(delete_before_chars);
+        let skip_after = delete_after_chars.min(after_chars.len());
+
+        let prefix: String = before_chars[..keep_before].iter().collect();
+        let suffix: String = after_chars[skip_after..].iter().collect();
+        let del_start_byte = prefix.len();
+        let del_end_byte = cur_text.len() - suffix.len();
+        if del_start_byte == del_end_byte && text.is_empty() {
+            return None;
+        }
+
+        let before = self.blocks.clone();
+        let uid = self.blocks[block_idx].uid;
+        let mut updated = String::with_capacity(prefix.len() + text.len() + suffix.len());
+        updated.push_str(&prefix);
+        updated.push_str(text);
+        updated.push_str(&suffix);
+        self.blocks[block_idx].text = updated;
+        self.record_mutation(before);
+        Some((uid, del_start_byte..del_end_byte, text.len()))
+    }
+
     pub fn press_enter(&mut self, block_idx: usize, byte_offset: usize) -> DocPos {
         if block_idx >= self.blocks.len() || self.blocks[block_idx].kind == BlockType::Table {
             return self.clamp_pos(DocPos::new(block_idx, byte_offset));
