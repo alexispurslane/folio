@@ -8,13 +8,13 @@ use std::collections::BTreeSet;
 /// Dwell hold duration (ms) before the perimeter rails and light paper veil appear.
 pub const WORDSTAR_DWELL_MS: u64 = 180;
 /// Upward neighbor parting pocket height (logical px) while perimeter rails are revealed.
-pub const WORDSTAR_PARTING_ABOVE_PX: f32 = 48.0;
+pub const WORDSTAR_PARTING_ABOVE_PX: f32 = 41.0;
 /// Downward neighbor parting height (logical px) when only the Blue selection verbs rail is shown.
-pub const WORDSTAR_PARTING_BELOW_SEL_ONLY_PX: f32 = 44.0;
+pub const WORDSTAR_PARTING_BELOW_SEL_ONLY_PX: f32 = 38.0;
 /// Base downward neighbor parting pocket height (logical px) for the lower rail + always-on deck.
-pub const WORDSTAR_PARTING_BELOW_BASE_PX: f32 = 94.0;
+pub const WORDSTAR_PARTING_BELOW_BASE_PX: f32 = 80.0;
 /// Extra downward parting height (logical px) when the blue Selection Verbs row is open.
-pub const WORDSTAR_PARTING_BELOW_SEL_EXTRA_PX: f32 = 42.0;
+pub const WORDSTAR_PARTING_BELOW_SEL_EXTRA_PX: f32 = 36.0;
 /// Subtle paper veil opacity on light paper themes.
 pub const WORDSTAR_PAPER_VEIL_ALPHA_LIGHT: f32 = 0.24;
 /// Subtle paper veil opacity on dark / OLED paper themes.

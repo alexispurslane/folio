@@ -564,11 +564,11 @@ fn wordstar_rails_fit_inside_unchanged_parting_pockets_without_overlap() {
         WORDSTAR_RAIL_RIGHT_ID, WORDSTAR_RAIL_SEL_ID, WORDSTAR_RAIL_TOP_ID,
     };
 
-    // Parting pocket budgets must stay unchanged so adjacent blocks are never pushed farther apart.
-    assert!((WORDSTAR_PARTING_ABOVE_PX - 48.0).abs() < f32::EPSILON);
-    assert!((WORDSTAR_PARTING_BELOW_SEL_ONLY_PX - 44.0).abs() < f32::EPSILON);
-    assert!((WORDSTAR_PARTING_BELOW_BASE_PX - 94.0).abs() < f32::EPSILON);
-    assert!((WORDSTAR_PARTING_BELOW_SEL_EXTRA_PX - 42.0).abs() < f32::EPSILON);
+    // Parting pocket budgets stay tightly matched to the scaled 33 px WordStar rails.
+    assert!((WORDSTAR_PARTING_ABOVE_PX - 41.0).abs() < f32::EPSILON);
+    assert!((WORDSTAR_PARTING_BELOW_SEL_ONLY_PX - 38.0).abs() < f32::EPSILON);
+    assert!((WORDSTAR_PARTING_BELOW_BASE_PX - 80.0).abs() < f32::EPSILON);
+    assert!((WORDSTAR_PARTING_BELOW_SEL_EXTRA_PX - 36.0).abs() < f32::EPSILON);
 
     let (_dir, mut app) = boot_wordstar_app();
     let pane = app.inspect_ui_state().focused_pane;
@@ -615,7 +615,7 @@ fn wordstar_rails_fit_inside_unchanged_parting_pockets_without_overlap() {
         .visible_bounds()
         .expect("deck bounds");
 
-    // Every single-row horizontal rail fits cleanly inside the 42 px single-row pocket.
+    // Every single-row horizontal rail fits cleanly inside the 36 px single-row pocket.
     for (name, r) in [
         ("top", top),
         ("lower", lower),
@@ -624,7 +624,7 @@ fn wordstar_rails_fit_inside_unchanged_parting_pockets_without_overlap() {
     ] {
         assert!(
             r.height <= WORDSTAR_PARTING_BELOW_SEL_ONLY_PX - 4.0,
-            "{name} rail height {} must fit inside the 40 px single-row budget",
+            "{name} rail height {} must fit inside the 34 px single-row budget",
             r.height
         );
         assert!(

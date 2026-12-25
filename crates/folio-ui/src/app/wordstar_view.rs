@@ -18,30 +18,30 @@ use iced::widget::{Id, Stack, button, column, container, opaque, row, space, sta
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 
 /// Target logical height of a single-row horizontal WordStar rail so every rail fits cleanly
-/// inside the unchanged `WORDSTAR_PARTING_*` pockets (`48 px` above, `44 px` sel-only,
-/// `94 px` base below, `136 px` base + sel below) without adding inter-block spacing.
-const RAIL_HEIGHT_PX: f32 = 39.0;
-/// Vertical stride (logical px) between stacked bottom rails (`39 px` rail + `3.5 px` gap).
-const RAIL_ROW_STRIDE_PX: f32 = 42.5;
+/// inside the `WORDSTAR_PARTING_*` pockets (`41 px` above, `38 px` sel-only, `80 px` base below,
+/// `116 px` base + sel below).
+const RAIL_HEIGHT_PX: f32 = 33.0;
+/// Vertical stride (logical px) between stacked bottom rails (`33 px` rail + `3.5 px` gap).
+const RAIL_ROW_STRIDE_PX: f32 = 36.5;
 /// Outer corner radius (logical px) of each WordStar rail card.
-const RAIL_OUTER_RADIUS_PX: f32 = 9.0;
-/// Uniform inset padding (logical px) around pills inside each WordStar rail card (`9 - 3 = 6`).
-const RAIL_INSET_PX: u16 = 3;
+const RAIL_OUTER_RADIUS_PX: f32 = 8.0;
+/// Uniform inset padding (logical px) around pills inside each WordStar rail card (`8 - 2 = 6`).
+const RAIL_INSET_PX: u16 = 2;
 /// Concentric inner pill corner radius (`RAIL_OUTER_RADIUS_PX - RAIL_INSET_PX`).
 const PILL_RADIUS_PX: f32 = 6.0;
 /// Keycap corner radius concentric with `PILL_RADIUS_PX` and its `2 px` top/bottom/left inset.
 const KEYCAP_RADIUS_PX: f32 = 4.0;
-/// Uniform keycap badge height (logical px) inside every rail button (`29 + 4 btn + 6 shell = 39`).
-const KEYCAP_HEIGHT_PX: f32 = 29.0;
+/// Uniform keycap badge height (logical px) inside every rail button (`25 + 4 btn + 4 shell = 33`).
+const KEYCAP_HEIGHT_PX: f32 = 25.0;
 /// Uniform square keycap width (logical px) for single-ASCII keycaps so skinny glyphs
 /// (`I`, `,`, `.`, `J`, `/`) match wide letters (`W`, `P`, `O`, `L`).
-const KEYCAP_SQUARE_WIDTH_PX: f32 = 29.0;
-/// Bold monospace keycap font size (logical px) — maximized inside `KEYCAP_HEIGHT_PX`.
-const KEYCAP_FONT_PX: f32 = 18.5;
-/// Medium-weight sans label font size (logical px) — maximized for legibility and single-row fit.
-const LABEL_FONT_PX: f32 = 18.0;
+const KEYCAP_SQUARE_WIDTH_PX: f32 = 25.0;
+/// Bold monospace keycap font size (logical px) inside `KEYCAP_HEIGHT_PX`.
+const KEYCAP_FONT_PX: f32 = 15.5;
+/// Medium-weight sans label font size (logical px) inside each rail pill.
+const LABEL_FONT_PX: f32 = 15.5;
 /// Inline format glyph and SVG icon size (logical px) inside the Blue Selection Verbs rail.
-const FORMAT_ICON_PX: f32 = 24.0;
+const FORMAT_ICON_PX: f32 = 20.0;
 
 struct HudRenderContext {
     palette: ThemePalette,
@@ -451,7 +451,7 @@ fn rail_button<'a>(
             top: 2.0,
             bottom: 2.0,
             left: 2.0,
-            right: 8.0,
+            right: 6.5,
         })
         .style(move |_, status| kit::concentric_pill_button_style(spec, status, p))
         .on_press(Message::WordStarSlot {
@@ -518,7 +518,7 @@ fn format_icon_pill<'a>(
         }
     };
     let inner = row![rail_keycap(slot.key_cap(), accent, active || fired, ctx), icon]
-        .spacing(6)
+        .spacing(5)
         .align_y(Alignment::Center);
     rail_button(slot, inner, accent, active, ctx)
 }
@@ -538,7 +538,7 @@ fn action_text_pill<'a>(
             .font(kit::ui_font_medium())
             .color(with_alpha(ctx.palette.ink, ctx.reveal)),
     ]
-    .spacing(6)
+    .spacing(5)
     .align_y(Alignment::Center);
     rail_button(slot, inner, accent, false, ctx)
 }
@@ -654,10 +654,10 @@ fn view_always_on_action_deck<'a>(ctx: &HudRenderContext) -> Element<'a, Message
         container(
             container(space::vertical())
                 .width(Length::Fixed(1.0))
-                .height(Length::Fixed(24.0))
+                .height(Length::Fixed(20.0))
                 .style(move |_| kit::flat_surface(divider_color)),
         )
-        .padding([0, 3]),
+        .padding([0, 2]),
         action_text_pill(WordStarSlot::BlockMoveUp, teal, ctx),
         action_text_pill(WordStarSlot::BlockMoveDown, teal, ctx),
         action_text_pill(WordStarSlot::BlockDuplicate, teal, ctx),
