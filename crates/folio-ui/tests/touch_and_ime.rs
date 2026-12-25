@@ -736,6 +736,12 @@ proptest! {
                 "fast flick {vel} must accelerate (got {g})"
             );
         }
+        // Shrunk PBT regression: speeds in (600, 601) must also accelerate strictly (no < 1^p dip).
+        let knee_plus = apply_flick_gain(-600.67633_f32);
+        prop_assert!(
+            knee_plus.abs() > 600.67633_f32,
+            "flick just above 600 px/s knee must strictly accelerate (got {knee_plus})"
+        );
 
         // 3. combine_kinetic_velocity boosts same-direction momentum and ignores opposite direction.
         if vel.abs() >= 150.0 && existing_vel.abs() >= 150.0 {

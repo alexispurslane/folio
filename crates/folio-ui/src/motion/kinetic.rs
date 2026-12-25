@@ -20,8 +20,8 @@ const TOUCH_FLING_MAX_STALE_MS: u64 = 100;
 pub const TOUCH_FLING_CHAIN_WINDOW_MS: u64 = 350;
 /// Speed threshold (px/s) below which flick velocity stays 1:1 linear for fine reading adjustments.
 const FLICK_GAIN_LINEAR_KNEE_PX_PER_SEC: f32 = 600.0;
-/// Mild super-linear exponent applied above `FLICK_GAIN_LINEAR_KNEE_PX_PER_SEC`.
-const FLICK_GAIN_EXPONENT: f32 = 1.18;
+/// Dimensionless super-linear exponent applied to `(abs / knee)` above `600 px/s`.
+const FLICK_GAIN_EXPONENT: f32 = 1.38;
 /// Fraction of interrupted same-direction coast velocity carried into a consecutive flick.
 const CONSECUTIVE_FLICK_CARRY_RATIO: f32 = 0.85;
 /// Fixed ring-buffer capacity for recent `(timestamp, y)` touch samples (zero heap allocation).
@@ -184,7 +184,7 @@ pub fn apply_flick_gain(raw_vel_px_per_sec: f32) -> f32 {
         abs
     } else {
         FLICK_GAIN_LINEAR_KNEE_PX_PER_SEC
-            + (abs - FLICK_GAIN_LINEAR_KNEE_PX_PER_SEC).powf(FLICK_GAIN_EXPONENT)
+            * (abs / FLICK_GAIN_LINEAR_KNEE_PX_PER_SEC).powf(FLICK_GAIN_EXPONENT)
     };
     (raw_vel_px_per_sec.signum() * boosted).clamp(
         -TOUCH_FLING_MAX_VELOCITY_PX_PER_SEC,
