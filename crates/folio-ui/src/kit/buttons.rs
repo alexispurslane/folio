@@ -319,6 +319,54 @@ pub fn chrome_toggle_style(active: bool, status: button::Status, p: ThemePalette
     )
 }
 
+/// Resting state of a borderless concentric pill inside a [`super::pill_card`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConcentricPillState {
+    Idle,
+    /// Recently fired or softly emphasized slot (whisper tonal wash at rest).
+    Highlighted,
+    /// Active toggle whose inner keycap/icon carries the primary active state.
+    Active,
+}
+
+/// Visual spec for [`concentric_pill_button_style`].
+#[derive(Debug, Clone, Copy)]
+pub struct ConcentricPillStyleSpec {
+    pub accent: [f32; 4],
+    pub alpha: f32,
+    pub radius: f32,
+    pub state: ConcentricPillState,
+}
+
+/// Borderless concentric pill button style matching Folio's tab pill language (`width: 0.0`,
+/// exact concentric corner radius, soft tonal hover/press washes, and zero inner border).
+pub fn concentric_pill_button_style(
+    spec: ConcentricPillStyleSpec,
+    status: button::Status,
+    p: ThemePalette,
+) -> button::Style {
+    let alpha = spec.alpha.clamp(0.0, 1.0);
+    let dark = is_dark_palette(p);
+    let bg_alpha = match status {
+        button::Status::Pressed => if dark { 0.24 } else { 0.20 },
+        button::Status::Hovered => if dark { 0.16 } else { 0.13 },
+        _ => match spec.state {
+            ConcentricPillState::Highlighted => if dark { 0.10 } else { 0.07 },
+            ConcentricPillState::Active | ConcentricPillState::Idle => 0.0,
+        },
+    };
+    button::Style {
+        background: (bg_alpha > 0.0).then(|| Background::Color(rgba_alpha(spec.accent, bg_alpha * alpha))),
+        text_color: rgba_alpha(p.ink, alpha),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: spec.radius.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
 /// Borderless style for tab and picker toggles with soft `p.selection` tint when active.
 pub fn tab_toggle_style(active: bool, status: button::Status, p: ThemePalette) -> button::Style {
     if matches!(status, button::Status::Disabled) {

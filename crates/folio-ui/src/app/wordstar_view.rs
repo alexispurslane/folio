@@ -7,7 +7,6 @@ use super::{FolioApp, Message};
 use crate::doc_widget::UnclampedPin;
 use crate::icons;
 use crate::kit;
-use crate::render_list::flash_yellow_color;
 use crate::theme::ThemePalette;
 use crate::wordstar_grammar::{
     WORDSTAR_HUD_RAILS_ID, WORDSTAR_PAPER_VEIL_ALPHA_DARK, WORDSTAR_PAPER_VEIL_ALPHA_LIGHT,
@@ -16,7 +15,7 @@ use crate::wordstar_grammar::{
 };
 use folio_core::{ActiveInlineFormats, InlineFormatKind, KeymapMode};
 use iced::widget::{Id, Stack, button, column, container, opaque, row, space, stack, text};
-use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Vector};
+use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 
 /// Target logical height of a single-row horizontal WordStar rail so every rail fits cleanly
 /// inside the unchanged `WORDSTAR_PARTING_*` pockets (`48 px` above, `44 px` sel-only,
@@ -24,6 +23,14 @@ use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Vector
 const RAIL_HEIGHT_PX: f32 = 39.0;
 /// Vertical stride (logical px) between stacked bottom rails (`39 px` rail + `3.5 px` gap).
 const RAIL_ROW_STRIDE_PX: f32 = 42.5;
+/// Outer corner radius (logical px) of each WordStar rail card.
+const RAIL_OUTER_RADIUS_PX: f32 = 9.0;
+/// Uniform inset padding (logical px) around pills inside each WordStar rail card (`9 - 3 = 6`).
+const RAIL_INSET_PX: u16 = 3;
+/// Concentric inner pill corner radius (`RAIL_OUTER_RADIUS_PX - RAIL_INSET_PX`).
+const PILL_RADIUS_PX: f32 = 6.0;
+/// Keycap corner radius concentric with `PILL_RADIUS_PX` and its `2 px` top/bottom/left inset.
+const KEYCAP_RADIUS_PX: f32 = 4.0;
 /// Uniform keycap badge height (logical px) inside every rail button (`29 + 4 btn + 6 shell = 39`).
 const KEYCAP_HEIGHT_PX: f32 = 29.0;
 /// Uniform square keycap width (logical px) for single-ASCII keycaps so skinny glyphs
@@ -404,25 +411,16 @@ fn rail_shell<'a>(
     p: ThemePalette,
     alpha: f32,
 ) -> Element<'a, Message> {
-    let bg = with_alpha(p.chrome_bg, 0.96 * alpha);
-    let border = with_alpha(accent, 0.45 * alpha);
-    container(content)
-        .padding([3, 5])
-        .style(move |_| container::Style {
-            background: Some(Background::Color(bg)),
-            border: Border {
-                color: border,
-                width: 1.0,
-                radius: 9.0.into(),
-            },
-            shadow: Shadow {
-                color: Color::from_rgba(0.0, 0.0, 0.0, if p.is_dark() { 0.34 } else { 0.10 } * alpha),
-                offset: Vector::new(0.0, 2.0),
-                blur_radius: 10.0,
-            },
-            ..container::Style::default()
-        })
-        .into()
+    kit::pill_card(
+        content,
+        kit::PillCardSpec {
+            accent,
+            alpha,
+            outer_radius: RAIL_OUTER_RADIUS_PX,
+            inset_px: RAIL_INSET_PX,
+        },
+        p,
+    )
 }
 
 fn rail_button<'a>(
@@ -433,37 +431,29 @@ fn rail_button<'a>(
     ctx: &HudRenderContext,
 ) -> Element<'a, Message> {
     let p = ctx.palette;
-    let alpha = ctx.reveal;
     let select = ctx.select_mode;
     let fired = ctx.last_fired == Some(slot);
+    let state = if fired {
+        kit::ConcentricPillState::Highlighted
+    } else if active {
+        kit::ConcentricPillState::Active
+    } else {
+        kit::ConcentricPillState::Idle
+    };
+    let spec = kit::ConcentricPillStyleSpec {
+        accent,
+        alpha: ctx.reveal,
+        radius: PILL_RADIUS_PX,
+        state,
+    };
     let btn = button(content)
-        .padding([2, 7])
-        .style(move |_, status| {
-            let hover_bg = match status {
-                button::Status::Hovered => Some(Background::Color(with_alpha(accent, 0.20 * alpha))),
-                button::Status::Pressed => Some(Background::Color(with_alpha(accent, 0.32 * alpha))),
-                _ if fired => Some(Background::Color(with_alpha(
-                    flash_yellow_color(&p),
-                    0.35 * alpha,
-                ))),
-                _ if active => Some(Background::Color(with_alpha(accent, 0.16 * alpha))),
-                _ => None,
-            };
-            button::Style {
-                background: hover_bg,
-                text_color: with_alpha(p.ink, alpha),
-                border: Border {
-                    color: if active || matches!(status, button::Status::Hovered) {
-                        with_alpha(accent, 0.42 * alpha)
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                    width: 1.0,
-                    radius: 6.0.into(),
-                },
-                ..button::Style::default()
-            }
+        .padding(Padding {
+            top: 2.0,
+            bottom: 2.0,
+            left: 2.0,
+            right: 8.0,
         })
+        .style(move |_, status| kit::concentric_pill_button_style(spec, status, p))
         .on_press(Message::WordStarSlot {
             slot,
             select,
@@ -475,33 +465,25 @@ fn rail_button<'a>(
     }
 }
 
-fn keycap_badge<'a>(cap: &'static str, accent: [f32; 4], alpha: f32) -> Element<'a, Message> {
-    let badge = container(
-        text(cap)
-            .size(KEYCAP_FONT_PX)
-            .line_height(1.1)
-            .font(kit::ui_font_mono_bold())
-            .color(with_alpha(accent, alpha)),
-    )
-    .height(Length::Fixed(KEYCAP_HEIGHT_PX))
-    .center_y(Length::Fixed(KEYCAP_HEIGHT_PX))
-    .style(move |_| container::Style {
-        background: Some(Background::Color(with_alpha(accent, 0.16 * alpha))),
-        border: Border {
-            color: with_alpha(accent, 0.38 * alpha),
-            width: 1.0,
-            radius: 5.0.into(),
+fn rail_keycap<'a>(
+    cap: &'static str,
+    accent: [f32; 4],
+    inverted: bool,
+    ctx: &HudRenderContext,
+) -> Element<'a, Message> {
+    kit::keycap_badge(
+        cap,
+        kit::KeycapBadgeSpec {
+            accent,
+            alpha: ctx.reveal,
+            font_size: KEYCAP_FONT_PX,
+            height: KEYCAP_HEIGHT_PX,
+            square_width: KEYCAP_SQUARE_WIDTH_PX,
+            radius: KEYCAP_RADIUS_PX,
+            inverted,
         },
-        ..container::Style::default()
-    });
-    if cap.is_ascii() && cap.len() == 1 {
-        badge
-            .width(Length::Fixed(KEYCAP_SQUARE_WIDTH_PX))
-            .center_x(Length::Fixed(KEYCAP_SQUARE_WIDTH_PX))
-            .into()
-    } else {
-        badge.padding([0, 6]).into()
-    }
+        ctx.palette,
+    )
 }
 
 fn motion_pill<'a>(slot: WordStarSlot, ctx: &HudRenderContext) -> Element<'a, Message> {
@@ -520,6 +502,7 @@ fn format_icon_pill<'a>(
     ctx: &HudRenderContext,
 ) -> Element<'a, Message> {
     let accent = ctx.palette.accent;
+    let fired = ctx.last_fired == Some(slot);
     let icon_rgb = if active { accent } else { ctx.palette.ink };
     let icon_rgba = [
         icon_rgb[0],
@@ -534,8 +517,8 @@ fn format_icon_pill<'a>(
                 .into()
         }
     };
-    let inner = row![keycap_badge(slot.key_cap(), accent, ctx.reveal), icon]
-        .spacing(5)
+    let inner = row![rail_keycap(slot.key_cap(), accent, active || fired, ctx), icon]
+        .spacing(6)
         .align_y(Alignment::Center);
     rail_button(slot, inner, accent, active, ctx)
 }
@@ -546,15 +529,16 @@ fn action_text_pill<'a>(
     ctx: &HudRenderContext,
 ) -> Element<'a, Message> {
     let label = slot.label(ctx.select_mode, ctx.selected_block_count);
+    let fired = ctx.last_fired == Some(slot);
     let inner = row![
-        keycap_badge(slot.key_cap(), accent, ctx.reveal),
+        rail_keycap(slot.key_cap(), accent, fired, ctx),
         text(label)
             .size(LABEL_FONT_PX)
             .line_height(1.1)
             .font(kit::ui_font_medium())
             .color(with_alpha(ctx.palette.ink, ctx.reveal)),
     ]
-    .spacing(5)
+    .spacing(6)
     .align_y(Alignment::Center);
     rail_button(slot, inner, accent, false, ctx)
 }
@@ -565,7 +549,7 @@ fn view_top_motion_rail<'a>(ctx: &HudRenderContext) -> Element<'a, Message> {
     } else {
         motion_amber(ctx.palette)
     };
-    let mut r = row![].spacing(4).align_y(Alignment::Center);
+    let mut r = row![].spacing(2).align_y(Alignment::Center);
     if ctx.ring == WordStarRingMode::Extended {
         r = r.push(motion_pill(WordStarSlot::SentencePrev, ctx));
     }
@@ -582,7 +566,7 @@ fn view_side_motion_rail<'a>(ctx: &HudRenderContext, left: bool) -> Element<'a, 
     } else {
         motion_amber(ctx.palette)
     };
-    let mut c = column![].spacing(3).align_x(Alignment::Center);
+    let mut c = column![].spacing(2).align_x(Alignment::Start);
     if left {
         if ctx.ring == WordStarRingMode::Extended {
             c = c.push(motion_pill(WordStarSlot::WordLeft, ctx));
@@ -603,7 +587,7 @@ fn view_lower_motion_rail<'a>(ctx: &HudRenderContext) -> Element<'a, Message> {
     } else {
         motion_amber(ctx.palette)
     };
-    let mut lower_motion = row![].spacing(4).align_y(Alignment::Center);
+    let mut lower_motion = row![].spacing(2).align_y(Alignment::Center);
     if ctx.ring == WordStarRingMode::Extended {
         lower_motion = lower_motion.push(motion_pill(WordStarSlot::SentenceNext, ctx));
     }
@@ -650,7 +634,7 @@ fn view_selection_verbs_rail<'a>(ctx: &HudRenderContext) -> Element<'a, Message>
         action_text_pill(WordStarSlot::SelCopy, sel_accent, ctx),
         action_text_pill(WordStarSlot::SelCut, sel_accent, ctx),
     ]
-    .spacing(3)
+    .spacing(2)
     .align_y(Alignment::Center);
     rail_shell(sel_row, sel_accent, ctx.palette, ctx.reveal)
 }
@@ -667,16 +651,19 @@ fn view_always_on_action_deck<'a>(ctx: &HudRenderContext) -> Element<'a, Message
         action_text_pill(WordStarSlot::EditPaste, teal, ctx),
         action_text_pill(WordStarSlot::EditUndo, teal, ctx),
         action_text_pill(WordStarSlot::EditRedo, teal, ctx),
-        container(space::vertical())
-            .width(Length::Fixed(1.0))
-            .height(Length::Fixed(24.0))
-            .style(move |_| kit::flat_surface(divider_color)),
+        container(
+            container(space::vertical())
+                .width(Length::Fixed(1.0))
+                .height(Length::Fixed(24.0))
+                .style(move |_| kit::flat_surface(divider_color)),
+        )
+        .padding([0, 3]),
         action_text_pill(WordStarSlot::BlockMoveUp, teal, ctx),
         action_text_pill(WordStarSlot::BlockMoveDown, teal, ctx),
         action_text_pill(WordStarSlot::BlockDuplicate, teal, ctx),
         action_text_pill(WordStarSlot::BlockTurnInto, teal, ctx),
     ]
-    .spacing(3)
+    .spacing(2)
     .align_y(Alignment::Center);
     rail_shell(always_on, teal, ctx.palette, ctx.reveal)
 }

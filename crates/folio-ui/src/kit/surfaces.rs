@@ -1,6 +1,6 @@
 //! Surface styles, hairline dividers, semantic badges, and multi-topic form sections.
 
-use super::{is_dark_palette, rgba, rgba_alpha, ui_font_semibold};
+use super::{is_dark_palette, rgba, rgba_alpha, ui_font_mono_bold, ui_font_semibold};
 use crate::theme::ThemePalette;
 use iced::widget::{column, container, row, space, text};
 use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Vector};
@@ -113,6 +113,119 @@ pub fn faint_seam_h<'a, Message: 'a>(p: ThemePalette) -> Element<'a, Message> {
 /// Soft borderless fill for the active tab pill in the unified top bar.
 pub fn active_tab_pill_bg(p: ThemePalette) -> Color {
     rgba_alpha(p.ink, if is_dark_palette(p) { 0.085 } else { 0.055 })
+}
+
+/// Geometry and accent configuration for a floating rail card hosting concentric borderless pills.
+#[derive(Debug, Clone, Copy)]
+pub struct PillCardSpec {
+    pub accent: [f32; 4],
+    pub alpha: f32,
+    pub outer_radius: f32,
+    pub inset_px: u16,
+}
+
+impl PillCardSpec {
+    /// Exact concentric corner radius (`outer_radius - inset_px`) for inner pills inside this card.
+    #[must_use]
+    pub fn inner_radius(self) -> f32 {
+        (self.outer_radius - f32::from(self.inset_px)).max(0.0)
+    }
+}
+
+/// Floating pill rail card with uniform inset padding, translucent chrome background, accent
+/// hairline border, and theme-aware shadow. Pairs with [`super::concentric_pill_button_style`].
+pub fn pill_card<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    spec: PillCardSpec,
+    p: ThemePalette,
+) -> Element<'a, Message> {
+    let alpha = spec.alpha.clamp(0.0, 1.0);
+    let bg = rgba_alpha(p.chrome_bg, 0.96 * alpha);
+    let border = rgba_alpha(spec.accent, 0.45 * alpha);
+    let shadow_alpha = if is_dark_palette(p) { 0.34 } else { 0.10 } * alpha;
+    container(content)
+        .padding(spec.inset_px)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(bg)),
+            border: Border {
+                color: border,
+                width: 1.0,
+                radius: spec.outer_radius.into(),
+            },
+            shadow: Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, shadow_alpha),
+                offset: Vector::new(0.0, 2.0),
+                blur_radius: 10.0,
+            },
+            ..container::Style::default()
+        })
+        .into()
+}
+
+/// Configuration for a physical keycap badge rendered inside command rails and shortcut strips.
+#[derive(Debug, Clone, Copy)]
+pub struct KeycapBadgeSpec {
+    pub accent: [f32; 4],
+    pub alpha: f32,
+    pub font_size: f32,
+    pub height: f32,
+    pub square_width: f32,
+    pub radius: f32,
+    /// When `true`, fills the keycap solid with `accent` and WCAG-contrasting inverted glyph ink
+    /// to signify an active toggle or last-used command without adding an extra nested highlight box.
+    pub inverted: bool,
+}
+
+/// Crisp bold-monospace keycap badge (`square_width x height` for single-ASCII keys, padded for
+/// wider symbols like `⌫`) with resting tinted and solid-inverted states.
+pub fn keycap_badge<'a, Message: 'a>(
+    cap: &'static str,
+    spec: KeycapBadgeSpec,
+    p: ThemePalette,
+) -> Element<'a, Message> {
+    let alpha = spec.alpha.clamp(0.0, 1.0);
+    let opaque_accent = [spec.accent[0], spec.accent[1], spec.accent[2], 1.0];
+    let fg = if spec.inverted {
+        rgba_alpha(p.contrasting_ink(opaque_accent), alpha)
+    } else {
+        rgba_alpha(spec.accent, alpha)
+    };
+    let bg = if spec.inverted {
+        rgba_alpha(spec.accent, alpha)
+    } else {
+        rgba_alpha(spec.accent, 0.15 * alpha)
+    };
+    let border_col = if spec.inverted {
+        rgba_alpha(spec.accent, alpha)
+    } else {
+        rgba_alpha(spec.accent, 0.36 * alpha)
+    };
+    let badge = container(
+        text(cap)
+            .size(spec.font_size)
+            .line_height(1.1)
+            .font(ui_font_mono_bold())
+            .color(fg),
+    )
+    .height(Length::Fixed(spec.height))
+    .center_y(Length::Fixed(spec.height))
+    .style(move |_| container::Style {
+        background: Some(Background::Color(bg)),
+        border: Border {
+            color: border_col,
+            width: 1.0,
+            radius: spec.radius.into(),
+        },
+        ..container::Style::default()
+    });
+    if cap.is_ascii() && cap.len() == 1 {
+        badge
+            .width(Length::Fixed(spec.square_width))
+            .center_x(Length::Fixed(spec.square_width))
+            .into()
+    } else {
+        badge.padding([0, 6]).into()
+    }
 }
 
 // =========================================================================
