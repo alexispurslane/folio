@@ -264,6 +264,7 @@ static UIViewController * _Nullable folio_top_presenter(UIWindow * _Nullable win
 @property (nonatomic, weak, nullable) UIView *hostWinitView;
 @property (nonatomic, copy, nullable) void (^onRequestRedraw)(void);
 @property (nonatomic, assign) int32_t imePurpose;
+@property (nonatomic, assign) BOOL darkTheme;
 
 @property (nullable, nonatomic, weak) id<UITextInputDelegate> inputDelegate;
 @property (nullable, nonatomic, copy) NSDictionary<NSAttributedStringKey, id> *markedTextStyle;
@@ -699,6 +700,10 @@ static UIViewController * _Nullable folio_top_presenter(UIWindow * _Nullable win
     return UITextSmartQuotesTypeNo;
 }
 
+- (UIKeyboardAppearance)keyboardAppearance {
+    return self.darkTheme ? UIKeyboardAppearanceDark : UIKeyboardAppearanceLight;
+}
+
 - (UITextSmartDashesType)smartDashesType {
     return UITextSmartDashesTypeNo;
 }
@@ -1118,6 +1123,7 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
 - (FolioTextInputView *)ensureTextInputView {
     if (_textInputView == nil) {
         _textInputView = [[FolioTextInputView alloc] initWithFrame:_desiredCaretRect];
+        _textInputView.darkTheme = _cachedThemeIsDark;
         __weak typeof(self) weakSelf = self;
         _textInputView.onRequestRedraw = ^{
             [weakSelf triggerRedraw];
@@ -1441,6 +1447,13 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
     _attachedWindow.overrideUserInterfaceStyle = _cachedThemeIsDark
         ? UIUserInterfaceStyleDark
         : UIUserInterfaceStyleLight;
+    if (_textInputView != nil) {
+        BOOL changed = (_textInputView.darkTheme != _cachedThemeIsDark);
+        _textInputView.darkTheme = _cachedThemeIsDark;
+        if (changed && [_textInputView isFirstResponder]) {
+            [_textInputView reloadInputViews];
+        }
+    }
     if (_cachedThemeBg != nil) {
         _attachedWindow.backgroundColor = _cachedThemeBg;
         if (_winitView != nil) {

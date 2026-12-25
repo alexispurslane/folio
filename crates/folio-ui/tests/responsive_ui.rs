@@ -1013,15 +1013,29 @@ proptest! {
             content_indent_x: 0.0,
             content_top_pad_y: 0.0,
         };
-        let pill = Size::new(68.0, 30.0);
+        let pill = Size::new(68.0, 28.0);
         let pos = compute_active_block_handle_pos(br, Size::new(vp_w, vp_h), pill);
         prop_assert!(pos.x.is_finite() && pos.y.is_finite());
         prop_assert!(pos.x >= 0.0 && pos.x + pill.width <= vp_w + 0.5);
         prop_assert!(pos.y >= 0.0 && pos.y + pill.height <= vp_h + 0.5);
+        let expected_right = (br.x + br.width - pill.width).clamp(4.0, (vp_w - pill.width - 4.0).max(4.0));
+        prop_assert!(
+            (pos.x - expected_right).abs() <= 0.5,
+            "pill must right-align to active block (got x={}, expected {})",
+            pos.x,
+            expected_right
+        );
         if br.y >= pill.height + 4.0 && br.y <= vp_h - 4.0 {
             prop_assert!(
                 pos.y + pill.height <= br.y + 0.5,
                 "when room exists above the active block (br.y={}), pill must sit above it (pos.y={})",
+                br.y,
+                pos.y
+            );
+        } else if br.y >= 12.0 && br.y <= vp_h - 4.0 {
+            prop_assert!(
+                pos.y <= 4.0,
+                "top-of-document block (br.y={}) must tuck pill into top margin instead of covering block 1 (pos.y={})",
                 br.y,
                 pos.y
             );

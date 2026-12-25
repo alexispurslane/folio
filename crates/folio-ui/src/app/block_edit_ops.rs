@@ -575,9 +575,9 @@ impl FolioApp {
     }
 
     /// Focuses a popover filter input on desktop pointers, while leaving it unfocused on touch
-    /// screens so the soft keyboard does not jump over newly opened block menus or pickers.
+    /// screens and mobile targets so the soft keyboard does not cover newly opened popovers.
     fn focus_popup_input_for_pointer(&mut self, id: &'static str) -> Task<Message> {
-        if self.input.last_input_was_touch {
+        if self.input.last_input_was_touch || crate::platform::uses_virtual_ime() {
             Task::none()
         } else {
             self.focus_popup_input(id)

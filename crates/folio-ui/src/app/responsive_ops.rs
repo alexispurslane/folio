@@ -41,14 +41,17 @@ pub const SETTINGS_BACK_BUTTON_ID: &str = "settings-back";
 pub const ACTIVE_BLOCK_HANDLE_PILL_ID: &str = "active-block-handle-pill";
 
 /// Logical dimensions `(width, height)` of the floating active-block handle pill (`⋮⋮ | +`).
-pub(super) const ACTIVE_BLOCK_HANDLE_PILL_SIZE: Size = Size::new(68.0, 30.0);
+pub(super) const ACTIVE_BLOCK_HANDLE_PILL_SIZE: Size = Size::new(68.0, 28.0);
 
 /// Computes pane-local `(x, y)` for the hover-free active-block floating handle pill.
 ///
-/// Prefers floating directly above the active block (`br.y - pill.height - 4 px`) when room
-/// exists above it, tucks neatly below top-edge blocks when space exists beneath them, and falls
-/// back to the active block's top-right corner for tall blocks spanning the viewport. Always
-/// clamps to finite coordinates keeping the entire pill inside `[0..viewport.width, 0..viewport.height]`.
+/// Right-aligns the pill with the active block (`br.x + br.width - pill.width`) so the left
+/// reading margin and blinking caret stay unobstructed and the pill tucks cleanly over ragged
+/// right whitespace. Prefers floating directly above the active block (`br.y - pill.height - 4 px`)
+/// when room exists above it, sits in the top padding (`y = 2 px`) for top-of-document blocks
+/// (`br.y >= 12 px`), tucks below scrolled-past-top blocks when space exists beneath them, and
+/// falls back to the top-right corner for tall blocks spanning the viewport. Always clamps to
+/// finite coordinates keeping the entire pill inside `[0..viewport.width, 0..viewport.height]`.
 #[must_use]
 pub fn compute_active_block_handle_pos(
     br: crate::render_list::VisibleBlockRect,
@@ -93,13 +96,24 @@ pub fn compute_active_block_handle_pos(
     } else {
         0.0
     };
+    let content_top = br_y
+        + if br.content_top_pad_y.is_finite() {
+            br.content_top_pad_y.max(0.0)
+        } else {
+            0.0
+        };
 
-    let (raw_x, raw_y) = if br_y >= ph + GAP && br_y <= vp_h - GAP {
-        (br_x, br_y - ph - GAP)
+    let raw_x = br_x + br_w - pw;
+    let raw_y = if br_y >= ph + GAP && br_y <= vp_h - GAP {
+        br_y - ph - GAP
+    } else if content_top >= ph + GAP && br_y <= vp_h - GAP {
+        content_top - ph - GAP
+    } else if br_y >= 12.0 && br_y <= vp_h - GAP {
+        2.0_f32.min(max_y)
     } else if br_y + br_h + GAP + ph <= vp_h {
-        (br_x, (br_y + br_h + GAP).max(GAP))
+        (br_y + br_h + GAP).max(GAP)
     } else {
-        (br_x + br_w - pw, GAP.min(max_y))
+        GAP.min(max_y)
     };
 
     iced::Point::new(raw_x.clamp(min_x, max_x_in), raw_y.clamp(0.0, max_y))
