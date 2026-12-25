@@ -568,13 +568,19 @@ impl FolioApp {
             return focus_task;
         };
         let doc_id = tab_entry.doc_id;
-        if let Some(tab) = self.tab_models.get_mut(&tab_entry.tab_id) {
+        let mutated = if let Some(tab) = self.tab_models.get_mut(&tab_entry.tab_id) {
             let doc_handle = tab.doc.clone();
             doc_handle.edit(EditOrigin::User, |doc| {
+                let prev_ver = doc.version();
                 tab.session.yank_from_kill_ring(doc, ring_index);
-            });
+                doc.version() != prev_ver
+            })
+        } else {
+            false
+        };
+        if mutated {
+            self.mark_document_dirty(doc_id);
         }
-        self.mark_document_dirty(doc_id);
         focus_task
     }
 }

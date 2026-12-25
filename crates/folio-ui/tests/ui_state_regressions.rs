@@ -7914,3 +7914,63 @@ fn save_as_prunes_external_disk_conflict_on_previous_path() {
         app.external_disk_conflicts()
     );
 }
+
+#[test]
+fn saving_unchanged_entity_in_edit_modal_does_not_mark_clean_or_autosaved_document_dirty() {
+    use folio_core::TabSaveState;
+    use folio_ui::app::EntitiesInspectorAction;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let entities_path = tmp.path().join("entities.md");
+    fs::write(
+        &entities_path,
+        "<!-- folio:block character -->\nVALEN\n\nMeet [[Captain Mara]] at dusk.\n",
+    )
+    .expect("write doc");
+
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![entities_path.clone()]);
+    app.flush_background_workers_sync();
+    assert_eq!(app.active_doc_save_state(), TabSaveState::Clean);
+
+    // 1. Opening Edit Entity on an implicit Character and clicking Save without changes keeps Clean.
+    let _ = app.update(Message::EntitiesInspector(
+        EntitiesInspectorAction::OpenEdit("VALEN".to_owned()),
+    ));
+    let _ = app.update(Message::EntitiesInspector(
+        EntitiesInspectorAction::SaveEntity,
+    ));
+    assert_eq!(
+        app.active_doc_save_state(),
+        TabSaveState::Clean,
+        "saving an unchanged implicit Character in EditEntity must keep a Clean document Clean"
+    );
+
+    // 2. Adding an explicit metadata entity with an alias marks Dirty, saving cleans it, and
+    //    re-saving the identical metadata entity without changes keeps Clean.
+    let _ = app.update(Message::EntitiesInspector(EntitiesInspectorAction::OpenAdd));
+    let _ = app.update(Message::EntitiesInspector(
+        EntitiesInspectorAction::NameChanged("Captain Mara".to_owned()),
+    ));
+    let _ = app.update(Message::EntitiesInspector(
+        EntitiesInspectorAction::AliasesChanged("Cap".to_owned()),
+    ));
+    let _ = app.update(Message::EntitiesInspector(
+        EntitiesInspectorAction::SaveEntity,
+    ));
+    assert_eq!(app.active_doc_save_state(), TabSaveState::Dirty);
+    app.save_active_document_to_path(entities_path)
+        .expect("save entities.md");
+    assert_eq!(app.active_doc_save_state(), TabSaveState::Clean);
+
+    let _ = app.update(Message::EntitiesInspector(
+        EntitiesInspectorAction::OpenEdit("Captain Mara".to_owned()),
+    ));
+    let _ = app.update(Message::EntitiesInspector(
+        EntitiesInspectorAction::SaveEntity,
+    ));
+    assert_eq!(
+        app.active_doc_save_state(),
+        TabSaveState::Clean,
+        "saving an unchanged DocumentMetadata entity in EditEntity must not mark the document Dirty"
+    );
+}

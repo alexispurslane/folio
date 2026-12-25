@@ -741,19 +741,26 @@ impl FolioApp {
         };
 
         let edit_count = replacements.len();
-        if !replacements.is_empty() || next_meta.is_some() {
+        let mutated = if !replacements.is_empty() || next_meta.is_some() {
             doc_handle.edit(EditOrigin::User, |doc| {
+                let prev_ver = doc.version();
                 let out = doc.apply_text_replacements_and_upsert_metadata(
                     replacements,
                     next_meta,
                     tab.session.cursor,
                 );
-                tab.session.cursor = out.new_cursor;
-                tab.session.clear_selection();
-                tab.session.reset_kill_yank_chain();
-                tab.active_word_ghost = None;
-            });
-        }
+                let changed = doc.version() != prev_ver;
+                if changed {
+                    tab.session.cursor = out.new_cursor;
+                    tab.session.clear_selection();
+                    tab.session.reset_kill_yank_chain();
+                    tab.active_word_ghost = None;
+                }
+                changed
+            })
+        } else {
+            false
+        };
 
         if let Some(old_name) = old_canonical
             && is_rename
@@ -769,9 +776,11 @@ impl FolioApp {
         }
 
         self.entities_inspector.selected_entity = Some(new_name.clone());
-        self.sync_metadata_editors_for_doc(doc_id);
-        self.mark_document_dirty(doc_id);
-        self.refresh_entity_occurrences_cache();
+        if mutated {
+            self.sync_metadata_editors_for_doc(doc_id);
+            self.mark_document_dirty(doc_id);
+            self.refresh_entity_occurrences_cache();
+        }
         self.status_toast = if let Some(old) = old_canonical
             && is_rename
         {

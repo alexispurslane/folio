@@ -774,10 +774,20 @@ fn regression_shrunk_512_stress_smart_quote_divider_and_prefix_shortcut_search_f
         SwarmProfile::TilingHeavy,
         4,
         &unicode_emdash_enter_trace,
-        (&done, &acts, &cov, start, (FIXTURES.len() + 4) as u32),
+        (&done, &acts, &cov, start, (FIXTURES.len() + 3) as u32),
     );
+}
 
-    // 4. Shrunk 512-case counterexample from pbt_l1_screenplay_heavy:
+#[test]
+fn regression_shrunk_512_stress_screenplay_entity_autocomplete_and_noop_save() {
+    use actions::{BlockOffsetPos, EmacsChord};
+
+    let done = AtomicUsize::new(0);
+    let acts = AtomicUsize::new(0);
+    let cov = ActionCoverage::default();
+    let start = Instant::now();
+
+    // 1. Shrunk 512-case counterexample from pbt_l1_screenplay_heavy:
     //    When an existing entity contains `name` as a prefix/substring (such as `"VALEN[@ARIST"`
     //    containing `"Valen"`), `CreateEntityViaAutocomplete` must offset past the existing entity
     //    rows to the trailing `"Create as <Category>"` rows (`insert_text == "[[Valen]]"`).
@@ -844,6 +854,36 @@ fn regression_shrunk_512_stress_smart_quote_divider_and_prefix_shortcut_search_f
         SwarmProfile::ScreenplayHeavy,
         1,
         &create_entity_substring_collision_trace,
-        (&done, &acts, &cov, start, (FIXTURES.len() + 4) as u32),
+        (&done, &acts, &cov, start, 3),
+    );
+
+    // 2. Shrunk 512-case counterexample from pbt_l1_screenplay_heavy:
+    //    Re-saving an unchanged entity via EditOrAddEntity after autosave must preserve
+    //    TabSaveState::Autosaved instead of falsely flipping the tab back to Dirty.
+    let noop_entity_save_after_autosave_trace = vec![
+        UiAction::NewTab,
+        UiAction::EditOrAddEntity {
+            target_seed: 0,
+            new_name_seed: 4,
+            category_idx: 0,
+            alias_seed: Some(0),
+            case_sensitive: false,
+            include_prose: false,
+        },
+        UiAction::AdvanceClockMs(800),
+        UiAction::EditOrAddEntity {
+            target_seed: 0,
+            new_name_seed: 4,
+            category_idx: 0,
+            alias_seed: Some(0),
+            case_sensitive: false,
+            include_prose: false,
+        },
+    ];
+    run_swarm_trace(
+        SwarmProfile::ScreenplayHeavy,
+        1,
+        &noop_entity_save_after_autosave_trace,
+        (&done, &acts, &cov, start, 3),
     );
 }
