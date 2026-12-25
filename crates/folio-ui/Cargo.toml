@@ -35,8 +35,16 @@ iced.workspace = true
 iced_wgpu = "0.14"
 notify.workspace = true
 reqwest.workspace = true
-rfd.workspace = true
 tokio.workspace = true
+
+[target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "android"), not(target_os = "ios")))'.dependencies]
+rfd.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6", features = ["native-activity"] }
+jni = "0.22"
+ndk = "0.9"
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "android-native-activity"] }
 
 [target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), not(target_arch = "wasm32")))'.dependencies]
 iced_tiny_skia = { version = "0.14.1", default-features = false, features = ["image", "svg", "x11", "wayland"] }

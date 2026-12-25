@@ -7,11 +7,15 @@ use super::widgets::{
 };
 use super::{FolioApp, Message};
 use crate::doc_widget::{DocumentImeEvent, DocumentSignal, utf8_byte_to_utf16_offset};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::platform::mobile_document_path;
 use crate::platform::{
     notify_platform_theme, set_platform_has_back_target, wasm_vfs_document_path,
 };
 use crate::workspace::DocId;
-use folio_core::vfs::{WasmVfs, global_wasm_vfs};
+#[cfg(target_arch = "wasm32")]
+use folio_core::vfs::global_wasm_vfs;
+use folio_core::vfs::{ByteStore, WasmVfs};
 use folio_core::{AutosaveState, Key, KeyStroke, Modifiers, sha256_hex};
 use iced::Task;
 use iced_winit::platform_ime::{
@@ -179,9 +183,30 @@ impl FolioApp {
     }
 
     /// Opens raw file bytes (`.md`, `.fountain`, `.fdx`, `.fadein`, `.osf`, `.txt`) into a new
-    /// tab in the focused pane, persisting Markdown files into the global `WasmVfs`.
+    /// tab in the focused pane, persisting Markdown files into `WasmVfs` on `wasm32` or onto real
+    /// POSIX disk inside `default_documents_dir()` on native mobile/host targets.
     pub fn open_bytes_as_document(&mut self, name: &str, bytes: &[u8]) -> Result<DocId, String> {
-        self.open_bytes_as_document_in_vfs(name, bytes, global_wasm_vfs())
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.open_bytes_as_document_in_vfs(name, bytes, global_wasm_vfs())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let target_path = mobile_document_path(name);
+            if let Some(parent) = target_path.parent() {
+                std::fs::create_dir_all(parent).map_err(|err| {
+                    format!(
+                        "Could not create documents directory {}: {err}",
+                        parent.display()
+                    )
+                })?;
+            }
+            self.open_bytes_as_document_in_store(
+                target_path,
+                bytes,
+                &folio_core::vfs::NativeFs,
+            )
+        }
     }
 
     /// Opens raw file bytes into a new tab in the focused pane backed by `vfs`.
@@ -191,21 +216,30 @@ impl FolioApp {
         bytes: &[u8],
         vfs: &WasmVfs,
     ) -> Result<DocId, String> {
-        let virtual_path = wasm_vfs_document_path(name);
-        let imported = is_imported_screenplay_path(&virtual_path);
-        let buf = load_document_from_bytes_checked(Some(&virtual_path), bytes)?;
+        self.open_bytes_as_document_in_store(wasm_vfs_document_path(name), bytes, vfs)
+    }
+
+    fn open_bytes_as_document_in_store<S: ByteStore>(
+        &mut self,
+        target_path: PathBuf,
+        bytes: &[u8],
+        store: &S,
+    ) -> Result<DocId, String> {
+        let imported = is_imported_screenplay_path(&target_path);
+        let buf = load_document_from_bytes_checked(Some(&target_path), bytes)?;
 
         let (title, open_path, base_sha256) = if imported {
-            (imported_screenplay_title(&virtual_path, &buf), None, None)
+            (imported_screenplay_title(&target_path, &buf), None, None)
         } else {
-            vfs.write_bytes(&virtual_path, bytes)
-                .map_err(|err| format!("Could not store {}: {err}", virtual_path.display()))?;
-            let title = virtual_path
+            store
+                .atomic_write_bytes(&target_path, bytes, None)
+                .map_err(|err| format!("Could not store {}: {err}", target_path.display()))?;
+            let title = target_path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("Document.md")
                 .to_owned();
-            (title, Some(virtual_path.clone()), Some(sha256_hex(bytes)))
+            (title, Some(target_path.clone()), Some(sha256_hex(bytes)))
         };
 
         let loaded = LoadedPathDocument {
@@ -220,7 +254,7 @@ impl FolioApp {
         let pane_id = self.workspace.focused_pane;
         let _ = self.finish_open_loaded_document(
             pane_id,
-            virtual_path,
+            target_path,
             loaded,
             folio_core::DocumentSidecar::default(),
         );
@@ -262,14 +296,24 @@ impl FolioApp {
         self.focus_editor()
     }
 
-    /// Handles `File -> Open…` across native (`rfd`) and `wasm32` (`FolioPlatform.pickFileToOpen`).
+    /// Handles `File -> Open…` across desktop (`rfd`), `wasm32`, and native mobile host pickers.
     pub(super) fn open_file_dialog_action(&mut self) -> Task<Message> {
+        const OPEN_ACCEPT: &str = ".md,.markdown,.txt,.fountain,.fadein,.osf,.fdx";
         #[cfg(target_arch = "wasm32")]
         {
-            self.trigger_wasm_file_open_picker(".md,.markdown,.txt,.fountain,.fadein,.osf,.fdx")
+            self.trigger_wasm_file_open_picker(OPEN_ACCEPT)
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if crate::platform::uses_host_file_picker() {
+                let _ = crate::platform::trigger_host_file_open_picker(OPEN_ACCEPT);
+                return Task::none();
+            }
+            #[cfg(all(
+                not(target_arch = "wasm32"),
+                not(target_os = "android"),
+                not(target_os = "ios")
+            ))]
             if let Some(path) = super::document_ops::pick_open_document_path() {
                 let pane = self.workspace.focused_pane;
                 return self.open_path_in_pane(pane, path);
@@ -278,24 +322,37 @@ impl FolioApp {
         }
     }
 
-    /// Handles `File -> Import` across native (`rfd`) and `wasm32` (`FolioPlatform.pickFileToOpen`).
+    /// Handles `File -> Import` across desktop (`rfd`), `wasm32`, and native mobile host pickers.
     pub(super) fn run_import_menu_action(
         &mut self,
         label: &'static str,
         extensions: &'static [&'static str],
     ) -> Task<Message> {
         self.overlay.close_chrome_overlay();
+        const IMPORT_ACCEPT: &str = ".fountain,.fadein,.osf,.fdx";
         #[cfg(target_arch = "wasm32")]
         {
             let _ = (label, extensions);
-            self.trigger_wasm_file_open_picker(".fountain,.fadein,.osf,.fdx")
+            self.trigger_wasm_file_open_picker(IMPORT_ACCEPT)
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if crate::platform::uses_host_file_picker() {
+                let _ = (label, extensions);
+                let _ = crate::platform::trigger_host_file_open_picker(IMPORT_ACCEPT);
+                return Task::none();
+            }
+            #[cfg(all(
+                not(target_arch = "wasm32"),
+                not(target_os = "android"),
+                not(target_os = "ios")
+            ))]
             if let Some(path) = super::document_ops::pick_import_script_path(label, extensions) {
                 let pane = self.workspace.focused_pane;
                 return self.open_path_in_pane(pane, path);
             }
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            let _ = (label, extensions);
             Task::none()
         }
     }

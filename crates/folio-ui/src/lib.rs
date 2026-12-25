@@ -1,5 +1,7 @@
 //! Folio Iced shell and direct wgpu document renderer.
 
+#[cfg(target_os = "android")]
+pub mod android_shell;
 pub mod app;
 pub mod block_picker;
 pub mod command_palette;
@@ -9,6 +11,8 @@ pub mod doc_widget;
 pub mod file_sync_worker;
 pub mod font_preview;
 pub mod icons;
+#[cfg(target_os = "ios")]
+pub mod ios_shell;
 pub mod kit;
 pub mod match_review;
 pub mod motion;
@@ -60,6 +64,7 @@ pub use match_review::{
     MatchAnchor, MatchMinimapWord, MatchReviewColors, MatchReviewPanelSpec,
     view_match_review_panel,
 };
+pub use platform::{MobileAppDirs, PlatformHostCallbacks, SafeInsets};
 pub use popover_dropdown::{
     POPOVER_CHEVRON_DOWN_ID, POPOVER_OPEN_HEADER_ID, POPOVER_SELECTED_CHECK_ID, PopoverDropdown,
     PopoverOption, PopoverTriggerConfig, PopoverTriggerStyle, clamp_popover_rect,

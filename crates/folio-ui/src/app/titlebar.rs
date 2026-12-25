@@ -34,7 +34,7 @@ impl FolioApp {
         // or sibling overlays never shifts Iced `Tree` indices and resets focused modal inputs.
         let layers = stack![
             base,
-            if !self.chrome.window_maximized && !crate::platform::is_web_platform() {
+            if !self.chrome.window_maximized && !crate::platform::uses_host_chrome() {
                 self.view_window_resize_handles()
             } else {
                 empty_slot()
@@ -140,7 +140,32 @@ impl FolioApp {
             InlineOverlayShortcutMode::None
         };
 
-        GlobalShortcutLayer::new(self.shortcut_context(), layers)
+        let safe = self.chrome.safe_insets;
+        let has_insets = safe != crate::platform::SafeInsets::default();
+        let safe_bg = has_insets.then(|| {
+            let palette = self.settings.theme.palette();
+            let desk_bg = lerp_rgba(
+                palette.paper,
+                palette.paper_recessed,
+                self.motion.workbench_sheet.value(),
+            );
+            Background::Color(kit::rgba(desk_bg))
+        });
+        let padded_root = container(layers)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(Padding {
+                top: safe.top,
+                right: safe.right,
+                bottom: safe.effective_bottom(),
+                left: safe.left,
+            })
+            .style(move |_| container::Style {
+                background: safe_bg,
+                ..container::Style::default()
+            });
+
+        GlobalShortcutLayer::new(self.shortcut_context(), padded_root)
             .with_inline_mode(inline_mode)
             .into()
     }
@@ -236,7 +261,7 @@ impl FolioApp {
         }
         let outer_radius = self.window_outer_radius();
         let outer_border_width =
-            if self.chrome.window_maximized || crate::platform::is_web_platform() {
+            if self.chrome.window_maximized || crate::platform::uses_host_chrome() {
                 0.0
             } else {
                 1.0
@@ -373,7 +398,7 @@ impl FolioApp {
     }
 
     pub(super) fn view_window_controls_with_mode(&self, close_only: bool) -> Element<'_, Message> {
-        if crate::platform::is_web_platform() {
+        if crate::platform::uses_host_chrome() {
             return space::horizontal()
                 .width(Length::Shrink)
                 .height(Length::Shrink)
@@ -683,7 +708,7 @@ impl FolioApp {
                 .style(move |_, status| kit::chrome_toggle_style(right_active, status, p))
                 .on_press(Message::ToggleRightPanel),
             ));
-            if !crate::platform::is_web_platform() {
+            if !crate::platform::uses_host_chrome() {
                 if !compact {
                     bar = bar.push(space::horizontal().width(Length::Fixed(4.0)));
                 }

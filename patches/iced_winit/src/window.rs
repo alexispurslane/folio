@@ -60,11 +60,15 @@ where
         let state = State::new(program, id, &window, system_theme);
         let surface_size = state.physical_size();
         let surface_version = state.surface_version();
-        let surface = compositor.create_surface(
-            window.clone(),
-            surface_size.width,
-            surface_size.height,
-        );
+        let surface = if surface_size.width > 0 && surface_size.height > 0 {
+            Some(compositor.create_surface(
+                window.clone(),
+                surface_size.width,
+                surface_size.height,
+            ))
+        } else {
+            None
+        };
         let renderer = compositor.create_renderer();
 
         let _ = self.aliases.insert(window.id(), id);
@@ -167,7 +171,7 @@ where
     pub state: State<P>,
     pub exit_on_close_request: bool,
     pub mouse_interaction: mouse::Interaction,
-    pub surface: C::Surface,
+    pub surface: Option<C::Surface>,
     pub surface_version: u64,
     pub renderer: P::Renderer,
     pub redraw_at: Option<Instant>,
@@ -293,8 +297,7 @@ where
             self.ime_state = Some((cursor, purpose));
         }
 
-        #[cfg(target_arch = "wasm32")]
-        crate::platform_ime::wasm::update_ime_request(true, Some((cursor, purpose)));
+        crate::platform_ime::notify_ime_enabled(true, Some((cursor, purpose)));
     }
 
     fn disable_ime(&mut self) {
@@ -303,8 +306,7 @@ where
             self.ime_state = None;
         }
 
-        #[cfg(target_arch = "wasm32")]
-        crate::platform_ime::wasm::update_ime_request(false, None);
+        crate::platform_ime::notify_ime_enabled(false, None);
 
         self.preedit = None;
     }

@@ -263,13 +263,31 @@ impl FolioApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let mut dialog = rfd::FileDialog::new()
-                .set_file_name(&open.title)
-                .add_filter("Markdown", &["md", "markdown"]);
-            if let Some(parent) = open.path.as_ref().and_then(|p| p.parent()) {
-                dialog = dialog.set_directory(parent);
+            if crate::platform::uses_host_file_picker() {
+                let target = crate::platform::mobile_document_path(&open.title);
+                if let Some(parent) = target.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                return Some(target);
             }
-            dialog.save_file()
+            #[cfg(all(
+                not(target_arch = "wasm32"),
+                not(target_os = "android"),
+                not(target_os = "ios")
+            ))]
+            {
+                let mut dialog = rfd::FileDialog::new()
+                    .set_file_name(&open.title)
+                    .add_filter("Markdown", &["md", "markdown"]);
+                if let Some(parent) = open.path.as_ref().and_then(|p| p.parent()) {
+                    dialog = dialog.set_directory(parent);
+                }
+                dialog.save_file()
+            }
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            {
+                None
+            }
         }
     }
 

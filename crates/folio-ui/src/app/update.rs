@@ -111,9 +111,9 @@ impl FolioApp {
             | Message::WindowMaximizedQueried(_, _)
             | Message::WindowOpened(_, _)
             | Message::WindowResized(_)
+            | Message::PlatformSafeInsetsChanged(_)
             | Message::WindowScaleFactorObserved(_)
-            | Message::WindowSystemMenu
-            | Message::WindowClose => self.update_window(message),
+            | Message::WindowSystemMenu | Message::WindowClose => self.update_window(message),
 
             Message::DiagnosticCaptureStage(_) | Message::DiagnosticScreenshotReady(_) => {
                 self.update_diagnostic_capture(message)
@@ -594,6 +594,9 @@ impl FolioApp {
             }
             WorkerEvent::PlatformSurroundingEditsReady => self.drain_platform_surrounding_edits(),
             WorkerEvent::PlatformBackPressed => self.handle_platform_back_request_task().1,
+            WorkerEvent::PlatformSafeInsetsChanged(insets) => {
+                self.handle_safe_insets_changed(insets)
+            }
             WorkerEvent::ExternalBytesOpened { name, bytes } => {
                 self.handle_external_bytes_opened(&name, &bytes)
             }
@@ -782,6 +785,7 @@ impl FolioApp {
                 window::size(id).map(Message::WindowResized),
             ]),
             Message::WindowResized(size) => self.handle_window_resized(size),
+            Message::PlatformSafeInsetsChanged(insets) => self.handle_safe_insets_changed(insets),
             Message::WindowScaleFactorObserved(scale) => {
                 if scale.is_finite() && scale > 0.0 {
                     self.services

@@ -115,6 +115,7 @@ pub enum WorkerEvent {
     ExternalDiskConflict(Box<ExternalDiskConflictEvent>),
     PlatformSurroundingEditsReady,
     PlatformBackPressed,
+    PlatformSafeInsetsChanged(crate::platform::SafeInsets),
     ExternalBytesOpened { name: String, bytes: Vec<u8> },
 }
 
@@ -224,6 +225,7 @@ struct CoalesceSlots {
     disk_conflict_idx: HashMap<std::path::PathBuf, usize>,
     surrounding_edits_idx: Option<usize>,
     platform_back_idx: Option<usize>,
+    safe_insets_idx: Option<usize>,
 }
 
 impl CoalesceSlots {
@@ -289,6 +291,15 @@ impl CoalesceSlots {
                 if self.platform_back_idx.is_none() {
                     self.platform_back_idx = Some(self.out.len());
                     self.out.push(Some(WorkerEvent::PlatformBackPressed));
+                }
+            }
+            WorkerEvent::PlatformSafeInsetsChanged(insets) => {
+                if let Some(idx) = self.safe_insets_idx {
+                    self.out[idx] = Some(WorkerEvent::PlatformSafeInsetsChanged(insets));
+                } else {
+                    self.safe_insets_idx = Some(self.out.len());
+                    self.out
+                        .push(Some(WorkerEvent::PlatformSafeInsetsChanged(insets)));
                 }
             }
             WorkerEvent::CitationsUpdated {

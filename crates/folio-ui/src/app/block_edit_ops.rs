@@ -166,13 +166,17 @@ impl FolioApp {
     }
 
     fn pick_and_load_image(&mut self, title: &str) -> Option<(String, String)> {
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
         {
             let _ = title;
             self.status_toast = "Local image file picker is available on desktop builds".into();
             None
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(
+            not(target_arch = "wasm32"),
+            not(target_os = "android"),
+            not(target_os = "ios")
+        ))]
         {
             let picked = rfd::FileDialog::new()
                 .set_title(title)

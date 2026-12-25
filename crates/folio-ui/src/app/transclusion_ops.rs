@@ -131,14 +131,18 @@ impl FolioApp {
         let picked = if let Some(ref hook) = self.test_hooks.transclusion_picker {
             hook()
         } else {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(
+                not(target_arch = "wasm32"),
+                not(target_os = "android"),
+                not(target_os = "ios")
+            ))]
             {
                 rfd::FileDialog::new()
                     .set_title(dialog_title)
                     .add_filter("Markdown documents", &["md", "markdown", "txt"])
                     .pick_file()
             }
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
             {
                 let _ = dialog_title;
                 None

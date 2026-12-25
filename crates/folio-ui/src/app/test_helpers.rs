@@ -1066,6 +1066,7 @@ impl FolioApp {
     pub fn check_internal_invariants(&self) {
         self.workspace.check_invariants();
         self.motion.check_invariants();
+        assert!(self.chrome.safe_insets.is_valid(), "invalid safe_insets {:?}", self.chrome.safe_insets);
         self.check_integrations_invariants();
         self.check_workspace_doc_bijection_invariants();
         self.check_document_durability_invariants();

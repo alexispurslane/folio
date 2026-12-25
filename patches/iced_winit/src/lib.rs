@@ -65,6 +65,21 @@ use std::mem::ManuallyDrop;
 use std::slice;
 use std::sync::Arc;
 
+#[cfg(target_os = "android")]
+static ANDROID_APP: std::sync::OnceLock<
+    std::sync::Mutex<Option<winit::platform::android::activity::AndroidApp>>,
+> = std::sync::OnceLock::new();
+
+/// Registers the [`winit::platform::android::activity::AndroidApp`] handle passed into
+/// `android_main` before calling [`run`].
+#[cfg(target_os = "android")]
+pub fn set_android_app(app: winit::platform::android::activity::AndroidApp) {
+    let cell = ANDROID_APP.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = cell.lock() {
+        *guard = Some(app);
+    }
+}
+
 /// Runs a [`Program`] with the provided settings.
 pub fn run<P>(program: P) -> Result<(), Error>
 where
@@ -77,7 +92,19 @@ where
     let settings = program.settings();
     let window_settings = program.window();
 
-    let event_loop = EventLoop::with_user_event()
+    let mut event_loop_builder = EventLoop::with_user_event();
+    #[cfg(target_os = "android")]
+    {
+        use winit::platform::android::EventLoopBuilderExtAndroid;
+        let android_app = ANDROID_APP
+            .get()
+            .and_then(|cell| cell.lock().ok().and_then(|guard| guard.clone()))
+            .expect(
+                "iced_winit::set_android_app must be called before iced_winit::run on Android",
+            );
+        let _ = event_loop_builder.with_android_app(android_app);
+    }
+    let event_loop = event_loop_builder
         .build()
         .expect("Create event loop");
 
@@ -185,6 +212,14 @@ where
                         .unwrap_or_default(),
                 );
             }
+            self.process_event(event_loop, Event::Resumed);
+        }
+
+        fn suspended(
+            &mut self,
+            event_loop: &winit::event_loop::ActiveEventLoop,
+        ) {
+            self.process_event(event_loop, Event::Suspended);
         }
 
         fn new_events(
@@ -488,8 +523,19 @@ enum Event<Message: 'static> {
         make_visible: bool,
         on_open: oneshot::Sender<window::Id>,
     },
+    Resumed,
+    Suspended,
     EventLoopAwakened(winit::event::Event<Message>),
     Exit,
+}
+
+#[derive(Debug)]
+struct PendingWindow {
+    id: window::Id,
+    window: Arc<winit::window::Window>,
+    exit_on_close_request: bool,
+    make_visible: bool,
+    on_open: oneshot::Sender<window::Id>,
 }
 
 #[derive(Debug)]
@@ -528,6 +574,8 @@ async fn run_instance<P>(
 
     let mut window_manager = WindowManager::new();
     let mut is_window_opening = !is_daemon;
+    let mut has_native_surface = !cfg!(target_os = "android");
+    let mut pending_windows: Vec<PendingWindow> = Vec::new();
 
     let mut compositor = None;
     let mut events = Vec::new();
@@ -585,6 +633,10 @@ async fn run_instance<P>(
             break;
         };
 
+        let mut ready_windows: Vec<PendingWindow> = Vec::new();
+        let mut resumed_now = false;
+        let mut awakened_event = None;
+
         match event {
             Event::WindowCreated {
                 id,
@@ -593,144 +645,232 @@ async fn run_instance<P>(
                 make_visible,
                 on_open,
             } => {
-                if compositor.is_none() {
-                    let (compositor_sender, compositor_receiver) =
-                        oneshot::channel();
-
-                    let create_compositor = {
-                        let window = window.clone();
-                        let display_handle = display_handle.clone();
-                        let proxy = proxy.clone();
-                        let default_fonts = default_fonts.clone();
-
-                        async move {
-                            let shell = Shell::new(proxy.clone());
-
-                            let mut compositor =
-                                <P::Renderer as compositor::Default>::Compositor::new(
-                                    graphics_settings,
-                                    display_handle,
-                                    window,
-                                    shell,
-                                ).await;
-
-                            if let Ok(compositor) = &mut compositor {
-                                for font in default_fonts {
-                                    compositor.load_font(font.clone());
-                                }
-                            }
-
-                            compositor_sender
-                                .send(compositor)
-                                .ok()
-                                .expect("Send compositor");
-
-                            // HACK! Send a proxy event on completion to trigger
-                            // a runtime re-poll
-                            // TODO: Send compositor through proxy (?)
-                            {
-                                let (sender, _receiver) = oneshot::channel();
-
-                                proxy.send_action(Action::Window(
-                                    runtime::window::Action::GetLatest(sender),
-                                ));
-                            }
-                        }
-                    };
-
-                    #[cfg(target_arch = "wasm32")]
-                    wasm_bindgen_futures::spawn_local(create_compositor);
-
-                    #[cfg(not(target_arch = "wasm32"))]
-                    runtime.block_on(create_compositor);
-
-                    match compositor_receiver
-                        .await
-                        .expect("Wait for compositor")
-                    {
-                        Ok(new_compositor) => {
-                            compositor = Some(new_compositor);
-                        }
-                        Err(error) => {
-                            let _ = control_sender
-                                .start_send(Control::Crash(error.into()));
-                            continue;
-                        }
-                    }
-                }
-
-                let window_theme = window
-                    .theme()
-                    .map(conversion::theme_mode)
-                    .unwrap_or_default();
-
-                if system_theme != window_theme {
-                    system_theme = window_theme;
-
-                    runtime.broadcast(subscription::Event::SystemThemeChanged(
-                        window_theme,
-                    ));
-                }
-
-                let is_first = window_manager.is_empty();
-                let window = window_manager.insert(
+                let pending = PendingWindow {
                     id,
                     window,
-                    &program,
-                    compositor
-                        .as_mut()
-                        .expect("Compositor must be initialized"),
                     exit_on_close_request,
-                    system_theme,
-                );
-
-                window.raw.set_theme(conversion::window_theme(
-                    window.state.theme_mode(),
-                ));
-
-                debug::theme_changed(|| {
-                    if is_first {
-                        theme::Base::palette(window.state.theme())
-                    } else {
-                        None
-                    }
-                });
-
-                let logical_size = window.state.logical_size();
-
-                let _ = user_interfaces.insert(
-                    id,
-                    build_user_interface(
-                        &program,
-                        user_interface::Cache::default(),
-                        &mut window.renderer,
-                        logical_size,
-                        id,
-                    ),
-                );
-                let _ = ui_caches.insert(id, user_interface::Cache::default());
-
-                if make_visible {
-                    window.raw.set_visible(true);
+                    make_visible,
+                    on_open,
+                };
+                if has_native_surface {
+                    ready_windows.push(pending);
+                } else {
+                    pending_windows.push(pending);
                 }
-
-                events.push((
-                    id,
-                    core::Event::Window(window::Event::Opened {
-                        position: window.position(),
-                        size: window.logical_size(),
-                    }),
-                ));
-
-                if clipboard.window_id().is_none() {
-                    clipboard = Clipboard::connect(window.raw.clone());
-                }
-
-                let _ = on_open.send(id);
-                is_window_opening = false;
             }
-            Event::EventLoopAwakened(event) => {
-                match event {
+            Event::Suspended => {
+                #[cfg(target_os = "android")]
+                {
+                    has_native_surface = false;
+                    for (_id, window) in window_manager.iter_mut() {
+                        window.surface = None;
+                    }
+                }
+            }
+            Event::Resumed => {
+                has_native_surface = true;
+                resumed_now = true;
+                ready_windows.extend(pending_windows.drain(..));
+            }
+            Event::EventLoopAwakened(ev) => {
+                awakened_event = Some(ev);
+            }
+            Event::Exit => break,
+        }
+
+        for pending in ready_windows {
+            if compositor.is_none() {
+                let (compositor_sender, compositor_receiver) =
+                    oneshot::channel();
+
+                let create_compositor = {
+                    let window = pending.window.clone();
+                    let display_handle = display_handle.clone();
+                    let proxy = proxy.clone();
+                    let default_fonts = default_fonts.clone();
+
+                    async move {
+                        let shell = Shell::new(proxy.clone());
+
+                        let mut compositor =
+                            <P::Renderer as compositor::Default>::Compositor::new(
+                                graphics_settings,
+                                display_handle,
+                                window,
+                                shell,
+                            )
+                            .await;
+
+                        if let Ok(compositor) = &mut compositor {
+                            for font in default_fonts {
+                                compositor.load_font(font.clone());
+                            }
+                        }
+
+                        compositor_sender
+                            .send(compositor)
+                            .ok()
+                            .expect("Send compositor");
+
+                        // HACK! Send a proxy event on completion to trigger
+                        // a runtime re-poll
+                        {
+                            let (sender, _receiver) = oneshot::channel();
+
+                            proxy.send_action(Action::Window(
+                                runtime::window::Action::GetLatest(sender),
+                            ));
+                        }
+                    }
+                };
+
+                #[cfg(target_arch = "wasm32")]
+                wasm_bindgen_futures::spawn_local(create_compositor);
+
+                #[cfg(not(target_arch = "wasm32"))]
+                runtime.block_on(create_compositor);
+
+                match compositor_receiver
+                    .await
+                    .expect("Wait for compositor")
+                {
+                    Ok(new_compositor) => {
+                        compositor = Some(new_compositor);
+                    }
+                    Err(error) => {
+                        let _ = control_sender
+                            .start_send(Control::Crash(error.into()));
+                        continue 'next_event;
+                    }
+                }
+            }
+
+            let window_theme = pending
+                .window
+                .theme()
+                .map(conversion::theme_mode)
+                .unwrap_or_default();
+
+            if system_theme != window_theme {
+                system_theme = window_theme;
+
+                runtime.broadcast(subscription::Event::SystemThemeChanged(
+                    window_theme,
+                ));
+            }
+
+            let is_first = window_manager.is_empty();
+            let window = window_manager.insert(
+                pending.id,
+                pending.window,
+                &program,
+                compositor
+                    .as_mut()
+                    .expect("Compositor must be initialized"),
+                pending.exit_on_close_request,
+                system_theme,
+            );
+
+            window.raw.set_theme(conversion::window_theme(
+                window.state.theme_mode(),
+            ));
+
+            debug::theme_changed(|| {
+                if is_first {
+                    theme::Base::palette(window.state.theme())
+                } else {
+                    None
+                }
+            });
+
+            let logical_size = window.state.logical_size();
+
+            let _ = user_interfaces.insert(
+                pending.id,
+                build_user_interface(
+                    &program,
+                    user_interface::Cache::default(),
+                    &mut window.renderer,
+                    logical_size,
+                    pending.id,
+                ),
+            );
+            let _ = ui_caches
+                .insert(pending.id, user_interface::Cache::default());
+
+            if pending.make_visible {
+                window.raw.set_visible(true);
+            }
+
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let wake_win = Arc::clone(&window.raw);
+                platform_ime::set_wake_redraw(Some(Arc::new(move || {
+                    wake_win.request_redraw();
+                })));
+            }
+
+            events.push((
+                pending.id,
+                core::Event::Window(window::Event::Opened {
+                    position: window.position(),
+                    size: window.logical_size(),
+                }),
+            ));
+
+            if clipboard.window_id().is_none() {
+                clipboard = Clipboard::connect(window.raw.clone());
+            }
+
+            let _ = pending.on_open.send(pending.id);
+            is_window_opening = false;
+            if resumed_now {
+                window.raw.request_redraw();
+            }
+        }
+
+        if resumed_now && let Some(current_compositor) = compositor.as_mut() {
+            for (_id, window) in window_manager.iter_mut() {
+                #[cfg(target_os = "android")]
+                {
+                    let inner = window.raw.inner_size();
+                    if inner.width > 0 && inner.height > 0 {
+                        let cur = window.state.physical_size();
+                        if cur.width != inner.width
+                            || cur.height != inner.height
+                        {
+                            window.state.update(
+                                &program,
+                                &window.raw,
+                                &winit::event::WindowEvent::Resized(inner),
+                            );
+                        }
+                    }
+                }
+
+                if window.surface.is_none() {
+                    let physical_size = window.state.physical_size();
+                    if physical_size.width > 0 && physical_size.height > 0 {
+                        window.surface = Some(
+                            current_compositor.create_surface(
+                                window.raw.clone(),
+                                physical_size.width,
+                                physical_size.height,
+                            ),
+                        );
+                    }
+                    window.surface_version =
+                        window.state.surface_version().wrapping_sub(1);
+                    window.raw.request_redraw();
+                }
+            }
+        }
+
+        let Some(event) = awakened_event else {
+            continue;
+        };
+
+        match event {
                     event::Event::NewEvents(event::StartCause::Init) => {
                         for (_id, window) in window_manager.iter_mut() {
                             window.raw.request_redraw();
@@ -784,6 +924,10 @@ async fn run_instance<P>(
                         event: event::WindowEvent::RedrawRequested,
                         ..
                     } => {
+                        if !has_native_surface {
+                            continue;
+                        }
+
                         let Some(mut current_compositor) = compositor.as_mut()
                         else {
                             continue;
@@ -803,6 +947,18 @@ async fn run_instance<P>(
                             continue;
                         }
 
+                        let mut just_created_surface = false;
+                        if window.surface.is_none() {
+                            window.surface = Some(
+                                current_compositor.create_surface(
+                                    window.raw.clone(),
+                                    physical_size.width,
+                                    physical_size.height,
+                                ),
+                            );
+                            just_created_surface = true;
+                        }
+
                         // Window was resized between redraws
                         if window.surface_version
                             != window.state.surface_version()
@@ -818,11 +974,15 @@ async fn run_instance<P>(
                             );
                             layout_span.finish();
 
-                            current_compositor.configure_surface(
-                                &mut window.surface,
-                                physical_size.width,
-                                physical_size.height,
-                            );
+                            if !just_created_surface
+                                && let Some(surface) = window.surface.as_mut()
+                            {
+                                current_compositor.configure_surface(
+                                    surface,
+                                    physical_size.width,
+                                    physical_size.height,
+                                );
+                            }
 
                             window.surface_version =
                                 window.state.surface_version();
@@ -841,16 +1001,15 @@ async fn run_instance<P>(
                         let interact_span = debug::interact(id);
                         let mut redraw_count = 0;
 
-                        #[cfg(target_arch = "wasm32")]
-                        let mut wasm_ime_events =
-                            platform_ime::wasm::drain_core_events();
+                        let mut platform_ime_events =
+                            platform_ime::take_pending_core_events();
 
                         let state = loop {
                             let message_count = messages.len();
-                            #[cfg(target_arch = "wasm32")]
-                            let (state, _) = if !wasm_ime_events.is_empty() {
+                            let (state, _) = if !platform_ime_events.is_empty()
+                            {
                                 let mut batch =
-                                    std::mem::take(&mut wasm_ime_events);
+                                    std::mem::take(&mut platform_ime_events);
                                 batch.push(redraw_event.clone());
                                 interface.update(
                                     &batch,
@@ -868,15 +1027,6 @@ async fn run_instance<P>(
                                     &mut messages,
                                 )
                             };
-
-                            #[cfg(not(target_arch = "wasm32"))]
-                            let (state, _) = interface.update(
-                                slice::from_ref(&redraw_event),
-                                cursor,
-                                &mut window.renderer,
-                                &mut clipboard,
-                                &mut messages,
-                            );
 
                             if message_count == messages.len()
                                 && !state.has_layout_changed()
@@ -1021,10 +1171,14 @@ async fn run_instance<P>(
 
                         window.draw_preedit();
 
+                        let Some(surface) = window.surface.as_mut() else {
+                            continue;
+                        };
+
                         let present_span = debug::present(id);
                         match current_compositor.present(
                             &mut window.renderer,
-                            &mut window.surface,
+                            surface,
                             window.state.viewport(),
                             window.state.background_color(),
                             || window.raw.pre_present_notify(),
@@ -1046,15 +1200,18 @@ async fn run_instance<P>(
                                         window.state.physical_size();
 
                                     if error == compositor::SurfaceError::Lost {
-                                        window.surface = current_compositor
-                                            .create_surface(
+                                        window.surface = Some(
+                                            current_compositor.create_surface(
                                                 window.raw.clone(),
                                                 physical_size.width,
                                                 physical_size.height,
-                                            );
-                                    } else {
+                                            ),
+                                        );
+                                    } else if let Some(surface) =
+                                        window.surface.as_mut()
+                                    {
                                         current_compositor.configure_surface(
-                                            &mut window.surface,
+                                            surface,
                                             physical_size.width,
                                             physical_size.height,
                                         );
@@ -1115,7 +1272,22 @@ async fn run_instance<P>(
                         }
 
                         match window_event {
-                            winit::event::WindowEvent::Resized(_) => {
+                            winit::event::WindowEvent::Resized(new_size) => {
+                                if has_native_surface
+                                    && window.surface.is_none()
+                                    && new_size.width > 0
+                                    && new_size.height > 0
+                                    && let Some(current_compositor) =
+                                        compositor.as_mut()
+                                {
+                                    window.surface = Some(
+                                        current_compositor.create_surface(
+                                            window.raw.clone(),
+                                            new_size.width,
+                                            new_size.height,
+                                        ),
+                                    );
+                                }
                                 window.raw.request_redraw();
                             }
                             winit::event::WindowEvent::ThemeChanged(theme) => {
@@ -1178,11 +1350,10 @@ async fn run_instance<P>(
                             actions = 0;
                         }
 
-                        #[cfg(target_arch = "wasm32")]
                         if let Some((first_id, _)) =
                             window_manager.iter_mut().next()
                         {
-                            for ev in platform_ime::wasm::drain_core_events() {
+                            for ev in platform_ime::take_pending_core_events() {
                                 events.push((first_id, ev));
                             }
                         }
@@ -1330,9 +1501,6 @@ async fn run_instance<P>(
                         }
                     }
                     _ => {}
-                }
-            }
-            Event::Exit => break,
         }
     }
 

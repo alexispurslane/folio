@@ -342,72 +342,114 @@ impl FolioApp {
                 format,
             } => {
                 self.overlay.close_block_export_menu();
-                let default_name = format!("table.{}", format.ext());
-                #[cfg(target_arch = "wasm32")]
-                self.export_table_wasm(pane_id, block_idx, format, &default_name);
-                #[cfg(not(target_arch = "wasm32"))]
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter(format.filter_name(), &[format.ext()])
-                    .set_file_name(&default_name)
-                    .save_file()
-                {
-                    match self.export_table_block_to_path(pane_id, block_idx, format, &path) {
-                        Ok(()) => {
-                            self.status_toast =
-                                format!("Exported table to {}", path.display());
-                        }
-                        Err(e) => self.status_toast = format!("Table export failed: {e}"),
-                    }
-                }
+                self.handle_export_table_action(pane_id, block_idx, format);
                 self.focus_editor()
             }
             BlockExportAction::ExportBibliography { pane_id, format } => {
                 self.overlay.close_block_export_menu();
-                if let Some(doc_id) = self.doc_id_for_pane(pane_id) {
-                    self.ensure_citations_formatted_sync(doc_id);
-                }
-                let default_name = format!("bibliography.{}", format.ext());
-                #[cfg(target_arch = "wasm32")]
-                {
-                    match self.serialize_bibliography(pane_id, format) {
-                        Ok(bytes) => {
-                            crate::platform::trigger_save_or_export_bytes(
-                                default_name.clone(),
-                                "text/plain;charset=utf-8".to_owned(),
-                                bytes,
-                            );
-                            self.status_toast = format!(
-                                "Exported {} bibliography ({default_name})",
-                                format.filter_name()
-                            );
-                        }
-                        Err(e) => self.status_toast = format!("Bibliography export failed: {e}"),
-                    }
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter(format.filter_name(), &[format.ext()])
-                    .set_file_name(&default_name)
-                    .save_file()
-                {
-                    match self.export_bibliography_to_path(pane_id, format, &path) {
-                        Ok(()) => {
-                            self.status_toast = format!(
-                                "Exported {} bibliography to {}",
-                                format.filter_name(),
-                                path.display()
-                            );
-                        }
-                        Err(e) => self.status_toast = format!("Bibliography export failed: {e}"),
-                    }
-                }
+                self.handle_export_bibliography_action(pane_id, format);
                 self.focus_editor()
             }
         }
     }
 
-    #[cfg(target_arch = "wasm32")]
-    fn export_table_wasm(
+    fn handle_export_table_action(
+        &mut self,
+        pane_id: PaneId,
+        block_idx: usize,
+        format: TableExportFormat,
+    ) {
+        let default_name = format!("table.{}", format.ext());
+        if crate::platform::uses_host_file_picker() {
+            self.export_table_via_host(pane_id, block_idx, format, &default_name);
+        } else {
+            self.export_table_desktop_dialog(pane_id, block_idx, format, &default_name);
+        }
+    }
+
+    fn export_table_desktop_dialog(
+        &mut self,
+        pane_id: PaneId,
+        block_idx: usize,
+        format: TableExportFormat,
+        default_name: &str,
+    ) {
+        #[cfg(all(
+            not(target_arch = "wasm32"),
+            not(target_os = "android"),
+            not(target_os = "ios")
+        ))]
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter(format.filter_name(), &[format.ext()])
+            .set_file_name(default_name)
+            .save_file()
+        {
+            match self.export_table_block_to_path(pane_id, block_idx, format, &path) {
+                Ok(()) => self.status_toast = format!("Exported table to {}", path.display()),
+                Err(e) => self.status_toast = format!("Table export failed: {e}"),
+            }
+        }
+        #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+        let _ = (pane_id, block_idx, format, default_name);
+    }
+
+    fn handle_export_bibliography_action(&mut self, pane_id: PaneId, format: BibExportFormat) {
+        if let Some(doc_id) = self.doc_id_for_pane(pane_id) {
+            self.ensure_citations_formatted_sync(doc_id);
+        }
+        let default_name = format!("bibliography.{}", format.ext());
+        if crate::platform::uses_host_file_picker() {
+            match self.serialize_bibliography(pane_id, format) {
+                Ok(bytes) => {
+                    crate::platform::trigger_save_or_export_bytes(
+                        default_name.clone(),
+                        "text/plain;charset=utf-8".to_owned(),
+                        bytes,
+                    );
+                    self.status_toast = format!(
+                        "Exported {} bibliography ({default_name})",
+                        format.filter_name()
+                    );
+                }
+                Err(e) => self.status_toast = format!("Bibliography export failed: {e}"),
+            }
+        } else {
+            self.export_bibliography_desktop_dialog(pane_id, format, &default_name);
+        }
+    }
+
+    fn export_bibliography_desktop_dialog(
+        &mut self,
+        pane_id: PaneId,
+        format: BibExportFormat,
+        default_name: &str,
+    ) {
+        #[cfg(all(
+            not(target_arch = "wasm32"),
+            not(target_os = "android"),
+            not(target_os = "ios")
+        ))]
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter(format.filter_name(), &[format.ext()])
+            .set_file_name(default_name)
+            .save_file()
+        {
+            match self.export_bibliography_to_path(pane_id, format, &path) {
+                Ok(()) => {
+                    self.status_toast = format!(
+                        "Exported {} bibliography to {}",
+                        format.filter_name(),
+                        path.display()
+                    );
+                }
+                Err(e) => self.status_toast = format!("Bibliography export failed: {e}"),
+            }
+        }
+        #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+        let _ = (pane_id, format, default_name);
+    }
+
+    fn export_table_via_host(
         &mut self,
         pane_id: PaneId,
         block_idx: usize,

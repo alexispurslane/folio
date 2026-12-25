@@ -240,6 +240,7 @@ pub fn assert_app_matches_model(
     assert_typewriter_suspension_invariant(app, ctx);
     assert_platform_ime_and_back_invariants(app, &snap, ctx);
     assert_window_size_invariants(app, ctx);
+    assert_safe_insets_invariants(app, ctx);
 
     if ctx.settled {
         assert_transclusion_oracle_matches(&snap, &expected_transclusions, model, ctx);
@@ -278,6 +279,24 @@ fn assert_window_size_invariants(app: &FolioApp, ctx: &StepCheckCtx<'_, '_>) {
         ctx.step_idx,
         ctx.action
     );
+}
+
+fn assert_safe_insets_invariants(app: &FolioApp, ctx: &StepCheckCtx<'_, '_>) {
+    let insets = app.safe_insets();
+    for (name, val) in [
+        ("top", insets.top),
+        ("right", insets.right),
+        ("bottom", insets.bottom),
+        ("left", insets.left),
+        ("ime_bottom", insets.ime_bottom),
+    ] {
+        assert!(
+            val.is_finite() && val >= 0.0,
+            "step {} ({:?}): app.safe_insets().{name} ({val}) must be finite and >= 0.0",
+            ctx.step_idx,
+            ctx.action
+        );
+    }
 }
 
 fn assert_platform_ime_and_back_invariants(

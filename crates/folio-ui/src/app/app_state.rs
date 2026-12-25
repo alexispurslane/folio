@@ -105,6 +105,7 @@ pub struct FolioUiSnapshot {
 pub(crate) struct ChromeState {
     pub(super) window_maximized: bool,
     pub(super) window_size: iced::Size,
+    pub(super) safe_insets: crate::platform::SafeInsets,
     pub(super) last_overlay_drawer_side: crate::responsive::OverlayDrawerSide,
     pub(super) settings_tab: SettingsTab,
     pub(super) quit_committed: bool,
@@ -118,6 +119,7 @@ impl Default for ChromeState {
         Self {
             window_maximized: false,
             window_size: crate::responsive::DEFAULT_WINDOW_SIZE,
+            safe_insets: crate::platform::SafeInsets::default(),
             last_overlay_drawer_side: crate::responsive::OverlayDrawerSide::Left,
             settings_tab: SettingsTab::default(),
             quit_committed: false,

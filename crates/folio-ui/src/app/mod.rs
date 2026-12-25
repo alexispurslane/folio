@@ -73,6 +73,8 @@ pub use block_export::{
 };
 #[cfg(target_arch = "wasm32")]
 pub use boot::run_web_app;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub use boot::run_mobile_app;
 pub use boot::{CliAction, cli_usage, parse_cli_args, run, run_with_paths};
 pub use close_confirm_ops::{
     PendingCloseAction, SaveAsPickerOverride, UNSAVED_CHANGES_DIALOG_ID, UNSAVED_DIALOG_CANCEL_ID,
@@ -512,6 +514,7 @@ impl FolioApp {
     /// Verifies core state invariants on `FolioApp` (invoked on boot, typography sync, and tests).
     pub fn check_state_invariants(&self) {
         debug_assert_eq!(self.typo, self.settings.to_typography_config());
+        debug_assert!(self.chrome.safe_insets.is_valid());
     }
 
     /// Returns the active background spell `Fix All` progress state, if any.
@@ -625,7 +628,7 @@ impl FolioApp {
     }
 
     pub(super) fn window_outer_radius(&self) -> f32 {
-        if self.chrome.window_maximized || crate::platform::is_web_platform() {
+        if self.chrome.window_maximized || crate::platform::uses_host_chrome() {
             0.0
         } else {
             10.0
@@ -633,7 +636,7 @@ impl FolioApp {
     }
 
     pub(super) fn window_inner_radius(&self) -> f32 {
-        if self.chrome.window_maximized || crate::platform::is_web_platform() {
+        if self.chrome.window_maximized || crate::platform::uses_host_chrome() {
             0.0
         } else {
             9.0

@@ -11,7 +11,9 @@
 //! surrounding-text deltas for mobile autocorrect, predictive chips, swipe-to-type, voice
 //! dictation, CJK composition, and physical keyboard shortcuts.
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Surrounding paragraph text and UTF-16 selection offsets mirrored from the active editor into
 /// the platform input method so mobile keyboards can perform word-level autocorrect and
@@ -49,38 +51,189 @@ pub enum SurroundingEdit {
     InsertBlockBreak,
 }
 
+/// Platform input-method backend implemented by mobile host shells (Android `InputConnection`,
+/// iOS `UITextInput`, or headless test doubles) to receive IME visibility, caret rectangle, and
+/// surrounding-text updates without depending on `wasm32`.
+pub trait PlatformImeBackend: Send + Sync {
+    /// Notifies the host input method whether text input is enabled and its semantic purpose.
+    fn set_ime_enabled(
+        &self,
+        enabled: bool,
+        purpose: crate::core::input_method::Purpose,
+    );
+
+    /// Updates the logical caret rectangle in window coordinates for host IME positioning.
+    fn set_cursor_rect(&self, x: f32, y: f32, width: f32, height: f32);
+
+    /// Publishes the focused editor's surrounding text, or `None` when no surrounding editor holds
+    /// focus.
+    fn set_surrounding_text(&self, state: Option<&SurroundingText>);
+}
+
+#[derive(Default)]
+struct PlatformImeState {
+    backend: Option<Arc<dyn PlatformImeBackend>>,
+    surrounding: Option<SurroundingText>,
+    observer: Option<Arc<dyn Fn() + Send + Sync>>,
+    pending_surrounding_edits: VecDeque<SurroundingEdit>,
+    pending_core_events: VecDeque<crate::core::Event>,
+    wake_redraw: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+static IME_STATE: OnceLock<Mutex<PlatformImeState>> = OnceLock::new();
+static HAS_IME_BACKEND: AtomicBool = AtomicBool::new(false);
+static HAS_PENDING_CORE_EVENTS: AtomicBool = AtomicBool::new(false);
+
+fn ime_state() -> &'static Mutex<PlatformImeState> {
+    IME_STATE.get_or_init(|| Mutex::new(PlatformImeState::default()))
+}
+
+/// Registers the process-wide native [`PlatformImeBackend`].
+pub fn set_ime_backend(backend: Arc<dyn PlatformImeBackend>) {
+    if let Ok(mut st) = ime_state().lock() {
+        st.backend = Some(backend);
+        HAS_IME_BACKEND.store(true, Ordering::Release);
+    }
+}
+
+/// Clears the process-wide native [`PlatformImeBackend`].
+pub fn clear_ime_backend() {
+    if let Ok(mut st) = ime_state().lock() {
+        st.backend = None;
+        HAS_IME_BACKEND.store(false, Ordering::Release);
+    }
+}
+
+/// Returns `true` when a native [`PlatformImeBackend`] is currently registered.
+#[must_use]
+pub fn has_ime_backend() -> bool {
+    HAS_IME_BACKEND.load(Ordering::Acquire)
+}
+
+/// Returns the latest cached [`SurroundingText`] snapshot published by the active editor.
+#[must_use]
+pub fn latest_surrounding_text() -> Option<SurroundingText> {
+    ime_state()
+        .lock()
+        .ok()
+        .and_then(|st| st.surrounding.clone())
+}
+
+/// Enqueues a [`SurroundingEdit`] emitted by a native or web input method and wakes observers.
+pub fn push_surrounding_edit(edit: SurroundingEdit) {
+    let (observer, wake) = match ime_state().lock() {
+        Ok(mut st) => {
+            st.pending_surrounding_edits.push_back(edit);
+            (st.observer.clone(), st.wake_redraw.clone())
+        }
+        Err(_) => (None, None),
+    };
+    if let Some(obs) = observer {
+        obs();
+    }
+    if let Some(wake) = wake {
+        wake();
+    }
+    #[cfg(target_arch = "wasm32")]
+    wasm::wake_redraw();
+}
+
+/// Enqueues an `iced_core::Event` (such as IME `Preedit` or `Commit`) emitted by a host input
+/// method so the event loop drains it into the active user interface.
+pub fn push_core_event(event: crate::core::Event) {
+    let wake = match ime_state().lock() {
+        Ok(mut st) => {
+            st.pending_core_events.push_back(event);
+            HAS_PENDING_CORE_EVENTS.store(true, Ordering::Release);
+            st.wake_redraw.clone()
+        }
+        Err(_) => None,
+    };
+    if let Some(wake) = wake {
+        wake();
+    }
+    #[cfg(target_arch = "wasm32")]
+    wasm::wake_redraw();
+}
+
+/// Drains all queued `iced_core::Event` items pushed by the platform input method.
+#[must_use]
+pub fn take_pending_core_events() -> Vec<crate::core::Event> {
+    if !HAS_PENDING_CORE_EVENTS.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    match ime_state().lock() {
+        Ok(mut st) => {
+            HAS_PENDING_CORE_EVENTS.store(false, Ordering::Release);
+            st.pending_core_events.drain(..).collect()
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
 /// Publishes the focused custom editor's surrounding text to the platform input method, or
 /// passes `None` when a standard non-surrounding widget (such as `TextInput`) or no editor holds
 /// focus.
 pub fn set_surrounding_text(surrounding: Option<SurroundingText>) {
+    let backend = match ime_state().lock() {
+        Ok(mut st) => {
+            st.surrounding = surrounding.clone();
+            st.backend.clone()
+        }
+        Err(_) => None,
+    };
+    if let Some(backend) = backend {
+        backend.set_surrounding_text(surrounding.as_ref());
+    }
     #[cfg(target_arch = "wasm32")]
     wasm::set_surrounding_text(surrounding);
-
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = surrounding;
 }
 
 /// Registers a wakeup callback invoked whenever [`SurroundingEdit`] items are queued by the
 /// platform input method so the host application can drain them immediately.
 pub fn set_surrounding_observer(observer: Option<Arc<dyn Fn() + Send + Sync>>) {
-    #[cfg(target_arch = "wasm32")]
-    wasm::set_surrounding_observer(observer);
-
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = observer;
+    if let Ok(mut st) = ime_state().lock() {
+        st.observer = observer;
+    }
 }
 
 /// Drains all queued [`SurroundingEdit`] mutations emitted since the previous call.
 #[must_use]
 pub fn take_pending_surrounding_edits() -> Vec<SurroundingEdit> {
+    match ime_state().lock() {
+        Ok(mut st) => st.pending_surrounding_edits.drain(..).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn set_wake_redraw(wake: Option<Arc<dyn Fn() + Send + Sync>>) {
+    if let Ok(mut st) = ime_state().lock() {
+        st.wake_redraw = wake;
+    }
+}
+
+pub(crate) fn notify_ime_enabled(
+    enabled: bool,
+    cursor: Option<(crate::core::Rectangle, crate::core::input_method::Purpose)>,
+) {
+    if HAS_IME_BACKEND.load(Ordering::Acquire) {
+        let backend = ime_state().lock().ok().and_then(|st| st.backend.clone());
+        if let Some(backend) = backend {
+            if enabled {
+                if let Some((rect, purpose)) = cursor {
+                    backend.set_ime_enabled(true, purpose);
+                    backend.set_cursor_rect(rect.x, rect.y, rect.width, rect.height);
+                } else {
+                    backend.set_ime_enabled(true, crate::core::input_method::Purpose::Normal);
+                }
+            } else {
+                backend.set_ime_enabled(false, crate::core::input_method::Purpose::Normal);
+            }
+        }
+    }
     #[cfg(target_arch = "wasm32")]
-    {
-        wasm::take_pending_surrounding_edits()
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        Vec::new()
-    }
+    wasm::update_ime_request(enabled, cursor);
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -90,7 +243,6 @@ pub(crate) mod wasm {
     use crate::core::keyboard::{self, key::Named};
     use crate::core::{Event as CoreEvent, Rectangle};
     use std::cell::RefCell;
-    use std::collections::VecDeque;
     use std::sync::Arc;
     use wasm_bindgen::JsCast;
     use wasm_bindgen::JsValue;
@@ -111,9 +263,6 @@ pub(crate) mod wasm {
         shadow_sel_end_utf16: usize,
         pointer_down_pos: Option<(f64, f64)>,
         pointer_exceeded_slop: bool,
-        pending_core_events: VecDeque<CoreEvent>,
-        pending_surrounding_edits: VecDeque<SurroundingEdit>,
-        surrounding_observer: Option<Arc<dyn Fn() + Send + Sync>>,
         wake_redraw: Option<Arc<dyn Fn()>>,
         installed_on_canvas: bool,
         listeners: Vec<Box<dyn std::any::Any>>,
@@ -133,9 +282,6 @@ pub(crate) mod wasm {
                 shadow_sel_end_utf16: 1,
                 pointer_down_pos: None,
                 pointer_exceeded_slop: false,
-                pending_core_events: VecDeque::new(),
-                pending_surrounding_edits: VecDeque::new(),
-                surrounding_observer: None,
                 wake_redraw: None,
                 installed_on_canvas: false,
                 listeners: Vec::new(),
@@ -145,6 +291,17 @@ pub(crate) mod wasm {
 
     thread_local! {
         static BRIDGE: RefCell<WasmImeBridgeState> = RefCell::new(WasmImeBridgeState::default());
+    }
+
+    pub(crate) fn wake_redraw() {
+        let wake = BRIDGE.with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .and_then(|st| st.wake_redraw.clone())
+        });
+        if let Some(wake) = wake {
+            wake();
+        }
     }
 
     pub(crate) fn is_ime_element_active() -> bool {
@@ -202,25 +359,6 @@ pub(crate) mod wasm {
             return;
         }
         let _ = el.focus();
-    }
-
-    pub(crate) fn drain_core_events() -> Vec<CoreEvent> {
-        BRIDGE.with(|cell| cell.borrow_mut().pending_core_events.drain(..).collect())
-    }
-
-    pub(crate) fn set_surrounding_observer(observer: Option<Arc<dyn Fn() + Send + Sync>>) {
-        BRIDGE.with(|cell| {
-            cell.borrow_mut().surrounding_observer = observer;
-        });
-    }
-
-    pub(crate) fn take_pending_surrounding_edits() -> Vec<SurroundingEdit> {
-        BRIDGE.with(|cell| {
-            cell.borrow_mut()
-                .pending_surrounding_edits
-                .drain(..)
-                .collect()
-        })
     }
 
     pub(crate) fn set_surrounding_text(surrounding: Option<SurroundingText>) {
@@ -515,14 +653,11 @@ pub(crate) mod wasm {
             let on_comp_start = Closure::<dyn FnMut(web_sys::CompositionEvent)>::new(
                 move |_ev: web_sys::CompositionEvent| {
                     BRIDGE.with(|c| {
-                        let mut b = c.borrow_mut();
-                        b.is_composing = true;
-                        b.pending_core_events
-                            .push_back(CoreEvent::InputMethod(input_method::Event::Opened));
-                        if let Some(ref wake) = b.wake_redraw {
-                            wake();
-                        }
+                        c.borrow_mut().is_composing = true;
                     });
+                    super::push_core_event(CoreEvent::InputMethod(
+                        input_method::Event::Opened,
+                    ));
                 },
             );
             let _ = ta.add_event_listener_with_callback(
@@ -535,15 +670,11 @@ pub(crate) mod wasm {
                 move |ev: web_sys::CompositionEvent| {
                     let data = ev.data().unwrap_or_default();
                     BRIDGE.with(|c| {
-                        let mut b = c.borrow_mut();
-                        b.is_composing = true;
-                        b.pending_core_events.push_back(CoreEvent::InputMethod(
-                            input_method::Event::Preedit(data, None),
-                        ));
-                        if let Some(ref wake) = b.wake_redraw {
-                            wake();
-                        }
+                        c.borrow_mut().is_composing = true;
                     });
+                    super::push_core_event(CoreEvent::InputMethod(
+                        input_method::Event::Preedit(data, None),
+                    ));
                 },
             );
             let _ = ta.add_event_listener_with_callback(
@@ -556,14 +687,14 @@ pub(crate) mod wasm {
             let on_comp_end = Closure::<dyn FnMut(web_sys::CompositionEvent)>::new(
                 move |_ev: web_sys::CompositionEvent| {
                     BRIDGE.with(|c| {
-                        let mut b = c.borrow_mut();
-                        b.is_composing = false;
-                        b.pending_core_events.push_back(CoreEvent::InputMethod(
-                            input_method::Event::Preedit(String::new(), None),
-                        ));
-                        b.pending_core_events
-                            .push_back(CoreEvent::InputMethod(input_method::Event::Closed));
+                        c.borrow_mut().is_composing = false;
                     });
+                    super::push_core_event(CoreEvent::InputMethod(
+                        input_method::Event::Preedit(String::new(), None),
+                    ));
+                    super::push_core_event(CoreEvent::InputMethod(
+                        input_method::Event::Closed,
+                    ));
                     process_textarea_diff(&ta_for_comp_end);
                 },
             );
@@ -656,27 +787,25 @@ pub(crate) mod wasm {
                     {
                         ev.prevent_default();
                         crate::clipboard::cache_wasm_clipboard_text(pasted.clone());
-                        BRIDGE.with(|c| {
+                        let surrounding_mode = BRIDGE.with(|c| {
                             let mut b = c.borrow_mut();
-                            if b.surrounding_mode {
-                                b.pending_surrounding_edits.push_back(SurroundingEdit::Replace {
-                                    delete_before_chars: 0,
-                                    delete_after_chars: 0,
-                                    text: pasted,
-                                });
-                                if let Some(ref obs) = b.surrounding_observer {
-                                    obs();
-                                }
-                            } else {
-                                b.pending_core_events.push_back(CoreEvent::InputMethod(
-                                    input_method::Event::Commit(pasted),
-                                ));
+                            let mode = b.surrounding_mode;
+                            if !mode {
                                 reset_fallback_sentinel(&mut b, &ta_for_paste);
                             }
-                            if let Some(ref wake) = b.wake_redraw {
-                                wake();
-                            }
+                            mode
                         });
+                        if surrounding_mode {
+                            super::push_surrounding_edit(SurroundingEdit::Replace {
+                                delete_before_chars: 0,
+                                delete_after_chars: 0,
+                                text: pasted,
+                            });
+                        } else {
+                            super::push_core_event(CoreEvent::InputMethod(
+                                input_method::Event::Commit(pasted),
+                            ));
+                        }
                     }
                 },
             );
@@ -700,28 +829,20 @@ pub(crate) mod wasm {
         modifiers: keyboard::Modifiers,
         text: Option<crate::core::SmolStr>,
     ) {
-        BRIDGE.with(|c| {
-            let mut b = c.borrow_mut();
-            b.pending_core_events
-                .push_back(CoreEvent::Keyboard(keyboard::Event::ModifiersChanged(
-                    modifiers,
-                )));
-            b.pending_core_events
-                .push_back(CoreEvent::Keyboard(keyboard::Event::KeyPressed {
-                    key: key.clone(),
-                    modified_key: key,
-                    physical_key: keyboard::key::Physical::Unidentified(
-                        keyboard::key::NativeCode::Unidentified,
-                    ),
-                    location: keyboard::Location::Standard,
-                    modifiers,
-                    text,
-                    repeat: false,
-                }));
-            if let Some(ref wake) = b.wake_redraw {
-                wake();
-            }
-        });
+        super::push_core_event(CoreEvent::Keyboard(
+            keyboard::Event::ModifiersChanged(modifiers),
+        ));
+        super::push_core_event(CoreEvent::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text,
+            repeat: false,
+        }));
     }
 
     fn utf16_to_char_idx(s: &str, target_utf16: usize) -> usize {
@@ -739,6 +860,8 @@ pub(crate) mod wasm {
 
     fn process_textarea_diff(ta: &web_sys::HtmlTextAreaElement) {
         let new_val = ta.value();
+        let mut core_events: Vec<CoreEvent> = Vec::new();
+        let mut sur_edits: Vec<SurroundingEdit> = Vec::new();
         BRIDGE.with(|c| {
             let mut b = c.borrow_mut();
             if new_val == b.shadow_value {
@@ -748,27 +871,24 @@ pub(crate) mod wasm {
             if !b.surrounding_mode {
                 // Fallback sentinel mode for standard Iced `TextInput` widgets (`shadow == " "`).
                 if new_val.is_empty() {
-                    push_key_into(&mut b, Named::Backspace);
+                    core_events.push(named_key_event(Named::Backspace));
                 } else {
                     let stripped = new_val.strip_prefix(' ').unwrap_or(&new_val);
                     if stripped == "\n" || stripped.ends_with('\n') {
                         let before_nl = stripped.trim_end_matches('\n');
                         if !before_nl.is_empty() {
-                            b.pending_core_events.push_back(CoreEvent::InputMethod(
+                            core_events.push(CoreEvent::InputMethod(
                                 input_method::Event::Commit(before_nl.to_owned()),
                             ));
                         }
-                        push_key_into(&mut b, Named::Enter);
+                        core_events.push(named_key_event(Named::Enter));
                     } else if !stripped.is_empty() {
-                        b.pending_core_events.push_back(CoreEvent::InputMethod(
+                        core_events.push(CoreEvent::InputMethod(
                             input_method::Event::Commit(stripped.to_owned()),
                         ));
                     }
                 }
                 reset_fallback_sentinel(&mut b, ta);
-                if let Some(ref wake) = b.wake_redraw {
-                    wake();
-                }
                 return;
             }
 
@@ -777,13 +897,11 @@ pub(crate) mod wasm {
             // mobile autocorrect / predictive replacement (`"teh"` -> `"the "`).
             if b.has_leading_sentinel && !new_val.starts_with('\n') {
                 // Leading sentinel `\n` was deleted by soft-keyboard Backspace at offset 0!
-                b.pending_surrounding_edits
-                    .push_back(SurroundingEdit::MergePreviousBlock);
+                sur_edits.push(SurroundingEdit::MergePreviousBlock);
                 if !new_val.is_empty() && new_val != b.shadow_value.trim_start_matches('\n') {
                     // Restore shadow until next frame re-syncs from merged block.
                     ta.set_value(&b.shadow_value);
                 }
-                notify_and_wake(&b);
                 return;
             }
 
@@ -850,69 +968,59 @@ pub(crate) mod wasm {
             b.shadow_sel_end_utf16 = new_sel_end;
 
             if delete_before_chars == 0 && delete_after_chars == 0 && inserted == "\n" {
-                b.pending_surrounding_edits
-                    .push_back(SurroundingEdit::InsertBlockBreak);
+                sur_edits.push(SurroundingEdit::InsertBlockBreak);
             } else if inserted.contains('\n') {
                 let mut first = true;
                 for seg in inserted.split('\n') {
                     if first {
                         first = false;
                         if delete_before_chars > 0 || delete_after_chars > 0 || !seg.is_empty() {
-                            b.pending_surrounding_edits
-                                .push_back(SurroundingEdit::Replace {
-                                    delete_before_chars,
-                                    delete_after_chars,
-                                    text: seg.to_owned(),
-                                });
+                            sur_edits.push(SurroundingEdit::Replace {
+                                delete_before_chars,
+                                delete_after_chars,
+                                text: seg.to_owned(),
+                            });
                         }
                     } else {
-                        b.pending_surrounding_edits
-                            .push_back(SurroundingEdit::InsertBlockBreak);
+                        sur_edits.push(SurroundingEdit::InsertBlockBreak);
                         if !seg.is_empty() {
-                            b.pending_surrounding_edits
-                                .push_back(SurroundingEdit::Replace {
-                                    delete_before_chars: 0,
-                                    delete_after_chars: 0,
-                                    text: seg.to_owned(),
-                                });
+                            sur_edits.push(SurroundingEdit::Replace {
+                                delete_before_chars: 0,
+                                delete_after_chars: 0,
+                                text: seg.to_owned(),
+                            });
                         }
                     }
                 }
             } else {
-                b.pending_surrounding_edits
-                    .push_back(SurroundingEdit::Replace {
-                        delete_before_chars,
-                        delete_after_chars,
-                        text: inserted,
-                    });
+                sur_edits.push(SurroundingEdit::Replace {
+                    delete_before_chars,
+                    delete_after_chars,
+                    text: inserted,
+                });
             }
-
-            notify_and_wake(&b);
         });
+
+        for ev in core_events {
+            super::push_core_event(ev);
+        }
+        for edit in sur_edits {
+            super::push_surrounding_edit(edit);
+        }
     }
 
-    fn push_key_into(b: &mut WasmImeBridgeState, named: Named) {
+    fn named_key_event(named: Named) -> CoreEvent {
         let key = keyboard::Key::Named(named);
-        b.pending_core_events
-            .push_back(CoreEvent::Keyboard(keyboard::Event::KeyPressed {
-                key: key.clone(),
-                modified_key: key,
-                physical_key: keyboard::key::Physical::Unidentified(
-                    keyboard::key::NativeCode::Unidentified,
-                ),
-                location: keyboard::Location::Standard,
-                modifiers: keyboard::Modifiers::empty(),
-                text: None,
-                repeat: false,
-            }));
-    }
-
-    fn notify_and_wake(b: &WasmImeBridgeState) {
-        if let Some(ref obs) = b.surrounding_observer {
-            obs();
-        }
-        if let Some(ref wake) = b.wake_redraw {
-            wake();
-        }
+        CoreEvent::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        })
     }
 }
