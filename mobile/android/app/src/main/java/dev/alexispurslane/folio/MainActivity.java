@@ -85,6 +85,12 @@ public final class MainActivity extends NativeActivity {
     private boolean backCallbackRegistered = false;
     private long pendingOpenRequestId = 0L;
     private byte[] pendingSaveBytes = null;
+    private boolean hasSentSafeInsets = false;
+    private int lastSentTopPx = -1;
+    private int lastSentRightPx = -1;
+    private int lastSentBottomPx = -1;
+    private int lastSentLeftPx = -1;
+    private int lastSentImeBottomPx = -1;
 
     // -------------------------------------------------------------------------
     // Native JNI entry points implemented in crates/folio-ui/src/android_shell.rs
@@ -131,6 +137,17 @@ public final class MainActivity extends NativeActivity {
         MainActivity activity = currentActivity.get();
         if (activity != null) {
             activity.runOnUiThread(activity::applyLatestImeOnUiThread);
+        }
+    }
+
+    public static void onRustRequestShowIme() {
+        MainActivity activity = currentActivity.get();
+        if (activity != null) {
+            activity.runOnUiThread(() -> {
+                if (activity.imeView != null) {
+                    activity.imeView.requestShowKeyboard();
+                }
+            });
         }
     }
 
@@ -411,6 +428,7 @@ public final class MainActivity extends NativeActivity {
             int leftPx;
             int imeBottomPx;
 
+            boolean imeVisible;
             if (Build.VERSION.SDK_INT >= 30) {
                 Insets bars = windowInsets.getInsets(
                         WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
@@ -420,6 +438,7 @@ public final class MainActivity extends NativeActivity {
                 bottomPx = bars.bottom;
                 leftPx = bars.left;
                 imeBottomPx = ime.bottom;
+                imeVisible = windowInsets.isVisible(WindowInsets.Type.ime()) || imeBottomPx > 0;
             } else {
                 @SuppressWarnings("deprecation")
                 int t = windowInsets.getSystemWindowInsetTop();
@@ -436,14 +455,32 @@ public final class MainActivity extends NativeActivity {
                 bottomPx = stableB;
                 leftPx = l;
                 imeBottomPx = (b > stableB) ? b : 0;
+                imeVisible = imeBottomPx > 0;
             }
 
-            nativeOnSafeInsets(
-                    topPx / density,
-                    rightPx / density,
-                    bottomPx / density,
-                    leftPx / density,
-                    imeBottomPx / density);
+            if (imeView != null) {
+                imeView.setHostImeVisible(imeVisible);
+            }
+
+            if (!hasSentSafeInsets
+                    || topPx != lastSentTopPx
+                    || rightPx != lastSentRightPx
+                    || bottomPx != lastSentBottomPx
+                    || leftPx != lastSentLeftPx
+                    || imeBottomPx != lastSentImeBottomPx) {
+                hasSentSafeInsets = true;
+                lastSentTopPx = topPx;
+                lastSentRightPx = rightPx;
+                lastSentBottomPx = bottomPx;
+                lastSentLeftPx = leftPx;
+                lastSentImeBottomPx = imeBottomPx;
+                nativeOnSafeInsets(
+                        topPx / density,
+                        rightPx / density,
+                        bottomPx / density,
+                        leftPx / density,
+                        imeBottomPx / density);
+            }
             return windowInsets;
         });
         decor.post(decor::requestApplyInsets);

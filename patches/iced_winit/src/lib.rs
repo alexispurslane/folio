@@ -1380,7 +1380,7 @@ async fn run_instance<P>(
                                 }
                             });
 
-                            if window_events.is_empty() && messages.is_empty() {
+                            if window_events.is_empty() {
                                 continue;
                             }
 
@@ -1400,6 +1400,7 @@ async fn run_instance<P>(
                                 window::RedrawRequest::NextFrame,
                             );
 
+                            let mut ime_enabled_after_events = false;
                             match ui_state {
                                 user_interface::State::Updated {
                                     redraw_request: _redraw_request,
@@ -1407,6 +1408,10 @@ async fn run_instance<P>(
                                     mouse_interaction,
                                     ..
                                 } => {
+                                    ime_enabled_after_events = matches!(
+                                        input_method,
+                                        core::InputMethod::Enabled { .. }
+                                    );
                                     window.request_input_method(input_method);
                                     window.update_mouse(mouse_interaction);
 
@@ -1420,10 +1425,21 @@ async fn run_instance<P>(
                                 }
                             }
 
+                            let mut captured_non_surrounding_touch_press = false;
                             for (event, status) in window_events
                                 .into_iter()
                                 .zip(statuses.into_iter())
                             {
+                                if status == core::event::Status::Captured
+                                    && matches!(
+                                        event,
+                                        core::Event::Touch(
+                                            core::touch::Event::FingerPressed { .. }
+                                        )
+                                    )
+                                {
+                                    captured_non_surrounding_touch_press = true;
+                                }
                                 runtime.broadcast(
                                     subscription::Event::Interaction {
                                         window: id,
@@ -1431,6 +1447,13 @@ async fn run_instance<P>(
                                         status,
                                     },
                                 );
+                            }
+
+                            if captured_non_surrounding_touch_press
+                                && ime_enabled_after_events
+                                && platform_ime::latest_surrounding_text().is_none()
+                            {
+                                platform_ime::request_show_keyboard();
                             }
 
                             interact_span.finish();

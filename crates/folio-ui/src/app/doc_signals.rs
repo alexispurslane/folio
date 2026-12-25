@@ -1032,7 +1032,10 @@ impl FolioApp {
             LeftReleaseOutcome::EntityActivated(name) => {
                 self.inspect_entity_from_canvas(pane_id, &name)
             }
-            _ => Task::none(),
+            _ => {
+                iced_winit::platform_ime::request_show_keyboard();
+                Task::none()
+            }
         };
         Task::batch([focus_task, extra])
     }

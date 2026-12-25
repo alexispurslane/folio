@@ -78,6 +78,7 @@ final class FolioImeView extends View {
     private float caretW = 2f;
     private float caretH = 20f;
     private boolean pendingShowIme = false;
+    private boolean hostImeVisible = false;
     private boolean cursorUpdatesMonitor = false;
 
     private boolean surroundingActive = false;
@@ -144,6 +145,27 @@ final class FolioImeView extends View {
         }
     }
 
+    void setHostImeVisible(boolean visible) {
+        this.hostImeVisible = visible;
+    }
+
+    void requestShowKeyboard() {
+        if (!imeEnabled) {
+            return;
+        }
+        if (!hasFocus()) {
+            requestFocus();
+        }
+        if (hasWindowFocus()) {
+            pendingShowIme = false;
+            if (!hostImeVisible) {
+                showSoftInputNow();
+            }
+        } else {
+            pendingShowIme = true;
+        }
+    }
+
     void applyImeState(boolean enabled, int purpose, float x, float y, float w, float h) {
         boolean wasEnabled = this.imeEnabled;
         int prevPurpose = this.imePurpose;
@@ -163,11 +185,13 @@ final class FolioImeView extends View {
 
         InputMethodManager imm = getImm();
         if (enabled) {
-            if (!wasEnabled || !hasFocus()) {
+            if (!wasEnabled) {
                 requestFocus();
                 if (hasWindowFocus()) {
                     pendingShowIme = false;
-                    showSoftInputNow();
+                    if (!hostImeVisible) {
+                        showSoftInputNow();
+                    }
                 } else {
                     pendingShowIme = true;
                 }

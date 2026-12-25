@@ -283,16 +283,19 @@ where
         cursor: Rectangle,
         purpose: input_method::Purpose,
     ) {
-        if self.ime_state.is_none() {
+        let host_ime = crate::platform_ime::owns_window_ime();
+        if !host_ime && self.ime_state.is_none() {
             self.raw.set_ime_allowed(true);
         }
 
         if self.ime_state != Some((cursor, purpose)) {
-            self.raw.set_ime_cursor_area(
-                LogicalPosition::new(cursor.x, cursor.y),
-                LogicalSize::new(cursor.width, cursor.height),
-            );
-            self.raw.set_ime_purpose(conversion::ime_purpose(purpose));
+            if !host_ime {
+                self.raw.set_ime_cursor_area(
+                    LogicalPosition::new(cursor.x, cursor.y),
+                    LogicalSize::new(cursor.width, cursor.height),
+                );
+                self.raw.set_ime_purpose(conversion::ime_purpose(purpose));
+            }
 
             self.ime_state = Some((cursor, purpose));
         }
@@ -301,8 +304,11 @@ where
     }
 
     fn disable_ime(&mut self) {
+        let host_ime = crate::platform_ime::owns_window_ime();
         if self.ime_state.is_some() {
-            self.raw.set_ime_allowed(false);
+            if !host_ime {
+                self.raw.set_ime_allowed(false);
+            }
             self.ime_state = None;
         }
 

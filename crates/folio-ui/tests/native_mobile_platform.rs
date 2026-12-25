@@ -25,9 +25,9 @@ use iced_winit::clipboard::{
 use iced_winit::core::clipboard::Kind as ClipboardKind;
 use iced_winit::core::{Event as CoreEvent, input_method};
 use iced_winit::platform_ime::{
-    PlatformImeBackend, SurroundingEdit, SurroundingText, clear_ime_backend, has_ime_backend,
-    latest_surrounding_text, push_core_event, push_surrounding_edit, set_ime_backend,
-    set_surrounding_observer, take_pending_core_events,
+    PlatformImeBackend, SurroundingEdit, SurroundingText, apply_input_method_request,
+    clear_ime_backend, has_ime_backend, latest_surrounding_text, owns_window_ime, push_core_event,
+    push_surrounding_edit, set_ime_backend, set_surrounding_observer, take_pending_core_events,
 };
 use proptest::prelude::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -92,6 +92,7 @@ struct RecordingImeBackend {
     enabled_calls: Mutex<Vec<(bool, input_method::Purpose)>>,
     cursor_rects: Mutex<Vec<(f32, f32, f32, f32)>>,
     surrounding_updates: Mutex<Vec<Option<SurroundingText>>>,
+    show_keyboard_requests: AtomicUsize,
 }
 
 impl PlatformImeBackend for RecordingImeBackend {
@@ -114,6 +115,10 @@ impl PlatformImeBackend for RecordingImeBackend {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(state.cloned());
+    }
+
+    fn request_show_keyboard(&self) {
+        self.show_keyboard_requests.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -565,5 +570,318 @@ proptest! {
         prop_assert!(s.ime_bottom.is_finite() && s.ime_bottom >= 0.0);
         prop_assert_eq!(s.effective_bottom(), expected.bottom.max(expected.ime_bottom));
         prop_assert_eq!(s.vertical_total(), expected.top + expected.bottom.max(expected.ime_bottom));
+    }
+}
+
+struct HeadlessUiHarness {
+    viewport_size: Size,
+    renderer: iced_test::renderer::Renderer,
+    clipboard: Clipboard,
+}
+
+impl HeadlessUiHarness {
+    fn new(viewport_size: Size) -> Self {
+        use iced::{Font, Settings as IcedSettings};
+        use iced_test::core::renderer::Headless as _;
+        use iced_test::renderer::Renderer as HeadlessRenderer;
+
+        let settings = IcedSettings::default();
+        let renderer =
+            iced_test::futures::futures::executor::block_on(HeadlessRenderer::new(
+                Font::DEFAULT,
+                settings.default_text_size,
+                Some("tiny-skia"),
+            ))
+            .expect("create tiny-skia headless renderer");
+        Self {
+            viewport_size,
+            renderer,
+            clipboard: Clipboard::unconnected(),
+        }
+    }
+
+    fn step(&mut self, app: &mut FolioApp, events: &[CoreEvent]) {
+        use iced_winit::core::{mouse, renderer};
+        use iced_winit::runtime::{UserInterface, user_interface};
+
+        let mut messages = Vec::new();
+        {
+            let mut ui = UserInterface::build(
+                app.view(),
+                self.viewport_size,
+                user_interface::Cache::default(),
+                &mut self.renderer,
+            );
+            let (state, _statuses) = ui.update(
+                events,
+                mouse::Cursor::Unavailable,
+                &mut self.renderer,
+                &mut self.clipboard,
+                &mut messages,
+            );
+            ui.draw(
+                &mut self.renderer,
+                &iced::Theme::Light,
+                &renderer::Style {
+                    text_color: iced::Color::BLACK,
+                },
+                mouse::Cursor::Unavailable,
+            );
+            if let user_interface::State::Updated { input_method, .. } = state
+                && !events.is_empty()
+            {
+                apply_input_method_request(&input_method);
+            }
+        }
+        for msg in messages {
+            let _ = app.update(msg);
+        }
+    }
+}
+
+#[test]
+fn regression_soft_keyboard_does_not_flicker_across_safe_insets_redraws_or_captured_overlays() {
+    use folio_ui::command_palette::PaletteMessage;
+    use iced::{Point, touch};
+    use iced_winit::core::{InputMethod, Rectangle, window};
+
+    let _lock = lock_global_platform_hooks();
+    let _guard = HookCleanupGuard;
+
+    let backend = Arc::new(RecordingImeBackend::default());
+    set_ime_backend(Arc::clone(&backend) as Arc<dyn PlatformImeBackend>);
+    assert!(
+        owns_window_ime(),
+        "registered PlatformImeBackend must own window IME so winit set_ime_allowed never fights it"
+    );
+
+    let (_dir, mut app) = boot_app_with_text("First paragraph.\n\nSecond paragraph for mobile IME.");
+    let viewport_size = Size::new(390.0, 844.0);
+    let _ = app.update(Message::WindowResized(viewport_size));
+    app.sync_platform_shell_state();
+    let mut harness = HeadlessUiHarness::new(viewport_size);
+
+    let redraw = CoreEvent::Window(window::Event::RedrawRequested(
+        std::time::Instant::now(),
+    ));
+    harness.step(&mut app, std::slice::from_ref(&redraw));
+    assert_eq!(
+        *backend.enabled_calls.lock().unwrap(),
+        vec![(true, input_method::Purpose::Normal)],
+    );
+
+    // Second redraw picks up measured caret geometry without re-emitting set_ime_enabled
+    harness.step(&mut app, std::slice::from_ref(&redraw));
+    let converged_rect_calls = backend.cursor_rects.lock().unwrap().len();
+
+    // Stationary redraw emits zero enabled or cursor_rect updates
+    harness.step(&mut app, std::slice::from_ref(&redraw));
+    assert_eq!(
+        *backend.enabled_calls.lock().unwrap(),
+        vec![(true, input_method::Purpose::Normal)],
+    );
+    assert_eq!(
+        backend.cursor_rects.lock().unwrap().len(),
+        converged_rect_calls,
+    );
+
+    // Captured overlay frame + SafeInsets keyboard animation never toggle IME off and on
+    apply_input_method_request(&InputMethod::Disabled);
+    for step in 1..=6 {
+        let _ = app.update(Message::Worker(WorkerEvent::PlatformSafeInsetsChanged(
+            SafeInsets {
+                top: 48.0,
+                right: 0.0,
+                bottom: 24.0,
+                left: 0.0,
+                ime_bottom: step as f32 * 50.0,
+            },
+        )));
+        harness.step(&mut app, std::slice::from_ref(&redraw));
+    }
+    assert_eq!(
+        *backend.enabled_calls.lock().unwrap(),
+        vec![(true, input_method::Purpose::Normal)],
+    );
+
+    // Vertical touch pan scrolls prose without popping a dismissed keyboard back open
+    harness.step(
+        &mut app,
+        &[
+            CoreEvent::Touch(touch::Event::FingerPressed {
+                id: touch::Finger(1),
+                position: Point::new(180.0, 260.0),
+            }),
+            CoreEvent::Touch(touch::Event::FingerMoved {
+                id: touch::Finger(1),
+                position: Point::new(180.0, 180.0),
+            }),
+            CoreEvent::Touch(touch::Event::FingerLifted {
+                id: touch::Finger(1),
+                position: Point::new(180.0, 180.0),
+            }),
+        ],
+    );
+    assert_eq!(backend.show_keyboard_requests.load(Ordering::Relaxed), 0);
+
+    // Direct touch tap on prose explicitly asks the host to raise a dismissed soft keyboard
+    harness.step(
+        &mut app,
+        &[
+            CoreEvent::Touch(touch::Event::FingerPressed {
+                id: touch::Finger(2),
+                position: Point::new(180.0, 220.0),
+            }),
+            CoreEvent::Touch(touch::Event::FingerLifted {
+                id: touch::Finger(2),
+                position: Point::new(180.0, 220.0),
+            }),
+        ],
+    );
+    assert!(backend.show_keyboard_requests.load(Ordering::Relaxed) >= 1);
+
+    // Switching from DocumentWidget to Command Palette's focused TextInput avoids false->true bounce
+    let _ = app.update(Message::Palette(PaletteMessage::Open));
+    apply_input_method_request(&InputMethod::Enabled {
+        cursor: Rectangle::new(Point::new(40.0, 80.0), Size::new(2.0, 20.0)),
+        purpose: input_method::Purpose::Normal,
+        preedit: None,
+    });
+    assert_eq!(
+        *backend.enabled_calls.lock().unwrap(),
+        vec![(true, input_method::Purpose::Normal)],
+    );
+
+    // Opening a non-input modal (Settings) disables IME cleanly once on redraw
+    let _ = app.update(Message::ToggleSettings);
+    harness.step(&mut app, std::slice::from_ref(&redraw));
+    assert_eq!(
+        *backend.enabled_calls.lock().unwrap(),
+        vec![
+            (true, input_method::Purpose::Normal),
+            (false, input_method::Purpose::Normal),
+        ],
+    );
+}
+
+#[derive(Debug, Clone)]
+enum ImePbtOp {
+    SetSurrounding(bool),
+    FrameDisabled,
+    FrameEnabled {
+        x: i16,
+        y: i16,
+        secure: bool,
+    },
+}
+
+fn arb_ime_pbt_op() -> impl Strategy<Value = ImePbtOp> {
+    prop_oneof![
+        Just(ImePbtOp::SetSurrounding(true)),
+        Just(ImePbtOp::SetSurrounding(false)),
+        Just(ImePbtOp::FrameDisabled),
+        (0_i16..=400, 0_i16..=800, any::<bool>()).prop_map(|(x, y, secure)| {
+            ImePbtOp::FrameEnabled { x, y, secure }
+        }),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(96))]
+
+    #[test]
+    fn pbt_platform_ime_deduplicates_transitions_and_honors_surrounding_latch(
+        ops in prop::collection::vec(arb_ime_pbt_op(), 1..40),
+    ) {
+        use iced::{Point, Size};
+        use iced_winit::core::{InputMethod, Rectangle};
+        use iced_winit::platform_ime::set_surrounding_text;
+
+        let _lock = lock_global_platform_hooks();
+        let _guard = HookCleanupGuard;
+
+        let backend = Arc::new(RecordingImeBackend::default());
+        set_ime_backend(Arc::clone(&backend) as Arc<dyn PlatformImeBackend>);
+
+        let mut model_surrounding = false;
+        let mut model_last_purpose = input_method::Purpose::Normal;
+        let mut model_last_rect: Option<(f32, f32, f32, f32)> = None;
+        let mut expected_enabled: Vec<(bool, input_method::Purpose)> = Vec::new();
+        let mut expected_rects: Vec<(f32, f32, f32, f32)> = Vec::new();
+
+        for op in ops {
+            match op {
+                ImePbtOp::SetSurrounding(active) => {
+                    model_surrounding = active;
+                    if active {
+                        set_surrounding_text(Some(SurroundingText {
+                            text: "Paragraph".to_owned(),
+                            cursor_utf16: 3,
+                            anchor_utf16: 3,
+                            has_previous_block: false,
+                        }));
+                    } else {
+                        set_surrounding_text(None);
+                    }
+                }
+                ImePbtOp::FrameDisabled => {
+                    apply_input_method_request(&InputMethod::Disabled);
+                    let eff_enabled = model_surrounding;
+                    let purpose = if eff_enabled {
+                        model_last_purpose
+                    } else {
+                        input_method::Purpose::Normal
+                    };
+                    if expected_enabled.last().copied() != Some((eff_enabled, purpose)) {
+                        expected_enabled.push((eff_enabled, purpose));
+                    }
+                    if eff_enabled
+                        && let Some(r) = model_last_rect
+                        && expected_rects.last().copied() != Some(r)
+                    {
+                        expected_rects.push(r);
+                    }
+                }
+                ImePbtOp::FrameEnabled { x, y, secure } => {
+                    let purpose = if secure {
+                        input_method::Purpose::Secure
+                    } else {
+                        input_method::Purpose::Normal
+                    };
+                    let rect = Rectangle::new(
+                        Point::new(f32::from(x), f32::from(y)),
+                        Size::new(2.0, 20.0),
+                    );
+                    apply_input_method_request(&InputMethod::Enabled {
+                        cursor: rect,
+                        purpose,
+                        preedit: None,
+                    });
+                    model_last_purpose = purpose;
+                    let r_tuple = (rect.x, rect.y, rect.width, rect.height);
+                    model_last_rect = Some(r_tuple);
+                    if expected_enabled.last().copied() != Some((true, purpose)) {
+                        expected_enabled.push((true, purpose));
+                    }
+                    if expected_rects.last().copied() != Some(r_tuple) {
+                        expected_rects.push(r_tuple);
+                    }
+                }
+            }
+        }
+
+        let actual_enabled = backend.enabled_calls.lock().unwrap().clone();
+        let actual_rects = backend.cursor_rects.lock().unwrap().clone();
+
+        // Zero consecutive duplicate (enabled, purpose) calls
+        for pair in actual_enabled.windows(2) {
+            prop_assert_ne!(pair[0], pair[1]);
+        }
+        // Zero consecutive duplicate cursor_rect calls
+        for pair in actual_rects.windows(2) {
+            prop_assert_ne!(pair[0], pair[1]);
+        }
+        prop_assert_eq!(actual_enabled, expected_enabled);
+        prop_assert_eq!(actual_rects, expected_rects);
     }
 }

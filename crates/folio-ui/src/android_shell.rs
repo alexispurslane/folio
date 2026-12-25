@@ -130,6 +130,18 @@ impl PlatformImeBackend for AndroidJniHost {
             Ok(())
         });
     }
+
+    fn request_show_keyboard(&self) {
+        let _ = self.with_env_graceful(|env, cls| {
+            let _ = env.call_static_method(
+                cls,
+                jni_str!("onRustRequestShowIme"),
+                jni_sig!("()V"),
+                &[],
+            )?;
+            Ok(())
+        });
+    }
 }
 
 impl HostClipboardBackend for AndroidJniHost {

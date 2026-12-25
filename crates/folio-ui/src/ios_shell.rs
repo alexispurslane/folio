@@ -145,6 +145,16 @@ impl PlatformImeBackend for IosVtableHost {
             }
         }
     }
+
+    fn request_show_keyboard(&self) {
+        let snap = *self
+            .ime_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if snap.enabled {
+            self.notify_ime_state(snap);
+        }
+    }
 }
 
 impl HostClipboardBackend for IosVtableHost {

@@ -68,12 +68,21 @@ pub trait PlatformImeBackend: Send + Sync {
     /// Publishes the focused editor's surrounding text, or `None` when no surrounding editor holds
     /// focus.
     fn set_surrounding_text(&self, state: Option<&SurroundingText>);
+
+    /// Explicitly asks the host OS to raise the soft keyboard in response to a direct user tap on
+    /// an active text target (for example, after the user dismissed the soft keyboard with the
+    /// Android navigation-bar hide button while keeping editor focus).
+    fn request_show_keyboard(&self) {}
 }
 
 #[derive(Default)]
 struct PlatformImeState {
     backend: Option<Arc<dyn PlatformImeBackend>>,
     surrounding: Option<SurroundingText>,
+    has_published_surrounding: bool,
+    last_cursor: Option<(crate::core::Rectangle, crate::core::input_method::Purpose)>,
+    notified_enabled: Option<(bool, crate::core::input_method::Purpose)>,
+    notified_rect: Option<crate::core::Rectangle>,
     observer: Option<Arc<dyn Fn() + Send + Sync>>,
     pending_surrounding_edits: VecDeque<SurroundingEdit>,
     pending_core_events: VecDeque<crate::core::Event>,
@@ -92,6 +101,10 @@ fn ime_state() -> &'static Mutex<PlatformImeState> {
 pub fn set_ime_backend(backend: Arc<dyn PlatformImeBackend>) {
     if let Ok(mut st) = ime_state().lock() {
         st.backend = Some(backend);
+        st.has_published_surrounding = false;
+        st.last_cursor = None;
+        st.notified_enabled = None;
+        st.notified_rect = None;
         HAS_IME_BACKEND.store(true, Ordering::Release);
     }
 }
@@ -100,6 +113,11 @@ pub fn set_ime_backend(backend: Arc<dyn PlatformImeBackend>) {
 pub fn clear_ime_backend() {
     if let Ok(mut st) = ime_state().lock() {
         st.backend = None;
+        st.surrounding = None;
+        st.has_published_surrounding = false;
+        st.last_cursor = None;
+        st.notified_enabled = None;
+        st.notified_rect = None;
         HAS_IME_BACKEND.store(false, Ordering::Release);
     }
 }
@@ -108,6 +126,44 @@ pub fn clear_ime_backend() {
 #[must_use]
 pub fn has_ime_backend() -> bool {
     HAS_IME_BACKEND.load(Ordering::Acquire)
+}
+
+/// Returns `true` when `platform_ime` (native [`PlatformImeBackend`] or `wasm32` DOM bridge) is
+/// the sole authority for the window's OS input method, so `winit::window::Window::set_ime_allowed`
+/// must not contend with it.
+#[must_use]
+pub fn owns_window_ime() -> bool {
+    cfg!(any(
+        target_arch = "wasm32",
+        target_os = "android",
+        target_os = "ios"
+    )) || HAS_IME_BACKEND.load(Ordering::Acquire)
+}
+
+/// Requests the registered [`PlatformImeBackend`] to raise the host soft keyboard in response to
+/// an explicit user tap on an active text input or surrounding-text editor.
+pub fn request_show_keyboard() {
+    if HAS_IME_BACKEND.load(Ordering::Acquire) {
+        let backend = ime_state().lock().ok().and_then(|st| st.backend.clone());
+        if let Some(backend) = backend {
+            backend.request_show_keyboard();
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = wasm::focus_if_enabled();
+    }
+}
+
+/// Applies a frame's [`crate::core::InputMethod`] outcome from `UserInterface` to the active
+/// platform input-method bridge.
+pub fn apply_input_method_request(input_method: &crate::core::InputMethod) {
+    match input_method {
+        crate::core::InputMethod::Disabled => notify_ime_enabled(false, None),
+        crate::core::InputMethod::Enabled {
+            cursor, purpose, ..
+        } => notify_ime_enabled(true, Some((*cursor, *purpose))),
+    }
 }
 
 /// Returns the latest cached [`SurroundingText`] snapshot published by the active editor.
@@ -177,8 +233,13 @@ pub fn take_pending_core_events() -> Vec<crate::core::Event> {
 pub fn set_surrounding_text(surrounding: Option<SurroundingText>) {
     let backend = match ime_state().lock() {
         Ok(mut st) => {
-            st.surrounding = surrounding.clone();
-            st.backend.clone()
+            if st.has_published_surrounding && st.surrounding == surrounding {
+                None
+            } else {
+                st.has_published_surrounding = true;
+                st.surrounding = surrounding.clone();
+                st.backend.clone()
+            }
         }
         Err(_) => None,
     };
@@ -218,17 +279,52 @@ pub(crate) fn notify_ime_enabled(
     cursor: Option<(crate::core::Rectangle, crate::core::input_method::Purpose)>,
 ) {
     if HAS_IME_BACKEND.load(Ordering::Acquire) {
-        let backend = ime_state().lock().ok().and_then(|st| st.backend.clone());
-        if let Some(backend) = backend {
-            if enabled {
-                if let Some((rect, purpose)) = cursor {
-                    backend.set_ime_enabled(true, purpose);
-                    backend.set_cursor_rect(rect.x, rect.y, rect.width, rect.height);
-                } else {
-                    backend.set_ime_enabled(true, crate::core::input_method::Purpose::Normal);
-                }
+        let dispatch = ime_state().lock().ok().and_then(|mut st| {
+            let backend = st.backend.clone()?;
+            if enabled && let Some(cur) = cursor {
+                st.last_cursor = Some(cur);
+            }
+            // When `st.surrounding.is_some()`, `FolioApp` is the single authority declaring that
+            // the active document editor owns surrounding-text IME focus, even on frames where
+            // `iced::widget::Stack::update` short-circuits on a captured overlay event before
+            // visiting `DocumentWidget`.
+            let effective_enabled = (enabled && cursor.is_some()) || st.surrounding.is_some();
+            let effective_purpose = if enabled && let Some((_, purpose)) = cursor {
+                purpose
+            } else if effective_enabled && let Some((_, purpose)) = st.last_cursor {
+                purpose
             } else {
-                backend.set_ime_enabled(false, crate::core::input_method::Purpose::Normal);
+                crate::core::input_method::Purpose::Normal
+            };
+            let effective_rect = if enabled && let Some((rect, _)) = cursor {
+                Some(rect)
+            } else if effective_enabled {
+                st.last_cursor.map(|(rect, _)| rect)
+            } else {
+                None
+            };
+
+            let emit_enabled = (st.notified_enabled != Some((effective_enabled, effective_purpose)))
+                .then(|| {
+                    st.notified_enabled = Some((effective_enabled, effective_purpose));
+                    (effective_enabled, effective_purpose)
+                });
+            let emit_rect = match effective_rect {
+                Some(rect) if effective_enabled && st.notified_rect != Some(rect) => {
+                    st.notified_rect = Some(rect);
+                    Some(rect)
+                }
+                _ => None,
+            };
+            Some((backend, emit_enabled, emit_rect))
+        });
+
+        if let Some((backend, emit_enabled, emit_rect)) = dispatch {
+            if let Some((eff_enabled, eff_purpose)) = emit_enabled {
+                backend.set_ime_enabled(eff_enabled, eff_purpose);
+            }
+            if let Some(rect) = emit_rect {
+                backend.set_cursor_rect(rect.x, rect.y, rect.width, rect.height);
             }
         }
     }
