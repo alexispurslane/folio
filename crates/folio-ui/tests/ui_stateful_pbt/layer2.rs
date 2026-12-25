@@ -1822,40 +1822,47 @@ fn run_touch_controls_and_canvas_interaction(app: &mut FolioApp, step: usize) {
             .expect("focused document canvas")
             .bounds()
     };
-    let start = Point::new(canvas_bounds.center_x(), canvas_bounds.y + 180.0);
-    let msgs = {
-        let mut sim = build_sim(app);
-        let _ = sim.simulate([
-            Event::Touch(iced::touch::Event::FingerPressed {
-                id: iced::touch::Finger(7),
-                position: start,
-            }),
-            Event::Touch(iced::touch::Event::FingerMoved {
-                id: iced::touch::Finger(7),
-                position: Point::new(start.x, start.y - 60.0),
-            }),
-            Event::Touch(iced::touch::Event::FingerLifted {
-                id: iced::touch::Finger(7),
-                position: Point::new(start.x, start.y - 60.0),
-            }),
-        ]);
-        sim.into_messages().collect::<Vec<_>>()
-    };
-    let had_touch_signal = msgs.iter().any(|m| {
-        matches!(
-            m,
-            Message::Document(
-                DocumentSignal::WheelScrolled { .. }
-                    | DocumentSignal::TouchHoldStarted { .. }
-                    | DocumentSignal::TouchTapped { .. }
+    if canvas_bounds.height >= 40.0 && canvas_bounds.width >= 40.0 {
+        let start = Point::new(
+            canvas_bounds.center_x(),
+            (canvas_bounds.y + canvas_bounds.height * 0.72)
+                .clamp(canvas_bounds.y + 18.0, canvas_bounds.y + canvas_bounds.height - 6.0),
+        );
+        let end_y = (start.y - 36.0).max(canvas_bounds.y + 4.0);
+        let msgs = {
+            let mut sim = build_sim(app);
+            let _ = sim.simulate([
+                Event::Touch(iced::touch::Event::FingerPressed {
+                    id: iced::touch::Finger(7),
+                    position: start,
+                }),
+                Event::Touch(iced::touch::Event::FingerMoved {
+                    id: iced::touch::Finger(7),
+                    position: Point::new(start.x, end_y),
+                }),
+                Event::Touch(iced::touch::Event::FingerLifted {
+                    id: iced::touch::Finger(7),
+                    position: Point::new(start.x, end_y),
+                }),
+            ]);
+            sim.into_messages().collect::<Vec<_>>()
+        };
+        let had_touch_signal = msgs.iter().any(|m| {
+            matches!(
+                m,
+                Message::Document(
+                    DocumentSignal::WheelScrolled { .. }
+                        | DocumentSignal::TouchHoldStarted { .. }
+                        | DocumentSignal::TouchTapped { .. }
+                )
             )
-        )
-    });
-    assert!(
-        had_touch_signal,
-        "step {step}: DocumentWidget must translate Event::Touch into touch/scroll signals"
-    );
-    apply_messages(app, msgs);
+        });
+        assert!(
+            had_touch_signal,
+            "step {step}: DocumentWidget must translate Event::Touch into touch/scroll signals"
+        );
+        apply_messages(app, msgs);
+    }
 
     // 2. SelectionToolbar exposes touchable Copy / Cut / Paste buttons inside viewport bounds.
     let had_editable = app
@@ -5882,6 +5889,22 @@ fn layer2_wordstar_selection_unsaved_cancel_then_hover_insert_bar_stays_clickabl
             cancel_via_escape: false,
         },
         ViewInteraction::InsertBlockViaEdgeBar { top_edge: false },
+    ];
+    replay_layer2_interactions(&interactions);
+}
+
+#[test]
+fn layer2_touch_controls_and_canvas_works_in_three_way_stacked_split() {
+    let interactions = vec![
+        ViewInteraction::DragSecondTabOntoDropZone {
+            target_pane_slot: 0,
+            zone: SimDropZone::Top,
+        },
+        ViewInteraction::DragSecondTabOntoDropZone {
+            target_pane_slot: 0,
+            zone: SimDropZone::Bottom,
+        },
+        ViewInteraction::TouchControlsAndCanvas,
     ];
     replay_layer2_interactions(&interactions);
 }

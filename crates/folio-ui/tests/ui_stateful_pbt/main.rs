@@ -884,6 +884,36 @@ fn regression_shrunk_512_stress_screenplay_entity_autocomplete_and_noop_save() {
         SwarmProfile::ScreenplayHeavy,
         1,
         &noop_entity_save_after_autosave_trace,
-        (&done, &acts, &cov, start, 3),
+        (&done, &acts, &cov, start, 4),
+    );
+
+    // 3. Shrunk 512-case counterexample from pbt_l1_edit_and_kill_ring_heavy:
+    //    EditorKillOp(CopyRegion / KillRegion / Yank) in WordStar mode must dispatch WordStar's
+    //    SelCopy / SelCut / EditPaste slots rather than CUA Ctrl+C / Ctrl+X / Ctrl+V.
+    let wordstar_kill_ring_yank_trace = vec![
+        UiAction::MutateSetting(actions::TypoMutation::Keymap(folio_core::KeymapMode::WordStar)),
+        UiAction::PositionCursorAndSelect {
+            block_slot: 0,
+            pos_kind: BlockOffsetPos::Start,
+            motion: actions::SelectMotionKind::ChordCharForward,
+        },
+        UiAction::EditorKillOp(actions::KillOpKind::CopyRegion),
+        UiAction::TriggerEnterBlockShortcut {
+            block_slot: 0,
+            trigger_idx: 1,
+            via_keys: true,
+        },
+        UiAction::PositionCursorAndSelect {
+            block_slot: 1,
+            pos_kind: BlockOffsetPos::Start,
+            motion: actions::SelectMotionKind::CharForward,
+        },
+        UiAction::EditorKillOp(actions::KillOpKind::Yank),
+    ];
+    run_swarm_trace(
+        SwarmProfile::EditAndKillRingHeavy,
+        3,
+        &wordstar_kill_ring_yank_trace,
+        (&done, &acts, &cov, start, 4),
     );
 }

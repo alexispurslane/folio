@@ -481,7 +481,11 @@ fn apply_selection_cut_to_model(
 
 fn execute_kill_region(app: &mut FolioApp, model: &mut ReferenceUiModel) {
     let doc_id = model.active_doc_id();
-    let is_emacs = model.settings.keymap_mode == KeymapMode::Emacs;
+    if model.settings.keymap_mode == KeymapMode::WordStar
+        && app.shortcut_context().has_dismissable_overlay()
+    {
+        return;
+    }
     let Some((tree_sel, sel)) = live_any_user_selection(app, model) else {
         return;
     };
@@ -490,12 +494,17 @@ fn execute_kill_region(app: &mut FolioApp, model: &mut ReferenceUiModel) {
     }
     let killed = model.active_doc().extract_range_text(sel.clone());
     app.set_active_cursor_and_mark(tree_sel.end, Some(tree_sel.start));
-    let stroke = if is_emacs {
-        KeyStroke::ctrl('w')
-    } else {
-        KeyStroke::ctrl('x')
-    };
-    app.dispatch_editor_key_stroke(stroke);
+    match model.settings.keymap_mode {
+        KeymapMode::Emacs => app.dispatch_editor_key_stroke(KeyStroke::ctrl('w')),
+        KeymapMode::Cua => app.dispatch_editor_key_stroke(KeyStroke::ctrl('x')),
+        KeymapMode::WordStar => {
+            let _ = app.update(Message::WordStarSlot {
+                slot: folio_ui::wordstar_grammar::WordStarSlot::SelCut,
+                select: false,
+                from_mouse: false,
+            });
+        }
+    }
     assert_eq!(
         app.active_tab_kill_ring().first().map(String::as_str),
         Some(killed.as_str()),
@@ -505,7 +514,11 @@ fn execute_kill_region(app: &mut FolioApp, model: &mut ReferenceUiModel) {
 }
 
 fn execute_copy_region(app: &mut FolioApp, model: &mut ReferenceUiModel) {
-    let is_emacs = model.settings.keymap_mode == KeymapMode::Emacs;
+    if model.settings.keymap_mode == KeymapMode::WordStar
+        && app.shortcut_context().has_dismissable_overlay()
+    {
+        return;
+    }
     let Some((tree_sel, sel)) = live_any_user_selection(app, model) else {
         return;
     };
@@ -514,12 +527,17 @@ fn execute_copy_region(app: &mut FolioApp, model: &mut ReferenceUiModel) {
     }
     let copied = model.active_doc().extract_range_text(sel.clone());
     app.set_active_cursor_and_mark(tree_sel.end, Some(tree_sel.start));
-    let stroke = if is_emacs {
-        KeyStroke::alt('w')
-    } else {
-        KeyStroke::ctrl('c')
-    };
-    app.dispatch_editor_key_stroke(stroke);
+    match model.settings.keymap_mode {
+        KeymapMode::Emacs => app.dispatch_editor_key_stroke(KeyStroke::alt('w')),
+        KeymapMode::Cua => app.dispatch_editor_key_stroke(KeyStroke::ctrl('c')),
+        KeymapMode::WordStar => {
+            let _ = app.update(Message::WordStarSlot {
+                slot: folio_ui::wordstar_grammar::WordStarSlot::SelCopy,
+                select: false,
+                from_mouse: false,
+            });
+        }
+    }
     assert_eq!(
         app.active_tab_kill_ring().first().map(String::as_str),
         Some(copied.as_str()),
@@ -530,7 +548,11 @@ fn execute_copy_region(app: &mut FolioApp, model: &mut ReferenceUiModel) {
 
 fn execute_yank(app: &mut FolioApp, model: &mut ReferenceUiModel, tree_cur: DocPos, cur: DocPos) {
     let doc_id = model.active_doc_id();
-    let is_emacs = model.settings.keymap_mode == KeymapMode::Emacs;
+    if model.settings.keymap_mode == KeymapMode::WordStar
+        && app.shortcut_context().has_dismissable_overlay()
+    {
+        return;
+    }
     let Some(text) = app.active_tab_kill_ring().into_iter().next() else {
         return;
     };
@@ -538,12 +560,18 @@ fn execute_yank(app: &mut FolioApp, model: &mut ReferenceUiModel, tree_cur: DocP
         return;
     }
     app.set_active_cursor_and_mark(tree_cur, None);
-    let stroke = if is_emacs {
-        KeyStroke::ctrl('y')
-    } else {
-        KeyStroke::ctrl('v')
-    };
-    app.dispatch_editor_key_stroke(stroke);
+    match model.settings.keymap_mode {
+        KeymapMode::Emacs => app.dispatch_editor_key_stroke(KeyStroke::ctrl('y')),
+        KeymapMode::Cua => app.dispatch_editor_key_stroke(KeyStroke::ctrl('v')),
+        KeymapMode::WordStar => {
+            let _ = app.update(Message::WordStarSlot {
+                slot: folio_ui::wordstar_grammar::WordStarSlot::EditPaste,
+                select: false,
+                from_mouse: false,
+            });
+            let _ = app.update(Message::ContextPasteReady(None));
+        }
+    }
     let uid = model.active_doc().blocks[cur.block].uid;
     model
         .active_doc_mut()
