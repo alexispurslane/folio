@@ -221,12 +221,16 @@ impl FolioApp {
         let menu_btn = kit::with_id(
             MULTI_BLOCK_MENU_BUTTON_ID,
             button(
-                row![
-                    text(label).size(12.5).color(kit::rgba(p.ink)),
-                    icons::icon_svg(icons::CHEVRON_DOWN_SVG, 11.5, kit::rgba(p.muted_ink)),
-                ]
-                .spacing(5)
-                .align_y(Alignment::Center),
+                container(
+                    row![
+                        text(label).size(12.5).color(kit::rgba(p.ink)),
+                        icons::icon_svg(icons::CHEVRON_DOWN_SVG, 11.5, kit::rgba(p.muted_ink)),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                )
+                .height(Length::Fill)
+                .center_y(Length::Fill),
             )
             .padding([0, 10])
             .height(Length::Fixed(30.0))
