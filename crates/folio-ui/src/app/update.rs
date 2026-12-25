@@ -215,6 +215,7 @@ impl FolioApp {
             | Message::FaviconFetched(_, _) => self.update_firefox_sync(message),
 
             Message::OpenInsertPicker(_, _, _, _)
+            | Message::OpenInsertBelowPickerFocused
             | Message::OpenConvertPickerFocused
             | Message::InsertBlockType(_, _, _)
             | Message::BlockPickerQueryChanged(_)

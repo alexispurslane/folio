@@ -42,6 +42,7 @@ pub const WORDSTAR_SLOT_MOVE_UP_ID: &str = "wordstar-slot-move-up";
 pub const WORDSTAR_SLOT_MOVE_DOWN_ID: &str = "wordstar-slot-move-down";
 pub const WORDSTAR_SLOT_DUPLICATE_ID: &str = "wordstar-slot-duplicate";
 pub const WORDSTAR_SLOT_TURN_INTO_ID: &str = "wordstar-slot-turn-into";
+pub const WORDSTAR_SLOT_INSERT_BELOW_ID: &str = "wordstar-slot-insert-below";
 
 /// Active left-hand WordStar ring scope (persisted in `settings.json`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -83,6 +84,7 @@ pub enum WordStarSlot {
     BlockMoveDown,
     BlockDuplicate,
     BlockTurnInto,
+    BlockInsertBelow,
 }
 
 impl WordStarSlot {
@@ -157,6 +159,7 @@ impl WordStarSlot {
             Self::BlockMoveDown => "L",
             Self::BlockDuplicate => "J",
             Self::BlockTurnInto => "/",
+            Self::BlockInsertBelow => "N",
         }
     }
 
@@ -177,6 +180,7 @@ impl WordStarSlot {
             Self::BlockMoveDown => Some(WORDSTAR_SLOT_MOVE_DOWN_ID),
             Self::BlockDuplicate => Some(WORDSTAR_SLOT_DUPLICATE_ID),
             Self::BlockTurnInto => Some(WORDSTAR_SLOT_TURN_INTO_ID),
+            Self::BlockInsertBelow => Some(WORDSTAR_SLOT_INSERT_BELOW_ID),
             _ => None,
         }
     }
@@ -230,6 +234,7 @@ impl WordStarSlot {
             (Self::BlockMoveDown, _) => "↓ Blk",
             (Self::BlockDuplicate, _) => "Dup",
             (Self::BlockTurnInto, _) => "Type…",
+            (Self::BlockInsertBelow, _) => "New…",
         };
         text.to_owned()
     }
@@ -282,6 +287,7 @@ pub fn map_wordstar_chord(
             'l' => Some(WordStarSlot::BlockMoveDown),
             'j' => Some(WordStarSlot::BlockDuplicate),
             '/' | '?' => Some(WordStarSlot::BlockTurnInto),
+            'n' => Some(WordStarSlot::BlockInsertBelow),
             _ => None,
         },
         _ => None,

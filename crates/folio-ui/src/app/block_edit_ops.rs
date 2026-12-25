@@ -32,6 +32,7 @@ impl FolioApp {
                 }));
                 self.focus_popup_input(INSERT_PICKER_SEARCH_ID)
             }
+            Message::OpenInsertBelowPickerFocused => self.open_insert_below_picker_for_focused_pane(),
             Message::OpenConvertPickerFocused => self.open_convert_picker_for_focused_pane(),
             Message::BlockPickerQueryChanged(query) => {
                 if let Some((pane_id, mode)) = self
@@ -250,17 +251,76 @@ impl FolioApp {
             .is_some_and(|open| open.doc.read(|doc| doc.has_metadata_block()))
     }
 
-    fn open_convert_picker_for_focused_pane(&mut self) -> Task<Message> {
+    fn open_block_picker_overlay(
+        &mut self,
+        pane_id: PaneId,
+        mode: BlockPickerMode,
+        anchor: (f32, f32),
+        selected: usize,
+    ) -> Task<Message> {
+        self.open_overlay(ActiveOverlay::InsertPicker(InsertPickerState {
+            pane_id,
+            mode,
+            x: anchor.0,
+            y: anchor.1,
+            query: String::new(),
+            selected,
+        }));
+        self.focus_popup_input(INSERT_PICKER_SEARCH_ID)
+    }
+
+    fn focused_pane_and_tab(&self) -> Option<(PaneId, &crate::doc_widget::LiveTabModel)> {
         let pane_id = self.workspace.focused_pane;
-        let Some(entry) = self.workspace.active_tab_of(pane_id).cloned() else {
+        let entry = self.workspace.active_tab_of(pane_id)?;
+        let tab = self.tab_models.get(&entry.tab_id)?;
+        Some((pane_id, tab))
+    }
+
+    fn open_insert_below_picker_for_focused_pane(&mut self) -> Task<Message> {
+        let Some((pane_id, tab)) = self.focused_pane_and_tab() else {
             return Task::none();
         };
-        let Some(tab) = self.tab_models.get(&entry.tab_id) else {
+        let (insert_at, anchor) = tab.doc.read(|doc| {
+            let count = doc.block_count();
+            if count == 0 {
+                return (0, (48.0, 48.0));
+            }
+            let anchor_block = tab
+                .selected_blocks
+                .iter()
+                .rev()
+                .copied()
+                .find(|&i| i < count)
+                .unwrap_or_else(|| tab.session.cursor.block.min(count - 1));
+            let insert_at = (anchor_block + 1).min(count);
+            let applied = tab.last_applied_parting;
+            let anchor = tab
+                .visible_blocks
+                .iter()
+                .find(|br| br.block_idx == anchor_block)
+                .map(|br| {
+                    let rest_y = br.y - applied.map_or(0.0, |p| p.y_offset_for(br.block_idx));
+                    (
+                        (br.x + br.width * 0.5 - 158.0).max(24.0),
+                        (rest_y + br.height + 4.0).max(24.0),
+                    )
+                })
+                .unwrap_or_else(|| {
+                    let caret = tab.current_caret_rect();
+                    (caret.x.max(24.0), (caret.y + caret.height + 6.0).max(24.0))
+                });
+            (insert_at, anchor)
+        });
+        self.open_block_picker_overlay(pane_id, BlockPickerMode::Insert { insert_at }, anchor, 0)
+    }
+
+    fn open_convert_picker_for_focused_pane(&mut self) -> Task<Message> {
+        let Some((pane_id, tab)) = self.focused_pane_and_tab() else {
             return Task::none();
         };
-        let (block_idx, can_convert, x, y) = tab.doc.read(|doc| {
+        let (block_idx, can_convert, anchor) = tab.doc.read(|doc| {
             if doc.block_count() == 0 {
-                return (0, false, 48.0, 48.0);
+                return (0, false, (48.0, 48.0));
             }
             let targets: Vec<usize> = if tab.selected_blocks.is_empty() {
                 vec![tab.session.cursor.block.min(doc.block_count() - 1)]
@@ -272,7 +332,7 @@ impl FolioApp {
                     .collect()
             };
             let Some(&first) = targets.first() else {
-                return (0, false, 48.0, 48.0);
+                return (0, false, (48.0, 48.0));
             };
             let is_sole_meta = targets.len() == 1
                 && doc.block(first).data.block_type() == BlockType::DocumentMetadata;
@@ -280,21 +340,18 @@ impl FolioApp {
             let caret = tab.current_caret_rect();
             let ax = caret.x.max(24.0);
             let ay = (caret.y + caret.height + 6.0).max(24.0);
-            (first, !is_sole_meta && !any_transcluded, ax, ay)
+            (first, !is_sole_meta && !any_transcluded, (ax, ay))
         });
         if !can_convert {
             return Task::none();
         }
         let selected = self.initial_block_menu_selected(pane_id, block_idx);
-        self.open_overlay(ActiveOverlay::InsertPicker(InsertPickerState {
+        self.open_block_picker_overlay(
             pane_id,
-            mode: BlockPickerMode::Convert { block_idx },
-            x,
-            y,
-            query: String::new(),
+            BlockPickerMode::Convert { block_idx },
+            anchor,
             selected,
-        }));
-        self.focus_popup_input(INSERT_PICKER_SEARCH_ID)
+        )
     }
 
     fn step_block_picker_grid_horizontal(&mut self, dx: isize) {

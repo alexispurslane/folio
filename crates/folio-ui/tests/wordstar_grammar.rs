@@ -63,9 +63,9 @@ proptest! {
     fn prop_wordstar_chord_map_covers_rings_and_selection_gates(
         minimal in any::<bool>(),
         has_sel in any::<bool>(),
-        ch_idx in 0usize..28,
+        ch_idx in 0usize..29,
     ) {
-        const KEYS: [Key; 28] = [
+        const KEYS: [Key; 29] = [
             Key::Char('e'), Key::Char('x'), Key::Char('s'), Key::Char('d'),
             Key::Char('a'), Key::Char('f'), Key::Char('w'), Key::Char('z'),
             Key::Char('r'), Key::Char('c'),
@@ -73,6 +73,7 @@ proptest! {
             Key::Char('k'), Key::Char('y'), Key::Backspace,
             Key::Char('p'), Key::Char(','), Key::Char('.'),
             Key::Char('o'), Key::Char('l'), Key::Char('j'), Key::Char('/'),
+            Key::Char('n'),
             Key::Char('q'), Key::Char('t'), Key::Char('g'), Key::Char('v'),
         ];
         let ring = if minimal { WordStarRingMode::Minimal } else { WordStarRingMode::Extended };
@@ -99,7 +100,7 @@ proptest! {
             }
         }
         // Core always-on keys must always map in both rings
-        if matches!(key, Key::Char('p' | ',' | '.' | 'o' | 'l' | 'j' | '/')) {
+        if matches!(key, Key::Char('p' | ',' | '.' | 'o' | 'l' | 'j' | '/' | 'n')) {
             prop_assert!(mapped.is_some());
         }
         if matches!(key, Key::Char('e' | 'x' | 's' | 'd')) {
@@ -433,6 +434,7 @@ fn wordstar_chord_table_and_slot_classification_contracts() {
         (Key::Char('j'), WordStarSlot::BlockDuplicate, false, false),
         (Key::Char('/'), WordStarSlot::BlockTurnInto, false, false),
         (Key::Char('?'), WordStarSlot::BlockTurnInto, false, false),
+        (Key::Char('n'), WordStarSlot::BlockInsertBelow, false, false),
     ];
 
     for (key, expected_slot, req_ext, req_sel) in all_cases {
@@ -956,4 +958,153 @@ fn wordstar_shift_hides_selection_and_action_decks_leaving_only_motion_rails() {
             "releasing Shift must restore the Blue selection verbs rail"
         );
     }
+}
+
+#[test]
+fn wordstar_ctrl_n_opens_insert_picker_below_and_focuses_new_block() {
+    use folio_ui::WORDSTAR_SLOT_INSERT_BELOW_ID;
+    use folio_ui::block_picker::INSERT_PICKER_SEARCH_ID;
+
+    let ws_ctx = ShortcutContext {
+        overlay: ShortcutOverlayState::None,
+        keymap_mode: KeymapMode::WordStar,
+    };
+    let cua_ctx = ShortcutContext {
+        keymap_mode: KeymapMode::Cua,
+        ..ws_ctx
+    };
+    let emacs_ctx = ShortcutContext {
+        keymap_mode: KeymapMode::Emacs,
+        ..ws_ctx
+    };
+
+    // 1. Ctrl+N intercepts as WordStarSlot::BlockInsertBelow in WordStar, rejects Ctrl+Shift+N,
+    // and leaves CUA and Emacs untouched.
+    assert!(matches!(
+        map_global_shortcut(
+            &key_event("n", keyboard::key::Code::KeyN, Modifiers::CTRL),
+            ws_ctx,
+        ),
+        ShortcutDispatch::Intercept(Message::WordStarSlot {
+            slot: WordStarSlot::BlockInsertBelow,
+            select: false,
+            from_mouse: false,
+        })
+    ));
+    assert!(matches!(
+        map_global_shortcut(
+            &key_event(
+                "n",
+                keyboard::key::Code::KeyN,
+                Modifiers::CTRL | Modifiers::SHIFT
+            ),
+            ws_ctx,
+        ),
+        ShortcutDispatch::PassThrough
+    ));
+    assert!(!matches!(
+        map_global_shortcut(
+            &key_event("n", keyboard::key::Code::KeyN, Modifiers::CTRL),
+            cua_ctx,
+        ),
+        ShortcutDispatch::Intercept(Message::WordStarSlot { .. })
+    ));
+    assert!(matches!(
+        map_global_shortcut(
+            &key_event("n", keyboard::key::Code::KeyN, Modifiers::CTRL),
+            emacs_ctx,
+        ),
+        ShortcutDispatch::PassThrough
+    ));
+
+    // 2. Given 2 paragraphs with caret in block 0, Ctrl+N opens the Insert Block picker and
+    // submitting inserts & focuses a new block at index 1 right below block 0.
+    let (_dir, mut app) = boot_wordstar_app();
+    let pane = app.inspect_ui_state().focused_pane;
+    app.type_in_block_at(0, 0, "First paragraph");
+    let _ = app.update(Message::InsertBlockType(pane, 1, BlockType::Text));
+    app.type_in_block_at(1, 0, "Second paragraph");
+    app.set_active_cursor_and_mark(DocPos::new(0, 5), None);
+    let ids_before = app.inspect_ui_state().active_doc_block_ids;
+
+    let _ = app.update(Message::WordStarSlot {
+        slot: WordStarSlot::BlockInsertBelow,
+        select: false,
+        from_mouse: false,
+    });
+    assert!(
+        !app.is_editor_focused(),
+        "Ctrl+N must open the Insert Block picker and move focus to its search box"
+    );
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 760.0),
+            app.view(),
+        );
+        assert!(
+            sim.find(iced_test::selector::id(INSERT_PICKER_SEARCH_ID))
+                .is_ok(),
+            "Ctrl+N must render the shared Insert Block picker"
+        );
+    }
+    let _ = app.update(Message::BlockPickerQueryChanged("heading 2".to_owned()));
+    let _ = app.update(Message::BlockPickerSubmit);
+    let after = app.inspect_ui_state();
+    assert!(
+        app.is_editor_focused(),
+        "submitting Insert Block picker must refocus the editor"
+    );
+    assert_eq!(after.active_doc_blocks.len(), ids_before.len() + 1);
+    assert_eq!(after.active_doc_blocks[1].0, BlockType::Heading2);
+    assert_eq!(
+        app.active_tab_cursor_and_mark().map(|(c, _)| c),
+        Some(DocPos::new(1, 0))
+    );
+    assert_eq!(after.active_doc_block_ids[0], ids_before[0]);
+    assert_eq!(after.active_doc_block_ids[2], ids_before[1]);
+
+    // 3. Multi-block selection [0, 1] + clicking [N] New… on the Teal Action Deck opens the picker
+    // targeting right below block 1 (index 2) without stealing focus back to the editor.
+    app.set_active_cursor_and_mark(DocPos::new(0, 0), None);
+    let _ = app.update(Message::WordStarSlot {
+        slot: WordStarSlot::BlockDown,
+        select: true,
+        from_mouse: false,
+    });
+    let _ = app.update(Message::WordStarSlot {
+        slot: WordStarSlot::BlockDown,
+        select: true,
+        from_mouse: false,
+    });
+    let _ = app.update(Message::WordStarCtrlChanged(true));
+    let ep = app.wordstar_dwell_epoch();
+    let _ = app.update(Message::WordStarDwellTimeout(ep));
+    let click_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 760.0),
+            app.view(),
+        );
+        let _ = sim
+            .click(iced_test::selector::id(WORDSTAR_SLOT_INSERT_BELOW_ID))
+            .expect("[N] New… button on Teal Action Deck must be clickable");
+        sim.into_messages().collect()
+    };
+    for msg in click_msgs {
+        let _ = app.update(msg);
+    }
+    assert!(
+        !app.is_editor_focused(),
+        "clicking [N] New… on the Teal Action Deck must keep focus in the Insert Block picker"
+    );
+    let _ = app.update(Message::BlockPickerQueryChanged("code block".to_owned()));
+    let _ = app.update(Message::BlockPickerSubmit);
+    let after_multi = app.inspect_ui_state();
+    assert_eq!(after_multi.active_doc_blocks.len(), ids_before.len() + 2);
+    assert_eq!(after_multi.active_doc_blocks[2].0, BlockType::Code);
+    assert_eq!(
+        app.active_tab_cursor_and_mark().map(|(c, _)| c),
+        Some(DocPos::new(2, 0))
+    );
 }

@@ -300,9 +300,20 @@ impl FolioApp {
                 self.input.wordstar_hud.dismiss();
                 self.dispatch_update(Message::OpenConvertPickerFocused)
             }
+            WordStarSlot::BlockInsertBelow => {
+                self.input.wordstar_hud.dismiss();
+                self.dispatch_update(Message::OpenInsertBelowPickerFocused)
+            }
         };
         self.sync_wordstar_rail_motion();
-        if from_mouse && !matches!(slot, WordStarSlot::SelLink | WordStarSlot::BlockTurnInto) {
+        if from_mouse
+            && !matches!(
+                slot,
+                WordStarSlot::SelLink
+                    | WordStarSlot::BlockTurnInto
+                    | WordStarSlot::BlockInsertBelow
+            )
+        {
             return Task::batch([task, self.focus_editor()]);
         }
         task

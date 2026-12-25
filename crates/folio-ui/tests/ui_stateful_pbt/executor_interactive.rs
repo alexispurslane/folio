@@ -1497,6 +1497,11 @@ pub fn execute_citation_action(
             query_idx,
             accept,
         } => execute_ctrl_slash_convert(app, model, *block_slot, *query_idx, *accept),
+        UiAction::CtrlNInsertBelow {
+            block_slot,
+            query_idx,
+            accept,
+        } => execute_ctrl_n_insert_below(app, model, *block_slot, *query_idx, *accept),
         UiAction::TriggerCitationAutocomplete {
             block_slot,
             query_idx,
@@ -1950,6 +1955,64 @@ fn execute_ctrl_slash_convert(
         assert!(
             app.is_editor_focused(),
             "dismissing the Ctrl+/ convert picker must refocus the editor"
+        );
+    }
+    model.sync_search_after_context_change(model.search.focused_idx);
+}
+
+/// Opens the WordStar `Ctrl+N` Insert-below picker on `block_slot`, filters by `SLASH_QUERIES`,
+/// and either submits (inserting and focusing the new block right below `block_slot` while
+/// preserving every existing block's `BlockId`) or dismisses with Escape.
+fn execute_ctrl_n_insert_below(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    block_slot: usize,
+    query_idx: usize,
+    accept: bool,
+) {
+    let user_len = model.active_doc().blocks.len();
+    if user_len == 0 || !app.is_editor_focused() {
+        return;
+    }
+    let b_idx = block_slot % user_len;
+    let block = &model.active_doc().blocks[b_idx];
+    if block.kind == BlockType::Transclusion {
+        return;
+    }
+    let (query, expected, _) = SLASH_QUERIES[query_idx % SLASH_QUERIES.len()];
+    let doc_id = model.active_doc_id();
+    let before_blocks = model.active_doc().blocks.clone();
+    let tree_idx = model.logical_to_tree_block_idx(b_idx);
+    app.set_active_cursor_and_mark(DocPos::new(tree_idx, 0), None);
+
+    let _ = app.update(Message::OpenInsertBelowPickerFocused);
+    assert!(
+        !app.is_editor_focused(),
+        "OpenInsertBelowPickerFocused must open the insert block picker and move focus to its search box"
+    );
+    let _ = app.update(Message::BlockPickerQueryChanged(query.to_owned()));
+    if accept {
+        let _ = app.update(Message::BlockPickerSubmit);
+        assert!(
+            app.is_editor_focused(),
+            "submitting the Ctrl+N insert-below picker must close it and refocus the editor"
+        );
+        let expected_cursor_block = tree_idx + 1;
+        assert_eq!(
+            app.active_tab_cursor_and_mark().map(|(c, _)| c),
+            Some(DocPos::new(expected_cursor_block, 0)),
+            "submitting Ctrl+N must place the cursor inside the newly inserted block right below block {tree_idx}"
+        );
+        model.record_block_type_usage(expected);
+        model
+            .active_doc_mut()
+            .insert_block_at(b_idx + 1, expected, "");
+        sync_model_ignores_after_structural_change(model, doc_id, &before_blocks);
+    } else {
+        let _ = app.update(Message::DismissOverlay);
+        assert!(
+            app.is_editor_focused(),
+            "dismissing the Ctrl+N insert-below picker must refocus the editor"
         );
     }
     model.sync_search_after_context_change(model.search.focused_idx);

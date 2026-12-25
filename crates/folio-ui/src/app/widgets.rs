@@ -1174,6 +1174,7 @@ fn map_global_wordstar_chord(
             slot,
             crate::wordstar_grammar::WordStarSlot::SelLink
                 | crate::wordstar_grammar::WordStarSlot::BlockTurnInto
+                | crate::wordstar_grammar::WordStarSlot::BlockInsertBelow
         )
     {
         return Some(ShortcutDispatch::Suppress);

@@ -657,6 +657,12 @@ pub enum UiAction {
         query_idx: usize,
         accept: bool,
     },
+    /// Opens the WordStar `Ctrl+N` Insert-below block picker, fuzzy-searches, and submits or cancels.
+    CtrlNInsertBelow {
+        block_slot: usize,
+        query_idx: usize,
+        accept: bool,
+    },
     CiteBookmarkKey(usize),
     EditCitationModal {
         key_slot: usize,
@@ -1215,6 +1221,13 @@ fn arb_citation_action() -> impl Strategy<Value = UiAction> {
         ),
         3 => (0usize..8, 0usize..SLASH_QUERIES.len(), any::<bool>()).prop_map(
             |(block_slot, query_idx, accept)| UiAction::CtrlSlashConvert {
+                block_slot,
+                query_idx,
+                accept,
+            },
+        ),
+        3 => (0usize..8, 0usize..SLASH_QUERIES.len(), any::<bool>()).prop_map(
+            |(block_slot, query_idx, accept)| UiAction::CtrlNInsertBelow {
                 block_slot,
                 query_idx,
                 accept,

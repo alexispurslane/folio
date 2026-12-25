@@ -5622,18 +5622,63 @@ fn run_wordstar_hud_and_mouse_action(app: &mut FolioApp, step: usize) {
         "step {step}: WordStar selection rail format must preserve BlockId"
     );
 
-    // Stage 2: holding Ctrl past dwell fills in the remaining rails & Teal Action Deck.
+    // Stage 2: holding Ctrl past dwell fills in the remaining rails & Teal Action Deck, and
+    // clicking [N] New… opens the Insert Block picker targeting right below `target`.
     let _ = app.update(Message::WordStarCtrlChanged(true));
     let epoch = app.wordstar_dwell_epoch();
     let _ = app.update(Message::WordStarDwellTimeout(epoch));
-    {
+    let insert_click_msgs: Vec<Message> = {
         let mut sim = build_sim(app);
         assert!(
             sim.find(iced_test::selector::id(folio_ui::WORDSTAR_SLOT_PASTE_ID))
                 .is_ok(),
             "step {step}: Ctrl dwell must fill in the Teal Action Deck"
         );
+        let _ = sim
+            .click(iced_test::selector::id(
+                folio_ui::WORDSTAR_SLOT_INSERT_BELOW_ID,
+            ))
+            .unwrap_or_else(|e| {
+                panic!("step {step}: [N] New… button on Teal Action Deck not clickable: {e:?}")
+            });
+        sim.into_messages().collect()
+    };
+    apply_messages(app, insert_click_msgs);
+    assert!(
+        !app.is_editor_focused(),
+        "step {step}: clicking [N] New… must move focus to the Insert Block picker search input"
+    );
+    {
+        let mut sim = build_sim(app);
+        assert!(
+            sim.find(iced_test::selector::id(
+                folio_ui::block_picker::INSERT_PICKER_SEARCH_ID
+            ))
+            .is_ok(),
+            "step {step}: clicking [N] New… must render the Insert Block picker"
+        );
     }
+    let _ = app.update(Message::BlockPickerQueryChanged("quote".to_owned()));
+    let _ = app.update(Message::BlockPickerSubmit);
+    let after_insert = app.inspect_ui_state();
+    assert!(
+        app.is_editor_focused(),
+        "step {step}: submitting the Insert Block picker from [N] New… must refocus the editor"
+    );
+    assert_eq!(
+        after_insert.active_doc_block_ids[target], id_before,
+        "step {step}: inserting below via [N] New… must preserve the focused block's BlockId"
+    );
+    assert_eq!(
+        after_insert.active_doc_blocks[target + 1].0,
+        BlockType::Quote,
+        "step {step}: submitting Quote from [N] New… must insert a Quote block right below target"
+    );
+    assert_eq!(
+        app.active_tab_cursor_and_mark().map(|(c, _)| c),
+        Some(DocPos::new(target + 1, 0)),
+        "step {step}: submitting from [N] New… must focus the newly inserted block right below target"
+    );
     let _ = app.update(Message::WordStarCtrlChanged(false));
     let _ = app.update(Message::SetKeymap(prev_mode));
 }

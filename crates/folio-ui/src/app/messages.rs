@@ -183,6 +183,7 @@ pub enum Message {
 
     // Notion-style hover block inserter, left drag gripper, block selection, and image blocks
     OpenInsertPicker(PaneId, usize, f32, f32),
+    OpenInsertBelowPickerFocused,
     OpenConvertPickerFocused,
     InsertBlockType(PaneId, usize, BlockType),
     BlockPickerQueryChanged(String),

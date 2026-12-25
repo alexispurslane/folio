@@ -282,6 +282,7 @@ fn execute_step_inner(
         UiAction::TriggerCitationAutocomplete { .. }
         | UiAction::SlashConvert { .. }
         | UiAction::CtrlSlashConvert { .. }
+        | UiAction::CtrlNInsertBelow { .. }
         | UiAction::CiteBookmarkKey(_)
         | UiAction::EditCitationModal { .. }
         | UiAction::ForgetCitationUrl(_)

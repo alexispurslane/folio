@@ -676,6 +676,7 @@ fn view_always_on_action_deck<'a>(ctx: &HudRenderContext) -> Element<'a, Message
         action_text_pill(WordStarSlot::BlockMoveDown, teal, ctx),
         action_text_pill(WordStarSlot::BlockDuplicate, teal, ctx),
         action_text_pill(WordStarSlot::BlockTurnInto, teal, ctx),
+        action_text_pill(WordStarSlot::BlockInsertBelow, teal, ctx),
     ]
     .spacing(2)
     .align_y(Alignment::Center);
