@@ -61,6 +61,7 @@ pub enum Message {
     WindowMaximizedQueried(window::Id, bool),
     WindowOpened(window::Id, iced::Size),
     WindowResized(iced::Size),
+    PlatformSafeInsetsChanged(crate::platform::SafeInsets),
     WindowScaleFactorObserved(f32),
     WindowSystemMenu,
     WindowClose,

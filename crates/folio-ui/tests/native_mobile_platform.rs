@@ -1,0 +1,569 @@
+//! Level 1 BDD scenario specs and Level 2 stateless property-based tests for Story #28:
+//! - Target-agnostic `PlatformImeBackend` and `HostClipboardBackend` (`iced_winit`)
+//! - `SafeInsets` sanitization, viewport shrinking under soft keyboard, and panel preservation
+//! - 3-tier renderer fallback backend ordering (`iced_wgpu::window::ordered_backend_candidates`)
+//! - Mobile POSIX app-sandbox directories and host file-picker capabilities (`platform.rs`)
+
+use folio_core::{BlockType, DocPos};
+use folio_spell::{PersonalDictionary, SpellDictionary};
+use folio_typo::FontLibrary;
+use folio_ui::app::{FolioBootConfig, LeftDrawer, Message, RightDrawer, ThemeChoice, WorkerEvent};
+use folio_ui::platform::{
+    MobileAppDirs, PlatformHostCallbacks, SafeInsets, clear_host_callbacks, clear_mobile_app_dirs,
+    default_cache_dir, default_config_dir, default_data_dir, default_documents_dir,
+    set_host_callbacks, set_mobile_app_dirs, surrounding_snapshot_json, uses_host_file_picker,
+    uses_virtual_ime,
+};
+use folio_ui::{FolioApp, PaperTheme};
+use iced::Size;
+use iced_wgpu::wgpu;
+use iced_wgpu::window::ordered_backend_candidates;
+use iced_winit::clipboard::{
+    Clipboard, HostClipboardBackend, clear_host_clipboard_backend, read_host_clipboard,
+    set_host_clipboard_backend, write_host_clipboard,
+};
+use iced_winit::core::clipboard::Kind as ClipboardKind;
+use iced_winit::core::{Event as CoreEvent, input_method};
+use iced_winit::platform_ime::{
+    PlatformImeBackend, SurroundingEdit, SurroundingText, clear_ime_backend, has_ime_backend,
+    latest_surrounding_text, push_core_event, push_surrounding_edit, set_ime_backend,
+    set_surrounding_observer, take_pending_core_events,
+};
+use proptest::prelude::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use tempfile::TempDir;
+
+/// Serializes tests that touch process-wide platform hooks (`PlatformImeBackend`,
+/// `HostClipboardBackend`, `MobileAppDirs`, `PlatformHostCallbacks`).
+fn lock_global_platform_hooks() -> MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+struct HookCleanupGuard;
+
+impl Drop for HookCleanupGuard {
+    fn drop(&mut self) {
+        clear_ime_backend();
+        set_surrounding_observer(None);
+        let _ = iced_winit::platform_ime::take_pending_surrounding_edits();
+        let _ = take_pending_core_events();
+        clear_host_clipboard_backend();
+        clear_host_callbacks();
+        clear_mobile_app_dirs();
+    }
+}
+
+fn shared_fonts() -> FontLibrary {
+    static FONTS: OnceLock<FontLibrary> = OnceLock::new();
+    FONTS.get_or_init(FontLibrary::load_default).clone()
+}
+
+fn shared_spell_dict() -> Arc<SpellDictionary> {
+    static DICT: OnceLock<Arc<SpellDictionary>> = OnceLock::new();
+    Arc::clone(DICT.get_or_init(|| {
+        Arc::new(SpellDictionary::load_default().unwrap_or_else(SpellDictionary::empty))
+    }))
+}
+
+fn boot_app_with_text(md: &str) -> (TempDir, FolioApp) {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("mobile-draft.md");
+    std::fs::write(&path, md).expect("write fixture");
+    let (mut app, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: shared_fonts(),
+        spell_dict: shared_spell_dict(),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![path],
+        settings_path: Some(dir.path().join("settings.json")),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    app.set_motion_instant_mode(true);
+    (dir, app)
+}
+
+#[derive(Default)]
+struct RecordingImeBackend {
+    enabled_calls: Mutex<Vec<(bool, input_method::Purpose)>>,
+    cursor_rects: Mutex<Vec<(f32, f32, f32, f32)>>,
+    surrounding_updates: Mutex<Vec<Option<SurroundingText>>>,
+}
+
+impl PlatformImeBackend for RecordingImeBackend {
+    fn set_ime_enabled(&self, enabled: bool, purpose: input_method::Purpose) {
+        self.enabled_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((enabled, purpose));
+    }
+
+    fn set_cursor_rect(&self, x: f32, y: f32, width: f32, height: f32) {
+        self.cursor_rects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((x, y, width, height));
+    }
+
+    fn set_surrounding_text(&self, state: Option<&SurroundingText>) {
+        self.surrounding_updates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(state.cloned());
+    }
+}
+
+#[derive(Default)]
+struct MockClipboardBackend {
+    text: Mutex<Option<String>>,
+}
+
+impl HostClipboardBackend for MockClipboardBackend {
+    fn read(&self) -> Option<String> {
+        self.text.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn write(&self, text: &str) {
+        *self.text.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.to_owned());
+    }
+}
+
+#[derive(Default)]
+struct RecordingHostCallbacks {
+    open_requests: Mutex<Vec<(u64, String)>>,
+    saved_files: Mutex<Vec<(String, String, Vec<u8>)>>,
+    themes: Mutex<Vec<(String, bool)>>,
+    back_targets: Mutex<Vec<bool>>,
+    opened_urls: Mutex<Vec<String>>,
+}
+
+impl PlatformHostCallbacks for RecordingHostCallbacks {
+    fn open_file_picker(&self, request_id: u64, accept: &str) {
+        self.open_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((request_id, accept.to_owned()));
+    }
+
+    fn save_file_bytes(&self, suggested_name: &str, mime_type: &str, bytes: &[u8]) {
+        self.saved_files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((suggested_name.to_owned(), mime_type.to_owned(), bytes.to_vec()));
+    }
+
+    fn set_theme(&self, hex_bg: &str, is_dark: bool) {
+        self.themes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((hex_bg.to_owned(), is_dark));
+    }
+
+    fn set_back_target(&self, has_target: bool) {
+        self.back_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(has_target);
+    }
+
+    fn open_url(&self, url: &str) {
+        self.opened_urls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(url.to_owned());
+    }
+}
+
+// --- Level 1 BDD Scenario Specs ---
+
+#[test]
+fn native_platform_ime_and_host_clipboard_round_trip_without_wasm32() {
+    let _lock = lock_global_platform_hooks();
+    let _guard = HookCleanupGuard;
+
+    // Given a registered mock native PlatformImeBackend and observer on host Linux
+    let backend = Arc::new(RecordingImeBackend::default());
+    set_ime_backend(Arc::clone(&backend) as Arc<dyn PlatformImeBackend>);
+    assert!(has_ime_backend());
+    assert!(uses_virtual_ime());
+
+    let wake_count = Arc::new(AtomicUsize::new(0));
+    let wake_clone = Arc::clone(&wake_count);
+    set_surrounding_observer(Some(Arc::new(move || {
+        wake_clone.fetch_add(1, Ordering::Relaxed);
+    })));
+
+    // And a booted FolioApp whose editor holds focus on a paragraph with a typo
+    let (_dir, mut app) = boot_app_with_text("Hello teh world");
+    app.set_active_cursor_and_mark(DocPos::new(0, "Hello teh".len()), None);
+    app.sync_platform_shell_state();
+
+    // Then the backend and synchronous O(1) cache receive the exact SurroundingText snapshot
+    let expected_surrounding = SurroundingText {
+        text: "Hello teh world".to_owned(),
+        cursor_utf16: 9,
+        anchor_utf16: 9,
+        has_previous_block: false,
+    };
+    assert_eq!(latest_surrounding_text(), Some(expected_surrounding.clone()));
+    assert_eq!(
+        backend
+            .surrounding_updates
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .flatten(),
+        Some(expected_surrounding)
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(&surrounding_snapshot_json()).expect("valid surrounding JSON");
+    assert_eq!(json["active"], true);
+    assert_eq!(json["text"], "Hello teh world");
+    assert_eq!(json["cursorUtf16"], 9);
+
+    // When a keyboard-blocking modal opens, SurroundingText clears to None
+    let _ = app.update(Message::ToggleSettings);
+    assert_eq!(latest_surrounding_text(), None);
+    assert_eq!(
+        backend
+            .surrounding_updates
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .flatten(),
+        None
+    );
+
+    // When the modal closes, SurroundingText resumes
+    let _ = app.update(Message::CloseSettings);
+    assert!(latest_surrounding_text().is_some());
+
+    // When native IME pushes autocorrect Replace, InsertBlockBreak, and MergePreviousBlock
+    push_surrounding_edit(SurroundingEdit::Replace {
+        delete_before_chars: 2,
+        delete_after_chars: 0,
+        text: "he".to_owned(),
+    });
+    assert_eq!(wake_count.load(Ordering::Relaxed), 1);
+    let _ = app.drain_platform_surrounding_edits();
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks,
+        vec![(BlockType::Text, "Hello the world".to_owned())]
+    );
+
+    push_surrounding_edit(SurroundingEdit::InsertBlockBreak);
+    let _ = app.drain_platform_surrounding_edits();
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks,
+        vec![
+            (BlockType::Text, "Hello the".to_owned()),
+            (BlockType::Text, " world".to_owned()),
+        ]
+    );
+
+    push_surrounding_edit(SurroundingEdit::MergePreviousBlock);
+    let _ = app.drain_platform_surrounding_edits();
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks,
+        vec![(BlockType::Text, "Hello the world".to_owned())]
+    );
+
+    // When native IME pushes Preedit and Commit core events, they drain in FIFO order
+    push_core_event(CoreEvent::InputMethod(input_method::Event::Preedit(
+        "nihon".to_owned(),
+        Some(0..5),
+    )));
+    push_core_event(CoreEvent::InputMethod(input_method::Event::Commit(
+        "日本".to_owned(),
+    )));
+    let drained = take_pending_core_events();
+    assert_eq!(
+        drained,
+        vec![
+            CoreEvent::InputMethod(input_method::Event::Preedit(
+                "nihon".to_owned(),
+                Some(0..5),
+            )),
+            CoreEvent::InputMethod(input_method::Event::Commit("日本".to_owned())),
+        ]
+    );
+    assert!(take_pending_core_events().is_empty());
+
+    // And HostClipboardBackend round-trips through Clipboard read/write
+    let clip_backend = Arc::new(MockClipboardBackend::default());
+    set_host_clipboard_backend(Arc::clone(&clip_backend) as Arc<dyn HostClipboardBackend>);
+    let mut clipboard = Clipboard::unconnected();
+    clipboard.write(ClipboardKind::Standard, "Copied from Folio".to_owned());
+    assert_eq!(
+        clipboard.read(ClipboardKind::Standard).as_deref(),
+        Some("Copied from Folio")
+    );
+    write_host_clipboard("Updated clipboard");
+    assert_eq!(read_host_clipboard().as_deref(), Some("Updated clipboard"));
+    assert_eq!(
+        clipboard.read(ClipboardKind::Standard).as_deref(),
+        Some("Updated clipboard")
+    );
+}
+
+#[test]
+fn safe_insets_shrinks_viewport_above_keyboard_sanitizes_invalid_values_and_preserves_panels() {
+    // Given a mobile-sized window with both desktop panel flags enabled and a multi-paragraph doc
+    let md = (0..40)
+        .map(|i| format!("Paragraph {i} with enough prose to scroll below the keyboard."))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let (_dir, mut app) = boot_app_with_text(&md);
+    let _ = app.update(Message::SelectLeftDrawer(LeftDrawer::Outline));
+    let _ = app.update(Message::SelectRightDrawer(RightDrawer::DocumentCitations));
+    let _ = app.update(Message::WindowResized(Size::new(390.0, 844.0)));
+    let panels_before = app.inspect_ui_state().panels;
+    assert!(panels_before.outline_open && panels_before.right_panel_open);
+
+    let active_tab_id = app
+        .workspace
+        .active_tab_of(app.workspace.focused_pane)
+        .expect("active tab")
+        .tab_id;
+    let height_without_insets = app.tab_models[&active_tab_id].last_viewport_height;
+
+    // When status bar + home indicator + soft keyboard insets arrive via Message
+    let kb_insets = SafeInsets {
+        top: 47.0,
+        right: 0.0,
+        bottom: 34.0,
+        left: 0.0,
+        ime_bottom: 300.0,
+    };
+    app.set_active_cursor_and_mark(DocPos::new(35, 0), None);
+    let _ = app.update(Message::PlatformSafeInsetsChanged(kb_insets));
+
+    // Then app.safe_insets() reflects the exact insets
+    assert_eq!(app.safe_insets(), kb_insets);
+    // And the effective editor viewport height shrinks by top + bottom.max(ime_bottom)
+    let height_with_kb = app.tab_models[&active_tab_id].last_viewport_height;
+    let expected_shrink = 47.0 + 300.0_f32.max(34.0);
+    assert!(
+        ((height_without_insets - height_with_kb) - expected_shrink).abs() <= 0.5,
+        "expected viewport height to shrink by {expected_shrink} px, went from {height_without_insets} to {height_with_kb}"
+    );
+    // And deep caret scrolled into view above the keyboard
+    assert!(
+        app.tab_models[&active_tab_id].scroll_y > 0.0,
+        "opening soft keyboard must scroll deep caret into view"
+    );
+    // And persisted desktop settings.panels stayed intact
+    assert_eq!(app.inspect_ui_state().panels, panels_before);
+    app.check_state_invariants();
+    app.check_internal_invariants();
+
+    // When invalid negative/NaN/infinite values arrive through WorkerEvent
+    let _ = app.update(Message::Worker(WorkerEvent::PlatformSafeInsetsChanged(
+        SafeInsets {
+            top: -10.0,
+            right: f32::NAN,
+            bottom: f32::INFINITY,
+            left: f32::NEG_INFINITY,
+            ime_bottom: 120.0,
+        },
+    )));
+    assert_eq!(
+        app.safe_insets(),
+        SafeInsets {
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+            ime_bottom: 120.0,
+        }
+    );
+    assert_eq!(app.inspect_ui_state().panels, panels_before);
+    app.check_state_invariants();
+    app.check_internal_invariants();
+}
+
+#[test]
+fn renderer_fallback_orders_mobile_and_forced_tiers_deterministically() {
+    let all = wgpu::Backends::all();
+
+    // Android defaults to Vulkan -> OpenGL ES 3.0 before falling back to tiny-skia CPU
+    assert_eq!(
+        ordered_backend_candidates(all, None, None, "android"),
+        vec![wgpu::Backends::VULKAN, wgpu::Backends::GL]
+    );
+
+    // iOS defaults to Metal before falling back to tiny-skia CPU
+    assert_eq!(
+        ordered_backend_candidates(all, None, None, "ios"),
+        vec![wgpu::Backends::METAL]
+    );
+
+    // Explicit FOLIO_FORCE_RENDER_TIER overrides platform defaults and WGPU_BACKEND
+    assert_eq!(
+        ordered_backend_candidates(all, Some(wgpu::Backends::GL), Some("vulkan"), "android"),
+        vec![wgpu::Backends::VULKAN]
+    );
+    assert_eq!(
+        ordered_backend_candidates(all, None, Some("gles"), "android"),
+        vec![wgpu::Backends::GL]
+    );
+    assert_eq!(
+        ordered_backend_candidates(all, None, Some("metal"), "ios"),
+        vec![wgpu::Backends::METAL]
+    );
+    assert_eq!(
+        ordered_backend_candidates(all, Some(wgpu::Backends::VULKAN), Some("cpu"), "android"),
+        Vec::<wgpu::Backends>::new()
+    );
+
+    // WGPU_BACKEND env override wins when FOLIO_FORCE_RENDER_TIER is unset
+    assert_eq!(
+        ordered_backend_candidates(all, Some(wgpu::Backends::GL), None, "android"),
+        vec![wgpu::Backends::GL]
+    );
+
+    // Desktop preserves configured backends unchanged
+    assert_eq!(
+        ordered_backend_candidates(all, None, None, "linux"),
+        vec![all]
+    );
+}
+
+#[test]
+fn mobile_posix_app_dirs_and_host_file_picker_open_and_save_on_real_disk() {
+    let _lock = lock_global_platform_hooks();
+    let _guard = HookCleanupGuard;
+
+    // Given registered MobileAppDirs pointing at isolated POSIX sandbox directories
+    let sandbox = TempDir::new().expect("sandbox temp dir");
+    let dirs = MobileAppDirs {
+        config_dir: sandbox.path().join("config"),
+        data_dir: sandbox.path().join("data"),
+        cache_dir: sandbox.path().join("cache"),
+        documents_dir: sandbox.path().join("documents"),
+        bundled_font_dir: Some(sandbox.path().join("bundled/fonts")),
+        bundled_dict_dir: Some(sandbox.path().join("bundled")),
+    };
+    set_mobile_app_dirs(dirs.clone());
+
+    // Then all four platform directory resolvers return the mobile sandbox paths
+    assert_eq!(default_config_dir(), Some(dirs.config_dir.clone()));
+    assert_eq!(default_data_dir(), dirs.data_dir);
+    assert_eq!(default_cache_dir(), dirs.cache_dir);
+    assert_eq!(default_documents_dir(), dirs.documents_dir);
+
+    // And when host file-picker callbacks are registered
+    let host = Arc::new(RecordingHostCallbacks::default());
+    set_host_callbacks(Arc::clone(&host) as Arc<dyn PlatformHostCallbacks>);
+    assert!(uses_host_file_picker());
+
+    let (_app_dir, mut app) = boot_app_with_text("# Initial\n\nBody.");
+
+    // When the user triggers OpenFileDialog, the host file picker receives a request
+    let _ = app.update(Message::OpenFileDialog);
+    let open_reqs = host.open_requests.lock().unwrap().clone();
+    assert_eq!(open_reqs.len(), 1);
+    assert!(open_reqs[0].0 >= 1);
+    assert!(open_reqs[0].1.contains(".md"));
+
+    // When the host returns external file bytes via WorkerEvent::ExternalBytesOpened
+    let _ = app.update(Message::Worker(WorkerEvent::ExternalBytesOpened {
+        name: "../nested/field-notes.md".to_owned(),
+        bytes: b"# Field Notes\n\nObserved on real POSIX disk.".to_vec(),
+    }));
+
+    // Then Folio persists the opened Markdown file to real POSIX disk inside documents_dir (not WasmVfs)
+    let expected_path = dirs.documents_dir.join("field-notes.md");
+    assert!(
+        expected_path.exists(),
+        "external bytes must materialize on real POSIX disk at {}",
+        expected_path.display()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&expected_path).expect("read posix file"),
+        "# Field Notes\n\nObserved on real POSIX disk."
+    );
+    let snap = app.inspect_ui_state();
+    assert_eq!(snap.active_doc_path.as_deref(), Some(expected_path.as_path()));
+    assert_eq!(snap.active_doc_title.as_deref(), Some("field-notes.md"));
+
+    // When the user triggers SaveAs and ExportHtml, bytes transfer through host save callback
+    let _ = app.update(Message::SaveAsActiveDocument);
+    let _ = app.update(Message::ExportHtml);
+    let saved = host.saved_files.lock().unwrap().clone();
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[0].0, "field-notes.md");
+    assert!(saved[0].1.contains("text/markdown"));
+    assert!(String::from_utf8_lossy(&saved[0].2).contains("Field Notes"));
+    assert_eq!(saved[1].0, "field-notes.html");
+    assert!(saved[1].1.contains("text/html"));
+    assert!(String::from_utf8_lossy(&saved[1].2).contains("Field Notes"));
+
+    // And changing theme notifies the host status-bar callback
+    let _ = app.update(Message::SelectTheme(ThemeChoice(PaperTheme::OledBlack)));
+    assert_eq!(
+        host.themes.lock().unwrap().last().cloned(),
+        Some(("#000000".to_owned(), true))
+    );
+}
+
+// --- Level 2 Stateless Property-Based Tests ---
+
+fn arb_dirty_f32() -> impl Strategy<Value = f32> {
+    prop_oneof![
+        4 => -500.0_f32..=1200.0_f32,
+        1 => Just(0.0_f32),
+        1 => Just(-0.0_f32),
+        1 => Just(f32::NAN),
+        1 => Just(f32::INFINITY),
+        1 => Just(f32::NEG_INFINITY),
+    ]
+}
+
+fn ref_sanitize(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0 { v } else { 0.0 }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    #[test]
+    fn pbt_safe_insets_sanitization_is_finite_non_negative_and_idempotent(
+        top in arb_dirty_f32(),
+        right in arb_dirty_f32(),
+        bottom in arb_dirty_f32(),
+        left in arb_dirty_f32(),
+        ime_bottom in arb_dirty_f32(),
+    ) {
+        let raw = SafeInsets {
+            top,
+            right,
+            bottom,
+            left,
+            ime_bottom,
+        };
+        let s = raw.sanitized();
+        let expected = SafeInsets {
+            top: ref_sanitize(top),
+            right: ref_sanitize(right),
+            bottom: ref_sanitize(bottom),
+            left: ref_sanitize(left),
+            ime_bottom: ref_sanitize(ime_bottom),
+        };
+        prop_assert_eq!(s, expected);
+        prop_assert_eq!(s.sanitized(), s);
+        prop_assert!(s.top.is_finite() && s.top >= 0.0);
+        prop_assert!(s.right.is_finite() && s.right >= 0.0);
+        prop_assert!(s.bottom.is_finite() && s.bottom >= 0.0);
+        prop_assert!(s.left.is_finite() && s.left >= 0.0);
+        prop_assert!(s.ime_bottom.is_finite() && s.ime_bottom >= 0.0);
+        prop_assert_eq!(s.effective_bottom(), expected.bottom.max(expected.ime_bottom));
+        prop_assert_eq!(s.vertical_total(), expected.top + expected.bottom.max(expected.ime_bottom));
+    }
+}

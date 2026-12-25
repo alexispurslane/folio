@@ -505,14 +505,39 @@ pub(super) fn build_initial_documents_with_recovery(
     }
 
     if entries.is_empty() {
-        entries.push(InitialDocEntry {
-            title: "Welcome.md".to_owned(),
-            path: None,
-            untitled_slot: None,
-            buf: DocumentBuffer::from_markdown(&default_welcome_markdown()),
-            base_sha256: None,
-            autosave_state: AutosaveState::Clean,
-        });
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            let docs_dir = crate::platform::default_documents_dir();
+            let _ = std::fs::create_dir_all(&docs_dir);
+            let welcome_path = docs_dir.join("Welcome.md");
+            if !welcome_path.exists() {
+                let _ = std::fs::write(&welcome_path, default_welcome_markdown());
+            }
+            if let Ok(loaded) = load_path_with_autosave_recovery(&welcome_path, autosave_dir, now_ms)
+            {
+                if loaded.recovered && initial_toast.is_empty() {
+                    initial_toast = format!("Recovered unsaved changes for {}", loaded.title);
+                }
+                entries.push(InitialDocEntry {
+                    title: loaded.title,
+                    path: loaded.path,
+                    untitled_slot: None,
+                    buf: loaded.buf,
+                    base_sha256: loaded.base_sha256,
+                    autosave_state: loaded.autosave_state,
+                });
+            }
+        }
+        if entries.is_empty() {
+            entries.push(InitialDocEntry {
+                title: "Welcome.md".to_owned(),
+                path: None,
+                untitled_slot: None,
+                buf: DocumentBuffer::from_markdown(&default_welcome_markdown()),
+                base_sha256: None,
+                autosave_state: AutosaveState::Clean,
+            });
+        }
     }
 
     let mut documents = HashMap::new();

@@ -2371,6 +2371,7 @@ fn execute_chrome_and_relaunch_action(
         UiAction::ResizeWindow { width, height } => {
             execute_resize_window(app, model, *width, *height);
         }
+        UiAction::SetSafeInsets(insets) => execute_set_safe_insets(app, model, *insets),
         UiAction::ToggleWorkbench => {
             let _ = app.update(Message::ToggleWorkbench);
             model.toggle_workbench();
@@ -2559,26 +2560,28 @@ fn execute_resize_window(
         "ResizeWindow must preserve focused pane"
     );
 
-    let left_docked = if expected_w >= 760.0 && after.panels.outline_open {
+    let safe_h = app.safe_insets().left + app.safe_insets().right;
+    let effective_w = (expected_w - safe_h).max(280.0);
+    let left_docked = if effective_w >= 760.0 && after.panels.outline_open {
         324.0
     } else {
         0.0
     };
     let right_docked = if after.panels.right_panel_open
-        && (expected_w >= 1040.0 || (expected_w >= 760.0 && !after.panels.outline_open))
+        && (effective_w >= 1040.0 || (effective_w >= 760.0 && !after.panels.outline_open))
     {
         340.0
     } else {
         0.0
     };
-    let center_w = (expected_w - left_docked - right_docked).max(240.0);
+    let center_w = (effective_w - left_docked - right_docked).max(240.0);
     let focused_rect = app
         .workspace
         .pane_rects()
         .into_iter()
         .find_map(|(pid, r)| (pid == after.focused_pane).then_some(r))
         .unwrap_or(folio_ui::PaneRect::FULL);
-    let expected_pane_w = if expected_w < 640.0 {
+    let expected_pane_w = if effective_w < 640.0 {
         center_w
     } else {
         (center_w * focused_rect.width).max(200.0)
@@ -2594,6 +2597,53 @@ fn execute_resize_window(
         "ResizeWindow({width}x{height}) must update HeightConvergenceWorker frame measure: got {}, expected {} (pane_w={expected_pane_w})",
         worker_typo.measure_px,
         expected_measure
+    );
+}
+
+fn execute_set_safe_insets(
+    app: &mut FolioApp,
+    model: &ReferenceUiModel,
+    incoming: folio_ui::SafeInsets,
+) {
+    let before = app.inspect_ui_state();
+    let before_overlay = active_escape_overlay(app);
+    let _ = app.update(Message::PlatformSafeInsetsChanged(incoming));
+
+    let clean = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+    let expected = folio_ui::SafeInsets {
+        top: clean(incoming.top),
+        right: clean(incoming.right),
+        bottom: clean(incoming.bottom),
+        left: clean(incoming.left),
+        ime_bottom: clean(incoming.ime_bottom),
+    };
+    assert_eq!(
+        app.safe_insets(),
+        expected,
+        "PlatformSafeInsetsChanged must store sanitized non-negative finite insets"
+    );
+
+    let after = app.inspect_ui_state();
+    assert_eq!(
+        after.panels, model.settings.panels,
+        "PlatformSafeInsetsChanged must never mutate settings.panels"
+    );
+    assert_eq!(
+        after.panels, before.panels,
+        "PlatformSafeInsetsChanged must preserve open/closed panel booleans"
+    );
+    assert_eq!(
+        after.overlays, before.overlays,
+        "PlatformSafeInsetsChanged must preserve open overlay state"
+    );
+    assert_eq!(
+        active_escape_overlay(app),
+        before_overlay,
+        "PlatformSafeInsetsChanged must not silently close open modals or popups"
+    );
+    assert_eq!(
+        after.focused_pane, before.focused_pane,
+        "PlatformSafeInsetsChanged must preserve focused pane"
     );
 }
 

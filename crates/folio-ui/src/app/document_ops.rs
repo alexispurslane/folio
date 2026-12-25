@@ -2,7 +2,11 @@
 
 use super::autosave_ops::LoadedPathDocument;
 use super::citations_ops::StoreWriteOp;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(target_os = "android"),
+    not(target_os = "ios")
+))]
 use super::doc_export::strip_document_extension;
 use super::{
     ActiveOverlay, ExportFormat, FolioApp, KillRingPickerState, LeftDrawer, Message, OpenDocument,
@@ -39,7 +43,11 @@ pub(super) struct AsyncLoadedDocument {
     pub(super) sidecar: folio_core::DocumentSidecar,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(target_os = "android"),
+    not(target_os = "ios")
+))]
 pub(super) fn pick_open_document_path() -> Option<PathBuf> {
     rfd::FileDialog::new()
         .add_filter(
@@ -54,7 +62,11 @@ pub(super) fn pick_open_document_path() -> Option<PathBuf> {
         .pick_file()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(target_os = "android"),
+    not(target_os = "ios")
+))]
 pub(super) fn pick_import_script_path(label: &str, extensions: &[&str]) -> Option<PathBuf> {
     rfd::FileDialog::new()
         .add_filter(label, extensions)
@@ -1040,7 +1052,11 @@ impl FolioApp {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        not(target_os = "android"),
+        not(target_os = "ios")
+    ))]
     fn resolve_native_save_path(&self, doc_id: DocId, force_dialog: bool) -> Option<PathBuf> {
         let open = self.documents.get(&doc_id)?;
         if !force_dialog && let Some(ref p) = open.path {
@@ -1084,11 +1100,57 @@ impl FolioApp {
                 return;
             };
             self.ensure_citations_formatted_sync(doc_id);
-            let Some(path) = self.resolve_native_save_path(doc_id, force_dialog) else {
-                return;
-            };
+            if crate::platform::uses_host_file_picker() {
+                self.save_active_document_via_host(doc_id, force_dialog);
+            } else {
+                self.save_active_document_desktop(doc_id, force_dialog);
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn save_active_document_via_host(&mut self, doc_id: DocId, force_dialog: bool) {
+        let Some(target_path) = self.documents.get(&doc_id).map(|open| {
+            open.path
+                .clone()
+                .unwrap_or_else(|| crate::platform::mobile_document_path(&open.title))
+        }) else {
+            return;
+        };
+        if let Some(parent) = target_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(bytes) = self.write_document_to_store(
+            doc_id,
+            target_path.clone(),
+            &folio_core::vfs::NativeFs,
+        ) && force_dialog
+        {
+            let name = target_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Untitled.md")
+                .to_owned();
+            crate::platform::trigger_save_or_export_bytes(
+                name,
+                "text/markdown;charset=utf-8".to_owned(),
+                bytes,
+            );
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn save_active_document_desktop(&mut self, doc_id: DocId, force_dialog: bool) {
+        #[cfg(all(
+            not(target_arch = "wasm32"),
+            not(target_os = "android"),
+            not(target_os = "ios")
+        ))]
+        if let Some(path) = self.resolve_native_save_path(doc_id, force_dialog) {
             let _ = self.write_document_to_path(doc_id, path);
         }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let _ = (doc_id, force_dialog);
     }
 
     pub(super) fn write_document_to_path(
@@ -1165,8 +1227,7 @@ impl FolioApp {
     }
 
     pub(super) fn export_active(&mut self, fmt: ExportFormat) {
-        #[cfg(target_arch = "wasm32")]
-        {
+        if crate::platform::uses_host_file_picker() {
             match self.serialize_active_document_export(fmt.ext) {
                 Ok((suggested, mime, bytes)) => {
                     crate::platform::trigger_save_or_export_bytes(
@@ -1180,8 +1241,17 @@ impl FolioApp {
                     self.status_toast = format!("Export failed: {err}");
                 }
             }
+        } else {
+            self.export_active_desktop_dialog(fmt);
         }
-        #[cfg(not(target_arch = "wasm32"))]
+    }
+
+    fn export_active_desktop_dialog(&mut self, fmt: ExportFormat) {
+        #[cfg(all(
+            not(target_arch = "wasm32"),
+            not(target_os = "android"),
+            not(target_os = "ios")
+        ))]
         {
             let Some(doc_id) = self.active_doc_id() else {
                 return;
@@ -1200,6 +1270,8 @@ impl FolioApp {
             };
             let _ = self.export_active_document_to_path(fmt.ext, &path);
         }
+        #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+        let _ = fmt;
     }
 
     pub(super) fn mark_document_dirty(&mut self, doc_id: DocId) {

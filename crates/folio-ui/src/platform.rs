@@ -1,11 +1,16 @@
-//! Unified cross-platform boundary (`not(wasm32)` native desktop vs `wasm32` Web/PWA/Mobile).
+//! Unified cross-platform boundary (`not(wasm32)` desktop & native mobile vs `wasm32` Web/PWA).
 //!
-//! Centralizes monotonic and wall-clock time, async sleep, background work execution, virtual
-//! filesystem roots, external URL opening, theme background sync, and browser/mobile file pickers
-//! so the rest of `folio-ui` stays free of scattered platform checks.
+//! Centralizes monotonic and wall-clock time, async sleep, background work execution, semantic
+//! platform capabilities, `SafeInsets`, POSIX mobile sandbox directories, external URL opening,
+//! theme background sync, host file pickers, and shared native IME/event bridges so the rest of
+//! `folio-ui` stays free of scattered platform checks.
 
+use crate::app::WorkerEvent;
 use crate::theme::PaperTheme;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use tokio::sync::mpsc::UnboundedSender;
 
 pub use folio_core::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -22,6 +27,209 @@ pub type AutosaveInstant = tokio::time::Instant;
 /// Monotonic instant used for `FolioApp`'s autosave deadline clock on `wasm32`.
 #[cfg(target_arch = "wasm32")]
 pub type AutosaveInstant = Instant;
+
+/// System bar, display cutout, and soft-keyboard safe-area insets in logical pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct SafeInsets {
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+    pub left: f32,
+    pub ime_bottom: f32,
+}
+
+impl SafeInsets {
+    /// Returns `true` when every inset component is finite and `>= 0.0`.
+    #[must_use]
+    pub fn is_valid(self) -> bool {
+        [self.top, self.right, self.bottom, self.left, self.ime_bottom]
+            .into_iter()
+            .all(|v| v.is_finite() && v >= 0.0)
+    }
+
+    /// Clamps every inset component to a finite non-negative value (`>= 0.0`).
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        let clean = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+        Self {
+            top: clean(self.top),
+            right: clean(self.right),
+            bottom: clean(self.bottom),
+            left: clean(self.left),
+            ime_bottom: clean(self.ime_bottom),
+        }
+    }
+
+    /// Returns the effective bottom inset reserving space for whichever is taller: the bottom
+    /// system bar or the open soft keyboard (`bottom.max(ime_bottom)`).
+    #[must_use]
+    pub fn effective_bottom(self) -> f32 {
+        let s = self.sanitized();
+        s.bottom.max(s.ime_bottom)
+    }
+
+    /// Returns the total horizontal logical pixels reserved by left and right safe-area insets.
+    #[must_use]
+    pub fn horizontal_total(self) -> f32 {
+        let s = self.sanitized();
+        s.left + s.right
+    }
+
+    /// Returns the total vertical logical pixels reserved by top and effective bottom insets.
+    #[must_use]
+    pub fn vertical_total(self) -> f32 {
+        let s = self.sanitized();
+        s.top + s.bottom.max(s.ime_bottom)
+    }
+}
+
+/// Explicit POSIX app-sandbox directories registered by Android and iOS native host shells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MobileAppDirs {
+    pub config_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    pub documents_dir: PathBuf,
+    pub bundled_font_dir: Option<PathBuf>,
+    pub bundled_dict_dir: Option<PathBuf>,
+}
+
+/// Host shell callbacks implemented by Android JNI (`android_shell`) and iOS ObjC (`ios_shell`).
+pub trait PlatformHostCallbacks: Send + Sync {
+    fn open_file_picker(&self, request_id: u64, accept: &str);
+    fn save_file_bytes(&self, suggested_name: &str, mime_type: &str, bytes: &[u8]);
+    fn set_theme(&self, hex_bg: &str, is_dark: bool);
+    fn set_back_target(&self, has_target: bool);
+    fn open_url(&self, url: &str);
+}
+
+#[derive(Default)]
+struct HostEventBridge {
+    worker_tx: Option<UnboundedSender<WorkerEvent>>,
+    pending: Vec<WorkerEvent>,
+}
+
+static MOBILE_APP_DIRS: OnceLock<Mutex<Option<MobileAppDirs>>> = OnceLock::new();
+static HOST_CALLBACKS: OnceLock<Mutex<Option<Arc<dyn PlatformHostCallbacks>>>> = OnceLock::new();
+static HAS_HOST_CALLBACKS: AtomicBool = AtomicBool::new(false);
+static HAS_BACK_TARGET: AtomicBool = AtomicBool::new(false);
+static NEXT_FILE_PICK_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+static HOST_EVENT_BRIDGE: OnceLock<Mutex<HostEventBridge>> = OnceLock::new();
+
+fn mobile_dirs_cell() -> &'static Mutex<Option<MobileAppDirs>> {
+    MOBILE_APP_DIRS.get_or_init(|| Mutex::new(None))
+}
+
+fn host_callbacks_cell() -> &'static Mutex<Option<Arc<dyn PlatformHostCallbacks>>> {
+    HOST_CALLBACKS.get_or_init(|| Mutex::new(None))
+}
+
+fn host_event_bridge() -> &'static Mutex<HostEventBridge> {
+    HOST_EVENT_BRIDGE.get_or_init(|| Mutex::new(HostEventBridge::default()))
+}
+
+fn active_host_callbacks() -> Option<Arc<dyn PlatformHostCallbacks>> {
+    if !HAS_HOST_CALLBACKS.load(Ordering::Acquire) {
+        return None;
+    }
+    host_callbacks_cell().lock().ok().and_then(|g| g.clone())
+}
+
+/// Registers POSIX app-sandbox directories supplied by a mobile host shell.
+pub fn set_mobile_app_dirs(dirs: MobileAppDirs) {
+    if let Ok(mut guard) = mobile_dirs_cell().lock() {
+        *guard = Some(dirs);
+    }
+}
+
+/// Clears any registered mobile app-sandbox directory overrides.
+pub fn clear_mobile_app_dirs() {
+    if let Ok(mut guard) = mobile_dirs_cell().lock() {
+        *guard = None;
+    }
+}
+
+/// Returns a clone of the registered mobile app-sandbox directories, if any.
+#[must_use]
+pub fn mobile_app_dirs() -> Option<MobileAppDirs> {
+    mobile_dirs_cell().lock().ok().and_then(|g| g.clone())
+}
+
+/// Returns the bundled font directory registered by a mobile host shell, if any.
+#[must_use]
+pub fn mobile_bundled_font_dir() -> Option<PathBuf> {
+    mobile_app_dirs().and_then(|d| d.bundled_font_dir)
+}
+
+/// Returns the bundled spellcheck dictionary directory registered by a mobile host shell, if any.
+#[must_use]
+pub fn mobile_bundled_dict_dir() -> Option<PathBuf> {
+    mobile_app_dirs().and_then(|d| d.bundled_dict_dir)
+}
+
+/// Registers native mobile host callbacks for file pickers, theme bars, Back handling, and URLs.
+pub fn set_host_callbacks(callbacks: Arc<dyn PlatformHostCallbacks>) {
+    if let Ok(mut guard) = host_callbacks_cell().lock() {
+        *guard = Some(callbacks);
+        HAS_HOST_CALLBACKS.store(true, Ordering::Release);
+    }
+}
+
+/// Clears registered native mobile host callbacks.
+pub fn clear_host_callbacks() {
+    if let Ok(mut guard) = host_callbacks_cell().lock() {
+        *guard = None;
+        HAS_HOST_CALLBACKS.store(false, Ordering::Release);
+    }
+}
+
+/// Attaches the booted `FolioApp`'s `WorkerEvent` sender and flushes any host events received
+/// before app boot finished (such as initial `SafeInsets` or launch intents).
+pub(crate) fn attach_host_worker_sender(tx: UnboundedSender<WorkerEvent>) {
+    if let Ok(mut bridge) = host_event_bridge().lock() {
+        for ev in bridge.pending.drain(..) {
+            let _ = tx.send(ev);
+        }
+        bridge.worker_tx = Some(tx);
+    }
+}
+
+/// Enqueues a host-shell `WorkerEvent` into the live `FolioApp` (or buffers it until boot finishes).
+pub fn dispatch_host_worker_event(ev: WorkerEvent) {
+    if let Ok(mut bridge) = host_event_bridge().lock() {
+        if let Some(ref tx) = bridge.worker_tx {
+            let _ = tx.send(ev);
+        } else {
+            bridge.pending.push(ev);
+        }
+    }
+}
+
+/// Delivers updated OS safe-area and soft-keyboard insets from Android/iOS into `FolioApp`.
+pub fn deliver_safe_insets(insets: SafeInsets) {
+    dispatch_host_worker_event(WorkerEvent::PlatformSafeInsetsChanged(insets.sanitized()));
+}
+
+/// Delivers a hardware/system Back press from Android into `FolioApp`, returning `true` when
+/// Folio owns a dismissible overlay or sidebar drawer.
+#[must_use]
+pub fn deliver_back_pressed() -> bool {
+    if !platform_has_back_target() {
+        return false;
+    }
+    dispatch_host_worker_event(WorkerEvent::PlatformBackPressed);
+    true
+}
+
+/// Delivers file bytes selected by the native Android/iOS document picker into `FolioApp`.
+pub fn deliver_picked_file(_request_id: u64, name: String, bytes: Vec<u8>) {
+    dispatch_host_worker_event(WorkerEvent::ExternalBytesOpened { name, bytes });
+}
+
+/// Delivers external file bytes opened via OS intent / "Open In" into `FolioApp`.
+pub fn deliver_external_bytes(name: String, bytes: Vec<u8>) {
+    dispatch_host_worker_event(WorkerEvent::ExternalBytesOpened { name, bytes });
+}
 
 /// Returns the current monotonic instant for the autosave deadline clock.
 #[must_use]
@@ -48,10 +256,50 @@ pub async fn sleep(duration: Duration) {
     wasmtimer::tokio::sleep(duration).await;
 }
 
-/// Returns `true` when compiled for the Web/PWA/Mobile `wasm32` target (non-CSD edge-to-edge UI).
+/// Returns `true` strictly when compiled for the WebAssembly browser/PWA target (`WasmVfs`).
 #[must_use]
 pub const fn is_web_platform() -> bool {
     cfg!(target_arch = "wasm32")
+}
+
+/// Returns `true` when the host OS or browser owns window chrome (edge-to-edge without desktop CSD).
+#[must_use]
+pub const fn uses_host_chrome() -> bool {
+    cfg!(any(
+        target_arch = "wasm32",
+        target_os = "android",
+        target_os = "ios"
+    ))
+}
+
+/// Returns `true` when file open/save/export dialogs delegate to host shell callbacks instead of `rfd`.
+#[must_use]
+pub fn uses_host_file_picker() -> bool {
+    cfg!(any(
+        target_arch = "wasm32",
+        target_os = "android",
+        target_os = "ios"
+    )) || HAS_HOST_CALLBACKS.load(Ordering::Acquire)
+}
+
+/// Returns `true` when local desktop browser bookmark SQLite profile watchers are supported.
+#[must_use]
+pub const fn supports_local_desktop_browser_watcher() -> bool {
+    cfg!(not(any(
+        target_arch = "wasm32",
+        target_os = "android",
+        target_os = "ios"
+    )))
+}
+
+/// Returns `true` when text entry uses a virtual/host IME bridge (`wasm32`, Android, iOS, or mock).
+#[must_use]
+pub fn uses_virtual_ime() -> bool {
+    cfg!(any(
+        target_arch = "wasm32",
+        target_os = "android",
+        target_os = "ios"
+    )) || iced_winit::platform_ime::has_ime_backend()
 }
 
 /// Returns the CSS `#RRGGBB` paper background color and darkness flag derived directly from
@@ -69,39 +317,34 @@ pub fn theme_background_spec(theme: PaperTheme) -> (String, bool) {
     (hex, palette.is_dark())
 }
 
-/// Publishes the active theme background color and darkness flag to the host shell
-/// (`window.FolioPlatform.setThemeBackground(hex, isDark)` on `wasm32`; no-op on native).
+/// Publishes the active theme background color and darkness flag to the host shell.
 pub fn notify_platform_theme(theme: PaperTheme) {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let (hex, is_dark) = theme_background_spec(theme);
-        wasm_bridge::notify_theme_background(&hex, is_dark);
+    let (hex, is_dark) = theme_background_spec(theme);
+    if let Some(cb) = active_host_callbacks() {
+        cb.set_theme(&hex, is_dark);
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = theme;
-}
-
-/// Updates the host shell's synchronous Back-target mirror so Android's `window.__folioBackPressed`
-/// can decide immediately whether Folio owns the Back gesture.
-pub fn set_platform_has_back_target(has_target: bool) {
     #[cfg(target_arch = "wasm32")]
-    wasm_bridge::set_has_back_target(has_target);
-
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = has_target;
+    wasm_bridge::notify_theme_background(&hex, is_dark);
 }
 
-/// Reads the host shell's mirrored Back-target flag on `wasm32`.
-#[cfg(target_arch = "wasm32")]
-#[must_use]
-pub(crate) fn platform_has_back_target() -> bool {
-    wasm_bridge::has_back_target()
+/// Updates the host shell's synchronous Back-target mirror so Android's Back handler can decide
+/// immediately whether Folio owns the Back gesture.
+pub fn set_platform_has_back_target(has_target: bool) {
+    HAS_BACK_TARGET.store(has_target, Ordering::Release);
+    if let Some(cb) = active_host_callbacks() {
+        cb.set_back_target(has_target);
+    }
 }
 
-/// Sanitizes an arbitrary filename or path into a safe single-segment leaf path strictly under
-/// [`WASM_FILES_DIR`] (`/folio/files/<name>`).
+/// Reads the host shell's mirrored Back-target flag.
 #[must_use]
-pub fn wasm_vfs_document_path(raw_name: &str) -> PathBuf {
+pub fn platform_has_back_target() -> bool {
+    HAS_BACK_TARGET.load(Ordering::Acquire)
+}
+
+/// Sanitizes an arbitrary filename or path into a safe single-segment leaf filename.
+#[must_use]
+pub fn sanitize_leaf_filename(raw_name: &str) -> String {
     let tail = raw_name
         .rsplit(['/', '\\'])
         .find(|seg| !seg.trim().is_empty())
@@ -111,17 +354,33 @@ pub fn wasm_vfs_document_path(raw_name: &str) -> PathBuf {
         .filter(|c| !c.is_control() && *c != '/' && *c != '\\')
         .collect();
     let trimmed = cleaned.trim();
-    let safe_leaf = if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
-        "Untitled.md"
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "Untitled.md".to_owned()
     } else {
-        trimmed
-    };
-    Path::new(WASM_FILES_DIR).join(safe_leaf)
+        trimmed.to_owned()
+    }
 }
 
-/// Resolves the platform configuration directory (`dirs::config_dir` on native, `/folio` on `wasm32`).
+/// Sanitizes an arbitrary filename or path into a safe single-segment leaf path strictly under
+/// [`WASM_FILES_DIR`] (`/folio/files/<name>`).
+#[must_use]
+pub fn wasm_vfs_document_path(raw_name: &str) -> PathBuf {
+    Path::new(WASM_FILES_DIR).join(sanitize_leaf_filename(raw_name))
+}
+
+/// Sanitizes an arbitrary filename or path into a safe single-segment leaf path strictly under
+/// [`default_documents_dir()`] on native POSIX mobile sandboxes.
+#[must_use]
+pub fn mobile_document_path(raw_name: &str) -> PathBuf {
+    default_documents_dir().join(sanitize_leaf_filename(raw_name))
+}
+
+/// Resolves the platform configuration directory (`MobileAppDirs`, `dirs::config_dir`, or `/folio`).
 #[must_use]
 pub fn default_config_dir() -> Option<PathBuf> {
+    if let Some(dirs) = mobile_app_dirs() {
+        return Some(dirs.config_dir);
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         dirs::config_dir().map(|d| d.join("folio"))
@@ -132,10 +391,13 @@ pub fn default_config_dir() -> Option<PathBuf> {
     }
 }
 
-/// Resolves the platform local-data directory (`dirs::data_local_dir/folio` on native,
-/// `/folio/data` on `wasm32`).
+/// Resolves the platform local-data directory (`MobileAppDirs`, `dirs::data_local_dir/folio`, or
+/// `/folio/data`).
 #[must_use]
 pub fn default_data_dir() -> PathBuf {
+    if let Some(dirs) = mobile_app_dirs() {
+        return dirs.data_dir;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         dirs::data_local_dir()
@@ -148,10 +410,13 @@ pub fn default_data_dir() -> PathBuf {
     }
 }
 
-/// Resolves the platform cache directory (`dirs::cache_dir/folio` on native,
-/// `/folio/cache` on `wasm32`).
+/// Resolves the platform cache directory (`MobileAppDirs`, `dirs::cache_dir/folio`, or
+/// `/folio/cache`).
 #[must_use]
 pub fn default_cache_dir() -> PathBuf {
+    if let Some(dirs) = mobile_app_dirs() {
+        return dirs.cache_dir;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         dirs::cache_dir()
@@ -161,6 +426,25 @@ pub fn default_cache_dir() -> PathBuf {
     #[cfg(target_arch = "wasm32")]
     {
         PathBuf::from("/folio/cache")
+    }
+}
+
+/// Resolves the platform user documents directory (`MobileAppDirs`, desktop Documents/Folio, or
+/// `/folio/files`).
+#[must_use]
+pub fn default_documents_dir() -> PathBuf {
+    if let Some(dirs) = mobile_app_dirs() {
+        return dirs.documents_dir;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        dirs::document_dir()
+            .unwrap_or_else(default_data_dir)
+            .join("Folio")
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        PathBuf::from(WASM_FILES_DIR)
     }
 }
 
@@ -235,9 +519,14 @@ where
     }
 }
 
-/// Opens an external URL in the user's browser (`open` / `xdg-open` on native;
-/// `window.open(url, "_blank")` on `wasm32`).
+/// Opens an external URL in the host browser (`PlatformHostCallbacks`, `open` / `xdg-open`, or
+/// `window.open`).
 pub fn open_url_in_browser(url: &str) {
+    if let Some(cb) = active_host_callbacks() {
+        cb.open_url(url);
+        return;
+    }
+
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open").arg(url).spawn();
 
@@ -253,7 +542,7 @@ pub fn open_url_in_browser(url: &str) {
     let _ = url;
 }
 
-/// Opens a local directory or file in the OS file manager on desktop platforms (no-op on `wasm32`).
+/// Opens a local directory or file in the OS file manager on desktop platforms (no-op on mobile/web).
 pub fn open_path_in_file_manager(path: &Path) {
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open").arg(path).spawn();
@@ -294,34 +583,209 @@ pub fn file_byte_len(path: &Path) -> Option<u64> {
     }
 }
 
+/// Triggers the registered native mobile host file-open picker and returns its monotonic request ID.
+pub fn trigger_host_file_open_picker(accept: &str) -> u64 {
+    let request_id = NEXT_FILE_PICK_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+    if let Some(cb) = active_host_callbacks() {
+        cb.open_file_picker(request_id, accept);
+    }
+    request_id
+}
+
 /// Triggers the browser/mobile file open picker (`window.FolioPlatform.pickFileToOpen`) on `wasm32`.
 #[cfg(target_arch = "wasm32")]
 pub async fn pick_file_to_open_async(accept: &str) -> Option<(String, Vec<u8>)> {
     wasm_bridge::pick_file_to_open(accept).await
 }
 
-/// Triggers the browser/mobile save or export flow (`window.FolioPlatform.saveOrExportBytes`) on `wasm32`.
-#[cfg(target_arch = "wasm32")]
+/// Triggers host save/export byte transfer via `PlatformHostCallbacks` on native mobile or
+/// `window.FolioPlatform.saveOrExportBytes` on `wasm32`.
 pub fn trigger_save_or_export_bytes(suggested_name: String, mime_type: String, bytes: Vec<u8>) {
+    if let Some(cb) = active_host_callbacks() {
+        cb.save_file_bytes(&suggested_name, &mime_type, &bytes);
+        return;
+    }
+    #[cfg(target_arch = "wasm32")]
     wasm_bindgen_futures::spawn_local(async move {
         let _ = wasm_bridge::save_or_export_bytes(&suggested_name, &mime_type, &bytes).await;
     });
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = (suggested_name, mime_type, bytes);
+}
+
+/// Serializes the latest cached `SurroundingText` snapshot as JSON for synchronous UI-thread
+/// queries (`getSurroundingText` on Android, `UITextInput` on iOS).
+#[must_use]
+pub fn surrounding_snapshot_json() -> String {
+    match iced_winit::platform_ime::latest_surrounding_text() {
+        Some(sur) => serde_json::json!({
+            "active": true,
+            "text": sur.text,
+            "cursorUtf16": sur.cursor_utf16,
+            "anchorUtf16": sur.anchor_utf16,
+            "hasPrevBlock": sur.has_previous_block,
+        })
+        .to_string(),
+        None => serde_json::json!({
+            "active": false,
+            "text": "",
+            "cursorUtf16": 0,
+            "anchorUtf16": 0,
+            "hasPrevBlock": false,
+        })
+        .to_string(),
+    }
+}
+
+/// Encodes an Iced IME purpose as a small integer (`0 = Normal, 1 = Secure, 2 = Terminal`) for
+/// Android JNI and iOS C FFI callbacks.
+#[must_use]
+pub const fn ime_purpose_code(purpose: iced_winit::core::input_method::Purpose) -> i32 {
+    use iced_winit::core::input_method::Purpose;
+    match purpose {
+        Purpose::Normal => 0,
+        Purpose::Secure => 1,
+        Purpose::Terminal => 2,
+    }
+}
+
+/// Thread-safe cached IME visibility, purpose, and caret rectangle shared by Android and iOS
+/// host shells so `set_ime_enabled` and `set_cursor_rect` forward complete state atomically.
+#[derive(Debug, Clone, Copy)]
+pub struct NativeImeUiSnapshot {
+    pub enabled: bool,
+    pub purpose: i32,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Default for NativeImeUiSnapshot {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            purpose: 0,
+            x: 0.0,
+            y: 0.0,
+            width: 2.0,
+            height: 20.0,
+        }
+    }
+}
+
+/// Updates `state`'s IME visibility and purpose under its lock and returns the new snapshot.
+pub fn update_native_ime_enabled(
+    state: &Mutex<NativeImeUiSnapshot>,
+    enabled: bool,
+    purpose: iced_winit::core::input_method::Purpose,
+) -> NativeImeUiSnapshot {
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    guard.enabled = enabled;
+    guard.purpose = ime_purpose_code(purpose);
+    *guard
+}
+
+/// Updates `state`'s IME caret rectangle under its lock and returns the new snapshot.
+pub fn update_native_ime_rect(
+    state: &Mutex<NativeImeUiSnapshot>,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+) -> NativeImeUiSnapshot {
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    guard.x = x;
+    guard.y = y;
+    guard.width = width;
+    guard.height = height;
+    *guard
+}
+
+/// Enqueues a `SurroundingEdit::Replace` edit from a native mobile host input method.
+pub fn push_surrounding_replace(
+    delete_before_chars: usize,
+    delete_after_chars: usize,
+    text: String,
+) {
+    iced_winit::platform_ime::push_surrounding_edit(
+        iced_winit::platform_ime::SurroundingEdit::Replace {
+            delete_before_chars,
+            delete_after_chars,
+            text,
+        },
+    );
+}
+
+/// Enqueues a `SurroundingEdit::MergePreviousBlock` edit from a native mobile host input method.
+pub fn push_surrounding_merge_prev() {
+    iced_winit::platform_ime::push_surrounding_edit(
+        iced_winit::platform_ime::SurroundingEdit::MergePreviousBlock,
+    );
+}
+
+/// Enqueues a `SurroundingEdit::InsertBlockBreak` edit from a native mobile host input method.
+pub fn push_surrounding_insert_paragraph_break() {
+    iced_winit::platform_ime::push_surrounding_edit(
+        iced_winit::platform_ime::SurroundingEdit::InsertBlockBreak,
+    );
+}
+
+fn clamp_utf8_char_boundary(s: &str, raw: usize) -> usize {
+    let mut idx = raw.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+/// Enqueues an `iced_core::Event::InputMethod(Preedit)` from a native mobile host input method.
+pub fn push_ime_preedit(text: String, cursor_start_utf8: isize, cursor_end_utf8: isize) {
+    let cursor = if cursor_start_utf8 >= 0 && cursor_end_utf8 >= cursor_start_utf8 {
+        let start = clamp_utf8_char_boundary(&text, cursor_start_utf8 as usize);
+        let end = clamp_utf8_char_boundary(&text, cursor_end_utf8 as usize);
+        Some(start..end)
+    } else {
+        None
+    };
+    iced_winit::platform_ime::push_core_event(iced_winit::core::Event::InputMethod(
+        iced_winit::core::input_method::Event::Preedit(text, cursor),
+    ));
+}
+
+/// Enqueues an `iced_core::Event::InputMethod(Commit)` from a native mobile host input method.
+pub fn push_ime_commit(text: String) {
+    iced_winit::platform_ime::push_core_event(iced_winit::core::Event::InputMethod(
+        iced_winit::core::input_method::Event::Commit(text),
+    ));
+}
+
+/// Loads bundled fonts, spellcheck dictionary, and personal dictionary from registered
+/// [`MobileAppDirs`] without mutating process environment variables.
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use]
+pub fn load_mobile_services(
+    dirs: &MobileAppDirs,
+) -> (
+    folio_typo::FontLibrary,
+    Arc<folio_spell::SpellDictionary>,
+    folio_spell::PersonalDictionary,
+) {
+    let fonts = folio_typo::FontLibrary::load_from_dir(dirs.bundled_font_dir.as_deref());
+    let dict = dirs
+        .bundled_dict_dir
+        .as_deref()
+        .and_then(|d| folio_spell::SpellDictionary::load_from_file(&d.join("en.fst")).ok())
+        .or_else(folio_spell::SpellDictionary::load_default)
+        .unwrap_or_else(folio_spell::SpellDictionary::empty);
+    let personal =
+        folio_spell::PersonalDictionary::load_from_path(&dirs.config_dir.join("personal-dict.txt"));
+    (fonts, Arc::new(dict), personal)
 }
 
 #[cfg(target_arch = "wasm32")]
 mod wasm_bridge {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use wasm_bindgen::{JsCast, JsValue};
-
-    static HAS_BACK_TARGET: AtomicBool = AtomicBool::new(false);
-
-    pub(super) fn set_has_back_target(has_target: bool) {
-        HAS_BACK_TARGET.store(has_target, Ordering::Release);
-    }
-
-    pub(super) fn has_back_target() -> bool {
-        HAS_BACK_TARGET.load(Ordering::Acquire)
-    }
 
     fn folio_platform_object() -> Option<JsValue> {
         let win = web_sys::window()?;

@@ -307,7 +307,7 @@ impl FolioApp {
             ]
             .spacing(8)
             .align_y(Alignment::Center);
-            if self.settings.panels.right_panel_open && !crate::platform::is_web_platform() {
+            if self.settings.panels.right_panel_open && !crate::platform::uses_host_chrome() {
                 header_row = header_row.push(self.view_window_controls());
             }
             header_row.into()

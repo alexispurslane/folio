@@ -7,6 +7,62 @@ use crate::graphics::{self, Shell, Viewport};
 use crate::settings::{self, Settings};
 use crate::{Engine, Renderer};
 
+enum ForceRenderTier {
+    Vulkan,
+    Metal,
+    Gles,
+    Dx12,
+    WebGpu,
+    Cpu,
+}
+
+impl ForceRenderTier {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "vulkan" => Some(Self::Vulkan),
+            "metal" => Some(Self::Metal),
+            "gles" | "gl" => Some(Self::Gles),
+            "dx12" => Some(Self::Dx12),
+            "webgpu" => Some(Self::WebGpu),
+            "cpu" => Some(Self::Cpu),
+            _ => None,
+        }
+    }
+}
+
+/// Computes the ordered list of `wgpu::Backends` candidates to attempt during compositor creation.
+///
+/// An empty vector directs [`Compositor::request`] to fail immediately so
+/// `iced_renderer::fallback::Compositor` activates the `iced_tiny_skia` CPU renderer.
+#[must_use]
+pub fn ordered_backend_candidates(
+    configured: wgpu::Backends,
+    env_override: Option<wgpu::Backends>,
+    force_tier: Option<&str>,
+    target_os: &str,
+) -> Vec<wgpu::Backends> {
+    if let Some(tier) = force_tier.and_then(ForceRenderTier::parse) {
+        return match tier {
+            ForceRenderTier::Vulkan => vec![wgpu::Backends::VULKAN],
+            ForceRenderTier::Metal => vec![wgpu::Backends::METAL],
+            ForceRenderTier::Gles => vec![wgpu::Backends::GL],
+            ForceRenderTier::Dx12 => vec![wgpu::Backends::DX12],
+            ForceRenderTier::WebGpu => vec![wgpu::Backends::BROWSER_WEBGPU],
+            ForceRenderTier::Cpu => Vec::new(),
+        };
+    }
+
+    if let Some(env_backends) = env_override {
+        return vec![env_backends];
+    }
+
+    match target_os {
+        "android" => vec![wgpu::Backends::VULKAN, wgpu::Backends::GL],
+        "ios" => vec![wgpu::Backends::METAL],
+        _ => vec![configured],
+    }
+}
+
 /// A window graphics backend for iced powered by `wgpu`.
 pub struct Compositor {
     instance: wgpu::Instance,
@@ -46,8 +102,62 @@ impl From<Error> for graphics::Error {
 impl Compositor {
     /// Requests a new [`Compositor`] with the given [`Settings`].
     ///
-    /// Returns `None` if no compatible graphics adapter could be found.
+    /// Returns `Err` if no compatible graphics adapter could be found or when
+    /// `FOLIO_FORCE_RENDER_TIER=cpu` directs Iced to fall back to `iced_tiny_skia`.
     pub async fn request<W: compositor::Window>(
+        settings: Settings,
+        compatible_window: Option<W>,
+        shell: Shell,
+    ) -> Result<Self, Error> {
+        let force_tier = std::env::var("FOLIO_FORCE_RENDER_TIER").ok();
+        let env_override = wgpu::Backends::from_env();
+        let candidates = ordered_backend_candidates(
+            settings.backends,
+            env_override,
+            force_tier.as_deref(),
+            std::env::consts::OS,
+        );
+
+        if candidates.is_empty() {
+            log::info!(
+                "Skipping wgpu compositor because FOLIO_FORCE_RENDER_TIER=cpu"
+            );
+            return Err(Error::NoAdapterFound(
+                "FOLIO_FORCE_RENDER_TIER=cpu".to_owned(),
+            ));
+        }
+
+        let shared_window = compatible_window.map(std::sync::Arc::new);
+        let mut last_error = None;
+
+        for backends in candidates {
+            let candidate_settings = Settings {
+                backends,
+                ..settings
+            };
+            match Self::request_single_backend(
+                candidate_settings,
+                shared_window.as_ref().map(std::sync::Arc::clone),
+                shell.clone(),
+            )
+            .await
+            {
+                Ok(compositor) => return Ok(compositor),
+                Err(error) => {
+                    log::warn!(
+                        "wgpu compositor initialization failed for {backends:?}: {error}"
+                    );
+                    last_error = Some(error);
+                }
+            }
+        }
+
+        Err(last_error.unwrap_or_else(|| {
+            Error::NoAdapterFound("no compatible wgpu backend found".to_owned())
+        }))
+    }
+
+    async fn request_single_backend<W: compositor::Window>(
         settings: Settings,
         compatible_window: Option<W>,
         shell: Shell,
@@ -144,17 +254,25 @@ impl Compositor {
             "Selected format: {format:?} with alpha mode: {alpha_mode:?}"
         );
 
+        let adapter_limits = adapter.limits();
+
         #[cfg(target_arch = "wasm32")]
         let limits = [wgpu::Limits::downlevel_webgl2_defaults()
-            .using_resolution(adapter.limits())];
+            .using_resolution(adapter_limits)];
 
         #[cfg(not(target_arch = "wasm32"))]
-        let limits =
-            [wgpu::Limits::default(), wgpu::Limits::downlevel_defaults()];
+        let limits = [
+            wgpu::Limits::default().using_resolution(adapter_limits.clone()),
+            wgpu::Limits::downlevel_defaults()
+                .using_resolution(adapter_limits.clone()),
+            wgpu::Limits::downlevel_webgl2_defaults()
+                .using_resolution(adapter_limits),
+        ];
 
+        let max_non_sampler = adapter.limits().max_non_sampler_bindings;
         let limits = limits.into_iter().map(|limits| wgpu::Limits {
             max_bind_groups: 2,
-            max_non_sampler_bindings: 2048,
+            max_non_sampler_bindings: 2048.min(max_non_sampler),
             ..limits
         });
 

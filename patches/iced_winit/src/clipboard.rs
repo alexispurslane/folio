@@ -1,8 +1,77 @@
 //! Access the clipboard.
 
 use crate::core::clipboard::Kind;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use winit::window::{Window, WindowId};
+
+/// Native host clipboard backend implemented by Android (`ClipboardManager`), iOS (`UIPasteboard`),
+/// and headless test doubles where `window_clipboard` returns `Unimplemented`.
+pub trait HostClipboardBackend: Send + Sync {
+    /// Reads plain text from the host clipboard, if available.
+    fn read(&self) -> Option<String>;
+
+    /// Writes plain text to the host clipboard.
+    fn write(&self, text: &str);
+}
+
+#[derive(Default)]
+struct HostClipboardState {
+    backend: Option<Arc<dyn HostClipboardBackend>>,
+    shadow: Option<String>,
+}
+
+static HOST_CLIPBOARD: OnceLock<Mutex<HostClipboardState>> = OnceLock::new();
+static HAS_HOST_CLIPBOARD: AtomicBool = AtomicBool::new(false);
+
+fn host_clipboard_state() -> &'static Mutex<HostClipboardState> {
+    HOST_CLIPBOARD.get_or_init(|| Mutex::new(HostClipboardState::default()))
+}
+
+/// Registers the process-wide [`HostClipboardBackend`].
+pub fn set_host_clipboard_backend(backend: Arc<dyn HostClipboardBackend>) {
+    if let Ok(mut st) = host_clipboard_state().lock() {
+        st.backend = Some(backend);
+        HAS_HOST_CLIPBOARD.store(true, Ordering::Release);
+    }
+}
+
+/// Clears the process-wide [`HostClipboardBackend`] and in-memory shadow.
+pub fn clear_host_clipboard_backend() {
+    if let Ok(mut st) = host_clipboard_state().lock() {
+        st.backend = None;
+        st.shadow = None;
+        HAS_HOST_CLIPBOARD.store(false, Ordering::Release);
+    }
+}
+
+/// Reads plain text through the registered [`HostClipboardBackend`] (or in-memory shadow).
+#[must_use]
+pub fn read_host_clipboard() -> Option<String> {
+    let (backend, shadow) = match host_clipboard_state().lock() {
+        Ok(st) => (st.backend.clone(), st.shadow.clone()),
+        Err(_) => return None,
+    };
+    if let Some(backend) = backend {
+        backend.read()
+    } else {
+        shadow
+    }
+}
+
+/// Writes plain text through the registered [`HostClipboardBackend`] (or in-memory shadow).
+pub fn write_host_clipboard(text: &str) {
+    let backend = match host_clipboard_state().lock() {
+        Ok(mut st) => {
+            st.shadow = Some(text.to_owned());
+            st.backend.clone()
+        }
+        Err(_) => None,
+    };
+    if let Some(backend) = backend {
+        backend.write(text);
+    }
+}
 
 #[cfg(target_arch = "wasm32")]
 use std::cell::RefCell;
@@ -84,6 +153,7 @@ pub struct Clipboard {
 }
 
 enum State {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Connected {
         clipboard: window_clipboard::Clipboard,
         // Held until drop to satisfy the safety invariants of
@@ -97,33 +167,48 @@ enum State {
     Wasm {
         window: Arc<Window>,
     },
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    Host {
+        window: Arc<Window>,
+    },
     Unavailable,
 }
 
 impl Clipboard {
     /// Creates a new [`Clipboard`] for the given window.
     pub fn connect(window: Arc<Window>) -> Clipboard {
-        // SAFETY: The window handle will stay alive throughout the entire
-        // lifetime of the `window_clipboard::Clipboard` because we hold
-        // the `Arc<Window>` together with `State`, and enum variant fields
-        // get dropped in declaration order.
-        #[allow(unsafe_code)]
-        let clipboard =
-            unsafe { window_clipboard::Clipboard::connect(&window) };
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            Clipboard {
+                state: State::Host { window },
+            }
+        }
 
-        let state = match clipboard {
-            Ok(clipboard) => State::Connected { clipboard, window },
-            #[cfg(target_arch = "wasm32")]
-            Err(_) => State::Wasm { window },
-            #[cfg(not(target_arch = "wasm32"))]
-            Err(_) => State::Unavailable,
-        };
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            // SAFETY: The window handle will stay alive throughout the entire
+            // lifetime of the `window_clipboard::Clipboard` because we hold
+            // the `Arc<Window>` together with `State`, and enum variant fields
+            // get dropped in declaration order.
+            #[allow(unsafe_code)]
+            let clipboard =
+                unsafe { window_clipboard::Clipboard::connect(&window) };
 
-        Clipboard { state }
+            let state = match clipboard {
+                Ok(clipboard) => State::Connected { clipboard, window },
+                #[cfg(target_arch = "wasm32")]
+                Err(_) => State::Wasm { window },
+                #[cfg(not(target_arch = "wasm32"))]
+                Err(_) => State::Unavailable,
+            };
+
+            Clipboard { state }
+        }
     }
 
     /// Creates a new [`Clipboard`] that isn't associated with a window.
-    /// This clipboard will never contain a copied value.
+    /// This clipboard will never contain a copied value unless a
+    /// [`HostClipboardBackend`] is registered.
     pub fn unconnected() -> Clipboard {
         Clipboard {
             state: State::Unavailable,
@@ -133,19 +218,37 @@ impl Clipboard {
     /// Reads the current content of the [`Clipboard`] as text.
     pub fn read(&self, kind: Kind) -> Option<String> {
         match &self.state {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             State::Connected { clipboard, .. } => match kind {
                 Kind::Standard => clipboard.read().ok(),
                 Kind::Primary => clipboard.read_primary().and_then(Result::ok),
             },
             #[cfg(target_arch = "wasm32")]
-            State::Wasm { .. } => WASM_CLIPBOARD_CACHE.with(|c| c.borrow().clone()),
-            State::Unavailable => None,
+            State::Wasm { .. } => {
+                WASM_CLIPBOARD_CACHE.with(|c| c.borrow().clone())
+            }
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            State::Host { .. } => {
+                matches!(kind, Kind::Standard)
+                    .then(read_host_clipboard)
+                    .flatten()
+            }
+            State::Unavailable => {
+                if HAS_HOST_CLIPBOARD.load(Ordering::Acquire)
+                    && matches!(kind, Kind::Standard)
+                {
+                    read_host_clipboard()
+                } else {
+                    None
+                }
+            }
         }
     }
 
     /// Writes the given text contents to the [`Clipboard`].
     pub fn write(&mut self, kind: Kind, contents: String) {
         match &mut self.state {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             State::Connected { clipboard, .. } => {
                 let result = match kind {
                     Kind::Standard => clipboard.write(contents),
@@ -167,16 +270,31 @@ impl Clipboard {
                     write_wasm_clipboard(contents);
                 }
             }
-            State::Unavailable => {}
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            State::Host { .. } => {
+                if matches!(kind, Kind::Standard) {
+                    write_host_clipboard(&contents);
+                }
+            }
+            State::Unavailable => {
+                if HAS_HOST_CLIPBOARD.load(Ordering::Acquire)
+                    && matches!(kind, Kind::Standard)
+                {
+                    write_host_clipboard(&contents);
+                }
+            }
         }
     }
 
     /// Returns the identifier of the window used to create the [`Clipboard`], if any.
     pub fn window_id(&self) -> Option<WindowId> {
         match &self.state {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             State::Connected { window, .. } => Some(window.id()),
             #[cfg(target_arch = "wasm32")]
             State::Wasm { window } => Some(window.id()),
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            State::Host { window } => Some(window.id()),
             State::Unavailable => None,
         }
     }

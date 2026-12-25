@@ -824,13 +824,17 @@ fn view_video_center_play_button<'a>(
 }
 
 pub(super) fn pick_video_file_dialog() -> Option<PathBuf> {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        not(target_os = "android"),
+        not(target_os = "ios")
+    ))]
     {
         rfd::FileDialog::new()
             .add_filter("Video files", &["mp4", "webm", "mov", "mkv", "m4v", "ogv"])
             .pick_file()
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
     {
         None
     }

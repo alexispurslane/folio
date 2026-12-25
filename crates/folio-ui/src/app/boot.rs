@@ -102,6 +102,16 @@ pub fn run_web_app(
     launch_iced_app(fonts, spell_dict, Vec::new(), false, initial_size)
 }
 
+/// Launches Folio on native mobile (Android / iOS) using pre-loaded bundled fonts and dictionary.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub fn run_mobile_app(
+    fonts: FontLibrary,
+    spell_dict: Arc<SpellDictionary>,
+    initial_size: (f32, f32),
+) -> iced::Result {
+    launch_iced_app(fonts, spell_dict, Vec::new(), false, initial_size)
+}
+
 fn launch_iced_app(
     fonts: FontLibrary,
     spell_dict: Arc<SpellDictionary>,
@@ -142,8 +152,7 @@ fn launch_iced_app(
     .window_size((initial_size.0.max(240.0), initial_size.1.max(180.0)))
     .exit_on_close_request(false);
 
-    #[cfg(not(target_arch = "wasm32"))]
-    {
+    if !crate::platform::uses_host_chrome() {
         app = app.decorations(false).transparent(true).centered();
     }
 
@@ -411,7 +420,11 @@ impl FolioApp {
         cli_paths: Vec<PathBuf>,
         needs_bg_linux_fonts: bool,
     ) -> (Self, Task<Message>) {
-        let personal_dict = PersonalDictionary::load_default();
+        let personal_dict = crate::platform::mobile_app_dirs()
+            .map(|dirs| {
+                PersonalDictionary::load_from_path(&dirs.config_dir.join("personal-dict.txt"))
+            })
+            .unwrap_or_else(PersonalDictionary::load_default);
         let citations_db_path = Some(if crate::platform::is_web_platform() {
             crate::platform::default_data_dir().join("citations.json")
         } else {
@@ -425,7 +438,7 @@ impl FolioApp {
             cli_paths,
             settings_path: default_settings_path(),
             citations_db_path,
-            enable_firefox_watcher: !crate::platform::is_web_platform(),
+            enable_firefox_watcher: crate::platform::supports_local_desktop_browser_watcher(),
             load_sync_creds: true,
         });
         #[cfg(not(target_arch = "wasm32"))]
@@ -440,15 +453,14 @@ impl FolioApp {
         let _ = bg_fonts;
 
         app.set_motion_instant_mode(false);
-        app.set_os_file_watcher_enabled(!crate::platform::is_web_platform());
+        app.set_os_file_watcher_enabled(crate::platform::supports_local_desktop_browser_watcher());
+        crate::platform::attach_host_worker_sender(app.worker_events_tx.clone());
         #[cfg(target_arch = "wasm32")]
-        {
-            crate::wasm_shell::attach_live_worker_sender(app.worker_events_tx.clone());
-            let ime_tx = app.worker_events_tx.clone();
-            iced_winit::platform_ime::set_surrounding_observer(Some(Arc::new(move || {
-                let _ = ime_tx.send(WorkerEvent::PlatformSurroundingEditsReady);
-            })));
-        }
+        crate::wasm_shell::attach_live_worker_sender(app.worker_events_tx.clone());
+        let ime_tx = app.worker_events_tx.clone();
+        iced_winit::platform_ime::set_surrounding_observer(Some(Arc::new(move || {
+            let _ = ime_tx.send(WorkerEvent::PlatformSurroundingEditsReady);
+        })));
         let capture_task =
             if std::env::var_os("FOLIO_SCREENSHOT_OUT").is_some_and(|v| !v.is_empty()) {
                 Task::perform(

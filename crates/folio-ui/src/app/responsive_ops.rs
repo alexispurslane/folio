@@ -47,22 +47,36 @@ impl FolioApp {
         self.chrome.window_size
     }
 
+    /// Returns the live sanitized OS safe-area and soft-keyboard insets in logical pixels.
+    #[must_use]
+    pub fn safe_insets(&self) -> crate::platform::SafeInsets {
+        self.chrome.safe_insets
+    }
+
     /// Computes the pure view-time responsive layout projection for the current window size
-    /// and open-panel settings without mutating any persisted state.
+    /// (minus safe-area insets) and open-panel settings without mutating any persisted state.
     #[must_use]
     pub fn responsive_metrics(&self) -> ResponsiveMetrics {
+        let safe = self.chrome.safe_insets;
+        let effective = Size::new(
+            (self.chrome.window_size.width - safe.horizontal_total())
+                .max(crate::responsive::MIN_WINDOW_WIDTH_PX),
+            (self.chrome.window_size.height - safe.vertical_total())
+                .max(crate::responsive::MIN_WINDOW_HEIGHT_PX),
+        );
         ResponsiveMetrics::from_window(
-            self.chrome.window_size,
+            effective,
             self.settings.panels.outline_open,
             self.settings.panels.right_panel_open,
         )
     }
 
     /// Computes the estimated logical viewport dimensions of `pane_id` from the live window size,
-    /// docked sidebars, and stacked-split projection.
+    /// safe-area/IME insets, docked sidebars, and stacked-split projection.
     #[must_use]
     pub(super) fn pane_effective_viewport_size(&self, pane_id: PaneId) -> Size {
         let resp = self.responsive_metrics();
+        let safe = self.chrome.safe_insets;
         let pane_rects = self.workspace.pane_rects();
         let pane_count = pane_rects.len().max(1) as f32;
         let rect = pane_rects
@@ -77,7 +91,8 @@ impl FolioApp {
                 0.0
             };
         let bottom_h = if self.status_hud_visible() { 30.0 } else { 0.0 };
-        let ws_h = (resp.window_size.height - top_h - bottom_h).max(120.0);
+        let inner_h = (self.chrome.window_size.height - safe.vertical_total()).max(120.0);
+        let ws_h = (inner_h - top_h - bottom_h).max(120.0);
 
         let (pw, ph) = if resp.stack_vertical_splits() {
             (resp.center_editor_width, (ws_h / pane_count).max(120.0))
@@ -90,11 +105,7 @@ impl FolioApp {
         Size::new(pw, ph)
     }
 
-    /// Handles a live OS/browser/test window resize without mutating `settings.panels`,
-    /// `WorkspaceLayout`, focus, or open overlays.
-    pub(super) fn handle_window_resized(&mut self, size: Size) -> Task<Message> {
-        let clamped = clamp_window_size(size);
-        self.chrome.window_size = clamped;
+    fn sync_pane_viewports_from_window(&mut self) {
         let pane_ids = self.workspace.pane_ids();
         for pane_id in pane_ids {
             let eff = self.pane_effective_viewport_size(pane_id);
@@ -112,6 +123,33 @@ impl FolioApp {
         self.sync_height_worker_typography_if_changed();
         if self.overlay.is_settings() && self.chrome.settings_tab == SettingsTab::Typography {
             self.ensure_font_preview_fresh();
+        }
+    }
+
+    /// Handles a live OS/browser/test window resize without mutating `settings.panels`,
+    /// `WorkspaceLayout`, focus, or open overlays.
+    pub(super) fn handle_window_resized(&mut self, size: Size) -> Task<Message> {
+        let clamped = clamp_window_size(size);
+        self.chrome.window_size = clamped;
+        self.sync_pane_viewports_from_window();
+        Task::none()
+    }
+
+    /// Applies updated safe-area and soft-keyboard insets from Android/iOS without mutating
+    /// persisted desktop `settings.panels`, scrolling the active caret above an opening keyboard.
+    pub(super) fn handle_safe_insets_changed(
+        &mut self,
+        insets: crate::platform::SafeInsets,
+    ) -> Task<Message> {
+        let clean = insets.sanitized();
+        let prev_ime = self.chrome.safe_insets.ime_bottom;
+        self.chrome.safe_insets = clean;
+        self.sync_pane_viewports_from_window();
+        if clean.ime_bottom > prev_ime
+            && let Some(tab) = self.active_tab_model_mut()
+        {
+            let doc = tab.doc.clone();
+            doc.read(|buf| tab.scroll_caret_into_view(buf));
         }
         Task::none()
     }

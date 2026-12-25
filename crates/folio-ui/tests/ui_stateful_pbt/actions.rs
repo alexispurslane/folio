@@ -749,6 +749,7 @@ pub enum UiAction {
         width: u16,
         height: u16,
     },
+    SetSafeInsets(folio_ui::SafeInsets),
     ToggleWorkbench,
     ToggleOutline,
     SelectLeftDrawer(LeftDrawer),
@@ -1484,6 +1485,22 @@ fn arb_chrome_action() -> impl Strategy<Value = UiAction> {
             Just((800u16, 360u16)),
         ]
         .prop_map(|(width, height)| UiAction::ResizeWindow { width, height }),
+        2 => prop_oneof![
+            Just((0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32)),
+            Just((44.0, 0.0, 24.0, 0.0, 0.0)),
+            Just((44.0, 0.0, 24.0, 0.0, 280.0)),
+            Just((24.0, 48.0, 20.0, 48.0, 220.0)),
+            Just((-12.0, f32::NAN, f32::INFINITY, -0.5, f32::NEG_INFINITY)),
+        ]
+        .prop_map(|(top, right, bottom, left, ime_bottom)| {
+            UiAction::SetSafeInsets(folio_ui::SafeInsets {
+                top,
+                right,
+                bottom,
+                left,
+                ime_bottom,
+            })
+        }),
         2 => Just(UiAction::ToggleWorkbench),
         2 => Just(UiAction::ToggleOutline),
         3 => prop_oneof![
