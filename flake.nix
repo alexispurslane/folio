@@ -85,29 +85,82 @@
         let
           inherit (mkCommon pkgs) linuxRuntimeLibs bundledFonts;
           fs = pkgs.lib.fileset;
+          folioFileset = fs.unions [
+            ./Cargo.toml
+            ./Cargo.lock
+            ./clippy.toml
+            ./crates
+            ./docs/oauth-client-metadata.json
+            ./extensions
+            ./patches
+            ./xtask
+          ];
           folioSrc = fs.toSource {
             root = ./.;
+            fileset = folioFileset;
+          };
+          webSrc = fs.toSource {
+            root = ./.;
             fileset = fs.unions [
-              ./Cargo.toml
-              ./Cargo.lock
-              ./clippy.toml
-              ./crates
-              ./docs/oauth-client-metadata.json
-              ./extensions
-              ./patches
-              ./xtask
+              folioFileset
+              ./web
+              ./assets
             ];
           };
           bundledFontconfig = pkgs.makeFontsConf { fontDirectories = [ bundledFonts ]; };
+
+          # Single fixed-output vendor derivation (runs locally once instead of
+          # dispatching 600+ per-crate unpack derivations over SSH to nix-rosetta).
+          cargoHash = "sha256-aY+u4wsz68qd01tjv06Oyu9mmkQL8pwffmjNa01uZbI=";
+          folioCargoDeps = pkgs.rustPlatform.fetchCargoVendor {
+            pname = "folio";
+            version = folioVersion;
+            src = folioSrc;
+            hash = cargoHash;
+          };
+
+          folioDict = pkgs.stdenv.mkDerivation {
+            pname = "folio-dict";
+            version = folioVersion;
+            src = folioSrc;
+            cargoDeps = folioCargoDeps;
+
+            nativeBuildInputs = [
+              pkgs.rustPlatform.cargoSetupHook
+              pkgs.rustc
+              pkgs.cargo
+            ];
+
+            CARGO_INCREMENTAL = "0";
+
+            buildPhase = ''
+              runHook preBuild
+              cargo build --offline --frozen --profile mutants -p folio-spell --bin folio-dict-build
+              runHook postBuild
+            '';
+
+            installPhase = ''
+              runHook preInstall
+              mkdir -p "$out/share/folio"
+              ./target/mutants/folio-dict-build \
+                --scowl-dir "${pkgs.scowl}/share/dict" \
+                --wiktionary-dz "${pkgs.dictdDBs.wiktionary}/share/dictd/wiktionary-en.dict.dz" \
+                --output "$out/share/folio/en.fst"
+              runHook postInstall
+            '';
+
+            meta = with pkgs.lib; {
+              description = "Compiled SCOWL + Wiktionary FST spellcheck dictionary for Folio";
+              license = licenses.bsd0;
+              platforms = platforms.unix;
+            };
+          };
 
           folio = pkgs.rustPlatform.buildRustPackage {
             pname = "folio";
             version = folioVersion;
             src = folioSrc;
-
-            # Single fixed-output vendor derivation (runs locally once instead of
-            # dispatching 600+ per-crate unpack derivations over SSH to nix-rosetta).
-            cargoHash = "sha256-wYbb/+hyP1VYmktH5fgEpN4IiV7V/nwh2JxHu0vrKc0=";
+            cargoDeps = folioCargoDeps;
 
             # Heavy Rust workspace build: require big-parallel so low-power laptops
             # delegate compilation to remote builders instead of compiling locally.
@@ -136,6 +189,7 @@
             ++ linuxRuntimeLibs;
 
             FOLIO_FONT_DIR = "${bundledFonts}/share/fonts";
+            FOLIO_DICT_DIR = "${folioDict}/share/folio";
             FONTCONFIG_FILE = bundledFontconfig;
             ICED_TEST_BACKEND = "tiny-skia";
             SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
@@ -162,18 +216,6 @@
             ];
 
             postBuild = ''
-              dictBuilder=$(find target -maxdepth 3 -path '*/release/folio-dict-build' -type f | head -n 1)
-              if [ -z "$dictBuilder" ]; then
-                echo "folio-dict-build binary not found in target/" >&2
-                exit 1
-              fi
-              mkdir -p "$TMPDIR/folio-dict"
-              "$dictBuilder" \
-                --scowl-dir "${pkgs.scowl}/share/dict" \
-                --wiktionary-dz "${pkgs.dictdDBs.wiktionary}/share/dictd/wiktionary-en.dict.dz" \
-                --output "$TMPDIR/folio-dict/en.fst"
-              export FOLIO_DICT_DIR="$TMPDIR/folio-dict"
-
               cargo build --offline --frozen -p xtask
               xtaskBin=$(find target -maxdepth 3 -path '*/debug/xtask' -type f | head -n 1)
               if [ -z "$xtaskBin" ]; then
@@ -184,7 +226,7 @@
             '';
 
             postInstall = ''
-              install -Dm644 "$TMPDIR/folio-dict/en.fst" "$out/share/folio/en.fst"
+              install -Dm644 "${folioDict}/share/folio/en.fst" "$out/share/folio/en.fst"
               install -Dm644 "${./assets/folio.svg}" "$out/share/icons/hicolor/scalable/apps/folio.svg"
               mkdir -p "$out/share/folio/extensions"
               cp -R "$TMPDIR/folio-extensions/folio-substack-bridge" "$out/share/folio/extensions/folio-substack-bridge"
@@ -213,6 +255,87 @@
               license = licenses.bsd0;
               platforms = platforms.unix;
               mainProgram = "folio";
+            };
+          };
+
+          web = pkgs.stdenv.mkDerivation {
+            pname = "folio-web";
+            version = folioVersion;
+            src = webSrc;
+            cargoDeps = folioCargoDeps;
+
+            requiredSystemFeatures = [ "big-parallel" ];
+
+            nativeBuildInputs = [
+              pkgs.rustPlatform.cargoSetupHook
+              pkgs.rustc
+              pkgs.cargo
+              pkgs.lld
+              pkgs.wasm-bindgen-cli
+              pkgs.binaryen
+              pkgs.imagemagick
+            ];
+
+            CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_LINKER = "${pkgs.lld}/bin/wasm-ld";
+            CARGO_INCREMENTAL = "0";
+            FOLIO_FONT_DIR = "${bundledFonts}/share/fonts";
+            FOLIO_DICT_DIR = "${folioDict}/share/folio";
+
+            buildPhase = ''
+              runHook preBuild
+              cargo build --offline --frozen --release --target wasm32-unknown-unknown -p folio-ui --bin folio-web
+              cargo build --offline --frozen -p xtask
+              runHook postBuild
+            '';
+
+            installPhase = ''
+              runHook preInstall
+              ./target/debug/xtask build-web \
+                --prebuilt-wasm ./target/wasm32-unknown-unknown/release/folio-web.wasm \
+                --out-dir "$out"
+              runHook postInstall
+            '';
+
+            doInstallCheck = true;
+            installCheckPhase = ''
+              runHook preInstallCheck
+              for req in \
+                index.html \
+                manifest.webmanifest \
+                sw.js \
+                folio_ui.js \
+                folio_ui_bg.wasm \
+                icon.svg \
+                icon-192.png \
+                icon-512.png \
+                apple-touch-icon.png \
+                assets/en.fst \
+                assets/fonts/manifest.json; do
+                if [ ! -s "$out/$req" ]; then
+                  echo "ERROR: missing or empty web bundle artifact: $req" >&2
+                  exit 1
+                fi
+              done
+              fontCount=0
+              while IFS= read -r fontName; do
+                [ -n "$fontName" ] || continue
+                if [ ! -s "$out/assets/fonts/$fontName" ]; then
+                  echo "ERROR: manifest.json lists missing or empty font: $fontName" >&2
+                  exit 1
+                fi
+                fontCount=$((fontCount + 1))
+              done < <(sed -n 's/^[[:space:]]*"\([^"]*\)".*/\1/p' "$out/assets/fonts/manifest.json")
+              if [ "$fontCount" -lt 1 ]; then
+                echo "ERROR: assets/fonts/manifest.json has no bundled fonts" >&2
+                exit 1
+              fi
+              runHook postInstallCheck
+            '';
+
+            meta = with pkgs.lib; {
+              description = "Offline-ready WebAssembly (WebGPU + WebGL2 fallback) and PWA distribution for Folio";
+              license = licenses.bsd0;
+              platforms = platforms.unix;
             };
           };
 
@@ -594,7 +717,7 @@
           );
         in
         {
-          inherit folio;
+          inherit folio web;
           default = folio;
           bundled-fonts = bundledFonts;
           dict-sources = pkgs.symlinkJoin {
