@@ -69,7 +69,8 @@ impl FolioApp {
             .active_tab_of(pane_id)
             .and_then(|e| self.tab_models.get(&e.tab_id))
             .is_some_and(crate::doc_widget::LiveTabModel::is_drag_selecting);
-        (has_sel && !drag_selecting) || self.motion.wordstar_sel_deck_progress(pane_id.0) > 0.01
+        (has_sel && !drag_selecting && !self.input.shift_held)
+            || self.motion.wordstar_sel_deck_progress(pane_id.0) > 0.01
     }
 
     /// Returns the current monotonic WordStar dwell epoch (used by headless tests and subscriptions).
@@ -127,8 +128,9 @@ impl FolioApp {
             .active_tab_of(pane_id)
             .and_then(|e| self.tab_models.get(&e.tab_id))
             .is_some_and(crate::doc_widget::LiveTabModel::is_drag_selecting);
-        let sel_visible = eligible && has_sel && !drag_selecting;
-        let from_doc_frame = if (full_visible || sel_visible)
+        let sel_visible = eligible && has_sel && !drag_selecting && !self.input.shift_held;
+        let deck_visible = full_visible && !self.input.shift_held;
+        let from_doc_frame = if (full_visible || sel_visible || deck_visible)
             && let Some(prev_range) = self.motion.wordstar_frame_range(pane_id.0)
             && prev_range != range
         {
@@ -141,6 +143,7 @@ impl FolioApp {
                 pane_id: pane_id.0,
                 full_visible,
                 sel_visible,
+                deck_visible,
                 frame_range: range,
                 from_doc_frame,
             });

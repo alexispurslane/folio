@@ -709,6 +709,7 @@ fn wordstar_hud_frame_and_parting_glide_in_lockstep_with_caret() {
         pane_id,
         full_visible: true,
         sel_visible: false,
+        deck_visible: true,
         frame_range: (0, 0),
         from_doc_frame: None,
     });
@@ -745,6 +746,7 @@ fn wordstar_hud_frame_and_parting_glide_in_lockstep_with_caret() {
         pane_id,
         full_visible: true,
         sel_visible: false,
+        deck_visible: true,
         frame_range: (1, 1),
         from_doc_frame: Some(from_doc_frame),
     });
@@ -802,6 +804,7 @@ fn wordstar_hud_frame_and_parting_glide_in_lockstep_with_caret() {
         pane_id,
         full_visible: true,
         sel_visible: false,
+        deck_visible: true,
         frame_range: (2, 2),
         from_doc_frame: Some(live_doc_mid),
     });
@@ -827,6 +830,7 @@ fn wordstar_hud_frame_and_parting_glide_in_lockstep_with_caret() {
         pane_id,
         full_visible: true,
         sel_visible: false,
+        deck_visible: true,
         frame_range: (3, 3),
         from_doc_frame: Some((250.0, 242.0, 680.0, 64.0)),
     });
@@ -834,4 +838,122 @@ fn wordstar_hud_frame_and_parting_glide_in_lockstep_with_caret() {
         !clock.has_active(),
         "reduce_motion must snap HUD frame immediately without starting a glide"
     );
+}
+
+#[test]
+fn wordstar_shift_hides_selection_and_action_decks_leaving_only_motion_rails() {
+    use folio_ui::{
+        WORDSTAR_PARTING_BELOW_SEL_ONLY_PX, WORDSTAR_RAIL_DECK_ID, WORDSTAR_RAIL_LEFT_ID,
+        WORDSTAR_RAIL_LOWER_ID, WORDSTAR_RAIL_RIGHT_ID, WORDSTAR_RAIL_SEL_ID, WORDSTAR_RAIL_TOP_ID,
+    };
+
+    let (_dir, mut app) = boot_wordstar_app();
+    app.type_in_block_at(0, 0, "Alpha beta gamma");
+    app.set_active_cursor_and_mark(DocPos::new(0, 5), Some(DocPos::new(0, 0)));
+    let _ = app.update(Message::WordStarCtrlChanged(true));
+    let ep = app.wordstar_dwell_epoch();
+    let _ = app.update(Message::WordStarDwellTimeout(ep));
+
+    // Without Shift: all 6 rails (4 motion + Blue selection verbs + Teal action deck) are visible.
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 760.0),
+            app.view(),
+        );
+        for id in [
+            WORDSTAR_RAIL_TOP_ID,
+            WORDSTAR_RAIL_LEFT_ID,
+            WORDSTAR_RAIL_RIGHT_ID,
+            WORDSTAR_RAIL_LOWER_ID,
+            WORDSTAR_RAIL_SEL_ID,
+            WORDSTAR_RAIL_DECK_ID,
+        ] {
+            assert!(
+                sim.find(iced_test::selector::id(id)).is_ok(),
+                "{id} must appear while Ctrl is held without Shift"
+            );
+        }
+    }
+
+    // With Shift held (Ctrl still held, text still selected): ONLY the 4 motion rails stay shown.
+    let _ = app.update(Message::ShiftHeldChanged(true));
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 760.0),
+            app.view(),
+        );
+        for id in [
+            WORDSTAR_RAIL_TOP_ID,
+            WORDSTAR_RAIL_LEFT_ID,
+            WORDSTAR_RAIL_RIGHT_ID,
+            WORDSTAR_RAIL_LOWER_ID,
+        ] {
+            assert!(
+                sim.find(iced_test::selector::id(id)).is_ok(),
+                "{id} must remain visible while Ctrl+Shift is held"
+            );
+        }
+        assert!(
+            sim.find(iced_test::selector::id(WORDSTAR_RAIL_SEL_ID)).is_err(),
+            "Blue selection verbs rail must hide while Shift is held"
+        );
+        assert!(
+            sim.find(iced_test::selector::id(WORDSTAR_RAIL_DECK_ID)).is_err(),
+            "Teal always-on action deck must hide while Shift is held"
+        );
+    }
+
+    // Verify parting below tightens to the single lower motion row when Shift hides both decks.
+    let mut clock = folio_ui::motion::MotionClock::new(folio_ui::motion::MotionClockInit {
+        panels: folio_ui::PanelSettings::default(),
+        workbench_framed: false,
+        left_tab_idx: 0,
+        right_tab_idx: 0,
+        reduce_motion: false,
+        instant_mode: true,
+    });
+    clock.sync_wordstar_rail_parting(folio_ui::motion::WordStarRailSync {
+        pane_id: 1,
+        full_visible: true,
+        sel_visible: false,
+        deck_visible: false,
+        frame_range: (0, 0),
+        from_doc_frame: None,
+    });
+    let parting = clock.active_block_parting(1).expect("motion rails parted");
+    assert!(
+        (parting.below_px - WORDSTAR_PARTING_BELOW_SEL_ONLY_PX).abs() < 0.05,
+        "Ctrl+Shift with only lower motion rail must use single-row parting (got {})",
+        parting.below_px
+    );
+
+    // Releasing Ctrl while Shift stays held hides the selection-only rail too.
+    let _ = app.update(Message::WordStarCtrlChanged(false));
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 760.0),
+            app.view(),
+        );
+        assert!(
+            sim.find(iced_test::selector::id(WORDSTAR_RAIL_SEL_ID)).is_err(),
+            "selection-only Blue rail must stay hidden while Shift is held"
+        );
+    }
+
+    // Releasing Shift restores the Blue selection verbs rail cleanly.
+    let _ = app.update(Message::ShiftHeldChanged(false));
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 760.0),
+            app.view(),
+        );
+        assert!(
+            sim.find(iced_test::selector::id(WORDSTAR_RAIL_SEL_ID)).is_ok(),
+            "releasing Shift must restore the Blue selection verbs rail"
+        );
+    }
 }

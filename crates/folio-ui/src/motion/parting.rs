@@ -108,6 +108,7 @@ pub struct WordStarRailSync {
     pub pane_id: u64,
     pub full_visible: bool,
     pub sel_visible: bool,
+    pub deck_visible: bool,
     pub frame_range: (usize, usize),
     /// Current visual HUD frame in scroll-invariant pane-local document coordinates
     /// `(pane_local_x, pane_local_y + scroll_y, width, height)` before switching `frame_range`.
@@ -149,6 +150,7 @@ pub(super) struct ActiveRailParting {
     pub(super) frame_range: (usize, usize),
     pub(super) reveal: Tween,
     pub(super) sel_row: Tween,
+    pub(super) deck_row: Tween,
     pub(super) block_slide: Tween,
     pub(super) frame_glide: Option<ActiveWordStarFrameGlide>,
 }
@@ -157,6 +159,7 @@ impl ActiveRailParting {
     pub(super) fn is_animating(&self) -> bool {
         self.reveal.is_active()
             || self.sel_row.is_active()
+            || self.deck_row.is_active()
             || self.block_slide.is_active()
             || self.frame_glide.is_some()
     }
@@ -164,12 +167,14 @@ impl ActiveRailParting {
     pub(super) fn is_visible(&self) -> bool {
         self.reveal.value() > 0.005
             || self.sel_row.value() > 0.005
+            || self.deck_row.value() > 0.005
             || self.block_slide.value().abs() > 0.2
     }
 
     pub(super) fn advance_ms(&mut self, step: f32) {
         self.reveal.advance_ms(step);
         self.sel_row.advance_ms(step);
+        self.deck_row.advance_ms(step);
         self.block_slide.advance_ms(step);
         if let Some(ref mut fg) = self.frame_glide
             && !fg.advance_ms(step)
@@ -181,6 +186,7 @@ impl ActiveRailParting {
     pub(super) fn snap_spatial(&mut self) {
         self.reveal.snap(self.reveal.target());
         self.sel_row.snap(self.sel_row.target());
+        self.deck_row.snap(self.deck_row.target());
         self.block_slide.snap(0.0);
         self.frame_glide = None;
     }
@@ -188,11 +194,16 @@ impl ActiveRailParting {
     pub(super) fn to_block_parting(&self) -> BlockPartingMotion {
         let rev = self.reveal.value().clamp(0.0, 1.0);
         let sel = self.sel_row.value().clamp(0.0, 1.0);
+        let deck = self.deck_row.value().clamp(0.0, 1.0);
         let above_px = crate::wordstar_grammar::WORDSTAR_PARTING_ABOVE_PX * rev;
-        let below_sel_only = crate::wordstar_grammar::WORDSTAR_PARTING_BELOW_SEL_ONLY_PX * sel;
-        let below_full = crate::wordstar_grammar::WORDSTAR_PARTING_BELOW_BASE_PX
+        let single_row_px = crate::wordstar_grammar::WORDSTAR_PARTING_BELOW_SEL_ONLY_PX;
+        let deck_extra_px =
+            (crate::wordstar_grammar::WORDSTAR_PARTING_BELOW_BASE_PX - single_row_px).max(0.0);
+        let below_sel_only = single_row_px * sel;
+        let below_with_motion = single_row_px
+            + deck_extra_px * deck
             + crate::wordstar_grammar::WORDSTAR_PARTING_BELOW_SEL_EXTRA_PX * sel;
-        let below_px = below_sel_only + (below_full - below_sel_only) * rev;
+        let below_px = below_sel_only + (below_with_motion - below_sel_only) * rev;
         let (prev_frame_range, frame_blend) = match self.frame_glide {
             Some(fg) => (Some(fg.prev_range), fg.progress()),
             None => (None, 1.0),
@@ -212,11 +223,13 @@ impl ActiveRailParting {
     pub(super) fn check_invariants(&self) {
         self.reveal.check_invariants();
         self.sel_row.check_invariants();
+        self.deck_row.check_invariants();
         self.block_slide.check_invariants();
         if let Some(ref fg) = self.frame_glide {
             fg.check_invariants();
         }
         assert!((0.0..=1.0).contains(&self.reveal.value()));
         assert!((0.0..=1.0).contains(&self.sel_row.value()));
+        assert!((0.0..=1.0).contains(&self.deck_row.value()));
     }
 }

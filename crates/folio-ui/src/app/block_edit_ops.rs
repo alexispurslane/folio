@@ -91,7 +91,10 @@ impl FolioApp {
                 Task::none()
             }
             Message::ShiftHeldChanged(held) => {
-                self.input.shift_held = held;
+                if self.input.shift_held != held {
+                    self.input.shift_held = held;
+                    self.sync_wordstar_rail_motion();
+                }
                 Task::none()
             }
             Message::BlockGripperPress(pane_id, block_idx, anchor_x, anchor_y) => {

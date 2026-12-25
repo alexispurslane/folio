@@ -84,22 +84,22 @@ impl FolioApp {
 
         let (has_selection, frame_range) = self.active_wordstar_selection_and_frame(pane_id);
         let sel_eligible = has_selection && !tab.is_drag_selecting();
-        let (full_alpha, sel_alpha) = if self.motion.is_instant_mode() {
+        let shift_held = self.input.shift_held;
+        let (full_alpha, sel_alpha, deck_alpha) = if self.motion.is_instant_mode() {
+            let full = self.input.wordstar_hud.is_visible();
             (
-                if self.input.wordstar_hud.is_visible() {
-                    1.0
-                } else {
-                    0.0
-                },
-                if sel_eligible { 1.0 } else { 0.0 },
+                if full { 1.0 } else { 0.0 },
+                if sel_eligible && !shift_held { 1.0 } else { 0.0 },
+                if full && !shift_held { 1.0 } else { 0.0 },
             )
         } else {
             (
                 self.motion.wordstar_reveal_progress(pane_id.0),
                 self.motion.wordstar_sel_deck_progress(pane_id.0),
+                self.motion.wordstar_deck_progress(pane_id.0),
             )
         };
-        if full_alpha <= 0.01 && sel_alpha <= 0.01 {
+        if full_alpha <= 0.01 && sel_alpha <= 0.01 && deck_alpha <= 0.01 {
             return space::horizontal().width(0).height(0).into();
         }
 
@@ -126,8 +126,9 @@ impl FolioApp {
             (origin_x, origin_y),
             tab.last_drawn_scroll_y as f32,
         );
-        let full_below_needed =
-            RAIL_HEIGHT_PX + 6.0 + RAIL_ROW_STRIDE_PX * (1.0 + sel_alpha);
+        let extra_rows = if sel_alpha > 0.01 { sel_alpha } else { 0.0 }
+            + if deck_alpha > 0.01 { deck_alpha } else { 0.0 };
+        let full_below_needed = RAIL_HEIGHT_PX + 6.0 + RAIL_ROW_STRIDE_PX * extra_rows;
         let lower_base_y = (frame.1 + frame.3 + 2.5)
             .min((origin_y + vp_h - full_below_needed).max(top_h + 6.0));
         let geom = HudLayoutGeometry {
@@ -142,7 +143,7 @@ impl FolioApp {
         if full_alpha > 0.01 {
             let full_ctx = HudRenderContext {
                 palette: self.settings.theme.palette(),
-                select_mode: self.input.shift_held,
+                select_mode: shift_held,
                 has_selection: sel_eligible,
                 selected_block_count: tab.selected_blocks.len(),
                 ring: self.settings.wordstar_ring,
@@ -150,13 +151,44 @@ impl FolioApp {
                 last_fired: self.input.wordstar_hud.last_fired,
                 reveal: full_alpha.clamp(0.05, 1.0),
             };
-            push_full_hud_layers(&mut layers, &full_ctx, &geom, full_alpha, sel_alpha);
+            push_full_hud_layers(&mut layers, &full_ctx, &geom, full_alpha);
+        }
+
+        if deck_alpha > 0.01 {
+            let deck_ctx = HudRenderContext {
+                palette: self.settings.theme.palette(),
+                select_mode: shift_held,
+                has_selection: sel_eligible,
+                selected_block_count: tab.selected_blocks.len(),
+                ring: self.settings.wordstar_ring,
+                formats: formats.clone(),
+                last_fired: self.input.wordstar_hud.last_fired,
+                reveal: deck_alpha.clamp(0.05, 1.0),
+            };
+            let frame_cx = frame.0 + frame.2 * 0.5;
+            let teal_y = (lower_base_y
+                + RAIL_ROW_STRIDE_PX
+                + RAIL_ROW_STRIDE_PX * sel_alpha
+                + 6.0 * (1.0 - deck_alpha))
+                .min(origin_y + vp_h - RAIL_HEIGHT_PX - 4.0);
+            layers.push(
+                UnclampedPin::clamped_anchored(
+                    opaque(kit::with_id(
+                        WORDSTAR_RAIL_DECK_ID,
+                        view_always_on_action_deck(&deck_ctx),
+                    )),
+                    (frame_cx, teal_y),
+                    (0.5, 0.0),
+                    6.0,
+                )
+                .into(),
+            );
         }
 
         if sel_alpha > 0.01 && sel_eligible {
             let sel_ctx = HudRenderContext {
                 palette: self.settings.theme.palette(),
-                select_mode: self.input.shift_held,
+                select_mode: shift_held,
                 has_selection: true,
                 selected_block_count: tab.selected_blocks.len(),
                 ring: self.settings.wordstar_ring,
@@ -197,7 +229,6 @@ fn push_full_hud_layers<'a>(
     ctx: &HudRenderContext,
     geom: &HudLayoutGeometry,
     full_alpha: f32,
-    sel_alpha: f32,
 ) {
     let (origin_x, origin_y, _, vp_h) = geom.pane;
     let (frame_x, frame_y, frame_w, frame_h) = geom.frame;
@@ -217,11 +248,6 @@ fn push_full_hud_layers<'a>(
         .clamp(geom.top_h + 46.0, (origin_y + vp_h - 140.0).max(geom.top_h + 46.0));
     let left_right_x = (frame_x - 10.0 - 8.0 * inv).max(origin_x + 6.0);
     let right_left_x = frame_x + frame_w + 10.0 + 8.0 * inv;
-    let teal_y = (geom.lower_base_y
-        + RAIL_ROW_STRIDE_PX
-        + RAIL_ROW_STRIDE_PX * sel_alpha
-        + 6.0 * inv)
-        .min(origin_y + vp_h - RAIL_HEIGHT_PX - 4.0);
 
     layers.push(
         UnclampedPin::clamped_anchored(
@@ -263,18 +289,6 @@ fn push_full_hud_layers<'a>(
                 view_lower_motion_rail(ctx),
             )),
             (frame_cx, geom.lower_base_y),
-            (0.5, 0.0),
-            6.0,
-        )
-        .into(),
-    );
-    layers.push(
-        UnclampedPin::clamped_anchored(
-            opaque(kit::with_id(
-                WORDSTAR_RAIL_DECK_ID,
-                view_always_on_action_deck(ctx),
-            )),
-            (frame_cx, teal_y),
             (0.5, 0.0),
             6.0,
         )

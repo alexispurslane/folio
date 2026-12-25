@@ -1138,6 +1138,7 @@ fn drag_and_wordstar_rail_parting_emit_exact_gaps_pockets_and_slide_offsets() {
         pane_id: 7,
         full_visible: false,
         sel_visible: true,
+        deck_visible: false,
         frame_range: (2, 2),
         from_doc_frame: None,
     });
@@ -1162,6 +1163,7 @@ fn drag_and_wordstar_rail_parting_emit_exact_gaps_pockets_and_slide_offsets() {
         pane_id: 7,
         full_visible: true,
         sel_visible: true,
+        deck_visible: true,
         frame_range: (2, 4),
         from_doc_frame: None,
     });

@@ -1138,11 +1138,11 @@ impl MotionClock {
         }
     }
 
-    /// Synchronizes WordStar command-rail parting, independent Selection Verbs deck reveal, and
-    /// cursor-paced block-to-block HUD frame gliding.
+    /// Synchronizes WordStar command-rail parting, independent Selection Verbs and Action Deck
+    /// visibility, and cursor-paced block-to-block HUD frame gliding.
     pub fn sync_wordstar_rail_parting(&mut self, sync: WordStarRailSync) {
         let instant = self.spatial_instant();
-        let any_visible = sync.full_visible || sync.sel_visible;
+        let any_visible = sync.full_visible || sync.sel_visible || sync.deck_visible;
         if !any_visible && self.rail_parting.is_none() {
             return;
         }
@@ -1162,6 +1162,7 @@ impl MotionClock {
                     frame_range: sync.frame_range,
                     reveal: Tween::settled(0.0),
                     sel_row: Tween::settled(0.0),
+                    deck_row: Tween::settled(0.0),
                     block_slide: Tween::settled(0.0),
                     frame_glide: None,
                 });
@@ -1187,6 +1188,17 @@ impl MotionClock {
                 rp.frame_range = sync.frame_range;
             }
         }
+        let deck_dur = if sync.deck_visible {
+            if rp.reveal.value() > 0.5 {
+                WORDSTAR_SEL_ROW_IN_MS
+            } else {
+                WORDSTAR_RAIL_IN_MS
+            }
+        } else if sync.full_visible {
+            WORDSTAR_SEL_ROW_OUT_MS
+        } else {
+            WORDSTAR_RAIL_OUT_MS
+        };
         rp.reveal.set_target(
             if sync.full_visible { 1.0 } else { 0.0 },
             if sync.full_visible {
@@ -1205,6 +1217,8 @@ impl MotionClock {
             },
             instant,
         );
+        rp.deck_row
+            .set_target(if sync.deck_visible { 1.0 } else { 0.0 }, deck_dur, instant);
         if !rp.is_animating() && !rp.is_visible() {
             self.rail_parting = None;
         }
@@ -1225,6 +1239,7 @@ impl MotionClock {
             frame_range,
             reveal: Tween::settled(0.0),
             sel_row: Tween::settled(0.0),
+            deck_row: Tween::settled(0.0),
             block_slide: Tween::settled(0.0),
             frame_glide: None,
         });
@@ -1307,6 +1322,15 @@ impl MotionClock {
             .as_ref()
             .filter(|r| r.pane_id == pane_id)
             .map_or(0.0, |r| r.sel_row.value().clamp(0.0, 1.0))
+    }
+
+    /// Current WordStar Teal always-on Action Deck reveal progress in `[0.0, 1.0]` for `pane_id`.
+    #[must_use]
+    pub fn wordstar_deck_progress(&self, pane_id: u64) -> f32 {
+        self.rail_parting
+            .as_ref()
+            .filter(|r| r.pane_id == pane_id)
+            .map_or(0.0, |r| r.deck_row.value().clamp(0.0, 1.0))
     }
 
     /// Returns the active [`BlockPartingMotion`] for `pane_id`, preferring drag parting when active.
