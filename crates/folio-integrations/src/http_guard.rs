@@ -116,7 +116,7 @@ pub fn build_no_redirect_http_client(
         if matches!(policy, EndpointPolicy::PublicHttps) {
             builder = builder.dns_resolver(Arc::new(IntegrationPublicDnsResolver));
         }
-        builder
+        folio_cite::apply_platform_tls_roots(builder)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     }

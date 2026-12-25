@@ -242,6 +242,15 @@ impl PendingFxAuth {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn has_private_key(&self) -> bool {
+        self.private_key
+            .lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn take_private_key(&self) -> Result<EphemeralPrivateKey, IntegrationError> {
         self.private_key
             .lock()
@@ -794,6 +803,11 @@ pub async fn exchange_code_for_credentials(
     redirect_or_code: &str,
 ) -> Result<FirefoxSyncCredentials, IntegrationError> {
     pending.endpoints.validate()?;
+    if !pending.has_private_key() {
+        return Err(IntegrationError::Auth(
+            "this sign-in session was already used; start a new sign-in".into(),
+        ));
+    }
     let code = match parse_oauth_redirect(redirect_or_code)? {
         OAuthRedirectInput::RedirectUrl { url, code, state } => {
             if !ct_eq_str(&state, &pending.state) {
@@ -815,7 +829,6 @@ pub async fn exchange_code_for_credentials(
         }
         OAuthRedirectInput::BareCode(code) => code,
     };
-    let private_key = pending.take_private_key()?;
 
     let mut body = serde_json::json!({
         "client_id": pending.endpoints.client_id,
@@ -873,6 +886,7 @@ pub async fn exchange_code_for_credentials(
         .take()
         .ok_or_else(|| IntegrationError::Auth("FxA response did not include `keys_jwe`".into()))?;
 
+    let private_key = pending.take_private_key()?;
     let scoped = decrypt_keys_jwe(&keys_jwe, private_key)?;
     let email = fetch_fxa_email(client, &pending.endpoints.profile_url, &tok.access_token).await;
     zeroize_string(&mut tok.access_token);

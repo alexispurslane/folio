@@ -24,6 +24,7 @@ reqwest.workspace = true
 rusqlite.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
+webpki-root-certs.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 chrono = { workspace = true, features = ["wasmbind"] }

@@ -398,6 +398,7 @@ fn build_citations_ui_state(
             creds: sync_creds,
             pending_fxa: None,
             fxa_redirect_input: String::new(),
+            fxa_error: None,
             in_flight: false,
         },
         favicon_handles: cite.favicon_handles,

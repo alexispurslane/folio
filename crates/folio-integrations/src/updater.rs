@@ -520,7 +520,7 @@ pub fn build_updater_http_client(timeout: Duration, policy: UpdaterOriginPolicy)
         if matches!(policy, UpdaterOriginPolicy::GitHubReleases) {
             builder = builder.dns_resolver(Arc::new(UpdaterPublicDnsResolver));
         }
-        builder
+        folio_cite::apply_platform_tls_roots(builder)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     }

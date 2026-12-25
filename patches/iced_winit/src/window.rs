@@ -213,6 +213,10 @@ where
         }
     }
 
+    pub(crate) fn ime_allowed(&self) -> bool {
+        self.ime_state.is_some()
+    }
+
     pub fn request_input_method(&mut self, input_method: InputMethod) {
         match input_method {
             InputMethod::Disabled => {

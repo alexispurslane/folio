@@ -1386,6 +1386,7 @@ dependencies = [
  "tokio",
  "url",
  "wasm-bindgen-futures",
+ "webpki-root-certs",
 ]
 
 [[package]]

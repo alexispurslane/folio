@@ -7,7 +7,10 @@
 use folio_core::{BlockType, DocPos};
 use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::FontLibrary;
-use folio_ui::app::{FolioBootConfig, LeftDrawer, Message, RightDrawer, ThemeChoice, WorkerEvent};
+use folio_ui::app::{
+    FolioBootConfig, LeftDrawer, Message, RightDrawer, SETTINGS_FIREFOX_STATUS_ID, SettingsTab,
+    ThemeChoice, WorkerEvent,
+};
 use folio_ui::platform::{
     MobileAppDirs, PlatformHostCallbacks, SafeInsets, clear_host_callbacks, clear_mobile_app_dirs,
     default_cache_dir, default_config_dir, default_data_dir, default_documents_dir,
@@ -630,7 +633,17 @@ impl HeadlessUiHarness {
             if let user_interface::State::Updated { input_method, .. } = state
                 && !events.is_empty()
             {
-                apply_input_method_request(&input_method);
+                let is_redraw = events.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        CoreEvent::Window(iced_winit::core::window::Event::RedrawRequested(_))
+                    )
+                });
+                if is_redraw
+                    || iced_winit::should_apply_input_method_in_non_redraw_batch(&input_method)
+                {
+                    apply_input_method_request(&input_method);
+                }
             }
         }
         for msg in messages {
@@ -884,4 +897,148 @@ proptest! {
         prop_assert_eq!(actual_enabled, expected_enabled);
         prop_assert_eq!(actual_rects, expected_rects);
     }
+}
+
+fn sim_has_id(app: &FolioApp, viewport: Size, id: &str) -> bool {
+    iced_test::Simulator::with_size(iced::Settings::default(), viewport, app.view())
+        .find(iced_test::selector::id(id.to_owned()))
+        .is_ok()
+}
+
+fn sim_has_text(app: &FolioApp, viewport: Size, needle: &str) -> bool {
+    iced_test::Simulator::with_size(iced::Settings::default(), viewport, app.view())
+        .find(needle)
+        .is_ok()
+}
+
+#[test]
+fn firefox_sync_settings_displays_inline_error_and_in_flight_status_and_clears_on_edit_or_restart() {
+    use folio_integrations::firefox_sync::{FirefoxSyncCredentials, SyncEndpoints};
+
+    let _lock = lock_global_platform_hooks();
+    let _guard = HookCleanupGuard;
+    let host = Arc::new(RecordingHostCallbacks::default());
+    set_host_callbacks(Arc::clone(&host) as Arc<dyn PlatformHostCallbacks>);
+
+    let viewport = Size::new(390.0, 844.0);
+    let (_dir, mut app) = boot_app_with_text("Draft");
+    let _ = app.update(Message::WindowResized(viewport));
+    let _ = app.update(Message::OpenSettingsTab(SettingsTab::Integrations));
+    let _ = app.update(Message::StartFirefoxSyncSignIn);
+    assert_eq!(host.opened_urls.lock().unwrap().len(), 1);
+
+    // Submitting empty input renders inline validation error inside Settings
+    let _ = app.update(Message::CompleteFirefoxSyncSignIn);
+    assert!(sim_has_id(&app, viewport, SETTINGS_FIREFOX_STATUS_ID));
+    assert!(sim_has_text(
+        &app,
+        viewport,
+        "Paste the redirect URL or code from your browser"
+    ));
+
+    // Editing the redirect input clears the inline error
+    let _ = app.update(Message::FxaRedirectInputChanged(
+        "https://accounts.firefox.com/oauth/success/a2270f727f45f648?code=abc&state=st".into(),
+    ));
+    assert!(!sim_has_id(&app, viewport, SETTINGS_FIREFOX_STATUS_ID));
+
+    // Submitting starts connecting state and ignores duplicate submission while in flight
+    let _ = app.update(Message::CompleteFirefoxSyncSignIn);
+    assert!(sim_has_id(&app, viewport, SETTINGS_FIREFOX_STATUS_ID));
+    assert!(sim_has_text(&app, viewport, "Connecting Mozilla Accounts…"));
+    assert!(sim_has_text(&app, viewport, "Connecting…"));
+    let _ = app.update(Message::CompleteFirefoxSyncSignIn);
+    assert!(sim_has_text(&app, viewport, "Connecting Mozilla Accounts…"));
+
+    // Sign-in failure displays inline error and restores Connect button
+    let _ = app.update(Message::FirefoxSignInFinished(Err(
+        "TLS handshake failed".into(),
+    )));
+    assert!(sim_has_id(&app, viewport, SETTINGS_FIREFOX_STATUS_ID));
+    assert!(sim_has_text(&app, viewport, "TLS handshake failed"));
+    assert!(sim_has_text(&app, viewport, "Connect"));
+
+    // Editing input clears error again
+    let _ = app.update(Message::FxaRedirectInputChanged("retry-input".into()));
+    assert!(!sim_has_id(&app, viewport, SETTINGS_FIREFOX_STATUS_ID));
+
+    // Restarting sign-in clears an active error
+    let _ = app.update(Message::FirefoxSignInFinished(Err(
+        "network timeout".into(),
+    )));
+    assert!(sim_has_text(&app, viewport, "network timeout"));
+    let _ = app.update(Message::StartFirefoxSyncSignIn);
+    assert!(!sim_has_id(&app, viewport, SETTINGS_FIREFOX_STATUS_ID));
+
+    // Signed-in sync failure renders inline and clears on disconnect
+    app.set_firefox_sync_session_for_tests(Some(FirefoxSyncCredentials {
+        email: Some("writer@example.org".into()),
+        refresh_token: "rt".into(),
+        kid: "kid".into(),
+        k_b64: "k".into(),
+        last_history_modified: None,
+        last_bookmarks_modified: None,
+        endpoints: SyncEndpoints::default(),
+    }));
+    let _ = app.update(Message::CloudSyncFinished(Err("sync 503".into())));
+    assert!(sim_has_id(&app, viewport, SETTINGS_FIREFOX_STATUS_ID));
+    assert!(sim_has_text(&app, viewport, "sync 503"));
+    let _ = app.update(Message::DisconnectFirefoxSync);
+    assert!(!sim_has_id(&app, viewport, SETTINGS_FIREFOX_STATUS_ID));
+}
+
+#[test]
+fn regression_non_redraw_event_batch_never_disables_focused_text_input_ime() {
+    use iced::Point;
+    use iced_winit::core::{InputMethod, Rectangle, mouse};
+
+    let _lock = lock_global_platform_hooks();
+    let _guard = HookCleanupGuard;
+
+    let enabled = InputMethod::Enabled {
+        cursor: Rectangle::new(Point::new(20.0, 120.0), Size::new(2.0, 20.0)),
+        purpose: input_method::Purpose::Normal,
+        preedit: None,
+    };
+    assert!(
+        !iced_winit::should_apply_input_method_in_non_redraw_batch(&InputMethod::Disabled),
+        "non-redraw event batches must never disable IME"
+    );
+    assert!(
+        iced_winit::should_apply_input_method_in_non_redraw_batch(&enabled),
+        "non-redraw event batches must still forward Enabled IME updates"
+    );
+
+    let backend = Arc::new(RecordingImeBackend::default());
+    set_ime_backend(Arc::clone(&backend) as Arc<dyn PlatformImeBackend>);
+    let host = Arc::new(RecordingHostCallbacks::default());
+    set_host_callbacks(Arc::clone(&host) as Arc<dyn PlatformHostCallbacks>);
+
+    let viewport = Size::new(390.0, 844.0);
+    let (_dir, mut app) = boot_app_with_text("Draft");
+    let _ = app.update(Message::WindowResized(viewport));
+    let _ = app.update(Message::OpenSettingsTab(SettingsTab::Integrations));
+    let _ = app.update(Message::StartFirefoxSyncSignIn);
+    assert_eq!(latest_surrounding_text(), None);
+
+    // Simulate authoritative RedrawRequested pass enabling IME for focused `fxa-redirect-input`
+    apply_input_method_request(&enabled);
+    assert_eq!(
+        *backend.enabled_calls.lock().unwrap(),
+        vec![(true, input_method::Purpose::Normal)]
+    );
+
+    // Non-redraw CursorMoved batch returns InputMethod::Disabled from TextInput, which must NOT
+    // disable IME and trigger a hide/show loop.
+    let mut harness = HeadlessUiHarness::new(viewport);
+    harness.step(
+        &mut app,
+        &[CoreEvent::Mouse(mouse::Event::CursorMoved {
+            position: Point::new(100.0, 150.0),
+        })],
+    );
+    assert_eq!(
+        *backend.enabled_calls.lock().unwrap(),
+        vec![(true, input_method::Purpose::Normal)]
+    );
 }

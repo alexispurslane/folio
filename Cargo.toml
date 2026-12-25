@@ -84,6 +84,7 @@ wasm-bindgen-futures = "0.4"
 wasmtimer = "0.4"
 web-sys = "0.3"
 web-time = "1.1"
+webpki-root-certs = "1.0.12"
 zeno = "=0.3.3"
 
 # Optimize dependencies in dev/test builds so typography, SQLite, and 200k-word

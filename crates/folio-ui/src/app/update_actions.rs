@@ -163,6 +163,7 @@ impl FolioApp {
     pub(super) fn update_firefox_sync(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::StartFirefoxSyncSignIn => {
+                self.citations_ui.cloud_sync.fxa_error = None;
                 match PendingFxAuth::begin(SyncEndpoints::default()) {
                     Ok(pending) => {
                         let url = pending.auth_url.clone();
@@ -175,13 +176,16 @@ impl FolioApp {
                         return self.focus_chrome_input("fxa-redirect-input");
                     }
                     Err(e) => {
-                        self.status_toast = format!("Could not start Firefox Sync sign-in: {e}");
+                        let msg = format!("Could not start Firefox Sync sign-in: {e}");
+                        self.citations_ui.cloud_sync.fxa_error = Some(msg.clone());
+                        self.status_toast = msg;
                     }
                 }
                 Task::none()
             }
             Message::FxaRedirectInputChanged(v) => {
                 self.citations_ui.cloud_sync.fxa_redirect_input = v;
+                self.citations_ui.cloud_sync.fxa_error = None;
                 Task::none()
             }
             Message::CopyFirefoxAuthUrl => {
@@ -194,11 +198,15 @@ impl FolioApp {
             Message::CancelFirefoxSyncSignIn => {
                 self.citations_ui.cloud_sync.pending_fxa = None;
                 self.citations_ui.cloud_sync.fxa_redirect_input.clear();
+                self.citations_ui.cloud_sync.fxa_error = None;
                 Task::none()
             }
             Message::CompleteFirefoxSyncSignIn => self.complete_firefox_sync_signin(),
             Message::FirefoxSignInFinished(res) => self.handle_firefox_signin_finished(res),
-            Message::TriggerCloudSync => self.spawn_cloud_sync(),
+            Message::TriggerCloudSync => {
+                self.citations_ui.cloud_sync.fxa_error = None;
+                self.spawn_cloud_sync()
+            }
             Message::CloudSyncFinished(res) => self.handle_cloud_sync_finished(res),
             Message::DisconnectFirefoxSync => self.disconnect_firefox_sync(),
             Message::FaviconFetched(domain, png_opt) => {
@@ -220,14 +228,20 @@ impl FolioApp {
     }
 
     fn complete_firefox_sync_signin(&mut self) -> Task<Message> {
+        if self.citations_ui.cloud_sync.in_flight {
+            return Task::none();
+        }
         let Some(pending) = self.citations_ui.cloud_sync.pending_fxa.clone() else {
             return Task::none();
         };
         let input = self.citations_ui.cloud_sync.fxa_redirect_input.trim().to_owned();
         if input.is_empty() {
-            self.status_toast = "Paste the redirect URL or code from your browser".into();
+            let msg = "Paste the redirect URL or code from your browser";
+            self.citations_ui.cloud_sync.fxa_error = Some(msg.into());
+            self.status_toast = msg.into();
             return Task::none();
         }
+        self.citations_ui.cloud_sync.fxa_error = None;
         self.citations_ui.cloud_sync.in_flight = true;
         self.status_toast = "Connecting Mozilla Accounts…".into();
         let client = folio_integrations::build_no_redirect_http_client(
@@ -261,10 +275,13 @@ impl FolioApp {
                 self.citations_ui.cloud_sync.creds = Some(creds);
                 self.citations_ui.cloud_sync.pending_fxa = None;
                 self.citations_ui.cloud_sync.fxa_redirect_input.clear();
+                self.citations_ui.cloud_sync.fxa_error = None;
                 self.status_toast = format!("Connected {label}; syncing history…");
                 self.spawn_cloud_sync()
             }
             Err(err) => {
+                eprintln!("[folio] Firefox Sync error: {err}");
+                self.citations_ui.cloud_sync.fxa_error = Some(err.clone());
                 self.status_toast = format!("Firefox Sync sign-in failed: {err}");
                 Task::none()
             }
@@ -282,6 +299,7 @@ impl FolioApp {
                     let _ = updated_creds.save(path);
                 }
                 self.citations_ui.cloud_sync.creds = Some(updated_creds);
+                self.citations_ui.cloud_sync.fxa_error = None;
                 let store = Arc::clone(&self.citations_ui.store);
                 Task::perform(
                     async move {
@@ -299,6 +317,8 @@ impl FolioApp {
                 )
             }
             Err(err) => {
+                eprintln!("[folio] Firefox Sync error: {err}");
+                self.citations_ui.cloud_sync.fxa_error = Some(err.clone());
                 self.status_toast = format!("Firefox Sync error: {err}");
                 Task::none()
             }
@@ -308,6 +328,7 @@ impl FolioApp {
     fn disconnect_firefox_sync(&mut self) -> Task<Message> {
         self.citations_ui.cloud_sync.pending_fxa = None;
         self.citations_ui.cloud_sync.fxa_redirect_input.clear();
+        self.citations_ui.cloud_sync.fxa_error = None;
         let Some(creds) = self.citations_ui.cloud_sync.creds.take() else {
             return Task::none();
         };

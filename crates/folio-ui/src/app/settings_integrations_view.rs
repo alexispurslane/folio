@@ -19,6 +19,15 @@ use crate::{icons, kit};
 use iced::widget::{Id, column, container, row, text};
 use iced::{Alignment, Element, Length};
 
+/// Stable semantic widget ID for inline Firefox Sync status and error messages in Settings.
+pub const SETTINGS_FIREFOX_STATUS_ID: &str = "settings-firefox-sync-status";
+
+fn firefox_status_line<'a>(msg: &'a str, color: [f32; 4]) -> Element<'a, Message> {
+    container(text(msg).size(11.0).color(kit::rgba(color)))
+        .id(Id::new(SETTINGS_FIREFOX_STATUS_ID))
+        .into()
+}
+
 fn responsive_integration_row<'a>(
     info: Element<'a, Message>,
     actions: Element<'a, Message>,
@@ -133,7 +142,7 @@ impl FolioApp {
                 kit::subtle_button("Disconnect", Message::DisconnectFirefoxSync, p),
             ));
             let stacked = self.settings_stack_rows();
-            return responsive_integration_row(
+            let header = responsive_integration_row(
                 column![
                     toggle,
                     text(acct).size(11.0).color(kit::rgba(p.muted_ink)),
@@ -144,10 +153,22 @@ impl FolioApp {
                 actions.into(),
                 stacked,
             );
+            return if let Some(ref err) = self.citations_ui.cloud_sync.fxa_error {
+                column![header, firefox_status_line(err, p.spell_error)]
+                    .spacing(6)
+                    .into()
+            } else {
+                header
+            };
         }
 
         if self.citations_ui.cloud_sync.pending_fxa.is_some() {
-            return column![
+            let connect_label = if self.citations_ui.cloud_sync.in_flight {
+                "Connecting…"
+            } else {
+                "Connect"
+            };
+            let mut col = column![
                 text("Firefox Sync").size(12.5).color(kit::rgba(p.ink)),
                 text("Sign in via your browser, then paste the redirect URL or code:")
                     .size(11.0)
@@ -161,22 +182,33 @@ impl FolioApp {
                     )
                     .id(Id::new("fxa-redirect-input"))
                     .on_submit(Message::CompleteFirefoxSyncSignIn),
-                    kit::primary_button("Connect", Message::CompleteFirefoxSyncSignIn, p),
+                    kit::primary_button(connect_label, Message::CompleteFirefoxSyncSignIn, p),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
-                row![
-                    kit::secondary_button("Copy Sign-In URL", Message::CopyFirefoxAuthUrl, p),
-                    kit::subtle_button("Cancel", Message::CancelFirefoxSyncSignIn, p),
-                ]
-                .spacing(6),
             ]
-            .spacing(8)
-            .into();
+            .spacing(8);
+            if self.citations_ui.cloud_sync.in_flight {
+                col = col.push(firefox_status_line(
+                    "Connecting Mozilla Accounts…",
+                    p.muted_ink,
+                ));
+            } else if let Some(ref err) = self.citations_ui.cloud_sync.fxa_error {
+                col = col.push(firefox_status_line(err, p.spell_error));
+            }
+            return col
+                .push(
+                    row![
+                        kit::secondary_button("Copy Sign-In URL", Message::CopyFirefoxAuthUrl, p),
+                        kit::subtle_button("Cancel", Message::CancelFirefoxSyncSignIn, p),
+                    ]
+                    .spacing(6),
+                )
+                .into();
         }
 
         let stacked = self.settings_stack_rows();
-        responsive_integration_row(
+        let header = responsive_integration_row(
             column![
                 text("Firefox Sync").size(12.5).color(kit::rgba(p.ink)),
                 text("Sync Firefox bookmarks and browsing history into Folio's citation Library.")
@@ -196,7 +228,14 @@ impl FolioApp {
                 ),
             ),
             stacked,
-        )
+        );
+        if let Some(ref err) = self.citations_ui.cloud_sync.fxa_error {
+            column![header, firefox_status_line(err, p.spell_error)]
+                .spacing(6)
+                .into()
+        } else {
+            header
+        }
     }
 
     fn view_settings_atproto_row(&self, p: ThemePalette) -> Element<'_, Message> {

@@ -19,6 +19,8 @@ use folio_integrations::firefox_sync::{
     build_hawk_header, decrypt_keys_jwe, encrypt_keys_jwe_for_test, exchange_code_for_credentials,
     parse_oauth_redirect_input, revoke_refresh_token, sync_cloud_collections,
 };
+use folio_integrations::oauth::{OAuthRedirectInput, parse_oauth_redirect};
+use proptest::prelude::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -945,4 +947,233 @@ fn normalizes_favicon_png_and_caches_in_citation_store() {
 
     store.forget_domain("tug.org").unwrap();
     assert!(!store.load_all_favicons().unwrap().contains_key("tug.org"));
+}
+
+fn handle_retry_mock_request(
+    path: &str,
+    token_calls: &AtomicUsize,
+    jwe: &str,
+) -> (&'static str, String) {
+    if path == "/v1/token" {
+        let attempt = token_calls.fetch_add(1, Ordering::SeqCst);
+        if attempt == 0 {
+            return (
+                "500 Internal Server Error",
+                serde_json::json!({ "error": "temporary_failure" }).to_string(),
+            );
+        }
+        return (
+            "200 OK",
+            serde_json::json!({
+                "access_token": "tok-retry",
+                "refresh_token": "rt-retry-1",
+                "keys_jwe": jwe,
+                "expires_in": 3600
+            })
+            .to_string(),
+        );
+    }
+    if path == "/v1/profile" {
+        return (
+            "200 OK",
+            serde_json::json!({ "email": "retry@example.org" }).to_string(),
+        );
+    }
+    ("404 Not Found", "{}".into())
+}
+
+#[tokio::test]
+async fn exchange_code_for_credentials_preserves_private_key_across_failed_attempt_for_retry() {
+    let k_sync_raw: Vec<u8> = (20u8..84u8).collect();
+    let k_sync_b64 = B64_URL.encode(&k_sync_raw);
+    let kid = "1700000123-retry-kid";
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+
+    let endpoints = SyncEndpoints {
+        authorization_url: format!("{base}/authorization"),
+        token_url: format!("{base}/v1/token"),
+        revocation_url: format!("{base}/v1/destroy"),
+        profile_url: format!("{base}/v1/profile"),
+        tokenserver_url: format!("{base}/1.0/sync/1.5"),
+        client_id: "a2270f727f45f648".into(),
+        redirect_uri: format!("{base}/oauth/success"),
+        endpoint_policy: folio_integrations::EndpointPolicy::LoopbackHttpForTests,
+    };
+
+    let pending = PendingFxAuth::begin(endpoints).expect("begin auth");
+    let auth_url = Url::parse(&pending.auth_url).expect("valid auth url");
+    let keys_jwk = auth_url
+        .query_pairs()
+        .find(|(k, _)| k == "keys_jwk")
+        .unwrap()
+        .1
+        .into_owned();
+    let jwe = encrypt_keys_jwe_for_test(&keys_jwk, kid, &k_sync_b64).expect("encrypt jwe");
+    let expected_state = pending.state.clone();
+
+    let token_calls = Arc::new(AtomicUsize::new(0));
+    let token_calls_srv = Arc::clone(&token_calls);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut req_buf = vec![0u8; 8192];
+            let Ok(n) = sock.read(&mut req_buf).await else {
+                continue;
+            };
+            let req_str = String::from_utf8_lossy(&req_buf[..n]);
+            let first_line = req_str.lines().next().unwrap_or("");
+            let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+            let (status, body) = handle_retry_mock_request(path, &token_calls_srv, &jwe);
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    // Given a fresh PendingFxAuth session
+    assert!(pending.has_private_key());
+    let client = reqwest::Client::new();
+    let redirect = format!("{base}/oauth/success?code=retry-code&state={expected_state}");
+
+    // When the first token exchange fails with HTTP 500
+    assert!(
+        exchange_code_for_credentials(&client, &pending, &redirect)
+            .await
+            .is_err()
+    );
+    // Then the ephemeral private key remains available for retry
+    assert!(pending.has_private_key());
+    assert_eq!(token_calls.load(Ordering::SeqCst), 1);
+
+    // When the user retries with a quote-wrapped pasted redirect URL
+    let wrapped_redirect = format!("  \"{redirect}\"  ");
+    let creds = exchange_code_for_credentials(&client, &pending, &wrapped_redirect)
+        .await
+        .expect("retry exchange succeeds");
+    assert_eq!(creds.kid, kid);
+    assert_eq!(creds.k_b64, k_sync_b64);
+    assert_eq!(creds.email.as_deref(), Some("retry@example.org"));
+    assert!(!pending.has_private_key());
+    assert_eq!(token_calls.load(Ordering::SeqCst), 2);
+
+    // And a third attempt fails immediately without sending another HTTP request
+    let reused_err = exchange_code_for_credentials(&client, &pending, &redirect)
+        .await
+        .expect_err("reused session must fail")
+        .to_string();
+    assert!(
+        reused_err.contains("already used"),
+        "expected already-used error, got: {reused_err}"
+    );
+    assert_eq!(token_calls.load(Ordering::SeqCst), 2);
+
+    server.abort();
+}
+
+#[test]
+fn parse_oauth_redirect_unwraps_whitespace_quotes_and_angle_brackets_while_enforcing_validation() {
+    let valid_url =
+        "https://accounts.firefox.com/oauth/success/a2270f727f45f648?code=abc_123&state=st-99";
+    for candidate in [
+        valid_url.to_owned(),
+        format!("  \t{valid_url}\n  "),
+        format!("\"{valid_url}\""),
+        format!("'{valid_url}'"),
+        format!("<{valid_url}>"),
+        format!("  <\" {valid_url} \">  "),
+    ] {
+        match parse_oauth_redirect(&candidate).expect("wrapped valid redirect must parse") {
+            OAuthRedirectInput::RedirectUrl { code, state, .. } => {
+                assert_eq!(code, "abc_123");
+                assert_eq!(state, "st-99");
+            }
+            OAuthRedirectInput::BareCode(other) => {
+                panic!("expected RedirectUrl for {candidate}, got BareCode({other})")
+            }
+        }
+    }
+
+    for invalid in [
+        format!("\"{valid_url}>"),
+        "ftp://accounts.firefox.com/oauth/success?code=abc&state=st".to_owned(),
+        "\"javascript://accounts.firefox.com/oauth/success?code=abc&state=st\"".to_owned(),
+        "https://accounts.firefox.com/oauth/success/a2270f727f45f648?code=abc".to_owned(),
+        "\"https://accounts.firefox.com/oauth/success/a2270f727f45f648?code=abc&state=\"".to_owned(),
+        "<https://accounts.firefox.com/oauth/success/a2270f727f45f648?state=st>".to_owned(),
+        String::new(),
+        "   ".to_owned(),
+        "\"\"".to_owned(),
+        "<>".to_owned(),
+        "''".to_owned(),
+    ] {
+        assert!(
+            parse_oauth_redirect(&invalid).is_err(),
+            "expected error for invalid input: {invalid:?}"
+        );
+    }
+}
+
+fn arb_oauth_wrapper() -> impl Strategy<Value = (&'static str, &'static str)> {
+    prop_oneof![
+        Just(("", "")),
+        Just(("\"", "\"")),
+        Just(("'", "'")),
+        Just(("<", ">")),
+        Just(("<\"", "\">")),
+        Just((" \"", "\" ")),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn pbt_parse_oauth_redirect_strips_balanced_wrappers_and_rejects_invalid_inputs(
+        code in "[A-Za-z0-9_-]{4,24}",
+        state in "[A-Za-z0-9_-]{4,24}",
+        pad_l in "[ \\t\\r\\n]{0,3}",
+        pad_r in "[ \\t\\r\\n]{0,3}",
+        (open_w, close_w) in arb_oauth_wrapper(),
+        bad_scheme in prop_oneof![
+            Just("ftp"),
+            Just("file"),
+            Just("data"),
+            Just("javascript"),
+        ],
+    ) {
+        let valid = format!(
+            "{pad_l}{open_w}https://accounts.firefox.com/oauth/success/a2270f727f45f648?code={code}&state={state}{close_w}{pad_r}"
+        );
+        match parse_oauth_redirect(&valid).expect("valid wrapped redirect URL must parse") {
+            OAuthRedirectInput::RedirectUrl { code: c, state: s, .. } => {
+                prop_assert_eq!(c, code.clone());
+                prop_assert_eq!(s, state.clone());
+            }
+            OAuthRedirectInput::BareCode(other) => {
+                prop_assert!(false, "expected RedirectUrl, got BareCode({other})");
+            }
+        }
+
+        let missing_state = format!(
+            "{pad_l}{open_w}https://accounts.firefox.com/oauth/success/a2270f727f45f648?code={code}{close_w}{pad_r}"
+        );
+        prop_assert!(parse_oauth_redirect(&missing_state).is_err());
+
+        let empty_state = format!(
+            "{pad_l}{open_w}https://accounts.firefox.com/oauth/success/a2270f727f45f648?code={code}&state={close_w}{pad_r}"
+        );
+        prop_assert!(parse_oauth_redirect(&empty_state).is_err());
+
+        let bad_scheme_url = format!(
+            "{pad_l}{open_w}{bad_scheme}://accounts.firefox.com/oauth/success/a2270f727f45f648?code={code}&state={state}{close_w}{pad_r}"
+        );
+        prop_assert!(parse_oauth_redirect(&bad_scheme_url).is_err());
+    }
 }

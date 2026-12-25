@@ -191,6 +191,7 @@ pub use session_timer::{
     SessionTarget, SessionTargetKind, SessionTimerAction, SessionTimerSnapshot, TimerMode,
     TimerRunState,
 };
+pub use settings_integrations_view::SETTINGS_FIREFOX_STATUS_ID;
 pub use settings_view::{
     AlignmentChoice, FocusDimmingChoice, FontChoice, HeadingAlignmentChoice, KeymapChoice,
     PlacementChoice, RasterChoice, StyleChoice, ThemeChoice,
@@ -272,6 +273,7 @@ pub(super) struct CloudSyncState {
     pub(super) creds: Option<FirefoxSyncCredentials>,
     pub(super) pending_fxa: Option<PendingFxAuth>,
     pub(super) fxa_redirect_input: String,
+    pub(super) fxa_error: Option<String>,
     pub(super) in_flight: bool,
 }
 

@@ -52,6 +52,8 @@ pub use model::{
     MetadataUpdate, RawFirefoxBookmark, RawHistoryEntry, SourceKind, SyncStats,
 };
 pub use net_guard::{build_public_http_client, is_public_ip, validate_public_http_url};
+#[cfg(not(target_arch = "wasm32"))]
+pub use net_guard::{apply_platform_tls_roots, webpki_root_certificates};
 pub use portable_store::PortableCitationBackend;
 pub use search::{CitationSearchIndex, SearchHit};
 pub use store::{CitationStore, build_manual_citation_record};

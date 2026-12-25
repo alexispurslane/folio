@@ -38,6 +38,17 @@ pub use clipboard::Clipboard;
 pub use error::Error;
 pub use proxy::Proxy;
 
+/// Returns whether a non-redraw event batch should apply `input_method` to the window.
+///
+/// Standard Iced widgets (`TextInput`, `TextEditor`) only emit `InputMethod::Enabled` during
+/// `RedrawRequested` passes, so non-redraw event batches must never disable IME.
+#[must_use]
+pub fn should_apply_input_method_in_non_redraw_batch(
+    input_method: &core::InputMethod,
+) -> bool {
+    matches!(input_method, core::InputMethod::Enabled { .. })
+}
+
 use crate::core::mouse;
 use crate::core::renderer;
 use crate::core::theme;
@@ -1408,11 +1419,14 @@ async fn run_instance<P>(
                                     mouse_interaction,
                                     ..
                                 } => {
-                                    ime_enabled_after_events = matches!(
-                                        input_method,
-                                        core::InputMethod::Enabled { .. }
-                                    );
-                                    window.request_input_method(input_method);
+                                    ime_enabled_after_events =
+                                        should_apply_input_method_in_non_redraw_batch(
+                                            &input_method,
+                                        );
+                                    if ime_enabled_after_events {
+                                        window
+                                            .request_input_method(input_method);
+                                    }
                                     window.update_mouse(mouse_interaction);
 
                                     #[cfg(not(
@@ -1450,8 +1464,10 @@ async fn run_instance<P>(
                             }
 
                             if captured_non_surrounding_touch_press
-                                && ime_enabled_after_events
-                                && platform_ime::latest_surrounding_text().is_none()
+                                && (ime_enabled_after_events
+                                    || window.ime_allowed())
+                                && platform_ime::latest_surrounding_text()
+                                    .is_none()
                             {
                                 platform_ime::request_show_keyboard();
                             }

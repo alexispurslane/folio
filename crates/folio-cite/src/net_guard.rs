@@ -250,16 +250,44 @@ pub fn public_redirect_policy() -> Policy {
     })
 }
 
+/// Returns Mozilla's compiled-in root CA certificates for `reqwest`'s `rustls-webpki` verifier.
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use]
+pub fn webpki_root_certificates() -> Vec<reqwest::Certificate> {
+    webpki_root_certs::TLS_SERVER_ROOT_CERTS
+        .iter()
+        .filter_map(|der| reqwest::Certificate::from_der(der.as_ref()).ok())
+        .collect()
+}
+
+/// Configures platform TLS root certificates on a `reqwest::ClientBuilder`.
+///
+/// On Android, switches `reqwest` to `rustls-webpki` with Mozilla's compiled-in root CAs
+/// because Folio's native Android build does not initialize `rustls_platform_verifier::android`
+/// or bundle its Kotlin AAR. On other native targets, returns `builder` unchanged.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn apply_platform_tls_roots(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    #[cfg(target_os = "android")]
+    {
+        builder.tls_certs_only(webpki_root_certificates())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        builder
+    }
+}
+
 /// Builds an SSRF-hardened `reqwest::Client` that validates every redirect hop and blocks any
 /// DNS resolution to loopback, private, link-local, metadata, or non-public IP ranges on native,
 /// or wraps browser `fetch` on `wasm32`.
 pub fn build_public_http_client(timeout: Duration) -> reqwest::Client {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .timeout(timeout)
             .redirect(public_redirect_policy())
-            .dns_resolver(Arc::new(PublicIpDnsResolver))
+            .dns_resolver(Arc::new(PublicIpDnsResolver));
+        apply_platform_tls_roots(builder)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     }
@@ -399,4 +427,21 @@ fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
     haystack
         .windows(needle_lower.len())
         .any(|w| w.eq_ignore_ascii_case(needle_lower))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tls_roots_tests {
+    use super::*;
+
+    #[test]
+    fn webpki_root_certificates_loads_mozilla_roots_and_builds_reqwest_client() {
+        let certs = webpki_root_certificates();
+        assert!(
+            certs.len() > 50,
+            "expected > 50 Mozilla root CAs, got {}",
+            certs.len()
+        );
+        assert!(reqwest::Client::builder().tls_certs_only(certs).build().is_ok());
+        assert!(apply_platform_tls_roots(reqwest::Client::builder()).build().is_ok());
+    }
 }

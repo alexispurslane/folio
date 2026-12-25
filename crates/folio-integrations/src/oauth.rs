@@ -699,10 +699,29 @@ pub enum OAuthRedirectInput {
     BareCode(String),
 }
 
+fn unwrap_pasted_oauth_input(input: &str) -> &str {
+    let mut cur = input.trim();
+    loop {
+        let next = if let Some(inner) = cur.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            inner.trim()
+        } else if let Some(inner) = cur.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+            inner.trim()
+        } else if let Some(inner) = cur.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
+            inner.trim()
+        } else {
+            cur
+        };
+        if next.len() == cur.len() {
+            return cur;
+        }
+        cur = next;
+    }
+}
+
 /// Parses either a pasted OAuth redirect URL (`https://...?code=...&state=...`, requiring a
 /// non-empty `state` parameter) or a bare authorization code string.
 pub fn parse_oauth_redirect(input: &str) -> Result<OAuthRedirectInput, IntegrationError> {
-    let trimmed = input.trim();
+    let trimmed = unwrap_pasted_oauth_input(input);
     if trimmed.is_empty() {
         return Err(IntegrationError::Auth(
             "paste the redirect URL or authorization code".into(),
