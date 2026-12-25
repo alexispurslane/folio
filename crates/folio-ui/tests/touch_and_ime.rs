@@ -1040,10 +1040,24 @@ proptest! {
             prop_assert!(touch_hit, "point inside ghost rect must hit on touch");
             prop_assert!(mouse_hit, "point inside ghost rect must hit on mouse");
         }
-        // 3. Touch gives short completions (< 44 px) at least a 44 px rightward hit target.
-        if gw < 30.0 && dx >= gw + 2.0 && dx <= 44.0 && dy >= 0.0 && dy <= gh {
-            prop_assert!(touch_hit, "short ghost completion must remain easy to tap on touch");
-        }
+        // 3. Touch always gives short completions (< 44 px wide) at least a 44 px rightward hit
+        // target while mouse clicks stay tight to the visual pill width.
+        let short_w = 6.0 + (gw % 24.0);
+        let short_r = folio_typo::Rect {
+            x: gx,
+            y: gy,
+            width: short_w,
+            height: gh,
+        };
+        let short_touch_probe = Point::new(gx + 42.0, gy + gh * 0.5);
+        prop_assert!(
+            hit_test_word_ghost(short_r, short_touch_probe, true),
+            "short ghost completion (w={short_w}) must hit at +42 px on touch"
+        );
+        prop_assert!(
+            !hit_test_word_ghost(short_r, short_touch_probe, false),
+            "mouse click at +42 px past short ghost (w={short_w}) must stay tight to pill width"
+        );
         // 4. Touch hit region is always a superset of mouse hit region.
         if mouse_hit {
             prop_assert!(touch_hit, "touch hit region must be a superset of mouse hit region");
