@@ -87,6 +87,15 @@ pub fn ui_font() -> Font {
         .unwrap_or(Font::DEFAULT)
 }
 
+/// Medium-weight bundled UI sans-serif font.
+#[must_use]
+pub fn ui_font_medium() -> Font {
+    Font {
+        weight: iced::font::Weight::Medium,
+        ..ui_font()
+    }
+}
+
 /// Semibold bundled UI sans-serif font.
 #[must_use]
 pub fn ui_font_semibold() -> Font {
@@ -122,6 +131,15 @@ pub fn ui_font_mono() -> Font {
         .copied()
         .map(Font::with_name)
         .unwrap_or(Font::MONOSPACE)
+}
+
+/// Bold bundled UI monospace font for high-legibility keycap badges.
+#[must_use]
+pub fn ui_font_mono_bold() -> Font {
+    Font {
+        weight: iced::font::Weight::Bold,
+        ..ui_font_mono()
+    }
 }
 
 // =========================================================================
@@ -224,46 +242,71 @@ pub fn inline_format_icon<'a, Message: 'a>(
     kind: folio_core::InlineFormatKind,
     color: [f32; 4],
 ) -> Element<'a, Message> {
+    inline_format_icon_sized(kind, color, 12.5)
+}
+
+/// Crisp typographic icon for Bold, Italic, Underline, and Strikethrough scaled proportionally
+/// to `size` logical pixels.
+pub fn inline_format_icon_sized<'a, Message: 'a>(
+    kind: folio_core::InlineFormatKind,
+    color: [f32; 4],
+    size: f32,
+) -> Element<'a, Message> {
     use iced::widget::{column, space, stack, text};
     use iced::{Alignment, Length};
 
+    let size = size.max(8.0);
+    let u_size = (size * 0.96).max(8.0);
+    let bar_thick = (size * 0.095).max(1.0);
+    let box_w = (size * 0.96).max(10.0);
+    let box_h = (size * 1.18).max(14.0);
+
     match kind {
         folio_core::InlineFormatKind::Bold => text("B")
-            .size(12.5)
+            .size(size)
+            .line_height(1.05)
             .font(ui_font_bold())
             .color(rgba(color))
             .into(),
-        folio_core::InlineFormatKind::Italic => text("I")
-            .size(12.5)
-            .font(ui_font_italic())
-            .color(rgba(color))
-            .into(),
+        folio_core::InlineFormatKind::Italic => {
+            crate::icons::icon_svg(crate::icons::ITALIC_SVG, size, rgba(color)).into()
+        }
         folio_core::InlineFormatKind::Underline => column![
-            text("U").size(12.0).color(rgba(color)),
+            text("U")
+                .size(u_size)
+                .line_height(1.0)
+                .font(ui_font_semibold())
+                .color(rgba(color)),
             container(space::horizontal())
-                .width(Length::Fixed(9.0))
-                .height(Length::Fixed(1.0))
+                .width(Length::Fixed(size * 0.72))
+                .height(Length::Fixed(bar_thick))
                 .style(move |_| flat_surface(color)),
         ]
         .align_x(Alignment::Center)
         .spacing(0)
         .into(),
         folio_core::InlineFormatKind::Strikethrough => stack![
-            container(text("S").size(12.5).color(rgba(color)))
-                .width(Length::Fixed(12.0))
-                .height(Length::Fixed(16.0))
-                .center_x(Length::Fixed(12.0))
-                .center_y(Length::Fixed(16.0)),
+            container(
+                text("S")
+                    .size(size)
+                    .line_height(1.0)
+                    .font(ui_font_semibold())
+                    .color(rgba(color)),
+            )
+            .width(Length::Fixed(box_w))
+            .height(Length::Fixed(box_h))
+            .center_x(Length::Fixed(box_w))
+            .center_y(Length::Fixed(box_h)),
             container(
                 container(space::horizontal())
-                    .width(Length::Fixed(10.0))
-                    .height(Length::Fixed(1.2))
+                    .width(Length::Fixed(size * 0.82))
+                    .height(Length::Fixed(bar_thick.max(1.2)))
                     .style(move |_| flat_surface(color)),
             )
-            .width(Length::Fixed(12.0))
-            .height(Length::Fixed(16.0))
-            .center_x(Length::Fixed(12.0))
-            .center_y(Length::Fixed(16.0)),
+            .width(Length::Fixed(box_w))
+            .height(Length::Fixed(box_h))
+            .center_x(Length::Fixed(box_w))
+            .center_y(Length::Fixed(box_h)),
         ]
         .into(),
     }

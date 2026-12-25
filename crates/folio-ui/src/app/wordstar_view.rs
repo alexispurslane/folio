@@ -11,11 +11,30 @@ use crate::render_list::flash_yellow_color;
 use crate::theme::ThemePalette;
 use crate::wordstar_grammar::{
     WORDSTAR_HUD_RAILS_ID, WORDSTAR_PAPER_VEIL_ALPHA_DARK, WORDSTAR_PAPER_VEIL_ALPHA_LIGHT,
-    WordStarRingMode, WordStarSlot,
+    WORDSTAR_RAIL_DECK_ID, WORDSTAR_RAIL_LEFT_ID, WORDSTAR_RAIL_LOWER_ID, WORDSTAR_RAIL_RIGHT_ID,
+    WORDSTAR_RAIL_SEL_ID, WORDSTAR_RAIL_TOP_ID, WordStarRingMode, WordStarSlot,
 };
 use folio_core::{ActiveInlineFormats, InlineFormatKind, KeymapMode};
 use iced::widget::{Id, Stack, button, column, container, opaque, row, space, stack, text};
 use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Vector};
+
+/// Target logical height of a single-row horizontal WordStar rail so every rail fits cleanly
+/// inside the unchanged `WORDSTAR_PARTING_*` pockets (`48 px` above, `44 px` sel-only,
+/// `94 px` base below, `136 px` base + sel below) without adding inter-block spacing.
+const RAIL_HEIGHT_PX: f32 = 39.0;
+/// Vertical stride (logical px) between stacked bottom rails (`39 px` rail + `3.5 px` gap).
+const RAIL_ROW_STRIDE_PX: f32 = 42.5;
+/// Uniform keycap badge height (logical px) inside every rail button (`29 + 4 btn + 6 shell = 39`).
+const KEYCAP_HEIGHT_PX: f32 = 29.0;
+/// Uniform square keycap width (logical px) for single-ASCII keycaps so skinny glyphs
+/// (`I`, `,`, `.`, `J`, `/`) match wide letters (`W`, `P`, `O`, `L`).
+const KEYCAP_SQUARE_WIDTH_PX: f32 = 29.0;
+/// Bold monospace keycap font size (logical px) — maximized inside `KEYCAP_HEIGHT_PX`.
+const KEYCAP_FONT_PX: f32 = 18.5;
+/// Medium-weight sans label font size (logical px) — maximized for legibility and single-row fit.
+const LABEL_FONT_PX: f32 = 18.0;
+/// Inline format glyph and SVG icon size (logical px) inside the Blue Selection Verbs rail.
+const FORMAT_ICON_PX: f32 = 24.0;
 
 struct HudRenderContext {
     palette: ThemePalette,
@@ -26,6 +45,13 @@ struct HudRenderContext {
     formats: ActiveInlineFormats,
     last_fired: Option<WordStarSlot>,
     reveal: f32,
+}
+
+struct HudLayoutGeometry {
+    pane: (f32, f32, f32, f32),
+    frame: (f32, f32, f32, f32),
+    top_h: f32,
+    lower_base_y: f32,
 }
 
 impl FolioApp {
@@ -79,10 +105,18 @@ impl FolioApp {
             .map(|sel| tab.doc.read(|doc| doc.active_inline_formats(sel)))
             .unwrap_or_default();
 
-        let (frame_x, frame_y, frame_w, frame_h) =
+        let frame =
             compute_active_block_frame(tab, frame_range, (origin_x, origin_y), (vp_w, vp_h));
-        let rail_x = frame_x.max(origin_x + 8.0);
-        let lower_base_y = (frame_y + frame_h + 8.0).min(origin_y + vp_h - 110.0);
+        let full_below_needed =
+            RAIL_HEIGHT_PX + 6.0 + RAIL_ROW_STRIDE_PX * (1.0 + sel_alpha);
+        let lower_base_y = (frame.1 + frame.3 + 2.5)
+            .min((origin_y + vp_h - full_below_needed).max(top_h + 6.0));
+        let geom = HudLayoutGeometry {
+            pane: (origin_x, origin_y, vp_w, vp_h),
+            frame,
+            top_h,
+            lower_base_y,
+        };
 
         let mut layers: Vec<Element<'_, Message>> = Vec::with_capacity(7);
 
@@ -97,48 +131,7 @@ impl FolioApp {
                 last_fired: self.input.wordstar_hud.last_fired,
                 reveal: full_alpha.clamp(0.05, 1.0),
             };
-            let inv = 1.0 - full_alpha;
-            layers.push(view_light_paper_veil(
-                full_ctx.palette,
-                full_ctx.select_mode || full_ctx.has_selection,
-                (origin_x, origin_y, vp_w, vp_h),
-                (frame_x, frame_y, frame_w, frame_h),
-                full_ctx.reveal,
-            ));
-
-            let top_rail = center_rail(view_top_motion_rail(&full_ctx), frame_w);
-            let top_y = (frame_y - 36.0).max(top_h + 4.0) - 6.0 * inv;
-            let side_y =
-                (frame_y + frame_h * 0.5 - 32.0).clamp(origin_y + 46.0, origin_y + vp_h - 140.0);
-            let left_x = (frame_x - 86.0 - 8.0 * inv).max(origin_x + 6.0);
-            let right_x = (frame_x + frame_w + 10.0 + 8.0 * inv).min(origin_x + vp_w - 80.0);
-
-            let lower_motion = center_rail(view_lower_motion_rail(&full_ctx), frame_w);
-            let teal_deck = center_rail(view_always_on_action_deck(&full_ctx), frame_w);
-            let teal_y = (lower_base_y + 34.0 + 34.0 * sel_alpha + 6.0 * inv)
-                .min(origin_y + vp_h - 38.0);
-
-            layers.push(UnclampedPin::clamped(top_rail, rail_x, top_y, 6.0).into());
-            layers.push(
-                UnclampedPin::clamped(
-                    opaque(view_side_motion_rail(&full_ctx, true)),
-                    left_x,
-                    side_y,
-                    6.0,
-                )
-                .into(),
-            );
-            layers.push(
-                UnclampedPin::clamped(
-                    opaque(view_side_motion_rail(&full_ctx, false)),
-                    right_x,
-                    side_y,
-                    6.0,
-                )
-                .into(),
-            );
-            layers.push(UnclampedPin::clamped(lower_motion, rail_x, lower_base_y, 6.0).into());
-            layers.push(UnclampedPin::clamped(teal_deck, rail_x, teal_y, 6.0).into());
+            push_full_hud_layers(&mut layers, &full_ctx, &geom, full_alpha, sel_alpha);
         }
 
         if sel_alpha > 0.01 && sel_eligible {
@@ -152,9 +145,24 @@ impl FolioApp {
                 last_fired: self.input.wordstar_hud.last_fired,
                 reveal: sel_alpha.clamp(0.05, 1.0),
             };
-            let sel_rail = center_rail(view_selection_verbs_rail(&sel_ctx), frame_w);
-            let sel_y = (frame_y + frame_h + 8.0 + 34.0 * full_alpha).min(origin_y + vp_h - 44.0);
-            layers.push(UnclampedPin::clamped(sel_rail, rail_x, sel_y, 6.0).into());
+            let frame_cx = frame.0 + frame.2 * 0.5;
+            let sel_only_y =
+                (frame.1 + frame.3 + 1.5).min(origin_y + vp_h - RAIL_HEIGHT_PX - 4.0);
+            let sel_full_y = (lower_base_y + RAIL_ROW_STRIDE_PX)
+                .min(origin_y + vp_h - RAIL_HEIGHT_PX - 4.0);
+            let sel_y = sel_only_y + (sel_full_y - sel_only_y) * full_alpha;
+            layers.push(
+                UnclampedPin::clamped_anchored(
+                    opaque(kit::with_id(
+                        WORDSTAR_RAIL_SEL_ID,
+                        view_selection_verbs_rail(&sel_ctx),
+                    )),
+                    (frame_cx, sel_y),
+                    (0.5, 0.0),
+                    6.0,
+                )
+                .into(),
+            );
         }
 
         container(Stack::with_children(layers))
@@ -165,11 +173,94 @@ impl FolioApp {
     }
 }
 
-fn center_rail<'a>(content: Element<'a, Message>, frame_w: f32) -> Element<'a, Message> {
-    container(opaque(content))
-        .width(Length::Fixed(frame_w))
-        .center_x(Length::Fixed(frame_w))
-        .into()
+fn push_full_hud_layers<'a>(
+    layers: &mut Vec<Element<'a, Message>>,
+    ctx: &HudRenderContext,
+    geom: &HudLayoutGeometry,
+    full_alpha: f32,
+    sel_alpha: f32,
+) {
+    let (origin_x, origin_y, _, vp_h) = geom.pane;
+    let (frame_x, frame_y, frame_w, frame_h) = geom.frame;
+    let frame_cx = frame_x + frame_w * 0.5;
+    let inv = 1.0 - full_alpha;
+
+    layers.push(view_light_paper_veil(
+        ctx.palette,
+        ctx.select_mode || ctx.has_selection,
+        geom.pane,
+        geom.frame,
+        ctx.reveal,
+    ));
+
+    let top_bottom_y = (frame_y - 2.0 - 6.0 * inv).max(geom.top_h + RAIL_HEIGHT_PX + 4.0);
+    let side_cy = (frame_y + frame_h * 0.5)
+        .clamp(geom.top_h + 46.0, (origin_y + vp_h - 140.0).max(geom.top_h + 46.0));
+    let left_right_x = (frame_x - 10.0 - 8.0 * inv).max(origin_x + 6.0);
+    let right_left_x = frame_x + frame_w + 10.0 + 8.0 * inv;
+    let teal_y = (geom.lower_base_y
+        + RAIL_ROW_STRIDE_PX
+        + RAIL_ROW_STRIDE_PX * sel_alpha
+        + 6.0 * inv)
+        .min(origin_y + vp_h - RAIL_HEIGHT_PX - 4.0);
+
+    layers.push(
+        UnclampedPin::clamped_anchored(
+            opaque(kit::with_id(WORDSTAR_RAIL_TOP_ID, view_top_motion_rail(ctx))),
+            (frame_cx, top_bottom_y),
+            (0.5, 1.0),
+            6.0,
+        )
+        .into(),
+    );
+    layers.push(
+        UnclampedPin::clamped_anchored(
+            opaque(kit::with_id(
+                WORDSTAR_RAIL_LEFT_ID,
+                view_side_motion_rail(ctx, true),
+            )),
+            (left_right_x, side_cy),
+            (1.0, 0.5),
+            6.0,
+        )
+        .into(),
+    );
+    layers.push(
+        UnclampedPin::clamped_anchored(
+            opaque(kit::with_id(
+                WORDSTAR_RAIL_RIGHT_ID,
+                view_side_motion_rail(ctx, false),
+            )),
+            (right_left_x, side_cy),
+            (0.0, 0.5),
+            6.0,
+        )
+        .into(),
+    );
+    layers.push(
+        UnclampedPin::clamped_anchored(
+            opaque(kit::with_id(
+                WORDSTAR_RAIL_LOWER_ID,
+                view_lower_motion_rail(ctx),
+            )),
+            (frame_cx, geom.lower_base_y),
+            (0.5, 0.0),
+            6.0,
+        )
+        .into(),
+    );
+    layers.push(
+        UnclampedPin::clamped_anchored(
+            opaque(kit::with_id(
+                WORDSTAR_RAIL_DECK_ID,
+                view_always_on_action_deck(ctx),
+            )),
+            (frame_cx, teal_y),
+            (0.5, 0.0),
+            6.0,
+        )
+        .into(),
+    );
 }
 
 fn compute_active_block_frame(
@@ -300,7 +391,7 @@ fn rail_shell<'a>(
     let bg = with_alpha(p.chrome_bg, 0.96 * alpha);
     let border = with_alpha(accent, 0.45 * alpha);
     container(content)
-        .padding([3, 6])
+        .padding([3, 5])
         .style(move |_| container::Style {
             background: Some(Background::Color(bg)),
             border: Border {
@@ -330,7 +421,7 @@ fn rail_button<'a>(
     let select = ctx.select_mode;
     let fired = ctx.last_fired == Some(slot);
     let btn = button(content)
-        .padding([3, 6])
+        .padding([2, 7])
         .style(move |_, status| {
             let hover_bg = match status {
                 button::Status::Hovered => Some(Background::Color(with_alpha(accent, 0.20 * alpha))),
@@ -369,23 +460,32 @@ fn rail_button<'a>(
 }
 
 fn keycap_badge<'a>(cap: &'static str, accent: [f32; 4], alpha: f32) -> Element<'a, Message> {
-    container(
+    let badge = container(
         text(cap)
-            .size(10.0)
-            .font(kit::ui_font_mono())
+            .size(KEYCAP_FONT_PX)
+            .line_height(1.1)
+            .font(kit::ui_font_mono_bold())
             .color(with_alpha(accent, alpha)),
     )
-    .padding([1, 4])
+    .height(Length::Fixed(KEYCAP_HEIGHT_PX))
+    .center_y(Length::Fixed(KEYCAP_HEIGHT_PX))
     .style(move |_| container::Style {
-        background: Some(Background::Color(with_alpha(accent, 0.14 * alpha))),
+        background: Some(Background::Color(with_alpha(accent, 0.16 * alpha))),
         border: Border {
-            color: with_alpha(accent, 0.34 * alpha),
+            color: with_alpha(accent, 0.38 * alpha),
             width: 1.0,
-            radius: 4.0.into(),
+            radius: 5.0.into(),
         },
         ..container::Style::default()
-    })
-    .into()
+    });
+    if cap.is_ascii() && cap.len() == 1 {
+        badge
+            .width(Length::Fixed(KEYCAP_SQUARE_WIDTH_PX))
+            .center_x(Length::Fixed(KEYCAP_SQUARE_WIDTH_PX))
+            .into()
+    } else {
+        badge.padding([0, 6]).into()
+    }
 }
 
 fn motion_pill<'a>(slot: WordStarSlot, ctx: &HudRenderContext) -> Element<'a, Message> {
@@ -405,12 +505,21 @@ fn format_icon_pill<'a>(
 ) -> Element<'a, Message> {
     let accent = ctx.palette.accent;
     let icon_rgb = if active { accent } else { ctx.palette.ink };
+    let icon_rgba = [
+        icon_rgb[0],
+        icon_rgb[1],
+        icon_rgb[2],
+        (icon_rgb[3] * ctx.reveal).clamp(0.0, 1.0),
+    ];
     let icon: Element<'a, Message> = match kind {
-        Some(fk) => kit::inline_format_icon(fk, icon_rgb),
-        None => icons::icon_svg(icons::LINK_SVG, 12.5, with_alpha(icon_rgb, ctx.reveal)).into(),
+        Some(fk) => kit::inline_format_icon_sized(fk, icon_rgba, FORMAT_ICON_PX),
+        None => {
+            icons::icon_svg(icons::LINK_SVG, FORMAT_ICON_PX, with_alpha(icon_rgb, ctx.reveal))
+                .into()
+        }
     };
     let inner = row![keycap_badge(slot.key_cap(), accent, ctx.reveal), icon]
-        .spacing(4)
+        .spacing(5)
         .align_y(Alignment::Center);
     rail_button(slot, inner, accent, active, ctx)
 }
@@ -424,10 +533,12 @@ fn action_text_pill<'a>(
     let inner = row![
         keycap_badge(slot.key_cap(), accent, ctx.reveal),
         text(label)
-            .size(11.0)
+            .size(LABEL_FONT_PX)
+            .line_height(1.1)
+            .font(kit::ui_font_medium())
             .color(with_alpha(ctx.palette.ink, ctx.reveal)),
     ]
-    .spacing(4)
+    .spacing(5)
     .align_y(Alignment::Center);
     rail_button(slot, inner, accent, false, ctx)
 }
@@ -530,14 +641,19 @@ fn view_selection_verbs_rail<'a>(ctx: &HudRenderContext) -> Element<'a, Message>
 
 fn view_always_on_action_deck<'a>(ctx: &HudRenderContext) -> Element<'a, Message> {
     let teal = teal_structural(ctx.palette);
-    let divider_color = ctx.palette.border;
+    let divider_color = [
+        teal[0],
+        teal[1],
+        teal[2],
+        (0.36 * ctx.reveal).clamp(0.0, 1.0),
+    ];
     let always_on = row![
         action_text_pill(WordStarSlot::EditPaste, teal, ctx),
         action_text_pill(WordStarSlot::EditUndo, teal, ctx),
         action_text_pill(WordStarSlot::EditRedo, teal, ctx),
         container(space::vertical())
             .width(Length::Fixed(1.0))
-            .height(Length::Fixed(14.0))
+            .height(Length::Fixed(24.0))
             .style(move |_| kit::flat_surface(divider_color)),
         action_text_pill(WordStarSlot::BlockMoveUp, teal, ctx),
         action_text_pill(WordStarSlot::BlockMoveDown, teal, ctx),

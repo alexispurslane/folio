@@ -554,3 +554,135 @@ fn wordstar_hud_dwell_state_and_block_promotion_contracts() {
         "out-of-bounds selection must clear selected_blocks without panicking"
     );
 }
+
+#[test]
+fn wordstar_rails_fit_inside_unchanged_parting_pockets_without_overlap() {
+    use folio_ui::{
+        WORDSTAR_PARTING_ABOVE_PX, WORDSTAR_PARTING_BELOW_BASE_PX,
+        WORDSTAR_PARTING_BELOW_SEL_EXTRA_PX, WORDSTAR_PARTING_BELOW_SEL_ONLY_PX,
+        WORDSTAR_RAIL_DECK_ID, WORDSTAR_RAIL_LEFT_ID, WORDSTAR_RAIL_LOWER_ID,
+        WORDSTAR_RAIL_RIGHT_ID, WORDSTAR_RAIL_SEL_ID, WORDSTAR_RAIL_TOP_ID,
+    };
+
+    // Parting pocket budgets must stay unchanged so adjacent blocks are never pushed farther apart.
+    assert!((WORDSTAR_PARTING_ABOVE_PX - 48.0).abs() < f32::EPSILON);
+    assert!((WORDSTAR_PARTING_BELOW_SEL_ONLY_PX - 44.0).abs() < f32::EPSILON);
+    assert!((WORDSTAR_PARTING_BELOW_BASE_PX - 94.0).abs() < f32::EPSILON);
+    assert!((WORDSTAR_PARTING_BELOW_SEL_EXTRA_PX - 42.0).abs() < f32::EPSILON);
+
+    let (_dir, mut app) = boot_wordstar_app();
+    let pane = app.inspect_ui_state().focused_pane;
+    app.type_in_block_at(0, 0, "First paragraph above.");
+    let _ = app.update(Message::InsertBlockType(pane, 1, BlockType::Text));
+    app.type_in_block_at(1, 0, "Focused middle paragraph with enough prose to measure cleanly.");
+    let _ = app.update(Message::InsertBlockType(pane, 2, BlockType::Text));
+    app.type_in_block_at(2, 0, "Third paragraph below.");
+    app.set_active_cursor_and_mark(DocPos::new(1, 14), Some(DocPos::new(1, 0)));
+    let _ = app.update(Message::WordStarCtrlChanged(true));
+    let ep = app.wordstar_dwell_epoch();
+    let _ = app.update(Message::WordStarDwellTimeout(ep));
+
+    let win = Size::new(1280.0, 800.0);
+    let mut sim = Simulator::with_size(iced::Settings::default(), win, app.view());
+    let top = sim
+        .find(iced_test::selector::id(WORDSTAR_RAIL_TOP_ID))
+        .expect("top rail")
+        .visible_bounds()
+        .expect("top bounds");
+    let left = sim
+        .find(iced_test::selector::id(WORDSTAR_RAIL_LEFT_ID))
+        .expect("left rail")
+        .visible_bounds()
+        .expect("left bounds");
+    let right = sim
+        .find(iced_test::selector::id(WORDSTAR_RAIL_RIGHT_ID))
+        .expect("right rail")
+        .visible_bounds()
+        .expect("right bounds");
+    let lower = sim
+        .find(iced_test::selector::id(WORDSTAR_RAIL_LOWER_ID))
+        .expect("lower rail")
+        .visible_bounds()
+        .expect("lower bounds");
+    let sel = sim
+        .find(iced_test::selector::id(WORDSTAR_RAIL_SEL_ID))
+        .expect("sel rail")
+        .visible_bounds()
+        .expect("sel bounds");
+    let deck = sim
+        .find(iced_test::selector::id(WORDSTAR_RAIL_DECK_ID))
+        .expect("deck rail")
+        .visible_bounds()
+        .expect("deck bounds");
+
+    // Every single-row horizontal rail fits cleanly inside the 42 px single-row pocket.
+    for (name, r) in [
+        ("top", top),
+        ("lower", lower),
+        ("sel", sel),
+        ("deck", deck),
+    ] {
+        assert!(
+            r.height <= WORDSTAR_PARTING_BELOW_SEL_ONLY_PX - 4.0,
+            "{name} rail height {} must fit inside the 40 px single-row budget",
+            r.height
+        );
+        assert!(
+            r.x >= 0.0 && r.x + r.width <= win.width,
+            "{name} rail horizontal bounds {r:?} must stay inside window width {}",
+            win.width
+        );
+    }
+
+    // Stacked lower rails must never overlap each other and must fit inside the 134 px bottom pocket.
+    assert!(
+        lower.y + lower.height < sel.y,
+        "lower rail {lower:?} must stay strictly above selection rail {sel:?}"
+    );
+    assert!(
+        sel.y + sel.height < deck.y,
+        "selection rail {sel:?} must stay strictly above action deck {deck:?}"
+    );
+    let bottom_span = (deck.y + deck.height) - lower.y;
+    assert!(
+        bottom_span <= WORDSTAR_PARTING_BELOW_BASE_PX + WORDSTAR_PARTING_BELOW_SEL_EXTRA_PX - 6.0,
+        "bottom 3-rail span {bottom_span} px must fit inside the unchanged bottom parting pocket"
+    );
+
+    // Side rails must sit cleanly to the left and right of the centered block without overlapping.
+    assert!(
+        left.x + left.width < right.x,
+        "left rail {left:?} and right rail {right:?} must not overlap"
+    );
+    assert!(
+        left.x >= 0.0 && right.x + right.width <= win.width,
+        "side rails {left:?} / {right:?} must stay inside window width {}",
+        win.width
+    );
+
+    drop(sim);
+
+    // Worst-case multi-block selection width (longer "↑ 2 Blks" / "Type (2)…" labels) must still
+    // stay on a single 39 px row and inside a 1100 px window.
+    let _ = app.update(Message::WordStarSlot {
+        slot: WordStarSlot::BlockDown,
+        select: true,
+        from_mouse: false,
+    });
+    let narrow_win = Size::new(1100.0, 760.0);
+    let mut sim_multi = Simulator::with_size(iced::Settings::default(), narrow_win, app.view());
+    let deck_multi = sim_multi
+        .find(iced_test::selector::id(WORDSTAR_RAIL_DECK_ID))
+        .expect("multi-block deck rail")
+        .visible_bounds()
+        .expect("multi-block deck bounds");
+    assert!(
+        deck_multi.height <= WORDSTAR_PARTING_BELOW_SEL_ONLY_PX - 4.0,
+        "multi-block deck rail must stay single-row (got height {})",
+        deck_multi.height
+    );
+    assert!(
+        deck_multi.x >= 0.0 && deck_multi.x + deck_multi.width <= narrow_win.width,
+        "multi-block deck rail {deck_multi:?} must fit inside 1100 px window"
+    );
+}

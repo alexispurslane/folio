@@ -22,6 +22,12 @@ pub const WORDSTAR_PAPER_VEIL_ALPHA_DARK: f32 = 0.28;
 
 /// Stable Iced widget IDs for the WordStar perimeter rails and clickable Action Deck buttons.
 pub const WORDSTAR_HUD_RAILS_ID: &str = "wordstar-hud-rails";
+pub const WORDSTAR_RAIL_TOP_ID: &str = "wordstar-rail-top";
+pub const WORDSTAR_RAIL_LEFT_ID: &str = "wordstar-rail-left";
+pub const WORDSTAR_RAIL_RIGHT_ID: &str = "wordstar-rail-right";
+pub const WORDSTAR_RAIL_LOWER_ID: &str = "wordstar-rail-lower";
+pub const WORDSTAR_RAIL_SEL_ID: &str = "wordstar-rail-sel";
+pub const WORDSTAR_RAIL_DECK_ID: &str = "wordstar-rail-deck";
 pub const WORDSTAR_SLOT_BOLD_ID: &str = "wordstar-slot-bold";
 pub const WORDSTAR_SLOT_ITALIC_ID: &str = "wordstar-slot-italic";
 pub const WORDSTAR_SLOT_UNDERLINE_ID: &str = "wordstar-slot-underline";
