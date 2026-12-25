@@ -7818,3 +7818,67 @@ fn reordering_duplicate_footnote_citations_invalidates_block_cache() {
         }
     }
 }
+
+#[test]
+fn renaming_implicit_location_also_referenced_by_inline_entity_tag_updates_scene_heading() {
+    use folio_ui::app::EntitiesInspectorAction;
+
+    // Given a screenplay document with a SceneHeading location "ARCHIVE" AND an inline tag
+    // `[[Archive]]` (in either block order), with no explicit DocumentMetadata entry yet
+    for (label, content) in [
+        (
+            "scene_before_tag",
+            "<!-- folio:block scene_heading -->\nINT./EXT. ARCHIVE - LATER with recieve\n\nMeet inside [[Archive]] tonight.\n",
+        ),
+        (
+            "tag_before_scene",
+            "Meet inside [[Archive]] tonight.\n\n<!-- folio:block scene_heading -->\nINT./EXT. ARCHIVE - LATER with recieve\n",
+        ),
+    ] {
+        let tmp = TempDir::new().expect("tempdir");
+        let doc_path = tmp.path().join(format!("{label}.md"));
+        fs::write(&doc_path, content).expect("write doc");
+
+        let mut app = boot_test_app(tmp.path().join("settings.json"), vec![doc_path]);
+        app.flush_background_workers_sync();
+
+        // Then EntityIndexWorker infers `Location` while keeping mixed-case `"Archive"`
+        let entity_snap = app.services.entity_cache.snapshot();
+        let archive = entity_snap
+            .find_entity("Archive")
+            .unwrap_or_else(|| panic!("{label}: expected Archive in entity index"));
+        assert_eq!(archive.canonical_name, "Archive", "{label}");
+        assert_eq!(
+            archive.category,
+            folio_core::EntityCategory::Location,
+            "{label}: implicit entity appearing in SceneHeading (and no Character cue) must infer Location even when [[Archive]] tag exists"
+        );
+
+        // When the author renames "Archive" to "Glass Vault" via EditEntity
+        let _ = app.update(Message::EntitiesInspector(
+            EntitiesInspectorAction::OpenEdit("Archive".to_owned()),
+        ));
+        let _ = app.update(Message::EntitiesInspector(
+            EntitiesInspectorAction::NameChanged("Glass Vault".to_owned()),
+        ));
+        let _ = app.update(Message::EntitiesInspector(
+            EntitiesInspectorAction::SaveEntity,
+        ));
+
+        // Then both the SceneHeading location and the [[...]] tag update atomically
+        let blocks = app.inspect_ui_state().active_doc_blocks;
+        assert!(
+            blocks.iter().any(|(bt, txt)| {
+                *bt == folio_core::BlockType::SceneHeading
+                    && txt == "INT./EXT. GLASS VAULT - LATER with recieve"
+            }),
+            "{label}: SceneHeading location was not renamed: {blocks:?}"
+        );
+        assert!(
+            blocks
+                .iter()
+                .any(|(_, txt)| txt == "Meet inside [[Glass Vault]] tonight."),
+            "{label}: inline [[...]] tag was not renamed: {blocks:?}"
+        );
+    }
+}

@@ -1307,6 +1307,30 @@ fn register_entity_keys(
     }
 }
 
+fn collect_inline_tag_entities(
+    blocks: &[ModelBlock],
+    exact_keys: &mut Vec<String>,
+    ci_keys: &mut Vec<String>,
+    specs: &mut Vec<NaiveEntitySpec>,
+) {
+    for blk in blocks {
+        if !naive_supports_inline(blk.kind) {
+            continue;
+        }
+        for tag in folio_core::parse_entity_tags(&blk.text) {
+            if let Some(tgt) = blk.text.get(tag.target_range).map(str::trim) {
+                push_implicit_entity(
+                    exact_keys,
+                    ci_keys,
+                    specs,
+                    tgt.to_owned(),
+                    EntityCategory::Character,
+                );
+            }
+        }
+    }
+}
+
 fn naive_collect_entities(blocks: &[ModelBlock]) -> Vec<NaiveEntitySpec> {
     let mut specs: Vec<NaiveEntitySpec> = Vec::new();
     let mut exact_keys: Vec<String> = Vec::new();
@@ -1341,6 +1365,12 @@ fn naive_collect_entities(blocks: &[ModelBlock]) -> Vec<NaiveEntitySpec> {
             });
         }
     }
+    let explicit_count = specs.len();
+    // Pass 1: inline `[[Target]]` tags preserve mixed-case spelling before uppercase cues.
+    collect_inline_tag_entities(blocks, &mut exact_keys, &mut ci_keys, &mut specs);
+    // Pass 2: screenplay Character and SceneHeading cues infer structural category order-independently.
+    let mut has_char_cue = vec![false; specs.len()];
+    let mut has_loc_cue = vec![false; specs.len()];
     for blk in blocks {
         if blk.kind == BlockType::Character {
             let (canon, _) = canonical_character_name(&blk.text);
@@ -1348,9 +1378,14 @@ fn naive_collect_entities(blocks: &[ModelBlock]) -> Vec<NaiveEntitySpec> {
                 &mut exact_keys,
                 &mut ci_keys,
                 &mut specs,
-                canon,
+                canon.clone(),
                 EntityCategory::Character,
             );
+            has_char_cue.resize(specs.len(), false);
+            has_loc_cue.resize(specs.len(), false);
+            if let Some(idx) = naive_find_entity_idx(&specs, &canon) {
+                has_char_cue[idx] = true;
+            }
         } else if blk.kind == BlockType::SceneHeading
             && let Some((loc, _)) = naive_scene_loc_and_range(&blk.text)
         {
@@ -1358,23 +1393,24 @@ fn naive_collect_entities(blocks: &[ModelBlock]) -> Vec<NaiveEntitySpec> {
                 &mut exact_keys,
                 &mut ci_keys,
                 &mut specs,
-                loc,
+                loc.clone(),
                 EntityCategory::Location,
             );
-        }
-        if naive_supports_inline(blk.kind) {
-            for tag in folio_core::parse_entity_tags(&blk.text) {
-                if let Some(tgt) = blk.text.get(tag.target_range).map(str::trim) {
-                    push_implicit_entity(
-                        &mut exact_keys,
-                        &mut ci_keys,
-                        &mut specs,
-                        tgt.to_owned(),
-                        EntityCategory::Character,
-                    );
-                }
+            has_char_cue.resize(specs.len(), false);
+            has_loc_cue.resize(specs.len(), false);
+            if let Some(idx) = naive_find_entity_idx(&specs, &loc) {
+                has_loc_cue[idx] = true;
             }
         }
+    }
+    for (idx, spec) in specs.iter_mut().enumerate().skip(explicit_count) {
+        spec.category = if has_char_cue[idx] {
+            EntityCategory::Character
+        } else if has_loc_cue[idx] {
+            EntityCategory::Location
+        } else {
+            EntityCategory::Character
+        };
     }
     specs
 }

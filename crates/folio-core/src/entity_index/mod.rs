@@ -668,9 +668,19 @@ fn fold_pass_a(explicit_entries: &[EntityEntry], facts: &[(usize, PassAFact)]) -
 
     let (characters, locations, script_facts) = fold_script_facts(&mut reg, facts);
 
-    // Sort declared_occurrences per entity and sort entities deterministically before building
-    // the dictionary so `entity_idx` and `dictionary_fingerprint` are canonical and stable.
+    // Derive implicit entity categories order-independently from structural screenplay roles
+    // (Character cue > SceneHeading location > inline tag default), then sort occurrences and
+    // entities deterministically so `entity_idx` and `dictionary_fingerprint` stay canonical.
     for e in &mut reg.entities {
+        if !e.is_explicit {
+            e.category = if e.script_character.is_some() {
+                EntityCategory::Character
+            } else if e.script_location.is_some() {
+                EntityCategory::Location
+            } else {
+                EntityCategory::Character
+            };
+        }
         e.declared_occurrences.sort_by_key(|o| o.block_idx);
     }
     reg.entities.sort_by(|a, b| {
