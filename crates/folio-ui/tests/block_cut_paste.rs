@@ -2172,3 +2172,58 @@ fn sole_metadata_bubble_omits_copy_cut_and_shows_only_paste_blocks_when_blocks_c
         assert!(sim.find(selector::id(BLOCK_BUBBLE_CUT_ID)).is_err());
     }
 }
+
+#[test]
+fn regression_desktop_hover_insert_bar_stays_suppressed_while_bubble_b_is_active() {
+    let desktop = Size::new(1100.0, 760.0);
+    let (_dir, mut app) = boot_app_with_markdown("First block.\n\nSecond block.");
+    let pane = app.inspect_ui_state().focused_pane;
+    let _ = app.pump_focused_pane_frame(desktop.width, desktop.height);
+
+    // Select block 0 so Bubble B is active on desktop, then hover block 0's top edge.
+    app.select_blocks_in_active_pane(&[0]);
+    let _ = app.pump_focused_pane_frame(desktop.width, desktop.height);
+    let br0 = app
+        .render_pane_frame(pane, desktop.width, desktop.height)
+        .expect("render pane frame")
+        .block_rects
+        .into_iter()
+        .find(|br| br.block_idx == 0)
+        .expect("block 0 visible");
+    let _ = app.update(Message::Document(folio_ui::DocumentSignal::HoverChanged {
+        pane_id: pane.0,
+        hovered: Some(folio_ui::HoveredBlock::new(br0, folio_ui::BlockInsertEdge::Top)),
+        pointer_window_y: br0.y,
+    }));
+    {
+        let mut sim = Simulator::with_size(iced::Settings::default(), desktop, app.view());
+        assert!(
+            sim.find(selector::id(MULTI_BLOCK_SELECTION_PILL_ID)).is_ok(),
+            "Bubble B must stay visible while block 0 is selected"
+        );
+        assert!(
+            sim.find(selector::id(folio_ui::BLOCK_INSERT_TOP_BUTTON_ID)).is_err(),
+            "desktop hover top insert bar must stay suppressed while Bubble B exposes +"
+        );
+    }
+
+    // Clear block selection -> desktop hover top insert bar appears cleanly again.
+    app.set_active_cursor_and_mark(DocPos::new(0, 0), None);
+    let _ = app.pump_focused_pane_frame(desktop.width, desktop.height);
+    let _ = app.update(Message::Document(folio_ui::DocumentSignal::HoverChanged {
+        pane_id: pane.0,
+        hovered: Some(folio_ui::HoveredBlock::new(br0, folio_ui::BlockInsertEdge::Top)),
+        pointer_window_y: br0.y,
+    }));
+    {
+        let mut sim = Simulator::with_size(iced::Settings::default(), desktop, app.view());
+        assert!(
+            sim.find(selector::id(folio_ui::BLOCK_INSERT_TOP_BUTTON_ID)).is_ok(),
+            "desktop hover top insert bar must reappear once block selection clears"
+        );
+        assert!(
+            sim.find(selector::id(BLOCK_INSERT_BOTTOM_BUTTON_ID)).is_err(),
+            "bottom insert bar must stay hidden while top insert bar is active"
+        );
+    }
+}

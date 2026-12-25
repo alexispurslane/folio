@@ -605,7 +605,9 @@ fn dismiss_overlays_via_ui(app: &mut FolioApp) {
 /// Verbs rail or WordStar HUD occupies the parted gap.
 fn collapse_selection_for_hover_chrome(app: &mut FolioApp) {
     let _ = app.update(Message::WordStarCtrlChanged(false));
-    if let Some((cur, Some(_))) = app.active_tab_cursor_and_mark() {
+    if let Some((cur, mark)) = app.active_tab_cursor_and_mark()
+        && (mark.is_some() || app.active_selected_block_count() > 0)
+    {
         app.set_active_cursor_and_mark(cur, None);
     }
 }
