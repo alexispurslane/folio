@@ -56,8 +56,8 @@ Usage:
   cargo pbt    [OPTIONS]            Discover and run workspace property-based test suites
   cargo xtask build-extension       Package Folio Substack Bridge (.xpi and .zip)
   cargo xtask build-web             Build WebAssembly (WebGPU + WebGL2 fallback) and PWA bundle
-  cargo xtask build-android         Package signed Android APK wrapping Folio WASM
-  cargo xtask build-ios             Package iOS/iPadOS Folio.app wrapping Folio WASM
+  cargo xtask build-android         Package signed native Rust Android APK
+  cargo xtask build-ios             Package native Rust iOS/iPadOS Folio.app
 
 Run `cargo mutate --help` or `cargo pbt --help` for subcommand options."
     );

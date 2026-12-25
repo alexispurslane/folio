@@ -83,7 +83,11 @@ fn probe_image_dimensions_on_disk(
 impl FolioApp {
     /// Schedules off-thread image dimension probing so scrolling or opening a document never
     /// blocks the UI thread on disk I/O or image header decoding.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        not(target_os = "android"),
+        not(target_os = "ios")
+    ))]
     pub(super) fn ensure_image_loaded(&mut self, raw_path: &str, base_dir: Option<&Path>) {
         let key = raw_path.trim();
         if key.is_empty()
