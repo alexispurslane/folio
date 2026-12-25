@@ -29,8 +29,45 @@ pub const DEFAULT_SHAPED_LIMIT: usize = 8_192;
 /// Excess `Full` entries demote back to `Shaped` without discarding shaping.
 pub const DEFAULT_FULL_LIMIT: usize = 512;
 
-/// Symmetric horizontal text indent (each side) in logical pixels for `BlockData::Quote`.
+/// Horizontal text indent in logical pixels for `BlockData::Quote`.
 pub const QUOTE_INDENT_PX: f32 = 36.0;
+
+/// Desktop horizontal canvas margin (each side) in logical pixels at widths `>= 680 px`.
+pub const DESKTOP_HORIZONTAL_MARGIN_PX: f32 = 48.0;
+
+/// Mobile horizontal canvas margin (each side) in logical pixels at widths `<= 320 px`.
+pub const MOBILE_HORIZONTAL_MARGIN_PX: f32 = 16.0;
+
+/// Returns the fluid horizontal prose margin (each side) in logical pixels for `viewport_width`:
+/// `48.0 px` for `>= 680 px`, scaling linearly down to `16.0 px` at `<= 320 px`.
+pub fn responsive_horizontal_margin_px(viewport_width: f32) -> f32 {
+    if !viewport_width.is_finite() || viewport_width >= 680.0 {
+        return DESKTOP_HORIZONTAL_MARGIN_PX;
+    }
+    if viewport_width <= 320.0 {
+        return MOBILE_HORIZONTAL_MARGIN_PX;
+    }
+    let t = (viewport_width - 320.0) / (680.0 - 320.0);
+    (MOBILE_HORIZONTAL_MARGIN_PX
+        + t * (DESKTOP_HORIZONTAL_MARGIN_PX - MOBILE_HORIZONTAL_MARGIN_PX))
+        .floor()
+}
+
+/// Returns the centered horizontal prose origin `margin_x` for `viewport_width` and `measure_px`.
+pub fn responsive_centered_margin_x(viewport_width: f32, measure_px: f32) -> f32 {
+    ((viewport_width - measure_px) * 0.5).max(responsive_horizontal_margin_px(viewport_width))
+}
+
+/// Returns the symmetric horizontal quote indent (each side) for `measure_px`, keeping
+/// `QUOTE_INDENT_PX` (`36.0`) at `>= 340 px` and scaling smoothly down to `14.0 px` on narrow
+/// phone widths so block quotes never crush line width.
+pub fn effective_quote_indent_px(measure_px: f32) -> f32 {
+    if !measure_px.is_finite() || measure_px >= 340.0 {
+        return QUOTE_INDENT_PX;
+    }
+    let t = ((measure_px - 200.0) / (340.0 - 200.0)).clamp(0.0, 1.0);
+    14.0 + t * (QUOTE_INDENT_PX - 14.0)
+}
 
 /// Horizontal text indent in logical pixels for `BlockData::BulletItem`.
 pub const BULLET_INDENT_PX: f32 = 22.0;
@@ -77,7 +114,16 @@ pub fn clamped_frame_typography(
     viewport_width: f32,
 ) -> TypographyConfig {
     let mut frame_typo = base_typo.clone();
-    frame_typo.measure_px = base_typo.measure_px.min((viewport_width - 96.0).max(240.0));
+    let margin = responsive_horizontal_margin_px(viewport_width);
+    let avail = (viewport_width - 2.0 * margin).max(160.0);
+    let mut clamped = base_typo.measure_px.min(avail);
+    if viewport_width.is_finite()
+        && viewport_width >= 2.0 * margin + 160.0
+        && 2.0 * margin + clamped > viewport_width
+    {
+        clamped = f32::from_bits(clamped.to_bits().saturating_sub(1));
+    }
+    frame_typo.measure_px = clamped;
     frame_typo.display_scale = 1.0;
     frame_typo
 }
@@ -100,7 +146,8 @@ pub fn effective_block_typography(
             Some(cfg)
         }
         BlockData::Quote { .. } => {
-            cfg.measure_px = (cfg.measure_px - QUOTE_INDENT_PX * 2.0).max(160.0);
+            let indent = effective_quote_indent_px(cfg.measure_px);
+            cfg.measure_px = (cfg.measure_px - indent * 2.0).max(160.0);
             cfg.base_slant = BaseFontSlant::Italic;
             Some(cfg)
         }

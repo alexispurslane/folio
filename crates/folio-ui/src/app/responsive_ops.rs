@@ -1,0 +1,239 @@
+//! Responsive window-size tracking, overlay sidebar sheets, and resize synchronization for `FolioApp`.
+
+use super::{FolioApp, Message, SettingsTab};
+use crate::doc_widget::UnclampedPin;
+use crate::kit;
+use crate::responsive::{
+    OverlayDrawerSide, ResponsiveMetrics, SidebarPlacement, clamp_window_size,
+};
+use crate::workspace::PaneId;
+use iced::widget::{Id, container, mouse_area, opaque, space, stack};
+use iced::{Background, Border, Color, Element, Length, Shadow, Size, Task, Vector};
+
+/// Stable semantic Iced widget ID for the compact titlebar 1-tap Command Palette button.
+pub const TITLEBAR_COMMAND_PALETTE_ID: &str = "titlebar-command-palette";
+
+/// Stable semantic Iced widget ID for the titlebar File menu button.
+pub const TITLEBAR_FILE_MENU_ID: &str = "titlebar-file-menu";
+
+/// Stable semantic Iced widget ID for the translucent scrim backdrop behind overlay sidebars.
+pub const OVERLAY_SIDEBAR_SCRIM_ID: &str = "overlay-sidebar-scrim";
+
+/// Stable semantic Iced widget ID for the left slide-over overlay drawer sheet.
+pub const LEFT_OVERLAY_DRAWER_ID: &str = "left-overlay-drawer";
+
+/// Stable semantic Iced widget ID for the right slide-over overlay drawer sheet.
+pub const RIGHT_OVERLAY_DRAWER_ID: &str = "right-overlay-drawer";
+
+/// Stable semantic Iced widget ID for the left overlay drawer's close button.
+pub const LEFT_OVERLAY_DRAWER_CLOSE_ID: &str = "left-overlay-drawer-close";
+
+/// Stable semantic Iced widget ID for the right overlay drawer's close button.
+pub const RIGHT_OVERLAY_DRAWER_CLOSE_ID: &str = "right-overlay-drawer-close";
+
+/// Stable semantic Iced widget ID for the Settings modal card container.
+pub const SETTINGS_MODAL_CARD_ID: &str = "settings-modal-card";
+
+/// Stable semantic Iced widget ID for the Citation Editor modal card container.
+pub const CITATION_EDITOR_MODAL_ID: &str = "citation-editor-modal";
+
+/// Stable semantic Iced widget ID for the Kill-Ring picker modal card container.
+pub const KILL_RING_MODAL_ID: &str = "kill-ring-modal";
+
+impl FolioApp {
+    /// Returns the live tracked window dimensions in logical pixels.
+    #[must_use]
+    pub fn window_size(&self) -> Size {
+        self.chrome.window_size
+    }
+
+    /// Computes the pure view-time responsive layout projection for the current window size
+    /// and open-panel settings without mutating any persisted state.
+    #[must_use]
+    pub fn responsive_metrics(&self) -> ResponsiveMetrics {
+        ResponsiveMetrics::from_window(
+            self.chrome.window_size,
+            self.settings.panels.outline_open,
+            self.settings.panels.right_panel_open,
+        )
+    }
+
+    /// Computes the estimated logical viewport dimensions of `pane_id` from the live window size,
+    /// docked sidebars, and stacked-split projection.
+    #[must_use]
+    pub(super) fn pane_effective_viewport_size(&self, pane_id: PaneId) -> Size {
+        let resp = self.responsive_metrics();
+        let pane_rects = self.workspace.pane_rects();
+        let pane_count = pane_rects.len().max(1) as f32;
+        let rect = pane_rects
+            .into_iter()
+            .find_map(|(id, r)| (id == pane_id).then_some(r))
+            .unwrap_or(crate::workspace::PaneRect::FULL);
+
+        let top_h = resp.titlebar_height()
+            + if pane_count > 1.0 {
+                crate::PANE_HEADER_SLOT_HEIGHT_PX
+            } else {
+                0.0
+            };
+        let bottom_h = if self.status_hud_visible() { 30.0 } else { 0.0 };
+        let ws_h = (resp.window_size.height - top_h - bottom_h).max(120.0);
+
+        let (pw, ph) = if resp.stack_vertical_splits() {
+            (resp.center_editor_width, (ws_h / pane_count).max(120.0))
+        } else {
+            (
+                (resp.center_editor_width * rect.width).max(200.0),
+                (ws_h * rect.height).max(120.0),
+            )
+        };
+        Size::new(pw, ph)
+    }
+
+    /// Handles a live OS/browser/test window resize without mutating `settings.panels`,
+    /// `WorkspaceLayout`, focus, or open overlays.
+    pub(super) fn handle_window_resized(&mut self, size: Size) -> Task<Message> {
+        let clamped = clamp_window_size(size);
+        self.chrome.window_size = clamped;
+        let pane_ids = self.workspace.pane_ids();
+        for pane_id in pane_ids {
+            let eff = self.pane_effective_viewport_size(pane_id);
+            let Some(tabs) = self.workspace.tabs_of(pane_id) else {
+                continue;
+            };
+            let tab_ids: Vec<_> = tabs.iter().map(|t| t.tab_id).collect();
+            for tab_id in tab_ids {
+                if let Some(tab) = self.tab_models.get_mut(&tab_id) {
+                    tab.last_viewport_width = eff.width;
+                    tab.last_viewport_height = eff.height;
+                }
+            }
+        }
+        self.sync_height_worker_typography_if_changed();
+        if self.overlay.is_settings() && self.chrome.settings_tab == SettingsTab::Typography {
+            self.ensure_font_preview_fresh();
+        }
+        Task::none()
+    }
+
+    /// Dismisses any currently open sidebar(s) projected in `OverlaySheet` mode when the user
+    /// taps the translucent scrim backdrop.
+    pub(super) fn handle_dismiss_overlay_sidebars(&mut self) -> Task<Message> {
+        let resp = self.responsive_metrics();
+        let mut changed = false;
+        if self.settings.panels.outline_open
+            && resp.left_sidebar_placement == SidebarPlacement::OverlaySheet
+        {
+            self.settings.panels.outline_open = false;
+            self.doc_map.key = None;
+            self.sync_search_highlights();
+            changed = true;
+        }
+        if self.settings.panels.right_panel_open
+            && resp.right_sidebar_placement == SidebarPlacement::OverlaySheet
+        {
+            self.settings.panels.right_panel_open = false;
+            changed = true;
+        }
+        if changed {
+            self.persist_settings();
+            return self.focus_editor();
+        }
+        Task::none()
+    }
+
+    /// Renders a fixed-slot slide-over overlay sidebar sheet (above the editor and below modals)
+    /// whenever an open sidebar projects in `OverlaySheet` mode.
+    pub(super) fn view_overlay_sidebar_sheet(&self) -> Element<'_, Message> {
+        let resp = self.responsive_metrics();
+        let left_anim = self.motion.left_sidebar.value();
+        let right_anim = self.motion.right_sidebar.value();
+        let left_active = resp.left_sidebar_placement == SidebarPlacement::OverlaySheet
+            && (self.settings.panels.outline_open || left_anim > 0.01);
+        let right_active = resp.right_sidebar_placement == SidebarPlacement::OverlaySheet
+            && (self.settings.panels.right_panel_open || right_anim > 0.01);
+
+        let side = match (left_active, right_active) {
+            (false, false) => {
+                return space::horizontal()
+                    .width(Length::Shrink)
+                    .height(Length::Shrink)
+                    .into();
+            }
+            (true, false) => OverlayDrawerSide::Left,
+            (false, true) => OverlayDrawerSide::Right,
+            (true, true) => self.chrome.last_overlay_drawer_side,
+        };
+
+        let p = self.settings.theme.palette();
+        let dark = kit::is_dark_palette(p);
+        let full_w = resp.overlay_sidebar_width;
+        let progress = match side {
+            OverlayDrawerSide::Left => left_anim.clamp(0.0, 1.0),
+            OverlayDrawerSide::Right => right_anim.clamp(0.0, 1.0),
+        };
+        let visible_w = (full_w * progress).round().max(1.0);
+        let scrim_alpha = (if dark { 0.42 } else { 0.24 }) * progress;
+        let outer_radius = self.window_outer_radius();
+
+        let scrim = mouse_area(
+            container(space::horizontal())
+                .id(Id::new(OVERLAY_SIDEBAR_SCRIM_ID))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(move |_| kit::modal_scrim_surface(scrim_alpha, outer_radius)),
+        )
+        .on_press(Message::DismissOverlaySidebars);
+
+        let (drawer_content, drawer_id, anchor_right): (Element<'_, Message>, &'static str, bool) =
+            match side {
+                OverlayDrawerSide::Left => (
+                    self.view_outline_sidebar_sheet(full_w, true),
+                    LEFT_OVERLAY_DRAWER_ID,
+                    false,
+                ),
+                OverlayDrawerSide::Right => (
+                    self.view_right_inspector_sheet(self.settings.right_drawer_tab, full_w, true),
+                    RIGHT_OVERLAY_DRAWER_ID,
+                    true,
+                ),
+            };
+
+        let elevated_drawer = container(opaque(drawer_content))
+            .id(Id::new(drawer_id))
+            .width(Length::Fixed(full_w))
+            .height(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(kit::rgba(p.paper_recessed))),
+                border: Border {
+                    color: kit::rgba(p.border),
+                    width: 1.0,
+                    radius: 0.0.into(),
+                },
+                shadow: Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, if dark { 0.45 } else { 0.18 }),
+                    offset: Vector::new(if anchor_right { -3.0 } else { 3.0 }, 0.0),
+                    blur_radius: 18.0,
+                },
+                ..container::Style::default()
+            });
+
+        let sliding = UnclampedPin::clipped_drawer(elevated_drawer, full_w, visible_w, anchor_right);
+        let aligned = if anchor_right {
+            container(sliding)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_right(Length::Fill)
+        } else {
+            container(sliding)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_left(Length::Fill)
+        };
+
+        stack![scrim, aligned]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+}

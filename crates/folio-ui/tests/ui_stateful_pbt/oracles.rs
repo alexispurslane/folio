@@ -239,6 +239,7 @@ pub fn assert_app_matches_model(
     assert_command_palette_oracle_matches(app, model, ctx);
     assert_typewriter_suspension_invariant(app, ctx);
     assert_platform_ime_and_back_invariants(app, &snap, ctx);
+    assert_window_size_invariants(app, ctx);
 
     if ctx.settled {
         assert_transclusion_oracle_matches(&snap, &expected_transclusions, model, ctx);
@@ -269,6 +270,16 @@ fn assert_typewriter_suspension_invariant(app: &FolioApp, ctx: &StepCheckCtx<'_,
 }
 
 /// Platform surrounding-text IME and Back-target safety invariants derived from live app state.
+fn assert_window_size_invariants(app: &FolioApp, ctx: &StepCheckCtx<'_, '_>) {
+    let sz = app.window_size();
+    assert!(
+        sz.width.is_finite() && sz.height.is_finite() && sz.width >= 280.0 && sz.height >= 220.0,
+        "step {} ({:?}): app.window_size() {sz:?} violated finite floor bounds",
+        ctx.step_idx,
+        ctx.action
+    );
+}
+
 fn assert_platform_ime_and_back_invariants(
     app: &FolioApp,
     snap: &FolioUiSnapshot,

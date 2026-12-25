@@ -29,29 +29,40 @@ impl FolioApp {
         state: &'a PublishDialogState,
     ) -> Element<'a, Message> {
         let p = self.settings.theme.palette();
+        let resp = self.responsive_metrics();
+        let card_w = resp.clamp_popover_width(520.0);
+        let pad = resp.modal_padding();
+        let spacing: f32 = if resp.is_short_height() { 8.0 } else { 12.0 };
+        let max_card_h = (resp.window_size.height - 16.0).max(180.0);
+        let max_middle_h =
+            (max_card_h - f32::from(pad) * 2.0 - 4.0 * spacing - 76.0).max(60.0);
+
         let header = self.view_publish_header(p);
         let inputs = view_publish_inputs(state, p);
         let pubs_section = self.view_publish_publications_list(state, p);
         let footer = view_publish_footer(state, p);
 
-        let mut body = column![
-            header,
-            kit::hairline_h(p.border),
-            inputs,
-            pubs_section,
-        ]
-        .spacing(12);
-
+        let mut middle = column![inputs, pubs_section].spacing(spacing);
         if let Some(notice_el) = view_substack_fallback_notice(state, p) {
-            body = body.push(notice_el);
+            middle = middle.push(notice_el);
         }
 
-        body = body.push(kit::hairline_h(p.border)).push(footer);
+        let body = column![
+            header,
+            kit::hairline_h(p.border),
+            container(scrollable(middle).height(Length::Shrink))
+                .width(Length::Fill)
+                .max_height(max_middle_h),
+            kit::hairline_h(p.border),
+            footer,
+        ]
+        .spacing(spacing);
 
         let card = container(body)
             .id(Id::new(PUBLISH_DIALOG_ID))
-            .width(Length::Fixed(520.0))
-            .padding(20)
+            .width(Length::Fixed(card_w))
+            .max_height(max_card_h)
+            .padding(pad)
             .style(move |_| kit::elevated_popover_surface(p));
 
         crate::motion_widgets::modal_dialog_animated(

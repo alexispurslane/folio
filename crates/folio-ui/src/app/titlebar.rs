@@ -2,18 +2,20 @@
 
 use super::inspector_view::{LEFT_SIDEBAR_WIDTH, RIGHT_SIDEBAR_WIDTH};
 use super::integrations_ops::IntegrationsAction;
-use super::publish_ops::TITLEBAR_PUBLISH_ID;
 use super::motion_ops::TITLEBAR_WORKBENCH_ID;
+use super::publish_ops::TITLEBAR_PUBLISH_ID;
 use super::widgets::{GlobalShortcutLayer, InlineOverlayShortcutMode, truncate};
-use super::{FileMenuSubmenu, FolioApp, Message};
+use super::{FolioApp, Message};
+use crate::command_palette::PaletteMessage;
 use crate::doc_widget::UnclampedPin;
 use crate::motion::lerp_rgba;
 use crate::motion_widgets::FittedTabStrip;
+use crate::responsive::{ChromeTier, SidebarPlacement};
 use crate::workspace::{DropZone, PaneId};
 use crate::{icons, kit};
-use folio_core::{KeyPrefix, KeymapMode};
+use folio_core::KeyPrefix;
 use iced::widget::{
-    Id, button, column, container, mouse_area, opaque, pin, row, scrollable, space, stack, text,
+    Id, button, column, container, mouse_area, row, scrollable, space, stack, text,
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding, mouse, window};
 
@@ -37,6 +39,7 @@ impl FolioApp {
             } else {
                 empty_slot()
             },
+            self.view_overlay_sidebar_sheet(),
             if let Some(sel_info) = self.active_window_selection_for_toolbar() {
                 self.view_selection_toolbar(&sel_info)
             } else {
@@ -144,17 +147,33 @@ impl FolioApp {
 
     fn view_base_shell(&self) -> Element<'_, Message> {
         let palette = self.settings.theme.palette();
+        let resp = self.responsive_metrics();
         let sheet_t = self.motion.workbench_sheet.value();
         let desk_bg = lerp_rgba(palette.paper, palette.paper_recessed, sheet_t);
 
-        let left_w = (LEFT_SIDEBAR_WIDTH * self.motion.left_sidebar.value()).round();
-        let right_w = (RIGHT_SIDEBAR_WIDTH * self.motion.right_sidebar.value()).round();
-        let show_left = self.settings.panels.outline_open || left_w > 0.5;
-        let show_right = self.settings.panels.right_panel_open || right_w > 0.5;
+        let left_docked = resp.left_sidebar_placement == SidebarPlacement::Docked;
+        let right_docked = resp.right_sidebar_placement == SidebarPlacement::Docked;
+        let left_w = if left_docked {
+            (LEFT_SIDEBAR_WIDTH * self.motion.left_sidebar.value()).round()
+        } else {
+            0.0
+        };
+        let right_w = if right_docked {
+            (RIGHT_SIDEBAR_WIDTH * self.motion.right_sidebar.value()).round()
+        } else {
+            0.0
+        };
+        let show_left = left_docked && (self.settings.panels.outline_open || left_w > 0.5);
+        let show_right = right_docked && (self.settings.panels.right_panel_open || right_w > 0.5);
 
-        let left_pad = if show_left { 4.0 } else { 12.0 } * sheet_t;
-        let right_pad = if show_right { 4.0 } else { 12.0 } * sheet_t;
-        let bottom_pad = if self.status_hud_visible() { 8.0 } else { 12.0 } * sheet_t;
+        let pad_scale = if resp.use_desktop_sheet_padding() {
+            sheet_t
+        } else {
+            0.0
+        };
+        let left_pad = if show_left { 4.0 } else { 12.0 } * pad_scale;
+        let right_pad = if show_right { 4.0 } else { 12.0 } * pad_scale;
+        let bottom_pad = if self.status_hud_visible() { 8.0 } else { 12.0 } * pad_scale;
 
         let workspace_view = self.view_pane_node(&self.workspace.root);
         let center_col = column![
@@ -405,40 +424,67 @@ impl FolioApp {
         show_right_drawer: bool,
     ) -> Element<'_, Message> {
         let p = self.settings.theme.palette();
+        let resp = self.responsive_metrics();
+        let compact = resp.is_compact_width();
+        let icon_pad: [u16; 2] = if compact { [9, 6] } else { [6, 7] };
         let veil = self.motion.focus_veil.value();
         let is_dragging = self.drag.is_tab();
         let file_menu_open = self.overlay.is_file_menu();
 
-        let mut bar = row![].spacing(6).align_y(Alignment::Center);
+        let spacing = if resp.is_phone_width() {
+            2
+        } else if compact {
+            4
+        } else {
+            6
+        };
+        let mut bar = row![].spacing(spacing).align_y(Alignment::Center);
 
-        if !self.settings.panels.outline_open {
+        let left_docked_open =
+            self.settings.panels.outline_open && resp.left_sidebar_placement == SidebarPlacement::Docked;
+        if !left_docked_open {
+            let outline_active = self.settings.panels.outline_open;
             bar = bar.push(kit::with_id(
                 "titlebar-toggle-outline",
                 button(icons::icon_svg(
                     icons::PANEL_LEFT_SVG,
                     16.0,
-                    kit::rgba_alpha(p.muted_ink, veil),
+                    kit::rgba_alpha(if outline_active { p.accent } else { p.muted_ink }, veil),
                 ))
-                .padding([6, 7])
-                .style(move |_, status| kit::chrome_toggle_style(false, status, p))
+                .padding(icon_pad)
+                .style(move |_, status| kit::chrome_toggle_style(outline_active, status, p))
                 .on_press(Message::ToggleOutline),
             ));
         }
 
         let file_fg = kit::rgba_alpha(if file_menu_open { p.accent } else { p.ink }, veil);
-        let file_btn = button(
-            row![
-                text("File").size(12.5).color(file_fg),
-                icons::icon_svg(icons::CHEVRON_DOWN_SVG, 12.0, file_fg),
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center),
-        )
-        .padding([5, 9])
+        let file_btn = if compact {
+            button(
+                row![
+                    icons::icon_svg(icons::FILE_TEXT_SVG, 15.0, file_fg),
+                    icons::icon_svg(icons::CHEVRON_DOWN_SVG, 11.0, file_fg),
+                ]
+                .spacing(2)
+                .align_y(Alignment::Center),
+            )
+            .padding([9, 6])
+        } else {
+            button(
+                row![
+                    text("File").size(12.5).color(file_fg),
+                    icons::icon_svg(icons::CHEVRON_DOWN_SVG, 12.0, file_fg),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 9])
+        }
         .style(move |_, status| kit::chrome_toggle_style(file_menu_open, status, p))
         .on_press(Message::ToggleFileMenu);
-        bar = bar.push(file_btn);
-        bar = bar.push(space::horizontal().width(Length::Fixed(4.0)));
+        bar = bar.push(kit::with_id(super::TITLEBAR_FILE_MENU_ID, file_btn));
+        if !compact {
+            bar = bar.push(space::horizontal().width(Length::Fixed(4.0)));
+        }
 
         let single_pane = self.workspace.is_single_pane();
         let dragging_from_unfocused = self
@@ -459,15 +505,25 @@ impl FolioApp {
                 if let Some(dot) = self.view_tab_save_dot(entry.tab_id, entry.save_state, veil) {
                     title_row = title_row.push(dot);
                 }
-                let title_el = mouse_area(
+                let title_box = if compact {
                     container(title_row)
                         .id(Id::new("single-tab-window-title"))
-                        .padding([4, 4]),
-                )
-                .on_press(Message::TitlebarDrag)
-                .on_double_click(Message::WindowToggleMaximize)
-                .on_right_press(Message::WindowSystemMenu);
-                bar = bar.push(title_el).push(self.view_titlebar_drag_spacer());
+                        .width(Length::Fill)
+                        .padding([4, 4])
+                        .clip(true)
+                } else {
+                    container(title_row)
+                        .id(Id::new("single-tab-window-title"))
+                        .padding([4, 4])
+                };
+                let title_el = mouse_area(title_box)
+                    .on_press(Message::TitlebarDrag)
+                    .on_double_click(Message::WindowToggleMaximize)
+                    .on_right_press(Message::WindowSystemMenu);
+                bar = bar.push(title_el);
+                if !compact {
+                    bar = bar.push(self.view_titlebar_drag_spacer());
+                }
             } else if dragging_from_unfocused {
                 // Keep the newly focused pane's tabs stationary in its recessed header until
                 // pointer release so clicking an unfocused tab never shifts the layout mid-click.
@@ -484,13 +540,14 @@ impl FolioApp {
         let inner_r = self.window_inner_radius();
         let top_left = if show_left_drawer { 0.0 } else { inner_r };
         let top_right = if show_right_drawer { 0.0 } else { inner_r };
+        let side_pad = if compact { 6.0 } else { 10.0 };
         container(bar)
-            .height(Length::Fixed(40.0))
+            .height(Length::Fixed(resp.titlebar_height()))
             .padding(Padding {
                 top: 0.0,
-                right: 10.0,
+                right: side_pad,
                 bottom: 0.0,
-                left: 10.0,
+                left: side_pad,
             })
             .width(Length::Fill)
             .align_y(Alignment::Center)
@@ -514,16 +571,39 @@ impl FolioApp {
         p: crate::theme::ThemePalette,
         veil: f32,
     ) -> iced::widget::Row<'a, Message> {
+        let resp = self.responsive_metrics();
+        let compact = resp.is_compact_width();
+        let icon_pad: [u16; 2] = if compact { [9, 6] } else { [6, 7] };
+
+        if compact {
+            let palette_open = self.overlay.as_command_palette().is_some();
+            bar = bar.push(kit::with_id(
+                super::TITLEBAR_COMMAND_PALETTE_ID,
+                button(icons::icon_svg(
+                    icons::SEARCH_SVG,
+                    16.0,
+                    kit::rgba_alpha(if palette_open { p.accent } else { p.muted_ink }, veil),
+                ))
+                .padding(icon_pad)
+                .style(move |_, status| kit::chrome_toggle_style(palette_open, status, p))
+                .on_press(Message::Palette(PaletteMessage::Open)),
+            ));
+        }
+
         if self.is_publish_available() {
             let mut fg = kit::on_accent_color(p);
             fg.a *= veil;
-            let publish_btn = button(
-                text("Publish")
-                    .size(11.5)
-                    .wrapping(text::Wrapping::None)
-                    .color(fg),
-            )
-            .padding([5, 11])
+            let publish_btn = if compact {
+                button(icons::icon_svg(icons::GLOBE_SVG, 15.0, fg)).padding([9, 6])
+            } else {
+                button(
+                    text("Publish")
+                        .size(11.5)
+                        .wrapping(text::Wrapping::None)
+                        .color(fg),
+                )
+                .padding([5, 11])
+            }
             .style(move |_, status| {
                 let mut st = kit::primary_button_style(status, p);
                 if let Some(Background::Color(ref mut c)) = st.background {
@@ -537,24 +617,30 @@ impl FolioApp {
             bar = bar.push(kit::with_id(TITLEBAR_PUBLISH_ID, publish_btn));
         }
 
-        let workbench_active =
-            self.settings.panels.outline_open || self.settings.panels.right_panel_open;
-        let wb_fg = kit::rgba_alpha(if workbench_active { p.accent } else { p.muted_ink }, veil);
-        let workbench_btn = button(
-            row![
-                icons::icon_svg(icons::WORKBENCH_SVG, 14.0, wb_fg),
-                text("Workbench")
-                    .size(12.0)
-                    .wrapping(text::Wrapping::None)
-                    .color(wb_fg),
-            ]
-            .spacing(5)
-            .align_y(Alignment::Center),
-        )
-        .padding([5, 8])
-        .style(move |_, status| kit::chrome_toggle_style(workbench_active, status, p))
-        .on_press(Message::ToggleWorkbench);
-        bar = bar.push(kit::with_id(TITLEBAR_WORKBENCH_ID, workbench_btn));
+        if !resp.is_phone_width() {
+            let workbench_active =
+                self.settings.panels.outline_open || self.settings.panels.right_panel_open;
+            let wb_fg = kit::rgba_alpha(if workbench_active { p.accent } else { p.muted_ink }, veil);
+            let workbench_btn = if compact {
+                button(icons::icon_svg(icons::WORKBENCH_SVG, 15.0, wb_fg)).padding(icon_pad)
+            } else {
+                button(
+                    row![
+                        icons::icon_svg(icons::WORKBENCH_SVG, 14.0, wb_fg),
+                        text("Workbench")
+                            .size(12.0)
+                            .wrapping(text::Wrapping::None)
+                            .color(wb_fg),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                )
+                .padding([5, 8])
+            }
+            .style(move |_, status| kit::chrome_toggle_style(workbench_active, status, p))
+            .on_press(Message::ToggleWorkbench);
+            bar = bar.push(kit::with_id(TITLEBAR_WORKBENCH_ID, workbench_btn));
+        }
 
         let settings_active = self.overlay.is_settings();
         bar = bar.push(kit::with_id(
@@ -564,27 +650,31 @@ impl FolioApp {
                 16.0,
                 kit::rgba_alpha(if settings_active { p.accent } else { p.muted_ink }, veil),
             ))
-            .padding([6, 7])
+            .padding(icon_pad)
             .style(move |_, status| kit::chrome_toggle_style(settings_active, status, p))
             .on_press(Message::ToggleSettings),
         ));
 
-        if !self.settings.panels.right_panel_open {
+        let right_docked_open = self.settings.panels.right_panel_open
+            && resp.right_sidebar_placement == SidebarPlacement::Docked;
+        if !right_docked_open {
+            let right_active = self.settings.panels.right_panel_open;
             bar = bar.push(kit::with_id(
                 "titlebar-toggle-right-panel",
                 button(icons::icon_svg(
                     icons::PANEL_RIGHT_SVG,
                     16.0,
-                    kit::rgba_alpha(p.muted_ink, veil),
+                    kit::rgba_alpha(if right_active { p.accent } else { p.muted_ink }, veil),
                 ))
-                .padding([6, 7])
-                .style(move |_, status| kit::chrome_toggle_style(false, status, p))
+                .padding(icon_pad)
+                .style(move |_, status| kit::chrome_toggle_style(right_active, status, p))
                 .on_press(Message::ToggleRightPanel),
             ));
             if !crate::platform::is_web_platform() {
-                bar = bar
-                    .push(space::horizontal().width(Length::Fixed(4.0)))
-                    .push(self.view_window_controls());
+                if !compact {
+                    bar = bar.push(space::horizontal().width(Length::Fixed(4.0)));
+                }
+                bar = bar.push(self.view_window_controls());
             }
         }
         bar
@@ -747,306 +837,6 @@ impl FolioApp {
         tab_row.into()
     }
 
-    fn view_file_menu(&self) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
-        let mode = self.settings.keymap_mode;
-        let focused_pane = self.workspace.focused_pane;
-        let left_w = (LEFT_SIDEBAR_WIDTH * self.motion.left_sidebar.value()).round();
-        let menu_x = if left_w > 0.5 {
-            left_w + 11.0
-        } else {
-            44.0
-        };
-        let menu_y = 44.0 + ((1.0 - self.motion.modal_appear.value()) * 6.0).round();
-        let menu_w = 236.0;
-
-        let file_action = |icon_bytes: &'static [u8],
-                           label: &'static str,
-                           shortcut: &'static str,
-                           msg: Message|
-         -> Element<'_, Message> {
-            kit::menu_action_row(
-                kit::MenuActionRowSpec {
-                    id: None,
-                    leading: Some(icons::icon_svg(icon_bytes, 14.0, kit::rgba(p.muted_ink)).into()),
-                    label,
-                    trailing: shortcut,
-                    text_color: None,
-                    on_press: Some(msg),
-                    on_hover: Some(Message::HoverFileMenuSubmenu(FileMenuSubmenu::None)),
-                },
-                p,
-            )
-        };
-        let active_sub = self.overlay.file_menu_submenu();
-        let file_submenu = |icon_bytes: &'static [u8],
-                            label: &'static str,
-                            sub: FileMenuSubmenu|
-         -> Element<'_, Message> {
-            let active = active_sub == sub;
-            let ic_col = kit::rgba(if active { p.accent } else { p.muted_ink });
-            kit::menu_submenu_row(
-                kit::MenuSubmenuRowSpec {
-                    id: None,
-                    leading: Some(icons::icon_svg(icon_bytes, 14.0, ic_col).into()),
-                    label,
-                    trailing: "",
-                    active,
-                    on_hover: Message::HoverFileMenuSubmenu(sub),
-                    on_press: Message::SetFileMenuSubmenu(sub),
-                },
-                p,
-            )
-        };
-
-        let primary_col = column![
-            file_action(
-                icons::FILE_PLUS_SVG,
-                "New Tab",
-                match mode {
-                    KeymapMode::Cua => "Ctrl+T",
-                    KeymapMode::Emacs | KeymapMode::WordStar => "",
-                },
-                Message::NewTabInPane(focused_pane),
-            ),
-            file_action(
-                icons::FOLDER_OPEN_SVG,
-                "Open…",
-                match mode {
-                    KeymapMode::Emacs => "C-x C-f",
-                    KeymapMode::Cua => "Ctrl+O",
-                    KeymapMode::WordStar => "",
-                },
-                Message::OpenFileDialog,
-            ),
-            file_submenu(icons::CLOCK_SVG, "Open Recent", FileMenuSubmenu::Recent),
-            kit::hairline_h(p.border),
-            file_action(
-                icons::SAVE_SVG,
-                "Save",
-                match mode {
-                    KeymapMode::Emacs => "C-x C-s",
-                    KeymapMode::Cua => "Ctrl+S",
-                    KeymapMode::WordStar => "Alt+S",
-                },
-                Message::SaveActiveDocument,
-            ),
-            file_action(
-                icons::SAVE_ALL_SVG,
-                "Save As…",
-                match mode {
-                    KeymapMode::Emacs => "C-x C-w",
-                    KeymapMode::Cua => "Ctrl+Shift+S",
-                    KeymapMode::WordStar => "Alt+Shift+S",
-                },
-                Message::SaveAsActiveDocument,
-            ),
-            kit::hairline_h(p.border),
-            file_submenu(icons::IMPORT_SVG, "Import", FileMenuSubmenu::Import),
-            file_submenu(icons::EXPORT_SVG, "Export As", FileMenuSubmenu::Export),
-            kit::hairline_h(p.border),
-            file_action(
-                icons::FILE_TEXT_SVG,
-                "Title Page & Metadata",
-                "",
-                Message::OpenOrInsertDocumentMetadata,
-            ),
-        ]
-        .spacing(2);
-
-        let primary_card = opaque(
-            container(primary_col)
-                .width(Length::Fixed(menu_w))
-                .padding(6)
-                .style(move |_| kit::elevated_popover_surface(p)),
-        );
-
-        let backdrop = mouse_area(
-            container(space::horizontal())
-                .width(Length::Fill)
-                .height(Length::Fill),
-        )
-        .on_press(Message::CloseFileMenu);
-
-        let menu_cluster: Element<'_, Message> = match active_sub {
-            FileMenuSubmenu::None => primary_card,
-            FileMenuSubmenu::Recent => self.view_file_menu_recent_submenu(primary_card),
-            FileMenuSubmenu::Import => self.view_file_menu_import_submenu(primary_card),
-            FileMenuSubmenu::Export => self.view_file_menu_export_submenu(primary_card),
-        };
-
-        stack![backdrop, pin(menu_cluster).x(menu_x).y(menu_y)].into()
-    }
-
-    fn view_file_menu_recent_submenu<'a>(
-        &'a self,
-        primary_card: Element<'a, Message>,
-    ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
-        let mut sub_col = column![].spacing(2);
-        if self.settings.recent_files.is_empty() {
-            sub_col = sub_col.push(
-                container(
-                    text("No recent files yet")
-                        .size(11.5)
-                        .color(kit::rgba(p.muted_ink)),
-                )
-                .padding([8, 10]),
-            );
-        } else {
-            for path in &self.settings.recent_files {
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("Document")
-                    .to_owned();
-                let parent = path
-                    .parent()
-                    .and_then(|dir| dir.to_str())
-                    .map(|s| truncate(s, 36))
-                    .unwrap_or_default();
-                let item = button(
-                    column![
-                        text(truncate(&name, 30)).size(12.0).color(kit::rgba(p.ink)),
-                        text(parent).size(10.0).color(kit::rgba(p.muted_ink)),
-                    ]
-                    .spacing(1),
-                )
-                .width(Length::Fill)
-                .padding([5, 10])
-                .style(move |_, status| kit::menu_row_style(status, p))
-                .on_press(Message::OpenRecentFile(path.clone()));
-                sub_col = sub_col.push(item);
-            }
-            sub_col = sub_col.push(kit::hairline_h(p.border)).push(
-                button(
-                    row![
-                        icons::icon_svg(icons::TRASH_SVG, 14.0, kit::rgba(p.muted_ink)),
-                        text("Clear Recent")
-                            .size(11.5)
-                            .color(kit::rgba(p.muted_ink)),
-                    ]
-                    .spacing(7)
-                    .align_y(Alignment::Center),
-                )
-                .width(Length::Fill)
-                .padding([6, 10])
-                .style(move |_, status| kit::menu_row_style(status, p))
-                .on_press(Message::ClearRecentFiles),
-            );
-        }
-        let sub_card = opaque(
-            container(sub_col)
-                .width(Length::Fixed(256.0))
-                .padding(6)
-                .style(move |_| kit::elevated_popover_surface(p)),
-        );
-        row![
-            primary_card,
-            container(sub_card).padding(Padding {
-                top: 56.0,
-                right: 0.0,
-                bottom: 0.0,
-                left: 0.0,
-            }),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Start)
-        .into()
-    }
-
-    fn file_menu_format_row<'a>(
-        &'a self,
-        label: &'static str,
-        ext: &'static str,
-        msg: Message,
-    ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
-        button(
-            row![
-                icons::icon_svg(icons::FILE_TEXT_SVG, 14.0, kit::rgba(p.muted_ink)),
-                text(label).size(12.0).color(kit::rgba(p.ink)),
-                space::horizontal(),
-                text(ext).size(10.5).color(kit::rgba(p.muted_ink)),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .padding([6, 10])
-        .style(move |_, status| kit::menu_row_style(status, p))
-        .on_press(msg)
-        .into()
-    }
-
-    fn view_file_menu_import_submenu<'a>(
-        &'a self,
-        primary_card: Element<'a, Message>,
-    ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
-        let sub_col = column![
-            self.file_menu_format_row("Fountain", ".fountain", Message::ImportFountain),
-            self.file_menu_format_row("Fade In", ".fadein", Message::ImportFadeIn),
-            self.file_menu_format_row("Final Draft", ".fdx", Message::ImportFdx),
-        ]
-        .spacing(2);
-        let sub_card = opaque(
-            container(sub_col)
-                .width(Length::Fixed(214.0))
-                .padding(6)
-                .style(move |_| kit::elevated_popover_surface(p)),
-        );
-        row![
-            primary_card,
-            container(sub_card).padding(Padding {
-                top: 158.0,
-                right: 0.0,
-                bottom: 0.0,
-                left: 0.0,
-            }),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Start)
-        .into()
-    }
-
-    fn view_file_menu_export_submenu<'a>(
-        &'a self,
-        primary_card: Element<'a, Message>,
-    ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
-        let sub_col = column![
-            self.file_menu_format_row("Markdown", ".md", Message::ExportMarkdown),
-            self.file_menu_format_row("BibTeX", ".bib", Message::ExportBibtex),
-            self.file_menu_format_row("CSL-JSON", ".json", Message::ExportCslJson),
-            self.file_menu_format_row("Hayagriva YAML", ".yaml", Message::ExportHayagrivaYaml),
-            self.file_menu_format_row("HTML Essay", ".html", Message::ExportHtml),
-            kit::hairline_h(p.border),
-            self.file_menu_format_row("Fountain", ".fountain", Message::ExportFountain),
-            self.file_menu_format_row("Final Draft", ".fdx", Message::ExportFdx),
-            self.file_menu_format_row("Screenplay PDF", ".pdf", Message::ExportScreenplayPdf),
-        ]
-        .spacing(2);
-        let sub_card = opaque(
-            container(sub_col)
-                .width(Length::Fixed(214.0))
-                .padding(6)
-                .style(move |_| kit::elevated_popover_surface(p)),
-        );
-        row![
-            primary_card,
-            container(sub_card).padding(Padding {
-                top: 188.0,
-                right: 0.0,
-                bottom: 0.0,
-                left: 0.0,
-            }),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Start)
-        .into()
-    }
-
     /// Returns the cached `ScreenplayPageBreakMap` for `doc_id` when screenplay PDF page-break
     /// guides are enabled in settings, or `None` when hidden or not yet computed.
     pub(super) fn screenplay_page_breaks_for_doc(
@@ -1080,9 +870,13 @@ impl FolioApp {
             {
                 return map.total_body_pages;
             }
+            let fallback_w = self
+                .pane_effective_viewport_size(self.workspace.focused_pane)
+                .width
+                .max(240.0);
             let pane_w = self
                 .active_tab_model()
-                .map_or(1280.0, |m| m.last_viewport_width.max(240.0));
+                .map_or(fallback_w, |m| m.last_viewport_width.max(240.0));
             let frame_typo = folio_typo::clamped_frame_typography(&self.typo, pane_w);
             let page_h =
                 f64::from(folio_typo::screenplay_page_body_height_px(&frame_typo)).max(64.0);
@@ -1124,12 +918,24 @@ impl FolioApp {
         };
         let page_label = if pages == 1 { "page" } else { "pages" };
 
-        let metrics = format!(
-            "{percent}%  ·  {words} {word_label}  ·  {paragraphs} {para_label}  ·  {pages} {page_label}  ·  {read_mins} min read  ·  {today} typed today"
-        );
+        let resp = self.responsive_metrics();
+        let metrics = match resp.chrome_tier {
+            ChromeTier::Full => format!(
+                "{percent}%  ·  {words} {word_label}  ·  {paragraphs} {para_label}  ·  {pages} {page_label}  ·  {read_mins} min read  ·  {today} typed today"
+            ),
+            ChromeTier::Medium => {
+                format!("{percent}%  ·  {words} {word_label}  ·  {read_mins} min read")
+            }
+            ChromeTier::Compact => format!("{words} {word_label}  ·  {percent}%"),
+        };
 
+        let transient_cap = if resp.chrome_tier == ChromeTier::Compact {
+            28
+        } else {
+            72
+        };
         let (transient, is_accent) = if let Some(ref q) = self.input.active_isearch {
-            (format!("I-search: {q}"), true)
+            (truncate(&format!("I-search: {q}"), transient_cap), true)
         } else if let Some(prefix) = self.input.active_prefix {
             (
                 match prefix {
@@ -1140,13 +946,16 @@ impl FolioApp {
             )
         } else if let Some(drag) = self.drag.as_tab() {
             (
-                format!("Drop '{}' on a tab bar or pane edge", drag.title),
+                truncate(
+                    &format!("Drop '{}' on a tab bar or pane edge", drag.title),
+                    transient_cap,
+                ),
                 true,
             )
         } else if let Some((_, ref target)) = self.hover.link {
-            (truncate(target, 72), true)
+            (truncate(target, transient_cap), true)
         } else {
-            (truncate(&self.status_toast, 84), false)
+            (truncate(&self.status_toast, transient_cap), false)
         };
 
         let mut hud = row![
@@ -1158,10 +967,16 @@ impl FolioApp {
 
         if !transient.is_empty() {
             hud = hud.push(
-                text(transient)
-                    .size(11.5)
-                    .wrapping(text::Wrapping::None)
-                    .color(kit::rgba_alpha(if is_accent { p.accent } else { p.muted_ink }, veil)),
+                container(
+                    text(transient)
+                        .size(11.5)
+                        .wrapping(text::Wrapping::None)
+                        .color(kit::rgba_alpha(
+                            if is_accent { p.accent } else { p.muted_ink },
+                            veil,
+                        )),
+                )
+                .clip(true),
             );
         }
 
@@ -1185,10 +1000,15 @@ impl FolioApp {
         }
 
         let inner_r = self.window_inner_radius();
+        let hud_pad = if resp.is_compact_width() {
+            [0, 10]
+        } else {
+            [0, 16]
+        };
         container(hud)
             .id(Id::new("status-hud"))
             .height(Length::Fixed(30.0))
-            .padding([0, 16])
+            .padding(hud_pad)
             .align_y(iced::alignment::Vertical::Center)
             .width(Length::Fill)
             .style(move |_| {

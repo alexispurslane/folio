@@ -22,10 +22,9 @@ use folio_core::{
     DocumentSnapshot, EditorSession, MeasuredHeightEntry,
 };
 use folio_typo::{
-    AlignmentMode, BULLET_INDENT_PX, CALLOUT_BLOCK_GAP_PX, CALLOUT_BOTTOM_PAD_PX,
-    CALLOUT_HEADER_H_PX, CALLOUT_PAD_X_PX, GlyphAtlas, MathLayoutEngine, NUMBERED_INDENT_PX,
-    ParagraphLayoutEngine, QUOTE_INDENT_PX, Rect, TypographyConfig, clamped_frame_typography,
-    effective_block_typography,
+    AlignmentMode, CALLOUT_BLOCK_GAP_PX, CALLOUT_BOTTOM_PAD_PX, CALLOUT_HEADER_H_PX,
+    CALLOUT_PAD_X_PX, GlyphAtlas, MathLayoutEngine, ParagraphLayoutEngine, Rect, TypographyConfig,
+    clamped_frame_typography, effective_block_typography, responsive_centered_margin_x,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
@@ -112,17 +111,10 @@ pub const DOCUMENT_TOP_PADDING_PX: f32 = 20.0;
 
 /// Returns the horizontal text indent and vertical top pad for a given `BlockData`.
 pub fn block_content_insets(data: &BlockData, focused: bool) -> (f32, f32) {
-    match data {
-        BlockData::BulletItem { .. } => (BULLET_INDENT_PX, 0.0),
-        BlockData::NumberedItem { .. } => (NUMBERED_INDENT_PX, 0.0),
-        BlockData::Quote { .. } => (QUOTE_INDENT_PX, 0.0),
-        BlockData::Callout { .. } => (CALLOUT_PAD_X_PX, CALLOUT_HEADER_H_PX),
-        BlockData::Code { .. } => (14.0, 14.0),
-        BlockData::Latex { .. } if focused => (14.0, 14.0),
-        BlockData::Table { .. } if focused => (14.0, 14.0),
-        _ => (0.0, 0.0),
-    }
+    prose::block_content_insets_for_measure(data, focused, f32::INFINITY)
 }
+
+pub(crate) use prose::block_content_insets_for_measure;
 
 /// Computes the centered, aspect-preserved display rectangle `(x, y, width, height)` in
 /// viewport logical pixels for an image with natural size `(nat_w, nat_h)`.
@@ -371,7 +363,7 @@ where
     }
     let scale = params.scale_factor.max(0.5);
     let frame_typo = clamped_frame_typography(&params.typo, params.viewport_width);
-    let margin_x = ((params.viewport_width - frame_typo.measure_px) * 0.5).max(48.0);
+    let margin_x = responsive_centered_margin_x(params.viewport_width, frame_typo.measure_px);
     let top_pad = DOCUMENT_TOP_PADDING_PX;
 
     let active_pos = doc.clamp_pos(cursor_state.cursor);
@@ -748,7 +740,7 @@ where
             BlockData::Script { kind, .. } => {
                 screenplay::script_block_insets(&self.frame_typo, *kind)
             }
-            _ => block_content_insets(data, is_active),
+            _ => block_content_insets_for_measure(data, is_active, self.frame_typo.measure_px),
         };
 
         let caret_visible = is_active

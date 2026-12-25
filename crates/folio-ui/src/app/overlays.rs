@@ -11,9 +11,8 @@ use super::margin_comments::{
 };
 use super::widgets::truncate;
 use super::{
-    AutocompleteRowSpec, AutocompleteState, BlockMenuState, BlockPickerMode, CitationEditorState,
-    ContextMenuState, ConvertToMetadataConfirmState, FolioApp, InsertPickerState,
-    KillRingPickerState, Message,
+    AutocompleteRowSpec, AutocompleteState, BlockMenuState, BlockPickerMode, ContextMenuState,
+    ConvertToMetadataConfirmState, FolioApp, InsertPickerState, KillRingPickerState, Message,
 };
 use crate::block_picker::{
     BLOCK_MENU_SEARCH_ID, BlockPickerGridEntry, BlockPickerGroup, INSERT_PICKER_SEARCH_ID,
@@ -25,7 +24,7 @@ use crate::kit;
 use crate::popover_dropdown::{PopoverDropdown, PopoverOption, PopoverTriggerConfig};
 use crate::render_list::VisibleCitationRect;
 use crate::workspace::{DocId, PaneId};
-use folio_cite::{BookmarkCitation, CitationKind};
+use folio_cite::BookmarkCitation;
 use folio_core::{BlockFlagKind, BlockFlags, BlockType, CalloutKind, KeymapMode};
 use folio_spell::{ScriptLintKind, SpellIssueKind};
 use iced::widget::{
@@ -195,203 +194,6 @@ fn push_ranked_block_rows<'a>(
 }
 
 impl FolioApp {
-    pub(super) fn view_citation_editor_modal<'a>(
-        &'a self,
-        ed: &'a CitationEditorState,
-    ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
-        let enrich_label = if ed.enriching {
-            "Fetching DOI / URL…"
-        } else {
-            "Enrich from DOI / URL"
-        };
-
-        let body = column![
-            row![
-                column![
-                    text(format!("Edit citation @{}", ed.cite_key))
-                        .size(15.0)
-                        .color(kit::rgba(p.ink)),
-                    text(truncate(&ed.url, 68))
-                        .size(11.0)
-                        .color(kit::rgba(p.muted_ink)),
-                ]
-                .spacing(2),
-                space::horizontal(),
-                kit::subtle_button("Close", Message::CloseCitationEditor, p),
-            ]
-            .align_y(Alignment::Center),
-            kit::hairline_h(p.border),
-            self.view_citation_editor_fields(ed),
-            kit::hairline_h(p.border),
-            row![
-                kit::subtle_button(enrich_label, Message::EnrichFromEditor, p),
-                space::horizontal(),
-                kit::secondary_button("Cancel", Message::CloseCitationEditor, p),
-                kit::primary_button("Save changes", Message::SaveCitationEditor, p),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        ]
-        .spacing(10);
-
-        let card = container(body)
-            .width(Length::Fixed(580.0))
-            .padding(20)
-            .style(move |_| kit::elevated_popover_surface(p));
-
-        crate::motion_widgets::modal_dialog_animated(
-            card,
-            self.window_outer_radius(),
-            0.24,
-            self.motion.modal_appear.value(),
-            Message::CloseCitationEditor,
-        )
-    }
-
-    fn view_citation_editor_fields<'a>(
-        &'a self,
-        ed: &'a CitationEditorState,
-    ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
-        let kinds = CitationKind::all();
-
-        let title_field = kit::labeled_field(
-            "Title",
-            kit::text_field(
-                "Article, paper, book, or page title",
-                &ed.title,
-                Message::EditorTitleChanged,
-                p,
-            )
-            .id(Id::new("citation-editor-title"))
-            .on_submit(Message::SaveCitationEditor),
-            p,
-        );
-
-        let authors_field = kit::labeled_field(
-            "Authors (separate multiple with ;)",
-            kit::text_field(
-                "Knuth, Donald E.; Plass, Michael F.",
-                &ed.authors,
-                Message::EditorAuthorsChanged,
-                p,
-            )
-            .on_submit(Message::SaveCitationEditor),
-            p,
-        );
-
-        let type_and_dates: Element<'a, Message> = row![
-            container(kit::labeled_field(
-                "Source type",
-                kit::dropdown(
-                    kinds,
-                    Some(ed.entry_type),
-                    Message::EditorEntryTypeSelected,
-                    p,
-                ),
-                p,
-            ))
-            .width(Length::FillPortion(5)),
-            container(kit::labeled_field(
-                "Published date",
-                kit::text_field("YYYY-MM-DD", &ed.date, Message::EditorDateChanged, p)
-                    .on_submit(Message::SaveCitationEditor),
-                p,
-            ))
-            .width(Length::FillPortion(4)),
-            container(kit::labeled_field(
-                "Accessed date",
-                kit::text_field(
-                    "YYYY-MM-DD",
-                    &ed.accessed_at,
-                    Message::EditorAccessedChanged,
-                    p,
-                )
-                .on_submit(Message::SaveCitationEditor),
-                p,
-            ))
-            .width(Length::FillPortion(4)),
-        ]
-        .spacing(8)
-        .into();
-
-        let container_and_pub: Element<'a, Message> = row![
-            container(kit::labeled_field(
-                "Journal / Proceedings / Book",
-                kit::text_field(
-                    "Container title (optional)",
-                    &ed.container_title,
-                    Message::EditorContainerChanged,
-                    p,
-                )
-                .on_submit(Message::SaveCitationEditor),
-                p,
-            ))
-            .width(Length::FillPortion(6)),
-            container(kit::labeled_field(
-                "Publisher / Site",
-                kit::text_field(
-                    "Publisher or site name",
-                    &ed.publisher,
-                    Message::EditorPublisherChanged,
-                    p,
-                )
-                .on_submit(Message::SaveCitationEditor),
-                p,
-            ))
-            .width(Length::FillPortion(5)),
-        ]
-        .spacing(8)
-        .into();
-
-        let locator_and_doi: Element<'a, Message> = row![
-            container(kit::labeled_field(
-                "Volume",
-                kit::text_field("42", &ed.volume, Message::EditorVolumeChanged, p)
-                    .on_submit(Message::SaveCitationEditor),
-                p,
-            ))
-            .width(Length::FillPortion(2)),
-            container(kit::labeled_field(
-                "Issue",
-                kit::text_field("3", &ed.issue, Message::EditorIssueChanged, p)
-                    .on_submit(Message::SaveCitationEditor),
-                p,
-            ))
-            .width(Length::FillPortion(2)),
-            container(kit::labeled_field(
-                "Pages",
-                kit::text_field("112-128", &ed.pages, Message::EditorPagesChanged, p)
-                    .on_submit(Message::SaveCitationEditor),
-                p,
-            ))
-            .width(Length::FillPortion(3)),
-            container(kit::labeled_field(
-                "DOI",
-                kit::text_field("10.1145/...", &ed.doi, Message::EditorDoiChanged, p)
-                    .on_submit(Message::SaveCitationEditor),
-                p,
-            ))
-            .width(Length::FillPortion(5)),
-        ]
-        .spacing(8)
-        .into();
-
-        let work_section = kit::topic_section(
-            "Work",
-            kit::grouped_card(vec![title_field, authors_field, type_and_dates], p),
-            p,
-        );
-        let pub_section = kit::topic_section(
-            "Publication",
-            kit::grouped_card(vec![container_and_pub, locator_and_doi], p),
-            p,
-        );
-
-        column![work_section, pub_section].spacing(14).into()
-    }
-
     pub(super) fn view_citation_hover_card<'a>(
         &'a self,
         doc_id: DocId,
@@ -661,23 +463,39 @@ impl FolioApp {
                 p,
             ),
         );
-        let content = row![
+        let resp = self.responsive_metrics();
+        let phone = resp.is_phone_width();
+        let prompt_txt = if phone {
+            text(prompt).size(12.0).color(kit::rgba(p.ink))
+        } else {
             text(prompt)
                 .size(12.0)
                 .wrapping(text::Wrapping::None)
-                .color(kit::rgba(p.ink)),
-            yes_btn,
-            no_btn,
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
+                .color(kit::rgba(p.ink))
+        };
+        let content: Element<'_, Message> = if phone {
+            column![
+                prompt_txt,
+                row![space::horizontal(), yes_btn, no_btn]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+            ]
+            .spacing(6)
+            .into()
+        } else {
+            row![prompt_txt, yes_btn, no_btn]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .into()
+        };
 
+        let est_w = resp.clamp_popover_width(340.0);
         let card = container(content)
             .id(Id::new(CONVERT_METADATA_CONFIRM_POPUP_ID))
+            .max_width(est_w)
             .padding([5, 8])
             .style(move |_| kit::elevated_popover_surface(p));
 
-        let est_w = 340.0_f32;
         let px = (state.anchor_x - est_w * 0.5).max(kit::POPOVER_MARGIN_PX);
         let py = state.anchor_y + 10.0;
 
@@ -701,6 +519,13 @@ pub const BLOCK_MENU_DUAL_DIALOGUE_TOGGLE_ID: &str = "block-menu-dual-dialogue-t
 pub(super) const BLOCK_MENU_SUBMENU_W: f32 = 148.0;
 pub(super) const BLOCK_MENU_SUBMENU_GAP: f32 = 4.0;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BlockMenuSubmenuPlacement {
+    Right,
+    Left,
+    Inline,
+}
+
 pub(super) struct BlockMenuViewSummary {
     pub selected_count: usize,
     pub uniform_type: Option<BlockType>,
@@ -709,7 +534,7 @@ pub(super) struct BlockMenuViewSummary {
     pub show_dual_dialogue: bool,
     pub dual_dialogue_active: bool,
     pub menu_w: f32,
-    pub submenu_on_left: bool,
+    pub submenu_placement: BlockMenuSubmenuPlacement,
 }
 
 fn flag_menu_meta(kind: BlockFlagKind) -> (usize, &'static str, &'static str, &'static str, f32) {
@@ -767,14 +592,15 @@ impl FolioApp {
         summary: BlockMenuViewSummary,
     ) -> Element<'a, Message> {
         let p = self.settings.theme.palette();
+        let resp = self.responsive_metrics();
         let BlockMenuViewSummary {
             selected_count,
             uniform_type,
-            flags,
             menu_w,
-            submenu_on_left,
+            submenu_placement,
             ..
         } = summary;
+        let inline_sub = submenu_placement == BlockMenuSubmenuPlacement::Inline;
 
         let mut col = column![].spacing(6);
         if selected_count > 1 {
@@ -793,26 +619,85 @@ impl FolioApp {
             col = col.push(kit::hairline_h(p.border));
         }
 
-        let flag_submenu_row = |kind: BlockFlagKind, trigger_id: &'static str| {
-            let flag = BlockFlags::from_kind(kind);
-            let is_marked = flags.contains(flag);
-            let dot_col = p.primary_flag_accent(flag);
-            kit::menu_submenu_row(
-                kit::MenuSubmenuRowSpec {
-                    id: Some(trigger_id),
-                    leading: Some(flag_dot(dot_col)),
-                    label: kind.display_label(),
-                    trailing: if is_marked { "✓" } else { "" },
-                    active: menu.open_submenu == Some(kind),
-                    on_hover: Message::HoverBlockMenuSubmenu(Some(kind)),
-                    on_press: Message::HoverBlockMenuSubmenu(Some(kind)),
-                },
-                p,
-            )
-        };
-
         let is_sole_metadata =
             selected_count == 1 && uniform_type == Some(BlockType::DocumentMetadata);
+        let pane_id = menu.pane_id;
+        let block_idx = menu.block_idx;
+        col = col.push(self.build_block_menu_actions_column(
+            menu,
+            &summary,
+            is_sole_metadata,
+            inline_sub,
+        ));
+        if !is_sole_metadata {
+            let candidates = self.active_block_picker_candidates(pane_id, false);
+            let selector = self.view_block_selector(BlockSelectorSpec {
+                header_label: std::borrow::Cow::Borrowed("Turn into"),
+                placeholder: "Filter block types…",
+                search_id: BLOCK_MENU_SEARCH_ID,
+                query: &menu.query,
+                selected: menu.selected,
+                candidates: &candidates,
+                uniform_type,
+                on_pick: move |bt| Message::BlockMenuConvert(pane_id, block_idx, bt),
+            });
+            let selector_el: Element<'_, Message> = if inline_sub {
+                selector
+            } else {
+                mouse_area(selector)
+                    .on_enter(Message::HoverBlockMenuSubmenu(None))
+                    .into()
+            };
+            col = col.push(kit::hairline_h(p.border)).push(selector_el);
+        }
+
+        if selected_count == 1 && menu.query.trim().is_empty() {
+            col = col.push(kit::hairline_h(p.border)).push(
+                text("Hold Shift + click handles to select more")
+                    .size(10.0)
+                    .color(kit::rgba(p.muted_ink)),
+            );
+        }
+
+        let max_menu_h = resp.clamp_popover_height(620.0, 24.0);
+        let primary_card: Element<'a, Message> = opaque(
+            container(scrollable(col).height(Length::Shrink))
+                .width(Length::Fixed(menu_w))
+                .max_height(max_menu_h)
+                .padding(8)
+                .style(move |_| kit::elevated_popover_surface(p)),
+        );
+
+        let Some(sub_kind) = menu.open_submenu else {
+            return primary_card;
+        };
+        if inline_sub {
+            return primary_card;
+        }
+        let sub_card = self.view_block_menu_submenu(menu, sub_kind, summary);
+        if submenu_placement == BlockMenuSubmenuPlacement::Left {
+            row![sub_card, primary_card]
+                .spacing(BLOCK_MENU_SUBMENU_GAP)
+                .align_y(Alignment::Start)
+                .into()
+        } else {
+            row![primary_card, sub_card]
+                .spacing(BLOCK_MENU_SUBMENU_GAP)
+                .align_y(Alignment::Start)
+                .into()
+        }
+    }
+
+    fn build_block_menu_actions_column<'a>(
+        &'a self,
+        menu: &'a BlockMenuState,
+        summary: &BlockMenuViewSummary,
+        is_sole_metadata: bool,
+        inline_sub: bool,
+    ) -> Element<'a, Message> {
+        let p = self.settings.theme.palette();
+        let flags = summary.flags;
+        let clear_hover = (!inline_sub).then_some(Message::HoverBlockMenuSubmenu(None));
         let mut actions_col = column![].spacing(2);
         if !is_sole_metadata {
             actions_col = actions_col.push(kit::menu_action_row(
@@ -823,7 +708,7 @@ impl FolioApp {
                     trailing: "",
                     text_color: None,
                     on_press: Some(Message::BlockMenuDuplicate(menu.pane_id, menu.block_idx)),
-                    on_hover: Some(Message::HoverBlockMenuSubmenu(None)),
+                    on_hover: clear_hover.clone(),
                 },
                 p,
             ));
@@ -837,7 +722,7 @@ impl FolioApp {
                     trailing: "",
                     text_color: Some(p.spell_error),
                     on_press: Some(Message::BlockMenuDelete(menu.pane_id, menu.block_idx)),
-                    on_hover: Some(Message::HoverBlockMenuSubmenu(None)),
+                    on_hover: clear_hover.clone(),
                 },
                 p,
             ))
@@ -851,87 +736,69 @@ impl FolioApp {
                     trailing: if summary.dual_dialogue_active { "✓" } else { "" },
                     text_color: None,
                     on_press: Some(Message::ToggleDualDialogue(menu.block_idx)),
-                    on_hover: Some(Message::HoverBlockMenuSubmenu(None)),
+                    on_hover: clear_hover,
                 },
                 p,
             ));
         }
         for kind in BlockFlagKind::ALL {
             let (_, trigger_id, _, _, _) = flag_menu_meta(kind);
-            actions_col = actions_col.push(flag_submenu_row(kind, trigger_id));
+            let flag = BlockFlags::from_kind(kind);
+            let is_open = menu.open_submenu == Some(kind);
+            actions_col = actions_col.push(kit::menu_submenu_row(
+                kit::MenuSubmenuRowSpec {
+                    id: Some(trigger_id),
+                    leading: Some(flag_dot(p.primary_flag_accent(flag))),
+                    label: kind.display_label(),
+                    trailing: if flags.contains(flag) { "✓" } else { "" },
+                    active: is_open,
+                    on_hover: if inline_sub {
+                        Message::HoverBlockMenuSubmenu(menu.open_submenu)
+                    } else {
+                        Message::HoverBlockMenuSubmenu(Some(kind))
+                    },
+                    on_press: Message::HoverBlockMenuSubmenu(if inline_sub && is_open {
+                        None
+                    } else {
+                        Some(kind)
+                    }),
+                },
+                p,
+            ));
+            if inline_sub && is_open {
+                actions_col = actions_col.push(
+                    container(self.build_block_menu_flag_actions(menu, kind, summary))
+                        .padding(Padding {
+                            top: 2.0,
+                            right: 4.0,
+                            bottom: 2.0,
+                            left: 16.0,
+                        })
+                        .width(Length::Fill),
+                );
+            }
         }
-
-        let pane_id = menu.pane_id;
-        let block_idx = menu.block_idx;
-        col = col.push(actions_col);
-        if !is_sole_metadata {
-            let candidates = self.active_block_picker_candidates(pane_id, false);
-            let selector = mouse_area(self.view_block_selector(BlockSelectorSpec {
-                header_label: std::borrow::Cow::Borrowed("Turn into"),
-                placeholder: "Filter block types…",
-                search_id: BLOCK_MENU_SEARCH_ID,
-                query: &menu.query,
-                selected: menu.selected,
-                candidates: &candidates,
-                uniform_type,
-                on_pick: move |bt| Message::BlockMenuConvert(pane_id, block_idx, bt),
-            }))
-            .on_enter(Message::HoverBlockMenuSubmenu(None));
-            col = col.push(kit::hairline_h(p.border)).push(selector);
-        }
-
-        if selected_count == 1 && menu.query.trim().is_empty() {
-            col = col.push(kit::hairline_h(p.border)).push(
-                text("Hold Shift + click handles to select more")
-                    .size(10.0)
-                    .color(kit::rgba(p.muted_ink)),
-            );
-        }
-
-        let primary_card: Element<'a, Message> = opaque(
-            container(col)
-                .width(Length::Fixed(menu_w))
-                .padding(8)
-                .style(move |_| kit::elevated_popover_surface(p)),
-        );
-
-        let Some(sub_kind) = menu.open_submenu else {
-            return primary_card;
-        };
-        let sub_card = self.view_block_menu_submenu(menu, sub_kind, summary);
-        if submenu_on_left {
-            row![sub_card, primary_card]
-                .spacing(BLOCK_MENU_SUBMENU_GAP)
-                .align_y(Alignment::Start)
-                .into()
-        } else {
-            row![primary_card, sub_card]
-                .spacing(BLOCK_MENU_SUBMENU_GAP)
-                .align_y(Alignment::Start)
-                .into()
-        }
+        actions_col.into()
     }
 
-    fn view_block_menu_submenu<'a>(
+    fn build_block_menu_flag_actions<'a>(
         &'a self,
         menu: &'a BlockMenuState,
         sub_kind: BlockFlagKind,
-        summary: BlockMenuViewSummary,
+        summary: &BlockMenuViewSummary,
     ) -> Element<'a, Message> {
         let p = self.settings.theme.palette();
         let pane_id = menu.pane_id;
         let block_idx = menu.block_idx;
         let flag = BlockFlags::from_kind(sub_kind);
-        let (slot, _, toggle_id, note_id, row_offset_y) = flag_menu_meta(sub_kind);
+        let (slot, _, toggle_id, note_id, _) = flag_menu_meta(sub_kind);
         let note_count = summary.comment_counts[slot];
-        let dual_shift = if summary.show_dual_dialogue { 28.0 } else { 0.0 };
-        let multi_shift = if summary.selected_count > 1 { 28.0 } else { 0.0 };
         let count_label = if note_count > 0 {
             note_count.to_string()
         } else {
             String::new()
         };
-        let sub_col = column![
+        column![
             kit::menu_action_row(
                 kit::MenuActionRowSpec {
                     id: Some(toggle_id),
@@ -966,7 +833,26 @@ impl FolioApp {
                 p,
             ),
         ]
-        .spacing(2);
+        .spacing(2)
+        .into()
+    }
+
+    fn view_block_menu_submenu<'a>(
+        &'a self,
+        menu: &'a BlockMenuState,
+        sub_kind: BlockFlagKind,
+        summary: BlockMenuViewSummary,
+    ) -> Element<'a, Message> {
+        let p = self.settings.theme.palette();
+        let (_, _, _, _, row_offset_y) = flag_menu_meta(sub_kind);
+        let dual_shift = if summary.show_dual_dialogue { 28.0 } else { 0.0 };
+        let multi_shift = if summary.selected_count > 1 { 28.0 } else { 0.0 };
+        let top_pad = if self.responsive_metrics().is_short_height() {
+            0.0
+        } else {
+            row_offset_y + dual_shift + multi_shift
+        };
+        let sub_col = self.build_block_menu_flag_actions(menu, sub_kind, &summary);
         container(opaque(
             container(sub_col)
                 .width(Length::Fixed(BLOCK_MENU_SUBMENU_W))
@@ -974,7 +860,7 @@ impl FolioApp {
                 .style(move |_| kit::elevated_popover_surface(p)),
         ))
         .padding(Padding {
-            top: row_offset_y + dual_shift + multi_shift,
+            top: top_pad,
             right: 0.0,
             bottom: 0.0,
             left: 0.0,
@@ -1104,8 +990,10 @@ impl FolioApp {
                 Some(Message::ContextInsertCitation),
             ));
 
-        container(items)
-            .width(Length::Fixed(232.0))
+        let resp = self.responsive_metrics();
+        container(scrollable(items).height(Length::Shrink))
+            .width(Length::Fixed(resp.clamp_popover_width(232.0)))
+            .max_height(resp.clamp_popover_height(520.0, 24.0))
             .padding(6)
             .style(move |_| kit::elevated_popover_surface(p))
             .into()
@@ -1133,24 +1021,26 @@ impl FolioApp {
             _ => "",
         };
         let p = self.settings.theme.palette();
-        let query_preview = truncate(query, 34);
+        let resp = self.responsive_metrics();
+        let query_preview = truncate(query, if resp.is_phone_width() { 22 } else { 34 });
 
-        let mut list = column![
-            row![
-                text(format!("Cite: [@{query_preview}"))
-                    .size(11.0)
-                    .color(kit::rgba(p.muted_ink)),
-                space::horizontal(),
+        let mut header_row = row![
+            text(format!("Cite: [@{query_preview}"))
+                .size(11.0)
+                .color(kit::rgba(p.muted_ink)),
+            space::horizontal(),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if !resp.is_phone_width() {
+            header_row = header_row.push(
                 text("Tab / Enter to insert")
                     .size(10.0)
                     .wrapping(text::Wrapping::None)
                     .color(kit::rgba(p.muted_ink)),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-            kit::hairline_h(p.border),
-        ]
-        .spacing(4);
+            );
+        }
+        let mut list = column![header_row, kit::hairline_h(p.border)].spacing(4);
 
         let mut rows: Vec<(usize, AutocompleteRowSpec<'_>)> = Vec::with_capacity(ac.total_items());
         if let Some(manual) = manual_link {
@@ -1212,9 +1102,10 @@ impl FolioApp {
             }
         }
 
-        container(list)
+        container(scrollable(list).height(Length::Shrink))
             .id(Id::new(super::AUTOCOMPLETE_POPUP_ID))
-            .width(Length::Fixed(460.0))
+            .width(Length::Fixed(resp.clamp_popover_width(460.0)))
+            .max_height(resp.clamp_popover_height(360.0, 48.0))
             .padding(8)
             .style(move |_| kit::elevated_popover_surface(p))
             .into()
@@ -1323,24 +1214,37 @@ impl FolioApp {
             }
         }
 
+        let resp = self.responsive_metrics();
+        let card_w = resp.clamp_popover_width(540.0);
+        let pad = if resp.is_phone_width() || resp.is_short_height() {
+            10
+        } else {
+            14
+        };
+        let list_h = (resp.window_size.height - 150.0).clamp(80.0, 280.0);
+        let heading = if resp.is_phone_width() {
+            "Emacs Kill Ring"
+        } else {
+            "Emacs Kill Ring (C-c y / M-y)"
+        };
+
         let modal = container(
             column![
                 row![
-                    text("Emacs Kill Ring (C-c y / M-y)")
-                        .size(13.0)
-                        .color(kit::rgba(p.accent)),
+                    text(heading).size(13.0).color(kit::rgba(p.accent)),
                     space::horizontal(),
                     kit::subtle_button("Close", Message::CloseKillRingPicker, p),
                 ]
                 .align_y(Alignment::Center),
                 input,
                 kit::hairline_h(p.border),
-                scrollable(list).height(Length::Fixed(280.0)),
+                scrollable(list).height(Length::Fixed(list_h)),
             ]
             .spacing(8),
         )
-        .width(Length::Fixed(540.0))
-        .padding(14)
+        .id(Id::new(super::KILL_RING_MODAL_ID))
+        .width(Length::Fixed(card_w))
+        .padding(pad)
         .style(move |_| kit::elevated_popover_surface(p));
 
         crate::motion_widgets::modal_dialog_animated(

@@ -123,7 +123,7 @@ pub fn script_block_typography(
     frame_typo: &TypographyConfig,
     kind: ScriptElementKind,
 ) -> (TypographyConfig, ScreenplayBlockMetrics) {
-    let (left_frac, right_frac, right_align) = match kind {
+    let (base_left, base_right, right_align) = match kind {
         ScriptElementKind::SceneHeading
         | ScriptElementKind::Action
         | ScriptElementKind::Shot => (0.00_f32, 0.00_f32, false),
@@ -133,8 +133,19 @@ pub fn script_block_typography(
         ScriptElementKind::Transition => (0.00, 0.00, true),
     };
 
-    let measure_px =
-        (frame_typo.measure_px * (1.0 - left_frac - right_frac)).max(MIN_SCRIPT_MEASURE_PX);
+    let indent_scale = if frame_typo.measure_px < 340.0 {
+        ((frame_typo.measure_px - 180.0) / (340.0 - 180.0)).clamp(0.60, 1.0)
+    } else {
+        1.0
+    };
+    let left_frac = base_left * indent_scale;
+    let right_frac = base_right * indent_scale;
+    let max_indent = (frame_typo.measure_px - MIN_SCRIPT_MEASURE_PX).max(0.0);
+    let left_indent_px = (frame_typo.measure_px * left_frac).min(max_indent);
+    let avail_after_left = (frame_typo.measure_px - left_indent_px).max(MIN_SCRIPT_MEASURE_PX);
+    let measure_px = (frame_typo.measure_px * (1.0 - left_frac - right_frac))
+        .max(MIN_SCRIPT_MEASURE_PX)
+        .min(avail_after_left);
     let line_h = (frame_typo.font_size_px * SCREENPLAY_LINE_HEIGHT_MULT).max(12.0);
     let (top_lines, bottom_lines) = script_vertical_spacing_lines(kind);
 
@@ -142,7 +153,7 @@ pub fn script_block_typography(
     let metrics = ScreenplayBlockMetrics {
         left_frac,
         right_frac,
-        left_indent_px: frame_typo.measure_px * left_frac,
+        left_indent_px,
         right_indent_px: frame_typo.measure_px * right_frac,
         top_spacing_px: top_lines * line_h,
         bottom_spacing_px: bottom_lines * line_h,
@@ -160,7 +171,12 @@ pub fn dual_dialogue_column_typography(
     kind: ScriptElementKind,
 ) -> (TypographyConfig, DualColumnMetrics) {
     let column_gap_px = (frame_typo.measure_px * 0.04).clamp(14.0, 28.0);
-    let column_width_px = ((frame_typo.measure_px - column_gap_px) * 0.5).max(MIN_SCRIPT_MEASURE_PX);
+    let half_avail = ((frame_typo.measure_px - column_gap_px) * 0.5).max(MIN_DUAL_INNER_MEASURE_PX);
+    let column_width_px = if frame_typo.measure_px >= 340.0 {
+        half_avail.max(MIN_SCRIPT_MEASURE_PX)
+    } else {
+        half_avail
+    };
     let (inner_left_px, raw_inner_w) = match kind {
         ScriptElementKind::Character => (column_width_px * 0.22, column_width_px * 0.78),
         ScriptElementKind::Parenthetical => (column_width_px * 0.12, column_width_px * 0.76),

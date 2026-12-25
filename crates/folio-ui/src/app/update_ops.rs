@@ -694,6 +694,11 @@ impl FolioApp {
     /// Calm bottom-right anchored popover opened from the subtle status-bar update icon.
     pub(super) fn view_update_popover(&self) -> Element<'_, Message> {
         let p = self.settings.theme.palette();
+        let resp = self.responsive_metrics();
+        let card_w = resp.clamp_popover_width(308.0);
+        let max_card_h = (resp.window_size.height - 42.0).max(150.0);
+        let side_pad = if resp.is_phone_width() { 8.0 } else { 16.0 };
+        let bar_w = (card_w - 28.0).clamp(120.0, 280.0);
         let current_ver = self
             .app_update
             .config
@@ -701,7 +706,7 @@ impl FolioApp {
             .map(|c| c.current_version.to_string())
             .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
 
-        let (heading, body_el, footer_el) = self.build_update_popover_parts(&current_ver, p);
+        let (heading, body_el, footer_el) = self.build_update_popover_parts(&current_ver, bar_w, p);
 
         let header = row![
             icons::icon_svg(icons::CIRCLE_ARROW_UP_SVG, 14.0, kit::rgba(p.accent)),
@@ -724,14 +729,20 @@ impl FolioApp {
                 column![
                     container(header).padding([8, 12]),
                     kit::hairline_h(p.border),
-                    container(body_el).padding([10, 12]),
+                    container(
+                        iced::widget::scrollable(container(body_el).padding([10, 12]))
+                            .height(Length::Shrink),
+                    )
+                    .width(Length::Fill)
+                    .max_height((max_card_h - 88.0).max(60.0)),
                     kit::hairline_h(p.border),
                     container(footer_el).padding([8, 12]),
                 ]
                 .width(Length::Fill),
             )
             .id(Id::new(UPDATE_POPOVER_ID))
-            .width(Length::Fixed(308.0))
+            .width(Length::Fixed(card_w))
+            .max_height(max_card_h)
             .style(move |_| kit::elevated_popover_surface(p)),
         );
 
@@ -748,10 +759,10 @@ impl FolioApp {
             .align_x(iced::alignment::Horizontal::Right)
             .align_y(iced::alignment::Vertical::Bottom)
             .padding(Padding {
-                top: 0.0,
-                right: 16.0,
+                top: 8.0,
+                right: side_pad,
                 bottom: 34.0,
-                left: 16.0,
+                left: side_pad,
             });
 
         stack![backdrop, anchored].into()
@@ -818,6 +829,7 @@ impl FolioApp {
     fn build_update_popover_parts<'a>(
         &'a self,
         current_ver: &str,
+        bar_w: f32,
         p: ThemePalette,
     ) -> (&'static str, Element<'a, Message>, Element<'a, Message>) {
         match &self.app_update.phase {
@@ -844,7 +856,7 @@ impl FolioApp {
                     text(format!("Downloading Folio {}…", info.tag_name))
                         .size(12.0)
                         .color(kit::rgba(p.ink)),
-                    kit::progress_bar(ratio, 280.0, 4.0, p),
+                    kit::progress_bar(ratio, bar_w, 4.0, p),
                     text(status_line).size(11.0).color(kit::rgba(p.muted_ink)),
                 ]
                 .spacing(6);
@@ -933,51 +945,60 @@ impl FolioApp {
             .map(|c| c.current_version.to_string())
             .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
 
+        let stacked = self.settings_stack_rows();
         let (intro, rows): (&str, Vec<Element<'_, Message>>) = if !self.app_update.is_appimage() {
-            let row_el = row![
-                column![
-                    text(format!("Folio v{current_ver}"))
-                        .size(12.5)
-                        .font(kit::ui_font_semibold())
-                        .color(kit::rgba(p.ink)),
-                    text("Automatic updates are managed outside Folio for this installation.")
-                        .size(11.0)
-                        .color(kit::rgba(p.muted_ink)),
-                ]
-                .spacing(3)
-                .width(Length::Fill),
-                kit::secondary_button(
-                    "GitHub Releases",
-                    Message::Update(UpdateAction::OpenReleasePage),
-                    p,
-                ),
+            let info = column![
+                text(format!("Folio v{current_ver}"))
+                    .size(12.5)
+                    .font(kit::ui_font_semibold())
+                    .color(kit::rgba(p.ink)),
+                text("Automatic updates are managed outside Folio for this installation.")
+                    .size(11.0)
+                    .color(kit::rgba(p.muted_ink)),
             ]
-            .spacing(12)
-            .align_y(Alignment::Center)
-            .into();
+            .spacing(3)
+            .width(Length::Fill);
+            let btn = kit::secondary_button(
+                "GitHub Releases",
+                Message::Update(UpdateAction::OpenReleasePage),
+                p,
+            );
+            let row_el: Element<'_, Message> = if stacked {
+                column![info, btn].spacing(8).width(Length::Fill).into()
+            } else {
+                row![info, btn]
+                    .spacing(12)
+                    .align_y(Alignment::Center)
+                    .into()
+            };
             (
                 "Automatic in-place updates apply to Linux AppImage builds. Packages installed through Nix, Homebrew, or your distribution update through their package manager.",
                 vec![row_el],
             )
         } else {
             let (status_text, is_error, action_btn) = self.settings_update_status(p);
-            let status_row: Element<'_, Message> = row![
-                column![
-                    text(format!("Folio v{current_ver}"))
-                        .size(12.5)
-                        .font(kit::ui_font_semibold())
-                        .color(kit::rgba(p.ink)),
-                    text(status_text)
-                        .size(11.0)
-                        .color(kit::rgba(if is_error { p.spell_error } else { p.muted_ink })),
-                ]
-                .spacing(3)
-                .width(Length::Fill),
-                action_btn,
+            let info = column![
+                text(format!("Folio v{current_ver}"))
+                    .size(12.5)
+                    .font(kit::ui_font_semibold())
+                    .color(kit::rgba(p.ink)),
+                text(status_text)
+                    .size(11.0)
+                    .color(kit::rgba(if is_error { p.spell_error } else { p.muted_ink })),
             ]
-            .spacing(12)
-            .align_y(Alignment::Center)
-            .into();
+            .spacing(3)
+            .width(Length::Fill);
+            let status_row: Element<'_, Message> = if stacked {
+                column![info, action_btn]
+                    .spacing(8)
+                    .width(Length::Fill)
+                    .into()
+            } else {
+                row![info, action_btn]
+                    .spacing(12)
+                    .align_y(Alignment::Center)
+                    .into()
+            };
 
             let toggle_row: Element<'_, Message> = column![
                 kit::with_id(

@@ -109,7 +109,8 @@ impl FolioApp {
             | Message::WindowMinimize
             | Message::WindowToggleMaximize
             | Message::WindowMaximizedQueried(_, _)
-            | Message::WindowOpened(_)
+            | Message::WindowOpened(_, _)
+            | Message::WindowResized(_)
             | Message::WindowScaleFactorObserved(_)
             | Message::WindowSystemMenu
             | Message::WindowClose => self.update_window(message),
@@ -196,6 +197,7 @@ impl FolioApp {
             | Message::ToggleRightPanel
             | Message::SelectRightDrawer(_)
             | Message::ToggleDrawer(_)
+            | Message::DismissOverlaySidebars
             | Message::JumpToBlock(_)
             | Message::BookmarksQueryChanged(_)
             | Message::BookmarksPageStep(_)
@@ -730,8 +732,13 @@ impl FolioApp {
 
     pub(super) fn query_initial_window_scale_task() -> Task<Message> {
         window::oldest().then(|id| {
-            id.map(|w| window::scale_factor(w).map(Message::WindowScaleFactorObserved))
-                .unwrap_or_else(Task::none)
+            id.map(|w| {
+                Task::batch([
+                    window::scale_factor(w).map(Message::WindowScaleFactorObserved),
+                    window::size(w).map(Message::WindowResized),
+                ])
+            })
+            .unwrap_or_else(Task::none)
         })
     }
 
@@ -769,9 +776,12 @@ impl FolioApp {
                 self.chrome.window_maximized = target;
                 window::maximize(id, target)
             }
-            Message::WindowOpened(id) => {
-                window::scale_factor(id).map(Message::WindowScaleFactorObserved)
-            }
+            Message::WindowOpened(id, size) => Task::batch([
+                self.handle_window_resized(size),
+                window::scale_factor(id).map(Message::WindowScaleFactorObserved),
+                window::size(id).map(Message::WindowResized),
+            ]),
+            Message::WindowResized(size) => self.handle_window_resized(size),
             Message::WindowScaleFactorObserved(scale) => {
                 if scale.is_finite() && scale > 0.0 {
                     self.services
@@ -1361,6 +1371,10 @@ impl FolioApp {
             Message::ToggleOutline => {
                 self.overlay.close_file_menu();
                 self.settings.panels.outline_open = !self.settings.panels.outline_open;
+                if self.settings.panels.outline_open {
+                    self.chrome.last_overlay_drawer_side =
+                        crate::responsive::OverlayDrawerSide::Left;
+                }
                 self.persist_settings();
                 self.sync_search_highlights();
                 if self.settings.panels.outline_open {
@@ -1373,6 +1387,7 @@ impl FolioApp {
                 self.overlay.close_file_menu();
                 self.settings.panels.outline_open = true;
                 self.settings.left_drawer_tab = drawer;
+                self.chrome.last_overlay_drawer_side = crate::responsive::OverlayDrawerSide::Left;
                 self.persist_settings();
                 self.sync_search_highlights();
                 self.on_left_drawer_activated(drawer)
@@ -1387,6 +1402,7 @@ impl FolioApp {
                 }
                 self.settings.panels.outline_open = true;
                 self.settings.left_drawer_tab = drawer;
+                self.chrome.last_overlay_drawer_side = crate::responsive::OverlayDrawerSide::Left;
                 self.persist_settings();
                 self.sync_search_highlights();
                 self.on_left_drawer_activated(drawer)
@@ -1405,6 +1421,10 @@ impl FolioApp {
             Message::ToggleRightPanel => {
                 self.overlay.close_file_menu();
                 self.settings.panels.right_panel_open = !self.settings.panels.right_panel_open;
+                if self.settings.panels.right_panel_open {
+                    self.chrome.last_overlay_drawer_side =
+                        crate::responsive::OverlayDrawerSide::Right;
+                }
                 self.persist_settings();
                 if self.settings.panels.right_panel_open {
                     return self.on_right_drawer_activated(self.settings.right_drawer_tab);
@@ -1415,6 +1435,7 @@ impl FolioApp {
                 self.overlay.close_file_menu();
                 self.settings.panels.right_panel_open = true;
                 self.settings.right_drawer_tab = drawer;
+                self.chrome.last_overlay_drawer_side = crate::responsive::OverlayDrawerSide::Right;
                 self.persist_settings();
                 self.on_right_drawer_activated(drawer)
             }
@@ -1427,9 +1448,11 @@ impl FolioApp {
                 }
                 self.settings.panels.right_panel_open = true;
                 self.settings.right_drawer_tab = drawer;
+                self.chrome.last_overlay_drawer_side = crate::responsive::OverlayDrawerSide::Right;
                 self.persist_settings();
                 self.on_right_drawer_activated(drawer)
             }
+            Message::DismissOverlaySidebars => self.handle_dismiss_overlay_sidebars(),
             Message::JumpToBlock(block_idx) => self.jump_to_block(block_idx),
             Message::BookmarksQueryChanged(q) => {
                 self.citations_ui.bookmarks_query = q;

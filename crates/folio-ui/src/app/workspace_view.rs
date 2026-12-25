@@ -36,7 +36,14 @@ impl FolioApp {
                 let second_portion = 100 - first_portion;
                 let a = self.view_pane_node(first);
                 let b = self.view_pane_node(second);
-                match axis {
+                let effective_axis = if *axis == SplitAxis::Vertical
+                    && self.responsive_metrics().stack_vertical_splits()
+                {
+                    SplitAxis::Horizontal
+                } else {
+                    *axis
+                };
+                match effective_axis {
                     SplitAxis::Vertical => row![
                         container(a)
                             .width(Length::FillPortion(first_portion))
@@ -256,6 +263,7 @@ impl FolioApp {
         pane_id: PaneId,
         active_tab: Option<&'a LiveTabModel>,
     ) -> Element<'a, Message> {
+        let fallback = self.pane_effective_viewport_size(pane_id);
         let (vp_w_pane, vp_h_pane, comment_anchors): (f32, f32, Vec<VisibleCommentAnchor>) =
             active_tab
                 .map(|t| {
@@ -275,7 +283,7 @@ impl FolioApp {
                     });
                     (vw, vh, anchors)
                 })
-                .unwrap_or((1200.0, 800.0, Vec::new()));
+                .unwrap_or((fallback.width, fallback.height, Vec::new()));
         let hovered_block_idx = self
             .hover
             .block
@@ -375,6 +383,7 @@ impl FolioApp {
         if hp != pane_id {
             return out;
         }
+        let fallback_h = self.pane_effective_viewport_size(pane_id).height;
         let (br, first_bib_rect, vp_h) = active_tab
             .map(|t| {
                 let found = t
@@ -390,7 +399,7 @@ impl FolioApp {
                     .find(|r| r.block_type == BlockType::BibliographyEntry);
                 (found, first_bib, t.last_viewport_height)
             })
-            .unwrap_or((cached_br, None, 800.0));
+            .unwrap_or((cached_br, None, fallback_h));
 
         if br.y + br.height <= 12.0 || br.height <= 4.0 {
             return out;
@@ -691,7 +700,8 @@ impl FolioApp {
             empty_stack_slot()
         };
 
-        let vp_w = active_tab.map_or(1200.0, |t| t.last_viewport_width.max(180.0));
+        let fallback_w = self.pane_effective_viewport_size(pane_id).width.max(180.0);
+        let vp_w = active_tab.map_or(fallback_w, |t| t.last_viewport_width.max(180.0));
         let focus_filter_slot = self
             .view_pane_focus_filter_bar(pane_id, active_tab, vp_w)
             .unwrap_or_else(empty_stack_slot);
@@ -711,7 +721,8 @@ impl FolioApp {
             let entry = self.workspace.active_tab_of(pane_id);
             let tab = entry.and_then(|e| self.tab_models.get(&e.tab_id));
             let (origin_x, origin_y, _, _) = self.pane_canvas_window_origin(pane_id);
-            let (vp_w, vp_h) = tab.map_or((1200.0, 800.0), |t| {
+            let fallback = self.pane_effective_viewport_size(pane_id);
+            let (vp_w, vp_h) = tab.map_or((fallback.width, fallback.height), |t| {
                 (t.last_viewport_width.max(200.0), t.last_viewport_height.max(120.0))
             });
             (entry, tab, origin_x, origin_y, vp_w, vp_h)
@@ -820,27 +831,31 @@ impl FolioApp {
         let Some(menu) = self.overlay.as_block_menu() else {
             return empty_stack_slot();
         };
+        let resp = self.responsive_metrics();
         let active_tab = self
             .workspace
             .active_tab_of(menu.pane_id)
             .and_then(|e| self.tab_models.get(&e.tab_id));
         let (origin_x, origin_y, _, _) = self.pane_canvas_window_origin(menu.pane_id);
-        let vp_w = active_tab.map_or(1200.0, |t| t.last_viewport_width.max(200.0));
-        let right_w = if self.settings.panels.right_panel_open {
-            super::inspector_view::RIGHT_SIDEBAR_WIDTH
-        } else {
-            0.0
-        };
-        let est_window_w = (origin_x + vp_w + right_w).max(960.0);
+        let est_window_w = resp.window_size.width;
 
         let sel = block_menu_selection_summary(active_tab, menu.block_idx);
-        let menu_w = 316.0;
+        let menu_w = resp.clamp_popover_width(316.0);
+        let inline_submenus = resp.inline_menu_submenus();
         let win_x = (origin_x + menu.x).max(8.0);
         let win_y = (origin_y + menu.y).max(16.0);
         let sub_span =
             super::overlays::BLOCK_MENU_SUBMENU_W + super::overlays::BLOCK_MENU_SUBMENU_GAP;
-        let submenu_on_left = win_x + menu_w + sub_span + 8.0 > est_window_w;
-        let pin_x = if menu.open_submenu.is_some() && submenu_on_left {
+        let submenu_placement = if inline_submenus {
+            super::overlays::BlockMenuSubmenuPlacement::Inline
+        } else if win_x + menu_w + sub_span + 8.0 > est_window_w {
+            super::overlays::BlockMenuSubmenuPlacement::Left
+        } else {
+            super::overlays::BlockMenuSubmenuPlacement::Right
+        };
+        let pin_x = if menu.open_submenu.is_some()
+            && submenu_placement == super::overlays::BlockMenuSubmenuPlacement::Left
+        {
             (win_x - sub_span).max(8.0)
         } else {
             win_x
@@ -856,7 +871,7 @@ impl FolioApp {
                     show_dual_dialogue: sel.show_dual_dialogue,
                     dual_dialogue_active: sel.dual_dialogue_active,
                     menu_w,
-                    submenu_on_left,
+                    submenu_placement,
                 },
             ),
             pin_x,
@@ -1092,7 +1107,7 @@ fn comment_editor_anchor_xy(
             return (visible_right_x, br.y);
         }
         let frame_typo = folio_typo::clamped_frame_typography(typo, vp_w.max(240.0));
-        let margin_x = ((vp_w - frame_typo.measure_px) * 0.5).max(48.0);
+        let margin_x = folio_typo::responsive_centered_margin_x(vp_w.max(240.0), frame_typo.measure_px);
         let y = t.doc.read(|d| {
             let idx = resolved_idx.min(d.block_count().saturating_sub(1));
             (d.block_y_offset(idx) + f64::from(crate::render_list::DOCUMENT_TOP_PADDING_PX)

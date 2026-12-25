@@ -19,6 +19,21 @@ use crate::{icons, kit};
 use iced::widget::{Id, column, container, row, text};
 use iced::{Alignment, Element, Length};
 
+fn responsive_integration_row<'a>(
+    info: Element<'a, Message>,
+    actions: Element<'a, Message>,
+    stacked: bool,
+) -> Element<'a, Message> {
+    if stacked {
+        column![info, actions].spacing(8).width(Length::Fill).into()
+    } else {
+        row![info, actions]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .into()
+    }
+}
+
 impl FolioApp {
     pub(super) fn view_settings_integrations(&self) -> Element<'_, Message> {
         let p = self.settings.theme.palette();
@@ -117,18 +132,18 @@ impl FolioApp {
                 SETTINGS_FIREFOX_DISCONNECT_ID,
                 kit::subtle_button("Disconnect", Message::DisconnectFirefoxSync, p),
             ));
-            return row![
+            let stacked = self.settings_stack_rows();
+            return responsive_integration_row(
                 column![
                     toggle,
                     text(acct).size(11.0).color(kit::rgba(p.muted_ink)),
                 ]
                 .spacing(3)
-                .width(Length::Fill),
-                actions,
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center)
-            .into();
+                .width(Length::Fill)
+                .into(),
+                actions.into(),
+                stacked,
+            );
         }
 
         if self.citations_ui.cloud_sync.pending_fxa.is_some() {
@@ -160,7 +175,8 @@ impl FolioApp {
             .into();
         }
 
-        row![
+        let stacked = self.settings_stack_rows();
+        responsive_integration_row(
             column![
                 text("Firefox Sync").size(12.5).color(kit::rgba(p.ink)),
                 text("Sync Firefox bookmarks and browsing history into Folio's citation Library.")
@@ -168,7 +184,8 @@ impl FolioApp {
                     .color(kit::rgba(p.muted_ink)),
             ]
             .spacing(3)
-            .width(Length::Fill),
+            .width(Length::Fill)
+            .into(),
             kit::with_id(
                 SETTINGS_FIREFOX_SIGNIN_ID,
                 kit::icon_label_button(
@@ -178,13 +195,12 @@ impl FolioApp {
                     p,
                 ),
             ),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center)
-        .into()
+            stacked,
+        )
     }
 
     fn view_settings_atproto_row(&self, p: ThemePalette) -> Element<'_, Message> {
+        let stacked = self.settings_stack_rows();
         if let Some(ref session) = self.atproto_ui.session {
             let pub_count = session.publications.len();
             let pub_word = if pub_count == 1 {
@@ -202,13 +218,14 @@ impl FolioApp {
                     p,
                 ),
             );
-            return row![
+            return responsive_integration_row(
                 column![
                     toggle,
                     text(subtitle).size(11.0).color(kit::rgba(p.muted_ink)),
                 ]
                 .spacing(3)
-                .width(Length::Fill),
+                .width(Length::Fill)
+                .into(),
                 kit::with_id(
                     SETTINGS_ATPROTO_DISCONNECT_ID,
                     kit::subtle_button(
@@ -217,14 +234,12 @@ impl FolioApp {
                         p,
                     ),
                 ),
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center)
-            .into();
+                stacked,
+            );
         }
 
         if self.atproto_ui.signin_mode == AtprotoSignInMode::Collapsed {
-            return row![
+            return responsive_integration_row(
                 column![
                     text("ATProto / standard.site publishing")
                         .size(12.5)
@@ -234,7 +249,8 @@ impl FolioApp {
                         .color(kit::rgba(p.muted_ink)),
                 ]
                 .spacing(3)
-                .width(Length::Fill),
+                .width(Length::Fill)
+                .into(),
                 kit::with_id(
                     SETTINGS_ATPROTO_SIGNIN_ID,
                     kit::icon_label_button(
@@ -244,10 +260,8 @@ impl FolioApp {
                         p,
                     ),
                 ),
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center)
-            .into();
+                stacked,
+            );
         }
 
         self.view_settings_atproto_signin_form(p)
@@ -367,15 +381,18 @@ impl FolioApp {
         form.push(
             row![primary_btn, mode_toggle, cancel_btn]
                 .spacing(6)
-                .align_y(Alignment::Center),
+                .align_y(Alignment::Center)
+                .wrap()
+                .vertical_spacing(6),
         )
         .into()
     }
 
     fn view_settings_substack_row(&self, p: ThemePalette) -> Element<'_, Message> {
+        let stacked = self.settings_stack_rows();
         let pubs = &self.substack_ui.config.publications;
         if pubs.is_empty() {
-            return row![
+            return responsive_integration_row(
                 column![
                     text("Substack").size(12.5).color(kit::rgba(p.ink)),
                     text("Push formatted drafts to Substack using the Folio browser companion.")
@@ -383,7 +400,8 @@ impl FolioApp {
                         .color(kit::rgba(p.muted_ink)),
                 ]
                 .spacing(3)
-                .width(Length::Fill),
+                .width(Length::Fill)
+                .into(),
                 kit::with_id(
                     SETTINGS_SUBSTACK_CONNECT_ID,
                     kit::icon_label_button(
@@ -393,10 +411,8 @@ impl FolioApp {
                         p,
                     ),
                 ),
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center)
-            .into();
+                stacked,
+            );
         }
 
         let pub_count = pubs.len();
@@ -417,13 +433,7 @@ impl FolioApp {
                 p,
             ),
         );
-        let header = row![
-            column![
-                toggle,
-                text(subtitle).size(11.0).color(kit::rgba(p.muted_ink)),
-            ]
-            .spacing(3)
-            .width(Length::Fill),
+        let actions = row![
             kit::with_id(
                 SETTINGS_SUBSTACK_EXTENSION_ID,
                 kit::subtle_button(
@@ -454,7 +464,20 @@ impl FolioApp {
             ),
         ]
         .spacing(6)
-        .align_y(Alignment::Center);
+        .align_y(Alignment::Center)
+        .wrap()
+        .vertical_spacing(6);
+        let header = responsive_integration_row(
+            column![
+                toggle,
+                text(subtitle).size(11.0).color(kit::rgba(p.muted_ink)),
+            ]
+            .spacing(3)
+            .width(Length::Fill)
+            .into(),
+            actions.into(),
+            stacked,
+        );
 
         let mut col = column![header].spacing(8);
         for (idx, pub_rec) in pubs.iter().enumerate() {

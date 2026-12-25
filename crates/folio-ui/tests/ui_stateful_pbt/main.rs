@@ -59,6 +59,7 @@ fn should_verify_render_cache(action: &UiAction, step_idx: usize, is_large_doc: 
                 | UiAction::ToggleBlockFlag { .. }
                 | UiAction::ToggleSpeakerFocus { .. }
                 | UiAction::TogglePageBreaks
+                | UiAction::ResizeWindow { .. }
         )
 }
 

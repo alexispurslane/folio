@@ -776,7 +776,13 @@ impl FolioApp {
             );
         }
 
-        autocomplete_shell(list, p)
+        let resp = self.responsive_metrics();
+        autocomplete_shell(
+            list,
+            resp.clamp_popover_width(300.0),
+            resp.clamp_popover_height(320.0, 48.0),
+            p,
+        )
     }
 }
 
@@ -806,11 +812,14 @@ pub(super) fn autocomplete_header<'a>(
 /// Wraps popup rows in the shared elevated surface with the stable popup widget id.
 pub(super) fn autocomplete_shell<'a>(
     list: iced::widget::Column<'a, Message>,
+    width: f32,
+    max_height: f32,
     p: crate::theme::ThemePalette,
 ) -> Element<'a, Message> {
-    container(list)
+    container(iced::widget::scrollable(list).height(Length::Shrink))
         .id(Id::new(AUTOCOMPLETE_POPUP_ID))
-        .width(Length::Fixed(300.0))
+        .width(Length::Fixed(width))
+        .max_height(max_height)
         .padding(8)
         .style(move |_| kit::elevated_popover_surface(p))
         .into()

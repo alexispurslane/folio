@@ -247,6 +247,8 @@ impl FolioApp {
             return iced::widget::space::horizontal().into();
         };
         let p = self.settings.theme.palette();
+        let resp = self.responsive_metrics();
+        let max_h = resp.clamp_popover_height(360.0, 48.0);
         let query_empty = matches!(
             &ac.trigger,
             AutocompleteTrigger::Slash { query, .. } if query.trim().is_empty()
@@ -260,9 +262,12 @@ impl FolioApp {
                 on_pick: Message::AcceptSlashBlockType,
             };
             list = push_grouped_block_grid(list, &spec, p);
-            return container(list)
+            return container(iced::widget::scrollable(list).height(Length::Shrink))
                 .id(Id::new(AUTOCOMPLETE_POPUP_ID))
-                .width(Length::Fixed(kit::BLOCK_PICKER_MAX_WIDTH_PX))
+                .width(Length::Fixed(
+                    resp.clamp_popover_width(kit::BLOCK_PICKER_MAX_WIDTH_PX),
+                ))
+                .max_height(max_h)
                 .padding(8)
                 .style(move |_| kit::elevated_popover_surface(p))
                 .into();
@@ -280,6 +285,6 @@ impl FolioApp {
                     .width(Length::Fill),
             );
         }
-        autocomplete_shell(list, p)
+        autocomplete_shell(list, resp.clamp_popover_width(300.0), max_h, p)
     }
 }

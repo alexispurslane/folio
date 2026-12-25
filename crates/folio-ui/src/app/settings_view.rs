@@ -102,10 +102,82 @@ impl fmt::Display for KeymapChoice {
     }
 }
 
+fn responsive_setting_row<'a>(
+    label: &'static str,
+    control: impl Into<Element<'a, Message>>,
+    stack_vertically: bool,
+    p: crate::theme::ThemePalette,
+) -> Element<'a, Message> {
+    if stack_vertically {
+        kit::labeled_field(label, control, p)
+    } else {
+        kit::labeled_row(label, control, p)
+    }
+}
+
+const SETTINGS_NAV_TABS: [(SettingsTab, &str, &[u8], &str); 6] = [
+    (
+        SettingsTab::Typography,
+        "settings-nav-typography",
+        icons::TYPE_FACE_SVG,
+        "Typography",
+    ),
+    (
+        SettingsTab::Writing,
+        "settings-nav-writing",
+        icons::PEN_LINE_SVG,
+        "Writing",
+    ),
+    (
+        SettingsTab::Author,
+        "settings-nav-author",
+        icons::USER_SVG,
+        "Author",
+    ),
+    (
+        SettingsTab::Citations,
+        "settings-nav-citations",
+        icons::BOOK_OPEN_SVG,
+        "Citations",
+    ),
+    (
+        SettingsTab::Integrations,
+        super::SETTINGS_NAV_INTEGRATIONS_ID,
+        icons::PLUG_SVG,
+        "Integrations",
+    ),
+    (
+        SettingsTab::Updates,
+        super::SETTINGS_NAV_UPDATES_ID,
+        icons::CIRCLE_ARROW_UP_SVG,
+        "Updates",
+    ),
+];
+
 impl FolioApp {
+    /// Returns `true` when Settings content width is narrow enough that label+control rows
+    /// should stack vertically instead of placing controls side-by-side.
+    pub(super) fn settings_stack_rows(&self) -> bool {
+        let resp = self.responsive_metrics();
+        let (modal_w, _) = resp.clamp_modal_size(740.0, 636.0);
+        let content_w = if resp.settings_compact_nav() {
+            modal_w
+        } else {
+            modal_w - 190.0
+        };
+        content_w < 480.0
+    }
+
     pub(super) fn view_settings_popover(&self) -> Element<'_, Message> {
         let p = self.settings.theme.palette();
-        let sidebar = self.view_settings_sidebar();
+        let resp = self.responsive_metrics();
+        let (modal_w, modal_h) = resp.clamp_modal_size(740.0, 636.0);
+        let compact_nav = resp.settings_compact_nav();
+        let body_pad: [u16; 2] = if resp.is_phone_width() {
+            [12, 12]
+        } else {
+            [16, 20]
+        };
 
         let page_title = match self.chrome.settings_tab {
             SettingsTab::Typography => "Typography",
@@ -116,30 +188,6 @@ impl FolioApp {
             SettingsTab::Updates => "Updates",
         };
 
-        let content_header = container(
-            row![
-                text(page_title)
-                    .size(14.5)
-                    .font(kit::ui_font_semibold())
-                    .color(kit::rgba(p.ink)),
-                space::horizontal(),
-                kit::with_id(
-                    "settings-close",
-                    kit::icon_button(icons::CLOSE_SVG, 15.0, false, Message::CloseSettings, p),
-                ),
-            ]
-            .align_y(Alignment::Center),
-        )
-        .height(Length::Fixed(48.0))
-        .width(Length::Fill)
-        .padding(Padding {
-            top: 0.0,
-            right: 14.0,
-            bottom: 0.0,
-            left: 20.0,
-        })
-        .align_y(Alignment::Center);
-
         let page_body = match self.chrome.settings_tab {
             SettingsTab::Typography => self.view_settings_typography(),
             SettingsTab::Writing => self.view_settings_writing(),
@@ -149,25 +197,74 @@ impl FolioApp {
             SettingsTab::Updates => self.view_settings_updates(),
         };
 
-        let right_pane = column![
-            content_header,
-            kit::hairline_h(p.border),
-            scrollable(container(page_body).padding([16, 20]).width(Length::Fill))
-                .width(Length::Fill)
-                .height(Length::Fill),
-        ]
-        .width(Length::Fill)
-        .height(Length::Fill);
+        let body_scroller = scrollable(container(page_body).padding(body_pad).width(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill);
 
-        let card = container(
+        let build_header = |title: &'static str, title_size: f32, height: f32, pad: Padding| {
+            container(
+                row![
+                    text(title)
+                        .size(title_size)
+                        .font(kit::ui_font_semibold())
+                        .color(kit::rgba(p.ink)),
+                    space::horizontal(),
+                    kit::with_id(
+                        "settings-close",
+                        kit::icon_button(icons::CLOSE_SVG, 15.0, false, Message::CloseSettings, p),
+                    ),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .height(Length::Fixed(height))
+            .width(Length::Fill)
+            .padding(pad)
+            .align_y(Alignment::Center)
+        };
+
+        let card_content: Element<'_, Message> = if compact_nav {
+            let compact_header = build_header("Settings", 14.0, 38.0, Padding::from([0.0, 12.0]));
+
+            column![
+                compact_header,
+                kit::hairline_h(p.border),
+                self.view_settings_compact_nav(),
+                kit::hairline_h(p.border),
+                body_scroller,
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+        } else {
+            let sidebar = self.view_settings_sidebar();
+            let content_header = build_header(
+                page_title,
+                14.5,
+                48.0,
+                Padding {
+                    top: 0.0,
+                    right: 14.0,
+                    bottom: 0.0,
+                    left: 20.0,
+                },
+            );
+
+            let right_pane = column![content_header, kit::hairline_h(p.border), body_scroller]
+                .width(Length::Fill)
+                .height(Length::Fill);
+
             row![sidebar, kit::hairline_v(p.border), right_pane]
                 .width(Length::Fill)
-                .height(Length::Fill),
-        )
-        .width(Length::Fixed(740.0))
-        .height(Length::Fixed(636.0))
-        .padding(1)
-        .style(move |_| kit::elevated_popover_surface(p));
+                .height(Length::Fill)
+                .into()
+        };
+
+        let card = container(card_content)
+            .id(Id::new(super::SETTINGS_MODAL_CARD_ID))
+            .width(Length::Fixed(modal_w))
+            .height(Length::Fixed(modal_h))
+            .padding(1)
+            .style(move |_| kit::elevated_popover_surface(p));
 
         crate::motion_widgets::modal_dialog_animated(
             card,
@@ -178,33 +275,47 @@ impl FolioApp {
         )
     }
 
-    fn view_settings_sidebar(&self) -> Element<'_, Message> {
+    fn view_settings_compact_nav(&self) -> Element<'_, Message> {
         let p = self.settings.theme.palette();
-        let nav_item = |tab: SettingsTab,
-                        id_str: &'static str,
-                        icon_bytes: &'static [u8],
-                        label: &'static str| {
+        let mut pills = row![].spacing(4).padding([5, 8]).align_y(Alignment::Center);
+        for (tab, id_str, icon_bytes, label) in SETTINGS_NAV_TABS {
             let active = self.chrome.settings_tab == tab;
             let icon_col = kit::rgba(if active { p.accent } else { p.muted_ink });
             let text_col = kit::rgba(if active { p.accent } else { p.ink });
-            container(
+            let pill = container(
                 button(
                     row![
-                        icons::icon_svg(icon_bytes, 16.0, icon_col),
-                        text(label).size(12.5).color(text_col),
+                        icons::icon_svg(icon_bytes, 13.5, icon_col),
+                        text(label)
+                            .size(11.5)
+                            .wrapping(text::Wrapping::None)
+                            .color(text_col),
                     ]
-                    .spacing(9)
+                    .spacing(5)
                     .align_y(Alignment::Center),
                 )
-                .width(Length::Fill)
-                .padding([8, 10])
+                .padding([6, 8])
                 .style(move |_, status| kit::nav_item_style(active, status, p))
                 .on_press(Message::SelectSettingsTab(tab)),
             )
-            .id(Id::new(id_str))
-            .width(Length::Fill)
-        };
+            .id(Id::new(id_str));
+            pills = pills.push(pill);
+        }
 
+        container(
+            scrollable(pills)
+                .direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::hidden(),
+                ))
+                .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .style(move |_| kit::flat_surface(p.chrome_bg))
+        .into()
+    }
+
+    fn view_settings_sidebar(&self) -> Element<'_, Message> {
+        let p = self.settings.theme.palette();
         let sidebar_header = container(
             text("Settings")
                 .size(14.5)
@@ -221,46 +332,29 @@ impl FolioApp {
         })
         .align_y(Alignment::Center);
 
-        let sidebar_nav = column![
-            nav_item(
-                SettingsTab::Typography,
-                "settings-nav-typography",
-                icons::TYPE_FACE_SVG,
-                "Typography",
-            ),
-            nav_item(
-                SettingsTab::Writing,
-                "settings-nav-writing",
-                icons::PEN_LINE_SVG,
-                "Writing",
-            ),
-            nav_item(
-                SettingsTab::Author,
-                "settings-nav-author",
-                icons::USER_SVG,
-                "Author",
-            ),
-            nav_item(
-                SettingsTab::Citations,
-                "settings-nav-citations",
-                icons::BOOK_OPEN_SVG,
-                "Citations",
-            ),
-            nav_item(
-                SettingsTab::Integrations,
-                super::SETTINGS_NAV_INTEGRATIONS_ID,
-                icons::PLUG_SVG,
-                "Integrations",
-            ),
-            nav_item(
-                SettingsTab::Updates,
-                super::SETTINGS_NAV_UPDATES_ID,
-                icons::CIRCLE_ARROW_UP_SVG,
-                "Updates",
-            ),
-        ]
-        .spacing(4)
-        .padding([10, 10]);
+        let mut sidebar_nav = column![].spacing(4).padding([10, 10]);
+        for (tab, id_str, icon_bytes, label) in SETTINGS_NAV_TABS {
+            let active = self.chrome.settings_tab == tab;
+            let icon_col = kit::rgba(if active { p.accent } else { p.muted_ink });
+            let text_col = kit::rgba(if active { p.accent } else { p.ink });
+            let item = container(
+                button(
+                    row![
+                        icons::icon_svg(icon_bytes, 16.0, icon_col),
+                        text(label).size(12.5).color(text_col),
+                    ]
+                    .spacing(9)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([8, 10])
+                .style(move |_, status| kit::nav_item_style(active, status, p))
+                .on_press(Message::SelectSettingsTab(tab)),
+            )
+            .id(Id::new(id_str))
+            .width(Length::Fill);
+            sidebar_nav = sidebar_nav.push(item);
+        }
 
         container(column![
             sidebar_header,
@@ -306,12 +400,15 @@ impl FolioApp {
     /// the pointer while the true-size specimen expands downward for larger point sizes.
     fn view_typography_font_compound(&self) -> Element<'_, Message> {
         let p = self.settings.theme.palette();
+        let resp = self.responsive_metrics();
+        let preview_w = resp.font_preview_width_px() as f32;
+        let stack_controls = self.settings_stack_rows();
         let fonts = ArticleFont::all().map(FontChoice);
 
         let preview_content: Element<'_, Message> =
             if let Some((_, ref handle, logical_h)) = self.media.font_preview_cache {
                 image(handle.clone())
-                    .width(Length::Fixed(kit::FONT_PREVIEW_WIDTH_PX as f32))
+                    .width(Length::Fixed(preview_w))
                     .height(Length::Fixed(logical_h as f32))
                     .content_fit(iced::ContentFit::Fill)
                     .into()
@@ -327,53 +424,69 @@ impl FolioApp {
                 .into()
             };
 
-        let controls_bar = container(
+        let family_field = kit::labeled_field(
+            "Font family",
+            kit::dropdown(
+                fonts,
+                Some(FontChoice(self.typo.article_font)),
+                Message::SelectArticleFont,
+                p,
+            ),
+            p,
+        );
+        let size_field = kit::labeled_field(
+            "Font size",
+            container(kit::value_stepper(
+                format!("{:.0} pt", self.typo.font_size_px),
+                Message::StepFontSize(-1.0),
+                Message::StepFontSize(1.0),
+                p,
+            ))
+            .height(Length::Fixed(28.0))
+            .align_y(Alignment::Center),
+            p,
+        );
+        let lh_field = kit::labeled_field(
+            "Line height",
+            container(kit::value_stepper(
+                format!("{:.2}×", self.typo.line_height_mult),
+                Message::StepLineHeight(-0.05),
+                Message::StepLineHeight(0.05),
+                p,
+            ))
+            .id(Id::new("settings-line-height-stepper"))
+            .height(Length::Fixed(28.0))
+            .align_y(Alignment::Center),
+            p,
+        );
+
+        let controls_inner: Element<'_, Message> = if stack_controls {
+            column![
+                container(family_field).width(Length::Fill),
+                row![
+                    container(size_field).width(Length::FillPortion(1)),
+                    container(lh_field).width(Length::FillPortion(1)),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Start),
+            ]
+            .spacing(10)
+            .into()
+        } else {
             row![
-                container(kit::labeled_field(
-                    "Font family",
-                    kit::dropdown(
-                        fonts,
-                        Some(FontChoice(self.typo.article_font)),
-                        Message::SelectArticleFont,
-                        p,
-                    ),
-                    p,
-                ))
-                .width(Length::FillPortion(5)),
-                container(kit::labeled_field(
-                    "Font size",
-                    container(kit::value_stepper(
-                        format!("{:.0} pt", self.typo.font_size_px),
-                        Message::StepFontSize(-1.0),
-                        Message::StepFontSize(1.0),
-                        p,
-                    ))
-                    .height(Length::Fixed(28.0))
-                    .align_y(Alignment::Center),
-                    p,
-                ))
-                .width(Length::FillPortion(3)),
-                container(kit::labeled_field(
-                    "Line height",
-                    container(kit::value_stepper(
-                        format!("{:.2}×", self.typo.line_height_mult),
-                        Message::StepLineHeight(-0.05),
-                        Message::StepLineHeight(0.05),
-                        p,
-                    ))
-                    .id(Id::new("settings-line-height-stepper"))
-                    .height(Length::Fixed(28.0))
-                    .align_y(Alignment::Center),
-                    p,
-                ))
-                .width(Length::FillPortion(3)),
+                container(family_field).width(Length::FillPortion(5)),
+                container(size_field).width(Length::FillPortion(3)),
+                container(lh_field).width(Length::FillPortion(3)),
             ]
             .spacing(12)
-            .align_y(Alignment::Start),
-        )
-        .padding([10, 12])
-        .width(Length::Fill)
-        .style(move |_| kit::flat_surface(p.chrome_bg));
+            .align_y(Alignment::Start)
+            .into()
+        };
+
+        let controls_bar = container(controls_inner)
+            .padding([10, 12])
+            .width(Length::Fill)
+            .style(move |_| kit::flat_surface(p.chrome_bg));
 
         container(column![
             controls_bar,
@@ -389,12 +502,13 @@ impl FolioApp {
 
     fn view_typography_rendering_group(&self) -> Element<'_, Message> {
         let p = self.settings.theme.palette();
+        let stacked = self.settings_stack_rows();
         let raster_modes = [
             RasterChoice(RasterMode::Grayscale),
             RasterChoice(RasterMode::LcdSubpixel),
         ];
 
-        let raster_row = kit::labeled_row(
+        let raster_row = responsive_setting_row(
             "Glyph rasterization",
             kit::dropdown(
                 raster_modes,
@@ -402,7 +516,12 @@ impl FolioApp {
                 Message::SetRasterMode,
                 p,
             )
-            .width(Length::Fixed(184.0)),
+            .width(if stacked {
+                Length::Fill
+            } else {
+                Length::Fixed(184.0)
+            }),
+            stacked,
             p,
         );
 
@@ -431,7 +550,9 @@ impl FolioApp {
                 ),
             ]
             .spacing(18)
-            .align_y(Alignment::Center),
+            .align_y(Alignment::Center)
+            .wrap()
+            .vertical_spacing(6),
         ]
         .spacing(7)
         .into();
@@ -441,6 +562,12 @@ impl FolioApp {
 
     fn view_typography_page_group(&self) -> Element<'_, Message> {
         let p = self.settings.theme.palette();
+        let stacked = self.settings_stack_rows();
+        let ctrl_w = if stacked {
+            Length::Fill
+        } else {
+            Length::Fixed(184.0)
+        };
 
         let themes = PaperTheme::all().map(ThemeChoice);
         let theme_control = kit::with_id(
@@ -451,7 +578,7 @@ impl FolioApp {
                 Message::SelectTheme,
                 p,
             )
-            .width(Length::Fixed(184.0)),
+            .width(ctrl_w),
         );
 
         let alignments = [
@@ -466,7 +593,7 @@ impl FolioApp {
                 |AlignmentChoice(mode)| Message::SetAlignment(mode),
                 p,
             )
-            .width(Length::Fixed(184.0)),
+            .width(ctrl_w),
         );
 
         let heading_alignments = HeadingAlignment::ALL.map(HeadingAlignmentChoice);
@@ -478,7 +605,7 @@ impl FolioApp {
                 Message::SetHeadingAlignment,
                 p,
             )
-            .width(Length::Fixed(184.0)),
+            .width(ctrl_w),
         );
 
         let measure_control = container(kit::value_stepper(
@@ -488,14 +615,18 @@ impl FolioApp {
             p,
         ))
         .id(Id::new("settings-measure-stepper"))
-        .width(Length::Fixed(140.0));
+        .width(if stacked {
+            Length::Fill
+        } else {
+            Length::Fixed(140.0)
+        });
 
         kit::grouped_card(
             vec![
-                kit::labeled_row("Theme", theme_control, p),
-                kit::labeled_row("Alignment", alignment_control, p),
-                kit::labeled_row("Heading alignment", heading_alignment_control, p),
-                kit::labeled_row("Column width", measure_control, p),
+                responsive_setting_row("Theme", theme_control, stacked, p),
+                responsive_setting_row("Alignment", alignment_control, stacked, p),
+                responsive_setting_row("Heading alignment", heading_alignment_control, stacked, p),
+                responsive_setting_row("Column width", measure_control, stacked, p),
             ],
             p,
         )
@@ -503,6 +634,7 @@ impl FolioApp {
 
     fn view_settings_writing(&self) -> Element<'_, Message> {
         let p = self.settings.theme.palette();
+        let stacked = self.settings_stack_rows();
         let focus_modes = [
             FocusDimmingChoice(FocusDimmingMode::Off),
             FocusDimmingChoice(FocusDimmingMode::Paragraph),
@@ -511,7 +643,7 @@ impl FolioApp {
 
         let focus_group = kit::grouped_card(
             vec![
-                kit::labeled_row(
+                responsive_setting_row(
                     "Focus dimming",
                     kit::dropdown(
                         focus_modes,
@@ -519,7 +651,12 @@ impl FolioApp {
                         Message::SetFocusDimming,
                         p,
                     )
-                    .width(Length::Fixed(184.0)),
+                    .width(if stacked {
+                        Length::Fill
+                    } else {
+                        Length::Fixed(184.0)
+                    }),
+                    stacked,
                     p,
                 ),
                 kit::checkbox_option(
@@ -607,6 +744,7 @@ impl FolioApp {
 
     fn view_settings_keymap_group(&self) -> Element<'_, Message> {
         let p = self.settings.theme.palette();
+        let stacked = self.settings_stack_rows();
         let keymaps = [
             KeymapChoice(KeymapMode::Cua),
             KeymapChoice(KeymapMode::Emacs),
@@ -624,7 +762,7 @@ impl FolioApp {
             }
         };
         let mut keymap_col = column![
-            kit::labeled_row(
+            responsive_setting_row(
                 "Keymap",
                 kit::with_id(
                     "settings-keymap",
@@ -634,8 +772,13 @@ impl FolioApp {
                         |KeymapChoice(mode)| Message::SetKeymap(mode),
                         p,
                     )
-                    .width(Length::Fixed(184.0)),
+                    .width(if stacked {
+                        Length::Fill
+                    } else {
+                        Length::Fixed(184.0)
+                    }),
                 ),
+                stacked,
                 p,
             ),
             text(keymap_description)
@@ -727,6 +870,7 @@ impl FolioApp {
 
     fn view_settings_author<'a>(&'a self) -> Element<'a, Message> {
         let p = self.settings.theme.palette();
+        let stacked = self.settings_stack_rows();
         let profile = &self.settings.author;
         let field_row = |label: &'static str,
                          id_str: &'static str,
@@ -735,8 +879,12 @@ impl FolioApp {
                          f: AuthorField| {
             let input = kit::text_field(ph, val, move |s| Message::SetAuthorField(f, s), p)
                 .id(Id::new(id_str))
-                .width(Length::Fixed(310.0));
-            kit::labeled_row(label, input, p)
+                .width(if stacked {
+                    Length::Fill
+                } else {
+                    Length::Fixed(310.0)
+                });
+            responsive_setting_row(label, input, stacked, p)
         };
 
         let body = column![
@@ -791,9 +939,15 @@ impl FolioApp {
 
     fn view_settings_citations(&self) -> Element<'_, Message> {
         let p = self.settings.theme.palette();
+        let stacked = self.settings_stack_rows();
+        let ctrl_w = if stacked {
+            Length::Fill
+        } else {
+            Length::Fixed(290.0)
+        };
         let styles = CitationStyle::all().map(StyleChoice);
 
-        let style_row = kit::labeled_row(
+        let style_row = responsive_setting_row(
             "Default style",
             kit::dropdown(
                 styles,
@@ -801,7 +955,8 @@ impl FolioApp {
                 Message::SelectDefaultCitationStyle,
                 p,
             )
-            .width(Length::Fixed(290.0)),
+            .width(ctrl_w),
+            stacked,
             p,
         );
 
@@ -809,7 +964,7 @@ impl FolioApp {
             PlacementChoice(BibliographyPlacement::Bibliography),
             PlacementChoice(BibliographyPlacement::Footnote),
         ];
-        let placement_row = kit::labeled_row(
+        let placement_row = responsive_setting_row(
             "Default placement",
             kit::with_id(
                 "settings-default-placement",
@@ -819,8 +974,9 @@ impl FolioApp {
                     |PlacementChoice(pl)| Message::SelectDefaultPlacement(pl),
                     p,
                 )
-                .width(Length::Fixed(290.0)),
+                .width(ctrl_w),
             ),
+            stacked,
             p,
         );
 

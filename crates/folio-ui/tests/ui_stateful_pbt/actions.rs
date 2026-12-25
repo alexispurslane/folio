@@ -745,6 +745,10 @@ pub enum UiAction {
     },
 
     // --- Sidebars, citation settings, chrome overlays & cold relaunch ---
+    ResizeWindow {
+        width: u16,
+        height: u16,
+    },
     ToggleWorkbench,
     ToggleOutline,
     SelectLeftDrawer(LeftDrawer),
@@ -1469,6 +1473,17 @@ fn arb_link_action_choice() -> impl Strategy<Value = LinkActionChoice> {
 
 fn arb_chrome_action() -> impl Strategy<Value = UiAction> {
     prop_oneof![
+        3 => prop_oneof![
+            Just((1380u16, 900u16)),
+            Just((1280u16, 800u16)),
+            Just((820u16, 1180u16)),
+            Just((768u16, 1024u16)),
+            Just((390u16, 844u16)),
+            Just((375u16, 812u16)),
+            Just((320u16, 568u16)),
+            Just((800u16, 360u16)),
+        ]
+        .prop_map(|(width, height)| UiAction::ResizeWindow { width, height }),
         2 => Just(UiAction::ToggleWorkbench),
         2 => Just(UiAction::ToggleOutline),
         3 => prop_oneof![

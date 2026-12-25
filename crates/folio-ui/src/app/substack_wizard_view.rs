@@ -16,7 +16,7 @@ use super::substack_ops::{
 use super::{FolioApp, Message};
 use crate::theme::ThemePalette;
 use crate::{icons, kit};
-use iced::widget::{Id, button, column, container, row, space, text};
+use iced::widget::{Id, button, column, container, row, scrollable, space, text};
 use iced::{Alignment, Border, Element, Length};
 
 impl FolioApp {
@@ -25,29 +25,44 @@ impl FolioApp {
         state: &'a SubstackWizardState,
     ) -> Element<'a, Message> {
         let p = self.settings.theme.palette();
+        let resp = self.responsive_metrics();
+        let card_w = resp.clamp_popover_width(540.0);
+        let pad = resp.modal_padding();
+        let spacing: f32 = if resp.is_short_height() { 8.0 } else { 14.0 };
+        let max_card_h = (resp.window_size.height - 16.0).max(180.0);
+        let max_content_h =
+            (max_card_h - f32::from(pad) * 2.0 - 5.0 * spacing - 108.0).max(60.0);
+
         let header = view_wizard_header(p);
-        let step_bar = view_wizard_step_bar(state.step, p);
+        let step_bar = scrollable(view_wizard_step_bar(state.step, p))
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::hidden(),
+            ))
+            .width(Length::Fill);
         let content = match state.step {
             SubstackWizardStep::Overview => view_step_overview(p),
             SubstackWizardStep::Install => view_step_install(state, p),
             SubstackWizardStep::Connect => self.view_step_connect(p),
         };
-        let footer = view_wizard_footer(state.step, p);
+        let footer = view_wizard_footer(state.step, p, resp.is_phone_width());
 
         let body = column![
             header,
             step_bar,
             kit::hairline_h(p.border),
-            content,
+            container(scrollable(content).height(Length::Shrink))
+                .width(Length::Fill)
+                .max_height(max_content_h),
             kit::hairline_h(p.border),
             footer,
         ]
-        .spacing(14);
+        .spacing(spacing);
 
         let card = container(body)
             .id(Id::new(SUBSTACK_WIZARD_DIALOG_ID))
-            .width(Length::Fixed(540.0))
-            .padding(20)
+            .width(Length::Fixed(card_w))
+            .max_height(max_card_h)
+            .padding(pad)
             .style(move |_| kit::elevated_popover_surface(p));
 
         crate::motion_widgets::modal_dialog_animated(
@@ -433,7 +448,11 @@ fn view_numbered_steps<'a>(steps: &[&'static str], p: ThemePalette) -> Element<'
     col.into()
 }
 
-fn view_wizard_footer<'a>(step: SubstackWizardStep, p: ThemePalette) -> Element<'a, Message> {
+fn view_wizard_footer<'a>(
+    step: SubstackWizardStep,
+    p: ThemePalette,
+    compact: bool,
+) -> Element<'a, Message> {
     let cancel_btn = kit::with_id(
         SUBSTACK_CONNECT_CANCEL_ID,
         kit::subtle_button(
@@ -448,7 +467,11 @@ fn view_wizard_footer<'a>(step: SubstackWizardStep, p: ThemePalette) -> Element<
             kit::with_id(
                 SUBSTACK_WIZARD_SKIP_ID,
                 kit::subtle_button(
-                    "Already installed? Skip to connect",
+                    if compact {
+                        "Skip to connect"
+                    } else {
+                        "Already installed? Skip to connect"
+                    },
                     Message::Integrations(IntegrationsAction::SetSubstackWizardStep(
                         SubstackWizardStep::Connect,
                     )),
@@ -460,7 +483,7 @@ fn view_wizard_footer<'a>(step: SubstackWizardStep, p: ThemePalette) -> Element<
             kit::with_id(
                 SUBSTACK_WIZARD_NEXT_ID,
                 kit::primary_button(
-                    "Install extension",
+                    if compact { "Next" } else { "Install extension" },
                     Message::Integrations(IntegrationsAction::SetSubstackWizardStep(
                         SubstackWizardStep::Install,
                     )),
@@ -487,7 +510,7 @@ fn view_wizard_footer<'a>(step: SubstackWizardStep, p: ThemePalette) -> Element<
             kit::with_id(
                 SUBSTACK_WIZARD_NEXT_ID,
                 kit::primary_button(
-                    "Continue to connect",
+                    if compact { "Continue" } else { "Continue to connect" },
                     Message::Integrations(IntegrationsAction::SetSubstackWizardStep(
                         SubstackWizardStep::Connect,
                     )),
@@ -514,7 +537,7 @@ fn view_wizard_footer<'a>(step: SubstackWizardStep, p: ThemePalette) -> Element<
             kit::with_id(
                 SUBSTACK_ADD_SUBMIT_ID,
                 kit::secondary_button(
-                    "Add publication",
+                    if compact { "Add" } else { "Add publication" },
                     Message::Integrations(IntegrationsAction::AddSubstackPublication),
                     p,
                 ),

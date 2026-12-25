@@ -3289,6 +3289,7 @@ impl ReferenceUiModel {
         let new_sidecar_key = AutosaveModelKey::for_normalized_path(&path);
         self.disk_conflicts.remove(&new_sidecar_key);
         self.dismissed_conflict_hashes.remove(&new_sidecar_key);
+        self.prune_stale_disk_conflicts();
         if doc_sidecar.is_empty() {
             self.sidecar_files.remove(&new_sidecar_key);
         } else {

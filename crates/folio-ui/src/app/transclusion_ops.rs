@@ -511,9 +511,9 @@ impl FolioApp {
         &self,
         tab: &crate::doc_widget::LiveTabModel,
     ) -> (f32, f32, f64) {
-        let vp_w = tab.last_viewport_width.max(320.0);
-        let measure = self.typo.measure_px.min((vp_w - 96.0).max(240.0));
-        let margin_x = ((vp_w - measure) * 0.5).max(48.0);
+        let vp_w = tab.last_viewport_width.max(240.0);
+        let measure = folio_typo::clamped_frame_typography(&self.typo, vp_w).measure_px;
+        let margin_x = folio_typo::responsive_centered_margin_x(vp_w, measure);
         (measure, margin_x, f64::from(DOCUMENT_TOP_PADDING_PX))
     }
 
