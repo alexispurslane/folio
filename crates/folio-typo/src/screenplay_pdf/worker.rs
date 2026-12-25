@@ -5,11 +5,17 @@ use super::{
     PaperSize, ScreenplayPageBreakMap, ScreenplayPdfOptions,
     compute_screenplay_page_breaks_cancellable,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use crossbeam_channel::{Receiver, Sender, TryRecvError, unbounded};
 use folio_core::{DocIndexSubscriber, DocumentEvent, DocumentSnapshot, EditOrigin, EvalCancelToken};
 use std::collections::HashMap;
+#[cfg(target_arch = "wasm32")]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+#[cfg(target_arch = "wasm32")]
+use std::sync::Mutex;
 use std::sync::{Arc, RwLock};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread::{self, JoinHandle};
 
 /// Callback invoked on the worker thread whenever a document's `ScreenplayPageBreakMap`
@@ -33,44 +39,96 @@ enum PaginationCommand {
 }
 
 /// Independent background worker subscribing to `DocumentIndexHub` to compute export-accurate
-/// screenplay PDF page-break maps off the UI thread.
+/// screenplay PDF page-break maps off the UI thread (OS thread on native, microtask-coalesced
+/// `spawn_local` driver on `wasm32`).
 pub struct ScreenplayPaginationWorker {
+    #[cfg(not(target_arch = "wasm32"))]
     tx: Sender<PaginationCommand>,
     submitted_seq: Arc<AtomicU64>,
     completed_seq: Arc<AtomicU64>,
     paper: Arc<AtomicU8>,
     on_published: Arc<RwLock<Option<PaginationPublishedCallback>>>,
+    #[cfg(not(target_arch = "wasm32"))]
     _handle: Option<JoinHandle<()>>,
+    #[cfg(target_arch = "wasm32")]
+    wasm_queue: Arc<Mutex<Vec<PaginationCommand>>>,
+    #[cfg(target_arch = "wasm32")]
+    wasm_state: Arc<Mutex<WorkerLoopState>>,
+    #[cfg(target_arch = "wasm32")]
+    wasm_scheduled: Arc<AtomicBool>,
 }
 
 impl ScreenplayPaginationWorker {
-    /// Spawns the background screenplay pagination worker thread.
+    /// Spawns the background screenplay pagination worker.
     pub fn spawn() -> Self {
-        let (tx, rx) = unbounded::<PaginationCommand>();
         let submitted_seq = Arc::new(AtomicU64::new(0));
         let completed_seq = Arc::new(AtomicU64::new(0));
         let paper = Arc::new(AtomicU8::new(0));
         let on_published: Arc<RwLock<Option<PaginationPublishedCallback>>> =
             Arc::new(RwLock::new(None));
 
-        let submitted_bg = Arc::clone(&submitted_seq);
-        let completed_bg = Arc::clone(&completed_seq);
-        let on_pub_bg = Arc::clone(&on_published);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (tx, rx) = unbounded::<PaginationCommand>();
+            let submitted_bg = Arc::clone(&submitted_seq);
+            let completed_bg = Arc::clone(&completed_seq);
+            let on_pub_bg = Arc::clone(&on_published);
 
-        let handle = thread::Builder::new()
-            .name("folio-script-page".into())
-            .spawn(move || {
-                run_pagination_loop(rx, submitted_bg, completed_bg, on_pub_bg);
-            })
-            .ok();
+            let handle = thread::Builder::new()
+                .name("folio-script-page".into())
+                .spawn(move || {
+                    run_pagination_loop(rx, submitted_bg, completed_bg, on_pub_bg);
+                })
+                .ok();
 
-        Self {
-            tx,
-            submitted_seq,
-            completed_seq,
-            paper,
-            on_published,
-            _handle: handle,
+            Self {
+                tx,
+                submitted_seq,
+                completed_seq,
+                paper,
+                on_published,
+                _handle: handle,
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self {
+                submitted_seq,
+                completed_seq,
+                paper,
+                on_published,
+                wasm_queue: Arc::new(Mutex::new(Vec::new())),
+                wasm_state: Arc::new(Mutex::new(WorkerLoopState::default())),
+                wasm_scheduled: Arc::new(AtomicBool::new(false)),
+            }
+        }
+    }
+
+    fn send_cmd(&self, seq: u64, cmd: PaginationCommand) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.tx.send(cmd).is_err() {
+            self.completed_seq.store(seq, Ordering::Release);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = seq;
+            self.wasm_queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(cmd);
+            if !self.wasm_scheduled.swap(true, Ordering::AcqRel) {
+                let ctx = WasmPaginationCtx {
+                    queue: Arc::clone(&self.wasm_queue),
+                    state: Arc::clone(&self.wasm_state),
+                    scheduled: Arc::clone(&self.wasm_scheduled),
+                    submitted_seq: Arc::clone(&self.submitted_seq),
+                    completed_seq: Arc::clone(&self.completed_seq),
+                    on_published: Arc::clone(&self.on_published),
+                };
+                wasm_bindgen_futures::spawn_local(async move {
+                    ctx.drain();
+                });
+            }
         }
     }
 
@@ -91,13 +149,7 @@ impl ScreenplayPaginationWorker {
         let prev = self.paper.swap(code, Ordering::AcqRel);
         if prev != code {
             let seq = self.submitted_seq.fetch_add(1, Ordering::AcqRel) + 1;
-            if self
-                .tx
-                .send(PaginationCommand::RepaginateAll { seq, paper })
-                .is_err()
-            {
-                self.completed_seq.store(seq, Ordering::Release);
-            }
+            self.send_cmd(seq, PaginationCommand::RepaginateAll { seq, paper });
         }
     }
 
@@ -117,13 +169,7 @@ impl ScreenplayPaginationWorker {
     /// Releases retained pagination state (`pending_by_doc` and `last_published`) for a closed document.
     pub fn forget_doc(&self, doc_id: u64) {
         let seq = self.submitted_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        if self
-            .tx
-            .send(PaginationCommand::ForgetDoc { seq, doc_id })
-            .is_err()
-        {
-            self.completed_seq.store(seq, Ordering::Release);
-        }
+        self.send_cmd(seq, PaginationCommand::ForgetDoc { seq, doc_id });
     }
 }
 
@@ -139,9 +185,7 @@ impl DocIndexSubscriber for ScreenplayPaginationWorker {
             snapshot: event.snapshot.clone(),
             paper: self.paper_size(),
         };
-        if self.tx.send(PaginationCommand::Compute(req)).is_err() {
-            self.completed_seq.store(seq, Ordering::Release);
-        }
+        self.send_cmd(seq, PaginationCommand::Compute(req));
     }
 }
 
@@ -186,6 +230,7 @@ impl WorkerLoopState {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn drain_ready(&mut self, rx: &Receiver<PaginationCommand>) -> bool {
         loop {
             match rx.try_recv() {
@@ -228,6 +273,76 @@ impl WorkerLoopState {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+struct WasmPaginationCtx {
+    queue: Arc<Mutex<Vec<PaginationCommand>>>,
+    state: Arc<Mutex<WorkerLoopState>>,
+    scheduled: Arc<AtomicBool>,
+    submitted_seq: Arc<AtomicU64>,
+    completed_seq: Arc<AtomicU64>,
+    on_published: Arc<RwLock<Option<PaginationPublishedCallback>>>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl WasmPaginationCtx {
+    fn drain(&self) {
+        loop {
+            let drained = std::mem::take(
+                &mut *self
+                    .queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for cmd in drained {
+                st.apply_cmd(cmd);
+            }
+            let Some(next_doc_id) = st
+                .pending_by_doc
+                .values()
+                .max_by_key(|r| r.seq)
+                .map(|r| r.doc_id)
+            else {
+                self.completed_seq.store(st.max_seen_seq, Ordering::Release);
+                drop(st);
+                self.scheduled.store(false, Ordering::Release);
+                let has_more = !self
+                    .queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_empty();
+                if has_more && !self.scheduled.swap(true, Ordering::AcqRel) {
+                    continue;
+                }
+                break;
+            };
+            let Some(req) = st.pending_by_doc.remove(&next_doc_id) else {
+                continue;
+            };
+            let cancel =
+                EvalCancelToken::when_neq(Arc::clone(&self.submitted_seq), st.max_seen_seq);
+            let opts = ScreenplayPdfOptions {
+                paper: req.paper,
+                ..ScreenplayPdfOptions::default()
+            };
+            if let Some(map) =
+                compute_screenplay_page_breaks_cancellable(&req.snapshot, &opts, &cancel)
+            {
+                st.record_and_publish(&req, map, &self.on_published);
+                if st.pending_by_doc.is_empty() {
+                    self.completed_seq.store(st.max_seen_seq, Ordering::Release);
+                }
+            } else {
+                st.pending_by_doc.insert(req.doc_id, req);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn run_pagination_loop(
     rx: Receiver<PaginationCommand>,
     submitted_seq: Arc<AtomicU64>,

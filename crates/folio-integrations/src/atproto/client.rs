@@ -2,20 +2,23 @@
 //! sessions (with automatic `use_dpop_nonce` retry and refresh rotation) and legacy Bearer JWTs.
 
 use crate::IntegrationError;
-use crate::atproto::auth::{
-    extract_dpop_nonce_header, is_use_dpop_nonce_error, post_form_with_dpop,
-    www_authenticate_contains_error,
-};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::atproto::auth::{extract_dpop_nonce_header, post_form_with_dpop};
+use crate::atproto::auth::{is_use_dpop_nonce_error, www_authenticate_contains_error};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::atproto::types::OAuthSessionCredentials;
 use crate::atproto::types::{
     AtprotoAccountSession, AtprotoCredentials, AtprotoRpc, BlobRef, LegacySessionCredentials,
-    ListedRecord, MAX_ICON_BYTES, OAuthSessionCredentials, RecordListPage, RecordWriteReceipt,
+    ListedRecord, MAX_ICON_BYTES, RecordListPage, RecordWriteReceipt,
 };
 use crate::error::{format_http_error, format_redacted_json_error};
 use crate::http_guard::{
     EndpointPolicy, MAX_LIST_RECORDS_BYTES, MAX_METADATA_AND_TOKEN_BYTES, read_bounded_body,
     read_bounded_text, validate_endpoint_url,
 };
-use crate::oauth::{DpopKeyPair, zeroize_string};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::oauth::DpopKeyPair;
+use crate::oauth::zeroize_string;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap};
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
@@ -100,6 +103,7 @@ impl<'a> AtprotoClient<'a> {
         let policy = self.endpoint_policy;
         let dirty = &mut self.credentials_dirty;
         match &mut self.session.credentials {
+            #[cfg(not(target_arch = "wasm32"))]
             AtprotoCredentials::OAuth(oauth) => {
                 let _ = validate_endpoint_url(
                     &oauth.token_endpoint,
@@ -108,6 +112,13 @@ impl<'a> AtprotoClient<'a> {
                     false,
                 )?;
                 Box::pin(send_oauth_xrpc(http, &expected_did, oauth, &req, dirty)).await
+            }
+            #[cfg(target_arch = "wasm32")]
+            AtprotoCredentials::OAuth(_) => {
+                let _ = (expected_did, policy);
+                Err(IntegrationError::UnsupportedPlatform(
+                    "ATProto OAuth DPoP sessions are only supported on desktop".into(),
+                ))
             }
             AtprotoCredentials::Legacy(legacy) => {
                 Box::pin(send_legacy_xrpc(http, &pds_url, legacy, &req, dirty)).await
@@ -294,6 +305,7 @@ impl AtprotoRpc for AtprotoClient<'_> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn send_oauth_xrpc(
     http: &reqwest::Client,
     expected_did: &str,
@@ -357,6 +369,7 @@ async fn send_oauth_xrpc(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn refresh_oauth_session(
     http: &reqwest::Client,
     expected_did: &str,

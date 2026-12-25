@@ -6,10 +6,14 @@
 //! SCOWL American English tiers (50 / 70 / 80 / 95), and emits a compact `fst::Map` file.
 
 use crate::dict::{PROPER_NOUN_ONLY, TIER_MASK, normalize_key};
+#[cfg(not(target_arch = "wasm32"))]
 use flate2::{Decompress, FlushDecompress};
+#[cfg(not(target_arch = "wasm32"))]
 use fst::MapBuilder;
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs::{self, File};
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -162,6 +166,7 @@ const ACADEMIC_DOMAINS: &[&str] = &[
 
 /// Curated safety net of canonical philosophical & critical-theory terms and notable thinkers,
 /// especially German/French/Greek/Latin loanwords used verbatim in English academic prose.
+#[cfg(not(target_arch = "wasm32"))]
 const CURATED_PHILOSOPHY_TERMS: &[(&str, bool)] = &[
     ("apophatic", false),
     ("kataphatic", false),
@@ -684,6 +689,17 @@ const CURATED_PHILOSOPHY_TERMS: &[(&str, bool)] = &[
 ];
 
 /// Builds the compiled tiered `en.fst` dictionary from SCOWL wordlists and `wiktionary-en.dict.dz`.
+#[cfg(target_arch = "wasm32")]
+pub fn build_dictionary_fst(
+    _scowl_dir: &Path,
+    _wiktionary_dz: &Path,
+    _output_fst: &Path,
+) -> Result<BuildStats, String> {
+    Err("folio dictionary builder is only supported on native targets".to_owned())
+}
+
+/// Builds the compiled tiered `en.fst` dictionary from SCOWL wordlists and `wiktionary-en.dict.dz`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn build_dictionary_fst(
     scowl_dir: &Path,
     wiktionary_dz: &Path,
@@ -777,6 +793,7 @@ fn insert_word(entries: &mut HashMap<String, u64>, word: &str, tier: u64, proper
         .or_insert(val);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn merge_map(dst: &mut HashMap<String, u64>, src: HashMap<String, u64>) {
     for (key, val) in src {
         dst.entry(key)
@@ -790,6 +807,7 @@ fn merge_map(dst: &mut HashMap<String, u64>, src: HashMap<String, u64>) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn load_scowl_tiers(scowl_dir: &Path, entries: &mut HashMap<String, u64>) -> Result<(), String> {
     // Distinct frequency tiers (1..=5) so suggestions strongly rank everyday English words
     // (`the`, `receive`, `separate`) above rare/proper-noun entries (`Tex`, `Ted`), while
@@ -830,12 +848,14 @@ fn load_scowl_tiers(scowl_dir: &Path, entries: &mut HashMap<String, u64>) -> Res
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct DictZipIndex {
     chunk_offsets: Vec<u64>,
     chunk_sizes: Vec<u16>,
     uncompressed_chunk_len: usize,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn parse_dictzip_header(path: &Path) -> Result<DictZipIndex, String> {
     let mut f = File::open(path).map_err(|e| format!("open dictzip {}: {e}", path.display()))?;
     let mut hdr = [0u8; 10];
@@ -914,6 +934,7 @@ fn parse_dictzip_header(path: &Path) -> Result<DictZipIndex, String> {
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn load_wiktionary_parallel(dz_path: &Path) -> Result<(usize, HashMap<String, u64>), String> {
     let idx = parse_dictzip_header(dz_path)?;
     let num_chunks = idx.chunk_sizes.len();
@@ -957,6 +978,7 @@ fn load_wiktionary_parallel(dz_path: &Path) -> Result<(usize, HashMap<String, u6
     Ok((total_entries, merged))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct DictSliceParser {
     synced: bool,
     headword: Option<String>,
@@ -965,6 +987,7 @@ struct DictSliceParser {
     local_map: HashMap<String, u64>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl DictSliceParser {
     fn new(synced: bool) -> Self {
         Self {
@@ -1024,6 +1047,7 @@ impl DictSliceParser {
 
 /// Processes all Wiktionary entries whose headword starts inside `[start_chunk, end_chunk)`.
 /// Non-zero slices skip past the first `Ref: ` boundary line so split entries are parsed once.
+#[cfg(not(target_arch = "wasm32"))]
 fn process_dictzip_slice(
     dz_path: &Path,
     idx: &DictZipIndex,

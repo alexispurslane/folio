@@ -2,9 +2,12 @@
 //! user-data materialization so Chrome `Load unpacked` and Firefox `.xpi` installs survive
 //! AppImage exits and Nix store upgrades.
 
+#[cfg(not(target_arch = "wasm32"))]
 use aws_lc_rs::digest::{self, SHA256};
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
 use subtle::ConstantTimeEq;
 
 /// Subdirectory name under `share/folio/extensions`, `Resources/extensions`, and user data.
@@ -15,8 +18,10 @@ pub const SUBSTACK_EXTENSION_XPI_NAME: &str = "folio-substack-bridge.xpi";
 
 /// Compiled-in extension sources (`~34 KB` total) used as a zero-failure fallback when running
 /// outside a packaged Nix/AppImage/macOS bundle, and for building the unpacked Chrome folder.
+#[cfg(not(target_arch = "wasm32"))]
 const EMBEDDED_MANIFEST_JSON: &str =
     include_str!("../../../../extensions/folio-substack-bridge/manifest.json");
+#[cfg(not(target_arch = "wasm32"))]
 const EMBEDDED_SHARED_ASSETS: &[(&str, &[u8])] = &[
     (
         "bridge_core.js",
@@ -190,6 +195,18 @@ pub fn is_mozilla_signed_xpi(bytes: &[u8]) -> bool {
 /// Materializes or updates `folio-substack-bridge.xpi` and the unpacked `chrome/` extension folder
 /// inside `target_root`, preferring an on-disk `bundled_dir` (preserving any AMO-signed `.xpi`)
 /// and falling back to the compiled-in extension sources.
+#[cfg(target_arch = "wasm32")]
+pub fn materialize_substack_extension(
+    _bundled_dir: Option<&Path>,
+    _target_root: &Path,
+) -> Result<MaterializedSubstackExtension, String> {
+    Err("Substack browser extension is only supported on desktop".into())
+}
+
+/// Materializes or updates `folio-substack-bridge.xpi` and the unpacked `chrome/` extension folder
+/// inside `target_root`, preferring an on-disk `bundled_dir` (preserving any AMO-signed `.xpi`)
+/// and falling back to the compiled-in extension sources.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn materialize_substack_extension(
     bundled_dir: Option<&Path>,
     target_root: &Path,
@@ -227,6 +244,7 @@ pub fn materialize_substack_extension(
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn verify_asset_sha256(rel: &str, actual: &[u8], expected: &[u8]) -> Result<(), String> {
     let actual_hash = digest::digest(&SHA256, actual);
     let expected_hash = digest::digest(&SHA256, expected);
@@ -239,6 +257,7 @@ fn verify_asset_sha256(rel: &str, actual: &[u8], expected: &[u8]) -> Result<(), 
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn sync_chrome_from_dir(src_chrome: &Path, dest_chrome: &Path) -> Result<(), String> {
     let expected_manifest = build_chrome_manifest(EMBEDDED_MANIFEST_JSON)?;
     let manifest = fs::read(src_chrome.join("manifest.json"))
@@ -260,6 +279,7 @@ fn sync_chrome_from_dir(src_chrome: &Path, dest_chrome: &Path) -> Result<(), Str
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn sync_chrome_from_embedded(dest_chrome: &Path) -> Result<(), String> {
     let manifest = build_chrome_manifest(EMBEDDED_MANIFEST_JSON)?;
     write_if_changed(&dest_chrome.join("manifest.json"), &manifest)?;
@@ -269,6 +289,7 @@ fn sync_chrome_from_embedded(dest_chrome: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Ok(existing) = fs::read(path)
         && existing == bytes
@@ -304,6 +325,7 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn build_embedded_gecko_xpi() -> Result<Vec<u8>, String> {
     let manifest = build_gecko_manifest(EMBEDDED_MANIFEST_JSON)?;
     let mut entries: Vec<(&str, &[u8])> = Vec::with_capacity(EMBEDDED_SHARED_ASSETS.len() + 1);
@@ -312,6 +334,7 @@ fn build_embedded_gecko_xpi() -> Result<Vec<u8>, String> {
     Ok(folio_core::build_zip_archive(&entries))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn build_gecko_manifest(raw: &str) -> Result<Vec<u8>, String> {
     let mut root: serde_json::Value =
         serde_json::from_str(raw).map_err(|e| format!("invalid extension manifest JSON: {e}"))?;
@@ -328,6 +351,7 @@ fn build_gecko_manifest(raw: &str) -> Result<Vec<u8>, String> {
     Ok(out.into_bytes())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn build_chrome_manifest(raw: &str) -> Result<Vec<u8>, String> {
     let mut root: serde_json::Value =
         serde_json::from_str(raw).map_err(|e| format!("invalid extension manifest JSON: {e}"))?;

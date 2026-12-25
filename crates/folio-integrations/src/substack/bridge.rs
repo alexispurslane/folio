@@ -5,28 +5,51 @@ use crate::IntegrationError;
 use crate::oauth::zeroize_string;
 use crate::substack::types::{
     DiscoveredSubstackPublication, SubstackBridgeResult, SubstackDraftPayload,
-    is_substack_subdomain_host, normalize_substack_publication_url,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::substack::types::{is_substack_subdomain_host, normalize_substack_publication_url};
+#[cfg(not(target_arch = "wasm32"))]
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+#[cfg(not(target_arch = "wasm32"))]
 use base64::Engine;
+#[cfg(not(target_arch = "wasm32"))]
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64_URL;
+#[cfg(not(target_arch = "wasm32"))]
+use folio_core::time::Instant;
+#[cfg(not(target_arch = "wasm32"))]
 use serde_json::{Value, json};
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::{ErrorKind, Read, Write};
+#[cfg(not(target_arch = "wasm32"))]
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Mutex, mpsc};
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
 use subtle::ConstantTimeEq;
+#[cfg(not(target_arch = "wasm32"))]
 use url::{Host, Url};
 
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_HEADER_BYTES: usize = 16 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_BODY_BYTES: usize = 256 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_CONCURRENT_CONNS: usize = 8;
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_BRIDGE_ERROR_CHARS: usize = 256;
+#[cfg(not(target_arch = "wasm32"))]
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
+#[cfg(not(target_arch = "wasm32"))]
 const STREAM_IO_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(not(target_arch = "wasm32"))]
 const READ_POLL_SLICE: Duration = Duration::from_millis(25);
 
+#[cfg(not(target_arch = "wasm32"))]
 enum BridgeMode {
     Draft {
         payload: Box<SubstackDraftPayload>,
@@ -37,12 +60,14 @@ enum BridgeMode {
     Discover,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 enum RequestOutcome {
     Continue,
     DraftDone(Result<SubstackBridgeResult, IntegrationError>),
     DiscoverDone(Result<Vec<DiscoveredSubstackPublication>, IntegrationError>),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct BridgeSharedState {
     port: u16,
     token: String,
@@ -51,6 +76,7 @@ struct BridgeSharedState {
     active_conns: AtomicUsize,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for BridgeSharedState {
     fn drop(&mut self) {
         zeroize_string(&mut self.token);
@@ -60,10 +86,12 @@ impl Drop for BridgeSharedState {
 /// Ephemeral one-shot loopback bridge bound strictly to `127.0.0.1:0` with a single-use random
 /// authentication token.
 pub struct SubstackBridgeServer {
+    #[cfg(not(target_arch = "wasm32"))]
     listener: TcpListener,
     port: u16,
     token: String,
     handoff_url: String,
+    #[cfg(not(target_arch = "wasm32"))]
     mode: BridgeMode,
     cancel: Arc<AtomicBool>,
 }
@@ -75,6 +103,7 @@ impl Drop for SubstackBridgeServer {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn parse_paired_substack_host(raw: Option<&str>) -> Option<String> {
     let normalized = normalize_substack_publication_url(raw?).ok()?;
     let host = Url::parse(&normalized)
@@ -87,41 +116,63 @@ fn parse_paired_substack_host(raw: Option<&str>) -> Option<String> {
 impl SubstackBridgeServer {
     /// Starts a one-shot bridge serving `payload` and its image binaries for one Substack draft.
     pub fn start_draft_job(payload: SubstackDraftPayload) -> Result<Self, IntegrationError> {
-        let normalized = normalize_substack_publication_url(&payload.publication_url)?;
-        let expected_host = Url::parse(&normalized)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
-            .ok_or_else(|| IntegrationError::Protocol("Invalid Substack publication host".into()))?;
-        let paired_substack_host = parse_paired_substack_host(payload.substack_url.as_deref());
-        let (listener, port, token) = bind_ephemeral_bridge()?;
-        let handoff_url = format!("{normalized}/publish/posts#folio_job={port}:{token}");
-        Ok(Self {
-            listener,
-            port,
-            token,
-            handoff_url,
-            mode: BridgeMode::Draft {
-                payload: Box::new(payload),
-                expected_host,
-                paired_substack_host,
-                job_fetched: false,
-            },
-            cancel: Arc::new(AtomicBool::new(false)),
-        })
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = payload;
+            Err(IntegrationError::UnsupportedPlatform(
+                "Substack local loopback bridge is only supported on desktop".into(),
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let normalized = normalize_substack_publication_url(&payload.publication_url)?;
+            let expected_host = Url::parse(&normalized)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+                .ok_or_else(|| {
+                    IntegrationError::Protocol("Invalid Substack publication host".into())
+                })?;
+            let paired_substack_host = parse_paired_substack_host(payload.substack_url.as_deref());
+            let (listener, port, token) = bind_ephemeral_bridge()?;
+            let handoff_url = format!("{normalized}/publish/posts#folio_job={port}:{token}");
+            Ok(Self {
+                listener,
+                port,
+                token,
+                handoff_url,
+                mode: BridgeMode::Draft {
+                    payload: Box::new(payload),
+                    expected_host,
+                    paired_substack_host,
+                    job_fetched: false,
+                },
+                cancel: Arc::new(AtomicBool::new(false)),
+            })
+        }
     }
 
     /// Starts a one-shot bridge awaiting publication discovery from the logged-in browser tab.
     pub fn start_discover_job() -> Result<Self, IntegrationError> {
-        let (listener, port, token) = bind_ephemeral_bridge()?;
-        let handoff_url = format!("https://substack.com/publish/home#folio_connect={port}:{token}");
-        Ok(Self {
-            listener,
-            port,
-            token,
-            handoff_url,
-            mode: BridgeMode::Discover,
-            cancel: Arc::new(AtomicBool::new(false)),
-        })
+        #[cfg(target_arch = "wasm32")]
+        {
+            Err(IntegrationError::UnsupportedPlatform(
+                "Substack local loopback bridge is only supported on desktop".into(),
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (listener, port, token) = bind_ephemeral_bridge()?;
+            let handoff_url =
+                format!("https://substack.com/publish/home#folio_connect={port}:{token}");
+            Ok(Self {
+                listener,
+                port,
+                token,
+                handoff_url,
+                mode: BridgeMode::Discover,
+                cancel: Arc::new(AtomicBool::new(false)),
+            })
+        }
     }
 
     /// Attaches a shared cancellation flag so callers can abort the listener immediately on UI
@@ -154,15 +205,25 @@ impl SubstackBridgeServer {
         self,
         timeout: Duration,
     ) -> Result<SubstackBridgeResult, IntegrationError> {
-        match self.run_concurrent_wait_loop(
-            timeout,
-            "Substack publishing cancelled.",
-            "Timed out waiting for the Folio Substack browser extension.",
-        )? {
-            RequestOutcome::DraftDone(res) => res,
-            _ => Err(IntegrationError::Protocol(
-                "Unexpected bridge completion outcome.".into(),
-            )),
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = timeout;
+            Err(IntegrationError::UnsupportedPlatform(
+                "Substack local loopback bridge is only supported on desktop".into(),
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            match self.run_concurrent_wait_loop(
+                timeout,
+                "Substack publishing cancelled.",
+                "Timed out waiting for the Folio Substack browser extension.",
+            )? {
+                RequestOutcome::DraftDone(res) => res,
+                _ => Err(IntegrationError::Protocol(
+                    "Unexpected bridge completion outcome.".into(),
+                )),
+            }
         }
     }
 
@@ -171,18 +232,29 @@ impl SubstackBridgeServer {
         self,
         timeout: Duration,
     ) -> Result<Vec<DiscoveredSubstackPublication>, IntegrationError> {
-        match self.run_concurrent_wait_loop(
-            timeout,
-            "Substack browser detection cancelled.",
-            "Timed out waiting for Substack browser detection.",
-        )? {
-            RequestOutcome::DiscoverDone(res) => res,
-            _ => Err(IntegrationError::Protocol(
-                "Unexpected bridge completion outcome.".into(),
-            )),
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = timeout;
+            Err(IntegrationError::UnsupportedPlatform(
+                "Substack local loopback bridge is only supported on desktop".into(),
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            match self.run_concurrent_wait_loop(
+                timeout,
+                "Substack browser detection cancelled.",
+                "Timed out waiting for Substack browser detection.",
+            )? {
+                RequestOutcome::DiscoverDone(res) => res,
+                _ => Err(IntegrationError::Protocol(
+                    "Unexpected bridge completion outcome.".into(),
+                )),
+            }
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn run_concurrent_wait_loop(
         self,
         timeout: Duration,
@@ -249,7 +321,11 @@ impl SubstackBridgeServer {
     }
 }
 
-fn spawn_bridge_connection_worker(
+#[cfg(not(target_arch = "wasm32"))]
+mod server_impl {
+    use super::*;
+
+pub(super) fn spawn_bridge_connection_worker(
     mut stream: TcpStream,
     shared: Arc<BridgeSharedState>,
     done_tx: mpsc::Sender<RequestOutcome>,
@@ -396,7 +472,7 @@ fn dispatch_bridge_request(
     }
 }
 
-fn bind_ephemeral_bridge() -> Result<(TcpListener, u16, String), IntegrationError> {
+pub(super) fn bind_ephemeral_bridge() -> Result<(TcpListener, u16, String), IntegrationError> {
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
@@ -835,3 +911,6 @@ fn write_binary_response(stream: &mut TcpStream, status: u16, content_type: &str
     let _ = stream.flush();
     let _ = stream.shutdown(std::net::Shutdown::Write);
 }
+}
+#[cfg(not(target_arch = "wasm32"))]
+use server_impl::{bind_ephemeral_bridge, spawn_bridge_connection_worker};

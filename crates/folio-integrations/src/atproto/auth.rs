@@ -2,14 +2,17 @@
 //! `com.atproto.server.createSession` (with `AuthFactorTokenRequired` email 2FA).
 
 use crate::IntegrationError;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::atproto::types::OAuthSessionCredentials;
 use crate::atproto::types::{
     AtprotoAccountSession, AtprotoAuthOutcome, AtprotoCredentials, LegacySessionCredentials,
-    OAuthSessionCredentials,
 };
 use crate::error::{format_http_error, format_redacted_json_error};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::http_guard::ct_eq_str;
 use crate::http_guard::{
-    EndpointPolicy, MAX_METADATA_AND_TOKEN_BYTES, ct_eq_str, is_blocked_local_hostname,
-    read_bounded_text, validate_endpoint_url,
+    EndpointPolicy, MAX_METADATA_AND_TOKEN_BYTES, is_blocked_local_hostname, read_bounded_text,
+    validate_endpoint_url,
 };
 use crate::oauth::{DpopKeyPair, LoopbackCallbackListener, PkceChallenge, zeroize_string};
 use reqwest::StatusCode;
@@ -83,6 +86,7 @@ pub struct PendingAtprotoOAuth {
     pub dpop_key: DpopKeyPair,
     pub auth_dpop_nonce: Option<String>,
     pub listener: LoopbackCallbackListener,
+    #[cfg(not(target_arch = "wasm32"))]
     config: AtprotoClientConfig,
 }
 
@@ -570,6 +574,7 @@ async fn fetch_json_get<T: serde::de::DeserializeOwned>(
         .map_err(|e| IntegrationError::Protocol(format!("invalid {label} metadata JSON: {e}")))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn extract_dpop_nonce_header(headers: &HeaderMap) -> Option<String> {
     headers
         .get("dpop-nonce")
@@ -623,6 +628,7 @@ pub(crate) fn is_use_dpop_nonce_error(status: StatusCode, headers: &HeaderMap, b
 
 /// Posts a URL-encoded form to an ATProto Authorization Server endpoint with an ES256 `DPoP`
 /// proof, retrying once automatically when the server challenges with a fresh `use_dpop_nonce`.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn post_form_with_dpop(
     client: &reqwest::Client,
     endpoint: &str,
@@ -684,6 +690,7 @@ pub(crate) async fn post_form_with_dpop(
     ))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn build_effective_client_id(cfg: &AtprotoClientConfig, redirect_uri: &str) -> String {
     if cfg.client_id.trim() == "http://localhost" {
         let qs = url::form_urlencoded::Serializer::new(String::new())
@@ -697,6 +704,21 @@ fn build_effective_client_id(cfg: &AtprotoClientConfig, redirect_uri: &str) -> S
 
 /// Starts ATProto OAuth 2.1: resolves identity, discovers AS, binds `127.0.0.1:0`, sends PAR
 /// with ES256 DPoP (+ `use_dpop_nonce` retry), and returns `PendingAtprotoOAuth` with browser URL.
+#[cfg(target_arch = "wasm32")]
+pub async fn start_atproto_oauth(
+    _client: &reqwest::Client,
+    _handle_or_did: &str,
+    _cfg: &AtprotoClientConfig,
+) -> Result<PendingAtprotoOAuth, IntegrationError> {
+    Err(IntegrationError::UnsupportedPlatform(
+        "ATProto loopback OAuth is only supported on desktop; sign in with an app password instead"
+            .into(),
+    ))
+}
+
+/// Starts ATProto OAuth 2.1: resolves identity, discovers AS, binds `127.0.0.1:0`, sends PAR
+/// with ES256 DPoP (+ `use_dpop_nonce` retry), and returns `PendingAtprotoOAuth` with browser URL.
+#[cfg(not(target_arch = "wasm32"))]
 pub async fn start_atproto_oauth(
     client: &reqwest::Client,
     handle_or_did: &str,
@@ -777,6 +799,22 @@ pub async fn start_atproto_oauth(
 /// Awaits the loopback callback, verifies `state`/`iss`/`sub`/`token_type`/`scope` and
 /// re-verifies `sub -> PDS -> issuer`, exchanges the code with PKCE + ES256 DPoP (+ nonce retry),
 /// and returns a persistent [`AtprotoAccountSession`].
+#[cfg(target_arch = "wasm32")]
+pub async fn complete_atproto_oauth(
+    _client: &reqwest::Client,
+    _pending: PendingAtprotoOAuth,
+    _timeout: Duration,
+) -> Result<AtprotoAccountSession, IntegrationError> {
+    Err(IntegrationError::UnsupportedPlatform(
+        "ATProto loopback OAuth is only supported on desktop; sign in with an app password instead"
+            .into(),
+    ))
+}
+
+/// Awaits the loopback callback, verifies `state`/`iss`/`sub`/`token_type`/`scope` and
+/// re-verifies `sub -> PDS -> issuer`, exchanges the code with PKCE + ES256 DPoP (+ nonce retry),
+/// and returns a persistent [`AtprotoAccountSession`].
+#[cfg(not(target_arch = "wasm32"))]
 pub async fn complete_atproto_oauth(
     client: &reqwest::Client,
     pending: PendingAtprotoOAuth,
@@ -915,6 +953,22 @@ pub async fn complete_atproto_oauth(
 }
 
 /// Revokes ATProto OAuth session tokens at the discovered `revocation_endpoint` (best-effort).
+#[cfg(target_arch = "wasm32")]
+pub async fn revoke_atproto_session(
+    _client: &reqwest::Client,
+    session: &mut AtprotoAccountSession,
+    _policy: EndpointPolicy,
+) -> Result<(), IntegrationError> {
+    match session.credentials {
+        AtprotoCredentials::Legacy(_) => Ok(()),
+        AtprotoCredentials::OAuth(_) => Err(IntegrationError::UnsupportedPlatform(
+            "ATProto OAuth session revocation is only supported on desktop".into(),
+        )),
+    }
+}
+
+/// Revokes ATProto OAuth session tokens at the discovered `revocation_endpoint` (best-effort).
+#[cfg(not(target_arch = "wasm32"))]
 pub async fn revoke_atproto_session(
     client: &reqwest::Client,
     session: &mut AtprotoAccountSession,
@@ -947,6 +1001,7 @@ pub async fn revoke_atproto_session(
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn verify_subject_pds_issuer(
     client: &reqwest::Client,
     sub_did: &str,

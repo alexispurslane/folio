@@ -571,20 +571,27 @@ pub fn candidate_dict_paths_for_exe(exe_path: &Path) -> Vec<PathBuf> {
 
 /// Candidate paths checked by `SpellDictionary::load_default`.
 pub fn candidate_system_dict_paths() -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    if let Ok(dir) = std::env::var("FOLIO_DICT_DIR")
-        && !dir.is_empty()
+    #[cfg(target_arch = "wasm32")]
     {
-        paths.push(PathBuf::from(dir).join("en.fst"));
+        vec![PathBuf::from("share/folio/en.fst")]
     }
-    if let Ok(exe) = std::env::current_exe() {
-        paths.extend(candidate_dict_paths_for_exe(&exe));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut paths = Vec::new();
+        if let Ok(dir) = std::env::var("FOLIO_DICT_DIR")
+            && !dir.is_empty()
+        {
+            paths.push(PathBuf::from(dir).join("en.fst"));
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            paths.extend(candidate_dict_paths_for_exe(&exe));
+        }
+        if let Some(data_dir) = dirs::data_local_dir() {
+            paths.push(data_dir.join("folio").join("en.fst"));
+        }
+        paths.push(PathBuf::from("share/folio/en.fst"));
+        paths
     }
-    if let Some(data_dir) = dirs::data_local_dir() {
-        paths.push(data_dir.join("folio").join("en.fst"));
-    }
-    paths.push(PathBuf::from("share/folio/en.fst"));
-    paths
 }
 
 fn dfa_builder_1() -> &'static LevenshteinAutomatonBuilder {

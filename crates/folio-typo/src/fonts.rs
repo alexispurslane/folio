@@ -62,6 +62,7 @@ impl ArticleFont {
 /// reside on an immutable read-only `/nix/store` mount, and heap-owned bytes (`Owned`) otherwise.
 #[derive(Clone)]
 pub enum FontBytes {
+    #[cfg(not(target_arch = "wasm32"))]
     Mmap(Arc<memmap2::Mmap>),
     Owned(Arc<Vec<u8>>),
 }
@@ -94,15 +95,24 @@ impl FontBytes {
     /// Returns `true` when backed by a zero-copy OS memory mapping rather than heap memory.
     #[must_use]
     pub fn is_mmap(&self) -> bool {
-        matches!(self, Self::Mmap(_))
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            matches!(self, Self::Mmap(_))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
     }
 
     /// Returns `true` when both handles share the exact same underlying allocation or mapping.
     #[must_use]
     pub fn ptr_eq(&self, other: &Self) -> bool {
         match (self, other) {
+            #[cfg(not(target_arch = "wasm32"))]
             (Self::Mmap(a), Self::Mmap(b)) => Arc::ptr_eq(a, b),
             (Self::Owned(a), Self::Owned(b)) => Arc::ptr_eq(a, b),
+            #[cfg(not(target_arch = "wasm32"))]
             _ => false,
         }
     }
@@ -111,6 +121,7 @@ impl FontBytes {
     #[must_use]
     pub fn to_blob(&self) -> Blob<u8> {
         let arc: Arc<dyn AsRef<[u8]> + Send + Sync> = match self {
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Mmap(m) => {
                 let cloned: Arc<memmap2::Mmap> = Arc::clone(m);
                 cloned
@@ -129,6 +140,7 @@ impl FontBytes {
     pub fn to_vec_arc(&self) -> Arc<Vec<u8>> {
         match self {
             Self::Owned(v) => Arc::clone(v),
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Mmap(m) => Arc::new(m.as_ref().to_vec()),
         }
     }
@@ -139,6 +151,7 @@ impl Deref for FontBytes {
 
     fn deref(&self) -> &Self::Target {
         match self {
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Mmap(m) => m.as_ref(),
             Self::Owned(v) => v.as_slice(),
         }
@@ -154,6 +167,7 @@ impl AsRef<[u8]> for FontBytes {
 impl fmt::Debug for FontBytes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Mmap(m) => write!(f, "FontBytes::Mmap({} bytes)", m.len()),
             Self::Owned(v) => write!(f, "FontBytes::Owned({} bytes)", v.len()),
         }
@@ -230,6 +244,34 @@ impl FontLibrary {
         {
             Self::load_bundled_only(font_dir, false)
         }
+    }
+
+    /// Constructs a `FontLibrary` directly from in-memory `(file_name, raw_bytes)` font blobs
+    /// without accessing the host filesystem or scanning system fonts.
+    pub fn from_named_font_blobs<I, S>(blobs: I) -> Self
+    where
+        I: IntoIterator<Item = (S, Vec<u8>)>,
+        S: Into<String>,
+    {
+        let mut reg = FontRegistrationState::new(false);
+        for (raw_name, bytes) in blobs {
+            if bytes.is_empty() {
+                continue;
+            }
+            let name = raw_name.into();
+            let file_name = Path::new(&name)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(name.as_str())
+                .to_ascii_lowercase();
+            let data = FontBytes::Owned(Arc::new(bytes));
+            reg.register_font_bytes(&file_name, PathBuf::from(name), data);
+        }
+        reg.finish(
+            false,
+            #[cfg(target_os = "linux")]
+            HashSet::new(),
+        )
     }
 
     /// Returns a monotonic counter incremented whenever background font registration updates the
@@ -348,16 +390,10 @@ impl FontLibrary {
         // Keep `Collection` unshared during bulk bundled registration to avoid per-face mutex
         // locks and `sync_shared()` deep clones. Callers needing cross-thread sharing call
         // `collection.make_shared()` after startup seeding completes.
-        let mut collection = Collection::new(CollectionOptions {
-            shared: false,
-            system_fonts: cfg!(not(target_os = "linux")),
-        });
-
-        let mut faces = Vec::new();
-        let mut family_by_preset: HashMap<ArticleFont, String> = HashMap::new();
-        let mut ui_family = String::from("Inter");
-        let mut code_family = String::from("iA Writer Mono");
-        let mut math_font_data: Option<Arc<Vec<u8>>> = None;
+        let mut reg = FontRegistrationState::new(cfg!(all(
+            not(target_os = "linux"),
+            not(target_arch = "wasm32")
+        )));
 
         for path in font_files {
             let file_name = path
@@ -377,60 +413,14 @@ impl FontLibrary {
             let Ok(data) = FontBytes::from_path(&path) else {
                 continue;
             };
-
-            if file_name.contains("stixtwomath")
-                && (math_font_data.is_none() || file_name.ends_with(".otf"))
-            {
-                math_font_data = Some(data.to_vec_arc());
-            }
-
-            let blob = data.to_blob();
-            // iAWriterQuattroV-Italic.ttf and iAWriterMonoV-Italic.ttf clear the variable master
-            // italic bit in OS/2; declare FontStyle::Italic explicitly so Parley matches *italic*.
-            let info_override = file_name.contains("italic").then(|| FontInfoOverride {
-                style: Some(FontStyle::Italic),
-                ..Default::default()
-            });
-            let registered = collection.register_fonts(blob, info_override);
-            for (family_id, _infos) in registered {
-                let Some(name) = collection.family_name(family_id).map(str::to_owned) else {
-                    continue;
-                };
-                classify_registered_family(
-                    &name,
-                    &mut family_by_preset,
-                    &mut ui_family,
-                    &mut code_family,
-                );
-                faces.push(LoadedFontFace {
-                    family_name: name,
-                    path: path.clone(),
-                    data: data.clone(),
-                });
-            }
+            reg.register_font_bytes(&file_name, path, data);
         }
 
-        let source_cache = if shared_source_cache {
-            SourceCache::new_shared()
-        } else {
-            SourceCache::default()
-        };
-        let font_cx = FontContext {
-            collection,
-            source_cache,
-        };
-
-        Self {
-            font_cx,
-            faces,
-            family_by_preset,
-            ui_family,
-            code_family,
-            math_font_data,
+        reg.finish(
+            shared_source_cache,
             #[cfg(target_os = "linux")]
-            bundled_excluded_paths: Arc::new(excluded_canonical),
-            font_epoch: Arc::new(AtomicU64::new(0)),
-        }
+            excluded_canonical,
+        )
     }
 
     /// Loads fonts from disk without process-wide caching, using `FOLIO_FONT_DIR` if present,
@@ -528,6 +518,95 @@ impl FontLibrary {
             }
         }
         out
+    }
+}
+
+struct FontRegistrationState {
+    collection: Collection,
+    faces: Vec<LoadedFontFace>,
+    family_by_preset: HashMap<ArticleFont, String>,
+    ui_family: String,
+    code_family: String,
+    math_font_data: Option<Arc<Vec<u8>>>,
+}
+
+impl FontRegistrationState {
+    fn new(system_fonts: bool) -> Self {
+        Self {
+            collection: Collection::new(CollectionOptions {
+                shared: false,
+                system_fonts,
+            }),
+            faces: Vec::new(),
+            family_by_preset: HashMap::new(),
+            ui_family: String::from("Inter"),
+            code_family: String::from("iA Writer Mono"),
+            math_font_data: None,
+        }
+    }
+
+    fn register_font_bytes(&mut self, file_name_lower: &str, path: PathBuf, data: FontBytes) {
+        let blob = data.to_blob();
+        // iAWriterQuattroV-Italic.ttf and iAWriterMonoV-Italic.ttf clear the variable master
+        // italic bit in OS/2; declare FontStyle::Italic explicitly so Parley matches *italic*.
+        let info_override = file_name_lower
+            .contains("italic")
+            .then(|| FontInfoOverride {
+                style: Some(FontStyle::Italic),
+                ..Default::default()
+            });
+        let registered = self.collection.register_fonts(blob, info_override);
+        if registered.is_empty() {
+            return;
+        }
+        if file_name_lower.contains("stixtwomath")
+            && (self.math_font_data.is_none() || file_name_lower.ends_with(".otf"))
+        {
+            self.math_font_data = Some(data.to_vec_arc());
+        }
+        for (family_id, _infos) in registered {
+            let Some(name) = self.collection.family_name(family_id).map(str::to_owned) else {
+                continue;
+            };
+            classify_registered_family(
+                &name,
+                &mut self.family_by_preset,
+                &mut self.ui_family,
+                &mut self.code_family,
+            );
+            self.faces.push(LoadedFontFace {
+                family_name: name,
+                path: path.clone(),
+                data: data.clone(),
+            });
+        }
+    }
+
+    fn finish(
+        self,
+        shared_source_cache: bool,
+        #[cfg(target_os = "linux")] bundled_excluded_paths: HashSet<PathBuf>,
+    ) -> FontLibrary {
+        let source_cache = if shared_source_cache {
+            SourceCache::new_shared()
+        } else {
+            SourceCache::default()
+        };
+        let font_cx = FontContext {
+            collection: self.collection,
+            source_cache,
+        };
+        FontLibrary {
+            font_cx,
+            faces: self.faces,
+            family_by_preset: self.family_by_preset,
+            ui_family: self.ui_family,
+            code_family: self.code_family,
+            math_font_data: self.math_font_data,
+            #[cfg(target_os = "linux")]
+            bundled_excluded_paths: Arc::new(bundled_excluded_paths),
+            font_epoch: Arc::new(AtomicU64::new(0)),
+        }
     }
 }
 

@@ -2,12 +2,17 @@
 //! (`DocumentSidecar`), sharing canonical path hashing, untitled-slot tracking, and atomic
 //! persistence with `crate::autosave`.
 
+use crate::vfs::ByteStore;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
+#[cfg(not(target_arch = "wasm32"))]
 use std::ffi::OsString;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 
 /// Current JSON schema version for durable per-document sidecar files.
 pub const DOCUMENT_SIDECAR_SCHEMA_VERSION: u32 = 1;
@@ -88,6 +93,7 @@ impl DocumentKey {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn resolve_components_into(
     path: &Path,
     acc: &mut PathBuf,
@@ -154,21 +160,28 @@ pub fn normalize_path_for_document_key(path: &Path) -> PathBuf {
     if path.as_os_str().is_empty() {
         return PathBuf::new();
     }
-    if let Ok(canon) = fs::canonicalize(path) {
-        return canon;
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::document::normalize_lexical_path(path)
     }
-    let mut acc = if path.is_relative() {
-        fs::canonicalize(".").unwrap_or_default()
-    } else {
-        PathBuf::new()
-    };
-    let mut tail = Vec::new();
-    let mut symlink_depth = 0usize;
-    resolve_components_into(path, &mut acc, &mut tail, &mut symlink_depth);
-    for seg in tail {
-        acc.push(seg);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Ok(canon) = fs::canonicalize(path) {
+            return canon;
+        }
+        let mut acc = if path.is_relative() {
+            fs::canonicalize(".").unwrap_or_default()
+        } else {
+            PathBuf::new()
+        };
+        let mut tail = Vec::new();
+        let mut symlink_depth = 0usize;
+        resolve_components_into(path, &mut acc, &mut tail, &mut symlink_depth);
+        for seg in tail {
+            acc.push(seg);
+        }
+        acc
     }
-    acc
 }
 
 /// Persisted link between one local Folio document and its published ATProto record inside a
@@ -274,29 +287,30 @@ fn sidecar_load_error_to_io(err: SidecarLoadError) -> io::Error {
     }
 }
 
-fn quarantine_corrupt_sidecar(path: &Path) {
+fn quarantine_corrupt_sidecar_in<S: ByteStore>(store: &S, path: &Path) {
     let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
         return;
     };
     let parent = crate::autosave::normalized_parent_dir(path);
     let mut candidate = parent.join(format!("{file_name}.corrupt"));
     let mut suffix = 1u64;
-    while fs::symlink_metadata(&candidate).is_ok() {
+    while store.entry_exists(&candidate) {
         candidate = parent.join(format!("{file_name}.corrupt.{suffix}"));
         suffix = suffix.saturating_add(1);
     }
-    if fs::rename(path, &candidate).is_ok() {
-        let _ = crate::autosave::sync_parent_dir(parent);
+    if store.rename(path, &candidate).is_ok() {
+        let _ = store.sync_parent_dir(parent);
     }
 }
 
-/// Loads `DocumentSidecar` for `key`, returning `Ok(None)` when absent and preserving errors.
-pub fn try_load_document_sidecar(
+/// Loads `DocumentSidecar` for `key` from `store`, returning `Ok(None)` when absent and preserving errors.
+pub fn try_load_document_sidecar_in<S: ByteStore>(
+    store: &S,
     sidecar_dir: &Path,
     key: &DocumentKey,
 ) -> Result<Option<DocumentSidecar>, SidecarLoadError> {
     let path = sidecar_path(sidecar_dir, key);
-    let bytes = match fs::read(&path) {
+    let bytes = match store.read(&path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(SidecarLoadError::Io(err)),
@@ -306,18 +320,72 @@ pub fn try_load_document_sidecar(
         .map_err(SidecarLoadError::CorruptJson)
 }
 
+/// Loads `DocumentSidecar` for `key`, returning `Ok(None)` when absent and preserving errors.
+pub fn try_load_document_sidecar(
+    sidecar_dir: &Path,
+    key: &DocumentKey,
+) -> Result<Option<DocumentSidecar>, SidecarLoadError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        try_load_document_sidecar_in(&crate::vfs::NativeFs, sidecar_dir, key)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        try_load_document_sidecar_in(crate::vfs::global_wasm_vfs(), sidecar_dir, key)
+    }
+}
+
+/// Loads `DocumentSidecar` for `key` from `store`, quarantining corrupt JSON to
+/// `<stem>.json.corrupt` before returning an empty default, and leaving unreadable files untouched.
+#[must_use]
+pub fn load_document_sidecar_in<S: ByteStore>(
+    store: &S,
+    sidecar_dir: &Path,
+    key: &DocumentKey,
+) -> DocumentSidecar {
+    match try_load_document_sidecar_in(store, sidecar_dir, key) {
+        Ok(Some(sidecar)) => sidecar,
+        Ok(None) | Err(SidecarLoadError::Io(_)) => DocumentSidecar::default(),
+        Err(SidecarLoadError::CorruptJson(_)) => {
+            quarantine_corrupt_sidecar_in(store, &sidecar_path(sidecar_dir, key));
+            DocumentSidecar::default()
+        }
+    }
+}
+
 /// Loads `DocumentSidecar` for `key`, quarantining corrupt JSON to `<stem>.json.corrupt`
 /// before returning an empty default, and leaving unreadable files untouched.
 #[must_use]
 pub fn load_document_sidecar(sidecar_dir: &Path, key: &DocumentKey) -> DocumentSidecar {
-    match try_load_document_sidecar(sidecar_dir, key) {
-        Ok(Some(sidecar)) => sidecar,
-        Ok(None) | Err(SidecarLoadError::Io(_)) => DocumentSidecar::default(),
-        Err(SidecarLoadError::CorruptJson(_)) => {
-            quarantine_corrupt_sidecar(&sidecar_path(sidecar_dir, key));
-            DocumentSidecar::default()
-        }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        load_document_sidecar_in(&crate::vfs::NativeFs, sidecar_dir, key)
     }
+    #[cfg(target_arch = "wasm32")]
+    {
+        load_document_sidecar_in(crate::vfs::global_wasm_vfs(), sidecar_dir, key)
+    }
+}
+
+/// Atomically persists `sidecar` for `key` in `store`, deleting the file when `sidecar.is_empty()`.
+///
+/// Refuses to overwrite or delete an existing sidecar file that is unreadable or contains
+/// corrupt JSON.
+pub fn save_document_sidecar_in<S: ByteStore>(
+    store: &S,
+    sidecar_dir: &Path,
+    key: &DocumentKey,
+    sidecar: &DocumentSidecar,
+) -> io::Result<()> {
+    let _existing =
+        try_load_document_sidecar_in(store, sidecar_dir, key).map_err(sidecar_load_error_to_io)?;
+    if sidecar.is_empty() {
+        delete_document_sidecar_if_exists_in(store, sidecar_dir, key);
+        return Ok(());
+    }
+    let path = sidecar_path(sidecar_dir, key);
+    let bytes = serde_json::to_vec_pretty(sidecar).map_err(io::Error::other)?;
+    store.atomic_write_bytes(&path, &bytes, None)
 }
 
 /// Atomically persists `sidecar` for `key`, deleting the file when `sidecar.is_empty()`.
@@ -329,22 +397,57 @@ pub fn save_document_sidecar(
     key: &DocumentKey,
     sidecar: &DocumentSidecar,
 ) -> io::Result<()> {
-    let _existing =
-        try_load_document_sidecar(sidecar_dir, key).map_err(sidecar_load_error_to_io)?;
-    if sidecar.is_empty() {
-        delete_document_sidecar_if_exists(sidecar_dir, key);
-        return Ok(());
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        save_document_sidecar_in(&crate::vfs::NativeFs, sidecar_dir, key, sidecar)
     }
+    #[cfg(target_arch = "wasm32")]
+    {
+        save_document_sidecar_in(crate::vfs::global_wasm_vfs(), sidecar_dir, key, sidecar)
+    }
+}
+
+/// Best-effort deletion of the durable sidecar file for `key` in `store`.
+pub fn delete_document_sidecar_if_exists_in<S: ByteStore>(
+    store: &S,
+    sidecar_dir: &Path,
+    key: &DocumentKey,
+) {
     let path = sidecar_path(sidecar_dir, key);
-    let bytes = serde_json::to_vec_pretty(sidecar).map_err(io::Error::other)?;
-    crate::autosave::atomic_write_bytes(&path, &bytes, None)
+    let _ = store.remove_file(&path);
+    let _ = store.sync_parent_dir(crate::autosave::normalized_parent_dir(&path));
 }
 
 /// Best-effort deletion of the durable sidecar file for `key`.
 pub fn delete_document_sidecar_if_exists(sidecar_dir: &Path, key: &DocumentKey) {
-    let path = sidecar_path(sidecar_dir, key);
-    let _ = fs::remove_file(&path);
-    let _ = crate::autosave::sync_parent_dir(crate::autosave::normalized_parent_dir(&path));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        delete_document_sidecar_if_exists_in(&crate::vfs::NativeFs, sidecar_dir, key);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        delete_document_sidecar_if_exists_in(crate::vfs::global_wasm_vfs(), sidecar_dir, key);
+    }
+}
+
+/// Atomically migrates a sidecar from `from` to `to` in `store`.
+pub fn migrate_document_sidecar_in<S: ByteStore>(
+    store: &S,
+    sidecar_dir: &Path,
+    from: &DocumentKey,
+    to: &DocumentKey,
+) -> io::Result<()> {
+    if from == to || from.stem() == to.stem() {
+        return Ok(());
+    }
+    let loaded =
+        try_load_document_sidecar_in(store, sidecar_dir, from).map_err(sidecar_load_error_to_io)?;
+    let dest_sidecar = loaded.as_ref().cloned().unwrap_or_default();
+    save_document_sidecar_in(store, sidecar_dir, to, &dest_sidecar)?;
+    if loaded.is_some() {
+        delete_document_sidecar_if_exists_in(store, sidecar_dir, from);
+    }
+    Ok(())
 }
 
 /// Atomically migrates a sidecar from `from` to `to` (such as on `Save As` or tab detach).
@@ -356,17 +459,23 @@ pub fn migrate_document_sidecar(
     from: &DocumentKey,
     to: &DocumentKey,
 ) -> io::Result<()> {
-    if from == to || from.stem() == to.stem() {
-        return Ok(());
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        migrate_document_sidecar_in(&crate::vfs::NativeFs, sidecar_dir, from, to)
     }
-    let loaded =
-        try_load_document_sidecar(sidecar_dir, from).map_err(sidecar_load_error_to_io)?;
-    let dest_sidecar = loaded.as_ref().cloned().unwrap_or_default();
-    save_document_sidecar(sidecar_dir, to, &dest_sidecar)?;
-    if loaded.is_some() {
-        delete_document_sidecar_if_exists(sidecar_dir, from);
+    #[cfg(target_arch = "wasm32")]
+    {
+        migrate_document_sidecar_in(crate::vfs::global_wasm_vfs(), sidecar_dir, from, to)
     }
-    Ok(())
+}
+
+/// Lists untitled slot IDs (`untitled-<slot>.json`) present in `sidecar_dir` inside `store`.
+#[must_use]
+pub fn list_untitled_sidecar_slots_in<S: ByteStore>(store: &S, sidecar_dir: &Path) -> Vec<String> {
+    crate::autosave::list_untitled_entries_with_suffix_in(store, sidecar_dir, ".json")
+        .into_iter()
+        .map(|(slot, _)| slot)
+        .collect()
 }
 
 /// Lists untitled slot IDs (`untitled-<slot>.json`) present in `sidecar_dir`.

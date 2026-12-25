@@ -22,12 +22,15 @@ use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::thread::{self, JoinHandle};
+#[cfg(not(target_arch = "wasm32"))]
+use std::thread;
+use std::thread::JoinHandle;
 
 /// Stride (in blocks) between cancellation polls and `papaya` epoch guard re-pins.
 const CANCEL_CHECK_INTERVAL: usize = 256;
 
 /// Upper bound on automatic worker threads so huge-core systems do not over-partition.
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_POOL_WORKERS: usize = 32;
 
 /// Lock-free monotonic cancellation token backed by an `Arc<AtomicU64>` sequence counter.
@@ -149,15 +152,37 @@ impl BlockEvalPool {
     /// Returns the process-wide shared pool sized from `std::thread::available_parallelism()`.
     pub fn global() -> &'static Self {
         GLOBAL_POOL.get_or_init(|| {
-            let workers = thread::available_parallelism()
-                .map(usize::from)
-                .unwrap_or(1)
-                .clamp(1, MAX_POOL_WORKERS);
-            Self::new(workers)
+            #[cfg(target_arch = "wasm32")]
+            {
+                Self::new(1)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let workers = thread::available_parallelism()
+                    .map(usize::from)
+                    .unwrap_or(1)
+                    .clamp(1, MAX_POOL_WORKERS);
+                Self::new(workers)
+            }
         })
     }
 
-    /// Creates a persistent pool with `worker_count.max(1)` reusable OS threads.
+    /// Creates a persistent pool with `worker_count.max(1)` reusable OS threads
+    /// (or a single-worker inline pool with zero OS threads on `wasm32`).
+    #[cfg(target_arch = "wasm32")]
+    pub fn new(_worker_count: usize) -> Self {
+        let (_tx, rx) = unbounded::<PoolTask>();
+        Self {
+            tx: None,
+            rx,
+            worker_count: 1,
+            handles: Vec::new(),
+        }
+    }
+
+    /// Creates a persistent pool with `worker_count.max(1)` reusable OS threads
+    /// (or a single-worker inline pool with zero OS threads on `wasm32`).
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new(worker_count: usize) -> Self {
         let count = worker_count.max(1);
         let (tx, rx) = unbounded::<PoolTask>();

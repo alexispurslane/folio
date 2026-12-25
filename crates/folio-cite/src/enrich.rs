@@ -4,8 +4,8 @@
 use crate::filter::normalize_domain;
 use crate::model::{CitationKind, CiteError, MetadataUpdate};
 use crate::net_guard::{
-    read_response_bytes_capped, read_response_html_head_capped, resolve_and_verify_public_host,
-    validate_public_http_url,
+    apply_request_timeout, read_response_bytes_capped, read_response_html_head_capped,
+    resolve_and_verify_public_host, validate_public_http_url,
 };
 use serde_json::Value;
 use std::time::Duration;
@@ -682,18 +682,20 @@ pub async fn fetch_doi_metadata(
 
     // 1. Crossref REST API (fast, open, authoritative for ACM/IEEE/Springer/Elsevier/Wiley/etc.).
     let crossref_url = format!("https://api.crossref.org/works/{encoded}");
-    if let Ok(mut resp) = client
-        .get(&crossref_url)
-        .timeout(Duration::from_secs(8))
-        .header(
-            "User-Agent",
-            "Folio/0.1 (Academic Markdown Writer; mailto:folio@local)",
-        )
-        .header("Accept", "application/json")
-        .send()
-        .await
+    if let Ok(resp) = apply_request_timeout(
+        client
+            .get(&crossref_url)
+            .header(
+                "User-Agent",
+                "Folio/0.1 (Academic Markdown Writer; mailto:folio@local)",
+            )
+            .header("Accept", "application/json"),
+        Duration::from_secs(8),
+    )
+    .send()
+    .await
         && resp.status().is_success()
-        && let Ok(bytes) = read_response_bytes_capped(&mut resp, MAX_DOI_JSON_BYTES).await
+        && let Ok(bytes) = read_response_bytes_capped(resp, MAX_DOI_JSON_BYTES).await
         && let Ok(body) = String::from_utf8(bytes)
         && let Ok(mut meta) = parse_crossref_json(&body)
     {
@@ -705,14 +707,16 @@ pub async fn fetch_doi_metadata(
 
     // 2. Fallback: DOI Content Negotiation (works across Crossref, DataCite, arXiv, Zenodo).
     let doi_url = format!("https://doi.org/{encoded}");
-    let mut resp = client
-        .get(&doi_url)
-        .timeout(Duration::from_secs(8))
-        .header("User-Agent", "Folio/0.1 (Academic Markdown Writer)")
-        .header("Accept", "application/vnd.citationstyles.csl+json")
-        .send()
-        .await
-        .map_err(|e| CiteError::Http(e.to_string()))?;
+    let resp = apply_request_timeout(
+        client
+            .get(&doi_url)
+            .header("User-Agent", "Folio/0.1 (Academic Markdown Writer)")
+            .header("Accept", "application/vnd.citationstyles.csl+json"),
+        Duration::from_secs(8),
+    )
+    .send()
+    .await
+    .map_err(|e| CiteError::Http(e.to_string()))?;
 
     let status = resp.status();
     if !status.is_success() {
@@ -721,7 +725,7 @@ pub async fn fetch_doi_metadata(
         )));
     }
 
-    let bytes = read_response_bytes_capped(&mut resp, MAX_DOI_JSON_BYTES).await?;
+    let bytes = read_response_bytes_capped(resp, MAX_DOI_JSON_BYTES).await?;
     let body = String::from_utf8(bytes).map_err(|e| CiteError::Http(e.to_string()))?;
     let mut meta = parse_csl_json(&body)?;
     if meta.doi.is_none() {
@@ -752,20 +756,22 @@ pub async fn fetch_citation_metadata(
     let validated_url = validate_public_http_url(url)?;
     resolve_and_verify_public_host(&validated_url).await?;
 
-    let mut resp = client
-        .get(validated_url.as_str())
-        .timeout(Duration::from_secs(6))
-        .header("User-Agent", "Folio/0.1 (Academic Markdown Writer)")
-        .send()
-        .await
-        .map_err(|e| CiteError::Http(e.to_string()))?;
+    let resp = apply_request_timeout(
+        client
+            .get(validated_url.as_str())
+            .header("User-Agent", "Folio/0.1 (Academic Markdown Writer)"),
+        Duration::from_secs(6),
+    )
+    .send()
+    .await
+    .map_err(|e| CiteError::Http(e.to_string()))?;
 
     let status = resp.status();
     if !status.is_success() {
         return Err(CiteError::Http(format!("HTTP {status} for {url}")));
     }
 
-    let body = read_response_html_head_capped(&mut resp, MAX_HTML_HEAD_BYTES).await?;
+    let body = read_response_html_head_capped(resp, MAX_HTML_HEAD_BYTES).await?;
     let html_meta = parse_html_metadata(url, &body);
 
     // 3. If the HTML page advertised a `citation_doi`, upgrade via Crossref/DOI lookup.

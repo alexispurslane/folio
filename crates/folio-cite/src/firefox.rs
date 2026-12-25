@@ -3,11 +3,15 @@
 
 use crate::local_watcher::{LocalBrowserProfile, LocalBrowserWatcher};
 use crate::model::{CiteError, RawFirefoxBookmark, RawHistoryEntry};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::sqlite_snapshot::{
     MAX_BROWSER_HISTORY_ROWS, build_history_where_clause, open_sqlite_snapshot, table_columns,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use rusqlite::Connection;
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::{HashMap, HashSet};
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -15,6 +19,12 @@ use std::path::{Path, PathBuf};
 ///
 /// Covers Firefox, Zen, Waterfox, LibreWolf, Floorp, Mullvad Browser, and GNU IceCat across
 /// Linux native, XDG, Flatpak, Snap, and macOS Application Support paths.
+#[cfg(target_arch = "wasm32")]
+pub fn discover_firefox_profiles_in_home(_home: &Path) -> Vec<PathBuf> {
+    Vec::new()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn discover_firefox_profiles_in_home(home: &Path) -> Vec<PathBuf> {
     let roots = [
         // Firefox (Linux native, XDG, Flatpak, Snap, macOS)
@@ -112,13 +122,31 @@ pub fn discover_firefox_profiles_in_home(home: &Path) -> Vec<PathBuf> {
 
 /// Discovers local Firefox-family profile directories containing `places.sqlite` on Linux and macOS.
 pub fn discover_firefox_profiles() -> Vec<PathBuf> {
-    let Some(home) = dirs::home_dir() else {
-        return Vec::new();
-    };
-    discover_firefox_profiles_in_home(&home)
+    #[cfg(target_arch = "wasm32")]
+    {
+        Vec::new()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let Some(home) = dirs::home_dir() else {
+            return Vec::new();
+        };
+        discover_firefox_profiles_in_home(&home)
+    }
 }
 
 /// Reads both bookmarks and browser history from one WAL-safe snapshot of Firefox's `places.sqlite`.
+#[cfg(target_arch = "wasm32")]
+pub fn read_firefox_places_wal_safe(
+    _places_sqlite: &Path,
+) -> Result<(Vec<RawFirefoxBookmark>, Vec<RawHistoryEntry>), CiteError> {
+    Err(CiteError::Storage(
+        "local Firefox places.sqlite databases are only available on desktop".to_owned(),
+    ))
+}
+
+/// Reads both bookmarks and browser history from one WAL-safe snapshot of Firefox's `places.sqlite`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn read_firefox_places_wal_safe(
     places_sqlite: &Path,
 ) -> Result<(Vec<RawFirefoxBookmark>, Vec<RawHistoryEntry>), CiteError> {
@@ -131,6 +159,19 @@ pub fn read_firefox_places_wal_safe(
 /// Reads bookmarks from Firefox's `places.sqlite` by copying `places.sqlite` and its
 /// `-wal`/`-journal` companions to an isolated temporary directory first so a running Firefox
 /// instance is never locked.
+#[cfg(target_arch = "wasm32")]
+pub fn read_firefox_bookmarks_wal_safe(
+    _places_sqlite: &Path,
+) -> Result<Vec<RawFirefoxBookmark>, CiteError> {
+    Err(CiteError::Storage(
+        "local Firefox places.sqlite databases are only available on desktop".to_owned(),
+    ))
+}
+
+/// Reads bookmarks from Firefox's `places.sqlite` by copying `places.sqlite` and its
+/// `-wal`/`-journal` companions to an isolated temporary directory first so a running Firefox
+/// instance is never locked.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn read_firefox_bookmarks_wal_safe(
     places_sqlite: &Path,
 ) -> Result<Vec<RawFirefoxBookmark>, CiteError> {
@@ -139,6 +180,17 @@ pub fn read_firefox_bookmarks_wal_safe(
 }
 
 /// Reads local browser history from Firefox's `places.sqlite` safely without locking Firefox.
+#[cfg(target_arch = "wasm32")]
+pub fn read_firefox_history_wal_safe(
+    _places_sqlite: &Path,
+) -> Result<Vec<RawHistoryEntry>, CiteError> {
+    Err(CiteError::Storage(
+        "local Firefox places.sqlite databases are only available on desktop".to_owned(),
+    ))
+}
+
+/// Reads local browser history from Firefox's `places.sqlite` safely without locking Firefox.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn read_firefox_history_wal_safe(
     places_sqlite: &Path,
 ) -> Result<Vec<RawHistoryEntry>, CiteError> {
@@ -146,6 +198,7 @@ pub fn read_firefox_history_wal_safe(
     query_history(&conn)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn query_bookmarks(conn: &Connection) -> Result<Vec<RawFirefoxBookmark>, CiteError> {
     // 1. Load all folder nodes (`type = 2`) to resolve folder paths and identify Firefox's `tags` root.
     let mut folders: HashMap<i64, (i64, String)> = HashMap::new();
@@ -258,6 +311,7 @@ fn query_bookmarks(conn: &Connection) -> Result<Vec<RawFirefoxBookmark>, CiteErr
     Ok(out)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn query_history(conn: &Connection) -> Result<Vec<RawHistoryEntry>, CiteError> {
     // Gracefully handle minimal test schemas that may omit optional columns like `frecency` or `hidden`.
     let cols = table_columns(conn, "moz_places")?;
@@ -311,6 +365,7 @@ fn query_history(conn: &Connection) -> Result<Vec<RawHistoryEntry>, CiteError> {
     Ok(rows.flatten().collect())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn build_folder_path(mut folder_id: i64, folders: &HashMap<i64, (i64, String)>) -> String {
     let mut parts = Vec::new();
     let mut visited = HashSet::new();

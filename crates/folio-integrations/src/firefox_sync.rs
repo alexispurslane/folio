@@ -6,34 +6,51 @@
 //! Works completely standalone without requiring a local Firefox or Zen installation.
 
 use crate::IntegrationError;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::error::{format_http_error, format_redacted_json_error};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::http_guard::{
     MAX_METADATA_AND_TOKEN_BYTES, MAX_SYNC_STORAGE_PAGE_BYTES, ct_eq_str, read_bounded_text,
-    validate_endpoint_url,
 };
+use crate::http_guard::validate_endpoint_url;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::oauth::{OAuthRedirectInput, P256PublicJwk, PkceChallenge, parse_oauth_redirect};
 use crate::oauth::{
-    OAuthRedirectInput, P256PublicJwk, PkceChallenge, delete_secret_json, load_secret_json,
-    parse_oauth_redirect, save_secret_json, zeroize_bytes, zeroize_string,
+    delete_secret_json, folio_data_file, load_secret_json, save_secret_json, zeroize_bytes,
+    zeroize_string,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+#[cfg(not(target_arch = "wasm32"))]
 use aws_lc_rs::agreement::{self, ECDH_P256, EphemeralPrivateKey, UnparsedPublicKey};
+#[cfg(not(target_arch = "wasm32"))]
 use aws_lc_rs::cipher::{
     AES_256, DecryptionContext, EncryptionContext, PaddedBlockDecryptingKey,
     PaddedBlockEncryptingKey, UnboundCipherKey,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use aws_lc_rs::digest::{self, SHA256};
+#[cfg(not(target_arch = "wasm32"))]
 use aws_lc_rs::hmac;
+#[cfg(not(target_arch = "wasm32"))]
 use aws_lc_rs::iv::FixedLength;
+#[cfg(not(target_arch = "wasm32"))]
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
+#[cfg(not(target_arch = "wasm32"))]
 use chrono::Utc;
-use folio_cite::{RawFirefoxBookmark, RawHistoryEntry, compute_frecency};
+use folio_cite::{RawFirefoxBookmark, RawHistoryEntry};
+#[cfg(not(target_arch = "wasm32"))]
+use folio_cite::compute_frecency;
 use reqwest::header::CONTENT_TYPE;
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
 use subtle::ConstantTimeEq;
 use url::Url;
 
@@ -131,7 +148,7 @@ impl FirefoxSyncCredentials {
     /// Default persistent credential path inside the user's local data directory.
     #[must_use]
     pub fn default_path() -> Option<PathBuf> {
-        dirs::data_local_dir().map(|d| d.join("folio").join("firefox_sync_account.json"))
+        folio_data_file("firefox_sync_account.json")
     }
 
     pub fn load(path: &Path) -> Result<Option<Self>, IntegrationError> {
@@ -155,6 +172,7 @@ pub struct PendingFxAuth {
     pub code_verifier: String,
     pub auth_url: String,
     /// Single-use ephemeral P-256 private key consumed when decrypting `keys_jwe`.
+    #[cfg(not(target_arch = "wasm32"))]
     private_key: Arc<Mutex<Option<EphemeralPrivateKey>>>,
 }
 
@@ -176,6 +194,15 @@ impl std::fmt::Debug for PendingFxAuth {
 
 impl PendingFxAuth {
     /// Generates fresh PKCE verifier/challenge, random OAuth state, and ephemeral P-256 JWK.
+    #[cfg(target_arch = "wasm32")]
+    pub fn begin(_endpoints: SyncEndpoints) -> Result<Self, IntegrationError> {
+        Err(IntegrationError::UnsupportedPlatform(
+            "Firefox Sync cloud encryption is only supported on desktop".into(),
+        ))
+    }
+
+    /// Generates fresh PKCE verifier/challenge, random OAuth state, and ephemeral P-256 JWK.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn begin(endpoints: SyncEndpoints) -> Result<Self, IntegrationError> {
         endpoints.validate()?;
         let pkce = PkceChallenge::generate()?;
@@ -214,6 +241,7 @@ impl PendingFxAuth {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn take_private_key(&self) -> Result<EphemeralPrivateKey, IntegrationError> {
         self.private_key
             .lock()
@@ -329,6 +357,16 @@ impl KeyBundle {
 
     /// Verifies `HMAC-SHA256(hmac_key, ciphertext_b64_utf8)` in constant time and decrypts
     /// AES-256-CBC + PKCS7 payload JSON `{ ciphertext, IV, hmac }`.
+    #[cfg(target_arch = "wasm32")]
+    pub fn decrypt_bso_payload(&self, _payload_json: &str) -> Result<Vec<u8>, IntegrationError> {
+        Err(IntegrationError::UnsupportedPlatform(
+            "Firefox Sync BSO encryption is only supported on desktop".into(),
+        ))
+    }
+
+    /// Verifies `HMAC-SHA256(hmac_key, ciphertext_b64_utf8)` in constant time and decrypts
+    /// AES-256-CBC + PKCS7 payload JSON `{ ciphertext, IV, hmac }`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn decrypt_bso_payload(&self, payload_json: &str) -> Result<Vec<u8>, IntegrationError> {
         #[derive(Deserialize)]
         struct EncryptedPayload {
@@ -384,6 +422,16 @@ impl KeyBundle {
 
     /// Encrypts plaintext into Sync 1.5 BSO JSON `{ ciphertext, IV, hmac }` (used in tests
     /// and verification harnesses).
+    #[cfg(target_arch = "wasm32")]
+    pub fn encrypt_bso_payload(&self, _plaintext: &[u8]) -> Result<String, IntegrationError> {
+        Err(IntegrationError::UnsupportedPlatform(
+            "Firefox Sync BSO encryption is only supported on desktop".into(),
+        ))
+    }
+
+    /// Encrypts plaintext into Sync 1.5 BSO JSON `{ ciphertext, IV, hmac }` (used in tests
+    /// and verification harnesses).
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn encrypt_bso_payload(&self, plaintext: &[u8]) -> Result<String, IntegrationError> {
         let rng = SystemRandom::new();
         let mut iv_arr = [0u8; 16];
@@ -417,6 +465,7 @@ impl KeyBundle {
 
 /// RFC 7518 §4.6.2 Concat KDF (NIST SP 800-56A, SHA-256) deriving a 256-bit `A256GCM` CEK
 /// from the P-256 ECDH shared secret `z` and optional `PartyUInfo` (`apu`) / `PartyVInfo` (`apv`).
+#[cfg(not(target_arch = "wasm32"))]
 fn concat_kdf_a256gcm(z: &[u8], apu: &[u8], apv: &[u8]) -> [u8; 32] {
     let alg = b"A256GCM";
     let mut ctx = digest::Context::new(&SHA256);
@@ -435,6 +484,7 @@ fn concat_kdf_a256gcm(z: &[u8], apu: &[u8], apv: &[u8]) -> [u8; 32] {
     cek
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn decode_optional_jwe_party_info(
     raw: Option<&str>,
     field: &str,
@@ -454,6 +504,7 @@ fn decode_optional_jwe_party_info(
 }
 
 /// Decrypts Mozilla Accounts `keys_jwe` (`ECDH-ES` + `A256GCM`) and extracts the `oldsync` scoped key.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn decrypt_keys_jwe(
     jwe: &str,
     private_key: EphemeralPrivateKey,
@@ -573,6 +624,7 @@ pub fn decrypt_keys_jwe(
 
 /// Encrypts a scoped-key JSON payload into a valid compact `ECDH-ES` + `A256GCM` JWE
 /// targeting `recipient_jwk_b64url` (for deterministic end-to-end crypto tests).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn encrypt_keys_jwe_for_test(
     recipient_jwk_b64url: &str,
     kid: &str,
@@ -659,6 +711,21 @@ impl std::fmt::Debug for HawkCredentials<'_> {
 }
 
 /// Builds a Hawk v1 SHA-256 `Authorization` header for Firefox Sync 1.5 requests.
+#[cfg(target_arch = "wasm32")]
+pub fn build_hawk_header(
+    _method: &str,
+    _url: &Url,
+    _creds: HawkCredentials<'_>,
+    _ts_secs: u64,
+    _nonce: &str,
+) -> Result<String, IntegrationError> {
+    Err(IntegrationError::UnsupportedPlatform(
+        "Firefox Sync HAWK signing is only supported on desktop".into(),
+    ))
+}
+
+/// Builds a Hawk v1 SHA-256 `Authorization` header for Firefox Sync 1.5 requests.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn build_hawk_header(
     method: &str,
     url: &Url,
@@ -708,6 +775,19 @@ pub struct CloudSyncBatch {
 }
 
 /// Exchanges the OAuth authorization code + PKCE verifier for a persistent `FirefoxSyncCredentials`.
+#[cfg(target_arch = "wasm32")]
+pub async fn exchange_code_for_credentials(
+    _client: &reqwest::Client,
+    _pending: &PendingFxAuth,
+    _redirect_or_code: &str,
+) -> Result<FirefoxSyncCredentials, IntegrationError> {
+    Err(IntegrationError::UnsupportedPlatform(
+        "Firefox Sync cloud sync is only supported on desktop".into(),
+    ))
+}
+
+/// Exchanges the OAuth authorization code + PKCE verifier for a persistent `FirefoxSyncCredentials`.
+#[cfg(not(target_arch = "wasm32"))]
 pub async fn exchange_code_for_credentials(
     client: &reqwest::Client,
     pending: &PendingFxAuth,
@@ -808,6 +888,7 @@ pub async fn exchange_code_for_credentials(
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn fetch_fxa_email(
     client: &reqwest::Client,
     profile_url: &str,
@@ -851,6 +932,18 @@ pub async fn revoke_refresh_token(
 }
 
 /// Performs one full or incremental Sync 1.5 pull of `/storage/bookmarks` and `/storage/history`.
+#[cfg(target_arch = "wasm32")]
+pub async fn sync_cloud_collections(
+    _client: &reqwest::Client,
+    _creds: &mut FirefoxSyncCredentials,
+) -> Result<CloudSyncBatch, IntegrationError> {
+    Err(IntegrationError::UnsupportedPlatform(
+        "Firefox Sync cloud sync is only supported on desktop".into(),
+    ))
+}
+
+/// Performs one full or incremental Sync 1.5 pull of `/storage/bookmarks` and `/storage/history`.
+#[cfg(not(target_arch = "wasm32"))]
 pub async fn sync_cloud_collections(
     client: &reqwest::Client,
     creds: &mut FirefoxSyncCredentials,
@@ -905,11 +998,15 @@ pub async fn sync_cloud_collections(
     Ok(CloudSyncBatch { bookmarks, history })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+mod cloud_sync_impl {
+    use super::*;
+
 #[derive(Deserialize)]
-struct SyncToken {
-    id: String,
-    key: String,
-    api_endpoint: String,
+pub(super) struct SyncToken {
+    pub(super) id: String,
+    pub(super) key: String,
+    pub(super) api_endpoint: String,
 }
 
 impl Drop for SyncToken {
@@ -919,7 +1016,7 @@ impl Drop for SyncToken {
     }
 }
 
-async fn refresh_fxa_access_token(
+pub(super) async fn refresh_fxa_access_token(
     client: &reqwest::Client,
     creds: &FirefoxSyncCredentials,
 ) -> Result<String, IntegrationError> {
@@ -968,7 +1065,7 @@ async fn refresh_fxa_access_token(
         .ok_or_else(|| IntegrationError::Auth("refresh response missing access_token".into()))
 }
 
-async fn fetch_sync_token(
+pub(super) async fn fetch_sync_token(
     client: &reqwest::Client,
     creds: &FirefoxSyncCredentials,
     access_token: &str,
@@ -1004,7 +1101,7 @@ async fn fetch_sync_token(
     parsed
 }
 
-async fn fetch_collection_key_bundles(
+pub(super) async fn fetch_collection_key_bundles(
     client: &reqwest::Client,
     api_base: &str,
     k_b64: &str,
@@ -1077,7 +1174,7 @@ async fn fetch_collection_key_bundles(
 }
 
 #[derive(Deserialize)]
-struct CollectionBso {
+pub(super) struct CollectionBso {
     payload: String,
 }
 
@@ -1161,7 +1258,7 @@ async fn hawk_get(
     Ok(HawkGetOutcome::Ok(body, headers))
 }
 
-async fn fetch_collection_bsos(
+pub(super) async fn fetch_collection_bsos(
     client: &reqwest::Client,
     api_base: &str,
     collection: &str,
@@ -1245,7 +1342,7 @@ async fn fetch_collection_bsos(
     Ok((all, next_cursor))
 }
 
-fn decrypt_history_collection(bsos: &[CollectionBso], bundle: &KeyBundle) -> Vec<RawHistoryEntry> {
+pub(super) fn decrypt_history_collection(bsos: &[CollectionBso], bundle: &KeyBundle) -> Vec<RawHistoryEntry> {
     #[derive(Deserialize)]
     struct SyncVisit {
         #[serde(default)]
@@ -1300,7 +1397,7 @@ fn decrypt_history_collection(bsos: &[CollectionBso], bundle: &KeyBundle) -> Vec
     out
 }
 
-fn decrypt_bookmarks_collection(
+pub(super) fn decrypt_bookmarks_collection(
     bsos: &[CollectionBso],
     bundle: &KeyBundle,
 ) -> Vec<RawFirefoxBookmark> {
@@ -1361,3 +1458,9 @@ fn decrypt_bookmarks_collection(
     }
     out
 }
+}
+#[cfg(not(target_arch = "wasm32"))]
+use cloud_sync_impl::{
+    decrypt_bookmarks_collection, decrypt_history_collection, fetch_collection_bsos,
+    fetch_collection_key_bundles, fetch_sync_token, refresh_fxa_access_token,
+};

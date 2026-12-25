@@ -11,10 +11,10 @@ use crate::atproto::types::{
 };
 use crate::publish::load_unique_local_images;
 use folio_core::PublishedPostLink;
+use folio_core::time::{SystemTime, UNIX_EPOCH};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const STANDARD_DOCUMENT_COLLECTION: &str = "site.standard.document";
 const GREENGALE_DOCUMENT_COLLECTION: &str = "app.greengale.document";
@@ -227,7 +227,11 @@ fn allocate_monotonic_micros(now_us: u64) -> u64 {
 fn process_clock_id() -> u16 {
     *PROCESS_CLOCK_ID.get_or_init(|| {
         let mut raw = [0u8; 2];
-        if aws_lc_rs::rand::fill(&mut raw).is_ok() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let filled = aws_lc_rs::rand::fill(&mut raw).is_ok();
+        #[cfg(target_arch = "wasm32")]
+        let filled = getrandom::getrandom(&mut raw).is_ok();
+        if filled {
             u16::from_be_bytes(raw) & TID_CLOCK_MASK
         } else {
             (std::process::id() as u16) & TID_CLOCK_MASK

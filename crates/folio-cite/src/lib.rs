@@ -12,7 +12,9 @@ pub mod firefox;
 pub mod local_watcher;
 pub mod model;
 pub mod net_guard;
+pub mod portable_store;
 pub mod search;
+#[cfg(not(target_arch = "wasm32"))]
 mod sqlite_snapshot;
 pub mod store;
 pub mod worker;
@@ -50,6 +52,7 @@ pub use model::{
     MetadataUpdate, RawFirefoxBookmark, RawHistoryEntry, SourceKind, SyncStats,
 };
 pub use net_guard::{build_public_http_client, is_public_ip, validate_public_http_url};
+pub use portable_store::PortableCitationBackend;
 pub use search::{CitationSearchIndex, SearchHit};
 pub use store::{CitationStore, build_manual_citation_record};
 pub use worker::{

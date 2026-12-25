@@ -1,15 +1,22 @@
 //! Shared outbound HTTP SSRF guard, DNS IP validator, redirect policy, and bounded response reader.
 
 use crate::model::CiteError;
+#[cfg(not(target_arch = "wasm32"))]
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+#[cfg(not(target_arch = "wasm32"))]
 use reqwest::redirect::Policy;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+#[cfg(not(target_arch = "wasm32"))]
+use std::net::SocketAddr;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 use std::time::Duration;
 use url::{Host, Url};
 
 /// Maximum number of HTTP redirects followed by SSRF-hardened public HTTP clients.
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_PUBLIC_REDIRECTS: usize = 5;
 
 /// Returns `true` iff `ip` is a globally routable unicast public IP address (blocking loopback,
@@ -141,6 +148,7 @@ pub fn validate_public_http_url(raw: &str) -> Result<Url, CiteError> {
 }
 
 /// Pre-resolves `url`'s host via DNS and rejects the request if any resolved IP is non-public.
+/// On `wasm32`, browser `fetch` controls DNS resolution; this validates the URL host policy.
 pub(crate) async fn resolve_and_verify_public_host(url: &Url) -> Result<(), CiteError> {
     match url.host() {
         Some(Host::Ipv4(v4)) => {
@@ -162,24 +170,31 @@ pub(crate) async fn resolve_and_verify_public_host(url: &Url) -> Result<(), Cite
             }
         }
         Some(Host::Domain(dom)) => {
-            let port = url.port_or_known_default().unwrap_or(443);
-            let addrs = tokio::net::lookup_host((dom, port))
-                .await
-                .map_err(|e| CiteError::Http(format!("DNS resolution failed for {dom}: {e}")))?;
-            let mut saw_any = false;
-            for addr in addrs {
-                saw_any = true;
-                if !is_public_ip(addr.ip()) {
+            let lower = dom.to_ascii_lowercase();
+            if is_blocked_local_hostname(&lower) {
+                return Err(CiteError::Http(format!("blocked local hostname '{dom}'")));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let port = url.port_or_known_default().unwrap_or(443);
+                let addrs = tokio::net::lookup_host((dom, port)).await.map_err(|e| {
+                    CiteError::Http(format!("DNS resolution failed for {dom}: {e}"))
+                })?;
+                let mut saw_any = false;
+                for addr in addrs {
+                    saw_any = true;
+                    if !is_public_ip(addr.ip()) {
+                        return Err(CiteError::Http(format!(
+                            "blocked non-public resolved IP {} for {dom}",
+                            addr.ip()
+                        )));
+                    }
+                }
+                if !saw_any {
                     return Err(CiteError::Http(format!(
-                        "blocked non-public resolved IP {} for {dom}",
-                        addr.ip()
+                        "DNS resolution returned no addresses for {dom}"
                     )));
                 }
-            }
-            if !saw_any {
-                return Err(CiteError::Http(format!(
-                    "DNS resolution returned no addresses for {dom}"
-                )));
             }
             Ok(())
         }
@@ -189,8 +204,10 @@ pub(crate) async fn resolve_and_verify_public_host(url: &Url) -> Result<(), Cite
 
 /// Custom `reqwest` DNS resolver that refuses to connect to any non-public IP address,
 /// preventing DNS rebinding and redirect-based SSRF at the socket connection boundary.
+#[cfg(not(target_arch = "wasm32"))]
 struct PublicIpDnsResolver;
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Resolve for PublicIpDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_owned();
@@ -220,6 +237,7 @@ impl Resolve for PublicIpDnsResolver {
 
 /// Redirect policy validating every redirect target with [`validate_public_http_url`] and
 /// capping redirect chains to 5 hops.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn public_redirect_policy() -> Policy {
     Policy::custom(|attempt| {
         if attempt.previous().len() >= MAX_PUBLIC_REDIRECTS {
@@ -233,20 +251,44 @@ pub fn public_redirect_policy() -> Policy {
 }
 
 /// Builds an SSRF-hardened `reqwest::Client` that validates every redirect hop and blocks any
-/// DNS resolution to loopback, private, link-local, metadata, or non-public IP ranges.
+/// DNS resolution to loopback, private, link-local, metadata, or non-public IP ranges on native,
+/// or wraps browser `fetch` on `wasm32`.
 pub fn build_public_http_client(timeout: Duration) -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(timeout)
-        .redirect(public_redirect_policy())
-        .dns_resolver(Arc::new(PublicIpDnsResolver))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        reqwest::Client::builder()
+            .timeout(timeout)
+            .redirect(public_redirect_policy())
+            .dns_resolver(Arc::new(PublicIpDnsResolver))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = timeout;
+        reqwest::Client::new()
+    }
+}
+
+pub(crate) fn apply_request_timeout(
+    builder: reqwest::RequestBuilder,
+    timeout: Duration,
+) -> reqwest::RequestBuilder {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        builder.timeout(timeout)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = timeout;
+        builder
+    }
 }
 
 /// Streams a response body up to `max_bytes`, failing immediately if `Content-Length` or
 /// streamed chunk bytes exceed `max_bytes` (preventing chunked/gzip OOM bombs).
 pub(crate) async fn read_response_bytes_capped(
-    resp: &mut reqwest::Response,
+    mut resp: reqwest::Response,
     max_bytes: usize,
 ) -> Result<Vec<u8>, CiteError> {
     if let Some(len) = resp.content_length()
@@ -256,31 +298,49 @@ pub(crate) async fn read_response_bytes_capped(
             "response body ({len} bytes) exceeds limit ({max_bytes} bytes)"
         )));
     }
-    let cap_hint = resp
-        .content_length()
-        .and_then(|l| usize::try_from(l).ok())
-        .unwrap_or(4096)
-        .min(max_bytes);
-    let mut buf = Vec::with_capacity(cap_hint);
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| CiteError::Http(e.to_string()))?
+    #[cfg(not(target_arch = "wasm32"))]
     {
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
+        let cap_hint = resp
+            .content_length()
+            .and_then(|l| usize::try_from(l).ok())
+            .unwrap_or(4096)
+            .min(max_bytes);
+        let mut buf = Vec::with_capacity(cap_hint);
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| CiteError::Http(e.to_string()))?
+        {
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(CiteError::Http(format!(
+                    "streamed response exceeded limit ({max_bytes} bytes)"
+                )));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok(buf)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = &mut resp;
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| CiteError::Http(e.to_string()))?;
+        if bytes.len() > max_bytes {
             return Err(CiteError::Http(format!(
-                "streamed response exceeded limit ({max_bytes} bytes)"
+                "response body ({} bytes) exceeds limit ({max_bytes} bytes)",
+                bytes.len()
             )));
         }
-        buf.extend_from_slice(&chunk);
+        Ok(bytes.to_vec())
     }
-    Ok(buf)
 }
 
 /// Validates that `resp`'s `Content-Type` (when present) is HTML/XHTML and streams at most
 /// `max_bytes`, stopping early once `</head>` is observed.
 pub(crate) async fn read_response_html_head_capped(
-    resp: &mut reqwest::Response,
+    mut resp: reqwest::Response,
     max_bytes: usize,
 ) -> Result<String, CiteError> {
     if let Some(ct_val) = resp.headers().get(reqwest::header::CONTENT_TYPE)
@@ -299,25 +359,39 @@ pub(crate) async fn read_response_html_head_capped(
         }
     }
 
-    let mut buf = Vec::with_capacity(max_bytes.min(16_384));
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| CiteError::Http(e.to_string()))?
+    #[cfg(not(target_arch = "wasm32"))]
     {
-        let remaining = max_bytes.saturating_sub(buf.len());
-        if remaining == 0 {
-            break;
+        let mut buf = Vec::with_capacity(max_bytes.min(16_384));
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| CiteError::Http(e.to_string()))?
+        {
+            let remaining = max_bytes.saturating_sub(buf.len());
+            if remaining == 0 {
+                break;
+            }
+            let take = chunk.len().min(remaining);
+            buf.extend_from_slice(&chunk[..take]);
+            if contains_ascii_ci(&buf, b"</head>") || buf.len() >= max_bytes {
+                break;
+            }
         }
-        let take = chunk.len().min(remaining);
-        buf.extend_from_slice(&chunk[..take]);
-        if contains_ascii_ci(&buf, b"</head>") || buf.len() >= max_bytes {
-            break;
-        }
+        Ok(String::from_utf8_lossy(&buf).into_owned())
     }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = &mut resp;
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| CiteError::Http(e.to_string()))?;
+        let slice = &bytes[..bytes.len().min(max_bytes)];
+        Ok(String::from_utf8_lossy(slice).into_owned())
+    }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
     if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
         return false;

@@ -18,13 +18,16 @@ use folio_core::{
     BlockData, BlockEvalCache, ComposedBlockDelta, DocIndexSubscriber, DocumentEvent,
     DocumentSnapshot, EvalCancelToken,
 };
+use folio_core::time::{Duration, Instant};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Condvar;
+use std::sync::{Arc, Mutex, RwLock};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
 
 /// Frequency (in issues) at which background Fix All checks cancellation and throttled progress.
 const FIX_ALL_CANCEL_CHECK_INTERVAL: usize = 64;
@@ -311,6 +314,7 @@ struct SpellMailboxInner {
 /// `FixAll` job so rapid edits never accumulate historical `DocumentSnapshot`s.
 struct SpellMailbox {
     inner: Mutex<SpellMailboxInner>,
+    #[cfg(not(target_arch = "wasm32"))]
     cvar: Condvar,
 }
 
@@ -318,6 +322,7 @@ impl SpellMailbox {
     fn new() -> Self {
         Self {
             inner: Mutex::new(SpellMailboxInner::default()),
+            #[cfg(not(target_arch = "wasm32"))]
             cvar: Condvar::new(),
         }
     }
@@ -338,6 +343,7 @@ impl SpellMailbox {
         } else {
             inner.pending_check = Some((seq, doc_id, job));
         }
+        #[cfg(not(target_arch = "wasm32"))]
         self.cvar.notify_one();
     }
 
@@ -357,9 +363,26 @@ impl SpellMailbox {
         } else {
             inner.pending_fix_all = Some(job);
         }
+        #[cfg(not(target_arch = "wasm32"))]
         self.cvar.notify_one();
     }
 
+    #[cfg(target_arch = "wasm32")]
+    fn try_take_next(&self) -> Option<SpellWorkerCommand> {
+        let mut inner = self.inner.lock().expect("spell mailbox lock");
+        if inner.closed {
+            return None;
+        }
+        if let Some((seq, doc_id, job)) = inner.pending_check.take() {
+            return Some(SpellWorkerCommand::Check { seq, doc_id, job });
+        }
+        if let Some(job) = inner.pending_fix_all.take() {
+            return Some(SpellWorkerCommand::FixAll(job));
+        }
+        None
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn take_next(&self) -> Option<SpellWorkerCommand> {
         let mut inner = self.inner.lock().expect("spell mailbox lock");
         loop {
@@ -385,6 +408,7 @@ impl SpellMailbox {
         if let Some(job) = inner.pending_fix_all.take() {
             completed_fix_all_seq.fetch_max(job.seq, Ordering::AcqRel);
         }
+        #[cfg(not(target_arch = "wasm32"))]
         self.cvar.notify_all();
     }
 }
@@ -401,8 +425,8 @@ struct SpellSubmitState {
     last_event: Option<(u64, DocumentSnapshot, Range<usize>)>,
 }
 
-/// Dedicated background spellcheck coordinator thread (`folio-spellcheck`) subscribed to
-/// `DocumentIndexHub`.
+/// Dedicated background spellcheck coordinator (`folio-spellcheck`) subscribed to
+/// `DocumentIndexHub` (OS thread on native, microtask-coalesced `spawn_local` driver on `wasm32`).
 pub struct SpellWorker {
     mailbox: Arc<SpellMailbox>,
     submitted_seq: Arc<AtomicU64>,
@@ -419,7 +443,12 @@ pub struct SpellWorker {
     cited_authors: ArcSwap<HashSet<String>>,
     on_published: Arc<RwLock<Option<SpellPublishedCallback>>>,
     on_fix_all: Arc<RwLock<Option<SpellFixAllCallback>>>,
+    #[cfg(not(target_arch = "wasm32"))]
     _handle: Option<JoinHandle<()>>,
+    #[cfg(target_arch = "wasm32")]
+    wasm_loop: Arc<Mutex<SpellWorkerLoop>>,
+    #[cfg(target_arch = "wasm32")]
+    wasm_scheduled: Arc<AtomicBool>,
 }
 
 impl SpellWorker {
@@ -435,6 +464,7 @@ impl SpellWorker {
             Arc::new(RwLock::new(None));
         let on_fix_all: Arc<RwLock<Option<SpellFixAllCallback>>> = Arc::new(RwLock::new(None));
         let worker_loop = SpellWorkerLoop {
+            #[cfg(not(target_arch = "wasm32"))]
             mailbox: Arc::clone(&mailbox),
             dict,
             cache,
@@ -447,6 +477,7 @@ impl SpellWorker {
             last_published: None,
         };
 
+        #[cfg(not(target_arch = "wasm32"))]
         let handle = thread::Builder::new()
             .name("folio-spellcheck".into())
             .spawn(move || worker_loop.run())
@@ -477,8 +508,44 @@ impl SpellWorker {
             cited_authors: ArcSwap::new(empty_authors),
             on_published,
             on_fix_all,
+            #[cfg(not(target_arch = "wasm32"))]
             _handle: Some(handle),
+            #[cfg(target_arch = "wasm32")]
+            wasm_loop: Arc::new(Mutex::new(worker_loop)),
+            #[cfg(target_arch = "wasm32")]
+            wasm_scheduled: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn schedule_wasm_drain(&self) {
+        if self.wasm_scheduled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let mailbox = Arc::clone(&self.mailbox);
+        let worker_loop = Arc::clone(&self.wasm_loop);
+        let scheduled = Arc::clone(&self.wasm_scheduled);
+        wasm_bindgen_futures::spawn_local(async move {
+            loop {
+                if let Some(cmd) = mailbox.try_take_next() {
+                    let mut guard = worker_loop
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.run_command(cmd);
+                    continue;
+                }
+                scheduled.store(false, Ordering::Release);
+                let has_more = {
+                    let inner = mailbox.inner.lock().expect("spell mailbox lock");
+                    !inner.closed
+                        && (inner.pending_check.is_some() || inner.pending_fix_all.is_some())
+                };
+                if has_more && !scheduled.swap(true, Ordering::AcqRel) {
+                    continue;
+                }
+                break;
+            }
+        });
     }
 
     /// Registers a push callback fired with `(doc_id, revision)` right after `SharedSpellCache` publishes.
@@ -516,6 +583,8 @@ impl SpellWorker {
             }),
             &self.completed_fix_all_seq,
         );
+        #[cfg(target_arch = "wasm32")]
+        self.schedule_wasm_drain();
     }
 
     /// Immediately cancels any in-flight or queued background `Fix All` job.
@@ -533,6 +602,8 @@ impl SpellWorker {
         let seq = self.submitted_seq.fetch_add(1, Ordering::AcqRel) + 1;
         self.mailbox
             .push_check(seq, doc_id, job, &self.completed_seq);
+        #[cfg(target_arch = "wasm32")]
+        self.schedule_wasm_drain();
     }
 
     fn enqueue_last_event_locked(&self, state: &SpellSubmitState) {
@@ -674,6 +745,7 @@ impl Drop for SpellWorker {
         self.fix_all_cancel_seq.fetch_add(1, Ordering::AcqRel);
         self.mailbox
             .close(&self.completed_seq, &self.completed_fix_all_seq);
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(handle) = self._handle.take() {
             let _ = handle.join();
         }
@@ -706,6 +778,7 @@ struct IncrementalSpellOutputs {
 }
 
 struct SpellWorkerLoop {
+    #[cfg(not(target_arch = "wasm32"))]
     mailbox: Arc<SpellMailbox>,
     dict: Arc<SpellDictionary>,
     cache: Arc<SharedSpellCache>,
@@ -719,28 +792,33 @@ struct SpellWorkerLoop {
 }
 
 impl SpellWorkerLoop {
-    fn run(mut self) {
-        while let Some(next) = self.mailbox.take_next() {
-            match next {
-                SpellWorkerCommand::Check { seq, doc_id, job } => {
-                    let outcome = catch_unwind(AssertUnwindSafe(|| {
-                        self.process_job(seq, doc_id, job);
-                    }));
-                    if outcome.is_err() {
-                        self.last_published = None;
-                        self.completed_seq.fetch_max(seq, Ordering::AcqRel);
-                    }
-                }
-                SpellWorkerCommand::FixAll(job) => {
-                    let seq = job.seq;
-                    let outcome = catch_unwind(AssertUnwindSafe(|| {
-                        self.process_fix_all(*job);
-                    }));
-                    if outcome.is_err() {
-                        self.completed_fix_all_seq.fetch_max(seq, Ordering::AcqRel);
-                    }
+    fn run_command(&mut self, next: SpellWorkerCommand) {
+        match next {
+            SpellWorkerCommand::Check { seq, doc_id, job } => {
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    self.process_job(seq, doc_id, job);
+                }));
+                if outcome.is_err() {
+                    self.last_published = None;
+                    self.completed_seq.fetch_max(seq, Ordering::AcqRel);
                 }
             }
+            SpellWorkerCommand::FixAll(job) => {
+                let seq = job.seq;
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    self.process_fix_all(*job);
+                }));
+                if outcome.is_err() {
+                    self.completed_fix_all_seq.fetch_max(seq, Ordering::AcqRel);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn run(mut self) {
+        while let Some(next) = self.mailbox.take_next() {
+            self.run_command(next);
         }
     }
 

@@ -5,18 +5,28 @@
 //! and Chrome archives never spawns parallel watcher threads, wakes idle CPUs every 2 seconds, or
 //! stalls shutdown.
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::chromium::read_chromium_profile_wal_safe;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::favicon::read_firefox_favicons_wal_safe;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::firefox::read_firefox_places_wal_safe;
 use crate::model::{RawFirefoxBookmark, RawHistoryEntry};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::sqlite_snapshot::sqlite_mtime;
+#[cfg(not(target_arch = "wasm32"))]
+use folio_core::time::{Duration, Instant, SystemTime};
+#[cfg(not(target_arch = "wasm32"))]
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::HashSet;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::{self, RecvTimeoutError};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime};
 
 /// One local browser profile directory watched by [`LocalBrowserWatcher`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -33,45 +43,58 @@ impl LocalBrowserProfile {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 enum WatcherMsg {
     Stop,
     FsEvent(Event),
 }
 
-/// Single background watcher thread monitoring both Firefox-family and Chromium-family profiles.
+/// Single background watcher monitoring both Firefox-family and Chromium-family profiles
+/// (no-op stub on `wasm32` where local browser profile directories are inaccessible).
 pub struct LocalBrowserWatcher {
+    #[cfg(not(target_arch = "wasm32"))]
     tx: mpsc::Sender<WatcherMsg>,
+    #[cfg(not(target_arch = "wasm32"))]
     handle: Option<JoinHandle<()>>,
 }
 
 impl LocalBrowserWatcher {
     /// Spawns one background watcher thread emitting merged bookmarks, history, and favicons.
-    /// Degrades gracefully without panicking if OS thread spawning fails.
+    /// Degrades gracefully without panicking if OS thread spawning fails (and is a no-op on `wasm32`).
     pub fn spawn_full<F>(profiles: Vec<LocalBrowserProfile>, mut on_snapshot: F) -> Self
     where
         F: FnMut(Vec<RawFirefoxBookmark>, Vec<RawHistoryEntry>, Vec<(String, Vec<u8>)>)
             + Send
             + 'static,
     {
-        let (tx, rx) = mpsc::channel::<WatcherMsg>();
-        let fs_tx = tx.clone();
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (profiles, &mut on_snapshot);
+            Self {}
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (tx, rx) = mpsc::channel::<WatcherMsg>();
+            let fs_tx = tx.clone();
 
-        let handle = match thread::Builder::new()
-            .name("folio-browser-sync".into())
-            .spawn(move || {
-                run_watcher_loop(&profiles, &rx, fs_tx, &mut on_snapshot);
-            }) {
-            Ok(h) => Some(h),
-            Err(err) => {
-                eprintln!("folio-cite: failed to spawn local browser sync watcher: {err}");
-                None
-            }
-        };
+            let handle = match thread::Builder::new()
+                .name("folio-browser-sync".into())
+                .spawn(move || {
+                    run_watcher_loop(&profiles, &rx, fs_tx, &mut on_snapshot);
+                }) {
+                Ok(h) => Some(h),
+                Err(err) => {
+                    eprintln!("folio-cite: failed to spawn local browser sync watcher: {err}");
+                    None
+                }
+            };
 
-        Self { tx, handle }
+            Self { tx, handle }
+        }
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for LocalBrowserWatcher {
     fn drop(&mut self) {
         let _ = self.tx.send(WatcherMsg::Stop);
@@ -81,12 +104,14 @@ impl Drop for LocalBrowserWatcher {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 type BrowserSnapshot = (
     Vec<RawFirefoxBookmark>,
     Vec<RawHistoryEntry>,
     Vec<(String, Vec<u8>)>,
 );
 
+#[cfg(not(target_arch = "wasm32"))]
 struct WatcherTrackState {
     last_data_mtimes: Vec<Option<SystemTime>>,
     last_fav_mtimes: Vec<Option<SystemTime>>,
@@ -95,6 +120,7 @@ struct WatcherTrackState {
     last_sync: Instant,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl WatcherTrackState {
     fn new(profiles: &[LocalBrowserProfile]) -> Self {
         Self {
@@ -150,6 +176,7 @@ impl WatcherTrackState {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn run_watcher_loop<F>(
     profiles: &[LocalBrowserProfile],
     rx: &mpsc::Receiver<WatcherMsg>,
@@ -214,12 +241,14 @@ fn run_watcher_loop<F>(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DbEventKind {
     Data,
     Favicons,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn classify_db_path(path: &Path) -> Option<DbEventKind> {
     let name = path.file_name().and_then(|n| n.to_str())?;
     match name {
@@ -240,6 +269,7 @@ fn classify_db_path(path: &Path) -> Option<DbEventKind> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn read_dirty_profiles(
     profiles: &[LocalBrowserProfile],
     dirty_data: &HashSet<usize>,
@@ -296,6 +326,7 @@ fn read_dirty_profiles(
     (all_bm, all_hist, all_favs)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn profile_data_mtime(profile: &LocalBrowserProfile) -> Option<SystemTime> {
     match profile {
         LocalBrowserProfile::Firefox(dir) => sqlite_mtime(dir, "places.sqlite"),
@@ -312,6 +343,7 @@ fn profile_data_mtime(profile: &LocalBrowserProfile) -> Option<SystemTime> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn profile_favicon_mtime(profile: &LocalBrowserProfile) -> Option<SystemTime> {
     match profile {
         LocalBrowserProfile::Firefox(dir) => sqlite_mtime(dir, "favicons.sqlite"),

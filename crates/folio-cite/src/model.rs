@@ -304,7 +304,9 @@ pub struct SyncStats {
 #[derive(Debug)]
 pub enum CiteError {
     Io(std::io::Error),
+    #[cfg(not(target_arch = "wasm32"))]
     Sqlite(rusqlite::Error),
+    Storage(String),
     Http(String),
     Format(String),
     Crypto(String),
@@ -315,7 +317,9 @@ impl fmt::Display for CiteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(e) => write!(f, "I/O error: {e}"),
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Sqlite(e) => write!(f, "SQLite error: {e}"),
+            Self::Storage(e) => write!(f, "Storage error: {e}"),
             Self::Http(e) => write!(f, "HTTP error: {e}"),
             Self::Format(e) => write!(f, "Formatting error: {e}"),
             Self::Crypto(e) => write!(f, "Sync crypto error: {e}"),
@@ -332,6 +336,7 @@ impl From<std::io::Error> for CiteError {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl From<rusqlite::Error> for CiteError {
     fn from(e: rusqlite::Error) -> Self {
         Self::Sqlite(e)

@@ -1367,6 +1367,7 @@ name = "folio-cite"
 version = "0.7.0"
 dependencies = [
  "arc-swap",
+ "base64 0.22.1",
  "chrono",
  "citationberg",
  "crossbeam-channel",
@@ -1384,6 +1385,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "url",
+ "wasm-bindgen-futures",
 ]
 
 [[package]]
@@ -1403,6 +1405,8 @@ dependencies = [
  "serde",
  "serde_json",
  "unicode-segmentation",
+ "wasm-bindgen-futures",
+ "web-time",
 ]
 
 [[package]]
@@ -1415,12 +1419,14 @@ dependencies = [
  "dirs",
  "folio-cite",
  "folio-core",
+ "getrandom 0.2.17",
  "hex",
  "image",
  "proptest",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "subtle",
  "tempfile",
  "tokio",
@@ -1441,6 +1447,7 @@ dependencies = [
  "proptest",
  "tempfile",
  "unicode-normalization",
+ "wasm-bindgen-futures",
 ]
 
 [[package]]
@@ -1465,6 +1472,7 @@ dependencies = [
  "serde_json",
  "skrifa 0.50.0",
  "tempfile",
+ "wasm-bindgen-futures",
  "zeno",
 ]
 

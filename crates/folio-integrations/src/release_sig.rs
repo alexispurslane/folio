@@ -7,16 +7,23 @@
 //! only when BOTH signatures verify and the streamed artifact's `SHA-512` digest matches in
 //! constant time.
 
+#[cfg(not(target_arch = "wasm32"))]
 use aws_lc_rs::digest::{Context, SHA256, SHA512};
+#[cfg(not(target_arch = "wasm32"))]
 use aws_lc_rs::rand::SystemRandom;
+#[cfg(not(target_arch = "wasm32"))]
 use aws_lc_rs::signature::{
     ED25519, Ed25519KeyPair, KeyPair, ML_DSA_65, ML_DSA_65_SIGNING, PqdsaKeyPair,
     UnparsedPublicKey,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64_STD;
+#[cfg(target_arch = "wasm32")]
+use sha2::{Digest as _, Sha256, Sha512};
 use std::fmt;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs::File;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::{BufReader, Read};
 use std::path::Path;
 use subtle::ConstantTimeEq;
@@ -40,6 +47,7 @@ pub const HYBRID_SECKEY_HEADER: &str = "folio-hybrid-seckey-v1";
 pub const HYBRID_SIG_HEADER: &str = "folio-hybrid-sig-v1";
 
 const SIGNING_DOMAIN_PREFIX: &[u8] = b"folio-release-artifact-v1\0";
+#[cfg(not(target_arch = "wasm32"))]
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Pinned hybrid release public key (`Ed25519` + FIPS 204 `ML-DSA-65`).
@@ -142,18 +150,33 @@ impl HybridReleasePublicKey {
     /// Short SHA-256 fingerprint over both public key components for human auditing.
     #[must_use]
     pub fn fingerprint_hex(&self) -> String {
-        let mut ctx = Context::new(&SHA256);
-        ctx.update(HYBRID_PUBKEY_HEADER.as_bytes());
-        ctx.update(&self.ed25519);
-        ctx.update(&self.ml_dsa_65);
-        hex::encode(&ctx.finish().as_ref()[..16])
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut ctx = Context::new(&SHA256);
+            ctx.update(HYBRID_PUBKEY_HEADER.as_bytes());
+            ctx.update(&self.ed25519);
+            ctx.update(&self.ml_dsa_65);
+            hex::encode(&ctx.finish().as_ref()[..16])
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut hasher = Sha256::new();
+            hasher.update(HYBRID_PUBKEY_HEADER.as_bytes());
+            hasher.update(self.ed25519);
+            hasher.update(&self.ml_dsa_65);
+            hex::encode(&hasher.finalize()[..16])
+        }
     }
 }
 
 /// Hybrid classical + post-quantum release signing keypair (`Ed25519` + FIPS 204 `ML-DSA-65`).
 pub struct HybridReleaseKeyPair {
+    #[cfg(not(target_arch = "wasm32"))]
     ed25519: Ed25519KeyPair,
+    #[cfg(not(target_arch = "wasm32"))]
     ml_dsa_65: PqdsaKeyPair,
+    #[cfg(target_arch = "wasm32")]
+    _unsupported: (),
 }
 
 impl fmt::Debug for HybridReleaseKeyPair {
@@ -162,6 +185,42 @@ impl fmt::Debug for HybridReleaseKeyPair {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+impl HybridReleaseKeyPair {
+    pub fn generate_with_secret_text() -> Result<(Self, String), String> {
+        Err("hybrid Ed25519 + ML-DSA-65 release signing is only supported on desktop".into())
+    }
+
+    pub fn from_secret_text(_raw: &str) -> Result<Self, String> {
+        Err("hybrid Ed25519 + ML-DSA-65 release signing is only supported on desktop".into())
+    }
+
+    pub fn public_key(&self) -> Result<HybridReleasePublicKey, String> {
+        Err("hybrid Ed25519 + ML-DSA-65 release signing is only supported on desktop".into())
+    }
+
+    pub fn sign_artifact_digest(
+        &self,
+        _asset_name: &str,
+        _sha512: [u8; SHA512_DIGEST_LEN],
+    ) -> Result<HybridArtifactSignature, String> {
+        Err("hybrid Ed25519 + ML-DSA-65 release signing is only supported on desktop".into())
+    }
+
+    pub fn sign_artifact_bytes(
+        &self,
+        _asset_name: &str,
+        _bytes: &[u8],
+    ) -> Result<HybridArtifactSignature, String> {
+        Err("hybrid Ed25519 + ML-DSA-65 release signing is only supported on desktop".into())
+    }
+
+    pub fn sign_file(&self, _path: &Path) -> Result<HybridArtifactSignature, String> {
+        Err("hybrid Ed25519 + ML-DSA-65 release signing is only supported on desktop".into())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl HybridReleaseKeyPair {
     /// Generates a fresh hybrid `Ed25519` + `ML-DSA-65` keypair and returns `(keypair, secret_text)`.
     pub fn generate_with_secret_text() -> Result<(Self, String), String> {
@@ -428,36 +487,53 @@ impl HybridArtifactSignature {
 /// Computes `SHA-512` over an in-memory byte slice.
 #[must_use]
 pub fn sha512_bytes(data: &[u8]) -> [u8; SHA512_DIGEST_LEN] {
-    let mut ctx = Context::new(&SHA512);
-    ctx.update(data);
-    let digest = ctx.finish();
-    digest
-        .as_ref()
-        .try_into()
-        .expect("aws-lc-rs SHA-512 digest is always 64 bytes")
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut ctx = Context::new(&SHA512);
+        ctx.update(data);
+        let digest = ctx.finish();
+        digest
+            .as_ref()
+            .try_into()
+            .expect("aws-lc-rs SHA-512 digest is always 64 bytes")
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let digest = Sha512::digest(data);
+        digest.into()
+    }
 }
 
 /// Computes `SHA-512` over `path` using bounded 64 KiB streaming reads.
 pub fn sha512_file(path: &Path) -> Result<[u8; SHA512_DIGEST_LEN], String> {
-    let file =
-        File::open(path).map_err(|e| format!("failed to open `{}`: {e}", path.display()))?;
-    let mut reader = BufReader::new(file);
-    let mut ctx = Context::new(&SHA512);
-    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
-    loop {
-        let n = reader
-            .read(&mut buf)
+    #[cfg(target_arch = "wasm32")]
+    {
+        let bytes = folio_core::vfs::read(path)
             .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
-        if n == 0 {
-            break;
-        }
-        ctx.update(&buf[..n]);
+        Ok(sha512_bytes(&bytes))
     }
-    let digest = ctx.finish();
-    digest
-        .as_ref()
-        .try_into()
-        .map_err(|_| "unexpected SHA-512 digest length".to_owned())
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let file =
+            File::open(path).map_err(|e| format!("failed to open `{}`: {e}", path.display()))?;
+        let mut reader = BufReader::new(file);
+        let mut ctx = Context::new(&SHA512);
+        let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+            if n == 0 {
+                break;
+            }
+            ctx.update(&buf[..n]);
+        }
+        let digest = ctx.finish();
+        digest
+            .as_ref()
+            .try_into()
+            .map_err(|_| "unexpected SHA-512 digest length".to_owned())
+    }
 }
 
 /// Constructs the domain-separated message signed by BOTH `Ed25519` and `ML-DSA-65`.
@@ -492,18 +568,26 @@ pub fn verify_artifact_signature_header(
             sig.asset_name
         ));
     }
-    let msg = build_artifact_signing_message(expected_asset_name, &sig.sha512);
-    UnparsedPublicKey::new(&ED25519, &pubkey.ed25519)
-        .verify(&msg, &sig.ed25519_sig)
-        .map_err(|_| {
-            format!("Ed25519 signature verification failed for {expected_asset_name}")
-        })?;
-    UnparsedPublicKey::new(&ML_DSA_65, &pubkey.ml_dsa_65)
-        .verify(&msg, &sig.ml_dsa_65_sig)
-        .map_err(|_| {
-            format!("ML-DSA-65 signature verification failed for {expected_asset_name}")
-        })?;
-    Ok(())
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = pubkey;
+        Err("hybrid Ed25519 + ML-DSA-65 signature verification is only supported on desktop".into())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let msg = build_artifact_signing_message(expected_asset_name, &sig.sha512);
+        UnparsedPublicKey::new(&ED25519, &pubkey.ed25519)
+            .verify(&msg, &sig.ed25519_sig)
+            .map_err(|_| {
+                format!("Ed25519 signature verification failed for {expected_asset_name}")
+            })?;
+        UnparsedPublicKey::new(&ML_DSA_65, &pubkey.ml_dsa_65)
+            .verify(&msg, &sig.ml_dsa_65_sig)
+            .map_err(|_| {
+                format!("ML-DSA-65 signature verification failed for {expected_asset_name}")
+            })?;
+        Ok(())
+    }
 }
 
 /// Verifies in constant time that a streamed artifact's `SHA-512` digest matches `sig.sha512`.

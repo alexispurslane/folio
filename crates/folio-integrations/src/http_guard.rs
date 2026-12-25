@@ -2,12 +2,17 @@
 //! across ATProto and Firefox Sync integrations.
 
 use crate::IntegrationError;
+#[cfg(not(target_arch = "wasm32"))]
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+#[cfg(not(target_arch = "wasm32"))]
 use reqwest::redirect::Policy;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
 use subtle::ConstantTimeEq;
 use url::{Host, Url};
 
@@ -17,6 +22,7 @@ pub(crate) const MAX_METADATA_AND_TOKEN_BYTES: usize = 256 * 1024;
 /// Cap (4 MiB) for paginated ATProto `com.atproto.repo.listRecords` JSON pages.
 pub(crate) const MAX_LIST_RECORDS_BYTES: usize = 4 * 1024 * 1024;
 /// Cap (16 MiB) for one Firefox Sync 1.5 storage collection page (`limit=1000` BSOs).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const MAX_SYNC_STORAGE_PAGE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Outbound endpoint origin policy for integration HTTP requests.
@@ -32,6 +38,7 @@ pub enum EndpointPolicy {
 }
 
 /// Constant-time string comparison (length + byte equality via `subtle::ConstantTimeEq`).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn ct_eq_str(a: &str, b: &str) -> bool {
     a.len() == b.len() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
 }
@@ -47,8 +54,10 @@ pub(crate) fn is_blocked_local_hostname(host_lower: &str) -> bool {
         || trimmed.ends_with(".arpa")
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct IntegrationPublicDnsResolver;
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn resolve_public_addrs(
     host: String,
 ) -> Result<Addrs, Box<dyn std::error::Error + Send + Sync>> {
@@ -83,6 +92,7 @@ async fn resolve_public_addrs(
     Ok(iter)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Resolve for IntegrationPublicDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
         Box::pin(resolve_public_addrs(name.as_str().to_owned()))
@@ -91,21 +101,30 @@ impl Resolve for IntegrationPublicDnsResolver {
 
 /// Builds a `reqwest::Client` that disables HTTP redirects (`Policy::none()`) so credentials,
 /// passwords, DPoP proofs, `X-KeyID`, and refresh tokens can never be forwarded across redirect
-/// hops, and enforces public-IP-only DNS resolution under [`EndpointPolicy::PublicHttps`].
+/// hops, and enforces public-IP-only DNS resolution under [`EndpointPolicy::PublicHttps`] on
+/// native platforms (or browser `fetch` on `wasm32`).
 #[must_use]
 pub fn build_no_redirect_http_client(
     timeout: Duration,
     policy: EndpointPolicy,
 ) -> reqwest::Client {
-    let mut builder = reqwest::Client::builder()
-        .timeout(timeout)
-        .redirect(Policy::none());
-    if matches!(policy, EndpointPolicy::PublicHttps) {
-        builder = builder.dns_resolver(Arc::new(IntegrationPublicDnsResolver));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut builder = reqwest::Client::builder()
+            .timeout(timeout)
+            .redirect(Policy::none());
+        if matches!(policy, EndpointPolicy::PublicHttps) {
+            builder = builder.dns_resolver(Arc::new(IntegrationPublicDnsResolver));
+        }
+        builder
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
     }
-    builder
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (timeout, policy);
+        reqwest::Client::new()
+    }
 }
 
 /// Validates an integration endpoint URL against `policy`.
@@ -229,25 +248,42 @@ pub(crate) async fn read_bounded_body(
             "{label} exceeded {max_bytes}-byte limit (Content-Length: {len})"
         )));
     }
-    let hint = resp
-        .content_length()
-        .and_then(|l| usize::try_from(l).ok())
-        .unwrap_or(4096)
-        .min(max_bytes);
-    let mut out = Vec::with_capacity(hint);
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| IntegrationError::Http(format!("reading {label} stream failed: {e}")))?
+    #[cfg(not(target_arch = "wasm32"))]
     {
-        if out.len().saturating_add(chunk.len()) > max_bytes {
+        let hint = resp
+            .content_length()
+            .and_then(|l| usize::try_from(l).ok())
+            .unwrap_or(4096)
+            .min(max_bytes);
+        let mut out = Vec::with_capacity(hint);
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| IntegrationError::Http(format!("reading {label} stream failed: {e}")))?
+        {
+            if out.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(IntegrationError::Protocol(format!(
+                    "{label} exceeded {max_bytes}-byte limit"
+                )));
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = &mut resp;
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| IntegrationError::Http(format!("reading {label} body failed: {e}")))?;
+        if bytes.len() > max_bytes {
             return Err(IntegrationError::Protocol(format!(
                 "{label} exceeded {max_bytes}-byte limit"
             )));
         }
-        out.extend_from_slice(&chunk);
+        Ok(bytes.to_vec())
     }
-    Ok(out)
 }
 
 /// Streams an HTTP response body up to `max_bytes` and decodes it as UTF-8 (lossily, matching

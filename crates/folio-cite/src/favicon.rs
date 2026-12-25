@@ -5,12 +5,16 @@
 use crate::filter::normalize_domain;
 use crate::model::CiteError;
 use crate::net_guard::{
-    read_response_bytes_capped, resolve_and_verify_public_host, validate_public_http_url,
+    apply_request_timeout, read_response_bytes_capped, resolve_and_verify_public_host,
+    validate_public_http_url,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use crate::sqlite_snapshot::open_sqlite_snapshot;
 use image::imageops::FilterType;
 use image::{ImageFormat, ImageReader, Limits};
+#[cfg(not(target_arch = "wasm32"))]
 use rusqlite::Connection;
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::net::IpAddr;
@@ -56,6 +60,7 @@ pub fn normalize_favicon_to_png(raw: &[u8]) -> Option<Vec<u8>> {
 
 /// Runs a two-column `(url, image_blob)` SQLite query and inserts the first valid normalized
 /// 32x32 PNG favicon seen per domain into `by_domain`.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn collect_favicons_from_query(
     conn: &Connection,
     sql: &str,
@@ -80,6 +85,18 @@ pub(crate) fn collect_favicons_from_query(
 
 /// Reads per-domain favicons from a running Firefox or Zen profile's `favicons.sqlite`
 /// without ever locking the live browser database.
+#[cfg(target_arch = "wasm32")]
+pub fn read_firefox_favicons_wal_safe(
+    _favicons_sqlite: &Path,
+) -> Result<Vec<(String, Vec<u8>)>, CiteError> {
+    Err(CiteError::Storage(
+        "local browser favicon databases are only available on desktop".to_owned(),
+    ))
+}
+
+/// Reads per-domain favicons from a running Firefox or Zen profile's `favicons.sqlite`
+/// without ever locking the live browser database.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn read_firefox_favicons_wal_safe(
     favicons_sqlite: &Path,
 ) -> Result<Vec<(String, Vec<u8>)>, CiteError> {
@@ -150,19 +167,21 @@ pub async fn fetch_favicon_from_urls(
         if resolve_and_verify_public_host(&validated).await.is_err() {
             continue;
         }
-        let Ok(mut resp) = client
-            .get(validated.as_str())
-            .timeout(Duration::from_secs(4))
-            .header("User-Agent", "Folio/0.1 (+https://folio.local)")
-            .send()
-            .await
+        let Ok(resp) = apply_request_timeout(
+            client
+                .get(validated.as_str())
+                .header("User-Agent", "Folio/0.1 (+https://folio.local)"),
+            Duration::from_secs(4),
+        )
+        .send()
+        .await
         else {
             continue;
         };
         if !resp.status().is_success() {
             continue;
         }
-        let Ok(bytes) = read_response_bytes_capped(&mut resp, MAX_FAVICON_RAW_BYTES).await else {
+        let Ok(bytes) = read_response_bytes_capped(resp, MAX_FAVICON_RAW_BYTES).await else {
             continue;
         };
         if let Some(png) = normalize_favicon_to_png(&bytes) {

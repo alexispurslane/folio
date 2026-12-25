@@ -2,18 +2,31 @@
 //! enriched citation metadata, ignored URL/domain rules, and document usage backlinks.
 
 use crate::enrich::ManualCitationLink;
-use crate::filter::{
-    compute_frecency, domain_matches, normalize_domain, should_index_history_entry,
-};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::filter::{compute_frecency, domain_matches, should_index_history_entry};
+use crate::filter::normalize_domain;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::model::{
-    BookmarkCitation, CitationKind, CiteError, MetadataUpdate, RawFirefoxBookmark, RawHistoryEntry,
-    SourceKind, SyncStats,
+    CiteError, MetadataUpdate, RawFirefoxBookmark, RawHistoryEntry, SyncStats,
 };
-use chrono::{Local, Utc};
+use crate::model::{BookmarkCitation, CitationKind, SourceKind};
+#[cfg(not(target_arch = "wasm32"))]
+use chrono::Local;
+use chrono::Utc;
+#[cfg(not(target_arch = "wasm32"))]
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::{HashMap, HashSet};
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::HashMap;
+use std::collections::HashSet;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
+/// On `wasm32`, `CitationStore` is backed directly by [`crate::portable_store::PortableCitationBackend`]
+/// (persisted to `folio_core::vfs` JSON bytes) with the exact same public API as native SQLite.
+#[cfg(target_arch = "wasm32")]
+pub type CitationStore = crate::portable_store::PortableCitationBackend;
+
+#[cfg(not(target_arch = "wasm32"))]
 struct ExistingBookmarkRow {
     id: i64,
     enriched: i64,
@@ -25,6 +38,7 @@ struct ExistingBookmarkRow {
     frecency: i64,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct ExistingHistoryRow {
     id: i64,
     enriched: i64,
@@ -36,6 +50,7 @@ struct ExistingHistoryRow {
     source: String,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct SyncBatchContext<'a> {
     tx: rusqlite::Transaction<'a>,
     today: String,
@@ -49,6 +64,7 @@ struct SyncBatchContext<'a> {
     stats: SyncStats,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl SyncBatchContext<'_> {
     fn is_ignored(&self, url: &str) -> bool {
         CitationStore::is_ignored(url, &self.ignored_urls, &self.ignored_domains)
@@ -91,10 +107,12 @@ impl SyncBatchContext<'_> {
 
 /// Authoritative append-only SQLite store for synced Firefox bookmarks, filtered browser
 /// history, enriched citation metadata, manual forget rules, and per-document usage backlinks.
+#[cfg(not(target_arch = "wasm32"))]
 pub struct CitationStore {
     conn: Connection,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl CitationStore {
     /// Opens or initializes a persistent SQLite database in WAL mode at `path`.
     pub fn open(path: &Path) -> Result<Self, CiteError> {
@@ -261,26 +279,7 @@ impl CitationStore {
         ignored_urls: &HashSet<String>,
         ignored_domains: &HashSet<String>,
     ) -> bool {
-        if ignored_urls.contains(url) {
-            return true;
-        }
-        if ignored_domains.is_empty() {
-            return false;
-        }
-        let dom = normalize_domain(url);
-        if dom.is_empty() {
-            return false;
-        }
-        let mut tail = dom.as_str();
-        loop {
-            if ignored_domains.contains(tail) {
-                return true;
-            }
-            let Some(dot) = tail.find('.') else {
-                return false;
-            };
-            tail = &tail[dot + 1..];
-        }
+        is_url_ignored(url, ignored_urls, ignored_domains)
     }
 
     fn load_existing_cite_keys(
@@ -1086,6 +1085,7 @@ impl CitationStore {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn row_to_citation(r: &rusqlite::Row<'_>) -> rusqlite::Result<BookmarkCitation> {
     let tags_json: String = r.get(5)?;
     let authors_json: String = r.get(6)?;
@@ -1164,7 +1164,34 @@ where
     }
 }
 
-fn build_cite_key_base(title: &str, url: &str) -> String {
+pub(crate) fn is_url_ignored(
+    url: &str,
+    ignored_urls: &HashSet<String>,
+    ignored_domains: &HashSet<String>,
+) -> bool {
+    if ignored_urls.contains(url) {
+        return true;
+    }
+    if ignored_domains.is_empty() {
+        return false;
+    }
+    let dom = normalize_domain(url);
+    if dom.is_empty() {
+        return false;
+    }
+    let mut tail = dom.as_str();
+    loop {
+        if ignored_domains.contains(tail) {
+            return true;
+        }
+        let Some(dot) = tail.find('.') else {
+            return false;
+        };
+        tail = &tail[dot + 1..];
+    }
+}
+
+pub(crate) fn build_cite_key_base(title: &str, url: &str) -> String {
     let host = extract_domain_slug(url);
     let words: Vec<String> = title
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -1192,11 +1219,12 @@ fn build_cite_key_base(title: &str, url: &str) -> String {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn generate_unique_cite_key(title: &str, url: &str, existing: &HashSet<String>) -> String {
     generate_unique_cite_key_with(title, url, |k| existing.contains(k))
 }
 
-fn generate_unique_cite_key_with<F>(title: &str, url: &str, key_exists: F) -> String
+pub(crate) fn generate_unique_cite_key_with<F>(title: &str, url: &str, key_exists: F) -> String
 where
     F: Fn(&str) -> bool,
 {

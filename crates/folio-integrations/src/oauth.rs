@@ -2,27 +2,45 @@
 //! and `std::net::TcpListener` (zero external OAuth crates).
 
 use crate::IntegrationError;
-use crate::error::{
-    MAX_HTTP_ERROR_DETAIL_CHARS, format_redacted_json_error, sanitize_and_cap_detail,
-};
+use crate::error::{format_redacted_json_error, sanitize_and_cap_detail};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::error::MAX_HTTP_ERROR_DETAIL_CHARS;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::http_guard::ct_eq_str;
+#[cfg(not(target_arch = "wasm32"))]
 use aws_lc_rs::digest::{self, SHA256};
+#[cfg(not(target_arch = "wasm32"))]
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+#[cfg(not(target_arch = "wasm32"))]
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64_URL;
+#[cfg(not(target_arch = "wasm32"))]
 use chrono::Utc;
+#[cfg(not(target_arch = "wasm32"))]
+use folio_core::time::Instant;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+#[cfg(target_arch = "wasm32")]
+use sha2::{Digest as _, Sha256};
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::ErrorKind;
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::{Read, Write};
+#[cfg(not(target_arch = "wasm32"))]
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 use url::Url;
 
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_LOOPBACK_REQUEST_BYTES: usize = 16 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
 const LOOPBACK_POLL_INTERVAL: Duration = Duration::from_millis(15);
+#[cfg(not(target_arch = "wasm32"))]
 static NEXT_SECRET_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn zeroize_bytes(bytes: &mut [u8]) {
@@ -73,19 +91,42 @@ impl std::fmt::Debug for PkceChallenge {
 impl PkceChallenge {
     /// Generates a cryptographically random PKCE S256 verifier/challenge pair and `state`.
     pub fn generate() -> Result<Self, IntegrationError> {
-        let rng = SystemRandom::new();
-
         let mut verifier_bytes = [0u8; 32];
-        rng.fill(&mut verifier_bytes)
-            .map_err(|_| IntegrationError::Crypto("CSPRNG failure generating PKCE verifier".into()))?;
+        let mut state_bytes = [0u8; 16];
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let rng = SystemRandom::new();
+            rng.fill(&mut verifier_bytes).map_err(|_| {
+                IntegrationError::Crypto("CSPRNG failure generating PKCE verifier".into())
+            })?;
+            rng.fill(&mut state_bytes).map_err(|_| {
+                IntegrationError::Crypto("CSPRNG failure generating OAuth state".into())
+            })?;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            getrandom::getrandom(&mut verifier_bytes).map_err(|_| {
+                IntegrationError::Crypto("CSPRNG failure generating PKCE verifier".into())
+            })?;
+            getrandom::getrandom(&mut state_bytes).map_err(|_| {
+                IntegrationError::Crypto("CSPRNG failure generating OAuth state".into())
+            })?;
+        }
+
         let code_verifier = B64_URL.encode(verifier_bytes);
         zeroize_bytes(&mut verifier_bytes);
-        let challenge_hash = digest::digest(&SHA256, code_verifier.as_bytes());
-        let code_challenge = B64_URL.encode(challenge_hash.as_ref());
 
-        let mut state_bytes = [0u8; 16];
-        rng.fill(&mut state_bytes)
-            .map_err(|_| IntegrationError::Crypto("CSPRNG failure generating OAuth state".into()))?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let code_challenge = {
+            let challenge_hash = digest::digest(&SHA256, code_verifier.as_bytes());
+            B64_URL.encode(challenge_hash.as_ref())
+        };
+        #[cfg(target_arch = "wasm32")]
+        let code_challenge = {
+            let challenge_hash = Sha256::digest(code_verifier.as_bytes());
+            B64_URL.encode(challenge_hash.as_slice())
+        };
+
         let state = B64_URL.encode(state_bytes);
         zeroize_bytes(&mut state_bytes);
 
@@ -170,6 +211,45 @@ impl Drop for DpopKeyPair {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+impl DpopKeyPair {
+    pub fn generate() -> Result<Self, IntegrationError> {
+        Err(IntegrationError::UnsupportedPlatform(
+            "ES256 DPoP signing is only supported on desktop".into(),
+        ))
+    }
+
+    pub fn from_pkcs8_b64(_pkcs8_b64: &str) -> Result<Self, IntegrationError> {
+        Err(IntegrationError::UnsupportedPlatform(
+            "ES256 DPoP signing is only supported on desktop".into(),
+        ))
+    }
+
+    #[must_use]
+    pub fn to_pkcs8_b64(&self) -> String {
+        B64_URL.encode(&self.pkcs8_der)
+    }
+
+    pub fn public_jwk(&self) -> Result<P256PublicJwk, IntegrationError> {
+        Err(IntegrationError::UnsupportedPlatform(
+            "ES256 DPoP signing is only supported on desktop".into(),
+        ))
+    }
+
+    pub fn sign_proof(
+        &self,
+        _method: &str,
+        _url: &str,
+        _nonce: Option<&str>,
+        _access_token: Option<&str>,
+    ) -> Result<String, IntegrationError> {
+        Err(IntegrationError::UnsupportedPlatform(
+            "ES256 DPoP signing is only supported on desktop".into(),
+        ))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl DpopKeyPair {
     /// Generates a fresh ES256 P-256 keypair.
     pub fn generate() -> Result<Self, IntegrationError> {
@@ -271,6 +351,7 @@ impl DpopKeyPair {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn normalize_dpop_htu(raw_url: &str) -> Result<String, IntegrationError> {
     let mut parsed = Url::parse(raw_url)
         .map_err(|e| IntegrationError::Protocol(format!("invalid DPoP target URL: {e}")))?;
@@ -294,9 +375,12 @@ pub struct OAuthCallbackParams {
 
 /// One-shot loopback HTTP listener (`127.0.0.1:0`) for desktop native OAuth callbacks.
 pub struct LoopbackCallbackListener {
+    #[cfg(not(target_arch = "wasm32"))]
     listener: TcpListener,
+    #[cfg(not(target_arch = "wasm32"))]
     port: u16,
     redirect_uri: String,
+    #[cfg(not(target_arch = "wasm32"))]
     callback_path: String,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -304,24 +388,34 @@ pub struct LoopbackCallbackListener {
 impl LoopbackCallbackListener {
     /// Binds `127.0.0.1:0` and returns a listener ready to accept `callback_path` (e.g. `"/callback"`).
     pub fn bind(callback_path: &str) -> Result<Self, IntegrationError> {
-        let trimmed = callback_path.trim();
-        let normalized_path = if trimmed.is_empty() {
-            "/callback".to_owned()
-        } else if trimmed.starts_with('/') {
-            trimmed.to_owned()
-        } else {
-            format!("/{trimmed}")
-        };
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let port = listener.local_addr()?.port();
-        let redirect_uri = format!("http://127.0.0.1:{port}{normalized_path}");
-        Ok(Self {
-            listener,
-            port,
-            redirect_uri,
-            callback_path: normalized_path,
-            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        })
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = callback_path;
+            Err(IntegrationError::UnsupportedPlatform(
+                "loopback OAuth callback listener is only supported on desktop".into(),
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let trimmed = callback_path.trim();
+            let normalized_path = if trimmed.is_empty() {
+                "/callback".to_owned()
+            } else if trimmed.starts_with('/') {
+                trimmed.to_owned()
+            } else {
+                format!("/{trimmed}")
+            };
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let port = listener.local_addr()?.port();
+            let redirect_uri = format!("http://127.0.0.1:{port}{normalized_path}");
+            Ok(Self {
+                listener,
+                port,
+                redirect_uri,
+                callback_path: normalized_path,
+                cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            })
+        }
     }
 
     /// Attaches a shared cancellation flag so callers can abort `wait_for_callback` immediately.
@@ -345,6 +439,23 @@ impl LoopbackCallbackListener {
     ///
     /// Stray probes with mismatched `Host`, malformed targets, non-GET methods, wrong paths, or
     /// missing/mismatched `state` receive `400`/`404`/`405` and do NOT abort the listener.
+    #[cfg(target_arch = "wasm32")]
+    pub fn wait_for_callback(
+        self,
+        _expected_state: &str,
+        _timeout: Duration,
+    ) -> Result<OAuthCallbackParams, IntegrationError> {
+        Err(IntegrationError::UnsupportedPlatform(
+            "loopback OAuth callback listener is only supported on desktop".into(),
+        ))
+    }
+
+    /// Blocks (inside `spawn_blocking` or caller thread) until one callback matching
+    /// `expected_state` (in constant time) arrives, `cancel` is raised, or `timeout` elapses.
+    ///
+    /// Stray probes with mismatched `Host`, malformed targets, non-GET methods, wrong paths, or
+    /// missing/mismatched `state` receive `400`/`404`/`405` and do NOT abort the listener.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn wait_for_callback(
         self,
         expected_state: &str,
@@ -385,6 +496,7 @@ impl LoopbackCallbackListener {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn validate_loopback_host_header(head: &str, port: u16) -> bool {
     let expected_host = format!("127.0.0.1:{port}");
     let mut found_host: Option<&str> = None;
@@ -403,6 +515,7 @@ fn validate_loopback_host_header(head: &str, port: u16) -> bool {
     found_host.is_some_and(|h| h.eq_ignore_ascii_case(&expected_host))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn parse_loopback_origin_target(target: &str, port: u16) -> Option<Url> {
     if !target.starts_with('/') || target.starts_with("//") {
         return None;
@@ -418,6 +531,7 @@ fn parse_loopback_origin_target(target: &str, port: u16) -> Option<Url> {
     Some(parsed)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn handle_loopback_stream(
     mut stream: TcpStream,
     port: u16,
@@ -479,6 +593,7 @@ fn handle_loopback_stream(
     parse_loopback_callback_query(&mut stream, &parsed, expected_state)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn read_http_request_head(stream: &mut TcpStream) -> Option<String> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
@@ -501,6 +616,7 @@ fn read_http_request_head(stream: &mut TcpStream) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn parse_loopback_callback_query(
     stream: &mut TcpStream,
     parsed: &Url,
@@ -560,6 +676,7 @@ fn parse_loopback_callback_query(
     Some(Ok(OAuthCallbackParams { code, state, iss }))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn write_http_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) {
     let resp = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n{body}",
@@ -667,45 +784,53 @@ pub fn save_secret_json<T: Serialize>(path: &Path, value: &T) -> Result<(), Inte
 }
 
 fn write_secret_file_atomic(path: &Path, payload: &[u8]) -> Result<(), IntegrationError> {
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => {
-            create_secret_parent_dirs(p)?;
-            p
-        }
-        _ => Path::new("."),
-    };
-
-    let seq = NEXT_SECRET_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".folio-secret-{}-{seq}.tmp", std::process::id()));
-
-    let res = (|| -> std::io::Result<()> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp_path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(payload)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp_path, path)?;
-        sync_parent_dir(parent)?;
-        Ok(())
-    })();
-
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
+    #[cfg(target_arch = "wasm32")]
+    {
+        folio_core::vfs::write(path, payload).map_err(IntegrationError::Io)
     }
-    res.map_err(IntegrationError::Io)
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => {
+                create_secret_parent_dirs(p)?;
+                p
+            }
+            _ => Path::new("."),
+        };
+
+        let seq = NEXT_SECRET_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".folio-secret-{}-{seq}.tmp", std::process::id()));
+
+        let res = (|| -> std::io::Result<()> {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+            file.write_all(payload)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, path)?;
+            sync_parent_dir(parent)?;
+            Ok(())
+        })();
+
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        res.map_err(IntegrationError::Io)
+    }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn create_secret_parent_dirs(dir: &Path) -> std::io::Result<()> {
     let mut builder = DirBuilder::new();
     builder.recursive(true);
@@ -723,6 +848,7 @@ fn create_secret_parent_dirs(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn sync_parent_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -743,7 +869,7 @@ fn sync_parent_dir(dir: &Path) -> std::io::Result<()> {
 /// Redacts `serde_json::Error` value details so corrupt secret files never leak credentials
 /// into UI toasts or logs, and zeroizes the temporary file contents buffer before returning.
 pub fn load_secret_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, IntegrationError> {
-    let mut raw = match fs::read_to_string(path) {
+    let mut raw = match folio_core::vfs::read_to_string(path) {
         Ok(s) => s,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(IntegrationError::Io(err)),
@@ -756,14 +882,22 @@ pub fn load_secret_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, I
 
 /// Deletes a secret JSON file if it exists.
 pub fn delete_secret_json(path: &Path) -> Result<(), IntegrationError> {
-    match fs::remove_file(path) {
+    match folio_core::vfs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
         Err(err) => Err(IntegrationError::Io(err)),
     }
 }
 
-/// Resolves a default Folio local data file path (`<data_local_dir>/folio/<filename>`).
+/// Resolves a default Folio local data file path (`<data_local_dir>/folio/<filename>` on native,
+/// or `/folio/<filename>` inside `WasmVfs` on `wasm32`).
 pub(crate) fn folio_data_file(filename: &str) -> Option<std::path::PathBuf> {
-    dirs::data_local_dir().map(|d| d.join("folio").join(filename))
+    #[cfg(target_arch = "wasm32")]
+    {
+        Some(std::path::PathBuf::from("/folio").join(filename))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        dirs::data_local_dir().map(|d| d.join("folio").join(filename))
+    }
 }

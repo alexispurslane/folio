@@ -1,12 +1,17 @@
 //! Bounded 1-second crash-loss atomic autosave state machine, deterministic path hashing,
 //! atomic file persistence (with parent-directory `sync_all`), and content-hash recovery decisions.
 
+use crate::time::SystemTime;
+use crate::vfs::ByteStore;
 use std::collections::HashSet;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io;
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
 
 /// Maximum crash-loss window (in milliseconds) guaranteed while autosave is enabled.
 pub const CRASH_LOSS_BOUND_MS: u64 = 1_000;
@@ -43,6 +48,7 @@ pub fn autosave_retry_backoff_ms(consecutive_failures: u32) -> u64 {
         .min(AUTOSAVE_RETRY_MAX_MS)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 static NEXT_ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Visual save state reflected in each workspace tab's status dot.
@@ -401,17 +407,17 @@ pub fn next_free_untitled_slot(autosave_dir: &Path, in_use: &HashSet<String>) ->
     (max_n + 1).to_string()
 }
 
-pub(crate) fn list_untitled_entries_with_suffix(dir: &Path, suffix: &str) -> Vec<(String, PathBuf)> {
-    let Ok(entries) = fs::read_dir(dir) else {
+pub(crate) fn list_untitled_entries_with_suffix_in<S: ByteStore>(
+    store: &S,
+    dir: &Path,
+    suffix: &str,
+) -> Vec<(String, PathBuf)> {
+    let Ok(paths) = store.list_dir_files(dir) else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        if let Some(name) = entry.file_name().to_str()
+    for path in paths {
+        if let Some(name) = path.file_name().and_then(|n| n.to_str())
             && let Some(slot) = parse_untitled_slot_with_suffix(name, suffix)
         {
             out.push((slot.to_owned(), path));
@@ -425,10 +431,30 @@ pub(crate) fn list_untitled_entries_with_suffix(dir: &Path, suffix: &str) -> Vec
     out
 }
 
+pub(crate) fn list_untitled_entries_with_suffix(dir: &Path, suffix: &str) -> Vec<(String, PathBuf)> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        list_untitled_entries_with_suffix_in(&crate::vfs::NativeFs, dir, suffix)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        list_untitled_entries_with_suffix_in(crate::vfs::global_wasm_vfs(), dir, suffix)
+    }
+}
+
 /// Lists surviving `untitled-<slot>.md` autosaves inside `autosave_dir` in deterministic order.
 #[must_use]
 pub fn list_untitled_autosaves(autosave_dir: &Path) -> Vec<(String, PathBuf)> {
     list_untitled_entries_with_suffix(autosave_dir, ".md")
+}
+
+/// Lists surviving `untitled-<slot>.md` autosaves inside `autosave_dir` using `store`.
+#[must_use]
+pub fn list_untitled_autosaves_in<S: ByteStore>(
+    store: &S,
+    autosave_dir: &Path,
+) -> Vec<(String, PathBuf)> {
+    list_untitled_entries_with_suffix_in(store, autosave_dir, ".md")
 }
 
 pub(crate) fn normalized_parent_dir(path: &Path) -> &Path {
@@ -437,6 +463,7 @@ pub(crate) fn normalized_parent_dir(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn sync_parent_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -455,10 +482,8 @@ pub(crate) fn sync_parent_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Atomically writes `bytes` to `target` via a same-directory temporary file (with owner-only
-/// `0o600` permissions on Unix), optional mtime stamp, `sync_all()`, `fs::rename`, and
-/// parent-directory `sync_all()`.
-pub fn atomic_write_bytes(
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn native_atomic_write_bytes(
     target: &Path,
     bytes: &[u8],
     mtime: Option<SystemTime>,
@@ -494,8 +519,63 @@ pub fn atomic_write_bytes(
     write_res
 }
 
+/// Atomically writes `bytes` to `target` using `store`.
+pub fn atomic_write_bytes_in<S: ByteStore>(
+    store: &S,
+    target: &Path,
+    bytes: &[u8],
+    mtime: Option<SystemTime>,
+) -> io::Result<()> {
+    store.atomic_write_bytes(target, bytes, mtime)
+}
+
+/// Atomically writes `bytes` to `target` via a same-directory temporary file (with owner-only
+/// `0o600` permissions on Unix), optional mtime stamp, `sync_all()`, `fs::rename`, and
+/// parent-directory `sync_all()` on native platforms, or via `WasmVfs` on `wasm32`.
+pub fn atomic_write_bytes(
+    target: &Path,
+    bytes: &[u8],
+    mtime: Option<SystemTime>,
+) -> io::Result<()> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        atomic_write_bytes_in(&crate::vfs::NativeFs, target, bytes, mtime)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        atomic_write_bytes_in(crate::vfs::global_wasm_vfs(), target, bytes, mtime)
+    }
+}
+
 fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Atomically writes an autosave `.md` file and companion `.meta` sidecar using `store`.
+pub fn atomic_write_autosave_in<S: ByteStore>(
+    store: &S,
+    autosave_md_path: &Path,
+    markdown_bytes: &[u8],
+    base_sha256: Option<&str>,
+    mtime: Option<SystemTime>,
+) -> io::Result<()> {
+    store.atomic_write_bytes(autosave_md_path, markdown_bytes, mtime)?;
+    let meta_path = autosave_meta_path(autosave_md_path);
+    if let Some(hash) = base_sha256
+        .map(str::trim)
+        .filter(|h| is_valid_sha256_hex(h))
+    {
+        let autosave_hash = sha256_hex(markdown_bytes);
+        let meta_body = format!(
+            "base_sha256={}\nautosave_sha256={autosave_hash}\n",
+            hash.to_ascii_lowercase()
+        );
+        store.atomic_write_bytes(&meta_path, meta_body.as_bytes(), mtime)?;
+    } else if store.exists(&meta_path) {
+        let _ = store.remove_file(&meta_path);
+        let _ = store.sync_parent_dir(normalized_parent_dir(&meta_path));
+    }
+    Ok(())
 }
 
 /// Atomically writes a path-backed or untitled autosave file and, when a valid 64-hex
@@ -508,23 +588,26 @@ pub fn atomic_write_autosave(
     base_sha256: Option<&str>,
     mtime: Option<SystemTime>,
 ) -> io::Result<()> {
-    atomic_write_bytes(autosave_md_path, markdown_bytes, mtime)?;
-    let meta_path = autosave_meta_path(autosave_md_path);
-    if let Some(hash) = base_sha256
-        .map(str::trim)
-        .filter(|h| is_valid_sha256_hex(h))
+    #[cfg(not(target_arch = "wasm32"))]
     {
-        let autosave_hash = sha256_hex(markdown_bytes);
-        let meta_body = format!(
-            "base_sha256={}\nautosave_sha256={autosave_hash}\n",
-            hash.to_ascii_lowercase()
-        );
-        atomic_write_bytes(&meta_path, meta_body.as_bytes(), mtime)?;
-    } else if meta_path.exists() {
-        let _ = fs::remove_file(&meta_path);
-        let _ = sync_parent_dir(normalized_parent_dir(&meta_path));
+        atomic_write_autosave_in(
+            &crate::vfs::NativeFs,
+            autosave_md_path,
+            markdown_bytes,
+            base_sha256,
+            mtime,
+        )
     }
-    Ok(())
+    #[cfg(target_arch = "wasm32")]
+    {
+        atomic_write_autosave_in(
+            crate::vfs::global_wasm_vfs(),
+            autosave_md_path,
+            markdown_bytes,
+            base_sha256,
+            mtime,
+        )
+    }
 }
 
 struct AutosaveMeta {
@@ -532,8 +615,8 @@ struct AutosaveMeta {
     autosave_sha256: Option<String>,
 }
 
-fn read_autosave_meta(meta_path: &Path) -> Option<AutosaveMeta> {
-    let text = fs::read_to_string(meta_path).ok()?;
+fn read_autosave_meta<S: ByteStore>(store: &S, meta_path: &Path) -> Option<AutosaveMeta> {
+    let text = store.read_to_string(meta_path).ok()?;
     let mut base_sha256 = None;
     let mut autosave_sha256 = None;
     for line in text.lines() {
@@ -559,30 +642,27 @@ fn read_autosave_meta(meta_path: &Path) -> Option<AutosaveMeta> {
     })
 }
 
-/// Decides whether to restore or discard `autosave_path` when opening `target_path`.
-///
-/// Prefers the companion `.meta` base-file and autosave-file SHA-256 comparison (immune to
-/// 1-second filesystem mtime granularity, backward NTP clock skew, and torn two-file crash
-/// windows), falling back to `autosave_mtime > file_mtime` when `.meta` is absent or malformed.
+/// Decides whether to restore or discard `autosave_path` when opening `target_path` using `store`.
 #[must_use]
-pub fn decide_autosave_on_open(
+pub fn decide_autosave_on_open_in<S: ByteStore>(
+    store: &S,
     target_path: &Path,
     autosave_path: &Path,
 ) -> AutosaveOpenDecision {
-    if !autosave_path.is_file() {
+    if !store.is_file(autosave_path) {
         return AutosaveOpenDecision::UseTarget;
     }
     let meta_path = autosave_meta_path(autosave_path);
-    if let Some(meta) = read_autosave_meta(&meta_path) {
+    if let Some(meta) = read_autosave_meta(store, &meta_path) {
         if let Some(expected_auto_hash) = meta.autosave_sha256 {
-            let Ok(auto_bytes) = fs::read(autosave_path) else {
+            let Ok(auto_bytes) = store.read(autosave_path) else {
                 return AutosaveOpenDecision::UseTarget;
             };
             if sha256_hex(&auto_bytes) != expected_auto_hash {
                 return AutosaveOpenDecision::DiscardStaleAutosave(autosave_path.to_path_buf());
             }
         }
-        return match fs::read(target_path) {
+        return match store.read(target_path) {
             Ok(target_bytes) => {
                 if sha256_hex(&target_bytes) == meta.base_sha256 {
                     AutosaveOpenDecision::RestoreAutosave(autosave_path.to_path_buf())
@@ -597,8 +677,8 @@ pub fn decide_autosave_on_open(
         };
     }
 
-    let auto_mtime = fs::metadata(autosave_path).and_then(|m| m.modified());
-    let target_mtime = fs::metadata(target_path).and_then(|m| m.modified());
+    let auto_mtime = store.modified(autosave_path);
+    let target_mtime = store.modified(target_path);
     match (auto_mtime, target_mtime) {
         (Ok(auto_t), Ok(file_t)) if auto_t > file_t => {
             AutosaveOpenDecision::RestoreAutosave(autosave_path.to_path_buf())
@@ -611,10 +691,42 @@ pub fn decide_autosave_on_open(
     }
 }
 
+/// Decides whether to restore or discard `autosave_path` when opening `target_path`.
+///
+/// Prefers the companion `.meta` base-file and autosave-file SHA-256 comparison (immune to
+/// 1-second filesystem mtime granularity, backward NTP clock skew, and torn two-file crash
+/// windows), falling back to `autosave_mtime > file_mtime` when `.meta` is absent or malformed.
+#[must_use]
+pub fn decide_autosave_on_open(
+    target_path: &Path,
+    autosave_path: &Path,
+) -> AutosaveOpenDecision {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        decide_autosave_on_open_in(&crate::vfs::NativeFs, target_path, autosave_path)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        decide_autosave_on_open_in(crate::vfs::global_wasm_vfs(), target_path, autosave_path)
+    }
+}
+
+/// Best-effort deletion of an autosave `.md` file and companion `.meta` sidecar using `store`.
+pub fn delete_autosave_if_exists_in<S: ByteStore>(store: &S, path: &Path) {
+    let _ = store.remove_file(path);
+    let meta = autosave_meta_path(path);
+    let _ = store.remove_file(&meta);
+    let _ = store.sync_parent_dir(normalized_parent_dir(path));
+}
+
 /// Best-effort deletion of an autosave `.md` file and its companion `.meta` sidecar if present.
 pub fn delete_autosave_if_exists(path: &Path) {
-    let _ = fs::remove_file(path);
-    let meta = autosave_meta_path(path);
-    let _ = fs::remove_file(&meta);
-    let _ = sync_parent_dir(normalized_parent_dir(path));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        delete_autosave_if_exists_in(&crate::vfs::NativeFs, path);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        delete_autosave_if_exists_in(crate::vfs::global_wasm_vfs(), path);
+    }
 }

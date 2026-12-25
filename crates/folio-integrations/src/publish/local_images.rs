@@ -3,8 +3,11 @@
 
 use crate::IntegrationError;
 use std::collections::BTreeMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs::{self, File};
-use std::io::{Cursor, Read};
+use std::io::Cursor;
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Validated local image bytes and metadata loaded once before pure format-driver encoding.
@@ -66,6 +69,43 @@ fn read_bounded_local_image(
     max_bytes: usize,
     limit_label: &str,
 ) -> Result<Vec<u8>, IntegrationError> {
+    let bytes = read_raw_local_image(path, max_bytes, limit_label)?;
+    if bytes.is_empty() {
+        return Err(IntegrationError::Protocol(format!(
+            "referenced local image `{}` is empty",
+            path.display()
+        )));
+    }
+    if bytes.len() > max_bytes {
+        return Err(IntegrationError::Protocol(format!(
+            "referenced local image `{}` is {} bytes, exceeding the {limit_label} limit",
+            path.display(),
+            bytes.len()
+        )));
+    }
+    Ok(bytes)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn read_raw_local_image(
+    path: &Path,
+    _max_bytes: usize,
+    _limit_label: &str,
+) -> Result<Vec<u8>, IntegrationError> {
+    folio_core::vfs::read(path).map_err(|err| {
+        IntegrationError::Protocol(format!(
+            "referenced local image `{}` could not be read: {err}",
+            path.display()
+        ))
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_raw_local_image(
+    path: &Path,
+    max_bytes: usize,
+    limit_label: &str,
+) -> Result<Vec<u8>, IntegrationError> {
     let meta = fs::metadata(path).map_err(|err| {
         IntegrationError::Protocol(format!(
             "referenced local image `{}` could not be read: {err}",
@@ -100,19 +140,6 @@ fn read_bounded_local_image(
                 path.display()
             ))
         })?;
-    if bytes.is_empty() {
-        return Err(IntegrationError::Protocol(format!(
-            "referenced local image `{}` is empty",
-            path.display()
-        )));
-    }
-    if bytes.len() > max_bytes {
-        return Err(IntegrationError::Protocol(format!(
-            "referenced local image `{}` is {} bytes, exceeding the {limit_label} limit",
-            path.display(),
-            bytes.len()
-        )));
-    }
     Ok(bytes)
 }
 

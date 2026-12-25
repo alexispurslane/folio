@@ -4,25 +4,38 @@
 //! verification over `Folio-<tag>-<arch>.AppImage.sig`, ELF header validation, `fchmod`
 //! permission preservation, and atomic same-directory replacement.
 
+use crate::release_sig::HybridReleasePublicKey;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::release_sig::{
-    HybridArtifactSignature, HybridReleasePublicKey, SHA512_DIGEST_LEN, verify_artifact_digest,
+    HybridArtifactSignature, SHA512_DIGEST_LEN, verify_artifact_digest,
     verify_artifact_signature_header,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use aws_lc_rs::digest::{Context, SHA512};
+#[cfg(not(target_arch = "wasm32"))]
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+#[cfg(not(target_arch = "wasm32"))]
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+#[cfg(not(target_arch = "wasm32"))]
 use reqwest::redirect::Policy;
 use serde::Deserialize;
 use std::cmp::Ordering;
 use std::ffi::OsString;
 use std::fmt;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs::{self, File, OpenOptions};
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::{self, Write};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::Ipv4Addr;
+#[cfg(not(target_arch = "wasm32"))]
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::AtomicBool;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::Ordering as AtomicOrdering;
 use std::time::Duration;
 use url::{Host, Url};
 
@@ -35,16 +48,21 @@ pub const DEFAULT_GITHUB_RELEASES_HTML_URL: &str =
     "https://github.com/alexispurslane/folio/releases/latest";
 
 /// Hard upper bound on downloaded AppImage size (512 MiB) preventing runaway disk fills.
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_APPIMAGE_BYTES: u64 = 512 * 1024 * 1024;
 /// Hard upper bound on GitHub Releases API JSON payload (1 MiB).
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_RELEASE_JSON_BYTES: usize = 1024 * 1024;
 /// Hard upper bound on direct hybrid `Ed25519` + `ML-DSA-65` `.AppImage.sig` sidecar (16 KiB).
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_SIGNATURE_BYTES: usize = 16 * 1024;
 /// Checked-in pinned release hybrid public key (`Ed25519` + `ML-DSA-65`).
 const PINNED_RELEASE_PUBKEY_TEXT: &str = include_str!("../release-signing.pub");
 /// Maximum HTTP redirect hops followed by the updater client.
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_UPDATER_REDIRECTS: usize = 5;
 /// ELF file header magic shared by every Linux AppImage Type 2 runtime.
+#[cfg(not(target_arch = "wasm32"))]
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 /// Allowlisted GitHub hosts for release asset and checksum downloads.
 const ALLOWED_DOWNLOAD_HOSTS: [&str; 4] = [
@@ -447,8 +465,10 @@ pub fn validate_release_html_url(raw: &str, policy: &UpdaterOriginPolicy) -> Res
     validate_url_against_hosts(raw, policy, &["github.com"], true)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct UpdaterPublicDnsResolver;
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Resolve for UpdaterPublicDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_owned();
@@ -475,23 +495,35 @@ impl Resolve for UpdaterPublicDnsResolver {
 /// public-IP-only DNS resolution via `folio_cite::is_public_ip`.
 #[must_use]
 pub fn build_updater_http_client(timeout: Duration, policy: UpdaterOriginPolicy) -> reqwest::Client {
-    let redirect_policy = policy.clone();
-    let redirect = Policy::custom(move |attempt| {
-        if attempt.previous().len() >= MAX_UPDATER_REDIRECTS {
-            return attempt.error("updater exceeded maximum redirect hops");
-        }
-        if let Err(err) = validate_updater_download_url(attempt.url().as_str(), &redirect_policy) {
-            return attempt.error(io::Error::new(io::ErrorKind::PermissionDenied, err));
-        }
-        attempt.follow()
-    });
-    let mut builder = reqwest::Client::builder().timeout(timeout).redirect(redirect);
-    if matches!(policy, UpdaterOriginPolicy::GitHubReleases) {
-        builder = builder.dns_resolver(Arc::new(UpdaterPublicDnsResolver));
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (timeout, policy);
+        reqwest::Client::new()
     }
-    builder
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let redirect_policy = policy.clone();
+        let redirect = Policy::custom(move |attempt| {
+            if attempt.previous().len() >= MAX_UPDATER_REDIRECTS {
+                return attempt.error("updater exceeded maximum redirect hops");
+            }
+            if let Err(err) =
+                validate_updater_download_url(attempt.url().as_str(), &redirect_policy)
+            {
+                return attempt.error(io::Error::new(io::ErrorKind::PermissionDenied, err));
+            }
+            attempt.follow()
+        });
+        let mut builder = reqwest::Client::builder()
+            .timeout(timeout)
+            .redirect(redirect);
+        if matches!(policy, UpdaterOriginPolicy::GitHubReleases) {
+            builder = builder.dns_resolver(Arc::new(UpdaterPublicDnsResolver));
+        }
+        builder
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    }
 }
 
 /// Selects an applicable newer AppImage update from a parsed GitHub Release payload under the
@@ -568,6 +600,7 @@ pub fn select_release_update_with_policy(
     }))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn random_hex_16() -> Result<String, String> {
     let mut bytes = [0u8; 16];
     SystemRandom::new()
@@ -578,6 +611,17 @@ fn random_hex_16() -> Result<String, String> {
 
 /// Resolves an `APPIMAGE` path against `base_dir`, canonicalizing relative paths and symlinks
 /// while refusing symlinks that cross Unix file-owner boundaries.
+#[cfg(target_arch = "wasm32")]
+pub fn resolve_appimage_target_with_base(
+    _appimage_path: &Path,
+    _base_dir: &Path,
+) -> Result<PathBuf, String> {
+    Err("AppImage updater is only supported on Linux desktop".into())
+}
+
+/// Resolves an `APPIMAGE` path against `base_dir`, canonicalizing relative paths and symlinks
+/// while refusing symlinks that cross Unix file-owner boundaries.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn resolve_appimage_target_with_base(
     appimage_path: &Path,
     base_dir: &Path,
@@ -609,12 +653,14 @@ pub fn resolve_appimage_target_with_base(
     Ok(canonical)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn resolve_appimage_target(appimage_path: &Path) -> Result<PathBuf, String> {
     let cwd = std::env::current_dir()
         .map_err(|e| format!("cannot determine current working directory: {e}"))?;
     resolve_appimage_target_with_base(appimage_path, &cwd)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn open_private_new_file(path: &Path) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -629,28 +675,37 @@ fn open_private_new_file(path: &Path) -> io::Result<File> {
 /// Returns `true` when Folio can create a sibling staging file next to the resolved `appimage_path`.
 #[must_use]
 pub fn is_appimage_dir_writable(appimage_path: &Path) -> bool {
-    let Ok(resolved) = resolve_appimage_target(appimage_path) else {
-        return false;
-    };
-    let Some(parent) = resolved.parent() else {
-        return false;
-    };
-    if !parent.is_dir() {
-        return false;
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = appimage_path;
+        false
     }
-    let Ok(rand_hex) = random_hex_16() else {
-        return false;
-    };
-    let probe = parent.join(format!(".folio-update-probe-{rand_hex}"));
-    match open_private_new_file(&probe) {
-        Ok(_) => {
-            let _ = fs::remove_file(&probe);
-            true
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let Ok(resolved) = resolve_appimage_target(appimage_path) else {
+            return false;
+        };
+        let Some(parent) = resolved.parent() else {
+            return false;
+        };
+        if !parent.is_dir() {
+            return false;
         }
-        Err(_) => false,
+        let Ok(rand_hex) = random_hex_16() else {
+            return false;
+        };
+        let probe = parent.join(format!(".folio-update-probe-{rand_hex}"));
+        match open_private_new_file(&probe) {
+            Ok(_) => {
+                let _ = fs::remove_file(&probe);
+                true
+            }
+            Err(_) => false,
+        }
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn read_bounded_bytes(
     mut resp: reqwest::Response,
     max_bytes: usize,
@@ -682,6 +737,18 @@ async fn read_bounded_bytes(
 
 /// Queries GitHub Releases (sending `If-None-Match` when `etag` is present) and returns whether
 /// a newer AppImage release is available.
+#[cfg(target_arch = "wasm32")]
+pub async fn check_for_appimage_update(
+    _client: &reqwest::Client,
+    _cfg: &UpdaterConfig,
+    _etag: Option<&str>,
+) -> Result<UpdateCheckOutcome, String> {
+    Err("AppImage updater is only supported on Linux desktop".into())
+}
+
+/// Queries GitHub Releases (sending `If-None-Match` when `etag` is present) and returns whether
+/// a newer AppImage release is available.
+#[cfg(not(target_arch = "wasm32"))]
 pub async fn check_for_appimage_update(
     client: &reqwest::Client,
     cfg: &UpdaterConfig,
@@ -737,10 +804,12 @@ pub async fn check_for_appimage_update(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct TempFileGuard {
     path: Option<PathBuf>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl TempFileGuard {
     fn new(path: PathBuf) -> Self {
         Self { path: Some(path) }
@@ -751,6 +820,7 @@ impl TempFileGuard {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
         if let Some(ref p) = self.path {
@@ -759,6 +829,7 @@ impl Drop for TempFileGuard {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn fetch_verified_artifact_signature(
     client: &reqwest::Client,
     cfg: &UpdaterConfig,
@@ -794,6 +865,7 @@ async fn fetch_verified_artifact_signature(
     Ok(sig)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn create_staging_path(resolved_target: &Path, tag_name: &str) -> Result<PathBuf, String> {
     let parent = resolved_target
         .parent()
@@ -813,6 +885,7 @@ fn create_staging_path(resolved_target: &Path, tag_name: &str) -> Result<PathBuf
     Ok(parent.join(format!(".folio-update-{safe_tag}-{rand_hex}.tmp")))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn stream_and_hash_appimage<F>(
     mut resp: reqwest::Response,
     file: &mut File,
@@ -868,6 +941,7 @@ where
     Ok((sha512, magic, downloaded))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn validate_upgrade_preconditions<'a>(
     cfg: &'a UpdaterConfig,
     info: &ReleaseUpdateInfo,
@@ -922,6 +996,25 @@ fn preserved_executable_mode(resolved_target: &Path) -> u32 {
 /// AppImage target, verifies its direct hybrid `Ed25519` + FIPS 204 `ML-DSA-65` signature
 /// (`<asset>.sig`) and streaming `SHA-512` digest plus ELF header, applies preserved executable
 /// permissions via `fchmod` before closing, and atomically replaces the resolved target.
+#[cfg(target_arch = "wasm32")]
+pub async fn download_verify_and_install_appimage<F>(
+    _client: &reqwest::Client,
+    _cfg: &UpdaterConfig,
+    _info: &ReleaseUpdateInfo,
+    _cancel: Arc<AtomicBool>,
+    _on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(u64, Option<u64>) + Send,
+{
+    Err("AppImage updater is only supported on Linux desktop".into())
+}
+
+/// Downloads the target AppImage into a `0600` CSPRNG sibling temp file next to the resolved
+/// AppImage target, verifies its direct hybrid `Ed25519` + FIPS 204 `ML-DSA-65` signature
+/// (`<asset>.sig`) and streaming `SHA-512` digest plus ELF header, applies preserved executable
+/// permissions via `fchmod` before closing, and atomically replaces the resolved target.
+#[cfg(not(target_arch = "wasm32"))]
 pub async fn download_verify_and_install_appimage<F>(
     client: &reqwest::Client,
     cfg: &UpdaterConfig,
@@ -1006,6 +1099,15 @@ where
 /// Launches the newly replaced AppImage binary detached so the current process can exit cleanly,
 /// scrubbing stale AppImage mount variables (`APPDIR`, `APPIMAGE`, `ARGV0`, `OWD`, and old
 /// `$APPDIR` entries in `LD_LIBRARY_PATH`) so the new runtime loads its own libraries.
+#[cfg(target_arch = "wasm32")]
+pub fn relaunch_appimage(_appimage_path: &Path, _args: &[OsString]) -> Result<(), String> {
+    Err("AppImage updater is only supported on Linux desktop".into())
+}
+
+/// Launches the newly replaced AppImage binary detached so the current process can exit cleanly,
+/// scrubbing stale AppImage mount variables (`APPDIR`, `APPIMAGE`, `ARGV0`, `OWD`, and old
+/// `$APPDIR` entries in `LD_LIBRARY_PATH`) so the new runtime loads its own libraries.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn relaunch_appimage(appimage_path: &Path, args: &[OsString]) -> Result<(), String> {
     let mut cmd = Command::new(appimage_path);
     cmd.args(args)

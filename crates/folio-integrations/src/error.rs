@@ -2,13 +2,14 @@
 
 use std::fmt;
 
-/// Typed integration error covering network, cryptographic, auth, serialization, and I/O failures.
+/// Typed integration error covering network, cryptographic, auth, serialization, platform, and I/O failures.
 #[derive(Debug)]
 pub enum IntegrationError {
     Auth(String),
     Crypto(String),
     Http(String),
     Protocol(String),
+    UnsupportedPlatform(String),
     Io(std::io::Error),
 }
 
@@ -19,6 +20,7 @@ impl fmt::Display for IntegrationError {
             Self::Crypto(msg) => write!(f, "cryptography error: {msg}"),
             Self::Http(msg) => write!(f, "network error: {msg}"),
             Self::Protocol(msg) => write!(f, "protocol error: {msg}"),
+            Self::UnsupportedPlatform(msg) => write!(f, "unsupported platform: {msg}"),
             Self::Io(err) => write!(f, "I/O error: {err}"),
         }
     }

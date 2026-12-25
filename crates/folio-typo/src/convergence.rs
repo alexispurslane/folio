@@ -22,7 +22,10 @@ use folio_core::{
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Condvar;
+use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -146,6 +149,7 @@ struct ConvergenceMailboxInner {
 /// edits never accumulate historical `DocumentSnapshot`s.
 struct ConvergenceMailbox {
     inner: Mutex<ConvergenceMailboxInner>,
+    #[cfg(not(target_arch = "wasm32"))]
     cvar: Condvar,
     closed_flag: AtomicBool,
 }
@@ -154,6 +158,7 @@ impl ConvergenceMailbox {
     fn new() -> Self {
         Self {
             inner: Mutex::new(ConvergenceMailboxInner::default()),
+            #[cfg(not(target_arch = "wasm32"))]
             cvar: Condvar::new(),
             closed_flag: AtomicBool::new(false),
         }
@@ -189,9 +194,27 @@ impl ConvergenceMailbox {
         } else {
             inner.pending = Some(next);
         }
+        #[cfg(not(target_arch = "wasm32"))]
         self.cvar.notify_one();
     }
 
+    #[cfg(target_arch = "wasm32")]
+    fn try_take_next(&self) -> Option<QueuedConvergenceJob> {
+        let mut inner = self.inner.lock().expect("convergence mailbox lock");
+        if inner.closed {
+            return None;
+        }
+        let mut queued = inner.pending.take()?;
+        let doc_key = (queued.job.doc_id, queued.job.snapshot.buffer_id());
+        if queued.job.scope == ConvergenceScope::AllBlocks {
+            inner.pending_all_blocks_docs.insert(doc_key);
+        } else if inner.pending_all_blocks_docs.contains(&doc_key) {
+            queued.job.scope = ConvergenceScope::AllBlocks;
+        }
+        Some(queued)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn take_next(&self) -> Option<QueuedConvergenceJob> {
         let mut inner = self.inner.lock().expect("convergence mailbox lock");
         loop {
@@ -228,6 +251,7 @@ impl ConvergenceMailbox {
         if let Some(dropped) = inner.pending.take() {
             completed_seq.fetch_max(dropped.seq, Ordering::AcqRel);
         }
+        #[cfg(not(target_arch = "wasm32"))]
         self.cvar.notify_all();
     }
 }
@@ -239,7 +263,11 @@ struct ConvergenceSubmitState {
     last_doc: Option<(u64, DocumentSnapshot, usize)>,
 }
 
-/// Handle to the background height convergence worker thread.
+#[cfg(target_arch = "wasm32")]
+type WasmConvergencePump = Arc<dyn Fn() + Send + Sync>;
+
+/// Handle to the background height convergence worker (OS thread on native, microtask-coalesced
+/// driver on `wasm32`).
 pub struct HeightConvergenceWorker {
     mailbox: Arc<ConvergenceMailbox>,
     result_rx: Option<Receiver<MeasuredBlockHeight>>,
@@ -250,7 +278,10 @@ pub struct HeightConvergenceWorker {
     submitted_seq: Arc<AtomicU64>,
     completed_seq: Arc<AtomicU64>,
     last_viewport_center: AtomicUsize,
+    #[cfg(not(target_arch = "wasm32"))]
     _handle: Option<JoinHandle<()>>,
+    #[cfg(target_arch = "wasm32")]
+    wasm_pump: WasmConvergencePump,
 }
 
 impl HeightConvergenceWorker {
@@ -324,37 +355,110 @@ impl HeightConvergenceWorker {
         let layout_gate_bg = Arc::clone(&layout_gate);
         let snapshot_source = writeback_tx.clone();
 
-        let handle = thread::Builder::new()
-            .name("folio-height-convergence".into())
-            .spawn(move || {
-                let mut runner = ConvergenceRunner {
-                    engine: ParagraphLayoutEngine::new(fonts),
-                    cache,
-                    mailbox: mailbox_bg,
-                    result_tx,
-                    writeback_tx,
-                    layout_gate: layout_gate_bg,
-                    submitted_seq: submitted_bg,
-                    completed_seq: completed_bg,
-                };
-                runner.run();
-            })
-            .expect("failed to spawn height convergence worker");
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let handle = thread::Builder::new()
+                .name("folio-height-convergence".into())
+                .spawn(move || {
+                    let mut runner = ConvergenceRunner {
+                        engine: ParagraphLayoutEngine::new(fonts),
+                        cache,
+                        mailbox: mailbox_bg,
+                        result_tx,
+                        writeback_tx,
+                        layout_gate: layout_gate_bg,
+                        submitted_seq: submitted_bg,
+                        completed_seq: completed_bg,
+                    };
+                    runner.run();
+                })
+                .expect("failed to spawn height convergence worker");
 
-        Self {
-            mailbox,
-            result_rx: Some(result_rx),
-            submit_state: Mutex::new(ConvergenceSubmitState {
-                config: initial_config,
-                last_doc: None,
-            }),
-            labels_provider,
-            snapshot_source,
-            layout_gate,
-            submitted_seq,
-            completed_seq,
-            last_viewport_center: AtomicUsize::new(0),
-            _handle: Some(handle),
+            Self {
+                mailbox,
+                result_rx: Some(result_rx),
+                submit_state: Mutex::new(ConvergenceSubmitState {
+                    config: initial_config,
+                    last_doc: None,
+                }),
+                labels_provider,
+                snapshot_source,
+                layout_gate,
+                submitted_seq,
+                completed_seq,
+                last_viewport_center: AtomicUsize::new(0),
+                _handle: Some(handle),
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let runner = Arc::new(Mutex::new(ConvergenceRunner {
+                engine: ParagraphLayoutEngine::new(fonts),
+                cache,
+                mailbox: Arc::clone(&mailbox_bg),
+                result_tx,
+                writeback_tx,
+                layout_gate: layout_gate_bg,
+                submitted_seq: submitted_bg,
+                completed_seq: completed_bg,
+            }));
+            let scheduled = Arc::new(AtomicBool::new(false));
+            let wasm_pump: WasmConvergencePump = Arc::new(move || {
+                if scheduled.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                let runner = Arc::clone(&runner);
+                let scheduled = Arc::clone(&scheduled);
+                let mailbox = Arc::clone(&mailbox_bg);
+                wasm_bindgen_futures::spawn_local(async move {
+                    Self::drain_wasm_convergence(&runner, &mailbox, &scheduled);
+                });
+            });
+
+            Self {
+                mailbox,
+                result_rx: Some(result_rx),
+                submit_state: Mutex::new(ConvergenceSubmitState {
+                    config: initial_config,
+                    last_doc: None,
+                }),
+                labels_provider,
+                snapshot_source,
+                layout_gate,
+                submitted_seq,
+                completed_seq,
+                last_viewport_center: AtomicUsize::new(0),
+                wasm_pump,
+            }
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn drain_wasm_convergence<S, F>(
+        runner: &Mutex<ConvergenceRunner<S, F>>,
+        mailbox: &ConvergenceMailbox,
+        scheduled: &AtomicBool,
+    ) where
+        S: Eq + Copy + Send + Sync + 'static,
+        F: Send + Sync + 'static,
+    {
+        loop {
+            if let Some(queued) = mailbox.try_take_next() {
+                let mut guard = runner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.run_single_job(queued);
+                continue;
+            }
+            scheduled.store(false, Ordering::Release);
+            let has_more = {
+                let inner = mailbox.inner.lock().expect("convergence mailbox lock");
+                !inner.closed && inner.pending.is_some()
+            };
+            if has_more && !scheduled.swap(true, Ordering::AcqRel) {
+                continue;
+            }
+            break;
         }
     }
 
@@ -370,6 +474,8 @@ impl HeightConvergenceWorker {
             },
             &self.completed_seq,
         );
+        #[cfg(target_arch = "wasm32")]
+        (self.wasm_pump)();
     }
 
     fn resolve_fresh_snapshot(&self, doc_id: u64, held: &mut DocumentSnapshot) -> DocumentSnapshot {
@@ -578,6 +684,7 @@ impl Drop for HeightConvergenceWorker {
         self.mailbox.close(&self.completed_seq);
         // Drop the legacy bounded-channel receiver before joining so a blocked send never deadlocks.
         self.result_rx.take();
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(handle) = self._handle.take() {
             let _ = handle.join();
         }
@@ -635,20 +742,29 @@ where
     S: Eq + Copy + Send + Sync + 'static,
     F: Send + Sync + 'static,
 {
+    fn run_single_job(&mut self, queued: QueuedConvergenceJob) -> bool {
+        let doc_key = (queued.job.doc_id, queued.job.snapshot.buffer_id());
+        let seq = queued.seq;
+        let outcome = catch_unwind(AssertUnwindSafe(|| self.process_job(&queued)));
+        match outcome {
+            Ok(Some(true)) => {
+                self.mailbox.clear_pending_all_blocks(doc_key);
+                self.completed_seq.fetch_max(seq, Ordering::AcqRel);
+                true
+            }
+            Ok(Some(false)) | Err(_) => {
+                self.completed_seq.fetch_max(seq, Ordering::AcqRel);
+                true
+            }
+            Ok(None) => false,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn run(&mut self) {
         while let Some(queued) = self.mailbox.take_next() {
-            let doc_key = (queued.job.doc_id, queued.job.snapshot.buffer_id());
-            let seq = queued.seq;
-            let outcome = catch_unwind(AssertUnwindSafe(|| self.process_job(&queued)));
-            match outcome {
-                Ok(Some(true)) => {
-                    self.mailbox.clear_pending_all_blocks(doc_key);
-                    self.completed_seq.fetch_max(seq, Ordering::AcqRel);
-                }
-                Ok(Some(false)) | Err(_) => {
-                    self.completed_seq.fetch_max(seq, Ordering::AcqRel);
-                }
-                Ok(None) => return,
+            if !self.run_single_job(queued) {
+                return;
             }
         }
     }

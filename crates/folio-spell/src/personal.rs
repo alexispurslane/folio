@@ -2,11 +2,14 @@
 
 use crate::dict::normalize_word_entry;
 use std::collections::HashSet;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(not(target_arch = "wasm32"))]
 static SAVE_TMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// User-maintained personal dictionary of custom words persisted across launches.
@@ -20,7 +23,7 @@ impl PersonalDictionary {
     /// Loads a newline-delimited personal wordlist from `path` (empty if missing) and binds
     /// subsequent [`Self::save`] calls to `path`.
     pub fn load_from_path(path: &Path) -> Self {
-        let words = fs::read_to_string(path)
+        let words = folio_core::vfs::read_to_string(path)
             .map(|raw| {
                 raw.lines()
                     .map(str::trim)
@@ -52,11 +55,9 @@ impl PersonalDictionary {
         self.save_to_path(path)
     }
 
-    /// Atomically writes sorted words to `path` via a sibling temp file and rename.
+    /// Atomically writes sorted words to `path` via a sibling temp file and rename on native,
+    /// or via `folio_core::vfs` on `wasm32`.
     pub fn save_to_path(&self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let mut sorted: Vec<&str> = self.words.iter().map(String::as_str).collect();
         sorted.sort_unstable();
         let mut content = String::new();
@@ -64,19 +65,29 @@ impl PersonalDictionary {
             content.push_str(w);
             content.push('\n');
         }
-        let nonce = SAVE_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(
-            ".{}.tmp.{}.{}",
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("dictionary.txt"),
-            std::process::id(),
-            nonce
-        );
-        let tmp_path = path.with_file_name(tmp_name);
-        fs::write(&tmp_path, content)?;
-        fs::rename(&tmp_path, path)?;
-        Ok(())
+        #[cfg(target_arch = "wasm32")]
+        {
+            folio_core::vfs::write(path, content.as_bytes())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let nonce = SAVE_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+            let tmp_name = format!(
+                ".{}.tmp.{}.{}",
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("dictionary.txt"),
+                std::process::id(),
+                nonce
+            );
+            let tmp_path = path.with_file_name(tmp_name);
+            fs::write(&tmp_path, content)?;
+            fs::rename(&tmp_path, path)?;
+            Ok(())
+        }
     }
 
     /// Atomically persists to the default XDG config path.
@@ -107,7 +118,15 @@ impl PersonalDictionary {
     }
 }
 
-/// Resolves the XDG personal dictionary path (`$XDG_CONFIG_HOME/folio/dictionary.txt`).
+/// Resolves the XDG personal dictionary path (`$XDG_CONFIG_HOME/folio/dictionary.txt`) on native,
+/// or `/folio/dictionary.txt` inside `WasmVfs` on `wasm32`.
 pub fn default_personal_dict_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|d| d.join("folio").join("dictionary.txt"))
+    #[cfg(target_arch = "wasm32")]
+    {
+        Some(PathBuf::from("/folio/dictionary.txt"))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        dirs::config_dir().map(|d| d.join("folio").join("dictionary.txt"))
+    }
 }

@@ -1,8 +1,8 @@
 //! CLI utility invoked at Nix build time to compile SCOWL + Wiktionary into `en.fst`.
 
+use folio_core::time::Instant;
 use folio_spell::build_dictionary_fst;
 use std::path::PathBuf;
-use std::time::Instant;
 
 fn main() {
     let mut args = std::env::args().skip(1);

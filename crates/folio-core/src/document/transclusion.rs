@@ -347,13 +347,16 @@ pub fn resolve_transclusion_path(target: &str, base_dir: Option<&Path>) -> Optio
 
 /// Returns a canonical path identity suitable for matching relative paths and symlinks.
 pub fn canonical_transclusion_key(path: &Path) -> PathBuf {
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        return canon;
-    }
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
-        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+    #[cfg(not(target_arch = "wasm32"))]
     {
-        return canon_parent.join(name);
+        if let Ok(canon) = std::fs::canonicalize(path) {
+            return canon;
+        }
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+            && let Ok(canon_parent) = std::fs::canonicalize(parent)
+        {
+            return canon_parent.join(name);
+        }
     }
     normalize_lexical_path(path)
 }

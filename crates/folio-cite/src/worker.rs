@@ -15,6 +15,7 @@ use crate::csl::{FormattedDocumentCitations, format_document_citations};
 use crate::model::{BibliographyPlacement, BookmarkCitation, CitationStyle};
 use crate::search::CitationSearchIndex;
 use arc_swap::ArcSwap;
+#[cfg(not(target_arch = "wasm32"))]
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use folio_core::{
     BlockEvalCache, CitationOccurrence, ComposedBlockDelta, DocIndexSubscriber, DocPos,
@@ -25,6 +26,7 @@ use folio_core::{
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread::{self, JoinHandle};
 
 /// Upper bound on composed dirty blocks handled via block-local incremental splice before
@@ -316,28 +318,39 @@ enum CitationCmd {
 type CitationPublishedCallback = Arc<dyn Fn(u64, bool) + Send + Sync>;
 
 /// Dedicated background citation indexing and Hayagriva CSL formatting worker subscribed to
-/// `DocumentIndexHub`.
+/// `DocumentIndexHub` (OS thread on native, microtask-coalesced `spawn_local` driver on `wasm32`).
 pub struct CitationWorker {
+    #[cfg(not(target_arch = "wasm32"))]
     cmd_tx: Option<Sender<(u64, CitationCmd)>>,
     cache: Arc<SharedCitationCache>,
     search_index: Arc<ArcSwap<CitationSearchIndex>>,
     submitted_seq: Arc<AtomicU64>,
     completed_seq: Arc<AtomicU64>,
     on_published: Arc<RwLock<Option<CitationPublishedCallback>>>,
+    #[cfg(not(target_arch = "wasm32"))]
     handle: Option<JoinHandle<()>>,
+    #[cfg(target_arch = "wasm32")]
+    wasm_queue: Arc<Mutex<Vec<(u64, CitationCmd)>>>,
+    #[cfg(target_arch = "wasm32")]
+    wasm_loop: Arc<Mutex<CitationWorkerLoop>>,
+    #[cfg(target_arch = "wasm32")]
+    wasm_scheduled: Arc<AtomicBool>,
 }
 
 impl Drop for CitationWorker {
     fn drop(&mut self) {
-        self.cmd_tx.take();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.cmd_tx.take();
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
         }
     }
 }
 
 impl CitationWorker {
-    /// Spawns the background citation worker thread connected to `cache`, `search_index`,
+    /// Spawns the background citation worker connected to `cache`, `search_index`,
     /// `writeback_tx`, and optional downstream `hooks`.
     pub fn spawn(
         cache: Arc<SharedCitationCache>,
@@ -346,7 +359,6 @@ impl CitationWorker {
         default_config: CitationDocConfig,
         hooks: CitationWorkerHooks,
     ) -> Self {
-        let (cmd_tx, cmd_rx) = unbounded::<(u64, CitationCmd)>();
         let submitted_seq = Arc::new(AtomicU64::new(0));
         let completed_seq = Arc::new(AtomicU64::new(0));
         let on_published: Arc<RwLock<Option<CitationPublishedCallback>>> =
@@ -356,32 +368,51 @@ impl CitationWorker {
         let index_bg = Arc::clone(&search_index);
         let on_published_bg = Arc::clone(&on_published);
 
-        let handle = thread::Builder::new()
-            .name("folio-citations".into())
-            .spawn(move || {
-                let mut state = CitationWorkerLoop {
-                    cache: cache_bg,
-                    search_index: index_bg,
-                    writeback_tx,
-                    hooks,
-                    on_published: on_published_bg,
-                    default_config,
-                    docs: HashMap::new(),
-                    last_notified_active_doc: None,
-                    completed_seq: completed_bg,
-                };
-                state.run(&cmd_rx);
-            })
-            .expect("failed to spawn folio-citations worker");
+        let worker_loop = CitationWorkerLoop {
+            cache: cache_bg,
+            search_index: index_bg,
+            writeback_tx,
+            hooks,
+            on_published: on_published_bg,
+            default_config,
+            docs: HashMap::new(),
+            last_notified_active_doc: None,
+            completed_seq: completed_bg,
+        };
 
-        Self {
-            cmd_tx: Some(cmd_tx),
-            cache,
-            search_index,
-            submitted_seq,
-            completed_seq,
-            on_published,
-            handle: Some(handle),
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (cmd_tx, cmd_rx) = unbounded::<(u64, CitationCmd)>();
+            let handle = thread::Builder::new()
+                .name("folio-citations".into())
+                .spawn(move || {
+                    let mut state = worker_loop;
+                    state.run(&cmd_rx);
+                })
+                .expect("failed to spawn folio-citations worker");
+
+            Self {
+                cmd_tx: Some(cmd_tx),
+                cache,
+                search_index,
+                submitted_seq,
+                completed_seq,
+                on_published,
+                handle: Some(handle),
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self {
+                cache,
+                search_index,
+                submitted_seq,
+                completed_seq,
+                on_published,
+                wasm_queue: Arc::new(Mutex::new(Vec::new())),
+                wasm_loop: Arc::new(Mutex::new(worker_loop)),
+                wasm_scheduled: Arc::new(AtomicBool::new(false)),
+            }
         }
     }
 
@@ -474,9 +505,62 @@ impl CitationWorker {
 
     fn send_cmd(&self, cmd: CitationCmd) {
         let seq = self.submitted_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(ref tx) = self.cmd_tx {
             let _ = tx.send((seq, cmd));
         }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.wasm_queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((seq, cmd));
+            if !self.wasm_scheduled.swap(true, Ordering::AcqRel) {
+                let queue = Arc::clone(&self.wasm_queue);
+                let worker_loop = Arc::clone(&self.wasm_loop);
+                let scheduled = Arc::clone(&self.wasm_scheduled);
+                wasm_bindgen_futures::spawn_local(async move {
+                    drain_wasm_citation_queue(&queue, &worker_loop, &scheduled);
+                });
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn drain_wasm_citation_queue(
+    queue: &Mutex<Vec<(u64, CitationCmd)>>,
+    worker_loop: &Mutex<CitationWorkerLoop>,
+    scheduled: &AtomicBool,
+) {
+    loop {
+        let drained = std::mem::take(
+            &mut *queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        if !drained.is_empty() {
+            let max_seq = drained.last().map_or(0, |(s, _)| *s);
+            let raw: Vec<CitationCmd> = drained.into_iter().map(|(_, c)| c).collect();
+            let batch = coalesce_cmd_vec(raw);
+            let mut guard = worker_loop
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for item in batch {
+                guard.handle_cmd(item);
+            }
+            guard.completed_seq.store(max_seq, Ordering::Release);
+            continue;
+        }
+        scheduled.store(false, Ordering::Release);
+        let has_more = !queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty();
+        if has_more && !scheduled.swap(true, Ordering::AcqRel) {
+            continue;
+        }
+        break;
     }
 }
 
@@ -548,6 +632,7 @@ struct CitationWorkerLoop {
 }
 
 impl CitationWorkerLoop {
+    #[cfg(not(target_arch = "wasm32"))]
     fn run(&mut self, cmd_rx: &Receiver<(u64, CitationCmd)>) {
         while let Ok((seq, cmd)) = cmd_rx.recv() {
             let (max_seq, batch) = coalesce_cmds(cmd_rx, seq, cmd);
@@ -872,8 +957,28 @@ fn notify_citation_published(
     }
 }
 
+/// Coalesces a batch of queued commands so only the newest `DocumentEvent` per `doc_id` runs,
+/// while preserving config updates, library updates, and close events in order.
+fn coalesce_cmd_vec(raw: Vec<CitationCmd>) -> Vec<CitationCmd> {
+    let mut latest_event_pos: HashMap<u64, usize> = HashMap::new();
+    for (idx, cmd) in raw.iter().enumerate() {
+        if let CitationCmd::DocEvent(ev) = cmd {
+            latest_event_pos.insert(ev.doc_id, idx);
+        }
+    }
+    raw.into_iter()
+        .enumerate()
+        .filter(|(idx, cmd)| match cmd {
+            CitationCmd::DocEvent(ev) => latest_event_pos.get(&ev.doc_id) == Some(idx),
+            _ => true,
+        })
+        .map(|(_, cmd)| cmd)
+        .collect()
+}
+
 /// Coalesces burst events in the channel so only the newest `DocumentEvent` per `doc_id` runs,
 /// while preserving config updates, library updates, and close events in order.
+#[cfg(not(target_arch = "wasm32"))]
 fn coalesce_cmds(
     rx: &Receiver<(u64, CitationCmd)>,
     first_seq: u64,
@@ -885,24 +990,7 @@ fn coalesce_cmds(
         max_seq = seq;
         raw.push(cmd);
     }
-    let mut latest_event_pos: HashMap<u64, usize> = HashMap::new();
-    for (idx, cmd) in raw.iter().enumerate() {
-        if let CitationCmd::DocEvent(ev) = cmd {
-            latest_event_pos.insert(ev.doc_id, idx);
-        }
-    }
-    let filtered: Vec<CitationCmd> = raw
-        .into_iter()
-        .enumerate()
-        .filter(|(idx, cmd)| match cmd {
-            CitationCmd::DocEvent(ev) => latest_event_pos.get(&ev.doc_id) == Some(idx),
-            _ => true,
-        })
-        .collect::<Vec<_>>()
-        .into_iter()
-        .map(|(_, cmd)| cmd)
-        .collect();
-    (max_seq, filtered)
+    (max_seq, coalesce_cmd_vec(raw))
 }
 
 fn patch_occurrences_incrementally(

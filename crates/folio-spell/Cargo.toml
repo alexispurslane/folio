@@ -10,12 +10,17 @@ path = "src/bin/folio-dict-build.rs"
 [dependencies]
 arc-swap.workspace = true
 crossbeam-channel.workspace = true
-dirs.workspace = true
 flate2.workspace = true
 folio-core.workspace = true
 fst.workspace = true
 levenshtein_automata.workspace = true
 unicode-normalization.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+dirs.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen-futures.workspace = true
 
 [dev-dependencies]
 proptest = "1"

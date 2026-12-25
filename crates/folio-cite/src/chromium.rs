@@ -1,14 +1,19 @@
 //! WAL/journal-safe local Chromium-family (Chrome, Chromium, Brave, Vivaldi, Edge, Arc, Opera,
 //! Thorium, Helium) profile discovery and `History`, `Bookmarks`, and `Favicons` snapshot readers.
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::favicon::collect_favicons_from_query;
 use crate::model::{CiteError, RawFirefoxBookmark, RawHistoryEntry};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::sqlite_snapshot::{
     MAX_BROWSER_HISTORY_ROWS, MAX_CHROMIUM_BOOKMARKS_BYTES, build_history_where_clause,
     open_sqlite_snapshot, read_regular_file_to_string_capped, table_columns,
 };
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::HashMap;
+use std::collections::HashSet;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -19,6 +24,12 @@ const CHROME_EPOCH_OFFSET_SECS: i64 = 11_644_473_600;
 ///
 /// Covers Google Chrome (stable/beta/unstable), Chromium, Brave, Vivaldi, Microsoft Edge,
 /// Arc (macOS), Opera, Thorium, and Helium across Linux XDG, Flatpak, Snap, and macOS paths.
+#[cfg(target_arch = "wasm32")]
+pub fn discover_chromium_profiles_in_home(_home: &Path) -> Vec<PathBuf> {
+    Vec::new()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn discover_chromium_profiles_in_home(home: &Path) -> Vec<PathBuf> {
     let roots = [
         // Linux native XDG configs
@@ -109,14 +120,17 @@ pub fn discover_chromium_profiles_in_home(home: &Path) -> Vec<PathBuf> {
     found
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn is_chromium_profile_dir(dir: &Path) -> bool {
     dir.is_dir() && (dir.join("History").is_file() || dir.join("Bookmarks").is_file())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn is_skipped_chromium_subdir(name: &str) -> bool {
     name.eq_ignore_ascii_case("System Profile") || name.eq_ignore_ascii_case("Guest Profile")
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn collect_chromium_profiles_under_root(root: &Path, out: &mut Vec<PathBuf>) {
     if !root.is_dir() {
         return;
@@ -144,10 +158,17 @@ fn collect_chromium_profiles_under_root(root: &Path, out: &mut Vec<PathBuf>) {
 
 /// Discovers local Chromium-family profile directories on Linux and macOS.
 pub fn discover_chromium_profiles() -> Vec<PathBuf> {
-    let Some(home) = dirs::home_dir() else {
-        return Vec::new();
-    };
-    discover_chromium_profiles_in_home(&home)
+    #[cfg(target_arch = "wasm32")]
+    {
+        Vec::new()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let Some(home) = dirs::home_dir() else {
+            return Vec::new();
+        };
+        discover_chromium_profiles_in_home(&home)
+    }
 }
 
 /// Converts a Chromium WebKit timestamp (microseconds since 1601-01-01 UTC) to Unix seconds,
@@ -163,6 +184,18 @@ pub fn chromium_time_to_unix_secs(chrome_us: i64) -> i64 {
 
 /// Reads local browser history from a Chromium `History` SQLite database without locking the
 /// running browser.
+#[cfg(target_arch = "wasm32")]
+pub fn read_chromium_history_wal_safe(
+    _history_sqlite: &Path,
+) -> Result<Vec<RawHistoryEntry>, CiteError> {
+    Err(CiteError::Storage(
+        "local Chromium History databases are only available on desktop".to_owned(),
+    ))
+}
+
+/// Reads local browser history from a Chromium `History` SQLite database without locking the
+/// running browser.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn read_chromium_history_wal_safe(
     history_sqlite: &Path,
 ) -> Result<Vec<RawHistoryEntry>, CiteError> {
@@ -225,6 +258,15 @@ pub fn read_chromium_history_wal_safe(
 }
 
 /// Parses bookmarks from a Chromium `Bookmarks` JSON file (rejecting symlinks and oversized files).
+#[cfg(target_arch = "wasm32")]
+pub fn read_chromium_bookmarks(_bookmarks_json: &Path) -> Result<Vec<RawFirefoxBookmark>, CiteError> {
+    Err(CiteError::Storage(
+        "local Chromium Bookmarks files are only available on desktop".to_owned(),
+    ))
+}
+
+/// Parses bookmarks from a Chromium `Bookmarks` JSON file (rejecting symlinks and oversized files).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn read_chromium_bookmarks(bookmarks_json: &Path) -> Result<Vec<RawFirefoxBookmark>, CiteError> {
     let raw = read_regular_file_to_string_capped(bookmarks_json, MAX_CHROMIUM_BOOKMARKS_BYTES)?;
     parse_chromium_bookmarks_json(&raw)
@@ -337,6 +379,18 @@ fn visit_bookmark_node(
 
 /// Reads per-domain favicons from a Chromium `Favicons` SQLite database without locking the
 /// running browser.
+#[cfg(target_arch = "wasm32")]
+pub fn read_chromium_favicons_wal_safe(
+    _favicons_sqlite: &Path,
+) -> Result<Vec<(String, Vec<u8>)>, CiteError> {
+    Err(CiteError::Storage(
+        "local Chromium Favicons databases are only available on desktop".to_owned(),
+    ))
+}
+
+/// Reads per-domain favicons from a Chromium `Favicons` SQLite database without locking the
+/// running browser.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn read_chromium_favicons_wal_safe(
     favicons_sqlite: &Path,
 ) -> Result<Vec<(String, Vec<u8>)>, CiteError> {
@@ -370,31 +424,39 @@ pub fn read_chromium_profile_wal_safe(
     profile_dir: &Path,
     include_favicons: bool,
 ) -> BrowserProfileBatch {
-    let bookmarks = {
-        let bm_path = profile_dir.join("Bookmarks");
-        if bm_path.is_file() {
-            read_chromium_bookmarks(&bm_path).unwrap_or_default()
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (profile_dir, include_favicons);
+        (Vec::new(), Vec::new(), Vec::new())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let bookmarks = {
+            let bm_path = profile_dir.join("Bookmarks");
+            if bm_path.is_file() {
+                read_chromium_bookmarks(&bm_path).unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        };
+        let history = {
+            let hist_path = profile_dir.join("History");
+            if hist_path.is_file() {
+                read_chromium_history_wal_safe(&hist_path).unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        };
+        let favicons = if include_favicons {
+            let fav_path = profile_dir.join("Favicons");
+            if fav_path.is_file() {
+                read_chromium_favicons_wal_safe(&fav_path).unwrap_or_default()
+            } else {
+                Vec::new()
+            }
         } else {
             Vec::new()
-        }
-    };
-    let history = {
-        let hist_path = profile_dir.join("History");
-        if hist_path.is_file() {
-            read_chromium_history_wal_safe(&hist_path).unwrap_or_default()
-        } else {
-            Vec::new()
-        }
-    };
-    let favicons = if include_favicons {
-        let fav_path = profile_dir.join("Favicons");
-        if fav_path.is_file() {
-            read_chromium_favicons_wal_safe(&fav_path).unwrap_or_default()
-        } else {
-            Vec::new()
-        }
-    } else {
-        Vec::new()
-    };
-    (bookmarks, history, favicons)
+        };
+        (bookmarks, history, favicons)
+    }
 }

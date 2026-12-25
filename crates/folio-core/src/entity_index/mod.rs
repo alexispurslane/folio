@@ -27,6 +27,7 @@ use crate::document::{
 };
 use crate::markdown::parse_entity_tags;
 use arc_swap::ArcSwap;
+#[cfg(not(target_arch = "wasm32"))]
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use matcher::{EntityDictSpec, EntityDictionary};
 use script::{
@@ -35,8 +36,13 @@ use script::{
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
+#[cfg(target_arch = "wasm32")]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Condvar;
+use std::sync::{Arc, Mutex, RwLock};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread::{self, JoinHandle};
 
 /// Upper bound on composed dirty blocks handled via block-local incremental splice before
@@ -891,12 +897,14 @@ struct EntityWorkerLoop {
     cache: Arc<SharedEntityIndexCache>,
     submitted_seq: Arc<AtomicU64>,
     completed_seq: Arc<AtomicU64>,
+    #[cfg(not(target_arch = "wasm32"))]
     idle_sync: Arc<(Mutex<u64>, Condvar)>,
     on_published: Arc<RwLock<Option<PublishedCallback>>>,
     state: Option<WorkerDocState>,
 }
 
 impl EntityWorkerLoop {
+    #[cfg(not(target_arch = "wasm32"))]
     fn run(&mut self, rx: &Receiver<(u64, DocumentEvent)>) {
         while let Ok((mut seq, mut event)) = rx.recv() {
             while let Ok((newer_seq, newer_event)) = rx.try_recv() {
@@ -1073,56 +1081,128 @@ impl EntityWorkerLoop {
     }
 
     fn mark_completed(&self, seq: u64) {
-        let (lock, cvar) = &*self.idle_sync;
-        let mut guard = lock.lock().expect("entity index idle lock");
-        self.completed_seq.store(seq, Ordering::Release);
-        *guard = seq;
-        cvar.notify_all();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (lock, cvar) = &*self.idle_sync;
+            let mut guard = lock.lock().expect("entity index idle lock");
+            self.completed_seq.store(seq, Ordering::Release);
+            *guard = seq;
+            cvar.notify_all();
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.completed_seq.fetch_max(seq, Ordering::AcqRel);
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn drain_wasm_entity_queue(
+    pending: &Mutex<Option<(u64, DocumentEvent)>>,
+    scheduled: &AtomicBool,
+    worker_loop: &Mutex<EntityWorkerLoop>,
+) {
+    loop {
+        let next = pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some((seq, event)) = next {
+            let mut guard = worker_loop
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.process_event(seq, event) {
+                guard.mark_completed(seq);
+            }
+            continue;
+        }
+        scheduled.store(false, Ordering::Release);
+        let has_more = pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        if has_more && !scheduled.swap(true, Ordering::AcqRel) {
+            continue;
+        }
+        break;
     }
 }
 
 /// Dedicated background `DocIndexSubscriber` maintaining unified live entity and screenplay
 /// indexes incrementally on `BlockEvalPool::global()` via two `BlockEvalCache` passes.
 pub struct EntityIndexWorker {
+    #[cfg(not(target_arch = "wasm32"))]
     cmd_tx: Option<Sender<(u64, DocumentEvent)>>,
     cache: Arc<SharedEntityIndexCache>,
     submitted_seq: Arc<AtomicU64>,
     completed_seq: Arc<AtomicU64>,
+    #[cfg(not(target_arch = "wasm32"))]
     idle_sync: Arc<(Mutex<u64>, Condvar)>,
     on_published: Arc<RwLock<Option<PublishedCallback>>>,
+    #[cfg(not(target_arch = "wasm32"))]
     handle: Option<JoinHandle<()>>,
+    #[cfg(target_arch = "wasm32")]
+    pending: Arc<Mutex<Option<(u64, DocumentEvent)>>>,
+    #[cfg(target_arch = "wasm32")]
+    scheduled: Arc<AtomicBool>,
+    #[cfg(target_arch = "wasm32")]
+    worker_loop: Arc<Mutex<EntityWorkerLoop>>,
 }
 
 impl EntityIndexWorker {
-    /// Spawns the background entity index worker thread connected to `cache`.
+    /// Spawns the background entity index worker connected to `cache` (OS thread on native,
+    /// microtask-coalesced `spawn_local` driver on `wasm32`).
     pub fn spawn(cache: Arc<SharedEntityIndexCache>) -> Self {
-        let (cmd_tx, cmd_rx) = unbounded::<(u64, DocumentEvent)>();
         let submitted_seq = Arc::new(AtomicU64::new(0));
         let completed_seq = Arc::new(AtomicU64::new(0));
-        let idle_sync = Arc::new((Mutex::new(0u64), Condvar::new()));
         let on_published: Arc<RwLock<Option<PublishedCallback>>> = Arc::new(RwLock::new(None));
 
-        let mut worker_loop = EntityWorkerLoop {
-            cache: Arc::clone(&cache),
-            submitted_seq: Arc::clone(&submitted_seq),
-            completed_seq: Arc::clone(&completed_seq),
-            idle_sync: Arc::clone(&idle_sync),
-            on_published: Arc::clone(&on_published),
-            state: None,
-        };
-        let handle = thread::Builder::new()
-            .name("folio-entity-index".into())
-            .spawn(move || worker_loop.run(&cmd_rx))
-            .expect("failed to spawn folio-entity-index worker");
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (cmd_tx, cmd_rx) = unbounded::<(u64, DocumentEvent)>();
+            let idle_sync = Arc::new((Mutex::new(0u64), Condvar::new()));
 
-        Self {
-            cmd_tx: Some(cmd_tx),
-            cache,
-            submitted_seq,
-            completed_seq,
-            idle_sync,
-            on_published,
-            handle: Some(handle),
+            let mut worker_loop = EntityWorkerLoop {
+                cache: Arc::clone(&cache),
+                submitted_seq: Arc::clone(&submitted_seq),
+                completed_seq: Arc::clone(&completed_seq),
+                idle_sync: Arc::clone(&idle_sync),
+                on_published: Arc::clone(&on_published),
+                state: None,
+            };
+            let handle = thread::Builder::new()
+                .name("folio-entity-index".into())
+                .spawn(move || worker_loop.run(&cmd_rx))
+                .expect("failed to spawn folio-entity-index worker");
+
+            Self {
+                cmd_tx: Some(cmd_tx),
+                cache,
+                submitted_seq,
+                completed_seq,
+                idle_sync,
+                on_published,
+                handle: Some(handle),
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let worker_loop = Arc::new(Mutex::new(EntityWorkerLoop {
+                cache: Arc::clone(&cache),
+                submitted_seq: Arc::clone(&submitted_seq),
+                completed_seq: Arc::clone(&completed_seq),
+                on_published: Arc::clone(&on_published),
+                state: None,
+            }));
+            Self {
+                cache,
+                submitted_seq,
+                completed_seq,
+                on_published,
+                pending: Arc::new(Mutex::new(None)),
+                scheduled: Arc::new(AtomicBool::new(false)),
+                worker_loop,
+            }
         }
     }
 
@@ -1143,16 +1223,24 @@ impl EntityIndexWorker {
     }
 
     pub fn wait_idle(&self) {
-        let target = self.submitted_seq.load(Ordering::Acquire);
-        if self.completed_seq.load(Ordering::Acquire) >= target {
-            return;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let target = self.submitted_seq.load(Ordering::Acquire);
+            if self.completed_seq.load(Ordering::Acquire) >= target {
+                return;
+            }
+            let (lock, cvar) = &*self.idle_sync;
+            let mut guard = lock.lock().expect("entity index idle lock");
+            while *guard < target {
+                guard = cvar.wait(guard).expect("entity index idle wait");
+            }
         }
-        let (lock, cvar) = &*self.idle_sync;
-        let mut guard = lock.lock().expect("entity index idle lock");
-        while *guard < target {
-            guard = cvar.wait(guard).expect("entity index idle wait");
+        #[cfg(target_arch = "wasm32")]
+        {
+            drain_wasm_entity_queue(&self.pending, &self.scheduled, &self.worker_loop);
         }
     }
+
     fn notify_published(&self, doc_id: u64, rev: u64) {
         let cb = self.on_published.read().ok().and_then(|g| g.clone());
         if let Some(cb) = cb {
@@ -1183,17 +1271,36 @@ impl DocIndexSubscriber for EntityIndexWorker {
             }
         }
         let seq = self.submitted_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(tx) = &self.cmd_tx {
             let _ = tx.send((seq, event.clone()));
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            *self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((seq, event.clone()));
+            if !self.scheduled.swap(true, Ordering::AcqRel) {
+                let pending = Arc::clone(&self.pending);
+                let scheduled = Arc::clone(&self.scheduled);
+                let worker_loop = Arc::clone(&self.worker_loop);
+                wasm_bindgen_futures::spawn_local(async move {
+                    drain_wasm_entity_queue(&pending, &scheduled, &worker_loop);
+                });
+            }
         }
     }
 }
 
 impl Drop for EntityIndexWorker {
     fn drop(&mut self) {
-        self.cmd_tx.take();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.cmd_tx.take();
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
         }
     }
 }

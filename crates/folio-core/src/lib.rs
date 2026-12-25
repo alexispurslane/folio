@@ -14,16 +14,19 @@ pub mod script_io;
 pub mod search;
 pub mod sum_tree;
 pub mod table_export;
+pub mod time;
 mod unicode_catalog;
 pub mod unicode_picker;
+pub mod vfs;
 
 pub use autosave::{
     AUTOSAVE_FLUSH_DELAY_MS, AUTOSAVE_IO_BUDGET_MS, AutosaveOpenDecision, AutosaveState,
-    CRASH_LOSS_BOUND_MS, TabSaveState, atomic_write_autosave, atomic_write_bytes,
-    autosave_filename_for_path, autosave_meta_path, decide_autosave_on_open,
-    delete_autosave_if_exists, list_untitled_autosaves, next_free_untitled_slot,
-    normalize_path_for_autosave_key, parse_untitled_slot_from_filename, sha256_hex,
-    untitled_autosave_filename,
+    CRASH_LOSS_BOUND_MS, TabSaveState, atomic_write_autosave, atomic_write_autosave_in,
+    atomic_write_bytes, atomic_write_bytes_in, autosave_filename_for_path, autosave_meta_path,
+    decide_autosave_on_open, decide_autosave_on_open_in, delete_autosave_if_exists,
+    delete_autosave_if_exists_in, list_untitled_autosaves, list_untitled_autosaves_in,
+    next_free_untitled_slot, normalize_path_for_autosave_key, parse_untitled_slot_from_filename,
+    sha256_hex, untitled_autosave_filename,
 };
 pub use block_eval::{BlockEvalCache, BlockEvalJob, BlockEvalPool, EvalCancelToken};
 pub use doc_hub::{
@@ -32,10 +35,14 @@ pub use doc_hub::{
 };
 pub use doc_sidecar::{
     DOCUMENT_SIDECAR_SCHEMA_VERSION, DocumentKey, DocumentSidecar, PublishedPostLink,
-    SubstackDraftLink, delete_document_sidecar_if_exists, list_untitled_sidecar_slots,
-    load_document_sidecar, migrate_document_sidecar, next_free_untitled_slot_across,
-    normalize_path_for_document_key, save_document_sidecar, sidecar_path,
+    SubstackDraftLink, delete_document_sidecar_if_exists, delete_document_sidecar_if_exists_in,
+    list_untitled_sidecar_slots, list_untitled_sidecar_slots_in, load_document_sidecar,
+    load_document_sidecar_in, migrate_document_sidecar, migrate_document_sidecar_in,
+    next_free_untitled_slot_across, normalize_path_for_document_key, save_document_sidecar,
+    save_document_sidecar_in, sidecar_path, try_load_document_sidecar,
+    try_load_document_sidecar_in,
 };
+pub use vfs::{ByteStore, VfsFlushHook, VfsMutation, WasmVfs, global_wasm_vfs, set_vfs_flush_hook};
 
 pub use document::{
     ActiveInlineFormats, AnnotatedBlock, BLOCK_TEXT_ROPE_THRESHOLD, Block, BlockAnnotations,
