@@ -954,11 +954,10 @@ impl FolioApp {
         hold: super::app_state::PendingTouchHold,
     ) -> Task<Message> {
         let focus_task = self.focus_pane_on_press(hold.pane_id, true);
-        self.motion.cancel_scroll_glide(
-            self.workspace
-                .active_tab_of(hold.pane_id)
-                .map(|t| t.tab_id.0),
-        );
+        if let Some(tab_id) = self.workspace.active_tab_of(hold.pane_id).map(|t| t.tab_id) {
+            self.motion
+                .pause_kinetic_scroll_for_touch(tab_id.0, crate::platform::Instant::now());
+        }
         self.input.pending_touch_hold = Some(hold);
         focus_task
     }

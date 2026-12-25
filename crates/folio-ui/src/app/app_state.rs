@@ -108,6 +108,9 @@ pub(crate) struct ChromeState {
     pub(super) safe_insets: crate::platform::SafeInsets,
     pub(super) last_overlay_drawer_side: crate::responsive::OverlayDrawerSide,
     pub(super) settings_tab: SettingsTab,
+    /// When `true` on compact viewports (`settings_compact_nav`), Settings displays the selected
+    /// category detail screen with a Back header instead of the root vertical category list.
+    pub(super) settings_compact_detail_open: bool,
     pub(super) quit_committed: bool,
     pub(super) autosave_retry_after_ms: Option<u64>,
     /// Last non-empty `(outline_open, right_panel_open)` pair remembered by `ToggleWorkbench`.
@@ -122,6 +125,7 @@ impl Default for ChromeState {
             safe_insets: crate::platform::SafeInsets::default(),
             last_overlay_drawer_side: crate::responsive::OverlayDrawerSide::Left,
             settings_tab: SettingsTab::default(),
+            settings_compact_detail_open: false,
             quit_committed: false,
             autosave_retry_after_ms: None,
             saved_workbench_panels: (true, true),

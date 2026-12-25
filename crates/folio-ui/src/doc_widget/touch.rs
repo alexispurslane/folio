@@ -6,6 +6,10 @@ use crate::render_list::SelectionHandleEndpoints;
 use folio_typo::Rect;
 use iced::touch;
 use iced::{Point, Rectangle, mouse};
+pub use crate::motion::{
+    TOUCH_FLING_MAX_VELOCITY_PX_PER_SEC, TOUCH_FLING_MIN_VELOCITY_PX_PER_SEC,
+};
+use crate::motion::TouchVelocityTracker;
 use crate::platform::{Duration, Instant};
 
 /// Maximum finger movement in logical pixels before a pending tap becomes a vertical pan scroll.
@@ -18,16 +22,10 @@ pub const TOUCH_MULTI_TAP_MS: u64 = 350;
 pub const TOUCH_MULTI_TAP_RADIUS_PX: f32 = 24.0;
 /// Width and height of each selection handle's touch hit target in logical pixels.
 pub const TOUCH_HANDLE_HIT_SIZE_PX: f32 = 44.0;
-/// Minimum vertical release velocity in logical pixels per second to trigger kinetic fling scroll.
-pub const TOUCH_FLING_MIN_VELOCITY_PX_PER_SEC: f32 = 120.0;
-/// Maximum vertical fling speed in logical pixels per second.
-pub const TOUCH_FLING_MAX_VELOCITY_PX_PER_SEC: f32 = 4200.0;
 /// Diameter of the visible circular selection drag handle knob in logical pixels.
 pub const TOUCH_HANDLE_KNOB_DIAMETER_PX: f32 = 14.0;
 /// Vertical gap between caret bottom and knob center in logical pixels.
 pub const TOUCH_HANDLE_STEM_DROP_PX: f32 = 8.0;
-/// Maximum silence since last move event before release velocity decays to zero.
-const TOUCH_FLING_MAX_STALE_MS: u64 = 120;
 
 /// Which endpoint of an intra-block selection a touch handle controls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -120,8 +118,7 @@ pub(super) struct TouchGestureState {
     mode: TouchMode,
     start_local: Point,
     last_local: Point,
-    last_move_time: Option<Instant>,
-    velocity_y_px_per_sec: f32,
+    velocity_tracker: TouchVelocityTracker,
     next_hold_seq: u64,
     last_tap_time: Option<Instant>,
     last_tap_local: Point,
@@ -140,8 +137,7 @@ impl TouchGestureState {
     pub(super) fn reset(&mut self) {
         self.active_finger = None;
         self.mode = TouchMode::Idle;
-        self.last_move_time = None;
-        self.velocity_y_px_per_sec = 0.0;
+        self.velocity_tracker.clear();
     }
 
     pub(super) fn handle_event(&mut self, event: touch::Event, ctx: TouchInputCtx<'_>) -> TouchOutput {
@@ -172,8 +168,7 @@ impl TouchGestureState {
         self.active_finger = Some(id);
         self.start_local = local;
         self.last_local = local;
-        self.last_move_time = Some(ctx.now);
-        self.velocity_y_px_per_sec = 0.0;
+        self.velocity_tracker.reset(ctx.now, local.y);
         out.capture = true;
         out.redraw = true;
         out.pending_focus = Some(PendingFocus::Focused);
@@ -217,6 +212,7 @@ impl TouchGestureState {
         };
 
         if let TouchMode::PendingTap { hold_seq } = self.mode {
+            self.velocity_tracker.push(ctx.now, local.y);
             if ctx.view.touch_long_press_fired_seq == Some(hold_seq) {
                 self.mode = TouchMode::LongPressSelecting;
             } else if local.distance(self.start_local) > TOUCH_SLOP_PX {
@@ -233,16 +229,8 @@ impl TouchGestureState {
         match self.mode {
             TouchMode::Scrolling => {
                 let delta_y = local.y - self.last_local.y;
-                let dt_s = self
-                    .last_move_time
-                    .map_or(1.0 / 60.0, |t| ctx.now.saturating_duration_since(t).as_secs_f32())
-                    .max(1.0 / 120.0);
-                // Scroll position increases as finger moves up (negative delta_y).
-                let inst_vel = (-delta_y / dt_s)
-                    .clamp(-TOUCH_FLING_MAX_VELOCITY_PX_PER_SEC, TOUCH_FLING_MAX_VELOCITY_PX_PER_SEC);
-                self.velocity_y_px_per_sec = self.velocity_y_px_per_sec * 0.4 + inst_vel * 0.6;
+                self.velocity_tracker.push(ctx.now, local.y);
                 self.last_local = local;
-                self.last_move_time = Some(ctx.now);
                 if delta_y.abs() > 0.01 {
                     out.signals.push(DocumentSignal::WheelScrolled {
                         pane_id: ctx.pane_id,
@@ -284,8 +272,13 @@ impl TouchGestureState {
         }
         let local = Point::new(position.x - ctx.bounds.x, position.y - ctx.bounds.y);
         let mode = self.mode;
-        let last_move = self.last_move_time;
-        let vel = self.velocity_y_px_per_sec;
+        let vel = self
+            .velocity_tracker
+            .release_velocity(ctx.now)
+            .clamp(
+                -TOUCH_FLING_MAX_VELOCITY_PX_PER_SEC,
+                TOUCH_FLING_MAX_VELOCITY_PX_PER_SEC,
+            );
         self.reset();
 
         let mut out = TouchOutput {
@@ -322,11 +315,7 @@ impl TouchGestureState {
                 }
             }
             TouchMode::Scrolling => {
-                let fresh = last_move.is_some_and(|t| {
-                    ctx.now.saturating_duration_since(t)
-                        <= Duration::from_millis(TOUCH_FLING_MAX_STALE_MS)
-                });
-                if fresh && vel.abs() >= TOUCH_FLING_MIN_VELOCITY_PX_PER_SEC {
+                if vel.abs() >= TOUCH_FLING_MIN_VELOCITY_PX_PER_SEC {
                     out.signals.push(DocumentSignal::TouchFlingStarted {
                         pane_id: ctx.pane_id,
                         velocity_px_per_sec: vel,

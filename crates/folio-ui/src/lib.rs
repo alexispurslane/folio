@@ -13,6 +13,7 @@ pub mod font_preview;
 pub mod icons;
 #[cfg(target_os = "ios")]
 pub mod ios_shell;
+pub mod kinetic_scrollable;
 pub mod kit;
 pub mod match_review;
 pub mod motion;

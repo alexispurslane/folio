@@ -7,7 +7,7 @@ use crate::responsive::{
     OverlayDrawerSide, ResponsiveMetrics, SidebarPlacement, clamp_window_size,
 };
 use crate::workspace::PaneId;
-use iced::widget::{Id, container, mouse_area, opaque, space, stack};
+use iced::widget::{Id, container, mouse_area, space, stack};
 use iced::{Background, Border, Color, Element, Length, Shadow, Size, Task, Vector};
 
 /// Stable semantic Iced widget ID for the compact titlebar 1-tap Command Palette button.
@@ -33,6 +33,9 @@ pub const RIGHT_OVERLAY_DRAWER_CLOSE_ID: &str = "right-overlay-drawer-close";
 
 /// Stable semantic Iced widget ID for the Settings modal card container.
 pub const SETTINGS_MODAL_CARD_ID: &str = "settings-modal-card";
+
+/// Stable semantic Iced widget ID for the compact Settings detail Back button.
+pub const SETTINGS_BACK_BUTTON_ID: &str = "settings-back";
 
 /// Stable semantic Iced widget ID for the Citation Editor modal card container.
 pub const CITATION_EDITOR_MODAL_ID: &str = "citation-editor-modal";
@@ -237,7 +240,7 @@ impl FolioApp {
                 ),
             };
 
-        let elevated_drawer = container(opaque(drawer_content))
+        let elevated_drawer = container(crate::motion_widgets::touch_opaque(drawer_content))
             .id(Id::new(drawer_id))
             .width(Length::Fixed(full_w))
             .height(Length::Fill)

@@ -15,10 +15,10 @@ use iced::advanced::text::{self as adv_text, Paragraph as _};
 use iced::advanced::widget::Operation;
 use iced::advanced::widget::tree::{self, Tree};
 use iced::advanced::{Clipboard, Shell, Widget};
-use iced::widget::{container, mouse_area, opaque, space, stack};
+use iced::widget::{container, mouse_area, space, stack};
 use iced::{
     Background, Border, Color, Element, Event, Font, Length, Padding, Pixels, Point, Rectangle,
-    Size, alignment, mouse,
+    Size, alignment, mouse, touch,
 };
 
 /// `1.5 px` accent ink rule gliding horizontally under a fixed-count row of equal-width tabs.
@@ -106,6 +106,161 @@ impl<'a, Message: 'a, Theme: 'a, Renderer: iced::advanced::Renderer + 'a> From<S
     }
 }
 
+/// Delegates transparent single-child `Widget` methods (`tag`, `state`, `children`, `diff`,
+/// `size`, `size_hint`, `layout`, `operate`, `draw`) to `self.$field`.
+macro_rules! delegate_transparent_widget_methods {
+    ($field:ident) => {
+        fn tag(&self) -> iced::advanced::widget::tree::Tag {
+            self.$field.as_widget().tag()
+        }
+
+        fn state(&self) -> iced::advanced::widget::tree::State {
+            self.$field.as_widget().state()
+        }
+
+        fn children(&self) -> Vec<iced::advanced::widget::tree::Tree> {
+            self.$field.as_widget().children()
+        }
+
+        fn diff(&self, tree: &mut iced::advanced::widget::tree::Tree) {
+            self.$field.as_widget().diff(tree);
+        }
+
+        fn size(&self) -> iced::Size<iced::Length> {
+            self.$field.as_widget().size()
+        }
+
+        fn size_hint(&self) -> iced::Size<iced::Length> {
+            self.$field.as_widget().size_hint()
+        }
+
+        fn layout(
+            &mut self,
+            tree: &mut iced::advanced::widget::tree::Tree,
+            renderer: &Renderer,
+            limits: &iced::advanced::layout::Limits,
+        ) -> iced::advanced::layout::Node {
+            self.$field.as_widget_mut().layout(tree, renderer, limits)
+        }
+
+        fn operate(
+            &mut self,
+            tree: &mut iced::advanced::widget::tree::Tree,
+            layout: iced::advanced::layout::Layout<'_>,
+            renderer: &Renderer,
+            operation: &mut dyn iced::advanced::widget::Operation,
+        ) {
+            self.$field
+                .as_widget_mut()
+                .operate(tree, layout, renderer, operation);
+        }
+
+        fn draw(
+            &self,
+            tree: &iced::advanced::widget::tree::Tree,
+            renderer: &mut Renderer,
+            theme: &Theme,
+            style: &iced::advanced::renderer::Style,
+            layout: iced::advanced::layout::Layout<'_>,
+            cursor: iced::mouse::Cursor,
+            viewport: &iced::Rectangle,
+        ) {
+            self.$field
+                .as_widget()
+                .draw(tree, renderer, theme, style, layout, cursor, viewport);
+        }
+    };
+}
+pub(crate) use delegate_transparent_widget_methods;
+
+/// Wraps `content` as an opaque modal/sheet layer that blocks both mouse and touch presses
+/// inside its layout bounds from leaking to underlying `Stack` layers (such as `DocumentWidget`).
+pub fn touch_opaque<'a, Message: 'a, Theme: 'a, Renderer: iced::advanced::Renderer + 'a>(
+    content: impl Into<Element<'a, Message, Theme, Renderer>>,
+) -> Element<'a, Message, Theme, Renderer> {
+    struct TouchOpaque<'a, Message, Theme, Renderer> {
+        content: Element<'a, Message, Theme, Renderer>,
+    }
+
+    impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
+        for TouchOpaque<'_, Message, Theme, Renderer>
+    where
+        Renderer: iced::advanced::Renderer,
+    {
+        delegate_transparent_widget_methods!(content);
+
+        fn update(
+            &mut self,
+            tree: &mut Tree,
+            event: &Event,
+            layout: Layout<'_>,
+            cursor: mouse::Cursor,
+            renderer: &Renderer,
+            clipboard: &mut dyn Clipboard,
+            shell: &mut Shell<'_, Message>,
+            viewport: &Rectangle,
+        ) {
+            self.content.as_widget_mut().update(
+                tree, event, layout, cursor, renderer, clipboard, shell, viewport,
+            );
+            if shell.is_event_captured() {
+                return;
+            }
+            let over = match event {
+                Event::Mouse(mouse::Event::ButtonPressed(_)) => cursor.is_over(layout.bounds()),
+                Event::Touch(
+                    touch::Event::FingerPressed { position, .. }
+                    | touch::Event::FingerMoved { position, .. }
+                    | touch::Event::FingerLifted { position, .. },
+                ) => match cursor {
+                    mouse::Cursor::Unavailable => layout.bounds().contains(*position),
+                    other => other.is_over(layout.bounds()),
+                },
+                _ => false,
+            };
+            if over {
+                shell.capture_event();
+            }
+        }
+
+        fn mouse_interaction(
+            &self,
+            tree: &Tree,
+            layout: Layout<'_>,
+            cursor: mouse::Cursor,
+            viewport: &Rectangle,
+            renderer: &Renderer,
+        ) -> mouse::Interaction {
+            let interaction = self
+                .content
+                .as_widget()
+                .mouse_interaction(tree, layout, cursor, viewport, renderer);
+            if interaction == mouse::Interaction::None && cursor.is_over(layout.bounds()) {
+                mouse::Interaction::Idle
+            } else {
+                interaction
+            }
+        }
+
+        fn overlay<'b>(
+            &'b mut self,
+            tree: &'b mut Tree,
+            layout: Layout<'b>,
+            renderer: &Renderer,
+            viewport: &Rectangle,
+            translation: iced::Vector,
+        ) -> Option<iced::advanced::overlay::Element<'b, Message, Theme, Renderer>> {
+            self.content
+                .as_widget_mut()
+                .overlay(tree, layout, renderer, viewport, translation)
+        }
+    }
+
+    Element::new(TouchOpaque {
+        content: content.into(),
+    })
+}
+
 /// Centers a modal `card` over an animated dimmed backdrop scrim (`progress` in `0.0..=1.0`)
 /// with a gentle vertical settle on arrival.
 pub fn modal_dialog_animated<'a, Message: Clone + 'a>(
@@ -127,7 +282,7 @@ pub fn modal_dialog_animated<'a, Message: Clone + 'a>(
     )
     .on_press(on_dismiss);
 
-    let centered = container(opaque(card))
+    let centered = container(touch_opaque(card))
         .width(Length::Fill)
         .height(Length::Fill)
         .padding(Padding {

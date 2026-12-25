@@ -69,10 +69,35 @@ static UIColor * _Nullable folio_color_from_hex(NSString * _Nullable raw) {
                            alpha:1.0];
 }
 
+static BOOL folio_is_winit_window(UIWindow * _Nullable win) {
+    if (!win) {
+        return NO;
+    }
+    return [NSStringFromClass([win class]) isEqualToString:@"WinitUIWindow"];
+}
+
 static UIWindow * _Nullable folio_find_host_window(void) {
     UIApplication *app = [UIApplication sharedApplication];
     if (!app) {
         return nil;
+    }
+    for (UIScene *scene in app.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) {
+            continue;
+        }
+        UIWindowScene *windowScene = (UIWindowScene *)scene;
+        for (UIWindow *win in windowScene.windows) {
+            if (folio_is_winit_window(win) && win.rootViewController.view != nil) {
+                return win;
+            }
+        }
+    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    for (UIWindow *win in app.windows) {
+        if (folio_is_winit_window(win) && win.rootViewController.view != nil) {
+            return win;
+        }
     }
     for (UIScene *scene in app.connectedScenes) {
         if (![scene isKindOfClass:[UIWindowScene class]]) {
@@ -90,8 +115,6 @@ static UIWindow * _Nullable folio_find_host_window(void) {
             }
         }
     }
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
     for (UIWindow *win in app.windows) {
         if (win.isKeyWindow && win.rootViewController.view != nil) {
             return win;
@@ -996,6 +1019,9 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
 @interface FolioIosBridgeController : NSObject <UIApplicationDelegate, UIDocumentPickerDelegate>
 + (instancetype)shared;
 - (void)installObservers;
+- (void)handleSceneConnected:(UIWindowScene *)windowScene delegate:(id<UIWindowSceneDelegate>)delegate;
+- (void)handleSceneDidBecomeActive:(UIWindowScene *)windowScene;
+- (void)deliverExternalFileURL:(NSURL *)url;
 - (void)handleImeEnabled:(BOOL)enabled purpose:(int32_t)purpose rect:(CGRect)rect;
 - (void)handleSurroundingActive:(BOOL)active
                            text:(NSString *)text
@@ -1010,6 +1036,9 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
 @end
 
 @implementation FolioIosBridgeController {
+    __weak UIWindowScene *_activeWindowScene;
+    __weak id<UIWindowSceneDelegate> _activeSceneDelegate;
+    __weak UIWindow *_knownWinitWindow;
     __weak UIWindow *_attachedWindow;
     __weak UIView *_winitView;
     FolioLayoutObserverView * _Nullable _layoutObserver;
@@ -1067,6 +1096,10 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
                name:UIWindowDidBecomeKeyNotification
              object:nil];
     [nc addObserver:self
+           selector:@selector(onWindowDidBecomeVisible:)
+               name:UIWindowDidBecomeVisibleNotification
+             object:nil];
+    [nc addObserver:self
            selector:@selector(onKeyboardWillChangeFrame:)
                name:UIKeyboardWillChangeFrameNotification
              object:nil];
@@ -1093,8 +1126,69 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
     return _textInputView;
 }
 
+- (UIWindowScene * _Nullable)resolveActiveWindowScene {
+    if (_activeWindowScene != nil) {
+        return _activeWindowScene;
+    }
+    UIApplication *app = [UIApplication sharedApplication];
+    for (UIScene *scene in app.connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]]) {
+            _activeWindowScene = (UIWindowScene *)scene;
+            return _activeWindowScene;
+        }
+    }
+    return nil;
+}
+
+- (void)adoptWinitWindowIntoActiveScene {
+    UIWindowScene *scene = [self resolveActiveWindowScene];
+    UIWindow *win = _knownWinitWindow ?: folio_find_host_window();
+    if (!scene || !win) {
+        return;
+    }
+    if (folio_is_winit_window(win)) {
+        _knownWinitWindow = win;
+    }
+    if (win.windowScene != scene) {
+        win.windowScene = scene;
+        CGRect bounds = scene.coordinateSpace.bounds;
+        if (!CGRectIsEmpty(bounds)) {
+            win.frame = bounds;
+        }
+        [win makeKeyAndVisible];
+    }
+    if (_activeSceneDelegate != nil && [_activeSceneDelegate respondsToSelector:@selector(setWindow:)]) {
+        if (_activeSceneDelegate.window != win) {
+            _activeSceneDelegate.window = win;
+        }
+    }
+}
+
+- (void)handleSceneConnected:(UIWindowScene *)windowScene delegate:(id<UIWindowSceneDelegate>)delegate {
+    _activeWindowScene = windowScene;
+    _activeSceneDelegate = delegate;
+    [self adoptWinitWindowIntoActiveScene];
+    [self attachToHostWindowIfNeeded];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [weakSelf adoptWinitWindowIntoActiveScene];
+        [weakSelf attachToHostWindowIfNeeded];
+        [weakSelf pushSafeInsetsForce:YES];
+        [weakSelf triggerRedraw];
+    });
+}
+
+- (void)handleSceneDidBecomeActive:(UIWindowScene *)windowScene {
+    _activeWindowScene = windowScene;
+    [self adoptWinitWindowIntoActiveScene];
+    [self attachToHostWindowIfNeeded];
+    [self pushSafeInsetsForce:NO];
+    [self triggerRedraw];
+}
+
 - (BOOL)attachToHostWindowIfNeeded {
-    UIWindow *window = folio_find_host_window();
+    [self adoptWinitWindowIntoActiveScene];
+    UIWindow *window = _knownWinitWindow ?: folio_find_host_window();
     UIView *rootView = window.rootViewController.view;
     if (!window || !rootView) {
         return NO;
@@ -1185,7 +1279,16 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
 }
 
 - (void)onWindowDidBecomeKey:(NSNotification *)note {
-    (void)note;
+    if ([note.object isKindOfClass:[UIWindow class]] && folio_is_winit_window((UIWindow *)note.object)) {
+        _knownWinitWindow = (UIWindow *)note.object;
+    }
+    [self attachToHostWindowIfNeeded];
+}
+
+- (void)onWindowDidBecomeVisible:(NSNotification *)note {
+    if ([note.object isKindOfClass:[UIWindow class]] && folio_is_winit_window((UIWindow *)note.object)) {
+        _knownWinitWindow = (UIWindow *)note.object;
+    }
     [self attachToHostWindowIfNeeded];
 }
 
@@ -1280,6 +1383,15 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
         } else {
             if ([strongSelf->_textInputView isFirstResponder]) {
                 [strongSelf->_textInputView resignFirstResponder];
+            }
+            // WinitView unconditionally returns YES from -canBecomeFirstResponder and implements
+            // UIKeyInput, so UIKit promotes it when its subview resigns. Resign WinitView and
+            // call -endEditing:YES on the window so opening Settings cleanly dismisses the keyboard.
+            if (strongSelf->_winitView != nil && [strongSelf->_winitView isFirstResponder]) {
+                [strongSelf->_winitView resignFirstResponder];
+            }
+            if (strongSelf->_attachedWindow != nil) {
+                [strongSelf->_attachedWindow endEditing:YES];
             }
         }
     });
@@ -1487,6 +1599,51 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
     }
     [self deliverExternalFileURL:url];
     return YES;
+}
+
+@end
+
+#pragma mark - FolioSceneDelegate (iOS 26/27+ mandatory UIScene lifecycle)
+
+@interface FolioSceneDelegate : UIResponder <UIWindowSceneDelegate>
+@property (strong, nonatomic, nullable) UIWindow *window;
+@end
+
+@implementation FolioSceneDelegate
+
+- (void)scene:(UIScene *)scene
+    willConnectToSession:(UISceneSession *)session
+                 options:(UISceneConnectionOptions *)connectionOptions {
+    (void)session;
+    if ([scene isKindOfClass:[UIWindowScene class]]) {
+        [[FolioIosBridgeController shared] handleSceneConnected:(UIWindowScene *)scene delegate:self];
+    }
+    for (UIOpenURLContext *ctx in connectionOptions.URLContexts) {
+        if (ctx.URL != nil) {
+            [[FolioIosBridgeController shared] deliverExternalFileURL:ctx.URL];
+        }
+    }
+}
+
+- (void)sceneDidBecomeActive:(UIScene *)scene {
+    if ([scene isKindOfClass:[UIWindowScene class]]) {
+        [[FolioIosBridgeController shared] handleSceneDidBecomeActive:(UIWindowScene *)scene];
+    }
+}
+
+- (void)sceneWillEnterForeground:(UIScene *)scene {
+    if ([scene isKindOfClass:[UIWindowScene class]]) {
+        [[FolioIosBridgeController shared] handleSceneDidBecomeActive:(UIWindowScene *)scene];
+    }
+}
+
+- (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)URLContexts {
+    (void)scene;
+    for (UIOpenURLContext *ctx in URLContexts) {
+        if (ctx.URL != nil) {
+            [[FolioIosBridgeController shared] deliverExternalFileURL:ctx.URL];
+        }
+    }
 }
 
 @end

@@ -664,3 +664,318 @@ fn popover_dropdown_and_unified_document_map_and_focus_veil_and_tab_drag_respond
         }),
     ]);
 }
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    #[test]
+    fn touch_velocity_tracker_and_acceleration_properties(
+        vel in -3000.0f32..=3000.0,
+        steps in 4usize..=10,
+        existing_vel in -4000.0f32..=4000.0,
+        max_scroll in 200.0f64..=50_000.0,
+    ) {
+        use folio_ui::motion::{
+            KineticScroll, TOUCH_FLING_MAX_VELOCITY_PX_PER_SEC, TouchVelocityTracker,
+            apply_flick_gain, combine_kinetic_velocity,
+        };
+        use folio_ui::platform::{Duration, Instant};
+
+        // 1. Constant-velocity 120 Hz drag recovers accurate scroll velocity (negated finger dy/dt).
+        let t0 = Instant::now();
+        let mut tracker = TouchVelocityTracker::new();
+        let mut y = 600.0_f32;
+        tracker.reset(t0, y);
+        let dt_us = 8_333_u64;
+        for step in 1..=steps {
+            let dt_s = (step as f32) * (dt_us as f32 / 1_000_000.0);
+            y = 600.0 - vel * dt_s;
+            tracker.push(t0 + Duration::from_micros(dt_us * step as u64), y);
+        }
+        let t_end = t0 + Duration::from_micros(dt_us * steps as u64);
+        let recovered = tracker.release_velocity(t_end);
+        prop_assert!(recovered.is_finite());
+        prop_assert!(
+            (recovered - vel).abs() <= vel.abs() * 0.08 + 5.0,
+            "expected recovered velocity near {vel}, got {recovered}"
+        );
+
+        // 2. apply_flick_gain is odd-symmetric, clamped, linear <= 600, and accelerates fast flicks.
+        let g = apply_flick_gain(vel);
+        let g_neg = apply_flick_gain(-vel);
+        prop_assert!(g.is_finite() && g.abs() <= TOUCH_FLING_MAX_VELOCITY_PX_PER_SEC);
+        prop_assert!((g + g_neg).abs() <= 1e-3);
+        if vel.abs() <= 600.0 {
+            prop_assert!((g - vel).abs() <= 1e-2);
+        } else if vel.abs() < 6000.0 {
+            prop_assert!(
+                g.abs() > vel.abs(),
+                "fast flick {vel} must accelerate (got {g})"
+            );
+        }
+
+        // 3. combine_kinetic_velocity boosts same-direction momentum and ignores opposite direction.
+        if vel.abs() >= 150.0 && existing_vel.abs() >= 150.0 {
+            let combined = combine_kinetic_velocity(Some(existing_vel), vel);
+            prop_assert!(combined.is_finite() && combined.abs() <= TOUCH_FLING_MAX_VELOCITY_PX_PER_SEC);
+            if vel.signum() == existing_vel.signum() {
+                prop_assert!(
+                    combined.abs() >= vel.abs()
+                        && (combined.abs() > vel.abs()
+                            || combined.abs() >= TOUCH_FLING_MAX_VELOCITY_PX_PER_SEC - 1.0),
+                    "same-direction consecutive flick ({existing_vel}, {vel}) must accelerate: got {combined}"
+                );
+            } else {
+                prop_assert!((combined - vel).abs() <= 1e-3);
+            }
+        }
+
+        // 4. KineticScroll stays clamped, monotonic, and converges cleanly to rest.
+        let mut ks = KineticScroll {
+            tab_id: 1,
+            scroll_y: max_scroll * 0.5,
+            max_scroll_y: max_scroll,
+            velocity_px_per_sec: vel,
+        };
+        let mut prev = ks.scroll_y;
+        let mut settled = false;
+        for _ in 0..400 {
+            let (next, active) = ks.advance_ms(16.0);
+            prop_assert!(next.is_finite() && (0.0..=max_scroll).contains(&next));
+            if vel >= 0.0 {
+                prop_assert!(next >= prev - 1e-6);
+            } else {
+                prop_assert!(next <= prev + 1e-6);
+            }
+            prev = next;
+            if !active {
+                settled = true;
+                break;
+            }
+        }
+        prop_assert!(settled, "kinetic scroll must come to rest within 6.4s");
+    }
+}
+
+#[test]
+fn touch_velocity_tracker_survives_120hz_thumb_lift_micro_jitter() {
+    use folio_ui::motion::TouchVelocityTracker;
+    use folio_ui::platform::{Duration, Instant};
+
+    // Given a brisk 120 Hz upward swipe (20 px per 8.33 ms = 2400 px/s) followed by a noisy
+    // 0.4 px thumb-lift micro-sample 5 ms before FingerLifted
+    let t0 = Instant::now();
+    let mut tracker = TouchVelocityTracker::new();
+    tracker.reset(t0, 600.0);
+    for step in 1..=6u64 {
+        tracker.push(t0 + Duration::from_micros(step * 8_333), 600.0 - 20.0 * step as f32);
+    }
+    let t_jitter = t0 + Duration::from_micros(6 * 8_333 + 5_000);
+    tracker.push(t_jitter, 480.0 - 0.4);
+
+    // When release velocity is computed at FingerLifted
+    let vel = tracker.release_velocity(t_jitter + Duration::from_millis(2));
+
+    // Then the final micro-jitter sample does not crush the fling speed
+    assert!(
+        vel > 1800.0,
+        "120 Hz thumb-lift micro-jitter must not crush fling velocity (got {vel})"
+    );
+}
+
+#[test]
+fn consecutive_same_direction_flings_accelerate_document_scroll_and_tap_stops_coast() {
+    let long_md = (0..180)
+        .map(|i| format!("Paragraph {i}: long manuscript prose to verify consecutive flick acceleration."))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let (_dir, mut app) = boot_app_with_text(&long_md);
+    app.set_motion_instant_mode(false);
+    let pid = app.workspace.focused_pane;
+    let _ = app.pump_focused_pane_frame(1100.0, 640.0);
+
+    // First fling starts coasting with realistic mobile glide (friction <= 2.4 / s).
+    let _ = app.update(Message::Document(DocumentSignal::TouchFlingStarted {
+        pane_id: pid.0,
+        velocity_px_per_sec: 1400.0,
+        viewport_height: 640.0,
+    }));
+    let single_initial_vel = app
+        .motion_clock()
+        .active_kinetic_scroll()
+        .expect("active kinetic scroll after first fling")
+        .velocity_px_per_sec;
+    let _ = app.step_motion_ms(32.0);
+
+    // Finger touches down to initiate a second rapid same-direction flick (TouchHoldStarted
+    // followed by TouchHoldCancelled + TouchFlingStarted).
+    let _ = app.update(Message::Document(DocumentSignal::TouchHoldStarted {
+        pane_id: pid.0,
+        seq: 1,
+        local_x: 300.0,
+        local_y: 420.0,
+        window_x: 300.0,
+        window_y: 460.0,
+        viewport_width: 1100.0,
+    }));
+    let _ = app.update(Message::Document(DocumentSignal::TouchHoldCancelled {
+        pane_id: pid.0,
+        seq: 1,
+    }));
+    let _ = app.update(Message::Document(DocumentSignal::TouchFlingStarted {
+        pane_id: pid.0,
+        velocity_px_per_sec: 1400.0,
+        viewport_height: 640.0,
+    }));
+
+    let stacked_vel = app
+        .motion_clock()
+        .active_kinetic_scroll()
+        .expect("active kinetic scroll after stacked fling")
+        .velocity_px_per_sec;
+    assert!(
+        stacked_vel > single_initial_vel * 1.4,
+        "consecutive same-direction flick must stack momentum: single={single_initial_vel}, stacked={stacked_vel}"
+    );
+
+    // Touching down and lifting as a tap (no fling) stops kinetic coasting immediately.
+    let _ = app.update(Message::Document(DocumentSignal::TouchHoldStarted {
+        pane_id: pid.0,
+        seq: 2,
+        local_x: 300.0,
+        local_y: 300.0,
+        window_x: 300.0,
+        window_y: 340.0,
+        viewport_width: 1100.0,
+    }));
+    assert!(
+        app.motion_clock().active_kinetic_scroll().is_none(),
+        "touching down must immediately pause kinetic coasting"
+    );
+}
+
+#[test]
+fn kinetic_scrollable_coasts_after_touch_fling_and_scrolls_when_drag_starts_on_button() {
+    use folio_ui::kinetic_scrollable::kinetic_scrollable;
+    use folio_ui::platform::{Duration, Instant};
+    use iced::widget::{button, column, text};
+    use iced::{Element, Length, window};
+
+    struct ReadScrollY;
+    impl iced_test::Selector for ReadScrollY {
+        type Output = f32;
+        fn select(&mut self, candidate: iced_test::selector::Candidate<'_>) -> Option<f32> {
+            match candidate {
+                iced_test::selector::Candidate::Scrollable { translation, .. } => {
+                    Some(translation.y)
+                }
+                _ => None,
+            }
+        }
+        fn description(&self) -> String {
+            "kinetic scrollable y offset".into()
+        }
+    }
+
+    let t0 = Instant::now();
+    let now_cell = std::rc::Rc::new(std::cell::Cell::new(t0));
+    let make_view = |clock_cell: std::rc::Rc<std::cell::Cell<Instant>>| -> Element<'static, usize> {
+        let mut col = column![].spacing(6).width(Length::Fill);
+        for i in 0..35usize {
+            col = col.push(
+                button(text(format!("Row {i}")).size(14.0))
+                    .width(Length::Fill)
+                    .padding([12, 12])
+                    .on_press(i),
+            );
+        }
+        kinetic_scrollable(col)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .with_clock(move || clock_cell.get())
+            .into()
+    };
+
+    // 1. Tap directly on Row 1 within 8 px slop -> emits Row 1 press cleanly.
+    let mut tap_sim = Simulator::with_size(
+        IcedSettings::default(),
+        Size::new(360.0, 400.0),
+        make_view(std::rc::Rc::clone(&now_cell)),
+    );
+    let row1 = tap_sim.find("Row 1").expect("Row 1").bounds().center();
+    tap_sim.point_at(row1);
+    let _ = tap_sim.simulate([
+        Event::Touch(touch::Event::FingerPressed {
+            id: touch::Finger(1),
+            position: row1,
+        }),
+        Event::Touch(touch::Event::FingerLifted {
+            id: touch::Finger(1),
+            position: row1,
+        }),
+    ]);
+    assert_eq!(
+        tap_sim.into_messages().collect::<Vec<_>>(),
+        vec![1],
+        "tapping a child button inside kinetic_scrollable must emit its press message"
+    );
+
+    // 2. Press directly on Row 3, drag upward past 8 px slop, and release -> must NOT trigger
+    // Row 3, must scroll during drag, and must continue coasting via RedrawRequested frames!
+    let drag_clock = std::rc::Rc::new(std::cell::Cell::new(t0));
+    let mut drag_sim = Simulator::with_size(
+        IcedSettings::default(),
+        Size::new(360.0, 400.0),
+        make_view(std::rc::Rc::clone(&drag_clock)),
+    );
+    let start_pt = drag_sim.find("Row 3").expect("Row 3").bounds().center();
+    let drag_pts = [
+        Point::new(start_pt.x, start_pt.y - 24.0),
+        Point::new(start_pt.x, start_pt.y - 64.0),
+        Point::new(start_pt.x, start_pt.y - 110.0),
+        Point::new(start_pt.x, start_pt.y - 160.0),
+    ];
+    drag_sim.point_at(start_pt);
+    let _ = drag_sim.simulate([Event::Touch(touch::Event::FingerPressed {
+        id: touch::Finger(2),
+        position: start_pt,
+    })]);
+    for (idx, pt) in drag_pts.iter().copied().enumerate() {
+        drag_clock.set(t0 + Duration::from_millis(((idx + 1) * 12) as u64));
+        drag_sim.point_at(pt);
+        let _ = drag_sim.simulate([Event::Touch(touch::Event::FingerMoved {
+            id: touch::Finger(2),
+            position: pt,
+        })]);
+    }
+    let lift_time = t0 + Duration::from_millis(52);
+    drag_clock.set(lift_time);
+    let end_pt = drag_pts[drag_pts.len() - 1];
+    drag_sim.point_at(end_pt);
+    let _ = drag_sim.simulate([Event::Touch(touch::Event::FingerLifted {
+        id: touch::Finger(2),
+        position: end_pt,
+    })]);
+
+    let scroll_at_lift = drag_sim.find(ReadScrollY).expect("scroll y after drag");
+    assert!(
+        scroll_at_lift > 100.0,
+        "vertical touch drag starting on a child button must take over scrolling (got scroll_y={scroll_at_lift})"
+    );
+
+    // Drive RedrawRequested frames to advance kinetic inertia coasting.
+    for frame in 1..=45u64 {
+        let frame_t = lift_time + Duration::from_millis(frame * 16);
+        drag_clock.set(frame_t);
+        let _ = drag_sim.simulate([Event::Window(window::Event::RedrawRequested(frame_t))]);
+    }
+    let scroll_after_coast = drag_sim.find(ReadScrollY).expect("scroll y after coast");
+    assert!(
+        scroll_after_coast > scroll_at_lift + 80.0,
+        "kinetic_scrollable must coast smoothly past lift offset: lift={scroll_at_lift}, after={scroll_after_coast}"
+    );
+    assert!(
+        drag_sim.into_messages().collect::<Vec<_>>().is_empty(),
+        "dragging starting on a child button must cancel the button press and emit no click"
+    );
+}

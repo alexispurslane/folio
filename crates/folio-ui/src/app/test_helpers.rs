@@ -1075,6 +1075,10 @@ impl FolioApp {
             !self.overlay.blocks_editor_keyboard() || !self.is_editor_focused(),
             "keyboard-blocking overlay must clear focused_editor_pane"
         );
+        assert!(
+            self.overlay.is_settings() || !self.chrome.settings_compact_detail_open,
+            "settings_compact_detail_open must stay cleared whenever Settings is closed"
+        );
         if let Some(palette) = self.overlay.as_command_palette() {
             let count = crate::command_palette::rank_palette_commands(
                 &palette.query,

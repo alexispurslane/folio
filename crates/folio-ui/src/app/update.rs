@@ -4,7 +4,7 @@
 use super::{
     ActiveDrag, ActiveOverlay, CitationIndexPatch, DraggedTab, ExportFormat, FileMenuSubmenu,
     FocusDimmingChoice, FolioApp, FontChoice, HeadingAlignmentChoice, LeftDrawer, Message,
-    PlacementChoice, RasterChoice, RightDrawer, SettingsTab, StyleChoice, ThemeChoice, WorkerEvent,
+    PlacementChoice, RasterChoice, RightDrawer, StyleChoice, ThemeChoice, WorkerEvent,
 };
 use crate::doc_widget::LiveTabModel;
 use crate::render_list::FocusDimmingMode;
@@ -184,6 +184,7 @@ impl FolioApp {
             | Message::ToggleSettings
             | Message::SelectSettingsTab(_)
             | Message::OpenSettingsTab(_)
+            | Message::SettingsNavigateBack
             | Message::CloseSettings
             | Message::DismissOverlay
             | Message::ToggleWorkbench
@@ -240,13 +241,6 @@ impl FolioApp {
             | Message::BlockMenuDuplicate(_, _)
             | Message::BlockMenuDelete(_, _)
             | Message::ToggleDualDialogue(_) => self.update_block_actions(message),
-            Message::AddAltLine(block_idx) => self.handle_add_alt_line(block_idx),
-            Message::CycleAltLine { block_idx, forward } => {
-                self.handle_cycle_alt_line(block_idx, forward)
-            }
-            Message::ResolveExternalDiskConflict { canon_path, reload } => {
-                self.resolve_external_disk_conflict(canon_path, reload)
-            }
 
             other => self.update_editing_and_tools(other),
         }
@@ -289,6 +283,13 @@ impl FolioApp {
             }
             Message::RequestQuit => self.handle_request_quit(),
             Message::UnsavedDialog(action) => self.handle_unsaved_dialog_action(action),
+            Message::AddAltLine(block_idx) => self.handle_add_alt_line(block_idx),
+            Message::CycleAltLine { block_idx, forward } => {
+                self.handle_cycle_alt_line(block_idx, forward)
+            }
+            Message::ResolveExternalDiskConflict { canon_path, reload } => {
+                self.resolve_external_disk_conflict(canon_path, reload)
+            }
 
             Message::AcceptAutocompleteIndex(_)
             | Message::AcceptSlashBlockType(_)
@@ -1342,34 +1343,12 @@ impl FolioApp {
 
     fn update_panels(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::ToggleChrome | Message::ToggleSettings => {
-                if self.overlay.is_settings() {
-                    self.overlay.close_settings();
-                    return self.focus_editor();
-                }
-                self.open_overlay(ActiveOverlay::Settings);
-                self.ensure_font_preview_fresh();
-                Task::none()
-            }
-            Message::SelectSettingsTab(tab) => {
-                self.chrome.settings_tab = tab;
-                if tab == SettingsTab::Typography {
-                    self.ensure_font_preview_fresh();
-                }
-                Task::none()
-            }
-            Message::OpenSettingsTab(tab) => {
-                self.chrome.settings_tab = tab;
-                self.open_overlay(ActiveOverlay::Settings);
-                if tab == SettingsTab::Typography {
-                    self.ensure_font_preview_fresh();
-                }
-                Task::none()
-            }
-            Message::CloseSettings => {
-                self.overlay.close_settings();
-                self.focus_editor()
-            }
+            Message::ToggleChrome
+            | Message::ToggleSettings
+            | Message::SelectSettingsTab(_)
+            | Message::OpenSettingsTab(_)
+            | Message::SettingsNavigateBack
+            | Message::CloseSettings => self.handle_settings_message(message),
             Message::DismissOverlay => self.dismiss_top_overlay(),
             Message::ToggleWorkbench => self.toggle_workbench(),
             Message::ToggleOutline => {

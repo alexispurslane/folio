@@ -1008,3 +1008,139 @@ fn block_picker_filtered_nav_respects_singleton_metadata_candidates_and_cached_r
         "stepping Down twice on 'heading' filter must select Heading 3"
     );
 }
+
+#[test]
+fn regression_touch_tap_opens_and_selects_popover_dropdown_inside_scrolled_scrollable() {
+    use iced::touch;
+    use iced::widget::scrollable;
+
+    let p = PaperTheme::PaperLight.palette();
+    let dd = kit::with_id(
+        "scrolled-fruit-dropdown",
+        kit::dropdown(Fruit::ALL, Some(Fruit::Apple), |f| f, p).width(Length::Fixed(180.0)),
+    );
+    let view: Element<'_, Fruit> = container(
+        scrollable(
+            column![
+                space::vertical().height(Length::Fixed(340.0)),
+                dd,
+                space::vertical().height(Length::Fixed(400.0)),
+            ]
+            .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill),
+    )
+    .padding(16)
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into();
+
+    let mut sim = Simulator::with_size(iced::Settings::default(), Size::new(400.0, 320.0), view);
+
+    // Scroll down by 240 px so the dropdown trigger sits clearly inside the visible viewport
+    // while its content-space layout y differs from its window-space touch coordinate by 240 px.
+    sim.point_at(Point::new(120.0, 120.0));
+    let _ = sim.simulate([Event::Mouse(mouse::Event::WheelScrolled {
+        delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -240.0 },
+    })]);
+
+    let content_trigger = sim
+        .find(iced_test::selector::id("scrolled-fruit-dropdown"))
+        .expect("scrolled trigger present")
+        .bounds();
+    // Scrollable::operate reports content-space coordinates; subtract the 240 px scroll offset
+    // to get the visible on-screen tap coordinate where the user's finger lands.
+    let tap_pt = Point::new(content_trigger.center().x, content_trigger.center().y - 240.0);
+    assert!(
+        tap_pt.y > 20.0 && tap_pt.y < 300.0,
+        "scrolled trigger visible center {tap_pt:?} must be inside visible viewport"
+    );
+
+    // Real touch tap with iced_winit's cursor synced to the touch position.
+    sim.point_at(tap_pt);
+    let _ = sim.simulate([
+        Event::Touch(touch::Event::FingerPressed {
+            id: touch::Finger(1),
+            position: tap_pt,
+        }),
+        Event::Touch(touch::Event::FingerLifted {
+            id: touch::Finger(1),
+            position: tap_pt,
+        }),
+    ]);
+
+    assert!(
+        sim.find(iced_test::selector::id(folio_ui::POPOVER_OPEN_HEADER_ID))
+            .is_ok(),
+        "tapping a PopoverDropdown inside a scrolled Scrollable must open its popover card"
+    );
+
+    let cherry_pt = sim
+        .find("Cherry")
+        .expect("open popover must expose Cherry option")
+        .bounds()
+        .center();
+    sim.point_at(cherry_pt);
+    let _ = sim.simulate([
+        Event::Touch(touch::Event::FingerPressed {
+            id: touch::Finger(2),
+            position: cherry_pt,
+        }),
+        Event::Touch(touch::Event::FingerLifted {
+            id: touch::Finger(2),
+            position: cherry_pt,
+        }),
+    ]);
+
+    assert_eq!(
+        sim.into_messages().collect::<Vec<_>>(),
+        vec![Fruit::Cherry],
+        "tapping Cherry inside the opened scrolled dropdown must select it"
+    );
+}
+
+#[test]
+fn regression_touch_press_inside_settings_modal_never_leaks_to_document_behind_it() {
+    use iced::touch;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let mut app = boot_test_app(&tmp);
+    app.set_motion_instant_mode(true);
+    let vp = Size::new(1280.0, 800.0);
+    let _ = app.update(Message::WindowResized(vp));
+    let _ = app.update(Message::OpenSettingsTab(SettingsTab::Typography));
+    assert!(app.inspect_ui_state().overlays.settings_open);
+
+    // Tap the non-interactive Settings header title area (y = 82..130, directly over DocumentWidget
+    // at y = 40..770 and above Settings' Scrollable).
+    let card_bounds = {
+        let mut sim = Simulator::with_size(iced::Settings::default(), vp, app.view());
+        sim.find(iced_test::selector::id(folio_ui::app::SETTINGS_MODAL_CARD_ID))
+            .expect("settings card")
+            .bounds()
+    };
+    let tap_pt = Point::new(card_bounds.x + 300.0, card_bounds.y + 24.0);
+    let msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(iced::Settings::default(), vp, app.view());
+        sim.point_at(tap_pt);
+        let _ = sim.simulate([
+            Event::Touch(touch::Event::FingerPressed {
+                id: touch::Finger(7),
+                position: tap_pt,
+            }),
+            Event::Touch(touch::Event::FingerLifted {
+                id: touch::Finger(7),
+                position: tap_pt,
+            }),
+        ]);
+        sim.into_messages().collect()
+    };
+    for msg in msgs {
+        let _ = app.update(msg);
+    }
+    assert!(
+        app.inspect_ui_state().overlays.settings_open,
+        "touching non-interactive space inside Settings must never leak through to DocumentWidget and close Settings"
+    );
+}

@@ -94,6 +94,11 @@ impl<Message> DocumentWidget<Message> {
                 self.handle_right_button_pressed(ctx);
             }
             Event::Touch(touch_ev) => {
+                if matches!(touch_ev, iced::touch::Event::FingerPressed { .. })
+                    && matches!(ctx.cursor, mouse::Cursor::Levitating(_))
+                {
+                    return;
+                }
                 let out = ctx.state.touch.handle_event(
                     *touch_ev,
                     super::touch::TouchInputCtx {

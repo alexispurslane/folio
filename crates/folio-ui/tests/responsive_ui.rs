@@ -15,10 +15,10 @@ use folio_ui::app::{
     FolioBootConfig, IntegrationsAction, KILL_RING_MODAL_ID, LEFT_OVERLAY_DRAWER_ID, LeftDrawer,
     MARGIN_COMMENT_EDITOR_ID, Message, OVERLAY_SIDEBAR_SCRIM_ID, PUBLISH_CANCEL_ID,
     PUBLISH_DIALOG_ID, PUBLISH_SUBMIT_ID, RIGHT_OVERLAY_DRAWER_ID, RIGHT_TAB_ENTITIES_ID,
-    RightDrawer, SESSION_TIMER_POPOVER_ID, SESSION_TIMER_START_PAUSE_ID, SETTINGS_MODAL_CARD_ID,
-    SETTINGS_NAV_INTEGRATIONS_ID, SETTINGS_NAV_UPDATES_ID, SessionTimerAction, SettingsTab,
-    TITLEBAR_COMMAND_PALETTE_ID, TITLEBAR_FILE_MENU_ID, UNSAVED_CHANGES_DIALOG_ID,
-    UNSAVED_DIALOG_CANCEL_ID, UNSAVED_DIALOG_SAVE_ID,
+    RightDrawer, SESSION_TIMER_POPOVER_ID, SESSION_TIMER_START_PAUSE_ID, SETTINGS_BACK_BUTTON_ID,
+    SETTINGS_MODAL_CARD_ID, SETTINGS_NAV_INTEGRATIONS_ID, SETTINGS_NAV_UPDATES_ID,
+    SessionTimerAction, SettingsTab, TITLEBAR_COMMAND_PALETTE_ID, TITLEBAR_FILE_MENU_ID,
+    UNSAVED_CHANGES_DIALOG_ID, UNSAVED_DIALOG_CANCEL_ID, UNSAVED_DIALOG_SAVE_ID,
 };
 use folio_ui::command_palette::PaletteMessage;
 use folio_ui::{
@@ -433,28 +433,102 @@ fn settings_modal_preserves_desktop_740x636_and_adapts_across_phone_and_landscap
     ];
 
     for vp in [VP_PHONE, VP_SMALL_PHONE, VP_LANDSCAPE] {
+        // Re-open via ToggleSettings to verify compact master-detail root category list.
+        let _ = app.update(Message::CloseSettings);
         resize_app(&mut app, vp);
+        let _ = app.update(Message::ToggleSettings);
+
         let card = find_id_bounds(&app, vp, SETTINGS_MODAL_CARD_ID);
         assert_bounds_inside_viewport(SETTINGS_MODAL_CARD_ID, card, vp);
+        assert!(
+            card.width >= vp.width - 2.0 && card.height >= vp.height - 2.0,
+            "compact Settings must fill the full screen at {vp:?}: {card:?}"
+        );
 
         let close_bounds = find_id_bounds(&app, vp, "settings-close");
         assert_bounds_inside_viewport("settings-close", close_bounds, vp);
 
-        for (nav_id, expected_tab) in &nav_ids {
+        // Root list screen: no Back button and no detail controls visible yet; all 6 categories
+        // stack vertically as full-width rows (just like desktop's vertical tab rail).
+        {
+            let mut sim = sim_at(&app, vp);
+            assert!(
+                sim.find(selector::id(SETTINGS_BACK_BUTTON_ID)).is_err(),
+                "compact Settings root list must not show Back button at {vp:?}"
+            );
+            assert!(
+                sim.find(selector::id("settings-line-height-stepper"))
+                    .is_err(),
+                "compact Settings root list must not pile detail controls below tabs at {vp:?}"
+            );
+        }
+
+        let mut prev_y = -1.0_f32;
+        for (nav_id, _) in &nav_ids {
             let nav_bounds = find_id_bounds(&app, vp, nav_id);
             assert_bounds_inside_viewport(nav_id, nav_bounds, vp);
+            assert!(
+                nav_bounds.y > prev_y,
+                "compact Settings category {nav_id:?} must stack vertically below previous row at {vp:?}: y={} prev_y={prev_y}",
+                nav_bounds.y
+            );
+            assert!(
+                nav_bounds.width >= vp.width - 48.0,
+                "compact Settings category {nav_id:?} must span full row width at {vp:?}: {nav_bounds:?}"
+            );
+            prev_y = nav_bounds.y;
+        }
+
+        // Tapping each category drills into its full-screen detail view with Back -> list.
+        for (nav_id, expected_tab) in &nav_ids {
             let _ = click_id_at(&mut app, vp, nav_id);
             assert_eq!(app.inspect_ui_state().settings_tab, *expected_tab);
-        }
-        // Switch directly to Integrations and confirm controls stay inside modal bounds.
-        let _ = app.update(Message::SelectSettingsTab(SettingsTab::Integrations));
-        let card_int = find_id_bounds(&app, vp, SETTINGS_MODAL_CARD_ID);
-        assert_bounds_inside_viewport("settings-integrations-card", card_int, vp);
 
-        // Return to Typography and check line-height stepper is inside bounds.
-        let _ = app.update(Message::SelectSettingsTab(SettingsTab::Typography));
-        let lh = find_id_bounds(&app, vp, "settings-line-height-stepper");
-        assert_bounds_inside_viewport("settings-line-height-stepper", lh, vp);
+            let back_bounds = find_id_bounds(&app, vp, SETTINGS_BACK_BUTTON_ID);
+            assert_bounds_inside_viewport(SETTINGS_BACK_BUTTON_ID, back_bounds, vp);
+            let detail_close = find_id_bounds(&app, vp, "settings-close");
+            assert_bounds_inside_viewport("settings-close", detail_close, vp);
+
+            {
+                let mut sim = sim_at(&app, vp);
+                assert!(
+                    sim.find(selector::id("settings-nav-typography")).is_err(),
+                    "compact Settings detail view must not pile category tabs at the top ({vp:?})"
+                );
+            }
+
+            if *expected_tab == SettingsTab::Typography {
+                let lh = find_id_bounds(&app, vp, "settings-line-height-stepper");
+                assert_bounds_inside_viewport("settings-line-height-stepper", lh, vp);
+            }
+
+            let _ = click_id_at(&mut app, vp, SETTINGS_BACK_BUTTON_ID);
+            assert!(
+                app.inspect_ui_state().overlays.settings_open,
+                "tapping Back in compact Settings detail must keep Settings open at {vp:?}"
+            );
+            let _ = find_id_bounds(&app, vp, "settings-nav-typography");
+        }
+
+        // Hardware Back / DismissOverlay pops detail -> category list first, then closes Settings.
+        let _ = click_id_at(&mut app, vp, "settings-nav-writing");
+        let _ = find_id_bounds(&app, vp, SETTINGS_BACK_BUTTON_ID);
+        assert!(app.handle_platform_back_request());
+        assert!(
+            app.inspect_ui_state().overlays.settings_open,
+            "first hardware Back from compact Settings detail must return to category list"
+        );
+        let _ = find_id_bounds(&app, vp, "settings-nav-writing");
+        assert!(app.handle_platform_back_request());
+        assert!(
+            !app.inspect_ui_state().overlays.settings_open,
+            "second hardware Back from compact Settings root list must close Settings"
+        );
+
+        // OpenSettingsTab (e.g. from Command Palette) opens directly into that category detail.
+        let _ = app.update(Message::OpenSettingsTab(SettingsTab::Typography));
+        let _ = find_id_bounds(&app, vp, SETTINGS_BACK_BUTTON_ID);
+        let _ = find_id_bounds(&app, vp, "settings-line-height-stepper");
     }
 
     let _ = click_id_at(&mut app, VP_SMALL_PHONE, "settings-close");

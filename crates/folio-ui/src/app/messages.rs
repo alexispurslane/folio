@@ -162,6 +162,7 @@ pub enum Message {
     ToggleSettings,
     SelectSettingsTab(SettingsTab),
     OpenSettingsTab(SettingsTab),
+    SettingsNavigateBack,
     CloseSettings,
     DismissOverlay,
     JumpToBlock(usize),

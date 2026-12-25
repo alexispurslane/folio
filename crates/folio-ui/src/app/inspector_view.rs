@@ -13,7 +13,7 @@ use crate::motion_widgets::{SlidingInkRule, sidebar_ink_tab_style};
 use folio_cite::{BibliographyPlacement, CitationStyle, LibraryFilter};
 use folio_core::CalloutKind;
 use folio_spell::{DocSpellIssue, ScriptLintKind, SpellIssueKind};
-use iced::widget::{Id, button, column, container, row, scrollable, space, text};
+use iced::widget::{Id, button, column, container, row, space, text};
 use iced::{Alignment, Background, Border, Element, Length, Padding};
 use std::sync::Arc;
 
@@ -507,7 +507,7 @@ impl FolioApp {
                         .color(kit::rgba(p.muted_ink)),
                 );
             }
-            col = col.push(scrollable(entries_col).height(Length::Fill));
+            col = col.push(crate::kinetic_scrollable::kinetic_scrollable(entries_col).height(Length::Fill));
         }
 
         col.height(Length::Fill).into()
@@ -648,7 +648,7 @@ impl FolioApp {
             .id(Id::new("bookmarks-search")),
             filter_row,
             pager,
-            scrollable(list).height(Length::Fill),
+            crate::kinetic_scrollable::kinetic_scrollable(list).height(Length::Fill),
         ]
         .spacing(8)
         .height(Length::Fill)

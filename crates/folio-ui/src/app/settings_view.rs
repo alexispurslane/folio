@@ -1,8 +1,9 @@
 //! Tabbed Settings modal (Typography, Writing, Author, Citations, Integrations, Updates) built on
 //! `crate::kit` topic sections and grouped preference cards.
 
-use super::{FolioApp, Message, SettingsTab};
+use super::{ActiveOverlay, FolioApp, Message, SettingsTab};
 use crate::icons;
+use crate::kinetic_scrollable::kinetic_scrollable;
 use crate::kit;
 use crate::render_list::FocusDimmingMode;
 use crate::settings::AuthorField;
@@ -10,8 +11,8 @@ use crate::theme::PaperTheme;
 use folio_cite::{BibliographyPlacement, CitationStyle};
 use folio_core::KeymapMode;
 use folio_typo::{AlignmentMode, ArticleFont, HeadingAlignment, RasterMode};
-use iced::widget::{Id, button, column, container, image, row, scrollable, space, text};
-use iced::{Alignment, Element, Length, Padding};
+use iced::widget::{Id, button, column, container, image, row, space, text};
+use iced::{Alignment, Element, Length, Padding, Task};
 use std::fmt;
 
 /// Wrapper types implementing `Display` cleanly for Folio dropdown controls.
@@ -115,53 +116,104 @@ fn responsive_setting_row<'a>(
     }
 }
 
-const SETTINGS_NAV_TABS: [(SettingsTab, &str, &[u8], &str); 6] = [
+const SETTINGS_NAV_TABS: [(SettingsTab, &str, &[u8], &str, &str); 6] = [
     (
         SettingsTab::Typography,
         "settings-nav-typography",
         icons::TYPE_FACE_SVG,
         "Typography",
+        "Font, rendering, theme, and layout",
     ),
     (
         SettingsTab::Writing,
         "settings-nav-writing",
         icons::PEN_LINE_SVG,
         "Writing",
+        "Focus mode, keymap, and spellcheck",
     ),
     (
         SettingsTab::Author,
         "settings-nav-author",
         icons::USER_SVG,
         "Author",
+        "Name, email, and screenplay credit",
     ),
     (
         SettingsTab::Citations,
         "settings-nav-citations",
         icons::BOOK_OPEN_SVG,
         "Citations",
+        "Default style and bibliography placement",
     ),
     (
         SettingsTab::Integrations,
         super::SETTINGS_NAV_INTEGRATIONS_ID,
         icons::PLUG_SVG,
         "Integrations",
+        "Firefox Sync, ATProto, and Substack",
     ),
     (
         SettingsTab::Updates,
         super::SETTINGS_NAV_UPDATES_ID,
         icons::CIRCLE_ARROW_UP_SVG,
         "Updates",
+        "App version and release channel",
     ),
 ];
 
 impl FolioApp {
+    /// Single-owner handler for Settings modal open, category selection, compact Back navigation,
+    /// and close transitions.
+    pub(super) fn handle_settings_message(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::ToggleChrome | Message::ToggleSettings => {
+                if self.overlay.is_settings() {
+                    self.overlay.close_settings();
+                    self.chrome.settings_compact_detail_open = false;
+                    return self.focus_editor();
+                }
+                self.chrome.settings_compact_detail_open = false;
+                self.open_overlay(ActiveOverlay::Settings);
+                self.ensure_font_preview_fresh();
+                Task::none()
+            }
+            Message::SelectSettingsTab(tab) => {
+                self.chrome.settings_tab = tab;
+                self.chrome.settings_compact_detail_open = true;
+                if tab == SettingsTab::Typography {
+                    self.ensure_font_preview_fresh();
+                }
+                Task::none()
+            }
+            Message::OpenSettingsTab(tab) => {
+                self.chrome.settings_tab = tab;
+                self.chrome.settings_compact_detail_open = true;
+                self.open_overlay(ActiveOverlay::Settings);
+                if tab == SettingsTab::Typography {
+                    self.ensure_font_preview_fresh();
+                }
+                Task::none()
+            }
+            Message::SettingsNavigateBack => {
+                self.chrome.settings_compact_detail_open = false;
+                Task::none()
+            }
+            Message::CloseSettings => {
+                self.overlay.close_settings();
+                self.chrome.settings_compact_detail_open = false;
+                self.focus_editor()
+            }
+            _ => Task::none(),
+        }
+    }
+
     /// Returns `true` when Settings content width is narrow enough that label+control rows
     /// should stack vertically instead of placing controls side-by-side.
     pub(super) fn settings_stack_rows(&self) -> bool {
         let resp = self.responsive_metrics();
         let (modal_w, _) = resp.clamp_modal_size(740.0, 636.0);
         let content_w = if resp.settings_compact_nav() {
-            modal_w
+            resp.window_size.width
         } else {
             modal_w - 190.0
         };
@@ -171,100 +223,60 @@ impl FolioApp {
     pub(super) fn view_settings_popover(&self) -> Element<'_, Message> {
         let p = self.settings.theme.palette();
         let resp = self.responsive_metrics();
+        if resp.settings_compact_nav() {
+            return self.view_settings_compact_fullscreen();
+        }
         let (modal_w, modal_h) = resp.clamp_modal_size(740.0, 636.0);
-        let compact_nav = resp.settings_compact_nav();
-        let body_pad: [u16; 2] = if resp.is_phone_width() {
-            [12, 12]
-        } else {
-            [16, 20]
-        };
+        let page_title = Self::settings_tab_title(self.chrome.settings_tab);
+        let page_body = self.view_settings_tab_body(self.chrome.settings_tab);
 
-        let page_title = match self.chrome.settings_tab {
-            SettingsTab::Typography => "Typography",
-            SettingsTab::Writing => "Writing",
-            SettingsTab::Author => "Author",
-            SettingsTab::Citations => "Citations",
-            SettingsTab::Integrations => "Integrations",
-            SettingsTab::Updates => "Updates",
-        };
+        let body_scroller = kinetic_scrollable(
+            container(page_body)
+                .padding([16, 20])
+                .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill);
 
-        let page_body = match self.chrome.settings_tab {
-            SettingsTab::Typography => self.view_settings_typography(),
-            SettingsTab::Writing => self.view_settings_writing(),
-            SettingsTab::Author => self.view_settings_author(),
-            SettingsTab::Citations => self.view_settings_citations(),
-            SettingsTab::Integrations => self.view_settings_integrations(),
-            SettingsTab::Updates => self.view_settings_updates(),
-        };
+        let content_header = container(
+            row![
+                text(page_title)
+                    .size(14.5)
+                    .font(kit::ui_font_semibold())
+                    .color(kit::rgba(p.ink)),
+                space::horizontal(),
+                kit::with_id(
+                    "settings-close",
+                    kit::icon_button(icons::CLOSE_SVG, 15.0, false, Message::CloseSettings, p),
+                ),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .height(Length::Fixed(48.0))
+        .width(Length::Fill)
+        .padding(Padding {
+            top: 0.0,
+            right: 14.0,
+            bottom: 0.0,
+            left: 20.0,
+        })
+        .align_y(Alignment::Center);
 
-        let body_scroller = scrollable(container(page_body).padding(body_pad).width(Length::Fill))
+        let sidebar = self.view_settings_sidebar();
+        let right_pane = column![content_header, kit::hairline_h(p.border), body_scroller]
             .width(Length::Fill)
             .height(Length::Fill);
 
-        let build_header = |title: &'static str, title_size: f32, height: f32, pad: Padding| {
-            container(
-                row![
-                    text(title)
-                        .size(title_size)
-                        .font(kit::ui_font_semibold())
-                        .color(kit::rgba(p.ink)),
-                    space::horizontal(),
-                    kit::with_id(
-                        "settings-close",
-                        kit::icon_button(icons::CLOSE_SVG, 15.0, false, Message::CloseSettings, p),
-                    ),
-                ]
-                .align_y(Alignment::Center),
-            )
-            .height(Length::Fixed(height))
-            .width(Length::Fill)
-            .padding(pad)
-            .align_y(Alignment::Center)
-        };
-
-        let card_content: Element<'_, Message> = if compact_nav {
-            let compact_header = build_header("Settings", 14.0, 38.0, Padding::from([0.0, 12.0]));
-
-            column![
-                compact_header,
-                kit::hairline_h(p.border),
-                self.view_settings_compact_nav(),
-                kit::hairline_h(p.border),
-                body_scroller,
-            ]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
-        } else {
-            let sidebar = self.view_settings_sidebar();
-            let content_header = build_header(
-                page_title,
-                14.5,
-                48.0,
-                Padding {
-                    top: 0.0,
-                    right: 14.0,
-                    bottom: 0.0,
-                    left: 20.0,
-                },
-            );
-
-            let right_pane = column![content_header, kit::hairline_h(p.border), body_scroller]
-                .width(Length::Fill)
-                .height(Length::Fill);
-
+        let card = container(
             row![sidebar, kit::hairline_v(p.border), right_pane]
                 .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
-        };
-
-        let card = container(card_content)
-            .id(Id::new(super::SETTINGS_MODAL_CARD_ID))
-            .width(Length::Fixed(modal_w))
-            .height(Length::Fixed(modal_h))
-            .padding(1)
-            .style(move |_| kit::elevated_popover_surface(p));
+                .height(Length::Fill),
+        )
+        .id(Id::new(super::SETTINGS_MODAL_CARD_ID))
+        .width(Length::Fixed(modal_w))
+        .height(Length::Fixed(modal_h))
+        .padding(1)
+        .style(move |_| kit::elevated_popover_surface(p));
 
         crate::motion_widgets::modal_dialog_animated(
             card,
@@ -275,73 +287,190 @@ impl FolioApp {
         )
     }
 
-    fn view_settings_compact_nav(&self) -> Element<'_, Message> {
+    fn settings_tab_title(tab: SettingsTab) -> &'static str {
+        match tab {
+            SettingsTab::Typography => "Typography",
+            SettingsTab::Writing => "Writing",
+            SettingsTab::Author => "Author",
+            SettingsTab::Citations => "Citations",
+            SettingsTab::Integrations => "Integrations",
+            SettingsTab::Updates => "Updates",
+        }
+    }
+
+    fn view_settings_tab_body(&self, tab: SettingsTab) -> Element<'_, Message> {
+        match tab {
+            SettingsTab::Typography => self.view_settings_typography(),
+            SettingsTab::Writing => self.view_settings_writing(),
+            SettingsTab::Author => self.view_settings_author(),
+            SettingsTab::Citations => self.view_settings_citations(),
+            SettingsTab::Integrations => self.view_settings_integrations(),
+            SettingsTab::Updates => self.view_settings_updates(),
+        }
+    }
+
+    /// Full-screen vertical master-detail Settings surface for phone and narrow viewports:
+    /// opens on a vertical category list matching desktop's rail, drills into the tapped
+    /// category full-screen, and returns to the list via Back.
+    fn view_settings_compact_fullscreen(&self) -> Element<'_, Message> {
         let p = self.settings.theme.palette();
         let resp = self.responsive_metrics();
-        let (modal_w, _) = resp.clamp_modal_size(740.0, 636.0);
-        let two_rows = modal_w < 560.0;
+        let body_pad: [u16; 2] = if resp.is_phone_width() {
+            [12, 12]
+        } else {
+            [14, 16]
+        };
 
-        let make_pill = |(tab, id_str, icon_bytes, label): (SettingsTab, &'static str, &'static [u8], &'static str)| -> Element<'_, Message> {
-            let active = self.chrome.settings_tab == tab;
-            let icon_col = kit::rgba(if active { p.accent } else { p.muted_ink });
-            let text_col = kit::rgba(if active { p.accent } else { p.ink });
-            let btn = button(
+        let close_btn = kit::with_id(
+            "settings-close",
+            kit::icon_button(icons::CLOSE_SVG, 16.0, false, Message::CloseSettings, p),
+        );
+
+        let screen: Element<'_, Message> = if self.chrome.settings_compact_detail_open {
+            let page_title = Self::settings_tab_title(self.chrome.settings_tab);
+            let back_btn = container(
+                button(
+                    row![
+                        icons::icon_svg(icons::CHEVRON_LEFT_SVG, 16.0, kit::rgba(p.accent)),
+                        text("Settings")
+                            .size(13.5)
+                            .wrapping(text::Wrapping::None)
+                            .color(kit::rgba(p.accent)),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .padding([8, 8])
+                .style(move |_, status| kit::menu_row_style(status, p))
+                .on_press(Message::SettingsNavigateBack),
+            )
+            .id(Id::new(super::SETTINGS_BACK_BUTTON_ID));
+
+            let detail_header = container(
                 row![
-                    icons::icon_svg(icon_bytes, if two_rows { 12.5 } else { 13.5 }, icon_col),
-                    text(label)
-                        .size(if two_rows { 11.0 } else { 11.5 })
+                    back_btn,
+                    space::horizontal(),
+                    text(page_title)
+                        .size(15.0)
+                        .font(kit::ui_font_semibold())
                         .wrapping(text::Wrapping::None)
-                        .color(text_col),
+                        .color(kit::rgba(p.ink)),
+                    space::horizontal(),
+                    close_btn,
                 ]
-                .spacing(if two_rows { 4 } else { 5 })
                 .align_y(Alignment::Center),
             )
-            .width(if two_rows { Length::Fill } else { Length::Shrink })
-            .padding(if two_rows { [6, 6] } else { [6, 8] })
-            .style(move |_, status| kit::nav_item_style(active, status, p))
-            .on_press(Message::SelectSettingsTab(tab));
+            .height(Length::Fixed(48.0))
+            .width(Length::Fill)
+            .padding(Padding::from([0.0, 10.0]))
+            .align_y(Alignment::Center);
 
-            container(btn)
-                .id(Id::new(id_str))
-                .width(if two_rows {
-                    Length::FillPortion(1)
-                } else {
-                    Length::Shrink
-                })
-                .into()
-        };
+            let page_body = self.view_settings_tab_body(self.chrome.settings_tab);
+            let scroller = kinetic_scrollable(
+                container(page_body).padding(body_pad).width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill);
 
-        let nav_body: Element<'_, Message> = if two_rows {
-            let mut row1 = row![].spacing(4).align_y(Alignment::Center);
-            for item in &SETTINGS_NAV_TABS[..3] {
-                row1 = row1.push(make_pill(*item));
-            }
-            let mut row2 = row![].spacing(4).align_y(Alignment::Center);
-            for item in &SETTINGS_NAV_TABS[3..] {
-                row2 = row2.push(make_pill(*item));
-            }
-            column![row1, row2]
-                .spacing(4)
-                .padding([6, 8])
+            column![detail_header, kit::hairline_h(p.border), scroller]
                 .width(Length::Fill)
+                .height(Length::Fill)
                 .into()
         } else {
-            let mut pills = row![].spacing(4).padding([5, 8]).align_y(Alignment::Center);
-            for item in SETTINGS_NAV_TABS {
-                pills = pills.push(make_pill(item));
-            }
-            scrollable(pills)
-                .direction(scrollable::Direction::Horizontal(
-                    scrollable::Scrollbar::hidden(),
-                ))
+            let short_h = resp.is_short_height();
+            let header_h = if short_h { 42.0 } else { 48.0 };
+            let root_header = container(
+                row![
+                    text("Settings")
+                        .size(15.5)
+                        .font(kit::ui_font_semibold())
+                        .color(kit::rgba(p.ink)),
+                    space::horizontal(),
+                    close_btn,
+                ]
+                .align_y(Alignment::Center),
+            )
+            .height(Length::Fixed(header_h))
+            .width(Length::Fill)
+            .padding(Padding::from([0.0, 14.0]))
+            .align_y(Alignment::Center);
+
+            let mut list_col = column![]
+                .spacing(if short_h { 2 } else { 4 })
+                .padding(if short_h { [8, 12] } else { [12, 12] })
+                .width(Length::Fill);
+            for (tab, id_str, icon_bytes, label, subtitle) in SETTINGS_NAV_TABS {
+                let text_col: Element<'_, Message> = if short_h {
+                    row![
+                        text(label)
+                            .size(13.5)
+                            .font(kit::ui_font_semibold())
+                            .color(kit::rgba(p.ink)),
+                        text(subtitle)
+                            .size(11.5)
+                            .color(kit::rgba(p.muted_ink)),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill)
+                    .into()
+                } else {
+                    column![
+                        text(label)
+                            .size(14.0)
+                            .font(kit::ui_font_semibold())
+                            .color(kit::rgba(p.ink)),
+                        text(subtitle)
+                            .size(11.5)
+                            .color(kit::rgba(p.muted_ink)),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill)
+                    .into()
+                };
+                let row_btn = button(
+                    row![
+                        icons::icon_svg(
+                            icon_bytes,
+                            if short_h { 16.0 } else { 18.0 },
+                            kit::rgba(p.muted_ink),
+                        ),
+                        text_col,
+                        icons::icon_svg(icons::CHEVRON_RIGHT_SVG, 15.0, kit::rgba(p.muted_ink)),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
+                )
                 .width(Length::Fill)
+                .padding(if short_h { [8, 12] } else { [12, 14] })
+                .style(move |_, status| kit::menu_row_style(status, p))
+                .on_press(Message::SelectSettingsTab(tab));
+
+                list_col = list_col.push(
+                    container(row_btn)
+                        .id(Id::new(id_str))
+                        .width(Length::Fill),
+                );
+            }
+
+            let list_scroller = kinetic_scrollable(list_col)
+                .width(Length::Fill)
+                .height(Length::Fill);
+
+            column![root_header, kit::hairline_h(p.border), list_scroller]
+                .width(Length::Fill)
+                .height(Length::Fill)
                 .into()
         };
 
-        container(nav_body)
+        let surface = container(screen)
+            .id(Id::new(super::SETTINGS_MODAL_CARD_ID))
             .width(Length::Fill)
-            .style(move |_| kit::flat_surface(p.chrome_bg))
-            .into()
+            .height(Length::Fill)
+            .style(move |_| kit::flat_surface(p.paper));
+
+        crate::motion_widgets::touch_opaque(surface)
     }
 
     fn view_settings_sidebar(&self) -> Element<'_, Message> {
@@ -363,7 +492,7 @@ impl FolioApp {
         .align_y(Alignment::Center);
 
         let mut sidebar_nav = column![].spacing(4).padding([10, 10]);
-        for (tab, id_str, icon_bytes, label) in SETTINGS_NAV_TABS {
+        for (tab, id_str, icon_bytes, label, _subtitle) in SETTINGS_NAV_TABS {
             let active = self.chrome.settings_tab == tab;
             let icon_col = kit::rgba(if active { p.accent } else { p.muted_ink });
             let text_col = kit::rgba(if active { p.accent } else { p.ink });

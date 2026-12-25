@@ -11,7 +11,7 @@ use crate::doc_widget::UnclampedPin;
 use crate::responsive::SidebarPlacement;
 use crate::{icons, kit};
 use folio_core::KeymapMode;
-use iced::widget::{button, column, container, mouse_area, opaque, row, scrollable, space, stack, text};
+use iced::widget::{button, column, container, mouse_area, row, space, stack, text};
 use iced::{Alignment, Element, Length, Padding};
 
 impl FolioApp {
@@ -53,8 +53,8 @@ impl FolioApp {
             self.view_file_menu_inline_submenu(active_sub, menu_w, max_menu_h)
         } else {
             let primary_col = self.build_file_menu_primary_column(active_sub, inline);
-            let primary_card = opaque(
-                container(scrollable(primary_col).height(Length::Shrink))
+            let primary_card = crate::motion_widgets::touch_opaque(
+                container(crate::kinetic_scrollable::kinetic_scrollable(primary_col).height(Length::Shrink))
                     .width(Length::Fixed(menu_w))
                     .max_height(max_menu_h)
                     .padding(6)
@@ -229,8 +229,8 @@ impl FolioApp {
         };
 
         let body = column![back_row, kit::hairline_h(p.border), items].spacing(4);
-        opaque(
-            container(scrollable(body).height(Length::Shrink))
+        crate::motion_widgets::touch_opaque(
+            container(crate::kinetic_scrollable::kinetic_scrollable(body).height(Length::Shrink))
                 .width(Length::Fixed(menu_w))
                 .max_height(max_menu_h)
                 .padding(6)
@@ -247,8 +247,8 @@ impl FolioApp {
         let p = self.settings.theme.palette();
         let (ideal_w, top_offset, max_menu_h) = geom;
         let sub_max_h = (max_menu_h - top_offset).max(120.0);
-        let sub_card = opaque(
-            container(scrollable(sub_col).height(Length::Shrink))
+        let sub_card = crate::motion_widgets::touch_opaque(
+            container(crate::kinetic_scrollable::kinetic_scrollable(sub_col).height(Length::Shrink))
                 .width(Length::Fixed(ideal_w))
                 .max_height(sub_max_h)
                 .padding(6)

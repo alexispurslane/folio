@@ -13,7 +13,7 @@ use iced::advanced::text::{self as adv_text, Paragraph as _};
 use iced::advanced::widget::operation::{self, Focusable, Scrollable};
 use iced::advanced::widget::{Id, Operation, Tree, Widget, tree};
 use iced::advanced::{Clipboard, Shell};
-use iced::widget::{button, column, container, row, scrollable, text};
+use iced::widget::{button, column, container, row, text};
 use iced::{
     Alignment, Background, Border, Color, Element, Event, Length, Point, Rectangle, Size, Task,
     Vector, keyboard, mouse,
@@ -296,6 +296,13 @@ fn touch_event_cursor(event: &Event) -> Option<mouse::Cursor> {
     }
 }
 
+fn effective_touch_cursor(cursor: mouse::Cursor, event: &Event) -> mouse::Cursor {
+    match cursor {
+        mouse::Cursor::Unavailable => touch_event_cursor(event).unwrap_or(cursor),
+        translated_or_levitating => translated_or_levitating,
+    }
+}
+
 fn is_press_event(event: &Event) -> bool {
     matches!(
         event,
@@ -457,7 +464,7 @@ fn build_menu_element<'a, T>(
         rows_col = rows_col.push(build_option_row(idx, opt, p));
     }
 
-    let list_body: Element<'a, MenuAction> = scrollable(rows_col)
+    let list_body: Element<'a, MenuAction> = crate::kinetic_scrollable::kinetic_scrollable(rows_col)
         .width(Length::Fill)
         .height(Length::Shrink)
         .on_scroll(|_| MenuAction::Scrolled)
@@ -632,7 +639,7 @@ where
         if state.is_open() {
             return;
         }
-        let effective_cursor = touch_event_cursor(event).unwrap_or(cursor);
+        let effective_cursor = effective_touch_cursor(cursor, event);
         if is_press_event(event)
             && !effective_cursor.is_over(layout.bounds())
             && state.is_focused
@@ -1122,7 +1129,7 @@ where
             return;
         }
         let bounds = layout.bounds();
-        let effective_cursor = touch_event_cursor(event).unwrap_or(cursor);
+        let effective_cursor = effective_touch_cursor(cursor, event);
         if (matches!(event, Event::Mouse(mouse::Event::CursorMoved { .. }))
             || matches!(event, Event::Touch(iced::touch::Event::FingerPressed { .. })))
             && effective_cursor.is_over(bounds)

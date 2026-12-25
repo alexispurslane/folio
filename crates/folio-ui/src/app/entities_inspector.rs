@@ -1103,7 +1103,9 @@ impl FolioApp {
             }
         }
 
-        scrollable(list).height(Length::Fill).into()
+        crate::kinetic_scrollable::kinetic_scrollable(list)
+            .height(Length::Fill)
+            .into()
     }
 
     fn view_entity_occurrences(&self, entity: &EntityStats) -> Element<'_, Message> {

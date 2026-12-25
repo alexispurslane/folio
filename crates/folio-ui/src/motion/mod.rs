@@ -6,7 +6,11 @@
 mod kinetic;
 mod parting;
 
-pub use kinetic::{KineticScroll, TOUCH_FLING_FRICTION_PER_SEC};
+pub use kinetic::{
+    KineticScroll, TOUCH_FLING_CHAIN_WINDOW_MS, TOUCH_FLING_FRICTION_PER_SEC,
+    TOUCH_FLING_MAX_VELOCITY_PX_PER_SEC, TOUCH_FLING_MIN_VELOCITY_PX_PER_SEC,
+    TouchVelocityTracker, apply_flick_gain, combine_kinetic_velocity,
+};
 pub use parting::WordStarRailSync;
 
 use crate::render_list::{
@@ -579,6 +583,7 @@ pub struct MotionClock {
     focus_veil_armed_epoch: u64,
     scroll_glide: Option<ScrollGlide>,
     kinetic_scroll: Option<KineticScroll>,
+    interrupted_kinetic: Option<(u64, f32, Instant)>,
     caret_glide: Option<CaretGlide>,
     landing_pulse: Option<LandingPulse>,
     focus_lamp: Option<FocusLampFade>,
@@ -604,6 +609,7 @@ impl MotionClock {
             focus_veil_armed_epoch: 0,
             scroll_glide: None,
             kinetic_scroll: None,
+            interrupted_kinetic: None,
             caret_glide: None,
             landing_pulse: None,
             focus_lamp: None,
@@ -668,6 +674,7 @@ impl MotionClock {
         self.modal_appear.snap(1.0);
         self.scroll_glide = None;
         self.kinetic_scroll = None;
+        self.interrupted_kinetic = None;
         self.caret_glide = None;
         if let Some(ref mut dp) = self.drag_parting {
             dp.snap_spatial();
@@ -847,6 +854,33 @@ impl MotionClock {
         from_y
     }
 
+    pub fn pause_kinetic_scroll_for_touch(&mut self, tab_id: u64, now: Instant) {
+        if let Some(ks) = self.kinetic_scroll
+            && ks.tab_id == tab_id
+        {
+            self.interrupted_kinetic = Some((tab_id, ks.velocity_px_per_sec, now));
+            self.kinetic_scroll = None;
+            if !self.has_active() {
+                self.last_frame = None;
+            }
+        }
+        self.cancel_scroll_glide_only(Some(tab_id));
+    }
+
+    fn cancel_scroll_glide_only(&mut self, tab_id: Option<u64>) {
+        let glide_matches = match (self.scroll_glide, tab_id) {
+            (Some(sg), Some(id)) => sg.tab_id == id,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if glide_matches {
+            self.scroll_glide = None;
+            if !self.has_active() {
+                self.last_frame = None;
+            }
+        }
+    }
+
     pub fn start_kinetic_scroll(
         &mut self,
         tab_id: u64,
@@ -855,15 +889,27 @@ impl MotionClock {
         velocity_px_per_sec: f32,
     ) {
         self.scroll_glide = None;
+        let now = Instant::now();
+        let interrupted = self
+            .interrupted_kinetic
+            .take()
+            .filter(|&(prev_tab, _, ts)| {
+                prev_tab == tab_id
+                    && now.saturating_duration_since(ts)
+                        <= crate::platform::Duration::from_millis(TOUCH_FLING_CHAIN_WINDOW_MS)
+            })
+            .map(|(_, vel, _)| vel);
         if self.spatial_instant() || !velocity_px_per_sec.is_finite() || max_scroll_y <= 0.0 {
             self.kinetic_scroll = None;
             return;
         }
+        let gained = apply_flick_gain(velocity_px_per_sec);
+        let stacked = combine_kinetic_velocity(interrupted, gained);
         self.kinetic_scroll = Some(KineticScroll {
             tab_id,
             scroll_y: scroll_y.clamp(0.0, max_scroll_y),
             max_scroll_y,
-            velocity_px_per_sec,
+            velocity_px_per_sec: stacked,
         });
     }
 

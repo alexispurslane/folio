@@ -1260,6 +1260,11 @@ where
                 self.handle_release_event(state, shell);
             }
             Event::Touch(touch_ev) => {
+                if matches!(touch_ev, iced::touch::Event::FingerPressed { .. })
+                    && matches!(cursor, mouse::Cursor::Levitating(_))
+                {
+                    return;
+                }
                 self.handle_touch_event(
                     state,
                     *touch_ev,
