@@ -762,17 +762,19 @@ fn execute_apply_link_format(
         // No selection: the caret sits inside the word and Ctrl+Shift+K links it.
         app.set_active_cursor_and_mark(DocPos::new(tree_idx, w_s + 1), None);
         if !app.is_editor_focused() {
-            // A blocking overlay (such as FileMenu or Settings) is open: Ctrl+Shift+K
-            // must not mutate the selection or open the link editor.
+            // A blocking overlay (such as FileMenu, Settings, or CommandPalette) is open:
+            // DocumentWidget suppresses keyboard events (`is_accepts_keyboard() == false`), and
+            // `handle_app_command(OpenLinkEditor)` must reject the command without mutating
+            // selection or breaking the document's undo/redo chain.
             let before = app.active_tab_cursor_and_mark();
-            app.dispatch_editor_key_stroke(KeyStroke::new(
-                Key::Char('K'),
-                Modifiers::CTRL | Modifiers::SHIFT,
-            ));
+            let _ = app.update(Message::Document(folio_ui::DocumentSignal::AppCommand {
+                pane_id: app.workspace.focused_pane.0,
+                command: folio_core::EditorCommand::OpenLinkEditor,
+            }));
             assert_eq!(
                 app.active_tab_cursor_and_mark(),
                 before,
-                "Ctrl+Shift+K while a blocking overlay is open must not mutate selection"
+                "OpenLinkEditor while a blocking overlay is open must not mutate selection"
             );
             return None;
         }
