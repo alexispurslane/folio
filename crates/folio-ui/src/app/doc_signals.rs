@@ -5,11 +5,11 @@ use super::{
 };
 use crate::doc_widget::{
     DocumentImeEvent, DocumentSignal, KeyStrokeEnv, KeyStrokeResult, LeftReleaseOutcome,
-    PointerDragEvent, PointerEnv, SelectionHandleKind, accept_active_word_ghost_in_tab,
-    apply_drag_move, apply_ime_event, apply_left_press, apply_right_press,
-    apply_touch_handle_drag_move, apply_touch_handle_drag_start, apply_touch_long_press,
-    apply_touch_tap, apply_wheel_scroll, execute_key_stroke, finish_drag_selection,
-    finish_touch_handle_drag,
+    PointerDragEvent, PointerEnv, SelectionHandleKind, TouchHandleDragEndOutcome,
+    accept_active_word_ghost_in_tab, apply_drag_move, apply_ime_event, apply_left_press,
+    apply_right_press, apply_touch_handle_drag_move, apply_touch_handle_drag_start,
+    apply_touch_long_press, apply_touch_tap, apply_wheel_scroll, execute_key_stroke,
+    finish_drag_selection, finish_touch_handle_drag,
 };
 use crate::workspace::{DocId, PaneId, TabId};
 use folio_cite::BookmarkCitation;
@@ -939,7 +939,7 @@ impl FolioApp {
             selected,
             open_submenu: None,
         }));
-        self.focus_popup_input(crate::block_picker::BLOCK_MENU_SEARCH_ID)
+        self.focus_popup_input_for_pointer(crate::block_picker::BLOCK_MENU_SEARCH_ID)
     }
 
     fn handle_context_menu_requested(
@@ -1124,10 +1124,17 @@ impl FolioApp {
 
     fn handle_touch_handle_drag_ended(&mut self, pane_id: PaneId) -> Task<Message> {
         self.input.pending_touch_hold = None;
-        if let Some(tab) = self.pane_active_tab_mut(pane_id) {
-            finish_touch_handle_drag(tab);
-        }
+        let outcome = self
+            .pane_active_tab_mut(pane_id)
+            .map_or(TouchHandleDragEndOutcome::Collapsed, finish_touch_handle_drag);
         self.sync_selection_toolbar_on_change();
-        Task::none()
+        match outcome {
+            TouchHandleDragEndOutcome::PromotedBlocks { anchor_block } => {
+                self.handle_block_selection_menu_requested(pane_id, anchor_block)
+            }
+            TouchHandleDragEndOutcome::InlineSelection | TouchHandleDragEndOutcome::Collapsed => {
+                Task::none()
+            }
+        }
     }
 }

@@ -11,7 +11,9 @@ pub use kinetic::{
     TOUCH_FLING_MAX_VELOCITY_PX_PER_SEC, TOUCH_FLING_MIN_VELOCITY_PX_PER_SEC,
     TouchVelocityTracker, apply_flick_gain, combine_kinetic_velocity,
 };
-pub use parting::WordStarRailSync;
+pub use parting::{
+    BlockDragPartingSync, ResolvedDragDropTarget, WordStarRailSync, canonicalize_drag_drop_target,
+};
 
 use crate::render_list::{
     BlockPartingMotion, CanvasMotionParams, CanvasRangeFlash, DragGhostFrameParams, FlashKind,
@@ -1173,6 +1175,23 @@ impl MotionClock {
         }
     }
 
+    /// Updates eased drag-and-drop block parting and ghost state from a full target snapshot.
+    ///
+    /// When a drag starts inside its own contiguous home slot (`sync.is_home_slot`), the source
+    /// slot and home pocket initialize settled (`1.0`) so neighboring blocks stay completely still
+    /// while the lifted ghost appears in place.
+    pub fn sync_block_drag_parting_target(&mut self, sync: BlockDragPartingSync<'_>) {
+        let instant = self.spatial_instant();
+        match self.drag_parting {
+            Some(ref mut existing) if existing.pane_id == sync.pane_id => {
+                existing.update_from_sync(sync, instant);
+            }
+            _ => {
+                self.drag_parting = Some(ActiveDragParting::new_for_sync(sync, instant));
+            }
+        }
+    }
+
     /// Updates eased drag-and-drop block parting and ghost state for `pane_id`.
     pub fn sync_block_drag_parting(
         &mut self,
@@ -1181,46 +1200,13 @@ impl MotionClock {
         drop_target: Option<(usize, f32)>,
         total_ghost_height_px: f32,
     ) {
-        let instant = self.spatial_instant();
-        let dp = match self.drag_parting {
-            Some(ref mut existing) if existing.pane_id == pane_id => existing,
-            _ => {
-                let mut collapse = Tween::settled(0.0);
-                collapse.set_target(1.0, DRAG_PARTING_MS, instant);
-                self.drag_parting = Some(ActiveDragParting {
-                    pane_id,
-                    source_spans: source_spans.to_vec(),
-                    source_collapse: collapse,
-                    target_gaps: Vec::new(),
-                    active_drop: None,
-                    total_ghost_height_px: total_ghost_height_px.max(1.0),
-                });
-                self.drag_parting.as_mut().expect("just inserted")
-            }
-        };
-        dp.source_spans.clear();
-        dp.source_spans.extend_from_slice(source_spans);
-        dp.total_ghost_height_px = total_ghost_height_px.max(1.0);
-        dp.active_drop = drop_target;
-
-        let active_idx = drop_target.map(|(idx, _)| idx);
-        for (idx, tw) in &mut dp.target_gaps {
-            if Some(*idx) == active_idx {
-                tw.set_target(1.0, DRAG_PARTING_MS, instant);
-            } else {
-                tw.set_target(0.0, DRAG_PARTING_MS, instant);
-            }
-        }
-        if let Some(idx) = active_idx
-            && !dp.target_gaps.iter().any(|(i, _)| *i == idx)
-        {
-            if dp.target_gaps.len() >= 2 {
-                dp.target_gaps.remove(0);
-            }
-            let mut tw = Tween::settled(0.0);
-            tw.set_target(1.0, DRAG_PARTING_MS, instant);
-            dp.target_gaps.push((idx, tw));
-        }
+        self.sync_block_drag_parting_target(BlockDragPartingSync {
+            pane_id,
+            source_spans,
+            drop_target,
+            total_ghost_height_px,
+            is_home_slot: false,
+        });
     }
 
     /// Clears any active drag-and-drop parting/ghost immediately (on drop commit or cancel).

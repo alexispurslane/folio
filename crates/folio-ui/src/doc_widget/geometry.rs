@@ -535,7 +535,7 @@ pub(super) fn block_typography_for_hit_test(
     t
 }
 
-pub(super) fn selected_blocks_to_markdown(doc: &DocumentBuffer, indices: &[usize]) -> String {
+pub(crate) fn selected_blocks_to_markdown(doc: &DocumentBuffer, indices: &[usize]) -> String {
     let mut parts = Vec::with_capacity(indices.len());
     for &idx in indices {
         if idx < doc.block_count() {

@@ -123,6 +123,7 @@ pub(super) struct DualDialoguePassArgs<'a> {
     pub(super) pair: &'a DualDialoguePair,
     pub(super) active_pos: DocPos,
     pub(super) pair_top_y: f32,
+    pub(super) pair_rest_y: f32,
     pub(super) dragging_multi: bool,
 }
 
@@ -207,7 +208,14 @@ where
 {
     let mut heights = Vec::with_capacity(range.len());
     let mut col_y = args.pair_top_y;
+    let mut rest_y = args.pair_rest_y;
     let mut caret_visible = false;
+    let drag_collapse = ctx
+        .params
+        .motion
+        .block_parting
+        .map_or(0.0, |p| p.drag_source_collapse);
+    let has_drag_ghost = ctx.params.motion.drag_ghost.is_some();
 
     for idx in range {
         let block_arc = args.doc.block(idx).clone();
@@ -226,6 +234,30 @@ where
         let is_selected = ctx.params.selected_blocks.contains(&idx);
         let is_dragged =
             ctx.params.dragging_block == Some(idx) || (args.dragging_multi && is_selected);
+        let record_y = if has_drag_ghost || drag_collapse > 0.005 {
+            rest_y
+        } else {
+            col_y
+        };
+        if is_dragged && (has_drag_ghost || drag_collapse >= 0.95) {
+            let h = block_arc.height().max(16.0);
+            block_rects.push(VisibleBlockRect {
+                block_idx: idx,
+                block_type: block_arc.data.block_type(),
+                x: col_x,
+                y: record_y,
+                width: col_metrics.column_width_px,
+                height: h,
+                content_indent_x: col_metrics.inner_left_px,
+                content_top_pad_y: col_metrics.top_spacing_px,
+                grip_y: record_y + col_metrics.top_spacing_px + 2.0,
+            });
+            heights.push(h);
+            col_y += h;
+            rest_y += h;
+            continue;
+        }
+        let draw_y = if is_dragged { rest_y } else { col_y };
         let mut block_flags = args.doc.block_flags(block_arc.id);
         if block_arc.omitted {
             block_flags = block_flags.with(BlockFlags::OMITTED);
@@ -233,7 +265,7 @@ where
         let is_omitted = block_flags.contains(BlockFlags::OMITTED);
         let is_dimmed = ctx.compute_block_dimmed(args.doc, idx, is_active, is_dragged || is_omitted);
 
-        let sel_slot = ctx.push_selected_bg_rect(is_selected, col_x, col_y, col_metrics.column_width_px);
+        let sel_slot = ctx.push_selected_bg_rect(is_selected, col_x, draw_y, col_metrics.column_width_px);
         if is_active {
             caret_visible = true;
         }
@@ -241,7 +273,7 @@ where
         let state = BlockPassState {
             block_idx: idx,
             block_id: block_arc.id,
-            block_y: col_y,
+            block_y: draw_y,
             indent_x: col_metrics.inner_left_px,
             cursor_in_block: is_active.then_some(args.active_pos.offset),
             is_active,
@@ -254,7 +286,7 @@ where
             ProsePlacement {
                 origin: (
                     col_x + col_metrics.inner_left_px,
-                    col_y + col_metrics.top_spacing_px,
+                    draw_y + col_metrics.top_spacing_px,
                 ),
                 cursor_in_block: state.cursor_in_block,
                 bg_override: None,
@@ -266,7 +298,7 @@ where
             sel_slot,
             Rect {
                 x: col_x,
-                y: col_y,
+                y: draw_y,
                 width: col_metrics.column_width_px,
                 height: col_h,
             },
@@ -279,7 +311,7 @@ where
             } else {
                 (col_x - 10.0).max(4.0)
             };
-            let bar_y = col_y + col_metrics.top_spacing_px + 1.0;
+            let bar_y = draw_y + col_metrics.top_spacing_px + 1.0;
             let bar_h = (col_h - col_metrics.top_spacing_px - col_metrics.bottom_spacing_px - 2.0)
                 .max(14.0);
             ctx.sink.push_rect(
@@ -298,15 +330,16 @@ where
             block_idx: idx,
             block_type: block_arc.data.block_type(),
             x: col_x,
-            y: col_y,
+            y: record_y,
             width: col_metrics.column_width_px,
             height: col_h,
             content_indent_x: col_metrics.inner_left_px,
             content_top_pad_y: col_metrics.top_spacing_px,
-            grip_y: col_y + col_metrics.top_spacing_px + 2.0,
+            grip_y: record_y + col_metrics.top_spacing_px + 2.0,
         });
         heights.push(col_h);
         col_y += col_h;
+        rest_y += col_h;
     }
 
     (heights, caret_visible)

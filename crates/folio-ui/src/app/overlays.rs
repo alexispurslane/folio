@@ -607,18 +607,20 @@ impl FolioApp {
 
         let mut col = column![].spacing(6);
         if selected_count > 1 {
-            col = col.push(
-                row![
-                    text(format!("{selected_count} blocks selected"))
-                        .size(11.5)
-                        .color(kit::rgba(p.accent)),
-                    space::horizontal(),
+            let mut header = row![
+                text(format!("{selected_count} blocks selected"))
+                    .size(11.5)
+                    .color(kit::rgba(p.accent)),
+            ]
+            .align_y(Alignment::Center);
+            if !self.uses_active_block_handle() {
+                header = header.push(space::horizontal()).push(
                     text("Hold Shift to add")
                         .size(10.0)
                         .color(kit::rgba(p.muted_ink)),
-                ]
-                .align_y(Alignment::Center),
-            );
+                );
+            }
+            col = col.push(header);
             col = col.push(kit::hairline_h(p.border));
         }
 
@@ -706,6 +708,18 @@ impl FolioApp {
         let clear_hover = (!inline_sub).then_some(Message::HoverBlockMenuSubmenu(None));
         let mut actions_col = column![].spacing(2);
         if !is_sole_metadata {
+            actions_col = actions_col.push(kit::menu_action_row(
+                kit::MenuActionRowSpec {
+                    id: None,
+                    leading: None,
+                    label: "Copy",
+                    trailing: "",
+                    text_color: None,
+                    on_press: Some(Message::BlockMenuCopy(menu.pane_id, menu.block_idx)),
+                    on_hover: clear_hover.clone(),
+                },
+                p,
+            ));
             actions_col = actions_col.push(kit::menu_action_row(
                 kit::MenuActionRowSpec {
                     id: None,

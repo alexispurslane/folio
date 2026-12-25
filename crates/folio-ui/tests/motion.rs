@@ -4,11 +4,11 @@
 use folio_core::{DocumentBuffer, EditorSession};
 use folio_typo::{FontLibrary, GlyphAtlas, ParagraphLayoutEngine, RasterMode, Rect, TypographyConfig};
 use folio_ui::motion::{
-    ACTION_CHANGE_FLASH_MS, CARET_GLIDE_MACRO_MS, CARET_GLIDE_MS, CARET_SNAP_DIST_PX,
-    CursorOpticalSnapshot, FOCUS_LAMP_MS, FOCUS_VEIL_DIM_ALPHA, FOCUS_VEIL_DIM_MS,
-    FOCUS_VEIL_WAKE_MS, LANDING_PULSE_MS, MOTION_DELTA_FLASH_MS, MotionClock, MotionClockInit,
-    SELECTION_DELTA_FLASH_MS, SIDEBAR_CLOSE_MS, SIDEBAR_OPEN_MS, Tween,
-    classify_optical_transition, ease_out_expo,
+    ACTION_CHANGE_FLASH_MS, BlockDragPartingSync, CARET_GLIDE_MACRO_MS, CARET_GLIDE_MS,
+    CARET_SNAP_DIST_PX, CursorOpticalSnapshot, FOCUS_LAMP_MS, FOCUS_VEIL_DIM_ALPHA,
+    FOCUS_VEIL_DIM_MS, FOCUS_VEIL_WAKE_MS, LANDING_PULSE_MS, MOTION_DELTA_FLASH_MS, MotionClock,
+    MotionClockInit, SELECTION_DELTA_FLASH_MS, SIDEBAR_CLOSE_MS, SIDEBAR_OPEN_MS, Tween,
+    canonicalize_drag_drop_target, classify_optical_transition, ease_out_expo,
 };
 use folio_ui::{
     BlockPartingMotion, CanvasMotionParams, CanvasRangeFlash, DocumentFrameParams,
@@ -1192,4 +1192,226 @@ fn drag_and_wordstar_rail_parting_emit_exact_gaps_pockets_and_slide_offsets() {
     assert!(rail_parting.y_offset_for(1) < -20.0);
     assert!(rail_parting.y_offset_for(5) > 100.0);
     assert!((rail_parting.y_offset_for(3) - rail_parting.focus_offset_y).abs() < 0.01);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(96))]
+
+    #[test]
+    fn pbt_canonicalize_drag_drop_target_collapses_contiguous_home_gaps_and_preserves_non_contiguous(
+        block_count in 1usize..=14,
+        selected_mask in prop::collection::vec(any::<bool>(), 1..=14),
+        raw_drop_offset in 0usize..=14,
+        raw_drop_y in 20.0f32..900.0,
+        home_top_y in proptest::option::of(20.0f32..800.0),
+    ) {
+        let drag_indices: Vec<usize> = (0..block_count)
+            .filter(|&i| selected_mask.get(i).copied().unwrap_or(false))
+            .collect();
+        let raw_drop_idx = raw_drop_offset % (block_count + 1);
+        let res = canonicalize_drag_drop_target(&drag_indices, raw_drop_idx, raw_drop_y, home_top_y);
+
+        // Independently determine whether drag_indices is a non-empty contiguous run r0..=r1.
+        let contiguous_run = if drag_indices.is_empty() {
+            None
+        } else {
+            let r0 = drag_indices[0];
+            let r1 = *drag_indices.last().unwrap();
+            (r1 - r0 + 1 == drag_indices.len()).then_some((r0, r1))
+        };
+
+        if let Some((r0, r1)) = contiguous_run
+            && raw_drop_idx >= r0
+            && raw_drop_idx <= r1 + 1
+        {
+            prop_assert!(
+                res.is_home_slot,
+                "gap {} inside {}..={} must be home slot",
+                raw_drop_idx,
+                r0,
+                r1 + 1
+            );
+            prop_assert_eq!(
+                res.drop_idx,
+                r0,
+                "all home-slot gaps must canonicalize to run start {}",
+                r0
+            );
+            let expected_y = home_top_y.map_or(raw_drop_y, |top| top - 2.0);
+            prop_assert!((res.drop_y - expected_y).abs() < 1e-4);
+        } else {
+            prop_assert!(!res.is_home_slot, "non-home or non-contiguous drag gap must not mark is_home_slot");
+            prop_assert_eq!(res.drop_idx, raw_drop_idx);
+            prop_assert!((res.drop_y - raw_drop_y).abs() < 1e-4);
+        }
+    }
+}
+
+#[test]
+fn regression_drag_pickup_with_active_ghost_never_draws_displaced_original_block() {
+    // Frame builder must NEVER draw the original non-ghost dragged block displaced
+    // downward while a live drag ghost is active, even at early drag_source_collapse < 0.95.
+    let mut doc = DocumentBuffer::from_markdown(
+        "Alpha paragraph with plenty of words so it has a tall height.\n\nBeta.\n\nGamma.",
+    );
+    let session = EditorSession::new();
+    let fonts = shared_fonts();
+    let mut layout = ParagraphLayoutEngine::new(fonts);
+    let mut atlas = GlyphAtlas::new(1024, 1024);
+    let block_cache = UiBlockCache::new();
+    let base_params = DocumentFrameParams {
+        viewport_width: 375.0,
+        viewport_height: 700.0,
+        scroll_y: 0.0,
+        scale_factor: 1.0,
+        theme: PaperTheme::PaperLight,
+        surface: PaneSurface::Paper,
+        typo: TypographyConfig::default(),
+        raster_mode: RasterMode::Grayscale,
+        focus_dimming: FocusDimmingMode::Off,
+        focus_filter: FocusFilter::None,
+        typewriter_scroll: false,
+        show_page_breaks: false,
+        ime_preedit: None,
+        show_caret: false,
+        drop_indicator: None,
+        dragging_block: None,
+        selected_blocks: BTreeSet::new(),
+        image_dimensions: HashMap::new(),
+        labels_epoch: 0,
+        spell: SpellFrameParams::default(),
+        search_highlights: None,
+        metadata_card_height_px: 0.0,
+        screenplay_page_breaks: None,
+        motion: CanvasMotionParams::default(),
+        transclusion: Default::default(),
+    };
+    let rest_frame = build_document_frame(
+        &mut doc,
+        &session,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &block_cache,
+        },
+        &base_params,
+        |_| None,
+    );
+    let r0 = rest_frame.block_rects[0];
+    let r1 = rest_frame.block_rects[1];
+    let h0 = r0.height;
+
+    // Simulate early pickup of Block 0 at its home slot (collapse = 0.25, target pocket open = 0.25).
+    let mut pickup_params = base_params;
+    pickup_params.dragging_block = Some(0);
+    pickup_params.drop_indicator = Some(folio_ui::render_list::DropIndicator {
+        y: r0.y - 2.0,
+        invalid: false,
+    });
+    pickup_params.motion.block_parting = Some(BlockPartingMotion {
+        gaps: [
+            Some(EasingBlockGap {
+                before_block: 1,
+                delta_px: -(h0 * 0.25),
+            }),
+            Some(EasingBlockGap {
+                before_block: 0,
+                delta_px: h0 * 0.25,
+            }),
+            None,
+            None,
+        ],
+        drag_source_collapse: 0.25,
+        ..BlockPartingMotion::default()
+    });
+    pickup_params.motion.drag_ghost = Some(DragGhostFrameParams {
+        drop_idx: 0,
+        drop_y: r0.y - 2.0,
+        total_height_px: h0,
+        opacity: 0.58,
+        open_progress: 0.25,
+    });
+    let pickup_frame = build_document_frame(
+        &mut doc,
+        &session,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &block_cache,
+        },
+        &pickup_params,
+        |_| None,
+    );
+
+    let duplicate_non_ghost_glyphs = pickup_frame
+        .quads
+        .iter()
+        .filter(|q| {
+            (q.kind == 1 || q.kind == 2) && q.pos_size[1] < r1.y - 2.0 && q.fg_color[3] > 0.65
+        })
+        .count();
+    assert_eq!(
+        duplicate_non_ghost_glyphs, 0,
+        "when drag_ghost is active, original dragged block must NOT render duplicate non-ghost glyphs shooting downward"
+    );
+    assert!(
+        (pickup_frame.block_rects[0].y - r0.y).abs() < 0.01,
+        "dragged block VisibleBlockRect must stay at rest Y for oscillation-free hit-testing"
+    );
+}
+
+#[test]
+fn regression_home_slot_drag_pickup_starts_settled_with_zero_neighbor_shift_then_parts_on_move() {
+    let h0 = 72.0_f32;
+    let home_drop_y = 46.0_f32;
+    let mut clock = live_clock(false, false);
+    clock.sync_block_drag_parting_target(BlockDragPartingSync {
+        pane_id: 9,
+        source_spans: &[(1, h0)],
+        drop_target: Some((0, home_drop_y)),
+        total_ghost_height_px: h0,
+        is_home_slot: true,
+    });
+    let home_parting = clock
+        .active_block_parting(9)
+        .expect("home-slot pickup must populate BlockPartingMotion immediately");
+    assert!(
+        (home_parting.drag_source_collapse - 1.0).abs() < 1e-4,
+        "home-slot pickup must start settled (collapse=1.0), got {}",
+        home_parting.drag_source_collapse
+    );
+    assert!(
+        home_parting.y_offset_for(1).abs() < 1e-4,
+        "neighbors below home-slot pickup must have 0.0 px vertical shift, got {}",
+        home_parting.y_offset_for(1)
+    );
+    let home_ghost = clock
+        .active_drag_ghost(9)
+        .expect("home-slot pickup must populate DragGhostFrameParams");
+    assert!(
+        (home_ghost.drop_y - home_drop_y).abs() < 1e-4,
+        "home-slot ghost must sit at block rest top without displacement"
+    );
+
+    clock.sync_block_drag_parting_target(BlockDragPartingSync {
+        pane_id: 9,
+        source_spans: &[(1, h0)],
+        drop_target: Some((2, home_drop_y + h0 + 40.0)),
+        total_ghost_height_px: h0,
+        is_home_slot: false,
+    });
+    let _ = clock.advance_dt_ms(40.0);
+    let mid_parting = clock.active_block_parting(9).expect("mid-drag parting");
+    assert!(
+        mid_parting.y_offset_for(1) < -1.0 && mid_parting.y_offset_for(1) > -h0,
+        "moving off home slot must ease Block 1 smoothly upward, got {}",
+        mid_parting.y_offset_for(1)
+    );
+    for _ in 0..20 {
+        let _ = clock.advance_dt_ms(16.0);
+    }
+    let final_parting = clock.active_block_parting(9).expect("settled parting");
+    assert!((final_parting.y_offset_for(1) + h0).abs() < 0.5);
 }

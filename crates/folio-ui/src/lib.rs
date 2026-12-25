@@ -82,7 +82,7 @@ pub use doc_widget::{
     DocumentImeEvent, DocumentSignal, DocumentViewSnapshot, DocumentWidget, DocumentWidgetEvent,
     DocumentWidgetFlags, FrameGeometryUpdate, LiveTabModel, SelectionHandleKind,
     SharedRenderServices, SurroundingSnapshot, SurroundingTextDelta, SurroundingTextareaEvent,
-    UnclampedPin, WidgetEventCallback,
+    TouchSelectionOutcome, UnclampedPin, WidgetEventCallback, classify_touch_selection_range,
 };
 pub use render_list::{
     BLOCK_INSERT_BOTTOM_BUTTON_ID, BLOCK_INSERT_TOP_BUTTON_ID, BlockInsertEdge, BlockPartingMotion,

@@ -368,9 +368,7 @@ where
         sel_covers_whole_empty,
     };
 
-    if let Some(sr) = highlights.sel_disp {
-        ctx.record_selection_endpoint_carets(spec.block_idx, sr, &laid, spec.origin);
-    }
+    ctx.record_selection_endpoint_carets((spec.block_idx, raw_len), &proj, &laid, spec.origin);
     for line in &laid.lines {
         emit_live_prose_line(ctx, spec, line, &highlights);
     }

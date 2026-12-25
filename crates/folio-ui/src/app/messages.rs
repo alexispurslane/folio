@@ -211,6 +211,7 @@ pub enum Message {
     CancelConvertToMetadata,
     ToggleConvertToMetadataChoice,
     SubmitConvertToMetadataChoice,
+    BlockMenuCopy(PaneId, usize),
     BlockMenuDuplicate(PaneId, usize),
     BlockMenuDelete(PaneId, usize),
     ToggleDualDialogue(usize),

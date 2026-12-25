@@ -470,12 +470,7 @@ where
     ctx.emit_caret_and_preedit(caret_visible);
 
     // 6. Draw touch teardrop selection drag handles when touch initiated the active selection.
-    let selection_handles = ctx.selection_start_caret.zip(ctx.selection_end_caret).map(
-        |(start_caret, end_caret)| SelectionHandleEndpoints {
-            start_caret,
-            end_caret,
-        },
-    );
+    let selection_handles = ctx.resolve_selection_handle_endpoints(doc, effective_scroll, top_pad);
     if cursor_state.show_touch_handles
         && params.selected_blocks.is_empty()
         && let Some(handles) = selection_handles
@@ -595,6 +590,7 @@ where
                     pair: &pair,
                     active_pos,
                     pair_top_y: block_y_f32,
+                    pair_rest_y: rest_y_f32,
                     dragging_multi,
                 };
                 let out = screenplay::render_dual_dialogue_pair(
@@ -710,8 +706,13 @@ where
             .motion
             .block_parting
             .map_or(0.0, |p| p.drag_source_collapse);
-        let record_y = if drag_collapse > 0.005 { rest_y_f32 } else { block_y_f32 };
-        if is_dragged && drag_collapse >= 0.95 {
+        let has_drag_ghost = self.params.motion.drag_ghost.is_some();
+        let record_y = if has_drag_ghost || drag_collapse > 0.005 {
+            rest_y_f32
+        } else {
+            block_y_f32
+        };
+        if is_dragged && (has_drag_ghost || drag_collapse >= 0.95) {
             let h = block_arc.height().max(16.0);
             block_rects.push(VisibleBlockRect {
                 block_idx,
@@ -726,6 +727,7 @@ where
             });
             return (h, 0.0, block_arc.omitted, false);
         }
+        let draw_y = if is_dragged { rest_y_f32 } else { block_y_f32 };
         let mut block_flags = doc.block_flags(block_arc.id);
         if block_arc.omitted {
             block_flags = block_flags.with(BlockFlags::OMITTED);
@@ -739,7 +741,7 @@ where
             block_idx,
         );
         let selected_bg_slot =
-            self.push_block_bg_placeholder(is_selected, whole_flash, block_y_f32);
+            self.push_block_bg_placeholder(is_selected, whole_flash, draw_y);
         let (indent_x, top_inner_y) = match data {
             BlockData::Script { kind, .. } => {
                 screenplay::script_block_insets(&self.frame_typo, *kind)
@@ -760,7 +762,7 @@ where
         let state = BlockPassState {
             block_idx,
             block_id: block_arc.id,
-            block_y: block_y_f32,
+            block_y: draw_y,
             indent_x,
             cursor_in_block: is_active.then_some(active_pos.offset),
             is_active,
@@ -775,27 +777,20 @@ where
             self.palette = saved_palette.transcluded_palette();
             self.in_transclusion = true;
         }
-        let quad_start_for_drag = self.sink.quads.len();
         let measured_height = self.render_block_by_type(doc, &block_arc, &state);
-        if is_dragged && drag_collapse > 0.05 {
-            let keep_alpha = (1.0 - drag_collapse).clamp(0.0, 1.0);
-            for q in &mut self.sink.quads[quad_start_for_drag..] {
-                q.fg_color[3] *= keep_alpha;
-            }
-        }
         self.palette = saved_palette;
         self.in_transclusion = saved_in_transclusion;
-        self.finalize_selected_bg(selected_bg_slot, block_y_f32, measured_height);
+        self.finalize_selected_bg(selected_bg_slot, draw_y, measured_height);
         if !block_flags.is_empty() {
             let flag_col = self.palette.primary_flag_accent(block_flags);
             let (bar_y, bar_h) = if let BlockData::Script { kind, .. } = data {
                 let (_, metrics) = folio_typo::script_block_typography(&self.frame_typo, *kind);
-                let y = block_y_f32 + metrics.top_spacing_px + 1.0;
+                let y = draw_y + metrics.top_spacing_px + 1.0;
                 let h = (measured_height - metrics.top_spacing_px - metrics.bottom_spacing_px - 2.0)
                     .max(14.0);
                 (y, h)
             } else {
-                (block_y_f32 + 2.0, (measured_height - 10.0).max(14.0))
+                (draw_y + 2.0, (measured_height - 10.0).max(14.0))
             };
             self.sink.push_rect(
                 Rect {

@@ -21,6 +21,7 @@ pub use ime_diff::{
     compute_surrounding_text_delta, diff_textarea_surrounding, utf8_byte_to_utf16_offset,
     utf16_offset_to_utf8_byte,
 };
+pub use pointer::{TouchSelectionOutcome, classify_touch_selection_range};
 pub use snapshot::{
     DocumentViewSnapshot, DocumentWidgetEvent, FrameGeometryUpdate, WidgetEventCallback,
 };
@@ -32,14 +33,16 @@ pub use touch::{
 };
 pub use unclamped_pin::UnclampedPin;
 
-pub(crate) use geometry::{HitTestPoint, check_trigger, is_buffer_mutating_command};
+pub(crate) use geometry::{
+    HitTestPoint, check_trigger, is_buffer_mutating_command, selected_blocks_to_markdown,
+};
 pub(crate) use keystroke::{
     KeyStrokeEnv, KeyStrokeResult, accept_active_word_ghost_in_tab, execute_key_stroke,
     insert_literal_text_at_cursor, insert_typed_text_at_cursor,
 };
 pub(crate) use pointer::{
-    LeftReleaseOutcome, PointerDragEvent, PointerEnv, apply_drag_move, apply_ime_event,
-    apply_left_press, apply_right_press, apply_touch_handle_drag_move,
+    LeftReleaseOutcome, PointerDragEvent, PointerEnv, TouchHandleDragEndOutcome, apply_drag_move,
+    apply_ime_event, apply_left_press, apply_right_press, apply_touch_handle_drag_move,
     apply_touch_handle_drag_start, apply_touch_long_press, apply_touch_tap, apply_wheel_scroll,
     compute_surrounding_delete_range, finish_drag_selection, finish_touch_handle_drag,
 };

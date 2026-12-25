@@ -5,6 +5,68 @@ use crate::render_list::{
     BlockPartingMotion, DragGhostFrameParams, EasingBlockGap, MAX_PARTING_GAPS,
 };
 
+/// Canonical drop gap resolved from a raw pointer target and the dragged block indices.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedDragDropTarget {
+    /// Canonical insertion gap index (`0..=total_blocks`).
+    pub drop_idx: usize,
+    /// Rest-space viewport Y coordinate of the horizontal drop indicator line.
+    pub drop_y: f32,
+    /// `true` when `drop_idx` sits in the dragged contiguous run's own no-op home slot.
+    pub is_home_slot: bool,
+}
+
+/// Target snapshot synchronized into `MotionClock` on each block drag pointer sample.
+#[derive(Debug, Clone, Copy)]
+pub struct BlockDragPartingSync<'a> {
+    pub pane_id: u64,
+    pub source_spans: &'a [(usize, f32)],
+    pub drop_target: Option<(usize, f32)>,
+    pub total_ghost_height_px: f32,
+    pub is_home_slot: bool,
+}
+
+/// Canonicalizes `(raw_drop_idx, raw_drop_y)` for a block drag of `drag_indices`.
+///
+/// For a single contiguous dragged run `r0..=r1`, every insertion gap in `r0..=(r1 + 1)` leaves
+/// document order unchanged. Collapsing all of those gaps to `(r0, home_top_y - 2.0)` prevents
+/// the ghost card and parting pocket from bouncing across the dragged block's own midpoint.
+/// Non-contiguous multi-block selections keep their raw target gap.
+#[must_use]
+pub fn canonicalize_drag_drop_target(
+    drag_indices: &[usize],
+    raw_drop_idx: usize,
+    raw_drop_y: f32,
+    home_top_y: Option<f32>,
+) -> ResolvedDragDropTarget {
+    if drag_indices.is_empty() {
+        return ResolvedDragDropTarget {
+            drop_idx: raw_drop_idx,
+            drop_y: raw_drop_y,
+            is_home_slot: false,
+        };
+    }
+    let mut sorted = drag_indices.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let r0 = sorted[0];
+    let r1 = *sorted.last().expect("non-empty sorted indices");
+    let is_contiguous = r1 - r0 + 1 == sorted.len();
+    if is_contiguous && raw_drop_idx >= r0 && raw_drop_idx <= r1 + 1 {
+        ResolvedDragDropTarget {
+            drop_idx: r0,
+            drop_y: home_top_y.map_or(raw_drop_y, |top| top - 2.0),
+            is_home_slot: true,
+        }
+    } else {
+        ResolvedDragDropTarget {
+            drop_idx: raw_drop_idx,
+            drop_y: raw_drop_y,
+            is_home_slot: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct ActiveDragParting {
     pub(super) pane_id: u64,
@@ -19,6 +81,60 @@ pub(super) struct ActiveDragParting {
 }
 
 impl ActiveDragParting {
+    pub(super) fn new_for_sync(sync: BlockDragPartingSync<'_>, instant: bool) -> Self {
+        let total_ghost_height_px = sync.total_ghost_height_px.max(1.0);
+        if sync.is_home_slot
+            && let Some((drop_idx, _)) = sync.drop_target
+        {
+            return Self {
+                pane_id: sync.pane_id,
+                source_spans: sync.source_spans.to_vec(),
+                source_collapse: Tween::settled(1.0),
+                target_gaps: vec![(drop_idx, Tween::settled(1.0))],
+                active_drop: sync.drop_target,
+                total_ghost_height_px,
+            };
+        }
+        let mut collapse = Tween::settled(0.0);
+        collapse.set_target(1.0, super::DRAG_PARTING_MS, instant);
+        let mut created = Self {
+            pane_id: sync.pane_id,
+            source_spans: sync.source_spans.to_vec(),
+            source_collapse: collapse,
+            target_gaps: Vec::new(),
+            active_drop: None,
+            total_ghost_height_px,
+        };
+        created.update_from_sync(sync, instant);
+        created
+    }
+
+    pub(super) fn update_from_sync(&mut self, sync: BlockDragPartingSync<'_>, instant: bool) {
+        self.source_spans.clear();
+        self.source_spans.extend_from_slice(sync.source_spans);
+        self.total_ghost_height_px = sync.total_ghost_height_px.max(1.0);
+        self.active_drop = sync.drop_target;
+
+        let active_idx = sync.drop_target.map(|(idx, _)| idx);
+        for (idx, tw) in &mut self.target_gaps {
+            if Some(*idx) == active_idx {
+                tw.set_target(1.0, super::DRAG_PARTING_MS, instant);
+            } else {
+                tw.set_target(0.0, super::DRAG_PARTING_MS, instant);
+            }
+        }
+        if let Some(idx) = active_idx
+            && !self.target_gaps.iter().any(|(i, _)| *i == idx)
+        {
+            if self.target_gaps.len() >= 2 {
+                self.target_gaps.remove(0);
+            }
+            let mut tw = Tween::settled(0.0);
+            tw.set_target(1.0, super::DRAG_PARTING_MS, instant);
+            self.target_gaps.push((idx, tw));
+        }
+    }
+
     pub(super) fn is_animating(&self) -> bool {
         self.source_collapse.is_active() || self.target_gaps.iter().any(|(_, tw)| tw.is_active())
     }

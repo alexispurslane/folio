@@ -323,6 +323,10 @@ pub(super) struct BlockDragState {
     /// Initial pointer window Y used to distinguish a tap (`BlockMenu`) from a drag reorder.
     /// `None` on touch until the first `FingerMoved` sample anchors the finger position.
     pub(super) start_window_y: Option<f32>,
+    /// Signed offset `start_local_y - clamped_block_y` compensating when a drag begins from a
+    /// handle sitting outside the dragged block's vertical bounds (such as the mobile pill above
+    /// the active block). `0.0` for handles aligned beside the block.
+    pub(super) grab_offset_y: Option<f32>,
     pub(super) moved: bool,
     pub(super) drop_idx: usize,
     pub(super) drop_indicator: Option<crate::render_list::DropIndicator>,

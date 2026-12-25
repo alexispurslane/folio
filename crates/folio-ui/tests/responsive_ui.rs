@@ -1224,3 +1224,74 @@ fn touch_drag_on_active_block_gripper_reorders_blocks_across_canvas_without_open
     );
     app.check_internal_invariants();
 }
+
+#[test]
+fn regression_touch_drag_pickup_from_above_block_pill_stays_in_home_slot_and_block0_never_bounces_across_midpoint() {
+    use folio_core::DocPos;
+    use iced::{Event, touch};
+
+    // Given a phone viewport where Block 0 is short (1 line) so Block 1's floating pill sits
+    // above Block 0's midpoint, and Block 0 itself sits near the top edge.
+    let (_dir, mut app) = boot_app_with_text("One.\n\nSecond block.\n\nThird block.");
+    resize_app(&mut app, VP_PHONE);
+    app.set_active_cursor_and_mark(DocPos::new(1, 0), None);
+    let _ = app.pump_focused_pane_frame(VP_PHONE.width, VP_PHONE.height);
+
+    // 1. Touch-press Block 1's above-block floating pill and nudge slightly upward (10 px, > 8 px
+    // drag threshold) without intending to cross into Block 0.
+    let grip1 = find_id_bounds(&app, VP_PHONE, "block-drag-gripper").center();
+    let press1 = {
+        let mut sim = sim_at(&app, VP_PHONE);
+        sim.point_at(grip1);
+        let _ = sim.simulate([Event::Touch(touch::Event::FingerPressed {
+            id: touch::Finger(11),
+            position: grip1,
+        })]);
+        sim.into_messages().collect::<Vec<_>>()
+    };
+    let _ = apply_msgs(&mut app, press1);
+    let _ = app.update(Message::TouchBlockDragMove(grip1.y));
+    let _ = app.update(Message::TouchBlockDragMove(grip1.y - 10.0));
+    assert_eq!(
+        app.active_block_drag_drop_idx_for_tests(),
+        Some(1),
+        "picking up Block 1 from its above-block pill with a small upward nudge must stay in Block 1's home slot (gap 1), not jump prematurely to gap 0"
+    );
+    let _ = app.update(Message::BlockDragRelease);
+
+    // 2. Now grab Block 0 from its tucked top pill and drag slightly past Block 0's midpoint
+    // (within Block 0's lower half, before Block 1's midpoint): drop_idx must stay canonical 0
+    // rather than bouncing between gap 0 and gap 1.
+    app.set_active_cursor_and_mark(DocPos::new(0, 0), None);
+    let _ = app.pump_focused_pane_frame(VP_PHONE.width, VP_PHONE.height);
+    let grip0 = find_id_bounds(&app, VP_PHONE, "block-drag-gripper").center();
+    let press0 = {
+        let mut sim = sim_at(&app, VP_PHONE);
+        sim.point_at(grip0);
+        let _ = sim.simulate([Event::Touch(touch::Event::FingerPressed {
+            id: touch::Finger(12),
+            position: grip0,
+        })]);
+        sim.into_messages().collect::<Vec<_>>()
+    };
+    let _ = apply_msgs(&mut app, press0);
+    let _ = app.update(Message::TouchBlockDragMove(grip0.y));
+    let _ = app.update(Message::TouchBlockDragMove(grip0.y + 12.0));
+    assert_eq!(
+        app.active_block_drag_drop_idx_for_tests(),
+        Some(0),
+        "initial Block 0 pickup must target home gap 0"
+    );
+    let _ = app.update(Message::TouchBlockDragMove(grip0.y + 24.0));
+    assert_eq!(
+        app.active_block_drag_drop_idx_for_tests(),
+        Some(0),
+        "dragging across Block 0's own midpoint must stay canonical home gap 0 without bouncing to gap 1"
+    );
+    let _ = app.update(Message::BlockDragRelease);
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].1,
+        "One.",
+        "releasing Block 0 in its home slot must leave document order unchanged"
+    );
+}

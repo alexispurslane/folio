@@ -25,6 +25,86 @@ pub(crate) struct PointerEnv<'a> {
     pub(crate) typewriter_scroll: bool,
 }
 
+/// Result of classifying a touch selection drag range `(anchor, target)` across blocks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TouchSelectionOutcome {
+    /// Collapsed cursor (`anchor == target`).
+    Collapsed(DocPos),
+    /// Inline character range (single-block or partial cross-block).
+    Inline {
+        anchor: DocPos,
+        cursor: DocPos,
+        range: Range<DocPos>,
+    },
+    /// Promoted multi-block selection covering `first..=last` (inclusive) once a cross-block
+    /// touch selection covers all text of at least one block.
+    PromotedBlocks {
+        first: usize,
+        last: usize,
+        anchor: DocPos,
+        cursor: DocPos,
+    },
+}
+
+/// Outcome of lifting a touch selection handle drag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TouchHandleDragEndOutcome {
+    /// Selection collapsed to a caret (no active range or block selection).
+    Collapsed,
+    /// Selection remains an inline text range (single-block or partial cross-block).
+    InlineSelection,
+    /// Selection promoted to whole blocks; `anchor_block` anchors `BlockMenu`.
+    PromotedBlocks { anchor_block: usize },
+}
+
+/// Classifies a touch selection range `(anchor, target)` as collapsed, inline, or promoted
+/// multi-block selection using each block's editable UTF-8 byte length.
+///
+/// Single-block selections always stay inline (preserving word/paragraph formatting and
+/// triple-tap). Cross-block selections stay inline while every touched block is only partially
+/// covered, and auto-promote to whole-block selection `lo.block..=hi.block` once all text of
+/// at least one block is covered (`hi.block - lo.block >= 2`, `lo.offset == 0`, or
+/// `hi.offset >= block_text_len(hi.block)`).
+#[must_use]
+pub fn classify_touch_selection_range(
+    anchor: DocPos,
+    target: DocPos,
+    block_text_len: impl Fn(usize) -> usize,
+) -> TouchSelectionOutcome {
+    if anchor == target {
+        return TouchSelectionOutcome::Collapsed(anchor);
+    }
+    let (lo, hi) = if anchor <= target {
+        (anchor, target)
+    } else {
+        (target, anchor)
+    };
+    if lo.block == hi.block {
+        return TouchSelectionOutcome::Inline {
+            anchor,
+            cursor: target,
+            range: lo..hi,
+        };
+    }
+    let covers_full_block = (hi.block - lo.block >= 2)
+        || lo.offset == 0
+        || hi.offset >= block_text_len(hi.block);
+    if covers_full_block {
+        TouchSelectionOutcome::PromotedBlocks {
+            first: lo.block,
+            last: hi.block,
+            anchor,
+            cursor: target,
+        }
+    } else {
+        TouchSelectionOutcome::Inline {
+            anchor,
+            cursor: target,
+            range: lo..hi,
+        }
+    }
+}
+
 /// Side-effect summary from applying a left mouse press inside the document canvas.
 pub(crate) struct LeftPressOutcome {
     pub(crate) cleared_citation_hover: bool,
@@ -727,43 +807,69 @@ pub(crate) fn apply_touch_handle_drag_move(
                 viewport_width: point.viewport_width,
             },
         );
-        let same_block_target = if target.block == anchor.block {
-            target
-        } else {
-            DocPos::new(
-                anchor.block,
-                if target.block < anchor.block {
-                    0
-                } else {
-                    doc.block_text_len(anchor.block)
-                },
-            )
-        };
-        tab.session.mark = Some(anchor);
-        tab.session.mark_from_shift = true;
-        tab.session.cursor = same_block_target;
-        tab.touch_selection_active = tab.session.selection().is_some();
-        tab.last_selection_handles = tab.touch_selection_active.then(|| {
-            compute_selection_handle_endpoints_in_tab(
-                env.services,
-                env.typo,
-                doc,
-                tab,
-                point.viewport_width,
-            )
-        }).flatten();
+        match classify_touch_selection_range(anchor, target, |b| doc.block_text_len(b)) {
+            TouchSelectionOutcome::Collapsed(pos) => {
+                tab.selected_blocks.clear();
+                tab.block_selection_anchor = None;
+                tab.session.cursor = pos;
+                tab.session.clear_selection();
+                tab.touch_selection_active = false;
+                tab.last_selection_handles = None;
+            }
+            TouchSelectionOutcome::Inline { anchor, cursor, .. } => {
+                tab.selected_blocks.clear();
+                tab.block_selection_anchor = None;
+                tab.session.mark = Some(anchor);
+                tab.session.mark_from_shift = true;
+                tab.session.cursor = cursor;
+                tab.touch_selection_active = true;
+                tab.last_selection_handles = compute_selection_handle_endpoints_in_tab(
+                    env.services,
+                    env.typo,
+                    doc,
+                    tab,
+                    point.viewport_width,
+                );
+            }
+            TouchSelectionOutcome::PromotedBlocks {
+                first,
+                last,
+                anchor,
+                cursor,
+            } => {
+                tab.block_selection_anchor = Some(anchor.block);
+                tab.selected_blocks = (first..=last).collect();
+                tab.session.clear_selection();
+                tab.session.cursor = cursor;
+                tab.touch_selection_active = true;
+                tab.last_selection_handles = None;
+            }
+        }
     });
     scrolled
 }
 
-pub(crate) fn finish_touch_handle_drag(tab: &mut LiveTabModel) {
+pub(crate) fn finish_touch_handle_drag(tab: &mut LiveTabModel) -> TouchHandleDragEndOutcome {
     tab.touch_handle_anchor = None;
     tab.touch_long_press_fired_seq = None;
-    if tab.session.mark == Some(tab.session.cursor) {
+    if !tab.selected_blocks.is_empty() {
+        tab.touch_selection_active = false;
+        tab.last_selection_handles = None;
+        let anchor_block = tab
+            .selected_blocks
+            .iter()
+            .next_back()
+            .copied()
+            .unwrap_or(tab.session.cursor.block);
+        return TouchHandleDragEndOutcome::PromotedBlocks { anchor_block };
+    }
+    if tab.session.mark == Some(tab.session.cursor) || tab.session.selection().is_none() {
         tab.session.clear_selection();
         tab.touch_selection_active = false;
         tab.last_selection_handles = None;
+        return TouchHandleDragEndOutcome::Collapsed;
     }
+    TouchHandleDragEndOutcome::InlineSelection
 }
 
 impl LiveTabModel {

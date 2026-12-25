@@ -341,9 +341,11 @@ impl FolioApp {
 
     /// Returns whether the currently active block drag is hovering over an invalid drop gap.
     pub fn active_block_drag_drop_invalid_for_tests(&self) -> Option<bool> {
-        self.drag
-            .as_block()
-            .map(|d| d.drop_indicator.is_some_and(|ind| ind.invalid))
+        self.drag.as_block().map(|d| d.drop_indicator.is_some_and(|ind| ind.invalid))
+    }
+    /// Returns the currently active block drag's canonical drop gap index, if any.
+    pub fn active_block_drag_drop_idx_for_tests(&self) -> Option<usize> {
+        self.drag.as_block().map(|d| d.drop_idx)
     }
 
     /// Drags one or more blocks (`indices`) in the focused pane's active document to `target_gap`

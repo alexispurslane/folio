@@ -92,9 +92,7 @@ where
     let whole_block_selected = ctx.params.selected_blocks.contains(&spec.block_idx);
     let text_origin = (origin_x + pad, origin_y + pad);
 
-    if let Some(ref sr) = sel_disp {
-        ctx.record_selection_endpoint_carets(spec.block_idx, sr, &laid, text_origin);
-    }
+    ctx.record_selection_endpoint_carets((spec.block_idx, raw_len), &proj, &laid, text_origin);
     for line in &laid.lines {
         if let Some(ref sr) = sel_disp {
             emit_range_highlight(
@@ -887,16 +885,18 @@ impl<F> FrameContext<'_, F> {
 
     pub(super) fn record_selection_endpoint_carets(
         &mut self,
-        block_idx: usize,
-        sel_disp: &Range<usize>,
+        block_span: (usize, usize),
+        proj: &folio_core::DisplayProjection,
         laid: &folio_typo::PositionedParagraph,
         origin: (f32, f32),
     ) {
+        let (block_idx, raw_len) = block_span;
         let Some(ref sel) = self.selection else {
             return;
         };
         if block_idx == sel.start.block {
-            let local = laid.caret_rect_for_display_byte(sel_disp.start);
+            let disp_start = proj.raw_to_display(sel.start.offset.min(raw_len));
+            let local = laid.caret_rect_for_display_byte(disp_start);
             self.selection_start_caret = Some(Rect {
                 x: origin.0 + local.x,
                 y: origin.1 + local.y,
@@ -905,7 +905,8 @@ impl<F> FrameContext<'_, F> {
             });
         }
         if block_idx == sel.end.block {
-            let local = laid.caret_rect_for_display_byte(sel_disp.end);
+            let disp_end = proj.raw_to_display(sel.end.offset.min(raw_len));
+            let local = laid.caret_rect_for_display_byte(disp_end);
             self.selection_end_caret = Some(Rect {
                 x: origin.0 + local.x,
                 y: origin.1 + local.y,
@@ -913,6 +914,38 @@ impl<F> FrameContext<'_, F> {
                 height: local.height,
             });
         }
+    }
+
+    /// Resolves viewport-local selection handle carets, preserving an on-screen handle even when
+    /// the opposite endpoint of a cross-block selection has scrolled outside the viewport.
+    pub(super) fn resolve_selection_handle_endpoints(
+        &self,
+        doc: &folio_core::DocumentSnapshot,
+        effective_scroll: f64,
+        top_pad: f32,
+    ) -> Option<super::SelectionHandleEndpoints> {
+        let sel = self.selection.as_ref()?;
+        if self.selection_start_caret.is_none() && self.selection_end_caret.is_none() {
+            return None;
+        }
+        let offscreen_caret = |block_idx: usize| -> Rect {
+            let clamped = block_idx.min(doc.block_count().saturating_sub(1));
+            let y = (doc.block_y_offset(clamped) + f64::from(top_pad) - effective_scroll) as f32;
+            Rect {
+                x: self.margin_x,
+                y,
+                width: 2.0,
+                height: self.frame_typo.font_size_px * self.frame_typo.line_height_mult,
+            }
+        };
+        Some(super::SelectionHandleEndpoints {
+            start_caret: self
+                .selection_start_caret
+                .unwrap_or_else(|| offscreen_caret(sel.start.block)),
+            end_caret: self
+                .selection_end_caret
+                .unwrap_or_else(|| offscreen_caret(sel.end.block)),
+        })
     }
 
     pub(super) fn emit_touch_selection_handles(

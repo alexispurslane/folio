@@ -146,23 +146,22 @@ impl FolioApp {
             Message::ToggleConvertToMetadataChoice => self.toggle_convert_to_metadata_choice(),
             Message::SubmitConvertToMetadataChoice => self.submit_convert_to_metadata_choice(),
             Message::ToggleDualDialogue(block_idx) => self.handle_toggle_dual_dialogue(block_idx),
+            Message::BlockMenuCopy(pane_id, block_idx) => self.handle_block_menu_copy(pane_id, block_idx),
             Message::BlockMenuDuplicate(pane_id, block_idx) => {
                 self.overlay.close_block_menu();
                 let focus_task = self.focus_editor();
-                let op_task =
-                    self.apply_block_menu_op(pane_id, block_idx, false, |doc, targets, cur| {
-                        doc.duplicate_blocks(targets, cur).new_cursor
-                    });
+                let op_task = self.apply_block_menu_op(pane_id, block_idx, false, |doc, targets, cur| {
+                    doc.duplicate_blocks(targets, cur).new_cursor
+                });
                 Task::batch([focus_task, op_task])
             }
             Message::BlockMenuDelete(pane_id, block_idx) => {
                 self.overlay.close_block_menu();
                 self.clear_block_hover();
                 let focus_task = self.focus_editor();
-                let op_task =
-                    self.apply_block_menu_op(pane_id, block_idx, true, |doc, targets, cur| {
-                        doc.delete_blocks(targets, cur).new_cursor
-                    });
+                let op_task = self.apply_block_menu_op(pane_id, block_idx, true, |doc, targets, cur| {
+                    doc.delete_blocks(targets, cur).new_cursor
+                });
                 Task::batch([focus_task, op_task])
             }
             _ => Task::none(),
@@ -576,7 +575,7 @@ impl FolioApp {
 
     /// Focuses a popover filter input on desktop pointers, while leaving it unfocused on touch
     /// screens and mobile targets so the soft keyboard does not cover newly opened popovers.
-    fn focus_popup_input_for_pointer(&mut self, id: &'static str) -> Task<Message> {
+    pub(super) fn focus_popup_input_for_pointer(&mut self, id: &'static str) -> Task<Message> {
         if self.input.last_input_was_touch || crate::platform::uses_virtual_ime() {
             Task::none()
         } else {
@@ -624,6 +623,7 @@ impl FolioApp {
             anchor_x,
             anchor_y,
             start_window_y: start_wy,
+            grab_offset_y: None,
             moved: false,
             drop_idx: block_idx,
             drop_indicator: None,
@@ -691,6 +691,7 @@ impl FolioApp {
                 && !drag.moved
             {
                 drag.start_window_y = Some(window_y);
+                drag.grab_offset_y = None;
             }
         }
         let threshold = if from_touch || self.input.last_input_was_touch {
@@ -716,52 +717,78 @@ impl FolioApp {
                 return;
             };
             let local_y = window_y - tab.canvas_origin_y;
+            let grab_offset_y = *drag.grab_offset_y.get_or_insert_with(|| {
+                let start_local_y = start_y - tab.canvas_origin_y;
+                let from_rect = tab
+                    .visible_blocks
+                    .iter()
+                    .copied()
+                    .find(|br| br.block_idx == drag.from_block);
+                compute_drag_grab_offset_y(start_local_y, from_rect)
+            });
+            let effective_local_y = local_y - grab_offset_y;
             let vp_h = tab.last_viewport_height.max(120.0);
             let drag_indices = block_drag_indices(tab, drag.from_block);
-            let (total_blocks, max_scroll, invalid, source_spans, total_ghost_h, drop_idx, drop_y) = {
+            let (max_scroll, invalid, source_spans, total_ghost_h, resolved) = {
                 let total_blocks = tab.doc.read(DocumentBuffer::block_count);
-                let (drop_idx, drop_y) = tab.compute_block_drop_target(local_y, total_blocks);
-                let (max_scroll, invalid, spans, total_h) = tab.doc.read(|buf| {
+                let (raw_drop_idx, raw_drop_y) =
+                    tab.compute_block_drop_target(effective_local_y, total_blocks);
+                let first_drag_idx = drag_indices.iter().copied().min();
+                let (max_scroll, spans, total_h, home_top_y) = tab.doc.read(|buf| {
                     let max_s = (buf.total_height() - f64::from(vp_h) + 200.0).max(0.0);
-                    let invalid = super::transclusion_ops::is_drop_gap_invalid_for_drag(
+                    let (spans, total_h) = compute_drag_source_spans(buf, &drag_indices);
+                    let home_top = resolve_drag_home_top_y(tab, buf, first_drag_idx);
+                    (max_s, spans, total_h, home_top)
+                });
+                let resolved = crate::motion::canonicalize_drag_drop_target(
+                    &drag_indices,
+                    raw_drop_idx,
+                    raw_drop_y,
+                    home_top_y,
+                );
+                let invalid = tab.doc.read(|buf| {
+                    super::transclusion_ops::is_drop_gap_invalid_for_drag(
                         buf,
                         &drag_indices,
-                        drop_idx,
-                    );
-                    let (spans, total_h) = compute_drag_source_spans(buf, &drag_indices);
-                    (max_s, invalid, spans, total_h)
+                        resolved.drop_idx,
+                    )
                 });
-                (total_blocks, max_scroll, invalid, spans, total_h, drop_idx, drop_y)
+                (max_scroll, invalid, spans, total_h, resolved)
             };
-            let _ = total_blocks;
             const EDGE_BAND: f32 = 44.0;
             if max_scroll > 0.0 {
-                if local_y < EDGE_BAND && tab.scroll_y > 0.0 {
+                if local_y < EDGE_BAND && window_y < start_y && tab.scroll_y > 0.0 {
                     let t = ((EDGE_BAND - local_y) / EDGE_BAND).clamp(0.15, 1.0);
                     tab.scroll_y = (tab.scroll_y - f64::from(14.0 * t)).max(0.0);
-                } else if local_y > vp_h - EDGE_BAND && tab.scroll_y < max_scroll {
+                } else if local_y > vp_h - EDGE_BAND
+                    && window_y > start_y
+                    && tab.scroll_y < max_scroll
+                {
                     let t = ((local_y - (vp_h - EDGE_BAND)) / EDGE_BAND).clamp(0.15, 1.0);
                     tab.scroll_y = (tab.scroll_y + f64::from(14.0 * t)).min(max_scroll);
                 }
             }
-            drag.drop_idx = drop_idx;
+            drag.drop_idx = resolved.drop_idx;
             drag.drop_indicator = Some(crate::render_list::DropIndicator {
-                y: drop_y,
+                y: resolved.drop_y,
                 invalid,
             });
             (
                 drag.pane_id.0,
                 source_spans,
-                (!invalid).then_some((drop_idx, drop_y)),
+                (!invalid).then_some((resolved.drop_idx, resolved.drop_y)),
                 total_ghost_h,
+                resolved.is_home_slot,
             )
         };
-        self.motion.sync_block_drag_parting(
-            drag_snapshot.0,
-            &drag_snapshot.1,
-            drag_snapshot.2,
-            drag_snapshot.3,
-        );
+        self.motion
+            .sync_block_drag_parting_target(crate::motion::BlockDragPartingSync {
+                pane_id: drag_snapshot.0,
+                source_spans: &drag_snapshot.1,
+                drop_target: drag_snapshot.2,
+                total_ghost_height_px: drag_snapshot.3,
+                is_home_slot: drag_snapshot.4,
+            });
     }
 
     fn handle_block_drag_release(&mut self) -> Task<Message> {
@@ -834,6 +861,40 @@ impl FolioApp {
                 crate::render_list::FlashKind::ActionChange,
             );
             self.mark_document_dirty(tab_entry.doc_id);
+        }
+        focus_task
+    }
+
+    fn handle_block_menu_copy(&mut self, pane_id: PaneId, block_idx: usize) -> Task<Message> {
+        self.overlay.close_block_menu();
+        let focus_task = self.focus_editor();
+        let Some(tab_id) = self.workspace.active_tab_of(pane_id).map(|e| e.tab_id) else {
+            return focus_task;
+        };
+        let copied = self.tab_models.get_mut(&tab_id).and_then(|tab| {
+            let targets: Vec<usize> = if tab.selected_blocks.is_empty() {
+                vec![block_idx]
+            } else {
+                tab.selected_blocks.iter().copied().collect()
+            };
+            let md = tab
+                .doc
+                .read(|doc| crate::doc_widget::selected_blocks_to_markdown(doc, &targets));
+            tab.selected_blocks.clear();
+            if md.is_empty() {
+                None
+            } else {
+                tab.session.kill_ring.push(md.clone(), false, false);
+                Some((md, targets.len()))
+            }
+        });
+        if let Some((md, count)) = copied {
+            self.status_toast = if count == 1 {
+                "Copied block".into()
+            } else {
+                format!("Copied {count} blocks")
+            };
+            return Task::batch([focus_task, clipboard::write(md)]);
         }
         focus_task
     }
@@ -1025,6 +1086,34 @@ impl FolioApp {
         }
         Task::none()
     }
+}
+
+fn resolve_drag_home_top_y(
+    tab: &crate::doc_widget::LiveTabModel,
+    buf: &DocumentBuffer,
+    first_drag_idx: Option<usize>,
+) -> Option<f32> {
+    let first = first_drag_idx?;
+    if let Some(br) = tab.visible_blocks.iter().find(|br| br.block_idx == first) {
+        return Some(br.y);
+    }
+    (first < buf.block_count()).then(|| {
+        (buf.block_y_offset(first)
+            + f64::from(crate::render_list::DOCUMENT_TOP_PADDING_PX)
+            - tab.scroll_y) as f32
+    })
+}
+
+fn compute_drag_grab_offset_y(
+    start_local_y: f32,
+    from_block_rect: Option<crate::render_list::VisibleBlockRect>,
+) -> f32 {
+    let Some(br) = from_block_rect else {
+        return 0.0;
+    };
+    let lo = br.y + 4.0;
+    let hi = (br.y + br.height - 4.0).max(lo);
+    start_local_y - start_local_y.clamp(lo, hi)
 }
 
 fn block_drag_indices(tab: &crate::doc_widget::LiveTabModel, from_block: usize) -> Vec<usize> {
