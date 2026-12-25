@@ -328,10 +328,7 @@ fn write_fdx_paragraph(
     out.push_str("\">\n");
 
     let raw_text = block.data.editable_text();
-    let single_line = crate::document::collapse_line_breaks_to_space(&raw_text);
-    let stripped = strip_entity_tags_to_display(&single_line);
-    let text = strip_illegal_xml10_chars(&stripped);
-    let runs = parse_inline_style_runs(&text);
+    let runs = export_fdx_runs_for_block_text(&raw_text);
     if runs.is_empty() {
         out.push_str(indent);
         out.push_str("  <Text></Text>\n");
@@ -482,9 +479,17 @@ fn import_dual_dialogue(dual_el: &XmlElement, blocks: &mut Vec<AnnotatedBlock>) 
     }
 }
 
+fn export_fdx_runs_for_block_text(raw_text: &str) -> Vec<StyledTextRun> {
+    let single_line = crate::document::collapse_line_breaks_to_space(raw_text);
+    let stripped = strip_entity_tags_to_display(&single_line);
+    let text = strip_illegal_xml10_chars(&stripped);
+    parse_inline_style_runs(&text)
+}
+
 fn import_paragraph(p: &XmlElement, dual: bool) -> AnnotatedBlock {
     let kind = parse_fdx_paragraph_type(p.attr("Type"));
     let mut text = String::new();
+    let mut raw_runs: Vec<StyledTextRun> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
 
     for child in &p.children {
@@ -495,6 +500,9 @@ fn import_paragraph(p: &XmlElement, dual: bool) -> AnnotatedBlock {
             let run_text = collect_element_text(el);
             let style = el.attr("Style").unwrap_or("");
             append_styled_markdown(&run_text, style, &mut text);
+            let single_line = crate::document::collapse_line_breaks_to_space(&run_text);
+            let norm_run = strip_illegal_xml10_chars(&single_line);
+            push_styled_run(&mut raw_runs, &norm_run, StyleMask::from_fdx_attr(style));
         } else if el.name.eq_ignore_ascii_case("ScriptNote") {
             let note_text = collect_plain_text(el);
             let trimmed = note_text.trim();
@@ -502,6 +510,11 @@ fn import_paragraph(p: &XmlElement, dual: bool) -> AnnotatedBlock {
                 notes.push(trimmed.to_owned());
             }
         }
+    }
+
+    let expected_runs = canonicalize_styled_runs(raw_runs);
+    if export_fdx_runs_for_block_text(&text) != expected_runs {
+        text = format_escaped_fdx_runs(&expected_runs);
     }
 
     let data = if dual && kind == ScriptElementKind::Character {
@@ -660,6 +673,88 @@ fn canonicalize_styled_runs(runs: Vec<StyledTextRun>) -> Vec<StyledTextRun> {
     out
 }
 
+#[inline]
+fn is_fdx_escapable(byte: u8) -> bool {
+    matches!(byte, b'\\' | b'*' | b'_' | b'<' | b'[' | b'`')
+}
+
+fn is_escaped_at(input: &str, byte_idx: usize) -> bool {
+    let bytes = input.as_bytes();
+    let mut backslashes = 0usize;
+    let mut k = byte_idx;
+    while k > 0 && bytes[k - 1] == b'\\' {
+        backslashes += 1;
+        k -= 1;
+    }
+    backslashes % 2 == 1
+}
+
+fn push_escaped_fdx_text(raw: &str, out: &mut String) {
+    for ch in raw.chars() {
+        if ch.is_ascii() && is_fdx_escapable(ch as u8) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+}
+
+fn unescape_fdx_plain(raw: &str) -> std::borrow::Cow<'_, str> {
+    if !raw.contains('\\') {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    let mut changed = false;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && bytes.get(i + 1).copied().is_some_and(is_fdx_escapable) {
+            out.push(bytes[i + 1] as char);
+            i += 2;
+            changed = true;
+            continue;
+        }
+        let ch = raw[i..].chars().next().expect("valid UTF-8 slice");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    if changed {
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    }
+}
+
+fn format_escaped_fdx_runs(runs: &[StyledTextRun]) -> String {
+    let mut out = String::new();
+    for run in runs {
+        let mask = run.style;
+        if mask.is_empty() {
+            push_escaped_fdx_text(&run.text, &mut out);
+            continue;
+        }
+        if mask.contains(STYLE_UNDERLINE) {
+            out.push_str("<u>");
+        }
+        if mask.contains(STYLE_BOLD) {
+            out.push_str("**");
+        }
+        if mask.contains(STYLE_ITALIC) {
+            out.push('*');
+        }
+        push_escaped_fdx_text(&run.text, &mut out);
+        if mask.contains(STYLE_ITALIC) {
+            out.push('*');
+        }
+        if mask.contains(STYLE_BOLD) {
+            out.push_str("**");
+        }
+        if mask.contains(STYLE_UNDERLINE) {
+            out.push_str("</u>");
+        }
+    }
+    out
+}
+
 fn parse_styled_segment(input: &str, active: StyleMask, runs: &mut Vec<StyledTextRun>) {
     let mut plain_start = 0usize;
     let mut i = 0usize;
@@ -667,16 +762,16 @@ fn parse_styled_segment(input: &str, active: StyleMask, runs: &mut Vec<StyledTex
     let mut cursors = FdxStyleCursors::default();
 
     while i < bytes.len() {
+        if bytes[i] == b'\\' && bytes.get(i + 1).copied().is_some_and(is_fdx_escapable) {
+            i += 2;
+            continue;
+        }
         if let Some((next_i, inner, added)) = try_match_inline_style(input, i, &mut cursors) {
             if plain_start < i {
-                push_styled_run(runs, &input[plain_start..i], active);
+                let unescaped = unescape_fdx_plain(&input[plain_start..i]);
+                push_styled_run(runs, &unescaped, active);
             }
-            let next_style = active.with(added);
-            if next_style != active {
-                parse_styled_segment(&input[inner], next_style, runs);
-            } else {
-                push_styled_run(runs, &input[inner], next_style);
-            }
+            parse_styled_segment(&input[inner], active.with(added), runs);
             i = next_i;
             plain_start = i;
             continue;
@@ -685,7 +780,8 @@ fn parse_styled_segment(input: &str, active: StyleMask, runs: &mut Vec<StyledTex
     }
 
     if plain_start < input.len() {
-        push_styled_run(runs, &input[plain_start..], active);
+        let unescaped = unescape_fdx_plain(&input[plain_start..]);
+        push_styled_run(runs, &unescaped, active);
     }
 }
 
@@ -731,6 +827,10 @@ fn find_closing_star(input: &str, from: usize, marker: &str) -> Option<usize> {
     let mut pos = from;
     while let Some(rel) = input[pos..].find(marker) {
         let idx = pos + rel;
+        if is_escaped_at(input, idx) {
+            pos = idx + 1;
+            continue;
+        }
         let prev_ok = input[..idx]
             .chars()
             .next_back()
@@ -738,7 +838,7 @@ fn find_closing_star(input: &str, from: usize, marker: &str) -> Option<usize> {
         if prev_ok {
             return Some(idx);
         }
-        pos = idx + marker.len();
+        pos = idx + 1;
     }
     None
 }
@@ -793,10 +893,17 @@ fn find_closing_underscore(input: &str, from: usize) -> Option<usize> {
     let mut pos = from;
     while let Some(rel) = input[pos..].find('_') {
         let idx = pos + rel;
+        if is_escaped_at(input, idx) {
+            pos = idx + 1;
+            continue;
+        }
+        let prev_unescaped_under =
+            idx > 0 && input.as_bytes()[idx - 1] == b'_' && !is_escaped_at(input, idx - 1);
         let prev_ok = input[..idx]
             .chars()
             .next_back()
-            .is_some_and(|c| !c.is_whitespace() && c != '_');
+            .is_some_and(|c| !c.is_whitespace())
+            && !prev_unescaped_under;
         let next_ok = input[idx + 1..]
             .chars()
             .next()
@@ -816,10 +923,13 @@ fn try_match_underscore_style(
     cursors: &mut FdxStyleCursors,
 ) -> Option<(usize, std::ops::Range<usize>, u8)> {
     let after = rest.strip_prefix('_')?;
+    let prev_unescaped_under =
+        i > 0 && input.as_bytes()[i - 1] == b'_' && !is_escaped_at(input, i - 1);
     let prev_ok = input[..i]
         .chars()
         .next_back()
-        .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+        .is_none_or(|c| !c.is_alphanumeric())
+        && !prev_unescaped_under;
     if !prev_ok || after.starts_with('_') || after.starts_with(char::is_whitespace) {
         return None;
     }
@@ -832,9 +942,36 @@ fn try_match_underscore_style(
     }
     let has_lt = cursors
         .lt
-        .next_from(start, |s| input[s..].find('<').map(|r| s + r))
+        .next_from(start, |s| find_unescaped_byte_from(input, s, b'<'))
         .is_some_and(|p| p < end);
     (!has_lt).then_some((end + 1, start..end, STYLE_UNDERLINE))
+}
+
+fn find_unescaped_byte_from(input: &str, from: usize, needle: u8) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut pos = from;
+    while pos < bytes.len() {
+        let rel = bytes[pos..].iter().position(|&b| b == needle)?;
+        let idx = pos + rel;
+        if !is_escaped_at(input, idx) {
+            return Some(idx);
+        }
+        pos = idx + 1;
+    }
+    None
+}
+
+fn find_unescaped_u_tag(input: &str, from: usize, tag: &[u8]) -> Option<usize> {
+    use crate::markdown::inlines::find_ascii_ci_from;
+
+    let mut pos = from;
+    while let Some(idx) = find_ascii_ci_from(input, pos, tag) {
+        if !is_escaped_at(input, idx) {
+            return Some(idx);
+        }
+        pos = idx + 1;
+    }
+    None
 }
 
 fn try_match_u_tag_style(
@@ -842,18 +979,16 @@ fn try_match_u_tag_style(
     i: usize,
     cursors: &mut FdxStyleCursors,
 ) -> Option<(usize, std::ops::Range<usize>, u8)> {
-    use crate::markdown::inlines::find_ascii_ci_from;
-
     let start = i + 3;
     let end = cursors
         .close_u
-        .next_from(start, |s| find_ascii_ci_from(input, s, b"</u>"))?;
+        .next_from(start, |s| find_unescaped_u_tag(input, s, b"</u>"))?;
     if end <= start {
         return None;
     }
     let nested_open = cursors
         .open_u
-        .next_from(start, |s| find_ascii_ci_from(input, s, b"<u>"))
+        .next_from(start, |s| find_unescaped_u_tag(input, s, b"<u>"))
         .is_some_and(|p| p < end);
     (!nested_open).then_some((end + 4, start..end, STYLE_UNDERLINE))
 }

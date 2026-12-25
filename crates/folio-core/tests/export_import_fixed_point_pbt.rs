@@ -1628,6 +1628,36 @@ fn regression_fdx_illegal_xml_vertical_tab_reaches_one_step_fixed_point() {
 }
 
 #[test]
+fn regression_fdx_adversarial_delimiter_and_nested_underline_fixed_point() {
+    for sample in [
+        "**_a_*",
+        "_<u>*y*</u>_",
+        "***a**",
+        r"\*hello\*",
+        r"\[\[Tag]] *ok*",
+        "*a\\**",
+    ] {
+        let doc = DocumentBuffer::from_blocks(vec![BlockData::script(
+            ScriptElementKind::SceneHeading,
+            sample,
+        )]);
+        let export_1 = export_fdx(&doc, false);
+        let import_1 = import_fdx(&export_1).expect("first FDX import");
+        let export_2 = export_fdx(&import_1, false);
+        let import_2 = import_fdx(&export_2).expect("second FDX import");
+        assert_eq!(
+            export_2, export_1,
+            "FDX export -> import -> export failed 1-step fixed point for {sample:?}"
+        );
+        assert_eq!(
+            canonicalize(&import_2),
+            canonicalize(&import_1),
+            "FDX second import drifted for {sample:?}"
+        );
+    }
+}
+
+#[test]
 fn markdown_uses_visible_commonmark_escaping_for_sigils() {
     // 1. Normal portable blocks emit standard Markdown with zero escaping and zero raw comments.
     let clean_doc = DocumentBuffer::from_blocks(vec![
