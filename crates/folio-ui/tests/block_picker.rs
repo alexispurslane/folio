@@ -297,7 +297,11 @@ fn insert_picker_groups_headings_and_alerts_into_in_place_dropdowns_while_search
         // Open Alert dropdown, press Escape -> closes only Alert dropdown, Insert Picker stays open.
         sim.click(iced_test::selector::id("block-picker-group-alert"))
             .expect("open Alert dropdown");
-        assert!(sim.find("▴").is_ok(), "Alert dropdown must morph in place");
+        assert!(
+            sim.find(iced_test::selector::id(folio_ui::POPOVER_OPEN_HEADER_ID))
+                .is_ok(),
+            "Alert dropdown must morph in place"
+        );
         assert!(sim.find("Warning").is_ok());
         let esc = iced::Event::Keyboard(keyboard::Event::KeyPressed {
             key: Key::Named(keyboard::key::Named::Escape),
@@ -309,7 +313,11 @@ fn insert_picker_groups_headings_and_alerts_into_in_place_dropdowns_while_search
             repeat: false,
         });
         let _ = sim.simulate([esc]);
-        assert!(sim.find("▴").is_err(), "first Escape must close Alert sub-dropdown");
+        assert!(
+            sim.find(iced_test::selector::id(folio_ui::POPOVER_OPEN_HEADER_ID))
+                .is_err(),
+            "first Escape must close Alert sub-dropdown"
+        );
         assert!(sim.find("Insert block").is_ok(), "Insert Picker must stay open");
 
         // Re-open Alert dropdown and pick Warning.
@@ -393,7 +401,8 @@ fn turn_into_block_menu_groups_headings_and_alerts_and_marks_active_variant() {
         sim.click(iced_test::selector::id("block-picker-group-heading"))
             .expect("open Turn Into Heading dropdown");
         assert!(
-            sim.find("✓").is_ok(),
+            sim.find(iced_test::selector::id(folio_ui::POPOVER_SELECTED_CHECK_ID))
+                .is_ok(),
             "active Heading 2 variant must show a checkmark inside Heading dropdown"
         );
         sim.click("Heading 4").expect("convert block 0 to Heading 4");

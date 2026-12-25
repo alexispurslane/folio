@@ -329,7 +329,7 @@ fn adaptive_metadata_card_sections_heights_and_prose_toggle_work_without_hiding_
         );
         assert!(sim.find(iced_test::selector::id(METADATA_FIELD_AFFILIATION_ID)).is_ok());
         assert!(sim.find(iced_test::selector::id(METADATA_FIELD_CREDIT_ID)).is_err());
-        assert!(sim.find("Show title page fields ▾").is_ok());
+        assert!(sim.find("Show title page fields").is_ok());
         sim.click(iced_test::selector::id(METADATA_TOGGLE_SECONDARY_ID))
             .expect("click Show title page fields");
         sim.into_messages().collect()
@@ -345,7 +345,7 @@ fn adaptive_metadata_card_sections_heights_and_prose_toggle_work_without_hiding_
     assert!(sim_expanded.find(iced_test::selector::id(METADATA_FIELD_CREDIT_ID)).is_ok());
     assert!(sim_expanded.find(iced_test::selector::id(METADATA_FIELD_DRAFT_ID)).is_ok());
     assert!(sim_expanded.find(iced_test::selector::id(METADATA_FIELD_CONTACT_ID)).is_ok());
-    assert!(sim_expanded.find("Hide title page fields ▴").is_ok());
+    assert!(sim_expanded.find("Hide title page fields").is_ok());
 }
 
 #[test]

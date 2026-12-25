@@ -61,7 +61,8 @@ pub use match_review::{
     view_match_review_panel,
 };
 pub use popover_dropdown::{
-    PopoverDropdown, PopoverOption, PopoverTriggerConfig, PopoverTriggerStyle, clamp_popover_rect,
+    POPOVER_CHEVRON_DOWN_ID, POPOVER_OPEN_HEADER_ID, POPOVER_SELECTED_CHECK_ID, PopoverDropdown,
+    PopoverOption, PopoverTriggerConfig, PopoverTriggerStyle, clamp_popover_rect,
     open_popover_dropdown, step_dropdown_index,
 };
 pub use responsive::{ChromeTier, OverlayDrawerSide, ResponsiveMetrics, SidebarPlacement};

@@ -369,6 +369,10 @@ impl FolioApp {
     }
 
     pub(super) fn view_window_controls(&self) -> Element<'_, Message> {
+        self.view_window_controls_with_mode(false)
+    }
+
+    pub(super) fn view_window_controls_with_mode(&self, close_only: bool) -> Element<'_, Message> {
         if crate::platform::is_web_platform() {
             return space::horizontal()
                 .width(Length::Shrink)
@@ -383,6 +387,29 @@ impl FolioApp {
         } else {
             icons::WIN_MAXIMIZE_SVG
         };
+        let close_btn = button(icons::icon_svg(icons::CLOSE_SVG, 14.0, icon_col))
+            .padding([6, 7])
+            .style(move |_, status| {
+                let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                button::Style {
+                    background: if hovered {
+                        Some(Background::Color(kit::rgba_alpha(p.spell_error, 0.18)))
+                    } else {
+                        None
+                    },
+                    text_color: kit::rgba(if hovered { p.spell_error } else { p.muted_ink }),
+                    border: Border {
+                        radius: 6.0.into(),
+                        ..Border::default()
+                    },
+                    ..button::Style::default()
+                }
+            })
+            .on_press(Message::WindowClose);
+        let close_btn = kit::with_id("window-close-btn", close_btn);
+        if close_only {
+            return row![close_btn].align_y(Alignment::Center).into();
+        }
         let min_btn = button(icons::icon_svg(icons::WIN_MINIMIZE_SVG, 14.0, icon_col))
             .padding([6, 7])
             .style(move |_, status| kit::chrome_toggle_style(false, status, p))
@@ -391,26 +418,6 @@ impl FolioApp {
             .padding([6, 7])
             .style(move |_, status| kit::chrome_toggle_style(false, status, p))
             .on_press(Message::WindowToggleMaximize);
-        let close_btn = button(icons::icon_svg(icons::CLOSE_SVG, 14.0, icon_col))
-        .padding([6, 7])
-        .style(move |_, status| {
-            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            button::Style {
-                background: if hovered {
-                    Some(Background::Color(kit::rgba_alpha(p.spell_error, 0.18)))
-                } else {
-                    None
-                },
-                text_color: kit::rgba(if hovered { p.spell_error } else { p.muted_ink }),
-                border: Border {
-                    radius: 6.0.into(),
-                    ..Border::default()
-                },
-                ..button::Style::default()
-            }
-        })
-        .on_press(Message::WindowClose);
-
         row![min_btn, max_btn, close_btn]
             .spacing(2)
             .align_y(Alignment::Center)
@@ -425,13 +432,14 @@ impl FolioApp {
     ) -> Element<'_, Message> {
         let p = self.settings.theme.palette();
         let resp = self.responsive_metrics();
-        let compact = resp.is_compact_width();
+        let compact = resp.is_compact_center_titlebar();
+        let narrow_center = resp.is_narrow_center_titlebar();
         let icon_pad: [u16; 2] = if compact { [9, 6] } else { [6, 7] };
         let veil = self.motion.focus_veil.value();
         let is_dragging = self.drag.is_tab();
         let file_menu_open = self.overlay.is_file_menu();
 
-        let spacing = if resp.is_phone_width() {
+        let spacing = if narrow_center {
             2
         } else if compact {
             4
@@ -494,8 +502,25 @@ impl FolioApp {
         if let Some((pane_id, tabs, active_tab)) = self.workspace.focused_leaf() {
             if single_pane && tabs.len() == 1 && !is_dragging {
                 let entry = &tabs[0];
+                let right_docked_open = self.settings.panels.right_panel_open
+                    && resp.right_sidebar_placement == SidebarPlacement::Docked;
+                let win_controls_px = if crate::platform::is_web_platform() || right_docked_open {
+                    0.0
+                } else if resp.center_editor_width < 420.0 {
+                    30.0
+                } else {
+                    88.0
+                };
+                let chrome_reserved_px = if compact { 164.0 } else { 220.0 } + win_controls_px;
+                let avail_title_px = (resp.center_editor_width - chrome_reserved_px).max(48.0);
+                let max_title_chars = ((avail_title_px / 7.2).floor() as usize).max(6);
+                let display_title = if compact {
+                    truncate(&entry.title, max_title_chars)
+                } else {
+                    entry.title.clone()
+                };
                 let mut title_row = row![
-                    text(entry.title.clone())
+                    text(display_title)
                         .size(12.5)
                         .wrapping(text::Wrapping::None)
                         .color(kit::rgba_alpha(p.ink, veil)),
@@ -572,7 +597,8 @@ impl FolioApp {
         veil: f32,
     ) -> iced::widget::Row<'a, Message> {
         let resp = self.responsive_metrics();
-        let compact = resp.is_compact_width();
+        let compact = resp.is_compact_center_titlebar();
+        let narrow_center = resp.is_narrow_center_titlebar();
         let icon_pad: [u16; 2] = if compact { [9, 6] } else { [6, 7] };
 
         if compact {
@@ -617,7 +643,7 @@ impl FolioApp {
             bar = bar.push(kit::with_id(TITLEBAR_PUBLISH_ID, publish_btn));
         }
 
-        if !resp.is_phone_width() {
+        if !narrow_center {
             let workbench_active =
                 self.settings.panels.outline_open || self.settings.panels.right_panel_open;
             let wb_fg = kit::rgba_alpha(if workbench_active { p.accent } else { p.muted_ink }, veil);
@@ -674,7 +700,9 @@ impl FolioApp {
                 if !compact {
                     bar = bar.push(space::horizontal().width(Length::Fixed(4.0)));
                 }
-                bar = bar.push(self.view_window_controls());
+                bar = bar.push(self.view_window_controls_with_mode(
+                    resp.center_editor_width < 420.0,
+                ));
             }
         }
         bar
@@ -919,18 +947,8 @@ impl FolioApp {
         let page_label = if pages == 1 { "page" } else { "pages" };
 
         let resp = self.responsive_metrics();
-        let metrics = match resp.chrome_tier {
-            ChromeTier::Full => format!(
-                "{percent}%  ·  {words} {word_label}  ·  {paragraphs} {para_label}  ·  {pages} {page_label}  ·  {read_mins} min read  ·  {today} typed today"
-            ),
-            ChromeTier::Medium => {
-                format!("{percent}%  ·  {words} {word_label}  ·  {read_mins} min read")
-            }
-            ChromeTier::Compact => format!("{words} {word_label}  ·  {percent}%"),
-        };
-
         let transient_cap = if resp.chrome_tier == ChromeTier::Compact {
-            28
+            (((resp.window_size.width - 176.0) / 6.8).floor() as usize).clamp(10, 28)
         } else {
             72
         };
@@ -956,6 +974,22 @@ impl FolioApp {
             (truncate(target, transient_cap), true)
         } else {
             (truncate(&self.status_toast, transient_cap), false)
+        };
+
+        let metrics = match resp.chrome_tier {
+            ChromeTier::Full => format!(
+                "{percent}%  ·  {words} {word_label}  ·  {paragraphs} {para_label}  ·  {pages} {page_label}  ·  {read_mins} min read  ·  {today} typed today"
+            ),
+            ChromeTier::Medium => {
+                format!("{percent}%  ·  {words} {word_label}  ·  {read_mins} min read")
+            }
+            ChromeTier::Compact => {
+                if !transient.is_empty() && resp.window_size.width < 440.0 {
+                    format!("{words}w")
+                } else {
+                    format!("{words} {word_label}  ·  {percent}%")
+                }
+            }
         };
 
         let mut hud = row![

@@ -395,7 +395,9 @@ fn settings_modal_preserves_desktop_740x636_and_adapts_across_phone_and_landscap
         let close_bounds = find_id_bounds(&app, vp, "settings-close");
         assert_bounds_inside_viewport("settings-close", close_bounds, vp);
 
-        for (nav_id, expected_tab) in &nav_ids[..3] {
+        for (nav_id, expected_tab) in &nav_ids {
+            let nav_bounds = find_id_bounds(&app, vp, nav_id);
+            assert_bounds_inside_viewport(nav_id, nav_bounds, vp);
             let _ = click_id_at(&mut app, vp, nav_id);
             assert_eq!(app.inspect_ui_state().settings_tab, *expected_tab);
         }
@@ -724,4 +726,53 @@ fn wordstar_hud_and_margin_comment_pill_fit_and_activate_on_phone_viewports() {
         before_blocks + 1,
         "clicking wrapped WordStar Duplicate slot on 320 px phone must duplicate the active block"
     );
+}
+
+#[test]
+fn sway_qa_regressions_docked_tablet_titlebar_and_narrow_hud_toast_do_not_clip() {
+    use folio_ui::app::STATUS_AUTOSAVE_INDICATOR_ID;
+
+    let (_dir, mut app) = boot_app_with_text("# Responsive Craft\n\nBody paragraph.");
+    app.set_motion_instant_mode(true);
+
+    // 1. Given a 768x960 tablet viewport with Left Outline docked (center_editor_width = 444 px)
+    let vp_tablet = Size::new(768.0, 960.0);
+    resize_app(&mut app, vp_tablet);
+    let _ = app.update(Message::SelectLeftDrawer(LeftDrawer::Outline));
+
+    // Then the center titlebar switches to compact controls and keeps Settings, Right Panel,
+    // and Window Close buttons completely inside [0..768, 0..960].
+    for id in [
+        "titlebar-toggle-settings",
+        "titlebar-toggle-right-panel",
+        "window-close-btn",
+    ] {
+        let b = find_id_bounds(&app, vp_tablet, id);
+        assert_bounds_inside_viewport(id, b, vp_tablet);
+    }
+
+    // 2. Given a 320x568 phone viewport with status bar visible, Autosaved active document,
+    // and a long transient toast simultaneously
+    let _ = app.update(Message::ToggleOutline);
+    let _ = app.update(Message::SetShowStatusBar(true));
+    let _ = app.update(Message::SetHideStatusBarInFocus(false));
+    app.set_autosave_clock_ms(Some(1_000_000));
+    let _ = app.apply_platform_surrounding_edits(vec![
+        iced_winit::platform_ime::SurroundingEdit::Replace {
+            delete_before_chars: 0,
+            delete_after_chars: 0,
+            text: "!".into(),
+        },
+    ]);
+    app.advance_autosave_clock_ms(1000);
+    app.flush_autosave_worker_sync();
+    let missing_long = _dir
+        .path()
+        .join("missing-very-long-recovered-manuscript-draft-chapter-one.md");
+    let _ = app.update(Message::OpenRecentFile(missing_long));
+    resize_app(&mut app, VP_SMALL_PHONE);
+
+    // Then the right-hand Autosaved indicator stays completely inside [0..320, 0..568].
+    let autosave_bounds = find_id_bounds(&app, VP_SMALL_PHONE, STATUS_AUTOSAVE_INDICATOR_ID);
+    assert_bounds_inside_viewport(STATUS_AUTOSAVE_INDICATOR_ID, autosave_bounds, VP_SMALL_PHONE);
 }

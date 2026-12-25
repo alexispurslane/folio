@@ -522,12 +522,18 @@ fn select_dropdown_option_through_view(
             .click(iced_test::selector::id(dropdown_id.to_owned()))
             .unwrap_or_else(|e| panic!("open dropdown {dropdown_id:?} failed: {e:?}"))
             .bounds();
-        let needle = if already_selected { "✓" } else { option_label };
-        let option_bounds = sim
-            .find(DropdownOptionSelector::control(needle, trigger))
-            .unwrap_or_else(|e| {
-                panic!("find option {option_label:?} in {dropdown_id:?} failed: {e:?}")
-            });
+        let option_bounds = if already_selected {
+            sim.find(iced_test::selector::id(folio_ui::POPOVER_SELECTED_CHECK_ID))
+                .unwrap_or_else(|e| {
+                    panic!("find selected checkmark in {dropdown_id:?} failed: {e:?}")
+                })
+                .bounds()
+        } else {
+            sim.find(DropdownOptionSelector::control(option_label, trigger))
+                .unwrap_or_else(|e| {
+                    panic!("find option {option_label:?} in {dropdown_id:?} failed: {e:?}")
+                })
+        };
         sim.point_at(option_bounds.center());
         let _ = sim.simulate(iced_test::simulator::click());
         sim.into_messages().collect()

@@ -136,6 +136,21 @@ impl ResponsiveMetrics {
         self.window_size.width < 680.0
     }
 
+    /// Returns `true` when the center editor titlebar should switch to compact controls
+    /// (either because `window_size.width < 680 px` or because docked sidebars narrowed
+    /// `center_editor_width` below `560 px`, while preserving full desktop controls at
+    /// `1280x800` with both sidebars open where `center_editor_width >= 616 px`).
+    #[must_use]
+    pub const fn is_compact_center_titlebar(&self) -> bool {
+        self.is_compact_width() || self.center_editor_width < 560.0
+    }
+
+    /// Returns `true` when the center editor column (`center_editor_width`) is below `480 px`.
+    #[must_use]
+    pub const fn is_narrow_center_titlebar(&self) -> bool {
+        self.center_editor_width < 480.0
+    }
+
     /// Returns `true` when window width is in the phone range (`< 480 px`).
     #[must_use]
     pub const fn is_phone_width(&self) -> bool {

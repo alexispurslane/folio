@@ -152,8 +152,16 @@ fn dropdown_trigger_morphs_in_place_into_elevated_card_and_selects_option() {
         .expect("find closed trigger")
         .bounds();
     assert!(sim.find("Apple").is_ok(), "closed trigger must show active label");
-    assert!(sim.find("▾").is_ok(), "closed trigger must show downward chevron");
-    assert!(sim.find("▴").is_err(), "closed trigger must not show open upward chevron");
+    assert!(
+        sim.find(iced_test::selector::id(folio_ui::POPOVER_CHEVRON_DOWN_ID))
+            .is_ok(),
+        "closed trigger must show downward chevron"
+    );
+    assert!(
+        sim.find(iced_test::selector::id(folio_ui::POPOVER_OPEN_HEADER_ID))
+            .is_err(),
+        "closed trigger must not show open upward chevron"
+    );
     assert!(sim.find("Cherry").is_err(), "closed dropdown must not expose menu rows");
 
     // Click trigger to morph into the elevated dropdown card.
@@ -161,7 +169,7 @@ fn dropdown_trigger_morphs_in_place_into_elevated_card_and_selects_option() {
         .expect("click dropdown trigger");
 
     let up_chevron = sim
-        .find("▴")
+        .find(iced_test::selector::id(folio_ui::POPOVER_OPEN_HEADER_ID))
         .expect("open dropdown card must render morphing header with upward chevron");
     assert!(
         (up_chevron.bounds().y - trigger_bounds.y).abs() < 20.0,
@@ -170,7 +178,8 @@ fn dropdown_trigger_morphs_in_place_into_elevated_card_and_selects_option() {
         trigger_bounds
     );
     assert!(
-        sim.find("✓").is_ok(),
+        sim.find(iced_test::selector::id(folio_ui::POPOVER_SELECTED_CHECK_ID))
+            .is_ok(),
         "open dropdown must mark the currently selected option with a checkmark"
     );
 
@@ -190,20 +199,28 @@ fn dropdown_header_click_and_outside_click_dismiss_without_emitting_selection() 
         dropdown_harness(Fruit::Banana, 24.0),
     );
 
-    // Open, then click the morphing header ("▴") to close without selecting.
+    // Open, then click the morphing header to close without selecting.
     sim.click(iced_test::selector::id("test-fruit-dropdown"))
         .expect("open dropdown");
-    assert!(sim.find("▴").is_ok());
-    sim.click("▴").expect("click morphing header to close");
     assert!(
-        sim.find("▴").is_err(),
+        sim.find(iced_test::selector::id(folio_ui::POPOVER_OPEN_HEADER_ID))
+            .is_ok()
+    );
+    sim.click(iced_test::selector::id(folio_ui::POPOVER_OPEN_HEADER_ID))
+        .expect("click morphing header to close");
+    assert!(
+        sim.find(iced_test::selector::id(folio_ui::POPOVER_OPEN_HEADER_ID))
+            .is_err(),
         "clicking the morphing header must close the dropdown"
     );
 
     // Re-open, then click far outside the card to dismiss.
     sim.click(iced_test::selector::id("test-fruit-dropdown"))
         .expect("reopen dropdown");
-    assert!(sim.find("▴").is_ok());
+    assert!(
+        sim.find(iced_test::selector::id(folio_ui::POPOVER_OPEN_HEADER_ID))
+            .is_ok()
+    );
     let outside = Point::new(450.0, 350.0);
     sim.point_at(outside);
     let _ = sim.simulate([
@@ -212,7 +229,8 @@ fn dropdown_header_click_and_outside_click_dismiss_without_emitting_selection() 
         Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
     ]);
     assert!(
-        sim.find("▴").is_err(),
+        sim.find(iced_test::selector::id(folio_ui::POPOVER_OPEN_HEADER_ID))
+            .is_err(),
         "clicking outside the dropdown card must dismiss it"
     );
 
@@ -234,10 +252,14 @@ fn dropdown_keyboard_arrows_enter_selects_and_escape_dismisses() {
     // Open, press Escape -> closes without selecting.
     sim.click(iced_test::selector::id("test-fruit-dropdown"))
         .expect("open dropdown");
-    assert!(sim.find("▴").is_ok());
+    assert!(
+        sim.find(iced_test::selector::id(folio_ui::POPOVER_OPEN_HEADER_ID))
+            .is_ok()
+    );
     let _ = sim.simulate([escape_event()]);
     assert!(
-        sim.find("▴").is_err(),
+        sim.find(iced_test::selector::id(folio_ui::POPOVER_OPEN_HEADER_ID))
+            .is_err(),
         "Escape must close the open dropdown"
     );
 
@@ -251,7 +273,8 @@ fn dropdown_keyboard_arrows_enter_selects_and_escape_dismisses() {
         enter_event(),
     ]);
     assert!(
-        sim.find("▴").is_err(),
+        sim.find(iced_test::selector::id(folio_ui::POPOVER_OPEN_HEADER_ID))
+            .is_err(),
         "Enter must close the dropdown after selecting"
     );
 
@@ -300,12 +323,14 @@ fn escape_closes_open_dropdown_inside_settings_without_dismissing_settings_modal
         sim.click("iA Writer Quattro")
             .expect("open Font family dropdown");
         assert!(
-            sim.find("▴").is_ok(),
+            sim.find(iced_test::selector::id(folio_ui::POPOVER_OPEN_HEADER_ID))
+                .is_ok(),
             "Font family dropdown must open as morphing popover"
         );
         let _ = sim.simulate([escape_event()]);
         assert!(
-            sim.find("▴").is_err(),
+            sim.find(iced_test::selector::id(folio_ui::POPOVER_OPEN_HEADER_ID))
+                .is_err(),
             "first Escape must close only the open dropdown"
         );
         sim.into_messages().collect()
@@ -474,7 +499,11 @@ fn ctrl_shift_p_closes_open_inspector_dropdown_and_opens_palette() {
         );
         sim.click(iced_test::selector::id("doc-citation-style-dropdown"))
             .expect("open citation style dropdown");
-        assert!(sim.find("▴").is_ok(), "dropdown must be open before hotkey");
+        assert!(
+            sim.find(iced_test::selector::id(folio_ui::POPOVER_OPEN_HEADER_ID))
+                .is_ok(),
+            "dropdown must be open before hotkey"
+        );
         let ctrl_shift_p = key_press(
             keyboard::Key::Character("p".into()),
             keyboard::key::Code::KeyP,
@@ -482,7 +511,8 @@ fn ctrl_shift_p_closes_open_inspector_dropdown_and_opens_palette() {
         );
         let _ = sim.simulate([ctrl_shift_p]);
         assert!(
-            sim.find("▴").is_err(),
+            sim.find(iced_test::selector::id(folio_ui::POPOVER_OPEN_HEADER_ID))
+                .is_err(),
             "global shortcut must dismiss the open dropdown overlay before opening palette"
         );
         sim.into_messages().collect()
@@ -523,8 +553,14 @@ fn picker_tile_grouped_dropdown_renders_badges_and_emits_selected_variant() {
 
     sim.click(iced_test::selector::id("alert-group-trigger"))
         .expect("open grouped alert dropdown");
-    assert!(sim.find("▴").is_ok());
-    assert!(sim.find("✓").is_ok());
+    assert!(
+        sim.find(iced_test::selector::id(folio_ui::POPOVER_OPEN_HEADER_ID))
+            .is_ok()
+    );
+    assert!(
+        sim.find(iced_test::selector::id(folio_ui::POPOVER_SELECTED_CHECK_ID))
+            .is_ok()
+    );
     sim.click(iced_test::selector::id("opt-note"))
         .expect("select Note variant by option ID");
 
@@ -552,12 +588,17 @@ fn regression_block_menu_heading_dropdown_handles_arrows_and_backspace_without_c
             app.view(),
         );
         sim.click("Heading").expect("open grouped Heading dropdown");
-        assert!(sim.find("▴").is_ok(), "Heading dropdown must be open");
+        assert!(
+            sim.find(iced_test::selector::id(folio_ui::POPOVER_OPEN_HEADER_ID))
+                .is_ok(),
+            "Heading dropdown must be open"
+        );
 
         // ArrowDown must stay inside the open Heading dropdown (not close it via GlobalShortcutOverlay).
         let _ = sim.simulate([arrow_down_event()]);
         assert!(
-            sim.find("▴").is_ok(),
+            sim.find(iced_test::selector::id(folio_ui::POPOVER_OPEN_HEADER_ID))
+                .is_ok(),
             "ArrowDown must move highlight inside open Heading dropdown without closing it"
         );
 
@@ -569,14 +610,16 @@ fn regression_block_menu_heading_dropdown_handles_arrows_and_backspace_without_c
         );
         let _ = sim.simulate([backspace]);
         assert!(
-            sim.find("▴").is_ok(),
+            sim.find(iced_test::selector::id(folio_ui::POPOVER_OPEN_HEADER_ID))
+                .is_ok(),
             "Backspace while Heading dropdown is open must not dismiss it or delete blocks"
         );
 
         // Enter selects the highlighted heading option cleanly.
         let _ = sim.simulate([enter_event()]);
         assert!(
-            sim.find("▴").is_err(),
+            sim.find(iced_test::selector::id(folio_ui::POPOVER_OPEN_HEADER_ID))
+                .is_err(),
             "Enter must select the heading option and close the dropdown"
         );
         sim.into_messages().collect()
@@ -742,7 +785,9 @@ fn popover_dropdown_scrolls_on_keyboard_and_expands_for_long_labels() {
     let trig = sim_narrow
         .find(iced_test::selector::id("narrow-dropdown"))
         .expect("narrow trigger");
-    let chev = sim_narrow.find("▾").expect("trigger chevron");
+    let chev = sim_narrow
+        .find(iced_test::selector::id(folio_ui::POPOVER_CHEVRON_DOWN_ID))
+        .expect("trigger chevron");
     assert!(
         chev.bounds().x + chev.bounds().width <= trig.bounds().x + trig.bounds().width + 1.0,
         "trigger chevron {:?} must not overflow narrow trigger {:?}",
@@ -820,7 +865,12 @@ fn popover_dropdown_focusable_keyboard_reopen_and_closes_on_parent_scroll() {
             .click(iced_test::selector::id("focusable-fruit-dropdown"))
             .expect("focus and open dropdown");
         let _ = sim_kb.simulate([escape_event()]);
-        assert!(sim_kb.find("▴").is_err(), "Escape must close dropdown");
+        assert!(
+            sim_kb
+                .find(iced_test::selector::id(folio_ui::POPOVER_OPEN_HEADER_ID))
+                .is_err(),
+            "Escape must close dropdown"
+        );
         assert_eq!(
             sim_kb.find(FocusableById(Id::new("focusable-fruit-dropdown"))).ok(),
             Some(true),
@@ -828,7 +878,9 @@ fn popover_dropdown_focusable_keyboard_reopen_and_closes_on_parent_scroll() {
         );
         let _ = sim_kb.simulate([space_event.clone()]);
         assert!(
-            sim_kb.find("▴").is_ok(),
+            sim_kb
+                .find(iced_test::selector::id(folio_ui::POPOVER_OPEN_HEADER_ID))
+                .is_ok(),
             "Space on focused closed PopoverDropdown must open its overlay"
         );
         let _ = sim_kb.simulate([arrow_down_event(), enter_event()]);
@@ -854,7 +906,9 @@ fn popover_dropdown_focusable_keyboard_reopen_and_closes_on_parent_scroll() {
             space_event,
         ]);
         assert!(
-            sim_blur.find("▴").is_err(),
+            sim_blur
+                .find(iced_test::selector::id(folio_ui::POPOVER_OPEN_HEADER_ID))
+                .is_err(),
             "clicking outside must blur PopoverDropdown so Space does not reopen it"
         );
     }
@@ -889,13 +943,20 @@ fn popover_dropdown_focusable_keyboard_reopen_and_closes_on_parent_scroll() {
     sim_scroll
         .click(iced_test::selector::id("scrolled-dd"))
         .expect("open dropdown inside scrollable");
-    assert!(sim_scroll.find("▴").is_ok(), "dropdown must be open before parent scroll");
+    assert!(
+        sim_scroll
+            .find(iced_test::selector::id(folio_ui::POPOVER_OPEN_HEADER_ID))
+            .is_ok(),
+        "dropdown must be open before parent scroll"
+    );
     sim_scroll.point_at(Point::new(280.0, 150.0));
     let _ = sim_scroll.simulate([Event::Mouse(mouse::Event::WheelScrolled {
         delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -400.0 },
     })]);
     assert!(
-        sim_scroll.find("▴").is_err(),
+        sim_scroll
+            .find(iced_test::selector::id(folio_ui::POPOVER_OPEN_HEADER_ID))
+            .is_err(),
         "scrolling parent scrollable so trigger leaves viewport must close the floating popover"
     );
 }

@@ -4,7 +4,7 @@
 //! elevated popover card (`p.paper`, `p.border`, drop shadow) whose top header shows the active
 //! label and `▴` in `p.accent` above a hairline and selectable option rows.
 
-use crate::kit;
+use crate::{icons, kit};
 use crate::theme::ThemePalette;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::overlay;
@@ -23,6 +23,13 @@ use std::any::Any;
 use crate::kit::POPOVER_MARGIN_PX;
 const DEFAULT_MAX_MENU_HEIGHT_PX: f32 = 300.0;
 const ROW_MARKER_ID: &str = "__folio_popover_option_row__";
+
+/// Stable widget ID for the downward chevron on a closed [`PopoverDropdown`] trigger.
+pub const POPOVER_CHEVRON_DOWN_ID: &str = "popover-chevron-down";
+/// Stable widget ID for the morphing top header button on an open [`PopoverDropdown`] card.
+pub const POPOVER_OPEN_HEADER_ID: &str = "popover-open-header";
+/// Stable widget ID for the checkmark icon on the currently selected option row.
+pub const POPOVER_SELECTED_CHECK_ID: &str = "popover-selected-check";
 
 /// One selectable option inside a [`PopoverDropdown`].
 #[derive(Debug, Clone)]
@@ -338,10 +345,12 @@ fn build_trigger_element<'a>(
     inner = inner
         .push(clipped_label(cfg.label.clone(), label_col))
         .push(
-            text("▾")
-                .size(10.5)
-                .wrapping(text::Wrapping::None)
-                .color(kit::dropdown_handle_color_for(p, active)),
+            container(icons::icon_svg(
+                icons::CHEVRON_DOWN_SVG,
+                13.0,
+                kit::dropdown_handle_color_for(p, active),
+            ))
+            .id(Id::new(POPOVER_CHEVRON_DOWN_ID)),
         );
 
     let style = cfg.style;
@@ -376,10 +385,12 @@ fn build_option_row<'a, T>(
     r = r.push(clipped_label(opt.label.clone(), label_col));
     if selected {
         r = r.push(
-            text("✓")
-                .size(11.0)
-                .wrapping(text::Wrapping::None)
-                .color(kit::rgba(p.accent)),
+            container(icons::icon_svg(
+                icons::CHECK_SVG,
+                13.0,
+                kit::rgba(p.accent),
+            ))
+            .id(Id::new(POPOVER_SELECTED_CHECK_ID)),
         );
     }
 
@@ -425,18 +436,21 @@ fn build_menu_element<'a, T>(
     }
     header_row = header_row
         .push(clipped_label(cfg.label.clone(), p.accent))
-        .push(
-            text("▴")
-                .size(10.5)
-                .wrapping(text::Wrapping::None)
-                .color(kit::rgba(p.accent)),
-        );
+        .push(icons::icon_svg(
+            icons::CHEVRON_UP_SVG,
+            13.0,
+            kit::rgba(p.accent),
+        ));
 
-    let header = button(header_row.width(Length::Fill))
-        .width(Length::Fill)
-        .padding([5, 10])
-        .style(move |_, status| kit::menu_row_style(status, p))
-        .on_press(MenuAction::Close);
+    let header = container(
+        button(header_row.width(Length::Fill))
+            .width(Length::Fill)
+            .padding([5, 10])
+            .style(move |_, status| kit::menu_row_style(status, p))
+            .on_press(MenuAction::Close),
+    )
+    .id(Id::new(POPOVER_OPEN_HEADER_ID))
+    .width(Length::Fill);
 
     let mut rows_col = column![].spacing(2).width(Length::Fill);
     for (idx, opt) in options.iter().enumerate() {

@@ -210,7 +210,7 @@ impl FolioApp {
         };
         let back_row = button(
             row![
-                text("←").size(12.5).color(kit::rgba(p.accent)),
+                icons::icon_svg(icons::CHEVRON_LEFT_SVG, 14.0, kit::rgba(p.accent)),
                 text(heading).size(12.0).color(kit::rgba(p.ink)),
             ]
             .spacing(6)

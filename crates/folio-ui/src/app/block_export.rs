@@ -466,10 +466,11 @@ impl FolioApp {
                 .size(11.5)
                 .wrapping(text::Wrapping::None)
                 .color(kit::rgba(p.ink)),
-            text("▾")
-                .size(10.5)
-                .wrapping(text::Wrapping::None)
-                .color(kit::rgba(p.muted_ink)),
+            crate::icons::icon_svg(
+                crate::icons::CHEVRON_DOWN_SVG,
+                12.5,
+                kit::rgba(p.muted_ink),
+            ),
         ]
         .spacing(5)
         .align_y(Alignment::Center);
@@ -520,10 +521,11 @@ impl FolioApp {
                     .wrapping(text::Wrapping::None)
                     .color(kit::rgba(p.accent)),
                 space::horizontal(),
-                text("▴")
-                    .size(10.5)
-                    .wrapping(text::Wrapping::None)
-                    .color(kit::rgba(p.accent)),
+                crate::icons::icon_svg(
+                    crate::icons::CHEVRON_UP_SVG,
+                    12.5,
+                    kit::rgba(p.accent),
+                ),
             ]
             .align_y(Alignment::Center)
             .width(Length::Fill),

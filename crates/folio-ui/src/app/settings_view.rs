@@ -277,41 +277,71 @@ impl FolioApp {
 
     fn view_settings_compact_nav(&self) -> Element<'_, Message> {
         let p = self.settings.theme.palette();
-        let mut pills = row![].spacing(4).padding([5, 8]).align_y(Alignment::Center);
-        for (tab, id_str, icon_bytes, label) in SETTINGS_NAV_TABS {
+        let resp = self.responsive_metrics();
+        let (modal_w, _) = resp.clamp_modal_size(740.0, 636.0);
+        let two_rows = modal_w < 560.0;
+
+        let make_pill = |(tab, id_str, icon_bytes, label): (SettingsTab, &'static str, &'static [u8], &'static str)| -> Element<'_, Message> {
             let active = self.chrome.settings_tab == tab;
             let icon_col = kit::rgba(if active { p.accent } else { p.muted_ink });
             let text_col = kit::rgba(if active { p.accent } else { p.ink });
-            let pill = container(
-                button(
-                    row![
-                        icons::icon_svg(icon_bytes, 13.5, icon_col),
-                        text(label)
-                            .size(11.5)
-                            .wrapping(text::Wrapping::None)
-                            .color(text_col),
-                    ]
-                    .spacing(5)
-                    .align_y(Alignment::Center),
-                )
-                .padding([6, 8])
-                .style(move |_, status| kit::nav_item_style(active, status, p))
-                .on_press(Message::SelectSettingsTab(tab)),
+            let btn = button(
+                row![
+                    icons::icon_svg(icon_bytes, if two_rows { 12.5 } else { 13.5 }, icon_col),
+                    text(label)
+                        .size(if two_rows { 11.0 } else { 11.5 })
+                        .wrapping(text::Wrapping::None)
+                        .color(text_col),
+                ]
+                .spacing(if two_rows { 4 } else { 5 })
+                .align_y(Alignment::Center),
             )
-            .id(Id::new(id_str));
-            pills = pills.push(pill);
-        }
+            .width(if two_rows { Length::Fill } else { Length::Shrink })
+            .padding(if two_rows { [6, 6] } else { [6, 8] })
+            .style(move |_, status| kit::nav_item_style(active, status, p))
+            .on_press(Message::SelectSettingsTab(tab));
 
-        container(
+            container(btn)
+                .id(Id::new(id_str))
+                .width(if two_rows {
+                    Length::FillPortion(1)
+                } else {
+                    Length::Shrink
+                })
+                .into()
+        };
+
+        let nav_body: Element<'_, Message> = if two_rows {
+            let mut row1 = row![].spacing(4).align_y(Alignment::Center);
+            for item in &SETTINGS_NAV_TABS[..3] {
+                row1 = row1.push(make_pill(*item));
+            }
+            let mut row2 = row![].spacing(4).align_y(Alignment::Center);
+            for item in &SETTINGS_NAV_TABS[3..] {
+                row2 = row2.push(make_pill(*item));
+            }
+            column![row1, row2]
+                .spacing(4)
+                .padding([6, 8])
+                .width(Length::Fill)
+                .into()
+        } else {
+            let mut pills = row![].spacing(4).padding([5, 8]).align_y(Alignment::Center);
+            for item in SETTINGS_NAV_TABS {
+                pills = pills.push(make_pill(item));
+            }
             scrollable(pills)
                 .direction(scrollable::Direction::Horizontal(
                     scrollable::Scrollbar::hidden(),
                 ))
-                .width(Length::Fill),
-        )
-        .width(Length::Fill)
-        .style(move |_| kit::flat_surface(p.chrome_bg))
-        .into()
+                .width(Length::Fill)
+                .into()
+        };
+
+        container(nav_body)
+            .width(Length::Fill)
+            .style(move |_| kit::flat_surface(p.chrome_bg))
+            .into()
     }
 
     fn view_settings_sidebar(&self) -> Element<'_, Message> {
