@@ -152,6 +152,7 @@ struct FrameContext<'a, F> {
     scale: f32,
     margin_x: f32,
     selection: Option<Range<DocPos>>,
+    show_touch_handles: bool,
     search_match: Option<Range<DocPos>>,
     resolve_citation: F,
     sink: QuadSink,
@@ -390,6 +391,7 @@ where
         scale,
         margin_x,
         selection,
+        show_touch_handles: cursor_state.show_touch_handles,
         search_match,
         resolve_citation: citations.resolve,
         sink: QuadSink::with_capacity(2048),
@@ -470,11 +472,9 @@ where
     ctx.emit_caret_and_preedit(caret_visible);
 
     // 6. Draw touch teardrop selection drag handles when touch initiated the active selection.
-    let selection_handles = ctx.resolve_selection_handle_endpoints(doc, effective_scroll, top_pad);
-    if cursor_state.show_touch_handles
-        && params.selected_blocks.is_empty()
-        && let Some(handles) = selection_handles
-    {
+    let selection_handles =
+        ctx.resolve_selection_handle_endpoints(doc, &block_rects, effective_scroll, top_pad);
+    if cursor_state.show_touch_handles && let Some(handles) = selection_handles {
         ctx.emit_touch_selection_handles(handles);
     }
 

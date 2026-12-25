@@ -656,9 +656,6 @@ impl FolioApp {
                 self.inspect_entity_from_canvas(pane_id, &entity_name)
             }
             LeftReleaseOutcome::WordGhostAccepted => self.handle_accept_word_ghost_signal(pane_id),
-            LeftReleaseOutcome::BlockSelectionMenu(anchor_block) => {
-                self.handle_block_selection_menu_requested(pane_id, anchor_block)
-            }
             LeftReleaseOutcome::SelectionChanged => {
                 self.sync_selection_toolbar_on_change();
                 Task::none()
@@ -1129,12 +1126,9 @@ impl FolioApp {
             .map_or(TouchHandleDragEndOutcome::Collapsed, finish_touch_handle_drag);
         self.sync_selection_toolbar_on_change();
         match outcome {
-            TouchHandleDragEndOutcome::PromotedBlocks { anchor_block } => {
-                self.handle_block_selection_menu_requested(pane_id, anchor_block)
-            }
-            TouchHandleDragEndOutcome::InlineSelection | TouchHandleDragEndOutcome::Collapsed => {
-                Task::none()
-            }
+            TouchHandleDragEndOutcome::WholeBlocksSelected
+            | TouchHandleDragEndOutcome::InlineSelection
+            | TouchHandleDragEndOutcome::Collapsed => Task::none(),
         }
     }
 }

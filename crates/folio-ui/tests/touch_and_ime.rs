@@ -6,7 +6,8 @@ use folio_core::{DocPos, DocumentBuffer, DocumentIndexHub, KeymapMode, SharedDoc
 use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::{FontLibrary, Rect};
 use folio_ui::app::{
-    FolioBootConfig, LeftDrawer, Message, SELECTION_BOLD_BUTTON_ID, SELECTION_COPY_BUTTON_ID,
+    FolioBootConfig, LeftDrawer, MULTI_BLOCK_GRIPPER_ID, MULTI_BLOCK_MENU_BUTTON_ID,
+    MULTI_BLOCK_SELECTION_PILL_ID, Message, SELECTION_BOLD_BUTTON_ID, SELECTION_COPY_BUTTON_ID,
     SELECTION_CUT_BUTTON_ID, SELECTION_LINK_BUTTON_ID, SELECTION_PASTE_BUTTON_ID,
     SELECTION_TOOLBAR_ID,
 };
@@ -1376,17 +1377,32 @@ fn touch_selection_crosses_blocks_partially_with_handles_and_clipboard_toolbar()
     );
 }
 
+fn drag_touch_handle(
+    app: &mut FolioApp,
+    pane_id: u64,
+    which: SelectionHandleKind,
+    local: (f32, f32),
+    viewport: (f32, f32),
+) {
+    let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragged {
+        pane_id,
+        which,
+        local_x: local.0,
+        local_y: local.1,
+        viewport_width: viewport.0,
+        viewport_height: viewport.1,
+    }));
+}
+
 #[test]
 fn touch_selection_promotes_only_when_every_intersecting_block_is_fully_selected_and_unpromotes_on_retreat() {
     let (_dir, mut app) =
         boot_app_with_text("Alpha one two\n\nBeta three four\n\nGamma five six");
     let pid = app.workspace.focused_pane;
-    let (vp_w, vp_h) = (390.0, 844.0);
-    let _ = app.update(Message::WindowResized(Size::new(vp_w, vp_h)));
-    let frame0 = app.render_pane_frame(pid, vp_w, vp_h).expect("frame0");
-    let b0 = frame0.block_rects[0];
-    let b1 = frame0.block_rects[1];
-    let b2 = frame0.block_rects[2];
+    let vp = (390.0, 844.0);
+    let _ = app.update(Message::WindowResized(Size::new(vp.0, vp.1)));
+    let frame0 = app.render_pane_frame(pid, vp.0, vp.1).expect("frame0");
+    let (b0, b1, b2) = (frame0.block_rects[0], frame0.block_rects[1], frame0.block_rects[2]);
 
     // 1. Starting mid-Block 0 (offset 6) and dragging through the end of Block 1 OR into mid-Block 2
     // leaves Block 0 (and Block 2) partial, so selection MUST stay inline even though Block 1 is full!
@@ -1395,98 +1411,66 @@ fn touch_selection_promotes_only_when_every_intersecting_block_is_fully_selected
         pane_id: pid.0,
         which: SelectionHandleKind::End,
     }));
-    let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragged {
-        pane_id: pid.0,
-        which: SelectionHandleKind::End,
-        local_x: b1.x + b1.width - 2.0,
-        local_y: b1.y + b1.height - 2.0,
-        viewport_width: vp_w,
-        viewport_height: vp_h,
-    }));
-    assert_eq!(
-        app.active_selected_block_count(),
-        0,
-        "partial Block 0 + full Block 1 must stay inline text selection"
-    );
-    let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragged {
-        pane_id: pid.0,
-        which: SelectionHandleKind::End,
-        local_x: b2.x + 28.0,
-        local_y: b2.y + 10.0,
-        viewport_width: vp_w,
-        viewport_height: vp_h,
-    }));
-    assert_eq!(
-        app.active_selected_block_count(),
-        0,
-        "partial Block 0 + full Block 1 + partial Block 2 must stay inline text selection"
-    );
-    let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragEnded {
-        pane_id: pid.0,
-    }));
+    drag_touch_handle(&mut app, pid.0, SelectionHandleKind::End, (b1.x + b1.width - 2.0, b1.y + b1.height - 2.0), vp);
+    assert_eq!(app.active_selected_block_count(), 0, "partial Block 0 + full Block 1 must stay inline text selection");
+    drag_touch_handle(&mut app, pid.0, SelectionHandleKind::End, (b2.x + 28.0, b2.y + 10.0), vp);
+    assert_eq!(app.active_selected_block_count(), 0, "partial Block 0 + full Block 1 + partial Block 2 must stay inline text selection");
+    let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragEnded { pane_id: pid.0 }));
 
-    // 2. Starting at offset 0 of Block 0: dragging into partial Block 1 stays inline, dragging to
-    // the end of Block 1 promotes to {0, 1}, retreating to partial Block 1 un-promotes, and
-    // dragging to the end of Block 2 promotes to {0, 1, 2} and opens BlockMenu with Copy!
+    // 2. Starting at offset 0 of Block 0: dragging into partial Block 1 stays inline; dragging to
+    // the end of Block 1 promotes to {0, 1}; lifting keeps BOTH teardrop handles live and shows
+    // the compact floating pill (`2 blocks`) WITHOUT auto-opening BlockMenu!
     app.set_active_cursor_and_mark(DocPos::new(0, 5), Some(DocPos::new(0, 0)));
     let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragStarted {
         pane_id: pid.0,
         which: SelectionHandleKind::End,
     }));
-    let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragged {
-        pane_id: pid.0,
-        which: SelectionHandleKind::End,
-        local_x: b1.x + 22.0,
-        local_y: b1.y + 10.0,
-        viewport_width: vp_w,
-        viewport_height: vp_h,
-    }));
-    assert_eq!(
-        app.active_selected_block_count(),
-        0,
-        "full Block 0 + partial Block 1 must stay inline text selection"
+    drag_touch_handle(&mut app, pid.0, SelectionHandleKind::End, (b1.x + 22.0, b1.y + 10.0), vp);
+    assert_eq!(app.active_selected_block_count(), 0);
+    drag_touch_handle(&mut app, pid.0, SelectionHandleKind::End, (b1.x + b1.width - 2.0, b1.y + b1.height - 2.0), vp);
+    assert_eq!(app.active_selected_block_count(), 2);
+    let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragEnded { pane_id: pid.0 }));
+    assert_eq!(app.active_selected_block_count(), 2);
+
+    let frame_promoted = app.render_pane_frame(pid, vp.0, vp.1).expect("frame_promoted");
+    assert!(
+        frame_promoted.selection_handles.is_some(),
+        "promoted multi-block touch selection must keep teardrop handles visible after lift so user can extend further"
     );
-    let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragged {
-        pane_id: pid.0,
-        which: SelectionHandleKind::End,
-        local_x: b1.x + b1.width - 2.0,
-        local_y: b1.y + b1.height - 2.0,
-        viewport_width: vp_w,
-        viewport_height: vp_h,
-    }));
-    assert_eq!(
-        app.active_selected_block_count(),
-        2,
-        "full Block 0 + full Block 1 must live-promote to 2 selected blocks"
-    );
-    let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragged {
-        pane_id: pid.0,
-        which: SelectionHandleKind::End,
-        local_x: b1.x + 22.0,
-        local_y: b1.y + 10.0,
-        viewport_width: vp_w,
-        viewport_height: vp_h,
-    }));
-    assert_eq!(
-        app.active_selected_block_count(),
-        0,
-        "retreating End handle into partial Block 1 must un-promote back to inline"
-    );
-    let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragged {
-        pane_id: pid.0,
-        which: SelectionHandleKind::End,
-        local_x: b2.x + b2.width - 2.0,
-        local_y: b2.y + b2.height - 2.0,
-        viewport_width: vp_w,
-        viewport_height: vp_h,
-    }));
-    assert_eq!(app.active_selected_block_count(), 3);
-    let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragEnded {
-        pane_id: pid.0,
-    }));
-    assert_eq!(app.active_selected_block_count(), 3);
     {
-        let mut sim = Simulator::with_size(IcedSettings::default(), Size::new(vp_w, vp_h), app.view());
+        let mut sim = Simulator::with_size(IcedSettings::default(), Size::new(vp.0, vp.1), app.view());
+        assert!(sim.find(selector::id(MULTI_BLOCK_SELECTION_PILL_ID)).is_ok());
+        assert!(sim.find("2 blocks").is_ok());
+        assert!(sim.find("2 blocks selected").is_err(), "lifting a promoted touch selection must NOT auto-open BlockMenu");
+    }
+
+    // 3. Grabbing the live End handle AGAIN extends the 2-block selection into partial Block 2
+    // (live un-promoting back to inline!) and then to the end of Block 2 (extending to 3 blocks!).
+    let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragStarted {
+        pane_id: pid.0,
+        which: SelectionHandleKind::End,
+    }));
+    drag_touch_handle(&mut app, pid.0, SelectionHandleKind::End, (b2.x + 24.0, b2.y + 10.0), vp);
+    assert_eq!(app.active_selected_block_count(), 0);
+    drag_touch_handle(&mut app, pid.0, SelectionHandleKind::End, (b2.x + b2.width - 2.0, b2.y + b2.height - 2.0), vp);
+    assert_eq!(app.active_selected_block_count(), 3);
+    let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragEnded { pane_id: pid.0 }));
+    assert_eq!(app.active_selected_block_count(), 3);
+
+    // 4. Tapping the `3 blocks` menu button on the floating pill opens BlockMenu on demand.
+    let menu_msgs = {
+        let mut sim = Simulator::with_size(IcedSettings::default(), Size::new(vp.0, vp.1), app.view());
+        let btn = sim.find(selector::id(MULTI_BLOCK_MENU_BUTTON_ID)).expect("multi-block menu button").bounds().center();
+        sim.point_at(btn);
+        let _ = sim.simulate([
+            Event::Touch(touch::Event::FingerPressed { id: touch::Finger(7), position: btn }),
+            Event::Touch(touch::Event::FingerLifted { id: touch::Finger(7), position: btn }),
+        ]);
+        sim.into_messages().collect::<Vec<_>>()
+    };
+    let _ = apply_msgs(&mut app, menu_msgs);
+    {
+        let mut sim = Simulator::with_size(IcedSettings::default(), Size::new(vp.0, vp.1), app.view());
         assert!(sim.find("3 blocks selected").is_ok());
         assert!(sim.find("Copy").is_ok());
         assert!(sim.find("Duplicate").is_ok());
@@ -1498,12 +1482,57 @@ fn touch_selection_promotes_only_when_every_intersecting_block_is_fully_selected
         Some("Alpha one two\n\nBeta three four\n\nGamma five six")
     );
 
-    // 3. Dragging Start handle upward from the end of Block 1 stays inline while Block 0 is
-    // partial, and promotes to {0, 1} once dragged to offset 0 of Block 0.
-    app.set_active_cursor_and_mark(
-        DocPos::new(1, "Beta three four".len()),
-        Some(DocPos::new(1, 5)),
-    );
+    // 5. Dragging Start handle upward from the end of Block 1 promotes to {0, 1} at offset 0 of
+    // Block 0, and hardware Back clears it cleanly.
+    app.set_active_cursor_and_mark(DocPos::new(1, "Beta three four".len()), Some(DocPos::new(1, 5)));
+    let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragStarted {
+        pane_id: pid.0,
+        which: SelectionHandleKind::Start,
+    }));
+    drag_touch_handle(&mut app, pid.0, SelectionHandleKind::Start, (b0.x + 48.0, b0.y + 10.0), vp);
+    assert_eq!(app.active_selected_block_count(), 0);
+    drag_touch_handle(&mut app, pid.0, SelectionHandleKind::Start, (b0.x, b0.y + 10.0), vp);
+    assert_eq!(app.active_selected_block_count(), 2);
+    let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragEnded { pane_id: pid.0 }));
+    assert!(app.has_platform_back_target());
+    assert!(app.handle_platform_back_request());
+    assert_eq!(app.active_selected_block_count(), 0);
+}
+
+#[test]
+fn multi_block_pill_gripper_drag_reorders_selected_blocks_and_start_handle_extends_upward() {
+    let (_tmp, mut app) =
+        boot_app_with_text("Alpha zero\n\nBeta one\n\nGamma two\n\nDelta three");
+    let pid = app.workspace.focused_pane;
+    let (vp_w, vp_h) = (390.0, 844.0);
+    let _ = app.update(Message::WindowResized(Size::new(vp_w, vp_h)));
+    let frame0 = app.render_pane_frame(pid, vp_w, vp_h).expect("frame0");
+    let _ = app.pump_focused_pane_frame(vp_w, vp_h);
+    assert_eq!(frame0.block_rects.len(), 4);
+    let b0 = frame0.block_rects[0];
+    let b2 = frame0.block_rects[2];
+    let b3 = frame0.block_rects[3];
+
+    // 1. Select Blocks 1..=2 in full and lift -> 2 blocks selected with live handles.
+    app.set_active_cursor_and_mark(DocPos::new(1, 4), Some(DocPos::new(1, 0)));
+    let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragStarted {
+        pane_id: pid.0,
+        which: SelectionHandleKind::End,
+    }));
+    let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragged {
+        pane_id: pid.0,
+        which: SelectionHandleKind::End,
+        local_x: b2.x + b2.width - 2.0,
+        local_y: b2.y + b2.height - 2.0,
+        viewport_width: vp_w,
+        viewport_height: vp_h,
+    }));
+    let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragEnded {
+        pane_id: pid.0,
+    }));
+    assert_eq!(app.active_selected_block_count(), 2);
+
+    // 2. Grab the live Start handle after lift and drag upward to Block 0 -> extends to 0..=2!
     let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragStarted {
         pane_id: pid.0,
         which: SelectionHandleKind::Start,
@@ -1511,23 +1540,56 @@ fn touch_selection_promotes_only_when_every_intersecting_block_is_fully_selected
     let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragged {
         pane_id: pid.0,
         which: SelectionHandleKind::Start,
-        local_x: b0.x + 48.0,
-        local_y: b0.y + 10.0,
-        viewport_width: vp_w,
-        viewport_height: vp_h,
-    }));
-    assert_eq!(app.active_selected_block_count(), 0);
-    let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragged {
-        pane_id: pid.0,
-        which: SelectionHandleKind::Start,
         local_x: b0.x,
-        local_y: b0.y + 10.0,
+        local_y: b0.y + 4.0,
         viewport_width: vp_w,
         viewport_height: vp_h,
     }));
-    assert_eq!(app.active_selected_block_count(), 2);
     let _ = app.update(Message::Document(DocumentSignal::TouchHandleDragEnded {
         pane_id: pid.0,
     }));
-    assert_eq!(app.active_selected_block_count(), 2);
+    assert_eq!(
+        app.active_selected_block_count(),
+        3,
+        "grabbing live Start handle upward after lift must extend 1..=2 to 0..=2"
+    );
+
+    // 3. Dragging the multi-block pill's gripper (`⋮⋮`) below Block 3 reorders all 3 blocks
+    // together so Delta three moves to index 0 followed by Alpha zero, Beta one, Gamma two.
+    let (press_msgs, grip_center) = {
+        let mut sim = Simulator::with_size(IcedSettings::default(), Size::new(vp_w, vp_h), app.view());
+        let grip = sim
+            .find(selector::id(MULTI_BLOCK_GRIPPER_ID))
+            .expect("multi-block pill gripper")
+            .bounds()
+            .center();
+        sim.point_at(grip);
+        let _ = sim.simulate([Event::Touch(touch::Event::FingerPressed {
+            id: touch::Finger(11),
+            position: grip,
+        })]);
+        (sim.into_messages().collect::<Vec<_>>(), grip)
+    };
+    let _ = apply_msgs(&mut app, press_msgs);
+    let _ = app.update(Message::TouchBlockDragMove(grip_center.y));
+    let _ = app.update(Message::TouchBlockDragMove(b3.y + b3.height + 80.0));
+    let _ = app.update(Message::BlockDragRelease);
+
+    let texts: Vec<String> = app
+        .inspect_ui_state()
+        .active_doc_blocks
+        .into_iter()
+        .map(|(_, t)| t)
+        .collect();
+    assert_eq!(
+        texts,
+        vec![
+            "Delta three".to_owned(),
+            "Alpha zero".to_owned(),
+            "Beta one".to_owned(),
+            "Gamma two".to_owned(),
+        ],
+        "dragging multi-block pill gripper must move all 3 selected blocks together"
+    );
+    assert_eq!(app.active_selected_block_count(), 0);
 }

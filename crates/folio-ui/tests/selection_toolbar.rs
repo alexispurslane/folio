@@ -4,8 +4,9 @@ use folio_typo::{
     FontLibrary, GlyphAtlas, ParagraphLayoutEngine, RasterMode, TypographyConfig,
 };
 use folio_ui::app::{
-    FolioBootConfig, Message, SELECTION_ITALIC_BUTTON_ID, SELECTION_LINK_BUTTON_ID,
-    SELECTION_LINK_INPUT_ID, SELECTION_TOOLBAR_ID, SelectionFormatAction,
+    FolioBootConfig, MULTI_BLOCK_MENU_BUTTON_ID, MULTI_BLOCK_SELECTION_PILL_ID, Message,
+    SELECTION_ITALIC_BUTTON_ID, SELECTION_LINK_BUTTON_ID, SELECTION_LINK_INPUT_ID,
+    SELECTION_TOOLBAR_ID, SelectionFormatAction,
 };
 use folio_ui::{
     DocumentFrameParams, FocusDimmingMode, FolioApp, FrameRenderResources, PaneSurface,
@@ -1068,8 +1069,49 @@ fn desktop_mouse_drag_follows_same_all_blocks_full_promotion_rule_as_mobile() {
         pane_id: pid.0,
     }));
     assert_eq!(app.active_selected_block_count(), 2);
+    // Desktop release shows the same compact multi-block pill instead of auto-opening BlockMenu.
     {
         let mut sim = Simulator::with_size(iced::Settings::default(), Size::new(vp_w, vp_h), app.view());
-        assert!(sim.find("2 blocks selected").is_ok());
+        assert!(
+            sim.find(selector::id(MULTI_BLOCK_SELECTION_PILL_ID)).is_ok(),
+            "desktop mouse release on whole blocks must surface compact multi-block pill"
+        );
+        assert!(sim.find("2 blocks").is_ok());
+        assert!(
+            sim.find("2 blocks selected").is_err(),
+            "desktop mouse release must NOT auto-open BlockMenu"
+        );
+    }
+
+    // Shift+clicking the end of Block 2 extends the selection to 3 blocks, and clicking the pill
+    // button opens BlockMenu on demand.
+    let _ = app.update(Message::Document(DocumentSignal::ModifiersChanged {
+        pane_id: pid.0,
+        modifiers: iced::keyboard::Modifiers::SHIFT,
+    }));
+    let _ = app.update(Message::Document(DocumentSignal::LeftPressed {
+        pane_id: pid.0,
+        local_x: b2.x + b2.width - 2.0,
+        local_y: b2.y + 10.0,
+        viewport_width: vp_w,
+    }));
+    let _ = app.update(Message::Document(DocumentSignal::LeftReleased {
+        pane_id: pid.0,
+    }));
+    assert_eq!(app.active_selected_block_count(), 3);
+    let click_msgs = {
+        let mut sim = Simulator::with_size(iced::Settings::default(), Size::new(vp_w, vp_h), app.view());
+        let _ = sim.click(selector::id(MULTI_BLOCK_MENU_BUTTON_ID));
+        sim.into_messages().collect::<Vec<_>>()
+    };
+    for m in click_msgs {
+        let _ = app.update(m);
+    }
+    {
+        let mut sim = Simulator::with_size(iced::Settings::default(), Size::new(vp_w, vp_h), app.view());
+        assert!(
+            sim.find("3 blocks selected").is_ok(),
+            "clicking the multi-block pill button must open BlockMenu for all 3 blocks"
+        );
     }
 }

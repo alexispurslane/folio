@@ -828,7 +828,7 @@ impl FolioApp {
         self.clear_block_hover();
         if drag.drop_indicator.is_some_and(|ind| ind.invalid) {
             if let Some(tab) = self.tab_models.get_mut(&tab_entry.tab_id) {
-                tab.selected_blocks.clear();
+                tab.clear_block_selection();
             }
             return self.focus_editor();
         }
@@ -842,7 +842,7 @@ impl FolioApp {
             .is_some()
         {
             if let Some(tab) = self.tab_models.get_mut(&tab_entry.tab_id) {
-                tab.selected_blocks.clear();
+                tab.clear_block_selection();
             }
             return self.focus_editor();
         }
@@ -880,7 +880,7 @@ impl FolioApp {
             let md = tab
                 .doc
                 .read(|doc| crate::doc_widget::selected_blocks_to_markdown(doc, &targets));
-            tab.selected_blocks.clear();
+            tab.clear_block_selection();
             if md.is_empty() {
                 None
             } else {
@@ -1191,7 +1191,7 @@ fn commit_block_drag_move(
         let clamped = target.min(doc.block_count().saturating_sub(1));
         Some((clamped, clamped))
     });
-    tab.selected_blocks.clear();
+    tab.clear_block_selection();
     landed
 }
 

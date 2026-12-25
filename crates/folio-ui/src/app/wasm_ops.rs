@@ -141,16 +141,21 @@ impl FolioApp {
         self.apply_platform_surrounding_edits(edits)
     }
 
-    /// Returns `true` when pressing hardware/platform Back would dismiss an active overlay or drawer.
+    /// Returns `true` when pressing hardware/platform Back would dismiss an active overlay,
+    /// multi-block selection, or sidebar drawer.
     #[must_use]
     pub fn has_platform_back_target(&self) -> bool {
         self.overlay.is_open()
+            || self
+                .active_tab_model()
+                .is_some_and(|tab| !tab.selected_blocks.is_empty())
             || self.settings.panels.outline_open
             || self.settings.panels.right_panel_open
     }
 
     /// Handles a hardware/platform Back request, dismissing an active modal/popover first, then
-    /// an open sidebar drawer, and returning `false` only when nothing dismissible is open.
+    /// an active whole-block selection, then an open sidebar drawer, and returning `false` only
+    /// when nothing dismissible is open.
     pub fn handle_platform_back_request(&mut self) -> bool {
         self.handle_platform_back_request_task().0
     }
@@ -161,6 +166,13 @@ impl FolioApp {
             let task = self.dismiss_top_overlay();
             self.sync_platform_shell_state();
             return (true, task);
+        }
+        if let Some(tab) = self.active_tab_model_mut()
+            && !tab.selected_blocks.is_empty()
+        {
+            tab.clear_block_selection();
+            self.sync_platform_shell_state();
+            return (true, Task::none());
         }
         if self.settings.panels.right_panel_open {
             self.settings.panels.right_panel_open = false;

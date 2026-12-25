@@ -3,17 +3,27 @@
 
 use super::{ActiveOverlay, FolioApp, Message};
 use crate::PANE_HEADER_SLOT_HEIGHT_PX;
-use crate::doc_widget::{LiveTabModel, UnclampedPin};
+use crate::doc_widget::{DocumentSignal, LiveTabModel, UnclampedPin};
 use crate::icons;
 use crate::kit;
+use crate::motion_widgets::touch_opaque;
 use crate::workspace::PaneId;
 use folio_core::{ActiveInlineFormats, DocPos, InlineFormatKind, word_range_at};
 use folio_typo::Rect;
-use iced::widget::{Id, button, container, opaque, row};
-use iced::{Alignment, Element, Length, Task};
+use iced::widget::{Id, button, container, mouse_area, row, space, text};
+use iced::{Alignment, Element, Length, Task, mouse};
 
 /// Iced widget ID for the floating selection formatting toolbar.
 pub const SELECTION_TOOLBAR_ID: &str = "selection-format-toolbar";
+
+/// Iced widget ID for the compact floating multi-block selection pill (`⋮⋮ | N blocks ▾`).
+pub const MULTI_BLOCK_SELECTION_PILL_ID: &str = "multi-block-selection-pill";
+
+/// Iced widget ID for the drag gripper (`⋮⋮`) inside the compact multi-block selection pill.
+pub const MULTI_BLOCK_GRIPPER_ID: &str = "multi-block-drag-gripper";
+
+/// Iced widget ID for the `N blocks ▾` button that opens `BlockMenu` from the multi-block pill.
+pub const MULTI_BLOCK_MENU_BUTTON_ID: &str = "multi-block-menu-button";
 
 /// Iced widget ID for the Copy button inside the floating selection toolbar.
 pub const SELECTION_COPY_BUTTON_ID: &str = "selection-copy-button";
@@ -70,7 +80,175 @@ pub(super) struct ActiveSelectionInfo {
     pub(super) min_window_y: f32,
 }
 
+/// Resolved active whole-block selection eligible for the compact floating multi-block pill.
+pub(super) struct MultiBlockPillInfo {
+    pub(super) pane_id: PaneId,
+    pub(super) anchor_block: usize,
+    pub(super) selected_count: usize,
+    /// Pane-local anchor rectangle of the first visible selected block.
+    pub(super) local_anchor: Rect,
+    pub(super) origin_x: f32,
+    pub(super) origin_y: f32,
+    pub(super) min_window_x: f32,
+    pub(super) min_window_y: f32,
+}
+
 impl FolioApp {
+    pub(super) fn active_window_multi_block_pill(&self) -> Option<MultiBlockPillInfo> {
+        if self.drag.is_active() || self.overlay.is_open() || self.is_wordstar_hud_visible() {
+            return None;
+        }
+        let pane_id = self.workspace.focused_pane;
+        let tab = self.active_tab_model()?;
+        if tab.is_drag_selecting()
+            || tab.touch_handle_anchor.is_some()
+            || tab.selected_blocks.is_empty()
+        {
+            return None;
+        }
+        let first_block = *tab.selected_blocks.iter().next()?;
+        let last_block = *tab.selected_blocks.iter().next_back()?;
+        let selected_count = tab.selected_blocks.len();
+        let vp_w = tab
+            .last_viewport_width
+            .max(self.pane_effective_viewport_size(pane_id).width)
+            .max(200.0);
+        let vp_h = tab
+            .last_viewport_height
+            .max(self.pane_effective_viewport_size(pane_id).height)
+            .max(120.0);
+        let local_anchor = tab
+            .visible_blocks
+            .iter()
+            .copied()
+            .find(|br| br.block_idx == first_block)
+            .or_else(|| {
+                tab.visible_blocks
+                    .iter()
+                    .copied()
+                    .find(|br| tab.selected_blocks.contains(&br.block_idx))
+            })
+            .filter(|br| br.y + br.height > 0.0 && br.y < vp_h)
+            .map(|br| Rect {
+                x: br.x,
+                y: br.y,
+                width: br.width,
+                height: br.height,
+            })
+            .or_else(|| {
+                tab.doc.read(|doc| {
+                    if first_block >= doc.block_count() {
+                        return None;
+                    }
+                    let top_pad = f64::from(crate::render_list::DOCUMENT_TOP_PADDING_PX);
+                    let start_y = (doc.block_y_offset(first_block) + top_pad - tab.scroll_y) as f32;
+                    let clamped_last = last_block.min(doc.block_count().saturating_sub(1));
+                    let end_y = (doc.block_y_offset(clamped_last) + top_pad - tab.scroll_y) as f32
+                        + doc.block(clamped_last).height().max(24.0);
+                    if end_y <= 0.0 || start_y >= vp_h {
+                        return None;
+                    }
+                    let frame_typo = folio_typo::clamped_frame_typography(&self.typo, vp_w);
+                    let mx = folio_typo::responsive_centered_margin_x(vp_w, frame_typo.measure_px);
+                    Some(Rect {
+                        x: mx,
+                        y: start_y.max(4.0),
+                        width: frame_typo.measure_px,
+                        height: (end_y - start_y).max(24.0),
+                    })
+                })
+            })?;
+        let (origin_x, origin_y, left_w, top_h) = self.pane_canvas_window_origin(pane_id);
+        Some(MultiBlockPillInfo {
+            pane_id,
+            anchor_block: first_block,
+            selected_count,
+            local_anchor,
+            origin_x,
+            origin_y,
+            min_window_x: left_w + 8.0,
+            min_window_y: top_h + 4.0,
+        })
+    }
+
+    pub(super) fn view_multi_block_selection_pill<'a>(
+        &'a self,
+        info: &MultiBlockPillInfo,
+    ) -> Element<'a, Message> {
+        let p = self.settings.theme.palette();
+        let pill_h = 34.0_f32;
+        let pill_w_est = 136.0_f32;
+
+        let anchor_win_x = info.origin_x + info.local_anchor.x;
+        let anchor_win_y = info.origin_y + info.local_anchor.y;
+        let center_x = anchor_win_x + info.local_anchor.width * 0.5;
+        let px = (center_x - pill_w_est * 0.5).max(info.min_window_x);
+        let py = (anchor_win_y - pill_h - 10.0).max(info.min_window_y);
+
+        let local_menu_x = (px - info.origin_x).max(8.0);
+        let local_menu_y = (py - info.origin_y + pill_h + 6.0).max(8.0);
+
+        let grip_cell = container(icons::icon_svg(
+            icons::GRIP_SVG,
+            14.0,
+            kit::rgba(p.muted_ink),
+        ))
+        .id(Id::new(MULTI_BLOCK_GRIPPER_ID))
+        .width(Length::Fixed(32.0))
+        .height(Length::Fixed(30.0))
+        .center_x(Length::Fixed(32.0))
+        .center_y(Length::Fixed(30.0));
+        let grip_btn = mouse_area(grip_cell)
+            .interaction(mouse::Interaction::Grab)
+            .on_press(Message::BlockGripperPress(
+                info.pane_id,
+                info.anchor_block,
+                local_menu_x,
+                local_menu_y,
+            ))
+            .on_release(Message::BlockDragRelease);
+
+        let divider = container(space::vertical())
+            .width(Length::Fixed(1.0))
+            .height(Length::Fixed(16.0))
+            .style(move |_| kit::flat_surface(p.border));
+
+        let label = if info.selected_count == 1 {
+            "1 block".to_owned()
+        } else {
+            format!("{} blocks", info.selected_count)
+        };
+        let menu_btn = kit::with_id(
+            MULTI_BLOCK_MENU_BUTTON_ID,
+            button(
+                row![
+                    text(label).size(12.5).color(kit::rgba(p.ink)),
+                    icons::icon_svg(icons::CHEVRON_DOWN_SVG, 11.5, kit::rgba(p.muted_ink)),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            )
+            .padding([0, 10])
+            .height(Length::Fixed(30.0))
+            .style(move |_, status| kit::right_pill_segment_style(status, p, p.ink, 6.0))
+            .on_press(Message::Document(
+                DocumentSignal::BlockSelectionMenuRequested {
+                    pane_id: info.pane_id.0,
+                    anchor_block: info.anchor_block,
+                },
+            )),
+        );
+
+        let card = container(
+            row![grip_btn, divider, menu_btn].align_y(Alignment::Center),
+        )
+        .id(Id::new(MULTI_BLOCK_SELECTION_PILL_ID))
+        .padding([2, 2])
+        .style(move |_| kit::elevated_popover_surface(p));
+
+        UnclampedPin::clamped(touch_opaque(card), px, py, 8.0).into()
+    }
+
     pub(super) fn active_selection_for_toolbar(
         &self,
         pane_id: PaneId,
@@ -345,6 +523,7 @@ impl FolioApp {
         if let Some(tab_id) = self.workspace.active_tab_of(pane_id).map(|t| t.tab_id)
             && let Some(tab) = self.tab_models.get_mut(&tab_id)
             && tab.session.selection().is_none()
+            && tab.selected_blocks.is_empty()
             && tab.touch_handle_anchor.is_none()
         {
             tab.touch_selection_active = false;
@@ -580,7 +759,7 @@ impl FolioApp {
             (info.anchor_rect.y + info.anchor_rect.height + 8.0).max(info.min_window_y)
         };
 
-        UnclampedPin::clamped(opaque(card), px, py, 8.0).into()
+        UnclampedPin::clamped(touch_opaque(card), px, py, 8.0).into()
     }
 }
 

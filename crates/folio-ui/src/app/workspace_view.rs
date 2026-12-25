@@ -1035,24 +1035,7 @@ impl FolioApp {
         .padding(0)
         .width(Length::Fixed(33.0))
         .height(Length::Fixed(pill_size.height))
-        .style(move |_, status| {
-            let active = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            button::Style {
-                background: active.then(|| Background::Color(kit::rgba(p.selection))),
-                text_color: kit::rgba(if active { p.accent } else { p.muted_ink }),
-                border: Border {
-                    color: Color::TRANSPARENT,
-                    width: 0.0,
-                    radius: iced::border::Radius {
-                        top_left: 0.0,
-                        top_right: 7.0,
-                        bottom_right: 7.0,
-                        bottom_left: 0.0,
-                    },
-                },
-                ..button::Style::default()
-            }
-        })
+        .style(move |_, status| kit::right_pill_segment_style(status, p, p.muted_ink, 7.0))
         .on_press(Message::OpenInsertPicker(
             pane_id,
             br.block_idx + 1,

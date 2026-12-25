@@ -45,6 +45,11 @@ impl FolioApp {
             } else {
                 empty_slot()
             },
+            if let Some(pill_info) = self.active_window_multi_block_pill() {
+                self.view_multi_block_selection_pill(&pill_info)
+            } else {
+                empty_slot()
+            },
             self.view_window_pane_popups(),
             if let super::ActiveOverlay::ContextMenu(cm) = &self.overlay {
                 self.view_context_menu_overlay(cm)

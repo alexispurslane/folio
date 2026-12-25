@@ -30,8 +30,8 @@ pub use buttons::{
     accent_chip, chrome_toggle_style, concentric_pill_button_style, danger_primary_button,
     ghost_button_style, icon_button, icon_label_button, icon_step_button, menu_action_row,
     menu_row_style, menu_submenu_row, nav_item_style, primary_button, primary_button_style,
-    secondary_button, secondary_button_style, subtle_button, subtle_button_focused,
-    tab_toggle_style,
+    right_pill_segment_style, secondary_button, secondary_button_style, subtle_button,
+    subtle_button_focused, tab_toggle_style,
 };
 pub use forms::{
     SegmentOption, checkbox_option, checkbox_style, dropdown, dropdown_trigger_style,

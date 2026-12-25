@@ -238,17 +238,21 @@ pub(super) fn hit_test_pos_in_tab(
 }
 
 /// Resolves the viewport-local caret rectangle for `pos` using the exact same layout path as
-/// hit-testing, returning `None` if `pos`'s block is not visible or non-textual.
+/// hit-testing, falling back to block bounds for non-textual blocks (`Divider`, `Image`, `Video`,
+/// `Transclusion`, `DocumentMetadata`, `BibliographyEntry`).
 fn caret_rect_for_pos_in_tab(
     services: &SharedRenderServices,
     base_typo: &TypographyConfig,
     doc: &DocumentBuffer,
     tab: &LiveTabModel,
-    target: (DocPos, f32),
+    target: (DocPos, f32, bool),
 ) -> Option<folio_typo::Rect> {
-    let (pos, viewport_width) = target;
+    let (pos, viewport_width, is_end) = target;
     let clamped = doc.clamp_pos(pos);
     let data = &doc.block(clamped.block).data;
+    let frame_typo = clamped_frame_typography(base_typo, viewport_width);
+    let top_pad = f64::from(crate::render_list::DOCUMENT_TOP_PADDING_PX);
+    let line_h = frame_typo.font_size_px * frame_typo.line_height_mult;
     if matches!(
         data,
         BlockData::Divider
@@ -258,15 +262,32 @@ fn caret_rect_for_pos_in_tab(
             | BlockData::Transclusion { .. }
             | BlockData::BibliographyEntry { .. }
     ) {
-        return None;
+        let (bx, by, bw, bh) = tab
+            .visible_blocks
+            .iter()
+            .find(|br| br.block_idx == clamped.block)
+            .map_or_else(
+                || {
+                    let top = (doc.block_y_offset(clamped.block) + top_pad - tab.scroll_y) as f32;
+                    let mx = responsive_centered_margin_x(viewport_width, frame_typo.measure_px);
+                    let h = doc.block(clamped.block).height().max(line_h);
+                    (mx, top, frame_typo.measure_px, h)
+                },
+                |br| (br.x, br.y, br.width, br.height),
+            );
+        let h = line_h.min(bh).max(14.0);
+        return Some(folio_typo::Rect {
+            x: if is_end { bx + bw } else { bx },
+            y: if is_end { by + (bh - h).max(0.0) } else { by },
+            width: 2.0,
+            height: h,
+        });
     }
     let Ok(mut layout_engine) = services.layout.lock() else {
         return None;
     };
     let doc_out = services.citation_cache.doc_output(tab.doc_id);
     let labels = &doc_out.inline_labels;
-    let frame_typo = clamped_frame_typography(base_typo, viewport_width);
-    let top_pad = f64::from(crate::render_list::DOCUMENT_TOP_PADDING_PX);
     let (block_origin_x, block_origin_y, rect_insets) = tab
         .visible_blocks
         .iter()
@@ -310,8 +331,9 @@ fn caret_rect_for_pos_in_tab(
     })
 }
 
-/// Computes fresh viewport-local start/end caret rects for an active selection immediately after
-/// a touch gesture updates selection without waiting for a draw round-trip.
+/// Computes fresh viewport-local start/end caret rects for an active selection (inline or
+/// promoted whole-block) immediately after a touch gesture updates selection without waiting for
+/// a draw round-trip.
 pub(super) fn compute_selection_handle_endpoints_in_tab(
     services: &SharedRenderServices,
     base_typo: &TypographyConfig,
@@ -319,12 +341,11 @@ pub(super) fn compute_selection_handle_endpoints_in_tab(
     tab: &LiveTabModel,
     viewport_width: f32,
 ) -> Option<crate::render_list::SelectionHandleEndpoints> {
-    let sel = tab.session.selection()?;
-    if sel.start >= sel.end {
-        return None;
-    }
-    let start_caret = caret_rect_for_pos_in_tab(services, base_typo, doc, tab, (sel.start, viewport_width))?;
-    let end_caret = caret_rect_for_pos_in_tab(services, base_typo, doc, tab, (sel.end, viewport_width))?;
+    let sel = super::pointer::active_selection_span(tab, doc)?;
+    let start_caret =
+        caret_rect_for_pos_in_tab(services, base_typo, doc, tab, (sel.start, viewport_width, false))?;
+    let end_caret =
+        caret_rect_for_pos_in_tab(services, base_typo, doc, tab, (sel.end, viewport_width, true))?;
     Some(crate::render_list::SelectionHandleEndpoints {
         start_caret,
         end_caret,

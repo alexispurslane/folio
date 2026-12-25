@@ -891,11 +891,21 @@ impl<F> FrameContext<'_, F> {
         origin: (f32, f32),
     ) {
         let (block_idx, raw_len) = block_span;
-        let Some(ref sel) = self.selection else {
+        let (start_pos, end_pos) = if let Some(ref sel) = self.selection {
+            (sel.start, sel.end)
+        } else if let (Some(&first), Some(&last)) = (
+            self.params.selected_blocks.iter().next(),
+            self.params.selected_blocks.iter().next_back(),
+        ) {
+            (
+                folio_core::DocPos::new(first, 0),
+                folio_core::DocPos::new(last, usize::MAX),
+            )
+        } else {
             return;
         };
-        if block_idx == sel.start.block {
-            let disp_start = proj.raw_to_display(sel.start.offset.min(raw_len));
+        if block_idx == start_pos.block {
+            let disp_start = proj.raw_to_display(start_pos.offset.min(raw_len));
             let local = laid.caret_rect_for_display_byte(disp_start);
             self.selection_start_caret = Some(Rect {
                 x: origin.0 + local.x,
@@ -904,8 +914,8 @@ impl<F> FrameContext<'_, F> {
                 height: local.height,
             });
         }
-        if block_idx == sel.end.block {
-            let disp_end = proj.raw_to_display(sel.end.offset.min(raw_len));
+        if block_idx == end_pos.block {
+            let disp_end = proj.raw_to_display(end_pos.offset.min(raw_len));
             let local = laid.caret_rect_for_display_byte(disp_end);
             self.selection_end_caret = Some(Rect {
                 x: origin.0 + local.x,
@@ -916,16 +926,48 @@ impl<F> FrameContext<'_, F> {
         }
     }
 
-    /// Resolves viewport-local selection handle carets, preserving an on-screen handle even when
-    /// the opposite endpoint of a cross-block selection has scrolled outside the viewport.
+    /// Resolves viewport-local selection handle carets for both inline selections and promoted
+    /// whole-block selections, preserving an on-screen handle even when the opposite endpoint has
+    /// scrolled outside the viewport or lands on a non-prose block.
     pub(super) fn resolve_selection_handle_endpoints(
         &self,
         doc: &folio_core::DocumentSnapshot,
+        block_rects: &[super::VisibleBlockRect],
         effective_scroll: f64,
         top_pad: f32,
     ) -> Option<super::SelectionHandleEndpoints> {
-        let sel = self.selection.as_ref()?;
-        if self.selection_start_caret.is_none() && self.selection_end_caret.is_none() {
+        let (start_block, end_block) = if let Some(ref sel) = self.selection {
+            (sel.start.block, sel.end.block)
+        } else if let (Some(&first), Some(&last)) = (
+            self.params.selected_blocks.iter().next(),
+            self.params.selected_blocks.iter().next_back(),
+        ) {
+            (first, last)
+        } else {
+            return None;
+        };
+        let line_h = self.frame_typo.font_size_px * self.frame_typo.line_height_mult;
+        let visible_bound_caret = |block_idx: usize, is_end: bool| -> Option<Rect> {
+            let br = block_rects.iter().find(|r| r.block_idx == block_idx)?;
+            let h = line_h.min(br.height).max(14.0);
+            Some(Rect {
+                x: if is_end { br.x + br.width } else { br.x },
+                y: if is_end {
+                    br.y + (br.height - h).max(0.0)
+                } else {
+                    br.y
+                },
+                width: 2.0,
+                height: h,
+            })
+        };
+        let start_visible = self
+            .selection_start_caret
+            .or_else(|| visible_bound_caret(start_block, false));
+        let end_visible = self
+            .selection_end_caret
+            .or_else(|| visible_bound_caret(end_block, true));
+        if start_visible.is_none() && end_visible.is_none() {
             return None;
         }
         let offscreen_caret = |block_idx: usize| -> Rect {
@@ -935,16 +977,12 @@ impl<F> FrameContext<'_, F> {
                 x: self.margin_x,
                 y,
                 width: 2.0,
-                height: self.frame_typo.font_size_px * self.frame_typo.line_height_mult,
+                height: line_h,
             }
         };
         Some(super::SelectionHandleEndpoints {
-            start_caret: self
-                .selection_start_caret
-                .unwrap_or_else(|| offscreen_caret(sel.start.block)),
-            end_caret: self
-                .selection_end_caret
-                .unwrap_or_else(|| offscreen_caret(sel.end.block)),
+            start_caret: start_visible.unwrap_or_else(|| offscreen_caret(start_block)),
+            end_caret: end_visible.unwrap_or_else(|| offscreen_caret(end_block)),
         })
     }
 

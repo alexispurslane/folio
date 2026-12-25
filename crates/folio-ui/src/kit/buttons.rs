@@ -200,6 +200,32 @@ pub fn secondary_button_style(status: button::Status, p: ThemePalette) -> button
     }
 }
 
+/// Right-capped segment button style shared by floating block handle pills (`⋮⋮ | +` and
+/// `⋮⋮ | N blocks ▾`).
+pub fn right_pill_segment_style(
+    status: button::Status,
+    p: ThemePalette,
+    idle_text: [f32; 4],
+    radius_px: f32,
+) -> button::Style {
+    let active = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        background: active.then(|| Background::Color(rgba(p.selection))),
+        text_color: rgba(if active { p.accent } else { idle_text }),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: iced::border::Radius {
+                top_left: 0.0,
+                top_right: radius_px,
+                bottom_right: radius_px,
+                bottom_left: 0.0,
+            },
+        },
+        ..button::Style::default()
+    }
+}
+
 /// Bordered paper secondary button pairing a leading Lucide/brand icon with a label.
 pub fn icon_label_button<'a, Message: Clone + 'a>(
     svg_bytes: &'static [u8],

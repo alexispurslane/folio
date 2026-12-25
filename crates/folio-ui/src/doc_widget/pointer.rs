@@ -66,8 +66,8 @@ pub(crate) enum TouchHandleDragEndOutcome {
     Collapsed,
     /// Selection remains an inline text range (single-block or partial cross-block).
     InlineSelection,
-    /// Selection promoted to whole blocks; `anchor_block` anchors `BlockMenu`.
-    PromotedBlocks { anchor_block: usize },
+    /// Selection promoted to whole blocks (`selected_blocks` non-empty, handles stay live).
+    WholeBlocksSelected,
 }
 
 /// Classifies `(anchor, target)` using one shared rule across desktop and mobile:
@@ -123,7 +123,6 @@ pub(crate) enum LeftReleaseOutcome {
     LinkActivated(String),
     EntityActivated(String),
     WordGhostAccepted,
-    BlockSelectionMenu(usize),
     SelectionChanged,
     None,
 }
@@ -374,11 +373,7 @@ pub(crate) fn finish_drag_selection(tab: &mut LiveTabModel) -> LeftReleaseOutcom
         return LeftReleaseOutcome::None;
     }
     if !tab.selected_blocks.is_empty() {
-        let anchor = tab.selected_blocks.iter().next_back().copied();
-        if let Some(a) = anchor {
-            tab.hovered_block = Some((a, crate::render_list::BlockInsertEdge::Bottom));
-            return LeftReleaseOutcome::BlockSelectionMenu(a);
-        }
+        return LeftReleaseOutcome::SelectionChanged;
     }
     if tab.session.mark == Some(tab.session.cursor) {
         tab.session.clear_selection();
@@ -757,11 +752,33 @@ pub(crate) fn apply_touch_long_press(
     })
 }
 
+/// Single authority for the active selection's document span `(start..end)`, covering both an
+/// inline text selection (`tab.session.selection()`) and a promoted whole-block selection
+/// (`tab.selected_blocks`).
+pub(super) fn active_selection_span(
+    tab: &LiveTabModel,
+    doc: &DocumentBuffer,
+) -> Option<Range<DocPos>> {
+    if let (Some(&first), Some(&last)) = (
+        tab.selected_blocks.iter().next(),
+        tab.selected_blocks.iter().next_back(),
+    ) {
+        let max_idx = doc.block_count().saturating_sub(1);
+        let start_b = first.min(max_idx);
+        let end_b = last.min(max_idx);
+        return Some(
+            DocPos::new(start_b, 0)..DocPos::new(end_b, doc.block_text_len(end_b)),
+        );
+    }
+    tab.session.selection().filter(|sel| sel.start < sel.end)
+}
+
 pub(crate) fn apply_touch_handle_drag_start(
     tab: &mut LiveTabModel,
     which: SelectionHandleKind,
 ) {
-    let Some(sel) = tab.session.selection() else {
+    let span = tab.doc.read(|doc| active_selection_span(tab, doc));
+    let Some(sel) = span else {
         tab.touch_handle_anchor = None;
         return;
     };
@@ -779,19 +796,19 @@ pub(crate) fn apply_touch_handle_drag_move(
     viewport_height: f32,
     env: &PointerEnv<'_>,
 ) -> bool {
-    let anchor = tab.touch_handle_anchor.or_else(|| {
-        tab.session.selection().map(|sel| match which {
-            SelectionHandleKind::Start => sel.end,
-            SelectionHandleKind::End => sel.start,
-        })
-    });
-    let Some(anchor) = anchor else {
-        return false;
-    };
-    tab.touch_handle_anchor = Some(anchor);
     let mut scrolled = false;
     let doc_handle = tab.doc.clone();
     doc_handle.read(|doc| {
+        let anchor = tab.touch_handle_anchor.or_else(|| {
+            active_selection_span(tab, doc).map(|sel| match which {
+                SelectionHandleKind::Start => sel.end,
+                SelectionHandleKind::End => sel.start,
+            })
+        });
+        let Some(anchor) = anchor else {
+            return;
+        };
+        tab.touch_handle_anchor = Some(anchor);
         let scroll_dy = if point.local_y < 16.0 {
             -24.0
         } else if point.local_y > viewport_height - 16.0 {
@@ -818,7 +835,7 @@ pub(crate) fn apply_touch_handle_drag_move(
                 tab.touch_selection_active = false;
                 tab.last_selection_handles = None;
             }
-            SelectionRangeOutcome::Inline { .. } => {
+            SelectionRangeOutcome::Inline { .. } | SelectionRangeOutcome::WholeBlocks { .. } => {
                 tab.touch_selection_active = true;
                 tab.last_selection_handles = compute_selection_handle_endpoints_in_tab(
                     env.services,
@@ -827,10 +844,6 @@ pub(crate) fn apply_touch_handle_drag_move(
                     tab,
                     point.viewport_width,
                 );
-            }
-            SelectionRangeOutcome::WholeBlocks { .. } => {
-                tab.touch_selection_active = true;
-                tab.last_selection_handles = None;
             }
         }
     });
@@ -841,15 +854,8 @@ pub(crate) fn finish_touch_handle_drag(tab: &mut LiveTabModel) -> TouchHandleDra
     tab.touch_handle_anchor = None;
     tab.touch_long_press_fired_seq = None;
     if !tab.selected_blocks.is_empty() {
-        tab.touch_selection_active = false;
-        tab.last_selection_handles = None;
-        let anchor_block = tab
-            .selected_blocks
-            .iter()
-            .next_back()
-            .copied()
-            .unwrap_or(tab.session.cursor.block);
-        return TouchHandleDragEndOutcome::PromotedBlocks { anchor_block };
+        tab.touch_selection_active = true;
+        return TouchHandleDragEndOutcome::WholeBlocksSelected;
     }
     if tab.session.mark == Some(tab.session.cursor) || tab.session.selection().is_none() {
         tab.session.clear_selection();
@@ -861,6 +867,16 @@ pub(crate) fn finish_touch_handle_drag(tab: &mut LiveTabModel) -> TouchHandleDra
 }
 
 impl LiveTabModel {
+    /// Clears whole-block selection state together with any orphaned touch handle state.
+    pub(crate) fn clear_block_selection(&mut self) {
+        self.selected_blocks.clear();
+        self.block_selection_anchor = None;
+        if self.session.selection().is_none() {
+            self.touch_selection_active = false;
+            self.last_selection_handles = None;
+        }
+    }
+
     /// Applies vertical scroll `dy` clamped to document bounds and shifts cached visible rects.
     /// Returns `true` when `scroll_y` actually moved.
     pub(crate) fn apply_scroll_delta(

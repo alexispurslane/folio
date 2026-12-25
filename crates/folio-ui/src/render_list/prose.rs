@@ -179,9 +179,15 @@ where
     let has_flash_overlap = !ctx.in_transclusion
         && block_has_active_flash(&ctx.params.motion.range_flashes, spec.block_idx);
 
+    let is_selected_block_handle_endpoint = ctx.show_touch_handles
+        && !ctx.params.selected_blocks.is_empty()
+        && (ctx.params.selected_blocks.iter().next() == Some(&spec.block_idx)
+            || ctx.params.selected_blocks.iter().next_back() == Some(&spec.block_idx));
+
     if (spec.bg_override.is_none() || matches!(spec.data, BlockData::Callout { .. }))
         && spec.cursor_in_block.is_none()
         && !has_selection_overlap
+        && !is_selected_block_handle_endpoint
         && !has_search_overlap
         && !has_flash_overlap
         && focused_spell_range.is_none()
