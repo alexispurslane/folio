@@ -757,7 +757,8 @@ fn update_caret_and_ghost<F>(
             scale: ctx.scale,
             raster_mode: ctx.params.raster_mode,
         };
-        emit_active_word_ghost(&ghost_params, ctx.layout_engine, ctx.atlas, &mut ctx.sink);
+        ctx.word_ghost_viewport_rect =
+            emit_active_word_ghost(&ghost_params, ctx.layout_engine, ctx.atlas, &mut ctx.sink);
     }
 }
 

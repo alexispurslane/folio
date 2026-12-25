@@ -97,6 +97,7 @@ pub(crate) fn accept_active_word_ghost_in_tab(
         tab.session.clear_selection();
         tab.block_selection_anchor = None;
         tab.active_word_ghost = None;
+        tab.word_ghost_rect = None;
         if !typewriter_scroll {
             tab.scroll_caret_into_view(doc);
         }

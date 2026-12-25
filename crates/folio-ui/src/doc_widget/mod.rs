@@ -15,6 +15,7 @@ mod pointer;
 mod snapshot;
 mod unclamped_pin;
 
+pub use geometry::hit_test_word_ghost;
 pub use ime_diff::{
     SurroundingSnapshot, SurroundingTextDelta, SurroundingTextareaEvent,
     compute_surrounding_text_delta, diff_textarea_surrounding, utf8_byte_to_utf16_offset,
@@ -283,6 +284,12 @@ pub(super) enum SelectionDragMode {
     Block { anchor_block: usize },
 }
 
+#[derive(Debug, Clone)]
+pub(super) enum PendingCanvasClick {
+    Link(VisibleLinkRect),
+    WordGhost,
+}
+
 /// Per-tab document and editor state owned directly by `FolioApp` and mutated exclusively
 /// inside `FolioApp::update()`.
 pub struct LiveTabModel {
@@ -324,9 +331,10 @@ pub struct LiveTabModel {
     pub hovered_citation: Option<VisibleCitationRect>,
     pub hovered_link: Option<String>,
     pub active_word_ghost: Option<ActiveWordGhost>,
+    pub word_ghost_rect: Option<Rect>,
     pub focus_filter: FocusFilter,
     pub(super) drag_selection: Option<SelectionDragMode>,
-    pub(super) pending_link_click: Option<(VisibleLinkRect, iced::Point)>,
+    pub(super) pending_canvas_click: Option<(PendingCanvasClick, iced::Point)>,
     pub(super) last_click_time: Option<Instant>,
     pub(super) last_click_pos: (f32, f32),
     pub(super) click_streak: u8,
@@ -383,9 +391,10 @@ impl LiveTabModel {
             hovered_citation: None,
             hovered_link: None,
             active_word_ghost: None,
+            word_ghost_rect: None,
             focus_filter: FocusFilter::None,
             drag_selection: None,
-            pending_link_click: None,
+            pending_canvas_click: None,
             last_click_time: None,
             last_click_pos: (0.0, 0.0),
             click_streak: 0,
@@ -971,9 +980,15 @@ impl<Message, Theme> Widget<Message, Theme, iced::Renderer> for DocumentWidget<M
             return mouse::Interaction::Grabbing;
         }
         if let Some(pos) = cursor.position_in(layout.bounds()) {
+            let over_ghost = !self.view.is_drag_selecting
+                && self.view.active_word_ghost.is_some()
+                && self
+                    .view
+                    .word_ghost_rect
+                    .is_some_and(|r| geometry::hit_test_word_ghost(r, pos, false));
             let over_link = !self.view.is_drag_selecting
                 && geometry::find_hovered_link(&self.view.visible_links, pos).is_some();
-            if over_link {
+            if over_ghost || over_link {
                 return mouse::Interaction::Pointer;
             }
             mouse::Interaction::Text
@@ -1173,6 +1188,7 @@ impl<Message> DocumentWidget<Message> {
             || (self.view.viewport.origin_y - bounds.y).abs() > 0.01
             || self.view.last_selection_rect != prepared.selection_viewport_rect
             || self.view.last_selection_handles != prepared.selection_handles
+            || self.view.word_ghost_rect != prepared.word_ghost_viewport_rect
             || self.view.visible_blocks.as_ref() != prepared.block_rects.as_slice()
             || self.view.media.images.as_ref() != prepared.image_rects.as_slice()
             || self.view.media.videos.as_ref() != prepared.video_rects.as_slice()
@@ -1207,6 +1223,7 @@ impl<Message> DocumentWidget<Message> {
                         canvas_origin_y: bounds.y,
                         last_selection_rect: prepared.selection_viewport_rect,
                         last_selection_handles: prepared.selection_handles,
+                        word_ghost_rect: prepared.word_ghost_viewport_rect,
                         visible_blocks: Arc::from(prepared.block_rects),
                         applied_parting: self.motion.block_parting,
                         visible_images: Arc::from(prepared.image_rects),

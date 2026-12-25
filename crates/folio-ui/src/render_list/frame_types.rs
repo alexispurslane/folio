@@ -710,6 +710,7 @@ pub struct PreparedDocumentFrame {
     pub link_rects: Vec<VisibleLinkRect>,
     pub selection_viewport_rect: Option<Rect>,
     pub selection_handles: Option<SelectionHandleEndpoints>,
+    pub word_ghost_viewport_rect: Option<Rect>,
     pub caret_viewport_rect: Rect,
     pub target_scroll_y: f64,
     pub glyph_count: usize,

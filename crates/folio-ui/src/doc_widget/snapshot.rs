@@ -64,6 +64,7 @@ pub struct DocumentViewSnapshot {
     pub shared_caret_rect: Arc<Mutex<Rect>>,
     pub last_selection_rect: Option<Rect>,
     pub last_selection_handles: Option<crate::render_list::SelectionHandleEndpoints>,
+    pub word_ghost_rect: Option<Rect>,
     pub visible_blocks: Arc<[VisibleBlockRect]>,
     pub visible_citations: Arc<[VisibleCitationRect]>,
     pub visible_links: Arc<[VisibleLinkRect]>,
@@ -89,6 +90,7 @@ pub struct FrameGeometryUpdate {
     pub canvas_origin_y: f32,
     pub last_selection_rect: Option<Rect>,
     pub last_selection_handles: Option<crate::render_list::SelectionHandleEndpoints>,
+    pub word_ghost_rect: Option<Rect>,
     pub visible_blocks: Arc<[VisibleBlockRect]>,
     pub applied_parting: Option<BlockPartingMotion>,
     pub visible_images: Arc<[VisibleImageRect]>,
@@ -164,6 +166,7 @@ impl LiveTabModel {
             shared_caret_rect: Arc::clone(&self.shared_caret_rect),
             last_selection_rect: self.last_selection_rect,
             last_selection_handles: self.last_selection_handles,
+            word_ghost_rect: self.word_ghost_rect,
             visible_blocks: Arc::clone(&self.visible_blocks),
             visible_citations: Arc::clone(&self.visible_citations),
             visible_links: Arc::clone(&self.visible_links),
@@ -173,7 +176,7 @@ impl LiveTabModel {
             is_drag_selecting: self.drag_selection.is_some(),
             touch_selection_active: self.touch_selection_active,
             touch_long_press_fired_seq: self.touch_long_press_fired_seq,
-            pending_link_press_pos: self.pending_link_click.as_ref().map(|(_, p)| *p),
+            pending_link_press_pos: self.pending_canvas_click.as_ref().map(|(_, p)| *p),
             current_modifiers: self.current_modifiers,
             has_pending_prefix: self.keymap.pending_prefix().is_some(),
         }
@@ -194,6 +197,7 @@ impl LiveTabModel {
             self.images_layout_epoch = self.images_layout_epoch.wrapping_add(1);
         }
         self.last_selection_handles = geom.last_selection_handles;
+        self.word_ghost_rect = geom.word_ghost_rect;
         self.last_selection_rect_for = self.session.selection();
         self.visible_blocks = geom.visible_blocks;
         self.last_applied_parting = geom.applied_parting;

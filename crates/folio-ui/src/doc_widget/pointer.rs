@@ -2,11 +2,13 @@
 
 use super::geometry::{
     HitTestPoint, check_trigger, compute_selection_handle_endpoints_in_tab, find_hovered_link,
-    hit_test_pos_in_tab,
+    hit_test_pos_in_tab, hit_test_word_ghost,
 };
 use super::keystroke::DocumentMutationInfo;
 use super::touch::SelectionHandleKind;
-use super::{DocumentImeEvent, LiveTabModel, SelectionDragMode, SharedRenderServices};
+use super::{
+    DocumentImeEvent, LiveTabModel, PendingCanvasClick, SelectionDragMode, SharedRenderServices,
+};
 use crate::app::AutocompleteTrigger;
 use folio_core::{BlockData, DocPos, DocumentBuffer, EditOrigin, word_range_at};
 use folio_typo::{Rect, TypographyConfig};
@@ -33,6 +35,7 @@ pub(crate) struct LeftPressOutcome {
 pub(crate) enum LeftReleaseOutcome {
     LinkActivated(String),
     EntityActivated(String),
+    WordGhostAccepted,
     BlockSelectionMenu(usize),
     SelectionChanged,
     None,
@@ -77,11 +80,13 @@ pub(crate) fn apply_left_press(
     tab.touch_handle_anchor = None;
     let pos = iced::Point::new(local_x, local_y);
     let cleared_citation_hover = tab.hovered_citation.take().is_some();
-    let link_hit = (!tab.current_modifiers.shift())
-        .then(|| find_hovered_link(&tab.visible_links, pos))
-        .flatten();
-    if let Some(rect) = link_hit {
-        tab.pending_link_click = Some((rect, pos));
+    if !tab.current_modifiers.shift()
+        && tab.active_word_ghost.is_some()
+        && tab
+            .word_ghost_rect
+            .is_some_and(|r| hit_test_word_ghost(r, pos, false))
+    {
+        tab.pending_canvas_click = Some((PendingCanvasClick::WordGhost, pos));
         tab.drag_selection = None;
         let cleared_blocks = !tab.selected_blocks.is_empty();
         tab.selected_blocks.clear();
@@ -91,7 +96,21 @@ pub(crate) fn apply_left_press(
             cleared_blocks,
         };
     }
-    tab.pending_link_click = None;
+    let link_hit = (!tab.current_modifiers.shift())
+        .then(|| find_hovered_link(&tab.visible_links, pos))
+        .flatten();
+    if let Some(rect) = link_hit {
+        tab.pending_canvas_click = Some((PendingCanvasClick::Link(rect), pos));
+        tab.drag_selection = None;
+        let cleared_blocks = !tab.selected_blocks.is_empty();
+        tab.selected_blocks.clear();
+        tab.block_selection_anchor = None;
+        return LeftPressOutcome {
+            cleared_citation_hover,
+            cleared_blocks,
+        };
+    }
+    tab.pending_canvas_click = None;
     let cleared_blocks = apply_left_press_hit(tab, local_x, local_y, viewport_width, env);
     LeftPressOutcome {
         cleared_citation_hover,
@@ -209,11 +228,11 @@ pub(crate) fn apply_drag_move(
     let viewport_height = drag.viewport.height;
     tab.last_pointer_window_y = drag.window_pos.y;
 
-    if let Some((_, press_pos)) = tab.pending_link_click {
+    if let Some((_, press_pos)) = tab.pending_canvas_click {
         if (local_x - press_pos.x).hypot(local_y - press_pos.y) <= 4.0 {
             return false;
         }
-        tab.pending_link_click = None;
+        tab.pending_canvas_click = None;
         let _ = apply_left_press_hit(tab, press_pos.x, press_pos.y, viewport_width, env);
     }
 
@@ -252,14 +271,17 @@ pub(crate) fn apply_drag_move(
 }
 
 pub(crate) fn finish_drag_selection(tab: &mut LiveTabModel) -> LeftReleaseOutcome {
-    if let Some((link_rect, _)) = tab.pending_link_click.take() {
-        return match link_rect.kind {
-            crate::render_list::VisibleLinkKind::Link => {
-                LeftReleaseOutcome::LinkActivated(link_rect.target)
-            }
-            crate::render_list::VisibleLinkKind::Entity => {
-                LeftReleaseOutcome::EntityActivated(link_rect.target)
-            }
+    if let Some((click, _)) = tab.pending_canvas_click.take() {
+        return match click {
+            PendingCanvasClick::WordGhost => LeftReleaseOutcome::WordGhostAccepted,
+            PendingCanvasClick::Link(link_rect) => match link_rect.kind {
+                crate::render_list::VisibleLinkKind::Link => {
+                    LeftReleaseOutcome::LinkActivated(link_rect.target)
+                }
+                crate::render_list::VisibleLinkKind::Entity => {
+                    LeftReleaseOutcome::EntityActivated(link_rect.target)
+                }
+            },
         };
     }
     if tab.drag_selection.take().is_none() {
@@ -334,7 +356,7 @@ pub(crate) fn apply_wheel_scroll(
         }
         moved
     });
-    tab.pending_link_click = None;
+    tab.pending_canvas_click = None;
     WheelScrollOutcome {
         cleared: ClearedHovers {
             block: tab.hovered_block.take().is_some(),
@@ -504,6 +526,17 @@ pub(crate) fn apply_touch_tap(
     env: &PointerEnv<'_>,
 ) -> LeftReleaseOutcome {
     let pos = iced::Point::new(point.local_x, point.local_y);
+    if tap_streak == 1
+        && tab.active_word_ghost.is_some()
+        && tab
+            .word_ghost_rect
+            .is_some_and(|r| hit_test_word_ghost(r, pos, true))
+    {
+        tab.selected_blocks.clear();
+        tab.block_selection_anchor = None;
+        tab.touch_selection_active = false;
+        return LeftReleaseOutcome::WordGhostAccepted;
+    }
     if tap_streak == 1
         && let Some(rect) = find_hovered_link(&tab.visible_links, pos)
     {

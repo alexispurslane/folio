@@ -1001,3 +1001,195 @@ fn kinetic_scrollable_coasts_after_touch_fling_and_scrolls_when_drag_starts_on_b
         "dragging starting on a child button must cancel the button press and emit no click"
     );
 }
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 128,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn pbt_hit_test_word_ghost_keeps_left_edge_tight_and_gives_touch_generous_right_target(
+        gx in 20.0f32..=800.0,
+        gy in 10.0f32..=800.0,
+        gw in 6.0f32..=200.0,
+        gh in 16.0f32..=48.0,
+        dx in -40.0f32..=260.0,
+        dy in -20.0f32..=70.0,
+    ) {
+        use folio_ui::doc_widget::hit_test_word_ghost;
+
+        let r = folio_typo::Rect {
+            x: gx,
+            y: gy,
+            width: gw,
+            height: gh,
+        };
+        let pt = Point::new(gx + dx, gy + dy);
+        let touch_hit = hit_test_word_ghost(r, pt, true);
+        let mouse_hit = hit_test_word_ghost(r, pt, false);
+
+        // 1. Tapping or clicking strictly to the left of the caret margin never accepts the ghost.
+        if dx < -2.0 {
+            prop_assert!(!touch_hit, "point left of ghost caret must not trigger touch accept");
+            prop_assert!(!mouse_hit, "point left of ghost caret must not trigger mouse accept");
+        }
+        // 2. Any point strictly inside the visual pill hits for both touch and mouse.
+        if dx >= 0.0 && dx <= gw && dy >= 0.0 && dy <= gh {
+            prop_assert!(touch_hit, "point inside ghost rect must hit on touch");
+            prop_assert!(mouse_hit, "point inside ghost rect must hit on mouse");
+        }
+        // 3. Touch gives short completions (< 44 px) at least a 44 px rightward hit target.
+        if gw < 30.0 && dx >= gw + 2.0 && dx <= 44.0 && dy >= 0.0 && dy <= gh {
+            prop_assert!(touch_hit, "short ghost completion must remain easy to tap on touch");
+        }
+        // 4. Touch hit region is always a superset of mouse hit region.
+        if mouse_hit {
+            prop_assert!(touch_hit, "touch hit region must be a superset of mouse hit region");
+        }
+        // 5. Degenerate or non-finite rects always return false.
+        let invalid = folio_typo::Rect {
+            x: f32::NAN,
+            y: gy,
+            width: gw,
+            height: gh,
+        };
+        prop_assert!(!hit_test_word_ghost(invalid, pt, true));
+        let zero = folio_typo::Rect {
+            x: gx,
+            y: gy,
+            width: 0.0,
+            height: gh,
+        };
+        prop_assert!(!hit_test_word_ghost(zero, Point::new(gx, gy), true));
+    }
+}
+
+#[test]
+fn touch_tap_and_mouse_click_on_inline_autocorrect_or_completion_accepts_it_while_tapping_left_moves_caret() {
+    use folio_core::DocPos;
+    use folio_spell::GhostKind;
+    use folio_ui::app::Message;
+
+    let (_dir, mut app) = boot_app_with_text("The ");
+    let pid = app.workspace.focused_pane;
+    let vp_w = 400.0;
+    let vp_h = 700.0;
+    let _ = app.update(Message::WindowResized(Size::new(vp_w, vp_h)));
+
+    // 1. Type a misspelled word that produces an inline Autocorrect ghost (`→ correction`),
+    // render a frame to populate its exact viewport rect, then touch-tap the ghost pill.
+    app.set_active_cursor_and_mark(DocPos::new(0, 4), None);
+    let _ = app.update(Message::Document(DocumentSignal::Ime {
+        pane_id: pid.0,
+        event: folio_ui::doc_widget::DocumentImeEvent::Commit("philosohy".into()),
+    }));
+    let auto_ghost = app
+        .active_tab_word_ghost()
+        .expect("misspelled word 'philosohy' must produce an inline autocorrect ghost");
+    assert_eq!(auto_ghost.kind, GhostKind::Autocorrect);
+    let expected_auto = auto_ghost.replacement.clone();
+
+    let _ = app.pump_focused_pane_frame(vp_w, vp_h);
+    let auto_rect = app
+        .active_tab_word_ghost_rect()
+        .expect("rendered frame must record viewport hit rect for active autocorrect ghost");
+    assert!(auto_rect.width > 4.0 && auto_rect.height >= 14.0);
+
+    let _ = app.update(Message::Document(DocumentSignal::TouchTapped {
+        pane_id: pid.0,
+        local_x: auto_rect.x + auto_rect.width * 0.5,
+        local_y: auto_rect.y + auto_rect.height * 0.5,
+        viewport_width: vp_w,
+        tap_streak: 1,
+    }));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].1,
+        format!("The {expected_auto}"),
+        "touch-tapping inline autocorrect ghost must replace the misspelled word"
+    );
+    assert!(
+        app.active_tab_word_ghost().is_none(),
+        "accepting autocorrect ghost via touch tap must clear active_word_ghost"
+    );
+    assert_eq!(
+        app.active_tab_cursor_and_mark().expect("active tab").0,
+        DocPos::new(0, 4 + expected_auto.len()),
+        "caret must sit at the end of the accepted autocorrect word"
+    );
+
+    // Undo restores the original typed word cleanly.
+    let _ = app.update(Message::ContextUndo);
+    assert_eq!(app.inspect_ui_state().active_doc_blocks[0].1, "The philosohy");
+
+    // 2. Type a completion prefix (`phenomenol` -> `phenomenology`), verify tapping LEFT of
+    // the caret moves the caret instead of accepting, then verify mouse click on the ghost
+    // accepts the completion.
+    app.set_active_cursor_and_mark(DocPos::new(0, 4), Some(DocPos::new(0, 13)));
+    let _ = app.update(Message::Document(DocumentSignal::Ime {
+        pane_id: pid.0,
+        event: folio_ui::doc_widget::DocumentImeEvent::Commit("phenomenol".into()),
+    }));
+    let comp_ghost = app
+        .active_tab_word_ghost()
+        .expect("prefix 'phenomenol' must produce an inline completion ghost");
+    assert_eq!(comp_ghost.kind, GhostKind::Completion);
+    let expected_comp = comp_ghost.replacement.clone();
+
+    let _ = app.pump_focused_pane_frame(vp_w, vp_h);
+    let comp_rect = app
+        .active_tab_word_ghost_rect()
+        .expect("rendered frame must record viewport hit rect for active completion ghost");
+
+    // Tap well to the left of the caret (inside "The ") -> must NOT accept completion.
+    let _ = app.update(Message::Document(DocumentSignal::TouchTapped {
+        pane_id: pid.0,
+        local_x: (comp_rect.x - 40.0).max(8.0),
+        local_y: comp_rect.y + comp_rect.height * 0.5,
+        viewport_width: vp_w,
+        tap_streak: 1,
+    }));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].1,
+        "The phenomenol",
+        "tapping left of the caret must move the caret without accepting the ghost"
+    );
+    assert!(app.active_tab_cursor_and_mark().expect("active tab").0.offset < 14);
+
+    // Return caret to end of "phenomenol" and accept via mouse LeftPressed + LeftReleased.
+    app.set_active_cursor_and_mark(DocPos::new(0, 14), None);
+    let _ = app.update(Message::Document(DocumentSignal::Ime {
+        pane_id: pid.0,
+        event: folio_ui::doc_widget::DocumentImeEvent::Commit(String::new()),
+    }));
+    // Trigger ghost recomputation at end of block via a touch tap at end or re-inserting final char.
+    app.set_active_cursor_and_mark(DocPos::new(0, 13), Some(DocPos::new(0, 14)));
+    let _ = app.update(Message::Document(DocumentSignal::Ime {
+        pane_id: pid.0,
+        event: folio_ui::doc_widget::DocumentImeEvent::Commit("l".into()),
+    }));
+    assert!(app.active_tab_word_ghost().is_some());
+    let _ = app.pump_focused_pane_frame(vp_w, vp_h);
+    let comp_rect = app
+        .active_tab_word_ghost_rect()
+        .expect("recomputed completion ghost rect");
+
+    let click_x = comp_rect.x + comp_rect.width * 0.5;
+    let click_y = comp_rect.y + comp_rect.height * 0.5;
+    let _ = app.update(Message::Document(DocumentSignal::LeftPressed {
+        pane_id: pid.0,
+        local_x: click_x,
+        local_y: click_y,
+        viewport_width: vp_w,
+    }));
+    let _ = app.update(Message::Document(DocumentSignal::LeftReleased {
+        pane_id: pid.0,
+    }));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].1,
+        format!("The {expected_comp}"),
+        "clicking inline completion ghost with mouse must accept the completion"
+    );
+    assert!(app.active_tab_word_ghost().is_none());
+}

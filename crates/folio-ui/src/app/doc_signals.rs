@@ -655,6 +655,7 @@ impl FolioApp {
             LeftReleaseOutcome::EntityActivated(entity_name) => {
                 self.inspect_entity_from_canvas(pane_id, &entity_name)
             }
+            LeftReleaseOutcome::WordGhostAccepted => self.handle_accept_word_ghost_signal(pane_id),
             LeftReleaseOutcome::BlockSelectionMenu(anchor_block) => {
                 self.handle_block_selection_menu_requested(pane_id, anchor_block)
             }
@@ -1045,6 +1046,11 @@ impl FolioApp {
             }
             LeftReleaseOutcome::EntityActivated(name) => {
                 self.inspect_entity_from_canvas(pane_id, &name)
+            }
+            LeftReleaseOutcome::WordGhostAccepted => {
+                let accept_task = self.handle_accept_word_ghost_signal(pane_id);
+                iced_winit::platform_ime::request_show_keyboard();
+                accept_task
             }
             _ => {
                 iced_winit::platform_ime::request_show_keyboard();

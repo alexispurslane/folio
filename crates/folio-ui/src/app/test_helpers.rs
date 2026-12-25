@@ -793,8 +793,7 @@ impl FolioApp {
 
     /// Returns any pending chord prefix (`C-x` / `C-c`) on the focused pane's active tab.
     pub fn active_tab_pending_prefix(&self) -> Option<KeyPrefix> {
-        let tab = self.active_tab_model()?;
-        tab.keymap.pending_prefix()
+        self.active_tab_model()?.keymap.pending_prefix()
     }
 
     /// Returns the kill-ring entries (newest first) of the focused pane's active tab.
@@ -806,8 +805,12 @@ impl FolioApp {
 
     /// Returns the active word completion / autocorrect ghost on the focused pane's active tab.
     pub fn active_tab_word_ghost(&self) -> Option<ActiveWordGhost> {
-        self.active_tab_model()
-            .and_then(|t| t.active_word_ghost.clone())
+        self.active_tab_model().and_then(|t| t.active_word_ghost.clone())
+    }
+
+    /// Returns the last rendered pane-local bounding rect of the active inline word ghost.
+    pub fn active_tab_word_ghost_rect(&self) -> Option<folio_typo::Rect> {
+        self.active_tab_model().and_then(|t| t.word_ghost_rect)
     }
 
     /// Returns whether the focused pane's active tab is typewriter-suspended.
@@ -824,10 +827,7 @@ impl FolioApp {
     /// Returns the active document's block IDs in block-index order.
     pub fn active_doc_block_ids(&self) -> Vec<u64> {
         self.active_document()
-            .map(|open| {
-                open.doc
-                    .read(|buf| (0..buf.block_count()).map(|i| buf.block(i).id).collect())
-            })
+            .map(|open| open.doc.read(|buf| (0..buf.block_count()).map(|i| buf.block(i).id).collect()))
             .unwrap_or_default()
     }
 
@@ -1311,7 +1311,7 @@ impl FolioApp {
                 focused_issue: is_focused
                     .then(|| self.spelling.focused_issue.clone())
                     .flatten(),
-                active_ghost: None,
+                active_ghost: (is_focused && !self.overlay.is_autocomplete()).then(|| tab.active_word_ghost.clone()).flatten(),
             },
             search_highlights: {
                 let ov = self.services.search_highlights.load_full();
@@ -1401,6 +1401,7 @@ impl FolioApp {
         tab.last_viewport_width = viewport_w;
         tab.last_viewport_height = viewport_h;
         tab.visible_blocks = Arc::from(frame.block_rects);
+        tab.word_ghost_rect = frame.word_ghost_viewport_rect;
         if tab.typewriter_engaged(preference_on) {
             tab.scroll_y = frame.target_scroll_y;
         }

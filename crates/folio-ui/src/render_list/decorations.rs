@@ -504,10 +504,10 @@ pub(super) fn emit_active_word_ghost(
     layout_engine: &mut ParagraphLayoutEngine,
     atlas: &mut GlyphAtlas,
     sink: &mut QuadSink,
-) {
+) -> Option<Rect> {
     let text = params.ghost.replacement_text();
     if text.is_empty() {
-        return;
+        return None;
     }
 
     // Locate the line containing the caret so ghost glyphs sit on the exact same baseline.
@@ -516,9 +516,7 @@ pub(super) fn emit_active_word_ghost(
         let db = (b.y_top - params.local_caret.y).abs();
         da.total_cmp(&db)
     });
-    let Some(line) = active_line else {
-        return;
-    };
+    let line = active_line?;
 
     let has_trailing_glyphs = line
         .glyphs
@@ -532,13 +530,11 @@ pub(super) fn emit_active_word_ghost(
 
     let ghost_proj = project_block_data(&BlockData::text(&text), None, |_| None);
     let ghost_laid = layout_engine.layout_projection_cached(&ghost_proj, &ghost_typo);
-    let Some(g_line) = ghost_laid.lines.first() else {
-        return;
-    };
+    let g_line = ghost_laid.lines.first()?;
 
     let replacement_w: f32 = g_line.glyphs.last().map(|g| g.x + g.advance).unwrap_or(0.0);
     if replacement_w <= 0.5 {
-        return;
+        return None;
     }
 
     let font_px = params.typo.font_size_px.max(10.0);
@@ -565,14 +561,21 @@ pub(super) fn emit_active_word_ghost(
     let baseline_y = params.origin.1 + line.baseline_y;
     let baseline_shift_y = baseline_y - g_line.baseline_y;
 
+    let pad_x = 4.0;
+    let pill_x = ghost_x - pad_x * 0.5;
+    let pill_y = params.origin.1 + line.y_top + 2.0;
+    let pill_w = ghost_w + pad_x * 1.5;
+    let pill_h = (line.line_height - 4.0).max(16.0);
+    let hit_rect = Rect {
+        x: pill_x,
+        y: pill_y,
+        width: pill_w,
+        height: pill_h,
+    };
+
     // When editing mid-line (glyphs exist to the right of the caret) or showing an autocorrect
     // hint, back the ghost with a subtle paper pill so it never collides visually with prose.
     let bg_color = if has_trailing_glyphs || is_autocorrect {
-        let pad_x = 4.0;
-        let pill_x = ghost_x - pad_x * 0.5;
-        let pill_y = params.origin.1 + line.y_top + 2.0;
-        let pill_w = ghost_w + pad_x * 1.5;
-        let pill_h = (line.line_height - 4.0).max(16.0);
         sink.push_rect(
             Rect {
                 x: pill_x - 1.0,
@@ -583,16 +586,7 @@ pub(super) fn emit_active_word_ghost(
             params.palette.border,
             params.scale,
         );
-        sink.push_rect(
-            Rect {
-                x: pill_x,
-                y: pill_y,
-                width: pill_w,
-                height: pill_h,
-            },
-            params.palette.paper,
-            params.scale,
-        );
+        sink.push_rect(hit_rect, params.palette.paper, params.scale);
         params.palette.paper
     } else {
         params.palette.paper
@@ -655,6 +649,7 @@ pub(super) fn emit_active_word_ghost(
     for g in &g_line.glyphs {
         sink.emit_positioned_glyph(g, (repl_x, baseline_shift_y), draw_style, atlas);
     }
+    Some(hit_rect)
 }
 
 pub(super) fn append_shifted_cached_quads(

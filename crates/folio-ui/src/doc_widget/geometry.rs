@@ -729,6 +729,42 @@ pub(crate) fn is_buffer_mutating_command(cmd: EditorCommand) -> bool {
     )
 }
 
+/// Returns `true` when pane-local `pos` hits an active inline word-ghost rect (`→ correction`
+/// or completion suffix).
+///
+/// Keeps the left boundary tight at `ghost_rect.x - 2 px` (right at the caret) so tapping back
+/// into the typed word moves the caret instead of accepting the ghost, while giving touch taps
+/// generous rightward (`min 44 px` width + `10 px` slop) and vertical (`±8 px`) reach so short
+/// completions are effortless to tap on phones.
+#[must_use]
+pub fn hit_test_word_ghost(
+    ghost_rect: folio_typo::Rect,
+    pos: iced::Point,
+    is_touch: bool,
+) -> bool {
+    if !ghost_rect.x.is_finite()
+        || !ghost_rect.y.is_finite()
+        || !ghost_rect.width.is_finite()
+        || !ghost_rect.height.is_finite()
+        || !pos.x.is_finite()
+        || !pos.y.is_finite()
+        || ghost_rect.width <= 0.0
+        || ghost_rect.height <= 0.0
+    {
+        return false;
+    }
+    let (min_w, pad_right, pad_y) = if is_touch {
+        (44.0, 10.0, 8.0)
+    } else {
+        (0.0, 4.0, 2.0)
+    };
+    let left = ghost_rect.x - 2.0;
+    let right = ghost_rect.x + ghost_rect.width.max(min_w) + pad_right;
+    let top = ghost_rect.y - pad_y;
+    let bottom = ghost_rect.y + ghost_rect.height + pad_y;
+    pos.x >= left && pos.x <= right && pos.y >= top && pos.y <= bottom
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -793,6 +829,7 @@ mod tests {
             })),
             last_selection_rect: None,
             last_selection_handles: None,
+            word_ghost_rect: None,
             visible_blocks: Arc::from(blocks),
             visible_citations: Arc::from([]),
             visible_links: Arc::from([VisibleLinkRect {

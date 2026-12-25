@@ -164,6 +164,7 @@ struct FrameContext<'a, F> {
     selection_viewport_rect: Option<Rect>,
     selection_start_caret: Option<Rect>,
     selection_end_caret: Option<Rect>,
+    word_ghost_viewport_rect: Option<Rect>,
     caret_viewport_rect: Rect,
     page_breaks: Vec<(usize, f32)>,
     image_dimensions: &'a HashMap<String, (u32, u32)>,
@@ -401,6 +402,7 @@ where
         selection_viewport_rect: None,
         selection_start_caret: None,
         selection_end_caret: None,
+        word_ghost_viewport_rect: None,
         caret_viewport_rect: Rect {
             x: margin_x,
             y: top_pad,
@@ -451,6 +453,7 @@ where
         ctx.selection_viewport_rect = None;
         ctx.selection_start_caret = None;
         ctx.selection_end_caret = None;
+        ctx.word_ghost_viewport_rect = None;
         ctx.page_breaks.clear();
         (visible, block_rects, measured_heights, caret_visible) =
             ctx.render_visible_blocks(doc, active_pos, effective_scroll, top_pad);
@@ -492,6 +495,7 @@ where
         link_rects: ctx.link_rects,
         selection_viewport_rect: ctx.selection_viewport_rect,
         selection_handles: cursor_state.show_touch_handles.then_some(selection_handles).flatten(),
+        word_ghost_viewport_rect: ctx.word_ghost_viewport_rect,
         caret_viewport_rect: ctx.caret_viewport_rect,
         target_scroll_y: effective_scroll,
         glyph_count: ctx.sink.glyph_count,
