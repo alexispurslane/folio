@@ -1,17 +1,25 @@
 //! Level 1 BDD and Layer 2 `iced_test::Simulator` specs for `BlockMenu` Cut/Copy
 //! and `InsertPicker` Paste blocks.
 
-use folio_core::BlockType;
+use folio_core::{BlockType, DocPos};
 use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::FontLibrary;
 use folio_ui::app::{
-    BLOCK_MENU_COPY_ID, BLOCK_MENU_CUT_ID, BLOCK_MENU_DELETE_ID, BLOCK_MENU_DUPLICATE_ID,
-    BLOCK_MENU_FLAG_TODO_ID, FolioBootConfig, INSERT_PICKER_PASTE_BUTTON_ID, Message,
+    ACTIVE_BLOCK_HANDLE_PILL_ID, BLOCK_MENU_COPY_ID, BLOCK_MENU_CUT_ID, BLOCK_MENU_DELETE_ID,
+    BLOCK_MENU_DUPLICATE_ID, BLOCK_MENU_FLAG_TODO_ID, FolioBootConfig,
+    INSERT_PICKER_PASTE_BUTTON_ID, MULTI_BLOCK_GRIPPER_ID, MULTI_BLOCK_MENU_BUTTON_ID,
+    MULTI_BLOCK_SELECTION_PILL_ID, Message, SELECTION_TOOLBAR_ID,
 };
 use folio_ui::block_picker::{BLOCK_MENU_SEARCH_ID, INSERT_PICKER_SEARCH_ID};
-use folio_ui::FolioApp;
-use iced::Size;
+use folio_ui::doc_widget::DocumentSignal;
+use folio_ui::kit::{
+    BLOCK_BUBBLE_COPY_ID, BLOCK_BUBBLE_CUT_ID, BLOCK_BUBBLE_DELETE_ID, BLOCK_BUBBLE_DUPLICATE_ID,
+    BLOCK_BUBBLE_PASTE_BELOW_ID, FLOATING_BUBBLE_HEIGHT_PX, block_action_bubble_size,
+};
+use folio_ui::{BLOCK_INSERT_BOTTOM_BUTTON_ID, FolioApp};
+use iced::{Event, Point, Size, touch};
 use iced_test::{Simulator, selector};
+use proptest::prelude::*;
 use std::sync::{Arc, OnceLock};
 use tempfile::TempDir;
 
@@ -516,4 +524,319 @@ fn block_dialogs_place_icon_actions_at_top_above_consistent_selector_group() {
         assert!(title.y + title.height <= search.y + 1.0);
         assert!(search.y + search.height <= para.y + 1.0);
     }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn pbt_block_action_bubble_size_is_consistent_monotonic_and_fits_narrow_phone(
+        has_copy_cut_dup in any::<bool>(),
+        badge_chars in prop::option::of(1usize..12),
+    ) {
+        let sz = block_action_bubble_size(has_copy_cut_dup, badge_chars);
+        prop_assert_eq!(sz.height, FLOATING_BUBBLE_HEIGHT_PX);
+        prop_assert!(sz.width > 0.0 && sz.width.is_finite());
+        // Even on a 320 px narrow phone viewport with 8 px horizontal margins (304 px max),
+        // the single-block and standard multi-block bubbles must never exceed 304 px.
+        if badge_chars.unwrap_or(0) <= 9 {
+            prop_assert!(
+                sz.width <= 304.0,
+                "bubble width {} must fit inside 320 px phone viewport (has_ccd={has_copy_cut_dup}, badge={badge_chars:?})",
+                sz.width
+            );
+        }
+        let compact = block_action_bubble_size(false, None);
+        let full = block_action_bubble_size(true, None);
+        prop_assert!(full.width > compact.width);
+        if let Some(n) = badge_chars {
+            let with_badge = block_action_bubble_size(has_copy_cut_dup, Some(n));
+            let without_badge = block_action_bubble_size(has_copy_cut_dup, None);
+            prop_assert!(with_badge.width > without_badge.width);
+        }
+    }
+}
+
+fn click_id_at_size(app: &mut FolioApp, size: Size, id: &'static str) {
+    let msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(iced::Settings::default(), size, app.view());
+        let _ = sim
+            .click(selector::id(id))
+            .unwrap_or_else(|e| panic!("expected widget id {id:?} to be clickable at {size:?}: {e:?}"));
+        sim.into_messages().collect()
+    };
+    for msg in msgs {
+        let _ = app.update(msg);
+    }
+}
+
+#[test]
+fn single_block_floating_bubble_exposes_all_icon_actions_and_executes_them_directly() {
+    let phone = Size::new(375.0, 812.0);
+    let (_dir, mut app) = boot_app_with_markdown("# Alpha\n\n> Beta\n\nGamma");
+    let pane = app.inspect_ui_state().focused_pane;
+    let _ = app.update(Message::WindowResized(phone));
+    app.set_active_cursor_and_mark(DocPos::new(1, 0), None);
+    let _ = app.pump_focused_pane_frame(phone.width, phone.height);
+
+    // All 7 controls sit inside ACTIVE_BLOCK_HANDLE_PILL_ID in left-to-right order.
+    {
+        let mut sim = Simulator::with_size(iced::Settings::default(), phone, app.view());
+        let bubble = sim
+            .find(selector::id(ACTIVE_BLOCK_HANDLE_PILL_ID))
+            .expect("active block floating bubble")
+            .bounds();
+        assert!(
+            (bubble.height - FLOATING_BUBBLE_HEIGHT_PX).abs() <= 2.0,
+            "active block bubble must share FLOATING_BUBBLE_HEIGHT_PX ({FLOATING_BUBBLE_HEIGHT_PX}), got {bubble:?}"
+        );
+        let ids = [
+            "block-drag-gripper",
+            BLOCK_BUBBLE_COPY_ID,
+            BLOCK_BUBBLE_CUT_ID,
+            BLOCK_BUBBLE_PASTE_BELOW_ID,
+            BLOCK_BUBBLE_DUPLICATE_ID,
+            BLOCK_BUBBLE_DELETE_ID,
+            BLOCK_INSERT_BOTTOM_BUTTON_ID,
+        ];
+        let mut prev_right = -1.0_f32;
+        for id in ids {
+            let b = sim
+                .find(selector::id(id))
+                .unwrap_or_else(|e| panic!("expected bubble control {id:?}: {e:?}"))
+                .bounds();
+            assert!(
+                b.x >= prev_right - 0.5,
+                "bubble control {id:?} must follow left-to-right order (prev_right={prev_right}, bounds={b:?})"
+            );
+            prev_right = b.x + b.width;
+        }
+    }
+
+    // 1. Copy via top-level bubble icon, then Paste below via bubble icon + clipboard ready.
+    click_id_at_size(&mut app, phone, BLOCK_BUBBLE_COPY_ID);
+    assert_eq!(app.inspect_ui_state().status_toast, "Copied block");
+    let _ = app.pump_focused_pane_frame(phone.width, phone.height);
+    click_id_at_size(&mut app, phone, BLOCK_BUBBLE_PASTE_BELOW_ID);
+    let _ = app.update(Message::PasteBlocksBelowReady(pane, 2, None));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks,
+        vec![
+            (BlockType::Heading1, "Alpha".to_owned()),
+            (BlockType::Quote, "Beta".to_owned()),
+            (BlockType::Quote, "Beta".to_owned()),
+            (BlockType::Text, "Gamma".to_owned()),
+        ]
+    );
+    assert_eq!(app.inspect_ui_state().status_toast, "Pasted block");
+
+    // 2. Delete via top-level bubble icon removes block 2 immediately.
+    app.set_active_cursor_and_mark(DocPos::new(2, 0), None);
+    let _ = app.pump_focused_pane_frame(phone.width, phone.height);
+    click_id_at_size(&mut app, phone, BLOCK_BUBBLE_DELETE_ID);
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks,
+        vec![
+            (BlockType::Heading1, "Alpha".to_owned()),
+            (BlockType::Quote, "Beta".to_owned()),
+            (BlockType::Text, "Gamma".to_owned()),
+        ]
+    );
+
+    // 3. Duplicate via top-level bubble icon duplicates block 1 directly.
+    app.set_active_cursor_and_mark(DocPos::new(1, 0), None);
+    let _ = app.pump_focused_pane_frame(phone.width, phone.height);
+    click_id_at_size(&mut app, phone, BLOCK_BUBBLE_DUPLICATE_ID);
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks,
+        vec![
+            (BlockType::Heading1, "Alpha".to_owned()),
+            (BlockType::Quote, "Beta".to_owned()),
+            (BlockType::Quote, "Beta".to_owned()),
+            (BlockType::Text, "Gamma".to_owned()),
+        ]
+    );
+
+    // 4. Cut via top-level bubble icon cuts block 1 directly and preserves clipboard blocks.
+    app.set_active_cursor_and_mark(DocPos::new(1, 0), None);
+    let _ = app.pump_focused_pane_frame(phone.width, phone.height);
+    click_id_at_size(&mut app, phone, BLOCK_BUBBLE_CUT_ID);
+    assert_eq!(app.inspect_ui_state().status_toast, "Cut block");
+    assert_eq!(app.inspect_ui_state().active_doc_blocks.len(), 3);
+
+    // 5. Sole DocumentMetadata block hides Copy/Cut/Duplicate while keeping gripper, Paste, Delete, +.
+    let (_dir2, mut meta_app) = boot_app_with_markdown("---\ntitle: Doc\n---\n\nBody");
+    let _ = meta_app.update(Message::WindowResized(phone));
+    meta_app.set_active_cursor_and_mark(DocPos::new(0, 0), None);
+    let _ = meta_app.pump_focused_pane_frame(phone.width, phone.height);
+    {
+        let mut sim = Simulator::with_size(iced::Settings::default(), phone, meta_app.view());
+        assert!(sim.find(selector::id(ACTIVE_BLOCK_HANDLE_PILL_ID)).is_ok());
+        assert!(sim.find(selector::id("block-drag-gripper")).is_ok());
+        assert!(sim.find(selector::id(BLOCK_BUBBLE_COPY_ID)).is_err());
+        assert!(sim.find(selector::id(BLOCK_BUBBLE_CUT_ID)).is_err());
+        assert!(sim.find(selector::id(BLOCK_BUBBLE_DUPLICATE_ID)).is_err());
+        assert!(sim.find(selector::id(BLOCK_BUBBLE_PASTE_BELOW_ID)).is_ok());
+        assert!(sim.find(selector::id(BLOCK_BUBBLE_DELETE_ID)).is_ok());
+        assert!(sim.find(selector::id(BLOCK_INSERT_BOTTOM_BUTTON_ID)).is_ok());
+    }
+}
+
+fn drag_select_full_blocks(app: &mut FolioApp, vp: Size, first: usize, last: usize) {
+    let pane = app.inspect_ui_state().focused_pane;
+    let frame = app
+        .render_pane_frame(pane, vp.width, vp.height)
+        .expect("render pane frame");
+    let b0 = frame
+        .block_rects
+        .iter()
+        .copied()
+        .find(|b| b.block_idx == first)
+        .unwrap_or_else(|| panic!("expected visible block {first}"));
+    let b1 = frame
+        .block_rects
+        .iter()
+        .copied()
+        .find(|b| b.block_idx == last)
+        .unwrap_or_else(|| panic!("expected visible block {last}"));
+    let _ = app.update(Message::Document(DocumentSignal::LeftPressed {
+        pane_id: pane.0,
+        local_x: b0.x,
+        local_y: b0.y + 10.0,
+        viewport_width: vp.width,
+    }));
+    let _ = app.update(Message::Document(DocumentSignal::PointerDragged {
+        pane_id: pane.0,
+        local_x: b1.x + b1.width - 2.0,
+        local_y: b1.y + 10.0,
+        viewport_width: vp.width,
+        viewport_height: vp.height,
+        window_pos: Point::new(b1.x + b1.width - 2.0, b1.y + 50.0),
+    }));
+    let _ = app.update(Message::Document(DocumentSignal::LeftReleased {
+        pane_id: pane.0,
+    }));
+    assert_eq!(app.active_selected_block_count(), last - first + 1);
+    let _ = app.pump_focused_pane_frame(vp.width, vp.height);
+}
+
+#[test]
+fn multi_block_and_text_selection_bubbles_share_kit_component_and_block_actions() {
+    let vp = Size::new(1100.0, 760.0);
+    let (_dir, mut app) = boot_app_with_markdown("# First\n\n> Second\n\nThird");
+    let pane = app.inspect_ui_state().focused_pane;
+    let _ = app.pump_focused_pane_frame(vp.width, vp.height);
+
+    // Text selection bubble shares FLOATING_BUBBLE_HEIGHT_PX.
+    app.set_active_cursor_and_mark(DocPos::new(0, 5), Some(DocPos::new(0, 0)));
+    let _ = app.pump_focused_pane_frame(vp.width, vp.height);
+    let text_bubble_h = {
+        let mut sim = Simulator::with_size(iced::Settings::default(), vp, app.view());
+        sim.find(selector::id(SELECTION_TOOLBAR_ID))
+            .expect("text selection bubble")
+            .bounds()
+            .height
+    };
+    assert!(
+        (text_bubble_h - FLOATING_BUBBLE_HEIGHT_PX).abs() <= 2.0,
+        "text selection bubble height must match FLOATING_BUBBLE_HEIGHT_PX ({FLOATING_BUBBLE_HEIGHT_PX}), got {text_bubble_h}"
+    );
+
+    // Drag across all of blocks 0 and 1 so the floating multi-block bubble appears directly.
+    drag_select_full_blocks(&mut app, vp, 0, 1);
+
+    {
+        let mut sim = Simulator::with_size(iced::Settings::default(), vp, app.view());
+        let multi_bubble = sim
+            .find(selector::id(MULTI_BLOCK_SELECTION_PILL_ID))
+            .expect("multi-block floating bubble")
+            .bounds();
+        assert!(
+            (multi_bubble.height - text_bubble_h).abs() <= 2.0,
+            "multi-block bubble height ({}) must match text selection bubble height ({text_bubble_h})",
+            multi_bubble.height
+        );
+        for id in [
+            MULTI_BLOCK_GRIPPER_ID,
+            MULTI_BLOCK_MENU_BUTTON_ID,
+            BLOCK_BUBBLE_COPY_ID,
+            BLOCK_BUBBLE_CUT_ID,
+            BLOCK_BUBBLE_PASTE_BELOW_ID,
+            BLOCK_BUBBLE_DUPLICATE_ID,
+            BLOCK_BUBBLE_DELETE_ID,
+            BLOCK_INSERT_BOTTOM_BUTTON_ID,
+        ] {
+            assert!(
+                sim.find(selector::id(id)).is_ok(),
+                "multi-block floating bubble must include control {id:?}"
+            );
+        }
+    }
+
+    // Tapping the drag handle without dragging opens BlockMenu for all selected blocks.
+    let grip_pt = {
+        let mut sim = Simulator::with_size(iced::Settings::default(), vp, app.view());
+        sim.find(selector::id(MULTI_BLOCK_GRIPPER_ID))
+            .expect("multi-block gripper")
+            .bounds()
+            .center()
+    };
+    let tap_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(iced::Settings::default(), vp, app.view());
+        sim.point_at(grip_pt);
+        let _ = sim.simulate([
+            Event::Touch(touch::Event::FingerPressed {
+                id: touch::Finger(7),
+                position: grip_pt,
+            }),
+            Event::Touch(touch::Event::FingerLifted {
+                id: touch::Finger(7),
+                position: grip_pt,
+            }),
+        ]);
+        sim.into_messages().collect()
+    };
+    for m in tap_msgs {
+        let _ = app.update(m);
+    }
+    {
+        let mut sim = Simulator::with_size(iced::Settings::default(), vp, app.view());
+        assert!(sim.find("2 blocks selected").is_ok());
+    }
+
+    // Close BlockMenu, re-select blocks 0..=1, then Copy + Paste below (inserts at last_block + 1 = gap 2).
+    let _ = app.update(Message::DismissOverlay);
+    drag_select_full_blocks(&mut app, vp, 0, 1);
+    click_id_at_size(&mut app, vp, BLOCK_BUBBLE_COPY_ID);
+    assert_eq!(app.inspect_ui_state().status_toast, "Copied 2 blocks");
+
+    drag_select_full_blocks(&mut app, vp, 0, 1);
+    click_id_at_size(&mut app, vp, BLOCK_BUBBLE_PASTE_BELOW_ID);
+    let _ = app.update(Message::PasteBlocksBelowReady(pane, 2, None));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks,
+        vec![
+            (BlockType::Heading1, "First".to_owned()),
+            (BlockType::Quote, "Second".to_owned()),
+            (BlockType::Heading1, "First".to_owned()),
+            (BlockType::Quote, "Second".to_owned()),
+            (BlockType::Text, "Third".to_owned()),
+        ]
+    );
+
+    // Re-select blocks 0..=1, click + on multi-block bubble -> opens InsertPicker targeting gap 2.
+    drag_select_full_blocks(&mut app, vp, 0, 1);
+    click_id_at_size(&mut app, vp, BLOCK_INSERT_BOTTOM_BUTTON_ID);
+    {
+        let mut sim = Simulator::with_size(iced::Settings::default(), vp, app.view());
+        assert!(sim.find("Insert block").is_ok());
+    }
+    let _ = app.update(Message::InsertBlockType(pane, 2, BlockType::Divider));
+    assert_eq!(app.inspect_ui_state().active_doc_blocks[2].0, BlockType::Divider);
+
+    // Re-select blocks 0..=1, click Cut on multi-block bubble -> removes both atomically.
+    drag_select_full_blocks(&mut app, vp, 0, 1);
+    click_id_at_size(&mut app, vp, BLOCK_BUBBLE_CUT_ID);
+    assert_eq!(app.inspect_ui_state().status_toast, "Cut 2 blocks");
+    assert_eq!(app.inspect_ui_state().active_doc_blocks[0].0, BlockType::Divider);
 }

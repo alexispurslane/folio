@@ -221,7 +221,7 @@ impl FolioApp {
             Message::OpenInsertPicker(_, _, _, _)
             | Message::OpenInsertBelowPickerFocused
             | Message::OpenConvertPickerFocused
-            | Message::InsertBlockType(_, _, _) | Message::InsertPickerClipboardLoaded(_) | Message::InsertPickerPasteBlocks(_, _)
+            | Message::InsertBlockType(_, _, _) | Message::InsertPickerClipboardLoaded(_) | Message::InsertPickerPasteBlocks(_, _) | Message::PasteBlocksBelow(_, _) | Message::PasteBlocksBelowReady(_, _, _)
             | Message::BlockPickerQueryChanged(_)
             | Message::BlockPickerGridStep(_)
             | Message::BlockPickerSubmit

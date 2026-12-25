@@ -6,12 +6,11 @@ use crate::PANE_HEADER_SLOT_HEIGHT_PX;
 use crate::doc_widget::{DocumentSignal, LiveTabModel, UnclampedPin};
 use crate::icons;
 use crate::kit;
-use crate::motion_widgets::touch_opaque;
 use crate::workspace::PaneId;
-use folio_core::{ActiveInlineFormats, DocPos, InlineFormatKind, word_range_at};
+use folio_core::{ActiveInlineFormats, BlockType, DocPos, InlineFormatKind, word_range_at};
 use folio_typo::Rect;
-use iced::widget::{Id, button, container, mouse_area, row, space, text};
-use iced::{Alignment, Element, Length, Task, mouse};
+use iced::widget::{Id, container, row};
+use iced::{Alignment, Element, Length, Task};
 
 /// Iced widget ID for the floating selection formatting toolbar.
 pub const SELECTION_TOOLBAR_ID: &str = "selection-format-toolbar";
@@ -80,11 +79,13 @@ pub(super) struct ActiveSelectionInfo {
     pub(super) min_window_y: f32,
 }
 
-/// Resolved active whole-block selection eligible for the compact floating multi-block pill.
+/// Resolved active whole-block selection eligible for the floating multi-block bubble.
 pub(super) struct MultiBlockPillInfo {
     pub(super) pane_id: PaneId,
     pub(super) anchor_block: usize,
+    pub(super) last_block: usize,
     pub(super) selected_count: usize,
+    pub(super) is_sole_metadata: bool,
     /// Pane-local anchor rectangle of the first visible selected block.
     pub(super) local_anchor: Rect,
     pub(super) origin_x: f32,
@@ -158,11 +159,18 @@ impl FolioApp {
                     })
                 })
             })?;
+        let is_sole_metadata = selected_count == 1
+            && tab.doc.read(|doc| {
+                first_block < doc.block_count()
+                    && doc.block(first_block).data.block_type() == BlockType::DocumentMetadata
+            });
         let (origin_x, origin_y, left_w, top_h) = self.pane_canvas_window_origin(pane_id);
         Some(MultiBlockPillInfo {
             pane_id,
             anchor_block: first_block,
+            last_block,
             selected_count,
+            is_sole_metadata,
             local_anchor,
             origin_x,
             origin_y,
@@ -176,81 +184,61 @@ impl FolioApp {
         info: &MultiBlockPillInfo,
     ) -> Element<'a, Message> {
         let p = self.settings.theme.palette();
-        let pill_h = 34.0_f32;
-        let pill_w_est = 136.0_f32;
-
-        let anchor_win_x = info.origin_x + info.local_anchor.x;
-        let anchor_win_y = info.origin_y + info.local_anchor.y;
-        let center_x = anchor_win_x + info.local_anchor.width * 0.5;
-        let px = (center_x - pill_w_est * 0.5).max(info.min_window_x);
-        let py = (anchor_win_y - pill_h - 10.0).max(info.min_window_y);
-
-        let local_menu_x = (px - info.origin_x).max(8.0);
-        let local_menu_y = (py - info.origin_y + pill_h + 6.0).max(8.0);
-
-        let grip_cell = container(icons::icon_svg(
-            icons::GRIP_SVG,
-            14.0,
-            kit::rgba(p.muted_ink),
-        ))
-        .id(Id::new(MULTI_BLOCK_GRIPPER_ID))
-        .width(Length::Fixed(32.0))
-        .height(Length::Fixed(30.0))
-        .center_x(Length::Fixed(32.0))
-        .center_y(Length::Fixed(30.0));
-        let grip_btn = mouse_area(grip_cell)
-            .interaction(mouse::Interaction::Grab)
-            .on_press(Message::BlockGripperPress(
-                info.pane_id,
-                info.anchor_block,
-                local_menu_x,
-                local_menu_y,
-            ))
-            .on_release(Message::BlockDragRelease);
-
-        let divider = container(space::vertical())
-            .width(Length::Fixed(1.0))
-            .height(Length::Fixed(16.0))
-            .style(move |_| kit::flat_surface(p.border));
-
         let label = if info.selected_count == 1 {
             "1 block".to_owned()
         } else {
             format!("{} blocks", info.selected_count)
         };
-        let menu_btn = kit::with_id(
-            MULTI_BLOCK_MENU_BUTTON_ID,
-            button(
-                container(
-                    row![
-                        text(label).size(12.5).color(kit::rgba(p.ink)),
-                        icons::icon_svg(icons::CHEVRON_DOWN_SVG, 11.5, kit::rgba(p.muted_ink)),
-                    ]
-                    .spacing(5)
-                    .align_y(Alignment::Center),
-                )
-                .height(Length::Fill)
-                .center_y(Length::Fill),
-            )
-            .padding([0, 10])
-            .height(Length::Fixed(30.0))
-            .style(move |_, status| kit::right_pill_segment_style(status, p, p.ink, 6.0))
-            .on_press(Message::Document(
-                DocumentSignal::BlockSelectionMenuRequested {
-                    pane_id: info.pane_id.0,
-                    anchor_block: info.anchor_block,
-                },
-            )),
+        let bubble_sz = kit::block_action_bubble_size(!info.is_sole_metadata, Some(label.len()));
+
+        let anchor_win_x = info.origin_x + info.local_anchor.x;
+        let anchor_win_y = info.origin_y + info.local_anchor.y;
+        let center_x = anchor_win_x + info.local_anchor.width * 0.5;
+        let px = (center_x - bubble_sz.width * 0.5).max(info.min_window_x);
+        let py = (anchor_win_y - bubble_sz.height - 10.0).max(info.min_window_y);
+
+        let local_menu_x = (px - info.origin_x).max(8.0);
+        let local_menu_y = (py - info.origin_y + bubble_sz.height + 6.0).max(8.0);
+        let insert_at = info.last_block + 1;
+
+        let bubble = kit::block_action_bubble(
+            kit::BlockActionBubbleSpec {
+                bubble_id: MULTI_BLOCK_SELECTION_PILL_ID,
+                gripper_id: MULTI_BLOCK_GRIPPER_ID,
+                insert_id: crate::BLOCK_INSERT_BOTTOM_BUTTON_ID,
+                selection_badge: Some(kit::BlockBubbleSelectionBadge {
+                    id: MULTI_BLOCK_MENU_BUTTON_ID,
+                    label,
+                    on_press: Message::Document(DocumentSignal::BlockSelectionMenuRequested {
+                        pane_id: info.pane_id.0,
+                        anchor_block: info.anchor_block,
+                    }),
+                }),
+                on_gripper_press: Message::BlockGripperPress(
+                    info.pane_id,
+                    info.anchor_block,
+                    local_menu_x,
+                    local_menu_y,
+                ),
+                on_gripper_release: Message::BlockDragRelease,
+                copy_cut_duplicate: (!info.is_sole_metadata).then_some((
+                    Message::BlockMenuCopy(info.pane_id, info.anchor_block),
+                    Message::BlockMenuCut(info.pane_id, info.anchor_block),
+                    Message::BlockMenuDuplicate(info.pane_id, info.anchor_block),
+                )),
+                on_paste_below: Message::PasteBlocksBelow(info.pane_id, insert_at),
+                on_delete: Message::BlockMenuDelete(info.pane_id, info.anchor_block),
+                on_insert_below: Message::OpenInsertPicker(
+                    info.pane_id,
+                    insert_at,
+                    local_menu_x,
+                    local_menu_y,
+                ),
+            },
+            p,
         );
 
-        let card = container(
-            row![grip_btn, divider, menu_btn].align_y(Alignment::Center),
-        )
-        .id(Id::new(MULTI_BLOCK_SELECTION_PILL_ID))
-        .padding([2, 2])
-        .style(move |_| kit::elevated_popover_surface(p));
-
-        UnclampedPin::clamped(touch_opaque(card), px, py, 8.0).into()
+        UnclampedPin::clamped(bubble, px, py, 8.0).into()
     }
 
     pub(super) fn active_selection_for_toolbar(
@@ -675,26 +663,24 @@ impl FolioApp {
         };
         let link_open = link_url.is_some();
         let link_active = has_link || link_open;
-        let link_btn = kit::with_id(
+        let link_btn = kit::bubble_icon_button(
             SELECTION_LINK_BUTTON_ID,
-            format_pill_button(
-                icons::icon_svg(
-                    icons::LINK_SVG,
-                    13.5,
-                    kit::rgba(if link_active { p.accent } else { p.ink }),
-                ),
-                link_active,
-                if link_open {
-                    Message::SelectionFormat(SelectionFormatAction::CloseLinkEditor)
-                } else {
-                    Message::SelectionFormat(SelectionFormatAction::OpenLinkEditor)
-                },
-                p,
+            icons::icon_svg(
+                icons::LINK_SVG,
+                kit::BUBBLE_ICON_SIZE_PX,
+                kit::rgba(if link_active { p.accent } else { p.ink }),
             ),
+            link_active,
+            if link_open {
+                Message::SelectionFormat(SelectionFormatAction::CloseLinkEditor)
+            } else {
+                Message::SelectionFormat(SelectionFormatAction::OpenLinkEditor)
+            },
+            p,
         );
 
         let resp = self.responsive_metrics();
-        let bar_h = 34.0_f32;
+        let bar_h = kit::FLOATING_BUBBLE_HEIGHT_PX;
         let (bar_body, card_w, bar_w_est): (Element<'a, Message>, Length, f32) =
             if let Some(current_url) = link_url {
                 let input = kit::text_field(
@@ -745,14 +731,13 @@ impl FolioApp {
             )
         };
 
-        let mut card = container(bar_body)
-            .id(Id::new(SELECTION_TOOLBAR_ID))
-            .width(card_w)
-            .padding([4, 5])
-            .style(move |_| kit::elevated_popover_surface(p));
-        if link_open {
-            card = card.max_width(bar_w_est);
-        }
+        let bubble = kit::floating_action_bubble(
+            SELECTION_TOOLBAR_ID,
+            bar_body,
+            card_w,
+            link_open.then_some(bar_w_est),
+            p,
+        );
 
         let center_x = info.anchor_rect.x + info.anchor_rect.width * 0.5;
         let px = (center_x - bar_w_est * 0.5).max(info.min_window_x);
@@ -763,7 +748,7 @@ impl FolioApp {
             (info.anchor_rect.y + info.anchor_rect.height + 8.0).max(info.min_window_y)
         };
 
-        UnclampedPin::clamped(touch_opaque(card), px, py, 8.0).into()
+        UnclampedPin::clamped(bubble, px, py, 8.0).into()
     }
 }
 
@@ -771,32 +756,26 @@ fn view_clipboard_buttons<'a>(
     p: crate::theme::ThemePalette,
 ) -> [Element<'a, Message>; 3] {
     [
-        kit::with_id(
+        kit::bubble_svg_button(
             SELECTION_COPY_BUTTON_ID,
-            format_pill_button(
-                icons::icon_svg(icons::COPY_SVG, 13.0, kit::rgba(p.ink)),
-                false,
-                Message::SelectionFormat(SelectionFormatAction::Copy),
-                p,
-            ),
+            icons::COPY_SVG,
+            p.ink,
+            Message::SelectionFormat(SelectionFormatAction::Copy),
+            p,
         ),
-        kit::with_id(
+        kit::bubble_svg_button(
             SELECTION_CUT_BUTTON_ID,
-            format_pill_button(
-                icons::icon_svg(icons::SCISSORS_SVG, 13.0, kit::rgba(p.ink)),
-                false,
-                Message::SelectionFormat(SelectionFormatAction::Cut),
-                p,
-            ),
+            icons::SCISSORS_SVG,
+            p.ink,
+            Message::SelectionFormat(SelectionFormatAction::Cut),
+            p,
         ),
-        kit::with_id(
+        kit::bubble_svg_button(
             SELECTION_PASTE_BUTTON_ID,
-            format_pill_button(
-                icons::icon_svg(icons::CLIPBOARD_PASTE_SVG, 13.0, kit::rgba(p.ink)),
-                false,
-                Message::SelectionFormat(SelectionFormatAction::Paste),
-                p,
-            ),
+            icons::CLIPBOARD_PASTE_SVG,
+            p.ink,
+            Message::SelectionFormat(SelectionFormatAction::Paste),
+            p,
         ),
     ]
 }
@@ -816,97 +795,55 @@ fn view_format_buttons<'a>(
 ) -> Element<'a, Message> {
     let icon_color = |active: bool| if active { p.accent } else { p.ink };
     let [copy_btn, cut_btn, paste_btn] = view_clipboard_buttons(p);
-    let bold_btn = kit::with_id(
+    let bold_btn = kit::bubble_icon_button(
         SELECTION_BOLD_BUTTON_ID,
-        format_pill_button(
-            kit::inline_format_icon(InlineFormatKind::Bold, icon_color(formats.is_bold())),
-            formats.is_bold(),
-            Message::SelectionFormat(SelectionFormatAction::Toggle(InlineFormatKind::Bold)),
-            p,
-        ),
+        kit::inline_format_icon(InlineFormatKind::Bold, icon_color(formats.is_bold())),
+        formats.is_bold(),
+        Message::SelectionFormat(SelectionFormatAction::Toggle(InlineFormatKind::Bold)),
+        p,
     );
-    let italic_btn = kit::with_id(
+    let italic_btn = kit::bubble_icon_button(
         SELECTION_ITALIC_BUTTON_ID,
-        format_pill_button(
-            kit::inline_format_icon(InlineFormatKind::Italic, icon_color(formats.is_italic())),
-            formats.is_italic(),
-            Message::SelectionFormat(SelectionFormatAction::Toggle(InlineFormatKind::Italic)),
-            p,
-        ),
+        kit::inline_format_icon(InlineFormatKind::Italic, icon_color(formats.is_italic())),
+        formats.is_italic(),
+        Message::SelectionFormat(SelectionFormatAction::Toggle(InlineFormatKind::Italic)),
+        p,
     );
     let is_underlined = formats.is_underline();
-    let underline_btn = kit::with_id(
+    let underline_btn = kit::bubble_icon_button(
         SELECTION_UNDERLINE_BUTTON_ID,
-        format_pill_button(
-            kit::inline_format_icon(InlineFormatKind::Underline, icon_color(is_underlined)),
-            is_underlined,
-            Message::SelectionFormat(SelectionFormatAction::Toggle(
-                InlineFormatKind::Underline,
-            )),
-            p,
-        ),
+        kit::inline_format_icon(InlineFormatKind::Underline, icon_color(is_underlined)),
+        is_underlined,
+        Message::SelectionFormat(SelectionFormatAction::Toggle(
+            InlineFormatKind::Underline,
+        )),
+        p,
     );
-    let strike_btn = kit::with_id(
+    let strike_btn = kit::bubble_icon_button(
         SELECTION_STRIKE_BUTTON_ID,
-        format_pill_button(
-            kit::inline_format_icon(
-                InlineFormatKind::Strikethrough,
-                icon_color(formats.is_strikethrough()),
-            ),
-            formats.is_strikethrough(),
-            Message::SelectionFormat(SelectionFormatAction::Toggle(
-                InlineFormatKind::Strikethrough,
-            )),
-            p,
+        kit::inline_format_icon(
+            InlineFormatKind::Strikethrough,
+            icon_color(formats.is_strikethrough()),
         ),
+        formats.is_strikethrough(),
+        Message::SelectionFormat(SelectionFormatAction::Toggle(
+            InlineFormatKind::Strikethrough,
+        )),
+        p,
     );
-    let mk_divider = || {
-        container(
-            container(iced::widget::space::vertical())
-                .width(Length::Fixed(1.0))
-                .height(Length::Fixed(14.0))
-                .style(move |_| kit::flat_surface(p.border)),
-        )
-        .padding([0, 3])
-    };
     row![
         copy_btn,
         cut_btn,
         paste_btn,
-        mk_divider(),
+        kit::bubble_divider(p),
         bold_btn,
         italic_btn,
         underline_btn,
         strike_btn,
-        mk_divider(),
+        kit::bubble_divider(p),
         link_btn,
     ]
     .spacing(2)
     .align_y(Alignment::Center)
-    .into()
-}
-
-fn format_pill_button<'a>(
-    label: impl Into<Element<'a, Message>>,
-    active: bool,
-    on_press: Message,
-    p: crate::theme::ThemePalette,
-) -> Element<'a, Message> {
-    button(
-        container(label)
-            .width(Length::Fixed(26.0))
-            .height(Length::Fixed(24.0))
-            .center_x(Length::Fixed(26.0))
-            .center_y(Length::Fixed(24.0)),
-    )
-    .padding(0)
-    .style(move |_, status| {
-        if active {
-            kit::tab_toggle_style(true, status, p)
-        } else {
-            kit::menu_row_style(status, p)
-        }
-    })
-    .on_press(on_press)
     .into()
 }

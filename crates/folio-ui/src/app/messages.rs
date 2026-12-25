@@ -192,6 +192,8 @@ pub enum Message {
     InsertBlockType(PaneId, usize, BlockType),
     InsertPickerClipboardLoaded(Option<String>),
     InsertPickerPasteBlocks(PaneId, usize),
+    PasteBlocksBelow(PaneId, usize),
+    PasteBlocksBelowReady(PaneId, usize, Option<String>),
     BlockPickerQueryChanged(String),
     BlockPickerGridStep(isize),
     BlockPickerSubmit,

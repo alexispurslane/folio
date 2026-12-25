@@ -120,6 +120,11 @@ impl FolioApp {
             Message::InsertPickerPasteBlocks(pane_id, insert_at) => {
                 self.handle_insert_picker_paste_blocks(pane_id, insert_at)
             }
+            Message::PasteBlocksBelow(pane_id, insert_at) => clipboard::read()
+                .map(move |text| Message::PasteBlocksBelowReady(pane_id, insert_at, text)),
+            Message::PasteBlocksBelowReady(pane_id, insert_at, text) => {
+                self.handle_paste_blocks_below_ready(pane_id, insert_at, text)
+            }
             Message::BlockMenuDuplicate(pane_id, block_idx) => {
                 self.overlay.close_block_menu();
                 let focus_task = self.focus_editor();
@@ -910,33 +915,15 @@ impl FolioApp {
         &self,
         picker: &InsertPickerState,
     ) -> Option<InsertPastePayload> {
-        if !picker.is_insert() {
-            return None;
-        }
-        let external_clip = picker
-            .clipboard_text
-            .as_deref()
-            .filter(|s| !s.trim().is_empty());
-        if let Some(copied) = self.copied_blocks.as_ref()
-            && !copied.blocks.is_empty()
-            && external_clip.is_none_or(|clip| clip.trim() == copied.markdown.trim())
-        {
-            let label = paste_blocks_label(copied.blocks.len());
-            return Some(InsertPastePayload::StructuredBlocks {
-                blocks: copied.blocks.clone(),
-                label,
-            });
-        }
-        let clip = external_clip?;
-        let parsed = folio_core::parse_markdown_to_blocks(clip);
-        if parsed.is_empty() {
-            return None;
-        }
-        let label = paste_blocks_label(parsed.len());
-        Some(InsertPastePayload::ClipboardMarkdown {
-            text: clip.to_owned(),
-            label,
-        })
+        picker
+            .is_insert()
+            .then(|| {
+                resolve_blocks_to_paste(
+                    self.copied_blocks.as_ref(),
+                    picker.clipboard_text.as_deref(),
+                )
+            })
+            .flatten()
     }
 
     pub(super) fn resolve_insert_picker_paste_for_submit(
@@ -954,6 +941,20 @@ impl FolioApp {
         matched.then_some((insert_at, payload))
     }
 
+    fn handle_paste_blocks_below_ready(
+        &mut self,
+        pane_id: PaneId,
+        insert_at: usize,
+        text: Option<String>,
+    ) -> Task<Message> {
+        let Some(payload) = resolve_blocks_to_paste(self.copied_blocks.as_ref(), text.as_deref())
+        else {
+            self.status_toast = "Clipboard is empty".into();
+            return self.focus_editor();
+        };
+        self.commit_paste_blocks_payload(pane_id, insert_at, payload)
+    }
+
     fn handle_insert_picker_paste_blocks(
         &mut self,
         pane_id: PaneId,
@@ -961,20 +962,22 @@ impl FolioApp {
     ) -> Task<Message> {
         let payload = match self.overlay.as_insert_picker() {
             Some(picker) => self.resolve_insert_picker_paste(picker),
-            None => self
-                .copied_blocks
-                .as_ref()
-                .filter(|c| !c.blocks.is_empty())
-                .map(|c| InsertPastePayload::StructuredBlocks {
-                    label: paste_blocks_label(c.blocks.len()),
-                    blocks: c.blocks.clone(),
-                }),
+            None => resolve_blocks_to_paste(self.copied_blocks.as_ref(), None),
         };
         self.overlay.close_insert_picker();
-        let focus_task = self.focus_editor();
         let Some(payload) = payload else {
-            return focus_task;
+            return self.focus_editor();
         };
+        self.commit_paste_blocks_payload(pane_id, insert_at, payload)
+    }
+
+    fn commit_paste_blocks_payload(
+        &mut self,
+        pane_id: PaneId,
+        insert_at: usize,
+        payload: InsertPastePayload,
+    ) -> Task<Message> {
+        let focus_task = self.focus_editor();
         let blocks = payload.into_blocks();
         if blocks.is_empty() {
             return focus_task;
@@ -1303,12 +1306,26 @@ impl InsertPastePayload {
     }
 }
 
-fn paste_blocks_label(count: usize) -> String {
-    if count == 1 {
-        "Paste block".to_owned()
-    } else {
-        format!("Paste {count} blocks")
+fn resolve_blocks_to_paste(
+    copied: Option<&super::CopiedBlocksClipboard>,
+    external_clipboard: Option<&str>,
+) -> Option<InsertPastePayload> {
+    let ext = external_clipboard.filter(|s| !s.trim().is_empty());
+    if let Some(c) = copied
+        && !c.blocks.is_empty()
+        && ext.is_none_or(|clip| clip.trim() == c.markdown.trim())
+    {
+        return Some(InsertPastePayload::StructuredBlocks {
+            label: block_action_toast("Paste", c.blocks.len()),
+            blocks: c.blocks.clone(),
+        });
     }
+    let clip = ext?;
+    let parsed = folio_core::parse_markdown_to_blocks(clip);
+    (!parsed.is_empty()).then(|| InsertPastePayload::ClipboardMarkdown {
+        label: block_action_toast("Paste", parsed.len()),
+        text: clip.to_owned(),
+    })
 }
 
 fn capture_blocks_from_doc(doc: &DocumentBuffer, targets: &[usize]) -> (Vec<BlockData>, String) {

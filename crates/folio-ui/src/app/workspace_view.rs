@@ -997,84 +997,56 @@ impl FolioApp {
             return None;
         }
 
-        let pill_size = super::responsive_ops::ACTIVE_BLOCK_HANDLE_PILL_SIZE;
-        let pill_pos = super::compute_active_block_handle_pos(br, iced::Size::new(vp_w, vp_h), pill_size);
+        let is_sole_metadata = br.block_type == BlockType::DocumentMetadata;
+        let pill_size = kit::block_action_bubble_size(!is_sole_metadata, None);
+        let mut pill_pos =
+            super::compute_active_block_handle_pos(br, iced::Size::new(vp_w, vp_h), pill_size);
+        let has_narrow_comment_pill = pill_pos.y + pill_size.height > br.y
+            && (vp_w - (br.x + br.width + 18.0) - 14.0) < super::MARGIN_GUTTER_MIN_WIDE_PX
+            && tab.doc.read(|doc| {
+                br.block_idx < doc.block_count()
+                    && !doc
+                        .block_annotations_or_empty(doc.block(br.block_idx).id)
+                        .comments()
+                        .is_empty()
+            });
+        if has_narrow_comment_pill {
+            let comment_pill_x = (vp_w - 40.0).max(8.0);
+            pill_pos.x = pill_pos
+                .x
+                .min((comment_pill_x - 6.0 - pill_size.width).max(4.0));
+        }
         let p = self.settings.theme.palette();
-        let dark = kit::is_dark_palette(p);
         let menu_x = pill_pos.x;
         let menu_y = pill_pos.y + pill_size.height + 6.0;
+        let insert_at = br.block_idx + 1;
 
-        let grip_cell = container(icons::icon_svg(icons::GRIP_SVG, 14.0, kit::rgba(p.muted_ink)))
-            .id(Id::new("block-drag-gripper"))
-            .width(Length::Fixed(33.0))
-            .height(Length::Fixed(pill_size.height))
-            .center_x(Length::Fixed(33.0))
-            .center_y(Length::Fixed(pill_size.height));
-        let grip_btn = mouse_area(grip_cell)
-            .interaction(mouse::Interaction::Grab)
-            .on_press(Message::BlockGripperPress(
-                pane_id,
-                br.block_idx,
-                menu_x,
-                menu_y,
-            ))
-            .on_release(Message::BlockDragRelease);
-
-        let divider = container(space::horizontal())
-            .width(Length::Fixed(1.0))
-            .height(Length::Fixed(16.0))
-            .style(move |_| kit::flat_surface(p.border));
-
-        let plus_btn = button(
-            container(icons::icon_svg(icons::PLUS_SVG, 14.0, kit::rgba(p.muted_ink)))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .center_x(Length::Fill)
-                .center_y(Length::Fill),
-        )
-        .padding(0)
-        .width(Length::Fixed(33.0))
-        .height(Length::Fixed(pill_size.height))
-        .style(move |_, status| kit::right_pill_segment_style(status, p, p.muted_ink, 7.0))
-        .on_press(Message::OpenInsertPicker(
-            pane_id,
-            br.block_idx + 1,
-            menu_x,
-            menu_y,
-        ));
-
-        let pill = container(
-            row![
-                grip_btn,
-                divider,
-                kit::with_id(BLOCK_INSERT_BOTTOM_BUTTON_ID, plus_btn),
-            ]
-            .align_y(Alignment::Center),
-        )
-        .id(Id::new(super::ACTIVE_BLOCK_HANDLE_PILL_ID))
-        .width(Length::Fixed(pill_size.width))
-        .height(Length::Fixed(pill_size.height))
-        .style(move |_| container::Style {
-            background: Some(Background::Color(kit::rgba(p.paper))),
-            border: Border {
-                color: kit::rgba(p.border),
-                width: 1.0,
-                radius: 8.0.into(),
+        let bubble = kit::block_action_bubble(
+            kit::BlockActionBubbleSpec {
+                bubble_id: super::ACTIVE_BLOCK_HANDLE_PILL_ID,
+                gripper_id: "block-drag-gripper",
+                insert_id: BLOCK_INSERT_BOTTOM_BUTTON_ID,
+                selection_badge: None,
+                on_gripper_press: Message::BlockGripperPress(
+                    pane_id,
+                    br.block_idx,
+                    menu_x,
+                    menu_y,
+                ),
+                on_gripper_release: Message::BlockDragRelease,
+                copy_cut_duplicate: (!is_sole_metadata).then_some((
+                    Message::BlockMenuCopy(pane_id, br.block_idx),
+                    Message::BlockMenuCut(pane_id, br.block_idx),
+                    Message::BlockMenuDuplicate(pane_id, br.block_idx),
+                )),
+                on_paste_below: Message::PasteBlocksBelow(pane_id, insert_at),
+                on_delete: Message::BlockMenuDelete(pane_id, br.block_idx),
+                on_insert_below: Message::OpenInsertPicker(pane_id, insert_at, menu_x, menu_y),
             },
-            shadow: Shadow {
-                color: Color::from_rgba(0.0, 0.0, 0.0, if dark { 0.36 } else { 0.11 }),
-                offset: Vector::new(0.0, 2.0),
-                blur_radius: 8.0,
-            },
-            ..container::Style::default()
-        });
+            p,
+        );
 
-        Some(
-            pin(crate::motion_widgets::touch_opaque(pill))
-                .x(pill_pos.x)
-                .y(pill_pos.y)
-                .into(),
-        )
+        Some(pin(bubble).x(pill_pos.x).y(pill_pos.y).into())
     }
 
     fn view_split_drop_overlay(&self, pane_id: PaneId, visible: bool) -> Element<'_, Message> {

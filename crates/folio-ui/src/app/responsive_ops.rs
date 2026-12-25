@@ -37,11 +37,8 @@ pub const SETTINGS_MODAL_CARD_ID: &str = "settings-modal-card";
 /// Stable semantic Iced widget ID for the compact Settings detail Back button.
 pub const SETTINGS_BACK_BUTTON_ID: &str = "settings-back";
 
-/// Stable semantic Iced widget ID for the hover-free active-block floating handle pill (`⋮⋮ | +`).
+/// Stable semantic Iced widget ID for the hover-free active-block floating action bubble.
 pub const ACTIVE_BLOCK_HANDLE_PILL_ID: &str = "active-block-handle-pill";
-
-/// Logical dimensions `(width, height)` of the floating active-block handle pill (`⋮⋮ | +`).
-pub(super) const ACTIVE_BLOCK_HANDLE_PILL_SIZE: Size = Size::new(68.0, 28.0);
 
 /// Computes pane-local `(x, y)` for the hover-free active-block floating handle pill.
 ///

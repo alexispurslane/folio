@@ -21,9 +21,18 @@
 //!
 //! See `docs/ui-kit.md` for the full component catalog and decision rules.
 
+mod bubbles;
 mod buttons;
 mod forms;
 mod surfaces;
+
+pub use bubbles::{
+    BLOCK_BUBBLE_COPY_ID, BLOCK_BUBBLE_CUT_ID, BLOCK_BUBBLE_DELETE_ID, BLOCK_BUBBLE_DUPLICATE_ID,
+    BLOCK_BUBBLE_PASTE_BELOW_ID, BUBBLE_ICON_BTN_H_PX, BUBBLE_ICON_BTN_W_PX, BUBBLE_ICON_SIZE_PX,
+    BlockActionBubbleSpec, BlockBubbleSelectionBadge, FLOATING_BUBBLE_HEIGHT_PX,
+    block_action_bubble, block_action_bubble_size, bubble_divider, bubble_icon_button,
+    bubble_svg_button, floating_action_bubble,
+};
 
 pub use buttons::{
     ConcentricPillState, ConcentricPillStyleSpec, MenuActionRowSpec, MenuSubmenuRowSpec,
