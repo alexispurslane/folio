@@ -342,6 +342,8 @@ impl FolioApp {
         palette: &'a CommandPaletteState,
     ) -> Element<'a, Message> {
         let p = self.settings.theme.palette();
+        let resp = self.responsive_metrics();
+        let phone = resp.is_phone_width();
         let ctx = self.palette_context();
         let matches = rank_palette_commands(
             &palette.query,
@@ -372,10 +374,9 @@ impl FolioApp {
             .on_input(|q| Message::Palette(PaletteMessage::QueryChanged(q)))
             .on_submit(Message::Palette(PaletteMessage::Submit));
 
-        let header = row![
+        let mut header = row![
             icons::icon_svg(icons::SEARCH_SVG, 16.0, kit::rgba(p.muted_ink)),
             search_input,
-            view_shortcut_pill(shortcut_badge, p, false),
         ]
         .spacing(10)
         .padding(Padding {
@@ -385,6 +386,9 @@ impl FolioApp {
             left: 14.0,
         })
         .align_y(Alignment::Center);
+        if !phone {
+            header = header.push(view_shortcut_pill(shortcut_badge, p, false));
+        }
 
         let mut list = column![].spacing(2).padding([6, 6]);
         if matches.is_empty() {
@@ -398,18 +402,34 @@ impl FolioApp {
             );
         } else {
             for (idx, hit) in matches.iter().enumerate() {
-                list = list.push(self.view_palette_row(idx, idx == selected_idx, *hit));
+                list = list.push(self.view_palette_row(idx, idx == selected_idx, *hit, !phone));
             }
         }
 
+        let appear = self.motion.modal_appear.value();
+        let top_base = if resp.is_short_height() {
+            10.0
+        } else if phone {
+            24.0
+        } else {
+            76.0
+        };
+        let side_pad = if resp.is_compact_width() { 8.0 } else { 24.0 };
+        let bottom_pad = if resp.is_short_height() { 8.0 } else { 24.0 };
+        let top_pad = (top_base - ((1.0 - appear) * 8.0).round()).max(8.0);
+        let max_list_h = (resp.window_size.height - top_pad - bottom_pad - 60.0).clamp(80.0, 420.0);
+        let card_w = resp.clamp_popover_width(540.0);
+
+        let scrolled_list = container(iced::widget::scrollable(list).height(Length::Shrink))
+            .width(Length::Fill)
+            .max_height(max_list_h);
         let card = opaque(
-            container(column![header, kit::faint_seam_h(p), list])
+            container(column![header, kit::faint_seam_h(p), scrolled_list])
                 .id(Id::new("command-palette-modal"))
-                .width(Length::Fixed(540.0))
+                .width(Length::Fixed(card_w))
                 .style(move |_| kit::elevated_popover_surface(p)),
         );
 
-        let appear = self.motion.modal_appear.value();
         let backdrop_alpha = (if kit::is_dark_palette(p) { 0.32 } else { 0.14 }) * appear;
         let backdrop = mouse_area(
             container(space::horizontal())
@@ -431,15 +451,14 @@ impl FolioApp {
         )
         .on_press(Message::Palette(PaletteMessage::Close));
 
-        let top_pad = 76.0 - ((1.0 - appear) * 8.0).round();
         let positioned = container(card)
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(Padding {
                 top: top_pad,
-                right: 24.0,
-                bottom: 24.0,
-                left: 24.0,
+                right: side_pad,
+                bottom: bottom_pad,
+                left: side_pad,
             })
             .align_x(iced::alignment::Horizontal::Center)
             .align_y(iced::alignment::Vertical::Top);
@@ -452,6 +471,7 @@ impl FolioApp {
         idx: usize,
         is_selected: bool,
         hit: PaletteMatch,
+        show_shortcut: bool,
     ) -> Element<'a, Message> {
         let p = self.settings.theme.palette();
         let dimmed = hit.unavailable_reason.is_some();
@@ -467,7 +487,9 @@ impl FolioApp {
         .spacing(10)
         .align_y(Alignment::Center);
 
-        if let Some(shortcut) = hit.spec.shortcut_for(self.settings.keymap_mode) {
+        if show_shortcut
+            && let Some(shortcut) = hit.spec.shortcut_for(self.settings.keymap_mode)
+        {
             top = top.push(view_shortcut_pill(shortcut, p, dimmed));
         }
 

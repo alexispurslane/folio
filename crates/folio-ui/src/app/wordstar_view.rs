@@ -52,6 +52,7 @@ struct HudRenderContext {
     formats: ActiveInlineFormats,
     last_fired: Option<WordStarSlot>,
     reveal: f32,
+    max_rail_width: f32,
 }
 
 struct HudLayoutGeometry {
@@ -104,8 +105,9 @@ impl FolioApp {
         }
 
         let (origin_x, origin_y, _, top_h) = self.pane_canvas_window_origin(pane_id);
-        let vp_w = tab.last_viewport_width.max(480.0);
-        let vp_h = tab.last_viewport_height.max(320.0);
+        let vp_w = tab.last_viewport_width.max(240.0);
+        let vp_h = tab.last_viewport_height.max(180.0);
+        let max_rail_width = (vp_w - 12.0).max(200.0);
         let formats = tab
             .session
             .selection()
@@ -139,38 +141,38 @@ impl FolioApp {
         };
 
         let mut layers: Vec<Element<'_, Message>> = Vec::with_capacity(7);
+        let make_ctx = |has_sel: bool, reveal: f32| HudRenderContext {
+            palette: self.settings.theme.palette(),
+            select_mode: shift_held,
+            has_selection: has_sel,
+            selected_block_count: tab.selected_blocks.len(),
+            ring: self.settings.wordstar_ring,
+            formats: formats.clone(),
+            last_fired: self.input.wordstar_hud.last_fired,
+            reveal: reveal.clamp(0.05, 1.0),
+            max_rail_width,
+        };
 
         if full_alpha > 0.01 {
-            let full_ctx = HudRenderContext {
-                palette: self.settings.theme.palette(),
-                select_mode: shift_held,
-                has_selection: sel_eligible,
-                selected_block_count: tab.selected_blocks.len(),
-                ring: self.settings.wordstar_ring,
-                formats: formats.clone(),
-                last_fired: self.input.wordstar_hud.last_fired,
-                reveal: full_alpha.clamp(0.05, 1.0),
-            };
+            let full_ctx = make_ctx(sel_eligible, full_alpha);
             push_full_hud_layers(&mut layers, &full_ctx, &geom, full_alpha);
         }
 
         if deck_alpha > 0.01 {
-            let deck_ctx = HudRenderContext {
-                palette: self.settings.theme.palette(),
-                select_mode: shift_held,
-                has_selection: sel_eligible,
-                selected_block_count: tab.selected_blocks.len(),
-                ring: self.settings.wordstar_ring,
-                formats: formats.clone(),
-                last_fired: self.input.wordstar_hud.last_fired,
-                reveal: deck_alpha.clamp(0.05, 1.0),
-            };
+            let deck_ctx = make_ctx(sel_eligible, deck_alpha);
             let frame_cx = frame.0 + frame.2 * 0.5;
+            let deck_est_h = if vp_w < 440.0 {
+                112.0
+            } else if vp_w < 680.0 {
+                74.0
+            } else {
+                RAIL_HEIGHT_PX
+            };
             let teal_y = (lower_base_y
                 + RAIL_ROW_STRIDE_PX
                 + RAIL_ROW_STRIDE_PX * sel_alpha
                 + 6.0 * (1.0 - deck_alpha))
-                .min(origin_y + vp_h - RAIL_HEIGHT_PX - 4.0);
+                .min((origin_y + vp_h - deck_est_h - 4.0).max(top_h + 6.0));
             layers.push(
                 UnclampedPin::clamped_anchored(
                     opaque(kit::with_id(
@@ -186,16 +188,7 @@ impl FolioApp {
         }
 
         if sel_alpha > 0.01 && sel_eligible {
-            let sel_ctx = HudRenderContext {
-                palette: self.settings.theme.palette(),
-                select_mode: shift_held,
-                has_selection: true,
-                selected_block_count: tab.selected_blocks.len(),
-                ring: self.settings.wordstar_ring,
-                formats,
-                last_fired: self.input.wordstar_hud.last_fired,
-                reveal: sel_alpha.clamp(0.05, 1.0),
-            };
+            let sel_ctx = make_ctx(true, sel_alpha);
             let frame_cx = frame.0 + frame.2 * 0.5;
             let sel_only_y =
                 (frame.1 + frame.3 + 1.5).min(origin_y + vp_h - RAIL_HEIGHT_PX - 4.0);
@@ -322,15 +315,18 @@ pub(super) fn compute_active_block_frame(
     }
     if min_x < max_x && min_y < max_y {
         let fx = (ox + min_x - 8.0).max(ox + 8.0);
-        let fy = (oy + min_y - 6.0).clamp(oy + 4.0, oy + vp_h - 140.0);
-        let fw = (max_x - min_x + 16.0).min(vp_w - 16.0);
+        let max_fy = (oy + vp_h - 140.0).max(oy + 4.0);
+        let fy = (oy + min_y - 6.0).clamp(oy + 4.0, max_fy);
+        let fw = (max_x - min_x + 16.0).min((vp_w - 16.0).max(160.0));
         let fh = (max_y - min_y + 8.0).clamp(32.0, (vp_h - 160.0).max(48.0));
         (fx, fy, fw, fh)
     } else {
         let caret = tab.current_caret_rect();
-        let fw = (vp_w * 0.68).clamp(320.0, 680.0);
+        let max_fw = (vp_w - 16.0).clamp(160.0, 680.0);
+        let fw = (vp_w * 0.68).clamp(160.0_f32.min(max_fw), max_fw);
         let fx = ox + (vp_w - fw) * 0.5;
-        let fy = (oy + caret.y + focus_offset_y - 8.0).clamp(oy + 56.0, oy + vp_h - 170.0);
+        let max_fallback_fy = (oy + vp_h - 170.0).max(oy + 56.0);
+        let fy = (oy + caret.y + focus_offset_y - 8.0).clamp(oy + 56.0, max_fallback_fy);
         (fx, fy, fw, 56.0)
     }
 }
@@ -557,6 +553,19 @@ fn action_text_pill<'a>(
     rail_button(slot, inner, accent, false, ctx)
 }
 
+fn wrap_rail_row<'a>(
+    r: iced::widget::Row<'a, Message>,
+    max_rail_width: f32,
+) -> Element<'a, Message> {
+    if max_rail_width < 660.0 {
+        container(r.wrap().vertical_spacing(3))
+            .max_width((max_rail_width - 8.0).max(180.0))
+            .into()
+    } else {
+        r.into()
+    }
+}
+
 fn view_top_motion_rail<'a>(ctx: &HudRenderContext) -> Element<'a, Message> {
     let accent = if ctx.select_mode {
         ctx.palette.accent
@@ -571,7 +580,12 @@ fn view_top_motion_rail<'a>(ctx: &HudRenderContext) -> Element<'a, Message> {
     if ctx.ring == WordStarRingMode::Extended {
         r = r.push(motion_pill(WordStarSlot::BlockUp, ctx));
     }
-    rail_shell(r, accent, ctx.palette, ctx.reveal)
+    rail_shell(
+        wrap_rail_row(r, ctx.max_rail_width),
+        accent,
+        ctx.palette,
+        ctx.reveal,
+    )
 }
 
 fn view_side_motion_rail<'a>(ctx: &HudRenderContext, left: bool) -> Element<'a, Message> {
@@ -609,7 +623,12 @@ fn view_lower_motion_rail<'a>(ctx: &HudRenderContext) -> Element<'a, Message> {
     if ctx.ring == WordStarRingMode::Extended {
         lower_motion = lower_motion.push(motion_pill(WordStarSlot::BlockDown, ctx));
     }
-    rail_shell(lower_motion, motion_accent, ctx.palette, ctx.reveal)
+    rail_shell(
+        wrap_rail_row(lower_motion, ctx.max_rail_width),
+        motion_accent,
+        ctx.palette,
+        ctx.reveal,
+    )
 }
 
 fn view_selection_verbs_rail<'a>(ctx: &HudRenderContext) -> Element<'a, Message> {
@@ -650,7 +669,12 @@ fn view_selection_verbs_rail<'a>(ctx: &HudRenderContext) -> Element<'a, Message>
     ]
     .spacing(2)
     .align_y(Alignment::Center);
-    rail_shell(sel_row, sel_accent, ctx.palette, ctx.reveal)
+    rail_shell(
+        wrap_rail_row(sel_row, ctx.max_rail_width),
+        sel_accent,
+        ctx.palette,
+        ctx.reveal,
+    )
 }
 
 fn view_always_on_action_deck<'a>(ctx: &HudRenderContext) -> Element<'a, Message> {
@@ -661,24 +685,34 @@ fn view_always_on_action_deck<'a>(ctx: &HudRenderContext) -> Element<'a, Message
         teal[2],
         (0.36 * ctx.reveal).clamp(0.0, 1.0),
     ];
-    let always_on = row![
+    let mut always_on = row![
         action_text_pill(WordStarSlot::EditPaste, teal, ctx),
         action_text_pill(WordStarSlot::EditUndo, teal, ctx),
         action_text_pill(WordStarSlot::EditRedo, teal, ctx),
-        container(
-            container(space::vertical())
-                .width(Length::Fixed(1.0))
-                .height(Length::Fixed(20.0))
-                .style(move |_| kit::flat_surface(divider_color)),
-        )
-        .padding([0, 2]),
-        action_text_pill(WordStarSlot::BlockMoveUp, teal, ctx),
-        action_text_pill(WordStarSlot::BlockMoveDown, teal, ctx),
-        action_text_pill(WordStarSlot::BlockDuplicate, teal, ctx),
-        action_text_pill(WordStarSlot::BlockTurnInto, teal, ctx),
-        action_text_pill(WordStarSlot::BlockInsertBelow, teal, ctx),
     ]
     .spacing(2)
     .align_y(Alignment::Center);
-    rail_shell(always_on, teal, ctx.palette, ctx.reveal)
+    if ctx.max_rail_width >= 660.0 {
+        always_on = always_on.push(
+            container(
+                container(space::vertical())
+                    .width(Length::Fixed(1.0))
+                    .height(Length::Fixed(20.0))
+                    .style(move |_| kit::flat_surface(divider_color)),
+            )
+            .padding([0, 2]),
+        );
+    }
+    always_on = always_on
+        .push(action_text_pill(WordStarSlot::BlockMoveUp, teal, ctx))
+        .push(action_text_pill(WordStarSlot::BlockMoveDown, teal, ctx))
+        .push(action_text_pill(WordStarSlot::BlockDuplicate, teal, ctx))
+        .push(action_text_pill(WordStarSlot::BlockTurnInto, teal, ctx))
+        .push(action_text_pill(WordStarSlot::BlockInsertBelow, teal, ctx));
+    rail_shell(
+        wrap_rail_row(always_on, ctx.max_rail_width),
+        teal,
+        ctx.palette,
+        ctx.reveal,
+    )
 }

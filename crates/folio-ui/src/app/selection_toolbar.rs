@@ -142,12 +142,15 @@ impl FolioApp {
     /// canvas in window-space logical pixels, shared by window-level anchored popovers and the
     /// selection formatting toolbar.
     pub(super) fn pane_canvas_window_origin(&self, pane_id: PaneId) -> (f32, f32, f32, f32) {
-        let left_w = if self.settings.panels.outline_open {
+        let resp = self.responsive_metrics();
+        let left_w = if self.settings.panels.outline_open
+            && resp.left_sidebar_placement == crate::responsive::SidebarPlacement::Docked
+        {
             super::inspector_view::LEFT_SIDEBAR_WIDTH
         } else {
             0.0
         };
-        let top_h = 40.0
+        let top_h = resp.titlebar_height()
             + if self.workspace.pane_count() > 1 {
                 PANE_HEADER_SLOT_HEIGHT_PX
             } else {
@@ -173,13 +176,17 @@ impl FolioApp {
             .into_iter()
             .find_map(|(id, rect)| (id == pane_id).then_some(rect))
             .unwrap_or(crate::workspace::PaneRect::FULL);
-        let right_w = if self.settings.panels.right_panel_open {
-            super::inspector_view::RIGHT_SIDEBAR_WIDTH
-        } else {
-            0.0
-        };
-        let approx_ws_w = (1280.0 - left_w - right_w).max(200.0);
-        let approx_ws_h = (800.0 - top_h).max(200.0);
+        let approx_ws_w = resp.center_editor_width.max(200.0);
+        let approx_ws_h = (resp.window_size.height - top_h).max(160.0);
+        if resp.stack_vertical_splits() {
+            let pane_ids = self.workspace.pane_ids();
+            let count = pane_ids.len().max(1) as f32;
+            let idx = pane_ids
+                .iter()
+                .position(|&id| id == pane_id)
+                .unwrap_or(0) as f32;
+            return (left_w, top_h + (idx / count) * approx_ws_h, left_w, top_h);
+        }
         (
             left_w + pane_rect.x * approx_ws_w,
             top_h + pane_rect.y * approx_ws_h,
@@ -481,6 +488,7 @@ impl FolioApp {
             ),
         );
 
+        let resp = self.responsive_metrics();
         let bar_h = 34.0_f32;
         let (bar_body, card_w, bar_w_est): (Element<'a, Message>, Length, f32) =
             if let Some(current_url) = link_url {
@@ -504,7 +512,7 @@ impl FolioApp {
             ]
             .spacing(3)
             .align_y(Alignment::Center);
-            let est = if has_link {
+            let ideal_w = if has_link {
                 link_row = link_row.push(kit::with_id(
                     SELECTION_UNLINK_BUTTON_ID,
                     kit::subtle_button(
@@ -517,12 +525,12 @@ impl FolioApp {
             } else {
                 326.0_f32
             };
-            (link_row.into(), Length::Fill, est)
+            (link_row.into(), Length::Fill, resp.clamp_popover_width(ideal_w))
         } else {
             (
                 view_format_buttons(&info.formats, link_btn, p),
                 Length::Shrink,
-                250.0_f32,
+                resp.clamp_popover_width(250.0),
             )
         };
 

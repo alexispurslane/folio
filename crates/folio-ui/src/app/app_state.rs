@@ -104,6 +104,8 @@ pub struct FolioUiSnapshot {
 /// Non-persisted window chrome state and remembered Settings navigation tab.
 pub(crate) struct ChromeState {
     pub(super) window_maximized: bool,
+    pub(super) window_size: iced::Size,
+    pub(super) last_overlay_drawer_side: crate::responsive::OverlayDrawerSide,
     pub(super) settings_tab: SettingsTab,
     pub(super) quit_committed: bool,
     pub(super) autosave_retry_after_ms: Option<u64>,
@@ -115,6 +117,8 @@ impl Default for ChromeState {
     fn default() -> Self {
         Self {
             window_maximized: false,
+            window_size: crate::responsive::DEFAULT_WINDOW_SIZE,
+            last_overlay_drawer_side: crate::responsive::OverlayDrawerSide::Left,
             settings_tab: SettingsTab::default(),
             quit_committed: false,
             autosave_retry_after_ms: None,

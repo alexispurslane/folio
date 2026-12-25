@@ -72,6 +72,7 @@ struct SidebarShellSpec<'a> {
     tabs: Element<'a, Message>,
     body: Element<'a, Message>,
     body_pad: [u16; 2],
+    header_height: f32,
     width: f32,
     radius: iced::border::Radius,
 }
@@ -81,7 +82,7 @@ fn view_sidebar_shell<'a>(
     p: crate::theme::ThemePalette,
 ) -> Element<'a, Message> {
     let header_box = container(spec.header)
-        .height(Length::Fixed(40.0))
+        .height(Length::Fixed(spec.header_height))
         .padding(Padding {
             top: 0.0,
             right: 10.0,
@@ -109,8 +110,30 @@ fn view_sidebar_shell<'a>(
     .into()
 }
 
+fn view_overlay_drawer_close_button<'a>(
+    id_str: &'static str,
+    on_press: Message,
+    p: crate::theme::ThemePalette,
+) -> Element<'a, Message> {
+    kit::with_id(
+        id_str,
+        button(icons::icon_svg(icons::CLOSE_SVG, 15.0, kit::rgba(p.muted_ink)))
+            .padding([8, 8])
+            .style(move |_, status| kit::chrome_toggle_style(false, status, p))
+            .on_press(on_press),
+    )
+}
+
 impl FolioApp {
     pub(super) fn view_outline_sidebar(&self) -> Element<'_, Message> {
+        self.view_outline_sidebar_sheet(LEFT_SIDEBAR_WIDTH, false)
+    }
+
+    pub(super) fn view_outline_sidebar_sheet(
+        &self,
+        width: f32,
+        is_overlay: bool,
+    ) -> Element<'_, Message> {
         let p = self.settings.theme.palette();
         let drawer = self.settings.left_drawer_tab;
         let spell_issue_count = if self.settings.spellcheck_enabled {
@@ -120,26 +143,41 @@ impl FolioApp {
         };
         let search_match_count = self.search.matches.len();
 
-        let toggle_btn = kit::icon_button(
-            icons::PANEL_LEFT_SVG,
-            16.0,
-            self.settings.panels.outline_open,
-            Message::ToggleOutline,
-            p,
-        );
-        let toggle_el = if self.settings.panels.outline_open {
-            kit::with_id("titlebar-toggle-outline", toggle_btn)
+        let header: Element<'_, Message> = if is_overlay {
+            row![
+                text("Document").size(13.0).color(kit::rgba(p.ink)),
+                space::horizontal(),
+                view_overlay_drawer_close_button(
+                    super::LEFT_OVERLAY_DRAWER_CLOSE_ID,
+                    Message::ToggleOutline,
+                    p,
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into()
         } else {
-            toggle_btn
+            let toggle_btn = kit::icon_button(
+                icons::PANEL_LEFT_SVG,
+                16.0,
+                self.settings.panels.outline_open,
+                Message::ToggleOutline,
+                p,
+            );
+            let toggle_el = if self.settings.panels.outline_open {
+                kit::with_id("titlebar-toggle-outline", toggle_btn)
+            } else {
+                toggle_btn
+            };
+            row![
+                toggle_el,
+                text("Document").size(12.5).color(kit::rgba(p.ink)),
+                self.view_titlebar_drag_spacer(),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into()
         };
-        let header = row![
-            toggle_el,
-            text("Document").size(12.5).color(kit::rgba(p.ink)),
-            self.view_titlebar_drag_spacer(),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .into();
 
         let tabs = column![
             row![
@@ -190,14 +228,19 @@ impl FolioApp {
             LeftDrawer::Spelling => self.view_spelling_drawer(),
         };
 
-        let inner_r = self.window_inner_radius();
+        let inner_r = if is_overlay {
+            0.0
+        } else {
+            self.window_inner_radius()
+        };
         view_sidebar_shell(
             SidebarShellSpec {
                 header,
                 tabs,
                 body,
                 body_pad: [0, 0],
-                width: LEFT_SIDEBAR_WIDTH,
+                header_height: if is_overlay { 44.0 } else { 40.0 },
+                width,
                 radius: iced::border::Radius {
                     top_left: inner_r,
                     top_right: 0.0,
@@ -210,6 +253,15 @@ impl FolioApp {
     }
 
     pub(super) fn view_right_inspector(&self, drawer: RightDrawer) -> Element<'_, Message> {
+        self.view_right_inspector_sheet(drawer, RIGHT_SIDEBAR_WIDTH, false)
+    }
+
+    pub(super) fn view_right_inspector_sheet(
+        &self,
+        drawer: RightDrawer,
+        width: f32,
+        is_overlay: bool,
+    ) -> Element<'_, Message> {
         let p = self.settings.theme.palette();
         let entity_badge_count = self
             .active_doc_id()
@@ -222,29 +274,44 @@ impl FolioApp {
                 }
             });
 
-        let toggle_btn = kit::icon_button(
-            icons::PANEL_RIGHT_SVG,
-            16.0,
-            self.settings.panels.right_panel_open,
-            Message::ToggleRightPanel,
-            p,
-        );
-        let toggle_el = if self.settings.panels.right_panel_open {
-            kit::with_id("titlebar-toggle-right-panel", toggle_btn)
+        let header: Element<'_, Message> = if is_overlay {
+            row![
+                text("Sources").size(13.0).color(kit::rgba(p.ink)),
+                space::horizontal(),
+                view_overlay_drawer_close_button(
+                    super::RIGHT_OVERLAY_DRAWER_CLOSE_ID,
+                    Message::ToggleRightPanel,
+                    p,
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into()
         } else {
-            toggle_btn
+            let toggle_btn = kit::icon_button(
+                icons::PANEL_RIGHT_SVG,
+                16.0,
+                self.settings.panels.right_panel_open,
+                Message::ToggleRightPanel,
+                p,
+            );
+            let toggle_el = if self.settings.panels.right_panel_open {
+                kit::with_id("titlebar-toggle-right-panel", toggle_btn)
+            } else {
+                toggle_btn
+            };
+            let mut header_row = row![
+                toggle_el,
+                text("Sources").size(12.5).color(kit::rgba(p.ink)),
+                self.view_titlebar_drag_spacer(),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            if self.settings.panels.right_panel_open && !crate::platform::is_web_platform() {
+                header_row = header_row.push(self.view_window_controls());
+            }
+            header_row.into()
         };
-        let mut header_row = row![
-            toggle_el,
-            text("Sources").size(12.5).color(kit::rgba(p.ink)),
-            self.view_titlebar_drag_spacer(),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-        if self.settings.panels.right_panel_open && !crate::platform::is_web_platform() {
-            header_row = header_row.push(self.view_window_controls());
-        }
-        let header = header_row.into();
 
         let tabs = column![
             row![
@@ -295,14 +362,20 @@ impl FolioApp {
             RightDrawer::Entities => self.view_entities_inspector_drawer(),
         };
 
-        let inner_r = self.window_inner_radius();
+        let inner_r = if is_overlay {
+            0.0
+        } else {
+            self.window_inner_radius()
+        };
+        let body_pad = if width < 300.0 { [10, 10] } else { [12, 14] };
         view_sidebar_shell(
             SidebarShellSpec {
                 header,
                 tabs,
                 body,
-                body_pad: [12, 14],
-                width: RIGHT_SIDEBAR_WIDTH,
+                body_pad,
+                header_height: if is_overlay { 44.0 } else { 40.0 },
+                width,
                 radius: iced::border::Radius {
                     top_left: 0.0,
                     top_right: inner_r,

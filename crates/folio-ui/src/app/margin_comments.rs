@@ -168,7 +168,7 @@ pub fn compute_margin_comment_placement(
         }
     } else {
         let pill_w = 34.0_f32;
-        let card_w = 216.0_f32;
+        let card_w = 216.0_f32.min((vp_w - 16.0).max(160.0));
         MarginCommentPlacement::NarrowPill {
             x: (vp_w - pill_w - 6.0).max(8.0),
             y: y + 2.0,
@@ -254,7 +254,7 @@ pub fn collect_visible_comment_anchors(
     }
 
     let frame_typo = clamped_frame_typography(vp.typo, vp.vp_w.max(240.0));
-    let margin_x = ((vp.vp_w - frame_typo.measure_px) * 0.5).max(48.0);
+    let margin_x = folio_typo::responsive_centered_margin_x(vp.vp_w.max(240.0), frame_typo.measure_px);
     let margin_right_x = margin_x + frame_typo.measure_px;
     let range = doc.visible_blocks(vp.scroll_y.max(0.0), f64::from(vp.vp_h.max(120.0)));
     for idx in range {
@@ -604,6 +604,29 @@ fn render_fanned_cards<'a>(
     col.into()
 }
 
+fn hover_pill_button_style(
+    status: button::Status,
+    p: ThemePalette,
+    outlined: bool,
+    radius: f32,
+) -> button::Style {
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        background: hovered.then(|| Background::Color(kit::rgba(p.chrome_bg))),
+        text_color: kit::rgba(if hovered { p.ink } else { p.muted_ink }),
+        border: Border {
+            color: if outlined {
+                kit::rgba(if hovered { p.accent } else { p.border })
+            } else {
+                Color::TRANSPARENT
+            },
+            width: if outlined { 1.0 } else { 0.0 },
+            radius: radius.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
 fn render_narrow_pill<'a>(
     pane_id: PaneId,
     anchor: &VisibleCommentAnchor,
@@ -624,17 +647,8 @@ fn render_narrow_pill<'a>(
         );
     }
     let btn = button(inner)
-        .padding(if total > 1 { [3, 6] } else { [5, 7] })
-        .style(move |_, _| button::Style {
-            background: None,
-            text_color: kit::rgba(p.muted_ink),
-            border: Border {
-                color: kit::rgba(p.border),
-                width: 1.0,
-                radius: 10.0.into(),
-            },
-            ..button::Style::default()
-        })
+        .padding(if total > 1 { [5, 8] } else { [7, 9] })
+        .style(move |_, status| hover_pill_button_style(status, p, true, 10.0))
         .on_press(Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
             pane_id,
             block_idx: anchor.block_idx,
@@ -657,18 +671,7 @@ fn subtle_link_btn<'a>(
             .color(kit::rgba(p.muted_ink)),
     )
     .padding([1, 4])
-    .style(move |_, status| {
-        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-        button::Style {
-            background: hovered.then(|| Background::Color(kit::rgba(p.chrome_bg))),
-            text_color: kit::rgba(if hovered { p.ink } else { p.muted_ink }),
-            border: Border {
-                radius: 4.0.into(),
-                ..Border::default()
-            },
-            ..button::Style::default()
-        }
-    })
+    .style(move |_, status| hover_pill_button_style(status, p, false, 4.0))
     .on_press(on_press);
     container(btn).id(Id::from(id_str)).into()
 }
@@ -1247,8 +1250,9 @@ impl FolioApp {
                     UnclampedPin::clamped(interactive, x, y, 8.0).into()
                 }
                 MarginCommentPlacement::NarrowPill { x, y, popover_x } => {
+                    let card_w = 216.0_f32.min((vp_w - 16.0).max(160.0));
                     let (px, widget_body) = if hovered_this {
-                        (popover_x, render_fanned_cards(pane_id, anchor, 216.0, p))
+                        (popover_x, render_fanned_cards(pane_id, anchor, card_w, p))
                     } else {
                         (x, render_narrow_pill(pane_id, anchor, p))
                     };
@@ -1307,6 +1311,7 @@ impl FolioApp {
             ));
         }
 
+        let max_turns_h = (self.chrome.window_size.height - 190.0).clamp(64.0, 220.0);
         if !chain_entries.is_empty() {
             let mut turns_col = column![].spacing(7).width(Length::Fill);
             for (pos, (cidx, comment)) in chain_entries.iter().enumerate() {
@@ -1330,7 +1335,7 @@ impl FolioApp {
                 ))
                 .height(Length::Shrink),
             )
-            .max_height(220.0)
+            .max_height(max_turns_h)
             .width(Length::Fill);
             card_col = card_col
                 .push(kit::hairline_h(p.border))
@@ -1338,12 +1343,16 @@ impl FolioApp {
                 .push(kit::hairline_h(p.border));
         }
 
+        let resp = self.responsive_metrics();
         let gutter_x = anchor_xy.0 + 18.0;
         let avail_w = vp_w - gutter_x - 14.0;
         let (px, card_w) = if avail_w >= MARGIN_GUTTER_MIN_WIDE_PX {
-            (gutter_x, avail_w.clamp(MARGIN_GUTTER_MIN_WIDE_PX, 288.0))
+            (
+                gutter_x,
+                resp.clamp_popover_width(avail_w.clamp(MARGIN_GUTTER_MIN_WIDE_PX, 288.0)),
+            )
         } else {
-            let w = (vp_w - 16.0).clamp(160.0, 232.0);
+            let w = resp.clamp_popover_width((vp_w - 16.0).clamp(160.0, 232.0));
             ((vp_w - w - 8.0).max(8.0), w)
         };
         card_col = card_col.push(render_chain_composer(

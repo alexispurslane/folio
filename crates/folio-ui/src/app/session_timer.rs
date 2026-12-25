@@ -494,24 +494,38 @@ impl FolioApp {
         .width(Length::Fill)
         .style(move |_| kit::tinted_band_surface(p));
 
-        let target_section = self.view_session_target_section(&snap);
+        let resp = self.responsive_metrics();
+        let card_w = resp.clamp_popover_width(316.0);
+        let max_card_h = (resp.window_size.height - 42.0).max(160.0);
+        let side_pad = if resp.is_phone_width() { 8.0 } else { 16.0 };
+        let bar_w = (card_w - 22.0).clamp(120.0, 294.0);
+
+        let target_section = self.view_session_target_section(&snap, bar_w);
         let clock_section = self.view_session_clock_section(&snap);
+
+        let scroll_body = column![
+            metrics_band,
+            kit::hairline_h(p.border),
+            container(target_section).padding([9, 10]),
+            kit::hairline_h(p.border),
+            container(clock_section).padding([9, 10]),
+        ]
+        .width(Length::Fill);
 
         let card = opaque(
             container(
                 column![
                     container(header).padding([8, 10]),
                     kit::hairline_h(p.border),
-                    metrics_band,
-                    kit::hairline_h(p.border),
-                    container(target_section).padding([9, 10]),
-                    kit::hairline_h(p.border),
-                    container(clock_section).padding([9, 10]),
+                    container(iced::widget::scrollable(scroll_body).height(Length::Shrink))
+                        .width(Length::Fill)
+                        .max_height((max_card_h - 44.0).max(100.0)),
                 ]
                 .width(Length::Fill),
             )
             .id(Id::new(SESSION_TIMER_POPOVER_ID))
-            .width(Length::Fixed(316.0))
+            .width(Length::Fixed(card_w))
+            .max_height(max_card_h)
             .style(move |_| kit::elevated_popover_surface(p)),
         );
 
@@ -528,16 +542,20 @@ impl FolioApp {
             .align_x(iced::alignment::Horizontal::Left)
             .align_y(iced::alignment::Vertical::Bottom)
             .padding(Padding {
-                top: 0.0,
-                right: 16.0,
+                top: 8.0,
+                right: side_pad,
                 bottom: 34.0,
-                left: 16.0,
+                left: side_pad,
             });
 
         stack![backdrop, anchored].into()
     }
 
-    fn view_session_target_section(&self, snap: &SessionTimerSnapshot) -> Element<'_, Message> {
+    fn view_session_target_section(
+        &self,
+        snap: &SessionTimerSnapshot,
+        bar_w: f32,
+    ) -> Element<'_, Message> {
         let p = self.settings.theme.palette();
         let kind_switch = kit::segmented_control(
             [
@@ -620,7 +638,7 @@ impl FolioApp {
                             .color(kit::rgba(p.accent)),
                     ]
                     .align_y(Alignment::Center),
-                    kit::progress_bar(ratio, 294.0, 5.0, p),
+                    kit::progress_bar(ratio, bar_w, 5.0, p),
                 ]
                 .spacing(4),
             );

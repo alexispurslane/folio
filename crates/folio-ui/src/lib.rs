@@ -16,6 +16,7 @@ pub mod motion_widgets;
 pub mod platform;
 pub mod popover_dropdown;
 pub mod render_list;
+pub mod responsive;
 pub mod search_worker;
 pub mod settings;
 pub mod theme;
@@ -63,6 +64,7 @@ pub use popover_dropdown::{
     PopoverDropdown, PopoverOption, PopoverTriggerConfig, PopoverTriggerStyle, clamp_popover_rect,
     open_popover_dropdown, step_dropdown_index,
 };
+pub use responsive::{ChromeTier, OverlayDrawerSide, ResponsiveMetrics, SidebarPlacement};
 pub use settings::{
     AppSettings, CanvasGuideSettings, FocusChromeSettings, IntegrationSettings, MAX_RECENT_FILES,
     OpenTypeSettings, PanelSettings, PublishIntegrationSettings, SETTINGS_SCHEMA_VERSION,

@@ -1209,16 +1209,13 @@ impl FolioApp {
             p,
         );
 
-        let cat_row = kit::segmented_control(
-            EntityCategory::ALL.map(|cat| SegmentOption {
-                label: cat.label(),
-                active: ed.category == cat,
-                on_press: Message::EntitiesInspector(EntitiesInspectorAction::CategoryChanged(cat)),
-                id: Some(category_button_id(cat)),
-            }),
-            true,
-            p,
-        );
+        let resp = self.responsive_metrics();
+        let card_w = resp.clamp_popover_width(480.0);
+        let pad = resp.modal_padding();
+        let max_card_h = (resp.window_size.height - 16.0).max(180.0);
+        let max_middle_h = (max_card_h - f32::from(pad) * 2.0 - 140.0).max(60.0);
+
+        let cat_row = view_entity_category_picker(ed.category, card_w < 380.0, p);
         let category_field = kit::labeled_field("Category", cat_row, p);
 
         let aliases_field = kit::labeled_field(
@@ -1276,26 +1273,27 @@ impl FolioApp {
         .spacing(8)
         .align_y(Alignment::Center);
 
-        let mut body = column![
-            header,
-            kit::hairline_h(p.border),
-            name_field,
-            category_field,
-            aliases_field,
-            case_toggle,
-        ]
-        .spacing(10);
-
+        let mut middle = column![name_field, category_field, aliases_field, case_toggle].spacing(10);
         if ed.old_canonical.is_some() {
-            body = body.push(self.view_edit_entity_prose_mentions(ed));
+            middle = middle.push(self.view_edit_entity_prose_mentions(ed));
         }
 
-        body = body.push(kit::hairline_h(p.border)).push(footer);
+        let body = column![
+            header,
+            kit::hairline_h(p.border),
+            container(scrollable(middle).height(Length::Shrink))
+                .width(Length::Fill)
+                .max_height(max_middle_h),
+            kit::hairline_h(p.border),
+            footer,
+        ]
+        .spacing(if resp.is_short_height() { 8 } else { 10 });
 
         let card = container(body)
             .id(Id::new(EDIT_ENTITY_MODAL_ID))
-            .width(Length::Fixed(480.0))
-            .padding(20)
+            .width(Length::Fixed(card_w))
+            .max_height(max_card_h)
+            .padding(pad)
             .style(move |_| kit::elevated_popover_surface(p));
 
         crate::motion_widgets::modal_dialog_animated(
@@ -1391,5 +1389,36 @@ impl FolioApp {
             .style(move |_| kit::tinted_band_surface(p));
 
         column![header, list_box].spacing(6).into()
+    }
+}
+
+fn view_entity_category_picker<'a>(
+    active_cat: EntityCategory,
+    two_by_two: bool,
+    p: crate::theme::ThemePalette,
+) -> Element<'a, Message> {
+    let make_opt = |cat: EntityCategory| SegmentOption {
+        label: cat.label(),
+        active: active_cat == cat,
+        on_press: Message::EntitiesInspector(EntitiesInspectorAction::CategoryChanged(cat)),
+        id: Some(category_button_id(cat)),
+    };
+    if two_by_two {
+        column![
+            kit::segmented_control(
+                [EntityCategory::Character, EntityCategory::Location].map(make_opt),
+                true,
+                p,
+            ),
+            kit::segmented_control(
+                [EntityCategory::Concept, EntityCategory::Term].map(make_opt),
+                true,
+                p,
+            ),
+        ]
+        .spacing(6)
+        .into()
+    } else {
+        kit::segmented_control(EntityCategory::ALL.map(make_opt), true, p)
     }
 }

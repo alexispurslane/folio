@@ -2368,6 +2368,9 @@ fn execute_chrome_and_relaunch_action(
 ) {
     let paths = harness.paths;
     match action {
+        UiAction::ResizeWindow { width, height } => {
+            execute_resize_window(app, model, *width, *height);
+        }
         UiAction::ToggleWorkbench => {
             let _ = app.update(Message::ToggleWorkbench);
             model.toggle_workbench();
@@ -2501,6 +2504,97 @@ fn execute_chrome_and_relaunch_action(
         }
         _ => {}
     }
+}
+
+fn independent_expected_margin_px(viewport_w: f32) -> f32 {
+    if viewport_w >= 680.0 {
+        48.0
+    } else if viewport_w <= 320.0 {
+        16.0
+    } else {
+        let t = (viewport_w - 320.0) / (680.0 - 320.0);
+        (16.0 + t * 32.0).floor()
+    }
+}
+
+fn execute_resize_window(
+    app: &mut FolioApp,
+    model: &ReferenceUiModel,
+    width: u16,
+    height: u16,
+) {
+    let before = app.inspect_ui_state();
+    let before_overlay = active_escape_overlay(app);
+    let target = iced::Size::new(f32::from(width), f32::from(height));
+    let _ = app.update(Message::WindowResized(target));
+
+    let expected_w = f32::from(width).max(280.0);
+    let expected_h = f32::from(height).max(220.0);
+    assert_eq!(
+        app.window_size(),
+        iced::Size::new(expected_w, expected_h),
+        "ResizeWindow must update app.window_size()"
+    );
+
+    let after = app.inspect_ui_state();
+    assert_eq!(
+        after.panels, model.settings.panels,
+        "ResizeWindow must never mutate settings.panels"
+    );
+    assert_eq!(
+        after.panels, before.panels,
+        "ResizeWindow must preserve open/closed panel booleans"
+    );
+    assert_eq!(
+        after.overlays, before.overlays,
+        "ResizeWindow must preserve open overlay state"
+    );
+    assert_eq!(
+        active_escape_overlay(app),
+        before_overlay,
+        "ResizeWindow must not silently close open modals or popups"
+    );
+    assert_eq!(
+        after.focused_pane, before.focused_pane,
+        "ResizeWindow must preserve focused pane"
+    );
+
+    let left_docked = if expected_w >= 760.0 && after.panels.outline_open {
+        324.0
+    } else {
+        0.0
+    };
+    let right_docked = if after.panels.right_panel_open
+        && (expected_w >= 1040.0 || (expected_w >= 760.0 && !after.panels.outline_open))
+    {
+        340.0
+    } else {
+        0.0
+    };
+    let center_w = (expected_w - left_docked - right_docked).max(240.0);
+    let focused_rect = app
+        .workspace
+        .pane_rects()
+        .into_iter()
+        .find_map(|(pid, r)| (pid == after.focused_pane).then_some(r))
+        .unwrap_or(folio_ui::PaneRect::FULL);
+    let expected_pane_w = if expected_w < 640.0 {
+        center_w
+    } else {
+        (center_w * focused_rect.width).max(200.0)
+    };
+    let margin = independent_expected_margin_px(expected_pane_w);
+    let expected_measure = model
+        .settings
+        .measure_px
+        .min((expected_pane_w - 2.0 * margin).max(160.0));
+    let worker_typo = app.services.height_worker.typography();
+    assert!(
+        (worker_typo.measure_px - expected_measure).abs() <= 1.0,
+        "ResizeWindow({width}x{height}) must update HeightConvergenceWorker frame measure: got {}, expected {} (pane_w={expected_pane_w})",
+        worker_typo.measure_px,
+        expected_measure
+    );
 }
 
 fn execute_external_disk_action(

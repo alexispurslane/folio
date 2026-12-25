@@ -27,9 +27,11 @@ pub use atlas::{
 pub use block_cache::{
     BULLET_INDENT_PX, BlockCacheKey, BlockCacheLookup, BlockCacheStage, BlockCacheStats,
     CALLOUT_BLOCK_GAP_PX, CALLOUT_BOTTOM_PAD_PX, CALLOUT_HEADER_H_PX, CALLOUT_PAD_X_PX,
-    DEFAULT_FULL_LIMIT, DEFAULT_SHAPED_LIMIT, FullBlockPayload, NUMBERED_INDENT_PX,
-    QUOTE_INDENT_PX, SharedBlockCache, callout_total_height, clamped_frame_typography,
-    effective_block_typography, hash_typography_config, measured_prose_block_height,
+    DEFAULT_FULL_LIMIT, DEFAULT_SHAPED_LIMIT, DESKTOP_HORIZONTAL_MARGIN_PX, FullBlockPayload,
+    MOBILE_HORIZONTAL_MARGIN_PX, NUMBERED_INDENT_PX, QUOTE_INDENT_PX, SharedBlockCache,
+    callout_total_height, clamped_frame_typography, effective_block_typography,
+    effective_quote_indent_px, hash_typography_config, measured_prose_block_height,
+    responsive_centered_margin_x, responsive_horizontal_margin_px,
 };
 pub use block_raster::{
     BlockRasterOptions, RenderedBlockPng, rasterize_math_png, rasterize_styled_table_png,

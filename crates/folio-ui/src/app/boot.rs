@@ -123,12 +123,14 @@ fn launch_iced_app(
 
     let mut app = iced::application(
         move || {
-            FolioApp::boot_with_services(
+            let (mut folio, task) = FolioApp::boot_with_services(
                 fonts.clone(),
                 Arc::clone(&spell_dict),
                 cli_paths.clone(),
                 needs_bg_linux_fonts,
-            )
+            );
+            let _ = folio.handle_window_resized(iced::Size::new(initial_size.0, initial_size.1));
+            (folio, task)
         },
         FolioApp::update,
         FolioApp::view,
@@ -737,10 +739,13 @@ impl FolioApp {
             );
         }
 
-        // Accept OS file drops and observe window open / DPI scale-factor changes for GPU and CPU.
+        // Accept OS file drops and observe window open, resize, and DPI scale-factor changes.
         subs.push(event::listen_with(|ev, _status, id| match ev {
             Event::Window(window::Event::FileDropped(path)) => Some(Message::FileDropped(path)),
-            Event::Window(window::Event::Opened { .. }) => Some(Message::WindowOpened(id)),
+            Event::Window(window::Event::Opened { size, .. }) => {
+                Some(Message::WindowOpened(id, size))
+            }
+            Event::Window(window::Event::Resized(size)) => Some(Message::WindowResized(size)),
             Event::Window(window::Event::Rescaled(scale)) => {
                 Some(Message::WindowScaleFactorObserved(scale))
             }

@@ -427,24 +427,32 @@ impl FolioApp {
         .spacing(8)
         .align_y(Alignment::Center);
 
+        let resp = self.responsive_metrics();
+        let card_w = resp.clamp_popover_width(440.0);
+        let pad = resp.modal_padding();
+        let max_card_h = (resp.window_size.height - 16.0).max(180.0);
+        let max_list_h = (max_card_h - f32::from(pad) * 2.0 - 156.0).clamp(48.0, 220.0);
+
         let body = column![
             text(heading)
                 .size(15.0)
                 .font(kit::ui_font_semibold())
                 .color(kit::rgba(p.ink)),
             text(subtitle).size(12.0).color(kit::rgba(p.muted_ink)),
-            container(list_col)
+            container(iced::widget::scrollable(list_col).height(Length::Shrink))
                 .width(Length::Fill)
+                .max_height(max_list_h)
                 .padding([6, 4])
                 .style(move |_| kit::bordered_card_surface(p)),
             actions,
         ]
-        .spacing(12);
+        .spacing(if resp.is_short_height() { 8 } else { 12 });
 
         let card = container(body)
             .id(Id::new(UNSAVED_CHANGES_DIALOG_ID))
-            .width(Length::Fixed(440.0))
-            .padding(20)
+            .width(Length::Fixed(card_w))
+            .max_height(max_card_h)
+            .padding(pad)
             .style(move |_| kit::elevated_popover_surface(p));
 
         crate::motion_widgets::modal_dialog_animated(

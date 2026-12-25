@@ -280,7 +280,7 @@ fn effective_block_typography_matches_every_prose_block_kind_and_skips_non_prose
     assert_eq!(base.display_scale, 1.0);
 
     let narrow = clamped_frame_typography(&TypographyConfig::default(), 500.0);
-    assert_eq!(narrow.measure_px, 404.0);
+    assert_eq!(narrow.measure_px, 436.0);
 
     let text_t = effective_block_typography(&BlockData::text("hello"), &base).unwrap();
     assert_eq!(text_t, base);
@@ -1165,4 +1165,70 @@ fn r14_layout_projection_cached_distinguishes_underline_and_entity_tag_styles() 
         laid_tagged.lines[0].glyphs[0].style.is_entity_tag(),
         "R-14: para_cache must distinguish entity-tag runs from plain runs"
     );
+}
+
+proptest::proptest! {
+    #[test]
+    fn responsive_margins_and_clamped_frame_typography_hold_across_all_viewport_widths(
+        w1 in 280.0f32..=3840.0,
+        w2 in 280.0f32..=3840.0,
+        base_measure in 440.0f32..=960.0,
+    ) {
+        let m1 = folio_typo::responsive_horizontal_margin_px(w1);
+        let m2 = folio_typo::responsive_horizontal_margin_px(w2);
+        proptest::prop_assert!(m1.is_finite() && (16.0..=48.0).contains(&m1));
+        if w1 >= 680.0 {
+            proptest::prop_assert_eq!(m1, 48.0);
+        }
+        if w1 <= 320.0 {
+            proptest::prop_assert_eq!(m1, 16.0);
+        }
+        if w1 <= w2 {
+            proptest::prop_assert!(
+                m1 <= m2,
+                "margin must be monotonic: w1={w1} m1={m1}, w2={w2} m2={m2}"
+            );
+        }
+
+        let base = TypographyConfig {
+            measure_px: base_measure,
+            ..Default::default()
+        };
+        let clamped = clamped_frame_typography(&base, w1);
+        proptest::prop_assert!(clamped.measure_px.is_finite() && clamped.measure_px >= 160.0);
+        proptest::prop_assert!(clamped.measure_px <= base_measure);
+        proptest::prop_assert!(
+            2.0 * m1 + clamped.measure_px <= w1,
+            "2*margin + measure must fit inside viewport: w={w1}, margin={m1}, measure={}",
+            clamped.measure_px
+        );
+
+        let q_indent = folio_typo::effective_quote_indent_px(clamped.measure_px);
+        if clamped.measure_px >= 340.0 {
+            proptest::prop_assert_eq!(q_indent, folio_typo::QUOTE_INDENT_PX);
+        } else {
+            proptest::prop_assert!((14.0..folio_typo::QUOTE_INDENT_PX).contains(&q_indent));
+        }
+
+        for kind in folio_core::ScriptElementKind::ALL {
+            let (st, sm) = folio_typo::script_block_typography(&clamped, kind);
+            proptest::prop_assert!(st.measure_px.is_finite() && st.measure_px >= 120.0);
+            proptest::prop_assert!(
+                sm.left_indent_px + st.measure_px <= clamped.measure_px + 0.5,
+                "script {:?} overflowed at measure {}: indent={}, w={}",
+                kind,
+                clamped.measure_px,
+                sm.left_indent_px,
+                st.measure_px
+            );
+            let (_, dm) = folio_typo::dual_dialogue_column_typography(&clamped, kind);
+            proptest::prop_assert!(
+                2.0 * dm.column_width_px + dm.column_gap_px <= clamped.measure_px + 0.5,
+                "dual dialogue overflowed at measure {}: col_w={}, gap={}",
+                clamped.measure_px,
+                dm.column_width_px,
+                dm.column_gap_px
+            );
+        }
+    }
 }

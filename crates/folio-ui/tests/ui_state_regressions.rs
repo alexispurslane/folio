@@ -7882,3 +7882,35 @@ fn renaming_implicit_location_also_referenced_by_inline_entity_tag_updates_scene
         );
     }
 }
+
+#[test]
+fn save_as_prunes_external_disk_conflict_on_previous_path() {
+    let tmp = TempDir::new().expect("tempdir");
+    let orig_path = tmp.path().join("delta.md");
+    let new_path = tmp.path().join("alpha.md");
+    fs::write(&orig_path, "Original body.").expect("write orig");
+
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![orig_path.clone()]);
+    app.flush_background_workers_sync();
+
+    // Make the document dirty, then modify its backing file on disk to raise a conflict banner.
+    app.dispatch_editor_key_stroke(folio_core::KeyStroke::plain('!'));
+    fs::write(&orig_path, "External revision.").expect("external modify");
+    app.notify_external_disk_path_changed(&orig_path);
+    app.flush_background_workers_sync();
+    assert_eq!(
+        app.external_disk_conflicts().len(),
+        1,
+        "external modification while dirty must raise a conflict banner on delta.md"
+    );
+
+    // Save As to a different path: delta.md is no longer referenced by any live open document,
+    // so its orphaned external disk conflict banner must be pruned immediately.
+    app.save_active_document_to_path(new_path)
+        .expect("save as alpha.md");
+    assert!(
+        app.external_disk_conflicts().is_empty(),
+        "Save As to alpha.md must prune orphaned conflict on delta.md: {:?}",
+        app.external_disk_conflicts()
+    );
+}

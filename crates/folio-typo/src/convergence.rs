@@ -506,6 +506,15 @@ impl HeightConvergenceWorker {
         self.enqueue_locked(job, layout_epoch);
     }
 
+    /// Returns a clone of the worker's currently active frame typography configuration.
+    pub fn typography(&self) -> TypographyConfig {
+        self.submit_state
+            .lock()
+            .expect("height convergence submit_state lock")
+            .config
+            .clone()
+    }
+
     /// Updates frame typography and re-measures all blocks in the currently held snapshot.
     pub fn set_typography(&self, config: TypographyConfig) {
         self.apply_typography(config, true);

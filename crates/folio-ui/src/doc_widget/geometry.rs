@@ -3,7 +3,7 @@
 use super::{DocumentViewSnapshot, LiveTabModel, SharedRenderServices};
 use crate::app::AutocompleteTrigger;
 use crate::render_list::{
-    VisibleBlockRect, VisibleCitationRect, VisibleLinkRect, block_content_insets,
+    VisibleBlockRect, VisibleCitationRect, VisibleLinkRect, block_content_insets_for_measure,
     citation_popup_rect, right_align_paragraph,
 };
 use folio_core::{
@@ -13,7 +13,7 @@ use folio_core::{
 use folio_typo::{
     AlignmentMode, ArticleFont, BlockCacheKey, TypographyConfig, clamped_frame_typography,
     dual_dialogue_column_typography, dual_dialogue_pair_at, effective_block_typography,
-    script_block_typography,
+    responsive_centered_margin_x, script_block_typography,
 };
 use iced::Rectangle;
 use std::sync::Arc;
@@ -117,7 +117,8 @@ fn resolve_hit_test_block_geom(
             right_align_width: metrics.right_align.then_some(frame_typo.measure_px),
         };
     }
-    let (indent_x, top_inner_y) = block_content_insets(data, is_active);
+    let (indent_x, top_inner_y) =
+        block_content_insets_for_measure(data, is_active, frame_typo.measure_px);
     let typo = block_typography_for_hit_test(data, frame_typo, frame_typo.measure_px, indent_x, is_active);
     HitTestBlockGeom {
         typo,
@@ -155,7 +156,7 @@ pub(super) fn hit_test_pos_in_tab(
             let doc_y = (tab.scroll_y + f64::from(point.local_y) - top_pad).max(0.0);
             let idx = doc.block_at_y(doc_y).min(total_blocks.saturating_sub(1));
             let top = (doc.block_y_offset(idx) + top_pad - tab.scroll_y) as f32;
-            let mx = ((point.viewport_width - frame_typo.measure_px) * 0.5).max(48.0);
+            let mx = responsive_centered_margin_x(point.viewport_width, frame_typo.measure_px);
             (idx, mx, top, None)
         };
 
@@ -273,7 +274,7 @@ fn caret_rect_for_pos_in_tab(
         .map_or_else(
             || {
                 let top = (doc.block_y_offset(clamped.block) + top_pad - tab.scroll_y) as f32;
-                let mx = ((viewport_width - frame_typo.measure_px) * 0.5).max(48.0);
+                let mx = responsive_centered_margin_x(viewport_width, frame_typo.measure_px);
                 (mx, top, None)
             },
             |br| (br.x, br.y, Some((br.content_indent_x, br.content_top_pad_y))),
@@ -352,7 +353,7 @@ pub(super) fn move_visual_vertical_in_tab(
     let cur = doc.clamp_pos(tab.session.cursor);
     let prev_block = cur.block;
     let frame_typo = clamped_frame_typography(base_typo, mv.viewport_width);
-    let margin_x = ((mv.viewport_width - frame_typo.measure_px) * 0.5).max(48.0);
+    let margin_x = responsive_centered_margin_x(mv.viewport_width, frame_typo.measure_px);
     let snap = doc.snapshot();
     let cur_geom = resolve_hit_test_block_geom(&snap, cur.block, &frame_typo, true);
     let cur_origin_x = block_text_origin_x(&snap, cur.block, &frame_typo, margin_x, &cur_geom);

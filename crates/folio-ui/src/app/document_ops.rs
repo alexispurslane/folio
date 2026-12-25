@@ -297,10 +297,11 @@ impl FolioApp {
         &self,
         tab: &LiveTabModel,
     ) -> Option<(VisibleMetadataRect, folio_core::DocumentMetadata)> {
-        let vp_w = tab.last_viewport_width.max(320.0);
-        let vp_h = tab.last_viewport_height.max(240.0);
-        let measure = self.typo.measure_px.min((vp_w - 96.0).max(240.0));
-        let margin_x = ((vp_w - measure) * 0.5).max(48.0);
+        let vp_w = tab.last_viewport_width.max(240.0);
+        let vp_h = tab.last_viewport_height.max(180.0);
+        let frame_typo = clamped_frame_typography(&self.typo, vp_w);
+        let measure = frame_typo.measure_px;
+        let margin_x = folio_typo::responsive_centered_margin_x(vp_w, measure);
         let top_pad = f64::from(crate::render_list::DOCUMENT_TOP_PADDING_PX);
         let cached_rect = ((tab.last_drawn_scroll_y - tab.scroll_y).abs() < 0.5)
             .then_some(tab.visible_metadata)
@@ -1270,16 +1271,17 @@ impl FolioApp {
     }
 
     fn active_clamped_typography(&self) -> folio_typo::TypographyConfig {
+        let fallback_w = self.pane_effective_viewport_size(self.workspace.focused_pane).width;
         let pane_w = self
             .active_tab_model()
             .map(|m| {
-                if m.last_viewport_width > 240.0 {
+                if m.last_viewport_width >= 160.0 {
                     m.last_viewport_width
                 } else {
-                    1280.0
+                    fallback_w
                 }
             })
-            .unwrap_or(1280.0);
+            .unwrap_or(fallback_w);
         clamped_frame_typography(&self.typo, pane_w)
     }
 

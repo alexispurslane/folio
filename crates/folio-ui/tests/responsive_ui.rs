@@ -1,0 +1,727 @@
+//! Level 2 stateless property-based tests and Level 3 Layer 2 headless `iced_test::Simulator`
+//! multi-viewport specifications for Story #22: fluid desktop-to-mobile responsive UI layout.
+
+use folio_cite::{CitationStore, RawFirefoxBookmark};
+use folio_core::{BlockFlags, KeyStroke, KeymapMode};
+use folio_integrations::atproto::{
+    AtprotoAccountSession, AtprotoCredentials, LegacySessionCredentials, PathPattern,
+    PublicationFormat, ScannedPublication,
+};
+use folio_spell::{PersonalDictionary, SpellDictionary};
+use folio_typo::FontLibrary;
+use folio_ui::app::{
+    CITATION_EDITOR_MODAL_ID, EDIT_ENTITY_CANCEL_ID, EDIT_ENTITY_MODAL_ID,
+    EDIT_ENTITY_NAME_INPUT_ID, EDIT_ENTITY_SAVE_ID, EntitiesInspectorAction, FileMenuSubmenu,
+    FolioBootConfig, IntegrationsAction, KILL_RING_MODAL_ID, LEFT_OVERLAY_DRAWER_ID, LeftDrawer,
+    MARGIN_COMMENT_EDITOR_ID, Message, OVERLAY_SIDEBAR_SCRIM_ID, PUBLISH_CANCEL_ID,
+    PUBLISH_DIALOG_ID, PUBLISH_SUBMIT_ID, RIGHT_OVERLAY_DRAWER_ID, RIGHT_TAB_ENTITIES_ID,
+    RightDrawer, SESSION_TIMER_POPOVER_ID, SESSION_TIMER_START_PAUSE_ID, SETTINGS_MODAL_CARD_ID,
+    SETTINGS_NAV_INTEGRATIONS_ID, SETTINGS_NAV_UPDATES_ID, SessionTimerAction, SettingsTab,
+    TITLEBAR_COMMAND_PALETTE_ID, TITLEBAR_FILE_MENU_ID, UNSAVED_CHANGES_DIALOG_ID,
+    UNSAVED_DIALOG_CANCEL_ID, UNSAVED_DIALOG_SAVE_ID,
+};
+use folio_ui::command_palette::PaletteMessage;
+use folio_ui::{
+    DropZone, FolioApp, PaneNode, ResponsiveMetrics, SidebarPlacement, SplitAxis,
+    WORDSTAR_RAIL_DECK_ID, WORDSTAR_SLOT_DUPLICATE_ID, WORDSTAR_SLOT_INSERT_BELOW_ID,
+    WORDSTAR_SLOT_MOVE_DOWN_ID, WORDSTAR_SLOT_MOVE_UP_ID, WORDSTAR_SLOT_PASTE_ID,
+    WORDSTAR_SLOT_REDO_ID, WORDSTAR_SLOT_TURN_INTO_ID, WORDSTAR_SLOT_UNDO_ID,
+};
+use iced::{Point, Rectangle, Settings as IcedSettings, Size};
+use iced_test::{Simulator, selector};
+use proptest::prelude::*;
+use std::sync::{Arc, OnceLock};
+use tempfile::TempDir;
+
+const VP_DESKTOP: Size = Size::new(1280.0, 800.0);
+const VP_TABLET: Size = Size::new(768.0, 1024.0);
+const VP_PHONE: Size = Size::new(375.0, 812.0);
+const VP_SMALL_PHONE: Size = Size::new(320.0, 568.0);
+const VP_LANDSCAPE: Size = Size::new(800.0, 360.0);
+
+fn ensure_cpu_backend() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        // SAFETY: initialized once before any Iced simulator renderer spawns.
+        unsafe {
+            std::env::set_var("ICED_TEST_BACKEND", "tiny-skia");
+        }
+    });
+}
+
+fn shared_fonts() -> FontLibrary {
+    static FONTS: OnceLock<FontLibrary> = OnceLock::new();
+    FONTS.get_or_init(FontLibrary::load_default).clone()
+}
+
+fn shared_spell_dict() -> Arc<SpellDictionary> {
+    static DICT: OnceLock<Arc<SpellDictionary>> = OnceLock::new();
+    Arc::clone(DICT.get_or_init(|| {
+        Arc::new(SpellDictionary::load_default().unwrap_or_else(SpellDictionary::empty))
+    }))
+}
+
+fn boot_app_with_text_and_citation(md: &str, cite_key: Option<&str>) -> (TempDir, FolioApp) {
+    ensure_cpu_backend();
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("responsive-draft.md");
+    std::fs::write(&path, md).expect("write fixture");
+    let db_path = cite_key.map(|key| {
+        let p = dir.path().join("citations.sqlite");
+        let mut store = CitationStore::open(&p).expect("open citation store");
+        let _ = store.upsert_firefox_bookmarks(&[RawFirefoxBookmark {
+            url: format!("https://example.org/{key}"),
+            title: "Responsive Typography".to_owned(),
+            folder: "Research".to_owned(),
+            date_added_secs: 0,
+            tags: Vec::new(),
+        }]);
+        if let Some(first) = store.list_all_with_usage().ok().and_then(|v| v.into_iter().next()) {
+            let _ = first;
+        }
+        p
+    });
+    let (mut app, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: shared_fonts(),
+        spell_dict: shared_spell_dict(),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![path],
+        settings_path: Some(dir.path().join("settings.json")),
+        citations_db_path: db_path,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    app.set_motion_instant_mode(true);
+    (dir, app)
+}
+
+fn boot_app_with_text(md: &str) -> (TempDir, FolioApp) {
+    boot_app_with_text_and_citation(md, None)
+}
+
+fn resize_app(app: &mut FolioApp, vp: Size) {
+    let _ = app.update(Message::WindowResized(vp));
+    let _ = app.pump_focused_pane_frame(vp.width, vp.height);
+}
+
+fn sim_at<'a>(app: &'a FolioApp, vp: Size) -> Simulator<'a, Message> {
+    ensure_cpu_backend();
+    Simulator::with_size(IcedSettings::default(), vp, app.view())
+}
+
+fn apply_msgs(app: &mut FolioApp, msgs: Vec<Message>) -> usize {
+    let count = msgs.len();
+    for m in msgs {
+        let _ = app.update(m);
+    }
+    count
+}
+
+fn assert_bounds_inside_viewport(label: &str, bounds: Rectangle, vp: Size) {
+    assert!(
+        bounds.width > 1.0 && bounds.height > 1.0,
+        "{label} collapsed to zero size {bounds:?} at {vp:?}"
+    );
+    assert!(
+        bounds.x >= -1.0
+            && bounds.y >= -1.0
+            && bounds.x + bounds.width <= vp.width + 1.0
+            && bounds.y + bounds.height <= vp.height + 1.0,
+        "{label} overflowed viewport {vp:?}: bounds={bounds:?}"
+    );
+}
+
+fn find_id_bounds(app: &FolioApp, vp: Size, id: &str) -> Rectangle {
+    let mut sim = sim_at(app, vp);
+    let target = sim
+        .find(selector::id(id.to_owned()))
+        .unwrap_or_else(|e| panic!("id {id:?} missing at {vp:?}: {e:?}"));
+    target.bounds()
+}
+
+fn click_id_at(app: &mut FolioApp, vp: Size, id: &str) -> Rectangle {
+    let (bounds, msgs) = {
+        let mut sim = sim_at(app, vp);
+        let target = sim
+            .find(selector::id(id.to_owned()))
+            .unwrap_or_else(|e| panic!("id {id:?} missing at {vp:?}: {e:?}"));
+        let bounds = target.bounds();
+        assert_bounds_inside_viewport(id, bounds, vp);
+        sim.point_at(bounds.center());
+        let _ = sim.simulate(iced_test::simulator::click());
+        (bounds, sim.into_messages().collect::<Vec<_>>())
+    };
+    let emitted = apply_msgs(app, msgs);
+    assert!(emitted > 0, "clicking {id:?} at {vp:?} emitted 0 messages");
+    bounds
+}
+
+fn click_text_at(app: &mut FolioApp, vp: Size, label: &str) -> Rectangle {
+    let (bounds, msgs) = {
+        let mut sim = sim_at(app, vp);
+        let target = sim
+            .find(label)
+            .unwrap_or_else(|e| panic!("text {label:?} missing at {vp:?}: {e:?}"));
+        let bounds = target.bounds();
+        assert_bounds_inside_viewport(label, bounds, vp);
+        sim.point_at(bounds.center());
+        let _ = sim.simulate(iced_test::simulator::click());
+        (bounds, sim.into_messages().collect::<Vec<_>>())
+    };
+    let emitted = apply_msgs(app, msgs);
+    assert!(emitted > 0, "clicking {label:?} at {vp:?} emitted 0 messages");
+    bounds
+}
+
+fn click_point_at(app: &mut FolioApp, vp: Size, pt: Point) -> Vec<Message> {
+    let msgs = {
+        let mut sim = sim_at(app, vp);
+        sim.point_at(pt);
+        let _ = sim.simulate(iced_test::simulator::click());
+        sim.into_messages().collect::<Vec<_>>()
+    };
+    for m in &msgs {
+        let _ = app.update(m.clone());
+    }
+    msgs
+}
+
+fn sample_atproto_session() -> AtprotoAccountSession {
+    AtprotoAccountSession {
+        did: "did:plc:resp-test".to_owned(),
+        handle: "writer.bsky.social".to_owned(),
+        pds_url: "https://pds.example.org".to_owned(),
+        credentials: AtprotoCredentials::Legacy(LegacySessionCredentials {
+            access_jwt: "tok".to_owned(),
+            refresh_jwt: "ref".to_owned(),
+        }),
+        publications: vec![ScannedPublication {
+            at_uri: "at://did:plc:resp-test/site.standard.publication/notes".to_owned(),
+            rkey: "notes".to_owned(),
+            name: "Responsive Notes".to_owned(),
+            url: "https://notes.example.org".to_owned(),
+            description: Some("Test publication".to_owned()),
+            detected_format: PublicationFormat::Leaflet,
+            format_inferred_by_fallback: false,
+            path_pattern: PathPattern::RkeyOnly,
+            icon_bytes: None,
+            format_override: None,
+        }],
+    }
+}
+
+// =========================================================================
+// Level 2: Stateless Property-Based Tests on ResponsiveMetrics
+// =========================================================================
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 256,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn responsive_metrics_invariants_and_monotonicity(
+        width in 280.0f32..=3840.0,
+        height in 240.0f32..=2160.0,
+        width_hi in 280.0f32..=3840.0,
+        left_open in any::<bool>(),
+        right_open in any::<bool>(),
+        ideal_w in 200.0f32..=900.0,
+        ideal_h in 180.0f32..=800.0,
+    ) {
+        let m = ResponsiveMetrics::from_window(Size::new(width, height), left_open, right_open);
+        prop_assert!(m.window_size.width.is_finite() && m.window_size.height.is_finite());
+        prop_assert!(m.overlay_sidebar_width.is_finite() && m.overlay_sidebar_width <= width);
+        prop_assert!(m.center_editor_width.is_finite() && m.center_editor_width >= 240.0);
+        prop_assert!(m.center_editor_width <= width + 0.01);
+
+        let (mw, mh) = m.clamp_modal_size(ideal_w, ideal_h);
+        prop_assert!(mw.is_finite() && mh.is_finite());
+        prop_assert!(mw > 0.0 && mw <= width && mw <= ideal_w);
+        prop_assert!(mh > 0.0 && mh <= height && mh <= ideal_h);
+
+        let pw = m.clamp_popover_width(ideal_w);
+        prop_assert!(pw.is_finite() && pw > 0.0 && pw <= width && pw <= ideal_w);
+
+        let preview_w = m.font_preview_width_px();
+        prop_assert!((200..=505).contains(&preview_w));
+        prop_assert!((preview_w as f32) <= width);
+
+        if width >= 1040.0 && height >= 700.0 {
+            prop_assert_eq!(m.clamp_modal_size(740.0, 636.0), (740.0, 636.0));
+            prop_assert_eq!(m.left_sidebar_placement, SidebarPlacement::Docked);
+            prop_assert_eq!(m.right_sidebar_placement, SidebarPlacement::Docked);
+            prop_assert!(!m.stack_vertical_splits());
+            prop_assert!(!m.settings_compact_nav());
+            prop_assert!(!m.inline_menu_submenus());
+            prop_assert_eq!(folio_typo::responsive_horizontal_margin_px(width), 48.0);
+        }
+
+        if width < 760.0 {
+            prop_assert_eq!(m.left_sidebar_placement, SidebarPlacement::OverlaySheet);
+            prop_assert_eq!(m.right_sidebar_placement, SidebarPlacement::OverlaySheet);
+        }
+
+        let (w_lo, w_hi) = if width <= width_hi {
+            (width, width_hi)
+        } else {
+            (width_hi, width)
+        };
+        let lo = ResponsiveMetrics::from_window(Size::new(w_lo, height), left_open, right_open);
+        let hi = ResponsiveMetrics::from_window(Size::new(w_hi, height), left_open, right_open);
+        prop_assert!(lo.overlay_sidebar_width <= hi.overlay_sidebar_width);
+        prop_assert!(lo.clamp_modal_size(740.0, 636.0).0 <= hi.clamp_modal_size(740.0, 636.0).0);
+        prop_assert!(lo.clamp_popover_width(540.0) <= hi.clamp_popover_width(540.0));
+    }
+}
+
+// =========================================================================
+// Level 3 Layer 2: Multi-Viewport Headless Simulator Functional Specs
+// =========================================================================
+
+#[test]
+fn overlay_drawers_project_over_editor_on_narrow_viewports_and_dismiss_via_scrim() {
+    let (_dir, mut app) = boot_app_with_text("# Chapter One\n\nResponsive prose body.");
+
+    // Open both panels on desktop, resize down and back: persisted panel flags stay untouched.
+    let _ = app.update(Message::ToggleOutline);
+    let _ = app.update(Message::ToggleRightPanel);
+    assert!(app.settings.panels.outline_open && app.settings.panels.right_panel_open);
+
+    resize_app(&mut app, VP_PHONE);
+    assert!(
+        app.settings.panels.outline_open && app.settings.panels.right_panel_open,
+        "resizing to phone width must never mutate settings.panels"
+    );
+    resize_app(&mut app, VP_DESKTOP);
+    assert!(app.settings.panels.outline_open && app.settings.panels.right_panel_open);
+
+    // Close both, then exercise Left and Right drawers individually on phone viewports.
+    let _ = app.update(Message::ToggleOutline);
+    let _ = app.update(Message::ToggleRightPanel);
+
+    for vp in [VP_PHONE, VP_SMALL_PHONE] {
+        resize_app(&mut app, vp);
+        let _ = app.update(Message::SelectLeftDrawer(LeftDrawer::Outline));
+
+        let ws_bounds = find_id_bounds(&app, vp, "workspace-root");
+        assert!(
+            ws_bounds.width >= vp.width - 4.0,
+            "workspace-root must keep full width behind overlay drawer at {vp:?}: {ws_bounds:?}"
+        );
+        let drawer_bounds = find_id_bounds(&app, vp, LEFT_OVERLAY_DRAWER_ID);
+        assert_bounds_inside_viewport(LEFT_OVERLAY_DRAWER_ID, drawer_bounds, vp);
+        assert!(
+            drawer_bounds.width <= vp.width - 20.0,
+            "left overlay sheet must leave scrim tap strip visible at {vp:?}: {drawer_bounds:?}"
+        );
+
+        let _ = click_id_at(&mut app, vp, "inspector-tab-search");
+        assert_eq!(app.inspect_ui_state().left_drawer_tab, LeftDrawer::Search);
+        let _ = click_id_at(&mut app, vp, "inspector-tab-spelling");
+        assert_eq!(app.inspect_ui_state().left_drawer_tab, LeftDrawer::Spelling);
+
+        let scrim_bounds = find_id_bounds(&app, vp, OVERLAY_SIDEBAR_SCRIM_ID);
+        let tap_x = (drawer_bounds.x + drawer_bounds.width + 10.0).min(scrim_bounds.width - 4.0);
+        let msgs = click_point_at(&mut app, vp, Point::new(tap_x, vp.height * 0.5));
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, Message::DismissOverlaySidebars)),
+            "tapping scrim at {vp:?} must emit Message::DismissOverlaySidebars"
+        );
+        assert!(!app.settings.panels.outline_open);
+
+        let _ = app.update(Message::SelectRightDrawer(RightDrawer::DocumentCitations));
+        let right_bounds = find_id_bounds(&app, vp, RIGHT_OVERLAY_DRAWER_ID);
+        assert_bounds_inside_viewport(RIGHT_OVERLAY_DRAWER_ID, right_bounds, vp);
+        let _ = click_id_at(&mut app, vp, RIGHT_TAB_ENTITIES_ID);
+        assert_eq!(
+            app.inspect_ui_state().right_drawer_tab,
+            RightDrawer::Entities
+        );
+        let right_tap_x = (right_bounds.x * 0.5).max(4.0);
+        let msgs = click_point_at(&mut app, vp, Point::new(right_tap_x, vp.height * 0.5));
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, Message::DismissOverlaySidebars)),
+            "tapping right overlay scrim at {vp:?} must dismiss right drawer"
+        );
+        assert!(!app.settings.panels.right_panel_open);
+    }
+
+    // Tablet width with only left open docks cleanly inside viewport.
+    resize_app(&mut app, VP_TABLET);
+    let _ = app.update(Message::SelectLeftDrawer(LeftDrawer::Outline));
+    let tablet_ws = find_id_bounds(&app, VP_TABLET, "workspace-root");
+    assert!(
+        tablet_ws.width >= 420.0 && tablet_ws.width < VP_TABLET.width - 200.0,
+        "tablet single sidebar should dock beside editor: {tablet_ws:?}"
+    );
+}
+
+#[test]
+fn settings_modal_preserves_desktop_740x636_and_adapts_across_phone_and_landscape() {
+    let (_dir, mut app) = boot_app_with_text("Typography check.");
+    let _ = app.update(Message::ToggleSettings);
+
+    // Desktop 1280x800: exact 740x636 centered at y = 82..718.
+    resize_app(&mut app, VP_DESKTOP);
+    let desktop_card = find_id_bounds(&app, VP_DESKTOP, SETTINGS_MODAL_CARD_ID);
+    assert!(
+        (desktop_card.width - 740.0).abs() <= 1.0 && (desktop_card.height - 636.0).abs() <= 1.0,
+        "desktop Settings modal must stay 740x636: {desktop_card:?}"
+    );
+    assert!(
+        (desktop_card.y - 82.0).abs() <= 1.0,
+        "desktop Settings modal must stay centered at y=82: {desktop_card:?}"
+    );
+
+    let nav_ids = [
+        ("settings-nav-typography", SettingsTab::Typography),
+        ("settings-nav-writing", SettingsTab::Writing),
+        ("settings-nav-author", SettingsTab::Author),
+        ("settings-nav-citations", SettingsTab::Citations),
+        (SETTINGS_NAV_INTEGRATIONS_ID, SettingsTab::Integrations),
+        (SETTINGS_NAV_UPDATES_ID, SettingsTab::Updates),
+    ];
+
+    for vp in [VP_PHONE, VP_SMALL_PHONE, VP_LANDSCAPE] {
+        resize_app(&mut app, vp);
+        let card = find_id_bounds(&app, vp, SETTINGS_MODAL_CARD_ID);
+        assert_bounds_inside_viewport(SETTINGS_MODAL_CARD_ID, card, vp);
+
+        let close_bounds = find_id_bounds(&app, vp, "settings-close");
+        assert_bounds_inside_viewport("settings-close", close_bounds, vp);
+
+        for (nav_id, expected_tab) in &nav_ids[..3] {
+            let _ = click_id_at(&mut app, vp, nav_id);
+            assert_eq!(app.inspect_ui_state().settings_tab, *expected_tab);
+        }
+        // Switch directly to Integrations and confirm controls stay inside modal bounds.
+        let _ = app.update(Message::SelectSettingsTab(SettingsTab::Integrations));
+        let card_int = find_id_bounds(&app, vp, SETTINGS_MODAL_CARD_ID);
+        assert_bounds_inside_viewport("settings-integrations-card", card_int, vp);
+
+        // Return to Typography and check line-height stepper is inside bounds.
+        let _ = app.update(Message::SelectSettingsTab(SettingsTab::Typography));
+        let lh = find_id_bounds(&app, vp, "settings-line-height-stepper");
+        assert_bounds_inside_viewport("settings-line-height-stepper", lh, vp);
+    }
+
+    let _ = click_id_at(&mut app, VP_SMALL_PHONE, "settings-close");
+    assert!(!app.inspect_ui_state().overlays.settings_open);
+}
+
+#[test]
+fn file_menu_submenus_render_inline_on_narrow_viewports_without_horizontal_overflow() {
+    let (_dir, mut app) = boot_app_with_text("# Export test\n\nBody.");
+
+    for vp in [VP_PHONE, VP_SMALL_PHONE, VP_LANDSCAPE] {
+        resize_app(&mut app, vp);
+        let _ = app.update(Message::ToggleFileMenu);
+        let _ = app.update(Message::SetFileMenuSubmenu(FileMenuSubmenu::Export));
+        assert_eq!(
+            app.inspect_ui_state().file_menu_sub,
+            FileMenuSubmenu::Export
+        );
+
+        let md_bounds = {
+            let mut sim = sim_at(&app, vp);
+            sim.find("Markdown")
+                .unwrap_or_else(|e| panic!("Export Markdown row missing at {vp:?}: {e:?}"))
+                .bounds()
+        };
+        assert_bounds_inside_viewport("Export > Markdown", md_bounds, vp);
+
+        let _ = app.update(Message::SetFileMenuSubmenu(FileMenuSubmenu::Import));
+        let fountain_bounds = {
+            let mut sim = sim_at(&app, vp);
+            sim.find("Fountain")
+                .unwrap_or_else(|e| panic!("Import Fountain row missing at {vp:?}: {e:?}"))
+                .bounds()
+        };
+        assert_bounds_inside_viewport("Import > Fountain", fountain_bounds, vp);
+
+        let _ = app.update(Message::CloseFileMenu);
+    }
+}
+
+#[test]
+fn all_modals_and_popovers_fit_inside_mobile_portrait_and_landscape_viewports() {
+    let (_dir, mut app) =
+        boot_app_with_text_and_citation("A sample paragraph for modal checks.", Some("knuth1981"));
+    app.set_atproto_session_for_tests(Some(sample_atproto_session()));
+    let cite_key = app
+        .citations_ui
+        .search_index
+        .load()
+        .search("", 1)
+        .into_iter()
+        .next()
+        .expect("seeded citation")
+        .cite_key;
+    let _ = app.update(Message::SetKeymap(KeymapMode::Emacs));
+    app.dispatch_editor_key_stroke(KeyStroke::plain('!'));
+
+    for vp in [VP_PHONE, VP_SMALL_PHONE, VP_LANDSCAPE] {
+        resize_app(&mut app, vp);
+
+        // 1. Command Palette
+        let _ = app.update(Message::Palette(PaletteMessage::Open));
+        assert_bounds_inside_viewport(
+            "command-palette-modal",
+            find_id_bounds(&app, vp, "command-palette-modal"),
+            vp,
+        );
+        assert_bounds_inside_viewport(
+            "command-palette-input",
+            find_id_bounds(&app, vp, "command-palette-input"),
+            vp,
+        );
+        let _ = app.update(Message::Palette(PaletteMessage::Close));
+
+        // 2. Citation Editor
+        let _ = app.update(Message::OpenCitationEditor(cite_key.clone()));
+        assert_bounds_inside_viewport(
+            CITATION_EDITOR_MODAL_ID,
+            find_id_bounds(&app, vp, CITATION_EDITOR_MODAL_ID),
+            vp,
+        );
+        assert_bounds_inside_viewport(
+            "citation-editor-title",
+            find_id_bounds(&app, vp, "citation-editor-title"),
+            vp,
+        );
+        let _ = click_text_at(&mut app, vp, "Save changes");
+        assert!(!app.is_citation_editor_open());
+
+        // 3. Publish dialog
+        let _ = app.update(Message::Integrations(IntegrationsAction::OpenPublishDialog));
+        assert_bounds_inside_viewport(
+            PUBLISH_DIALOG_ID,
+            find_id_bounds(&app, vp, PUBLISH_DIALOG_ID),
+            vp,
+        );
+        assert_bounds_inside_viewport(
+            PUBLISH_SUBMIT_ID,
+            find_id_bounds(&app, vp, PUBLISH_SUBMIT_ID),
+            vp,
+        );
+        let _ = click_id_at(&mut app, vp, PUBLISH_CANCEL_ID);
+        assert!(!app.is_publish_dialog_open());
+
+        // 4. Kill-Ring picker (via real Emacs C-c y chord)
+        app.dispatch_editor_key_stroke(KeyStroke::ctrl('c'));
+        app.dispatch_editor_key_stroke(KeyStroke::plain('y'));
+        assert!(app.is_kill_ring_picker_open());
+        assert_bounds_inside_viewport(
+            KILL_RING_MODAL_ID,
+            find_id_bounds(&app, vp, KILL_RING_MODAL_ID),
+            vp,
+        );
+        assert_bounds_inside_viewport(
+            "kill-ring-search",
+            find_id_bounds(&app, vp, "kill-ring-search"),
+            vp,
+        );
+        let _ = click_text_at(&mut app, vp, "Close");
+        assert!(!app.is_kill_ring_picker_open());
+
+        // 5. Edit Entity modal
+        let _ = app.update(Message::EntitiesInspector(EntitiesInspectorAction::OpenAdd));
+        assert_bounds_inside_viewport(
+            EDIT_ENTITY_MODAL_ID,
+            find_id_bounds(&app, vp, EDIT_ENTITY_MODAL_ID),
+            vp,
+        );
+        assert_bounds_inside_viewport(
+            EDIT_ENTITY_NAME_INPUT_ID,
+            find_id_bounds(&app, vp, EDIT_ENTITY_NAME_INPUT_ID),
+            vp,
+        );
+        assert_bounds_inside_viewport(
+            EDIT_ENTITY_SAVE_ID,
+            find_id_bounds(&app, vp, EDIT_ENTITY_SAVE_ID),
+            vp,
+        );
+        let _ = click_id_at(&mut app, vp, EDIT_ENTITY_CANCEL_ID);
+        assert!(!app.is_edit_entity_modal_open());
+
+        // 6. Unsaved Changes dialog
+        let _ = app.update(Message::RequestQuit);
+        assert_bounds_inside_viewport(
+            UNSAVED_CHANGES_DIALOG_ID,
+            find_id_bounds(&app, vp, UNSAVED_CHANGES_DIALOG_ID),
+            vp,
+        );
+        assert_bounds_inside_viewport(
+            UNSAVED_DIALOG_SAVE_ID,
+            find_id_bounds(&app, vp, UNSAVED_DIALOG_SAVE_ID),
+            vp,
+        );
+        let _ = click_id_at(&mut app, vp, UNSAVED_DIALOG_CANCEL_ID);
+        assert!(!app.is_unsaved_changes_dialog_open());
+
+        // 7. Session Timer popover
+        let _ = app.update(Message::SessionTimer(SessionTimerAction::TogglePopover));
+        assert_bounds_inside_viewport(
+            SESSION_TIMER_POPOVER_ID,
+            find_id_bounds(&app, vp, SESSION_TIMER_POPOVER_ID),
+            vp,
+        );
+        let _ = click_id_at(&mut app, vp, SESSION_TIMER_START_PAUSE_ID);
+        assert!(app.session_timer_is_ticking());
+        let _ = app.update(Message::SessionTimer(SessionTimerAction::ToggleStartPause));
+        let _ = app.update(Message::SessionTimer(SessionTimerAction::ClosePopover));
+    }
+}
+
+#[test]
+fn vertical_split_panes_stack_below_640px_and_restore_side_by_side_without_mutating_layout() {
+    let (_dir, mut app) = boot_app_with_text("Pane one content.");
+    let p1 = app.workspace.focused_pane;
+    let _ = app.update(Message::NewTabInPane(p1));
+    let _ = app.update(Message::TabDragStart(p1, 1, "Untitled".to_owned()));
+    let _ = app.update(Message::TabDropOn(p1, DropZone::Right));
+
+    let pane_ids = app.workspace.pane_ids();
+    assert_eq!(pane_ids.len(), 2);
+    assert!(matches!(
+        app.workspace.root,
+        PaneNode::Split {
+            axis: SplitAxis::Vertical,
+            ..
+        }
+    ));
+    let id1 = format!("workspace-pane-{}", pane_ids[0].0);
+    let id2 = format!("workspace-pane-{}", pane_ids[1].0);
+
+    // Desktop: side-by-side.
+    resize_app(&mut app, VP_DESKTOP);
+    let b1_desk = find_id_bounds(&app, VP_DESKTOP, &id1);
+    let b2_desk = find_id_bounds(&app, VP_DESKTOP, &id2);
+    assert!(
+        b1_desk.x + b1_desk.width <= b2_desk.x + 2.0,
+        "desktop vertical split must place panes side-by-side: {b1_desk:?} vs {b2_desk:?}"
+    );
+
+    // Phone (< 640 px): stacked vertically, non-overlapping, WorkspaceLayout untouched!
+    resize_app(&mut app, VP_PHONE);
+    assert!(
+        matches!(
+            app.workspace.root,
+            PaneNode::Split {
+                axis: SplitAxis::Vertical,
+                ..
+            }
+        ),
+        "narrow resize must NOT mutate WorkspaceLayout axis"
+    );
+    let b1_phone = find_id_bounds(&app, VP_PHONE, &id1);
+    let b2_phone = find_id_bounds(&app, VP_PHONE, &id2);
+    assert_bounds_inside_viewport(&id1, b1_phone, VP_PHONE);
+    assert_bounds_inside_viewport(&id2, b2_phone, VP_PHONE);
+    assert!(
+        b1_phone.y + b1_phone.height <= b2_phone.y + 2.0,
+        "phone viewport must stack vertical split panes vertically: {b1_phone:?} vs {b2_phone:?}"
+    );
+
+    // Resize back to desktop: side-by-side restored.
+    resize_app(&mut app, VP_DESKTOP);
+    let b1_back = find_id_bounds(&app, VP_DESKTOP, &id1);
+    let b2_back = find_id_bounds(&app, VP_DESKTOP, &id2);
+    assert!(
+        b1_back.x + b1_back.width <= b2_back.x + 2.0,
+        "restored desktop vertical split must return side-by-side: {b1_back:?} vs {b2_back:?}"
+    );
+}
+
+#[test]
+fn compact_titlebar_exposes_command_palette_button_and_touch_friendly_controls() {
+    let (_dir, mut app) = boot_app_with_text("Titlebar test with a very long document name.");
+
+    for vp in [VP_PHONE, VP_SMALL_PHONE] {
+        resize_app(&mut app, vp);
+        let control_ids = [
+            "titlebar-toggle-outline",
+            TITLEBAR_FILE_MENU_ID,
+            TITLEBAR_COMMAND_PALETTE_ID,
+            "titlebar-toggle-settings",
+            "titlebar-toggle-right-panel",
+        ];
+        let mut rects = Vec::new();
+        for id in control_ids {
+            let b = find_id_bounds(&app, vp, id);
+            assert_bounds_inside_viewport(id, b, vp);
+            assert!(
+                b.height >= 32.0,
+                "compact titlebar control {id:?} must be touch-friendly (>= 32 px tall): {b:?}"
+            );
+            rects.push((id, b));
+        }
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                assert!(
+                    rects[i].1.intersection(&rects[j].1).is_none(),
+                    "titlebar controls {:?} and {:?} overlapped at {vp:?}",
+                    rects[i].0,
+                    rects[j].0
+                );
+            }
+        }
+        let _ = click_id_at(&mut app, vp, TITLEBAR_COMMAND_PALETTE_ID);
+        assert!(
+            app.is_command_palette_open(),
+            "tapping compact Command Palette button must open Command Palette"
+        );
+        let _ = app.update(Message::Palette(PaletteMessage::Close));
+    }
+}
+
+#[test]
+fn wordstar_hud_and_margin_comment_pill_fit_and_activate_on_phone_viewports() {
+    let (_dir, mut app) = boot_app_with_text("Paragraph with a margin comment and WordStar HUD.");
+    app.add_block_comment_in_active_pane(0, BlockFlags::TODO, "Check phrasing on mobile.");
+
+    // 1. Margin comment collapsed pill clicks open the composer inside viewport bounds.
+    for vp in [VP_PHONE, VP_SMALL_PHONE] {
+        resize_app(&mut app, vp);
+        let _ = click_id_at(&mut app, vp, "margin-comment-pill-0");
+        let editor_bounds = find_id_bounds(&app, vp, MARGIN_COMMENT_EDITOR_ID);
+        assert_bounds_inside_viewport(MARGIN_COMMENT_EDITOR_ID, editor_bounds, vp);
+        let _ = app.update(Message::DismissOverlay);
+    }
+
+    // 2. WordStar HUD Action Deck wraps cleanly inside 320..375 px so every slot stays clickable.
+    let _ = app.update(Message::SetKeymap(KeymapMode::WordStar));
+    let _ = app.update(Message::WordStarCtrlChanged(true));
+    let _ = app.update(Message::WordStarDwellTimeout(1));
+    let deck_slots = [
+        WORDSTAR_SLOT_PASTE_ID,
+        WORDSTAR_SLOT_UNDO_ID,
+        WORDSTAR_SLOT_REDO_ID,
+        WORDSTAR_SLOT_MOVE_UP_ID,
+        WORDSTAR_SLOT_MOVE_DOWN_ID,
+        WORDSTAR_SLOT_DUPLICATE_ID,
+        WORDSTAR_SLOT_TURN_INTO_ID,
+        WORDSTAR_SLOT_INSERT_BELOW_ID,
+    ];
+    for vp in [VP_PHONE, VP_SMALL_PHONE] {
+        resize_app(&mut app, vp);
+        let deck_bounds = find_id_bounds(&app, vp, WORDSTAR_RAIL_DECK_ID);
+        assert_bounds_inside_viewport(WORDSTAR_RAIL_DECK_ID, deck_bounds, vp);
+        for slot_id in deck_slots {
+            let slot_bounds = find_id_bounds(&app, vp, slot_id);
+            assert_bounds_inside_viewport(slot_id, slot_bounds, vp);
+        }
+    }
+    let before_blocks = app.inspect_ui_state().active_doc_blocks.len();
+    let _ = click_id_at(&mut app, VP_SMALL_PHONE, WORDSTAR_SLOT_DUPLICATE_ID);
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks.len(),
+        before_blocks + 1,
+        "clicking wrapped WordStar Duplicate slot on 320 px phone must duplicate the active block"
+    );
+}

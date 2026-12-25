@@ -8,8 +8,9 @@ use folio_core::{
 };
 use folio_spell::{GhostKind, SpellSpan};
 use folio_typo::{
-    BlockCacheKey, BlockCacheLookup, FullBlockPayload, GlyphAtlas, MathLayoutEngine,
-    PositionedLine, PositionedParagraph, RasterMode, Rect, TypographyConfig,
+    BULLET_INDENT_PX, BlockCacheKey, BlockCacheLookup, CALLOUT_HEADER_H_PX, CALLOUT_PAD_X_PX,
+    FullBlockPayload, GlyphAtlas, MathLayoutEngine, NUMBERED_INDENT_PX, PositionedLine,
+    PositionedParagraph, RasterMode, Rect, TypographyConfig, effective_quote_indent_px,
 };
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
@@ -29,6 +30,25 @@ use super::{
     BlockQuadStyleKey, CachedBlockQuads, CanvasRangeFlash, FocusDimmingMode, FrameContext,
     LocalCitationRect, LocalLinkRect, VisibleCitationRect, VisibleLinkKind, VisibleLinkRect,
 };
+
+/// Returns the horizontal text indent and vertical top pad for a given `BlockData`
+/// at `measure_px` (shrinking blockquote indentation gracefully on narrow mobile screens).
+pub(crate) fn block_content_insets_for_measure(
+    data: &BlockData,
+    focused: bool,
+    measure_px: f32,
+) -> (f32, f32) {
+    match data {
+        BlockData::BulletItem { .. } => (BULLET_INDENT_PX, 0.0),
+        BlockData::NumberedItem { .. } => (NUMBERED_INDENT_PX, 0.0),
+        BlockData::Quote { .. } => (effective_quote_indent_px(measure_px), 0.0),
+        BlockData::Callout { .. } => (CALLOUT_PAD_X_PX, CALLOUT_HEADER_H_PX),
+        BlockData::Code { .. } => (14.0, 14.0),
+        BlockData::Latex { .. } if focused => (14.0, 14.0),
+        BlockData::Table { .. } if focused => (14.0, 14.0),
+        _ => (0.0, 0.0),
+    }
+}
 
 /// Per-block metadata passed into prose rendering.
 pub(super) struct ProseBlockSpec<'a> {

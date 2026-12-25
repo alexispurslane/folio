@@ -264,10 +264,10 @@ impl FolioApp {
         {
             return (tab.visible_images.to_vec(), tab.visible_videos.to_vec());
         }
-        let vp_w = tab.last_viewport_width.max(320.0);
-        let vp_h = tab.last_viewport_height.max(240.0);
-        let measure = self.typo.measure_px.min((vp_w - 96.0).max(240.0));
-        let margin_x = ((vp_w - measure) * 0.5).max(48.0);
+        let vp_w = tab.last_viewport_width.max(240.0);
+        let vp_h = tab.last_viewport_height.max(180.0);
+        let measure = folio_typo::clamped_frame_typography(&self.typo, vp_w).measure_px;
+        let margin_x = folio_typo::responsive_centered_margin_x(vp_w, measure);
         let top_pad = f64::from(crate::render_list::DOCUMENT_TOP_PADDING_PX);
         tab.doc.read(|doc| {
             if doc.media_block_count() == 0 {

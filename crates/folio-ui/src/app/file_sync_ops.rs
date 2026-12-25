@@ -134,6 +134,7 @@ impl FolioApp {
         self.services
             .file_sync_worker
             .update_subscription(bundle.file_sub);
+        self.prune_stale_external_disk_conflicts();
     }
 
     /// Forces a fresh subscription update for `doc_id` (used on open, save, reload, or target swap).
@@ -148,6 +149,7 @@ impl FolioApp {
         self.services
             .file_sync_worker
             .update_subscription(bundle.file_sub);
+        self.prune_stale_external_disk_conflicts();
     }
 
     /// Unregisters a closed document from both workers and prunes orphaned conflict banners.
@@ -495,21 +497,40 @@ impl FolioApp {
         .width(Length::Fill)
         .clip(true);
 
-        let content = row![
-            accent_bar,
-            icons::icon_svg(icons::REFRESH_CW_SVG, 13.0, kit::rgba(status_colors.warning)),
-            notice_box,
-            actions,
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .width(Length::Fill);
+        let compact = self.responsive_metrics().chrome_tier == crate::responsive::ChromeTier::Compact;
+        let content: Element<'_, Message> = if compact {
+            iced::widget::column![
+                row![
+                    accent_bar,
+                    icons::icon_svg(icons::REFRESH_CW_SVG, 13.0, kit::rgba(status_colors.warning)),
+                    notice_box,
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+                actions,
+            ]
+            .spacing(6)
+            .width(Length::Fill)
+            .into()
+        } else {
+            row![
+                accent_bar,
+                icons::icon_svg(icons::REFRESH_CW_SVG, 13.0, kit::rgba(status_colors.warning)),
+                notice_box,
+                actions,
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+            .into()
+        };
 
         Some(
             container(content)
                 .id(Id::from(banner_id))
                 .width(Length::Fill)
-                .padding([6, 14])
+                .padding(if compact { [6, 10] } else { [6, 14] })
                 .style(move |_| container::Style {
                     background: Some(Background::Color(kit::rgba(p.chrome_bg))),
                     border: Border {
@@ -546,7 +567,8 @@ impl FolioApp {
         let (vp_w, vp_h) = viewport;
         let p = self.settings.theme.palette();
         let status_colors = p.semantic_status_colors();
-        let banner_x = (tr.x + 8.0).clamp(8.0, (vp_w - 280.0).max(8.0));
+        let max_chip_w = (vp_w - 16.0).clamp(180.0, 320.0);
+        let banner_x = (tr.x + 8.0).clamp(8.0, (vp_w - max_chip_w - 8.0).max(8.0));
         let banner_y = (tr.y - 8.0).clamp(6.0, (vp_h - 38.0).max(6.0));
         let label = if conflict.file_deleted {
             format!("{} removed", conflict.display_name)
@@ -556,10 +578,14 @@ impl FolioApp {
 
         let mut chip = row![
             icons::icon_svg(icons::REFRESH_CW_SVG, 11.5, kit::rgba(status_colors.warning)),
-            text(label)
-                .size(11.0)
-                .wrapping(text::Wrapping::None)
-                .color(kit::rgba(p.ink)),
+            container(
+                text(label)
+                    .size(11.0)
+                    .wrapping(text::Wrapping::None)
+                    .color(kit::rgba(p.ink)),
+            )
+            .max_width((max_chip_w - 130.0).max(60.0))
+            .clip(true),
         ]
         .spacing(6)
         .align_y(Alignment::Center);

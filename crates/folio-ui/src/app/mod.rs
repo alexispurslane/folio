@@ -8,11 +8,13 @@ mod autosave_ops;
 mod block_edit_ops;
 mod block_export;
 mod boot;
+mod citation_editor_view;
 mod citations_ops;
 mod close_confirm_ops;
 mod doc_export;
 mod doc_signals;
 mod document_ops;
+mod file_menu_view;
 mod file_sync_ops;
 mod focus_filter;
 mod inspector_view;
@@ -27,6 +29,7 @@ mod overlays;
 mod palette_view;
 mod publish_ops;
 mod publish_view;
+mod responsive_ops;
 pub mod entities_inspector;
 pub mod script_autocomplete;
 mod search_ops;
@@ -100,6 +103,12 @@ pub use publish_ops::{
     PUBLISH_REFRESH_PUBLICATIONS_ID, PUBLISH_SUBMIT_ID, PUBLISH_TITLE_INPUT_ID,
     PublicationFormatChoice, PublishDialogSnapshot, PublishRuntimeState, TITLEBAR_PUBLISH_ID,
     resolve_initial_checked_publications,
+};
+pub use responsive_ops::{
+    CITATION_EDITOR_MODAL_ID, KILL_RING_MODAL_ID, LEFT_OVERLAY_DRAWER_CLOSE_ID,
+    LEFT_OVERLAY_DRAWER_ID, OVERLAY_SIDEBAR_SCRIM_ID, RIGHT_OVERLAY_DRAWER_CLOSE_ID,
+    RIGHT_OVERLAY_DRAWER_ID, SETTINGS_MODAL_CARD_ID, TITLEBAR_COMMAND_PALETTE_ID,
+    TITLEBAR_FILE_MENU_ID,
 };
 pub use update_ops::{
     AppUpdateUiState, SETTINGS_AUTO_UPDATE_CHECKBOX_ID, SETTINGS_NAV_UPDATES_ID,
@@ -577,7 +586,7 @@ impl FolioApp {
         )
         .clamp(1.0, 3.0);
         let viewport = FontPreviewViewport {
-            width_logical: kit::FONT_PREVIEW_WIDTH_PX,
+            width_logical: self.responsive_metrics().font_preview_width_px(),
             height_logical: kit::FONT_PREVIEW_HEIGHT_PX,
             scale_factor: scale,
         };

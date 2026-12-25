@@ -299,19 +299,8 @@ impl FolioApp {
         &'a self,
         picker: &'a UnicodePickerState,
     ) -> Element<'a, Message> {
-        let (origin_x, _, _, _) = self.pane_canvas_window_origin(picker.pane_id);
-        let vp_w = self
-            .workspace
-            .active_tab_of(picker.pane_id)
-            .and_then(|e| self.tab_models.get(&e.tab_id))
-            .map_or(1200.0, |t| t.last_viewport_width.max(200.0));
-        let right_w = if self.settings.panels.right_panel_open {
-            super::inspector_view::RIGHT_SIDEBAR_WIDTH
-        } else {
-            0.0
-        };
-        let est_window_w = origin_x + vp_w + right_w;
-        let popup_w = (est_window_w - 16.0).clamp(220.0, 404.0);
+        let resp = self.responsive_metrics();
+        let popup_w = resp.clamp_popover_width(404.0);
         let card = self.view_unicode_picker(picker, popup_w);
         let px = picker.caret_rect.x.max(kit::POPOVER_MARGIN_PX);
         let py = (picker.caret_rect.y + picker.caret_rect.height + 6.0).max(kit::POPOVER_MARGIN_PX);
@@ -376,6 +365,8 @@ impl FolioApp {
         }
         let cat_bar = cat_row.wrap().vertical_spacing(3);
 
+        let grid_viewport_h = (self.chrome.window_size.height - 170.0)
+            .clamp(96.0, GRID_VIEWPORT_H);
         let grid_body: Element<'_, Message> = if matches.is_empty() {
             container(
                 text("No matching characters. Try a name or U+XXXX codepoint.")
@@ -387,7 +378,7 @@ impl FolioApp {
         } else {
             let total_rows = matches.len().div_ceil(UNICODE_PICKER_GRID_COLS);
             let first_row = scroll_y_first_row(picker.scroll_y).min(total_rows);
-            let visible_rows = ((GRID_VIEWPORT_H / TILE_ROW_STRIDE).ceil() as usize) + 2;
+            let visible_rows = ((grid_viewport_h / TILE_ROW_STRIDE).ceil() as usize) + 2;
             let last_row = (first_row + visible_rows).min(total_rows);
 
             let mut grid_col = column![].spacing(TILE_ROW_GAP);
@@ -421,7 +412,7 @@ impl FolioApp {
             }
             scrollable(grid_col)
                 .id(Id::new(UNICODE_PICKER_SCROLL_ID))
-                .height(Length::Fixed(GRID_VIEWPORT_H))
+                .height(Length::Fixed(grid_viewport_h))
                 .width(Length::Fill)
                 .on_scroll(|vp| {
                     let y = vp.absolute_offset().y.max(0.0).round() as u32;
