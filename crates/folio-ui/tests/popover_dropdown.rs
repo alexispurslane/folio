@@ -1121,26 +1121,33 @@ fn regression_touch_press_inside_settings_modal_never_leaks_to_document_behind_i
             .bounds()
     };
     let tap_pt = Point::new(card_bounds.x + 300.0, card_bounds.y + 24.0);
-    let msgs: Vec<Message> = {
-        let mut sim = Simulator::with_size(iced::Settings::default(), vp, app.view());
-        sim.point_at(tap_pt);
-        let _ = sim.simulate([
-            Event::Touch(touch::Event::FingerPressed {
-                id: touch::Finger(7),
-                position: tap_pt,
-            }),
-            Event::Touch(touch::Event::FingerLifted {
-                id: touch::Finger(7),
-                position: tap_pt,
-            }),
-        ]);
-        sim.into_messages().collect()
-    };
-    for msg in msgs {
-        let _ = app.update(msg);
+    // Test both with a hovering desktop cursor (`Available`) and with `Cursor::Unavailable`
+    // (real Android/iOS touchscreens with no mouse pointer, where `TouchOpaque` is the sole
+    // barrier preventing the press from reaching the modal scrim or `DocumentWidget`).
+    for use_mouse_cursor in [false, true] {
+        let msgs: Vec<Message> = {
+            let mut sim = Simulator::with_size(iced::Settings::default(), vp, app.view());
+            if use_mouse_cursor {
+                sim.point_at(tap_pt);
+            }
+            let _ = sim.simulate([
+                Event::Touch(touch::Event::FingerPressed {
+                    id: touch::Finger(7),
+                    position: tap_pt,
+                }),
+                Event::Touch(touch::Event::FingerLifted {
+                    id: touch::Finger(7),
+                    position: tap_pt,
+                }),
+            ]);
+            sim.into_messages().collect()
+        };
+        for msg in msgs {
+            let _ = app.update(msg);
+        }
+        assert!(
+            app.inspect_ui_state().overlays.settings_open,
+            "touching non-interactive space inside Settings (use_mouse_cursor={use_mouse_cursor}) must never leak through to the scrim or DocumentWidget and close Settings"
+        );
     }
-    assert!(
-        app.inspect_ui_state().overlays.settings_open,
-        "touching non-interactive space inside Settings must never leak through to DocumentWidget and close Settings"
-    );
 }

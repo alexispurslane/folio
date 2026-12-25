@@ -700,6 +700,28 @@ proptest! {
             "expected recovered velocity near {vel}, got {recovered}"
         );
 
+        // 1b. Quantized 120 Hz digitizer jitter (+/- 2.5 px alternating noise across the window)
+        // stays accurately smoothed by OLS regression over the recent window instead of spiking
+        // or collapsing like a naive last-two-sample delta.
+        if vel.abs() >= 800.0 && steps >= 6 {
+            let mut noisy = TouchVelocityTracker::new();
+            noisy.reset(t0, 600.0 + 2.5);
+            for step in 1..=steps {
+                let dt_s = (step as f32) * (dt_us as f32 / 1_000_000.0);
+                let jitter = if step % 2 == 0 { 2.5_f32 } else { -2.5_f32 };
+                noisy.push(
+                    t0 + Duration::from_micros(dt_us * step as u64),
+                    600.0 - vel * dt_s + jitter,
+                );
+            }
+            let smoothed = noisy.release_velocity(t_end);
+            prop_assert!(smoothed.is_finite());
+            prop_assert!(
+                (smoothed - vel).abs() <= vel.abs() * 0.15 + 40.0,
+                "OLS velocity tracker must smooth +/-2.5 px 120 Hz digitizer jitter near {vel}, got {smoothed}"
+            );
+        }
+
         // 2. apply_flick_gain is odd-symmetric, clamped, linear <= 600, and accelerates fast flicks.
         let g = apply_flick_gain(vel);
         let g_neg = apply_flick_gain(-vel);
