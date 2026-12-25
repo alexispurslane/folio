@@ -9,7 +9,7 @@ use super::{FolioApp, Message};
 use crate::command_palette::PaletteMessage;
 use crate::doc_widget::UnclampedPin;
 use crate::motion::lerp_rgba;
-use crate::motion_widgets::FittedTabStrip;
+use crate::motion_widgets::{EllipsizedText, FittedTabStrip};
 use crate::responsive::{ChromeTier, SidebarPlacement};
 use crate::workspace::{DropZone, PaneId};
 use crate::{icons, kit};
@@ -502,32 +502,19 @@ impl FolioApp {
         if let Some((pane_id, tabs, active_tab)) = self.workspace.focused_leaf() {
             if single_pane && tabs.len() == 1 && !is_dragging {
                 let entry = &tabs[0];
-                let right_docked_open = self.settings.panels.right_panel_open
-                    && resp.right_sidebar_placement == SidebarPlacement::Docked;
-                let win_controls_px = if crate::platform::is_web_platform() || right_docked_open {
-                    0.0
-                } else if resp.center_editor_width < 420.0 {
-                    30.0
-                } else {
-                    88.0
-                };
-                let chrome_reserved_px = if compact { 164.0 } else { 220.0 } + win_controls_px;
-                let avail_title_px = (resp.center_editor_width - chrome_reserved_px).max(48.0);
-                let max_title_chars = ((avail_title_px / 7.2).floor() as usize).max(6);
-                let display_title = if compact {
-                    truncate(&entry.title, max_title_chars)
-                } else {
-                    entry.title.clone()
-                };
+                let dot = self.view_tab_save_dot(entry.tab_id, entry.save_state, veil);
+                let dot_reserve_px = if dot.is_some() { 14.0 } else { 0.0 };
                 let mut title_row = row![
-                    text(display_title)
-                        .size(12.5)
-                        .wrapping(text::Wrapping::None)
-                        .color(kit::rgba_alpha(p.ink, veil)),
+                    EllipsizedText::new(
+                        entry.title.clone(),
+                        12.5,
+                        kit::rgba_alpha(p.ink, veil),
+                    )
+                    .reserved_trailing_px(dot_reserve_px),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center);
-                if let Some(dot) = self.view_tab_save_dot(entry.tab_id, entry.save_state, veil) {
+                if let Some(dot) = dot {
                     title_row = title_row.push(dot);
                 }
                 let title_box = if compact {

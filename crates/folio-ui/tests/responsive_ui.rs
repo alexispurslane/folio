@@ -775,4 +775,93 @@ fn sway_qa_regressions_docked_tablet_titlebar_and_narrow_hud_toast_do_not_clip()
     // Then the right-hand Autosaved indicator stays completely inside [0..320, 0..568].
     let autosave_bounds = find_id_bounds(&app, VP_SMALL_PHONE, STATUS_AUTOSAVE_INDICATOR_ID);
     assert_bounds_inside_viewport(STATUS_AUTOSAVE_INDICATOR_ID, autosave_bounds, VP_SMALL_PHONE);
+
+    // 3. Given a single tab with a very long filename ("extremely-long-manuscript-chapter-title.md")
+    // at 320x568 narrow mobile portrait
+    let long_doc_path = _dir
+        .path()
+        .join("extremely-long-manuscript-chapter-title.md");
+    std::fs::write(&long_doc_path, "# Long Title\n\nBody.\n").expect("write long doc");
+    let (mut long_app, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: shared_fonts(),
+        spell_dict: shared_spell_dict(),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![long_doc_path],
+        settings_path: Some(_dir.path().join("long_settings.json")),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    long_app.set_motion_instant_mode(true);
+    resize_app(&mut long_app, VP_SMALL_PHONE);
+    let title_box_bounds = find_id_bounds(&long_app, VP_SMALL_PHONE, "single-tab-window-title");
+    assert_bounds_inside_viewport("single-tab-window-title", title_box_bounds, VP_SMALL_PHONE);
+
+    struct TitleTextSelector;
+    impl iced_test::Selector for TitleTextSelector {
+        type Output = (String, iced::Rectangle);
+        fn select(
+            &mut self,
+            candidate: iced_test::selector::Candidate<'_>,
+        ) -> Option<Self::Output> {
+            match candidate {
+                iced_test::selector::Candidate::Text {
+                    content, bounds, ..
+                } if content.starts_with("extremely") => Some((content.to_owned(), bounds)),
+                _ => None,
+            }
+        }
+        fn description(&self) -> String {
+            "titlebar text starting with 'extremely'".into()
+        }
+    }
+
+    let mut sim = Simulator::with_size(
+        IcedSettings::default(),
+        VP_SMALL_PHONE,
+        long_app.view(),
+    );
+    let (rendered_title, _clamped_bounds) = sim
+        .find(TitleTextSelector)
+        .expect("find rendered long titlebar text at 320x568");
+    assert!(
+        rendered_title.ends_with('…'),
+        "long filename at 320x568 must end with an ellipsis '…', got {rendered_title:?}"
+    );
+    // Measure the true unclamped glyph run width of `rendered_title` at 12.5 px so `.clip(true)`
+    // cannot hide mid-glyph overflow behind clamped layout node bounds.
+    struct UnclampedMeasureSelector;
+    impl iced_test::Selector for UnclampedMeasureSelector {
+        type Output = iced::Rectangle;
+        fn select(
+            &mut self,
+            candidate: iced_test::selector::Candidate<'_>,
+        ) -> Option<Self::Output> {
+            match candidate {
+                iced_test::selector::Candidate::Text { bounds, .. } => Some(bounds),
+                _ => None,
+            }
+        }
+        fn description(&self) -> String {
+            "unclamped measured text".into()
+        }
+    }
+    let measure_el: iced::Element<'_, ()> = iced::widget::text(rendered_title.clone())
+        .size(12.5)
+        .wrapping(iced::widget::text::Wrapping::None)
+        .into();
+    let mut measure_sim = Simulator::with_size(
+        IcedSettings::default(),
+        Size::new(2000.0, 60.0),
+        measure_el,
+    );
+    let unclamped_w = measure_sim
+        .find(UnclampedMeasureSelector)
+        .expect("measure unclamped title width")
+        .width;
+    let inner_avail_w = title_box_bounds.width - 8.0;
+    assert!(
+        unclamped_w <= inner_avail_w + 0.5,
+        "rendered title {rendered_title:?} has unclamped glyph width {unclamped_w:.1} px > inner title box width {inner_avail_w:.1} px (hard-clips mid-glyph!)"
+    );
 }

@@ -3,18 +3,22 @@
 //! - [`FittedTabStrip`]: horizontal tab strip that keeps `+` immediately beside the last tab when
 //!   tabs fit, pins `+` at the right edge when tabs overflow into horizontal scroll, and hands all
 //!   unused width to the trailing drag/drop spacer without ever clipping sibling titlebar controls.
+//! - [`EllipsizedText`]: single-line shaped text widget that fits the longest `"<prefix>…"` inside
+//!   its exact layout width budget using real glyph advance measurements.
 //! - [`modal_dialog_animated`]: fast modal entrance with smooth scrim alpha and subtle settle.
 
 use crate::kit;
 use crate::theme::ThemePalette;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer::{self, Quad};
+use iced::advanced::text::{self as adv_text, Paragraph as _};
 use iced::advanced::widget::Operation;
-use iced::advanced::widget::tree::Tree;
+use iced::advanced::widget::tree::{self, Tree};
 use iced::advanced::{Clipboard, Shell, Widget};
 use iced::widget::{container, mouse_area, opaque, space, stack};
 use iced::{
-    Background, Border, Color, Element, Event, Length, Padding, Point, Rectangle, Size, mouse,
+    Background, Border, Color, Element, Event, Font, Length, Padding, Pixels, Point, Rectangle,
+    Size, alignment, mouse,
 };
 
 /// `1.5 px` accent ink rule gliding horizontally under a fixed-count row of equal-width tabs.
@@ -413,5 +417,226 @@ impl<'a, Message: 'a, Theme: 'a, Renderer: iced::advanced::Renderer + 'a>
 {
     fn from(strip: FittedTabStrip<'a, Message, Theme, Renderer>) -> Self {
         Self::new(strip)
+    }
+}
+
+/// Single-line text widget that measures real shaped glyph widths against its layout `Limits`
+/// and binary-searches the longest `"<prefix>…"` that fits without mid-glyph clipping.
+pub struct EllipsizedText {
+    content: String,
+    size: Pixels,
+    font: Option<Font>,
+    color: Color,
+    reserved_trailing_px: f32,
+}
+
+impl EllipsizedText {
+    #[must_use]
+    pub fn new(content: impl Into<String>, size: impl Into<Pixels>, color: Color) -> Self {
+        Self {
+            content: content.into(),
+            size: size.into(),
+            font: None,
+            color,
+            reserved_trailing_px: 0.0,
+        }
+    }
+
+    #[must_use]
+    pub fn font(mut self, font: Font) -> Self {
+        self.font = Some(font);
+        self
+    }
+
+    #[must_use]
+    pub fn reserved_trailing_px(mut self, px: f32) -> Self {
+        self.reserved_trailing_px = px.max(0.0);
+        self
+    }
+}
+
+struct EllipsizedTextState<P> {
+    paragraph: P,
+    displayed: String,
+    cache_key: Option<(String, u32, u32, Option<Font>)>,
+}
+
+impl<P: Default> Default for EllipsizedTextState<P> {
+    fn default() -> Self {
+        Self {
+            paragraph: P::default(),
+            displayed: String::new(),
+            cache_key: None,
+        }
+    }
+}
+
+fn shape_single_line<P: adv_text::Paragraph>(
+    content: &str,
+    size: Pixels,
+    font: P::Font,
+    max_h: f32,
+) -> P {
+    P::with_text(adv_text::Text {
+        content,
+        bounds: Size::new(f32::INFINITY, max_h),
+        size,
+        line_height: iced::widget::text::LineHeight::default(),
+        font,
+        align_x: adv_text::Alignment::Default,
+        align_y: alignment::Vertical::Center,
+        shaping: iced::widget::text::Shaping::Advanced,
+        wrapping: iced::widget::text::Wrapping::None,
+    })
+}
+
+fn fit_ellipsized_paragraph<P: adv_text::Paragraph>(
+    content: &str,
+    size: Pixels,
+    font: P::Font,
+    avail_w: f32,
+    max_h: f32,
+) -> (P, String) {
+    let full_para = shape_single_line::<P>(content, size, font, max_h);
+    if !avail_w.is_finite() || full_para.min_bounds().width <= avail_w {
+        return (full_para, content.to_owned());
+    }
+    let char_ends: Vec<usize> = content
+        .char_indices()
+        .map(|(i, ch)| i + ch.len_utf8())
+        .collect();
+    let mut best_str = String::from("…");
+    let mut best_para = shape_single_line::<P>(&best_str, size, font, max_h);
+    if char_ends.is_empty() || best_para.min_bounds().width > avail_w {
+        return (best_para, best_str);
+    }
+    let mut lo = 1usize;
+    let mut hi = char_ends.len().saturating_sub(1);
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let candidate = format!("{}…", &content[..char_ends[mid - 1]]);
+        let para = shape_single_line::<P>(&candidate, size, font, max_h);
+        if para.min_bounds().width <= avail_w {
+            best_str = candidate;
+            best_para = para;
+            lo = mid + 1;
+        } else if mid == 1 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    (best_para, best_str)
+}
+
+impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer> for EllipsizedText
+where
+    Renderer: adv_text::Renderer<Font = Font>,
+{
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<EllipsizedTextState<Renderer::Paragraph>>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(EllipsizedTextState::<Renderer::Paragraph>::default())
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Shrink, Length::Shrink)
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let state = tree
+            .state
+            .downcast_mut::<EllipsizedTextState<Renderer::Paragraph>>();
+        let max = limits.max();
+        let avail_w = if max.width.is_finite() {
+            (max.width - self.reserved_trailing_px).max(0.0)
+        } else {
+            f32::INFINITY
+        };
+        let max_h = if max.height.is_finite() {
+            max.height.max(1.0)
+        } else {
+            32.0
+        };
+        let font = self.font.unwrap_or_else(|| renderer.default_font());
+        let key = (
+            self.content.clone(),
+            avail_w.to_bits(),
+            self.size.0.to_bits(),
+            Some(font),
+        );
+
+        if state.cache_key.as_ref() != Some(&key) {
+            let (para, displayed) = fit_ellipsized_paragraph::<Renderer::Paragraph>(
+                &self.content,
+                self.size,
+                font,
+                avail_w,
+                max_h,
+            );
+            state.paragraph = para;
+            state.displayed = displayed;
+            state.cache_key = Some(key);
+        }
+
+        let min_b = state.paragraph.min_bounds();
+        let node_w = if avail_w.is_finite() {
+            min_b.width.min(avail_w)
+        } else {
+            min_b.width
+        };
+        layout::Node::new(Size::new(node_w, min_b.height))
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        _renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        let state = tree
+            .state
+            .downcast_ref::<EllipsizedTextState<Renderer::Paragraph>>();
+        operation.text(None, layout.bounds(), &state.displayed);
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        _theme: &Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let state = tree
+            .state
+            .downcast_ref::<EllipsizedTextState<Renderer::Paragraph>>();
+        let bounds = layout.bounds();
+        let anchor = bounds.anchor(
+            state.paragraph.min_bounds(),
+            state.paragraph.align_x(),
+            state.paragraph.align_y(),
+        );
+        renderer.fill_paragraph(&state.paragraph, anchor, self.color, *viewport);
+    }
+}
+
+impl<'a, Message: 'a, Theme: 'a, Renderer> From<EllipsizedText>
+    for Element<'a, Message, Theme, Renderer>
+where
+    Renderer: adv_text::Renderer<Font = Font> + 'a,
+{
+    fn from(w: EllipsizedText) -> Self {
+        Self::new(w)
     }
 }
