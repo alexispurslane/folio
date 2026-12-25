@@ -7,6 +7,10 @@
       url = "github:ralismark/nix-appimage/28b2101de3f7d0a30e3fff0ed4b6862adba42939";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
@@ -14,6 +18,7 @@
       self,
       nixpkgs,
       nix-appimage,
+      rust-overlay,
     }:
     let
       systems = [
@@ -776,16 +781,134 @@
               pkgs.stdenvAdapters.useMoldLinker pkgs.stdenv
             else
               pkgs.stdenv;
+          rustTargets =
+            if pkgs.stdenv.hostPlatform.isLinux then
+              [
+                "wasm32-unknown-unknown"
+                "aarch64-linux-android"
+                "x86_64-linux-android"
+              ]
+            else if pkgs.stdenv.hostPlatform.isDarwin then
+              [
+                "wasm32-unknown-unknown"
+                "aarch64-apple-ios"
+                "aarch64-apple-ios-sim"
+              ]
+            else
+              [ "wasm32-unknown-unknown" ];
+          rustToolchain = (pkgs.extend rust-overlay.overlays.default).rust-bin.stable."1.99.1".default.override {
+            extensions = [
+              "clippy"
+              "rustfmt"
+              "rust-analyzer"
+            ];
+            targets = rustTargets;
+          };
+          isX86Linux = pkgs.stdenv.hostPlatform.system == "x86_64-linux";
+          androidCross =
+            if isX86Linux then
+              let
+                androidPkgs = import nixpkgs {
+                  system = "x86_64-linux";
+                  config = {
+                    allowUnfree = true;
+                    android_sdk.accept_license = true;
+                  };
+                };
+                androidComposition = androidPkgs.androidenv.composeAndroidPackages {
+                  platformVersions = [ "36" ];
+                  buildToolsVersions = [ "37.0.0" ];
+                  includeNDK = true;
+                  ndkVersions = [ "28.2.13676358" ];
+                };
+                ndkRoot = "${androidComposition.ndk-bundle}/libexec/android-sdk/ndk/28.2.13676358";
+                ndkBin = "${ndkRoot}/toolchains/llvm/prebuilt/linux-x86_64/bin";
+                ndkSysroot = "${ndkRoot}/toolchains/llvm/prebuilt/linux-x86_64/sysroot";
+                # nixpkgs' wrapped rust-bindgen appends host glibc headers and NIX_CFLAGS_COMPILE,
+                # which breaks Android cross-bindgen; dispatch on $TARGET so Android uses
+                # rust-bindgen-unwrapped with the NDK sysroot while host builds keep glibc.
+                androidCrossBindgen = pkgs.writeShellScriptBin "bindgen" ''
+                  case "''${TARGET:-}" in
+                    *-android*)
+                      exec ${pkgs.rust-bindgen-unwrapped}/bin/bindgen "$@"
+                      ;;
+                    *)
+                      exec ${pkgs.rust-bindgen}/bin/bindgen "$@"
+                      ;;
+                  esac
+                '';
+                mkAndroidTargetEnv =
+                  {
+                    androidAbi,
+                    clangTriple,
+                    ccSuffix,
+                    cargoTarget,
+                  }:
+                  let
+                    # NDK's android.toolchain.cmake defaults ANDROID_ABI to armeabi-v7a and
+                    # ANDROID_PLATFORM to android-21 when unset; cmake-rs only forwards
+                    # CMAKE_TOOLCHAIN_FILE_<target>, so wrap it per ABI at API 29.
+                    cmakeToolchain = pkgs.writeText "android-${androidAbi}.toolchain.cmake" ''
+                      if(NOT ANDROID_ABI)
+                        set(ANDROID_ABI "${androidAbi}")
+                      endif()
+                      if(NOT ANDROID_PLATFORM)
+                        set(ANDROID_PLATFORM "android-29")
+                      endif()
+                      include("${ndkRoot}/build/cmake/android.toolchain.cmake")
+                    '';
+                  in
+                  {
+                    "CC_${ccSuffix}" = "${ndkBin}/${clangTriple}29-clang";
+                    "CXX_${ccSuffix}" = "${ndkBin}/${clangTriple}29-clang++";
+                    "AR_${ccSuffix}" = "${ndkBin}/llvm-ar";
+                    "RANLIB_${ccSuffix}" = "${ndkBin}/llvm-ranlib";
+                    "CMAKE_TOOLCHAIN_FILE_${ccSuffix}" = "${cmakeToolchain}";
+                    "BINDGEN_EXTRA_CLANG_ARGS_${ccSuffix}" = "--sysroot=${ndkSysroot}";
+                    "CARGO_TARGET_${cargoTarget}_LINKER" = "${ndkBin}/${clangTriple}29-clang";
+                    "CARGO_TARGET_${cargoTarget}_RUSTFLAGS" = "-C link-arg=-Wl,-z,max-page-size=16384";
+                  };
+              in
+              {
+                packages = [
+                  androidComposition.androidsdk
+                  pkgs.cmake
+                  pkgs.ninja
+                  androidCrossBindgen
+                  pkgs.libclang
+                ];
+                env = {
+                  ANDROID_HOME = "${androidComposition.androidsdk}/libexec/android-sdk";
+                  ANDROID_SDK_ROOT = "${androidComposition.androidsdk}/libexec/android-sdk";
+                  ANDROID_NDK_ROOT = ndkRoot;
+                  ANDROID_NDK_HOME = ndkRoot;
+                  AWS_LC_SYS_EXTERNAL_BINDGEN = "1";
+                  LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
+                }
+                // mkAndroidTargetEnv {
+                  androidAbi = "arm64-v8a";
+                  clangTriple = "aarch64-linux-android";
+                  ccSuffix = "aarch64_linux_android";
+                  cargoTarget = "AARCH64_LINUX_ANDROID";
+                }
+                // mkAndroidTargetEnv {
+                  androidAbi = "x86_64";
+                  clangTriple = "x86_64-linux-android";
+                  ccSuffix = "x86_64_linux_android";
+                  cargoTarget = "X86_64_LINUX_ANDROID";
+                };
+              }
+            else
+              {
+                packages = [ ];
+                env = { };
+              };
         in
         {
           default = (pkgs.mkShell.override { stdenv = devStdenv; }) (
             {
               packages = [
-                pkgs.rustc
-                pkgs.cargo
-                pkgs.clippy
-                pkgs.rustfmt
-                pkgs.rust-analyzer
+                rustToolchain
                 pkgs.cargo-nextest
                 pkgs.cargo-llvm-cov
                 pkgs.cargo-mutants
@@ -798,7 +921,9 @@
                 pkgs.ffmpeg
                 bundledFonts
               ]
-              ++ linuxRuntimeLibs;
+              ++ linuxRuntimeLibs
+              ++ androidCross.packages
+              ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ pkgs.cmake ];
 
               CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_LINKER = "${pkgs.lld}/bin/wasm-ld";
               FOLIO_FONT_DIR = "${bundledFonts}/share/fonts";
@@ -809,6 +934,10 @@
             // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
               LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath linuxRuntimeLibs;
               WINIT_UNIX_BACKEND = "wayland";
+            }
+            // androidCross.env
+            // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+              IPHONEOS_DEPLOYMENT_TARGET = "16.0";
             }
           );
         }
