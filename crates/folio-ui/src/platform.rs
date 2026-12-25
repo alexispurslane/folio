@@ -7,6 +7,7 @@
 
 use crate::app::WorkerEvent;
 use crate::theme::PaperTheme;
+use iced::{Point, Rectangle, Size};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -81,6 +82,23 @@ impl SafeInsets {
         let s = self.sanitized();
         s.top + s.bottom.max(s.ime_bottom)
     }
+
+    /// Returns the usable window rectangle excluding top/side system bars, display cutouts, and
+    /// whichever bottom inset is taller (`bottom` or `ime_bottom`).
+    #[must_use]
+    pub fn usable_viewport(self, window_size: Size) -> Rectangle {
+        let s = self.sanitized();
+        let w = window_size.width.max(1.0);
+        let h = window_size.height.max(1.0);
+        let left = s.left.min((w - 1.0).max(0.0));
+        let top = s.top.min((h - 1.0).max(0.0));
+        let right = s.right.min((w - left - 1.0).max(0.0));
+        let bottom = s.effective_bottom().min((h - top - 1.0).max(0.0));
+        Rectangle::new(
+            Point::new(left, top),
+            Size::new((w - left - right).max(1.0), (h - top - bottom).max(1.0)),
+        )
+    }
 }
 
 /// Explicit POSIX app-sandbox directories registered by Android and iOS native host shells.
@@ -115,6 +133,7 @@ static HAS_HOST_CALLBACKS: AtomicBool = AtomicBool::new(false);
 static HAS_BACK_TARGET: AtomicBool = AtomicBool::new(false);
 static NEXT_FILE_PICK_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 static HOST_EVENT_BRIDGE: OnceLock<Mutex<HostEventBridge>> = OnceLock::new();
+static CURRENT_SAFE_INSETS: OnceLock<Mutex<SafeInsets>> = OnceLock::new();
 
 fn mobile_dirs_cell() -> &'static Mutex<Option<MobileAppDirs>> {
     MOBILE_APP_DIRS.get_or_init(|| Mutex::new(None))
@@ -126,6 +145,26 @@ fn host_callbacks_cell() -> &'static Mutex<Option<Arc<dyn PlatformHostCallbacks>
 
 fn host_event_bridge() -> &'static Mutex<HostEventBridge> {
     HOST_EVENT_BRIDGE.get_or_init(|| Mutex::new(HostEventBridge::default()))
+}
+
+fn safe_insets_cell() -> &'static Mutex<SafeInsets> {
+    CURRENT_SAFE_INSETS.get_or_init(|| Mutex::new(SafeInsets::default()))
+}
+
+/// Stores the latest sanitized OS safe-area and soft-keyboard insets for overlay positioning.
+pub fn set_current_safe_insets(insets: SafeInsets) {
+    if let Ok(mut guard) = safe_insets_cell().lock() {
+        *guard = insets.sanitized();
+    }
+}
+
+/// Returns the latest sanitized OS safe-area and soft-keyboard insets.
+#[must_use]
+pub fn current_safe_insets() -> SafeInsets {
+    safe_insets_cell()
+        .lock()
+        .map(|g| *g)
+        .unwrap_or_default()
 }
 
 fn active_host_callbacks() -> Option<Arc<dyn PlatformHostCallbacks>> {
@@ -207,7 +246,9 @@ pub fn dispatch_host_worker_event(ev: WorkerEvent) {
 
 /// Delivers updated OS safe-area and soft-keyboard insets from Android/iOS into `FolioApp`.
 pub fn deliver_safe_insets(insets: SafeInsets) {
-    dispatch_host_worker_event(WorkerEvent::PlatformSafeInsetsChanged(insets.sanitized()));
+    let clean = insets.sanitized();
+    set_current_safe_insets(clean);
+    dispatch_host_worker_event(WorkerEvent::PlatformSafeInsetsChanged(clean));
 }
 
 /// Delivers a hardware/system Back press from Android into `FolioApp`, returning `true` when

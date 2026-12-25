@@ -239,6 +239,7 @@ impl FolioApp {
         let clean = insets.sanitized();
         let prev_ime = self.chrome.safe_insets.ime_bottom;
         self.chrome.safe_insets = clean;
+        crate::platform::set_current_safe_insets(clean);
         self.sync_pane_viewports_from_window();
         if clean.ime_bottom > prev_ime
             && let Some(tab) = self.active_tab_model_mut()

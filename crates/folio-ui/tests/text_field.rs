@@ -1,7 +1,7 @@
 //! Level 2 stateless PBTs and Level 1 BDD + headless Iced widget tests for `FolioTextInput`.
 
 use folio_ui::doc_widget::SelectionHandleKind;
-use folio_ui::platform::{Duration, Instant};
+use folio_ui::platform::{Duration, Instant, SafeInsets};
 use folio_ui::text_field::{
     ClipboardAction, DeleteScope, EditOutcome, FieldBuffer, FieldCursor, FieldEditability,
     FieldSecurity, FieldSelectionKind, FolioTextInput, MoveMode, MoveScope, PILL_GAP_ABOVE_PX,
@@ -528,7 +528,11 @@ proptest! {
         };
         let res = resolve_handle_drag(fixed, dragged, prev, len);
         let expected_fixed = fixed.min(len);
+        let expected_dragged = dragged.min(len);
         prop_assert_eq!(res.anchor, expected_fixed);
+        if expected_dragged != expected_fixed {
+            prop_assert_eq!(res.focus, expected_dragged);
+        }
         prop_assert!(res.focus <= len);
         prop_assert_ne!(res.anchor, res.focus);
         if res.focus < res.anchor {
@@ -540,17 +544,33 @@ proptest! {
 
     #[test]
     fn pbt_clipboard_pill_layout_stays_clamped_and_ordered_in_viewport(
-        win_w in 280.0f32..1400.0,
-        win_h in 200.0f32..900.0,
-        field_x in 0.0f32..1200.0,
-        field_y in 0.0f32..800.0,
+        win_w in 340.0f32..1400.0,
+        win_h in 320.0f32..900.0,
+        safe_top in 0.0f32..80.0,
+        safe_bottom in 0.0f32..120.0,
+        safe_left in 0.0f32..32.0,
+        safe_right in 0.0f32..32.0,
+        field_x_frac in 0.0f32..=1.0,
+        field_y_frac in 0.0f32..=1.0,
         field_w in 60.0f32..400.0,
         anchor_frac in 0.0f32..=1.0,
         has_handles in any::<bool>(),
     ) {
+        let safe_viewport = SafeInsets {
+            top: safe_top,
+            right: safe_right,
+            bottom: safe_bottom,
+            left: safe_left,
+            ime_bottom: 0.0,
+        }
+        .usable_viewport(Size::new(win_w, win_h));
+        let clamped_w = field_w.min(safe_viewport.width);
         let field = Rectangle::new(
-            Point::new(field_x.min(win_w - 60.0), field_y.min(win_h - 32.0)),
-            Size::new(field_w.min(win_w), 30.0),
+            Point::new(
+                safe_viewport.x + (safe_viewport.width - clamped_w) * field_x_frac,
+                safe_viewport.y + (safe_viewport.height - 32.0).max(0.0) * field_y_frac,
+            ),
+            Size::new(clamped_w, 30.0),
         );
         let anchor_x = field.x + field.width * anchor_frac;
         let segs = [
@@ -562,17 +582,23 @@ proptest! {
         let layout = compute_clipboard_pill_layout(
             anchor_x,
             field,
-            Size::new(win_w, win_h),
+            safe_viewport,
             has_handles,
             &segs,
         )
         .expect("non-empty segments must produce pill layout");
 
         let m = PILL_VIEWPORT_MARGIN_PX;
-        prop_assert!(layout.bounds.x >= m - 1e-3);
-        prop_assert!(layout.bounds.y >= m - 1e-3);
-        prop_assert!(layout.bounds.x + layout.bounds.width <= win_w - m + 1e-3);
-        prop_assert!(layout.bounds.y + layout.bounds.height <= win_h - m + 1e-3);
+        prop_assert!(layout.bounds.x >= safe_viewport.x + m - 1e-3);
+        prop_assert!(layout.bounds.y >= safe_viewport.y + m - 1e-3);
+        prop_assert!(
+            layout.bounds.x + layout.bounds.width
+                <= safe_viewport.x + safe_viewport.width - m + 1e-3
+        );
+        prop_assert!(
+            layout.bounds.y + layout.bounds.height
+                <= safe_viewport.y + safe_viewport.height - m + 1e-3
+        );
         prop_assert_eq!(layout.bounds.height, PILL_HEIGHT_PX);
         prop_assert_eq!(layout.segments.len(), segs.len());
 
@@ -580,16 +606,20 @@ proptest! {
             prop_assert!(pair[0].rect.x + pair[0].rect.width <= pair[1].rect.x + 1e-3);
         }
 
-        // Above when room permits; below with handle clearance when pinned near top.
-        if field.y >= PILL_HEIGHT_PX + PILL_GAP_ABOVE_PX + m {
-            prop_assert!(layout.bounds.y + layout.bounds.height <= field.y - PILL_GAP_ABOVE_PX + 1e-2);
+        // Above when room permits inside safe_viewport; below with handle clearance near top.
+        if field.y >= safe_viewport.y + PILL_HEIGHT_PX + PILL_GAP_ABOVE_PX + m {
+            prop_assert!(
+                layout.bounds.y + layout.bounds.height <= field.y - PILL_GAP_ABOVE_PX + 1e-2
+            );
         } else {
             let min_clearance = if has_handles {
                 PILL_HANDLE_CLEARANCE_BELOW_PX
             } else {
                 PILL_GAP_ABOVE_PX
             };
-            if field.y + field.height + min_clearance + PILL_HEIGHT_PX + m <= win_h {
+            if field.y + field.height + min_clearance + PILL_HEIGHT_PX + m
+                <= safe_viewport.y + safe_viewport.height
+            {
                 prop_assert!(layout.bounds.y >= field.y + field.height + min_clearance - 1e-2);
             }
         }
@@ -1273,4 +1303,55 @@ fn bdd_scrolled_kinetic_scrollable_touch_tap_focuses_opens_pill_and_pastes() {
         &touch_tap(paste_pt, 3),
     );
     assert_eq!(value, "https://accounts.firefox.com/oauth/ok");
+}
+
+#[test]
+fn bdd_clipboard_pill_flips_below_field_to_clear_ios_dynamic_island_safe_insets() {
+    // Given an iPhone 18 Pro viewport with top Dynamic Island safe inset (62 pt) and open keyboard
+    let window = Size::new(402.0, 874.0);
+    let safe_insets = SafeInsets {
+        top: 62.0,
+        right: 0.0,
+        bottom: 34.0,
+        left: 0.0,
+        ime_bottom: 336.0,
+    };
+    let safe_viewport = safe_insets.usable_viewport(window);
+    // And a Command Palette input pinned just beneath the top safe area at y = 74
+    let field = Rectangle::new(Point::new(16.0, 74.0), Size::new(370.0, 36.0));
+    let segs = [
+        (ClipboardAction::Cut, 48.0),
+        (ClipboardAction::Copy, 54.0),
+        (ClipboardAction::Paste, 58.0),
+        (ClipboardAction::SelectAll, 80.0),
+    ];
+
+    // When laying out the floating pill with visible teardrop handles
+    let layout = compute_clipboard_pill_layout(
+        field.x + 80.0,
+        field,
+        safe_viewport,
+        true,
+        &segs,
+    )
+    .expect("pill layout must succeed");
+
+    // Then the pill flips below the field + teardrop handles instead of entering the Dynamic Island
+    assert!(
+        layout.bounds.y >= safe_viewport.y + PILL_VIEWPORT_MARGIN_PX - 1e-2,
+        "pill must never overlap top safe area (y >= {}): {:?}",
+        safe_viewport.y + PILL_VIEWPORT_MARGIN_PX,
+        layout.bounds
+    );
+    assert!(
+        layout.bounds.y >= field.y + field.height + PILL_HANDLE_CLEARANCE_BELOW_PX - 1e-2,
+        "pill must flip cleanly below field and teardrop handles: {:?}",
+        layout.bounds
+    );
+    assert!(
+        layout.bounds.y + layout.bounds.height
+            <= safe_viewport.y + safe_viewport.height - PILL_VIEWPORT_MARGIN_PX + 1e-2,
+        "pill must remain above the open soft keyboard: {:?}",
+        layout.bounds
+    );
 }

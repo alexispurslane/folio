@@ -26,8 +26,8 @@ use iced::advanced::text::{self as adv_text, Paragraph as _, Renderer as _};
 use iced::advanced::widget::{Id, Operation};
 use iced::advanced::Shell;
 use iced::{
-    Alignment, Background, Border, Color, Event, Pixels, Point, Rectangle, Size, Vector, keyboard,
-    mouse, touch, window,
+    Background, Border, Color, Event, Pixels, Point, Rectangle, Size, keyboard, mouse, touch,
+    window,
 };
 
 const PILL_FONT_SIZE_PX: f32 = 12.0;
@@ -166,10 +166,12 @@ impl<Message> TextFieldOverlay<'_, '_, Message> {
             } else {
                 let seg_widths = measure_pill_segments(&actions);
                 let anchor_x = self.pill_anchor_x(selection);
+                let safe_viewport =
+                    crate::platform::current_safe_insets().usable_viewport(window_size);
                 compute_clipboard_pill_layout(
                     anchor_x,
                     self.field_bounds,
-                    window_size,
+                    safe_viewport,
                     handles.is_some(),
                     &seg_widths,
                 )
@@ -683,7 +685,6 @@ fn draw_clipboard_pill(
     active_action: Option<ClipboardAction>,
     viewport: Rectangle,
 ) {
-    type P = <iced::Renderer as adv_text::Renderer>::Paragraph;
     let shadow = kit::elevated_popover_surface(p).shadow;
     renderer.fill_quad(
         renderer::Quad {
@@ -737,22 +738,24 @@ fn draw_clipboard_pill(
             );
         }
 
-        let para = P::with_text(adv_text::Text {
-            content: seg.action.label(),
-            bounds: seg.rect.size(),
-            size: Pixels(PILL_FONT_SIZE_PX),
-            line_height: adv_text::LineHeight::default(),
-            font,
-            align_x: adv_text::Alignment::Center,
-            align_y: iced::alignment::Vertical::Center,
-            shaping: adv_text::Shaping::Auto,
-            wrapping: adv_text::Wrapping::None,
-        });
         let label_color = if active { p.accent } else { p.ink };
-        let origin = seg
-            .rect
-            .anchor(para.min_bounds(), Alignment::Center, Alignment::Center);
-        renderer.fill_paragraph(&para, origin + Vector::ZERO, kit::rgba(label_color), viewport);
+        let clip = seg.rect.intersection(&viewport).unwrap_or(seg.rect);
+        renderer.fill_text(
+            adv_text::Text {
+                content: seg.action.label().to_owned(),
+                bounds: Size::new(f32::INFINITY, seg.rect.height),
+                size: Pixels(PILL_FONT_SIZE_PX),
+                line_height: adv_text::LineHeight::default(),
+                font,
+                align_x: adv_text::Alignment::Center,
+                align_y: iced::alignment::Vertical::Center,
+                shaping: adv_text::Shaping::Advanced,
+                wrapping: adv_text::Wrapping::None,
+            },
+            seg.rect.center(),
+            kit::rgba(label_color),
+            clip,
+        );
 
         if idx + 1 < count {
             renderer.fill_quad(

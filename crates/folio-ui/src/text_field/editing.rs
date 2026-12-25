@@ -702,13 +702,14 @@ pub fn clipboard_pill_actions(
     actions
 }
 
-/// Positions the floating clipboard pill above the field (or below when near the top edge,
-/// clearing any visible teardrop handles) and clamps it strictly inside the window viewport.
+/// Positions the floating clipboard pill above the field (or below when near the top of
+/// `safe_viewport`, clearing any visible teardrop handles) and clamps it strictly inside
+/// `safe_viewport` so system bars, display cutouts, and soft keyboards never obscure it.
 #[must_use]
 pub fn compute_clipboard_pill_layout(
     anchor_x: f32,
     field_bounds: Rectangle,
-    window_size: Size,
+    safe_viewport: Rectangle,
     has_handles: bool,
     segment_widths: &[(ClipboardAction, f32)],
 ) -> Option<ClipboardPillLayout> {
@@ -723,20 +724,22 @@ pub fn compute_clipboard_pill_layout(
         + dividers_w;
 
     let margin = PILL_VIEWPORT_MARGIN_PX;
-    let max_x = (window_size.width - total_w - margin).max(margin);
-    let pill_x = (anchor_x - total_w * 0.5).clamp(margin, max_x);
+    let min_x = safe_viewport.x + margin;
+    let max_x = (safe_viewport.x + safe_viewport.width - total_w - margin).max(min_x);
+    let pill_x = (anchor_x - total_w * 0.5).clamp(min_x, max_x);
 
+    let min_y = safe_viewport.y + margin;
+    let max_y = (safe_viewport.y + safe_viewport.height - PILL_HEIGHT_PX - margin).max(min_y);
     let above_y = field_bounds.y - PILL_GAP_ABOVE_PX - PILL_HEIGHT_PX;
-    let max_y = (window_size.height - PILL_HEIGHT_PX - margin).max(margin);
-    let pill_y = if above_y >= margin {
-        above_y.clamp(margin, max_y)
+    let pill_y = if above_y >= min_y {
+        above_y.clamp(min_y, max_y)
     } else {
         let clearance = if has_handles {
             PILL_HANDLE_CLEARANCE_BELOW_PX
         } else {
             PILL_GAP_ABOVE_PX
         };
-        (field_bounds.y + field_bounds.height + clearance).clamp(margin, max_y)
+        (field_bounds.y + field_bounds.height + clearance).clamp(min_y, max_y)
     };
 
     let mut segments = Vec::with_capacity(segment_widths.len());
