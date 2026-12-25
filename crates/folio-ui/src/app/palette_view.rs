@@ -9,9 +9,7 @@ use crate::command_palette::{
 use crate::{icons, kit};
 use folio_cite::LibraryFilter;
 use folio_core::{EditorCommand, KeymapMode};
-use iced::widget::{
-    Id, button, column, container, mouse_area, opaque, row, space, stack, text, text_input,
-};
+use iced::widget::{Id, button, column, container, mouse_area, opaque, row, space, stack, text};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Task};
 use crate::platform::{SystemTime, UNIX_EPOCH};
 
@@ -358,21 +356,18 @@ impl FolioApp {
             KeymapMode::Emacs => "M-x",
             KeymapMode::WordStar => "Alt+Shift+P",
         };
-        let search_input = text_input("Type a command…", &palette.query)
-            .id(Id::new("command-palette-input"))
-            .size(14.5)
-            .padding([10, 4])
-            .width(Length::Fill)
-            .style(move |_, _| text_input::Style {
-                background: Background::Color(Color::TRANSPARENT),
-                border: Border::default(),
-                icon: kit::rgba(p.muted_ink),
-                placeholder: kit::rgba(p.muted_ink),
-                value: kit::rgba(p.ink),
-                selection: kit::rgba(p.selection),
-            })
-            .on_input(|q| Message::Palette(PaletteMessage::QueryChanged(q)))
-            .on_submit(Message::Palette(PaletteMessage::Submit));
+        let search_input = kit::text_field(
+            "Type a command…",
+            &palette.query,
+            |q| Message::Palette(PaletteMessage::QueryChanged(q)),
+            p,
+        )
+        .id(Id::new("command-palette-input"))
+        .size(14.5)
+        .padding([10, 4])
+        .width(Length::Fill)
+        .borderless(true)
+        .on_submit(Message::Palette(PaletteMessage::Submit));
 
         let mut header = row![
             icons::icon_svg(icons::SEARCH_SVG, 16.0, kit::rgba(p.muted_ink)),

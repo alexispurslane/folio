@@ -210,18 +210,15 @@ pub fn match_stepper_with_ids<'a, Message: Clone + 'a>(
     .into()
 }
 
-/// Pre-styled Folio single-line text input; callers may chain `.id(...)` or `.on_submit(...)`.
+/// Pre-styled Folio single-line text input; callers may chain `.id(...)`, `.secure(...)`,
+/// `.borderless(...)`, or `.on_submit(...)`.
 pub fn text_field<'a, Message: Clone + 'a>(
     placeholder: &'a str,
     value: &'a str,
     on_input: impl Fn(String) -> Message + 'a,
     p: ThemePalette,
-) -> text_input::TextInput<'a, Message> {
-    text_input(placeholder, value)
-        .on_input(on_input)
-        .size(12.5)
-        .padding([6, 9])
-        .style(move |_, status| text_input_style(status, p))
+) -> crate::text_field::FolioTextInput<'a, Message> {
+    crate::text_field::FolioTextInput::new(placeholder, value, p).on_input(on_input)
 }
 
 /// Standard Folio text input style with focus ring on `p.accent` and SC 1.4.11 resting border.

@@ -24,6 +24,7 @@ pub mod render_list;
 pub mod responsive;
 pub mod search_worker;
 pub mod settings;
+pub mod text_field;
 pub mod theme;
 pub mod transclusion_worker;
 pub mod unicode_picker;

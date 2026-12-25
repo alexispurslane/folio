@@ -13,7 +13,6 @@ use folio_core::EditOrigin;
 use folio_typo::{FontLibrary, Rect};
 use iced::widget::{
     Id, button, column, container, mouse_area, opaque, row, scrollable, space, stack, text,
-    text_input,
 };
 use iced::{Alignment, Element, Font, Length, Task};
 use std::sync::OnceLock;
@@ -345,13 +344,15 @@ impl FolioApp {
             picker.selected.min(matches.len() - 1)
         };
 
-        let search = text_input("Search Unicode, emoji, or U+XXXX…", &picker.query)
-            .id(Id::new(UNICODE_PICKER_SEARCH_ID))
-            .size(12.5)
-            .padding([6, 8])
-            .style(move |_, st| kit::text_input_style(st, p))
-            .on_input(|q| Message::UnicodePicker(UnicodePickerAction::QueryChanged(q)))
-            .on_submit(Message::UnicodePicker(UnicodePickerAction::Submit));
+        let search = kit::text_field(
+            "Search Unicode, emoji, or U+XXXX…",
+            &picker.query,
+            |q| Message::UnicodePicker(UnicodePickerAction::QueryChanged(q)),
+            p,
+        )
+        .id(Id::new(UNICODE_PICKER_SEARCH_ID))
+        .padding([6, 8])
+        .on_submit(Message::UnicodePicker(UnicodePickerAction::Submit));
 
         let mut cat_row = row![self.view_unicode_category_chip(None, "All", picker.category.is_none())]
             .spacing(3)
