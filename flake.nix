@@ -666,6 +666,10 @@
                 pkgs.cargo-nextest
                 pkgs.cargo-llvm-cov
                 pkgs.cargo-mutants
+                pkgs.lld
+                pkgs.wasm-bindgen-cli
+                pkgs.binaryen
+                pkgs.jdk21
                 pkgs.pkg-config
                 pkgs.sqlite
                 pkgs.ffmpeg
@@ -673,6 +677,7 @@
               ]
               ++ linuxRuntimeLibs;
 
+              CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_LINKER = "${pkgs.lld}/bin/wasm-ld";
               FOLIO_FONT_DIR = "${bundledFonts}/share/fonts";
               ICED_TEST_BACKEND = "tiny-skia";
               SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
