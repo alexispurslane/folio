@@ -66,25 +66,51 @@ pub(super) fn latex_has_bare_fence_line(tex: &str) -> bool {
     tex.split('\n').any(|line| line.trim() == "$$")
 }
 
-/// Canonicalizes a `Latex` block body: LF-only line endings, with any bare `$$` line escaped to
-/// valid TeX `\$\$` so display math blocks never close prematurely.
-pub(super) fn canonicalize_latex_tex(tex: &str) -> Cow<'_, str> {
+/// Canonicalizes a `Latex` block body (LF-only, bare `$$` lines escaped to `\$\$`) and maps
+/// `byte_offset` in the LF-normalized input to the corresponding UTF-8 char boundary in the
+/// canonicalized output.
+pub(super) fn canonicalize_latex_tex_with_offset(
+    tex: &str,
+    byte_offset: usize,
+) -> (Cow<'_, str>, usize) {
     let lf = normalize_crlf_to_lf(tex);
+    let target = super::text_utils::floor_char_boundary(&lf, byte_offset.min(lf.len()));
     if !latex_has_bare_fence_line(&lf) {
-        return lf;
+        return (lf, target);
     }
     let mut out = String::with_capacity(lf.len() + 8);
+    let mut mapped = target;
+    let mut line_start = 0usize;
     for (idx, line) in lf.split('\n').enumerate() {
         if idx > 0 {
             out.push('\n');
+            line_start += 1;
         }
+        let line_end = line_start + line.len();
         if line.trim() == "$$" {
-            out.push_str(&line.replacen("$$", r"\$\$", 1));
+            let dollar_rel = line.find("$$").expect("trimmed == $$ contains $$");
+            out.push_str(&line[..dollar_rel]);
+            out.push_str(r"\$\$");
+            out.push_str(&line[dollar_rel + 2..]);
+            let dollar_abs = line_start + dollar_rel;
+            if target >= dollar_abs + 2 {
+                mapped += 2;
+            } else if target == dollar_abs + 1 {
+                mapped += 1;
+            }
         } else {
             out.push_str(line);
         }
+        line_start = line_end;
     }
-    Cow::Owned(out)
+    let safe = super::text_utils::floor_char_boundary(&out, mapped.min(out.len()));
+    (Cow::Owned(out), safe)
+}
+
+/// Canonicalizes a `Latex` block body: LF-only line endings, with any bare `$$` line escaped to
+/// valid TeX `\$\$` so display math blocks never close prematurely.
+pub(super) fn canonicalize_latex_tex(tex: &str) -> Cow<'_, str> {
+    canonicalize_latex_tex_with_offset(tex, 0).0
 }
 
 /// Returns `true` when emitting `- {body}` would parse back as a CommonMark thematic break

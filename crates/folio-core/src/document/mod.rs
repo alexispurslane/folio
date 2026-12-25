@@ -17,6 +17,7 @@ mod block_text;
 mod edits;
 mod flags;
 mod inline_format;
+mod inline_paste;
 mod markdown_blocks;
 mod md_escape;
 mod metadata;

@@ -787,15 +787,46 @@ impl EditorSession {
         CommandEffect::CopiedToClipboard(copied)
     }
 
+    fn apply_yank_text(
+        &mut self,
+        doc: &mut DocumentBuffer,
+        range: Range<DocPos>,
+        text: &str,
+    ) {
+        let clamped_start = doc.clamp_pos(range.start);
+        let clamped_end = doc.clamp_pos(range.end);
+        let (ordered_start, ordered_end) = if clamped_start <= clamped_end {
+            (clamped_start, clamped_end)
+        } else {
+            (clamped_end, clamped_start)
+        };
+        let effective_start = if ordered_start.block < ordered_end.block
+            && matches!(
+                doc.block(ordered_start.block).data,
+                crate::BlockData::DocumentMetadata(_)
+            )
+        {
+            DocPos::new(ordered_start.block + 1, 0)
+        } else {
+            ordered_start
+        };
+        let out = doc.paste_inline_text(ordered_start..ordered_end, text, self.cursor);
+        self.cursor = out.new_cursor;
+        self.clear_selection();
+        if effective_start <= out.new_cursor {
+            let inserted_range = effective_start..out.new_cursor;
+            let actual = doc.extract_range_text(inserted_range.clone());
+            self.last_yank_range = Some((inserted_range, actual));
+        } else {
+            self.last_yank_range = None;
+        }
+    }
+
     fn execute_yank(&mut self, doc: &mut DocumentBuffer) -> CommandEffect {
         self.kill_ring.reset_yank_pointer();
         if let Some(text) = self.kill_ring.current().map(str::to_owned) {
             let range = self.selection().unwrap_or(self.cursor..self.cursor);
-            let start = range.start;
-            let out = doc.replace_range(range, &text, self.cursor);
-            self.cursor = out.new_cursor;
-            self.clear_selection();
-            self.last_yank_range = Some((start..out.new_cursor, text));
+            self.apply_yank_text(doc, range, &text);
         }
         CommandEffect::Handled
     }
@@ -813,10 +844,7 @@ impl EditorSession {
             return CommandEffect::AppAction(EditorCommand::BrowseKillRing);
         }
         if let Some(text) = self.kill_ring.rotate_pop().map(str::to_owned) {
-            let start = prev_range.start;
-            let out = doc.replace_range(prev_range, &text, self.cursor);
-            self.cursor = out.new_cursor;
-            self.last_yank_range = Some((start..out.new_cursor, text));
+            self.apply_yank_text(doc, prev_range, &text);
         }
         CommandEffect::Handled
     }
@@ -828,11 +856,7 @@ impl EditorSession {
             self.last_was_kill = false;
             self.preferred_column = None;
             let range = self.selection().unwrap_or(self.cursor..self.cursor);
-            let start = range.start;
-            let out = doc.replace_range(range, &text, self.cursor);
-            self.cursor = out.new_cursor;
-            self.clear_selection();
-            self.last_yank_range = Some((start..out.new_cursor, text));
+            self.apply_yank_text(doc, range, &text);
         }
     }
 

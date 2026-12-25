@@ -1437,7 +1437,9 @@ fn check_multi_duplicate_blocks(
             let d = &before_state[i].data;
             (!matches!(
                 d,
-                BlockData::DocumentMetadata(_) | BlockData::Transclusion { .. }
+                BlockData::DocumentMetadata(_)
+                    | BlockData::Transclusion { .. }
+                    | BlockData::BibliographyEntry { .. }
             ))
             .then(|| d.clone())
         })
@@ -1469,7 +1471,8 @@ fn check_multi_delete_blocks(
     let len = before_state.len();
     let cursor = DocPos::new(len / 2, 0);
     let _ = buf.delete_blocks(indices, cursor);
-    let sorted = normalize_indices(indices, len);
+    let mut sorted = normalize_indices(indices, len);
+    sorted.retain(|&i| !matches!(before_state[i].data, BlockData::BibliographyEntry { .. }));
     if sorted.is_empty() {
         assert_eq!(capture_doc_state(buf), before_state);
         return false;

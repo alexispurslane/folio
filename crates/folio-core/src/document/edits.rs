@@ -1,5 +1,6 @@
 use super::block::{BlockData, BlockType, CalloutKind, DocPos, make_block_with_text};
 use super::block_text::BlockText;
+use super::inline_paste::merge_endpoints_with_inline;
 use super::markdown_blocks::{
     parse_gfm_callout_marker, parse_markdown_to_annotated_blocks_sequential,
     parse_single_line_or_text,
@@ -35,7 +36,7 @@ impl DocumentBuffer {
         out
     }
 
-    fn enforce_singleton_metadata_in_splice(
+    pub(super) fn enforce_singleton_metadata_in_splice(
         &self,
         start_block: usize,
         _end_block: usize,
@@ -76,13 +77,7 @@ impl DocumentBuffer {
     ) -> EditOutcome {
         let replacement = super::md_escape::normalize_crlf_to_lf(replacement);
         let replacement = replacement.as_ref();
-        let start = self.clamp_pos(range.start);
-        let end = self.clamp_pos(range.end);
-        let (start, end) = if start <= end {
-            (start, end)
-        } else {
-            (end, start)
-        };
+        let (start, end) = self.clamp_ordered_range(range);
         let cursor_before = self.clamp_pos(cursor_before);
 
         if self.range_violates_transclusion_boundary(start, end) {
@@ -121,29 +116,11 @@ impl DocumentBuffer {
 
         // Structural path: single-block divider replacement, multi-line paste, or cross-block replace.
         let remove_count = end.block - start.block + 1;
-        let start_id = self.block(start.block).id;
-        let start_is_transcluded = self.block(start.block).transclusion_id.is_some();
-        let start_data = self.block(start.block).data.clone();
-        let head_text = if start_is_transcluded {
-            BlockText::new()
-        } else {
-            start_data.editable_block_text().byte_slice(0..start.offset)
-        };
-        let tail_text = if self.block(end.block).transclusion_id.is_some() {
-            BlockText::new()
-        } else {
-            let end_bt = self.block(end.block).data.editable_block_text();
-            end_bt.byte_slice(end.offset..end_bt.len_bytes())
-        };
-        let start_type = if start_is_transcluded || matches!(start_data, BlockData::Divider) {
-            BlockType::Text
-        } else {
-            start_data.block_type()
-        };
+        let ep = self.extract_splice_endpoints(start, end);
 
         let mut inserted_entries: Vec<SpliceEntry> = Vec::new();
-        let cursor_after: DocPos = if head_text.len_bytes() == 0
-            && tail_text.len_bytes() == 0
+        let cursor_after: DocPos = if ep.head_text.len_bytes() == 0
+            && ep.tail_text.len_bytes() == 0
             && (replacement.contains("<!-- folio:flags ")
                 || replacement.contains("<!-- folio:comment ")
                 || replacement.contains("<!-- folio:block "))
@@ -154,9 +131,9 @@ impl DocumentBuffer {
                 .last()
                 .map_or(0, |b| b.data.editable_len());
             for (i, blk) in parsed.into_iter().enumerate() {
-                if i == 0 && !start_is_transcluded {
+                if i == 0 && !ep.start_is_transcluded {
                     inserted_entries.push(SpliceEntry::preserve_with_annotations(
-                        start_id,
+                        ep.start_id,
                         blk.data,
                         blk.annotations,
                     ));
@@ -166,31 +143,15 @@ impl DocumentBuffer {
             }
             DocPos::new(start.block + last_idx, last_len)
         } else if !replacement.contains('\n') {
-            let mut merged = head_text;
-            merged.push_str(replacement);
-            let caret_off = merged.len_bytes();
-            let merged = BlockText::concat(&merged, &tail_text);
-            let first = if start_is_transcluded || matches!(start_data, BlockData::Divider) {
-                BlockData::Text { text: merged }
-            } else {
-                make_block_with_text(start_type, &start_data, merged)
-            };
-            if start_is_transcluded {
-                inserted_entries.push(SpliceEntry::fresh(first));
-            } else {
-                inserted_entries.push(SpliceEntry::preserve(start_id, first));
-            }
-            DocPos::new(start.block, caret_off)
+            let (entries, caret) = merge_endpoints_with_inline(&ep, start.block, replacement);
+            inserted_entries = entries;
+            caret
         } else {
             let lines: Vec<&str> = replacement.split('\n').collect();
-            let mut first_text = head_text;
+            let mut first_text = ep.head_text.clone();
             first_text.push_str(lines[0]);
-            let first_block = make_block_with_text(start_type, &start_data, first_text);
-            if start_is_transcluded {
-                inserted_entries.push(SpliceEntry::fresh(first_block));
-            } else {
-                inserted_entries.push(SpliceEntry::preserve(start_id, first_block));
-            }
+            let first_block = make_block_with_text(ep.start_type, &ep.start_data, first_text);
+            inserted_entries.push(ep.first_entry(first_block));
 
             for &mid in &lines[1..lines.len() - 1] {
                 if mid.trim().is_empty() {
@@ -201,18 +162,19 @@ impl DocumentBuffer {
 
             let last_piece = lines[lines.len() - 1];
             let last_caret = last_piece.len();
-            let last_text = BlockText::concat(&BlockText::from_str_slice(last_piece), &tail_text);
+            let last_text =
+                BlockText::concat(&BlockText::from_str_slice(last_piece), &ep.tail_text);
             let next_kind = if matches!(
-                start_type,
+                ep.start_type,
                 BlockType::BulletItem | BlockType::NumberedItem | BlockType::Quote
             ) {
-                start_type
+                ep.start_type
             } else {
                 BlockType::Text
             };
             inserted_entries.push(SpliceEntry::fresh(make_block_with_text(
                 next_kind,
-                &start_data,
+                &ep.start_data,
                 last_text,
             )));
             DocPos::new(start.block + inserted_entries.len() - 1, last_caret)
@@ -221,7 +183,7 @@ impl DocumentBuffer {
         self.enforce_singleton_metadata_in_splice(
             start.block,
             end.block,
-            start_id,
+            ep.start_id,
             &mut inserted_entries,
         );
 
@@ -234,7 +196,7 @@ impl DocumentBuffer {
         })
     }
 
-    fn replace_single_block_range(
+    pub(super) fn replace_single_block_range(
         &mut self,
         start: DocPos,
         end_offset: usize,
@@ -247,8 +209,10 @@ impl DocumentBuffer {
                 let mut candidate = cow.into_owned();
                 candidate.replace_range(start.offset..end_offset, replacement);
                 if super::md_escape::latex_has_bare_fence_line(&candidate) {
-                    let clean = super::md_escape::canonicalize_latex_tex(&candidate);
-                    let next_off = (start.offset + replacement.len()).min(clean.len());
+                    let (clean, next_off) = super::md_escape::canonicalize_latex_tex_with_offset(
+                        &candidate,
+                        start.offset + replacement.len(),
+                    );
                     return self.replace_block_data_with_undo(
                         start.block,
                         BlockData::latex(clean.as_ref()),
@@ -258,6 +222,8 @@ impl DocumentBuffer {
                 }
             }
         }
+        self.undo_cursor = None;
+        self.redo_indices.clear();
         let is_structured_transient = matches!(
             self.block(start.block).data,
             BlockData::Table { .. } | BlockData::Image { .. } | BlockData::Video { .. }
@@ -878,7 +844,7 @@ impl DocumentBuffer {
     /// Replacing a full transclusion span (`start <= span.start` at offset 0 through
     /// `end >= span.end - 1` at end-of-block, such as `Select All` + delete) is allowed and
     /// cleanly removes the whole transclusion slot from the parent document.
-    fn range_violates_transclusion_boundary(&self, start: DocPos, end: DocPos) -> bool {
+    pub(super) fn range_violates_transclusion_boundary(&self, start: DocPos, end: DocPos) -> bool {
         if self.transclusions.is_empty() {
             return false;
         }

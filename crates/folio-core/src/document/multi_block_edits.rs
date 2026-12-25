@@ -99,8 +99,9 @@ impl DocumentBuffer {
 
     /// Deletes all blocks in `indices` (contiguous or non-contiguous) in ONE atomic undoable step.
     pub fn delete_blocks(&mut self, indices: &[usize], cursor_before: DocPos) -> EditOutcome {
-        let sorted =
+        let mut sorted =
             self.expand_indices_for_whole_transclusions(self.normalize_block_indices(indices));
+        sorted.retain(|&i| !matches!(self.block(i).data, BlockData::BibliographyEntry { .. }));
         if sorted.is_empty() {
             return EditOutcome {
                 version: self.version,
@@ -151,7 +152,7 @@ impl DocumentBuffer {
         })
     }
 
-    fn managed_bibliography_tail_start(&self) -> usize {
+    pub(super) fn managed_bibliography_tail_start(&self) -> usize {
         let mut end = self.block_count();
         while end > 0
             && matches!(
@@ -187,7 +188,10 @@ impl DocumentBuffer {
             .filter_map(|&i| {
                 let blk = self.block(i);
                 (blk.transclusion_id.is_none()
-                    && !matches!(blk.data, BlockData::DocumentMetadata(_)))
+                    && !matches!(
+                        blk.data,
+                        BlockData::DocumentMetadata(_) | BlockData::BibliographyEntry { .. }
+                    ))
                 .then(|| blk.data.clone())
             })
             .collect();

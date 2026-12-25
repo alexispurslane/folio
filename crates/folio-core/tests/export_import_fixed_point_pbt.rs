@@ -2152,11 +2152,12 @@ fn image_video_latex_live_edits_and_block_invariants_hold() {
     doc.check_invariants();
     assert!(matches!(doc.block(1).data, BlockData::Video { ref path, .. } if path == "updated.mp4"));
 
-    // Inserting bare `$$` line into Latex canonicalizes immediately and keeps cursor on that line.
+    // Inserting bare `$$` line into Latex canonicalizes immediately and advances the cursor
+    // past the escaped `\$\$`.
     let out = doc.replace_range(DocPos::new(2, 3)..DocPos::new(2, 3), "$$", DocPos::new(2, 3));
     doc.check_invariants();
     assert_eq!(doc.block(2).data, BlockData::latex("ab\n\\$\\$"));
-    assert_eq!(out.new_cursor, DocPos::new(2, 5));
+    assert_eq!(out.new_cursor, DocPos::new(2, 7));
 
     // BlockData::check_invariants panics on non-canonical payloads.
     assert!(std::panic::catch_unwind(|| {
