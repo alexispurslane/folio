@@ -351,10 +351,17 @@ fn citation_worker_incremental_patch_shifts_suffix_and_ignores_code_blocks() {
     }
     wait_idle(&worker);
 
-    // Deleting a managed bibliography block triggers re-reconciliation even with unchanged citations.
+    // Deleting a managed bibliography entry via user delete_blocks is a no-op, while deleting the
+    // managed bibliography heading triggers re-reconciliation even with unchanged citations.
+    let before_count = doc1.read(DocumentBuffer::block_count);
     doc1.edit(EditOrigin::User, |buf| {
         let last = buf.block_count() - 1;
         let _ = buf.delete_blocks(&[last], DocPos::new(0, 0));
+    });
+    assert_eq!(doc1.read(DocumentBuffer::block_count), before_count);
+    doc1.edit(EditOrigin::User, |buf| {
+        let heading = buf.block_count() - 2;
+        let _ = buf.delete_blocks(&[heading], DocPos::new(0, 0));
     });
     wait_idle(&worker);
     assert!(!hub.drain_writebacks(16).is_empty());

@@ -1399,3 +1399,33 @@ fn wordstar_sel_cut_on_selected_blocks_copies_to_block_clipboard_and_deletes() {
         ]
     );
 }
+
+#[test]
+fn inline_paste_from_ui_trims_outer_newlines_and_splits_only_internal_cross_block_newlines() {
+    let vp = Size::new(1100.0, 760.0);
+    let (_dir, mut app) = boot_app_with_markdown("Hello !");
+    app.set_active_cursor_and_mark(DocPos::new(0, 6), None);
+    let _ = app.pump_focused_pane_frame(vp.width, vp.height);
+
+    // 1. Pasting text with leading/trailing newlines via ContextPasteReady stays strictly inline.
+    let _ = app.update(Message::ContextPasteReady(Some("\nworld\n".to_owned())));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks,
+        vec![(BlockType::Text, "Hello world!".to_owned())]
+    );
+
+    // 2. Pasting partial cross-block text with internal newlines inserts before first newline into
+    // the current block and adds plain Text blocks for subsequent pieces without Markdown hijacking.
+    app.set_active_cursor_and_mark(DocPos::new(0, 5), None);
+    let _ = app.update(Message::ContextPasteReady(Some(
+        " alpha\n\n# literal\n- tail".to_owned(),
+    )));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks,
+        vec![
+            (BlockType::Text, "Hello alpha".to_owned()),
+            (BlockType::Text, "# literal".to_owned()),
+            (BlockType::Text, "- tail world!".to_owned()),
+        ]
+    );
+}
