@@ -1,6 +1,19 @@
 # Vendored patches
 
-This directory holds Folio's vendored patch for `iced_tiny_skia 0.14.1`, wired through `[patch.crates-io]` in the workspace `Cargo.toml`.
+This directory holds Folio's vendored patches for `iced_tiny_skia 0.14.1` and `iced_winit 0.14.1`, wired through `[patch.crates-io]` in the workspace `Cargo.toml`.
+
+## Why `iced_winit 0.14.1` is patched
+
+On `wasm32-unknown-unknown` (Web, offline PWA, and wrapped Android `WebView` / iOS `WKWebView`), upstream `winit 0.30.13` creates only a `<canvas tabindex="0">` and stubs `set_ime_allowed`, `set_ime_cursor_area`, and `set_ime_purpose` as no-ops, while `window_clipboard 0.5.1` returns `Unimplemented` for both `read` and `write`. As a result, mobile soft keyboards never open on tap, mobile autocorrect/swipe-to-type/CJK composition cannot inspect or replace surrounding text, and clipboard copy/paste is a no-op.
+
+`patches/iced_winit` adds target-compiled (`#[cfg(target_arch = "wasm32")]`) support for:
+
+| File | Modifications |
+|---|---|
+| `src/platform_ime.rs` | Manages a hidden DOM `<textarea id="folio-iced-ime">` positioned at Iced's active `InputMethod` caret rectangle. Focuses `#folio-iced-ime` synchronously inside user-gesture `pointerup`/`touchend` taps so iOS Safari/`WKWebView` and Android Chrome/`WebView` raise the native soft keyboard reliably. Mirrors surrounding paragraph UTF-8/UTF-16 text and selection offsets (`set_surrounding_text`) so OS autocorrect, predictive suggestion chips, swipe-to-type, voice dictation, hold-Backspace word deletion, and leading-sentinel block merges produce atomic [`SurroundingEdit`] deltas, with automatic fallback to standard `iced_core::Event`s for stock `TextInput` widgets. |
+| `src/clipboard.rs` | Replaces `window_clipboard`'s `wasm32` no-op stub with an in-session synchronous shadow cache paired with `navigator.clipboard` and native Android/iOS host clipboard bridges (`window.FolioPlatform.clipboardRead` / `clipboardWrite`). |
+| `src/window.rs` | Forwards `enable_ime` and `disable_ime` requests to `platform_ime::wasm::update_ime_request` on `wasm32`. |
+| `src/lib.rs` | Calls `window.request_input_method` inside `AboutToWait` (not only on deferred `RedrawRequested`) so `IME_ENABLED` is up to date before user-gesture `pointerup`/`touchend` handlers return. Mounts `<canvas>` into `#folio-canvas-host` when present, suppresses false `WindowEvent::Focused(false)` blurs when DOM focus moves between `<canvas>` and `#folio-iced-ime`, drains `platform_ime` events, and resolves `clipboard::Action::Read` asynchronously on `wasm32`. |
 
 ## Why `iced_tiny_skia 0.14.1` is patched
 

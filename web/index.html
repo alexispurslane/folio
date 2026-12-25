@@ -1,0 +1,657 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#FAF9F6" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#161618" media="(prefers-color-scheme: dark)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Folio">
+  <meta name="description" content="Folio WYSIWYG Markdown and screenplay focus writer with print typography and live citations.">
+  <title>Folio</title>
+  <link rel="icon" type="image/svg+xml" href="./icon.svg">
+  <link rel="apple-touch-icon" href="./apple-touch-icon.png">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <style>
+    :root {
+      --folio-bg: #FAF9F6;
+      --folio-ink: #1C1B19;
+      --folio-muted: #6E6A63;
+      --folio-border: #D9D4CA;
+      --folio-accent: #2A62C5;
+      --safe-top: env(safe-area-inset-top, 0px);
+      --safe-right: env(safe-area-inset-right, 0px);
+      --safe-bottom: env(safe-area-inset-bottom, 0px);
+      --safe-left: env(safe-area-inset-left, 0px);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --folio-bg: #161618;
+        --folio-ink: #EAE7E1;
+        --folio-muted: #9A968E;
+        --folio-border: #2D2C2A;
+        --folio-accent: #5C8CE6;
+      }
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    ::selection {
+      background: rgba(42, 98, 197, 0.22);
+      color: var(--folio-ink);
+    }
+
+    @font-face {
+      font-family: "iA Writer Quattro";
+      src: url("./assets/fonts/iAWriterQuattroV.ttf") format("truetype");
+      font-weight: 400 700;
+      font-style: normal;
+      font-display: swap;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      overscroll-behavior: none;
+      background: var(--folio-bg);
+      color: var(--folio-ink);
+      caret-color: var(--folio-accent);
+      font-family: "iA Writer Quattro", ui-serif, Georgia, Cambria, serif;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    #folio-viewport-root {
+      position: fixed;
+      top: var(--safe-top);
+      left: var(--safe-left);
+      right: var(--safe-right);
+      bottom: var(--safe-bottom);
+      overflow: hidden;
+      background: var(--folio-bg);
+    }
+
+    #folio-canvas-host,
+    #folio-viewport-root > canvas {
+      display: block;
+      width: 100% !important;
+      height: 100% !important;
+      outline: none;
+      touch-action: none;
+    }
+
+    /* Hidden DOM surrogate input positioned at Iced's active InputMethod caret rect
+       so mobile soft keyboards, autocorrect, swipe-to-type, voice dictation, and CJK
+       composition work directly against Folio's WebGPU/WebGL2 canvas. */
+    #folio-iced-ime {
+      position: fixed;
+      left: 0;
+      top: 0;
+      width: 4px;
+      height: 22px;
+      padding: 0;
+      margin: 0;
+      border: 0;
+      outline: none;
+      resize: none;
+      overflow: hidden;
+      opacity: 0.001;
+      color: transparent;
+      background: transparent;
+      caret-color: transparent;
+      font-size: 16px;
+      line-height: 1.2;
+      z-index: 20;
+      pointer-events: none;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+
+    #folio-splash {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 14px;
+      background: var(--folio-bg);
+      z-index: 50;
+      transition: opacity 160ms cubic-bezier(0.16, 1, 0.3, 1);
+    }
+
+    #folio-splash[data-hidden="true"] {
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    #folio-splash svg {
+      width: 52px;
+      height: 52px;
+    }
+
+    #folio-splash-status {
+      font-size: 13px;
+      letter-spacing: -0.01em;
+      color: var(--folio-muted);
+      text-align: center;
+      max-width: 320px;
+      line-height: 1.45;
+    }
+
+    #folio-file-picker {
+      position: fixed;
+      left: -9999px;
+      top: -9999px;
+      width: 1px;
+      height: 1px;
+      opacity: 0;
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <div id="folio-viewport-root">
+    <div id="folio-canvas-host"></div>
+  </div>
+  <textarea
+    id="folio-iced-ime"
+    aria-label="Document editor input"
+    autocapitalize="sentences"
+    autocomplete="on"
+    autocorrect="on"
+    spellcheck="true"
+    tabindex="-1"
+  ></textarea>
+  <input id="folio-file-picker" type="file">
+
+  <div id="folio-splash" role="status" aria-live="polite">
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" aria-hidden="true">
+      <rect x="20" y="12" width="216" height="232" rx="36" fill="#FAF9F6" stroke="#D9D4CA" stroke-width="6"/>
+      <line x1="62" y1="66" x2="194" y2="66" stroke="#E5E0D6" stroke-width="4" stroke-linecap="round"/>
+      <line x1="62" y1="194" x2="194" y2="194" stroke="#E5E0D6" stroke-width="4" stroke-linecap="round"/>
+      <path d="M96 86h76v16h-54v30h44v16h-44v34h-22V86z" fill="#1C1B19"/>
+      <circle cx="176" cy="172" r="9" fill="#2A62C5"/>
+    </svg>
+    <div id="folio-splash-status">Loading typography and dictionary…</div>
+  </div>
+
+  <script type="module">
+    const params = new URLSearchParams(window.location.search);
+    const forceBackend = (params.get("backend") || "").toLowerCase();
+
+    if (forceBackend === "webgl" || forceBackend === "webgl2") {
+      try {
+        Object.defineProperty(navigator, "gpu", {
+          value: undefined,
+          configurable: true,
+        });
+      } catch (_) {}
+    }
+
+    const statusObj = {
+      booted: false,
+      backend: "pending",
+      forcedBackend: forceBackend || null,
+      fontsLoaded: 0,
+      dictBytes: 0,
+      vfsEntriesHydrated: 0,
+      viewportWidth: 0,
+      viewportHeight: 0,
+      imeBottomInset: 0,
+      error: null,
+    };
+    window.__FOLIO_STATUS__ = statusObj;
+
+    // Observe canvas context creation so tests and diagnostics know whether wgpu
+    // initialized WebGPU ("webgpu") or fell back to WebGL2 ("webgl2").
+    const origGetContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (type, ...rest) {
+      const ctx = origGetContext.call(this, type, ...rest);
+      if (ctx && (type === "webgpu" || type === "webgl2" || type === "webgl")) {
+        statusObj.backend = type === "webgpu" ? "webgpu" : "webgl2";
+      }
+      return ctx;
+    };
+
+    // --- Visual Viewport & Native Mobile Safe-Area / Soft-Keyboard Inset Sync ---
+    const rootEl = document.getElementById("folio-viewport-root");
+    const nativeInsets = { top: 0, right: 0, bottom: 0, left: 0, imeBottom: 0, active: false };
+
+    function syncViewportBounds() {
+      const vv = window.visualViewport;
+      const winW = window.innerWidth || document.documentElement.clientWidth || 1280;
+      const winH = window.innerHeight || document.documentElement.clientHeight || 800;
+
+      if (nativeInsets.active) {
+        const top = Math.max(0, nativeInsets.top);
+        const left = Math.max(0, nativeInsets.left);
+        const right = Math.max(0, nativeInsets.right);
+        const bottom = Math.max(nativeInsets.bottom, nativeInsets.imeBottom);
+        rootEl.style.top = `${top}px`;
+        rootEl.style.left = `${left}px`;
+        rootEl.style.right = `${right}px`;
+        rootEl.style.bottom = `${bottom}px`;
+        rootEl.style.width = "auto";
+        rootEl.style.height = "auto";
+        statusObj.imeBottomInset = nativeInsets.imeBottom;
+      } else if (vv) {
+        const kbInset = Math.max(0, Math.round(winH - (vv.offsetTop + vv.height)));
+        statusObj.imeBottomInset = kbInset;
+        if (kbInset > 4) {
+          rootEl.style.bottom = `${kbInset}px`;
+        } else {
+          rootEl.style.bottom = "var(--safe-bottom)";
+        }
+      }
+
+      const rect = rootEl.getBoundingClientRect();
+      statusObj.viewportWidth = Math.max(240, Math.round(rect.width || winW));
+      statusObj.viewportHeight = Math.max(180, Math.round(rect.height || winH));
+    }
+
+    window.__folioSetNativeInsets = function (insets) {
+      if (!insets || typeof insets !== "object") return;
+      nativeInsets.active = true;
+      nativeInsets.top = Number(insets.top) || 0;
+      nativeInsets.right = Number(insets.right) || 0;
+      nativeInsets.bottom = Number(insets.bottom) || 0;
+      nativeInsets.left = Number(insets.left) || 0;
+      nativeInsets.imeBottom = Number(insets.imeBottom) || 0;
+      syncViewportBounds();
+    };
+
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener("resize", syncViewportBounds);
+      window.visualViewport.addEventListener("scroll", syncViewportBounds);
+    }
+    window.addEventListener("resize", syncViewportBounds);
+    window.addEventListener("orientationchange", () => setTimeout(syncViewportBounds, 60));
+    syncViewportBounds();
+
+    // --- IndexedDB Virtual Filesystem (folio_vfs_v1) with localStorage fallback ---
+    const VFS_DB_NAME = "folio_vfs_v1";
+    const VFS_STORE = "files";
+    const LS_PREFIX = "folio_vfs:";
+    let vfsDbPromise = null;
+
+    function openVfsDb() {
+      if (vfsDbPromise) return vfsDbPromise;
+      vfsDbPromise = new Promise((resolve) => {
+        if (!window.indexedDB) {
+          resolve(null);
+          return;
+        }
+        try {
+          const req = window.indexedDB.open(VFS_DB_NAME, 1);
+          req.onupgradeneeded = () => {
+            const db = req.result;
+            if (!db.objectStoreNames.contains(VFS_STORE)) {
+              db.createObjectStore(VFS_STORE);
+            }
+          };
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => resolve(null);
+        } catch (_) {
+          resolve(null);
+        }
+      });
+      return vfsDbPromise;
+    }
+
+    function bytesToBase64(bytes) {
+      let binary = "";
+      const chunk = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunk) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+      }
+      return btoa(binary);
+    }
+
+    function base64ToBytes(b64) {
+      const bin = atob(b64);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) {
+        out[i] = bin.charCodeAt(i);
+      }
+      return out;
+    }
+
+    async function vfsHydrateAll() {
+      const entries = [];
+      const seen = new Set();
+      const db = await openVfsDb();
+      if (db) {
+        await new Promise((resolve) => {
+          try {
+            const tx = db.transaction(VFS_STORE, "readonly");
+            const store = tx.objectStore(VFS_STORE);
+            const cursorReq = store.openCursor();
+            cursorReq.onsuccess = () => {
+              const cursor = cursorReq.result;
+              if (!cursor) {
+                resolve();
+                return;
+              }
+              const path = String(cursor.key);
+              const val = cursor.value;
+              const bytes = val instanceof Uint8Array
+                ? val
+                : (val instanceof ArrayBuffer ? new Uint8Array(val) : null);
+              if (bytes) {
+                seen.add(path);
+                entries.push({ path, bytes });
+              }
+              cursor.continue();
+            };
+            cursorReq.onerror = () => resolve();
+          } catch (_) {
+            resolve();
+          }
+        });
+      }
+      try {
+        for (let i = 0; i < window.localStorage.length; i++) {
+          const key = window.localStorage.key(i);
+          if (key && key.startsWith(LS_PREFIX)) {
+            const path = key.slice(LS_PREFIX.length);
+            if (!seen.has(path)) {
+              const raw = window.localStorage.getItem(key);
+              if (raw !== null) {
+                entries.push({ path, bytes: base64ToBytes(raw) });
+              }
+            }
+          }
+        }
+      } catch (_) {}
+      return entries;
+    }
+
+    async function vfsPutFile(path, bytes) {
+      const copy = bytes instanceof Uint8Array ? new Uint8Array(bytes) : new Uint8Array(0);
+      const db = await openVfsDb();
+      if (db) {
+        try {
+          await new Promise((resolve) => {
+            const tx = db.transaction(VFS_STORE, "readwrite");
+            tx.objectStore(VFS_STORE).put(copy, path);
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+          });
+        } catch (_) {}
+      }
+      if (copy.byteLength <= 131072) {
+        try {
+          window.localStorage.setItem(LS_PREFIX + path, bytesToBase64(copy));
+        } catch (_) {}
+      }
+    }
+
+    async function vfsDeleteFile(path) {
+      const db = await openVfsDb();
+      if (db) {
+        try {
+          await new Promise((resolve) => {
+            const tx = db.transaction(VFS_STORE, "readwrite");
+            tx.objectStore(VFS_STORE).delete(path);
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+          });
+        } catch (_) {}
+      }
+      try {
+        window.localStorage.removeItem(LS_PREFIX + path);
+      } catch (_) {}
+    }
+
+    // --- Native & Browser File Open / Save / Clipboard Bridges ---
+    const fileInput = document.getElementById("folio-file-picker");
+    let pendingNativeOpenResolve = null;
+
+    window.__folioDeliverNativePickedFile = function (name, base64Data) {
+      if (pendingNativeOpenResolve) {
+        const resolve = pendingNativeOpenResolve;
+        pendingNativeOpenResolve = null;
+        if (!name || base64Data === null || base64Data === undefined) {
+          resolve(null);
+        } else {
+          resolve({ name: String(name), bytes: base64ToBytes(String(base64Data)) });
+        }
+      }
+    };
+
+    function pickFileToOpen(accept) {
+      if (window.webkit?.messageHandlers?.folioNative) {
+        return new Promise((resolve) => {
+          pendingNativeOpenResolve = resolve;
+          window.webkit.messageHandlers.folioNative.postMessage({
+            action: "openFile",
+            accept: accept || ".md,.markdown,.txt,.folio,.fountain,.fdx,.fadein",
+          });
+        });
+      }
+      return new Promise((resolve) => {
+        fileInput.value = "";
+        fileInput.accept = accept || ".md,.markdown,.txt,.folio,.fountain,.fdx,.fadein";
+        const onChange = async () => {
+          cleanup();
+          const file = fileInput.files && fileInput.files[0];
+          if (!file) {
+            resolve(null);
+            return;
+          }
+          const buf = await file.arrayBuffer();
+          resolve({ name: file.name, bytes: new Uint8Array(buf) });
+        };
+        const onCancel = () => {
+          cleanup();
+          resolve(null);
+        };
+        const cleanup = () => {
+          fileInput.removeEventListener("change", onChange);
+          fileInput.removeEventListener("cancel", onCancel);
+        };
+        fileInput.addEventListener("change", onChange, { once: true });
+        fileInput.addEventListener("cancel", onCancel, { once: true });
+        fileInput.click();
+      });
+    }
+
+    async function saveOrExportBytes(suggestedName, mimeType, bytes) {
+      const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+      const name = suggestedName || "Untitled.md";
+      const mime = mimeType || "text/markdown;charset=utf-8";
+
+      if (window.FolioAndroidHost && typeof window.FolioAndroidHost.saveDocumentBase64 === "function") {
+        window.FolioAndroidHost.saveDocumentBase64(name, mime, bytesToBase64(u8));
+        return true;
+      }
+      if (window.webkit?.messageHandlers?.folioNative) {
+        window.webkit.messageHandlers.folioNative.postMessage({
+          action: "saveFile",
+          name,
+          mimeType: mime,
+          base64: bytesToBase64(u8),
+        });
+        return true;
+      }
+      if (typeof window.showSaveFilePicker === "function") {
+        try {
+          const handle = await window.showSaveFilePicker({ suggestedName: name });
+          const writable = await handle.createWritable();
+          await writable.write(u8);
+          await writable.close();
+          return true;
+        } catch (err) {
+          if (err && err.name === "AbortError") return false;
+        }
+      }
+      const blob = new Blob([u8], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      return true;
+    }
+
+    async function clipboardWrite(text) {
+      const str = String(text ?? "");
+      if (window.FolioAndroidHost && typeof window.FolioAndroidHost.writeClipboard === "function") {
+        window.FolioAndroidHost.writeClipboard(str);
+        return;
+      }
+      if (window.webkit?.messageHandlers?.folioNative) {
+        window.webkit.messageHandlers.folioNative.postMessage({ action: "writeClipboard", text: str });
+      }
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        try {
+          await navigator.clipboard.writeText(str);
+        } catch (_) {}
+      }
+    }
+
+    async function clipboardRead() {
+      if (window.FolioAndroidHost && typeof window.FolioAndroidHost.readClipboard === "function") {
+        try {
+          return String(window.FolioAndroidHost.readClipboard() || "");
+        } catch (_) {}
+      }
+      if (navigator.clipboard && typeof navigator.clipboard.readText === "function") {
+        try {
+          return await navigator.clipboard.readText();
+        } catch (_) {}
+      }
+      return "";
+    }
+
+    window.FolioPlatform = {
+      vfsPutFile,
+      vfsDeleteFile,
+      pickFileToOpen,
+      saveOrExportBytes,
+      clipboardWrite,
+      clipboardRead,
+      getInitialViewport: () => {
+        syncViewportBounds();
+        return [statusObj.viewportWidth, statusObj.viewportHeight];
+      },
+      setThemeBackground: (hexColor, isDark) => {
+        document.documentElement.style.setProperty("--folio-bg", hexColor);
+        document.body.style.background = hexColor;
+        rootEl.style.background = hexColor;
+        if (window.FolioAndroidHost && typeof window.FolioAndroidHost.setStatusBarAppearance === "function") {
+          window.FolioAndroidHost.setStatusBarAppearance(hexColor, Boolean(isDark));
+        }
+        if (window.webkit?.messageHandlers?.folioNative) {
+          window.webkit.messageHandlers.folioNative.postMessage({
+            action: "setTheme",
+            background: hexColor,
+            dark: Boolean(isDark),
+          });
+        }
+      },
+    };
+
+    // Hardware Back handler for Android wrapper: dismiss open Folio overlay/drawer first.
+    window.__folioBackPressed = function () {
+      if (typeof window.__folioHandleBackInRust === "function") {
+        return Boolean(window.__folioHandleBackInRust());
+      }
+      return false;
+    };
+
+    // Register offline PWA service worker on HTTP(S) origins.
+    if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost" || location.hostname === "127.0.0.1")) {
+      window.addEventListener("load", () => {
+        navigator.serviceWorker.register("./sw.js").catch(() => {});
+      });
+    }
+
+    // --- Boot Folio WASM ---
+    const splashEl = document.getElementById("folio-splash");
+    const splashStatusEl = document.getElementById("folio-splash-status");
+
+    async function fetchOptionalBytes(url) {
+      try {
+        const resp = await fetch(url);
+        if (!resp.ok) return null;
+        return new Uint8Array(await resp.arrayBuffer());
+      } catch (_) {
+        return null;
+      }
+    }
+
+    async function bootFolio() {
+      try {
+        const [wasmMod, vfsEntries, fontManifestResp, dictBytes] = await Promise.all([
+          import("./folio_ui.js"),
+          vfsHydrateAll(),
+          fetch("./assets/fonts/manifest.json").catch(() => null),
+          fetchOptionalBytes("./assets/en.fst"),
+        ]);
+
+        await wasmMod.default();
+
+        if (typeof wasmMod.folio_wasm_hydrate_vfs === "function") {
+          for (const entry of vfsEntries) {
+            wasmMod.folio_wasm_hydrate_vfs(entry.path, entry.bytes);
+          }
+          statusObj.vfsEntriesHydrated = vfsEntries.length;
+        }
+
+        if (fontManifestResp && fontManifestResp.ok && typeof wasmMod.folio_wasm_register_font === "function") {
+          const fontList = await fontManifestResp.json();
+          const loadedFonts = await Promise.all(
+            fontList.map(async (relName) => {
+              const bytes = await fetchOptionalBytes(`./assets/fonts/${relName}`);
+              return bytes ? { relName, bytes } : null;
+            })
+          );
+          for (const item of loadedFonts) {
+            if (item) {
+              wasmMod.folio_wasm_register_font(item.relName, item.bytes);
+              statusObj.fontsLoaded += 1;
+            }
+          }
+        }
+
+        if (dictBytes && typeof wasmMod.folio_wasm_register_dict === "function") {
+          wasmMod.folio_wasm_register_dict(dictBytes);
+          statusObj.dictBytes = dictBytes.byteLength;
+        }
+
+        syncViewportBounds();
+        if (typeof wasmMod.folio_wasm_launch === "function") {
+          wasmMod.folio_wasm_launch(statusObj.viewportWidth, statusObj.viewportHeight);
+        }
+
+        statusObj.booted = true;
+        requestAnimationFrame(() => {
+          splashEl.setAttribute("data-hidden", "true");
+          setTimeout(() => splashEl.remove(), 220);
+        });
+      } catch (err) {
+        console.error("Folio WASM boot failed:", err);
+        statusObj.error = String(err && err.message ? err.message : err);
+        splashStatusEl.textContent = `Unable to start Folio: ${statusObj.error}`;
+      }
+    }
+
+    bootFolio();
+  </script>
+</body>
+</html>

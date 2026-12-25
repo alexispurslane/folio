@@ -1,0 +1,832 @@
+//! Cross-platform surrounding-text input method and mobile DOM `<textarea>` bridge.
+//!
+//! On `wasm32`, `winit` creates only a `<canvas tabindex="0">` and stubs `set_ime_allowed`,
+//! `set_ime_cursor_area`, and `set_ime_purpose` as no-ops. Mobile browsers, Android `WebView`,
+//! and iOS `WKWebView` never raise the soft keyboard or run OS autocorrect/IME composition on a
+//! bare `<canvas>`.
+//!
+//! This module pairs Iced's [`InputMethod`](crate::core::InputMethod) requests with a hidden
+//! DOM `<textarea id="folio-iced-ime">` positioned at the active caret rectangle, focusing it
+//! synchronously inside user-gesture `pointerup`/`touchend` taps and computing UTF-16/UTF-8
+//! surrounding-text deltas for mobile autocorrect, predictive chips, swipe-to-type, voice
+//! dictation, CJK composition, and physical keyboard shortcuts.
+
+use std::sync::Arc;
+
+/// Surrounding paragraph text and UTF-16 selection offsets mirrored from the active editor into
+/// the platform input method so mobile keyboards can perform word-level autocorrect and
+/// predictive text replacement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurroundingText {
+    /// Editable plain text of the focused block/field (without leading sentinel).
+    pub text: String,
+    /// Active caret offset in UTF-16 code units within `text`.
+    pub cursor_utf16: usize,
+    /// Selection anchor offset in UTF-16 code units within `text` (`== cursor_utf16` when collapsed).
+    pub anchor_utf16: usize,
+    /// Whether a preceding block exists before this block (enables a leading `\n` sentinel so
+    /// soft-keyboard Backspace at offset 0 merges with the previous block).
+    pub has_previous_block: bool,
+}
+
+/// Atomic surrounding-text edit emitted by a mobile keyboard, autocorrect engine, or IME.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SurroundingEdit {
+    /// Delete `delete_before_chars` Unicode scalar values before the current selection/caret and
+    /// `delete_after_chars` scalar values after it (or replace the active selection when both are
+    /// zero), then insert `text`.
+    Replace {
+        /// Number of Unicode `char`s before the caret/selection start to replace.
+        delete_before_chars: usize,
+        /// Number of Unicode `char`s after the caret/selection end to replace.
+        delete_after_chars: usize,
+        /// Replacement UTF-8 text committed by the input method.
+        text: String,
+    },
+    /// Soft-keyboard Backspace deleted the leading block-boundary sentinel at offset 0.
+    MergePreviousBlock,
+    /// Soft-keyboard Return/Enter inserted a line/paragraph break.
+    InsertBlockBreak,
+}
+
+/// Publishes the focused custom editor's surrounding text to the platform input method, or
+/// passes `None` when a standard non-surrounding widget (such as `TextInput`) or no editor holds
+/// focus.
+pub fn set_surrounding_text(surrounding: Option<SurroundingText>) {
+    #[cfg(target_arch = "wasm32")]
+    wasm::set_surrounding_text(surrounding);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = surrounding;
+}
+
+/// Registers a wakeup callback invoked whenever [`SurroundingEdit`] items are queued by the
+/// platform input method so the host application can drain them immediately.
+pub fn set_surrounding_observer(observer: Option<Arc<dyn Fn() + Send + Sync>>) {
+    #[cfg(target_arch = "wasm32")]
+    wasm::set_surrounding_observer(observer);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = observer;
+}
+
+/// Drains all queued [`SurroundingEdit`] mutations emitted since the previous call.
+#[must_use]
+pub fn take_pending_surrounding_edits() -> Vec<SurroundingEdit> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        wasm::take_pending_surrounding_edits()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Vec::new()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) mod wasm {
+    use super::{SurroundingEdit, SurroundingText};
+    use crate::core::input_method::{self, Purpose};
+    use crate::core::keyboard::{self, key::Named};
+    use crate::core::{Event as CoreEvent, Rectangle};
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen::JsValue;
+    use wasm_bindgen::closure::Closure;
+
+    const IME_ELEMENT_ID: &str = "folio-iced-ime";
+    const TAP_SLOP_PX: f64 = 10.0;
+
+    struct WasmImeBridgeState {
+        ime_enabled: bool,
+        cursor_rect: Rectangle,
+        purpose: Purpose,
+        is_composing: bool,
+        surrounding_mode: bool,
+        has_leading_sentinel: bool,
+        shadow_value: String,
+        shadow_sel_start_utf16: usize,
+        shadow_sel_end_utf16: usize,
+        pointer_down_pos: Option<(f64, f64)>,
+        pointer_exceeded_slop: bool,
+        pending_core_events: VecDeque<CoreEvent>,
+        pending_surrounding_edits: VecDeque<SurroundingEdit>,
+        surrounding_observer: Option<Arc<dyn Fn() + Send + Sync>>,
+        wake_redraw: Option<Arc<dyn Fn()>>,
+        installed_on_canvas: bool,
+        listeners: Vec<Box<dyn std::any::Any>>,
+    }
+
+    impl Default for WasmImeBridgeState {
+        fn default() -> Self {
+            Self {
+                ime_enabled: false,
+                cursor_rect: Rectangle::new(crate::core::Point::ORIGIN, crate::core::Size::new(2.0, 20.0)),
+                purpose: Purpose::Normal,
+                is_composing: false,
+                surrounding_mode: false,
+                has_leading_sentinel: false,
+                shadow_value: String::from(" "),
+                shadow_sel_start_utf16: 1,
+                shadow_sel_end_utf16: 1,
+                pointer_down_pos: None,
+                pointer_exceeded_slop: false,
+                pending_core_events: VecDeque::new(),
+                pending_surrounding_edits: VecDeque::new(),
+                surrounding_observer: None,
+                wake_redraw: None,
+                installed_on_canvas: false,
+                listeners: Vec::new(),
+            }
+        }
+    }
+
+    thread_local! {
+        static BRIDGE: RefCell<WasmImeBridgeState> = RefCell::new(WasmImeBridgeState::default());
+    }
+
+    pub(crate) fn is_ime_element_active() -> bool {
+        let Some(win) = web_sys::window() else {
+            return false;
+        };
+        let Some(doc) = win.document() else {
+            return false;
+        };
+        doc.active_element()
+            .is_some_and(|el| el.id() == IME_ELEMENT_ID)
+    }
+
+    fn ensure_textarea() -> Option<web_sys::HtmlTextAreaElement> {
+        let win = web_sys::window()?;
+        let doc = win.document()?;
+        if let Some(existing) = doc.get_element_by_id(IME_ELEMENT_ID) {
+            return existing.dyn_into::<web_sys::HtmlTextAreaElement>().ok();
+        }
+        let el = doc
+            .create_element("textarea")
+            .ok()?
+            .dyn_into::<web_sys::HtmlTextAreaElement>()
+            .ok()?;
+        el.set_id(IME_ELEMENT_ID);
+        let _ = el.set_attribute("autocapitalize", "sentences");
+        let _ = el.set_attribute("autocomplete", "on");
+        let _ = el.set_attribute("autocorrect", "on");
+        let _ = el.set_attribute("spellcheck", "true");
+        let _ = el.set_attribute("tabindex", "-1");
+        let _ = el.set_attribute(
+            "style",
+            "position:fixed;left:0;top:0;width:4px;height:22px;padding:0;margin:0;border:0;\
+             outline:none;resize:none;overflow:hidden;opacity:0.001;color:transparent;\
+             background:transparent;caret-color:transparent;font-size:16px;z-index:20;\
+             pointer-events:none;",
+        );
+        if let Some(body) = doc.body() {
+            let _ = body.append_child(&el);
+        }
+        Some(el)
+    }
+
+    fn focus_without_scroll(el: &web_sys::HtmlElement) {
+        let opts = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(
+            &opts,
+            &JsValue::from_str("preventScroll"),
+            &JsValue::TRUE,
+        );
+        if let Ok(focus_fn) = js_sys::Reflect::get(el, &JsValue::from_str("focus"))
+            && let Ok(func) = focus_fn.dyn_into::<js_sys::Function>()
+        {
+            let _ = func.call1(el, &opts);
+            return;
+        }
+        let _ = el.focus();
+    }
+
+    pub(crate) fn drain_core_events() -> Vec<CoreEvent> {
+        BRIDGE.with(|cell| cell.borrow_mut().pending_core_events.drain(..).collect())
+    }
+
+    pub(crate) fn set_surrounding_observer(observer: Option<Arc<dyn Fn() + Send + Sync>>) {
+        BRIDGE.with(|cell| {
+            cell.borrow_mut().surrounding_observer = observer;
+        });
+    }
+
+    pub(crate) fn take_pending_surrounding_edits() -> Vec<SurroundingEdit> {
+        BRIDGE.with(|cell| {
+            cell.borrow_mut()
+                .pending_surrounding_edits
+                .drain(..)
+                .collect()
+        })
+    }
+
+    pub(crate) fn set_surrounding_text(surrounding: Option<SurroundingText>) {
+        let Some(ta) = ensure_textarea() else {
+            return;
+        };
+        BRIDGE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            if st.is_composing {
+                return;
+            }
+            match surrounding {
+                Some(sur) => {
+                    st.surrounding_mode = true;
+                    st.has_leading_sentinel = sur.has_previous_block;
+                    let prefix_utf16 = usize::from(sur.has_previous_block);
+                    let full = if sur.has_previous_block {
+                        let mut s = String::with_capacity(sur.text.len() + 1);
+                        s.push('\n');
+                        s.push_str(&sur.text);
+                        s
+                    } else {
+                        sur.text
+                    };
+                    let total_utf16 = full.encode_utf16().count();
+                    let lo = (sur.anchor_utf16.min(sur.cursor_utf16) + prefix_utf16).min(total_utf16);
+                    let hi = (sur.anchor_utf16.max(sur.cursor_utf16) + prefix_utf16).min(total_utf16);
+                    if st.shadow_value != full
+                        || st.shadow_sel_start_utf16 != lo
+                        || st.shadow_sel_end_utf16 != hi
+                    {
+                        st.shadow_value = full.clone();
+                        st.shadow_sel_start_utf16 = lo;
+                        st.shadow_sel_end_utf16 = hi;
+                        ta.set_value(&full);
+                        let _ = ta.set_selection_range(lo as u32, hi as u32);
+                    }
+                }
+                None => {
+                    st.surrounding_mode = false;
+                    st.has_leading_sentinel = true;
+                    reset_fallback_sentinel(&mut st, &ta);
+                }
+            }
+        });
+    }
+
+    fn reset_fallback_sentinel(st: &mut WasmImeBridgeState, ta: &web_sys::HtmlTextAreaElement) {
+        st.shadow_value = String::from(" ");
+        st.shadow_sel_start_utf16 = 1;
+        st.shadow_sel_end_utf16 = 1;
+        if ta.value() != " " {
+            ta.set_value(" ");
+        }
+        let _ = ta.set_selection_range(1, 1);
+    }
+
+    pub(crate) fn update_ime_request(
+        enabled: bool,
+        cursor: Option<(Rectangle, Purpose)>,
+    ) {
+        let Some(ta) = ensure_textarea() else {
+            return;
+        };
+        BRIDGE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            st.ime_enabled = enabled;
+            if let Some((rect, purpose)) = cursor {
+                st.cursor_rect = rect;
+                st.purpose = purpose;
+                let style = ta.style();
+                let _ = style.set_property("left", &format!("{:.1}px", rect.x.max(0.0)));
+                let _ = style.set_property("top", &format!("{:.1}px", rect.y.max(0.0)));
+                let _ = style.set_property("width", &format!("{:.1}px", rect.width.max(4.0)));
+                let _ = style.set_property("height", &format!("{:.1}px", rect.height.max(18.0)));
+                match purpose {
+                    Purpose::Secure => {
+                        let _ = ta.set_attribute("autocorrect", "off");
+                        let _ = ta.set_attribute("autocapitalize", "off");
+                        let _ = ta.set_attribute("autocomplete", "off");
+                        let _ = ta.set_attribute("spellcheck", "false");
+                    }
+                    Purpose::Normal | Purpose::Terminal => {
+                        let _ = ta.set_attribute("autocorrect", "on");
+                        let _ = ta.set_attribute("autocapitalize", "sentences");
+                        let _ = ta.set_attribute("autocomplete", "on");
+                        let _ = ta.set_attribute("spellcheck", "true");
+                    }
+                }
+            } else if is_ime_element_active() {
+                let _ = ta.blur();
+                if let Some(doc) = web_sys::window().and_then(|w| w.document())
+                    && let Ok(Some(canvas_el)) = doc.query_selector("#folio-viewport-root canvas, body > canvas")
+                    && let Ok(html_canvas) = canvas_el.dyn_into::<web_sys::HtmlElement>()
+                {
+                    focus_without_scroll(&html_canvas);
+                }
+            }
+        });
+    }
+
+    pub(crate) fn install_canvas_bridge(
+        canvas: &web_sys::HtmlCanvasElement,
+        raw_window: Arc<winit::window::Window>,
+    ) {
+        let Some(ta) = ensure_textarea() else {
+            return;
+        };
+        BRIDGE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            let wake_win = Arc::clone(&raw_window);
+            st.wake_redraw = Some(Arc::new(move || {
+                wake_win.request_redraw();
+            }));
+            if st.installed_on_canvas {
+                return;
+            }
+            st.installed_on_canvas = true;
+
+            // 1. Track pointer gesture slop on canvas and focus `#folio-iced-ime` inside
+            // `pointerup` / `touchend` user gestures when Iced enabled `InputMethod`.
+            let on_ptr_down = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(
+                move |ev: web_sys::PointerEvent| {
+                    BRIDGE.with(|c| {
+                        let mut b = c.borrow_mut();
+                        b.pointer_down_pos = Some((f64::from(ev.client_x()), f64::from(ev.client_y())));
+                        b.pointer_exceeded_slop = false;
+                    });
+                },
+            );
+            let _ = canvas.add_event_listener_with_callback(
+                "pointerdown",
+                on_ptr_down.as_ref().unchecked_ref(),
+            );
+            st.listeners.push(Box::new(on_ptr_down));
+
+            let on_ptr_move = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(
+                move |ev: web_sys::PointerEvent| {
+                    BRIDGE.with(|c| {
+                        let mut b = c.borrow_mut();
+                        if let Some((sx, sy)) = b.pointer_down_pos {
+                            let dx = f64::from(ev.client_x()) - sx;
+                            let dy = f64::from(ev.client_y()) - sy;
+                            if dx.hypot(dy) > TAP_SLOP_PX {
+                                b.pointer_exceeded_slop = true;
+                            }
+                        }
+                    });
+                },
+            );
+            let _ = canvas.add_event_listener_with_callback(
+                "pointermove",
+                on_ptr_move.as_ref().unchecked_ref(),
+            );
+            st.listeners.push(Box::new(on_ptr_move));
+
+            let ta_for_up = ta.clone();
+            let canvas_for_up: web_sys::HtmlElement = canvas.clone().unchecked_into();
+            let on_ptr_up = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(
+                move |_ev: web_sys::PointerEvent| {
+                    let (should_focus_ime, was_slop) = BRIDGE.with(|c| {
+                        let mut b = c.borrow_mut();
+                        let slop = b.pointer_exceeded_slop;
+                        b.pointer_down_pos = None;
+                        b.pointer_exceeded_slop = false;
+                        (b.ime_enabled, slop)
+                    });
+                    if was_slop {
+                        return;
+                    }
+                    if should_focus_ime {
+                        let html_ta: &web_sys::HtmlElement = ta_for_up.unchecked_ref();
+                        focus_without_scroll(html_ta);
+                    } else {
+                        let _ = ta_for_up.blur();
+                        focus_without_scroll(&canvas_for_up);
+                    }
+                },
+            );
+            let _ = canvas.add_event_listener_with_callback(
+                "pointerup",
+                on_ptr_up.as_ref().unchecked_ref(),
+            );
+            st.listeners.push(Box::new(on_ptr_up));
+
+            let ta_for_touchend = ta.clone();
+            let on_touch_end = Closure::<dyn FnMut(web_sys::TouchEvent)>::new(
+                move |_ev: web_sys::TouchEvent| {
+                    let should_focus = BRIDGE.with(|c| {
+                        let b = c.borrow();
+                        b.ime_enabled && !b.pointer_exceeded_slop
+                    });
+                    if should_focus {
+                        let html_ta: &web_sys::HtmlElement = ta_for_touchend.unchecked_ref();
+                        focus_without_scroll(html_ta);
+                    }
+                },
+            );
+            let _ = canvas.add_event_listener_with_callback(
+                "touchend",
+                on_touch_end.as_ref().unchecked_ref(),
+            );
+            st.listeners.push(Box::new(on_touch_end));
+
+            // 2. IME composition lifecycle (`compositionstart`, `compositionupdate`, `compositionend`).
+            let on_comp_start = Closure::<dyn FnMut(web_sys::CompositionEvent)>::new(
+                move |_ev: web_sys::CompositionEvent| {
+                    BRIDGE.with(|c| {
+                        let mut b = c.borrow_mut();
+                        b.is_composing = true;
+                        b.pending_core_events
+                            .push_back(CoreEvent::InputMethod(input_method::Event::Opened));
+                        if let Some(ref wake) = b.wake_redraw {
+                            wake();
+                        }
+                    });
+                },
+            );
+            let _ = ta.add_event_listener_with_callback(
+                "compositionstart",
+                on_comp_start.as_ref().unchecked_ref(),
+            );
+            st.listeners.push(Box::new(on_comp_start));
+
+            let on_comp_update = Closure::<dyn FnMut(web_sys::CompositionEvent)>::new(
+                move |ev: web_sys::CompositionEvent| {
+                    let data = ev.data().unwrap_or_default();
+                    BRIDGE.with(|c| {
+                        let mut b = c.borrow_mut();
+                        b.is_composing = true;
+                        b.pending_core_events.push_back(CoreEvent::InputMethod(
+                            input_method::Event::Preedit(data, None),
+                        ));
+                        if let Some(ref wake) = b.wake_redraw {
+                            wake();
+                        }
+                    });
+                },
+            );
+            let _ = ta.add_event_listener_with_callback(
+                "compositionupdate",
+                on_comp_update.as_ref().unchecked_ref(),
+            );
+            st.listeners.push(Box::new(on_comp_update));
+
+            let ta_for_comp_end = ta.clone();
+            let on_comp_end = Closure::<dyn FnMut(web_sys::CompositionEvent)>::new(
+                move |_ev: web_sys::CompositionEvent| {
+                    BRIDGE.with(|c| {
+                        let mut b = c.borrow_mut();
+                        b.is_composing = false;
+                        b.pending_core_events.push_back(CoreEvent::InputMethod(
+                            input_method::Event::Preedit(String::new(), None),
+                        ));
+                        b.pending_core_events
+                            .push_back(CoreEvent::InputMethod(input_method::Event::Closed));
+                    });
+                    process_textarea_diff(&ta_for_comp_end);
+                },
+            );
+            let _ = ta.add_event_listener_with_callback(
+                "compositionend",
+                on_comp_end.as_ref().unchecked_ref(),
+            );
+            st.listeners.push(Box::new(on_comp_end));
+
+            // 3. `input` event: handles mobile soft-keyboard typing, autocorrect replacements,
+            // swipe-to-type, predictive suggestion chips, voice dictation, and soft-Backspace.
+            let ta_for_input = ta.clone();
+            let on_input = Closure::<dyn FnMut(web_sys::Event)>::new(move |ev: web_sys::Event| {
+                let composing_event = ev
+                    .dyn_ref::<web_sys::InputEvent>()
+                    .is_some_and(web_sys::InputEvent::is_composing);
+                let skip = BRIDGE.with(|c| c.borrow().is_composing || composing_event);
+                if skip {
+                    return;
+                }
+                process_textarea_diff(&ta_for_input);
+            });
+            let _ =
+                ta.add_event_listener_with_callback("input", on_input.as_ref().unchecked_ref());
+            st.listeners.push(Box::new(on_input));
+
+            // 4. `keydown` on `#folio-iced-ime`: intercept navigation keys and modifier chords
+            // (`Ctrl`/`Meta`/`Alt`, arrows, Tab, Escape, Enter, physical Backspace/Delete when
+            // no selection/autocorrect composition is active).
+            let on_keydown = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(
+                move |ev: web_sys::KeyboardEvent| {
+                    if ev.is_composing() || ev.key_code() == 229 {
+                        return;
+                    }
+                    let mods = dom_modifiers(&ev);
+                    let key_str = ev.key();
+                    let named = match key_str.as_str() {
+                        "ArrowLeft" => Some(Named::ArrowLeft),
+                        "ArrowRight" => Some(Named::ArrowRight),
+                        "ArrowUp" => Some(Named::ArrowUp),
+                        "ArrowDown" => Some(Named::ArrowDown),
+                        "Home" => Some(Named::Home),
+                        "End" => Some(Named::End),
+                        "PageUp" => Some(Named::PageUp),
+                        "PageDown" => Some(Named::PageDown),
+                        "Tab" => Some(Named::Tab),
+                        "Escape" => Some(Named::Escape),
+                        "Enter" => Some(Named::Enter),
+                        "Backspace" => Some(Named::Backspace),
+                        "Delete" => Some(Named::Delete),
+                        _ => None,
+                    };
+
+                    if let Some(named_key) = named {
+                        // Let browser handle Ctrl/Cmd+V natively via `paste` event.
+                        ev.prevent_default();
+                        push_synthetic_key(keyboard::Key::Named(named_key), mods, None);
+                        return;
+                    }
+
+                    if mods.control() || mods.logo() || mods.alt() {
+                        let lower = key_str.to_lowercase();
+                        // Allow native browser `paste` event to fire on Ctrl/Cmd+V so async
+                        // external clipboard paste delivers full contents immediately.
+                        if (mods.control() || mods.logo()) && !mods.alt() && lower == "v" {
+                            return;
+                        }
+                        ev.prevent_default();
+                        let ch_smol = crate::core::SmolStr::new(&key_str);
+                        push_synthetic_key(
+                            keyboard::Key::Character(ch_smol.clone()),
+                            mods,
+                            Some(ch_smol),
+                        );
+                    }
+                },
+            );
+            let _ = ta
+                .add_event_listener_with_callback("keydown", on_keydown.as_ref().unchecked_ref());
+            st.listeners.push(Box::new(on_keydown));
+
+            // 5. `paste` listener on `#folio-iced-ime`: reads OS clipboard payload directly
+            // from `ClipboardEvent.clipboardData` and commits it without lossy keystroke loops.
+            let ta_for_paste = ta.clone();
+            let on_paste = Closure::<dyn FnMut(web_sys::ClipboardEvent)>::new(
+                move |ev: web_sys::ClipboardEvent| {
+                    if let Some(dt) = ev.clipboard_data()
+                        && let Ok(pasted) = dt.get_data("text/plain")
+                        && !pasted.is_empty()
+                    {
+                        ev.prevent_default();
+                        crate::clipboard::cache_wasm_clipboard_text(pasted.clone());
+                        BRIDGE.with(|c| {
+                            let mut b = c.borrow_mut();
+                            if b.surrounding_mode {
+                                b.pending_surrounding_edits.push_back(SurroundingEdit::Replace {
+                                    delete_before_chars: 0,
+                                    delete_after_chars: 0,
+                                    text: pasted,
+                                });
+                                if let Some(ref obs) = b.surrounding_observer {
+                                    obs();
+                                }
+                            } else {
+                                b.pending_core_events.push_back(CoreEvent::InputMethod(
+                                    input_method::Event::Commit(pasted),
+                                ));
+                                reset_fallback_sentinel(&mut b, &ta_for_paste);
+                            }
+                            if let Some(ref wake) = b.wake_redraw {
+                                wake();
+                            }
+                        });
+                    }
+                },
+            );
+            let _ =
+                ta.add_event_listener_with_callback("paste", on_paste.as_ref().unchecked_ref());
+            st.listeners.push(Box::new(on_paste));
+        });
+    }
+
+    fn dom_modifiers(ev: &web_sys::KeyboardEvent) -> keyboard::Modifiers {
+        let mut m = keyboard::Modifiers::empty();
+        m.set(keyboard::Modifiers::SHIFT, ev.shift_key());
+        m.set(keyboard::Modifiers::CTRL, ev.ctrl_key());
+        m.set(keyboard::Modifiers::ALT, ev.alt_key());
+        m.set(keyboard::Modifiers::LOGO, ev.meta_key());
+        m
+    }
+
+    fn push_synthetic_key(
+        key: keyboard::Key,
+        modifiers: keyboard::Modifiers,
+        text: Option<crate::core::SmolStr>,
+    ) {
+        BRIDGE.with(|c| {
+            let mut b = c.borrow_mut();
+            b.pending_core_events
+                .push_back(CoreEvent::Keyboard(keyboard::Event::ModifiersChanged(
+                    modifiers,
+                )));
+            b.pending_core_events
+                .push_back(CoreEvent::Keyboard(keyboard::Event::KeyPressed {
+                    key: key.clone(),
+                    modified_key: key,
+                    physical_key: keyboard::key::Physical::Unidentified(
+                        keyboard::key::NativeCode::Unidentified,
+                    ),
+                    location: keyboard::Location::Standard,
+                    modifiers,
+                    text,
+                    repeat: false,
+                }));
+            if let Some(ref wake) = b.wake_redraw {
+                wake();
+            }
+        });
+    }
+
+    fn utf16_to_char_idx(s: &str, target_utf16: usize) -> usize {
+        let mut u16_pos = 0usize;
+        let mut char_pos = 0usize;
+        for ch in s.chars() {
+            if u16_pos >= target_utf16 {
+                break;
+            }
+            u16_pos += ch.len_utf16();
+            char_pos += 1;
+        }
+        char_pos
+    }
+
+    fn process_textarea_diff(ta: &web_sys::HtmlTextAreaElement) {
+        let new_val = ta.value();
+        BRIDGE.with(|c| {
+            let mut b = c.borrow_mut();
+            if new_val == b.shadow_value {
+                return;
+            }
+
+            if !b.surrounding_mode {
+                // Fallback sentinel mode for standard Iced `TextInput` widgets (`shadow == " "`).
+                if new_val.is_empty() {
+                    push_key_into(&mut b, Named::Backspace);
+                } else {
+                    let stripped = new_val.strip_prefix(' ').unwrap_or(&new_val);
+                    if stripped == "\n" || stripped.ends_with('\n') {
+                        let before_nl = stripped.trim_end_matches('\n');
+                        if !before_nl.is_empty() {
+                            b.pending_core_events.push_back(CoreEvent::InputMethod(
+                                input_method::Event::Commit(before_nl.to_owned()),
+                            ));
+                        }
+                        push_key_into(&mut b, Named::Enter);
+                    } else if !stripped.is_empty() {
+                        b.pending_core_events.push_back(CoreEvent::InputMethod(
+                            input_method::Event::Commit(stripped.to_owned()),
+                        ));
+                    }
+                }
+                reset_fallback_sentinel(&mut b, ta);
+                if let Some(ref wake) = b.wake_redraw {
+                    wake();
+                }
+                return;
+            }
+
+            // Surrounding-text mode for `DocumentWidget`: handles leading `\n` block-merge
+            // sentinel, `\n` block-split insertion, selection replacement, and full word-level
+            // mobile autocorrect / predictive replacement (`"teh"` -> `"the "`).
+            if b.has_leading_sentinel && !new_val.starts_with('\n') {
+                // Leading sentinel `\n` was deleted by soft-keyboard Backspace at offset 0!
+                b.pending_surrounding_edits
+                    .push_back(SurroundingEdit::MergePreviousBlock);
+                if !new_val.is_empty() && new_val != b.shadow_value.trim_start_matches('\n') {
+                    // Restore shadow until next frame re-syncs from merged block.
+                    ta.set_value(&b.shadow_value);
+                }
+                notify_and_wake(&b);
+                return;
+            }
+
+            let old_body = if b.has_leading_sentinel {
+                b.shadow_value.strip_prefix('\n').unwrap_or(&b.shadow_value)
+            } else {
+                b.shadow_value.as_str()
+            };
+            let new_body = if b.has_leading_sentinel {
+                new_val.strip_prefix('\n').unwrap_or(&new_val)
+            } else {
+                new_val.as_str()
+            };
+
+            let prefix_u16 = usize::from(b.has_leading_sentinel);
+            let sel_lo_u16 = b.shadow_sel_start_utf16.saturating_sub(prefix_u16);
+            let sel_hi_u16 = b.shadow_sel_end_utf16.saturating_sub(prefix_u16);
+
+            let old_chars: Vec<char> = old_body.chars().collect();
+            let new_chars: Vec<char> = new_body.chars().collect();
+            let sel_lo_ch = utf16_to_char_idx(old_body, sel_lo_u16).min(old_chars.len());
+            let sel_hi_ch = utf16_to_char_idx(old_body, sel_hi_u16)
+                .min(old_chars.len())
+                .max(sel_lo_ch);
+
+            // Compute common prefix up to `sel_lo_ch` and common suffix after `sel_hi_ch`.
+            let max_prefix = sel_lo_ch.min(new_chars.len());
+            let mut common_pre = 0usize;
+            while common_pre < max_prefix && old_chars[common_pre] == new_chars[common_pre] {
+                common_pre += 1;
+            }
+
+            let old_tail_len = old_chars.len().saturating_sub(sel_hi_ch);
+            let avail_new_tail = new_chars.len().saturating_sub(common_pre);
+            let max_suffix = old_tail_len.min(avail_new_tail);
+            let mut common_suf = 0usize;
+            while common_suf < max_suffix
+                && old_chars[old_chars.len() - 1 - common_suf]
+                    == new_chars[new_chars.len() - 1 - common_suf]
+            {
+                common_suf += 1;
+            }
+
+            let delete_before_chars = sel_lo_ch.saturating_sub(common_pre);
+            let delete_after_chars = (old_chars.len() - common_suf).saturating_sub(sel_hi_ch);
+            let inserted: String = new_chars[common_pre..new_chars.len() - common_suf]
+                .iter()
+                .collect();
+
+            // Update local shadow immediately so rapid back-to-back keystrokes before the next
+            // `RedrawRequested` compute accurate incremental deltas.
+            let new_sel_start = ta
+                .selection_start()
+                .ok()
+                .flatten()
+                .map_or(new_val.encode_utf16().count(), |v| v as usize);
+            let new_sel_end = ta
+                .selection_end()
+                .ok()
+                .flatten()
+                .map_or(new_sel_start, |v| v as usize);
+            b.shadow_value = new_val;
+            b.shadow_sel_start_utf16 = new_sel_start;
+            b.shadow_sel_end_utf16 = new_sel_end;
+
+            if delete_before_chars == 0 && delete_after_chars == 0 && inserted == "\n" {
+                b.pending_surrounding_edits
+                    .push_back(SurroundingEdit::InsertBlockBreak);
+            } else if inserted.contains('\n') {
+                let mut first = true;
+                for seg in inserted.split('\n') {
+                    if first {
+                        first = false;
+                        if delete_before_chars > 0 || delete_after_chars > 0 || !seg.is_empty() {
+                            b.pending_surrounding_edits
+                                .push_back(SurroundingEdit::Replace {
+                                    delete_before_chars,
+                                    delete_after_chars,
+                                    text: seg.to_owned(),
+                                });
+                        }
+                    } else {
+                        b.pending_surrounding_edits
+                            .push_back(SurroundingEdit::InsertBlockBreak);
+                        if !seg.is_empty() {
+                            b.pending_surrounding_edits
+                                .push_back(SurroundingEdit::Replace {
+                                    delete_before_chars: 0,
+                                    delete_after_chars: 0,
+                                    text: seg.to_owned(),
+                                });
+                        }
+                    }
+                }
+            } else {
+                b.pending_surrounding_edits
+                    .push_back(SurroundingEdit::Replace {
+                        delete_before_chars,
+                        delete_after_chars,
+                        text: inserted,
+                    });
+            }
+
+            notify_and_wake(&b);
+        });
+    }
+
+    fn push_key_into(b: &mut WasmImeBridgeState, named: Named) {
+        let key = keyboard::Key::Named(named);
+        b.pending_core_events
+            .push_back(CoreEvent::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            }));
+    }
+
+    fn notify_and_wake(b: &WasmImeBridgeState) {
+        if let Some(ref obs) = b.surrounding_observer {
+            obs();
+        }
+        if let Some(ref wake) = b.wake_redraw {
+            wake();
+        }
+    }
+}
