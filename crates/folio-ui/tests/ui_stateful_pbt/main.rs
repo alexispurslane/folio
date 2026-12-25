@@ -969,6 +969,58 @@ fn regression_closing_dirty_transcluded_child_tab_with_dont_save_reverts_parent(
         SwarmProfile::Balanced,
         2,
         &closing_dirty_transcluded_child_tab_with_dont_save_trace,
-        (&done, &acts, &cov, start, 1),
+        (&done, &acts, &cov, start, 2),
+    );
+
+    // Shrunk 512-case counterexample from pbt_l1_screenplay_heavy:
+    // Inserting a transclusion whose target document contains screenplay blocks with hygiene
+    // lints (such as consecutive spaces) must skip materialized transcluded blocks in both
+    // `SpellWorker` incremental patching and `compute_script_lints_uncached`.
+    let transcluded_script_lint_skip_trace = vec![
+        UiAction::InsertScriptBlock {
+            kind: folio_core::ScriptElementKind::Action,
+            text_seed: 6,
+        },
+        UiAction::NewTab,
+        UiAction::ApplySearchPreset(1),
+        UiAction::SmartTab,
+        UiAction::NewTab,
+        UiAction::ActivateLink(actions::LinkActionChoice::FileUriFixture(3)),
+        UiAction::SearchPreviewOverrideChanged(2),
+        UiAction::RawEditLifecycle {
+            block_slot: 5,
+            kind: actions::RawEditKind::Table,
+            edit_idx: 1,
+            commit: true,
+        },
+        UiAction::InsertScriptBlock {
+            kind: folio_core::ScriptElementKind::Parenthetical,
+            text_seed: 2,
+        },
+        UiAction::EditDocumentMetadataField {
+            field_idx: 3,
+            value_idx: 3,
+        },
+        UiAction::PaletteRunCommand {
+            cmd: folio_ui::PaletteCommandId::ToggleLibrary,
+            via_search_submit: true,
+        },
+        UiAction::HoverLink(None),
+        UiAction::ApplySearchPreset(2),
+        UiAction::ToggleOutline,
+        UiAction::InsertTransclusion {
+            insert_slot: 2,
+            target: actions::TransclusionTargetChoice::OtherOpenOrFixture(0),
+        },
+        UiAction::InsertEntityTag {
+            name_seed: 2,
+            display_seed: Some(2),
+        },
+    ];
+    run_swarm_trace(
+        SwarmProfile::ScreenplayHeavy,
+        4,
+        &transcluded_script_lint_skip_trace,
+        (&done, &acts, &cov, start, 2),
     );
 }

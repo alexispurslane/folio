@@ -153,9 +153,9 @@ pub(crate) fn delta_touches_character(
         return true;
     }
     let new_end = delta.new_end().min(snapshot.block_count());
-    snapshot
-        .iter_blocks(delta.start_block..new_end)
-        .any(|block| block.data.script_kind() == Some(ScriptElementKind::Character))
+    snapshot.iter_blocks(delta.start_block..new_end).any(|block| {
+        crate::script_lints::non_transcluded_script_kind(block) == Some(ScriptElementKind::Character)
+    })
 }
 
 pub(crate) fn update_script_overlay_window(

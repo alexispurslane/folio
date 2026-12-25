@@ -157,6 +157,13 @@ pub fn compute_script_lints_uncached(snapshot: &DocumentSnapshot) -> Vec<DocSpel
     issues
 }
 
+#[inline]
+pub(crate) fn non_transcluded_script_kind(block: &folio_core::Block) -> Option<ScriptElementKind> {
+    (block.transclusion_id.is_none())
+        .then(|| block.data.script_kind())
+        .flatten()
+}
+
 /// Runs all four screenplay hygiene lints across `snapshot` in a single pass over blocks
 /// plus an `O(C)` pass over `Character` cues, returning `None` if `cancel` trips.
 pub(crate) fn scan_document_script_lints(
@@ -184,7 +191,7 @@ pub(crate) fn scan_document_script_lints(
         if block_idx % SCRIPT_LINT_CANCEL_CHECK_INTERVAL == 0 && cancel.is_cancelled() {
             return None;
         }
-        let cur_kind = block.data.script_kind();
+        let cur_kind = non_transcluded_script_kind(block);
 
         if let Some((char_idx, char_gen, char_raw)) = pending_char.take()
             && !is_valid_character_follower(cur_kind)
@@ -197,7 +204,9 @@ pub(crate) fn scan_document_script_lints(
             );
         }
 
-        if let BlockData::Script { kind, .. } = &block.data {
+        if block.transclusion_id.is_none()
+            && let BlockData::Script { kind, .. } = &block.data
+        {
             let raw = block.data.editable_text();
 
             if *kind == ScriptElementKind::Parenthetical && !is_valid_parenthetical_prev(prev_kind)
@@ -281,6 +290,9 @@ pub(crate) fn eval_script_lints_range(
 
     let mut out = Vec::new();
     for (offset, block) in snapshot.iter_blocks(clamped.clone()).enumerate() {
+        if block.transclusion_id.is_some() {
+            continue;
+        }
         let block_idx = clamped.start + offset;
         let BlockData::Script { kind, .. } = &block.data else {
             continue;
@@ -291,7 +303,7 @@ pub(crate) fn eval_script_lints_range(
         match kind {
             ScriptElementKind::Character => {
                 let next_kind = (block_idx + 1 < total)
-                    .then(|| snapshot.block(block_idx + 1).data.script_kind())
+                    .then(|| non_transcluded_script_kind(snapshot.block(block_idx + 1)))
                     .flatten();
                 if !is_valid_character_follower(next_kind) {
                     spans.push(empty_character_cue_span(&raw));
@@ -302,7 +314,7 @@ pub(crate) fn eval_script_lints_range(
             }
             ScriptElementKind::Parenthetical => {
                 let prev_kind = (block_idx > 0)
-                    .then(|| snapshot.block(block_idx - 1).data.script_kind())
+                    .then(|| non_transcluded_script_kind(snapshot.block(block_idx - 1)))
                     .flatten();
                 if !is_valid_parenthetical_prev(prev_kind) {
                     spans.push(orphan_parenthetical_span(&raw));

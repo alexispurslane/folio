@@ -906,3 +906,89 @@ fn script_lints_merge_overlap_sort_rank_incremental_bounds_and_leading_punct_key
     wait_idle(&worker);
     assert_worker_matches_oracle(&cache, &worker, &shared);
 }
+
+#[test]
+fn script_lints_skip_materialized_transcluded_blocks_in_full_sweep_and_incremental_patch() {
+    let parent_buf = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::Character, "MARA"),
+        BlockData::transclusion("child_script.md"),
+        BlockData::script(ScriptElementKind::Parenthetical, "(whispering)"),
+        BlockData::script(ScriptElementKind::Character, "MARA"),
+        BlockData::script(ScriptElementKind::Dialogue, "Clean parent line."),
+    ]);
+    let tid = *parent_buf.transclusions().keys().next().expect("slot id");
+
+    // Child contains Dialogue with double spaces, lowercase speaker cue voting against "MARA",
+    // and trailing Dialogue that would hide parent block 2's OrphanParenthetical if leaked.
+    let child_buf = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::Dialogue, "Transcluded  double  space."),
+        BlockData::script(ScriptElementKind::Character, "Mara"),
+        BlockData::script(ScriptElementKind::Character, "Mara"),
+        BlockData::script(ScriptElementKind::Dialogue, "Child closing line."),
+    ]);
+    let exp =
+        folio_core::resolve_transclusion_snapshot("child_script.md", &child_buf.snapshot(), 512);
+
+    let dict = script_dict();
+    let cache = Arc::new(SharedSpellCache::new());
+    let worker = Arc::new(SpellWorker::spawn(dict, Arc::clone(&cache)));
+    let hub = DocumentIndexHub::new();
+    hub.register(Arc::clone(&worker) as Arc<dyn DocIndexSubscriber>);
+
+    let shared = SharedDocument::new(8, parent_buf, Arc::clone(&hub));
+    hub.activate_document(8, shared.snapshot(), 0..5);
+    wait_idle(&worker);
+
+    // 1. Incremental DerivedTransclusion writeback splicing 4 script blocks into `tid`.
+    let wb = folio_core::build_transclusion_writeback(
+        8,
+        &shared.snapshot(),
+        (tid, "child_script.md".into()),
+        exp,
+        false,
+    )
+    .expect("transclusion writeback");
+    assert!(shared.apply_writeback(wb).changed);
+    wait_idle(&worker);
+
+    let snap = shared.snapshot();
+    let uncached = compute_script_lints_uncached(&snap);
+    assert!(
+        uncached
+            .iter()
+            .all(|issue| snap.block(issue.block).transclusion_id.is_none()),
+        "compute_script_lints_uncached must skip materialized transcluded blocks, got {uncached:?}"
+    );
+    // Parent block 0 ("MARA" before transclusion) is EmptyCharacterCue; parent block 5
+    // ("(whispering)" after 4-block transclusion at 1..5) is OrphanParenthetical; parent block 6
+    // ("MARA") must NOT suffer SpeakerCasingDrift from transcluded "Mara" cues.
+    assert_eq!(
+        uncached,
+        vec![
+            DocSpellIssue::script_lint(
+                0,
+                0..4,
+                "MARA".into(),
+                ScriptLintKind::EmptyCharacterCue,
+                None,
+            ),
+            DocSpellIssue::script_lint(
+                5,
+                0..12,
+                "(whispering)".into(),
+                ScriptLintKind::OrphanParenthetical,
+                None,
+            ),
+        ]
+    );
+    assert_worker_matches_oracle(&cache, &worker, &shared);
+
+    // 2. Cold full sweep on a fresh worker must produce the exact same parent-only issues.
+    let cold_cache = Arc::new(SharedSpellCache::new());
+    let cold_worker = Arc::new(SpellWorker::spawn(script_dict(), Arc::clone(&cold_cache)));
+    let cold_hub = DocumentIndexHub::new();
+    cold_hub.register(Arc::clone(&cold_worker) as Arc<dyn DocIndexSubscriber>);
+    cold_hub.activate_document(8, shared.snapshot(), 0..8);
+    wait_idle(&cold_worker);
+    assert_eq!(*cold_cache.doc_issues(), *cache.doc_issues());
+}
