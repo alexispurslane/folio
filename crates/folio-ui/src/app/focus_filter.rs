@@ -497,20 +497,16 @@ impl FolioApp {
                 self.media.focus_filter_in_flight = Some(seq);
                 let mask_val = *mask;
                 let tx = self.worker_events_tx.clone();
-                if std::thread::Builder::new()
-                    .name("folio-flag-focus".into())
-                    .spawn(move || {
-                        let indices = collect_flag_block_indices(&snap, mask_val);
-                        let _ = tx.send(WorkerEvent::FocusFilterTurnsReady {
-                            seq,
-                            doc_id: doc_id.0,
-                            doc_version,
-                            mask_bits: mask_val.bits(),
-                            turns: Arc::from(indices),
-                        });
-                    })
-                    .is_err()
-                {
+                if !crate::platform::spawn_bg_unit("folio-flag-focus", move || {
+                    let indices = collect_flag_block_indices(&snap, mask_val);
+                    let _ = tx.send(WorkerEvent::FocusFilterTurnsReady {
+                        seq,
+                        doc_id: doc_id.0,
+                        doc_version,
+                        mask_bits: mask_val.bits(),
+                        turns: Arc::from(indices),
+                    });
+                }) {
                     self.media.focus_filter_in_flight = None;
                 }
             }

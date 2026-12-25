@@ -6,7 +6,7 @@ use crate::render_list::SelectionHandleEndpoints;
 use folio_typo::Rect;
 use iced::touch;
 use iced::{Point, Rectangle, mouse};
-use std::time::{Duration, Instant};
+use crate::platform::{Duration, Instant};
 
 /// Maximum finger movement in logical pixels before a pending tap becomes a vertical pan scroll.
 pub const TOUCH_SLOP_PX: f32 = 8.0;

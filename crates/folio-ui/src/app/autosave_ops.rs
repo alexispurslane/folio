@@ -7,8 +7,12 @@ use super::widgets::{
 };
 use super::{FolioApp, Message, OpenDocument, SaveAsPickerOverride, WorkerEvent};
 use crate::doc_widget::LiveTabModel;
+use crate::platform::{
+    AutosaveInstant, Duration, SystemTime, UNIX_EPOCH, autosave_elapsed_ms, sleep,
+};
 use crate::settings::AppSettings;
 use crate::workspace::{DocId, PaneId, TabId, WorkspaceLayout};
+#[cfg(not(target_arch = "wasm32"))]
 use crossbeam_channel::{Sender, unbounded};
 use folio_core::{
     AutosaveOpenDecision, AutosaveState, DocumentBuffer, DocumentIndexHub, DocumentKey,
@@ -23,13 +27,12 @@ use iced::futures::stream::{self, Stream};
 use iced::widget::{Id, container, space};
 use iced::{Background, Border, Element, Task};
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::UnboundedSender;
 
 /// Stable semantic widget ID for the bottom status bar autosave indicator.
@@ -59,6 +62,7 @@ enum AutosaveCommand {
         completed_at_ms: u64,
     },
     Discard { target_path: PathBuf },
+    #[cfg(not(target_arch = "wasm32"))]
     Flush(Sender<()>),
 }
 
@@ -105,6 +109,7 @@ fn handle_autosave_command(
         AutosaveCommand::Discard { target_path, .. } => {
             delete_autosave_if_exists(&target_path);
         }
+        #[cfg(not(target_arch = "wasm32"))]
         AutosaveCommand::Flush(ack) => {
             let _ = ack.send(());
         }
@@ -129,29 +134,54 @@ fn is_autosave_job_cancelled(
 /// can never race with and resurrect an explicitly deleted autosave after `Save` or `Don't Save`,
 /// while per-`DocId` job cancellation avoids stalling the UI thread behind other documents' writes.
 pub(crate) struct AutosaveWorker {
+    #[cfg(not(target_arch = "wasm32"))]
     tx: Sender<AutosaveCommand>,
+    #[cfg(target_arch = "wasm32")]
+    events_tx: UnboundedSender<WorkerEvent>,
     fail_writes: Arc<AtomicBool>,
     min_valid_job: Arc<Mutex<HashMap<u64, u64>>>,
 }
 
 impl AutosaveWorker {
     pub(super) fn spawn(events_tx: UnboundedSender<WorkerEvent>) -> Self {
-        let (tx, rx) = unbounded::<AutosaveCommand>();
         let fail_writes = Arc::new(AtomicBool::new(false));
-        let fail_writes_bg = Arc::clone(&fail_writes);
         let min_valid_job = Arc::new(Mutex::new(HashMap::new()));
-        let min_valid_bg = Arc::clone(&min_valid_job);
-        let _ = thread::Builder::new()
-            .name("folio-autosave".into())
-            .spawn(move || {
-                while let Ok(cmd) = rx.recv() {
-                    handle_autosave_command(cmd, &min_valid_bg, &fail_writes_bg, &events_tx);
-                }
-            });
-        Self {
-            tx,
-            fail_writes,
-            min_valid_job,
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (tx, rx) = unbounded::<AutosaveCommand>();
+            let fail_writes_bg = Arc::clone(&fail_writes);
+            let min_valid_bg = Arc::clone(&min_valid_job);
+            let _ = thread::Builder::new()
+                .name("folio-autosave".into())
+                .spawn(move || {
+                    while let Ok(cmd) = rx.recv() {
+                        handle_autosave_command(cmd, &min_valid_bg, &fail_writes_bg, &events_tx);
+                    }
+                });
+            Self {
+                tx,
+                fail_writes,
+                min_valid_job,
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self {
+                events_tx,
+                fail_writes,
+                min_valid_job,
+            }
+        }
+    }
+
+    fn submit(&self, cmd: AutosaveCommand) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = self.tx.send(cmd);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            handle_autosave_command(cmd, &self.min_valid_job, &self.fail_writes, &self.events_tx);
         }
     }
 
@@ -167,13 +197,16 @@ impl AutosaveWorker {
                 .and_modify(|cur| *cur = (*cur).max(min_job_id))
                 .or_insert(min_job_id);
         }
-        let _ = self.tx.send(AutosaveCommand::Discard { target_path });
+        self.submit(AutosaveCommand::Discard { target_path });
     }
 
     pub(super) fn flush_sync(&self) {
-        let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
-        if self.tx.send(AutosaveCommand::Flush(ack_tx)).is_ok() {
-            let _ = ack_rx.recv();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
+            if self.tx.send(AutosaveCommand::Flush(ack_tx)).is_ok() {
+                let _ = ack_rx.recv();
+            }
         }
     }
 }
@@ -196,10 +229,7 @@ pub(super) fn resolve_autosave_dir(settings_path: Option<&Path>) -> PathBuf {
     {
         return parent.join("autosave");
     }
-    dirs::cache_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("folio")
-        .join("autosave")
+    crate::platform::default_cache_dir().join("autosave")
 }
 
 /// Resolves the durable per-document metadata sidecar directory (`$XDG_DATA_HOME/folio/documents/`
@@ -217,28 +247,18 @@ pub(super) fn resolve_sidecar_dir(settings_path: Option<&Path>) -> PathBuf {
     {
         return parent.join("documents");
     }
-    dirs::data_local_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("folio")
-        .join("documents")
+    crate::platform::default_data_dir().join("documents")
 }
 
 /// Subscription key binding a one-shot autosave deadline to its `FolioApp` monotonic clock epoch.
-///
-/// Using `tokio::time::Instant` lets production runs share `CLOCK_MONOTONIC` directly while
-/// paused Tokio runtimes in headless tests drive `FolioApp::subscription()` deterministically
-/// without real wall-clock sleeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct AutosaveDeadlineKey {
-    pub(super) epoch: tokio::time::Instant,
+    pub(super) epoch: AutosaveInstant,
     pub(super) deadline_ms: u64,
 }
 
-fn elapsed_ms_since(epoch: tokio::time::Instant) -> u64 {
-    tokio::time::Instant::now()
-        .duration_since(epoch)
-        .as_millis()
-        .min(u128::from(u64::MAX)) as u64
+fn elapsed_ms_since(epoch: AutosaveInstant) -> u64 {
+    autosave_elapsed_ms(epoch)
 }
 
 /// Computes the remaining wait duration in milliseconds until `target_ms`, or `None` once due.
@@ -276,7 +296,7 @@ pub(super) fn autosave_deadline_stream(
     autosave_deadline_stream_with(
         key.deadline_ms,
         move || elapsed_ms_since(epoch),
-        |wait_ms| tokio::time::sleep(Duration::from_millis(wait_ms)),
+        |wait_ms| sleep(Duration::from_millis(wait_ms)),
     )
 }
 
@@ -300,7 +320,8 @@ pub(super) fn load_path_with_autosave_recovery(
 ) -> Result<LoadedPathDocument, String> {
     let imported = is_imported_screenplay_path(path);
     if imported {
-        let bytes = fs::read(path).map_err(|_| format!("Could not read {}", path.display()))?;
+        let bytes = folio_core::vfs::read(path)
+            .map_err(|_| format!("Could not read {}", path.display()))?;
         let buf = load_document_from_bytes_checked(Some(path), &bytes)
             .map_err(|err| format!("Could not import {}: {err}", path.display()))?;
         let title = imported_screenplay_title(path, &buf);
@@ -323,10 +344,10 @@ pub(super) fn load_path_with_autosave_recovery(
     let autosave_path = autosave_dir.join(autosave_filename_for_path(path));
     match decide_autosave_on_open(path, &autosave_path) {
         AutosaveOpenDecision::RestoreAutosave(ap) => {
-            if let Ok(auto_bytes) = fs::read(&ap)
+            if let Ok(auto_bytes) = folio_core::vfs::read(&ap)
                 && let Ok(buf) = load_document_from_bytes_checked(Some(path), &auto_bytes)
             {
-                let base_sha256 = fs::read(path).ok().map(|b| sha256_hex(&b));
+                let base_sha256 = folio_core::vfs::read(path).ok().map(|b| sha256_hex(&b));
                 let ver = buf.version();
                 return Ok(LoadedPathDocument {
                     title,
@@ -348,7 +369,8 @@ pub(super) fn load_path_with_autosave_recovery(
         AutosaveOpenDecision::UseTarget => {}
     }
 
-    let bytes = fs::read(path).map_err(|_| format!("Could not read {}", path.display()))?;
+    let bytes =
+        folio_core::vfs::read(path).map_err(|_| format!("Could not read {}", path.display()))?;
     let base_sha256 = Some(sha256_hex(&bytes));
     let buf = load_document_from_bytes_checked(Some(path), &bytes)
         .map_err(|err| format!("Could not import {}: {err}", path.display()))?;
@@ -405,7 +427,7 @@ fn load_boot_primary_entry(
                 toast,
             )
         }
-        Err(err) if path.exists() => (
+        Err(err) if folio_core::vfs::exists(path) => (
             Some(InitialDocEntry {
                 title: "Welcome.md".to_owned(),
                 path: None,
@@ -461,7 +483,7 @@ pub(super) fn build_initial_documents_with_recovery(
     }
 
     for (slot, untitled_path) in list_untitled_autosaves(autosave_dir) {
-        if let Ok(bytes) = fs::read(&untitled_path) {
+        if let Ok(bytes) = folio_core::vfs::read(&untitled_path) {
             let text = String::from_utf8_lossy(&bytes);
             let buf = DocumentBuffer::from_markdown(&text);
             let ver = buf.version();
@@ -791,7 +813,7 @@ impl FolioApp {
         }
         self.autosave_worker.flush_sync();
         let old_autosave = self.autosave_dir.join(autosave_filename_for_path(target_path));
-        let existing_bytes = fs::read(&old_autosave).ok();
+        let existing_bytes = folio_core::vfs::read(&old_autosave).ok();
         let mtime = self.mtime_override();
 
         for other_id in conflicting {
@@ -963,7 +985,7 @@ impl FolioApp {
             .path
             .is_some()
             .then(|| open.base_sha256.clone().unwrap_or_default());
-        let _ = self.autosave_worker.tx.send(AutosaveCommand::WriteSnapshot {
+        self.autosave_worker.submit(AutosaveCommand::WriteSnapshot {
             job_id,
             doc_id: doc_id.0,
             doc_version,

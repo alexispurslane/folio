@@ -1,7 +1,7 @@
 //! Cohesive state sub-structs owned by `FolioApp`.
 
 use super::close_confirm_ops::SaveAsPickerOverride;
-use super::citations_ops::StoreWriteOp;
+use super::citations_ops::StoreWriter;
 use super::transclusion_ops::TransclusionPickerOverride;
 use super::{
     CachedImage, CloudSyncState, FileMenuSubmenu, LeftDrawer, RightDrawer, SettingsTab,
@@ -14,7 +14,6 @@ use crate::settings::{AppSettings, PanelSettings};
 use crate::video_player::{LoadedVideo, VideoPlaybackSession};
 use crate::workspace::{DocId, DropZone, PaneId, PaneRect, TabId};
 use arc_swap::ArcSwap;
-use crossbeam_channel::Sender;
 use folio_cite::{
     BibliographyPlacement, CitationSearchIndex, CitationStore, CitationStyle, LibraryFilter,
     LocalBrowserWatcher, SearchHit,
@@ -255,7 +254,7 @@ impl MediaState {
 /// Citation library store, search index, Firefox Sync state, favicons, and drawer browser state.
 pub struct CitationsUiState {
     pub store: Arc<Mutex<CitationStore>>,
-    pub(super) store_writer: Sender<StoreWriteOp>,
+    pub(super) store_writer: StoreWriter,
     pub search_index: Arc<ArcSwap<CitationSearchIndex>>,
     pub(super) firefox_watcher: Option<LocalBrowserWatcher>,
     pub(super) allow_firefox_watcher: bool,

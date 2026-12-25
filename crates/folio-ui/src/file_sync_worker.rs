@@ -10,26 +10,39 @@
 //!   `SyncTransclusion` for closed transclusion targets) over `DocumentIndexHub`, or emits
 //!   `ExternalDiskConflictEvent` when Folio holds unsaved edits.
 
+#[cfg(not(target_arch = "wasm32"))]
 use folio_core::{
     DEFAULT_MAX_TRANSCLUSION_BLOCKS, DocumentBuffer, DocumentSnapshot, DocumentSnapshotHandle,
     TransclusionExpansion, TransclusionSlotState, TransclusionStatus, TransclusionSyncPolicy,
     TreeWriteback, WritebackSender, build_transclusion_writeback_with_policy,
     canonical_transclusion_key, resolve_transclusion_snapshot, sha256_hex,
 };
+#[cfg(target_arch = "wasm32")]
+use folio_core::{DocumentSnapshotHandle, WritebackSender, canonical_transclusion_key};
+#[cfg(not(target_arch = "wasm32"))]
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::platform::{Duration, Instant, SystemTime};
 
 /// Maximum on-disk Markdown file size processed by `FileSyncWorker` (32 MiB).
 pub const MAX_SYNC_FILE_BYTES: u64 = 32 * 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
 const SMALL_DISK_COMPARE_LIMIT_BYTES: u64 = 256 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_DISK_CACHE_ENTRIES: usize = 64;
+#[cfg(not(target_arch = "wasm32"))]
 const FS_EVENT_DEBOUNCE_MS: u64 = 60;
+#[cfg(not(target_arch = "wasm32"))]
 const SELF_WRITE_SUPPRESS_TTL: Duration = Duration::from_secs(5);
 
 /// One transclusion slot subscription owned by an open parent document.
@@ -186,6 +199,39 @@ fn classify_open_self_docs(
 /// Callback invoked by `FileSyncWorker` when an external disk change conflicts with unsaved edits.
 pub type ConflictCallback = Arc<dyn Fn(ExternalDiskConflictEvent) + Send + Sync>;
 
+/// No-op external disk watcher on `wasm32` where files live in `WasmVfs` / IndexedDB.
+#[cfg(target_arch = "wasm32")]
+pub struct FileSyncWorker;
+
+#[cfg(target_arch = "wasm32")]
+impl FileSyncWorker {
+    pub fn spawn(
+        _writeback_tx: WritebackSender,
+        _on_conflict: ConflictCallback,
+        _enable_os_watcher: bool,
+    ) -> Self {
+        Self
+    }
+
+    pub fn update_subscription(&self, _sub: FileSyncSubscription) {}
+    pub fn remove_subscription(&self, _doc_id: u64) {}
+    pub fn record_self_write(&self, _canon_path: PathBuf, _sha256: String) {}
+    pub fn notify_path_changed(&self, _path: PathBuf) {}
+    pub fn refresh_all(&self) {}
+    pub fn force_reload_path(&self, _canon_path: PathBuf) {}
+    pub fn set_os_watcher_enabled(&self, _enabled: bool) {}
+    pub fn watched_dir_count(&self) -> usize {
+        0
+    }
+    pub fn has_pending_work(&self) -> bool {
+        false
+    }
+    pub fn canonical_key(path: &Path) -> PathBuf {
+        canonical_transclusion_key(path)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 enum FileSyncCmd {
     UpdateSubscription(Box<FileSyncSubscription>),
     RemoveSubscription(u64),
@@ -196,6 +242,7 @@ enum FileSyncCmd {
     SetOsWatcherEnabled(bool),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 enum FileSyncMsg {
     Cmd(u64, FileSyncCmd),
     FsEvent(Event),
@@ -203,6 +250,7 @@ enum FileSyncMsg {
 }
 
 /// Off-UI-thread file subscription and `notify` watcher worker.
+#[cfg(not(target_arch = "wasm32"))]
 pub struct FileSyncWorker {
     tx: Sender<FileSyncMsg>,
     handle: Option<JoinHandle<()>>,
@@ -211,6 +259,7 @@ pub struct FileSyncWorker {
     watched_dirs: Arc<AtomicUsize>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl FileSyncWorker {
     /// Spawns one persistent `"folio-file-sync"` worker thread delivering `TreeWriteback`s into
     /// `writeback_tx` and conflict notifications into `on_conflict`.
@@ -309,6 +358,7 @@ impl FileSyncWorker {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for FileSyncWorker {
     fn drop(&mut self) {
         let _ = self.tx.send(FileSyncMsg::Shutdown);
@@ -318,6 +368,7 @@ impl Drop for FileSyncWorker {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct CachedDiskFile {
     mtime: Option<SystemTime>,
     len: u64,
@@ -327,11 +378,13 @@ struct CachedDiskFile {
     last_used: u64,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct LoadedDiskFile {
     sha256: String,
     snapshot: DocumentSnapshot,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EvalTrigger {
     FsWatch,
@@ -339,6 +392,7 @@ enum EvalTrigger {
     ForceReload,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct WorkerState {
     writeback_tx: WritebackSender,
     on_conflict: ConflictCallback,
@@ -354,6 +408,7 @@ struct WorkerState {
     pending_debounce: HashMap<PathBuf, Instant>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl WorkerState {
     fn new(
         writeback_tx: WritebackSender,
@@ -933,6 +988,7 @@ impl WorkerState {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn collect_sub_paths(sub: &FileSyncSubscription) -> HashSet<PathBuf> {
     let mut set = HashSet::new();
     if let Some(ref self_p) = sub.self_canon_path {
@@ -944,6 +1000,7 @@ fn collect_sub_paths(sub: &FileSyncSubscription) -> HashSet<PathBuf> {
     set
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn evict_oldest_disk_cache_entry(disk_cache: &mut HashMap<PathBuf, CachedDiskFile>) {
     let oldest = disk_cache
         .iter()

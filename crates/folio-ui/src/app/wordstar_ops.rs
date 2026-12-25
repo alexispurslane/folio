@@ -13,7 +13,7 @@ use folio_core::{
 };
 use iced::futures::{Stream, stream};
 use iced::{Task, clipboard};
-use std::time::Duration;
+use crate::platform::{Duration, sleep};
 
 /// Subscription identity key for the one-shot 180 ms WordStar dwell deadline timer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -29,7 +29,7 @@ pub(super) fn wordstar_dwell_deadline_stream(
     let epoch = key.epoch;
     stream::unfold(Some(epoch), |state| async move {
         let ep = state?;
-        tokio::time::sleep(Duration::from_millis(WORDSTAR_DWELL_MS)).await;
+        sleep(Duration::from_millis(WORDSTAR_DWELL_MS)).await;
         Some((Message::WordStarDwellTimeout(ep), None))
     })
 }

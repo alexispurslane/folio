@@ -85,6 +85,7 @@ impl FolioApp {
         let task = self.dispatch_update(message);
         if !is_motion_tick {
             self.sync_motion_targets(was_overlay_open);
+            self.sync_platform_shell_state();
         }
         task
     }
@@ -589,6 +590,11 @@ impl FolioApp {
             WorkerEvent::ExternalDiskConflict(conflict) => {
                 self.handle_external_disk_conflict(*conflict)
             }
+            WorkerEvent::PlatformSurroundingEditsReady => self.drain_platform_surrounding_edits(),
+            WorkerEvent::PlatformBackPressed => self.handle_platform_back_request_task().1,
+            WorkerEvent::ExternalBytesOpened { name, bytes } => {
+                self.handle_external_bytes_opened(&name, &bytes)
+            }
         }
     }
 
@@ -829,7 +835,7 @@ impl FolioApp {
                     _ => {}
                 }
                 tasks.push(Task::perform(
-                    tokio::time::sleep(std::time::Duration::from_millis(500)),
+                    crate::platform::sleep(crate::platform::Duration::from_millis(500)),
                     |_| Message::DiagnosticCaptureStage(1),
                 ));
                 Task::batch(tasks)
@@ -901,11 +907,7 @@ impl FolioApp {
             }
             Message::OpenFileDialog => {
                 self.overlay.close_chrome_overlay();
-                if let Some(path) = super::document_ops::pick_open_document_path() {
-                    let pane = self.workspace.focused_pane;
-                    return self.open_path_in_pane(pane, path);
-                }
-                Task::none()
+                self.open_file_dialog_action()
             }
             Message::OpenRecentFile(path) | Message::FileDropped(path) => {
                 self.overlay.close_chrome_overlay();
@@ -951,19 +953,6 @@ impl FolioApp {
         }
     }
 
-    fn run_import_menu_action(
-        &mut self,
-        label: &'static str,
-        extensions: &'static [&'static str],
-    ) -> Task<Message> {
-        self.overlay.close_chrome_overlay();
-        if let Some(path) = super::document_ops::pick_import_script_path(label, extensions) {
-            let pane = self.workspace.focused_pane;
-            return self.open_path_in_pane(pane, path);
-        }
-        Task::none()
-    }
-
     fn run_export_menu_action(&mut self, label: &'static str, ext: &'static str) -> Task<Message> {
         self.overlay.close_chrome_overlay();
         self.export_active(ExportFormat { label, ext });
@@ -1005,6 +994,7 @@ impl FolioApp {
             Message::SelectTheme(ThemeChoice(theme)) => {
                 self.settings.theme = theme;
                 self.persist_settings();
+                self.sync_platform_theme();
                 if self.overlay.is_settings() {
                     self.ensure_font_preview_fresh();
                 }

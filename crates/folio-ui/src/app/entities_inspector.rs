@@ -297,7 +297,7 @@ fn spawn_async_rename_plan(
     let new_bg = new_name.clone();
     Task::perform(
         async move {
-            tokio::task::spawn_blocking(move || {
+            crate::platform::run_blocking(move || {
                 plan_entity_rename(&snap, &old_bg, &new_bg, &selected_prose).text_replacements
             })
             .await
@@ -657,7 +657,7 @@ impl FolioApp {
             let bg_canon = canonical.clone();
             let task = Task::perform(
                 async move {
-                    tokio::task::spawn_blocking(move || {
+                    crate::platform::run_blocking(move || {
                         group_prose_mentions_by_block(find_entity_prose_mentions(
                             &bg_snap, &bg_canon,
                         ))

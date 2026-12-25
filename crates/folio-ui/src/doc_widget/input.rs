@@ -101,7 +101,7 @@ impl<Message> DocumentWidget<Message> {
                         bounds: ctx.bounds,
                         view: &self.view,
                         is_focused: self.is_effectively_focused(ctx.state),
-                        now: std::time::Instant::now(),
+                        now: crate::platform::Instant::now(),
                     },
                 );
                 if let Some(focus) = out.pending_focus {

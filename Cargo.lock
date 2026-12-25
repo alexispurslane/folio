@@ -1481,6 +1481,7 @@ name = "folio-ui"
 version = "0.7.0"
 dependencies = [
  "arc-swap",
+ "base64 0.22.1",
  "bytemuck",
  "chrono",
  "crossbeam-channel",
@@ -1495,7 +1496,9 @@ dependencies = [
  "iced_test",
  "iced_tiny_skia",
  "iced_wgpu",
+ "iced_winit",
  "image",
+ "js-sys",
  "naga",
  "notify",
  "nucleo-matcher",
@@ -1509,6 +1512,10 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wasmtimer",
+ "web-sys",
  "zeno",
 ]
 
@@ -6360,6 +6367,7 @@ dependencies = [
  "thiserror 2.0.21",
  "wgpu-core-deps-apple",
  "wgpu-core-deps-emscripten",
+ "wgpu-core-deps-wasm",
  "wgpu-core-deps-windows-linux-android",
  "wgpu-hal",
  "wgpu-types",
@@ -6379,6 +6387,15 @@ name = "wgpu-core-deps-emscripten"
 version = "27.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b06ac3444a95b0813ecfd81ddb2774b66220b264b3e2031152a4a29fda4da6b5"
+dependencies = [
+ "wgpu-hal",
+]
+
+[[package]]
+name = "wgpu-core-deps-wasm"
+version = "27.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b1027dcf3b027a877e44819df7ceb0e2e98578830f8cd34cd6c3c7c2a7a50b7"
 dependencies = [
  "wgpu-hal",
 ]

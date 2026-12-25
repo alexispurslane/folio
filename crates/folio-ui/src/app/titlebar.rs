@@ -32,7 +32,7 @@ impl FolioApp {
         // or sibling overlays never shifts Iced `Tree` indices and resets focused modal inputs.
         let layers = stack![
             base,
-            if !self.chrome.window_maximized {
+            if !self.chrome.window_maximized && !crate::platform::is_web_platform() {
                 self.view_window_resize_handles()
             } else {
                 empty_slot()
@@ -216,11 +216,12 @@ impl FolioApp {
             root_col = root_col.push(self.view_status_hud(desk_bg));
         }
         let outer_radius = self.window_outer_radius();
-        let outer_border_width = if self.chrome.window_maximized {
-            0.0
-        } else {
-            1.0
-        };
+        let outer_border_width =
+            if self.chrome.window_maximized || crate::platform::is_web_platform() {
+                0.0
+            } else {
+                1.0
+            };
 
         container(root_col)
             .width(Length::Fill)
@@ -349,6 +350,12 @@ impl FolioApp {
     }
 
     pub(super) fn view_window_controls(&self) -> Element<'_, Message> {
+        if crate::platform::is_web_platform() {
+            return space::horizontal()
+                .width(Length::Shrink)
+                .height(Length::Shrink)
+                .into();
+        }
         let p = self.settings.theme.palette();
         let veil = self.motion.focus_veil.value();
         let icon_col = kit::rgba_alpha(p.muted_ink, veil);
@@ -563,20 +570,22 @@ impl FolioApp {
         ));
 
         if !self.settings.panels.right_panel_open {
-            bar = bar
-                .push(kit::with_id(
-                    "titlebar-toggle-right-panel",
-                    button(icons::icon_svg(
-                        icons::PANEL_RIGHT_SVG,
-                        16.0,
-                        kit::rgba_alpha(p.muted_ink, veil),
-                    ))
-                    .padding([6, 7])
-                    .style(move |_, status| kit::chrome_toggle_style(false, status, p))
-                    .on_press(Message::ToggleRightPanel),
+            bar = bar.push(kit::with_id(
+                "titlebar-toggle-right-panel",
+                button(icons::icon_svg(
+                    icons::PANEL_RIGHT_SVG,
+                    16.0,
+                    kit::rgba_alpha(p.muted_ink, veil),
                 ))
-                .push(space::horizontal().width(Length::Fixed(4.0)))
-                .push(self.view_window_controls());
+                .padding([6, 7])
+                .style(move |_, status| kit::chrome_toggle_style(false, status, p))
+                .on_press(Message::ToggleRightPanel),
+            ));
+            if !crate::platform::is_web_platform() {
+                bar = bar
+                    .push(space::horizontal().width(Length::Fixed(4.0)))
+                    .push(self.view_window_controls());
+            }
         }
         bar
     }

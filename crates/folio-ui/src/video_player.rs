@@ -6,16 +6,24 @@
 
 use std::borrow::Cow;
 use iced::widget::image;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::Read;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
 use std::process::{Child, Command, Stdio};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread::{self, JoinHandle};
 
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_DECODE_WIDTH: u32 = 960;
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_DECODE_HEIGHT: u32 = 540;
 const DEFAULT_FPS: f64 = 24.0;
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_PLAYBACK_FPS: f64 = 30.0;
 
 /// Metadata extracted from `ffprobe` for one video file.
@@ -149,6 +157,13 @@ pub fn safe_ffmpeg_input_path(path: &Path) -> Cow<'_, Path> {
 }
 
 /// Probes `path` with `ffprobe` and decodes its first frame into a poster `image::Handle`.
+#[cfg(target_arch = "wasm32")]
+pub fn probe_and_decode_poster(_path: &Path) -> Result<LoadedVideo, String> {
+    Err("Embedded FFmpeg video decoding is unavailable in WebAssembly builds".to_owned())
+}
+
+/// Probes `path` with `ffprobe` and decodes its first frame into a poster `image::Handle`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn probe_and_decode_poster(path: &Path) -> Result<LoadedVideo, String> {
     let safe_path = safe_ffmpeg_input_path(path);
     let probe = Command::new("ffprobe")
@@ -187,6 +202,7 @@ pub fn probe_and_decode_poster(path: &Path) -> Result<LoadedVideo, String> {
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn decode_single_frame_rgba(
     path: &Path,
     position_secs: f64,
@@ -223,6 +239,7 @@ fn decode_single_frame_rgba(
     Ok(output.stdout[..expected].to_vec())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn decode_single_frame_handle(
     path: &Path,
     position_secs: f64,
@@ -234,6 +251,7 @@ fn decode_single_frame_handle(
 }
 
 #[derive(Default)]
+#[cfg(not(target_arch = "wasm32"))]
 struct StreamShared {
     latest_rgba: Option<Vec<u8>>,
     recycle_rgba: Option<Vec<u8>>,
@@ -242,6 +260,7 @@ struct StreamShared {
     error: Option<String>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct ActiveStream {
     stop: Arc<AtomicBool>,
     shared: Arc<Mutex<StreamShared>>,
@@ -250,6 +269,7 @@ struct ActiveStream {
     worker: Option<JoinHandle<()>>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl ActiveStream {
     fn stop_and_cleanup(&mut self) {
         self.stop.store(true, Ordering::Release);
@@ -279,18 +299,100 @@ impl ActiveStream {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for ActiveStream {
     fn drop(&mut self) {
         self.stop_and_cleanup();
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct PendingPausedSeek {
     seq: u64,
     rgba: Vec<u8>,
 }
 
+/// Interactive playback session for one embedded Video block (unsupported stub on `wasm32`).
+#[cfg(target_arch = "wasm32")]
+pub struct VideoPlaybackSession {
+    path: PathBuf,
+    meta: VideoMetadata,
+    poster: image::Handle,
+    muted: bool,
+    last_error: Option<String>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl VideoPlaybackSession {
+    pub fn from_loaded(loaded: &LoadedVideo) -> Self {
+        Self {
+            path: loaded.path.clone(),
+            meta: loaded.meta,
+            poster: loaded.poster.clone(),
+            muted: false,
+            last_error: Some("Video playback requires desktop FFmpeg".to_owned()),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn is_playing(&self) -> bool {
+        false
+    }
+
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    pub fn has_pending_seek(&self) -> bool {
+        false
+    }
+
+    pub fn needs_tick(&self) -> bool {
+        false
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.muted
+    }
+
+    pub fn position_secs(&self) -> f64 {
+        0.0
+    }
+
+    pub fn duration_secs(&self) -> f64 {
+        self.meta.duration_secs
+    }
+
+    pub fn current_frame(&self) -> &image::Handle {
+        &self.poster
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+    }
+
+    pub fn toggle_mute(&mut self) {
+        self.muted = !self.muted;
+    }
+
+    pub fn play(&mut self) {}
+
+    pub fn pause(&mut self) {}
+
+    pub fn toggle_play(&mut self) {}
+
+    pub fn seek(&mut self, _target_secs: f64) {}
+
+    pub fn poll_latest_frame(&mut self) -> bool {
+        false
+    }
+}
+
 /// Interactive playback session for one embedded Video block.
+#[cfg(not(target_arch = "wasm32"))]
 pub struct VideoPlaybackSession {
     path: PathBuf,
     meta: VideoMetadata,
@@ -308,6 +410,7 @@ pub struct VideoPlaybackSession {
     pending_seek: Arc<Mutex<Option<PendingPausedSeek>>>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl VideoPlaybackSession {
     pub fn from_loaded(loaded: &LoadedVideo) -> Self {
         Self {
@@ -598,6 +701,7 @@ impl VideoPlaybackSession {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct DecodeJob {
     path: PathBuf,
     start_secs: f64,
@@ -606,6 +710,7 @@ struct DecodeJob {
     playback_fps: f64,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn run_video_decode_loop(
     job: &DecodeJob,
     stop: &AtomicBool,

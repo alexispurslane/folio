@@ -18,7 +18,13 @@ use folio_core::{
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+#[cfg(target_arch = "wasm32")]
+use std::sync::atomic::AtomicBool;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Condvar, Mutex};
+#[cfg(target_arch = "wasm32")]
+use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread::{self, JoinHandle};
 
 /// Maximum file size read from disk for a single transcluded Markdown target (32 MiB).
@@ -94,8 +100,16 @@ impl Mailbox {
 
 /// Pure in-memory `DocIndexSubscriber` streaming live open-target edits into referencing parents.
 pub struct TransclusionSyncWorker {
+    #[cfg(not(target_arch = "wasm32"))]
     mailbox: Arc<(Mutex<Mailbox>, Condvar)>,
+    #[cfg(not(target_arch = "wasm32"))]
     handle: Option<JoinHandle<()>>,
+    #[cfg(target_arch = "wasm32")]
+    mailbox: Arc<Mutex<Mailbox>>,
+    #[cfg(target_arch = "wasm32")]
+    loop_state: Arc<Mutex<SyncLoopState>>,
+    #[cfg(target_arch = "wasm32")]
+    pump_scheduled: Arc<AtomicBool>,
     submitted_seq: Arc<AtomicU64>,
     completed_seq: Arc<AtomicU64>,
     active_parent_count: Arc<AtomicUsize>,
@@ -105,43 +119,91 @@ pub struct TransclusionSyncWorker {
 pub type TransclusionWorker = TransclusionSyncWorker;
 
 impl TransclusionSyncWorker {
-    /// Spawns one persistent `"folio-transclusion-sync"` background thread delivering persistent
-    /// `TreeWriteback`s into `writeback_tx`.
+    /// Spawns one persistent `"folio-transclusion-sync"` background thread on native targets, or
+    /// initializes a coalesced microtask worker on `wasm32`.
     pub fn spawn(writeback_tx: WritebackSender) -> Self {
-        let mailbox = Arc::new((Mutex::new(Mailbox::default()), Condvar::new()));
         let submitted_seq = Arc::new(AtomicU64::new(0));
         let completed_seq = Arc::new(AtomicU64::new(0));
         let active_parent_count = Arc::new(AtomicUsize::new(0));
 
-        let worker_mailbox = Arc::clone(&mailbox);
-        let worker_completed = Arc::clone(&completed_seq);
-        let worker_parents = Arc::clone(&active_parent_count);
-        let handle = thread::Builder::new()
-            .name("folio-transclusion-sync".to_owned())
-            .spawn(move || {
-                let mut state = SyncLoopState::new(writeback_tx, worker_parents);
-                state.run(&worker_mailbox, &worker_completed);
-            })
-            .ok();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mailbox = Arc::new((Mutex::new(Mailbox::default()), Condvar::new()));
+            let worker_mailbox = Arc::clone(&mailbox);
+            let worker_completed = Arc::clone(&completed_seq);
+            let worker_parents = Arc::clone(&active_parent_count);
+            let handle = thread::Builder::new()
+                .name("folio-transclusion-sync".to_owned())
+                .spawn(move || {
+                    let mut state = SyncLoopState::new(writeback_tx, worker_parents);
+                    state.run(&worker_mailbox, &worker_completed);
+                })
+                .ok();
 
-        Self {
-            mailbox,
-            handle,
-            submitted_seq,
-            completed_seq,
-            active_parent_count,
+            Self {
+                mailbox,
+                handle,
+                submitted_seq,
+                completed_seq,
+                active_parent_count,
+            }
         }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mailbox = Arc::new(Mutex::new(Mailbox::default()));
+            let loop_state = Arc::new(Mutex::new(SyncLoopState::new(
+                writeback_tx,
+                Arc::clone(&active_parent_count),
+            )));
+            Self {
+                mailbox,
+                loop_state,
+                pump_scheduled: Arc::new(AtomicBool::new(false)),
+                submitted_seq,
+                completed_seq,
+                active_parent_count,
+            }
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn schedule_wasm_pump(&self) {
+        if self.pump_scheduled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let mailbox = Arc::clone(&self.mailbox);
+        let state = Arc::clone(&self.loop_state);
+        let completed = Arc::clone(&self.completed_seq);
+        let scheduled = Arc::clone(&self.pump_scheduled);
+        wasm_bindgen_futures::spawn_local(async move {
+            drain_wasm_transclusion_queue(mailbox, state, completed, scheduled);
+        });
     }
 
     fn enqueue_control(&self, cmd: ControlCmd) -> u64 {
         let seq = self.submitted_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let (lock, cvar) = &*self.mailbox;
-        if let Ok(mut guard) = lock.lock() {
-            if guard.closed {
-                self.completed_seq.store(seq, Ordering::Release);
-            } else {
-                guard.controls.push_back((seq, cmd));
-                cvar.notify_one();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (lock, cvar) = &*self.mailbox;
+            if let Ok(mut guard) = lock.lock() {
+                if guard.closed {
+                    self.completed_seq.store(seq, Ordering::Release);
+                } else {
+                    guard.controls.push_back((seq, cmd));
+                    cvar.notify_one();
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Ok(mut guard) = self.mailbox.lock() {
+                if guard.closed {
+                    self.completed_seq.store(seq, Ordering::Release);
+                } else {
+                    guard.controls.push_back((seq, cmd));
+                    drop(guard);
+                    self.schedule_wasm_pump();
+                }
             }
         }
         seq
@@ -182,7 +244,10 @@ impl DocIndexSubscriber for TransclusionSyncWorker {
             return;
         }
         let seq = self.submitted_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        #[cfg(not(target_arch = "wasm32"))]
         let (lock, cvar) = &*self.mailbox;
+        #[cfg(target_arch = "wasm32")]
+        let lock = &*self.mailbox;
         let Ok(mut guard) = lock.lock() else {
             self.completed_seq.store(seq, Ordering::Release);
             return;
@@ -216,23 +281,77 @@ impl DocIndexSubscriber for TransclusionSyncWorker {
         if is_new {
             guard.doc_order.push_back(event.doc_id);
         }
+        #[cfg(not(target_arch = "wasm32"))]
         cvar.notify_one();
+        #[cfg(target_arch = "wasm32")]
+        {
+            drop(guard);
+            self.schedule_wasm_pump();
+        }
     }
 }
 
 impl Drop for TransclusionSyncWorker {
     fn drop(&mut self) {
-        let (lock, cvar) = &*self.mailbox;
-        if let Ok(mut guard) = lock.lock() {
-            guard.closed = true;
-            cvar.notify_all();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (lock, cvar) = &*self.mailbox;
+            if let Ok(mut guard) = lock.lock() {
+                guard.closed = true;
+                cvar.notify_all();
+            }
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
         }
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+        #[cfg(target_arch = "wasm32")]
+        if let Ok(mut guard) = self.mailbox.lock() {
+            guard.closed = true;
         }
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+fn pop_mailbox_nonblocking(mailbox: &Mutex<Mailbox>) -> Option<WorkItem> {
+    let mut guard = mailbox.lock().ok()?;
+    (!guard.closed).then(|| guard.pop_next()).flatten()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn drain_wasm_transclusion_queue(
+    mailbox: Arc<Mutex<Mailbox>>,
+    state: Arc<Mutex<SyncLoopState>>,
+    completed: Arc<AtomicU64>,
+    scheduled: Arc<AtomicBool>,
+) {
+    let mut max_completed = completed.load(Ordering::Acquire);
+    loop {
+        if let Some(item) = pop_mailbox_nonblocking(&mailbox) {
+            let item_seq = state.lock().map_or(0, |mut st| st.process_item(item));
+            max_completed = max_completed.max(item_seq);
+            let safe_completed = mailbox
+                .lock()
+                .ok()
+                .and_then(|g| g.min_pending_seq())
+                .map_or(max_completed, |min_pending| {
+                    max_completed.min(min_pending.saturating_sub(1))
+                });
+            completed.store(safe_completed, Ordering::Release);
+            continue;
+        }
+        scheduled.store(false, Ordering::Release);
+        let has_more = mailbox
+            .lock()
+            .ok()
+            .is_some_and(|g| !g.closed && g.min_pending_seq().is_some());
+        if has_more && !scheduled.swap(true, Ordering::AcqRel) {
+            continue;
+        }
+        break;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn wait_next_work_item(mailbox: &(Mutex<Mailbox>, Condvar)) -> Option<WorkItem> {
     let (lock, cvar) = mailbox;
     let mut guard = lock.lock().ok()?;
@@ -272,20 +391,25 @@ impl SyncLoopState {
         }
     }
 
+    fn process_item(&mut self, item: WorkItem) -> u64 {
+        match item {
+            WorkItem::Control(seq, cmd) => {
+                self.handle_control(cmd);
+                seq
+            }
+            WorkItem::DocEvent(ev) => {
+                self.handle_doc_event(ev.doc_id, &ev.snapshot, ev.origin);
+                ev.seq
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn run(&mut self, mailbox: &(Mutex<Mailbox>, Condvar), completed_seq: &AtomicU64) {
         let (lock, _) = mailbox;
         let mut max_completed = 0u64;
         while let Some(item) = wait_next_work_item(mailbox) {
-            let item_seq = match item {
-                WorkItem::Control(seq, cmd) => {
-                    self.handle_control(cmd);
-                    seq
-                }
-                WorkItem::DocEvent(ev) => {
-                    self.handle_doc_event(ev.doc_id, &ev.snapshot, ev.origin);
-                    ev.seq
-                }
-            };
+            let item_seq = self.process_item(item);
             max_completed = max_completed.max(item_seq);
             let safe_completed = lock
                 .lock()

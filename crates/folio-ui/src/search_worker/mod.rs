@@ -24,6 +24,7 @@ mod mailbox;
 pub use cache::*;
 use mailbox::SearchMailbox;
 
+use crate::platform::{Duration, Instant};
 use folio_core::{
     BlockEvalCache, BlockEvalPool, BlockKindMask, CompiledSearchPattern, ComposedBlockDelta,
     DocIndexSubscriber, DocumentEvent, DocumentSnapshot, EvalCancelToken, SearchIgnoreSet,
@@ -31,10 +32,12 @@ use folio_core::{
 };
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+#[cfg(target_arch = "wasm32")]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
 
 /// Documents at or below this block count complete synchronously in Phase 1 with zero frame delay.
 pub const SYNC_SEARCH_BLOCK_THRESHOLD: usize = 512;
@@ -139,7 +142,10 @@ pub struct SearchWorker {
     completed_replace_id: Arc<AtomicU64>,
     idle_notify: Arc<(Mutex<()>, Condvar)>,
     on_published: Arc<RwLock<Option<SearchPublishedCallback>>>,
+    #[cfg(not(target_arch = "wasm32"))]
     _handle: Option<JoinHandle<()>>,
+    #[cfg(target_arch = "wasm32")]
+    pump_scheduled: Arc<AtomicBool>,
 }
 
 impl SearchWorker {
@@ -154,15 +160,18 @@ impl SearchWorker {
         ));
         let on_published: Arc<RwLock<Option<SearchPublishedCallback>>> =
             Arc::new(RwLock::new(None));
-        let worker_loop = SearchWorkerLoop {
-            mailbox: Arc::clone(&mailbox),
-            cache: Arc::clone(&cache),
-            on_published: Arc::clone(&on_published),
+        #[cfg(not(target_arch = "wasm32"))]
+        let handle = {
+            let worker_loop = SearchWorkerLoop {
+                mailbox: Arc::clone(&mailbox),
+                cache: Arc::clone(&cache),
+                on_published: Arc::clone(&on_published),
+            };
+            thread::Builder::new()
+                .name("folio-search".into())
+                .spawn(move || worker_loop.run())
+                .expect("failed to spawn search worker")
         };
-        let handle = thread::Builder::new()
-            .name("folio-search".into())
-            .spawn(move || worker_loop.run())
-            .expect("failed to spawn search worker");
 
         Self {
             mailbox,
@@ -177,14 +186,35 @@ impl SearchWorker {
             completed_replace_id,
             idle_notify,
             on_published,
+            #[cfg(not(target_arch = "wasm32"))]
             _handle: Some(handle),
+            #[cfg(target_arch = "wasm32")]
+            pump_scheduled: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn schedule_wasm_pump(&self) {
+        if self.pump_scheduled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let worker_loop = SearchWorkerLoop {
+            mailbox: Arc::clone(&self.mailbox),
+            cache: Arc::clone(&self.cache),
+            on_published: Arc::clone(&self.on_published),
+        };
+        let scheduled = Arc::clone(&self.pump_scheduled);
+        wasm_bindgen_futures::spawn_local(async move {
+            drain_wasm_search_queue(worker_loop, scheduled);
+        });
     }
 
     fn enqueue_scan_command(&self, seq: u64, cmd: WorkerCommand) {
         let _guard = self.submit_lock.lock().expect("search submit lock");
         self.submitted_scan_seq.fetch_max(seq, Ordering::AcqRel);
         self.mailbox.push(cmd);
+        #[cfg(target_arch = "wasm32")]
+        self.schedule_wasm_pump();
     }
 
     fn enqueue_replace_command(&self, job_id: u64, cmd: WorkerCommand) {
@@ -192,6 +222,8 @@ impl SearchWorker {
         self.submitted_replace_id
             .fetch_max(job_id, Ordering::AcqRel);
         self.mailbox.push(cmd);
+        #[cfg(target_arch = "wasm32")]
+        self.schedule_wasm_pump();
     }
 
     /// Registers a push callback fired with the new `revision` right after `SharedSearchCache`
@@ -703,6 +735,7 @@ impl Drop for SearchWorker {
         self.cache.latest_search_seq.fetch_add(1, Ordering::AcqRel);
         self.cache.cancel_replace_all();
         self.mailbox.close();
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(handle) = self._handle.take() {
             let _ = handle.join();
         }
@@ -761,6 +794,21 @@ impl ScanOrWarm {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+fn drain_wasm_search_queue(worker_loop: SearchWorkerLoop, scheduled: Arc<AtomicBool>) {
+    loop {
+        if let Some(cmd) = worker_loop.mailbox.try_take_next() {
+            worker_loop.run_command(cmd);
+            continue;
+        }
+        scheduled.store(false, Ordering::Release);
+        if worker_loop.mailbox.has_pending() && !scheduled.swap(true, Ordering::AcqRel) {
+            continue;
+        }
+        break;
+    }
+}
+
 struct SearchWorkerLoop {
     mailbox: Arc<SearchMailbox>,
     cache: Arc<SharedSearchCache>,
@@ -768,30 +816,35 @@ struct SearchWorkerLoop {
 }
 
 impl SearchWorkerLoop {
+    #[cfg(not(target_arch = "wasm32"))]
     fn run(self) {
         while let Some(cmd) = self.mailbox.take_next() {
-            match cmd {
-                WorkerCommand::Scan(job) => {
-                    let seq = job.seq;
-                    let outcome = catch_unwind(AssertUnwindSafe(|| self.run_scan_job(*job)));
-                    if outcome.is_err() {
-                        self.mailbox.mark_scan_completed(seq);
-                    }
+            self.run_command(cmd);
+        }
+    }
+
+    fn run_command(&self, cmd: WorkerCommand) {
+        match cmd {
+            WorkerCommand::Scan(job) => {
+                let seq = job.seq;
+                let outcome = catch_unwind(AssertUnwindSafe(|| self.run_scan_job(*job)));
+                if outcome.is_err() {
+                    self.mailbox.mark_scan_completed(seq);
                 }
-                WorkerCommand::WarmReplacements(job) => {
-                    let seq = job.seq;
-                    let outcome =
-                        catch_unwind(AssertUnwindSafe(|| self.run_warm_replacements(*job)));
-                    if outcome.is_err() {
-                        self.mailbox.mark_scan_completed(seq);
-                    }
+            }
+            WorkerCommand::WarmReplacements(job) => {
+                let seq = job.seq;
+                let outcome =
+                    catch_unwind(AssertUnwindSafe(|| self.run_warm_replacements(*job)));
+                if outcome.is_err() {
+                    self.mailbox.mark_scan_completed(seq);
                 }
-                WorkerCommand::ReplaceAll(job) => {
-                    let job_id = job.job_id;
-                    let outcome = catch_unwind(AssertUnwindSafe(|| self.run_replace_all(*job)));
-                    if outcome.is_err() {
-                        self.mailbox.mark_replace_completed(job_id);
-                    }
+            }
+            WorkerCommand::ReplaceAll(job) => {
+                let job_id = job.job_id;
+                let outcome = catch_unwind(AssertUnwindSafe(|| self.run_replace_all(*job)));
+                if outcome.is_err() {
+                    self.mailbox.mark_replace_completed(job_id);
                 }
             }
         }

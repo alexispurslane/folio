@@ -2,6 +2,7 @@
 
 use super::autosave_ops::LoadedPathDocument;
 use super::citations_ops::StoreWriteOp;
+#[cfg(not(target_arch = "wasm32"))]
 use super::doc_export::strip_document_extension;
 use super::{
     ActiveOverlay, ExportFormat, FolioApp, KillRingPickerState, LeftDrawer, Message, OpenDocument,
@@ -24,7 +25,6 @@ use iced::Task;
 use iced::clipboard;
 use iced::widget::{Id, operation};
 use std::collections::HashSet;
-use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -39,6 +39,7 @@ pub(super) struct AsyncLoadedDocument {
     pub(super) sidecar: folio_core::DocumentSidecar,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn pick_open_document_path() -> Option<PathBuf> {
     rfd::FileDialog::new()
         .add_filter(
@@ -53,6 +54,7 @@ pub(super) fn pick_open_document_path() -> Option<PathBuf> {
         .pick_file()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn pick_import_script_path(label: &str, extensions: &[&str]) -> Option<PathBuf> {
     rfd::FileDialog::new()
         .add_filter(label, extensions)
@@ -455,11 +457,7 @@ impl FolioApp {
         match command {
             EditorCommand::SaveFile => self.save_active_document(false),
             EditorCommand::SaveFileAs => self.save_active_document(true),
-            EditorCommand::OpenFile => {
-                if let Some(path) = pick_open_document_path() {
-                    return self.open_path_in_pane(pid, path);
-                }
-            }
+            EditorCommand::OpenFile => return self.open_file_dialog_action(),
             EditorCommand::NewTab => return self.dispatch_update(Message::NewTabInPane(pid)),
             EditorCommand::SplitPaneBelow => {
                 self.split_pane_sharing_active_doc(pid, SplitAxis::Horizontal);
@@ -605,7 +603,7 @@ impl FolioApp {
             return self.focus_editor();
         }
         let now_ms = self.now_ms();
-        if fs::metadata(&path).is_ok_and(|m| m.len() > ASYNC_OPEN_FILE_BYTES) {
+        if crate::platform::file_byte_len(&path).is_some_and(|len| len > ASYNC_OPEN_FILE_BYTES) {
             if !self.media.file_loading.insert(path.clone()) {
                 return Task::none();
             }
@@ -619,25 +617,21 @@ impl FolioApp {
             let sidecar_dir = self.sidecar_dir.clone();
             let bg_path = path.clone();
             let tx = self.worker_events_tx.clone();
-            if std::thread::Builder::new()
-                .name("folio-file-open".into())
-                .spawn(move || {
-                    let result = super::autosave_ops::load_path_with_autosave_recovery(
-                        &bg_path,
-                        &autosave_dir,
-                        now_ms,
-                    )
-                    .map(|loaded| attach_loaded_sidecar(loaded, &sidecar_dir));
-                    let _ = tx.send(WorkerEvent::DocumentLoaded {
-                        pane_id: pane_id.0,
-                        path: bg_path,
-                        payload: super::worker_events::LoadedFilePayload(Arc::new(Mutex::new(
-                            Some(result),
-                        ))),
-                    });
-                })
-                .is_err()
-            {
+            if !crate::platform::spawn_bg_unit("folio-file-open", move || {
+                let result = super::autosave_ops::load_path_with_autosave_recovery(
+                    &bg_path,
+                    &autosave_dir,
+                    now_ms,
+                )
+                .map(|loaded| attach_loaded_sidecar(loaded, &sidecar_dir));
+                let _ = tx.send(WorkerEvent::DocumentLoaded {
+                    pane_id: pane_id.0,
+                    path: bg_path,
+                    payload: super::worker_events::LoadedFilePayload(Arc::new(Mutex::new(Some(
+                        result,
+                    )))),
+                });
+            }) {
                 self.media.file_loading.remove(&path);
             }
             return Task::none();
@@ -692,7 +686,7 @@ impl FolioApp {
         }
     }
 
-    fn finish_open_loaded_document(
+    pub(super) fn finish_open_loaded_document(
         &mut self,
         pane_id: PaneId,
         path: PathBuf,
@@ -1045,32 +1039,55 @@ impl FolioApp {
         }
     }
 
-    pub(super) fn save_active_document(&mut self, force_dialog: bool) {
-        let Some(doc_id) = self.active_doc_id() else {
-            return;
-        };
-        self.ensure_citations_formatted_sync(doc_id);
+    #[cfg(not(target_arch = "wasm32"))]
+    fn resolve_native_save_path(&self, doc_id: DocId, force_dialog: bool) -> Option<PathBuf> {
+        let open = self.documents.get(&doc_id)?;
+        if !force_dialog && let Some(ref p) = open.path {
+            return Some(p.clone());
+        }
+        let mut dialog = rfd::FileDialog::new()
+            .set_file_name(&open.title)
+            .add_filter("Markdown", &["md", "markdown"]);
+        if let Some(parent) = open.path.as_ref().and_then(|p| p.parent()) {
+            dialog = dialog.set_directory(parent);
+        }
+        dialog.save_file()
+    }
 
-        let target_path = {
-            let Some(open) = self.documents.get(&doc_id) else {
+    pub(super) fn save_active_document(&mut self, force_dialog: bool) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            match self.save_active_document_to_vfs(folio_core::vfs::global_wasm_vfs()) {
+                Ok((path, bytes)) => {
+                    if force_dialog {
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("Untitled.md")
+                            .to_owned();
+                        crate::platform::trigger_save_or_export_bytes(
+                            name,
+                            "text/markdown;charset=utf-8".to_owned(),
+                            bytes,
+                        );
+                    }
+                }
+                Err(err) => {
+                    self.status_toast = format!("Save failed: {err}");
+                }
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(doc_id) = self.active_doc_id() else {
                 return;
             };
-            if !force_dialog && let Some(ref p) = open.path {
-                Some(p.clone())
-            } else {
-                let mut dialog = rfd::FileDialog::new()
-                    .set_file_name(&open.title)
-                    .add_filter("Markdown", &["md", "markdown"]);
-                if let Some(parent) = open.path.as_ref().and_then(|p| p.parent()) {
-                    dialog = dialog.set_directory(parent);
-                }
-                dialog.save_file()
-            }
-        };
-        let Some(path) = target_path else {
-            return;
-        };
-        let _ = self.write_document_to_path(doc_id, path);
+            self.ensure_citations_formatted_sync(doc_id);
+            let Some(path) = self.resolve_native_save_path(doc_id, force_dialog) else {
+                return;
+            };
+            let _ = self.write_document_to_path(doc_id, path);
+        }
     }
 
     pub(super) fn write_document_to_path(
@@ -1078,14 +1095,33 @@ impl FolioApp {
         doc_id: DocId,
         path: PathBuf,
     ) -> Result<(), String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.write_document_to_store(doc_id, path, &folio_core::vfs::NativeFs)
+                .map(|_| ())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.write_document_to_store(doc_id, path, folio_core::vfs::global_wasm_vfs())
+                .map(|_| ())
+        }
+    }
+
+    pub(super) fn write_document_to_store<S: folio_core::vfs::ByteStore>(
+        &mut self,
+        doc_id: DocId,
+        path: PathBuf,
+        store: &S,
+    ) -> Result<Vec<u8>, String> {
         let content = self
             .documents
             .get(&doc_id)
             .map(|open| open.doc.read(DocumentBuffer::to_markdown))
             .unwrap_or_default();
+        let bytes = content.into_bytes();
         let old_key = self.document_key_for_doc(doc_id);
         let mtime = self.mtime_override();
-        let write_result = folio_core::atomic_write_bytes(&path, content.as_bytes(), mtime);
+        let write_result = folio_core::atomic_write_bytes_in(store, &path, &bytes, mtime);
         match write_result {
             Ok(()) => {
                 self.detach_other_open_docs_at_path(doc_id, &path);
@@ -1103,12 +1139,7 @@ impl FolioApp {
                             placement: open.placement,
                         })
                 });
-                self.on_document_saved_for_autosave(
-                    doc_id,
-                    old_key,
-                    &path,
-                    content.as_bytes(),
-                );
+                self.on_document_saved_for_autosave(doc_id, old_key, &path, &bytes);
                 self.register_doc_citation_meta(doc_id);
                 if let Some(cfg) = custom_cite_cfg {
                     self.settings.document_citations.insert(path.clone(), cfg);
@@ -1120,10 +1151,10 @@ impl FolioApp {
                 );
                 self.record_recent_file(path.clone());
                 self.save_dirty_transclusions_for_parent(doc_id);
-                self.record_saved_path_for_sync(&path, content.as_bytes());
+                self.record_saved_path_for_sync(&path, &bytes);
                 self.force_sync_doc_subscriptions(doc_id);
                 self.status_toast = format!("Saved {}", path.display());
-                Ok(())
+                Ok(bytes)
             }
             Err(err) => {
                 self.status_toast = format!("Save failed: {err}");
@@ -1133,22 +1164,41 @@ impl FolioApp {
     }
 
     pub(super) fn export_active(&mut self, fmt: ExportFormat) {
-        let Some(doc_id) = self.active_doc_id() else {
-            return;
-        };
-        let Some(doc) = self.documents.get(&doc_id) else {
-            return;
-        };
-        let stem = strip_document_extension(&doc.title);
-        let default_name = format!("{stem}.{}", fmt.ext);
-        let Some(path) = rfd::FileDialog::new()
-            .set_file_name(&default_name)
-            .add_filter(fmt.label, &[fmt.ext])
-            .save_file()
-        else {
-            return;
-        };
-        let _ = self.export_active_document_to_path(fmt.ext, &path);
+        #[cfg(target_arch = "wasm32")]
+        {
+            match self.serialize_active_document_export(fmt.ext) {
+                Ok((suggested, mime, bytes)) => {
+                    crate::platform::trigger_save_or_export_bytes(
+                        suggested.clone(),
+                        mime.to_owned(),
+                        bytes,
+                    );
+                    self.status_toast = format!("Exported {} ({suggested})", fmt.label);
+                }
+                Err(err) => {
+                    self.status_toast = format!("Export failed: {err}");
+                }
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(doc_id) = self.active_doc_id() else {
+                return;
+            };
+            let Some(doc) = self.documents.get(&doc_id) else {
+                return;
+            };
+            let stem = strip_document_extension(&doc.title);
+            let default_name = format!("{stem}.{}", fmt.ext);
+            let Some(path) = rfd::FileDialog::new()
+                .set_file_name(&default_name)
+                .add_filter(fmt.label, &[fmt.ext])
+                .save_file()
+            else {
+                return;
+            };
+            let _ = self.export_active_document_to_path(fmt.ext, &path);
+        }
     }
 
     pub(super) fn mark_document_dirty(&mut self, doc_id: DocId) {

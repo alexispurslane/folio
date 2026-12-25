@@ -1187,17 +1187,11 @@ fn map_global_wordstar_chord(
 }
 
 pub(super) fn open_url_in_browser(url: &str) {
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(url).spawn();
-    #[cfg(target_os = "linux")]
-    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    crate::platform::open_url_in_browser(url);
 }
 
 pub(super) fn open_path_in_file_manager(path: &Path) {
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(path).spawn();
-    #[cfg(target_os = "linux")]
-    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    crate::platform::open_path_in_file_manager(path);
 }
 
 pub(super) fn is_imported_screenplay_path(path: &Path) -> bool {

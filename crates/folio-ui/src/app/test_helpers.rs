@@ -24,7 +24,6 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::thread;
 
 impl FolioApp {
     /// Opens `path` as a new tab in the currently focused pane (headless helper matching File -> Open).
@@ -449,10 +448,10 @@ impl FolioApp {
         } else {
             30
         };
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
-        while std::time::Instant::now() < deadline {
+        let deadline = crate::platform::Instant::now() + crate::platform::Duration::from_secs(timeout_secs);
+        while crate::platform::Instant::now() < deadline {
             let mut spins = 0u32;
-            while std::time::Instant::now() < deadline {
+            while crate::platform::Instant::now() < deadline {
                 let busy = self.has_pending_background_workers()
                     || !self.media.image_loading.is_empty()
                     || !self.media.video_loading.is_empty()
@@ -461,18 +460,16 @@ impl FolioApp {
                 if !busy {
                     break;
                 }
-                if spins < 64 {
-                    spins += 1;
-                    thread::yield_now();
-                } else {
-                    thread::sleep(std::time::Duration::from_millis(1));
-                }
+                crate::platform::spin_or_sleep_1ms(&mut spins);
                 if !self.media.image_loading.is_empty()
                     || !self.media.video_loading.is_empty()
                     || !self.media.file_loading.is_empty()
                     || self.media.focus_filter_in_flight.is_some()
                 {
                     let _ = self.drain_worker_events_sync();
+                }
+                if crate::platform::is_web_platform() {
+                    break;
                 }
             }
             let drained = self.drain_worker_events_sync();
@@ -489,7 +486,7 @@ impl FolioApp {
                 return;
             }
             if drained == 0 && pending_writebacks && !pending_events {
-                thread::yield_now();
+                crate::platform::yield_now();
             }
         }
         panic!(

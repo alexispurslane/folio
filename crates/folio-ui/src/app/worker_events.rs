@@ -113,6 +113,9 @@ pub enum WorkerEvent {
     },
     SystemFontsReady,
     ExternalDiskConflict(Box<ExternalDiskConflictEvent>),
+    PlatformSurroundingEditsReady,
+    PlatformBackPressed,
+    ExternalBytesOpened { name: String, bytes: Vec<u8> },
 }
 
 /// Cloneable, `Hash`-stable handle to one `FolioApp`'s `WorkerEvent` receiver.
@@ -219,6 +222,8 @@ struct CoalesceSlots {
     cite_index_usages_idx: Option<usize>,
     system_fonts_idx: Option<usize>,
     disk_conflict_idx: HashMap<std::path::PathBuf, usize>,
+    surrounding_edits_idx: Option<usize>,
+    platform_back_idx: Option<usize>,
 }
 
 impl CoalesceSlots {
@@ -271,6 +276,19 @@ impl CoalesceSlots {
                 if self.system_fonts_idx.is_none() {
                     self.system_fonts_idx = Some(self.out.len());
                     self.out.push(Some(WorkerEvent::SystemFontsReady));
+                }
+            }
+            WorkerEvent::PlatformSurroundingEditsReady => {
+                if self.surrounding_edits_idx.is_none() {
+                    self.surrounding_edits_idx = Some(self.out.len());
+                    self.out
+                        .push(Some(WorkerEvent::PlatformSurroundingEditsReady));
+                }
+            }
+            WorkerEvent::PlatformBackPressed => {
+                if self.platform_back_idx.is_none() {
+                    self.platform_back_idx = Some(self.out.len());
+                    self.out.push(Some(WorkerEvent::PlatformBackPressed));
                 }
             }
             WorkerEvent::CitationsUpdated {
@@ -376,7 +394,8 @@ impl CoalesceSlots {
             | WorkerEvent::FrameGeometryReady(_)
             | WorkerEvent::PaneViewportSized { .. }
             | WorkerEvent::AutosaveCompleted { .. }
-            | WorkerEvent::ExternalDiskConflict(_)) => self.push_media_or_frame(ev),
+            | WorkerEvent::ExternalDiskConflict(_)
+            | WorkerEvent::ExternalBytesOpened { .. }) => self.push_media_or_frame(ev),
         }
     }
 

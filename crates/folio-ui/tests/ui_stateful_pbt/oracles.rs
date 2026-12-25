@@ -238,6 +238,7 @@ pub fn assert_app_matches_model(
     assert_screenplay_invariants_and_zero_prose_chrome(app, &snap, model, ctx);
     assert_command_palette_oracle_matches(app, model, ctx);
     assert_typewriter_suspension_invariant(app, ctx);
+    assert_platform_ime_and_back_invariants(app, &snap, ctx);
 
     if ctx.settled {
         assert_transclusion_oracle_matches(&snap, &expected_transclusions, model, ctx);
@@ -261,6 +262,33 @@ fn assert_typewriter_suspension_invariant(app: &FolioApp, ctx: &StepCheckCtx<'_,
         assert!(
             app.tab_models.values().all(|t| !t.typewriter_suspended),
             "step {} ({:?}): a tab is typewriter_suspended while settings.typewriter_scroll is false",
+            ctx.step_idx,
+            ctx.action
+        );
+    }
+}
+
+/// Platform surrounding-text IME and Back-target safety invariants derived from live app state.
+fn assert_platform_ime_and_back_invariants(
+    app: &FolioApp,
+    snap: &FolioUiSnapshot,
+    ctx: &StepCheckCtx<'_, '_>,
+) {
+    let modal_open = snap.overlays.settings_open
+        || snap.overlays.file_menu_open
+        || app.is_confirm_convert_to_metadata_open();
+    if modal_open {
+        assert!(
+            app.platform_surrounding_text().is_none(),
+            "step {} ({:?}): platform_surrounding_text must be None while a modal/menu blocks editor keyboard",
+            ctx.step_idx,
+            ctx.action
+        );
+    }
+    if modal_open || snap.panels.outline_open || snap.panels.right_panel_open {
+        assert!(
+            app.has_platform_back_target(),
+            "step {} ({:?}): has_platform_back_target must be true while an overlay or sidebar drawer is open",
             ctx.step_idx,
             ctx.action
         );

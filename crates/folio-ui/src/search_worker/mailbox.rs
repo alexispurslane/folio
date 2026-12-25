@@ -99,26 +99,49 @@ impl SearchMailbox {
         *pending = Some(next);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn take_next(&self) -> Option<WorkerCommand> {
         let mut inner = self.inner.lock().expect("search mailbox lock");
         loop {
             if inner.closed {
                 return None;
             }
-            // Prefer running pending_scan first so Scan completes (`scanning = false`) before
-            // ReplaceAll executes, letting ReplaceAll reuse the published snapshot and ensuring
-            // a queued or cancelled ReplaceAll never drops a pending Scan or WarmReplacements.
-            if let Some(scan_cmd) = inner.pending_scan.take() {
-                return Some(match scan_cmd {
-                    ScanOrWarm::Scan(job) => WorkerCommand::Scan(job),
-                    ScanOrWarm::WarmReplacements(job) => WorkerCommand::WarmReplacements(job),
-                });
-            }
-            if let Some(replace_job) = inner.pending_replace.take() {
-                return Some(WorkerCommand::ReplaceAll(replace_job));
+            if let Some(cmd) = Self::pop_locked(&mut inner) {
+                return Some(cmd);
             }
             inner = self.cvar.wait(inner).expect("search mailbox cvar");
         }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn try_take_next(&self) -> Option<WorkerCommand> {
+        let mut inner = self.inner.lock().expect("search mailbox lock");
+        if inner.closed {
+            return None;
+        }
+        Self::pop_locked(&mut inner)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn has_pending(&self) -> bool {
+        let inner = self.inner.lock().expect("search mailbox lock");
+        !inner.closed && (inner.pending_scan.is_some() || inner.pending_replace.is_some())
+    }
+
+    fn pop_locked(inner: &mut SearchMailboxInner) -> Option<WorkerCommand> {
+        // Prefer running pending_scan first so Scan completes (`scanning = false`) before
+        // ReplaceAll executes, letting ReplaceAll reuse the published snapshot and ensuring
+        // a queued or cancelled ReplaceAll never drops a pending Scan or WarmReplacements.
+        if let Some(scan_cmd) = inner.pending_scan.take() {
+            return Some(match scan_cmd {
+                ScanOrWarm::Scan(job) => WorkerCommand::Scan(job),
+                ScanOrWarm::WarmReplacements(job) => WorkerCommand::WarmReplacements(job),
+            });
+        }
+        inner
+            .pending_replace
+            .take()
+            .map(WorkerCommand::ReplaceAll)
     }
 
     pub(super) fn close(&self) {

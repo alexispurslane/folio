@@ -166,19 +166,28 @@ impl FolioApp {
     }
 
     fn pick_and_load_image(&mut self, title: &str) -> Option<(String, String)> {
-        let picked = rfd::FileDialog::new()
-            .set_title(title)
-            .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
-            .pick_file()?;
-        let path_str = picked.to_string_lossy().into_owned();
-        let alt = picked
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Image")
-            .to_owned();
-        self.media.image_failed.remove(path_str.trim());
-        self.ensure_image_loaded(&path_str, None);
-        Some((path_str, alt))
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = title;
+            self.status_toast = "Local image file picker is available on desktop builds".into();
+            None
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let picked = rfd::FileDialog::new()
+                .set_title(title)
+                .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
+                .pick_file()?;
+            let path_str = picked.to_string_lossy().into_owned();
+            let alt = picked
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Image")
+                .to_owned();
+            self.media.image_failed.remove(path_str.trim());
+            self.ensure_image_loaded(&path_str, None);
+            Some((path_str, alt))
+        }
     }
 
     pub(super) fn record_block_type_choice(&mut self, block_type: BlockType) {

@@ -418,9 +418,7 @@ impl FolioApp {
                 .join("extensions")
                 .join(SUBSTACK_EXTENSION_DIR_NAME);
         }
-        dirs::data_local_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join("folio")
+        crate::platform::default_data_dir()
             .join("extensions")
             .join(SUBSTACK_EXTENSION_DIR_NAME)
     }
@@ -742,9 +740,9 @@ impl FolioApp {
         self.substack_ui.status_is_error = false;
         Task::perform(
             async move {
-                tokio::task::spawn_blocking(move || run_substack_browser_detect_blocking(cancel))
+                crate::platform::run_blocking(move || run_substack_browser_detect_blocking(cancel))
                     .await
-                    .unwrap_or_else(|_| Err("Substack browser detection task failed".into()))
+                    .unwrap_or_else(|| Err("Substack browser detection task failed".into()))
             },
             move |result| {
                 Message::Integrations(IntegrationsAction::SubstackDetectFinished { seq, result })

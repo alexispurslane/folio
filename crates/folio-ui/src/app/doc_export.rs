@@ -7,7 +7,6 @@ use folio_cite::{
 };
 use folio_core::{export_fdx, export_fountain};
 use folio_typo::{ScreenplayPdfOptions, export_screenplay_pdf_with_fonts};
-use std::fs;
 use std::path::Path;
 
 /// Strips a recognized Markdown or screenplay extension from `filename` cleanly.
@@ -46,10 +45,27 @@ fn export_format_label(ext: &str) -> &'static str {
     }
 }
 
+fn export_format_mime(ext: &str) -> &'static str {
+    match ext {
+        "md" => "text/markdown;charset=utf-8",
+        "bib" => "application/x-bibtex;charset=utf-8",
+        "json" => "application/json;charset=utf-8",
+        "yaml" => "application/yaml;charset=utf-8",
+        "html" => "text/html;charset=utf-8",
+        "fountain" => "text/plain;charset=utf-8",
+        "fdx" => "application/xml;charset=utf-8",
+        "pdf" => "application/pdf",
+        _ => "application/octet-stream",
+    }
+}
+
 impl FolioApp {
-    /// Exports the active document to `path` according to extension `ext` (`md`, `bib`, `json`,
-    /// `yaml`, `html`, `fountain`, `fdx`, or `pdf`).
-    pub fn export_active_document_to_path(&mut self, ext: &str, path: &Path) -> Result<(), String> {
+    /// Serializes the active document in memory for export, returning
+    /// `(suggested_filename, mime_type, raw_bytes)`.
+    pub fn serialize_active_document_export(
+        &mut self,
+        ext: &str,
+    ) -> Result<(String, &'static str, Vec<u8>), String> {
         let Some(doc_id) = self.active_doc_id() else {
             return Err("No active document to export".into());
         };
@@ -96,8 +112,18 @@ impl FolioApp {
             other => return Err(format!("Unsupported export format: .{other}")),
         };
 
+        let stem = strip_document_extension(&open.title);
+        let suggested = format!("{stem}.{ext_lower}");
+        Ok((suggested, export_format_mime(&ext_lower), bytes))
+    }
+
+    /// Exports the active document to `path` according to extension `ext` (`md`, `bib`, `json`,
+    /// `yaml`, `html`, `fountain`, `fdx`, or `pdf`).
+    pub fn export_active_document_to_path(&mut self, ext: &str, path: &Path) -> Result<(), String> {
+        let ext_lower = ext.to_ascii_lowercase();
+        let (_, _, bytes) = self.serialize_active_document_export(&ext_lower)?;
         let label = export_format_label(&ext_lower);
-        match fs::write(path, bytes) {
+        match folio_core::vfs::write(path, &bytes) {
             Ok(()) => {
                 self.status_toast = format!("Exported {label} to {}", path.display());
                 Ok(())

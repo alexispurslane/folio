@@ -123,9 +123,10 @@ impl FolioApp {
         Task::perform(
             async move {
                 let url_for_db = url.clone();
-                let _ =
-                    tokio::task::spawn_blocking(move || forget_url_blocking(&store, &url_for_db))
-                        .await;
+                let _ = crate::platform::run_blocking(move || {
+                    forget_url_blocking(&store, &url_for_db)
+                })
+                .await;
                 (url, format!("Forgot {label}"))
             },
             |(url, toast)| Message::LibraryReloaded {
@@ -143,7 +144,7 @@ impl FolioApp {
         Task::perform(
             async move {
                 let dom_for_db = dom.clone();
-                let removed = tokio::task::spawn_blocking(move || {
+                let removed = crate::platform::run_blocking(move || {
                     forget_domain_blocking(&store, &dom_for_db)
                 })
                 .await
@@ -284,11 +285,11 @@ impl FolioApp {
                 let store = Arc::clone(&self.citations_ui.store);
                 Task::perform(
                     async move {
-                        tokio::task::spawn_blocking(move || {
+                        crate::platform::run_blocking(move || {
                             persist_cloud_sync_batch(&store, &batch)
                         })
                         .await
-                        .unwrap_or_else(|_| ("Firefox Sync finished".into(), Vec::new(), None))
+                        .unwrap_or_else(|| ("Firefox Sync finished".into(), Vec::new(), None))
                     },
                     |(toast, domains_to_warm, fresh_index)| Message::LibraryReloaded {
                         toast,

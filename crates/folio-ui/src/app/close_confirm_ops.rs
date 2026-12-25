@@ -257,13 +257,20 @@ impl FolioApp {
         if let Some(ref picker) = self.test_hooks.save_as_picker {
             return picker(&open.title);
         }
-        let mut dialog = rfd::FileDialog::new()
-            .set_file_name(&open.title)
-            .add_filter("Markdown", &["md", "markdown"]);
-        if let Some(parent) = open.path.as_ref().and_then(|p| p.parent()) {
-            dialog = dialog.set_directory(parent);
+        #[cfg(target_arch = "wasm32")]
+        {
+            Some(crate::platform::wasm_vfs_document_path(&open.title))
         }
-        dialog.save_file()
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut dialog = rfd::FileDialog::new()
+                .set_file_name(&open.title)
+                .add_filter("Markdown", &["md", "markdown"]);
+            if let Some(parent) = open.path.as_ref().and_then(|p| p.parent()) {
+                dialog = dialog.set_directory(parent);
+            }
+            dialog.save_file()
+        }
     }
 
     fn save_all_listed_docs(&mut self, docs: &[UnsavedDocSummary]) -> bool {

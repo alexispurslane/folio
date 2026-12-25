@@ -7,7 +7,7 @@ use crate::settings::AppSettings;
 use crate::workspace::{PaneId, PaneNode, WorkspaceLayout};
 use iced::Task;
 use iced::futures::{Stream, stream};
-use std::time::{Duration, Instant};
+use crate::platform::{Duration, Instant, sleep};
 
 /// Stable semantic Iced widget ID for the single titlebar Workbench / Focus toggle button.
 pub const TITLEBAR_WORKBENCH_ID: &str = "titlebar-toggle-workbench";
@@ -37,7 +37,7 @@ pub(super) fn touch_long_press_deadline_stream(
     let seq = key.seq;
     stream::unfold(Some(()), move |state| async move {
         let () = state?;
-        tokio::time::sleep(Duration::from_millis(crate::doc_widget::TOUCH_LONG_PRESS_MS)).await;
+        sleep(Duration::from_millis(crate::doc_widget::TOUCH_LONG_PRESS_MS)).await;
         Some((Message::TouchLongPressTick { pane_id, seq }, None))
     })
 }
@@ -49,7 +49,7 @@ pub(super) fn focus_veil_deadline_stream(
 ) -> impl Stream<Item = Message> + use<> {
     stream::unfold(Some(()), |state| async move {
         let () = state?;
-        tokio::time::sleep(Duration::from_millis(FOCUS_VEIL_IDLE_MS)).await;
+        sleep(Duration::from_millis(FOCUS_VEIL_IDLE_MS)).await;
         Some((Message::FocusVeilTimeout, None))
     })
 }

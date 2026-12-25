@@ -49,6 +49,7 @@ mod update;
 mod update_actions;
 mod update_ops;
 mod video_ops;
+mod wasm_ops;
 mod widgets;
 mod wordstar_ops;
 mod wordstar_view;
@@ -67,6 +68,8 @@ pub use block_export::{
     BLOCK_EXPORT_DROPDOWN_ID, BLOCK_EXPORT_TRIGGER_ID, BibExportFormat, BlockExportAction,
     BlockExportKind, TableExportFormat,
 };
+#[cfg(target_arch = "wasm32")]
+pub use boot::run_web_app;
 pub use boot::{CliAction, cli_usage, parse_cli_args, run, run_with_paths};
 pub use close_confirm_ops::{
     PendingCloseAction, SaveAsPickerOverride, UNSAVED_CHANGES_DIALOG_ID, UNSAVED_DIALOG_CANCEL_ID,
@@ -455,7 +458,7 @@ pub struct FolioApp {
     pub(super) settings_path: Option<PathBuf>,
     pub(super) autosave_dir: PathBuf,
     pub(super) sidecar_dir: PathBuf,
-    pub(super) autosave_epoch: tokio::time::Instant,
+    pub(super) autosave_epoch: crate::platform::AutosaveInstant,
     pub(super) autosave_worker: autosave_ops::AutosaveWorker,
 
     pub(super) chrome: ChromeState,
@@ -613,7 +616,7 @@ impl FolioApp {
     }
 
     pub(super) fn window_outer_radius(&self) -> f32 {
-        if self.chrome.window_maximized {
+        if self.chrome.window_maximized || crate::platform::is_web_platform() {
             0.0
         } else {
             10.0
@@ -621,7 +624,7 @@ impl FolioApp {
     }
 
     pub(super) fn window_inner_radius(&self) -> f32 {
-        if self.chrome.window_maximized {
+        if self.chrome.window_maximized || crate::platform::is_web_platform() {
             0.0
         } else {
             9.0

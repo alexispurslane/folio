@@ -131,10 +131,18 @@ impl FolioApp {
         let picked = if let Some(ref hook) = self.test_hooks.transclusion_picker {
             hook()
         } else {
-            rfd::FileDialog::new()
-                .set_title(dialog_title)
-                .add_filter("Markdown documents", &["md", "markdown", "txt"])
-                .pick_file()
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                rfd::FileDialog::new()
+                    .set_title(dialog_title)
+                    .add_filter("Markdown documents", &["md", "markdown", "txt"])
+                    .pick_file()
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = dialog_title;
+                None
+            }
         }?;
         let parent_path = self.pane_active_doc_path(pane_id);
         Some(relative_or_absolute_transclusion_target(
@@ -385,13 +393,13 @@ impl FolioApp {
         }
 
         if !self.transclusion_targets.contains_key(&canon) {
-            let Ok(meta) = std::fs::metadata(&canon) else {
+            let Some(len) = crate::platform::file_byte_len(&canon) else {
                 return Err(format!("Cannot read transcluded file {target_str}"));
             };
-            if !meta.is_file() || meta.len() > MAX_TRANSCLUSION_FILE_BYTES {
+            if len > MAX_TRANSCLUSION_FILE_BYTES {
                 return Err(format!("Transcluded file {target_str} is too large to edit inline"));
             }
-            let Ok(md) = std::fs::read_to_string(&canon) else {
+            let Ok(md) = folio_core::vfs::read_to_string(&canon) else {
                 return Err(format!("Cannot read transcluded file {target_str}"));
             };
             let buf = DocumentBuffer::from_markdown(&md);

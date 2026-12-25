@@ -12,7 +12,10 @@ use super::{
 use crate::kit::rgba;
 use crate::workspace::{DocId, PaneId};
 use arc_swap::ArcSwap;
+#[cfg(not(target_arch = "wasm32"))]
 use crossbeam_channel::{Sender, unbounded};
+#[cfg(target_arch = "wasm32")]
+use crossbeam_channel::Sender;
 use folio_cite::{
     BookmarkCitation, CitationDocConfig, CitationSearchIndex, CitationStore, LocalBrowserProfile,
     LocalBrowserWatcher, MetadataUpdate, SearchHit, discover_chromium_profiles,
@@ -28,13 +31,82 @@ use iced::{Background, Border, Element, Length, Task};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread;
 use tokio::sync::mpsc::UnboundedSender;
+
+/// Cross-platform handle to the asynchronous `CitationStore` writer (OS thread on native,
+/// direct synchronous write on `wasm32` where `CitationStore` is backed by in-memory `WasmVfs`).
+#[derive(Clone)]
+pub(super) struct StoreWriter {
+    #[cfg(not(target_arch = "wasm32"))]
+    tx: Sender<StoreWriteOp>,
+    #[cfg(target_arch = "wasm32")]
+    store: Arc<Mutex<CitationStore>>,
+    #[cfg(target_arch = "wasm32")]
+    worker_events_tx: UnboundedSender<WorkerEvent>,
+}
+
+impl StoreWriter {
+    pub(super) fn send(&self, op: StoreWriteOp) -> Result<(), ()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.tx.send(op).map_err(|_| ())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            apply_single_store_write_op(&self.store, &self.worker_events_tx, op);
+            Ok(())
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn apply_single_store_write_op(
+    store: &Arc<Mutex<CitationStore>>,
+    worker_events_tx: &UnboundedSender<WorkerEvent>,
+    op: StoreWriteOp,
+) {
+    match op {
+        StoreWriteOp::AddWords(d) => {
+            if let Ok(mut guard) = store.lock() {
+                let _ = guard.add_words_typed_today(d);
+            }
+        }
+        StoreWriteOp::InsertManualCitation(rec) => {
+            if let Ok(mut guard) = store.lock() {
+                let _ = guard.upsert_manual_citation(&rec);
+            }
+        }
+        StoreWriteOp::RecordDocUsages { doc_tag, keys } => {
+            if let Ok(mut guard) = store.lock() {
+                let _ = guard.record_document_citations(&doc_tag, &keys);
+            }
+            let set: HashSet<String> = keys.into_iter().collect();
+            let _ = worker_events_tx.send(WorkerEvent::CitationIndexUpdated(
+                CitationIndexPatch::DocUsages(vec![(doc_tag, set)]),
+            ));
+        }
+        StoreWriteOp::UpdateMetadata { cite_key, patch } => {
+            if let Ok(mut guard) = store.lock() {
+                let _ = guard.update_metadata(&cite_key, &patch);
+            }
+        }
+        StoreWriteOp::UpsertFavicon { domain, png_bytes } => {
+            if let Ok(mut guard) = store.lock() {
+                let _ = guard.upsert_domain_favicons(&[(domain, png_bytes)]);
+            }
+        }
+        StoreWriteOp::Flush(done) => {
+            let _ = done.send(());
+        }
+    }
+}
 
 pub(super) struct CitationBackendBundle {
     pub(super) citation_store: Arc<Mutex<CitationStore>>,
     pub(super) search_index: Arc<ArcSwap<CitationSearchIndex>>,
-    pub(super) store_writer: Sender<StoreWriteOp>,
+    pub(super) store_writer: StoreWriter,
     pub(super) favicon_handles: HashMap<String, image::Handle>,
     pub(super) firefox_watcher: Option<LocalBrowserWatcher>,
     pub(super) words_typed_today: u64,
@@ -230,75 +302,92 @@ pub(super) enum StoreWriteOp {
     Flush(Sender<()>),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn run_store_writer_loop(
+    rx: crossbeam_channel::Receiver<StoreWriteOp>,
+    store: Arc<Mutex<CitationStore>>,
+    worker_events_tx: UnboundedSender<WorkerEvent>,
+) {
+    while let Ok(first) = rx.recv() {
+        let mut words_batch = 0u64;
+        let mut manual_citations: Vec<Box<BookmarkCitation>> = Vec::new();
+        let mut usage_batches: HashMap<String, Vec<String>> = HashMap::new();
+        let mut meta_updates: Vec<(String, Box<MetadataUpdate>)> = Vec::new();
+        let mut favicons: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut flush_waiters: Vec<Sender<()>> = Vec::new();
+
+        let mut enqueue = |op: StoreWriteOp| match op {
+            StoreWriteOp::AddWords(d) => words_batch = words_batch.saturating_add(d),
+            StoreWriteOp::InsertManualCitation(rec) => manual_citations.push(rec),
+            StoreWriteOp::RecordDocUsages { doc_tag, keys } => {
+                usage_batches.insert(doc_tag, keys);
+            }
+            StoreWriteOp::UpdateMetadata { cite_key, patch } => {
+                meta_updates.push((cite_key, patch));
+            }
+            StoreWriteOp::UpsertFavicon { domain, png_bytes } => {
+                favicons.push((domain, png_bytes));
+            }
+            StoreWriteOp::Flush(done) => flush_waiters.push(done),
+        };
+        enqueue(first);
+        while let Ok(more) = rx.try_recv() {
+            enqueue(more);
+        }
+
+        if let Ok(mut guard) = store.lock() {
+            if words_batch > 0 {
+                let _ = guard.add_words_typed_today(words_batch);
+            }
+            for rec in manual_citations {
+                let _ = guard.upsert_manual_citation(&rec);
+            }
+            if !favicons.is_empty() {
+                let _ = guard.upsert_domain_favicons(&favicons);
+            }
+            for (cite_key, patch) in meta_updates {
+                let _ = guard.update_metadata(&cite_key, &patch);
+            }
+            for (doc_tag, keys) in &usage_batches {
+                let _ = guard.record_document_citations(doc_tag, keys);
+            }
+        }
+
+        if !usage_batches.is_empty() {
+            let batches: Vec<(String, HashSet<String>)> = usage_batches
+                .into_iter()
+                .map(|(doc_tag, keys)| (doc_tag, keys.into_iter().collect()))
+                .collect();
+            let _ = worker_events_tx.send(WorkerEvent::CitationIndexUpdated(
+                CitationIndexPatch::DocUsages(batches),
+            ));
+        }
+
+        for waiter in flush_waiters {
+            let _ = waiter.send(());
+        }
+    }
+}
+
 pub(super) fn spawn_store_writer(
     store: Arc<Mutex<CitationStore>>,
     worker_events_tx: UnboundedSender<WorkerEvent>,
-) -> Sender<StoreWriteOp> {
-    let (tx, rx) = unbounded::<StoreWriteOp>();
-    let _ = thread::Builder::new()
-        .name("folio-store-writer".into())
-        .spawn(move || {
-            while let Ok(first) = rx.recv() {
-                let mut words_batch = 0u64;
-                let mut manual_citations: Vec<Box<BookmarkCitation>> = Vec::new();
-                let mut usage_batches: HashMap<String, Vec<String>> = HashMap::new();
-                let mut meta_updates: Vec<(String, Box<MetadataUpdate>)> = Vec::new();
-                let mut favicons: Vec<(String, Vec<u8>)> = Vec::new();
-                let mut flush_waiters: Vec<Sender<()>> = Vec::new();
-
-                let mut enqueue = |op: StoreWriteOp| match op {
-                    StoreWriteOp::AddWords(d) => words_batch = words_batch.saturating_add(d),
-                    StoreWriteOp::InsertManualCitation(rec) => manual_citations.push(rec),
-                    StoreWriteOp::RecordDocUsages { doc_tag, keys } => {
-                        usage_batches.insert(doc_tag, keys);
-                    }
-                    StoreWriteOp::UpdateMetadata { cite_key, patch } => {
-                        meta_updates.push((cite_key, patch));
-                    }
-                    StoreWriteOp::UpsertFavicon { domain, png_bytes } => {
-                        favicons.push((domain, png_bytes));
-                    }
-                    StoreWriteOp::Flush(done) => flush_waiters.push(done),
-                };
-                enqueue(first);
-                while let Ok(more) = rx.try_recv() {
-                    enqueue(more);
-                }
-
-                if let Ok(mut guard) = store.lock() {
-                    if words_batch > 0 {
-                        let _ = guard.add_words_typed_today(words_batch);
-                    }
-                    for rec in manual_citations {
-                        let _ = guard.upsert_manual_citation(&rec);
-                    }
-                    if !favicons.is_empty() {
-                        let _ = guard.upsert_domain_favicons(&favicons);
-                    }
-                    for (cite_key, patch) in meta_updates {
-                        let _ = guard.update_metadata(&cite_key, &patch);
-                    }
-                    for (doc_tag, keys) in &usage_batches {
-                        let _ = guard.record_document_citations(doc_tag, keys);
-                    }
-                }
-
-                if !usage_batches.is_empty() {
-                    let batches: Vec<(String, HashSet<String>)> = usage_batches
-                        .into_iter()
-                        .map(|(doc_tag, keys)| (doc_tag, keys.into_iter().collect()))
-                        .collect();
-                    let _ = worker_events_tx.send(WorkerEvent::CitationIndexUpdated(
-                        CitationIndexPatch::DocUsages(batches),
-                    ));
-                }
-
-                for waiter in flush_waiters {
-                    let _ = waiter.send(());
-                }
-            }
-        });
-    tx
+) -> StoreWriter {
+    #[cfg(target_arch = "wasm32")]
+    {
+        StoreWriter {
+            store,
+            worker_events_tx,
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let (tx, rx) = unbounded::<StoreWriteOp>();
+        let _ = thread::Builder::new()
+            .name("folio-store-writer".into())
+            .spawn(move || run_store_writer_loop(rx, store, worker_events_tx));
+        StoreWriter { tx }
+    }
 }
 
 async fn load_or_fetch_favicon(
@@ -308,7 +397,7 @@ async fn load_or_fetch_favicon(
 ) -> (String, Option<Vec<u8>>) {
     if let Some(store) = store {
         let dom_for_db = dom.clone();
-        let cached = tokio::task::spawn_blocking(move || {
+        let cached = crate::platform::run_blocking(move || {
             store
                 .lock()
                 .ok()
@@ -316,7 +405,6 @@ async fn load_or_fetch_favicon(
                 .and_then(|map| map.into_values().next())
         })
         .await
-        .ok()
         .flatten();
         if let Some(png) = cached {
             return (dom, Some(png));

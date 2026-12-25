@@ -83,6 +83,7 @@ fn probe_image_dimensions_on_disk(
 impl FolioApp {
     /// Schedules off-thread image dimension probing so scrolling or opening a document never
     /// blocks the UI thread on disk I/O or image header decoding.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn ensure_image_loaded(&mut self, raw_path: &str, base_dir: Option<&Path>) {
         let key = raw_path.trim();
         if key.is_empty()
@@ -106,16 +107,12 @@ impl FolioApp {
             return;
         }
         let tx = self.worker_events_tx.clone();
-        if std::thread::Builder::new()
-            .name("folio-image-probe".into())
-            .spawn(move || {
-                for key in to_load {
-                    let loaded = probe_image_dimensions_on_disk(&key, base_dir.as_deref());
-                    let _ = tx.send(WorkerEvent::ImageLoaded { key, loaded });
-                }
-            })
-            .is_err()
-        {
+        if !crate::platform::spawn_bg_unit("folio-image-probe", move || {
+            for key in to_load {
+                let loaded = probe_image_dimensions_on_disk(&key, base_dir.as_deref());
+                let _ = tx.send(WorkerEvent::ImageLoaded { key, loaded });
+            }
+        }) {
             let pending: Vec<String> = self.media.image_loading.iter().cloned().collect();
             for key in pending {
                 self.media.image_loading.remove(&key);
@@ -407,17 +404,13 @@ impl FolioApp {
         let key_owned = key.to_owned();
         self.media.video_loading.insert(key_owned.clone());
         let tx = self.worker_events_tx.clone();
-        if std::thread::Builder::new()
-            .name("folio-video-probe".into())
-            .spawn(move || {
-                let loaded = probe_and_decode_poster(&resolved).ok().map(Box::new);
-                let _ = tx.send(WorkerEvent::VideoPosterReady {
-                    key: key_owned,
-                    loaded,
-                });
-            })
-            .is_err()
-        {
+        if !crate::platform::spawn_bg_unit("folio-video-probe", move || {
+            let loaded = probe_and_decode_poster(&resolved).ok().map(Box::new);
+            let _ = tx.send(WorkerEvent::VideoPosterReady {
+                key: key_owned,
+                loaded,
+            });
+        }) {
             self.media.video_loading.remove(key);
         }
     }
@@ -831,9 +824,16 @@ fn view_video_center_play_button<'a>(
 }
 
 pub(super) fn pick_video_file_dialog() -> Option<PathBuf> {
-    rfd::FileDialog::new()
-        .add_filter("Video files", &["mp4", "webm", "mov", "mkv", "m4v", "ogv"])
-        .pick_file()
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        rfd::FileDialog::new()
+            .add_filter("Video files", &["mp4", "webm", "mov", "mkv", "m4v", "ogv"])
+            .pick_file()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
 }
 
 fn video_bar_button_style(_: &iced::Theme, status: button::Status) -> button::Style {

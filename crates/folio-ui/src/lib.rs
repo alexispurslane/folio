@@ -13,6 +13,7 @@ pub mod kit;
 pub mod match_review;
 pub mod motion;
 pub mod motion_widgets;
+pub mod platform;
 pub mod popover_dropdown;
 pub mod render_list;
 pub mod search_worker;
@@ -21,6 +22,8 @@ pub mod theme;
 pub mod transclusion_worker;
 pub mod unicode_picker;
 pub mod video_player;
+#[cfg(target_arch = "wasm32")]
+pub mod wasm_shell;
 pub mod wgpu_doc;
 pub mod wordstar_grammar;
 pub mod workspace;

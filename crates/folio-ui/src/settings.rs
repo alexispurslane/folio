@@ -10,6 +10,7 @@ use folio_spell::{DEFAULT_GHOST_MIN_CHARS, MAX_GHOST_MIN_CHARS, MIN_GHOST_MIN_CH
 use folio_typo::{AlignmentMode, ArticleFont, HeadingAlignment, RasterMode, TypographyConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -555,7 +556,7 @@ impl AppSettings {
     /// Loads settings from `path`, falling back to defaults if missing or invalid JSON
     /// and migrating any legacy `"active_drawer"` or pre-split `"right_drawer_tab"` values.
     pub fn load_from_path(path: &Path) -> Self {
-        let Ok(raw) = fs::read_to_string(path) else {
+        let Ok(raw) = folio_core::vfs::read_to_string(path) else {
             return Self::default();
         };
         let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&raw) else {
@@ -597,25 +598,34 @@ impl AppSettings {
         settings.sanitized()
     }
 
-    /// Writes settings atomically to `path` via a sibling temporary file and rename.
+    /// Writes settings atomically to `path` via a sibling temporary file and rename on native
+    /// targets, or via `folio_core::vfs` on `wasm32`.
     pub fn save_to_path(&self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let sanitized = self.clone().sanitized();
         let json = serde_json::to_string_pretty(&sanitized)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let tmp_name = format!(
-            ".{}.tmp.{}",
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("settings.json"),
-            std::process::id()
-        );
-        let tmp_path = path.with_file_name(tmp_name);
-        fs::write(&tmp_path, format!("{json}\n"))?;
-        fs::rename(&tmp_path, path)?;
-        Ok(())
+        let payload = format!("{json}\n");
+        #[cfg(target_arch = "wasm32")]
+        {
+            folio_core::vfs::write(path, payload.as_bytes())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let tmp_name = format!(
+                ".{}.tmp.{}",
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("settings.json"),
+                crate::platform::current_process_id()
+            );
+            let tmp_path = path.with_file_name(tmp_name);
+            fs::write(&tmp_path, payload)?;
+            fs::rename(&tmp_path, path)?;
+            Ok(())
+        }
     }
 
     /// Loads settings from the XDG config path (`$XDG_CONFIG_HOME/folio/settings.json`).
@@ -693,7 +703,8 @@ fn migrate_legacy_drawer_json(value: &mut serde_json::Value) {
     }
 }
 
-/// Resolves the XDG-compatible settings file path (`$XDG_CONFIG_HOME/folio/settings.json`).
+/// Resolves the platform settings file path (`$XDG_CONFIG_HOME/folio/settings.json` on native,
+/// `/folio/settings.json` on `wasm32`).
 pub fn default_settings_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|d| d.join("folio").join("settings.json"))
+    crate::platform::default_config_dir().map(|d| d.join("settings.json"))
 }

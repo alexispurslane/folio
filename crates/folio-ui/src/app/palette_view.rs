@@ -13,7 +13,7 @@ use iced::widget::{
     Id, button, column, container, mouse_area, opaque, row, space, stack, text, text_input,
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Task};
-use std::time::{SystemTime, UNIX_EPOCH};
+use crate::platform::{SystemTime, UNIX_EPOCH};
 
 /// Ephemeral UI microstate while the Spotlight Command Palette overlay is open.
 #[derive(Debug, Clone, Default)]

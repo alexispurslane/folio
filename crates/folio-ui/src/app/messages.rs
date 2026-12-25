@@ -322,7 +322,7 @@ pub enum Message {
     Update(UpdateAction),
 
     // Motion clock & Focus Veil (subscribed strictly while animations are active -> 0% idle CPU)
-    MotionFrame(std::time::Instant),
+    MotionFrame(crate::platform::Instant),
     FocusVeilTimeout,
     FocusVeilWake,
     TouchLongPressTick {

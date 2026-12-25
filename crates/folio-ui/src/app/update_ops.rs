@@ -16,7 +16,7 @@ use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Task}
 use std::ffi::OsString;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use crate::platform::{Duration, Instant};
 
 pub const SETTINGS_NAV_UPDATES_ID: &str = "settings-nav-updates";
 pub const STATUS_UPDATE_TRIGGER_ID: &str = "status-update-trigger";
@@ -348,7 +348,7 @@ impl FolioApp {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
         let client = build_updater_http_client(Duration::from_secs(600), cfg.origin_policy.clone());
 
-        tokio::spawn(async move {
+        crate::platform::spawn_async_task(async move {
             let mut last_emit = Instant::now()
                 .checked_sub(Duration::from_secs(1))
                 .unwrap_or_else(Instant::now);

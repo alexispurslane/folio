@@ -9,7 +9,9 @@ use folio_core::{
     should_open_local_path_in_folio,
 };
 use iced::Task;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs::{self, File};
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -110,14 +112,22 @@ impl FolioApp {
     }
 
     fn open_local_link_path(&mut self, pane_id: PaneId, path: PathBuf) -> Task<Message> {
-        let Ok(meta) = fs::metadata(&path) else {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Ok(meta) = fs::metadata(&path) else {
+                self.status_toast = format!("File not found: {}", path.display());
+                return Task::none();
+            };
+            if meta.is_dir() {
+                let s = path.to_string_lossy().into_owned();
+                self.open_external_target(&s);
+                self.status_toast = format!("Opened folder {}", path.display());
+                return Task::none();
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        if !folio_core::vfs::exists(&path) {
             self.status_toast = format!("File not found: {}", path.display());
-            return Task::none();
-        };
-        if meta.is_dir() {
-            let s = path.to_string_lossy().into_owned();
-            self.open_external_target(&s);
-            self.status_toast = format!("Opened folder {}", path.display());
             return Task::none();
         }
         let sample = read_file_prefix(&path);
@@ -144,14 +154,23 @@ impl FolioApp {
         preferred_pane: PaneId,
         target_path: &Path,
     ) -> Option<(PaneId, usize, String)> {
-        let target_canon =
-            fs::canonicalize(target_path).unwrap_or_else(|_| target_path.to_path_buf());
+        let canonical = |p: &Path| {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                folio_core::canonical_transclusion_key(p)
+            }
+        };
+        let target_canon = canonical(target_path);
         let matching_docs: Vec<_> = self
             .documents
             .iter()
             .filter_map(|(&doc_id, open)| {
                 let p = open.path.as_deref()?;
-                let open_canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+                let open_canon = canonical(p);
                 (open_canon == target_canon).then_some((doc_id, open.title.clone()))
             })
             .collect();
@@ -179,9 +198,18 @@ impl FolioApp {
 }
 
 fn read_file_prefix(path: &Path) -> Option<Vec<u8>> {
-    let mut file = File::open(path).ok()?;
-    let mut buf = vec![0u8; TEXT_SNIFF_BYTES];
-    let n = file.read(&mut buf).ok()?;
-    buf.truncate(n);
-    Some(buf)
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut file = File::open(path).ok()?;
+        let mut buf = vec![0u8; TEXT_SNIFF_BYTES];
+        let n = file.read(&mut buf).ok()?;
+        buf.truncate(n);
+        Some(buf)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut bytes = folio_core::vfs::read(path).ok()?;
+        bytes.truncate(TEXT_SNIFF_BYTES);
+        Some(bytes)
+    }
 }

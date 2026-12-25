@@ -373,9 +373,8 @@ async fn run_atproto_scan_job(
     (updated_credentials, outcome)
 }
 
-/// Executes an ATProto async future on a dedicated `spawn_blocking` current-thread runtime so
-/// `iced::Task::perform` receives a `Send + 'static` future even when upstream OAuth helpers
-/// hold `!Send` locals across awaits.
+/// Executes an ATProto async future on a dedicated `spawn_blocking` current-thread runtime on
+/// native targets, or directly on the browser's single-threaded microtask executor on `wasm32`.
 pub(super) async fn run_on_blocking_runtime<F, Fut, E, T>(build_future: F, on_err: E) -> T
 where
     F: FnOnce() -> Fut + Send + 'static,
@@ -383,17 +382,25 @@ where
     E: Fn() -> T + Send + Sync + 'static,
     T: Send + 'static,
 {
-    let fallback = std::sync::Arc::new(on_err);
-    let fallback_bg = std::sync::Arc::clone(&fallback);
-    tokio::task::spawn_blocking(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map(|rt| rt.block_on(build_future()))
-            .unwrap_or_else(|_| fallback_bg())
-    })
-    .await
-    .unwrap_or_else(|_| fallback())
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let fallback = std::sync::Arc::new(on_err);
+        let fallback_bg = std::sync::Arc::clone(&fallback);
+        tokio::task::spawn_blocking(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map(|rt| rt.block_on(build_future()))
+                .unwrap_or_else(|_| fallback_bg())
+        })
+        .await
+        .unwrap_or_else(|_| fallback())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = on_err;
+        build_future().await
+    }
 }
 
 fn merge_scanned_publications(

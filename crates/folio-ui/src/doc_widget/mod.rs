@@ -51,7 +51,10 @@ use crate::render_list::{
     VisibleBlockRect, VisibleCitationRect, VisibleImageRect, VisibleLinkRect, VisibleMetadataRect,
     VisibleTransclusionRect, VisibleVideoRect, build_document_frame_from_snapshot_shared,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use crate::cpu_doc::{AtlasSnapshot, CpuDocumentCache, CpuDrawParams, draw_document_cpu};
+#[cfg(target_arch = "wasm32")]
+use crate::cpu_doc::{AtlasSnapshot, CpuDocumentCache};
 use crate::search_worker::{SearchWorker, SharedSearchCache};
 use crate::theme::PaperTheme;
 use crate::wgpu_doc::{DocumentPrimitive, SharedGlyphAtlas};
@@ -84,7 +87,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use crate::platform::Instant;
 
 /// Typed IME event forwarded from `DocumentWidget::update` into `FolioApp::update`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1000,6 +1003,7 @@ impl<Message, Theme> Widget<Message, Theme, iced::Renderer> for DocumentWidget<M
         let labels_epoch = self.services.citation_cache.labels_epoch();
         let img_dims_guard = self.services.image_dimensions.load();
 
+        #[cfg(not(target_arch = "wasm32"))]
         let scale_factor = match renderer {
             iced::Renderer::Secondary(tiny_skia_renderer)
                 if tiny_skia_renderer.has_observed_scale() =>
@@ -1013,6 +1017,9 @@ impl<Message, Theme> Widget<Message, Theme, iced::Renderer> for DocumentWidget<M
             _ => f32::from_bits(self.services.observed_scale.load(Ordering::Relaxed))
                 .clamp(0.5, 4.0),
         };
+        #[cfg(target_arch = "wasm32")]
+        let scale_factor =
+            f32::from_bits(self.services.observed_scale.load(Ordering::Relaxed)).clamp(0.5, 4.0);
         let snap = self.view.doc.snapshot();
         let search_ov = self.services.search_highlights.load_full();
         let search_highlights = search_ov
@@ -1096,8 +1103,11 @@ impl<Message, Theme> Widget<Message, Theme, iced::Renderer> for DocumentWidget<M
                 },
             },
         );
+        #[cfg(not(target_arch = "wasm32"))]
         let cpu_atlas_snapshot = matches!(renderer, iced::Renderer::Secondary(_))
             .then(|| AtlasSnapshot::from_atlas(&atlas));
+        #[cfg(target_arch = "wasm32")]
+        let cpu_atlas_snapshot: Option<AtlasSnapshot> = None;
         drop(atlas);
         drop(layout_engine);
 
@@ -1115,11 +1125,14 @@ impl<Message, Theme> Widget<Message, Theme, iced::Renderer> for DocumentWidget<M
             FrameSubmitGeometry {
                 bounds,
                 scale_factor,
+                #[cfg(not(target_arch = "wasm32"))]
                 scroll_y: drawn_scroll_y,
             },
             prepared_quads,
             cpu_atlas_snapshot,
         );
+        #[cfg(target_arch = "wasm32")]
+        let _ = drawn_scroll_y;
     }
 }
 
@@ -1127,6 +1140,7 @@ impl<Message, Theme> Widget<Message, Theme, iced::Renderer> for DocumentWidget<M
 struct FrameSubmitGeometry {
     bounds: Rectangle,
     scale_factor: f32,
+    #[cfg(not(target_arch = "wasm32"))]
     scroll_y: f64,
 }
 
@@ -1216,6 +1230,22 @@ impl<Message> DocumentWidget<Message> {
         quads: Vec<crate::render_list::GpuQuad>,
         cpu_atlas_snapshot: Option<AtlasSnapshot>,
     ) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = cpu_atlas_snapshot;
+            renderer.draw_primitive(
+                geom.bounds,
+                DocumentPrimitive {
+                    pane_id: self.pane_id,
+                    scale_factor: geom.scale_factor,
+                    observed_scale: Arc::clone(&self.services.observed_scale),
+                    quads: Arc::from(quads),
+                    atlas: self.services.atlas.clone(),
+                    atlas_generation: 0,
+                },
+            );
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         match renderer {
             iced::Renderer::Primary(wgpu_renderer) => {
                 wgpu_renderer.draw_primitive(

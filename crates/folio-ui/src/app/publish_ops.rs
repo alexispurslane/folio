@@ -208,11 +208,11 @@ where
             snapshot,
             doc_dir,
             fallback_title,
-        } => tokio::task::spawn_blocking(move || {
+        } => crate::platform::run_blocking(move || {
             extract_common_publish_doc(&snapshot, doc_dir.as_deref(), &fallback_title)
         })
         .await
-        .unwrap_or_else(|_| CommonPublishDoc {
+        .unwrap_or_else(|| CommonPublishDoc {
             title: String::new(),
             slug: String::new(),
             description: None,
@@ -227,6 +227,7 @@ where
     let common = apply_publish_overrides(raw_common, &job.title_edit, &job.desc_edit);
     let now_iso8601 = job.now_iso8601;
 
+    #[cfg(not(target_arch = "wasm32"))]
     let substack_task = job.substack.map(|sub_job| {
         let doc = common.clone();
         let now = now_iso8601.clone();
@@ -234,6 +235,11 @@ where
             run_substack_publish_subjob(&sub_job, &doc, &now, open_handoff)
         })
     });
+    #[cfg(target_arch = "wasm32")]
+    let substack_results_early = job
+        .substack
+        .map(|sub_job| run_substack_publish_subjob(&sub_job, &common, &now_iso8601, open_handoff))
+        .unwrap_or_default();
 
     let (updated_credentials, atproto_results) = if let Some(mut at_job) = job.atproto {
         let request = PublishRequest {
@@ -252,10 +258,13 @@ where
         (None, Vec::new())
     };
 
+    #[cfg(not(target_arch = "wasm32"))]
     let substack_results = match substack_task {
         Some(handle) => handle.await.unwrap_or_default(),
         None => Vec::new(),
     };
+    #[cfg(target_arch = "wasm32")]
+    let substack_results = substack_results_early;
     (updated_credentials, atproto_results, substack_results)
 }
 
@@ -419,7 +428,7 @@ impl FolioApp {
                 let bg_snap = snapshot.clone();
                 let task = Task::perform(
                     async move {
-                        tokio::task::spawn_blocking(move || {
+                        crate::platform::run_blocking(move || {
                             let common = extract_common_publish_doc(
                                 &bg_snap,
                                 doc_dir.as_deref(),
@@ -429,7 +438,6 @@ impl FolioApp {
                             (Arc::new(common), notice)
                         })
                         .await
-                        .ok()
                     },
                     move |ready| match ready {
                         Some((common, substack_notice)) => {

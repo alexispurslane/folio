@@ -12,7 +12,7 @@ use folio_core::{BlockData, DocPos, DocumentBuffer, EditOrigin, word_range_at};
 use folio_typo::{Rect, TypographyConfig};
 use iced::mouse;
 use std::ops::Range;
-use std::time::{Duration, Instant};
+use crate::platform::{Duration, Instant};
 
 /// Read-only application context passed when applying pointer or IME events to a `LiveTabModel`.
 pub(crate) struct PointerEnv<'a> {

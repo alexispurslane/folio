@@ -13,7 +13,6 @@ use folio_cite::{
 use folio_core::{BlockData, table_to_csv, table_to_xlsx};
 use iced::widget::{Id, button, column, container, pin, row, space, text};
 use iced::{Alignment, Color, Element, Length, Shadow, Task, Vector};
-use std::fs;
 use std::path::Path;
 
 /// Iced widget ID for the upper-right hover "Export" trigger button.
@@ -159,14 +158,12 @@ impl FolioApp {
         self.workspace.active_tab_of(pane_id).map(|t| t.doc_id)
     }
 
-    /// Exports one `BlockData::Table` block in `pane_id` to `path` as CSV or `.xlsx`.
-    pub fn export_table_block_to_path(
+    fn serialize_table_block(
         &self,
         pane_id: PaneId,
         block_idx: usize,
         format: TableExportFormat,
-        path: &Path,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<u8>, String> {
         let doc_id = self
             .doc_id_for_pane(pane_id)
             .ok_or_else(|| "No active document in pane".to_owned())?;
@@ -183,16 +180,22 @@ impl FolioApp {
                 _ => Err("Target block is not a table".to_owned()),
             }
         })?;
-        match format {
-            TableExportFormat::Csv => {
-                let csv = table_to_csv(&headers, &rows);
-                fs::write(path, csv).map_err(|e| e.to_string())
-            }
-            TableExportFormat::Xlsx => {
-                let xlsx = table_to_xlsx(&headers, &rows);
-                fs::write(path, xlsx).map_err(|e| e.to_string())
-            }
-        }
+        Ok(match format {
+            TableExportFormat::Csv => table_to_csv(&headers, &rows).into_bytes(),
+            TableExportFormat::Xlsx => table_to_xlsx(&headers, &rows),
+        })
+    }
+
+    /// Exports one `BlockData::Table` block in `pane_id` to `path` as CSV or `.xlsx`.
+    pub fn export_table_block_to_path(
+        &self,
+        pane_id: PaneId,
+        block_idx: usize,
+        format: TableExportFormat,
+        path: &Path,
+    ) -> Result<(), String> {
+        let bytes = self.serialize_table_block(pane_id, block_idx, format)?;
+        folio_core::vfs::write(path, &bytes).map_err(|e| e.to_string())
     }
 
     fn resolve_bibliography_export_inputs(
@@ -280,13 +283,11 @@ impl FolioApp {
         Ok((records, formatted, heading))
     }
 
-    /// Exports the bibliography of the document in `pane_id` to `path` in `format`.
-    pub fn export_bibliography_to_path(
+    fn serialize_bibliography(
         &self,
         pane_id: PaneId,
         format: BibExportFormat,
-        path: &Path,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<u8>, String> {
         let doc_id = self
             .doc_id_for_pane(pane_id)
             .ok_or_else(|| "No active document in pane".to_owned())?;
@@ -299,7 +300,18 @@ impl FolioApp {
             BibExportFormat::Html => export_bibliography_html(&formatted, &title),
             BibExportFormat::PlainText => export_bibliography_plain_text(&formatted),
         };
-        fs::write(path, content).map_err(|e| e.to_string())
+        Ok(content.into_bytes())
+    }
+
+    /// Exports the bibliography of the document in `pane_id` to `path` in `format`.
+    pub fn export_bibliography_to_path(
+        &self,
+        pane_id: PaneId,
+        format: BibExportFormat,
+        path: &Path,
+    ) -> Result<(), String> {
+        let bytes = self.serialize_bibliography(pane_id, format)?;
+        folio_core::vfs::write(path, &bytes).map_err(|e| e.to_string())
     }
 
     pub(super) fn update_block_export(&mut self, action: BlockExportAction) -> Task<Message> {
@@ -331,6 +343,9 @@ impl FolioApp {
             } => {
                 self.overlay.close_block_export_menu();
                 let default_name = format!("table.{}", format.ext());
+                #[cfg(target_arch = "wasm32")]
+                self.export_table_wasm(pane_id, block_idx, format, &default_name);
+                #[cfg(not(target_arch = "wasm32"))]
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter(format.filter_name(), &[format.ext()])
                     .set_file_name(&default_name)
@@ -352,6 +367,24 @@ impl FolioApp {
                     self.ensure_citations_formatted_sync(doc_id);
                 }
                 let default_name = format!("bibliography.{}", format.ext());
+                #[cfg(target_arch = "wasm32")]
+                {
+                    match self.serialize_bibliography(pane_id, format) {
+                        Ok(bytes) => {
+                            crate::platform::trigger_save_or_export_bytes(
+                                default_name.clone(),
+                                "text/plain;charset=utf-8".to_owned(),
+                                bytes,
+                            );
+                            self.status_toast = format!(
+                                "Exported {} bibliography ({default_name})",
+                                format.filter_name()
+                            );
+                        }
+                        Err(e) => self.status_toast = format!("Bibliography export failed: {e}"),
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter(format.filter_name(), &[format.ext()])
                     .set_file_name(&default_name)
@@ -370,6 +403,33 @@ impl FolioApp {
                 }
                 self.focus_editor()
             }
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn export_table_wasm(
+        &mut self,
+        pane_id: PaneId,
+        block_idx: usize,
+        format: TableExportFormat,
+        default_name: &str,
+    ) {
+        let mime = match format {
+            TableExportFormat::Csv => "text/csv;charset=utf-8",
+            TableExportFormat::Xlsx => {
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            }
+        };
+        match self.serialize_table_block(pane_id, block_idx, format) {
+            Ok(bytes) => {
+                crate::platform::trigger_save_or_export_bytes(
+                    default_name.to_owned(),
+                    mime.to_owned(),
+                    bytes,
+                );
+                self.status_toast = format!("Exported table ({default_name})");
+            }
+            Err(e) => self.status_toast = format!("Table export failed: {e}"),
         }
     }
 

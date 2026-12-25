@@ -2,7 +2,7 @@
 //! subscriptions for `FolioApp`.
 
 use super::app_state::{ChromeState, DocMapState, InputState, MediaState, SpellingUiState, TestHooks};
-use super::citations_ops::StoreWriteOp;
+use super::citations_ops::{StoreWriteOp, StoreWriter};
 use super::overlay_state::{ActiveDrag, ActiveOverlay};
 use super::{
     AppUpdateUiState, AtprotoUiState, CitationsUiState, CloudSyncState, FolioApp,
@@ -18,7 +18,6 @@ use crate::settings::{AppSettings, default_settings_path};
 use crate::wgpu_doc::SharedGlyphAtlas;
 use crate::workspace::{DocId, TabId, WorkspaceLayout};
 use arc_swap::ArcSwap;
-use crossbeam_channel::Sender;
 use folio_cite::{
     CitationDocConfig, CitationSearchIndex, CitationWorker, CitationWorkerHooks, LibraryFilter,
     SharedCitationCache,
@@ -30,12 +29,12 @@ use folio_typo::{
     TypographyConfig, clamped_frame_typography,
 };
 use iced::{Color, Event, Font, Subscription, Task, Theme, event, mouse, time, window};
+use crate::platform::Duration;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 
 /// Parsed command-line action for the `folio` desktop binary.
@@ -88,6 +87,28 @@ where
 /// Launches the Folio native desktop application with explicit initial file paths.
 pub fn run_with_paths(cli_paths: Vec<PathBuf>) -> iced::Result {
     let (fonts, needs_bg_linux_fonts) = FontLibrary::load_default_for_app();
+    let spell_dict =
+        Arc::new(SpellDictionary::load_default().unwrap_or_else(SpellDictionary::empty));
+    launch_iced_app(fonts, spell_dict, cli_paths, needs_bg_linux_fonts, (1380.0, 900.0))
+}
+
+/// Launches Folio on `wasm32` using pre-loaded font blobs, spell dictionary, and browser viewport size.
+#[cfg(target_arch = "wasm32")]
+pub fn run_web_app(
+    fonts: FontLibrary,
+    spell_dict: Arc<SpellDictionary>,
+    initial_size: (f32, f32),
+) -> iced::Result {
+    launch_iced_app(fonts, spell_dict, Vec::new(), false, initial_size)
+}
+
+fn launch_iced_app(
+    fonts: FontLibrary,
+    spell_dict: Arc<SpellDictionary>,
+    cli_paths: Vec<PathBuf>,
+    needs_bg_linux_fonts: bool,
+    initial_size: (f32, f32),
+) -> iced::Result {
     let ui_font_faces = fonts.ui_font_faces();
     let code_font_faces = fonts.code_font_faces();
     let ui_family_static: &'static str = Box::leak(fonts.ui_family.clone().into_boxed_str());
@@ -101,7 +122,14 @@ pub fn run_with_paths(cli_paths: Vec<PathBuf>) -> iced::Result {
     }
 
     let mut app = iced::application(
-        move || FolioApp::boot(fonts.clone(), cli_paths.clone(), needs_bg_linux_fonts),
+        move || {
+            FolioApp::boot_with_services(
+                fonts.clone(),
+                Arc::clone(&spell_dict),
+                cli_paths.clone(),
+                needs_bg_linux_fonts,
+            )
+        },
         FolioApp::update,
         FolioApp::view,
     )
@@ -109,11 +137,13 @@ pub fn run_with_paths(cli_paths: Vec<PathBuf>) -> iced::Result {
     .theme(FolioApp::theme)
     .style(FolioApp::style)
     .subscription(FolioApp::subscription)
-    .window_size((1380.0, 900.0))
-    .decorations(false)
-    .transparent(true)
-    .exit_on_close_request(false)
-    .centered();
+    .window_size((initial_size.0.max(240.0), initial_size.1.max(180.0)))
+    .exit_on_close_request(false);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        app = app.decorations(false).transparent(true).centered();
+    }
 
     if !ui_font_faces.is_empty() {
         for bytes in ui_font_faces {
@@ -147,7 +177,7 @@ struct RenderServicesInit<'a> {
     settings: &'a AppSettings,
     initial_typo: &'a TypographyConfig,
     search_index: Arc<ArcSwap<CitationSearchIndex>>,
-    store_writer: Sender<StoreWriteOp>,
+    store_writer: StoreWriter,
     worker_events_tx: UnboundedSender<WorkerEvent>,
 }
 
@@ -373,16 +403,18 @@ fn build_citations_ui_state(
 }
 
 impl FolioApp {
-    fn boot(
+    fn boot_with_services(
         fonts: FontLibrary,
+        spell_dict: Arc<SpellDictionary>,
         cli_paths: Vec<PathBuf>,
         needs_bg_linux_fonts: bool,
     ) -> (Self, Task<Message>) {
-        let spell_dict =
-            Arc::new(SpellDictionary::load_default().unwrap_or_else(SpellDictionary::empty));
         let personal_dict = PersonalDictionary::load_default();
-        let citations_db_path =
-            dirs::data_local_dir().map(|d| d.join("folio").join("citations.sqlite"));
+        let citations_db_path = Some(if crate::platform::is_web_platform() {
+            crate::platform::default_data_dir().join("citations.json")
+        } else {
+            crate::platform::default_data_dir().join("citations.sqlite")
+        });
         let bg_fonts = needs_bg_linux_fonts.then(|| fonts.clone());
         let (mut app, boot_task) = Self::boot_with_config(FolioBootConfig {
             fonts,
@@ -391,24 +423,34 @@ impl FolioApp {
             cli_paths,
             settings_path: default_settings_path(),
             citations_db_path,
-            enable_firefox_watcher: true,
+            enable_firefox_watcher: !crate::platform::is_web_platform(),
             load_sync_creds: true,
         });
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(mut bg_fonts) = bg_fonts {
             let tx = app.worker_events_tx.clone();
-            let _ = std::thread::Builder::new()
-                .name("folio-sys-fonts".into())
-                .spawn(move || {
-                    bg_fonts.finish_background_linux_system_fonts();
-                    let _ = tx.send(WorkerEvent::SystemFontsReady);
-                });
+            let _ = crate::platform::spawn_bg_unit("folio-sys-fonts", move || {
+                bg_fonts.finish_background_linux_system_fonts();
+                let _ = tx.send(WorkerEvent::SystemFontsReady);
+            });
         }
+        #[cfg(target_arch = "wasm32")]
+        let _ = bg_fonts;
+
         app.set_motion_instant_mode(false);
-        app.set_os_file_watcher_enabled(true);
+        app.set_os_file_watcher_enabled(!crate::platform::is_web_platform());
+        #[cfg(target_arch = "wasm32")]
+        {
+            crate::wasm_shell::attach_live_worker_sender(app.worker_events_tx.clone());
+            let ime_tx = app.worker_events_tx.clone();
+            iced_winit::platform_ime::set_surrounding_observer(Some(Arc::new(move || {
+                let _ = ime_tx.send(WorkerEvent::PlatformSurroundingEditsReady);
+            })));
+        }
         let capture_task =
             if std::env::var_os("FOLIO_SCREENSHOT_OUT").is_some_and(|v| !v.is_empty()) {
                 Task::perform(
-                    tokio::time::sleep(std::time::Duration::from_millis(900)),
+                    crate::platform::sleep(Duration::from_millis(900)),
                     |_| Message::DiagnosticCaptureStage(0),
                 )
             } else {
@@ -448,6 +490,7 @@ impl FolioApp {
             load_sync_creds,
         );
         let bg_events_tx = worker_events_tx.clone();
+        #[cfg(not(target_arch = "wasm32"))]
         let (init, bg) = std::thread::scope(|s| {
             let bg = s.spawn(|| {
                 let opts = boot_int.background_options(
@@ -466,6 +509,19 @@ impl FolioApp {
             );
             (init, bg.join().expect("boot background services"))
         });
+        #[cfg(target_arch = "wasm32")]
+        let (init, bg) = {
+            let opts = boot_int.background_options(citations_db_path.as_deref(), false, false);
+            let bg = citations_ops::boot_background_services(opts, bg_events_tx);
+            let init = autosave_ops::build_initial_documents_with_recovery(
+                &cli_paths,
+                &settings,
+                &index_hub,
+                &autosave_dir,
+                &sidecar_dir,
+            );
+            (init, bg)
+        };
         let services = build_render_services(RenderServicesInit {
             index_hub,
             fonts,
@@ -497,7 +553,7 @@ impl FolioApp {
             settings_path,
             autosave_dir,
             sidecar_dir,
-            autosave_epoch: tokio::time::Instant::now(),
+            autosave_epoch: crate::platform::autosave_instant_now(),
             autosave_worker,
             chrome: ChromeState::default(),
             overlay: ActiveOverlay::None,
@@ -595,7 +651,7 @@ impl FolioApp {
         if auto_sync_on_boot && self.app_update.should_auto_check(&self.settings) {
             boot_tasks.push(Task::perform(
                 async {
-                    tokio::time::sleep(Duration::from_secs(
+                    crate::platform::sleep(Duration::from_secs(
                         update_ops::AUTO_UPDATE_STARTUP_DELAY_SECS,
                     ))
                     .await;
@@ -603,6 +659,8 @@ impl FolioApp {
                 |_| Message::Update(UpdateAction::AutoCheckTick),
             ));
         }
+        self.sync_platform_theme();
+        self.sync_platform_shell_state();
         Task::batch(boot_tasks)
     }
 

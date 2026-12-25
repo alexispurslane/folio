@@ -241,7 +241,7 @@ impl FolioApp {
         ]
         .spacing(8)
         .align_y(Alignment::Center);
-        if self.settings.panels.right_panel_open {
+        if self.settings.panels.right_panel_open && !crate::platform::is_web_platform() {
             header_row = header_row.push(self.view_window_controls());
         }
         let header = header_row.into();

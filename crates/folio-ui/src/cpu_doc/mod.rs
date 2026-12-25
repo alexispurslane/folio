@@ -48,6 +48,7 @@ const PARALLEL_MIN_PIXELS: usize = 1_500_000;
 const MIN_STRIPS_PER_CHUNK: usize = 6;
 
 /// Maximum worker threads in the dedicated UI-only CPU strip rasterization pool.
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_STRIP_RASTER_WORKERS: usize = 8;
 
 const _: () = assert!(std::mem::size_of::<GpuQuad>().is_multiple_of(8));
@@ -55,10 +56,13 @@ const _: () = assert!(std::mem::size_of::<GpuQuad>().is_multiple_of(8));
 fn strip_raster_pool() -> &'static BlockEvalPool {
     static POOL: OnceLock<BlockEvalPool> = OnceLock::new();
     POOL.get_or_init(|| {
+        #[cfg(not(target_arch = "wasm32"))]
         let workers = std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(1)
             .clamp(1, MAX_STRIP_RASTER_WORKERS);
+        #[cfg(target_arch = "wasm32")]
+        let workers = 1;
         BlockEvalPool::new(workers)
     })
 }

@@ -19,7 +19,7 @@ use folio_core::DocPos;
 use folio_typo::Rect;
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
-use std::time::Instant;
+use crate::platform::Instant;
 
 /// Sidebar slide-open duration in milliseconds.
 pub const SIDEBAR_OPEN_MS: f32 = 180.0;

@@ -1,0 +1,311 @@
+//! Cross-platform surrounding-text IME bridge, hardware Back navigation, and VFS byte
+//! open/save operations for `FolioApp`.
+
+use super::autosave_ops::LoadedPathDocument;
+use super::widgets::{
+    imported_screenplay_title, is_imported_screenplay_path, load_document_from_bytes_checked,
+};
+use super::{FolioApp, Message};
+use crate::doc_widget::{DocumentImeEvent, DocumentSignal, utf8_byte_to_utf16_offset};
+use crate::platform::{
+    notify_platform_theme, set_platform_has_back_target, wasm_vfs_document_path,
+};
+use crate::workspace::DocId;
+use folio_core::vfs::{WasmVfs, global_wasm_vfs};
+use folio_core::{AutosaveState, Key, KeyStroke, Modifiers, sha256_hex};
+use iced::Task;
+use iced_winit::platform_ime::{
+    SurroundingEdit, SurroundingText, set_surrounding_text, take_pending_surrounding_edits,
+};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+
+impl FolioApp {
+    /// Returns `true` when the active document editor owns keyboard focus and no overlay blocks
+    /// direct editor text input (inline `[@` / `/` autocomplete keeps editor keyboard active).
+    #[must_use]
+    fn is_editor_surrounding_active(&self) -> bool {
+        !self.overlay.blocks_editor_keyboard()
+            && self.input.focused_editor_pane.load(Ordering::Acquire)
+                == self.workspace.focused_pane.0
+    }
+
+    /// Returns the focused editor's surrounding block text and UTF-16 selection offsets when
+    /// `DocumentWidget` holds keyboard focus and no overlay blocks editor keyboard input.
+    #[must_use]
+    pub fn platform_surrounding_text(&self) -> Option<SurroundingText> {
+        if !self.is_editor_surrounding_active() {
+            return None;
+        }
+        let tab = self.active_tab_model()?;
+        let (text, cursor_utf16, anchor_utf16, has_previous_block) = tab.doc.read(|doc| {
+            let cur = doc.clamp_pos(tab.session.cursor);
+            let block_text = doc.block_text(cur.block).into_owned();
+            let cur_u16 = utf8_byte_to_utf16_offset(&block_text, cur.offset);
+            let anchor_u16 = match tab.session.mark {
+                Some(mark) => {
+                    let clamped_mark = doc.clamp_pos(mark);
+                    if clamped_mark.block == cur.block {
+                        utf8_byte_to_utf16_offset(&block_text, clamped_mark.offset)
+                    } else {
+                        cur_u16
+                    }
+                }
+                None => cur_u16,
+            };
+            (block_text, cur_u16, anchor_u16, cur.block > 0)
+        });
+        Some(SurroundingText {
+            text,
+            cursor_utf16,
+            anchor_utf16,
+            has_previous_block,
+        })
+    }
+
+    /// Synchronizes the platform IME surrounding-text shadow (`iced_winit::platform_ime`) and
+    /// host Back-target flag with current `FolioApp` state.
+    pub fn sync_platform_shell_state(&self) {
+        set_surrounding_text(self.platform_surrounding_text());
+        set_platform_has_back_target(self.has_platform_back_target());
+    }
+
+    /// Publishes the active theme background hex and darkness flag to the host shell.
+    pub fn sync_platform_theme(&self) {
+        notify_platform_theme(self.settings.theme);
+    }
+
+    /// Translates and applies queued platform `SurroundingEdit` items into the active editor
+    /// through `FolioApp`'s single-owner `handle_document_signal` pipeline.
+    pub fn apply_platform_surrounding_edits(
+        &mut self,
+        edits: Vec<SurroundingEdit>,
+    ) -> Task<Message> {
+        if edits.is_empty() || !self.is_editor_surrounding_active() {
+            return Task::none();
+        }
+        let pane_id = self.workspace.focused_pane.0;
+        let mut tasks = Vec::with_capacity(edits.len());
+        for edit in edits {
+            if !self.is_editor_surrounding_active() {
+                break;
+            }
+            let sig = match edit {
+                SurroundingEdit::Replace {
+                    delete_before_chars,
+                    delete_after_chars,
+                    text,
+                } => DocumentSignal::Ime {
+                    pane_id,
+                    event: DocumentImeEvent::ReplaceSurrounding {
+                        delete_before_chars,
+                        delete_after_chars,
+                        text,
+                    },
+                },
+                SurroundingEdit::MergePreviousBlock => DocumentSignal::KeyStroke {
+                    pane_id,
+                    stroke: KeyStroke {
+                        key: Key::Backspace,
+                        mods: Modifiers::NONE,
+                    },
+                    external_clipboard: None,
+                },
+                SurroundingEdit::InsertBlockBreak => DocumentSignal::KeyStroke {
+                    pane_id,
+                    stroke: KeyStroke {
+                        key: Key::Enter,
+                        mods: Modifiers::NONE,
+                    },
+                    external_clipboard: None,
+                },
+            };
+            tasks.push(self.handle_document_signal(sig));
+        }
+        self.sync_platform_shell_state();
+        Task::batch(tasks)
+    }
+
+    /// Drains all pending `SurroundingEdit` items queued by `iced_winit::platform_ime` and
+    /// applies them to the active editor.
+    pub fn drain_platform_surrounding_edits(&mut self) -> Task<Message> {
+        let edits = take_pending_surrounding_edits();
+        self.apply_platform_surrounding_edits(edits)
+    }
+
+    /// Returns `true` when pressing hardware/platform Back would dismiss an active overlay or drawer.
+    #[must_use]
+    pub fn has_platform_back_target(&self) -> bool {
+        self.overlay.is_open()
+            || self.settings.panels.outline_open
+            || self.settings.panels.right_panel_open
+    }
+
+    /// Handles a hardware/platform Back request, dismissing an active modal/popover first, then
+    /// an open sidebar drawer, and returning `false` only when nothing dismissible is open.
+    pub fn handle_platform_back_request(&mut self) -> bool {
+        self.handle_platform_back_request_task().0
+    }
+
+    /// Single-owner Back handler returning `(consumed, focus_task)` for `WorkerEvent::PlatformBackPressed`.
+    pub(super) fn handle_platform_back_request_task(&mut self) -> (bool, Task<Message>) {
+        if self.overlay.is_open() {
+            let task = self.dismiss_top_overlay();
+            self.sync_platform_shell_state();
+            return (true, task);
+        }
+        if self.settings.panels.right_panel_open {
+            self.settings.panels.right_panel_open = false;
+            self.persist_settings();
+            let task = self.focus_editor();
+            self.sync_platform_shell_state();
+            return (true, task);
+        }
+        if self.settings.panels.outline_open {
+            self.settings.panels.outline_open = false;
+            self.persist_settings();
+            self.sync_search_highlights();
+            self.doc_map.key = None;
+            let task = self.focus_editor();
+            self.sync_platform_shell_state();
+            return (true, task);
+        }
+        self.sync_platform_shell_state();
+        (false, Task::none())
+    }
+
+    /// Opens raw file bytes (`.md`, `.fountain`, `.fdx`, `.fadein`, `.osf`, `.txt`) into a new
+    /// tab in the focused pane, persisting Markdown files into the global `WasmVfs`.
+    pub fn open_bytes_as_document(&mut self, name: &str, bytes: &[u8]) -> Result<DocId, String> {
+        self.open_bytes_as_document_in_vfs(name, bytes, global_wasm_vfs())
+    }
+
+    /// Opens raw file bytes into a new tab in the focused pane backed by `vfs`.
+    pub fn open_bytes_as_document_in_vfs(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+        vfs: &WasmVfs,
+    ) -> Result<DocId, String> {
+        let virtual_path = wasm_vfs_document_path(name);
+        let imported = is_imported_screenplay_path(&virtual_path);
+        let buf = load_document_from_bytes_checked(Some(&virtual_path), bytes)?;
+
+        let (title, open_path, base_sha256) = if imported {
+            (imported_screenplay_title(&virtual_path, &buf), None, None)
+        } else {
+            vfs.write_bytes(&virtual_path, bytes)
+                .map_err(|err| format!("Could not store {}: {err}", virtual_path.display()))?;
+            let title = virtual_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Document.md")
+                .to_owned();
+            (title, Some(virtual_path.clone()), Some(sha256_hex(bytes)))
+        };
+
+        let loaded = LoadedPathDocument {
+            title,
+            path: open_path,
+            buf,
+            base_sha256,
+            autosave_state: AutosaveState::Clean,
+            imported,
+            recovered: false,
+        };
+        let pane_id = self.workspace.focused_pane;
+        let _ = self.finish_open_loaded_document(
+            pane_id,
+            virtual_path,
+            loaded,
+            folio_core::DocumentSidecar::default(),
+        );
+        self.sync_platform_shell_state();
+        self.active_doc_id()
+            .ok_or_else(|| "Failed to activate opened document".to_owned())
+    }
+
+    /// Saves the active document to its VFS path (or `/folio/files/<title>`) inside `vfs`.
+    pub fn save_active_document_to_vfs(
+        &mut self,
+        vfs: &WasmVfs,
+    ) -> Result<(PathBuf, Vec<u8>), String> {
+        let Some(doc_id) = self.active_doc_id() else {
+            return Err("No active document to save".into());
+        };
+        self.ensure_citations_formatted_sync(doc_id);
+        let target_path = {
+            let Some(open) = self.documents.get(&doc_id) else {
+                return Err("Active document not found".into());
+            };
+            open.path
+                .clone()
+                .unwrap_or_else(|| wasm_vfs_document_path(&open.title))
+        };
+        let bytes = self.write_document_to_store(doc_id, target_path.clone(), vfs)?;
+        Ok((target_path, bytes))
+    }
+
+    /// Opens external file bytes delivered from the host shell and returns editor focus.
+    pub(super) fn handle_external_bytes_opened(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+    ) -> Task<Message> {
+        if let Err(err) = self.open_bytes_as_document(name, bytes) {
+            self.status_toast = format!("Could not open {name}: {err}");
+        }
+        self.focus_editor()
+    }
+
+    /// Handles `File -> Open…` across native (`rfd`) and `wasm32` (`FolioPlatform.pickFileToOpen`).
+    pub(super) fn open_file_dialog_action(&mut self) -> Task<Message> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.trigger_wasm_file_open_picker(".md,.markdown,.txt,.fountain,.fadein,.osf,.fdx")
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(path) = super::document_ops::pick_open_document_path() {
+                let pane = self.workspace.focused_pane;
+                return self.open_path_in_pane(pane, path);
+            }
+            Task::none()
+        }
+    }
+
+    /// Handles `File -> Import` across native (`rfd`) and `wasm32` (`FolioPlatform.pickFileToOpen`).
+    pub(super) fn run_import_menu_action(
+        &mut self,
+        label: &'static str,
+        extensions: &'static [&'static str],
+    ) -> Task<Message> {
+        self.overlay.close_chrome_overlay();
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (label, extensions);
+            self.trigger_wasm_file_open_picker(".fountain,.fadein,.osf,.fdx")
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(path) = super::document_ops::pick_import_script_path(label, extensions) {
+                let pane = self.workspace.focused_pane;
+                return self.open_path_in_pane(pane, path);
+            }
+            Task::none()
+        }
+    }
+
+    /// Spawns the async browser/mobile file picker on `wasm32` and routes picked bytes back
+    /// through `WorkerEvent::ExternalBytesOpened`.
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn trigger_wasm_file_open_picker(&self, accept: &'static str) -> Task<Message> {
+        let tx = self.worker_events_tx.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            if let Some((name, bytes)) = crate::platform::pick_file_to_open_async(accept).await {
+                let _ = tx.send(super::WorkerEvent::ExternalBytesOpened { name, bytes });
+            }
+        });
+        Task::none()
+    }
+}

@@ -58,6 +58,35 @@ struct PaneGpuSlot {
     last_quads: Option<Arc<[GpuQuad]>>,
 }
 
+/// Clamps requested glyph atlas dimensions to the GPU adapter's `max_texture_dimension_2d`
+/// limit (e.g., `2048` or `4096` on WebGL2 fallback), guaranteeing dimensions stay `>= 1`.
+#[must_use]
+pub fn clamp_atlas_dimensions(width: u32, height: u32, max_texture_dim: u32) -> (u32, u32) {
+    let limit = max_texture_dim.max(1);
+    (width.clamp(1, limit), height.clamp(1, limit))
+}
+
+/// Clips a CPU glyph atlas dirty region to stay strictly within `(tex_width, tex_height)`,
+/// returning `None` if the clipped rectangle is empty.
+#[must_use]
+pub fn clip_dirty_region(
+    rect: folio_typo::AtlasDirtyRegion,
+    tex_width: u32,
+    tex_height: u32,
+) -> Option<folio_typo::AtlasDirtyRegion> {
+    if rect.width == 0 || rect.height == 0 || rect.x >= tex_width || rect.y >= tex_height {
+        return None;
+    }
+    let clipped_w = rect.width.min(tex_width - rect.x);
+    let clipped_h = rect.height.min(tex_height - rect.y);
+    (clipped_w > 0 && clipped_h > 0).then_some(folio_typo::AtlasDirtyRegion {
+        x: rect.x,
+        y: rect.y,
+        width: clipped_w,
+        height: clipped_h,
+    })
+}
+
 /// Persistent GPU resources shared across all `DocumentPrimitive` panes inside Iced's renderer.
 pub struct DocumentPipeline {
     pipeline: wgpu::RenderPipeline,
@@ -67,6 +96,7 @@ pub struct DocumentPipeline {
     sampler: wgpu::Sampler,
     atlas_width: u32,
     atlas_height: u32,
+    max_texture_dim: u32,
     target_is_srgb: bool,
     uploaded_epoch: Option<u64>,
     frame_counter: u64,
@@ -312,44 +342,63 @@ impl DocumentPipeline {
         if aw == 0 || ah == 0 {
             return;
         }
-        if aw != self.atlas_width || ah != self.atlas_height {
-            self.recreate_atlas_and_bind_groups(device, aw, ah);
+        let (target_w, target_h) = clamp_atlas_dimensions(aw, ah, self.max_texture_dim);
+        if target_w != self.atlas_width || target_h != self.atlas_height {
+            self.recreate_atlas_and_bind_groups(device, target_w, target_h);
         }
         let current_epoch = atlas.epoch();
         if self.uploaded_epoch != Some(current_epoch) {
             let _ = atlas.take_dirty_regions();
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.atlas_texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                atlas.pixels(),
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(aw * 4),
-                    rows_per_image: Some(ah),
-                },
-                wgpu::Extent3d {
-                    width: aw,
-                    height: ah,
-                    depth_or_array_layers: 1,
-                },
-            );
+            let pixels = atlas.pixels();
+            if target_w == aw && target_h == ah {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.atlas_texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    pixels,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(aw * 4),
+                        rows_per_image: Some(ah),
+                    },
+                    wgpu::Extent3d {
+                        width: aw,
+                        height: ah,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            } else {
+                upload_dirty_rect(
+                    queue,
+                    &self.atlas_texture,
+                    (pixels, aw),
+                    folio_typo::AtlasDirtyRegion {
+                        x: 0,
+                        y: 0,
+                        width: target_w,
+                        height: target_h,
+                    },
+                    &mut self.dirty_staging,
+                );
+            }
             self.uploaded_epoch = Some(current_epoch);
             return;
         }
         let dirty = atlas.take_dirty_regions();
         let pixels = atlas.pixels();
         for rect in dirty {
-            upload_dirty_rect(
-                queue,
-                &self.atlas_texture,
-                (pixels, aw),
-                rect,
-                &mut self.dirty_staging,
-            );
+            if let Some(clipped) = clip_dirty_region(rect, self.atlas_width, self.atlas_height) {
+                upload_dirty_rect(
+                    queue,
+                    &self.atlas_texture,
+                    (pixels, aw),
+                    clipped,
+                    &mut self.dirty_staging,
+                );
+            }
         }
     }
 
@@ -401,8 +450,8 @@ impl DocumentPipeline {
 
 impl Pipeline for DocumentPipeline {
     fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
-        let atlas_width = 2048u32;
-        let atlas_height = 2048u32;
+        let max_texture_dim = device.limits().max_texture_dimension_2d.max(1);
+        let (atlas_width, atlas_height) = clamp_atlas_dimensions(2048, 2048, max_texture_dim);
         let target_is_srgb = format.is_srgb();
         let (atlas_texture, atlas_view, sampler) =
             Self::create_atlas_resources(device, queue, atlas_width, atlas_height);
@@ -416,6 +465,7 @@ impl Pipeline for DocumentPipeline {
             sampler,
             atlas_width,
             atlas_height,
+            max_texture_dim,
             target_is_srgb,
             uploaded_epoch: None,
             frame_counter: 0,
