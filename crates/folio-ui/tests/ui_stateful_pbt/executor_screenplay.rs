@@ -958,7 +958,13 @@ fn execute_create_entity_via_autocomplete(
         model.sync_search_after_context_change(model.search.focused_idx);
         return;
     };
-    let row_idx = usize::from(category_idx % 4);
+    let replacement = format!("[[{name}]]");
+    let Some(create_base) = auto_snap.1.iter().position(|k| k == &replacement) else {
+        let _ = app.update(Message::Document(DocumentSignal::CloseAutocomplete { pane_id }));
+        model.sync_search_after_context_change(model.search.focused_idx);
+        return;
+    };
+    let row_idx = create_base + usize::from(category_idx % 4);
     if row_idx >= auto_snap.1.len() {
         let _ = app.update(Message::Document(DocumentSignal::CloseAutocomplete { pane_id }));
         model.sync_search_after_context_change(model.search.focused_idx);
@@ -967,7 +973,6 @@ fn execute_create_entity_via_autocomplete(
 
     let meta_before = app.active_doc_metadata_snapshot().map(|(_, _, m)| m);
     let _ = app.update(Message::AcceptAutocompleteIndex(row_idx));
-    let replacement = format!("[[{name}]]");
     let cat = category_for_idx(category_idx);
 
     let next_meta = if cat == EntityCategory::Character {

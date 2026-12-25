@@ -774,6 +774,76 @@ fn regression_shrunk_512_stress_smart_quote_divider_and_prefix_shortcut_search_f
         SwarmProfile::TilingHeavy,
         4,
         &unicode_emdash_enter_trace,
-        (&done, &acts, &cov, start, (FIXTURES.len() + 3) as u32),
+        (&done, &acts, &cov, start, (FIXTURES.len() + 4) as u32),
+    );
+
+    // 4. Shrunk 512-case counterexample from pbt_l1_screenplay_heavy:
+    //    When an existing entity contains `name` as a prefix/substring (such as `"VALEN[@ARIST"`
+    //    containing `"Valen"`), `CreateEntityViaAutocomplete` must offset past the existing entity
+    //    rows to the trailing `"Create as <Category>"` rows (`insert_text == "[[Valen]]"`).
+    let create_entity_substring_collision_trace = vec![
+        UiAction::InsertScriptBlock {
+            kind: folio_core::ScriptElementKind::Character,
+            text_seed: 1,
+        },
+        UiAction::InsertScriptBlock {
+            kind: folio_core::ScriptElementKind::SceneHeading,
+            text_seed: 6,
+        },
+        UiAction::EditOrAddEntity {
+            target_seed: 5,
+            new_name_seed: 0,
+            category_idx: 0,
+            alias_seed: None,
+            case_sensitive: true,
+            include_prose: false,
+        },
+        UiAction::CiteBookmarkKey(0),
+        UiAction::InsertEntityTag {
+            name_seed: 4,
+            display_seed: None,
+        },
+        UiAction::EditOrAddEntity {
+            target_seed: 2,
+            new_name_seed: 1,
+            category_idx: 0,
+            alias_seed: None,
+            case_sensitive: false,
+            include_prose: false,
+        },
+        UiAction::PressEnter {
+            block_slot: 3,
+            pos_kind: BlockOffsetPos::Middle,
+        },
+        UiAction::SelectTab {
+            pane_slot: 3,
+            tab_slot: 0,
+        },
+        UiAction::AltLineCycle {
+            block_seed: 0,
+            text_seed: 4,
+            forward: false,
+        },
+        UiAction::ToggleDualDialogue { block_seed: 6 },
+        UiAction::EmacsPrefixChord(EmacsChord::KeepOnlyPane),
+        UiAction::PublishWorkflow {
+            toggle_mask: 6,
+            override_format_slot: Some(4),
+            submit: false,
+            rkey_seed: 5488,
+            outcome_kind: actions::PublishOutcomeKind::AllOk,
+            edit_title_desc: true,
+            set_post_url: true,
+        },
+        UiAction::CreateEntityViaAutocomplete {
+            name_seed: 4,
+            category_idx: 0,
+        },
+    ];
+    run_swarm_trace(
+        SwarmProfile::ScreenplayHeavy,
+        1,
+        &create_entity_substring_collision_trace,
+        (&done, &acts, &cov, start, (FIXTURES.len() + 4) as u32),
     );
 }
