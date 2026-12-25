@@ -557,7 +557,7 @@ proptest! {
     }
 }
 
-fn click_id_at_size(app: &mut FolioApp, size: Size, id: &'static str) {
+fn click_id_at_size(app: &mut FolioApp, size: Size, id: &'static str) -> Vec<Message> {
     let msgs: Vec<Message> = {
         let mut sim = Simulator::with_size(iced::Settings::default(), size, app.view());
         let _ = sim
@@ -565,9 +565,10 @@ fn click_id_at_size(app: &mut FolioApp, size: Size, id: &'static str) {
             .unwrap_or_else(|e| panic!("expected widget id {id:?} to be clickable at {size:?}: {e:?}"));
         sim.into_messages().collect()
     };
-    for msg in msgs {
+    for msg in msgs.iter().cloned() {
         let _ = app.update(msg);
     }
+    msgs
 }
 
 #[test]
@@ -811,8 +812,19 @@ fn multi_block_and_text_selection_bubbles_share_kit_component_and_block_actions(
     assert_eq!(app.inspect_ui_state().status_toast, "Copied 2 blocks");
 
     drag_select_full_blocks(&mut app, vp, 0, 1);
-    click_id_at_size(&mut app, vp, BLOCK_BUBBLE_PASTE_BELOW_ID);
-    let _ = app.update(Message::PasteBlocksBelowReady(pane, 2, None));
+    let paste_msgs = click_id_at_size(&mut app, vp, BLOCK_BUBBLE_PASTE_BELOW_ID);
+    let emitted_insert_at = paste_msgs
+        .iter()
+        .find_map(|m| match m {
+            Message::PasteBlocksBelow(p, idx) if *p == pane => Some(*idx),
+            _ => None,
+        })
+        .expect("clicking Paste below on multi-block bubble must emit PasteBlocksBelow");
+    assert_eq!(
+        emitted_insert_at, 2,
+        "multi-block Paste below must target last_block + 1 (gap 2), not inside the selection"
+    );
+    let _ = app.update(Message::PasteBlocksBelowReady(pane, emitted_insert_at, None));
     assert_eq!(
         app.inspect_ui_state().active_doc_blocks,
         vec![
@@ -824,15 +836,24 @@ fn multi_block_and_text_selection_bubbles_share_kit_component_and_block_actions(
         ]
     );
 
-    // Re-select blocks 0..=1, click + on multi-block bubble -> opens InsertPicker targeting gap 2.
+    // Re-select blocks 0..=1, click + on multi-block bubble, then click Divider inside the
+    // opened InsertPicker -> must insert Divider at last_block + 1 (index 2).
     drag_select_full_blocks(&mut app, vp, 0, 1);
-    click_id_at_size(&mut app, vp, BLOCK_INSERT_BOTTOM_BUTTON_ID);
-    {
+    let _ = click_id_at_size(&mut app, vp, BLOCK_INSERT_BOTTOM_BUTTON_ID);
+    let divider_msgs: Vec<Message> = {
         let mut sim = Simulator::with_size(iced::Settings::default(), vp, app.view());
         assert!(sim.find("Insert block").is_ok());
+        let _ = sim.click("Divider").expect("Divider tile in InsertPicker");
+        sim.into_messages().collect()
+    };
+    for m in divider_msgs {
+        let _ = app.update(m);
     }
-    let _ = app.update(Message::InsertBlockType(pane, 2, BlockType::Divider));
-    assert_eq!(app.inspect_ui_state().active_doc_blocks[2].0, BlockType::Divider);
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[2].0,
+        BlockType::Divider,
+        "multi-block + button must open InsertPicker targeting last_block + 1 (index 2)"
+    );
 
     // Re-select blocks 0..=1, click Cut on multi-block bubble -> removes both atomically.
     drag_select_full_blocks(&mut app, vp, 0, 1);
