@@ -7,7 +7,8 @@ use folio_ui::app::{
     FolioBootConfig, MULTI_BLOCK_SELECTION_PILL_ID, Message,
     SELECTION_BOLD_BUTTON_ID, SELECTION_COPY_BUTTON_ID, SELECTION_CUT_BUTTON_ID,
     SELECTION_ITALIC_BUTTON_ID, SELECTION_LINK_BUTTON_ID, SELECTION_LINK_INPUT_ID,
-    SELECTION_PASTE_BUTTON_ID, SELECTION_TOOLBAR_ID, SelectionFormatAction,
+    SELECTION_PASTE_BUTTON_ID, SELECTION_STRIKE_BUTTON_ID, SELECTION_TOOLBAR_ID,
+    SELECTION_UNDERLINE_BUTTON_ID, SelectionFormatAction,
 };
 use folio_ui::kit::BLOCK_BUBBLE_PASTE_BELOW_ID;
 use folio_ui::{
@@ -1233,7 +1234,8 @@ fn selection_toolbar_keeps_homologous_clipboard_order_for_inline_and_block_paste
         );
     }
 
-    // 1. On compact/touch viewports, copy inline text -> Bubble C puts inline Paste right after Cut and before Bold.
+    // 1. On compact/touch viewports, copy inline text -> Bubble C puts inline Paste right after Cut
+    //    and keeps all formatting icons (B < I < U < S < Link) inside a clamped horizontal scroller.
     let _ = app.update(Message::WindowResized(phone));
     app.set_active_cursor_and_mark(DocPos::new(0, 14), Some(DocPos::new(0, 6)));
     let _ = app.pump_focused_pane_frame(phone.width, phone.height);
@@ -1243,18 +1245,27 @@ fn selection_toolbar_keeps_homologous_clipboard_order_for_inline_and_block_paste
         let cut = sim.find(selector::id(SELECTION_CUT_BUTTON_ID)).expect("Cut").bounds();
         let paste = sim.find(selector::id(SELECTION_PASTE_BUTTON_ID)).expect("Inline paste").bounds();
         let bold = sim.find(selector::id(SELECTION_BOLD_BUTTON_ID)).expect("Bold").bounds();
+        let underline = sim.find(selector::id(SELECTION_UNDERLINE_BUTTON_ID)).expect("Underline").bounds();
+        let strike = sim.find(selector::id(SELECTION_STRIKE_BUTTON_ID)).expect("Strike").bounds();
         let link = sim.find(selector::id(SELECTION_LINK_BUTTON_ID)).expect("Link").bounds();
         let bar = sim.find(selector::id(SELECTION_TOOLBAR_ID)).expect("toolbar").bounds();
-        assert!(copy.x < cut.x && cut.x < paste.x && paste.x < bold.x && bold.x < link.x);
+        assert!(
+            copy.x < cut.x
+                && cut.x < paste.x
+                && paste.x < bold.x
+                && bold.x < underline.x
+                && underline.x < strike.x
+                && strike.x < link.x
+        );
         assert!(sim.find(selector::id(BLOCK_BUBBLE_PASTE_BELOW_ID)).is_err());
         assert!(
-            (bar.x + bar.width) - (link.x + link.width) <= 10.0,
-            "Bubble C with inline Paste must hug buttons tightly"
+            bar.x >= 0.0 && bar.x + bar.width <= phone.width + 0.5,
+            "horizontally scrollable Bubble C must stay inside phone viewport (bar={bar:?}, phone={phone:?})"
         );
     }
 
     // 2. Copy a whole block -> compact/touch Bubble C swaps the 3rd clipboard slot to badged Paste blocks below
-    //    in the exact same slot (Copy < Cut < PasteBlocks < Bold) and stays tightly clamped!
+    //    in the exact same slot (Copy < Cut < PasteBlocks < Bold < U < S < Link) and stays inside viewport!
     let _ = app.update(Message::BlockMenuCopy(pane, 1));
     app.set_active_cursor_and_mark(DocPos::new(0, 14), Some(DocPos::new(0, 6)));
     let _ = app.pump_focused_pane_frame(phone.width, phone.height);
@@ -1267,14 +1278,21 @@ fn selection_toolbar_keeps_homologous_clipboard_order_for_inline_and_block_paste
             .expect("Paste blocks below on Bubble C")
             .bounds();
         let bold = sim.find(selector::id(SELECTION_BOLD_BUTTON_ID)).expect("Bold").bounds();
+        let strike = sim.find(selector::id(SELECTION_STRIKE_BUTTON_ID)).expect("Strike").bounds();
         let link = sim.find(selector::id(SELECTION_LINK_BUTTON_ID)).expect("Link").bounds();
         let bar = sim.find(selector::id(SELECTION_TOOLBAR_ID)).expect("toolbar").bounds();
-        assert!(copy.x < cut.x && cut.x < paste_blocks.x && paste_blocks.x < bold.x && bold.x < link.x);
+        assert!(
+            copy.x < cut.x
+                && cut.x < paste_blocks.x
+                && paste_blocks.x < bold.x
+                && bold.x < strike.x
+                && strike.x < link.x
+        );
         assert!(sim.find(selector::id(SELECTION_PASTE_BUTTON_ID)).is_err());
         assert!(sim.find("1").is_ok());
         assert!(
-            (bar.x + bar.width) - (link.x + link.width) <= 10.0,
-            "Bubble C with badged Paste blocks below must hug buttons tightly (bar={bar:?}, link={link:?})"
+            bar.x >= 0.0 && bar.x + bar.width <= phone.width + 0.5,
+            "Bubble C with badged Paste blocks below must stay inside phone viewport (bar={bar:?})"
         );
     }
 }

@@ -66,7 +66,7 @@ pub fn kinetic_scrollbar_style(
 }
 
 macro_rules! delegate_inner_scrollable_passthrough {
-    () => {
+    ($($after:ident)?) => {
         fn children(&self) -> Vec<Tree> {
             vec![Tree {
                 tag: Widget::tag(&self.inner),
@@ -132,6 +132,7 @@ macro_rules! delegate_inner_scrollable_passthrough {
                 cursor,
                 viewport,
             );
+            $( self.$after(tree, renderer, layout, viewport); )?
         }
 
         fn overlay<'b>(
@@ -659,6 +660,30 @@ impl<'a, Message: 'a> From<KineticScrollable<'a, Message>> for Element<'a, Messa
     }
 }
 
+/// Computes `(show_left_fade, show_right_fade)` for a horizontal strip scroller from its current
+/// horizontal scroll offset, total content width, and visible viewport width (in logical px).
+#[must_use]
+pub fn compute_horizontal_edge_fades(
+    scroll_x: f32,
+    content_w: f32,
+    viewport_w: f32,
+) -> (bool, bool) {
+    if !content_w.is_finite()
+        || !viewport_w.is_finite()
+        || viewport_w <= 0.5
+        || content_w <= viewport_w + 1.0
+    {
+        return (false, false);
+    }
+    let max_scroll = (content_w - viewport_w).max(0.0);
+    let clamped_x = if scroll_x.is_finite() {
+        scroll_x.clamp(0.0, max_scroll)
+    } else {
+        0.0
+    };
+    (clamped_x > 1.0, (max_scroll - clamped_x) > 1.0)
+}
+
 /// Wraps a horizontal tab row in a hidden-scrollbar `Scrollable` that automatically scrolls
 /// `active_idx` into view when selection or geometry changes and supports horizontal touch swipes.
 pub fn horizontal_tab_scrollable<'a, Message: 'a>(
@@ -666,33 +691,90 @@ pub fn horizontal_tab_scrollable<'a, Message: 'a>(
     id: iced::widget::Id,
     active_idx: usize,
     item_count: usize,
-) -> HorizontalTabScroller<'a, Message> {
+) -> HorizontalTouchScroller<'a, Message> {
     use iced::widget::scrollable::{Direction, Scrollbar};
 
-    HorizontalTabScroller {
+    HorizontalTouchScroller {
         inner: iced::widget::scrollable(content)
             .id(id)
             .direction(Direction::Horizontal(Scrollbar::hidden()))
             .width(Length::Shrink),
-        active_idx,
-        item_count,
+        reveal_active: Some((active_idx, item_count)),
+        edge_fade_bg: None,
     }
 }
 
-/// Horizontal tab-strip wrapper keeping the active tab pill revealed and touch-scrollable.
-pub struct HorizontalTabScroller<'a, Message> {
-    inner: iced::widget::Scrollable<'a, Message>,
-    active_idx: usize,
-    item_count: usize,
+/// Wraps a horizontal action-button strip (such as Bubble C) in the shared touch-draggable
+/// horizontal scroller with subtle edge gradient fades (`fade_bg_rgba`) whenever buttons overflow
+/// the clamped bubble width.
+pub fn horizontal_strip_scrollable<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    id: iced::widget::Id,
+    fade_bg_rgba: [f32; 4],
+) -> HorizontalTouchScroller<'a, Message> {
+    use iced::widget::scrollable::{Direction, Scrollbar};
+
+    HorizontalTouchScroller {
+        inner: iced::widget::scrollable(content)
+            .id(id)
+            .direction(Direction::Horizontal(Scrollbar::hidden()))
+            .width(Length::Shrink),
+        reveal_active: None,
+        edge_fade_bg: Some(fade_bg_rgba),
+    }
 }
 
+/// Unified horizontal touch-scrollable strip wrapper shared by tab strips and floating bubbles.
+pub struct HorizontalTouchScroller<'a, Message> {
+    inner: iced::widget::Scrollable<'a, Message>,
+    reveal_active: Option<(usize, usize)>,
+    edge_fade_bg: Option<[f32; 4]>,
+}
+
+/// Backwards-compatible alias for [`HorizontalTouchScroller`].
+pub type HorizontalTabScroller<'a, Message> = HorizontalTouchScroller<'a, Message>;
+
 #[derive(Default)]
-struct HorizontalTabScrollerState {
+struct HorizontalTouchScrollerState {
     last_reveal_key: Option<(usize, usize, u32, i32, u32)>,
     finger: Option<touch::Finger>,
     start_pos: Point,
     last_x: f32,
     dragging: bool,
+    scroll_x: f32,
+    content_w: f32,
+    viewport_w: f32,
+}
+
+struct ReadHorizontalScrollMetrics {
+    read: bool,
+    scroll_x: f32,
+    content_w: f32,
+    viewport_w: f32,
+}
+
+impl Operation for ReadHorizontalScrollMetrics {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        if !self.read {
+            operate(self);
+        }
+    }
+
+    fn scrollable(
+        &mut self,
+        _id: Option<&iced::widget::Id>,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+        translation: Vector,
+        _state: &mut dyn Scrollable,
+    ) {
+        if !self.read {
+            self.read = true;
+            self.scroll_x = translation.x;
+            self.content_w = content_bounds.width;
+            self.viewport_w = bounds.width;
+        }
+    }
 }
 
 enum HorizontalScrollOpKind {
@@ -703,6 +785,9 @@ enum HorizontalScrollOpKind {
 struct HorizontalScrollOp {
     kind: HorizontalScrollOpKind,
     applied: bool,
+    resulting_x: f32,
+    content_w: f32,
+    viewport_w: f32,
 }
 
 impl Operation for HorizontalScrollOp {
@@ -739,6 +824,9 @@ impl Operation for HorizontalScrollOp {
             HorizontalScrollOpKind::Delta(dx) => cur_x + dx,
         }
         .clamp(0.0, max_x);
+        self.resulting_x = target_x;
+        self.content_w = content_bounds.width;
+        self.viewport_w = bounds.width;
         state.scroll_to(operation::scrollable::AbsoluteOffset {
             x: Some(target_x),
             y: None,
@@ -746,18 +834,192 @@ impl Operation for HorizontalScrollOp {
     }
 }
 
+impl<'a, Message: 'a> HorizontalTouchScroller<'a, Message> {
+    fn sync_edge_metrics(
+        &mut self,
+        state: &mut HorizontalTouchScrollerState,
+        child_tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+    ) {
+        if self.edge_fade_bg.is_none() {
+            return;
+        }
+        let mut metrics = ReadHorizontalScrollMetrics {
+            read: false,
+            scroll_x: 0.0,
+            content_w: 0.0,
+            viewport_w: 0.0,
+        };
+        Widget::operate(&mut self.inner, child_tree, layout, renderer, &mut metrics);
+        if metrics.read {
+            state.scroll_x = metrics.scroll_x;
+            state.content_w = metrics.content_w;
+            state.viewport_w = metrics.viewport_w;
+        }
+    }
+
+    fn apply_touch_delta(
+        &mut self,
+        st: &mut HorizontalTouchScrollerState,
+        ctx: &mut InnerUpdateCtx<'_, '_, Message>,
+        dx: f32,
+    ) {
+        let mut op = HorizontalScrollOp {
+            kind: HorizontalScrollOpKind::Delta(dx),
+            applied: false,
+            resulting_x: st.scroll_x,
+            content_w: st.content_w,
+            viewport_w: st.viewport_w,
+        };
+        Widget::operate(&mut self.inner, ctx.child_tree, ctx.layout, ctx.renderer, &mut op);
+        if op.applied {
+            st.scroll_x = op.resulting_x;
+            st.content_w = op.content_w;
+            st.viewport_w = op.viewport_w;
+        }
+    }
+
+    fn handle_touch_event(
+        &mut self,
+        st: &mut HorizontalTouchScrollerState,
+        touch_ev: touch::Event,
+        ctx: &mut InnerUpdateCtx<'_, '_, Message>,
+    ) -> bool {
+        match touch_ev {
+            touch::Event::FingerPressed { id, position }
+                if st.finger.is_none() && ctx.layout.bounds().contains(position) =>
+            {
+                st.finger = Some(id);
+                st.start_pos = position;
+                st.last_x = position.x;
+                st.dragging = false;
+                false
+            }
+            touch::Event::FingerMoved { id, position } if st.finger == Some(id) => {
+                let dx_tot = (position.x - st.start_pos.x).abs();
+                let dy_tot = (position.y - st.start_pos.y).abs();
+                if !st.dragging && dx_tot > TOUCH_SLOP_PX && dx_tot >= dy_tot {
+                    st.dragging = true;
+                    let lost = Event::Touch(touch::Event::FingerLost { id, position });
+                    let mut dropped = Vec::new();
+                    let mut scratch = Shell::new(&mut dropped);
+                    Widget::update(
+                        &mut self.inner,
+                        ctx.child_tree,
+                        &lost,
+                        ctx.layout,
+                        mouse::Cursor::Unavailable,
+                        ctx.renderer,
+                        ctx.clipboard,
+                        &mut scratch,
+                        ctx.viewport,
+                    );
+                }
+                if !st.dragging {
+                    return false;
+                }
+                let dx = st.last_x - position.x;
+                st.last_x = position.x;
+                self.apply_touch_delta(st, ctx, dx);
+                ctx.shell.capture_event();
+                ctx.shell.request_redraw();
+                true
+            }
+            touch::Event::FingerLifted { id, .. } | touch::Event::FingerLost { id, .. }
+                if st.finger == Some(id) =>
+            {
+                st.finger = None;
+                if st.dragging {
+                    st.dragging = false;
+                    ctx.shell.capture_event();
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn draw_edge_fades(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        layout: Layout<'_>,
+        viewport: &Rectangle,
+    ) {
+        let Some(bg_rgba) = self.edge_fade_bg else {
+            return;
+        };
+        let st = tree.state.downcast_ref::<HorizontalTouchScrollerState>();
+        let (show_left, show_right) =
+            compute_horizontal_edge_fades(st.scroll_x, st.content_w, st.viewport_w);
+        let bounds = layout.bounds();
+        let fade_w = 22.0_f32.min(bounds.width * 0.25);
+        if fade_w <= 1.0 {
+            return;
+        }
+        if show_left
+            && let Some(rect) = Rectangle::new(
+                Point::new(bounds.x, bounds.y),
+                Size::new(fade_w, bounds.height),
+            )
+            .intersection(viewport)
+        {
+            draw_horizontal_edge_fade(renderer, rect, bg_rgba, true);
+        }
+        if show_right
+            && let Some(rect) = Rectangle::new(
+                Point::new(bounds.x + bounds.width - fade_w, bounds.y),
+                Size::new(fade_w, bounds.height),
+            )
+            .intersection(viewport)
+        {
+            draw_horizontal_edge_fade(renderer, rect, bg_rgba, false);
+        }
+    }
+}
+
+fn draw_horizontal_edge_fade(
+    renderer: &mut iced::Renderer,
+    rect: Rectangle,
+    bg_rgba: [f32; 4],
+    left_opaque: bool,
+) {
+    use iced::advanced::Renderer as _;
+
+    let opaque = Color::from_rgba(bg_rgba[0], bg_rgba[1], bg_rgba[2], 0.96);
+    let transparent = Color::from_rgba(bg_rgba[0], bg_rgba[1], bg_rgba[2], 0.0);
+    let (start_col, end_col) = if left_opaque {
+        (opaque, transparent)
+    } else {
+        (transparent, opaque)
+    };
+    let linear = iced::gradient::Linear::new(iced::Radians(std::f32::consts::FRAC_PI_2))
+        .add_stop(0.0, start_col)
+        .add_stop(1.0, end_col);
+    renderer.fill_quad(
+        renderer::Quad {
+            bounds: rect,
+            ..renderer::Quad::default()
+        },
+        Background::Gradient(iced::Gradient::Linear(linear)),
+    );
+}
+
 impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer>
-    for HorizontalTabScroller<'a, Message>
+    for HorizontalTouchScroller<'a, Message>
 {
     fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<HorizontalTabScrollerState>()
+        tree::Tag::of::<HorizontalTouchScrollerState>()
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(HorizontalTabScrollerState::default())
+        tree::State::new(HorizontalTouchScrollerState::default())
     }
 
-    delegate_inner_scrollable_passthrough!();
+    delegate_inner_scrollable_passthrough!(draw_edge_fades);
 
     fn layout(
         &mut self,
@@ -767,21 +1029,22 @@ impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer>
     ) -> layout::Node {
         let node = Widget::layout(&mut self.inner, &mut tree.children[0], renderer, limits);
         let viewport_w = node.size().width;
-        if viewport_w > 0.5
+        let st = tree.state.downcast_mut::<HorizontalTouchScrollerState>();
+        if let Some((active_idx, item_count)) = self.reveal_active
+            && viewport_w > 0.5
             && let Some(child_node) = node
                 .children()
                 .first()
-                .and_then(|row_node| row_node.children().get(self.active_idx))
+                .and_then(|row_node| row_node.children().get(active_idx))
         {
             let child_bounds = child_node.bounds();
             let key = (
-                self.active_idx,
-                self.item_count,
+                active_idx,
+                item_count,
                 (viewport_w * 2.0).round() as u32,
                 (child_bounds.x * 2.0).round() as i32,
                 (child_bounds.width * 2.0).round() as u32,
             );
-            let st = tree.state.downcast_mut::<HorizontalTabScrollerState>();
             if st.last_reveal_key != Some(key) {
                 let mut op = HorizontalScrollOp {
                     kind: HorizontalScrollOpKind::Reveal {
@@ -789,6 +1052,9 @@ impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer>
                         child_w: child_bounds.width,
                     },
                     applied: false,
+                    resulting_x: 0.0,
+                    content_w: 0.0,
+                    viewport_w: 0.0,
                 };
                 Widget::operate(
                     &mut self.inner,
@@ -802,6 +1068,7 @@ impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer>
                 }
             }
         }
+        self.sync_edge_metrics(st, &mut tree.children[0], Layout::new(&node), renderer);
         node
     }
 
@@ -816,85 +1083,38 @@ impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer>
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        let st = tree.state.downcast_mut::<HorizontalTabScrollerState>();
-        if let Event::Touch(touch_ev) = event {
-            match *touch_ev {
-                touch::Event::FingerPressed { id, position }
-                    if st.finger.is_none() && layout.bounds().contains(position) =>
-                {
-                    st.finger = Some(id);
-                    st.start_pos = position;
-                    st.last_x = position.x;
-                    st.dragging = false;
-                }
-                touch::Event::FingerMoved { id, position } if st.finger == Some(id) => {
-                    let dx_tot = (position.x - st.start_pos.x).abs();
-                    let dy_tot = (position.y - st.start_pos.y).abs();
-                    if !st.dragging && dx_tot > TOUCH_SLOP_PX && dx_tot >= dy_tot {
-                        st.dragging = true;
-                        let lost = Event::Touch(touch::Event::FingerLost { id, position });
-                        let mut dropped = Vec::new();
-                        let mut scratch = Shell::new(&mut dropped);
-                        Widget::update(
-                            &mut self.inner,
-                            &mut tree.children[0],
-                            &lost,
-                            layout,
-                            mouse::Cursor::Unavailable,
-                            renderer,
-                            clipboard,
-                            &mut scratch,
-                            viewport,
-                        );
-                    }
-                    if st.dragging {
-                        let dx = st.last_x - position.x;
-                        st.last_x = position.x;
-                        let mut op = HorizontalScrollOp {
-                            kind: HorizontalScrollOpKind::Delta(dx),
-                            applied: false,
-                        };
-                        Widget::operate(
-                            &mut self.inner,
-                            &mut tree.children[0],
-                            layout,
-                            renderer,
-                            &mut op,
-                        );
-                        shell.capture_event();
-                        shell.request_redraw();
-                        return;
-                    }
-                }
-                touch::Event::FingerLifted { id, .. } | touch::Event::FingerLost { id, .. }
-                    if st.finger == Some(id) =>
-                {
-                    st.finger = None;
-                    if st.dragging {
-                        st.dragging = false;
-                        shell.capture_event();
-                        return;
-                    }
-                }
-                _ => {}
-            }
-        }
-        Widget::update(
-            &mut self.inner,
-            &mut tree.children[0],
-            event,
+        let st = tree.state.downcast_mut::<HorizontalTouchScrollerState>();
+        let mut ctx = InnerUpdateCtx {
+            child_tree: &mut tree.children[0],
             layout,
             cursor,
             renderer,
             clipboard,
             shell,
             viewport,
+        };
+        if let Event::Touch(touch_ev) = event
+            && self.handle_touch_event(st, *touch_ev, &mut ctx)
+        {
+            return;
+        }
+        Widget::update(
+            &mut self.inner,
+            ctx.child_tree,
+            event,
+            ctx.layout,
+            ctx.cursor,
+            ctx.renderer,
+            ctx.clipboard,
+            ctx.shell,
+            ctx.viewport,
         );
+        self.sync_edge_metrics(st, ctx.child_tree, ctx.layout, ctx.renderer);
     }
 }
 
-impl<'a, Message: 'a> From<HorizontalTabScroller<'a, Message>> for Element<'a, Message> {
-    fn from(s: HorizontalTabScroller<'a, Message>) -> Self {
+impl<'a, Message: 'a> From<HorizontalTouchScroller<'a, Message>> for Element<'a, Message> {
+    fn from(s: HorizontalTouchScroller<'a, Message>) -> Self {
         Self::new(s)
     }
 }

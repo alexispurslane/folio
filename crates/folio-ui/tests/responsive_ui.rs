@@ -1149,6 +1149,32 @@ proptest! {
             );
         }
     }
+    #[test]
+    fn pbt_horizontal_strip_edge_fades_reflect_remaining_scroll_travel(
+        scroll_x in prop_oneof![
+            Just(f32::NAN),
+            Just(f32::INFINITY),
+            Just(f32::NEG_INFINITY),
+            -50.0f32..=1200.0,
+        ],
+        content_w in 0.0f32..=1200.0,
+        viewport_w in 0.0f32..=1200.0,
+    ) {
+        let (left, right) =
+            folio_ui::kinetic_scrollable::compute_horizontal_edge_fades(scroll_x, content_w, viewport_w);
+        if content_w <= viewport_w + 1.0 || viewport_w <= 0.5 {
+            prop_assert!(!left && !right, "non-overflowing strip must show no edge fades");
+        } else {
+            let max_scroll = (content_w - viewport_w).max(0.0);
+            let clamped_x = if scroll_x.is_finite() {
+                scroll_x.clamp(0.0, max_scroll)
+            } else {
+                0.0
+            };
+            prop_assert_eq!(left, clamped_x > 1.0);
+            prop_assert_eq!(right, (max_scroll - clamped_x) > 1.0);
+        }
+    }
 }
 
 #[test]
@@ -2482,38 +2508,22 @@ fn bdd_high_dpi_phone_scales_kit_controls_bubbles_and_menus_without_clipping_acr
         true,
     );
 
-    // Bubble C on phone: [Copy] [Cut] | [B] [I] [Link] at full 48x48 dp, hiding U and S
+    // Bubble C on phone: full `[Copy] [Cut] [Paste?] | [B] [I] [U] [S] | [Link]` at 48x48 dp,
+    // scrolling horizontally inside the clamped bubble whenever wider than the phone viewport.
     app.set_active_cursor_and_mark(
         folio_core::DocPos::new(1, 15),
         Some(folio_core::DocPos::new(1, 0)),
     );
     let _ = app.pump_focused_pane_frame(pixel8.width, pixel8.height);
     assert_48dp("Bubble C", find_id_bounds(&app, pixel8, folio_ui::app::SELECTION_TOOLBAR_ID), true);
-    assert_48dp(
-        "Bubble C Bold",
-        find_id_bounds(&app, pixel8, folio_ui::app::SELECTION_BOLD_BUTTON_ID),
-        true,
-    );
-    assert_48dp(
-        "Bubble C Italic",
-        find_id_bounds(&app, pixel8, folio_ui::app::SELECTION_ITALIC_BUTTON_ID),
-        true,
-    );
-    assert_48dp(
-        "Bubble C Link",
-        find_id_bounds(&app, pixel8, folio_ui::app::SELECTION_LINK_BUTTON_ID),
-        true,
-    );
-    {
-        let mut sim = sim_at(&app, pixel8);
-        assert!(
-            sim.find(selector::id(folio_ui::app::SELECTION_UNDERLINE_BUTTON_ID)).is_err(),
-            "phone Bubble C must hide Underline so all buttons fit at 48x48 dp"
-        );
-        assert!(
-            sim.find(selector::id(folio_ui::app::SELECTION_STRIKE_BUTTON_ID)).is_err(),
-            "phone Bubble C must hide Strikethrough so all buttons fit at 48x48 dp"
-        );
+    for (label, id) in [
+        ("Bubble C Bold", folio_ui::app::SELECTION_BOLD_BUTTON_ID),
+        ("Bubble C Italic", folio_ui::app::SELECTION_ITALIC_BUTTON_ID),
+        ("Bubble C Underline", folio_ui::app::SELECTION_UNDERLINE_BUTTON_ID),
+        ("Bubble C Strikethrough", folio_ui::app::SELECTION_STRIKE_BUTTON_ID),
+        ("Bubble C Link", folio_ui::app::SELECTION_LINK_BUTTON_ID),
+    ] {
+        assert_48dp(label, find_id_bounds(&app, pixel8, id), true);
     }
     app.set_active_cursor_and_mark(folio_core::DocPos::new(1, 0), None);
 

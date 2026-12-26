@@ -1287,8 +1287,8 @@ fn text_selection_bubble_hides_paste_for_empty_and_blocks_and_is_copy_only_on_bi
         });
     let _ = app.pump_focused_pane_frame(vp.width, vp.height);
 
-    // 1. Empty clipboard on prose selection on phone -> Copy, Cut, B, I, Link visible;
-    //    Paste, Underline, and Strikethrough hidden so all buttons fit at 48x48 dp.
+    // 1. Empty clipboard on prose selection on phone -> Copy, Cut, B, I, U, S, Link all present
+    //    inside the horizontally scrollable 48x48 dp Bubble C; Paste stays hidden.
     app.set_active_cursor_and_mark(DocPos::new(0, 14), Some(DocPos::new(0, 6)));
     let _ = app.pump_focused_pane_frame(vp.width, vp.height);
     {
@@ -1298,8 +1298,8 @@ fn text_selection_bubble_hides_paste_for_empty_and_blocks_and_is_copy_only_on_bi
         assert!(sim.find(selector::id(SELECTION_PASTE_BUTTON_ID)).is_err());
         assert!(sim.find(selector::id(SELECTION_BOLD_BUTTON_ID)).is_ok());
         assert!(sim.find(selector::id(SELECTION_ITALIC_BUTTON_ID)).is_ok());
-        assert!(sim.find(selector::id(SELECTION_UNDERLINE_BUTTON_ID)).is_err());
-        assert!(sim.find(selector::id(SELECTION_STRIKE_BUTTON_ID)).is_err());
+        assert!(sim.find(selector::id(SELECTION_UNDERLINE_BUTTON_ID)).is_ok());
+        assert!(sim.find(selector::id(SELECTION_STRIKE_BUTTON_ID)).is_ok());
         assert!(sim.find(selector::id(SELECTION_LINK_BUTTON_ID)).is_ok());
     }
 

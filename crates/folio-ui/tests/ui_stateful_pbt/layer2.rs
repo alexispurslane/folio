@@ -6767,3 +6767,173 @@ fn l2_high_dpi_phone_scales_buttons_and_bubbles_while_desktop_stays_invariant() 
     assert!(apply_messages(&mut app, msgs) > 0);
     assert_ne!(app.inspect_ui_state().active_doc_blocks, edited_blocks);
 }
+
+struct ScrollerMetrics(iced::widget::Id);
+impl iced_test::Selector for ScrollerMetrics {
+    type Output = (iced::Rectangle, iced::Rectangle, iced::Vector);
+    fn select(&mut self, candidate: iced_test::selector::Candidate<'_>) -> Option<Self::Output> {
+        match candidate {
+            iced_test::selector::Candidate::Scrollable {
+                id,
+                bounds,
+                content_bounds,
+                translation,
+                ..
+            } if id == Some(&self.0) => Some((bounds, content_bounds, translation)),
+            _ => None,
+        }
+    }
+    fn description(&self) -> String {
+        "Bubble C horizontal scroller metrics".into()
+    }
+}
+
+#[test]
+fn l2_phone_bubble_c_scrolls_horizontally_to_underline_strikethrough_and_link() {
+    use iced::{Event, touch};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let (paths, _, _) = setup_fixtures(tmp.path(), false);
+    let doc_path = tmp.path().join("bubble_scroll.md");
+    std::fs::write(
+        &doc_path,
+        "# Heading\n\nAlpha luminous omega paragraph for horizontal bubble scroll.",
+    )
+    .expect("write doc");
+    let mut app = boot_headless_app(
+        paths.settings_path.clone(),
+        paths.personal_dict_path.clone(),
+        paths.citations_db_path.clone(),
+        vec![doc_path],
+    );
+    let phone_vp = Size::new(360.0, 740.0);
+    let _ = app.update(Message::WindowResized(phone_vp));
+    let _ = app.pump_focused_pane_frame(phone_vp.width, phone_vp.height);
+
+    // Put inline text on clipboard so all 8 buttons (`Copy Cut Paste | B I U S | Link`) are active
+    // and overflow the 360 dp viewport cleanly.
+    app.set_active_cursor_and_mark(
+        folio_core::DocPos::new(1, 14),
+        Some(folio_core::DocPos::new(1, 6)),
+    );
+    let _ = app.update(Message::SelectionFormat(
+        folio_ui::app::SelectionFormatAction::Copy,
+    ));
+    app.set_active_cursor_and_mark(
+        folio_core::DocPos::new(1, 14),
+        Some(folio_core::DocPos::new(1, 6)),
+    );
+    let _ = app.pump_focused_pane_frame(phone_vp.width, phone_vp.height);
+
+    let scroller_id = iced::widget::Id::new(folio_ui::app::SELECTION_TOOLBAR_SCROLLER_ID);
+    let mut sim = Simulator::with_size(IcedSettings::default(), phone_vp, app.view());
+    let bar = sim
+        .find(iced_test::selector::id(SELECTION_TOOLBAR_ID))
+        .expect("Bubble C visible")
+        .bounds();
+    assert!(
+        bar.x >= 0.0 && bar.x + bar.width <= phone_vp.width + 0.5,
+        "Bubble C must stay clamped inside phone viewport: {bar:?}"
+    );
+    let (scroll_b, content_b, init_tr) = sim
+        .find(ScrollerMetrics(scroller_id.clone()))
+        .expect("Bubble C horizontal scroller present");
+    assert!(
+        content_b.width > scroll_b.width + 10.0,
+        "8-button 48 dp Bubble C must overflow 360 dp viewport and scroll: content={content_b:?}, view={scroll_b:?}"
+    );
+    assert!(init_tr.x.abs() < 0.5);
+
+    // Swipe finger left across the bubble to reveal Strikethrough and Link without misfiring a button.
+    let finger = touch::Finger(1);
+    let y = scroll_b.center_y();
+    let start_x = scroll_b.x + scroll_b.width - 28.0;
+    let swipe_events = [
+        Event::Touch(touch::Event::FingerPressed {
+            id: finger,
+            position: iced::Point::new(start_x, y),
+        }),
+        Event::Touch(touch::Event::FingerMoved {
+            id: finger,
+            position: iced::Point::new(start_x - 32.0, y),
+        }),
+        Event::Touch(touch::Event::FingerMoved {
+            id: finger,
+            position: iced::Point::new(start_x - 140.0, y),
+        }),
+        Event::Touch(touch::Event::FingerLifted {
+            id: finger,
+            position: iced::Point::new(start_x - 140.0, y),
+        }),
+    ];
+    let _ = sim.simulate(swipe_events);
+
+    // Verify scroll offset advanced and Strikethrough / Link are now clickable inside the visible viewport.
+    let (scroll_after, _content_after, after_tr) = sim
+        .find(ScrollerMetrics(scroller_id))
+        .expect("scroller after swipe");
+    assert!(
+        after_tr.x > 40.0,
+        "swiping left must advance horizontal scroll offset, got translation={after_tr:?}"
+    );
+    let strike_b = sim
+        .find(iced_test::selector::id(SELECTION_STRIKE_BUTTON_ID))
+        .expect("Strikethrough button present")
+        .bounds();
+    let strike_visible_x = strike_b.x - after_tr.x;
+    assert!(
+        strike_visible_x >= scroll_after.x - 1.0
+            && strike_visible_x + strike_b.width <= scroll_after.x + scroll_after.width + 1.0,
+        "Strikethrough must be revealed inside Bubble C viewport after swipe: strike={strike_b:?}, tr={after_tr:?}, view={scroll_after:?}"
+    );
+    let click_pt = iced::Point::new(strike_visible_x + strike_b.width * 0.5, strike_b.center_y());
+    sim.point_at(click_pt);
+    let _ = sim.simulate(iced_test::simulator::click());
+    let all_msgs: Vec<_> = sim.into_messages().collect();
+    assert!(
+        !all_msgs.iter().any(|m| matches!(
+            m,
+            Message::SelectionFormat(
+                folio_ui::app::SelectionFormatAction::Copy
+                    | folio_ui::app::SelectionFormatAction::Cut
+                    | folio_ui::app::SelectionFormatAction::Paste
+                    | folio_ui::app::SelectionFormatAction::Toggle(
+                        folio_core::InlineFormatKind::Bold | folio_core::InlineFormatKind::Italic
+                    )
+            )
+        )),
+        "horizontal touch swipe on Bubble C must scroll without firing a button under the finger: {all_msgs:?}"
+    );
+    assert!(
+        all_msgs.iter().any(|m| matches!(
+            m,
+            Message::SelectionFormat(folio_ui::app::SelectionFormatAction::Toggle(
+                folio_core::InlineFormatKind::Strikethrough
+            ))
+        )),
+        "clicking revealed Strikethrough button must emit Toggle(Strikethrough), got {all_msgs:?}"
+    );
+    apply_messages(&mut app, all_msgs);
+    assert!(
+        app.inspect_ui_state().active_doc_blocks[1]
+            .1
+            .contains("~~luminous~~"),
+        "Strikethrough action must wrap selected text in ~~...~~"
+    );
+
+    // Also verify Underline button is reachable and applies <u>...</u> on phone.
+    app.set_active_cursor_and_mark(
+        folio_core::DocPos::new(1, 5),
+        Some(folio_core::DocPos::new(1, 0)),
+    );
+    let _ = app.pump_focused_pane_frame(phone_vp.width, phone_vp.height);
+    let _ = app.update(Message::SelectionFormat(
+        folio_ui::app::SelectionFormatAction::Toggle(folio_core::InlineFormatKind::Underline),
+    ));
+    assert!(
+        app.inspect_ui_state().active_doc_blocks[1]
+            .1
+            .contains("<u>Alpha</u>"),
+        "Underline action must wrap selected text in <u>...</u>"
+    );
+}
