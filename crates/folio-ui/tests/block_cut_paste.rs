@@ -1106,9 +1106,10 @@ fn assert_bib_selection_copy_only(app: &mut FolioApp, vp: Size, bib_idx: usize) 
 
 #[test]
 fn multi_block_and_text_selection_bubbles_share_kit_component_and_block_actions() {
-    let vp = Size::new(1100.0, 760.0);
+    let vp = Size::new(390.0, 844.0);
     let (_dir, mut app) = boot_app_with_markdown("# First\n\n> Second\n\nThird");
     let pane = app.inspect_ui_state().focused_pane;
+    let _ = app.update(Message::WindowResized(vp));
     let _ = app.pump_focused_pane_frame(vp.width, vp.height);
 
     // Text selection bubble shares FLOATING_BUBBLE_HEIGHT_PX.
@@ -1255,9 +1256,10 @@ fn multi_block_and_text_selection_bubbles_share_kit_component_and_block_actions(
 
 #[test]
 fn text_selection_bubble_hides_paste_for_empty_and_blocks_and_is_copy_only_on_bibliography() {
-    let vp = Size::new(1100.0, 760.0);
+    let vp = Size::new(390.0, 844.0);
     let (_dir, mut app) = boot_app_with_markdown("Alpha luminous prose.\n\nSecond paragraph.");
     let pane = app.inspect_ui_state().focused_pane;
+    let _ = app.update(Message::WindowResized(vp));
     let doc_id = app.workspace.active_tab_of(pane).expect("active tab").doc_id;
     app.documents
         .get(&doc_id)
@@ -1737,25 +1739,25 @@ fn delete_block_confirmation_dialog_respects_cancel_confirm_dont_ask_again_and_s
     assert!(!app.is_delete_blocks_confirm_open());
     assert_eq!(active_block_texts(&app).len(), 6);
 
-    // 2. Bubble B with 2 blocks selected -> "Delete 2 blocks?"; Cancel preserves selection & blocks!
-    let _ = app.update(Message::WindowResized(vp));
-    let _ = app.pump_focused_pane_frame(vp.width, vp.height);
-    drag_select_full_blocks(&mut app, vp, 0, 1);
-    click_id_at_size(&mut app, vp, BLOCK_BUBBLE_DELETE_ID);
-    assert_delete_modal_visible(&app, vp, "Delete 2 blocks?");
-    click_id_at_size(&mut app, vp, CONFIRM_DELETE_BLOCKS_CANCEL_ID);
+    // 2. Bubble B (compact/mobile) with 2 blocks selected -> "Delete 2 blocks?"; Cancel preserves selection & blocks!
+    drag_select_full_blocks(&mut app, phone, 0, 1);
+    click_id_at_size(&mut app, phone, BLOCK_BUBBLE_DELETE_ID);
+    assert_delete_modal_visible(&app, phone, "Delete 2 blocks?");
+    click_id_at_size(&mut app, phone, CONFIRM_DELETE_BLOCKS_CANCEL_ID);
     assert!(!app.is_delete_blocks_confirm_open());
     assert_eq!(active_block_texts(&app).len(), 6);
     assert_eq!(app.active_selected_block_count(), 2);
 
     // 3. Re-click Delete and confirm via button -> deletes both selected blocks.
-    click_id_at_size(&mut app, vp, BLOCK_BUBBLE_DELETE_ID);
-    click_id_at_size(&mut app, vp, CONFIRM_DELETE_BLOCKS_CONFIRM_ID);
+    click_id_at_size(&mut app, phone, BLOCK_BUBBLE_DELETE_ID);
+    click_id_at_size(&mut app, phone, CONFIRM_DELETE_BLOCKS_CONFIRM_ID);
     assert!(!app.is_delete_blocks_confirm_open());
     assert_eq!(active_block_texts(&app), vec!["Three", "Four", "Five", "Six"]);
 
     // 4. Desktop bare gutter BlockMenu Delete ALSO triggers confirmation; checking "Don't ask again"
     //    and confirming persists confirm_block_delete = false to settings.json!
+    let _ = app.update(Message::WindowResized(vp));
+    let _ = app.pump_focused_pane_frame(vp.width, vp.height);
     open_block_menu(&mut app, 0);
     click_id_at_size(&mut app, vp, BLOCK_MENU_DELETE_ID);
     assert!(app.is_delete_blocks_confirm_open());
@@ -1771,13 +1773,16 @@ fn delete_block_confirmation_dialog_respects_cancel_confirm_dont_ask_again_and_s
     );
     assert_eq!(active_block_texts(&app), vec!["Four", "Five", "Six"]);
 
-    // 5. Subsequent Delete tap deletes immediately WITHOUT opening a confirmation dialog!
-    drag_select_full_blocks(&mut app, vp, 0, 0);
-    click_id_at_size(&mut app, vp, BLOCK_BUBBLE_DELETE_ID);
+    // 5. Subsequent Delete tap on mobile Bubble B deletes immediately WITHOUT opening a confirmation dialog!
+    let _ = app.update(Message::WindowResized(phone));
+    let _ = app.pump_focused_pane_frame(phone.width, phone.height);
+    drag_select_full_blocks(&mut app, phone, 0, 0);
+    click_id_at_size(&mut app, phone, BLOCK_BUBBLE_DELETE_ID);
     assert!(!app.is_delete_blocks_confirm_open());
     assert_eq!(active_block_texts(&app), vec!["Five", "Six"]);
 
     // 6. Re-enabling SETTINGS_CONFIRM_BLOCK_DELETE_ID in Settings -> Writing restores the dialog!
+    let _ = app.update(Message::WindowResized(vp));
     let _ = app.update(Message::OpenSettingsTab(SettingsTab::Writing));
     click_id_at_size(&mut app, vp, SETTINGS_CONFIRM_BLOCK_DELETE_ID);
     assert!(app.settings.confirmations.confirm_block_delete);
@@ -1785,23 +1790,25 @@ fn delete_block_confirmation_dialog_respects_cancel_confirm_dont_ask_again_and_s
     let _ = app.update(Message::CloseSettings);
 
     // 7. Escape dismisses the modal without deleting, and Enter confirms it!
-    drag_select_full_blocks(&mut app, vp, 0, 0);
-    click_id_at_size(&mut app, vp, BLOCK_BUBBLE_DELETE_ID);
+    let _ = app.update(Message::WindowResized(phone));
+    let _ = app.pump_focused_pane_frame(phone.width, phone.height);
+    drag_select_full_blocks(&mut app, phone, 0, 0);
+    click_id_at_size(&mut app, phone, BLOCK_BUBBLE_DELETE_ID);
     assert!(app.is_delete_blocks_confirm_open());
     send_named_key(
         &mut app,
-        vp,
+        phone,
         iced::keyboard::key::Named::Escape,
         iced::keyboard::key::Code::Escape,
     );
     assert!(!app.is_delete_blocks_confirm_open());
     assert_eq!(active_block_texts(&app).len(), 2);
 
-    click_id_at_size(&mut app, vp, BLOCK_BUBBLE_DELETE_ID);
+    click_id_at_size(&mut app, phone, BLOCK_BUBBLE_DELETE_ID);
     assert!(app.is_delete_blocks_confirm_open());
     send_named_key(
         &mut app,
-        vp,
+        phone,
         iced::keyboard::key::Named::Enter,
         iced::keyboard::key::Code::Enter,
     );
@@ -1893,19 +1900,44 @@ fn no_duplicate_buttons_in_block_menu_and_insert_picker_when_bubble_exposes_acti
     }
     let _ = app.update(Message::DismissOverlay);
 
-    // 3. Desktop with Bubble B (blocks selected) + Blocks clipboard -> BlockMenu & InsertPicker omit duplicates!
+    // 3. Desktop with blocks selected (NO Bubble B on wide desktop!) -> BlockMenu & InsertPicker SHOW actions!
     let _ = app.update(Message::BlockMenuCopy(pane, 0));
     let _ = app.update(Message::WindowResized(desktop));
     // Clear touch flag via mouse LeftPressed (inside drag_select_full_blocks).
     let _ = app.pump_focused_pane_frame(desktop.width, desktop.height);
     drag_select_full_blocks(&mut app, desktop, 0, 1);
-    click_id_at_size(&mut app, desktop, BLOCK_INSERT_BOTTOM_BUTTON_ID);
+    {
+        let mut sim = Simulator::with_size(iced::Settings::default(), desktop, app.view());
+        assert!(
+            sim.find(selector::id(MULTI_BLOCK_SELECTION_PILL_ID)).is_err(),
+            "wide desktop pointer must NOT show floating Bubble B when blocks are selected"
+        );
+    }
+    open_block_menu(&mut app, 0);
+    {
+        let mut sim = Simulator::with_size(iced::Settings::default(), desktop, app.view());
+        assert!(sim.find("2 blocks selected").is_ok());
+        assert!(
+            sim.find(selector::id(BLOCK_MENU_COPY_ID)).is_ok(),
+            "wide desktop multi-block BlockMenu must expose Copy since Bubble B is hidden on desktop"
+        );
+        assert!(sim.find(selector::id(BLOCK_MENU_CUT_ID)).is_ok());
+        assert!(sim.find(selector::id(BLOCK_MENU_PASTE_BELOW_ID)).is_ok());
+        assert!(sim.find(selector::id(BLOCK_MENU_DELETE_ID)).is_ok());
+    }
+    let _ = app.update(Message::DismissOverlay);
+    assert_eq!(
+        app.active_selected_block_count(),
+        2,
+        "Escape on wide desktop multi-block BlockMenu must preserve selected_blocks"
+    );
+    let _ = app.update(Message::OpenInsertPicker(pane, 2, 120.0, 200.0));
     {
         let mut sim = Simulator::with_size(iced::Settings::default(), desktop, app.view());
         assert!(sim.find("Insert block").is_ok());
         assert!(
-            sim.find(selector::id(INSERT_PICKER_PASTE_BUTTON_ID)).is_err(),
-            "InsertPicker opened from Bubble B with Blocks clipboard must omit duplicate Paste row"
+            sim.find(selector::id(INSERT_PICKER_PASTE_BUTTON_ID)).is_ok(),
+            "wide desktop InsertPicker must expose Paste blocks row even with selected_blocks"
         );
     }
     let _ = app.update(Message::DismissOverlay);
@@ -1953,9 +1985,10 @@ fn no_duplicate_buttons_in_block_menu_and_insert_picker_when_bubble_exposes_acti
 
 #[test]
 fn bubble_b_inline_paste_replaces_selected_blocks_and_clears_selection_while_guarding_non_contiguous() {
-    let vp = Size::new(1100.0, 760.0);
+    let vp = Size::new(390.0, 844.0);
     let (_dir, mut app) = boot_app_with_markdown("# Alpha\n\n> Beta\n\nGamma\n\n---\n\nDelta");
     let pane = app.inspect_ui_state().focused_pane;
+    let _ = app.update(Message::WindowResized(vp));
     let _ = app.pump_focused_pane_frame(vp.width, vp.height);
 
     // Copy inline text "Replaced" so clipboard holds ClipboardKind::Text.
@@ -2047,9 +2080,10 @@ fn bubble_b_inline_paste_replaces_selected_blocks_and_clears_selection_while_gua
 
 #[test]
 fn bubble_c_cross_block_selection_pastes_blocks_below_end_block_and_clears_selection() {
-    let vp = Size::new(1100.0, 760.0);
+    let vp = Size::new(390.0, 844.0);
     let (_dir, mut app) = boot_app_with_markdown("Alpha one two\n\nBeta three four\n\nGamma five six");
     let pane = app.inspect_ui_state().focused_pane;
+    let _ = app.update(Message::WindowResized(vp));
     let _ = app.pump_focused_pane_frame(vp.width, vp.height);
 
     // Copy 2 blocks (0..=1) so clipboard holds Blocks { count: 2 }.
@@ -2174,13 +2208,15 @@ fn sole_metadata_bubble_omits_copy_cut_and_shows_only_paste_blocks_when_blocks_c
 }
 
 #[test]
-fn regression_desktop_hover_insert_bar_stays_suppressed_while_bubble_b_is_active() {
+fn regression_desktop_hover_insert_bar_stays_visible_with_selected_blocks_and_hidden_on_mobile_bubble_b() {
     let desktop = Size::new(1100.0, 760.0);
+    let phone = Size::new(390.0, 844.0);
     let (_dir, mut app) = boot_app_with_markdown("First block.\n\nSecond block.");
     let pane = app.inspect_ui_state().focused_pane;
+    let _ = app.update(Message::WindowResized(desktop));
     let _ = app.pump_focused_pane_frame(desktop.width, desktop.height);
 
-    // Select block 0 so Bubble B is active on desktop, then hover block 0's top edge.
+    // Wide desktop pointer with selected_blocks: NO Bubble B, desktop hover top insert bar stays available.
     app.select_blocks_in_active_pane(&[0]);
     let _ = app.pump_focused_pane_frame(desktop.width, desktop.height);
     let br0 = app
@@ -2198,32 +2234,42 @@ fn regression_desktop_hover_insert_bar_stays_suppressed_while_bubble_b_is_active
     {
         let mut sim = Simulator::with_size(iced::Settings::default(), desktop, app.view());
         assert!(
-            sim.find(selector::id(MULTI_BLOCK_SELECTION_PILL_ID)).is_ok(),
-            "Bubble B must stay visible while block 0 is selected"
+            sim.find(selector::id(MULTI_BLOCK_SELECTION_PILL_ID)).is_err(),
+            "Bubble B must NOT render on wide desktop pointer"
         );
         assert!(
-            sim.find(selector::id(folio_ui::BLOCK_INSERT_TOP_BUTTON_ID)).is_err(),
-            "desktop hover top insert bar must stay suppressed while Bubble B exposes +"
+            sim.find(selector::id(folio_ui::BLOCK_INSERT_TOP_BUTTON_ID)).is_ok(),
+            "desktop hover top insert bar stays available on wide desktop pointer"
         );
     }
 
-    // Clear block selection -> desktop hover top insert bar appears cleanly again.
-    app.set_active_cursor_and_mark(DocPos::new(0, 0), None);
-    let _ = app.pump_focused_pane_frame(desktop.width, desktop.height);
+    // Compact/mobile viewport with Bubble B active -> Bubble B renders and suppresses hover top insert bar.
+    let _ = app.update(Message::WindowResized(phone));
+    let _ = app.pump_focused_pane_frame(phone.width, phone.height);
+    let br0_phone = app
+        .render_pane_frame(pane, phone.width, phone.height)
+        .expect("render phone frame")
+        .block_rects
+        .into_iter()
+        .find(|br| br.block_idx == 0)
+        .expect("block 0 visible on phone");
     let _ = app.update(Message::Document(folio_ui::DocumentSignal::HoverChanged {
         pane_id: pane.0,
-        hovered: Some(folio_ui::HoveredBlock::new(br0, folio_ui::BlockInsertEdge::Top)),
-        pointer_window_y: br0.y,
+        hovered: Some(folio_ui::HoveredBlock::new(
+            br0_phone,
+            folio_ui::BlockInsertEdge::Top,
+        )),
+        pointer_window_y: br0_phone.y,
     }));
     {
-        let mut sim = Simulator::with_size(iced::Settings::default(), desktop, app.view());
+        let mut sim = Simulator::with_size(iced::Settings::default(), phone, app.view());
         assert!(
-            sim.find(selector::id(folio_ui::BLOCK_INSERT_TOP_BUTTON_ID)).is_ok(),
-            "desktop hover top insert bar must reappear once block selection clears"
+            sim.find(selector::id(MULTI_BLOCK_SELECTION_PILL_ID)).is_ok(),
+            "Bubble B must render on compact/mobile viewport"
         );
         assert!(
-            sim.find(selector::id(BLOCK_INSERT_BOTTOM_BUTTON_ID)).is_err(),
-            "bottom insert bar must stay hidden while top insert bar is active"
+            sim.find(selector::id(folio_ui::BLOCK_INSERT_TOP_BUTTON_ID)).is_err(),
+            "hover top insert bar must stay suppressed while Bubble B exposes + on mobile"
         );
     }
 }
@@ -2286,18 +2332,17 @@ fn regression_desktop_gutter_delete_cancel_clears_temporary_highlight_and_keeps_
 fn regression_bubble_b_preserves_selection_across_block_menu_escape_delete_cancel_and_copy() {
     use folio_ui::app::CONFIRM_DELETE_BLOCKS_CANCEL_ID;
 
-    let desktop = Size::new(1280.0, 800.0);
     let phone = Size::new(375.0, 812.0);
     let (_dir, mut app) = boot_app_with_markdown("First block.\n\nSecond block.\n\nThird block.");
-    let _ = app.update(Message::WindowResized(desktop));
-    let _ = app.pump_focused_pane_frame(desktop.width, desktop.height);
+    let _ = app.update(Message::WindowResized(phone));
+    let _ = app.pump_focused_pane_frame(phone.width, phone.height);
 
-    // 1. Select blocks 0..=1 so Bubble B is active -> click Bubble B gripper -> Escape preserves {0, 1}.
-    drag_select_full_blocks(&mut app, desktop, 0, 1);
+    // 1. On compact/touch viewport, select blocks 0..=1 so Bubble B is active -> click Bubble B gripper -> Escape preserves {0, 1}.
+    drag_select_full_blocks(&mut app, phone, 0, 1);
     assert_eq!(app.active_selected_block_count(), 2);
-    click_id_at_size(&mut app, desktop, MULTI_BLOCK_GRIPPER_ID);
+    click_id_at_size(&mut app, phone, MULTI_BLOCK_GRIPPER_ID);
     {
-        let mut sim = Simulator::with_size(iced::Settings::default(), desktop, app.view());
+        let mut sim = Simulator::with_size(iced::Settings::default(), phone, app.view());
         assert!(sim.find("2 blocks selected").is_ok());
     }
     let _ = app.update(Message::DismissOverlay);
@@ -2307,7 +2352,7 @@ fn regression_bubble_b_preserves_selection_across_block_menu_escape_delete_cance
         "Escape on BlockMenu opened from Bubble B must preserve the user's selected_blocks"
     );
     {
-        let mut sim = Simulator::with_size(iced::Settings::default(), desktop, app.view());
+        let mut sim = Simulator::with_size(iced::Settings::default(), phone, app.view());
         assert!(
             sim.find(selector::id(MULTI_BLOCK_SELECTION_PILL_ID)).is_ok(),
             "Bubble B must remain mounted after Escape on its BlockMenu"
@@ -2315,15 +2360,15 @@ fn regression_bubble_b_preserves_selection_across_block_menu_escape_delete_cance
     }
 
     // 2. Bubble B -> Delete -> Cancel (and Escape) preserves {0, 1} and keeps Bubble B mounted.
-    click_id_at_size(&mut app, desktop, BLOCK_BUBBLE_DELETE_ID);
+    click_id_at_size(&mut app, phone, BLOCK_BUBBLE_DELETE_ID);
     assert!(app.is_delete_blocks_confirm_open());
-    click_id_at_size(&mut app, desktop, CONFIRM_DELETE_BLOCKS_CANCEL_ID);
+    click_id_at_size(&mut app, phone, CONFIRM_DELETE_BLOCKS_CANCEL_ID);
     assert_eq!(
         app.active_selected_block_count(),
         2,
         "Cancel on Delete dialog opened from Bubble B must preserve selected_blocks"
     );
-    click_id_at_size(&mut app, desktop, BLOCK_BUBBLE_DELETE_ID);
+    click_id_at_size(&mut app, phone, BLOCK_BUBBLE_DELETE_ID);
     let _ = app.update(Message::DismissOverlay);
     assert_eq!(
         app.active_selected_block_count(),
@@ -2332,7 +2377,7 @@ fn regression_bubble_b_preserves_selection_across_block_menu_escape_delete_cance
     );
 
     // 3. Bubble B -> Copy preserves {0, 1} and immediately shows badged Paste blocks below ('2') in place!
-    click_id_at_size(&mut app, desktop, BLOCK_BUBBLE_COPY_ID);
+    click_id_at_size(&mut app, phone, BLOCK_BUBBLE_COPY_ID);
     assert_eq!(app.clipboard_kind(), ClipboardKind::Blocks { count: 2 });
     assert_eq!(
         app.active_selected_block_count(),
@@ -2341,14 +2386,13 @@ fn regression_bubble_b_preserves_selection_across_block_menu_escape_delete_cance
     );
     assert_bubble_b_homologous_order(
         &app,
-        desktop,
+        phone,
         BLOCK_BUBBLE_PASTE_BELOW_ID,
         BLOCK_BUBBLE_PASTE_INLINE_ID,
         Some("2"),
     );
 
     // 4. Mobile Bubble A -> gripper -> Escape STILL clears temporary single-block highlight so Bubble A returns.
-    let _ = app.update(Message::WindowResized(phone));
     app.set_active_cursor_and_mark(DocPos::new(1, 0), None);
     let _ = app.pump_focused_pane_frame(phone.width, phone.height);
     assert_eq!(app.active_selected_block_count(), 0);
@@ -2443,12 +2487,34 @@ fn regression_desktop_hover_insert_bar_stays_suppressed_while_bubble_c_is_active
     {
         let mut sim = Simulator::with_size(iced::Settings::default(), desktop, app.view());
         assert!(
-            sim.find(selector::id(SELECTION_COPY_BUTTON_ID)).is_ok(),
-            "Bubble C must stay visible for desktop inline text selection"
+            sim.find(selector::id(SELECTION_BOLD_BUTTON_ID)).is_ok(),
+            "desktop formatting-only Bubble C must stay visible for inline prose selection"
         );
+        for omitted in [
+            SELECTION_COPY_BUTTON_ID,
+            SELECTION_CUT_BUTTON_ID,
+            SELECTION_PASTE_BUTTON_ID,
+            BLOCK_BUBBLE_PASTE_BELOW_ID,
+        ] {
+            assert!(
+                sim.find(selector::id(omitted)).is_err(),
+                "desktop Bubble C must omit clipboard button {omitted:?}"
+            );
+        }
         assert!(
             sim.find(selector::id(BLOCK_INSERT_BOTTOM_BUTTON_ID)).is_err(),
             "desktop hover + insert bar must stay suppressed while Bubble C is open"
+        );
+    }
+
+    // Non-formattable partial cross-block selection on wide desktop hides Bubble C completely!
+    app.set_active_cursor_and_mark(DocPos::new(1, 6), Some(DocPos::new(0, 6)));
+    let _ = app.pump_focused_pane_frame(desktop.width, desktop.height);
+    {
+        let mut sim = Simulator::with_size(iced::Settings::default(), desktop, app.view());
+        assert!(
+            sim.find(selector::id(SELECTION_TOOLBAR_ID)).is_err(),
+            "wide desktop must hide Bubble C completely when inline formatting is unavailable"
         );
     }
 

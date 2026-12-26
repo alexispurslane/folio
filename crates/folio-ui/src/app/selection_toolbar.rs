@@ -100,7 +100,11 @@ pub(super) struct MultiBlockPillInfo {
 
 impl FolioApp {
     pub(super) fn active_window_multi_block_pill(&self) -> Option<MultiBlockPillInfo> {
-        if self.drag.is_active() || self.overlay.is_open() || self.is_wordstar_hud_visible() {
+        if !self.uses_active_block_handle()
+            || self.drag.is_active()
+            || self.overlay.is_open()
+            || self.is_wordstar_hud_visible()
+        {
             return None;
         }
         let pane_id = self.workspace.focused_pane;
@@ -289,6 +293,12 @@ impl FolioApp {
             let inline_ok = same_block
                 && !read_only
                 && doc.block(sel.start.block).data.supports_inline_markdown();
+            if !self.uses_active_block_handle()
+                && !inline_ok
+                && !self.overlay.is_selection_link_editor()
+            {
+                return None;
+            }
             let top = (doc.block_y_offset(sel.start.block)
                 + f64::from(crate::render_list::DOCUMENT_TOP_PADDING_PX)
                 - tab.scroll_y) as f32;
@@ -806,9 +816,10 @@ impl FolioApp {
         link_btn: Element<'a, Message>,
         p: crate::theme::ThemePalette,
     ) -> (Element<'a, Message>, f32) {
-        let show_cut = !info.read_only;
+        let show_clipboard = self.uses_active_block_handle();
+        let show_cut = show_clipboard && !info.read_only;
         let clip_kind = self.clipboard.kind();
-        let (paste_items, paste_w, paste) = if info.read_only {
+        let (paste_items, paste_w, paste) = if !show_clipboard || info.read_only {
             (0usize, 0.0_f32, kit::BubbleClipboardPaste::None)
         } else if clip_kind.shows_inline_paste() {
             (
@@ -832,8 +843,12 @@ impl FolioApp {
             (0, 0.0, kit::BubbleClipboardPaste::None)
         };
         let show_formatting = info.inline_formatting_allowed && !info.read_only;
-        let fixed_clip_icons = 1 + usize::from(show_cut);
-        let (fmt_icons, divider_count) = if show_formatting { (5usize, 2usize) } else { (0, 0) };
+        let fixed_clip_icons = usize::from(show_clipboard) + usize::from(show_cut);
+        let (fmt_icons, divider_count) = if show_formatting {
+            (5usize, usize::from(show_clipboard) + 1)
+        } else {
+            (0, 0)
+        };
         let fixed_icons = fixed_clip_icons + fmt_icons;
         let item_count = fixed_icons + paste_items + divider_count;
         let gaps = item_count.saturating_sub(1) as f32 * 2.0;
@@ -844,7 +859,7 @@ impl FolioApp {
             + 12.0)
             .ceil();
         let clipboard = kit::BubbleClipboardGroup {
-            copy: Some((
+            copy: show_clipboard.then_some((
                 SELECTION_COPY_BUTTON_ID,
                 Message::SelectionFormat(SelectionFormatAction::Copy),
             )),
@@ -872,6 +887,9 @@ fn view_selection_toolbar_buttons<'a>(
     link_btn: Element<'a, Message>,
     p: crate::theme::ThemePalette,
 ) -> Element<'a, Message> {
+    let has_clipboard = clipboard.copy.is_some()
+        || clipboard.cut.is_some()
+        || !matches!(clipboard.paste, kit::BubbleClipboardPaste::None);
     let strip = kit::push_bubble_clipboard_buttons(
         row![].spacing(2).align_y(Alignment::Center),
         clipboard,
@@ -918,8 +936,12 @@ fn view_selection_toolbar_buttons<'a>(
         )),
         p,
     );
+    let strip = if has_clipboard {
+        strip.push(kit::bubble_divider(p))
+    } else {
+        strip
+    };
     strip
-        .push(kit::bubble_divider(p))
         .push(bold_btn)
         .push(italic_btn)
         .push(underline_btn)

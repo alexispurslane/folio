@@ -701,12 +701,11 @@ impl FolioApp {
             .active_tab_of(pane_id)
             .and_then(|e| self.tab_models.get(&e.tab_id))
             .is_some_and(|t| t.selected_blocks.contains(&target_block));
-        if already_selected {
-            super::BlockMenuOrigin::SelectedBlockBubble
-        } else if self.uses_active_block_handle() {
-            super::BlockMenuOrigin::ActiveBlockBubble
-        } else {
-            super::BlockMenuOrigin::DesktopGutter
+        match (self.uses_active_block_handle(), already_selected) {
+            (true, true) => super::BlockMenuOrigin::SelectedBlockBubble,
+            (true, false) => super::BlockMenuOrigin::ActiveBlockBubble,
+            (false, true) => super::BlockMenuOrigin::DesktopSelectedGutter,
+            (false, false) => super::BlockMenuOrigin::DesktopGutter,
         }
     }
 
@@ -724,12 +723,11 @@ impl FolioApp {
                     .active_tab_of(pane_id)
                     .and_then(|e| self.tab_models.get(&e.tab_id))
                     .is_some_and(|t| !t.selected_blocks.is_empty());
-                if already_has_selection {
-                    super::BlockMenuOrigin::SelectedBlockBubble
-                } else if self.uses_active_block_handle() {
-                    super::BlockMenuOrigin::ActiveBlockBubble
-                } else {
-                    super::BlockMenuOrigin::DesktopGutter
+                match (self.uses_active_block_handle(), already_has_selection) {
+                    (true, true) => super::BlockMenuOrigin::SelectedBlockBubble,
+                    (true, false) => super::BlockMenuOrigin::ActiveBlockBubble,
+                    (false, true) => super::BlockMenuOrigin::DesktopSelectedGutter,
+                    (false, false) => super::BlockMenuOrigin::DesktopGutter,
                 }
             },
             |m| m.origin,

@@ -404,17 +404,11 @@ impl FolioApp {
         Task::none()
     }
 
-    /// Returns `true` when the floating block action bubble (`Bubble A` or `Bubble B`)
-    /// already exposes Copy, Cut, Delete, and Paste-blocks-below for `pane_id`,
-    /// so popup sheets (`BlockMenu`, `InsertPicker`) must omit those duplicate buttons.
-    pub(super) fn block_bubble_exposes_actions(&self, pane_id: PaneId) -> bool {
-        if self.uses_active_block_handle() {
-            return true;
-        }
-        self.workspace
-            .active_tab_of(pane_id)
-            .and_then(|e| self.tab_models.get(&e.tab_id))
-            .is_some_and(|t| !t.selected_blocks.is_empty())
+    /// Returns `true` when floating block action bubbles (`Bubble A` / `Bubble B`) are active
+    /// (compact viewports or touch input) and already expose Copy, Cut, Delete, and
+    /// Paste-blocks-below, so popup sheets (`BlockMenu`, `InsertPicker`) omit those duplicates.
+    pub(super) fn block_bubble_exposes_actions(&self, _pane_id: PaneId) -> bool {
+        self.uses_active_block_handle()
     }
 
     /// Single authority resolving whether `InsertPicker` offers pasting structured blocks from
@@ -595,14 +589,11 @@ impl FolioApp {
         pane_id: PaneId,
         block_idx: usize,
     ) -> Task<Message> {
-        let clear_temp_highlight = self
-            .overlay
-            .as_block_menu()
-            .is_some_and(|m| !m.origin.preserves_selection_on_dismiss());
+        let clear_selection = self.overlay.is_block_menu();
         self.overlay.close_block_menu();
         let focus_task = self.focus_editor();
         let captured = self.capture_blocks_for_clipboard(pane_id, block_idx);
-        if clear_temp_highlight
+        if clear_selection
             && let Some(tab_id) = self.workspace.active_tab_of(pane_id).map(|e| e.tab_id)
             && let Some(tab) = self.tab_models.get_mut(&tab_id)
         {

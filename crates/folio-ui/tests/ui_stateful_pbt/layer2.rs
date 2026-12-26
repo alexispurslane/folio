@@ -1957,6 +1957,48 @@ fn run_touch_controls_and_canvas_interaction(app: &mut FolioApp, step: usize) {
     ]);
 }
 
+fn assert_desktop_bubble_c_formatting_only(app: &mut FolioApp, step: usize, b_idx: usize, sel_end: usize) {
+    let pid = app.workspace.focused_pane;
+    restore_desktop_pointer_mode(app, pid, SIM_VIEWPORT.width);
+    app.set_active_cursor_and_mark(DocPos::new(b_idx, sel_end), Some(DocPos::new(b_idx, 0)));
+    let _ = app.pump_focused_pane_frame(SIM_VIEWPORT.width, SIM_VIEWPORT.height);
+    let mut sim = build_sim(app);
+    for id in [SELECTION_BOLD_BUTTON_ID, SELECTION_LINK_BUTTON_ID] {
+        let bounds = sim
+            .find(iced_test::selector::id(id.to_owned()))
+            .unwrap_or_else(|e| panic!("step {step}: missing desktop Bubble C {id}: {e:?}"))
+            .bounds();
+        assert!(
+            bounds.x >= 0.0
+                && bounds.y >= 0.0
+                && bounds.x + bounds.width <= SIM_VIEWPORT.width + 1.0
+                && bounds.y + bounds.height <= SIM_VIEWPORT.height + 1.0,
+            "step {step}: desktop selection toolbar button {id} must stay within viewport: {bounds:?}"
+        );
+    }
+    for omitted in [
+        SELECTION_COPY_BUTTON_ID,
+        SELECTION_CUT_BUTTON_ID,
+        SELECTION_PASTE_BUTTON_ID,
+        BLOCK_BUBBLE_PASTE_BELOW_ID,
+    ] {
+        assert!(
+            sim.find(iced_test::selector::id(omitted.to_owned())).is_err(),
+            "step {step}: wide desktop pointer Bubble C must omit clipboard button {omitted:?}"
+        );
+    }
+}
+
+fn restore_desktop_pointer_mode(app: &mut FolioApp, pid: PaneId, vp_w: f32) {
+    let _ = app.update(Message::Document(DocumentSignal::LeftPressed {
+        pane_id: pid.0,
+        local_x: 100.0,
+        local_y: 80.0,
+        viewport_width: vp_w,
+    }));
+    let _ = app.update(Message::Document(DocumentSignal::LeftReleased { pane_id: pid.0 }));
+}
+
 fn verify_touch_selection_toolbar_buttons(app: &mut FolioApp, step: usize) {
     let had_editable = app
         .inspect_ui_state()
@@ -1976,6 +2018,17 @@ fn verify_touch_selection_toolbar_buttons(app: &mut FolioApp, step: usize) {
     }
     let _ = app.update(Message::JumpToBlock(b_idx));
     let _ = app.pump_focused_pane_frame(SIM_VIEWPORT.width, SIM_VIEWPORT.height);
+    let pid = app.workspace.focused_pane;
+    assert_desktop_bubble_c_formatting_only(app, step, b_idx, sel_end);
+
+    // 2. Touch input activates Bubble C clipboard slots (`Copy < Cut < Paste? < Bold`).
+    let _ = app.update(Message::Document(DocumentSignal::TouchTapped {
+        pane_id: pid.0,
+        local_x: 100.0,
+        local_y: 80.0,
+        viewport_width: SIM_VIEWPORT.width,
+        tap_streak: 1,
+    }));
     app.set_active_cursor_and_mark(DocPos::new(b_idx, sel_end), Some(DocPos::new(b_idx, 0)));
     let _ = app.pump_focused_pane_frame(SIM_VIEWPORT.width, SIM_VIEWPORT.height);
     for id in [SELECTION_COPY_BUTTON_ID, SELECTION_CUT_BUTTON_ID] {
@@ -2060,6 +2113,7 @@ fn verify_touch_selection_toolbar_buttons(app: &mut FolioApp, step: usize) {
         );
     }
     app.set_active_cursor_and_mark(DocPos::new(b_idx, 0), None);
+    restore_desktop_pointer_mode(app, pid, SIM_VIEWPORT.width);
 }
 
 fn palette_hotkey_press(mode: KeymapMode, repeat: bool) -> Event {
@@ -6078,6 +6132,31 @@ fn assert_ids_in_viewport(app: &FolioApp, step: usize, ids: &[&'static str]) {
     }
 }
 
+fn touch_select_single_visible_block_in_layer2(
+    app: &mut FolioApp,
+    pid: PaneId,
+    vp: Size,
+    block_idx: usize,
+) {
+    let _ = app.update(Message::JumpToBlock(block_idx));
+    let _ = app.pump_focused_pane_frame(vp.width, vp.height);
+    let br = app
+        .render_pane_frame(pid, vp.width, vp.height)
+        .expect("render pane frame")
+        .block_rects
+        .into_iter()
+        .find(|r| r.block_idx == block_idx)
+        .expect("target block visible for touch triple-tap");
+    let _ = app.update(Message::Document(DocumentSignal::TouchTapped {
+        pane_id: pid.0,
+        local_x: br.x + 24.0,
+        local_y: br.y + 10.0,
+        viewport_width: vp.width,
+        tap_streak: 3,
+    }));
+    let _ = app.pump_focused_pane_frame(vp.width, vp.height);
+}
+
 fn verify_bubble_b_controls_and_menu_dedup(
     app: &mut FolioApp,
     step: usize,
@@ -6085,11 +6164,26 @@ fn verify_bubble_b_controls_and_menu_dedup(
     vp: Size,
     insert_idx: usize,
 ) {
+    // 1. Desktop mouse drag promotes selected_blocks WITHOUT showing Bubble B.
     drag_select_single_visible_block_in_layer2(app, pid, vp, insert_idx);
     assert_eq!(
         app.active_selected_block_count(),
         1,
         "step {step}: full text drag of 1 block must promote to whole-block selection"
+    );
+    assert!(
+        build_sim(app)
+            .find(iced_test::selector::id(MULTI_BLOCK_SELECTION_PILL_ID))
+            .is_err(),
+        "step {step}: wide desktop mouse drag must NOT show floating Bubble B"
+    );
+
+    // 2. Touch triple-tap activates touch mode and surfaces Bubble B with homologous slots.
+    touch_select_single_visible_block_in_layer2(app, pid, vp, insert_idx);
+    assert_eq!(
+        app.active_selected_block_count(),
+        1,
+        "step {step}: touch triple-tap must promote to whole-block selection"
     );
     assert_ids_in_viewport(
         app,
@@ -6138,7 +6232,7 @@ fn verify_bubble_b_controls_and_menu_dedup(
     app.set_active_cursor_and_mark(DocPos::new(insert_idx, 7), Some(DocPos::new(insert_idx, 0)));
     let _ = app.pump_focused_pane_frame(vp.width, vp.height);
     click_id_through_view(app, SELECTION_COPY_BUTTON_ID).expect("click Bubble C Copy");
-    drag_select_single_visible_block_in_layer2(app, pid, vp, insert_idx);
+    touch_select_single_visible_block_in_layer2(app, pid, vp, insert_idx);
     {
         let mut sim = build_sim(app);
         let cut = sim.find(iced_test::selector::id(BLOCK_BUBBLE_CUT_ID)).expect("cut").bounds();
@@ -6181,7 +6275,7 @@ fn verify_bubble_b_controls_and_menu_dedup(
         );
     }
 
-    drag_select_single_visible_block_in_layer2(app, pid, vp, insert_idx);
+    touch_select_single_visible_block_in_layer2(app, pid, vp, insert_idx);
     {
         let mut sim = build_sim(app);
         let cut = sim.find(iced_test::selector::id(BLOCK_BUBBLE_CUT_ID)).expect("cut").bounds();
@@ -6196,6 +6290,9 @@ fn verify_bubble_b_controls_and_menu_dedup(
         );
         assert!(sim.find("1").is_ok(), "step {step}: Paste blocks below must show badge '1'");
     }
+    assert_bubble_b_block_menu_dedup(app, step);
+}
+fn assert_bubble_b_block_menu_dedup(app: &mut FolioApp, step: usize) {
     let grip_pt = build_sim(app)
         .find(iced_test::selector::id(MULTI_BLOCK_GRIPPER_ID))
         .expect("Bubble B gripper")
@@ -6303,8 +6400,9 @@ fn run_unified_block_bubble_and_delete_confirm(
     let count_before_delete = app.inspect_ui_state().active_doc_blocks.len();
 
     verify_bubble_b_controls_and_menu_dedup(app, step, pid, vp, insert_idx);
-    drag_select_single_visible_block_in_layer2(app, pid, vp, insert_idx);
+    touch_select_single_visible_block_in_layer2(app, pid, vp, insert_idx);
     exercise_delete_confirm_flow(app, step, count_before_delete, confirm_delete, dont_ask_again);
+    restore_desktop_pointer_mode(app, pid, vp.width);
 
     if prev_keymap == KeymapMode::WordStar {
         let _ = app.update(Message::SetKeymap(KeymapMode::WordStar));

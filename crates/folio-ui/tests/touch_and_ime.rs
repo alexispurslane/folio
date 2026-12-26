@@ -524,18 +524,16 @@ fn multi_character_key_pressed_text_inserts_full_zwj_emoji_and_pasted_string() {
 
 #[test]
 fn selection_toolbar_copy_cut_paste_buttons_work_via_touch() {
+    let phone = Size::new(390.0, 844.0);
     let (_dir, mut app) = boot_app_with_text("Hello luminous world.");
     let pid = app.workspace.focused_pane;
+    let _ = app.update(Message::WindowResized(phone));
     app.set_active_cursor_and_mark(DocPos::new(0, 14), Some(DocPos::new(0, 6)));
-    let _ = app.render_pane_frame(pid, 1100.0, 640.0);
+    let _ = app.render_pane_frame(pid, phone.width, phone.height);
 
     let tap_id = |app: &mut FolioApp, id: &str| {
         let msgs = {
-            let mut sim = Simulator::with_size(
-                IcedSettings::default(),
-                Size::new(1100.0, 640.0),
-                app.view(),
-            );
+            let mut sim = Simulator::with_size(IcedSettings::default(), phone, app.view());
             let b = sim
                 .find(selector::id(id.to_owned()))
                 .unwrap_or_else(|e| panic!("missing {id}: {e:?}"))

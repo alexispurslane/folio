@@ -376,6 +376,10 @@ pub(super) enum BlockMenuOrigin {
     /// Opened from a wide desktop gutter gripper on an unselected block (no floating bubble,
     /// temporary single-block highlight created strictly while the menu is open).
     DesktopGutter,
+    /// Opened from a wide desktop gutter gripper on an already-selected block (no floating bubble
+    /// on desktop, so the menu shows Copy/Cut/Paste-below/Delete while Escape/Cancel preserves
+    /// the user's pre-existing block selection).
+    DesktopSelectedGutter,
     /// Opened from the focused single-block Bubble A gripper (Bubble A exposes Copy/Cut/Delete/
     /// Paste-below, temporary single-block highlight created strictly while the menu is open).
     ActiveBlockBubble,
@@ -390,7 +394,7 @@ impl BlockMenuOrigin {
     }
 
     pub(super) const fn preserves_selection_on_dismiss(self) -> bool {
-        matches!(self, Self::SelectedBlockBubble)
+        matches!(self, Self::DesktopSelectedGutter | Self::SelectedBlockBubble)
     }
 }
 

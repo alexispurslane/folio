@@ -4,7 +4,7 @@ use folio_typo::{
     FontLibrary, GlyphAtlas, ParagraphLayoutEngine, RasterMode, TypographyConfig,
 };
 use folio_ui::app::{
-    FolioBootConfig, MULTI_BLOCK_GRIPPER_ID, MULTI_BLOCK_SELECTION_PILL_ID, Message,
+    FolioBootConfig, MULTI_BLOCK_SELECTION_PILL_ID, Message,
     SELECTION_BOLD_BUTTON_ID, SELECTION_COPY_BUTTON_ID, SELECTION_CUT_BUTTON_ID,
     SELECTION_ITALIC_BUTTON_ID, SELECTION_LINK_BUTTON_ID, SELECTION_LINK_INPUT_ID,
     SELECTION_PASTE_BUTTON_ID, SELECTION_TOOLBAR_ID, SelectionFormatAction,
@@ -1028,8 +1028,10 @@ fn desktop_mouse_drag_follows_same_all_blocks_full_promotion_rule_as_mobile() {
     assert_eq!(mark.max(cur).block, 2);
     {
         let mut sim = Simulator::with_size(iced::Settings::default(), Size::new(vp_w, vp_h), app.view());
-        assert!(sim.find(selector::id(SELECTION_TOOLBAR_ID)).is_ok());
-        assert!(sim.find(selector::id(SELECTION_LINK_BUTTON_ID)).is_err());
+        assert!(
+            sim.find(selector::id(SELECTION_TOOLBAR_ID)).is_err(),
+            "wide desktop cross-block partial selection has no inline formatting, so formatting-only Bubble C stays hidden"
+        );
     }
 
     // 2. Desktop mouse drag covering ALL text of Block 0 alone promotes to 1 selected block,
@@ -1084,16 +1086,12 @@ fn desktop_mouse_drag_follows_same_all_blocks_full_promotion_rule_as_mobile() {
         pane_id: pid.0,
     }));
     assert_eq!(app.active_selected_block_count(), 2);
-    // Desktop release shows the unified floating block bubble (no "2 blocks" badge) without auto-opening BlockMenu.
+    // Wide desktop mouse release promotes selected_blocks without showing Bubble B or auto-opening BlockMenu.
     {
         let mut sim = Simulator::with_size(iced::Settings::default(), Size::new(vp_w, vp_h), app.view());
         assert!(
-            sim.find(selector::id(MULTI_BLOCK_SELECTION_PILL_ID)).is_ok(),
-            "desktop mouse release on whole blocks must surface floating block bubble"
-        );
-        assert!(
-            sim.find("2 blocks").is_err(),
-            "Bubble B must omit the removed '2 blocks' badge"
+            sim.find(selector::id(MULTI_BLOCK_SELECTION_PILL_ID)).is_err(),
+            "wide desktop mouse release on whole blocks must NOT show floating Bubble B"
         );
         assert!(
             sim.find("2 blocks selected").is_err(),
@@ -1101,8 +1099,8 @@ fn desktop_mouse_drag_follows_same_all_blocks_full_promotion_rule_as_mobile() {
         );
     }
 
-    // Shift+clicking the end of Block 2 extends the selection to 3 blocks, and clicking the bubble
-    // drag handle (without dragging) opens BlockMenu on demand.
+    // Shift+clicking the end of Block 2 extends the selection to 3 blocks, and clicking the desktop
+    // left-margin gripper opens BlockMenu WITH Copy/Cut/Delete for all 3 blocks.
     let _ = app.update(Message::Document(DocumentSignal::ModifiersChanged {
         pane_id: pid.0,
         modifiers: iced::keyboard::Modifiers::SHIFT,
@@ -1117,37 +1115,89 @@ fn desktop_mouse_drag_follows_same_all_blocks_full_promotion_rule_as_mobile() {
         pane_id: pid.0,
     }));
     assert_eq!(app.active_selected_block_count(), 3);
-    let click_msgs = {
-        let mut sim = Simulator::with_size(iced::Settings::default(), Size::new(vp_w, vp_h), app.view());
-        let _ = sim.click(selector::id(MULTI_BLOCK_GRIPPER_ID));
-        sim.into_messages().collect::<Vec<_>>()
-    };
-    for m in click_msgs {
-        let _ = app.update(m);
-    }
+    assert_desktop_multi_block_gutter_menu_and_escape(&mut app, pid, b0, vp_w, vp_h);
+}
+
+fn assert_desktop_multi_block_gutter_menu_and_escape(
+    app: &mut FolioApp,
+    pid: folio_ui::PaneId,
+    b0: folio_ui::VisibleBlockRect,
+    vp_w: f32,
+    vp_h: f32,
+) {
+    let _ = app.update(Message::BlockGripperPress(
+        pid,
+        0,
+        (b0.x - 4.0).max(44.0),
+        b0.grip_y,
+    ));
+    let _ = app.update(Message::BlockDragRelease);
     {
-        let mut sim = Simulator::with_size(iced::Settings::default(), Size::new(vp_w, vp_h), app.view());
+        let mut sim =
+            Simulator::with_size(iced::Settings::default(), Size::new(vp_w, vp_h), app.view());
         assert!(
             sim.find("3 blocks selected").is_ok(),
-            "clicking the multi-block bubble gripper must open BlockMenu for all 3 blocks"
+            "clicking desktop left-margin gripper must open BlockMenu for all 3 blocks"
         );
+        assert!(
+            sim.find(selector::id(folio_ui::app::BLOCK_MENU_COPY_ID)).is_ok(),
+            "desktop multi-block BlockMenu must expose Copy since Bubble B is hidden on desktop"
+        );
+        assert!(sim.find(selector::id(folio_ui::app::BLOCK_MENU_CUT_ID)).is_ok());
+        assert!(sim.find(selector::id(folio_ui::app::BLOCK_MENU_DELETE_ID)).is_ok());
     }
+    let _ = app.update(Message::DismissOverlay);
+    assert_eq!(
+        app.active_selected_block_count(),
+        3,
+        "Escape on desktop multi-block BlockMenu must preserve the 3 selected blocks"
+    );
 }
 
 #[test]
 fn selection_toolbar_keeps_homologous_clipboard_order_for_inline_and_block_paste() {
-    let vp = Size::new(1100.0, 760.0);
+    let desktop = Size::new(1100.0, 760.0);
+    let phone = Size::new(390.0, 844.0);
     let (_dir, mut app) = boot_app_with_text("Hello luminous world.\n\nSecond paragraph.");
     let pane = app.workspace.focused_pane;
-    let _ = app.pump_focused_pane_frame(vp.width, vp.height);
 
-    // 1. Copy inline text -> Bubble C puts inline Paste right after Cut and before Bold.
+    // 0. On wide desktop pointer, Bubble C is formatting-only ([ B I U S | Link ]) with ZERO
+    //    clipboard buttons even when clipboard has Text or Blocks!
+    let _ = app.update(Message::WindowResized(desktop));
+    let _ = app.pump_focused_pane_frame(desktop.width, desktop.height);
     app.set_active_cursor_and_mark(DocPos::new(0, 14), Some(DocPos::new(0, 6)));
     let _ = app.update(Message::SelectionFormat(SelectionFormatAction::Copy));
     app.set_active_cursor_and_mark(DocPos::new(0, 14), Some(DocPos::new(0, 6)));
-    let _ = app.pump_focused_pane_frame(vp.width, vp.height);
+    let _ = app.pump_focused_pane_frame(desktop.width, desktop.height);
     {
-        let mut sim = Simulator::with_size(iced::Settings::default(), vp, app.view());
+        let mut sim = Simulator::with_size(iced::Settings::default(), desktop, app.view());
+        let bold = sim.find(selector::id(SELECTION_BOLD_BUTTON_ID)).expect("Bold").bounds();
+        let link = sim.find(selector::id(SELECTION_LINK_BUTTON_ID)).expect("Link").bounds();
+        let bar = sim.find(selector::id(SELECTION_TOOLBAR_ID)).expect("toolbar").bounds();
+        assert!(bold.x < link.x);
+        for omitted in [
+            SELECTION_COPY_BUTTON_ID,
+            SELECTION_CUT_BUTTON_ID,
+            SELECTION_PASTE_BUTTON_ID,
+            BLOCK_BUBBLE_PASTE_BELOW_ID,
+        ] {
+            assert!(
+                sim.find(selector::id(omitted)).is_err(),
+                "wide desktop Bubble C must omit clipboard button {omitted:?}"
+            );
+        }
+        assert!(
+            (bar.x + bar.width) - (link.x + link.width) <= 10.0,
+            "wide desktop formatting-only Bubble C must hug buttons tightly (bar={bar:?}, link={link:?})"
+        );
+    }
+
+    // 1. On compact/touch viewports, copy inline text -> Bubble C puts inline Paste right after Cut and before Bold.
+    let _ = app.update(Message::WindowResized(phone));
+    app.set_active_cursor_and_mark(DocPos::new(0, 14), Some(DocPos::new(0, 6)));
+    let _ = app.pump_focused_pane_frame(phone.width, phone.height);
+    {
+        let mut sim = Simulator::with_size(iced::Settings::default(), phone, app.view());
         let copy = sim.find(selector::id(SELECTION_COPY_BUTTON_ID)).expect("Copy").bounds();
         let cut = sim.find(selector::id(SELECTION_CUT_BUTTON_ID)).expect("Cut").bounds();
         let paste = sim.find(selector::id(SELECTION_PASTE_BUTTON_ID)).expect("Inline paste").bounds();
@@ -1162,13 +1212,13 @@ fn selection_toolbar_keeps_homologous_clipboard_order_for_inline_and_block_paste
         );
     }
 
-    // 2. Copy a whole block -> Bubble C swaps the 3rd clipboard slot to badged Paste blocks below
+    // 2. Copy a whole block -> compact/touch Bubble C swaps the 3rd clipboard slot to badged Paste blocks below
     //    in the exact same slot (Copy < Cut < PasteBlocks < Bold) and stays tightly clamped!
     let _ = app.update(Message::BlockMenuCopy(pane, 1));
     app.set_active_cursor_and_mark(DocPos::new(0, 14), Some(DocPos::new(0, 6)));
-    let _ = app.pump_focused_pane_frame(vp.width, vp.height);
+    let _ = app.pump_focused_pane_frame(phone.width, phone.height);
     {
-        let mut sim = Simulator::with_size(iced::Settings::default(), vp, app.view());
+        let mut sim = Simulator::with_size(iced::Settings::default(), phone, app.view());
         let copy = sim.find(selector::id(SELECTION_COPY_BUTTON_ID)).expect("Copy").bounds();
         let cut = sim.find(selector::id(SELECTION_CUT_BUTTON_ID)).expect("Cut").bounds();
         let paste_blocks = sim
