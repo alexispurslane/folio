@@ -137,6 +137,10 @@ fn selection_toolbar_link_button_expands_url_input_applies_unlinks_and_dismisses
             Size::new(1100.0, 760.0),
             app.view(),
         );
+        let toolbar = sim
+            .find(selector::id(SELECTION_TOOLBAR_ID))
+            .expect("expanded selection toolbar")
+            .bounds();
         let link_btn = sim
             .find(selector::id(SELECTION_LINK_BUTTON_ID))
             .expect("link icon button")
@@ -146,6 +150,10 @@ fn selection_toolbar_link_button_expands_url_input_applies_unlinks_and_dismisses
             .expect("inline url input")
             .bounds();
         let apply_btn = sim.find("Apply").expect("Apply button").bounds();
+        assert!(
+            toolbar.width <= 380.0,
+            "expanded link editor bubble must stay capped to compact popover width on desktop (toolbar={toolbar:?})"
+        );
         assert!(
             url_input.x >= link_btn.x + link_btn.width,
             "URL input must appear to the right of the link icon button (link_btn={link_btn:?}, url_input={url_input:?})"

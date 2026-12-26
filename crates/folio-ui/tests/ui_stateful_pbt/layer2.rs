@@ -6788,9 +6788,55 @@ impl iced_test::Selector for ScrollerMetrics {
     }
 }
 
+fn simulate_horizontal_touch_swipe(
+    sim: &mut Simulator<Message>,
+    finger: iced::touch::Finger,
+    start: iced::Point,
+    dx_mid: f32,
+    dx_end: f32,
+) {
+    let mid = iced::Point::new(start.x + dx_mid, start.y);
+    let end = iced::Point::new(start.x + dx_end, start.y);
+    sim.point_at(start);
+    let _ = sim.simulate([Event::Touch(iced::touch::Event::FingerPressed {
+        id: finger,
+        position: start,
+    })]);
+    sim.point_at(mid);
+    let _ = sim.simulate([Event::Touch(iced::touch::Event::FingerMoved {
+        id: finger,
+        position: mid,
+    })]);
+    sim.point_at(end);
+    let _ = sim.simulate([
+        Event::Touch(iced::touch::Event::FingerMoved {
+            id: finger,
+            position: end,
+        }),
+        Event::Touch(iced::touch::Event::FingerLifted {
+            id: finger,
+            position: end,
+        }),
+    ]);
+}
+
+fn simulate_touch_tap(sim: &mut Simulator<Message>, finger: iced::touch::Finger, pt: iced::Point) {
+    sim.point_at(pt);
+    let _ = sim.simulate([
+        Event::Touch(iced::touch::Event::FingerPressed {
+            id: finger,
+            position: pt,
+        }),
+        Event::Touch(iced::touch::Event::FingerLifted {
+            id: finger,
+            position: pt,
+        }),
+    ]);
+}
+
 #[test]
 fn l2_phone_bubble_c_scrolls_horizontally_to_underline_strikethrough_and_link() {
-    use iced::{Event, touch};
+    use iced::touch;
 
     let tmp = TempDir::new().expect("tempdir");
     let (paths, _, _) = setup_fixtures(tmp.path(), false);
@@ -6844,29 +6890,14 @@ fn l2_phone_bubble_c_scrolls_horizontally_to_underline_strikethrough_and_link() 
     );
     assert!(init_tr.x.abs() < 0.5);
 
-    // Swipe finger left across the bubble to reveal Strikethrough and Link without misfiring a button.
-    let finger = touch::Finger(1);
-    let y = scroll_b.center_y();
-    let start_x = scroll_b.x + scroll_b.width - 28.0;
-    let swipe_events = [
-        Event::Touch(touch::Event::FingerPressed {
-            id: finger,
-            position: iced::Point::new(start_x, y),
-        }),
-        Event::Touch(touch::Event::FingerMoved {
-            id: finger,
-            position: iced::Point::new(start_x - 32.0, y),
-        }),
-        Event::Touch(touch::Event::FingerMoved {
-            id: finger,
-            position: iced::Point::new(start_x - 140.0, y),
-        }),
-        Event::Touch(touch::Event::FingerLifted {
-            id: finger,
-            position: iced::Point::new(start_x - 140.0, y),
-        }),
-    ];
-    let _ = sim.simulate(swipe_events);
+    // Swipe finger left starting directly on Italic (left of Strikethrough), mirroring real
+    // iced_winit touch dispatch (which moves cursor to each touch point), then tap Strikethrough
+    // via touch so stuck button press state from an omitted FingerLost would swallow the tap.
+    let italic_b = sim
+        .find(iced_test::selector::id(SELECTION_ITALIC_BUTTON_ID))
+        .expect("Italic button present")
+        .bounds();
+    simulate_horizontal_touch_swipe(&mut sim, touch::Finger(1), italic_b.center(), -32.0, -140.0);
 
     // Verify scroll offset advanced and Strikethrough / Link are now clickable inside the visible viewport.
     let (scroll_after, _content_after, after_tr) = sim
@@ -6886,9 +6917,8 @@ fn l2_phone_bubble_c_scrolls_horizontally_to_underline_strikethrough_and_link() 
             && strike_visible_x + strike_b.width <= scroll_after.x + scroll_after.width + 1.0,
         "Strikethrough must be revealed inside Bubble C viewport after swipe: strike={strike_b:?}, tr={after_tr:?}, view={scroll_after:?}"
     );
-    let click_pt = iced::Point::new(strike_visible_x + strike_b.width * 0.5, strike_b.center_y());
-    sim.point_at(click_pt);
-    let _ = sim.simulate(iced_test::simulator::click());
+    let tap_pt = iced::Point::new(strike_visible_x + strike_b.width * 0.5, strike_b.center_y());
+    simulate_touch_tap(&mut sim, touch::Finger(2), tap_pt);
     let all_msgs: Vec<_> = sim.into_messages().collect();
     assert!(
         !all_msgs.iter().any(|m| matches!(
