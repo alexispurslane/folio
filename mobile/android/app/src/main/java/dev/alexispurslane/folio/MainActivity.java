@@ -54,6 +54,13 @@ public final class MainActivity extends NativeActivity {
     private static final int REQ_SAVE_FILE = 1002;
     private static final long CLIPBOARD_READ_TIMEOUT_MS = 100L;
 
+    // Status codes passed to nativeOnHostSaveResult.
+    // Keep in sync with crates/folio-ui/src/android_shell.rs.
+    private static final int HOST_SAVE_WRITTEN = 0;
+    private static final int HOST_SAVE_FALLBACK_SAVE_AS = 1;
+    private static final int HOST_SAVE_CANCELLED = 2;
+    private static final int HOST_SAVE_FAILED = 3;
+
     private static final class PendingHostState {
         boolean hasTheme = false;
         String themeHex = "#FAF9F6";
@@ -93,6 +100,8 @@ public final class MainActivity extends NativeActivity {
     private OnBackInvokedCallback backCallback;
     private boolean backCallbackRegistered = false;
     private long pendingOpenRequestId = 0L;
+    private long pendingSaveDocId = 0L;
+    private long pendingSaveDocVersion = 0L;
     private byte[] pendingSaveBytes = null;
     private boolean hasSentSystemAppearance = false;
     private boolean lastSentSystemDark = false;
@@ -131,11 +140,22 @@ public final class MainActivity extends NativeActivity {
 
     private static native String nativeGetSurroundingSnapshotJson();
 
+    private static native void nativeOnLifecycleSuspended();
+
     private static native boolean nativeOnBackPressed();
 
-    private static native void nativeOnFilePicked(long requestId, String name, byte[] data);
+    private static native void nativeOnFilePicked(
+            long requestId, String name, byte[] data, String uri);
 
-    private static native void nativeOnExternalBytes(String name, byte[] data);
+    private static native void nativeOnExternalBytes(String name, byte[] data, String uri);
+
+    private static native void nativeOnHostSaveResult(
+            long docId,
+            long docVersion,
+            int statusCode,
+            String uri,
+            String displayName,
+            String errorMsg);
 
     private static native void nativeOnOAuthCallbackUrl(String url);
 
@@ -244,8 +264,48 @@ public final class MainActivity extends NativeActivity {
         MainActivity activity = currentActivity.get();
         if (activity != null) {
             activity.runOnUiThread(
-                    () -> activity.saveFileBytesOnUiThread(suggestedName, mimeType, copy));
+                    () -> activity.saveFileBytesForDocOnUiThread(
+                            0L, 0L, suggestedName, mimeType, copy));
         }
+    }
+
+    public static void onRustSaveFileBytesForDoc(
+            long docId, long docVersion, String suggestedName, String mimeType, byte[] data) {
+        if (data == null) {
+            if (docId != 0L) {
+                nativeOnHostSaveResult(
+                        docId, docVersion, HOST_SAVE_FAILED, null, null, "No document bytes to save");
+            }
+            return;
+        }
+        byte[] copy = data.clone();
+        MainActivity activity = currentActivity.get();
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+            if (docId != 0L) {
+                nativeOnHostSaveResult(
+                        docId, docVersion, HOST_SAVE_FAILED, null, null, "Activity unavailable");
+            }
+            return;
+        }
+        activity.runOnUiThread(
+                () -> activity.saveFileBytesForDocOnUiThread(
+                        docId, docVersion, suggestedName, mimeType, copy));
+    }
+
+    public static boolean onRustSaveToHostUri(
+            long docId, long docVersion, String uriStr, byte[] data) {
+        MainActivity activity = currentActivity.get();
+        if (activity == null
+                || activity.isFinishing()
+                || activity.isDestroyed()
+                || uriStr == null
+                || uriStr.trim().isEmpty()
+                || data == null) {
+            return false;
+        }
+        byte[] copy = data.clone();
+        activity.writeUriAsync(null, uriStr.trim(), copy, docId, docVersion, true);
+        return true;
     }
 
     public static void onRustSetTheme(String hexBg, boolean isDark) {
@@ -357,6 +417,12 @@ public final class MainActivity extends NativeActivity {
     }
 
     @Override
+    protected void onPause() {
+        nativeOnLifecycleSuspended();
+        super.onPause();
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         currentActivity = new WeakReference<>(this);
@@ -404,17 +470,36 @@ public final class MainActivity extends NativeActivity {
             pendingOpenRequestId = 0L;
             if (resultCode == Activity.RESULT_OK && data != null && data.getData() != null) {
                 Uri uri = data.getData();
-                readUriAsync(uri, (name, bytes) -> nativeOnFilePicked(reqId, name, bytes));
+                tryTakePersistableReadWritePermission(uri, data);
+                String uriStr = uri.toString();
+                readUriAsync(uri, (name, bytes) -> nativeOnFilePicked(reqId, name, bytes, uriStr));
             }
         } else if (requestCode == REQ_SAVE_FILE) {
+            long docId = pendingSaveDocId;
+            long docVersion = pendingSaveDocVersion;
             byte[] bytes = pendingSaveBytes;
+            pendingSaveDocId = 0L;
+            pendingSaveDocVersion = 0L;
             pendingSaveBytes = null;
-            if (resultCode == Activity.RESULT_OK
-                    && data != null
-                    && data.getData() != null
-                    && bytes != null) {
+            if (resultCode != Activity.RESULT_OK || data == null || data.getData() == null) {
+                if (docId != 0L) {
+                    nativeOnHostSaveResult(
+                            docId, docVersion, HOST_SAVE_CANCELLED, null, null, null);
+                }
+            } else if (bytes == null) {
+                if (docId != 0L) {
+                    nativeOnHostSaveResult(
+                            docId,
+                            docVersion,
+                            HOST_SAVE_FAILED,
+                            null,
+                            null,
+                            "Pending save payload missing");
+                }
+            } else {
                 Uri uri = data.getData();
-                writeUriAsync(uri, bytes);
+                tryTakePersistableReadWritePermission(uri, data);
+                writeUriAsync(uri, uri.toString(), bytes, docId, docVersion, false);
             }
         }
     }
@@ -815,18 +900,36 @@ public final class MainActivity extends NativeActivity {
         pendingOpenRequestId = requestId;
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                        | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
         intent.setType("*/*");
         try {
-            startActivityForResult(Intent.createChooser(intent, "Open document"), REQ_OPEN_FILE);
+            startActivityForResult(intent, REQ_OPEN_FILE);
         } catch (ActivityNotFoundException ignored) {
             pendingOpenRequestId = 0L;
         }
     }
 
-    private void saveFileBytesOnUiThread(String suggestedName, String mimeType, byte[] data) {
+    private void saveFileBytesForDocOnUiThread(
+            long docId, long docVersion, String suggestedName, String mimeType, byte[] data) {
+        if (isFinishing() || isDestroyed()) {
+            if (docId != 0L) {
+                nativeOnHostSaveResult(
+                        docId, docVersion, HOST_SAVE_FAILED, null, null, "Activity unavailable");
+            }
+            return;
+        }
+        pendingSaveDocId = docId;
+        pendingSaveDocVersion = docVersion;
         pendingSaveBytes = data;
         Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                        | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
         String cleanMime = (mimeType != null && mimeType.contains(";"))
                 ? mimeType.substring(0, mimeType.indexOf(';')).trim()
                 : (mimeType != null && !mimeType.isEmpty() ? mimeType : "text/markdown");
@@ -836,8 +939,19 @@ public final class MainActivity extends NativeActivity {
                 (suggestedName != null && !suggestedName.isEmpty()) ? suggestedName : "Untitled.md");
         try {
             startActivityForResult(intent, REQ_SAVE_FILE);
-        } catch (ActivityNotFoundException ignored) {
+        } catch (ActivityNotFoundException e) {
+            pendingSaveDocId = 0L;
+            pendingSaveDocVersion = 0L;
             pendingSaveBytes = null;
+            if (docId != 0L) {
+                nativeOnHostSaveResult(
+                        docId,
+                        docVersion,
+                        HOST_SAVE_FAILED,
+                        null,
+                        null,
+                        errorMessageOrClass(e));
+            }
         }
     }
 
@@ -924,7 +1038,51 @@ public final class MainActivity extends NativeActivity {
             }
             return;
         }
-        readUriAsync(uri, MainActivity::nativeOnExternalBytes);
+        tryTakePersistableReadWritePermission(uri, intent);
+        String uriStr = uri.toString();
+        readUriAsync(uri, (name, bytes) -> nativeOnExternalBytes(name, bytes, uriStr));
+    }
+
+    private void tryTakePersistableReadWritePermission(Uri uri, Intent sourceIntent) {
+        if (uri == null || !"content".equalsIgnoreCase(uri.getScheme())) {
+            return;
+        }
+        int rwFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
+        int grantedFlags = sourceIntent != null ? (sourceIntent.getFlags() & rwFlags) : rwFlags;
+        int firstAttempt = grantedFlags != 0 ? grantedFlags : rwFlags;
+        try {
+            getContentResolver().takePersistableUriPermission(uri, firstAttempt);
+            return;
+        } catch (SecurityException | IllegalArgumentException ignored) {
+        }
+        if ((firstAttempt & Intent.FLAG_GRANT_WRITE_URI_PERMISSION) != 0) {
+            try {
+                getContentResolver()
+                        .takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (SecurityException | IllegalArgumentException ignored) {
+            }
+        }
+    }
+
+    private OutputStream openOutputStreamForWrite(Uri uri) throws IOException {
+        for (String mode : new String[]{"wt", "rwt", "w"}) {
+            try {
+                OutputStream out = getContentResolver().openOutputStream(uri, mode);
+                if (out != null) {
+                    return out;
+                }
+            } catch (UnsupportedOperationException ignored) {
+            }
+        }
+        throw new IOException("ContentResolver returned null OutputStream");
+    }
+
+    private static String errorMessageOrClass(Throwable error) {
+        String msg = error.getMessage();
+        if (msg != null && !msg.trim().isEmpty()) {
+            return msg;
+        }
+        return error.getClass().getSimpleName();
     }
 
     private interface BytesCallback {
@@ -947,14 +1105,50 @@ public final class MainActivity extends NativeActivity {
         worker.start();
     }
 
-    private void writeUriAsync(Uri uri, byte[] bytes) {
+    private void writeUriAsync(
+            Uri parsedUri,
+            String uriStr,
+            byte[] bytes,
+            long docId,
+            long docVersion,
+            boolean fallbackSaveAsOnSecurity) {
         Thread worker = new Thread(() -> {
-            try (OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
-                if (out != null) {
+            try {
+                Uri uri = parsedUri != null ? parsedUri : Uri.parse(uriStr);
+                try (OutputStream out = openOutputStreamForWrite(uri)) {
                     out.write(bytes);
                     out.flush();
                 }
-            } catch (IOException | SecurityException ignored) {
+                if (docId != 0L) {
+                    String displayName = resolveDisplayName(uri);
+                    nativeOnHostSaveResult(
+                            docId, docVersion, HOST_SAVE_WRITTEN, uriStr, displayName, null);
+                }
+            } catch (SecurityException e) {
+                if (docId != 0L) {
+                    if (fallbackSaveAsOnSecurity) {
+                        nativeOnHostSaveResult(
+                                docId, docVersion, HOST_SAVE_FALLBACK_SAVE_AS, null, null, null);
+                    } else {
+                        nativeOnHostSaveResult(
+                                docId,
+                                docVersion,
+                                HOST_SAVE_FAILED,
+                                null,
+                                null,
+                                errorMessageOrClass(e));
+                    }
+                }
+            } catch (IOException | RuntimeException e) {
+                if (docId != 0L) {
+                    nativeOnHostSaveResult(
+                            docId,
+                            docVersion,
+                            HOST_SAVE_FAILED,
+                            null,
+                            null,
+                            errorMessageOrClass(e));
+                }
             }
         }, "folio-android-saf-write");
         worker.setDaemon(true);

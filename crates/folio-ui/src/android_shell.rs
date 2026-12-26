@@ -4,13 +4,15 @@
 
 use crate::app::run_mobile_app;
 use crate::platform::{
-    MobileAppDirs, NativeImeUiSnapshot, PlatformHostCallbacks, SafeInsets, deliver_back_pressed,
-    deliver_clipboard_meta_changed, deliver_external_bytes, deliver_oauth_auth_sheet_cancelled,
-    deliver_oauth_callback_url, deliver_picked_file, deliver_redo_request, deliver_safe_insets,
-    deliver_system_appearance, deliver_undo_request, load_mobile_services, push_ime_commit,
-    push_ime_preedit, push_surrounding_insert_paragraph_break, push_surrounding_merge_prev,
-    push_surrounding_replace, set_host_callbacks, set_mobile_app_dirs, surrounding_snapshot_json,
-    update_native_ime_enabled, update_native_ime_rect,
+    HostDocSaveRef, HostDocumentUri, HostSaveOutcome, MobileAppDirs, NativeImeUiSnapshot,
+    PlatformHostCallbacks, SafeInsets, deliver_back_pressed, deliver_clipboard_meta_changed,
+    deliver_external_bytes_with_uri, deliver_host_save_completed, deliver_lifecycle_suspended,
+    deliver_oauth_auth_sheet_cancelled, deliver_oauth_callback_url, deliver_picked_file_with_uri,
+    deliver_redo_request, deliver_safe_insets, deliver_system_appearance, deliver_undo_request,
+    load_mobile_services, push_ime_commit, push_ime_preedit,
+    push_surrounding_insert_paragraph_break, push_surrounding_merge_prev, push_surrounding_replace,
+    set_host_callbacks, set_mobile_app_dirs, surrounding_snapshot_json, update_native_ime_enabled,
+    update_native_ime_rect,
 };
 use crate::theme::SystemAppearance;
 use iced_winit::clipboard::{HostClipboardBackend, set_host_clipboard_backend};
@@ -28,6 +30,17 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+
+/// Status codes passed by `MainActivity.nativeOnHostSaveResult`.
+/// Keep in sync with `MainActivity.HOST_SAVE_*`:
+/// - `0` (`HOST_SAVE_WRITTEN`): write succeeded (`HostSaveOutcome::Written`).
+/// - `1` (`HOST_SAVE_FALLBACK_SAVE_AS`): write rejected for permission/read-only reasons
+///   (`HostSaveOutcome::FallbackToSaveAs`).
+/// - `2` (`HOST_SAVE_CANCELLED`): user cancelled Save As picker (`HostSaveOutcome::Cancelled`).
+/// - `3` (`HOST_SAVE_FAILED`) or any other code: write failed (`HostSaveOutcome::Failed`).
+const HOST_SAVE_WRITTEN: jint = 0;
+const HOST_SAVE_FALLBACK_SAVE_AS: jint = 1;
+const HOST_SAVE_CANCELLED: jint = 2;
 
 #[repr(C)]
 struct AChoreographer {
@@ -292,6 +305,58 @@ impl PlatformHostCallbacks for AndroidJniHost {
             )?;
             Ok(())
         });
+    }
+
+    fn save_file_bytes_for_doc(
+        &self,
+        save_ref: HostDocSaveRef,
+        suggested_name: &str,
+        mime_type: &str,
+        bytes: &[u8],
+    ) {
+        let _ = self.with_env_graceful(|env, cls| {
+            let jname = JString::from_str(env, suggested_name)?;
+            let jmime = JString::from_str(env, mime_type)?;
+            let jbytes = env.byte_array_from_slice(bytes)?;
+            let _ = env.call_static_method(
+                cls,
+                jni_str!("onRustSaveFileBytesForDoc"),
+                jni_sig!("(JJLjava/lang/String;Ljava/lang/String;[B)V"),
+                &[
+                    JValue::Long(save_ref.doc_id as jlong),
+                    JValue::Long(save_ref.doc_version as jlong),
+                    JValue::from(&jname),
+                    JValue::from(&jmime),
+                    JValue::from(&jbytes),
+                ],
+            )?;
+            Ok(())
+        });
+    }
+
+    fn save_to_host_uri(
+        &self,
+        save_ref: HostDocSaveRef,
+        uri: &HostDocumentUri,
+        bytes: &[u8],
+    ) -> bool {
+        self.with_env_graceful(|env, cls| {
+            let juri = JString::from_str(env, uri.as_str())?;
+            let jbytes = env.byte_array_from_slice(bytes)?;
+            let val = env.call_static_method(
+                cls,
+                jni_str!("onRustSaveToHostUri"),
+                jni_sig!("(JJLjava/lang/String;[B)Z"),
+                &[
+                    JValue::Long(save_ref.doc_id as jlong),
+                    JValue::Long(save_ref.doc_version as jlong),
+                    JValue::from(&juri),
+                    JValue::from(&jbytes),
+                ],
+            )?;
+            val.z()
+        })
+        .unwrap_or(false)
     }
 
     fn set_theme(&self, hex_bg: &str, is_dark: bool) {
@@ -607,6 +672,17 @@ pub extern "system" fn Java_dev_alexispurslane_folio_MainActivity_nativeOnClipbo
     deliver_clipboard_meta_changed(has_text, external_changed);
 }
 
+/// Flushes dirty crash-recovery autosave snapshots immediately when Android pauses the activity.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_alexispurslane_folio_MainActivity_nativeOnLifecycleSuspended<
+    'local,
+>(
+    _unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) {
+    deliver_lifecycle_suspended();
+}
+
 /// Handles Android hardware/gesture Back press, returning `true` when Folio consumed the event.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_alexispurslane_folio_MainActivity_nativeOnBackPressed<'local>(
@@ -614,6 +690,14 @@ pub extern "system" fn Java_dev_alexispurslane_folio_MainActivity_nativeOnBackPr
     _class: JClass<'local>,
 ) -> jboolean {
     deliver_back_pressed()
+}
+
+fn decode_optional_jstring(env: &Env<'_>, value: &JString<'_>) -> jni::errors::Result<Option<String>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let text = value.try_to_string(env)?;
+    Ok((!text.trim().is_empty()).then_some(text))
 }
 
 fn decode_jni_named_bytes(
@@ -634,7 +718,7 @@ fn decode_jni_named_bytes(
     Ok((file_name, bytes))
 }
 
-/// Delivers file bytes picked via Android Storage Access Framework (`ACTION_OPEN_DOCUMENT`).
+/// Delivers file bytes and optional SAF URI picked via `ACTION_OPEN_DOCUMENT`.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_alexispurslane_folio_MainActivity_nativeOnFilePicked<'local>(
     mut unowned_env: EnvUnowned<'local>,
@@ -642,28 +726,75 @@ pub extern "system" fn Java_dev_alexispurslane_folio_MainActivity_nativeOnFilePi
     request_id: jlong,
     name: JString<'local>,
     data: JByteArray<'local>,
+    uri: JString<'local>,
 ) {
     unowned_env
         .with_env(|env| -> jni::errors::Result<()> {
             let (file_name, bytes) = decode_jni_named_bytes(env, &name, &data)?;
-            deliver_picked_file(request_id.max(0) as u64, file_name, bytes);
+            let uri_opt = decode_optional_jstring(env, &uri)?;
+            deliver_picked_file_with_uri(request_id.max(0) as u64, file_name, bytes, uri_opt);
             Ok(())
         })
         .resolve::<LogErrorAndDefault>();
 }
 
-/// Delivers external file bytes opened via Android `Intent.ACTION_VIEW` / `ACTION_SEND`.
+/// Delivers external file bytes and optional URI opened via `Intent.ACTION_VIEW` / `ACTION_SEND`.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_alexispurslane_folio_MainActivity_nativeOnExternalBytes<'local>(
     mut unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
     name: JString<'local>,
     data: JByteArray<'local>,
+    uri: JString<'local>,
 ) {
     unowned_env
         .with_env(|env| -> jni::errors::Result<()> {
             let (file_name, bytes) = decode_jni_named_bytes(env, &name, &data)?;
-            deliver_external_bytes(file_name, bytes);
+            let uri_opt = decode_optional_jstring(env, &uri)?;
+            deliver_external_bytes_with_uri(file_name, bytes, uri_opt);
+            Ok(())
+        })
+        .resolve::<LogErrorAndDefault>();
+}
+
+/// Delivers the completion outcome of an asynchronous Android SAF document save.
+///
+/// `status_code` follows `MainActivity.HOST_SAVE_*` (`0` = written, `1` = fallback to Save As,
+/// `2` = cancelled, `3` or any other value = failed).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_alexispurslane_folio_MainActivity_nativeOnHostSaveResult<
+    'local,
+>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_id: jlong,
+    doc_version: jlong,
+    status_code: jint,
+    uri: JString<'local>,
+    display_name: JString<'local>,
+    error_msg: JString<'local>,
+) {
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<()> {
+            let uri_opt = decode_optional_jstring(env, &uri)?;
+            let name_opt = decode_optional_jstring(env, &display_name)?;
+            let err_opt = decode_optional_jstring(env, &error_msg)?;
+            let outcome = match status_code {
+                HOST_SAVE_WRITTEN => HostSaveOutcome::Written {
+                    host_uri: uri_opt.as_deref().and_then(HostDocumentUri::parse),
+                    display_name: name_opt,
+                },
+                HOST_SAVE_FALLBACK_SAVE_AS => HostSaveOutcome::FallbackToSaveAs,
+                HOST_SAVE_CANCELLED => HostSaveOutcome::Cancelled,
+                _ => HostSaveOutcome::Failed(
+                    err_opt.unwrap_or_else(|| "Unknown storage write error".to_owned()),
+                ),
+            };
+            deliver_host_save_completed(
+                doc_id.max(0) as u64,
+                doc_version.max(0) as u64,
+                outcome,
+            );
             Ok(())
         })
         .resolve::<LogErrorAndDefault>();
