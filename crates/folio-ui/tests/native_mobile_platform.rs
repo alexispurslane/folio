@@ -1801,3 +1801,48 @@ proptest! {
         prop_assert!(app.is_firefox_sync_in_flight());
     }
 }
+
+#[test]
+fn regression_iced_wgpu_color_wgsl_avoids_f16_capability_and_decodes_ieee754_binary16() {
+    let wgsl = include_str!("../../../patches/iced_wgpu/src/shader/color.wgsl");
+    let code_only: String = wgsl
+        .lines()
+        .map(|l| l.split("//").next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !code_only.contains("unpack2x16float"),
+        "color.wgsl must not call unpack2x16float (breaks GPUs without SHADER_FLOAT16_IN_FLOAT32)"
+    );
+    assert!(code_only.contains("fn unpack_f16(h: u32) -> f32"));
+
+    // Mirror the exact WGSL `unpack_f16` formula and check representative IEEE-754 binary16 values.
+    let unpack_f16 = |h: u32| -> f32 {
+        let sign = (h & 0x8000) << 16;
+        let exp = (h >> 10) & 0x1F;
+        let mant = h & 0x03FF;
+        if exp == 0 {
+            if mant == 0 {
+                return f32::from_bits(sign);
+            }
+            let mag = (mant as f32) * 5.960_464_5e-8_f32;
+            return if sign != 0 { -mag } else { mag };
+        }
+        if exp == 31 {
+            return f32::from_bits(sign | 0x7F80_0000 | (mant << 13));
+        }
+        let f32_exp = (exp + 112) << 23;
+        f32::from_bits(sign | f32_exp | (mant << 13))
+    };
+
+    assert_eq!(unpack_f16(0x0000).to_bits(), 0.0_f32.to_bits());
+    assert_eq!(unpack_f16(0x8000).to_bits(), (-0.0_f32).to_bits());
+    assert_eq!(unpack_f16(0x3C00), 1.0_f32);
+    assert_eq!(unpack_f16(0xBC00), -1.0_f32);
+    assert_eq!(unpack_f16(0x3800), 0.5_f32);
+    assert_eq!(unpack_f16(0x0001), 2.0_f32.powi(-24));
+    assert_eq!(unpack_f16(0x03FF), 1023.0_f32 * 2.0_f32.powi(-24));
+    assert_eq!(unpack_f16(0x7C00), f32::INFINITY);
+    assert_eq!(unpack_f16(0xFC00), f32::NEG_INFINITY);
+    assert!(unpack_f16(0x7E00).is_nan());
+}

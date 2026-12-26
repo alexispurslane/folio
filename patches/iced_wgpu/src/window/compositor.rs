@@ -88,6 +88,9 @@ pub enum Error {
     /// No device request succeeded.
     #[error("no device request succeeded: {0:?}")]
     RequestDeviceFailed(Vec<(wgpu::Limits, wgpu::RequestDeviceError)>),
+    /// Creating shaders or render pipelines failed on the selected GPU device.
+    #[error("wgpu engine initialization failed: {0}")]
+    EngineCreationFailed(String),
 }
 
 impl From<Error> for graphics::Error {
@@ -295,14 +298,47 @@ impl Compositor {
 
             match result {
                 Ok((device, queue)) => {
-                    let engine = Engine::new(
-                        &adapter,
-                        device,
-                        queue,
-                        format,
-                        settings.antialiasing,
-                        shell,
+                    let error_device = device.clone();
+                    error_device.push_error_scope(wgpu::ErrorFilter::Internal);
+                    error_device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+                    error_device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+                    let engine_res = std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| {
+                            Engine::new(
+                                &adapter,
+                                device,
+                                queue,
+                                format,
+                                settings.antialiasing,
+                                shell,
+                            )
+                        }),
                     );
+
+                    let validation_err = error_device.pop_error_scope().await;
+                    let oom_err = error_device.pop_error_scope().await;
+                    let internal_err = error_device.pop_error_scope().await;
+
+                    if let Some(err) = validation_err.or(oom_err).or(internal_err) {
+                        return Err(Error::EngineCreationFailed(err.to_string()));
+                    }
+
+                    let engine = match engine_res {
+                        Ok(engine) => engine,
+                        Err(payload) => {
+                            let msg = payload
+                                .downcast_ref::<String>()
+                                .cloned()
+                                .or_else(|| {
+                                    payload
+                                        .downcast_ref::<&str>()
+                                        .map(|s| (*s).to_owned())
+                                })
+                                .unwrap_or_else(|| "panic in Engine::new".to_owned());
+                            return Err(Error::EngineCreationFailed(msg));
+                        }
+                    };
 
                     return Ok(Compositor {
                         instance,
