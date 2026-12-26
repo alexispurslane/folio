@@ -2,11 +2,12 @@
 //! and `std::net::TcpListener` (zero external OAuth crates).
 
 use crate::IntegrationError;
-use crate::error::{format_redacted_json_error, sanitize_and_cap_detail};
-#[cfg(not(target_arch = "wasm32"))]
-use crate::error::MAX_HTTP_ERROR_DETAIL_CHARS;
+use crate::error::{
+    MAX_HTTP_ERROR_DETAIL_CHARS, format_redacted_json_error, sanitize_and_cap_detail,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::http_guard::ct_eq_str;
+use crate::http_guard::{EndpointPolicy, validate_endpoint_url};
 #[cfg(not(target_arch = "wasm32"))]
 use aws_lc_rs::digest::{self, SHA256};
 #[cfg(not(target_arch = "wasm32"))]
@@ -373,6 +374,191 @@ pub struct OAuthCallbackParams {
     pub iss: Option<String>,
 }
 
+/// Validated query parameters extracted from an ATProto OAuth callback URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedAtprotoOAuthCallback {
+    pub code: String,
+    pub state: String,
+    pub iss: String,
+}
+
+fn format_oauth_callback_error(err_code: &str, error_description: Option<&str>) -> String {
+    let safe_code = sanitize_and_cap_detail(err_code, 64).unwrap_or_else(|| "unknown".into());
+    let safe_desc = error_description
+        .and_then(|d| sanitize_and_cap_detail(d, MAX_HTTP_ERROR_DETAIL_CHARS));
+    match safe_desc {
+        Some(desc) => format!("OAuth authorization failed ({safe_code}): {desc}"),
+        None => format!("OAuth authorization failed ({safe_code})"),
+    }
+}
+
+/// Returns `true` when `callback_url` matches `expected_redirect_uri` on scheme, authority
+/// presence, host, effective port, and normalized path (per RFC 8252 §7.1 and RFC 3986).
+#[must_use]
+pub fn oauth_callback_matches_redirect_uri(
+    callback_url: &str,
+    expected_redirect_uri: &str,
+) -> bool {
+    if callback_url.chars().any(char::is_control)
+        || expected_redirect_uri.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let Ok(cb) = Url::parse(callback_url) else {
+        return false;
+    };
+    let Ok(expected) = Url::parse(expected_redirect_uri) else {
+        return false;
+    };
+    if !cb.username().is_empty()
+        || cb.password().is_some()
+        || !expected.username().is_empty()
+        || expected.password().is_some()
+    {
+        return false;
+    }
+    let host_matches = match (cb.host_str(), expected.host_str()) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        (None, None) => true,
+        _ => false,
+    };
+    cb.scheme().eq_ignore_ascii_case(expected.scheme())
+        && cb.has_authority() == expected.has_authority()
+        && host_matches
+        && cb.port_or_known_default() == expected.port_or_known_default()
+        && cb.path().trim_end_matches('/') == expected.path().trim_end_matches('/')
+}
+
+/// Parses and validates an ATProto OAuth callback URL against `expected_redirect_uri`.
+pub fn parse_atproto_oauth_callback_url(
+    callback_url: &str,
+    expected_redirect_uri: &str,
+) -> Result<ParsedAtprotoOAuthCallback, IntegrationError> {
+    if !oauth_callback_matches_redirect_uri(callback_url, expected_redirect_uri) {
+        return Err(IntegrationError::Auth(
+            "OAuth callback URL did not match expected redirect URI".into(),
+        ));
+    }
+    let parsed = Url::parse(callback_url)
+        .map_err(|e| IntegrationError::Auth(format!("could not parse OAuth callback URL: {e}")))?;
+
+    let mut code = None;
+    let mut state = None;
+    let mut iss = None;
+    let mut error = None;
+    let mut error_description = None;
+
+    for (k, v) in parsed.query_pairs() {
+        if v.trim().is_empty() {
+            continue;
+        }
+        match k.as_ref() {
+            "code" => code = Some(v.into_owned()),
+            "state" => state = Some(v.into_owned()),
+            "iss" => iss = Some(v.into_owned()),
+            "error" => error = Some(v.into_owned()),
+            "error_description" => error_description = Some(v.into_owned()),
+            _ => {}
+        }
+    }
+
+    if let Some(err_code) = error {
+        return Err(IntegrationError::Auth(format_oauth_callback_error(
+            &err_code,
+            error_description.as_deref(),
+        )));
+    }
+    let Some(code) = code else {
+        return Err(IntegrationError::Auth(
+            "OAuth callback did not contain a `code` query parameter".into(),
+        ));
+    };
+    let Some(state) = state else {
+        return Err(IntegrationError::Auth(
+            "OAuth callback did not contain a `state` query parameter".into(),
+        ));
+    };
+    let Some(iss) = iss else {
+        return Err(IntegrationError::Auth(
+            "OAuth callback did not contain an `iss` query parameter".into(),
+        ));
+    };
+    Ok(ParsedAtprotoOAuthCallback { code, state, iss })
+}
+
+fn is_disallowed_custom_oauth_scheme(scheme: &str) -> bool {
+    matches!(
+        scheme,
+        "http"
+            | "https"
+            | "javascript"
+            | "vbscript"
+            | "data"
+            | "file"
+            | "blob"
+            | "filesystem"
+            | "about"
+            | "ftp"
+            | "ftps"
+            | "ws"
+            | "wss"
+            | "mailto"
+            | "tel"
+            | "view-source"
+    )
+}
+
+/// Checks structural validity of a custom-scheme OAuth redirect URI per RFC 8252 §7.1 and
+/// RFC 3986 §3.1: rejects disallowed schemes, opaque `cannot_be_a_base` URIs, credentials, `..`
+/// path traversal, and empty authorities (`scheme:///path`).
+fn is_valid_custom_oauth_redirect_structure(parsed: &Url) -> bool {
+    if is_disallowed_custom_oauth_scheme(parsed.scheme())
+        || parsed.cannot_be_a_base()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed
+            .path_segments()
+            .is_some_and(|mut segs| segs.any(|seg| seg == ".."))
+    {
+        return false;
+    }
+    if parsed.has_authority() {
+        parsed.host_str().is_some_and(|h| !h.is_empty())
+    } else {
+        parsed.path().starts_with('/') && parsed.path().len() > 1
+    }
+}
+
+/// Validates a configured OAuth `redirect_uri`: either a policy-compliant HTTP(S) endpoint URL
+/// or a safe custom app URI scheme (per RFC 8252 §7.1 and RFC 3986 §3.1) with no query/fragment.
+pub(crate) fn validate_oauth_redirect_uri(
+    raw: &str,
+    label: &str,
+    policy: EndpointPolicy,
+) -> Result<Url, IntegrationError> {
+    if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(IntegrationError::Protocol(format!(
+            "{label} URL must not be empty or contain whitespace or control characters"
+        )));
+    }
+    let parsed = Url::parse(raw)
+        .map_err(|e| IntegrationError::Protocol(format!("invalid {label} URL: {e}")))?;
+    if matches!(parsed.scheme(), "http" | "https") {
+        return validate_endpoint_url(raw, label, policy, false);
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(IntegrationError::Protocol(format!(
+            "{label} URL must not include a query or fragment"
+        )));
+    }
+    if !is_valid_custom_oauth_redirect_structure(&parsed) {
+        return Err(IntegrationError::Protocol(format!(
+            "{label} URL `{raw}` is not a valid custom-scheme OAuth redirect URI"
+        )));
+    }
+    Ok(parsed)
+}
+
 /// One-shot loopback HTTP listener (`127.0.0.1:0`) for desktop native OAuth callbacks.
 pub struct LoopbackCallbackListener {
     #[cfg(not(target_arch = "wasm32"))]
@@ -652,15 +838,10 @@ fn parse_loopback_callback_query(
     if let Some(err_code) = error {
         let html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Folio</title></head><body><p>Sign-in did not complete — you can close this tab.</p></body></html>";
         write_http_response(stream, "400 Bad Request", "text/html; charset=utf-8", html);
-        let safe_code = sanitize_and_cap_detail(&err_code, 64).unwrap_or_else(|| "unknown".into());
-        let safe_desc = error_description
-            .as_deref()
-            .and_then(|d| sanitize_and_cap_detail(d, MAX_HTTP_ERROR_DETAIL_CHARS));
-        let msg = match safe_desc {
-            Some(desc) => format!("OAuth authorization failed ({safe_code}): {desc}"),
-            None => format!("OAuth authorization failed ({safe_code})"),
-        };
-        return Some(Err(IntegrationError::Auth(msg)));
+        return Some(Err(IntegrationError::Auth(format_oauth_callback_error(
+            &err_code,
+            error_description.as_deref(),
+        ))));
     }
 
     let Some(code) = code else {
@@ -727,12 +908,21 @@ pub fn parse_oauth_redirect(input: &str) -> Result<OAuthRedirectInput, Integrati
             "paste the redirect URL or authorization code".into(),
         ));
     }
-    if trimmed.contains("://") {
+    if trimmed.contains("://") || trimmed.contains(":/") {
+        if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(IntegrationError::Auth(
+                "redirect URL must not contain whitespace or control characters".into(),
+            ));
+        }
         let parsed = Url::parse(trimmed)
             .map_err(|e| IntegrationError::Auth(format!("could not parse redirect URL: {e}")))?;
-        if !matches!(parsed.scheme(), "http" | "https") {
+        let is_valid_http = matches!(parsed.scheme(), "http" | "https")
+            && parsed.host_str().is_some()
+            && parsed.username().is_empty()
+            && parsed.password().is_none();
+        if !is_valid_http && !is_valid_custom_oauth_redirect_structure(&parsed) {
             return Err(IntegrationError::Auth(
-                "redirect URL must use http:// or https://".into(),
+                "redirect URL must use http://, https://, or a valid custom app URI scheme".into(),
             ));
         }
         let mut code = None;

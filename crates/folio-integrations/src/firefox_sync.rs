@@ -16,8 +16,8 @@ use crate::http_guard::validate_endpoint_url;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::oauth::{OAuthRedirectInput, P256PublicJwk, PkceChallenge, parse_oauth_redirect};
 use crate::oauth::{
-    delete_secret_json, folio_data_file, load_secret_json, save_secret_json, zeroize_bytes,
-    zeroize_string,
+    delete_secret_json, folio_data_file, load_secret_json, save_secret_json,
+    validate_oauth_redirect_uri, zeroize_bytes, zeroize_string,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
@@ -88,7 +88,7 @@ impl SyncEndpoints {
         let _ = validate_endpoint_url(&self.revocation_url, "FxA revocation_url", policy, false)?;
         let _ = validate_endpoint_url(&self.profile_url, "FxA profile_url", policy, false)?;
         let _ = validate_endpoint_url(&self.tokenserver_url, "Sync tokenserver_url", policy, false)?;
-        let _ = validate_endpoint_url(&self.redirect_uri, "FxA redirect_uri", policy, false)?;
+        let _ = validate_oauth_redirect_uri(&self.redirect_uri, "FxA redirect_uri", policy)?;
         Ok(())
     }
 }
@@ -815,14 +815,12 @@ pub async fn exchange_code_for_credentials(
                     "OAuth state mismatch; start sign-in again".into(),
                 ));
             }
-            let expected_redirect = Url::parse(&pending.endpoints.redirect_uri)
-                .map_err(|e| IntegrationError::Protocol(format!("invalid redirect_uri: {e}")))?;
-            if url.origin() != expected_redirect.origin()
-                || url.path().trim_end_matches('/')
-                    != expected_redirect.path().trim_end_matches('/')
-            {
+            if !crate::oauth::oauth_callback_matches_redirect_uri(
+                url.as_str(),
+                &pending.endpoints.redirect_uri,
+            ) {
                 return Err(IntegrationError::Auth(
-                    "redirect URL origin or path did not match expected FxA redirect URI".into(),
+                    "redirect URL did not match expected FxA redirect URI".into(),
                 ));
             }
             code

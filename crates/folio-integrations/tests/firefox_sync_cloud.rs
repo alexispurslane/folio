@@ -1175,5 +1175,191 @@ proptest! {
             "{pad_l}{open_w}{bad_scheme}://accounts.firefox.com/oauth/success/a2270f727f45f648?code={code}&state={state}{close_w}{pad_r}"
         );
         prop_assert!(parse_oauth_redirect(&bad_scheme_url).is_err());
+
+        for custom_base in [
+            "folio://oauth/firefox",
+            "io.github.alexispurslane:/oauth/callback",
+        ] {
+            let custom_valid = format!(
+                "{pad_l}{open_w}{custom_base}?code={code}&state={state}{close_w}{pad_r}"
+            );
+            match parse_oauth_redirect(&custom_valid)
+                .expect("valid custom-scheme redirect URL must parse")
+            {
+                OAuthRedirectInput::RedirectUrl { code: c, state: s, .. } => {
+                    prop_assert_eq!(c, code.clone());
+                    prop_assert_eq!(s, state.clone());
+                }
+                OAuthRedirectInput::BareCode(other) => {
+                    prop_assert!(false, "expected RedirectUrl, got BareCode({other})");
+                }
+            }
+        }
+        let blob_url = format!("{pad_l}{open_w}blob:https://example.com/{code}{close_w}{pad_r}");
+        prop_assert!(parse_oauth_redirect(&blob_url).is_err());
     }
+}
+
+#[tokio::test]
+async fn bdd_firefox_sync_custom_scheme_redirect_uri_validates_exchanges_and_rejects_unsafe_schemes()
+{
+    let custom_endpoints = SyncEndpoints {
+        redirect_uri: "folio://oauth/firefox".into(),
+        ..SyncEndpoints::default()
+    };
+    assert!(custom_endpoints.validate().is_ok());
+
+    for bad_redirect in [
+        "javascript:alert(1)",
+        "javascript://oauth/firefox",
+        "data:text/html,hi",
+        "file:///etc/passwd",
+        "blob:https://example.com/uuid",
+        "ftp://oauth/firefox",
+        "folio://oauth/firefox?extra=1",
+        "folio://oauth/firefox#frag",
+        "folio://oauth/firefox with space",
+        "folio://oauth/firefox\n",
+        "folio:opaque",
+        "folio:///oauth/firefox",
+    ] {
+        let ep = SyncEndpoints {
+            redirect_uri: bad_redirect.into(),
+            ..SyncEndpoints::default()
+        };
+        assert!(
+            ep.validate().is_err(),
+            "expected redirect_uri `{bad_redirect}` to be rejected"
+        );
+    }
+
+    for field in [
+        "authorization_url",
+        "token_url",
+        "revocation_url",
+        "profile_url",
+        "tokenserver_url",
+    ] {
+        let mut ep = SyncEndpoints::default();
+        let target = "folio://oauth/firefox".to_owned();
+        match field {
+            "authorization_url" => ep.authorization_url = target,
+            "token_url" => ep.token_url = target,
+            "revocation_url" => ep.revocation_url = target,
+            "profile_url" => ep.profile_url = target,
+            _ => ep.tokenserver_url = target,
+        }
+        assert!(
+            ep.validate().is_err(),
+            "expected custom scheme in `{field}` to be rejected"
+        );
+    }
+
+    let k_sync_b64 = B64_URL.encode(vec![0x33u8; 64]);
+    let kid = "1700000999-mobile-kid";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+
+    let endpoints = SyncEndpoints {
+        authorization_url: format!("{base}/authorization"),
+        token_url: format!("{base}/v1/token"),
+        revocation_url: format!("{base}/v1/destroy"),
+        profile_url: format!("{base}/v1/profile"),
+        tokenserver_url: format!("{base}/1.0/sync/1.5"),
+        client_id: "a2270f727f45f648".into(),
+        redirect_uri: "folio://oauth/firefox".into(),
+        endpoint_policy: folio_integrations::EndpointPolicy::LoopbackHttpForTests,
+    };
+
+    let pending = PendingFxAuth::begin(endpoints).expect("begin mobile FxA auth");
+    let auth_url = Url::parse(&pending.auth_url).unwrap();
+    let encoded_redirect = auth_url
+        .query_pairs()
+        .find(|(k, _)| k == "redirect_uri")
+        .map(|(_, v)| v.into_owned());
+    assert_eq!(encoded_redirect.as_deref(), Some("folio://oauth/firefox"));
+    let keys_jwk = auth_url
+        .query_pairs()
+        .find(|(k, _)| k == "keys_jwk")
+        .unwrap()
+        .1
+        .into_owned();
+    let jwe = encrypt_keys_jwe_for_test(&keys_jwk, kid, &k_sync_b64).unwrap();
+    let expected_state = pending.state.clone();
+
+    let token_hits = Arc::new(AtomicUsize::new(0));
+    let token_hits_srv = Arc::clone(&token_hits);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut req_buf = vec![0u8; 8192];
+            let Ok(n) = sock.read(&mut req_buf).await else {
+                continue;
+            };
+            let req_str = String::from_utf8_lossy(&req_buf[..n]);
+            let path = req_str
+                .lines()
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("/");
+            let (status, body) = if path == "/v1/token" {
+                token_hits_srv.fetch_add(1, Ordering::SeqCst);
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "access_token": "tok-mobile",
+                        "refresh_token": "rt-mobile-1",
+                        "keys_jwe": jwe,
+                        "expires_in": 3600
+                    })
+                    .to_string(),
+                )
+            } else if path == "/v1/profile" {
+                (
+                    "200 OK",
+                    serde_json::json!({ "email": "mobile@example.org" }).to_string(),
+                )
+            } else {
+                ("404 Not Found", "{}".into())
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let client = reqwest::Client::new();
+    for bad_cb in [
+        format!("folio://evil/firefox?code=c1&state={expected_state}"),
+        format!("folio:/oauth/firefox?code=c1&state={expected_state}"),
+        format!("https://accounts.firefox.com/oauth/success/a2270f727f45f648?code=c1&state={expected_state}"),
+        format!("javascript://oauth/firefox?code=c1&state={expected_state}"),
+        format!("file:///oauth/firefox?code=c1&state={expected_state}"),
+    ] {
+        let err = exchange_code_for_credentials(&client, &pending, &bad_cb)
+            .await
+            .expect_err("mismatched callback must fail");
+        assert!(
+            matches!(err, folio_integrations::IntegrationError::Auth(_)),
+            "expected Auth error for {bad_cb}, got {err:?}"
+        );
+    }
+    assert_eq!(token_hits.load(Ordering::SeqCst), 0);
+
+    let ok_cb = format!("folio://oauth/firefox?code=mobile-code-1&state={expected_state}");
+    let creds = exchange_code_for_credentials(&client, &pending, &ok_cb)
+        .await
+        .expect("custom-scheme callback exchange succeeds");
+    assert_eq!(creds.kid, kid);
+    assert_eq!(creds.k_b64, k_sync_b64);
+    assert_eq!(creds.email.as_deref(), Some("mobile@example.org"));
+    assert_eq!(token_hits.load(Ordering::SeqCst), 1);
+
+    server.abort();
 }

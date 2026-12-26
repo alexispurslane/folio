@@ -15,6 +15,10 @@ use crate::http_guard::{
     validate_endpoint_url,
 };
 use crate::oauth::{DpopKeyPair, LoopbackCallbackListener, PkceChallenge, zeroize_string};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::oauth::{
+    OAuthCallbackParams, parse_atproto_oauth_callback_url, validate_oauth_redirect_uri,
+};
 use reqwest::StatusCode;
 use reqwest::header::{CONTENT_TYPE, HeaderMap};
 use serde::Deserialize;
@@ -26,6 +30,12 @@ use url::Url;
 /// Default hosted native ATProto OAuth client metadata URL for Folio.
 pub const DEFAULT_ATPROTO_CLIENT_ID: &str =
     "https://alexispurslane.github.io/folio/client-metadata.json";
+
+/// Default native mobile ATProto OAuth custom-scheme redirect URI.
+///
+/// Uses reverse-DNS of the `client_id` host (`alexispurslane.github.io`) with a single slash
+/// (`:/path`) per ATProto OAuth Specification (§Native Clients) and RFC 8252 §7.1.
+pub const DEFAULT_ATPROTO_MOBILE_REDIRECT_URI: &str = "io.github.alexispurslane:/oauth/callback";
 
 /// Default granular ATProto OAuth scope for `standard.site` + GreenGale + image blobs.
 pub const DEFAULT_ATPROTO_OAUTH_SCOPE: &str =
@@ -86,6 +96,23 @@ pub struct PendingAtprotoOAuth {
     pub dpop_key: DpopKeyPair,
     pub auth_dpop_nonce: Option<String>,
     pub listener: LoopbackCallbackListener,
+    #[cfg(not(target_arch = "wasm32"))]
+    config: AtprotoClientConfig,
+}
+
+/// In-flight native mobile ATProto OAuth 2.1 session awaiting a deep-link callback URL.
+#[derive(Debug)]
+pub struct PendingAtprotoDeepLinkOAuth {
+    pub handle: String,
+    pub did: String,
+    pub pds_url: String,
+    pub client_id: String,
+    pub redirect_uri: String,
+    pub authorize_url: String,
+    pub server: DiscoveredOAuthServer,
+    pub pkce: PkceChallenge,
+    pub dpop_key: DpopKeyPair,
+    pub auth_dpop_nonce: Option<String>,
     #[cfg(not(target_arch = "wasm32"))]
     config: AtprotoClientConfig,
 }
@@ -716,14 +743,13 @@ pub async fn start_atproto_oauth(
     ))
 }
 
-/// Starts ATProto OAuth 2.1: resolves identity, discovers AS, binds `127.0.0.1:0`, sends PAR
-/// with ES256 DPoP (+ `use_dpop_nonce` retry), and returns `PendingAtprotoOAuth` with browser URL.
 #[cfg(not(target_arch = "wasm32"))]
-pub async fn start_atproto_oauth(
+async fn start_atproto_oauth_for_redirect(
     client: &reqwest::Client,
     handle_or_did: &str,
+    redirect_uri: &str,
     cfg: &AtprotoClientConfig,
-) -> Result<PendingAtprotoOAuth, IntegrationError> {
+) -> Result<PendingAtprotoDeepLinkOAuth, IntegrationError> {
     let (did, handle, pds_url) =
         Box::pin(resolve_handle_and_pds(client, handle_or_did, cfg)).await?;
     let server = Box::pin(discover_atproto_oauth_servers_with_policy(
@@ -732,16 +758,14 @@ pub async fn start_atproto_oauth(
         cfg.endpoint_policy,
     ))
     .await?;
-    let listener = LoopbackCallbackListener::bind("/callback")?;
-    let redirect_uri = listener.redirect_uri().to_owned();
-    let client_id = build_effective_client_id(cfg, &redirect_uri);
+    let client_id = build_effective_client_id(cfg, redirect_uri);
     let pkce = PkceChallenge::generate()?;
     let dpop_key = DpopKeyPair::generate()?;
     let mut auth_dpop_nonce: Option<String> = None;
 
     let form = [
         ("client_id", client_id.as_str()),
-        ("redirect_uri", redirect_uri.as_str()),
+        ("redirect_uri", redirect_uri),
         ("response_type", "code"),
         ("scope", cfg.scope.as_str()),
         ("state", pkce.state.as_str()),
@@ -780,19 +804,48 @@ pub async fn start_atproto_oauth(
         .append_pair("client_id", &client_id)
         .append_pair("request_uri", &par.request_uri);
 
-    Ok(PendingAtprotoOAuth {
+    Ok(PendingAtprotoDeepLinkOAuth {
         handle,
         did,
         pds_url,
         client_id,
-        redirect_uri,
+        redirect_uri: redirect_uri.to_owned(),
         authorize_url: auth_url.into(),
         server,
         pkce,
         dpop_key,
         auth_dpop_nonce,
-        listener,
         config: cfg.clone(),
+    })
+}
+
+/// Starts ATProto OAuth 2.1: resolves identity, discovers AS, binds `127.0.0.1:0`, sends PAR
+/// with ES256 DPoP (+ `use_dpop_nonce` retry), and returns `PendingAtprotoOAuth` with browser URL.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn start_atproto_oauth(
+    client: &reqwest::Client,
+    handle_or_did: &str,
+    cfg: &AtprotoClientConfig,
+) -> Result<PendingAtprotoOAuth, IntegrationError> {
+    let listener = LoopbackCallbackListener::bind("/callback")?;
+    let redirect_uri = listener.redirect_uri().to_owned();
+    let core =
+        Box::pin(start_atproto_oauth_for_redirect(client, handle_or_did, &redirect_uri, cfg))
+            .await?;
+
+    Ok(PendingAtprotoOAuth {
+        handle: core.handle,
+        did: core.did,
+        pds_url: core.pds_url,
+        client_id: core.client_id,
+        redirect_uri: core.redirect_uri,
+        authorize_url: core.authorize_url,
+        server: core.server,
+        pkce: core.pkce,
+        dpop_key: core.dpop_key,
+        auth_dpop_nonce: core.auth_dpop_nonce,
+        listener,
+        config: core.config,
     })
 }
 
@@ -811,16 +864,13 @@ pub async fn complete_atproto_oauth(
     ))
 }
 
-/// Awaits the loopback callback, verifies `state`/`iss`/`sub`/`token_type`/`scope` and
-/// re-verifies `sub -> PDS -> issuer`, exchanges the code with PKCE + ES256 DPoP (+ nonce retry),
-/// and returns a persistent [`AtprotoAccountSession`].
 #[cfg(not(target_arch = "wasm32"))]
-pub async fn complete_atproto_oauth(
+async fn finish_atproto_oauth_exchange(
     client: &reqwest::Client,
-    pending: PendingAtprotoOAuth,
-    timeout: Duration,
+    pending: PendingAtprotoDeepLinkOAuth,
+    callback: OAuthCallbackParams,
 ) -> Result<AtprotoAccountSession, IntegrationError> {
-    let PendingAtprotoOAuth {
+    let PendingAtprotoDeepLinkOAuth {
         handle,
         did,
         pds_url: _,
@@ -831,15 +881,8 @@ pub async fn complete_atproto_oauth(
         pkce,
         dpop_key,
         mut auth_dpop_nonce,
-        listener,
         config,
     } = pending;
-
-    let expected_state = pkce.state.clone();
-    let callback =
-        tokio::task::spawn_blocking(move || listener.wait_for_callback(&expected_state, timeout))
-            .await
-            .map_err(|e| IntegrationError::Protocol(format!("loopback listener task failed: {e}")))??;
 
     if !callback
         .state
@@ -950,6 +993,107 @@ pub async fn complete_atproto_oauth(
         }),
         publications: Vec::new(),
     })
+}
+
+/// Awaits the loopback callback, verifies `state`/`iss`/`sub`/`token_type`/`scope` and
+/// re-verifies `sub -> PDS -> issuer`, exchanges the code with PKCE + ES256 DPoP (+ nonce retry),
+/// and returns a persistent [`AtprotoAccountSession`].
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn complete_atproto_oauth(
+    client: &reqwest::Client,
+    pending: PendingAtprotoOAuth,
+    timeout: Duration,
+) -> Result<AtprotoAccountSession, IntegrationError> {
+    let PendingAtprotoOAuth {
+        handle,
+        did,
+        pds_url,
+        client_id,
+        redirect_uri,
+        authorize_url,
+        server,
+        pkce,
+        dpop_key,
+        auth_dpop_nonce,
+        listener,
+        config,
+    } = pending;
+
+    let expected_state = pkce.state.clone();
+    let callback =
+        tokio::task::spawn_blocking(move || listener.wait_for_callback(&expected_state, timeout))
+            .await
+            .map_err(|e| IntegrationError::Protocol(format!("loopback listener task failed: {e}")))??;
+
+    let core = PendingAtprotoDeepLinkOAuth {
+        handle,
+        did,
+        pds_url,
+        client_id,
+        redirect_uri,
+        authorize_url,
+        server,
+        pkce,
+        dpop_key,
+        auth_dpop_nonce,
+        config,
+    };
+    Box::pin(finish_atproto_oauth_exchange(client, core, callback)).await
+}
+
+/// Starts ATProto OAuth 2.1 for a native deep-link redirect URI (without binding a loopback
+/// listener).
+#[cfg(target_arch = "wasm32")]
+pub async fn start_atproto_deep_link_oauth(
+    _client: &reqwest::Client,
+    _handle_or_did: &str,
+    _redirect_uri: &str,
+    _cfg: &AtprotoClientConfig,
+) -> Result<PendingAtprotoDeepLinkOAuth, IntegrationError> {
+    Err(IntegrationError::UnsupportedPlatform(
+        "ATProto deep-link OAuth is only supported on native platforms; sign in with an app password instead".into(),
+    ))
+}
+
+/// Starts ATProto OAuth 2.1 for a native deep-link redirect URI (without binding a loopback
+/// listener).
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn start_atproto_deep_link_oauth(
+    client: &reqwest::Client,
+    handle_or_did: &str,
+    redirect_uri: &str,
+    cfg: &AtprotoClientConfig,
+) -> Result<PendingAtprotoDeepLinkOAuth, IntegrationError> {
+    let _ = validate_oauth_redirect_uri(redirect_uri, "ATProto redirect_uri", cfg.endpoint_policy)?;
+    Box::pin(start_atproto_oauth_for_redirect(client, handle_or_did, redirect_uri, cfg)).await
+}
+
+/// Completes a deep-link ATProto OAuth 2.1 flow from a delivered callback URL.
+#[cfg(target_arch = "wasm32")]
+pub async fn complete_atproto_deep_link_oauth(
+    _client: &reqwest::Client,
+    _pending: PendingAtprotoDeepLinkOAuth,
+    _callback_url: &str,
+) -> Result<AtprotoAccountSession, IntegrationError> {
+    Err(IntegrationError::UnsupportedPlatform(
+        "ATProto deep-link OAuth is only supported on native platforms; sign in with an app password instead".into(),
+    ))
+}
+
+/// Completes a deep-link ATProto OAuth 2.1 flow from a delivered callback URL.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn complete_atproto_deep_link_oauth(
+    client: &reqwest::Client,
+    pending: PendingAtprotoDeepLinkOAuth,
+    callback_url: &str,
+) -> Result<AtprotoAccountSession, IntegrationError> {
+    let parsed = parse_atproto_oauth_callback_url(callback_url, &pending.redirect_uri)?;
+    let callback = OAuthCallbackParams {
+        code: parsed.code,
+        state: Some(parsed.state),
+        iss: Some(parsed.iss),
+    };
+    Box::pin(finish_atproto_oauth_exchange(client, pending, callback)).await
 }
 
 /// Revokes ATProto OAuth session tokens at the discovered `revocation_endpoint` (best-effort).

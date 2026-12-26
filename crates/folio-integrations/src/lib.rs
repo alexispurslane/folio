@@ -19,6 +19,10 @@ pub mod updater;
 
 pub use error::IntegrationError;
 pub use http_guard::{EndpointPolicy, build_no_redirect_http_client};
+pub use oauth::{
+    ParsedAtprotoOAuthCallback, oauth_callback_matches_redirect_uri,
+    parse_atproto_oauth_callback_url,
+};
 
 macro_rules! impl_secret_json_file {
     ($ty:ty, $filename:literal) => {

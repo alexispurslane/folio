@@ -11,11 +11,12 @@ pub mod types;
 pub use crate::publish::common_doc;
 pub use crate::publish::{extract_common_publish_doc, slugify_ascii};
 pub use auth::{
-    DEFAULT_ATPROTO_CLIENT_ID, DEFAULT_ATPROTO_OAUTH_SCOPE, AtprotoClientConfig,
-    PendingAtprotoOAuth, complete_atproto_oauth, create_legacy_session,
+    DEFAULT_ATPROTO_CLIENT_ID, DEFAULT_ATPROTO_MOBILE_REDIRECT_URI, DEFAULT_ATPROTO_OAUTH_SCOPE,
+    AtprotoClientConfig, PendingAtprotoDeepLinkOAuth, PendingAtprotoOAuth,
+    complete_atproto_deep_link_oauth, complete_atproto_oauth, create_legacy_session,
     default_atproto_client_id, discover_atproto_oauth_servers,
     discover_atproto_oauth_servers_with_policy, resolve_handle_and_pds, revoke_atproto_session,
-    start_atproto_oauth,
+    start_atproto_deep_link_oauth, start_atproto_oauth,
 };
 pub use client::AtprotoClient;
 pub use drivers::{

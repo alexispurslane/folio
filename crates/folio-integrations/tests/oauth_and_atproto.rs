@@ -11,16 +11,20 @@ use folio_integrations::IntegrationError;
 use folio_integrations::atproto::types::MAX_ICON_BYTES;
 use folio_integrations::atproto::{
     AtprotoAccountSession, AtprotoAuthOutcome, AtprotoClient, AtprotoClientConfig,
-    AtprotoCredentials, AtprotoRpc, DEFAULT_ATPROTO_CLIENT_ID, DEFAULT_ATPROTO_OAUTH_SCOPE,
-    LegacySessionCredentials, OAuthSessionCredentials, complete_atproto_oauth,
-    create_legacy_session, default_atproto_client_id, discover_atproto_oauth_servers_with_policy,
-    resolve_handle_and_pds, start_atproto_oauth,
+    AtprotoCredentials, AtprotoRpc, DEFAULT_ATPROTO_CLIENT_ID, DEFAULT_ATPROTO_MOBILE_REDIRECT_URI,
+    DEFAULT_ATPROTO_OAUTH_SCOPE, LegacySessionCredentials, OAuthSessionCredentials,
+    complete_atproto_deep_link_oauth, complete_atproto_oauth, create_legacy_session,
+    default_atproto_client_id, discover_atproto_oauth_servers_with_policy, resolve_handle_and_pds,
+    start_atproto_deep_link_oauth, start_atproto_oauth,
 };
-use folio_integrations::EndpointPolicy;
 use folio_integrations::firefox_sync::{FirefoxSyncCredentials, ScopedSyncKey, SyncEndpoints};
 use folio_integrations::oauth::{
     DpopKeyPair, LoopbackCallbackListener, P256PublicJwk, PkceChallenge, delete_secret_json,
     load_secret_json, parse_oauth_redirect_input, save_secret_json,
+};
+use folio_integrations::{
+    EndpointPolicy, ParsedAtprotoOAuthCallback, oauth_callback_matches_redirect_uri,
+    parse_atproto_oauth_callback_url,
 };
 use proptest::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -311,6 +315,178 @@ proptest! {
         .expect_err("empty error without code must report missing code")
         .to_string();
         prop_assert!(empty_err_msg.contains("`code`"));
+    }
+
+    #[test]
+    fn pbt_oauth_callback_matches_redirect_uri_across_https_reverse_dns_and_custom_schemes(
+        rev_a in "[a-z]{2,6}",
+        rev_b in "[a-z0-9]{2,8}",
+        custom_scheme in "[a-z][a-z0-9+.-]{2,10}",
+        custom_host in "[a-z][a-z0-9-]{1,10}",
+        seg1 in "[a-z0-9_-]{1,12}",
+        seg2 in "[a-z0-9_-]{1,12}",
+        code in "[A-Za-z0-9_-]{3,16}",
+        state in "[A-Za-z0-9_-]{3,16}",
+        extra_key in "[a-z]{2,6}",
+        extra_val in "[A-Za-z0-9_-]{1,12}",
+        trailing_cb in any::<bool>(),
+        trailing_exp in any::<bool>(),
+    ) {
+        let cb_slash = if trailing_cb { "/" } else { "" };
+        let exp_slash = if trailing_exp { "/" } else { "" };
+        let query = format!("?code={code}&state={state}&{extra_key}={extra_val}");
+
+        // HTTPS default port and scheme/host case folding.
+        let https_expected = format!("https://accounts.firefox.com/{seg1}/{seg2}{exp_slash}");
+        let https_cb = format!(
+            "HTTPS://ACCOUNTS.FIREFOX.COM:443/{seg1}/{seg2}{cb_slash}{query}"
+        );
+        prop_assert!(oauth_callback_matches_redirect_uri(&https_cb, &https_expected));
+        for bad_https in [
+            format!("http://accounts.firefox.com/{seg1}/{seg2}{query}"),
+            format!("https://accounts.firefox.com:8443/{seg1}/{seg2}{query}"),
+            format!("https://evil.example.com/{seg1}/{seg2}{query}"),
+            format!("https://accounts.firefox.com/{seg1}/other{query}"),
+            format!("https://user@accounts.firefox.com/{seg1}/{seg2}{query}"),
+        ] {
+            prop_assert!(!oauth_callback_matches_redirect_uri(&bad_https, &https_expected));
+        }
+
+        // Reverse-DNS single-slash custom scheme (RFC 8252 §7.1 / ATProto §Native Clients).
+        let rev_scheme = format!("{rev_a}.{rev_b}");
+        let rev_expected = format!("{rev_scheme}:/{seg1}/{seg2}{exp_slash}");
+        let rev_cb_upper = format!("{}:/{seg1}/{seg2}{cb_slash}{query}", rev_scheme.to_ascii_uppercase());
+        prop_assert!(oauth_callback_matches_redirect_uri(&rev_cb_upper, &rev_expected));
+        // Double-slash authority form and triple-slash form MUST NOT match single-slash.
+        for bad_rev in [
+            format!("{rev_scheme}://{seg1}/{seg2}{query}"),
+            format!("{rev_scheme}:///{seg1}/{seg2}{query}"),
+            format!("{rev_scheme}:/{seg1}/wrong{query}"),
+        ] {
+            prop_assert!(!oauth_callback_matches_redirect_uri(&bad_rev, &rev_expected));
+        }
+
+        // Custom authority scheme (e.g. folio://oauth/firefox).
+        let auth_expected = format!("{custom_scheme}://{custom_host}/{seg1}{exp_slash}");
+        let auth_cb = format!(
+            "{}://{}/{seg1}{cb_slash}{query}",
+            custom_scheme.to_ascii_uppercase(),
+            custom_host.to_ascii_uppercase()
+        );
+        prop_assert!(oauth_callback_matches_redirect_uri(&auth_cb, &auth_expected));
+        let auth_cb_nl = format!("{auth_cb}\n");
+        for bad_auth in [
+            format!("{custom_scheme}://{custom_host}_other/{seg1}{query}"),
+            format!("{custom_scheme}:/{custom_host}/{seg1}{query}"),
+            "not a url".to_owned(),
+            auth_cb_nl,
+        ] {
+            prop_assert!(!oauth_callback_matches_redirect_uri(&bad_auth, &auth_expected));
+        }
+        prop_assert!(!oauth_callback_matches_redirect_uri(&auth_cb, "not a url"));
+    }
+
+    #[test]
+    fn pbt_parse_atproto_oauth_callback_url_extracts_valid_params_and_rejects_adversarial_inputs(
+        base_kind in 0u8..3u8,
+        code in "[A-Za-z0-9_-]{4,20}",
+        state in "[A-Za-z0-9_-]{4,20}",
+        iss_host in "[a-z][a-z0-9-]{2,12}",
+        extra_key in "[a-z]{2,6}",
+        extra_val in "[A-Za-z0-9_-]{1,10}",
+        err_code in "[a-z_]{3,16}",
+        err_desc in "[A-Za-z0-9 ]{3,24}",
+        trailing_slash in any::<bool>(),
+    ) {
+        let (expected, mismatch) = match base_kind {
+            0 => (
+                "https://accounts.firefox.com/oauth/success/a2270f727f45f648",
+                "https://accounts.firefox.com/oauth/other",
+            ),
+            1 => (
+                DEFAULT_ATPROTO_MOBILE_REDIRECT_URI,
+                "io.github.alexispurslane://oauth/callback",
+            ),
+            _ => ("folio://oauth/callback", "folio://evil/callback"),
+        };
+        let slash = if trailing_slash { "/" } else { "" };
+        let iss = format!("https://{iss_host}.example.test");
+
+        let mut valid_url = Url::parse(&format!("{expected}{slash}")).expect("valid base");
+        valid_url
+            .query_pairs_mut()
+            .append_pair("code", &code)
+            .append_pair("state", &state)
+            .append_pair("iss", &iss)
+            .append_pair(&extra_key, &extra_val);
+        let parsed = parse_atproto_oauth_callback_url(valid_url.as_str(), expected)
+            .expect("valid ATProto callback must parse");
+        prop_assert_eq!(
+            parsed,
+            ParsedAtprotoOAuthCallback {
+                code: code.clone(),
+                state: state.clone(),
+                iss: iss.clone(),
+            }
+        );
+
+        let mut mismatch_url = Url::parse(mismatch).expect("mismatch base");
+        mismatch_url
+            .query_pairs_mut()
+            .append_pair("code", &code)
+            .append_pair("state", &state)
+            .append_pair("iss", &iss);
+        prop_assert!(matches!(
+            parse_atproto_oauth_callback_url(mismatch_url.as_str(), expected),
+            Err(IntegrationError::Auth(_))
+        ));
+
+        let mut err_url = Url::parse(expected).expect("err base");
+        err_url
+            .query_pairs_mut()
+            .append_pair("error", &err_code)
+            .append_pair("error_description", &err_desc);
+        match parse_atproto_oauth_callback_url(err_url.as_str(), expected) {
+            Err(IntegrationError::Auth(msg)) => {
+                prop_assert!(msg.contains(&err_code), "missing err_code in {msg}");
+                let trimmed_desc = err_desc.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !trimmed_desc.is_empty() {
+                    prop_assert!(msg.contains(&trimmed_desc), "missing desc in {msg}");
+                }
+            }
+            other => prop_assert!(false, "expected IntegrationError::Auth, got {other:?}"),
+        }
+
+        let mut err_only_url = Url::parse(expected).expect("err base");
+        err_only_url.query_pairs_mut().append_pair("error", &err_code);
+        match parse_atproto_oauth_callback_url(err_only_url.as_str(), expected) {
+            Err(IntegrationError::Auth(msg)) => prop_assert!(msg.contains(&err_code)),
+            other => prop_assert!(false, "expected IntegrationError::Auth, got {other:?}"),
+        }
+
+        for missing in ["code", "state", "iss"] {
+            let mut partial = Url::parse(expected).expect("partial base");
+            {
+                let mut qp = partial.query_pairs_mut();
+                if missing != "code" {
+                    qp.append_pair("code", &code);
+                } else {
+                    qp.append_pair("code", "");
+                }
+                if missing != "state" {
+                    qp.append_pair("state", &state);
+                }
+                if missing != "iss" {
+                    qp.append_pair("iss", &iss);
+                } else {
+                    qp.append_pair("iss", "   ");
+                }
+            }
+            prop_assert!(matches!(
+                parse_atproto_oauth_callback_url(partial.as_str(), expected),
+                Err(IntegrationError::Auth(_))
+            ));
+        }
     }
 }
 
@@ -1210,6 +1386,165 @@ async fn bdd_atproto_legacy_create_session_handles_email_2fa_and_refresh_session
     server_task.abort();
 }
 
+#[tokio::test]
+async fn bdd_atproto_deep_link_oauth_happy_path_and_security_rejections() {
+    let state = Arc::new(Mutex::new(OAuthMockState::default()));
+    let state_srv = Arc::clone(&state);
+    let token_redirect_uri = Arc::new(Mutex::new(None::<String>));
+    let token_redirect_srv = Arc::clone(&token_redirect_uri);
+    let base_holder: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let base_srv = Arc::clone(&base_holder);
+
+    let (base, server_task) = spawn_mock_http_server(move |req| {
+        let base = base_srv.lock().unwrap().clone();
+        if req.method == "POST" && req.target == "/auth/token" {
+            let form = parse_form_body(&req.body);
+            *token_redirect_srv.lock().unwrap() = form.get("redirect_uri").cloned();
+        }
+        let mut st = state_srv.lock().unwrap();
+        handle_oauth_full_flow_request(&req, &base, &mut st)
+    })
+    .await;
+    *base_holder.lock().unwrap() = base.clone();
+
+    let cfg = AtprotoClientConfig {
+        client_id: DEFAULT_ATPROTO_CLIENT_ID.into(),
+        scope: DEFAULT_ATPROTO_OAUTH_SCOPE.into(),
+        plc_directory_url: base.clone(),
+        public_api_url: base.clone(),
+        endpoint_policy: EndpointPolicy::LoopbackHttpForTests,
+    };
+    let http = reqwest::Client::new();
+    let encoded_iss: String =
+        url::form_urlencoded::byte_serialize(format!("{base}/auth").as_bytes()).collect();
+
+    // Scenario A: Happy path with DEFAULT_ATPROTO_MOBILE_REDIRECT_URI.
+    let pending = start_atproto_deep_link_oauth(
+        &http,
+        " @Alice.Example.Test ",
+        DEFAULT_ATPROTO_MOBILE_REDIRECT_URI,
+        &cfg,
+    )
+    .await
+    .expect("start_atproto_deep_link_oauth");
+    assert_eq!(pending.redirect_uri, DEFAULT_ATPROTO_MOBILE_REDIRECT_URI);
+    assert_eq!(
+        state.lock().unwrap().stored_redirect_uri.as_deref(),
+        Some(DEFAULT_ATPROTO_MOBILE_REDIRECT_URI)
+    );
+    let callback_url = format!(
+        "{DEFAULT_ATPROTO_MOBILE_REDIRECT_URI}?code=oauth-code-1&state={}&iss={encoded_iss}",
+        pending.pkce.state
+    );
+    let session = complete_atproto_deep_link_oauth(&http, pending, &callback_url)
+        .await
+        .expect("complete_atproto_deep_link_oauth");
+    assert_eq!(session.did, "did:plc:alice234");
+    assert_eq!(session.handle, "alice.example.test");
+    assert_eq!(session.pds_url, format!("{base}/pds"));
+    assert_eq!(
+        token_redirect_uri.lock().unwrap().as_deref(),
+        Some(DEFAULT_ATPROTO_MOBILE_REDIRECT_URI)
+    );
+
+    // Scenario B: State mismatch rejects before calling token endpoint.
+    *state.lock().unwrap() = OAuthMockState::default();
+    let pending = start_atproto_deep_link_oauth(
+        &http,
+        "alice.example.test",
+        DEFAULT_ATPROTO_MOBILE_REDIRECT_URI,
+        &cfg,
+    )
+    .await
+    .expect("start B");
+    let bad_state_cb = format!(
+        "{DEFAULT_ATPROTO_MOBILE_REDIRECT_URI}?code=oauth-code-1&state=wrong-state&iss={encoded_iss}"
+    );
+    let err = complete_atproto_deep_link_oauth(&http, pending, &bad_state_cb)
+        .await
+        .expect_err("state mismatch must fail");
+    assert!(matches!(err, IntegrationError::Auth(_)), "got {err:?}");
+    assert_eq!(state.lock().unwrap().token_code_attempts, 0);
+
+    // Scenario C: Issuer mismatch rejects before calling token endpoint.
+    *state.lock().unwrap() = OAuthMockState::default();
+    let pending = start_atproto_deep_link_oauth(
+        &http,
+        "alice.example.test",
+        DEFAULT_ATPROTO_MOBILE_REDIRECT_URI,
+        &cfg,
+    )
+    .await
+    .expect("start C");
+    let bad_iss_cb = format!(
+        "{DEFAULT_ATPROTO_MOBILE_REDIRECT_URI}?code=oauth-code-1&state={}&iss=https%3A%2F%2Fevil.example.test",
+        pending.pkce.state
+    );
+    let err = complete_atproto_deep_link_oauth(&http, pending, &bad_iss_cb)
+        .await
+        .expect_err("issuer mismatch must fail");
+    assert!(matches!(err, IntegrationError::Auth(_)), "got {err:?}");
+    assert_eq!(state.lock().unwrap().token_code_attempts, 0);
+
+    // Scenario D: Wrong redirect URI (double-slash vs single-slash) rejects before token endpoint.
+    *state.lock().unwrap() = OAuthMockState::default();
+    let pending = start_atproto_deep_link_oauth(
+        &http,
+        "alice.example.test",
+        DEFAULT_ATPROTO_MOBILE_REDIRECT_URI,
+        &cfg,
+    )
+    .await
+    .expect("start D");
+    let double_slash_cb = format!(
+        "io.github.alexispurslane://oauth/callback?code=oauth-code-1&state={}&iss={encoded_iss}",
+        pending.pkce.state
+    );
+    let err = complete_atproto_deep_link_oauth(&http, pending, &double_slash_cb)
+        .await
+        .expect_err("double-slash callback must fail");
+    assert!(matches!(err, IntegrationError::Auth(_)), "got {err:?}");
+    assert_eq!(state.lock().unwrap().token_code_attempts, 0);
+
+    // Scenario E: OAuth error=access_denied rejects with error and description before token endpoint.
+    *state.lock().unwrap() = OAuthMockState::default();
+    let pending = start_atproto_deep_link_oauth(
+        &http,
+        "alice.example.test",
+        DEFAULT_ATPROTO_MOBILE_REDIRECT_URI,
+        &cfg,
+    )
+    .await
+    .expect("start E");
+    let denied_cb = format!(
+        "{DEFAULT_ATPROTO_MOBILE_REDIRECT_URI}?error=access_denied&error_description=User+cancelled&state={}",
+        pending.pkce.state
+    );
+    let err = complete_atproto_deep_link_oauth(&http, pending, &denied_cb)
+        .await
+        .expect_err("access_denied callback must fail");
+    assert!(matches!(err, IntegrationError::Auth(_)), "got {err:?}");
+    assert!(err.to_string().contains("access_denied"), "got {err}");
+    assert!(err.to_string().contains("User cancelled"), "got {err}");
+    assert_eq!(state.lock().unwrap().token_code_attempts, 0);
+
+    // Scenario F: Unsafe redirect URI passed to start_atproto_deep_link_oauth fails with Protocol.
+    let unsafe_err = start_atproto_deep_link_oauth(
+        &http,
+        "alice.example.test",
+        "javascript:alert(1)",
+        &cfg,
+    )
+    .await
+    .expect_err("javascript redirect_uri must fail");
+    assert!(
+        matches!(unsafe_err, IntegrationError::Protocol(_)),
+        "got {unsafe_err:?}"
+    );
+
+    server_task.abort();
+}
+
 #[test]
 fn bdd_oauth_client_metadata_document_satisfies_bluesky_native_provider_rules() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -1226,7 +1561,13 @@ fn bdd_oauth_client_metadata_document_satisfies_bluesky_native_provider_rules() 
     assert_eq!(meta["client_id"], DEFAULT_ATPROTO_CLIENT_ID);
     assert_eq!(meta["client_name"], "Folio");
     assert_eq!(meta["client_uri"], "https://alexispurslane.github.io/folio");
-    assert_eq!(meta["redirect_uris"], json!(["http://127.0.0.1/callback"]));
+    assert_eq!(
+        meta["redirect_uris"],
+        json!([
+            "http://127.0.0.1/callback",
+            DEFAULT_ATPROTO_MOBILE_REDIRECT_URI
+        ])
+    );
     assert_eq!(meta["scope"], DEFAULT_ATPROTO_OAUTH_SCOPE);
     assert_eq!(
         meta["grant_types"],
@@ -1251,6 +1592,22 @@ fn bdd_oauth_client_metadata_document_satisfies_bluesky_native_provider_rules() 
         client_id_url.path(),
         client_uri_url.path()
     );
+
+    // Per ATProto OAuth Specification (§Native Clients) and RFC 8252 §7.1:
+    // custom-scheme redirect URI uses reverse-DNS of client_id host with a single slash.
+    let expected_reverse_dns = client_id_url
+        .host_str()
+        .expect("client_id host")
+        .split('.')
+        .rev()
+        .collect::<Vec<_>>()
+        .join(".");
+    let mobile_redirect = Url::parse(DEFAULT_ATPROTO_MOBILE_REDIRECT_URI)
+        .expect("valid mobile redirect URI");
+    assert_eq!(mobile_redirect.scheme(), expected_reverse_dns);
+    assert!(mobile_redirect.host().is_none());
+    assert!(!mobile_redirect.has_authority());
+    assert!(mobile_redirect.path().starts_with('/'));
 }
 
 // ============================================================================
