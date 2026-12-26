@@ -3,7 +3,8 @@
   "client_name": "Folio",
   "client_uri": "https://alexispurslane.github.io/folio",
   "redirect_uris": [
-    "http://127.0.0.1/callback"
+    "http://127.0.0.1/callback",
+    "io.github.alexispurslane:/oauth/callback"
   ],
   "scope": "atproto blob:image/* include:site.standard.authFull repo:app.greengale.document",
   "grant_types": [
