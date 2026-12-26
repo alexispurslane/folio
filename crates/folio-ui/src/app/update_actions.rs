@@ -167,9 +167,15 @@ impl FolioApp {
                 match PendingFxAuth::begin(SyncEndpoints::default()) {
                     Ok(pending) => {
                         let url = pending.auth_url.clone();
-                        open_url_in_browser(&url);
+                        let redirect_prefix = pending.endpoints.redirect_uri.clone();
                         self.citations_ui.cloud_sync.pending_fxa = Some(pending);
                         self.citations_ui.cloud_sync.fxa_redirect_input.clear();
+                        if crate::platform::open_platform_oauth_auth_sheet(&url, &redirect_prefix) {
+                            self.status_toast =
+                                "Sign in to Mozilla Accounts to connect Firefox Sync.".into();
+                            return Task::none();
+                        }
+                        open_url_in_browser(&url);
                         self.status_toast =
                             "Browser opened for Mozilla Accounts. Paste redirect URL in Settings."
                                 .into();
@@ -234,7 +240,7 @@ impl FolioApp {
         }
     }
 
-    fn complete_firefox_sync_signin(&mut self) -> Task<Message> {
+    pub(super) fn complete_firefox_sync_signin(&mut self) -> Task<Message> {
         if self.citations_ui.cloud_sync.in_flight {
             return Task::none();
         }

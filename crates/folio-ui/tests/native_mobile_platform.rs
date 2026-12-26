@@ -9,16 +9,16 @@ use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::FontLibrary;
 use folio_ui::app::{
     ClipboardKind as FolioClipboardKind, FolioBootConfig, INSERT_PICKER_PASTE_BUTTON_ID,
-    LeftDrawer, Message, RightDrawer, SETTINGS_FIREFOX_STATUS_ID, SettingsTab, ThemeChoice,
-    WorkerEvent,
+    IntegrationsAction, LeftDrawer, Message, RightDrawer, SETTINGS_FIREFOX_STATUS_ID,
+    SettingsTab, ThemeChoice, WorkerEvent, coalesce_worker_events,
 };
 use folio_ui::platform::{
     MobileAppDirs, PlatformHostCallbacks, SafeInsets, attach_host_worker_sender,
     clear_host_callbacks, clear_mobile_app_dirs, current_system_appearance, default_cache_dir,
     default_config_dir, default_data_dir, default_documents_dir, deliver_clipboard_meta_changed,
-    deliver_redo_request, deliver_system_appearance, deliver_undo_request, platform_undo_state,
-    set_current_system_appearance, set_host_callbacks, set_mobile_app_dirs,
-    surrounding_snapshot_json, uses_host_file_picker, uses_virtual_ime,
+    deliver_oauth_callback_url, deliver_redo_request, deliver_system_appearance,
+    deliver_undo_request, platform_undo_state, set_current_system_appearance, set_host_callbacks,
+    set_mobile_app_dirs, surrounding_snapshot_json, uses_host_file_picker, uses_virtual_ime,
 };
 use folio_ui::{FolioApp, PaperTheme, SystemAppearance, ThemePreference};
 use iced::Size;
@@ -36,7 +36,7 @@ use iced_winit::platform_ime::{
     push_surrounding_edit, set_ime_backend, set_surrounding_observer, take_pending_core_events,
 };
 use proptest::prelude::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use tempfile::TempDir;
 
@@ -152,6 +152,8 @@ struct RecordingHostCallbacks {
     back_targets: Mutex<Vec<bool>>,
     undo_states: Mutex<Vec<(bool, bool)>>,
     opened_urls: Mutex<Vec<String>>,
+    auth_sheet_supported: AtomicBool,
+    auth_sheet_requests: Mutex<Vec<(String, String)>>,
 }
 
 impl PlatformHostCallbacks for RecordingHostCallbacks {
@@ -202,6 +204,14 @@ impl PlatformHostCallbacks for RecordingHostCallbacks {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(url.to_owned());
+    }
+
+    fn open_oauth_auth_sheet(&self, auth_url: &str, redirect_prefix: &str) -> bool {
+        self.auth_sheet_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((auth_url.to_owned(), redirect_prefix.to_owned()));
+        self.auth_sheet_supported.load(Ordering::Acquire)
     }
 }
 
@@ -1276,4 +1286,518 @@ fn live_system_appearance_bridge_tracks_os_flips_and_ignores_mode_none() {
 
     clear_host_callbacks();
     assert_eq!(current_system_appearance(), SystemAppearance::Light);
+}
+
+#[test]
+fn firefox_sync_uses_native_auth_sheet_when_supported_and_completes_on_oauth_callback() {
+    use folio_integrations::firefox_sync::{DEFAULT_FXA_REDIRECT_URI, SyncEndpoints};
+
+    let _lock = lock_global_platform_hooks();
+    let _guard = HookCleanupGuard;
+
+    let host = Arc::new(RecordingHostCallbacks::default());
+    host.auth_sheet_supported.store(true, Ordering::Release);
+    set_host_callbacks(Arc::clone(&host) as Arc<dyn PlatformHostCallbacks>);
+
+    let (_dir, mut app) = boot_app_with_text("Draft");
+    attach_host_worker_sender(app.worker_event_sender());
+    let _ = app.update(Message::OpenSettingsTab(SettingsTab::Integrations));
+
+    // When auth sheet is supported, StartFirefoxSyncSignIn opens the native auth sheet instead of open_url.
+    let _ = app.update(Message::StartFirefoxSyncSignIn);
+    let sheet_reqs = host.auth_sheet_requests.lock().unwrap().clone();
+    assert_eq!(sheet_reqs.len(), 1);
+    assert!(sheet_reqs[0]
+        .0
+        .starts_with(&SyncEndpoints::default().authorization_url));
+    assert_eq!(sheet_reqs[0].1, DEFAULT_FXA_REDIRECT_URI);
+    assert!(
+        host.opened_urls.lock().unwrap().is_empty(),
+        "open_url must not be called when the host provides an auth sheet"
+    );
+    assert!(app.has_pending_firefox_sync_auth());
+    assert!(!app.is_firefox_sync_in_flight());
+    assert!(app.firefox_sync_redirect_input().is_empty());
+    assert_eq!(
+        app.inspect_ui_state().status_toast,
+        "Sign in to Mozilla Accounts to connect Firefox Sync."
+    );
+
+    // Blank/whitespace callback URLs are dropped cleanly.
+    app.flush_background_workers_sync();
+    let _ = app.drain_worker_events_sync();
+    deliver_oauth_callback_url("   \t\n ".into());
+    assert_eq!(app.drain_worker_events_sync(), 0);
+    assert!(app.has_pending_firefox_sync_auth());
+    assert!(!app.is_firefox_sync_in_flight());
+
+    // Unmatched callback URL leaves pending_fxa intact and does not start completion.
+    deliver_oauth_callback_url("folio://unrelated/path?code=x".into());
+    let _ = app.drain_worker_events_sync();
+    assert!(app.has_pending_firefox_sync_auth());
+    assert!(!app.is_firefox_sync_in_flight());
+    assert!(app.firefox_sync_redirect_input().is_empty());
+
+    // Matching callback URL populates fxa_redirect_input and automatically starts completion.
+    let matching_cb = format!("{DEFAULT_FXA_REDIRECT_URI}?code=fxa-code-1&state=fxa-state-1");
+    deliver_oauth_callback_url(matching_cb.clone());
+    let _ = app.drain_worker_events_sync();
+    assert_eq!(app.firefox_sync_redirect_input(), matching_cb);
+    assert!(app.is_firefox_sync_in_flight());
+
+    // A second matching callback delivered while in flight does not overwrite the active input.
+    let second_cb = format!("{DEFAULT_FXA_REDIRECT_URI}?code=fxa-code-2&state=fxa-state-2");
+    deliver_oauth_callback_url(second_cb);
+    let _ = app.drain_worker_events_sync();
+    assert_eq!(app.firefox_sync_redirect_input(), matching_cb);
+
+    // Falling back when open_oauth_auth_sheet returns false uses open_url as on desktop.
+    let _ = app.update(Message::CancelFirefoxSyncSignIn);
+    let _ = app.update(Message::FirefoxSignInFinished(Err("cancelled".into())));
+    host.auth_sheet_supported.store(false, Ordering::Release);
+    let _ = app.update(Message::StartFirefoxSyncSignIn);
+    assert_eq!(host.opened_urls.lock().unwrap().len(), 1);
+    assert!(
+        app.inspect_ui_state()
+            .status_toast
+            .contains("Paste redirect URL in Settings")
+    );
+}
+
+#[derive(Default)]
+struct MockAtprotoOAuthState {
+    stored_redirect_uri: Option<String>,
+    stored_state: Option<String>,
+    token_attempts: usize,
+}
+
+fn parse_form_pairs(body: &[u8]) -> std::collections::HashMap<String, String> {
+    let fake_url = format!("http://dummy.local/?{}", String::from_utf8_lossy(body));
+    reqwest::Url::parse(&fake_url)
+        .map(|u| {
+            u.query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn mock_atproto_oauth_response(
+    method: &str,
+    path: &str,
+    body: &[u8],
+    base: &str,
+    state: &Arc<Mutex<MockAtprotoOAuthState>>,
+) -> (&'static str, serde_json::Value) {
+    use folio_integrations::atproto::{
+        DEFAULT_ATPROTO_MOBILE_REDIRECT_URI, DEFAULT_ATPROTO_OAUTH_SCOPE,
+    };
+    match (method, path) {
+        ("GET", "/xrpc/com.atproto.identity.resolveHandle") => {
+            ("200 OK", serde_json::json!({ "did": "did:plc:alice234" }))
+        }
+        ("GET", "/did:plc:alice234") => (
+            "200 OK",
+            serde_json::json!({
+                "id": "did:plc:alice234",
+                "alsoKnownAs": ["at://alice.example.test"],
+                "service": [{
+                    "id": "#atproto_pds",
+                    "type": "AtprotoPersonalDataServer",
+                    "serviceEndpoint": format!("{base}/pds")
+                }]
+            }),
+        ),
+        ("GET", "/pds/.well-known/oauth-protected-resource") => (
+            "200 OK",
+            serde_json::json!({
+                "resource": format!("{base}/pds"),
+                "authorization_servers": [format!("{base}/auth")]
+            }),
+        ),
+        ("GET", "/auth/.well-known/oauth-authorization-server") => (
+            "200 OK",
+            serde_json::json!({
+                "issuer": format!("{base}/auth"),
+                "authorization_endpoint": format!("{base}/auth/authorize"),
+                "token_endpoint": format!("{base}/auth/token"),
+                "pushed_authorization_request_endpoint": format!("{base}/auth/par"),
+                "revocation_endpoint": format!("{base}/auth/revoke")
+            }),
+        ),
+        ("POST", "/auth/par") => {
+            let form = parse_form_pairs(body);
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.stored_redirect_uri = form.get("redirect_uri").cloned();
+            st.stored_state = form.get("state").cloned();
+            (
+                "201 Created",
+                serde_json::json!({
+                    "request_uri": "urn:ietf:params:oauth:request_uri:req-mobile-1",
+                    "expires_in": 60
+                }),
+            )
+        }
+        ("POST", "/auth/token") => {
+            let form = parse_form_pairs(body);
+            assert_eq!(
+                form.get("redirect_uri").map(String::as_str),
+                Some(DEFAULT_ATPROTO_MOBILE_REDIRECT_URI)
+            );
+            assert_eq!(form.get("code").map(String::as_str), Some("oauth-code-1"));
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.token_attempts += 1;
+            (
+                "200 OK",
+                serde_json::json!({
+                    "access_token": "at-mobile-1",
+                    "refresh_token": "rt-mobile-1",
+                    "token_type": "DPoP",
+                    "sub": "did:plc:alice234",
+                    "scope": DEFAULT_ATPROTO_OAUTH_SCOPE,
+                    "expires_in": 300
+                }),
+            )
+        }
+        ("GET", "/pds/xrpc/com.atproto.repo.listRecords") => {
+            ("200 OK", serde_json::json!({ "records": [] }))
+        }
+        _ => ("404 Not Found", serde_json::json!({ "path": path })),
+    }
+}
+
+async fn handle_mock_atproto_conn(
+    mut stream: tokio::net::TcpStream,
+    base: String,
+    state: Arc<Mutex<MockAtprotoOAuthState>>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        let Ok(n) = stream.read(&mut tmp).await else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end - 4]);
+    let mut lines = head.lines();
+    let Some(request_line) = lines.next() else {
+        return;
+    };
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or_default().to_owned();
+    let target = parts.next().unwrap_or_default().to_owned();
+    let content_len = lines
+        .filter_map(|l| l.split_once(':'))
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    while buf.len() < header_end + content_len {
+        let Ok(n) = stream.read(&mut tmp).await else {
+            return;
+        };
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    let body = &buf[header_end..buf.len().min(header_end + content_len)];
+    let path = reqwest::Url::parse(&format!("{base}{target}"))
+        .map(|u| u.path().to_owned())
+        .unwrap_or_default();
+    let (status, json_body) = mock_atproto_oauth_response(&method, &path, body, &base, &state);
+    let payload = json_body.to_string();
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    let _ = stream.write_all(resp.as_bytes()).await;
+}
+
+async fn spawn_mock_atproto_oauth_server() -> (
+    String,
+    Arc<Mutex<MockAtprotoOAuthState>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock ATProto AS");
+    let base = format!("http://{}", listener.local_addr().expect("local addr"));
+    let state = Arc::new(Mutex::new(MockAtprotoOAuthState::default()));
+    let srv_base = base.clone();
+    let srv_state = Arc::clone(&state);
+    let handle = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(handle_mock_atproto_conn(
+                stream,
+                srv_base.clone(),
+                Arc::clone(&srv_state),
+            ));
+        }
+    });
+    (base, state, handle)
+}
+
+fn build_atproto_callback_url(base_iss: &str, state: &str) -> String {
+    use folio_integrations::atproto::DEFAULT_ATPROTO_MOBILE_REDIRECT_URI;
+    let mut url =
+        reqwest::Url::parse(DEFAULT_ATPROTO_MOBILE_REDIRECT_URI).expect("mobile redirect URI");
+    url.query_pairs_mut()
+        .append_pair("code", "oauth-code-1")
+        .append_pair("state", state)
+        .append_pair("iss", &format!("{base_iss}/auth"));
+    url.into()
+}
+
+#[test]
+fn atproto_mobile_deep_link_oauth_opens_browser_completes_on_callback_and_ignores_stale_or_unmatched()
+{
+    use folio_integrations::EndpointPolicy;
+    use folio_integrations::atproto::{
+        AtprotoAccountSession, AtprotoClientConfig, AtprotoCredentials, DEFAULT_ATPROTO_CLIENT_ID,
+        DEFAULT_ATPROTO_MOBILE_REDIRECT_URI, DEFAULT_ATPROTO_OAUTH_SCOPE,
+    };
+
+    let _lock = lock_global_platform_hooks();
+    let _guard = HookCleanupGuard;
+    let host = Arc::new(RecordingHostCallbacks::default());
+    set_host_callbacks(Arc::clone(&host) as Arc<dyn PlatformHostCallbacks>);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build tokio runtime");
+    rt.block_on(async {
+        let (base, mock_state, server) = spawn_mock_atproto_oauth_server().await;
+        let (_dir, mut app) = boot_app_with_text("Draft");
+        attach_host_worker_sender(app.worker_event_sender());
+        app.set_mobile_oauth_deep_link_supported_for_tests(Some(true));
+        app.set_atproto_client_config_for_tests(Some(AtprotoClientConfig {
+            client_id: DEFAULT_ATPROTO_CLIENT_ID.into(),
+            scope: DEFAULT_ATPROTO_OAUTH_SCOPE.into(),
+            plc_directory_url: base.clone(),
+            public_api_url: base.clone(),
+            endpoint_policy: EndpointPolicy::LoopbackHttpForTests,
+        }));
+
+        // Start mobile deep-link ATProto OAuth flow.
+        let _ = app.update(Message::OpenSettingsTab(SettingsTab::Integrations));
+        let _ = app.update(Message::Integrations(IntegrationsAction::OpenAtprotoSignIn));
+        let _ = app.update(Message::Integrations(
+            IntegrationsAction::AtprotoHandleChanged("alice.example.test".into()),
+        ));
+        app.drive_atproto_deep_link_start_async().await;
+
+        let opened = host.opened_urls.lock().unwrap().clone();
+        assert_eq!(opened.len(), 1);
+        assert!(opened[0].starts_with(&format!("{base}/auth/authorize?")));
+        assert!(opened[0].contains("urn%3Aietf%3Aparams%3Aoauth%3Arequest_uri%3Areq-mobile-1"));
+        let (stored_redirect, first_state) = {
+            let st = mock_state.lock().unwrap();
+            (st.stored_redirect_uri.clone(), st.stored_state.clone())
+        };
+        assert_eq!(
+            stored_redirect.as_deref(),
+            Some(DEFAULT_ATPROTO_MOBILE_REDIRECT_URI)
+        );
+        let first_state = first_state.expect("PAR stored state");
+        assert!(app.has_pending_atproto_deep_link());
+        assert!(app.is_atproto_auth_in_flight());
+        assert_eq!(
+            app.atproto_signin_message(),
+            Some("Complete sign-in in your browser. Folio will finish automatically.")
+        );
+        app.check_internal_invariants();
+
+        // Unrelated, double-slash, and blank callbacks must not consume or cancel pending auth.
+        app.flush_background_workers_sync();
+        let _ = app.drain_worker_events_sync();
+        deliver_oauth_callback_url("  ".into());
+        assert_eq!(app.drain_worker_events_sync(), 0);
+        deliver_oauth_callback_url("folio://unrelated?code=x".into());
+        deliver_oauth_callback_url(format!(
+            "io.github.alexispurslane://oauth/callback?code=oauth-code-1&state={first_state}"
+        ));
+        let _ = app.drain_worker_events_sync();
+        assert!(app.has_pending_atproto_deep_link());
+        assert_eq!(mock_state.lock().unwrap().token_attempts, 0);
+
+        // Canceling clears pending_deep_link_oauth so a late matching callback is ignored.
+        let late_cb = build_atproto_callback_url(&base, &first_state);
+        let _ = app.update(Message::Integrations(
+            IntegrationsAction::CancelAtprotoSignIn,
+        ));
+        assert!(!app.has_pending_atproto_deep_link());
+        assert!(!app.is_atproto_auth_in_flight());
+        deliver_oauth_callback_url(late_cb.clone());
+        let _ = app.drain_worker_events_sync();
+        assert!(!app.drive_atproto_deep_link_callback_async(late_cb).await);
+        assert_eq!(mock_state.lock().unwrap().token_attempts, 0);
+        assert!(app.atproto_session().is_none());
+
+        // Switching to legacy mode also clears pending deep-link state and settles auth flight.
+        app.drive_atproto_deep_link_start_async().await;
+        let legacy_state = mock_state.lock().unwrap().stored_state.clone().unwrap();
+        assert!(app.has_pending_atproto_deep_link());
+        let _ = app.update(Message::Integrations(
+            IntegrationsAction::ToggleAtprotoLegacyMode,
+        ));
+        assert!(!app.has_pending_atproto_deep_link());
+        assert!(!app.is_atproto_auth_in_flight());
+        assert!(
+            !app.drive_atproto_deep_link_callback_async(build_atproto_callback_url(
+                &base,
+                &legacy_state
+            ))
+            .await
+        );
+        let _ = app.update(Message::Integrations(
+            IntegrationsAction::ToggleAtprotoLegacyMode,
+        ));
+
+        // Real WorkerEvent::PlatformOAuthCallback consumes pending state and starts completion.
+        app.drive_atproto_deep_link_start_async().await;
+        let worker_state = mock_state.lock().unwrap().stored_state.clone().unwrap();
+        deliver_oauth_callback_url(build_atproto_callback_url(&base, &worker_state));
+        let _ = app.drain_worker_events_sync();
+        assert!(!app.has_pending_atproto_deep_link());
+        assert!(app.is_atproto_auth_in_flight());
+        assert_eq!(
+            app.atproto_signin_message(),
+            Some("Completing ATProto sign-in…")
+        );
+
+        // Stale AtprotoDeepLinkPrepared seq is ignored; matching Err settles flight and shows error.
+        let _ = app.update(Message::Integrations(
+            IntegrationsAction::AtprotoDeepLinkPrepared {
+                seq: 0,
+                result: Err("stale error".into()),
+            },
+        ));
+        assert!(app.is_atproto_auth_in_flight());
+        assert_eq!(
+            app.atproto_signin_message(),
+            Some("Completing ATProto sign-in…")
+        );
+        let _ = app.update(Message::Integrations(
+            IntegrationsAction::CancelAtprotoSignIn,
+        ));
+
+        // Full end-to-end completion persists an OAuth AtprotoAccountSession.
+        app.drive_atproto_deep_link_start_async().await;
+        let final_state = mock_state.lock().unwrap().stored_state.clone().unwrap();
+        let final_cb = build_atproto_callback_url(&base, &final_state);
+        assert!(app.drive_atproto_deep_link_callback_async(final_cb).await);
+        let session = app.atproto_session().expect("authenticated ATProto session");
+        assert_eq!(session.did, "did:plc:alice234");
+        assert_eq!(session.handle, "alice.example.test");
+        assert_eq!(session.pds_url, format!("{base}/pds"));
+        assert!(matches!(session.credentials, AtprotoCredentials::OAuth(_)));
+        assert!(!app.has_pending_atproto_deep_link());
+        assert!(!app.is_atproto_auth_in_flight());
+        let account_path = app.atproto_account_path().expect("atproto account path");
+        assert!(account_path.exists());
+        let reloaded = AtprotoAccountSession::load(account_path)
+            .expect("reload persisted session")
+            .expect("persisted session exists");
+        assert_eq!(reloaded.did, "did:plc:alice234");
+        app.check_internal_invariants();
+
+        server.abort();
+    });
+}
+
+fn arb_unmatched_callback_url() -> impl Strategy<Value = String> {
+    prop_oneof![
+        "[ \t\r\n]{1,6}".prop_map(|s| s),
+        "[a-z]{3,8}".prop_map(|p| format!("folio://unrelated/{p}?code=x&state=y")),
+        "[a-z]{3,8}".prop_map(|p| format!("io.github.alexispurslane://oauth/{p}?code=x&state=y")),
+        "[a-z]{3,8}".prop_map(|p| format!("https://evil.example/{p}?code=x")),
+        Just("https://accounts.firefox.com/oauth/success/other\u{0000}?code=x".to_owned()),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn pbt_oauth_callback_events_never_coalesce_and_ignore_unmatched_urls(
+        urls in prop::collection::vec(arb_unmatched_callback_url(), 1..12),
+        code in "[a-zA-Z0-9_-]{4,16}",
+        state in "[a-zA-Z0-9_-]{4,16}",
+    ) {
+        use folio_integrations::firefox_sync::DEFAULT_FXA_REDIRECT_URI;
+
+        let _lock = lock_global_platform_hooks();
+        let _guard = HookCleanupGuard;
+
+        // 1. coalesce_worker_events keeps every PlatformOAuthCallback in exact FIFO order.
+        let mut raw = Vec::new();
+        for u in &urls {
+            raw.push(WorkerEvent::WritebackReady);
+            raw.push(WorkerEvent::PlatformOAuthCallback(u.clone()));
+            raw.push(WorkerEvent::PlatformOAuthCallback(u.clone()));
+        }
+        let coalesced = coalesce_worker_events(raw);
+        let got_callbacks: Vec<String> = coalesced
+            .into_iter()
+            .filter_map(|ev| match ev {
+                WorkerEvent::PlatformOAuthCallback(u) => Some(u),
+                _ => None,
+            })
+            .collect();
+        let expected_callbacks: Vec<String> =
+            urls.iter().flat_map(|u| [u.clone(), u.clone()]).collect();
+        prop_assert_eq!(got_callbacks, expected_callbacks);
+
+        // 2. deliver_oauth_callback_url drops blank/whitespace-only strings and keeps non-blank verbatim.
+        let (tx, rx) = folio_ui::app::worker_events::channel();
+        attach_host_worker_sender(tx);
+        for u in &urls {
+            deliver_oauth_callback_url(u.clone());
+        }
+        let delivered: Vec<String> = rx
+            .try_drain_coalesced()
+            .into_iter()
+            .filter_map(|ev| match ev {
+                WorkerEvent::PlatformOAuthCallback(u) => Some(u),
+                _ => None,
+            })
+            .collect();
+        let expected_non_blank: Vec<String> = urls
+            .iter()
+            .filter(|u| !u.trim().is_empty())
+            .cloned()
+            .collect();
+        prop_assert_eq!(delivered, expected_non_blank);
+
+        // 3. Unmatched callbacks leave pending_fxa intact; matching FxA callback completes automatically.
+        let host = Arc::new(RecordingHostCallbacks::default());
+        host.auth_sheet_supported.store(true, Ordering::Release);
+        set_host_callbacks(Arc::clone(&host) as Arc<dyn PlatformHostCallbacks>);
+        let (_dir, mut app) = boot_app_with_text("Draft");
+        attach_host_worker_sender(app.worker_event_sender());
+        let _ = app.update(Message::StartFirefoxSyncSignIn);
+        for u in &urls {
+            deliver_oauth_callback_url(u.clone());
+        }
+        let _ = app.drain_worker_events_sync();
+        prop_assert!(app.has_pending_firefox_sync_auth());
+        prop_assert!(!app.is_firefox_sync_in_flight());
+        prop_assert!(app.firefox_sync_redirect_input().is_empty());
+
+        let matching = format!("{DEFAULT_FXA_REDIRECT_URI}?code={code}&state={state}");
+        deliver_oauth_callback_url(matching.clone());
+        let _ = app.drain_worker_events_sync();
+        prop_assert_eq!(app.firefox_sync_redirect_input(), matching.as_str());
+        prop_assert!(app.is_firefox_sync_in_flight());
+    }
 }

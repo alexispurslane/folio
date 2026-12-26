@@ -101,6 +101,7 @@ impl FolioApp {
                 has_text,
                 external_changed,
             } => self.handle_platform_clipboard_meta_changed(has_text, external_changed),
+            WorkerEvent::PlatformOAuthCallback(url) => self.handle_platform_oauth_callback(url),
             WorkerEvent::ExternalBytesOpened { name, bytes } => {
                 self.handle_external_bytes_opened(&name, &bytes)
             }

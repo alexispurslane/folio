@@ -314,6 +314,14 @@ impl FolioApp {
             !self.overlay.is_publish() || self.is_publish_available(),
             "ActiveOverlay::Publish must never be open when publishing is unavailable"
         );
+        if let Some((seq, _)) = self.atproto_ui.pending_deep_link_oauth.as_ref() {
+            assert!(
+                self.atproto_ui.is_auth_in_flight()
+                    && *seq == self.atproto_ui.auth_seq
+                    && self.atproto_ui.session.is_none(),
+                "pending_deep_link_oauth must match an active in-flight unauthenticated ATProto sign-in"
+            );
+        }
     }
 
     /// Returns `true` when `ActiveOverlay::Publish` is open.

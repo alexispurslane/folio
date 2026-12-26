@@ -123,6 +123,7 @@ pub enum WorkerEvent {
         has_text: bool,
         external_changed: bool,
     },
+    PlatformOAuthCallback(String),
     ExternalBytesOpened { name: String, bytes: Vec<u8> },
 }
 
@@ -354,7 +355,9 @@ impl CoalesceSlots {
             | WorkerEvent::PlatformSafeInsetsChanged(_)
             | WorkerEvent::PlatformSystemAppearanceChanged(_)
             | WorkerEvent::PlatformClipboardMetaChanged { .. }) => self.push_platform_event(ev),
-            WorkerEvent::PlatformUndo | WorkerEvent::PlatformRedo => self.out.push(Some(ev)),
+            WorkerEvent::PlatformUndo
+            | WorkerEvent::PlatformRedo
+            | WorkerEvent::PlatformOAuthCallback(_) => self.out.push(Some(ev)),
             WorkerEvent::CitationsUpdated {
                 doc_id,
                 labels_changed,

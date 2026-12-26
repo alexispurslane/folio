@@ -449,4 +449,5 @@ pub(crate) struct TestHooks {
     pub(super) today_ymd_override: Option<String>,
     pub(super) external_opener: Option<link_ops::ExternalOpener>,
     pub(super) local_browser_archive_override: Option<bool>,
+    pub(super) mobile_oauth_deep_link_override: Option<bool>,
 }

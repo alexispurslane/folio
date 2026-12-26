@@ -9,8 +9,10 @@ use super::{FolioApp, Message};
 use crate::workspace::DocId;
 use folio_integrations::atproto::{
     AtprotoAccountSession, AtprotoAuthOutcome, AtprotoClient, AtprotoClientConfig,
-    AtprotoCredentials, PublicationFormat, PublicationPublishResult, ScannedPublication,
-    complete_atproto_oauth, create_legacy_session, scan_publications, start_atproto_oauth,
+    AtprotoCredentials, DEFAULT_ATPROTO_MOBILE_REDIRECT_URI, PendingAtprotoDeepLinkOAuth,
+    PublicationFormat, PublicationPublishResult, ScannedPublication,
+    complete_atproto_deep_link_oauth, complete_atproto_oauth, create_legacy_session,
+    scan_publications, start_atproto_deep_link_oauth, start_atproto_oauth,
 };
 use folio_integrations::{EndpointPolicy, build_no_redirect_http_client};
 use folio_integrations::firefox_sync::FirefoxSyncCredentials;
@@ -19,7 +21,7 @@ use iced::Task;
 use iced::widget::image;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Stable semantic widget IDs for `Settings > Integrations`.
@@ -42,6 +44,28 @@ pub const SETTINGS_ATPROTO_DISCONNECT_ID: &str = "settings-atproto-disconnect";
 
 const OAUTH_CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Single-use cloneable wrapper carrying an in-flight ATProto deep-link OAuth session across
+/// `IntegrationsAction` (since `PendingAtprotoDeepLinkOAuth` intentionally does not derive `Clone`).
+#[derive(Clone)]
+pub struct PendingAtprotoDeepLinkPayload(Arc<Mutex<Option<PendingAtprotoDeepLinkOAuth>>>);
+
+impl std::fmt::Debug for PendingAtprotoDeepLinkPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingAtprotoDeepLinkPayload")
+            .finish_non_exhaustive()
+    }
+}
+
+impl PendingAtprotoDeepLinkPayload {
+    pub(super) fn new(pending: PendingAtprotoDeepLinkOAuth) -> Self {
+        Self(Arc::new(Mutex::new(Some(pending))))
+    }
+
+    pub(super) fn take(&self) -> Option<PendingAtprotoDeepLinkOAuth> {
+        self.0.lock().ok().and_then(|mut guard| guard.take())
+    }
+}
+
 /// Iced sub-messages routed to the Integrations and Publish owner.
 #[derive(Debug, Clone)]
 pub enum IntegrationsAction {
@@ -57,6 +81,10 @@ pub enum IntegrationsAction {
     AtprotoTwoFactorChanged(String),
     StartAtprotoOAuth,
     SubmitAtprotoLegacy,
+    AtprotoDeepLinkPrepared {
+        seq: u64,
+        result: Result<PendingAtprotoDeepLinkPayload, String>,
+    },
     AtprotoOAuthFinished {
         seq: u64,
         result: Result<Box<AtprotoAccountSession>, String>,
@@ -143,6 +171,7 @@ pub struct AtprotoUiState {
     pub(super) signin_is_error: bool,
     pub(super) auth_seq: u64,
     pub(super) auth_completed_seq: u64,
+    pub(super) pending_deep_link_oauth: Option<(u64, PendingAtprotoDeepLinkOAuth)>,
     pub(super) scan_seq: u64,
     pub(super) scan_completed_seq: u64,
 }
@@ -178,6 +207,7 @@ impl AtprotoUiState {
         self.two_factor_input.clear();
         self.signin_message = None;
         self.signin_is_error = false;
+        self.pending_deep_link_oauth = None;
     }
 
     fn rebuild_icon_handles(&mut self) {
@@ -315,6 +345,26 @@ pub fn resolve_atproto_client_config(
     cfg
 }
 
+struct PreparedAtprotoOAuthStart {
+    seq: u64,
+    http: reqwest::Client,
+    cfg: AtprotoClientConfig,
+    handle: String,
+}
+
+enum AtprotoOAuthStartPrep {
+    AlreadyInFlight,
+    MissingHandle,
+    Ready(PreparedAtprotoOAuthStart),
+}
+
+struct PreparedAtprotoDeepLinkComplete {
+    seq: u64,
+    http: reqwest::Client,
+    pending: PendingAtprotoDeepLinkOAuth,
+    callback_url: String,
+}
+
 struct PreparedLegacySignIn {
     seq: u64,
     http: reqwest::Client,
@@ -344,6 +394,33 @@ async fn run_atproto_oauth_job(
         .await
         .map(Box::new)
         .map_err(|e| e.to_string())
+}
+
+async fn run_atproto_deep_link_prepare_job(
+    job: PreparedAtprotoOAuthStart,
+) -> Result<PendingAtprotoDeepLinkPayload, String> {
+    Box::pin(start_atproto_deep_link_oauth(
+        &job.http,
+        &job.handle,
+        DEFAULT_ATPROTO_MOBILE_REDIRECT_URI,
+        &job.cfg,
+    ))
+    .await
+    .map(PendingAtprotoDeepLinkPayload::new)
+    .map_err(|e| e.to_string())
+}
+
+async fn run_atproto_deep_link_complete_job(
+    job: PreparedAtprotoDeepLinkComplete,
+) -> Result<Box<AtprotoAccountSession>, String> {
+    Box::pin(complete_atproto_deep_link_oauth(
+        &job.http,
+        job.pending,
+        &job.callback_url,
+    ))
+    .await
+    .map(Box::new)
+    .map_err(|e| e.to_string())
 }
 
 async fn run_atproto_legacy_job(
@@ -449,6 +526,75 @@ impl FolioApp {
         self.atproto_ui.client_config_override = cfg;
     }
 
+    /// Overrides whether native mobile OAuth deep links are active in headless tests.
+    pub fn set_mobile_oauth_deep_link_supported_for_tests(&mut self, override_val: Option<bool>) {
+        self.test_hooks.mobile_oauth_deep_link_override = override_val;
+    }
+
+    /// Returns `true` when Firefox Sync is waiting for an OAuth callback.
+    #[must_use]
+    pub fn has_pending_firefox_sync_auth(&self) -> bool {
+        self.citations_ui.cloud_sync.pending_fxa.is_some()
+    }
+
+    /// Returns `true` when a Firefox Sync token exchange or sync request is in flight.
+    #[must_use]
+    pub fn is_firefox_sync_in_flight(&self) -> bool {
+        self.citations_ui.cloud_sync.in_flight
+    }
+
+    /// Returns the current Firefox Sync redirect URL input buffer.
+    #[must_use]
+    pub fn firefox_sync_redirect_input(&self) -> &str {
+        &self.citations_ui.cloud_sync.fxa_redirect_input
+    }
+
+    /// Returns `true` when an ATProto deep-link OAuth flow is waiting for a callback URL.
+    #[must_use]
+    pub fn has_pending_atproto_deep_link(&self) -> bool {
+        self.atproto_ui.pending_deep_link_oauth.is_some()
+    }
+
+    /// Returns `true` when an ATProto sign-in request is currently in flight.
+    #[must_use]
+    pub fn is_atproto_auth_in_flight(&self) -> bool {
+        self.atproto_ui.is_auth_in_flight()
+    }
+
+    /// Returns the current inline ATProto sign-in status message, if any.
+    #[must_use]
+    pub fn atproto_signin_message(&self) -> Option<&str> {
+        self.atproto_ui.signin_message.as_deref()
+    }
+
+    /// Starts an ATProto deep-link OAuth flow against a live or mock PDS in headless tests.
+    pub async fn drive_atproto_deep_link_start_async(&mut self) {
+        if !self.supports_mobile_oauth_deep_link() {
+            return;
+        }
+        let AtprotoOAuthStartPrep::Ready(job) = self.prepare_atproto_oauth_start() else {
+            return;
+        };
+        let seq = job.seq;
+        let result = run_atproto_deep_link_prepare_job(job).await;
+        let _ = self.update(Message::Integrations(
+            IntegrationsAction::AtprotoDeepLinkPrepared { seq, result },
+        ));
+    }
+
+    /// Completes a matching pending ATProto deep-link callback in headless tests.
+    pub async fn drive_atproto_deep_link_callback_async(&mut self, callback_url: String) -> bool {
+        let Some(job) = self.prepare_atproto_deep_link_complete(&callback_url) else {
+            return false;
+        };
+        let seq = job.seq;
+        let result = run_atproto_deep_link_complete_job(job).await;
+        let _ = self.update(Message::Integrations(
+            IntegrationsAction::AtprotoOAuthFinished { seq, result },
+        ));
+        true
+    }
+
     /// Deterministically installs or clears a Firefox Sync session in headless tests.
     pub fn set_firefox_sync_session_for_tests(&mut self, creds: Option<FirefoxSyncCredentials>) {
         self.citations_ui.cloud_sync.pending_fxa = None;
@@ -466,6 +612,10 @@ impl FolioApp {
 
     /// Deterministically installs or clears an ATProto session in headless tests.
     pub fn set_atproto_session_for_tests(&mut self, session: Option<AtprotoAccountSession>) {
+        if self.atproto_ui.is_auth_in_flight() {
+            self.atproto_ui.auth_seq = self.atproto_ui.auth_seq.saturating_add(1);
+            self.atproto_ui.auth_completed_seq = self.atproto_ui.auth_seq;
+        }
         self.atproto_ui.reset_signin_form();
         self.atproto_ui.session = session;
         self.atproto_ui.rebuild_icon_handles();
@@ -577,6 +727,9 @@ impl FolioApp {
             }
             IntegrationsAction::StartAtprotoOAuth => self.start_atproto_oauth_task(),
             IntegrationsAction::SubmitAtprotoLegacy => self.submit_atproto_legacy_task(),
+            IntegrationsAction::AtprotoDeepLinkPrepared { seq, result } => {
+                self.handle_atproto_deep_link_prepared(seq, result)
+            }
             IntegrationsAction::AtprotoOAuthFinished { seq, result } => {
                 self.handle_atproto_oauth_finished(seq, result)
             }
@@ -607,6 +760,12 @@ impl FolioApp {
             | IntegrationsAction::SubstackDetectFinished { .. }) => {
                 self.update_substack_action(action)
             }
+            action => self.update_publish_action(action),
+        }
+    }
+
+    fn update_publish_action(&mut self, action: IntegrationsAction) -> Task<Message> {
+        match action {
             IntegrationsAction::OpenPublishDialog => self.open_publish_dialog(),
             IntegrationsAction::PublishDocPrepared {
                 doc_id,
@@ -669,7 +828,49 @@ impl FolioApp {
                 results,
                 substack_results,
             }),
+            _ => Task::none(),
         }
+    }
+
+    /// Single authority deciding whether ATProto OAuth uses the native mobile deep-link flow.
+    pub(super) fn supports_mobile_oauth_deep_link(&self) -> bool {
+        self.test_hooks
+            .mobile_oauth_deep_link_override
+            .unwrap_or_else(crate::platform::supports_native_mobile_oauth_deep_link)
+    }
+
+    /// Routes an incoming OAuth callback URL from a native deep link or auth sheet to the
+    /// matching pending ATProto or Firefox Sync flow, leaving state untouched when unmatched.
+    pub(super) fn handle_platform_oauth_callback(&mut self, callback_url: String) -> Task<Message> {
+        if let Some(job) = self.prepare_atproto_deep_link_complete(&callback_url) {
+            let seq = job.seq;
+            return Task::perform(
+                run_on_blocking_runtime(
+                    move || run_atproto_deep_link_complete_job(job),
+                    || Err("ATProto OAuth callback task failed".into()),
+                ),
+                move |result| {
+                    Message::Integrations(IntegrationsAction::AtprotoOAuthFinished { seq, result })
+                },
+            );
+        }
+        if !self.citations_ui.cloud_sync.in_flight
+            && self
+                .citations_ui
+                .cloud_sync
+                .pending_fxa
+                .as_ref()
+                .is_some_and(|pending| {
+                    folio_integrations::oauth_callback_matches_redirect_uri(
+                        &callback_url,
+                        &pending.endpoints.redirect_uri,
+                    )
+                })
+        {
+            self.citations_ui.cloud_sync.fxa_redirect_input = callback_url;
+            return self.complete_firefox_sync_signin();
+        }
+        Task::none()
     }
 
     /// Single authority deciding whether local desktop browser SQLite archive settings and
@@ -720,6 +921,11 @@ impl FolioApp {
     }
 
     fn toggle_atproto_legacy_mode(&mut self) -> Task<Message> {
+        if self.atproto_ui.is_auth_in_flight() {
+            self.atproto_ui.auth_seq = self.atproto_ui.auth_seq.saturating_add(1);
+            self.atproto_ui.auth_completed_seq = self.atproto_ui.auth_seq;
+        }
+        self.atproto_ui.pending_deep_link_oauth = None;
         self.atproto_ui.signin_message = None;
         self.atproto_ui.signin_is_error = false;
         match self.atproto_ui.signin_mode {
@@ -736,29 +942,131 @@ impl FolioApp {
         }
     }
 
-    fn start_atproto_oauth_task(&mut self) -> Task<Message> {
+    fn prepare_atproto_oauth_start(&mut self) -> AtprotoOAuthStartPrep {
         if self.atproto_ui.is_auth_in_flight() {
-            return Task::none();
+            return AtprotoOAuthStartPrep::AlreadyInFlight;
         }
         let handle = self.atproto_ui.handle_input.trim().to_owned();
         if handle.is_empty() {
             self.atproto_ui.signin_message = Some("Enter your ATProto handle or DID.".into());
             self.atproto_ui.signin_is_error = true;
-            return self.focus_chrome_input(ATPROTO_HANDLE_INPUT_ID);
+            return AtprotoOAuthStartPrep::MissingHandle;
         }
         self.atproto_ui.auth_seq = self.atproto_ui.auth_seq.saturating_add(1);
         let seq = self.atproto_ui.auth_seq;
+        self.atproto_ui.pending_deep_link_oauth = None;
         self.atproto_ui.signin_message = Some("Waiting for browser authorization…".into());
         self.atproto_ui.signin_is_error = false;
         let cfg = resolve_atproto_client_config(self.atproto_ui.client_config_override.as_ref());
         let http = build_no_redirect_http_client(Duration::from_secs(15), cfg.endpoint_policy);
+        AtprotoOAuthStartPrep::Ready(PreparedAtprotoOAuthStart {
+            seq,
+            http,
+            cfg,
+            handle,
+        })
+    }
+
+    fn start_atproto_oauth_task(&mut self) -> Task<Message> {
+        let job = match self.prepare_atproto_oauth_start() {
+            AtprotoOAuthStartPrep::AlreadyInFlight => return Task::none(),
+            AtprotoOAuthStartPrep::MissingHandle => {
+                return self.focus_chrome_input(ATPROTO_HANDLE_INPUT_ID);
+            }
+            AtprotoOAuthStartPrep::Ready(job) => job,
+        };
+        let seq = job.seq;
+        if self.supports_mobile_oauth_deep_link() {
+            return Task::perform(
+                run_on_blocking_runtime(
+                    move || run_atproto_deep_link_prepare_job(job),
+                    || Err("ATProto OAuth task failed".into()),
+                ),
+                move |result| {
+                    Message::Integrations(IntegrationsAction::AtprotoDeepLinkPrepared {
+                        seq,
+                        result,
+                    })
+                },
+            );
+        }
         Task::perform(
             run_on_blocking_runtime(
-                move || run_atproto_oauth_job(http, cfg, handle),
+                move || run_atproto_oauth_job(job.http, job.cfg, job.handle),
                 || Err("ATProto OAuth task failed".into()),
             ),
-            move |result| Message::Integrations(IntegrationsAction::AtprotoOAuthFinished { seq, result }),
+            move |result| {
+                Message::Integrations(IntegrationsAction::AtprotoOAuthFinished { seq, result })
+            },
         )
+    }
+
+    fn handle_atproto_deep_link_prepared(
+        &mut self,
+        seq: u64,
+        result: Result<PendingAtprotoDeepLinkPayload, String>,
+    ) -> Task<Message> {
+        if seq != self.atproto_ui.auth_seq
+            || !self.atproto_ui.is_auth_in_flight()
+            || self.atproto_ui.session.is_some()
+        {
+            return Task::none();
+        }
+        match result {
+            Ok(payload) => {
+                let Some(pending) = payload.take() else {
+                    return Task::none();
+                };
+                open_url_in_browser(&pending.authorize_url);
+                self.atproto_ui.pending_deep_link_oauth = Some((seq, pending));
+                self.atproto_ui.signin_message = Some(
+                    "Complete sign-in in your browser. Folio will finish automatically.".into(),
+                );
+                self.atproto_ui.signin_is_error = false;
+                Task::none()
+            }
+            Err(err) => {
+                self.atproto_ui.auth_completed_seq = seq;
+                self.atproto_ui.pending_deep_link_oauth = None;
+                self.atproto_ui.signin_message = Some(err.clone());
+                self.atproto_ui.signin_is_error = true;
+                self.status_toast = format!("ATProto sign-in failed: {err}");
+                Task::none()
+            }
+        }
+    }
+
+    fn prepare_atproto_deep_link_complete(
+        &mut self,
+        callback_url: &str,
+    ) -> Option<PreparedAtprotoDeepLinkComplete> {
+        let matches = self
+            .atproto_ui
+            .pending_deep_link_oauth
+            .as_ref()
+            .is_some_and(|(_, pending)| {
+                folio_integrations::oauth_callback_matches_redirect_uri(
+                    callback_url,
+                    &pending.redirect_uri,
+                )
+            });
+        if !matches {
+            return None;
+        }
+        let (seq, pending) = self.atproto_ui.pending_deep_link_oauth.take()?;
+        if seq != self.atproto_ui.auth_seq {
+            return None;
+        }
+        self.atproto_ui.signin_message = Some("Completing ATProto sign-in…".into());
+        self.atproto_ui.signin_is_error = false;
+        let cfg = resolve_atproto_client_config(self.atproto_ui.client_config_override.as_ref());
+        let http = build_no_redirect_http_client(Duration::from_secs(15), cfg.endpoint_policy);
+        Some(PreparedAtprotoDeepLinkComplete {
+            seq,
+            http,
+            pending,
+            callback_url: callback_url.to_owned(),
+        })
     }
 
     fn prepare_atproto_legacy_signin(&mut self) -> Option<PreparedLegacySignIn> {
@@ -816,6 +1124,7 @@ impl FolioApp {
             return Task::none();
         }
         self.atproto_ui.auth_completed_seq = seq;
+        self.atproto_ui.pending_deep_link_oauth = None;
         match result {
             Ok(session) => self.install_authenticated_atproto_session(*session),
             Err(err) => {

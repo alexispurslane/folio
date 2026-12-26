@@ -601,6 +601,7 @@ impl FolioApp {
             | WorkerEvent::PlatformRedo
             | WorkerEvent::PlatformSafeInsetsChanged(_) | WorkerEvent::PlatformSystemAppearanceChanged(_)
             | WorkerEvent::PlatformClipboardMetaChanged { .. }
+            | WorkerEvent::PlatformOAuthCallback(_)
             | WorkerEvent::ExternalBytesOpened { .. }) => self.handle_platform_worker_event(ev),
         }
     }

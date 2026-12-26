@@ -121,6 +121,12 @@ pub trait PlatformHostCallbacks: Send + Sync {
     fn set_back_target(&self, has_target: bool);
     fn set_undo_state(&self, _can_undo: bool, _can_redo: bool) {}
     fn open_url(&self, url: &str);
+    /// Opens a thin native auth-only modal browser sheet (`WebView` on Android, `WKWebView` on iOS)
+    /// that intercepts navigation matching `redirect_prefix` and delivers the full callback URL via
+    /// [`deliver_oauth_callback_url`]. Returns `false` when the host does not supply an auth sheet.
+    fn open_oauth_auth_sheet(&self, _auth_url: &str, _redirect_prefix: &str) -> bool {
+        false
+    }
 }
 
 #[derive(Default)]
@@ -303,6 +309,20 @@ pub fn deliver_redo_request() {
     dispatch_host_worker_event(WorkerEvent::PlatformRedo);
 }
 
+/// Opens a native auth-only modal browser sheet on hosts that provide one.
+#[must_use]
+pub fn open_platform_oauth_auth_sheet(auth_url: &str, redirect_prefix: &str) -> bool {
+    active_host_callbacks().is_some_and(|cb| cb.open_oauth_auth_sheet(auth_url, redirect_prefix))
+}
+
+/// Delivers an OAuth redirect callback URL from a native deep link or auth sheet into `FolioApp`.
+pub fn deliver_oauth_callback_url(url: String) {
+    if url.trim().is_empty() {
+        return;
+    }
+    dispatch_host_worker_event(WorkerEvent::PlatformOAuthCallback(url));
+}
+
 /// Returns the current monotonic instant for the autosave deadline clock.
 #[must_use]
 pub fn autosave_instant_now() -> AutosaveInstant {
@@ -362,6 +382,12 @@ pub const fn supports_local_desktop_browser_watcher() -> bool {
         target_os = "android",
         target_os = "ios"
     )))
+}
+
+/// Returns `true` when the platform delivers OAuth callbacks via native mobile deep links.
+#[must_use]
+pub const fn supports_native_mobile_oauth_deep_link() -> bool {
+    cfg!(any(target_os = "android", target_os = "ios"))
 }
 
 /// Returns `true` when background OS clipboard reads (on window focus or opening `InsertPicker`)
