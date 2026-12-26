@@ -193,6 +193,8 @@
 					"Security",
 					"-framework",
 					"UniformTypeIdentifiers",
+					"-framework",
+					"WebKit",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = dev.alexispurslane.folio;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -238,6 +240,8 @@
 					"Security",
 					"-framework",
 					"UniformTypeIdentifiers",
+					"-framework",
+					"WebKit",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = dev.alexispurslane.folio;
 				PRODUCT_NAME = "$(TARGET_NAME)";

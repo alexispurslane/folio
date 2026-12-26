@@ -1,5 +1,6 @@
 #import <UIKit/UIKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <WebKit/WebKit.h>
 #import <math.h>
 #import <stdlib.h>
 #import <string.h>
@@ -136,6 +137,14 @@ static UIViewController * _Nullable folio_top_presenter(UIWindow * _Nullable win
     return vc;
 }
 
+static BOOL folio_is_oauth_callback_scheme(NSString * _Nullable scheme) {
+    if (scheme.length == 0) {
+        return NO;
+    }
+    return ([scheme caseInsensitiveCompare:@"io.github.alexispurslane"] == NSOrderedSame) ||
+           ([scheme caseInsensitiveCompare:@"folio"] == NSOrderedSame);
+}
+
 #pragma mark - FolioTextPosition & FolioTextRange
 
 @interface FolioTextPosition : UITextPosition <NSCopying>
@@ -218,12 +227,125 @@ static UIViewController * _Nullable folio_top_presenter(UIWindow * _Nullable win
 
 @end
 
+#pragma mark - FolioOAuthSheetViewController
+
+/// Modal `WKWebView` sheet dedicated strictly to OAuth sign-in (Mozilla Accounts FxA).
+@interface FolioOAuthSheetViewController : UIViewController <WKNavigationDelegate>
+@property (nonatomic, copy, nullable) void (^onCallbackUrl)(NSString *callbackUrl);
+- (instancetype)initWithAuthURL:(NSURL *)authURL redirectPrefix:(NSString *)redirectPrefix;
+@end
+
+@implementation FolioOAuthSheetViewController {
+    NSURL *_authURL;
+    NSString *_redirectPrefix;
+    WKWebView * _Nullable _webView;
+    BOOL _delivered;
+}
+
+- (instancetype)initWithAuthURL:(NSURL *)authURL redirectPrefix:(NSString *)redirectPrefix {
+    self = [super initWithNibName:nil bundle:nil];
+    if (self) {
+        _authURL = authURL;
+        _redirectPrefix = [redirectPrefix copy] ?: @"";
+        _delivered = NO;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    _webView.navigationDelegate = nil;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"Sign in to Mozilla Accounts";
+    self.view.backgroundColor = [UIColor systemBackgroundColor];
+    self.navigationItem.leftBarButtonItem =
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCancel
+                                                      target:self
+                                                      action:@selector(handleCancelTapped:)];
+
+    WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
+    WKWebView *webView = [[WKWebView alloc] initWithFrame:self.view.bounds configuration:config];
+    webView.navigationDelegate = self;
+    webView.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:webView];
+    [NSLayoutConstraint activateConstraints:@[
+        [webView.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],
+        [webView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [webView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [webView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+    ]];
+    _webView = webView;
+
+    if (_authURL != nil && [_authURL.scheme caseInsensitiveCompare:@"https"] == NSOrderedSame) {
+        [webView loadRequest:[NSURLRequest requestWithURL:_authURL]];
+    }
+}
+
+- (void)handleCancelTapped:(nullable id)sender {
+    (void)sender;
+    [self dismissSheet];
+}
+
+- (void)dismissSheet {
+    UIViewController *presenter = self.navigationController.presentingViewController
+        ?: self.presentingViewController;
+    if (presenter != nil) {
+        [presenter dismissViewControllerAnimated:YES completion:nil];
+    }
+}
+
+- (void)webView:(WKWebView *)webView
+    decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
+                    decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
+    NSURL *url = navigationAction.request.URL;
+    NSString *urlString = url.absoluteString ?: @"";
+    NSString *scheme = url.scheme ?: @"";
+
+    BOOL matchesPrefix = (_redirectPrefix.length > 0 && [urlString hasPrefix:_redirectPrefix]);
+    BOOL matchesCustomScheme = folio_is_oauth_callback_scheme(scheme);
+    if (matchesPrefix || matchesCustomScheme) {
+        if (!_delivered) {
+            _delivered = YES;
+            void (^callback)(NSString *) = self.onCallbackUrl;
+            self.onCallbackUrl = nil;
+            if (callback && urlString.length > 0) {
+                callback(urlString);
+            }
+            [self dismissSheet];
+        }
+        decisionHandler(WKNavigationActionPolicyCancel);
+        return;
+    }
+
+    if ([scheme caseInsensitiveCompare:@"https"] == NSOrderedSame) {
+        decisionHandler(WKNavigationActionPolicyAllow);
+        return;
+    }
+
+    BOOL isInitialAboutBlank =
+        [urlString caseInsensitiveCompare:@"about:blank"] == NSOrderedSame &&
+        (webView.URL == nil ||
+         [webView.URL.absoluteString caseInsensitiveCompare:@"about:blank"] == NSOrderedSame);
+    if (isInitialAboutBlank) {
+        decisionHandler(WKNavigationActionPolicyAllow);
+        return;
+    }
+
+    decisionHandler(WKNavigationActionPolicyCancel);
+}
+
+@end
+
 #pragma mark - FolioLayoutObserverView
 
 /// Transparent, non-interactive subview sized to `WinitUIView.bounds` so UIKit invokes
-/// `-safeAreaInsetsDidChange` and `-layoutSubviews` on initial mount, rotation, and iPad split resizes.
+/// `-safeAreaInsetsDidChange`, `-layoutSubviews`, and appearance trait-change callbacks on
+/// initial mount, rotation, iPad split resizes, and system Dark/Light mode switches.
 @interface FolioLayoutObserverView : UIView
 @property (nonatomic, copy, nullable) void (^onMetricsChanged)(void);
+@property (nonatomic, copy, nullable) void (^onAppearanceChanged)(void);
 @end
 
 @implementation FolioLayoutObserverView
@@ -235,9 +357,32 @@ static UIViewController * _Nullable folio_top_presenter(UIWindow * _Nullable win
         self.opaque = NO;
         self.backgroundColor = [UIColor clearColor];
         self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        if (@available(iOS 17.0, *)) {
+            (void)[self registerForTraitChanges:@[[UITraitUserInterfaceStyle class]]
+                                     withAction:@selector(handleAppearanceTraitChange)];
+        }
     }
     return self;
 }
+
+- (void)handleAppearanceTraitChange {
+    if (self.onAppearanceChanged) {
+        self.onAppearanceChanged();
+    }
+}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+- (void)traitCollectionDidChange:(nullable UITraitCollection *)previousTraitCollection {
+    [super traitCollectionDidChange:previousTraitCollection];
+    if (previousTraitCollection == nil ||
+        previousTraitCollection.userInterfaceStyle != self.traitCollection.userInterfaceStyle) {
+        if (self.onAppearanceChanged) {
+            self.onAppearanceChanged();
+        }
+    }
+}
+#pragma clang diagnostic pop
 
 - (void)safeAreaInsetsDidChange {
     [super safeAreaInsetsDidChange];
@@ -1157,6 +1302,7 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
 - (void)handleSceneConnected:(UIWindowScene *)windowScene delegate:(id<UIWindowSceneDelegate>)delegate;
 - (void)handleSceneDidBecomeActive:(UIWindowScene *)windowScene;
 - (void)notifyClipboardMeta;
+- (BOOL)handleIncomingURL:(NSURL *)url;
 - (void)deliverExternalFileURL:(NSURL *)url;
 - (void)handleImeEnabled:(BOOL)enabled purpose:(int32_t)purpose rect:(CGRect)rect;
 - (void)handleSurroundingActive:(BOOL)active
@@ -1168,7 +1314,11 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
 - (void)handleOpenFilePickerWithRequestId:(uint64_t)requestId accept:(NSString *)accept;
 - (void)handleSaveFileBytesWithName:(NSString *)suggestedName data:(NSData *)data;
 - (void)handleSetThemeHex:(NSString *)hexBg isDark:(BOOL)isDark;
+- (void)handleSetThemeFollowsSystem:(BOOL)followsSystem;
 - (void)handleOpenUrl:(NSString *)urlString;
+- (void)handleOpenOAuthAuthSheetWithURL:(NSString *)authUrlString
+                         redirectPrefix:(NSString *)redirectPrefix;
+- (void)reportSystemAppearanceForce:(BOOL)force;
 - (void)triggerRedraw;
 @end
 
@@ -1191,6 +1341,9 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
     BOOL _hasCachedTheme;
     UIColor * _Nullable _cachedThemeBg;
     BOOL _cachedThemeIsDark;
+    BOOL _cachedThemeFollowsSystem;
+    BOOL _hasSentSystemAppearance;
+    BOOL _lastSentSystemDark;
 
     CGFloat _keyboardBottomInset;
     BOOL _hasPushedInsets;
@@ -1216,6 +1369,9 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
     if (self) {
         _desiredCaretRect = CGRectMake(0.0, 0.0, 2.0, 20.0);
         _lastSafeInsets = UIEdgeInsetsZero;
+        _cachedThemeFollowsSystem = YES;
+        _hasSentSystemAppearance = NO;
+        _lastSentSystemDark = NO;
     }
     return self;
 }
@@ -1250,6 +1406,15 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
            selector:@selector(onOrientationDidChange:)
                name:UIDeviceOrientationDidChangeNotification
              object:nil];
+
+    if ([UIApplication sharedApplication] != nil) {
+        [self reportSystemAppearanceForce:NO];
+    } else {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf reportSystemAppearanceForce:NO];
+        });
+    }
 }
 
 #pragma mark - Host window attachment and redraw hook
@@ -1310,11 +1475,13 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
     _activeSceneDelegate = delegate;
     [self adoptWinitWindowIntoActiveScene];
     [self attachToHostWindowIfNeeded];
+    [self reportSystemAppearanceForce:NO];
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_main_queue(), ^{
         [weakSelf adoptWinitWindowIntoActiveScene];
         [weakSelf attachToHostWindowIfNeeded];
         [weakSelf pushSafeInsetsForce:YES];
+        [weakSelf reportSystemAppearanceForce:NO];
         [weakSelf triggerRedraw];
     });
 }
@@ -1324,6 +1491,7 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
     [self adoptWinitWindowIntoActiveScene];
     [self attachToHostWindowIfNeeded];
     [self pushSafeInsetsForce:NO];
+    [self reportSystemAppearanceForce:NO];
     [self notifyClipboardMeta];
     [self triggerRedraw];
 }
@@ -1366,6 +1534,9 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
     observer.onMetricsChanged = ^{
         [weakSelf pushSafeInsetsForce:NO];
     };
+    observer.onAppearanceChanged = ^{
+        [weakSelf reportSystemAppearanceForce:NO];
+    };
     [rootView addSubview:observer];
     _layoutObserver = observer;
 
@@ -1385,6 +1556,7 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
     }
 
     [self pushSafeInsetsForce:YES];
+    [self reportSystemAppearanceForce:NO];
     [self notifyClipboardMeta];
     [self triggerRedraw];
 
@@ -1418,8 +1590,10 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
 
     NSURL *launchURL = note.userInfo[UIApplicationLaunchOptionsURLKey];
     if ([launchURL isKindOfClass:[NSURL class]]) {
-        [self deliverExternalFileURL:launchURL];
+        [self handleIncomingURL:launchURL];
     }
+
+    [self reportSystemAppearanceForce:NO];
 
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -1431,6 +1605,7 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
     (void)note;
     [self attachToHostWindowIfNeeded];
     [self pushSafeInsetsForce:NO];
+    [self reportSystemAppearanceForce:NO];
     [self notifyClipboardMeta];
     [self triggerRedraw];
 }
@@ -1599,13 +1774,37 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
 
 #pragma mark - Theme & external URLs
 
+- (void)reportSystemAppearanceForce:(BOOL)force {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    UIScreen *screen = _attachedWindow.windowScene.screen
+        ?: _activeWindowScene.screen
+        ?: [UIScreen mainScreen];
+#pragma clang diagnostic pop
+    UIUserInterfaceStyle style = screen.traitCollection.userInterfaceStyle;
+    if (style == UIUserInterfaceStyleUnspecified && _cachedThemeFollowsSystem) {
+        UIWindowScene *scene = _attachedWindow.windowScene ?: _activeWindowScene;
+        if (scene != nil) {
+            style = scene.traitCollection.userInterfaceStyle;
+        }
+    }
+    BOOL isDark = (style == UIUserInterfaceStyleDark);
+    if (!force && _hasSentSystemAppearance && _lastSentSystemDark == isDark) {
+        return;
+    }
+    _hasSentSystemAppearance = YES;
+    _lastSentSystemDark = isDark;
+    folio_ios_on_system_appearance_changed(isDark ? true : false);
+    [self triggerRedraw];
+}
+
 - (void)applyThemeToAttachedWindow {
     if (_attachedWindow == nil) {
         return;
     }
-    _attachedWindow.overrideUserInterfaceStyle = _cachedThemeIsDark
-        ? UIUserInterfaceStyleDark
-        : UIUserInterfaceStyleLight;
+    _attachedWindow.overrideUserInterfaceStyle = _cachedThemeFollowsSystem
+        ? UIUserInterfaceStyleUnspecified
+        : (_cachedThemeIsDark ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight);
     if (_textInputView != nil) {
         BOOL changed = (_textInputView.darkTheme != _cachedThemeIsDark);
         _textInputView.darkTheme = _cachedThemeIsDark;
@@ -1630,12 +1829,56 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
     [self applyThemeToAttachedWindow];
 }
 
+- (void)handleSetThemeFollowsSystem:(BOOL)followsSystem {
+    _cachedThemeFollowsSystem = followsSystem;
+    [self attachToHostWindowIfNeeded];
+    if (_hasCachedTheme || followsSystem) {
+        [self applyThemeToAttachedWindow];
+    }
+    if (followsSystem) {
+        [self reportSystemAppearanceForce:NO];
+    }
+}
+
 - (void)handleOpenUrl:(NSString *)urlString {
     NSURL *url = [NSURL URLWithString:urlString];
     if (!url) {
         return;
     }
     [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
+}
+
+- (void)handleOpenOAuthAuthSheetWithURL:(NSString *)authUrlString
+                         redirectPrefix:(NSString *)redirectPrefix {
+    if (authUrlString.length == 0 || redirectPrefix.length == 0) {
+        return;
+    }
+    NSURL *authURL = [NSURL URLWithString:authUrlString];
+    if (!authURL || [authURL.scheme caseInsensitiveCompare:@"https"] != NSOrderedSame) {
+        return;
+    }
+    if (![self attachToHostWindowIfNeeded]) {
+        return;
+    }
+    UIViewController *presenter = folio_top_presenter(_attachedWindow);
+    if (!presenter) {
+        return;
+    }
+
+    FolioOAuthSheetViewController *sheet =
+        [[FolioOAuthSheetViewController alloc] initWithAuthURL:authURL
+                                                redirectPrefix:redirectPrefix];
+    __weak typeof(self) weakSelf = self;
+    sheet.onCallbackUrl = ^(NSString *callbackUrl) {
+        const char *utf8 = callbackUrl.UTF8String;
+        if (utf8 != NULL && callbackUrl.length > 0) {
+            folio_ios_on_oauth_callback_url(utf8);
+            [weakSelf triggerRedraw];
+        }
+    };
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:sheet];
+    nav.modalPresentationStyle = UIModalPresentationPageSheet;
+    [presenter presentViewController:nav animated:YES completion:nil];
 }
 
 #pragma mark - Document picker & external Open In
@@ -1747,6 +1990,22 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
     _pickerMode = FolioPickerModeNone;
 }
 
+- (BOOL)handleIncomingURL:(NSURL *)url {
+    if (!url) {
+        return NO;
+    }
+    if (folio_is_oauth_callback_scheme(url.scheme)) {
+        const char *utf8 = url.absoluteString.UTF8String;
+        if (utf8 != NULL && utf8[0] != '\0') {
+            folio_ios_on_oauth_callback_url(utf8);
+            [self triggerRedraw];
+        }
+        return YES;
+    }
+    [self deliverExternalFileURL:url];
+    return YES;
+}
+
 - (void)deliverExternalFileURL:(NSURL *)url {
     BOOL accessed = [url startAccessingSecurityScopedResource];
     NSData *data = [NSData dataWithContentsOfURL:url];
@@ -1766,11 +2025,7 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
             options:(NSDictionary<UIApplicationOpenURLOptionsKey, id> *)options {
     (void)app;
     (void)options;
-    if (!url) {
-        return NO;
-    }
-    [self deliverExternalFileURL:url];
-    return YES;
+    return [self handleIncomingURL:url];
 }
 
 @end
@@ -1792,7 +2047,7 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
     }
     for (UIOpenURLContext *ctx in connectionOptions.URLContexts) {
         if (ctx.URL != nil) {
-            [[FolioIosBridgeController shared] deliverExternalFileURL:ctx.URL];
+            [[FolioIosBridgeController shared] handleIncomingURL:ctx.URL];
         }
     }
 }
@@ -1813,7 +2068,7 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
     (void)scene;
     for (UIOpenURLContext *ctx in URLContexts) {
         if (ctx.URL != nil) {
-            [[FolioIosBridgeController shared] deliverExternalFileURL:ctx.URL];
+            [[FolioIosBridgeController shared] handleIncomingURL:ctx.URL];
         }
     }
 }
@@ -1960,6 +2215,35 @@ static void host_set_undo_state(bool can_undo, bool can_redo) {
     });
 }
 
+static void host_set_theme_follows_system(bool follows_system) {
+    folio_run_on_main(^{
+        [[FolioIosBridgeController shared] handleSetThemeFollowsSystem:(follows_system ? YES : NO)];
+    });
+}
+
+static bool host_open_oauth_auth_sheet(
+    const char *auth_url_utf8,
+    const char *redirect_prefix_utf8
+) {
+    if (!auth_url_utf8 || !redirect_prefix_utf8) {
+        return false;
+    }
+    NSString *authUrlStr = [NSString stringWithUTF8String:auth_url_utf8];
+    NSString *redirectPrefix = [NSString stringWithUTF8String:redirect_prefix_utf8];
+    if (authUrlStr.length == 0 || redirectPrefix.length == 0) {
+        return false;
+    }
+    NSURL *authUrl = [NSURL URLWithString:authUrlStr];
+    if (!authUrl || [authUrl.scheme caseInsensitiveCompare:@"https"] != NSOrderedSame) {
+        return false;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[FolioIosBridgeController shared] handleOpenOAuthAuthSheetWithURL:authUrlStr
+                                                            redirectPrefix:redirectPrefix];
+    });
+    return true;
+}
+
 void folio_ios_bridge_install(void) {
     [[FolioIosBridgeController shared] installObservers];
     FolioIosHostVtable vtable = {
@@ -1973,6 +2257,8 @@ void folio_ios_bridge_install(void) {
         .set_theme = host_set_theme,
         .open_url = host_open_url,
         .set_undo_state = host_set_undo_state,
+        .set_theme_follows_system = host_set_theme_follows_system,
+        .open_oauth_auth_sheet = host_open_oauth_auth_sheet,
     };
     folio_ios_register_host_callbacks(vtable);
 }

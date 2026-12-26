@@ -4,12 +4,14 @@
 use crate::app::run_mobile_app;
 use crate::platform::{
     MobileAppDirs, NativeImeUiSnapshot, PlatformHostCallbacks, SafeInsets,
-    deliver_clipboard_meta_changed, deliver_external_bytes, deliver_picked_file,
-    deliver_redo_request, deliver_safe_insets, deliver_undo_request, load_mobile_services,
-    push_ime_commit, push_ime_preedit, push_surrounding_insert_paragraph_break,
-    push_surrounding_merge_prev, push_surrounding_replace, set_host_callbacks, set_mobile_app_dirs,
-    surrounding_snapshot_json, update_native_ime_enabled, update_native_ime_rect,
+    deliver_clipboard_meta_changed, deliver_external_bytes, deliver_oauth_callback_url,
+    deliver_picked_file, deliver_redo_request, deliver_safe_insets, deliver_system_appearance,
+    deliver_undo_request, load_mobile_services, push_ime_commit, push_ime_preedit,
+    push_surrounding_insert_paragraph_break, push_surrounding_merge_prev,
+    push_surrounding_replace, set_host_callbacks, set_mobile_app_dirs, surrounding_snapshot_json,
+    update_native_ime_enabled, update_native_ime_rect,
 };
+use crate::theme::SystemAppearance;
 use iced_winit::clipboard::{HostClipboardBackend, set_host_clipboard_backend};
 use iced_winit::core::input_method::Purpose;
 use iced_winit::platform_ime::{PlatformImeBackend, SurroundingText, set_ime_backend};
@@ -48,6 +50,10 @@ pub struct FolioIosHostVtable {
     pub set_theme: Option<extern "C" fn(hex_bg_utf8: *const c_char, is_dark: bool)>,
     pub open_url: Option<extern "C" fn(url_utf8: *const c_char)>,
     pub set_undo_state: Option<extern "C" fn(can_undo: bool, can_redo: bool)>,
+    pub set_theme_follows_system: Option<extern "C" fn(follows_system: bool)>,
+    pub open_oauth_auth_sheet: Option<
+        extern "C" fn(auth_url_utf8: *const c_char, redirect_prefix_utf8: *const c_char) -> bool,
+    >,
 }
 
 struct IosVtableHost {
@@ -206,6 +212,12 @@ impl PlatformHostCallbacks for IosVtableHost {
         }
     }
 
+    fn set_theme_follows_system(&self, follows_system: bool) {
+        if let Some(cb) = self.current_vtable().set_theme_follows_system {
+            cb(follows_system);
+        }
+    }
+
     fn set_back_target(&self, _has_target: bool) {}
 
     fn set_undo_state(&self, can_undo: bool, can_redo: bool) {
@@ -219,6 +231,15 @@ impl PlatformHostCallbacks for IosVtableHost {
             let c_url = c_string_lossy(url);
             cb(c_url.as_ptr());
         }
+    }
+
+    fn open_oauth_auth_sheet(&self, auth_url: &str, redirect_prefix: &str) -> bool {
+        let Some(cb) = self.current_vtable().open_oauth_auth_sheet else {
+            return false;
+        };
+        let c_auth_url = c_string_lossy(auth_url);
+        let c_redirect_prefix = c_string_lossy(redirect_prefix);
+        cb(c_auth_url.as_ptr(), c_redirect_prefix.as_ptr())
     }
 }
 
@@ -442,4 +463,25 @@ pub unsafe extern "C" fn folio_ios_on_external_bytes(
         name
     };
     deliver_external_bytes(final_name, data);
+}
+
+/// Delivers an OAuth redirect callback URL from an iOS custom-scheme deep link or native auth sheet.
+///
+/// # Safety
+/// If `url_utf8` is non-null, it must point to a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn folio_ios_on_oauth_callback_url(url_utf8: *const c_char) {
+    // SAFETY: Caller guarantees `url_utf8` is null or a valid NUL-terminated UTF-8 C string.
+    let url = unsafe { read_c_str_lossy(url_utf8) };
+    deliver_oauth_callback_url(url);
+}
+
+/// Delivers the live iOS system color-scheme appearance (`Dark` or `Light`) to Folio.
+#[unsafe(no_mangle)]
+pub extern "C" fn folio_ios_on_system_appearance_changed(is_dark: bool) {
+    deliver_system_appearance(if is_dark {
+        SystemAppearance::Dark
+    } else {
+        SystemAppearance::Light
+    });
 }
