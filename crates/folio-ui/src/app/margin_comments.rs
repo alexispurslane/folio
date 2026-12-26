@@ -843,11 +843,15 @@ impl FolioApp {
                     ed.author = default_author;
                     ed.content = text_editor::Content::new();
                 }
-                self.focus_popup_input(MARGIN_COMMENT_INPUT_ID)
+                self.focus_popup_input_for_pointer(MARGIN_COMMENT_INPUT_ID)
             }
             BlockFlagAction::CommentEditorAction(ed_action) => {
+                let explicit_click = matches!(ed_action, text_editor::Action::Click(_));
                 if let Some(ed) = self.overlay.as_comment_editor_mut() {
                     ed.content.perform(ed_action);
+                }
+                if explicit_click && !self.should_auto_focus_chrome_input() {
+                    iced_winit::platform_ime::request_show_keyboard();
                 }
                 Task::none()
             }
@@ -976,7 +980,7 @@ impl FolioApp {
             author,
             content,
         })));
-        self.focus_popup_input(MARGIN_COMMENT_INPUT_ID)
+        self.focus_popup_input_for_pointer(MARGIN_COMMENT_INPUT_ID)
     }
 
     fn begin_editing_chain_turn(&mut self, cidx: usize) -> Task<Message> {
@@ -998,7 +1002,7 @@ impl FolioApp {
             ed.author = c.author.unwrap_or_default();
             ed.content = text_editor::Content::with_text(&c.text.to_string());
         }
-        self.focus_popup_input(MARGIN_COMMENT_INPUT_ID)
+        self.focus_popup_input_for_pointer(MARGIN_COMMENT_INPUT_ID)
     }
 
     fn delete_chain_turn(&mut self, cidx: usize) -> Task<Message> {
@@ -1048,7 +1052,7 @@ impl FolioApp {
                 _ => {}
             }
         }
-        self.focus_popup_input(MARGIN_COMMENT_INPUT_ID)
+        self.focus_popup_input_for_pointer(MARGIN_COMMENT_INPUT_ID)
     }
 
     pub(super) fn mutate_comment_block<R>(

@@ -766,7 +766,7 @@ impl FolioApp {
 
         let resp = self.responsive_metrics();
         let bottom_bar_reserve = if resp.uses_bottom_bar() {
-            resp.titlebar_height()
+            resp.titlebar_height() + 2.0
         } else {
             0.0
         };
@@ -920,7 +920,7 @@ impl FolioApp {
         pin_above_bottom_bar(
             pinned,
             if resp.uses_bottom_bar() {
-                resp.titlebar_height()
+                resp.titlebar_height() + 2.0
             } else {
                 0.0
             },

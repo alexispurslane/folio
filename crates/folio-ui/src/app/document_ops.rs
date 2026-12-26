@@ -180,12 +180,6 @@ impl FolioApp {
         operation::focus(DocumentWidget::<Message>::focus_id(pane_id))
     }
 
-    /// Transfers keyboard focus from the editor to the chrome text input identified by `id`.
-    pub(super) fn focus_chrome_input(&mut self, id: &'static str) -> Task<Message> {
-        self.dismiss_pane_popups();
-        self.focus_popup_input(id)
-    }
-
     /// Transfers keyboard focus from the editor to an active in-pane popup input without closing it.
     pub(super) fn focus_popup_input(&mut self, id: &'static str) -> Task<Message> {
         self.input.focused_editor_pane.store(0, Ordering::Release);
@@ -517,7 +511,7 @@ impl FolioApp {
                     pane_id: pid,
                     query: String::new(),
                 }));
-                return self.focus_chrome_input("kill-ring-search");
+                return self.focus_chrome_input_for_pointer("kill-ring-search");
             }
             EditorCommand::OpenFindPanel => {
                 return self.dispatch_update(Message::OpenSearchPanel { replace: false });
@@ -768,35 +762,57 @@ impl FolioApp {
 
     pub(super) fn on_left_drawer_activated(&mut self, drawer: LeftDrawer) -> Task<Message> {
         self.refresh_active_outline();
+        let mobile_overlay =
+            self.has_open_overlay_sidebar() && !self.should_auto_focus_chrome_input();
         match drawer {
             LeftDrawer::Outline => {
                 self.refresh_active_doc_map();
-                self.focus_editor()
+                if mobile_overlay {
+                    self.blur_all_inputs()
+                } else {
+                    self.focus_editor()
+                }
             }
             LeftDrawer::Search => {
                 self.refresh_search_on_drawer_activate();
                 self.refresh_active_doc_map();
-                self.focus_chrome_input("search-query-input")
+                self.focus_chrome_input_for_pointer("search-query-input")
             }
             LeftDrawer::Spelling => {
                 self.refresh_active_doc_map();
                 self.refresh_focused_spell_suggestions();
-                self.focus_editor()
+                if mobile_overlay {
+                    self.blur_all_inputs()
+                } else {
+                    self.focus_editor()
+                }
             }
         }
     }
 
     pub(super) fn on_right_drawer_activated(&mut self, drawer: RightDrawer) -> Task<Message> {
+        let mobile_overlay =
+            self.has_open_overlay_sidebar() && !self.should_auto_focus_chrome_input();
         match drawer {
             RightDrawer::AllBookmarks => {
-                let focus_task = self.focus_chrome_input("bookmarks-search");
+                let focus_task = self.focus_chrome_input_for_pointer("bookmarks-search");
                 let fav_task = self.refresh_bookmarks_drawer_cache();
                 Task::batch([focus_task, fav_task])
             }
-            RightDrawer::DocumentCitations => self.focus_editor(),
+            RightDrawer::DocumentCitations => {
+                if mobile_overlay {
+                    self.blur_all_inputs()
+                } else {
+                    self.focus_editor()
+                }
+            }
             RightDrawer::Entities => {
                 self.refresh_entity_occurrences_cache();
-                self.focus_editor()
+                if mobile_overlay {
+                    self.blur_all_inputs()
+                } else {
+                    self.focus_editor()
+                }
             }
         }
     }

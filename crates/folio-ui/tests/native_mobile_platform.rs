@@ -2219,3 +2219,173 @@ fn native_oauth_auth_sheet_cancel_resets_pending_fxa_unless_in_flight() {
     );
     app.check_internal_invariants();
 }
+
+fn eval_task_ime_state(
+    app: &FolioApp,
+    viewport: Size,
+    task: iced::Task<Message>,
+) -> iced_winit::core::InputMethod {
+    use iced_test::futures::futures::StreamExt as _;
+    use iced_winit::core::{mouse, window};
+    use iced_winit::runtime::{Action, UserInterface, task as rt_task, user_interface};
+    use std::time::Instant;
+
+    let mut harness = HeadlessUiHarness::new(viewport);
+    let mut ui = UserInterface::build(
+        app.view(),
+        viewport,
+        user_interface::Cache::default(),
+        &mut harness.renderer,
+    );
+    if let Some(mut stream) = rt_task::into_stream(task) {
+        iced_test::futures::futures::executor::block_on(async {
+            while let Some(action) = stream.next().await {
+                if let Action::Widget(mut op) = action {
+                    ui.operate(&harness.renderer, op.as_mut());
+                }
+            }
+        });
+    }
+    let mut msgs = Vec::new();
+    let (state, _) = ui.update(
+        &[CoreEvent::Window(window::Event::RedrawRequested(
+            Instant::now(),
+        ))],
+        mouse::Cursor::Unavailable,
+        &mut harness.renderer,
+        &mut harness.clipboard,
+        &mut msgs,
+    );
+    match state {
+        user_interface::State::Updated { input_method, .. } => input_method,
+        user_interface::State::Outdated => panic!("expected updated UI state"),
+    }
+}
+
+fn assert_mobile_overlay_cycles_keep_keyboard_closed(
+    app: &mut FolioApp,
+    ime: &RecordingImeBackend,
+    pid: folio_ui::PaneId,
+    phone_vp: Size,
+) {
+    let cycles: [(Message, Message); 5] = [
+        (Message::ToggleSettings, Message::CloseSettings),
+        (Message::ToggleFileMenu, Message::CloseFileMenu),
+        (
+            Message::Palette(folio_ui::PaletteMessage::Open),
+            Message::DismissOverlay,
+        ),
+        (
+            Message::BlockGripperPress(pid, 1, 100.0, 120.0),
+            Message::DismissOverlay,
+        ),
+        (
+            Message::OpenInsertPicker(pid, 1, 100.0, 120.0),
+            Message::DismissOverlay,
+        ),
+    ];
+    for (open_msg, close_msg) in cycles {
+        let is_gripper = matches!(open_msg, Message::BlockGripperPress(..));
+        let task = app.update(open_msg);
+        let task = if is_gripper {
+            app.update(Message::BlockDragRelease)
+        } else {
+            task
+        };
+        assert!(!app.is_editor_focused());
+        assert_eq!(
+            eval_task_ime_state(app, phone_vp, task),
+            iced_winit::core::InputMethod::Disabled,
+            "opening mobile overlay must leave every text input unfocused"
+        );
+        let _ = app.update(close_msg);
+    }
+    assert_eq!(
+        ime.show_keyboard_requests.load(Ordering::SeqCst),
+        0,
+        "no overlay or panel open/close cycle may auto-request the soft keyboard"
+    );
+}
+
+#[test]
+fn opening_panels_and_drawers_on_mobile_never_auto_opens_soft_keyboard_and_blurs_editor() {
+    let _guard = lock_global_platform_hooks();
+    let _cleanup = HookCleanupGuard;
+
+    let ime = Arc::new(RecordingImeBackend::default());
+    set_ime_backend(Arc::clone(&ime) as Arc<dyn PlatformImeBackend>);
+    assert!(uses_virtual_ime());
+
+    let (_dir, mut app) = boot_app_with_text("# Title\n\nParagraph for mobile IME testing.");
+    let phone_vp = Size::new(411.0, 914.0);
+    let _ = app.update(Message::WindowResized(phone_vp));
+    let _ = app.pump_focused_pane_frame(phone_vp.width, phone_vp.height);
+    let pid = app.workspace.focused_pane;
+
+    // 1. Explicitly tapping manuscript prose DOES summon the soft keyboard.
+    let _ = app.update(Message::Document(folio_ui::DocumentSignal::TouchTapped {
+        pane_id: pid.0,
+        local_x: 80.0,
+        local_y: 80.0,
+        viewport_width: phone_vp.width,
+        tap_streak: 1,
+    }));
+    assert_eq!(
+        ime.show_keyboard_requests.swap(0, Ordering::SeqCst),
+        1,
+        "explicitly tapping prose must request the soft keyboard"
+    );
+    assert!(app.is_editor_focused());
+
+    // 2. Opening Left overlay panels (Outline, Search, Spelling) must NEVER auto-focus inputs
+    //    or summon the soft keyboard, and must blur the hidden editor behind the overlay scrim.
+    let task = app.update(Message::ToggleOutline);
+    assert!(app.has_open_overlay_sidebar());
+    assert!(!app.is_editor_focused());
+    assert_eq!(app.platform_surrounding_text(), None);
+    assert_eq!(
+        eval_task_ime_state(&app, phone_vp, task),
+        iced_winit::core::InputMethod::Disabled
+    );
+    for drawer in [LeftDrawer::Search, LeftDrawer::Spelling, LeftDrawer::Outline] {
+        let t = app.update(Message::SelectLeftDrawer(drawer));
+        assert!(!app.is_editor_focused());
+        assert_eq!(
+            eval_task_ime_state(&app, phone_vp, t),
+            iced_winit::core::InputMethod::Disabled,
+            "mobile left drawer {drawer:?} must not auto-focus any text input"
+        );
+    }
+    let _ = app.update(Message::ToggleOutline);
+    assert!(!app.has_open_overlay_sidebar());
+    assert!(app.is_editor_focused());
+
+    // 3. Opening Right overlay panels (Citations, Library, Entities) behaves identically.
+    let t = app.update(Message::ToggleRightPanel);
+    assert!(app.has_open_overlay_sidebar());
+    assert!(!app.is_editor_focused());
+    assert_eq!(
+        eval_task_ime_state(&app, phone_vp, t),
+        iced_winit::core::InputMethod::Disabled
+    );
+    for drawer in [
+        RightDrawer::AllBookmarks,
+        RightDrawer::Entities,
+        RightDrawer::DocumentCitations,
+    ] {
+        let dt = app.update(Message::SelectRightDrawer(drawer));
+        assert!(!app.is_editor_focused());
+        assert_eq!(
+            eval_task_ime_state(&app, phone_vp, dt),
+            iced_winit::core::InputMethod::Disabled,
+            "mobile right drawer {drawer:?} must not auto-focus any text input"
+        );
+    }
+    let _ = app.update(Message::DismissOverlaySidebars);
+    assert!(!app.has_open_overlay_sidebar());
+    assert!(app.is_editor_focused());
+
+    // 4. Opening Settings, File Menu, Command Palette, BlockMenu, and InsertPicker on mobile
+    //    must leave every text input unfocused and never summon the soft keyboard either.
+    assert_mobile_overlay_cycles_keep_keyboard_closed(&mut app, &ime, pid, phone_vp);
+}

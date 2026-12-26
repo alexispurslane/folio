@@ -132,7 +132,7 @@ impl FolioApp {
 
     fn open_command_palette(&mut self) -> Task<Message> {
         self.open_overlay(ActiveOverlay::CommandPalette(CommandPaletteState::default()));
-        self.focus_chrome_input("command-palette-input")
+        self.focus_chrome_input_for_pointer("command-palette-input")
     }
 
     fn close_command_palette(&mut self) -> Task<Message> {
@@ -313,7 +313,7 @@ impl FolioApp {
         }
         let open_task = self.dispatch_update(Message::SelectRightDrawer(RightDrawer::AllBookmarks));
         let filter_task = self.dispatch_update(Message::SetLibraryFilter(filter));
-        let focus_task = self.focus_chrome_input("bookmarks-search");
+        let focus_task = self.focus_chrome_input_for_pointer("bookmarks-search");
         Task::batch([open_task, filter_task, focus_task])
     }
 

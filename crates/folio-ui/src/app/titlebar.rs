@@ -133,7 +133,7 @@ impl FolioApp {
     }
 
     pub fn view(&self) -> Element<'_, Message> {
-        kit::with_touch_scale(self.responsive_metrics().touch_scale, || self.view_inner())
+        kit::with_touch_density(self.responsive_metrics().touch_density, || self.view_inner())
     }
 
     fn view_inner(&self) -> Element<'_, Message> {
@@ -338,7 +338,11 @@ impl FolioApp {
             .style(move |_| kit::flat_surface(desk_bg));
         let bottom_bar = resp.uses_bottom_bar();
         let center_col = if bottom_bar {
-            let mut col = column![ws_container];
+            let mut col = column![
+                self.view_phone_top_tab_bar(desk_bg, show_left, show_right),
+                kit::hairline_h(palette.border),
+                ws_container,
+            ];
             if self.status_hud_visible() {
                 col = col.push(self.view_status_hud(desk_bg));
             }
@@ -620,6 +624,128 @@ impl FolioApp {
         kit::with_id(super::TITLEBAR_FILE_MENU_ID, file_btn)
     }
 
+    fn view_single_tab_title_el<'a>(
+        &'a self,
+        entry: &'a crate::workspace::TabEntry,
+        veil: f32,
+        slot: SingleTabTitleSlot,
+    ) -> Element<'a, Message> {
+        let p = self.active_theme().palette();
+        let (font_px, fill_width, pad) = match slot {
+            SingleTabTitleSlot::PhoneTopStrip => (13.0, true, [2, 2]),
+            SingleTabTitleSlot::CompactTopBar => (12.5, true, [4, 4]),
+            SingleTabTitleSlot::WideTopBar => (12.5, false, [4, 4]),
+        };
+        let dot = self.view_tab_save_dot(entry.tab_id, entry.save_state, veil);
+        let dot_reserve_px = if dot.is_some() { 14.0 } else { 0.0 };
+        let mut title_row = row![
+            EllipsizedText::new(entry.title.clone(), font_px, kit::rgba_alpha(p.ink, veil))
+                .reserved_trailing_px(dot_reserve_px),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        if let Some(dot) = dot {
+            title_row = title_row.push(dot);
+        }
+        let mut title_box = container(title_row)
+            .id(Id::new("single-tab-window-title"))
+            .padding(pad);
+        if fill_width {
+            title_box = title_box.width(Length::Fill).clip(true);
+        }
+        mouse_area(title_box)
+            .on_press(Message::TitlebarDrag)
+            .on_double_click(Message::WindowToggleMaximize)
+            .on_right_press(Message::WindowSystemMenu)
+            .into()
+    }
+
+    fn push_desktop_titlebar_center<'a>(
+        &'a self,
+        mut bar: iced::widget::Row<'a, Message>,
+        veil: f32,
+        compact: bool,
+    ) -> iced::widget::Row<'a, Message> {
+        let single_pane = self.workspace.is_single_pane();
+        let is_dragging = self.drag.is_tab();
+        let dragging_from_unfocused = self
+            .drag
+            .as_tab()
+            .is_some_and(|d| !d.from_was_focused);
+        let Some((pane_id, tabs, active_tab)) = self.workspace.focused_leaf() else {
+            return bar.push(self.view_titlebar_drag_spacer());
+        };
+        if single_pane && tabs.len() == 1 && !is_dragging {
+            let slot = if compact {
+                SingleTabTitleSlot::CompactTopBar
+            } else {
+                SingleTabTitleSlot::WideTopBar
+            };
+            bar = bar.push(self.view_single_tab_title_el(&tabs[0], veil, slot));
+            if !compact {
+                bar = bar.push(self.view_titlebar_drag_spacer());
+            }
+            return bar;
+        }
+        if dragging_from_unfocused {
+            // Keep the newly focused pane's tabs stationary in its recessed header until
+            // pointer release so clicking an unfocused tab never shifts the layout mid-click.
+            return bar.push(self.view_titlebar_drag_spacer());
+        }
+        bar.push(self.view_scrollable_tab_strip(pane_id, tabs, active_tab, true))
+    }
+
+    fn view_phone_top_tab_bar(
+        &self,
+        surface_bg: [f32; 4],
+        show_left_drawer: bool,
+        show_right_drawer: bool,
+    ) -> Element<'_, Message> {
+        let veil = self.chrome_veil();
+        let single_pane = self.workspace.is_single_pane();
+        let is_dragging = self.drag.is_tab();
+        let strip_h = self.phone_top_strip_height();
+
+        let mut bar = row![].spacing(4).align_y(Alignment::Center);
+        if let Some((pane_id, tabs, active_tab)) = self.workspace.focused_leaf() {
+            if single_pane && tabs.len() == 1 && !is_dragging {
+                bar = bar.push(self.view_single_tab_title_el(
+                    &tabs[0],
+                    veil,
+                    SingleTabTitleSlot::PhoneTopStrip,
+                ));
+            } else {
+                bar = bar.push(self.view_scrollable_tab_strip(pane_id, tabs, active_tab, true));
+            }
+        } else {
+            bar = bar.push(self.view_titlebar_drag_spacer());
+        }
+        if !crate::platform::uses_host_chrome() {
+            bar = bar.push(self.view_window_controls_with_mode(true));
+        }
+
+        let inner_r = self.window_inner_radius();
+        let radius = iced::border::Radius {
+            top_left: if show_left_drawer { 0.0 } else { inner_r },
+            top_right: if show_right_drawer { 0.0 } else { inner_r },
+            bottom_right: 0.0,
+            bottom_left: 0.0,
+        };
+        let side_pad = if strip_h > 40.0 { 6.0 } else { 12.0 };
+        container(bar)
+            .height(Length::Fixed(strip_h))
+            .padding(Padding {
+                top: 0.0,
+                right: side_pad,
+                bottom: 0.0,
+                left: side_pad,
+            })
+            .width(Length::Fill)
+            .align_y(Alignment::Center)
+            .style(move |_| kit::rounded_surface(surface_bg, radius))
+            .into()
+    }
+
     fn view_center_titlebar(
         &self,
         surface_bg: [f32; 4],
@@ -632,8 +758,17 @@ impl FolioApp {
         let narrow_center = resp.is_narrow_center_titlebar();
         let icon_pad = titlebar_icon_pad(resp);
         let veil = self.chrome_veil();
-        let is_dragging = self.drag.is_tab();
-        let spacing = if resp.window_size.width < 360.0 {
+        let spacing = if resp.uses_bottom_bar() {
+            if resp.window_size.width < 360.0 {
+                0
+            } else if self.is_publish_available() && resp.window_size.width < 430.0 {
+                1
+            } else if resp.window_size.width < 390.0 {
+                2
+            } else {
+                4
+            }
+        } else if resp.window_size.width < 360.0 {
             1
         } else if narrow_center {
             2
@@ -672,57 +807,10 @@ impl FolioApp {
             bar = bar.push(space::horizontal().width(Length::Fixed(4.0)));
         }
 
-        let single_pane = self.workspace.is_single_pane();
-        let dragging_from_unfocused = self
-            .drag
-            .as_tab()
-            .is_some_and(|d| !d.from_was_focused);
-        if let Some((pane_id, tabs, active_tab)) = self.workspace.focused_leaf() {
-            if single_pane && tabs.len() == 1 && !is_dragging {
-                let entry = &tabs[0];
-                let dot = self.view_tab_save_dot(entry.tab_id, entry.save_state, veil);
-                let dot_reserve_px = if dot.is_some() { 14.0 } else { 0.0 };
-                let mut title_row = row![
-                    EllipsizedText::new(
-                        entry.title.clone(),
-                        12.5,
-                        kit::rgba_alpha(p.ink, veil),
-                    )
-                    .reserved_trailing_px(dot_reserve_px),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center);
-                if let Some(dot) = dot {
-                    title_row = title_row.push(dot);
-                }
-                let title_box = if compact {
-                    container(title_row)
-                        .id(Id::new("single-tab-window-title"))
-                        .width(Length::Fill)
-                        .padding([4, 4])
-                        .clip(true)
-                } else {
-                    container(title_row)
-                        .id(Id::new("single-tab-window-title"))
-                        .padding([4, 4])
-                };
-                let title_el = mouse_area(title_box)
-                    .on_press(Message::TitlebarDrag)
-                    .on_double_click(Message::WindowToggleMaximize)
-                    .on_right_press(Message::WindowSystemMenu);
-                bar = bar.push(title_el);
-                if !compact {
-                    bar = bar.push(self.view_titlebar_drag_spacer());
-                }
-            } else if dragging_from_unfocused {
-                // Keep the newly focused pane's tabs stationary in its recessed header until
-                // pointer release so clicking an unfocused tab never shifts the layout mid-click.
-                bar = bar.push(self.view_titlebar_drag_spacer());
-            } else {
-                bar = bar.push(self.view_scrollable_tab_strip(pane_id, tabs, active_tab, true));
-            }
+        if resp.uses_bottom_bar() {
+            bar = bar.push(space::horizontal());
         } else {
-            bar = bar.push(self.view_titlebar_drag_spacer());
+            bar = self.push_desktop_titlebar_center(bar, veil, compact);
         }
 
         bar = self.push_titlebar_right_controls(bar, p, veil);
@@ -745,7 +833,15 @@ impl FolioApp {
                 bottom_left: 0.0,
             }
         };
-        let side_pad = if resp.window_size.width < 360.0 {
+        let side_pad = if resp.uses_bottom_bar() {
+            if resp.window_size.width < 360.0 {
+                3.0
+            } else if resp.window_size.width < 390.0 {
+                4.0
+            } else {
+                6.0
+            }
+        } else if resp.window_size.width < 360.0 {
             4.0
         } else if compact {
             6.0
@@ -943,7 +1039,7 @@ impl FolioApp {
                     p,
                 ),
             ));
-            if !crate::platform::uses_host_chrome() {
+            if !crate::platform::uses_host_chrome() && !resp.uses_bottom_bar() {
                 if !compact {
                     bar = bar.push(space::horizontal().width(Length::Fixed(4.0)));
                 }
@@ -1022,52 +1118,15 @@ impl FolioApp {
 
     fn phone_tab_title_max_width(&self, has_dot: bool) -> f32 {
         let resp = self.responsive_metrics();
-        let compact = resp.is_compact_center_titlebar();
-        let narrow_center = resp.is_narrow_center_titlebar();
-        let icon_pad = titlebar_icon_pad(resp);
-        let spacing = if resp.window_size.width < 360.0 {
-            1.0
-        } else if narrow_center {
-            2.0
-        } else if compact {
-            4.0
+        let host_chrome_reserve = if crate::platform::uses_host_chrome() {
+            0.0
         } else {
-            6.0
+            28.0
         };
-        let side_pad = if resp.window_size.width < 360.0 {
-            8.0
-        } else if compact {
-            12.0
-        } else {
-            20.0
-        };
-        let icon16_w = kit::chrome_icon_footprint_w(16.0, icon_pad);
-        let icon15_w = kit::chrome_icon_footprint_w(15.0, icon_pad);
-        let file_w = kit::chrome_icon_footprint_w(26.0, icon_pad) + 1.0;
-        let plus_w = kit::chrome_icon_footprint_w(14.0, [8, 5]);
-        let mut sibling_w = side_pad
-            + icon16_w // outline
-            + file_w // file icon + chevron
-            + icon15_w * 2.0 // undo + redo
-            + icon16_w * 2.0 // settings + right panel
-            + plus_w // new-tab '+' button
-            + 4.0 // FittedTabStrip spacing before '+'
-            + spacing * 8.0;
-        if compact {
-            sibling_w += icon16_w + spacing;
-        }
-        if self.is_publish_available() {
-            sibling_w += (if compact { icon15_w } else { 64.0 }) + spacing;
-        }
-        if !narrow_center && !resp.is_phone_layout() {
-            sibling_w += (if compact { icon15_w } else { 88.0 }) + spacing;
-        }
-        if !crate::platform::uses_host_chrome() {
-            sibling_w += 22.0 + spacing;
-        }
-        let scroller_w = (resp.window_size.width - sibling_w).max(52.0);
-        let overhead = 30.0 + if has_dot { 10.0 } else { 0.0 };
-        (scroller_w - overhead).clamp(24.0, 96.0)
+        let slot_w = resp.touch_density.dense_slot_w_dp().unwrap_or(48.0);
+        let scroller_w = (resp.window_size.width - 16.0 - slot_w - host_chrome_reserve).max(120.0);
+        let overhead = slot_w + 18.0 + if has_dot { 12.0 } else { 0.0 };
+        (scroller_w - overhead).clamp(72.0, 176.0)
     }
 
     pub(super) fn view_tab_pill_list<'a>(
@@ -1104,7 +1163,7 @@ impl FolioApp {
             let save_dot = self.view_tab_save_dot(entry.tab_id, entry.save_state, veil);
             let title_el: Element<'_, Message> = if compact_phone_tabs {
                 let max_w = self.phone_tab_title_max_width(save_dot.is_some());
-                container(EllipsizedText::new(entry.title.clone(), 11.5, text_col))
+                container(EllipsizedText::new(entry.title.clone(), 13.5, text_col))
                     .max_width(max_w)
                     .into()
             } else {
@@ -1115,7 +1174,7 @@ impl FolioApp {
                     .into()
             };
             let mut pill_content = row![title_el]
-                .spacing(if compact_phone_tabs { 3 } else { 5 })
+                .spacing(if compact_phone_tabs { 4 } else { 5 })
                 .align_y(Alignment::Center);
             if let Some(dot) = save_dot {
                 pill_content = pill_content.push(dot);
@@ -1134,17 +1193,24 @@ impl FolioApp {
             .id(Id::from(format!("tab-close-{}-{idx}", pane_id.0)));
             pill_content = pill_content.push(close_btn);
 
-            let pad = if compact_phone_tabs {
-                [5, 6]
-            } else if is_focused {
-                [4, 9]
+            let pill_box = if compact_phone_tabs {
+                container(pill_content)
+                    .id(Id::from(format!("tab-pill-{}-{idx}", pane_id.0)))
+                    .height(Length::Fixed(48.0))
+                    .align_y(Alignment::Center)
+                    .padding(Padding {
+                        top: 0.0,
+                        right: 0.0,
+                        bottom: 0.0,
+                        left: 10.0,
+                    })
             } else {
-                [2, 6]
+                let pad = if is_focused { [4, 9] } else { [2, 6] };
+                container(pill_content)
+                    .id(Id::from(format!("tab-pill-{}-{idx}", pane_id.0)))
+                    .padding(pad)
             };
-            let pill = container(pill_content)
-                .id(Id::from(format!("tab-pill-{}-{idx}", pane_id.0)))
-                .padding(pad)
-                .style(move |_| {
+            let pill = pill_box.style(move |_| {
                 let bg = if is_drop_hovered {
                     kit::rgba(p.selection)
                 } else if is_active && is_focused {
@@ -1385,6 +1451,13 @@ impl FolioApp {
             })
             .into()
     }
+}
+
+#[derive(Clone, Copy)]
+enum SingleTabTitleSlot {
+    PhoneTopStrip,
+    CompactTopBar,
+    WideTopBar,
 }
 
 const fn titlebar_icon_pad(resp: crate::responsive::ResponsiveMetrics) -> [u16; 2] {

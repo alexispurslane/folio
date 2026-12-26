@@ -222,7 +222,7 @@ impl FolioApp {
         }
         self.settings.panels.outline_open = true;
         self.settings.left_drawer_tab = LeftDrawer::Search;
-        let focus_task = self.focus_chrome_input("search-query-input");
+        let focus_task = self.focus_chrome_input_for_pointer("search-query-input");
         self.persist_settings();
         self.recompute_active_search();
 

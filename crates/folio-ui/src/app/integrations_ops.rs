@@ -704,7 +704,7 @@ impl FolioApp {
                 self.atproto_ui.signin_mode = AtprotoSignInMode::OAuth;
                 self.atproto_ui.signin_message = None;
                 self.atproto_ui.signin_is_error = false;
-                self.focus_chrome_input(ATPROTO_HANDLE_INPUT_ID)
+                self.focus_chrome_input_for_pointer(ATPROTO_HANDLE_INPUT_ID)
             }
             IntegrationsAction::CancelAtprotoSignIn => {
                 self.atproto_ui.auth_seq = self.atproto_ui.auth_seq.saturating_add(1);
@@ -931,13 +931,13 @@ impl FolioApp {
         match self.atproto_ui.signin_mode {
             AtprotoSignInMode::Collapsed | AtprotoSignInMode::OAuth => {
                 self.atproto_ui.signin_mode = AtprotoSignInMode::Legacy;
-                self.focus_chrome_input(ATPROTO_PASSWORD_INPUT_ID)
+                self.focus_chrome_input_for_pointer(ATPROTO_PASSWORD_INPUT_ID)
             }
             AtprotoSignInMode::Legacy | AtprotoSignInMode::LegacyNeeds2Fa => {
                 self.atproto_ui.signin_mode = AtprotoSignInMode::OAuth;
                 self.atproto_ui.password_input.clear();
                 self.atproto_ui.two_factor_input.clear();
-                self.focus_chrome_input(ATPROTO_HANDLE_INPUT_ID)
+                self.focus_chrome_input_for_pointer(ATPROTO_HANDLE_INPUT_ID)
             }
         }
     }
@@ -971,7 +971,7 @@ impl FolioApp {
         let job = match self.prepare_atproto_oauth_start() {
             AtprotoOAuthStartPrep::AlreadyInFlight => return Task::none(),
             AtprotoOAuthStartPrep::MissingHandle => {
-                return self.focus_chrome_input(ATPROTO_HANDLE_INPUT_ID);
+                return self.focus_chrome_input_for_pointer(ATPROTO_HANDLE_INPUT_ID);
             }
             AtprotoOAuthStartPrep::Ready(job) => job,
         };
@@ -1153,7 +1153,7 @@ impl FolioApp {
                 self.atproto_ui.signin_mode = AtprotoSignInMode::LegacyNeeds2Fa;
                 self.atproto_ui.signin_message = Some(message);
                 self.atproto_ui.signin_is_error = false;
-                self.focus_chrome_input(ATPROTO_2FA_INPUT_ID)
+                self.focus_chrome_input_for_pointer(ATPROTO_2FA_INPUT_ID)
             }
             Err(err) => {
                 self.atproto_ui.signin_message = Some(err.clone());

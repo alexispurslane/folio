@@ -2,8 +2,8 @@
 //! the single focused-block action bubble, and the multi-block selection bubble.
 
 use super::{
-    elevated_popover_surface, flat_surface, menu_row_style, rgba, rgba_alpha, scale_pad, scale_px,
-    scale_px_round, tab_toggle_style, ui_font_semibold, with_id,
+    active_touch_density, elevated_popover_surface, flat_surface, menu_row_style, rgba, rgba_alpha,
+    tab_toggle_style, touch_dense_w, touch_min_h, ui_font_semibold, with_id,
 };
 use crate::icons;
 use crate::motion_widgets::touch_opaque;
@@ -21,42 +21,65 @@ pub const BUBBLE_ICON_BTN_W_PX: f32 = 26.0;
 /// Height (px) of one pure-icon action button inside a floating action bubble.
 pub const BUBBLE_ICON_BTN_H_PX: f32 = 24.0;
 
-/// Logical icon size (px) inside a floating action bubble button at `1.0x` chrome scale.
+/// Logical icon size (px) inside a floating action bubble button on desktop.
 pub const BUBBLE_ICON_SIZE_PX: f32 = 13.5;
 
-const BUBBLE_BASE_PAD: [u16; 2] = [4, 5];
-
 fn bubble_pad() -> [u16; 2] {
-    scale_pad(BUBBLE_BASE_PAD)
+    if active_touch_density().is_touch() {
+        [4, 4]
+    } else {
+        [4, 5]
+    }
 }
 
-/// Touch-scaled width (px) of one icon button cell inside a floating action bubble.
+/// Touch-aware width (px) of one icon button cell inside a floating action bubble (`48 dp` on
+/// standard phones, `44 dp` on `< 360 dp` phones, `26 px` on desktop).
 #[must_use]
 pub fn bubble_icon_btn_w() -> f32 {
-    scale_px_round(BUBBLE_ICON_BTN_W_PX)
+    touch_dense_w().unwrap_or(BUBBLE_ICON_BTN_W_PX)
 }
 
-/// Touch-scaled height (px) of one icon button cell inside a floating action bubble.
+/// Touch-aware height (px) of one icon button cell inside a floating action bubble (`48 dp` in
+/// touch mode, `24 px` on desktop).
 #[must_use]
 pub fn bubble_icon_btn_h() -> f32 {
-    scale_px_round(BUBBLE_ICON_BTN_H_PX)
+    touch_min_h().unwrap_or(BUBBLE_ICON_BTN_H_PX)
 }
 
-/// Touch-scaled logical icon size (px) inside a floating action bubble button.
+/// Touch-aware logical icon size (px) inside a floating action bubble button (`19 dp` in touch
+/// mode, `13.5 px` on desktop).
 #[must_use]
 pub fn bubble_icon_size() -> f32 {
-    scale_px(BUBBLE_ICON_SIZE_PX)
+    if active_touch_density().is_touch() {
+        19.0
+    } else {
+        BUBBLE_ICON_SIZE_PX
+    }
 }
 
-/// Touch-scaled logical height (px) of every floating action bubble, matching its rendered padding
-/// and inner button height identically.
+/// Touch-aware width (px) of one [`bubble_divider`] (`5 dp` in touch mode, `7 px` on desktop).
+#[must_use]
+pub fn bubble_divider_width() -> f32 {
+    if active_touch_density().is_touch() {
+        5.0
+    } else {
+        7.0
+    }
+}
+
+/// Touch-aware logical height (px) of every floating action bubble (`56 dp` in touch mode,
+/// `34 px` on desktop), matching its rendered padding and inner button height identically.
 #[must_use]
 pub fn floating_bubble_height() -> f32 {
-    let pad = bubble_pad();
-    bubble_icon_btn_h() + f32::from(pad[0]) * 2.0 + 2.0
+    if active_touch_density().is_touch() {
+        let pad = bubble_pad();
+        bubble_icon_btn_h() + f32::from(pad[0]) * 2.0
+    } else {
+        FLOATING_BUBBLE_HEIGHT_PX
+    }
 }
 
-/// Touch-scaled horizontal padding plus border chrome (px) for floating action bubble clamping.
+/// Touch-aware horizontal padding plus border chrome (px) for floating action bubble clamping.
 #[must_use]
 pub fn floating_bubble_horizontal_chrome() -> f32 {
     f32::from(bubble_pad()[1]) * 2.0 + 2.0
@@ -166,18 +189,27 @@ pub fn paste_blocks_badge_label(count: usize) -> String {
 }
 
 /// Deterministic width (px) of the badged `Paste blocks below` button shared by all three
-/// floating action bubbles, scaled by the active UI-kit touch scale.
+/// floating action bubbles under the active UI-kit touch density.
 #[must_use]
 pub fn paste_blocks_button_width(count: usize) -> f32 {
     let n = count.max(1);
-    let base = if n > 99 {
+    if let Some(slot_w) = touch_dense_w() {
+        let extra = if n > 99 {
+            18.0
+        } else if n >= 10 {
+            14.0
+        } else {
+            12.0
+        };
+        return slot_w + extra;
+    }
+    if n > 99 {
         52.0
     } else if n >= 10 {
         47.0
     } else {
         42.0
-    };
-    scale_px_round(base)
+    }
 }
 
 /// Computes the deterministic `(width, height)` footprint in logical pixels for a floating
@@ -197,7 +229,7 @@ pub fn block_action_bubble_size(footprint: BlockBubbleFootprint) -> Size {
     let divider_count = if has_clipboard { 3usize } else { 2usize };
     let item_count = icon_count + paste_items + divider_count;
     let gaps = item_count.saturating_sub(1) as f32 * 2.0;
-    let dividers = divider_count as f32 * 7.0;
+    let dividers = divider_count as f32 * bubble_divider_width();
     let chrome = floating_bubble_horizontal_chrome();
     let width = (icon_count as f32 * btn_w + paste_w + gaps + dividers + chrome).ceil();
     Size::new(width, floating_bubble_height())
@@ -271,15 +303,18 @@ pub fn bubble_svg_button<'a, Message: Clone + 'a>(
     )
 }
 
-/// `1 x 14 px` (scaled) vertical hairline separating logical action groups inside a floating bubble.
+/// Vertical hairline separating logical action groups inside a floating bubble.
 pub fn bubble_divider<'a, Message: 'a>(p: ThemePalette) -> Element<'a, Message> {
+    let is_touch = active_touch_density().is_touch();
+    let div_h = if is_touch { 24.0 } else { 14.0 };
+    let pad_x = if is_touch { 2 } else { 3 };
     container(
         container(space::vertical())
             .width(Length::Fixed(1.0))
-            .height(Length::Fixed(scale_px_round(14.0)))
+            .height(Length::Fixed(div_h))
             .style(move |_| flat_surface(p.border)),
     )
-    .padding([0, 3])
+    .padding([0, pad_x])
     .into()
 }
 
@@ -293,15 +328,16 @@ pub fn bubble_paste_blocks_button<'a, Message: Clone + 'a>(
     let badge = paste_blocks_badge_label(count);
     let btn_w = paste_blocks_button_width(count);
     let btn_h = bubble_icon_btn_h();
+    let is_touch = active_touch_density().is_touch();
     let chip = container(
         text(badge)
-            .size(scale_px(9.5))
+            .size(if is_touch { 12.0 } else { 9.5 })
             .line_height(1.0)
             .font(ui_font_semibold())
             .wrapping(text::Wrapping::None)
             .color(rgba(p.accent)),
     )
-    .padding(scale_pad([1, 4]))
+    .padding(if is_touch { [2, 5] } else { [1, 4] })
     .style(move |_| container::Style {
         background: Some(Background::Color(rgba_alpha(p.accent, 0.14))),
         border: Border {

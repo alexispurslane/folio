@@ -507,20 +507,30 @@ impl FolioApp {
         let scroll_body = column![
             metrics_band,
             kit::hairline_h(p.border),
-            container(target_section).padding([9, 10]),
-            kit::hairline_h(p.border),
             container(clock_section).padding([9, 10]),
+            kit::hairline_h(p.border),
+            container(target_section).padding([9, 10]),
         ]
         .width(Length::Fill);
 
+        let header_pad: [u16; 2] = if resp.touch_density.is_touch() {
+            [4, 10]
+        } else {
+            [8, 10]
+        };
+        let header_h_est = if resp.touch_density.is_touch() {
+            60.0
+        } else {
+            44.0
+        };
         let card = opaque(
             container(
                 column![
-                    container(header).padding([8, 10]),
+                    container(header).padding(header_pad),
                     kit::hairline_h(p.border),
                     container(iced::widget::scrollable(scroll_body).height(Length::Shrink))
                         .width(Length::Fill)
-                        .max_height((max_card_h - 44.0).max(100.0)),
+                        .max_height((max_card_h - header_h_est).max(100.0)),
                 ]
                 .width(Length::Fill),
             )

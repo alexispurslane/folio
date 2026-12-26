@@ -261,7 +261,7 @@ impl FolioApp {
                 });
             }
             self.sync_metadata_editors_for_doc(doc_id);
-            return self.focus_popup_input(METADATA_FIELD_TITLE_ID);
+            return self.focus_popup_input_for_pointer(METADATA_FIELD_TITLE_ID);
         }
 
         let seeded = doc_handle.read(|doc| self.infer_metadata_for_doc(doc, doc_id));
@@ -285,7 +285,7 @@ impl FolioApp {
         self.mark_document_dirty(doc_id);
         self.refresh_active_doc_map();
         self.sync_metadata_editors_for_doc(doc_id);
-        self.focus_popup_input(METADATA_FIELD_TITLE_ID)
+        self.focus_popup_input_for_pointer(METADATA_FIELD_TITLE_ID)
     }
 
     /// Opens the cursor-anchored confirmation popup before erasing targeted block(s) into a
@@ -431,7 +431,7 @@ impl FolioApp {
         self.mark_document_dirty(doc_id);
         self.refresh_active_doc_map();
         self.sync_metadata_editors_for_doc(doc_id);
-        self.focus_popup_input(METADATA_FIELD_TITLE_ID)
+        self.focus_popup_input_for_pointer(METADATA_FIELD_TITLE_ID)
     }
 
     /// Synchronizes `MetadataEditorsCache` for a single document, checking `(block.id, block.generation)`
@@ -537,6 +537,7 @@ impl FolioApp {
                 block_idx,
                 action: ed_action,
             } => {
+                let explicit_click = matches!(ed_action, text_editor::Action::Click(_));
                 self.apply_metadata_editor_action(
                     MetadataCardTarget {
                         pane_id,
@@ -547,6 +548,9 @@ impl FolioApp {
                     MultilineMetadataKind::Abstract,
                     ed_action,
                 );
+                if explicit_click && !self.should_auto_focus_chrome_input() {
+                    iced_winit::platform_ime::request_show_keyboard();
+                }
                 Task::none()
             }
             MetadataAction::ContactAction {
@@ -555,6 +559,7 @@ impl FolioApp {
                 block_idx,
                 action: ed_action,
             } => {
+                let explicit_click = matches!(ed_action, text_editor::Action::Click(_));
                 self.apply_metadata_editor_action(
                     MetadataCardTarget {
                         pane_id,
@@ -565,6 +570,9 @@ impl FolioApp {
                     MultilineMetadataKind::Contact,
                     ed_action,
                 );
+                if explicit_click && !self.should_auto_focus_chrome_input() {
+                    iced_winit::platform_ime::request_show_keyboard();
+                }
                 Task::none()
             }
             MetadataAction::RefreshInferred {

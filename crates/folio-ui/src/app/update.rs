@@ -899,7 +899,7 @@ impl FolioApp {
                     return self.focus_editor();
                 }
                 self.open_overlay(ActiveOverlay::FileMenu(FileMenuSubmenu::None));
-                Task::none()
+                self.blur_all_inputs()
             }
             Message::CloseFileMenu => {
                 self.overlay.close_file_menu();

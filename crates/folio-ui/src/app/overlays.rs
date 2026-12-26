@@ -383,12 +383,17 @@ impl FolioApp {
         col = col.push(selector);
 
         let resp = self.responsive_metrics();
-        let bottom_reserve = if resp.uses_bottom_bar() {
-            resp.titlebar_height()
+        let chrome_reserve = if resp.uses_bottom_bar() {
+            resp.titlebar_height() + self.phone_top_strip_height()
         } else {
             0.0
         };
-        let max_sheet_h = resp.clamp_popover_height(620.0, 24.0 + bottom_reserve);
+        let ideal_max_h = if resp.touch_density.is_touch() {
+            760.0
+        } else {
+            620.0
+        };
+        let max_sheet_h = resp.clamp_popover_height(ideal_max_h, 24.0 + chrome_reserve);
         view_block_sheet_card(col.into(), picker_w, max_sheet_h, p)
     }
 
@@ -677,12 +682,17 @@ impl FolioApp {
             );
         }
 
-        let bottom_reserve = if resp.uses_bottom_bar() {
-            resp.titlebar_height()
+        let chrome_reserve = if resp.uses_bottom_bar() {
+            resp.titlebar_height() + self.phone_top_strip_height()
         } else {
             0.0
         };
-        let max_menu_h = resp.clamp_popover_height(620.0, 24.0 + bottom_reserve);
+        let ideal_max_h = if resp.touch_density.is_touch() {
+            760.0
+        } else {
+            620.0
+        };
+        let max_menu_h = resp.clamp_popover_height(ideal_max_h, 24.0 + chrome_reserve);
         let primary_card = view_block_sheet_card(col.into(), menu_w, max_menu_h, p);
 
         let Some(sub_kind) = menu.open_submenu else {

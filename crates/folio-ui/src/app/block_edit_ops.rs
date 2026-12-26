@@ -324,7 +324,7 @@ impl FolioApp {
             selected,
             clipboard_text: None,
         }));
-        let focus = self.focus_popup_input(INSERT_PICKER_SEARCH_ID);
+        let focus = self.focus_popup_input_for_pointer(INSERT_PICKER_SEARCH_ID);
         if is_insert && crate::platform::supports_silent_clipboard_probe() {
             Task::batch([focus, clipboard::read().map(Message::InsertPickerClipboardLoaded)])
         } else {
@@ -608,7 +608,7 @@ impl FolioApp {
         });
         if block_type == BlockType::DocumentMetadata {
             self.sync_metadata_abstract_editors();
-            let title_focus = self.focus_popup_input(super::METADATA_FIELD_TITLE_ID);
+            let title_focus = self.focus_popup_input_for_pointer(super::METADATA_FIELD_TITLE_ID);
             return Task::batch([edit_task, title_focus]);
         }
         Task::batch([focus_task, edit_task])
@@ -628,16 +628,6 @@ impl FolioApp {
             tab.session.clear_selection();
         });
         Task::batch([focus_task, edit_task])
-    }
-
-    /// Focuses a popover filter input on desktop pointers, while leaving it unfocused on touch
-    /// screens and mobile targets so the soft keyboard does not cover newly opened popovers.
-    pub(super) fn focus_popup_input_for_pointer(&mut self, id: &'static str) -> Task<Message> {
-        if self.input.last_input_was_touch || crate::platform::uses_virtual_ime() {
-            Task::none()
-        } else {
-            self.focus_popup_input(id)
-        }
     }
 
     fn handle_block_gripper_press(

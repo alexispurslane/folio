@@ -374,7 +374,7 @@ impl FolioApp {
             0.0
         };
         let top_h = if resp.uses_bottom_bar() {
-            0.0
+            self.phone_top_strip_height()
         } else {
             resp.titlebar_height()
         } + if self.workspace.pane_count() > 1 {
@@ -642,7 +642,7 @@ impl FolioApp {
                     .and_then(|info| info.formats.link_url)
                     .unwrap_or_default();
                 self.open_overlay(ActiveOverlay::SelectionLinkEditor { url: existing });
-                self.focus_popup_input(SELECTION_LINK_INPUT_ID)
+                self.focus_popup_input_for_pointer(SELECTION_LINK_INPUT_ID)
             }
             SelectionFormatAction::LinkUrlChanged(url) => {
                 if let ActiveOverlay::SelectionLinkEditor { url: current } = &mut self.overlay {
@@ -852,9 +852,16 @@ impl FolioApp {
             (0, 0.0, kit::BubbleClipboardPaste::None)
         };
         let show_formatting = info.inline_formatting_allowed && !info.read_only;
+        let compact_phone_fmt = self.responsive_metrics().is_phone_layout();
         let fixed_clip_icons = usize::from(show_clipboard) + usize::from(show_cut);
         let (fmt_icons, divider_count) = if show_formatting {
-            (5usize, usize::from(show_clipboard) + 1)
+            let count = if compact_phone_fmt { 3usize } else { 5usize };
+            let dividers = if compact_phone_fmt {
+                usize::from(show_clipboard)
+            } else {
+                usize::from(show_clipboard) + 1
+            };
+            (count, dividers)
         } else {
             (0, 0)
         };
@@ -863,7 +870,7 @@ impl FolioApp {
         let gaps = item_count.saturating_sub(1) as f32 * 2.0;
         let ideal_w = (fixed_icons as f32 * btn_w
             + paste_w
-            + divider_count as f32 * 7.0
+            + divider_count as f32 * kit::bubble_divider_width()
             + gaps
             + kit::floating_bubble_horizontal_chrome())
         .ceil();
@@ -882,6 +889,7 @@ impl FolioApp {
             view_selection_toolbar_buttons(
                 clipboard,
                 show_formatting.then_some(&info.formats),
+                compact_phone_fmt,
                 link_btn,
                 p,
             ),
@@ -893,6 +901,7 @@ impl FolioApp {
 fn view_selection_toolbar_buttons<'a>(
     clipboard: kit::BubbleClipboardGroup<Message>,
     formats: Option<&ActiveInlineFormats>,
+    compact_phone_fmt: bool,
     link_btn: Element<'a, Message>,
     p: crate::theme::ThemePalette,
 ) -> Element<'a, Message> {
@@ -923,6 +932,15 @@ fn view_selection_toolbar_buttons<'a>(
         Message::SelectionFormat(SelectionFormatAction::Toggle(InlineFormatKind::Italic)),
         p,
     );
+    let strip = if has_clipboard {
+        strip.push(kit::bubble_divider(p))
+    } else {
+        strip
+    };
+    let strip = strip.push(bold_btn).push(italic_btn);
+    if compact_phone_fmt {
+        return strip.push(link_btn).into();
+    }
     let is_underlined = formats.is_underline();
     let underline_btn = kit::bubble_icon_button(
         SELECTION_UNDERLINE_BUTTON_ID,
@@ -945,14 +963,7 @@ fn view_selection_toolbar_buttons<'a>(
         )),
         p,
     );
-    let strip = if has_clipboard {
-        strip.push(kit::bubble_divider(p))
-    } else {
-        strip
-    };
     strip
-        .push(bold_btn)
-        .push(italic_btn)
         .push(underline_btn)
         .push(strike_btn)
         .push(kit::bubble_divider(p))

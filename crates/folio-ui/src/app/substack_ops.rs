@@ -492,7 +492,7 @@ impl FolioApp {
                 let _ = self.ensure_wizard_extension_materialized();
                 Task::none()
             }
-            SubstackWizardStep::Connect => self.focus_chrome_input(SUBSTACK_URL_INPUT_ID),
+            SubstackWizardStep::Connect => self.focus_chrome_input_for_pointer(SUBSTACK_URL_INPUT_ID),
         }
     }
 
@@ -699,7 +699,7 @@ impl FolioApp {
                 let clean = raw.strip_prefix("protocol error: ").unwrap_or(&raw);
                 self.substack_ui.status_message = Some(clean.to_owned());
                 self.substack_ui.status_is_error = true;
-                self.focus_chrome_input(SUBSTACK_URL_INPUT_ID)
+                self.focus_chrome_input_for_pointer(SUBSTACK_URL_INPUT_ID)
             }
         }
     }

@@ -164,6 +164,88 @@ impl FolioApp {
         self.input.last_input_was_touch || cfg!(any(target_os = "android", target_os = "ios"))
     }
 
+    /// Clears both editor focus tracking and every focused Iced widget so mobile hosts
+    /// transition IME to `Disabled` and dismiss any open soft keyboard cleanly.
+    pub(super) fn blur_all_inputs(&mut self) -> Task<Message> {
+        struct UnfocusAllOp;
+        impl<T> iced::advanced::widget::Operation<T> for UnfocusAllOp {
+            fn traverse(
+                &mut self,
+                operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation<T>),
+            ) {
+                operate(self);
+            }
+            fn focusable(
+                &mut self,
+                _id: Option<&Id>,
+                _bounds: iced::Rectangle,
+                state: &mut dyn iced::advanced::widget::operation::Focusable,
+            ) {
+                if state.is_focused() {
+                    state.unfocus();
+                }
+            }
+        }
+        self.input
+            .focused_editor_pane
+            .store(0, std::sync::atomic::Ordering::Release);
+        iced::advanced::widget::operate(UnfocusAllOp)
+    }
+
+    /// Returns `true` when opening a panel, search bar, or modal should auto-focus its text
+    /// input (desktop pointer sessions only; mobile/touch waits for an explicit tap).
+    #[must_use]
+    pub(super) fn should_auto_focus_chrome_input(&self) -> bool {
+        !(self.is_touch_input_active() || crate::platform::uses_virtual_ime())
+    }
+
+    /// Transfers keyboard focus to chrome text input `id` on desktop pointers, or blurs inputs on
+    /// touch/mobile so opening a panel never auto-summons the soft keyboard.
+    pub(super) fn focus_chrome_input_for_pointer(&mut self, id: &'static str) -> Task<Message> {
+        self.dismiss_pane_popups();
+        self.focus_popup_input_for_pointer(id)
+    }
+
+    /// Focuses popup text input `id` on desktop pointers, or blurs inputs on touch/mobile so the
+    /// soft keyboard never covers newly opened popovers or sheets.
+    pub(super) fn focus_popup_input_for_pointer(&mut self, id: &'static str) -> Task<Message> {
+        if self.should_auto_focus_chrome_input() {
+            self.focus_popup_input(id)
+        } else {
+            self.blur_all_inputs()
+        }
+    }
+
+    /// Returns `true` when Settings is drilled into a detail page in compact phone navigation.
+    #[must_use]
+    pub fn is_settings_compact_detail_open(&self) -> bool {
+        self.overlay.is_settings_compact_detail_open()
+    }
+
+    /// Returns `true` when a left or right sidebar is currently open in `OverlaySheet` mode.
+    #[must_use]
+    pub fn has_open_overlay_sidebar(&self) -> bool {
+        let resp = self.responsive_metrics();
+        (self.settings.panels.outline_open
+            && resp.left_sidebar_placement == SidebarPlacement::OverlaySheet)
+            || (self.settings.panels.right_panel_open
+                && resp.right_sidebar_placement == SidebarPlacement::OverlaySheet)
+    }
+
+    /// Returns the height (logical px) of the slim phone top title/tab bar (`0.0` on desktop).
+    #[must_use]
+    pub fn phone_top_strip_height(&self) -> f32 {
+        if !self.responsive_metrics().uses_bottom_bar() {
+            return 0.0;
+        }
+        let multi_tab = self
+            .workspace
+            .focused_leaf()
+            .is_some_and(|(_, tabs, _)| tabs.len() > 1)
+            || !self.workspace.is_single_pane();
+        if multi_tab { 52.0 } else { 36.0 }
+    }
+
     /// Returns bottom clearance (logical px) for bottom-anchored popovers (`SessionTimer`, `Update`).
     #[must_use]
     pub(super) fn bottom_popover_clearance(&self) -> f32 {
@@ -225,6 +307,7 @@ impl FolioApp {
             .unwrap_or(crate::workspace::PaneRect::FULL);
 
         let top_h = resp.titlebar_height()
+            + self.phone_top_strip_height()
             + if pane_count > 1.0 {
                 crate::PANE_HEADER_SLOT_HEIGHT_PX
             } else {

@@ -949,25 +949,64 @@ fn regression_selection_toolbar_subtracts_safe_insets_from_canvas_origin_so_it_n
     app.drain_worker_events_sync();
 
     let pid = app.workspace.focused_pane;
+    let resp = app.responsive_metrics();
+    let top_strip_h = app.phone_top_strip_height();
     let frame = app
-        .render_pane_frame(pid, vp.width, vp.height - safe.top - safe.bottom - 44.0)
+        .render_pane_frame(
+            pid,
+            vp.width,
+            vp.height - safe.top - safe.bottom - resp.titlebar_height() - top_strip_h,
+        )
         .expect("frame");
-    let local_sel_y = frame
-        .selection_viewport_rect
-        .expect("selection rect")
-        .y;
-    // Phone viewport (402x874) places the primary chrome bar at the bottom, so the pane starts
-    // directly at safe.top with no top titlebar above it.
-    let sel_window_y = safe.top + folio_ui::PANE_HEADER_SLOT_HEIGHT_PX + local_sel_y;
+    let local_sel_rect = frame.selection_viewport_rect.expect("selection rect");
+    let sel_top_win = safe.top
+        + top_strip_h
+        + folio_ui::PANE_HEADER_SLOT_HEIGHT_PX
+        + local_sel_rect.y;
+    let sel_bot_win = sel_top_win + local_sel_rect.height;
+
+    // 1. On Block 0 near the top edge, the 56 dp touch Bubble C does not fit between the slim
+    //    top strip and Block 0, so it flips cleanly BELOW Block 0 without overlapping text or top chrome.
+    {
+        let mut sim = Simulator::with_size(iced::Settings::default(), vp, app.view());
+        let tb = sim
+            .find(selector::id(SELECTION_TOOLBAR_ID))
+            .expect("selection toolbar must render with active safe insets")
+            .bounds();
+        assert!(
+            tb.y >= sel_bot_win + 4.0 && tb.y + tb.height <= vp.height - safe.bottom,
+            "Block 0 touch Bubble C must flip cleanly below text ({sel_bot_win}) without covering it; got {tb:?}"
+        );
+    }
+
+    // 2. On Block 1 lower down the canvas, Bubble C fits ABOVE Block 1 without double-counting
+    //    `safe_insets.top` (never sliding down over the selected text).
+    app.set_active_cursor_and_mark(DocPos::new(1, 6), Some(DocPos::new(1, 0))); // "Second"
+    {
+        let mut sim = Simulator::with_size(iced::Settings::default(), vp, app.view());
+        let _ = sim.snapshot(&iced::Theme::Light);
+    }
+    app.drain_worker_events_sync();
+    let frame2 = app
+        .render_pane_frame(
+            pid,
+            vp.width,
+            vp.height - safe.top - safe.bottom - resp.titlebar_height() - top_strip_h,
+        )
+        .expect("frame 2");
+    let sel2_top_win = safe.top
+        + top_strip_h
+        + folio_ui::PANE_HEADER_SLOT_HEIGHT_PX
+        + frame2.selection_viewport_rect.expect("sel2 rect").y;
     let mut sim = Simulator::with_size(iced::Settings::default(), vp, app.view());
-    let tb = sim
+    let tb2 = sim
         .find(selector::id(SELECTION_TOOLBAR_ID))
-        .expect("selection toolbar must render with active safe insets")
+        .expect("selection toolbar on Block 1")
         .bounds();
     assert!(
-        tb.y >= safe.top && tb.y + tb.height <= sel_window_y - 4.0,
-        "selection toolbar must sit between safe.top ({}) and Block 0 text ({sel_window_y}) without double-counting safe_insets.top; got {tb:?}",
-        safe.top
+        tb2.y >= safe.top + top_strip_h && tb2.y + tb2.height <= sel2_top_win - 4.0,
+        "Block 1 Bubble C must sit between slim top strip ({}) and Block 1 text ({sel2_top_win}) without double-counting safe.top; got {tb2:?}",
+        safe.top + top_strip_h
     );
 }
 

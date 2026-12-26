@@ -44,6 +44,7 @@ typedef struct FolioIosHostVtable {
         const char *auth_url_utf8,
         const char *redirect_prefix_utf8
     );
+    void (*request_show_keyboard)(void);
 } FolioIosHostVtable;
 
 /// Rust entry points exported by `crates/folio-ui/src/ios_shell.rs`.

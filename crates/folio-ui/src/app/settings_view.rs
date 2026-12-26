@@ -178,7 +178,7 @@ impl FolioApp {
                     compact_detail_open: false,
                 });
                 self.ensure_font_preview_fresh();
-                Task::none()
+                self.blur_all_inputs()
             }
             Message::SelectSettingsTab(tab) => {
                 self.chrome.settings_tab = tab;
@@ -186,7 +186,7 @@ impl FolioApp {
                 if tab == SettingsTab::Typography {
                     self.ensure_font_preview_fresh();
                 }
-                Task::none()
+                self.blur_all_inputs()
             }
             Message::OpenSettingsTab(tab) => {
                 self.chrome.settings_tab = tab;
@@ -196,7 +196,7 @@ impl FolioApp {
                 if tab == SettingsTab::Typography {
                     self.ensure_font_preview_fresh();
                 }
-                Task::none()
+                self.blur_all_inputs()
             }
             Message::SettingsNavigateBack => {
                 self.overlay.set_settings_compact_detail_open(false);
@@ -357,7 +357,11 @@ impl FolioApp {
             .align_y(Alignment::Center);
 
             let detail_header = container(stack![title_layer, controls_layer])
-                .height(Length::Fixed(48.0))
+                .height(Length::Fixed(if resp.touch_density.is_touch() {
+                    resp.titlebar_height()
+                } else {
+                    48.0
+                }))
                 .width(Length::Fill);
 
             let page_body = self.view_settings_tab_body(self.chrome.settings_tab);
@@ -372,91 +376,7 @@ impl FolioApp {
                 .height(Length::Fill)
                 .into()
         } else {
-            let short_h = resp.is_short_height();
-            let header_h = if short_h { 42.0 } else { 48.0 };
-            let root_header = container(
-                row![
-                    text("Settings")
-                        .size(15.5)
-                        .font(kit::ui_font_semibold())
-                        .color(kit::rgba(p.ink)),
-                    space::horizontal(),
-                    close_btn,
-                ]
-                .align_y(Alignment::Center),
-            )
-            .height(Length::Fixed(header_h))
-            .width(Length::Fill)
-            .padding(Padding::from([0.0, 14.0]))
-            .align_y(Alignment::Center);
-
-            let mut list_col = column![]
-                .spacing(if short_h { 2 } else { 4 })
-                .padding(if short_h { [8, 12] } else { [12, 12] })
-                .width(Length::Fill);
-            for (tab, id_str, icon_bytes, label, subtitle) in SETTINGS_NAV_TABS {
-                let text_col: Element<'_, Message> = if short_h {
-                    row![
-                        text(label)
-                            .size(13.5)
-                            .font(kit::ui_font_semibold())
-                            .color(kit::rgba(p.ink)),
-                        text(subtitle)
-                            .size(11.5)
-                            .color(kit::rgba(p.muted_ink)),
-                    ]
-                    .spacing(10)
-                    .align_y(Alignment::Center)
-                    .width(Length::Fill)
-                    .into()
-                } else {
-                    column![
-                        text(label)
-                            .size(14.0)
-                            .font(kit::ui_font_semibold())
-                            .color(kit::rgba(p.ink)),
-                        text(subtitle)
-                            .size(11.5)
-                            .color(kit::rgba(p.muted_ink)),
-                    ]
-                    .spacing(2)
-                    .width(Length::Fill)
-                    .into()
-                };
-                let row_btn = button(
-                    row![
-                        icons::icon_svg(
-                            icon_bytes,
-                            if short_h { 16.0 } else { 18.0 },
-                            kit::rgba(p.muted_ink),
-                        ),
-                        text_col,
-                        icons::icon_svg(icons::CHEVRON_RIGHT_SVG, 15.0, kit::rgba(p.muted_ink)),
-                    ]
-                    .spacing(12)
-                    .align_y(Alignment::Center)
-                    .width(Length::Fill),
-                )
-                .width(Length::Fill)
-                .padding(if short_h { [8, 12] } else { [12, 14] })
-                .style(move |_, status| kit::menu_row_style(status, p))
-                .on_press(Message::SelectSettingsTab(tab));
-
-                list_col = list_col.push(
-                    container(row_btn)
-                        .id(Id::new(id_str))
-                        .width(Length::Fill),
-                );
-            }
-
-            let list_scroller = kinetic_scrollable(list_col)
-                .width(Length::Fill)
-                .height(Length::Fill);
-
-            column![root_header, kit::hairline_h(p.border), list_scroller]
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
+            self.view_settings_compact_root_list(close_btn)
         };
 
         let surface = container(screen)
@@ -466,6 +386,116 @@ impl FolioApp {
             .style(move |_| kit::flat_surface(p.paper));
 
         crate::motion_widgets::touch_opaque(surface)
+    }
+
+    fn view_settings_compact_root_list<'a>(
+        &'a self,
+        close_btn: Element<'a, Message>,
+    ) -> Element<'a, Message> {
+        let p = self.active_theme().palette();
+        let resp = self.responsive_metrics();
+        let short_h = resp.is_short_height();
+        let header_h = if resp.touch_density.is_touch() {
+            resp.titlebar_height()
+        } else if short_h {
+            42.0
+        } else {
+            48.0
+        };
+        let root_header = container(
+            row![
+                text("Settings")
+                    .size(15.5)
+                    .font(kit::ui_font_semibold())
+                    .color(kit::rgba(p.ink)),
+                space::horizontal(),
+                close_btn,
+            ]
+            .align_y(Alignment::Center),
+        )
+        .height(Length::Fixed(header_h))
+        .width(Length::Fill)
+        .padding(Padding::from([0.0, 14.0]))
+        .align_y(Alignment::Center);
+
+        let mut list_col = column![]
+            .spacing(if short_h { 2 } else { 4 })
+            .padding(if short_h { [8, 12] } else { [12, 12] })
+            .width(Length::Fill);
+        for (tab, id_str, icon_bytes, label, subtitle) in SETTINGS_NAV_TABS {
+            let text_col: Element<'_, Message> = if short_h {
+                row![
+                    text(label)
+                        .size(13.5)
+                        .font(kit::ui_font_semibold())
+                        .color(kit::rgba(p.ink)),
+                    text(subtitle)
+                        .size(11.5)
+                        .color(kit::rgba(p.muted_ink)),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .width(Length::Fill)
+                .into()
+            } else {
+                column![
+                    text(label)
+                        .size(14.0)
+                        .font(kit::ui_font_semibold())
+                        .color(kit::rgba(p.ink)),
+                    text(subtitle)
+                        .size(11.5)
+                        .color(kit::rgba(p.muted_ink)),
+                ]
+                .spacing(2)
+                .width(Length::Fill)
+                .into()
+            };
+            let row_pad: [u16; 2] = if resp.touch_density.is_touch() {
+                [12, 14]
+            } else if short_h {
+                [8, 12]
+            } else {
+                [12, 14]
+            };
+            let row_btn = button(
+                row![
+                    icons::icon_svg(
+                        icon_bytes,
+                        if short_h && !resp.touch_density.is_touch() {
+                            16.0
+                        } else {
+                            18.0
+                        },
+                        kit::rgba(p.muted_ink),
+                    ),
+                    text_col,
+                    icons::icon_svg(icons::CHEVRON_RIGHT_SVG, 15.0, kit::rgba(p.muted_ink)),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .padding(row_pad)
+            .style(move |_, status| kit::menu_row_style(status, p))
+            .on_press(Message::SelectSettingsTab(tab));
+
+            list_col = list_col.push(
+                container(row_btn)
+                    .id(Id::new(id_str))
+                    .width(Length::Fill),
+            );
+        }
+
+        let list_scroller = kinetic_scrollable(list_col)
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        column![root_header, kit::hairline_h(p.border), list_scroller]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
     }
 
     fn view_settings_sidebar(&self) -> Element<'_, Message> {
@@ -612,7 +642,15 @@ impl FolioApp {
             p,
         );
 
-        let controls_inner: Element<'_, Message> = if stack_controls {
+        let controls_inner: Element<'_, Message> = if resp.is_phone_width() {
+            column![
+                container(family_field).width(Length::Fill),
+                container(size_field).width(Length::Fill),
+                container(lh_field).width(Length::Fill),
+            ]
+            .spacing(10)
+            .into()
+        } else if stack_controls {
             column![
                 container(family_field).width(Length::Fill),
                 row![
@@ -816,8 +854,7 @@ impl FolioApp {
                     "Typewriter scroll (keep active line centered)",
                     Message::SetTypewriter,
                     p,
-                )
-                .into(),
+                ),
                 kit::with_id(
                     "settings-show-status-bar",
                     kit::checkbox_option(

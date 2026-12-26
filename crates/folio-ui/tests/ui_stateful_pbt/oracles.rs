@@ -300,7 +300,7 @@ fn assert_safe_insets_invariants(app: &FolioApp, ctx: &StepCheckCtx<'_, '_>) {
     }
 }
 
-/// Independent oracle checking DPI-driven touch chrome scale and scaled titlebar height.
+/// Independent oracle checking Android 48 dp touch-density projection and bar height.
 fn assert_touch_scale_invariants(app: &FolioApp, ctx: &StepCheckCtx<'_, '_>) {
     let scale = app.display_scale_factor();
     assert!(
@@ -315,22 +315,29 @@ fn assert_touch_scale_invariants(app: &FolioApp, ctx: &StepCheckCtx<'_, '_>) {
     let eff_h = (sz.height - safe.vertical_total()).max(220.0);
     let is_phone = eff_w < 480.0 || eff_h < 520.0;
     let is_touch_chrome = is_phone || app.is_touch_input_active();
-    let expected_touch_scale = if !is_touch_chrome || scale <= 1.0 {
-        1.0
+    let expected_density = if is_touch_chrome {
+        folio_ui::ChromeTouchDensity::Touch {
+            min_target_dp: 48.0,
+            dense_slot_w_dp: if eff_w < 360.0 { 44.0 } else { 48.0 },
+        }
     } else {
-        (1.0 + 0.12 * (scale - 1.0)).clamp(1.0, 1.25)
+        folio_ui::ChromeTouchDensity::Desktop
     };
     let resp = app.responsive_metrics();
-    assert!(
-        (resp.touch_scale - expected_touch_scale).abs() < 1e-5,
-        "step {} ({:?}): responsive_metrics().touch_scale={} != expected {expected_touch_scale} (eff={eff_w}x{eff_h}, touch={}, scale={scale})",
+    assert_eq!(
+        resp.touch_density, expected_density,
+        "step {} ({:?}): responsive_metrics().touch_density != expected (eff={eff_w}x{eff_h}, touch={})",
         ctx.step_idx,
         ctx.action,
-        resp.touch_scale,
         app.is_touch_input_active()
     );
-    let base_bar_h = if eff_w < 680.0 || is_phone { 44.0 } else { 40.0 };
-    let expected_bar_h = (base_bar_h * expected_touch_scale).round();
+    let expected_bar_h = if is_touch_chrome {
+        56.0
+    } else if eff_w < 680.0 {
+        44.0
+    } else {
+        40.0
+    };
     assert!(
         (resp.titlebar_height() - expected_bar_h).abs() < 0.01,
         "step {} ({:?}): titlebar_height()={} != expected {expected_bar_h}",

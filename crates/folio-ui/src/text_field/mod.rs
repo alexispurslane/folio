@@ -230,7 +230,7 @@ pub struct FolioTextInput<'a, Message> {
     size: Pixels,
     padding: Padding,
     width: Length,
-    touch_scale: f32,
+    touch_density: crate::responsive::ChromeTouchDensity,
     security: FieldSecurity,
     frame: FieldFrame,
     on_input: Option<Box<dyn Fn(String) -> Message + 'a>>,
@@ -242,15 +242,17 @@ pub struct FolioTextInput<'a, Message> {
 impl<'a, Message: Clone + 'a> FolioTextInput<'a, Message> {
     /// Creates a new [`FolioTextInput`] with Folio defaults (`12.5 px`, `[6, 9]` padding, fill width).
     pub fn new(placeholder: &'a str, value: &'a str, palette: ThemePalette) -> Self {
+        let touch_density = kit::active_touch_density();
+        let is_touch = touch_density.is_touch();
         Self {
             id: None,
             placeholder,
             value: FieldBuffer::new(value),
             palette,
-            size: Pixels(kit::scale_px(12.5)),
-            padding: Padding::from(kit::scale_pad([6, 9])),
+            size: Pixels(if is_touch { 15.0 } else { 12.5 }),
+            padding: Padding::from(if is_touch { [13, 12] } else { [6, 9] }),
             width: Length::Fill,
-            touch_scale: kit::active_touch_scale(),
+            touch_density,
             security: FieldSecurity::Plain,
             frame: FieldFrame::Bordered,
             on_input: None,
@@ -287,15 +289,18 @@ impl<'a, Message: Clone + 'a> FolioTextInput<'a, Message> {
     /// Sets the font size in logical pixels (default `12.5`, touch-scaled internally by `kit`).
     pub fn size(mut self, size: impl Into<Pixels>) -> Self {
         let base = size.into().0;
-        self.size = Pixels(if (self.touch_scale - 1.0).abs() < 1e-4 { base } else { base * self.touch_scale });
+        self.size = Pixels(if self.touch_density.is_touch() { (base * 1.2).round().max(15.0) } else { base });
         self
     }
 
     /// Sets the inner padding around the text area (default `[6, 9]`, touch-scaled internally by `kit`).
     pub fn padding(mut self, padding: impl Into<Padding>) -> Self {
         let p = padding.into();
-        let s = self.touch_scale;
-        self.padding = if (s - 1.0).abs() < 1e-4 { p } else { Padding { top: (p.top * s).round(), right: (p.right * s).round(), bottom: (p.bottom * s).round(), left: (p.left * s).round() } };
+        self.padding = if self.touch_density.is_touch() {
+            Padding { top: p.top.max(12.0), right: p.right.max(10.0), bottom: p.bottom.max(12.0), left: p.left.max(10.0) }
+        } else {
+            p
+        };
         self
     }
 
@@ -1244,9 +1249,16 @@ impl<'a, Message: Clone + 'a> Widget<Message, iced::Theme, iced::Renderer>
             0.0
         };
 
-        let text_node =
-            layout::Node::new(text_size).move_to(Point::new(padding.left, padding.top));
-        layout::Node::with_children(text_size.expand(padding), vec![text_node])
+        let raw_size = text_size.expand(padding);
+        let min_h = self.touch_density.min_target_dp().unwrap_or(0.0);
+        let total_h = raw_size.height.max(min_h).min(limits.max().height);
+        let y_off = if total_h > raw_size.height {
+            ((total_h - text_size.height) * 0.5).max(0.0)
+        } else {
+            padding.top
+        };
+        let text_node = layout::Node::new(text_size).move_to(Point::new(padding.left, y_off));
+        layout::Node::with_children(Size::new(raw_size.width, total_h), vec![text_node])
     }
 
     fn draw(
@@ -1418,7 +1430,7 @@ impl<'a, Message: Clone + 'a> Widget<Message, iced::Theme, iced::Renderer>
             palette: self.palette,
             security: self.security,
             text_size: self.size,
-            touch_scale: self.touch_scale,
+            touch_density: self.touch_density,
             on_input: self.on_input.as_deref(),
             on_paste: self.on_paste.as_deref(),
             clock: self.clock.as_deref(),

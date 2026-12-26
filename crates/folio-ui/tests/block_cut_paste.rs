@@ -885,9 +885,13 @@ fn focused_single_block_bubble_adapts_strictly_to_clipboard_kind_and_block_type(
             .find(selector::id(ACTIVE_BLOCK_HANDLE_PILL_ID))
             .expect("focused single-block bubble")
             .bounds();
+        let expected_h = folio_ui::kit::with_touch_density(
+            app.responsive_metrics().touch_density,
+            folio_ui::kit::floating_bubble_height,
+        );
         assert!(
-            (bubble.height - FLOATING_BUBBLE_HEIGHT_PX).abs() <= 2.0,
-            "Bubble A must share FLOATING_BUBBLE_HEIGHT_PX, got {bubble:?}"
+            (bubble.height - expected_h).abs() <= 2.0,
+            "Bubble A must share floating_bubble_height ({expected_h}), got {bubble:?}"
         );
         let grip = sim.find(selector::id("block-drag-gripper")).expect("gripper").bounds();
         let copy = sim.find(selector::id(BLOCK_BUBBLE_COPY_ID)).expect("Copy").bounds();
@@ -1123,9 +1127,13 @@ fn multi_block_and_text_selection_bubbles_share_kit_component_and_block_actions(
             .bounds()
             .height
     };
+    let expected_h = folio_ui::kit::with_touch_density(
+        app.responsive_metrics().touch_density,
+        folio_ui::kit::floating_bubble_height,
+    );
     assert!(
-        (text_bubble_h - FLOATING_BUBBLE_HEIGHT_PX).abs() <= 2.0,
-        "text selection bubble height must match FLOATING_BUBBLE_HEIGHT_PX ({FLOATING_BUBBLE_HEIGHT_PX}), got {text_bubble_h}"
+        (text_bubble_h - expected_h).abs() <= 2.0,
+        "text selection bubble height must match floating_bubble_height ({expected_h}), got {text_bubble_h}"
     );
 
     // Drag across all of blocks 0 and 1 so the floating multi-block bubble appears directly.
@@ -1279,7 +1287,8 @@ fn text_selection_bubble_hides_paste_for_empty_and_blocks_and_is_copy_only_on_bi
         });
     let _ = app.pump_focused_pane_frame(vp.width, vp.height);
 
-    // 1. Empty clipboard on prose selection -> Copy, Cut, B/I/U/S, Link visible; Paste HIDDEN.
+    // 1. Empty clipboard on prose selection on phone -> Copy, Cut, B, I, Link visible;
+    //    Paste, Underline, and Strikethrough hidden so all buttons fit at 48x48 dp.
     app.set_active_cursor_and_mark(DocPos::new(0, 14), Some(DocPos::new(0, 6)));
     let _ = app.pump_focused_pane_frame(vp.width, vp.height);
     {
@@ -1289,8 +1298,8 @@ fn text_selection_bubble_hides_paste_for_empty_and_blocks_and_is_copy_only_on_bi
         assert!(sim.find(selector::id(SELECTION_PASTE_BUTTON_ID)).is_err());
         assert!(sim.find(selector::id(SELECTION_BOLD_BUTTON_ID)).is_ok());
         assert!(sim.find(selector::id(SELECTION_ITALIC_BUTTON_ID)).is_ok());
-        assert!(sim.find(selector::id(SELECTION_UNDERLINE_BUTTON_ID)).is_ok());
-        assert!(sim.find(selector::id(SELECTION_STRIKE_BUTTON_ID)).is_ok());
+        assert!(sim.find(selector::id(SELECTION_UNDERLINE_BUTTON_ID)).is_err());
+        assert!(sim.find(selector::id(SELECTION_STRIKE_BUTTON_ID)).is_err());
         assert!(sim.find(selector::id(SELECTION_LINK_BUTTON_ID)).is_ok());
     }
 
@@ -2141,11 +2150,16 @@ fn sole_metadata_bubble_omits_copy_cut_and_shows_only_paste_blocks_when_blocks_c
             .find(selector::id(ACTIVE_BLOCK_HANDLE_PILL_ID))
             .expect("Bubble A on sole DocumentMetadata")
             .bounds();
-        let expected_w = block_action_bubble_size(BlockBubbleFootprint {
-            has_copy_cut: false,
-            paste: BlockBubblePasteFootprint::None,
-        })
-        .width;
+        let expected_w = folio_ui::kit::with_touch_density(
+            app.responsive_metrics().touch_density,
+            || {
+                block_action_bubble_size(BlockBubbleFootprint {
+                    has_copy_cut: false,
+                    paste: BlockBubblePasteFootprint::None,
+                })
+                .width
+            },
+        );
         assert!(
             (pill.width - expected_w).abs() <= 2.0,
             "sole metadata Bubble A width ({}) must match 2-divider footprint ({expected_w}) with no double divider",

@@ -253,7 +253,7 @@ impl FolioApp {
             scroll_y: 0.0,
             cached_matches,
         }));
-        self.focus_popup_input(UNICODE_PICKER_SEARCH_ID)
+        self.focus_popup_input_for_pointer(UNICODE_PICKER_SEARCH_ID)
     }
 
     fn close_unicode_picker(&mut self) -> Task<Message> {

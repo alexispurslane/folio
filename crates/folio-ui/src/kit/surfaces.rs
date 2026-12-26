@@ -1,7 +1,7 @@
 //! Surface styles, hairline dividers, semantic badges, and multi-topic form sections.
 
 use super::{
-    is_dark_palette, rgba, rgba_alpha, scale_pad, scale_px, scale_px_round, ui_font_mono_bold,
+    active_touch_density, is_dark_palette, rgba, rgba_alpha, touch_pad, ui_font_mono_bold,
     ui_font_semibold,
 };
 use crate::theme::ThemePalette;
@@ -235,7 +235,7 @@ pub fn keycap_badge<'a, Message: 'a>(
 // Semantic badges & status indicators
 // =========================================================================
 
-/// Fixed 36 px (scaled) rounded leading badge box shared by block pickers and `PopoverDropdown` rows.
+/// Rounded leading badge box shared by block pickers and `PopoverDropdown` rows.
 pub fn picker_badge_box<'a, Message: 'a>(
     badge: &str,
     highlighted: bool,
@@ -244,16 +244,17 @@ pub fn picker_badge_box<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     let badge_bg = if highlighted { p.selection } else { p.chrome_bg };
     let fg = badge_color.unwrap_or(if highlighted { p.accent } else { p.muted_ink });
-    let w = scale_px_round(36.0);
+    let is_touch = active_touch_density().is_touch();
+    let w = if is_touch { 44.0 } else { 36.0 };
     container(
         text(badge.to_owned())
-            .size(scale_px(10.0))
+            .size(if is_touch { 12.0 } else { 10.0 })
             .wrapping(text::Wrapping::None)
             .color(rgba(fg)),
     )
     .width(Length::Fixed(w))
     .center_x(Length::Fixed(w))
-    .padding(scale_pad([2, 3]))
+    .padding(touch_pad([2, 3]))
     .style(move |_| rounded_surface(badge_bg, 4.0.into()))
     .into()
 }
@@ -304,13 +305,14 @@ pub fn count_badge<'a, Message: 'a>(
     border: Option<[f32; 4]>,
 ) -> Element<'a, Message> {
     let fg = rgba(p.contrasting_ink(bg));
+    let is_touch = active_touch_density().is_touch();
     container(
         text(format_compact_badge_count(count))
-            .size(scale_px(9.5))
+            .size(if is_touch { 11.5 } else { 9.5 })
             .wrapping(text::Wrapping::None)
             .color(fg),
     )
-    .padding(scale_pad([1, 5]))
+    .padding(touch_pad([1, 5]))
     .style(move |_| container::Style {
         background: Some(Background::Color(rgba(bg))),
         border: Border {

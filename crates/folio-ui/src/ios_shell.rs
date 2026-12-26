@@ -54,6 +54,7 @@ pub struct FolioIosHostVtable {
     pub open_oauth_auth_sheet: Option<
         extern "C" fn(auth_url_utf8: *const c_char, redirect_prefix_utf8: *const c_char) -> bool,
     >,
+    pub request_show_keyboard: Option<extern "C" fn()>,
 }
 
 struct IosVtableHost {
@@ -155,12 +156,8 @@ impl PlatformImeBackend for IosVtableHost {
     }
 
     fn request_show_keyboard(&self) {
-        let snap = *self
-            .ime_snapshot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if snap.enabled {
-            self.notify_ime_state(snap);
+        if let Some(cb) = self.current_vtable().request_show_keyboard {
+            cb();
         }
     }
 }

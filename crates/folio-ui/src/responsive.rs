@@ -21,7 +21,12 @@ pub const DOCKED_LEFT_SIDEBAR_WIDTH_PX: f32 = 324.0;
 /// Fixed logical width (px) of the docked right Sources sidebar (`Citations`, `Library`, `Entities`).
 pub const DOCKED_RIGHT_SIDEBAR_WIDTH_PX: f32 = 340.0;
 
-/// Maximum chrome touch-target scale multiplier on ultra-high-DPI touch displays.
+/// Minimum interactive touch target size (logical dp) recommended by Android Accessibility
+/// Guidelines (`https://developer.android.com/guide/topics/ui/accessibility/apps#large-controls`)
+/// and Material Design 3 ("Touch targets: at least 48 x 48 dp").
+pub const ANDROID_MIN_TOUCH_TARGET_DP: f32 = 48.0;
+
+/// Maximum chrome touch-target scale multiplier (legacy helper bound).
 pub const MAX_CHROME_TOUCH_SCALE: f32 = 1.25;
 
 /// Whether the active session uses pointer-first desktop input or touch-capable chrome input.
@@ -32,12 +37,72 @@ pub enum ChromeInputMode {
     Touch,
 }
 
-/// Computes the chrome touch-target scale multiplier from touch capability and display DPI scale.
+/// Authoritative chrome touch-target sizing mode derived from viewport layout and input mode.
 ///
-/// Desktop pointer sessions (`!is_touch_chrome`) and standard `1.0x` density screens always stay
-/// at `1.0`. On high-DPI phones and touch screens, interactive chrome scales continuously with
-/// `display_scale_factor` up to [`MAX_CHROME_TOUCH_SCALE`] (`1.25x`), reaching ~`1.20x` (~20%
-/// larger buttons and touch targets) on `420 dpi` (`2.625x`) phones.
+/// Desktop pointer sessions use compact desktop controls (`Desktop`). Phone viewports and touch
+/// sessions enforce Android / Material Design 3's `48 x 48 dp` minimum touch target size
+/// (`Touch`), narrowing dense 6–8 button strips to `44 dp` width only on `< 360 dp` screens so
+/// buttons never overflow horizontally.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum ChromeTouchDensity {
+    #[default]
+    Desktop,
+    Touch {
+        min_target_dp: f32,
+        dense_slot_w_dp: f32,
+    },
+}
+
+impl ChromeTouchDensity {
+    /// Derives chrome touch density from touch capability and effective logical viewport width.
+    ///
+    /// Implements Android Accessibility Guidelines and Material Design 3's `48 x 48 dp` minimum
+    /// touch target size (`ANDROID_MIN_TOUCH_TARGET_DP`), narrowing dense 6–8 button strips to
+    /// `44 dp` width only on `< 360 dp` screens so rows never overflow horizontally.
+    #[must_use]
+    pub fn from_chrome(is_touch_chrome: bool, viewport_width: f32) -> Self {
+        if !is_touch_chrome {
+            return Self::Desktop;
+        }
+        let dense_slot_w_dp = if viewport_width.is_finite() && viewport_width < 360.0 {
+            44.0
+        } else {
+            ANDROID_MIN_TOUCH_TARGET_DP
+        };
+        Self::Touch {
+            min_target_dp: ANDROID_MIN_TOUCH_TARGET_DP,
+            dense_slot_w_dp,
+        }
+    }
+
+    /// Returns `true` when Android `48 dp` touch-target sizing is active.
+    #[must_use]
+    pub const fn is_touch(self) -> bool {
+        matches!(self, Self::Touch { .. })
+    }
+
+    /// Minimum interactive target height (dp) when in touch mode, or `None` on desktop.
+    #[must_use]
+    pub const fn min_target_dp(self) -> Option<f32> {
+        match self {
+            Self::Desktop => None,
+            Self::Touch { min_target_dp, .. } => Some(min_target_dp),
+        }
+    }
+
+    /// Per-slot horizontal width (dp) for dense 6–8 button strips in touch mode, or `None` on desktop.
+    #[must_use]
+    pub const fn dense_slot_w_dp(self) -> Option<f32> {
+        match self {
+            Self::Desktop => None,
+            Self::Touch {
+                dense_slot_w_dp, ..
+            } => Some(dense_slot_w_dp),
+        }
+    }
+}
+
+/// Computes the chrome touch-target scale multiplier from touch capability and display DPI scale.
 #[must_use]
 pub fn compute_chrome_touch_scale(is_touch_chrome: bool, display_scale_factor: f32) -> f32 {
     if !is_touch_chrome || !display_scale_factor.is_finite() || display_scale_factor <= 1.0 {
@@ -101,6 +166,7 @@ pub struct ResponsiveMetrics {
     pub overlay_sidebar_width: f32,
     pub center_editor_width: f32,
     pub touch_scale: f32,
+    pub touch_density: ChromeTouchDensity,
 }
 
 impl ResponsiveMetrics {
@@ -131,6 +197,7 @@ impl ResponsiveMetrics {
         let is_phone = width < 480.0 || clamped.height < 520.0;
         let is_touch_chrome = is_phone || matches!(input_mode, ChromeInputMode::Touch);
         let touch_scale = compute_chrome_touch_scale(is_touch_chrome, display_scale_factor);
+        let touch_density = ChromeTouchDensity::from_chrome(is_touch_chrome, width);
 
         let chrome_tier = if is_phone || width < 560.0 {
             ChromeTier::Compact
@@ -174,6 +241,7 @@ impl ResponsiveMetrics {
             overlay_sidebar_width,
             center_editor_width,
             touch_scale,
+            touch_density,
         }
     }
 
@@ -252,16 +320,17 @@ impl ResponsiveMetrics {
         !self.is_compact_width()
     }
 
-    /// Returns the logical titlebar height (`44 px` base on compact/phone, `40 px` on desktop),
-    /// scaled by `touch_scale` on high-DPI touch displays.
+    /// Returns the logical primary bar height (`56 dp` in touch mode to host `48 dp` targets,
+    /// `44 px` on compact desktop widths, `40 px` on desktop).
     #[must_use]
-    pub fn titlebar_height(&self) -> f32 {
-        let base = if self.is_compact_width() || self.is_phone_layout() {
+    pub const fn titlebar_height(&self) -> f32 {
+        if self.touch_density.is_touch() {
+            56.0
+        } else if self.is_compact_width() {
             44.0
         } else {
             40.0
-        };
-        (base * self.touch_scale).round()
+        }
     }
 
     /// Clamps a modal dialog's `(ideal_w, ideal_h)` to fit cleanly inside the live window bounds.

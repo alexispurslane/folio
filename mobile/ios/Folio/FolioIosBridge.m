@@ -1335,6 +1335,7 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
 - (BOOL)handleIncomingURL:(NSURL *)url;
 - (void)deliverExternalFileURL:(NSURL *)url;
 - (void)handleImeEnabled:(BOOL)enabled purpose:(int32_t)purpose rect:(CGRect)rect;
+- (void)handleRequestShowKeyboard;
 - (void)handleSurroundingActive:(BOOL)active
                            text:(NSString *)text
                     cursorUtf16:(NSUInteger)cursorUtf16
@@ -1362,6 +1363,7 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
     FolioTextInputView * _Nullable _textInputView;
 
     BOOL _desiredImeEnabled;
+    BOOL _pendingShowIme;
     int32_t _desiredImePurpose;
     CGRect _desiredCaretRect;
     BOOL _firstResponderSyncScheduled;
@@ -1590,7 +1592,7 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
     [self notifyClipboardMeta];
     [self triggerRedraw];
 
-    if (_desiredImeEnabled) {
+    if (_desiredImeEnabled && _pendingShowIme) {
         [self scheduleFirstResponderSync];
     }
 
@@ -1739,10 +1741,14 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
             return;
         }
         if (strongSelf->_desiredImeEnabled) {
-            if (![strongSelf->_textInputView isFirstResponder]) {
-                [strongSelf->_textInputView becomeFirstResponder];
+            if (strongSelf->_pendingShowIme) {
+                strongSelf->_pendingShowIme = NO;
+                if (![strongSelf->_textInputView isFirstResponder]) {
+                    [strongSelf->_textInputView becomeFirstResponder];
+                }
             }
         } else {
+            strongSelf->_pendingShowIme = NO;
             if ([strongSelf->_textInputView isFirstResponder]) {
                 [strongSelf->_textInputView resignFirstResponder];
             }
@@ -1759,8 +1765,16 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
     });
 }
 
+- (void)handleRequestShowKeyboard {
+    _pendingShowIme = YES;
+    [self scheduleFirstResponderSync];
+}
+
 - (void)handleImeEnabled:(BOOL)enabled purpose:(int32_t)purpose rect:(CGRect)rect {
     _desiredImeEnabled = enabled;
+    if (!enabled) {
+        _pendingShowIme = NO;
+    }
     BOOL purposeChanged = (_desiredImePurpose != purpose);
     _desiredImePurpose = purpose;
     _desiredCaretRect = CGRectMake(
@@ -2283,6 +2297,12 @@ static bool host_open_oauth_auth_sheet(
     return true;
 }
 
+static void host_request_show_keyboard(void) {
+    folio_run_on_main(^{
+        [[FolioIosBridgeController shared] handleRequestShowKeyboard];
+    });
+}
+
 void folio_ios_bridge_install(void) {
     [[FolioIosBridgeController shared] installObservers];
     FolioIosHostVtable vtable = {
@@ -2298,6 +2318,7 @@ void folio_ios_bridge_install(void) {
         .set_undo_state = host_set_undo_state,
         .set_theme_follows_system = host_set_theme_follows_system,
         .open_oauth_auth_sheet = host_open_oauth_auth_sheet,
+        .request_show_keyboard = host_request_show_keyboard,
     };
     folio_ios_register_host_callbacks(vtable);
 }

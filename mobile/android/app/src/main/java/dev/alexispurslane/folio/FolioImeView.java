@@ -152,6 +152,7 @@ final class FolioImeView extends View {
     }
 
     void requestShowKeyboard() {
+        pendingShowIme = true;
         if (!imeEnabled) {
             return;
         }
@@ -163,8 +164,6 @@ final class FolioImeView extends View {
             if (!hostImeVisible) {
                 showSoftInputNow();
             }
-        } else {
-            pendingShowIme = true;
         }
     }
 
@@ -187,23 +186,23 @@ final class FolioImeView extends View {
 
         InputMethodManager imm = getImm();
         if (enabled) {
-            if (!wasEnabled) {
-                requestFocus();
+            if (pendingShowIme) {
+                if (!hasFocus()) {
+                    requestFocus();
+                }
                 if (hasWindowFocus()) {
                     pendingShowIme = false;
                     if (!hostImeVisible) {
                         showSoftInputNow();
                     }
-                } else {
-                    pendingShowIme = true;
                 }
-            } else if (purpose != prevPurpose && imm != null) {
+            } else if (purpose != prevPurpose && hasFocus() && imm != null) {
                 imm.restartInput(this);
             }
         } else {
             pendingShowIme = false;
             clearSentPreeditIfNeeded();
-            if (wasEnabled && imm != null) {
+            if ((wasEnabled || hostImeVisible) && imm != null) {
                 imm.hideSoftInputFromWindow(getWindowToken(), 0);
             }
             if (hasFocus()) {

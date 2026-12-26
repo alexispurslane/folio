@@ -73,8 +73,9 @@ pub use popover_dropdown::{
     open_popover_dropdown, step_dropdown_index,
 };
 pub use responsive::{
-    ChromeInputMode, ChromeTier, MAX_CHROME_TOUCH_SCALE, OverlayDrawerSide, ResponsiveMetrics,
-    SidebarPlacement, compute_chrome_touch_scale,
+    ANDROID_MIN_TOUCH_TARGET_DP, ChromeInputMode, ChromeTier, ChromeTouchDensity,
+    MAX_CHROME_TOUCH_SCALE, OverlayDrawerSide, ResponsiveMetrics, SidebarPlacement,
+    compute_chrome_touch_scale,
 };
 pub use settings::{
     AppSettings, CanvasGuideSettings, ConfirmationSettings, FocusChromeSettings,

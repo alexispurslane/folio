@@ -179,7 +179,7 @@ impl FolioApp {
                         self.status_toast =
                             "Browser opened for Mozilla Accounts. Paste redirect URL in Settings."
                                 .into();
-                        return self.focus_chrome_input("fxa-redirect-input");
+                        return self.focus_chrome_input_for_pointer("fxa-redirect-input");
                     }
                     Err(e) => {
                         let msg = format!("Could not start Firefox Sync sign-in: {e}");
@@ -521,7 +521,7 @@ impl FolioApp {
                     enriching: false,
                 },
             )));
-            return self.focus_chrome_input("citation-editor-title");
+            return self.focus_chrome_input_for_pointer("citation-editor-title");
         }
         self.status_toast = format!("Could not find citation @{cite_key} in library");
         Task::none()

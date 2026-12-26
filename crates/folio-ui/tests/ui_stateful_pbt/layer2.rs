@@ -6643,11 +6643,15 @@ fn l2_high_dpi_phone_scales_buttons_and_bubbles_while_desktop_stays_invariant() 
     );
     let base_font_px = app.typo.font_size_px;
 
-    // 1. Desktop 1280x800: scaling to 2.0x HiDPI leaves chrome widget bounds identical.
+    // 1. Desktop 1280x800: stays in compact Desktop density across 1.0x and 2.0x HiDPI.
     let desktop_vp = SIM_VIEWPORT;
     let _ = app.update(Message::WindowResized(desktop_vp));
     let _ = app.update(Message::WindowScaleFactorObserved(1.0));
     let _ = app.pump_focused_pane_frame(desktop_vp.width, desktop_vp.height);
+    assert_eq!(
+        app.responsive_metrics().touch_density,
+        folio_ui::ChromeTouchDensity::Desktop
+    );
     let desk_1x_settings = {
         let mut sim = Simulator::with_size(IcedSettings::default(), desktop_vp, app.view());
         sim.find(iced_test::selector::id("titlebar-toggle-settings"))
@@ -6655,7 +6659,10 @@ fn l2_high_dpi_phone_scales_buttons_and_bubbles_while_desktop_stays_invariant() 
             .bounds()
     };
     let _ = app.update(Message::WindowScaleFactorObserved(2.0));
-    assert!((app.responsive_metrics().touch_scale - 1.0).abs() < 1e-5);
+    assert_eq!(
+        app.responsive_metrics().touch_density,
+        folio_ui::ChromeTouchDensity::Desktop
+    );
     let desk_2x_settings = {
         let mut sim = Simulator::with_size(IcedSettings::default(), desktop_vp, app.view());
         sim.find(iced_test::selector::id("titlebar-toggle-settings"))
@@ -6664,19 +6671,45 @@ fn l2_high_dpi_phone_scales_buttons_and_bubbles_while_desktop_stays_invariant() 
     };
     assert!(
         (desk_2x_settings.width - desk_1x_settings.width).abs() < 0.5
-            && (desk_2x_settings.height - desk_1x_settings.height).abs() < 0.5,
-        "desktop HiDPI must not scale chrome targets: 1x={desk_1x_settings:?}, 2x={desk_2x_settings:?}"
+            && (desk_2x_settings.height - desk_1x_settings.height).abs() < 0.5
+            && desk_2x_settings.height < 40.0,
+        "desktop HiDPI must stay compact: 1x={desk_1x_settings:?}, 2x={desk_2x_settings:?}"
     );
 
-    // 2. Pixel 8 logical viewport (411x914): compare 1.0x vs 2.625x (420 dpi, ~20% larger).
+    // 2. Pixel 8 logical viewport (411x914): document title moves to slim top strip and every
+    //    bottom-bar button and floating bubble button reaches Android's 48 x 48 dp minimum.
     let pixel8_vp = Size::new(411.0, 914.0);
     let _ = app.update(Message::WindowResized(pixel8_vp));
-    let _ = app.update(Message::WindowScaleFactorObserved(1.0));
+    let _ = app.update(Message::WindowScaleFactorObserved(2.625));
     let _ = app.pump_focused_pane_frame(pixel8_vp.width, pixel8_vp.height);
     app.type_in_block_at(0, 0, "Scale ");
     let _ = app.pump_focused_pane_frame(pixel8_vp.width, pixel8_vp.height);
+    assert_eq!(
+        app.responsive_metrics().touch_density,
+        folio_ui::ChromeTouchDensity::Touch {
+            min_target_dp: folio_ui::ANDROID_MIN_TOUCH_TARGET_DP,
+            dense_slot_w_dp: folio_ui::ANDROID_MIN_TOUCH_TARGET_DP,
+        }
+    );
+    assert_eq!(
+        app.typo.font_size_px, base_font_px,
+        "manuscript prose font_size_px must remain unchanged in touch mode"
+    );
 
-    let measure_ids = [
+    let bounds_at = |app: &FolioApp, id: &str| {
+        let mut sim = Simulator::with_size(IcedSettings::default(), pixel8_vp, app.view());
+        sim.find(iced_test::selector::id(id.to_owned()))
+            .unwrap_or_else(|e| panic!("missing {id:?}: {e:?}"))
+            .bounds()
+    };
+    let ws = bounds_at(&app, "workspace-root");
+    let top_title = bounds_at(&app, "single-tab-window-title");
+    assert!(
+        top_title.y + top_title.height <= ws.y + 2.0,
+        "single-tab title must sit in slim top strip above workspace-root: title={top_title:?}, ws={ws:?}"
+    );
+
+    let bar_ids = [
         "titlebar-toggle-outline",
         TITLEBAR_FILE_MENU_ID,
         TITLEBAR_UNDO_ID,
@@ -6684,50 +6717,22 @@ fn l2_high_dpi_phone_scales_buttons_and_bubbles_while_desktop_stays_invariant() 
         folio_ui::app::TITLEBAR_COMMAND_PALETTE_ID,
         "titlebar-toggle-settings",
         "titlebar-toggle-right-panel",
-        folio_ui::app::ACTIVE_BLOCK_HANDLE_PILL_ID,
     ];
-    let bounds_at = |app: &FolioApp, id: &str| {
-        let mut sim = Simulator::with_size(IcedSettings::default(), pixel8_vp, app.view());
-        sim.find(iced_test::selector::id(id.to_owned()))
-            .unwrap_or_else(|e| panic!("missing {id:?}: {e:?}"))
-            .bounds()
-    };
-    let before_1x: Vec<(&str, iced::Rectangle)> = measure_ids
-        .iter()
-        .map(|&id| (id, bounds_at(&app, id)))
-        .collect();
-
-    let _ = app.update(Message::WindowScaleFactorObserved(2.625));
-    let _ = app.pump_focused_pane_frame(pixel8_vp.width, pixel8_vp.height);
-    assert!(
-        (1.18..=1.22).contains(&app.responsive_metrics().touch_scale),
-        "Pixel 8 (2.625x) touch_scale should be ~1.20, got {}",
-        app.responsive_metrics().touch_scale
-    );
-    assert_eq!(
-        app.typo.font_size_px, base_font_px,
-        "manuscript prose font_size_px must remain unchanged at 2.625x"
-    );
-
     let mut bar_rects = Vec::new();
-    for &(id, b1) in &before_1x {
-        let b2 = bounds_at(&app, id);
+    for id in bar_ids {
+        let b = bounds_at(&app, id);
         assert!(
-            b2.x >= -1.0
-                && b2.y >= -1.0
-                && b2.x + b2.width <= pixel8_vp.width + 1.0
-                && b2.y + b2.height <= pixel8_vp.height + 1.0,
-            "{id:?} clipped outside Pixel 8 viewport: {b2:?}"
+            b.x >= -1.0
+                && b.y >= ws.y + ws.height - 1.0
+                && b.x + b.width <= pixel8_vp.width + 1.0
+                && b.y + b.height <= pixel8_vp.height + 1.0,
+            "{id:?} must sit inside bottom bar below workspace-root: {b:?}, ws={ws:?}"
         );
-        let h_ratio = b2.height / b1.height;
-        let w_ratio = b2.width / b1.width;
         assert!(
-            (1.12..=1.32).contains(&h_ratio) && (1.12..=1.32).contains(&w_ratio),
-            "{id:?} expected ~20% growth from 1x={b1:?} to 2.625x={b2:?} (w={w_ratio:.2}, h={h_ratio:.2})"
+            b.width >= 47.5 && b.height >= 47.5,
+            "{id:?} must meet Android 48 x 48 dp minimum touch surface on Pixel 8: {b:?}"
         );
-        if id != folio_ui::app::ACTIVE_BLOCK_HANDLE_PILL_ID {
-            bar_rects.push((id, b2));
-        }
+        bar_rects.push((id, b));
     }
     for i in 0..bar_rects.len() {
         for j in (i + 1)..bar_rects.len() {
@@ -6736,18 +6741,24 @@ fn l2_high_dpi_phone_scales_buttons_and_bubbles_while_desktop_stays_invariant() 
             let horiz_overlap = a.x < b.x + b.width - 0.5 && b.x < a.x + a.width - 0.5;
             assert!(
                 !horiz_overlap,
-                "scaled bottom bar buttons {id_a:?} ({a:?}) and {id_b:?} ({b:?}) overlapped"
+                "48 dp bottom bar buttons {id_a:?} ({a:?}) and {id_b:?} ({b:?}) overlapped"
             );
         }
     }
 
-    // Real interaction through the scaled Undo button still undoes the edit.
+    let delete_btn = bounds_at(&app, folio_ui::kit::BLOCK_BUBBLE_DELETE_ID);
+    assert!(
+        delete_btn.width >= 47.5 && delete_btn.height >= 47.5,
+        "Bubble A button must meet Android 48 x 48 dp minimum: {delete_btn:?}"
+    );
+
+    // Real interaction through the 48 dp Undo button still undoes the edit.
     let edited_blocks = app.inspect_ui_state().active_doc_blocks.clone();
     let msgs = {
         let mut sim = Simulator::with_size(IcedSettings::default(), pixel8_vp, app.view());
         let b = sim
             .find(iced_test::selector::id(TITLEBAR_UNDO_ID))
-            .expect("scaled undo button")
+            .expect("48 dp undo button")
             .bounds();
         sim.point_at(b.center());
         let _ = sim.simulate(iced_test::simulator::click());

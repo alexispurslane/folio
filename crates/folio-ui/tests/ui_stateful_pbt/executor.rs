@@ -3255,6 +3255,8 @@ fn active_escape_overlay(app: &FolioApp) -> Option<EscapeOverlayKind> {
 
 fn execute_press_escape(app: &mut FolioApp) {
     let open_before = active_escape_overlay(app);
+    let compact_detail_before = app.responsive_metrics().settings_compact_nav()
+        && app.is_settings_compact_detail_open();
     let ev = Event::Keyboard(keyboard::Event::KeyPressed {
         key: keyboard::Key::Named(keyboard::key::Named::Escape),
         modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
@@ -3282,11 +3284,23 @@ fn execute_press_escape(app: &mut FolioApp) {
     }
     if let Some(kind) = open_before {
         let after = app.inspect_ui_state();
-        assert_ne!(
-            active_escape_overlay(app),
-            Some(kind),
-            "Escape must dismiss active overlay {kind:?}"
-        );
+        if kind == EscapeOverlayKind::Settings && compact_detail_before {
+            assert_eq!(
+                active_escape_overlay(app),
+                Some(EscapeOverlayKind::Settings),
+                "first Escape in compact Settings detail must return to Settings root list"
+            );
+            assert!(
+                !app.is_settings_compact_detail_open(),
+                "first Escape in compact Settings detail must clear compact_detail_open"
+            );
+        } else {
+            assert_ne!(
+                active_escape_overlay(app),
+                Some(kind),
+                "Escape must dismiss active overlay {kind:?}"
+            );
+        }
         if kind == EscapeOverlayKind::FileMenu {
             assert_eq!(after.file_menu_sub, FileMenuSubmenu::None);
         }

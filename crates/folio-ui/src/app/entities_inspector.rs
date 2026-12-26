@@ -572,7 +572,7 @@ impl FolioApp {
             prose_rows: Vec::new(),
             selected_prose_blocks: HashSet::new(),
         })));
-        self.focus_chrome_input(EDIT_ENTITY_NAME_INPUT_ID)
+        self.focus_chrome_input_for_pointer(EDIT_ENTITY_NAME_INPUT_ID)
     }
 
     fn open_edit_entity_for_caret(&mut self) -> Task<Message> {
@@ -692,7 +692,10 @@ impl FolioApp {
             prose_rows,
             selected_prose_blocks: HashSet::new(),
         })));
-        Task::batch([self.focus_chrome_input(EDIT_ENTITY_NAME_INPUT_ID), bg_task])
+        Task::batch([
+            self.focus_chrome_input_for_pointer(EDIT_ENTITY_NAME_INPUT_ID),
+            bg_task,
+        ])
     }
 
     fn commit_entity_save(

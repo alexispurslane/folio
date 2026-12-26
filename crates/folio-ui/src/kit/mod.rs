@@ -32,10 +32,11 @@ pub use bubbles::{
     BUBBLE_ICON_BTN_W_PX, BUBBLE_ICON_SIZE_PX, BlockActionBubbleSpec, BlockBubbleFootprint,
     BlockBubblePasteAction, BlockBubblePasteFootprint, BlockBubbleSelectionActions,
     BubbleClipboardGroup, BubbleClipboardPaste, FLOATING_BUBBLE_HEIGHT_PX, block_action_bubble,
-    block_action_bubble_size, bubble_divider, bubble_icon_btn_h, bubble_icon_btn_w,
-    bubble_icon_button, bubble_icon_size, bubble_paste_blocks_button, bubble_svg_button,
-    floating_action_bubble, floating_bubble_height, floating_bubble_horizontal_chrome,
-    paste_blocks_badge_label, paste_blocks_button_width, push_bubble_clipboard_buttons,
+    block_action_bubble_size, bubble_divider, bubble_divider_width, bubble_icon_btn_h,
+    bubble_icon_btn_w, bubble_icon_button, bubble_icon_size, bubble_paste_blocks_button,
+    bubble_svg_button, floating_action_bubble, floating_bubble_height,
+    floating_bubble_horizontal_chrome, paste_blocks_badge_label, paste_blocks_button_width,
+    push_bubble_clipboard_buttons,
 };
 
 pub use buttons::{
@@ -74,91 +75,100 @@ pub const FONT_PREVIEW_WIDTH_PX: u32 = 505;
 pub const FONT_PREVIEW_HEIGHT_PX: u32 = 136;
 /// Shared minimum viewport edge margin (px) for floating popovers and menus.
 pub const POPOVER_MARGIN_PX: f32 = 8.0;
-/// Shared maximum logical width (px) for the Insert Block / Turn Into picker card at `1.0x`.
+/// Shared maximum logical width (px) for the Insert Block / Turn Into picker card on desktop.
 pub const BLOCK_PICKER_MAX_WIDTH_PX: f32 = 316.0;
 
-/// Touch-scaled maximum logical width (px) for Insert Block, Turn Into, and Slash picker cards.
+/// Touch-aware maximum logical width (px) for Insert Block, Turn Into, and Slash picker cards.
 #[must_use]
 pub fn block_picker_max_width() -> f32 {
-    scale_px_round(BLOCK_PICKER_MAX_WIDTH_PX)
+    if active_touch_density().is_touch() {
+        384.0
+    } else {
+        BLOCK_PICKER_MAX_WIDTH_PX
+    }
 }
 
 thread_local! {
-    static ACTIVE_TOUCH_SCALE: Cell<f32> = const { Cell::new(1.0) };
+    static ACTIVE_TOUCH_DENSITY: Cell<crate::responsive::ChromeTouchDensity> =
+        const { Cell::new(crate::responsive::ChromeTouchDensity::Desktop) };
 }
 
-struct TouchScaleGuard {
-    prev: f32,
+struct TouchDensityGuard {
+    prev: crate::responsive::ChromeTouchDensity,
 }
 
-impl Drop for TouchScaleGuard {
+impl Drop for TouchDensityGuard {
     fn drop(&mut self) {
-        ACTIVE_TOUCH_SCALE.with(|cell| cell.set(self.prev));
+        ACTIVE_TOUCH_DENSITY.with(|cell| cell.set(self.prev));
     }
 }
 
-/// Evaluates `build` with `scale` installed as the thread-local UI-kit touch scaling factor,
-/// restoring the previous scale automatically on return or panic unwind.
+/// Evaluates `build` with `density` installed as the thread-local UI-kit touch density,
+/// restoring the previous density automatically on return or panic unwind.
 ///
-/// Called once at the root of `FolioApp::view` so `kit` components scale interactive touch
-/// targets internally without requiring usage code to pass a scaling factor.
-pub fn with_touch_scale<R>(scale: f32, build: impl FnOnce() -> R) -> R {
-    let clamped = if scale.is_finite() {
-        scale.clamp(1.0, crate::responsive::MAX_CHROME_TOUCH_SCALE)
-    } else {
-        1.0
-    };
-    let prev = ACTIVE_TOUCH_SCALE.with(|cell| cell.replace(clamped));
-    let _guard = TouchScaleGuard { prev };
+/// Called once at the root of `FolioApp::view` so `kit` components enforce Android `48 dp`
+/// minimum touch targets internally without requiring usage code to pass sizing arguments.
+pub fn with_touch_density<R>(
+    density: crate::responsive::ChromeTouchDensity,
+    build: impl FnOnce() -> R,
+) -> R {
+    let prev = ACTIVE_TOUCH_DENSITY.with(|cell| cell.replace(density));
+    let _guard = TouchDensityGuard { prev };
     build()
 }
 
-/// Returns the active thread-local UI-kit touch scale factor (`1.0` outside [`with_touch_scale`]).
+/// Returns the active thread-local UI-kit touch density (`Desktop` outside [`with_touch_density`]).
 #[must_use]
-pub fn active_touch_scale() -> f32 {
-    ACTIVE_TOUCH_SCALE.with(Cell::get)
+pub fn active_touch_density() -> crate::responsive::ChromeTouchDensity {
+    ACTIVE_TOUCH_DENSITY.with(Cell::get)
 }
 
 #[must_use]
-pub(crate) fn scale_px(base: f32) -> f32 {
-    let s = active_touch_scale();
-    if (s - 1.0).abs() < 1e-4 {
-        base
+pub(crate) fn touch_min_h() -> Option<f32> {
+    active_touch_density().min_target_dp()
+}
+
+#[must_use]
+pub(crate) fn touch_dense_w() -> Option<f32> {
+    active_touch_density().dense_slot_w_dp()
+}
+
+#[must_use]
+pub(crate) fn touch_text_px(base: f32) -> f32 {
+    if active_touch_density().is_touch() {
+        (base * 1.22).round().max(13.5)
     } else {
-        base * s
+        base
     }
 }
 
 #[must_use]
-pub(crate) fn scale_px_round(base: f32) -> f32 {
-    let s = active_touch_scale();
-    if (s - 1.0).abs() < 1e-4 {
-        base
+pub(crate) fn touch_icon_px(base: f32) -> f32 {
+    if active_touch_density().is_touch() {
+        (base * 1.35).round().clamp(18.0, 22.0)
     } else {
-        (base * s).round()
+        base
     }
 }
 
 #[must_use]
-pub(crate) fn scale_pad(base: [u16; 2]) -> [u16; 2] {
-    let s = active_touch_scale();
-    if (s - 1.0).abs() < 1e-4 {
-        base
-    } else {
+pub(crate) fn touch_pad(base: [u16; 2]) -> [u16; 2] {
+    if active_touch_density().is_touch() {
         [
-            (f32::from(base[0]) * s).round() as u16,
-            (f32::from(base[1]) * s).round() as u16,
+            (f32::from(base[0]) * 1.35).round() as u16,
+            (f32::from(base[1]) * 1.35).round() as u16,
         ]
+    } else {
+        base
     }
 }
 
 #[must_use]
-pub(crate) fn scale_u32(base: u32) -> u32 {
-    let s = active_touch_scale();
-    if (s - 1.0).abs() < 1e-4 {
-        base
+pub(crate) fn touch_u32(base: u32) -> u32 {
+    if active_touch_density().is_touch() {
+        (base as f32 * 1.25).round() as u32
     } else {
-        (base as f32 * s).round() as u32
+        base
     }
 }
 
@@ -346,7 +356,12 @@ pub fn inline_format_icon<'a, Message: 'a>(
     kind: folio_core::InlineFormatKind,
     color: [f32; 4],
 ) -> Element<'a, Message> {
-    inline_format_icon_sized(kind, color, scale_px(12.5))
+    let sz = if active_touch_density().is_touch() {
+        18.0
+    } else {
+        12.5
+    };
+    inline_format_icon_sized(kind, color, sz)
 }
 
 /// Crisp typographic icon for Bold, Italic, Underline, and Strikethrough scaled proportionally

@@ -98,7 +98,7 @@ pub(super) struct TextFieldOverlay<'a, 'b, Message> {
     pub(super) palette: ThemePalette,
     pub(super) security: FieldSecurity,
     pub(super) text_size: Pixels,
-    pub(super) touch_scale: f32,
+    pub(super) touch_density: crate::responsive::ChromeTouchDensity,
     pub(super) on_input: Option<&'b dyn Fn(String) -> Message>,
     pub(super) on_paste: Option<&'b dyn Fn(String) -> Message>,
     pub(super) clock: Option<&'b dyn Fn() -> Instant>,
@@ -165,9 +165,8 @@ impl<Message> TextFieldOverlay<'_, '_, Message> {
             if actions.is_empty() {
                 None
             } else {
-                let s = self.touch_scale.clamp(1.0, crate::responsive::MAX_CHROME_TOUCH_SCALE);
-                let pill_h = (PILL_HEIGHT_PX * s).round();
-                let seg_widths = measure_pill_segments(&actions, s);
+                let pill_h = self.touch_density.min_target_dp().unwrap_or(PILL_HEIGHT_PX);
+                let seg_widths = measure_pill_segments(&actions, self.touch_density);
                 let anchor_x = self.pill_anchor_x(selection);
                 let safe_viewport =
                     crate::platform::current_safe_insets().usable_viewport(window_size);
@@ -605,13 +604,14 @@ fn hit_test_pill(pill: &Option<ClipboardPillLayout>, pos: Point) -> Option<Clipb
 
 fn measure_pill_segments(
     actions: &[ClipboardAction],
-    touch_scale: f32,
+    touch_density: crate::responsive::ChromeTouchDensity,
 ) -> Vec<(ClipboardAction, f32)> {
     type P = <iced::Renderer as adv_text::Renderer>::Paragraph;
     let font = kit::ui_font();
-    let font_px = PILL_FONT_SIZE_PX * touch_scale;
-    let pad_x = PILL_SEGMENT_PAD_X_PX * touch_scale;
-    let min_w = (PILL_SEGMENT_MIN_W_PX * touch_scale).round();
+    let is_touch = touch_density.is_touch();
+    let font_px = if is_touch { 14.5 } else { PILL_FONT_SIZE_PX };
+    let pad_x = if is_touch { 26.0 } else { PILL_SEGMENT_PAD_X_PX };
+    let min_w = if is_touch { 56.0 } else { PILL_SEGMENT_MIN_W_PX };
     actions
         .iter()
         .map(|&action| {
@@ -693,7 +693,11 @@ fn draw_clipboard_pill(
     viewport: Rectangle,
 ) {
     let pill_h = pill.bounds.height;
-    let font_px = PILL_FONT_SIZE_PX * (pill_h / PILL_HEIGHT_PX).max(1.0);
+    let font_px = if pill_h >= 47.0 {
+        14.5
+    } else {
+        PILL_FONT_SIZE_PX
+    };
     let shadow = kit::elevated_popover_surface(p).shadow;
     renderer.fill_quad(
         renderer::Quad {

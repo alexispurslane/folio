@@ -1415,7 +1415,6 @@ async fn run_instance<P>(
                                 window::RedrawRequest::NextFrame,
                             );
 
-                            let mut ime_enabled_after_events = false;
                             let mut pending_redraw = window::RedrawRequest::Wait;
                             match ui_state {
                                 user_interface::State::Updated {
@@ -1424,11 +1423,9 @@ async fn run_instance<P>(
                                     mouse_interaction,
                                     ..
                                 } => {
-                                    ime_enabled_after_events =
-                                        should_apply_input_method_in_non_redraw_batch(
-                                            &input_method,
-                                        );
-                                    if ime_enabled_after_events {
+                                    if should_apply_input_method_in_non_redraw_batch(
+                                        &input_method,
+                                    ) {
                                         window
                                             .request_input_method(input_method);
                                     }
@@ -1440,21 +1437,10 @@ async fn run_instance<P>(
                                 }
                             }
 
-                            let mut captured_non_surrounding_touch_press = false;
                             for (event, status) in window_events
                                 .into_iter()
                                 .zip(statuses.into_iter())
                             {
-                                if status == core::event::Status::Captured
-                                    && matches!(
-                                        event,
-                                        core::Event::Touch(
-                                            core::touch::Event::FingerPressed { .. }
-                                        )
-                                    )
-                                {
-                                    captured_non_surrounding_touch_press = true;
-                                }
                                 runtime.broadcast(
                                     subscription::Event::Interaction {
                                         window: id,
@@ -1516,15 +1502,6 @@ async fn run_instance<P>(
                             window.request_redraw(pending_redraw);
                             #[cfg(feature = "unconditional-rendering")]
                             let _ = pending_redraw;
-
-                            if captured_non_surrounding_touch_press
-                                && (ime_enabled_after_events
-                                    || window.ime_allowed())
-                                && platform_ime::latest_surrounding_text()
-                                    .is_none()
-                            {
-                                platform_ime::request_show_keyboard();
-                            }
 
                             interact_span.finish();
                         }

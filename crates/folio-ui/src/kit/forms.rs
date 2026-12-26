@@ -2,12 +2,12 @@
 
 use super::{
     control_button_bg, control_button_border, icon_step_button, on_accent_color, rgba, rgba_alpha,
-    scale_pad, scale_px, scale_px_round, scale_u32, secondary_button_style, with_id,
+    secondary_button_style, touch_min_h, touch_pad, touch_text_px, touch_u32, with_id,
 };
 use crate::icons;
 use crate::popover_dropdown::{PopoverDropdown, PopoverOption, PopoverTriggerConfig};
 use crate::theme::ThemePalette;
-use iced::widget::{Id, button, checkbox, container, row, text, text_editor, text_input};
+use iced::widget::{Id, button, checkbox, container, mouse_area, row, text, text_editor, text_input};
 use iced::{Alignment, Background, Border, Color, Element, Length};
 use std::borrow::Borrow;
 
@@ -68,18 +68,35 @@ fn build_track_segments<'a, Message: Clone + 'a>(
             p.muted_ink
         };
         let label = text(opt.label)
-            .size(scale_px(if accent_active { 11.0 } else { 11.5 }))
+            .size(touch_text_px(if accent_active { 11.0 } else { 11.5 }))
             .wrapping(text::Wrapping::None)
             .color(rgba(fg));
+        let min_h = touch_min_h();
         let inner: Element<'a, Message> = if fill_width {
-            container(label)
+            let c = container(label)
                 .width(Length::Fill)
-                .center_x(Length::Fill)
+                .center_x(Length::Fill);
+            if min_h.is_some() {
+                c.height(Length::Fill).center_y(Length::Fill).into()
+            } else {
+                c.into()
+            }
+        } else if min_h.is_some() {
+            container(label)
+                .height(Length::Fill)
+                .center_y(Length::Fill)
+                .center_x(Length::Shrink)
                 .into()
         } else {
             label.into()
         };
-        let pad: [u16; 2] = scale_pad(if accent_active { [4, 7] } else { [4, 10] });
+        let pad: [u16; 2] = if min_h.is_some() {
+            [0, 14]
+        } else if accent_active {
+            [4, 7]
+        } else {
+            [4, 10]
+        };
         let mut btn = button(inner)
             .padding(pad)
             .style(move |_, status| {
@@ -107,6 +124,9 @@ fn build_track_segments<'a, Message: Clone + 'a>(
                 }
             })
             .on_press(opt.on_press);
+        if let Some(h) = min_h {
+            btn = btn.height(Length::Fixed(h));
+        }
         if fill_width {
             btn = btn.width(Length::Fill);
         }
@@ -153,13 +173,13 @@ pub fn value_stepper<'a, Message: Clone + 'a>(
     row![
         icon_step_button(icons::MINUS_SVG, on_dec, p),
         text(value.into())
-            .size(scale_px(12.0))
+            .size(touch_text_px(12.0))
             .color(rgba(p.ink))
             .width(Length::Fill)
             .align_x(Alignment::Center),
         icon_step_button(icons::PLUS_SVG, on_inc, p),
     ]
-    .spacing(scale_u32(4))
+    .spacing(touch_u32(4))
     .align_y(Alignment::Center)
     .into()
 }
@@ -195,11 +215,11 @@ pub fn match_stepper_with_ids<'a, Message: Clone + 'a>(
         with_id(prev_id, icon_step_button(icons::CHEVRON_UP_SVG, on_prev, p)),
         container(
             text(format!("{current_1based} / {total}"))
-                .size(scale_px(12.0))
+                .size(touch_text_px(12.0))
                 .wrapping(text::Wrapping::None)
                 .color(rgba(p.ink)),
         )
-        .padding(scale_pad([0, 6])),
+        .padding(touch_pad([0, 6])),
         with_id(
             next_id,
             icon_step_button(icons::CHEVRON_DOWN_SVG, on_next, p)
@@ -316,20 +336,39 @@ pub fn dropdown_trigger_style(status: button::Status, p: ThemePalette) -> button
     }
 }
 
-/// Pre-styled Folio checkbox with consistent 15 px (touch-scaled) indicator and 12 px label.
-pub fn checkbox_option<'a, Message: 'a>(
+/// Pre-styled Folio checkbox with desktop `15 px` indicator and Android `48 dp` minimum touch
+/// height on phone and touch screens.
+pub fn checkbox_option<'a, Message: Clone + 'a>(
     checked: bool,
     label: impl Into<String>,
     on_toggle: impl Fn(bool) -> Message + 'a,
     p: ThemePalette,
-) -> checkbox::Checkbox<'a, Message> {
+) -> Element<'a, Message> {
+    if let Some(min_h) = touch_min_h() {
+        let next_msg = on_toggle(!checked);
+        let cb = checkbox(checked)
+            .label(label.into())
+            .on_toggle(on_toggle)
+            .size(22.0)
+            .spacing(10)
+            .text_size(touch_text_px(12.0))
+            .style(move |_, status| checkbox_style(status, p));
+        return mouse_area(
+            container(cb)
+                .height(Length::Fixed(min_h))
+                .align_y(Alignment::Center),
+        )
+        .on_press(next_msg)
+        .into();
+    }
     checkbox(checked)
         .label(label.into())
         .on_toggle(on_toggle)
-        .size(scale_px_round(15.0))
-        .spacing(scale_u32(7))
-        .text_size(scale_px(12.0))
+        .size(15.0)
+        .spacing(7)
+        .text_size(12.0)
         .style(move |_, status| checkbox_style(status, p))
+        .into()
 }
 
 /// Standard Folio checkbox style.
