@@ -160,23 +160,36 @@ pub enum HostSaveOutcome {
     Failed(String),
 }
 
+/// Identifies the exact document and buffer version snapshot of an in-flight host save request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostDocSaveRef {
+    pub doc_id: u64,
+    pub doc_version: u64,
+}
+
 /// Host shell callbacks implemented by Android JNI (`android_shell`) and iOS ObjC (`ios_shell`).
 pub trait PlatformHostCallbacks: Send + Sync {
     fn open_file_picker(&self, request_id: u64, accept: &str);
     fn save_file_bytes(&self, suggested_name: &str, mime_type: &str, bytes: &[u8]);
-    /// Requests a Save As / export dialog associated with `doc_id`.
+    /// Requests a Save As / export dialog associated with `save_ref`.
     fn save_file_bytes_for_doc(
         &self,
-        _doc_id: u64,
+        _save_ref: HostDocSaveRef,
         suggested_name: &str,
         mime_type: &str,
         bytes: &[u8],
     ) {
         self.save_file_bytes(suggested_name, mime_type, bytes);
     }
-    /// Requests an asynchronous direct write-back to `uri` for `doc_id`. Returns `true` when the
-    /// host accepted the async write-back, or `false` when direct URI write-back is unsupported.
-    fn save_to_host_uri(&self, _doc_id: u64, _uri: &HostDocumentUri, _bytes: &[u8]) -> bool {
+    /// Requests an asynchronous direct write-back to `uri` for `save_ref`. Returns `true` when
+    /// the host accepted the async write-back, or `false` when direct URI write-back is
+    /// unsupported.
+    fn save_to_host_uri(
+        &self,
+        _save_ref: HostDocSaveRef,
+        _uri: &HostDocumentUri,
+        _bytes: &[u8],
+    ) -> bool {
         false
     }
     fn set_theme(&self, hex_bg: &str, is_dark: bool);
@@ -905,23 +918,27 @@ pub fn trigger_save_or_export_bytes(suggested_name: String, mime_type: String, b
     let _ = (suggested_name, mime_type, bytes);
 }
 
-/// Attempts an asynchronous direct write-back to `uri` for `doc_id` through the active host shell.
-/// Returns `true` when the host accepted the async write-back, or `false` when direct URI
+/// Attempts an asynchronous direct write-back to `uri` for `save_ref` through the active host
+/// shell. Returns `true` when the host accepted the async write-back, or `false` when direct URI
 /// write-back is unavailable and the caller should fall back to Save As.
 #[must_use]
-pub fn trigger_save_to_host_uri(doc_id: u64, uri: &HostDocumentUri, bytes: &[u8]) -> bool {
-    active_host_callbacks().is_some_and(|cb| cb.save_to_host_uri(doc_id, uri, bytes))
+pub fn trigger_save_to_host_uri(
+    save_ref: HostDocSaveRef,
+    uri: &HostDocumentUri,
+    bytes: &[u8],
+) -> bool {
+    active_host_callbacks().is_some_and(|cb| cb.save_to_host_uri(save_ref, uri, bytes))
 }
 
-/// Triggers host Save As / export byte transfer associated with `doc_id`.
+/// Triggers host Save As / export byte transfer associated with `save_ref`.
 pub fn trigger_save_or_export_bytes_for_doc(
-    doc_id: u64,
+    save_ref: HostDocSaveRef,
     suggested_name: String,
     mime_type: String,
     bytes: Vec<u8>,
 ) {
     if let Some(cb) = active_host_callbacks() {
-        cb.save_file_bytes_for_doc(doc_id, &suggested_name, &mime_type, &bytes);
+        cb.save_file_bytes_for_doc(save_ref, &suggested_name, &mime_type, &bytes);
         return;
     }
     #[cfg(target_arch = "wasm32")]
@@ -929,7 +946,7 @@ pub fn trigger_save_or_export_bytes_for_doc(
         let _ = wasm_bridge::save_or_export_bytes(&suggested_name, &mime_type, &bytes).await;
     });
     #[cfg(not(target_arch = "wasm32"))]
-    let _ = (doc_id, suggested_name, mime_type, bytes);
+    let _ = (save_ref, suggested_name, mime_type, bytes);
 }
 
 /// Serializes the latest cached `SurroundingText` snapshot as JSON for synchronous UI-thread

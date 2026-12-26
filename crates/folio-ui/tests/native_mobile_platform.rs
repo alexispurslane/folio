@@ -13,7 +13,8 @@ use folio_ui::app::{
     SETTINGS_FIREFOX_STATUS_ID, SettingsTab, ThemeChoice, WorkerEvent, coalesce_worker_events,
 };
 use folio_ui::platform::{
-    HostDocumentUri, HostSaveOutcome, MobileAppDirs, PlatformHostCallbacks, SafeInsets,
+    HostDocSaveRef, HostDocumentUri, HostSaveOutcome, MobileAppDirs, PlatformHostCallbacks,
+    SafeInsets,
     attach_host_worker_sender, clear_host_callbacks, clear_mobile_app_dirs,
     current_system_appearance, default_cache_dir, default_config_dir, default_data_dir,
     default_documents_dir, deliver_clipboard_meta_changed, deliver_host_save_completed,
@@ -145,7 +146,7 @@ impl HostClipboardBackend for MockClipboardBackend {
     }
 }
 
-type RecordedDocSave = (u64, String, String, Vec<u8>);
+type RecordedDocSave = (HostDocSaveRef, String, String, Vec<u8>);
 
 #[derive(Default)]
 struct RecordingHostCallbacks {
@@ -153,7 +154,7 @@ struct RecordingHostCallbacks {
     saved_files: Mutex<Vec<(String, String, Vec<u8>)>>,
     doc_save_as_files: Mutex<Vec<RecordedDocSave>>,
     save_to_host_uri_supported: AtomicBool,
-    uri_saves: Mutex<Vec<(u64, HostDocumentUri, Vec<u8>)>>,
+    uri_saves: Mutex<Vec<(HostDocSaveRef, HostDocumentUri, Vec<u8>)>>,
     themes: Mutex<Vec<(String, bool)>>,
     follows_system: Mutex<Vec<bool>>,
     back_targets: Mutex<Vec<bool>>,
@@ -180,7 +181,7 @@ impl PlatformHostCallbacks for RecordingHostCallbacks {
 
     fn save_file_bytes_for_doc(
         &self,
-        doc_id: u64,
+        save_ref: HostDocSaveRef,
         suggested_name: &str,
         mime_type: &str,
         bytes: &[u8],
@@ -189,7 +190,7 @@ impl PlatformHostCallbacks for RecordingHostCallbacks {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push((
-                doc_id,
+                save_ref,
                 suggested_name.to_owned(),
                 mime_type.to_owned(),
                 bytes.to_vec(),
@@ -197,14 +198,19 @@ impl PlatformHostCallbacks for RecordingHostCallbacks {
         self.save_file_bytes(suggested_name, mime_type, bytes);
     }
 
-    fn save_to_host_uri(&self, doc_id: u64, uri: &HostDocumentUri, bytes: &[u8]) -> bool {
+    fn save_to_host_uri(
+        &self,
+        save_ref: HostDocSaveRef,
+        uri: &HostDocumentUri,
+        bytes: &[u8],
+    ) -> bool {
         if !self.save_to_host_uri_supported.load(Ordering::Acquire) {
             return false;
         }
         self.uri_saves
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push((doc_id, uri.clone(), bytes.to_vec()));
+            .push((save_ref, uri.clone(), bytes.to_vec()));
         true
     }
 
@@ -2581,6 +2587,15 @@ fn assert_host_uri_write_and_rebind(
     host: &RecordingHostCallbacks,
     app: &mut FolioApp,
 ) -> (folio_ui::DocId, HostDocumentUri) {
+    let (doc_id, ver_1) = assert_host_uri_initial_write(host, app);
+    let uri_2 = assert_host_uri_fallback_and_rebind(host, app, doc_id, ver_1);
+    (doc_id, uri_2)
+}
+
+fn assert_host_uri_initial_write(
+    host: &RecordingHostCallbacks,
+    app: &mut FolioApp,
+) -> (folio_ui::DocId, u64) {
     let raw_uri_1 =
         "content://com.android.externalstorage.documents/document/primary%3ANotes%2Fessay.md";
     let uri_1 = HostDocumentUri::parse(raw_uri_1).expect("valid SAF URI 1");
@@ -2611,7 +2626,8 @@ fn assert_host_uri_write_and_rebind(
     let _ = app.update(Message::SaveActiveDocument);
     let uri_saves = host.uri_saves.lock().unwrap().clone();
     assert_eq!(uri_saves.len(), 1);
-    assert_eq!(uri_saves[0].0, doc_id.0);
+    assert_eq!(uri_saves[0].0.doc_id, doc_id.0);
+    assert_eq!(uri_saves[0].0.doc_version, ver_1);
     assert_eq!(uri_saves[0].1, uri_1);
     assert!(String::from_utf8_lossy(&uri_saves[0].2).contains("Edited."));
     assert!(host.saved_files.lock().unwrap().is_empty());
@@ -2634,13 +2650,22 @@ fn assert_host_uri_write_and_rebind(
     );
     assert_eq!(app.inspect_ui_state().status_toast, "Saved essay.md");
     app.check_internal_invariants();
+    (doc_id, ver_1)
+}
 
+fn assert_host_uri_fallback_and_rebind(
+    host: &RecordingHostCallbacks,
+    app: &mut FolioApp,
+    doc_id: folio_ui::DocId,
+    ver_1: u64,
+) -> HostDocumentUri {
     // Host reports FallbackToSaveAs -> seamlessly opens Save As picker for doc_id.
     deliver_host_save_completed(doc_id.0, ver_1, HostSaveOutcome::FallbackToSaveAs);
     let _ = app.drain_worker_events_sync();
     let save_as_after_fallback = host.doc_save_as_files.lock().unwrap().clone();
     assert_eq!(save_as_after_fallback.len(), 1);
-    assert_eq!(save_as_after_fallback[0].0, doc_id.0);
+    assert_eq!(save_as_after_fallback[0].0.doc_id, doc_id.0);
+    assert_eq!(save_as_after_fallback[0].0.doc_version, ver_1);
     assert_eq!(save_as_after_fallback[0].1, "essay.md");
     assert!(save_as_after_fallback[0].2.contains("text/markdown"));
     assert!(String::from_utf8_lossy(&save_as_after_fallback[0].3).contains("Edited."));
@@ -2675,7 +2700,7 @@ fn assert_host_uri_write_and_rebind(
         app.inspect_ui_state().active_doc_title.as_deref(),
         Some("essay-renamed.md")
     );
-    (doc_id, uri_2)
+    uri_2
 }
 
 fn assert_host_uri_errors_and_fallbacks(
@@ -2873,7 +2898,7 @@ fn host_document_uri_save_in_place_fallback_and_save_as_rebind() {
     let _ = app.update(Message::SaveActiveDocument);
     let saves_after = host.uri_saves.lock().unwrap().clone();
     assert_eq!(saves_after.len(), saves_before + 1);
-    assert_eq!(saves_after.last().expect("last save").0, internal_id.0);
+    assert_eq!(saves_after.last().expect("last save").0.doc_id, internal_id.0);
     assert_eq!(saves_after.last().expect("last save").1, uri_3);
     app.check_internal_invariants();
 }

@@ -12,9 +12,9 @@ use crate::platform::{mobile_document_path, mobile_host_mirror_path, trigger_sav
 #[cfg(target_arch = "wasm32")]
 use crate::platform::wasm_vfs_host_mirror_path;
 use crate::platform::{
-    HostDocumentUri, HostSaveOutcome, notify_platform_theme_pref, sanitize_leaf_filename,
-    set_platform_has_back_target, set_platform_undo_state, trigger_save_or_export_bytes_for_doc,
-    wasm_vfs_document_path,
+    HostDocSaveRef, HostDocumentUri, HostSaveOutcome, notify_platform_theme_pref,
+    sanitize_leaf_filename, set_platform_has_back_target, set_platform_undo_state,
+    trigger_save_or_export_bytes_for_doc, wasm_vfs_document_path,
 };
 use crate::workspace::{DocId, PaneId};
 #[cfg(target_arch = "wasm32")]
@@ -510,7 +510,7 @@ impl FolioApp {
     /// bound [`HostDocumentUri`] or falls back to the host Save As picker.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn save_active_document_via_host(&mut self, doc_id: DocId, force_dialog: bool) {
-        let Some((target_path, host_uri, name)) = self.documents.get(&doc_id).map(|open| {
+        let Some((target_path, host_uri, name, doc_version)) = self.documents.get(&doc_id).map(|open| {
             let name = sanitize_leaf_filename(&open.title);
             let target_path = if let Some(ref uri) = open.host_uri {
                 mobile_host_mirror_path(&name, uri)
@@ -519,7 +519,8 @@ impl FolioApp {
                     .clone()
                     .unwrap_or_else(|| mobile_document_path(&name))
             };
-            (target_path, open.host_uri.clone(), name)
+            let doc_version = open.doc.read(DocumentBuffer::version);
+            (target_path, open.host_uri.clone(), name, doc_version)
         }) else {
             return;
         };
@@ -531,17 +532,21 @@ impl FolioApp {
         else {
             return;
         };
+        let save_ref = HostDocSaveRef {
+            doc_id: doc_id.0,
+            doc_version,
+        };
         let mime = "text/markdown;charset=utf-8".to_owned();
         if !force_dialog
             && let Some(uri) = host_uri
         {
-            if trigger_save_to_host_uri(doc_id.0, &uri, &bytes) {
+            if trigger_save_to_host_uri(save_ref, &uri, &bytes) {
                 self.status_toast = format!("Saving {name}…");
             } else {
-                trigger_save_or_export_bytes_for_doc(doc_id.0, name, mime, bytes);
+                trigger_save_or_export_bytes_for_doc(save_ref, name, mime, bytes);
             }
         } else if force_dialog {
-            trigger_save_or_export_bytes_for_doc(doc_id.0, name, mime, bytes);
+            trigger_save_or_export_bytes_for_doc(save_ref, name, mime, bytes);
         }
     }
 
@@ -561,14 +566,19 @@ impl FolioApp {
             HostSaveOutcome::FallbackToSaveAs => {
                 if self.documents.contains_key(&id) {
                     self.ensure_citations_formatted_sync(id);
-                    let (name, bytes) = {
+                    let (name, bytes, current_version) = {
                         let open = &self.documents[&id];
                         let name = sanitize_leaf_filename(&open.title);
-                        let bytes = open.doc.read(DocumentBuffer::to_markdown).into_bytes();
-                        (name, bytes)
+                        let (bytes, ver) = open
+                            .doc
+                            .read(|d| (d.to_markdown().into_bytes(), d.version()));
+                        (name, bytes, ver)
                     };
                     trigger_save_or_export_bytes_for_doc(
-                        doc_id,
+                        HostDocSaveRef {
+                            doc_id,
+                            doc_version: current_version,
+                        },
                         name,
                         "text/markdown;charset=utf-8".to_owned(),
                         bytes,
