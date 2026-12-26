@@ -766,9 +766,11 @@
           check = mkReleaseApp "check";
           check-linux = mkReleaseApp "check-linux";
           check-macos = mkReleaseApp "check-macos";
+          check-android = mkReleaseApp "check-android";
           release = mkReleaseApp "release";
           release-tag = mkReleaseApp "release-tag";
           release-macos = mkReleaseApp "release-macos";
+          release-android = mkReleaseApp "release-android";
         }
       );
 

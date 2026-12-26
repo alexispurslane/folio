@@ -3,22 +3,30 @@
 #   - x86_64-linux   (local host on aleph)
 #   - aarch64-linux  (remote Nix builder, e.g. nix-rosetta)
 #   - aarch64-darwin (remote Nix builder, e.g. Alexiss-Mac-Studio)
+#   - android-arm64  (local x86_64-linux Android NDK build via nix develop + cargo xtask)
 #
 # Subcommands:
-#   check [ref]                         Build packages.<sys>.release for all 3 targets in parallel
-#                                       and post per-target GitHub commit statuses (nix / <sys>).
+#   check [ref]                         Build packages.<sys>.release for all 3 Nix targets in parallel
+#                                       plus android-arm64 on x86_64-linux (unless FOLIO_SKIP_ANDROID=1),
+#                                       and post per-target GitHub commit statuses (nix / <target>).
 #   check-linux [ref]                   Same as check for x86_64-linux and aarch64-linux only.
 #   check-macos [ref]                   Same as check for aarch64-darwin only.
-#   release <vX.Y.Z> [--notes-file F]   Build and test all 3 targets in parallel via Nix first;
+#   check-android [ref]                 Build and verify the Android arm64 APK via nix develop + xtask.
+#   release <vX.Y.Z> [--notes-file F]   Build and test all 3 Nix targets in parallel plus signed
+#                                       android-arm64 APK on x86_64-linux (unless FOLIO_SKIP_ANDROID=1);
 #                                       only after all targets pass, tag HEAD with <tag>, push
 #                                       main + <tag>, create/update the GitHub Release with all
-#                                       3 artifacts + SHA256SUMS.txt, and post commit statuses.
+#                                       artifacts + hybrid PQ .sig files + SHA256SUMS.txt, and post
+#                                       commit statuses.
 #   release-tag <vX.Y.Z> [--notes-file F]
-#                                       Build all 3 targets for an already-existing git tag <tag>,
+#                                       Build all targets for an already-existing git tag <tag>,
 #                                       post commit statuses, and create/update the GitHub Release.
 #   release-macos <vX.Y.Z>              Build and attach only the aarch64-darwin bundle for <tag>.
+#   release-android <vX.Y.Z>            Build and attach only the signed android-arm64 APK for <tag>.
 #
-# Override target systems at any time via FOLIO_SYSTEMS="x86_64-linux aarch64-linux".
+# Override target systems at any time via FOLIO_SYSTEMS="x86_64-linux aarch64-linux android-arm64".
+# Skip Android on x86_64-linux via FOLIO_SKIP_ANDROID=1.
+# Override release Android keystore via FOLIO_ANDROID_KEYSTORE (default ~/.config/folio/android-release.jks).
 set -euo pipefail
 
 ALL_SYSTEMS=(x86_64-linux aarch64-linux aarch64-darwin)
@@ -56,6 +64,7 @@ artifact_name_for() {
     x86_64-linux)   printf 'Folio-%s-x86_64.AppImage' "$tag" ;;
     aarch64-linux)  printf 'Folio-%s-aarch64.AppImage' "$tag" ;;
     aarch64-darwin) printf 'Folio-%s-aarch64-apple-darwin.app.zip' "$tag" ;;
+    android-arm64)  printf 'Folio-%s-android-arm64.apk' "$tag" ;;
     *)              die "unsupported system: ${sys}" ;;
   esac
 }
@@ -247,19 +256,181 @@ build_systems_parallel() {
   fi
 }
 
-resolve_systems() {
-  local default_group="$1"
-  if [ -n "${FOLIO_SYSTEMS:-}" ]; then
-    # shellcheck disable=SC2206
-    TARGET_SYSTEMS=(${FOLIO_SYSTEMS})
+android_sibling_pass_file() {
+  local ks="$1"
+  local dir base stem
+  dir="$(dirname -- "$ks")"
+  base="$(basename -- "$ks")"
+  if [[ "$base" == *.* ]]; then
+    stem="${base%.*}"
+  else
+    stem="$base"
+  fi
+  printf '%s/%s.pass' "$dir" "$stem"
+}
+
+has_android_release_key() {
+  local ks="${FOLIO_ANDROID_KEYSTORE:-$HOME/.config/folio/android-release.jks}"
+  [ -f "$ks" ] || return 1
+  if [ -n "${FOLIO_ANDROID_KEYSTORE_PASS_FILE:-}" ]; then
+    [ -f "$FOLIO_ANDROID_KEYSTORE_PASS_FILE" ]
+    return $?
+  fi
+  if [ -n "${FOLIO_ANDROID_KEYSTORE_PASS:-}" ]; then
     return 0
   fi
-  case "$default_group" in
-    all)   TARGET_SYSTEMS=("${ALL_SYSTEMS[@]}") ;;
-    linux) TARGET_SYSTEMS=("${LINUX_SYSTEMS[@]}") ;;
-    macos) TARGET_SYSTEMS=("${MACOS_SYSTEMS[@]}") ;;
-    *)     die "unknown target group: ${default_group}" ;;
+  local sibling
+  sibling="$(android_sibling_pass_file "$ks")"
+  [ -f "$sibling" ]
+}
+
+require_android_release_keystore() {
+  if [ "${FOLIO_ALLOW_UNSIGNED_RELEASE:-0}" = "1" ]; then
+    return 0
+  fi
+  local ks="${FOLIO_ANDROID_KEYSTORE:-$HOME/.config/folio/android-release.jks}"
+  [ -f "$ks" ] || die "Android release keystore not found: ${ks} (run 'cargo xtask android-keygen' or set FOLIO_ANDROID_KEYSTORE)"
+  if [ -n "${FOLIO_ANDROID_KEYSTORE_PASS_FILE:-}" ]; then
+    [ -f "$FOLIO_ANDROID_KEYSTORE_PASS_FILE" ] || die "FOLIO_ANDROID_KEYSTORE_PASS_FILE not found: ${FOLIO_ANDROID_KEYSTORE_PASS_FILE}"
+    return 0
+  fi
+  if [ -n "${FOLIO_ANDROID_KEYSTORE_PASS:-}" ]; then
+    return 0
+  fi
+  local sibling
+  sibling="$(android_sibling_pass_file "$ks")"
+  [ -f "$sibling" ] || die "Android release keystore password not found for ${ks} (expected ${sibling}, FOLIO_ANDROID_KEYSTORE_PASS_FILE, or FOLIO_ANDROID_KEYSTORE_PASS)"
+}
+
+cleanup_workdir() {
+  local workdir="$1"
+  if [ -d "${workdir}/android-src" ]; then
+    git worktree remove --force "${workdir}/android-src" >/dev/null 2>&1 || true
+  fi
+  rm -rf -- "${workdir}"
+}
+
+build_android_apk() {
+  local flake_ref="$1"
+  local sha="$2"
+  local post_status="$3"
+  local workdir="$4"
+  local signing_mode="$5"
+
+  local target="android-arm64"
+  local log_file="${workdir}/${target}.log"
+  local out_file="${workdir}/${target}.out"
+  local apk_out="${workdir}/android.apk"
+  local sign_flag
+
+  case "$signing_mode" in
+    release)
+      if [ "${FOLIO_ALLOW_UNSIGNED_RELEASE:-0}" = "1" ]; then
+        sign_flag="--debug-sign"
+      else
+        sign_flag="--release-sign"
+      fi
+      ;;
+    check)
+      if has_android_release_key; then
+        sign_flag="--release-sign"
+      else
+        sign_flag="--debug-sign"
+      fi
+      ;;
+    *)
+      die "unsupported Android signing mode: ${signing_mode}"
+      ;;
   esac
+
+  if [ "$post_status" -eq 1 ]; then
+    post_commit_status "$sha" "$target" "pending" "Building and verifying Android arm64 APK (${sign_flag})"
+  fi
+
+  local build_dir="$PWD"
+  local head_sha
+  head_sha="$(git rev-parse HEAD)"
+  if [ -n "$sha" ] && [ "$sha" != "$head_sha" ]; then
+    build_dir="${workdir}/android-src"
+    git worktree add --detach "$build_dir" "$sha" >/dev/null 2>&1
+  fi
+
+  local target_dir="${CARGO_TARGET_DIR:-${PWD}/target}"
+  say "building Android arm64 APK (${sign_flag}) via nix develop + cargo xtask"
+  info "[${target}] build dir: ${build_dir}"
+  local start_ts end_ts elapsed
+  start_ts="$(date +%s)"
+
+  if (
+    cd "$build_dir"
+    CARGO_TARGET_DIR="$target_dir" nix develop "${flake_ref}" --command \
+      cargo xtask build-android --abi arm64-v8a "${sign_flag}" --out "$apk_out"
+  ) >"$log_file" 2>&1 && [ -s "$apk_out" ]; then
+    end_ts="$(date +%s)"
+    elapsed=$((end_ts - start_ts))
+    printf '%s\n' "$apk_out" > "$out_file"
+    if [ "$post_status" -eq 1 ]; then
+      post_commit_status "$sha" "$target" "success" "Android arm64 APK build and verification passed (${elapsed}s)"
+    fi
+    info "[${target}] PASSED in ${elapsed}s -> ${apk_out}"
+    return 0
+  else
+    end_ts="$(date +%s)"
+    elapsed=$((end_ts - start_ts))
+    if [ "$post_status" -eq 1 ]; then
+      post_commit_status "$sha" "$target" "failure" "Android arm64 APK build or verification failed (${elapsed}s)"
+    fi
+    info "[${target}] FAILED in ${elapsed}s"
+    printf '\n--- tail of %s build log ---\n' "$target" >&2
+    tail -n 60 "$log_file" >&2 || true
+    return 1
+  fi
+}
+
+resolve_systems() {
+  local default_group="$1"
+  TARGET_NIX_SYSTEMS=()
+  INCLUDE_ANDROID=0
+  if [ "$default_group" = "android" ]; then
+    [ "$(host_linux_system)" = "x86_64-linux" ] || die "Android APK builds require an x86_64-linux host"
+    INCLUDE_ANDROID=1
+  elif [ -n "${FOLIO_SYSTEMS:-}" ]; then
+    local raw_systems=()
+    # shellcheck disable=SC2206
+    raw_systems=(${FOLIO_SYSTEMS})
+    local sys
+    for sys in "${raw_systems[@]}"; do
+      if [ "$sys" = "android-arm64" ]; then
+        [ "$(host_linux_system)" = "x86_64-linux" ] || die "Android APK builds require an x86_64-linux host"
+        INCLUDE_ANDROID=1
+      else
+        TARGET_NIX_SYSTEMS+=("$sys")
+      fi
+    done
+  else
+    case "$default_group" in
+      all)
+        TARGET_NIX_SYSTEMS=("${ALL_SYSTEMS[@]}")
+        if [ "$(host_linux_system)" = "x86_64-linux" ] && [ "${FOLIO_SKIP_ANDROID:-0}" != "1" ]; then
+          INCLUDE_ANDROID=1
+        fi
+        ;;
+      linux)
+        TARGET_NIX_SYSTEMS=("${LINUX_SYSTEMS[@]}")
+        ;;
+      macos)
+        TARGET_NIX_SYSTEMS=("${MACOS_SYSTEMS[@]}")
+        ;;
+      *)
+        die "unknown target group: ${default_group}"
+        ;;
+    esac
+  fi
+
+  ALL_BUILT_TARGETS=("${TARGET_NIX_SYSTEMS[@]}")
+  if [ "$INCLUDE_ANDROID" -eq 1 ]; then
+    ALL_BUILT_TARGETS+=("android-arm64")
+  fi
 }
 
 cmd_check() {
@@ -287,13 +458,18 @@ cmd_check() {
   local workdir
   workdir="$(mktemp -d)"
   # shellcheck disable=SC2064
-  trap "rm -rf -- '${workdir}'" EXIT
+  trap "cleanup_workdir '${workdir}'" EXIT
 
-  build_systems_parallel "$flake_ref" "$sha" "$post_status" "$workdir" "${TARGET_SYSTEMS[@]}"
+  if [ "${#TARGET_NIX_SYSTEMS[@]}" -gt 0 ]; then
+    build_systems_parallel "$flake_ref" "$sha" "$post_status" "$workdir" "${TARGET_NIX_SYSTEMS[@]}"
+  fi
+  if [ "$INCLUDE_ANDROID" -eq 1 ]; then
+    build_android_apk "$flake_ref" "$sha" "$post_status" "$workdir" check
+  fi
 
   say "all checks passed:"
   local sys out size
-  for sys in "${TARGET_SYSTEMS[@]}"; do
+  for sys in "${ALL_BUILT_TARGETS[@]}"; do
     out="$(cat "${workdir}/${sys}.out")"
     size="$(du -hL "$out" | cut -f1)"
     printf '  %-16s %s  %s\n' "$sys" "$size" "$out" >&2
@@ -461,14 +637,22 @@ cmd_release() {
     [ -f "$signing_key" ] || die "hybrid PQ release signing key not found: ${signing_key}"
     [ -f "crates/folio-integrations/release-signing.pub" ] || die "pinned hybrid PQ public key not found: crates/folio-integrations/release-signing.pub"
   fi
+  if [ "$INCLUDE_ANDROID" -eq 1 ]; then
+    require_android_release_keystore
+  fi
 
   local workdir
   workdir="$(mktemp -d)"
   # shellcheck disable=SC2064
-  trap "rm -rf -- '${workdir}'" EXIT
+  trap "cleanup_workdir '${workdir}'" EXIT
 
   local flake_ref="git+file://${PWD}?rev=${head_sha}"
-  build_systems_parallel "$flake_ref" "$head_sha" 0 "$workdir" "${TARGET_SYSTEMS[@]}"
+  if [ "${#TARGET_NIX_SYSTEMS[@]}" -gt 0 ]; then
+    build_systems_parallel "$flake_ref" "$head_sha" 0 "$workdir" "${TARGET_NIX_SYSTEMS[@]}"
+  fi
+  if [ "$INCLUDE_ANDROID" -eq 1 ]; then
+    build_android_apk "$flake_ref" "$head_sha" 0 "$workdir" release
+  fi
 
   if [ "$tag_exists" -eq 1 ]; then
     say "reusing existing tag ${TAG} on ${head_sha:0:7}"
@@ -481,7 +665,7 @@ cmd_release() {
   git push origin HEAD
   git push origin "$TAG"
 
-  publish_artifacts_to_release "$TAG" "$head_sha" "$flake_ref" "$NOTES_FILE" "$workdir" "${TARGET_SYSTEMS[@]}"
+  publish_artifacts_to_release "$TAG" "$head_sha" "$flake_ref" "$NOTES_FILE" "$workdir" "${ALL_BUILT_TARGETS[@]}"
 }
 
 cmd_release_tag() {
@@ -496,29 +680,39 @@ cmd_release_tag() {
     [ -f "$signing_key" ] || die "hybrid PQ release signing key not found: ${signing_key}"
     [ -f "crates/folio-integrations/release-signing.pub" ] || die "pinned hybrid PQ public key not found: crates/folio-integrations/release-signing.pub"
   fi
+  if [ "$INCLUDE_ANDROID" -eq 1 ]; then
+    require_android_release_keystore
+  fi
 
   local sha
   sha="$(git rev-parse --verify "${TAG}^{commit}")"
-  say "building and publishing ${TAG} (${sha:0:7}) for: ${TARGET_SYSTEMS[*]}"
+  say "building and publishing ${TAG} (${sha:0:7}) for: ${ALL_BUILT_TARGETS[*]}"
 
   local workdir
   workdir="$(mktemp -d)"
   # shellcheck disable=SC2064
-  trap "rm -rf -- '${workdir}'" EXIT
+  trap "cleanup_workdir '${workdir}'" EXIT
 
   local flake_ref="git+file://${PWD}?rev=${sha}"
-  build_systems_parallel "$flake_ref" "$sha" 1 "$workdir" "${TARGET_SYSTEMS[@]}"
-  publish_artifacts_to_release "$TAG" "$sha" "$flake_ref" "$NOTES_FILE" "$workdir" "${TARGET_SYSTEMS[@]}"
+  if [ "${#TARGET_NIX_SYSTEMS[@]}" -gt 0 ]; then
+    build_systems_parallel "$flake_ref" "$sha" 1 "$workdir" "${TARGET_NIX_SYSTEMS[@]}"
+  fi
+  if [ "$INCLUDE_ANDROID" -eq 1 ]; then
+    build_android_apk "$flake_ref" "$sha" 1 "$workdir" release
+  fi
+  publish_artifacts_to_release "$TAG" "$sha" "$flake_ref" "$NOTES_FILE" "$workdir" "${ALL_BUILT_TARGETS[@]}"
 }
 
 subcmd="${1:-}"
 shift || true
 case "$subcmd" in
-  check)         cmd_check all "$@" ;;
-  check-linux)   cmd_check linux "$@" ;;
-  check-macos)   cmd_check macos "$@" ;;
-  release)       cmd_release all "$@" ;;
-  release-tag)   cmd_release_tag all "$@" ;;
-  release-macos) cmd_release_tag macos "$@" ;;
-  *)             die "usage: nix-release.sh <check|check-linux|check-macos|release|release-tag|release-macos> [args...]" ;;
+  check)           cmd_check all "$@" ;;
+  check-linux)     cmd_check linux "$@" ;;
+  check-macos)     cmd_check macos "$@" ;;
+  check-android)   cmd_check android "$@" ;;
+  release)         cmd_release all "$@" ;;
+  release-tag)     cmd_release_tag all "$@" ;;
+  release-macos)   cmd_release_tag macos "$@" ;;
+  release-android) cmd_release_tag android "$@" ;;
+  *)               die "usage: nix-release.sh <check|check-linux|check-macos|check-android|release|release-tag|release-macos|release-android> [args...]" ;;
 esac

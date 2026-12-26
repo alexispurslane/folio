@@ -4,7 +4,7 @@
 mod android;
 mod ios;
 
-pub use android::run_build_android;
+pub use android::{run_android_keygen, run_build_android};
 pub use ios::run_build_ios;
 
 use std::env;
