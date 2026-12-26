@@ -5,12 +5,14 @@
 use crate::app::run_mobile_app;
 use crate::platform::{
     MobileAppDirs, NativeImeUiSnapshot, PlatformHostCallbacks, SafeInsets, deliver_back_pressed,
-    deliver_clipboard_meta_changed, deliver_external_bytes, deliver_picked_file,
-    deliver_redo_request, deliver_safe_insets, deliver_undo_request, load_mobile_services,
-    push_ime_commit, push_ime_preedit, push_surrounding_insert_paragraph_break,
-    push_surrounding_merge_prev, push_surrounding_replace, set_host_callbacks, set_mobile_app_dirs,
-    surrounding_snapshot_json, update_native_ime_enabled, update_native_ime_rect,
+    deliver_clipboard_meta_changed, deliver_external_bytes, deliver_oauth_callback_url,
+    deliver_picked_file, deliver_redo_request, deliver_safe_insets, deliver_system_appearance,
+    deliver_undo_request, load_mobile_services, push_ime_commit, push_ime_preedit,
+    push_surrounding_insert_paragraph_break, push_surrounding_merge_prev, push_surrounding_replace,
+    set_host_callbacks, set_mobile_app_dirs, surrounding_snapshot_json, update_native_ime_enabled,
+    update_native_ime_rect,
 };
+use crate::theme::SystemAppearance;
 use iced_winit::clipboard::{HostClipboardBackend, set_host_clipboard_backend};
 use iced_winit::core::input_method::Purpose;
 use iced_winit::platform_ime::{PlatformImeBackend, SurroundingText, set_ime_backend};
@@ -247,6 +249,21 @@ impl PlatformHostCallbacks for AndroidJniHost {
             )?;
             Ok(())
         });
+    }
+
+    fn open_oauth_auth_sheet(&self, auth_url: &str, redirect_prefix: &str) -> bool {
+        self.with_env_graceful(|env, cls| {
+            let jauth = JString::from_str(env, auth_url)?;
+            let jredirect = JString::from_str(env, redirect_prefix)?;
+            let val = env.call_static_method(
+                cls,
+                jni_str!("onRustOpenOAuthAuthSheet"),
+                jni_sig!("(Ljava/lang/String;Ljava/lang/String;)Z"),
+                &[JValue::from(&jauth), JValue::from(&jredirect)],
+            )?;
+            val.z()
+        })
+        .unwrap_or(false)
     }
 }
 
@@ -566,4 +583,40 @@ pub extern "system" fn Java_dev_alexispurslane_folio_MainActivity_nativeOnExtern
             Ok(())
         })
         .resolve::<LogErrorAndDefault>();
+}
+
+/// Delivers an OAuth callback URL from a deep link intent or the native auth-sheet `WebView`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_alexispurslane_folio_MainActivity_nativeOnOAuthCallbackUrl<
+    'local,
+>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    url: JString<'local>,
+) {
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<()> {
+            if !url.is_null() {
+                let url_str = url.try_to_string(env)?;
+                deliver_oauth_callback_url(url_str);
+            }
+            Ok(())
+        })
+        .resolve::<LogErrorAndDefault>();
+}
+
+/// Delivers live Android system night-mode changes to Folio.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_alexispurslane_folio_MainActivity_nativeOnSystemAppearanceChanged<
+    'local,
+>(
+    _unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    is_dark: jboolean,
+) {
+    deliver_system_appearance(if is_dark {
+        SystemAppearance::Dark
+    } else {
+        SystemAppearance::Light
+    });
 }

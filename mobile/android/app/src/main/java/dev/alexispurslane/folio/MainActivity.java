@@ -8,6 +8,7 @@ import android.content.ClipDescription;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.res.Configuration;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Insets;
@@ -80,6 +81,7 @@ public final class MainActivity extends NativeActivity {
     private static volatile String clipboardMirror = "";
 
     private FolioImeView imeView;
+    private FolioOAuthSheetDialog activeOAuthDialog;
     private ClipboardManager clipboardManager;
     private ClipboardManager.OnPrimaryClipChangedListener clipChangedListener;
     private volatile boolean ignoreNextClipChanged = false;
@@ -89,6 +91,8 @@ public final class MainActivity extends NativeActivity {
     private boolean backCallbackRegistered = false;
     private long pendingOpenRequestId = 0L;
     private byte[] pendingSaveBytes = null;
+    private boolean hasSentSystemAppearance = false;
+    private boolean lastSentSystemDark = false;
     private boolean hasSentSafeInsets = false;
     private int lastSentTopPx = -1;
     private int lastSentRightPx = -1;
@@ -129,6 +133,10 @@ public final class MainActivity extends NativeActivity {
     private static native void nativeOnFilePicked(long requestId, String name, byte[] data);
 
     private static native void nativeOnExternalBytes(String name, byte[] data);
+
+    private static native void nativeOnOAuthCallbackUrl(String url);
+
+    private static native void nativeOnSystemAppearanceChanged(boolean isDark);
 
     // -------------------------------------------------------------------------
     // Static JNI callbacks invoked by AndroidJniHost in crates/folio-ui/src/android_shell.rs
@@ -267,6 +275,21 @@ public final class MainActivity extends NativeActivity {
         }
     }
 
+    public static boolean onRustOpenOAuthAuthSheet(String authUrl, String redirectPrefix) {
+        if (authUrl == null
+                || authUrl.trim().isEmpty()
+                || redirectPrefix == null
+                || redirectPrefix.trim().isEmpty()) {
+            return false;
+        }
+        MainActivity activity = currentActivity.get();
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+            return false;
+        }
+        activity.runOnUiThread(() -> activity.openOAuthAuthSheetOnUiThread(authUrl, redirectPrefix));
+        return true;
+    }
+
     // -------------------------------------------------------------------------
     // Activity lifecycle
     // -------------------------------------------------------------------------
@@ -274,6 +297,7 @@ public final class MainActivity extends NativeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         currentActivity = new WeakReference<>(this);
+        reportSystemAppearance(getResources().getConfiguration());
         super.onCreate(savedInstanceState);
 
         configureEdgeToEdge();
@@ -290,10 +314,17 @@ public final class MainActivity extends NativeActivity {
     protected void onResume() {
         super.onResume();
         currentActivity = new WeakReference<>(this);
+        reportSystemAppearance(getResources().getConfiguration());
         View decor = getWindow().getDecorView();
         if (decor != null) {
             decor.requestApplyInsets();
         }
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        reportSystemAppearance(newConfig);
     }
 
     @Override
@@ -344,6 +375,7 @@ public final class MainActivity extends NativeActivity {
 
     @Override
     protected void onDestroy() {
+        dismissActiveOAuthDialog();
         if (Build.VERSION.SDK_INT >= 33 && backCallbackRegistered && backCallback != null) {
             getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);
             backCallbackRegistered = false;
@@ -763,6 +795,58 @@ public final class MainActivity extends NativeActivity {
         }
     }
 
+    private static boolean isNightModeDark(Configuration config) {
+        return config != null
+                && (config.uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                        == Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    private void reportSystemAppearance(Configuration config) {
+        if (config == null) {
+            return;
+        }
+        boolean isDark = isNightModeDark(config);
+        if (!hasSentSystemAppearance || isDark != lastSentSystemDark) {
+            hasSentSystemAppearance = true;
+            lastSentSystemDark = isDark;
+            nativeOnSystemAppearanceChanged(isDark);
+        }
+    }
+
+    private void openOAuthAuthSheetOnUiThread(String authUrl, String redirectPrefix) {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+        dismissActiveOAuthDialog();
+        boolean isDark;
+        synchronized (HOST_STATE_LOCK) {
+            isDark = HOST_STATE.hasTheme
+                    ? HOST_STATE.themeDark
+                    : isNightModeDark(getResources().getConfiguration());
+        }
+        FolioOAuthSheetDialog dialog = new FolioOAuthSheetDialog(
+                this,
+                authUrl,
+                redirectPrefix,
+                isDark,
+                MainActivity::nativeOnOAuthCallbackUrl);
+        dialog.setOnDismissListener(d -> {
+            if (activeOAuthDialog == dialog) {
+                activeOAuthDialog = null;
+            }
+        });
+        activeOAuthDialog = dialog;
+        dialog.show();
+    }
+
+    private void dismissActiveOAuthDialog() {
+        FolioOAuthSheetDialog dialog = activeOAuthDialog;
+        activeOAuthDialog = null;
+        if (dialog != null) {
+            dialog.dismiss();
+        }
+    }
+
     private void openUrlOnUiThread(String url) {
         try {
             Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
@@ -777,6 +861,19 @@ public final class MainActivity extends NativeActivity {
         }
         Uri uri = intent.getData();
         if (uri == null) {
+            return;
+        }
+        String scheme = uri.getScheme();
+        if ("io.github.alexispurslane".equalsIgnoreCase(scheme)) {
+            if (uri.getAuthority() == null && "/oauth/callback".equals(uri.getPath())) {
+                nativeOnOAuthCallbackUrl(uri.toString());
+            }
+            return;
+        }
+        if ("folio".equalsIgnoreCase(scheme)) {
+            if ("oauth".equalsIgnoreCase(uri.getHost())) {
+                nativeOnOAuthCallbackUrl(uri.toString());
+            }
             return;
         }
         readUriAsync(uri, MainActivity::nativeOnExternalBytes);
