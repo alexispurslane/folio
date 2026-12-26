@@ -1105,6 +1105,7 @@ proptest! {
         br_x in 8.0f32..=200.0,
         br_y in -20.0f32..=1000.0,
         br_h in 20.0f32..=900.0,
+        pill_h in prop_oneof![Just(28.0f32), Just(56.0f32)],
     ) {
         let br_w = (vp_w - br_x - 12.0).max(80.0);
         let br = folio_ui::VisibleBlockRect {
@@ -1118,7 +1119,7 @@ proptest! {
             content_indent_x: 0.0,
             content_top_pad_y: 0.0,
         };
-        let pill = Size::new(68.0, 28.0);
+        let pill = Size::new(if pill_h > 40.0 { 268.0 } else { 68.0 }, pill_h);
         let pos = compute_active_block_handle_pos(br, Size::new(vp_w, vp_h), pill);
         prop_assert!(pos.x.is_finite() && pos.y.is_finite());
         prop_assert!(pos.x >= 0.0 && pos.x + pill.width <= vp_w + 0.5);
@@ -1130,18 +1131,20 @@ proptest! {
             pos.x,
             expected_right
         );
-        if br.y >= pill.height + 4.0 && br.y <= vp_h - 4.0 {
+        if br.y >= pill.height + 2.0 && br.y <= vp_h - 4.0 {
             prop_assert!(
                 pos.y + pill.height <= br.y + 0.5,
                 "when room exists above the active block (br.y={}), pill must sit above it (pos.y={})",
                 br.y,
                 pos.y
             );
-        } else if br.y >= 12.0 && br.y <= vp_h - 4.0 {
+        } else if br.y + br.height + 4.0 + pill.height <= vp_h {
             prop_assert!(
-                pos.y <= 4.0,
-                "top-of-document block (br.y={}) must tuck pill into top margin instead of covering block 1 (pos.y={})",
+                pos.y >= br.y + br.height + 3.5,
+                "top-of-document block (br.y={}, br.h={}, pill_h={}) must flip pill below block instead of covering its text (pos.y={})",
                 br.y,
+                br.height,
+                pill.height,
                 pos.y
             );
         }

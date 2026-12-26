@@ -641,7 +641,7 @@ impl FolioApp {
 
         column![
             kit::text_field(
-                "Search history and bookmarks by title or URL...",
+                "Search title or URL...",
                 &self.citations_ui.bookmarks_query,
                 Message::BookmarksQueryChanged,
                 p,

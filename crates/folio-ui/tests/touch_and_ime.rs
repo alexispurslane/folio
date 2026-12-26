@@ -1506,6 +1506,12 @@ fn touch_selection_promotes_only_when_every_intersecting_block_is_fully_selected
     assert!(app.has_platform_back_target());
     assert!(app.handle_platform_back_request());
     assert_eq!(app.active_selected_block_count(), 0);
+
+    // Inline text selection (Bubble C) must also register as a Back target and clear on Back.
+    app.set_active_cursor_and_mark(DocPos::new(1, 10), Some(DocPos::new(1, 5)));
+    assert!(app.has_platform_back_target());
+    assert!(app.handle_platform_back_request());
+    assert!(!app.has_platform_back_target());
 }
 
 fn assert_bubble_b_block_menu_dedup(app: &FolioApp, vp: (f32, f32)) {

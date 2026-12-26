@@ -109,10 +109,8 @@ pub fn compute_active_block_handle_pos(
     let raw_x = br_x + br_w - pw;
     let raw_y = if br_y >= ph + GAP && br_y <= vp_h - GAP {
         br_y - ph - GAP
-    } else if content_top >= ph + GAP && br_y <= vp_h - GAP {
-        content_top - ph - GAP
-    } else if br_y >= 12.0 && br_y <= vp_h - GAP {
-        2.0_f32.min(max_y)
+    } else if content_top >= ph + 2.0 && br_y <= vp_h - GAP {
+        (content_top - ph - GAP).max(2.0)
     } else if br_y + br_h + GAP + ph <= vp_h {
         (br_y + br_h + GAP).max(GAP)
     } else {
