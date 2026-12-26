@@ -940,7 +940,11 @@ impl FolioApp {
             on_prev: Message::StepSpellingIssue { forward: false },
             on_next: Message::StepSpellingIssue { forward: true },
             focused_section,
-            map_hint: "F7 / Shift+F7 · Tab fixes",
+            map_hint: if self.show_desktop_shortcut_hints() {
+                "F7 / Shift+F7 · Tab fixes"
+            } else {
+                ""
+            },
             map_view: UnifiedDocumentMapView {
                 backing: DocumentMapBacking::Virtual(Arc::clone(&self.doc_map.source)),
                 collapsed_headings: self.active_collapsed_headings(),
