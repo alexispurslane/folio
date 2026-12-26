@@ -213,3 +213,30 @@ pub fn reset_on_lifecycle() {
         st.pacer.on_lifecycle_reset();
     }
 }
+
+type SuspendObserver = Arc<dyn Fn() + Send + Sync>;
+
+static SUSPEND_OBSERVER: OnceLock<Mutex<Option<SuspendObserver>>> = OnceLock::new();
+
+fn suspend_observer_cell() -> &'static Mutex<Option<SuspendObserver>> {
+    SUSPEND_OBSERVER.get_or_init(|| Mutex::new(None))
+}
+
+/// Registers a process-wide observer invoked when the windowing layer enters `Event::Suspended`.
+pub fn set_suspend_observer(observer: Option<SuspendObserver>) {
+    if let Ok(mut guard) = suspend_observer_cell().lock() {
+        *guard = observer;
+    }
+}
+
+/// Notifies any registered suspend observer that the application entered `Event::Suspended`.
+/// Drops the observer mutex before calling the closure so callbacks cannot deadlock re-entrantly.
+pub fn notify_lifecycle_suspended() {
+    let observer = suspend_observer_cell()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    if let Some(observer) = observer {
+        observer();
+    }
+}

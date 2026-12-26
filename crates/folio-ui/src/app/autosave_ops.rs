@@ -569,6 +569,7 @@ pub(super) fn build_initial_documents_with_recovery(
             OpenDocument {
                 id: doc_id,
                 path: entry.path,
+                host_uri: None,
                 base_sha256: entry.base_sha256,
                 untitled_slot: entry.untitled_slot,
                 title: entry.title,

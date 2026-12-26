@@ -549,6 +549,7 @@ impl FolioApp {
             OpenDocument {
                 id: spec.id,
                 path: spec.path,
+                host_uri: None,
                 base_sha256: spec.base_sha256,
                 untitled_slot: None,
                 title: spec.title,
@@ -1125,37 +1126,6 @@ impl FolioApp {
             } else {
                 self.save_active_document_desktop(doc_id, force_dialog);
             }
-        }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn save_active_document_via_host(&mut self, doc_id: DocId, force_dialog: bool) {
-        let Some(target_path) = self.documents.get(&doc_id).map(|open| {
-            open.path
-                .clone()
-                .unwrap_or_else(|| crate::platform::mobile_document_path(&open.title))
-        }) else {
-            return;
-        };
-        if let Some(parent) = target_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(bytes) = self.write_document_to_store(
-            doc_id,
-            target_path.clone(),
-            &folio_core::vfs::NativeFs,
-        ) && force_dialog
-        {
-            let name = target_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("Untitled.md")
-                .to_owned();
-            crate::platform::trigger_save_or_export_bytes(
-                name,
-                "text/markdown;charset=utf-8".to_owned(),
-                bytes,
-            );
         }
     }
 

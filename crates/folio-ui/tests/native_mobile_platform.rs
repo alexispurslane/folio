@@ -13,13 +13,14 @@ use folio_ui::app::{
     SETTINGS_FIREFOX_STATUS_ID, SettingsTab, ThemeChoice, WorkerEvent, coalesce_worker_events,
 };
 use folio_ui::platform::{
-    MobileAppDirs, PlatformHostCallbacks, SafeInsets, attach_host_worker_sender,
-    clear_host_callbacks, clear_mobile_app_dirs, current_system_appearance, default_cache_dir,
-    default_config_dir, default_data_dir, default_documents_dir, deliver_clipboard_meta_changed,
-    deliver_oauth_auth_sheet_cancelled, deliver_oauth_callback_url, deliver_redo_request,
-    deliver_system_appearance, deliver_undo_request, platform_undo_state,
-    set_current_system_appearance, set_host_callbacks, set_mobile_app_dirs,
-    surrounding_snapshot_json, uses_host_file_picker, uses_virtual_ime,
+    HostDocumentUri, HostSaveOutcome, MobileAppDirs, PlatformHostCallbacks, SafeInsets,
+    attach_host_worker_sender, clear_host_callbacks, clear_mobile_app_dirs,
+    current_system_appearance, default_cache_dir, default_config_dir, default_data_dir,
+    default_documents_dir, deliver_clipboard_meta_changed, deliver_host_save_completed,
+    deliver_lifecycle_suspended, deliver_oauth_auth_sheet_cancelled, deliver_oauth_callback_url,
+    deliver_picked_file_with_uri, deliver_redo_request, deliver_system_appearance,
+    deliver_undo_request, platform_undo_state, set_current_system_appearance, set_host_callbacks,
+    set_mobile_app_dirs, surrounding_snapshot_json, uses_host_file_picker, uses_virtual_ime,
 };
 use folio_ui::{FolioApp, PaperTheme, SystemAppearance, ThemePreference};
 use iced::Size;
@@ -144,10 +145,15 @@ impl HostClipboardBackend for MockClipboardBackend {
     }
 }
 
+type RecordedDocSave = (u64, String, String, Vec<u8>);
+
 #[derive(Default)]
 struct RecordingHostCallbacks {
     open_requests: Mutex<Vec<(u64, String)>>,
     saved_files: Mutex<Vec<(String, String, Vec<u8>)>>,
+    doc_save_as_files: Mutex<Vec<RecordedDocSave>>,
+    save_to_host_uri_supported: AtomicBool,
+    uri_saves: Mutex<Vec<(u64, HostDocumentUri, Vec<u8>)>>,
     themes: Mutex<Vec<(String, bool)>>,
     follows_system: Mutex<Vec<bool>>,
     back_targets: Mutex<Vec<bool>>,
@@ -170,6 +176,36 @@ impl PlatformHostCallbacks for RecordingHostCallbacks {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push((suggested_name.to_owned(), mime_type.to_owned(), bytes.to_vec()));
+    }
+
+    fn save_file_bytes_for_doc(
+        &self,
+        doc_id: u64,
+        suggested_name: &str,
+        mime_type: &str,
+        bytes: &[u8],
+    ) {
+        self.doc_save_as_files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((
+                doc_id,
+                suggested_name.to_owned(),
+                mime_type.to_owned(),
+                bytes.to_vec(),
+            ));
+        self.save_file_bytes(suggested_name, mime_type, bytes);
+    }
+
+    fn save_to_host_uri(&self, doc_id: u64, uri: &HostDocumentUri, bytes: &[u8]) -> bool {
+        if !self.save_to_host_uri_supported.load(Ordering::Acquire) {
+            return false;
+        }
+        self.uri_saves
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((doc_id, uri.clone(), bytes.to_vec()));
+        true
     }
 
     fn set_theme(&self, hex_bg: &str, is_dark: bool) {
@@ -514,6 +550,7 @@ fn mobile_posix_app_dirs_and_host_file_picker_open_and_save_on_real_disk() {
     let _ = app.update(Message::Worker(WorkerEvent::ExternalBytesOpened {
         name: "../nested/field-notes.md".to_owned(),
         bytes: b"# Field Notes\n\nObserved on real POSIX disk.".to_vec(),
+        host_uri: None,
     }));
 
     // Then Folio persists the opened Markdown file to real POSIX disk inside documents_dir (not WasmVfs)
@@ -2503,5 +2540,390 @@ proptest! {
                 }
             }
         }
+    }
+}
+
+fn setup_mobile_host_sandbox() -> (TempDir, MobileAppDirs, Arc<RecordingHostCallbacks>, FolioApp) {
+    let sandbox = TempDir::new().expect("sandbox temp dir");
+    let dirs = MobileAppDirs {
+        config_dir: sandbox.path().join("config"),
+        data_dir: sandbox.path().join("data"),
+        cache_dir: sandbox.path().join("cache"),
+        documents_dir: sandbox.path().join("documents"),
+        bundled_font_dir: None,
+        bundled_dict_dir: None,
+    };
+    set_mobile_app_dirs(dirs.clone());
+    let host = Arc::new(RecordingHostCallbacks::default());
+    host.save_to_host_uri_supported.store(true, Ordering::Release);
+    set_host_callbacks(Arc::clone(&host) as Arc<dyn PlatformHostCallbacks>);
+    let (mut app, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: shared_fonts(),
+        spell_dict: shared_spell_dict(),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: Vec::new(),
+        settings_path: Some(dirs.config_dir.join("settings.json")),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    app.set_motion_instant_mode(true);
+    attach_host_worker_sender(app.worker_event_sender());
+    (sandbox, dirs, host, app)
+}
+
+fn assert_host_uri_lifecycle(host: &RecordingHostCallbacks, app: &mut FolioApp) {
+    let (doc_id, uri_2) = assert_host_uri_write_and_rebind(host, app);
+    assert_host_uri_errors_and_fallbacks(host, app, doc_id, &uri_2);
+}
+
+fn assert_host_uri_write_and_rebind(
+    host: &RecordingHostCallbacks,
+    app: &mut FolioApp,
+) -> (folio_ui::DocId, HostDocumentUri) {
+    let raw_uri_1 =
+        "content://com.android.externalstorage.documents/document/primary%3ANotes%2Fessay.md";
+    let uri_1 = HostDocumentUri::parse(raw_uri_1).expect("valid SAF URI 1");
+    deliver_picked_file_with_uri(
+        1,
+        "essay.md".to_owned(),
+        b"# Essay\n\nBody.".to_vec(),
+        Some(raw_uri_1.to_owned()),
+    );
+    let _ = app.drain_worker_events_sync();
+
+    let doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
+    assert_eq!(app.documents[&doc_id].host_uri.as_ref(), Some(&uri_1));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_title.as_deref(),
+        Some("essay.md")
+    );
+    assert!(
+        app.inspect_ui_state()
+            .active_doc_path
+            .as_deref()
+            .is_some_and(|p| p.starts_with(default_documents_dir()))
+    );
+
+    // Edit and save: direct URI write-back must run without triggering Save As.
+    app.insert_text_in_active_pane(" Edited.");
+    let ver_1 = app.documents[&doc_id].doc.read(|d| d.version());
+    let _ = app.update(Message::SaveActiveDocument);
+    let uri_saves = host.uri_saves.lock().unwrap().clone();
+    assert_eq!(uri_saves.len(), 1);
+    assert_eq!(uri_saves[0].0, doc_id.0);
+    assert_eq!(uri_saves[0].1, uri_1);
+    assert!(String::from_utf8_lossy(&uri_saves[0].2).contains("Edited."));
+    assert!(host.saved_files.lock().unwrap().is_empty());
+    assert!(host.doc_save_as_files.lock().unwrap().is_empty());
+
+    // Host reports Written -> clean state and toast.
+    deliver_host_save_completed(
+        doc_id.0,
+        ver_1,
+        HostSaveOutcome::Written {
+            host_uri: None,
+            display_name: None,
+        },
+    );
+    let _ = app.drain_worker_events_sync();
+    assert!(!app.documents[&doc_id].dirty);
+    assert_eq!(
+        app.active_doc_autosave_state(),
+        folio_core::AutosaveState::Clean
+    );
+    assert_eq!(app.inspect_ui_state().status_toast, "Saved essay.md");
+    app.check_internal_invariants();
+
+    // Host reports FallbackToSaveAs -> seamlessly opens Save As picker for doc_id.
+    deliver_host_save_completed(doc_id.0, ver_1, HostSaveOutcome::FallbackToSaveAs);
+    let _ = app.drain_worker_events_sync();
+    let save_as_after_fallback = host.doc_save_as_files.lock().unwrap().clone();
+    assert_eq!(save_as_after_fallback.len(), 1);
+    assert_eq!(save_as_after_fallback[0].0, doc_id.0);
+    assert_eq!(save_as_after_fallback[0].1, "essay.md");
+    assert!(save_as_after_fallback[0].2.contains("text/markdown"));
+    assert!(String::from_utf8_lossy(&save_as_after_fallback[0].3).contains("Edited."));
+
+    // Written with new URI + display_name rebinds future direct saves and updates title.
+    let raw_uri_2 =
+        "content://com.android.externalstorage.documents/document/primary%3AArchive%2Fessay-renamed.md";
+    let uri_2 = HostDocumentUri::parse(raw_uri_2).expect("valid SAF URI 2");
+    deliver_host_save_completed(
+        doc_id.0,
+        ver_1,
+        HostSaveOutcome::Written {
+            host_uri: Some(uri_2.clone()),
+            display_name: Some("essay-renamed.md".to_owned()),
+        },
+    );
+    let _ = app.drain_worker_events_sync();
+    assert_eq!(app.documents[&doc_id].host_uri.as_ref(), Some(&uri_2));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_title.as_deref(),
+        Some("essay-renamed.md")
+    );
+    assert_eq!(app.inspect_ui_state().status_toast, "Saved essay-renamed.md");
+
+    app.insert_text_in_active_pane(" Second edit.");
+    let _ = app.update(Message::SaveActiveDocument);
+    let uri_saves = host.uri_saves.lock().unwrap().clone();
+    assert_eq!(uri_saves.len(), 2);
+    assert_eq!(uri_saves[1].1, uri_2);
+    assert!(String::from_utf8_lossy(&uri_saves[1].2).contains("Second edit."));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_title.as_deref(),
+        Some("essay-renamed.md")
+    );
+    (doc_id, uri_2)
+}
+
+fn assert_host_uri_errors_and_fallbacks(
+    host: &RecordingHostCallbacks,
+    app: &mut FolioApp,
+    doc_id: folio_ui::DocId,
+    uri_2: &HostDocumentUri,
+) {
+    // Failed marks doc dirty with error toast; Cancelled leaves state intact and clears toast.
+    let ver_2 = app.documents[&doc_id].doc.read(|d| d.version());
+    deliver_host_save_completed(
+        doc_id.0,
+        ver_2,
+        HostSaveOutcome::Failed("permission revoked".to_owned()),
+    );
+    let _ = app.drain_worker_events_sync();
+    assert!(app.documents[&doc_id].dirty);
+    assert_eq!(
+        app.inspect_ui_state().status_toast,
+        "Save failed: permission revoked"
+    );
+    app.check_internal_invariants();
+
+    deliver_host_save_completed(doc_id.0, ver_2, HostSaveOutcome::Cancelled);
+    let _ = app.drain_worker_events_sync();
+    assert!(app.documents[&doc_id].dirty);
+    assert_eq!(app.documents[&doc_id].host_uri.as_ref(), Some(uri_2));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_title.as_deref(),
+        Some("essay-renamed.md")
+    );
+    assert!(app.inspect_ui_state().status_toast.is_empty());
+    app.check_internal_invariants();
+
+    // SaveAsActiveDocument always opens Save As picker even when host_uri is bound.
+    let uri_save_count_before = host.uri_saves.lock().unwrap().len();
+    let save_as_count_before = host.doc_save_as_files.lock().unwrap().len();
+    let _ = app.update(Message::SaveAsActiveDocument);
+    assert_eq!(host.uri_saves.lock().unwrap().len(), uri_save_count_before);
+    assert_eq!(
+        host.doc_save_as_files.lock().unwrap().len(),
+        save_as_count_before + 1
+    );
+
+    // When host does not support direct URI write-back, Save falls back immediately to Save As.
+    host.save_to_host_uri_supported.store(false, Ordering::Release);
+    let _ = app.update(Message::SaveActiveDocument);
+    assert_eq!(
+        host.doc_save_as_files.lock().unwrap().len(),
+        save_as_count_before + 2
+    );
+    host.save_to_host_uri_supported.store(true, Ordering::Release);
+}
+
+#[test]
+fn platform_lifecycle_suspended_flushes_dirty_autosave_immediately_bypassing_debounce() {
+    let _lock = lock_global_platform_hooks();
+    let _guard = HookCleanupGuard;
+
+    let (_dir, mut app) = boot_app_with_text("# Draft\n\nInitial line.");
+    app.set_autosave_clock_ms(Some(1_000));
+    attach_host_worker_sender(app.worker_event_sender());
+
+    let doc_path = app.inspect_ui_state().active_doc_path.expect("doc path");
+    let autosave_path = app
+        .autosave_dir()
+        .join(folio_core::autosave_filename_for_path(&doc_path));
+
+    // Edit without advancing the 1 s debounce clock: autosave must still be pending and absent.
+    app.insert_text_in_active_pane(" Suspend flush one.");
+    assert!(matches!(
+        app.active_doc_autosave_state(),
+        folio_core::AutosaveState::DirtyPending { .. }
+    ));
+    assert!(!autosave_path.exists());
+
+    // Direct suspend delivery flushes immediately and atomically writes the snapshot.
+    deliver_lifecycle_suspended();
+    let _ = app.drain_worker_events_sync();
+    assert!(matches!(
+        app.active_doc_autosave_state(),
+        folio_core::AutosaveState::Autosaved { .. }
+    ));
+    assert!(autosave_path.exists());
+    assert!(
+        std::fs::read_to_string(&autosave_path)
+            .expect("read autosave")
+            .contains("Suspend flush one.")
+    );
+    app.check_internal_invariants();
+
+    // winit Event::Suspended observer wired by attach_host_worker_sender also flushes immediately.
+    app.insert_text_in_active_pane(" Via winit observer.");
+    assert!(matches!(
+        app.active_doc_autosave_state(),
+        folio_core::AutosaveState::DirtyPending { .. }
+    ));
+    iced_winit::vsync::notify_lifecycle_suspended();
+    let _ = app.drain_worker_events_sync();
+    assert!(matches!(
+        app.active_doc_autosave_state(),
+        folio_core::AutosaveState::Autosaved { .. }
+    ));
+    assert!(
+        std::fs::read_to_string(&autosave_path)
+            .expect("read updated autosave")
+            .contains("Via winit observer.")
+    );
+
+    // Repeating suspend when already autosaved or clean is idempotent and recreates no backup.
+    deliver_lifecycle_suspended();
+    let _ = app.drain_worker_events_sync();
+    let _ = app.update(Message::SaveActiveDocument);
+    assert_eq!(
+        app.active_doc_autosave_state(),
+        folio_core::AutosaveState::Clean
+    );
+    assert!(!autosave_path.exists());
+    deliver_lifecycle_suspended();
+    let _ = app.drain_worker_events_sync();
+    assert_eq!(
+        app.active_doc_autosave_state(),
+        folio_core::AutosaveState::Clean
+    );
+    assert!(!autosave_path.exists());
+    app.check_internal_invariants();
+}
+
+#[test]
+fn host_document_uri_save_in_place_fallback_and_save_as_rebind() {
+    let _lock = lock_global_platform_hooks();
+    let _guard = HookCleanupGuard;
+
+    let (_sandbox, dirs, host, mut app) = setup_mobile_host_sandbox();
+    assert_host_uri_lifecycle(&host, &mut app);
+
+    // Distinct external folders with the same leaf filename use distinct mirror paths.
+    let uri_a = "content://com.android.externalstorage.documents/document/primary%3AFolderA%2Fnotes.md";
+    let uri_b = "content://com.android.externalstorage.documents/document/primary%3AFolderB%2Fnotes.md";
+    deliver_picked_file_with_uri(
+        2,
+        "notes.md".to_owned(),
+        b"# Folder A\n\nAlpha.".to_vec(),
+        Some(uri_a.to_owned()),
+    );
+    let _ = app.drain_worker_events_sync();
+    let doc_a = app.inspect_ui_state().active_doc_id.expect("doc A");
+    let path_a = app.inspect_ui_state().active_doc_path.expect("path A");
+    assert!(path_a.starts_with(&dirs.documents_dir));
+
+    deliver_picked_file_with_uri(
+        3,
+        "notes.md".to_owned(),
+        b"# Folder B\n\nBeta.".to_vec(),
+        Some(uri_b.to_owned()),
+    );
+    let _ = app.drain_worker_events_sync();
+    let doc_b = app.inspect_ui_state().active_doc_id.expect("doc B");
+    let path_b = app.inspect_ui_state().active_doc_path.expect("path B");
+    assert_ne!(doc_a, doc_b);
+    assert_ne!(path_a, path_b);
+    assert!(std::fs::read_to_string(&path_a).expect("read A").contains("Alpha."));
+    assert!(std::fs::read_to_string(&path_b).expect("read B").contains("Beta."));
+
+    // Reopening uri_a switches back to doc_a without creating a duplicate tab.
+    let doc_count_before = app.documents.len();
+    deliver_picked_file_with_uri(
+        4,
+        "notes.md".to_owned(),
+        b"# Folder A\n\nAlpha.".to_vec(),
+        Some(uri_a.to_owned()),
+    );
+    let _ = app.drain_worker_events_sync();
+    assert_eq!(app.documents.len(), doc_count_before);
+    assert_eq!(app.inspect_ui_state().active_doc_id, Some(doc_a));
+
+    // Internal document Save As -> Written with URI binds future Save calls to that URI.
+    let _ = app.update(Message::NewTabInPane(app.workspace.focused_pane));
+    let internal_id = app.inspect_ui_state().active_doc_id.expect("internal doc");
+    assert!(app.documents[&internal_id].host_uri.is_none());
+    let _ = app.update(Message::SaveAsActiveDocument);
+    let internal_ver = app.documents[&internal_id].doc.read(|d| d.version());
+    let raw_uri_3 = "content://com.android.externalstorage.documents/document/primary%3ABound%2Fcopy.md";
+    let uri_3 = HostDocumentUri::parse(raw_uri_3).expect("valid SAF URI 3");
+    deliver_host_save_completed(
+        internal_id.0,
+        internal_ver,
+        HostSaveOutcome::Written {
+            host_uri: Some(uri_3.clone()),
+            display_name: Some("bound-copy.md".to_owned()),
+        },
+    );
+    let _ = app.drain_worker_events_sync();
+    let saves_before = host.uri_saves.lock().unwrap().len();
+    let _ = app.update(Message::SaveActiveDocument);
+    let saves_after = host.uri_saves.lock().unwrap().clone();
+    assert_eq!(saves_after.len(), saves_before + 1);
+    assert_eq!(saves_after.last().expect("last save").0, internal_id.0);
+    assert_eq!(saves_after.last().expect("last save").1, uri_3);
+    app.check_internal_invariants();
+}
+
+fn is_rfc3986_scheme(scheme: &str) -> bool {
+    let mut bytes = scheme.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 128,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn pbt_host_document_uri_parse_rejects_blank_or_schemeless_and_trims_valid(
+        arbitrary in "\\PC*",
+        ws_lead in "[ \\t\\n\\r]{0,4}",
+        ws_trail in "[ \\t\\n\\r]{0,4}",
+        scheme in "[A-Za-z][A-Za-z0-9+.-]{0,12}",
+        body in "[\\x20-\\x7E]{1,40}",
+    ) {
+        let parsed = HostDocumentUri::parse(&arbitrary);
+        let trimmed = arbitrary.trim();
+        if trimmed.is_empty() || !trimmed.contains(':') {
+            prop_assert_eq!(parsed, None);
+        } else if let Some(uri) = parsed {
+            prop_assert_eq!(uri.as_str(), trimmed);
+            prop_assert!(!uri.as_str().is_empty());
+            prop_assert!(!uri.as_str().chars().any(char::is_control));
+            let (s, rest) = uri.as_str().split_once(':').expect("scheme separator");
+            prop_assert!(is_rfc3986_scheme(s));
+            prop_assert!(!rest.is_empty());
+            prop_assert_eq!(HostDocumentUri::parse(uri.as_str()), Some(uri));
+        }
+
+        let valid_body = body.trim_end();
+        prop_assume!(!valid_body.is_empty());
+        let wrapped = format!("{ws_lead}{scheme}:{valid_body}{ws_trail}");
+        let expected_trimmed = wrapped.trim();
+        let valid_parsed = HostDocumentUri::parse(&wrapped);
+        prop_assert_eq!(
+            valid_parsed.as_ref().map(HostDocumentUri::as_str),
+            Some(expected_trimmed)
+        );
     }
 }

@@ -673,6 +673,7 @@ async fn run_instance<P>(
             }
             Event::Suspended => {
                 vsync::reset_on_lifecycle();
+                vsync::notify_lifecycle_suspended();
                 for (_id, window) in window_manager.iter_mut() {
                     window.state.reset_pointer_on_suspend();
                 }

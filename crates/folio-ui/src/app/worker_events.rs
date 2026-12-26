@@ -125,7 +125,17 @@ pub enum WorkerEvent {
     },
     PlatformOAuthCallback(String),
     PlatformOAuthAuthSheetCancelled,
-    ExternalBytesOpened { name: String, bytes: Vec<u8> },
+    PlatformLifecycleSuspended,
+    PlatformHostSaveCompleted {
+        doc_id: u64,
+        doc_version: u64,
+        outcome: crate::platform::HostSaveOutcome,
+    },
+    ExternalBytesOpened {
+        name: String,
+        bytes: Vec<u8>,
+        host_uri: Option<crate::platform::HostDocumentUri>,
+    },
 }
 
 /// Cloneable, `Hash`-stable handle to one `FolioApp`'s `WorkerEvent` receiver.
@@ -234,6 +244,7 @@ struct CoalesceSlots {
     disk_conflict_idx: HashMap<std::path::PathBuf, usize>,
     surrounding_edits_idx: Option<usize>,
     platform_back_idx: Option<usize>,
+    platform_suspended_idx: Option<usize>,
     safe_insets_idx: Option<usize>,
     system_appearance_idx: Option<usize>,
     clipboard_meta_idx: Option<usize>,
@@ -311,6 +322,12 @@ impl CoalesceSlots {
                     self.out.push(Some(WorkerEvent::PlatformBackPressed));
                 }
             }
+            WorkerEvent::PlatformLifecycleSuspended => {
+                if self.platform_suspended_idx.is_none() {
+                    self.platform_suspended_idx = Some(self.out.len());
+                    self.out.push(Some(WorkerEvent::PlatformLifecycleSuspended));
+                }
+            }
             WorkerEvent::PlatformSafeInsetsChanged(insets) => {
                 if let Some(idx) = self.safe_insets_idx {
                     self.out[idx] = Some(WorkerEvent::PlatformSafeInsetsChanged(insets));
@@ -353,13 +370,15 @@ impl CoalesceSlots {
             }
             ev @ (WorkerEvent::PlatformSurroundingEditsReady
             | WorkerEvent::PlatformBackPressed
+            | WorkerEvent::PlatformLifecycleSuspended
             | WorkerEvent::PlatformSafeInsetsChanged(_)
             | WorkerEvent::PlatformSystemAppearanceChanged(_)
             | WorkerEvent::PlatformClipboardMetaChanged { .. }) => self.push_platform_event(ev),
             WorkerEvent::PlatformUndo
             | WorkerEvent::PlatformRedo
             | WorkerEvent::PlatformOAuthCallback(_)
-            | WorkerEvent::PlatformOAuthAuthSheetCancelled => self.out.push(Some(ev)),
+            | WorkerEvent::PlatformOAuthAuthSheetCancelled
+            | WorkerEvent::PlatformHostSaveCompleted { .. } => self.out.push(Some(ev)),
             WorkerEvent::CitationsUpdated {
                 doc_id,
                 labels_changed,

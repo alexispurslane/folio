@@ -70,7 +70,11 @@ pub(crate) fn attach_live_worker_sender(tx: UnboundedSender<WorkerEvent>) {
         let mut st = cell.borrow_mut();
         let queued = std::mem::take(&mut st.pending_external_opens);
         for (name, bytes) in queued {
-            let _ = tx.send(WorkerEvent::ExternalBytesOpened { name, bytes });
+            let _ = tx.send(WorkerEvent::ExternalBytesOpened {
+                name,
+                bytes,
+                host_uri: None,
+            });
         }
         st.worker_tx = Some(tx);
     });
@@ -155,7 +159,11 @@ fn install_window_bridges() {
         SHELL.with(|cell| {
             let mut st = cell.borrow_mut();
             if let Some(ref tx) = st.worker_tx {
-                let _ = tx.send(WorkerEvent::ExternalBytesOpened { name, bytes });
+                let _ = tx.send(WorkerEvent::ExternalBytesOpened {
+                    name,
+                    bytes,
+                    host_uri: None,
+                });
             } else {
                 st.pending_external_opens.push((name, bytes));
             }

@@ -474,6 +474,7 @@ pub(super) struct CitationEditorState {
 pub struct OpenDocument {
     pub id: DocId,
     pub path: Option<PathBuf>,
+    pub host_uri: Option<crate::platform::HostDocumentUri>,
     pub base_sha256: Option<String>,
     pub untitled_slot: Option<String>,
     pub title: String,

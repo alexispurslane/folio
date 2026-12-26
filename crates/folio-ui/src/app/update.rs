@@ -606,6 +606,8 @@ impl FolioApp {
             | WorkerEvent::PlatformClipboardMetaChanged { .. }
             | WorkerEvent::PlatformOAuthCallback(_)
             | WorkerEvent::PlatformOAuthAuthSheetCancelled
+            | WorkerEvent::PlatformLifecycleSuspended
+            | WorkerEvent::PlatformHostSaveCompleted { .. }
             | WorkerEvent::ExternalBytesOpened { .. }) => self.handle_platform_worker_event(ev),
         }
     }

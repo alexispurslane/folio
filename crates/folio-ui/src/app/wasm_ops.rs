@@ -8,22 +8,32 @@ use super::widgets::{
 use super::{FolioApp, Message};
 use crate::doc_widget::{DocumentImeEvent, DocumentSignal, utf8_byte_to_utf16_offset};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::platform::mobile_document_path;
+use crate::platform::{mobile_document_path, mobile_host_mirror_path, trigger_save_to_host_uri};
+#[cfg(target_arch = "wasm32")]
+use crate::platform::wasm_vfs_host_mirror_path;
 use crate::platform::{
-    notify_platform_theme_pref, set_platform_has_back_target, set_platform_undo_state,
+    HostDocumentUri, HostSaveOutcome, notify_platform_theme_pref, sanitize_leaf_filename,
+    set_platform_has_back_target, set_platform_undo_state, trigger_save_or_export_bytes_for_doc,
     wasm_vfs_document_path,
 };
-use crate::workspace::DocId;
+use crate::workspace::{DocId, PaneId};
 #[cfg(target_arch = "wasm32")]
 use folio_core::vfs::global_wasm_vfs;
 use folio_core::vfs::{ByteStore, WasmVfs};
-use folio_core::{AutosaveState, Key, KeyStroke, Modifiers, sha256_hex};
+use folio_core::{AutosaveState, DocumentBuffer, Key, KeyStroke, Modifiers, TreeWriteback, sha256_hex};
 use iced::Task;
 use iced_winit::platform_ime::{
     SurroundingEdit, SurroundingText, set_surrounding_text, take_pending_surrounding_edits,
 };
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
+
+struct HostUriTabMatch {
+    pane_id: PaneId,
+    tab_idx: usize,
+    doc_id: DocId,
+    title: String,
+}
 
 impl FolioApp {
     /// Returns `true` when the active document editor owns keyboard focus and no overlay blocks
@@ -105,11 +115,27 @@ impl FolioApp {
             WorkerEvent::PlatformOAuthAuthSheetCancelled => {
                 self.handle_platform_oauth_auth_sheet_cancelled()
             }
-            WorkerEvent::ExternalBytesOpened { name, bytes } => {
-                self.handle_external_bytes_opened(&name, &bytes)
-            }
+            WorkerEvent::PlatformLifecycleSuspended => self.handle_platform_lifecycle_suspended(),
+            WorkerEvent::PlatformHostSaveCompleted {
+                doc_id,
+                doc_version,
+                outcome,
+            } => self.handle_platform_host_save_completed(doc_id, doc_version, outcome),
+            WorkerEvent::ExternalBytesOpened {
+                name,
+                bytes,
+                host_uri,
+            } => self.handle_external_bytes_opened(&name, &bytes, host_uri),
             _ => Task::none(),
         }
+    }
+
+    /// Immediately flushes every dirty document's crash-recovery autosave snapshot (bypassing the
+    /// 1 s debounce delay) and persists settings when the host enters background suspend.
+    pub(super) fn handle_platform_lifecycle_suspended(&mut self) -> Task<Message> {
+        let _ = self.force_flush_all_dirty_autosaves_sync();
+        self.persist_settings();
+        Task::none()
     }
 
     /// Routes a host-shell Undo request through `Message::ContextUndo` when the editor owns focus.
@@ -274,13 +300,32 @@ impl FolioApp {
     /// tab in the focused pane, persisting Markdown files into `WasmVfs` on `wasm32` or onto real
     /// POSIX disk inside `default_documents_dir()` on native mobile/host targets.
     pub fn open_bytes_as_document(&mut self, name: &str, bytes: &[u8]) -> Result<DocId, String> {
+        self.open_bytes_as_document_with_uri(name, bytes, None)
+    }
+
+    /// Opens raw file bytes optionally bound to a validated [`HostDocumentUri`]. Reuses and
+    /// switches to any already-open document bound to the same URI (reloading cleanly when clean
+    /// and bytes changed) instead of duplicating tabs.
+    pub fn open_bytes_as_document_with_uri(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+        host_uri: Option<HostDocumentUri>,
+    ) -> Result<DocId, String> {
         #[cfg(target_arch = "wasm32")]
         {
-            self.open_bytes_as_document_in_vfs(name, bytes, global_wasm_vfs())
+            let target_path = host_uri.as_ref().map_or_else(
+                || wasm_vfs_document_path(name),
+                |uri| wasm_vfs_host_mirror_path(name, uri),
+            );
+            self.open_bytes_with_uri_in_store(target_path, bytes, host_uri, global_wasm_vfs())
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let target_path = mobile_document_path(name);
+            let target_path = host_uri.as_ref().map_or_else(
+                || mobile_document_path(name),
+                |uri| mobile_host_mirror_path(name, uri),
+            );
             if let Some(parent) = target_path.parent() {
                 std::fs::create_dir_all(parent).map_err(|err| {
                     format!(
@@ -289,9 +334,10 @@ impl FolioApp {
                     )
                 })?;
             }
-            self.open_bytes_as_document_in_store(
+            self.open_bytes_with_uri_in_store(
                 target_path,
                 bytes,
+                host_uri,
                 &folio_core::vfs::NativeFs,
             )
         }
@@ -304,7 +350,116 @@ impl FolioApp {
         bytes: &[u8],
         vfs: &WasmVfs,
     ) -> Result<DocId, String> {
-        self.open_bytes_as_document_in_store(wasm_vfs_document_path(name), bytes, vfs)
+        self.open_bytes_with_uri_in_store(wasm_vfs_document_path(name), bytes, None, vfs)
+    }
+
+    fn find_open_tab_for_host_uri(
+        &self,
+        preferred_pane: PaneId,
+        uri: &HostDocumentUri,
+    ) -> Option<(PaneId, usize, DocId, String)> {
+        let matched = |doc_id: DocId| {
+            self.documents
+                .get(&doc_id)
+                .filter(|open| open.host_uri.as_ref() == Some(uri))
+                .map(|open| open.title.clone())
+        };
+        std::iter::once(preferred_pane)
+            .chain(
+                self.workspace
+                    .pane_ids()
+                    .into_iter()
+                    .filter(|&pid| pid != preferred_pane),
+            )
+            .find_map(|pid| {
+                self.workspace
+                    .tabs_of(pid)?
+                    .iter()
+                    .enumerate()
+                    .find_map(|(idx, entry)| {
+                        matched(entry.doc_id).map(|title| (pid, idx, entry.doc_id, title))
+                    })
+            })
+    }
+
+    fn open_bytes_with_uri_in_store<S: ByteStore>(
+        &mut self,
+        target_path: PathBuf,
+        bytes: &[u8],
+        host_uri: Option<HostDocumentUri>,
+        store: &S,
+    ) -> Result<DocId, String> {
+        let imported = is_imported_screenplay_path(&target_path);
+        if !imported
+            && let Some(ref uri) = host_uri
+            && let Some((existing_pane, tab_idx, existing_doc_id, title)) =
+                self.find_open_tab_for_host_uri(self.workspace.focused_pane, uri)
+        {
+            return self.switch_or_reload_host_uri_doc(
+                HostUriTabMatch {
+                    pane_id: existing_pane,
+                    tab_idx,
+                    doc_id: existing_doc_id,
+                    title,
+                },
+                &target_path,
+                bytes,
+                store,
+            );
+        }
+        let doc_id = self.open_bytes_as_document_in_store(target_path, bytes, store)?;
+        if !imported
+            && let Some(uri) = host_uri
+            && let Some(open) = self.documents.get_mut(&doc_id)
+        {
+            open.host_uri = Some(uri);
+        }
+        Ok(doc_id)
+    }
+
+    fn switch_or_reload_host_uri_doc<S: ByteStore>(
+        &mut self,
+        target: HostUriTabMatch,
+        fallback_path: &std::path::Path,
+        bytes: &[u8],
+        store: &S,
+    ) -> Result<DocId, String> {
+        let HostUriTabMatch {
+            pane_id,
+            tab_idx,
+            doc_id,
+            title,
+        } = target;
+        self.workspace.select_tab(pane_id, tab_idx);
+        self.dismiss_all_modals_and_popups();
+        let new_sha = sha256_hex(bytes);
+        let should_reload = self.documents.get(&doc_id).is_some_and(|open| {
+            !open.dirty && open.base_sha256.as_deref() != Some(new_sha.as_str())
+        });
+        if should_reload {
+            let buf = load_document_from_bytes_checked(Some(fallback_path), bytes)?;
+            let mirror_path = self
+                .documents
+                .get(&doc_id)
+                .and_then(|open| open.path.clone())
+                .unwrap_or_else(|| fallback_path.to_path_buf());
+            store
+                .atomic_write_bytes(&mirror_path, bytes, None)
+                .map_err(|err| format!("Could not store {}: {err}", mirror_path.display()))?;
+            let doc_handle = self.documents[&doc_id].doc.clone();
+            let base = doc_handle.snapshot();
+            let reloaded = buf.snapshot();
+            let wb =
+                TreeWriteback::reload_from_disk(doc_id.0, &base, reloaded, new_sha.clone(), true);
+            let _ = doc_handle.apply_writeback(wb);
+            self.on_external_disk_reload_committed(doc_id, new_sha);
+            self.status_toast = format!("Reloaded {title}");
+        } else {
+            self.status_toast = format!("Switched to {title}");
+        }
+        self.on_active_document_changed();
+        self.sync_platform_shell_state();
+        Ok(doc_id)
     }
 
     fn open_bytes_as_document_in_store<S: ByteStore>(
@@ -351,6 +506,129 @@ impl FolioApp {
             .ok_or_else(|| "Failed to activate opened document".to_owned())
     }
 
+    /// Saves the local sandbox mirror first, then either writes back directly to the document's
+    /// bound [`HostDocumentUri`] or falls back to the host Save As picker.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn save_active_document_via_host(&mut self, doc_id: DocId, force_dialog: bool) {
+        let Some((target_path, host_uri, name)) = self.documents.get(&doc_id).map(|open| {
+            let name = sanitize_leaf_filename(&open.title);
+            let target_path = if let Some(ref uri) = open.host_uri {
+                mobile_host_mirror_path(&name, uri)
+            } else {
+                open.path
+                    .clone()
+                    .unwrap_or_else(|| mobile_document_path(&name))
+            };
+            (target_path, open.host_uri.clone(), name)
+        }) else {
+            return;
+        };
+        if let Some(parent) = target_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let Ok(bytes) =
+            self.write_document_to_store(doc_id, target_path, &folio_core::vfs::NativeFs)
+        else {
+            return;
+        };
+        let mime = "text/markdown;charset=utf-8".to_owned();
+        if !force_dialog
+            && let Some(uri) = host_uri
+        {
+            if trigger_save_to_host_uri(doc_id.0, &uri, &bytes) {
+                self.status_toast = format!("Saving {name}…");
+            } else {
+                trigger_save_or_export_bytes_for_doc(doc_id.0, name, mime, bytes);
+            }
+        } else if force_dialog {
+            trigger_save_or_export_bytes_for_doc(doc_id.0, name, mime, bytes);
+        }
+    }
+
+    /// Exhaustively handles asynchronous completion outcomes reported by host document saves.
+    fn handle_platform_host_save_completed(
+        &mut self,
+        doc_id: u64,
+        doc_version: u64,
+        outcome: HostSaveOutcome,
+    ) -> Task<Message> {
+        let id = DocId(doc_id);
+        match outcome {
+            HostSaveOutcome::Written {
+                host_uri,
+                display_name,
+            } => self.apply_host_save_written(id, doc_version, host_uri, display_name),
+            HostSaveOutcome::FallbackToSaveAs => {
+                if self.documents.contains_key(&id) {
+                    self.ensure_citations_formatted_sync(id);
+                    let (name, bytes) = {
+                        let open = &self.documents[&id];
+                        let name = sanitize_leaf_filename(&open.title);
+                        let bytes = open.doc.read(DocumentBuffer::to_markdown).into_bytes();
+                        (name, bytes)
+                    };
+                    trigger_save_or_export_bytes_for_doc(
+                        doc_id,
+                        name,
+                        "text/markdown;charset=utf-8".to_owned(),
+                        bytes,
+                    );
+                }
+            }
+            HostSaveOutcome::Cancelled => {
+                self.status_toast.clear();
+            }
+            HostSaveOutcome::Failed(err) => {
+                if self.documents.contains_key(&id) {
+                    self.on_document_edited_for_autosave(id);
+                }
+                self.status_toast = format!("Save failed: {err}");
+            }
+        }
+        self.sync_platform_shell_state();
+        Task::none()
+    }
+
+    fn apply_host_save_written(
+        &mut self,
+        doc_id: DocId,
+        doc_version: u64,
+        host_uri: Option<HostDocumentUri>,
+        display_name: Option<String>,
+    ) {
+        if !self.documents.contains_key(&doc_id) {
+            return;
+        }
+        if let Some(ref new_uri) = host_uri {
+            for (&other_id, other) in &mut self.documents {
+                if other_id != doc_id && other.host_uri.as_ref() == Some(new_uri) {
+                    other.host_uri = None;
+                }
+            }
+        }
+        let (title, current_version) = {
+            let open = self.documents.get_mut(&doc_id).expect("checked present");
+            if let Some(uri) = host_uri {
+                open.host_uri = Some(uri);
+            }
+            if let Some(raw_name) = display_name.as_deref() {
+                let trimmed = raw_name.trim();
+                if !trimmed.is_empty() {
+                    open.title = sanitize_leaf_filename(trimmed);
+                }
+            }
+            (open.title.clone(), open.doc.read(DocumentBuffer::version))
+        };
+        if current_version == doc_version {
+            self.discard_document_autosave_sync(doc_id);
+        }
+        let save_state = self.documents[&doc_id].autosave_state.tab_save_state();
+        self.workspace
+            .update_doc_save_state(doc_id, Some(&title), save_state);
+        self.register_doc_citation_meta(doc_id);
+        self.status_toast = format!("Saved {title}");
+    }
+
     /// Saves the active document to its VFS path (or `/folio/files/<title>`) inside `vfs`.
     pub fn save_active_document_to_vfs(
         &mut self,
@@ -377,8 +655,9 @@ impl FolioApp {
         &mut self,
         name: &str,
         bytes: &[u8],
+        host_uri: Option<HostDocumentUri>,
     ) -> Task<Message> {
-        if let Err(err) = self.open_bytes_as_document(name, bytes) {
+        if let Err(err) = self.open_bytes_as_document_with_uri(name, bytes, host_uri) {
             self.status_toast = format!("Could not open {name}: {err}");
         }
         self.focus_editor()
@@ -452,7 +731,11 @@ impl FolioApp {
         let tx = self.worker_events_tx.clone();
         wasm_bindgen_futures::spawn_local(async move {
             if let Some((name, bytes)) = crate::platform::pick_file_to_open_async(accept).await {
-                let _ = tx.send(super::WorkerEvent::ExternalBytesOpened { name, bytes });
+                let _ = tx.send(super::WorkerEvent::ExternalBytesOpened {
+                    name,
+                    bytes,
+                    host_uri: None,
+                });
             }
         });
         Task::none()

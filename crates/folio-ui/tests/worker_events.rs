@@ -9,6 +9,7 @@ use folio_ui::app::{
     CitationIndexPatch, FolioBootConfig, Message, RightDrawer, WorkerEvent, coalesce_worker_events,
     worker_event_stream, worker_events,
 };
+use folio_ui::platform::HostSaveOutcome;
 use folio_ui::{
     DocumentWidgetEvent, FolioApp, FrameGeometryUpdate, VisibleBlockRect, VisibleImageRect,
 };
@@ -259,6 +260,50 @@ fn coalesce_worker_events_deduplicates_all_variants() {
                 tab_id: 2,
                 width: 640.0,
                 height: 800.0,
+            },
+        ]
+    );
+    assert_coalesces_suspend_and_preserves_host_saves();
+}
+
+fn assert_coalesces_suspend_and_preserves_host_saves() {
+    let coalesced = coalesce_worker_events(vec![
+        WorkerEvent::PlatformLifecycleSuspended,
+        WorkerEvent::PlatformHostSaveCompleted {
+            doc_id: 1,
+            doc_version: 2,
+            outcome: HostSaveOutcome::Cancelled,
+        },
+        WorkerEvent::PlatformLifecycleSuspended,
+        WorkerEvent::PlatformHostSaveCompleted {
+            doc_id: 1,
+            doc_version: 3,
+            outcome: HostSaveOutcome::Failed("io".into()),
+        },
+        WorkerEvent::PlatformHostSaveCompleted {
+            doc_id: 2,
+            doc_version: 1,
+            outcome: HostSaveOutcome::FallbackToSaveAs,
+        },
+    ]);
+    assert_eq!(
+        coalesced,
+        vec![
+            WorkerEvent::PlatformLifecycleSuspended,
+            WorkerEvent::PlatformHostSaveCompleted {
+                doc_id: 1,
+                doc_version: 2,
+                outcome: HostSaveOutcome::Cancelled,
+            },
+            WorkerEvent::PlatformHostSaveCompleted {
+                doc_id: 1,
+                doc_version: 3,
+                outcome: HostSaveOutcome::Failed("io".into()),
+            },
+            WorkerEvent::PlatformHostSaveCompleted {
+                doc_id: 2,
+                doc_version: 1,
+                outcome: HostSaveOutcome::FallbackToSaveAs,
             },
         ]
     );

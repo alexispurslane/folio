@@ -112,10 +112,73 @@ pub struct MobileAppDirs {
     pub bundled_dict_dir: Option<PathBuf>,
 }
 
+/// Validated non-empty host document URI (RFC 3986 §3.1 scheme followed by `:`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HostDocumentUri(String);
+
+impl HostDocumentUri {
+    /// Parses a raw host document URI, trimming outer whitespace and rejecting blank strings,
+    /// control characters, empty schemes or bodies, and invalid RFC 3986 §3.1 schemes
+    /// (`ALPHA *(ALPHA / DIGIT / "+" / "-" / ".") ":" <non-empty>`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            return None;
+        }
+        let (scheme, rest) = trimmed.split_once(':')?;
+        if scheme.is_empty() || rest.is_empty() {
+            return None;
+        }
+        let mut scheme_bytes = scheme.bytes();
+        let first = scheme_bytes.next()?;
+        if !first.is_ascii_alphabetic()
+            || !scheme_bytes
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            return None;
+        }
+        Some(Self(trimmed.to_owned()))
+    }
+
+    /// Returns the normalized URI string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Closed outcome returned by host document save/write-back operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostSaveOutcome {
+    Written {
+        host_uri: Option<HostDocumentUri>,
+        display_name: Option<String>,
+    },
+    FallbackToSaveAs,
+    Cancelled,
+    Failed(String),
+}
+
 /// Host shell callbacks implemented by Android JNI (`android_shell`) and iOS ObjC (`ios_shell`).
 pub trait PlatformHostCallbacks: Send + Sync {
     fn open_file_picker(&self, request_id: u64, accept: &str);
     fn save_file_bytes(&self, suggested_name: &str, mime_type: &str, bytes: &[u8]);
+    /// Requests a Save As / export dialog associated with `doc_id`.
+    fn save_file_bytes_for_doc(
+        &self,
+        _doc_id: u64,
+        suggested_name: &str,
+        mime_type: &str,
+        bytes: &[u8],
+    ) {
+        self.save_file_bytes(suggested_name, mime_type, bytes);
+    }
+    /// Requests an asynchronous direct write-back to `uri` for `doc_id`. Returns `true` when the
+    /// host accepted the async write-back, or `false` when direct URI write-back is unsupported.
+    fn save_to_host_uri(&self, _doc_id: u64, _uri: &HostDocumentUri, _bytes: &[u8]) -> bool {
+        false
+    }
     fn set_theme(&self, hex_bg: &str, is_dark: bool);
     fn set_theme_follows_system(&self, _follows_system: bool) {}
     fn set_back_target(&self, has_target: bool);
@@ -231,6 +294,7 @@ pub fn clear_host_callbacks() {
         *guard = None;
         HAS_HOST_CALLBACKS.store(false, Ordering::Release);
     }
+    iced_winit::vsync::set_suspend_observer(None);
     CAN_UNDO.store(false, Ordering::Release);
     CAN_REDO.store(false, Ordering::Release);
     SYSTEM_APPEARANCE_IS_DARK.store(false, Ordering::Release);
@@ -243,6 +307,7 @@ pub fn clear_host_callbacks() {
 /// Attaches the booted `FolioApp`'s `WorkerEvent` sender and flushes any host events received
 /// before app boot finished (such as initial `SafeInsets` or launch intents).
 pub fn attach_host_worker_sender(tx: UnboundedSender<WorkerEvent>) {
+    iced_winit::vsync::set_suspend_observer(Some(Arc::new(deliver_lifecycle_suspended)));
     if let Ok(mut bridge) = host_event_bridge().lock() {
         for ev in bridge.pending.drain(..) {
             let _ = tx.send(ev);
@@ -289,14 +354,55 @@ pub fn deliver_back_pressed() -> bool {
     true
 }
 
+/// Notifies `FolioApp` that the host entered a background-suspend lifecycle state.
+pub fn deliver_lifecycle_suspended() {
+    dispatch_host_worker_event(WorkerEvent::PlatformLifecycleSuspended);
+}
+
+/// Delivers file bytes and an optional raw host document URI selected by the native Android/iOS
+/// document picker into `FolioApp`.
+pub fn deliver_picked_file_with_uri(
+    _request_id: u64,
+    name: String,
+    bytes: Vec<u8>,
+    raw_uri: Option<String>,
+) {
+    let host_uri = raw_uri.as_deref().and_then(HostDocumentUri::parse);
+    dispatch_host_worker_event(WorkerEvent::ExternalBytesOpened {
+        name,
+        bytes,
+        host_uri,
+    });
+}
+
 /// Delivers file bytes selected by the native Android/iOS document picker into `FolioApp`.
-pub fn deliver_picked_file(_request_id: u64, name: String, bytes: Vec<u8>) {
-    dispatch_host_worker_event(WorkerEvent::ExternalBytesOpened { name, bytes });
+pub fn deliver_picked_file(request_id: u64, name: String, bytes: Vec<u8>) {
+    deliver_picked_file_with_uri(request_id, name, bytes, None);
+}
+
+/// Delivers external file bytes and an optional raw host document URI opened via OS intent /
+/// "Open In" into `FolioApp`.
+pub fn deliver_external_bytes_with_uri(name: String, bytes: Vec<u8>, raw_uri: Option<String>) {
+    let host_uri = raw_uri.as_deref().and_then(HostDocumentUri::parse);
+    dispatch_host_worker_event(WorkerEvent::ExternalBytesOpened {
+        name,
+        bytes,
+        host_uri,
+    });
 }
 
 /// Delivers external file bytes opened via OS intent / "Open In" into `FolioApp`.
 pub fn deliver_external_bytes(name: String, bytes: Vec<u8>) {
-    dispatch_host_worker_event(WorkerEvent::ExternalBytesOpened { name, bytes });
+    deliver_external_bytes_with_uri(name, bytes, None);
+}
+
+/// Delivers the completion outcome of an asynchronous host document save into `FolioApp`.
+pub fn deliver_host_save_completed(doc_id: u64, doc_version: u64, outcome: HostSaveOutcome) {
+    dispatch_host_worker_event(WorkerEvent::PlatformHostSaveCompleted {
+        doc_id,
+        doc_version,
+        outcome,
+    });
 }
 
 /// Delivers a host-shell Undo request (Android/iOS keyboard toolbar or shake) into `FolioApp`.
@@ -525,6 +631,14 @@ pub fn sanitize_leaf_filename(raw_name: &str) -> String {
     }
 }
 
+fn host_mirror_subpath(raw_name: &str, uri: &HostDocumentUri) -> PathBuf {
+    let hash = folio_core::sha256_hex(uri.as_str().as_bytes());
+    let prefix = &hash[..12];
+    Path::new(".mirrors")
+        .join(prefix)
+        .join(sanitize_leaf_filename(raw_name))
+}
+
 /// Sanitizes an arbitrary filename or path into a safe single-segment leaf path strictly under
 /// [`WASM_FILES_DIR`] (`/folio/files/<name>`).
 #[must_use]
@@ -532,11 +646,25 @@ pub fn wasm_vfs_document_path(raw_name: &str) -> PathBuf {
     Path::new(WASM_FILES_DIR).join(sanitize_leaf_filename(raw_name))
 }
 
+/// Returns a collision-free mirror path under [`WASM_FILES_DIR`] keyed by `uri` while keeping the
+/// clean leaf filename intact.
+#[must_use]
+pub fn wasm_vfs_host_mirror_path(raw_name: &str, uri: &HostDocumentUri) -> PathBuf {
+    Path::new(WASM_FILES_DIR).join(host_mirror_subpath(raw_name, uri))
+}
+
 /// Sanitizes an arbitrary filename or path into a safe single-segment leaf path strictly under
 /// [`default_documents_dir()`] on native POSIX mobile sandboxes.
 #[must_use]
 pub fn mobile_document_path(raw_name: &str) -> PathBuf {
     default_documents_dir().join(sanitize_leaf_filename(raw_name))
+}
+
+/// Returns a collision-free mirror path under [`default_documents_dir()`] keyed by `uri` while
+/// keeping the clean leaf filename intact.
+#[must_use]
+pub fn mobile_host_mirror_path(raw_name: &str, uri: &HostDocumentUri) -> PathBuf {
+    default_documents_dir().join(host_mirror_subpath(raw_name, uri))
 }
 
 /// Resolves the platform configuration directory (`MobileAppDirs`, `dirs::config_dir`, or `/folio`).
@@ -775,6 +903,33 @@ pub fn trigger_save_or_export_bytes(suggested_name: String, mime_type: String, b
     });
     #[cfg(not(target_arch = "wasm32"))]
     let _ = (suggested_name, mime_type, bytes);
+}
+
+/// Attempts an asynchronous direct write-back to `uri` for `doc_id` through the active host shell.
+/// Returns `true` when the host accepted the async write-back, or `false` when direct URI
+/// write-back is unavailable and the caller should fall back to Save As.
+#[must_use]
+pub fn trigger_save_to_host_uri(doc_id: u64, uri: &HostDocumentUri, bytes: &[u8]) -> bool {
+    active_host_callbacks().is_some_and(|cb| cb.save_to_host_uri(doc_id, uri, bytes))
+}
+
+/// Triggers host Save As / export byte transfer associated with `doc_id`.
+pub fn trigger_save_or_export_bytes_for_doc(
+    doc_id: u64,
+    suggested_name: String,
+    mime_type: String,
+    bytes: Vec<u8>,
+) {
+    if let Some(cb) = active_host_callbacks() {
+        cb.save_file_bytes_for_doc(doc_id, &suggested_name, &mime_type, &bytes);
+        return;
+    }
+    #[cfg(target_arch = "wasm32")]
+    wasm_bindgen_futures::spawn_local(async move {
+        let _ = wasm_bridge::save_or_export_bytes(&suggested_name, &mime_type, &bytes).await;
+    });
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = (doc_id, suggested_name, mime_type, bytes);
 }
 
 /// Serializes the latest cached `SurroundingText` snapshot as JSON for synchronous UI-thread
