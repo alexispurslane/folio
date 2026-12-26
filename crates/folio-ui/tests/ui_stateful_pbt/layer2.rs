@@ -7024,16 +7024,16 @@ fn l2_phone_file_and_block_submenus_enforce_48dp_targets_and_navigate_cleanly() 
             .bounds()
     };
     assert!(
-        md_bounds.height >= 47.5
+        (47.5..=64.0).contains(&md_bounds.height)
             && md_bounds.x >= -1.0
             && md_bounds.x + md_bounds.width <= phone_vp.width + 1.0,
-        "Export As > Markdown row must be >= 48 dp and fit viewport: {md_bounds:?}"
+        "Export As > Markdown row must be 48..64 dp and fit viewport: {md_bounds:?}"
     );
 
     let back_bounds = click_id_at_vp(&mut app, phone_vp, FILE_MENU_BACK_ID);
     assert!(
-        back_bounds.height >= 47.5,
-        "Inline submenu Back row must be >= 48 dp on phone: {back_bounds:?}"
+        (47.5..=64.0).contains(&back_bounds.height),
+        "Inline submenu Back row must be 48..64 dp on phone: {back_bounds:?}"
     );
     assert_eq!(app.inspect_ui_state().file_menu_sub, FileMenuSubmenu::None);
 

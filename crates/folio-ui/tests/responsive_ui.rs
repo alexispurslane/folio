@@ -2667,8 +2667,8 @@ fn assert_48dp_menu_row(label: &str, app: &FolioApp, vp: Size, id: &str) {
     let b = find_id_bounds(app, vp, id);
     assert_bounds_inside_viewport(label, b, vp);
     assert!(
-        b.height >= 47.5,
-        "{label} ({id}) must enforce Android 48 dp minimum row height on touch, got {b:?}"
+        (47.5..=64.0).contains(&b.height),
+        "{label} ({id}) must stay within Android 48..64 dp touch row height without collapsing or runaway Fill expansion, got {b:?}"
     );
 }
 
