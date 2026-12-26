@@ -956,7 +956,7 @@ impl<'a, Message: 'a> HorizontalTouchScroller<'a, Message> {
         let (show_left, show_right) =
             compute_horizontal_edge_fades(st.scroll_x, st.content_w, st.viewport_w);
         let bounds = layout.bounds();
-        let fade_w = 22.0_f32.min(bounds.width * 0.25);
+        let fade_w = 28.0_f32.min(bounds.width * 0.25);
         if fade_w <= 1.0 {
             return;
         }
@@ -989,23 +989,31 @@ fn draw_horizontal_edge_fade(
 ) {
     use iced::advanced::Renderer as _;
 
-    let opaque = Color::from_rgba(bg_rgba[0], bg_rgba[1], bg_rgba[2], 0.96);
+    let opaque = Color::from_rgba(bg_rgba[0], bg_rgba[1], bg_rgba[2], 1.0);
+    let mid = Color::from_rgba(bg_rgba[0], bg_rgba[1], bg_rgba[2], 0.52);
     let transparent = Color::from_rgba(bg_rgba[0], bg_rgba[1], bg_rgba[2], 0.0);
-    let (start_col, end_col) = if left_opaque {
-        (opaque, transparent)
+    let linear = if left_opaque {
+        iced::gradient::Linear::new(iced::Radians(std::f32::consts::FRAC_PI_2))
+            .add_stop(0.0, opaque)
+            .add_stop(0.45, mid)
+            .add_stop(1.0, transparent)
     } else {
-        (transparent, opaque)
+        iced::gradient::Linear::new(iced::Radians(std::f32::consts::FRAC_PI_2))
+            .add_stop(0.0, transparent)
+            .add_stop(0.55, mid)
+            .add_stop(1.0, opaque)
     };
-    let linear = iced::gradient::Linear::new(iced::Radians(std::f32::consts::FRAC_PI_2))
-        .add_stop(0.0, start_col)
-        .add_stop(1.0, end_col);
-    renderer.fill_quad(
-        renderer::Quad {
-            bounds: rect,
-            ..renderer::Quad::default()
-        },
-        Background::Gradient(iced::Gradient::Linear(linear)),
-    );
+    // Render on a fresh layer above Scrollable's clipped child layer so the fade blends over
+    // peeking SVG icons and text glyphs instead of sitting underneath them.
+    renderer.with_layer(rect, |renderer| {
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds: rect,
+                ..renderer::Quad::default()
+            },
+            Background::Gradient(iced::Gradient::Linear(linear)),
+        );
+    });
 }
 
 impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer>
