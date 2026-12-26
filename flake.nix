@@ -116,7 +116,7 @@
 
           # Single fixed-output vendor derivation (runs locally once instead of
           # dispatching 600+ per-crate unpack derivations over SSH to nix-rosetta).
-          cargoHash = "sha256-VMp/DoOoJY+jHoy6+iQhmyojmyZK1WzqzlluuzW79wo=";
+          cargoHash = "sha256-+D/IQAgl9mccgZustG5kCIHyDY9pQ41HtZTLoGZ54uU=";
           folioCargoDeps = pkgs.rustPlatform.fetchCargoVendor {
             pname = "folio";
             version = folioVersion;
