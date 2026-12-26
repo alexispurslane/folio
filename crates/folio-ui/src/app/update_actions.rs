@@ -209,9 +209,7 @@ impl FolioApp {
                 Task::none()
             }
             Message::CancelFirefoxSyncSignIn => {
-                self.citations_ui.cloud_sync.pending_fxa = None;
-                self.citations_ui.cloud_sync.fxa_redirect_input.clear();
-                self.citations_ui.cloud_sync.fxa_error = None;
+                self.clear_pending_firefox_sync_auth();
                 Task::none()
             }
             Message::CompleteFirefoxSyncSignIn => self.complete_firefox_sync_signin(),
@@ -238,6 +236,21 @@ impl FolioApp {
             }
             _ => Task::none(),
         }
+    }
+
+    fn clear_pending_firefox_sync_auth(&mut self) {
+        self.citations_ui.cloud_sync.pending_fxa = None;
+        self.citations_ui.cloud_sync.fxa_redirect_input.clear();
+        self.citations_ui.cloud_sync.fxa_error = None;
+    }
+
+    pub(super) fn handle_platform_oauth_auth_sheet_cancelled(&mut self) -> Task<Message> {
+        if self.citations_ui.cloud_sync.pending_fxa.is_some()
+            && !self.citations_ui.cloud_sync.in_flight
+        {
+            self.clear_pending_firefox_sync_auth();
+        }
+        Task::none()
     }
 
     pub(super) fn complete_firefox_sync_signin(&mut self) -> Task<Message> {
@@ -286,9 +299,7 @@ impl FolioApp {
                     .clone()
                     .unwrap_or_else(|| "Mozilla Account".to_owned());
                 self.citations_ui.cloud_sync.creds = Some(creds);
-                self.citations_ui.cloud_sync.pending_fxa = None;
-                self.citations_ui.cloud_sync.fxa_redirect_input.clear();
-                self.citations_ui.cloud_sync.fxa_error = None;
+                self.clear_pending_firefox_sync_auth();
                 self.status_toast = format!("Connected {label}; syncing history…");
                 self.spawn_cloud_sync()
             }
@@ -339,9 +350,7 @@ impl FolioApp {
     }
 
     fn disconnect_firefox_sync(&mut self) -> Task<Message> {
-        self.citations_ui.cloud_sync.pending_fxa = None;
-        self.citations_ui.cloud_sync.fxa_redirect_input.clear();
-        self.citations_ui.cloud_sync.fxa_error = None;
+        self.clear_pending_firefox_sync_auth();
         let Some(creds) = self.citations_ui.cloud_sync.creds.take() else {
             return Task::none();
         };

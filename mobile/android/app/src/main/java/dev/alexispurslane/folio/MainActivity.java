@@ -136,6 +136,8 @@ public final class MainActivity extends NativeActivity {
 
     private static native void nativeOnOAuthCallbackUrl(String url);
 
+    private static native void nativeOnOAuthAuthSheetCancelled();
+
     private static native void nativeOnSystemAppearanceChanged(boolean isDark);
 
     // -------------------------------------------------------------------------
@@ -375,7 +377,7 @@ public final class MainActivity extends NativeActivity {
 
     @Override
     protected void onDestroy() {
-        dismissActiveOAuthDialog();
+        dismissActiveOAuthDialogWithoutCancel();
         if (Build.VERSION.SDK_INT >= 33 && backCallbackRegistered && backCallback != null) {
             getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);
             backCallbackRegistered = false;
@@ -815,9 +817,10 @@ public final class MainActivity extends NativeActivity {
 
     private void openOAuthAuthSheetOnUiThread(String authUrl, String redirectPrefix) {
         if (isFinishing() || isDestroyed()) {
+            nativeOnOAuthAuthSheetCancelled();
             return;
         }
-        dismissActiveOAuthDialog();
+        dismissActiveOAuthDialogWithoutCancel();
         boolean isDark;
         synchronized (HOST_STATE_LOCK) {
             isDark = HOST_STATE.hasTheme
@@ -829,7 +832,8 @@ public final class MainActivity extends NativeActivity {
                 authUrl,
                 redirectPrefix,
                 isDark,
-                MainActivity::nativeOnOAuthCallbackUrl);
+                MainActivity::nativeOnOAuthCallbackUrl,
+                MainActivity::nativeOnOAuthAuthSheetCancelled);
         dialog.setOnDismissListener(d -> {
             if (activeOAuthDialog == dialog) {
                 activeOAuthDialog = null;
@@ -839,11 +843,11 @@ public final class MainActivity extends NativeActivity {
         dialog.show();
     }
 
-    private void dismissActiveOAuthDialog() {
+    private void dismissActiveOAuthDialogWithoutCancel() {
         FolioOAuthSheetDialog dialog = activeOAuthDialog;
         activeOAuthDialog = null;
         if (dialog != null) {
-            dialog.dismiss();
+            dialog.dismissWithoutCancel();
         }
     }
 

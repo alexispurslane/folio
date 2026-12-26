@@ -4,10 +4,10 @@
 use crate::app::run_mobile_app;
 use crate::platform::{
     MobileAppDirs, NativeImeUiSnapshot, PlatformHostCallbacks, SafeInsets,
-    deliver_clipboard_meta_changed, deliver_external_bytes, deliver_oauth_callback_url,
-    deliver_picked_file, deliver_redo_request, deliver_safe_insets, deliver_system_appearance,
-    deliver_undo_request, load_mobile_services, push_ime_commit, push_ime_preedit,
-    push_surrounding_insert_paragraph_break, push_surrounding_merge_prev,
+    deliver_clipboard_meta_changed, deliver_external_bytes, deliver_oauth_auth_sheet_cancelled,
+    deliver_oauth_callback_url, deliver_picked_file, deliver_redo_request, deliver_safe_insets,
+    deliver_system_appearance, deliver_undo_request, load_mobile_services, push_ime_commit,
+    push_ime_preedit, push_surrounding_insert_paragraph_break, push_surrounding_merge_prev,
     push_surrounding_replace, set_host_callbacks, set_mobile_app_dirs, surrounding_snapshot_json,
     update_native_ime_enabled, update_native_ime_rect,
 };
@@ -474,6 +474,13 @@ pub unsafe extern "C" fn folio_ios_on_oauth_callback_url(url_utf8: *const c_char
     // SAFETY: Caller guarantees `url_utf8` is null or a valid NUL-terminated UTF-8 C string.
     let url = unsafe { read_c_str_lossy(url_utf8) };
     deliver_oauth_callback_url(url);
+}
+
+/// Notifies Folio that the native iOS OAuth auth-sheet modal was cancelled or dismissed before a
+/// redirect callback URL arrived.
+#[unsafe(no_mangle)]
+pub extern "C" fn folio_ios_on_oauth_auth_sheet_cancelled() {
+    deliver_oauth_auth_sheet_cancelled();
 }
 
 /// Delivers the live iOS system color-scheme appearance (`Dark` or `Light`) to Folio.

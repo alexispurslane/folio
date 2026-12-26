@@ -4,10 +4,101 @@ use crate::core::{mouse, theme, window};
 use crate::graphics::Viewport;
 use crate::program::{self, Program};
 
-use winit::event::{Touch, WindowEvent};
+use rustc_hash::FxHashSet;
+use winit::event::{Touch, TouchPhase, WindowEvent};
 use winit::window::Window;
 
 use std::fmt::{Debug, Formatter};
+
+/// Tracks window pointer coordinates and deferred touch-exit clearing across `winit` events.
+///
+/// Touch release events (`TouchPhase::Ended` / `TouchPhase::Cancelled`) keep the final touch
+/// coordinates available while Iced dispatches `FingerLifted` / `FingerLost` so tap hit-testing
+/// succeeds, then [`Self::take_post_dispatch_event`] clears the cursor and emits
+/// [`mouse::Event::CursorLeft`] once the last active finger lifts.
+#[derive(Debug, Default)]
+pub struct PointerState {
+    cursor_position: Option<winit::dpi::PhysicalPosition<f64>>,
+    active_touches: FxHashSet<u64>,
+    clear_cursor_after_dispatch: bool,
+}
+
+impl PointerState {
+    /// Creates an empty [`PointerState`] with no active cursor or touches.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the current cursor in logical coordinates for `scale_factor`.
+    pub fn cursor(&self, scale_factor: f32) -> mouse::Cursor {
+        self.cursor_position
+            .map(|cursor_position| {
+                conversion::cursor_position(cursor_position, scale_factor)
+            })
+            .map(mouse::Cursor::Available)
+            .unwrap_or(mouse::Cursor::Unavailable)
+    }
+
+    /// Updates pointer coordinates from a single incoming `winit` [`WindowEvent`].
+    pub fn update(&mut self, event: &WindowEvent) {
+        match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor_position = Some(*position);
+                self.clear_cursor_after_dispatch = false;
+            }
+            WindowEvent::Touch(Touch {
+                id,
+                location,
+                phase,
+                ..
+            }) => {
+                self.cursor_position = Some(*location);
+                match phase {
+                    TouchPhase::Started | TouchPhase::Moved => {
+                        let _ = self.active_touches.insert(*id);
+                        self.clear_cursor_after_dispatch = false;
+                    }
+                    TouchPhase::Ended | TouchPhase::Cancelled => {
+                        let _ = self.active_touches.remove(id);
+                        if self.active_touches.is_empty() {
+                            self.clear_cursor_after_dispatch = true;
+                        }
+                    }
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.cursor_position = None;
+                self.clear_cursor_after_dispatch = false;
+            }
+            WindowEvent::Focused(false) => {
+                if !self.active_touches.is_empty() {
+                    self.active_touches.clear();
+                    self.clear_cursor_after_dispatch = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Clears tracked pointer and touch state when the window is suspended.
+    pub fn reset_on_suspend(&mut self) {
+        self.cursor_position = None;
+        self.active_touches.clear();
+        self.clear_cursor_after_dispatch = false;
+    }
+
+    /// Consumes a deferred post-dispatch [`crate::core::Event`] (`CursorLeft` after the last
+    /// active touch lifts or loses focus), clearing the cursor before returning the event.
+    pub fn take_post_dispatch_event(&mut self) -> Option<crate::core::Event> {
+        if self.clear_cursor_after_dispatch && self.active_touches.is_empty() {
+            self.cursor_position = None;
+            self.clear_cursor_after_dispatch = false;
+            Some(crate::core::Event::Mouse(mouse::Event::CursorLeft))
+        } else {
+            None
+        }
+    }
+}
 
 /// The state of the window of a [`Program`].
 pub struct State<P: Program>
@@ -18,7 +109,7 @@ where
     scale_factor: f32,
     viewport: Viewport,
     surface_version: u64,
-    cursor_position: Option<winit::dpi::PhysicalPosition<f64>>,
+    pointer: PointerState,
     modifiers: winit::keyboard::ModifiersState,
     theme: Option<P::Theme>,
     theme_mode: theme::Mode,
@@ -35,7 +126,7 @@ where
             .field("title", &self.title)
             .field("scale_factor", &self.scale_factor)
             .field("viewport", &self.viewport)
-            .field("cursor_position", &self.cursor_position)
+            .field("cursor_position", &self.pointer.cursor_position)
             .field("style", &self.style)
             .finish()
     }
@@ -74,7 +165,7 @@ where
             scale_factor,
             viewport,
             surface_version: 0,
-            cursor_position: None,
+            pointer: PointerState::new(),
             modifiers: winit::keyboard::ModifiersState::default(),
             theme,
             theme_mode,
@@ -104,15 +195,15 @@ where
     }
 
     pub fn cursor(&self) -> mouse::Cursor {
-        self.cursor_position
-            .map(|cursor_position| {
-                conversion::cursor_position(
-                    cursor_position,
-                    self.viewport.scale_factor(),
-                )
-            })
-            .map(mouse::Cursor::Available)
-            .unwrap_or(mouse::Cursor::Unavailable)
+        self.pointer.cursor(self.viewport.scale_factor())
+    }
+
+    pub fn take_post_dispatch_event(&mut self) -> Option<crate::core::Event> {
+        self.pointer.take_post_dispatch_event()
+    }
+
+    pub fn reset_pointer_on_suspend(&mut self) {
+        self.pointer.reset_on_suspend();
     }
 
     pub fn modifiers(&self) -> winit::keyboard::ModifiersState {
@@ -163,14 +254,11 @@ where
                 );
                 self.surface_version += 1;
             }
-            WindowEvent::CursorMoved { position, .. }
-            | WindowEvent::Touch(Touch {
-                location: position, ..
-            }) => {
-                self.cursor_position = Some(*position);
-            }
-            WindowEvent::CursorLeft { .. } => {
-                self.cursor_position = None;
+            WindowEvent::CursorMoved { .. }
+            | WindowEvent::Touch(_)
+            | WindowEvent::CursorLeft { .. }
+            | WindowEvent::Focused(false) => {
+                self.pointer.update(event);
             }
             WindowEvent::ModifiersChanged(new_modifiers) => {
                 self.modifiers = new_modifiers.state();

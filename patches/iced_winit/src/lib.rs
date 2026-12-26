@@ -37,6 +37,7 @@ mod window;
 pub use clipboard::Clipboard;
 pub use error::Error;
 pub use proxy::Proxy;
+pub use window::PointerState;
 
 /// Returns whether a non-redraw event batch should apply `input_method` to the window.
 ///
@@ -670,6 +671,9 @@ async fn run_instance<P>(
                 }
             }
             Event::Suspended => {
+                for (_id, window) in window_manager.iter_mut() {
+                    window.state.reset_pointer_on_suspend();
+                }
                 #[cfg(target_os = "android")]
                 {
                     has_native_surface = false;
@@ -1412,9 +1416,10 @@ async fn run_instance<P>(
                             );
 
                             let mut ime_enabled_after_events = false;
+                            let mut pending_redraw = window::RedrawRequest::Wait;
                             match ui_state {
                                 user_interface::State::Updated {
-                                    redraw_request: _redraw_request,
+                                    redraw_request,
                                     input_method,
                                     mouse_interaction,
                                     ..
@@ -1428,11 +1433,7 @@ async fn run_instance<P>(
                                             .request_input_method(input_method);
                                     }
                                     window.update_mouse(mouse_interaction);
-
-                                    #[cfg(not(
-                                        feature = "unconditional-rendering"
-                                    ))]
-                                    window.request_redraw(_redraw_request);
+                                    pending_redraw = redraw_request;
                                 }
                                 user_interface::State::Outdated => {
                                     uis_stale = true;
@@ -1462,6 +1463,59 @@ async fn run_instance<P>(
                                     },
                                 );
                             }
+
+                            if let Some(post_event) =
+                                window.state.take_post_dispatch_event()
+                            {
+                                let (post_state, post_statuses) =
+                                    user_interfaces
+                                        .get_mut(&id)
+                                        .expect("Get user interface")
+                                        .update(
+                                            slice::from_ref(&post_event),
+                                            window.state.cursor(),
+                                            &mut window.renderer,
+                                            &mut clipboard,
+                                            &mut messages,
+                                        );
+                                match post_state {
+                                    user_interface::State::Updated {
+                                        input_method,
+                                        mouse_interaction,
+                                        ..
+                                    } => {
+                                        if should_apply_input_method_in_non_redraw_batch(
+                                            &input_method,
+                                        ) {
+                                            window.request_input_method(
+                                                input_method,
+                                            );
+                                        }
+                                        window.update_mouse(mouse_interaction);
+                                        pending_redraw =
+                                            window::RedrawRequest::NextFrame;
+                                    }
+                                    user_interface::State::Outdated => {
+                                        uis_stale = true;
+                                    }
+                                }
+                                let post_status = post_statuses
+                                    .into_iter()
+                                    .next()
+                                    .unwrap_or(core::event::Status::Ignored);
+                                runtime.broadcast(
+                                    subscription::Event::Interaction {
+                                        window: id,
+                                        event: post_event,
+                                        status: post_status,
+                                    },
+                                );
+                            }
+
+                            #[cfg(not(feature = "unconditional-rendering"))]
+                            window.request_redraw(pending_redraw);
+                            #[cfg(feature = "unconditional-rendering")]
+                            let _ = pending_redraw;
 
                             if captured_non_surrounding_touch_press
                                 && (ime_enabled_after_events

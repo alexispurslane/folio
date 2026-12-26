@@ -91,6 +91,7 @@ void folio_ios_on_external_bytes(
     uintptr_t len
 );
 void folio_ios_on_oauth_callback_url(const char *url_utf8);
+void folio_ios_on_oauth_auth_sheet_cancelled(void);
 void folio_ios_on_system_appearance_changed(bool is_dark);
 
 /// Registers the UIKit host vtable and lifecycle observers before `folio_ios_main` starts

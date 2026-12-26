@@ -5,12 +5,12 @@
 use crate::app::run_mobile_app;
 use crate::platform::{
     MobileAppDirs, NativeImeUiSnapshot, PlatformHostCallbacks, SafeInsets, deliver_back_pressed,
-    deliver_clipboard_meta_changed, deliver_external_bytes, deliver_oauth_callback_url,
-    deliver_picked_file, deliver_redo_request, deliver_safe_insets, deliver_system_appearance,
-    deliver_undo_request, load_mobile_services, push_ime_commit, push_ime_preedit,
-    push_surrounding_insert_paragraph_break, push_surrounding_merge_prev, push_surrounding_replace,
-    set_host_callbacks, set_mobile_app_dirs, surrounding_snapshot_json, update_native_ime_enabled,
-    update_native_ime_rect,
+    deliver_clipboard_meta_changed, deliver_external_bytes, deliver_oauth_auth_sheet_cancelled,
+    deliver_oauth_callback_url, deliver_picked_file, deliver_redo_request, deliver_safe_insets,
+    deliver_system_appearance, deliver_undo_request, load_mobile_services, push_ime_commit,
+    push_ime_preedit, push_surrounding_insert_paragraph_break, push_surrounding_merge_prev,
+    push_surrounding_replace, set_host_callbacks, set_mobile_app_dirs, surrounding_snapshot_json,
+    update_native_ime_enabled, update_native_ime_rect,
 };
 use crate::theme::SystemAppearance;
 use iced_winit::clipboard::{HostClipboardBackend, set_host_clipboard_backend};
@@ -603,6 +603,18 @@ pub extern "system" fn Java_dev_alexispurslane_folio_MainActivity_nativeOnOAuthC
             Ok(())
         })
         .resolve::<LogErrorAndDefault>();
+}
+
+/// Notifies Folio that the native Android OAuth auth-sheet dialog was cancelled or dismissed
+/// before a redirect callback URL arrived.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_alexispurslane_folio_MainActivity_nativeOnOAuthAuthSheetCancelled<
+    'local,
+>(
+    _unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) {
+    deliver_oauth_auth_sheet_cancelled();
 }
 
 /// Delivers live Android system night-mode changes to Folio.

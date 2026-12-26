@@ -48,9 +48,11 @@ public final class FolioOAuthSheetDialog extends Dialog {
     private final String redirectPrefix;
     private final boolean isDark;
     private final Callback callback;
+    private final Runnable onCancelled;
 
     private WebView webView;
     private boolean callbackDelivered = false;
+    private boolean cancelNotified = false;
     private boolean cleanedUp = false;
 
     public FolioOAuthSheetDialog(
@@ -58,7 +60,8 @@ public final class FolioOAuthSheetDialog extends Dialog {
             String authUrl,
             String redirectPrefix,
             boolean isDark,
-            Callback callback) {
+            Callback callback,
+            Runnable onCancelled) {
         super(
                 context,
                 isDark
@@ -68,6 +71,7 @@ public final class FolioOAuthSheetDialog extends Dialog {
         this.redirectPrefix = redirectPrefix;
         this.isDark = isDark;
         this.callback = callback;
+        this.onCancelled = onCancelled;
     }
 
     @Override
@@ -256,6 +260,11 @@ public final class FolioOAuthSheetDialog extends Dialog {
         }
     }
 
+    public void dismissWithoutCancel() {
+        cancelNotified = true;
+        dismiss();
+    }
+
     @Override
     public void dismiss() {
         cleanup();
@@ -273,8 +282,19 @@ public final class FolioOAuthSheetDialog extends Dialog {
         super.onStop();
     }
 
+    private void notifyCancelledOnceIfNeeded() {
+        if (callbackDelivered || cancelNotified) {
+            return;
+        }
+        cancelNotified = true;
+        if (onCancelled != null) {
+            onCancelled.run();
+        }
+    }
+
     private void cleanup() {
         if (cleanedUp) {
+            notifyCancelledOnceIfNeeded();
             return;
         }
         cleanedUp = true;
@@ -291,6 +311,7 @@ public final class FolioOAuthSheetDialog extends Dialog {
             view.removeAllViews();
             view.destroy();
         }
+        notifyCancelledOnceIfNeeded();
     }
 
     private int dp(int value) {

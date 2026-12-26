@@ -230,8 +230,9 @@ static BOOL folio_is_oauth_callback_scheme(NSString * _Nullable scheme) {
 #pragma mark - FolioOAuthSheetViewController
 
 /// Modal `WKWebView` sheet dedicated strictly to OAuth sign-in (Mozilla Accounts FxA).
-@interface FolioOAuthSheetViewController : UIViewController <WKNavigationDelegate>
+@interface FolioOAuthSheetViewController : UIViewController <WKNavigationDelegate, UIAdaptivePresentationControllerDelegate>
 @property (nonatomic, copy, nullable) void (^onCallbackUrl)(NSString *callbackUrl);
+@property (nonatomic, copy, nullable) void (^onCancelled)(void);
 - (instancetype)initWithAuthURL:(NSURL *)authURL redirectPrefix:(NSString *)redirectPrefix;
 @end
 
@@ -240,6 +241,7 @@ static BOOL folio_is_oauth_callback_scheme(NSString * _Nullable scheme) {
     NSString *_redirectPrefix;
     WKWebView * _Nullable _webView;
     BOOL _delivered;
+    BOOL _cancelNotified;
 }
 
 - (instancetype)initWithAuthURL:(NSURL *)authURL redirectPrefix:(NSString *)redirectPrefix {
@@ -248,6 +250,7 @@ static BOOL folio_is_oauth_callback_scheme(NSString * _Nullable scheme) {
         _authURL = authURL;
         _redirectPrefix = [redirectPrefix copy] ?: @"";
         _delivered = NO;
+        _cancelNotified = NO;
     }
     return self;
 }
@@ -283,9 +286,35 @@ static BOOL folio_is_oauth_callback_scheme(NSString * _Nullable scheme) {
     }
 }
 
+- (void)notifyCancelledIfNeeded {
+    if (_delivered || _cancelNotified) {
+        return;
+    }
+    _cancelNotified = YES;
+    void (^onCancelled)(void) = self.onCancelled;
+    self.onCancelled = nil;
+    self.onCallbackUrl = nil;
+    if (onCancelled) {
+        onCancelled();
+    }
+}
+
 - (void)handleCancelTapped:(nullable id)sender {
     (void)sender;
+    [self notifyCancelledIfNeeded];
     [self dismissSheet];
+}
+
+- (void)presentationControllerDidDismiss:(UIPresentationController *)presentationController {
+    (void)presentationController;
+    [self notifyCancelledIfNeeded];
+}
+
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    if (self.isBeingDismissed || self.navigationController.isBeingDismissed) {
+        [self notifyCancelledIfNeeded];
+    }
 }
 
 - (void)dismissSheet {
@@ -310,6 +339,7 @@ static BOOL folio_is_oauth_callback_scheme(NSString * _Nullable scheme) {
             _delivered = YES;
             void (^callback)(NSString *) = self.onCallbackUrl;
             self.onCallbackUrl = nil;
+            self.onCancelled = nil;
             if (callback && urlString.length > 0) {
                 callback(urlString);
             }
@@ -1858,10 +1888,14 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
         return;
     }
     if (![self attachToHostWindowIfNeeded]) {
+        folio_ios_on_oauth_auth_sheet_cancelled();
+        [self triggerRedraw];
         return;
     }
     UIViewController *presenter = folio_top_presenter(_attachedWindow);
     if (!presenter) {
+        folio_ios_on_oauth_auth_sheet_cancelled();
+        [self triggerRedraw];
         return;
     }
 
@@ -1876,8 +1910,13 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
             [weakSelf triggerRedraw];
         }
     };
+    sheet.onCancelled = ^{
+        folio_ios_on_oauth_auth_sheet_cancelled();
+        [weakSelf triggerRedraw];
+    };
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:sheet];
     nav.modalPresentationStyle = UIModalPresentationPageSheet;
+    nav.presentationController.delegate = sheet;
     [presenter presentViewController:nav animated:YES completion:nil];
 }
 

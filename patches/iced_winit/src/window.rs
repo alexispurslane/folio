@@ -1,5 +1,6 @@
 mod state;
 
+pub use state::PointerState;
 use state::State;
 
 pub use crate::core::window::{Event, Id, RedrawRequest, Settings};

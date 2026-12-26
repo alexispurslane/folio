@@ -323,6 +323,12 @@ pub fn deliver_oauth_callback_url(url: String) {
     dispatch_host_worker_event(WorkerEvent::PlatformOAuthCallback(url));
 }
 
+/// Notifies `FolioApp` that the native OAuth auth sheet was cancelled or dismissed before a
+/// redirect callback was delivered.
+pub fn deliver_oauth_auth_sheet_cancelled() {
+    dispatch_host_worker_event(WorkerEvent::PlatformOAuthAuthSheetCancelled);
+}
+
 /// Returns the current monotonic instant for the autosave deadline clock.
 #[must_use]
 pub fn autosave_instant_now() -> AutosaveInstant {

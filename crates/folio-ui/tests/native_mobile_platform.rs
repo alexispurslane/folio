@@ -9,16 +9,17 @@ use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::FontLibrary;
 use folio_ui::app::{
     ClipboardKind as FolioClipboardKind, FolioBootConfig, INSERT_PICKER_PASTE_BUTTON_ID,
-    IntegrationsAction, LeftDrawer, Message, RightDrawer, SETTINGS_FIREFOX_STATUS_ID,
-    SettingsTab, ThemeChoice, WorkerEvent, coalesce_worker_events,
+    IntegrationsAction, LeftDrawer, Message, RightDrawer, SETTINGS_FIREFOX_SIGNIN_ID,
+    SETTINGS_FIREFOX_STATUS_ID, SettingsTab, ThemeChoice, WorkerEvent, coalesce_worker_events,
 };
 use folio_ui::platform::{
     MobileAppDirs, PlatformHostCallbacks, SafeInsets, attach_host_worker_sender,
     clear_host_callbacks, clear_mobile_app_dirs, current_system_appearance, default_cache_dir,
     default_config_dir, default_data_dir, default_documents_dir, deliver_clipboard_meta_changed,
-    deliver_oauth_callback_url, deliver_redo_request, deliver_system_appearance,
-    deliver_undo_request, platform_undo_state, set_current_system_appearance, set_host_callbacks,
-    set_mobile_app_dirs, surrounding_snapshot_json, uses_host_file_picker, uses_virtual_ime,
+    deliver_oauth_auth_sheet_cancelled, deliver_oauth_callback_url, deliver_redo_request,
+    deliver_system_appearance, deliver_undo_request, platform_undo_state,
+    set_current_system_appearance, set_host_callbacks, set_mobile_app_dirs,
+    surrounding_snapshot_json, uses_host_file_picker, uses_virtual_ime,
 };
 use folio_ui::{FolioApp, PaperTheme, SystemAppearance, ThemePreference};
 use iced::Size;
@@ -1845,4 +1846,358 @@ fn regression_iced_wgpu_color_wgsl_avoids_f16_capability_and_decodes_ieee754_bin
     assert_eq!(unpack_f16(0x7C00), f32::INFINITY);
     assert_eq!(unpack_f16(0xFC00), f32::NEG_INFINITY);
     assert!(unpack_f16(0x7E00).is_nan());
+}
+
+fn make_touch_event(
+    id: u64,
+    phase: iced_winit::winit::event::TouchPhase,
+    x: f64,
+    y: f64,
+) -> iced_winit::winit::event::WindowEvent {
+    use iced_winit::winit::dpi::PhysicalPosition;
+    use iced_winit::winit::event::{DeviceId, Touch, WindowEvent};
+    WindowEvent::Touch(Touch {
+        device_id: DeviceId::dummy(),
+        phase,
+        location: PhysicalPosition::new(x, y),
+        force: None,
+        id,
+    })
+}
+
+fn assert_pointer_state_touch_lifecycle() {
+    use iced::Point;
+    use iced_winit::PointerState;
+    use iced_winit::core::mouse;
+    use iced_winit::winit::dpi::PhysicalPosition;
+    use iced_winit::winit::event::{DeviceId, TouchPhase, WindowEvent};
+
+    let mut pointer = PointerState::new();
+    let scale = 2.0_f32;
+    assert_eq!(pointer.cursor(scale), mouse::Cursor::Unavailable);
+    assert_eq!(pointer.take_post_dispatch_event(), None);
+
+    pointer.update(&make_touch_event(1, TouchPhase::Started, 80.0, 120.0));
+    assert_eq!(
+        pointer.cursor(scale),
+        mouse::Cursor::Available(Point::new(40.0, 60.0))
+    );
+    assert_eq!(pointer.take_post_dispatch_event(), None);
+
+    pointer.update(&make_touch_event(1, TouchPhase::Moved, 100.0, 140.0));
+    assert_eq!(
+        pointer.cursor(scale),
+        mouse::Cursor::Available(Point::new(50.0, 70.0))
+    );
+    assert_eq!(pointer.take_post_dispatch_event(), None);
+
+    // Ended keeps cursor available for click hit-testing during dispatch, then emits CursorLeft.
+    pointer.update(&make_touch_event(1, TouchPhase::Ended, 104.0, 144.0));
+    assert_eq!(
+        pointer.cursor(scale),
+        mouse::Cursor::Available(Point::new(52.0, 72.0))
+    );
+    assert_eq!(
+        pointer.take_post_dispatch_event(),
+        Some(CoreEvent::Mouse(mouse::Event::CursorLeft))
+    );
+    assert_eq!(pointer.cursor(scale), mouse::Cursor::Unavailable);
+    assert_eq!(pointer.take_post_dispatch_event(), None);
+
+    // Cancelled follows the same contract.
+    pointer.update(&make_touch_event(2, TouchPhase::Started, 60.0, 60.0));
+    pointer.update(&make_touch_event(2, TouchPhase::Cancelled, 64.0, 68.0));
+    assert_eq!(
+        pointer.cursor(scale),
+        mouse::Cursor::Available(Point::new(32.0, 34.0))
+    );
+    assert_eq!(
+        pointer.take_post_dispatch_event(),
+        Some(CoreEvent::Mouse(mouse::Event::CursorLeft))
+    );
+    assert_eq!(pointer.cursor(scale), mouse::Cursor::Unavailable);
+
+    // Multi-touch waits until the last active finger ends before clearing cursor.
+    pointer.update(&make_touch_event(1, TouchPhase::Started, 20.0, 20.0));
+    pointer.update(&make_touch_event(2, TouchPhase::Started, 60.0, 60.0));
+    pointer.update(&make_touch_event(1, TouchPhase::Ended, 24.0, 24.0));
+    assert_eq!(pointer.take_post_dispatch_event(), None);
+    pointer.update(&make_touch_event(2, TouchPhase::Ended, 64.0, 64.0));
+    assert_eq!(
+        pointer.take_post_dispatch_event(),
+        Some(CoreEvent::Mouse(mouse::Event::CursorLeft))
+    );
+    assert_eq!(pointer.cursor(scale), mouse::Cursor::Unavailable);
+
+    // Hybrid pointer: CursorMoved after TouchEnded cancels the pending clear.
+    pointer.update(&make_touch_event(3, TouchPhase::Started, 10.0, 10.0));
+    pointer.update(&make_touch_event(3, TouchPhase::Ended, 10.0, 10.0));
+    pointer.update(&WindowEvent::CursorMoved {
+        device_id: DeviceId::dummy(),
+        position: PhysicalPosition::new(200.0, 300.0),
+    });
+    assert_eq!(pointer.take_post_dispatch_event(), None);
+    assert_eq!(
+        pointer.cursor(scale),
+        mouse::Cursor::Available(Point::new(100.0, 150.0))
+    );
+
+    // Focus loss preserves a desktop mouse cursor, but clears lingering active touches.
+    pointer.update(&WindowEvent::Focused(false));
+    assert_eq!(pointer.take_post_dispatch_event(), None);
+    assert_eq!(
+        pointer.cursor(scale),
+        mouse::Cursor::Available(Point::new(100.0, 150.0))
+    );
+    pointer.update(&make_touch_event(4, TouchPhase::Started, 40.0, 40.0));
+    pointer.update(&WindowEvent::Focused(false));
+    assert_eq!(
+        pointer.take_post_dispatch_event(),
+        Some(CoreEvent::Mouse(mouse::Event::CursorLeft))
+    );
+    assert_eq!(pointer.cursor(scale), mouse::Cursor::Unavailable);
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum TouchHoverMsg {
+    Pressed,
+    Toggled(bool),
+}
+
+struct TouchHoverHarness {
+    renderer: iced_test::renderer::Renderer,
+    clipboard: Clipboard,
+    pointer: iced_winit::PointerState,
+    cache: iced_winit::runtime::user_interface::Cache,
+    btn_statuses: Arc<Mutex<Vec<iced::widget::button::Status>>>,
+    chk_statuses: Arc<Mutex<Vec<iced::widget::checkbox::Status>>>,
+    checked: bool,
+    press_count: usize,
+}
+
+impl TouchHoverHarness {
+    fn new() -> Self {
+        use iced::{Font, Settings as IcedSettings};
+        use iced_winit::core::renderer::Headless as _;
+
+        let settings = IcedSettings::default();
+        let renderer = iced_test::futures::futures::executor::block_on(
+            iced_test::renderer::Renderer::new(
+                Font::DEFAULT,
+                settings.default_text_size,
+                Some("tiny-skia"),
+            ),
+        )
+        .expect("create tiny-skia renderer");
+        Self {
+            renderer,
+            clipboard: Clipboard::unconnected(),
+            pointer: iced_winit::PointerState::new(),
+            cache: iced_winit::runtime::user_interface::Cache::default(),
+            btn_statuses: Arc::new(Mutex::new(Vec::new())),
+            chk_statuses: Arc::new(Mutex::new(Vec::new())),
+            checked: false,
+            press_count: 0,
+        }
+    }
+
+    fn run_batch(
+        &mut self,
+        raw_events: &[iced_winit::winit::event::WindowEvent],
+    ) -> Option<iced_winit::runtime::user_interface::State> {
+        use iced::Element;
+        use iced::widget::{button, checkbox, column};
+        use iced_winit::conversion::window_event as convert_window_event;
+        use iced_winit::core::{renderer as core_renderer, window as core_window};
+        use iced_winit::runtime::UserInterface;
+        use iced_winit::winit::keyboard::ModifiersState;
+
+        let mut core_events = Vec::new();
+        for ev in raw_events {
+            self.pointer.update(ev);
+            if let Some(ce) = convert_window_event(ev.clone(), 1.0, ModifiersState::default()) {
+                core_events.push(ce);
+            }
+        }
+        let btn_log = Arc::clone(&self.btn_statuses);
+        let chk_log = Arc::clone(&self.chk_statuses);
+        let view: Element<'static, TouchHoverMsg, iced::Theme, iced_test::renderer::Renderer> =
+            column![
+                button("Tap me")
+                    .width(160)
+                    .height(44)
+                    .on_press(TouchHoverMsg::Pressed)
+                    .style(move |theme: &iced::Theme, status| {
+                        btn_log.lock().unwrap().push(status);
+                        button::primary(theme, status)
+                    }),
+                checkbox(self.checked)
+                    .label("Toggle me")
+                    .size(24)
+                    .on_toggle(TouchHoverMsg::Toggled)
+                    .style(move |theme: &iced::Theme, status| {
+                        chk_log.lock().unwrap().push(status);
+                        checkbox::primary(theme, status)
+                    }),
+            ]
+            .spacing(12)
+            .into();
+
+        let mut msgs = Vec::new();
+        let mut ui = UserInterface::build(
+            view,
+            Size::new(320.0, 200.0),
+            std::mem::take(&mut self.cache),
+            &mut self.renderer,
+        );
+        let _ = ui.update(
+            &core_events,
+            self.pointer.cursor(1.0),
+            &mut self.renderer,
+            &mut self.clipboard,
+            &mut msgs,
+        );
+        let post_state = self.pointer.take_post_dispatch_event().map(|post_ev| {
+            let (st, _) = ui.update(
+                std::slice::from_ref(&post_ev),
+                self.pointer.cursor(1.0),
+                &mut self.renderer,
+                &mut self.clipboard,
+                &mut msgs,
+            );
+            st
+        });
+        let redraw =
+            CoreEvent::Window(core_window::Event::RedrawRequested(std::time::Instant::now()));
+        let _ = ui.update(
+            std::slice::from_ref(&redraw),
+            self.pointer.cursor(1.0),
+            &mut self.renderer,
+            &mut self.clipboard,
+            &mut msgs,
+        );
+        ui.draw(
+            &mut self.renderer,
+            &iced::Theme::Light,
+            &core_renderer::Style {
+                text_color: iced::Color::BLACK,
+            },
+            self.pointer.cursor(1.0),
+        );
+        self.cache = ui.into_cache();
+        for m in msgs {
+            match m {
+                TouchHoverMsg::Pressed => self.press_count += 1,
+                TouchHoverMsg::Toggled(v) => self.checked = v,
+            }
+        }
+        post_state
+    }
+}
+
+#[test]
+fn touch_end_and_cancel_preserve_cursor_for_dispatch_then_clear_hover() {
+    use iced::widget::{button, checkbox};
+    use iced_winit::winit::event::TouchPhase;
+
+    assert_pointer_state_touch_lifecycle();
+
+    let mut harness = TouchHoverHarness::new();
+    // Tap the button at (40, 20): release fires Pressed and leaves status Active, not Hovered.
+    let _ = harness.run_batch(&[make_touch_event(10, TouchPhase::Started, 40.0, 20.0)]);
+    let _ = harness.run_batch(&[make_touch_event(10, TouchPhase::Ended, 40.0, 20.0)]);
+    assert_eq!(harness.press_count, 1, "button tap must still trigger on_press");
+    assert_eq!(
+        harness.btn_statuses.lock().unwrap().last().copied(),
+        Some(button::Status::Active),
+        "button must return to Active instead of staying Hovered after touch release"
+    );
+
+    // Tap the checkbox at (12, 68): toggles on press, post-dispatch CursorLeft clears hover on redraw.
+    let _ = harness.run_batch(&[make_touch_event(11, TouchPhase::Started, 12.0, 68.0)]);
+    let post_chk = harness.run_batch(&[make_touch_event(11, TouchPhase::Ended, 12.0, 68.0)]);
+    assert!(harness.checked, "checkbox tap must toggle checked state");
+    assert!(post_chk.is_some(), "checkbox release must emit post-dispatch CursorLeft");
+    assert_eq!(
+        harness.chk_statuses.lock().unwrap().last().copied(),
+        Some(checkbox::Status::Active { is_checked: true }),
+        "checkbox must return to Active instead of staying Hovered after touch release"
+    );
+}
+
+#[test]
+fn native_oauth_auth_sheet_cancel_resets_pending_fxa_unless_in_flight() {
+    use folio_integrations::firefox_sync::{DEFAULT_FXA_REDIRECT_URI, SyncEndpoints};
+
+    let _lock = lock_global_platform_hooks();
+    let _guard = HookCleanupGuard;
+
+    // 1. coalesce_worker_events keeps PlatformOAuthAuthSheetCancelled discrete in exact FIFO order.
+    let coalesced = coalesce_worker_events(vec![
+        WorkerEvent::WritebackReady,
+        WorkerEvent::PlatformOAuthAuthSheetCancelled,
+        WorkerEvent::PlatformOAuthCallback("folio://oauth/callback?code=1".into()),
+        WorkerEvent::PlatformOAuthAuthSheetCancelled,
+        WorkerEvent::WritebackReady,
+    ]);
+    assert_eq!(
+        coalesced,
+        vec![
+            WorkerEvent::WritebackReady,
+            WorkerEvent::PlatformOAuthAuthSheetCancelled,
+            WorkerEvent::PlatformOAuthCallback("folio://oauth/callback?code=1".into()),
+            WorkerEvent::PlatformOAuthAuthSheetCancelled,
+        ]
+    );
+
+    // 2. Cancelling the native auth sheet resets pending_fxa, redirect input, and error cleanly.
+    let host = Arc::new(RecordingHostCallbacks::default());
+    host.auth_sheet_supported.store(true, Ordering::Release);
+    set_host_callbacks(Arc::clone(&host) as Arc<dyn PlatformHostCallbacks>);
+
+    let viewport = Size::new(390.0, 844.0);
+    let (_dir, mut app) = boot_app_with_text("Draft");
+    attach_host_worker_sender(app.worker_event_sender());
+    let _ = app.update(Message::WindowResized(viewport));
+    let _ = app.update(Message::OpenSettingsTab(SettingsTab::Integrations));
+    let _ = app.update(Message::StartFirefoxSyncSignIn);
+    assert_eq!(
+        host.auth_sheet_requests.lock().unwrap().len(),
+        1,
+        "auth sheet must open for Firefox Sync sign-in"
+    );
+    assert!(
+        host.auth_sheet_requests.lock().unwrap()[0]
+            .0
+            .starts_with(&SyncEndpoints::default().authorization_url)
+    );
+    let _ = app.update(Message::FxaRedirectInputChanged("partial".into()));
+    let _ = app.update(Message::FirefoxSignInFinished(Err("stale error".into())));
+    assert!(app.has_pending_firefox_sync_auth());
+    assert!(!app.is_firefox_sync_in_flight());
+    assert!(!sim_has_id(&app, viewport, SETTINGS_FIREFOX_SIGNIN_ID));
+    assert!(sim_has_id(&app, viewport, SETTINGS_FIREFOX_STATUS_ID));
+
+    deliver_oauth_auth_sheet_cancelled();
+    let _ = app.drain_worker_events_sync();
+    assert!(!app.has_pending_firefox_sync_auth());
+    assert!(app.firefox_sync_redirect_input().is_empty());
+    assert!(sim_has_id(&app, viewport, SETTINGS_FIREFOX_SIGNIN_ID));
+    assert!(!sim_has_id(&app, viewport, SETTINGS_FIREFOX_STATUS_ID));
+    app.check_internal_invariants();
+
+    // 3. Cancel arriving after a matching callback started token exchange does NOT cancel it.
+    let _ = app.update(Message::StartFirefoxSyncSignIn);
+    let matching_cb = format!("{DEFAULT_FXA_REDIRECT_URI}?code=fxa-c1&state=fxa-s1");
+    deliver_oauth_callback_url(matching_cb.clone());
+    let _ = app.drain_worker_events_sync();
+    assert!(app.has_pending_firefox_sync_auth());
+    assert!(app.is_firefox_sync_in_flight());
+
+    deliver_oauth_auth_sheet_cancelled();
+    let _ = app.drain_worker_events_sync();
+    assert!(app.has_pending_firefox_sync_auth());
+    assert!(app.is_firefox_sync_in_flight());
+    assert_eq!(app.firefox_sync_redirect_input(), matching_cb);
+    app.check_internal_invariants();
 }
