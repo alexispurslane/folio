@@ -630,8 +630,9 @@ impl RefClipboardModel {
                 }
                 match os_text.as_deref().filter(|s| !s.is_empty()) {
                     None => {
-                        self.kind = ClipboardKind::Empty;
-                        self.last_written = None;
+                        if self.last_written.is_none() {
+                            self.kind = ClipboardKind::Empty;
+                        }
                     }
                     Some(t) if self.last_written.as_deref() == Some(t) => {}
                     Some(_) => {
@@ -2536,4 +2537,63 @@ fn regression_desktop_hover_insert_bar_stays_suppressed_while_bubble_c_is_active
             "desktop hover + insert bar must reappear once Bubble C closes"
         );
     }
+}
+
+#[test]
+fn regression_insert_picker_none_clipboard_read_preserves_in_app_copied_blocks() {
+    let desktop = Size::new(1280.0, 800.0);
+    let (_dir, mut app) = boot_app_with_markdown("# Notes\n\n> Quoted one\n\nSecond paragraph.\n\nThird paragraph.");
+    let pane = app.inspect_ui_state().focused_pane;
+    let _ = app.update(Message::WindowResized(desktop));
+    let _ = app.pump_focused_pane_frame(desktop.width, desktop.height);
+
+    // 1. Copy 2 blocks (Quote + Second paragraph) via desktop multi-block BlockMenu.
+    drag_select_full_blocks(&mut app, desktop, 1, 2);
+    open_block_menu(&mut app, 1);
+    click_id_at_size(&mut app, desktop, BLOCK_MENU_COPY_ID);
+    assert_eq!(app.clipboard_kind(), ClipboardKind::Blocks { count: 2 });
+
+    // 2. Open InsertPicker and receive `InsertPickerClipboardLoaded(None)` (Wayland transient
+    //    read failure / no-seat headless session) -> must preserve in-app Blocks { count: 2 }!
+    let _ = app.update(Message::OpenInsertPicker(pane, 3, 240.0, 260.0));
+    let _ = app.update(Message::InsertPickerClipboardLoaded(None));
+    assert_eq!(
+        app.clipboard_kind(),
+        ClipboardKind::Blocks { count: 2 },
+        "None clipboard read must not wipe Folio's own in-app copied blocks"
+    );
+    {
+        let mut sim = Simulator::with_size(iced::Settings::default(), desktop, app.view());
+        assert!(
+            sim.find(selector::id(INSERT_PICKER_PASTE_BUTTON_ID)).is_ok(),
+            "InsertPicker must still offer Paste 2 blocks when OS read returns None"
+        );
+        assert!(sim.find("Paste 2 blocks").is_ok());
+    }
+    click_id_at_size(&mut app, desktop, INSERT_PICKER_PASTE_BUTTON_ID);
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks,
+        vec![
+            (BlockType::Heading1, "Notes".to_owned()),
+            (BlockType::Quote, "Quoted one".to_owned()),
+            (BlockType::Text, "Second paragraph.".to_owned()),
+            (BlockType::Quote, "Quoted one".to_owned()),
+            (BlockType::Text, "Second paragraph.".to_owned()),
+            (BlockType::Text, "Third paragraph.".to_owned()),
+        ]
+    );
+
+    // 3. When OS clipboard definitively reports DIFFERENT text, InsertPicker switches to external text
+    //    and a subsequent None probe on that external text clears back to Empty.
+    let _ = app.update(Message::OpenInsertPicker(pane, 6, 240.0, 260.0));
+    let _ = app.update(Message::InsertPickerClipboardLoaded(Some(
+        "External paragraph".into(),
+    )));
+    assert_eq!(app.clipboard_kind(), ClipboardKind::Text);
+    let _ = app.update(Message::InsertPickerClipboardLoaded(None));
+    assert_eq!(
+        app.clipboard_kind(),
+        ClipboardKind::Empty,
+        "None clipboard read must still clear external clipboard state when last_written_text is None"
+    );
 }

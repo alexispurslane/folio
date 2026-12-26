@@ -235,9 +235,14 @@ impl ClipboardTracker {
     fn apply_observed_os_text(&mut self, os_text: Option<&str>) {
         match os_text.filter(|s| !s.is_empty()) {
             None => {
-                self.kind = ClipboardKind::Empty;
-                self.copied_blocks = None;
-                self.last_written_text = None;
+                // `iced::clipboard::read()` collapses transient Wayland seat/focus/offer read
+                // failures into `None`. Only clear external clipboard state (`last_written_text`
+                // is `None`); keep Folio's own in-app copy intact until the OS reports different
+                // text or explicit mobile empty-clipboard metadata arrives.
+                if self.last_written_text.is_none() {
+                    self.kind = ClipboardKind::Empty;
+                    self.copied_blocks = None;
+                }
             }
             Some(t) if self.last_written_text.as_deref() == Some(t) => {}
             Some(_) => {
