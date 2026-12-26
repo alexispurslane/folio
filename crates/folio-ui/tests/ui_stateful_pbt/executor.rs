@@ -1747,23 +1747,6 @@ fn execute_document_metadata_action(
 
 /// Returns `(tree_range, logical_range)` for the ordered single-block selection on the active tab
 /// when inside a non-transcluded user block.
-pub fn live_single_block_selection(
-    app: &FolioApp,
-    model: &ReferenceUiModel,
-) -> Option<(std::ops::Range<DocPos>, std::ops::Range<DocPos>)> {
-    let (cur, mark) = app.active_tab_cursor_and_mark()?;
-    let m = mark?;
-    if cur == m || cur.block != m.block {
-        return None;
-    }
-    let logical_b = model.tree_to_logical_block_idx(cur.block)?;
-    let (s, e) = if m < cur { (m, cur) } else { (cur, m) };
-    Some((
-        s..e,
-        DocPos::new(logical_b, s.offset)..DocPos::new(logical_b, e.offset),
-    ))
-}
-
 /// Returns `(tree_range, logical_range)` for any ordered non-empty selection range (single-block
 /// OR cross-block) whose blocks lie entirely inside non-transcluded user blocks.
 pub fn live_any_user_selection(
@@ -1788,9 +1771,29 @@ pub fn live_any_user_selection(
 }
 
 pub fn live_selection_search_seed(app: &FolioApp, model: &ReferenceUiModel) -> Option<String> {
-    let (_, sel) = live_single_block_selection(app, model)?;
-    let block = model.active_doc().blocks.get(sel.start.block)?;
-    let slice = block.text.get(sel.start.offset..sel.end.offset)?;
+    let (cur, mark) = app.active_tab_cursor_and_mark()?;
+    let m = mark?;
+    if cur == m || cur.block != m.block {
+        return None;
+    }
+    let (s, e) = if m < cur { (m, cur) } else { (cur, m) };
+    let (full, _) = expected_reconciled_blocks_and_authors(model);
+    let (mat_blocks, _) = model.expected_active_doc_materialized(&full);
+    let block = mat_blocks.get(s.block)?;
+    if matches!(
+        block.kind,
+        BlockType::Divider
+            | BlockType::DocumentMetadata
+            | BlockType::Image
+            | BlockType::Video
+            | BlockType::Transclusion
+            | BlockType::BibliographyEntry
+    ) {
+        return None;
+    }
+    let start = s.offset.min(block.text.len());
+    let end = e.offset.min(block.text.len());
+    let slice = block.text.get(start..end)?;
     let chars = slice.chars().count();
     (chars > 0 && chars <= 80 && !slice.contains('\n')).then(|| slice.to_owned())
 }

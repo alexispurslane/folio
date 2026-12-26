@@ -17,6 +17,9 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Looper;
 import android.provider.OpenableColumns;
+import android.view.Display;
+import android.view.Surface;
+import android.view.SurfaceHolder;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowInsets;
@@ -310,6 +313,47 @@ public final class MainActivity extends NativeActivity {
 
         replayPendingHostStateOnUiThread();
         handleIncomingIntentIfPresent(getIntent());
+    }
+
+    @Override
+    public void surfaceCreated(SurfaceHolder holder) {
+        super.surfaceCreated(holder);
+        if (holder != null) {
+            applyPreferredSurfaceFrameRate(holder.getSurface());
+        }
+    }
+
+    private void applyPreferredSurfaceFrameRate(Surface surface) {
+        if (surface == null || !surface.isValid() || Build.VERSION.SDK_INT < 30) {
+            return;
+        }
+        try {
+            Display display = getDisplay();
+            if (display == null) {
+                return;
+            }
+            Display.Mode active = display.getMode();
+            float maxHz = active != null ? active.getRefreshRate() : 60.0f;
+            for (Display.Mode mode : display.getSupportedModes()) {
+                if (active == null
+                        || (mode.getPhysicalWidth() == active.getPhysicalWidth()
+                                && mode.getPhysicalHeight() == active.getPhysicalHeight())) {
+                    if (mode.getRefreshRate() > maxHz) {
+                        maxHz = mode.getRefreshRate();
+                    }
+                }
+            }
+            if (Build.VERSION.SDK_INT >= 31) {
+                surface.setFrameRate(
+                        maxHz,
+                        Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                        Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+            } else {
+                surface.setFrameRate(maxHz, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+            }
+        } catch (Throwable ignored) {
+            // Best-effort smooth refresh hint; fall back to default display pacing.
+        }
     }
 
     @Override

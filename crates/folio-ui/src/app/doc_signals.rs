@@ -444,7 +444,6 @@ impl FolioApp {
         self.suspend_typewriter_on_user_scroll(tab_id, outcome.scrolled);
         if outcome.scrolled {
             self.ensure_visible_images_loaded();
-            self.recenter_convergence_for_viewport();
             self.sync_selection_toolbar_on_change();
         }
         Task::none()
@@ -508,6 +507,7 @@ impl FolioApp {
             typewriter_scroll,
         };
         let tab = self.tab_models.get_mut(&tab_id)?;
+        tab.sync_from_shared_drawn_geometry();
         Some(f(tab, &env))
     }
 

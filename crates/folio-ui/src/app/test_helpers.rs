@@ -35,6 +35,7 @@ impl FolioApp {
     /// Seeds visible link rectangles on the active tab model for headless simulator click/hover tests.
     pub fn set_visible_links_for_tests(&mut self, links: Vec<crate::render_list::VisibleLinkRect>) {
         if let Some(tab) = self.active_tab_model_mut() {
+            tab.clear_shared_drawn_geometry();
             tab.visible_links = Arc::from(links);
         }
     }
@@ -47,6 +48,7 @@ impl FolioApp {
         vp_h: f32,
     ) {
         if let Some(tab) = self.active_tab_model_mut() {
+            tab.clear_shared_drawn_geometry();
             tab.visible_blocks = Arc::from(blocks);
             tab.last_viewport_width = vp_w;
             tab.last_viewport_height = vp_h;

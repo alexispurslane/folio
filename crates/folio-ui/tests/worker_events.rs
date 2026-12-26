@@ -1241,3 +1241,108 @@ fn regression_r02_derived_layout_writeback_syncs_visible_media_and_metadata_with
         after_imgs[0].y
     );
 }
+
+#[test]
+fn scrolling_prose_updates_hit_geometry_in_place_without_frame_geometry_echo() {
+    ensure_cpu_simulator_backend();
+    let long_md = (0..35)
+        .map(|i| format!("Paragraph {i} with steady prose for zero-echo scroll testing."))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let (mut app, _dir) = boot_test_app(&long_md);
+    let vp = Size::new(411.0, 740.0);
+    let _ = app.update(Message::WindowResized(vp));
+    app.flush_background_workers_sync();
+
+    // Converge initial boot frame to strict fixed point.
+    for _ in 0..3 {
+        {
+            let mut sim = Simulator::with_size(IcedSettings::default(), vp, app.view());
+            let _ = sim.snapshot(&iced::Theme::Light);
+        }
+        app.flush_background_workers_sync();
+        let _ = app.drain_worker_events_sync();
+    }
+    assert!(app.take_queued_worker_events_sync().is_empty());
+
+    // Scroll down by 90 px while block 0 stays visible (predicted by apply_scroll_delta),
+    // then draw once: must emit ZERO FrameGeometryReady echo events while updating hit-test
+    // geometry in place.
+    let pid = app.workspace.focused_pane;
+    let _ = app.update(Message::Document(folio_ui::DocumentSignal::WheelScrolled {
+        pane_id: pid.0,
+        delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: -90.0 },
+        viewport_height: vp.height,
+    }));
+    let _ = app.take_queued_worker_events_sync();
+
+    {
+        let mut sim = Simulator::with_size(IcedSettings::default(), vp, app.view());
+        let _ = sim.snapshot(&iced::Theme::Light);
+    }
+    let echo_events = app.take_queued_worker_events_sync();
+    assert!(
+        !echo_events
+            .iter()
+            .any(|ev| matches!(ev, WorkerEvent::FrameGeometryReady(_))),
+        "steady prose scrolling must NOT emit FrameGeometryReady echo redraws, got {echo_events:?}"
+    );
+
+    // Scroll far enough down that block 0 leaves the viewport: that single transition DOES emit
+    // FrameGeometryReady so Bubble A hides cleanly, and subsequent deep prose scrolls stay zero-echo!
+    let _ = app.update(Message::Document(folio_ui::DocumentSignal::WheelScrolled {
+        pane_id: pid.0,
+        delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: -500.0 },
+        viewport_height: vp.height,
+    }));
+    {
+        let mut sim = Simulator::with_size(IcedSettings::default(), vp, app.view());
+        let _ = sim.snapshot(&iced::Theme::Light);
+    }
+    let offscreen_events = app.take_queued_worker_events_sync();
+    assert!(
+        offscreen_events
+            .iter()
+            .any(|ev| matches!(ev, WorkerEvent::FrameGeometryReady(_))),
+        "scrolling the active anchor block out of the viewport must emit FrameGeometryReady, got {offscreen_events:?}"
+    );
+    for ev in offscreen_events {
+        let _ = app.update(Message::Worker(ev));
+    }
+    let _ = app.drain_worker_events_sync();
+    let _ = app.take_queued_worker_events_sync();
+
+    // Now scroll further in deep prose while active block 0 is already offscreen -> ZERO echo!
+    let _ = app.update(Message::Document(folio_ui::DocumentSignal::WheelScrolled {
+        pane_id: pid.0,
+        delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: -140.0 },
+        viewport_height: vp.height,
+    }));
+    {
+        let mut sim = Simulator::with_size(IcedSettings::default(), vp, app.view());
+        let _ = sim.snapshot(&iced::Theme::Light);
+    }
+    let deep_echo = app.take_queued_worker_events_sync();
+    assert!(
+        !deep_echo
+            .iter()
+            .any(|ev| matches!(ev, WorkerEvent::FrameGeometryReady(_))),
+        "scrolling through offscreen-caret prose must emit ZERO FrameGeometryReady echo events, got {deep_echo:?}"
+    );
+
+    // Tapping a newly scrolled-in block must hit-test against the synchronously updated geometry
+    // (landing on a scrolled-in block > 8, NOT block 0).
+    let _ = app.update(Message::Document(folio_ui::DocumentSignal::TouchTapped {
+        pane_id: pid.0,
+        local_x: 100.0,
+        local_y: 220.0,
+        viewport_width: vp.width,
+        tap_streak: 1,
+    }));
+    let (cur, _) = app.active_tab_cursor_and_mark().expect("tab cursor");
+    assert!(
+        cur.block >= 6,
+        "tap after zero-echo scroll must hit-test freshly drawn block geometry, got block {}",
+        cur.block
+    );
+}

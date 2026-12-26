@@ -23,7 +23,8 @@ pub use ime_diff::{
 };
 pub use pointer::{SelectionRangeOutcome, classify_selection_range};
 pub use snapshot::{
-    DocumentViewSnapshot, DocumentWidgetEvent, FrameGeometryUpdate, WidgetEventCallback,
+    DocumentViewSnapshot, DocumentWidgetEvent, DrawnHitGeometry, FrameGeometryUpdate,
+    WidgetEventCallback,
 };
 pub use touch::{
     SelectionHandleKind, TOUCH_FLING_MAX_VELOCITY_PX_PER_SEC, TOUCH_FLING_MIN_VELOCITY_PX_PER_SEC,
@@ -308,6 +309,7 @@ pub struct LiveTabModel {
     pub last_pointer_window_y: f32,
     pub ime_preedit: Option<String>,
     pub shared_caret_rect: Arc<Mutex<Rect>>,
+    pub shared_drawn_geometry: Arc<Mutex<Option<DrawnHitGeometry>>>,
     pub last_selection_rect: Option<Rect>,
     /// Exact selection range that `last_selection_rect` was measured for on the last drawn frame.
     pub(crate) last_selection_rect_for: Option<Range<DocPos>>,
@@ -371,6 +373,7 @@ impl LiveTabModel {
             last_pointer_window_y: 0.0,
             ime_preedit: None,
             shared_caret_rect: Arc::new(Mutex::new(initial_caret)),
+            shared_drawn_geometry: Arc::new(Mutex::new(None)),
             last_selection_rect: None,
             last_selection_rect_for: None,
             last_selection_handles: None,
@@ -989,8 +992,9 @@ impl<Message, Theme> Widget<Message, Theme, iced::Renderer> for DocumentWidget<M
                     .view
                     .word_ghost_rect
                     .is_some_and(|r| geometry::hit_test_word_ghost(r, pos, false));
+            let visible_links = self.view.latest_visible_links();
             let over_link = !self.view.is_drag_selecting
-                && geometry::find_hovered_link(&self.view.visible_links, pos).is_some();
+                && geometry::find_hovered_link(&visible_links, pos).is_some();
             if over_ghost || over_link {
                 return mouse::Interaction::Pointer;
             }
@@ -1168,7 +1172,7 @@ impl<Message> DocumentWidget<Message> {
         &self,
         snap: &folio_core::DocumentSnapshot,
         bounds: Rectangle,
-        prepared: crate::render_list::PreparedDocumentFrame,
+        mut prepared: crate::render_list::PreparedDocumentFrame,
     ) -> f64 {
         let doc_id = self.view.doc_id;
         let viewport_width = bounds.width.max(1.0);
@@ -1185,23 +1189,32 @@ impl<Message> DocumentWidget<Message> {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = prepared.caret_viewport_rect;
 
-        let geometry_changed = (self.view.viewport.width - viewport_width).abs() > 0.01
-            || (self.view.viewport.height - viewport_height).abs() > 0.01
-            || (self.view.viewport.origin_x - bounds.x).abs() > 0.01
-            || (self.view.viewport.origin_y - bounds.y).abs() > 0.01
-            || self.view.last_selection_rect != prepared.selection_viewport_rect
-            || self.view.last_selection_handles != prepared.selection_handles
-            || self.view.word_ghost_rect != prepared.word_ghost_viewport_rect
-            || self.view.visible_blocks.as_ref() != prepared.block_rects.as_slice()
-            || self.view.media.images.as_ref() != prepared.image_rects.as_slice()
-            || self.view.media.videos.as_ref() != prepared.video_rects.as_slice()
-            || self.view.media.transclusions.as_ref() != prepared.transclusion_rects.as_slice()
-            || self.view.media.metadata != prepared.metadata_rect
-            || self.view.visible_citations.as_ref() != prepared.citation_rects.as_slice()
-            || self.view.visible_links.as_ref() != prepared.link_rects.as_slice()
-            || self.view.viewport.comment_anchors_sig != comment_sig
-            || (self.view.viewport.last_drawn_scroll_y - drawn_scroll_y).abs() > 0.01
-            || typewriter_target_scroll_y.is_some();
+        let drawn_blocks: Arc<[VisibleBlockRect]> =
+            Arc::from(std::mem::take(&mut prepared.block_rects));
+        let drawn_citations: Arc<[VisibleCitationRect]> =
+            Arc::from(std::mem::take(&mut prepared.citation_rects));
+        let drawn_links: Arc<[VisibleLinkRect]> =
+            Arc::from(std::mem::take(&mut prepared.link_rects));
+
+        *self
+            .view
+            .shared_drawn_geometry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(DrawnHitGeometry {
+            visible_blocks: Arc::clone(&drawn_blocks),
+            visible_citations: Arc::clone(&drawn_citations),
+            visible_links: Arc::clone(&drawn_links),
+            word_ghost_rect: prepared.word_ghost_viewport_rect,
+            applied_parting: self.motion.block_parting,
+            drawn_scroll_y,
+        });
+
+        let geometry_changed = self.view.needs_chrome_frame_geometry_event(
+            bounds,
+            &drawn_blocks,
+            &prepared,
+            (comment_sig, typewriter_target_scroll_y.is_some()),
+        );
 
         if self.flags.is_height_authority() && !prepared.measured_heights.is_empty() {
             let height_changed = prepared.measured_heights.iter().any(|entry| {
@@ -1227,14 +1240,14 @@ impl<Message> DocumentWidget<Message> {
                         last_selection_rect: prepared.selection_viewport_rect,
                         last_selection_handles: prepared.selection_handles,
                         word_ghost_rect: prepared.word_ghost_viewport_rect,
-                        visible_blocks: Arc::from(prepared.block_rects),
+                        visible_blocks: drawn_blocks,
                         applied_parting: self.motion.block_parting,
                         visible_images: Arc::from(prepared.image_rects),
                         visible_videos: Arc::from(prepared.video_rects),
                         visible_transclusions: Arc::from(prepared.transclusion_rects),
                         visible_metadata: prepared.metadata_rect,
-                        visible_citations: Arc::from(prepared.citation_rects),
-                        visible_links: Arc::from(prepared.link_rects),
+                        visible_citations: drawn_citations,
+                        visible_links: drawn_links,
                         comment_anchors_sig: comment_sig,
                         drawn_scroll_y,
                         typewriter_target_scroll_y,

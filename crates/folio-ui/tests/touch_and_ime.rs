@@ -1697,3 +1697,83 @@ fn single_block_full_touch_selection_promotes_keeps_live_handles_extends_and_unp
         "double-tapping a 1-word block must obey unified promotion rule"
     );
 }
+
+#[test]
+fn motion_frame_advances_synchronously_on_redraw_requested_without_double_stepping() {
+    use iced::window;
+    use std::time::{Duration, Instant};
+
+    let long_md = (0..40)
+        .map(|i| format!("Paragraph {i} with enough prose words to create a long scrollable mobile document."))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let (_dir, mut app) = boot_app_with_text(&long_md);
+    app.set_motion_instant_mode(false);
+    let vp = Size::new(411.0, 844.0);
+    let _ = app.update(Message::WindowResized(vp));
+    let _ = app.pump_focused_pane_frame(vp.width, vp.height);
+    let pid = app.workspace.focused_pane;
+    let tab_id = app.workspace.active_tab_of(pid).expect("tab").tab_id;
+
+    // Launch a downward kinetic fling.
+    let _ = app.update(Message::Document(DocumentSignal::TouchFlingStarted {
+        pane_id: pid.0,
+        velocity_px_per_sec: 1800.0,
+        viewport_height: vp.height,
+    }));
+    assert!(app.motion_clock().active_kinetic_scroll().is_some());
+
+    // Pass 1 of RedrawRequested(t1) through unmodified FolioApp::view() must emit exactly ONE
+    // MotionFrame(t1) synchronously BEFORE draw() without waiting on iced::window::frames().
+    let t1 = Instant::now() + Duration::from_millis(8);
+    let msgs_pass1: Vec<Message> = {
+        let mut sim = Simulator::with_size(IcedSettings::default(), vp, app.view());
+        let _ = sim.simulate([Event::Window(window::Event::RedrawRequested(t1))]);
+        sim.into_messages().collect()
+    };
+    let motion_ticks_pass1 = msgs_pass1
+        .iter()
+        .filter(|m| matches!(m, Message::MotionFrame(at) if *at == t1))
+        .count();
+    assert_eq!(
+        motion_ticks_pass1, 1,
+        "active motion must emit exactly one synchronous MotionFrame(t1) on RedrawRequested, got {msgs_pass1:?}"
+    );
+
+    let scroll_before = app.tab_models[&tab_id].scroll_y;
+    for msg in msgs_pass1 {
+        let _ = app.update(msg);
+    }
+    let scroll_after_t1 = app.tab_models[&tab_id].scroll_y;
+    assert!(
+        scroll_after_t1 > scroll_before + 1.0,
+        "applying synchronous MotionFrame(t1) must advance scroll_y immediately: before={scroll_before}, after={scroll_after_t1}"
+    );
+
+    // Pass 2 of iced_winit's same-frame RedrawRequested(t1) loop must NOT emit a duplicate MotionFrame(t1).
+    let msgs_pass2: Vec<Message> = {
+        let mut sim = Simulator::with_size(IcedSettings::default(), vp, app.view());
+        let _ = sim.simulate([Event::Window(window::Event::RedrawRequested(t1))]);
+        sim.into_messages().collect()
+    };
+    assert!(
+        !msgs_pass2.iter().any(|m| matches!(m, Message::MotionFrame(_))),
+        "second pass for the same RedrawRequested timestamp must not double-step MotionClock, got {msgs_pass2:?}"
+    );
+
+    // Next VSync tick (t2 = t1 + 8.333 ms, 120 Hz) must advance cleanly again.
+    let t2 = t1 + Duration::from_nanos(8_333_333);
+    let msgs_t2: Vec<Message> = {
+        let mut sim = Simulator::with_size(IcedSettings::default(), vp, app.view());
+        let _ = sim.simulate([Event::Window(window::Event::RedrawRequested(t2))]);
+        sim.into_messages().collect()
+    };
+    assert_eq!(
+        msgs_t2
+            .iter()
+            .filter(|m| matches!(m, Message::MotionFrame(at) if *at == t2))
+            .count(),
+        1,
+        "next VSync timestamp t2 must emit exactly one MotionFrame(t2)"
+    );
+}

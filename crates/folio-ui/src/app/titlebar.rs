@@ -265,6 +265,7 @@ impl FolioApp {
 
         GlobalShortcutLayer::new(self.shortcut_context(), padded_root)
             .with_inline_mode(inline_mode)
+            .with_motion_tick(self.motion.has_active(), self.motion.last_advanced_at())
             .into()
     }
 

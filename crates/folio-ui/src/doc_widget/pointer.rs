@@ -883,11 +883,14 @@ impl LiveTabModel {
     ) -> bool {
         let old_scroll = self.scroll_y;
         let max_scroll = (doc.total_height() - f64::from(viewport_height) + 200.0).max(0.0);
-        self.scroll_y = (self.scroll_y + dy).clamp(0.0, max_scroll);
-        let applied_dy = (self.scroll_y - old_scroll) as f32;
+        let next_scroll = (self.scroll_y + dy).clamp(0.0, max_scroll);
+        let applied_dy = (next_scroll - old_scroll) as f32;
         if applied_dy.abs() <= 0.01 {
             return false;
         }
+        self.sync_from_shared_drawn_geometry();
+        self.scroll_y = next_scroll;
+        self.last_drawn_scroll_y = self.scroll_y;
         self.visible_images = self
             .visible_images
             .iter()

@@ -703,7 +703,6 @@ fn assert_autosave_state_and_timer_oracle(
         + usize::from(expected_armed)
         + usize::from(expected_fx_timer)
         + usize::from(expected_session_timer)
-        + usize::from(expected_motion_frame)
         + usize::from(expected_focus_veil_timer)
         + usize::from(expected_focus_veil_wake)
         + usize::from(expected_video_tick)
@@ -712,7 +711,7 @@ fn assert_autosave_state_and_timer_oracle(
     assert_eq!(
         ctx.sub_driver.borrow().active_subscription_count(),
         expected_live_subs,
-        "step {step_idx} ({action:?}): live Iced subscription count diverged (base=4, autosave={expected_armed}, fx={expected_fx_timer}, timer={expected_session_timer}, motion={expected_motion_frame}, veil_timer={expected_focus_veil_timer}, veil_wake={expected_focus_veil_wake}, video={expected_video_tick}, update={expected_update_auto}, tab_drag={expected_tab_drag})"
+        "step {step_idx} ({action:?}): live Iced subscription count diverged (base=4, autosave={expected_armed}, fx={expected_fx_timer}, timer={expected_session_timer}, motion_sync={expected_motion_frame}, veil_timer={expected_focus_veil_timer}, veil_wake={expected_focus_veil_wake}, video={expected_video_tick}, update={expected_update_auto}, tab_drag={expected_tab_drag})"
     );
 
     let autosave_dir = app.autosave_dir();

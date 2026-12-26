@@ -45,6 +45,19 @@ pub struct VisibleMediaSnapshot {
     pub metadata: Option<VisibleMetadataRect>,
 }
 
+/// Latest drawn hit-test geometry written synchronously by `DocumentWidget::draw()` so
+/// scrolling updates block/citation/link rects without triggering redundant `FrameGeometryReady`
+/// echo redraws.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawnHitGeometry {
+    pub visible_blocks: Arc<[VisibleBlockRect]>,
+    pub visible_citations: Arc<[VisibleCitationRect]>,
+    pub visible_links: Arc<[VisibleLinkRect]>,
+    pub word_ghost_rect: Option<Rect>,
+    pub applied_parting: Option<BlockPartingMotion>,
+    pub drawn_scroll_y: f64,
+}
+
 /// Lightweight immutable snapshot of one `LiveTabModel` passed into `DocumentWidget` during
 /// `FolioApp::view()`.
 ///
@@ -62,6 +75,7 @@ pub struct DocumentViewSnapshot {
     pub media: VisibleMediaSnapshot,
     pub ime_preedit: Option<String>,
     pub shared_caret_rect: Arc<Mutex<Rect>>,
+    pub shared_drawn_geometry: Arc<Mutex<Option<DrawnHitGeometry>>>,
     pub last_selection_rect: Option<Rect>,
     pub last_selection_handles: Option<crate::render_list::SelectionHandleEndpoints>,
     pub word_ghost_rect: Option<Rect>,
@@ -128,6 +142,179 @@ impl DocumentViewSnapshot {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
     }
+
+    fn fresh_drawn_geometry(&self) -> Option<DrawnHitGeometry> {
+        let guard = self
+            .shared_drawn_geometry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .filter(|d| (d.drawn_scroll_y - self.viewport.scroll_y).abs() <= 0.5)
+            .cloned()
+    }
+
+    /// Returns the latest visible block rectangles matching the active scroll position.
+    #[must_use]
+    pub fn latest_visible_blocks(&self) -> Arc<[VisibleBlockRect]> {
+        self.fresh_drawn_geometry()
+            .map_or_else(|| Arc::clone(&self.visible_blocks), |d| d.visible_blocks)
+    }
+
+    /// Returns the latest visible citation rectangles matching the active scroll position.
+    #[must_use]
+    pub fn latest_visible_citations(&self) -> Arc<[VisibleCitationRect]> {
+        self.fresh_drawn_geometry().map_or_else(
+            || Arc::clone(&self.visible_citations),
+            |d| d.visible_citations,
+        )
+    }
+
+    /// Returns the latest visible link rectangles matching the active scroll position.
+    #[must_use]
+    pub fn latest_visible_links(&self) -> Arc<[VisibleLinkRect]> {
+        self.fresh_drawn_geometry()
+            .map_or_else(|| Arc::clone(&self.visible_links), |d| d.visible_links)
+    }
+
+    /// Returns `true` when freshly drawn geometry diverges from what `FolioApp::view()` already
+    /// predicts for Iced overlays (viewport/origin, selection, images/videos/transclusions/metadata,
+    /// comment anchors, typewriter scroll, initial boot, or active chrome anchor blocks).
+    pub(super) fn needs_chrome_frame_geometry_event(
+        &self,
+        bounds: iced::Rectangle,
+        drawn_blocks: &[VisibleBlockRect],
+        prepared: &crate::render_list::PreparedDocumentFrame,
+        sig_and_typewriter: (u64, bool),
+    ) -> bool {
+        let (comment_sig, has_typewriter_target) = sig_and_typewriter;
+        let viewport_width = bounds.width.max(1.0);
+        let viewport_height = bounds.height.max(1.0);
+        if (self.viewport.width - viewport_width).abs() > 0.01
+            || (self.viewport.height - viewport_height).abs() > 0.01
+            || (self.viewport.origin_x - bounds.x).abs() > 0.01
+            || (self.viewport.origin_y - bounds.y).abs() > 0.01
+            || has_typewriter_target
+            || (self.visible_blocks.is_empty() && !drawn_blocks.is_empty())
+            || !opt_rect_approx_eq(self.last_selection_rect, prepared.selection_viewport_rect)
+            || !opt_handles_approx_eq(self.last_selection_handles, prepared.selection_handles)
+            || !opt_rect_approx_eq(self.word_ghost_rect, prepared.word_ghost_viewport_rect)
+            || self.viewport.comment_anchors_sig != comment_sig
+            || self.media_overlays_changed(prepared)
+        {
+            return true;
+        }
+        self.chrome_anchor_blocks_drifted(drawn_blocks)
+    }
+
+    fn media_overlays_changed(&self, prepared: &crate::render_list::PreparedDocumentFrame) -> bool {
+        let imgs_eq = keyed_rects_approx_eq(
+            self.media.images.as_ref(),
+            &prepared.image_rects,
+            |r| (r.block_idx, r.path.as_str()),
+            |r| Rect { x: r.x, y: r.y, width: r.width, height: r.height },
+        );
+        let vids_eq = keyed_rects_approx_eq(
+            self.media.videos.as_ref(),
+            &prepared.video_rects,
+            |r| (r.block_idx, r.path.as_str()),
+            |r| Rect { x: r.x, y: r.y, width: r.width, height: r.height },
+        );
+        let trans_eq = keyed_rects_approx_eq(
+            self.media.transclusions.as_ref(),
+            &prepared.transclusion_rects,
+            |r| (r.block_idx, r.span_end, r.target.as_str(), r.needs_attention),
+            |r| Rect { x: r.x, y: r.y, width: r.width, height: r.height },
+        );
+        let meta_eq = match (self.media.metadata, prepared.metadata_rect) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.block_idx == b.block_idx
+                    && a.block_id == b.block_id
+                    && rect_approx_eq(
+                        Rect { x: a.x, y: a.y, width: a.width, height: a.height },
+                        Rect { x: b.x, y: b.y, width: b.width, height: b.height },
+                    )
+            }
+            _ => false,
+        };
+        !(imgs_eq && vids_eq && trans_eq && meta_eq)
+    }
+
+    fn chrome_anchor_blocks_drifted(&self, drawn_blocks: &[VisibleBlockRect]) -> bool {
+        let prev = self.visible_blocks.as_ref();
+        let candidates = [
+            Some(self.cursor_state.cursor.block),
+            self.hover.block.map(|(idx, _)| idx),
+            self.selected_blocks.iter().next().copied(),
+            self.selected_blocks.iter().next_back().copied(),
+        ];
+        candidates
+            .into_iter()
+            .flatten()
+            .any(|idx| anchor_block_drifted(prev, drawn_blocks, idx))
+    }
+}
+
+fn rect_approx_eq(a: Rect, b: Rect) -> bool {
+    (a.x - b.x).abs() <= 0.5
+        && (a.y - b.y).abs() <= 0.5
+        && (a.width - b.width).abs() <= 0.5
+        && (a.height - b.height).abs() <= 0.5
+}
+
+fn opt_rect_approx_eq(a: Option<Rect>, b: Option<Rect>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => rect_approx_eq(x, y),
+        _ => false,
+    }
+}
+
+fn opt_handles_approx_eq(
+    a: Option<crate::render_list::SelectionHandleEndpoints>,
+    b: Option<crate::render_list::SelectionHandleEndpoints>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            rect_approx_eq(x.start_caret, y.start_caret)
+                && rect_approx_eq(x.end_caret, y.end_caret)
+        }
+        _ => false,
+    }
+}
+
+fn keyed_rects_approx_eq<'a, T, K: PartialEq>(
+    a: &'a [T],
+    b: &'a [T],
+    key: impl Fn(&'a T) -> K,
+    rect: impl Fn(&T) -> Rect,
+) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| key(x) == key(y) && rect_approx_eq(rect(x), rect(y)))
+}
+
+fn anchor_block_drifted(
+    prev: &[VisibleBlockRect],
+    next: &[VisibleBlockRect],
+    block_idx: usize,
+) -> bool {
+    let a = prev.iter().copied().find(|b| b.block_idx == block_idx);
+    let b = next.iter().copied().find(|b| b.block_idx == block_idx);
+    match (a, b) {
+        (None, None) => false,
+        (Some(pa), Some(pb)) => !(pa.block_idx == pb.block_idx
+            && pa.block_type == pb.block_type
+            && (pa.x - pb.x).abs() <= 0.5
+            && (pa.y - pb.y).abs() <= 0.5
+            && (pa.width - pb.width).abs() <= 0.5
+            && (pa.height - pb.height).abs() <= 0.5
+            && (pa.grip_y - pb.grip_y).abs() <= 0.5),
+        _ => true,
+    }
 }
 
 impl LiveTabModel {
@@ -164,6 +351,7 @@ impl LiveTabModel {
             },
             ime_preedit: self.ime_preedit.clone(),
             shared_caret_rect: Arc::clone(&self.shared_caret_rect),
+            shared_drawn_geometry: Arc::clone(&self.shared_drawn_geometry),
             last_selection_rect: self.last_selection_rect,
             last_selection_handles: self.last_selection_handles,
             word_ghost_rect: self.word_ghost_rect,
@@ -180,6 +368,37 @@ impl LiveTabModel {
             current_modifiers: self.current_modifiers,
             has_pending_prefix: self.keymap.pending_prefix().is_some(),
         }
+    }
+
+    /// Synchronizes `visible_blocks`, `visible_citations`, `visible_links`, `word_ghost_rect`,
+    /// `last_applied_parting`, and `last_drawn_scroll_y` from the latest synchronous draw when
+    /// it matches `self.scroll_y` within `0.5 px`.
+    pub fn sync_from_shared_drawn_geometry(&mut self) {
+        let drawn = self
+            .shared_drawn_geometry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(drawn) = drawn else {
+            return;
+        };
+        if (drawn.drawn_scroll_y - self.scroll_y).abs() > 0.5 {
+            return;
+        }
+        self.visible_blocks = drawn.visible_blocks;
+        self.visible_citations = drawn.visible_citations;
+        self.visible_links = drawn.visible_links;
+        self.word_ghost_rect = drawn.word_ghost_rect;
+        self.last_applied_parting = drawn.applied_parting;
+        self.last_drawn_scroll_y = drawn.drawn_scroll_y;
+    }
+
+    /// Clears cached synchronous draw hit-test geometry (used when tests seed rects manually).
+    pub fn clear_shared_drawn_geometry(&mut self) {
+        *self
+            .shared_drawn_geometry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Applies one `FrameGeometryUpdate` emitted by `DocumentWidget::draw()`.

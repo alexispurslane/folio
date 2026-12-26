@@ -29,6 +29,7 @@ pub use winit;
 pub mod clipboard;
 pub mod conversion;
 pub mod platform_ime;
+pub mod vsync;
 
 mod error;
 mod proxy;
@@ -671,6 +672,7 @@ async fn run_instance<P>(
                 }
             }
             Event::Suspended => {
+                vsync::reset_on_lifecycle();
                 for (_id, window) in window_manager.iter_mut() {
                     window.state.reset_pointer_on_suspend();
                 }
@@ -683,6 +685,7 @@ async fn run_instance<P>(
                 }
             }
             Event::Resumed => {
+                vsync::reset_on_lifecycle();
                 has_native_surface = true;
                 resumed_now = true;
                 ready_windows.extend(pending_windows.drain(..));
@@ -820,8 +823,12 @@ async fn run_instance<P>(
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let wake_win = Arc::clone(&window.raw);
+                let vsync_wake = Arc::clone(&window.raw);
+                vsync::set_wake_redraw(Some(Arc::new(move || {
+                    vsync_wake.request_redraw();
+                })));
                 platform_ime::set_wake_redraw(Some(Arc::new(move || {
-                    wake_win.request_redraw();
+                    vsync::request_redraw(&wake_win);
                 })));
             }
 
@@ -840,7 +847,7 @@ async fn run_instance<P>(
             let _ = pending.on_open.send(pending.id);
             is_window_opening = false;
             if resumed_now {
-                window.raw.request_redraw();
+                vsync::request_redraw(&window.raw);
             }
         }
 
@@ -876,7 +883,7 @@ async fn run_instance<P>(
                     }
                     window.surface_version =
                         window.state.surface_version().wrapping_sub(1);
-                    window.raw.request_redraw();
+                    vsync::request_redraw(&window.raw);
                 }
             }
         }
@@ -888,7 +895,7 @@ async fn run_instance<P>(
         match event {
                     event::Event::NewEvents(event::StartCause::Init) => {
                         for (_id, window) in window_manager.iter_mut() {
-                            window.raw.request_redraw();
+                            vsync::request_redraw(&window.raw);
                         }
                     }
                     event::Event::NewEvents(
@@ -900,7 +907,7 @@ async fn run_instance<P>(
                             if let Some(redraw_at) = window.redraw_at
                                 && redraw_at <= now
                             {
-                                window.raw.request_redraw();
+                                vsync::request_redraw(&window.raw);
                                 window.redraw_at = None;
                             }
                         }
@@ -1004,7 +1011,9 @@ async fn run_instance<P>(
                         }
 
                         let redraw_event = core::Event::Window(
-                            window::Event::RedrawRequested(Instant::now()),
+                            window::Event::RedrawRequested(
+                                vsync::take_frame_instant(Instant::now()),
+                            ),
                         );
 
                         let cursor = window.state.cursor();
@@ -1115,7 +1124,7 @@ async fn run_instance<P>(
                                         continue;
                                     }
 
-                                    window.raw.request_redraw();
+                                    vsync::request_redraw(&window.raw);
                                 }
 
                                 let Some(next_compositor) = compositor.as_mut()
@@ -1232,7 +1241,7 @@ async fn run_instance<P>(
                                         );
                                     }
 
-                                    window.raw.request_redraw();
+                                    vsync::request_redraw(&window.raw);
                                 }
                                 _ => {
                                     present_span.finish();
@@ -1246,7 +1255,7 @@ async fn run_instance<P>(
                                     for (_id, window) in
                                         window_manager.iter_mut()
                                     {
-                                        window.raw.request_redraw();
+                                        vsync::request_redraw(&window.raw);
                                     }
                                 }
                             },
@@ -1303,7 +1312,7 @@ async fn run_instance<P>(
                                         ),
                                     );
                                 }
-                                window.raw.request_redraw();
+                                vsync::request_redraw(&window.raw);
                             }
                             winit::event::WindowEvent::ThemeChanged(theme) => {
                                 let mode = conversion::theme_mode(theme);
@@ -1555,7 +1564,7 @@ async fn run_instance<P>(
                             }
 
                             for (_id, window) in window_manager.iter_mut() {
-                                window.raw.request_redraw();
+                                vsync::request_redraw(&window.raw);
                             }
                         }
 
@@ -2000,7 +2009,7 @@ fn run_action<'a, P, C>(
             }
             window::Action::RedrawAll => {
                 for (_id, window) in window_manager.iter_mut() {
-                    window.raw.request_redraw();
+                    vsync::request_redraw(&window.raw);
                 }
             }
             window::Action::RelayoutAll => {
@@ -2015,7 +2024,7 @@ fn run_action<'a, P, C>(
                         );
                     }
 
-                    window.raw.request_redraw();
+                    vsync::request_redraw(&window.raw);
                 }
             }
         },
@@ -2121,7 +2130,7 @@ fn run_action<'a, P, C>(
                     ),
                 );
 
-                window.raw.request_redraw();
+                vsync::request_redraw(&window.raw);
             }
         }
         Action::Exit => {

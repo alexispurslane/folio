@@ -2389,3 +2389,119 @@ fn opening_panels_and_drawers_on_mobile_never_auto_opens_soft_keyboard_and_blurs
     //    must leave every text input unfocused and never summon the soft keyboard either.
     assert_mobile_overlay_cycles_keep_keyboard_closed(&mut app, &ime, pid, phone_vp);
 }
+
+#[test]
+fn vsync_pacer_falls_back_to_immediate_without_host_and_resets_cleanly_across_suspend() {
+    use iced_winit::vsync::{VsyncPacer, VsyncRequestAction};
+    use std::time::{Duration, Instant};
+
+    let mut pacer = VsyncPacer::new();
+    let t0 = Instant::now();
+
+    // Without a host VSync backend (desktop/web), every request schedules immediately.
+    assert_eq!(pacer.request_redraw(false), VsyncRequestAction::Immediate);
+    assert_eq!(pacer.request_redraw(false), VsyncRequestAction::Immediate);
+    assert_eq!(pacer.take_frame_instant(t0), t0);
+
+    // With a host VSync backend (Android), bursts coalesce to one ArmHost until the tick fires.
+    assert_eq!(pacer.request_redraw(true), VsyncRequestAction::ArmHost);
+    assert_eq!(pacer.request_redraw(true), VsyncRequestAction::Coalesced);
+    assert_eq!(pacer.request_redraw(true), VsyncRequestAction::Coalesced);
+
+    // A suspend/resume reset clears the armed flag so the next request re-arms cleanly.
+    pacer.on_lifecycle_reset();
+    assert_eq!(pacer.request_redraw(true), VsyncRequestAction::ArmHost);
+
+    // Delivering two consecutive 120 Hz hardware VSync ticks (8_333_333 ns apart) yields exact
+    // jitter-free frame deltas even when wall-clock wake latency varies by several milliseconds.
+    let ns0 = 1_000_000_000_000_i64;
+    let ns1 = ns0 + 8_333_333;
+    assert!(pacer.on_vsync_tick(ns0, t0));
+    let f0 = pacer.take_frame_instant(t0 + Duration::from_millis(3));
+    assert_eq!(pacer.request_redraw(true), VsyncRequestAction::ArmHost);
+    assert!(pacer.on_vsync_tick(ns1, t0 + Duration::from_millis(12)));
+    let f1 = pacer.take_frame_instant(t0 + Duration::from_millis(15));
+    assert_eq!(
+        f1.saturating_duration_since(f0),
+        Duration::from_nanos(8_333_333),
+        "consecutive VSync ticks must preserve exact hardware cadence without wall-clock jitter"
+    );
+}
+
+#[test]
+fn wgpu_compositor_selects_triple_buffering_on_android_only() {
+    use iced_wgpu::window::compositor::preferred_frame_latency;
+
+    assert_eq!(preferred_frame_latency("android"), 2);
+    assert_eq!(preferred_frame_latency("linux"), 1);
+    assert_eq!(preferred_frame_latency("macos"), 1);
+    assert_eq!(preferred_frame_latency("ios"), 1);
+    assert_eq!(preferred_frame_latency("windows"), 1);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 64,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn pbt_vsync_pacer_coalesces_requests_and_emits_monotonic_jitter_free_instants(
+        ops in prop::collection::vec((0u8..4u8, 4_000_000i64..25_000_000i64, 0u64..6u64), 1..48),
+    ) {
+        use iced_winit::vsync::{VsyncPacer, VsyncRequestAction};
+        use std::time::{Duration, Instant};
+
+        let mut pacer = VsyncPacer::new();
+        let base_wall = Instant::now();
+        let mut wall_ms = 0u64;
+        let mut hw_nanos = 50_000_000_000_i64;
+        let mut model_armed = false;
+        let mut last_taken: Option<Instant> = None;
+        let mut last_taken_hw: Option<i64> = None;
+
+        for (kind, step_ns, wall_jitter_ms) in ops {
+            match kind {
+                0 => {
+                    let act = pacer.request_redraw(true);
+                    if model_armed {
+                        prop_assert_eq!(act, VsyncRequestAction::Coalesced);
+                    } else {
+                        prop_assert_eq!(act, VsyncRequestAction::ArmHost);
+                        model_armed = true;
+                    }
+                }
+                1 => {
+                    hw_nanos += step_ns;
+                    wall_ms += (step_ns as u64 / 1_000_000) + wall_jitter_ms;
+                    let wall_now = base_wall + Duration::from_millis(wall_ms);
+                    prop_assert!(pacer.on_vsync_tick(hw_nanos, wall_now));
+                    model_armed = false;
+                    let frame_inst = pacer.take_frame_instant(wall_now + Duration::from_millis(2));
+                    if let (Some(prev_inst), Some(prev_hw)) = (last_taken, last_taken_hw) {
+                        prop_assert!(frame_inst >= prev_inst, "frame Instant must be monotonic");
+                        let expected_ns = (hw_nanos - prev_hw) as u64;
+                        if expected_ns <= 200_000_000 {
+                            prop_assert_eq!(
+                                frame_inst.saturating_duration_since(prev_inst),
+                                Duration::from_nanos(expected_ns),
+                                "contiguous VSync frame delta must match exact hardware interval"
+                            );
+                        }
+                    }
+                    last_taken = Some(frame_inst);
+                    last_taken_hw = Some(hw_nanos);
+                }
+                2 => {
+                    pacer.on_lifecycle_reset();
+                    model_armed = false;
+                    last_taken_hw = None;
+                }
+                _ => {
+                    prop_assert_eq!(pacer.request_redraw(false), VsyncRequestAction::Immediate);
+                }
+            }
+        }
+    }
+}

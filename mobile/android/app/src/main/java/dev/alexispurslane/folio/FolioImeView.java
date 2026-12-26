@@ -177,10 +177,7 @@ final class FolioImeView extends View {
         this.caretW = Math.max(2f, w);
         this.caretH = Math.max(16f, h);
 
-        float density = Math.max(getResources().getDisplayMetrics().density, 1.0f);
-        setTranslationX(this.caretX * density);
-        setTranslationY(this.caretY * density);
-        if (cursorUpdatesMonitor && enabled) {
+        if (cursorUpdatesMonitor && enabled && hostImeVisible) {
             reportCursorAnchorInfo();
         }
 

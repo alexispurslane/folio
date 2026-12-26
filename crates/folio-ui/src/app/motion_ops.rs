@@ -254,10 +254,8 @@ impl FolioApp {
     }
 
     pub(super) fn push_motion_subscriptions(&self, subs: &mut Vec<iced::Subscription<Message>>) {
-        // Subscribe to vsync frames strictly while MotionClock has an active transition (0% idle CPU).
-        if self.motion.has_active() {
-            subs.push(iced::window::frames().map(Message::MotionFrame));
-        }
+        // MotionFrame advances synchronously on RedrawRequested inside GlobalShortcutLayer
+        // before draw() (zero 1-frame subscription lag, zero idle CPU when motion settles).
 
         // One-shot Focus Veil idle deadline timer in pure Focus mode (0 wakeups while typing, 0% idle).
         if let Some(epoch) = self.motion.focus_veil_armed_epoch() {
@@ -323,6 +321,9 @@ impl FolioApp {
         if self.motion.active_scroll_glide().is_none()
             && self.motion.active_kinetic_scroll().is_none()
         {
+            if let Some(tab) = self.tab_models.get_mut(&crate::workspace::TabId(tab_id)) {
+                tab.sync_from_shared_drawn_geometry();
+            }
             self.ensure_visible_images_loaded();
             self.recenter_convergence_for_viewport();
             self.sync_selection_toolbar_on_change();

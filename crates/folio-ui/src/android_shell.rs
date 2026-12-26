@@ -16,16 +16,97 @@ use crate::theme::SystemAppearance;
 use iced_winit::clipboard::{HostClipboardBackend, set_host_clipboard_backend};
 use iced_winit::core::input_method::Purpose;
 use iced_winit::platform_ime::{PlatformImeBackend, SurroundingText, set_ime_backend};
+use iced_winit::vsync::{PlatformVsyncBackend, deliver_vsync, set_vsync_backend};
 use jni::errors::LogErrorAndDefault;
 use jni::objects::{JByteArray, JClass, JObject, JString};
 use jni::refs::Global;
 use jni::sys::{jboolean, jfloat, jint, jlong, jobject};
 use jni::vm::JavaVM;
 use jni::{Env, EnvUnowned, JValue, jni_sig, jni_str};
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, c_void};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+
+#[repr(C)]
+struct AChoreographer {
+    _opaque: [u8; 0],
+}
+
+type ChoreographerFrameCallback64 = Option<unsafe extern "C" fn(i64, *mut c_void)>;
+
+unsafe extern "C" {
+    fn AChoreographer_getInstance() -> *mut AChoreographer;
+    fn AChoreographer_postFrameCallback64(
+        choreographer: *mut AChoreographer,
+        callback: ChoreographerFrameCallback64,
+        data: *mut c_void,
+    );
+}
+
+unsafe extern "C" fn on_choreographer_frame64(frame_time_nanos: i64, _data: *mut c_void) {
+    deliver_vsync(frame_time_nanos);
+}
+
+/// Dedicated native `ALooper` + `AChoreographer` thread pacing Android Vulkan frames to exact
+/// hardware VSync with zero JNI calls per frame and 0.0% idle CPU.
+struct AndroidChoreographerVsync {
+    looper: ndk::looper::ForeignLooper,
+    arm_pending: Arc<AtomicBool>,
+}
+
+impl AndroidChoreographerVsync {
+    fn spawn() -> Option<Arc<Self>> {
+        let arm_pending = Arc::new(AtomicBool::new(false));
+        let worker_arm = Arc::clone(&arm_pending);
+        let (tx, rx) = mpsc::sync_channel::<Option<ndk::looper::ForeignLooper>>(1);
+        let spawned = std::thread::Builder::new()
+            .name("folio-vsync".to_owned())
+            .spawn(move || {
+                let thread_looper = ndk::looper::ThreadLooper::prepare();
+                let foreign = thread_looper.as_foreign().clone();
+                // SAFETY: `thread_looper` is prepared on this thread; API >= 29 guarantees
+                // `AChoreographer_getInstance` and `AChoreographer_postFrameCallback64`.
+                let choreographer = unsafe { AChoreographer_getInstance() };
+                if choreographer.is_null() {
+                    let _ = tx.send(None);
+                    return;
+                }
+                let _ = tx.send(Some(foreign));
+                loop {
+                    if worker_arm.swap(false, Ordering::AcqRel) {
+                        // SAFETY: `choreographer` belongs to this thread's `ALooper`, and
+                        // `on_choreographer_frame64` only calls thread-safe `deliver_vsync`.
+                        unsafe {
+                            AChoreographer_postFrameCallback64(
+                                choreographer,
+                                Some(on_choreographer_frame64),
+                                std::ptr::null_mut(),
+                            );
+                        }
+                    }
+                    let _ = thread_looper.poll_once();
+                }
+            });
+        if spawned.is_err() {
+            return None;
+        }
+        let looper = rx.recv().ok()??;
+        Some(Arc::new(Self {
+            looper,
+            arm_pending,
+        }))
+    }
+}
+
+impl PlatformVsyncBackend for AndroidChoreographerVsync {
+    fn request_vsync_frame(&self) {
+        if !self.arm_pending.swap(true, Ordering::AcqRel) {
+            self.looper.wake();
+        }
+    }
+}
 
 struct AndroidJniHost {
     vm: JavaVM,
@@ -354,6 +435,9 @@ pub fn android_main(app: android_activity::AndroidApp) {
         set_ime_backend(Arc::clone(&host) as Arc<dyn PlatformImeBackend>);
         set_host_clipboard_backend(Arc::clone(&host) as Arc<dyn HostClipboardBackend>);
         set_host_callbacks(host as Arc<dyn PlatformHostCallbacks>);
+    }
+    if let Some(vsync) = AndroidChoreographerVsync::spawn() {
+        set_vsync_backend(vsync as Arc<dyn PlatformVsyncBackend>);
     }
 
     iced_winit::set_android_app(app);

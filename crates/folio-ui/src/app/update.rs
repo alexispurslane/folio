@@ -78,12 +78,15 @@ fn clear_tab_overlay_caches_for_doc(
 impl FolioApp {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         let was_overlay_open = !matches!(self.overlay, ActiveOverlay::None);
-        let is_motion_tick = matches!(
+        let is_hot_scroll_or_motion = matches!(
             message,
-            Message::MotionFrame(_) | Message::FocusVeilTimeout | Message::FocusVeilWake
+            Message::MotionFrame(_)
+                | Message::FocusVeilTimeout
+                | Message::FocusVeilWake
+                | Message::Document(crate::doc_widget::DocumentSignal::WheelScrolled { .. })
         );
         let task = self.dispatch_update(message);
-        if !is_motion_tick {
+        if !is_hot_scroll_or_motion {
             self.sync_motion_targets(was_overlay_open);
             self.sync_platform_shell_state();
         }

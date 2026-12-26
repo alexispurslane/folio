@@ -613,7 +613,8 @@ pub(super) fn compute_hover_update(
     };
     let citation = cit_changed.then_some(next_cit);
 
-    let next_target = find_hovered_link(&view.visible_links, pos).map(|l| match l.kind {
+    let visible_links = view.latest_visible_links();
+    let next_target = find_hovered_link(&visible_links, pos).map(|l| match l.kind {
         crate::render_list::VisibleLinkKind::Link => l.target,
         crate::render_list::VisibleLinkKind::Entity => format!("Entity: {}", l.target),
     });
@@ -648,8 +649,9 @@ fn find_hovered_block(
     // Sticky control apron: keep the currently hovered block active while
     // the pointer is moving onto its left drag gripper, its bottom `+` bar,
     // or block 0's top `+` bar so moving to click `+` never drops hover early.
+    let visible_blocks = view.latest_visible_blocks();
     let sticky_current = view.hover.block.and_then(|(cur_idx, cur_edge)| {
-        view.visible_blocks
+        visible_blocks
             .iter()
             .copied()
             .find(|br| br.block_idx == cur_idx)
@@ -676,8 +678,8 @@ fn find_hovered_block(
     if sticky_current.is_some() {
         return sticky_current;
     }
-    let last_idx = view.visible_blocks.len().saturating_sub(1);
-    if let Some(exact) = view.visible_blocks.iter().enumerate().find_map(|(i, &br)| {
+    let last_idx = visible_blocks.len().saturating_sub(1);
+    if let Some(exact) = visible_blocks.iter().enumerate().find_map(|(i, &br)| {
         let extra_top = if br.block_idx == 0 { 24.0 } else { 0.0 };
         let extra_bot = if i == last_idx { 16.0 } else { 0.0 };
         let in_x = pos.x >= br.x && pos.x <= br.x + br.width;
@@ -686,7 +688,7 @@ fn find_hovered_block(
     }) {
         return Some(exact);
     }
-    view.visible_blocks.iter().enumerate().find_map(|(i, &br)| {
+    visible_blocks.iter().enumerate().find_map(|(i, &br)| {
         let extra_top = if br.block_idx == 0 { 24.0 } else { 0.0 };
         let extra_bot = if i == last_idx { 16.0 } else { 0.0 };
         let in_x = pos.x >= (br.x - 52.0).max(0.0) && pos.x <= br.x + br.width + 20.0;
@@ -702,8 +704,8 @@ fn find_hovered_citation(
 ) -> Option<VisibleCitationRect> {
     // Wikipedia-style inline citation hover card hit-testing with sticky
     // bridge apron so moving the pointer onto the card keeps it open.
-    let direct_cit = view
-        .visible_citations
+    let visible_citations = view.latest_visible_citations();
+    let direct_cit = visible_citations
         .iter()
         .find(|c| {
             pos.x >= c.x - 2.0
@@ -848,6 +850,7 @@ mod tests {
                 width: 2.0,
                 height: 18.0,
             })),
+            shared_drawn_geometry: Arc::new(std::sync::Mutex::new(None)),
             last_selection_rect: None,
             last_selection_handles: None,
             word_ghost_rect: None,

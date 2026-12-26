@@ -30,6 +30,15 @@ impl ForceRenderTier {
     }
 }
 
+/// Returns the `wgpu::SurfaceConfiguration::desired_maximum_frame_latency` value for `target_os`.
+///
+/// Android uses `2` (3-image triple-buffered swapchain, matching Android HWUI and Flutter) so
+/// `vkAcquireNextImageKHR` does not stall while SurfaceFlinger scans out the previous frame.
+#[must_use]
+pub fn preferred_frame_latency(target_os: &str) -> u32 {
+    if target_os == "android" { 2 } else { 1 }
+}
+
 /// Computes the ordered list of `wgpu::Backends` candidates to attempt during compositor creation.
 ///
 /// An empty vector directs [`Compositor::request`] to fail immediately so
@@ -487,7 +496,9 @@ impl graphics::Compositor for Compositor {
                 height,
                 alpha_mode: self.alpha_mode,
                 view_formats: vec![],
-                desired_maximum_frame_latency: 1,
+                desired_maximum_frame_latency: preferred_frame_latency(
+                    std::env::consts::OS,
+                ),
             },
         );
     }

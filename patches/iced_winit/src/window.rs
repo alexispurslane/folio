@@ -204,7 +204,7 @@ where
     pub fn request_redraw(&mut self, redraw_request: RedrawRequest) {
         match redraw_request {
             RedrawRequest::NextFrame => {
-                self.raw.request_redraw();
+                crate::vsync::request_redraw(&self.raw);
                 self.redraw_at = None;
             }
             RedrawRequest::At(at) => {

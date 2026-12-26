@@ -105,6 +105,8 @@ pub(super) enum InlineOverlayShortcutMode {
 pub(super) struct GlobalShortcutLayer<'a, Theme, Renderer> {
     ctx: ShortcutContext,
     inline_mode: InlineOverlayShortcutMode,
+    motion_active: bool,
+    motion_last_advanced: Option<crate::platform::Instant>,
     content: Element<'a, Message, Theme, Renderer>,
 }
 
@@ -116,12 +118,24 @@ impl<'a, Theme, Renderer> GlobalShortcutLayer<'a, Theme, Renderer> {
         Self {
             ctx,
             inline_mode: InlineOverlayShortcutMode::None,
+            motion_active: false,
+            motion_last_advanced: None,
             content: content.into(),
         }
     }
 
     pub(super) fn with_inline_mode(mut self, mode: InlineOverlayShortcutMode) -> Self {
         self.inline_mode = mode;
+        self
+    }
+
+    pub(super) fn with_motion_tick(
+        mut self,
+        active: bool,
+        last_advanced: Option<crate::platform::Instant>,
+    ) -> Self {
+        self.motion_active = active;
+        self.motion_last_advanced = last_advanced;
         self
     }
 }
@@ -144,6 +158,14 @@ where
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        if self.motion_active
+            && let Event::Window(iced::window::Event::RedrawRequested(now)) = event
+        {
+            if self.motion_last_advanced != Some(*now) {
+                shell.publish(Message::MotionFrame(*now));
+            }
+            shell.request_redraw();
+        }
         if self.ctx.keymap_mode == KeymapMode::WordStar
             && let Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) = event
         {

@@ -575,6 +575,7 @@ pub struct MotionClock {
     instant_mode: bool,
     reduce_motion: bool,
     last_frame: Option<Instant>,
+    last_advanced_at: Option<Instant>,
     pub left_sidebar: Tween,
     pub right_sidebar: Tween,
     pub workbench_sheet: Tween,
@@ -601,6 +602,7 @@ impl MotionClock {
             instant_mode: init.instant_mode,
             reduce_motion: init.reduce_motion,
             last_frame: None,
+            last_advanced_at: None,
             left_sidebar: Tween::settled(if init.panels.outline_open { 1.0 } else { 0.0 }),
             right_sidebar: Tween::settled(if init.panels.right_panel_open { 1.0 } else { 0.0 }),
             workbench_sheet: Tween::settled(if init.workbench_framed { 1.0 } else { 0.0 }),
@@ -619,6 +621,13 @@ impl MotionClock {
             drag_parting: None,
             rail_parting: None,
             pane_focus: HashMap::new(),
+        }
+    }
+
+    fn clear_frame_timestamps_if_settled(&mut self) {
+        if !self.has_active() {
+            self.last_frame = None;
+            self.last_advanced_at = None;
         }
     }
 
@@ -642,6 +651,12 @@ impl MotionClock {
 
     pub fn is_reduce_motion(&self) -> bool {
         self.reduce_motion
+    }
+
+    /// Returns the last `RedrawRequested` timestamp consumed by [`Self::advance`] while active.
+    #[must_use]
+    pub const fn last_advanced_at(&self) -> Option<Instant> {
+        self.last_advanced_at
     }
 
     pub fn spatial_instant(&self) -> bool {
@@ -687,9 +702,7 @@ impl MotionClock {
         for tw in self.pane_focus.values_mut() {
             tw.snap(tw.target());
         }
-        if !self.has_active() {
-            self.last_frame = None;
-        }
+        self.clear_frame_timestamps_if_settled();
     }
 
     fn snap_all_to_targets(&mut self) {
@@ -700,6 +713,7 @@ impl MotionClock {
         self.focus_lamp = None;
         self.range_flashes.clear();
         self.last_frame = None;
+        self.last_advanced_at = None;
     }
 
     pub fn advance_dt_ms(&mut self, dt_ms: f32) -> Option<(u64, f64)> {
@@ -770,9 +784,7 @@ impl MotionClock {
             }
         }
 
-        if !self.has_active() {
-            self.last_frame = None;
-        }
+        self.clear_frame_timestamps_if_settled();
 
         scroll_update
     }
@@ -786,8 +798,10 @@ impl MotionClock {
         let out = self.advance_dt_ms(dt_ms);
         if self.has_active() {
             self.last_frame = Some(now);
+            self.last_advanced_at = Some(now);
         } else {
             self.last_frame = None;
+            self.last_advanced_at = None;
         }
         out
     }
@@ -862,9 +876,7 @@ impl MotionClock {
         {
             self.interrupted_kinetic = Some((tab_id, ks.velocity_px_per_sec, now));
             self.kinetic_scroll = None;
-            if !self.has_active() {
-                self.last_frame = None;
-            }
+            self.clear_frame_timestamps_if_settled();
         }
         self.cancel_scroll_glide_only(Some(tab_id));
     }
@@ -877,9 +889,7 @@ impl MotionClock {
         };
         if glide_matches {
             self.scroll_glide = None;
-            if !self.has_active() {
-                self.last_frame = None;
-            }
+            self.clear_frame_timestamps_if_settled();
         }
     }
 
@@ -913,6 +923,9 @@ impl MotionClock {
             max_scroll_y,
             velocity_px_per_sec: stacked,
         });
+        if self.last_frame.is_none() {
+            self.last_frame = Some(now);
+        }
     }
 
     pub fn active_kinetic_scroll(&self) -> Option<KineticScroll> {
@@ -936,8 +949,8 @@ impl MotionClock {
         if kinetic_matches {
             self.kinetic_scroll = None;
         }
-        if (glide_matches || kinetic_matches) && !self.has_active() {
-            self.last_frame = None;
+        if glide_matches || kinetic_matches {
+            self.clear_frame_timestamps_if_settled();
         }
     }
 
@@ -954,9 +967,7 @@ impl MotionClock {
         self.range_flashes.clear();
         self.drag_parting = None;
         self.rail_parting = None;
-        if !self.has_active() {
-            self.last_frame = None;
-        }
+        self.clear_frame_timestamps_if_settled();
     }
 
     pub fn begin_caret_glide(&mut self, pane_id: u64, from: Rect) {
@@ -1212,9 +1223,7 @@ impl MotionClock {
     /// Clears any active drag-and-drop parting/ghost immediately (on drop commit or cancel).
     pub fn clear_block_drag_parting(&mut self) {
         self.drag_parting = None;
-        if !self.has_active() {
-            self.last_frame = None;
-        }
+        self.clear_frame_timestamps_if_settled();
     }
 
     /// Synchronizes WordStar command-rail parting, independent Selection Verbs and Action Deck
@@ -1465,8 +1474,8 @@ impl MotionClock {
         }
         if !self.has_active() {
             assert!(
-                self.last_frame.is_none(),
-                "settled MotionClock must clear last_frame"
+                self.last_frame.is_none() && self.last_advanced_at.is_none(),
+                "settled MotionClock must clear last_frame and last_advanced_at"
             );
         }
     }
