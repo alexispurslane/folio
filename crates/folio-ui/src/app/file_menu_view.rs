@@ -32,8 +32,9 @@ impl FolioApp {
         } else {
             44.0
         };
-        let menu_y =
-            resp.titlebar_height() + 4.0 + ((1.0 - self.motion.modal_appear.value()) * 6.0).round();
+        let appear_shift = ((1.0 - self.motion.modal_appear.value()) * 6.0).round();
+        let bottom_bar = resp.uses_bottom_bar();
+        let menu_y = resp.titlebar_height() + 4.0 + appear_shift;
         let menu_w = if inline {
             resp.clamp_popover_width(252.0)
         } else {
@@ -80,11 +81,24 @@ impl FolioApp {
             }
         };
 
-        stack![
-            backdrop,
-            UnclampedPin::clamped(menu_cluster, menu_x, menu_y, 8.0),
-        ]
-        .into()
+        let positioned: Element<'_, Message> = if bottom_bar {
+            container(menu_cluster)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(iced::alignment::Horizontal::Left)
+                .align_y(iced::alignment::Vertical::Bottom)
+                .padding(Padding {
+                    top: 8.0,
+                    right: 8.0,
+                    bottom: resp.titlebar_height() + 4.0 + appear_shift,
+                    left: menu_x,
+                })
+                .into()
+        } else {
+            UnclampedPin::clamped(menu_cluster, menu_x, menu_y, 8.0).into()
+        };
+
+        stack![backdrop, positioned].into()
     }
 
     fn build_file_menu_primary_column(

@@ -217,20 +217,31 @@ impl FolioApp {
         let bottom_pad = if self.status_hud_visible() { 8.0 } else { 12.0 } * pad_scale;
 
         let workspace_view = self.view_pane_node(&self.workspace.root);
-        let center_col = column![
-            self.view_center_titlebar(desk_bg, show_left, show_right),
-            container(workspace_view)
-                .id(Id::new("workspace-root"))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .padding(Padding {
-                    top: 0.0,
-                    right: right_pad,
-                    bottom: bottom_pad,
-                    left: left_pad,
-                })
-                .style(move |_| kit::flat_surface(desk_bg)),
-        ]
+        let ws_container = container(workspace_view)
+            .id(Id::new("workspace-root"))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(Padding {
+                top: 0.0,
+                right: right_pad,
+                bottom: bottom_pad,
+                left: left_pad,
+            })
+            .style(move |_| kit::flat_surface(desk_bg));
+        let bottom_bar = resp.uses_bottom_bar();
+        let center_col = if bottom_bar {
+            let mut col = column![ws_container];
+            if self.status_hud_visible() {
+                col = col.push(self.view_status_hud(desk_bg));
+            }
+            col.push(kit::hairline_h(palette.border))
+                .push(self.view_center_titlebar(desk_bg, show_left, show_right))
+        } else {
+            column![
+                self.view_center_titlebar(desk_bg, show_left, show_right),
+                ws_container,
+            ]
+        }
         .width(Length::Fill)
         .height(Length::Fill);
 
@@ -272,7 +283,7 @@ impl FolioApp {
             .width(Length::Fill);
 
         let mut root_col = column![main_row];
-        if self.status_hud_visible() {
+        if !bottom_bar && self.status_hud_visible() {
             root_col = root_col.push(self.view_status_hud(desk_bg));
         }
         let outer_radius = self.window_outer_radius();
@@ -429,7 +440,7 @@ impl FolioApp {
             icons::WIN_MAXIMIZE_SVG
         };
         let close_btn = button(icons::icon_svg(icons::CLOSE_SVG, 14.0, icon_col))
-            .padding([6, 7])
+            .padding(if close_only { [6, 4] } else { [6, 7] })
             .style(move |_, status| {
                 let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
                 button::Style {
@@ -465,6 +476,48 @@ impl FolioApp {
             .into()
     }
 
+    fn view_titlebar_file_button(
+        &self,
+        p: crate::theme::ThemePalette,
+        veil: f32,
+        resp: crate::responsive::ResponsiveMetrics,
+        icon_pad: [u16; 2],
+    ) -> Element<'_, Message> {
+        let compact = resp.is_compact_center_titlebar();
+        let file_menu_open = self.overlay.is_file_menu();
+        let file_fg = kit::rgba_alpha(if file_menu_open { p.accent } else { p.ink }, veil);
+        let chevron = if resp.uses_bottom_bar() {
+            icons::CHEVRON_UP_SVG
+        } else {
+            icons::CHEVRON_DOWN_SVG
+        };
+        let file_btn = if compact {
+            button(
+                row![
+                    icons::icon_svg(icons::FILE_TEXT_SVG, 15.0, file_fg),
+                    icons::icon_svg(chevron, 11.0, file_fg),
+                ]
+                .spacing(1)
+                .align_y(Alignment::Center),
+            )
+            .padding(icon_pad)
+        } else {
+            let pad = if resp.uses_bottom_bar() { [9, 9] } else { [5, 9] };
+            button(
+                row![
+                    text("File").size(12.5).color(file_fg),
+                    icons::icon_svg(chevron, 12.0, file_fg),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .padding(pad)
+        }
+        .style(move |_, status| kit::chrome_toggle_style(file_menu_open, status, p))
+        .on_press(Message::ToggleFileMenu);
+        kit::with_id(super::TITLEBAR_FILE_MENU_ID, file_btn)
+    }
+
     fn view_center_titlebar(
         &self,
         surface_bg: [f32; 4],
@@ -475,12 +528,12 @@ impl FolioApp {
         let resp = self.responsive_metrics();
         let compact = resp.is_compact_center_titlebar();
         let narrow_center = resp.is_narrow_center_titlebar();
-        let icon_pad: [u16; 2] = if compact { [9, 6] } else { [6, 7] };
+        let icon_pad = titlebar_icon_pad(resp);
         let veil = self.motion.focus_veil.value();
         let is_dragging = self.drag.is_tab();
-        let file_menu_open = self.overlay.is_file_menu();
-
-        let spacing = if narrow_center {
+        let spacing = if resp.window_size.width < 360.0 {
+            1
+        } else if narrow_center {
             2
         } else if compact {
             4
@@ -489,8 +542,8 @@ impl FolioApp {
         };
         let mut bar = row![].spacing(spacing).align_y(Alignment::Center);
 
-        let left_docked_open =
-            self.settings.panels.outline_open && resp.left_sidebar_placement == SidebarPlacement::Docked;
+        let left_docked_open = self.settings.panels.outline_open
+            && resp.left_sidebar_placement == SidebarPlacement::Docked;
         if !left_docked_open {
             let outline_active = self.settings.panels.outline_open;
             bar = bar.push(kit::with_id(
@@ -506,31 +559,7 @@ impl FolioApp {
             ));
         }
 
-        let file_fg = kit::rgba_alpha(if file_menu_open { p.accent } else { p.ink }, veil);
-        let file_btn = if compact {
-            button(
-                row![
-                    icons::icon_svg(icons::FILE_TEXT_SVG, 15.0, file_fg),
-                    icons::icon_svg(icons::CHEVRON_DOWN_SVG, 11.0, file_fg),
-                ]
-                .spacing(2)
-                .align_y(Alignment::Center),
-            )
-            .padding([9, 6])
-        } else {
-            button(
-                row![
-                    text("File").size(12.5).color(file_fg),
-                    icons::icon_svg(icons::CHEVRON_DOWN_SVG, 12.0, file_fg),
-                ]
-                .spacing(4)
-                .align_y(Alignment::Center),
-            )
-            .padding([5, 9])
-        }
-        .style(move |_, status| kit::chrome_toggle_style(file_menu_open, status, p))
-        .on_press(Message::ToggleFileMenu);
-        bar = bar.push(kit::with_id(super::TITLEBAR_FILE_MENU_ID, file_btn));
+        bar = bar.push(self.view_titlebar_file_button(p, veil, resp, icon_pad));
         if !compact {
             bar = bar.push(space::horizontal().width(Length::Fixed(4.0)));
         }
@@ -591,9 +620,30 @@ impl FolioApp {
         bar = self.push_titlebar_right_controls(bar, p, veil);
 
         let inner_r = self.window_inner_radius();
-        let top_left = if show_left_drawer { 0.0 } else { inner_r };
-        let top_right = if show_right_drawer { 0.0 } else { inner_r };
-        let side_pad = if compact { 6.0 } else { 10.0 };
+        let left_r = if show_left_drawer { 0.0 } else { inner_r };
+        let right_r = if show_right_drawer { 0.0 } else { inner_r };
+        let radius = if resp.uses_bottom_bar() {
+            iced::border::Radius {
+                top_left: 0.0,
+                top_right: 0.0,
+                bottom_right: right_r,
+                bottom_left: left_r,
+            }
+        } else {
+            iced::border::Radius {
+                top_left: left_r,
+                top_right: right_r,
+                bottom_right: 0.0,
+                bottom_left: 0.0,
+            }
+        };
+        let side_pad = if resp.window_size.width < 360.0 {
+            4.0
+        } else if compact {
+            6.0
+        } else {
+            10.0
+        };
         container(bar)
             .height(Length::Fixed(resp.titlebar_height()))
             .padding(Padding {
@@ -604,18 +654,43 @@ impl FolioApp {
             })
             .width(Length::Fill)
             .align_y(Alignment::Center)
-            .style(move |_| {
-                kit::rounded_surface(
-                    surface_bg,
-                    iced::border::Radius {
-                        top_left,
-                        top_right,
-                        bottom_right: 0.0,
-                        bottom_left: 0.0,
-                    },
-                )
-            })
+            .style(move |_| kit::rounded_surface(surface_bg, radius))
             .into()
+    }
+
+    fn push_titlebar_undo_redo_controls<'a>(
+        &'a self,
+        mut bar: iced::widget::Row<'a, Message>,
+        p: crate::theme::ThemePalette,
+        veil: f32,
+        icon_pad: [u16; 2],
+    ) -> iced::widget::Row<'a, Message> {
+        let (can_undo, can_redo) = self.active_undo_redo_availability();
+        let undo_col = if can_undo {
+            kit::rgba_alpha(p.ink, veil)
+        } else {
+            kit::rgba_alpha(p.muted_ink, 0.35 * veil)
+        };
+        let mut undo_btn = button(icons::icon_svg(icons::UNDO_SVG, 15.0, undo_col))
+            .padding(icon_pad)
+            .style(move |_, status| kit::chrome_toggle_style(false, status, p));
+        if can_undo {
+            undo_btn = undo_btn.on_press(Message::ContextUndo);
+        }
+        bar = bar.push(kit::with_id(super::TITLEBAR_UNDO_ID, undo_btn));
+
+        let redo_col = if can_redo {
+            kit::rgba_alpha(p.ink, veil)
+        } else {
+            kit::rgba_alpha(p.muted_ink, 0.35 * veil)
+        };
+        let mut redo_btn = button(icons::icon_svg(icons::REDO_SVG, 15.0, redo_col))
+            .padding(icon_pad)
+            .style(move |_, status| kit::chrome_toggle_style(false, status, p));
+        if can_redo {
+            redo_btn = redo_btn.on_press(Message::ContextRedo);
+        }
+        bar.push(kit::with_id(super::TITLEBAR_REDO_ID, redo_btn))
     }
 
     fn push_titlebar_right_controls<'a>(
@@ -627,7 +702,11 @@ impl FolioApp {
         let resp = self.responsive_metrics();
         let compact = resp.is_compact_center_titlebar();
         let narrow_center = resp.is_narrow_center_titlebar();
-        let icon_pad: [u16; 2] = if compact { [9, 6] } else { [6, 7] };
+        let icon_pad = titlebar_icon_pad(resp);
+
+        if resp.uses_bottom_bar() || self.uses_active_block_handle() {
+            bar = self.push_titlebar_undo_redo_controls(bar, p, veil, icon_pad);
+        }
 
         if compact {
             let palette_open = self.overlay.as_command_palette().is_some();
@@ -648,7 +727,7 @@ impl FolioApp {
             let mut fg = kit::on_accent_color(p);
             fg.a *= veil;
             let publish_btn = if compact {
-                button(icons::icon_svg(icons::GLOBE_SVG, 15.0, fg)).padding([9, 6])
+                button(icons::icon_svg(icons::GLOBE_SVG, 15.0, fg)).padding(icon_pad)
             } else {
                 button(
                     text("Publish")
@@ -1061,7 +1140,11 @@ impl FolioApp {
             hud = hud.push(update_icon);
         }
 
-        let inner_r = self.window_inner_radius();
+        let inner_r = if resp.uses_bottom_bar() {
+            0.0
+        } else {
+            self.window_inner_radius()
+        };
         let hud_pad = if resp.is_compact_width() {
             [0, 10]
         } else {
@@ -1085,5 +1168,15 @@ impl FolioApp {
                 )
             })
             .into()
+    }
+}
+
+const fn titlebar_icon_pad(resp: crate::responsive::ResponsiveMetrics) -> [u16; 2] {
+    if resp.window_size.width < 360.0 {
+        [9, 4]
+    } else if resp.uses_bottom_bar() || resp.is_compact_center_titlebar() {
+        [9, 5]
+    } else {
+        [6, 7]
     }
 }

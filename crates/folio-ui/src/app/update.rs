@@ -595,16 +595,13 @@ impl FolioApp {
                 Task::none()
             }
             WorkerEvent::ExternalDiskConflict(c) => self.handle_external_disk_conflict(*c),
-            WorkerEvent::PlatformSurroundingEditsReady => self.drain_platform_surrounding_edits(),
-            WorkerEvent::PlatformBackPressed => self.handle_platform_back_request_task().1,
-            WorkerEvent::PlatformSafeInsetsChanged(i) => self.handle_safe_insets_changed(i),
-            WorkerEvent::PlatformClipboardMetaChanged {
-                has_text,
-                external_changed,
-            } => self.handle_platform_clipboard_meta_changed(has_text, external_changed),
-            WorkerEvent::ExternalBytesOpened { name, bytes } => {
-                self.handle_external_bytes_opened(&name, &bytes)
-            }
+            ev @ (WorkerEvent::PlatformSurroundingEditsReady
+            | WorkerEvent::PlatformBackPressed
+            | WorkerEvent::PlatformUndo
+            | WorkerEvent::PlatformRedo
+            | WorkerEvent::PlatformSafeInsetsChanged(_)
+            | WorkerEvent::PlatformClipboardMetaChanged { .. }
+            | WorkerEvent::ExternalBytesOpened { .. }) => self.handle_platform_worker_event(ev),
         }
     }
 
@@ -685,7 +682,7 @@ impl FolioApp {
                         .workspace
                         .tabs_of(pane_id)
                         .is_some_and(|t| t.len() <= 1);
-                if sole_tab {
+                if !self.responsive_metrics().allows_pane_splitting() || sole_tab {
                     self.drag.clear_tab();
                 } else {
                     self.drag = ActiveDrag::Tab(DraggedTab {
@@ -699,7 +696,9 @@ impl FolioApp {
                 Task::none()
             }
             Message::TabHoverDrop(target) => {
-                if self.drag.is_tab() {
+                if !self.responsive_metrics().allows_pane_splitting() {
+                    self.hover.drop = None;
+                } else if self.drag.is_tab() {
                     self.hover.drop = target;
                 }
                 Task::none()
@@ -718,7 +717,9 @@ impl FolioApp {
                         None
                     }
                 };
-                if let Some(drag) = dragged
+                if (self.responsive_metrics().allows_pane_splitting()
+                    || matches!(zone, DropZone::TabSlot(_)))
+                    && let Some(drag) = dragged
                     && self
                         .workspace
                         .drop_tab(drag.from_pane, drag.from_tab_idx, to_pane, zone)

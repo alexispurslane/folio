@@ -684,13 +684,14 @@ impl FolioApp {
         pane_id: PaneId,
         active_tab: Option<&'a LiveTabModel>,
     ) -> Element<'a, Message> {
-        let can_drop_onto_pane = self.drag.as_tab().is_some_and(|drag| {
-            drag.from_pane != pane_id
-                || self
-                    .workspace
-                    .tabs_of(drag.from_pane)
-                    .is_some_and(|t| t.len() > 1)
-        });
+        let can_drop_onto_pane = self.responsive_metrics().allows_pane_splitting()
+            && self.drag.as_tab().is_some_and(|drag| {
+                drag.from_pane != pane_id
+                    || self
+                        .workspace
+                        .tabs_of(drag.from_pane)
+                        .is_some_and(|t| t.len() > 1)
+            });
         let drop_zone_slot = if can_drop_onto_pane {
             let show_visual_zones = matches!(
                 self.hover.drop,

@@ -263,6 +263,14 @@ pub enum PublishAvailability {
     Available,
 }
 
+/// Whether creating new pane splits is allowed on the current viewport size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PaneSplitPolicy {
+    #[default]
+    Allowed,
+    DisabledOnPhone,
+}
+
 /// Minimal live snapshot of workspace and editor state used to evaluate availability
 /// and construct the target Iced `Message` for any Command Palette command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -282,6 +290,7 @@ pub struct PaletteContext {
     pub show_status_bar: bool,
     pub spellcheck_enabled: bool,
     pub atproto_publish: PublishAvailability,
+    pub pane_split_policy: PaneSplitPolicy,
 }
 
 /// One ranked match returned for rendering inside the Spotlight Command Palette.
@@ -312,6 +321,11 @@ pub fn command_unavailable_reason(
             if ctx.pane_count <= 1 =>
         {
             Some("Single pane open")
+        }
+        PaletteCommandId::SplitPaneRight | PaletteCommandId::SplitPaneBelow
+            if ctx.pane_split_policy == PaneSplitPolicy::DisabledOnPhone =>
+        {
+            Some("Pane splitting is disabled on phone-sized screens")
         }
         PaletteCommandId::NextTab if ctx.focused_pane_tab_count <= 1 => Some("Single tab in pane"),
         PaletteCommandId::InsertDocumentMetadata | PaletteCommandId::TurnIntoDocumentMetadata

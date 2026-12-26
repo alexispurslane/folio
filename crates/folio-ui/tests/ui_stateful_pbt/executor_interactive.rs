@@ -168,8 +168,16 @@ fn apply_emacs_chord_to_model(app: &mut FolioApp, model: &mut ReferenceUiModel, 
         model.active_doc_mut().break_undo_chain();
     }
     match chord {
-        EmacsChord::SplitBelow => model.split_focused_keyboard(false),
-        EmacsChord::SplitRight => model.split_focused_keyboard(true),
+        EmacsChord::SplitBelow => {
+            if crate::executor::effective_allows_pane_splitting(app) {
+                model.split_focused_keyboard(false);
+            }
+        }
+        EmacsChord::SplitRight => {
+            if crate::executor::effective_allows_pane_splitting(app) {
+                model.split_focused_keyboard(true);
+            }
+        }
         EmacsChord::ClosePane => crate::executor::finish_pane_close_discard(
             app,
             model,

@@ -63,6 +63,7 @@ fn default_ctx(mode: KeymapMode) -> PaletteContext {
         show_status_bar: true,
         spellcheck_enabled: true,
         atproto_publish: PublishAvailability::Unavailable,
+        pane_split_policy: folio_ui::command_palette::PaneSplitPolicy::Allowed,
     }
 }
 
@@ -1601,4 +1602,59 @@ fn command_palette_settings_integrations_and_publish_availability() {
         app.command_palette_context_snapshot().atproto_publish,
         PublishAvailability::Unavailable
     );
+}
+
+#[test]
+fn command_palette_disables_pane_splits_on_phone_and_allows_on_desktop() {
+    use folio_ui::command_palette::PaneSplitPolicy;
+    use iced::Size;
+
+    let desktop_ctx = default_ctx(KeymapMode::Cua);
+    assert_eq!(
+        command_unavailable_reason(PaletteCommandId::SplitPaneRight, &desktop_ctx),
+        None
+    );
+    assert_eq!(
+        command_unavailable_reason(PaletteCommandId::SplitPaneBelow, &desktop_ctx),
+        None
+    );
+
+    let phone_ctx = PaletteContext {
+        pane_split_policy: PaneSplitPolicy::DisabledOnPhone,
+        ..desktop_ctx
+    };
+    assert_eq!(
+        command_unavailable_reason(PaletteCommandId::SplitPaneRight, &phone_ctx),
+        Some("Pane splitting is disabled on phone-sized screens")
+    );
+    assert_eq!(
+        command_unavailable_reason(PaletteCommandId::SplitPaneBelow, &phone_ctx),
+        Some("Pane splitting is disabled on phone-sized screens")
+    );
+
+    let tmp = TempDir::new().expect("tempdir");
+    let mut app = boot_palette_app(tmp.path().join("settings.json"), Vec::new());
+
+    let _ = app.update(Message::WindowResized(Size::new(375.0, 812.0)));
+    assert_eq!(
+        app.command_palette_context_snapshot().pane_split_policy,
+        PaneSplitPolicy::DisabledOnPhone
+    );
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::SplitPaneRight,
+    )));
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::SplitPaneBelow,
+    )));
+    assert_eq!(app.inspect_ui_state().panes.len(), 1);
+
+    let _ = app.update(Message::WindowResized(Size::new(1280.0, 800.0)));
+    assert_eq!(
+        app.command_palette_context_snapshot().pane_split_policy,
+        PaneSplitPolicy::Allowed
+    );
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::SplitPaneRight,
+    )));
+    assert_eq!(app.inspect_ui_state().panes.len(), 2);
 }

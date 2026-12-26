@@ -448,4 +448,5 @@ pub(crate) struct TestHooks {
     pub(super) transclusion_picker: Option<TransclusionPickerOverride>,
     pub(super) today_ymd_override: Option<String>,
     pub(super) external_opener: Option<link_ops::ExternalOpener>,
+    pub(super) local_browser_archive_override: Option<bool>,
 }

@@ -46,26 +46,16 @@ fn responsive_integration_row<'a>(
 impl FolioApp {
     pub(super) fn view_settings_integrations(&self) -> Element<'_, Message> {
         let p = self.settings.theme.palette();
-        let local_ff_row = self.view_settings_local_firefox_row(p);
-        let local_chrome_row = self.view_settings_local_chrome_row(p);
-        let fx_sync_row = self.view_settings_firefox_sync_row(p);
-        let atproto_row = self.view_settings_atproto_row(p);
-        let substack_row = self.view_settings_substack_row(p);
+        let mut rows = Vec::with_capacity(5);
+        if self.supports_local_browser_archive_settings() {
+            rows.push(self.view_settings_local_firefox_row(p));
+            rows.push(self.view_settings_local_chrome_row(p));
+        }
+        rows.push(self.view_settings_firefox_sync_row(p));
+        rows.push(self.view_settings_atproto_row(p));
+        rows.push(self.view_settings_substack_row(p));
 
-        kit::topic_section(
-            "Connected services",
-            kit::grouped_card(
-                vec![
-                    local_ff_row,
-                    local_chrome_row,
-                    fx_sync_row,
-                    atproto_row,
-                    substack_row,
-                ],
-                p,
-            ),
-            p,
-        )
+        kit::topic_section("Connected services", kit::grouped_card(rows, p), p)
     }
 
     fn view_settings_local_firefox_row(&self, p: ThemePalette) -> Element<'_, Message> {

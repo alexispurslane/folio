@@ -10,7 +10,8 @@ use crate::doc_widget::{DocumentImeEvent, DocumentSignal, utf8_byte_to_utf16_off
 #[cfg(not(target_arch = "wasm32"))]
 use crate::platform::mobile_document_path;
 use crate::platform::{
-    notify_platform_theme, set_platform_has_back_target, wasm_vfs_document_path,
+    notify_platform_theme, set_platform_has_back_target, set_platform_undo_state,
+    wasm_vfs_document_path,
 };
 use crate::workspace::DocId;
 #[cfg(target_arch = "wasm32")]
@@ -71,11 +72,59 @@ impl FolioApp {
         })
     }
 
-    /// Synchronizes the platform IME surrounding-text shadow (`iced_winit::platform_ime`) and
-    /// host Back-target flag with current `FolioApp` state.
+    /// Synchronizes the platform IME surrounding-text shadow (`iced_winit::platform_ime`),
+    /// host Back-target flag, and host Undo/Redo availability with current `FolioApp` state.
     pub fn sync_platform_shell_state(&self) {
         set_surrounding_text(self.platform_surrounding_text());
         set_platform_has_back_target(self.has_platform_back_target());
+        let (can_undo, can_redo) = if self.overlay.blocks_editor_keyboard() {
+            (false, false)
+        } else {
+            self.active_undo_redo_availability()
+        };
+        set_platform_undo_state(can_undo, can_redo);
+    }
+
+    /// Dispatches all host-platform `WorkerEvent`s through their single owners.
+    pub(super) fn handle_platform_worker_event(&mut self, event: super::WorkerEvent) -> Task<Message> {
+        use super::WorkerEvent;
+        match event {
+            WorkerEvent::PlatformSurroundingEditsReady => self.drain_platform_surrounding_edits(),
+            WorkerEvent::PlatformBackPressed => self.handle_platform_back_request_task().1,
+            WorkerEvent::PlatformUndo => self.handle_platform_undo(),
+            WorkerEvent::PlatformRedo => self.handle_platform_redo(),
+            WorkerEvent::PlatformSafeInsetsChanged(i) => self.handle_safe_insets_changed(i),
+            WorkerEvent::PlatformClipboardMetaChanged {
+                has_text,
+                external_changed,
+            } => self.handle_platform_clipboard_meta_changed(has_text, external_changed),
+            WorkerEvent::ExternalBytesOpened { name, bytes } => {
+                self.handle_external_bytes_opened(&name, &bytes)
+            }
+            _ => Task::none(),
+        }
+    }
+
+    /// Routes a host-shell Undo request through `Message::ContextUndo` when the editor owns focus.
+    pub(super) fn handle_platform_undo(&mut self) -> Task<Message> {
+        let task = if self.overlay.blocks_editor_keyboard() {
+            Task::none()
+        } else {
+            self.dispatch_update(Message::ContextUndo)
+        };
+        self.sync_platform_shell_state();
+        task
+    }
+
+    /// Routes a host-shell Redo request through `Message::ContextRedo` when the editor owns focus.
+    pub(super) fn handle_platform_redo(&mut self) -> Task<Message> {
+        let task = if self.overlay.blocks_editor_keyboard() {
+            Task::none()
+        } else {
+            self.dispatch_update(Message::ContextRedo)
+        };
+        self.sync_platform_shell_state();
+        task
     }
 
     /// Publishes the active theme background hex and darkness flag to the host shell.

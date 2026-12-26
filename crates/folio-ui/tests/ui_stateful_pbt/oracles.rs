@@ -1401,6 +1401,15 @@ fn assert_command_palette_oracle_matches(
         pctx.atproto_publish, expected_pub_avail,
         "step {step_idx} ({action:?}): PaletteContext atproto_publish diverged"
     );
+    let expected_split_policy = if crate::executor::effective_allows_pane_splitting(app) {
+        folio_ui::command_palette::PaneSplitPolicy::Allowed
+    } else {
+        folio_ui::command_palette::PaneSplitPolicy::DisabledOnPhone
+    };
+    assert_eq!(
+        pctx.pane_split_policy, expected_split_policy,
+        "step {step_idx} ({action:?}): PaletteContext pane_split_policy diverged"
+    );
 
     // Exhaustive availability check across every catalog entry against model + live context.
     for spec in PALETTE_COMMANDS {

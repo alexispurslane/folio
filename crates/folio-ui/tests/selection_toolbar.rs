@@ -956,16 +956,18 @@ fn regression_selection_toolbar_subtracts_safe_insets_from_canvas_origin_so_it_n
         .selection_viewport_rect
         .expect("selection rect")
         .y;
-    let sel_window_y = safe.top + 44.0 + folio_ui::PANE_HEADER_SLOT_HEIGHT_PX + local_sel_y;
+    // Phone viewport (402x874) places the primary chrome bar at the bottom, so the pane starts
+    // directly at safe.top with no top titlebar above it.
+    let sel_window_y = safe.top + folio_ui::PANE_HEADER_SLOT_HEIGHT_PX + local_sel_y;
     let mut sim = Simulator::with_size(iced::Settings::default(), vp, app.view());
     let tb = sim
         .find(selector::id(SELECTION_TOOLBAR_ID))
         .expect("selection toolbar must render with active safe insets")
         .bounds();
     assert!(
-        tb.y >= safe.top + 44.0 && tb.y + tb.height <= sel_window_y - 4.0,
-        "selection toolbar must sit between titlebar ({}) and Block 0 text ({sel_window_y}) without double-counting safe_insets.top; got {tb:?}",
-        safe.top + 44.0
+        tb.y >= safe.top && tb.y + tb.height <= sel_window_y - 4.0,
+        "selection toolbar must sit between safe.top ({}) and Block 0 text ({sel_window_y}) without double-counting safe_insets.top; got {tb:?}",
+        safe.top
     );
 }
 

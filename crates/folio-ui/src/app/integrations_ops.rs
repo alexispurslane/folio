@@ -672,9 +672,19 @@ impl FolioApp {
         }
     }
 
-    fn sync_local_browser_watcher(&mut self) {
+    /// Single authority deciding whether local desktop browser SQLite archive settings and
+    /// profile watchers are available on the current platform (or test override).
+    pub(super) fn supports_local_browser_archive_settings(&self) -> bool {
+        self.test_hooks
+            .local_browser_archive_override
+            .unwrap_or_else(crate::platform::supports_local_desktop_browser_watcher)
+    }
+
+    pub(super) fn sync_local_browser_watcher(&mut self) {
         self.citations_ui.firefox_watcher = None;
-        if !self.citations_ui.allow_firefox_watcher {
+        if !self.citations_ui.allow_firefox_watcher
+            || !self.supports_local_browser_archive_settings()
+        {
             return;
         }
         let watch_firefox = self.settings.integrations.local_firefox_archive_enabled;
@@ -690,6 +700,9 @@ impl FolioApp {
     }
 
     fn set_local_firefox_archive_enabled(&mut self, enabled: bool) -> Task<Message> {
+        if !self.supports_local_browser_archive_settings() {
+            return Task::none();
+        }
         self.settings.integrations.local_firefox_archive_enabled = enabled;
         self.persist_settings();
         self.sync_local_browser_watcher();
@@ -697,6 +710,9 @@ impl FolioApp {
     }
 
     fn set_local_chrome_archive_enabled(&mut self, enabled: bool) -> Task<Message> {
+        if !self.supports_local_browser_archive_settings() {
+            return Task::none();
+        }
         self.settings.integrations.local_chrome_archive_enabled = enabled;
         self.persist_settings();
         self.sync_local_browser_watcher();

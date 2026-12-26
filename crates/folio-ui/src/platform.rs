@@ -118,6 +118,7 @@ pub trait PlatformHostCallbacks: Send + Sync {
     fn save_file_bytes(&self, suggested_name: &str, mime_type: &str, bytes: &[u8]);
     fn set_theme(&self, hex_bg: &str, is_dark: bool);
     fn set_back_target(&self, has_target: bool);
+    fn set_undo_state(&self, _can_undo: bool, _can_redo: bool) {}
     fn open_url(&self, url: &str);
 }
 
@@ -131,6 +132,8 @@ static MOBILE_APP_DIRS: OnceLock<Mutex<Option<MobileAppDirs>>> = OnceLock::new()
 static HOST_CALLBACKS: OnceLock<Mutex<Option<Arc<dyn PlatformHostCallbacks>>>> = OnceLock::new();
 static HAS_HOST_CALLBACKS: AtomicBool = AtomicBool::new(false);
 static HAS_BACK_TARGET: AtomicBool = AtomicBool::new(false);
+static CAN_UNDO: AtomicBool = AtomicBool::new(false);
+static CAN_REDO: AtomicBool = AtomicBool::new(false);
 static NEXT_FILE_PICK_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 static HOST_EVENT_BRIDGE: OnceLock<Mutex<HostEventBridge>> = OnceLock::new();
 static CURRENT_SAFE_INSETS: OnceLock<Mutex<SafeInsets>> = OnceLock::new();
@@ -220,11 +223,17 @@ pub fn clear_host_callbacks() {
         *guard = None;
         HAS_HOST_CALLBACKS.store(false, Ordering::Release);
     }
+    CAN_UNDO.store(false, Ordering::Release);
+    CAN_REDO.store(false, Ordering::Release);
+    if let Ok(mut bridge) = host_event_bridge().lock() {
+        bridge.worker_tx = None;
+        bridge.pending.clear();
+    }
 }
 
 /// Attaches the booted `FolioApp`'s `WorkerEvent` sender and flushes any host events received
 /// before app boot finished (such as initial `SafeInsets` or launch intents).
-pub(crate) fn attach_host_worker_sender(tx: UnboundedSender<WorkerEvent>) {
+pub fn attach_host_worker_sender(tx: UnboundedSender<WorkerEvent>) {
     if let Ok(mut bridge) = host_event_bridge().lock() {
         for ev in bridge.pending.drain(..) {
             let _ = tx.send(ev);
@@ -279,6 +288,16 @@ pub fn deliver_picked_file(_request_id: u64, name: String, bytes: Vec<u8>) {
 /// Delivers external file bytes opened via OS intent / "Open In" into `FolioApp`.
 pub fn deliver_external_bytes(name: String, bytes: Vec<u8>) {
     dispatch_host_worker_event(WorkerEvent::ExternalBytesOpened { name, bytes });
+}
+
+/// Delivers a host-shell Undo request (Android/iOS keyboard toolbar or shake) into `FolioApp`.
+pub fn deliver_undo_request() {
+    dispatch_host_worker_event(WorkerEvent::PlatformUndo);
+}
+
+/// Delivers a host-shell Redo request (Android/iOS keyboard toolbar) into `FolioApp`.
+pub fn deliver_redo_request() {
+    dispatch_host_worker_event(WorkerEvent::PlatformRedo);
 }
 
 /// Returns the current monotonic instant for the autosave deadline clock.
@@ -401,6 +420,27 @@ pub fn set_platform_has_back_target(has_target: bool) {
 #[must_use]
 pub fn platform_has_back_target() -> bool {
     HAS_BACK_TARGET.load(Ordering::Acquire)
+}
+
+/// Updates the host shell's mirrored `(can_undo, can_redo)` state, forwarding to the active
+/// `PlatformHostCallbacks` only when availability changes.
+pub fn set_platform_undo_state(can_undo: bool, can_redo: bool) {
+    let prev_undo = CAN_UNDO.swap(can_undo, Ordering::AcqRel);
+    let prev_redo = CAN_REDO.swap(can_redo, Ordering::AcqRel);
+    if (prev_undo != can_undo || prev_redo != can_redo)
+        && let Some(cb) = active_host_callbacks()
+    {
+        cb.set_undo_state(can_undo, can_redo);
+    }
+}
+
+/// Reads the host shell's mirrored `(can_undo, can_redo)` flags.
+#[must_use]
+pub fn platform_undo_state() -> (bool, bool) {
+    (
+        CAN_UNDO.load(Ordering::Acquire),
+        CAN_REDO.load(Ordering::Acquire),
+    )
 }
 
 /// Sanitizes an arbitrary filename or path into a safe single-segment leaf filename.

@@ -1028,6 +1028,9 @@ impl FolioApp {
     }
 
     pub(super) fn split_pane_sharing_active_doc(&mut self, pane_id: PaneId, axis: SplitAxis) {
+        if !self.responsive_metrics().allows_pane_splitting() {
+            return;
+        }
         let Some(active) = self.workspace.active_tab_of(pane_id).cloned() else {
             return;
         };

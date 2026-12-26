@@ -13,9 +13,10 @@ use folio_ui::app::{
     WorkerEvent,
 };
 use folio_ui::platform::{
-    MobileAppDirs, PlatformHostCallbacks, SafeInsets, clear_host_callbacks, clear_mobile_app_dirs,
-    default_cache_dir, default_config_dir, default_data_dir, default_documents_dir,
-    deliver_clipboard_meta_changed, set_host_callbacks, set_mobile_app_dirs,
+    MobileAppDirs, PlatformHostCallbacks, SafeInsets, attach_host_worker_sender,
+    clear_host_callbacks, clear_mobile_app_dirs, default_cache_dir, default_config_dir,
+    default_data_dir, default_documents_dir, deliver_clipboard_meta_changed, deliver_redo_request,
+    deliver_undo_request, platform_undo_state, set_host_callbacks, set_mobile_app_dirs,
     surrounding_snapshot_json, uses_host_file_picker, uses_virtual_ime,
 };
 use folio_ui::{FolioApp, PaperTheme};
@@ -147,6 +148,7 @@ struct RecordingHostCallbacks {
     saved_files: Mutex<Vec<(String, String, Vec<u8>)>>,
     themes: Mutex<Vec<(String, bool)>>,
     back_targets: Mutex<Vec<bool>>,
+    undo_states: Mutex<Vec<(bool, bool)>>,
     opened_urls: Mutex<Vec<String>>,
 }
 
@@ -177,6 +179,13 @@ impl PlatformHostCallbacks for RecordingHostCallbacks {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(has_target);
+    }
+
+    fn set_undo_state(&self, can_undo: bool, can_redo: bool) {
+        self.undo_states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((can_undo, can_redo));
     }
 
     fn open_url(&self, url: &str) {
@@ -1085,4 +1094,83 @@ fn platform_clipboard_meta_hooks_drive_clipboard_kind_without_eager_reads() {
         external_changed: true,
     }));
     assert_eq!(app.clipboard_kind(), FolioClipboardKind::Empty);
+}
+
+#[test]
+fn platform_undo_redo_events_execute_when_editor_active_block_on_modal_and_sync_host_state() {
+    let _lock = lock_global_platform_hooks();
+    let _guard = HookCleanupGuard;
+
+    let host = Arc::new(RecordingHostCallbacks::default());
+    set_host_callbacks(Arc::clone(&host) as Arc<dyn PlatformHostCallbacks>);
+
+    let (_dir, mut app) = boot_app_with_text("Start");
+    attach_host_worker_sender(app.worker_event_sender());
+    app.sync_platform_shell_state();
+
+    assert_eq!(platform_undo_state(), (false, false));
+
+    // Make two distinct edits (split by a move/non-coalescing edit or separate paragraphs).
+    let pane = app.workspace.focused_pane;
+    let _ = app.update(Message::InsertBlockType(pane, 1, BlockType::Text));
+    let _ = app.update(Message::InsertBlockType(pane, 2, BlockType::Quote));
+    assert_eq!(platform_undo_state(), (true, false));
+    assert_eq!(
+        host.undo_states.lock().unwrap().last().copied(),
+        Some((true, false))
+    );
+    let len_after_edits = host.undo_states.lock().unwrap().len();
+    // Re-syncing identical state must not emit a duplicate host callback.
+    app.sync_platform_shell_state();
+    assert_eq!(host.undo_states.lock().unwrap().len(), len_after_edits);
+
+    let after_two_edits = app.inspect_ui_state().active_doc_blocks.clone();
+    assert_eq!(after_two_edits.len(), 3);
+    app.flush_background_workers_sync();
+    let _ = app.drain_worker_events_sync();
+
+    // Consecutive PlatformUndo requests must stay discrete (not coalesced away).
+    deliver_undo_request();
+    deliver_undo_request();
+    let drained = app.drain_worker_events_sync();
+    assert_eq!(drained, 2, "both PlatformUndo events must stay discrete");
+    assert_eq!(app.inspect_ui_state().active_doc_blocks.len(), 1);
+    assert_eq!(platform_undo_state(), (false, true));
+    assert_eq!(
+        host.undo_states.lock().unwrap().last().copied(),
+        Some((false, true))
+    );
+
+    app.flush_background_workers_sync();
+    let _ = app.drain_worker_events_sync();
+    // Consecutive PlatformRedo requests must also stay discrete.
+    deliver_redo_request();
+    deliver_redo_request();
+    let drained = app.drain_worker_events_sync();
+    assert_eq!(drained, 2, "both PlatformRedo events must stay discrete");
+    assert_eq!(app.inspect_ui_state().active_doc_blocks, after_two_edits);
+    assert_eq!(platform_undo_state(), (true, false));
+
+    // Opening a modal suppresses host undo/redo availability and ignores delivered requests.
+    let _ = app.update(Message::ToggleSettings);
+    assert_eq!(platform_undo_state(), (false, false));
+    assert_eq!(
+        host.undo_states.lock().unwrap().last().copied(),
+        Some((false, false))
+    );
+    deliver_undo_request();
+    let _ = app.drain_worker_events_sync();
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks,
+        after_two_edits,
+        "PlatformUndo must be ignored while a modal blocks editor keyboard"
+    );
+
+    // Closing the modal restores undo/redo availability and allows PlatformUndo again.
+    let _ = app.update(Message::CloseSettings);
+    assert_eq!(platform_undo_state(), (true, false));
+    deliver_undo_request();
+    let _ = app.drain_worker_events_sync();
+    assert_eq!(app.inspect_ui_state().active_doc_blocks.len(), 2);
+    assert_eq!(platform_undo_state(), (true, true));
 }

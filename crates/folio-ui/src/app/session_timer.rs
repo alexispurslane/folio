@@ -496,7 +496,8 @@ impl FolioApp {
 
         let resp = self.responsive_metrics();
         let card_w = resp.clamp_popover_width(316.0);
-        let max_card_h = (resp.window_size.height - 42.0).max(160.0);
+        let bottom_pad = self.bottom_popover_clearance();
+        let max_card_h = (resp.window_size.height - bottom_pad - 8.0).max(140.0);
         let side_pad = if resp.is_phone_width() { 8.0 } else { 16.0 };
         let bar_w = (card_w - 22.0).clamp(120.0, 294.0);
 
@@ -544,7 +545,7 @@ impl FolioApp {
             .padding(Padding {
                 top: 8.0,
                 right: side_pad,
-                bottom: 34.0,
+                bottom: bottom_pad,
                 left: side_pad,
             });
 

@@ -957,6 +957,12 @@ impl FolioApp {
         self.test_hooks.today_ymd_override = ymd;
     }
 
+    /// Overrides whether local desktop browser SQLite archive settings are supported in tests.
+    pub fn set_local_browser_archive_supported_for_tests(&mut self, supported: Option<bool>) {
+        self.test_hooks.local_browser_archive_override = supported;
+        self.sync_local_browser_watcher();
+    }
+
     /// Returns the active document's singleton `DocumentMetadata` payload if present.
     pub fn active_doc_metadata_snapshot(&self) -> Option<(usize, u64, folio_core::DocumentMetadata)> {
         let doc_id = self.active_doc_id()?;

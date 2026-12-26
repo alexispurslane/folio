@@ -163,6 +163,24 @@ impl ResponsiveMetrics {
         self.window_size.height < 520.0
     }
 
+    /// Returns `true` when the viewport uses the phone layout (narrow width or short height).
+    #[must_use]
+    pub const fn is_phone_layout(&self) -> bool {
+        self.is_phone_width() || self.is_short_height()
+    }
+
+    /// Returns `true` when creating new pane splits and split drop zones is allowed.
+    #[must_use]
+    pub const fn allows_pane_splitting(&self) -> bool {
+        !self.is_phone_layout()
+    }
+
+    /// Returns `true` when the primary chrome bar anchors at the bottom for reachability.
+    #[must_use]
+    pub const fn uses_bottom_bar(&self) -> bool {
+        self.is_phone_layout()
+    }
+
     /// Returns `true` when `SplitAxis::Vertical` panes stack vertically (`width < 640 px`).
     #[must_use]
     pub const fn stack_vertical_splits(&self) -> bool {
@@ -231,7 +249,7 @@ impl ResponsiveMetrics {
     /// Returns inner padding (logical px) for modal dialogs (compact on phone or short landscape).
     #[must_use]
     pub const fn modal_padding(&self) -> u16 {
-        if self.is_phone_width() || self.is_short_height() {
+        if self.is_phone_layout() {
             12
         } else {
             20

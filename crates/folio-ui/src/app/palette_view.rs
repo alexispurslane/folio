@@ -101,6 +101,11 @@ impl FolioApp {
             } else {
                 crate::command_palette::PublishAvailability::Unavailable
             },
+            pane_split_policy: if self.responsive_metrics().allows_pane_splitting() {
+                crate::command_palette::PaneSplitPolicy::Allowed
+            } else {
+                crate::command_palette::PaneSplitPolicy::DisabledOnPhone
+            },
         }
     }
 

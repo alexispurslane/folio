@@ -373,12 +373,15 @@ impl FolioApp {
         } else {
             0.0
         };
-        let top_h = resp.titlebar_height()
-            + if self.workspace.pane_count() > 1 {
-                PANE_HEADER_SLOT_HEIGHT_PX
-            } else {
-                0.0
-            };
+        let top_h = if resp.uses_bottom_bar() {
+            0.0
+        } else {
+            resp.titlebar_height()
+        } + if self.workspace.pane_count() > 1 {
+            PANE_HEADER_SLOT_HEIGHT_PX
+        } else {
+            0.0
+        };
         let safe = self.chrome.safe_insets;
         let tab = self
             .workspace
@@ -401,7 +404,12 @@ impl FolioApp {
             .find_map(|(id, rect)| (id == pane_id).then_some(rect))
             .unwrap_or(crate::workspace::PaneRect::FULL);
         let approx_ws_w = resp.center_editor_width.max(200.0);
-        let approx_ws_h = (resp.window_size.height - top_h).max(160.0);
+        let chrome_h = if resp.uses_bottom_bar() {
+            top_h + resp.titlebar_height()
+        } else {
+            top_h
+        };
+        let approx_ws_h = (resp.window_size.height - chrome_h).max(160.0);
         if resp.stack_vertical_splits() {
             let pane_ids = self.workspace.pane_ids();
             let count = pane_ids.len().max(1) as f32;

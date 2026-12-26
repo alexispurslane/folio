@@ -115,6 +115,8 @@ pub enum WorkerEvent {
     ExternalDiskConflict(Box<ExternalDiskConflictEvent>),
     PlatformSurroundingEditsReady,
     PlatformBackPressed,
+    PlatformUndo,
+    PlatformRedo,
     PlatformSafeInsetsChanged(crate::platform::SafeInsets),
     PlatformClipboardMetaChanged {
         has_text: bool,
@@ -340,6 +342,7 @@ impl CoalesceSlots {
             | WorkerEvent::PlatformBackPressed
             | WorkerEvent::PlatformSafeInsetsChanged(_)
             | WorkerEvent::PlatformClipboardMetaChanged { .. }) => self.push_platform_event(ev),
+            WorkerEvent::PlatformUndo | WorkerEvent::PlatformRedo => self.out.push(Some(ev)),
             WorkerEvent::CitationsUpdated {
                 doc_id,
                 labels_changed,

@@ -524,6 +524,14 @@ fn execute_workspace_action(
     }
 }
 
+pub(crate) fn effective_allows_pane_splitting(app: &FolioApp) -> bool {
+    let sz = app.window_size();
+    let safe = app.safe_insets();
+    let eff_w = (sz.width - safe.horizontal_total()).max(280.0);
+    let eff_h = (sz.height - safe.vertical_total()).max(220.0);
+    eff_w >= 480.0 && eff_h >= 520.0
+}
+
 fn execute_pane_nav_action(
     app: &mut FolioApp,
     model: &mut ReferenceUiModel,
@@ -543,7 +551,9 @@ fn execute_pane_nav_action(
                 pane_id: focused.0,
                 command,
             }));
-            model.split_focused_keyboard(*vertical);
+            if effective_allows_pane_splitting(app) {
+                model.split_focused_keyboard(*vertical);
+            }
         }
         UiAction::FocusNextPane => {
             let focused = app.workspace.focused_pane;
@@ -748,15 +758,20 @@ fn execute_drag_tab_action(
         .unwrap_or_default();
 
     let _ = app.update(Message::TabDragStart(from_pid, ft_idx, title));
-    if pane_ids.len() == 1 && tabs_len <= 1 {
+    let split_allowed = effective_allows_pane_splitting(app);
+    if !split_allowed || (pane_ids.len() == 1 && tabs_len <= 1) {
         assert!(
             !app.inspect_ui_state().overlays.is_dragging_tab,
-            "lone tab drag in single pane must NOT activate dragging_tab"
+            "lone or phone-layout tab drag must NOT activate dragging_tab"
         );
     }
     let _ = app.update(Message::TabHoverDrop(Some((to_pid, zone.to_drop_zone()))));
     let _ = app.update(Message::TabDropOn(to_pid, zone.to_drop_zone()));
-    model.drag_tab(fp_idx, ft_idx, tp_idx, zone);
+    if split_allowed {
+        model.drag_tab(fp_idx, ft_idx, tp_idx, zone);
+    } else {
+        model.select_tab(fp_idx, ft_idx);
+    }
 }
 
 fn execute_editing_action(

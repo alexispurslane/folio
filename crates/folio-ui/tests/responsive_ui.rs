@@ -16,12 +16,16 @@ use folio_ui::app::{
     LEFT_OVERLAY_DRAWER_ID, LeftDrawer, MARGIN_COMMENT_EDITOR_ID, Message,
     OVERLAY_SIDEBAR_SCRIM_ID, PUBLISH_CANCEL_ID, PUBLISH_DIALOG_ID, PUBLISH_SUBMIT_ID,
     RIGHT_OVERLAY_DRAWER_ID, RIGHT_TAB_ENTITIES_ID, RightDrawer, SESSION_TIMER_POPOVER_ID,
-    SESSION_TIMER_START_PAUSE_ID, SETTINGS_BACK_BUTTON_ID, SETTINGS_MODAL_CARD_ID,
-    SETTINGS_NAV_INTEGRATIONS_ID, SETTINGS_NAV_UPDATES_ID, SessionTimerAction, SettingsTab,
-    TITLEBAR_COMMAND_PALETTE_ID, TITLEBAR_FILE_MENU_ID, UNSAVED_CHANGES_DIALOG_ID,
+    SESSION_TIMER_START_PAUSE_ID, SETTINGS_BACK_BUTTON_ID, SETTINGS_LOCAL_CHROME_CHECKBOX_ID,
+    SETTINGS_LOCAL_FIREFOX_CHECKBOX_ID, SETTINGS_MODAL_CARD_ID, SETTINGS_NAV_INTEGRATIONS_ID,
+    SETTINGS_NAV_UPDATES_ID, SETTINGS_ATPROTO_SIGNIN_ID, SETTINGS_FIREFOX_SIGNIN_ID,
+    SETTINGS_SUBSTACK_CONNECT_ID, SessionTimerAction, SettingsTab, TITLEBAR_COMMAND_PALETTE_ID,
+    TITLEBAR_FILE_MENU_ID, TITLEBAR_REDO_ID, TITLEBAR_UNDO_ID, UNSAVED_CHANGES_DIALOG_ID,
     UNSAVED_DIALOG_CANCEL_ID, UNSAVED_DIALOG_SAVE_ID, compute_active_block_handle_pos,
 };
-use folio_ui::command_palette::PaletteMessage;
+use folio_ui::command_palette::{
+    PaletteCommandId, PaletteMessage, PaneSplitPolicy, command_unavailable_reason,
+};
 use folio_ui::{
     DropZone, FolioApp, PaneNode, ResponsiveMetrics, SidebarPlacement, SplitAxis,
     WORDSTAR_RAIL_DECK_ID, WORDSTAR_SLOT_DUPLICATE_ID, WORDSTAR_SLOT_INSERT_BELOW_ID,
@@ -274,8 +278,15 @@ proptest! {
             prop_assert!(!m.stack_vertical_splits());
             prop_assert!(!m.settings_compact_nav());
             prop_assert!(!m.inline_menu_submenus());
+            prop_assert!(!m.is_phone_layout());
+            prop_assert!(m.allows_pane_splitting());
+            prop_assert!(!m.uses_bottom_bar());
             prop_assert_eq!(folio_typo::responsive_horizontal_margin_px(width), 48.0);
         }
+
+        prop_assert_eq!(m.is_phone_layout(), m.is_phone_width() || m.is_short_height());
+        prop_assert_eq!(m.allows_pane_splitting(), !m.is_phone_layout());
+        prop_assert_eq!(m.uses_bottom_bar(), m.is_phone_layout());
 
         if width < 760.0 {
             prop_assert_eq!(m.left_sidebar_placement, SidebarPlacement::OverlaySheet);
@@ -769,6 +780,8 @@ fn compact_titlebar_exposes_command_palette_button_and_touch_friendly_controls()
         let control_ids = [
             "titlebar-toggle-outline",
             TITLEBAR_FILE_MENU_ID,
+            TITLEBAR_UNDO_ID,
+            TITLEBAR_REDO_ID,
             TITLEBAR_COMMAND_PALETTE_ID,
             "titlebar-toggle-settings",
             "titlebar-toggle-right-panel",
@@ -783,6 +796,9 @@ fn compact_titlebar_exposes_command_palette_button_and_touch_friendly_controls()
             );
             rects.push((id, b));
         }
+        let title_bounds = find_id_bounds(&app, vp, "single-tab-window-title");
+        assert_bounds_inside_viewport("single-tab-window-title", title_bounds, vp);
+        rects.push(("single-tab-window-title", title_bounds));
         for i in 0..rects.len() {
             for j in (i + 1)..rects.len() {
                 assert!(
@@ -1313,4 +1329,312 @@ fn regression_touch_drag_pickup_from_above_block_pill_stays_in_home_slot_and_blo
         "One.",
         "releasing Block 0 in its home slot must leave document order unchanged"
     );
+}
+
+#[test]
+fn phone_viewports_block_pane_splitting_and_drop_zones() {
+    use folio_core::EditorCommand;
+    use folio_ui::doc_widget::DocumentSignal;
+
+    let (_dir, mut app) = boot_app_with_text("Phone split guard content.");
+    let p1 = app.workspace.focused_pane;
+    let _ = app.update(Message::NewTabInPane(p1));
+
+    for vp in [VP_PHONE, VP_SMALL_PHONE, VP_LANDSCAPE] {
+        resize_app(&mut app, vp);
+        let _ = app.update(Message::TabDragStart(p1, 1, "Untitled".to_owned()));
+        assert!(
+            !app.inspect_ui_state().overlays.is_dragging_tab,
+            "TabDragStart must not enter drag state on phone viewport {vp:?}"
+        );
+        assert_eq!(
+            app.workspace.active_tab_index_of(p1),
+            Some(1),
+            "TabDragStart must still select the tapped tab on phone viewport {vp:?}"
+        );
+
+        let _ = app.update(Message::TabHoverDrop(Some((p1, DropZone::Right))));
+        let _ = app.update(Message::TabDropOn(p1, DropZone::Right));
+        assert_eq!(
+            app.workspace.pane_count(),
+            1,
+            "TabDropOn(Right) must not split pane on phone viewport {vp:?}"
+        );
+        let _ = app.update(Message::TabDropOn(p1, DropZone::Bottom));
+        assert_eq!(
+            app.workspace.pane_count(),
+            1,
+            "TabDropOn(Bottom) must not split pane on phone viewport {vp:?}"
+        );
+
+        {
+            let mut sim = sim_at(&app, vp);
+            assert!(
+                sim.find("Split right").is_err() && sim.find("Split below").is_err(),
+                "zero split drop-zone overlays may render on phone viewport {vp:?}"
+            );
+        }
+
+        let _ = app.update(Message::Document(DocumentSignal::AppCommand {
+            pane_id: p1.0,
+            command: EditorCommand::SplitPaneRight,
+        }));
+        let _ = app.update(Message::Document(DocumentSignal::AppCommand {
+            pane_id: p1.0,
+            command: EditorCommand::SplitPaneBelow,
+        }));
+        assert_eq!(
+            app.workspace.pane_count(),
+            1,
+            "SplitPaneRight/SplitPaneBelow commands must not split panes on phone viewport {vp:?}"
+        );
+
+        let pctx = app.command_palette_context_snapshot();
+        assert_eq!(
+            pctx.pane_split_policy,
+            PaneSplitPolicy::DisabledOnPhone,
+            "PaletteContext must report DisabledOnPhone at {vp:?}"
+        );
+        for cmd in [PaletteCommandId::SplitPaneRight, PaletteCommandId::SplitPaneBelow] {
+            assert_eq!(
+                command_unavailable_reason(cmd, &pctx),
+                Some("Pane splitting is disabled on phone-sized screens"),
+                "{cmd:?} must be unavailable on phone viewport {vp:?}"
+            );
+        }
+        let _ = app.update(Message::Palette(PaletteMessage::Execute(
+            PaletteCommandId::SplitPaneRight,
+        )));
+        assert_eq!(app.workspace.pane_count(), 1);
+    }
+}
+
+#[test]
+fn phone_bottom_bar_undo_redo_and_upward_file_menu_while_desktop_keeps_top_bar() {
+    let (_dir, mut app) = boot_app_with_text("Initial draft.");
+
+    // Desktop 1280x800: chrome bar stays at top, Undo/Redo buttons absent.
+    resize_app(&mut app, VP_DESKTOP);
+    let desk_ws = find_id_bounds(&app, VP_DESKTOP, "workspace-root");
+    let desk_file = find_id_bounds(&app, VP_DESKTOP, TITLEBAR_FILE_MENU_ID);
+    assert!(
+        desk_file.y < desk_ws.y,
+        "desktop File menu button must sit above workspace-root: file={desk_file:?} ws={desk_ws:?}"
+    );
+    {
+        let mut sim = sim_at(&app, VP_DESKTOP);
+        assert!(
+            sim.find(selector::id(TITLEBAR_UNDO_ID)).is_err(),
+            "desktop top bar must not show mobile Undo button"
+        );
+        assert!(
+            sim.find(selector::id(TITLEBAR_REDO_ID)).is_err(),
+            "desktop top bar must not show mobile Redo button"
+        );
+    }
+
+    for vp in [VP_PHONE, VP_SMALL_PHONE, VP_LANDSCAPE] {
+        resize_app(&mut app, vp);
+        let ws = find_id_bounds(&app, vp, "workspace-root");
+        let file_b = find_id_bounds(&app, vp, TITLEBAR_FILE_MENU_ID);
+
+        let mut required_ids = vec![
+            "titlebar-toggle-outline",
+            TITLEBAR_FILE_MENU_ID,
+            TITLEBAR_UNDO_ID,
+            TITLEBAR_REDO_ID,
+            "titlebar-toggle-settings",
+            "titlebar-toggle-right-panel",
+        ];
+        if app.responsive_metrics().is_compact_center_titlebar() {
+            required_ids.push(TITLEBAR_COMMAND_PALETTE_ID);
+        }
+        let mut rects = Vec::new();
+        for id in required_ids {
+            let b = find_id_bounds(&app, vp, id);
+            assert_bounds_inside_viewport(id, b, vp);
+            assert!(
+                b.height >= 32.0,
+                "bottom bar control {id:?} must be >= 32 px tall at {vp:?}: {b:?}"
+            );
+            assert!(
+                b.y >= ws.y + ws.height - 1.0 && b.y > ws.y,
+                "bottom bar control {id:?} must sit below workspace-root at {vp:?}: b={b:?} ws={ws:?}"
+            );
+            rects.push((id, b));
+        }
+        let title_b = find_id_bounds(&app, vp, "single-tab-window-title");
+        assert_bounds_inside_viewport("single-tab-window-title", title_b, vp);
+        rects.push(("single-tab-window-title", title_b));
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                assert!(
+                    rects[i].1.intersection(&rects[j].1).is_none(),
+                    "bottom bar controls {:?} and {:?} overlapped at {vp:?}: {:?} vs {:?}",
+                    rects[i].0,
+                    rects[j].0,
+                    rects[i].1,
+                    rects[j].1
+                );
+            }
+        }
+
+        if app.settings.show_status_bar && !app.settings.focus_chrome.hide_status_bar_in_focus {
+            let hud_b = find_id_bounds(&app, vp, "status-hud");
+            assert!(
+                hud_b.y >= ws.y + ws.height - 1.0 && hud_b.y + hud_b.height <= file_b.y + 2.0,
+                "status-hud must sit directly above the bottom chrome bar at {vp:?}: hud={hud_b:?} bar={file_b:?} ws={ws:?}"
+            );
+        }
+    }
+
+    // Exercise disabled -> enabled Undo -> Redo transitions on phone bottom bar.
+    resize_app(&mut app, VP_PHONE);
+    let _ = app.update(Message::SetShowStatusBar(true));
+    let _ = app.update(Message::SetHideStatusBarInFocus(false));
+    let ws = find_id_bounds(&app, VP_PHONE, "workspace-root");
+    let file_b = find_id_bounds(&app, VP_PHONE, TITLEBAR_FILE_MENU_ID);
+    let hud_b = find_id_bounds(&app, VP_PHONE, "status-hud");
+    assert!(
+        hud_b.y >= ws.y + ws.height - 1.0 && hud_b.y + hud_b.height <= file_b.y + 2.0,
+        "visible status-hud must sit directly above the bottom bar on phone: hud={hud_b:?} bar={file_b:?}"
+    );
+
+    // Initially no undo/redo history: clicking emits no Undo/Redo messages (DocumentWidget may emit Blurred).
+    for id in [TITLEBAR_UNDO_ID, TITLEBAR_REDO_ID] {
+        let msgs = {
+            let mut sim = sim_at(&app, VP_PHONE);
+            let b = sim.find(selector::id(id)).expect("button present").bounds();
+            sim.point_at(b.center());
+            let _ = sim.simulate(iced_test::simulator::click());
+            sim.into_messages().collect::<Vec<_>>()
+        };
+        assert!(
+            !msgs
+                .iter()
+                .any(|m| matches!(m, Message::ContextUndo | Message::ContextRedo)),
+            "disabled {id:?} must emit no ContextUndo/ContextRedo messages when history is empty, got {msgs:?}"
+        );
+    }
+
+    let original = app.inspect_ui_state().active_doc_blocks.clone();
+    app.type_in_block_at(0, 0, "Added ");
+    let edited = app.inspect_ui_state().active_doc_blocks.clone();
+    assert_ne!(edited, original);
+
+    let undo_msgs = {
+        let mut sim = sim_at(&app, VP_PHONE);
+        let b = sim.find(selector::id(TITLEBAR_UNDO_ID)).expect("undo button").bounds();
+        sim.point_at(b.center());
+        let _ = sim.simulate(iced_test::simulator::click());
+        sim.into_messages().collect::<Vec<_>>()
+    };
+    assert!(
+        undo_msgs.iter().any(|m| matches!(m, Message::ContextUndo)),
+        "clicking enabled Undo must emit Message::ContextUndo, got {undo_msgs:?}"
+    );
+    apply_msgs(&mut app, undo_msgs);
+    assert_eq!(app.inspect_ui_state().active_doc_blocks, original);
+
+    let redo_msgs = {
+        let mut sim = sim_at(&app, VP_PHONE);
+        let b = sim.find(selector::id(TITLEBAR_REDO_ID)).expect("redo button").bounds();
+        sim.point_at(b.center());
+        let _ = sim.simulate(iced_test::simulator::click());
+        sim.into_messages().collect::<Vec<_>>()
+    };
+    assert!(
+        redo_msgs.iter().any(|m| matches!(m, Message::ContextRedo)),
+        "clicking enabled Redo must emit Message::ContextRedo, got {redo_msgs:?}"
+    );
+    apply_msgs(&mut app, redo_msgs);
+    assert_eq!(app.inspect_ui_state().active_doc_blocks, edited);
+
+    assert_upward_file_menu_on_phones(&mut app);
+}
+
+fn assert_upward_file_menu_on_phones(app: &mut FolioApp) {
+    // Upward File menu anchoring on VP_PHONE and VP_SMALL_PHONE.
+    for vp in [VP_PHONE, VP_SMALL_PHONE] {
+        resize_app(app, vp);
+        let bar_file_b = find_id_bounds(app, vp, TITLEBAR_FILE_MENU_ID);
+        let _ = click_id_at(app, vp, TITLEBAR_FILE_MENU_ID);
+        let new_tab_b = {
+            let mut sim = sim_at(app, vp);
+            sim.find("New Tab").expect("New Tab row").bounds()
+        };
+        let meta_b = {
+            let mut sim = sim_at(app, vp);
+            sim.find("Title Page & Metadata")
+                .expect("Title Page & Metadata row")
+                .bounds()
+        };
+        assert_bounds_inside_viewport("File > New Tab", new_tab_b, vp);
+        assert_bounds_inside_viewport("File > Title Page & Metadata", meta_b, vp);
+        assert!(
+            new_tab_b.y + new_tab_b.height <= bar_file_b.y + 1.0,
+            "File menu must anchor above the bottom bar at {vp:?}: new_tab={new_tab_b:?} bar={bar_file_b:?}"
+        );
+        assert!(
+            meta_b.y + meta_b.height <= bar_file_b.y + 1.0
+                && bar_file_b.y - (meta_b.y + meta_b.height) <= 60.0,
+            "File menu bottom item must sit right above the bottom bar at {vp:?}: meta={meta_b:?} bar={bar_file_b:?}"
+        );
+        let _ = app.update(Message::CloseFileMenu);
+    }
+}
+
+#[test]
+fn mobile_settings_integrations_hides_local_browser_archives_and_ignores_mutations() {
+    let (_dir, mut app) = boot_app_with_text("Integrations capability check.");
+    app.set_local_browser_archive_supported_for_tests(Some(false));
+
+    let orig_ff = app.settings.integrations.local_firefox_archive_enabled;
+    let orig_chrome = app.settings.integrations.local_chrome_archive_enabled;
+
+    for vp in [VP_PHONE, VP_DESKTOP] {
+        resize_app(&mut app, vp);
+        let _ = app.update(Message::OpenSettingsTab(SettingsTab::Integrations));
+        {
+            let mut sim = sim_at(&app, vp);
+            assert!(
+                sim.find(selector::id(SETTINGS_LOCAL_FIREFOX_CHECKBOX_ID)).is_err(),
+                "mobile must hide local Firefox SQLite checkbox at {vp:?}"
+            );
+            assert!(
+                sim.find(selector::id(SETTINGS_LOCAL_CHROME_CHECKBOX_ID)).is_err(),
+                "mobile must hide local Chrome SQLite checkbox at {vp:?}"
+            );
+            for kept in [
+                SETTINGS_FIREFOX_SIGNIN_ID,
+                SETTINGS_ATPROTO_SIGNIN_ID,
+                SETTINGS_SUBSTACK_CONNECT_ID,
+            ] {
+                let b = sim
+                    .find(selector::id(kept))
+                    .unwrap_or_else(|e| panic!("mobile Integrations must keep {kept:?} at {vp:?}: {e:?}"))
+                    .bounds();
+                assert_bounds_inside_viewport(kept, b, vp);
+            }
+        }
+        let _ = app.update(Message::CloseSettings);
+    }
+
+    let _ = app.update(Message::Integrations(
+        IntegrationsAction::SetLocalFirefoxArchiveEnabled(!orig_ff),
+    ));
+    let _ = app.update(Message::Integrations(
+        IntegrationsAction::SetLocalChromeArchiveEnabled(!orig_chrome),
+    ));
+    assert_eq!(app.settings.integrations.local_firefox_archive_enabled, orig_ff);
+    assert_eq!(app.settings.integrations.local_chrome_archive_enabled, orig_chrome);
+    assert!(!app.has_firefox_watcher_running());
+
+    // When supported (desktop), both local browser archive checkboxes render.
+    app.set_local_browser_archive_supported_for_tests(Some(true));
+    resize_app(&mut app, VP_DESKTOP);
+    let _ = app.update(Message::OpenSettingsTab(SettingsTab::Integrations));
+    let mut sim = sim_at(&app, VP_DESKTOP);
+    assert!(sim.find(selector::id(SETTINGS_LOCAL_FIREFOX_CHECKBOX_ID)).is_ok());
+    assert!(sim.find(selector::id(SETTINGS_LOCAL_CHROME_CHECKBOX_ID)).is_ok());
 }

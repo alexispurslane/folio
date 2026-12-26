@@ -203,6 +203,9 @@ pub fn expected_unavailable(
         PaletteCommandId::NextTab => model.focused_pane_tab_count() <= 1,
         PaletteCommandId::InsertDocumentMetadata
         | PaletteCommandId::TurnIntoDocumentMetadata => model.active_doc().has_metadata_block(),
+        PaletteCommandId::SplitPaneRight | PaletteCommandId::SplitPaneBelow => {
+            ctx.pane_split_policy == folio_ui::command_palette::PaneSplitPolicy::DisabledOnPhone
+        }
         PaletteCommandId::PublishStandardSite => !model.is_publish_available(),
         _ => false,
     }

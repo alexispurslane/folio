@@ -116,7 +116,7 @@ pub use responsive_ops::{
     LEFT_OVERLAY_DRAWER_CLOSE_ID, LEFT_OVERLAY_DRAWER_ID, OVERLAY_SIDEBAR_SCRIM_ID,
     RIGHT_OVERLAY_DRAWER_CLOSE_ID, RIGHT_OVERLAY_DRAWER_ID, SETTINGS_BACK_BUTTON_ID,
     SETTINGS_MODAL_CARD_ID, TITLEBAR_COMMAND_PALETTE_ID, TITLEBAR_FILE_MENU_ID,
-    compute_active_block_handle_pos,
+    TITLEBAR_REDO_ID, TITLEBAR_UNDO_ID, compute_active_block_handle_pos,
 };
 pub use update_ops::{
     AppUpdateUiState, SETTINGS_AUTO_UPDATE_CHECKBOX_ID, SETTINGS_NAV_UPDATES_ID,
@@ -604,6 +604,14 @@ impl FolioApp {
 
     pub(super) fn is_right_drawer_open(&self, drawer: RightDrawer) -> bool {
         self.settings.panels.right_panel_open && self.settings.right_drawer_tab == drawer
+    }
+
+    /// Returns `(can_undo, can_redo)` for the focused pane's active document.
+    pub(super) fn active_undo_redo_availability(&self) -> (bool, bool) {
+        self.active_tab_model().map_or((false, false), |tab| {
+            tab.doc
+                .read(|doc| (doc.undo_depth() > 0, doc.redo_depth() > 0))
+        })
     }
 
     pub(super) fn refresh_active_outline(&mut self) {

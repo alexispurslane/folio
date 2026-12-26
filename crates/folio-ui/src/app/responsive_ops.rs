@@ -13,6 +13,12 @@ use iced::{Background, Border, Color, Element, Length, Shadow, Size, Task, Vecto
 /// Stable semantic Iced widget ID for the compact titlebar 1-tap Command Palette button.
 pub const TITLEBAR_COMMAND_PALETTE_ID: &str = "titlebar-command-palette";
 
+/// Stable semantic Iced widget ID for the mobile/touch Undo button in the primary chrome bar.
+pub const TITLEBAR_UNDO_ID: &str = "titlebar-undo";
+
+/// Stable semantic Iced widget ID for the mobile/touch Redo button in the primary chrome bar.
+pub const TITLEBAR_REDO_ID: &str = "titlebar-redo";
+
 /// Stable semantic Iced widget ID for the titlebar File menu button.
 pub const TITLEBAR_FILE_MENU_ID: &str = "titlebar-file-menu";
 
@@ -133,6 +139,17 @@ impl FolioApp {
     #[must_use]
     pub fn safe_insets(&self) -> crate::platform::SafeInsets {
         self.chrome.safe_insets
+    }
+
+    /// Returns bottom clearance (logical px) for bottom-anchored popovers (`SessionTimer`, `Update`).
+    #[must_use]
+    pub(super) fn bottom_popover_clearance(&self) -> f32 {
+        let resp = self.responsive_metrics();
+        if resp.uses_bottom_bar() {
+            resp.titlebar_height() + if self.status_hud_visible() { 34.0 } else { 8.0 }
+        } else {
+            34.0
+        }
     }
 
     /// Single authority deciding whether the active pane renders the hover-free floating

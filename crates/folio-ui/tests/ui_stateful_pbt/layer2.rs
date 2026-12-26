@@ -60,7 +60,8 @@ use folio_ui::app::{
     SUBSTACK_WIZARD_COPY_PATH_ID, SUBSTACK_WIZARD_DIALOG_ID, SUBSTACK_WIZARD_NEXT_ID,
     SUBSTACK_WIZARD_OPEN_FOLDER_ID, SUBSTACK_WIZARD_SKIP_ID, SUBSTACK_WIZARD_STEP_CONNECT_ID,
     SUBSTACK_WIZARD_STEP_INSTALL_ID, SUBSTACK_WIZARD_STEP_OVERVIEW_ID, SessionTarget, SettingsTab,
-    SubstackWizardStep, TITLEBAR_PUBLISH_ID, TITLEBAR_WORKBENCH_ID, UNSAVED_CHANGES_DIALOG_ID,
+    SubstackWizardStep, TITLEBAR_FILE_MENU_ID, TITLEBAR_PUBLISH_ID, TITLEBAR_REDO_ID,
+    TITLEBAR_UNDO_ID, TITLEBAR_WORKBENCH_ID, UNSAVED_CHANGES_DIALOG_ID,
     UNSAVED_DIALOG_CANCEL_ID, UNSAVED_DIALOG_DISCARD_ID, UNSAVED_DIALOG_SAVE_ID, UPDATE_POPOVER_ID,
     UPDATE_POPOVER_INSTALL_ID, UPDATE_POPOVER_LATER_ID, UPDATE_POPOVER_RESTART_ID,
     UPDATE_POPOVER_SKIP_ID, UpdateAction, tab_autosaved_dot_id, tab_dirty_dot_id,
@@ -6431,4 +6432,104 @@ fn layer2_unified_block_bubble_and_delete_confirm_flows() {
         },
     ];
     replay_layer2_interactions(&interactions);
+}
+
+#[test]
+fn layer2_mobile_bottom_bar_undo_redo_and_mobile_integrations() {
+    ensure_cpu_simulator_backend();
+    let tmp = TempDir::new().expect("tempdir");
+    let (paths, _, _) = setup_fixtures(tmp.path(), false);
+    let mut app = boot_headless_app(
+        paths.settings_path.clone(),
+        paths.personal_dict_path.clone(),
+        paths.citations_db_path.clone(),
+        vec![paths.fixtures[0].clone()],
+    );
+    app.set_motion_instant_mode(true);
+    app.set_local_browser_archive_supported_for_tests(Some(false));
+
+    // Desktop 1280x800: top chrome bar without mobile Undo/Redo buttons.
+    {
+        let mut sim = Simulator::with_size(IcedSettings::default(), SIM_VIEWPORT, app.view());
+        let ws = sim
+            .find(iced_test::selector::id("workspace-root"))
+            .expect("workspace-root")
+            .bounds();
+        let file = sim
+            .find(iced_test::selector::id(TITLEBAR_FILE_MENU_ID))
+            .expect("file menu button")
+            .bounds();
+        assert!(file.y < ws.y, "desktop bar must sit above workspace-root");
+        assert!(sim.find(iced_test::selector::id(TITLEBAR_UNDO_ID)).is_err());
+        assert!(sim.find(iced_test::selector::id(TITLEBAR_REDO_ID)).is_err());
+    }
+
+    // Phone 375x812: bottom chrome bar with Undo/Redo executing real undo/redo via clicks.
+    let phone_vp = Size::new(375.0, 812.0);
+    let _ = app.update(Message::WindowResized(phone_vp));
+    let _ = app.pump_focused_pane_frame(phone_vp.width, phone_vp.height);
+    let orig_blocks = app.inspect_ui_state().active_doc_blocks.clone();
+    app.type_in_block_at(0, 0, "Mobile ");
+    let edited_blocks = app.inspect_ui_state().active_doc_blocks.clone();
+    assert_ne!(edited_blocks, orig_blocks);
+
+    let click_phone_id = |app: &mut FolioApp, id: &str| {
+        let msgs = {
+            let mut sim = Simulator::with_size(IcedSettings::default(), phone_vp, app.view());
+            let b = sim
+                .find(iced_test::selector::id(id.to_owned()))
+                .unwrap_or_else(|e| panic!("missing {id:?} on phone: {e:?}"))
+                .bounds();
+            sim.point_at(b.center());
+            let _ = sim.simulate(iced_test::simulator::click());
+            sim.into_messages().collect::<Vec<_>>()
+        };
+        apply_messages(app, msgs)
+    };
+
+    {
+        let mut sim = Simulator::with_size(IcedSettings::default(), phone_vp, app.view());
+        let ws = sim
+            .find(iced_test::selector::id("workspace-root"))
+            .expect("workspace-root")
+            .bounds();
+        let file = sim
+            .find(iced_test::selector::id(TITLEBAR_FILE_MENU_ID))
+            .expect("file menu button")
+            .bounds();
+        assert!(file.y >= ws.y + ws.height - 1.0, "phone bar must sit at bottom");
+    }
+
+    assert!(click_phone_id(&mut app, TITLEBAR_UNDO_ID) > 0);
+    assert_eq!(app.inspect_ui_state().active_doc_blocks, orig_blocks);
+    assert!(click_phone_id(&mut app, TITLEBAR_REDO_ID) > 0);
+    assert_eq!(app.inspect_ui_state().active_doc_blocks, edited_blocks);
+
+    // File menu opens upward above the bottom bar.
+    assert!(click_phone_id(&mut app, TITLEBAR_FILE_MENU_ID) > 0);
+    {
+        let mut sim = Simulator::with_size(IcedSettings::default(), phone_vp, app.view());
+        let file = sim
+            .find(iced_test::selector::id(TITLEBAR_FILE_MENU_ID))
+            .expect("file menu button")
+            .bounds();
+        let meta = sim
+            .find("Title Page & Metadata")
+            .expect("file menu bottom row")
+            .bounds();
+        assert!(meta.y + meta.height <= file.y + 1.0);
+    }
+    let _ = app.update(Message::CloseFileMenu);
+
+    // Settings > Integrations hides local browser checkboxes on mobile while keeping sync/publish.
+    assert!(click_phone_id(&mut app, "titlebar-toggle-settings") > 0);
+    assert!(click_phone_id(&mut app, SETTINGS_NAV_INTEGRATIONS_ID) > 0);
+    {
+        let mut sim = Simulator::with_size(IcedSettings::default(), phone_vp, app.view());
+        assert!(sim.find(iced_test::selector::id(SETTINGS_LOCAL_FIREFOX_CHECKBOX_ID)).is_err());
+        assert!(sim.find(iced_test::selector::id(SETTINGS_LOCAL_CHROME_CHECKBOX_ID)).is_err());
+        assert!(sim.find(iced_test::selector::id(SETTINGS_FIREFOX_SIGNIN_ID)).is_ok());
+        assert!(sim.find(iced_test::selector::id(SETTINGS_ATPROTO_SIGNIN_ID)).is_ok());
+        assert!(sim.find(iced_test::selector::id(SETTINGS_SUBSTACK_CONNECT_ID)).is_ok());
+    }
 }
