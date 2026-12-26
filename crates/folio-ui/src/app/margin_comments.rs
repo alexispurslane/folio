@@ -1359,7 +1359,7 @@ impl FolioApp {
         card_col = card_col.push(render_chain_composer(
             ed,
             !chain_entries.is_empty(),
-            card_w >= 190.0,
+            card_w >= 190.0 && self.show_desktop_shortcut_hints(),
             p,
         ));
         let win_px = pane_bounds.x + px;

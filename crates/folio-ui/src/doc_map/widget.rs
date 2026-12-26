@@ -244,6 +244,25 @@ pub(super) struct DrawPalette {
     pub(super) focused_match_idx: Option<usize>,
 }
 
+pub(super) fn chevron_step_rects(cx: f32, cy: f32, collapsed: bool) -> [Rectangle; 3] {
+    if collapsed {
+        // Right-pointing miniature triangle (▸) built from 3 overlapping vertical steps
+        // so high-DPI pixel snapping never opens subpixel gaps between slices.
+        [
+            Rectangle::new(Point::new(cx - 2.0, cy - 3.0), Size::new(1.5, 6.0)),
+            Rectangle::new(Point::new(cx - 1.0, cy - 2.0), Size::new(2.0, 4.0)),
+            Rectangle::new(Point::new(cx + 0.5, cy - 1.0), Size::new(2.0, 2.0)),
+        ]
+    } else {
+        // Down-pointing miniature triangle (▾) built from 3 overlapping horizontal steps.
+        [
+            Rectangle::new(Point::new(cx - 3.0, cy - 2.0), Size::new(6.0, 1.5)),
+            Rectangle::new(Point::new(cx - 2.0, cy - 1.0), Size::new(4.0, 2.0)),
+            Rectangle::new(Point::new(cx - 1.0, cy + 0.5), Size::new(2.0, 2.0)),
+        ]
+    }
+}
+
 pub(super) fn draw_chevron_quads<Renderer: iced::advanced::graphics::core::Renderer>(
     renderer: &mut Renderer,
     cx: f32,
@@ -251,46 +270,8 @@ pub(super) fn draw_chevron_quads<Renderer: iced::advanced::graphics::core::Rende
     collapsed: bool,
     color: Color,
 ) {
-    if collapsed {
-        // Right-pointing miniature triangle (▸) built from 3 crisp vertical steps.
-        fill_simple_quad(
-            renderer,
-            Rectangle::new(Point::new(cx - 2.0, cy - 3.0), Size::new(1.5, 6.0)),
-            color,
-            0.5,
-        );
-        fill_simple_quad(
-            renderer,
-            Rectangle::new(Point::new(cx - 0.5, cy - 2.0), Size::new(1.5, 4.0)),
-            color,
-            0.5,
-        );
-        fill_simple_quad(
-            renderer,
-            Rectangle::new(Point::new(cx + 1.0, cy - 1.0), Size::new(1.5, 2.0)),
-            color,
-            0.5,
-        );
-    } else {
-        // Down-pointing miniature triangle (▾) built from 3 crisp horizontal steps.
-        fill_simple_quad(
-            renderer,
-            Rectangle::new(Point::new(cx - 3.0, cy - 2.0), Size::new(6.0, 1.5)),
-            color,
-            0.5,
-        );
-        fill_simple_quad(
-            renderer,
-            Rectangle::new(Point::new(cx - 2.0, cy - 0.5), Size::new(4.0, 1.5)),
-            color,
-            0.5,
-        );
-        fill_simple_quad(
-            renderer,
-            Rectangle::new(Point::new(cx - 1.0, cy + 1.0), Size::new(2.0, 1.5)),
-            color,
-            0.5,
-        );
+    for rect in chevron_step_rects(cx, cy, collapsed) {
+        fill_simple_quad(renderer, rect, color, 0.0);
     }
 }
 
@@ -1395,5 +1376,53 @@ where
 {
     fn from(w: UnifiedDocumentMap<Message>) -> Self {
         Self::new(w)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::chevron_step_rects;
+
+    #[test]
+    fn chevron_steps_overlap_and_stay_gap_free_at_mobile_dpi_scales() {
+        let cx = 20.0_f32;
+        let cy = 30.0_f32;
+        for collapsed in [true, false] {
+            let rects = chevron_step_rects(cx, cy, collapsed);
+            for pair in rects.windows(2) {
+                let (a_start, a_end, b_start, b_end) = if collapsed {
+                    (pair[0].x, pair[0].x + pair[0].width, pair[1].x, pair[1].x + pair[1].width)
+                } else {
+                    (pair[0].y, pair[0].y + pair[0].height, pair[1].y, pair[1].y + pair[1].height)
+                };
+                assert!(
+                    a_end - b_start >= 0.5,
+                    "chevron steps (collapsed={collapsed}) must overlap by >= 0.5 px (got a={a_start}..{a_end}, b={b_start}..{b_end})"
+                );
+                for scale in [1.0_f32, 2.0, 2.625, 3.0] {
+                    let a_px_end = (a_end * scale).round();
+                    let b_px_start = (b_start * scale).round();
+                    assert!(
+                        b_px_start <= a_px_end,
+                        "chevron gap at scale={scale} collapsed={collapsed}: {a_px_end} < {b_px_start}"
+                    );
+                }
+            }
+            if collapsed {
+                let min_x = rects.iter().map(|r| r.x).fold(f32::INFINITY, f32::min);
+                let max_x = rects.iter().map(|r| r.x + r.width).fold(f32::NEG_INFINITY, f32::max);
+                let min_y = rects.iter().map(|r| r.y).fold(f32::INFINITY, f32::min);
+                let max_y = rects.iter().map(|r| r.y + r.height).fold(f32::NEG_INFINITY, f32::max);
+                assert!(min_x >= cx - 2.0 && max_x <= cx + 2.5);
+                assert!(min_y >= cy - 3.0 && max_y <= cy + 3.0);
+            } else {
+                let min_x = rects.iter().map(|r| r.x).fold(f32::INFINITY, f32::min);
+                let max_x = rects.iter().map(|r| r.x + r.width).fold(f32::NEG_INFINITY, f32::max);
+                let min_y = rects.iter().map(|r| r.y).fold(f32::INFINITY, f32::min);
+                let max_y = rects.iter().map(|r| r.y + r.height).fold(f32::NEG_INFINITY, f32::max);
+                assert!(min_x >= cx - 3.0 && max_x <= cx + 3.0);
+                assert!(min_y >= cy - 2.0 && max_y <= cy + 2.5);
+            }
+        }
     }
 }

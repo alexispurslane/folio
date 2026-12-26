@@ -18,7 +18,141 @@ use iced::advanced::renderer;
 use iced::advanced::widget::operation::{self, Operation, Scrollable};
 use iced::advanced::widget::tree::{self, Tree};
 use iced::advanced::{Clipboard, Shell, Widget};
-use iced::{Element, Event, Length, Point, Rectangle, Size, Vector, mouse, touch, window};
+use iced::{
+    Background, Border, Color, Element, Event, Length, Point, Rectangle, Size, Vector, mouse,
+    touch, window,
+};
+
+/// Width and thumb thickness (logical px) of the mobile-friendly `KineticScrollable` scrollbar.
+pub const KINETIC_SCROLLBAR_WIDTH_PX: f32 = 3.0;
+
+/// Scrollbar style for `KineticScrollable` (transparent rail with a subtle pill thumb).
+pub fn kinetic_scrollbar_style(
+    theme: &iced::Theme,
+    status: iced::widget::scrollable::Status,
+) -> iced::widget::scrollable::Style {
+    use iced::widget::scrollable::{Rail, Scroller, Status};
+
+    let active = matches!(
+        status,
+        Status::Hovered {
+            is_vertical_scrollbar_hovered: true,
+            ..
+        } | Status::Dragged {
+            is_vertical_scrollbar_dragged: true,
+            ..
+        }
+    );
+    let thumb_alpha = if active { 0.48 } else { 0.26 };
+    let rail = Rail {
+        background: None,
+        border: Border::default(),
+        scroller: Scroller {
+            background: Background::Color(Color {
+                a: thumb_alpha,
+                ..theme.palette().text
+            }),
+            border: Border {
+                radius: (KINETIC_SCROLLBAR_WIDTH_PX * 0.5).into(),
+                ..Border::default()
+            },
+        },
+    };
+    let mut style = iced::widget::scrollable::default(theme, status);
+    style.vertical_rail = rail;
+    style.horizontal_rail = rail;
+    style.gap = None;
+    style
+}
+
+macro_rules! delegate_inner_scrollable_passthrough {
+    () => {
+        fn children(&self) -> Vec<Tree> {
+            vec![Tree {
+                tag: Widget::tag(&self.inner),
+                state: Widget::state(&self.inner),
+                children: Widget::children(&self.inner),
+            }]
+        }
+
+        fn diff(&self, tree: &mut Tree) {
+            if tree.children.len() == 1 {
+                Widget::diff(&self.inner, &mut tree.children[0]);
+            } else {
+                tree.children = self.children();
+            }
+        }
+
+        fn size(&self) -> Size<Length> {
+            Widget::size(&self.inner)
+        }
+
+        fn size_hint(&self) -> Size<Length> {
+            Widget::size_hint(&self.inner)
+        }
+
+        fn operate(
+            &mut self,
+            tree: &mut Tree,
+            layout: Layout<'_>,
+            renderer: &iced::Renderer,
+            operation: &mut dyn Operation,
+        ) {
+            Widget::operate(&mut self.inner, &mut tree.children[0], layout, renderer, operation);
+        }
+
+        fn mouse_interaction(
+            &self,
+            tree: &Tree,
+            layout: Layout<'_>,
+            cursor: mouse::Cursor,
+            viewport: &Rectangle,
+            renderer: &iced::Renderer,
+        ) -> mouse::Interaction {
+            Widget::mouse_interaction(&self.inner, &tree.children[0], layout, cursor, viewport, renderer)
+        }
+
+        fn draw(
+            &self,
+            tree: &Tree,
+            renderer: &mut iced::Renderer,
+            theme: &iced::Theme,
+            style: &renderer::Style,
+            layout: Layout<'_>,
+            cursor: mouse::Cursor,
+            viewport: &Rectangle,
+        ) {
+            Widget::draw(
+                &self.inner,
+                &tree.children[0],
+                renderer,
+                theme,
+                style,
+                layout,
+                cursor,
+                viewport,
+            );
+        }
+
+        fn overlay<'b>(
+            &'b mut self,
+            tree: &'b mut Tree,
+            layout: Layout<'b>,
+            renderer: &iced::Renderer,
+            viewport: &Rectangle,
+            translation: Vector,
+        ) -> Option<overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
+            Widget::overlay(
+                &mut self.inner,
+                &mut tree.children[0],
+                layout,
+                renderer,
+                viewport,
+                translation,
+            )
+        }
+    };
+}
 
 /// Minimum coasting speed (px/s) where a touch-down absorbs the tap to arrest the scroll
 /// instead of clicking an item flying underneath the finger.
@@ -30,8 +164,16 @@ const MAX_COAST_FRAME_DT_MS: f32 = 64.0;
 pub fn kinetic_scrollable<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
 ) -> KineticScrollable<'a, Message> {
+    use iced::widget::scrollable::{Direction, Scrollbar};
+
+    let scrollbar = Scrollbar::new()
+        .width(KINETIC_SCROLLBAR_WIDTH_PX)
+        .scroller_width(KINETIC_SCROLLBAR_WIDTH_PX)
+        .margin(1.0);
     KineticScrollable {
-        inner: iced::widget::scrollable(content),
+        inner: iced::widget::scrollable(content)
+            .direction(Direction::Vertical(scrollbar))
+            .style(kinetic_scrollbar_style),
         clock: None,
     }
 }
@@ -451,29 +593,7 @@ impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer>
         tree::State::new(KineticScrollableState::default())
     }
 
-    fn children(&self) -> Vec<Tree> {
-        vec![Tree {
-            tag: Widget::tag(&self.inner),
-            state: Widget::state(&self.inner),
-            children: Widget::children(&self.inner),
-        }]
-    }
-
-    fn diff(&self, tree: &mut Tree) {
-        if tree.children.len() == 1 {
-            Widget::diff(&self.inner, &mut tree.children[0]);
-        } else {
-            tree.children = self.children();
-        }
-    }
-
-    fn size(&self) -> Size<Length> {
-        Widget::size(&self.inner)
-    }
-
-    fn size_hint(&self) -> Size<Length> {
-        Widget::size_hint(&self.inner)
-    }
+    delegate_inner_scrollable_passthrough!();
 
     fn layout(
         &mut self,
@@ -482,16 +602,6 @@ impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer>
         limits: &layout::Limits,
     ) -> layout::Node {
         Widget::layout(&mut self.inner, &mut tree.children[0], renderer, limits)
-    }
-
-    fn operate(
-        &mut self,
-        tree: &mut Tree,
-        layout: Layout<'_>,
-        renderer: &iced::Renderer,
-        operation: &mut dyn Operation,
-    ) {
-        Widget::operate(&mut self.inner, &mut tree.children[0], layout, renderer, operation);
     }
 
     fn update(
@@ -541,61 +651,250 @@ impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer>
             _ => self.forward_to_inner(event, &mut ctx),
         }
     }
-
-    fn mouse_interaction(
-        &self,
-        tree: &Tree,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &Rectangle,
-        renderer: &iced::Renderer,
-    ) -> mouse::Interaction {
-        Widget::mouse_interaction(&self.inner, &tree.children[0], layout, cursor, viewport, renderer)
-    }
-
-    fn draw(
-        &self,
-        tree: &Tree,
-        renderer: &mut iced::Renderer,
-        theme: &iced::Theme,
-        style: &renderer::Style,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &Rectangle,
-    ) {
-        Widget::draw(
-            &self.inner,
-            &tree.children[0],
-            renderer,
-            theme,
-            style,
-            layout,
-            cursor,
-            viewport,
-        );
-    }
-
-    fn overlay<'b>(
-        &'b mut self,
-        tree: &'b mut Tree,
-        layout: Layout<'b>,
-        renderer: &iced::Renderer,
-        viewport: &Rectangle,
-        translation: Vector,
-    ) -> Option<overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
-        Widget::overlay(
-            &mut self.inner,
-            &mut tree.children[0],
-            layout,
-            renderer,
-            viewport,
-            translation,
-        )
-    }
 }
 
 impl<'a, Message: 'a> From<KineticScrollable<'a, Message>> for Element<'a, Message> {
     fn from(ks: KineticScrollable<'a, Message>) -> Self {
         Self::new(ks)
+    }
+}
+
+/// Wraps a horizontal tab row in a hidden-scrollbar `Scrollable` that automatically scrolls
+/// `active_idx` into view when selection or geometry changes and supports horizontal touch swipes.
+pub fn horizontal_tab_scrollable<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    id: iced::widget::Id,
+    active_idx: usize,
+    item_count: usize,
+) -> HorizontalTabScroller<'a, Message> {
+    use iced::widget::scrollable::{Direction, Scrollbar};
+
+    HorizontalTabScroller {
+        inner: iced::widget::scrollable(content)
+            .id(id)
+            .direction(Direction::Horizontal(Scrollbar::hidden()))
+            .width(Length::Shrink),
+        active_idx,
+        item_count,
+    }
+}
+
+/// Horizontal tab-strip wrapper keeping the active tab pill revealed and touch-scrollable.
+pub struct HorizontalTabScroller<'a, Message> {
+    inner: iced::widget::Scrollable<'a, Message>,
+    active_idx: usize,
+    item_count: usize,
+}
+
+#[derive(Default)]
+struct HorizontalTabScrollerState {
+    last_reveal_key: Option<(usize, usize, u32, i32, u32)>,
+    finger: Option<touch::Finger>,
+    start_pos: Point,
+    last_x: f32,
+    dragging: bool,
+}
+
+enum HorizontalScrollOpKind {
+    Reveal { child_x: f32, child_w: f32 },
+    Delta(f32),
+}
+
+struct HorizontalScrollOp {
+    kind: HorizontalScrollOpKind,
+    applied: bool,
+}
+
+impl Operation for HorizontalScrollOp {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        if !self.applied {
+            operate(self);
+        }
+    }
+
+    fn scrollable(
+        &mut self,
+        _id: Option<&iced::widget::Id>,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+        translation: Vector,
+        state: &mut dyn Scrollable,
+    ) {
+        if self.applied {
+            return;
+        }
+        self.applied = true;
+        let max_x = (content_bounds.width - bounds.width).max(0.0);
+        let cur_x = translation.x.clamp(0.0, max_x);
+        let target_x = match self.kind {
+            HorizontalScrollOpKind::Reveal { child_x, child_w } => {
+                if child_x < cur_x {
+                    child_x
+                } else if child_x + child_w > cur_x + bounds.width {
+                    child_x + child_w - bounds.width
+                } else {
+                    cur_x
+                }
+            }
+            HorizontalScrollOpKind::Delta(dx) => cur_x + dx,
+        }
+        .clamp(0.0, max_x);
+        state.scroll_to(operation::scrollable::AbsoluteOffset {
+            x: Some(target_x),
+            y: None,
+        });
+    }
+}
+
+impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer>
+    for HorizontalTabScroller<'a, Message>
+{
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<HorizontalTabScrollerState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(HorizontalTabScrollerState::default())
+    }
+
+    delegate_inner_scrollable_passthrough!();
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let node = Widget::layout(&mut self.inner, &mut tree.children[0], renderer, limits);
+        let viewport_w = node.size().width;
+        if viewport_w > 0.5
+            && let Some(child_node) = node
+                .children()
+                .first()
+                .and_then(|row_node| row_node.children().get(self.active_idx))
+        {
+            let child_bounds = child_node.bounds();
+            let key = (
+                self.active_idx,
+                self.item_count,
+                (viewport_w * 2.0).round() as u32,
+                (child_bounds.x * 2.0).round() as i32,
+                (child_bounds.width * 2.0).round() as u32,
+            );
+            let st = tree.state.downcast_mut::<HorizontalTabScrollerState>();
+            if st.last_reveal_key != Some(key) {
+                let mut op = HorizontalScrollOp {
+                    kind: HorizontalScrollOpKind::Reveal {
+                        child_x: child_bounds.x,
+                        child_w: child_bounds.width,
+                    },
+                    applied: false,
+                };
+                Widget::operate(
+                    &mut self.inner,
+                    &mut tree.children[0],
+                    Layout::new(&node),
+                    renderer,
+                    &mut op,
+                );
+                if op.applied {
+                    st.last_reveal_key = Some(key);
+                }
+            }
+        }
+        node
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        let st = tree.state.downcast_mut::<HorizontalTabScrollerState>();
+        if let Event::Touch(touch_ev) = event {
+            match *touch_ev {
+                touch::Event::FingerPressed { id, position }
+                    if st.finger.is_none() && layout.bounds().contains(position) =>
+                {
+                    st.finger = Some(id);
+                    st.start_pos = position;
+                    st.last_x = position.x;
+                    st.dragging = false;
+                }
+                touch::Event::FingerMoved { id, position } if st.finger == Some(id) => {
+                    let dx_tot = (position.x - st.start_pos.x).abs();
+                    let dy_tot = (position.y - st.start_pos.y).abs();
+                    if !st.dragging && dx_tot > TOUCH_SLOP_PX && dx_tot >= dy_tot {
+                        st.dragging = true;
+                        let lost = Event::Touch(touch::Event::FingerLost { id, position });
+                        let mut dropped = Vec::new();
+                        let mut scratch = Shell::new(&mut dropped);
+                        Widget::update(
+                            &mut self.inner,
+                            &mut tree.children[0],
+                            &lost,
+                            layout,
+                            mouse::Cursor::Unavailable,
+                            renderer,
+                            clipboard,
+                            &mut scratch,
+                            viewport,
+                        );
+                    }
+                    if st.dragging {
+                        let dx = st.last_x - position.x;
+                        st.last_x = position.x;
+                        let mut op = HorizontalScrollOp {
+                            kind: HorizontalScrollOpKind::Delta(dx),
+                            applied: false,
+                        };
+                        Widget::operate(
+                            &mut self.inner,
+                            &mut tree.children[0],
+                            layout,
+                            renderer,
+                            &mut op,
+                        );
+                        shell.capture_event();
+                        shell.request_redraw();
+                        return;
+                    }
+                }
+                touch::Event::FingerLifted { id, .. } | touch::Event::FingerLost { id, .. }
+                    if st.finger == Some(id) =>
+                {
+                    st.finger = None;
+                    if st.dragging {
+                        st.dragging = false;
+                        shell.capture_event();
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Widget::update(
+            &mut self.inner,
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+}
+
+impl<'a, Message: 'a> From<HorizontalTabScroller<'a, Message>> for Element<'a, Message> {
+    fn from(s: HorizontalTabScroller<'a, Message>) -> Self {
+        Self::new(s)
     }
 }

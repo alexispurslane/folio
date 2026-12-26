@@ -288,7 +288,24 @@ proptest! {
         prop_assert_eq!(m.allows_pane_splitting(), !m.is_phone_layout());
         prop_assert_eq!(m.uses_bottom_bar(), m.is_phone_layout());
 
-        if width < 760.0 {
+        if m.is_phone_layout() {
+            prop_assert_eq!(m.chrome_tier, folio_ui::responsive::ChromeTier::Compact);
+            prop_assert_eq!(m.left_sidebar_placement, SidebarPlacement::OverlaySheet);
+            prop_assert_eq!(m.right_sidebar_placement, SidebarPlacement::OverlaySheet);
+            prop_assert!(m.is_compact_center_titlebar());
+        } else if width >= 1040.0 {
+            prop_assert_eq!(m.chrome_tier, folio_ui::responsive::ChromeTier::Full);
+            prop_assert_eq!(m.left_sidebar_placement, SidebarPlacement::Docked);
+            prop_assert_eq!(m.right_sidebar_placement, SidebarPlacement::Docked);
+        } else if width >= 760.0 {
+            prop_assert_eq!(m.left_sidebar_placement, SidebarPlacement::Docked);
+            let expected_right = if left_open && right_open {
+                SidebarPlacement::OverlaySheet
+            } else {
+                SidebarPlacement::Docked
+            };
+            prop_assert_eq!(m.right_sidebar_placement, expected_right);
+        } else {
             prop_assert_eq!(m.left_sidebar_placement, SidebarPlacement::OverlaySheet);
             prop_assert_eq!(m.right_sidebar_placement, SidebarPlacement::OverlaySheet);
         }
@@ -1637,4 +1654,619 @@ fn mobile_settings_integrations_hides_local_browser_archives_and_ignores_mutatio
     let mut sim = sim_at(&app, VP_DESKTOP);
     assert!(sim.find(selector::id(SETTINGS_LOCAL_FIREFOX_CHECKBOX_ID)).is_ok());
     assert!(sim.find(selector::id(SETTINGS_LOCAL_CHROME_CHECKBOX_ID)).is_ok());
+}
+
+// =========================================================================
+// Android QA Fix Wave P1B specs (RED-first)
+// =========================================================================
+
+#[test]
+fn quote_short_badge_uses_inter_supported_left_double_quote() {
+    assert_eq!(
+        folio_core::BlockType::Quote.short_badge(),
+        "\u{201C}",
+        "Quote block badge must use Inter-supported U+201C instead of U+275D"
+    );
+}
+
+#[test]
+fn landscape_phone_workbench_uses_overlay_sheets_without_colliding_and_keeps_command_palette() {
+    let vp_land = Size::new(808.0, 360.0);
+    let (_dir, mut app) = boot_app_with_text("# Landscape Check\n\nReadable body prose.");
+    resize_app(&mut app, vp_land);
+
+    let _ = app.update(Message::ToggleWorkbench);
+    assert!(app.settings.panels.outline_open && app.settings.panels.right_panel_open);
+
+    let ws_bounds = find_id_bounds(&app, vp_land, "workspace-root");
+    assert!(
+        ws_bounds.width >= vp_land.width - 4.0,
+        "landscape phone Workbench must not dock a sidebar beside editor: {ws_bounds:?}"
+    );
+    let left_present = {
+        let mut sim = sim_at(&app, vp_land);
+        sim.find(selector::id(LEFT_OVERLAY_DRAWER_ID)).is_ok()
+    };
+    let right_present = {
+        let mut sim = sim_at(&app, vp_land);
+        sim.find(selector::id(RIGHT_OVERLAY_DRAWER_ID)).is_ok()
+    };
+    assert!(
+        left_present ^ right_present,
+        "landscape phone Workbench must render exactly one overlay drawer at a time (left={left_present}, right={right_present})"
+    );
+
+    let drawer_id = if left_present {
+        LEFT_OVERLAY_DRAWER_ID
+    } else {
+        RIGHT_OVERLAY_DRAWER_ID
+    };
+    let drawer_b = find_id_bounds(&app, vp_land, drawer_id);
+    let scrim_b = find_id_bounds(&app, vp_land, OVERLAY_SIDEBAR_SCRIM_ID);
+    let tap_x = if left_present {
+        (drawer_b.x + drawer_b.width + 20.0).min(scrim_b.width - 8.0)
+    } else {
+        (drawer_b.x * 0.5).max(8.0)
+    };
+    let msgs = click_point_at(&mut app, vp_land, Point::new(tap_x, vp_land.height * 0.5));
+    assert!(
+        msgs.iter()
+            .any(|m| matches!(m, Message::DismissOverlaySidebars)),
+        "tapping scrim on landscape phone must dismiss overlay sidebars"
+    );
+    assert!(
+        !app.settings.panels.outline_open && !app.settings.panels.right_panel_open,
+        "tapping scrim on landscape phone must close both overlay-projected panels"
+    );
+
+    let cmd_b = find_id_bounds(&app, vp_land, TITLEBAR_COMMAND_PALETTE_ID);
+    assert_bounds_inside_viewport(TITLEBAR_COMMAND_PALETTE_ID, cmd_b, vp_land);
+    let _ = click_id_at(&mut app, vp_land, TITLEBAR_COMMAND_PALETTE_ID);
+    assert!(app.is_command_palette_open());
+}
+
+#[test]
+fn phone_bottom_bar_multi_tab_reveals_active_tab_and_close_button_without_clipping() {
+    struct ScrollMetricsById(iced::widget::Id);
+    impl iced_test::Selector for ScrollMetricsById {
+        type Output = (Rectangle, Rectangle, iced::Vector);
+        fn select(
+            &mut self,
+            candidate: iced_test::selector::Candidate<'_>,
+        ) -> Option<Self::Output> {
+            match candidate {
+                iced_test::selector::Candidate::Scrollable {
+                    id,
+                    bounds,
+                    content_bounds,
+                    translation,
+                    ..
+                } if id == Some(&self.0) => Some((bounds, content_bounds, translation)),
+                _ => None,
+            }
+        }
+        fn description(&self) -> String {
+            "tab scroller metrics".into()
+        }
+    }
+
+    let dir = TempDir::new().expect("temp dir");
+    let long_doc = dir.path().join("extremely-long-manuscript-chapter-title.md");
+    std::fs::write(&long_doc, "# Long First Tab\n\nBody.").expect("write long doc");
+    let (mut app, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: shared_fonts(),
+        spell_dict: shared_spell_dict(),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![long_doc],
+        settings_path: Some(dir.path().join("tabs_settings.json")),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    app.set_motion_instant_mode(true);
+    let pane_id = app.workspace.focused_pane;
+    let scroller_id = iced::widget::Id::from(format!("pane-tab-scroller-{}", pane_id.0));
+
+    for vp in [
+        VP_PHONE,
+        VP_SMALL_PHONE,
+        Size::new(412.0, 915.0),
+        Size::new(808.0, 360.0),
+    ] {
+        resize_app(&mut app, vp);
+        while app.workspace.tabs_of(pane_id).map_or(0, |t| t.len()) > 1 {
+            let _ = app.update(Message::CloseTab(pane_id, 1));
+        }
+        let _ = app.update(Message::NewTabInPane(pane_id));
+        let _ = app.update(Message::NewTabInPane(pane_id));
+
+        for active_idx in [0usize, 2, 1, 0, 2] {
+            let _ = app.update(Message::SelectTab(pane_id, active_idx));
+            let pill_id = format!("tab-pill-{}-{active_idx}", pane_id.0);
+            let close_id = format!("tab-close-{}-{active_idx}", pane_id.0);
+            let (scroller_b, _content_b, translation, pill_b, close_b) = {
+                let mut sim = sim_at(&app, vp);
+                let (sb, cb, tr) = sim
+                    .find(ScrollMetricsById(scroller_id.clone()))
+                    .unwrap_or_else(|e| {
+                        panic!("tab scroller {scroller_id:?} missing at {vp:?}: {e:?}")
+                    });
+                let pb = sim
+                    .find(selector::id(pill_id.clone()))
+                    .unwrap_or_else(|e| panic!("tab pill {pill_id:?} missing at {vp:?}: {e:?}"))
+                    .bounds();
+                let x_b = sim
+                    .find(selector::id(close_id.clone()))
+                    .unwrap_or_else(|e| panic!("tab close {close_id:?} missing at {vp:?}: {e:?}"))
+                    .bounds();
+                (sb, cb, tr, pb, x_b)
+            };
+            let proj_pill = Rectangle::new(
+                Point::new(pill_b.x - translation.x, pill_b.y - translation.y),
+                pill_b.size(),
+            );
+            let proj_close = Rectangle::new(
+                Point::new(close_b.x - translation.x, close_b.y - translation.y),
+                close_b.size(),
+            );
+            assert_bounds_inside_viewport(&pill_id, proj_pill, vp);
+            assert_bounds_inside_viewport(&close_id, proj_close, vp);
+            assert!(
+                proj_pill.x >= scroller_b.x - 1.0
+                    && proj_pill.x + proj_pill.width <= scroller_b.x + scroller_b.width + 1.0,
+                "active tab pill {active_idx} clipped in scroller at {vp:?}: pill={proj_pill:?} scroller={scroller_b:?} tr={translation:?}"
+            );
+            assert!(
+                proj_close.x >= scroller_b.x - 1.0
+                    && proj_close.x + proj_close.width <= scroller_b.x + scroller_b.width + 1.0,
+                "active tab close button {active_idx} clipped in scroller at {vp:?}: close={proj_close:?} scroller={scroller_b:?} tr={translation:?}"
+            );
+        }
+
+        // Click projected close button on active tab 2 and verify tab closes.
+        let close_2_id = format!("tab-close-{}-2", pane_id.0);
+        let close_pt = {
+            let mut sim = sim_at(&app, vp);
+            let (_, _, tr) = sim
+                .find(ScrollMetricsById(scroller_id.clone()))
+                .expect("tab scroller");
+            let cb = sim
+                .find(selector::id(close_2_id))
+                .expect("tab close 2")
+                .bounds();
+            Point::new(cb.center_x() - tr.x, cb.center_y() - tr.y)
+        };
+        let msgs = click_point_at(&mut app, vp, close_pt);
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, Message::CloseTab(pid, 2) if *pid == pane_id)),
+            "clicking projected close button on active tab 2 at {vp:?} must emit CloseTab, got {msgs:?}"
+        );
+        assert_eq!(app.workspace.tabs_of(pane_id).map(|t| t.len()), Some(2));
+    }
+}
+
+#[test]
+fn safe_area_background_composites_dim_scrim_for_overlay_drawers_and_modals() {
+    use folio_ui::app::ThemeChoice;
+    use folio_ui::platform::SafeInsets;
+    use folio_ui::theme::{PaperTheme, ThemePreference, composite_over};
+
+    let assert_rgba_eq = |label: &str, got: [f32; 4], exp: [f32; 4]| {
+        for i in 0..4 {
+            assert!(
+                (got[i] - exp[i]).abs() <= 0.005,
+                "{label} channel {i}: got {got:?}, expected {exp:?}"
+            );
+        }
+    };
+
+    let (_dir, mut app) =
+        boot_app_with_text_and_citation("Safe-area scrim check.", Some("knuth1981"));
+    app.set_atproto_session_for_tests(Some(sample_atproto_session()));
+    let cite_key = app
+        .citations_ui
+        .search_index
+        .load()
+        .search("", 1)
+        .into_iter()
+        .next()
+        .expect("seeded citation")
+        .cite_key;
+    let _ = app.update(Message::PlatformSafeInsetsChanged(SafeInsets {
+        top: 24.0,
+        right: 16.0,
+        bottom: 12.0,
+        left: 16.0,
+        ime_bottom: 0.0,
+    }));
+
+    // Light & Dark overlay sidebar scrim checks on phone.
+    for (pref, theme, expected_alpha) in [
+        (ThemePreference::PaperLight, PaperTheme::PaperLight, 0.24_f32),
+        (ThemePreference::DarkInk, PaperTheme::DarkInk, 0.42_f32),
+    ] {
+        let _ = app.update(Message::SelectTheme(ThemeChoice(pref)));
+        resize_app(&mut app, VP_PHONE);
+        let base_bg = theme.palette().paper;
+        assert_rgba_eq("no overlay", app.safe_area_background_rgba(), base_bg);
+
+        let _ = app.update(Message::SelectLeftDrawer(LeftDrawer::Outline));
+        let drawer_desk_bg = theme.palette().paper_recessed;
+        let expected_drawer = composite_over([0.0, 0.0, 0.0, expected_alpha], drawer_desk_bg);
+        assert_rgba_eq("overlay drawer", app.safe_area_background_rgba(), expected_drawer);
+
+        // Stacked overlay drawer + CitationEditor composites both scrims sequentially.
+        let _ = app.update(Message::OpenCitationEditor(cite_key.clone()));
+        let expected_stacked = composite_over([0.0, 0.0, 0.0, 0.24], expected_drawer);
+        assert_rgba_eq(
+            "stacked drawer + citation editor",
+            app.safe_area_background_rgba(),
+            expected_stacked,
+        );
+        let _ = app.update(Message::CloseCitationEditor);
+
+        // Compact fullscreen Settings fills with opaque paper (no dark band).
+        let _ = app.update(Message::ToggleSettings);
+        assert_rgba_eq(
+            "compact fullscreen settings",
+            app.safe_area_background_rgba(),
+            theme.palette().paper,
+        );
+        let _ = app.update(Message::CloseSettings);
+        let _ = app.update(Message::ToggleOutline);
+    }
+
+    // Desktop modals over PaperLight.
+    let _ = app.update(Message::SelectTheme(ThemeChoice(ThemePreference::PaperLight)));
+    resize_app(&mut app, VP_DESKTOP);
+    let desk_bg = PaperTheme::PaperLight.palette().paper;
+    let _ = app.update(Message::SetConfirmBlockDelete(true));
+
+    let _ = app.update(Message::ToggleSettings);
+    assert_rgba_eq(
+        "desktop settings",
+        app.safe_area_background_rgba(),
+        composite_over([0.0, 0.0, 0.0, 0.22], desk_bg),
+    );
+    let _ = app.update(Message::CloseSettings);
+
+    let _ = app.update(Message::Palette(PaletteMessage::Open));
+    assert_rgba_eq(
+        "command palette light",
+        app.safe_area_background_rgba(),
+        composite_over([0.0, 0.0, 0.0, 0.14], desk_bg),
+    );
+    let _ = app.update(Message::Palette(PaletteMessage::Close));
+
+    let _ = app.update(Message::SelectTheme(ThemeChoice(ThemePreference::OledBlack)));
+    let _ = app.update(Message::Palette(PaletteMessage::Open));
+    assert_rgba_eq(
+        "command palette dark",
+        app.safe_area_background_rgba(),
+        composite_over([0.0, 0.0, 0.0, 0.32], PaperTheme::OledBlack.palette().paper),
+    );
+    let _ = app.update(Message::Palette(PaletteMessage::Close));
+    let _ = app.update(Message::SelectTheme(ThemeChoice(ThemePreference::PaperLight)));
+
+    let _ = app.update(Message::OpenCitationEditor(cite_key));
+    assert_rgba_eq(
+        "citation editor",
+        app.safe_area_background_rgba(),
+        composite_over([0.0, 0.0, 0.0, 0.24], desk_bg),
+    );
+    let _ = app.update(Message::CloseCitationEditor);
+
+    let _ = app.update(Message::EntitiesInspector(EntitiesInspectorAction::OpenAdd));
+    assert_rgba_eq(
+        "edit entity",
+        app.safe_area_background_rgba(),
+        composite_over([0.0, 0.0, 0.0, 0.24], desk_bg),
+    );
+    let _ = app.update(Message::EntitiesInspector(EntitiesInspectorAction::CancelEdit));
+
+    let _ = app.update(Message::SetKeymap(KeymapMode::Emacs));
+    app.dispatch_editor_key_stroke(KeyStroke::ctrl('c'));
+    app.dispatch_editor_key_stroke(KeyStroke::plain('y'));
+    assert_rgba_eq(
+        "kill ring picker",
+        app.safe_area_background_rgba(),
+        composite_over([0.0, 0.0, 0.0, 0.28], desk_bg),
+    );
+    let _ = app.update(Message::CloseKillRingPicker);
+
+    let pid = app.workspace.focused_pane;
+    let _ = app.update(Message::RequestDeleteBlocks(pid, 0));
+    assert_rgba_eq(
+        "delete confirm",
+        app.safe_area_background_rgba(),
+        composite_over([0.0, 0.0, 0.0, 0.28], desk_bg),
+    );
+    let _ = app.update(Message::CancelDeleteBlocks);
+
+    app.dispatch_editor_key_stroke(KeyStroke::plain('!'));
+    let _ = app.update(Message::RequestQuit);
+    assert_rgba_eq(
+        "unsaved confirm",
+        app.safe_area_background_rgba(),
+        composite_over([0.0, 0.0, 0.0, 0.28], desk_bg),
+    );
+    let _ = app.update(Message::DismissOverlay);
+
+    let _ = app.update(Message::Integrations(IntegrationsAction::OpenPublishDialog));
+    assert_rgba_eq(
+        "publish dialog",
+        app.safe_area_background_rgba(),
+        composite_over([0.0, 0.0, 0.0, 0.28], desk_bg),
+    );
+    let _ = app.update(Message::Integrations(IntegrationsAction::ClosePublishDialog));
+
+    let _ = app.update(Message::Integrations(IntegrationsAction::OpenSubstackConnectForm));
+    assert_rgba_eq(
+        "substack wizard",
+        app.safe_area_background_rgba(),
+        composite_over([0.0, 0.0, 0.0, 0.28], desk_bg),
+    );
+    let _ = app.update(Message::Integrations(
+        IntegrationsAction::CancelSubstackConnectForm,
+    ));
+}
+
+#[test]
+fn settings_compact_detail_header_titles_are_horizontally_centered() {
+    struct HeaderTitleSelector(String);
+    impl iced_test::Selector for HeaderTitleSelector {
+        type Output = Rectangle;
+        fn select(
+            &mut self,
+            candidate: iced_test::selector::Candidate<'_>,
+        ) -> Option<Self::Output> {
+            match candidate {
+                iced_test::selector::Candidate::Text {
+                    content, bounds, ..
+                } if content == self.0 && bounds.y < 48.0 => Some(bounds),
+                _ => None,
+            }
+        }
+        fn description(&self) -> String {
+            format!("header title {:?}", self.0)
+        }
+    }
+
+    let tabs = [
+        (SettingsTab::Typography, "Typography"),
+        (SettingsTab::Writing, "Writing"),
+        (SettingsTab::Author, "Author"),
+        (SettingsTab::Citations, "Citations"),
+        (SettingsTab::Integrations, "Integrations"),
+        (SettingsTab::Updates, "Updates"),
+    ];
+    let (_dir, mut app) = boot_app_with_text("Settings header alignment.");
+    for vp in [VP_PHONE, VP_SMALL_PHONE, VP_LANDSCAPE] {
+        resize_app(&mut app, vp);
+        for (tab, title) in tabs {
+            let _ = app.update(Message::OpenSettingsTab(tab));
+            let (title_b, back_b, close_b) = {
+                let mut sim = sim_at(&app, vp);
+                let tb = sim
+                    .find(HeaderTitleSelector(title.to_owned()))
+                    .unwrap_or_else(|e| {
+                        panic!("header title {title:?} missing at {vp:?}: {e:?}")
+                    });
+                let bb = sim
+                    .find(selector::id(SETTINGS_BACK_BUTTON_ID))
+                    .expect("back button")
+                    .bounds();
+                let cb = sim
+                    .find(selector::id("settings-close"))
+                    .expect("close button")
+                    .bounds();
+                (tb, bb, cb)
+            };
+            assert!(
+                (title_b.center_x() - vp.width * 0.5).abs() <= 2.5,
+                "Settings header {title:?} not centered at {vp:?}: center_x={} expected={}",
+                title_b.center_x(),
+                vp.width * 0.5
+            );
+            assert!(
+                title_b.intersection(&back_b).is_none(),
+                "Settings header {title:?} overlapped Back at {vp:?}: {title_b:?} vs {back_b:?}"
+            );
+            assert!(
+                title_b.intersection(&close_b).is_none(),
+                "Settings header {title:?} overlapped Close at {vp:?}: {title_b:?} vs {close_b:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn phone_bottom_bar_ignores_focus_veil_and_oled_disabled_undo_redo_is_legible() {
+    use folio_ui::theme::{PaperTheme, contrast_ratio, relative_luminance};
+
+    let (_dir, mut app) = boot_app_with_text("Veil and OLED contrast.");
+    app.set_motion_instant_mode(false);
+    resize_app(&mut app, VP_DESKTOP);
+    let _ = app.update(Message::FocusVeilTimeout);
+    let _ = app.step_motion_ms(2_000.0);
+    assert!(
+        app.chrome_veil() < 0.5,
+        "desktop top chrome should dim when FocusVeil times out, got {}",
+        app.chrome_veil()
+    );
+
+    for vp in [VP_PHONE, VP_LANDSCAPE] {
+        resize_app(&mut app, vp);
+        let _ = app.update(Message::FocusVeilTimeout);
+        let _ = app.step_motion_ms(2_000.0);
+        assert!(
+            (app.chrome_veil() - 1.0).abs() < 1e-4,
+            "phone bottom bar at {vp:?} must stay at full opacity 1.0 under FocusVeil, got {}",
+            app.chrome_veil()
+        );
+    }
+
+    let oled_pal = PaperTheme::OledBlack.palette();
+    let disabled = FolioApp::disabled_toolbar_icon_color(PaperTheme::OledBlack, 1.0);
+    let disabled_rgba = [disabled.r, disabled.g, disabled.b, disabled.a];
+    let ratio = contrast_ratio(disabled_rgba, oled_pal.paper);
+    assert!(
+        ratio >= 2.8,
+        "OLED disabled Undo/Redo icon contrast {ratio:.2} must be >= 2.8 against pure black"
+    );
+    assert!(
+        relative_luminance(disabled_rgba) < relative_luminance(oled_pal.ink),
+        "OLED disabled icon must stay dimmer than enabled ink"
+    );
+}
+
+#[test]
+fn kinetic_scrollable_uses_thin_3px_scrollbar_with_transparent_rail() {
+    use folio_ui::kinetic_scrollable::{KINETIC_SCROLLBAR_WIDTH_PX, kinetic_scrollbar_style};
+    use folio_ui::theme::PaperTheme;
+    use iced::widget::scrollable::Status;
+
+    assert!(
+        (KINETIC_SCROLLBAR_WIDTH_PX - 3.0).abs() < 1e-4,
+        "expected thin 3 px mobile scrollbar, got {KINETIC_SCROLLBAR_WIDTH_PX}"
+    );
+    let status = Status::Active {
+        is_horizontal_scrollbar_disabled: false,
+        is_vertical_scrollbar_disabled: false,
+    };
+    for paper in [PaperTheme::PaperLight, PaperTheme::OledBlack] {
+        let style = kinetic_scrollbar_style(&paper.to_iced_theme(), status);
+        assert!(
+            style.vertical_rail.background.is_none(),
+            "mobile scrollbar vertical rail must be transparent for {paper:?}"
+        );
+    }
+}
+
+#[test]
+fn desktop_keyboard_shortcut_hints_hide_on_phone_and_touch_and_stay_on_desktop() {
+    use folio_ui::doc_widget::DocumentSignal;
+
+    struct ContainsText(String);
+    impl iced_test::Selector for ContainsText {
+        type Output = Rectangle;
+        fn select(
+            &mut self,
+            candidate: iced_test::selector::Candidate<'_>,
+        ) -> Option<Self::Output> {
+            match candidate {
+                iced_test::selector::Candidate::Text {
+                    content, bounds, ..
+                } if content.contains(&self.0) => Some(bounds),
+                _ => None,
+            }
+        }
+        fn description(&self) -> String {
+            format!("text containing {:?}", self.0)
+        }
+    }
+
+    let (_dir, mut app) = boot_app_with_text("Shortcut hint visibility check.");
+    app.add_block_comment_in_active_pane(0, BlockFlags::TODO, "Note.");
+    let pid = app.workspace.focused_pane;
+    let comment_hint = if cfg!(target_os = "macos") {
+        "⌘↵"
+    } else {
+        "Ctrl+↵"
+    };
+
+    let check_surface_hints = |app: &mut FolioApp, vp: Size, expect_visible: bool, label: &str| {
+        resize_app(app, vp);
+
+        // File menu
+        let _ = app.update(Message::ToggleFileMenu);
+        {
+            let mut sim = sim_at(app, vp);
+            for s in ["Ctrl+T", "Ctrl+S"] {
+                assert_eq!(
+                    sim.find(s).is_ok(),
+                    expect_visible,
+                    "{label}: File menu hint {s:?} visibility mismatch"
+                );
+            }
+        }
+        let _ = app.update(Message::CloseFileMenu);
+
+        // Search drawer
+        let _ = app.update(Message::SelectLeftDrawer(LeftDrawer::Search));
+        {
+            let mut sim = sim_at(app, vp);
+            assert_eq!(
+                sim.find(ContainsText("F3 / Shift+F3".to_owned())).is_ok(),
+                expect_visible,
+                "{label}: Search F3 hint visibility mismatch"
+            );
+        }
+        let _ = app.update(Message::ToggleOutline);
+
+        // Settings > Writing
+        let _ = app.update(Message::OpenSettingsTab(SettingsTab::Writing));
+        {
+            let mut sim = sim_at(app, vp);
+            assert_eq!(
+                sim.find(ContainsText("F7 / Shift+F7".to_owned())).is_ok(),
+                expect_visible,
+                "{label}: Settings spellcheck F7 hint visibility mismatch"
+            );
+        }
+        let _ = app.update(Message::CloseSettings);
+
+        // Margin comment editor
+        let _ = app.update(Message::BlockFlag(folio_ui::app::BlockFlagAction::OpenCommentEditor {
+            pane_id: pid,
+            block_idx: 0,
+            comment_idx: None,
+            default_flags: BlockFlags::TODO,
+        }));
+        {
+            let mut sim = sim_at(app, vp);
+            assert_eq!(
+                sim.find(comment_hint).is_ok(),
+                expect_visible,
+                "{label}: Margin comment hint {comment_hint:?} visibility mismatch"
+            );
+        }
+        let _ = app.update(Message::DismissOverlay);
+
+        // Context menu
+        let _ = app.update(Message::Document(DocumentSignal::ContextMenuRequested {
+            pane_id: pid.0,
+            window_x: 100.0,
+            window_y: 120.0,
+            has_selection: true,
+            click_pos: folio_core::DocPos::new(0, 0),
+        }));
+        {
+            let mut sim = sim_at(app, vp);
+            for s in ["Ctrl+X", "Ctrl+C", "Ctrl+V", "Ctrl+A", "Ctrl+Z", "Ctrl+Y"] {
+                assert_eq!(
+                    sim.find(s).is_ok(),
+                    expect_visible,
+                    "{label}: Context menu hint {s:?} visibility mismatch"
+                );
+            }
+        }
+        let _ = app.update(Message::DismissOverlay);
+    };
+
+    check_surface_hints(&mut app, VP_DESKTOP, true, "desktop");
+    check_surface_hints(&mut app, VP_PHONE, false, "phone portrait");
+    check_surface_hints(&mut app, VP_LANDSCAPE, false, "phone landscape");
+
+    // Touch tablet (non-phone size, last_input_was_touch = true)
+    resize_app(&mut app, VP_TABLET);
+    let _ = app.update(Message::Document(DocumentSignal::TouchTapped {
+        pane_id: pid.0,
+        local_x: 100.0,
+        local_y: 80.0,
+        viewport_width: VP_TABLET.width,
+        tap_streak: 1,
+    }));
+    check_surface_hints(&mut app, VP_TABLET, false, "touch tablet");
 }

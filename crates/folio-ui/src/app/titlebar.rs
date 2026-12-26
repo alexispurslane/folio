@@ -15,11 +15,123 @@ use crate::workspace::{DropZone, PaneId};
 use crate::{icons, kit};
 use folio_core::KeyPrefix;
 use iced::widget::{
-    Id, button, column, container, mouse_area, row, scrollable, space, stack, text,
+    Id, button, column, container, mouse_area, row, space, stack, text,
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding, mouse, window};
 
 impl FolioApp {
+    /// Returns the solid background RGBA drawn behind safe-area insets, matching any active
+    /// overlay drawer or modal dim scrim so status bars and cutouts show no bright bands.
+    pub fn safe_area_background_rgba(&self) -> [f32; 4] {
+        let palette = self.active_theme().palette();
+        let resp = self.responsive_metrics();
+        if self.overlay.is_settings() && resp.settings_compact_nav() {
+            return palette.paper;
+        }
+        let mut color = lerp_rgba(
+            palette.paper,
+            palette.paper_recessed,
+            self.motion.workbench_sheet.value(),
+        );
+        let dark = kit::is_dark_palette(palette);
+        let drawer_alpha = self.active_overlay_sidebar_scrim_alpha(resp, dark);
+        if drawer_alpha > 0.0 {
+            color = crate::theme::composite_over([0.0, 0.0, 0.0, drawer_alpha], color);
+        }
+        let modal_alpha = self.active_modal_scrim_alpha(dark);
+        if modal_alpha > 0.0 {
+            color = crate::theme::composite_over([0.0, 0.0, 0.0, modal_alpha], color);
+        }
+        color
+    }
+
+    fn active_overlay_sidebar_scrim_alpha(
+        &self,
+        resp: crate::responsive::ResponsiveMetrics,
+        dark: bool,
+    ) -> f32 {
+        let panel_progress = |placement: SidebarPlacement, open: bool, anim: f32| {
+            (placement == SidebarPlacement::OverlaySheet && (open || anim > 0.01))
+                .then(|| anim.clamp(0.0, 1.0))
+        };
+        let left = panel_progress(
+            resp.left_sidebar_placement,
+            self.settings.panels.outline_open,
+            self.motion.left_sidebar.value(),
+        );
+        let right = panel_progress(
+            resp.right_sidebar_placement,
+            self.settings.panels.right_panel_open,
+            self.motion.right_sidebar.value(),
+        );
+        let progress = match (left, right) {
+            (None, None) => return 0.0,
+            (Some(l), None) => l,
+            (None, Some(r)) => r,
+            (Some(l), Some(r)) => match self.chrome.last_overlay_drawer_side {
+                crate::responsive::OverlayDrawerSide::Left => l,
+                crate::responsive::OverlayDrawerSide::Right => r,
+            },
+        };
+        (if dark { 0.42 } else { 0.24 }) * progress
+    }
+
+    fn active_modal_scrim_alpha(&self, dark: bool) -> f32 {
+        let t = self.motion.modal_appear.value().clamp(0.0, 1.0);
+        match &self.overlay {
+            super::ActiveOverlay::Settings { .. } => 0.22 * t,
+            super::ActiveOverlay::CommandPalette(_) => {
+                (if dark { 0.32 } else { 0.14 }) * t
+            }
+            super::ActiveOverlay::CitationEditor(_) | super::ActiveOverlay::EditEntity(_) => {
+                0.24 * t
+            }
+            super::ActiveOverlay::KillRingPicker(_)
+            | super::ActiveOverlay::ConfirmDeleteBlocks(_)
+            | super::ActiveOverlay::UnsavedChangesConfirm(_)
+            | super::ActiveOverlay::Publish(_)
+            | super::ActiveOverlay::SubstackWizard(_) => 0.28 * t,
+            super::ActiveOverlay::None
+            | super::ActiveOverlay::FileMenu(_)
+            | super::ActiveOverlay::SessionTimerPopover
+            | super::ActiveOverlay::UpdatePopover
+            | super::ActiveOverlay::ContextMenu(_)
+            | super::ActiveOverlay::InsertPicker(_)
+            | super::ActiveOverlay::BlockMenu(_)
+            | super::ActiveOverlay::BlockExportMenu(_)
+            | super::ActiveOverlay::Autocomplete(_)
+            | super::ActiveOverlay::UnicodePicker(_)
+            | super::ActiveOverlay::CommentEditor(_)
+            | super::ActiveOverlay::ConfirmConvertToMetadata(_)
+            | super::ActiveOverlay::SelectionLinkEditor { .. } => 0.0,
+        }
+    }
+
+    /// Returns the effective chrome opacity veil (`1.0` when the phone bottom bar is active).
+    pub fn chrome_veil(&self) -> f32 {
+        if self.responsive_metrics().uses_bottom_bar() {
+            1.0
+        } else {
+            self.motion.focus_veil.value()
+        }
+    }
+
+    /// Returns the muted icon color for disabled toolbar actions such as Undo/Redo, keeping
+    /// subtle legibility on dark and OLED Black backgrounds.
+    pub fn disabled_toolbar_icon_color(theme: crate::theme::PaperTheme, veil: f32) -> Color {
+        let alpha = match theme {
+            crate::theme::PaperTheme::OledBlack => 0.60,
+            crate::theme::PaperTheme::DarkInk => 0.50,
+            crate::theme::PaperTheme::PaperLight | crate::theme::PaperTheme::WarmSepia => 0.35,
+        };
+        kit::rgba_alpha(theme.palette().muted_ink, alpha * veil)
+    }
+
+    /// Single authority deciding whether desktop keyboard shortcut cues appear in chrome/menus.
+    pub(super) fn show_desktop_shortcut_hints(&self) -> bool {
+        !(self.responsive_metrics().uses_bottom_bar() || self.input.last_input_was_touch)
+    }
+
     pub fn view(&self) -> Element<'_, Message> {
         let base = self.view_base_shell();
 
@@ -132,15 +244,7 @@ impl FolioApp {
 
         let safe = self.chrome.safe_insets;
         let has_insets = safe != crate::platform::SafeInsets::default();
-        let safe_bg = has_insets.then(|| {
-            let palette = self.active_theme().palette();
-            let desk_bg = lerp_rgba(
-                palette.paper,
-                palette.paper_recessed,
-                self.motion.workbench_sheet.value(),
-            );
-            Background::Color(kit::rgba(desk_bg))
-        });
+        let safe_bg = has_insets.then(|| Background::Color(kit::rgba(self.safe_area_background_rgba())));
         let padded_root = container(layers)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -432,7 +536,7 @@ impl FolioApp {
                 .into();
         }
         let p = self.active_theme().palette();
-        let veil = self.motion.focus_veil.value();
+        let veil = self.chrome_veil();
         let icon_col = kit::rgba_alpha(p.muted_ink, veil);
         let max_icon = if self.chrome.window_maximized {
             icons::WIN_RESTORE_SVG
@@ -529,7 +633,7 @@ impl FolioApp {
         let compact = resp.is_compact_center_titlebar();
         let narrow_center = resp.is_narrow_center_titlebar();
         let icon_pad = titlebar_icon_pad(resp);
-        let veil = self.motion.focus_veil.value();
+        let veil = self.chrome_veil();
         let is_dragging = self.drag.is_tab();
         let spacing = if resp.window_size.width < 360.0 {
             1
@@ -666,10 +770,11 @@ impl FolioApp {
         icon_pad: [u16; 2],
     ) -> iced::widget::Row<'a, Message> {
         let (can_undo, can_redo) = self.active_undo_redo_availability();
+        let active_theme = self.active_theme();
         let undo_col = if can_undo {
             kit::rgba_alpha(p.ink, veil)
         } else {
-            kit::rgba_alpha(p.muted_ink, 0.35 * veil)
+            Self::disabled_toolbar_icon_color(active_theme, veil)
         };
         let mut undo_btn = button(icons::icon_svg(icons::UNDO_SVG, 15.0, undo_col))
             .padding(icon_pad)
@@ -682,7 +787,7 @@ impl FolioApp {
         let redo_col = if can_redo {
             kit::rgba_alpha(p.ink, veil)
         } else {
-            kit::rgba_alpha(p.muted_ink, 0.35 * veil)
+            Self::disabled_toolbar_icon_color(active_theme, veil)
         };
         let mut redo_btn = button(icons::icon_svg(icons::REDO_SVG, 15.0, redo_col))
             .padding(icon_pad)
@@ -823,7 +928,7 @@ impl FolioApp {
         is_focused: bool,
     ) -> Element<'a, Message> {
         let veil = if is_focused {
-            self.motion.focus_veil.value()
+            self.chrome_veil()
         } else {
             1.0
         };
@@ -842,11 +947,12 @@ impl FolioApp {
                 .height(Length::Fill)
                 .into()
         };
-        let tabs_scroller = scrollable(self.view_tab_pill_list(pane_id, tabs, active_tab, is_focused))
-            .direction(scrollable::Direction::Horizontal(
-                scrollable::Scrollbar::hidden(),
-            ))
-            .width(Length::Shrink);
+        let tabs_scroller = crate::kinetic_scrollable::horizontal_tab_scrollable(
+            self.view_tab_pill_list(pane_id, tabs, active_tab, is_focused),
+            Id::from(format!("pane-tab-scroller-{}", pane_id.0)),
+            active_tab,
+            tabs.len(),
+        );
         FittedTabStrip::new(
             tabs_scroller,
             self.view_new_tab_button(pane_id, veil),
@@ -858,17 +964,71 @@ impl FolioApp {
 
     pub(super) fn view_new_tab_button(&self, pane_id: PaneId, veil: f32) -> Element<'_, Message> {
         let p = self.active_theme().palette();
+        let pad = if self.responsive_metrics().uses_bottom_bar() {
+            [8, 5]
+        } else {
+            [6, 7]
+        };
         let plus_btn = button(icons::icon_svg(
             icons::PLUS_SVG,
             14.0,
             kit::rgba_alpha(p.muted_ink, veil),
         ))
-        .padding([6, 7])
+        .padding(pad)
         .style(move |_, status| kit::chrome_toggle_style(false, status, p))
         .on_press(Message::NewTabInPane(pane_id));
         container(plus_btn)
             .id(Id::from(format!("pane-new-tab-{}", pane_id.0)))
             .into()
+    }
+
+    fn phone_tab_title_max_width(&self, has_dot: bool) -> f32 {
+        let resp = self.responsive_metrics();
+        let compact = resp.is_compact_center_titlebar();
+        let narrow_center = resp.is_narrow_center_titlebar();
+        let icon_pad_h = f32::from(titlebar_icon_pad(resp)[1]) * 2.0;
+        let spacing = if resp.window_size.width < 360.0 {
+            1.0
+        } else if narrow_center {
+            2.0
+        } else if compact {
+            4.0
+        } else {
+            6.0
+        };
+        let side_pad = if resp.window_size.width < 360.0 {
+            8.0
+        } else if compact {
+            12.0
+        } else {
+            20.0
+        };
+        // Outline, File (icon + chevron), Undo, Redo, optional Command Palette, optional Publish,
+        // optional Workbench, Settings, Right panel, optional host-less Window Close, New-tab '+'.
+        let mut sibling_w = side_pad
+            + (16.0 + icon_pad_h) // outline
+            + (15.0 + 1.0 + 11.0 + icon_pad_h) // file icon + chevron
+            + (15.0 + icon_pad_h) * 2.0 // undo + redo
+            + (16.0 + icon_pad_h) * 2.0 // settings + right panel
+            + (14.0 + 10.0) // new-tab '+' button
+            + 4.0 // FittedTabStrip spacing before '+'
+            + spacing * 8.0;
+        if compact {
+            sibling_w += 16.0 + icon_pad_h + spacing;
+        }
+        if self.is_publish_available() {
+            sibling_w += (if compact { 15.0 + icon_pad_h } else { 64.0 }) + spacing;
+        }
+        if !narrow_center {
+            sibling_w += (if compact { 15.0 + icon_pad_h } else { 88.0 }) + spacing;
+        }
+        if !crate::platform::uses_host_chrome() {
+            sibling_w += 22.0 + spacing;
+        }
+        let scroller_w = (resp.window_size.width - sibling_w).max(52.0);
+        // Pill padding [5, 6] (12) + spacing (3) + close button (15) + optional dot (10).
+        let overhead = 30.0 + if has_dot { 10.0 } else { 0.0 };
+        (scroller_w - overhead).clamp(24.0, 96.0)
     }
 
     pub(super) fn view_tab_pill_list<'a>(
@@ -880,10 +1040,11 @@ impl FolioApp {
     ) -> Element<'a, Message> {
         let p = self.active_theme().palette();
         let veil = if is_focused {
-            self.motion.focus_veil.value()
+            self.chrome_veil()
         } else {
             1.0
         };
+        let compact_phone_tabs = is_focused && self.responsive_metrics().uses_bottom_bar();
         let is_dragging = self.drag.is_tab();
         let mut tab_row = row![].spacing(4).align_y(Alignment::Center);
 
@@ -906,25 +1067,41 @@ impl FolioApp {
                 10.5,
                 kit::rgba_alpha(p.muted_ink, if is_focused { 0.85 * veil } else { 0.55 }),
             );
-            let mut pill_content = row![
+            let save_dot = self.view_tab_save_dot(entry.tab_id, entry.save_state, veil);
+            let title_el: Element<'_, Message> = if compact_phone_tabs {
+                let max_w = self.phone_tab_title_max_width(save_dot.is_some());
+                container(EllipsizedText::new(entry.title.clone(), 11.5, text_col))
+                    .max_width(max_w)
+                    .into()
+            } else {
                 text(entry.title.clone())
                     .size(if is_focused { 12.0 } else { 11.5 })
                     .wrapping(text::Wrapping::None)
-                    .color(text_col),
-            ]
-            .spacing(5)
-            .align_y(Alignment::Center);
-            if let Some(dot) = self.view_tab_save_dot(entry.tab_id, entry.save_state, veil) {
+                    .color(text_col)
+                    .into()
+            };
+            let mut pill_content = row![title_el]
+                .spacing(if compact_phone_tabs { 3 } else { 5 })
+                .align_y(Alignment::Center);
+            if let Some(dot) = save_dot {
                 pill_content = pill_content.push(dot);
             }
-            pill_content = pill_content.push(
+            let close_btn = container(
                 button(close_icon)
-                    .padding([2, 3])
+                    .padding(if compact_phone_tabs { [2, 2] } else { [2, 3] })
                     .style(move |_, status| kit::menu_row_style(status, p))
                     .on_press(Message::CloseTab(pane_id, idx)),
-            );
+            )
+            .id(Id::from(format!("tab-close-{}-{idx}", pane_id.0)));
+            pill_content = pill_content.push(close_btn);
 
-            let pad = if is_focused { [4, 9] } else { [2, 6] };
+            let pad = if compact_phone_tabs {
+                [5, 6]
+            } else if is_focused {
+                [4, 9]
+            } else {
+                [2, 6]
+            };
             let pill = container(pill_content)
                 .id(Id::from(format!("tab-pill-{}-{idx}", pane_id.0)))
                 .padding(pad)
@@ -1033,7 +1210,7 @@ impl FolioApp {
 
     fn view_status_hud(&self, surface_bg: [f32; 4]) -> Element<'_, Message> {
         let p = self.active_theme().palette();
-        let veil = self.motion.focus_veil.value();
+        let veil = self.chrome_veil();
         let (words, paragraphs) = self
             .active_document()
             .map_or((0, 0), |d| (d.word_count, d.paragraph_count));

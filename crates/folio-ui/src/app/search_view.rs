@@ -201,10 +201,14 @@ impl FolioApp {
             None
         };
 
-        let map_hint = if is_replace && self.search.regex_mode {
-            "F3 / Shift+F3 · $1 / ${name}"
-        } else {
-            "F3 / Shift+F3"
+        let map_hint = match (
+            self.show_desktop_shortcut_hints(),
+            is_replace && self.search.regex_mode,
+        ) {
+            (true, true) => "F3 / Shift+F3 · $1 / ${name}",
+            (true, false) => "F3 / Shift+F3",
+            (false, true) => "$1 / ${name}",
+            (false, false) => "",
         };
 
         view_match_review_panel(MatchReviewPanelSpec {

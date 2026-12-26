@@ -2583,14 +2583,17 @@ fn execute_resize_window(
         "ResizeWindow must preserve focused pane"
     );
 
-    let safe_h = app.safe_insets().left + app.safe_insets().right;
-    let effective_w = (expected_w - safe_h).max(280.0);
-    let left_docked = if effective_w >= 760.0 && after.panels.outline_open {
+    let safe = app.safe_insets();
+    let effective_w = (expected_w - safe.horizontal_total()).max(280.0);
+    let effective_h = (expected_h - safe.vertical_total()).max(220.0);
+    let is_phone = effective_w < 480.0 || effective_h < 520.0;
+    let left_docked = if !is_phone && effective_w >= 760.0 && after.panels.outline_open {
         324.0
     } else {
         0.0
     };
-    let right_docked = if after.panels.right_panel_open
+    let right_docked = if !is_phone
+        && after.panels.right_panel_open
         && (effective_w >= 1040.0 || (effective_w >= 760.0 && !after.panels.outline_open))
     {
         340.0

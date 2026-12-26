@@ -109,6 +109,7 @@ impl FolioApp {
         let p = self.active_theme().palette();
         let mode = self.settings.keymap_mode;
         let focused_pane = self.workspace.focused_pane;
+        let show_shortcuts = !inline && self.show_desktop_shortcut_hints();
 
         let file_action = |icon_bytes: &'static [u8],
                            label: &'static str,
@@ -120,7 +121,7 @@ impl FolioApp {
                     id: None,
                     leading: Some(icons::icon_svg(icon_bytes, 14.0, kit::rgba(p.muted_ink)).into()),
                     label,
-                    trailing: if inline { "" } else { shortcut },
+                    trailing: if show_shortcuts { shortcut } else { "" },
                     text_color: None,
                     on_press: Some(msg),
                     on_hover: (!inline).then_some(Message::HoverFileMenuSubmenu(FileMenuSubmenu::None)),

@@ -83,28 +83,27 @@ impl ResponsiveMetrics {
     pub fn from_window(window_size: Size, left_open: bool, right_open: bool) -> Self {
         let clamped = clamp_window_size(window_size);
         let width = clamped.width;
+        let is_phone = width < 480.0 || clamped.height < 520.0;
 
-        let chrome_tier = if width >= 860.0 {
-            ChromeTier::Full
-        } else if width >= 560.0 {
-            ChromeTier::Medium
-        } else {
+        let chrome_tier = if is_phone || width < 560.0 {
             ChromeTier::Compact
+        } else if width >= 860.0 {
+            ChromeTier::Full
+        } else {
+            ChromeTier::Medium
         };
 
-        let (left_sidebar_placement, right_sidebar_placement) = if width >= 1040.0 {
-            (SidebarPlacement::Docked, SidebarPlacement::Docked)
-        } else if width >= 760.0 {
-            if left_open && right_open {
-                (SidebarPlacement::Docked, SidebarPlacement::OverlaySheet)
-            } else {
-                (SidebarPlacement::Docked, SidebarPlacement::Docked)
-            }
-        } else {
+        let (left_sidebar_placement, right_sidebar_placement) = if is_phone || width < 760.0 {
             (
                 SidebarPlacement::OverlaySheet,
                 SidebarPlacement::OverlaySheet,
             )
+        } else if width >= 1040.0 {
+            (SidebarPlacement::Docked, SidebarPlacement::Docked)
+        } else if left_open && right_open {
+            (SidebarPlacement::Docked, SidebarPlacement::OverlaySheet)
+        } else {
+            (SidebarPlacement::Docked, SidebarPlacement::Docked)
         };
 
         let overlay_sidebar_width = (width - 28.0).clamp(248.0, DOCKED_RIGHT_SIDEBAR_WIDTH_PX);
@@ -142,7 +141,7 @@ impl ResponsiveMetrics {
     /// `1280x800` with both sidebars open where `center_editor_width >= 616 px`).
     #[must_use]
     pub const fn is_compact_center_titlebar(&self) -> bool {
-        self.is_compact_width() || self.center_editor_width < 560.0
+        self.is_compact_width() || self.is_phone_layout() || self.center_editor_width < 560.0
     }
 
     /// Returns `true` when the center editor column (`center_editor_width`) is below `480 px`.

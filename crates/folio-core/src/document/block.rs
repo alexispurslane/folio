@@ -287,7 +287,7 @@ impl BlockType {
             Self::Heading6 => "H6",
             Self::BulletItem => "•",
             Self::NumberedItem => "1.",
-            Self::Quote => "❝",
+            Self::Quote => "“",
             Self::CalloutNote => "NOTE",
             Self::CalloutTip => "TIP",
             Self::CalloutImportant => "IMP",

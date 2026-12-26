@@ -977,13 +977,14 @@ impl FolioApp {
         cm: &'a ContextMenuState,
     ) -> Element<'a, Message> {
         let p = self.active_theme().palette();
+        let show_shortcuts = self.show_desktop_shortcut_hints();
         let menu_item = |label: &'static str, shortcut: &'static str, msg: Option<Message>| {
             kit::menu_action_row(
                 kit::MenuActionRowSpec {
                     id: None,
                     leading: None,
                     label,
-                    trailing: shortcut,
+                    trailing: if show_shortcuts { shortcut } else { "" },
                     text_color: None,
                     on_press: msg,
                     on_hover: None,
@@ -1117,7 +1118,7 @@ impl FolioApp {
         ]
         .spacing(8)
         .align_y(Alignment::Center);
-        if !resp.is_phone_width() {
+        if self.show_desktop_shortcut_hints() {
             header_row = header_row.push(
                 text("Tab / Enter to insert")
                     .size(10.0)
@@ -1307,10 +1308,10 @@ impl FolioApp {
             14
         };
         let list_h = (resp.window_size.height - 150.0).clamp(80.0, 280.0);
-        let heading = if resp.is_phone_width() {
-            "Emacs Kill Ring"
-        } else {
+        let heading = if self.show_desktop_shortcut_hints() {
             "Emacs Kill Ring (C-c y / M-y)"
+        } else {
+            "Emacs Kill Ring"
         };
 
         let modal = container(

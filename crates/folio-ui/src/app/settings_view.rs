@@ -11,7 +11,7 @@ use crate::theme::ThemePreference;
 use folio_cite::{BibliographyPlacement, CitationStyle};
 use folio_core::KeymapMode;
 use folio_typo::{AlignmentMode, ArticleFont, HeadingAlignment, RasterMode};
-use iced::widget::{Id, button, column, container, image, row, space, text};
+use iced::widget::{Id, button, column, container, image, row, space, stack, text};
 use iced::{Alignment, Element, Length, Padding, Task};
 use std::fmt;
 
@@ -349,24 +349,29 @@ impl FolioApp {
             )
             .id(Id::new(super::SETTINGS_BACK_BUTTON_ID));
 
-            let detail_header = container(
-                row![
-                    back_btn,
-                    space::horizontal(),
-                    text(page_title)
-                        .size(15.0)
-                        .font(kit::ui_font_semibold())
-                        .wrapping(text::Wrapping::None)
-                        .color(kit::rgba(p.ink)),
-                    space::horizontal(),
-                    close_btn,
-                ]
-                .align_y(Alignment::Center),
+            let title_layer = container(
+                text(page_title)
+                    .size(15.0)
+                    .font(kit::ui_font_semibold())
+                    .wrapping(text::Wrapping::None)
+                    .color(kit::rgba(p.ink)),
             )
-            .height(Length::Fixed(48.0))
             .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill);
+
+            let controls_layer = container(
+                row![back_btn, space::horizontal(), close_btn].align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
             .padding(Padding::from([0.0, 10.0]))
             .align_y(Alignment::Center);
+
+            let detail_header = container(stack![title_layer, controls_layer])
+                .height(Length::Fixed(48.0))
+                .width(Length::Fill);
 
             let page_body = self.view_settings_tab_body(self.chrome.settings_tab);
             let scroller = kinetic_scrollable(
@@ -982,12 +987,13 @@ impl FolioApp {
     fn view_settings_spellcheck_group(&self) -> Element<'_, Message> {
         let p = self.active_theme().palette();
         let custom_words = self.spelling.personal_dict.words().len();
-        let dict_note = if custom_words == 1 {
-            "1 custom word saved in dictionary.txt · F7 / Shift+F7 steps issues · Tab accepts inline suggestions".to_owned()
-        } else {
+        let word_suffix = if custom_words == 1 { "" } else { "s" };
+        let dict_note = if self.show_desktop_shortcut_hints() {
             format!(
-                "{custom_words} custom words saved in dictionary.txt · F7 / Shift+F7 steps issues · Tab accepts inline suggestions"
+                "{custom_words} custom word{word_suffix} saved in dictionary.txt · F7 / Shift+F7 steps issues · Tab accepts inline suggestions"
             )
+        } else {
+            format!("{custom_words} custom word{word_suffix} saved in dictionary.txt")
         };
         let threshold_label = if self.settings.ghost_min_chars == 1 {
             "1 char".to_owned()
