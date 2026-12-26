@@ -748,7 +748,7 @@ impl FolioApp {
                 p,
             ))
         };
-        let bubble_has_actions = self.uses_active_block_handle() || menu.opened_from_bubble;
+        let bubble_has_actions = self.uses_active_block_handle() || menu.origin.opened_from_bubble();
         if !bubble_has_actions {
             if !is_sole_metadata {
                 actions_col = push_action(
@@ -916,7 +916,7 @@ impl FolioApp {
     ) -> Element<'a, Message> {
         let p = self.settings.theme.palette();
         let (slot, _, _, _) = flag_menu_meta(sub_kind);
-        let bubble_has_actions = self.uses_active_block_handle() || menu.opened_from_bubble;
+        let bubble_has_actions = self.uses_active_block_handle() || menu.origin.opened_from_bubble();
         let is_sole_metadata =
             summary.selected_count == 1 && summary.uniform_type == Some(BlockType::DocumentMetadata);
         let top_actions_shift = if bubble_has_actions {

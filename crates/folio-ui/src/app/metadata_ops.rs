@@ -318,9 +318,16 @@ impl FolioApp {
                 } else {
                     vec![block_idx]
                 };
+                let target_rect = tab
+                    .visible_blocks
+                    .iter()
+                    .find(|br| br.block_idx == block_idx);
                 let (ax, ay) = if let Some((mx, my)) = block_menu_anchor {
+                    let center_x = target_rect.map_or(tab.canvas_origin_x + mx + 158.0, |br| {
+                        tab.canvas_origin_x + br.x + br.width * 0.5
+                    });
                     (
-                        tab.canvas_origin_x + mx,
+                        center_x,
                         if tab.last_pointer_window_y > 0.0 {
                             tab.last_pointer_window_y
                         } else {
@@ -329,10 +336,10 @@ impl FolioApp {
                     )
                 } else {
                     let caret = tab.current_caret_rect();
-                    (
-                        tab.canvas_origin_x + caret.x,
-                        tab.canvas_origin_y + caret.y + caret.height,
-                    )
+                    let center_x = target_rect.map_or(tab.canvas_origin_x + caret.x, |br| {
+                        tab.canvas_origin_x + br.x + br.width * 0.5
+                    });
+                    (center_x, tab.canvas_origin_y + caret.y + caret.height)
                 };
                 (targets, ax.max(24.0), ay.max(48.0))
             })

@@ -367,6 +367,33 @@ impl InsertPickerState {
     }
 }
 
+/// How `BlockMenu` was opened, which decides both whether a floating bubble already exposes
+/// Copy/Cut/Delete/Paste-below and whether dismissing the menu (or cancelling a child
+/// confirmation) should preserve a real user block selection or clear a temporary single-block
+/// menu highlight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BlockMenuOrigin {
+    /// Opened from a wide desktop gutter gripper on an unselected block (no floating bubble,
+    /// temporary single-block highlight created strictly while the menu is open).
+    DesktopGutter,
+    /// Opened from the focused single-block Bubble A gripper (Bubble A exposes Copy/Cut/Delete/
+    /// Paste-below, temporary single-block highlight created strictly while the menu is open).
+    ActiveBlockBubble,
+    /// Opened while a real user block selection (Bubble B) already included the target block
+    /// (Bubble B exposes Copy/Cut/Delete/Paste-below, and dismissing preserves the selection).
+    SelectedBlockBubble,
+}
+
+impl BlockMenuOrigin {
+    pub(super) const fn opened_from_bubble(self) -> bool {
+        matches!(self, Self::ActiveBlockBubble | Self::SelectedBlockBubble)
+    }
+
+    pub(super) const fn preserves_selection_on_dismiss(self) -> bool {
+        matches!(self, Self::SelectedBlockBubble)
+    }
+}
+
 /// Floating block action menu opened by clicking (without dragging) a block's left gripper.
 #[derive(Debug, Clone)]
 pub(super) struct BlockMenuState {
@@ -377,9 +404,7 @@ pub(super) struct BlockMenuState {
     pub(super) query: String,
     pub(super) selected: usize,
     pub(super) open_submenu: Option<folio_core::BlockFlagKind>,
-    /// `true` when `BlockMenu` opened while a floating block action bubble (`Bubble A` or
-    /// `Bubble B`) already exposed Copy/Cut/Delete/Paste-below for this pane.
-    pub(super) opened_from_bubble: bool,
+    pub(super) origin: BlockMenuOrigin,
 }
 
 /// Cursor-anchored destructive confirmation popup before erasing targeted block(s) into a

@@ -689,6 +689,27 @@ impl FolioApp {
         Task::none()
     }
 
+    /// Single authority deciding how `BlockMenu` was opened on `target_block` in `pane_id`
+    /// BEFORE any temporary single-block menu highlight is inserted.
+    pub(super) fn resolve_block_menu_origin(
+        &self,
+        pane_id: PaneId,
+        target_block: usize,
+    ) -> super::BlockMenuOrigin {
+        let already_selected = self
+            .workspace
+            .active_tab_of(pane_id)
+            .and_then(|e| self.tab_models.get(&e.tab_id))
+            .is_some_and(|t| t.selected_blocks.contains(&target_block));
+        if already_selected {
+            super::BlockMenuOrigin::SelectedBlockBubble
+        } else if self.uses_active_block_handle() {
+            super::BlockMenuOrigin::ActiveBlockBubble
+        } else {
+            super::BlockMenuOrigin::DesktopGutter
+        }
+    }
+
     fn toggle_shift_block_selection(
         &mut self,
         pane_id: PaneId,
@@ -696,10 +717,23 @@ impl FolioApp {
         anchor_x: f32,
         anchor_y: f32,
     ) {
-        let opened_from_bubble = self
-            .overlay
-            .as_block_menu()
-            .map_or_else(|| self.block_bubble_exposes_actions(pane_id), |m| m.opened_from_bubble);
+        let origin = self.overlay.as_block_menu().map_or_else(
+            || {
+                let already_has_selection = self
+                    .workspace
+                    .active_tab_of(pane_id)
+                    .and_then(|e| self.tab_models.get(&e.tab_id))
+                    .is_some_and(|t| !t.selected_blocks.is_empty());
+                if already_has_selection {
+                    super::BlockMenuOrigin::SelectedBlockBubble
+                } else if self.uses_active_block_handle() {
+                    super::BlockMenuOrigin::ActiveBlockBubble
+                } else {
+                    super::BlockMenuOrigin::DesktopGutter
+                }
+            },
+            |m| m.origin,
+        );
         let next_menu = {
             let Some(tab_id) = self.workspace.active_tab_of(pane_id).map(|e| e.tab_id) else {
                 return;
@@ -734,7 +768,7 @@ impl FolioApp {
                     query: String::new(),
                     selected: 0,
                     open_submenu: None,
-                    opened_from_bubble,
+                    origin,
                 }
             })
         };
@@ -863,11 +897,11 @@ impl FolioApp {
             }
         };
         if !drag.moved {
-            let opened_from_bubble = self.block_bubble_exposes_actions(drag.pane_id);
+            let origin = self.resolve_block_menu_origin(drag.pane_id, drag.from_block);
             if let Some(tab_id) = self.workspace.active_tab_of(drag.pane_id).map(|e| e.tab_id)
                 && let Some(tab) = self.tab_models.get_mut(&tab_id)
             {
-                if !tab.selected_blocks.contains(&drag.from_block) {
+                if !origin.preserves_selection_on_dismiss() {
                     tab.clear_block_selection();
                     tab.selected_blocks.insert(drag.from_block);
                 }
@@ -882,7 +916,7 @@ impl FolioApp {
                 query: String::new(),
                 selected,
                 open_submenu: None,
-                opened_from_bubble,
+                origin,
             }));
             return self.focus_popup_input_for_pointer(BLOCK_MENU_SEARCH_ID);
         }

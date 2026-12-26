@@ -453,7 +453,11 @@ impl FolioApp {
             ));
         }
         let hovered = HoveredBlock::new(br, cached_hb.insert_edge);
+        let bubble_c_open_for_pane = self
+            .active_window_selection_for_toolbar()
+            .is_some_and(|info| info.pane_id == pane_id);
         let insert_bar_visible = !self.block_bubble_exposes_actions(pane_id)
+            && !bubble_c_open_for_pane
             && match hovered.insert_edge {
                 BlockInsertEdge::Top => br.y >= 0.0,
                 BlockInsertEdge::Bottom => br.y + br.height >= 24.0,

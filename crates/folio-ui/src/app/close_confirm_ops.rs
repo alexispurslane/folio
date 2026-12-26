@@ -58,6 +58,7 @@ pub(crate) struct DeleteBlocksConfirmState {
     pub(super) block_idx: usize,
     pub(super) count: usize,
     pub(super) dont_ask_again: bool,
+    pub(super) preserve_selection_on_cancel: bool,
 }
 
 /// User action inside the unified `Save?` confirmation dialog.
@@ -91,23 +92,28 @@ impl FolioApp {
         if !self.settings.confirmations.confirm_block_delete {
             return self.execute_block_menu_delete(pane_id, block_idx);
         }
-        let count = self
+        let (count, has_selected_blocks) = self
             .workspace
             .active_tab_of(pane_id)
             .and_then(|e| self.tab_models.get(&e.tab_id))
-            .map_or(1, |t| {
+            .map_or((1, false), |t| {
                 if t.selected_blocks.is_empty() {
-                    1
+                    (1, false)
                 } else {
-                    t.selected_blocks.len()
+                    (t.selected_blocks.len(), true)
                 }
             });
+        let preserve_selection_on_cancel = match self.overlay.as_block_menu() {
+            Some(menu) => menu.origin.preserves_selection_on_dismiss(),
+            None => has_selected_blocks,
+        };
         self.open_overlay(ActiveOverlay::ConfirmDeleteBlocks(
             DeleteBlocksConfirmState {
                 pane_id,
                 block_idx,
                 count,
                 dont_ask_again: false,
+                preserve_selection_on_cancel,
             },
         ));
         Task::none()
@@ -136,7 +142,10 @@ impl FolioApp {
     }
 
     pub(super) fn handle_cancel_delete_blocks(&mut self) -> Task<Message> {
-        if self.overlay.take_confirm_delete_blocks().is_some() {
+        if let Some(state) = self.overlay.take_confirm_delete_blocks() {
+            if !state.preserve_selection_on_cancel {
+                self.clear_active_block_selection();
+            }
             self.sync_wordstar_rail_motion();
             return self.focus_editor();
         }

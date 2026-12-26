@@ -2227,3 +2227,247 @@ fn regression_desktop_hover_insert_bar_stays_suppressed_while_bubble_b_is_active
         );
     }
 }
+
+#[test]
+fn regression_desktop_gutter_delete_cancel_clears_temporary_highlight_and_keeps_block_menu_rows() {
+    use folio_ui::app::CONFIRM_DELETE_BLOCKS_CANCEL_ID;
+
+    let desktop = Size::new(1280.0, 800.0);
+    let (_dir, mut app) = boot_app_with_markdown("# Alpha\n\nSecond paragraph.\n\nThird paragraph.");
+    let _ = app.update(Message::WindowResized(desktop));
+    let _ = app.pump_focused_pane_frame(desktop.width, desktop.height);
+
+    // 1. Open BlockMenu from bare desktop gutter on unselected block 1 -> click Delete -> click Cancel.
+    open_block_menu(&mut app, 1);
+    assert_eq!(app.active_selected_block_count(), 1);
+    click_id_at_size(&mut app, desktop, BLOCK_MENU_DELETE_ID);
+    assert!(app.is_delete_blocks_confirm_open());
+
+    click_id_at_size(&mut app, desktop, CONFIRM_DELETE_BLOCKS_CANCEL_ID);
+    assert!(!app.is_delete_blocks_confirm_open());
+    assert_eq!(
+        app.active_selected_block_count(),
+        0,
+        "cancelling Delete opened from bare desktop gutter BlockMenu must clear temporary single-block highlight"
+    );
+    {
+        let mut sim = Simulator::with_size(iced::Settings::default(), desktop, app.view());
+        assert!(
+            sim.find(selector::id(MULTI_BLOCK_SELECTION_PILL_ID)).is_err(),
+            "Bubble B must NOT appear after cancelling Delete from bare desktop gutter BlockMenu"
+        );
+    }
+
+    // 2. Reopening BlockMenu from bare desktop gutter must still expose Copy, Cut, Delete (never shifted).
+    open_block_menu(&mut app, 1);
+    {
+        let mut sim = Simulator::with_size(iced::Settings::default(), desktop, app.view());
+        assert!(
+            sim.find(selector::id(BLOCK_MENU_COPY_ID)).is_ok(),
+            "reopened bare-gutter BlockMenu after Delete -> Cancel must still show Copy"
+        );
+        assert!(sim.find(selector::id(BLOCK_MENU_CUT_ID)).is_ok());
+        assert!(sim.find(selector::id(BLOCK_MENU_DELETE_ID)).is_ok());
+    }
+
+    // 3. Same guarantee when dismissing ConfirmDeleteBlocks with Escape (DismissOverlay).
+    click_id_at_size(&mut app, desktop, BLOCK_MENU_DELETE_ID);
+    assert!(app.is_delete_blocks_confirm_open());
+    let _ = app.update(Message::DismissOverlay);
+    assert!(!app.is_delete_blocks_confirm_open());
+    assert_eq!(
+        app.active_selected_block_count(),
+        0,
+        "Escape on ConfirmDeleteBlocks opened from bare desktop gutter BlockMenu must clear temporary highlight"
+    );
+}
+
+#[test]
+fn regression_bubble_b_preserves_selection_across_block_menu_escape_delete_cancel_and_copy() {
+    use folio_ui::app::CONFIRM_DELETE_BLOCKS_CANCEL_ID;
+
+    let desktop = Size::new(1280.0, 800.0);
+    let phone = Size::new(375.0, 812.0);
+    let (_dir, mut app) = boot_app_with_markdown("First block.\n\nSecond block.\n\nThird block.");
+    let _ = app.update(Message::WindowResized(desktop));
+    let _ = app.pump_focused_pane_frame(desktop.width, desktop.height);
+
+    // 1. Select blocks 0..=1 so Bubble B is active -> click Bubble B gripper -> Escape preserves {0, 1}.
+    drag_select_full_blocks(&mut app, desktop, 0, 1);
+    assert_eq!(app.active_selected_block_count(), 2);
+    click_id_at_size(&mut app, desktop, MULTI_BLOCK_GRIPPER_ID);
+    {
+        let mut sim = Simulator::with_size(iced::Settings::default(), desktop, app.view());
+        assert!(sim.find("2 blocks selected").is_ok());
+    }
+    let _ = app.update(Message::DismissOverlay);
+    assert_eq!(
+        app.active_selected_block_count(),
+        2,
+        "Escape on BlockMenu opened from Bubble B must preserve the user's selected_blocks"
+    );
+    {
+        let mut sim = Simulator::with_size(iced::Settings::default(), desktop, app.view());
+        assert!(
+            sim.find(selector::id(MULTI_BLOCK_SELECTION_PILL_ID)).is_ok(),
+            "Bubble B must remain mounted after Escape on its BlockMenu"
+        );
+    }
+
+    // 2. Bubble B -> Delete -> Cancel (and Escape) preserves {0, 1} and keeps Bubble B mounted.
+    click_id_at_size(&mut app, desktop, BLOCK_BUBBLE_DELETE_ID);
+    assert!(app.is_delete_blocks_confirm_open());
+    click_id_at_size(&mut app, desktop, CONFIRM_DELETE_BLOCKS_CANCEL_ID);
+    assert_eq!(
+        app.active_selected_block_count(),
+        2,
+        "Cancel on Delete dialog opened from Bubble B must preserve selected_blocks"
+    );
+    click_id_at_size(&mut app, desktop, BLOCK_BUBBLE_DELETE_ID);
+    let _ = app.update(Message::DismissOverlay);
+    assert_eq!(
+        app.active_selected_block_count(),
+        2,
+        "Escape on Delete dialog opened from Bubble B must preserve selected_blocks"
+    );
+
+    // 3. Bubble B -> Copy preserves {0, 1} and immediately shows badged Paste blocks below ('2') in place!
+    click_id_at_size(&mut app, desktop, BLOCK_BUBBLE_COPY_ID);
+    assert_eq!(app.clipboard_kind(), ClipboardKind::Blocks { count: 2 });
+    assert_eq!(
+        app.active_selected_block_count(),
+        2,
+        "clicking Copy on Bubble B must keep selected_blocks alive so Paste blocks below updates in place"
+    );
+    assert_bubble_b_homologous_order(
+        &app,
+        desktop,
+        BLOCK_BUBBLE_PASTE_BELOW_ID,
+        BLOCK_BUBBLE_PASTE_INLINE_ID,
+        Some("2"),
+    );
+
+    // 4. Mobile Bubble A -> gripper -> Escape STILL clears temporary single-block highlight so Bubble A returns.
+    let _ = app.update(Message::WindowResized(phone));
+    app.set_active_cursor_and_mark(DocPos::new(1, 0), None);
+    let _ = app.pump_focused_pane_frame(phone.width, phone.height);
+    assert_eq!(app.active_selected_block_count(), 0);
+    tap_id_touch(&mut app, phone, "block-drag-gripper");
+    assert_eq!(app.active_selected_block_count(), 1);
+    let _ = app.update(Message::DismissOverlay);
+    assert_eq!(
+        app.active_selected_block_count(),
+        0,
+        "Escape on BlockMenu opened from Bubble A must clear temporary highlight so Bubble A returns"
+    );
+    {
+        let mut sim = Simulator::with_size(iced::Settings::default(), phone, app.view());
+        assert!(sim.find(selector::id(ACTIVE_BLOCK_HANDLE_PILL_ID)).is_ok());
+        assert!(sim.find(selector::id(MULTI_BLOCK_SELECTION_PILL_ID)).is_err());
+    }
+}
+
+#[test]
+fn regression_convert_to_metadata_confirm_centers_over_target_block_column_on_desktop() {
+    use folio_ui::app::CONVERT_METADATA_CONFIRM_POPUP_ID;
+
+    let desktop = Size::new(1280.0, 800.0);
+    let (_dir, mut app) = boot_app_with_markdown("# Alpha\n\nTarget paragraph for metadata.");
+    let pane = app.inspect_ui_state().focused_pane;
+    let _ = app.update(Message::WindowResized(desktop));
+    let _ = app.pump_focused_pane_frame(desktop.width, desktop.height);
+
+    let br1 = app
+        .render_pane_frame(pane, desktop.width, desktop.height)
+        .expect("render pane frame")
+        .block_rects
+        .into_iter()
+        .find(|br| br.block_idx == 1)
+        .expect("block 1 visible");
+    let block_center_x = br1.x + br1.width * 0.5;
+
+    // Open BlockMenu from left-margin gutter on block 1 and request Turn into Metadata.
+    let _ = app.update(Message::BlockGripperPress(
+        pane,
+        1,
+        (br1.x - 4.0).max(44.0),
+        br1.grip_y,
+    ));
+    let _ = app.update(Message::BlockDragRelease);
+    let _ = app.update(Message::BlockMenuConvert(
+        pane,
+        1,
+        BlockType::DocumentMetadata,
+    ));
+    assert!(app.is_confirm_convert_to_metadata_open());
+
+    let mut sim = Simulator::with_size(iced::Settings::default(), desktop, app.view());
+    let popup = sim
+        .find(selector::id(CONVERT_METADATA_CONFIRM_POPUP_ID))
+        .expect("ConvertToMetadata confirm popup")
+        .bounds();
+    let popup_center_x = popup.x + popup.width * 0.5;
+    assert!(
+        (popup_center_x - block_center_x).abs() <= 40.0,
+        "ConvertToMetadata confirm popup center ({popup_center_x}) must align over target block center ({block_center_x}), not left margin (popup={popup:?}, br1={br1:?})"
+    );
+}
+
+#[test]
+fn regression_desktop_hover_insert_bar_stays_suppressed_while_bubble_c_is_active() {
+    let desktop = Size::new(1280.0, 800.0);
+    let (_dir, mut app) = boot_app_with_markdown("First paragraph with words.\n\nSecond block.");
+    let pane = app.inspect_ui_state().focused_pane;
+    let _ = app.update(Message::WindowResized(desktop));
+    let _ = app.pump_focused_pane_frame(desktop.width, desktop.height);
+
+    // Inline partial selection opens Bubble C on desktop.
+    app.set_active_cursor_and_mark(DocPos::new(0, 15), Some(DocPos::new(0, 6)));
+    let _ = app.pump_focused_pane_frame(desktop.width, desktop.height);
+    let br0 = app
+        .render_pane_frame(pane, desktop.width, desktop.height)
+        .expect("render pane frame")
+        .block_rects
+        .into_iter()
+        .find(|br| br.block_idx == 0)
+        .expect("block 0 visible");
+    let _ = app.update(Message::Document(folio_ui::DocumentSignal::HoverChanged {
+        pane_id: pane.0,
+        hovered: Some(folio_ui::HoveredBlock::new(
+            br0,
+            folio_ui::BlockInsertEdge::Bottom,
+        )),
+        pointer_window_y: br0.y + br0.height,
+    }));
+
+    {
+        let mut sim = Simulator::with_size(iced::Settings::default(), desktop, app.view());
+        assert!(
+            sim.find(selector::id(SELECTION_COPY_BUTTON_ID)).is_ok(),
+            "Bubble C must stay visible for desktop inline text selection"
+        );
+        assert!(
+            sim.find(selector::id(BLOCK_INSERT_BOTTOM_BUTTON_ID)).is_err(),
+            "desktop hover + insert bar must stay suppressed while Bubble C is open"
+        );
+    }
+
+    // Clear inline selection -> desktop hover + insert bar returns cleanly.
+    app.set_active_cursor_and_mark(DocPos::new(0, 6), None);
+    let _ = app.pump_focused_pane_frame(desktop.width, desktop.height);
+    let _ = app.update(Message::Document(folio_ui::DocumentSignal::HoverChanged {
+        pane_id: pane.0,
+        hovered: Some(folio_ui::HoveredBlock::new(
+            br0,
+            folio_ui::BlockInsertEdge::Bottom,
+        )),
+        pointer_window_y: br0.y + br0.height,
+    }));
+    {
+        let mut sim = Simulator::with_size(iced::Settings::default(), desktop, app.view());
+        assert!(
+            sim.find(selector::id(BLOCK_INSERT_BOTTOM_BUTTON_ID)).is_ok(),
+            "desktop hover + insert bar must reappear once Bubble C closes"
+        );
+    }
+}

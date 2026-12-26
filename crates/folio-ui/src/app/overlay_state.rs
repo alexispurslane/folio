@@ -642,14 +642,18 @@ impl FolioApp {
                 self.substack_ui.cancel_detect();
                 self.substack_ui.reset_connect_inputs();
             }
-            ActiveOverlay::BlockMenu(_)
-                if !matches!(
-                    self.overlay,
-                    ActiveOverlay::BlockMenu(_)
-                        | ActiveOverlay::ConfirmConvertToMetadata(_)
-                        | ActiveOverlay::ConfirmDeleteBlocks(_)
-                ) =>
+            ActiveOverlay::BlockMenu(menu)
+                if !menu.origin.preserves_selection_on_dismiss()
+                    && !matches!(
+                        self.overlay,
+                        ActiveOverlay::BlockMenu(_)
+                            | ActiveOverlay::ConfirmConvertToMetadata(_)
+                            | ActiveOverlay::ConfirmDeleteBlocks(_)
+                    ) =>
             {
+                self.clear_active_block_selection();
+            }
+            ActiveOverlay::ConfirmDeleteBlocks(state) if !state.preserve_selection_on_cancel => {
                 self.clear_active_block_selection();
             }
             ActiveOverlay::ConfirmConvertToMetadata(_) => {

@@ -595,10 +595,15 @@ impl FolioApp {
         pane_id: PaneId,
         block_idx: usize,
     ) -> Task<Message> {
+        let clear_temp_highlight = self
+            .overlay
+            .as_block_menu()
+            .is_some_and(|m| !m.origin.preserves_selection_on_dismiss());
         self.overlay.close_block_menu();
         let focus_task = self.focus_editor();
         let captured = self.capture_blocks_for_clipboard(pane_id, block_idx);
-        if let Some(tab_id) = self.workspace.active_tab_of(pane_id).map(|e| e.tab_id)
+        if clear_temp_highlight
+            && let Some(tab_id) = self.workspace.active_tab_of(pane_id).map(|e| e.tab_id)
             && let Some(tab) = self.tab_models.get_mut(&tab_id)
         {
             tab.clear_block_selection();
