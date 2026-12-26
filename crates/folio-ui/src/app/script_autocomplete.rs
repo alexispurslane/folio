@@ -740,7 +740,7 @@ impl FolioApp {
         ac: &'a AutocompleteState,
         candidates: &'a [ScriptAutocompleteCandidate],
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let mut list = autocomplete_header(ac, p);
 
         for (idx, cand) in candidates.iter().enumerate() {

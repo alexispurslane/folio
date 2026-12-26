@@ -26,6 +26,7 @@ use folio_ui::app::{
 use folio_ui::settings::{AppSettings, DocumentCitationSettings};
 use folio_ui::{
     FocusDimmingMode, PaletteCommandId, PaletteUsageEntry, PaneRect, PanelTarget, SplitAxis,
+    SystemAppearance,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;
@@ -2026,6 +2027,7 @@ pub struct ReferenceUiModel {
     pub focused_pane_id: usize,
 
     pub settings: AppSettings,
+    pub system_appearance: SystemAppearance,
     pub saved_workbench_panels: (bool, bool),
     pub disk_files: DiskFileMap,
     pub next_disk_rev: u64,
@@ -2518,6 +2520,7 @@ impl ReferenceUiModel {
             next_pane_id: 2,
             focused_pane_id: 1,
             settings,
+            system_appearance: SystemAppearance::Light,
             saved_workbench_panels: (true, true),
             disk_files,
             next_disk_rev,

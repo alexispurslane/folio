@@ -246,7 +246,7 @@ impl FolioApp {
         let AutocompletePayload::BlockTypes { candidates } = &ac.payload else {
             return iced::widget::space::horizontal().into();
         };
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let resp = self.responsive_metrics();
         let max_h = resp.clamp_popover_height(360.0, 48.0);
         let query_empty = matches!(

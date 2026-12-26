@@ -461,7 +461,7 @@ impl FolioApp {
     }
 
     pub(super) fn view_session_timer_popover(&self) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let snap = self.session_timer_snapshot();
 
         let header = row![
@@ -557,7 +557,7 @@ impl FolioApp {
         snap: &SessionTimerSnapshot,
         bar_w: f32,
     ) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let kind_switch = kit::segmented_control(
             [
                 SegmentOption {
@@ -649,7 +649,7 @@ impl FolioApp {
     }
 
     fn view_session_clock_section(&self, snap: &SessionTimerSnapshot) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let start_pause_label = if snap.is_ticking { "Pause" } else { "Start" };
         let clock_display = match snap.remaining_secs {
             Some(rem) => format!("Countdown · {}", format_session_clock(rem)),
@@ -763,7 +763,7 @@ pub(super) fn view_status_timer_trigger<'a>(
     app: &'a FolioApp,
     metrics: String,
 ) -> Element<'a, Message> {
-    let p = app.settings.theme.palette();
+    let p = app.active_theme().palette();
     let veil = app.motion.focus_veil.value();
     let active = app.overlay.is_session_timer_popover();
     let mut inner = row![

@@ -2391,6 +2391,10 @@ fn execute_chrome_and_relaunch_action(
             execute_resize_window(app, model, *width, *height);
         }
         UiAction::SetSafeInsets(insets) => execute_set_safe_insets(app, model, *insets),
+        UiAction::SetSystemAppearance {
+            appearance,
+            via_worker_event,
+        } => execute_set_system_appearance(app, model, *appearance, *via_worker_event),
         UiAction::ToggleWorkbench => {
             let _ = app.update(Message::ToggleWorkbench);
             model.toggle_workbench();
@@ -2663,6 +2667,52 @@ fn execute_set_safe_insets(
     assert_eq!(
         after.focused_pane, before.focused_pane,
         "PlatformSafeInsetsChanged must preserve focused pane"
+    );
+}
+
+fn execute_set_system_appearance(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    appearance: folio_ui::SystemAppearance,
+    via_worker_event: bool,
+) {
+    let before = app.inspect_ui_state();
+    let before_overlay = active_escape_overlay(app);
+    if via_worker_event {
+        let _ = app.update(Message::Worker(
+            folio_ui::app::WorkerEvent::PlatformSystemAppearanceChanged(appearance),
+        ));
+    } else {
+        let _ = app.update(Message::SystemAppearanceChanged(appearance));
+    }
+    model.system_appearance = appearance;
+
+    assert_eq!(
+        app.system_appearance(),
+        appearance,
+        "system appearance event must update app.system_appearance()"
+    );
+    assert_eq!(
+        app.settings.theme, before.persisted_settings.theme,
+        "OS appearance flip must never mutate persisted ThemePreference"
+    );
+    let after = app.inspect_ui_state();
+    assert_eq!(
+        after.panels, before.panels,
+        "OS appearance flip must preserve open/closed panel booleans"
+    );
+    assert_eq!(
+        after.overlays, before.overlays,
+        "OS appearance flip must preserve open overlay state"
+    );
+    assert_eq!(
+        active_escape_overlay(app),
+        before_overlay,
+        "OS appearance flip must not close open modals or popups"
+    );
+    assert_eq!(
+        after.focused_pane, before.focused_pane,
+        "OS appearance flip must preserve focused pane"
     );
 }
 

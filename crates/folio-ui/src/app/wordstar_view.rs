@@ -142,7 +142,7 @@ impl FolioApp {
 
         let mut layers: Vec<Element<'_, Message>> = Vec::with_capacity(7);
         let make_ctx = |has_sel: bool, reveal: f32| HudRenderContext {
-            palette: self.settings.theme.palette(),
+            palette: self.active_theme().palette(),
             select_mode: shift_held,
             has_selection: has_sel,
             selected_block_count: tab.selected_blocks.len(),

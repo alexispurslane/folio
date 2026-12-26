@@ -105,7 +105,7 @@ pub use search_worker::{
     BlockMatchRun, ReadyReplaceAllBatch, ReplaceAllRequest, SYNC_SEARCH_BLOCK_THRESHOLD,
     SearchRequest, SearchSnapshot, SearchSnapshotMeta, SearchWorker, SharedSearchCache,
 };
-pub use theme::{PaperTheme, ThemePalette};
+pub use theme::{PaperTheme, SystemAppearance, ThemePalette, ThemePreference};
 pub use transclusion_worker::{
     ParentTransclusionSlot, TransclusionDocRegistration, TransclusionSyncWorker,
     TransclusionWorker,

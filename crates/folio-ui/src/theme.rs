@@ -54,6 +54,116 @@ pub struct SemanticStatusColors {
     pub danger: [f32; 4],
 }
 
+/// OS or browser color-scheme appearance reported by Iced or a native mobile shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SystemAppearance {
+    #[default]
+    Light,
+    Dark,
+}
+
+impl SystemAppearance {
+    /// Converts Iced's reported system theme mode into a known appearance.
+    ///
+    /// Returns `None` for `iced::theme::Mode::None` so platforms without winit theme reporting
+    /// (such as Android and iOS) never overwrite a known native OS appearance.
+    #[must_use]
+    pub const fn from_iced_mode(mode: iced::theme::Mode) -> Option<Self> {
+        match mode {
+            iced::theme::Mode::Light => Some(Self::Light),
+            iced::theme::Mode::Dark => Some(Self::Dark),
+            iced::theme::Mode::None => None,
+        }
+    }
+
+    /// Returns `true` when the OS or browser requests a dark color scheme.
+    #[must_use]
+    pub const fn is_dark(self) -> bool {
+        matches!(self, Self::Dark)
+    }
+}
+
+/// User-selected theme preference persisted in `settings.json`.
+///
+/// The four fixed variants serialize identically to legacy `PaperTheme` names so existing
+/// `settings.json` files stay backward compatible, while fresh installs default to `SystemDark`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
+pub enum ThemePreference {
+    #[default]
+    SystemDark,
+    SystemOled,
+    PaperLight,
+    WarmSepia,
+    DarkInk,
+    OledBlack,
+}
+
+impl ThemePreference {
+    /// Returns all six theme choices in Settings dropdown display order.
+    #[must_use]
+    pub const fn all() -> [Self; 6] {
+        [
+            Self::SystemDark,
+            Self::SystemOled,
+            Self::PaperLight,
+            Self::WarmSepia,
+            Self::DarkInk,
+            Self::OledBlack,
+        ]
+    }
+
+    /// Returns the human-readable Settings dropdown label for `self`.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::SystemDark => "System (Light / Dark Ink)",
+            Self::SystemOled => "System (Light / OLED Black)",
+            Self::PaperLight => "Paper Light",
+            Self::WarmSepia => "Warm Sepia",
+            Self::DarkInk => "Dark Ink",
+            Self::OledBlack => "OLED Black",
+        }
+    }
+
+    /// Returns `true` when `self` tracks live OS or browser appearance changes.
+    #[must_use]
+    pub const fn follows_system(self) -> bool {
+        matches!(self, Self::SystemDark | Self::SystemOled)
+    }
+
+    /// Resolves `self` to a concrete [`PaperTheme`] for the given OS `system` appearance.
+    #[must_use]
+    pub const fn resolve(self, system: SystemAppearance) -> PaperTheme {
+        match self {
+            Self::SystemDark => match system {
+                SystemAppearance::Light => PaperTheme::PaperLight,
+                SystemAppearance::Dark => PaperTheme::DarkInk,
+            },
+            Self::SystemOled => match system {
+                SystemAppearance::Light => PaperTheme::PaperLight,
+                SystemAppearance::Dark => PaperTheme::OledBlack,
+            },
+            Self::PaperLight => PaperTheme::PaperLight,
+            Self::WarmSepia => PaperTheme::WarmSepia,
+            Self::DarkInk => PaperTheme::DarkInk,
+            Self::OledBlack => PaperTheme::OledBlack,
+        }
+    }
+}
+
+impl From<PaperTheme> for ThemePreference {
+    fn from(theme: PaperTheme) -> Self {
+        match theme {
+            PaperTheme::PaperLight => Self::PaperLight,
+            PaperTheme::WarmSepia => Self::WarmSepia,
+            PaperTheme::DarkInk => Self::DarkInk,
+            PaperTheme::OledBlack => Self::OledBlack,
+        }
+    }
+}
+
 /// Curated writing theme preset.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,

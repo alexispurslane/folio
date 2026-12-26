@@ -16,7 +16,7 @@ use iced::{Alignment, Element, Length, Padding};
 
 impl FolioApp {
     pub(super) fn view_file_menu(&self) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let resp = self.responsive_metrics();
         let inline = resp.inline_menu_submenus();
         let left_docked = resp.left_sidebar_placement == SidebarPlacement::Docked;
@@ -106,7 +106,7 @@ impl FolioApp {
         active_sub: FileMenuSubmenu,
         inline: bool,
     ) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let mode = self.settings.keymap_mode;
         let focused_pane = self.workspace.focused_pane;
 
@@ -215,7 +215,7 @@ impl FolioApp {
         menu_w: f32,
         max_menu_h: f32,
     ) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let heading = match sub {
             FileMenuSubmenu::None => "File",
             FileMenuSubmenu::Recent => "Open Recent",
@@ -258,7 +258,7 @@ impl FolioApp {
         sub_col: Element<'a, Message>,
         geom: (f32, f32, f32),
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let (ideal_w, top_offset, max_menu_h) = geom;
         let sub_max_h = (max_menu_h - top_offset).max(120.0);
         let sub_card = crate::motion_widgets::touch_opaque(
@@ -283,7 +283,7 @@ impl FolioApp {
     }
 
     fn build_file_menu_recent_items(&self) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let mut sub_col = column![].spacing(2);
         if self.settings.recent_files.is_empty() {
             sub_col = sub_col.push(
@@ -345,7 +345,7 @@ impl FolioApp {
         ext: &'static str,
         msg: Message,
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         button(
             row![
                 icons::icon_svg(icons::FILE_TEXT_SVG, 14.0, kit::rgba(p.muted_ink)),
@@ -374,7 +374,7 @@ impl FolioApp {
     }
 
     fn build_file_menu_export_items(&self) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         column![
             self.file_menu_format_row("Markdown", ".md", Message::ExportMarkdown),
             self.file_menu_format_row("BibTeX", ".bib", Message::ExportBibtex),

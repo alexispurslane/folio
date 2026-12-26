@@ -740,7 +740,7 @@ impl FolioApp {
         doc_id: DocId,
         rect: &VisibleMetadataRect,
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let target = MetadataCardTarget {
             pane_id,
             block_id: rect.block_id,

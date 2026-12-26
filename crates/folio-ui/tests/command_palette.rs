@@ -11,7 +11,8 @@ use folio_ui::app::{FolioBootConfig, Message, SearchPanelMode, SettingsTab};
 use folio_ui::{
     AppSettings, FolioApp, LeftDrawer, PALETTE_MAX_RESULTS, PaletteCommandId, PaletteContext,
     PaletteHotkey, PaletteMessage, PaletteNavKey, PaletteUsageEntry, PaneId, PanelTarget,
-    PaperTheme, PublishAvailability, RightDrawer, command_unavailable_reason,
+    PaperTheme, PublishAvailability, RightDrawer, SystemAppearance, ThemePreference,
+    command_unavailable_reason,
     rank_palette_commands, record_palette_usage,
 };
 use std::collections::BTreeMap;
@@ -546,7 +547,22 @@ fn command_palette_drives_editing_block_workspace_and_settings_commands_via_iced
     let _ = app.update(Message::Palette(PaletteMessage::Execute(
         PaletteCommandId::ThemeDarkInk,
     )));
-    assert_eq!(app.settings.theme, PaperTheme::DarkInk);
+    assert_eq!(app.settings.theme, ThemePreference::DarkInk);
+    assert_eq!(app.active_theme(), PaperTheme::DarkInk);
+
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::ThemeSystemOled,
+    )));
+    assert_eq!(app.settings.theme, ThemePreference::SystemOled);
+    assert_eq!(app.active_theme(), PaperTheme::PaperLight);
+    let _ = app.update(Message::SystemAppearanceChanged(SystemAppearance::Dark));
+    assert_eq!(app.active_theme(), PaperTheme::OledBlack);
+
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::ThemeSystemDark,
+    )));
+    assert_eq!(app.settings.theme, ThemePreference::SystemDark);
+    assert_eq!(app.active_theme(), PaperTheme::DarkInk);
 
     let _ = app.update(Message::Palette(PaletteMessage::Execute(
         PaletteCommandId::SettingsTypography,

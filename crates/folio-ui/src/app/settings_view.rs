@@ -7,7 +7,7 @@ use crate::kinetic_scrollable::kinetic_scrollable;
 use crate::kit;
 use crate::render_list::FocusDimmingMode;
 use crate::settings::AuthorField;
-use crate::theme::PaperTheme;
+use crate::theme::ThemePreference;
 use folio_cite::{BibliographyPlacement, CitationStyle};
 use folio_core::KeymapMode;
 use folio_typo::{AlignmentMode, ArticleFont, HeadingAlignment, RasterMode};
@@ -28,7 +28,7 @@ impl fmt::Display for FontChoice {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ThemeChoice(pub PaperTheme);
+pub struct ThemeChoice(pub ThemePreference);
 impl fmt::Display for ThemeChoice {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.0.display_name())
@@ -224,7 +224,7 @@ impl FolioApp {
     }
 
     pub(super) fn view_settings_popover(&self) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let resp = self.responsive_metrics();
         if resp.settings_compact_nav() {
             return self.view_settings_compact_fullscreen();
@@ -316,7 +316,7 @@ impl FolioApp {
     /// opens on a vertical category list matching desktop's rail, drills into the tapped
     /// category full-screen, and returns to the list via Back.
     fn view_settings_compact_fullscreen(&self) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let resp = self.responsive_metrics();
         let body_pad: [u16; 2] = if resp.is_phone_width() {
             [12, 12]
@@ -477,7 +477,7 @@ impl FolioApp {
     }
 
     fn view_settings_sidebar(&self) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let sidebar_header = container(
             text("Settings")
                 .size(14.5)
@@ -540,7 +540,7 @@ impl FolioApp {
     }
 
     fn view_settings_typography(&self) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
 
         let font_section = kit::topic_section("Font", self.view_typography_font_compound(), p);
         let rendering_section = kit::topic_section(
@@ -561,7 +561,7 @@ impl FolioApp {
     /// Placing the control strip at the top keeps the `-` / `+` buttons stationary under
     /// the pointer while the true-size specimen expands downward for larger point sizes.
     fn view_typography_font_compound(&self) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let resp = self.responsive_metrics();
         let preview_w = resp.font_preview_width_px() as f32;
         let stack_controls = self.settings_stack_rows();
@@ -663,7 +663,7 @@ impl FolioApp {
     }
 
     fn view_typography_rendering_group(&self) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let stacked = self.settings_stack_rows();
         let raster_modes = [
             RasterChoice(RasterMode::Grayscale),
@@ -723,15 +723,15 @@ impl FolioApp {
     }
 
     fn view_typography_page_group(&self) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let stacked = self.settings_stack_rows();
         let ctrl_w = if stacked {
             Length::Fill
         } else {
-            Length::Fixed(184.0)
+            Length::Fixed(240.0)
         };
 
-        let themes = PaperTheme::all().map(ThemeChoice);
+        let themes = ThemePreference::all().map(ThemeChoice);
         let theme_control = kit::with_id(
             "settings-theme",
             kit::dropdown(
@@ -795,7 +795,7 @@ impl FolioApp {
     }
 
     fn view_settings_writing(&self) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let stacked = self.settings_stack_rows();
         let focus_modes = [
             FocusDimmingChoice(FocusDimmingMode::Off),
@@ -914,7 +914,7 @@ impl FolioApp {
     }
 
     fn view_settings_keymap_group(&self) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let stacked = self.settings_stack_rows();
         let keymaps = [
             KeymapChoice(KeymapMode::Cua),
@@ -980,7 +980,7 @@ impl FolioApp {
     }
 
     fn view_settings_spellcheck_group(&self) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let custom_words = self.spelling.personal_dict.words().len();
         let dict_note = if custom_words == 1 {
             "1 custom word saved in dictionary.txt · F7 / Shift+F7 steps issues · Tab accepts inline suggestions".to_owned()
@@ -1040,7 +1040,7 @@ impl FolioApp {
     }
 
     fn view_settings_author<'a>(&'a self) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let stacked = self.settings_stack_rows();
         let profile = &self.settings.author;
         let field_row = |label: &'static str,
@@ -1109,7 +1109,7 @@ impl FolioApp {
     }
 
     fn view_settings_citations(&self) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let stacked = self.settings_stack_rows();
         let ctrl_w = if stacked {
             Length::Fill

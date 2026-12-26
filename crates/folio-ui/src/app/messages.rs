@@ -96,6 +96,7 @@ pub enum Message {
     // Typography, focus, and citation preferences
     SelectArticleFont(FontChoice),
     SelectTheme(ThemeChoice),
+    SystemAppearanceChanged(crate::theme::SystemAppearance),
     SelectDefaultCitationStyle(StyleChoice),
     SelectDefaultPlacement(BibliographyPlacement),
     SelectDocumentCitationStyle(StyleChoice),

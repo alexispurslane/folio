@@ -134,7 +134,7 @@ impl FolioApp {
         width: f32,
         is_overlay: bool,
     ) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let drawer = self.settings.left_drawer_tab;
         let spell_issue_count = if self.settings.spellcheck_enabled {
             self.services.spell_cache.doc_issues().len()
@@ -262,7 +262,7 @@ impl FolioApp {
         width: f32,
         is_overlay: bool,
     ) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let entity_badge_count = self
             .active_doc_id()
             .map_or(0, |doc_id| {
@@ -388,7 +388,7 @@ impl FolioApp {
     }
 
     fn view_document_citations_drawer(&self) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let Some(doc) = self.active_document() else {
             return text("No active document").size(12.0).into();
         };
@@ -514,7 +514,7 @@ impl FolioApp {
     }
 
     fn view_all_bookmarks_drawer(&self) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let snap = self.citations_ui.search_index.load();
         let total_synced = snap.len();
         let page_hits = self.citations_ui.bookmarks_page_hits.clone();
@@ -674,7 +674,7 @@ impl FolioApp {
     }
 
     fn view_outline_drawer(&self) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         if self.active_document().is_none() {
             return container(
                 text("No active document")
@@ -715,7 +715,7 @@ impl FolioApp {
         &'a self,
         focused: &DocSpellIssue,
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         if let SpellIssueKind::ScriptLint(lint) = focused.kind {
             let warn = p.callout_colors(CalloutKind::Warning);
             let top_row = row![
@@ -832,7 +832,7 @@ impl FolioApp {
     }
 
     fn view_spelling_drawer(&self) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let issues = self.services.spell_cache.doc_issues();
         let dict_loaded = !self.services.spell_dict.is_empty();
         let has_issues = !issues.is_empty();

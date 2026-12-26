@@ -635,7 +635,7 @@ impl FolioApp {
         rect: &VisibleVideoRect,
         loaded: &'a LoadedVideo,
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let session = self
             .media
             .video_players

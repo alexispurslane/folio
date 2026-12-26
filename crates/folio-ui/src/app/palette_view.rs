@@ -344,7 +344,7 @@ impl FolioApp {
         &'a self,
         palette: &'a CommandPaletteState,
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let resp = self.responsive_metrics();
         let phone = resp.is_phone_width();
         let ctx = self.palette_context();
@@ -473,7 +473,7 @@ impl FolioApp {
         hit: PaletteMatch,
         show_shortcut: bool,
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let dimmed = hit.unavailable_reason.is_some();
         let title_color = if dimmed { p.dimmed_ink } else { p.ink };
 

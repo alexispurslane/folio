@@ -1284,7 +1284,7 @@ impl FolioApp {
             viewport_height: viewport_h.max(1.0),
             scroll_y: tab.scroll_y,
             scale_factor: 1.0,
-            theme: self.settings.theme,
+            theme: self.active_theme(),
             surface: PaneSurface::Paper,
             typo: self.typo.clone(),
             raster_mode: self.settings.raster_mode,

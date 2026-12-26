@@ -45,7 +45,7 @@ fn responsive_integration_row<'a>(
 
 impl FolioApp {
     pub(super) fn view_settings_integrations(&self) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let mut rows = Vec::with_capacity(5);
         if self.supports_local_browser_archive_settings() {
             rows.push(self.view_settings_local_firefox_row(p));

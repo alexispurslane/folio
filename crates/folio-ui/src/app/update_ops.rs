@@ -693,7 +693,7 @@ impl FolioApp {
 
     /// Calm bottom-right anchored popover opened from the subtle status-bar update icon.
     pub(super) fn view_update_popover(&self) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let resp = self.responsive_metrics();
         let card_w = resp.clamp_popover_width(308.0);
         let bottom_pad = self.bottom_popover_clearance();
@@ -938,7 +938,7 @@ impl FolioApp {
 
     /// Dedicated `Settings > Updates` tab view.
     pub(super) fn view_settings_updates(&self) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let current_ver = self
             .app_update
             .config

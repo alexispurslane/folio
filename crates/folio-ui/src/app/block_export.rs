@@ -489,7 +489,7 @@ impl FolioApp {
         vp_h: f32,
         kind: BlockExportKind,
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         // When a Table block is in active raw-edit mode, shift the trigger left of the
         // upper-right "Table" badge so both labels remain legible with no overlap.
         let right_inset =
@@ -550,7 +550,7 @@ impl FolioApp {
         origin_x: f32,
         origin_y: f32,
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let menu_w = match menu.kind {
             BlockExportKind::Table => TABLE_DROPDOWN_W,
             BlockExportKind::Bibliography => BIB_DROPDOWN_W,

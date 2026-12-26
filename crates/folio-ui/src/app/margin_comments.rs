@@ -1200,7 +1200,7 @@ impl FolioApp {
         if anchors.is_empty() {
             return space::horizontal().width(0).height(0).into();
         }
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let mut stack = iced::widget::Stack::new();
         let mut next_min_y = 8.0_f32;
 
@@ -1288,7 +1288,7 @@ impl FolioApp {
         anchor_xy: (f32, f32),
         pane_bounds: iced::Rectangle,
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let vp_w = pane_bounds.width;
         let badge = (!chain_entries.is_empty()).then(|| {
             if chain_entries.len() == 1 {

@@ -3,7 +3,7 @@
 use crate::app::{LeftDrawer, RightDrawer};
 use crate::command_palette::PaletteUsageEntry;
 use crate::render_list::FocusDimmingMode;
-use crate::theme::PaperTheme;
+use crate::theme::ThemePreference;
 use folio_cite::{BibliographyPlacement, CitationStyle};
 use folio_core::KeymapMode;
 use folio_spell::{DEFAULT_GHOST_MIN_CHARS, MAX_GHOST_MIN_CHARS, MIN_GHOST_MIN_CHARS};
@@ -346,7 +346,7 @@ impl IntegrationSettings {
 pub struct AppSettings {
     #[serde(default = "default_version")]
     pub version: u32,
-    pub theme: PaperTheme,
+    pub theme: ThemePreference,
     pub article_font: ArticleFont,
     #[serde(default = "default_font_size_px")]
     pub font_size_px: f32,
@@ -425,7 +425,7 @@ impl Default for AppSettings {
         let typo = TypographyConfig::default();
         Self {
             version: SETTINGS_SCHEMA_VERSION,
-            theme: PaperTheme::default(),
+            theme: ThemePreference::default(),
             article_font: typo.article_font,
             font_size_px: typo.font_size_px,
             line_height_mult: typo.line_height_mult,

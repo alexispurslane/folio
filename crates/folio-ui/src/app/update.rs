@@ -9,7 +9,7 @@ use super::{
 use crate::doc_widget::LiveTabModel;
 use crate::render_list::FocusDimmingMode;
 use crate::settings::DocumentCitationSettings;
-use crate::theme::PaperTheme;
+use crate::theme::ThemePreference;
 use crate::workspace::{DocId, DropZone, TabId};
 use folio_core::{DocumentBuffer, KeymapMode};
 use folio_typo::ArticleFont;
@@ -146,7 +146,7 @@ impl FolioApp {
             | Message::OpenOrInsertDocumentMetadata => self.update_file_menu(message),
 
             Message::SelectArticleFont(_)
-            | Message::SelectTheme(_)
+            | Message::SelectTheme(_) | Message::SystemAppearanceChanged(_)
             | Message::SelectDefaultCitationStyle(_)
             | Message::SelectDefaultPlacement(_)
             | Message::SelectDocumentCitationStyle(_)
@@ -599,7 +599,7 @@ impl FolioApp {
             | WorkerEvent::PlatformBackPressed
             | WorkerEvent::PlatformUndo
             | WorkerEvent::PlatformRedo
-            | WorkerEvent::PlatformSafeInsetsChanged(_)
+            | WorkerEvent::PlatformSafeInsetsChanged(_) | WorkerEvent::PlatformSystemAppearanceChanged(_)
             | WorkerEvent::PlatformClipboardMetaChanged { .. }
             | WorkerEvent::ExternalBytesOpened { .. }) => self.handle_platform_worker_event(ev),
         }
@@ -831,7 +831,7 @@ impl FolioApp {
                     "settings_dark" => {
                         tasks.push(
                             self.dispatch_update(Message::SelectTheme(ThemeChoice(
-                                PaperTheme::DarkInk,
+                                ThemePreference::DarkInk,
                             ))),
                         );
                         tasks.push(self.dispatch_update(Message::SelectArticleFont(FontChoice(
@@ -1025,6 +1025,7 @@ impl FolioApp {
                 }
                 Task::none()
             }
+            Message::SystemAppearanceChanged(a) => self.handle_system_appearance_changed(a),
             Message::SelectDefaultCitationStyle(StyleChoice(style)) => {
                 self.settings.citation_style = style;
                 self.services

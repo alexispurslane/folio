@@ -335,7 +335,7 @@ impl FolioApp {
         picker: &'a UnicodePickerState,
         popup_w: f32,
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let emoji_family = self.resolved_emoji_family();
         let matches = &picker.cached_matches;
         let sel = if matches.is_empty() {
@@ -472,7 +472,7 @@ impl FolioApp {
         selected: bool,
         emoji_family: Option<&'static str>,
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let owned = glyph.to_owned();
         button(
             container(
@@ -505,7 +505,7 @@ impl FolioApp {
         label: &'static str,
         active: bool,
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         button(
             text(label)
                 .size(10.5)

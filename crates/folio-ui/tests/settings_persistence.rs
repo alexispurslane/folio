@@ -10,7 +10,7 @@ use folio_ui::settings::{
     MAX_RECENT_FILES, OpenTypeSettings, PanelSettings, SETTINGS_SCHEMA_VERSION,
     default_settings_path,
 };
-use folio_ui::{FocusDimmingMode, FolioApp, PaperTheme};
+use folio_ui::{FocusDimmingMode, FolioApp, PaperTheme, SystemAppearance, ThemePreference};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
@@ -35,7 +35,7 @@ fn settings_default_to_cua_keymap_and_spellcheck_enabled() {
     assert_eq!(s.keymap_mode, KeymapMode::Cua);
     assert!(s.spellcheck_enabled);
     assert_eq!(s.ghost_min_chars, 3);
-    assert_eq!(s.theme, PaperTheme::PaperLight);
+    assert_eq!(s.theme, ThemePreference::SystemDark);
     assert_eq!(s.article_font, ArticleFont::IaWriterQuattro);
     assert_eq!(s.alignment, AlignmentMode::Justified);
     assert_eq!(s.heading_alignment, HeadingAlignment::Left);
@@ -63,7 +63,7 @@ fn settings_round_trip_every_field_through_json_file_atomically() {
 
     let custom = AppSettings {
         version: SETTINGS_SCHEMA_VERSION,
-        theme: PaperTheme::DarkInk,
+        theme: ThemePreference::DarkInk,
         article_font: ArticleFont::StixTwoText,
         font_size_px: 21.0,
         line_height_mult: 1.8,
@@ -243,7 +243,7 @@ fn settings_load_recovers_missing_partial_and_corrupt_files_with_defaults() {
     let partial = dir.path().join("partial.json");
     fs::write(&partial, r#"{"theme":"WarmSepia","font_size_px":22.0}"#).expect("write partial");
     let loaded_partial = AppSettings::load_from_path(&partial);
-    assert_eq!(loaded_partial.theme, PaperTheme::WarmSepia);
+    assert_eq!(loaded_partial.theme, ThemePreference::WarmSepia);
     assert_eq!(loaded_partial.font_size_px, 22.0);
     assert_eq!(loaded_partial.heading_alignment, HeadingAlignment::Left);
     assert_eq!(loaded_partial.keymap_mode, KeymapMode::Cua);
@@ -265,7 +265,7 @@ fn settings_load_recovers_missing_partial_and_corrupt_files_with_defaults() {
     let loaded_unknown = AppSettings::load_from_path(&unknown_tabs);
     assert_eq!(
         loaded_unknown.theme,
-        PaperTheme::DarkInk,
+        ThemePreference::DarkInk,
         "unknown drawer tab values must not discard the rest of settings.json"
     );
     assert!(loaded_unknown.panels.outline_open);
@@ -629,7 +629,8 @@ fn settings_theme_dropdown_lists_themes_emits_message_and_persists() {
         enable_firefox_watcher: false,
         load_sync_creds: false,
     });
-    assert_eq!(app.settings.theme, PaperTheme::PaperLight);
+    assert_eq!(app.settings.theme, ThemePreference::SystemDark);
+    assert_eq!(app.active_theme(), PaperTheme::PaperLight);
 
     let _ = app.update(Message::ToggleSettings);
 
@@ -641,22 +642,63 @@ fn settings_theme_dropdown_lists_themes_emits_message_and_persists() {
         );
         sim.click(iced_test::selector::id("settings-theme"))
             .expect("theme dropdown trigger must exist");
+        assert!(sim.find("System (Light / Dark Ink)").is_ok());
+        assert!(sim.find("System (Light / OLED Black)").is_ok());
         assert!(sim.find("Paper Light").is_ok());
         assert!(sim.find("Warm Sepia").is_ok());
         assert!(sim.find("Dark Ink").is_ok());
+        assert!(sim.find("OLED Black").is_ok());
         sim.click("Warm Sepia")
             .expect("Warm Sepia option must exist");
         let msgs: Vec<Message> = sim.into_messages().collect();
         assert!(
-            msgs.iter()
-                .any(|m| matches!(m, Message::SelectTheme(ThemeChoice(PaperTheme::WarmSepia)))),
+            msgs.iter().any(|m| matches!(
+                m,
+                Message::SelectTheme(ThemeChoice(ThemePreference::WarmSepia))
+            )),
             "clicking Warm Sepia must emit SelectTheme(WarmSepia), got {msgs:?}"
         );
         for m in msgs {
             let _ = app.update(m);
         }
     }
-    assert_eq!(app.settings.theme, PaperTheme::WarmSepia);
+    assert_eq!(app.settings.theme, ThemePreference::WarmSepia);
+
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            iced::Size::new(1380.0, 900.0),
+            app.view(),
+        );
+        sim.click(iced_test::selector::id("settings-theme"))
+            .expect("theme dropdown trigger must exist");
+        sim.click("System (Light / OLED Black)")
+            .expect("System (Light / OLED Black) option must exist");
+        let msgs: Vec<Message> = sim.into_messages().collect();
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                Message::SelectTheme(ThemeChoice(ThemePreference::SystemOled))
+            )),
+            "clicking System (Light / OLED Black) must emit SelectTheme(SystemOled), got {msgs:?}"
+        );
+        for m in msgs {
+            let _ = app.update(m);
+        }
+    }
+    assert_eq!(app.settings.theme, ThemePreference::SystemOled);
+
+    let (relaunched_oled, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: fonts.clone(),
+        spell_dict: Arc::new(SpellDictionary::empty()),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![doc_path.clone()],
+        settings_path: Some(settings_path.clone()),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    assert_eq!(relaunched_oled.settings.theme, ThemePreference::SystemOled);
 
     {
         let mut sim = Simulator::with_size(
@@ -670,14 +712,14 @@ fn settings_theme_dropdown_lists_themes_emits_message_and_persists() {
         let msgs: Vec<Message> = sim.into_messages().collect();
         assert!(
             msgs.iter()
-                .any(|m| matches!(m, Message::SelectTheme(ThemeChoice(PaperTheme::DarkInk)))),
+                .any(|m| matches!(m, Message::SelectTheme(ThemeChoice(ThemePreference::DarkInk)))),
             "clicking Dark Ink must emit SelectTheme(DarkInk), got {msgs:?}"
         );
         for m in msgs {
             let _ = app.update(m);
         }
     }
-    assert_eq!(app.settings.theme, PaperTheme::DarkInk);
+    assert_eq!(app.settings.theme, ThemePreference::DarkInk);
 
     let (relaunched, _) = FolioApp::boot_with_config(FolioBootConfig {
         fonts,
@@ -689,7 +731,7 @@ fn settings_theme_dropdown_lists_themes_emits_message_and_persists() {
         enable_firefox_watcher: false,
         load_sync_creds: false,
     });
-    assert_eq!(relaunched.settings.theme, PaperTheme::DarkInk);
+    assert_eq!(relaunched.settings.theme, ThemePreference::DarkInk);
 }
 
 #[test]
@@ -970,8 +1012,10 @@ fn oled_black_theme_selectable_in_settings_has_pure_black_canvas_and_persists() 
             .expect("OLED Black option must appear in settings-theme");
         let msgs: Vec<Message> = sim.into_messages().collect();
         assert!(
-            msgs.iter()
-                .any(|m| matches!(m, Message::SelectTheme(ThemeChoice(PaperTheme::OledBlack)))),
+            msgs.iter().any(|m| matches!(
+                m,
+                Message::SelectTheme(ThemeChoice(ThemePreference::OledBlack))
+            )),
             "clicking OLED Black must emit SelectTheme(OledBlack), got {msgs:?}"
         );
         for m in msgs {
@@ -981,7 +1025,8 @@ fn oled_black_theme_selectable_in_settings_has_pure_black_canvas_and_persists() 
 
     // Then the theme is active, its canvas paper is true black (#000000), ink is high contrast,
     // and the choice persists across relaunch.
-    assert_eq!(app.settings.theme, PaperTheme::OledBlack);
+    assert_eq!(app.settings.theme, ThemePreference::OledBlack);
+    assert_eq!(app.active_theme(), PaperTheme::OledBlack);
     let pal = PaperTheme::OledBlack.palette();
     assert_eq!(pal.paper, [0.0, 0.0, 0.0, 1.0]);
     assert!(pal.ink[0] > 0.85 && pal.ink[1] > 0.85 && pal.ink[2] > 0.85);
@@ -997,7 +1042,7 @@ fn oled_black_theme_selectable_in_settings_has_pure_black_canvas_and_persists() 
         enable_firefox_watcher: false,
         load_sync_creds: false,
     });
-    assert_eq!(relaunched.settings.theme, PaperTheme::OledBlack);
+    assert_eq!(relaunched.settings.theme, ThemePreference::OledBlack);
 }
 
 #[test]
@@ -1413,4 +1458,91 @@ fn settings_files_without_hide_status_bar_in_focus_key_default_to_hiding_it() {
     let explicit = dir.path().join("explicit.json");
     fs::write(&explicit, r#"{"hide_status_bar_in_focus":false}"#).expect("write");
     assert!(!AppSettings::load_from_path(&explicit).focus_chrome.hide_status_bar_in_focus);
+}
+
+#[test]
+fn legacy_fixed_theme_json_deserializes_cleanly_and_stays_fixed_across_os_flips() {
+    let dir = tempdir().expect("tempdir");
+    let doc_path = dir.path().join("essay.md");
+    fs::write(&doc_path, "Legacy theme check.\n").expect("write essay");
+    let fonts = FontLibrary::load_default();
+
+    for (raw_name, expected_pref, expected_paper) in [
+        ("PaperLight", ThemePreference::PaperLight, PaperTheme::PaperLight),
+        ("WarmSepia", ThemePreference::WarmSepia, PaperTheme::WarmSepia),
+        ("DarkInk", ThemePreference::DarkInk, PaperTheme::DarkInk),
+        ("OledBlack", ThemePreference::OledBlack, PaperTheme::OledBlack),
+    ] {
+        let settings_path = dir.path().join(format!("{raw_name}.json"));
+        fs::write(&settings_path, format!(r#"{{"theme":"{raw_name}"}}"#)).expect("write legacy");
+        let (mut app, _) = FolioApp::boot_with_config(FolioBootConfig {
+            fonts: fonts.clone(),
+            spell_dict: Arc::new(SpellDictionary::empty()),
+            personal_dict: PersonalDictionary::default(),
+            cli_paths: vec![doc_path.clone()],
+            settings_path: Some(settings_path),
+            citations_db_path: None,
+            enable_firefox_watcher: false,
+            load_sync_creds: false,
+        });
+        assert_eq!(app.settings.theme, expected_pref);
+        assert_eq!(app.active_theme(), expected_paper);
+        let _ = app.update(Message::SystemAppearanceChanged(SystemAppearance::Dark));
+        assert_eq!(app.active_theme(), expected_paper);
+        let _ = app.update(Message::SystemAppearanceChanged(SystemAppearance::Light));
+        assert_eq!(app.active_theme(), expected_paper);
+    }
+}
+
+mod theme_preference_specs {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn independent_resolve(pref: ThemePreference, sys: SystemAppearance) -> PaperTheme {
+        match (pref, sys) {
+            (ThemePreference::SystemDark, SystemAppearance::Light) => PaperTheme::PaperLight,
+            (ThemePreference::SystemDark, SystemAppearance::Dark) => PaperTheme::DarkInk,
+            (ThemePreference::SystemOled, SystemAppearance::Light) => PaperTheme::PaperLight,
+            (ThemePreference::SystemOled, SystemAppearance::Dark) => PaperTheme::OledBlack,
+            (ThemePreference::PaperLight, _) => PaperTheme::PaperLight,
+            (ThemePreference::WarmSepia, _) => PaperTheme::WarmSepia,
+            (ThemePreference::DarkInk, _) => PaperTheme::DarkInk,
+            (ThemePreference::OledBlack, _) => PaperTheme::OledBlack,
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn pbt_theme_preference_resolve_and_serde_round_trip(
+            pref_idx in 0usize..6,
+            dark in any::<bool>(),
+            legacy_idx in 0usize..4,
+        ) {
+            let pref = ThemePreference::all()[pref_idx];
+            let appearance = if dark {
+                SystemAppearance::Dark
+            } else {
+                SystemAppearance::Light
+            };
+            prop_assert_eq!(pref.resolve(appearance), independent_resolve(pref, appearance));
+            prop_assert_eq!(
+                pref.follows_system(),
+                pref.resolve(SystemAppearance::Light) != pref.resolve(SystemAppearance::Dark)
+            );
+            let encoded = serde_json::to_string(&pref).expect("serialize ThemePreference");
+            let decoded: ThemePreference =
+                serde_json::from_str(&encoded).expect("deserialize ThemePreference");
+            prop_assert_eq!(decoded, pref);
+
+            let legacy_paper = PaperTheme::all()[legacy_idx];
+            let legacy_json = serde_json::to_string(&legacy_paper).expect("serialize PaperTheme");
+            let migrated: ThemePreference =
+                serde_json::from_str(&legacy_json).expect("deserialize legacy PaperTheme");
+            prop_assert_eq!(migrated, ThemePreference::from(legacy_paper));
+            prop_assert_eq!(migrated.resolve(SystemAppearance::Light), legacy_paper);
+            prop_assert_eq!(migrated.resolve(SystemAppearance::Dark), legacy_paper);
+        }
+    }
 }

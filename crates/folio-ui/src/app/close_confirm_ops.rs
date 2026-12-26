@@ -158,7 +158,7 @@ impl FolioApp {
         &'a self,
         state: &'a DeleteBlocksConfirmState,
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let heading = if state.count <= 1 {
             "Delete block?".to_owned()
         } else {
@@ -507,7 +507,7 @@ impl FolioApp {
         &'a self,
         state: &'a UnsavedChangesDialogState,
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let multi = state.docs.len() > 1;
         let single_name = state
             .docs

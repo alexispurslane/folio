@@ -10,7 +10,7 @@ use crate::doc_widget::{DocumentImeEvent, DocumentSignal, utf8_byte_to_utf16_off
 #[cfg(not(target_arch = "wasm32"))]
 use crate::platform::mobile_document_path;
 use crate::platform::{
-    notify_platform_theme, set_platform_has_back_target, set_platform_undo_state,
+    notify_platform_theme_pref, set_platform_has_back_target, set_platform_undo_state,
     wasm_vfs_document_path,
 };
 use crate::workspace::DocId;
@@ -94,6 +94,9 @@ impl FolioApp {
             WorkerEvent::PlatformUndo => self.handle_platform_undo(),
             WorkerEvent::PlatformRedo => self.handle_platform_redo(),
             WorkerEvent::PlatformSafeInsetsChanged(i) => self.handle_safe_insets_changed(i),
+            WorkerEvent::PlatformSystemAppearanceChanged(a) => {
+                self.handle_system_appearance_changed(a)
+            }
             WorkerEvent::PlatformClipboardMetaChanged {
                 has_text,
                 external_changed,
@@ -127,9 +130,28 @@ impl FolioApp {
         task
     }
 
-    /// Publishes the active theme background hex and darkness flag to the host shell.
+    /// Publishes the resolved active theme background hex, darkness flag, and system-following
+    /// state to the host shell.
     pub fn sync_platform_theme(&self) {
-        notify_platform_theme(self.settings.theme);
+        notify_platform_theme_pref(self.active_theme(), self.settings.theme.follows_system());
+    }
+
+    /// Single-owner handler for live OS or browser color-scheme appearance changes.
+    pub(super) fn handle_system_appearance_changed(
+        &mut self,
+        appearance: crate::theme::SystemAppearance,
+    ) -> Task<Message> {
+        let prev_theme = self.active_theme();
+        self.system_appearance = appearance;
+        if self.active_theme() != prev_theme {
+            self.sync_platform_theme();
+            if self.overlay.is_settings() {
+                self.ensure_font_preview_fresh();
+            } else {
+                self.media.font_preview_cache = None;
+            }
+        }
+        Task::none()
     }
 
     /// Translates and applies queued platform `SurroundingEdit` items into the active editor

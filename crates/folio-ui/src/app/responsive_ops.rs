@@ -313,7 +313,7 @@ impl FolioApp {
             (true, true) => self.chrome.last_overlay_drawer_side,
         };
 
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let dark = kit::is_dark_palette(p);
         let full_w = resp.overlay_sidebar_width;
         let progress = match side {

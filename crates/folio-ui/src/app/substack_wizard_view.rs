@@ -24,7 +24,7 @@ impl FolioApp {
         &'a self,
         state: &'a SubstackWizardState,
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let resp = self.responsive_metrics();
         let card_w = resp.clamp_popover_width(540.0);
         let pad = resp.modal_padding();

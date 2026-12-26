@@ -73,7 +73,8 @@ use folio_ui::kit::{
     BLOCK_BUBBLE_PASTE_BELOW_ID, BLOCK_BUBBLE_PASTE_INLINE_ID,
 };
 use folio_ui::{
-    BLOCK_INSERT_BOTTOM_BUTTON_ID, DocumentSignal, PaneId, PaneRect, PaperTheme, VisibleBlockRect,
+    BLOCK_INSERT_BOTTOM_BUTTON_ID, DocumentSignal, PaneId, PaneRect, PaperTheme,
+    SystemAppearance, ThemePreference, VisibleBlockRect,
     VisibleLinkRect,
 };
 use iced::{Event, Point, Rectangle, Settings as IcedSettings, Size, keyboard, mouse};
@@ -198,7 +199,7 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
             Just(SettingsTab::Updates),
         ]
         .prop_map(ViewInteraction::OpenSettingsAndClickNav),
-        1 => (0usize..9).prop_map(ViewInteraction::ClickTypographyControl),
+        1 => (0usize..11).prop_map(ViewInteraction::ClickTypographyControl),
         2 => (0usize..10).prop_map(ViewInteraction::ClickWritingControl),
         1 => arb_placement().prop_map(ViewInteraction::ClickCitationsDefaultPlacement),
         3 => (
@@ -1329,33 +1330,62 @@ fn click_stepper_right_through_view(app: &mut FolioApp, stepper_id: &str) {
 fn run_typography_control_choice(app: &mut FolioApp, step: usize, choice: usize) {
     open_settings_tab_via_ui(app, SettingsTab::Typography);
     let before = app.inspect_ui_state().persisted_settings;
-    match choice % 9 {
+    match choice % 11 {
         0 => {
             select_dropdown_option_through_view(
                 app,
                 "settings-theme",
                 "Paper Light",
-                app.settings.theme == PaperTheme::PaperLight,
+                app.settings.theme == ThemePreference::PaperLight,
             );
-            assert_eq!(app.settings.theme, PaperTheme::PaperLight);
+            assert_eq!(app.settings.theme, ThemePreference::PaperLight);
+            assert_eq!(app.active_theme(), PaperTheme::PaperLight);
         }
         1 => {
             select_dropdown_option_through_view(
                 app,
                 "settings-theme",
                 "Dark Ink",
-                app.settings.theme == PaperTheme::DarkInk,
+                app.settings.theme == ThemePreference::DarkInk,
             );
-            assert_eq!(app.settings.theme, PaperTheme::DarkInk);
+            assert_eq!(app.settings.theme, ThemePreference::DarkInk);
+            assert_eq!(app.active_theme(), PaperTheme::DarkInk);
         }
         6 => {
             select_dropdown_option_through_view(
                 app,
                 "settings-theme",
                 "OLED Black",
-                app.settings.theme == PaperTheme::OledBlack,
+                app.settings.theme == ThemePreference::OledBlack,
             );
-            assert_eq!(app.settings.theme, PaperTheme::OledBlack);
+            assert_eq!(app.settings.theme, ThemePreference::OledBlack);
+            assert_eq!(app.active_theme(), PaperTheme::OledBlack);
+        }
+        9 => {
+            select_dropdown_option_through_view(
+                app,
+                "settings-theme",
+                "System (Light / Dark Ink)",
+                app.settings.theme == ThemePreference::SystemDark,
+            );
+            assert_eq!(app.settings.theme, ThemePreference::SystemDark);
+            assert_eq!(
+                app.active_theme(),
+                app.settings.theme.resolve(app.system_appearance())
+            );
+        }
+        10 => {
+            select_dropdown_option_through_view(
+                app,
+                "settings-theme",
+                "System (Light / OLED Black)",
+                app.settings.theme == ThemePreference::SystemOled,
+            );
+            assert_eq!(app.settings.theme, ThemePreference::SystemOled);
+            assert_eq!(
+                app.active_theme(),
+                app.settings.theme.resolve(app.system_appearance())
+            );
         }
         7 => {
             let before_lh = app.settings.line_height_mult;
@@ -6532,4 +6562,71 @@ fn layer2_mobile_bottom_bar_undo_redo_and_mobile_integrations() {
         assert!(sim.find(iced_test::selector::id(SETTINGS_ATPROTO_SIGNIN_ID)).is_ok());
         assert!(sim.find(iced_test::selector::id(SETTINGS_SUBSTACK_CONNECT_ID)).is_ok());
     }
+}
+
+#[test]
+fn l2_settings_theme_dropdown_lists_all_six_options_and_follows_system_appearance() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (paths, _, _) = setup_fixtures(tmp.path(), false);
+    let mut app = boot_headless_app(
+        paths.settings_path.clone(),
+        paths.personal_dict_path.clone(),
+        paths.citations_db_path.clone(),
+        vec![paths.fixtures[0].clone()],
+    );
+
+    open_settings_tab_via_ui(&mut app, SettingsTab::Typography);
+    {
+        let mut sim = build_sim(&app);
+        let trigger = sim
+            .click(iced_test::selector::id("settings-theme"))
+            .expect("theme dropdown trigger must exist")
+            .bounds();
+        for label in [
+            "System (Light / Dark Ink)",
+            "System (Light / OLED Black)",
+            "Paper Light",
+            "Warm Sepia",
+            "Dark Ink",
+            "OLED Black",
+        ] {
+            let opt = sim
+                .find(DropdownOptionSelector::control(label, trigger))
+                .unwrap_or_else(|e| panic!("missing theme option {label:?}: {e:?}"));
+            assert!(
+                opt.width > 0.0 && opt.x >= 0.0 && opt.x + opt.width <= 1280.0,
+                "theme option {label:?} clipped outside viewport: {opt:?}"
+            );
+        }
+    }
+
+    select_dropdown_option_through_view(
+        &mut app,
+        "settings-theme",
+        "System (Light / OLED Black)",
+        false,
+    );
+    assert_eq!(app.settings.theme, ThemePreference::SystemOled);
+    assert_eq!(app.active_theme(), PaperTheme::PaperLight);
+
+    let _ = app.update(Message::SystemAppearanceChanged(SystemAppearance::Dark));
+    assert_eq!(app.settings.theme, ThemePreference::SystemOled);
+    assert_eq!(app.active_theme(), PaperTheme::OledBlack);
+    {
+        let mut sim = build_sim(&app);
+        assert!(sim.find("System (Light / OLED Black)").is_ok());
+    }
+
+    select_dropdown_option_through_view(
+        &mut app,
+        "settings-theme",
+        "System (Light / Dark Ink)",
+        false,
+    );
+    assert_eq!(app.settings.theme, ThemePreference::SystemDark);
+    assert_eq!(app.active_theme(), PaperTheme::DarkInk);
+
+    let _ = app.update(Message::SystemAppearanceChanged(SystemAppearance::Light));
+    assert_eq!(app.settings.theme, ThemePreference::SystemDark);
+    assert_eq!(app.active_theme(), PaperTheme::PaperLight);
 }

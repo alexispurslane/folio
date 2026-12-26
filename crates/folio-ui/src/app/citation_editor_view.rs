@@ -13,7 +13,7 @@ impl FolioApp {
         &'a self,
         ed: &'a CitationEditorState,
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let resp = self.responsive_metrics();
         let card_w = resp.clamp_popover_width(580.0);
         let pad = resp.modal_padding();
@@ -92,7 +92,7 @@ impl FolioApp {
         ed: &'a CitationEditorState,
         stacked: bool,
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let kinds = CitationKind::all();
 
         let title_field = kit::labeled_field(

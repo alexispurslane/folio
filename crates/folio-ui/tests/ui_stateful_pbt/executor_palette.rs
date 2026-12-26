@@ -14,7 +14,7 @@ use folio_ui::app::{
 };
 use folio_ui::{
     PALETTE_MAX_RESULTS, PaletteCommandId, PaletteContext, PaletteHotkey, PaletteMessage,
-    PaletteNavKey, PanelTarget, PaperTheme,
+    PaletteNavKey, PanelTarget, ThemePreference,
 };
 use iced::{Event, keyboard};
 
@@ -465,10 +465,12 @@ fn apply_settings_or_view_to_model(
         PaletteCommandId::PublishStandardSite => {
             assert!(app.is_publish_dialog_open());
         }
-        PaletteCommandId::ThemePaperLight => model.settings.theme = PaperTheme::PaperLight,
-        PaletteCommandId::ThemeWarmSepia => model.settings.theme = PaperTheme::WarmSepia,
-        PaletteCommandId::ThemeDarkInk => model.settings.theme = PaperTheme::DarkInk,
-        PaletteCommandId::ThemeOledBlack => model.settings.theme = PaperTheme::OledBlack,
+        PaletteCommandId::ThemeSystemDark => model.settings.theme = ThemePreference::SystemDark,
+        PaletteCommandId::ThemeSystemOled => model.settings.theme = ThemePreference::SystemOled,
+        PaletteCommandId::ThemePaperLight => model.settings.theme = ThemePreference::PaperLight,
+        PaletteCommandId::ThemeWarmSepia => model.settings.theme = ThemePreference::WarmSepia,
+        PaletteCommandId::ThemeDarkInk => model.settings.theme = ThemePreference::DarkInk,
+        PaletteCommandId::ThemeOledBlack => model.settings.theme = ThemePreference::OledBlack,
         PaletteCommandId::CycleFocusDimming => model.cycle_focus_dimming(),
         PaletteCommandId::ToggleTypewriterScroll => {
             model.settings.typewriter_scroll = !model.settings.typewriter_scroll;

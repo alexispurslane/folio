@@ -61,6 +61,7 @@ fn should_verify_render_cache(action: &UiAction, step_idx: usize, is_large_doc: 
                 | UiAction::TogglePageBreaks
                 | UiAction::ResizeWindow { .. }
                 | UiAction::SetSafeInsets(_)
+                | UiAction::SetSystemAppearance { .. }
         )
 }
 
@@ -379,7 +380,7 @@ fn iced_subscription_driver_exercises_typing_burst_zero_churn_and_staggered_dead
         vec![paths.fixtures[0].clone(), paths.fixtures[1].clone()],
     );
     sub_driver.sync(&app);
-    assert_eq!(sub_driver.active_subscription_count(), 3);
+    assert_eq!(sub_driver.active_subscription_count(), 4);
     assert_eq!(sub_driver.delivered_autosave_ticks(), 0);
     assert_eq!(sub_driver.delivered_autosave_completions(), 0);
 
@@ -389,7 +390,7 @@ fn iced_subscription_driver_exercises_typing_burst_zero_churn_and_staggered_dead
     let doc1 = app.inspect_ui_state().active_doc_id;
     app.type_in_block_at(1, 0, "first ");
     sub_driver.sync(&app);
-    assert_eq!(sub_driver.active_subscription_count(), 4);
+    assert_eq!(sub_driver.active_subscription_count(), 5);
     let spawns_after_first = sub_driver.spawned_count();
     let cancels_after_first = sub_driver.canceled_count();
 
@@ -421,7 +422,7 @@ fn iced_subscription_driver_exercises_typing_burst_zero_churn_and_staggered_dead
     assert_eq!(app.monotonic_clock_ms(), 1_200);
     assert_eq!(sub_driver.delivered_autosave_ticks(), 2);
     assert_eq!(sub_driver.delivered_autosave_completions(), 2);
-    assert_eq!(sub_driver.active_subscription_count(), 3);
+    assert_eq!(sub_driver.active_subscription_count(), 4);
     assert_eq!(app.active_doc_save_state(), TabSaveState::Autosaved);
     assert!(sub_driver.canceled_count() > cancels_after_first);
 }
@@ -466,7 +467,7 @@ fn iced_subscription_driver_retries_failing_autosave_with_backoff_and_recovers()
         app.earliest_autosave_deadline_ms(),
         Some(AUTOSAVE_FLUSH_DELAY_MS + AUTOSAVE_IO_BUDGET_MS)
     );
-    assert_eq!(sub_driver.active_subscription_count(), 4);
+    assert_eq!(sub_driver.active_subscription_count(), 5);
     let expected_file = app
         .autosave_dir()
         .join(autosave_filename_for_path(&paths.fixtures[0]));
@@ -499,7 +500,7 @@ fn iced_subscription_driver_retries_failing_autosave_with_backoff_and_recovers()
     assert_eq!(sub_driver.delivered_autosave_ticks(), 3);
     assert_eq!(sub_driver.delivered_autosave_completions(), 3);
     assert_eq!(app.earliest_autosave_deadline_ms(), None);
-    assert_eq!(sub_driver.active_subscription_count(), 3);
+    assert_eq!(sub_driver.active_subscription_count(), 4);
     let saved = std::fs::read_to_string(&expected_file).expect("recovered autosave exists");
     assert!(saved.contains("retry "));
 

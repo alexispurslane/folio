@@ -13,7 +13,9 @@ use folio_ui::app::{
     BlockExportKind, FileMenuSubmenu, LeftDrawer, RightDrawer, SearchPanelMode,
     SessionTargetKind, SettingsTab,
 };
-use folio_ui::{DropZone, FocusDimmingMode, PaletteCommandId, PaletteHotkey, PaperTheme};
+use folio_ui::{
+    DropZone, FocusDimmingMode, PaletteCommandId, PaletteHotkey, SystemAppearance, ThemePreference,
+};
 use proptest::prelude::*;
 
 #[derive(Debug, Clone, Copy)]
@@ -67,7 +69,7 @@ impl BlockOffsetPos {
 
 #[derive(Debug, Clone, Copy)]
 pub enum TypoMutation {
-    Theme(PaperTheme),
+    Theme(ThemePreference),
     Font(ArticleFont),
     Alignment(AlignmentMode),
     HeadingAlignment(HeadingAlignment),
@@ -262,6 +264,8 @@ pub const PALETTE_GENERAL_COMMANDS: &[PaletteCommandId] = &[
     PaletteCommandId::SettingsCitations,
     PaletteCommandId::SettingsIntegrations,
     PaletteCommandId::SettingsUpdates,
+    PaletteCommandId::ThemeSystemDark,
+    PaletteCommandId::ThemeSystemOled,
     PaletteCommandId::ThemePaperLight,
     PaletteCommandId::ThemeWarmSepia,
     PaletteCommandId::ThemeDarkInk,
@@ -751,6 +755,10 @@ pub enum UiAction {
         height: u16,
     },
     SetSafeInsets(folio_ui::SafeInsets),
+    SetSystemAppearance {
+        appearance: SystemAppearance,
+        via_worker_event: bool,
+    },
     ToggleWorkbench,
     ToggleOutline,
     SelectLeftDrawer(LeftDrawer),
@@ -927,10 +935,12 @@ fn arb_block_type() -> impl Strategy<Value = BlockType> {
 fn arb_typo_mutation() -> impl Strategy<Value = TypoMutation> {
     prop_oneof![
         prop_oneof![
-            Just(PaperTheme::PaperLight),
-            Just(PaperTheme::WarmSepia),
-            Just(PaperTheme::DarkInk),
-            Just(PaperTheme::OledBlack),
+            Just(ThemePreference::SystemDark),
+            Just(ThemePreference::SystemOled),
+            Just(ThemePreference::PaperLight),
+            Just(ThemePreference::WarmSepia),
+            Just(ThemePreference::DarkInk),
+            Just(ThemePreference::OledBlack),
         ]
         .prop_map(TypoMutation::Theme),
         prop_oneof![
@@ -1503,6 +1513,14 @@ fn arb_chrome_action() -> impl Strategy<Value = UiAction> {
                 ime_bottom,
             })
         }),
+        2 => (
+            prop_oneof![Just(SystemAppearance::Light), Just(SystemAppearance::Dark)],
+            any::<bool>(),
+        )
+            .prop_map(|(appearance, via_worker_event)| UiAction::SetSystemAppearance {
+                appearance,
+                via_worker_event,
+            }),
         2 => Just(UiAction::ToggleWorkbench),
         2 => Just(UiAction::ToggleOutline),
         3 => prop_oneof![

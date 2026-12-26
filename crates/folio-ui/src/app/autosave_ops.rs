@@ -1205,7 +1205,7 @@ impl FolioApp {
         save_state: TabSaveState,
         veil: f32,
     ) -> Option<Element<'_, Message>> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let (dot_id, dot_color) = match save_state {
             TabSaveState::Clean => return None,
             TabSaveState::Dirty => (tab_dirty_dot_id(tab_id), p.accent),

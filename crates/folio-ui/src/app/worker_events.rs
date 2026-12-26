@@ -118,6 +118,7 @@ pub enum WorkerEvent {
     PlatformUndo,
     PlatformRedo,
     PlatformSafeInsetsChanged(crate::platform::SafeInsets),
+    PlatformSystemAppearanceChanged(crate::theme::SystemAppearance),
     PlatformClipboardMetaChanged {
         has_text: bool,
         external_changed: bool,
@@ -232,6 +233,7 @@ struct CoalesceSlots {
     surrounding_edits_idx: Option<usize>,
     platform_back_idx: Option<usize>,
     safe_insets_idx: Option<usize>,
+    system_appearance_idx: Option<usize>,
     clipboard_meta_idx: Option<usize>,
 }
 
@@ -316,6 +318,15 @@ impl CoalesceSlots {
                         .push(Some(WorkerEvent::PlatformSafeInsetsChanged(insets)));
                 }
             }
+            WorkerEvent::PlatformSystemAppearanceChanged(appearance) => {
+                if let Some(idx) = self.system_appearance_idx {
+                    self.out[idx] = Some(WorkerEvent::PlatformSystemAppearanceChanged(appearance));
+                } else {
+                    self.system_appearance_idx = Some(self.out.len());
+                    self.out
+                        .push(Some(WorkerEvent::PlatformSystemAppearanceChanged(appearance)));
+                }
+            }
             WorkerEvent::PlatformClipboardMetaChanged {
                 has_text,
                 external_changed,
@@ -341,6 +352,7 @@ impl CoalesceSlots {
             ev @ (WorkerEvent::PlatformSurroundingEditsReady
             | WorkerEvent::PlatformBackPressed
             | WorkerEvent::PlatformSafeInsetsChanged(_)
+            | WorkerEvent::PlatformSystemAppearanceChanged(_)
             | WorkerEvent::PlatformClipboardMetaChanged { .. }) => self.push_platform_event(ev),
             WorkerEvent::PlatformUndo | WorkerEvent::PlatformRedo => self.out.push(Some(ev)),
             WorkerEvent::CitationsUpdated {

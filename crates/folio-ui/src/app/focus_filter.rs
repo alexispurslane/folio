@@ -695,7 +695,7 @@ impl FolioApp {
         if tab.focus_filter.is_none() {
             return None;
         }
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let filter = &tab.focus_filter;
         let cur_block = tab.session.cursor.block;
         let (total_turns, current_1based, count, unit) =

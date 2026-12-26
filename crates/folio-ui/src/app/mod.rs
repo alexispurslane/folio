@@ -515,6 +515,7 @@ pub struct FolioApp {
     pub services: Arc<SharedRenderServices>,
 
     pub settings: AppSettings,
+    pub(super) system_appearance: crate::theme::SystemAppearance,
     pub typo: TypographyConfig,
     pub(super) settings_path: Option<PathBuf>,
     pub(super) autosave_dir: PathBuf,
@@ -560,6 +561,18 @@ impl FolioApp {
     pub(super) fn sync_typography_from_settings(&mut self) {
         self.typo = self.settings.to_typography_config();
         debug_assert_eq!(self.typo, self.settings.to_typography_config());
+    }
+
+    /// Resolves the active concrete [`PaperTheme`] from the persisted preference and OS appearance.
+    #[must_use]
+    pub fn active_theme(&self) -> crate::theme::PaperTheme {
+        self.settings.theme.resolve(self.system_appearance)
+    }
+
+    /// Returns the latest OS or browser color-scheme appearance observed by `FolioApp`.
+    #[must_use]
+    pub fn system_appearance(&self) -> crate::theme::SystemAppearance {
+        self.system_appearance
     }
 
     /// Verifies core state invariants on `FolioApp` (invoked on boot, typography sync, and tests).
@@ -661,7 +674,7 @@ impl FolioApp {
         };
         let key = FontPreviewKey::from_state(
             &self.typo,
-            self.settings.theme,
+            self.active_theme(),
             viewport.width_logical,
             viewport.height_logical,
             viewport.scale_factor,
@@ -682,7 +695,7 @@ impl FolioApp {
             let (cached_key, handle, logical_h, _) = self.font_preview_lru.get_or_render(
                 &mut layout,
                 &self.typo,
-                self.settings.theme,
+                self.active_theme(),
                 viewport,
             );
             self.media.font_preview_cache = Some((cached_key, handle, logical_h));

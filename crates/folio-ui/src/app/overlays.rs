@@ -201,7 +201,7 @@ impl FolioApp {
         cit: &'a VisibleCitationRect,
         card_w: f32,
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let snap = self.citations_ui.search_index.load();
         let cite_out = self.services.citation_cache.doc_output(doc_id.0);
 
@@ -299,7 +299,7 @@ impl FolioApp {
     where
         F: Fn(BlockType) -> Message + Copy + 'a,
     {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let search = kit::text_field(
             spec.placeholder,
             spec.query,
@@ -345,7 +345,7 @@ impl FolioApp {
         picker: &'a InsertPickerState,
         picker_w: f32,
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let pane_id = picker.pane_id;
         let is_insert = picker.is_insert();
         let candidates = self.active_block_picker_candidates(pane_id, is_insert);
@@ -460,7 +460,7 @@ impl FolioApp {
         &'a self,
         state: &'a ConvertToMetadataConfirmState,
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let prompt = if state.targets.len() == 1 {
             "Erase block and turn into Metadata?".to_owned()
         } else {
@@ -621,7 +621,7 @@ impl FolioApp {
         menu: &'a BlockMenuState,
         summary: BlockMenuViewSummary,
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let resp = self.responsive_metrics();
         let BlockMenuViewSummary {
             selected_count,
@@ -724,7 +724,7 @@ impl FolioApp {
         is_sole_metadata: bool,
         inline_sub: bool,
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let flags = summary.flags;
         let clear_hover = (!inline_sub).then_some(Message::HoverBlockMenuSubmenu(None));
         let mut actions_col = column![].spacing(2);
@@ -856,7 +856,7 @@ impl FolioApp {
         sub_kind: BlockFlagKind,
         summary: &BlockMenuViewSummary,
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let pane_id = menu.pane_id;
         let block_idx = menu.block_idx;
         let flag = BlockFlags::from_kind(sub_kind);
@@ -914,7 +914,7 @@ impl FolioApp {
         sub_kind: BlockFlagKind,
         summary: BlockMenuViewSummary,
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let (slot, _, _, _) = flag_menu_meta(sub_kind);
         let bubble_has_actions = self.uses_active_block_handle() || menu.origin.opened_from_bubble();
         let is_sole_metadata =
@@ -976,7 +976,7 @@ impl FolioApp {
         &'a self,
         cm: &'a ContextMenuState,
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let menu_item = |label: &'static str, shortcut: &'static str, msg: Option<Message>| {
             kit::menu_action_row(
                 kit::MenuActionRowSpec {
@@ -1105,7 +1105,7 @@ impl FolioApp {
             super::AutocompleteTrigger::Citation { query, .. } => query.as_str(),
             _ => "",
         };
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let resp = self.responsive_metrics();
         let query_preview = truncate(query, if resp.is_phone_width() { 22 } else { 34 });
 
@@ -1202,7 +1202,7 @@ impl FolioApp {
         selected: bool,
         spec: AutocompleteRowSpec<'a>,
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let mut item_col = column![
             text(truncate(spec.title, 48))
                 .size(12.5)
@@ -1250,7 +1250,7 @@ impl FolioApp {
         &'a self,
         picker: &'a KillRingPickerState,
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let matches = self
             .workspace
             .active_tab_of(picker.pane_id)

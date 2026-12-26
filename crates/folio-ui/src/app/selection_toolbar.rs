@@ -203,7 +203,7 @@ impl FolioApp {
         &'a self,
         info: &MultiBlockPillInfo,
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let insert_at = info.last_block + 1;
         let (paste_footprint, paste_action) = super::clipboard_state::resolve_block_bubble_paste(
             self.clipboard.kind(),
@@ -731,7 +731,7 @@ impl FolioApp {
         &'a self,
         info: &ActiveSelectionInfo,
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let has_link = info.formats.link_url.is_some();
         let link_url = match &self.overlay {
             ActiveOverlay::SelectionLinkEditor { url } => Some(url.as_str()),

@@ -84,7 +84,7 @@ impl FolioApp {
         tabs: &'a [TabEntry],
         active_tab: usize,
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let is_focused = self.workspace.focused_pane == pane_id;
         let single_pane = self.workspace.is_single_pane();
         let hold_unfocused_header = self
@@ -347,7 +347,7 @@ impl FolioApp {
                 .flatten(),
             view: tab.view_snapshot(tab_id.0),
             services: Arc::clone(&self.services),
-            theme: self.settings.theme,
+            theme: self.active_theme(),
             typo: self.typo.clone(),
             raster_mode: self.settings.raster_mode,
             focus_dimming: self.settings.focus_dimming,
@@ -357,7 +357,7 @@ impl FolioApp {
                 pane_id.0,
                 is_focused,
                 self.workspace.is_single_pane(),
-                self.settings.theme.palette(),
+                self.active_theme().palette(),
             ),
             on_signal: Box::new(Message::Document),
         }
@@ -475,7 +475,7 @@ impl FolioApp {
         vp_h: f32,
         on_press: Message,
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let (rx, ry, rw) = anchor;
         let btn_x = (rx + rw - 118.0).max(rx + 6.0);
         let btn_y = (ry + 8.0).clamp(8.0, (vp_h - 36.0).max(8.0));
@@ -547,7 +547,7 @@ impl FolioApp {
         viewport: (f32, f32),
     ) -> Element<'a, Message> {
         let (vp_w, vp_h) = viewport;
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let label = if tr.target.trim().is_empty() {
             "Choose document…"
         } else {
@@ -620,7 +620,7 @@ impl FolioApp {
         pane_id: PaneId,
         hovered: HoveredBlock,
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let br = hovered.rect;
         let insert_at = hovered.insert_at();
         let (bar_y, bar_id) = if insert_at == 0 {
@@ -915,7 +915,7 @@ impl FolioApp {
                 self.input.shift_held,
             )
         })?;
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let grip_x = (br.x - 32.0).max(4.0);
         let grip_y = br.grip_y.max(4.0);
         let grip_icon = icons::icon_svg(
@@ -1031,7 +1031,7 @@ impl FolioApp {
                 .x
                 .min((comment_pill_x - 6.0 - pill_size.width).max(4.0));
         }
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let menu_x = pill_pos.x;
         let menu_y = pill_pos.y + pill_size.height + 6.0;
 
@@ -1064,7 +1064,7 @@ impl FolioApp {
     }
 
     fn view_split_drop_overlay(&self, pane_id: PaneId, visible: bool) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let make_zone = |zone: DropZone, label: &'static str, w: Length, h: Length| {
             let hovered = self.hover.drop == Some((pane_id, zone));
             let slug = match zone {

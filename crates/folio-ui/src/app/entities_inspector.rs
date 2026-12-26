@@ -899,7 +899,7 @@ impl FolioApp {
     }
 
     pub(super) fn view_entities_inspector_drawer(&self) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let Some(doc_id) = self.active_doc_id() else {
             return text("No active document")
                 .size(12.0)
@@ -953,7 +953,7 @@ impl FolioApp {
     }
 
     fn view_entity_filter_pills(&self) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let active = self.entities_inspector.filter;
         let top_row = kit::segmented_control(
             [
@@ -1011,7 +1011,7 @@ impl FolioApp {
     }
 
     fn view_entities_list(&self, entities: &[EntityStats]) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let filtered: Vec<&EntityStats> = entities
             .iter()
             .filter(|e| self.entities_inspector.filter.matches(e.category))
@@ -1109,7 +1109,7 @@ impl FolioApp {
     }
 
     fn view_entity_occurrences(&self, entity: &EntityStats) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let active_doc = self.active_doc_id();
         let cached_rows = self
             .entities_inspector
@@ -1174,7 +1174,7 @@ impl FolioApp {
         &'a self,
         ed: &'a EditEntityModalState,
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let title_str = if ed.old_canonical.is_some() {
             "Edit Entity"
         } else {
@@ -1320,7 +1320,7 @@ impl FolioApp {
         &'a self,
         ed: &'a EditEntityModalState,
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         if ed.prose_rows.is_empty() {
             return text("No plain-prose mentions found for opt-in rename.")
                 .size(11.5)

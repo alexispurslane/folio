@@ -6,7 +6,7 @@
 //! `folio-ui` stays free of scattered platform checks.
 
 use crate::app::WorkerEvent;
-use crate::theme::PaperTheme;
+use crate::theme::{PaperTheme, SystemAppearance};
 use iced::{Point, Rectangle, Size};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -117,6 +117,7 @@ pub trait PlatformHostCallbacks: Send + Sync {
     fn open_file_picker(&self, request_id: u64, accept: &str);
     fn save_file_bytes(&self, suggested_name: &str, mime_type: &str, bytes: &[u8]);
     fn set_theme(&self, hex_bg: &str, is_dark: bool);
+    fn set_theme_follows_system(&self, _follows_system: bool) {}
     fn set_back_target(&self, has_target: bool);
     fn set_undo_state(&self, _can_undo: bool, _can_redo: bool) {}
     fn open_url(&self, url: &str);
@@ -132,6 +133,7 @@ static MOBILE_APP_DIRS: OnceLock<Mutex<Option<MobileAppDirs>>> = OnceLock::new()
 static HOST_CALLBACKS: OnceLock<Mutex<Option<Arc<dyn PlatformHostCallbacks>>>> = OnceLock::new();
 static HAS_HOST_CALLBACKS: AtomicBool = AtomicBool::new(false);
 static HAS_BACK_TARGET: AtomicBool = AtomicBool::new(false);
+static SYSTEM_APPEARANCE_IS_DARK: AtomicBool = AtomicBool::new(false);
 static CAN_UNDO: AtomicBool = AtomicBool::new(false);
 static CAN_REDO: AtomicBool = AtomicBool::new(false);
 static NEXT_FILE_PICK_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
@@ -225,6 +227,7 @@ pub fn clear_host_callbacks() {
     }
     CAN_UNDO.store(false, Ordering::Release);
     CAN_REDO.store(false, Ordering::Release);
+    SYSTEM_APPEARANCE_IS_DARK.store(false, Ordering::Release);
     if let Ok(mut bridge) = host_event_bridge().lock() {
         bridge.worker_tx = None;
         bridge.pending.clear();
@@ -397,14 +400,42 @@ pub fn theme_background_spec(theme: PaperTheme) -> (String, bool) {
     (hex, palette.is_dark())
 }
 
-/// Publishes the active theme background color and darkness flag to the host shell.
-pub fn notify_platform_theme(theme: PaperTheme) {
-    let (hex, is_dark) = theme_background_spec(theme);
+/// Stores the latest known OS or browser color-scheme appearance without emitting an event.
+pub fn set_current_system_appearance(appearance: SystemAppearance) {
+    SYSTEM_APPEARANCE_IS_DARK.store(appearance.is_dark(), Ordering::Release);
+}
+
+/// Returns the latest known OS or browser color-scheme appearance.
+#[must_use]
+pub fn current_system_appearance() -> SystemAppearance {
+    if SYSTEM_APPEARANCE_IS_DARK.load(Ordering::Acquire) {
+        SystemAppearance::Dark
+    } else {
+        SystemAppearance::Light
+    }
+}
+
+/// Updates the stored OS color-scheme appearance and dispatches a host worker event into `FolioApp`.
+pub fn deliver_system_appearance(appearance: SystemAppearance) {
+    set_current_system_appearance(appearance);
+    dispatch_host_worker_event(WorkerEvent::PlatformSystemAppearanceChanged(appearance));
+}
+
+/// Publishes the active theme background color, darkness flag, and system-following flag to the
+/// host shell.
+pub fn notify_platform_theme_pref(resolved: PaperTheme, follows_system: bool) {
+    let (hex, is_dark) = theme_background_spec(resolved);
     if let Some(cb) = active_host_callbacks() {
         cb.set_theme(&hex, is_dark);
+        cb.set_theme_follows_system(follows_system);
     }
     #[cfg(target_arch = "wasm32")]
     wasm_bridge::notify_theme_background(&hex, is_dark);
+}
+
+/// Publishes the active theme background color and darkness flag to the host shell.
+pub fn notify_platform_theme(theme: PaperTheme) {
+    notify_platform_theme_pref(theme, false);
 }
 
 /// Updates the host shell's synchronous Back-target mirror so Android's Back handler can decide

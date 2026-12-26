@@ -414,7 +414,7 @@ impl FolioApp {
         let canon = canonical_transclusion_key(path);
         let conflict = self.external_disk_conflicts.get(&canon)?;
         let is_primary_pane = self.is_height_authority_pane(pane_id, doc_id);
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let status_colors = p.semantic_status_colors();
 
         let banner_id = if is_primary_pane {
@@ -568,7 +568,7 @@ impl FolioApp {
         let conflict = self.external_disk_conflicts.get(&canon)?;
 
         let (vp_w, vp_h) = viewport;
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let status_colors = p.semantic_status_colors();
         let max_chip_w = (vp_w - 16.0).clamp(180.0, 320.0);
         let banner_x = (tr.x + 8.0).clamp(8.0, (vp_w - max_chip_w - 8.0).max(8.0));

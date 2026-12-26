@@ -2908,10 +2908,10 @@ fn assert_single_authority_settings_values(
     use folio_cite::{BibliographyPlacement, CitationStyle};
     use folio_core::KeymapMode;
     use folio_typo::{ArticleFont, RasterMode};
-    use folio_ui::{FocusDimmingMode, LeftDrawer, PaperTheme, RightDrawer};
+    use folio_ui::{FocusDimmingMode, LeftDrawer, RightDrawer, ThemePreference};
 
     assert_eq!(app.settings.article_font, ArticleFont::StixTwoText);
-    assert_eq!(app.settings.theme, PaperTheme::WarmSepia);
+    assert_eq!(app.settings.theme, ThemePreference::WarmSepia);
     assert_eq!(app.settings.raster_mode, RasterMode::Grayscale);
     assert_eq!(app.settings.focus_dimming, FocusDimmingMode::Sentence);
     assert!(app.settings.typewriter_scroll);
@@ -2939,7 +2939,7 @@ fn single_authority_settings_and_typo_sync_round_trip_without_drift() {
         ThemeChoice,
     };
     use folio_ui::settings::{AppSettings, AuthorField};
-    use folio_ui::{FocusDimmingMode, LeftDrawer, PaperTheme, RightDrawer};
+    use folio_ui::{FocusDimmingMode, LeftDrawer, RightDrawer, ThemePreference};
 
     let tmp = TempDir::new().expect("tempdir");
     let settings_path = tmp.path().join("settings.json");
@@ -2962,7 +2962,7 @@ fn single_authority_settings_and_typo_sync_round_trip_without_drift() {
         Message::SetLigatures(false),
         Message::SetHyphenation(false),
         Message::SetHangingPunctuation(false),
-        Message::SelectTheme(ThemeChoice(PaperTheme::WarmSepia)),
+        Message::SelectTheme(ThemeChoice(ThemePreference::WarmSepia)),
         Message::SetRasterMode(RasterChoice(RasterMode::Grayscale)),
         Message::SetFocusDimming(FocusDimmingChoice(FocusDimmingMode::Sentence)),
         Message::SetTypewriter(true),
@@ -6236,7 +6236,7 @@ fn tiny_skia_fallback_renders_visible_document_ink_and_updates_on_typing() {
 
     // Switching to Dark Ink must repaint full-pane margins (verifies `fill_quad` bounds).
     let _ = app.update(Message::SelectTheme(folio_ui::app::ThemeChoice(
-        folio_ui::PaperTheme::DarkInk,
+        folio_ui::ThemePreference::DarkInk,
     )));
     let dark_base = tmp.path().join("canvas_dark.png");
     {

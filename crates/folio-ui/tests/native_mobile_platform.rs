@@ -14,12 +14,13 @@ use folio_ui::app::{
 };
 use folio_ui::platform::{
     MobileAppDirs, PlatformHostCallbacks, SafeInsets, attach_host_worker_sender,
-    clear_host_callbacks, clear_mobile_app_dirs, default_cache_dir, default_config_dir,
-    default_data_dir, default_documents_dir, deliver_clipboard_meta_changed, deliver_redo_request,
-    deliver_undo_request, platform_undo_state, set_host_callbacks, set_mobile_app_dirs,
+    clear_host_callbacks, clear_mobile_app_dirs, current_system_appearance, default_cache_dir,
+    default_config_dir, default_data_dir, default_documents_dir, deliver_clipboard_meta_changed,
+    deliver_redo_request, deliver_system_appearance, deliver_undo_request, platform_undo_state,
+    set_current_system_appearance, set_host_callbacks, set_mobile_app_dirs,
     surrounding_snapshot_json, uses_host_file_picker, uses_virtual_ime,
 };
-use folio_ui::{FolioApp, PaperTheme};
+use folio_ui::{FolioApp, PaperTheme, SystemAppearance, ThemePreference};
 use iced::Size;
 use iced_wgpu::wgpu;
 use iced_wgpu::window::ordered_backend_candidates;
@@ -147,6 +148,7 @@ struct RecordingHostCallbacks {
     open_requests: Mutex<Vec<(u64, String)>>,
     saved_files: Mutex<Vec<(String, String, Vec<u8>)>>,
     themes: Mutex<Vec<(String, bool)>>,
+    follows_system: Mutex<Vec<bool>>,
     back_targets: Mutex<Vec<bool>>,
     undo_states: Mutex<Vec<(bool, bool)>>,
     opened_urls: Mutex<Vec<String>>,
@@ -172,6 +174,13 @@ impl PlatformHostCallbacks for RecordingHostCallbacks {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push((hex_bg.to_owned(), is_dark));
+    }
+
+    fn set_theme_follows_system(&self, follows_system: bool) {
+        self.follows_system
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(follows_system);
     }
 
     fn set_back_target(&self, has_target: bool) {
@@ -524,11 +533,12 @@ fn mobile_posix_app_dirs_and_host_file_picker_open_and_save_on_real_disk() {
     assert!(String::from_utf8_lossy(&saved[1].2).contains("Field Notes"));
 
     // And changing theme notifies the host status-bar callback
-    let _ = app.update(Message::SelectTheme(ThemeChoice(PaperTheme::OledBlack)));
+    let _ = app.update(Message::SelectTheme(ThemeChoice(ThemePreference::OledBlack)));
     assert_eq!(
         host.themes.lock().unwrap().last().cloned(),
         Some(("#000000".to_owned(), true))
     );
+    assert_eq!(host.follows_system.lock().unwrap().last().copied(), Some(false));
 }
 
 // --- Level 2 Stateless Property-Based Tests ---
@@ -1173,4 +1183,97 @@ fn platform_undo_redo_events_execute_when_editor_active_block_on_modal_and_sync_
     let _ = app.drain_worker_events_sync();
     assert_eq!(app.inspect_ui_state().active_doc_blocks.len(), 2);
     assert_eq!(platform_undo_state(), (true, true));
+}
+
+#[test]
+fn live_system_appearance_bridge_tracks_os_flips_and_ignores_mode_none() {
+    let _lock = lock_global_platform_hooks();
+    let _guard = HookCleanupGuard;
+
+    assert_eq!(
+        SystemAppearance::from_iced_mode(iced::theme::Mode::Light),
+        Some(SystemAppearance::Light)
+    );
+    assert_eq!(
+        SystemAppearance::from_iced_mode(iced::theme::Mode::Dark),
+        Some(SystemAppearance::Dark)
+    );
+    assert_eq!(
+        SystemAppearance::from_iced_mode(iced::theme::Mode::None),
+        None
+    );
+    assert!(!SystemAppearance::Light.is_dark());
+    assert!(SystemAppearance::Dark.is_dark());
+
+    let host = Arc::new(RecordingHostCallbacks::default());
+    set_host_callbacks(Arc::clone(&host) as Arc<dyn PlatformHostCallbacks>);
+    set_current_system_appearance(SystemAppearance::Dark);
+    assert_eq!(current_system_appearance(), SystemAppearance::Dark);
+
+    let (_dir, mut app) = boot_app_with_text("Live theme");
+    assert_eq!(app.settings.theme, ThemePreference::SystemDark);
+    assert_eq!(app.system_appearance(), SystemAppearance::Dark);
+    assert_eq!(app.active_theme(), PaperTheme::DarkInk);
+    assert_eq!(
+        host.themes.lock().unwrap().last().cloned(),
+        Some(("#17181B".to_owned(), true))
+    );
+    assert_eq!(
+        host.follows_system.lock().unwrap().last().copied(),
+        Some(true)
+    );
+
+    attach_host_worker_sender(app.worker_event_sender());
+    deliver_system_appearance(SystemAppearance::Light);
+    let _ = app.drain_worker_events_sync();
+    assert_eq!(app.system_appearance(), SystemAppearance::Light);
+    assert_eq!(app.active_theme(), PaperTheme::PaperLight);
+    assert_eq!(host.themes.lock().unwrap().last().map(|(_, d)| *d), Some(false));
+    assert_eq!(
+        host.follows_system.lock().unwrap().last().copied(),
+        Some(true)
+    );
+
+    let _ = app.update(Message::SelectTheme(ThemeChoice(ThemePreference::SystemOled)));
+    deliver_system_appearance(SystemAppearance::Dark);
+    let _ = app.drain_worker_events_sync();
+    assert_eq!(app.active_theme(), PaperTheme::OledBlack);
+    assert_eq!(
+        host.themes.lock().unwrap().last().cloned(),
+        Some(("#000000".to_owned(), true))
+    );
+    assert_eq!(
+        host.follows_system.lock().unwrap().last().copied(),
+        Some(true)
+    );
+
+    let _ = app.update(Message::SelectTheme(ThemeChoice(ThemePreference::WarmSepia)));
+    assert_eq!(
+        host.follows_system.lock().unwrap().last().copied(),
+        Some(false)
+    );
+    let theme_calls_before_fixed_flip = host.themes.lock().unwrap().len();
+    deliver_system_appearance(SystemAppearance::Light);
+    let _ = app.drain_worker_events_sync();
+    assert_eq!(app.active_theme(), PaperTheme::WarmSepia);
+    assert_eq!(
+        host.themes.lock().unwrap().len(),
+        theme_calls_before_fixed_flip,
+        "fixed theme must not emit redundant set_theme callbacks on OS appearance flips"
+    );
+
+    let coalesced = folio_ui::app::coalesce_worker_events(vec![
+        WorkerEvent::PlatformSystemAppearanceChanged(SystemAppearance::Dark),
+        WorkerEvent::PlatformSystemAppearanceChanged(SystemAppearance::Light),
+        WorkerEvent::PlatformSystemAppearanceChanged(SystemAppearance::Dark),
+    ]);
+    assert_eq!(
+        coalesced,
+        vec![WorkerEvent::PlatformSystemAppearanceChanged(
+            SystemAppearance::Dark
+        )]
+    );
+
+    clear_host_callbacks();
+    assert_eq!(current_system_appearance(), SystemAppearance::Light);
 }

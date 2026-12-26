@@ -564,6 +564,7 @@ impl FolioApp {
             next_doc_id: init.next_doc_id,
             services,
             settings,
+            system_appearance: crate::platform::current_system_appearance(),
             typo: initial_typo,
             settings_path,
             autosave_dir,
@@ -637,7 +638,14 @@ impl FolioApp {
         if let Some(p) = first_recent_path {
             self.record_recent_file(p);
         }
-        let mut boot_tasks = vec![Self::query_initial_window_scale_task()];
+        let mut boot_tasks = vec![
+            Self::query_initial_window_scale_task(),
+            iced::system::theme().then(|mode| {
+                crate::theme::SystemAppearance::from_iced_mode(mode)
+                    .map(|app| Task::done(Message::SystemAppearanceChanged(app)))
+                    .unwrap_or_else(Task::none)
+            }),
+        ];
         let root_pane = self.workspace.focused_pane;
         for extra in cli_paths.into_iter().skip(1) {
             boot_tasks.push(self.open_path_in_pane(root_pane, extra));
@@ -691,7 +699,7 @@ impl FolioApp {
     }
 
     fn theme(&self) -> Theme {
-        self.settings.theme.to_iced_theme()
+        self.active_theme().to_iced_theme()
     }
 
     fn style(&self, theme: &Theme) -> iced::theme::Style {
@@ -709,6 +717,12 @@ impl FolioApp {
 
         // Intercept OS window close requests so modified documents open the unified `Save?` dialog.
         subs.push(window::close_requests().map(|_| Message::RequestQuit));
+
+        // Follow live OS / browser light/dark appearance changes (ignoring Mode::None).
+        subs.push(iced::system::theme_changes().filter_map(|mode| {
+            crate::theme::SystemAppearance::from_iced_mode(mode)
+                .map(Message::SystemAppearanceChanged)
+        }));
 
         // Schedule one exact one-shot sleep for the earliest pending autosave deadline
         // across all live open documents (0 wakeups during typing bursts, 0% idle CPU).

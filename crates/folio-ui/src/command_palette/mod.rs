@@ -7,7 +7,7 @@ pub use catalog::PALETTE_COMMANDS;
 
 use crate::app::{Message, SettingsTab, ThemeChoice};
 use crate::doc_widget::DocumentSignal;
-use crate::theme::PaperTheme;
+use crate::theme::ThemePreference;
 use crate::workspace::PaneId;
 use folio_core::{BlockType, EditorCommand, KeymapMode};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
@@ -186,6 +186,8 @@ pub enum PaletteCommandId {
     SettingsIntegrations,
     SettingsUpdates,
     PublishStandardSite,
+    ThemeSystemDark,
+    ThemeSystemOled,
     ThemePaperLight,
     ThemeWarmSepia,
     ThemeDarkInk,
@@ -715,15 +717,23 @@ fn workspace_or_settings_message(id: PaletteCommandId, ctx: &PaletteContext) -> 
         PaletteCommandId::PublishStandardSite => {
             Message::Integrations(crate::app::IntegrationsAction::OpenPublishDialog)
         }
+        PaletteCommandId::ThemeSystemDark => {
+            Message::SelectTheme(ThemeChoice(ThemePreference::SystemDark))
+        }
+        PaletteCommandId::ThemeSystemOled => {
+            Message::SelectTheme(ThemeChoice(ThemePreference::SystemOled))
+        }
         PaletteCommandId::ThemePaperLight => {
-            Message::SelectTheme(ThemeChoice(PaperTheme::PaperLight))
+            Message::SelectTheme(ThemeChoice(ThemePreference::PaperLight))
         }
         PaletteCommandId::ThemeWarmSepia => {
-            Message::SelectTheme(ThemeChoice(PaperTheme::WarmSepia))
+            Message::SelectTheme(ThemeChoice(ThemePreference::WarmSepia))
         }
-        PaletteCommandId::ThemeDarkInk => Message::SelectTheme(ThemeChoice(PaperTheme::DarkInk)),
+        PaletteCommandId::ThemeDarkInk => {
+            Message::SelectTheme(ThemeChoice(ThemePreference::DarkInk))
+        }
         PaletteCommandId::ThemeOledBlack => {
-            Message::SelectTheme(ThemeChoice(PaperTheme::OledBlack))
+            Message::SelectTheme(ThemeChoice(ThemePreference::OledBlack))
         }
         PaletteCommandId::CycleFocusDimming => Message::CycleFocusDimming,
         PaletteCommandId::ToggleTypewriterScroll => Message::ToggleTypewriter,

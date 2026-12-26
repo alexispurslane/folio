@@ -712,7 +712,7 @@ impl FolioApp {
     }
 
     pub(super) fn view_domain_icon(&self, domain: &str) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         if let Some(handle) = self.citations_ui.favicon_handles.get(domain) {
             return container(
                 image(handle.clone())

@@ -651,7 +651,7 @@ fn assert_autosave_state_and_timer_oracle(
             "step {step_idx} ({action:?}): instant motion mode must emit 0 animation/veil subscriptions"
         );
     }
-    let expected_live_subs = 3
+    let expected_live_subs = 4
         + usize::from(expected_armed)
         + usize::from(expected_fx_timer)
         + usize::from(expected_session_timer)
@@ -664,7 +664,7 @@ fn assert_autosave_state_and_timer_oracle(
     assert_eq!(
         ctx.sub_driver.borrow().active_subscription_count(),
         expected_live_subs,
-        "step {step_idx} ({action:?}): live Iced subscription count diverged (base=3, autosave={expected_armed}, fx={expected_fx_timer}, timer={expected_session_timer}, motion={expected_motion_frame}, veil_timer={expected_focus_veil_timer}, veil_wake={expected_focus_veil_wake}, video={expected_video_tick}, update={expected_update_auto}, tab_drag={expected_tab_drag})"
+        "step {step_idx} ({action:?}): live Iced subscription count diverged (base=4, autosave={expected_armed}, fx={expected_fx_timer}, timer={expected_session_timer}, motion={expected_motion_frame}, veil_timer={expected_focus_veil_timer}, veil_wake={expected_focus_veil_wake}, video={expected_video_tick}, update={expected_update_auto}, tab_drag={expected_tab_drag})"
     );
 
     let autosave_dir = app.autosave_dir();
@@ -1114,6 +1114,7 @@ fn assert_chrome_and_overlays_match(
     );
     assert!(snap.recent_files.len() <= MAX_RECENT_FILES);
     assert!(!snap.overlays.is_dragging_tab);
+    assert_theme_matches(app, model, ctx);
 
     assert_outline_headings_match(snap, expected_full_blocks, ctx);
 
@@ -1145,6 +1146,51 @@ fn assert_no_leaked_ephemeral_modals(app: &FolioApp, step_idx: usize, action: &U
     assert!(
         !app.is_delete_blocks_confirm_open(),
         "step {step_idx} ({action:?}): ConfirmDeleteBlocks modal leaked open across actions"
+    );
+}
+
+fn expected_active_theme(
+    pref: folio_ui::ThemePreference,
+    appearance: folio_ui::SystemAppearance,
+) -> folio_ui::PaperTheme {
+    use folio_ui::{PaperTheme, SystemAppearance, ThemePreference};
+    match (pref, appearance) {
+        (ThemePreference::SystemDark, SystemAppearance::Light) => PaperTheme::PaperLight,
+        (ThemePreference::SystemDark, SystemAppearance::Dark) => PaperTheme::DarkInk,
+        (ThemePreference::SystemOled, SystemAppearance::Light) => PaperTheme::PaperLight,
+        (ThemePreference::SystemOled, SystemAppearance::Dark) => PaperTheme::OledBlack,
+        (ThemePreference::PaperLight, _) => PaperTheme::PaperLight,
+        (ThemePreference::WarmSepia, _) => PaperTheme::WarmSepia,
+        (ThemePreference::DarkInk, _) => PaperTheme::DarkInk,
+        (ThemePreference::OledBlack, _) => PaperTheme::OledBlack,
+    }
+}
+
+fn assert_theme_matches(
+    app: &FolioApp,
+    model: &ReferenceUiModel,
+    ctx: &StepCheckCtx<'_, '_>,
+) {
+    let step_idx = ctx.step_idx;
+    let action = ctx.action;
+    assert_eq!(
+        app.settings.theme, model.settings.theme,
+        "step {step_idx} ({action:?}): persisted settings.theme diverged from model"
+    );
+    assert_eq!(
+        app.system_appearance(),
+        model.system_appearance,
+        "step {step_idx} ({action:?}): system_appearance diverged from model"
+    );
+    assert_eq!(
+        app.active_theme(),
+        expected_active_theme(model.settings.theme, model.system_appearance),
+        "step {step_idx} ({action:?}): active_theme() diverged from independent resolution table"
+    );
+    assert_eq!(
+        app.active_theme(),
+        model.settings.theme.resolve(app.system_appearance()),
+        "step {step_idx} ({action:?}): active_theme() diverged from ThemePreference::resolve"
     );
 }
 

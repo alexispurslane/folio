@@ -133,7 +133,7 @@ impl FolioApp {
         let safe = self.chrome.safe_insets;
         let has_insets = safe != crate::platform::SafeInsets::default();
         let safe_bg = has_insets.then(|| {
-            let palette = self.settings.theme.palette();
+            let palette = self.active_theme().palette();
             let desk_bg = lerp_rgba(
                 palette.paper,
                 palette.paper_recessed,
@@ -187,7 +187,7 @@ impl FolioApp {
     }
 
     fn view_base_shell(&self) -> Element<'_, Message> {
-        let palette = self.settings.theme.palette();
+        let palette = self.active_theme().palette();
         let resp = self.responsive_metrics();
         let sheet_t = self.motion.workbench_sheet.value();
         let desk_bg = lerp_rgba(palette.paper, palette.paper_recessed, sheet_t);
@@ -431,7 +431,7 @@ impl FolioApp {
                 .height(Length::Shrink)
                 .into();
         }
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let veil = self.motion.focus_veil.value();
         let icon_col = kit::rgba_alpha(p.muted_ink, veil);
         let max_icon = if self.chrome.window_maximized {
@@ -524,7 +524,7 @@ impl FolioApp {
         show_left_drawer: bool,
         show_right_drawer: bool,
     ) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let resp = self.responsive_metrics();
         let compact = resp.is_compact_center_titlebar();
         let narrow_center = resp.is_narrow_center_titlebar();
@@ -857,7 +857,7 @@ impl FolioApp {
     }
 
     pub(super) fn view_new_tab_button(&self, pane_id: PaneId, veil: f32) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let plus_btn = button(icons::icon_svg(
             icons::PLUS_SVG,
             14.0,
@@ -878,7 +878,7 @@ impl FolioApp {
         active_tab: usize,
         is_focused: bool,
     ) -> Element<'a, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let veil = if is_focused {
             self.motion.focus_veil.value()
         } else {
@@ -1032,7 +1032,7 @@ impl FolioApp {
     }
 
     fn view_status_hud(&self, surface_bg: [f32; 4]) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
+        let p = self.active_theme().palette();
         let veil = self.motion.focus_veil.value();
         let (words, paragraphs) = self
             .active_document()
