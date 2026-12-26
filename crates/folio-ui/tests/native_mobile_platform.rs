@@ -2182,9 +2182,23 @@ fn native_oauth_auth_sheet_cancel_resets_pending_fxa_unless_in_flight() {
     let _ = app.drain_worker_events_sync();
     assert!(!app.has_pending_firefox_sync_auth());
     assert!(app.firefox_sync_redirect_input().is_empty());
+    assert!(
+        app.inspect_ui_state().status_toast.is_empty(),
+        "cancelling native auth sheet must clear stale sign-in status toast"
+    );
     assert!(sim_has_id(&app, viewport, SETTINGS_FIREFOX_SIGNIN_ID));
     assert!(!sim_has_id(&app, viewport, SETTINGS_FIREFOX_STATUS_ID));
     app.check_internal_invariants();
+
+    // 2b. Explicit Cancel button also clears the sign-in status toast.
+    let _ = app.update(Message::StartFirefoxSyncSignIn);
+    assert!(!app.inspect_ui_state().status_toast.is_empty());
+    let _ = app.update(Message::CancelFirefoxSyncSignIn);
+    assert!(!app.has_pending_firefox_sync_auth());
+    assert!(
+        app.inspect_ui_state().status_toast.is_empty(),
+        "explicit Cancel must clear stale sign-in status toast"
+    );
 
     // 3. Cancel arriving after a matching callback started token exchange does NOT cancel it.
     let _ = app.update(Message::StartFirefoxSyncSignIn);
@@ -2199,5 +2213,9 @@ fn native_oauth_auth_sheet_cancel_resets_pending_fxa_unless_in_flight() {
     assert!(app.has_pending_firefox_sync_auth());
     assert!(app.is_firefox_sync_in_flight());
     assert_eq!(app.firefox_sync_redirect_input(), matching_cb);
+    assert_eq!(
+        app.inspect_ui_state().status_toast,
+        "Connecting Mozilla Accounts…"
+    );
     app.check_internal_invariants();
 }

@@ -855,7 +855,7 @@ impl FolioApp {
             bar = bar.push(kit::with_id(TITLEBAR_PUBLISH_ID, publish_btn));
         }
 
-        if !narrow_center {
+        if !narrow_center && !resp.is_phone_layout() {
             let workbench_active =
                 self.settings.panels.outline_open || self.settings.panels.right_panel_open;
             let wb_fg = kit::rgba_alpha(if workbench_active { p.accent } else { p.muted_ink }, veil);

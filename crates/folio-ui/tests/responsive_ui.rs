@@ -20,7 +20,8 @@ use folio_ui::app::{
     SETTINGS_LOCAL_FIREFOX_CHECKBOX_ID, SETTINGS_MODAL_CARD_ID, SETTINGS_NAV_INTEGRATIONS_ID,
     SETTINGS_NAV_UPDATES_ID, SETTINGS_ATPROTO_SIGNIN_ID, SETTINGS_FIREFOX_SIGNIN_ID,
     SETTINGS_SUBSTACK_CONNECT_ID, SessionTimerAction, SettingsTab, TITLEBAR_COMMAND_PALETTE_ID,
-    TITLEBAR_FILE_MENU_ID, TITLEBAR_REDO_ID, TITLEBAR_UNDO_ID, UNSAVED_CHANGES_DIALOG_ID,
+    TITLEBAR_FILE_MENU_ID, TITLEBAR_REDO_ID, TITLEBAR_UNDO_ID, TITLEBAR_WORKBENCH_ID,
+    UNSAVED_CHANGES_DIALOG_ID,
     UNSAVED_DIALOG_CANCEL_ID, UNSAVED_DIALOG_SAVE_ID, compute_active_block_handle_pos,
 };
 use folio_ui::command_palette::{
@@ -1674,6 +1675,14 @@ fn landscape_phone_workbench_uses_overlay_sheets_without_colliding_and_keeps_com
     let vp_land = Size::new(808.0, 360.0);
     let (_dir, mut app) = boot_app_with_text("# Landscape Check\n\nReadable body prose.");
     resize_app(&mut app, vp_land);
+
+    {
+        let mut sim = sim_at(&app, vp_land);
+        assert!(
+            sim.find(selector::id(TITLEBAR_WORKBENCH_ID)).is_err(),
+            "landscape phone bottom bar must hide the dual-sidebar Workbench button"
+        );
+    }
 
     let _ = app.update(Message::ToggleWorkbench);
     assert!(app.settings.panels.outline_open && app.settings.panels.right_panel_open);

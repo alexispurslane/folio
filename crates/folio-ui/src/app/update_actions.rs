@@ -242,6 +242,7 @@ impl FolioApp {
         self.citations_ui.cloud_sync.pending_fxa = None;
         self.citations_ui.cloud_sync.fxa_redirect_input.clear();
         self.citations_ui.cloud_sync.fxa_error = None;
+        self.status_toast.clear();
     }
 
     pub(super) fn handle_platform_oauth_auth_sheet_cancelled(&mut self) -> Task<Message> {
