@@ -45,6 +45,7 @@ typedef struct FolioIosHostVtable {
         const char *redirect_prefix_utf8
     );
     void (*request_show_keyboard)(void);
+    void (*request_vsync_frame)(void);
 } FolioIosHostVtable;
 
 /// Rust entry points exported by `crates/folio-ui/src/ios_shell.rs`.
@@ -94,6 +95,8 @@ void folio_ios_on_external_bytes(
 void folio_ios_on_oauth_callback_url(const char *url_utf8);
 void folio_ios_on_oauth_auth_sheet_cancelled(void);
 void folio_ios_on_system_appearance_changed(bool is_dark);
+void folio_ios_on_vsync_frame(int64_t frame_time_nanos);
+void folio_ios_on_lifecycle_suspended(void);
 
 /// Registers the UIKit host vtable and lifecycle observers before `folio_ios_main` starts
 /// `winit`'s `UIApplicationMain` loop.

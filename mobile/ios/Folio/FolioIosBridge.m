@@ -1,3 +1,4 @@
+#import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <WebKit/WebKit.h>
@@ -1351,6 +1352,8 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
                          redirectPrefix:(NSString *)redirectPrefix;
 - (void)reportSystemAppearanceForce:(BOOL)force;
 - (void)triggerRedraw;
+- (void)handleRequestVsyncFrame;
+- (void)handleLifecycleSuspended;
 @end
 
 @implementation FolioIosBridgeController {
@@ -1361,6 +1364,7 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
     __weak UIView *_winitView;
     FolioLayoutObserverView * _Nullable _layoutObserver;
     FolioTextInputView * _Nullable _textInputView;
+    CADisplayLink * _Nullable _vsyncDisplayLink;
 
     BOOL _desiredImeEnabled;
     BOOL _pendingShowIme;
@@ -1417,6 +1421,10 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
     [nc addObserver:self
            selector:@selector(onAppDidBecomeActive:)
                name:UIApplicationDidBecomeActiveNotification
+             object:nil];
+    [nc addObserver:self
+           selector:@selector(onAppDidEnterBackground:)
+               name:UIApplicationDidEnterBackgroundNotification
              object:nil];
     [nc addObserver:self
            selector:@selector(onWindowDidBecomeKey:)
@@ -1640,6 +1648,42 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
     [self reportSystemAppearanceForce:NO];
     [self notifyClipboardMeta];
     [self triggerRedraw];
+}
+
+- (void)onAppDidEnterBackground:(NSNotification *)note {
+    (void)note;
+    [self handleLifecycleSuspended];
+}
+
+- (void)handleRequestVsyncFrame {
+    if (_vsyncDisplayLink == nil) {
+        CADisplayLink *link = [CADisplayLink displayLinkWithTarget:self
+                                                          selector:@selector(onVsyncDisplayLinkTick:)];
+        if (@available(iOS 15.0, *)) {
+            link.preferredFrameRateRange = CAFrameRateRangeMake(80.0f, 120.0f, 120.0f);
+        }
+        link.paused = YES;
+        [link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+        _vsyncDisplayLink = link;
+    }
+    _vsyncDisplayLink.paused = NO;
+}
+
+- (void)onVsyncDisplayLinkTick:(CADisplayLink *)link {
+    // Pause first so idle CPU stays 0.0% and any synchronous re-arm inside Rust is kept.
+    link.paused = YES;
+    int64_t frameTimeNanos = (int64_t)(link.timestamp * 1000000000.0);
+    if (frameTimeNanos <= 0) {
+        frameTimeNanos = (int64_t)(CACurrentMediaTime() * 1000000000.0);
+    }
+    folio_ios_on_vsync_frame(frameTimeNanos);
+}
+
+- (void)handleLifecycleSuspended {
+    if (_vsyncDisplayLink != nil) {
+        _vsyncDisplayLink.paused = YES;
+    }
+    folio_ios_on_lifecycle_suspended();
 }
 
 - (void)onWindowDidBecomeKey:(NSNotification *)note {
@@ -2117,6 +2161,16 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
     }
 }
 
+- (void)sceneWillResignActive:(UIScene *)scene {
+    (void)scene;
+    [[FolioIosBridgeController shared] handleLifecycleSuspended];
+}
+
+- (void)sceneDidEnterBackground:(UIScene *)scene {
+    (void)scene;
+    [[FolioIosBridgeController shared] handleLifecycleSuspended];
+}
+
 - (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)URLContexts {
     (void)scene;
     for (UIOpenURLContext *ctx in URLContexts) {
@@ -2303,6 +2357,12 @@ static void host_request_show_keyboard(void) {
     });
 }
 
+static void host_request_vsync_frame(void) {
+    folio_run_on_main(^{
+        [[FolioIosBridgeController shared] handleRequestVsyncFrame];
+    });
+}
+
 void folio_ios_bridge_install(void) {
     [[FolioIosBridgeController shared] installObservers];
     FolioIosHostVtable vtable = {
@@ -2319,6 +2379,7 @@ void folio_ios_bridge_install(void) {
         .set_theme_follows_system = host_set_theme_follows_system,
         .open_oauth_auth_sheet = host_open_oauth_auth_sheet,
         .request_show_keyboard = host_request_show_keyboard,
+        .request_vsync_frame = host_request_vsync_frame,
     };
     folio_ios_register_host_callbacks(vtable);
 }

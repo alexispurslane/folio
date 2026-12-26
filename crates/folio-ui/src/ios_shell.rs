@@ -4,7 +4,8 @@
 use crate::app::run_mobile_app;
 use crate::platform::{
     MobileAppDirs, NativeImeUiSnapshot, PlatformHostCallbacks, SafeInsets,
-    deliver_clipboard_meta_changed, deliver_external_bytes, deliver_oauth_auth_sheet_cancelled,
+    deliver_clipboard_meta_changed, deliver_external_bytes, deliver_lifecycle_suspended,
+    deliver_oauth_auth_sheet_cancelled,
     deliver_oauth_callback_url, deliver_picked_file, deliver_redo_request, deliver_safe_insets,
     deliver_system_appearance, deliver_undo_request, load_mobile_services, push_ime_commit,
     push_ime_preedit, push_surrounding_insert_paragraph_break, push_surrounding_merge_prev,
@@ -15,6 +16,9 @@ use crate::theme::SystemAppearance;
 use iced_winit::clipboard::{HostClipboardBackend, set_host_clipboard_backend};
 use iced_winit::core::input_method::Purpose;
 use iced_winit::platform_ime::{PlatformImeBackend, SurroundingText, set_ime_backend};
+use iced_winit::vsync::{
+    PlatformVsyncBackend, deliver_vsync, reset_on_lifecycle, set_vsync_backend,
+};
 use std::ffi::{CStr, CString, c_char};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -55,6 +59,7 @@ pub struct FolioIosHostVtable {
         extern "C" fn(auth_url_utf8: *const c_char, redirect_prefix_utf8: *const c_char) -> bool,
     >,
     pub request_show_keyboard: Option<extern "C" fn()>,
+    pub request_vsync_frame: Option<extern "C" fn()>,
 }
 
 struct IosVtableHost {
@@ -162,6 +167,14 @@ impl PlatformImeBackend for IosVtableHost {
     }
 }
 
+impl PlatformVsyncBackend for IosVtableHost {
+    fn request_vsync_frame(&self) {
+        if let Some(cb) = self.current_vtable().request_vsync_frame {
+            cb();
+        }
+    }
+}
+
 impl HostClipboardBackend for IosVtableHost {
     fn read(&self) -> Option<String> {
         let vt = self.current_vtable();
@@ -240,13 +253,16 @@ impl PlatformHostCallbacks for IosVtableHost {
     }
 }
 
-/// Registers Objective-C host callbacks with Folio's IME, clipboard, and platform bridges.
+/// Registers Objective-C host callbacks with Folio's IME, VSync, clipboard, and platform bridges.
 #[unsafe(no_mangle)]
 pub extern "C" fn folio_ios_register_host_callbacks(vtable: FolioIosHostVtable) {
     let host = ios_host();
     *host.vtable.lock().unwrap_or_else(|e| e.into_inner()) = vtable;
     set_ime_backend(Arc::clone(&host) as Arc<dyn PlatformImeBackend>);
     set_host_clipboard_backend(Arc::clone(&host) as Arc<dyn HostClipboardBackend>);
+    if vtable.request_vsync_frame.is_some() {
+        set_vsync_backend(Arc::clone(&host) as Arc<dyn PlatformVsyncBackend>);
+    }
     set_host_callbacks(host as Arc<dyn PlatformHostCallbacks>);
 }
 
@@ -488,4 +504,19 @@ pub extern "C" fn folio_ios_on_system_appearance_changed(is_dark: bool) {
     } else {
         SystemAppearance::Light
     });
+}
+
+/// Delivers one hardware `CADisplayLink` VSync tick (`frame_time_nanos` in monotonic nanoseconds)
+/// into `iced_winit`'s frame pacer.
+#[unsafe(no_mangle)]
+pub extern "C" fn folio_ios_on_vsync_frame(frame_time_nanos: i64) {
+    deliver_vsync(frame_time_nanos);
+}
+
+/// Notifies Folio that iOS entered an inactive or background lifecycle state, resetting armed
+/// VSync pacer state and flushing dirty autosaves before suspension.
+#[unsafe(no_mangle)]
+pub extern "C" fn folio_ios_on_lifecycle_suspended() {
+    reset_on_lifecycle();
+    deliver_lifecycle_suspended();
 }
