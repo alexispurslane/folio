@@ -382,7 +382,13 @@ impl FolioApp {
         });
         col = col.push(selector);
 
-        let max_sheet_h = self.responsive_metrics().clamp_popover_height(620.0, 24.0);
+        let resp = self.responsive_metrics();
+        let bottom_reserve = if resp.uses_bottom_bar() {
+            resp.titlebar_height()
+        } else {
+            0.0
+        };
+        let max_sheet_h = resp.clamp_popover_height(620.0, 24.0 + bottom_reserve);
         view_block_sheet_card(col.into(), picker_w, max_sheet_h, p)
     }
 
@@ -671,7 +677,12 @@ impl FolioApp {
             );
         }
 
-        let max_menu_h = resp.clamp_popover_height(620.0, 24.0);
+        let bottom_reserve = if resp.uses_bottom_bar() {
+            resp.titlebar_height()
+        } else {
+            0.0
+        };
+        let max_menu_h = resp.clamp_popover_height(620.0, 24.0 + bottom_reserve);
         let primary_card = view_block_sheet_card(col.into(), menu_w, max_menu_h, p);
 
         let Some(sub_kind) = menu.open_submenu else {

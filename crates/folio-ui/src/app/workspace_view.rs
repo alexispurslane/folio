@@ -23,6 +23,21 @@ use iced::widget::{
 use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Vector, mouse};
 use std::sync::Arc;
 
+fn pin_above_bottom_bar<'a>(pin_el: Element<'a, Message>, reserve_px: f32) -> Element<'a, Message> {
+    if reserve_px > 0.0 {
+        container(pin_el)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(iced::Padding {
+                bottom: reserve_px,
+                ..iced::Padding::ZERO
+            })
+            .into()
+    } else {
+        pin_el
+    }
+}
+
 impl FolioApp {
     pub(super) fn view_pane_node<'a>(&'a self, node: &'a PaneNode) -> Element<'a, Message> {
         match node {
@@ -749,26 +764,40 @@ impl FolioApp {
             empty_stack_slot()
         };
 
+        let resp = self.responsive_metrics();
+        let bottom_bar_reserve = if resp.uses_bottom_bar() {
+            resp.titlebar_height()
+        } else {
+            0.0
+        };
+
         let autocomplete_slot = if let Some(ac) = self.overlay.as_autocomplete() {
             let (_, _, origin_x, origin_y, _, _) = pane_context(ac.pane_id);
             let popup = self.view_citation_autocomplete(ac);
             let win_x = origin_x + ac.caret_rect.x;
             let win_y = origin_y + ac.caret_rect.y + ac.caret_rect.height + 6.0;
-            UnclampedPin::clamped(opaque(popup), win_x, win_y, 8.0).into()
+            pin_above_bottom_bar(
+                UnclampedPin::clamped(opaque(popup), win_x, win_y, 8.0).into(),
+                bottom_bar_reserve,
+            )
         } else {
             empty_stack_slot()
         };
 
         let insert_picker_slot = if let Some(picker) = self.overlay.as_insert_picker() {
-            let (_, _, origin_x, origin_y, vp_w, _) = pane_context(picker.pane_id);
-            let picker_w = (vp_w - 16.0).clamp(180.0, 316.0);
+            let (_, _, origin_x, origin_y, _, _) = pane_context(picker.pane_id);
+            let picker_w = resp.clamp_popover_width(kit::block_picker_max_width());
             stack![
                 dismiss_backdrop(),
-                UnclampedPin::clamped(
-                    self.view_insert_picker(picker, picker_w),
-                    origin_x + picker.x,
-                    origin_y + picker.y,
-                    8.0,
+                pin_above_bottom_bar(
+                    UnclampedPin::clamped(
+                        self.view_insert_picker(picker, picker_w),
+                        origin_x + picker.x,
+                        origin_y + picker.y,
+                        8.0,
+                    )
+                    .into(),
+                    bottom_bar_reserve,
                 ),
             ]
             .into()
@@ -849,7 +878,7 @@ impl FolioApp {
         let est_window_w = resp.window_size.width;
 
         let sel = block_menu_selection_summary(active_tab, menu.block_idx);
-        let menu_w = resp.clamp_popover_width(316.0);
+        let menu_w = resp.clamp_popover_width(kit::block_picker_max_width());
         let inline_submenus = resp.inline_menu_submenus();
         let win_x = (origin_x + menu.x).max(8.0);
         let win_y = (origin_y + menu.y).max(16.0);
@@ -869,7 +898,7 @@ impl FolioApp {
         } else {
             win_x
         };
-        UnclampedPin::clamped(
+        let pinned: Element<'_, Message> = UnclampedPin::clamped(
             self.view_block_menu(
                 menu,
                 super::overlays::BlockMenuViewSummary {
@@ -887,7 +916,15 @@ impl FolioApp {
             win_y,
             8.0,
         )
-        .into()
+        .into();
+        pin_above_bottom_bar(
+            pinned,
+            if resp.uses_bottom_bar() {
+                resp.titlebar_height()
+            } else {
+                0.0
+            },
+        )
     }
 
     fn view_pane_drag_gripper<'a>(

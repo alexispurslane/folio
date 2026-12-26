@@ -74,8 +74,14 @@ pub const FONT_PREVIEW_WIDTH_PX: u32 = 505;
 pub const FONT_PREVIEW_HEIGHT_PX: u32 = 136;
 /// Shared minimum viewport edge margin (px) for floating popovers and menus.
 pub const POPOVER_MARGIN_PX: f32 = 8.0;
-/// Shared maximum logical width (px) for the Insert Block / Turn Into picker card.
+/// Shared maximum logical width (px) for the Insert Block / Turn Into picker card at `1.0x`.
 pub const BLOCK_PICKER_MAX_WIDTH_PX: f32 = 316.0;
+
+/// Touch-scaled maximum logical width (px) for Insert Block, Turn Into, and Slash picker cards.
+#[must_use]
+pub fn block_picker_max_width() -> f32 {
+    scale_px_round(BLOCK_PICKER_MAX_WIDTH_PX)
+}
 
 thread_local! {
     static ACTIVE_TOUCH_SCALE: Cell<f32> = const { Cell::new(1.0) };

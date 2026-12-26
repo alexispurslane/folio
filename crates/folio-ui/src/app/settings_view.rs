@@ -596,7 +596,6 @@ impl FolioApp {
                 Message::StepFontSize(1.0),
                 p,
             ))
-            .height(Length::Fixed(28.0))
             .align_y(Alignment::Center),
             p,
         );
@@ -609,7 +608,6 @@ impl FolioApp {
                 p,
             ))
             .id(Id::new("settings-line-height-stepper"))
-            .height(Length::Fixed(28.0))
             .align_y(Alignment::Center),
             p,
         );
@@ -621,7 +619,7 @@ impl FolioApp {
                     container(size_field).width(Length::FillPortion(1)),
                     container(lh_field).width(Length::FillPortion(1)),
                 ]
-                .spacing(10)
+                .spacing(18)
                 .align_y(Alignment::Start),
             ]
             .spacing(10)

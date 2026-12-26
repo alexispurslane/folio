@@ -265,7 +265,7 @@ impl FolioApp {
             return container(iced::widget::scrollable(list).height(Length::Shrink))
                 .id(Id::new(AUTOCOMPLETE_POPUP_ID))
                 .width(Length::Fixed(
-                    resp.clamp_popover_width(kit::BLOCK_PICKER_MAX_WIDTH_PX),
+                    resp.clamp_popover_width(kit::block_picker_max_width()),
                 ))
                 .max_height(max_h)
                 .padding(8)

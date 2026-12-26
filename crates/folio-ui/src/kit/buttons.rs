@@ -598,15 +598,18 @@ pub fn picker_tile_button<'a, Message: Clone + 'a>(
     p: ThemePalette,
 ) -> Element<'a, Message> {
     let badge_el = picker_badge_box(badge, highlighted, None, p);
+    let label_el = container(
+        text(label.into())
+            .size(scale_px(12.0))
+            .wrapping(text::Wrapping::None)
+            .color(rgba(if highlighted { p.accent } else { p.ink })),
+    )
+    .width(Length::Fill)
+    .clip(true);
     button(
-        row![
-            badge_el,
-            text(label.into())
-                .size(scale_px(12.0))
-                .color(rgba(if highlighted { p.accent } else { p.ink })),
-        ]
-        .spacing(scale_u32(7))
-        .align_y(Alignment::Center),
+        row![badge_el, label_el]
+            .spacing(scale_u32(7))
+            .align_y(Alignment::Center),
     )
     .width(Length::Fill)
     .padding(scale_pad([5, 7]))

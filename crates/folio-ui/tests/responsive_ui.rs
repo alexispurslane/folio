@@ -2574,3 +2574,42 @@ fn bdd_high_dpi_phone_scales_kit_controls_bubbles_and_menus_without_clipping_acr
         assert_phone_chrome_non_overlapping_at(&mut app, vp, scale);
     }
 }
+
+#[test]
+fn regression_high_dpi_phone_block_menu_clears_bottom_bar_and_keeps_uniform_single_line_tiles() {
+    let (_dir, mut app) = boot_app_with_text(
+        "# Welcome\n\nFirst paragraph.\n\nSecond paragraph.\n\nThird paragraph near bottom.",
+    );
+    let pid = app.workspace.focused_pane;
+    let pixel8 = Size::new(411.0, 914.0);
+    resize_app(&mut app, pixel8);
+    let _ = app.update(Message::WindowScaleFactorObserved(2.625));
+    let _ = app.pump_focused_pane_frame(pixel8.width, pixel8.height);
+
+    // Measure bottom bar top edge via File menu button (sits inside the bottom bar).
+    let bottom_bar_top = pixel8.height - app.responsive_metrics().titlebar_height();
+
+    // Open BlockMenu anchored low on the screen (simulating tapping a lower paragraph's Bubble A).
+    let _ = app.update(Message::BlockGripperPress(pid, 2, 180.0, 520.0));
+    let _ = app.update(Message::BlockDragRelease);
+
+    let mut sim = sim_at(&app, pixel8);
+    let bullet = sim.find("Bullet List").expect("Bullet List tile").bounds();
+    let numbered = sim.find("Numbered List").expect("Numbered List tile").bounds();
+    let latex = sim.find("LaTeX Math").expect("LaTeX Math tile").bounds();
+    let divider = sim.find("Divider").expect("Divider tile").bounds();
+    let metadata = sim.find("Metadata").expect("Metadata tile").bounds();
+
+    assert!(
+        (numbered.height - bullet.height).abs() < 2.0,
+        "Numbered List wrapped unevenly vs Bullet List at 2.625x: numbered={numbered:?}, bullet={bullet:?}"
+    );
+    assert!(
+        (latex.height - divider.height).abs() < 2.0,
+        "LaTeX Math wrapped unevenly vs Divider at 2.625x: latex={latex:?}, divider={divider:?}"
+    );
+    assert!(
+        metadata.y + metadata.height <= bottom_bar_top + 1.0,
+        "BlockMenu overlapped phone bottom bar (bottom_bar_top={bottom_bar_top}): lowest tile={metadata:?}"
+    );
+}
