@@ -603,8 +603,12 @@ impl<'a> NagaEval<'a> {
                 kind,
                 convert,
             } => {
-                assert!(convert.is_some(), "bitcast unsupported in test eval");
-                eval_cast(self.eval_expr(frame, *expr), *kind)
+                let val = self.eval_expr(frame, *expr);
+                if convert.is_some() {
+                    eval_cast(val, *kind)
+                } else {
+                    eval_bitcast(val, *kind)
+                }
             }
             Expression::Math {
                 fun,
@@ -748,6 +752,17 @@ fn eval_cast(v: Val, kind: ScalarKind) -> Val {
     }
 }
 
+fn eval_bitcast(v: Val, kind: ScalarKind) -> Val {
+    match (v, kind) {
+        (Val::Vec(xs), k) => Val::Vec(xs.into_iter().map(|e| eval_bitcast(e, k)).collect()),
+        (Val::U32(u), ScalarKind::Float) => Val::F32(f32::from_bits(u)),
+        (Val::F32(f), ScalarKind::Uint) => Val::U32(f.to_bits()),
+        (Val::I32(i), ScalarKind::Float) => Val::F32(f32::from_bits(i as u32)),
+        (Val::F32(f), ScalarKind::Sint) => Val::I32(f.to_bits() as i32),
+        other => panic!("unsupported bitcast {other:?}"),
+    }
+}
+
 fn eval_binary(op: BinaryOperator, l: Val, r: Val) -> Val {
     if let (Val::Vec(cols), Val::Vec(vec_rhs)) = (&l, &r)
         && matches!(cols.first(), Some(Val::Vec(_)))
@@ -815,8 +830,15 @@ fn eval_binary(op: BinaryOperator, l: Val, r: Val) -> Val {
             BinaryOperator::Add => Val::U32(a.wrapping_add(b)),
             BinaryOperator::Subtract => Val::U32(a.wrapping_sub(b)),
             BinaryOperator::Modulo => Val::U32(a % b),
+            BinaryOperator::And => Val::U32(a & b),
+            BinaryOperator::InclusiveOr => Val::U32(a | b),
+            BinaryOperator::ExclusiveOr => Val::U32(a ^ b),
+            BinaryOperator::ShiftLeft => Val::U32(a.wrapping_shl(b)),
+            BinaryOperator::ShiftRight => Val::U32(a.wrapping_shr(b)),
             BinaryOperator::Less => Val::Bool(a < b),
             BinaryOperator::LessEqual => Val::Bool(a <= b),
+            BinaryOperator::Greater => Val::Bool(a > b),
+            BinaryOperator::GreaterEqual => Val::Bool(a >= b),
             BinaryOperator::Equal => Val::Bool(a == b),
             BinaryOperator::NotEqual => Val::Bool(a != b),
             other => panic!("u32 op {other:?}"),
