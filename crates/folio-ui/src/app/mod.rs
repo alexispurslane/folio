@@ -69,8 +69,8 @@ pub use autosave_ops::{
     tab_autosaved_dot_id, tab_dirty_dot_id,
 };
 pub use block_export::{
-    BLOCK_EXPORT_DROPDOWN_ID, BLOCK_EXPORT_TRIGGER_ID, BibExportFormat, BlockExportAction,
-    BlockExportKind, TableExportFormat,
+    BLOCK_EXPORT_DROPDOWN_ID, BLOCK_EXPORT_HEADER_ID, BLOCK_EXPORT_TRIGGER_ID, BibExportFormat,
+    BlockExportAction, BlockExportKind, TableExportFormat,
 };
 #[cfg(target_arch = "wasm32")]
 pub use boot::run_web_app;
@@ -85,6 +85,11 @@ pub use close_confirm_ops::{
     SaveAsPickerOverride, UNSAVED_CHANGES_DIALOG_ID, UNSAVED_DIALOG_CANCEL_ID,
     UNSAVED_DIALOG_DISCARD_ID, UNSAVED_DIALOG_SAVE_ID, UnsavedChangesDialogState,
     UnsavedDialogAction, UnsavedDocSummary,
+};
+pub use file_menu_view::{
+    FILE_MENU_BACK_ID, FILE_MENU_CLEAR_RECENT_ID, FILE_MENU_EXPORT_MD_ID,
+    FILE_MENU_EXPORT_SUBMENU_ID, FILE_MENU_IMPORT_FOUNTAIN_ID, FILE_MENU_IMPORT_SUBMENU_ID,
+    FILE_MENU_RECENT_FIRST_ID, FILE_MENU_RECENT_SUBMENU_ID,
 };
 pub use file_sync_ops::{
     EXTERNAL_DISK_CONFLICT_BANNER_ID, EXTERNAL_DISK_CONFLICT_KEEP_ID,
@@ -152,7 +157,8 @@ pub use margin_comments::{
 };
 pub use overlays::{
     BLOCK_MENU_COPY_ID, BLOCK_MENU_CUT_ID, BLOCK_MENU_DELETE_ID,
-    BLOCK_MENU_DUAL_DIALOGUE_TOGGLE_ID, BLOCK_MENU_PASTE_BELOW_ID,
+    BLOCK_MENU_DUAL_DIALOGUE_TOGGLE_ID, BLOCK_MENU_PASTE_BELOW_ID, BLOCK_MENU_SUBMENU_CARD_ID,
+    CONTEXT_MENU_ADD_DICT_ID, CONTEXT_MENU_IGNORE_SESSION_ID, CONTEXT_MENU_SPELL_FIRST_FIX_ID,
     CONVERT_METADATA_CONFIRM_NO_ID, CONVERT_METADATA_CONFIRM_POPUP_ID,
     CONVERT_METADATA_CONFIRM_YES_ID, INSERT_PICKER_PASTE_BUTTON_ID,
 };

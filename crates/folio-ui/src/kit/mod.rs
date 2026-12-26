@@ -41,14 +41,17 @@ pub use bubbles::{
 
 pub use buttons::{
     ChromeIconButtonSpec, ChromeMenuButtonSpec, ChromePrimaryButtonSpec, ConcentricPillState,
-    ConcentricPillStyleSpec, MenuActionRowSpec, MenuSubmenuRowSpec, SidebarTabButtonSpec,
-    accent_chip, back_nav_button, chrome_icon_button, chrome_icon_footprint_w, chrome_menu_button,
-    chrome_primary_button, chrome_toggle_style, concentric_pill_button_style,
-    danger_primary_button, ghost_button_style, icon_button, icon_label_button, icon_step_button,
-    menu_action_row, menu_icon_action_row, menu_row_style, menu_submenu_row, nav_item_style,
-    picker_tile_button, primary_button, primary_button_style, right_pill_segment_style,
-    secondary_button, secondary_button_style, sidebar_tab_button, subtle_button,
-    subtle_button_focused, tab_toggle_style,
+    ConcentricPillStyleSpec, MenuActionRowSpec, MenuDisclosureRowSpec, MenuSelectableRowSpec,
+    MenuSubmenuRowSpec, MenuSubtitleRowSpec, SidebarTabButtonSpec, accent_chip, back_nav_button,
+    chrome_icon_button, chrome_icon_footprint_w, chrome_menu_button, chrome_primary_button,
+    chrome_toggle_style, concentric_pill_button_style, danger_primary_button,
+    floating_disclosure_trigger, ghost_button_style, icon_button, icon_label_button,
+    icon_step_button, menu_action_row, menu_back_row, menu_disclosure_row, menu_dot_indicator,
+    menu_empty_hint, menu_icon_action_row, menu_icon_submenu_row, menu_row_style,
+    menu_selectable_row, menu_submenu_row, menu_subtitle_row, nav_item_style, picker_tile_button,
+    primary_button, primary_button_style, right_pill_segment_style, secondary_button,
+    secondary_button_style, sidebar_tab_button, subtle_button, subtle_button_focused,
+    tab_toggle_style,
 };
 pub use forms::{
     SegmentOption, checkbox_option, checkbox_style, dropdown, dropdown_trigger_style,
@@ -86,6 +89,46 @@ pub fn block_picker_max_width() -> f32 {
     } else {
         BLOCK_PICKER_MAX_WIDTH_PX
     }
+}
+
+/// Touch-aware logical width (px) for floating menus and submenu cards.
+///
+/// Desktop keeps `desktop_px` unchanged; touch density scales card width proportionally to
+/// touch typography so scaled menu rows and trailing format tags stay single-line. Callers
+/// still clamp the returned width to the live viewport with `ResponsiveMetrics::clamp_popover_width`.
+#[must_use]
+pub fn menu_card_width(desktop_px: f32) -> f32 {
+    if active_touch_density().is_touch() {
+        (desktop_px * 1.22).round()
+    } else {
+        desktop_px
+    }
+}
+
+/// Touch-aware maximum logical height (px) for scrollable floating menus and submenus.
+///
+/// Desktop keeps `desktop_px` unchanged; touch density expands the vertical budget to match
+/// taller `48 dp` rows before viewport clamping.
+#[must_use]
+pub fn menu_card_max_height(desktop_px: f32) -> f32 {
+    if active_touch_density().is_touch() {
+        (desktop_px * 1.45).round()
+    } else {
+        desktop_px
+    }
+}
+
+/// Vertical pitch (px) of one standard menu row plus inter-row spacing under the active density.
+#[must_use]
+pub fn menu_row_pitch_px() -> f32 {
+    touch_min_h().map_or(28.0, |h| h + 2.0)
+}
+
+/// Vertical top offset (px) that aligns a side-by-side submenu card with a trigger row sitting
+/// below `rows_above` menu rows and `hairlines_above` horizontal dividers.
+#[must_use]
+pub fn menu_side_submenu_offset_px(rows_above: usize, hairlines_above: usize) -> f32 {
+    (rows_above as f32) * menu_row_pitch_px() + (hairlines_above as f32) * 9.0
 }
 
 thread_local! {

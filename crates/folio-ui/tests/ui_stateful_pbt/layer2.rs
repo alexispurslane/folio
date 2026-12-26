@@ -26,13 +26,18 @@ use folio_ui::app::{
     AUTOCOMPLETE_POPUP_ID, BLOCK_EXPORT_DROPDOWN_ID, BLOCK_EXPORT_TRIGGER_ID, BLOCK_MENU_COPY_ID,
     BLOCK_MENU_CUT_ID, BLOCK_MENU_DELETE_ID,
     BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID, BLOCK_MENU_EDIT_TODO_NOTE_ID, BLOCK_MENU_FLAG_CRITIQUE_ID,
-    BLOCK_MENU_FLAG_TODO_ID, BLOCK_MENU_PASTE_BELOW_ID, BLOCK_MENU_TOGGLE_CRITIQUE_ID,
+    BLOCK_MENU_FLAG_TODO_ID, BLOCK_MENU_PASTE_BELOW_ID, BLOCK_MENU_SUBMENU_CARD_ID,
+    BLOCK_MENU_TOGGLE_CRITIQUE_ID,
     BLOCK_MENU_TOGGLE_TODO_ID, BlockFlagAction, CONFIRM_DELETE_BLOCKS_CANCEL_ID,
     CONFIRM_DELETE_BLOCKS_CONFIRM_ID, CONFIRM_DELETE_BLOCKS_DONT_ASK_ID,
     CONFIRM_DELETE_BLOCKS_MODAL_ID, EDIT_ENTITY_MODAL_ID, ENTITIES_ADD_BTN_ID, ENTITIES_FILTER_ALL_ID,
     ENTITIES_FILTER_CHARACTERS_ID, ENTITIES_FILTER_CONCEPTS_ID, ENTITIES_FILTER_LOCATIONS_ID,
     ENTITIES_FILTER_TERMS_ID, ENTITIES_SCRIPT_TIMING_ID, EXTERNAL_DISK_CONFLICT_BANNER_ID,
-    EXTERNAL_DISK_CONFLICT_KEEP_ID, EXTERNAL_DISK_CONFLICT_RELOAD_ID, FOCUS_FILTER_BAR_ID,
+    EXTERNAL_DISK_CONFLICT_KEEP_ID, EXTERNAL_DISK_CONFLICT_RELOAD_ID, FILE_MENU_BACK_ID,
+    FILE_MENU_CLEAR_RECENT_ID, FILE_MENU_EXPORT_MD_ID, FILE_MENU_EXPORT_SUBMENU_ID,
+    FILE_MENU_IMPORT_FOUNTAIN_ID, FILE_MENU_IMPORT_SUBMENU_ID, FILE_MENU_RECENT_FIRST_ID,
+    FILE_MENU_RECENT_SUBMENU_ID,
+    FOCUS_FILTER_BAR_ID,
     FOCUS_FILTER_CLEAR_ID, FOCUS_FILTER_NEXT_ID, FileMenuSubmenu, FolioApp, LeftDrawer,
     MARGIN_COMMENT_AUTHOR_ID, MARGIN_COMMENT_EDITOR_ID, MARGIN_COMMENT_INPUT_ID, METADATA_CARD_ID,
     METADATA_FIELD_ABSTRACT_ID, METADATA_FIELD_AFFILIATION_ID, METADATA_FIELD_CONTACT_ID,
@@ -6966,4 +6971,155 @@ fn l2_phone_bubble_c_scrolls_horizontally_to_underline_strikethrough_and_link() 
             .contains("<u>Alpha</u>"),
         "Underline action must wrap selected text in <u>...</u>"
     );
+}
+
+#[test]
+fn l2_phone_file_and_block_submenus_enforce_48dp_targets_and_navigate_cleanly() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (paths, _, _) = setup_fixtures(tmp.path(), false);
+    let mut app = boot_headless_app(
+        paths.settings_path.clone(),
+        paths.personal_dict_path.clone(),
+        paths.citations_db_path.clone(),
+        vec![paths.fixtures[0].clone()],
+    );
+    app.settings.recent_files = vec![paths.fixtures[0].clone()];
+
+    let phone_vp = Size::new(411.0, 914.0);
+    let _ = app.update(Message::WindowResized(phone_vp));
+    let _ = app.update(Message::WindowScaleFactorObserved(2.625));
+    let _ = app.pump_focused_pane_frame(phone_vp.width, phone_vp.height);
+
+    let click_id_at_vp = |app: &mut FolioApp, vp: Size, id: &str| {
+        let (bounds, msgs) = {
+            let mut sim = Simulator::with_size(IcedSettings::default(), vp, app.view());
+            let target = sim
+                .find(iced_test::selector::id(id.to_owned()))
+                .unwrap_or_else(|e| panic!("missing {id:?} at {vp:?}: {e:?}"));
+            let b = target.bounds();
+            sim.point_at(b.center());
+            let _ = sim.simulate(iced_test::simulator::click());
+            (b, sim.into_messages().collect::<Vec<_>>())
+        };
+        assert!(
+            apply_messages(app, msgs) > 0,
+            "clicking {id:?} at {vp:?} emitted 0 messages"
+        );
+        bounds
+    };
+
+    // Open File menu through real bottom-bar click, then drill into Export As and back.
+    let _ = click_id_at_vp(&mut app, phone_vp, TITLEBAR_FILE_MENU_ID);
+    let export_trig = click_id_at_vp(&mut app, phone_vp, FILE_MENU_EXPORT_SUBMENU_ID);
+    assert!(
+        export_trig.height >= 47.5,
+        "File > Export As trigger must be >= 48 dp on phone: {export_trig:?}"
+    );
+    assert_eq!(app.inspect_ui_state().file_menu_sub, FileMenuSubmenu::Export);
+
+    let md_bounds = {
+        let mut sim = Simulator::with_size(IcedSettings::default(), phone_vp, app.view());
+        sim.find(iced_test::selector::id(FILE_MENU_EXPORT_MD_ID.to_owned()))
+            .expect("Export Markdown row")
+            .bounds()
+    };
+    assert!(
+        md_bounds.height >= 47.5
+            && md_bounds.x >= -1.0
+            && md_bounds.x + md_bounds.width <= phone_vp.width + 1.0,
+        "Export As > Markdown row must be >= 48 dp and fit viewport: {md_bounds:?}"
+    );
+
+    let back_bounds = click_id_at_vp(&mut app, phone_vp, FILE_MENU_BACK_ID);
+    assert!(
+        back_bounds.height >= 47.5,
+        "Inline submenu Back row must be >= 48 dp on phone: {back_bounds:?}"
+    );
+    assert_eq!(app.inspect_ui_state().file_menu_sub, FileMenuSubmenu::None);
+
+    // Drill into Open Recent and verify both recent-file row and Clear Recent reach >= 48 dp.
+    let _ = click_id_at_vp(&mut app, phone_vp, FILE_MENU_RECENT_SUBMENU_ID);
+    assert_eq!(app.inspect_ui_state().file_menu_sub, FileMenuSubmenu::Recent);
+    {
+        let mut sim = Simulator::with_size(IcedSettings::default(), phone_vp, app.view());
+        let first_recent = sim
+            .find(iced_test::selector::id(FILE_MENU_RECENT_FIRST_ID.to_owned()))
+            .expect("first recent file row")
+            .bounds();
+        let clear_recent = sim
+            .find(iced_test::selector::id(FILE_MENU_CLEAR_RECENT_ID.to_owned()))
+            .expect("Clear Recent row")
+            .bounds();
+        assert!(
+            first_recent.height >= 47.5,
+            "Recent file row must be >= 48 dp on phone: {first_recent:?}"
+        );
+        assert!(
+            clear_recent.height >= 47.5,
+            "Clear Recent row must be >= 48 dp on phone: {clear_recent:?}"
+        );
+    }
+    let _ = click_id_at_vp(&mut app, phone_vp, FILE_MENU_BACK_ID);
+    assert_eq!(app.inspect_ui_state().file_menu_sub, FileMenuSubmenu::None);
+
+    // Drill into Import and verify Fountain row reaches >= 48 dp.
+    let _ = click_id_at_vp(&mut app, phone_vp, FILE_MENU_IMPORT_SUBMENU_ID);
+    assert_eq!(app.inspect_ui_state().file_menu_sub, FileMenuSubmenu::Import);
+    {
+        let mut sim = Simulator::with_size(IcedSettings::default(), phone_vp, app.view());
+        let fountain = sim
+            .find(iced_test::selector::id(FILE_MENU_IMPORT_FOUNTAIN_ID.to_owned()))
+            .expect("Import Fountain row")
+            .bounds();
+        assert!(
+            fountain.height >= 47.5,
+            "Import > Fountain row must be >= 48 dp on phone: {fountain:?}"
+        );
+    }
+    let _ = click_id_at_vp(&mut app, phone_vp, FILE_MENU_BACK_ID);
+    let _ = app.update(Message::CloseFileMenu);
+
+    // Desktop 1280x800 keeps submenus compact (< 40 px) and exact 148 px BlockMenu submenu card.
+    let _ = app.update(Message::WindowResized(SIM_VIEWPORT));
+    let _ = app.update(Message::WindowScaleFactorObserved(1.0));
+    let _ = app.pump_focused_pane_frame(SIM_VIEWPORT.width, SIM_VIEWPORT.height);
+    let _ = click_id_at_vp(&mut app, SIM_VIEWPORT, TITLEBAR_FILE_MENU_ID);
+    let _ = click_id_at_vp(&mut app, SIM_VIEWPORT, FILE_MENU_EXPORT_SUBMENU_ID);
+    {
+        let mut sim = Simulator::with_size(IcedSettings::default(), SIM_VIEWPORT, app.view());
+        let desk_md = sim
+            .find(iced_test::selector::id(FILE_MENU_EXPORT_MD_ID.to_owned()))
+            .expect("desktop Export Markdown row")
+            .bounds();
+        assert!(
+            desk_md.height < 40.0,
+            "desktop Export Markdown row must stay compact (< 40 px): {desk_md:?}"
+        );
+    }
+    let _ = app.update(Message::CloseFileMenu);
+
+    let pid = app.workspace.focused_pane;
+    let _ = app.update(Message::BlockGripperPress(pid, 0, 120.0, 180.0));
+    let _ = app.update(Message::BlockDragRelease);
+    let _ = app.update(Message::HoverBlockMenuSubmenu(Some(folio_core::BlockFlagKind::Todo)));
+    {
+        let mut sim = Simulator::with_size(IcedSettings::default(), SIM_VIEWPORT, app.view());
+        let sub_card = sim
+            .find(iced_test::selector::id(BLOCK_MENU_SUBMENU_CARD_ID.to_owned()))
+            .expect("desktop BlockMenu side submenu")
+            .bounds();
+        assert!(
+            (sub_card.width - 148.0).abs() <= 1.0,
+            "desktop BlockMenu side submenu must stay 148 px wide: {sub_card:?}"
+        );
+        let mark_row = sim
+            .find(iced_test::selector::id(BLOCK_MENU_TOGGLE_TODO_ID.to_owned()))
+            .expect("desktop BlockMenu Todo Mark")
+            .bounds();
+        assert!(
+            mark_row.height < 40.0,
+            "desktop BlockMenu submenu row must stay compact (< 40 px): {mark_row:?}"
+        );
+    }
+    let _ = app.update(Message::DismissOverlay);
 }

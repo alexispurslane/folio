@@ -2,14 +2,14 @@
 
 use super::{
     accent_hover_color, control_button_bg, control_button_border, count_badge, is_dark_palette,
-    on_accent_color, picker_badge_box, rgba, rgba_alpha, solid_hover_color, touch_dense_w,
-    touch_icon_px, touch_min_h, touch_text_px, touch_u32, with_id,
+    on_accent_color, picker_badge_box, rgba, rgba_alpha, rounded_surface, solid_hover_color,
+    touch_dense_w, touch_icon_px, touch_min_h, touch_pad, touch_text_px, touch_u32, with_id,
 };
 use crate::icons;
 use crate::motion_widgets::sidebar_ink_tab_style;
 use crate::theme::ThemePalette;
-use iced::widget::{Id, button, container, mouse_area, row, space, text};
-use iced::{Alignment, Background, Border, Color, Element, Length};
+use iced::widget::{Id, button, column, container, mouse_area, row, space, text};
+use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Vector};
 
 const ACTION_BUTTON_PADDING: [u16; 2] = [5, 11];
 
@@ -895,6 +895,7 @@ pub fn menu_action_row<'a, 'b, Message: Clone + 'a>(
         inner = inner.push(
             text(spec.trailing.to_owned())
                 .size(touch_text_px(10.5))
+                .wrapping(text::Wrapping::None)
                 .color(rgba(p.muted_ink)),
         );
     }
@@ -968,6 +969,7 @@ pub fn menu_submenu_row<'a, Message: Clone + 'a>(
         inner = inner.push(
             text(spec.trailing)
                 .size(touch_text_px(10.5))
+                .wrapping(text::Wrapping::None)
                 .color(rgba(p.muted_ink)),
         );
     }
@@ -997,6 +999,319 @@ pub fn menu_submenu_row<'a, Message: Clone + 'a>(
     } else {
         elem
     }
+}
+
+/// Full-width dropdown submenu trigger row with a touch-aware leading monochrome SVG icon.
+pub fn menu_icon_submenu_row<'a, Message: Clone + 'a>(
+    icon_bytes: &'static [u8],
+    mut spec: MenuSubmenuRowSpec<'a, Message>,
+    p: ThemePalette,
+) -> Element<'a, Message> {
+    let icon_col = if spec.active { p.accent } else { p.muted_ink };
+    spec.leading = Some(icons::icon_svg(icon_bytes, touch_icon_px(14.0), rgba(icon_col)).into());
+    menu_submenu_row(spec, p)
+}
+
+/// Full-width drill-down submenu header (`< Heading`) inside inline mobile submenus.
+pub fn menu_back_row<'a, Message: Clone + 'a>(
+    id: Option<&'static str>,
+    label: &'a str,
+    on_press: Message,
+    p: ThemePalette,
+) -> Element<'a, Message> {
+    let inner = row![
+        icons::icon_svg(icons::CHEVRON_LEFT_SVG, touch_icon_px(14.0), rgba(p.accent)),
+        text(label)
+            .size(touch_text_px(12.0))
+            .wrapping(text::Wrapping::None)
+            .color(rgba(p.ink)),
+    ]
+    .spacing(touch_u32(6))
+    .align_y(Alignment::Center);
+    let (content, pad, min_h) = action_button_box(inner, [7, 10], 12);
+    let mut btn = button(content)
+        .width(Length::Fill)
+        .padding(pad)
+        .style(move |_, status| menu_row_style(status, p))
+        .on_press(on_press);
+    if let Some(h) = min_h {
+        btn = btn.height(Length::Fixed(h));
+    }
+    let elem: Element<'a, Message> = btn.into();
+    if let Some(id) = id {
+        with_id(id, elem)
+    } else {
+        elem
+    }
+}
+
+/// Configuration for a full-width two-line menu or autocomplete list row.
+pub struct MenuSubtitleRowSpec<'a, Message> {
+    pub id: Option<&'static str>,
+    pub leading: Option<Element<'a, Message>>,
+    pub title: String,
+    pub subtitle: String,
+    pub note: Option<String>,
+    pub badge: Option<&'a str>,
+    pub selected: bool,
+    pub on_press: Message,
+}
+
+/// Full-width two-line selectable menu/list row (`Open Recent` files, citation autocomplete).
+pub fn menu_subtitle_row<'a, Message: Clone + 'a>(
+    spec: MenuSubtitleRowSpec<'a, Message>,
+    p: ThemePalette,
+) -> Element<'a, Message> {
+    let is_touch = touch_min_h().is_some();
+    let title_el = container(
+        text(spec.title)
+            .size(touch_text_px(12.0))
+            .wrapping(text::Wrapping::None)
+            .color(rgba(p.ink)),
+    )
+    .width(Length::Fill)
+    .clip(true);
+    let sub_el = container(
+        text(spec.subtitle)
+            .size(if is_touch { 12.5 } else { 10.0 })
+            .wrapping(text::Wrapping::None)
+            .color(rgba(p.muted_ink)),
+    )
+    .width(Length::Fill)
+    .clip(true);
+    let has_note = spec.note.is_some();
+    let mut text_col = column![title_el, sub_el].spacing(if has_note { 2 } else { 1 });
+    if let Some(note) = spec.note {
+        text_col = text_col.push(
+            text(note)
+                .size(if is_touch { 12.0 } else { 10.0 })
+                .color(rgba(p.accent)),
+        );
+    }
+
+    let mut inner = row![].spacing(touch_u32(8)).align_y(Alignment::Center);
+    if let Some(leading) = spec.leading {
+        inner = inner.push(leading);
+    }
+    inner = inner.push(text_col.width(Length::Fill));
+    if let Some(badge) = spec.badge {
+        let pill = container(
+            text(badge)
+                .size(if is_touch { 12.0 } else { 10.0 })
+                .wrapping(text::Wrapping::None)
+                .color(rgba(p.accent)),
+        )
+        .padding(touch_pad([2, 6]))
+        .style(move |_| rounded_surface(p.selection, 4.0.into()));
+        inner = inner.push(pill);
+    }
+
+    let selected = spec.selected;
+    let mut btn = if let Some(min_h) = touch_min_h() {
+        if has_note {
+            button(inner).width(Length::Fill).padding([8, 12])
+        } else {
+            button(
+                container(inner)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .center_y(Length::Fill),
+            )
+            .width(Length::Fill)
+            .height(Length::Fixed(min_h.max(52.0)))
+            .padding([0, 12])
+        }
+    } else {
+        button(inner).width(Length::Fill).padding([5, 10])
+    };
+    btn = btn
+        .style(move |_, status| {
+            if selected {
+                nav_item_style(true, status, p)
+            } else {
+                menu_row_style(status, p)
+            }
+        })
+        .on_press(spec.on_press);
+    let elem: Element<'a, Message> = btn.into();
+    if let Some(id) = spec.id {
+        with_id(id, elem)
+    } else {
+        elem
+    }
+}
+
+/// Configuration for a single-line keyboard-selectable popup option row.
+pub struct MenuSelectableRowSpec<'a, Message> {
+    pub id: Option<Id>,
+    pub label: &'a str,
+    pub detail: Option<&'a str>,
+    pub selected: bool,
+    pub on_press: Message,
+}
+
+/// Single-line keyboard-selectable popup row (screenplay/entity autocomplete) with `48 dp`
+/// touch height in touch mode.
+pub fn menu_selectable_row<'a, Message: Clone + 'a>(
+    spec: MenuSelectableRowSpec<'a, Message>,
+    p: ThemePalette,
+) -> Element<'a, Message> {
+    let selected = spec.selected;
+    let mut inner = row![
+        text(spec.label)
+            .size(touch_text_px(12.5))
+            .wrapping(text::Wrapping::None)
+            .color(rgba(if selected { p.accent } else { p.ink })),
+        space::horizontal(),
+    ]
+    .spacing(touch_u32(8))
+    .align_y(Alignment::Center);
+    if let Some(detail) = spec.detail {
+        inner = inner.push(
+            text(detail)
+                .size(touch_text_px(10.5))
+                .wrapping(text::Wrapping::None)
+                .color(rgba(p.muted_ink)),
+        );
+    }
+    let (content, pad, min_h) = action_button_box(inner, [5, 8], 12);
+    let mut btn = button(content)
+        .width(Length::Fill)
+        .padding(pad)
+        .style(move |_, status| nav_item_style(selected, status, p))
+        .on_press(spec.on_press);
+    if let Some(h) = min_h {
+        btn = btn.height(Length::Fixed(h));
+    }
+    if let Some(id) = spec.id {
+        container(btn).id(id).width(Length::Fill).into()
+    } else {
+        btn.into()
+    }
+}
+
+/// Configuration for a menu or inline disclosure toggle row (`label` + up/down chevron).
+pub struct MenuDisclosureRowSpec<'a, Message> {
+    pub id: Option<&'static str>,
+    pub label: &'a str,
+    pub expanded: bool,
+    pub fill_width: bool,
+    pub text_color: [f32; 4],
+    pub on_press: Message,
+}
+
+/// Menu collapse header (`Export ▴`) or inline disclosure toggle (`Show scholarly fields ▾`)
+/// with `48 dp` touch height in touch mode.
+pub fn menu_disclosure_row<'a, Message: Clone + 'a>(
+    spec: MenuDisclosureRowSpec<'a, Message>,
+    p: ThemePalette,
+) -> Element<'a, Message> {
+    let chevron = if spec.expanded {
+        icons::CHEVRON_UP_SVG
+    } else {
+        icons::CHEVRON_DOWN_SVG
+    };
+    let fg = rgba(spec.text_color);
+    let mut inner = row![
+        text(spec.label)
+            .size(touch_text_px(11.5))
+            .wrapping(text::Wrapping::None)
+            .color(fg),
+    ]
+    .spacing(touch_u32(5))
+    .align_y(Alignment::Center);
+    if spec.fill_width {
+        inner = inner.push(space::horizontal()).width(Length::Fill);
+    }
+    inner = inner.push(icons::icon_svg(chevron, touch_icon_px(12.5), fg));
+    let desktop_pad = if spec.fill_width { [5, 10] } else { [4, 8] };
+    let (content, pad, min_h) = action_button_box(inner, desktop_pad, 12);
+    let mut btn = button(content)
+        .padding(pad)
+        .style(move |_, status| menu_row_style(status, p))
+        .on_press(spec.on_press);
+    if spec.fill_width {
+        btn = btn.width(Length::Fill);
+    }
+    if let Some(h) = min_h {
+        btn = btn.height(Length::Fixed(h));
+    }
+    let elem: Element<'a, Message> = btn.into();
+    if let Some(id) = spec.id {
+        with_id(id, elem)
+    } else {
+        elem
+    }
+}
+
+/// Elevated floating dropdown trigger button (`Export ▾`) pinned over Table and Bibliography
+/// blocks, enforcing `48 dp` minimum height in touch mode.
+pub fn floating_disclosure_trigger<'a, Message: Clone + 'a>(
+    id: &'static str,
+    label: &'a str,
+    on_press: Message,
+    p: ThemePalette,
+) -> Element<'a, Message> {
+    let inner = row![
+        text(label)
+            .size(touch_text_px(11.5))
+            .wrapping(text::Wrapping::None)
+            .color(rgba(p.ink)),
+        icons::icon_svg(
+            icons::CHEVRON_DOWN_SVG,
+            touch_icon_px(12.5),
+            rgba(p.muted_ink),
+        ),
+    ]
+    .spacing(touch_u32(5))
+    .align_y(Alignment::Center);
+    let (content, pad, min_h) = action_button_box(inner, [4, 9], 12);
+    let mut btn = button(content)
+        .padding(pad)
+        .style(move |_, status| button::Style {
+            shadow: Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, 0.16),
+                offset: Vector::new(0.0, 2.0),
+                blur_radius: 6.0,
+            },
+            ..secondary_button_style(status, p)
+        })
+        .on_press(on_press);
+    if let Some(h) = min_h {
+        btn = btn.height(Length::Fixed(h));
+    }
+    with_id(id, btn)
+}
+
+/// Quiet muted empty-state hint row inside menus and submenus (`No recent files yet`, etc.).
+pub fn menu_empty_hint<'a, Message: 'a>(
+    message: &'a str,
+    p: ThemePalette,
+) -> Element<'a, Message> {
+    container(
+        text(message)
+            .size(touch_text_px(11.5))
+            .color(rgba(p.muted_ink)),
+    )
+    .padding(touch_pad([8, 10]))
+    .into()
+}
+
+/// Colored circular status dot centered inside the same square icon slot as [`menu_icon_action_row`]
+/// so dotted rows (such as Block Menu flags) align cleanly with icon rows across densities.
+pub fn menu_dot_indicator<'a, Message: 'a>(color: [f32; 4]) -> Element<'a, Message> {
+    let slot = touch_icon_px(14.0);
+    let dot_sz = if touch_min_h().is_some() { 9.0 } else { 7.0 };
+    let dot = container(space::horizontal())
+        .width(Length::Fixed(dot_sz))
+        .height(Length::Fixed(dot_sz))
+        .style(move |_| rounded_surface(color, 99.0.into()));
+    container(dot)
+        .width(Length::Fixed(slot))
+        .height(Length::Fixed(slot))
+        .center_x(Length::Fixed(slot))
+        .center_y(Length::Fixed(slot))
+        .into()
 }
 
 /// Settings sidebar navigation item style (borderless rounded pill with selection tint).

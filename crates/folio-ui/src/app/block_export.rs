@@ -11,14 +11,16 @@ use folio_cite::{
     export_bibliography_plain_text, export_bibtex, export_csl_json, export_hayagriva_yaml,
 };
 use folio_core::{BlockData, table_to_csv, table_to_xlsx};
-use iced::widget::{Id, button, column, container, pin, row, space, text};
-use iced::{Alignment, Color, Element, Length, Shadow, Task, Vector};
+use iced::widget::{Id, column, container, pin};
+use iced::{Element, Length, Task};
 use std::path::Path;
 
 /// Iced widget ID for the upper-right hover "Export" trigger button.
 pub const BLOCK_EXPORT_TRIGGER_ID: &str = "block-export-trigger";
 /// Iced widget ID for the open upper-right export format dropdown card.
 pub const BLOCK_EXPORT_DROPDOWN_ID: &str = "block-export-dropdown";
+/// Iced widget ID for the open export dropdown's collapse header row.
+pub const BLOCK_EXPORT_HEADER_ID: &str = "block-export-header";
 
 const TRIGGER_W_EST: f32 = 84.0;
 const TABLE_DROPDOWN_W: f32 = 196.0;
@@ -500,42 +502,21 @@ impl FolioApp {
                 6.0
             };
         let right_x = br.x + br.width - right_inset;
-        let btn_x = (right_x - TRIGGER_W_EST).max(br.x + 6.0);
+        let trigger_w = kit::menu_card_width(TRIGGER_W_EST);
+        let btn_x = (right_x - trigger_w).max(br.x + 6.0);
         let top_y = (br.y + 6.0).clamp(8.0, (vp_h - 36.0).max(8.0));
 
-        let label_row = row![
-            text("Export")
-                .size(11.5)
-                .wrapping(text::Wrapping::None)
-                .color(kit::rgba(p.ink)),
-            crate::icons::icon_svg(
-                crate::icons::CHEVRON_DOWN_SVG,
-                12.5,
-                kit::rgba(p.muted_ink),
-            ),
-        ]
-        .spacing(5)
-        .align_y(Alignment::Center);
-
-        let trigger = kit::with_id(
+        let trigger = kit::floating_disclosure_trigger(
             BLOCK_EXPORT_TRIGGER_ID,
-            button(label_row)
-                .padding([4, 9])
-                .style(move |_, status| button::Style {
-                    shadow: Shadow {
-                        color: Color::from_rgba(0.0, 0.0, 0.0, 0.16),
-                        offset: Vector::new(0.0, 2.0),
-                        blur_radius: 6.0,
-                    },
-                    ..kit::secondary_button_style(status, p)
-                })
-                .on_press(Message::BlockExport(BlockExportAction::Open {
-                    pane_id,
-                    block_idx: br.block_idx,
-                    kind,
-                    right_x,
-                    top_y,
-                })),
+            "Export",
+            Message::BlockExport(BlockExportAction::Open {
+                pane_id,
+                block_idx: br.block_idx,
+                kind,
+                right_x,
+                top_y,
+            }),
+            p,
         );
 
         pin(iced::widget::opaque(trigger))
@@ -551,31 +532,25 @@ impl FolioApp {
         origin_y: f32,
     ) -> Element<'a, Message> {
         let p = self.active_theme().palette();
-        let menu_w = match menu.kind {
+        let desktop_w = match menu.kind {
             BlockExportKind::Table => TABLE_DROPDOWN_W,
             BlockExportKind::Bibliography => BIB_DROPDOWN_W,
         };
+        let menu_w = self
+            .responsive_metrics()
+            .clamp_popover_width(kit::menu_card_width(desktop_w));
 
-        let header = button(
-            row![
-                text("Export")
-                    .size(11.5)
-                    .wrapping(text::Wrapping::None)
-                    .color(kit::rgba(p.accent)),
-                space::horizontal(),
-                crate::icons::icon_svg(
-                    crate::icons::CHEVRON_UP_SVG,
-                    12.5,
-                    kit::rgba(p.accent),
-                ),
-            ]
-            .align_y(Alignment::Center)
-            .width(Length::Fill),
-        )
-        .width(Length::Fill)
-        .padding([5, 10])
-        .style(move |_, status| kit::menu_row_style(status, p))
-        .on_press(Message::BlockExport(BlockExportAction::Close));
+        let header = kit::menu_disclosure_row(
+            kit::MenuDisclosureRowSpec {
+                id: Some(BLOCK_EXPORT_HEADER_ID),
+                label: "Export",
+                expanded: true,
+                fill_width: true,
+                text_color: p.accent,
+                on_press: Message::BlockExport(BlockExportAction::Close),
+            },
+            p,
+        );
 
         let mut items = column![header, kit::hairline_h(p.border)].spacing(2);
         match menu.kind {
@@ -638,17 +613,16 @@ fn export_format_row<'a>(
     on_press: Message,
     p: crate::theme::ThemePalette,
 ) -> Element<'a, Message> {
-    kit::with_id(
-        id,
-        button(
-            text(label)
-                .size(12.0)
-                .wrapping(text::Wrapping::None)
-                .color(kit::rgba(p.ink)),
-        )
-        .width(Length::Fill)
-        .padding([6, 10])
-        .style(move |_, status| kit::menu_row_style(status, p))
-        .on_press(on_press),
+    kit::menu_action_row(
+        kit::MenuActionRowSpec {
+            id: Some(id),
+            leading: None,
+            label,
+            trailing: "",
+            text_color: None,
+            on_press: Some(on_press),
+            on_hover: None,
+        },
+        p,
     )
 }

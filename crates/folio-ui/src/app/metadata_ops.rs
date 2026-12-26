@@ -1299,30 +1299,27 @@ fn view_metadata_card_toggle<'a>(
         .into();
     }
 
-    let (label, chevron_svg) = match (has_script_blocks, toggled) {
-        (true, false) => ("Show scholarly fields", crate::icons::CHEVRON_DOWN_SVG),
-        (true, true) => ("Hide scholarly fields", crate::icons::CHEVRON_UP_SVG),
-        (false, false) => ("Show title page fields", crate::icons::CHEVRON_DOWN_SVG),
-        (false, true) => ("Hide title page fields", crate::icons::CHEVRON_UP_SVG),
+    let label = match (has_script_blocks, toggled) {
+        (true, false) => "Show scholarly fields",
+        (true, true) => "Hide scholarly fields",
+        (false, false) => "Show title page fields",
+        (false, true) => "Hide title page fields",
     };
 
-    let toggle_btn = button(
-        row![
-            text(label)
-                .size(11.5)
-                .wrapping(text::Wrapping::None)
-                .color(kit::rgba(p.muted_ink)),
-            crate::icons::icon_svg(chevron_svg, 12.5, kit::rgba(p.muted_ink)),
-        ]
-        .spacing(4)
-        .align_y(Alignment::Center),
-    )
-    .padding([4, 8])
-    .style(move |_, status| kit::menu_row_style(status, p))
-    .on_press(Message::Metadata(MetadataAction::ToggleSecondarySection {
-        pane_id: target.pane_id,
-        doc_id,
-    }));
+    let toggle_btn = kit::menu_disclosure_row(
+        kit::MenuDisclosureRowSpec {
+            id: None,
+            label,
+            expanded: toggled,
+            fill_width: false,
+            text_color: p.muted_ink,
+            on_press: Message::Metadata(MetadataAction::ToggleSecondarySection {
+                pane_id: target.pane_id,
+                doc_id,
+            }),
+        },
+        p,
+    );
 
     container(toggle_btn)
         .id(target.widget_id(METADATA_TOGGLE_SECONDARY_ID))

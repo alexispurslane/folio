@@ -11,8 +11,18 @@ use crate::doc_widget::UnclampedPin;
 use crate::responsive::SidebarPlacement;
 use crate::{icons, kit};
 use folio_core::KeymapMode;
-use iced::widget::{button, column, container, mouse_area, row, space, stack, text};
+use iced::widget::{column, container, mouse_area, row, space, stack};
 use iced::{Alignment, Element, Length, Padding};
+
+/// Stable widget IDs for File menu submenu triggers, inline back button, and submenu rows.
+pub const FILE_MENU_BACK_ID: &str = "file-menu-back";
+pub const FILE_MENU_RECENT_SUBMENU_ID: &str = "file-menu-recent-submenu";
+pub const FILE_MENU_IMPORT_SUBMENU_ID: &str = "file-menu-import-submenu";
+pub const FILE_MENU_EXPORT_SUBMENU_ID: &str = "file-menu-export-submenu";
+pub const FILE_MENU_CLEAR_RECENT_ID: &str = "file-menu-clear-recent";
+pub const FILE_MENU_EXPORT_MD_ID: &str = "file-menu-export-md";
+pub const FILE_MENU_IMPORT_FOUNTAIN_ID: &str = "file-menu-import-fountain";
+pub const FILE_MENU_RECENT_FIRST_ID: &str = "file-menu-recent-0";
 
 impl FolioApp {
     pub(super) fn view_file_menu(&self) -> Element<'_, Message> {
@@ -35,12 +45,15 @@ impl FolioApp {
         let appear_shift = ((1.0 - self.motion.modal_appear.value()) * 6.0).round();
         let bottom_bar = resp.uses_bottom_bar();
         let menu_y = resp.titlebar_height() + 4.0 + appear_shift;
-        let menu_w = if inline {
-            resp.clamp_popover_width(252.0)
+        let menu_w = resp.clamp_popover_width(kit::menu_card_width(if inline {
+            252.0
         } else {
-            resp.clamp_popover_width(236.0)
-        };
-        let max_menu_h = resp.clamp_popover_height(520.0, resp.titlebar_height() + 18.0);
+            236.0
+        }));
+        let max_menu_h = resp.clamp_popover_height(
+            kit::menu_card_max_height(520.0),
+            resp.titlebar_height() + 18.0,
+        );
         let active_sub = self.overlay.file_menu_submenu();
 
         let backdrop = mouse_area(
@@ -61,22 +74,41 @@ impl FolioApp {
                     .padding(6)
                     .style(move |_| kit::elevated_popover_surface(p)),
             );
+            let side_offset = |rows_above: usize, hairlines_above: usize| {
+                if resp.is_short_height() {
+                    0.0
+                } else {
+                    kit::menu_side_submenu_offset_px(rows_above, hairlines_above)
+                }
+            };
             match active_sub {
                 FileMenuSubmenu::None => primary_card,
                 FileMenuSubmenu::Recent => self.view_file_menu_side_submenu(
                     primary_card,
                     self.build_file_menu_recent_items(),
-                    (256.0, if resp.is_short_height() { 0.0 } else { 56.0 }, max_menu_h),
+                    (
+                        resp.clamp_popover_width(kit::menu_card_width(256.0)),
+                        side_offset(2, 0),
+                        max_menu_h,
+                    ),
                 ),
                 FileMenuSubmenu::Import => self.view_file_menu_side_submenu(
                     primary_card,
                     self.build_file_menu_import_items(),
-                    (214.0, if resp.is_short_height() { 0.0 } else { 158.0 }, max_menu_h),
+                    (
+                        resp.clamp_popover_width(kit::menu_card_width(214.0)),
+                        side_offset(5, 2),
+                        max_menu_h,
+                    ),
                 ),
                 FileMenuSubmenu::Export => self.view_file_menu_side_submenu(
                     primary_card,
                     self.build_file_menu_export_items(),
-                    (214.0, if resp.is_short_height() { 0.0 } else { 188.0 }, max_menu_h),
+                    (
+                        resp.clamp_popover_width(kit::menu_card_width(214.0)),
+                        side_offset(6, 2),
+                        max_menu_h,
+                    ),
                 ),
             }
         };
@@ -116,10 +148,11 @@ impl FolioApp {
                            shortcut: &'static str,
                            msg: Message|
          -> Element<'_, Message> {
-            kit::menu_action_row(
+            kit::menu_icon_action_row(
+                icon_bytes,
                 kit::MenuActionRowSpec {
                     id: None,
-                    leading: Some(icons::icon_svg(icon_bytes, 14.0, kit::rgba(p.muted_ink)).into()),
+                    leading: None,
                     label,
                     trailing: if show_shortcuts { shortcut } else { "" },
                     text_color: None,
@@ -129,16 +162,17 @@ impl FolioApp {
                 p,
             )
         };
-        let file_submenu = |icon_bytes: &'static [u8],
+        let file_submenu = |id: &'static str,
+                            icon_bytes: &'static [u8],
                             label: &'static str,
                             sub: FileMenuSubmenu|
          -> Element<'_, Message> {
             let active = active_sub == sub;
-            let ic_col = kit::rgba(if active { p.accent } else { p.muted_ink });
-            kit::menu_submenu_row(
+            kit::menu_icon_submenu_row(
+                icon_bytes,
                 kit::MenuSubmenuRowSpec {
-                    id: None,
-                    leading: Some(icons::icon_svg(icon_bytes, 14.0, ic_col).into()),
+                    id: Some(id),
+                    leading: None,
                     label,
                     trailing: "",
                     active,
@@ -173,7 +207,12 @@ impl FolioApp {
                 },
                 Message::OpenFileDialog,
             ),
-            file_submenu(icons::CLOCK_SVG, "Open Recent", FileMenuSubmenu::Recent),
+            file_submenu(
+                FILE_MENU_RECENT_SUBMENU_ID,
+                icons::CLOCK_SVG,
+                "Open Recent",
+                FileMenuSubmenu::Recent,
+            ),
             kit::hairline_h(p.border),
             file_action(
                 icons::SAVE_SVG,
@@ -196,8 +235,18 @@ impl FolioApp {
                 Message::SaveAsActiveDocument,
             ),
             kit::hairline_h(p.border),
-            file_submenu(icons::IMPORT_SVG, "Import", FileMenuSubmenu::Import),
-            file_submenu(icons::EXPORT_SVG, "Export As", FileMenuSubmenu::Export),
+            file_submenu(
+                FILE_MENU_IMPORT_SUBMENU_ID,
+                icons::IMPORT_SVG,
+                "Import",
+                FileMenuSubmenu::Import,
+            ),
+            file_submenu(
+                FILE_MENU_EXPORT_SUBMENU_ID,
+                icons::EXPORT_SVG,
+                "Export As",
+                FileMenuSubmenu::Export,
+            ),
             kit::hairline_h(p.border),
             file_action(
                 icons::FILE_TEXT_SVG,
@@ -223,18 +272,12 @@ impl FolioApp {
             FileMenuSubmenu::Import => "Import",
             FileMenuSubmenu::Export => "Export As",
         };
-        let back_row = button(
-            row![
-                icons::icon_svg(icons::CHEVRON_LEFT_SVG, 14.0, kit::rgba(p.accent)),
-                text(heading).size(12.0).color(kit::rgba(p.ink)),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .padding([7, 10])
-        .style(move |_, status| kit::menu_row_style(status, p))
-        .on_press(Message::SetFileMenuSubmenu(FileMenuSubmenu::None));
+        let back_row = kit::menu_back_row(
+            Some(FILE_MENU_BACK_ID),
+            heading,
+            Message::SetFileMenuSubmenu(FileMenuSubmenu::None),
+            p,
+        );
 
         let items = match sub {
             FileMenuSubmenu::None => column![].into(),
@@ -287,16 +330,9 @@ impl FolioApp {
         let p = self.active_theme().palette();
         let mut sub_col = column![].spacing(2);
         if self.settings.recent_files.is_empty() {
-            sub_col = sub_col.push(
-                container(
-                    text("No recent files yet")
-                        .size(11.5)
-                        .color(kit::rgba(p.muted_ink)),
-                )
-                .padding([8, 10]),
-            );
+            sub_col = sub_col.push(kit::menu_empty_hint("No recent files yet", p));
         } else {
-            for path in &self.settings.recent_files {
+            for (idx, path) in self.settings.recent_files.iter().enumerate() {
                 let name = path
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -307,34 +343,34 @@ impl FolioApp {
                     .and_then(|dir| dir.to_str())
                     .map(|s| truncate(s, 36))
                     .unwrap_or_default();
-                let item = button(
-                    column![
-                        text(truncate(&name, 30)).size(12.0).color(kit::rgba(p.ink)),
-                        text(parent).size(10.0).color(kit::rgba(p.muted_ink)),
-                    ]
-                    .spacing(1),
-                )
-                .width(Length::Fill)
-                .padding([5, 10])
-                .style(move |_, status| kit::menu_row_style(status, p))
-                .on_press(Message::OpenRecentFile(path.clone()));
-                sub_col = sub_col.push(item);
+                sub_col = sub_col.push(kit::menu_subtitle_row(
+                    kit::MenuSubtitleRowSpec {
+                        id: (idx == 0).then_some(FILE_MENU_RECENT_FIRST_ID),
+                        leading: None,
+                        title: truncate(&name, 30),
+                        subtitle: parent,
+                        note: None,
+                        badge: None,
+                        selected: false,
+                        on_press: Message::OpenRecentFile(path.clone()),
+                    },
+                    p,
+                ));
             }
             sub_col = sub_col.push(kit::hairline_h(p.border)).push(
-                button(
-                    row![
-                        icons::icon_svg(icons::TRASH_SVG, 14.0, kit::rgba(p.muted_ink)),
-                        text("Clear Recent")
-                            .size(11.5)
-                            .color(kit::rgba(p.muted_ink)),
-                    ]
-                    .spacing(7)
-                    .align_y(Alignment::Center),
-                )
-                .width(Length::Fill)
-                .padding([6, 10])
-                .style(move |_, status| kit::menu_row_style(status, p))
-                .on_press(Message::ClearRecentFiles),
+                kit::menu_icon_action_row(
+                    icons::TRASH_SVG,
+                    kit::MenuActionRowSpec {
+                        id: Some(FILE_MENU_CLEAR_RECENT_ID),
+                        leading: None,
+                        label: "Clear Recent",
+                        trailing: "",
+                        text_color: Some(p.muted_ink),
+                        on_press: Some(Message::ClearRecentFiles),
+                        on_hover: None,
+                    },
+                    p,
+                ),
             );
         }
         sub_col.into()
@@ -342,33 +378,37 @@ impl FolioApp {
 
     fn file_menu_format_row<'a>(
         &'a self,
+        id: Option<&'static str>,
         label: &'static str,
         ext: &'static str,
         msg: Message,
     ) -> Element<'a, Message> {
         let p = self.active_theme().palette();
-        button(
-            row![
-                icons::icon_svg(icons::FILE_TEXT_SVG, 14.0, kit::rgba(p.muted_ink)),
-                text(label).size(12.0).color(kit::rgba(p.ink)),
-                space::horizontal(),
-                text(ext).size(10.5).color(kit::rgba(p.muted_ink)),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
+        kit::menu_icon_action_row(
+            icons::FILE_TEXT_SVG,
+            kit::MenuActionRowSpec {
+                id,
+                leading: None,
+                label,
+                trailing: ext,
+                text_color: None,
+                on_press: Some(msg),
+                on_hover: None,
+            },
+            p,
         )
-        .width(Length::Fill)
-        .padding([6, 10])
-        .style(move |_, status| kit::menu_row_style(status, p))
-        .on_press(msg)
-        .into()
     }
 
     fn build_file_menu_import_items(&self) -> Element<'_, Message> {
         column![
-            self.file_menu_format_row("Fountain", ".fountain", Message::ImportFountain),
-            self.file_menu_format_row("Fade In", ".fadein", Message::ImportFadeIn),
-            self.file_menu_format_row("Final Draft", ".fdx", Message::ImportFdx),
+            self.file_menu_format_row(
+                Some(FILE_MENU_IMPORT_FOUNTAIN_ID),
+                "Fountain",
+                ".fountain",
+                Message::ImportFountain,
+            ),
+            self.file_menu_format_row(None, "Fade In", ".fadein", Message::ImportFadeIn),
+            self.file_menu_format_row(None, "Final Draft", ".fdx", Message::ImportFdx),
         ]
         .spacing(2)
         .into()
@@ -377,15 +417,30 @@ impl FolioApp {
     fn build_file_menu_export_items(&self) -> Element<'_, Message> {
         let p = self.active_theme().palette();
         column![
-            self.file_menu_format_row("Markdown", ".md", Message::ExportMarkdown),
-            self.file_menu_format_row("BibTeX", ".bib", Message::ExportBibtex),
-            self.file_menu_format_row("CSL-JSON", ".json", Message::ExportCslJson),
-            self.file_menu_format_row("Hayagriva YAML", ".yaml", Message::ExportHayagrivaYaml),
-            self.file_menu_format_row("HTML Essay", ".html", Message::ExportHtml),
+            self.file_menu_format_row(
+                Some(FILE_MENU_EXPORT_MD_ID),
+                "Markdown",
+                ".md",
+                Message::ExportMarkdown,
+            ),
+            self.file_menu_format_row(None, "BibTeX", ".bib", Message::ExportBibtex),
+            self.file_menu_format_row(None, "CSL-JSON", ".json", Message::ExportCslJson),
+            self.file_menu_format_row(
+                None,
+                "Hayagriva YAML",
+                ".yaml",
+                Message::ExportHayagrivaYaml,
+            ),
+            self.file_menu_format_row(None, "HTML Essay", ".html", Message::ExportHtml),
             kit::hairline_h(p.border),
-            self.file_menu_format_row("Fountain", ".fountain", Message::ExportFountain),
-            self.file_menu_format_row("Final Draft", ".fdx", Message::ExportFdx),
-            self.file_menu_format_row("Screenplay PDF", ".pdf", Message::ExportScreenplayPdf),
+            self.file_menu_format_row(None, "Fountain", ".fountain", Message::ExportFountain),
+            self.file_menu_format_row(None, "Final Draft", ".fdx", Message::ExportFdx),
+            self.file_menu_format_row(
+                None,
+                "Screenplay PDF",
+                ".pdf",
+                Message::ExportScreenplayPdf,
+            ),
         ]
         .spacing(2)
         .into()

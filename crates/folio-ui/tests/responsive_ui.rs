@@ -10,9 +10,16 @@ use folio_integrations::atproto::{
 use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::FontLibrary;
 use folio_ui::app::{
-    ACTIVE_BLOCK_HANDLE_PILL_ID, CITATION_EDITOR_MODAL_ID, EDIT_ENTITY_CANCEL_ID,
+    ACTIVE_BLOCK_HANDLE_PILL_ID, BLOCK_EXPORT_DROPDOWN_ID, BLOCK_EXPORT_HEADER_ID,
+    BLOCK_EXPORT_TRIGGER_ID, BLOCK_MENU_EDIT_TODO_NOTE_ID, BLOCK_MENU_FLAG_TODO_ID,
+    BLOCK_MENU_SUBMENU_CARD_ID, BLOCK_MENU_TOGGLE_TODO_ID, BlockExportAction, BlockExportKind,
+    CITATION_EDITOR_MODAL_ID, CONTEXT_MENU_ADD_DICT_ID, CONTEXT_MENU_IGNORE_SESSION_ID,
+    CONTEXT_MENU_SPELL_FIRST_FIX_ID, EDIT_ENTITY_CANCEL_ID,
     EDIT_ENTITY_MODAL_ID, EDIT_ENTITY_NAME_INPUT_ID, EDIT_ENTITY_SAVE_ID, EntitiesInspectorAction,
-    FileMenuSubmenu, FolioBootConfig, IntegrationsAction, KILL_RING_MODAL_ID,
+    FILE_MENU_BACK_ID, FILE_MENU_CLEAR_RECENT_ID, FILE_MENU_EXPORT_MD_ID,
+    FILE_MENU_EXPORT_SUBMENU_ID, FILE_MENU_IMPORT_FOUNTAIN_ID, FILE_MENU_IMPORT_SUBMENU_ID,
+    FILE_MENU_RECENT_FIRST_ID, FILE_MENU_RECENT_SUBMENU_ID, FileMenuSubmenu, FolioBootConfig,
+    IntegrationsAction, KILL_RING_MODAL_ID,
     LEFT_OVERLAY_DRAWER_ID, LeftDrawer, MARGIN_COMMENT_EDITOR_ID, Message,
     OVERLAY_SIDEBAR_SCRIM_ID, PUBLISH_CANCEL_ID, PUBLISH_DIALOG_ID, PUBLISH_SUBMIT_ID,
     RIGHT_OVERLAY_DRAWER_ID, RIGHT_TAB_ENTITIES_ID, RightDrawer, SESSION_TIMER_POPOVER_ID,
@@ -392,6 +399,60 @@ proptest! {
             prop_assert_eq!(expected_density, ChromeTouchDensity::Desktop);
             prop_assert!(m.titlebar_height() <= 44.0);
         }
+    }
+
+    #[test]
+    fn pbt_kit_menu_geometry_scales_monotonically_on_touch_and_preserves_desktop(
+        w_a in 120.0f32..=420.0,
+        w_b in 120.0f32..=420.0,
+        h_a in 240.0f32..=720.0,
+        h_b in 240.0f32..=720.0,
+        rows_a in 0usize..=12,
+        rows_b in 0usize..=12,
+        hairlines in 0usize..=5,
+        phone_w in 320.0f32..=1024.0,
+    ) {
+        let (w_lo, w_hi) = if w_a <= w_b { (w_a, w_b) } else { (w_b, w_a) };
+        let (h_lo, h_hi) = if h_a <= h_b { (h_a, h_b) } else { (h_b, h_a) };
+        let (r_lo, r_hi) = if rows_a <= rows_b { (rows_a, rows_b) } else { (rows_b, rows_a) };
+
+        // Desktop density is strictly invariant (exact desktop baseline metrics).
+        folio_ui::kit::with_touch_density(ChromeTouchDensity::Desktop, || {
+            prop_assert_eq!(folio_ui::kit::menu_card_width(w_lo), w_lo);
+            prop_assert_eq!(folio_ui::kit::menu_card_max_height(h_lo), h_lo);
+            prop_assert_eq!(folio_ui::kit::menu_row_pitch_px(), 28.0);
+            prop_assert_eq!(
+                folio_ui::kit::menu_side_submenu_offset_px(r_lo, hairlines),
+                (r_lo as f32) * 28.0 + (hairlines as f32) * 9.0
+            );
+            Ok(())
+        })?;
+
+        // Touch density scales width, max height, row pitch, and side submenu offset monotonically.
+        let touch = ChromeTouchDensity::from_chrome(true, phone_w);
+        folio_ui::kit::with_touch_density(touch, || {
+            let tw_lo = folio_ui::kit::menu_card_width(w_lo);
+            let tw_hi = folio_ui::kit::menu_card_width(w_hi);
+            prop_assert!(tw_lo.is_finite() && tw_lo > w_lo);
+            prop_assert!(tw_lo <= tw_hi + 1e-6);
+
+            let th_lo = folio_ui::kit::menu_card_max_height(h_lo);
+            let th_hi = folio_ui::kit::menu_card_max_height(h_hi);
+            prop_assert!(th_lo.is_finite() && th_lo > h_lo);
+            prop_assert!(th_lo <= th_hi + 1e-6);
+
+            let pitch = folio_ui::kit::menu_row_pitch_px();
+            prop_assert!(pitch >= ANDROID_MIN_TOUCH_TARGET_DP);
+
+            let off_lo = folio_ui::kit::menu_side_submenu_offset_px(r_lo, hairlines);
+            let off_hi = folio_ui::kit::menu_side_submenu_offset_px(r_hi, hairlines);
+            prop_assert!(off_lo <= off_hi + 1e-6);
+            if r_hi > 0 {
+                let desktop_off = (r_hi as f32) * 28.0 + (hairlines as f32) * 9.0;
+                prop_assert!(off_hi > desktop_off);
+            }
+            Ok(())
+        })?;
     }
 }
 
@@ -2600,4 +2661,226 @@ fn regression_high_dpi_phone_block_menu_clears_bottom_bar_and_keeps_uniform_sing
         metadata.y + metadata.height <= bottom_bar_top + 1.0,
         "BlockMenu overlapped phone bottom bar (bottom_bar_top={bottom_bar_top}): lowest tile={metadata:?}"
     );
+}
+
+fn assert_48dp_menu_row(label: &str, app: &FolioApp, vp: Size, id: &str) {
+    let b = find_id_bounds(app, vp, id);
+    assert_bounds_inside_viewport(label, b, vp);
+    assert!(
+        b.height >= 47.5,
+        "{label} ({id}) must enforce Android 48 dp minimum row height on touch, got {b:?}"
+    );
+}
+
+fn assert_desktop_submenus_stay_compact(
+    app: &mut FolioApp,
+    pid: folio_ui::PaneId,
+    table_rect: folio_ui::render_list::VisibleBlockRect,
+) {
+    resize_app(app, VP_DESKTOP);
+    let _ = app.update(Message::WindowScaleFactorObserved(1.0));
+    let _ = app.pump_focused_pane_frame(VP_DESKTOP.width, VP_DESKTOP.height);
+    let _ = app.update(Message::Document(
+        folio_ui::doc_widget::DocumentSignal::HoverChanged {
+            pane_id: pid.0,
+            hovered: Some(folio_ui::render_list::HoveredBlock::new(
+                table_rect,
+                folio_ui::render_list::BlockInsertEdge::Bottom,
+            )),
+            pointer_window_y: 160.0,
+        },
+    ));
+    let _ = app.update(Message::ToggleFileMenu);
+    let _ = app.update(Message::SetFileMenuSubmenu(FileMenuSubmenu::Export));
+    let desk_md = find_id_bounds(app, VP_DESKTOP, FILE_MENU_EXPORT_MD_ID);
+    assert!(
+        desk_md.height < 40.0,
+        "desktop File > Export As > Markdown must stay compact (< 40 px), got {desk_md:?}"
+    );
+    let _ = app.update(Message::SetFileMenuSubmenu(FileMenuSubmenu::Recent));
+    let desk_clear = find_id_bounds(app, VP_DESKTOP, FILE_MENU_CLEAR_RECENT_ID);
+    assert!(
+        desk_clear.height < 40.0,
+        "desktop File > Clear Recent must stay compact (< 40 px), got {desk_clear:?}"
+    );
+    let _ = app.update(Message::CloseFileMenu);
+
+    let _ = app.update(Message::BlockExport(BlockExportAction::Open {
+        pane_id: pid,
+        block_idx: 2,
+        kind: BlockExportKind::Table,
+        right_x: 500.0,
+        top_y: 160.0,
+    }));
+    let desk_csv = find_id_bounds(app, VP_DESKTOP, "block-export-csv");
+    assert!(
+        desk_csv.height < 40.0,
+        "desktop BlockExport CSV row must stay compact (< 40 px), got {desk_csv:?}"
+    );
+    let _ = app.update(Message::BlockExport(BlockExportAction::Close));
+}
+
+#[test]
+fn regression_phone_submenus_and_block_export_enforce_48dp_touch_targets_without_clipping() {
+    ensure_cpu_backend();
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("submenu-sizing.md");
+    std::fs::write(
+        &path,
+        "# Notes\n\nteh quick brown fox.\n\n| Col A | Col B |\n| --- | --- |\n| 1 | 2 |",
+    )
+    .expect("write fixture");
+    let spell_dict = Arc::new(SpellDictionary::from_entries([
+        ("the", 1),
+        ("quick", 1),
+        ("brown", 1),
+        ("fox", 1),
+        ("notes", 1),
+    ]));
+    let (mut app, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: shared_fonts(),
+        spell_dict,
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![path],
+        settings_path: Some(dir.path().join("settings.json")),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    app.set_motion_instant_mode(true);
+    let pid = app.workspace.focused_pane;
+    app.settings.recent_files = vec![
+        std::path::PathBuf::from("/tmp/manuscript-draft.md"),
+        std::path::PathBuf::from("/tmp/chapter-two.md"),
+    ];
+
+    let pixel8 = Size::new(411.0, 914.0);
+    resize_app(&mut app, pixel8);
+    let _ = app.update(Message::WindowScaleFactorObserved(2.625));
+    let _ = app.pump_focused_pane_frame(pixel8.width, pixel8.height);
+
+    // 1. File menu top-level submenu triggers and all three inline submenus (Export, Import, Recent).
+    let _ = app.update(Message::ToggleFileMenu);
+    for (label, id) in [
+        ("File > Open Recent trigger", FILE_MENU_RECENT_SUBMENU_ID),
+        ("File > Import trigger", FILE_MENU_IMPORT_SUBMENU_ID),
+        ("File > Export As trigger", FILE_MENU_EXPORT_SUBMENU_ID),
+    ] {
+        assert_48dp_menu_row(label, &app, pixel8, id);
+    }
+
+    let _ = app.update(Message::SetFileMenuSubmenu(FileMenuSubmenu::Export));
+    assert_48dp_menu_row("File > Export As Back", &app, pixel8, FILE_MENU_BACK_ID);
+    assert_48dp_menu_row("File > Export As > Markdown", &app, pixel8, FILE_MENU_EXPORT_MD_ID);
+
+    let _ = app.update(Message::SetFileMenuSubmenu(FileMenuSubmenu::Import));
+    assert_48dp_menu_row("File > Import Back", &app, pixel8, FILE_MENU_BACK_ID);
+    assert_48dp_menu_row("File > Import > Fountain", &app, pixel8, FILE_MENU_IMPORT_FOUNTAIN_ID);
+
+    let _ = app.update(Message::SetFileMenuSubmenu(FileMenuSubmenu::Recent));
+    assert_48dp_menu_row("File > Recent Back", &app, pixel8, FILE_MENU_BACK_ID);
+    assert_48dp_menu_row("File > Recent first item", &app, pixel8, FILE_MENU_RECENT_FIRST_ID);
+    assert_48dp_menu_row("File > Clear Recent", &app, pixel8, FILE_MENU_CLEAR_RECENT_ID);
+    let _ = app.update(Message::CloseFileMenu);
+
+    // 2. Block Menu inline flag submenu on phone.
+    let _ = app.update(Message::BlockGripperPress(pid, 1, 120.0, 180.0));
+    let _ = app.update(Message::BlockDragRelease);
+    let _ = app.update(Message::HoverBlockMenuSubmenu(Some(folio_core::BlockFlagKind::Todo)));
+    assert_48dp_menu_row("BlockMenu Todo trigger", &app, pixel8, BLOCK_MENU_FLAG_TODO_ID);
+    assert_48dp_menu_row("BlockMenu Todo > Mark", &app, pixel8, BLOCK_MENU_TOGGLE_TODO_ID);
+    assert_48dp_menu_row("BlockMenu Todo > Comment", &app, pixel8, BLOCK_MENU_EDIT_TODO_NOTE_ID);
+    let _ = app.update(Message::DismissOverlay);
+
+    // 3. Block Export trigger and dropdown on phone (Table block).
+    let table_rect = folio_ui::render_list::VisibleBlockRect {
+        block_idx: 2,
+        block_type: folio_core::BlockType::Table,
+        x: 24.0,
+        y: 140.0,
+        width: 360.0,
+        height: 110.0,
+        grip_y: 146.0,
+        content_indent_x: 0.0,
+        content_top_pad_y: 0.0,
+    };
+    app.set_visible_blocks_for_tests(vec![table_rect], pixel8.width, pixel8.height);
+    let _ = app.update(Message::Document(
+        folio_ui::doc_widget::DocumentSignal::HoverChanged {
+            pane_id: pid.0,
+            hovered: Some(folio_ui::render_list::HoveredBlock::new(
+                table_rect,
+                folio_ui::render_list::BlockInsertEdge::Bottom,
+            )),
+            pointer_window_y: 160.0,
+        },
+    ));
+    let _ = app.update(Message::Document(
+        folio_ui::doc_widget::DocumentSignal::TouchTapped {
+            pane_id: pid.0,
+            local_x: 100.0,
+            local_y: 160.0,
+            viewport_width: pixel8.width,
+            tap_streak: 1,
+        },
+    ));
+    assert_48dp_menu_row("BlockExport trigger", &app, pixel8, BLOCK_EXPORT_TRIGGER_ID);
+    let _ = app.update(Message::BlockExport(BlockExportAction::Open {
+        pane_id: pid,
+        block_idx: 2,
+        kind: BlockExportKind::Table,
+        right_x: 340.0,
+        top_y: 160.0,
+    }));
+    assert_bounds_inside_viewport(
+        "BlockExport dropdown",
+        find_id_bounds(&app, pixel8, BLOCK_EXPORT_DROPDOWN_ID),
+        pixel8,
+    );
+    assert_48dp_menu_row("BlockExport header", &app, pixel8, BLOCK_EXPORT_HEADER_ID);
+    assert_48dp_menu_row("BlockExport CSV", &app, pixel8, "block-export-csv");
+    assert_48dp_menu_row("BlockExport XLSX", &app, pixel8, "block-export-xlsx");
+    let _ = app.update(Message::BlockExport(BlockExportAction::Close));
+
+    // 4. Context menu spell suggestions + Add/Ignore rows on phone.
+    app.flush_background_workers_sync();
+    let _ = app.update(Message::Document(
+        folio_ui::doc_widget::DocumentSignal::ContextMenuRequested {
+            pane_id: pid.0,
+            window_x: 120.0,
+            window_y: 180.0,
+            has_selection: false,
+            click_pos: folio_core::DocPos::new(1, 1),
+        },
+    ));
+    assert_48dp_menu_row("ContextMenu first spell fix", &app, pixel8, CONTEXT_MENU_SPELL_FIRST_FIX_ID);
+    assert_48dp_menu_row("ContextMenu Add to dict", &app, pixel8, CONTEXT_MENU_ADD_DICT_ID);
+    assert_48dp_menu_row("ContextMenu Ignore in session", &app, pixel8, CONTEXT_MENU_IGNORE_SESSION_ID);
+    let _ = app.update(Message::DismissOverlay);
+
+    // 5. Touch tablet side-by-side BlockMenu submenu scales wider than desktop 148 px baseline.
+    resize_app(&mut app, VP_TABLET);
+    let _ = app.update(Message::Document(
+        folio_ui::doc_widget::DocumentSignal::TouchTapped {
+            pane_id: pid.0,
+            local_x: 100.0,
+            local_y: 80.0,
+            viewport_width: VP_TABLET.width,
+            tap_streak: 1,
+        },
+    ));
+    let _ = app.update(Message::BlockGripperPress(pid, 1, 120.0, 180.0));
+    let _ = app.update(Message::BlockDragRelease);
+    let _ = app.update(Message::HoverBlockMenuSubmenu(Some(folio_core::BlockFlagKind::Todo)));
+    let tablet_sub_card = find_id_bounds(&app, VP_TABLET, BLOCK_MENU_SUBMENU_CARD_ID);
+    assert_bounds_inside_viewport("Tablet BlockMenu side submenu", tablet_sub_card, VP_TABLET);
+    assert!(
+        tablet_sub_card.width > 160.0,
+        "touch tablet side submenu must scale wider than desktop 148 px, got {tablet_sub_card:?}"
+    );
+    assert_48dp_menu_row("Tablet BlockMenu Todo > Mark", &app, VP_TABLET, BLOCK_MENU_TOGGLE_TODO_ID);
+    let _ = app.update(Message::DismissOverlay);
+
+    // 6. Desktop (1280x800 pointer) stays compact and invariant across all submenus.
+    assert_desktop_submenus_stay_compact(&mut app, pid, table_rect);
 }

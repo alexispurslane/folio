@@ -13,7 +13,7 @@ use folio_core::{
     upsert_entity_in_metadata,
 };
 use folio_typo::Rect;
-use iced::widget::{Id, button, column, container, row, space, text};
+use iced::widget::{Id, column, container, row, space, text};
 use iced::{Alignment, Element, Length, Task};
 use std::ops::Range;
 use std::sync::atomic::Ordering;
@@ -744,43 +744,23 @@ impl FolioApp {
         let mut list = autocomplete_header(ac, p);
 
         for (idx, cand) in candidates.iter().enumerate() {
-            let selected = idx == ac.selected;
-            let mut row_inner = row![
-                text(cand.label.as_str())
-                    .size(12.5)
-                    .wrapping(text::Wrapping::None)
-                    .color(kit::rgba(if selected { p.accent } else { p.ink })),
-                space::horizontal(),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center);
-
-            if let Some(ref detail) = cand.detail {
-                row_inner = row_inner.push(
-                    text(detail.as_str())
-                        .size(10.5)
-                        .wrapping(text::Wrapping::None)
-                        .color(kit::rgba(p.muted_ink)),
-                );
-            }
-
-            let row_btn = button(row_inner)
-                .width(Length::Fill)
-                .padding([5, 8])
-                .style(move |_, status| kit::nav_item_style(selected, status, p))
-                .on_press(Message::AcceptAutocompleteIndex(idx));
-            list = list.push(
-                container(row_btn)
-                    .id(Id::from(format!("autocomplete-row-{idx}")))
-                    .width(Length::Fill),
-            );
+            list = list.push(kit::menu_selectable_row(
+                kit::MenuSelectableRowSpec {
+                    id: Some(Id::from(format!("autocomplete-row-{idx}"))),
+                    label: cand.label.as_str(),
+                    detail: cand.detail.as_deref(),
+                    selected: idx == ac.selected,
+                    on_press: Message::AcceptAutocompleteIndex(idx),
+                },
+                p,
+            ));
         }
 
         let resp = self.responsive_metrics();
         autocomplete_shell(
             list,
-            resp.clamp_popover_width(300.0),
-            resp.clamp_popover_height(320.0, 48.0),
+            resp.clamp_popover_width(kit::menu_card_width(300.0)),
+            resp.clamp_popover_height(kit::menu_card_max_height(320.0), 48.0),
             p,
         )
     }

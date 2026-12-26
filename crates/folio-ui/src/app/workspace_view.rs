@@ -882,8 +882,8 @@ impl FolioApp {
         let inline_submenus = resp.inline_menu_submenus();
         let win_x = (origin_x + menu.x).max(8.0);
         let win_y = (origin_y + menu.y).max(16.0);
-        let sub_span =
-            super::overlays::BLOCK_MENU_SUBMENU_W + super::overlays::BLOCK_MENU_SUBMENU_GAP;
+        let sub_span = kit::menu_card_width(super::overlays::BLOCK_MENU_SUBMENU_W)
+            + super::overlays::BLOCK_MENU_SUBMENU_GAP;
         let submenu_placement = if inline_submenus {
             super::overlays::BlockMenuSubmenuPlacement::Inline
         } else if win_x + menu_w + sub_span + 8.0 > est_window_w {

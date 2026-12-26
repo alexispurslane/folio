@@ -29,7 +29,7 @@ use folio_cite::BookmarkCitation;
 use folio_core::{BlockFlagKind, BlockFlags, BlockType, CalloutKind, KeymapMode};
 use folio_spell::{ScriptLintKind, SpellIssueKind};
 use iced::widget::{
-    Id, button, column, container, mouse_area, opaque, row, scrollable, space, stack, text,
+    Id, column, container, mouse_area, opaque, row, scrollable, space, stack, text,
 };
 use iced::{Alignment, Element, Length, Padding};
 
@@ -157,14 +157,7 @@ fn push_ranked_block_rows<'a>(
     p: crate::theme::ThemePalette,
 ) -> iced::widget::Column<'a, Message> {
     if ranked.is_empty() {
-        return col.push(
-            container(
-                text("No matching block types")
-                    .size(11.5)
-                    .color(kit::rgba(p.muted_ink)),
-            )
-            .padding([8, 4]),
-        );
+        return col.push(kit::menu_empty_hint("No matching block types", p));
     }
     let clamped = selected.min(ranked.len().saturating_sub(1));
     for (idx, &bt) in ranked.iter().enumerate() {
@@ -388,12 +381,10 @@ impl FolioApp {
         } else {
             0.0
         };
-        let ideal_max_h = if resp.touch_density.is_touch() {
-            760.0
-        } else {
-            620.0
-        };
-        let max_sheet_h = resp.clamp_popover_height(ideal_max_h, 24.0 + chrome_reserve);
+        let max_sheet_h = resp.clamp_popover_height(
+            kit::menu_card_max_height(620.0),
+            24.0 + chrome_reserve,
+        );
         view_block_sheet_card(col.into(), picker_w, max_sheet_h, p)
     }
 
@@ -530,11 +521,14 @@ pub const BLOCK_MENU_CUT_ID: &str = "block-menu-cut";
 pub const BLOCK_MENU_PASTE_BELOW_ID: &str = "block-menu-paste-below";
 pub const BLOCK_MENU_DELETE_ID: &str = "block-menu-delete";
 pub const BLOCK_MENU_DUAL_DIALOGUE_TOGGLE_ID: &str = "block-menu-dual-dialogue-toggle";
+pub const BLOCK_MENU_SUBMENU_CARD_ID: &str = "block-menu-submenu-card";
+pub const CONTEXT_MENU_SPELL_FIRST_FIX_ID: &str = "context-menu-spell-fix-0";
+pub const CONTEXT_MENU_ADD_DICT_ID: &str = "context-menu-add-dict";
+pub const CONTEXT_MENU_IGNORE_SESSION_ID: &str = "context-menu-ignore-session";
 pub const INSERT_PICKER_PASTE_BUTTON_ID: &str = "insert-picker-paste-blocks";
 
 pub(super) const BLOCK_MENU_SUBMENU_W: f32 = 148.0;
 pub(super) const BLOCK_MENU_SUBMENU_GAP: f32 = 4.0;
-const BLOCK_SHEET_ICON_SIZE_PX: f32 = 14.0;
 const BLOCK_SHEET_PADDING_PX: u16 = 10;
 
 /// Single shared elevated card wrapper for Insert, Convert, and BlockMenu sheets.
@@ -588,19 +582,6 @@ fn flag_menu_meta(kind: BlockFlagKind) -> (usize, &'static str, &'static str, &'
         BlockFlagKind::Omitted => (3, BLOCK_MENU_FLAG_OMITTED_ID, BLOCK_MENU_TOGGLE_OMITTED_ID, BLOCK_MENU_EDIT_OMITTED_NOTE_ID),
         BlockFlagKind::Alt => (4, BLOCK_MENU_FLAG_ALT_ID, BLOCK_MENU_TOGGLE_ALT_ID, BLOCK_MENU_EDIT_ALT_NOTE_ID),
     }
-}
-
-fn flag_dot<'a>(color: [f32; 4]) -> Element<'a, Message> {
-    let dot = container(space::horizontal())
-        .width(Length::Fixed(7.0))
-        .height(Length::Fixed(7.0))
-        .style(move |_| kit::rounded_surface(color, 99.0.into()));
-    container(dot)
-        .width(Length::Fixed(BLOCK_SHEET_ICON_SIZE_PX))
-        .height(Length::Fixed(BLOCK_SHEET_ICON_SIZE_PX))
-        .center_x(Length::Fixed(BLOCK_SHEET_ICON_SIZE_PX))
-        .center_y(Length::Fixed(BLOCK_SHEET_ICON_SIZE_PX))
-        .into()
 }
 
 impl FolioApp {
@@ -687,12 +668,10 @@ impl FolioApp {
         } else {
             0.0
         };
-        let ideal_max_h = if resp.touch_density.is_touch() {
-            760.0
-        } else {
-            620.0
-        };
-        let max_menu_h = resp.clamp_popover_height(ideal_max_h, 24.0 + chrome_reserve);
+        let max_menu_h = resp.clamp_popover_height(
+            kit::menu_card_max_height(620.0),
+            24.0 + chrome_reserve,
+        );
         let primary_card = view_block_sheet_card(col.into(), menu_w, max_menu_h, p);
 
         let Some(sub_kind) = menu.open_submenu else {
@@ -815,7 +794,7 @@ impl FolioApp {
             actions_col = actions_col.push(kit::menu_submenu_row(
                 kit::MenuSubmenuRowSpec {
                     id: Some(trigger_id),
-                    leading: Some(flag_dot(p.primary_flag_accent(flag))),
+                    leading: Some(kit::menu_dot_indicator(p.primary_flag_accent(flag))),
                     label: kind.display_label(),
                     trailing: if flags.contains(flag) { "✓" } else { "" },
                     active: is_open,
@@ -913,28 +892,33 @@ impl FolioApp {
         summary: BlockMenuViewSummary,
     ) -> Element<'a, Message> {
         let p = self.active_theme().palette();
+        let resp = self.responsive_metrics();
         let (slot, _, _, _) = flag_menu_meta(sub_kind);
         let bubble_has_actions = self.uses_active_block_handle() || menu.origin.opened_from_bubble();
         let is_sole_metadata =
             summary.selected_count == 1 && summary.uniform_type == Some(BlockType::DocumentMetadata);
-        let top_actions_shift = if bubble_has_actions {
-            0.0
+        let (top_rows, top_hairlines) = if bubble_has_actions {
+            (0, 0)
         } else {
             let base_rows = if is_sole_metadata { 1 } else { 3 };
             let paste_row = usize::from(self.clipboard.kind().shows_paste_blocks_below());
-            (base_rows + paste_row) as f32 * 28.0 + 8.0
+            (base_rows + paste_row, 1)
         };
-        let dual_shift = if summary.show_dual_dialogue { 28.0 } else { 0.0 };
-        let multi_shift = if summary.selected_count > 1 { 28.0 } else { 0.0 };
-        let top_pad = if self.responsive_metrics().is_short_height() {
+        let rows_above = slot
+            + top_rows
+            + usize::from(summary.show_dual_dialogue)
+            + usize::from(summary.selected_count > 1);
+        let top_pad = if resp.is_short_height() {
             0.0
         } else {
-            (slot as f32) * 28.0 + top_actions_shift + dual_shift + multi_shift
+            kit::menu_side_submenu_offset_px(rows_above, top_hairlines)
         };
+        let sub_w = resp.clamp_popover_width(kit::menu_card_width(BLOCK_MENU_SUBMENU_W));
         let sub_col = self.build_block_menu_flag_actions(menu, sub_kind, &summary);
         container(crate::motion_widgets::touch_opaque(
             container(sub_col)
-                .width(Length::Fixed(BLOCK_MENU_SUBMENU_W))
+                .id(Id::new(BLOCK_MENU_SUBMENU_CARD_ID))
+                .width(Length::Fixed(sub_w))
                 .padding(6)
                 .style(move |_| kit::elevated_popover_surface(p)),
         ))
@@ -1076,8 +1060,10 @@ impl FolioApp {
 
         let resp = self.responsive_metrics();
         container(scrollable(items).height(Length::Shrink))
-            .width(Length::Fixed(resp.clamp_popover_width(232.0)))
-            .max_height(resp.clamp_popover_height(520.0, 24.0))
+            .width(Length::Fixed(
+                resp.clamp_popover_width(kit::menu_card_width(232.0)),
+            ))
+            .max_height(resp.clamp_popover_height(kit::menu_card_max_height(520.0), 24.0))
             .padding(6)
             .style(move |_| kit::elevated_popover_surface(p))
             .into()
@@ -1202,47 +1188,24 @@ impl FolioApp {
         spec: AutocompleteRowSpec<'a>,
     ) -> Element<'a, Message> {
         let p = self.active_theme().palette();
-        let mut item_col = column![
-            text(truncate(spec.title, 48))
-                .size(12.5)
-                .color(kit::rgba(p.ink)),
-            text(format!(
-                "@{} · {} · {}",
-                spec.cite_key,
-                truncate(spec.domain, 26),
-                spec.source_tag
-            ))
-            .size(10.5)
-            .color(kit::rgba(p.muted_ink)),
-        ]
-        .spacing(2);
-
-        if let Some(note) = spec.note {
-            item_col = item_col.push(text(note).size(10.0).color(kit::rgba(p.accent)));
-        }
-
-        let mut row_inner = row![self.view_domain_icon(spec.domain), item_col]
-            .spacing(9)
-            .align_y(Alignment::Center);
-
-        if let Some(label) = spec.badge {
-            let pill = container(
-                text(label)
-                    .size(10.0)
-                    .wrapping(text::Wrapping::None)
-                    .color(kit::rgba(p.accent)),
-            )
-            .padding([2, 6])
-            .style(move |_| kit::rounded_surface(p.selection, 4.0.into()));
-            row_inner = row_inner.push(space::horizontal()).push(pill);
-        }
-
-        button(row_inner)
-            .width(Length::Fill)
-            .padding([5, 8])
-            .style(move |_, status| kit::nav_item_style(selected, status, p))
-            .on_press(Message::AcceptAutocompleteIndex(item_idx))
-            .into()
+        kit::menu_subtitle_row(
+            kit::MenuSubtitleRowSpec {
+                id: None,
+                leading: Some(self.view_domain_icon(spec.domain)),
+                title: truncate(spec.title, 48),
+                subtitle: format!(
+                    "@{} · {} · {}",
+                    spec.cite_key,
+                    truncate(spec.domain, 26),
+                    spec.source_tag
+                ),
+                note: spec.note,
+                badge: spec.badge,
+                selected,
+                on_press: Message::AcceptAutocompleteIndex(item_idx),
+            },
+            p,
+        )
     }
 
     pub(super) fn view_kill_ring_picker<'a>(
@@ -1273,28 +1236,26 @@ impl FolioApp {
 
         let mut list = column![].spacing(4);
         if matches.is_empty() {
-            list = list.push(
-                text("Kill ring is empty or has no matches.")
-                    .size(12.0)
-                    .color(kit::rgba(p.muted_ink)),
-            );
+            list = list.push(kit::menu_empty_hint(
+                "Kill ring is empty or has no matches.",
+                p,
+            ));
         } else {
             for m in matches.into_iter().take(12) {
                 let preview = truncate(&m.text.replace('\n', " ↵ "), 82);
-                let btn = button(
-                    row![
-                        text(format!("#{}", m.index + 1))
-                            .size(11.0)
-                            .color(kit::rgba(p.accent)),
-                        text(preview).size(12.5).color(kit::rgba(p.ink)),
-                    ]
-                    .spacing(8),
-                )
-                .width(Length::Fill)
-                .padding([6, 8])
-                .style(move |_, status| kit::menu_row_style(status, p))
-                .on_press(Message::KillRingPick(m.index));
-                list = list.push(btn);
+                let slot_tag = format!("#{}", m.index + 1);
+                list = list.push(kit::menu_action_row(
+                    kit::MenuActionRowSpec {
+                        id: None,
+                        leading: None,
+                        label: &preview,
+                        trailing: &slot_tag,
+                        text_color: None,
+                        on_press: Some(Message::KillRingPick(m.index)),
+                        on_hover: None,
+                    },
+                    p,
+                ));
             }
         }
 
@@ -1341,31 +1302,35 @@ impl FolioApp {
     }
 }
 
-fn context_spell_fix_button<'a>(
-    label: String,
+struct ContextSpellFix<'a> {
+    id: Option<&'static str>,
+    label: &'a str,
     action_tag: &'static str,
-    hit: &'a super::ContextSpellHit,
     replacement: String,
+}
+
+fn context_spell_fix_button<'a>(
+    fix: ContextSpellFix<'_>,
+    hit: &'a super::ContextSpellHit,
     p: crate::theme::ThemePalette,
 ) -> Element<'a, Message> {
-    button(
-        row![
-            text(label).size(12.0).color(kit::rgba(p.accent)),
-            space::horizontal(),
-            text(action_tag).size(10.0).color(kit::rgba(p.muted_ink)),
-        ]
-        .align_y(Alignment::Center),
+    kit::menu_action_row(
+        kit::MenuActionRowSpec {
+            id: fix.id,
+            leading: None,
+            label: fix.label,
+            trailing: fix.action_tag,
+            text_color: Some(p.accent),
+            on_press: Some(Message::ApplySpellSuggestion {
+                block: hit.block,
+                raw_range: hit.raw_range.clone(),
+                word: hit.word.clone(),
+                replacement: fix.replacement,
+            }),
+            on_hover: None,
+        },
+        p,
     )
-    .width(Length::Fill)
-    .padding([5, 10])
-    .style(move |_, status| kit::menu_row_style(status, p))
-    .on_press(Message::ApplySpellSuggestion {
-        block: hit.block,
-        raw_range: hit.raw_range.clone(),
-        word: hit.word.clone(),
-        replacement,
-    })
-    .into()
 }
 
 fn push_context_spell_hit_items<'a>(
@@ -1379,14 +1344,7 @@ fn push_context_spell_hit_items<'a>(
             container(text(lint.label()).size(11.0).color(kit::rgba(warn_accent))).padding([4, 10]),
         );
         if hit.suggestions.is_empty() {
-            items = items.push(
-                container(
-                    text(lint.description())
-                        .size(11.0)
-                        .color(kit::rgba(p.muted_ink)),
-                )
-                .padding([2, 10]),
-            );
+            items = items.push(kit::menu_empty_hint(lint.description(), p));
         } else {
             for sugg in &hit.suggestions {
                 let label = match lint {
@@ -1396,50 +1354,62 @@ fn push_context_spell_hit_items<'a>(
                     }
                     _ => truncate(sugg, 22),
                 };
-                items = items.push(context_spell_fix_button(label, "Fix", hit, sugg.clone(), p));
+                items = items.push(context_spell_fix_button(
+                    ContextSpellFix {
+                        id: None,
+                        label: &label,
+                        action_tag: "Fix",
+                        replacement: sugg.clone(),
+                    },
+                    hit,
+                    p,
+                ));
             }
         }
         return items.push(kit::hairline_h(p.border));
     }
 
     if hit.suggestions.is_empty() {
-        items = items.push(
-            container(
-                text("No spelling suggestions")
-                    .size(11.5)
-                    .color(kit::rgba(p.muted_ink)),
-            )
-            .padding([4, 10]),
-        );
+        items = items.push(kit::menu_empty_hint("No spelling suggestions", p));
     } else {
-        for sugg in &hit.suggestions {
+        for (idx, sugg) in hit.suggestions.iter().enumerate() {
             items = items.push(context_spell_fix_button(
-                sugg.clone(),
-                "Replace",
+                ContextSpellFix {
+                    id: (idx == 0).then_some(CONTEXT_MENU_SPELL_FIRST_FIX_ID),
+                    label: sugg,
+                    action_tag: "Replace",
+                    replacement: sugg.clone(),
+                },
                 hit,
-                sugg.clone(),
                 p,
             ));
         }
     }
-    let add_btn = button(
-        text(format!("Add \"{}\" to dictionary", truncate(&hit.word, 18)))
-            .size(11.5)
-            .color(kit::rgba(p.ink)),
-    )
-    .width(Length::Fill)
-    .padding([5, 10])
-    .style(move |_, status| kit::menu_row_style(status, p))
-    .on_press(Message::AddWordToDictionary(hit.word.clone()));
-    let ignore_btn = button(
-        text("Ignore in session")
-            .size(11.5)
-            .color(kit::rgba(p.muted_ink)),
-    )
-    .width(Length::Fill)
-    .padding([5, 10])
-    .style(move |_, status| kit::menu_row_style(status, p))
-    .on_press(Message::IgnoreWordInSession(hit.word.clone()));
+    let add_label = format!("Add \"{}\" to dictionary", truncate(&hit.word, 18));
+    let add_btn = kit::menu_action_row(
+        kit::MenuActionRowSpec {
+            id: Some(CONTEXT_MENU_ADD_DICT_ID),
+            leading: None,
+            label: &add_label,
+            trailing: "",
+            text_color: None,
+            on_press: Some(Message::AddWordToDictionary(hit.word.clone())),
+            on_hover: None,
+        },
+        p,
+    );
+    let ignore_btn = kit::menu_action_row(
+        kit::MenuActionRowSpec {
+            id: Some(CONTEXT_MENU_IGNORE_SESSION_ID),
+            leading: None,
+            label: "Ignore in session",
+            trailing: "",
+            text_color: Some(p.muted_ink),
+            on_press: Some(Message::IgnoreWordInSession(hit.word.clone())),
+            on_hover: None,
+        },
+        p,
+    );
 
     items
         .push(kit::hairline_h(p.border))
