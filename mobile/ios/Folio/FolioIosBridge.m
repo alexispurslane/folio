@@ -255,6 +255,62 @@ static UIViewController * _Nullable folio_top_presenter(UIWindow * _Nullable win
 
 @end
 
+#pragma mark - FolioBridgeUndoManager
+
+/// Thin `NSUndoManager` proxy that delegates Undo/Redo availability and execution to Rust.
+@interface FolioBridgeUndoManager : NSUndoManager
+@property (nonatomic, assign) BOOL rustCanUndo;
+@property (nonatomic, assign) BOOL rustCanRedo;
+@property (nonatomic, copy, nullable) void (^onUndoRequested)(void);
+@property (nonatomic, copy, nullable) void (^onRedoRequested)(void);
+@end
+
+@implementation FolioBridgeUndoManager
+
+- (BOOL)canUndo {
+    return self.rustCanUndo;
+}
+
+- (BOOL)canRedo {
+    return self.rustCanRedo;
+}
+
+- (void)undo {
+    if (!self.rustCanUndo) {
+        return;
+    }
+    if (self.onUndoRequested) {
+        self.onUndoRequested();
+    }
+}
+
+- (void)redo {
+    if (!self.rustCanRedo) {
+        return;
+    }
+    if (self.onRedoRequested) {
+        self.onRedoRequested();
+    }
+}
+
+- (NSString *)undoActionName {
+    return @"Edit";
+}
+
+- (NSString *)redoActionName {
+    return @"Edit";
+}
+
+- (NSString *)undoMenuItemTitle {
+    return @"Undo";
+}
+
+- (NSString *)redoMenuItemTitle {
+    return @"Redo";
+}
+
+@end
+
 #pragma mark - FolioTextInputView
 
 /// Transparent `UITextInput` proxy view placed at Folio's logical caret rectangle with
@@ -275,6 +331,7 @@ static UIViewController * _Nullable folio_top_presenter(UIWindow * _Nullable win
                    anchorUtf16:(NSUInteger)anchorUtf16
                   hasPrevBlock:(BOOL)hasPrevBlock;
 - (void)hydrateFromRustSnapshotIfUnset;
+- (void)setCanUndo:(BOOL)canUndo canRedo:(BOOL)canRedo;
 
 @end
 
@@ -292,6 +349,7 @@ static UIViewController * _Nullable folio_top_presenter(UIWindow * _Nullable win
     /// Selection relative to `_markedText`.
     NSRange _markedSelectionInMarked;
     UITextInputStringTokenizer *_tokenizer;
+    FolioBridgeUndoManager *_bridgeUndoManager;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -307,12 +365,79 @@ static UIViewController * _Nullable folio_top_presenter(UIWindow * _Nullable win
         _markedSelectionInMarked = NSMakeRange(0, 0);
         _imePurpose = 0;
         _tokenizer = [[UITextInputStringTokenizer alloc] initWithTextInput:self];
+        _bridgeUndoManager = [[FolioBridgeUndoManager alloc] init];
+        __weak typeof(self) weakSelf = self;
+        _bridgeUndoManager.onUndoRequested = ^{
+            [weakSelf triggerHostUndoRedo:NO];
+        };
+        _bridgeUndoManager.onRedoRequested = ^{
+            [weakSelf triggerHostUndoRedo:YES];
+        };
     }
     return self;
 }
 
 - (BOOL)canBecomeFirstResponder {
     return YES;
+}
+
+- (void)setCanUndo:(BOOL)canUndo canRedo:(BOOL)canRedo {
+    _bridgeUndoManager.rustCanUndo = canUndo;
+    _bridgeUndoManager.rustCanRedo = canRedo;
+}
+
+- (void)triggerHostUndoRedo:(BOOL)isRedo {
+    [self clearMarkedPreeditAndNotifyRust];
+    if (isRedo) {
+        folio_ios_on_redo();
+    } else {
+        folio_ios_on_undo();
+    }
+    [self notifyRedraw];
+}
+
+- (nullable NSUndoManager *)undoManager {
+    return _bridgeUndoManager;
+}
+
+- (UIEditingInteractionConfiguration)editingInteractionConfiguration {
+    return UIEditingInteractionConfigurationDefault;
+}
+
+- (nullable NSArray<UIKeyCommand *> *)keyCommands {
+    UIKeyCommand *undoCmd = [UIKeyCommand keyCommandWithInput:@"z"
+                                                modifierFlags:UIKeyModifierCommand
+                                                       action:@selector(folioHandleUndoKeyCommand:)];
+    undoCmd.discoverabilityTitle = @"Undo";
+    UIKeyCommand *redoCmd = [UIKeyCommand keyCommandWithInput:@"z"
+                                                modifierFlags:(UIKeyModifierCommand | UIKeyModifierShift)
+                                                       action:@selector(folioHandleRedoKeyCommand:)];
+    redoCmd.discoverabilityTitle = @"Redo";
+    if (@available(iOS 15.0, *)) {
+        undoCmd.wantsPriorityOverSystemBehavior = YES;
+        redoCmd.wantsPriorityOverSystemBehavior = YES;
+    }
+    return @[undoCmd, redoCmd];
+}
+
+- (BOOL)canPerformAction:(SEL)action withSender:(nullable id)sender {
+    if (action == @selector(folioHandleUndoKeyCommand:)) {
+        return _bridgeUndoManager.canUndo;
+    }
+    if (action == @selector(folioHandleRedoKeyCommand:)) {
+        return _bridgeUndoManager.canRedo;
+    }
+    return [super canPerformAction:action withSender:sender];
+}
+
+- (void)folioHandleUndoKeyCommand:(nullable id)sender {
+    (void)sender;
+    [_bridgeUndoManager undo];
+}
+
+- (void)folioHandleRedoKeyCommand:(nullable id)sender {
+    (void)sender;
+    [_bridgeUndoManager redo];
 }
 
 - (void)notifyRedraw {
@@ -1039,6 +1164,7 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
                     cursorUtf16:(NSUInteger)cursorUtf16
                     anchorUtf16:(NSUInteger)anchorUtf16
                    hasPrevBlock:(BOOL)hasPrevBlock;
+- (void)handleSetUndoStateCanUndo:(BOOL)canUndo canRedo:(BOOL)canRedo;
 - (void)handleOpenFilePickerWithRequestId:(uint64_t)requestId accept:(NSString *)accept;
 - (void)handleSaveFileBytesWithName:(NSString *)suggestedName data:(NSData *)data;
 - (void)handleSetThemeHex:(NSString *)hexBg isDark:(BOOL)isDark;
@@ -1059,6 +1185,8 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
     int32_t _desiredImePurpose;
     CGRect _desiredCaretRect;
     BOOL _firstResponderSyncScheduled;
+    BOOL _cachedCanUndo;
+    BOOL _cachedCanRedo;
 
     BOOL _hasCachedTheme;
     UIColor * _Nullable _cachedThemeBg;
@@ -1130,6 +1258,7 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
     if (_textInputView == nil) {
         _textInputView = [[FolioTextInputView alloc] initWithFrame:_desiredCaretRect];
         _textInputView.darkTheme = _cachedThemeIsDark;
+        [_textInputView setCanUndo:_cachedCanUndo canRedo:_cachedCanRedo];
         __weak typeof(self) weakSelf = self;
         _textInputView.onRequestRedraw = ^{
             [weakSelf triggerRedraw];
@@ -1247,6 +1376,7 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
     inputView.hostWinitView = rootView;
     inputView.frame = _desiredCaretRect;
     inputView.imePurpose = _desiredImePurpose;
+    [inputView setCanUndo:_cachedCanUndo canRedo:_cachedCanRedo];
     [rootView addSubview:inputView];
     [inputView hydrateFromRustSnapshotIfUnset];
 
@@ -1457,6 +1587,14 @@ typedef NS_ENUM(NSInteger, FolioPickerMode) {
                           cursorUtf16:cursorUtf16
                           anchorUtf16:anchorUtf16
                          hasPrevBlock:hasPrevBlock];
+}
+
+- (void)handleSetUndoStateCanUndo:(BOOL)canUndo canRedo:(BOOL)canRedo {
+    _cachedCanUndo = canUndo;
+    _cachedCanRedo = canRedo;
+    if (_textInputView != nil) {
+        [_textInputView setCanUndo:canUndo canRedo:canRedo];
+    }
 }
 
 #pragma mark - Theme & external URLs
@@ -1815,6 +1953,13 @@ static void host_open_url(const char *url_utf8) {
     });
 }
 
+static void host_set_undo_state(bool can_undo, bool can_redo) {
+    folio_run_on_main(^{
+        [[FolioIosBridgeController shared] handleSetUndoStateCanUndo:(can_undo ? YES : NO)
+                                                             canRedo:(can_redo ? YES : NO)];
+    });
+}
+
 void folio_ios_bridge_install(void) {
     [[FolioIosBridgeController shared] installObservers];
     FolioIosHostVtable vtable = {
@@ -1827,6 +1972,7 @@ void folio_ios_bridge_install(void) {
         .save_file_bytes = host_save_file_bytes,
         .set_theme = host_set_theme,
         .open_url = host_open_url,
+        .set_undo_state = host_set_undo_state,
     };
     folio_ios_register_host_callbacks(vtable);
 }

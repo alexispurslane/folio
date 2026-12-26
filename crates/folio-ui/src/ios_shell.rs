@@ -5,10 +5,10 @@ use crate::app::run_mobile_app;
 use crate::platform::{
     MobileAppDirs, NativeImeUiSnapshot, PlatformHostCallbacks, SafeInsets,
     deliver_clipboard_meta_changed, deliver_external_bytes, deliver_picked_file,
-    deliver_safe_insets, load_mobile_services, push_ime_commit, push_ime_preedit,
-    push_surrounding_insert_paragraph_break, push_surrounding_merge_prev,
-    push_surrounding_replace, set_host_callbacks, set_mobile_app_dirs, surrounding_snapshot_json,
-    update_native_ime_enabled, update_native_ime_rect,
+    deliver_redo_request, deliver_safe_insets, deliver_undo_request, load_mobile_services,
+    push_ime_commit, push_ime_preedit, push_surrounding_insert_paragraph_break,
+    push_surrounding_merge_prev, push_surrounding_replace, set_host_callbacks, set_mobile_app_dirs,
+    surrounding_snapshot_json, update_native_ime_enabled, update_native_ime_rect,
 };
 use iced_winit::clipboard::{HostClipboardBackend, set_host_clipboard_backend};
 use iced_winit::core::input_method::Purpose;
@@ -47,6 +47,7 @@ pub struct FolioIosHostVtable {
     >,
     pub set_theme: Option<extern "C" fn(hex_bg_utf8: *const c_char, is_dark: bool)>,
     pub open_url: Option<extern "C" fn(url_utf8: *const c_char)>,
+    pub set_undo_state: Option<extern "C" fn(can_undo: bool, can_redo: bool)>,
 }
 
 struct IosVtableHost {
@@ -207,6 +208,12 @@ impl PlatformHostCallbacks for IosVtableHost {
 
     fn set_back_target(&self, _has_target: bool) {}
 
+    fn set_undo_state(&self, can_undo: bool, can_redo: bool) {
+        if let Some(cb) = self.current_vtable().set_undo_state {
+            cb(can_undo, can_redo);
+        }
+    }
+
     fn open_url(&self, url: &str) {
         if let Some(cb) = self.current_vtable().open_url {
             let c_url = c_string_lossy(url);
@@ -359,6 +366,18 @@ pub unsafe extern "C" fn folio_ios_on_ime_commit(utf8_text: *const c_char) {
     // SAFETY: Caller guarantees `utf8_text` is null or a valid NUL-terminated UTF-8 C string.
     let text = unsafe { read_c_str_lossy(utf8_text) };
     push_ime_commit(text);
+}
+
+/// Delivers an iOS system Undo request (3-finger gesture, keyboard shortcut, or shake) to Folio.
+#[unsafe(no_mangle)]
+pub extern "C" fn folio_ios_on_undo() {
+    deliver_undo_request();
+}
+
+/// Delivers an iOS system Redo request (3-finger gesture, keyboard shortcut, or shake) to Folio.
+#[unsafe(no_mangle)]
+pub extern "C" fn folio_ios_on_redo() {
+    deliver_redo_request();
 }
 
 /// Returns a newly allocated NUL-terminated JSON string of the latest cached `SurroundingText`.

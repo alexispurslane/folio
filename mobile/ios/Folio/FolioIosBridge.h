@@ -38,6 +38,7 @@ typedef struct FolioIosHostVtable {
     );
     void (*set_theme)(const char *hex_bg_utf8, bool is_dark);
     void (*open_url)(const char *url_utf8);
+    void (*set_undo_state)(bool can_undo, bool can_redo);
 } FolioIosHostVtable;
 
 /// Rust entry points exported by `crates/folio-ui/src/ios_shell.rs`.
@@ -69,6 +70,8 @@ void folio_ios_on_ime_preedit(
     intptr_t cursor_end_utf8
 );
 void folio_ios_on_ime_commit(const char *utf8_text);
+void folio_ios_on_undo(void);
+void folio_ios_on_redo(void);
 char *folio_ios_get_surrounding_json(void);
 void folio_ios_free_rust_string(char *ptr);
 void folio_ios_on_picked_file(
