@@ -41,6 +41,8 @@ final class FolioImeView extends View {
         void onSurroundingInsertParagraphBreak();
         void onImePreedit(String text, int cursorStartUtf8, int cursorEndUtf8);
         void onImeCommit(String text);
+        void onUndo();
+        void onRedo();
         String getSurroundingSnapshotJson();
         void writeClipboard(String text);
         String readClipboardOnUiThread();
@@ -387,6 +389,24 @@ final class FolioImeView extends View {
         }
     }
 
+    private void triggerHostUndoRedo(boolean isRedo) {
+        boolean hadSentPreedit = !sentPreedit.isEmpty();
+        clearSentPreeditIfNeeded();
+        BaseInputConnection.removeComposingSpans(editable);
+        if (hadSentPreedit && surroundingActive) {
+            editable.replace(0, editable.length(), syncedText);
+            int selLo = Math.max(0, Math.min(syncedSelStart, syncedText.length()));
+            int selHi = Math.max(0, Math.min(syncedSelEnd, syncedText.length()));
+            Selection.setSelection(editable, selLo, selHi);
+        }
+        reportSelectionToImm();
+        if (isRedo) {
+            bridge.onRedo();
+        } else {
+            bridge.onUndo();
+        }
+    }
+
     private void resetReportedSelection() {
         lastReportedSelStart = -1;
         lastReportedSelEnd = -1;
@@ -730,16 +750,31 @@ final class FolioImeView extends View {
                 return super.sendKeyEvent(event);
             }
             int keyCode = event.getKeyCode();
-            boolean hasMods = (event.getMetaState()
-                    & (KeyEvent.META_CTRL_MASK
-                    | KeyEvent.META_ALT_MASK
-                    | KeyEvent.META_META_MASK
-                    | KeyEvent.META_SHIFT_MASK)) != 0;
+            int metaState = event.getMetaState();
+            boolean ctrlOrMeta = (metaState & (KeyEvent.META_CTRL_MASK | KeyEvent.META_META_MASK)) != 0;
+            boolean alt = (metaState & KeyEvent.META_ALT_MASK) != 0;
+            boolean shift = (metaState & KeyEvent.META_SHIFT_MASK) != 0;
+            int action = event.getAction();
+            if (ctrlOrMeta && !alt && (action == KeyEvent.ACTION_DOWN || action == KeyEvent.ACTION_UP)) {
+                if (keyCode == KeyEvent.KEYCODE_Z) {
+                    if (action == KeyEvent.ACTION_DOWN) {
+                        triggerHostUndoRedo(shift);
+                    }
+                    return true;
+                }
+                if (keyCode == KeyEvent.KEYCODE_Y && !shift) {
+                    if (action == KeyEvent.ACTION_DOWN) {
+                        triggerHostUndoRedo(true);
+                    }
+                    return true;
+                }
+            }
+            boolean hasMods = ctrlOrMeta || alt || shift;
             if (!hasMods && (keyCode == KeyEvent.KEYCODE_DEL
                     || keyCode == KeyEvent.KEYCODE_FORWARD_DEL
                     || keyCode == KeyEvent.KEYCODE_ENTER
                     || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER)) {
-                if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                if (action == KeyEvent.ACTION_DOWN) {
                     if (keyCode == KeyEvent.KEYCODE_DEL) {
                         handleSurroundingBackspaceKey();
                     } else if (keyCode == KeyEvent.KEYCODE_FORWARD_DEL) {
@@ -852,6 +887,13 @@ final class FolioImeView extends View {
                 if (clip != null && !clip.isEmpty()) {
                     commitText(clip, 1);
                 }
+                return true;
+            }
+            if (id == android.R.id.undo || id == android.R.id.redo) {
+                if (!surroundingActive) {
+                    return false;
+                }
+                triggerHostUndoRedo(id == android.R.id.redo);
                 return true;
             }
             return super.performContextMenuAction(id);

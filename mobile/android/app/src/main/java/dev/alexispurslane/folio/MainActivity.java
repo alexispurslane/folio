@@ -118,6 +118,10 @@ public final class MainActivity extends NativeActivity {
 
     private static native void nativeOnImeCommit(String text);
 
+    private static native void nativeOnUndo();
+
+    private static native void nativeOnRedo();
+
     private static native String nativeGetSurroundingSnapshotJson();
 
     private static native boolean nativeOnBackPressed();
@@ -400,6 +404,16 @@ public final class MainActivity extends NativeActivity {
             @Override
             public void onImeCommit(String text) {
                 nativeOnImeCommit(text);
+            }
+
+            @Override
+            public void onUndo() {
+                nativeOnUndo();
+            }
+
+            @Override
+            public void onRedo() {
+                nativeOnRedo();
             }
 
             @Override

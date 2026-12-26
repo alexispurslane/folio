@@ -6,10 +6,10 @@ use crate::app::run_mobile_app;
 use crate::platform::{
     MobileAppDirs, NativeImeUiSnapshot, PlatformHostCallbacks, SafeInsets, deliver_back_pressed,
     deliver_clipboard_meta_changed, deliver_external_bytes, deliver_picked_file,
-    deliver_safe_insets, load_mobile_services, push_ime_commit, push_ime_preedit,
-    push_surrounding_insert_paragraph_break, push_surrounding_merge_prev,
-    push_surrounding_replace, set_host_callbacks, set_mobile_app_dirs, surrounding_snapshot_json,
-    update_native_ime_enabled, update_native_ime_rect,
+    deliver_redo_request, deliver_safe_insets, deliver_undo_request, load_mobile_services,
+    push_ime_commit, push_ime_preedit, push_surrounding_insert_paragraph_break,
+    push_surrounding_merge_prev, push_surrounding_replace, set_host_callbacks, set_mobile_app_dirs,
+    surrounding_snapshot_json, update_native_ime_enabled, update_native_ime_rect,
 };
 use iced_winit::clipboard::{HostClipboardBackend, set_host_clipboard_backend};
 use iced_winit::core::input_method::Purpose;
@@ -458,6 +458,24 @@ pub extern "system" fn Java_dev_alexispurslane_folio_MainActivity_nativeOnImeCom
             Ok(())
         })
         .resolve::<LogErrorAndDefault>();
+}
+
+/// Delivers a host-shell Undo request from the Android IME toolbar or shortcut into Folio.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_alexispurslane_folio_MainActivity_nativeOnUndo<'local>(
+    _unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) {
+    deliver_undo_request();
+}
+
+/// Delivers a host-shell Redo request from the Android IME toolbar or shortcut into Folio.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_alexispurslane_folio_MainActivity_nativeOnRedo<'local>(
+    _unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) {
+    deliver_redo_request();
 }
 
 /// Returns the latest cached `SurroundingText` snapshot as JSON in `O(1)` without locking `FolioApp`.
