@@ -3011,3 +3011,394 @@ fn document_map_exact_pill_hit_beats_neighbor_apron() {
         "clicking inside Pill 1's left edge in UnifiedDocumentMap must return Match(1), not Match(0)"
     );
 }
+
+proptest::proptest! {
+    #[test]
+    fn pbt_classify_document_map_touch_pan_matches_grab_what_moves_contract(
+        map_overflows_viewport in proptest::prelude::any::<bool>(),
+        scrollable in proptest::prelude::any::<bool>(),
+        has_bracket in proptest::prelude::any::<bool>(),
+        bracket_top in 0.0_f32..500.0_f32,
+        bracket_h in 4.0_f32..240.0_f32,
+        local_y in 0.0_f32..800.0_f32,
+        has_scrub_handler in proptest::prelude::any::<bool>(),
+    ) {
+        use folio_ui::doc_map::{
+            DocumentMapFrame, DocumentMapLayout, DocumentMapTouchPanMode,
+            classify_document_map_touch_pan,
+        };
+
+        let viewport_bracket = has_bracket.then_some((bracket_top, bracket_top + bracket_h));
+        let frame = DocumentMapFrame {
+            layout: DocumentMapLayout {
+                total_height: 600.0,
+                items: Vec::new(),
+                pills: Vec::new(),
+            },
+            viewport_bracket,
+            scroll_fraction: 0.25,
+            thumb_fraction: 0.25,
+            scrollable,
+            map_overflows_viewport,
+        };
+
+        let actual = classify_document_map_touch_pan(&frame, local_y, has_scrub_handler);
+        let expected = if !map_overflows_viewport {
+            DocumentMapTouchPanMode::PanViewportBand
+        } else if let Some(bracket) = viewport_bracket {
+            let (top_y, bot_y) = viewport_handle_hit_rect(bracket);
+            if local_y >= top_y && local_y <= bot_y {
+                if has_scrub_handler && scrollable {
+                    DocumentMapTouchPanMode::ScrubViewportRail
+                } else {
+                    DocumentMapTouchPanMode::PanViewportBand
+                }
+            } else {
+                DocumentMapTouchPanMode::ScrollMapRows
+            }
+        } else {
+            DocumentMapTouchPanMode::ScrollMapRows
+        };
+        proptest::prop_assert_eq!(actual, expected);
+    }
+}
+
+fn boot_doc_map_touch_app(section_count: usize, block_height: f32) -> (tempfile::TempDir, FolioApp) {
+    let tmp = tempdir().expect("tempdir");
+    let path = tmp.path().join("touch_map.md");
+    let mut md = String::new();
+    for ch in 1..=section_count {
+        md.push_str(&format!(
+            "# Section {ch}\n\nParagraph {ch} with enough prose text to scroll cleanly across the viewport.\n\n"
+        ));
+    }
+    fs::write(&path, &md).expect("write md");
+
+    let (mut app, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: FontLibrary::load_default(),
+        spell_dict: Arc::new(SpellDictionary::empty()),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![path],
+        settings_path: Some(tmp.path().join("settings.json")),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    let _ = app.update(Message::WindowResized(iced::Size::new(390.0, 844.0)));
+    {
+        let tab = app.tab_models.values_mut().next().expect("tab");
+        tab.last_viewport_height = 600.0;
+        let doc_handle = tab.doc.clone();
+        doc_handle.edit(folio_core::EditOrigin::DerivedLayout, |doc| {
+            for i in 0..doc.block_count() {
+                let g = doc.block(i).generation;
+                doc.apply_measured_height(i, g, block_height);
+            }
+        });
+    }
+    let _ = app.update(Message::ToggleOutline);
+    let _ = app.update(Message::SelectLeftDrawer(LeftDrawer::Outline));
+    (tmp, app)
+}
+
+fn simulate_doc_map_touch_gesture(
+    app: &mut FolioApp,
+    viewport: iced::Size,
+    finger: u64,
+    points: &[iced::Point],
+) -> Vec<Message> {
+    use iced::{Event, touch};
+
+    let mut events = Vec::with_capacity(points.len() + 1);
+    let id = touch::Finger(finger);
+    events.push(Event::Touch(touch::Event::FingerPressed {
+        id,
+        position: points[0],
+    }));
+    for &pos in &points[1..] {
+        events.push(Event::Touch(touch::Event::FingerMoved { id, position: pos }));
+    }
+    events.push(Event::Touch(touch::Event::FingerLifted {
+        id,
+        position: *points.last().expect("non-empty points"),
+    }));
+
+    let mut sim = iced_test::Simulator::with_size(iced::Settings::default(), viewport, app.view());
+    let _ = sim.simulate(events);
+    let msgs: Vec<Message> = sim.into_messages().collect();
+    for msg in &msgs {
+        let _ = app.update(msg.clone());
+    }
+    msgs
+}
+
+#[test]
+fn touch_swipe_on_short_document_map_moves_blue_viewport_band_with_finger_and_preserves_taps() {
+    let vp = iced::Size::new(390.0, 844.0);
+    let (_tmp, mut app) = boot_doc_map_touch_app(3, 240.0);
+
+    // Given a short scrollable document whose entire miniature map fits inside the Outline drawer
+    let source = app.active_doc_map_source();
+    let collapsed = app.active_collapsed_headings_copy();
+    let mut lru = WordPillLru::new();
+    let frame_top = compute_viewport_camera_frame(
+        &source,
+        &collapsed,
+        DocumentMapViewport {
+            width: 280.0,
+            height: 700.0,
+            camera: app.active_doc_map_camera_snapshot(),
+        },
+        &mut lru,
+    );
+    assert!(frame_top.scrollable);
+    assert!(
+        !frame_top.map_overflows_viewport,
+        "3-section document map must fit inside the 700 px drawer without overflowing"
+    );
+    let bracket_top = frame_top.viewport_bracket.expect("viewport bracket");
+
+    let map_bounds = {
+        let mut sim = iced_test::Simulator::with_size(iced::Settings::default(), vp, app.view());
+        sim.find(iced_test::selector::id("outline-doc-map"))
+            .expect("outline-doc-map container")
+            .bounds()
+    };
+    let swipe_x = map_bounds.x + 120.0;
+    let start_y = map_bounds.y + 80.0;
+
+    // When the user swipes DOWN on the short map (finger moves +100 px downward)
+    let down_msgs = simulate_doc_map_touch_gesture(
+        &mut app,
+        vp,
+        1,
+        &[
+            iced::Point::new(swipe_x, start_y),
+            iced::Point::new(swipe_x, start_y + 40.0),
+            iced::Point::new(swipe_x, start_y + 100.0),
+        ],
+    );
+    let down_delta: f64 = down_msgs
+        .iter()
+        .filter_map(|m| match m {
+            Message::ScrollActivePaneFromMap { delta_y } => Some(*delta_y),
+            _ => None,
+        })
+        .sum();
+    assert!(
+        down_delta > 0.0,
+        "swiping DOWN on a non-overflowing document map must emit positive ScrollActivePaneFromMap delta_y, got {down_msgs:?}"
+    );
+    let scroll_after_down = first_tab_scroll_y(&app);
+    assert!(
+        scroll_after_down > 0.0,
+        "swiping DOWN on a short map must increase scroll_y so the blue viewport band moves DOWN"
+    );
+    let frame_after_down = compute_viewport_camera_frame(
+        &source,
+        &collapsed,
+        DocumentMapViewport {
+            width: 280.0,
+            height: 700.0,
+            camera: app.active_doc_map_camera_snapshot(),
+        },
+        &mut lru,
+    );
+    assert!(
+        frame_after_down.viewport_bracket.expect("bracket").0 > bracket_top.0,
+        "blue viewport band must move DOWN with downward finger swipe"
+    );
+
+    // When the user then swipes UP on the short map (finger moves -60 px upward)
+    let up_msgs = simulate_doc_map_touch_gesture(
+        &mut app,
+        vp,
+        2,
+        &[
+            iced::Point::new(swipe_x, start_y + 100.0),
+            iced::Point::new(swipe_x, start_y + 70.0),
+            iced::Point::new(swipe_x, start_y + 40.0),
+        ],
+    );
+    let up_delta: f64 = up_msgs
+        .iter()
+        .filter_map(|m| match m {
+            Message::ScrollActivePaneFromMap { delta_y } => Some(*delta_y),
+            _ => None,
+        })
+        .sum();
+    assert!(
+        up_delta < 0.0,
+        "swiping UP on a non-overflowing document map must emit negative ScrollActivePaneFromMap delta_y, got {up_msgs:?}"
+    );
+    assert!(
+        first_tab_scroll_y(&app) < scroll_after_down,
+        "swiping UP on a short map must decrease scroll_y so the blue viewport band moves UP"
+    );
+
+    // And a short tap on a collapsible heading inside the map still dispatches ToggleDocumentMapSection
+    let s3_center = {
+        let mut sim = iced_test::Simulator::with_size(iced::Settings::default(), vp, app.view());
+        sim.find("Section 3").expect("Section 3 heading").bounds().center()
+    };
+    let tap_msgs = simulate_doc_map_touch_gesture(&mut app, vp, 3, &[s3_center]);
+    assert!(
+        tap_msgs
+            .iter()
+            .any(|m| matches!(m, Message::ToggleDocumentMapSection(_))),
+        "short touch tap on a collapsible heading inside the short map must toggle collapse, got {tap_msgs:?}"
+    );
+}
+
+#[test]
+fn touch_swipe_on_long_overflowing_document_map_scrubs_blue_band_and_scrolls_rows_naturally() {
+    let vp = iced::Size::new(390.0, 844.0);
+    let (_tmp, mut app) = boot_doc_map_touch_app(60, 120.0);
+
+    // Given a 60-section document whose miniature map overflows the Outline drawer
+    let source = app.active_doc_map_source();
+    let collapsed = app.active_collapsed_headings_copy();
+    let mut lru = WordPillLru::new();
+    let map_bounds = {
+        let mut sim = iced_test::Simulator::with_size(iced::Settings::default(), vp, app.view());
+        sim.find(iced_test::selector::id("outline-doc-map"))
+            .expect("outline-doc-map container")
+            .bounds()
+    };
+    // Inner widget bounds account for container padding([10, 14]).
+    let widget_x = map_bounds.x + 14.0;
+    let widget_y = map_bounds.y + 10.0;
+    let widget_w = (map_bounds.width - 28.0).max(120.0);
+    let widget_h = (map_bounds.height - 20.0).max(96.0);
+
+    let frame = compute_viewport_camera_frame(
+        &source,
+        &collapsed,
+        DocumentMapViewport {
+            width: widget_w,
+            height: widget_h,
+            camera: app.active_doc_map_camera_snapshot(),
+        },
+        &mut lru,
+    );
+    assert!(frame.scrollable);
+    assert!(
+        frame.map_overflows_viewport,
+        "60-section document map must overflow the Outline drawer"
+    );
+    let bracket = frame.viewport_bracket.expect("viewport bracket");
+    let band_mid_y = widget_y + (bracket.0 + bracket.1) * 0.5;
+    let mid_x = widget_x + 120.0;
+
+    // 1. Short tap inside the blue viewport band still dispatches ToggleDocumentMapSection without scrubbing
+    let s1_center = {
+        let mut sim = iced_test::Simulator::with_size(iced::Settings::default(), vp, app.view());
+        sim.find("Section 1").expect("Section 1 heading").bounds().center()
+    };
+    let tap_msgs = simulate_doc_map_touch_gesture(&mut app, vp, 10, &[s1_center]);
+    assert!(
+        tap_msgs
+            .iter()
+            .any(|m| matches!(m, Message::ToggleDocumentMapSection(_))),
+        "short tap on a collapsible heading inside blue viewport band must emit ToggleDocumentMapSection, got {tap_msgs:?}"
+    );
+    assert!(
+        !tap_msgs
+            .iter()
+            .any(|m| matches!(m, Message::ScrubActivePaneFromMap(_))),
+        "short tap inside blue viewport band must not emit ScrubActivePaneFromMap"
+    );
+    // Re-expand Section 1 before dragging the blue viewport band.
+    let _ = simulate_doc_map_touch_gesture(&mut app, vp, 14, &[s1_center]);
+
+    // 2. Dragging DOWN starting in the middle X of the blue viewport band scrubs forward
+    let scrub_msgs = simulate_doc_map_touch_gesture(
+        &mut app,
+        vp,
+        11,
+        &[
+            iced::Point::new(mid_x, band_mid_y),
+            iced::Point::new(mid_x, band_mid_y + 20.0),
+            iced::Point::new(mid_x, band_mid_y + 240.0),
+        ],
+    );
+    assert!(
+        scrub_msgs
+            .iter()
+            .any(|m| matches!(m, Message::ScrubActivePaneFromMap(f) if *f > 0.2)),
+        "dragging DOWN on the full-width blue viewport band must scrub forward, got {scrub_msgs:?}"
+    );
+    let scroll_after_scrub = first_tab_scroll_y(&app);
+    assert!(
+        scroll_after_scrub > 1_000.0,
+        "scrubbing the blue viewport band downward must advance scroll_y deep into the document, got {scroll_after_scrub}"
+    );
+
+    // 3. Swiping UP on overflowing map rows OUTSIDE the blue viewport band scrolls rows UP (scroll_y increases)
+    let frame_mid = compute_viewport_camera_frame(
+        &source,
+        &collapsed,
+        DocumentMapViewport {
+            width: widget_w,
+            height: widget_h,
+            camera: app.active_doc_map_camera_snapshot(),
+        },
+        &mut lru,
+    );
+    let mid_bracket = frame_mid.viewport_bracket.expect("mid viewport bracket");
+    let outside_y = (widget_y + mid_bracket.1 + 120.0).min(widget_y + widget_h - 40.0);
+
+    let list_up_msgs = simulate_doc_map_touch_gesture(
+        &mut app,
+        vp,
+        12,
+        &[
+            iced::Point::new(mid_x, outside_y),
+            iced::Point::new(mid_x, outside_y - 30.0),
+            iced::Point::new(mid_x, outside_y - 90.0),
+        ],
+    );
+    let list_up_delta: f64 = list_up_msgs
+        .iter()
+        .filter_map(|m| match m {
+            Message::ScrollActivePaneFromMap { delta_y } => Some(*delta_y),
+            _ => None,
+        })
+        .sum();
+    assert!(
+        list_up_delta > 0.0,
+        "swiping UP on overflowing map rows outside the blue band must emit positive ScrollActivePaneFromMap delta_y, got {list_up_msgs:?}"
+    );
+    let scroll_after_list_up = first_tab_scroll_y(&app);
+    assert!(
+        scroll_after_list_up > scroll_after_scrub,
+        "swiping UP on overflowing outline rows must increase scroll_y to pull later chapters up"
+    );
+
+    // 4. Swiping DOWN on overflowing map rows OUTSIDE the blue viewport band scrolls rows DOWN (scroll_y decreases)
+    let list_down_msgs = simulate_doc_map_touch_gesture(
+        &mut app,
+        vp,
+        13,
+        &[
+            iced::Point::new(mid_x, outside_y - 90.0),
+            iced::Point::new(mid_x, outside_y - 50.0),
+            iced::Point::new(mid_x, outside_y),
+        ],
+    );
+    let list_down_delta: f64 = list_down_msgs
+        .iter()
+        .filter_map(|m| match m {
+            Message::ScrollActivePaneFromMap { delta_y } => Some(*delta_y),
+            _ => None,
+        })
+        .sum();
+    assert!(
+        list_down_delta < 0.0,
+        "swiping DOWN on overflowing map rows outside the blue band must emit negative ScrollActivePaneFromMap delta_y, got {list_down_msgs:?}"
+    );
+    assert!(
+        first_tab_scroll_y(&app) < scroll_after_list_up,
+        "swiping DOWN on overflowing outline rows must decrease scroll_y to pull earlier chapters down"
+    );
+}

@@ -17,6 +17,7 @@ pub use virtual_map::{
     compute_viewport_camera_frame, viewport_handle_drag_to_fraction, viewport_handle_hit_rect,
 };
 pub use widget::{UnifiedDocumentMap, UnifiedDocumentMapHandlers, UnifiedDocumentMapView};
+pub use widget_touch::{DocumentMapTouchPanMode, classify_document_map_touch_pan};
 
 use crate::match_review::{MatchAnchor, MatchMinimapWord};
 use folio_core::{BlockData, BlockFlags, CalloutKind, DocumentBuffer, DocumentSnapshot};

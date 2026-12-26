@@ -90,6 +90,8 @@ pub struct DocumentMapFrame {
     pub thumb_fraction: f32,
     /// True when the active document has vertical scroll room (`max_scroll > 0.5`).
     pub scrollable: bool,
+    /// True when the laid-out miniature document map exceeds the panel's visible vertical span.
+    pub map_overflows_viewport: bool,
 }
 
 /// Sparse sorted match index consumed by the virtualized Document Map without scanning prose.
@@ -1011,6 +1013,7 @@ pub(super) fn compute_viewport_camera_frame_with_index(
             scroll_fraction: 0.0,
             thumb_fraction: 1.0,
             scrollable: false,
+            map_overflows_viewport: false,
         };
     }
 
@@ -1072,12 +1075,20 @@ pub(super) fn compute_viewport_camera_frame_with_index(
     walk_upward(&mut ctx, &mut rows, &mut bounds, -CAMERA_OVERSCAN_PX);
     pin_frame_edges(&mut ctx, &mut rows, &mut bounds, &mut bracket, vp_h_map);
 
+    let top_y = rows.front().map_or(PAD_Y, |r| r.y_top);
+    let bot_y = rows.back().map_or(PAD_Y, |r| r.y_bot);
+    let map_overflows_viewport = bounds.up_cursor > 0
+        || bounds.down_idx < total_blocks
+        || top_y < PAD_Y - 0.5
+        || bot_y > vp_h_map - PAD_Y + 0.5;
+
     DocumentMapFrame {
         layout: flatten_rows(rows, vp_h_map),
         viewport_bracket: Some(bracket),
         scroll_fraction: slice.scroll_fraction,
         thumb_fraction: slice.thumb_fraction,
         scrollable: slice.scrollable,
+        map_overflows_viewport,
     }
 }
 

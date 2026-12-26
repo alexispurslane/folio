@@ -145,12 +145,14 @@ impl WidgetLayoutCache {
                     return;
                 }
                 let layout = compute_document_map_layout(data, collapsed, viewport.width);
+                let map_overflows_viewport = layout.total_height > viewport.height + 0.5;
                 self.frame = DocumentMapFrame {
                     layout,
                     viewport_bracket: None,
                     scroll_fraction: 0.0,
                     thumb_fraction: 1.0,
                     scrollable: false,
+                    map_overflows_viewport,
                 };
                 self.record_backing_and_collapsed(backing, collapsed);
                 self.cached_width_q = w_q;

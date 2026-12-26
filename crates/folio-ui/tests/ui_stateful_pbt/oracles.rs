@@ -2401,6 +2401,30 @@ fn assert_doc_map_oracle_matches(
         );
     }
 
+    let visible_block_count = expected_full_blocks
+        .len()
+        .saturating_sub(hidden_blocks.len());
+    let min_item_y = frame
+        .layout
+        .items
+        .iter()
+        .map(|it| it.y_top)
+        .fold(f32::INFINITY, f32::min);
+    let max_item_y = frame
+        .layout
+        .items
+        .iter()
+        .map(|it| it.y_bot)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let expected_overflow = frame.layout.items.len() < visible_block_count
+        || (!frame.layout.items.is_empty() && (min_item_y < 9.5 || max_item_y > 620.0 - 9.5));
+    assert_eq!(
+        frame.map_overflows_viewport,
+        expected_overflow,
+        "step {step_idx} ({action:?}): DocumentMapFrame::map_overflows_viewport diverged from visible layout span (items={}/{visible_block_count}, y={min_item_y}..{max_item_y})",
+        frame.layout.items.len()
+    );
+
     // Check exact collapsed-heading BlockId set equality with model on active doc.
     let active_doc_id = snap.active_doc_id.expect("active doc id");
     let expected_collapsed_ids: BTreeSet<u64> = ctx
@@ -2456,15 +2480,49 @@ fn naive_hidden_block_indices(
     let mut i = 0usize;
     while i < total {
         let blk = source.snapshot.block(i);
-        if let folio_core::BlockData::Heading { level, .. } = blk.data
+        if blk.transclusion_id.is_none()
+            && let folio_core::BlockData::Heading { level, .. } = blk.data
             && collapsed_ids.contains(&blk.id)
         {
             let mut j = i + 1;
             while j < total {
-                if let folio_core::BlockData::Heading {
-                    level: next_lvl, ..
-                } = source.snapshot.block(j).data
+                let next = source.snapshot.block(j);
+                if next.transclusion_id.is_none()
+                    && let folio_core::BlockData::Heading {
+                        level: next_lvl, ..
+                    } = next.data
                     && next_lvl <= level
+                {
+                    break;
+                }
+                hidden.insert(j);
+                j += 1;
+            }
+            i = j;
+            continue;
+        }
+        if blk.transclusion_id.is_none()
+            && matches!(
+                blk.data,
+                folio_core::BlockData::Script {
+                    kind: folio_core::ScriptElementKind::SceneHeading,
+                    ..
+                }
+            )
+            && collapsed_ids.contains(&blk.id)
+        {
+            let mut j = i + 1;
+            while j < total {
+                let next = source.snapshot.block(j);
+                if next.transclusion_id.is_none()
+                    && matches!(
+                        next.data,
+                        folio_core::BlockData::Heading { .. }
+                            | folio_core::BlockData::Script {
+                                kind: folio_core::ScriptElementKind::SceneHeading,
+                                ..
+                            }
+                    )
                 {
                     break;
                 }
