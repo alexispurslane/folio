@@ -392,22 +392,13 @@ fn align_and_sign_apk(
     )?;
 
     let keystore = ensure_debug_keystore(&root.join("target").join("android"))?;
-    run_checked(
-        Command::new(toolchain.build_tools.join("apksigner"))
-            .arg("sign")
-            .arg("--ks")
-            .arg(&keystore)
-            .arg("--ks-key-alias")
-            .arg("androiddebugkey")
-            .arg("--ks-pass")
-            .arg("pass:android")
-            .arg("--key-pass")
-            .arg("pass:android")
-            .arg("--out")
-            .arg(out_apk)
-            .arg(&aligned_apk),
-        "apksigner sign",
-    )?;
+    let idsig_path = idsig_sidecar_path(out_apk);
+    if idsig_path.exists() {
+        let _ = fs::remove_file(&idsig_path);
+    }
+    let mut sign_cmd = Command::new(toolchain.build_tools.join("apksigner"));
+    sign_cmd.args(apksigner_sign_args(&keystore, &aligned_apk, out_apk));
+    run_checked(&mut sign_cmd, "apksigner sign")?;
     run_checked(
         Command::new(&zipalign)
             .arg("-c")
@@ -417,6 +408,37 @@ fn align_and_sign_apk(
             .arg(out_apk),
         "zipalign verify (signed)",
     )
+}
+
+fn idsig_sidecar_path(out_apk: &Path) -> PathBuf {
+    let mut name = out_apk.as_os_str().to_os_string();
+    name.push(".idsig");
+    PathBuf::from(name)
+}
+
+/// Builds `apksigner sign` arguments with v4 signing disabled so `adb install` does not default to
+/// fragile IncFS incremental streaming over wireless debugging.
+fn apksigner_sign_args(
+    keystore: &Path,
+    aligned_apk: &Path,
+    out_apk: &Path,
+) -> Vec<std::ffi::OsString> {
+    vec![
+        "sign".into(),
+        "--v4-signing-enabled".into(),
+        "false".into(),
+        "--ks".into(),
+        keystore.as_os_str().to_os_string(),
+        "--ks-key-alias".into(),
+        "androiddebugkey".into(),
+        "--ks-pass".into(),
+        "pass:android".into(),
+        "--key-pass".into(),
+        "pass:android".into(),
+        "--out".into(),
+        out_apk.as_os_str().to_os_string(),
+        aligned_apk.as_os_str().to_os_string(),
+    ]
 }
 
 fn resolve_android_toolchain() -> Result<AndroidToolchain, String> {
@@ -583,5 +605,30 @@ mod tests {
         assert!(parse_android_opts(&args(&["--abi"])).is_err());
         assert!(parse_android_opts(&args(&["--out"])).is_err());
         assert!(parse_android_opts(&args(&["--web-dir", "/tmp/web"])).is_err());
+    }
+
+    #[test]
+    fn apksigner_disables_v4_idsig_signing_to_avoid_incremental_install_uninstall() {
+        use super::{apksigner_sign_args, idsig_sidecar_path};
+        use std::ffi::OsStr;
+        use std::path::Path;
+
+        let args = apksigner_sign_args(
+            Path::new("/tmp/debug.keystore"),
+            Path::new("/tmp/aligned.apk"),
+            Path::new("/tmp/folio.apk"),
+        );
+        let pairs: Vec<(&OsStr, &OsStr)> = args
+            .windows(2)
+            .map(|w| (w[0].as_os_str(), w[1].as_os_str()))
+            .collect();
+        assert!(
+            pairs.contains(&(OsStr::new("--v4-signing-enabled"), OsStr::new("false"))),
+            "apksigner args must disable v4 .idsig generation, got {args:?}"
+        );
+        assert_eq!(
+            idsig_sidecar_path(Path::new("/tmp/folio.apk")),
+            PathBuf::from("/tmp/folio.apk.idsig")
+        );
     }
 }
