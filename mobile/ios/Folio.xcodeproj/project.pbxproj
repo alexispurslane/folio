@@ -11,6 +11,7 @@
 		A10000032B00000100000001 /* fonts in Resources */ = {isa = PBXBuildFile; fileRef = A10000042B00000100000001 /* fonts */; };
 		A10000152B00000100000001 /* FolioIosBridge.m in Sources */ = {isa = PBXBuildFile; fileRef = A10000162B00000100000001 /* FolioIosBridge.m */; };
 		A10000182B00000100000001 /* en.fst in Resources */ = {isa = PBXBuildFile; fileRef = A10000192B00000100000001 /* en.fst */; };
+		A10000202B00000100000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A10000212B00000100000001 /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -21,6 +22,7 @@
 		A10000162B00000100000001 /* FolioIosBridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = FolioIosBridge.m; sourceTree = "<group>"; };
 		A10000172B00000100000001 /* FolioIosBridge.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = FolioIosBridge.h; sourceTree = "<group>"; };
 		A10000192B00000100000001 /* en.fst */ = {isa = PBXFileReference; lastKnownFileType = file; path = en.fst; sourceTree = "<group>"; };
+		A10000212B00000100000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -51,6 +53,7 @@
 				A10000052B00000100000001 /* Info.plist */,
 				A10000042B00000100000001 /* fonts */,
 				A10000192B00000100000001 /* en.fst */,
+				A10000212B00000100000001 /* Assets.xcassets */,
 			);
 			path = Folio;
 			sourceTree = "<group>";
@@ -117,6 +120,7 @@
 			files = (
 				A10000032B00000100000001 /* fonts in Resources */,
 				A10000182B00000100000001 /* en.fst in Resources */,
+				A10000202B00000100000001 /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -161,6 +165,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ARCHS = arm64;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 700;
 				DEAD_CODE_STRIPPING = YES;
@@ -208,6 +213,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ARCHS = arm64;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 700;
 				DEAD_CODE_STRIPPING = YES;
